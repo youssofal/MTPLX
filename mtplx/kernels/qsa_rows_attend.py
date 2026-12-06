@@ -574,12 +574,20 @@ def attention(
     ``use_nax_split=False`` to force the 4-launch ``GEMVKernel``/``GEMVTKernel`` path.
     """
 
-    want_split = (use_nax_split is True) or (use_nax_split is None and _NAX_SPLIT_PROVED)
-    if want_split:
-        from mtplx.kernels import qsa_nax_split_verify
+    from mtplx.kernels import qsa_nax_split_verify
 
+    want_split = (use_nax_split is True) or (
+        use_nax_split is None and qsa_nax_split_verify.proof_admitted()
+    )
+    if want_split:
         if qsa_nax_split_verify.serves_tokens(
-            q, keys, bank_values, token_idx, token_ok, check_device=(use_nax_split is None)
+            q,
+            keys,
+            bank_values,
+            token_idx,
+            token_ok,
+            check_device=(use_nax_split is None),
+            require_proof=(use_nax_split is None),
         ):
             launch_cuts.engaged(CUT)
             return qsa_nax_split_verify.qsa_nax_split_verify_tokens(
@@ -797,13 +805,17 @@ def _check_bf16_dot_rounding(*, use_nax_split: Optional[bool] = None) -> Optiona
     return None
 
 
-def _run_probe_cases(cases: tuple[dict[str, Any], ...]) -> Optional[str]:
-    why = _check_bf16_dot_rounding()
+def _run_probe_cases(
+    cases: tuple[dict[str, Any], ...],
+    *,
+    use_nax_split: Optional[bool] = None,
+) -> Optional[str]:
+    why = _check_bf16_dot_rounding(use_nax_split=use_nax_split)
     if why is not None:
         return why
     for case in cases:
         for compiled in (True, False):
-            why = check(compiled=compiled, **case)
+            why = check(compiled=compiled, use_nax_split=use_nax_split, **case)
             if why is not None:
                 return why
     return None
@@ -826,9 +838,13 @@ def _probe() -> Optional[str]:
     from mtplx.kernels import qsa_nax_split_verify
 
     if qsa_nax_split_verify.available():
-        _NAX_SPLIT_PROVED = True
-        split_why = _run_probe_cases(cases)
+        try:
+            split_why = _run_probe_cases(cases, use_nax_split=True)
+        except Exception as exc:
+            _NAX_SPLIT_PROVED = False
+            split_why = f"{type(exc).__name__}: {exc}"
         if split_why is None:
+            _NAX_SPLIT_PROVED = True
             return None
         _NAX_SPLIT_PROVED = False
         _DECLINE_COUNTERS["nax_split_not_bit_exact"] = (
@@ -839,7 +855,7 @@ def _probe() -> Optional[str]:
             "keeping exact 4-launch stock-rounding path",
             split_why,
         )
-    return _run_probe_cases(cases)
+    return _run_probe_cases(cases, use_nax_split=False)
 
 
 launch_cuts.register(

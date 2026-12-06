@@ -590,6 +590,7 @@ MODEL_RUNTIME_ENV_OVERRIDE_KEYS = frozenset(
         "MTPLX_BLOCK_DRAFTER_VERIFY_NATIVE",
         "MTPLX_PLE_GPU",
         "MTPLX_SPECULATION_MODE",
+        "MTPLX_SPECULATION_MODE_EXPLICIT",
         "MTPLX_ATTENTION_QUANT",
         "MTPLX_PLE_FAST_DECODE",
         "MTPLX_QSA_DENSE_VERIFY_FUSED",
@@ -633,7 +634,10 @@ def normalize_runtime_env_overrides(raw: Any) -> dict[str, str]:
 def runtime_env_overrides_from_contract(contract: Mapping[str, Any] | None) -> dict[str, str]:
     if not isinstance(contract, Mapping):
         return {}
-    return normalize_runtime_env_overrides(contract.get("runtime_env_overrides"))
+    normalized = normalize_runtime_env_overrides(contract.get("runtime_env_overrides"))
+    # Pack contracts may never forge explicit CLI speculation opt-in.
+    normalized.pop("MTPLX_SPECULATION_MODE_EXPLICIT", None)
+    return normalized
 
 
 def runtime_env_with_contract_overrides(

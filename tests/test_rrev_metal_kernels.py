@@ -91,7 +91,9 @@ def _cpu_device_and_clean_state(monkeypatch: pytest.MonkeyPatch):
         "MTL_SHADER_VALIDATION",
         "METAL_DEVICE_WRAPPER_TYPE",
         "MTL_DEBUG_LAYER",
+        qsv.ENV_SWITCH,
         qsa_v3.ENV_SMODE_QSA_ROT8,
+        qsa_v3.ENV_SMODE_QSA_ROT8_MIN_BLOCKS,
         "MTPLX_QWEN4_MTP_ATTN_WINDOW",
         "MTPLX_QWEN4_MTP_ATTN_WINDOW_MIN_CONTEXT",
     ):
@@ -483,6 +485,139 @@ def test_rrev4_03_qsa_rows_attend_proof_matches_serving_and_bf16_rounding(
     assert len(split_calls) == calls_before
     assert np.all(np.asarray(out_exact.astype(mx.float32)) == 0.5)
 
+    # Pass 2 merge uses IEEE metal::precise::divide and metal::precise::exp2 (no 1/l double-rounding).
+    for merge_src in (qsv._MERGE_PLAIN_SOURCE, qsv._MERGE_GATED_SOURCE):
+        assert "metal::precise::divide(acc, l_tot)" in merge_src
+        assert "metal::precise::exp2(" in merge_src
+        assert "1.0f / l_tot" not in merge_src
+
+    # Verify 1-BF16-ULP normalization difference: acc * (1.0f / l) drops 1.671875 -> 1.6640625
+    # right at the BF16 midpoint 213.5 / 128 = 1.66796875 while precise IEEE acc / l hits 1.671875.
+    l_f32 = np.float32(41.0)
+    acc_f32 = np.float32(17507.0 / 256.0)  # exact (213.5 / 128.0) * 41.0 in float32
+    q_div = np.float32(acc_f32 / l_f32)
+    q_mul = np.float32(acc_f32 * np.float32(np.float32(1.0) / l_f32))
+    assert float(mx.array(q_div, dtype=mx.bfloat16).astype(mx.float32).item()) == 1.671875
+    assert float(mx.array(q_mul, dtype=mx.bfloat16).astype(mx.float32).item()) == 1.6640625
+
+    # Exception inside _probe() MUST leave _NAX_SPLIT_PROVED == False and record decline.
+    monkeypatch.setattr(qra, "_check_bf16_dot_rounding", lambda **kw: None)
+
+    def _boom_on_split(**kw):
+        assert qra.nax_split_proved() is False  # never transiently True mid-probe!
+        if kw.get("use_nax_split") is True:
+            raise RuntimeError("split_probe_crash")
+        return None
+
+    monkeypatch.setattr(qra, "check", _boom_on_split)
+    before_decl = qra.decline_counters().get("nax_split_not_bit_exact", 0)
+    assert qra._probe() is None
+    assert qra.nax_split_proved() is False
+    assert qra.decline_counters().get("nax_split_not_bit_exact", 0) == before_decl + 1
+
+    # _probe() sets _NAX_SPLIT_PROVED = True ONLY AFTER every split-K case succeeds.
+    seen_during_probe: list[bool] = []
+
+    def _pass_split(**kw):
+        seen_during_probe.append(qra.nax_split_proved())
+        return None
+
+    monkeypatch.setattr(qra, "check", _pass_split)
+    assert qra._probe() is None
+    assert seen_during_probe and all(flag is False for flag in seen_during_probe)
+    assert qra.nax_split_proved() is True
+
+    # Reset proof flag and verify serves_tokens / serves_blocks / serves_dense + Attention gating.
+    qra._NAX_SPLIT_PROVED = False
+    monkeypatch.undo()
+    monkeypatch.setattr(qsv, "available", lambda: True)
+    q24 = mx.zeros((1, 24, 4, 256), dtype=mx.bfloat16)
+    k2 = mx.zeros((1, 2, 512, 256), dtype=mx.bfloat16)
+    v2 = mx.zeros((1, 2, 512, 256), dtype=mx.bfloat16)
+    ti4 = mx.zeros((4, 32), dtype=mx.int32)
+    to4 = mx.ones((4, 32), dtype=mx.bool_)
+    g4 = mx.zeros((1, 4, 24, 256), dtype=mx.bfloat16)
+
+    assert qsv.proof_admitted() is False
+    assert qsv.serves_tokens(q24, k2, v2, ti4, to4, check_device=True) is False
+    assert qsv.serves_blocks(q24, k2, v2, ti4, to4, check_device=True) is False
+    assert qsv.serves_dense(q24, k2, v2, g4, check_device=True) is False
+    # Pure geometry checks (check_device=False) stay unaffected.
+    assert qsv.serves_tokens(q24, k2, v2, ti4, to4, check_device=False) is True
+
+    # Explicit MTPLX_QSA_NAX_SPLIT_VERIFY=1 opt-in and S-Mode both admit split-K for benchmarking.
+    monkeypatch.setenv(qsv.ENV_SWITCH, "1")
+    assert qsv.proof_admitted() is True
+    assert qsv.serves_tokens(q24, k2, v2, ti4, to4, check_device=True) is True
+    assert qsv.serves_dense(q24, k2, v2, g4, check_device=True) is True
+    monkeypatch.delenv(qsv.ENV_SWITCH, raising=False)
+    from mtplx.kernels import nax_verify_qmm
+
+    with nax_verify_qmm.smode_nax_verify_scope(True):
+        assert qsv.proof_admitted() is True
+        assert qsv.serves_tokens(q24, k2, v2, ti4, to4, check_device=True) is True
+        # Hard kill switch MTPLX_QSA_NAX_SPLIT_VERIFY=0 still overrides S-Mode.
+        monkeypatch.setenv(qsv.ENV_SWITCH, "0")
+        assert qsv.proof_admitted() is False
+        monkeypatch.delenv(qsv.ENV_SWITCH, raising=False)
+
+    # Attention gather_rows MUST skip qsa_nax_half2_tokens when nax_split_proved() is False.
+    from mtplx.kernels import qsa_nax_half2
+
+    args = q4.TextArgs(
+        hidden_size=64,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=256,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=32,
+        indexer_budget=8,
+        indexer_compress_ratio=4,
+        partial_rotary_factor=0.25,
+        rms_norm_eps=1e-6,
+    )
+    attn = q4.Attention(args)
+    attn.set_dtype(mx.bfloat16)
+    attn.eval()
+    mx.eval(attn.parameters())
+    cache = q4.QSACache(4)
+    cache.kv.keys = mx.zeros((1, 2, 16, 256), dtype=mx.bfloat16)
+    cache.kv.values = mx.zeros((1, 2, 16, 256), dtype=mx.bfloat16)
+    cache.kv.offset = 8
+    ti_g = mx.zeros((4, 8), dtype=mx.int32)
+    to_g = mx.ones((4, 8), dtype=mx.bool_)
+    monkeypatch.setattr(attn, "_indexer_select", lambda *a, **k: ("gather_rows", ti_g, to_g))
+    half2_hits: list[bool] = []
+    rows_hits: list[bool] = []
+    monkeypatch.setattr(qsa_nax_half2, "qsa_nax_half2_supported", lambda *a, **k: True)
+    monkeypatch.setattr(
+        qsa_nax_half2,
+        "qsa_nax_half2_tokens",
+        lambda qq, *a, **k: (half2_hits.append(True) or mx.zeros_like(qq)),
+    )
+    monkeypatch.setattr(qra, "serves", lambda *a, **k: True)
+    monkeypatch.setattr(
+        qra,
+        "attention",
+        lambda qq, *a, **k: (rows_hits.append(True) or mx.zeros_like(qq)),
+    )
+    x_bf16 = mx.zeros((1, 4, 64), dtype=mx.bfloat16)
+    qra._NAX_SPLIT_PROVED = False
+    attn(x_bf16, cache)
+    assert half2_hits == [] and len(rows_hits) == 1
+
+    # Once proved (or explicitly enabled via env), qsa_nax_half2_tokens is admitted.
+    cache.kv.offset = 8
+    qra._NAX_SPLIT_PROVED = True
+    attn(x_bf16, cache)
+    assert len(half2_hits) == 1 and len(rows_hits) == 1
+    qra._NAX_SPLIT_PROVED = False
+    cache.kv.offset = 8
+    monkeypatch.setenv(qsv.ENV_SWITCH, "1")
+    attn(x_bf16, cache)
+    assert len(half2_hits) == 2 and len(rows_hits) == 1
+
 
 # ---------------------------------------------------------------------------
 # Finding 4, 5 & 6: mHC Q8 probe gate, prequant inject guard, pending rounding
@@ -539,10 +674,68 @@ def test_rrev4_04_hc_q8_honors_probing_and_requires_installed_proof(
         is False
     )
 
-    # Installed strictly for COMPILED width (4,): admits COMPILED 4, rejects EAGER_VERIFY 4 & COMPILED 8.
+    # Installed strictly for DENSE (installed=True, prequant_q8=False, rows=(4,)):
+    # MUST reject checkpoint-native Q8 layer (never inherit dense verdict for Q8!).
+    hc_verify_read._STATE.update(
+        installed=True,
+        prequant_q8=False,
+        q8_rows=None,
+        q8_eager_rows=None,
+        rows=(4,),
+        eager_rows={hc_verify_read.EAGER_VERIFY: (4,), hc_verify_read.EAGER_PLAIN: ()},
+        dtype=mx.bfloat16,
+        geometry=(4, 128, 64),
+    )
+    assert hc_verify_read.context_rows(hc_verify_read.COMPILED, q8=True) == ()
+    assert hc_verify_read.serves(mod, mx.bfloat16, 4, hc_verify_read.COMPILED) is False
+    assert hc_verify_read.serves(mod, mx.bfloat16, 4, hc_verify_read.COMPILED, q8=True) is False
+    assert hc_verify_read.serves(mod, mx.bfloat16, 4, hc_verify_read.EAGER_VERIFY) is False
+    assert (
+        q4.GatedResidual._verify_rows_read_applies(
+            mod, hyper, None, hc_verify_read.COMPILED, 4
+        )
+        is False
+    )
+    # Even if _verify_rows_read is invoked directly, unproved Q8 kernel MUST NOT fire.
+    q8_dispatched: list[bool] = []
+    monkeypatch.setattr(
+        hc_verify_read_q8,
+        "hc_verify_read_q8",
+        lambda *a, **k: q8_dispatched.append(True),
+    )
+    monkeypatch.setattr(hc_verify_read, "installed_sigmoid", lambda: mx.zeros((1,), dtype=mx.bfloat16))
+    monkeypatch.setattr(
+        hc_verify_read,
+        "read_rows",
+        lambda *a, **k: (
+            mx.zeros((4, 128), dtype=mx.bfloat16),
+            mx.zeros((4, 512), dtype=mx.bfloat16),
+            mx.zeros((4, 4), dtype=mx.bfloat16),
+        ),
+    )
+    q4.GatedResidual._verify_rows_read(mod, hyper, None, hc_verify_read.COMPILED)
+    assert q8_dispatched == []
+
+    # Separate explicit q8_rows / q8_eager_rows admits ONLY the Q8-proved context/width.
+    hc_verify_read._STATE.update(
+        installed=True,
+        prequant_q8=False,
+        q8_rows=(8,),
+        q8_eager_rows={hc_verify_read.EAGER_VERIFY: (), hc_verify_read.EAGER_PLAIN: ()},
+        rows=(4,),
+        dtype=mx.bfloat16,
+        geometry=(4, 128, 64),
+    )
+    assert hc_verify_read.serves(mod, mx.bfloat16, 4, hc_verify_read.COMPILED, q8=True) is False
+    assert hc_verify_read.serves(mod, mx.bfloat16, 8, hc_verify_read.COMPILED, q8=True) is True
+    assert hc_verify_read.serves(mod, mx.bfloat16, 8, hc_verify_read.COMPILED, q8=False) is False
+
+    # Installed strictly for Q8 COMPILED width (4,): admits COMPILED 4, rejects EAGER_VERIFY 4 & COMPILED 8.
     hc_verify_read._STATE.update(
         installed=True,
         prequant_q8=True,
+        q8_rows=(4,),
+        q8_eager_rows={hc_verify_read.EAGER_VERIFY: (), hc_verify_read.EAGER_PLAIN: ()},
         rows=(4,),
         eager_rows={},
         dtype=mx.bfloat16,
@@ -829,6 +1022,129 @@ def test_rrev4_08_qsa_rot8_mirror_incremental_sync_with_tensor_logical_len() -> 
             )
 
 
+def test_rrev4_08b_qsa_indexer_retains_rot8_mirror_on_cache_across_steps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created_mirrors: list[Any] = []
+    append_counts: list[int] = []
+
+    class _CountingMirror(_DotFakeMirror):
+        def __init__(self, _prof, *, head_dim: int) -> None:
+            super().__init__(head_dim)
+            created_mirrors.append(self)
+
+        def append(self, keys: mx.array) -> None:
+            append_counts.append(int(keys.shape[1]))
+            super().append(keys)
+
+    from mtplx.smode import qsa_index_rot8
+
+    monkeypatch.setattr(qsa_index_rot8, "QsaRot8Mirror", _CountingMirror)
+    monkeypatch.setattr(q4, "_v3_qsa_index_enabled", lambda: True)
+    monkeypatch.setattr(q4, "_is_gpu_metal_context", lambda: True)
+    monkeypatch.setattr(q4, "_fused_qsa_indexer_enabled", lambda: False)
+    monkeypatch.setattr(q4, "_qsa_pooled_direct_enabled", lambda: False)
+    monkeypatch.setattr(q4, "_qsa_gather_decode_enabled", lambda: False)
+    monkeypatch.setattr(q4, "_qsa_flash_enabled", lambda: True)
+    monkeypatch.setattr(qsa_v3, "qsa_v3_supported", lambda *a, **k: True)
+    monkeypatch.setattr(
+        qsa_v3,
+        "smode_qsa_rot8_supported",
+        lambda qq, pp, *, logical_blocks=None, min_blocks=None: (
+            qsa_v3._resolve_logical_blocks_int(logical_blocks, int(pp.shape[1])) or 0
+        )
+        >= 512,
+    )
+    monkeypatch.setattr(
+        qsa_v3,
+        "qsa_topk_v3",
+        lambda sc, *, block_topk, **kw: (
+            mx.zeros((int(sc.shape[0]), int(block_topk)), dtype=mx.int32),
+            mx.ones((int(sc.shape[0]), int(block_topk)), dtype=mx.bool_),
+            mx.zeros((int(sc.shape[0]), int(block_topk)), dtype=mx.float32),
+        ),
+    )
+
+    args = q4.TextArgs(
+        hidden_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=128,
+        indexer_budget=8,
+        indexer_compress_ratio=4,
+        partial_rotary_factor=0.25,
+        rms_norm_eps=1e-6,
+    )
+    indexer = q4.QSAIndexer(args)
+    indexer.eval()
+    mx.eval(indexer.parameters())
+    monkeypatch.setattr(indexer, "_compiled_route_supported", lambda *a, **k: False)
+
+    def _seed_cache(num_blocks: int) -> q4.QSACache:
+        c = q4.QSACache(4)
+        toks = num_blocks * 4
+        c.kv.offset = toks
+        c.raw_keys = mx.zeros((1, toks + 16, 128), dtype=mx.float32)
+        c.pooled = mx.zeros((1, num_blocks, 128), dtype=mx.float32)
+        c.pooled_len = num_blocks
+        return c
+
+    cache = _seed_cache(512)
+    h1 = mx.zeros((1, 1, 128), dtype=mx.float32)
+    with qsa_v3.smode_qsa_rot8_scope(True):
+        # Step 1: 512 committed blocks -> creates 1 mirror and quantizes 512 blocks.
+        cache.kv.offset = 2048
+        indexer._call_rows(h1, 2048, cache, None, decode=True)
+        assert len(created_mirrors) == 1
+        assert append_counts == [512]
+
+        # Step 2: advance by 3 more tokens so block 512 completes (512 -> 513 blocks,
+        # triggering pooled capacity doubling inside QSACache.write_pooled!).
+        for pos in (2049, 2050, 2051):
+            cache.kv.offset = pos
+            indexer._call_rows(h1, pos, cache, None, decode=True)
+        # STILL the exact same mirror; only 1 incremental block quantized on block completion!
+        assert len(created_mirrors) == 1
+        assert append_counts == [512, 1]
+
+        # Separate cache instance gets its own fresh mirror (no cross-cache bleed).
+        cache2 = _seed_cache(512)
+        indexer._call_rows(h1, 2048, cache2, None, decode=True)
+        assert len(created_mirrors) == 2
+        assert append_counts == [512, 1, 512]
+
+        # Speculative rollback/trim below committed_blocks invalidates stale block cleanly,
+        # even if the same length (513) is later rewritten with new tokens.
+        cache.kv.keys = mx.zeros((1, 2, 2064, 32), dtype=mx.float32)
+        cache.kv.values = mx.zeros((1, 2, 2064, 32), dtype=mx.float32)
+        cache.kv.offset = 2052
+        cache.trim(4)  # 2052 -> 2048 (pooled_len 513 -> 512)
+        assert cache.pooled_len == 512
+        cache.write_pooled(mx.ones((1, 1, 128), dtype=mx.float32), 512, 513)
+        cache.pooled_len = 513
+        cache.kv.offset = 2052
+        indexer._call_rows(h1, 2052, cache, None, decode=True)
+        assert len(created_mirrors) == 3
+        assert append_counts[-1] == 513
+
+        # Overwriting an earlier pooled block invalidates the retained mirror.
+        cache.write_pooled(mx.ones((1, 1, 128), dtype=mx.float32), 10, 11)
+        indexer._call_rows(h1, 2052, cache, None, decode=True)
+        assert len(created_mirrors) == 4
+
+        # Restoring cache.state resets the retained mirror.
+        cache.state = (
+            mx.zeros((1, 2, 2048, 32), dtype=mx.float32),
+            mx.zeros((1, 2, 2048, 32), dtype=mx.float32),
+            mx.zeros((1, 2048, 128), dtype=mx.float32),
+            mx.zeros((1, 512, 128), dtype=mx.float32),
+        )
+        assert not getattr(cache, "_rot8_adapters", None)
+
+
 def test_rrev4_09_qsa_rot8_default_profile_builds_and_logs_loud_fallback(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -864,6 +1180,41 @@ def test_rrev4_09_qsa_rot8_default_profile_builds_and_logs_loud_fallback(
     assert rc["score_rot8_fallback"] == 1
     assert rc["capability_declined"] == 1
     assert any("boom_rot8" in r.message for r in caplog.records)
+
+    # Traced logical_blocks tensor when smode_qsa_rot8 is requested MUST NOT fall back silently:
+    # must increment score_rot8_traced_len, score_rot8_fallback, capability_declined and emit
+    # throttled loud warnings (Law 2).
+    qsa_v3.reset_route_counters()
+    caplog.clear()
+    monkeypatch.setattr(qsa_v3, "smode_qsa_rot8_supported", lambda *a, **k: False)
+    traced_len = mx.array(512, dtype=mx.int32)
+    with qsa_v3.smode_qsa_rot8_scope(True):
+        with patch("mtplx.compile_state.in_compiled_step_body", return_value=True):
+            for _ in range(5):
+                out_t = qsa_v3.qsa_score_v3(
+                    q, pooled, pos_start=63, compress_ratio=4, logical_blocks=traced_len
+                )
+                mx.eval(out_t)
+    rc_t = qsa_v3.route_counters()
+    assert rc_t["score_rot8_traced_len"] == 5
+    assert rc_t["score_rot8_fallback"] == 5
+    assert rc_t["capability_declined"] == 5
+    traced_warns = [r.message for r in caplog.records if "traced logical_blocks" in r.message]
+    # Logarithmic throttle: logs at counts 1, 2, 4 (not all 5).
+    assert len(traced_warns) == 3
+
+    # Also verify non-compiled tracer where _resolve_logical_blocks_int returns None.
+    qsa_v3.reset_route_counters()
+    caplog.clear()
+    monkeypatch.setattr(qsa_v3, "_resolve_logical_blocks_int", lambda *a, **k: None)
+    with qsa_v3.smode_qsa_rot8_scope(True):
+        out_t2 = qsa_v3.qsa_score_v3(
+            q, pooled, pos_start=63, compress_ratio=4, logical_blocks=traced_len
+        )
+        mx.eval(out_t2)
+    assert qsa_v3.route_counters()["score_rot8_traced_len"] == 1
+    assert qsa_v3.route_counters()["score_rot8_fallback"] == 1
+    assert any("traced logical_blocks" in r.message for r in caplog.records)
 
 
 # ---------------------------------------------------------------------------
@@ -1060,6 +1411,7 @@ class _FakeFixedQSACache:
         self.ratio = ratio
         self.indexer_budget = 8
         self._last_write_rows = 0
+        self.rows_gather_kv_m4 = q4._qsa_stock_rows_gather_kv
         self.kv = _FakeFixedKV(
             mx.zeros((1, n_kv, cap, hd), dtype=mx.float32),
             mx.zeros((1, n_kv, cap, hd), dtype=mx.float32),
@@ -1182,10 +1534,25 @@ def test_rrev4_12_mtp_attention_window_fixed_and_compiled_caches(
     mx.eval(o_tr_c, o_tr_p)
     assert not bool(mx.array_equal(o_tr_c, o_tr_p).item())
 
-    # 4) Traced/compiled fixed cache inside in_compiled_step_body() (S=1 and S=4, plus early T<win).
-    select_before = select_calls
+    # 4) Traced/compiled fixed cache inside in_compiled_step_body():
+    #    - Below min_context (offset=10 -> T=11 <= 16, offset=15 -> T=16 == 16): MUST keep FULL
+    #      live history (never truncate to window=8 just because bank cap=32 > min_context=16!).
+    #    - Above min_context (offset=24 -> T=25 > 16 for S=1, T=28 > 16 for S=4): MUST apply
+    #      the trailing 8-token window (ignoring poisoned old & future tokens).
+    #    - Early offset=2 (T=3 < win=8 <= 16): future slots [3:] MUST stay masked out!
     with patch.object(q4, "in_compiled_step_body", return_value=True):
         with q4.mtp_attention_window_scope(min_context=16, window_tokens=8):
+            # Below threshold (win=8 < T=11 <= min_context=16): sees poison at [0:3], matches trunk!
+            ct_lo = _make_fixed(10)
+            ct_lo_p = _make_fixed(10, poison_old_end=3)
+            ot_lo = attn(x1, ct_lo)
+            ot_lo_p = attn(x1, ct_lo_p)
+            # Exact boundary (T=16 == min_context=16): NOT windowed yet!
+            ct_eq = _make_fixed(15)
+            ct_eq_p = _make_fixed(15, poison_old_end=5)
+            ot_eq = attn(x1, ct_eq)
+            ot_eq_p = attn(x1, ct_eq_p)
+            # Above threshold (S=1: T=25 > 16, window [17:25]; S=4: T=28 > 16, window [20:28]).
             ct1 = _make_fixed(24)
             ct1_p = _make_fixed(24, poison_old_end=17, poison_future_start=25)
             ot1 = attn(x1, ct1)
@@ -1199,13 +1566,93 @@ def test_rrev4_12_mtp_attention_window_fixed_and_compiled_caches(
             cte_p = _make_fixed(2, poison_future_start=3)
             ote = attn(x1, cte)
             ote_p = attn(x1, cte_p)
-    mx.eval(ot1, ot1_p, ot4, ot4_p, ote, ote_p)
-    assert select_calls == select_before
+    mx.eval(ot_lo, ot_lo_p, ot_eq, ot_eq_p, ot1, ot1_p, ot4, ot4_p, ote, ote_p)
+    assert not bool(mx.array_equal(ot_lo, ot_lo_p).item())
+    assert bool(mx.array_equal(ot_lo, o_lo_c).item())
+    assert bool(mx.array_equal(ot_lo_p, o_lo_p).item())
+    assert not bool(mx.array_equal(ot_eq, ot_eq_p).item())
     assert bool(mx.array_equal(ot1, ot1_p).item())
     assert bool(mx.array_equal(ot4, ot4_p).item())
     assert bool(mx.array_equal(ote, ote_p).item())
-    # Traced window output agrees closely with eager window output.
     np.testing.assert_allclose(np.asarray(ot1), np.asarray(out_clean), rtol=1e-5, atol=1e-6)
+
+    # 4b) Single real mx.compile graph replayed below AND above min_context (no recompile!).
+    def _compiled_step(x_in: mx.array, k_in: mx.array, v_in: mx.array, raw_in: mx.array, pool_in: mx.array, off_in: mx.array) -> mx.array:
+        c = _FakeFixedQSACache(cap, 2, 32, 32, 4, 0)
+        c.kv.keys = k_in
+        c.kv.values = v_in
+        c.kv.offset = off_in
+        c.raw_keys = raw_in
+        c.pooled = pool_in
+        with q4.compiled_step_body():
+            with q4.mtp_attention_window_scope(min_context=16, window_tokens=8):
+                return attn(x_in, c)
+
+    compiled_fn = mx.compile(_compiled_step)
+    c_m_clean = _make_fixed(10)
+    c_m_pois = _make_fixed(10, poison_old_end=3)
+    cm_lo_c = compiled_fn(x1, c_m_clean.kv.keys, c_m_clean.kv.values, c_m_clean.raw_keys, c_m_clean.pooled, mx.array(10, dtype=mx.int32))
+    cm_lo_p = compiled_fn(x1, c_m_pois.kv.keys, c_m_pois.kv.values, c_m_pois.raw_keys, c_m_pois.pooled, mx.array(10, dtype=mx.int32))
+    c_h_clean = _make_fixed(24)
+    c_h_pois = _make_fixed(24, poison_old_end=17, poison_future_start=25)
+    cm_hi_c = compiled_fn(x1, c_h_clean.kv.keys, c_h_clean.kv.values, c_h_clean.raw_keys, c_h_clean.pooled, mx.array(24, dtype=mx.int32))
+    cm_hi_p = compiled_fn(x1, c_h_pois.kv.keys, c_h_pois.kv.values, c_h_pois.raw_keys, c_h_pois.pooled, mx.array(24, dtype=mx.int32))
+    mx.eval(cm_lo_c, cm_lo_p, cm_hi_c, cm_hi_p)
+    assert not bool(mx.array_equal(cm_lo_c, cm_lo_p).item())
+    assert bool(mx.array_equal(cm_hi_c, cm_hi_p).item())
+
+    # 4c) fixed_rows_gather=True (S=4) respects live min_context below & above threshold.
+    with patch.object(q4, "in_compiled_step_body", return_value=True):
+        with q4.mtp_attention_window_scope(min_context=16, window_tokens=8):
+            cg_lo = _make_fixed(10)
+            cg_lo_p = _make_fixed(10, poison_old_end=3)
+            cg_lo.fixed_rows_gather = True
+            cg_lo_p.fixed_rows_gather = True
+            og_lo = attn(x4, cg_lo)
+            og_lo_p = attn(x4, cg_lo_p)
+            cg_hi = _make_fixed(24)
+            cg_hi_p = _make_fixed(24, poison_old_end=20, poison_future_start=28)
+            cg_hi.fixed_rows_gather = True
+            cg_hi_p.fixed_rows_gather = True
+            og_hi = attn(x4, cg_hi)
+            og_hi_p = attn(x4, cg_hi_p)
+    mx.eval(og_lo, og_lo_p, og_hi, og_hi_p)
+    assert not bool(mx.array_equal(og_lo, og_lo_p).item())
+    assert bool(mx.array_equal(og_hi, og_hi_p).item())
+
+    # 4d) Dense fixed-capacity bank (indexer=None) also checks live length.
+    dense_attn = q4.Attention(args)
+    dense_attn.indexer = None
+    dense_attn.eval()
+    mx.eval(dense_attn.parameters())
+    with patch.object(q4, "in_compiled_step_body", return_value=True):
+        with q4.mtp_attention_window_scope(min_context=16, window_tokens=8):
+            cd_lo = _make_fixed(10)
+            cd_lo_p = _make_fixed(10, poison_old_end=3)
+            od_lo = dense_attn(x1, cd_lo)
+            od_lo_p = dense_attn(x1, cd_lo_p)
+            cd_hi = _make_fixed(24)
+            cd_hi_p = _make_fixed(24, poison_old_end=17, poison_future_start=25)
+            od_hi = dense_attn(x1, cd_hi)
+            od_hi_p = dense_attn(x1, cd_hi_p)
+    mx.eval(od_lo, od_lo_p, od_hi, od_hi_p)
+    assert not bool(mx.array_equal(od_lo, od_lo_p).item())
+    assert bool(mx.array_equal(od_hi, od_hi_p).item())
+
+    # 4e) 1M-capacity fixed bank descriptor check: 65,536 live tokens stays below 131,072!
+    with q4.mtp_attention_window_scope():
+        assert q4._resolve_mtp_attention_window_fixed(mx.array(65_535, dtype=mx.int32), 1, 1_048_576) is None
+        assert q4._resolve_mtp_attention_window_fixed(mx.array(131_071, dtype=mx.int32), 1, 1_048_576) is None
+        assert q4._resolve_mtp_attention_window_fixed(mx.array(131_072, dtype=mx.int32), 1, 1_048_576) == (
+            "eager",
+            131_073 - 8_192,
+            131_073,
+        )
+        with patch.object(q4, "in_compiled_step_body", return_value=True):
+            tr = q4._resolve_mtp_attention_window_fixed(mx.array(65_535, dtype=mx.int32), 1, 1_048_576)
+            assert tr == ("traced", 8_192, 131_072)
+            assert bool((mx.array(65_535 + 1, dtype=mx.int32) > mx.array(tr[2], dtype=mx.int32)).item()) is False
+            assert bool((mx.array(131_072 + 1, dtype=mx.int32) > mx.array(tr[2], dtype=mx.int32)).item()) is True
 
     # 5) Compiled non-fixed indexer selects "update_only" and returns ("mtp_window", start).
     with q4.mtp_attention_window_scope():
@@ -1269,6 +1716,40 @@ def test_rrev4_metal_offline_compile_and_hygiene() -> None:
             "uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]"
         )
         _compile_metal_syntax(_wrap_kernel(hdr, sig, qsv._PASS1_SOURCE), std="metal4.0")
+
+    # 1b. qsa_nax_split_verify pass 2 merge (plain + gated, metal4.0, BF16 & FP16).
+    for t_name, nsplit in (("bfloat", 32), ("half", 16)):
+        hdr_mp = (
+            qsv._MERGE_HEADER
+            + f"using OUT_T = {t_name};\n"
+            + f"constant constexpr int NSPLIT = {nsplit};\n"
+        )
+        sig_mp = (
+            "const device float* pacc [[buffer(0)]],\n"
+            "const device float* pml [[buffer(1)]],\n"
+            f"device {t_name}* out [[buffer(2)]],\n"
+            "uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],\n"
+            "uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]"
+        )
+        _compile_metal_syntax(_wrap_kernel(hdr_mp, sig_mp, qsv._MERGE_PLAIN_SOURCE), std="metal4.0")
+        hdr_mg = (
+            qsv._MERGE_HEADER
+            + f"using T = {t_name};\n"
+            + f"constant constexpr int NSPLIT = {nsplit};\n"
+            + "constant constexpr int HQ = 24;\n"
+            + "constant constexpr int ROWS = 4;\n"
+            + "#define QSV_HAS_TABLE 0\n"
+        )
+        sig_mg = (
+            "const device float* pacc [[buffer(0)]],\n"
+            "const device float* pml [[buffer(1)]],\n"
+            f"const device {t_name}* gate [[buffer(2)]],\n"
+            f"device {t_name}* out [[buffer(3)]],\n"
+            "const constant int64_t* gate_strides [[buffer(4)]],\n"
+            "uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],\n"
+            "uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]"
+        )
+        _compile_metal_syntax(_wrap_kernel(hdr_mg, sig_mg, qsv._MERGE_GATED_SOURCE), std="metal4.0")
 
     # 2. hc_verify_read_q8 fused L1 pending (metal3.1, BF16 & FP16).
     for t_name in ("bfloat", "half"):

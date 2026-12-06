@@ -1570,6 +1570,12 @@ class RuntimeReceipt:
     def verify_native_pct(self) -> float | None:
         return compute_stage_native_pct(self.verify_native_rounds, self.verify_total_rounds)
 
+    def _effective_smode_runtime(self) -> dict[str, Any]:
+        smode_rt = default_smode_runtime(self.compute_mode)
+        if self.smode_runtime:
+            smode_rt.update({str(k): v for k, v in self.smode_runtime.items()})
+        return smode_rt
+
     @property
     def native_round_pct(self) -> float | None:
         computed = compute_native_round_pct(
@@ -1577,7 +1583,7 @@ class RuntimeReceipt:
             draft_total_rounds=self.draft_total_rounds,
             verify_native_rounds=self.verify_native_rounds,
             verify_total_rounds=self.verify_total_rounds,
-            require_draft=_is_speculative_runtime(self.smode_runtime),
+            require_draft=_is_speculative_runtime(self._effective_smode_runtime()),
         )
         if computed is not None:
             return computed
@@ -1690,9 +1696,7 @@ class RuntimeReceipt:
         draft_pct = self.draft_native_pct
         verify_pct = self.verify_native_pct
         round_pct = self.native_round_pct
-        smode_rt = default_smode_runtime(self.compute_mode)
-        if self.smode_runtime:
-            smode_rt.update({str(k): v for k, v in self.smode_runtime.items()})
+        smode_rt = self._effective_smode_runtime()
         return {
             "abi_version": ABI_VERSION,
             "engine_active": bool(self.engine_active),

@@ -625,10 +625,24 @@ bool Engine::reserve_temp(size_t index, uint64_t bytes) {
     slot.buffer = mx::allocator::Buffer{nullptr};
     slot.length = 0;
   }
-  slot.buffer = mx::allocator::malloc(bytes);
-  if (slot.buffer.ptr() == nullptr && output_pool_ &&
-      output_pool_->total_bytes.load(std::memory_order_relaxed) > 0 &&
-      output_pool_->drain(/*stop_accepting=*/false) > 0) {
+  bool drained_output_pool = false;
+  auto try_drain_output_pool = [&]() -> bool {
+    if (drained_output_pool || !output_pool_ ||
+        output_pool_->total_bytes.load(std::memory_order_relaxed) == 0) {
+      return false;
+    }
+    drained_output_pool = true;
+    return output_pool_->drain(/*stop_accepting=*/false) > 0;
+  };
+  try {
+    slot.buffer = mx::allocator::malloc(bytes);
+  } catch (...) {
+    if (!try_drain_output_pool()) {
+      throw;
+    }
+    slot.buffer = mx::allocator::malloc(bytes);
+  }
+  if (slot.buffer.ptr() == nullptr && try_drain_output_pool()) {
     slot.buffer = mx::allocator::malloc(bytes);
   }
   if (slot.buffer.ptr() == nullptr) {

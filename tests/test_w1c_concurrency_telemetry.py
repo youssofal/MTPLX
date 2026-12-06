@@ -945,7 +945,8 @@ def test_health_telemetry_schema_null_at_zero_and_min_draft_verify(
     hv3 = openai_mod._runtime_receipt_health_fields(state_v3)
     assert hv3["verify_total_rounds"] == 15
     assert hv3["verify_native_rounds"] == 0
-    assert hv3["native_round_pct"] == 0.0
+    assert hv3["verify_native_pct"] == 0.0
+    assert hv3["native_round_pct"] is None
 
 
 def test_cli_flags_and_runtime_env_overrides_strip_hc_q8_on_lossless(

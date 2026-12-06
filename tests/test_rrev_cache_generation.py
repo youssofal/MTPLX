@@ -1209,3 +1209,464 @@ def test_p1_block_draft_receipt_reports_prefill_steps_and_compiled_fallbacks(
     assert out_clean.stats.native_round_pct == 100.0
     assert out_clean.stats.decline_counters == {}
     assert len(caplog.records) == 0
+
+
+# ---------------------------------------------------------------------------
+# R3-FIX-1 (R2-REV-1) targeted regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_r3_p0_lossless_mtp_warm_gdn_cycle_restore_no_duplicate_boundary_token() -> None:
+    """Honor bank_served['boundary_used'] even without boundary_hidden or Inkling flag."""
+
+    class _CountingHybridRuntime(_ScriptedLoopRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self.forwarded_batches: list[list[int]] = []
+
+        def make_cache(self) -> list[Any]:
+            return [_TokenRecordingKVLayer(), _DummyGDNLayer(0)]
+
+        def forward_ar(
+            self,
+            input_ids: mx.array,
+            *,
+            cache: Any = None,
+            return_hidden: bool = False,
+            **_kw: Any,
+        ):
+            ids = [int(x) for x in np.asarray(input_ids).reshape(-1).tolist()]
+            self.forwarded_batches.append(ids)
+            cache[0].append_tokens(ids)
+            prev = cache[1].consumed_marker
+            cache[1] = _DummyGDNLayer(prev + len(ids))
+            rows = [self._one_hot((tok + 1) % self.vocab) for tok in ids]
+            logits = mx.stack(rows, axis=0)[None, :, :]
+            if return_hidden:
+                return logits, mx.zeros((1, len(ids), self.hidden), dtype=mx.float32)
+            return logits
+
+    rt = _CountingHybridRuntime()
+    assert getattr(rt, "session_restore_uses_bank_boundary", False) is False
+    bank = SessionBank(max_entries=8, max_bytes=1 << 26, per_session_max_bytes=1 << 26)
+
+    stored_tokens = list(range(1000, 2032))  # 1,032 tokens
+    boundary_pos = 1024
+    new_prompt = stored_tokens[:boundary_pos] + [9001, 9002, 9003, 9004]  # 1,028 tokens
+
+    boundary_cache = [
+        _TokenRecordingKVLayer(stored_tokens[:boundary_pos]),
+        _DummyGDNLayer(boundary_pos),
+    ]
+    boundary_snap = snapshot_untrimmable_cache(boundary_cache)
+    full_cache = [_TokenRecordingKVLayer(stored_tokens), _DummyGDNLayer(len(stored_tokens))]
+
+    entry = bank.put(
+        runtime=rt,
+        token_ids=stored_tokens,
+        cache=full_cache,
+        logits=mx.ones((1, rt.vocab), dtype=mx.float32),
+        hidden=None,
+        hidden_variant="post_norm",
+        template_hash="tmpl-gdn",
+        mtp_history_policy="cycle",
+        draft_head_identity="dh-gdn",
+        policy_fingerprint="template=tmpl-gdn;attention_quant=exact",
+        session_id="sess-gdn-cycle",
+        gdn_boundaries=[(boundary_pos, boundary_snap, None)],
+    )
+    assert entry is not None
+
+    state = gen.restore_or_prefill_prompt_state(
+        rt,
+        new_prompt,
+        base_hidden_variant="post_norm",
+        mtp_hidden_variant="post_norm",
+        mtp_history_policy="cycle",
+        session_bank=bank,
+        session_id="sess-gdn-cycle",
+        template_hash="tmpl-gdn",
+        draft_head_identity="dh-gdn",
+        policy_fingerprint="template=tmpl-gdn;attention_quant=exact",
+        store_prefix_snapshot=False,
+    )
+    assert state.cache_hit is True
+    assert state.cached_tokens == 1024
+    assert state.suffix_tokens == 4
+    assert state.restore_served["boundary_restore"] is True
+    assert state.restore_served["bank"]["boundary_used"] is True
+    # Boundary token 1,023 (id 2023) must NOT be replayed; only the 4 suffix tokens run.
+    assert [t for batch in rt.forwarded_batches for t in batch] == [9001, 9002, 9003, 9004]
+    assert state.trunk_cache[0].offset == 1028
+    assert state.trunk_cache[0].recorded_tokens() == new_prompt
+    assert state.trunk_cache[1].consumed_marker == 1028
+
+
+def test_r3_p1_block_draft_bypasses_penalties_and_detects_cached_drafter(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import mtplx.block_draft as bd_pkg
+
+    monkeypatch.setattr(bd_pkg, "resolve_block_drafter_path", lambda _mp: None)
+    rt = SimpleNamespace(
+        model=SimpleNamespace(),
+        tokenizer=SimpleNamespace(decode=lambda toks: "ok", eos_token_id=None, pad_token_id=None),
+        contract=SimpleNamespace(base_hidden_variant="post_norm"),
+        mtp_enabled=True,
+        model_path=str(tmp_path),
+        diagnostic_counters={},
+    )
+    base_kwargs = dict(
+        mode="mtp",
+        max_tokens=4,
+        seed=0,
+        stop_token_ids=set(),
+        token_callback=None,
+        prefill_callback=None,
+        vision_splice=None,
+        smode_session=None,
+        constraint=None,
+        first_token_logprobs_top_k=None,
+        speculation_mode="block-drafter",
+    )
+
+    # Item 2: non-zero presence_penalty / frequency_penalty bypass block drafting.
+    for penalty_kw in (
+        {"presence_penalty": 0.5},
+        {"presence_penalty": -0.25},
+        {"frequency_penalty": 0.4},
+        {"frequency_penalty": -0.1},
+    ):
+        bypass: dict[str, str] = {}
+        sampler = SamplerConfig(temperature=1.0, top_p=0.95, top_k=20, **penalty_kw)
+        assert (
+            gen._maybe_generate_block_draft(
+                rt, [1, 2, 3, 4], sampler=sampler, bypass_out=bypass, **base_kwargs
+            )
+            is None
+        )
+        assert bypass == {
+            "reason": "block_draft_bypass_penalties",
+            "requested_speculation_mode": "block-drafter",
+            "executed_speculation_mode": "mtp",
+        }
+
+    # Neutral penalties proceed past penalty check (hitting no_drafter here).
+    neutral_bypass: dict[str, str] = {}
+    assert (
+        gen._maybe_generate_block_draft(
+            rt,
+            [1, 2, 3, 4],
+            sampler=SamplerConfig(temperature=1.0, top_p=0.95, top_k=20),
+            bypass_out=neutral_bypass,
+            **base_kwargs,
+        )
+        is None
+    )
+    assert neutral_bypass["reason"] == "block_draft_bypass_no_drafter"
+
+    # Item 3: automatic S-Mode detects drafters stored in _mtplx_block_drafter_cache.
+    rt._mtplx_block_drafter_cache = {("empty",): None}
+    empty_bypass: dict[str, str] = {}
+    assert (
+        gen._maybe_generate_block_draft(
+            rt,
+            [1, 2, 3, 4],
+            sampler=SamplerConfig(temperature=1.0, top_p=0.95, top_k=20),
+            **{
+                **base_kwargs,
+                "speculation_mode": "auto",
+                "smode_session": object(),
+                "constraint": object(),
+                "bypass_out": empty_bypass,
+            },
+        )
+        is None
+    )
+    assert empty_bypass == {}
+
+    rt._mtplx_block_drafter_cache = {("cached-path", 4): object()}
+    cached_bypass: dict[str, str] = {}
+    assert (
+        gen._maybe_generate_block_draft(
+            rt,
+            [1, 2, 3, 4],
+            sampler=SamplerConfig(temperature=1.0, top_p=0.95, top_k=20),
+            **{
+                **base_kwargs,
+                "speculation_mode": "auto",
+                "smode_session": object(),
+                "constraint": object(),
+                "bypass_out": cached_bypass,
+            },
+        )
+        is None
+    )
+    assert cached_bypass == {
+        "reason": "block_draft_bypass_structured_output",
+        "requested_speculation_mode": "auto",
+        "executed_speculation_mode": "mtp",
+    }
+
+    with caplog.at_level(logging.WARNING, logger=gen._FALLBACK_LOGGER.name):
+        assert (
+            gen._maybe_generate_block_draft(
+                rt,
+                [1, 2, 3, 4],
+                sampler=SamplerConfig(temperature=1.0, top_p=0.95, top_k=20),
+                **{
+                    **base_kwargs,
+                    "speculation_mode": "auto",
+                    "smode_session": object(),
+                    "constraint": object(),
+                },
+            )
+            is None
+        )
+    assert any(
+        "block_draft_bypass_structured_output=1" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+def test_r3_p1_inkling_and_gemma_early_returns_stamp_speculation_route(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import mtplx.backends.gemma4_assistant as g4_mod
+    import mtplx.models.inkling.generation as ink_mod
+
+    # Inkling: requested block-drafter with presence_penalty falls back to DSpark -> executed "mtp".
+    def _fake_ink_dspark(_rt, _prompt_ids, **_kw):
+        st = gen.GenerationStats(
+            mode="mtp",
+            generated_tokens=2,
+            elapsed_s=0.1,
+            tok_s=20.0,
+            inkling_target_draw="device_ratio",
+            inkling_draft_sampling={"drafter": "dspark"},
+        )
+        return gen.GenerationOutput(tokens=[1, 2], text="ok", stats=st)
+
+    monkeypatch.setattr(ink_mod, "generate", _fake_ink_dspark)
+    ink_rt = SimpleNamespace(
+        backend_id="inkling2_loop",
+        mtp_enabled=True,
+        dflash2=object(),
+        model_path="/models/inkling",
+    )
+    with caplog.at_level(logging.WARNING, logger=gen._FALLBACK_LOGGER.name):
+        ink_out = gen.generate_mtpk(
+            ink_rt,
+            [1, 2, 3],
+            max_tokens=2,
+            sampler=SamplerConfig(temperature=1.0, presence_penalty=0.5),
+            speculative_depth=3,
+            speculation_mode="block-drafter",
+        )
+    assert ink_out.stats.requested_speculation_mode == "block-drafter"
+    assert ink_out.stats.executed_speculation_mode == "mtp"
+    assert ink_out.stats.decline_counters == {"block_draft_bypass_penalties": 1}
+    assert ink_out.stats.top_decline_reason == "block_draft_bypass_penalties"
+    assert ink_out.stats.v3_runtime_receipt["requested_speculation_mode"] == "block-drafter"
+    assert ink_out.stats.v3_runtime_receipt["executed_speculation_mode"] == "mtp"
+    assert any("block_draft_bypass_penalties=1" in r.getMessage() for r in caplog.records)
+
+    # Inkling: when dflash2 actually ran, executed_speculation_mode is "block-drafter".
+    def _fake_ink_dflash2(_rt, _prompt_ids, **_kw):
+        st = gen.GenerationStats(
+            mode="mtp",
+            generated_tokens=2,
+            elapsed_s=0.1,
+            tok_s=20.0,
+            inkling_target_draw="dflash2_tree_verify",
+            inkling_draft_sampling={"drafter": "dflash2"},
+        )
+        return gen.GenerationOutput(tokens=[1, 2], text="ok", stats=st)
+
+    monkeypatch.setattr(ink_mod, "generate", _fake_ink_dflash2)
+    ink_bd_out = gen.generate_mtpk(
+        ink_rt,
+        [1, 2, 3],
+        max_tokens=2,
+        sampler=SamplerConfig(temperature=1.0),
+        speculative_depth=3,
+        speculation_mode="block-drafter",
+    )
+    assert ink_bd_out.stats.requested_speculation_mode == "block-drafter"
+    assert ink_bd_out.stats.executed_speculation_mode == "block-drafter"
+    assert ink_bd_out.stats.decline_counters == {}
+
+    # Gemma 4 assistant (generate_mtpk) & AR (generate_ar) both stamp routes cleanly.
+    def _fake_g4_assist(_rt, _prompt_ids, **_kw):
+        st = gen.GenerationStats(mode="mtpk", generated_tokens=2, elapsed_s=0.1, tok_s=20.0)
+        return gen.GenerationOutput(tokens=[3, 4], text="ok", stats=st)
+
+    def _fake_g4_ar(_rt, _prompt_ids, **_kw):
+        st = gen.GenerationStats(mode="ar", generated_tokens=2, elapsed_s=0.1, tok_s=20.0)
+        return gen.GenerationOutput(tokens=[3, 4], text="ok", stats=st)
+
+    monkeypatch.setattr(g4_mod, "generate_gemma4_assistant", _fake_g4_assist)
+    monkeypatch.setattr(g4_mod, "generate_gemma4_ar", _fake_g4_ar)
+    g4_rt = SimpleNamespace(
+        backend_id="gemma4_assistant",
+        mtp_enabled=True,
+        config=SimpleNamespace(draft_block_size=4),
+        model_path="/models/gemma4",
+    )
+    g4_mtp = gen.generate_mtpk(
+        g4_rt,
+        [1, 2, 3],
+        max_tokens=2,
+        sampler=SamplerConfig(temperature=1.0),
+        speculative_depth=3,
+        speculation_mode="block-drafter",
+    )
+    assert g4_mtp.stats.requested_speculation_mode == "block-drafter"
+    assert g4_mtp.stats.executed_speculation_mode == "mtp"
+    assert g4_mtp.stats.decline_counters == {"block_draft_bypass_backend": 1}
+    assert g4_mtp.stats.v3_runtime_receipt["executed_speculation_mode"] == "mtp"
+
+    g4_ar = gen.generate_ar(
+        g4_rt,
+        [1, 2, 3],
+        max_tokens=2,
+        sampler=SamplerConfig(temperature=1.0),
+        speculation_mode="auto",
+    )
+    assert g4_ar.stats.requested_speculation_mode == "auto"
+    assert g4_ar.stats.executed_speculation_mode == "ar"
+    assert g4_ar.stats.v3_runtime_receipt["requested_speculation_mode"] == "auto"
+    assert g4_ar.stats.v3_runtime_receipt["executed_speculation_mode"] == "ar"
+
+
+def test_r3_p1_cancelled_block_prefill_reports_completed_chunks_and_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import mtplx.block_draft as bd_pkg
+    from mtplx.block_draft import serve_loop
+
+    # 1) Direct generate_block_draft: cancel after 1x 4,096-tok chunk on a 4,500-tok prompt.
+    class _FakeAdapter:
+        def __init__(self, *_a, **_kw) -> None:
+            self.rope_delta = None
+            self.prefill_chunks_total = 0
+            self.prefill_chunks_tap_skipped = 0
+            self.prefill_chunks_logits_dropped = 0
+            self.prefill_tap_rows_captured = 0
+            self.prefill_tap_rows_skipped = 0
+            self.prefill_tokens_completed = 0
+
+        def prefill(self, prompt_ids, *, abort_check=None, **_kw):
+            self.prefill_chunks_total = 1
+            self.prefill_chunks_logits_dropped = 1
+            self.prefill_chunks_tap_skipped = 1
+            self.prefill_tap_rows_skipped = 4096
+            self.prefill_tokens_completed = 4096
+            if abort_check is not None and abort_check():
+                raise serve_loop._BlockDraftAborted()
+            raise AssertionError("expected abort_check to trigger cancellation")
+
+    real_adapter_cls = serve_loop.BlockDraftTargetAdapter
+    monkeypatch.setattr(serve_loop, "BlockDraftTargetAdapter", _FakeAdapter)
+    fake_drafter = SimpleNamespace(
+        spec=SimpleNamespace(
+            tap_layers=(1,),
+            block_size=8,
+            drafts_per_block=7,
+            context_window=2048,
+            head=SimpleNamespace(value="pairwise"),
+            vocab_size=32,
+        ),
+        quantization_info={"bits": 4},
+    )
+    fake_rt = SimpleNamespace(
+        model=SimpleNamespace(),
+        tokenizer=SimpleNamespace(decode=lambda toks: "", eos_token_id=None, pad_token_id=None),
+        contract=SimpleNamespace(base_hidden_variant="post_norm"),
+        mtp_enabled=True,
+        model_path=str(tmp_path),
+        diagnostic_counters={},
+    )
+    bd_res = serve_loop.generate_block_draft(
+        fake_rt,
+        list(range(4500)),
+        drafter_rt=fake_drafter,
+        sampler=SamplerConfig(temperature=0.0),
+        max_tokens=16,
+        abort_check=lambda: True,
+    )
+    assert bd_res.finish_reason == "cancelled"
+    assert bd_res.generated_tokens == 0
+    assert bd_res.extra["prefill_cancelled"] is True
+    assert bd_res.extra["prefill_total_steps"] == 1
+    assert bd_res.extra["prefill_tokens_completed"] == 4096
+    assert bd_res.extra["prefill_capture_skip"]["chunks_total"] == 1
+
+    # 2) Exercise real BlockDraftTargetAdapter.prefill chunk accounting on mid-prompt abort.
+    adapter = real_adapter_cls.__new__(real_adapter_cls)
+    adapter.rt = fake_rt
+    adapter.text_model = SimpleNamespace()
+    adapter.inner = SimpleNamespace(embed_tokens=lambda x: x)
+    adapter.tap_layers = ()
+    adapter.tap_capture_mode = "next_attn_hc"
+    adapter.vision_splice = None
+    adapter.smode_session = None
+    adapter._has_ssd_ple = False
+    adapter._vision_scope_factory = serve_loop.contextlib.nullcontext
+    monkeypatch.setattr(serve_loop, "_make_prefill_cache", lambda *_a, **_kw: [])
+    monkeypatch.setattr(serve_loop, "_resolve_prefill_chunk_size", lambda _total: 4096)
+    monkeypatch.setattr(
+        serve_loop,
+        "_forward_prefill_chunk",
+        lambda *_a, **_kw: mx.zeros((1, 1, 8), dtype=mx.float32),
+    )
+    checks = iter([False, True])
+    with pytest.raises(serve_loop._BlockDraftAborted):
+        adapter.prefill(
+            list(range(4500)),
+            tail=0,
+            reserve_tokens=16,
+            abort_check=lambda: next(checks),
+        )
+    assert adapter.prefill_chunks_total == 1
+    assert adapter.prefill_tokens_completed == 4096
+
+    # 3) _maybe_generate_block_draft propagates completed chunks and does NOT mark 4,500 complete.
+    bd_dir = tmp_path / "bd-cancel"
+    bd_dir.mkdir()
+    monkeypatch.setattr(bd_pkg, "resolve_block_drafter_path", lambda _mp: bd_dir)
+    monkeypatch.setattr(bd_pkg, "load_or_cached_block_drafter", lambda _rt, _p: fake_drafter)
+    monkeypatch.setattr(bd_pkg, "generate_block_draft", lambda *_a, **_kw: bd_res)
+    events: list[dict[str, Any]] = []
+    out = gen._maybe_generate_block_draft(
+        fake_rt,
+        list(range(4500)),
+        mode="mtp",
+        max_tokens=16,
+        sampler=SamplerConfig(temperature=0.0),
+        seed=0,
+        stop_token_ids=set(),
+        token_callback=None,
+        prefill_callback=events.append,
+        vision_splice=None,
+        smode_session=object(),
+        constraint=None,
+        first_token_logprobs_top_k=None,
+        speculation_mode="block-drafter",
+    )
+    assert out is not None
+    assert out.finish_reason == "cancelled"
+    assert out.stats.prefill_chunks == 1
+    assert out.stats.prefill_total_steps == 1
+    assert out.stats.prefill_native_pct == 0.0
+    assert out.stats.new_prefill_tokens == 4096
+    assert out.stats.v3_runtime_receipt["prefill_total_steps"] == 1
+    assert len(events) == 1
+    assert events[0]["phase"] == "cancelled"
+    assert events[0]["tokens_done"] == 4096
+    assert events[0]["tokens_total"] == 4500
+    assert events[0]["new_prefill_tokens"] == 4096

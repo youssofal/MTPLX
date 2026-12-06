@@ -160,11 +160,13 @@ def _dotted_name(node: ast.AST) -> str | None:
     return None
 
 
-def _collect_subprocess_aliases(tree: ast.Module) -> tuple[set[str], set[str], set[str], set[str]]:
+def _collect_subprocess_aliases(
+    tree: ast.Module,
+) -> tuple[set[str], set[str], set[str], dict[str, str]]:
     sp_mods = {"subprocess"}
     os_mods = {"os"}
     aio_mods = {"asyncio"}
-    direct_fns: set[str] = set()
+    direct_fns: dict[str, str] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -180,67 +182,131 @@ def _collect_subprocess_aliases(tree: ast.Module) -> tuple[set[str], set[str], s
             for alias in node.names:
                 bound = alias.asname or alias.name
                 if mod == "subprocess" and alias.name in _SUBPROCESS_FUNCS:
-                    direct_fns.add(bound)
+                    direct_fns[bound] = f"subprocess.{alias.name}"
                 elif mod == "os" and alias.name == "system":
-                    direct_fns.add(bound)
+                    direct_fns[bound] = "os.system"
                 elif mod == "asyncio" and alias.name in _ASYNCIO_SUBPROCESS_FUNCS:
-                    direct_fns.add(bound)
+                    direct_fns[bound] = f"asyncio.{alias.name}"
     return sp_mods, os_mods, aio_mods, direct_fns
 
 
-def _is_subprocess_call(
+def _subprocess_call_target(
     call: ast.Call,
     sp_mods: set[str],
     os_mods: set[str],
     aio_mods: set[str],
-    direct_fns: set[str],
-) -> bool:
+    direct_fns: dict[str, str],
+) -> str | None:
     func = call.func
     if isinstance(func, ast.Name) and func.id in direct_fns:
-        return True
+        return direct_fns[func.id]
     if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
         mod, attr = func.value.id, func.attr
         if mod in sp_mods and attr in _SUBPROCESS_FUNCS:
-            return True
+            return f"subprocess.{attr}"
         if mod in os_mods and attr == "system":
-            return True
+            return "os.system"
         if mod in aio_mods and attr in _ASYNCIO_SUBPROCESS_FUNCS:
-            return True
-    return False
+            return f"asyncio.{attr}"
+    return None
 
 
-def _call_mocks_subprocess(
+def _canonical_patch_target(raw_target: str) -> str | None:
+    target = raw_target.strip()
+    if target == "os.system":
+        return "os.system"
+    if target in ("asyncio.create_subprocess_exec", "asyncio.create_subprocess_shell"):
+        return target
+    if target.startswith("subprocess."):
+        attr = target.split(".", 1)[1]
+        if attr in _SUBPROCESS_FUNCS:
+            return f"subprocess.{attr}"
+    return None
+
+
+def _object_patch_target(
+    obj: ast.AST,
+    attr_node: ast.AST,
+    sp_mods: set[str],
+    os_mods: set[str],
+    aio_mods: set[str],
+) -> str | None:
+    if not (
+        isinstance(obj, ast.Name)
+        and isinstance(attr_node, ast.Constant)
+        and isinstance(attr_node.value, str)
+    ):
+        return None
+    attr = attr_node.value.strip()
+    if obj.id in sp_mods and attr in _SUBPROCESS_FUNCS:
+        return f"subprocess.{attr}"
+    if obj.id in os_mods and attr == "system":
+        return "os.system"
+    if obj.id in aio_mods and attr in _ASYNCIO_SUBPROCESS_FUNCS:
+        return f"asyncio.{attr}"
+    return None
+
+
+def _patch_call_targets(
     call: ast.Call, sp_mods: set[str], os_mods: set[str], aio_mods: set[str]
-) -> bool:
+) -> frozenset[str]:
+    """Return canonical subprocess target(s) for a mock.patch / patch.object call."""
     callee = _dotted_name(call.func) or ""
     args = call.args
-    if callee.endswith(".setattr") and len(args) >= 2:
-        first = args[0]
-        if isinstance(first, ast.Name):
-            if first.id in sp_mods:
-                return True
-            if first.id in os_mods and isinstance(args[1], ast.Constant) and args[1].value == "system":
-                return True
-            if first.id in aio_mods and isinstance(args[1], ast.Constant) and args[1].value in _ASYNCIO_SUBPROCESS_FUNCS:
-                return True
-        if isinstance(first, ast.Constant) and isinstance(first.value, str):
-            target = first.value.strip()
-            if any(target.startswith(pfx) for pfx in _PATCH_TARGET_PREFIXES):
-                return True
-    if callee in ("patch", "mock.patch", "unittest.mock.patch") and args:
-        if isinstance(args[0], ast.Constant) and isinstance(args[0].value, str):
-            target = args[0].value.strip()
-            if any(target.startswith(pfx) for pfx in _PATCH_TARGET_PREFIXES):
-                return True
-    if callee in ("patch.object", "mock.patch.object", "unittest.mock.patch.object") and len(args) >= 2:
-        first = args[0]
-        if isinstance(first, ast.Name) and (
-            first.id in sp_mods
-            or (first.id in os_mods and isinstance(args[1], ast.Constant) and args[1].value == "system")
-            or (first.id in aio_mods and isinstance(args[1], ast.Constant) and args[1].value in _ASYNCIO_SUBPROCESS_FUNCS)
-        ):
-            return True
-    return False
+    if callee in ("patch", "mock.patch", "unittest.mock.patch"):
+        target_node = args[0] if args else next(
+            (kw.value for kw in call.keywords if kw.arg == "target"), None
+        )
+        if isinstance(target_node, ast.Constant) and isinstance(target_node.value, str):
+            canon = _canonical_patch_target(target_node.value)
+            if canon is not None:
+                return frozenset({canon})
+    if callee in ("patch.object", "mock.patch.object", "unittest.mock.patch.object"):
+        obj_node = args[0] if len(args) >= 1 else next(
+            (kw.value for kw in call.keywords if kw.arg == "target"), None
+        )
+        attr_node = args[1] if len(args) >= 2 else next(
+            (kw.value for kw in call.keywords if kw.arg == "attribute"), None
+        )
+        if obj_node is not None and attr_node is not None:
+            canon = _object_patch_target(obj_node, attr_node, sp_mods, os_mods, aio_mods)
+            if canon is not None:
+                return frozenset({canon})
+    return frozenset()
+
+
+def _immediate_mock_targets(
+    call: ast.Call,
+    sp_mods: set[str],
+    os_mods: set[str],
+    aio_mods: set[str],
+    pending_patchers: dict[str, frozenset[str]],
+) -> frozenset[str]:
+    """Targets immediately activated by setattr(...) or patch(...).start()."""
+    callee = _dotted_name(call.func) or ""
+    args = call.args
+    if callee.endswith(".setattr"):
+        if len(args) >= 2:
+            canon = _object_patch_target(args[0], args[1], sp_mods, os_mods, aio_mods)
+            if canon is not None:
+                return frozenset({canon})
+        if args and isinstance(args[0], ast.Constant) and isinstance(args[0].value, str):
+            canon = _canonical_patch_target(args[0].value)
+            if canon is not None:
+                return frozenset({canon})
+        return frozenset()
+    if (
+        isinstance(call.func, ast.Attribute)
+        and call.func.attr == "start"
+        and not args
+        and not call.keywords
+    ):
+        owner = call.func.value
+        if isinstance(owner, ast.Call):
+            return _patch_call_targets(owner, sp_mods, os_mods, aio_mods)
+        if isinstance(owner, ast.Name):
+            return pending_patchers.get(owner.id, frozenset())
+    return frozenset()
 
 
 def _find_unguarded_python_thermalforge_calls(text: str, rel: pathlib.Path) -> list[str]:
@@ -255,79 +321,153 @@ def _find_unguarded_python_thermalforge_calls(text: str, rel: pathlib.Path) -> l
 
     sp_mods, os_mods, aio_mods, direct_fns = _collect_subprocess_aliases(tree)
 
-    def _scan_expr(expr: ast.AST | None, guarded: bool) -> None:
+    def _scan_expr(expr: ast.AST | None, guarded: frozenset[str]) -> None:
         if expr is None:
             return
         for node in ast.walk(expr):
-            if isinstance(node, ast.Call) and _is_subprocess_call(
-                node, sp_mods, os_mods, aio_mods, direct_fns
+            if not isinstance(node, ast.Call):
+                continue
+            target = _subprocess_call_target(node, sp_mods, os_mods, aio_mods, direct_fns)
+            if target is None or "*" in guarded or target in guarded:
+                continue
+            if any(
+                _node_mentions_token(arg, "thermalforge")
+                for arg in (*node.args, *(kw.value for kw in node.keywords))
             ):
-                if not guarded and any(
-                    _node_mentions_token(arg, "thermalforge")
-                    for arg in (*node.args, *(kw.value for kw in node.keywords))
-                ):
-                    hits.append(
-                        f"{rel}:{node.lineno}: unguarded thermalforge subprocess call"
-                    )
+                hits.append(
+                    f"{rel}:{node.lineno}: unguarded thermalforge subprocess call ({target})"
+                )
 
-    def _scan_block(stmts: list[ast.stmt], guarded: bool, *, in_function: bool) -> None:
+    def _scan_block(
+        stmts: list[ast.stmt],
+        guarded: frozenset[str],
+        *,
+        in_function: bool,
+        pending: dict[str, frozenset[str]] | None = None,
+    ) -> None:
         cur_guarded = guarded
+        cur_pending = dict(pending) if pending else {}
         for stmt in stmts:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 # Sibling module/class functions start unguarded; nested helpers inside
                 # an already-patched test function inherit that test's active patch state.
-                fn_guarded = cur_guarded if in_function else False
+                fn_guarded = cur_guarded if in_function else frozenset()
                 for dec in stmt.decorator_list:
                     _scan_expr(dec, cur_guarded)
-                    if isinstance(dec, ast.Call) and _call_mocks_subprocess(
-                        dec, sp_mods, os_mods, aio_mods
-                    ):
-                        fn_guarded = True
-                _scan_block(stmt.body, fn_guarded, in_function=True)
+                    if isinstance(dec, ast.Call):
+                        fn_guarded |= _patch_call_targets(dec, sp_mods, os_mods, aio_mods)
+                _scan_block(
+                    stmt.body,
+                    fn_guarded,
+                    in_function=True,
+                    pending=cur_pending if in_function else None,
+                )
             elif isinstance(stmt, ast.ClassDef):
                 for dec in stmt.decorator_list:
                     _scan_expr(dec, cur_guarded)
-                _scan_block(stmt.body, False, in_function=False)
+                _scan_block(stmt.body, frozenset(), in_function=False)
             elif isinstance(stmt, (ast.With, ast.AsyncWith)):
                 with_guarded = cur_guarded
                 for item in stmt.items:
                     _scan_expr(item.context_expr, with_guarded)
-                    if isinstance(item.context_expr, ast.Call) and _call_mocks_subprocess(
-                        item.context_expr, sp_mods, os_mods, aio_mods
-                    ):
-                        with_guarded = True
-                _scan_block(stmt.body, with_guarded, in_function=in_function)
+                    if isinstance(item.context_expr, ast.Call):
+                        with_guarded |= _patch_call_targets(
+                            item.context_expr, sp_mods, os_mods, aio_mods
+                        )
+                    elif isinstance(item.context_expr, ast.Name):
+                        with_guarded |= cur_pending.get(item.context_expr.id, frozenset())
+                _scan_block(
+                    stmt.body, with_guarded, in_function=in_function, pending=cur_pending
+                )
             elif isinstance(stmt, ast.If):
                 _scan_expr(stmt.test, cur_guarded)
-                branch_guarded = cur_guarded or _node_mentions_token(
-                    stmt.test, "mtplx_thermalforge_forbid_live"
+                branch_guarded = (
+                    cur_guarded | {"*"}
+                    if _node_mentions_token(stmt.test, "mtplx_thermalforge_forbid_live")
+                    else cur_guarded
                 )
-                _scan_block(stmt.body, branch_guarded, in_function=in_function)
-                _scan_block(stmt.orelse, cur_guarded, in_function=in_function)
+                _scan_block(
+                    stmt.body, branch_guarded, in_function=in_function, pending=cur_pending
+                )
+                _scan_block(
+                    stmt.orelse, cur_guarded, in_function=in_function, pending=cur_pending
+                )
             elif isinstance(stmt, (ast.For, ast.AsyncFor)):
                 _scan_expr(stmt.iter, cur_guarded)
-                _scan_block(stmt.body, cur_guarded, in_function=in_function)
-                _scan_block(stmt.orelse, cur_guarded, in_function=in_function)
+                _scan_block(
+                    stmt.body, cur_guarded, in_function=in_function, pending=cur_pending
+                )
+                _scan_block(
+                    stmt.orelse, cur_guarded, in_function=in_function, pending=cur_pending
+                )
             elif isinstance(stmt, ast.While):
                 _scan_expr(stmt.test, cur_guarded)
-                _scan_block(stmt.body, cur_guarded, in_function=in_function)
-                _scan_block(stmt.orelse, cur_guarded, in_function=in_function)
+                _scan_block(
+                    stmt.body, cur_guarded, in_function=in_function, pending=cur_pending
+                )
+                _scan_block(
+                    stmt.orelse, cur_guarded, in_function=in_function, pending=cur_pending
+                )
             elif isinstance(stmt, ast.Try):
-                _scan_block(stmt.body, cur_guarded, in_function=in_function)
+                _scan_block(
+                    stmt.body, cur_guarded, in_function=in_function, pending=cur_pending
+                )
                 for handler in stmt.handlers:
-                    _scan_block(handler.body, cur_guarded, in_function=in_function)
-                _scan_block(stmt.orelse, cur_guarded, in_function=in_function)
-                _scan_block(stmt.finalbody, cur_guarded, in_function=in_function)
+                    _scan_block(
+                        handler.body, cur_guarded, in_function=in_function, pending=cur_pending
+                    )
+                _scan_block(
+                    stmt.orelse, cur_guarded, in_function=in_function, pending=cur_pending
+                )
+                _scan_block(
+                    stmt.finalbody, cur_guarded, in_function=in_function, pending=cur_pending
+                )
             elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
                 _scan_expr(stmt.value, cur_guarded)
-                if in_function and _call_mocks_subprocess(
-                    stmt.value, sp_mods, os_mods, aio_mods
-                ):
-                    cur_guarded = True
+                if in_function:
+                    cur_guarded |= _immediate_mock_targets(
+                        stmt.value, sp_mods, os_mods, aio_mods, cur_pending
+                    )
+                    func = stmt.value.func
+                    if (
+                        isinstance(func, ast.Attribute)
+                        and func.attr == "stop"
+                        and isinstance(func.value, ast.Name)
+                        and func.value.id in cur_pending
+                    ):
+                        cur_guarded = (cur_guarded - cur_pending[func.value.id]) | guarded
+            elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                _scan_expr(stmt.value, cur_guarded)
+                if in_function and isinstance(stmt.value, ast.Call):
+                    name = stmt.targets[0].id
+                    imm = _immediate_mock_targets(
+                        stmt.value, sp_mods, os_mods, aio_mods, cur_pending
+                    )
+                    if imm:
+                        cur_guarded |= imm
+                    deferred = _patch_call_targets(stmt.value, sp_mods, os_mods, aio_mods)
+                    if deferred:
+                        cur_pending[name] = deferred
+                    else:
+                        cur_pending.pop(name, None)
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                _scan_expr(stmt.value, cur_guarded)
+                if in_function and isinstance(stmt.value, ast.Call):
+                    name = stmt.target.id
+                    imm = _immediate_mock_targets(
+                        stmt.value, sp_mods, os_mods, aio_mods, cur_pending
+                    )
+                    if imm:
+                        cur_guarded |= imm
+                    deferred = _patch_call_targets(stmt.value, sp_mods, os_mods, aio_mods)
+                    if deferred:
+                        cur_pending[name] = deferred
+                    else:
+                        cur_pending.pop(name, None)
             else:
                 _scan_expr(stmt, cur_guarded)
 
-    _scan_block(tree.body, False, in_function=False)
+    _scan_block(tree.body, frozenset(), in_function=False)
     return hits
 
 

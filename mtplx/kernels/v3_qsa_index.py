@@ -35,6 +35,7 @@ import contextlib
 import logging
 import math
 import os
+import weakref
 from contextvars import ContextVar
 from functools import lru_cache
 from typing import Any, Iterator, Literal, Optional
@@ -54,6 +55,7 @@ __all__ = [
     "MAX_METAL_GRID_TGS",
     "QSAV3Mode",
     "QsaRot8IndexAdapter",
+    "get_cache_rot8_adapter",
     "qsa_block_set_parity",
     "qsa_index_select",
     "qsa_oracle_fp32",
@@ -104,6 +106,7 @@ _ROUTE_COUNTERS: dict[str, int] = {
     "score_decode_vec": 0,
     "score_rot8": 0,
     "score_rot8_fallback": 0,
+    "score_rot8_traced_len": 0,
     "topk_single": 0,
     "topk_split_blocks": 0,
     "topk_large_k": 0,
@@ -118,6 +121,12 @@ def route_counters() -> dict[str, int]:
     """Return explicit V3 QSA indexer route engagement counters."""
 
     return dict(_ROUTE_COUNTERS)
+
+
+def _should_warn_rot8(count: int) -> bool:
+    """Log first decline and powers of two up to 64, then every 256 occurrences."""
+
+    return count <= 1 or (count <= 64 and (count & (count - 1)) == 0) or (count % 256 == 0)
 
 
 def reset_route_counters() -> None:
@@ -1520,32 +1529,63 @@ def qsa_score_v3(
         if use_rot8 is not None
         else (rot8_mirror is not None or smode_qsa_rot8_enabled())
     )
-    if want_rot8 and smode_qsa_rot8_supported(q, pooled, logical_blocks=logical_blocks):
-        try:
-            from mtplx.compile_state import in_compiled_step_body
-
-            can_run_rot8 = (rot8_mirror is not None) or (not in_compiled_step_body())
-        except Exception:
-            can_run_rot8 = True
-        if can_run_rot8:
-            try:
-                return qsa_score_rot8(
-                    q,
-                    pooled,
-                    pos_start=pos_start,
-                    compress_ratio=compress_ratio,
-                    logical_blocks=logical_blocks,
-                    rot8_mirror=rot8_mirror,
+    if want_rot8:
+        d_q = int(q.shape[3])
+        d_p = int(pooled.shape[2])
+        n_cap = int(pooled.shape[1])
+        resolved_lb = _resolve_logical_blocks_int(logical_blocks, n_cap)
+        if resolved_lb is None and d_q in _ROT8_HEAD_DIMS and d_p == d_q:
+            _ROUTE_COUNTERS["score_rot8_traced_len"] += 1
+            _ROUTE_COUNTERS["score_rot8_fallback"] += 1
+            _ROUTE_COUNTERS["capability_declined"] += 1
+            cnt = _ROUTE_COUNTERS["score_rot8_traced_len"]
+            if _should_warn_rot8(cnt):
+                _LOG.warning(
+                    "[mtplx] S-Mode QSA rotated INT8 scorer declined "
+                    "(traced logical_blocks tensor cannot sync QsaRot8Mirror; count=%d); "
+                    "falling back to exact pooled scorer",
+                    cnt,
                 )
-            except Exception as exc:
+        elif smode_qsa_rot8_supported(q, pooled, logical_blocks=resolved_lb):
+            try:
+                from mtplx.compile_state import in_compiled_step_body
+
+                can_run_rot8 = (rot8_mirror is not None) or (not in_compiled_step_body())
+            except Exception:
+                can_run_rot8 = True
+            if not can_run_rot8:
                 _ROUTE_COUNTERS["score_rot8_fallback"] += 1
                 _ROUTE_COUNTERS["capability_declined"] += 1
-                _LOG.warning(
-                    "[mtplx] S-Mode QSA rotated INT8 scorer declined (%s: %s); "
-                    "falling back to exact pooled scorer",
-                    type(exc).__name__,
-                    exc,
-                )
+                cnt = _ROUTE_COUNTERS["score_rot8_fallback"]
+                if _should_warn_rot8(cnt):
+                    _LOG.warning(
+                        "[mtplx] S-Mode QSA rotated INT8 scorer declined "
+                        "(compiled step body without persistent rot8_mirror; count=%d); "
+                        "falling back to exact pooled scorer",
+                        cnt,
+                    )
+            else:
+                try:
+                    return qsa_score_rot8(
+                        q,
+                        pooled,
+                        pos_start=pos_start,
+                        compress_ratio=compress_ratio,
+                        logical_blocks=resolved_lb,
+                        rot8_mirror=rot8_mirror,
+                    )
+                except Exception as exc:
+                    _ROUTE_COUNTERS["score_rot8_fallback"] += 1
+                    _ROUTE_COUNTERS["capability_declined"] += 1
+                    cnt = _ROUTE_COUNTERS["score_rot8_fallback"]
+                    if _should_warn_rot8(cnt):
+                        _LOG.warning(
+                            "[mtplx] S-Mode QSA rotated INT8 scorer declined (%s: %s; count=%d); "
+                            "falling back to exact pooled scorer",
+                            type(exc).__name__,
+                            exc,
+                            cnt,
+                        )
 
     S, H, D = (int(d) for d in q.shape[1:])
     N = int(pooled.shape[1])
@@ -2211,6 +2251,63 @@ class QsaRot8IndexAdapter:
         elif out_n < m_blocks:
             scores = scores[:, :out_n]
         return scores
+
+
+def get_cache_rot8_adapter(
+    cache: Any,
+    *,
+    layer: Any | None = None,
+    layer_key: Any = None,
+    head_dim: int,
+    indexer_n_heads: int = 4,
+    dtype: Any | None = None,
+    profile: Any | None = None,
+    model_type: str = "qwen4_moe",
+) -> Optional[QsaRot8IndexAdapter]:
+    """Return a cache-retained :class:`QsaRot8IndexAdapter` for incremental mirroring.
+
+    Keyed on ``(layer_key, head_dim, indexer_n_heads, dtype)`` inside
+    ``cache._rot8_adapters`` and validated against ``cache._rot8_generation``,
+    active S-Mode profile, and a weakref to ``layer`` (when weakrefable) so a
+    new cache, restored snapshot, rollback, or replaced layer resets cleanly
+    while consecutive appends quantize only newly committed blocks.
+    """
+    hd = int(head_dim)
+    if cache is None or hd not in _ROT8_HEAD_DIMS:
+        return None
+    eff_profile = profile if profile is not None else _SMODE_QSA_ROT8_PROFILE.get()
+    gen = int(getattr(cache, "_rot8_generation", 0) or 0)
+    adapters = getattr(cache, "_rot8_adapters", None)
+    if not isinstance(adapters, dict):
+        adapters = {}
+        try:
+            setattr(cache, "_rot8_adapters", adapters)
+        except (AttributeError, TypeError):
+            return None
+    l_key = id(layer) if (layer_key is None and layer is not None) else layer_key
+    key = (l_key, hd, max(1, int(indexer_n_heads)), dtype)
+    entry = adapters.get(key)
+    if entry is not None:
+        adapter, saved_gen, saved_prof, layer_ref = entry
+        same_layer = layer is None or layer_ref is None or layer_ref() is layer
+        same_prof = saved_prof is eff_profile or saved_prof == eff_profile
+        if saved_gen == gen and same_prof and same_layer:
+            return adapter
+        adapter.reset()
+    layer_ref = None
+    if layer is not None:
+        try:
+            layer_ref = weakref.ref(layer)
+        except TypeError:
+            layer_ref = None
+    adapter = QsaRot8IndexAdapter(
+        head_dim=hd,
+        profile=eff_profile,
+        model_type=model_type,
+        indexer_n_heads=indexer_n_heads,
+    )
+    adapters[key] = (adapter, gen, eff_profile, layer_ref)
+    return adapter
 
 
 def qsa_score_rot8(

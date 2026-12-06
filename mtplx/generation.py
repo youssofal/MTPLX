@@ -8159,6 +8159,7 @@ def _restore_near_prefix_prompt_state(
 
         prefix_restore = None
         cache_restore_time_s = 0.0
+        bank_served: dict[str, Any] = {}
         restore_entry_prefix_cache = getattr(
             session_bank, "restore_entry_prefix_cache", None
         )
@@ -8174,7 +8175,6 @@ def _restore_near_prefix_prompt_state(
                 if getattr(entry, "cache_ref", None) is not None
                 else ["clone"]
             )
-            bank_served: dict[str, Any] = {}
             for restore_mode in restore_modes:
                 # Fresh dict per attempt: a failed reference attempt must not
                 # pollute the successful clone attempt's telemetry. Only the
@@ -8243,10 +8243,12 @@ def _restore_near_prefix_prompt_state(
         restore_point = int(restore_point)
         boundary_restore = boundary_hidden is not None or restore_point < matched
         use_bank_boundary = getattr(rt, "session_restore_uses_bank_boundary", False)
-        if use_bank_boundary:
-            # This runtime's window and draft checkpoints include the last token even
-            # when the read kept no hidden tensor. Replaying that token duplicates a row.
-            boundary_restore = bank_served.get("boundary_used", boundary_restore)
+        if "boundary_used" in bank_served and bank_served["boundary_used"] is not None:
+            # Whenever the bank reports a boundary checkpoint restore, its KV and
+            # recurrent states already include token restore_point - 1 even when no
+            # hidden tensor was retained (e.g. cycle history). Replaying that token
+            # duplicates a KV row and recurrent update.
+            boundary_restore = bool(bank_served["boundary_used"])
         served_truth: dict[str, Any] = {
             "entry_prefix_len": int(getattr(entry, "prefix_len", 0) or 0),
             "entry_token_hash": str(getattr(entry, "token_hash", "") or ""),
@@ -8288,7 +8290,7 @@ def _restore_near_prefix_prompt_state(
                 ),
             )
             if boundary_hidden is not None or (
-                use_bank_boundary and boundary_restore and storage_restore_mode == "reference_lease"
+                boundary_restore and storage_restore_mode == "reference_lease"
             )
             else None
         )
@@ -8327,7 +8329,7 @@ def _restore_near_prefix_prompt_state(
                 logits = None
                 hidden = boundary_hidden
                 repair_time = 0.0
-                if use_bank_boundary and chunk_started_s is None:
+                if chunk_started_s is None:
                     chunk_started_s = restore_started
             else:
                 started = time.perf_counter()
@@ -13676,6 +13678,55 @@ def _restore_block_draft_near_prefix(
     return None
 
 
+def _has_sampler_penalties(sampler: Any) -> bool:
+    if sampler is None:
+        return False
+    return (
+        float(getattr(sampler, "presence_penalty", 0.0) or 0.0) != 0.0
+        or float(getattr(sampler, "frequency_penalty", 0.0) or 0.0) != 0.0
+    )
+
+
+def _stamp_early_backend_speculation_route(
+    output: GenerationOutput,
+    *,
+    compute_mode: Any,
+    requested_speculation_mode: str,
+    executed_speculation_mode: str,
+    bypass_reason: str | None = None,
+    lane: str = "mtpk",
+) -> GenerationOutput:
+    stats = getattr(output, "stats", None)
+    if stats is None:
+        return output
+    stats.requested_speculation_mode = requested_speculation_mode
+    stats.executed_speculation_mode = executed_speculation_mode
+    declines = dict(getattr(stats, "decline_counters", None) or {})
+    if bypass_reason:
+        declines[bypass_reason] = declines.get(bypass_reason, 0) + 1
+        stats.decline_counters = declines
+        if not getattr(stats, "top_decline_reason", None):
+            stats.top_decline_reason = bypass_reason
+        _emit_request_fallback_warning(
+            {bypass_reason: 1},
+            draft_native_pct=getattr(stats, "draft_native_pct", None),
+            verify_native_pct=getattr(stats, "verify_native_pct", None),
+            native_round_pct=getattr(stats, "native_round_pct", None),
+            lane=lane,
+        )
+    receipt = dict(getattr(stats, "v3_runtime_receipt", None) or {})
+    receipt.setdefault("compute_mode", _compute_mode_label(compute_mode))
+    receipt["requested_speculation_mode"] = requested_speculation_mode
+    receipt["executed_speculation_mode"] = executed_speculation_mode
+    if declines:
+        receipt["decline_counters"] = dict(declines)
+        receipt["top_decline_reason"] = (
+            getattr(stats, "top_decline_reason", None) or bypass_reason
+        )
+    stats.v3_runtime_receipt = receipt
+    return output
+
+
 @_with_prefill_context_tokens
 @_with_inkling_attention_receipt
 @_with_inkling_convolution_receipt
@@ -13724,11 +13775,12 @@ def _maybe_generate_block_draft(
         return None
 
     explicit_bd = resolved_spec == "block-drafter"
-    auto_bd_loaded = (
-        resolved_spec == "auto"
-        and smode_active
-        and getattr(rt, "block_drafter", None) is not None
+    _bd_cache = getattr(rt, "_mtplx_block_drafter_cache", None)
+    _has_loaded_bd = getattr(rt, "block_drafter", None) is not None or (
+        isinstance(_bd_cache, Mapping)
+        and any(v is not None for v in _bd_cache.values())
     )
+    auto_bd_loaded = resolved_spec == "auto" and smode_active and _has_loaded_bd
     fallback_mode = (
         "ar" if (mode == "ar" or not getattr(rt, "mtp_enabled", True)) else "mtp"
     )
@@ -13766,6 +13818,9 @@ def _maybe_generate_block_draft(
         return None
     if client_controls(sampler):
         _note_bypass("client_controls")
+        return None
+    if _has_sampler_penalties(sampler):
+        _note_bypass("penalties")
         return None
     if bool(repetition_stop):
         _note_bypass("repetition_stop")
@@ -14077,14 +14132,30 @@ def _maybe_generate_block_draft(
                 except Exception:
                     pass
 
-    new_prefill_tokens = max(0, int(bd.prompt_tokens) - int(restored_length))
+    _bd_extra = bd.extra if isinstance(getattr(bd, "extra", None), Mapping) else {}
+    _bd_prefill_cancelled = bool(_bd_extra.get("prefill_cancelled")) or (
+        str(getattr(bd, "finish_reason", "")) == "cancelled"
+        and int(getattr(bd, "generated_tokens", 0) or 0) == 0
+    )
+    if _bd_prefill_cancelled:
+        _raw_done = _bd_extra.get("prefill_tokens_completed")
+        _tokens_done = (
+            max(int(restored_length), min(int(bd.prompt_tokens), int(_raw_done)))
+            if _raw_done is not None
+            else int(restored_length)
+        )
+        new_prefill_tokens = max(0, _tokens_done - int(restored_length))
+    else:
+        _tokens_done = int(bd.prompt_tokens)
+        new_prefill_tokens = max(0, int(bd.prompt_tokens) - int(restored_length))
     if prefill_callback is not None:
         try:
             prefill_callback(
                 {
-                    "phase": "completed",
+                    "phase": "cancelled" if _bd_prefill_cancelled else "completed",
                     "prefill_time_s": float(bd.prefill_s),
                     "prompt_tokens": int(bd.prompt_tokens),
+                    "tokens_done": int(_tokens_done),
                     "tokens_total": int(bd.prompt_tokens),
                     "cached_tokens": int(restored_length),
                     "new_prefill_tokens": int(new_prefill_tokens),
@@ -14101,7 +14172,6 @@ def _maybe_generate_block_draft(
     total_s = max(float(bd.total_s), 1e-9)
     decode_tok_s = float(bd.generated_tokens) / decode_s if bd.generated_tokens > 0 else 0.0
     e2e_tok_s = float(bd.generated_tokens) / total_s if bd.generated_tokens > 0 else 0.0
-    _bd_extra = bd.extra if isinstance(getattr(bd, "extra", None), Mapping) else {}
     _bd_pf_skip = _bd_extra.get("prefill_capture_skip")
     _bd_pf_chunks = (
         int(_bd_pf_skip.get("chunks_total") or 0)
@@ -14312,7 +14382,7 @@ def generate_ar(
                 kwargs["vision_splice"] = vision_splice
             return generate_gemma4_ar(*args, **kwargs)
 
-        return _dispatch_gemma4_ar(
+        _g4_ar_out = _dispatch_gemma4_ar(
             rt,
             prompt_ids,
             max_tokens=max_tokens,
@@ -14333,6 +14403,18 @@ def generate_ar(
             first_token_logprobs_top_k=first_token_logprobs_top_k,
             abort_check=abort_check,
             vision_splice=vision_splice,
+        )
+        return _stamp_early_backend_speculation_route(
+            _g4_ar_out,
+            compute_mode=_resolved_compute_mode,
+            requested_speculation_mode=_resolved_speculation_mode,
+            executed_speculation_mode="ar",
+            bypass_reason=(
+                "block_draft_bypass_ar_mode"
+                if _resolved_speculation_mode == "block-drafter"
+                else None
+            ),
+            lane="ar",
         )
     _v3_moe_stats, _v3_moe_base = _ensure_v3_moe_panel_fence(rt)
     _v3_dense_wiring_receipt = _ensure_v3_dense_wiring(rt, _resolved_compute_mode)
@@ -15866,7 +15948,7 @@ def generate_mtpk(
             if requested_block_size in {0, 3} and runtime_block_size > 0
             else requested_block_size
         )
-        return _dispatch_gemma4_assistant(
+        _g4_out = _dispatch_gemma4_assistant(
             rt,
             prompt_ids,
             max_tokens=max_tokens,
@@ -15891,6 +15973,23 @@ def generate_mtpk(
             abort_check=abort_check,
             vision_splice=vision_splice,
         )
+        _g4_executed = (
+            "ar"
+            if getattr(getattr(_g4_out, "stats", None), "mode", None) == "ar"
+            else "mtp"
+        )
+        return _stamp_early_backend_speculation_route(
+            _g4_out,
+            compute_mode=_resolved_compute_mode,
+            requested_speculation_mode=_resolved_speculation_mode,
+            executed_speculation_mode=_g4_executed,
+            bypass_reason=(
+                "block_draft_bypass_backend"
+                if _resolved_speculation_mode == "block-drafter"
+                else None
+            ),
+            lane="gemma4_assistant",
+        )
 
     if not rt.mtp_enabled:
         raise RuntimeError("generate_mtpk requires an MTP-enabled runtime")
@@ -15912,7 +16011,47 @@ def generate_mtpk(
         )
         if bool((trace_metadata or {}).get("warmup")):
             _inkling_kwargs["warmup"] = True
-        return generate(rt, prompt_ids, **_inkling_kwargs)
+        _ink_out = generate(rt, prompt_ids, **_inkling_kwargs)
+        _ink_stats = getattr(_ink_out, "stats", None)
+        _ink_draft_sampling = getattr(_ink_stats, "inkling_draft_sampling", None)
+        _ink_used_block = (
+            getattr(_ink_stats, "inkling_target_draw", None) == "dflash2_tree_verify"
+            or (
+                isinstance(_ink_draft_sampling, Mapping)
+                and _ink_draft_sampling.get("drafter") == "dflash2"
+            )
+        )
+        _ink_executed = (
+            "block-drafter"
+            if _ink_used_block
+            else ("ar" if getattr(_ink_stats, "mode", None) == "ar" else "mtp")
+        )
+        _ink_bypass: str | None = None
+        _ink_expect_block = _resolved_speculation_mode == "block-drafter" or (
+            _resolved_speculation_mode == "auto"
+            and _resolved_compute_mode != _V3ComputeMode.LOSSLESS
+            and getattr(rt, "dflash2", None) is not None
+        )
+        if _ink_expect_block and not _ink_used_block:
+            _ink_controls = client_controls(sampler)
+            if getattr(rt, "dflash2", None) is None:
+                _ink_bypass = "block_draft_bypass_no_drafter"
+            elif constraint is not None:
+                _ink_bypass = "block_draft_bypass_structured_output"
+            elif _has_sampler_penalties(sampler):
+                _ink_bypass = "block_draft_bypass_penalties"
+            elif _ink_controls and _ink_controls != ("min_p",):
+                _ink_bypass = "block_draft_bypass_client_controls"
+            else:
+                _ink_bypass = "block_draft_bypass_backend"
+        return _stamp_early_backend_speculation_route(
+            _ink_out,
+            compute_mode=_resolved_compute_mode,
+            requested_speculation_mode=_resolved_speculation_mode,
+            executed_speculation_mode=_ink_executed,
+            bypass_reason=_ink_bypass,
+            lane="inkling2_loop",
+        )
     _v3_moe_stats, _v3_moe_base = _ensure_v3_moe_panel_fence(rt)
     _v3_dense_wiring_receipt = _ensure_v3_dense_wiring(rt, _resolved_compute_mode)
     _smode_session = (

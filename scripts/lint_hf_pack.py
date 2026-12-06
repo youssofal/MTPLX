@@ -193,6 +193,7 @@ def scan_pack_vision_tensors(
             continue
         payload_bytes = file_size - 8 - header_size
         keys_in_shard: set[str] = set()
+        ranges_in_shard: list[tuple[int, int, str]] = []
         for key, info in header.items():
             if key == "__metadata__":
                 continue
@@ -216,6 +217,8 @@ def scan_pack_vision_tensors(
                 errors.append(
                     f"{shard.name}: out-of-bounds data_offsets {offsets!r} for {key} (payload={payload_bytes})"
                 )
+            elif offsets[1] > offsets[0]:
+                ranges_in_shard.append((offsets[0], offsets[1], key))
             dtype_nbytes = SAFETENSORS_DTYPE_NBYTES.get(dtype)
             if dtype_nbytes is None:
                 errors.append(f"{shard.name}: unknown dtype {raw_dtype!r} for {key}")
@@ -242,6 +245,16 @@ def scan_pack_vision_tensors(
                 if key in vision_map:
                     errors.append(f"duplicate_vision_tensor:{key}")
                 vision_map[key] = (dtype, shard.name)
+        ranges_in_shard.sort(key=lambda item: (item[0], item[1], item[2]))
+        prev_start, prev_end, prev_key = -1, -1, ""
+        for start, end, key in ranges_in_shard:
+            if prev_end > start:
+                errors.append(
+                    f"{shard.name}: overlapping data_offsets between "
+                    f"{prev_key} [{prev_start}, {prev_end}) and {key} [{start}, {end})"
+                )
+            if end > prev_end:
+                prev_start, prev_end, prev_key = start, end, key
         shard_keys[shard.name] = keys_in_shard
 
     index_path = pack_dir / "model.safetensors.index.json"

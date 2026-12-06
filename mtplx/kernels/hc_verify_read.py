@@ -116,6 +116,8 @@ _SUPPORTED_DTYPES = (mx.bfloat16, mx.float16)
 _STATE: dict[str, Any] = {
     "installed": False,
     "prequant_q8": False,
+    "q8_rows": None,
+    "q8_eager_rows": None,
     "disabled_reason": None,
     "rows": (),
     "eager_rows": {EAGER_VERIFY: (), EAGER_PLAIN: ()},
@@ -1256,9 +1258,19 @@ def _module_dtypes_match(module: Any, dtype) -> bool:
     return all(weight.dtype == dtype for weight in weights)
 
 
-def context_rows(context: Optional[str]) -> tuple[int, ...]:
-    """The widths proved for ``context``."""
+def context_rows(context: Optional[str], *, q8: bool = False) -> tuple[int, ...]:
+    """The widths proved for ``context`` (pass ``q8=True`` for pre-quantized Q8 verdicts)."""
 
+    if q8:
+        if context == COMPILED:
+            explicit = _STATE.get("q8_rows")
+            if explicit is not None:
+                return tuple(explicit)
+            return tuple(_STATE["rows"]) if _STATE["prequant_q8"] else ()
+        explicit_eager = _STATE.get("q8_eager_rows")
+        if explicit_eager is not None:
+            return tuple(explicit_eager.get(context, ()))
+        return tuple(_STATE["eager_rows"].get(context, ())) if _STATE["prequant_q8"] else ()
     if context == COMPILED:
         return tuple(_STATE["rows"])
     return tuple(_STATE["eager_rows"].get(context, ()))
@@ -1270,23 +1282,32 @@ def is_probing() -> bool:
     return bool(_PROBING[0])
 
 
-def serves(module: Any, dtype, rows: int, context: str = COMPILED) -> bool:
+def serves(
+    module: Any,
+    dtype,
+    rows: int,
+    context: str = COMPILED,
+    *,
+    q8: Optional[bool] = None,
+) -> bool:
     """True when this read was proved for ``rows`` rows of ``module`` in ``context``.
 
-    Accepts both unquantized BF16/FP16 mixers (proved against ``GemvWide``) and
-    pre-quantized affine ``8b/g64`` mixers carrying an attached
-    ``_q8_verify_pack`` (dispatched straight into ``hc_verify_read_q8`` without
-    re-quantization). Any quantized module lacking ``_q8_verify_pack`` or using
-    another bit/group geometry returns ``False`` and keeps the stock chain.
+    Tracks dense (``GemvWide``) and pre-quantized affine ``8b/g64`` (``q8=True``)
+    verdicts separately so a dense install (``prequant_q8=False``) never admits a
+    checkpoint-native Q8 layer into ``hc_verify_read_q8``. Any quantized module
+    lacking ``_q8_verify_pack``, lacking a Q8 verdict for ``(context, rows)``, or
+    using another bit/group geometry returns ``False`` and keeps the stock chain.
     """
 
-    if _PROBING[0] or not _STATE["installed"] or rows not in context_rows(context):
+    if _PROBING[0] or not _STATE["installed"]:
         return False
     if dtype != _STATE["dtype"]:
         return False
-    if getattr(module, "_q8_verify_pack", None) is not None:
+    if q8 is not False and getattr(module, "_q8_verify_pack", None) is not None:
         q8_geom = _prequant_q8_geometry(module)
         if q8_geom is not None:
+            if rows not in context_rows(context, q8=True):
+                return False
             from mtplx.kernels.hc_verify_read_q8 import hc_verify_q8_supported
 
             return (
@@ -1294,7 +1315,9 @@ def serves(module: Any, dtype, rows: int, context: str = COMPILED) -> bool:
                 and _prequant_q8_dtypes_match(module, dtype)
                 and hc_verify_q8_supported(*q8_geom, rows, dtype)
             )
-    if _STATE["prequant_q8"]:
+    if q8 is True:
+        return False
+    if _STATE["prequant_q8"] or rows not in context_rows(context, q8=False):
         return False
     if _module_geometry(module) != _STATE["geometry"]:
         return False
@@ -1668,6 +1691,8 @@ def install(model: Any, *, rows: Iterable[int] = (4,), architecture: Optional[st
         _STATE.update(
             installed=True,
             prequant_q8=True,
+            q8_rows=widths,
+            q8_eager_rows={EAGER_VERIFY: (), EAGER_PLAIN: ()},
             disabled_reason=None,
             rows=widths,
             dtype=dtype,
@@ -1728,6 +1753,9 @@ def install(model: Any, *, rows: Iterable[int] = (4,), architecture: Optional[st
 
     _STATE.update(
         installed=True,
+        prequant_q8=False,
+        q8_rows=None,
+        q8_eager_rows=None,
         disabled_reason=None,
         rows=widths,
         dtype=dtype,
@@ -1774,7 +1802,7 @@ def extend(model: Any, rows: Iterable[int], context: str = COMPILED) -> dict:
     )
     seed = 20261110 + 1000 * CONTEXTS.index(context)
     for width in asked:
-        if width in context_rows(context):
+        if width in context_rows(context, q8=bool(_STATE["prequant_q8"])):
             continue
         if not MIN_ROWS <= width <= top:
             report["declined"][width] = (
@@ -1836,8 +1864,14 @@ def extend(model: Any, rows: Iterable[int], context: str = COMPILED) -> dict:
         if reason is None:
             if context == COMPILED:
                 _STATE["rows"] = tuple(sorted((*_STATE["rows"], width)))
+                if _STATE["prequant_q8"]:
+                    _STATE["q8_rows"] = tuple(sorted((*context_rows(COMPILED, q8=True), width)))
             else:
                 _STATE["eager_rows"][context] = tuple(sorted((*_STATE["eager_rows"][context], width)))
+                if _STATE["prequant_q8"]:
+                    q8_eager = dict(_STATE.get("q8_eager_rows") or {EAGER_VERIFY: (), EAGER_PLAIN: ()})
+                    q8_eager[context] = tuple(sorted((*context_rows(context, q8=True), width)))
+                    _STATE["q8_eager_rows"] = q8_eager
             report["added"].append(width)
         else:
             _COUNTS["probe_failures"] += 1
@@ -2056,6 +2090,8 @@ def engagement() -> dict:
     return {
         "installed": bool(_STATE["installed"]),
         "prequant_q8": bool(_STATE["prequant_q8"]),
+        "q8_rows": context_rows(COMPILED, q8=True),
+        "q8_eager_rows": {name: context_rows(name, q8=True) for name in (EAGER_VERIFY, EAGER_PLAIN)},
         "disabled_reason": _STATE["disabled_reason"],
         "rows": tuple(_STATE["rows"]),
         "eager_rows": {name: tuple(rows) for name, rows in _STATE["eager_rows"].items()},
@@ -2073,6 +2109,8 @@ def reset_state() -> None:
     _STATE.update(
         installed=False,
         prequant_q8=False,
+        q8_rows=None,
+        q8_eager_rows=None,
         disabled_reason=None,
         rows=(),
         eager_rows={EAGER_VERIFY: (), EAGER_PLAIN: ()},

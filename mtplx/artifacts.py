@@ -152,7 +152,14 @@ _KNOWN_PUBLIC_MODEL_ALIASES = {
 
 # Checkpoint prefixes the vision tower tensors live under (normalized vision
 # layout and the Hugging Face Qwen3.5 MoE layout); mirrors mtplx.vision.qwen3_vl_tower.
-_VISION_TENSOR_PREFIXES = ("vision_tower.", "model.visual.", "visual.")
+_VISION_TENSOR_PREFIXES = (
+    "vision_tower.",
+    "model.vision_tower.",
+    "embed_vision.",
+    "model.embed_vision.",
+    "model.visual.",
+    "visual.",
+)
 _PAIR_TOKENIZER_FILENAMES = (
     "tokenizer.json",
     "tokenizer.model",
@@ -247,6 +254,37 @@ def _expected_vision_tower_keys(
             expected.add(f"{base}ls_1.gamma")
             expected.add(f"{base}ls_2.gamma")
         return expected, len(expected)
+
+    is_gemma4 = (
+        model_type.startswith("gemma4")
+        or vision_type == "gemma4_vision"
+        or any(
+            k.startswith(("embed_vision.", "model.embed_vision."))
+            or "patch_embedder.input_proj.weight" in k
+            for k in key_list
+        )
+    )
+    if is_gemma4:
+        from mtplx.vision_graft import expected_gemma4_vision_keys
+
+        vision_prefix = (
+            "model.vision_tower."
+            if any(k.startswith("model.vision_tower.") for k in key_list)
+            else "vision_tower."
+        )
+        embed_prefix = (
+            "model.embed_vision."
+            if any(k.startswith("model.embed_vision.") for k in key_list)
+            or vision_prefix == "model.vision_tower."
+            else "embed_vision."
+        )
+        raw_n = vcfg.get("num_hidden_layers")
+        if isinstance(raw_n, int) and raw_n > 0:
+            expected = expected_gemma4_vision_keys(
+                config, vision_prefix=vision_prefix, embed_prefix=embed_prefix
+            )
+            return expected, len(expected)
+        return {f"{embed_prefix}embedding_projection.weight"}, None
 
     is_qwen_vl = (
         model_type in {

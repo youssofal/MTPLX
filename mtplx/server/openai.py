@@ -1583,6 +1583,12 @@ def _server_runtime_env_overrides(
         .lower()
         .replace("_", "-")
     )
+    if attn_quant == "auto":
+        env_attn = _normalize_attention_quant_identity(
+            os.environ.get("MTPLX_ATTENTION_QUANT")
+        )
+        if env_attn is not None:
+            attn_quant = env_attn
     if attn_quant == "exact":
         overrides["MTPLX_ATTENTION_QUANT"] = "exact"
         overrides["MTPLX_QWEN4_HC_VERIFY_Q8"] = "0"
@@ -1614,6 +1620,11 @@ def _server_runtime_env_overrides(
             overrides.pop("MTPLX_QWEN4_HC_VERIFY_Q8", None)
             overrides.pop("MTPLX_QWEN4_HC_VERIFY_Q4", None)
             overrides.pop("MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE", None)
+            pack_attn = _normalize_attention_quant_identity(
+                overrides.get("MTPLX_ATTENTION_QUANT")
+            )
+            if pack_attn in {"hc-q8", "hc-q4"}:
+                overrides.pop("MTPLX_ATTENTION_QUANT", None)
 
     ngram_table = (
         str(getattr(args, "ngram_table", "auto") or "auto")
@@ -1700,11 +1711,24 @@ def _served_family_env_stamp(args: argparse.Namespace) -> dict[str, str]:
 
         family = _served_model_family(args)
         capabilities = (TENSOR_UNIT_GPU,) if _qwen4_tensor_unit_gpu() else ()
+        raw_attn_arg = getattr(args, "attention_quant", None)
+        resolved_attn_quant = (
+            str(raw_attn_arg or "auto").strip().lower().replace("_", "-")
+        )
+        if resolved_attn_quant == "auto":
+            env_attn = _normalize_attention_quant_identity(
+                os.environ.get("MTPLX_ATTENTION_QUANT")
+            )
+            if env_attn is not None:
+                resolved_attn_quant = env_attn
+        stamp_attn_arg = (
+            resolved_attn_quant if resolved_attn_quant != "auto" else raw_attn_arg
+        )
         stamp = dict(
             fast_lane_env_stamp(
                 family,
                 capabilities=capabilities,
-                attention_quant=getattr(args, "attention_quant", None),
+                attention_quant=stamp_attn_arg,
             )
         )
         if family in {"qwen4_exp", "qwen4_moe", "qwen4"}:
@@ -1719,12 +1743,7 @@ def _served_family_env_stamp(args: argparse.Namespace) -> dict[str, str]:
                 from mtplx.engine.contracts import ComputeMode
 
                 mode = _resolve_server_compute_mode(args)
-                attn_quant = (
-                    str(getattr(args, "attention_quant", "auto") or "auto")
-                    .strip()
-                    .lower()
-                    .replace("_", "-")
-                )
+                attn_quant = resolved_attn_quant
                 if mode == ComputeMode.LOSSLESS and attn_quant in {"auto", "exact"}:
                     # Keep default lossless strictly exact: never stamp HC_VERIFY_Q8/Q4.
                     stamp.pop("MTPLX_QWEN4_HC_VERIFY_Q8", None)
@@ -5517,7 +5536,7 @@ class ServerState:
             compute_mode=self.compute_mode,
             paged_kv_quantization=_effective_paged_kv_quantization(),
             precision=str(getattr(args, "precision", None) or "quality"),
-            attention_quant=_effective_attention_quant(args),
+            attention_quant=_effective_attention_quant(args, runtime=self.runtime),
         )
         _set_active_process_compute_profile(
             self.compute_mode, self.execution_profile_digest
@@ -30397,19 +30416,60 @@ def _normalize_attention_quant_identity(raw: Any | None) -> str | None:
     return None
 
 
-def _effective_attention_quant(args: Any | None = None) -> str:
-    """Resolve effective attention verification precision (exact, hc-q8, or hc-q4)."""
+def _env_flag_explicit_off(name: str) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return False
+    return str(raw).strip().lower() in {"0", "false", "no", "off"}
+
+
+def _effective_attention_quant(
+    args: Any | None = None,
+    *,
+    runtime: Any | None = None,
+) -> str:
+    """Resolve effective runtime attention verification precision (exact, hc-q8, or hc-q4).
+
+    Derives from installed runtime kernel reports and actual kernel gate envs
+    (``MTPLX_QWEN4_HC_VERIFY_Q4`` / ``MTPLX_QWEN4_HC_VERIFY_Q8``) rather than
+    an unapplied ``MTPLX_ATTENTION_QUANT`` env string so distinct computations
+    never share KV fingerprints or profile digests.
+    """
+    q4_info = (
+        getattr(runtime, "_mtplx_hc_verify_read_q4", None)
+        if runtime is not None
+        else None
+    )
+    if isinstance(q4_info, Mapping) and q4_info.get("installed") is True:
+        return "hc-q4"
+    q8_info = (
+        getattr(runtime, "_mtplx_hc_verify_read_q8", None)
+        if runtime is not None
+        else None
+    )
+    if isinstance(q8_info, Mapping) and q8_info.get("installed") is True:
+        if int(q8_info.get("modules") or 0) > int(
+            q8_info.get("prequantized_modules") or 0
+        ):
+            return "hc-q8"
+    q4_declined = isinstance(q4_info, Mapping) and q4_info.get("installed") is False
+    q8_declined = isinstance(q8_info, Mapping) and q8_info.get("installed") is False
+    if _env_flag_truthy("MTPLX_QWEN4_HC_VERIFY_Q4") and not q4_declined:
+        return "hc-q4"
+    if _env_flag_truthy("MTPLX_QWEN4_HC_VERIFY_Q8") and not q8_declined:
+        return "hc-q8"
     if args is not None:
         flag_val = _normalize_attention_quant_identity(getattr(args, "attention_quant", None))
-        if flag_val is not None:
-            return flag_val
-    env_val = _normalize_attention_quant_identity(os.environ.get("MTPLX_ATTENTION_QUANT"))
-    if env_val is not None:
-        return env_val
-    if _env_flag_truthy("MTPLX_QWEN4_HC_VERIFY_Q4"):
-        return "hc-q4"
-    if _env_flag_truthy("MTPLX_QWEN4_HC_VERIFY_Q8"):
-        return "hc-q8"
+        if flag_val == "hc-q4":
+            if _env_flag_explicit_off("MTPLX_QWEN4_HC_VERIFY_Q4") or q4_declined:
+                return "exact"
+            return "hc-q4"
+        if flag_val == "hc-q8":
+            if _env_flag_explicit_off("MTPLX_QWEN4_HC_VERIFY_Q8") or q8_declined:
+                return "exact"
+            return "hc-q8"
+        if flag_val == "exact":
+            return "exact"
     return "exact"
 
 
@@ -30793,21 +30853,18 @@ def _honest_native_round_pct(
 ) -> float | None:
     """Honest native_round_pct formula (None at 0 rounds, min(draft, verify)).
 
-    When ``require_draft`` is True (speculative/MTP lanes), verify-only counts
-    cannot claim a positive percentage without draft observations: returns
-    ``0.0`` when ``verify_native_pct == 0.0`` (upper-bounded at 0), otherwise
-    ``None`` until both draft and verify have observations. Pure AR lanes pass
-    ``require_draft=False`` and report ``verify_native_pct``.
+    Matches ``mtplx.engine.contracts.compute_native_round_pct``: when
+    ``require_draft`` is True (speculative/MTP lanes) and draft has zero
+    observations, returns ``None`` until both draft and verify have
+    observations. Pure AR lanes pass ``require_draft=False`` and report
+    ``verify_native_pct``.
     """
     draft_pct = _stage_native_pct(draft_native_rounds, draft_total_rounds)
     verify_pct = _stage_native_pct(verify_native_rounds, verify_total_rounds)
     if draft_pct is not None and verify_pct is not None:
         return min(draft_pct, verify_pct)
-    if verify_pct is not None:
-        if not require_draft:
-            return verify_pct
-        if verify_pct == 0.0:
-            return 0.0
+    if verify_pct is not None and not require_draft:
+        return verify_pct
     return None
 
 
@@ -30825,11 +30882,23 @@ def _normalize_executed_speculation_mode(raw: Any) -> str | None:
         return None
     if norm in {"off", "ar", "none", "0", "false"}:
         return "off"
-    if norm in {"mtp", "dspark", "native-mtp"}:
+    if norm in {"mtp", "dspark", "native-mtp"} or norm.startswith("dspark"):
         return "mtp"
-    if norm in {"block-drafter", "block", "block-draft", "dflash2"}:
+    if norm in {"block-drafter", "block", "block-draft", "dflash2"} or norm.startswith("dflash2"):
         return "block-drafter"
     return None
+
+
+def _inkling_speculation_mode_from_stats(stats: Mapping[str, Any] | None) -> str | None:
+    if not isinstance(stats, Mapping):
+        return None
+    inkling_ds = stats.get("inkling_draft_sampling")
+    if isinstance(inkling_ds, Mapping):
+        for ikey in ("drafter", "proposal_route"):
+            mode = _normalize_executed_speculation_mode(inkling_ds.get(ikey))
+            if mode is not None:
+                return mode
+    return _normalize_executed_speculation_mode(stats.get("inkling_target_draw"))
 
 
 def _extract_request_speculation_override(
@@ -30851,6 +30920,8 @@ def _extract_request_speculation_override(
         executed = _normalize_executed_speculation_mode(stats.get(key))
         if executed is not None:
             break
+    if executed is None:
+        executed = _inkling_speculation_mode_from_stats(stats)
     decline_reason: str | None = None
     for key in (
         "speculation_decline_reason",
@@ -30902,6 +30973,9 @@ def _receipt_requires_draft_stage(
                 return False
             if exec_spec in {"mtp", "block-drafter"}:
                 return True
+        inkling_exec = _inkling_speculation_mode_from_stats(stats)
+        if inkling_exec in {"mtp", "block-drafter"}:
+            return True
         req_mode = str(stats.get("generation_mode") or "").strip().lower()
         if req_mode == "ar":
             return False
@@ -30962,29 +31036,48 @@ def _build_smode_runtime_payload(
     )
     bd_env = str(os.environ.get("MTPLX_BLOCK_DRAFTER") or "").strip()
     bd_env_on = bool(bd_env) and bd_env.lower() not in {"0", "false", "no", "off", "none"}
-    bd_loaded = bool(
-        (runtime is not None and getattr(runtime, "block_drafter", None) is not None)
-        or (state is not None and getattr(state, "block_drafter_active", False))
-    )
     dflash2_status = (
         getattr(runtime, "dflash2_status", None) if runtime is not None else None
+    )
+    dflash2_enabled = (
+        isinstance(dflash2_status, Mapping) and dflash2_status.get("enabled") is True
+    )
+    dflash2_selected = (
+        _normalize_executed_speculation_mode(
+            dflash2_status.get("selected_drafter") or "dflash2"
+        )
+        if dflash2_enabled
+        else None
     )
     dflash2_declined_load = (
         isinstance(dflash2_status, Mapping)
         and dflash2_status.get("requested") is True
         and dflash2_status.get("enabled") is False
     )
+    last_inkling_mode: str | None = None
+    if stats is None and state is not None and not dflash2_declined_load:
+        last_metrics = getattr(state, "last_metrics", None)
+        if isinstance(last_metrics, (list, tuple)) and last_metrics:
+            last_inkling_mode = _inkling_speculation_mode_from_stats(last_metrics[-1])
+    bd_loaded = bool(
+        (runtime is not None and getattr(runtime, "block_drafter", None) is not None)
+        or (runtime is not None and getattr(runtime, "dflash2", None) is not None)
+        or dflash2_selected == "block-drafter"
+        or last_inkling_mode == "block-drafter"
+        or (state is not None and getattr(state, "block_drafter_active", False))
+    )
     if spec_flag == "off" or gen_mode == "ar":
         speculation_active = "off"
+    elif spec_flag == "mtp":
+        speculation_active = "mtp" if mtp_enabled else "off"
     elif spec_flag == "block-drafter" or (
-        spec_flag == "auto" and mode_wire != "lossless" and (bd_loaded or bd_env_on)
+        spec_flag == "auto"
+        and (bd_loaded or (mode_wire != "lossless" and bd_env_on))
     ):
         if dflash2_declined_load:
             speculation_active = "mtp" if mtp_enabled else "off"
         else:
             speculation_active = "block-drafter"
-    elif spec_flag == "mtp":
-        speculation_active = "mtp" if mtp_enabled else "off"
     elif mtp_enabled:
         speculation_active = "mtp"
     else:
@@ -30999,7 +31092,7 @@ def _build_smode_runtime_payload(
     if executed_spec is not None:
         speculation_active = executed_spec
 
-    attention_quant_active = _effective_attention_quant(args)
+    attention_quant_active = _effective_attention_quant(args, runtime=runtime)
 
     kv_quant_active = str(
         getattr(args, "paged_kv_quantization", None)
@@ -31316,7 +31409,8 @@ def build_runtime_receipt(
             backend_id=str(getattr(getattr(state, "runtime", None), "backend_id", "") or ""),
             compute_mode=resolved_mode,
             attention_quant=_effective_attention_quant(
-                getattr(state, "args", None) if state is not None else None
+                getattr(state, "args", None) if state is not None else None,
+                runtime=getattr(state, "runtime", None) if state is not None else None,
             ),
         )
 
@@ -34786,7 +34880,10 @@ def _init_v3_scheduler_adapter(
                     getattr(getattr(state, "runtime", None), "backend_id", "") or ""
                 ),
                 compute_mode=compute_mode,
-                attention_quant=_effective_attention_quant(getattr(state, "args", None)),
+                attention_quant=_effective_attention_quant(
+                    getattr(state, "args", None),
+                    runtime=getattr(state, "runtime", None),
+                ),
             )
 
         weights = int(model_weights_bytes or 0)
@@ -37026,7 +37123,7 @@ def _trunk_kv_policy_fingerprint(
         f"simple_chat_contract={int(bool(simple_chat_contract_active))}",
         f"opencode_prompt_contract={opencode_prompt_contract_profile or 'none'}",
         "hidden_variant=post_norm",
-        f"attention_quant={_effective_attention_quant(getattr(state, 'args', None))}",
+        f"attention_quant={_effective_attention_quant(getattr(state, 'args', None), runtime=getattr(state, 'runtime', None))}",
     ]
     normalized_cache_scope = str(cache_scope or "").strip()
     if _model_family_for_state(state) == "qwen4_exp":
@@ -53633,6 +53730,19 @@ def create_app(state: ServerState) -> FastAPI:
                 return generated
             first_stats = dict(generated.get("stats") or {})
             first_tokens = [int(token) for token in generated.get("tokens") or []]
+            pass1_tokens = int(generated.get("completion_tokens") or 0)
+            if pass1_tokens <= 0 and first_tokens:
+                pass1_tokens = len(first_tokens)
+            repair_max_tokens = request_max_tokens
+            if request_max_tokens is not None and int(request_max_tokens) > 0:
+                remaining_tokens = int(request_max_tokens) - pass1_tokens
+                if remaining_tokens <= 0:
+                    skipped_stats = generated.setdefault("stats", {})
+                    skipped_stats["reasoning_completion_repair_skipped"] = (
+                        "max_tokens_exhausted"
+                    )
+                    return generated
+                repair_max_tokens = max(1, remaining_tokens)
             repair_backend_id = getattr(
                 getattr(state, "runtime", None), "backend_id", None
             )
@@ -53677,7 +53787,7 @@ def create_app(state: ServerState) -> FastAPI:
                 repair_prompt_ids,
                 batch_key=batch_key,
                 response_id=response_id,
-                max_tokens=request_max_tokens,
+                max_tokens=repair_max_tokens,
                 temperature=sampler_temperature,
                 top_p=sampler_top_p,
                 top_k=sampler_top_k,
@@ -53737,10 +53847,10 @@ def create_app(state: ServerState) -> FastAPI:
             retry_stats = retry_generated.setdefault("stats", {})
             retry_stats.update(retry_observability)
             retry_succeeded = retry_has_tools or bool(retry_visible_text)
+            pass2_tokens = int(retry_generated.get("completion_tokens") or 0)
+            total_completion_tokens = pass1_tokens + pass2_tokens
             retry_stats["reasoning_completion_repair_succeeded"] = retry_succeeded
-            retry_stats["reasoning_completion_repair_completion_tokens"] = int(
-                retry_generated.get("completion_tokens") or 0
-            )
+            retry_stats["reasoning_completion_repair_completion_tokens"] = pass2_tokens
             retry_stats["reasoning_completion_repair_finish_reason"] = str(
                 retry_generated.get("finish_reason") or "stop"
             )
@@ -53768,9 +53878,13 @@ def create_app(state: ServerState) -> FastAPI:
                 prefix_len = len(attempt_prompt_ids)
                 stitched_prefix = [int(t) for t in repair_prompt_ids[prefix_len:]]
                 retry_generated["tokens"] = [*stitched_prefix, *retry_tokens]
-                retry_generated["completion_tokens"] = int(
-                    generated.get("completion_tokens") or 0
-                ) + int(retry_generated.get("completion_tokens") or 0)
+                retry_generated["completion_tokens"] = total_completion_tokens
+                if "completion_tokens" in retry_stats:
+                    retry_stats["completion_tokens"] = total_completion_tokens
+            else:
+                retry_generated["completion_tokens"] = total_completion_tokens
+                if "completion_tokens" in retry_stats:
+                    retry_stats["completion_tokens"] = total_completion_tokens
             return retry_generated
 
         def maybe_repair_reasoning_only_completion(

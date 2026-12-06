@@ -153,6 +153,14 @@ def compute_stage_native_pct(
         "verify_native_rounds", "verify_total_rounds", "verify_native_pct"
     )
 
+    abi_explicit = _to_float(
+        _nested_get(
+            raw,
+            ("abi_native_round_pct",),
+            ("runtime_receipt", "abi_native_round_pct"),
+            ("native", "abi_native_round_pct"),
+        )
+    )
     claimed_round = _to_float(
         _nested_get(
             raw,
@@ -161,6 +169,8 @@ def compute_stage_native_pct(
             ("native", "native_round_pct"),
         )
     )
+    if claimed_round is None:
+        claimed_round = abi_explicit
     total_rounds = _to_int(
         _nested_get(raw, ("total_rounds",), ("verify_calls",), ("runtime_receipt", "total_rounds"))
     )
@@ -176,6 +186,14 @@ def compute_stage_native_pct(
         return pre_pct, None, None, None, errors
 
     require_draft = _is_speculative_receipt(raw)
+    has_abi_marker = abi_explicit is not None or (
+        _to_int(_nested_get(raw, ("abi_version",), ("runtime_receipt", "abi_version"))) is not None
+    )
+    valid_abi_aggregate = (
+        claimed_round is not None
+        and 0.0 <= claimed_round <= 100.0
+        and ((total_rounds is not None and total_rounds > 0) or has_abi_marker)
+    )
 
     if dft_den is not None and ver_den is not None:
         if dft_den > 0 and ver_den > 0 and dft_pct is not None and ver_pct is not None:
@@ -186,6 +204,10 @@ def compute_stage_native_pct(
             native_round = None
             if claimed_round is not None and claimed_round >= 99.9:
                 errors.append("invalid_verify_only_native_round_pct_in_speculative_mode")
+        elif dft_den == 0 and ver_den == 0 and valid_abi_aggregate:
+            # 192-byte RuntimeReceiptABI omits per-stage draft/verify counters while
+            # carrying the finite aggregate native_round_pct alongside total_rounds > 0.
+            native_round = claimed_round
         else:
             native_round = None
             if claimed_round is not None and claimed_round >= 99.9:
@@ -199,6 +221,8 @@ def compute_stage_native_pct(
                 errors.append("invalid_verify_only_native_round_pct_in_speculative_mode")
         else:
             native_round = ver_pct
+    elif dft_pct is None and ver_pct is None and valid_abi_aggregate:
+        native_round = claimed_round
     else:
         native_round = None if require_draft else claimed_round
 
@@ -446,9 +470,15 @@ def parse_receipt(
     run_id = str(raw.get("run_id") or raw.get("id") or f"{engine}:{model}:{mode}").strip()
     group_key = str(raw.get("group") or raw.get("task") or f"{model}|{mode}|{tier}").strip()
 
-    wall_s = _to_float(
-        _nested_get(raw, ("wall_s",), ("pi_wall_s",), ("request_elapsed_s",), ("decode_elapsed_s",))
-    )
+    if tier == "product":
+        # Never substitute decode_elapsed_s for full task wall time on PRODUCT rows.
+        wall_s = _to_float(
+            _nested_get(raw, ("wall_s",), ("pi_wall_s",), ("request_elapsed_s",))
+        )
+    else:
+        wall_s = _to_float(
+            _nested_get(raw, ("wall_s",), ("pi_wall_s",), ("request_elapsed_s",), ("decode_elapsed_s",))
+        )
     out_tok = _to_int(
         _nested_get(raw, ("output_tokens",), ("completion_tokens",), ("tokens_out",))
     )
@@ -467,6 +497,8 @@ def parse_receipt(
         void_reasons.append(str(raw.get("void_reason") or "marked_void_in_receipt"))
     if not thermal_valid:
         void_reasons.append("missing_or_invalid_thermal_pressure_start_end")
+    if tier == "product" and role != "external" and wall_s is None:
+        void_reasons.append("missing_product_wall_time")
     if require_uncapped and tier == "product" and max_tokens is not None:
         void_reasons.append(f"capped_max_tokens_{max_tokens}_banned_for_uncapped_product")
     elif (headline or require_uncapped) and max_tokens is not None and max_tokens <= 512:
@@ -598,8 +630,10 @@ def attach_comparisons(
     *,
     max_temp_delta_c: float,
     max_time_delta_min: float,
+    require_dual_baselines: bool = False,
 ) -> None:
     """Attach prior-baseline (both main and v3) and external-engine deltas + norm wall."""
+    has_any_prior = any(r.role in ("prior_main", "prior_v3") for r in rows)
     by_group: dict[str, list[ScoredRow]] = {}
     for row in rows:
         by_group.setdefault(row.group_key, []).append(row)
@@ -627,6 +661,15 @@ def attach_comparisons(
         for row in group_rows:
             if row.role != "candidate":
                 continue
+            if has_any_prior:
+                if not prior_mains:
+                    _append_unique(row.warnings, "missing_prior_main_baseline")
+                    if require_dual_baselines:
+                        _append_unique(row.void_reasons, "missing_prior_main_baseline")
+                if not prior_v3s:
+                    _append_unique(row.warnings, "missing_prior_v3_baseline")
+                    if require_dual_baselines:
+                        _append_unique(row.void_reasons, "missing_prior_v3_baseline")
             # Compare against BOTH prior_main and prior_v3 independently so one
             # baseline never shadows a regression against the other.
             for ref in prior_mains:
@@ -836,7 +879,7 @@ def _render_cells(row: ScoredRow) -> list[str]:
     if row.role != "external" and row.native_round_pct is None:
         row.blank_count += 1
 
-    if row.prior_main_delta_pct is not None and row.prior_v3_delta_pct is not None:
+    if row.prior_main_delta_pct is not None or row.prior_v3_delta_pct is not None:
         prior_str = (
             f"main:{_fmt_delta(row.prior_main_delta_pct)} "
             f"v3:{_fmt_delta(row.prior_v3_delta_pct)}"
@@ -1069,6 +1112,7 @@ def main(argv: list[str] | None = None) -> int:
         rows,
         max_temp_delta_c=args.max_temp_delta_c,
         max_time_delta_min=args.max_time_delta_min,
+        require_dual_baselines=args.strict,
     )
     markdown = render_markdown(rows, title=args.title)
 

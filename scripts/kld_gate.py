@@ -43,7 +43,11 @@ def _to_finite_float(val: Any) -> float | None:
 
 
 def _open_logits_array(path: pathlib.Path) -> tuple[Any, Any]:
-    """Return ``(handle_to_close_or_none, raw_array)`` from a ``.npz`` or ``.npy`` file."""
+    """Return ``(handle_to_close_or_none, raw_array)`` from a ``.npy`` or ``.npz`` file.
+
+    ``.npy`` files are memory-mapped (``mmap_mode="r"``) for low-RAM chunked reads.
+    ``.npz`` archives are loaded eagerly by NumPy; prefer ``.npy`` for large dumps.
+    """
     import numpy as np
 
     if path.suffix.lower() == ".npy":
@@ -327,13 +331,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--report", help="JSON report file containing KLD fields.")
     parser.add_argument("--ref", help="Reference model / checkpoint path.")
     parser.add_argument("--cand", help="Candidate model / checkpoint path.")
-    parser.add_argument("--logits-ref", help="Optional float32/16 reference logits .npz.")
-    parser.add_argument("--logits-cand", help="Optional float32/16 candidate logits .npz.")
+    parser.add_argument(
+        "--logits-ref",
+        help="Optional float32/16 reference logits .npy (mmap-streamed) or .npz (loaded eagerly).",
+    )
+    parser.add_argument(
+        "--logits-cand",
+        help="Optional float32/16 candidate logits .npy (mmap-streamed) or .npz (loaded eagerly).",
+    )
     parser.add_argument("--mean-kl", type=float, default=None, help="Mean KL in nats.")
     parser.add_argument("--cumulative-kl", type=float, default=None, help="Cumulative KL in nats.")
     parser.add_argument("--top1-match-pct", type=float, default=None, help="Top-1 agreement %% (0..100).")
     parser.add_argument("--non-finite", type=int, default=None, help="Count of non-finite logits.")
-    parser.add_argument("--tokens", type=int, default=None, help="Total evaluated token count.")
+    parser.add_argument(
+        "--tokens",
+        type=int,
+        default=None,
+        help="Total evaluated token count (ignored when --logits-ref/--logits-cand are supplied).",
+    )
     parser.add_argument("--prompt-sha-ref", default=None, help="Reference prompt SHA-256.")
     parser.add_argument("--prompt-sha-cand", default=None, help="Candidate prompt SHA-256.")
     parser.add_argument(
@@ -376,7 +391,7 @@ def main(argv: list[str] | None = None) -> int:
         "--exact-bytes-match",
         action="store_true",
         default=None,
-        help="Explicitly certify bit-identical logit bytes for direct Class-A checks.",
+        help="Explicitly certify bit-identical logit bytes for direct Class-A checks (ignored when --logits-ref/--logits-cand are supplied).",
     )
     parser.add_argument(
         "--skip-top1",
@@ -398,6 +413,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         data.update(loaded)
 
+    raw_logits_computed: dict[str, Any] | None = None
     if args.logits_ref or args.logits_cand:
         if not (args.logits_ref and args.logits_cand):
             print("usage error: pass both --logits-ref and --logits-cand", file=sys.stderr)
@@ -409,8 +425,9 @@ def main(argv: list[str] | None = None) -> int:
                 chunk_tokens=args.chunk_tokens,
             )
         except Exception as exc:
-            print(f"usage error: failed computing KL from .npz: {exc}", file=sys.stderr)
+            print(f"usage error: failed computing KL from logits files: {exc}", file=sys.stderr)
             return 2
+        raw_logits_computed = computed
         data.update(computed)
         data.setdefault("ref_path", args.logits_ref)
         data.setdefault("cand_path", args.logits_cand)
@@ -429,18 +446,27 @@ def main(argv: list[str] | None = None) -> int:
         if args.logits_cand is not None
         else (data.get("logits_cand_path") or data.get("logits_cand"))
     )
-    mean_kl = args.mean_kl if args.mean_kl is not None else data.get("mean_kl")
-    top1 = args.top1_match_pct if args.top1_match_pct is not None else data.get("top1_match_pct")
-    non_finite = args.non_finite if args.non_finite is not None else data.get("non_finite_count", data.get("non_finite"))
-    tokens = args.tokens if args.tokens is not None else data.get("tokens_evaluated", data.get("tokens"))
+    if raw_logits_computed is not None:
+        # Raw logit files are authoritative: never let CLI flags override byte
+        # verification, computed KL/top1/non-finite counts, or actual row count.
+        mean_kl = raw_logits_computed["mean_kl"]
+        top1 = raw_logits_computed["top1_match_pct"]
+        non_finite = raw_logits_computed["non_finite_count"]
+        tokens = raw_logits_computed["tokens_evaluated"]
+        exact_bytes_match = raw_logits_computed["exact_bytes_match"]
+    else:
+        mean_kl = args.mean_kl if args.mean_kl is not None else data.get("mean_kl")
+        top1 = args.top1_match_pct if args.top1_match_pct is not None else data.get("top1_match_pct")
+        non_finite = args.non_finite if args.non_finite is not None else data.get("non_finite_count", data.get("non_finite"))
+        tokens = args.tokens if args.tokens is not None else data.get("tokens_evaluated", data.get("tokens"))
+        exact_bytes_match = (
+            args.exact_bytes_match
+            if args.exact_bytes_match is not None
+            else data.get("exact_bytes_match")
+        )
     cum_kl = args.cumulative_kl if args.cumulative_kl is not None else data.get("cumulative_kl")
     sha_ref = args.prompt_sha_ref if args.prompt_sha_ref is not None else data.get("prompt_sha256_ref")
     sha_cand = args.prompt_sha_cand if args.prompt_sha_cand is not None else data.get("prompt_sha256_cand")
-    exact_bytes_match = (
-        args.exact_bytes_match
-        if args.exact_bytes_match is not None
-        else data.get("exact_bytes_match")
-    )
 
     if not args.report and not args.logits_ref and mean_kl is None and ref_path is None:
         parser.print_usage(sys.stderr)

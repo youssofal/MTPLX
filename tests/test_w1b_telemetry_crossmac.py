@@ -133,6 +133,7 @@ def test_runtime_receipt_native_round_pct_exact_formula() -> None:
         engine_active=True,
         verify_native_rounds=9,
         verify_total_rounds=10,
+        smode_runtime={"speculation_active": "off"},
     )
     assert r_ar.draft_native_pct is None
     assert r_ar.native_round_pct == pytest.approx(90.0)

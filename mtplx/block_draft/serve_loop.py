@@ -2024,6 +2024,7 @@ class BlockDraftTargetAdapter:
         self.prefill_chunks_logits_dropped: int = 0
         self.prefill_tap_rows_captured: int = 0
         self.prefill_tap_rows_skipped: int = 0
+        self.prefill_tokens_completed: int = 0
         raw_tap_mode = (os.environ.get(_TAP_MODE_ENV) or "next_attn_hc").strip().lower()
         self.tap_capture_mode: str = (
             raw_tap_mode if raw_tap_mode in ("next_attn_hc", "stream_mean") else "next_attn_hc"
@@ -2156,6 +2157,7 @@ class BlockDraftTargetAdapter:
         self.prefill_chunks_logits_dropped = 0
         self.prefill_tap_rows_captured = 0
         self.prefill_tap_rows_skipped = 0
+        self.prefill_tokens_completed = int(start_pos)
         tails: dict[int, list[mx.array]] = {layer: [] for layer in self.tap_layers}
         logits: mx.array | None = None
 
@@ -2167,6 +2169,7 @@ class BlockDraftTargetAdapter:
 
         if start_pos >= total and restored_logits is not None:
             logits = restored_logits
+            self.prefill_tokens_completed = int(total)
         else:
             chunk_size = _resolve_prefill_chunk_size(total)
             spans = [
@@ -2217,15 +2220,11 @@ class BlockDraftTargetAdapter:
                     for chunk_idx, (start, end) in enumerate(spans, start=1):
                         if abort_check is not None and abort_check():
                             raise _BlockDraftAborted()
-                        self.prefill_chunks_total += 1
                         last = end == total
-                        if not last:
-                            self.prefill_chunks_logits_dropped += 1
                         chunk_len = end - start
                         capture_this_chunk = bool(self.tap_layers and eff_tail > 0 and end > tap_from)
-                        if not capture_this_chunk:
-                            self.prefill_chunks_tap_skipped += 1
-                            self.prefill_tap_rows_skipped += chunk_len
+                        chunk_rows_skipped = 0 if capture_this_chunk else chunk_len
+                        chunk_rows_captured = 0
                         chunk_ids = mx.array([list(prompt_ids[start:end])], dtype=mx.int32)
                         input_embeddings = (
                             spliced_fn(self.inner.embed_tokens, chunk_ids, self.vision_splice)
@@ -2257,8 +2256,8 @@ class BlockDraftTargetAdapter:
                         fresh: list[mx.array] = []
                         if taps:
                             slice_from = max(0, tap_from - start)
-                            self.prefill_tap_rows_skipped += slice_from
-                            self.prefill_tap_rows_captured += max(0, chunk_len - slice_from)
+                            chunk_rows_skipped += slice_from
+                            chunk_rows_captured += max(0, chunk_len - slice_from)
                             for layer_idx in self.tap_layers:
                                 row = self._tap_rows(
                                     taps[layer_idx][:, slice_from:, :], layer_idx
@@ -2269,6 +2268,14 @@ class BlockDraftTargetAdapter:
                             entry.state for entry in self.cache if hasattr(entry, "state")
                         ]
                         mx.eval(cache_states, fresh, logits if last else [])
+                        self.prefill_chunks_total += 1
+                        if not last:
+                            self.prefill_chunks_logits_dropped += 1
+                        if not capture_this_chunk:
+                            self.prefill_chunks_tap_skipped += 1
+                        self.prefill_tap_rows_skipped += chunk_rows_skipped
+                        self.prefill_tap_rows_captured += chunk_rows_captured
+                        self.prefill_tokens_completed = int(end)
                         if (chunk_idx % 4) == 0:
                             mx.clear_cache()
             finally:
@@ -5250,6 +5257,20 @@ def generate_block_draft(
                 if smode_session is not None and callable(getattr(smode_session, "receipt", None))
                 else None
             ),
+            extra={
+                "prefill_cancelled": True,
+                "prefill_tokens_completed": int(adapter.prefill_tokens_completed),
+                "prefill_total_steps": int(adapter.prefill_chunks_total),
+                "prefill_capture_skip": {
+                    "enabled": bool(_env_flag(_CAPTURE_SKIP_ENV, default=True)),
+                    "tap_tail": int(tap_tail),
+                    "chunks_total": int(adapter.prefill_chunks_total),
+                    "chunks_tap_skipped": int(adapter.prefill_chunks_tap_skipped),
+                    "chunks_logits_dropped": int(adapter.prefill_chunks_logits_dropped),
+                    "tap_rows_captured": int(adapter.prefill_tap_rows_captured),
+                    "tap_rows_skipped": int(adapter.prefill_tap_rows_skipped),
+                },
+            },
         )
     first_token = _sample_single_row(last_logits, draft_sampler, rng)
     prefill_s = time.perf_counter() - prefill_started
@@ -6075,6 +6096,7 @@ def generate_block_draft(
             "tap_capture_mode": (
                 adapter.tap_capture_mode if adapter.is_widened else "layer_hidden"
             ),
+            "prefill_tokens_completed": int(adapter.prefill_tokens_completed),
             "prefill_capture_skip": {
                 "enabled": bool(_env_flag(_CAPTURE_SKIP_ENV, default=True)),
                 "tap_tail": int(tap_tail),

@@ -11,6 +11,7 @@ import json
 import os
 import random
 import re
+import secrets
 import shutil
 import socket
 import ssl
@@ -2831,17 +2832,23 @@ def use_system_trust_store() -> dict[str, Any]:
 
 
 def _hf_cache_blobs_root(canonical_destination: Path) -> Path | None:
-    """Return ``<repo_cache>/blobs`` if ``canonical_destination`` is an HF cache snapshot."""
-    snapshots_dir = canonical_destination.parent
-    if snapshots_dir.name != "snapshots":
-        return None
-    repo_cache_root = snapshots_dir.parent
-    if not repo_cache_root.name.startswith("models--"):
-        return None
-    blobs_dir = (repo_cache_root / "blobs").resolve(strict=False)
-    if not blobs_dir.is_dir():
-        return None
-    return blobs_dir
+    """Return ``<repo_cache>/blobs`` if ``canonical_destination`` is inside an HF cache snapshot."""
+    found: Path | None = None
+    for candidate in (canonical_destination, *canonical_destination.parents):
+        snapshots_dir = candidate.parent
+        if snapshots_dir.name != "snapshots":
+            continue
+        repo_cache_root = snapshots_dir.parent
+        if not repo_cache_root.name.startswith("models--"):
+            continue
+        raw_blobs = repo_cache_root / "blobs"
+        if raw_blobs.is_symlink():
+            continue
+        blobs_dir = raw_blobs.resolve(strict=False)
+        if blobs_dir.is_dir():
+            # Prefer the outermost HF repo root so a nested subdir cannot spoof blobs/.
+            found = blobs_dir
+    return found
 
 
 def _is_valid_hf_cache_blob_symlink(link_path: Path, canonical_destination: Path) -> bool:
@@ -3401,6 +3408,7 @@ def _download_repo_files_with_aria2(
         f"{name}: {value}" for name, value in build_hf_headers(token=token).items()
     )
     downloads: list[Aria2Download] = []
+    repo_files_by_output: dict[Path, RepoFile] = {}
     settled_bytes = 0
     for repo_file in repo_files:
         target = _safe_destination_for_repo_file(destination, repo_file)
@@ -3438,6 +3446,7 @@ def _download_repo_files_with_aria2(
                 display_name=repo_file.path,
             )
         )
+        repo_files_by_output[partial] = repo_file
 
     def report(completed: int, rate_bps: float, file_path: str | None) -> None:
         nonlocal last_emit_at, last_emit_size
@@ -3485,6 +3494,26 @@ def _download_repo_files_with_aria2(
                 f"incomplete download for {download.display_name}: expected "
                 f"{download.expected_size} bytes, got {partial.stat().st_size}"
             )
+        repo_file = repo_files_by_output[partial]
+        if (
+            not repo_file.sha256
+            and repo_file.blob_id
+            and _is_commit_sha(repo_file.blob_id)
+        ):
+            actual_git_sha = _file_git_blob_sha1(partial)
+            if (
+                actual_git_sha is None
+                or actual_git_sha != repo_file.blob_id.strip().lower()
+            ):
+                partial.unlink(missing_ok=True)
+                partial.with_name(partial.name + ".aria2").unlink(missing_ok=True)
+                raise PullTransferError(
+                    f"corrupt download for {download.display_name}: the bytes on disk do not "
+                    "match the Git blob digest on Hugging Face. The partial was discarded; "
+                    "run the pull again.",
+                    phase="verify",
+                    file=download.display_name,
+                )
         target = partial.with_name(partial.name.removesuffix(".incomplete"))
         partial.replace(target)
         _mark_transfer_file_landed(destination, download.display_name)
@@ -3739,6 +3768,103 @@ def _hardlink_or_copy_file(src: Path, dst: Path) -> None:
         shutil.copy2(src, dst)
 
 
+_DIR_LOCKS_GUARD = threading.Lock()
+_DIR_LOCKS: dict[str, threading.Lock] = {}
+_ACTIVE_PRIMARY_STAGES: set[str] = set()
+
+
+def _open_lockfile_fd(lock_path: Path) -> int:
+    if lock_path.is_symlink():
+        raise RuntimeError(f"refusing to lock through symlink: {lock_path}")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    return os.open(lock_path, flags, 0o600)
+
+
+@contextlib.contextmanager
+def _directory_update_lock(lock_path: Path) -> Iterator[None]:
+    """Serialize directory swap/recovery across threads and processes via flock."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    key = str(lock_path.resolve(strict=False))
+    with _DIR_LOCKS_GUARD:
+        thread_lock = _DIR_LOCKS.get(key)
+        if thread_lock is None:
+            thread_lock = threading.Lock()
+            _DIR_LOCKS[key] = thread_lock
+    try:
+        import fcntl as _fcntl
+    except ImportError:
+        _fcntl = None
+    with thread_lock:
+        fd = _open_lockfile_fd(lock_path)
+        try:
+            if _fcntl is not None:
+                _fcntl.flock(fd, _fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                if _fcntl is not None:
+                    _fcntl.flock(fd, _fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+@contextlib.contextmanager
+def _acquire_staging_dir(destination: Path, suffix: str) -> Iterator[Path]:
+    """Claim the resumable primary staging dir, or isolate a unique sibling if busy."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    primary = destination.parent / f".{destination.name}.{suffix}"
+    if primary.is_symlink():
+        raise RuntimeError(f"refusing to stage through symlink: {primary}")
+    stage_lock = destination.parent / f".{destination.name}.{suffix}.lock"
+    key = str(primary.resolve(strict=False))
+    try:
+        import fcntl as _fcntl
+    except ImportError:
+        _fcntl = None
+    claimed_primary = False
+    fd: int | None = None
+    with _DIR_LOCKS_GUARD:
+        if key not in _ACTIVE_PRIMARY_STAGES:
+            _ACTIVE_PRIMARY_STAGES.add(key)
+            claimed_primary = True
+    if claimed_primary:
+        try:
+            fd = _open_lockfile_fd(stage_lock)
+            if _fcntl is not None:
+                try:
+                    _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                except BlockingIOError:
+                    os.close(fd)
+                    fd = None
+                    with _DIR_LOCKS_GUARD:
+                        _ACTIVE_PRIMARY_STAGES.discard(key)
+                    claimed_primary = False
+        except BaseException:
+            if fd is not None:
+                os.close(fd)
+            with _DIR_LOCKS_GUARD:
+                _ACTIVE_PRIMARY_STAGES.discard(key)
+            raise
+    if claimed_primary:
+        try:
+            yield primary
+        finally:
+            try:
+                if fd is not None:
+                    if _fcntl is not None:
+                        _fcntl.flock(fd, _fcntl.LOCK_UN)
+                    os.close(fd)
+            finally:
+                with _DIR_LOCKS_GUARD:
+                    _ACTIVE_PRIMARY_STAGES.discard(key)
+    else:
+        unique = (
+            destination.parent
+            / f".{destination.name}.{suffix}.{os.getpid()}.{secrets.token_hex(6)}"
+        )
+        yield unique
+
+
 def _recover_interrupted_directory_swap(destination: Path, backup: Path) -> None:
     """Restore ``backup`` -> ``destination`` if a crash interrupted an atomic swap."""
     if not destination.exists() and backup.is_dir() and not backup.is_symlink():
@@ -3842,13 +3968,15 @@ def pull_optional_component(
     dest = Path(destination).expanduser().absolute()
     if dest.is_symlink():
         raise RuntimeError(f"refusing to write optional drafter through symlink: {dest}")
-    staging_dir = dest.parent / f".{dest.name}.staging"
     backup_dir = dest.parent / f".{dest.name}.backup"
-    if staging_dir.is_symlink() or backup_dir.is_symlink():
+    swap_lock = dest.parent / f".{dest.name}.lock"
+    if backup_dir.is_symlink() or swap_lock.is_symlink():
         raise RuntimeError(
-            f"refusing to stage optional drafter through symlink: {staging_dir}"
+            f"refusing to stage optional drafter through symlink: {backup_dir}"
         )
-    _recover_interrupted_directory_swap(dest, backup_dir)
+    if dest.parent.exists():
+        with _directory_update_lock(swap_lock):
+            _recover_interrupted_directory_swap(dest, backup_dir)
     selected_backend, aria2c_path = _resolve_download_backend(download_backend)
     remote_sha, remote_files = _query_repo_snapshot(canonical_repo, revision=revision)
     manifest = _repo_files_from_snapshot(remote_files)
@@ -3863,146 +3991,152 @@ def pull_optional_component(
         )
         or None
     )
-    existing_dest_kept = (
-        _predict_kept_manifest_bytes(
-            dest,
-            repo_id=canonical_repo,
-            repo_files=manifest,
-            discard_unvouched=True,
+    with _acquire_staging_dir(dest, "staging") as staging_dir:
+        existing_dest_kept = (
+            _predict_kept_manifest_bytes(
+                dest,
+                repo_id=canonical_repo,
+                repo_files=manifest,
+                discard_unvouched=True,
+            )
+            if manifest and dest.is_dir()
+            else 0
         )
-        if manifest and dest.is_dir()
-        else 0
-    )
-    existing_stage_kept = (
-        _predict_kept_manifest_bytes(
-            staging_dir,
-            repo_id=canonical_repo,
-            repo_files=manifest,
-            discard_unvouched=True,
-        )
-        if manifest and staging_dir.is_dir()
-        else 0
-    )
-    started_size = max(existing_dest_kept, existing_stage_kept)
-    disk_root = dest.parent if dest.parent.exists() else dest
-    _require_download_disk_headroom(
-        disk_root,
-        total_bytes=total_bytes,
-        started_size_bytes=started_size,
-        headroom_bytes=headroom_bytes,
-    )
-    resumed_existing = (dest.is_dir() or staging_dir.is_dir()) and started_size > 0
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if staging_dir.exists():
-        stage_transfer = _read_json_dict(staging_dir / TRANSFER_MARKER_FILE)
-        stage_rev = stage_transfer.get("revision") if isinstance(stage_transfer, dict) else None
-        stage_repo = stage_transfer.get("repo_id") if isinstance(stage_transfer, dict) else None
-        same_stage = (
-            isinstance(stage_repo, str)
-            and stage_repo.casefold() == canonical_repo.casefold()
-            and (download_revision is None or stage_rev == download_revision)
-        )
-        if not same_stage or not _directory_has_resumable_partials(staging_dir):
-            shutil.rmtree(staging_dir, ignore_errors=True)
-    staging_dir.mkdir(parents=True, exist_ok=True)
-    if dest.is_dir() and manifest:
-        # Hardlink unchanged matching files from live dest so unchanged shards
-        # are neither re-downloaded nor modified in place.
-        dest_identities = _recorded_file_identities(dest, canonical_repo, for_partial=False)
-        dest_marker = read_source_marker(dest) or {}
-        dest_marker_files = (
-            dest_marker.get("files") if isinstance(dest_marker.get("files"), dict) else {}
-        )
-        seeded_marker_files: dict[str, Any] = {}
-        for repo_file in manifest:
-            src_file = _safe_destination_for_repo_file(dest, repo_file)
-            dst_file = _safe_destination_for_repo_file(staging_dir, repo_file)
-            if not dst_file.exists() and src_file.is_file() and _landed_file_matches_repo_file(
-                src_file,
-                repo_file,
-                recorded=dest_identities.get(repo_file.path),
-                allow_unvouched_without_digest=False,
-            ):
-                _hardlink_or_copy_file(src_file, dst_file)
-                if isinstance(dest_marker_files.get(repo_file.path), dict):
-                    seeded_marker_files[repo_file.path] = dict(dest_marker_files[repo_file.path])
-        if seeded_marker_files:
-            _write_source_marker(
+        existing_stage_kept = (
+            _predict_kept_manifest_bytes(
                 staging_dir,
                 repo_id=canonical_repo,
-                revision=dest_marker.get("revision"),
-                resolved_sha=dest_marker.get("resolved_sha"),
-                files=seeded_marker_files,
+                repo_files=manifest,
+                discard_unvouched=True,
             )
-
-    def _rewritten_progress(event: dict[str, Any]) -> None:
-        if progress_callback is None:
-            return
-        if event.get("path") == str(staging_dir):
-            event = {**event, "path": str(dest)}
-        progress_callback(event)
-
-    cb_for_stage = _rewritten_progress if progress_callback is not None else None
-    _emit_download_progress(
-        progress_callback,
-        {
-            "event": "resume" if resumed_existing else "start",
-            "repo_id": canonical_repo,
-            "path": str(dest),
-            "size_bytes": started_size,
-            "total_bytes": total_bytes,
-        },
-    )
-    progress_suppression = (
-        _suppress_hf_hub_progress()
-        if progress_callback is not None
-        else contextlib.nullcontext()
-    )
-    try:
-        with progress_suppression:
-            resolved_stage, dl_total = _download_snapshot_with_structured_progress(
-                repo_id=canonical_repo,
-                revision=download_revision,
-                destination=staging_dir,
-                progress_callback=cb_for_stage,
-                progress_interval_s=progress_interval_s,
-                download_backend=selected_backend,
-                aria2c_path=aria2c_path,
-                headroom_bytes=headroom_bytes,
-                max_retries=max_retries,
-                cancel_event=cancel_event,
-                sleep_fn=sleep_fn,
-            )
-        if dl_total:
-            total_bytes = dl_total
-        if manifest:
-            _verify_staged_manifest_files(resolved_stage, manifest)
-        indexed = _indexed_weight_files(resolved_stage)
-        if indexed is not None:
-            has_weights = bool(indexed) and all(
-                _is_nonzero_file(resolved_stage / rel) for rel in indexed
-            )
-        else:
-            has_weights = any(_is_nonzero_file(p) for p in resolved_stage.glob("*.safetensors"))
-        if not _is_nonzero_file(resolved_stage / "config.json") or not has_weights:
-            raise PullTransferError(
-                f"downloaded optional drafter {canonical_repo} is incomplete: "
-                "missing config.json or .safetensors weight file",
-                phase="verify",
-            )
-        _write_source_marker(
-            resolved_stage,
-            repo_id=canonical_repo,
-            revision=revision,
-            resolved_sha=remote_sha,
-            files=remote_files,
+            if manifest and staging_dir.is_dir()
+            else 0
         )
-        (resolved_stage / TRANSFER_MARKER_FILE).unlink(missing_ok=True)
-        _atomic_swap_directory(resolved_stage, dest, backup_dir)
-    except BaseException:
-        if staging_dir.exists() and not _directory_has_resumable_partials(staging_dir):
-            shutil.rmtree(staging_dir, ignore_errors=True)
-        raise
+        started_size = max(existing_dest_kept, existing_stage_kept)
+        disk_root = dest.parent if dest.parent.exists() else dest
+        _require_download_disk_headroom(
+            disk_root,
+            total_bytes=total_bytes,
+            started_size_bytes=started_size,
+            headroom_bytes=headroom_bytes,
+        )
+        resumed_existing = (dest.is_dir() or staging_dir.is_dir()) and started_size > 0
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if staging_dir.exists():
+            stage_transfer = _read_json_dict(staging_dir / TRANSFER_MARKER_FILE)
+            stage_rev = stage_transfer.get("revision") if isinstance(stage_transfer, dict) else None
+            stage_repo = stage_transfer.get("repo_id") if isinstance(stage_transfer, dict) else None
+            same_stage = (
+                isinstance(stage_repo, str)
+                and stage_repo.casefold() == canonical_repo.casefold()
+                and (download_revision is None or stage_rev == download_revision)
+            )
+            if not same_stage or not _directory_has_resumable_partials(staging_dir):
+                shutil.rmtree(staging_dir, ignore_errors=True)
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        if dest.is_dir() and manifest:
+            # Hardlink unchanged matching files from live dest so unchanged shards
+            # are neither re-downloaded nor modified in place.
+            dest_identities = _recorded_file_identities(dest, canonical_repo, for_partial=False)
+            dest_marker = read_source_marker(dest) or {}
+            dest_marker_files = (
+                dest_marker.get("files") if isinstance(dest_marker.get("files"), dict) else {}
+            )
+            seeded_marker_files: dict[str, Any] = {}
+            for repo_file in manifest:
+                src_file = _safe_destination_for_repo_file(dest, repo_file)
+                dst_file = _safe_destination_for_repo_file(staging_dir, repo_file)
+                if not dst_file.exists() and src_file.is_file() and _landed_file_matches_repo_file(
+                    src_file,
+                    repo_file,
+                    recorded=dest_identities.get(repo_file.path),
+                    allow_unvouched_without_digest=False,
+                ):
+                    _hardlink_or_copy_file(src_file, dst_file)
+                    if isinstance(dest_marker_files.get(repo_file.path), dict):
+                        seeded_marker_files[repo_file.path] = dict(dest_marker_files[repo_file.path])
+            if seeded_marker_files:
+                _write_source_marker(
+                    staging_dir,
+                    repo_id=canonical_repo,
+                    revision=dest_marker.get("revision"),
+                    resolved_sha=dest_marker.get("resolved_sha"),
+                    files=seeded_marker_files,
+                )
+
+        def _rewritten_progress(event: dict[str, Any]) -> None:
+            if progress_callback is None:
+                return
+            if event.get("event") == "complete":
+                # Final complete event is emitted only after verification and atomic swap.
+                return
+            if event.get("path") == str(staging_dir):
+                event = {**event, "path": str(dest)}
+            progress_callback(event)
+
+        cb_for_stage = _rewritten_progress if progress_callback is not None else None
+        _emit_download_progress(
+            progress_callback,
+            {
+                "event": "resume" if resumed_existing else "start",
+                "repo_id": canonical_repo,
+                "path": str(dest),
+                "size_bytes": started_size,
+                "total_bytes": total_bytes,
+            },
+        )
+        progress_suppression = (
+            _suppress_hf_hub_progress()
+            if progress_callback is not None
+            else contextlib.nullcontext()
+        )
+        try:
+            with progress_suppression:
+                resolved_stage, dl_total = _download_snapshot_with_structured_progress(
+                    repo_id=canonical_repo,
+                    revision=download_revision,
+                    destination=staging_dir,
+                    progress_callback=cb_for_stage,
+                    progress_interval_s=progress_interval_s,
+                    download_backend=selected_backend,
+                    aria2c_path=aria2c_path,
+                    headroom_bytes=headroom_bytes,
+                    max_retries=max_retries,
+                    cancel_event=cancel_event,
+                    sleep_fn=sleep_fn,
+                )
+            if dl_total:
+                total_bytes = dl_total
+            with _directory_update_lock(swap_lock):
+                _recover_interrupted_directory_swap(dest, backup_dir)
+                if manifest:
+                    _verify_staged_manifest_files(resolved_stage, manifest)
+                indexed = _indexed_weight_files(resolved_stage)
+                if indexed is not None:
+                    has_weights = bool(indexed) and all(
+                        _is_nonzero_file(resolved_stage / rel) for rel in indexed
+                    )
+                else:
+                    has_weights = any(_is_nonzero_file(p) for p in resolved_stage.glob("*.safetensors"))
+                if not _is_nonzero_file(resolved_stage / "config.json") or not has_weights:
+                    raise PullTransferError(
+                        f"downloaded optional drafter {canonical_repo} is incomplete: "
+                        "missing config.json or .safetensors weight file",
+                        phase="verify",
+                    )
+                _write_source_marker(
+                    resolved_stage,
+                    repo_id=canonical_repo,
+                    revision=revision,
+                    resolved_sha=remote_sha,
+                    files=remote_files,
+                )
+                (resolved_stage / TRANSFER_MARKER_FILE).unlink(missing_ok=True)
+                _atomic_swap_directory(resolved_stage, dest, backup_dir)
+        except BaseException:
+            if staging_dir.exists() and not _directory_has_resumable_partials(staging_dir):
+                shutil.rmtree(staging_dir, ignore_errors=True)
+            raise
     resolved = dest
     final_size = (
         manifest_bytes_on_disk(resolved, manifest)

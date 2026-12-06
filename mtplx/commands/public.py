@@ -3337,6 +3337,31 @@ _GEMMA4_VISION_KEY_PREFIXES: tuple[str, ...] = (
     "model.embed_vision.",
 )
 
+_GEMMA4_EMBED_PROJECTION_KEYS: frozenset[str] = frozenset(
+    {
+        "embed_vision.embedding_projection.weight",
+        "model.embed_vision.embedding_projection.weight",
+    }
+)
+
+
+def _sanitize_json_strings(value: Any) -> Any:
+    """Recursively scrub signed URL queries, userinfo, and tokens from string fields."""
+    from mtplx.hf_loader import sanitize_download_text
+
+    def _walk(item: Any) -> Any:
+        if isinstance(item, str):
+            return sanitize_download_text(item)
+        if isinstance(item, dict):
+            return {k: _walk(v) for k, v in item.items()}
+        if isinstance(item, list):
+            return [_walk(v) for v in item]
+        if isinstance(item, tuple):
+            return [_walk(v) for v in item]
+        return item
+
+    return _walk(value)
+
 
 def _probe_local_gemma4_target_vision(target_dir: Path) -> dict[str, Any] | None:
     """Inspect a local Gemma 4 pair target directory's vision_config and safetensors headers."""
@@ -3387,11 +3412,16 @@ def _probe_local_gemma4_target_vision(target_dir: Path) -> dict[str, Any] | None
                 dt = meta.get("dtype")
                 if isinstance(dt, str) and dt.strip():
                     dtypes.add(dt.strip().upper())
+    missing_expected_keys: list[str] = []
+    if (declared or seen_keys) and not (seen_keys & _GEMMA4_EMBED_PROJECTION_KEYS):
+        missing_expected_keys.append("embed_vision.embedding_projection.weight")
     return {
         "declared": declared,
         "tower_tensors": len(seen_keys),
         "dtypes": sorted(dtypes),
         "header_error": header_error,
+        "missing_expected_keys": missing_expected_keys,
+        "missing_expected_count": len(missing_expected_keys),
     }
 
 
@@ -3479,9 +3509,20 @@ def _inspect_vision_gate(
     elif not declared:
         reason = "vision_config_missing: vision-family pack is missing vision_config"
     elif header_error:
-        reason = f"vision_header_error: {header_error}"
+        from mtplx.hf_loader import sanitize_download_text
+
+        reason = f"vision_header_error: {sanitize_download_text(header_error)}"
     elif missing_count > 0:
-        reason = f"vision_tensors_incomplete: missing {missing_count} expected vision tensor(s)"
+        missing_keys = [
+            str(k) for k in (vision_dict.get("missing_expected_keys") or ()) if k
+        ]
+        detail_suffix = (
+            f" ({', '.join(missing_keys[:3])})" if missing_keys else ""
+        )
+        reason = (
+            f"vision_tensors_incomplete: missing {missing_count} "
+            f"expected vision tensor(s){detail_suffix}"
+        )
     elif isinstance(expected, int) and expected > 0 and tower_tensors < expected:
         reason = (
             f"vision_tensors_incomplete: found {tower_tensors} of "
@@ -3582,9 +3623,11 @@ def cmd_inspect_model_public(args: Any) -> int:
         inspection.setdefault("optional_drafter", None)
     vision_failed = bool(vision_gate["required"] and not vision_gate["ok"])
     if vision_failed and unsafe_force:
+        from mtplx.hf_loader import sanitize_download_text
+
         print(
             f"[mtplx] WARNING: --unsafe-force-unverified bypassing vision integrity gate: "
-            f"{vision_gate['reason']}",
+            f"{sanitize_download_text(vision_gate['reason'])}",
             file=sys.stderr,
             flush=True,
         )
@@ -3593,6 +3636,7 @@ def cmd_inspect_model_public(args: Any) -> int:
         compatibility["vision_error"] = vision_gate["reason"]
         if int(compatibility.get("exit_code", 0) or 0) == 0:
             compatibility["exit_code"] = 2
+    inspection = _sanitize_json_strings(inspection)
     if as_json:
         _print(inspection)
     else:
@@ -11706,6 +11750,30 @@ def _health_speculation_mode(health: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _health_attention_quant_mode(health: Mapping[str, Any]) -> str | None:
+    from mtplx.profiles import normalize_attention_quant
+
+    receipt = health.get("runtime_receipt")
+    smode_rt = health.get("smode_runtime")
+    receipt_smode_rt = (
+        receipt.get("smode_runtime") if isinstance(receipt, Mapping) else None
+    )
+    for raw in (
+        smode_rt.get("attention_quant_active") if isinstance(smode_rt, Mapping) else None,
+        receipt_smode_rt.get("attention_quant_active")
+        if isinstance(receipt_smode_rt, Mapping)
+        else None,
+        health.get("attention_quant"),
+        receipt.get("attention_quant") if isinstance(receipt, Mapping) else None,
+    ):
+        if raw is not None and str(raw).strip():
+            try:
+                return normalize_attention_quant(raw)
+            except Exception:
+                return str(raw).strip().lower().replace("_", "-")
+    return None
+
+
 def _resolved_local_artifact_path(value: str | None) -> str | None:
     """Return canonical realpath when ``value`` is a local filesystem path, else None."""
     text = str(value or "").strip()
@@ -11879,6 +11947,23 @@ def _check_running_server_compatibility(
                 f"speculation mismatch (running {actual_spec!r}, requested {requested_spec!r})"
             )
 
+    raw_attn = str(getattr(args, "attention_quant", "auto") or "auto").strip()
+    attn_explicit = "attention-quant" in cli_flags or raw_attn.lower() not in {"", "auto"}
+    requested_attn: str | None = None
+    actual_attn = _health_attention_quant_mode(health)
+    if attn_explicit:
+        from mtplx.profiles import normalize_attention_quant
+
+        try:
+            requested_attn = normalize_attention_quant(raw_attn)
+        except Exception:
+            requested_attn = raw_attn.lower().replace("_", "-")
+        if requested_attn != "auto" and actual_attn != requested_attn:
+            mismatches.append("attention_quant")
+            detail_parts.append(
+                f"attention_quant mismatch (running {actual_attn!r}, requested {requested_attn!r})"
+            )
+
     if not mismatches:
         return None
 
@@ -11904,12 +11989,14 @@ def _check_running_server_compatibility(
             "model_path": actual_model_path,
             "compute_mode": actual_compute_mode,
             "speculation": actual_spec,
+            "attention_quant": actual_attn,
         },
         "requested": {
             "model": requested_display,
             "model_path": requested_ref,
             "compute_mode": requested_compute_mode,
             "speculation": requested_spec if spec_explicit else None,
+            "attention_quant": requested_attn if attn_explicit else None,
         },
         "actual_model": actual_model,
         "requested_model": requested_display,
@@ -11917,6 +12004,8 @@ def _check_running_server_compatibility(
         "requested_compute_mode": requested_compute_mode,
         "actual_speculation": actual_spec,
         "requested_speculation": requested_spec if spec_explicit else None,
+        "actual_attention_quant": actual_attn,
+        "requested_attention_quant": requested_attn if attn_explicit else None,
         "hints": hints,
     }
 
@@ -11947,6 +12036,13 @@ def _emit_running_server_mismatch(
         printer(
             f"  speculation: running={mismatch.get('actual_speculation') or 'unknown'} "
             f"requested={mismatch.get('requested_speculation')}"
+        )
+    if mismatch.get("requested_attention_quant") is not None and "attention_quant" in (
+        mismatch.get("mismatches") or ()
+    ):
+        printer(
+            f"  attention_quant: running={mismatch.get('actual_attention_quant') or 'unknown'} "
+            f"requested={mismatch.get('requested_attention_quant')}"
         )
     for hint in mismatch.get("hints") or ():
         printer(str(hint))

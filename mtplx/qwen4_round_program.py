@@ -347,6 +347,7 @@ def _try_fast_step(
             rows=1,
             commit_output=-1,
             extra_refs=extra_refs,
+            should_stop=should_stop,
         )
     except ReplayLost as exc:
         refuse_fn = getattr(site, "_refuse", None)

@@ -28,8 +28,10 @@ Key design properties:
 - Pass 2 merges across ``NSPLIT`` using ``256`` threads/TG (1 thread per head
   dimension, 100% coalesced reads and writes) with FP32 log-sum-exp rescaling
   and optional fused exact ``sigmoid(gate)`` output multiply.
-- Ships ON by default on M5+ with explicit kill switch
-  ``MTPLX_QSA_NAX_SPLIT_VERIFY=0`` for clean A/B benchmarking.
+- In default lossless mode, strictly gated on ``qsa_rows_attend.nax_split_proved()``
+  (Class A bit-equality proof on this GPU). Opt-in S-Mode or an explicit
+  ``MTPLX_QSA_NAX_SPLIT_VERIFY=1`` toggle enables split-K for benchmarking, and
+  ``MTPLX_QSA_NAX_SPLIT_VERIFY=0`` is the hard kill switch everywhere.
 - Static-shape grids (independent of runtime KV length) for full ``mx.compile``
   and native replay-site compatibility.
 """
@@ -61,17 +63,21 @@ __all__ = [
     "choose_n_splits",
     "dispatch_geometry",
     "enabled",
+    "explicitly_enabled",
+    "proof_admitted",
     "qsa_nax_split_verify_blocks",
     "qsa_nax_split_verify_dense",
     "qsa_nax_split_verify_tokens",
     "serves_blocks",
     "serves_dense",
     "serves_tokens",
+    "smode_active",
     "stats",
 ]
 
 ENV_SWITCH = "MTPLX_QSA_NAX_SPLIT_VERIFY"
 _OFF_VALUES = frozenset({"0", "off", "false", "no"})
+_ON_VALUES = frozenset({"1", "on", "true", "yes"})
 
 MIN_ROWS = 2
 MAX_ROWS = 15
@@ -109,6 +115,47 @@ def enabled() -> bool:
     """Return True unless ``MTPLX_QSA_NAX_SPLIT_VERIFY=0`` opts out."""
     raw = (os.environ.get(ENV_SWITCH) or "1").strip().lower()
     return raw not in _OFF_VALUES
+
+
+def explicitly_enabled() -> bool:
+    """Return True when ``MTPLX_QSA_NAX_SPLIT_VERIFY=1`` explicitly opts in."""
+    raw = (os.environ.get(ENV_SWITCH) or "").strip().lower()
+    return raw in _ON_VALUES
+
+
+def smode_active() -> bool:
+    """Return True when an opt-in S-Mode execution scope is active."""
+    try:
+        from mtplx.kernels.nax_verify_qmm import smode_nax_verify_active
+
+        if smode_nax_verify_active():
+            return True
+    except Exception:
+        pass
+    try:
+        from mtplx.kernels.v3_qsa_index import smode_qsa_rot8_active
+
+        if smode_qsa_rot8_active():
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def proof_admitted() -> bool:
+    """Return True when split-K verify is authorized for serving dispatch.
+
+    Default lossless execution strictly requires ``qsa_rows_attend.nax_split_proved()``.
+    Opt-in S-Mode scopes or an explicit ``MTPLX_QSA_NAX_SPLIT_VERIFY=1`` allow
+    benchmarking while ``MTPLX_QSA_NAX_SPLIT_VERIFY=0`` always disables dispatch.
+    """
+    if not enabled():
+        return False
+    if explicitly_enabled() or smode_active():
+        return True
+    from mtplx.kernels.qsa_rows_attend import nax_split_proved
+
+    return nax_split_proved()
 
 
 def available() -> bool:
@@ -189,8 +236,12 @@ def _check_base_qkv(
     *,
     min_gqa: int = 1,
     check_device: bool = True,
+    require_proof: Optional[bool] = None,
 ) -> bool:
     if check_device and not available():
+        return False
+    need_proof = check_device if require_proof is None else bool(require_proof)
+    if need_proof and not proof_admitted():
         return False
     if not (isinstance(q, mx.array) and isinstance(k, mx.array) and isinstance(v, mx.array)):
         return False
@@ -221,9 +272,12 @@ def serves_tokens(
     *,
     min_gqa: int = 1,
     check_device: bool = True,
+    require_proof: Optional[bool] = None,
 ) -> bool:
     """True when split-K M5 NAX verify serves ``(q, k, v, token_idx, token_ok)``."""
-    if not _check_base_qkv(q, k, v, min_gqa=min_gqa, check_device=check_device):
+    if not _check_base_qkv(
+        q, k, v, min_gqa=min_gqa, check_device=check_device, require_proof=require_proof
+    ):
         return False
     if not (isinstance(token_idx, mx.array) and isinstance(token_ok, mx.array)):
         return False
@@ -253,12 +307,20 @@ def serves_blocks(
     compress_ratio: int = RATIO,
     min_gqa: int = 1,
     check_device: bool = True,
+    require_proof: Optional[bool] = None,
 ) -> bool:
     """True when split-K M5 NAX verify serves block-indexed selections."""
     if int(compress_ratio) != RATIO:
         return False
     return serves_tokens(
-        q, k, v, block_ids, block_valid, min_gqa=min_gqa, check_device=check_device
+        q,
+        k,
+        v,
+        block_ids,
+        block_valid,
+        min_gqa=min_gqa,
+        check_device=check_device,
+        require_proof=require_proof,
     )
 
 
@@ -271,9 +333,12 @@ def serves_dense(
     min_gqa: int = 8,
     min_kv_capacity: int = 257,
     check_device: bool = True,
+    require_proof: Optional[bool] = None,
 ) -> bool:
     """True when split-K M5 NAX verify serves dense causal verify + gate."""
-    if not _check_base_qkv(q, k, v, min_gqa=min_gqa, check_device=check_device):
+    if not _check_base_qkv(
+        q, k, v, min_gqa=min_gqa, check_device=check_device, require_proof=require_proof
+    ):
         return False
     if not isinstance(gate, mx.array) or gate.dtype != q.dtype:
         return False
@@ -864,14 +929,14 @@ _MERGE_PLAIN_SOURCE = r"""
         for (int sp = 0; sp < NSPLIT; ++sp) {
             const float l_sp = ml_base[sp * 2 + 1];
             if (l_sp > 0.0f) {
-                const float w = fast::exp2(ml_base[sp * 2 + 0] - m_max);
+                const float w = metal::precise::exp2(ml_base[sp * 2 + 0] - m_max);
                 l_tot = metal::fma(l_sp, w, l_tot);
                 acc = metal::fma(w, o_base[size_t(sp) * 256u], acc);
             }
         }
     }
-    const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
-    out[slot * 256u + size_t(d)] = OUT_T(acc * inv_l);
+    const float norm_val = (l_tot > 0.0f) ? metal::precise::divide(acc, l_tot) : 0.0f;
+    out[slot * 256u + size_t(d)] = OUT_T(norm_val);
 """
 
 _MERGE_GATED_SOURCE = r"""
@@ -896,14 +961,14 @@ _MERGE_GATED_SOURCE = r"""
         for (int sp = 0; sp < NSPLIT; ++sp) {
             const float l_sp = ml_base[sp * 2 + 1];
             if (l_sp > 0.0f) {
-                const float w = fast::exp2(ml_base[sp * 2 + 0] - m_max);
+                const float w = metal::precise::exp2(ml_base[sp * 2 + 0] - m_max);
                 l_tot = metal::fma(l_sp, w, l_tot);
                 acc = metal::fma(w, o_base[size_t(sp) * 256u], acc);
             }
         }
     }
-    const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
-    const T attn_val = static_cast<T>(acc * inv_l);
+    const float norm_val = (l_tot > 0.0f) ? metal::precise::divide(acc, l_tot) : 0.0f;
+    const T attn_val = static_cast<T>(norm_val);
     const size_t g_off = size_t(row) * size_t(gate_strides[1])
                        + size_t(qh) * size_t(gate_strides[2])
                        + size_t(d) * size_t(gate_strides[3]);

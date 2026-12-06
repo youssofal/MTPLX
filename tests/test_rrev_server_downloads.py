@@ -197,6 +197,28 @@ def test_f1_lossless_strips_pack_speculation_mode_and_gates_inkling_env(
     assert ov_explicit["MTPLX_SPECULATION_MODE"] == "block-drafter"
     assert ov_explicit["MTPLX_SPECULATION_MODE_EXPLICIT"] == "1"
 
+    # Profile env validator accepts MTPLX_SPECULATION_MODE_EXPLICIT while pack contracts strip it.
+    from mtplx.profiles import (
+        apply_profile_env,
+        normalize_runtime_env_overrides,
+        runtime_env_overrides_from_contract,
+    )
+
+    assert normalize_runtime_env_overrides(ov_explicit)["MTPLX_SPECULATION_MODE_EXPLICIT"] == "1"
+    scratch_env: dict[str, str] = {}
+    apply_profile_env("sustained", environ=scratch_env, runtime_env_overrides=ov_explicit)
+    assert scratch_env["MTPLX_SPECULATION_MODE"] == "block-drafter"
+    assert scratch_env["MTPLX_SPECULATION_MODE_EXPLICIT"] == "1"
+    contract_ov = runtime_env_overrides_from_contract(
+        {
+            "runtime_env_overrides": {
+                "MTPLX_SPECULATION_MODE": "block-drafter",
+                "MTPLX_SPECULATION_MODE_EXPLICIT": "1",
+            }
+        }
+    )
+    assert "MTPLX_SPECULATION_MODE_EXPLICIT" not in contract_ov
+
     # Inside dflash2/config.py: ambient/pack MTPLX_SPECULATION_MODE=block-drafter under lossless is rejected.
     monkeypatch.setenv("MTPLX_SPECULATION_MODE", "block-drafter")
     monkeypatch.setenv("MTPLX_COMPUTE_MODE", "lossless")
@@ -329,6 +351,54 @@ def test_f2_attention_quant_in_cache_fingerprint_profile_digest_and_cold_identit
     )
     assert d_auto == d_exact
     assert len({d_exact, d_q8, d_q4}) == 3
+
+    # Bare MTPLX_ATTENTION_QUANT=hc-q8 without kernel flag enabled MUST report exact
+    # (never collide with active --attention-quant hc-q8 KV fingerprint or digest).
+    monkeypatch.setenv("MTPLX_ATTENTION_QUANT", "hc-q8")
+    assert openai_mod._effective_attention_quant(_mk_state("auto").args) == "exact"
+    fp_env_only = openai_mod._policy_fingerprint(_mk_state("auto"), thinking_enabled=True)
+    assert fp_env_only == fp_exact
+    assert fp_env_only != fp_q8
+    d_env_only = openai_mod._compute_server_profile_digest(
+        model_path="/models/qwen4-35b",
+        backend_id="qwen4_moe",
+        compute_mode=ComputeMode.LOSSLESS,
+        attention_quant="auto",
+    )
+    assert d_env_only == d_exact
+    assert d_env_only != d_q8
+
+    # Server startup honors MTPLX_ATTENTION_QUANT=hc-q8 identically to --attention-quant hc-q8.
+    monkeypatch.setattr(openai_mod, "_served_model_type_is_qwen3_5_moe", lambda _a: False)
+    monkeypatch.setattr(openai_mod, "_served_model_type_is_qwen4_exp", lambda _a: False)
+    monkeypatch.setattr(openai_mod, "_served_family_env_stamp", lambda _a: {})
+    ov_env_q8 = openai_mod._server_runtime_env_overrides(
+        SimpleNamespace(
+            generation_mode="mtp",
+            verify_strategy="capture_commit",
+            scheduler_mode="serial",
+            attention_quant="auto",
+        ),
+        {},
+    )
+    assert ov_env_q8["MTPLX_ATTENTION_QUANT"] == "hc-q8"
+    assert ov_env_q8["MTPLX_QWEN4_HC_VERIFY_Q8"] == "1"
+    monkeypatch.setenv("MTPLX_QWEN4_HC_VERIFY_Q8", "1")
+    assert openai_mod._effective_attention_quant(_mk_state("auto").args) == "hc-q8"
+    assert openai_mod._policy_fingerprint(_mk_state("auto"), thinking_enabled=True) == fp_q8
+    monkeypatch.delenv("MTPLX_QWEN4_HC_VERIFY_Q8", raising=False)
+    monkeypatch.delenv("MTPLX_ATTENTION_QUANT", raising=False)
+
+    # Runtime proof showing Q8 declined forces exact even with --attention-quant hc-q8;
+    # checkpoint-native 8b/g64 (zero requantization) stays exact under auto.
+    declined_rt = SimpleNamespace(
+        _mtplx_hc_verify_read_q8={"installed": False, "modules": 0, "prequantized_modules": 0}
+    )
+    assert openai_mod._effective_attention_quant(_mk_state("hc-q8").args, runtime=declined_rt) == "exact"
+    prequant_rt = SimpleNamespace(
+        _mtplx_hc_verify_read_q8={"installed": True, "modules": 40, "prequantized_modules": 40}
+    )
+    assert openai_mod._effective_attention_quant(_mk_state("auto").args, runtime=prequant_rt) == "exact"
 
 
 # ---------------------------------------------------------------------------
@@ -504,6 +574,62 @@ def test_f5_occupied_port_guard_speculation_active_and_authoritative_realpath(
         is None
     )
 
+    # Explicit --attention-quant mismatch refuses attach (running hc-q8 vs requested exact).
+    health_q8 = {
+        "ok": True,
+        "model": "shared-alias",
+        "model_path": str(pack_a),
+        "compute_mode": "lossless",
+        "smode_runtime": {"speculation_active": "mtp", "attention_quant_active": "hc-q8"},
+    }
+    assert public._health_attention_quant_mode(health_q8) == "hc-q8"
+    args_exact_attn = SimpleNamespace(
+        model=str(pack_a),
+        model_id="shared-alias",
+        attention_quant="exact",
+        _cli_flags={"model", "attention-quant"},
+    )
+    mm_attn = public._check_running_server_compatibility(
+        args_exact_attn, health_q8, host="127.0.0.1", port=8000, runtime_model=str(pack_a)
+    )
+    assert mm_attn is not None
+    assert "attention_quant" in mm_attn["mismatches"]
+    assert mm_attn["actual_attention_quant"] == "hc-q8"
+    assert mm_attn["requested_attention_quant"] == "exact"
+
+    # Missing attention_quant_active refuses explicit non-auto --attention-quant.
+    mm_attn_unknown = public._check_running_server_compatibility(
+        args_exact_attn, health_mtp, host="127.0.0.1", port=8000, runtime_model=str(pack_a)
+    )
+    assert mm_attn_unknown is not None
+    assert "attention_quant" in mm_attn_unknown["mismatches"]
+
+    # Matching explicit --attention-quant or auto attaches cleanly.
+    args_q8_match = SimpleNamespace(
+        model=str(pack_a),
+        model_id="shared-alias",
+        attention_quant="hc-q8",
+        _cli_flags={"model", "attention-quant"},
+    )
+    assert (
+        public._check_running_server_compatibility(
+            args_q8_match, health_q8, host="127.0.0.1", port=8000, runtime_model=str(pack_a)
+        )
+        is None
+    )
+    args_auto_attn = SimpleNamespace(
+        model=str(pack_a),
+        model_id="shared-alias",
+        attention_quant="auto",
+        _cli_flags={"model"},
+    )
+    assert (
+        public._check_running_server_compatibility(
+            args_auto_attn, health_q8, host="127.0.0.1", port=8000, runtime_model=str(pack_a)
+        )
+        is None
+    )
+
 
 # ---------------------------------------------------------------------------
 # Finding 6: MTP verify-only receipt returns native_round_pct=None (not 100.0)
@@ -520,7 +646,7 @@ def test_f6_mtp_verify_only_native_round_pct_is_none_until_both_stages_observed(
         )
         is None
     )
-    # 0% verify upper-bounds native_round_pct to 0.0.
+    # 0 draft observations + 0/10 verify returns None consistently with contracts.py.
     assert (
         openai_mod._honest_native_round_pct(
             draft_native_rounds=0,
@@ -528,7 +654,7 @@ def test_f6_mtp_verify_only_native_round_pct_is_none_until_both_stages_observed(
             verify_native_rounds=0,
             verify_total_rounds=10,
         )
-        == 0.0
+        is None
     )
     # Pure AR reports verify_native_pct.
     assert (
@@ -564,6 +690,27 @@ def test_f6_mtp_verify_only_native_round_pct_is_none_until_both_stages_observed(
     assert req_mtp_verify_only["verify_native_pct"] == 100.0
     assert req_mtp_verify_only["native_round_pct"] is None
     assert req_mtp_verify_only["runtime_receipt"]["native_round_pct"] is None
+
+    # Zero draft + 0/10 native verify must return None in BOTH typed RuntimeReceipt and HTTP receipt.
+    zero_verify_stats = {
+        "generation_mode": "mtp",
+        "draft_native_rounds": 0,
+        "draft_total_rounds": 0,
+        "verify_native_rounds": 0,
+        "verify_total_rounds": 10,
+    }
+    typed_zero = openai_mod.build_runtime_receipt(mtp_state, stats=zero_verify_stats)
+    http_zero = openai_mod._request_runtime_receipt_fields(
+        stats=zero_verify_stats,
+        prompt_tokens=16,
+        cached_tokens=0,
+        new_prefill_tokens=16,
+        state=mtp_state,
+    )
+    assert typed_zero.native_round_pct is None
+    assert typed_zero.to_dict()["native_round_pct"] is None
+    assert http_zero["native_round_pct"] is None
+    assert http_zero["runtime_receipt"]["native_round_pct"] is None
 
     req_ar = openai_mod._request_runtime_receipt_fields(
         stats={
@@ -727,7 +874,13 @@ def test_f8_inkling_reasoning_split_and_ordinary_chat_nonstream_and_stream_repai
     def _fake_dispatch(_state: Any, prompt_ids: list[int], **kwargs: Any) -> dict[str, Any]:
         idx = len(calls)
         text, tokens, finish = scripted[idx]
-        calls.append({"prompt_ids": list(prompt_ids), "batch_key": kwargs.get("batch_key")})
+        calls.append(
+            {
+                "prompt_ids": list(prompt_ids),
+                "batch_key": kwargs.get("batch_key"),
+                "max_tokens": kwargs.get("max_tokens"),
+            }
+        )
         cb = kwargs.get("token_callback")
         if cb is not None:
             cb(tokens)
@@ -801,6 +954,68 @@ def test_f8_inkling_reasoning_split_and_ordinary_chat_nonstream_and_stream_repai
     assert resp_ok.status_code == 200
     assert len(calls) == 1
 
+    # max_tokens=8 with 4-token pass 1 caps pass 2 to max_tokens=4 AND reports total=8 in both modes.
+    scripted[:] = [
+        ("<|content_thinking|>Wait", [104, 87, 97, 999], "stop"),
+        ("42ok", [52, 50, 111, 107], "length"),
+    ]
+    calls.clear()
+    resp_cap = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": app_state.model_id,
+            "messages": [{"role": "user", "content": "What is 6*7?"}],
+            "stream": False,
+            "max_tokens": 8,
+            "enable_thinking": True,
+        },
+    )
+    assert resp_cap.status_code == 200, resp_cap.text
+    assert len(calls) == 2
+    assert calls[0]["max_tokens"] == 8
+    assert calls[1]["max_tokens"] == 4
+    assert resp_cap.json()["usage"]["completion_tokens"] == 8
+
+    calls.clear()
+    sresp_cap = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": app_state.model_id,
+            "messages": [{"role": "user", "content": "What is 6*7?"}],
+            "stream": True,
+            "max_tokens": 8,
+            "enable_thinking": True,
+        },
+    )
+    assert sresp_cap.status_code == 200, sresp_cap.text
+    assert len(calls) == 2
+    assert calls[0]["max_tokens"] == 8
+    assert calls[1]["max_tokens"] == 4
+    stream_events = [
+        json.loads(line[6:])
+        for line in sresp_cap.text.splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+    ]
+    final_usage = [ev["usage"] for ev in stream_events if ev.get("usage")]
+    assert final_usage
+    assert final_usage[-1]["completion_tokens"] == 8
+
+    # When pass 1 already consumes max_tokens (4 >= 4), skip repair entirely.
+    calls.clear()
+    resp_exhausted = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": app_state.model_id,
+            "messages": [{"role": "user", "content": "What is 6*7?"}],
+            "stream": False,
+            "max_tokens": 4,
+            "enable_thinking": True,
+        },
+    )
+    assert resp_exhausted.status_code == 200, resp_exhausted.text
+    assert len(calls) == 1
+    assert resp_exhausted.json()["usage"]["completion_tokens"] == 4
+
 
 # ---------------------------------------------------------------------------
 # Finding 9: Request receipt reports actual executed drafter & decline reason
@@ -865,6 +1080,75 @@ def test_f9_request_receipt_reports_executed_drafter_and_decline_reason() -> Non
     assert rec_ar["smode_runtime"]["speculation_active"] == "off"
     assert rec_ar["speculation_decline_reason"] == "logprobs_requested"
     assert rec_ar["native_round_pct"] == 100.0
+
+    # Inkling dflash2_tree_verify / dspark in inkling_draft_sampling.drafter map cleanly in receipt & /health.
+    inkling_state = SimpleNamespace(
+        compute_mode=ComputeMode.SMODE_STANDARD,
+        execution_profile_digest="f" * 64,
+        args=SimpleNamespace(model="inkling", generation_mode="mtp", load_mtp=True, speculation="auto"),
+        runtime=SimpleNamespace(
+            model_path="inkling",
+            backend_id="inkling2_loop",
+            mtp_enabled=True,
+            dflash2=object(),
+            dflash2_status={"enabled": True, "requested": True, "selected_drafter": "dflash2"},
+        ),
+        v3_scheduler=None,
+    )
+    health_df2 = openai_mod._runtime_receipt_health_fields(inkling_state)
+    assert health_df2["smode_runtime"]["speculation_active"] == "block-drafter"
+
+    inkling_lossless_state = SimpleNamespace(
+        compute_mode=ComputeMode.LOSSLESS,
+        execution_profile_digest="f" * 64,
+        args=SimpleNamespace(model="inkling", generation_mode="mtp", load_mtp=True, speculation="auto"),
+        runtime=SimpleNamespace(model_path="inkling", backend_id="inkling2_loop", mtp_enabled=True),
+        v3_scheduler=None,
+        last_metrics=[{"inkling_draft_sampling": {"drafter": "dflash2_tree_verify"}}],
+    )
+    health_from_last = openai_mod._runtime_receipt_health_fields(inkling_lossless_state)
+    assert health_from_last["smode_runtime"]["speculation_active"] == "block-drafter"
+
+    rec_df2 = openai_mod._request_runtime_receipt_fields(
+        stats={
+            "generation_mode": "mtp",
+            "inkling_draft_sampling": {"drafter": "dflash2_tree_verify"},
+            "draft_native_rounds": 3,
+            "draft_total_rounds": 3,
+            "verify_native_rounds": 3,
+            "verify_total_rounds": 3,
+        },
+        prompt_tokens=16,
+        cached_tokens=0,
+        new_prefill_tokens=16,
+        state=SimpleNamespace(
+            compute_mode=ComputeMode.LOSSLESS,
+            execution_profile_digest="f" * 64,
+            args=SimpleNamespace(model="inkling", generation_mode="mtp", load_mtp=True, speculation="auto"),
+            runtime=SimpleNamespace(model_path="inkling", backend_id="inkling2_loop", mtp_enabled=True),
+            v3_scheduler=None,
+        ),
+    )
+    assert rec_df2["smode_runtime"]["speculation_active"] == "block-drafter"
+    assert rec_df2["runtime_receipt"]["smode_runtime"]["speculation_active"] == "block-drafter"
+
+    rec_dspark = openai_mod._request_runtime_receipt_fields(
+        stats={
+            "generation_mode": "mtp",
+            "inkling_draft_sampling": {"drafter": "dspark_v1"},
+            "draft_native_rounds": 2,
+            "draft_total_rounds": 2,
+            "verify_native_rounds": 2,
+            "verify_total_rounds": 2,
+        },
+        prompt_tokens=16,
+        cached_tokens=0,
+        new_prefill_tokens=16,
+        state=inkling_state,
+    )
+    assert rec_dspark["smode_runtime"]["speculation_active"] == "mtp"
+    assert rec_dspark["smode_runtime"]["speculation_configured"] == "block-drafter"
+    assert rec_dspark["executed_speculation_mode"] == "mtp"
 
 
 # ---------------------------------------------------------------------------
@@ -1031,6 +1315,97 @@ def test_f10_atomic_drafter_and_trunk_updates_never_mix_revisions(
     assert (trunk / "model-00002-of-00002.safetensors").read_bytes() == s2_new
     assert (trunk / "drafter" / "model.safetensors").read_bytes() == b"keep-me"
 
+    # C. Failed post-pull verification/swap MUST NOT emit premature `complete` event.
+    events_fail: list[dict[str, Any]] = []
+    c_v3 = b'{"v":3}'
+    v3_meta = {
+        "config.json": {"size": len(c_v3), "sha256": hashlib.sha256(c_v3).hexdigest()},
+        "model.safetensors.index.json": {"size": len(idx_old), "sha256": hashlib.sha256(idx_old).hexdigest()},
+        "model-00001-of-00002.safetensors": {"size": len(s1_new), "sha256": hashlib.sha256(s1_new).hexdigest()},
+        "model-00002-of-00002.safetensors": {"size": len(s2_new), "sha256": hashlib.sha256(s2_new).hexdigest()},
+    }
+    _install_hub_mock(
+        monkeypatch,
+        files_meta=v3_meta,
+        handler=lambda fn, url, _h: _FakeStreamResponse(
+            chunks=[{"config.json": c_v3, "model.safetensors.index.json": idx_old, "model-00001-of-00002.safetensors": s1_new, "model-00002-of-00002.safetensors": s2_new}[fn]],
+            url=url,
+        ),
+        sha="3" * 40,
+    )
+    real_swap = model_updates._atomic_swap_directory
+    monkeypatch.setattr(
+        model_updates,
+        "_atomic_swap_directory",
+        lambda *_a, **_k: (_ for _ in ()).throw(OSError("simulated swap failure")),
+    )
+    with pytest.raises(OSError, match="simulated swap failure"):
+        model_updates.update_cached_model(
+            "owner/trunk",
+            cache_dir=cache,
+            manifest={"schema": 1, "models": {"owner/trunk": {"revision": "3" * 40}}},
+            progress_callback=events_fail.append,
+        )
+    assert not any(ev.get("event") == "complete" for ev in events_fail)
+    monkeypatch.setattr(model_updates, "_atomic_swap_directory", real_swap)
+
+    # D. Retry with --installed-path recovers interrupted swap when only backup dir exists.
+    backup = cache / f".{trunk.name}.update-backup"
+    trunk.rename(backup)
+    assert not trunk.exists()
+    events_ok: list[dict[str, Any]] = []
+    res_rec = model_updates.update_cached_model(
+        "owner/trunk",
+        cache_dir=cache,
+        destination_path=trunk,
+        manifest={"schema": 1, "models": {"owner/trunk": {"revision": "3" * 40}}},
+        progress_callback=events_ok.append,
+    )
+    assert res_rec["path"] == str(trunk)
+    assert (trunk / "config.json").read_bytes() == c_v3
+    assert any(ev.get("event") == "complete" and ev.get("path") == str(trunk) for ev in events_ok)
+
+    # E. Concurrent pull_optional_component installs isolate staging dirs without clobbering or deadlock.
+    conc_dest = tmp_path / "pack_conc" / "drafter"
+    conc_dest.parent.mkdir(parents=True)
+    barrier = threading.Barrier(2, timeout=5.0)
+    seen_stages: list[Path] = []
+    stage_lock = threading.Lock()
+    real_dl_snap = hf_loader._download_snapshot_with_structured_progress
+
+    def _sync_dl_snap(**kwargs: Any):
+        stage_dir = Path(kwargs["destination"])
+        with stage_lock:
+            seen_stages.append(stage_dir)
+        barrier.wait()
+        return real_dl_snap(**kwargs)
+
+    monkeypatch.setattr(hf_loader, "_download_snapshot_with_structured_progress", _sync_dl_snap)
+    _install_hub_mock(
+        monkeypatch,
+        files_meta=d_meta,
+        handler=lambda fn, url, _h: _FakeStreamResponse(
+            chunks=[new_cfg if fn == "config.json" else new_wt], url=url
+        ),
+        sha="b" * 40,
+    )
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [
+            pool.submit(
+                hf_loader.pull_optional_component,
+                "incoai/Inkling-2-Mini-DFlash2",
+                destination=conc_dest,
+                max_retries=0,
+            )
+            for _ in range(2)
+        ]
+        results = [f.result(timeout=10.0) for f in futs]
+    assert len(seen_stages) == 2
+    assert seen_stages[0] != seen_stages[1]
+    assert all(r["path"] == str(conc_dest) for r in results)
+    assert (conc_dest / "config.json").read_bytes() == new_cfg
+    assert (conc_dest / "model.safetensors").read_bytes() == new_wt
+
 
 # ---------------------------------------------------------------------------
 # Finding 11: Accept legitimate HF cache blob symlinks on READ; reject writes/escapes
@@ -1091,6 +1466,42 @@ def test_f11_hf_cache_blob_symlinks_allowed_on_read_only(tmp_path: Path) -> None
     plain.mkdir()
     (plain / "config.json").symlink_to(outside)
     assert hf_loader.inspect_required_pack_files(plain)["ok"] is False
+
+    # Subdirectory (e.g. Gemma 4 target/) symlinks into the SAME repo's blobs/ validate cleanly.
+    gemma_repo = tmp_path / "models--owner--gemma4"
+    gemma_blobs = gemma_repo / "blobs"
+    gemma_snap = gemma_repo / "snapshots" / ("d" * 40)
+    gemma_target = gemma_snap / "target"
+    gemma_asst = gemma_snap / "assistant"
+    gemma_blobs.mkdir(parents=True)
+    gemma_target.mkdir(parents=True)
+    gemma_asst.mkdir(parents=True)
+    t_cfg_blob = gemma_blobs / "blob_t_cfg"
+    t_wt_blob = gemma_blobs / "blob_t_wt"
+    a_cfg_blob = gemma_blobs / "blob_a_cfg"
+    a_wt_blob = gemma_blobs / "blob_a_wt"
+    t_cfg_blob.write_bytes(b'{"model_type":"gemma4"}')
+    t_wt_blob.write_bytes(b"target-weights")
+    a_cfg_blob.write_bytes(b'{"model_type":"gemma4_assistant"}')
+    a_wt_blob.write_bytes(b"asst-weights")
+    (gemma_target / "config.json").symlink_to("../../../blobs/blob_t_cfg")
+    (gemma_target / "model.safetensors").symlink_to("../../../blobs/blob_t_wt")
+    (gemma_asst / "config.json").symlink_to("../../../blobs/blob_a_cfg")
+    (gemma_asst / "model.safetensors").symlink_to("../../../blobs/blob_a_wt")
+    (gemma_snap / "mtplx_pair.json").write_text(
+        json.dumps({"format_version": 1, "layout": {"target": "target", "assistant": "assistant"}}),
+        encoding="utf-8",
+    )
+    assert hf_loader.inspect_required_pack_files(gemma_target)["ok"] is True
+    assert hf_loader.inspect_required_pack_files(gemma_snap)["ok"] is True
+
+    # Cross-repo blobs/ symlink from target/ MUST still be rejected.
+    (gemma_target / "cross.json").symlink_to(cfg_blob)
+    res_cross = hf_loader.inspect_required_pack_files(
+        gemma_target, marker={"files": {"cross.json": {"size": cfg_blob.stat().st_size}}}
+    )
+    assert res_cross["ok"] is False
+    assert "cross.json" in res_cross["missing_files"]
 
 
 # ---------------------------------------------------------------------------
@@ -1193,6 +1604,72 @@ def test_f12_resumed_206_without_manifest_size_rejects_truncated_and_checks_git_
     assert not (dest_bad / "config.json").exists()
     assert not (dest_bad / "config.json.incomplete").exists()
 
+    # Aria2 download path also enforces Git blob SHA-1 before renaming.
+    from mtplx import aria2_downloader
+
+    orig_run_aria2 = aria2_downloader.run_aria2_downloads
+    dest_a2_bad = tmp_path / "dest_a2_bad"
+    dest_a2_bad.mkdir()
+
+    def _aria2_tampered(downloads: Any, **_kw: Any) -> None:
+        for dl in downloads:
+            dl.output.write_bytes(b"tampered!")
+            dl.output.with_name(dl.output.name + ".aria2").write_bytes(b"ctl")
+
+    aria2_downloader.run_aria2_downloads = _aria2_tampered  # type: ignore[assignment]
+    try:
+        with pytest.raises(hf_loader.PullTransferError, match="Git blob digest"):
+            hf_loader._download_repo_files_with_aria2(
+                [bad_file],
+                executable="aria2c",
+                repo_id="owner/repo",
+                revision="main",
+                destination=dest_a2_bad,
+                hf_hub_url=lambda repo_id, filename, revision=None: f"https://h/{repo_id}/{filename}",
+                build_hf_headers=lambda **_k: {},
+                token=None,
+                callback=None,
+                total_bytes=None,
+                started_at=0.0,
+                progress_interval_s=1.0,
+                last_emit_at=0.0,
+                last_emit_size=0,
+            )
+    finally:
+        aria2_downloader.run_aria2_downloads = orig_run_aria2  # type: ignore[assignment]
+    assert not (dest_a2_bad / "config.json").exists()
+    assert not (dest_a2_bad / "config.json.incomplete").exists()
+    assert not (dest_a2_bad / "config.json.incomplete.aria2").exists()
+
+    dest_a2_ok = tmp_path / "dest_a2_ok"
+    dest_a2_ok.mkdir()
+
+    def _aria2_good(downloads: Any, **_kw: Any) -> None:
+        for dl in downloads:
+            dl.output.write_bytes(payload)
+
+    aria2_downloader.run_aria2_downloads = _aria2_good  # type: ignore[assignment]
+    try:
+        hf_loader._download_repo_files_with_aria2(
+            [repo_file],
+            executable="aria2c",
+            repo_id="owner/repo",
+            revision="main",
+            destination=dest_a2_ok,
+            hf_hub_url=lambda repo_id, filename, revision=None: f"https://h/{repo_id}/{filename}",
+            build_hf_headers=lambda **_k: {},
+            token=None,
+            callback=None,
+            total_bytes=len(payload),
+            started_at=0.0,
+            progress_interval_s=1.0,
+            last_emit_at=0.0,
+            last_emit_size=0,
+        )
+    finally:
+        aria2_downloader.run_aria2_downloads = orig_run_aria2  # type: ignore[assignment]
+    assert (dest_a2_ok / "config.json").read_bytes() == payload
+
 
 # ---------------------------------------------------------------------------
 # Finding 13: N-gram multi-shard layer parser detects missing shard 2-of-2
@@ -1281,11 +1758,14 @@ def test_f15_gemma4_vision_gate_fails_closed_without_config_and_tensors(
     assert gate_empty["required"] is True
     assert gate_empty["ok"] is False
 
-    # Local Gemma 4 pair with 356 BF16 vision tensors but NO vision_config -> fail closed.
+    # Local Gemma 4 pair with canonical 355 vision_tower + 1 embed_vision = 356 BF16 tensors, NO vision_config -> fail closed.
     pair_dir = tmp_path / "Gemma4-MTPLX-Optimized-Speed"
     target_dir = pair_dir / "target"
     target_dir.mkdir(parents=True)
-    keys = [f"model.vision_tower.layer.{i}.weight" for i in range(356)]
+    keys = [
+        *[f"vision_tower.encoder.layers.{i}.weight" for i in range(355)],
+        "embed_vision.embedding_projection.weight",
+    ]
     _write_safetensors_headers(target_dir / "vision.safetensors", keys, dtype="BF16")
     (target_dir / "config.json").write_text(json.dumps({"model_type": "gemma4"}), encoding="utf-8")
 
@@ -1301,7 +1781,7 @@ def test_f15_gemma4_vision_gate_fails_closed_without_config_and_tensors(
     assert gate_no_cfg["ok"] is False
     assert "vision_config_missing" in (gate_no_cfg["reason"] or "")
 
-    # Adding vision_config passes cleanly.
+    # Adding vision_config passes cleanly with all 356 canonical keys.
     (target_dir / "config.json").write_text(
         json.dumps({"model_type": "gemma4", "vision_config": {"hidden_size": 32}}),
         encoding="utf-8",
@@ -1317,6 +1797,21 @@ def test_f15_gemma4_vision_gate_fails_closed_without_config_and_tensors(
     assert gate_ok["required"] is True
     assert gate_ok["ok"] is True
     assert gate_ok["tower_tensors"] == 356
+
+    # 356 vision_tower.* tensors WITHOUT embed_vision.embedding_projection.weight MUST fail closed.
+    keys_no_proj = [f"vision_tower.encoder.layers.{i}.weight" for i in range(356)]
+    _write_safetensors_headers(target_dir / "vision.safetensors", keys_no_proj, dtype="BF16")
+    gate_no_proj = public._inspect_vision_gate(
+        "Youssofal/Gemma4-MTPLX-Optimized-Speed",
+        {
+            "model_dir": str(pair_dir),
+            "model_type": "gemma4_pair",
+            "gemma4_pair": {"target_model": str(target_dir)},
+        },
+    )
+    assert gate_no_proj["required"] is True
+    assert gate_no_proj["ok"] is False
+    assert "embed_vision.embedding_projection.weight" in (gate_no_proj["reason"] or "")
 
     # Non-vision catalog entry (Laguna) stays unaffected.
     gate_laguna = public._inspect_vision_gate(
@@ -1414,3 +1909,32 @@ def test_f16_json_failure_and_cancel_scrub_signed_urls_in_model_and_target(
     out_dr_cancel = capsys.readouterr().out
     assert "SECRET123" not in out_dr_cancel
     assert "deadbeef" not in out_dr_cancel
+
+    # inspect --json returning an inspection dict with signed URLs inside vision.header_error,
+    # vision_gate.reason, and compatibility.vision_error must scrub every nested string.
+    class _FakeInsp:
+        def to_dict(self) -> dict[str, Any]:
+            return {
+                "model_dir": "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed",
+                "source": "hf",
+                "model_type": "qwen4_moe",
+                "architecture": "Qwen4MoeForConditionalGeneration",
+                "vision": {
+                    "declared": True,
+                    "tower_tensors": 333,
+                    "header_error": f"shard 403 at {secret_url}",
+                },
+                "compatibility": {"can_run": True, "exit_code": 0},
+            }
+
+    monkeypatch.setattr(public, "inspect_model", lambda *_a, **_k: _FakeInsp())
+    rc_insp_hdr = cli.main(["inspect", "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed", "--json"])
+    assert rc_insp_hdr == 2
+    out_insp_hdr = capsys.readouterr().out
+    assert "SECRET123" not in out_insp_hdr
+    assert "deadbeef" not in out_insp_hdr
+    assert "user:pass" not in out_insp_hdr
+    parsed_hdr = json.loads(out_insp_hdr)
+    assert "?" not in parsed_hdr["vision"]["header_error"]
+    assert "?" not in parsed_hdr["vision_gate"]["reason"]
+    assert "?" not in parsed_hdr["compatibility"]["vision_error"]

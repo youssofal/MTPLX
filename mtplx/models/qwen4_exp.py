@@ -2215,12 +2215,20 @@ class GatedResidual(nn.Module):
         if q8_pack is not None:
             from mtplx.kernels.hc_verify_read_q8 import (
                 hc_final_mix_q8,
+                hc_verify_q8_requant_enabled,
                 hc_verify_q8_supported,
                 hc_verify_read_q8,
             )
 
+            q8_ok = hc_verify_read.serves(self, hyper_input.dtype, rows, context, q8=True)
+            if (
+                not q8_ok
+                and hc_verify_q8_requant_enabled()
+                and not getattr(self, "_q8_verify_prequantized", False)
+            ):
+                q8_ok = hc_verify_read._module_geometry(self) is not None
             lowrank = int(self.input_mix_weight_down.weight.shape[0])
-            if hc_verify_q8_supported(
+            if q8_ok and hc_verify_q8_supported(
                 self.hc_count, self.hidden_size, lowrank, rows, hyper_input.dtype
             ):
                 if combine:
@@ -4783,8 +4791,9 @@ def _resolve_mtp_attention_window_fixed(
         when the threshold ``kv_len > min_context`` does not apply.
       - ``("eager", start, end)`` when ``pos_start`` is a concrete integer or
         eager scalar array with ``t_live = pos_start + query_rows > min_context``.
-      - ``("traced", eff_win, cap)`` when ``pos_start`` is a traced graph tensor
-        inside ``mx.compile`` on a bank whose static capacity exceeds ``min_context``.
+      - ``("traced", eff_win, min_ctx)`` when ``pos_start`` is a traced graph tensor
+        inside ``mx.compile`` on a bank whose static capacity exceeds ``min_context``;
+        the caller guards activation dynamically on ``pos_start + query_rows > min_ctx``.
     """
     cfg = _MTP_ATTN_WINDOW.get()
     if cfg is None:
@@ -4818,7 +4827,7 @@ def _resolve_mtp_attention_window_fixed(
             return None
         return ("eager", start_i, end_i)
 
-    return ("traced", eff_win, cap_i)
+    return ("traced", eff_win, int(min_ctx))
 
 
 @contextlib.contextmanager
@@ -5391,7 +5400,24 @@ class QSACache:
         else:
             self.position_ids[:, start:end] = self._positions3_for_span(start, length, vrope)
 
+    def _invalidate_rot8_adapters(self, *, from_block: int = 0) -> None:
+        adapters = self.__dict__.get("_rot8_adapters")
+        if not adapters:
+            return
+        if from_block <= 0:
+            for entry in adapters.values():
+                entry[0].reset()
+            adapters.clear()
+            self._rot8_generation = int(self.__dict__.get("_rot8_generation", 0)) + 1
+            return
+        for key, entry in list(adapters.items()):
+            adapter = entry[0]
+            if adapter.committed_blocks > from_block:
+                adapter.reset()
+                del adapters[key]
+
     def write_pooled(self, blocks: mx.array, nb_start: int, nb_total: int) -> None:
+        self._invalidate_rot8_adapters(from_block=int(nb_start))
         if self._spec_stack and self.pooled is not None:
             snap = self._spec_stack[-1]
             overlap_end = min(int(nb_total), int(snap["base_pooled_len"]))
@@ -5591,9 +5617,11 @@ class QSACache:
                 self.raw_keys[:, ov_start:ov_end, :] = saved_raw
             if self.position_ids is not None and saved_pos is not None:
                 self.position_ids[:, ov_start:ov_end] = saved_pos
+        inv_from: Optional[int] = None
         for ov_b_start, (ov_b_end, saved_pooled) in snap.get("overwritten_pooled", {}).items():
             if self.pooled is not None:
                 self.pooled[:, ov_b_start:ov_b_end, :] = saved_pooled
+                inv_from = int(ov_b_start) if inv_from is None else min(inv_from, int(ov_b_start))
                 if self.pooled_f32_t is not None:
                     self.pooled_f32_t[..., ov_b_start:ov_b_end] = mx.swapaxes(
                         saved_pooled.astype(mx.float32), 1, 2
@@ -5619,6 +5647,8 @@ class QSACache:
             and target_offset >= base_pooled * self.ratio
         ):
             self.pooled[:, base_pooled - 1 : base_pooled, :] = snap["boundary_pooled"]
+            b_idx = base_pooled - 1
+            inv_from = b_idx if inv_from is None else min(inv_from, b_idx)
             if self.pooled_f32_t is not None:
                 self.pooled_f32_t[..., base_pooled - 1 : base_pooled] = mx.swapaxes(
                     snap["boundary_pooled"].astype(mx.float32), 1, 2
@@ -5629,6 +5659,9 @@ class QSACache:
         if keep_tokens == 0:
             target_pooled = min(target_pooled, base_pooled)
         self.pooled_len = target_pooled
+        self._invalidate_rot8_adapters(
+            from_block=target_pooled if inv_from is None else min(inv_from, target_pooled)
+        )
         self._clear_rejected_tail(target_offset, target_pooled)
         if keep_tokens == 0 and target_offset == 0 and not snap.get("had_position_ids", True):
             self.position_ids = None
@@ -5701,6 +5734,7 @@ class QSACache:
         target_offset = int(self.kv.offset)
         # If trimming crosses an active speculative bookmark, restore the saved
         # pre-round tail, overwritten pooled blocks & M-RoPE positions before truncating.
+        inv_from: Optional[int] = None
         while self._spec_stack and target_offset <= int(self._spec_stack[-1]["base_offset"]):
             snap = self._spec_stack.pop()
             for ov_start, (ov_end, saved_raw, saved_pos) in snap["overwritten_raw"].items():
@@ -5720,6 +5754,7 @@ class QSACache:
                 if end_b > ov_b_start and self.pooled is not None:
                     sliced = saved_pooled[:, : end_b - ov_b_start, :]
                     self.pooled[:, ov_b_start:end_b, :] = sliced
+                    inv_from = int(ov_b_start) if inv_from is None else min(inv_from, int(ov_b_start))
                     if self.pooled_f32_t is not None:
                         self.pooled_f32_t[..., ov_b_start:end_b] = mx.swapaxes(
                             sliced.astype(mx.float32), 1, 2
@@ -5732,6 +5767,8 @@ class QSACache:
                 and target_offset >= base_pooled * self.ratio
             ):
                 self.pooled[:, base_pooled - 1 : base_pooled, :] = snap["boundary_pooled"]
+                b_idx = base_pooled - 1
+                inv_from = b_idx if inv_from is None else min(inv_from, b_idx)
                 if self.pooled_f32_t is not None:
                     self.pooled_f32_t[..., base_pooled - 1 : base_pooled] = mx.swapaxes(
                         snap["boundary_pooled"].astype(mx.float32), 1, 2
@@ -5747,6 +5784,9 @@ class QSACache:
                     :, : restore_end - tail_start
                 ]
         self.pooled_len = min(self.pooled_len, target_offset // self.ratio)
+        self._invalidate_rot8_adapters(
+            from_block=self.pooled_len if inv_from is None else min(inv_from, self.pooled_len)
+        )
         self._clear_rejected_tail(target_offset, self.pooled_len)
         return trimmed
 
@@ -5791,6 +5831,7 @@ class QSACache:
         # Derived mirror: rebuilt lazily on the first pooled_f32_view read.
         # Restored snapshots stay 4-leaf — the state contract is unchanged.
         self.pooled_f32_t = None
+        self._invalidate_rot8_adapters(from_block=0)
         self.position_ids = None
         self._vision_table_end = 0
         self._spec_stack = []
@@ -7866,16 +7907,16 @@ class QSAIndexer(nn.Module):
             else:
                 fixed_cap = 0
             fixed_mtp_win = _resolve_mtp_attention_window_fixed(pos_start, int(S), fixed_cap)
-            if _QSA_HISTORY_ONLY.get() or fixed_mtp_win is not None:
+            if _QSA_HISTORY_ONLY.get() or (
+                fixed_mtp_win is not None and fixed_mtp_win[0] == "eager"
+            ):
                 cache.write_raw(k)
                 cache._last_write_rows = int(S)
                 self._extend_pooled(cache, T)
                 if _QSA_HISTORY_ONLY.get():
                     return None
                 assert fixed_mtp_win is not None
-                if fixed_mtp_win[0] == "eager":
-                    return ("mtp_window", fixed_mtp_win[1], fixed_mtp_win[2])
-                return ("mtp_window_fixed", fixed_mtp_win[1], fixed_mtp_win[2])
+                return ("mtp_window", fixed_mtp_win[1], fixed_mtp_win[2])
             # Dense QSA shortcut (MTPLX_QSA_DENSE_VERIFY_FUSED=1): when the
             # fixed bank's total pooled capacity fits inside block_topk (e.g.
             # <= 2048 tokens for block_topk=512, ratio=4), every complete block
@@ -7893,7 +7934,10 @@ class QSAIndexer(nn.Module):
                 cache.write_raw(k)
                 cache._last_write_rows = int(S)
                 self._extend_pooled(cache, T)
-                return ("dense_causal_fused",)
+                base_sel: Any = ("dense_causal_fused",)
+                if fixed_mtp_win is not None:
+                    return ("mtp_window_fixed", fixed_mtp_win[1], fixed_mtp_win[2], base_sel)
+                return base_sel
             # The bank's rotary origin: the logical offset for text (the same
             # array object), offset + the image delta otherwise. ``pos_start``
             # keeps driving the selection below; it is a KV index.
@@ -7915,7 +7959,10 @@ class QSAIndexer(nn.Module):
             cache.write_raw(k)
             cache._last_write_rows = int(S)
             pooled = cache.selector_pooled(self._extend_pooled(cache, T), S)
-            return self._select_eager(q, pos_start, cache, pooled, T)
+            base_sel = self._select_eager(q, pos_start, cache, pooled, T)
+            if fixed_mtp_win is not None:
+                return ("mtp_window_fixed", fixed_mtp_win[1], fixed_mtp_win[2], base_sel)
+            return base_sel
         q = self._prepare_queries(q, pos_start)
 
         cache.write_raw(k)
@@ -8034,8 +8081,10 @@ class QSAIndexer(nn.Module):
             and not (decode and _qsa_gather_decode_enabled())
         ):
             from mtplx.kernels.v3_qsa_index import (
+                get_cache_rot8_adapter,
                 qsa_index_select,
                 qsa_v3_supported,
+                smode_qsa_rot8_enabled,
             )
 
             pooled_v3 = pooled if pooled.dtype == q.dtype else pooled.astype(q.dtype)
@@ -8046,6 +8095,19 @@ class QSAIndexer(nn.Module):
                 compress_ratio=self.ratio,
             ):
                 _v3_route_count("qsa_v3_score_select")
+                rot8_adapter = (
+                    get_cache_rot8_adapter(
+                        cache,
+                        layer=self,
+                        layer_key=id(self),
+                        head_dim=int(q.shape[3]),
+                        indexer_n_heads=int(q.shape[2]),
+                        dtype=pooled_v3.dtype,
+                        model_type="qwen4_exp",
+                    )
+                    if smode_qsa_rot8_enabled()
+                    else None
+                )
                 if large_prefill:
                     block_ids, block_valid, _ = qsa_index_select(
                         q,
@@ -8056,6 +8118,7 @@ class QSAIndexer(nn.Module):
                         compress_ratio=self.ratio,
                         logical_blocks=nb_total,
                         mode="blocks",
+                        rot8_mirror=rot8_adapter,
                     )
                     _qsa_prefill_count("v3_metal_selector")
                     return ("flash_prefill", block_ids, block_valid)
@@ -8069,6 +8132,7 @@ class QSAIndexer(nn.Module):
                         compress_ratio=self.ratio,
                         logical_blocks=nb_total,
                         mode="blocks",
+                        rot8_mirror=rot8_adapter,
                     )
                     tail_start = ((pos_start + 1) // self.ratio) * self.ratio
                     return ("flash", block_ids[0], tail_start)
@@ -8087,6 +8151,7 @@ class QSAIndexer(nn.Module):
                         compress_ratio=self.ratio,
                         logical_blocks=nb_total,
                         mode="blocks",
+                        rot8_mirror=rot8_adapter,
                     )
                     tail_start = ((pos_start + 1) // self.ratio) * self.ratio
                     return ("draft_rows", block_ids[0], tail_start)
@@ -8105,6 +8170,7 @@ class QSAIndexer(nn.Module):
                         compress_ratio=self.ratio,
                         logical_blocks=nb_total,
                         mode="row_tokens",
+                        rot8_mirror=rot8_adapter,
                     )
                     return ("gather_rows", token_idx, token_ok)
                 return qsa_index_select(
@@ -8116,6 +8182,7 @@ class QSAIndexer(nn.Module):
                     compress_ratio=self.ratio,
                     logical_blocks=nb_total,
                     mode="dense_mask",
+                    rot8_mirror=rot8_adapter,
                 )
             _v3_route_count("qsa_v3_fallback")
             _note_demotion(
@@ -8915,13 +8982,16 @@ class Attention(nn.Module):
 
         mtp_win_start: Optional[int] = None
         mtp_win_end: Optional[int] = None
-        mtp_win_traced: Optional[int] = None
+        mtp_win_traced: Optional[tuple[int, int]] = None
+        mtp_win_base_sel: Any = None
+        mtp_win_gather_ctx: Optional[tuple[mx.array, mx.array, mx.array, int]] = None
         if isinstance(sel_mask, tuple) and sel_mask and sel_mask[0] == "mtp_window":
             mtp_win_start = int(sel_mask[1])
             mtp_win_end = int(sel_mask[2]) if len(sel_mask) >= 3 else int(T)
             sel_mask = None
         elif isinstance(sel_mask, tuple) and sel_mask and sel_mask[0] == "mtp_window_fixed":
-            mtp_win_traced = int(sel_mask[1])
+            mtp_win_traced = (int(sel_mask[1]), int(sel_mask[2]))
+            mtp_win_base_sel = sel_mask[3]
             sel_mask = None
         elif self.indexer is None:
             if fixed:
@@ -8931,38 +9001,63 @@ class Attention(nn.Module):
                         mtp_win_start = fixed_win[1]
                         mtp_win_end = fixed_win[2]
                     else:
-                        mtp_win_traced = fixed_win[1]
+                        mtp_win_traced = (int(fixed_win[1]), int(fixed_win[2]))
             else:
                 mtp_win = _active_mtp_attention_window(int(T), int(S))
                 if mtp_win is not None:
                     mtp_win_start = max(0, int(T) - int(mtp_win))
                     mtp_win_end = int(T)
 
-        if mtp_win_traced is not None and 0 < mtp_win_traced < int(T):
-            # Static-shape trailing window for compiled fixed-capacity MTP banks:
-            # RoPE already used absolute pos_start above; gather only the trailing
-            # ``eff_win`` rows with an explicit causal mask over global positions.
+        if mtp_win_traced is not None:
+            # Dynamic live-length guard for compiled fixed-capacity MTP banks:
+            # below min_ctx live tokens (e.g. 65,536 on a 1,048,576 bank), keep
+            # the full live history; activate the trailing eff_win slice only
+            # once pos_start + S > min_ctx.
+            eff_win, min_ctx = mtp_win_traced
             cap_i = int(T)
-            eff_win = int(mtp_win_traced)
-            pos_s = (
-                pos_start.reshape(()).astype(mx.int32)
-                if isinstance(pos_start, mx.array)
-                else mx.array(int(pos_start), dtype=mx.int32)
-            )
-            t_live_arr = pos_s + mx.array(int(S), dtype=mx.int32)
-            start_arr = mx.minimum(
-                mx.maximum(
+            if 0 < eff_win < cap_i:
+                pos_s = (
+                    pos_start.reshape(()).astype(mx.int32)
+                    if isinstance(pos_start, mx.array)
+                    else mx.array(int(pos_start), dtype=mx.int32)
+                )
+                t_live_arr = pos_s + mx.array(int(S), dtype=mx.int32)
+                use_win = t_live_arr > mx.array(min_ctx, dtype=mx.int32)
+                qpos = pos_s + mx.arange(int(S), dtype=mx.int32)
+                win_start = mx.maximum(
                     t_live_arr - mx.array(eff_win, dtype=mx.int32),
                     mx.array(0, dtype=mx.int32),
-                ),
-                mx.array(cap_i - eff_win, dtype=mx.int32),
-            )
-            win_idx = start_arr + mx.arange(eff_win, dtype=mx.int32)
-            k = mx.take(k, win_idx, axis=2)
-            v = mx.take(v, win_idx, axis=2)
-            qpos = pos_s + mx.arange(int(S), dtype=mx.int32)
-            sel_mask = (win_idx[None, :] <= qpos[:, None])[None, None]
-            T = eff_win
+                )
+                if (
+                    isinstance(mtp_win_base_sel, tuple)
+                    and mtp_win_base_sel
+                    and mtp_win_base_sel[0] == "gather_rows"
+                ):
+                    sel_mask = mtp_win_base_sel
+                    start_clamped = mx.minimum(
+                        win_start,
+                        mx.array(cap_i - eff_win, dtype=mx.int32),
+                    )
+                    mtp_win_gather_ctx = (use_win, start_clamped, qpos, eff_win)
+                elif mtp_win_base_sel is None or (
+                    isinstance(mtp_win_base_sel, tuple)
+                    and mtp_win_base_sel
+                    and mtp_win_base_sel[0] == "dense_causal_fused"
+                ):
+                    tpos = mx.arange(cap_i, dtype=mx.int32)
+                    lower = mx.where(use_win, win_start, mx.array(0, dtype=mx.int32))
+                    sel_mask = (
+                        (tpos[None, :] >= lower) & (tpos[None, :] <= qpos[:, None])
+                    )[None, None]
+                else:
+                    mask_w = int(mtp_win_base_sel.shape[-1])
+                    tpos = mx.arange(mask_w, dtype=mx.int32)
+                    win_mask = (
+                        (tpos[None, :] >= win_start) & (tpos[None, :] <= qpos[:, None])
+                    )[None, None]
+                    sel_mask = mx.where(use_win, win_mask, mtp_win_base_sel)
+            else:
+                sel_mask = mtp_win_base_sel
         elif mtp_win_start is not None and mtp_win_end is not None:
             end_i = min(int(mtp_win_end), int(T))
             start_i = max(0, int(mtp_win_start))
@@ -9241,13 +9336,21 @@ class Attention(nn.Module):
                 if fixed
                 else (getattr(cache.kv, "keys", None), getattr(cache.kv, "values", None))
             )
-            from mtplx.kernels import qsa_nax_half2
+            from mtplx.kernels import qsa_nax_half2, qsa_nax_split_verify
 
             if (
                 isinstance(bank_k, mx.array)
                 and isinstance(bank_v, mx.array)
                 and tuple(bank_v.shape) == tuple(bank_k.shape)
                 and int(bank_k.shape[2]) >= int(T)
+                and qsa_nax_split_verify.proof_admitted()
+                and (
+                    qsa_nax_split_verify.explicitly_enabled()
+                    or qsa_nax_split_verify.smode_active()
+                    or qsa_nax_split_verify.serves_tokens(
+                        q, bank_k, bank_v, tok_idx, tok_ok, check_device=False
+                    )
+                )
                 and qsa_nax_half2.qsa_nax_half2_supported(
                     q, bank_k, bank_v, compress_ratio=1, check_device=True
                 )
@@ -9273,6 +9376,14 @@ class Attention(nn.Module):
                     self.scale,
                     _qsa_rows_gather_kv_route(cache, S),
                 )
+            if mtp_win_gather_ctx is not None:
+                use_win, start_clamped, qpos_w, eff_win = mtp_win_gather_ctx
+                win_idx = start_clamped + mx.arange(eff_win, dtype=mx.int32)
+                k_w = mx.take(k, win_idx, axis=2)
+                v_w = mx.take(v, win_idx, axis=2)
+                win_causal = (win_idx[None, :] <= qpos_w[:, None])[None, None]
+                out_w = _verify_sdpa(q, k_w, v_w, scale=self.scale, mask=win_causal)
+                out = mx.where(use_win, out_w, out)
             return _linear(self.o_proj, _attention_epilogue([out], gate_heads, gate, B, S))
 
         dense_fused_shortcut = (

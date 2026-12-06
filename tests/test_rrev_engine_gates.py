@@ -977,3 +977,405 @@ def test_ci_integrity_checks_thermalforge_guard_per_function_not_per_file(
     assert "test_mixed.py:12:" in hit_lines
     assert "test_mixed.py:18:" in hit_lines
     assert "MixedTests.swift:5:" in hit_lines
+
+
+# ---------------------------------------------------------------------------
+# R3-FIX-1 (R2-REV-3) targeted regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_r3_p1_contracts_unified_default_speculation_mode() -> None:
+    # Default lossless RuntimeReceipt serializes speculation_active="mtp";
+    # verify-only (draft_total=0) must return None (never 100.0).
+    r_default = contracts.RuntimeReceipt(
+        engine_active=True,
+        verify_native_rounds=10,
+        verify_total_rounds=10,
+    )
+    assert r_default.verify_native_pct == pytest.approx(100.0)
+    assert r_default.draft_native_pct is None
+    assert r_default.native_round_pct is None
+    d = r_default.to_dict()
+    assert d["smode_runtime"]["speculation_active"] == "mtp"
+    assert d["native_round_pct"] is None
+    assert math.isnan(float(r_default.to_abi().native_round_pct))
+
+    # Zero native verify with zero draft total also stays None consistently.
+    r_zero_v = contracts.RuntimeReceipt(
+        engine_active=True,
+        verify_native_rounds=0,
+        verify_total_rounds=10,
+    )
+    assert r_zero_v.native_round_pct is None
+    assert (
+        contracts.compute_native_round_pct(
+            verify_native_rounds=0, verify_total_rounds=10, require_draft=True
+        )
+        is None
+    )
+
+    # S-Mode default ("auto") also requires draft observations.
+    r_smode = contracts.RuntimeReceipt(
+        engine_active=True,
+        compute_mode=contracts.ComputeMode.SMODE_STANDARD,
+        verify_native_rounds=8,
+        verify_total_rounds=8,
+    )
+    assert r_smode.to_dict()["smode_runtime"]["speculation_active"] == "auto"
+    assert r_smode.native_round_pct is None
+
+    # Explicit non-speculative AR still reports verify_native_pct.
+    r_ar = contracts.RuntimeReceipt(
+        engine_active=True,
+        verify_native_rounds=9,
+        verify_total_rounds=10,
+        smode_runtime={"speculation_active": "off"},
+    )
+    assert r_ar.native_round_pct == pytest.approx(90.0)
+
+
+def test_r3_p1_qwen4_round_program_forwards_should_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mtplx import qwen4_round_program as qrp
+
+    monkeypatch.setattr(engine_runtime, "fast_step_enabled", lambda: True)
+    monkeypatch.setattr(engine_runtime, "mode", lambda: "1")
+    monkeypatch.setattr(qrp.sites_qwen4, "ensure_spin_lead", lambda _eng: None)
+
+    seen_kwargs: dict[str, object] = {}
+
+    class _SpyEngine:
+        def layout_key(self, _inputs):
+            return "lay"
+
+        def step_round(self, program, inputs, **kwargs):
+            seen_kwargs.update(kwargs)
+            return ([1], "", None, None)
+
+        def last_run(self):
+            return {}
+
+    entry = SimpleNamespace(state="live", program="prog", native_runs=0, calls=0, cut_dispatches={})
+    site = SimpleNamespace(
+        _open=None,
+        _declined=False,
+        _engine=_SpyEngine(),
+        _entries={(("g",), (0, "lay")): entry},
+        _shadow_every=0,
+        counters={
+            "calls": 0,
+            "native": 0,
+            "native_calls": 0,
+            "launches": 0,
+            "command_buffers": 0,
+            "encode_ns": 0,
+            "gpu_ns": 0,
+            "cpu_ns": 0,
+            "inputs_grown": 0,
+            "inputs_grown_bytes": 0,
+            "native_wall_s": 0.0,
+        },
+    )
+    stop_cb = lambda: False  # noqa: E731
+    outs = qrp._try_fast_step(
+        site,
+        ("g",),
+        [],
+        extra_refs=1,
+        should_stop=stop_cb,
+        started=0.0,
+    )
+    assert outs == [1]
+    assert seen_kwargs["should_stop"] is stop_cb
+
+
+def test_r3_p1_native_reserve_temp_catches_throw_and_drains_once() -> None:
+    src = (REPO_ROOT / "native" / "engine" / "executor.mm").read_text(encoding="utf-8")
+    rt_start = src.index("bool Engine::reserve_temp(")
+    rt_end = src.index("\n}\n", rt_start)
+    body = src[rt_start:rt_end]
+    assert "try {" in body
+    assert "catch (...)" in body
+    assert "output_pool_->drain(/*stop_accepting=*/false)" in body
+    assert "drained_output_pool" in body
+    assert "throw;" in body
+    assert "slot.buffer.ptr() == nullptr" in body
+
+
+def test_r3_p1_kld_gate_raw_logits_ignore_cli_overrides(
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kld = _load_script("kld_gate")
+    rng = np.random.default_rng(123)
+    ref = rng.normal(size=(16, 32)).astype(np.float32)
+    shifted = ref + np.float32(4.0)
+    p_ref = tmp_path / "ref16.npy"
+    p_same = tmp_path / "same16.npy"
+    p_shift = tmp_path / "shift16.npy"
+    np.save(p_ref, ref)
+    np.save(p_same, ref.copy())
+    np.save(p_shift, shifted)
+
+    # --exact-bytes-match cannot bypass real byte mismatch when raw files are passed.
+    rc_shift = kld.main(
+        [
+            "--exactness-class",
+            "A",
+            "--logits-ref",
+            str(p_ref),
+            "--logits-cand",
+            str(p_shift),
+            "--exact-bytes-match",
+            "--min-tokens",
+            "16",
+            "--json",
+        ]
+    )
+    out_shift = json.loads(capsys.readouterr().out)
+    assert rc_shift == 1
+    assert out_shift["checks"]["exact_bytes_match"] is False
+    assert "class_a_logit_bytes_mismatch" in out_shift["failures"]
+
+    # --tokens cannot inflate row count past actual file rows (16 -> 8192).
+    rc_up = kld.main(
+        [
+            "--logits-ref",
+            str(p_ref),
+            "--logits-cand",
+            str(p_same),
+            "--tokens",
+            "8192",
+            "--min-tokens",
+            "8192",
+            "--json",
+        ]
+    )
+    out_up = json.loads(capsys.readouterr().out)
+    assert rc_up == 1
+    assert out_up["checks"]["tokens_evaluated"] == 16
+    assert any("insufficient_tokens: 16 < 8192" in f for f in out_up["failures"])
+
+    # --tokens cannot override actual row count downward either (16 -> 4).
+    rc_down = kld.main(
+        [
+            "--logits-ref",
+            str(p_ref),
+            "--logits-cand",
+            str(p_same),
+            "--tokens",
+            "4",
+            "--min-tokens",
+            "16",
+            "--json",
+        ]
+    )
+    out_down = json.loads(capsys.readouterr().out)
+    assert rc_down == 0
+    assert out_down["checks"]["tokens_evaluated"] == 16
+
+
+def test_r3_p1_score_table_abi_aggregate_product_wall_and_dual_baselines(
+    tmp_path: pathlib.Path,
+) -> None:
+    st = _load_script("score_table")
+
+    # 1) Valid finite 192B ABI aggregate (70%) must fail 95% floor under --strict --require-uncapped.
+    r_70 = contracts.RuntimeReceipt(
+        engine_active=True,
+        total_rounds=20,
+        native_rounds=14,
+        draft_native_rounds=14,
+        draft_total_rounds=20,
+        verify_native_rounds=20,
+        verify_total_rounds=20,
+        smode_runtime={"speculation_active": "mtp"},
+    )
+    abi_dict = contracts.RuntimeReceipt.from_abi(r_70.to_abi()).to_dict()
+    assert abi_dict["draft_total_rounds"] == 0 and abi_dict["verify_total_rounds"] == 0
+    assert abi_dict["native_round_pct"] == pytest.approx(70.0, abs=1e-3)
+    abi_rec = {
+        "run_id": "abi-70",
+        "group": "qwen4-35b|lossless|product",
+        "engine": "mtplx",
+        "role": "candidate",
+        "model": "qwen4-35b",
+        "mode": "lossless",
+        "tier": "product",
+        "thermal_pressure": "nominal->nominal",
+        "wall_s": 100.0,
+        "output_tokens": 2000,
+        "decode_tok_s": 150.0,
+        "runtime_receipt": abi_dict,
+    }
+    p_abi = tmp_path / "abi.json"
+    j_abi = tmp_path / "abi_sum.json"
+    p_abi.write_text(json.dumps([abi_rec]), encoding="utf-8")
+    rc_abi = st.main(
+        [
+            "--raw-dir",
+            str(p_abi),
+            "--out",
+            str(tmp_path / "abi.md"),
+            "--json-out",
+            str(j_abi),
+            "--strict",
+            "--require-uncapped",
+        ]
+    )
+    assert rc_abi == 1
+    abi_row = json.loads(j_abi.read_text(encoding="utf-8"))["rows"][0]
+    assert abi_row["native_round_pct"] == pytest.approx(70.0, abs=1e-3)
+    assert any("silent_fallback_native_round_pct_70.00_below_95.0" in v for v in abi_row["void_reasons"])
+
+    # 2) PRODUCT rows must require true task wall time (never substitute decode_elapsed_s).
+    prod_decode_only = _base_receipt(run_id="prod-no-wall", decode_elapsed_s=40.0)
+    prod_decode_only.pop("wall_s")
+    row_prod = st.parse_receipt(
+        prod_decode_only, "p.json", native_floor_pct=95.0, require_uncapped=True
+    )
+    assert row_prod.wall_s is None
+    assert "missing_product_wall_time" in row_prod.void_reasons
+
+    ladder_decode_only = _base_receipt(run_id="ladder-ok", tier="ladder", decode_elapsed_s=40.0)
+    ladder_decode_only.pop("wall_s")
+    row_ladder = st.parse_receipt(
+        ladder_decode_only, "l.json", native_floor_pct=95.0, require_uncapped=False
+    )
+    assert row_ladder.wall_s == pytest.approx(40.0)
+    assert not row_ladder.is_void()
+
+    # 3) --strict flags missing dual baseline when baseline rows are supplied.
+    p_one = tmp_path / "one_base.json"
+    j_one = tmp_path / "one_sum.json"
+    p_one.write_text(
+        json.dumps(
+            [
+                _base_receipt(run_id="main-only", role="prior_main", decode_tok_s=100.0, wall_s=110.0),
+                _base_receipt(run_id="cand-fast", role="candidate", decode_tok_s=120.0, wall_s=90.0),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    rc_one = st.main(
+        ["--raw-dir", str(p_one), "--out", str(tmp_path / "one.md"), "--json-out", str(j_one), "--strict"]
+    )
+    assert rc_one == 1
+    c_one = next(r for r in json.loads(j_one.read_text(encoding="utf-8"))["rows"] if r["run_id"] == "cand-fast")
+    assert "missing_prior_v3_baseline" in c_one["void_reasons"]
+    assert "missing_prior_v3_baseline" in c_one["warnings"]
+
+    # Standalone candidate without any baseline rows stays green.
+    p_solo = tmp_path / "solo.json"
+    p_solo.write_text(json.dumps([_base_receipt(run_id="solo-cand")]), encoding="utf-8")
+    assert st.main(["--raw-dir", str(p_solo), "--out", str(tmp_path / "solo.md"), "--strict"]) == 0
+
+
+def test_r3_p1_lint_hf_pack_rejects_overlapping_data_offsets(tmp_path: pathlib.Path) -> None:
+    lhp = _load_script("lint_hf_pack")
+
+    # Partial overlap: [0, 16) and [8, 24)
+    p_overlap = tmp_path / "overlap"
+    p_overlap.mkdir()
+    _write_safetensors(
+        p_overlap / "model.safetensors",
+        {
+            "vision_tower.a": {"dtype": "BF16", "shape": [2, 4], "data_offsets": [0, 16]},
+            "vision_tower.b": {"dtype": "BF16", "shape": [2, 4], "data_offsets": [8, 24]},
+        },
+        b"\x00" * 24,
+    )
+    _, errs = lhp.scan_pack_vision_tensors(p_overlap)
+    assert any("overlapping data_offsets" in e for e in errs)
+
+    # Aliased identical range: [0, 16) and [0, 16)
+    p_alias = tmp_path / "alias"
+    p_alias.mkdir()
+    _write_safetensors(
+        p_alias / "model.safetensors",
+        {
+            "vision_tower.a": {"dtype": "BF16", "shape": [2, 4], "data_offsets": [0, 16]},
+            "vision_tower.b": {"dtype": "BF16", "shape": [2, 4], "data_offsets": [0, 16]},
+        },
+        b"\x00" * 16,
+    )
+    _, errs_alias = lhp.scan_pack_vision_tensors(p_alias)
+    assert any("overlapping data_offsets" in e for e in errs_alias)
+
+    # Disjoint contiguous ranges: [0, 16) and [16, 32) -> pass
+    p_ok = tmp_path / "contiguous"
+    p_ok.mkdir()
+    _write_safetensors(
+        p_ok / "model.safetensors",
+        {
+            "vision_tower.a": {"dtype": "BF16", "shape": [2, 4], "data_offsets": [0, 16]},
+            "vision_tower.b": {"dtype": "BF16", "shape": [2, 4], "data_offsets": [16, 32]},
+        },
+        b"\x00" * 32,
+    )
+    _, errs_ok = lhp.scan_pack_vision_tensors(p_ok)
+    assert errs_ok == []
+
+
+def test_r3_p1_ci_integrity_exact_subprocess_target_and_active_patch(
+    tmp_path: pathlib.Path,
+) -> None:
+    ci = _load_script("check_ci_integrity")
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "conftest.py").write_text(
+        'import os\nos.environ.setdefault("MTPLX_THERMALFORGE_FORBID_LIVE", "1")\n',
+        encoding="utf-8",
+    )
+    (tests_dir / "test_specific.py").write_text(
+        "\n".join(
+            [
+                "import subprocess",
+                "from unittest import mock",
+                "",
+                "def test_wrong_func_monkeypatch(monkeypatch):",
+                '    monkeypatch.setattr(subprocess, "check_output", lambda *a, **k: b"")',
+                '    subprocess.run(["thermalforge", "max"])',
+                "",
+                "def test_wrong_func_with_patch():",
+                '    with mock.patch("subprocess.check_output"):',
+                '        subprocess.run(["thermalforge", "max"])',
+                "",
+                "def test_unstarted_bare_patch():",
+                '    mock.patch("subprocess.run")',
+                '    subprocess.run(["thermalforge", "max"])',
+                "",
+                "def test_unstarted_assigned_patch():",
+                '    p = mock.patch("subprocess.run")',
+                '    subprocess.run(["thermalforge", "max"])',
+                "",
+                "def test_non_func_attr(monkeypatch):",
+                '    monkeypatch.setattr(subprocess, "PIPE", -1)',
+                '    subprocess.run(["thermalforge", "max"])',
+                "",
+                "def test_started_inline_patch():",
+                '    mock.patch("subprocess.run").start()',
+                '    subprocess.run(["thermalforge", "max"])',
+                "",
+                "def test_started_then_stopped_patch():",
+                '    p = mock.patch("subprocess.run")',
+                "    p.start()",
+                '    subprocess.run(["thermalforge", "max"])',
+                "    p.stop()",
+                '    subprocess.run(["thermalforge", "auto"])',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    res = ci.check_live_thermalforge_in_tests(tmp_path)
+    assert res["passed"] is False
+    assert res["count"] == 6, res["hits"]
+    joined = "\n".join(res["hits"])
+    assert "test_specific.py:6:" in joined
+    assert "test_specific.py:10:" in joined
+    assert "test_specific.py:14:" in joined
+    assert "test_specific.py:18:" in joined
+    assert "test_specific.py:22:" in joined
+    assert "test_specific.py:33:" in joined
