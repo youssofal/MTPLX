@@ -5530,6 +5530,13 @@ class ServerState:
             )
         self.native_engine_status = _native_engine_status_fields()
         self.compute_mode = _resolve_server_compute_mode(args)
+        if self.runtime is not None:
+            try:
+                setattr(self.runtime, "compute_mode", self.compute_mode)
+            except Exception:
+                pass
+        if self.compute_mode.wire_name != "lossless":
+            os.environ["MTPLX_COMPUTE_MODE"] = self.compute_mode.wire_name
         self.execution_profile_digest = _compute_server_profile_digest(
             model_path=str(getattr(self.runtime, "model_path", None) or getattr(args, "model", "")),
             backend_id=str(getattr(self.runtime, "backend_id", "") or ""),
@@ -45023,6 +45030,7 @@ def _run_generation_steps(
                             state.args.online_hidden_corrector_key
                         ),
                         store_prefix_snapshot=store_prefix_snapshot,
+                        compute_mode=getattr(state, "compute_mode", None),
                     )
                     if stream_mode:
                         # One stream of the hub: the prompt read here (the decoding
