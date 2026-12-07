@@ -51,7 +51,11 @@ from mtplx.default_models import (
     select_default_model,
 )
 from mtplx.env import collect_environment
+from mtplx import fan_mode as _fan_mode_mod
 from mtplx.fan_mode import FAN_MODE_MAX, FAN_MODE_SMART, fan_mode_from_args
+
+FAN_MODE_OVERDRIVE = str(getattr(_fan_mode_mod, "FAN_MODE_OVERDRIVE", "overdrive"))
+_HIGH_FAN_MODES = frozenset({FAN_MODE_MAX, FAN_MODE_OVERDRIVE})
 from mtplx.jsonc import InvalidConfigFile
 from mtplx.kpi import (
     EXIT_EXACTNESS,
@@ -755,8 +759,11 @@ def _dense_mtp_depth_ceiling(model: str, cache_dir=None) -> int | None:
 
 
 def _validate_public_depth(args: Any, *, printer=print) -> int | None:
+    raw = getattr(args, "depth", None)
+    if raw is None:
+        return None
     try:
-        depth = int(getattr(args, "depth", 3))
+        depth = int(raw)
     except (TypeError, ValueError):
         printer("error: --depth must be an integer")
         return 2
@@ -907,10 +914,65 @@ def _apply_model_contract_generation_mode_default(
 
 
 def _fan_mode_from_args(args: Any) -> str:
-    mode = fan_mode_from_args(args)
+    raw_mode = getattr(args, "fan_mode", "default")
+    if (
+        raw_mode is not None
+        and str(raw_mode).strip().lower() == FAN_MODE_OVERDRIVE
+    ):
+        if bool(getattr(args, "max", False)):
+            raise ValueError("--max cannot be combined with --fan-mode")
+        mode = FAN_MODE_OVERDRIVE
+    else:
+        mode = fan_mode_from_args(args)
     setattr(args, "fan_mode", mode)
     setattr(args, "max", mode == FAN_MODE_MAX)
     return mode
+
+
+def _model_inspection_hint(model_ref: str | None) -> dict[str, Any] | None:
+    """Best-effort lightweight config dict for ref-only sampler/depth resolution."""
+
+    if not model_ref:
+        return None
+    ref = str(model_ref)
+    cfg_path = Path(ref).expanduser() / "config.json"
+    if cfg_path.is_file():
+        try:
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                return loaded
+        except (OSError, ValueError):
+            pass
+    low = ref.lower()
+    if "qwen4" in low and ("a3b" in low or "moe" in low):
+        return {"model_type": "qwen4_moe"}
+    return None
+
+
+def _resolve_family_sampler_values(
+    args: Any,
+    *,
+    inspection: dict[str, Any] | None = None,
+    model_ref: str | None = None,
+) -> tuple[float, float, int]:
+    """Resolve effective ``(temperature, top_p, top_k)`` honoring family defaults."""
+
+    raw_temp = getattr(args, "temperature", None)
+    raw_top_p = getattr(args, "top_p", None)
+    raw_top_k = getattr(args, "top_k", None)
+    if raw_temp is not None and raw_top_p is not None and raw_top_k is not None:
+        return float(raw_temp), float(raw_top_p), int(raw_top_k)
+    ref = model_ref or str(getattr(args, "model", None) or "")
+    eff_insp = inspection if inspection is not None else _model_inspection_hint(ref)
+    defaults = sampler_defaults_for_model(
+        model_ref=ref,
+        inspection=eff_insp,
+    ).to_dict()
+    return (
+        float(defaults["temperature"] if raw_temp is None else raw_temp),
+        float(defaults["top_p"] if raw_top_p is None else raw_top_p),
+        int(defaults["top_k"] if raw_top_k is None else raw_top_k),
+    )
 
 
 def _set_generation_mode_on_args(args: Any, mode: str) -> None:
@@ -1693,11 +1755,14 @@ def _apply_backend_serve_defaults(args: Any, inspection: dict[str, Any]) -> None
     # Family-aware for the same reason as the reasoning policy above: the
     # qwen3_next lane serves qwen3_5/3_6 (0.6 coding sampler) and qwen3_8
     # (official 1.0 thinking sampler) alike.
+    model_ref_text = str(getattr(args, "model", None) or "") or None
     sampler = sampler_defaults_for_model(
+        model_ref=model_ref_text,
         inspection=inspection,
         descriptor=descriptor,
     ).to_dict()
     draft_semantics = draft_semantics_for_model(
+        model_ref=model_ref_text,
         inspection=inspection,
         descriptor=descriptor,
     )
@@ -5189,9 +5254,10 @@ def _cmd_tune_candidate(args: Any) -> int:
                 else (draft_sampler or {}).get("top_k", 20)
             ),
         }
-    draft_sampler = _greedy_coupled_draft_spec(
-        draft_sampler, args, float(getattr(args, "temperature", 0.6))
+    eff_temp, eff_top_p, eff_top_k = _resolve_family_sampler_values(
+        args, inspection=inspection, model_ref=runtime_model
     )
+    draft_sampler = _greedy_coupled_draft_spec(draft_sampler, args, eff_temp)
     result = _depth_sweep_native60(
         model=runtime_model,
         prompt_suite=prompt_suite_path(
@@ -5204,9 +5270,9 @@ def _cmd_tune_candidate(args: Any) -> int:
         ),
         limit=int(getattr(args, "limit", TUNE_DEFAULT_LIMIT) or TUNE_DEFAULT_LIMIT),
         seed=int(getattr(args, "seed", TUNE_DEFAULT_SEED) or TUNE_DEFAULT_SEED),
-        temperature=float(getattr(args, "temperature", 0.6)),
-        top_p=float(getattr(args, "top_p", 0.95)),
-        top_k=int(getattr(args, "top_k", 20)),
+        temperature=eff_temp,
+        top_p=eff_top_p,
+        top_k=eff_top_k,
         draft_lm_head=draft_lm_head,
         draft_sampler=draft_sampler,
         mtp_hidden_variant=getattr(args, "mtp_hidden_variant", None),
@@ -5346,6 +5412,9 @@ def _tune_settings(
     # performance-cold default tuned depth under different kernels than the
     # launch profile uses. An explicit --profile always wins.
     profile = get_profile(_resolved_default_profile_name(args, model))
+    eff_temp, eff_top_p, eff_top_k = _resolve_family_sampler_values(
+        args, model_ref=model
+    )
     return {
         "profile": profile.name,
         "suite": str(suite),
@@ -5357,9 +5426,9 @@ def _tune_settings(
         ),
         "limit": int(getattr(args, "limit", TUNE_DEFAULT_LIMIT) or TUNE_DEFAULT_LIMIT),
         "seed": int(getattr(args, "seed", TUNE_DEFAULT_SEED) or TUNE_DEFAULT_SEED),
-        "temperature": float(getattr(args, "temperature", 0.6)),
-        "top_p": float(getattr(args, "top_p", 0.95)),
-        "top_k": int(getattr(args, "top_k", 20)),
+        "temperature": eff_temp,
+        "top_p": eff_top_p,
+        "top_k": eff_top_k,
         "thinking": "disabled",
         "mtp_hidden_variant": (
             str(getattr(args, "mtp_hidden_variant"))
@@ -8885,6 +8954,9 @@ def _cmd_bench_run(args: Any) -> int:
             **runtime_env,
         }
     ):
+        eff_temp, eff_top_p, eff_top_k = _resolve_family_sampler_values(
+            args, inspection=inspection, model_ref=runtime_model
+        )
         result = _depth_sweep_native60(
             model=runtime_model,
             prompt_suite=prompt_suite,
@@ -8892,9 +8964,9 @@ def _cmd_bench_run(args: Any) -> int:
             max_tokens=args.max_tokens,
             limit=args.limit,
             seed=benchmark_seed,
-            temperature=float(getattr(args, "temperature", 0.6)),
-            top_p=float(getattr(args, "top_p", 0.95)),
-            top_k=int(getattr(args, "top_k", 20)),
+            temperature=eff_temp,
+            top_p=eff_top_p,
+            top_k=eff_top_k,
             draft_lm_head=draft_lm_head,
             draft_sampler=draft_sampler,
             compare_ar=bool(getattr(args, "compare_ar", False)),
@@ -9004,6 +9076,16 @@ def _direct_http_bench_command(
     script_path = _research_script("run_context_degradation_diagnostics.py") or (
         repo_root() / "scripts" / "run_context_degradation_diagnostics.py"
     )
+    model_hint = _model_inspection_hint(model)
+    eff_temp, eff_top_p, eff_top_k = _resolve_family_sampler_values(
+        args, inspection=model_hint, model_ref=model
+    )
+    raw_depth = getattr(args, "depth", None)
+    eff_depth = (
+        int(raw_depth)
+        if raw_depth is not None
+        else int(draft_semantics_for_model(model_ref=model, inspection=model_hint).default)
+    )
     command = [
         sys.executable,
         str(script_path),
@@ -9024,7 +9106,7 @@ def _direct_http_bench_command(
         generation_mode,
         load_mtp_flag,
         "--depth",
-        "3",
+        str(eff_depth),
         "--verify-strategy",
         "capture_commit",
         "--verify-core",
@@ -9034,11 +9116,11 @@ def _direct_http_bench_command(
         "--tests",
         test_name,
         "--temperature",
-        "0.6",
+        str(eff_temp),
         "--top-p",
-        "0.95",
+        str(eff_top_p),
         "--top-k",
-        "20",
+        str(eff_top_k),
         "--seed",
         str(seed),
         "--trace-interval-s",
@@ -13104,9 +13186,9 @@ def _cmd_serve_public_impl(args: Any) -> int:
         _apply_hermes_memory_env_defaults(child_env_base)
     if agent_client:
         _apply_agent_client_memory_env_defaults(child_env_base, agent_client)
-    if fan_mode in {FAN_MODE_MAX, FAN_MODE_SMART}:
+    if fan_mode in {FAN_MODE_MAX, FAN_MODE_SMART, FAN_MODE_OVERDRIVE}:
         child_env_base["MTPLX_FAN_MODE"] = fan_mode
-    if fan_mode == FAN_MODE_MAX:
+    if fan_mode in _HIGH_FAN_MODES:
         child_env_base["MTPLX_MAX_REQUESTED"] = "1"
     if dry_run:
         payload = _serve_dry_run_payload(
@@ -13127,14 +13209,15 @@ def _cmd_serve_public_impl(args: Any) -> int:
         else:
             _print_serve_dry_run_human(payload)
         return 0
-    if fan_mode == FAN_MODE_MAX:
+    if fan_mode in _HIGH_FAN_MODES:
         from mtplx.thermal import MaxSession
 
         def _emit(line: str) -> None:
             _safe_serve_watchdog_log(line)
 
         max_session = MaxSession(log=_emit)
-        if not max_session.start():
+        max_verified = max_session.start()
+        if not max_verified:
             verified = max_session.thermal.get("verified") or {}
             _emit("")
             _emit("[max] !!! FAN CONTROL DID NOT TAKE EFFECT !!!")
@@ -13158,11 +13241,11 @@ def _cmd_serve_public_impl(args: Any) -> int:
                 except Exception:
                     pass
         # Only spin up the idle watchdog when verification confirmed fans
-        # are actually pinned. If args.max was just disabled above, fall
+        # are actually pinned. If fan boost was just disabled above, fall
         # through to the no-fan-control path.
-        if getattr(args, "max", False):
+        if max_verified:
             child_env = child_env_base.copy()
-            child_env["MTPLX_FAN_MODE"] = FAN_MODE_MAX
+            child_env["MTPLX_FAN_MODE"] = fan_mode
             child_env["MTPLX_MAX_ACTUAL_RAMP_VERIFIED"] = "1"
             child_env["MTPLX_MAX_VERIFIED_AT"] = str(time.time())
             try:
@@ -13590,7 +13673,7 @@ def _generate_one_shot_public(
 
     max_session: Any | None = None
     thermal: dict[str, Any] | None = None
-    if fan_mode == FAN_MODE_MAX:
+    if fan_mode in _HIGH_FAN_MODES:
         from mtplx.thermal import MaxSession
 
         def _emit(line: str) -> None:
@@ -18255,7 +18338,7 @@ def _quickstart_run_terminal_chat(
         return guard_exit
     fan_mode = _fan_mode_from_args(args)
     max_session: Any | None = None
-    if fan_mode == FAN_MODE_MAX:
+    if fan_mode in _HIGH_FAN_MODES:
         from mtplx.thermal import MaxSession
 
         max_session = MaxSession(log=_quickstart_line)
@@ -18834,7 +18917,7 @@ def _cmd_quickstart_public_impl(args: Any) -> int:
         fan_mode = _fan_mode_from_args(args)
         if (
             (has_explicit_max or has_explicit_fan_mode)
-            and fan_mode == FAN_MODE_MAX
+            and fan_mode in _HIGH_FAN_MODES
             and is_tty
         ):
             from mtplx.thermal import detect_thermal_control

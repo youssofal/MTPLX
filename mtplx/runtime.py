@@ -74,6 +74,125 @@ def _detect_total_system_memory_bytes() -> int | None:
         return None
 
 
+PLE_PIN_METADATA_AUTO_OFF_RAM_BYTES = 32 * 1024**3
+_PLE_PIN_META_ENV = "MTPLX_PLE_PIN_META"
+
+
+def pin_metadata_enabled(total_memory_bytes: int | None = None) -> bool:
+    """Return whether PLE/n-gram scale and bias RAM pinning is enabled.
+
+    Explicit ``MTPLX_PLE_PIN_META`` overrides always win. When unset, auto-OFF
+    on Macs with <= 32 GiB physical RAM so small Macs avoid excess wired memory.
+    """
+
+    raw = os.environ.get(_PLE_PIN_META_ENV)
+    if raw is not None and raw.strip() != "":
+        norm = raw.strip().lower()
+        if norm in {"1", "true", "yes", "on"}:
+            return True
+        if norm in {"0", "false", "no", "off"}:
+            return False
+    total = (
+        _detect_total_system_memory_bytes()
+        if total_memory_bytes is None
+        else int(total_memory_bytes)
+    )
+    if total is not None and total <= PLE_PIN_METADATA_AUTO_OFF_RAM_BYTES:
+        return False
+    return True
+
+
+def _apply_small_mac_ple_pin_default(total_memory_bytes: int | None = None) -> bool:
+    """Default ``MTPLX_PLE_PIN_META=0`` before load on <= 32 GiB Macs when unset."""
+
+    raw = os.environ.get(_PLE_PIN_META_ENV)
+    if raw is not None and raw.strip() != "":
+        return pin_metadata_enabled(total_memory_bytes)
+    enabled = pin_metadata_enabled(total_memory_bytes)
+    if not enabled:
+        os.environ[_PLE_PIN_META_ENV] = "0"
+    return enabled
+
+
+def _install_qwen4_moe_grouped_verify(runtime: Any) -> dict[str, Any] | None:
+    """Install ``moe_grouped_verify`` across all Qwen4 MoE layers without env gating.
+
+    Runs by default across bare ``mtplx serve``, ``mtplx start``, and app
+    launches unless ``MTPLX_QWEN4_MOE_COALESCED`` explicitly opts out. Logs a
+    loud warning whenever any Qwen4 MoE layer declines binding.
+    """
+
+    raw_coalesced = os.environ.get("MTPLX_QWEN4_MOE_COALESCED")
+    if raw_coalesced is not None and raw_coalesced.strip().lower() in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }:
+        return None
+    from .kernels import moe_grouped_verify
+
+    text_m = getattr(runtime.model, "language_model", runtime.model)
+    inner_m = getattr(text_m, "model", text_m)
+    layers_m = getattr(inner_m, "layers", ())
+    moe_layers_m = tuple(
+        layer
+        for layer in layers_m
+        if getattr(getattr(layer, "mlp", None), "switch_mlp", None) is not None
+    )
+    coalesced_report: dict[str, Any] | None = None
+    if moe_layers_m:
+        target_rows = tuple(range(1, 17))
+        down_mode = (
+            os.environ.get("MTPLX_QWEN4_MOE_COALESCED_DOWN", "auto")
+            .strip()
+            .lower()
+            or "auto"
+        )
+        existing = getattr(runtime, "qwen4_moe_coalesced_report", None)
+        already_covered = (
+            isinstance(existing, dict)
+            and int(existing.get("layers") or 0) == len(moe_layers_m)
+            and int(existing.get("bound") or 0) == len(moe_layers_m)
+            and str(existing.get("down_mode") or "") == down_mode
+            and set(target_rows).issubset(set(existing.get("rows") or ()))
+        )
+        if already_covered:
+            coalesced_report = existing
+        else:
+            coalesced_report = moe_grouped_verify.install(
+                moe_layers_m,
+                rows=target_rows,
+                down_mode=down_mode,
+            )
+            runtime.qwen4_moe_coalesced_report = coalesced_report
+            bound = int(coalesced_report.get("bound") or 0)
+            total = int(coalesced_report.get("layers") or len(moe_layers_m))
+            print(
+                "[mtplx] moe_grouped_verify installed: "
+                f"bound={bound}/{total} "
+                f"down_mode={down_mode}",
+                flush=True,
+            )
+            if bound < total:
+                declined = coalesced_report.get("declined") or {}
+                warn_msg = (
+                    f"[mtplx] WARNING: moe_grouped_verify declined binding on "
+                    f"{total - bound}/{total} Qwen4 MoE layer(s) "
+                    f"(bound={bound}/{total}, down_mode={down_mode}, declined={declined})"
+                )
+                logger.warning(warn_msg)
+                print(warn_msg, file=sys.stderr, flush=True)
+    _s3_rep = getattr(runtime, "qwen4_m4_stage3_report", None)
+    if moe_layers_m and not (
+        isinstance(_s3_rep, dict) and (_s3_rep.get("moe_draft_row") or {}).get("bound")
+    ):
+        from .qwen4_m4_stage3 import install_draft_row_layer
+
+        runtime.qwen4_draft_row_report = install_draft_row_layer(text_m)
+    return coalesced_report
+
+
 def _preflight_laguna_system_memory(config: dict[str, Any]) -> None:
     if not _is_laguna_s_2_1_mlx_4bit_config(config):
         return
@@ -730,6 +849,7 @@ def load(
     that step to their existing startup stage.
     """
     path = Path(model_path)
+    _apply_small_mac_ple_pin_default()
     # The native executor (mtplx/engine) learns each Metal kernel at the
     # moment MLX compiles it, so its module has to be in the process before
     # the first kernel of this load is built. Never raises; with
@@ -1359,41 +1479,7 @@ def load(
                 routed_glu_enabled=routed_glu_enabled,
             )
             logger.info("[qwen4-M4-stage3] %s", qwen4_m4_stage3_report)
-        if os.environ.get("MTPLX_QWEN4_MOE_COALESCED", "0").strip().lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }:
-            from .kernels import moe_grouped_verify
-
-            text_m = getattr(runtime.model, "language_model", runtime.model)
-            inner_m = getattr(text_m, "model", text_m)
-            layers_m = getattr(inner_m, "layers", ())
-            if layers_m:
-                down_mode = (
-                    os.environ.get("MTPLX_QWEN4_MOE_COALESCED_DOWN", "auto")
-                    .strip()
-                    .lower()
-                    or "auto"
-                )
-                coalesced_report = moe_grouped_verify.install(
-                    layers_m,
-                    rows=tuple(range(1, 17)),
-                    down_mode=down_mode,
-                )
-                runtime.qwen4_moe_coalesced_report = coalesced_report
-                print(
-                    "[mtplx] moe_grouped_verify installed: "
-                    f"bound={coalesced_report['bound']}/{coalesced_report['layers']} "
-                    f"down_mode={down_mode}",
-                    flush=True,
-                )
-            _s3_rep = getattr(runtime, "qwen4_m4_stage3_report", None)
-            if not (isinstance(_s3_rep, dict) and (_s3_rep.get("moe_draft_row") or {}).get("bound")):
-                from .qwen4_m4_stage3 import install_draft_row_layer
-
-                runtime.qwen4_draft_row_report = install_draft_row_layer(text_m)
+        _install_qwen4_moe_grouped_verify(runtime)
         from .kernels.qwen4_qproduct import install_qwen4_qproduct, qwen4_qproduct_enabled
 
         if qwen4_qproduct_enabled():

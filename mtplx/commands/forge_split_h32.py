@@ -137,9 +137,11 @@ _BF16_KEEP_SUFFIXES: tuple[str, ...] = (
     "linear_attn.in_proj_a",
     "linear_attn.in_proj_b",
     "linear_attn.in_proj_ba",
+    "block_inject_weight",
+)
+_ROUTER_8BIT_SUFFIXES: tuple[str, ...] = (
     "mlp.gate",
     "shared_expert_gate",
-    "block_inject_weight",
 )
 _MHC_DOWN_UP_SUFFIXES: tuple[str, ...] = (
     "input_mix_weight_down",
@@ -184,8 +186,8 @@ class V5SplitH32Config:
     dense_block_size: int = 32
     expert_block_size: int = 32
     shared_expert_bits: int = 4
-    mhc_bf16: bool = False
-    ple_bf16: bool = False
+    mhc_bf16: bool = True
+    ple_bf16: bool = True
     sign_mode: str = "sandwich"
     signs_dtype: str = "int8"
     scale_dtype: str = "bfloat16"
@@ -482,13 +484,19 @@ def module_policy(module_path: str, cfg: V5SplitH32Config) -> dict[str, Any]:
     if any(module_path.endswith(s) for s in _BF16_KEEP_SUFFIXES):
         if "in_proj_a" in module_path or "in_proj_b" in module_path:
             bucket = "gdn_in_proj_ab"
-        elif module_path.endswith("mlp.gate"):
-            bucket = "mlp_router_gate"
-        elif module_path.endswith("shared_expert_gate"):
-            bucket = "shared_expert_gate"
         else:
             bucket = "mhc_block_inject"
         return {"bucket": bucket, "kind": "bf16"}
+    if any(module_path.endswith(s) for s in _ROUTER_8BIT_SUFFIXES):
+        bucket = "mlp_router_gate" if module_path.endswith("mlp.gate") else "shared_expert_gate"
+        return {
+            "bucket": bucket,
+            "kind": "affine",
+            "bits": 8,
+            "group_size": 64,
+            "block_size": 0,
+            "use_als": False,
+        }
     if any(module_path.endswith(s) for s in _MHC_DOWN_UP_SUFFIXES):
         if cfg.mhc_bf16:
             return {"bucket": "mhc_down_up", "kind": "bf16"}
