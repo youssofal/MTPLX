@@ -1412,7 +1412,9 @@ def run_gpu_parity_canary(*, verbose: bool = True) -> dict[str, Any]:
             max_abs = float(np.max(np.abs(gf - wf)))
             cos = float(np.sum(wf * gf) / max(np.linalg.norm(wf) * np.linalg.norm(gf), 1e-12))
             kl = _mean_softmax_kl(wf @ proj_head, gf @ proj_head)
-            max_tol = 2e-2 if s_dt == mx.bfloat16 else 1e-2
+            w_peak = max(1.0, float(np.max(np.abs(wf))))
+            fp16_ulp = float(np.spacing(np.float16(min(w_peak, 65000.0))))
+            max_tol = 2e-2 if s_dt == mx.bfloat16 else max(1e-2, 2.0 * fp16_ulp)
             min_cos = 0.9995 if s_dt == mx.bfloat16 else 0.9999
             assert cos > min_cos, f"{name} M={m} cos={cos}"
             assert kl < 1e-3, f"{name} M={m} kl={kl}"

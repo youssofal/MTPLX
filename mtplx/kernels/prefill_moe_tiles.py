@@ -467,14 +467,19 @@ _SOURCE = r"""
         const int b = f % BKB;
         const device uint8_t* w_src = (const device uint8_t*)w;
         const device ST* s_src = scales;
-        const device T* b_src = biases;
+        const device T* b_src = nullptr;
+        if constexpr (!LUT4) {
+            b_src = biases;
+        }
         size_t w_row = size_t(expert) * ND + size_t(ct) * BN + size_t(r);
         if (PAIR) {
             const size_t col = size_t(ct) * (BN / 2) + size_t(r % (BN / 2));
             if (r >= BN / 2) {
                 w_src = (const device uint8_t*)wu;
                 s_src = scales_u;
-                b_src = biases_u;
+                if constexpr (!LUT4) {
+                    b_src = biases_u;
+                }
                 w_row = size_t(expert) * UD + size_t(UOFF) + col;
             } else {
                 w_row = size_t(expert) * ND + col;
@@ -485,7 +490,7 @@ _SOURCE = r"""
         if constexpr (!LUT4) {
             ld_bias[c] = b_src + w_row * ROW_GROUPS;
         } else {
-            ld_bias[c] = b_src;
+            ld_bias[c] = nullptr;
         }
         ld_value[c] = b * PACK / PACK_BYTES;
         ld_dst[c] = r * BK_PAD + ld_value[c];
@@ -774,14 +779,19 @@ _SIMD_SOURCE = r"""
         const int b = f % BKB;
         const device uint8_t* w_src = (const device uint8_t*)w;
         const device ST* s_src = scales;
-        const device T* b_src = biases;
+        const device T* b_src = nullptr;
+        if constexpr (!LUT4) {
+            b_src = biases;
+        }
         size_t w_row = size_t(expert) * ND + size_t(ct) * BN + size_t(r);
         if constexpr (PAIR) {
             const size_t col = size_t(ct) * (BN / 2) + size_t(r % (BN / 2));
             if (r >= BN / 2) {
                 w_src = (const device uint8_t*)wu;
                 s_src = scales_u;
-                b_src = biases_u;
+                if constexpr (!LUT4) {
+                    b_src = biases_u;
+                }
                 w_row = size_t(expert) * UD + size_t(UOFF) + col;
             } else {
                 w_row = size_t(expert) * ND + col;
@@ -792,7 +802,7 @@ _SIMD_SOURCE = r"""
         if constexpr (!LUT4) {
             ld_bias[c] = b_src + w_row * ROW_GROUPS;
         } else {
-            ld_bias[c] = b_src;
+            ld_bias[c] = nullptr;
         }
         ld_value[c] = b * PACK / PACK_BYTES;
         ld_dst[c] = r * BK_PAD + ld_value[c];
