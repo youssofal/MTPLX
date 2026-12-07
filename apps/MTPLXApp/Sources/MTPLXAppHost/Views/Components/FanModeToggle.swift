@@ -90,7 +90,7 @@ enum CoolingTierCommit {
         // An engine that predates the Overdrive tier refuses its name, so
         // the fan mode is written here; the launch names it.
         let fanModeUnsaved = failure != nil && tier == .overdrive
-        if config.overdriveMode.isEnabled != overdrive.isEnabled || fanModeUnsaved {
+        if config.overdriveMode != overdrive || fanModeUnsaved {
             config.overdriveMode = overdrive
             if fanModeUnsaved { config.fanMode = tier.rawValue }
             try backend.saveSettings(config)

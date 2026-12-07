@@ -431,7 +431,7 @@ struct InferenceParamsOverlay: View, Equatable {
         if let bd = snapshot.blockDrafter {
             return bd.label
         }
-        if computeMode.isSMode {
+        if !snapshot.engineUp && computeMode.isSMode {
             return tr("Block Drafter")
         }
         return modelControls?.displayName ?? fallbackDisplayName

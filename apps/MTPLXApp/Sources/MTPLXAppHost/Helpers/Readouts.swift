@@ -693,8 +693,9 @@ struct CoolingTierReadout: Equatable {
     ) {
         tier = MTPLXFanMode.tier(fanMode: effectiveFanMode.rawValue, overdrive: configuredOverdrive)
         if daemonRunning, let liveOverdriveMode {
-            let live = MTPLXOverdriveMode.normalized(liveOverdriveMode).isEnabled
-            restartPending = live != (tier == .overdrive)
+            let live = MTPLXOverdriveMode.normalized(liveOverdriveMode)
+            let desired = configuredOverdrive.isEnabled ? configuredOverdrive : tier.overdriveMode
+            restartPending = live != desired
         } else {
             restartPending = false
         }
@@ -737,11 +738,20 @@ struct BlockDrafterReadout: Equatable {
 
     init?(health: HealthPayload?, settings: MutableSettings?, latest: MetricsLatest? = nil) {
         let runtime = health?.effectiveSModeRuntime
-        let active = runtime?.blockDrafterActive == true
-            || SModeRuntimeHealth.namesBlockDrafter(settings?.generationMode)
-            || SModeRuntimeHealth.namesBlockDrafter(health?.generationMode)
-            || SModeRuntimeHealth.namesBlockDrafter(latest?.requestGenerationMode)
-            || SModeRuntimeHealth.namesBlockDrafter(latest?.values["generation_mode"]?.stringValue)
+        let liveLane = [
+            runtime?.speculationActive,
+            settings?.generationMode,
+            health?.generationMode,
+        ]
+        .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .first { !$0.isEmpty }
+        let active: Bool
+        if let liveLane {
+            active = SModeRuntimeHealth.namesBlockDrafter(liveLane)
+        } else {
+            active = SModeRuntimeHealth.namesBlockDrafter(latest?.requestGenerationMode)
+                || SModeRuntimeHealth.namesBlockDrafter(latest?.values["generation_mode"]?.stringValue)
+        }
         guard active else { return nil }
         width = Self.widthText(
             requestCounts: Self.widthCounts(latest?.values["verify_width_counts"]),

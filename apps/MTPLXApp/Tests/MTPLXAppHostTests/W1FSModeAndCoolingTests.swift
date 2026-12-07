@@ -275,9 +275,21 @@ final class W1FSModeAndCoolingTests: XCTestCase {
     }
 
     func testMTPLanesGetNoBlockDrafterReadoutAndOlderDaemonsStillDecode() throws {
-        // S-Mode drafting with the model's own MTP head keeps its depth.
+        // S-Mode drafting with the model's own MTP head keeps its depth, even
+        // if an older request in metrics had used block-drafter.
+        let staleBlockDraft = MetricsLatest(values: [
+            "request_generation_mode": .string("block-drafter"),
+            "generation_mode": .string("block-drafter"),
+            "block_draft_width": .number(4),
+        ])
         let mtp = try health(#""smode_runtime": {"mode": "smode_std", "speculation_active": "mtp"}"#)
         XCTAssertNil(BlockDrafterReadout(health: mtp, settings: MutableSettings(generationMode: "mtp")))
+        XCTAssertNil(BlockDrafterReadout(health: mtp, settings: nil, latest: staleBlockDraft))
+        XCTAssertNil(BlockDrafterReadout(health: nil, settings: MutableSettings(generationMode: "off"), latest: staleBlockDraft))
+        XCTAssertEqual(
+            BlockDrafterReadout(health: nil, settings: nil, latest: staleBlockDraft)?.label,
+            "Block Drafter \u{00B7} M=4"
+        )
         XCTAssertEqual(mtp.effectiveSModeRuntime?.blockDrafterActive, false)
         XCTAssertNil(mtp.effectiveSModeRuntime?.blockSize)
         // A daemon from before any of this.
@@ -450,6 +462,9 @@ final class W1FSModeAndCoolingTests: XCTestCase {
         XCTAssertTrue(leaving.restartPending)
         // In step, and an engine that reports nothing is never called pending.
         XCTAssertFalse(readout(.max, .max, running: true, live: "max").restartPending)
+        XCTAssertFalse(readout(.overdrive, .balanced, running: true, live: "balanced").restartPending)
+        // Concrete Overdrive mode mismatch (saved Max while engine runs Balanced) is pending.
+        XCTAssertTrue(readout(.overdrive, .max, running: true, live: "balanced").restartPending)
         XCTAssertFalse(readout(.smart, .off, running: true, live: "off").restartPending)
         XCTAssertFalse(readout(.max, .max, running: true, live: nil).restartPending)
     }
@@ -481,6 +496,14 @@ final class W1FSModeAndCoolingTests: XCTestCase {
         let shown = await InferenceParamsOverlay.applyFanMode(.default, backend: context.backend)
         XCTAssertEqual(shown, .default)
         XCTAssertEqual(try context.settings.load().overdriveMode, .off)
+
+        // Picking Overdrive upgrades a saved Balanced mode to concrete Max.
+        var balancedConfig = context.backend.configuration
+        balancedConfig.overdriveMode = .balanced
+        try context.backend.saveSettings(balancedConfig)
+        try await CoolingTierCommit.apply(.overdrive, backend: context.backend, drafts: drafts)
+        XCTAssertEqual(try context.settings.load().overdriveMode, .max)
+        XCTAssertEqual(drafts.draft.overdriveMode, .max)
     }
 
     // MARK: Overdrive card truth (D-21)
