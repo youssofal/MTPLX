@@ -52,6 +52,15 @@ from mtplx.overdrive import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _isolate_live_fan_controls(monkeypatch, tmp_path):
+    """Isolate unit tests from the host thermalforge-max.lock and FORBID_LIVE wrapper
+    while forbidding unmocked thermalforge/pmset mutation commands."""
+    monkeypatch.setenv("MTPLX_FAN_LOCK_PATH", str(tmp_path / "no-fan.lock"))
+    monkeypatch.setenv("MTPLX_THERMAL_CONTROL_LOG", str(tmp_path / "thermal-control.log"))
+    monkeypatch.setenv("MTPLX_THERMALFORGE_FORBID_LIVE", "0")
+
+
 def _pack_voltage_states(entries: list[tuple[int, int]]) -> bytes:
     return b"".join(struct.pack("<II", freq, volt) for freq, volt in entries)
 
@@ -373,6 +382,7 @@ def test_thermal_state_machine_hysteresis_and_emergency_release():
         power_mode_controller=power_ctrl,
         clock=lambda: now_box[0],
         on_restore=lambda cause: restore_events.append(cause),
+        temp_ema_alpha=1.0,
         register_lifecycle_hooks=False,
         platform="darwin",
     )
@@ -452,6 +462,7 @@ def test_balanced_mode_fan_curve_and_clean_stop_restore():
         fan_setter=lambda target: (fan_cmds.append(target) or True),
         power_mode_controller=power_ctrl,
         on_restore=lambda cause: restore_events.append(cause),
+        temp_ema_alpha=1.0,
         register_lifecycle_hooks=False,
         platform="darwin",
     )
@@ -738,12 +749,33 @@ EXPECTED_OVERDRIVE_HEALTH_KEYS = {
     "mid_freq_mhz",
     "floor_freq_mhz",
     "die_temp_c",
+    "die_temp_ema_c",
+    "gpu_temp_avg_c",
+    "temp_sensor",
+    "gpu_active_residency_pct",
+    "gpu_power_w",
     "fan_rpm",
+    "fan_max_rpm",
+    "fan_mode",
+    "fans_pinned_max",
+    "last_fan_reassert_age_s",
     "thermal_guard_state",
+    "guard_level",
+    "guard_status_label",
+    "emergency_cause",
+    "recovery_countdown_s",
+    "thermal_pressure",
+    "high_power_mode_active",
+    "clock_control",
     "control_mode",
     "chassis_class",
     "supported",
     "reason",
+    "last_transition",
+    "transition_count",
+    "pacing_enabled",
+    "pacing_delay_ms",
+    "pacing_engaged_count",
 }
 
 
@@ -943,6 +975,7 @@ def test_governor_reasserts_manual_fan_hold_periodically():
         fan_setter=lambda target: (fan_cmds.append(target) or True),
         power_mode_controller=power_ctrl,
         fan_reassert_interval_s=60.0,
+        temp_ema_alpha=1.0,
         register_lifecycle_hooks=False,
         platform="darwin",
     )

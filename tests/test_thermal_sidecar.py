@@ -20,10 +20,19 @@ from mtplx import thermal_sidecar
 
 
 @pytest.fixture(autouse=True)
-def _default_no_daemon_socket(monkeypatch):
-    """Default every test to "no ThermalForge daemon socket" so the suite never
-    touches a real daemon on the dev machine. The socket-path test opts in."""
+def _default_no_daemon_socket(monkeypatch, tmp_path):
+    """Default every test to no live ThermalForge daemon socket, no live fan-lock file,
+    and a fail-closed subprocess guard so mocked unit tests never touch live hardware."""
     monkeypatch.setattr(thermal_sidecar, "_daemon_socket_send", lambda *a, **k: None)
+    monkeypatch.setenv("MTPLX_FAN_LOCK_PATH", str(tmp_path / "no-fan.lock"))
+    monkeypatch.setenv("MTPLX_THERMAL_CONTROL_LOG", str(tmp_path / "thermal-control.log"))
+    monkeypatch.setenv("MTPLX_THERMALFORGE_FORBID_LIVE", "0")
+
+    def _forbid_unmocked_subprocess(*args, **kwargs):
+        raise AssertionError(f"Unmocked live subprocess call in test_thermal_sidecar.py: {args!r}")
+
+    monkeypatch.setattr(subprocess, "run", _forbid_unmocked_subprocess)
+    monkeypatch.setattr(subprocess, "Popen", _forbid_unmocked_subprocess)
 
 
 @pytest.fixture(autouse=True)

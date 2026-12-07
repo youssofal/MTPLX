@@ -12,14 +12,23 @@ _DEFAULT_LEGACY_DAEMON_SOCKET = thermal.THERMALFORGE_LEGACY_DAEMON_SOCKET
 
 @pytest.fixture(autouse=True)
 def _default_no_daemon_socket(monkeypatch, tmp_path):
-    """Default every test to "no ThermalForge daemon socket" so the suite never
-    touches a real daemon on the dev machine. Socket-path tests opt back in by
-    re-patching ``_daemon_socket_send`` or the socket path constants."""
+    """Default every test to no live ThermalForge daemon socket, no live fan-lock file,
+    and a fail-closed subprocess guard so mocked unit tests run under
+    ``MTPLX_THERMALFORGE_FORBID_LIVE=1`` wrappers without ever touching live hardware."""
     monkeypatch.setattr(thermal, "THERMALFORGE_DAEMON_SOCKET", str(tmp_path / "no-v2.sock"))
     monkeypatch.setattr(
         thermal, "THERMALFORGE_LEGACY_DAEMON_SOCKET", str(tmp_path / "no-v1.sock")
     )
     monkeypatch.setattr(thermal, "_daemon_socket_send", lambda *a, **k: None)
+    monkeypatch.setenv("MTPLX_FAN_LOCK_PATH", str(tmp_path / "no-fan.lock"))
+    monkeypatch.setenv("MTPLX_THERMAL_CONTROL_LOG", str(tmp_path / "thermal-control.log"))
+    monkeypatch.setenv("MTPLX_THERMALFORGE_FORBID_LIVE", "0")
+
+    def _forbid_unmocked_subprocess(*args, **kwargs):
+        raise AssertionError(f"Unmocked live subprocess call in test_thermal.py: {args!r}")
+
+    monkeypatch.setattr(subprocess, "run", _forbid_unmocked_subprocess)
+    monkeypatch.setattr(subprocess, "Popen", _forbid_unmocked_subprocess)
 
 
 def test_detect_thermal_control_reports_none_without_tools(monkeypatch):
@@ -143,6 +152,12 @@ class _FastTime:
     def monotonic(self) -> float:
         self._now += 1.0
         return self._now
+
+    def gmtime(self, secs=None):
+        return _time.gmtime(0 if secs is None else secs)
+
+    def strftime(self, fmt: str, t=None) -> str:
+        return _time.strftime(fmt, self.gmtime() if t is None else t)
 
     def time(self) -> float:
         return self.monotonic()
@@ -2736,19 +2751,19 @@ def test_thermalforge_v2_daemon_prefers_non_sudo_cli_candidates(monkeypatch, tmp
 
     tool = {"kind": "thermalforge", "path": "/opt/homebrew/bin/thermalforge"}
     assert thermal._profile_command_candidates(tool, "max") == [
-        ["/opt/homebrew/bin/thermalforge", "max"],
         ["sudo", "-n", "/opt/homebrew/bin/thermalforge", "max"],
+        ["/opt/homebrew/bin/thermalforge", "max"],
     ]
     assert thermal._profile_command_candidates(tool, "performance") == [
-        ["/opt/homebrew/bin/thermalforge", "max"],
         ["sudo", "-n", "/opt/homebrew/bin/thermalforge", "max"],
+        ["/opt/homebrew/bin/thermalforge", "max"],
     ]
     assert thermal._profile_command_candidates(tool, "silent") == [
-        ["/opt/homebrew/bin/thermalforge", "auto"],
         ["sudo", "-n", "/opt/homebrew/bin/thermalforge", "auto"],
+        ["/opt/homebrew/bin/thermalforge", "auto"],
     ]
 
-    # set_fan_rpm dry_run also selects plain non-sudo `set <rpm>` first.
+    # set_fan_rpm dry_run also selects sudo -n `set <rpm>` first (matches V3 parity).
     monkeypatch.setattr(
         thermal,
         "detect_thermal_control",
@@ -2756,9 +2771,9 @@ def test_thermalforge_v2_daemon_prefers_non_sudo_cli_candidates(monkeypatch, tmp
     )
     dry = thermal.set_fan_rpm(2800, dry_run=True)
     assert dry["ok"] is True
-    assert dry["command"] == ["/opt/homebrew/bin/thermalforge", "set", "2800"]
+    assert dry["command"] == ["sudo", "-n", "/opt/homebrew/bin/thermalforge", "set", "2800"]
 
-    # Legacy socket + v0.1.5+ CLI also prefers non-sudo; v0.1.4 keeps sudo -n first.
+    # Legacy socket + v0.1.5+ CLI also tries sudo -n first, falling back to non-sudo.
     monkeypatch.setattr(thermal, "THERMALFORGE_DAEMON_SOCKET", str(tmp_path / "none.sock"))
     v1_sock = tmp_path / "thermalforge-v1.sock"
     v1_sock.write_text("")
@@ -2769,9 +2784,9 @@ def test_thermalforge_v2_daemon_prefers_non_sudo_cli_candidates(monkeypatch, tmp
         "path": "/usr/local/bin/thermalforge",
         "version": {"ok": True, "stdout": "0.1.5"},
     }
-    assert thermal._profile_command_candidates(tool_v015, "silent")[0] == [
-        "/usr/local/bin/thermalforge",
-        "auto",
+    assert thermal._profile_command_candidates(tool_v015, "silent") == [
+        ["sudo", "-n", "/usr/local/bin/thermalforge", "auto"],
+        ["/usr/local/bin/thermalforge", "auto"],
     ]
     tool_v014 = {
         "kind": "thermalforge",
