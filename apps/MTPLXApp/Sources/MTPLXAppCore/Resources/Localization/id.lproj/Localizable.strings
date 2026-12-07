@@ -1939,6 +1939,17 @@
 "Runs the fans at full speed and turns on High Power Mode on AC power. Steps back on its own if the Mac runs hot." = "Menjalankan kipas pada kecepatan penuh dan mengaktifkan Mode Daya Tinggi saat memakai adaptor daya. Mundur dengan sendirinya jika Mac panas.";
 "Starts the fans early and, on Max, turns on High Power Mode on AC power, so the Mac stays cooler and holds its speed longer. Works the same on Default and S-Mode. Applies when MTPLX restarts." = "Menyalakan kipas lebih awal dan, pada Maks, mengaktifkan Mode Daya Tinggi saat memakai adaptor daya, agar Mac tetap lebih dingin dan mempertahankan kecepatannya lebih lama. Bekerja sama di Default dan Mode S. Berlaku saat MTPLX dimulai ulang.";
 "Overdrive is on and manages the fans while MTPLX runs. Change it under Model." = "Overdrive aktif dan mengatur kipas selama MTPLX berjalan. Ubah di bagian Model.";
+"S-Mode Dial" = "Dial Mode S";
+"Compute Mode" = "Mode Komputasi";
+"Managed by the S-Mode block drafter. Applies in Default mode." = "Dikelola oleh drafter blok Mode S. Berlaku di mode Default.";
+"Block drafter acceptance appears after your first response." = "Penerimaan drafter blok muncul setelah respons pertama Anda.";
+"High Power paused, fans holding Max" = "Daya Tinggi dijeda, kipas tetap di Maks";
+"High Power returns in about %lld s" = "Daya Tinggi kembali dalam sekitar %lld dtk";
+"set by macOS" = "diatur oleh macOS";
+"GPU power" = "Daya GPU";
+"Thermal pressure" = "Tekanan termal";
+"Battery at %lld%%. macOS limits power until it charges." = "Baterai %lld%%. macOS membatasi daya sampai terisi.";
+"Applies until MTPLX restarts. Turn on Advanced in Settings to keep it." = "Berlaku sampai MTPLX dimulai ulang. Aktifkan Lanjutan di Pengaturan untuk mempertahankannya.";
 "N-Gram Table" = "Tabel N-gram";
 "RAM" = "RAM";
 "Storage" = "Penyimpanan";

@@ -1939,6 +1939,17 @@
 "Runs the fans at full speed and turns on High Power Mode on AC power. Steps back on its own if the Mac runs hot." = "Pone los ventiladores a máxima velocidad y activa el modo de alto rendimiento con el Mac enchufado. Se retira por sí solo si el Mac se calienta.";
 "Starts the fans early and, on Max, turns on High Power Mode on AC power, so the Mac stays cooler and holds its speed longer. Works the same on Default and S-Mode. Applies when MTPLX restarts." = "Arranca los ventiladores pronto y, en Máximo, activa el modo de alto rendimiento con el Mac enchufado, para que el Mac se mantenga más fresco y conserve su velocidad más tiempo. Funciona igual en Predeterminado y en Modo S. Se aplica al reiniciar MTPLX.";
 "Overdrive is on and manages the fans while MTPLX runs. Change it under Model." = "Overdrive está activado y gestiona los ventiladores mientras MTPLX está en marcha. Cámbialo en Modelo.";
+"S-Mode Dial" = "Dial del Modo S";
+"Compute Mode" = "Modo de cómputo";
+"Managed by the S-Mode block drafter. Applies in Default mode." = "Lo gestiona el borrador por bloques del Modo S. Se aplica en el modo Predeterminado.";
+"Block drafter acceptance appears after your first response." = "La aceptación del borrador por bloques aparece tras tu primera respuesta.";
+"High Power paused, fans holding Max" = "Alto rendimiento en pausa, ventiladores al máximo";
+"High Power returns in about %lld s" = "El alto rendimiento vuelve en unos %lld s";
+"set by macOS" = "lo fija macOS";
+"GPU power" = "Potencia de GPU";
+"Thermal pressure" = "Presión térmica";
+"Battery at %lld%%. macOS limits power until it charges." = "Batería al %lld%%. macOS limita la potencia hasta que se cargue.";
+"Applies until MTPLX restarts. Turn on Advanced in Settings to keep it." = "Se aplica hasta que MTPLX se reinicie. Activa Avanzado en Ajustes para conservarlo.";
 "N-Gram Table" = "Tabla de n-gramas";
 "RAM" = "RAM";
 "Storage" = "Almacenamiento";

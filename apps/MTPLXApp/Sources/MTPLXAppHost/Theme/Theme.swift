@@ -88,7 +88,8 @@ public struct AppliesAppearance: ViewModifier {
 /// Pins the window to the MTPLX brand identity:
 /// - `preferredColorScheme` from the store, so the tokens resolve to the
 ///   look the user chose regardless of the macOS Appearance setting.
-/// - `.tint(Brand.accent)` so all standard controls pick up the brand tone.
+/// - `.tint` so all standard controls pick up the brand tone: off-white
+///   or ink on Default, the S-Mode crimson while S-Mode is active.
 /// - `.background(Brand.bgOuter)` as the floor color (the piano radial
 ///   sits on top of this in `ContentView`).
 public struct AppliesBrand: ViewModifier {
@@ -97,7 +98,7 @@ public struct AppliesBrand: ViewModifier {
     public func body(content: Content) -> some View {
         content
             .modifier(AppliesAppearance())
-            .tint(Brand.accent)
+            .tint(Brand.isSModeActive ? Brand.sModeRed : Brand.accent)
             .background(Brand.bgOuter)
     }
 }
@@ -112,6 +113,15 @@ public extension View {
     /// the menu bar popover) so it follows the appearance preference.
     func appliesAppearance() -> some View {
         modifier(AppliesAppearance())
+    }
+
+    /// Keeps the app's accent in step with the compute mode: crimson while
+    /// `active`, steel otherwise. Attach to a view that is always mounted
+    /// and knows the active mode.
+    func syncsSModeAccent(active: Bool) -> some View {
+        onChange(of: active, initial: true) { _, next in
+            Brand.setSModeActive(next)
+        }
     }
 }
 
@@ -136,8 +146,8 @@ extension Color {
 
     /// Default accent, polished chrome. Use this anywhere the old code
     /// reached for `Color.accentColor`. Resolves to the desaturated
-    /// steel solid so toolbar tints, focus rings, and system controls
-    /// all pick up the brand identity.
+    /// steel solid (the crimson in S-Mode) so toolbar tints, focus
+    /// rings, and system controls all pick up the brand identity.
     static var mtplxAccent: Color { Brand.accentChrome }
 }
 

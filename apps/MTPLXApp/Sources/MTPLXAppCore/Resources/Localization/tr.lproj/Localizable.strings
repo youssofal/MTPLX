@@ -1939,6 +1939,17 @@
 "Runs the fans at full speed and turns on High Power Mode on AC power. Steps back on its own if the Mac runs hot." = "Fanları tam hızda çalıştırır ve prize takılıyken Yüksek Güç modunu açar. Mac ısınırsa kendiliğinden geri çekilir.";
 "Starts the fans early and, on Max, turns on High Power Mode on AC power, so the Mac stays cooler and holds its speed longer. Works the same on Default and S-Mode. Applies when MTPLX restarts." = "Fanları erkenden çalıştırır ve Maks'ta prize takılıyken Yüksek Güç modunu açar; böylece Mac daha serin kalır ve hızını daha uzun süre korur. Varsayılan'da ve S-Modu'nda aynı şekilde çalışır. MTPLX yeniden başlatıldığında uygulanır.";
 "Overdrive is on and manages the fans while MTPLX runs. Change it under Model." = "Overdrive açık ve MTPLX çalışırken fanları yönetiyor. Model bölümünden değiştirebilirsiniz.";
+"S-Mode Dial" = "S-Modu Kadranı";
+"Compute Mode" = "Hesaplama Modu";
+"Managed by the S-Mode block drafter. Applies in Default mode." = "S-Modu blok taslakçısı tarafından yönetilir. Varsayılan modda geçerlidir.";
+"Block drafter acceptance appears after your first response." = "Blok taslakçı kabul oranı ilk yanıtınızdan sonra görünür.";
+"High Power paused, fans holding Max" = "Yüksek Güç duraklatıldı, fanlar Maks'ta tutuluyor";
+"High Power returns in about %lld s" = "Yüksek Güç yaklaşık %lld sn içinde geri döner";
+"set by macOS" = "macOS belirler";
+"GPU power" = "GPU gücü";
+"Thermal pressure" = "Termal baskı";
+"Battery at %lld%%. macOS limits power until it charges." = "Pil %lld%% düzeyinde. macOS, şarj olana kadar gücü sınırlar.";
+"Applies until MTPLX restarts. Turn on Advanced in Settings to keep it." = "MTPLX yeniden başlayana kadar geçerlidir. Korumak için Ayarlar'da Gelişmiş'i açın.";
 "N-Gram Table" = "N-gram tablosu";
 "RAM" = "RAM";
 "Storage" = "Depolama";

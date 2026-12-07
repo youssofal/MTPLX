@@ -479,8 +479,15 @@ struct ActivityTab: View {
             latest: latest,
             snapshotResolvedEffort: backend.snapshot?.resolvedReasoningEffort
                 ?? backend.snapshot?.profile.string("resolved_reasoning_effort"),
-            snapshotSettingsEffort: backend.snapshot?.settings.reasoningEffort
+            snapshotSettingsEffort: backend.snapshot?.settings.reasoningEffort,
+            blockDrafter: blockDrafter(latest)
         )
+    }
+
+    /// Set while the S-Mode block drafter owns drafting: the lane is then
+    /// named by its block width, never by an MTP depth.
+    private func blockDrafter(_ latest: MetricsLatest?) -> BlockDrafterReadout? {
+        BlockDrafterReadout(health: backend.health, settings: backend.settings, latest: latest)
     }
 
     private func decodeSpeedText(_ latest: MetricsLatest?) -> String {
@@ -1067,7 +1074,9 @@ struct ActivityTab: View {
         guard let latest else { return tr("No generation data yet.") }
         var parts: [String] = []
         let mode = (latest.requestGenerationMode ?? "mtp").lowercased()
-        if mode == "ar" {
+        if let blockDrafter = blockDrafter(latest) {
+            parts.append(blockDrafter.label)
+        } else if mode == "ar" {
             parts.append(tr("Baseline"))
         } else {
             let depth = latest.requestEffectiveMtpDepth

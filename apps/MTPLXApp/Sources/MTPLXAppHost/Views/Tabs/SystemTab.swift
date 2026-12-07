@@ -414,6 +414,7 @@ struct SystemTab: View {
         let badgeTint: Color = {
             switch cooling.activeFanMode {
             case .max: return Brand.success
+            case .overdrive: return Brand.success // F1 seam (.overdrive): pins the fans like Max.
             case .smart: return Brand.accentChrome
             case .default: return Brand.textHighlight.opacity(0.75)
             }

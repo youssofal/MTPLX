@@ -1939,6 +1939,17 @@
 "Runs the fans at full speed and turns on High Power Mode on AC power. Steps back on its own if the Mac runs hot." = "पंखों को पूरी गति पर चलाता है और AC पावर पर हाई पावर मोड चालू करता है। Mac गर्म होने पर अपने आप पीछे हट जाता है।";
 "Starts the fans early and, on Max, turns on High Power Mode on AC power, so the Mac stays cooler and holds its speed longer. Works the same on Default and S-Mode. Applies when MTPLX restarts." = "पंखों को जल्दी चालू करता है और “अधिकतम” पर AC पावर में हाई पावर मोड चालू करता है, ताकि Mac ठंडा रहे और अपनी गति ज़्यादा देर तक बनाए रखे। डिफ़ॉल्ट और S-मोड दोनों में एक जैसा काम करता है। MTPLX के दोबारा शुरू होने पर लागू होता है।";
 "Overdrive is on and manages the fans while MTPLX runs. Change it under Model." = "Overdrive चालू है और MTPLX के चलते समय पंखों को संभालता है। इसे “मॉडल” में बदलें।";
+"S-Mode Dial" = "S-मोड डायल";
+"Compute Mode" = "कंप्यूट मोड";
+"Managed by the S-Mode block drafter. Applies in Default mode." = "S-मोड ब्लॉक ड्राफ़्टर द्वारा नियंत्रित। डिफ़ॉल्ट मोड में लागू होता है।";
+"Block drafter acceptance appears after your first response." = "आपके पहले उत्तर के बाद ब्लॉक ड्राफ़्टर की स्वीकृति दिखाई देगी।";
+"High Power paused, fans holding Max" = "हाई पावर रुका हुआ है, पंखे अधिकतम पर बने हैं";
+"High Power returns in about %lld s" = "हाई पावर लगभग %lld से में लौटेगा";
+"set by macOS" = "macOS द्वारा तय";
+"GPU power" = "GPU पावर";
+"Thermal pressure" = "थर्मल दबाव";
+"Battery at %lld%%. macOS limits power until it charges." = "बैटरी %lld%% पर है। चार्ज होने तक macOS पावर सीमित रखता है।";
+"Applies until MTPLX restarts. Turn on Advanced in Settings to keep it." = "MTPLX के पुनः आरंभ होने तक लागू। इसे बनाए रखने के लिए सेटिंग्स में “उन्नत” चालू करें।";
 "N-Gram Table" = "N-gram तालिका";
 "RAM" = "RAM";
 "Storage" = "स्टोरेज";

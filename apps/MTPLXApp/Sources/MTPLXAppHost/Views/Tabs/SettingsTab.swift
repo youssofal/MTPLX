@@ -18,7 +18,12 @@ private struct SettingsBackendSnapshot: Equatable {
     let configuration: MTPLXAppConfiguration
     let configuredModelFamily: String
     let daemonRunning: Bool
-    let effectiveFanMode: MTPLXFanMode
+    /// The cooling tier the control shows, and whether a running engine
+    /// still has to restart for Overdrive to match it.
+    let cooling: CoolingTierReadout
+    /// Set while the S-Mode block drafter owns drafting, so the MTP depth
+    /// rows say they do not apply.
+    let blockDrafter: BlockDrafterReadout?
     let lastLaunchScheduling: DaemonLaunchScheduling?
     let daemonRestartStatus: DaemonRestartStatus
     let daemonRestartEligibility: DaemonRestartEligibility
@@ -67,7 +72,10 @@ private struct SettingsBackendSnapshot: Equatable {
             ? backend.health?.effectiveSModeRuntime?.ngramTablePlacement
             : nil
         daemonRunning = backend.daemonState.kind == .running || backend.daemonState.kind == .warming
-        effectiveFanMode = backend.effectiveFanMode
+        cooling = CoolingTierReadout(backend: backend)
+        blockDrafter = daemonRunning
+            ? BlockDrafterReadout(health: backend.health, settings: backend.settings)
+            : nil
         lastLaunchScheduling = backend.lastLaunchScheduling
         daemonRestartStatus = backend.daemonRestartStatus
         daemonRestartEligibility = backend.daemonRestartEligibility
@@ -460,7 +468,6 @@ private struct SettingsTabContent: View {
             || draft.loadMTP != saved.loadMTP
             || draft.contextWindow != saved.contextWindow
             || MTPLXComputeMode.normalized(draft.computeMode) != MTPLXComputeMode.normalized(saved.computeMode)
-            || draft.overdriveMode != saved.overdriveMode
             || draft.ngramTableMode != saved.ngramTableMode
             || draft.modelControlsMode != saved.modelControlsMode
             || draft.speculationMode != saved.speculationMode
@@ -501,7 +508,8 @@ private struct SettingsTabContent: View {
             || draft.hermesWorkspacePath != saved.hermesWorkspacePath {
             sections.insert(.clients)
         }
-        if draft.enableThermalPolling != saved.enableThermalPolling {
+        if draft.enableThermalPolling != saved.enableThermalPolling
+            || draft.overdriveMode != saved.overdriveMode {
             sections.insert(.cooling)
         }
         if draft.executablePath != saved.executablePath
@@ -598,28 +606,25 @@ private struct SettingsTabContent: View {
 
     // MARK: - Model
     //
-    // Top of the page: the three choices everyone should see, each with a
-    // plain-English readout of what the selected one does. Then where the
+    // Top of the page: the choices everyone should see, each with a
+    // plain-English readout of what the selected one does. The mode is the
+    // same dial that heads the Model controls popover. Then where the
     // model comes from. Advanced Settings closes the page, shut until asked
-    // for, and its overrides ride a launch only in Advanced mode.
+    // for, and its overrides ride a launch only in Advanced mode. Overdrive
+    // is a cooling tier and lives under Cooling.
 
     @ViewBuilder
     private var modelSection: some View {
         let computeMode = MTPLXComputeMode.normalized(draftConfig.computeMode)
-        let overdrive = draftConfig.overdriveMode
         SettingsGroup(group: .modelMode) {
             SettingsReadoutRow(item: .computeMode) {
-                ChromeSegmentedControl(
-                    segments: [
-                        .init(id: "default", value: MTPLXComputeMode.lossless, title: MTPLXComputeMode.lossless.title),
-                        .init(id: "s-mode", value: MTPLXComputeMode.smodeStandard, title: MTPLXComputeMode.smodeStandard.title),
-                    ],
-                    selection: Binding(
+                SModeRedDialView(
+                    mode: Binding(
                         get: { MTPLXComputeMode.normalized(draftConfig.computeMode) },
                         set: { drafts.draft.computeMode = $0.rawValue }
                     ),
                     identifier: ModelControlIdentifier.computeMode,
-                    label: SettingsItem.computeMode.label
+                    motionEnabled: settingsMotionEnabled
                 )
             } readout: {
                 ModelControlReadout(
@@ -632,32 +637,11 @@ private struct SettingsTabContent: View {
                 .transition(.opacity)
             }
             fasterDrafterRow
-            SettingsReadoutRow(item: .overdriveMode, badge: tr("Experimental")) {
-                ChromeSegmentedControl(
-                    segments: MTPLXOverdriveMode.allCases.map {
-                        .init(id: $0.rawValue, value: $0, title: $0.title)
-                    },
-                    selection: $drafts.draft.overdriveMode,
-                    identifier: ModelControlIdentifier.overdrive,
-                    label: SettingsItem.overdriveMode.label
-                )
-            } readout: {
-                ModelControlReadout(
-                    tag: overdrive.title,
-                    text: overdrive.help,
-                    flag: overdrive.isEnabled ? overdrive.cliArguments.joined(separator: " ") : nil,
-                    identifier: ModelControlIdentifier.overdriveExplanation
-                )
-                .id(overdrive)
-                .transition(.opacity)
-            }
-            SettingsOverdriveTelemetryRow(backend: backend)
             if MTPLXNgramTableMode.isOffered(forFamily: settingsModelFamily) {
                 ngramTableRow
             }
         }
         .animation(settingsMotionEnabled ? .easeOut(duration: 0.18) : nil, value: computeMode)
-        .animation(settingsMotionEnabled ? .easeOut(duration: 0.18) : nil, value: overdrive)
         // Opening the Model page is the moment to learn what the configured
         // pack offers or needs; the store keeps this to one check per 6 h.
         .task { await backend.refreshModelUpdates() }
@@ -866,8 +850,20 @@ private struct SettingsTabContent: View {
             }
             Group {
                 advancedSpeculationRow(family: family)
-                advancedDraftDepthRow(family: family)
-                advancedAdaptiveDepthRow(family: family)
+                if let blockDrafter = projection.snapshot.blockDrafter {
+                    // The running engine drafts whole blocks: MTP depth and
+                    // its adaptive policy are not in play, so the two rows
+                    // give way to what is.
+                    SettingsRow(
+                        item: .draftDepth,
+                        caption: tr("Managed by the S-Mode block drafter. Applies in Default mode.")
+                    ) {
+                        ChromeTag(text: blockDrafter.label, uppercased: false)
+                    }
+                } else {
+                    advancedDraftDepthRow(family: family)
+                    advancedAdaptiveDepthRow(family: family)
+                }
                 advancedAttentionQuantRow(family: family)
                 advancedKVQuantRow
                 advancedNgramPrewarmRow(family: family)
@@ -1421,6 +1417,11 @@ private struct SettingsTabContent: View {
 
     // MARK: - Cooling
 
+    // One control, four tiers, lowest first: Default | Smart | Max |
+    // Overdrive. Overdrive is the tier above Max and its own choice; Max
+    // never turns it on. The card under the tiers is what the engine
+    // reports back, read-only.
+
     @ViewBuilder
     private var coolingSection: some View {
         SettingsGroup(group: .fans) {
@@ -1439,24 +1440,36 @@ private struct SettingsTabContent: View {
                             Text(mode.title)
                                 .font(.system(size: 11, weight: selected ? .semibold : .medium))
                                 .foregroundStyle(selected ? Brand.typeHi : Brand.typeTertiary)
-                            Text(mode.help)
-                                .foregroundStyle(selected ? Brand.typeBody : Brand.typeTertiary)
-                                .fixedSize(horizontal: false, vertical: true)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(mode.help)
+                                    .foregroundStyle(selected ? Brand.typeBody : Brand.typeTertiary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                if mode == .overdrive {
+                                    SettingsRowBadge(text: tr("Experimental"))
+                                }
+                            }
                         }
                     }
                 }
             }
-            if draftConfig.overdriveMode.isEnabled {
-                // Overdrive lives with the other launch choices (Model). It
-                // owns the fans while it is on, so say so where Fan Mode is.
+            if projection.snapshot.cooling.restartPending, !fanModePending {
+                // Overdrive starts and stops with the engine: say that the
+                // saved tier is not the running one, and offer the restart.
                 SettingsInfoRow(item: .fanMode) {
-                    Label(
-                        tr("Overdrive is on and manages the fans while MTPLX runs. Change it under Model."),
-                        systemImage: "fan"
-                    )
-                    .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 10) {
+                        PillBadge(
+                            text: tr("restart to apply"),
+                            systemImage: "arrow.clockwise.circle.fill",
+                            tint: .mtplxWarning,
+                            emphasized: true
+                        )
+                        Button(tr("Restart")) { restartForCoolingTier() }
+                            .buttonStyle(MTPLXGhostButton())
+                            .disabled(isApplying)
+                    }
                 }
             }
+            SettingsOverdriveTelemetryRow(backend: backend)
             SettingsToggleRow(item: .thermalPolling, isOn: $drafts.draft.enableThermalPolling)
             SettingsCoolingFanStatusRow(
                 backend: backend,
@@ -2314,30 +2327,43 @@ private struct SettingsTabContent: View {
     // Fan mode: single authoritative immediate-apply control (stopped or live).
 
     private var activeFanMode: MTPLXFanMode {
-        optimisticFanMode ?? projection.snapshot.effectiveFanMode
+        optimisticFanMode ?? projection.snapshot.cooling.tier
     }
 
     private func commitFanMode(_ mode: MTPLXFanMode) {
         guard !fanModePending else { return }
         optimisticFanMode = mode
         fanModePending = true
-        drafts.commitImmediateFanMode(mode)
         let drafts = self.drafts
         let projection = self.projection
         Task { @MainActor in
             do {
-                try await backend.setFanMode(mode.rawValue)
-                projection.refreshNow()
-                drafts.commitImmediateFanMode(backend.effectiveFanMode)
+                try await CoolingTierCommit.apply(mode, backend: backend, drafts: drafts)
                 // Saved but not applied live: say so instead of reading as verified.
                 drafts.lastSaveError = backend.fanModeApplyNotice
             } catch {
-                projection.refreshNow()
-                drafts.commitImmediateFanMode(backend.effectiveFanMode)
                 drafts.lastSaveError = tr("Apply failed: %@", String(describing: error))
             }
+            projection.refreshNow()
             optimisticFanMode = nil
             fanModePending = false
+        }
+    }
+
+    /// Restarts the engine on the saved settings, which is all a change
+    /// into or out of Overdrive is waiting for.
+    private func restartForCoolingTier() {
+        isApplying = true
+        let drafts = self.drafts
+        let projection = self.projection
+        Task { @MainActor in
+            do {
+                try await backend.applyConfiguration(backend.configuration, restartIfRunning: true)
+            } catch {
+                drafts.lastSaveError = tr("Apply failed: %@", String(describing: error))
+            }
+            projection.refreshNow()
+            drafts.isApplying = false
         }
     }
 }

@@ -9,29 +9,37 @@ import MTPLXAppCore
 // the user tune the inference knobs they care about most without leaving
 // the dashboard:
 //
+//   - Compute mode Default|S-Mode  (the dial, first; restart required)
 //   - Performance Mode             (re-opens SSE stream, no restart)
 //   - Temperature                  (live mutable, no restart)
 //   - Top P                        (live mutable, no restart)
 //   - Top K                        (live mutable, no restart)
 //   - Reasoning Auto|On|Off        (live mutable, no restart)
+//   - Cooling tier                 (fans live; Overdrive at the next start)
 //   - MTP heads (depth)            (live mutable, no restart)
 //   - Prefill batch step size      (live mutable, applies to next request)
 //   - Context window               (restart required, applies on next launch)
-//   - KV quantization              (restart required)
 //
-// Sampling/depth/reasoning/prefill sliders commit on release: live
+// Sampling/depth/reasoning/prefill controls commit on release: live
 // settings update for the current daemon, plus a single persisted
-// settings write so the value sticks across relaunches. While a slider is
+// settings write so the value sticks across relaunches. Each commit sends
+// only the field its control owns. A full snapshot of the panel once rode
+// every commit, so toggling Adaptive depth wrote the panel's displayed
+// reasoning effort over the saved one. While a slider is
 // dragged its row (`DraftSlider`) holds the value itself, so a step
 // redraws that row only, and neither the engine nor a settings refresh
-// can move the thumb under the cursor. The
-// context-window slider and KV quantization picker commit through the
-// Apply bar because they need a daemon restart, so the user can stage
-// both at once before paying the warm-up cost. Performance Mode toggles
-// immediately. There is no max-response-tokens control: every live
-// commit clears `max_response_tokens` so the daemon never truncates a
-// reply - generation only stops on EOS or when the context window is
+// can move the thumb under the cursor. The compute-mode dial and the
+// context-window slider commit through the Apply bar because they need a
+// daemon restart, so the user can stage both at once before paying the
+// warm-up cost. Performance Mode toggles
+// immediately. There is no max-response-tokens control: the store clears
+// `max_response_tokens` on every live commit so the daemon never truncates
+// a reply - generation only stops on EOS or when the context window is
 // exhausted.
+//
+// What the panel says is what runs. While the S-Mode block drafter owns
+// drafting, the MTP depth slider and the Adaptive depth control give way
+// to one read-only line, `Block Drafter · M=4`.
 //
 // Haptics: slider step crossings fire `NSHapticFeedbackManager` ticks.
 // Temperature, Top P, Top K, and Prefill use `.alignment` (a micro click);
@@ -56,6 +64,15 @@ struct InferenceParamsSnapshot: Equatable, Sendable {
     let dashboardContextWindow: Int?
     let currentFanMode: String?
     let fanModeApplyNotice: String?
+    /// The mode in force: the engine's while it runs, the saved one
+    /// otherwise. The app's accent follows it.
+    let activeComputeMode: MTPLXComputeMode
+    /// False only with no engine up (stopped or crashed): a restart-required
+    /// choice then has nothing to restart and applies as it is picked.
+    let engineUp: Bool
+    let cooling: CoolingTierReadout
+    /// Set while the S-Mode block drafter owns drafting.
+    let blockDrafter: BlockDrafterReadout?
 
     @MainActor
     init(backend: MTPLXBackendStore, configuredModelFamily: String) {
@@ -69,6 +86,13 @@ struct InferenceParamsSnapshot: Equatable, Sendable {
         dashboardContextWindow = backend.snapshot?.contextWindow
         currentFanMode = backend.currentFanMode
         fanModeApplyNotice = backend.fanModeApplyNotice
+        activeComputeMode = backend.activeComputeMode
+        let state = backend.daemonState.kind
+        engineUp = state != .stopped && state != .crashed
+        cooling = CoolingTierReadout(backend: backend)
+        blockDrafter = state == .running || state == .warming
+            ? BlockDrafterReadout(health: backend.health, settings: backend.settings, latest: backend.latest)
+            : nil
     }
 }
 
@@ -95,6 +119,7 @@ struct InferenceParamsOverlay: View, Equatable {
     let backend: MTPLXBackendStore
     let snapshot: InferenceParamsSnapshot
     @EnvironmentObject private var themeStore: ThemeStore
+    @EnvironmentObject private var settingsDrafts: SettingsDraftStore
 
     @Binding var presented: Bool
     private let presentedValue: Bool
@@ -130,7 +155,16 @@ struct InferenceParamsOverlay: View, Equatable {
     @State private var topK: Int = 20
     @State private var presencePenalty: Double = 0
     @State private var depth: Int = 3
-    @State private var adaptiveDepth: Bool = false
+    // Adaptive depth as picked here: nil is Auto (the engine's own policy).
+    @State private var adaptiveChoice: Bool?
+    // An On or Off picked while Settings > Model is in Simple mode. It is
+    // live on the running engine only, so it is held here, not in the
+    // saved settings, and dropped when that engine goes away.
+    @State private var adaptiveSessionChoice: Bool?
+
+    // Compute mode draft - restart required (daemon `--s-mode`). Staged by
+    // the dial and committed through the Apply bar.
+    @State private var computeMode: MTPLXComputeMode = .lossless
 
     // Reasoning draft - live-mutable. "auto" lets the daemon decide per
     // turn, "on" always reasons, "off" suppresses reasoning entirely.
@@ -139,7 +173,8 @@ struct InferenceParamsOverlay: View, Equatable {
     @State private var reasoningEffort: String = "auto"
     @State private var controlClientSettings = true
     @State private var clientControlError: String?
-    @State private var fanMode: String = MTPLXFanMode.smart.rawValue
+    @State private var coolingTier: MTPLXFanMode = .smart
+    @State private var coolingPending = false
 
     // Prefill draft - live-mutable per request. Commits on slider
     // release (live settings + persisted config) like temperature, so
@@ -167,12 +202,14 @@ struct InferenceParamsOverlay: View, Equatable {
         let topK: Int
         let presencePenalty: Double
         let depth: Int
-        let adaptiveDepth: Bool
+        let adaptiveChoice: Bool?
+        let computeMode: MTPLXComputeMode
         let reasoningMode: String
         let reasoningEffort: String
         let controlClientSettings: Bool
         let clientControlError: String?
-        let fanMode: String
+        let coolingTier: MTPLXFanMode
+        let coolingPending: Bool
         let prefillChunk: Int
         let prefillChunkPinned: Bool
         let contextWindow: Int
@@ -223,6 +260,17 @@ struct InferenceParamsOverlay: View, Equatable {
             guard presented else { return }
             seedDraftsFromCurrentState()
         }
+        .onChange(of: snapshot.cooling) { _, cooling in
+            if !coolingPending { coolingTier = cooling.tier }
+        }
+        .onChange(of: snapshot.engineUp) { _, up in
+            // A session-only adaptive pick lived on the engine that just
+            // went away.
+            if !up { adaptiveSessionChoice = nil }
+        }
+        // This panel is always mounted and always knows the active mode,
+        // so it is where the app's accent is kept in step with it.
+        .syncsSModeAccent(active: snapshot.activeComputeMode.isSMode)
     }
 
     private var popoverRenderKey: PopoverRenderKey {
@@ -236,12 +284,14 @@ struct InferenceParamsOverlay: View, Equatable {
             topK: topK,
             presencePenalty: presencePenalty,
             depth: depth,
-            adaptiveDepth: adaptiveDepth,
+            adaptiveChoice: adaptiveChoice,
+            computeMode: computeMode,
             reasoningMode: reasoningMode,
             reasoningEffort: reasoningEffort,
             controlClientSettings: controlClientSettings,
             clientControlError: clientControlError,
-            fanMode: fanMode,
+            coolingTier: coolingTier,
+            coolingPending: coolingPending,
             prefillChunk: prefillChunk,
             prefillChunkPinned: prefillChunkPinned,
             contextWindow: contextWindow,
@@ -297,6 +347,8 @@ struct InferenceParamsOverlay: View, Equatable {
             // hover-scrollbar automatically; we don't paint a fake one.
             ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 0) {
+                    sModeSection
+                    sectionDivider(precedesRow: 1)
                     connectedAppsSection
                     performanceModeRow
                     sectionDivider(precedesRow: 2)
@@ -316,14 +368,13 @@ struct InferenceParamsOverlay: View, Equatable {
             }
             .frame(maxHeight: scrollAreaMaxHeight)
             .scrollIndicators(.automatic)
-            // Apply bar pinned at the bottom for the one restart-required
-            // setting here, the context window. Live-mutable sliders
-            // (temperature/topP/topK/depth/prefill) commit silently on
-            // release - surfacing a "click Apply" call-to-action for
-            // them would be a lie about what's actually pending. The launch
-            // choices (Default | S-Mode, Overdrive, KV cache quant) live on
-            // the Settings page, one place each.
-            if contextWindowDirty {
+            // Apply bar pinned at the bottom for the two restart-required
+            // settings here, the compute mode and the context window.
+            // Live-mutable sliders (temperature/topP/topK/depth/prefill)
+            // commit silently on release - surfacing a "click Apply"
+            // call-to-action for them would be a lie about what's actually
+            // pending.
+            if restartChoicesDirty {
                 applyBar
             }
             allSettingsFooter
@@ -393,6 +444,61 @@ struct InferenceParamsOverlay: View, Equatable {
         .offset(y: headerVisible ? 0 : -6)
     }
 
+    /// The compute mode, first in the panel: the dial, the word for what
+    /// the staged mode gives, and one sentence on what it does. Turning it
+    /// stages the mode for the Apply bar while an engine is up (the mode is
+    /// fixed for the life of a daemon); with nothing running it is saved
+    /// as it is picked.
+    @ViewBuilder
+    private var sModeSection: some View {
+        InferenceSection(visible: rowsVisibleCount > 0) {
+            HStack(alignment: .center, spacing: 8) {
+                sectionHeader(
+                    tr("Compute Mode").uppercased(),
+                    hint: computeModeDirty ? "restart" : nil
+                )
+                ChromeTag(
+                    text: ModelControlWording.computeModeTag(computeMode),
+                    tint: SModeRedDialView.tint(for: computeMode)
+                )
+            }
+            SModeRedDialView(
+                mode: Binding(
+                    get: { computeMode },
+                    set: { next in
+                        computeMode = next
+                        if !snapshot.engineUp { applyPendingChanges() }
+                    }
+                ),
+                identifier: Self.computeModeIdentifier,
+                motionEnabled: motionEnabled
+            )
+            .frame(maxWidth: .infinity)
+            .disabled(applying)
+            Text(computeMode.explanation)
+                .font(.caption2)
+                .foregroundStyle(Brand.typeTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// UI automation addresses the dial by this name; its detents are
+    /// `<name>.default` and `<name>.s-mode`.
+    static let computeModeIdentifier = "model-controls.compute-mode"
+
+    private var configuredComputeMode: MTPLXComputeMode {
+        MTPLXComputeMode.normalized(snapshot.configuration.computeMode)
+    }
+
+    private var computeModeDirty: Bool {
+        computeMode != configuredComputeMode
+    }
+
+    /// True while a choice that restarts the engine is staged.
+    private var restartChoicesDirty: Bool {
+        computeModeDirty || contextWindowDirty
+    }
+
     @ViewBuilder
     private var connectedAppsSection: some View {
         InferenceSection(visible: rowsVisibleCount > 0) {
@@ -449,7 +555,7 @@ struct InferenceParamsOverlay: View, Equatable {
                 },
                 hapticPattern: .alignment,
                 onChange: { temperature = $0 },
-                onCommit: { commitLiveSettings() }
+                onCommit: { commitLive(MutableSettings(temperature: temperature)) }
             )
             paramSlider(
                 title: tr("Top P"),
@@ -461,7 +567,7 @@ struct InferenceParamsOverlay: View, Equatable {
                 },
                 hapticPattern: .alignment,
                 onChange: { topP = $0 },
-                onCommit: { commitLiveSettings() }
+                onCommit: { commitLive(MutableSettings(topP: topP)) }
             )
             // Top K uses 0…200 step 5 so the tick density on the
             // slider matches Temperature (40 ticks). With step 1 over
@@ -479,7 +585,7 @@ struct InferenceParamsOverlay: View, Equatable {
                 },
                 hapticPattern: .alignment,
                 onChange: { topK = Int($0.rounded()) },
-                onCommit: { commitLiveSettings() }
+                onCommit: { commitLive(MutableSettings(topK: topK)) }
             )
             paramSlider(
                 title: tr("Presence Penalty"),
@@ -491,7 +597,7 @@ struct InferenceParamsOverlay: View, Equatable {
                 },
                 hapticPattern: .alignment,
                 onChange: { presencePenalty = $0 },
-                onCommit: { commitLiveSettings() }
+                onCommit: { commitLive(MutableSettings(presencePenalty: presencePenalty)) }
             )
             Text(tr("Discourages reusing tokens the reply already contains. 0 is exact and best for coding; try 0.5–1.5 for creative or repetitive output."))
                 .font(.caption2)
@@ -509,7 +615,7 @@ struct InferenceParamsOverlay: View, Equatable {
                 set: { mode in
                     guard reasoningSupported else { return }
                     reasoningMode = mode
-                    commitReasoning()
+                    commitReasoningMode()
                 }
             )) {
                 Text(tr("Auto")).tag("auto")
@@ -525,7 +631,7 @@ struct InferenceParamsOverlay: View, Equatable {
                     get: { reasoningEffort },
                     set: { effort in
                         reasoningEffort = normalizedReasoningEffort(effort)
-                        commitReasoning()
+                        commitLive(MutableSettings(reasoningEffort: reasoningEffort))
                     }
                 )) {
                     ForEach(reasoningEffortDisplayLevels, id: \.self) { effort in
@@ -543,30 +649,42 @@ struct InferenceParamsOverlay: View, Equatable {
         }
     }
 
+    /// The four cooling tiers, the same control Settings > Cooling draws.
+    /// The fans change live. Overdrive also starts High Power Mode with the
+    /// engine, so a change into or out of it that the running engine has
+    /// not taken says so and offers the restart.
     @ViewBuilder
     private var fanModeSection: some View {
         InferenceSection(visible: rowsVisibleCount > 3) {
             sectionHeader(tr("FAN MODE"))
-            Picker(tr("Fan Mode"), selection: Binding(
-                get: { fanMode },
-                set: { mode in
-                    fanMode = MTPLXFanMode.normalized(mode).rawValue
-                    commitFanMode()
-                }
-            )) {
-                ForEach(MTPLXFanMode.allCases, id: \.self) { mode in
-                    Text(mode.title).tag(mode.rawValue)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+            FanModeToggle(
+                activeMode: coolingTier,
+                pending: coolingPending,
+                fillsWidth: true,
+                onSelect: commitCoolingTier
+            )
             .controlHoverLift(motionEnabled: motionEnabled)
+            Text(coolingTier.help)
+                .font(.caption2)
+                .foregroundStyle(Brand.typeTertiary)
+                .fixedSize(horizontal: false, vertical: true)
             // Saved but not applied live: say so instead of reading as verified.
             if let notice = snapshot.fanModeApplyNotice {
                 Text(notice)
                     .font(.caption2)
                     .foregroundStyle(Brand.warning)
                     .fixedSize(horizontal: false, vertical: true)
+            } else if snapshot.cooling.restartPending, !coolingPending {
+                HStack(spacing: 8) {
+                    Text(tr("restart to apply"))
+                        .font(.caption2)
+                        .foregroundStyle(Brand.warning)
+                    Spacer(minLength: 8)
+                    Button(tr("Restart")) { restartEngine() }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                        .disabled(applying)
+                }
             }
         }
     }
@@ -625,6 +743,29 @@ struct InferenceParamsOverlay: View, Equatable {
             return storedFamily == family ? snapshot.configuration.reasoning : nil
         }
         return MTPLXModelOption.supportsTune(family: family) ? snapshot.configuration.reasoning : nil
+    }
+    /// The saved reasoning effort, unless it was saved for another model
+    /// family. An effort saved with no family on record is kept: the level
+    /// list below still drops one this model does not offer.
+    private var compatibleConfigurationReasoningEffort: String? {
+        if let storedFamily = snapshot.configuration.liveSettingsModelFamily?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !storedFamily.isEmpty, storedFamily != selectedModelFamily
+        {
+            return nil
+        }
+        return snapshot.configuration.reasoningEffort
+    }
+    /// The effort the panel opens on: the first source that names a level.
+    /// The running engine first, then the effort the user saved, and only
+    /// then the family's default. "auto" and an empty value name no level:
+    /// an engine started without `--reasoning-effort` reports "auto", and
+    /// reading that as the family default is how a saved xhigh once became
+    /// high on the next unrelated commit.
+    static func seededReasoningEffort(live: String?, saved: String?, familyDefault: String?) -> String? {
+        [live, saved, familyDefault].lazy
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .first { !$0.isEmpty && $0 != "auto" }
     }
     private var compatibleConfigurationGenerationMode: String? {
         let family = selectedModelFamily
@@ -963,6 +1104,40 @@ struct InferenceParamsOverlay: View, Equatable {
 
     @ViewBuilder
     private var depthSection: some View {
+        if let blockDrafter = snapshot.blockDrafter {
+            blockDrafterSection(blockDrafter)
+        } else {
+            mtpDepthSection
+        }
+    }
+
+    /// What drafts while the S-Mode block drafter owns it. Read-only: the
+    /// drafter picks its own block width, and the MTP depth and adaptive
+    /// policy below it would be controls for a lane that is not running.
+    @ViewBuilder
+    private func blockDrafterSection(_ blockDrafter: BlockDrafterReadout) -> some View {
+        InferenceSection(visible: rowsVisibleCount > 4) {
+            sectionHeader(tr("Speculation").uppercased())
+            HStack {
+                Text(MTPLXComputeMode.smodeStandard.title)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Brand.typeBody)
+                Spacer()
+                Text(verbatim: blockDrafter.label)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(Brand.typeSecondary)
+                    .monospacedDigit()
+            }
+            .accessibilityElement(children: .combine)
+            Text(tr("Managed by the S-Mode block drafter. Applies in Default mode."))
+                .font(.caption2)
+                .foregroundStyle(Brand.typeTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder
+    private var mtpDepthSection: some View {
         InferenceSection(visible: rowsVisibleCount > 4) {
             sectionHeader(draftControl?.displayLabel?.uppercased() ?? tr("MTP HEADS"))
             // Range/label/unit come from the loaded backend's draft-control
@@ -984,7 +1159,7 @@ struct InferenceParamsOverlay: View, Equatable {
                         guard draftControlSupported else { return }
                         depth = Int($0.rounded())
                     },
-                    onCommit: { if draftControlSupported { commitLiveSettings() } }
+                    onCommit: { if draftControlSupported { commitLive(depthPatch()) } }
                 )
             } else if draftControlSupported {
                 // Supported but only one valid value - show it, don't
@@ -1011,44 +1186,72 @@ struct InferenceParamsOverlay: View, Equatable {
         }
     }
 
-    /// Hidden for a family that owns its own draft policy (the daemon
-    /// says so); before the daemon answers, the depth-style control is
-    /// the tell.
+    /// Hidden where there is no depth policy to choose: the block drafter
+    /// owns drafting, the model drafts at one depth only, or the family
+    /// owns its own draft policy (the daemon says so). Before the daemon
+    /// answers, the depth-style control is the tell.
     private var adaptiveDepthSupported: Bool {
-        compatibleSettings?.adaptiveDepthSupported ?? (draftControl?.requestField == "depth")
+        guard snapshot.blockDrafter == nil, depthMax > 1 else { return false }
+        return compatibleSettings?.adaptiveDepthSupported ?? (draftControl?.requestField == "depth")
+    }
+
+    /// The engine's depth policy right now, where it says: shown beside
+    /// Auto, which otherwise names no policy.
+    private var adaptiveLiveValue: String? {
+        guard adaptiveChoice == nil, let policy = compatibleSettings?.adaptivePolicy else { return nil }
+        return policy == "none" ? tr("Off") : tr("On")
+    }
+
+    /// True for an On or Off that lives only on the running engine.
+    private var adaptiveChoiceIsSessionOnly: Bool {
+        adaptiveChoice != nil && !snapshot.configuration.advancedControlsActive
     }
 
     /// Sits under the depth slider because it qualifies that slider: on,
     /// the engine may stop a draft short of the chosen depth when the next
     /// token is unlikely to be accepted; off, every cycle drafts to the
-    /// full depth. Live like depth itself, persisted so a relaunch boots
-    /// the daemon with the same policy.
+    /// full depth; Auto leaves the policy to the engine. Live like depth
+    /// itself. It never changes another setting: with Settings > Model in
+    /// Advanced mode the pick is that page's own override and is kept;
+    /// in Simple mode it holds until the engine restarts, and says so.
     @ViewBuilder
     private var adaptiveDepthRow: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
                 Text(tr("Adaptive depth"))
                     .font(.system(size: 12))
                     .foregroundStyle(Brand.typeBody)
-                Text(tr("Stops a draft early when the next token is unlikely to be accepted. Off drafts to the full depth every cycle."))
-                    .font(.caption2)
-                    .foregroundStyle(Brand.typeTertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 12)
-            Toggle("", isOn: Binding(
-                get: { adaptiveDepth },
-                set: { isOn in
-                    guard isOn != adaptiveDepth else { return }
-                    Haptics.tick(.levelChange)
-                    adaptiveDepth = isOn
-                    commitAdaptiveDepth()
+                Spacer()
+                if let live = adaptiveLiveValue {
+                    Text(live)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(Brand.typeSecondary)
                 }
-            ))
+            }
+            Picker(tr("Adaptive depth"), selection: Binding(
+                get: { adaptiveChoice },
+                set: { choice in
+                    guard choice != adaptiveChoice else { return }
+                    Haptics.tick(.levelChange)
+                    commitAdaptiveDepth(choice)
+                }
+            )) {
+                Text(tr("Auto")).tag(Bool?.none)
+                Text(tr("On")).tag(Bool?.some(true))
+                Text(tr("Off")).tag(Bool?.some(false))
+            }
+            .pickerStyle(.segmented)
             .labelsHidden()
-            .toggleStyle(.switch)
             .controlHoverLift(motionEnabled: motionEnabled)
             .disabled(!draftControlSupported || depth <= 0)
+            Text(
+                adaptiveChoiceIsSessionOnly
+                    ? tr("Applies until MTPLX restarts. Turn on Advanced in Settings to keep it.")
+                    : tr("Stops a draft early when the next token is unlikely to be accepted. Off drafts to the full depth every cycle.")
+            )
+            .font(.caption2)
+            .foregroundStyle(adaptiveChoiceIsSessionOnly ? Brand.warning : Brand.typeTertiary)
+            .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.top, 6)
     }
@@ -1243,12 +1446,13 @@ struct InferenceParamsOverlay: View, Equatable {
                 .foregroundStyle(Brand.warning)
             Spacer()
             Button(tr("Revert")) {
+                computeMode = configuredComputeMode
                 contextWindow = currentContextWindow
                 contextWindowDirty = false
             }
             .buttonStyle(.borderless)
             .disabled(applying)
-            Button(tr("Apply")) {
+            Button(snapshot.engineUp ? tr("Apply + Restart") : tr("Apply")) {
                 applyPendingChanges()
             }
             .buttonStyle(.borderedProminent)
@@ -1260,12 +1464,16 @@ struct InferenceParamsOverlay: View, Equatable {
         .padding(.vertical, 10)
     }
 
-    /// The apply bar only ever surfaces the context window, which bakes
-    /// into the daemon's launch. Prefill is live-mutable and commits
-    /// silently on slider release, so we don't lie to the user about it
-    /// needing an Apply step.
+    /// The apply bar only ever surfaces the compute mode and the context
+    /// window, which bake into the daemon's launch. Prefill is live-mutable
+    /// and commits silently on slider release, so we don't lie to the user
+    /// about it needing an Apply step.
     private var applyBarMessage: String {
-        tr("Applying %@ restarts the engine.", tr("context window"))
+        let staged = [
+            computeModeDirty ? computeMode.title : nil,
+            contextWindowDirty ? tr("context window") : nil,
+        ]
+        return tr("Applying %@ restarts the engine.", staged.compactMap { $0 }.joined(separator: ", "))
     }
 
     // MARK: - Helpers
@@ -1348,130 +1556,131 @@ struct InferenceParamsOverlay: View, Equatable {
 
     // MARK: - Commit
 
-    private func commitLiveSettings() {
-        let draft = currentLiveSettingsDraft()
+    /// Sends one control's change to the engine and saves it. `patch`
+    /// carries only the fields that control owns, so a commit can never
+    /// write another control's displayed value over a saved one.
+    private func commitLive(_ patch: MutableSettings) {
         Task {
-            try? await backend.updateLiveSettings(draft)
+            try? await backend.updateLiveSettings(patch)
         }
     }
 
     /// Adaptive depth is live (the daemon builds its depth policy per
-    /// request) and persisted, so the next launch passes the same policy.
-    private func commitAdaptiveDepth() {
+    /// request). In Advanced mode it is also that page's stored override,
+    /// so the next launch passes the same policy; in Simple mode nothing
+    /// is stored and no mode is switched, and the pick lasts as long as
+    /// the engine it was sent to.
+    private func commitAdaptiveDepth(_ choice: Bool?) {
+        adaptiveChoice = choice
         var config = backend.configuration
-        // An Advanced override: it puts Settings > Model in Advanced mode,
-        // so the policy just picked is the one the next launch names.
-        config.setAdaptiveDepthOverride(adaptiveDepth)
-        try? backend.saveSettings(config)
-        let live = currentLiveSettingsDraft()
-        Task {
-            try? await backend.updateLiveSettings(live)
+        if config.advancedControlsActive {
+            if config.adaptiveDepth != choice {
+                config.adaptiveDepth = choice
+                try? backend.saveSettings(config)
+            }
+        } else {
+            adaptiveSessionChoice = choice
         }
+        // Auto is the engine's own policy, which the next start restores.
+        guard let choice else { return }
+        // Turning it on restores the engine default unless the daemon
+        // already runs another named policy (a CLI-launched daemon).
+        let current = compatibleSettings?.adaptivePolicy ?? "expected_value"
+        commitLive(MutableSettings(
+            adaptivePolicy: choice ? (current == "none" ? "expected_value" : current) : "none"
+        ))
     }
 
-    private func commitReasoning() {
-        let draft = currentLiveSettingsDraft()
-        Task {
-            try? await backend.updateLiveSettings(draft)
-        }
+    /// The reasoning switch: its mode and what that mode means for
+    /// thinking. The effort has its own control and is not sent here.
+    private func commitReasoningMode() {
+        commitLive(MutableSettings(
+            enableThinking: ChatReasoningPolicy.enableThinking(
+                explicitMode: reasoningMode,
+                modelControls: modelControls,
+                modelFamily: selectedModelFamily
+            ),
+            reasoning: reasoningMode
+        ))
     }
 
-    private func commitFanMode() {
-        let canonical = MTPLXFanMode.normalized(fanMode)
+    private func commitCoolingTier(_ tier: MTPLXFanMode) {
+        guard !coolingPending else { return }
+        coolingTier = tier
+        coolingPending = true
+        let drafts = settingsDrafts
         Task { @MainActor in
-            let verified = await Self.applyFanMode(canonical, backend: backend)
+            let shown = await Self.applyFanMode(tier, backend: backend, drafts: drafts)
             // A newer pick owns the picker; an older answer must not move it.
-            guard MTPLXFanMode.normalized(fanMode) == canonical else { return }
-            fanMode = verified.rawValue
+            if coolingTier == tier { coolingTier = shown }
+            coolingPending = false
         }
     }
 
-    /// Sends the pick and returns the mode the picker should show: what the
+    /// Sends the pick and returns the tier the picker should show: what the
     /// engine verified while it runs, otherwise the saved choice. A refusal
-    /// (Overdrive owns the fans) or a failed call comes back as the mode
+    /// (Overdrive owns the fans) or a failed call comes back as the tier
     /// still in force, never the pick.
     @MainActor
-    static func applyFanMode(_ mode: MTPLXFanMode, backend: MTPLXBackendStore) async -> MTPLXFanMode {
-        try? await backend.setFanMode(mode.rawValue)
-        return backend.effectiveFanMode
+    static func applyFanMode(
+        _ mode: MTPLXFanMode,
+        backend: MTPLXBackendStore,
+        drafts: SettingsDraftStore? = nil
+    ) async -> MTPLXFanMode {
+        try? await CoolingTierCommit.apply(mode, backend: backend, drafts: drafts)
+        return CoolingTierReadout(backend: backend).tier
+    }
+
+    /// Restarts the engine on the saved settings.
+    private func restartEngine() {
+        applying = true
+        Task {
+            try? await backend.applyConfiguration(backend.configuration, restartIfRunning: true)
+            await MainActor.run { applying = false }
+        }
     }
 
     /// Prefill is live-mutable: the daemon picks up the new chunk size
     /// on the next request without a restart. The live update persists
-    /// the pinned chunk into `configuration` with the other live settings
-    /// (`prefillChunkTokens` rides the draft), so the change sticks across
+    /// the pinned chunk into `configuration`, so the change sticks across
     /// relaunches with one disk write per drag (on slider release), not
-    /// per step; a separate save here used to make it two. Failure to
-    /// push live silently no-ops; the next slider release retries.
+    /// per step. Failure to push live silently no-ops; the next slider
+    /// release retries.
     private func commitPrefill() {
         prefillChunkPinned = true
-        let live = currentLiveSettingsDraft()
-        Task {
-            try? await backend.updateLiveSettings(live)
-        }
+        commitLive(MutableSettings(prefillChunkTokens: prefillChunk))
     }
 
-    private func currentLiveSettingsDraft() -> MutableSettings {
-        var draft = compatibleSettings ?? MutableSettings()
-        draft.temperature = temperature
-        draft.topP = topP
-        draft.topK = topK
-        draft.presencePenalty = presencePenalty
+    /// The depth slider's change: the depth, and the generation mode its
+    /// leftmost detent (MTP off) switches.
+    private func depthPatch() -> MutableSettings {
+        var patch = MutableSettings()
         if depthControlSupportsMtpOff {
             if depth <= 0 {
-                draft.generationMode = "ar"
-                draft.depth = nil
+                patch.generationMode = "ar"
             } else {
-                draft.generationMode = "mtp"
-                draft.depth = min(depthMax, max(draftLabelBase, depth))
+                patch.generationMode = "mtp"
+                patch.depth = min(depthMax, max(draftLabelBase, depth))
             }
         } else {
-            draft.depth = min(depthMax, max(depthMin, depth))
+            patch.depth = min(depthMax, max(depthMin, depth))
         }
-        if adaptiveDepthSupported {
-            // Turning it on restores the engine default unless the daemon
-            // already runs another named policy (a CLI-launched daemon).
-            let current = compatibleSettings?.adaptivePolicy ?? "expected_value"
-            draft.adaptivePolicy = adaptiveDepth
-                ? (current == "none" ? "expected_value" : current)
-                : "none"
-        } else {
-            draft.adaptivePolicy = nil
-        }
-        if reasoningSupported {
-            draft.reasoning = reasoningMode
-            if reasoningEffortSupported {
-                draft.reasoningEffort = reasoningEffort
-            }
-            draft.enableThinking = ChatReasoningPolicy.enableThinking(
-                explicitMode: reasoningMode,
-                modelControls: modelControls,
-                modelFamily: selectedModelFamily
-            )
-        } else {
-            draft.reasoning = nil
-            draft.reasoningEffort = nil
-            draft.enableThinking = nil
-        }
-        // Only a chunk the user pinned rides a push; otherwise the engine
-        // keeps its own (memory-gated) choice. Sending the displayed default
-        // here once pinned 2,048 on every daemon after any sampler change.
-        draft.prefillChunkTokens = prefillChunkPinned ? prefillChunk : nil
-        // Force the response-length cap to null on every live commit so the
-        // daemon never truncates a reply. Generation stops on EOS or when
-        // the context window is exhausted - nothing in between.
-        draft.maxResponseTokens = nil
-        return draft
+        return patch
     }
 
     private func applyPendingChanges() {
-        guard contextWindowDirty else { return }
+        guard restartChoicesDirty else { return }
         applying = true
         var config = backend.configuration
-        config.contextWindow = contextWindow > 0 ? contextWindow : nil
-        config.contextWindowModelFamily = selectedModelFamily
-        // The context window bakes into the daemon's launch arguments, so
-        // applying it restarts a running engine.
+        let pickedMode = computeMode
+        config.computeMode = pickedMode.rawValue
+        if contextWindowDirty {
+            config.contextWindow = contextWindow > 0 ? contextWindow : nil
+            config.contextWindowModelFamily = selectedModelFamily
+        }
+        let drafts = settingsDrafts
+        // Both bake into the daemon's launch arguments, so applying them
+        // restarts a running engine.
         Task {
             var success = false
             do {
@@ -1481,7 +1690,11 @@ struct InferenceParamsOverlay: View, Equatable {
                 // Keep the dirty state visible so the user can retry.
             }
             await MainActor.run {
-                contextWindowDirty = !success
+                if success {
+                    // Settings shows the mode without a false unsaved edit.
+                    drafts.commitImmediateComputeMode(pickedMode)
+                    contextWindowDirty = false
+                }
                 applying = false
             }
         }
@@ -1535,21 +1748,22 @@ struct InferenceParamsOverlay: View, Equatable {
         } else {
             depth = min(depthMax, max(draftLabelBase, settings?.depth ?? liveDepth ?? tunedDraftValue ?? depthDefault))
         }
-        adaptiveDepth = (settings?.adaptivePolicy).map { $0 != "none" }
-            ?? snapshot.configuration.adaptiveDepth
-            ?? false
+        // The override in force: the saved one in Advanced mode, otherwise
+        // one picked for this engine's session. Neither is Auto.
+        adaptiveChoice = snapshot.configuration.effectiveAdaptiveDepth ?? adaptiveSessionChoice
+        computeMode = configuredComputeMode
         reasoningMode = normalizedReasoningMode(
             settings?.reasoning
                 ?? compatibleConfigurationReasoning
                 ?? reasoningPolicy?.defaultMode
                 ?? launchDefaultReasoning
         )
-        reasoningEffort = normalizedReasoningEffort(
-            settings?.reasoningEffort ?? reasoningPolicy?.defaultEffort
-        )
-        fanMode = MTPLXFanMode.normalized(
-            snapshot.currentFanMode ?? snapshot.configuration.fanMode
-        ).rawValue
+        reasoningEffort = normalizedReasoningEffort(Self.seededReasoningEffort(
+            live: settings?.reasoningEffort,
+            saved: compatibleConfigurationReasoningEffort,
+            familyDefault: reasoningPolicy?.defaultEffort
+        ))
+        if !coolingPending { coolingTier = snapshot.cooling.tier }
         prefillChunkPinned = pinnedPrefillChunk != nil
         prefillChunk = currentPrefillChunk
         contextWindow = currentContextWindow
@@ -1600,11 +1814,7 @@ struct InferenceParamsOverlay: View, Equatable {
     private func resetPrefillToAuto() {
         prefillChunkPinned = false
         prefillChunk = compatibleSettings?.prefillChunkTokensDefault ?? 2048
-        var live = currentLiveSettingsDraft()
-        live.prefillChunkTokens = 0
-        Task {
-            try? await backend.updateLiveSettings(live)
-        }
+        commitLive(MutableSettings(prefillChunkTokens: 0))
     }
 
     /// What the user thinks of as the "currently in-use" context window.
@@ -1835,7 +2045,8 @@ private struct DraftSlider: View {
                     }
                 }
             )
-            .tint(Brand.typeBody)
+            // Ink on Default; the S-Mode accent while S-Mode is active.
+            .tint(Brand.isSModeActive ? Brand.accentChrome : Brand.typeBody)
             .controlHoverLift(motionEnabled: motionEnabled)
         }
         .onChange(of: value) { _, _ in

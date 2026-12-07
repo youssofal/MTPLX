@@ -1,15 +1,24 @@
 import Foundation
 
+/// The cooling tier MTPLX runs with, lowest to highest:
+/// `Default | Smart | Max | Overdrive` (`mtplx serve --fan-mode`).
+///
+/// The first three only move the fans. Overdrive is the tier above Max: the
+/// same pinned fans plus macOS High Power Mode on AC power and a thermal
+/// guard that steps back when the Mac runs hot. It is its own choice and is
+/// never switched on by picking Max.
 public enum MTPLXFanMode: String, CaseIterable, Codable, Equatable, Sendable {
     case `default`
     case smart
     case max
+    case overdrive
 
     public var title: String {
         switch self {
         case .default: return tr("Default")
         case .smart: return tr("Smart")
         case .max: return tr("Max")
+        case .overdrive: return tr("Overdrive")
         }
     }
 
@@ -21,7 +30,28 @@ public enum MTPLXFanMode: String, CaseIterable, Codable, Equatable, Sendable {
             return tr("Fans stay quiet on short turns, ramp gently as heat builds, then return to auto.")
         case .max:
             return tr("Fans pin to verified max until you change mode or stop.")
+        case .overdrive:
+            return MTPLXOverdriveMode.max.help
         }
+    }
+
+    /// True for the tiers that hold the fans at full speed.
+    public var pinsFansAtMax: Bool {
+        self == .max || self == .overdrive
+    }
+
+    /// What the launch's `--overdrive` choice is for this tier. Only the
+    /// Overdrive tier turns it on.
+    public var overdriveMode: MTPLXOverdriveMode {
+        self == .overdrive ? .max : .off
+    }
+
+    /// The one tier a saved fan mode and a saved Overdrive choice add up to.
+    /// A settings file from before the four tiers stores them apart
+    /// (`fan_mode: max`, `overdrive_mode: max`); either naming Overdrive
+    /// reads as the Overdrive tier.
+    public static func tier(fanMode: String?, overdrive: MTPLXOverdriveMode) -> MTPLXFanMode {
+        overdrive.isEnabled ? .overdrive : normalized(fanMode)
     }
 
     public static func normalized(_ raw: String?) -> MTPLXFanMode {
@@ -30,6 +60,8 @@ public enum MTPLXFanMode: String, CaseIterable, Codable, Equatable, Sendable {
             return .default
         case "max", "maximum", "performance", "sustained-max":
             return .max
+        case "overdrive":
+            return .overdrive
         case "smart", "request", "request-scoped":
             return .smart
         default:

@@ -1939,6 +1939,17 @@
 "Runs the fans at full speed and turns on High Power Mode on AC power. Steps back on its own if the Mac runs hot." = "Runs the fans at full speed and turns on High Power Mode on AC power. Steps back on its own if the Mac runs hot.";
 "Starts the fans early and, on Max, turns on High Power Mode on AC power, so the Mac stays cooler and holds its speed longer. Works the same on Default and S-Mode. Applies when MTPLX restarts." = "Starts the fans early and, on Max, turns on High Power Mode on AC power, so the Mac stays cooler and holds its speed longer. Works the same on Default and S-Mode. Applies when MTPLX restarts.";
 "Overdrive is on and manages the fans while MTPLX runs. Change it under Model." = "Overdrive is on and manages the fans while MTPLX runs. Change it under Model.";
+"S-Mode Dial" = "S-Mode Dial";
+"Compute Mode" = "Compute Mode";
+"Managed by the S-Mode block drafter. Applies in Default mode." = "Managed by the S-Mode block drafter. Applies in Default mode.";
+"Block drafter acceptance appears after your first response." = "Block drafter acceptance appears after your first response.";
+"High Power paused, fans holding Max" = "High Power paused, fans holding Max";
+"High Power returns in about %lld s" = "High Power returns in about %lld s";
+"set by macOS" = "set by macOS";
+"GPU power" = "GPU power";
+"Thermal pressure" = "Thermal pressure";
+"Battery at %lld%%. macOS limits power until it charges." = "Battery at %lld%%. macOS limits power until it charges.";
+"Applies until MTPLX restarts. Turn on Advanced in Settings to keep it." = "Applies until MTPLX restarts. Turn on Advanced in Settings to keep it.";
 "N-Gram Table" = "N-Gram Table";
 "RAM" = "RAM";
 "Storage" = "Storage";
