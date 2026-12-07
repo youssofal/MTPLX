@@ -1340,9 +1340,9 @@ def _stream_lut4_helpers(
     """Scale-only Gaussian Lloyd-Max 4-bit (``lut4_lm``) streaming dot helpers + inline H32.
 
     Decodes each 4-bit nibble (bit 3 = sign, bits 0..2 = mag index 0..7) via a
-    zero-TG-memory ``simd_shuffle`` over ``kLm4Mag`` (exact FP16 symmetric
-    unit-Gaussian Lloyd-Max codebook). Drops ``sum(x)`` and ``sum * bias``
-    completely (scale-only).
+    zero-TG-memory ``constant half kLm4Lut16[16]`` lookup (exact FP16 symmetric
+    unit-Gaussian Lloyd-Max codebook; avoids slow cross-lane ``simd_shuffle`` on
+    every nibble). Drops ``sum(x)`` and ``sum * bias`` completely (scale-only).
 
     When ``h32=True``, applies orthonormal block-32 Sylvester Walsh-Hadamard
     rotation ``Q = H_32 D_s`` (``sign_mode = "pre"``) in registers with zero
@@ -1369,12 +1369,18 @@ def _stream_lut4_helpers(
         0.12841796875h, 0.387939453125h, 0.65673828125h, 0.9423828125h,
         1.255859375h,   1.6181640625h,   2.068359375h,   2.732421875h
     }};
+    constant half kLm4Lut16[16] = {{
+        0.12841796875h,  0.387939453125h,  0.65673828125h,  0.9423828125h,
+        1.255859375h,    1.6181640625h,    2.068359375h,    2.732421875h,
+       -0.12841796875h, -0.387939453125h, -0.65673828125h, -0.9423828125h,
+       -1.255859375h,   -1.6181640625h,   -2.068359375h,   -2.732421875h
+    }};
     constant constexpr float kInvSqrt32 = 0.17677669529663687f;
     #endif
 
     inline half {p}lm4_decode_nibble(ushort my_mag, uint q) {{
-        const ushort m = simd_shuffle(my_mag, ushort(q & 7u));
-        return as_type<half>(ushort(m | ushort((q & 8u) << 12u)));
+        (void)my_mag;
+        return kLm4Lut16[q & 15u];
     }}
 
     inline float {p}lm4_dot8(uint word, const thread float* xv, ushort my_mag) {{
