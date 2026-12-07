@@ -709,7 +709,8 @@ struct InferenceParamsOverlay: View, Equatable {
     /// Python's `/v1/mtplx/settings` emits `"qwen4"` while Swift's catalog tags
     /// Qwen 4 35B-A3B as `"qwen4_moe"`. Both share the released Qwen 4 contract
     /// (sampler, reasoning effort levels, depth bounds).
-    static func familiesCompatible(_ lhs: String, _ rhs: String) -> Bool {
+    static func familiesCompatible(_ lhs: String?, _ rhs: String) -> Bool {
+        guard let lhs else { return false }
         if lhs == rhs { return true }
         return Qwen4Family.isReleased(lhs) && Qwen4Family.isReleased(rhs)
     }

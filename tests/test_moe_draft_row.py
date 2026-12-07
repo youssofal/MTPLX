@@ -230,7 +230,8 @@ def test_only_a_one_row_draft_step_takes_the_lane(monkeypatch):
     with attention_phase("unknown"):
         assert moe_rows.draft_form(layer, 1, mx.bfloat16) == "joined"
         assert moe_rows.draft_form(layer, 2, mx.bfloat16) is None
-        assert moe_rows.draft_form(layer, 1, mx.float16) is None
+        assert moe_rows.draft_form(layer, 1, mx.float16) == "joined"
+        assert moe_rows.draft_form(layer, 1, mx.float32) is None
         assert moe_rows.draft_form(SimpleNamespace(), 1, mx.bfloat16) is None
     assert _declines() == 0
     for phase in ("prefill", "decode_verify"):

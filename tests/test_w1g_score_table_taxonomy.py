@@ -98,7 +98,11 @@ def test_compile_lifecycle_counters_do_not_void_candidate() -> None:
             "qwen4_draft_non_native": 54,
             # Final 1-token tail
             "fixed_m4_short_window": 1,
-        }
+        },
+        draft_site_lifecycle={"key_new": 12, "recording": 18, "verifying": 9, "warming": 3},
+        block_draft_propose_lifecycle={"key_new": 4, "recording": 10, "verifying": 5},
+        block_draft_verify_lifecycle={"key_new": 4, "recording": 10, "verifying": 5},
+        short_window_is_tail=True,
     )
     row = st.parse_receipt(rec, "cand.json", native_floor_pct=95.0, require_uncapped=True)
     assert not row.is_void(), row.void_reasons
@@ -143,8 +147,14 @@ def test_conditional_lifecycle_counters_void_when_unbounded() -> None:
     assert not row_mt1.is_void()
     assert row_mt1.compile_lifecycle_counters == {"fixed_m4_short_window": 1}
 
-    # Multi-turn receipt allows up to num_turns final 1-token tails.
-    rec_turns = _full_receipt(num_turns=4, decline_counters={"fixed_m4_short_window": 4})
+    # Multi-turn receipt allows up to num_turns final 1-token tails when positively evidenced.
+    rec_turns_unproven = _full_receipt(num_turns=4, decline_counters={"fixed_m4_short_window": 4})
+    assert st.parse_receipt(rec_turns_unproven, "e0.json", native_floor_pct=95.0, require_uncapped=True).is_void()
+    rec_turns = _full_receipt(
+        num_turns=4,
+        short_window_is_tail=True,
+        decline_counters={"fixed_m4_short_window": 4},
+    )
     row_turns = st.parse_receipt(rec_turns, "e.json", native_floor_pct=95.0, require_uncapped=True)
     assert not row_turns.is_void()
     assert row_turns.compile_lifecycle_counters == {"fixed_m4_short_window": 4}
@@ -253,6 +263,7 @@ def test_sidecar_allows_baseline_known_defect_and_still_voids_candidate(
                         "eager:v3_lookup_block": 6,
                         "native_site:refused:signature_unstable": 1,
                     },
+                    draft_site_lifecycle={"key_new": 8, "recording": 17, "verifying": 6},
                 ),
                 _full_receipt(
                     run_id="cand-clean",
@@ -281,6 +292,7 @@ def test_sidecar_allows_baseline_known_defect_and_still_voids_candidate(
             "--json-out",
             str(json_path),
             "--strict",
+            "--allow-no-release-companion",
             "--require-uncapped",
         ]
     )
@@ -418,6 +430,7 @@ def test_prior_main_unsupported_family_requires_prior_v3(tmp_path: pathlib.Path)
             "--json-out",
             str(j_ph),
             "--strict",
+            "--allow-no-release-companion",
             "--require-uncapped",
         ]
     )
