@@ -1528,7 +1528,7 @@ class RuntimeReceipt:
     phase_operators: tuple[PhaseOperatorRecord, ...] = ()
     total_rounds: int = 0
     native_rounds: int = 0
-    prefill_native_steps: int = 0
+    prefill_native_steps: int | None = 0
     prefill_total_steps: int = 0
     draft_native_rounds: int = 0
     draft_total_rounds: int = 0
@@ -1560,6 +1560,8 @@ class RuntimeReceipt:
 
     @property
     def prefill_native_pct(self) -> float | None:
+        if self.prefill_native_steps is None:
+            return None
         return compute_stage_native_pct(self.prefill_native_steps, self.prefill_total_steps)
 
     @property
@@ -1706,7 +1708,9 @@ class RuntimeReceipt:
             "chip_tier": self.chip_tier.wire_name,
             "profile_digest": self.profile_digest,
             "phase_operators": [rec.to_dict() for rec in self.phase_operators],
-            "prefill_native_steps": int(self.prefill_native_steps),
+            "prefill_native_steps": (
+                None if self.prefill_native_steps is None else int(self.prefill_native_steps)
+            ),
             "prefill_total_steps": int(self.prefill_total_steps),
             "prefill_native_pct": round(prefill_pct, 4) if prefill_pct is not None else None,
             "draft_native_rounds": int(self.draft_native_rounds),

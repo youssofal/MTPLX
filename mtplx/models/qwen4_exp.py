@@ -3405,7 +3405,19 @@ class Lut4SwitchLinear(nn.Module):
         if on_gpu and aligned:
             from mlx_lm.models.switch_layers import _scatter_unsort
 
-            tokens, row_map, idx_u32, inv_order = moe_sorted_gather.sort_rows(x, indices)
+            n_pairs = int(indices.size)
+            n_rows = int(x.size) // self.input_dims
+            if n_rows == n_pairs:
+                # Pair-shaped activations (e.g. unfused SwitchGLU down_proj with one row
+                # per routed expert): map each sorted position to its own pair index.
+                flat = indices.reshape(-1)
+                order = mx.argsort(flat)
+                inv_order = moe_sorted_gather.inverse_permutation(order)
+                row_map = order.astype(mx.uint32)
+                idx_u32 = flat[order]
+                tokens = x.reshape(n_rows, 1, self.input_dims)
+            else:
+                tokens, row_map, idx_u32, inv_order = moe_sorted_gather.sort_rows(x, indices)
             y = prefill_moe_tiles.down(
                 tokens,
                 self.lut4_weight,

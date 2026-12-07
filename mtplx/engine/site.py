@@ -777,74 +777,138 @@ def _rewrite_copy_pair(
     )
 
 
-def _differing_free_strides(first: ProgramIR, second: ProgramIR) -> tuple[set[int], set[int]]:
-    """Return ``(strides_a, strides_b)`` for extent-1 dimensions whose stride changed."""
+# Known packed inline parameter structs whose non-stride fields must never be
+# matched against arbitrary extent-1 stride values:
+# (kernel_name_prefix, byte_length, allowed_64bit_stride_byte_offsets).
+# Matches mlx/backend/metal/kernels/steel/gemm/params.h GEMMParams:
+# 8 ints (M, N, K, lda, ldb, ldd, tiles_n, tiles_m) at 0..32,
+# 3 int64 batch strides (batch_stride_a, batch_stride_b, batch_stride_d) at 32..56,
+# 3 ints at 56..68, 4 bytes padding at 68..72.
+_PACKED_INLINE_STRIDE_OFFSETS: tuple[tuple[str, int, frozenset[int]], ...] = (
+    ("steel_gemm_fused", 72, frozenset({32, 40, 48})),
+)
 
-    free_a: set[int] = set()
-    free_b: set[int] = set()
+
+def _packed_struct_stride_offsets(kernel_name: str, length: int) -> frozenset[int] | None:
+    for prefix, expected_len, offsets in _PACKED_INLINE_STRIDE_OFFSETS:
+        if length == expected_len and kernel_name.startswith(prefix):
+            return offsets
+    return None
+
+
+def _differing_free_stride_schema(
+    first: ProgramIR, second: ProgramIR
+) -> tuple[
+    dict[tuple[int, int], set[tuple[int, int]]],
+    dict[tuple[int, int], list[tuple[tuple[int, ...], tuple[int, ...], tuple[bool, ...]]]],
+]:
+    """Return per-buffer-pair exact extent-1 stride changes and full stride tuples."""
+
+    scalar_pairs: dict[tuple[int, int], set[tuple[int, int]]] = {}
+    full_arrays: dict[
+        tuple[int, int], list[tuple[tuple[int, ...], tuple[int, ...], tuple[bool, ...]]]
+    ] = {}
     for left, right in ((first.inputs, second.inputs), (first.outputs, second.outputs)):
         for arr_a, arr_b in zip(left, right):
-            for ext_a, sa, ext_b, sb in zip(
-                arr_a.shape, arr_a.strides or (), arr_b.shape, arr_b.strides or ()
+            sa_raw = arr_a.strides or ()
+            sb_raw = arr_b.strides or ()
+            if (
+                len(arr_a.shape) != len(arr_b.shape)
+                or len(sa_raw) != len(arr_a.shape)
+                or len(sb_raw) != len(arr_b.shape)
+                or not sa_raw
             ):
-                if int(ext_a) == 1 and int(ext_b) == 1 and int(sa) != int(sb):
-                    free_a.add(int(sa))
-                    free_b.add(int(sb))
-    return free_a, free_b
+                continue
+            sa_tup = tuple(int(s) for s in sa_raw)
+            sb_tup = tuple(int(s) for s in sb_raw)
+            if sa_tup == sb_tup:
+                continue
+            is_free = tuple(
+                int(ea) == 1 and int(eb) == 1 for ea, eb in zip(arr_a.shape, arr_b.shape)
+            )
+            if any(not free and sa != sb for free, sa, sb in zip(is_free, sa_tup, sb_tup)):
+                continue
+            key = (arr_a.buffer, arr_b.buffer)
+            pairs = scalar_pairs.setdefault(key, set())
+            for free, sa, sb in zip(is_free, sa_tup, sb_tup):
+                if free and sa != sb:
+                    pairs.add((sa, sb))
+            if pairs:
+                full_arrays.setdefault(key, []).append((sa_tup, sb_tup, is_free))
+    return scalar_pairs, full_arrays
 
 
 def _normalize_inline_stride_words(
     bytes_a: bytes,
     bytes_b: bytes,
-    free_a: set[int],
-    free_b: set[int],
+    scalar_pairs: set[tuple[int, int]],
+    full_arrays: list[tuple[tuple[int, ...], tuple[int, ...], tuple[bool, ...]]],
+    *,
+    kernel_name: str = "",
 ) -> tuple[bytes, bytes] | None:
-    """Canonicalize proven differing extent-1 stride words (4-byte or 8-byte LE).
+    """Canonicalize inline bytes ONLY when they are a standalone scalar stride or
+    an exact full tensor stride array belonging to a bound buffer whose extent-1
+    dimension stride changed.
 
-    Returns normalized equal byte strings only when every differing word in
-    ``bytes_a``/``bytes_b`` matches a differing extent-1 stride in ``free_a``/``free_b``.
+    Never overwrites matching integer words inside opaque multi-field parameter
+    structs (such as 72-byte ``GEMMParams`` where ``K`` changed ``32 -> 64``).
     """
 
     n = len(bytes_a)
-    if n != len(bytes_b) or n == 0 or (n % 4) != 0 or not free_a or not free_b:
+    if n != len(bytes_b) or n == 0 or (not scalar_pairs and not full_arrays):
         return None
-    out_a = bytearray(bytes_a)
-    out_b = bytearray(bytes_b)
-    pos = 0
-    while pos < n:
-        if bytes_a[pos : pos + 4] == bytes_b[pos : pos + 4]:
-            pos += 4
-            continue
-        if pos + 8 <= n:
-            s8_a = int.from_bytes(bytes_a[pos : pos + 8], "little", signed=True)
-            s8_b = int.from_bytes(bytes_b[pos : pos + 8], "little", signed=True)
-            u8_a = int.from_bytes(bytes_a[pos : pos + 8], "little", signed=False)
-            u8_b = int.from_bytes(bytes_b[pos : pos + 8], "little", signed=False)
-            if (s8_a in free_a and s8_b in free_b) or (u8_a in free_a and u8_b in free_b):
-                out_a[pos : pos + 8] = b"\x00" * 8
-                out_b[pos : pos + 8] = b"\x00" * 8
-                pos += 8
+    if _packed_struct_stride_offsets(kernel_name, n) is not None:
+        return None
+    if n in (4, 8):
+        s_a = int.from_bytes(bytes_a, "little", signed=True)
+        s_b = int.from_bytes(bytes_b, "little", signed=True)
+        u_a = int.from_bytes(bytes_a, "little", signed=False)
+        u_b = int.from_bytes(bytes_b, "little", signed=False)
+        if (s_a, s_b) in scalar_pairs or (u_a, u_b) in scalar_pairs:
+            zero = b"\x00" * n
+            return zero, zero
+        return None
+    for strides_a, strides_b, is_free in full_arrays:
+        ndim = len(strides_a)
+        for width in (8, 4):
+            if n != width * ndim:
                 continue
-        s4_a = int.from_bytes(bytes_a[pos : pos + 4], "little", signed=True)
-        s4_b = int.from_bytes(bytes_b[pos : pos + 4], "little", signed=True)
-        u4_a = int.from_bytes(bytes_a[pos : pos + 4], "little", signed=False)
-        u4_b = int.from_bytes(bytes_b[pos : pos + 4], "little", signed=False)
-        if (s4_a in free_a and s4_b in free_b) or (u4_a in free_a and u4_b in free_b):
-            out_a[pos : pos + 4] = b"\x00" * 4
-            out_b[pos : pos + 4] = b"\x00" * 4
-            pos += 4
-            continue
-        return None
-    return (bytes(out_a), bytes(out_b)) if out_a == out_b else None
+            ws_a = tuple(
+                int.from_bytes(bytes_a[i * width : (i + 1) * width], "little", signed=True)
+                for i in range(ndim)
+            )
+            ws_b = tuple(
+                int.from_bytes(bytes_b[i * width : (i + 1) * width], "little", signed=True)
+                for i in range(ndim)
+            )
+            wu_a = tuple(
+                int.from_bytes(bytes_a[i * width : (i + 1) * width], "little", signed=False)
+                for i in range(ndim)
+            )
+            wu_b = tuple(
+                int.from_bytes(bytes_b[i * width : (i + 1) * width], "little", signed=False)
+                for i in range(ndim)
+            )
+            if (ws_a == strides_a and ws_b == strides_b) or (
+                wu_a == strides_a and wu_b == strides_b
+            ):
+                out_a = bytearray(bytes_a)
+                out_b = bytearray(bytes_b)
+                for i, free in enumerate(is_free):
+                    if free:
+                        out_a[i * width : (i + 1) * width] = b"\x00" * width
+                        out_b[i * width : (i + 1) * width] = b"\x00" * width
+                return (bytes(out_a), bytes(out_b)) if out_a == out_b else None
+    return None
 
 
 def _normalize_free_stride_pair(first: ProgramIR, second: ProgramIR) -> tuple[ProgramIR, ProgramIR]:
-    """Normalize inline bytes proven to differ only in extent-1 stride values."""
+    """Normalize inline bytes proven to be extent-1 stride scalars/arrays on bound tensors."""
 
     import dataclasses
 
-    free_a, free_b = _differing_free_strides(first, second)
-    if not free_a or not free_b or len(first.steps) != len(second.steps):
+    scalar_by_buf, arrays_by_buf = _differing_free_stride_schema(first, second)
+    if not scalar_by_buf or len(first.steps) != len(second.steps):
         return first, second
     changed = False
     new_steps_a = []
@@ -860,6 +924,20 @@ def _normalize_free_stride_pair(first: ProgramIR, second: ProgramIR) -> tuple[Pr
             new_steps_a.append(step_a)
             new_steps_b.append(step_b)
             continue
+        bind_a = sorted(step_a.bindings)
+        bind_b = sorted(step_b.bindings)
+        step_scalars: set[tuple[int, int]] = set()
+        step_arrays: list[tuple[tuple[int, ...], tuple[int, ...], tuple[bool, ...]]] = []
+        if [(s, acc) for s, _b, _o, acc in bind_a] == [(s, acc) for s, _b, _o, acc in bind_b]:
+            for (_sa, id_a, _oa, _acca), (_sb, id_b, _ob, _accb) in zip(bind_a, bind_b):
+                pair_key = (id_a, id_b)
+                if pair_key in scalar_by_buf:
+                    step_scalars.update(scalar_by_buf[pair_key])
+                    step_arrays.extend(arrays_by_buf.get(pair_key, ()))
+        if not step_scalars:
+            new_steps_a.append(step_a)
+            new_steps_b.append(step_b)
+            continue
         step_changed = False
         norm_a: list[tuple[int, bytes]] = []
         norm_b: list[tuple[int, bytes]] = []
@@ -867,7 +945,13 @@ def _normalize_free_stride_pair(first: ProgramIR, second: ProgramIR) -> tuple[Pr
             data_a = inline_data(step_a.kernel_name, raw_a)
             data_b = inline_data(step_b.kernel_name, raw_b)
             if data_a != data_b:
-                normalized = _normalize_inline_stride_words(data_a, data_b, free_a, free_b)
+                normalized = _normalize_inline_stride_words(
+                    data_a,
+                    data_b,
+                    step_scalars,
+                    step_arrays,
+                    kernel_name=step_a.kernel_name,
+                )
                 if normalized is not None:
                     norm_a.append((slot, normalized[0]))
                     norm_b.append((slot, normalized[1]))
@@ -888,6 +972,24 @@ def _normalize_free_stride_pair(first: ProgramIR, second: ProgramIR) -> tuple[Pr
         dataclasses.replace(first, steps=new_steps_a),
         dataclasses.replace(second, steps=new_steps_b),
     )
+
+
+def _has_packed_struct_non_stride_diff(first: ProgramIR, second: ProgramIR) -> bool:
+    for step_a, step_b in zip(first.steps, second.steps):
+        if step_a.kernel_name != step_b.kernel_name:
+            continue
+        for (_sa, raw_a), (_sb, raw_b) in zip(sorted(step_a.inline), sorted(step_b.inline)):
+            data_a = inline_data(step_a.kernel_name, raw_a)
+            data_b = inline_data(step_b.kernel_name, raw_b)
+            if data_a == data_b:
+                continue
+            allowed = _packed_struct_stride_offsets(step_a.kernel_name, len(data_a))
+            if allowed is None:
+                continue
+            for pos in range(0, len(data_a), 8):
+                if data_a[pos : pos + 8] != data_b[pos : pos + 8] and pos not in allowed:
+                    return True
+    return False
 
 
 def copies_only(
@@ -1010,7 +1112,13 @@ def copy_moved(first: ProgramIR, second: ProgramIR) -> str | None:
     return None
 
 
-def compare_structure(first: ProgramIR, second: ProgramIR, *, same_bytes: bool = False) -> str | None:
+def compare_structure(
+    first: ProgramIR,
+    second: ProgramIR,
+    *,
+    same_bytes: bool = False,
+    _ignore_inline_bytes: bool = False,
+) -> str | None:
     """None when two recordings of one geometry are the same program, else why not.
 
     ``same_bytes`` (a site that opts in, ``ReplaySite(settle_copies=True)``):
@@ -1109,19 +1217,24 @@ def compare_structure(first: ProgramIR, second: ProgramIR, *, same_bytes: bool =
         inline_a, inline_b = sorted(a.inline), sorted(b.inline)
         if [(i, len(d)) for i, d in inline_a] != [(i, len(d)) for i, d in inline_b]:
             return f"{where}: inline arguments differ in slot or length"
-        for (slot, bytes_a), (_slot, bytes_b) in zip(inline_a, inline_b):
-            # (Struct padding MLX leaves unset is not part of the program.)
-            bytes_a = inline_data(a.kernel_name, bytes_a)
-            bytes_b = inline_data(b.kernel_name, bytes_b)
-            if bytes_a == bytes_b:
-                continue
-            if len(bytes_a) % 8:
-                return f"{where}: inline bytes of slot {slot} differ"
-            for start in range(0, len(bytes_a), 8):
-                word_a = int.from_bytes(bytes_a[start:start + 8], "little", signed=True)
-                word_b = int.from_bytes(bytes_b[start:start + 8], "little", signed=True)
-                if word_a != word_b and not (word_a in one["free"] and word_b in two["free"]):
-                    return f"{where}: inline word {start // 8} of slot {slot}: {word_a} against {word_b}"
+        if not _ignore_inline_bytes:
+            for (slot, bytes_a), (_slot, bytes_b) in zip(inline_a, inline_b):
+                # (Struct padding MLX leaves unset is not part of the program.)
+                bytes_a = inline_data(a.kernel_name, bytes_a)
+                bytes_b = inline_data(b.kernel_name, bytes_b)
+                if bytes_a == bytes_b:
+                    continue
+                if len(bytes_a) % 8:
+                    return f"{where}: inline bytes of slot {slot} differ"
+                allowed_offsets = _packed_struct_stride_offsets(a.kernel_name, len(bytes_a))
+                for start in range(0, len(bytes_a), 8):
+                    word_a = int.from_bytes(bytes_a[start:start + 8], "little", signed=True)
+                    word_b = int.from_bytes(bytes_b[start:start + 8], "little", signed=True)
+                    if word_a != word_b:
+                        if allowed_offsets is not None and start not in allowed_offsets:
+                            return f"{where}: inline word {start // 8} of slot {slot}: {word_a} against {word_b}"
+                        if not (word_a in one["free"] and word_b in two["free"]):
+                            return f"{where}: inline word {start // 8} of slot {slot}: {word_a} against {word_b}"
         bind_a, bind_b = list(a.accesses()), list(b.accesses())
         if [(i, acc) for i, _b, _o, acc in bind_a] != [(i, acc) for i, _b, _o, acc in bind_b]:
             return f"{where}: bound slots or access differ"
@@ -2800,10 +2913,35 @@ class ReplaySite:
                 self.counters["stability_checked"] += 1
                 return "same"
             if not same_layout:
-                self.counters["stability_not_comparable"] += 1
-                self._say("layout", f"second recording of {entry.digest} made at another "
-                                    f"input layout, not compared: {difference}", limit=2)
-                return "same"
+                struct_diff = compare_structure(
+                    first,
+                    ir,
+                    same_bytes=self._settle_copies,
+                    _ignore_inline_bytes=True,
+                )
+                if struct_diff is None and _input_writes(first) == _input_writes(ir):
+                    if not self._settle_copies and not _has_packed_struct_non_stride_diff(first, ir):
+                        self.counters["stability_not_comparable"] += 1
+                        self._say(
+                            "layout",
+                            f"second recording of {entry.digest} made at another "
+                            f"input layout, not compared: {difference}",
+                            limit=2,
+                        )
+                        return "same"
+                    if self._settle_copies:
+                        norm_a, norm_b = _normalize_free_stride_pair(first, ir)
+                        if compare_structure(norm_a, norm_b, same_bytes=True) is None:
+                            self.counters["stability_not_comparable"] += 1
+                            self._say(
+                                "layout",
+                                f"second recording of {entry.digest} made at another "
+                                f"input layout, not compared: {difference}",
+                                limit=2,
+                            )
+                            return "same"
+                elif struct_diff is not None:
+                    difference = struct_diff
             # One length, and the first launch where the two differ is a copy
             # in one of them: the copy MLX makes of an array it cannot write
             # in place (something still held it) moved to another array, so
