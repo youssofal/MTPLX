@@ -22,6 +22,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from mtplx.qwen4_family import QWEN4_FAMILY_MODEL_TYPES
+
 #: Hyper-connection trunk: Flash-Next and what follows it (``mtplx.models.qwen4_exp``).
 QWEN4 = "qwen4_exp"
 #: Hybrid trunk with ordinary residuals and a dense MLP (mlx-lm ``qwen3_5``).
@@ -109,7 +111,8 @@ class _Schema:
 
 _SCHEMAS: dict[str, _Schema] = {
     QWEN4: _Schema(
-        names=frozenset({"qwen4_exp", "qwen4_exp_text"}),
+        # qwen4_exp (Flash-Next) and qwen4_moe (Qwen4 open series): one trunk.
+        names=QWEN4_FAMILY_MODEL_TYPES,
         read=_SHARED_READ_KEYS
         | {
             "output_gate_type",
@@ -260,11 +263,52 @@ def is_qwen4(config: Mapping[str, Any] | None) -> bool:
     return family(config) == QWEN4
 
 
+#: Flash-Next's own ``model_type`` spellings. Only these may silently fall back
+#: to Flash-Next's built-in geometry defaults (2560 wide, 48 layers, 512 experts).
+_FLASH_NEXT_DEFAULT_NAMES = frozenset({"qwen4_exp", "qwen4_exp_text"})
+
+#: Qwen4 open-series ``model_type`` spellings. Same trunk class as Flash-Next,
+#: but geometry sizes must be declared explicitly so future open-series sizes
+#: cannot silently inherit Flash-Next defaults.
+_QWEN4_MOE_NAMES = frozenset({"qwen4_moe", "qwen4_moe_text"})
+
+#: Geometry keys every ``qwen4_moe`` config must state explicitly.
+QWEN4_MOE_REQUIRED_GEOMETRY_KEYS: tuple[str, ...] = (
+    "hidden_size",
+    "num_hidden_layers",
+    "num_experts",
+    "num_experts_per_tok",
+    "moe_intermediate_size",
+    "hc_count",
+    "ple_layer_ids",
+)
+
+
+def missing_qwen4_moe_geometry_keys(config: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """Return required geometry keys missing from a ``qwen4_moe`` config.
+
+    Returns an empty tuple for non-``qwen4_moe`` configs (including
+    ``qwen4_exp``, which retains Flash-Next default fallback).
+    """
+
+    if not (model_types(config) & _QWEN4_MOE_NAMES):
+        return ()
+    text = text_section(config)
+    return tuple(
+        key
+        for key in QWEN4_MOE_REQUIRED_GEOMETRY_KEYS
+        if text.get(key) is None
+    )
+
+
 def explicit_blocks(text: Mapping[str, Any]) -> dict[str, Any]:
     """A hyper-connection text config with every block it leaves out said to be absent.
 
     The trunk's model class defaults to Flash-Next's blocks.  Under
-    Flash-Next's own names that stands: its packs may leave a default out.
+    Flash-Next's own names (``qwen4_exp`` / ``qwen4_exp_text``) that stands:
+    its packs may leave a default out.  Under ``qwen4_moe`` / ``qwen4_moe_text``,
+    every core geometry key must be stated explicitly so future Qwen4
+    open-series sizes cannot silently inherit Flash-Next's 2560/512 defaults.
     Under any other name a block the config does not mention is a block the
     model does not have, and Flash-Next's built in its place would be another
     model.  The loader and ``Geometry`` both read a config through this, so
@@ -273,8 +317,18 @@ def explicit_blocks(text: Mapping[str, Any]) -> dict[str, Any]:
 
     explicit = dict(text)
     name = str(text.get("model_type") or "").lower()
+    if name in _QWEN4_MOE_NAMES:
+        missing = [
+            key
+            for key in QWEN4_MOE_REQUIRED_GEOMETRY_KEYS
+            if text.get(key) is None
+        ]
+        if missing:
+            raise KeyError(missing[0])
+        explicit.setdefault("indexer_n_heads", None)
+        return explicit
     # A text config that states no name at all is read as it always was.
-    if name and name not in _SCHEMAS[QWEN4].names:
+    if name and name not in _FLASH_NEXT_DEFAULT_NAMES:
         explicit.setdefault("num_experts", 0)
         explicit.setdefault("indexer_n_heads", None)
     return explicit
@@ -434,6 +488,7 @@ __all__ = [
     "QWEN3_5",
     "QWEN3_5_MOE",
     "QWEN4",
+    "QWEN4_MOE_REQUIRED_GEOMETRY_KEYS",
     "RECURRENT_LAYERS",
     "ROUTED_EXPERTS",
     "SELECTED_ROW_ATTENTION",
@@ -442,6 +497,7 @@ __all__ = [
     "explicit_blocks",
     "family",
     "is_qwen4",
+    "missing_qwen4_moe_geometry_keys",
     "model_types",
     "read",
     "read_keys",

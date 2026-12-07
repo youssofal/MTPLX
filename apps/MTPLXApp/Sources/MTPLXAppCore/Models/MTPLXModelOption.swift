@@ -1996,6 +1996,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         if normalized.contains("deepseek") { return "deepseek" }
         if normalized.contains("glm") { return "glm" }
         if normalized.contains("qwen4_exp") || normalized.contains("qwen4-exp")
+            || normalized.contains("qwen4-") || normalized.contains("qwen4_moe")
             || normalized.contains("flash-next") || normalized.contains("flash_next")
         {
             return "qwen4_exp"

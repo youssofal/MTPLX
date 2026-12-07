@@ -90,6 +90,14 @@ _PREVIEW_NAME = re.compile(r"flash[._-]?next")
 #: What the reasoning and tool parsers were written against.
 _TEMPLATE_MARKERS = ("<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "<|im_start|>", "<|im_end|>")
 
+#: Equivalent forms of one marker.  Qwen 3.x wraps a tool result in a user turn
+#: as ``<tool_response>``; the Qwen4 open series gives it a turn of its own,
+#: ``<|im_start|>tool``.  The tool-call parser reads neither form, and the
+#: session bank's turn anchor only loses a cache hint without the first one.
+_TEMPLATE_MARKER_ALTERNATIVES: dict[str, tuple[str, ...]] = {
+    "<tool_response>": ("<|im_start|>tool",),
+}
+
 
 @dataclass(frozen=True)
 class Tensor:
@@ -218,6 +226,8 @@ class Census:
             out.append(f"  sampler: {self.sampler.get('summary')}")
         if self.template:
             out.append(f"  chat template: {self.template.get('summary')}")
+            if self.template.get("tokenizer_source"):
+                out.append(f"  tokenizer: from {self.template['tokenizer_source']}")
         out += [f"  note: {note}" for note in self.notes]
         if self.go:
             out.append("  GO: nothing is dropped or guessed")
@@ -267,7 +277,9 @@ def take(source: str | Path, *, reference_template: str | None = None) -> Census
         _dry_load_draft_head(census, config, tensors)
     _check_vision(census, config, tensors)
     _check_sampler(census, opened.json("generation_config.json"))
-    _check_template(census, _chat_template(opened), reference_template)
+    found = _find_chat_template(opened)
+    _check_template(census, found[0] if found else None, reference_template)
+    _check_tokenizer_source(census, opened, found[1] if found else None)
     return census
 
 
@@ -285,10 +297,17 @@ def _read_config(census: Census, config: Mapping[str, Any]) -> None:
     else:
         census.family, census.named, census.blocks = found.family, found.named, tuple(sorted(found.blocks))
         census.stops += [f"text config: {problem}" for problem in found.unread]
-        try:
-            census.geometry = Geometry.from_config(config)
-        except KeyError as missing:
-            census.stops.append(f"text config: {missing.args[0]} is not stated, and no size can be guessed for it")
+        missing_qwen4_moe = signature.missing_qwen4_moe_geometry_keys(config)
+        if missing_qwen4_moe:
+            census.stops += [
+                f"text config: {key} is required explicitly for qwen4_moe (Flash-Next defaults are not allowed)"
+                for key in missing_qwen4_moe
+            ]
+        else:
+            try:
+                census.geometry = Geometry.from_config(config)
+            except KeyError as missing:
+                census.stops.append(f"text config: {missing.args[0]} is not stated, and no size can be guessed for it")
         if not found.named and found.family == signature.QWEN4:
             # The loader picks this trunk's class by its model_type, and a
             # pack of it keeps the publisher's name (signature.under_own_name).
@@ -581,13 +600,49 @@ def _sampler_is_undecided(census: Census) -> bool:
     return not census.named or bool(_SAMPLER_UNDECIDED.search(name) and not _PREVIEW_NAME.search(name))
 
 
+#: Where a repository may keep its chat template and tokenizer: the root, then
+#: the ``tokenizer-compat/`` folder a repo ships when its root tokenizer is
+#: custom code (Qwen 4). MTPLX reads the files there and never runs that code.
+TOKENIZER_PREFIXES = ("", "tokenizer-compat/")
+
+
 def _chat_template(source: Source) -> str | None:
-    template = source.text("chat_template.jinja")
-    if template is not None:
-        return template
-    tokenizer_config = source.json("tokenizer_config.json") or {}
-    declared = tokenizer_config.get("chat_template")
-    return declared if isinstance(declared, str) else None
+    found = _find_chat_template(source)
+    return found[0] if found is not None else None
+
+
+def _find_chat_template(source: Source) -> tuple[str, str] | None:
+    """The chat template and the folder prefix it came from, or None."""
+
+    for prefix in TOKENIZER_PREFIXES:
+        template = source.text(f"{prefix}chat_template.jinja")
+        if template is not None:
+            return template, prefix
+        tokenizer_config = source.json(f"{prefix}tokenizer_config.json") or {}
+        declared = tokenizer_config.get("chat_template")
+        if isinstance(declared, str):
+            return declared, prefix
+    return None
+
+
+def _check_tokenizer_source(census: Census, source: Source, template_prefix: str | None) -> None:
+    """Say which folder's tokenizer a pack takes: the root, unless the root
+    tokenizer is custom code and ``tokenizer-compat/`` has a plain one."""
+
+    root = source.json("tokenizer_config.json") or {}
+    if template_prefix != "tokenizer-compat/" and "auto_map" not in root:
+        return
+    compat = source.json("tokenizer-compat/tokenizer_config.json")
+    if compat is None:
+        return
+    census.template["tokenizer_source"] = "tokenizer-compat/"
+    census.template["tokenizer_class"] = compat.get("tokenizer_class")
+    root_class = root.get("tokenizer_class")
+    custom = " (custom code, never run)" if "auto_map" in root else ""
+    census.notes.append(
+        f"tokenizer and chat template come from tokenizer-compat/ ({compat.get('tokenizer_class')}); "
+        f"the root tokenizer_config.json ({root_class}{custom}) is replaced in the pack"
+    )
 
 
 def _check_template(census: Census, template: str | None, reference: str | None) -> None:
@@ -596,7 +651,12 @@ def _check_template(census: Census, template: str | None, reference: str | None)
         census.stops.append("no chat template ships: the server cannot render a conversation")
         return
     digest = hashlib.sha256(template.encode("utf-8")).hexdigest()
-    missing = [marker for marker in _TEMPLATE_MARKERS if marker not in template]
+    missing = [
+        marker
+        for marker in _TEMPLATE_MARKERS
+        if marker not in template
+        and not any(alt in template for alt in _TEMPLATE_MARKER_ALTERNATIVES.get(marker, ()))
+    ]
     census.template = {"present": True, "sha256": digest, "bytes": len(template.encode("utf-8")), "missing_markers": missing}
     census.stops += [f"chat template has no {marker}: the qwen3 reasoning and tool parser expects it" for marker in missing]
     if reference is None:

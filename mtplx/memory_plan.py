@@ -127,8 +127,10 @@ def dense_kv_bytes_per_token_from_config(config: dict | None) -> int | None:
     n_full_attention_layers x (K+V) x kv_heads x head_dim x 2 bytes (bf16).
     Reproduces the flagship constant exactly (16 x 2 x 4 x 256 x 2 = 65,536)
     and generalizes to hybrids with different attention geometry — e.g.
-    qwen4_exp's 12 x 2 x 2 x 256 x 2 = 24,576, which the flat default would
-    over-plan 2.7x. Returns None when the config doesn't say enough.
+    qwen4_exp's 12 x 2 x 2 x 256 x 2 = 24,576 (Flash-Next), which the flat
+    default would over-plan 2.7x, and the qwen4_moe Qwen4-35B-A3B's
+    10 x 2 x 2 x 256 x 2 = 20,480. Returns None when the config doesn't say
+    enough.
     """
     if not isinstance(config, dict):
         return None

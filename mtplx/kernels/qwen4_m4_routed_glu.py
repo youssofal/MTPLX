@@ -9,33 +9,91 @@ boundaries and emits only the existing routed activation tensor.
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from collections.abc import Callable
+from functools import cache
+from typing import Any
 
 import mlx.core as mx
-
 
 ROWS = 4
 TOP_K = 10
 HIDDEN = 2560
 INTERMEDIATE = 640
+GROUP_SIZE = 32
 THREADS = 64
 OUTPUTS_PER_SIMD = 4
 OUTPUTS_PER_THREADGROUP = 8
 
+_SUPPORTED_GROUP_SIZES = (32, 64)
+_VALUES_PER_THREAD = 16
+_BLOCK_SIZE = _VALUES_PER_THREAD * 32
 _KERNEL: Any | None = None
 
 
-_HEADER = f"""
+def _metal_dtype(dtype: mx.Dtype) -> tuple[str, str]:
+    if dtype == mx.bfloat16:
+        return ("bfloat", "bf16")
+    if dtype == mx.float16:
+        return ("half", "fp16")
+    raise ValueError(
+        f"qwen4_m4_routed_glu: unsupported dtype {dtype} "
+        "(want bfloat16 or float16)"
+    )
+
+
+def _validate_params(
+    rows: int,
+    top_k: int,
+    hidden: int,
+    intermediate: int,
+    group_size: int,
+    dtype: mx.Dtype,
+) -> tuple[str, str]:
+    if rows <= 0:
+        raise ValueError(f"qwen4_m4_routed_glu: rows={rows} must be positive")
+    if top_k <= 0:
+        raise ValueError(f"qwen4_m4_routed_glu: top_k={top_k} must be positive")
+    if hidden <= 0 or hidden % _BLOCK_SIZE != 0:
+        raise ValueError(
+            f"qwen4_m4_routed_glu: hidden={hidden} must be a positive "
+            f"multiple of {_BLOCK_SIZE}"
+        )
+    if intermediate <= 0 or intermediate % OUTPUTS_PER_THREADGROUP != 0:
+        raise ValueError(
+            f"qwen4_m4_routed_glu: intermediate={intermediate} must be a "
+            f"positive multiple of {OUTPUTS_PER_THREADGROUP}"
+        )
+    if group_size not in _SUPPORTED_GROUP_SIZES:
+        raise ValueError(
+            f"qwen4_m4_routed_glu: group_size={group_size} "
+            f"(want one of {_SUPPORTED_GROUP_SIZES})"
+        )
+    return _metal_dtype(dtype)
+
+
+def _build_header(
+    *,
+    rows: int = ROWS,
+    top_k: int = TOP_K,
+    hidden: int = HIDDEN,
+    intermediate: int = INTERMEDIATE,
+    group_size: int = GROUP_SIZE,
+    dtype: mx.Dtype = mx.bfloat16,
+) -> str:
+    ctype, _ = _validate_params(
+        rows, top_k, hidden, intermediate, group_size, dtype
+    )
+    return f"""
     #include <metal_simdgroup>
     #include <metal_stdlib>
     using namespace metal;
 
-    constant constexpr uint ROWS = {ROWS};
-    constant constexpr uint TOP_K = {TOP_K};
-    constant constexpr uint HIDDEN = {HIDDEN};
-    constant constexpr uint INTERMEDIATE = {INTERMEDIATE};
+    constant constexpr uint ROWS = {rows};
+    constant constexpr uint TOP_K = {top_k};
+    constant constexpr uint HIDDEN = {hidden};
+    constant constexpr uint INTERMEDIATE = {intermediate};
     constant constexpr uint FUSED_OUTPUTS = 2 * INTERMEDIATE;
-    constant constexpr uint GROUP_SIZE = 32;
+    constant constexpr uint GROUP_SIZE = {group_size};
     constant constexpr uint VALUES_PER_THREAD = 16;
     constant constexpr uint BLOCK_SIZE = VALUES_PER_THREAD * 32;
     constant constexpr uint OUTPUTS_PER_SIMD = 4;
@@ -44,7 +102,7 @@ _HEADER = f"""
     constant constexpr uint GROUPS_PER_ROW = HIDDEN / GROUP_SIZE;
 
     inline float load_q4_vector(
-        const device bfloat* x,
+        const device {ctype}* x,
         thread float* x_thread) {{
         float sum = 0.0f;
         for (int i = 0; i < VALUES_PER_THREAD; i += 4) {{
@@ -77,7 +135,9 @@ _HEADER = f"""
 """
 
 
-_SOURCE = """
+def _build_source(*, dtype: mx.Dtype = mx.bfloat16) -> str:
+    ctype, _ = _metal_dtype(dtype)
+    return f"""
     const uint output_tile = threadgroup_position_in_grid.x;
     const uint selected = threadgroup_position_in_grid.y;
     const uint simd_group = simdgroup_index_in_threadgroup;
@@ -88,7 +148,7 @@ _SOURCE = """
     const uint row = selected / TOP_K;
     const uint expert = expert_ids[selected];
 
-    const device bfloat* x = value + row * HIDDEN
+    const device {ctype}* x = value + row * HIDDEN
         + lane * VALUES_PER_THREAD;
     const size_t expert_weight_base =
         (size_t)expert * FUSED_OUTPUTS * WEIGHT_BYTES_PER_ROW;
@@ -102,29 +162,29 @@ _SOURCE = """
         + expert_weight_base
         + (size_t)(INTERMEDIATE + output_base) * WEIGHT_BYTES_PER_ROW
         + lane * (VALUES_PER_THREAD / 2);
-    const device bfloat* gate_scales = scales
+    const device {ctype}* gate_scales = scales
         + expert_metadata_base
         + (size_t)output_base * GROUPS_PER_ROW
         + lane / (GROUP_SIZE / VALUES_PER_THREAD);
-    const device bfloat* gate_biases = biases
+    const device {ctype}* gate_biases = biases
         + expert_metadata_base
         + (size_t)output_base * GROUPS_PER_ROW
         + lane / (GROUP_SIZE / VALUES_PER_THREAD);
-    const device bfloat* up_scales = scales
+    const device {ctype}* up_scales = scales
         + expert_metadata_base
         + (size_t)(INTERMEDIATE + output_base) * GROUPS_PER_ROW
         + lane / (GROUP_SIZE / VALUES_PER_THREAD);
-    const device bfloat* up_biases = biases
+    const device {ctype}* up_biases = biases
         + expert_metadata_base
         + (size_t)(INTERMEDIATE + output_base) * GROUPS_PER_ROW
         + lane / (GROUP_SIZE / VALUES_PER_THREAD);
 
-    float gate_result[OUTPUTS_PER_SIMD] = {0.0f};
-    float up_result[OUTPUTS_PER_SIMD] = {0.0f};
-    for (uint k = 0; k < HIDDEN; k += BLOCK_SIZE) {
+    float gate_result[OUTPUTS_PER_SIMD] = {{0.0f}};
+    float up_result[OUTPUTS_PER_SIMD] = {{0.0f}};
+    for (uint k = 0; k < HIDDEN; k += BLOCK_SIZE) {{
         float x_thread[VALUES_PER_THREAD];
         const float sum = load_q4_vector(x, x_thread);
-        for (uint out = 0; out < OUTPUTS_PER_SIMD; ++out) {
+        for (uint out = 0; out < OUTPUTS_PER_SIMD; ++out) {{
             gate_result[out] += qdot_q4(
                 gate_weights + out * WEIGHT_BYTES_PER_ROW,
                 x_thread,
@@ -137,7 +197,7 @@ _SOURCE = """
                 float(up_scales[out * GROUPS_PER_ROW]),
                 float(up_biases[out * GROUPS_PER_ROW]),
                 sum);
-        }
+        }}
         x += BLOCK_SIZE;
         gate_weights += BLOCK_SIZE / 2;
         up_weights += BLOCK_SIZE / 2;
@@ -145,71 +205,166 @@ _SOURCE = """
         gate_biases += BLOCK_SIZE / GROUP_SIZE;
         up_scales += BLOCK_SIZE / GROUP_SIZE;
         up_biases += BLOCK_SIZE / GROUP_SIZE;
-    }
+    }}
 
-    for (uint out = 0; out < OUTPUTS_PER_SIMD; ++out) {
+    for (uint out = 0; out < OUTPUTS_PER_SIMD; ++out) {{
         gate_result[out] = simd_sum(gate_result[out]);
         up_result[out] = simd_sum(up_result[out]);
-    }
-    if (lane == 0) {
-        for (uint out = 0; out < OUTPUTS_PER_SIMD; ++out) {
-            bfloat gate_value = bfloat(gate_result[out]);
-            bfloat up_value = bfloat(up_result[out]);
+    }}
+    if (lane == 0) {{
+        for (uint out = 0; out < OUTPUTS_PER_SIMD; ++out) {{
+            {ctype} gate_value = {ctype}(gate_result[out]);
+            {ctype} up_value = {ctype}(up_result[out]);
             auto sigmoid_y = 1 / (1 + metal::exp(metal::abs(gate_value)));
-            bfloat sigmoid_value = gate_value < bfloat(0.0f)
-                ? bfloat(sigmoid_y) : bfloat(1 - sigmoid_y);
-            bfloat silu = bfloat(gate_value * sigmoid_value);
+            {ctype} sigmoid_value = gate_value < {ctype}(0.0f)
+                ? {ctype}(sigmoid_y) : {ctype}(1 - sigmoid_y);
+            {ctype} silu = {ctype}(gate_value * sigmoid_value);
             routed_h[selected * INTERMEDIATE + output_base + out] =
-                bfloat(silu * up_value);
-        }
-    }
+                {ctype}(silu * up_value);
+        }}
+    }}
 """
 
 
-def source() -> str:
-    """Return the exact paired q4 QMV and BF16 GLU source."""
-
-    return _HEADER + _SOURCE
+_HEADER = _build_header()
+_SOURCE = _build_source()
 
 
-def launch_geometry() -> tuple[tuple[int, int, int], tuple[int, int, int]]:
-    """Return the fixed 3,200-threadgroup physical-M4 geometry."""
+def source(
+    *,
+    rows: int = ROWS,
+    top_k: int = TOP_K,
+    hidden: int = HIDDEN,
+    intermediate: int = INTERMEDIATE,
+    group_size: int = GROUP_SIZE,
+    dtype: mx.Dtype = mx.bfloat16,
+) -> str:
+    """Return the exact paired q4 QMV and GLU source."""
 
+    return _build_header(
+        rows=rows,
+        top_k=top_k,
+        hidden=hidden,
+        intermediate=intermediate,
+        group_size=group_size,
+        dtype=dtype,
+    ) + _build_source(dtype=dtype)
+
+
+def launch_geometry(
+    *,
+    rows: int = ROWS,
+    top_k: int = TOP_K,
+    intermediate: int = INTERMEDIATE,
+) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    """Return the paired routed-GLU grid and threadgroup geometry."""
+
+    if rows <= 0:
+        raise ValueError(f"qwen4_m4_routed_glu: rows={rows} must be positive")
+    if top_k <= 0:
+        raise ValueError(f"qwen4_m4_routed_glu: top_k={top_k} must be positive")
+    if intermediate <= 0 or intermediate % OUTPUTS_PER_THREADGROUP != 0:
+        raise ValueError(
+            f"qwen4_m4_routed_glu: intermediate={intermediate} must be a "
+            f"positive multiple of {OUTPUTS_PER_THREADGROUP}"
+        )
     return (
-        (INTERMEDIATE // OUTPUTS_PER_THREADGROUP * THREADS, ROWS * TOP_K, 1),
+        (intermediate // OUTPUTS_PER_THREADGROUP * THREADS, rows * top_k, 1),
         (THREADS, 1, 1),
     )
 
 
-def bind() -> Callable[..., mx.array]:
+def _build_routed_glu_kernel(
+    rows: int,
+    top_k: int,
+    hidden: int,
+    intermediate: int,
+    group_size: int,
+    dtype: mx.Dtype,
+) -> Any:
+    _, tag = _validate_params(
+        rows, top_k, hidden, intermediate, group_size, dtype
+    )
+    return mx.fast.metal_kernel(
+        name=(
+            f"mtplx_qwen4_m4_paired_routed_glu"
+            f"_r{rows}_k{top_k}_h{hidden}_i{intermediate}_g{group_size}_{tag}"
+        ),
+        input_names=[
+            "value",
+            "weights",
+            "scales",
+            "biases",
+            "expert_ids",
+        ],
+        output_names=["routed_h"],
+        header=_build_header(
+            rows=rows,
+            top_k=top_k,
+            hidden=hidden,
+            intermediate=intermediate,
+            group_size=group_size,
+            dtype=dtype,
+        ),
+        source=_build_source(dtype=dtype),
+        ensure_row_contiguous=True,
+    )
+
+
+@cache
+def _routed_glu_kernel(
+    rows: int,
+    top_k: int,
+    hidden: int,
+    intermediate: int,
+    group_size: int,
+    dtype: mx.Dtype,
+) -> Any:
+    return _build_routed_glu_kernel(
+        rows, top_k, hidden, intermediate, group_size, dtype
+    )
+
+
+def bind(
+    *,
+    rows: int = ROWS,
+    top_k: int = TOP_K,
+    hidden: int = HIDDEN,
+    intermediate: int = INTERMEDIATE,
+    group_size: int = GROUP_SIZE,
+    dtype: mx.Dtype = mx.bfloat16,
+) -> Callable[..., mx.array]:
     """Bind the construction-validated paired routed-GU producer."""
 
     global _KERNEL
-    if _KERNEL is None:
-        _KERNEL = mx.fast.metal_kernel(
-            name="mtplx_qwen4_m4_paired_routed_glu",
-            input_names=[
-                "value",
-                "weights",
-                "scales",
-                "biases",
-                "expert_ids",
-            ],
-            output_names=["routed_h"],
-            header=_HEADER,
-            source=_SOURCE,
-            ensure_row_contiguous=True,
+    if (rows, top_k, hidden, intermediate, group_size, dtype) == (
+        ROWS,
+        TOP_K,
+        HIDDEN,
+        INTERMEDIATE,
+        GROUP_SIZE,
+        mx.bfloat16,
+    ):
+        if _KERNEL is None:
+            _KERNEL = _build_routed_glu_kernel(
+                rows, top_k, hidden, intermediate, group_size, dtype
+            )
+        kernel = _KERNEL
+    else:
+        kernel = _routed_glu_kernel(
+            rows, top_k, hidden, intermediate, group_size, dtype
         )
-    kernel = _KERNEL
-    grid, threadgroup = launch_geometry()
+    grid, threadgroup = launch_geometry(
+        rows=rows, top_k=top_k, intermediate=intermediate
+    )
 
     def routed_glu(value, weights, scales, biases, expert_ids):
         (routed_h,) = kernel(
             inputs=[value, weights, scales, biases, expert_ids],
             grid=grid,
             threadgroup=threadgroup,
-            output_shapes=[(ROWS, TOP_K, INTERMEDIATE)],
-            output_dtypes=[mx.bfloat16],
+            output_shapes=[(rows, top_k, intermediate)],
+            output_dtypes=[dtype],
         )
         return routed_h
 

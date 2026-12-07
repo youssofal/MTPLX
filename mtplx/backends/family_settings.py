@@ -252,13 +252,20 @@ QWEN4_EXP_SETTINGS: dict[str, ModelTunedSetting] = _block(
         key="kv_bytes_per_token",
         value=DERIVED,
         source=DERIVED,
-        receipt="12 full-attention layers x K+V x 2 KV heads x 256 x bf16 = 24,576 (memory_plan)",
+        receipt=(
+            "full-attention layers x K+V x KV heads x head dim x bf16 from config.json "
+            "(memory_plan): Flash-Next 12 x 2 x 2 x 256 x 2 = 24,576, "
+            "Qwen4-35B-A3B (qwen4_moe) 10 x 2 x 2 x 256 x 2 = 20,480"
+        ),
     ),
     ModelTunedSetting(
         key="prewarm_geometry",
         value=DERIVED,
         source=DERIVED,
-        receipt="2 KV heads, 24 query heads, head dim 256 from config.json (the hard-coded prewarm is the 27B's 4 / 24 / 256)",
+        receipt=(
+            "KV heads, query heads and head dim from config.json: Flash-Next 2 / 24 / 256, "
+            "Qwen4-35B-A3B 2 / 16 / 256 (the hard-coded prewarm is the 27B's 4 / 24 / 256)"
+        ),
     ),
     ModelTunedSetting(
         key="depth_policy_priors",

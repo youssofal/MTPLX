@@ -167,6 +167,7 @@ from mtplx.server.request_policy import (
     resolve_request_policy,
 )
 from mtplx.server.response_envelope import build_generation_result
+from mtplx.qwen4_family import is_qwen4_family_config, is_qwen4_family_model_type
 from mtplx.profiles import (
     DEFAULT_HF_MODEL_ID,
     DEFAULT_PROFILE_NAME,
@@ -1074,30 +1075,77 @@ def _server_runtime_env_overrides(
             for key in ("MTPLX_COMPILED_GDN", "MTPLX_QWEN4EXP_COMPILE"):
                 if os.environ.get(key) is None:
                     overrides.setdefault(key, "1")
-        if _served_model_is_qwen4_fixed_m4(args):
-            # Flash-Next speed lane (PR #391 ports by davidtai), default ON
-            # for the one measured fixed-M4 geometry since 2026-09-02
-            # (PR-VERDICTS.md receipts: A/B/A 63.8 tok/s against main's
-            # 54.7 / 59.8; 100k 57.3 vs 48.5). "When unset" only: an
-            # explicit operator export, including =0, wins via the pop loop
-            # below, and a pack contract value is carried unchanged. The
-            # two gates that are consumed at model LOAD and refuse a
-            # mismatched pack loudly (the stage-3 combine tail pins every
-            # MoE layer's group sizes, FR-Spec prunes the native Q8/g64
-            # lm_head) are pack-checked from config.json here, so a catalog
-            # pack outside their contract boots on the rest of the lane
-            # instead of dying at load.
-            lane_defaults = [
+        mtp_head_loads = bool(getattr(args, "load_mtp", True))
+        if _served_model_is_qwen4_generic_lane_eligible(args):
+            # Shape-generic Qwen4 speed lanes: no hidden=2560 / 48L / 512E /
+            # fixed-M4 verify dependency, M1-safe (no custom Metal kernels).
+            # Enabled across the Qwen4 family (both Flash-Next qwen4_exp and
+            # Qwen4-35B-A3B qwen4_moe) when each lane's pack contract holds;
+            # an explicit operator export (including =0) always wins.
+            generic_lane_defaults = [
                 "MTPLX_QWEN4_BATCHED_TARGET_DISTRIBUTIONS",
+            ]
+            if mtp_head_loads:
+                generic_lane_defaults.append("MTPLX_QWEN4_COMPILED_MTP_PREPARE")
+            if _served_model_has_ple_ngram_sidecar(args):
+                # Both PLE prefill overlap lanes require the SSD-resident
+                # n-gram sidecar (qwen4_exp.py raises if _sidecar is None).
+                generic_lane_defaults.extend(
+                    (
+                        "MTPLX_QWEN4_PLE_PREFILL_LOOKAHEAD",
+                        "MTPLX_QWEN4_PLE_FIRST_GATHER_EARLY",
+                    )
+                )
+            for key in generic_lane_defaults:
+                if os.environ.get(key) is None:
+                    overrides.setdefault(key, "1")
+            if (
+                mtp_head_loads
+                and _served_model_lm_head_is_q8_g64(args)
+                and _served_model_vocab_admits_builtin_frspec(args)
+            ):
+                if os.environ.get("MTPLX_FRSPEC_DRAFT") is None:
+                    overrides.setdefault("MTPLX_FRSPEC_DRAFT", "1")
+                if (
+                    _qwen4_port_opt_in(overrides, "MTPLX_FRSPEC_DRAFT")
+                    and os.environ.get("MTPLX_FRSPEC_VOCAB") is None
+                ):
+                    overrides.setdefault(
+                        "MTPLX_FRSPEC_VOCAB", "builtin:qwen38-code-64k"
+                    )
+                # The pre-scatter draft read serves K20 from the FR-Spec
+                # head's compact row and raises at install without that
+                # head, so it follows the resolved FR-Spec draft.
+                if (
+                    _qwen4_port_opt_in(overrides, "MTPLX_FRSPEC_DRAFT")
+                    and os.environ.get("MTPLX_QWEN4_DRAFT_K20_PRESCATTER") is None
+                ):
+                    overrides.setdefault("MTPLX_QWEN4_DRAFT_K20_PRESCATTER", "1")
+                # Sampled draft chain (2026-09-18): every sampled draft depth
+                # in one device sync, each pick re-derived and confirmed on
+                # the host, token-identical to the serial compact-row reader
+                # for every seed (mtplx/qwen4_draft_device_chain.py). It reads
+                # the FR-Spec head's compact row, so it follows that head.
+                if (
+                    _qwen4_port_opt_in(overrides, "MTPLX_FRSPEC_DRAFT")
+                    and os.environ.get("MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN") is None
+                ):
+                    overrides.setdefault("MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN", "1")
+        if _served_model_is_qwen4_fixed_m4(args):
+            # Flash-Next fixed-M4 speed lane (PR #391 ports by davidtai),
+            # strictly gated on the one measured 48L/2560/512E fixed-M4
+            # geometry since 2026-09-02 (PR-VERDICTS.md receipts: A/B/A 63.8
+            # tok/s against main's 54.7 / 59.8; 100k 57.3 vs 48.5). "When
+            # unset" only: an explicit operator export, including =0, wins
+            # via the pop loop below, and a pack contract value is carried
+            # unchanged. The stage-3 combine tail pins every MoE layer's
+            # group sizes and is pack-checked from config.json here.
+            lane_defaults = [
                 "MTPLX_QWEN4_FIXED_M4_VERIFY",
-                "MTPLX_QWEN4_COMPILED_MTP_PREPARE",
                 "MTPLX_QWEN4_RELAXED_DRAFT_TIES",
                 # 2026-09-03 ports from PR #391 by davidtai, measured on the
                 # same geometry (outputs/hyper-review-20260903): the exact op
-                # diet in the compiled verifier, block verification in the
-                # accept loop, and the two prefill overlaps (PLE n-gram rows
-                # for chunk k+1 gathered under chunk k, the first chunk's
-                # rows gathered at request arrival). The session-bank pair
+                # diet in the compiled verifier and the session-bank pair that
                 # keeps a re-rendered agent turn on its boundary snapshots
                 # instead of a cold re-prefill.
                 "MTPLX_QWEN4_OPDIET",
@@ -1110,14 +1158,14 @@ def _server_runtime_env_overrides(
                 # 3.00 for the standard verify and 3.01 for 2.11.2, a 3.5%
                 # loss the 8.8k-token code receipt of 2026-09-08 (a tie) did
                 # not show. It stays an opt-in export.
-                "MTPLX_QWEN4_PLE_PREFILL_LOOKAHEAD",
-                "MTPLX_QWEN4_PLE_FIRST_GATHER_EARLY",
                 "MTPLX_SESSION_BANK_SHED_BOUNDARIES",
                 "MTPLX_SESSION_BANK_PROTECTED_TERMINAL",
             ]
-            if _qwen4_port_opt_in(
-                overrides, "MTPLX_FUSED_GATE_UP"
-            ) and _served_model_pack_is_stage3_geometry(args):
+            if (
+                _qwen4_port_opt_in(overrides, "MTPLX_FUSED_GATE_UP")
+                and _served_model_is_qwen4_m4_stage3(args)
+                and _served_model_pack_is_stage3_geometry(args)
+            ):
                 # The tail also requires the fused gate+up owners, so the
                 # MTPLX_FUSED_GATE_UP kill switch drops it with them.
                 lane_defaults.append("MTPLX_QWEN4_M4_STAGE3")
@@ -1126,7 +1174,6 @@ def _server_runtime_env_overrides(
             # ties require native MTP"): plain decoding of the pack, the
             # fallback on GPUs where speculative rounds lose (#400), could
             # not boot.
-            mtp_head_loads = bool(getattr(args, "load_mtp", True))
             if not mtp_head_loads:
                 lane_defaults = [
                     key for key in lane_defaults if key not in _QWEN4_MTP_HEAD_LANE_KEYS
@@ -1183,34 +1230,6 @@ def _server_runtime_env_overrides(
             # rows-gather engage floor and under MTPLX_QSA_GATHER=0.
             if os.environ.get("MTPLX_QSA_GATHER_MAX_ROWS") is None:
                 overrides.setdefault("MTPLX_QSA_GATHER_MAX_ROWS", "32")
-            if mtp_head_loads and _served_model_lm_head_is_q8_g64(args):
-                if os.environ.get("MTPLX_FRSPEC_DRAFT") is None:
-                    overrides.setdefault("MTPLX_FRSPEC_DRAFT", "1")
-                if (
-                    _qwen4_port_opt_in(overrides, "MTPLX_FRSPEC_DRAFT")
-                    and os.environ.get("MTPLX_FRSPEC_VOCAB") is None
-                ):
-                    overrides.setdefault(
-                        "MTPLX_FRSPEC_VOCAB", "builtin:qwen38-code-64k"
-                    )
-                # The pre-scatter draft read serves K20 from the FR-Spec
-                # head's compact row and raises at install without that
-                # head, so it follows the resolved FR-Spec draft.
-                if (
-                    _qwen4_port_opt_in(overrides, "MTPLX_FRSPEC_DRAFT")
-                    and os.environ.get("MTPLX_QWEN4_DRAFT_K20_PRESCATTER") is None
-                ):
-                    overrides.setdefault("MTPLX_QWEN4_DRAFT_K20_PRESCATTER", "1")
-                # Sampled draft chain (2026-09-18): every sampled draft depth
-                # in one device sync, each pick re-derived and confirmed on
-                # the host, token-identical to the serial compact-row reader
-                # for every seed (mtplx/qwen4_draft_device_chain.py). It reads
-                # the FR-Spec head's compact row, so it follows that head.
-                if (
-                    _qwen4_port_opt_in(overrides, "MTPLX_FRSPEC_DRAFT")
-                    and os.environ.get("MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN") is None
-                ):
-                    overrides.setdefault("MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN", "1")
         if _qwen4_port_opt_in(overrides, "MTPLX_QWEN4_BATCHED_TARGET_DISTRIBUTIONS"):
             # Fixed-M4 target distributions (PR #391 step 1 by davidtai, his
             # 2026-08-29 production A/B/A/B): batch all four temperature-1 /
@@ -1362,9 +1381,8 @@ def _served_model_type_is_qwen4_exp(args: argparse.Namespace) -> bool:
             cfg = json.load(fh)
     except Exception:
         return False
-    mt = str(cfg.get("model_type") or "").lower()
-    tmt = str((cfg.get("text_config") or {}).get("model_type") or "").lower()
-    return "qwen4_exp" in (mt, tmt) or "qwen4_exp_text" in (mt, tmt)
+    # qwen4_exp (Flash-Next) and qwen4_moe (Qwen4 open series) share one trunk.
+    return is_qwen4_family_config(cfg)
 
 
 _QWEN4_PORT_TRUTHY = frozenset({"1", "true", "yes", "on"})
@@ -1392,6 +1410,7 @@ _QWEN4_PORT_KEYS = (
     "MTPLX_SESSION_BANK_SHED_BOUNDARIES",
     "MTPLX_SESSION_BANK_PROTECTED_TERMINAL",
     "MTPLX_NGRAM_PREWARM",
+    "MTPLX_QWEN4_MTP_INDEX_SHARE",
 )
 # Every key the fixed-M4 lane defaults may stamp; an explicit operator
 # export (any non-empty value) always beats a stamped value for these.
@@ -1443,6 +1462,85 @@ def _qwen4_port_opt_in(overrides: Mapping[str, str], key: str) -> bool:
     return raw is not None and str(raw).strip().lower() in _QWEN4_PORT_TRUTHY
 
 
+_QWEN4_BUILTIN_FRSPEC_MIN_VOCAB = 248_320
+
+
+_QWEN4_MOE_MODEL_TYPES = frozenset({"qwen4_moe", "qwen4_moe_text"})
+
+
+def _served_model_is_qwen4_moe(config: Mapping[str, Any]) -> bool:
+    """True when ``config`` identifies a Qwen4 open-series ``qwen4_moe`` pack."""
+    if str(config.get("model_type") or "").strip().lower() in _QWEN4_MOE_MODEL_TYPES:
+        return True
+    text = config.get("text_config")
+    return (
+        isinstance(text, Mapping)
+        and str(text.get("model_type") or "").strip().lower() in _QWEN4_MOE_MODEL_TYPES
+    )
+
+
+def _served_model_is_qwen4_generic_lane_eligible(args: argparse.Namespace) -> bool:
+    """Identify Qwen4 packs eligible for the shape-generic speed lanes.
+
+    Matches Flash-Next (``_served_model_is_qwen4_fixed_m4``) and any
+    ``qwen4_moe`` pack (e.g. ``Qwen4-35B-A3B``) carrying a populated
+    ``text_config`` geometry, while keeping unmeasured synthetic ``qwen4_exp``
+    variants dark.
+    """
+    if _served_model_is_qwen4_fixed_m4(args):
+        return True
+    config = _served_model_config(args)
+    if config is None or not _served_model_is_qwen4_moe(config):
+        return False
+    text = config.get("text_config")
+    if not isinstance(text, Mapping):
+        return False
+    for field in ("hidden_size", "num_hidden_layers", "vocab_size"):
+        value = text.get(field)
+        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+            return False
+    return True
+
+
+def _served_model_has_ple_ngram_sidecar(args: argparse.Namespace) -> bool:
+    """True when the served Qwen4 pack carries a PLE layer with an SSD sidecar.
+
+    ``MTPLX_QWEN4_PLE_PREFILL_LOOKAHEAD`` and
+    ``MTPLX_QWEN4_PLE_FIRST_GATHER_EARLY`` raise at prefill if the sidecar did
+    not attach (``_sidecar is None``), so stamp them only when the pack's
+    config declares ``ngram_sidecar`` or ``ngram-table.safetensors`` sits next
+    to ``config.json``.
+    """
+    config = _served_model_config(args)
+    if config is None:
+        return False
+    text = config.get("text_config")
+    if not isinstance(text, Mapping) or not text.get("ple_layer_ids"):
+        return False
+    if bool(text.get("ngram_sidecar")):
+        return True
+    try:
+        return (Path(str(args.model)) / "ngram-table.safetensors").exists()
+    except OSError:
+        return False
+
+
+def _served_model_vocab_admits_builtin_frspec(args: argparse.Namespace) -> bool:
+    """True when the served vocab admits ``builtin:qwen38-code-64k``."""
+    config = _served_model_config(args)
+    if config is None:
+        return False
+    text = config.get("text_config")
+    if not isinstance(text, Mapping):
+        return False
+    vocab_size = text.get("vocab_size")
+    return (
+        isinstance(vocab_size, int)
+        and not isinstance(vocab_size, bool)
+        and vocab_size >= _QWEN4_BUILTIN_FRSPEC_MIN_VOCAB
+    )
+
+
 def _served_model_is_qwen4_fixed_m4(args: argparse.Namespace) -> bool:
     try:
         with open(Path(str(args.model)) / "config.json", "rb") as fh:
@@ -1452,6 +1550,23 @@ def _served_model_is_qwen4_fixed_m4(args: argparse.Namespace) -> bool:
     from mtplx.qwen4_fixed_verify import is_qwen4_fixed_verify_config
 
     return is_qwen4_fixed_verify_config(config)
+
+
+def _served_model_is_qwen4_m4_stage3(args: argparse.Namespace) -> bool:
+    config = _served_model_config(args)
+    if config is None:
+        return False
+    from mtplx.qwen4_m4_stage3 import is_qwen4_m4_stage3_config
+
+    text = config.get("text_config")
+    if isinstance(text, dict) and "shared_expert_intermediate_size" not in text:
+        config = {
+            **config,
+            "text_config": {**text, "shared_expert_intermediate_size": 640},
+        }
+    elif not isinstance(text, dict) and "shared_expert_intermediate_size" not in config:
+        config = {**config, "shared_expert_intermediate_size": 640}
+    return is_qwen4_m4_stage3_config(config)
 
 
 def _served_model_config(args: argparse.Namespace) -> dict[str, Any] | None:
@@ -6593,7 +6708,7 @@ def _vision_positions(
     # falls back to plain sequential rope rather than a wrong table.
     mrope_table = None
     mrope_delta = 0
-    if spec.mrope_section and spec.model_type == "qwen4_exp":
+    if spec.mrope_section and is_qwen4_family_model_type(spec.model_type):
         from mtplx.vision.mrope import build_mrope_positions
 
         built = build_mrope_positions(
@@ -6616,7 +6731,7 @@ def _vision_positions(
     # materialized: the bank key scheme follows it, and a repaired prompt is
     # only served under the same scheme (_vision_gate_canonicalization).
     dense_mrope = None
-    if spec.mrope_section and spec.model_type != "qwen4_exp":
+    if spec.mrope_section and not is_qwen4_family_model_type(spec.model_type):
         from mtplx.dense_mrope import build_request_state
 
         dense_mrope = build_request_state(
@@ -16643,6 +16758,12 @@ _CHAT_TURN_SEGMENT_PROBES = (
     "<parameter=path>\na.py\n</parameter>\n</function>\n</tool_call><|im_end|>\n"
     "<|im_start|>user\n<tool_response>\nok\n</tool_response><|im_end|>\n"
     "<|im_start|>assistant\n",
+    # Qwen4 open series: a tool result is a turn of its own.
+    (
+        "<|im_start|>assistant\n<tool_call>\n<function=read>\n<parameter=path>\na.py\n"
+        "</parameter>\n</function>\n</tool_call><|im_end|>\n"
+        "<|im_start|>tool\nok\n<|im_end|>\n<|im_start|>assistant\n<think>"
+    ),
     "<|im_start|>hiabc<|im_start|>hi",
     "hi<|im_start|><|im_start|>hi<|im_start|>",
     "<|im_end|><|im_start|>user<|im_end|>\n\n<|im_start|>\n",
@@ -17809,8 +17930,9 @@ def _postcommit_next_turn_prefix_ids(
         sentinel_role=sentinel_role,
     )
     if turn_start is None and sentinel_role == "tool":
-        # Qwen-style templates render OpenAI tool-result messages as a user
-        # turn containing <tool_response>. The sentinel is still a tool
+        # Qwen 3.x and Flash Next templates render OpenAI tool-result messages
+        # as a user turn containing <tool_response> (the Qwen4 open series
+        # renders a `tool` turn, found above). The sentinel is still a tool
         # message semantically, but the rendered boundary to cut at is user.
         user_turn_start = _sentinel_next_turn_start(rendered, sentinel_role="user")
         if (
@@ -26991,6 +27113,9 @@ def _qwen4_install_reports(state: Any) -> dict[str, Any]:
     if runtime is None:
         return {}
     out: dict[str, Any] = {}
+    fixed_verify = getattr(runtime, "qwen4_fixed_verify_report", None)
+    if isinstance(fixed_verify, dict):
+        out["fixed_verify"] = fixed_verify
     stage3 = getattr(runtime, "qwen4_m4_stage3_report", None)
     if isinstance(stage3, dict):
         out["m4_stage3"] = stage3
@@ -39102,7 +39227,11 @@ def _reasoning_effort_for_state(
     # low/medium/xhigh). Silently bouncing to the family default mapped the
     # request DOWN and lied about honoring it (audit F11 #8). Map to the
     # nearest declared tier UP the global ladder; when nothing above is
-    # declared, the nearest declared tier below.
+    # declared, the nearest declared tier below. Qwen4 open series
+    # (qwen4_moe) declares xhigh/high/low, so "high" stays "high" and
+    # "medium" (the Flash-Next agent default some clients still send) maps
+    # up to "high", the tier its template takes; "medium" itself would
+    # raise_exception in that template.
     try:
         requested_rank = REASONING_EFFORT_LEVELS.index(effort)
     except ValueError:
@@ -47501,7 +47630,7 @@ def _model_declared_sampler_defaults(
                 # HF convention: top_k -1/0 = disabled; project sampler treats <=0 as off.
                 out["top_k"] = max(0, top_k)
             return out or None
-        if "qwen4_exp" in (mt, tmt) or "qwen4_exp_text" in (mt, tmt):
+        if is_qwen4_family_model_type(mt) or is_qwen4_family_model_type(tmt):
             inspection = {"model_type": "qwen4_exp"}
     except Exception:
         # No readable metadata here (an uncached HF id, a partial folder):

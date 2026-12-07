@@ -15,68 +15,179 @@ from .models.qwen4_exp import (
     compiled_verify_ple_scope,
     verify_capture_scope,
 )
+from .qwen4_family import is_qwen4_family_config, is_qwen4_moe_config
 
 _GDN_ROW_NAMES = ("qkv", "q", "k", "v", "a", "b")
 _PLE_ROW_NAMES = ("ple_hidden", "ple_ids")
+_VALID_SIDECAR_FLOAT_DTYPES = ("BF16", "F16", mx.bfloat16, mx.float16)
 
 
-def is_qwen4_fixed_verify_config(config: dict[str, Any]) -> bool:
-    """Identify the one measured Flash-Next fixed-M4 model geometry."""
+def _exact_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return int(value)
 
-    text = config.get("text_config")
-    if not isinstance(text, dict):
+
+def is_qwen4_fixed_verify_config(config: dict[str, Any] | None) -> bool:
+    """Identify supported Qwen4-family fixed-verify model geometries."""
+
+    if not isinstance(config, dict) or not is_qwen4_family_config(config):
         return False
-    observed = (
-        config.get("model_type"),
-        text.get("model_type"),
-        text.get("hidden_size"),
-        text.get("num_hidden_layers"),
-        text.get("hc_count"),
-        text.get("hc_lowrank"),
-        text.get("indexer_compress_ratio"),
-        text.get("linear_num_key_heads"),
-        text.get("linear_num_value_heads"),
-        text.get("linear_key_head_dim"),
-        text.get("linear_value_head_dim"),
-        text.get("ple_layer_ids"),
-        text.get("ngram_size"),
-        text.get("ngram_vocab_size_base"),
-        text.get("heads_per_ngram"),
-        text.get("ple_embed_dim"),
-        text.get("ngram_sidecar"),
-        text.get("num_experts"),
-        text.get("num_experts_per_tok"),
-        text.get("moe_intermediate_size"),
-        text.get("vocab_size"),
-    )
-    return observed == (
-        "qwen4_exp",
-        "qwen4_exp_text",
-        2560,
-        48,
-        4,
-        320,
-        4,
-        16,
-        48,
-        128,
-        128,
-        [2],
-        3,
-        20_000_000,
-        8,
-        2560,
-        True,
-        512,
-        10,
-        640,
-        248_320,
-    )
+    text = config["text_config"] if isinstance(config.get("text_config"), dict) else config
+
+    num_hidden_layers = _exact_int(text.get("num_hidden_layers"))
+    hidden_size = _exact_int(text.get("hidden_size"))
+    hc_count = _exact_int(text.get("hc_count"))
+    hc_lowrank = _exact_int(text.get("hc_lowrank"))
+    if (
+        num_hidden_layers is None
+        or num_hidden_layers <= 0
+        or hidden_size is None
+        or hidden_size <= 0
+        or hidden_size % 64 != 0
+        or hc_count != 4
+        or hc_lowrank is None
+        or hc_lowrank <= 0
+        or hc_lowrank % 32 != 0
+    ):
+        return False
+
+    raw_layer_types = text.get("layer_types")
+    if raw_layer_types is not None:
+        if (
+            not isinstance(raw_layer_types, (list, tuple))
+            or len(raw_layer_types) != num_hidden_layers
+            or not all(isinstance(layer_type, str) for layer_type in raw_layer_types)
+        ):
+            return False
+        layer_types = tuple(raw_layer_types)
+    else:
+        interval = _exact_int(text.get("full_attention_interval", 4))
+        if interval is None or interval <= 0:
+            return False
+        layer_types = tuple(
+            "linear_attention" if (i + 1) % interval else "full_attention"
+            for i in range(num_hidden_layers)
+        )
+    if "linear_attention" not in layer_types or "full_attention" not in layer_types:
+        return False
+    # The production widths own one exact (layers, linear, qsa) split, which
+    # the installer requires. Any other depth is simply not admitted.
+    production_split = {2560: (48, 36, 12), 2048: (40, 30, 10)}.get(hidden_size)
+    linear_count = layer_types.count("linear_attention")
+    if production_split is not None and production_split != (
+        num_hidden_layers,
+        linear_count,
+        num_hidden_layers - linear_count,
+    ):
+        return False
+
+    ple_layer_ids = text.get("ple_layer_ids")
+    if not isinstance(ple_layer_ids, (list, tuple)) or len(ple_layer_ids) != 1:
+        return False
+    ple_layer_id = _exact_int(ple_layer_ids[0])
+    if (
+        ple_layer_id is None
+        or not (1 <= ple_layer_id <= num_hidden_layers)
+        or layer_types[ple_layer_id - 1] != "linear_attention"
+    ):
+        return False
+
+    # QSA contract
+    ratio = _exact_int(text.get("indexer_compress_ratio"))
+    budget = _exact_int(text.get("indexer_budget", 2048))
+    head_dim = _exact_int(text.get("head_dim", 256))
+    num_attention_heads = _exact_int(text.get("num_attention_heads", 24))
+    num_key_value_heads = _exact_int(text.get("num_key_value_heads", 2))
+    if (
+        ratio != 4
+        or budget is None
+        or budget <= 0
+        or budget % 4 != 0
+        or not (1 <= budget // 4 <= 512)
+        or head_dim != 256
+        or num_attention_heads is None
+        or num_attention_heads <= 0
+        or num_key_value_heads is None
+        or num_key_value_heads <= 0
+        or num_attention_heads % num_key_value_heads != 0
+    ):
+        return False
+
+    # GDN contract
+    linear_key_head_dim = _exact_int(text.get("linear_key_head_dim"))
+    linear_value_head_dim = _exact_int(text.get("linear_value_head_dim"))
+    linear_num_key_heads = _exact_int(text.get("linear_num_key_heads"))
+    linear_num_value_heads = _exact_int(text.get("linear_num_value_heads"))
+    if (
+        linear_key_head_dim != 128
+        or linear_value_head_dim != 128
+        or linear_num_key_heads is None
+        or linear_num_key_heads <= 0
+        or linear_num_value_heads is None
+        or linear_num_value_heads <= 0
+        or linear_num_value_heads % linear_num_key_heads != 0
+    ):
+        return False
+
+    # PLE contract
+    ngram_size = _exact_int(text.get("ngram_size"))
+    heads_per_ngram = _exact_int(text.get("heads_per_ngram"))
+    ple_embed_dim = _exact_int(text.get("ple_embed_dim"))
+    if (
+        ngram_size != 3
+        or heads_per_ngram is None
+        or heads_per_ngram <= 0
+        or ple_embed_dim != hidden_size
+        or ple_embed_dim % (2 * heads_per_ngram) != 0
+        or (ple_embed_dim // (2 * heads_per_ngram)) % 32 != 0
+    ):
+        return False
+
+    return True
 
 
 def qwen4_fixed_verify_enabled() -> bool:
     raw = os.environ.get("MTPLX_QWEN4_FIXED_M4_VERIFY", "0").strip().lower()
     return raw in {"1", "true", "yes", "on"}
+
+
+FIXED_VERIFY_WIDTHS_ENV = "MTPLX_QWEN4_FIXED_VERIFY_WIDTHS"
+_SUPPORTED_FIXED_VERIFY_WIDTHS = frozenset({3, 4})
+
+
+def fixed_verify_widths_for_config(config: dict[str, Any] | None) -> tuple[int, ...]:
+    """The compiled verify widths for a Qwen4-family config.
+
+    Flash Next (qwen4_exp) keeps upstream's one width (4,). Qwen4-35B-A3B
+    (qwen4_moe) compiles widths 3 and 4. MTPLX_QWEN4_FIXED_VERIFY_WIDTHS (a
+    comma list of 3 and/or 4) overrides both.
+    """
+
+    raw = os.environ.get(FIXED_VERIFY_WIDTHS_ENV, "").strip()
+    if raw:
+        try:
+            widths = tuple(sorted({int(part) for part in raw.split(",") if part.strip()}))
+        except ValueError:
+            widths = ()
+        if not widths or not set(widths) <= _SUPPORTED_FIXED_VERIFY_WIDTHS:
+            raise ValueError(
+                f"{FIXED_VERIFY_WIDTHS_ENV} must list widths from {{3, 4}}; got {raw!r}"
+            )
+        return widths
+    return (3, 4) if is_qwen4_moe_config(config) else (4,)
+
+
+def _runtime_config(runtime: Any) -> dict[str, Any]:
+    """The model_type pair of a built runtime, for fixed_verify_widths_for_config."""
+
+    model = getattr(runtime, "model", None)
+    text_model = getattr(model, "language_model", model)
+    args = getattr(getattr(text_model, "model", None), "args", None)
+    return {
+        "model_type": getattr(model, "model_type", None),
+        "text_config": {"model_type": getattr(args, "model_type", None)},
+    }
 
 
 def _text_model(runtime: Any):
@@ -197,16 +308,26 @@ def _build_fixed_m4_compiled_verify_aux(self: Any, cache, prompt_ids):
         previous.dtype,
         int(inner.args.ple_embed_dim),
     )
-    production = int(inner.args.hidden_size) == 2560
-    exact = observed == (2, 3, 8, (1, 2), mx.int64, 2560)
+    hidden_size = int(inner.args.hidden_size)
+    ple_embed_dim = int(inner.args.ple_embed_dim)
+    heads_per_ngram = int(embedding.heads_per_ngram)
+    production = hidden_size in (2048, 2560)
     internally_consistent = (
         observed[0:2] == (2, 3)
-        and observed[2] > 0
+        and heads_per_ngram > 0
         and observed[3] == (1, 2)
         and observed[4] == mx.int64
-        and observed[5] == int(inner.args.hidden_size)
+        and ple_embed_dim == hidden_size
+        and ple_embed_dim % (2 * heads_per_ngram) == 0
     )
-    if sidecar is None or (not exact if production else not internally_consistent):
+    exact = (
+        internally_consistent
+        and heads_per_ngram == 8
+        and (ple_embed_dim // (2 * heads_per_ngram)) % 32 == 0
+        if production
+        else internally_consistent
+    )
+    if sidecar is None or not exact:
         raise ValueError(
             f"qwen4 fixed-M4 sidecar auxiliary geometry mismatch: {observed}"
         )
@@ -216,25 +337,44 @@ def _build_fixed_m4_compiled_verify_aux(self: Any, cache, prompt_ids):
         raise ValueError(
             f"qwen4 fixed-M4 sidecar auxiliary constants mismatch: {const_shapes}"
         )
-    if production:
-        storage = (
-            int(sidecar.bits),
-            int(sidecar.group_size),
-            tuple(
-                (name, tuple(sidecar._maps[name][0].shape[1:]), sidecar._maps[name][1])
-                for name in ("weight", "scales", "biases")
-            ),
+    maps = getattr(sidecar, "_maps", None)
+    if production or isinstance(maps, dict):
+        dim_per_head = ple_embed_dim // (2 * heads_per_ngram)
+        if not isinstance(maps, dict) or any(
+            name not in maps for name in ("weight", "scales", "biases")
+        ):
+            raise ValueError(
+                "qwen4 fixed-M4 sidecar auxiliary storage mismatch: missing maps"
+            )
+        bits = int(sidecar.bits)
+        group_size = int(sidecar.group_size)
+        weight_shape = tuple(maps["weight"][0].shape[1:])
+        weight_dtype = maps["weight"][1]
+        scales_shape = tuple(maps["scales"][0].shape[1:])
+        scales_dtype = maps["scales"][1]
+        biases_shape = tuple(maps["biases"][0].shape[1:])
+        biases_dtype = maps["biases"][1]
+        valid_storage = (
+            bits == 4
+            and group_size == 32
+            and weight_shape == (dim_per_head // 8,)
+            and weight_dtype == "U32"
+            and scales_shape == (dim_per_head // 32,)
+            and biases_shape == (dim_per_head // 32,)
+            and scales_dtype in _VALID_SIDECAR_FLOAT_DTYPES
+            and biases_dtype in _VALID_SIDECAR_FLOAT_DTYPES
+            and scales_dtype == biases_dtype
         )
-        expected_storage = (
-            4,
-            32,
-            (
-                ("weight", (20,), "U32"),
-                ("scales", (5,), "BF16"),
-                ("biases", (5,), "BF16"),
-            ),
-        )
-        if storage != expected_storage:
+        if not valid_storage:
+            storage = (
+                bits,
+                group_size,
+                (
+                    ("weight", weight_shape, weight_dtype),
+                    ("scales", scales_shape, scales_dtype),
+                    ("biases", biases_shape, biases_dtype),
+                ),
+            )
             raise ValueError(
                 f"qwen4 fixed-M4 sidecar auxiliary storage mismatch: {storage}"
             )
@@ -331,8 +471,23 @@ def _commit_compiled_verify_captures(
             )
 
 
-def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
-    """Validate the Qwen4 state topology once and bind direct fixed-M4 hooks."""
+def install_qwen4_fixed_verify_route(
+    runtime: Any, *, verify_widths: tuple[int, ...] | None = None
+) -> dict[str, Any]:
+    """Validate the Qwen4 state topology once and bind direct fixed-verify hooks."""
+
+    if verify_widths is None:
+        # The family's widths: (4,) for Flash Next, (3, 4) for qwen4_moe, or
+        # the MTPLX_QWEN4_FIXED_VERIFY_WIDTHS override.
+        verify_widths = fixed_verify_widths_for_config(_runtime_config(runtime))
+    if isinstance(verify_widths, int) and not isinstance(verify_widths, bool):
+        widths = (int(verify_widths),)
+    else:
+        widths = tuple(sorted({int(w) for w in verify_widths}))
+    if not widths or widths[0] < 1 or widths[-1] > 8:
+        raise ValueError(
+            f"qwen4 fixed-verify widths must be within 1..8; got {verify_widths!r}"
+        )
 
     inner = _inner(runtime)
     layers = tuple(inner.layers)
@@ -341,11 +496,19 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
     ple = tuple(
         index for index, layer in enumerate(layers) if getattr(layer, "ple", None)
     )
-    if not linear or not qsa or len(ple) != 1 or not layers[ple[0]].is_linear:
+    if (
+        len(layers) != len(linear) + len(qsa)
+        or not linear
+        or not qsa
+        or len(ple) != 1
+        or not layers[ple[0]].is_linear
+    ):
         raise ValueError("qwen4 fixed-M4 verifier requires mixed QSA/GDN and one PLE")
 
     args = inner.args
-    if int(args.hidden_size) == 2560:
+    hidden_size = int(args.hidden_size)
+    production = hidden_size in (2048, 2560)
+    if production:
         observed = (
             len(layers),
             len(linear),
@@ -353,8 +516,10 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
             int(args.hc_count),
             int(args.indexer_compress_ratio),
         )
-        if observed != (48, 36, 12, 4, 4):
+        expected = (48, 36, 12, 4, 4) if hidden_size == 2560 else (40, 30, 10, 4, 4)
+        if observed != expected:
             raise ValueError(f"qwen4 fixed-M4 production geometry mismatch: {observed}")
+    kernel_widths = widths
 
     extra = []
     for index in linear:
@@ -376,6 +541,7 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
     runtime._mtplx_capture_layout = ()
     runtime._mtplx_capture_extra_layout = tuple(extra)
     runtime.qwen4_fixed_m4_compiled_verify = True
+    runtime.qwen4_fixed_verify_widths = widths
 
     # W70 MTPLX_QWEN4_VERIFY_GLUE: contract-check and bit-exactness-probe the
     # armed glue items here -- model build, outside any mx.compile trace, the
@@ -387,9 +553,14 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
     if qwen4_verify_glue_enabled():
         from mtplx import qwen4_verify_glue as _glue
 
+        qsa_pairs = tuple((index, layers[index].self_attn) for index in qsa)
+        if kernel_widths != (4,) and qwen4_verify_glue_enabled("qsa_rope"):
+            from mtplx.kernels import qwen4_m4_rope as _rope
+
+            _rope.install(qsa_pairs, rows=kernel_widths)
         runtime._mtplx_qwen4_verify_glue = _glue.install(
-            tuple((index, layers[index].self_attn) for index in qsa),
-            rows=4,
+            qsa_pairs,
+            rows=max(kernel_widths),
         )
 
     # The hyper-connection read at the verify width: three kernels proved bit
@@ -397,13 +568,15 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
     # first verify trace. A failed probe leaves the stock chain serving.
     from mtplx.kernels import hc_verify_read
 
-    runtime._mtplx_hc_verify_read = hc_verify_read.install(inner, rows=(4,))
+    runtime._mtplx_hc_verify_read = hc_verify_read.install(inner, rows=kernel_widths)
 
     # The fixed bank's QSA selection around the score GEMM and argpartition:
     # two kernels proved against the compiled stock selector the same way.
     from mtplx.kernels import qsa_verify_select
 
-    runtime._mtplx_qsa_verify_select = qsa_verify_select.install(inner, rows=(4,))
+    runtime._mtplx_qsa_verify_select = qsa_verify_select.install(
+        inner, rows=kernel_widths
+    )
 
     # The fixed bank's pooled-key row (mean, norm, rotation, select) in one
     # kernel before the stock bank write, proved against the compiled update.
@@ -411,11 +584,27 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
 
     runtime._mtplx_qsa_pooled_row = qsa_pooled_row.install(inner)
 
-    return {"installed": True, "linear_layers": len(linear), "rows": 4}
+    if widths != (4,):
+        report: dict[str, Any] = {
+            "installed": True,
+            "linear_layers": len(linear),
+            "qsa_layers": len(qsa),
+            "rows": list(widths),
+            "rows_max": max(widths),
+        }
+    else:
+        report = {
+            "installed": True,
+            "linear_layers": len(linear),
+            "rows": 4,
+        }
+    runtime.qwen4_fixed_verify_report = report
+    return report
 
 
 __all__ = [
-    "is_qwen4_fixed_verify_config",
+    "fixed_verify_widths_for_config",
     "install_qwen4_fixed_verify_route",
+    "is_qwen4_fixed_verify_config",
     "qwen4_fixed_verify_enabled",
 ]

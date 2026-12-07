@@ -81,6 +81,35 @@ def test_all_four_flash_next_lanes_pass_on_this_machine():
     assert all(health[lane] == "ok" for lane in _LANES)
 
 
+def test_qwen4_prefill_selfcheck_probes_both_flash_next_and_qwen4_moe_geometries(
+    monkeypatch,
+):
+    seen_v_heads: set[int] = set()
+    real_sigmoid_gate = gn.sigmoid_gate
+
+    def _spy_sigmoid_gate(x, gate):
+        seen_v_heads.add(int(x.shape[2]))
+        return real_sigmoid_gate(x, gate)
+
+    seen_moe_shapes: set[tuple[int, int]] = set()
+    real_combine_launch = mc._launch
+
+    def _spy_combine_launch(y_sorted, inv_order, scores, shared):
+        seen_moe_shapes.add((int(scores.shape[1]), int(y_sorted.shape[1])))
+        return real_combine_launch(y_sorted, inv_order, scores, shared)
+
+    monkeypatch.setattr(gn, "sigmoid_gate", _spy_sigmoid_gate)
+    monkeypatch.setattr(mc, "_launch", _spy_combine_launch)
+
+    report = _check(flash_next=True)
+    assert report["lanes"][gn.LANE] == "ok"
+    assert report["dmax"][gn.LANE] == 0.0
+    assert report["lanes"][mc.LANE] == "ok"
+    assert report["dmax"][mc.LANE] == 0.0
+    assert seen_v_heads == {48, 32}
+    assert seen_moe_shapes == {(10, 2560), (8, 2048)}
+
+
 def test_lanes_are_skipped_for_other_models_and_when_switched_off(monkeypatch):
     report = _check()
     assert all(report["lanes"][lane] == "skipped" for lane in _LANES)

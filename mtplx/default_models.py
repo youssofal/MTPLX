@@ -35,6 +35,10 @@ from mtplx.profiles import (
     FLASH_NEXT_BARE_SPEED_PUBLIC_MODEL_ID,
     FLASH_NEXT_OPTIMIZED_SPEED_HF_MODEL_ID,
     FLASH_NEXT_OPTIMIZED_SPEED_PUBLIC_MODEL_ID,
+    QWEN4_35B_A3B_OPTIMIZED_SPEED_FP16_HF_MODEL_ID,
+    QWEN4_35B_A3B_OPTIMIZED_SPEED_FP16_PUBLIC_MODEL_ID,
+    QWEN4_35B_A3B_OPTIMIZED_SPEED_HF_MODEL_ID,
+    QWEN4_35B_A3B_OPTIMIZED_SPEED_PUBLIC_MODEL_ID,
     LEGACY_OPTIMIZED_PUBLIC_MODEL_ID,
     MIMO_V26_QWEN_9B_OPTIMIZED_SPEED_HF_MODEL_ID,
     MIMO_V26_QWEN_9B_OPTIMIZED_SPEED_PUBLIC_MODEL_ID,
@@ -648,6 +652,12 @@ def _public_model_id_from_name(value: str) -> str | None:
          ("bonsai-2-27b-optimized-speed", BONSAI_LEGACY_PUBLIC_MODEL_ID, BONSAI_LEGACY_LOCAL_NAME)),
         (MIMO_V26_QWEN_9B_OPTIMIZED_SPEED_PUBLIC_MODEL_ID, MIMO_V26_QWEN_9B_OPTIMIZED_SPEED_HF_MODEL_ID,
          ("mimo-v26-qwen-9b-optimized-speed",)),
+        # Qwen4-35B-A3B pair: exact name equality, so the FP16 sibling and
+        # the bf16 parent never collapse into one id.
+        (QWEN4_35B_A3B_OPTIMIZED_SPEED_PUBLIC_MODEL_ID, QWEN4_35B_A3B_OPTIMIZED_SPEED_HF_MODEL_ID,
+         ("qwen4-35b-a3b-optimized-speed",)),
+        (QWEN4_35B_A3B_OPTIMIZED_SPEED_FP16_PUBLIC_MODEL_ID, QWEN4_35B_A3B_OPTIMIZED_SPEED_FP16_HF_MODEL_ID,
+         ("qwen4-35b-a3b-optimized-speed-fp16",)),
     ):
         names = {public_id, repo_id.lower(), Path(repo_id).name.lower(), *(a.lower() for a in aliases)}
         if components & names:

@@ -484,14 +484,29 @@ def _qwen4_fixed_m4_compiled_verify_requested(
             receipt["reason"] = "dispatch_retired"
         _note_demotion("fixed_m4_lane_skipped", _FIXED_M4_RETIRED_SKIP_REASON)
         return False
-    if int(speculative_depth) < 3:
-        # This bank has only a four-row compiled forward. D1/D2 otherwise
-        # pay the O(context) copy and memory twice, then run eager anyway.
+    raw_widths = getattr(rt, "qwen4_fixed_verify_widths", None)
+    try:
+        installed_widths = (
+            (int(raw_widths),)
+            if isinstance(raw_widths, int)
+            else tuple(sorted({int(w) for w in raw_widths}))
+        )
+    except TypeError:
+        installed_widths = ()
+    installed_widths = installed_widths or (4,)
+    min_depth = min(installed_widths) - 1
+    if int(speculative_depth) < min_depth:
+        # The bank compiles only the installed verify widths (depth + 1).
+        # A shallower draft otherwise pays the O(context) copy and memory
+        # twice, then runs eager anyway.
         if receipt is not None:
             receipt["reason"] = "depth_below_compiled_window"
+        many = len(installed_widths) > 1
         _note_demotion(
             "fixed_m4_lane_skipped",
-            "draft depth below 3: only verify width 4 has a compiled route",
+            f"draft depth below {min_depth}: only verify width{'s' if many else ''} "
+            f"{' and '.join(str(w) for w in installed_widths)} "
+            f"{'have' if many else 'has'} a compiled route",
         )
         return False
     fits = _qwen4_fixed_m4_lane_fits(
@@ -15836,7 +15851,9 @@ def generate_mtpk(
             elif (
                 qwen4_fixed_m4_compiled_verify
                 and compiled_verify_bank is not None
-                and verified_token_count == 4
+                and compiled_verify_bank.supports_fixed_verify_width(
+                    verified_token_count
+                )
             ):
                 verify_logits, verify_hidden, captures = (
                     compiled_verify_bank.forward_fixed_m4(

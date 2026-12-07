@@ -44,3 +44,6 @@ benchmark_outputs/
 .hf-home/
 .claude/
 .devspace/
+
+# Local native build of the engine (not shipped in git)
+mtplx/_engine*.so

@@ -43,11 +43,17 @@ def _collect(model_path: Path, prompt: str, tail_positions: int, greedy_tokens: 
     from mtplx.runtime import load
     from mtplx.sampling import SamplerConfig
 
+    from mtplx.qwen4_family import is_qwen4_family_model_type
+
     rt = load(model_path, mtp=True)
+    is_qwen4 = is_qwen4_family_model_type(getattr(rt.model, "model_type", None))
     ids = list(rt.tokenizer.encode(prompt))
     inputs = mx.array([ids])
     text_model = getattr(rt.model, "language_model", rt.model)
-    logits = text_model(inputs)
+    if is_qwen4:
+        logits = text_model(inputs, cache=rt.make_cache())
+    else:
+        logits = text_model(inputs)
     logits = logits[0, -tail_positions:, :].astype(mx.float32)
     mx.eval(logits)
     tail = np.array(logits)
@@ -58,7 +64,7 @@ def _collect(model_path: Path, prompt: str, tail_positions: int, greedy_tokens: 
         max_tokens=greedy_tokens,
         sampler=SamplerConfig(temperature=0.0, top_p=1.0, top_k=0),
         speculative_depth=3,
-        verify_strategy="capture_commit",
+        verify_strategy="batched" if is_qwen4 else "capture_commit",
         stop_token_ids=set(),
         seed=0,
     )

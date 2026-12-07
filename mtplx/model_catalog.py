@@ -702,7 +702,7 @@ def pack_identity_problem(path: str | Path, pack: CatalogModel) -> str | None:
 
 def catalog_model_for_repo(repo_id: str) -> CatalogModel | None:
     wanted = repo_id.strip().casefold()
-    for model in OFFICIAL_CATALOG:
+    for model in (*OFFICIAL_CATALOG, *LOCAL_PREVIEW_CATALOG):
         if model.hf_model_id.casefold() == wanted:
             return model
     return None
@@ -715,6 +715,87 @@ def repo_folder_identity_problem(path: str | Path, repo_id: str) -> str | None:
     return pack_identity_problem(path, pack) if pack is not None else None
 
 
+# Local preview packs: built and served on this machine, not yet published
+# and not yet in the app's officialCatalog (MTPLXModelOption.swift), so they
+# stay out of OFFICIAL_CATALOG (the SYNC PAIR) and out of
+# recommended_catalog_ids (no tier's first pick moves). Lookups by id, repo,
+# alias and folder name still resolve them, and available_models() offers
+# them after the recommended list when the Mac has the memory.
+#
+# Qwen4-35B-A3B (model_type qwen4_moe, served by the qwen4_exp family):
+# flash-next-optimized-speed recipe (4-bit g32 body, 8-bit attention/router/
+# shared expert, 4-bit g32 n-gram table streamed from SSD, 4-bit MTP head,
+# bf16 vision). The FP16 pack is the `mtplx forge fp16` cast sibling for
+# M1/M2 (gastonmorixe); other chips get the bf16 parent (Youssofal).
+QWEN4_35B_A3B_OFFER_MIN_GIB = 36
+LOCAL_PREVIEW_CATALOG: tuple[CatalogModel, ...] = (
+    CatalogModel(
+        id="qwen4-35b-a3b-optimized-speed",
+        display_name="Qwen 4 35B-A3B Optimized Speed",
+        detail=(
+            "Qwen 4 35B-A3B MoE (3B active) with native MTP and vision; "
+            "11.9 GiB n-gram table streams from SSD."
+        ),
+        hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed",
+        # Measured 37.44 GB / 34.87 GiB on disk, including the 12.80 GB
+        # SSD-streamed n-gram table and the vision tower.
+        size_bytes=37_443_000_000,
+        # Measured 22.9 GiB resident weights, 22.81 GiB MLX GPU peak on M1
+        # Ultra; the n-gram table streams from SSD.
+        peak_memory_gib=23.5,
+        recommended_tiers=frozenset({MODERN_TIER}),
+        aliases=(
+            "mtplx-qwen4-35b-a3b-optimized-speed",
+            "Qwen4 35B-A3B Optimized Speed",
+            "Qwen4-35B-A3B-MTPLX-Optimized-Speed",
+        ),
+    ),
+    CatalogModel(
+        id="qwen4-35b-a3b-optimized-speed-fp16",
+        display_name="Qwen 4 35B-A3B Optimized Speed FP16",
+        detail=(
+            "Qwen 4 35B-A3B MoE (3B active) with native MTP and vision; "
+            "11.9 GiB n-gram table streams from SSD. FP16 build for M1 and M2 Macs."
+        ),
+        hf_model_id="gastonmorixe/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16",
+        # Measured 37.44 GB / 34.87 GiB on disk (same pack bytes as parent,
+        # including the 12.80 GB SSD-streamed n-gram table); peak carried over.
+        size_bytes=37_443_000_000,
+        peak_memory_gib=23.5,
+        recommended_tiers=frozenset({LEGACY_TIER}),
+        aliases=(
+            "mtplx-qwen4-35b-a3b-optimized-speed-fp16",
+            "Qwen4 35B-A3B Optimized Speed FP16",
+            "Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16",
+        ),
+    ),
+)
+_QWEN4_35B_A3B_ID = "qwen4-35b-a3b-optimized-speed"
+
+# Every pack the CLI can resolve: the published catalog first, then the
+# local preview packs.
+ALL_CATALOG: tuple[CatalogModel, ...] = (*OFFICIAL_CATALOG, *LOCAL_PREVIEW_CATALOG)
+
+
+def local_preview_catalog_ids(
+    *,
+    memory_gib: float | None,
+    chip_tier: str,
+) -> list[str]:
+    """Local preview packs this Mac is offered, after the recommended list.
+
+    Qwen4-35B-A3B: from QWEN4_35B_A3B_OFFER_MIN_GIB (36 GiB),
+    the FP16 sibling on M1/M2, the bf16 parent elsewhere. Unknown memory
+    offers nothing, so the hardware-unknown fallback list stays as is.
+    """
+
+    if chip_tier == INTEL_TIER or memory_gib is None or memory_gib < QWEN4_35B_A3B_OFFER_MIN_GIB:
+        return []
+    if chip_tier == LEGACY_TIER:
+        return [f"{_QWEN4_35B_A3B_ID}-fp16"]
+    return [_QWEN4_35B_A3B_ID]
+
+
 # Flash-Next options on modern chips; Optimized Speed and Quality lead from
 # 256 GiB. Mirrors MTPLXModelOption.flashNextIDs.
 _FLASH_NEXT_IDS = (
@@ -725,7 +806,7 @@ _FLASH_NEXT_IDS = (
 
 
 def catalog_model_with_id(model_id: str) -> CatalogModel | None:
-    for model in OFFICIAL_CATALOG:
+    for model in ALL_CATALOG:
         if model.id == model_id:
             return model
     return None
@@ -748,7 +829,7 @@ def catalog_model_matching(ref: str | Path | None) -> CatalogModel | None:
     normalized = _normalized(text)
     basename = _normalized(Path(text).name)
     folder = Path(text).expanduser()
-    for model in OFFICIAL_CATALOG:
+    for model in ALL_CATALOG:
         candidates = {
             _normalized(model.id),
             _normalized(model.display_name),
@@ -899,6 +980,25 @@ def recommended_models(
         models = [
             model for model in models if memory_gib >= model.peak_memory_gib
         ]
+    return models
+
+
+def available_models(
+    *,
+    memory_gib: float | None,
+    chip_tier: str,
+) -> list[CatalogModel]:
+    """The recommended list, then the local preview packs that fit.
+
+    The first entry always equals :func:`default_catalog_model`: preview
+    packs only append, so no tier's first recommendation changes.
+    """
+
+    models = recommended_models(memory_gib=memory_gib, chip_tier=chip_tier)
+    for model_id in local_preview_catalog_ids(memory_gib=memory_gib, chip_tier=chip_tier):
+        model = catalog_model_with_id(model_id)
+        if model is not None and memory_gib is not None and memory_gib >= model.peak_memory_gib:
+            models.append(model)
     return models
 
 
@@ -1083,7 +1183,7 @@ def scan_installed_models(
         if model.catalog is not None:
             catalog_index = next(
                 index
-                for index, entry in enumerate(OFFICIAL_CATALOG)
+                for index, entry in enumerate(ALL_CATALOG)
                 if entry.id == model.catalog.id
             )
             return (0, catalog_index, model.root_index, model.name.lower())

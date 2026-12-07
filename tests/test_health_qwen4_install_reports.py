@@ -26,12 +26,53 @@ class _Text:
 
 def test_reports_are_collected_from_the_runtime() -> None:
     runtime = SimpleNamespace(
-        qwen4_m4_stage3_report={"installed": True, "route_kernel": {"installed": True, "layers": 48}},
-        _mtplx_qwen4_verify_glue={"qsa_rope": {"installed": True}, "qsa_rope_idx": {"installed": True}},
+        # Flash Next keeps upstream's one width: "rows" is the int 4.
+        qwen4_fixed_verify_report={"installed": True, "linear_layers": 36, "rows": 4},
+        qwen4_m4_stage3_report={
+            "installed": True,
+            "rows": 4,
+            "route_kernel": {"installed": True, "layers": 48},
+        },
+        _mtplx_qwen4_verify_glue={
+            "qsa_rope": {"installed": True},
+            "qsa_rope_idx": {"installed": True},
+        },
         model=_Text(),
     )
     reports = _qwen4_install_reports(SimpleNamespace(runtime=runtime))
+    assert reports["fixed_verify"] == {"installed": True, "linear_layers": 36, "rows": 4}
+    assert reports["m4_stage3"]["rows"] == 4
     assert reports["m4_stage3"]["route_kernel"]["layers"] == 48
+    assert reports["verify_glue"]["qsa_rope"]["installed"] is True
+    assert reports["ngram_prewarm"]["mode"] == "auto"
+
+
+def test_qwen4_moe_40_layer_reports_are_collected_from_the_runtime() -> None:
+    runtime = SimpleNamespace(
+        qwen4_fixed_verify_report={
+            "installed": True,
+            "layers": 40,
+            "verify_widths": [3, 4],
+        },
+        qwen4_m4_stage3_report={
+            "installed": True,
+            "layers": 40,
+            "rows": [3, 4],
+            "route_kernel": {"installed": True, "layers": 40},
+        },
+        _mtplx_qwen4_verify_glue={
+            "qsa_rope": {"installed": True},
+            "qsa_rope_idx": {"installed": True},
+        },
+        model=_Text(),
+    )
+    reports = _qwen4_install_reports(SimpleNamespace(runtime=runtime))
+    assert reports["fixed_verify"]["installed"] is True
+    assert reports["fixed_verify"]["layers"] == 40
+    assert reports["fixed_verify"]["verify_widths"] == [3, 4]
+    assert reports["m4_stage3"]["installed"] is True
+    assert reports["m4_stage3"]["layers"] == 40
+    assert reports["m4_stage3"]["route_kernel"]["layers"] == 40
     assert reports["verify_glue"]["qsa_rope"]["installed"] is True
     assert reports["ngram_prewarm"]["mode"] == "auto"
 

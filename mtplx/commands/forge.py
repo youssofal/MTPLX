@@ -32,7 +32,11 @@ from mtplx.gemma4_pair import (
     is_gemma4_pair_repo_id,
     resolve_gemma4_pair_paths,
 )
-from mtplx.metadata_scrub import scrub_json_documents, scrub_text_value
+from mtplx.metadata_scrub import (
+    scrub_json_documents,
+    scrub_runtime_metadata,
+    scrub_text_value,
+)
 from mtplx.mtp_patch import MTPContract
 from mtplx.version import __version__
 
@@ -1261,12 +1265,13 @@ def _cmd_build(args: Any, *, model_root: str | Path | None = None) -> int:
         atomic_write_json(destination / "config.json", config)
         if verification == "streaming":
             from mtplx.backends.descriptors import QWEN4_EXP_SAMPLER_DEFAULTS
+            from mtplx.commands.forge_qwen4_exp import qwen4_model_family
 
             # Do not calibrate, load the model, or reuse a source's serving stamp.
             runtime_metadata = {
                 "mtplx_version": __version__,
                 "arch_id": "qwen4-next",
-                "model_family": "qwen4_exp",
+                "model_family": qwen4_model_family(config) or "qwen4_exp",
                 "served_model_id": config["mtplx_quality"]["served_id"],
                 "mtp_depth_max": 3,
                 "recommended_profile": "turbo",
@@ -2611,12 +2616,59 @@ def _contract_calibration_prompts_path(raw: Any) -> Path:
     )
 
 
+def _recipe_mtp_group_size(
+    config: dict[str, Any],
+    recipe: dict[str, Any] | None = None,
+) -> int | None:
+    mtplx_recipe = config.get("mtplx_recipe")
+    if isinstance(mtplx_recipe, dict):
+        mtp_cfg = mtplx_recipe.get("mtp")
+        if isinstance(mtp_cfg, dict) and mtp_cfg.get("group_size") is not None:
+            try:
+                value = int(mtp_cfg["group_size"])
+                if value > 0:
+                    return value
+            except (TypeError, ValueError):
+                pass
+    if isinstance(recipe, dict) and recipe:
+        explicit = recipe.get("qwen4_mtp_group_size")
+        if explicit is not None:
+            try:
+                value = int(explicit)
+                if value > 0:
+                    return value
+            except (TypeError, ValueError):
+                pass
+        from mtplx.commands.forge_qwen4_exp import NAMED_RECIPES, qwen4_model_family
+
+        recipe_name = str(recipe.get("name") or "").strip()
+        is_qwen4_recipe = (
+            qwen4_model_family(config) is not None
+            or recipe_name in NAMED_RECIPES
+            or "qwen4_mtp_bits" in recipe
+        )
+        if is_qwen4_recipe and recipe.get("body_group_size") is not None:
+            try:
+                value = int(recipe["body_group_size"])
+                if value > 0:
+                    return value
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
 def _normalize_mtp_contract_for_config(
     contract: dict[str, Any] | None,
     config: dict[str, Any],
+    *,
+    recipe: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     base = MTPContract().with_metadata(contract, preserve_explicit=False)
-    return base.with_config_defaults(config).to_dict()
+    normalized = base.with_config_defaults(config).to_dict()
+    mtp_group = _recipe_mtp_group_size(config, recipe)
+    if mtp_group is not None and normalized.get("mtp_quant_group_size") in (None, 64):
+        normalized["mtp_quant_group_size"] = mtp_group
+    return normalized
 
 
 def _load_model_config_for_contract(model_path: Path | None) -> dict[str, Any]:
@@ -3284,15 +3336,13 @@ def _run_verify_family_serve(
                         or best.get("depth")
                         or 3
                     )
-                acceptance = best.get("acceptance_by_position") or []
+                acceptance = _acceptance_by_position_from_stats(best)
                 rows.append(
                     {
                         "depth": int(row_depth),
                         "tok_s": max(tok_s),
                         "tok_s_samples": tok_s,
-                        "acceptance_by_position": [
-                            float(value) for value in acceptance
-                        ],
+                        "acceptance_by_position": acceptance,
                         "generated_tokens": int(best.get("generated_tokens") or 0),
                         "lane": "family-serve",
                         "generation_mode": str(best.get("generation_mode") or mode),
@@ -3418,17 +3468,13 @@ def _verify_rows_from_tune_payload(payload: dict[str, Any]) -> list[dict[str, An
         tok_s = _as_float(row.get("tok_s") or row.get("decode_tok_s"))
         if tok_s is None:
             continue
-        acceptance = row.get("acceptance_by_depth") or row.get("acceptance_by_position") or []
+        acceptance = _acceptance_by_position_from_stats(row)
         rows.append(
             {
                 "depth": depth_value,
                 "tok_s": tok_s,
                 "multiplier_vs_ar": _as_float(row.get("multiplier_vs_ar")),
-                "acceptance_by_position": [
-                    float(value)
-                    for value in acceptance
-                    if isinstance(value, (int, float))
-                ],
+                "acceptance_by_position": acceptance,
                 "verify_time_s": float(row.get("verify_time_s") or row.get("elapsed_s") or 0.0),
                 "quality_passed": row.get("quality_passed"),
                 "hit_token_budget": row.get("hit_token_budget"),
@@ -3584,16 +3630,12 @@ def _verify_row_from_legacy_depth_row(row: dict[str, Any], *, depth: int) -> dic
     tok_s = _as_float(row.get("tok_s") or row.get("mtp_tok_s"))
     if tok_s is None:
         return None
-    acceptance = row.get("acceptance_by_depth") or row.get("acceptance_by_position") or []
+    acceptance = _acceptance_by_position_from_stats(row)
     return {
         "depth": int(depth),
         "tok_s": tok_s,
         "multiplier_vs_ar": _as_float(row.get("multiplier_vs_ar")),
-        "acceptance_by_position": [
-            float(value)
-            for value in acceptance
-            if isinstance(value, (int, float))
-        ],
+        "acceptance_by_position": acceptance,
         "verify_time_s": float(row.get("elapsed_s") or row.get("verify_time_s") or 0.0),
         "quality_passed": row.get("quality_passed"),
         "hit_token_budget": row.get("hit_token_budget"),
@@ -3609,18 +3651,12 @@ def _verify_row_from_mapping(row: dict[str, Any]) -> dict[str, Any] | None:
     tok_s = _as_float(row.get("tok_s") or row.get("decode_tok_s"))
     if tok_s is None:
         return None
-    acceptance = row.get("acceptance_by_position")
-    if acceptance is None:
-        acceptance = row.get("acceptance_by_depth")
+    acceptance = _acceptance_by_position_from_stats(row)
     return {
         "depth": int(depth),
         "tok_s": float(tok_s),
         "multiplier_vs_ar": _as_float(row.get("multiplier_vs_ar")),
-        "acceptance_by_position": [
-            float(value)
-            for value in acceptance or []
-            if isinstance(value, (int, float))
-        ],
+        "acceptance_by_position": acceptance,
         "verify_time_s": float(row.get("verify_time_s") or row.get("elapsed_s") or 0.0),
         "quality_passed": row.get("quality_passed"),
         "hit_token_budget": row.get("hit_token_budget"),
@@ -3827,9 +3863,59 @@ def _verification_predates_forge(runtime: dict[str, Any] | None) -> bool:
 
 
 _PROFILE_NAMES = frozenset({"stable", "sustained", "turbo"})
+_QWEN4_SAMPLER_DEFAULTS: dict[str, Any] = {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0,
+}
 
 
-def _recommended_profile_stamp(model_path: Path, *, best_depth: int, recipe: dict[str, Any] | None = None) -> str:
+def _is_qwen4_speed_pack(
+    model_path: Path,
+    config: dict[str, Any],
+    *,
+    recipe: dict[str, Any] | None = None,
+    branded_name: str = "",
+) -> bool:
+    """True for Qwen4 (``qwen4_moe`` / ``qwen4_exp``) Optimized-Speed packs (including ``-FP16``)."""
+
+    from mtplx.commands.forge_qwen4_exp import (
+        QWEN4_35B_SPEED_RECIPE,
+        SPEED_RECIPE,
+        qwen4_model_family,
+    )
+
+    if qwen4_model_family(config) not in {"qwen4_moe", "qwen4_exp"}:
+        return False
+    mtplx_recipe = config.get("mtplx_recipe")
+    recipe_names = {
+        str((recipe or {}).get("name") or "").strip().lower(),
+        str(mtplx_recipe.get("name") or "").strip().lower()
+        if isinstance(mtplx_recipe, dict)
+        else "",
+    }
+    speed_recipe_names = {
+        SPEED_RECIPE,
+        QWEN4_35B_SPEED_RECIPE,
+        "qwen4-optimized-speed",
+    }
+    return bool(
+        recipe_names & speed_recipe_names
+        or "optimized-speed" in model_path.name.lower()
+        or "optimized-speed" in branded_name.lower()
+    )
+
+
+def _recommended_profile_stamp(
+    model_path: Path,
+    *,
+    best_depth: int,
+    recipe: dict[str, Any] | None = None,
+    branded_name: str = "",
+) -> str:
     """Profile per-model launch resolution will actually pick for this artifact.
 
     A recipe may say it itself (``recommended_profile``).  The per-model
@@ -3854,6 +3940,31 @@ def _recommended_profile_stamp(model_path: Path, *, best_depth: int, recipe: dic
     declared = str((recipe or {}).get("recommended_profile") or "").strip().lower()
     if declared in _PROFILE_NAMES:
         return declared
+    from mtplx.commands.forge_qwen4_exp import (
+        QWEN4_35B_SPEED_RECIPE,
+        SPEED_RECIPE,
+    )
+
+    config = _load_model_config_for_contract(model_path)
+    mtplx_recipe = config.get("mtplx_recipe")
+    recipe_names = {
+        str((recipe or {}).get("name") or "").strip().lower(),
+        str(mtplx_recipe.get("name") or "").strip().lower()
+        if isinstance(mtplx_recipe, dict)
+        else "",
+    }
+    speed_recipe_names = {
+        SPEED_RECIPE,
+        QWEN4_35B_SPEED_RECIPE,
+        "qwen4-optimized-speed",
+    }
+    if recipe_names & speed_recipe_names or _is_qwen4_speed_pack(
+        model_path,
+        config,
+        recipe=recipe,
+        branded_name=branded_name,
+    ):
+        return "turbo"
     from mtplx.commands.public import resolved_default_profile_name_for_ref
 
     return resolved_default_profile_name_for_ref(model_path)
@@ -3906,7 +4017,7 @@ def _stamp_runtime_metadata(
     # How calibration chose (or kept) the contract; the normalized contract
     # below carries only the contract fields.
     calibration = mtp_contract.get("calibration") if isinstance(mtp_contract, dict) else None
-    mtp_contract = _normalize_mtp_contract_for_config(mtp_contract, config)
+    mtp_contract = _normalize_mtp_contract_for_config(mtp_contract, config, recipe=recipe)
     inspection = None
     try:
         inspection = inspect_model(model_path)
@@ -3921,26 +4032,45 @@ def _stamp_runtime_metadata(
     )
     metadata["mtplx_version"] = __version__
     metadata.setdefault("arch_id", _arch_id_from_config(config, inspection))
+    from mtplx.commands.forge_qwen4_exp import qwen4_model_family
+
+    model_family = qwen4_model_family(config)
+    if model_family is not None:
+        metadata.setdefault("model_family", model_family)
     metadata["mtp_depth_max"] = max(verified_depth_max, int(metadata.get("mtp_depth_max") or 0))
-    metadata.setdefault(
-        "recommended_profile",
-        _recommended_profile_stamp(model_path, best_depth=best_depth, recipe=recipe),
+    recommended_profile = _recommended_profile_stamp(
+        model_path,
+        best_depth=best_depth,
+        recipe=recipe,
+        branded_name=branded_name,
     )
+    # Keep a profile that is already stamped (it can be a measured choice);
+    # stamp the recipe/derived profile only when none is set.
+    metadata.setdefault("recommended_profile", recommended_profile)
     _stamp_verified_depth_default(metadata, best_depth=best_depth)
     # Stamp the FAMILY's sampler law, not a fixed 0.6 — the Qwen3.8/Qwen4
     # families serve at temperature 1.0, and a contract advertising 0.6
     # would mis-sample every client that honors it (the 27B misattribution
     # class). Unknown families keep the historical default.
-    try:
-        from mtplx.backends.descriptors import sampler_defaults_for_model
+    if model_family in {"qwen4_moe", "qwen4_exp"}:
+        merged_sampler = dict(_QWEN4_SAMPLER_DEFAULTS)
+        existing_sampler = metadata.get("sampler")
+        if isinstance(existing_sampler, dict):
+            for key, value in existing_sampler.items():
+                if value is not None:
+                    merged_sampler[key] = value
+        metadata["sampler"] = merged_sampler
+    else:
+        try:
+            from mtplx.backends.descriptors import sampler_defaults_for_model
 
-        family_sampler = sampler_defaults_for_model(
-            model_ref=str(model_path),
-            inspection=inspection.to_dict() if inspection is not None else None,
-        ).to_dict()
-    except Exception:
-        family_sampler = {"temperature": 0.6, "top_p": 0.95, "top_k": 20}
-    metadata.setdefault("sampler", family_sampler)
+            family_sampler = sampler_defaults_for_model(
+                model_ref=str(model_path),
+                inspection=inspection.to_dict() if inspection is not None else None,
+            ).to_dict()
+        except Exception:
+            family_sampler = {"temperature": 0.6, "top_p": 0.95, "top_k": 20}
+        metadata.setdefault("sampler", family_sampler)
     metadata["verified_on"] = {
         "timestamp": _now_iso(),
         "hardware": platform.platform(),
@@ -3954,6 +4084,9 @@ def _stamp_runtime_metadata(
         metadata["min_engine_version"] = config["mtplx_quality"]["min_engine_version"]
         metadata["served_model_id"] = config["mtplx_quality"]["served_id"]
     _stamp_forge_local_public_model_id(metadata, model_path=model_path, branded_name=branded_name)
+    public_id = metadata.get("public_model_id")
+    if isinstance(public_id, str) and public_id.strip():
+        metadata.setdefault("served_model_id", public_id.strip())
     metadata.setdefault("exactness_baseline", {})
     speed_evidence = _speed_evidence(rows)
     artifact_fingerprint = _verification_artifact_fingerprint(model_path)
@@ -4312,10 +4445,17 @@ def _cmd_publish(args: Any) -> int:
         finished=False,
     )
     started = time.monotonic()
+    uploaded_at = _now_iso()
     # Local metadata keeps the paths forge read and wrote: useful on this
     # machine, a home directory anywhere else. The folder goes up without the
-    # documents that carry them and scrubbed copies follow in their place.
+    # documents that carry them and without mtplx_runtime.json, which is staged
+    # with published role/repo metadata and scrubbed before upload.
     scrubbed = scrub_json_documents(local)
+    scrubbed_by_name = {document.name: document for document in scrubbed}
+    runtime_path = local / "mtplx_runtime.json"
+    ignore_patterns = [document.name for document in scrubbed]
+    if runtime_path.is_file() and "mtplx_runtime.json" not in scrubbed_by_name:
+        ignore_patterns.append("mtplx_runtime.json")
     _err(f"[forge] uploading {local}")
     upload_result = api.upload_folder(
         folder_path=str(local),
@@ -4323,10 +4463,12 @@ def _cmd_publish(args: Any) -> int:
         repo_type="model",
         token=token,
         commit_message="Publish MTPLX forged model",
-        ignore_patterns=[document.name for document in scrubbed],
+        ignore_patterns=ignore_patterns,
     )
     revision = _revision_from_upload_result(upload_result)
     for document in scrubbed:
+        if document.name == "mtplx_runtime.json":
+            continue
         _err(f"[forge] {document.name}: {len(document.leaks)} local path(s) scrubbed before upload")
         document_result = api.upload_file(
             path_or_fileobj=document.payload,
@@ -4349,6 +4491,34 @@ def _cmd_publish(args: Any) -> int:
             commit_message="Update MTPLX Forge README",
         )
         revision = _revision_from_upload_result(readme_result) or revision
+    if runtime_path.is_file():
+        runtime_scrubbed = scrubbed_by_name.get("mtplx_runtime.json")
+        if runtime_scrubbed is not None:
+            _err(
+                f"[forge] mtplx_runtime.json: {len(runtime_scrubbed.leaks)} local path(s) scrubbed before upload"
+            )
+        published_runtime = scrub_runtime_metadata(
+            _published_runtime_document(
+                _load_json(runtime_path),
+                repo=args.repo,
+                revision=revision or "",
+                visibility=args.visibility,
+                license_spdx=args.license,
+                uploaded_at=uploaded_at,
+            )
+        )
+        runtime_payload = (
+            json.dumps(published_runtime, indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8")
+        runtime_result = api.upload_file(
+            path_or_fileobj=runtime_payload,
+            path_in_repo="mtplx_runtime.json",
+            repo_id=args.repo,
+            repo_type="model",
+            token=token,
+            commit_message="Publish mtplx_runtime.json without local paths",
+        )
+        revision = _revision_from_upload_result(runtime_result) or revision
     try:
         info = api.model_info(repo_id=args.repo, token=token)
         revision = str(getattr(info, "sha", None) or revision or "")
@@ -4360,6 +4530,7 @@ def _cmd_publish(args: Any) -> int:
         revision=revision,
         visibility=args.visibility,
         license_spdx=args.license,
+        uploaded_at=uploaded_at,
     )
     elapsed = max(0.001, time.monotonic() - started)
     _write_publish(
@@ -4563,6 +4734,31 @@ def _read_runtime(path: Path) -> dict[str, Any] | None:
         return None
 
 
+def _published_runtime_document(
+    runtime: dict[str, Any],
+    *,
+    repo: str,
+    revision: str,
+    visibility: str,
+    license_spdx: str,
+    uploaded_at: str | None = None,
+) -> dict[str, Any]:
+    updated = dict(runtime)
+    updated["artifact_role"] = "published"
+    updated["published_to_hf"] = repo
+    provenance = updated.get("forge_provenance")
+    provenance = dict(provenance) if isinstance(provenance, dict) else {}
+    provenance["published_to_hf"] = {
+        "repo": repo,
+        "revision": revision or None,
+        "visibility": visibility,
+        "license_spdx": license_spdx,
+        "uploaded_at": uploaded_at or _now_iso(),
+    }
+    updated["forge_provenance"] = provenance
+    return updated
+
+
 def _update_published_runtime(
     local: Path,
     *,
@@ -4570,23 +4766,21 @@ def _update_published_runtime(
     revision: str,
     visibility: str,
     license_spdx: str,
+    uploaded_at: str | None = None,
 ) -> None:
     runtime_path = local / "mtplx_runtime.json"
     if not runtime_path.exists():
         return
     runtime = _load_json(runtime_path)
-    provenance = runtime.get("forge_provenance")
-    if not isinstance(provenance, dict):
-        provenance = {}
-    provenance["published_to_hf"] = {
-        "repo": repo,
-        "revision": revision or None,
-        "visibility": visibility,
-        "license_spdx": license_spdx,
-        "uploaded_at": _now_iso(),
-    }
-    runtime["forge_provenance"] = provenance
-    atomic_write_json(runtime_path, runtime)
+    updated = _published_runtime_document(
+        runtime,
+        repo=repo,
+        revision=revision,
+        visibility=visibility,
+        license_spdx=license_spdx,
+        uploaded_at=uploaded_at,
+    )
+    atomic_write_json(runtime_path, updated)
 
 
 def _revision_from_upload_result(result: Any) -> str | None:
@@ -4746,6 +4940,34 @@ def _sum(values: Iterable[float | None]) -> float | None:
     if not clean:
         return None
     return sum(clean)
+
+
+def _acceptance_by_position_from_stats(stats: dict[str, Any] | None) -> list[float]:
+    if not isinstance(stats, dict):
+        return []
+    for key in ("acceptance_by_position", "acceptance_by_depth"):
+        raw = stats.get(key)
+        if isinstance(raw, list) and raw:
+            values = [
+                float(value)
+                for value in raw
+                if isinstance(value, (int, float)) and not isinstance(value, bool)
+            ]
+            if values:
+                return values
+    accepted = stats.get("accepted_by_depth")
+    drafted = stats.get("drafted_by_depth")
+    if isinstance(accepted, list) and isinstance(drafted, list) and accepted and drafted:
+        rates: list[float] = []
+        for acc, dr in zip(accepted, drafted, strict=False):
+            acc_value = _as_float(acc)
+            dr_value = _as_float(dr)
+            if acc_value is None or dr_value is None or dr_value <= 0:
+                rates.append(0.0)
+            else:
+                rates.append(round(acc_value / dr_value, 6))
+        return rates
+    return []
 
 
 def _rate_lists(accepted: Iterable[Any], drafted: Iterable[Any]) -> list[float | None]:

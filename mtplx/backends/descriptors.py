@@ -533,6 +533,64 @@ QWEN4_EXP_REASONING_CODEC = ReasoningCodec(
     # in-client effort picker still offers xhigh per request.
     default_agent_effort="medium",
 )
+# The Qwen4 open series (Qwen/Qwen4-35B-A3B, model_type qwen4_moe) rides the
+# Flash-Next trunk and family key, but NOT its chat template: the qwen4_moe
+# template accepts xhigh/high/low/off and raise_exceptions on anything else,
+# so Flash-Next's "medium" (the agent default) broke every render. "off" is
+# not an effort level here: it is what the template derives from
+# enable_thinking=false, and the server reaches it through the thinking mode
+# (REASONING_EFFORT_LEVELS has no "off"). Default "high" is the template's own
+# fallback when no effort is passed. The agent lane stays on "high" too: the
+# 2026-08-28 receipt that moved Flash-Next agents off xhigh measured the
+# middle tier, and "high" is this template's middle tier. "low" has no
+# coding-quality receipt on this model yet.
+QWEN4_MOE_REASONING_CODEC = ReasoningCodec(
+    parser="qwen3",
+    display_name="Qwen think tags",
+    default_mode="auto",
+    effort_levels=("xhigh", "high", "low"),
+    default_effort="high",
+    default_agent_effort="high",
+)
+# Qwen4 open-series names: "Qwen4-35B-A3B", "mtplx-qwen4-35b-a3b-...". A size
+# token right after the version keeps Flash-Next names (no "qwen4-<N>b") out.
+_QWEN4_MOE_NAME_MARKER = re.compile(r"qwen[._-]?4[._-]\d+(?:\.\d+)?b")
+_QWEN4_MOE_MODEL_TYPES = frozenset({"qwen4_moe", "qwen4_moe_text"})
+
+
+@lru_cache(maxsize=64)
+def _config_model_types(model_ref: str) -> tuple[str, ...]:
+    """Top-level and text_config model_type of a local pack's config.json."""
+    try:
+        path = Path(model_ref).expanduser() / "config.json"
+        if not path.is_file():
+            return ()
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return ()
+    if not isinstance(data, dict):
+        return ()
+    types = [data.get("model_type")]
+    text = data.get("text_config")
+    if isinstance(text, dict):
+        types.append(text.get("model_type"))
+    return tuple(str(value or "").strip().lower() for value in types if value)
+
+
+def _is_qwen4_moe(model_ref: str | None, inspection: dict[str, Any] | None) -> bool:
+    """True for a Qwen4 open-series (qwen4_moe) model inside the qwen4_exp family."""
+    if model_ref and _QWEN4_MOE_MODEL_TYPES.intersection(
+        _config_model_types(str(model_ref))
+    ):
+        return True
+    text = _text_markers(model_ref, inspection)
+    if model_ref:
+        text += " " + " ".join(_artifact_family_texts(str(model_ref)))
+    if "qwen4_moe" in text or "qwen4moe" in text:
+        return True
+    return bool(_QWEN4_MOE_NAME_MARKER.search(text))
+
+
 QWEN3_8_DRAFT_SEMANTICS = DraftSemantics(
     request_field="depth",
     display_label="Draft depth",
@@ -1453,6 +1511,8 @@ def reasoning_policy_for_model(
             return BONSAI2_REASONING_CODEC
         return QWEN3_8_REASONING_CODEC
     if family == "qwen4_exp":
+        if _is_qwen4_moe(model_ref, inspection):
+            return QWEN4_MOE_REASONING_CODEC
         return QWEN4_EXP_REASONING_CODEC
     if family in {"qwen3_5", "qwen3_6"}:
         return QWEN3_NEXT_DESCRIPTOR.reasoning_codec

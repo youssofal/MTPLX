@@ -32,8 +32,25 @@ from .rope_origin import RotaryOrigin, as_rope_delta, stamp_rope_delta
 # "proven" flips after the first dispatch evaluated cleanly on this GPU;
 # "retired" holds the one-line reason after a dispatch failure, and the lane
 # stays on the eager verifier for the life of the process.
-_FIXED_M4_LANE: dict[str, Any] = {"proven": False, "retired": None}
+# The guard is per verify width: "proven" is width 4 (upstream's one width),
+# "proven_widths" holds every other width that dispatched cleanly.
+_FIXED_M4_LANE: dict[str, Any] = {"proven": False, "proven_widths": set(), "retired": None}
 _MISSING = object()
+
+
+def _fixed_m4_width_proven(width: int) -> bool:
+    """True once a dispatch at ``width`` rows evaluated cleanly in this process."""
+
+    if int(width) == 4:
+        return bool(_FIXED_M4_LANE["proven"])
+    return int(width) in _FIXED_M4_LANE.setdefault("proven_widths", set())
+
+
+def _mark_fixed_m4_width_proven(width: int) -> None:
+    if int(width) == 4:
+        _FIXED_M4_LANE["proven"] = True
+    else:
+        _FIXED_M4_LANE.setdefault("proven_widths", set()).add(int(width))
 
 
 def fixed_m4_lane_retired_reason() -> str | None:
@@ -830,6 +847,8 @@ class TensorOffsetQSACache:
         compress_ratio: int,
         rows_gather: bool = False,
         rows_gather_kv_m4: Any,
+        rows_gather_kv_by_rows: dict[int, Any] | None = None,
+        verify_widths: tuple[int, ...] = (3, 4),
         rows_gather_enabled: bool = False,
         rows_gather_min_context: int = 0,
         fused_rows_gather_kv_m4: bool = False,
@@ -844,7 +863,17 @@ class TensorOffsetQSACache:
         self.ratio = max(1, int(compress_ratio))
         self.step = int(getattr(kv, "step", 256))
         self.fixed_rows_gather = bool(rows_gather)
-        self.rows_gather_kv_m4 = rows_gather_kv_m4
+        self.verify_widths = tuple(sorted({int(w) for w in verify_widths}))
+        self.rows_gather_kv_by_rows = (
+            dict(rows_gather_kv_by_rows)
+            if rows_gather_kv_by_rows is not None
+            else {}
+        )
+        self.rows_gather_kv_m4 = (
+            self.rows_gather_kv_by_rows.get(4, rows_gather_kv_m4)
+            if self.rows_gather_kv_by_rows
+            else rows_gather_kv_m4
+        )
         self.rows_gather_enabled = bool(rows_gather_enabled)
         self.rows_gather_min_context = max(0, int(rows_gather_min_context))
         self.fused_rows_gather_kv_m4 = bool(fused_rows_gather_kv_m4)
@@ -862,6 +891,40 @@ class TensorOffsetQSACache:
         # "copied" when it padded or cut them into new arrays; None for a bank
         # built directly (a shadow twin, a test).
         self.promotion: str | None = None
+
+    @staticmethod
+    def _bind_fused_rows_gather_kv(
+        capacity: int,
+        *,
+        kv_keys: mx.array,
+        ratio: int,
+        indexer_budget: int | None,
+        verify_widths: tuple[int, ...] = (3, 4),
+    ) -> dict[int, Any]:
+        from .kernels.qwen4_qsa_m4_fused_kv_gather import (
+            bind_qwen4_qsa_m4_fused_kv_gather,
+        )
+
+        h_kv = int(kv_keys.shape[1])
+        head_dim = int(kv_keys.shape[3])
+        budget = (
+            int(indexer_budget)
+            if indexer_budget is not None and int(indexer_budget) > 0
+            else 2048
+        )
+        selected = budget + int(ratio)
+        dtype = kv_keys.dtype
+        return {
+            int(r): bind_qwen4_qsa_m4_fused_kv_gather(
+                capacity=capacity,
+                rows=int(r),
+                h_kv=h_kv,
+                selected=selected,
+                head_dim=head_dim,
+                dtype=dtype,
+            )
+            for r in verify_widths
+        }
 
     @property
     def rope_delta(self) -> mx.array | None:
@@ -1032,9 +1095,10 @@ class TensorOffsetQSACache:
         raw = cls._fixed_bank(entry.raw_keys, raw_capacity, 1)
         pooled = cls._fixed_bank(entry.pooled, pooled_capacity, 1)
         rows_gather_kv_m4 = entry.rows_gather_kv_m4
+        rows_gather_kv_by_rows: dict[int, Any] | None = None
+        verify_widths = (3, 4)
         fused_rows_gather_kv_m4 = _env_enabled("MTPLX_QSA_M4_FUSED_KV_GATHER")
         if fused_rows_gather_kv_m4:
-            expected_shape = (1, 2, raw_capacity, 256)
             if not _env_enabled("MTPLX_QWEN4_FIXED_M4_VERIFY"):
                 raise RuntimeError(
                     "QSA fused K/V gather requires the fixed-M4 verifier"
@@ -1044,23 +1108,29 @@ class TensorOffsetQSACache:
                     "QSA fused K/V gather requires the fixed rows-gather ratio-4 lane"
                 )
             if (
-                tuple(kv.keys.shape) != expected_shape
-                or tuple(kv.values.shape) != expected_shape
-                or kv.keys.dtype != mx.bfloat16
-                or kv.values.dtype != mx.bfloat16
+                len(kv.keys.shape) != 4
+                or tuple(kv.keys.shape) != tuple(kv.values.shape)
+                or int(kv.keys.shape[0]) != 1
+                or int(kv.keys.shape[2]) != raw_capacity
+                or int(kv.keys.shape[1]) <= 0
+                or int(kv.keys.shape[3]) <= 0
+                or int(kv.keys.shape[3]) % 4 != 0
+                or kv.keys.dtype not in (mx.bfloat16, mx.float16)
+                or kv.keys.dtype != kv.values.dtype
             ):
                 raise RuntimeError(
-                    "QSA fused K/V gather requires BF16 "
-                    "[1,2,capacity,256] cache ownership"
+                    "QSA fused K/V gather requires BF16/FP16 "
+                    "[1,h_kv,capacity,head_dim] cache ownership"
                 )
             if rows_gather:
-                from .kernels.qwen4_qsa_m4_fused_kv_gather import (
-                    bind_qwen4_qsa_m4_fused_kv_gather,
+                rows_gather_kv_by_rows = cls._bind_fused_rows_gather_kv(
+                    raw_capacity,
+                    kv_keys=kv.keys,
+                    ratio=ratio,
+                    indexer_budget=indexer_budget,
+                    verify_widths=verify_widths,
                 )
-
-                rows_gather_kv_m4 = bind_qwen4_qsa_m4_fused_kv_gather(
-                    capacity=raw_capacity
-                )
+                rows_gather_kv_m4 = rows_gather_kv_by_rows.get(4, rows_gather_kv_m4)
 
         bank = cls(
             kv,
@@ -1069,6 +1139,8 @@ class TensorOffsetQSACache:
             compress_ratio=ratio,
             rows_gather=rows_gather,
             rows_gather_kv_m4=rows_gather_kv_m4,
+            rows_gather_kv_by_rows=rows_gather_kv_by_rows,
+            verify_widths=verify_widths,
             rows_gather_enabled=rows_gather_enabled,
             rows_gather_min_context=rows_gather_min_context,
             fused_rows_gather_kv_m4=fused_rows_gather_kv_m4,
@@ -1247,12 +1319,15 @@ class TensorOffsetQSACache:
         self.kv._granted = True
         self.kv.growth_after_grant = False
         if self.fixed_rows_gather and self.fused_rows_gather_kv_m4:
-            from .kernels.qwen4_qsa_m4_fused_kv_gather import (
-                bind_qwen4_qsa_m4_fused_kv_gather,
+            self.rows_gather_kv_by_rows = self._bind_fused_rows_gather_kv(
+                raw_capacity,
+                kv_keys=self.kv.keys,
+                ratio=self.ratio,
+                indexer_budget=self.indexer_budget,
+                verify_widths=self.verify_widths,
             )
-
-            self.rows_gather_kv_m4 = bind_qwen4_qsa_m4_fused_kv_gather(
-                capacity=raw_capacity
+            self.rows_gather_kv_m4 = self.rows_gather_kv_by_rows.get(
+                4, self.rows_gather_kv_m4
             )
         return True
 
@@ -1267,12 +1342,15 @@ class TensorOffsetQSACache:
             return False
         self.fixed_rows_gather = True
         if self.fused_rows_gather_kv_m4:
-            from .kernels.qwen4_qsa_m4_fused_kv_gather import (
-                bind_qwen4_qsa_m4_fused_kv_gather,
+            self.rows_gather_kv_by_rows = self._bind_fused_rows_gather_kv(
+                self.capacity,
+                kv_keys=self.kv.keys,
+                ratio=self.ratio,
+                indexer_budget=self.indexer_budget,
+                verify_widths=self.verify_widths,
             )
-
-            self.rows_gather_kv_m4 = bind_qwen4_qsa_m4_fused_kv_gather(
-                capacity=self.capacity
+            self.rows_gather_kv_m4 = self.rows_gather_kv_by_rows.get(
+                4, self.rows_gather_kv_m4
             )
         return True
 
@@ -2887,6 +2965,46 @@ class CompiledVerifyBank:
 
         return () if self._rope_delta is None else (self._rope_delta,)
 
+    def _fixed_verify_widths(
+        self, dispatch: dict[str, Any] | None = None
+    ) -> tuple[int, ...]:
+        active = self._fixed_m4_dispatch if dispatch is None else dispatch
+        if active is not None:
+            widths = active.get("verify_widths")
+            if widths is not None:
+                return tuple(widths)
+        return (4,)
+
+    def supports_fixed_verify_width(self, width: int) -> bool:
+        """True when the installed fixed-verify replay owns a compiled program for ``width``."""
+
+        dispatch = self._fixed_m4_dispatch
+        if dispatch is None:
+            return False
+        return int(width) in self._fixed_verify_widths(dispatch)
+
+    def _resolve_install_verify_widths(
+        self, verify_widths: tuple[int, ...] | None
+    ) -> tuple[int, ...]:
+        if verify_widths is not None:
+            raw = verify_widths
+        else:
+            raw = getattr(self.runtime, "qwen4_fixed_verify_widths", None)
+            if raw is None:
+                report = getattr(self.runtime, "qwen4_fixed_verify_report", None)
+                rows = report.get("rows") if isinstance(report, dict) else None
+                # Upstream's one-width lane: an int "rows" or no report is (4,).
+                raw = rows if rows is not None else (4,)
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            widths = (int(raw),)
+        else:
+            widths = tuple(sorted({int(w) for w in raw}))
+        if not widths or widths[0] < 1 or widths[-1] > 8:
+            raise ValueError(
+                f"qwen4 fixed-verify widths must be within 1..8; got {raw!r}"
+            )
+        return widths
+
     def install_fixed_m4(
         self,
         cache: Any,
@@ -2894,8 +3012,9 @@ class CompiledVerifyBank:
         prompt_ids,
         hidden_variant: str | None,
         rope_delta: mx.array | int | None = None,
+        verify_widths: tuple[int, ...] | None = None,
     ) -> None:
-        """Install the exact Qwen4 physical-M4 replay once after prefill.
+        """Install the exact Qwen4 physical-M3/M4 replay once after prefill.
 
         ``rope_delta`` admits an image request: every QSA bank of the cache
         rotates at ``offset + rope_delta`` and the replayed graph takes the
@@ -2911,19 +3030,23 @@ class CompiledVerifyBank:
                 "MTPLX_COMPILED_VERIFY=parity2 compares every round against the "
                 "eager verifier"
             )
+        widths = self._resolve_install_verify_widths(verify_widths)
+        max_width = max(widths)
         self._adopt_rope_delta(rope_delta)
 
-        class _M4Shape:
-            shape = (1, 4)
+        class _VerifyShape:
+            shape = (1, max_width)
 
-        reason = self._fallback_reason(_M4Shape(), cache, True)
+        reason = self._fallback_reason(_VerifyShape(), cache, True)
         if reason is not None:
             raise RuntimeError(f"qwen4 fixed-M4 installation refused: {reason}")
-        bucket = self._resolve_bucket(cache, 4)
-        if bucket != 0:
-            raise RuntimeError(
-                f"qwen4 fixed-M4 installation requires dense state; bucket={bucket}"
-            )
+        for width in widths:
+            bucket = self._resolve_bucket(cache, width)
+            if bucket != 0:
+                raise RuntimeError(
+                    "qwen4 fixed-M4 installation requires dense state; "
+                    f"width={width} bucket={bucket}"
+                )
         self._ensure_shadow(cache)
         state_plan = tuple(
             (kind, cache[idx], n_leaves)
@@ -2943,8 +3066,13 @@ class CompiledVerifyBank:
         if self.capacity_plan is not None:
             self.capacity_plan.bucket = self.fixed_m4_capacity_bucket
         route_key = int(all(entry.fixed_rows_gather for entry in qsa_entries))
-        key = self._verify_key(4, hidden_variant, route_key)
-        fn = self._verify_program(key, 4, hidden_variant)
+        programs: dict[int, tuple[Any, Any]] = {}
+        for width in widths:
+            key = self._verify_key(width, hidden_variant, route_key)
+            fn_w = self._verify_program(key, width, hidden_variant)
+            programs[width] = (fn_w, self._program_hosts.get(key))
+        primary_width = 4 if 4 in programs else max_width
+        fn, host = programs[primary_width]
         pending_route_thresholds = tuple(
             entry.rows_gather_min_context
             for entry in qsa_entries
@@ -2976,7 +3104,10 @@ class CompiledVerifyBank:
             "fused_m4"
             if any(
                 kind == VERIFY_SPEC_KIND_QSA
-                and entry.rows_gather_kv_m4 is not _qsa_stock_rows_gather_kv
+                and (
+                    entry.rows_gather_kv_m4 is not _qsa_stock_rows_gather_kv
+                    or bool(getattr(entry, "rows_gather_kv_by_rows", None))
+                )
                 for kind, entry, _n in state_plan
             )
             else "stock"
@@ -2996,7 +3127,9 @@ class CompiledVerifyBank:
         )
         self._fixed_m4_dispatch = {
             "fn": fn,
-            "host": self._program_hosts.get(key),
+            "host": host,
+            "programs": programs,
+            "verify_widths": widths,
             "prepare_aux": prepare_aux,
             "aux_route": aux_route,
             "aux_inputs": aux_inputs,
@@ -3130,7 +3263,7 @@ class CompiledVerifyBank:
         dispatch = self._fixed_m4_dispatch
         if dispatch is None:
             return
-        window = 4
+        window = max(4, max(self._fixed_verify_widths(dispatch)))
         if int(copy_window) > window and all(
             entry.fixed_rows_gather for entry in dispatch["qsa_entries"]
         ):
@@ -3176,8 +3309,9 @@ class CompiledVerifyBank:
             else dispatch["qsa_entries"][0].size()
         )
         window_tokens = int(window_tokens)
+        headroom = max(4, max(self._fixed_verify_widths(dispatch)))
         required_end = logical_start + (
-            window_tokens if final_capture else max(4, window_tokens)
+            window_tokens if final_capture else max(headroom, window_tokens)
         )
         # Follow the parent's grants independently of the larger allocation.
         # A rejection trims the offset, not these already granted widths.
@@ -3333,9 +3467,15 @@ class CompiledVerifyBank:
         self._shadow_signature = None
         self._ensure_shadow(cache)
         route_key = int(all(entry.fixed_rows_gather for entry in qsa_entries))
-        key = self._verify_key(4, dispatch["hidden_variant"], route_key)
-        dispatch["fn"] = self._verify_program(key, 4, dispatch["hidden_variant"])
-        dispatch["host"] = self._program_hosts.get(key)
+        widths = self._fixed_verify_widths(dispatch)
+        programs: dict[int, tuple[Any, Any]] = {}
+        for width in widths:
+            key = self._verify_key(width, dispatch["hidden_variant"], route_key)
+            fn_w = self._verify_program(key, width, dispatch["hidden_variant"])
+            programs[width] = (fn_w, self._program_hosts.get(key))
+        primary_width = 4 if 4 in programs else max(widths)
+        dispatch["programs"] = programs
+        dispatch["fn"], dispatch["host"] = programs[primary_width]
         dispatch["capacity"] = min(entry.capacity for entry in qsa_entries)
         if capacity_changed:
             dispatch["growth_tokens"] = next_growth_tokens
@@ -3350,6 +3490,7 @@ class CompiledVerifyBank:
                 "fused_m4"
                 if any(
                     entry.rows_gather_kv_m4 is not _qsa_stock_rows_gather_kv
+                    or bool(getattr(entry, "rows_gather_kv_by_rows", None))
                     for entry in qsa_entries
                 )
                 else "stock"
@@ -3359,17 +3500,20 @@ class CompiledVerifyBank:
     def _fixed_m4_program(self, width: int):
         """The installed replay's compiled step for ``width`` rows, and its trace host.
 
-        Four rows is the verify round's program, bound at install and at every
-        capacity or route transition. Any other width (a copy window) is the
-        same verify step traced at that width: the same state plan, capture
-        layout, auxiliary and rotary inputs, keyed like the four-row program
-        on the route, so it is shared by every bank of the process and MLX
-        keeps one trace per bank capacity.
+        Each width in ``dispatch["verify_widths"]`` (default 3 and 4) is bound
+        at install and at every capacity or route transition. Any other width
+        (a copy window) is the same verify step traced at that width: the same
+        state plan, capture layout, auxiliary and rotary inputs, keyed like the
+        verify programs on the route, so it is shared by every bank of the
+        process and MLX keeps one trace per bank capacity.
         """
 
         dispatch = self._fixed_m4_dispatch
-        if width == 4:
-            return dispatch["fn"], dispatch["host"]
+        programs = dispatch.get("programs")
+        if programs is not None and width in programs:
+            return programs[width]
+        if width == 4 and "fn" in dispatch:
+            return dispatch["fn"], dispatch.get("host")
         route_key = int(all(entry.fixed_rows_gather for entry in dispatch["qsa_entries"]))
         key = self._verify_key(width, dispatch["hidden_variant"], route_key)
         fn = self._verify_program(key, width, dispatch["hidden_variant"])
@@ -3428,8 +3572,10 @@ class CompiledVerifyBank:
         # otherwise; the request log carries these as compiled_verify
         # fixed_m4_host_s (copy windows: fixed_m4_copy_window_host_s) so a
         # slow round can be read, not guessed.
+        verify_widths = self._fixed_verify_widths(dispatch)
+        is_verify_width = width in verify_widths
         host_split = self.stats.setdefault(
-            "fixed_m4_host_s" if width == 4 else "fixed_m4_copy_window_host_s",
+            "fixed_m4_host_s" if is_verify_width else "fixed_m4_copy_window_host_s",
             {"aux": 0.0, "input_eval": 0.0, "replay": 0.0, "encode": 0.0},
         )
         clock = time.perf_counter
@@ -3450,7 +3596,7 @@ class CompiledVerifyBank:
             # are materialized or, if not, run by their own kernels as inputs
             # of the step, so no value changes. A verify round keeps the call
             # it shipped with.
-            mx.async_eval(compiled_aux, *(state_in if width == 4 else pending))
+            mx.async_eval(compiled_aux, *(state_in if is_verify_width else pending))
         t2 = clock()
         self._bind_program(host)
         # Argument order is the trace's contract (``_make_verify_step``):
@@ -3658,7 +3804,7 @@ class CompiledVerifyBank:
                 committed_count=committed_count,
                 hidden_variant=hidden_variant,
             )
-        if _FIXED_M4_LANE["proven"]:
+        if _fixed_m4_width_proven(_decode_length(input_ids)):
             return self._forward_installed_fixed_m4(
                 input_ids,
                 host_input_ids,
@@ -3930,7 +4076,7 @@ class CompiledVerifyBank:
                 committed_count=committed_count,
                 hidden_variant=hidden_variant,
             )
-        _FIXED_M4_LANE["proven"] = True
+        _mark_fixed_m4_width_proven(_decode_length(input_ids))
         return result
 
     def _fixed_m4_retired_forward(
@@ -4367,7 +4513,9 @@ class CompiledVerifyBank:
                 committed_count=committed_count,
                 window_tokens=_decode_length(input_ids),
             )
-            if _decode_length(input_ids) == 4:
+            if _decode_length(input_ids) in self._fixed_verify_widths(
+                self._fixed_m4_dispatch
+            ):
                 # Without host-owned n-gram inputs (any caller other than the
                 # generation loop's forward_fixed_m4 entrypoint, for example a
                 # bank-routed copy block of the same width) the installed
@@ -5081,6 +5229,7 @@ class CompiledVerifyBank:
         if dispatch is not None:
             data["fixed_m4"] = {
                 "installed": True,
+                "verify_widths": list(self._fixed_verify_widths(dispatch)),
                 "aux_route": dispatch["aux_route"],
                 "aux_inputs": dispatch["aux_inputs"],
                 "kv_gather": dispatch["kv_gather"],
@@ -5337,6 +5486,8 @@ class CompiledVerifyBank:
                     compress_ratio=entry.ratio,
                     rows_gather=entry.fixed_rows_gather,
                     rows_gather_kv_m4=entry.rows_gather_kv_m4,
+                    rows_gather_kv_by_rows=entry.rows_gather_kv_by_rows,
+                    verify_widths=entry.verify_widths,
                     rows_gather_enabled=entry.rows_gather_enabled,
                     rows_gather_min_context=entry.rows_gather_min_context,
                     fused_rows_gather_kv_m4=entry.fused_rows_gather_kv_m4,
@@ -5978,6 +6129,8 @@ class CompiledVerifyBank:
                     compress_ratio=entry.ratio,
                     rows_gather=entry.fixed_rows_gather,
                     rows_gather_kv_m4=entry.rows_gather_kv_m4,
+                    rows_gather_kv_by_rows=entry.rows_gather_kv_by_rows,
+                    verify_widths=entry.verify_widths,
                     rows_gather_enabled=entry.rows_gather_enabled,
                     rows_gather_min_context=entry.rows_gather_min_context,
                     fused_rows_gather_kv_m4=entry.fused_rows_gather_kv_m4,

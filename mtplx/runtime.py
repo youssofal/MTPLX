@@ -32,6 +32,7 @@ from .mtp_adapters import (
     mtp_adapter_depth,
 )
 from .mtp_patch import MTPContract, inject_mtp_support, validate_mtp_support
+from .qwen4_family import is_qwen4_family_model_type
 
 logger = logging.getLogger(__name__)
 
@@ -1064,10 +1065,7 @@ def load(
         a3b_whole_moe_installed=False,
         qwen_row_owned_router_report=router_report,
     )
-    if str((config or {}).get("model_type") or "").lower() in {
-        "qwen4_exp",
-        "qwen4_exp_text",
-    }:
+    if is_qwen4_family_model_type((config or {}).get("model_type")):
         relaxed_draft_ties = (
             os.environ.get("MTPLX_QWEN4_RELAXED_DRAFT_TIES", "").strip().lower()
             in {"1", "true", "yes", "on"}
@@ -1109,14 +1107,26 @@ def load(
                 runtime.qwen4_compiled_mtp_prepare_report,
             )
         from .qwen4_fixed_verify import (
+            fixed_verify_widths_for_config,
             install_qwen4_fixed_verify_route,
             qwen4_fixed_verify_enabled,
         )
 
+        # Opt-in fixed-M4 lanes admit supported Qwen4 geometries (Flash-Next
+        # qwen4_exp and Qwen4-35B-A3B qwen4_moe). On any unsupported geometry
+        # a forced flag records a skip.
+        fixed_verify_lane_geometry = _qwen4_fixed_verify_lane_geometry(config)
         if qwen4_fixed_verify_enabled():
-            qwen4_verify_report = install_qwen4_fixed_verify_route(runtime)
-            runtime.qwen4_fixed_verify_report = qwen4_verify_report
-            logger.info("[qwen4-fixed-M4-verify] %s", qwen4_verify_report)
+            if fixed_verify_lane_geometry:
+                qwen4_verify_report = install_qwen4_fixed_verify_route(
+                    runtime, verify_widths=fixed_verify_widths_for_config(config)
+                )
+                runtime.qwen4_fixed_verify_report = qwen4_verify_report
+                logger.info("[qwen4-fixed-M4-verify] %s", qwen4_verify_report)
+            else:
+                runtime.qwen4_fixed_verify_report = _qwen4_flash_next_lane_skip(
+                    "qwen4-fixed-M4-verify"
+                )
         from .qwen4_m4_stage3 import (
             install_qwen4_m4_stage3,
             qwen4_m4_stage3_flags,
@@ -1128,12 +1138,18 @@ def load(
             residual_tail_enabled,
             routed_glu_enabled,
         ) = qwen4_m4_stage3_flags()
-        if m4_stage3_enabled:
+        m4_stage3_lane_geometry = _qwen4_m4_stage3_lane_geometry(config)
+        if m4_stage3_enabled and not m4_stage3_lane_geometry:
+            runtime.qwen4_m4_stage3_report = _qwen4_flash_next_lane_skip(
+                "qwen4-M4-stage3"
+            )
+        elif m4_stage3_enabled:
             qwen4_m4_stage3_report = install_qwen4_m4_stage3(
                 runtime,
                 routed_down_reduce_enabled=routed_reduce_enabled,
                 routed_down_residual_tail_enabled=residual_tail_enabled,
                 routed_glu_enabled=routed_glu_enabled,
+                rows_set=fixed_verify_widths_for_config(config),
             )
             logger.info("[qwen4-M4-stage3] %s", qwen4_m4_stage3_report)
     if whole_moe_plan is not None:
@@ -1182,6 +1198,59 @@ def inspect(path: Path | str):
     return inspect_model(path)
 
 
+_QWEN4_FLASH_NEXT_LANE_SKIP_REASON = (
+    "geometry is not a supported Qwen4 fixed-M4 lane geometry"
+)
+
+
+def _qwen4_fixed_verify_lane_geometry(config: dict[str, Any] | None) -> bool:
+    """Return True for a Qwen4 geometry the fixed-verify lane supports."""
+
+    from .qwen4_fixed_verify import is_qwen4_fixed_verify_config
+
+    return isinstance(config, dict) and is_qwen4_fixed_verify_config(config)
+
+
+def _qwen4_stage3_config_with_defaults(
+    config: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Apply TextConfig's default shared_expert_intermediate_size=640 when omitted."""
+
+    if not isinstance(config, dict):
+        return config
+    text = config.get("text_config")
+    if isinstance(text, dict):
+        if "shared_expert_intermediate_size" not in text:
+            return {
+                **config,
+                "text_config": {**text, "shared_expert_intermediate_size": 640},
+            }
+        return config
+    if "shared_expert_intermediate_size" not in config:
+        return {**config, "shared_expert_intermediate_size": 640}
+    return config
+
+
+def _qwen4_m4_stage3_lane_geometry(config: dict[str, Any] | None) -> bool:
+    """Return True for a Qwen4 geometry the M4 stage-3 lane supports."""
+
+    from .qwen4_m4_stage3 import is_qwen4_m4_stage3_config
+
+    return isinstance(config, dict) and is_qwen4_m4_stage3_config(
+        _qwen4_stage3_config_with_defaults(config)
+    )
+
+
+_qwen4_flash_next_lane_geometry = _qwen4_fixed_verify_lane_geometry
+
+
+def _qwen4_flash_next_lane_skip(lane: str) -> dict[str, Any]:
+    """Log and return the skip report for a forced lane on the wrong geometry."""
+
+    logger.info("[%s] skipped: %s", lane, _QWEN4_FLASH_NEXT_LANE_SKIP_REASON)
+    return {"installed": False, "reason": _QWEN4_FLASH_NEXT_LANE_SKIP_REASON}
+
+
 def _is_laguna_s_2_1_mlx_4bit_config(config: dict[str, Any]) -> bool:
     from .models.laguna_config import is_laguna_s_2_1_mlx_4bit_config
 
@@ -1219,6 +1288,10 @@ _INTREE_MODEL_CLASS_LOADERS: dict[str, Callable[[], tuple[type, type]]] = {
     # text_config.model_type for multimodal checkpoints, and text-only
     # re-exports carry it at top level. Same trunk, same classes.
     "qwen4_exp_text": _qwen4_exp_model_classes,
+    # The Qwen4 open series (Qwen/Qwen4-35B-A3B) ships the same architecture
+    # under qwen4_moe / qwen4_moe_text, only the sizes differ.
+    "qwen4_moe": _qwen4_exp_model_classes,
+    "qwen4_moe_text": _qwen4_exp_model_classes,
     # Prism ML's rotated ternary packs of the Qwen3.5-family trunk (Ternary
     # Bonsai 2 27B). A stock loader would run them without the activation
     # transform and return wrong output, so the model_type is owned here.
@@ -1537,8 +1610,20 @@ def restore_qwen3_pretokenizer(
 def _load_tokenizer_resilient(model_path: Path, config: dict[str, Any]) -> Any:
     from mlx_lm.utils import load_tokenizer
 
+    from .tokenizer_compat import tokenizer_compat_dir
+
+    # A pack whose root tokenizer is custom code (auto_map) and whose standard
+    # tokenizer lives only in tokenizer-compat/ loads from that folder, with
+    # remote code explicitly refused. All other layouts load unchanged.
+    compat_dir = tokenizer_compat_dir(model_path)
+    if compat_dir is not None:
+        logger.info("[tokenizer] loading the standard tokenizer from %s", compat_dir)
+        model_path = compat_dir
     try:
-        tokenizer = load_tokenizer(model_path)
+        if compat_dir is not None:
+            tokenizer = load_tokenizer(model_path, {"trust_remote_code": False})
+        else:
+            tokenizer = load_tokenizer(model_path)
     except Exception as exc:  # noqa: BLE001 - transformers raises several strict-config errors
         logger.warning(
             "[tokenizer] AutoTokenizer parse failed (%s); using tokenizer.json fallback",

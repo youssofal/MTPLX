@@ -69,12 +69,16 @@ _NORM_TOLERANCE = 0.02
 # both sum in float32 and round once to float16, so they differ by a float16
 # step or two (<= 1e-3); a wrong decode or index is off by the output scale.
 _TERNARY_TOLERANCE = 0.02
-# Flash-Next prefill probes: the narrowest width the call sites admit (32 rows)
-# at the family's geometry (top-10 experts of hidden 2560), so every kernel
-# runs with the thread counts production dispatches.
+# Flash-Next and Qwen4-35B-A3B prefill probes: the narrowest width the call
+# sites admit (32 rows) at both family geometries (Flash-Next: top-10 of 2560,
+# 48 GDN value heads; Qwen4-35B-A3B: top-8 of 2048, 32 GDN value heads), so
+# every kernel runs with the thread counts production dispatches.
 _FLASH_NEXT_ROWS = 32
 _FLASH_NEXT_TOP_K = 10
 _FLASH_NEXT_HIDDEN = 2560
+_QWEN4_MOE_TOP_K = 8
+_QWEN4_MOE_HIDDEN = 2048
+_FLASH_NEXT_GDN_V_HEADS = (48, 32)
 
 _K = 1024  # satisfies every lane's K divisibility contract (%256 for m16)
 _N = 1024  # satisfies N%32 (m16/msg) and N%4 (ksplit)
@@ -608,26 +612,31 @@ def _check_qwen4_hc_prefill_read(mx) -> float:
 def _check_qwen4_gdn_gated_norm(mx) -> float:
     """Bitwise: the GDN norm's sigmoid output gate, for bf16 and float32 norms.
 
-    A prefill chunk's ``[1, 32, 48, 128]`` heads in 256-thread groups, the
-    gate sliced from a wider projection as in the model, against
+    A prefill chunk's ``[1, 32, 48, 128]`` (Flash-Next) and ``[1, 32, 32, 128]``
+    (Qwen4-35B-A3B) heads in 256-thread groups, the gate sliced from a wider
+    projection as in the model, against
     ``(sigmoid(gate.astype(f32)) * x.astype(f32)).astype(bf16)``.
     """
     from .kernels import gdn_gated_norm as gn
 
     mx.random.seed(31)
     rows = _FLASH_NEXT_ROWS
-    heads = (1, rows, 48, 128)
-    out = (mx.random.normal(heads) * 2.0).astype(mx.bfloat16)
-    projection = (mx.random.normal((1, rows, 16480)) * 3.0).astype(mx.bfloat16)
-    gate = projection[..., 10240:16384].reshape(heads)
     worst = 0.0
-    for weight_dtype in (mx.bfloat16, mx.float32):
-        weight = (1.0 + 0.1 * mx.random.normal((128,))).astype(weight_dtype)
-        x = mx.fast.rms_norm(out, weight, 1e-6)
-        want = (mx.sigmoid(gate.astype(mx.float32)) * x.astype(mx.float32)).astype(
-            mx.bfloat16
-        )
-        worst = max(worst, _bitwise_worst(mx, gn.sigmoid_gate(x, gate), want))
+    for v_heads in _FLASH_NEXT_GDN_V_HEADS:
+        heads = (1, rows, v_heads, 128)
+        gate_width = v_heads * 128
+        qkv_width = 4096 + gate_width
+        proj_width = qkv_width + gate_width + 2 * v_heads
+        out = (mx.random.normal(heads) * 2.0).astype(mx.bfloat16)
+        projection = (mx.random.normal((1, rows, proj_width)) * 3.0).astype(mx.bfloat16)
+        gate = projection[..., qkv_width : qkv_width + gate_width].reshape(heads)
+        for weight_dtype in (mx.bfloat16, mx.float32):
+            weight = (1.0 + 0.1 * mx.random.normal((128,))).astype(weight_dtype)
+            x = mx.fast.rms_norm(out, weight, 1e-6)
+            want = (mx.sigmoid(gate.astype(mx.float32)) * x.astype(mx.float32)).astype(
+                mx.bfloat16
+            )
+            worst = max(worst, _bitwise_worst(mx, gn.sigmoid_gate(x, gate), want))
     return worst
 
 
@@ -675,26 +684,37 @@ def _check_qwen4_gdn_prefill_prework(mx) -> float:
 def _check_qwen4_moe_prefill_combine(mx) -> float:
     """Bitwise: the MoE combine against the stock unsort, weight, sum, + shared tail.
 
-    32 rows of Flash-Next's top-10 of 2560 in the kernel's production
-    256-thread groups, the expert outputs in a shuffled order as the sorted
-    gather leaves them.
+    32 rows of Flash-Next's top-10 of 2560 and Qwen4-35B-A3B's top-8 of 2048 in
+    the kernel's production 256-thread groups, the expert outputs in a shuffled
+    order as the sorted gather leaves them.
     """
     from .kernels import qwen4_moe_prefill_combine as mc
 
     mx.random.seed(41)
-    rows, top_k, hidden = _FLASH_NEXT_ROWS, _FLASH_NEXT_TOP_K, _FLASH_NEXT_HIDDEN
-    y_sorted = mx.random.normal((rows * top_k, hidden)).astype(mx.bfloat16)
-    inv_order = mx.argsort(mx.random.uniform(shape=(rows * top_k,))).astype(mx.uint32)
-    gates = mx.softmax(
-        (mx.random.normal((rows, top_k)) * 3.0).astype(mx.bfloat16), axis=-1, precise=True
-    )
-    scores = gates / gates.sum(axis=-1, keepdims=True)
-    shared = mx.random.normal((rows, hidden)).astype(mx.bfloat16)
-    return _bitwise_worst(
-        mx,
-        mc._launch(y_sorted, inv_order, scores, shared),
-        mc.moe_prefill_combine_reference(y_sorted, inv_order, scores, shared),
-    )
+    rows = _FLASH_NEXT_ROWS
+    worst = 0.0
+    for top_k, hidden in (
+        (_FLASH_NEXT_TOP_K, _FLASH_NEXT_HIDDEN),
+        (_QWEN4_MOE_TOP_K, _QWEN4_MOE_HIDDEN),
+    ):
+        y_sorted = mx.random.normal((rows * top_k, hidden)).astype(mx.bfloat16)
+        inv_order = mx.argsort(mx.random.uniform(shape=(rows * top_k,))).astype(mx.uint32)
+        gates = mx.softmax(
+            (mx.random.normal((rows, top_k)) * 3.0).astype(mx.bfloat16),
+            axis=-1,
+            precise=True,
+        )
+        scores = gates / gates.sum(axis=-1, keepdims=True)
+        shared = mx.random.normal((rows, hidden)).astype(mx.bfloat16)
+        worst = max(
+            worst,
+            _bitwise_worst(
+                mx,
+                mc._launch(y_sorted, inv_order, scores, shared),
+                mc.moe_prefill_combine_reference(y_sorted, inv_order, scores, shared),
+            ),
+        )
+    return worst
 
 
 def run_kernel_selfcheck(

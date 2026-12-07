@@ -192,6 +192,13 @@ FLASH_NEXT_BARE_SPEED_PUBLIC_MODEL_ID = "mtplx-flash-next-bare-speed"
 FLASH_NEXT_OPTIMIZED_SPEED_PUBLIC_MODEL_ID = "mtplx-flash-next-optimized-speed"
 FLASH_NEXT_OPTIMIZED_QUALITY_HF_MODEL_ID = "Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Quality"
 FLASH_NEXT_OPTIMIZED_QUALITY_PUBLIC_MODEL_ID = "mtplx-flash-next-optimized-quality"
+# Qwen4-35B-A3B (model_type qwen4_moe, served by the qwen4_exp family), built
+# with the flash-next-optimized-speed recipe. The BF16 pack is published under
+# Youssofal; the FP16 cast sibling for M1/M2 is published under gastonmorixe.
+QWEN4_35B_A3B_OPTIMIZED_SPEED_HF_MODEL_ID = "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed"
+QWEN4_35B_A3B_OPTIMIZED_SPEED_PUBLIC_MODEL_ID = "mtplx-qwen4-35b-a3b-optimized-speed"
+QWEN4_35B_A3B_OPTIMIZED_SPEED_FP16_HF_MODEL_ID = "gastonmorixe/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16"
+QWEN4_35B_A3B_OPTIMIZED_SPEED_FP16_PUBLIC_MODEL_ID = "mtplx-qwen4-35b-a3b-optimized-speed-fp16"
 BONSAI_OPTIMIZED_SPEED_HF_MODEL_ID = "Youssofal/Ternary-Bonsai-2-27B-MTPLX-Optimized-Speed"
 BONSAI_OPTIMIZED_SPEED_PUBLIC_MODEL_ID = "mtplx-bonsai-2-27b-optimized-speed"
 # The old served id is an alias of the current repo, not a second pack.
@@ -428,6 +435,7 @@ MODEL_RUNTIME_ENV_OVERRIDE_KEYS = frozenset(
         # validator (the MTPLX_FUSED_GDN_STEP boot-trap lesson).
         "MTPLX_QWEN4_BATCHED_TARGET_DISTRIBUTIONS",
         "MTPLX_QWEN4_FIXED_M4_VERIFY",
+        "MTPLX_QWEN4_FIXED_VERIFY_WIDTHS",
         "MTPLX_QWEN4_M4_STAGE3",
         "MTPLX_QWEN4_M4_ROUTED_DOWN_REDUCE",
         "MTPLX_QWEN4_M4_ROUTED_DOWN_RESIDUAL_TAIL",
@@ -453,6 +461,7 @@ MODEL_RUNTIME_ENV_OVERRIDE_KEYS = frozenset(
         "MTPLX_NGRAM_PREWARM_ORDER",
         "MTPLX_STRICT_CLAIMS",
         "MTPLX_QWEN4_COMPILED_MTP_PREPARE",
+        "MTPLX_QWEN4_MTP_INDEX_SHARE",
         "MTPLX_QWEN4_RELAXED_DRAFT_TIES",
         # FR-Spec row-pruned draft head (PR #391 port): the server stamps the
         # pair on fixed-M4 packs whose native lm_head is Q8/g64 affine (the

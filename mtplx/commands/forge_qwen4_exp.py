@@ -49,6 +49,10 @@ NGRAM_PRODUCTION_LAYOUT = (4, 32)
 
 QUALITY_RECIPE = "flash-next-optimized-quality"
 SPEED_RECIPE = "flash-next-optimized-speed"
+#: Qwen4-35B-A3B (``qwen4_moe``, an alias of this family): the Speed body under
+#: its own name. Base trunk and served id come from the source repo and the
+#: branded name at stamp time, not from the Flash-Next constants below.
+QWEN4_35B_SPEED_RECIPE = "qwen4-35b-a3b-optimized-speed"
 QUALITY_NAME = "Qwen3.8-Flash-Next-MTPLX-Optimized-Quality"
 QUALITY_REPO = f"Youssofal/{QUALITY_NAME}"
 QUALITY_SERVED_ID = "mtplx-flash-next-optimized-quality"
@@ -62,6 +66,7 @@ NAMED_RECIPES = {
         "body_bits": 4, "body_group_size": 32, "body_mode": "affine",
         "ngram": {"bits": 4, "group_size": 32},
         "qwen4_mtp_bits": 4, "qwen4_qsa_8bit": True,
+        "recommended_profile": "turbo",
     },
     QUALITY_RECIPE: {
         "body_bits": 8, "body_group_size": 64, "body_mode": "affine",
@@ -69,6 +74,15 @@ NAMED_RECIPES = {
         "qwen4_mtp_bits": 8, "qwen4_qsa_8bit": True,
     },
 }
+NAMED_RECIPES[QWEN4_35B_SPEED_RECIPE] = copy.deepcopy(NAMED_RECIPES[SPEED_RECIPE])
+
+#: A repo whose root tokenizer is custom code ships a plain one here. The pack
+#: takes these files at its root; ``*.py``, ``tiktoken.model`` and any
+#: encoding/processing code are never copied.
+TOKENIZER_COMPAT_DIR = "tokenizer-compat"
+TOKENIZER_COMPAT_FILES = (
+    "chat_template.jinja", "tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt",
+)
 
 
 def named_recipe(name: str) -> dict[str, Any]:
@@ -124,6 +138,27 @@ def is_qwen4_exp_source(config: dict[str, Any]) -> bool:
     from mtplx.backends import signature
 
     return signature.is_qwen4(config)
+
+
+def qwen4_model_family(config: dict[str, Any]) -> str | None:
+    """Runtime ``model_family`` stamp for a Qwen4-family config, or None.
+
+    ``qwen4_moe`` / ``qwen4_moe_text`` configs stamp ``"qwen4_moe"``; Flash-Next
+    (``qwen4_exp`` / ``qwen4_exp_text`` and other hyper-connection trunks) keep
+    ``"qwen4_exp"``.
+    """
+    if not isinstance(config, dict):
+        return None
+    text = _text_config(config)
+    model_types = {
+        str(config.get("model_type") or "").strip().lower(),
+        str(text.get("model_type") or "").strip().lower(),
+    }
+    if model_types & {"qwen4_moe", "qwen4_moe_text"}:
+        return "qwen4_moe"
+    if model_types & {"qwen4_exp", "qwen4_exp_text"} or is_qwen4_exp_source(config):
+        return "qwen4_exp"
+    return None
 
 
 # --------------------------------------------------------------------------- recipe
@@ -420,14 +455,72 @@ def convert_body(
     (destination / "model.safetensors.index.json").write_text(json.dumps(index, indent=4), encoding="utf-8")
     config = dict(sorted(config.items()))
     (destination / "config.json").write_text(json.dumps(config, indent=4), encoding="utf-8")
-    for item in source.iterdir():
+    side_report: dict[str, list[str]] = {}
+    tokenizer_source = copy_side_files(source, destination, report=side_report)
+    return {
+        "shards": count,
+        "bytes": total_size,
+        "parameters": total_parameters,
+        "tokenizer_source": tokenizer_source,
+        **side_report,
+    }
+
+
+def _copy_side_file(item: Path, target: Path, report: dict[str, list[str]]) -> None:
+    """Copy one side file. A JSON with a top-level ``auto_map`` (custom code)
+    is written without that key; a JSON that does not parse is skipped."""
+
+    if item.suffix != ".json":
+        shutil.copy2(item, target)
+        return
+    try:
+        loaded = json.loads(item.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        report["skipped_unparseable"].append(item.name)
+        _log(f"side file {item.name}: not valid JSON, skipped")
+        return
+    if not (isinstance(loaded, dict) and "auto_map" in loaded):
+        shutil.copy2(item, target)
+        return
+    del loaded["auto_map"]
+    target.write_text(json.dumps(loaded, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    report["stripped_auto_map"].append(item.name)
+
+
+def copy_side_files(source: Path, destination: Path, report: dict[str, list[str]] | None = None) -> str:
+    """Copy the source's top-level tokenizer, template and card files into the
+    pack, and return where the tokenizer came from (``"root"`` or
+    ``"tokenizer-compat/"``).
+
+    A JSON that declares ``auto_map`` (custom code) is copied without that
+    key; a JSON that does not parse is skipped. When the root has no
+    ``tokenizer.json`` and ``tokenizer-compat/`` has one, the compat files are
+    promoted to the pack root and win over any root file of the same name.
+    ``*.py`` and ``tiktoken.model`` are never copied. ``report``, when given,
+    gets the ``stripped_auto_map`` and ``skipped_unparseable`` file names."""
+
+    found: dict[str, list[str]] = {"stripped_auto_map": [], "skipped_unparseable": []}
+    for item in sorted(source.iterdir()):
         if item.name.startswith(".") or item.name.startswith("model") or item.name in {
             "config.json", "mtplx_runtime.json", "streaming_audit.json", "size-checksums.json",
         }:
             continue
-        if item.suffix in {".json", ".jinja", ".txt", ".md"} and item.is_file():
-            shutil.copy2(item, destination / item.name)
-    return {"shards": count, "bytes": total_size, "parameters": total_parameters}
+        if (
+            item.suffix in {".json", ".jinja", ".txt", ".md"}
+            or item.name in {"LICENSE", "NOTICE"}
+        ) and item.is_file():
+            _copy_side_file(item, destination / item.name, found)
+    compat = source / TOKENIZER_COMPAT_DIR
+    promote = not (source / "tokenizer.json").is_file() and (compat / "tokenizer.json").is_file()
+    if promote:
+        for name in TOKENIZER_COMPAT_FILES:
+            item = compat / name
+            if item.is_file() and item.suffix != ".py" and item.name != "tiktoken.model":
+                _copy_side_file(item, destination / name, found)
+        _log(f"tokenizer promoted from {TOKENIZER_COMPAT_DIR}/ to the pack root")
+    if report is not None:
+        report.update(found)
+    return f"{TOKENIZER_COMPAT_DIR}/" if promote else "root"
 
 
 # --------------------------------------------------------------------------- MTP sidecar
@@ -604,6 +697,10 @@ def run_lane(
         "qsa_8bit": qsa_8bit,
         "lane": "qwen4_exp",
     }
+    tokenizer_source = report["body"].get("tokenizer_source")
+    if tokenizer_source and tokenizer_source != "root":
+        config["mtplx_recipe"]["tokenizer_source"] = tokenizer_source
+    config.pop("auto_map", None)
     config_path.write_text(json.dumps(dict(sorted(config.items())), indent=4), encoding="utf-8")
     progress("convert", 1.0, "to_mlx", True)
     return report

@@ -568,7 +568,7 @@ def _probe_cell(dtype: mx.Dtype, rows: int, heads_q: int, heads_k: int, head_dim
 def install(
     layers,
     *,
-    rows: int = VERIFY_ROWS,
+    rows: int | tuple[int, ...] = VERIFY_ROWS,
     logger=None,
 ) -> bool:
     """Contract-check and bit-exactness-probe the lane once per process.
@@ -588,6 +588,17 @@ def install(
     global _DISABLED_REASON
     if _DISABLED_REASON is not None:
         return _DISABLED_REASON == ""
+
+    if isinstance(rows, int) and not isinstance(rows, bool):
+        widths = (int(rows),)
+        rows_report: int | list[int] = int(rows)
+    else:
+        widths = tuple(sorted({int(r) for r in rows}))
+        rows_report = list(widths)
+    if not widths or any(w <= 0 for w in widths):
+        raise RopeGlueContractError(
+            f"MTPLX_QWEN4_VERIFY_GLUE item 'qsa_rope': rows must be positive; got {rows!r}"
+        )
 
     seen = 0
     #: The probe's cost is per DISTINCT geometry, not per layer.  Unlike the
@@ -619,57 +630,57 @@ def install(
                 f"QSA layer {index}: q_norm dtype {dtype} != k_norm dtype "
                 f"{k_norm.weight.dtype}; one kernel rotates both tensors"
             )
-        queries, keys = _probe_cell(dtype, rows, heads_q, heads_k, head_dim)
-        # Raises with the offending geometry named.  Every layer, always.
-        check_contract(queries, keys, inv_freq)
-        signature = (
-            heads_q, heads_k, head_dim, int(inv_freq.shape[0]),
-            scaling, str(dtype), id(inv_freq),
-        )
-        if signature in probed:
-            seen += 1
-            continue
-        probed.add(signature)
-        for pos_start in (0, 17_405):
-            _COUNTS["probe_runs"] += 1
-            want_q, want_k = stock_reference(
-                queries,
-                keys,
-                inv_freq,
-                pos_start=pos_start,
-                attention_scaling=scaling,
+        for width in widths:
+            queries, keys = _probe_cell(dtype, width, heads_q, heads_k, head_dim)
+            # Raises with the offending geometry named.  Every layer, always.
+            check_contract(queries, keys, inv_freq)
+            signature = (
+                width, heads_q, heads_k, head_dim, int(inv_freq.shape[0]),
+                scaling, str(dtype), id(inv_freq),
             )
-            got_q, got_k = rope_qk(
-                queries,
-                keys,
-                inv_freq,
-                pos_start=pos_start,
-                attention_scaling=scaling,
-            )
-            same_q = mx.array_equal(want_q, got_q)
-            same_k = mx.array_equal(want_k, got_k)
-            mx.eval(same_q, same_k)
-            failed = [
-                name
-                for name, ok in (("queries", same_q), ("keys", same_k))
-                if not bool(ok.item())
-            ]
-            if failed:
-                _COUNTS["probe_failures"] += 1
-                _DISABLED_REASON = (
-                    f"layer {index} pos_start={pos_start}: "
-                    + ", ".join(failed)
-                    + " are not bit-exact with the stock rope chain"
+            if signature in probed:
+                continue
+            probed.add(signature)
+            for pos_start in (0, 17_405):
+                _COUNTS["probe_runs"] += 1
+                want_q, want_k = stock_reference(
+                    queries,
+                    keys,
+                    inv_freq,
+                    pos_start=pos_start,
+                    attention_scaling=scaling,
                 )
-                _PROBE_REPORT["failed"] = _DISABLED_REASON
-                if logger is not None:
-                    logger.warning(
-                        "MTPLX_QWEN4_VERIFY_GLUE item 'qsa_rope': %s; "
-                        "disabling the item for every layer (this arm now "
-                        "measures the stock chain)",
-                        _DISABLED_REASON,
+                got_q, got_k = rope_qk(
+                    queries,
+                    keys,
+                    inv_freq,
+                    pos_start=pos_start,
+                    attention_scaling=scaling,
+                )
+                same_q = mx.array_equal(want_q, got_q)
+                same_k = mx.array_equal(want_k, got_k)
+                mx.eval(same_q, same_k)
+                failed = [
+                    name
+                    for name, ok in (("queries", same_q), ("keys", same_k))
+                    if not bool(ok.item())
+                ]
+                if failed:
+                    _COUNTS["probe_failures"] += 1
+                    _DISABLED_REASON = (
+                        f"layer {index} rows={width} pos_start={pos_start}: "
+                        + ", ".join(failed)
+                        + " are not bit-exact with the stock rope chain"
                     )
-                return False
+                    _PROBE_REPORT["failed"] = _DISABLED_REASON
+                    if logger is not None:
+                        logger.warning(
+                            "MTPLX_QWEN4_VERIFY_GLUE item 'qsa_rope': %s; "
+                            "disabling the item for every layer (this arm now "
+                            "measures the stock chain)",
+                            _DISABLED_REASON,
+                        )
+                    return False
         seen += 1
 
     if seen == 0:
@@ -680,7 +691,7 @@ def install(
             "layer to install on"
         )
     _PROBE_REPORT["layers"] = seen
-    _PROBE_REPORT["rows"] = int(rows)
+    _PROBE_REPORT["rows"] = rows_report
     _DISABLED_REASON = ""
     return True
 

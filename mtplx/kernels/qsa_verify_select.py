@@ -451,24 +451,46 @@ class _ProbeBank:
         return mx.swapaxes(self.pooled.astype(mx.float32), 1, 2)[:, None][..., :nb]
 
 
-def _probe_inputs(indexer: Any, rows: int, blocks: int, seed: int, ties: bool):
+def _probe_dtype(indexer: Any):
+    norm = getattr(indexer, "k_layernorm", None)
+    weight = getattr(norm, "weight", None)
+    dtype = getattr(weight, "dtype", None)
+    if dtype in (mx.bfloat16, mx.float16, mx.float32):
+        return dtype
+    return mx.bfloat16
+
+
+def _probe_inputs(
+    indexer: Any, rows: int, blocks: int, seed: int, ties: bool, dtype=None
+):
+    if dtype is None:
+        dtype = _probe_dtype(indexer)
     key = mx.random.key(seed)
     k1, k2 = mx.random.split(key, 2)
     dim = int(indexer.head_dim)
-    pooled = mx.random.normal((1, blocks, dim), key=k1).astype(mx.bfloat16)
-    q = mx.random.normal((1, rows, int(indexer.n_heads), dim), key=k2).astype(mx.bfloat16)
+    pooled = mx.random.normal((1, blocks, dim), key=k1).astype(dtype)
+    q = mx.random.normal((1, rows, int(indexer.n_heads), dim), key=k2).astype(dtype)
     if ties:
         # Blocks whose every head-dot is negative relu-score exactly 0.0; a
         # run of them makes the top-k cut fall inside a tie.
         pooled = mx.concatenate([-mx.abs(pooled[:, : blocks // 2]) , pooled[:, blocks // 2 :]], axis=1)
         q = mx.abs(q)
-    raw = mx.zeros((1, blocks * int(indexer.ratio), dim), dtype=mx.bfloat16)
+    raw = mx.zeros((1, blocks * int(indexer.ratio), dim), dtype=dtype)
     mx.eval(pooled, q, raw)
     return q, pooled, raw
 
 
-def _probe_case(indexer: Any, rows: int, blocks: int, position: int, rows_gather: bool, seed: int, ties: bool) -> Optional[str]:
-    q, pooled, raw = _probe_inputs(indexer, rows, blocks, seed, ties)
+def _probe_case(
+    indexer: Any,
+    rows: int,
+    blocks: int,
+    position: int,
+    rows_gather: bool,
+    seed: int,
+    ties: bool,
+    dtype=None,
+) -> Optional[str]:
+    q, pooled, raw = _probe_inputs(indexer, rows, blocks, seed, ties, dtype=dtype)
     pos = mx.array(int(position), dtype=mx.int32)
 
     def selector():
@@ -614,6 +636,7 @@ def install(model: Any, *, rows: Iterable[int] = (4,)) -> dict:
         return _off(reason, failure=True)
 
     _STATE.update(rows=widths, geometry=geometry)
+    probe_dtype = _probe_dtype(indexer)
     ratio, topk = geometry[2], geometry[3]
     seed = 20260929
     # Below the top-k (every block kept), just past it, and a long bank; at a
@@ -631,7 +654,16 @@ def install(model: Any, *, rows: Iterable[int] = (4,)) -> dict:
                 seed += 1
                 _STATE["probing"] = True
                 try:
-                    reason = _probe_case(indexer, width, blocks, position, rows_gather, seed, ties)
+                    reason = _probe_case(
+                        indexer,
+                        width,
+                        blocks,
+                        position,
+                        rows_gather,
+                        seed,
+                        ties,
+                        dtype=probe_dtype,
+                    )
                 except Exception as exc:  # a build failure or a refused dispatch
                     reason = f"{type(exc).__name__}: {exc}"
                 finally:

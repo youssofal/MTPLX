@@ -440,6 +440,12 @@ def run_mtp_depth_sweep(
                     "correction_tokens": out.stats.correction_tokens,
                     "deferred_correction_repairs": out.stats.deferred_correction_repairs,
                     "verify_calls": out.stats.verify_calls,
+                    "context_copy_rounds": int(
+                        getattr(out.stats, "context_copy_rounds", 0) or 0
+                    ),
+                    "context_copy_accepted_tokens": int(
+                        getattr(out.stats, "context_copy_accepted_tokens", 0) or 0
+                    ),
                     "reject_path_counts": out.stats.reject_path_counts,
                     "repair_time_by_reject_depth_s": out.stats.repair_time_by_reject_depth_s,
                     "graphbank": out.stats.graphbank,
@@ -634,6 +640,12 @@ def run_mtp_depth_sweep(
                         row["deferred_correction_repairs"] for row in rows
                     ),
                     "verify_calls": sum(row["verify_calls"] for row in rows),
+                    "context_copy_rounds": sum(
+                        row["context_copy_rounds"] for row in rows
+                    ),
+                    "context_copy_accepted_tokens": sum(
+                        row["context_copy_accepted_tokens"] for row in rows
+                    ),
                     "reject_path_counts": _sum_dicts(
                         [row["reject_path_counts"] for row in rows]
                     ),

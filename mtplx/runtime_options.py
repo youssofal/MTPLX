@@ -359,6 +359,19 @@ def block_prefix_restore_enabled() -> bool:
     return env_bool("MTPLX_SESSION_BLOCK_PREFIX_RESTORE", default=True)
 
 
+def qwen4_mtp_index_share_enabled() -> bool:
+    """True when ``MTPLX_QWEN4_MTP_INDEX_SHARE`` enables MTP QSA index sharing.
+
+    Default OFF until an A/B receipt earns default-ON promotion. Matches vLLM's
+    ``index_share_for_mtp_iteration`` for Qwen4 contexts past QSA's dense
+    threshold: draft depth 1 runs ``QSAIndexer`` and records its sorted block
+    selection + tail start; deeper draft depths reuse that block selection with
+    a growing tail while keeping raw/pooled cache maintenance in lockstep.
+    """
+
+    return env_bool("MTPLX_QWEN4_MTP_INDEX_SHARE", default=False)
+
+
 def normalize_paged_kv_quantization(value: object | None, *, allow_none: bool = False) -> str | None:
     if value is None:
         if allow_none:

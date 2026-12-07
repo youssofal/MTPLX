@@ -41,7 +41,7 @@ THE SOFTWARE.
 from __future__ import annotations
 
 import os
-from functools import lru_cache
+from functools import cache
 
 ENV = "MTPLX_QWEN4_HC_PREFILL_READ"
 LANE = "qwen4_hc_prefill_read"
@@ -50,35 +50,49 @@ _HC = 4
 _HIDDEN = 2560
 _WIDTH = _HC * _HIDDEN
 _MAX_ROWS = 8192
+_MAX_NORM_TG = 256
+# Supported (hidden_size -> lowrank) geometries at hc_count=4:
+# Flash-Next (2560, 320) and Qwen4-35B-A3B (2048, 256).
+_SUPPORTED_GEOMETRIES = {2560: 320, 2048: 256}
 
 _NORM_SOURCE = r"""
+    constexpr uint N_SG = H / 128;
+    constexpr uint TG_SG = TG / 32;
     const uint row = threadgroup_position_in_grid.x;
     const uint h = row % HC;
-    const uint t = thread_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     threadgroup float partial[32];
     threadgroup float inverse;
-    float values[4], total = 0;
-    for (uint i = 0; i < 4; ++i) {
-        values[i] = float(x[size_t(row) * H + t * 4 + i]);
-        total += values[i] * values[i];
-    }
-    total = simd_sum(total);
     if (sg == 0) partial[lane] = 0;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (lane == 0) partial[sg] = total;
+    // Preserve Apple's 4-value-per-lane, 128-wide virtual simdgroup reduction
+    // order while keeping physical threadgroup size <= 256 (M1/M2-safe).
+    for (uint s = sg; s < N_SG; s += TG_SG) {
+        const uint base = s * 128 + lane * 4;
+        float total = 0;
+        for (uint i = 0; i < 4; ++i) {
+            const float value = float(x[size_t(row) * H + base + i]);
+            total += value * value;
+        }
+        total = simd_sum(total);
+        if (lane == 0) partial[s] = total;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0) {
-        total = simd_sum(partial[lane]);
+        const float total = simd_sum(partial[lane]);
         if (lane == 0) inverse = metal::precise::rsqrt(total / float(H) + eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = 0; i < 4; ++i) {
-        // rms_norm(None) materializes BF16 before the grouped weight multiply.
-        const T normalized = T(values[i] * inverse);
-        out[size_t(row) * H + t * 4 + i] =
-            T(float(normalized) * float(w[h * H + t * 4 + i]));
+    for (uint s = sg; s < N_SG; s += TG_SG) {
+        const uint base = s * 128 + lane * 4;
+        for (uint i = 0; i < 4; ++i) {
+            // rms_norm(None) materializes T before the grouped weight multiply.
+            const float value = float(x[size_t(row) * H + base + i]);
+            const T normalized = T(value * inverse);
+            out[size_t(row) * H + base + i] =
+                T(float(normalized) * float(w[h * H + base + i]));
+        }
     }
 """
 
@@ -124,28 +138,36 @@ def enabled() -> bool:
 
 def _geometry(shape, hc_count, hidden_size):
     """Admit actual prefill sequence widths, never wide batches of decode."""
-    if len(shape) != 3 or hc_count != _HC or hidden_size != _HIDDEN:
+    if len(shape) != 3 or hc_count != _HC or hidden_size not in _SUPPORTED_GEOMETRIES:
         return None
     batch, sequence, width = shape
-    if batch not in (1, 2) or sequence < 32 or width != _WIDTH:
+    if batch not in (1, 2) or sequence < 32 or width != hc_count * hidden_size:
         return None
     rows = batch * sequence
     return rows if rows <= _MAX_ROWS else None
 
 
-@lru_cache(maxsize=1)
-def _kernels():
+def _norm_tg(hidden: int) -> int:
+    if hidden <= 0 or hidden % 128 != 0 or hidden > 4096:
+        msg = f"hc_prefill norm requires hidden multiple of 128 up to 4096, got {hidden}"
+        raise ValueError(msg)
+    return min(_MAX_NORM_TG, hidden // 4)
+
+
+@cache
+def _kernels(hc: int = _HC, hidden: int = _HIDDEN, tg: int | None = None):
     import mlx.core as mx
 
+    resolved_tg = _norm_tg(hidden) if tg is None else tg
     norm = mx.fast.metal_kernel(
-        name="mtplx_hc_prefill_norm",
+        name=f"mtplx_hc_prefill_norm_hc{hc}_h{hidden}_tg{resolved_tg}",
         input_names=["x", "w", "eps"],
         output_names=["out"],
         source=_NORM_SOURCE,
         ensure_row_contiguous=True,
     )
     mix = mx.fast.metal_kernel(
-        name="mtplx_hc_prefill_mix",
+        name=f"mtplx_hc_prefill_mix_hc{hc}_h{hidden}",
         input_names=["up", "normed", "sigmoid_table", "rows"],
         output_names=["out"],
         source=_MIX_SOURCE,
@@ -154,41 +176,42 @@ def _kernels():
     return norm, mix
 
 
-@lru_cache(maxsize=1)
-def _sigmoid_table():
+@cache
+def _sigmoid_table(dtype=None):
     import mlx.core as mx
 
-    # One shared 128 KiB array. Lazy native evaluation uses this MLX build's
-    # sigmoid for every BF16 bit pattern, including infinities and NaNs.
+    if dtype is None:
+        dtype = mx.bfloat16
+    # One shared 128 KiB array per 16-bit dtype. Lazy native evaluation uses
+    # this MLX build's sigmoid for every 16-bit bit pattern, including infs/NaNs.
     bits = mx.arange(65536, dtype=mx.uint32).astype(mx.uint16)
-    return mx.sigmoid(bits.view(mx.bfloat16), stream=mx.gpu)
+    return mx.sigmoid(bits.view(dtype), stream=mx.gpu)
 
 
 def _normalize(x, weight, eps, *, hc=_HC, hidden=_HIDDEN):
-    import mlx.core as mx
-
+    dtype = x.dtype
+    tg = _norm_tg(hidden)
     groups = x.size // hidden
-    return _kernels()[0](
+    return _kernels(hc, hidden, tg)[0](
         inputs=[x, weight, eps],
-        template=[("T", mx.bfloat16), ("HC", hc), ("H", hidden)],
-        grid=(groups * (hidden // 4), 1, 1),
-        threadgroup=(hidden // 4, 1, 1),
+        template=[("T", dtype), ("HC", hc), ("H", hidden), ("TG", tg)],
+        grid=(groups * tg, 1, 1),
+        threadgroup=(tg, 1, 1),
         output_shapes=[x.shape],
-        output_dtypes=[mx.bfloat16],
+        output_dtypes=[dtype],
     )[0]
 
 
 def _mix(up, normed, *, hc=_HC, hidden=_HIDDEN):
-    import mlx.core as mx
-
+    dtype = up.dtype
     rows = up.size // (hc * hidden)
-    return _kernels()[1](
-        inputs=[up, normed, _sigmoid_table(), rows],
-        template=[("T", mx.bfloat16), ("HC", hc), ("H", hidden)],
+    return _kernels(hc, hidden)[1](
+        inputs=[up, normed, _sigmoid_table(dtype), rows],
+        template=[("T", dtype), ("HC", hc), ("H", hidden)],
         grid=(rows * hidden, 1, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(*up.shape[:-1], hidden)],
-        output_dtypes=[mx.bfloat16],
+        output_dtypes=[dtype],
     )[0]
 
 
@@ -201,36 +224,46 @@ def hc_prefill_read(owner, hyper_input):
     if _geometry(hyper_input.shape, owner.hc_count, owner.hidden_size) is None:
         return None
     import mlx.core as mx
-    import mlx.nn as nn
+    from mlx import nn
+
+    fp16 = getattr(mx, "float16", None)
+    supported_dtypes = (mx.bfloat16, fp16) if fp16 is not None else (mx.bfloat16,)
+    dtype = hyper_input.dtype
+    hc = owner.hc_count
+    hidden = owner.hidden_size
+    width = hc * hidden
+    lowrank = _SUPPORTED_GEOMETRIES[hidden]
 
     if (
-        hyper_input.dtype != mx.bfloat16
+        dtype not in supported_dtypes
         or not mx.metal.is_available()
         or mx.default_device() != mx.gpu
-        or owner.hc_norm.weight.dtype != mx.bfloat16
-        or owner.hc_norm.weight.shape != (_WIDTH,)
-        or owner.hc_norm.group_size != _HIDDEN
+        or owner.hc_norm.weight.dtype != dtype
+        or owner.hc_norm.weight.shape != (width,)
+        or owner.hc_norm.group_size != hidden
     ):
         return None
     projections = [
-        (owner.input_mix_weight_down, (320, _WIDTH)),
-        (owner.input_mix_weight_up, (_WIDTH, 320)),
+        (owner.input_mix_weight_down, (lowrank, width)),
+        (owner.input_mix_weight_up, (width, lowrank)),
     ]
     combine = "block_inject_weight" in owner
     if combine:
-        projections.append((owner.block_inject_weight, (_HC, _WIDTH)))
+        projections.append((owner.block_inject_weight, (hc, width)))
     if any(
         hasattr(proj, "scales")
-        or proj.weight.dtype != mx.bfloat16
+        or proj.weight.dtype != dtype
         or proj.weight.shape != shape
         or getattr(proj, "bias", None) is not None
         for proj, shape in projections
     ):
         return None
-    normed = _normalize(hyper_input, owner.hc_norm.weight, owner.hc_norm.eps)
+    normed = _normalize(
+        hyper_input, owner.hc_norm.weight, owner.hc_norm.eps, hc=hc, hidden=hidden
+    )
     mix = nn.silu(owner.input_mix_weight_down(normed) / owner.hc_count)
     up = owner.input_mix_weight_up(mix)
-    mixed_input = _mix(up, normed)
+    mixed_input = _mix(up, normed, hc=hc, hidden=hidden)
     if not combine:
         return mixed_input
     inject = 2.0 * mx.sigmoid(owner.block_inject_weight(normed) / owner.hc_count)

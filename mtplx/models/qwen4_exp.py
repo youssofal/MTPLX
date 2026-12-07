@@ -68,7 +68,11 @@ from mtplx.compile_state import in_compiled_step_body
 from mtplx.kernels import hc_verify_read
 from mtplx.attention_math import attention_gate
 from mtplx.float32_operand import float32_operand
-from mtplx.runtime_options import qwen4_opdiet_enabled, qwen4_verify_glue_enabled
+from mtplx.runtime_options import (
+    qwen4_mtp_index_share_enabled,
+    qwen4_opdiet_enabled,
+    qwen4_verify_glue_enabled,
+)
 
 
 @dataclass
@@ -859,9 +863,18 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
             # never built; a boundary capture builds it on demand.
             from mtplx.kernels.gdn_prefill_prework import gdn_prefill_prework
 
-            q, k, v = gdn_prefill_prework(
-                qkv, conv_state, self.conv1d.weight, self.head_k_dim**-0.5
-            )
+            if self.conv_dim == 10240 and self.key_dim == 2048:
+                q, k, v = gdn_prefill_prework(
+                    qkv, conv_state, self.conv1d.weight, self.head_k_dim**-0.5
+                )
+            else:
+                q, k, v = gdn_prefill_prework(
+                    qkv,
+                    conv_state,
+                    self.conv1d.weight,
+                    self.head_k_dim**-0.5,
+                    key_dim=self.key_dim,
+                )
             if cache is not None:
                 # The last kernel - 1 rows of [conv_state, qkv].
                 cache[0] = mx.contiguous(qkv[:, -(self.conv_kernel_size - 1) :, :])
@@ -997,7 +1010,7 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
             return False
         if getattr(cache, "lengths", None) is not None:
             return False
-        if self.conv_dim != 10240 or self.key_dim != 2048:
+        if self.conv_dim not in (8192, 10240) or self.key_dim != 2048:
             return False
         if self.conv_kernel_size != 4 or self.head_k_dim != 128:
             return False
@@ -1008,7 +1021,9 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
         # G14-class GPUs cap this 1024-thread pipeline below 1024 and the
         # dispatch raises — pack contracts arm the env, so the device gate
         # must sit here (issue #400). Cached one-shot probe.
-        return device_supports_gdn_conv_norm()
+        if self.conv_dim == 10240 and self.key_dim == 2048:
+            return device_supports_gdn_conv_norm()
+        return device_supports_gdn_conv_norm(self.conv_dim, self.key_dim)
 
     def _prefill_prework_applies(self, B, S, mask, cache, qkv, conv_state) -> bool:
         # Prefill-width conv+silu+l2norm (MTPLX_QWEN4_GDN_PREFILL_PREWORK,
@@ -1023,17 +1038,24 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
             return False
         if cache is not None and getattr(cache, "lengths", None) is not None:
             return False
-        if self.conv_dim != 10240 or self.key_dim != 2048 or self.conv_kernel_size != 4:
+        if (self.conv_dim, self.key_dim) not in (
+            (8192, 2048),
+            (10240, 2048),
+        ) or self.conv_kernel_size != 4:
             return False
         if self.head_k_dim != 128 or self.head_v_dim != 128:
             return False
-        if self.num_k_heads != 16 or self.num_v_heads != 48:
+        if self.num_k_heads != 16 or self.num_v_heads not in (32, 48):
+            return False
+        if self.conv_dim != 2 * self.key_dim + self.num_v_heads * self.head_v_dim:
             return False
         if getattr(self.conv1d, "bias", None) is not None:
             return False
         from mtplx.kernels.gdn_prefill_prework import prework_eligible
 
-        return prework_eligible(qkv, conv_state, self.conv1d.weight)
+        return prework_eligible(
+            qkv, conv_state, self.conv1d.weight, key_dim=self.key_dim
+        )
 
     def _fused_conv_norm_rows_applies(self, B, S, mask, cache) -> bool:
         # Verify-width conv+silu+l2norm (MTPLX_FUSED_CONVNORM_VERIFY): the
@@ -1048,7 +1070,7 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
             return False
         if getattr(cache, "lengths", None) is not None:
             return False
-        if self.conv_dim != 10240 or self.key_dim != 2048:
+        if self.conv_dim not in (8192, 10240) or self.key_dim != 2048:
             return False
         if self.conv_kernel_size != 4 or self.head_k_dim != 128:
             return False
@@ -1059,7 +1081,9 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
         )
 
         # Same G14 device gate as the S=1 kernel (issue #400).
-        return device_supports_gdn_conv_norm_rows()
+        if self.conv_dim == 10240 and self.key_dim == 2048:
+            return device_supports_gdn_conv_norm_rows()
+        return device_supports_gdn_conv_norm_rows(self.conv_dim, self.key_dim)
 
     def _fused_step_applies(self, B, S, mask, cache) -> bool:
         # One-dispatch GDN step (MTPLX_FUSED_GDN_STEP): decode rows only,
@@ -1076,11 +1100,17 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
             return False
         if cache[1] is None:
             return False
-        if self.conv_dim != 10240 or self.key_dim != 2048:
+        if self.conv_dim not in (8192, 10240) or self.key_dim != 2048:
             return False
         if self.conv_kernel_size != 4 or self.head_k_dim != 128:
             return False
-        if self.num_v_heads != 48 or self.head_v_dim != 128 or self.num_k_heads != 16:
+        if (
+            self.num_v_heads not in (32, 48)
+            or self.head_v_dim != 128
+            or self.num_k_heads != 16
+        ):
+            return False
+        if self.conv_dim != 2 * self.key_dim + self.num_v_heads * self.head_v_dim:
             return False
         if getattr(self.conv1d, "bias", None) is not None:
             return False
@@ -1098,6 +1128,10 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
         if B * S != 1 or not _fused_gdn_out_enabled():
             return False
         if self.num_v_heads != 48 or self.head_v_dim != 128:
+            return False
+        # The kernel's out_proj width is the Flash Next hidden (2560). Other
+        # family members (qwen4_moe: 2048) run the stock chain.
+        if getattr(self, "hidden_size", None) != 2560:
             return False
         if not isinstance(self.norm, SigmoidRMSNormGated):
             return False
@@ -1155,28 +1189,33 @@ class GatedResidual(nn.Module):
 
     def _v3_read_applies(self, hyper_input: mx.array) -> bool:
         # v3 (two-dispatch, kernel-private 8-bit pack): single-row decode
-        # reads on the combine variant with bf16 module weights. Verify
+        # reads on the combine variant with bf16/fp16 module weights. Verify
         # widths (rows 2..8) and prefill stay on the eager chain.
         if not _fused_hc_v3_enabled():
             return False
-        if self.hc_count != 4 or self.hidden_size != 2560:
-            return False
         if "block_inject_weight" not in self:
             return False
-        if hasattr(self.input_mix_weight_down, "scales"):
+        down = self.input_mix_weight_down
+        if hasattr(down, "scales"):
             return False
         rows = 1
         for s in hyper_input.shape[:-1]:
             rows *= s
         if rows != 1:
             return False
+        lowrank = int(down.weight.shape[0])
         from mtplx.kernels.hyper_connection_v3 import (
             device_supports_hyper_v3,
             prepare_v3_pack,
+            supports_geometry,
         )
 
+        if not supports_geometry(self.hc_count, self.hidden_size, lowrank):
+            return False
         # G14 device gate before paying for the pack (issue #400).
-        if not device_supports_hyper_v3():
+        if not device_supports_hyper_v3(
+            self.hc_count, self.hidden_size, lowrank, hyper_input.dtype
+        ):
             return False
         if getattr(self, "_v3_pack", None) is None:
             self._v3_pack = prepare_v3_pack(self)
@@ -1335,6 +1374,9 @@ class SparseMoeBlock(_Qwen3NextSparseMoeBlock):
             and x.size == x.shape[-1]  # B*S == 1
             and _fused_moe_decode_enabled()
             and isinstance(sw, _FusedGateUpSwitchGLU)
+            # moe_glu_decode compiles K = 2560 (Flash Next hidden) as a
+            # constexpr; any other hidden size keeps the stock chain.
+            and x.shape[-1] == 2560
             and sw.bits == 4
             and sw.group_size in (32, 64)
             and getattr(sw.down_proj, "bits", None) == 4
@@ -1378,6 +1420,9 @@ class SparseMoeBlock(_Qwen3NextSparseMoeBlock):
             and x.size == x.shape[-2] * x.shape[-1]  # B == 1
             and _fused_moe_verify_enabled()
             and isinstance(sw, _FusedGateUpSwitchGLU)
+            # moe_glu_decode compiles K = 2560 (Flash Next hidden) as a
+            # constexpr; any other hidden size keeps the stock chain.
+            and x.shape[-1] == 2560
             and sw.bits == 4
             and sw.group_size in (32, 64)
             and getattr(sw.down_proj, "bits", None) == 4
@@ -1701,9 +1746,11 @@ class _FusedGDNInProj(nn.Module):
 
     All four share the layer input row; at qL=1 they are four separate GEMV
     dispatches per GDN layer (35 layers = 140 dispatches/step). Row-axis
-    concat of quantized packs is bit-exact per output row — each row's dot
-    and its quant groups are unchanged — so the fused output just splits at
-    the recorded row offsets. Same placeholder-at-build/load-fills contract
+    concat of quantized packs is bit-exact per output row at decode and
+    verify widths (1-3 rows, MLX's qmv path), so the fused output just splits
+    at the recorded row offsets. NOT bit-exact for prefill-size inputs (12
+    and 64 rows measured): qmm picks its split from the output width, ~4e-3
+    max abs in fp16 (tests/test_qwen4_moe_fusion_bitexact_real_shape.py). Same placeholder-at-build/load-fills contract
     as _FusedGateUpSwitchGLU."""
 
     def __init__(self, weight, scales, biases, group_size, bits, mode, splits):
@@ -1733,6 +1780,32 @@ _LAYER_GDN_RE = re.compile(
     r"^(.*\.layers\.(\d+)\.linear_attn)\.in_proj_qkv\.weight$"
 )
 _GDN_IN_PROJS = ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a")
+
+
+def _fusion_hidden_size(model) -> int | None:
+    """Input width of every sanitize-time fused projection: the trunk hidden.
+
+    Flash Next is 2560 and the Qwen4 open series is 2048; a constant here
+    derives the wrong (bits, group_size) for the other width.
+    """
+    for owner in (getattr(model, "language_model", None), model):
+        hidden = getattr(getattr(owner, "args", None), "hidden_size", None)
+        if isinstance(hidden, int) and hidden > 0:
+            return hidden
+    return None
+
+
+def _affine_layout(k_words: int, n_groups: int, k_in: int | None) -> tuple[int, int] | None:
+    """``(bits, group_size)`` of an affine pack with input width ``k_in``.
+
+    None when the packed shapes do not divide exactly: the caller then keeps
+    the stock modules instead of fusing with a guessed layout.
+    """
+    if not k_in or k_words <= 0 or n_groups <= 0:
+        return None
+    if (k_words * 32) % k_in or k_in % n_groups:
+        return None
+    return (k_words * 32) // k_in, k_in // n_groups
 
 
 def _fuse_gdn_in_proj_sanitize(model, out: dict) -> dict:
@@ -1768,9 +1841,10 @@ def _fuse_gdn_in_proj_sanitize(model, out: dict) -> dict:
         if any(w.shape[-1] != k_words or s.shape[-1] != n_groups for w, s, _ in parts):
             continue  # mixed packing: stay stock
         gdn = model.layers[idx].linear_attn
-        k_in = 2560  # in_proj input dim = hidden (same contract as gate_up)
-        group_size = k_in // n_groups
-        bits = (k_words * 32) // k_in
+        layout = _affine_layout(k_words, n_groups, _fusion_hidden_size(model))
+        if layout is None:
+            continue
+        bits, group_size = layout
         if bits not in (4, 8):
             continue
         rows = [w.shape[0] for w, _, _ in parts]
@@ -1809,8 +1883,9 @@ def _fuse_qsa_qkv_sanitize(model, out: dict) -> dict:
     """Sanitize-time QSA attention input fusion (MTPLX_FUSED_QSA_QKV).
 
     q/k/v and the indexer's qk projection all consume the layer input row;
-    row-axis concat of the quantized packs is bit-exact per output row (same
-    contract as the GDN in_proj fusion), so the 13 attention layers run one
+    row-axis concat of the quantized packs is bit-exact per output row at
+    decode/verify widths (qmv path), not for prefill-size inputs where the
+    qmm split differs (same contract as the GDN in_proj fusion), so the 13 attention layers run one
     shared-input GEMV instead of four. Biased checkpoints and mixed packings
     keep the stock chain."""
     if not _fused_qsa_qkv_enabled():
@@ -1858,9 +1933,10 @@ def _fuse_qsa_qkv_sanitize(model, out: dict) -> dict:
         attn = model.layers[idx].self_attn
         if getattr(attn, "indexer", None) is None:
             continue
-        k_in = 2560  # attention input dim = hidden (same contract as gate_up)
-        group_size = k_in // n_groups
-        bits = (k_words * 32) // k_in
+        layout = _affine_layout(k_words, n_groups, _fusion_hidden_size(model))
+        if layout is None:
+            continue
+        bits, group_size = layout
         if bits not in (4, 8):
             continue
         rows = [w.shape[0] for w, _, _ in parts]
@@ -2628,9 +2704,11 @@ def _fuse_gate_up_sanitize(model, out: dict) -> dict:
                 continue  # bf16/tiny checkpoints: stock path
             if (gb is None) != (ub is None):
                 continue
-            k_in = 2560  # gate/up input dim = hidden for both blocks
-            group_size = k_in // gs.shape[-1]
-            bits = (gw.shape[-1] * 32) // k_in
+            # gate/up input dim = hidden for both blocks
+            layout = _affine_layout(gw.shape[-1], gs.shape[-1], _fusion_hidden_size(model))
+            if layout is None:
+                continue  # packing does not divide the hidden width: stay stock
+            bits, group_size = layout
             if gb is None:
                 continue  # non-affine packing: unknown mode, stay stock
             mod = getattr(layer.mlp, sub)
@@ -2688,6 +2766,10 @@ _COMPILED_VERIFY_PLE: contextvars.ContextVar[Optional[mx.array]] = (
 # never built. Every cache leaf is bit-identical (the test compares bits).
 _QSA_HISTORY_ONLY: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "qwen4_exp_qsa_history_only", default=False
+)
+
+_QSA_MTP_INDEX_SHARE_MODE: contextvars.ContextVar[str | None] = (
+    contextvars.ContextVar("mtplx_qsa_mtp_index_share_mode", default=None)
 )
 
 
@@ -2950,10 +3032,18 @@ def _qsa_stock_rows_gather_kv(
 
 
 def _qsa_rows_gather_kv_route(cache: Any, rows: int) -> Any:
-    """Select the construction-bound gather only for its physical M=4 lane."""
+    """Select the construction-bound gather for a bound row width, else stock."""
 
-    if int(rows) == 4:
-        return cache.rows_gather_kv_m4
+    row_count = int(rows)
+    by_rows = getattr(cache, "rows_gather_kv_by_rows", None)
+    if isinstance(by_rows, dict) and row_count in by_rows:
+        candidate = by_rows[row_count]
+        if candidate is not None:
+            return candidate
+    if row_count == 4:
+        candidate = getattr(cache, "rows_gather_kv_m4", None)
+        if candidate is not None:
+            return candidate
     return _qsa_stock_rows_gather_kv
 
 
@@ -3072,6 +3162,10 @@ class QSACache:
         # materializes the pending capacity with the actual projected dtype.
         self._reserved_raw_capacity = 0
         self._reserved_pooled_capacity = 0
+        # MTP QSA index share (MTPLX_QWEN4_MTP_INDEX_SHARE): stores
+        # (blk_idx, tail_start_0, last_pos_start) across steps of one draft
+        # round; cleared on trim, state restore, history append, and depth <= 1.
+        self._mtp_shared_sel: tuple[mx.array, int, int] | None = None
 
     @property
     def offset(self) -> int:
@@ -3238,6 +3332,7 @@ class QSACache:
         # rows. The raw buffer needs no touch: future writes land at the same
         # absolute positions and overwrite.
         self.pooled_len = min(self.pooled_len, self.kv.offset // self.ratio)
+        self._mtp_shared_sel = None
         return trimmed
 
     @property
@@ -3283,6 +3378,7 @@ class QSACache:
         self.pooled_f32_t = None
         self._reserved_raw_capacity = 0 if raw is None else int(raw.shape[1])
         self._reserved_pooled_capacity = 0 if pooled is None else int(pooled.shape[1])
+        self._mtp_shared_sel = None
 
 
 class QSAIndexer(nn.Module):
@@ -3649,6 +3745,8 @@ class QSAIndexer(nn.Module):
         cache: QSACache,
         pooled: mx.array,
         total: int,
+        *,
+        record_shared: bool = False,
     ):
         """Stock MLX selector kept as the correctness oracle and kill-switch."""
 
@@ -3739,6 +3837,8 @@ class QSAIndexer(nn.Module):
             _qsa_prefill_count("decode_flash_skip")
             blk_idx = mx.sort(top_idx[0].astype(mx.int32))
             tail_start = ((pos_start + 1) // self.ratio) * self.ratio
+            if record_shared:
+                cache._mtp_shared_sel = (blk_idx, tail_start, pos_start)
             return ("flash", blk_idx, tail_start)
 
         if (
@@ -3764,6 +3864,8 @@ class QSAIndexer(nn.Module):
             # so the visible-complete-block count is (pos_start+1) // ratio.
             _qsa_prefill_count("decode_gather")
             tail_start = ((pos_start + 1) // self.ratio) * self.ratio
+            if record_shared:
+                cache._mtp_shared_sel = (blk_idx, tail_start, pos_start)
             tail_ids = mx.arange(tail_start, total, dtype=mx.int32)
             return mx.concatenate([tok_from_blocks, tail_ids])
 
@@ -3814,6 +3916,10 @@ class QSAIndexer(nn.Module):
         # Blocks -> tokens, plus the visible tail, intersected with causal.
         if S == 1:
             _qsa_prefill_count("decode_dense_mask")
+            if record_shared and not fixed_capacity:
+                blk_idx = mx.sort(top_idx[0].astype(mx.int32))
+                tail_start = ((pos_start + 1) // self.ratio) * self.ratio
+                cache._mtp_shared_sel = (blk_idx, tail_start, pos_start)
         tok_sel = mx.repeat(selected, self.ratio, axis=1)
         if fixed_capacity:
             # Fixed bank: the mask spans the static raw-key capacity so the
@@ -4405,6 +4511,48 @@ class QSAIndexer(nn.Module):
             return result.selection[..., :total]
         raise ValueError(f"unknown compiled QSA indexer mode {mode!r}")
 
+    def _format_shared_decode_selection(
+        self,
+        blk_idx: mx.array,
+        tail_start_0: int,
+        total: int,
+    ):
+        """Format a reused MTP step-0 block selection for the active decode lane.
+
+        Keeps ``tail_start = tail_start_0`` with live ``total = pos_start + 1``
+        so every block in ``blk_idx`` (< ``tail_start_0 // ratio``) stays
+        strictly disjoint from the tail ``[tail_start_0, total)``, which always
+        includes all newly drafted tokens even across ``ratio`` block boundaries.
+        """
+
+        if _qsa_flash_enabled():
+            _qsa_prefill_count("decode_flash_skip")
+            return ("flash", blk_idx, tail_start_0)
+        if _qsa_gather_decode_enabled():
+            _qsa_prefill_count("decode_gather")
+            tok_from_blocks = (
+                blk_idx[:, None] * self.ratio
+                + mx.arange(self.ratio, dtype=mx.int32)
+            ).reshape(-1)
+            tail_ids = mx.arange(tail_start_0, total, dtype=mx.int32)
+            return mx.concatenate([tok_from_blocks, tail_ids])
+        nb_0 = tail_start_0 // self.ratio
+        selected = mx.zeros((1, nb_0), dtype=mx.bool_)
+        selected = mx.put_along_axis(
+            selected,
+            blk_idx[None, :].astype(mx.int64),
+            mx.array(True),
+            axis=-1,
+        )
+        tok_sel = mx.repeat(selected, self.ratio, axis=1)
+        if tail_start_0 < total:
+            pad = mx.zeros((1, total - tail_start_0), dtype=mx.bool_)
+            tok_sel = mx.concatenate([tok_sel, pad], axis=1)
+        tpos = mx.arange(total, dtype=mx.int32)
+        mask = tok_sel | (tpos[None, :] >= tail_start_0)
+        _qsa_prefill_count("decode_dense_mask")
+        return mask[None, None]
+
     def _call_rows(
         self,
         hidden: mx.array,
@@ -4429,6 +4577,32 @@ class QSAIndexer(nn.Module):
         # the Metal preparation/selectors and the dense==sparse shortcut
         # cannot run; the stock eager arithmetic is what the trace records.
         fixed_capacity = bool(getattr(cache, "fixed_capacity", False))
+        share_mode = (
+            _QSA_MTP_INDEX_SHARE_MODE.get()
+            if decode and not fixed_capacity and not _QSA_HISTORY_ONLY.get()
+            else None
+        )
+        if share_mode == "reuse":
+            shared = cache._mtp_shared_sel
+            if shared is not None and shared[2] + 1 == pos_start:
+                blk_idx, tail_start_0, _ = shared
+                cache.pooled_len = min(cache.pooled_len, cache.kv.offset // self.ratio)
+                qk = self.index_qk_proj(hidden) if qk_rows is None else qk_rows
+                k = qk[..., self.n_heads * self.head_dim :].reshape(
+                    B, S, self.head_dim
+                )
+                cache.write_raw(k)
+                self._extend_pooled(cache, T)
+                cache._mtp_shared_sel = (blk_idx, tail_start_0, pos_start)
+                return self._format_shared_decode_selection(
+                    blk_idx, tail_start_0, T
+                )
+            # Step 0 was below the sparse threshold or position did not advance
+            # monotonically: clear stale state and record on this step.
+            cache._mtp_shared_sel = None
+            share_mode = "record"
+        record_shared = share_mode == "record"
+
         if not fixed_capacity:
             # The cache's own pooled blocks end where its keys do. A forward
             # that raised after pooling its blocks, before attention wrote its
@@ -4441,6 +4615,11 @@ class QSAIndexer(nn.Module):
                 total=T,
                 last_nb=last_nb,
             )
+            effective_compiled_mode = (
+                "blocks"
+                if record_shared and compiled_mode == "dense_mask"
+                else compiled_mode
+            )
             compiled_source = hidden if qk_rows is None else qk_rows
             if self._compiled_route_supported(
                 compiled_source,
@@ -4448,15 +4627,23 @@ class QSAIndexer(nn.Module):
                 pos_start=pos_start,
                 qk_rows_supplied=qk_rows is not None,
                 decode=decode,
-                mode=compiled_mode,
+                mode=effective_compiled_mode,
             ):
-                return self._call_rows_compiled(
+                res = self._call_rows_compiled(
                     hidden,
                     pos_start,
                     cache,
                     qk_rows,
-                    mode=compiled_mode,
+                    mode=effective_compiled_mode,
                 )
+                if record_shared and effective_compiled_mode == "blocks":
+                    _, blk_idx, tail_start_0 = res
+                    cache._mtp_shared_sel = (blk_idx, tail_start_0, pos_start)
+                    if compiled_mode == "dense_mask":
+                        return self._format_shared_decode_selection(
+                            blk_idx, tail_start_0, T
+                        )
+                return res
 
         # qk_rows: the layer's fused shared-input GEMV already produced this
         # projection (MTPLX_FUSED_QSA_QKV) — same rows bit-exactly.  Keeping
@@ -4529,7 +4716,9 @@ class QSAIndexer(nn.Module):
             and self._fused_selector_supported(q, pooled_backing)
         )
         if not legacy_fused:
-            return self._select_eager(q, pos_start, cache, pooled, T)
+            return self._select_eager(
+                q, pos_start, cache, pooled, T, record_shared=record_shared
+            )
 
         if decode and _qsa_flash_enabled():
             block_ids, _, _ = self._select_fused(
@@ -4541,6 +4730,8 @@ class QSAIndexer(nn.Module):
                 "blocks",
             )
             tail_start = ((pos_start + 1) // self.ratio) * self.ratio
+            if record_shared:
+                cache._mtp_shared_sel = (block_ids[0], tail_start, pos_start)
             return ("flash", block_ids[0], tail_start)
 
         if (
@@ -4558,6 +4749,19 @@ class QSAIndexer(nn.Module):
                 "row_tokens",
             )
             return ("gather_rows", token_idx, token_ok)
+
+        if decode and record_shared:
+            block_ids, _, _ = self._select_fused(
+                q,
+                pos_start,
+                pooled_backing,
+                nb_total,
+                T,
+                "blocks",
+            )
+            tail_start = ((pos_start + 1) // self.ratio) * self.ratio
+            cache._mtp_shared_sel = (block_ids[0], tail_start, pos_start)
+            return self._format_shared_decode_selection(block_ids[0], tail_start, T)
 
         return self._select_fused(
             q,
@@ -6824,6 +7028,7 @@ class TextModel(nn.Module):
         return_hidden: bool = False,
         mtp_hidden_variant: str | None = None,
         position_offset: int | None = None,
+        mtp_depth: int | None = None,
     ):
         """Draft logits from the trunk's widened stream + next token ids.
 
@@ -6834,7 +7039,10 @@ class TextModel(nn.Module):
         the QSA cache offset (contract mtp_position_mode="cache").
         """
         emb = self.model.embed_tokens(next_token_ids)
-        h = self.mtp.fuse_and_run(hidden_states, emb, mtp_cache)
+        # Pass the depth only when a caller gives one: a bound head whose
+        # fuse_and_run has no ``mtp_depth`` parameter keeps working.
+        depth_kwargs = {} if mtp_depth is None else {"mtp_depth": mtp_depth}
+        h = self.mtp.fuse_and_run(hidden_states, emb, mtp_cache, **depth_kwargs)
         logits = self._mtp_draft_head_logits(self.mtp.hyper_connection_mixer(h))
         if return_hidden:
             return logits, h
@@ -6895,7 +7103,15 @@ class Qwen4ExpMTP(nn.Module):
     can only cost speed, never quality.
     """
 
-    def __init__(self, args: TextArgs):
+    def __init__(self, args: TextArgs, layers: int | None = None):
+        # The head builds exactly ONE decoder layer. ``layers`` exists so a
+        # caller that counts the shipped mtp.layers.* tensors can pass the
+        # count through; any count other than 1 is a head this class cannot
+        # build, so refuse it instead of silently dropping layers.
+        if layers is not None and layers != 1:
+            raise ValueError(
+                f"Qwen4ExpMTP builds exactly one decoder layer; got layers={layers!r}"
+            )
         super().__init__()
         d = args.hidden_size
         self.pre_fc_norm_embedding = nn.RMSNorm(d, eps=args.rms_norm_eps)
@@ -6950,14 +7166,37 @@ class Qwen4ExpMTP(nn.Module):
             "dtype": str(dtype),
         }
 
-    def fuse_and_run(self, widened: mx.array, tok_emb: mx.array, cache) -> mx.array:
+    def fuse_and_run(
+        self,
+        widened: mx.array,
+        tok_emb: mx.array,
+        cache,
+        mtp_depth: int | None = None,
+    ) -> mx.array:
         """Fuse (widened, token embedding) and run the head's layer; returns
         the PRE-mixer widened output — the recursion state for deeper drafts."""
         h = self._mtp_prepare_inputs_impl(widened, tok_emb)
         # cache is the make_mtp_cache() list (runtime convention); the single
         # layer consumes its own QSACache entry
         layer_cache = cache[0] if cache is not None else None
-        return self.layers[0](h, input_ids=None, ssm_mask=None, cache=layer_cache)
+        is_shareable_cache = isinstance(layer_cache, QSACache) and not getattr(
+            layer_cache, "fixed_capacity", False
+        )
+        if not qwen4_mtp_index_share_enabled() or not is_shareable_cache:
+            if isinstance(layer_cache, QSACache):
+                layer_cache._mtp_shared_sel = None
+            return self.layers[0](h, input_ids=None, ssm_mask=None, cache=layer_cache)
+
+        if mtp_depth is None or mtp_depth <= 1:
+            layer_cache._mtp_shared_sel = None
+            mode = "record" if mtp_depth == 1 else None
+        else:
+            mode = "reuse"
+        token = _QSA_MTP_INDEX_SHARE_MODE.set(mode)
+        try:
+            return self.layers[0](h, input_ids=None, ssm_mask=None, cache=layer_cache)
+        finally:
+            _QSA_MTP_INDEX_SHARE_MODE.reset(token)
 
     def fuse_and_run_history(
         self,
@@ -6975,6 +7214,8 @@ class Qwen4ExpMTP(nn.Module):
 
         h = self._prepare_inputs_eager(widened, tok_emb)
         layer_cache = cache[0] if cache is not None else None
+        if isinstance(layer_cache, QSACache):
+            layer_cache._mtp_shared_sel = None
         layer = self.layers[0]
         if (
             isinstance(layer_cache, QSACache)
@@ -7125,8 +7366,17 @@ class Model(nn.Module):
     # The runtime drives the draft surface on the wrapper (self.model.*)
     # while validate_mtp_support reads it off language_model — both resolve
     # to the same TextModel implementation.
-    def mtp_forward(self, hidden_states, next_token_ids, **kwargs):
-        return self.language_model.mtp_forward(hidden_states, next_token_ids, **kwargs)
+    def mtp_forward(
+        self,
+        hidden_states,
+        next_token_ids,
+        *,
+        mtp_depth: int | None = None,
+        **kwargs,
+    ):
+        return self.language_model.mtp_forward(
+            hidden_states, next_token_ids, mtp_depth=mtp_depth, **kwargs
+        )
 
     def mtp_update_cache(self, hidden_states, next_token_ids, **kwargs):
         return self.language_model.mtp_update_cache(hidden_states, next_token_ids, **kwargs)
@@ -7367,12 +7617,13 @@ def is_qwen4_exp_mtp_config(config: dict) -> bool:
     (``mtp``/``mtp_num_hidden_layers`` arrive null), so weight presence is
     decided by :meth:`Model.attach_mtp` at inject time — mirroring the
     DeepSeek-V4 "weight presence is decided later" convention.
+
+    The Qwen4 open series (``qwen4_moe`` / ``qwen4_moe_text``) is the same
+    architecture and matches too (see :mod:`mtplx.qwen4_family`).
     """
-    cfg = config or {}
-    mt = str(cfg.get("model_type") or "").lower()
-    tc = cfg.get("text_config") or {}
-    tmt = str(tc.get("model_type") or "").lower()
-    return "qwen4_exp" in (mt, tmt) or "qwen4_exp_text" in (mt, tmt)
+    from mtplx.qwen4_family import is_qwen4_family_config
+
+    return is_qwen4_family_config(config or {})
 
 
 def inject_qwen4_exp_mtp_support(

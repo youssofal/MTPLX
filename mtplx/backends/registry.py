@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from mtplx.profiles import DEFAULT_PROFILE_NAME, PROFILE_CHOICES, resolve_profile_name
+from mtplx.qwen4_family import QWEN4_FAMILY_ARCHITECTURES, QWEN4_FAMILY_MODEL_TYPES
 from mtplx.version import __version__
 
 _LOG = logging.getLogger(__name__)
@@ -252,11 +253,12 @@ ARCHITECTURE_CATALOG: dict[str, ArchitectureSupport] = {
         # model_type qwen4_exp / qwen4_exp_text, Qwen4ExpForConditionalGeneration.
         # The speculative pre-drop aliases (qwen4/qwen3_8/qwen3_9) are gone —
         # qwen3_8-shaped names must never be swallowed into this family (#268).
+        # The Qwen4 open series (Qwen/Qwen4-35B-A3B) ships the same trunk as
+        # qwen4_moe / qwen4_moe_text, Qwen4MoeForConditionalGeneration. All
+        # spellings come from mtplx.qwen4_family so they stay in one place.
         aliases=(
-            "qwen4_exp",
-            "qwen4_exp_text",
-            "Qwen4ExpForConditionalGeneration",
-            "Qwen4ExpForCausalLM",
+            *sorted(QWEN4_FAMILY_MODEL_TYPES),
+            *sorted(QWEN4_FAMILY_ARCHITECTURES),
         ),
         config_markers=(),
         family_gate="mlx-lm-ar",
@@ -1272,7 +1274,7 @@ _DECLARED_MODULES_LOWERED = {
 # deliberately absent: its runnability is decided by the pinned-artifact
 # geometry/sidecar gate on its catalog row (supply-chain fence), never by
 # model_type alone.
-_INTREE_MODEL_TYPES = {"deepseek_v4", "inkling2_loop", "qwen4_exp", "qwen4_exp_text"}
+_INTREE_MODEL_TYPES = {"deepseek_v4", "inkling2_loop", *QWEN4_FAMILY_MODEL_TYPES}
 
 # Families whose catalog family_gate is an artifact-integrity fence (pinned
 # geometry + pinned sidecars). A gate failure here refuses outright and is
@@ -1525,8 +1527,16 @@ def compatibility_for_inspection(inspection: Any) -> CompatibilityVerdict:
     # refuse).
     native_path = _native_construction_path(inspection)
     constructable = native_path is not None and _passes_mlx_lm_ar_gate(inspection)
+    from mtplx.tokenizer_compat import tokenizer_compat_dir
+
+    # A standard tokenizer in tokenizer-compat/ (root has only the auto_map
+    # custom tokenizer) is loaded from there by the runtime, without remote code.
     if _requires_remote_code(model_dir) and not (
-        native_path is not None and _file_present(inspection, "tokenizer.json")
+        native_path is not None
+        and (
+            _file_present(inspection, "tokenizer.json")
+            or tokenizer_compat_dir(model_dir) is not None
+        )
     ):
         # auto_map alone is not a refusal: MTPLX never executes repository
         # code, so custom classes are simply ignored when this build ships
