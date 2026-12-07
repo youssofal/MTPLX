@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import fnmatch
 import json
 import math
 import pathlib
@@ -40,6 +41,58 @@ DEFAULT_NATIVE_FLOOR_PCT = 95.0
 DEFAULT_MAX_TEMP_DELTA_C = 10.0
 DEFAULT_MAX_TIME_DELTA_MIN = 15.0
 LENGTH_NORM_DIFF_RATIO = 0.10
+
+# Seam 4C decline taxonomy: separate normal compile-lifecycle transitions from
+# true fallback declines. Unrecognized positive counters fail closed as true
+# fallbacks so new fallback reasons can never hide silently.
+SITE_LIFECYCLE_BASE_KEYS = frozenset({"key_new", "recording", "verifying", "warming"})
+COMPILE_LIFECYCLE_EXACT_KEYS = frozenset(
+    {
+        "key_new",
+        "native_site:key_new",
+        "recording",
+        "native_site:recording",
+        "verifying",
+        "native_site:verifying",
+        "warming",
+        "native_site:warming",
+        "block_draft_propose_compiled",
+        "block_draft_verify_compiled",
+    }
+)
+TRUE_FALLBACK_EXACT_KEYS = frozenset(
+    {
+        "resting",
+        "native_site:resting",
+        "refused",
+        "native_site:refused",
+        "signature_unstable",
+        "native_site:signature_unstable",
+        "state_shared",
+        "native_site:state_shared",
+        "strided_inputs",
+        "native_site:strided_inputs",
+        "capacity_not_bucketed",
+        "native_site:capacity_not_bucketed",
+        "no_compiled_lane",
+        "native_site:no_compiled_lane",
+        "width_off_the_ladder",
+        "native_site:width_off_the_ladder",
+        "unsupported_prequant",
+        "native_site:unsupported_prequant",
+        "lane_retired",
+        "native_site:lane_retired",
+    }
+)
+TRUE_FALLBACK_PREFIXES = (
+    "refused:",
+    "native_site:refused:",
+    "eager:",
+    "block_draft_bypass_",
+)
+BASELINE_ROLES = frozenset({"prior_main", "prior_v3"})
+BASELINE_KNOWN_DEFECT_CLASS = "baseline_known_defect"
+UNSUPPORTED_FAMILY_STATUS = "unsupported_family"
 
 
 def _to_float(val: Any) -> float | None:
@@ -253,23 +306,223 @@ def _extract_thermal(raw: dict[str, Any]) -> tuple[str | None, str | None, bool]
     return s_norm, e_norm, valid
 
 
-def _extract_unexpected_declines(raw: dict[str, Any]) -> dict[str, int]:
+def is_true_fallback_key(key: str) -> bool:
+    """True when ``key`` matches the explicit true-fallback decline taxonomy."""
+    return key in TRUE_FALLBACK_EXACT_KEYS or key.startswith(TRUE_FALLBACK_PREFIXES)
+
+
+def _matches_decline_pattern(key: str, patterns: tuple[str, ...] | list[str] | set[str]) -> bool:
+    return any(key == pat or fnmatch.fnmatchcase(key, pat) for pat in patterns)
+
+
+def load_expected_declines(path: pathlib.Path) -> dict[str, dict[str, Any]]:
+    """Load and validate a per-arm expected-declines sidecar JSON file.
+
+    Schema::
+
+        {
+          "arms": {
+            "<arm_id>": {
+              "classification": "baseline_known_defect",
+              "allowed_declines": ["resting", "native_site:resting"]
+            }
+          }
+        }
+
+    Non-empty ``allowed_declines`` is rejected unless ``classification`` is
+    ``"baseline_known_defect"``. Candidate rows are still strictly barred from
+    using any exemption inside ``parse_receipt``.
+    """
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or not isinstance(payload.get("arms"), dict):
+        raise ValueError(f"expected-declines sidecar must be an object with an 'arms' dict: {path}")
+    normalized: dict[str, dict[str, Any]] = {}
+    for arm_id, entry in payload["arms"].items():
+        if not isinstance(arm_id, str) or not arm_id.strip():
+            raise ValueError(f"invalid empty arm_id in expected-declines sidecar: {path}")
+        if not isinstance(entry, dict):
+            raise ValueError(f"arm {arm_id!r} entry must be a JSON object: {path}")
+        classification = str(entry.get("classification") or "").strip()
+        raw_allowed = entry.get("allowed_declines")
+        if raw_allowed is None:
+            allowed: list[str] = []
+        elif isinstance(raw_allowed, list) and all(isinstance(x, str) and x.strip() for x in raw_allowed):
+            allowed = [x.strip() for x in raw_allowed]
+        else:
+            raise ValueError(f"arm {arm_id!r} 'allowed_declines' must be a list of non-empty strings")
+        if allowed and classification != BASELINE_KNOWN_DEFECT_CLASS:
+            raise ValueError(
+                f"arm {arm_id!r} has non-empty allowed_declines with classification={classification!r}; "
+                f"only {BASELINE_KNOWN_DEFECT_CLASS!r} is permitted"
+            )
+        note = str(entry.get("note") or "").strip()
+        normalized[arm_id.strip()] = {
+            "classification": classification,
+            "allowed_declines": tuple(allowed),
+            "note": note,
+        }
+    return normalized
+
+
+def classify_declines(
+    raw: dict[str, Any],
+    *,
+    max_tokens: int | None = None,
+    native_floor_pct: float = DEFAULT_NATIVE_FLOOR_PCT,
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Split positive ``decline_counters`` into ``(compile_lifecycle, true_fallbacks)``.
+
+    Compile-lifecycle counters cover initial recording/verification/warmup and
+    power-of-two cache bucket transitions. Conditional keys
+    (``qwen4_draft_non_native`` and ``fixed_m4_short_window``) are treated as
+    compile-lifecycle ONLY when strictly bounded; excess counts and any unknown
+    positive counter fail closed into ``true_fallbacks``.
+    """
     declines = _nested_get(
         raw,
         ("decline_counters",),
         ("runtime_receipt", "decline_counters"),
     )
     if not isinstance(declines, dict):
-        return {}
-    expected = set(raw.get("expected_declines") or ())
-    out: dict[str, int] = {}
+        return {}, {}
+
+    positive: dict[str, int] = {}
     for key, val in sorted(declines.items()):
-        if key in expected:
-            continue
         count = _to_int(val)
         if count is not None and count > 0:
-            out[str(key)] = count
-    return out
+            positive[str(key)] = count
+    if not positive:
+        return {}, {}
+
+    site_lifecycle_total = 0
+    for key, count in positive.items():
+        base = key[len("native_site:"):] if key.startswith("native_site:") else key
+        if base in SITE_LIFECYCLE_BASE_KEYS:
+            site_lifecycle_total += count
+
+    draft_den = _to_int(
+        _nested_get(
+            raw,
+            ("draft_total_rounds",),
+            ("runtime_receipt", "draft_total_rounds"),
+            ("native", "draft_total_rounds"),
+            ("total_rounds",),
+            ("verify_calls",),
+            ("runtime_receipt", "total_rounds"),
+        )
+    )
+    max_share = max(0.0, (100.0 - native_floor_pct) / 100.0)
+    eff_max_tokens = (
+        max_tokens
+        if max_tokens is not None
+        else _to_int(_nested_get(raw, ("max_tokens",), ("request_max_tokens",)))
+    )
+    num_turns = _to_int(_nested_get(raw, ("num_turns",), ("turns",)))
+    tail_limit = num_turns if (num_turns is not None and num_turns >= 1) else 1
+
+    compile_lifecycle: dict[str, int] = {}
+    true_fallbacks: dict[str, int] = {}
+    for key, count in positive.items():
+        if key in COMPILE_LIFECYCLE_EXACT_KEYS:
+            compile_lifecycle[key] = count
+        elif key == "qwen4_draft_non_native":
+            # Draft transitions occur alongside site key_new/recording/verifying/warming
+            # events (up to ~2x verify transitions for multi-depth draft chains).
+            within_site_bound = site_lifecycle_total > 0 and count <= site_lifecycle_total * 2
+            within_share_bound = (
+                draft_den is None
+                or draft_den <= 0
+                or (count / draft_den) <= max_share
+            )
+            if within_site_bound and within_share_bound:
+                compile_lifecycle[key] = count
+            else:
+                true_fallbacks[key] = count
+        elif key == "fixed_m4_short_window":
+            # Allowed only on max_tokens <= 1 or a single final 1-token tail per turn.
+            if count <= tail_limit:
+                compile_lifecycle[key] = count
+            else:
+                true_fallbacks[key] = count
+        else:
+            # Explicit true fallbacks AND any unrecognized counter fail closed.
+            true_fallbacks[key] = count
+    return compile_lifecycle, true_fallbacks
+
+
+def _extract_unexpected_declines(
+    raw: dict[str, Any],
+    *,
+    role: str = "candidate",
+    arm_id: str | None = None,
+    run_id: str | None = None,
+    max_tokens: int | None = None,
+    native_floor_pct: float = DEFAULT_NATIVE_FLOOR_PCT,
+    expected_declines: dict[str, dict[str, Any]] | None = None,
+) -> tuple[dict[str, int], dict[str, int], dict[str, int], str | None, str | None, list[str]]:
+    """Return ``(compile_lifecycle, baseline_known_defects, unexpected, classification, note, errors)``."""
+    compile_lifecycle, true_fallbacks = classify_declines(
+        raw,
+        max_tokens=max_tokens,
+        native_floor_pct=native_floor_pct,
+    )
+    baseline_known_defects: dict[str, int] = {}
+    unexpected: dict[str, int] = dict(true_fallbacks)
+    classification: str | None = None
+    note: str | None = None
+    errors: list[str] = []
+
+    matched_key: str | None = None
+    matched_entry: dict[str, Any] | None = None
+    if expected_declines:
+        for candidate_key in (arm_id, run_id):
+            if candidate_key and candidate_key in expected_declines:
+                matched_key = candidate_key
+                matched_entry = expected_declines[candidate_key]
+                break
+
+    if matched_entry is not None:
+        entry_class = str(matched_entry.get("classification") or "").strip()
+        raw_allowed = matched_entry.get("allowed_declines") or ()
+        allowed = tuple(str(x).strip() for x in raw_allowed if str(x).strip())
+        entry_note = str(matched_entry.get("note") or "").strip() or None
+        if role in BASELINE_ROLES and entry_class == BASELINE_KNOWN_DEFECT_CLASS:
+            unexpected = {}
+            for key, count in true_fallbacks.items():
+                if _matches_decline_pattern(key, allowed):
+                    baseline_known_defects[key] = count
+                else:
+                    unexpected[key] = count
+            if baseline_known_defects:
+                classification = BASELINE_KNOWN_DEFECT_CLASS
+                note = entry_note
+        elif role == "candidate" and allowed:
+            # Candidate arms MUST NEVER receive baseline_known_defect exemptions.
+            errors.append(f"sidecar_candidate_exemption_rejected:{matched_key}")
+        elif allowed and entry_class != BASELINE_KNOWN_DEFECT_CLASS:
+            errors.append(f"sidecar_invalid_classification:{matched_key}={entry_class or 'empty'}")
+
+    return compile_lifecycle, baseline_known_defects, unexpected, classification, note, errors
+
+
+def _is_unsupported_family_placeholder(raw: dict[str, Any], role: str) -> bool:
+    if role != "prior_main":
+        return False
+    if raw.get("unsupported_family") is True:
+        return True
+    for key in ("status", "prior_main", "prior_main_status", "reason"):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip().lower() == UNSUPPORTED_FAMILY_STATUS:
+            return True
+    return False
+
+
+def _declares_prior_main_unsupported(raw: dict[str, Any]) -> bool:
+    for key in ("prior_main", "prior_main_status"):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip().lower() == UNSUPPORTED_FAMILY_STATUS:
+            return True
+    return False
 
 
 def _fmt(val: float | None, digits: int = 1, suffix: str = "") -> str:
@@ -380,7 +633,15 @@ class ScoredRow:
     draft_native_pct: float | None = None
     verify_native_pct: float | None = None
     native_round_pct: float | None = None
+    compile_lifecycle_counters: dict[str, int] = field(default_factory=dict)
+    baseline_known_defects: dict[str, int] = field(default_factory=dict)
     unexpected_declines: dict[str, int] = field(default_factory=dict)
+    decline_classification: str | None = None
+    decline_note: str | None = None
+    arm_id: str | None = None
+    is_unsupported_family: bool = False
+    prior_main_unsupported: bool = False
+    prior_main_status: str | None = None
 
     # Derived comparisons & gating
     prior_main_delta_pct: float | None = None
@@ -391,10 +652,14 @@ class ScoredRow:
     external_delta_pct: float | None = None
     void_reasons: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
     blank_count: int = 0
 
     def is_void(self) -> bool:
         return bool(self.void_reasons)
+
+    def has_baseline_known_defect(self) -> bool:
+        return bool(self.baseline_known_defects)
 
     def is_halt_regression(self) -> bool:
         return self.prior_delta_pct is not None and self.prior_delta_pct <= REGRESSION_HALT_PCT
@@ -406,6 +671,8 @@ class ScoredRow:
         return self.external_delta_pct is not None and self.external_delta_pct < 0.0
 
     def status_badge(self) -> str:
+        if self.is_unsupported_family:
+            return "UNSUPPORTED_FAMILY"
         tags: list[str] = []
         if self.is_halt_regression():
             tags.append("HALT(<-20%)")
@@ -415,12 +682,16 @@ class ScoredRow:
             tags.append("REGR(<-5%)")
         if self.is_external_loss():
             tags.append("EXT_LOSS")
+        if self.has_baseline_known_defect():
+            tags.append("KNOWN_DEFECT")
         if self.blank_count > 0:
             tags.append(f"BLANKS({self.blank_count})")
         return " ".join(tags) if tags else "OK"
 
     def sort_key(self) -> tuple[Any, ...]:
-        if self.is_halt_regression():
+        if self.is_unsupported_family:
+            bucket = 6
+        elif self.is_halt_regression():
             bucket = 0
         elif self.is_void():
             bucket = 1
@@ -460,6 +731,7 @@ def parse_receipt(
     *,
     native_floor_pct: float,
     require_uncapped: bool,
+    expected_declines: dict[str, dict[str, Any]] | None = None,
 ) -> ScoredRow:
     role = str(raw.get("role") or ("external" if raw.get("is_external_engine") else "candidate")).strip().lower()
     engine = str(raw.get("engine") or "mtplx").strip()
@@ -468,8 +740,39 @@ def parse_receipt(
     tier = str(raw.get("tier") or "product").strip().lower()
     headline = bool(raw.get("headline", False))
     interleaved = bool(raw.get("interleaved", False))
+    arm_id_raw = raw.get("arm") or raw.get("arm_id")
+    arm_id = str(arm_id_raw).strip() if isinstance(arm_id_raw, str) and arm_id_raw.strip() else None
     run_id = str(raw.get("run_id") or raw.get("id") or f"{engine}:{model}:{mode}").strip()
     group_key = str(raw.get("group") or raw.get("task") or f"{model}|{mode}|{tier}").strip()
+
+    if _is_unsupported_family_placeholder(raw, role):
+        note_text = str(raw.get("note") or "model family unsupported on prior_main release").strip()
+        return ScoredRow(
+            source_file=source_file,
+            run_id=run_id,
+            group_key=group_key,
+            engine=engine,
+            role=role,
+            model=model,
+            mode=mode,
+            tier=tier,
+            headline=headline,
+            interleaved=interleaved,
+            timestamp_s=None,
+            die_temp_c=None,
+            max_tokens=None,
+            temperature=None,
+            wall_s=None,
+            output_tokens=None,
+            s_per_1k_tok=None,
+            arm_id=arm_id,
+            is_unsupported_family=True,
+            prior_main_unsupported=True,
+            prior_main_status=UNSUPPORTED_FAMILY_STATUS,
+            notes=[f"prior_main=unsupported_family ({note_text})"],
+        )
+
+    prior_main_unsupported = _declares_prior_main_unsupported(raw)
 
     if tier == "product":
         # Never substitute single-request elapsed or decode_elapsed_s for full task wall time on PRODUCT rows.
@@ -497,10 +800,26 @@ def parse_receipt(
 
     pre_pct, dft_pct, ver_pct, native_round, native_errs = compute_stage_native_pct(raw)
     t_start, t_end, thermal_valid = _extract_thermal(raw)
-    unexpected_declines = _extract_unexpected_declines(raw)
+    (
+        compile_lifecycle,
+        baseline_known_defects,
+        unexpected_declines,
+        decline_classification,
+        decline_note,
+        sidecar_errs,
+    ) = _extract_unexpected_declines(
+        raw,
+        role=role,
+        arm_id=arm_id,
+        run_id=run_id,
+        max_tokens=max_tokens,
+        native_floor_pct=native_floor_pct,
+        expected_declines=expected_declines,
+    )
 
     void_reasons: list[str] = list(native_errs)
     warnings: list[str] = []
+    notes: list[str] = []
 
     if raw.get("void") is True:
         void_reasons.append(str(raw.get("void_reason") or "marked_void_in_receipt"))
@@ -513,6 +832,7 @@ def parse_receipt(
     elif (headline or require_uncapped) and max_tokens is not None and max_tokens <= 512:
         void_reasons.append(f"short_cap_max_tokens_{max_tokens}_banned_for_headline")
     if role != "external":
+        void_reasons.extend(sidecar_errs)
         if native_round is not None and native_round < native_floor_pct:
             void_reasons.append(
                 f"silent_fallback_native_round_pct_{native_round:.2f}_below_{native_floor_pct:.1f}"
@@ -528,9 +848,17 @@ def parse_receipt(
                 and raw_total_rounds > 0
             ):
                 void_reasons.append("missing_draft_native_coverage_in_speculative_mode")
+        if baseline_known_defects:
+            bkeys = ",".join(f"{k}={v}" for k, v in baseline_known_defects.items())
+            warnings.append(f"{BASELINE_KNOWN_DEFECT_CLASS}:{bkeys}")
+            suffix = f" ({decline_note})" if decline_note else ""
+            notes.append(f"{BASELINE_KNOWN_DEFECT_CLASS}: {bkeys}{suffix}")
         if unexpected_declines:
             keys = ",".join(f"{k}={v}" for k, v in unexpected_declines.items())
             void_reasons.append(f"unexpected_decline_counters:{keys}")
+        if compile_lifecycle:
+            lkeys = ",".join(f"{k}={v}" for k, v in compile_lifecycle.items())
+            notes.append(f"compile_lifecycle: {lkeys}")
     if t_end in ("heavy", "trapping", "critical"):
         warnings.append(f"thermal_end={t_end}")
 
@@ -626,11 +954,18 @@ def parse_receipt(
         draft_native_pct=dft_pct,
         verify_native_pct=ver_pct,
         native_round_pct=native_round,
+        compile_lifecycle_counters=compile_lifecycle,
+        baseline_known_defects=baseline_known_defects,
         unexpected_declines=unexpected_declines,
+        decline_classification=decline_classification,
+        decline_note=decline_note,
+        arm_id=arm_id,
+        prior_main_unsupported=prior_main_unsupported,
         prior_delta_pct=_to_float(raw.get("prior_delta_pct")),
         external_delta_pct=_to_float(raw.get("external_delta_pct")),
         void_reasons=void_reasons,
         warnings=warnings,
+        notes=notes,
     )
     return row
 
@@ -659,7 +994,14 @@ def attach_comparisons(
         by_group.setdefault(row.group_key, []).append(row)
 
     for group_rows in by_group.values():
-        prior_mains = [r for r in group_rows if r.role == "prior_main" and not r.is_void()]
+        prior_main_unsupported_rows = [
+            r for r in group_rows if r.role == "prior_main" and r.is_unsupported_family
+        ]
+        prior_mains = [
+            r
+            for r in group_rows
+            if r.role == "prior_main" and not r.is_void() and not r.is_unsupported_family
+        ]
         prior_v3s = [r for r in group_rows if r.role == "prior_v3" and not r.is_void()]
         externals = [r for r in group_rows if r.role == "external" and not r.is_void()]
         # Best-vs-best against external engines (highest decode tok/s and lowest wall_s).
@@ -681,8 +1023,18 @@ def attach_comparisons(
         for row in group_rows:
             if row.role != "candidate":
                 continue
-            if has_any_prior or require_dual_baselines:
-                if not prior_mains:
+            pm_unsupported = row.prior_main_unsupported or bool(prior_main_unsupported_rows)
+            row.prior_main_unsupported = pm_unsupported
+            if prior_mains:
+                row.prior_main_status = "present"
+            elif pm_unsupported:
+                row.prior_main_status = UNSUPPORTED_FAMILY_STATUS
+                _append_unique(row.notes, "prior_main=unsupported_family")
+            else:
+                row.prior_main_status = "missing"
+
+            if has_any_prior or require_dual_baselines or pm_unsupported:
+                if not prior_mains and not pm_unsupported:
                     _append_unique(row.warnings, "missing_prior_main_baseline")
                     if require_dual_baselines:
                         _append_unique(row.void_reasons, "missing_prior_main_baseline")
@@ -794,6 +1146,16 @@ def _compare_pair(
 
 
 def _render_cells(row: ScoredRow) -> list[str]:
+    if row.is_unsupported_family:
+        row.blank_count = 0
+        na_cells = ["N/A (unsupported_family)"] + [BLANK] * 11
+        return [
+            row.status_badge(),
+            f"`{row.run_id}` ({row.engine}/{row.role}, {row.mode}, {row.tier})",
+            *na_cells,
+            "main:unsupported / --",
+        ]
+
     wall_parts = [_fmt(row.wall_s, 2, "s"), _fmt_int(row.output_tokens), _fmt(row.s_per_1k_tok, 2)]
     if row.norm_wall_s is not None and row.norm_wall_ref_tokens is not None:
         wall_cell = (
@@ -899,7 +1261,9 @@ def _render_cells(row: ScoredRow) -> list[str]:
     if row.role != "external" and row.native_round_pct is None:
         row.blank_count += 1
 
-    if row.prior_main_delta_pct is not None or row.prior_v3_delta_pct is not None:
+    if row.prior_main_unsupported and row.prior_main_delta_pct is None:
+        prior_str = f"main:unsupported v3:{_fmt_delta(row.prior_v3_delta_pct)}"
+    elif row.prior_main_delta_pct is not None or row.prior_v3_delta_pct is not None:
         prior_str = (
             f"main:{_fmt_delta(row.prior_main_delta_pct)} "
             f"v3:{_fmt_delta(row.prior_v3_delta_pct)}"
@@ -920,15 +1284,24 @@ def _render_cells(row: ScoredRow) -> list[str]:
     ):
         ext_str += f" (wall:{_fmt_delta(row.external_wall_delta_pct)})"
 
+    run_label = f"`{row.run_id}` ({row.engine}/{row.role}, {row.mode}, {row.tier})"
+    if row.has_baseline_known_defect():
+        run_label += " [baseline_known_defect]"
+
     return [
         row.status_badge(),
-        f"`{row.run_id}` ({row.engine}/{row.role}, {row.mode}, {row.tier})",
+        run_label,
         *metric_cells,
         f"{prior_str} / {ext_str}",
     ]
 
 
-def load_raw_records(raw_dirs: list[pathlib.Path]) -> list[tuple[str, dict[str, Any]]]:
+def load_raw_records(
+    raw_dirs: list[pathlib.Path],
+    *,
+    exclude_paths: set[pathlib.Path] | None = None,
+) -> list[tuple[str, dict[str, Any]]]:
+    excluded = {p.resolve() for p in (exclude_paths or ())}
     records: list[tuple[str, dict[str, Any]]] = []
     for base in raw_dirs:
         if base.is_file():
@@ -936,7 +1309,7 @@ def load_raw_records(raw_dirs: list[pathlib.Path]) -> list[tuple[str, dict[str, 
         elif base.is_dir():
             files = sorted(
                 p for p in base.rglob("*")
-                if p.is_file() and p.suffix in (".json", ".jsonl")
+                if p.is_file() and p.suffix in (".json", ".jsonl") and p.resolve() not in excluded
             )
         else:
             raise FileNotFoundError(f"raw path not found: {base}")
@@ -984,8 +1357,9 @@ def render_markdown(rows: list[ScoredRow], *, title: str) -> str:
         f"Voided: **{sum(1 for r in sorted_rows if r.is_void())}** | "
         f"Regressions (< -5%): **{sum(1 for r in sorted_rows if r.is_regression())}** | "
         f"External losses: **{sum(1 for r in sorted_rows if r.is_external_loss())}** | "
-        f"Rows with blanks: **{sum(1 for r in sorted_rows if r.blank_count > 0)}**",
-        "- Sort order: `HALT(<-20%)` -> `VOID` -> `REGR(<-5%)` -> `EXT_LOSS` -> `BLANKS` -> `OK` (generated from raw JSON; zero retyping).",
+        f"Rows with blanks: **{sum(1 for r in sorted_rows if r.blank_count > 0)}** | "
+        f"Baseline known defects: **{sum(1 for r in sorted_rows if r.has_baseline_known_defect())}**",
+        "- Sort order: `HALT(<-20%)` -> `VOID` -> `REGR(<-5%)` -> `EXT_LOSS` -> `BLANKS` -> `OK` -> `UNSUPPORTED_FAMILY` (generated from raw JSON; zero retyping).",
         "",
     ]
 
@@ -1046,6 +1420,15 @@ def render_markdown(rows: list[ScoredRow], *, title: str) -> str:
         cells = [c.replace("|", "\\|") for c in rendered_map[orig_idx]]
         lines.append("| " + " | ".join(cells) + " |")
     lines.append("")
+
+    noted_rows = [r for r in sorted_rows if r.notes]
+    if noted_rows:
+        lines.append("## Table Notes (Baseline Known Defects, Compile Lifecycle, Unsupported Families)")
+        lines.append("")
+        for r in noted_rows:
+            lines.append(f"- `{r.run_id}` ({r.role}): " + " | ".join(r.notes))
+        lines.append("")
+
     return "\n".join(lines)
 
 
@@ -1104,14 +1487,36 @@ def main(argv: list[str] | None = None) -> int:
         help=f"Max non-interleaved time gap in min (default: {DEFAULT_MAX_TIME_DELTA_MIN}).",
     )
     parser.add_argument(
+        "--expected-declines",
+        default=None,
+        help=(
+            "Optional per-arm sidecar JSON listing 'baseline_known_defect' allowed_declines "
+            "for prior_v3/prior_main rows only (candidate arms still strictly fail on any true fallback)."
+        ),
+    )
+    parser.add_argument(
         "--strict",
         action="store_true",
         help="Exit 1 if any row is voided, regressed (< -5%%), or loses to an external baseline.",
     )
     args = parser.parse_args(argv)
 
+    expected_declines_map: dict[str, dict[str, Any]] | None = None
+    exclude_paths: set[pathlib.Path] = set()
+    if args.expected_declines:
+        sidecar_path = pathlib.Path(args.expected_declines)
+        exclude_paths.add(sidecar_path)
+        try:
+            expected_declines_map = load_expected_declines(sidecar_path)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            print(f"error: failed loading expected-declines sidecar: {exc}", file=sys.stderr)
+            return 2
+
     try:
-        raw_records = load_raw_records([pathlib.Path(p) for p in args.raw_dir])
+        raw_records = load_raw_records(
+            [pathlib.Path(p) for p in args.raw_dir],
+            exclude_paths=exclude_paths,
+        )
     except (OSError, json.JSONDecodeError) as exc:
         print(f"error: failed loading raw receipts: {exc}", file=sys.stderr)
         return 2
@@ -1122,6 +1527,7 @@ def main(argv: list[str] | None = None) -> int:
             src,
             native_floor_pct=args.native_floor_pct,
             require_uncapped=args.require_uncapped,
+            expected_declines=expected_declines_map,
         )
         for src, rec in raw_records
     ]
@@ -1151,15 +1557,24 @@ def main(argv: list[str] | None = None) -> int:
             "regressions": sum(1 for r in rows if r.is_regression()),
             "external_losses": sum(1 for r in rows if r.is_external_loss()),
             "rows_with_blanks": sum(1 for r in rows if r.blank_count > 0),
+            "baseline_known_defect_rows": sum(1 for r in rows if r.has_baseline_known_defect()),
             "rows": [
                 {
                     "run_id": r.run_id,
+                    "arm_id": r.arm_id,
+                    "role": r.role,
                     "source_file": r.source_file,
                     "status": r.status_badge(),
                     "native_round_pct": r.native_round_pct,
                     "prefill_native_pct": r.prefill_native_pct,
                     "draft_native_pct": r.draft_native_pct,
                     "verify_native_pct": r.verify_native_pct,
+                    "compile_lifecycle_counters": r.compile_lifecycle_counters,
+                    "baseline_known_defects": r.baseline_known_defects,
+                    "unexpected_declines": r.unexpected_declines,
+                    "decline_classification": r.decline_classification,
+                    "is_unsupported_family": r.is_unsupported_family,
+                    "prior_main_status": r.prior_main_status,
                     "prior_delta_pct": r.prior_delta_pct,
                     "prior_main_delta_pct": r.prior_main_delta_pct,
                     "prior_v3_delta_pct": r.prior_v3_delta_pct,
@@ -1170,6 +1585,7 @@ def main(argv: list[str] | None = None) -> int:
                     "s_per_1k_tok": r.s_per_1k_tok,
                     "void_reasons": r.void_reasons,
                     "warnings": r.warnings,
+                    "notes": r.notes,
                     "blank_count": r.blank_count,
                 }
                 for r in sorted(rows, key=lambda item: item.sort_key())
