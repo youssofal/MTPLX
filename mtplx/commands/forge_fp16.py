@@ -382,8 +382,9 @@ def derive(
             },
         }
         (partial / MANIFEST).write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n", encoding="utf-8")
-        if (parent / "SHA256SUMS").is_file():
-            # The parent's list names the parent's files: the sibling's own list, every file but itself, last.
+        if (parent / "SHA256SUMS").is_file() or (partial / "block_drafter").is_dir():
+            # The parent's list names the parent's files: emit the sibling's own list whenever
+            # the parent had one or when bundled block_drafter files were dereferenced/cloned.
             _write_sums(partial)
         os.replace(partial, destination)
     except BaseException:

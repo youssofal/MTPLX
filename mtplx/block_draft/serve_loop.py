@@ -516,12 +516,13 @@ def is_block_drafter_disabled_by_env(env_override: str | None = None) -> bool:
 
 
 def _is_complete_drafter_dir(path: Path) -> bool:
-    """Return True iff ``path`` has ``config.json`` and at least one ``*.safetensors`` file."""
+    """Return True iff ``path`` has ``config.json`` and every ``*.safetensors`` entry is readable."""
 
     try:
         if not path.is_dir() or not (path / "config.json").is_file():
             return False
-        return any(entry.is_file() for entry in path.glob("*.safetensors"))
+        shards = list(path.glob("*.safetensors"))
+        return bool(shards) and all(entry.is_file() for entry in shards)
     except OSError:
         return False
 
@@ -609,8 +610,9 @@ def resolve_block_drafter_path(
                 if rel.exists():
                     candidate = rel
             if candidate.is_file() and candidate.name == "config.json":
-                return candidate.parent.resolve()
-            if candidate.is_dir() and (candidate / "config.json").is_file():
+                parent = candidate.parent
+                return parent.resolve() if _is_complete_drafter_dir(parent) else None
+            if _is_complete_drafter_dir(candidate):
                 return candidate.resolve()
             return None
 

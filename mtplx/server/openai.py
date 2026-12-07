@@ -31121,6 +31121,8 @@ def _compute_server_profile_digest(
         pass
     if _q8_nax_smode_identity_active(mode):
         payload["q8_nax_matmul"] = "v1"
+    if _moe_staged_nax_smode_identity_active(mode):
+        payload["moe_staged_nax"] = "v1"
     encoded = json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
     ).encode("utf-8")
@@ -31132,14 +31134,36 @@ def _q8_nax_smode_identity_active(mode: Any) -> bool:
     try:
         from mtplx import nax_detect
         from mtplx.engine.contracts import ComputeMode
-        from mtplx.kernels import nax_q8_matmul
+        from mtplx.kernels import nax_q8_matmul, qwen4_qproduct
 
         if mode == ComputeMode.LOSSLESS or nax_detect.gpu_family_fallback_forced():
             return False
         if not nax_detect.nax_available():
             return False
+        raw_qp = os.environ.get(qwen4_qproduct.ENV_VAR)
+        if raw_qp is not None and raw_qp.strip().lower() in ("0", "false", "no", "off", "disabled"):
+            return False
         raw = os.environ.get(nax_q8_matmul.ENV_SMODE_ENABLE)
         return not (raw is not None and raw.strip().lower() in nax_q8_matmul._DISABLE_TOKENS)
+    except Exception:
+        return False
+
+
+def _moe_staged_nax_smode_identity_active(mode: Any) -> bool:
+    """True when S-Mode staged NAX MoE verify participates in profile/cache identity."""
+    try:
+        from mtplx import nax_detect
+        from mtplx.engine.contracts import ComputeMode
+        from mtplx.kernels import moe_staged_nax
+
+        if mode == ComputeMode.LOSSLESS or nax_detect.gpu_family_fallback_forced():
+            return False
+        if not nax_detect.nax_available():
+            return False
+        raw = os.environ.get(moe_staged_nax.ENV_ENABLE)
+        return not (
+            raw is not None and raw.strip().lower() in ("0", "false", "no", "off", "disabled")
+        )
     except Exception:
         return False
 
@@ -38324,6 +38348,8 @@ def _trunk_kv_policy_fingerprint(
             cm_q8 = parse_compute_mode(getattr(state, "compute_mode", ComputeMode.LOSSLESS))
             if _q8_nax_smode_identity_active(cm_q8):
                 parts.append("q8_nax_matmul=on")
+            if _moe_staged_nax_smode_identity_active(cm_q8):
+                parts.append("moe_staged_nax=on")
         except Exception:
             pass
     mtp_batch_lane = getattr(state, "mtp_batch_lane", None)
