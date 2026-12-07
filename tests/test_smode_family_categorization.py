@@ -35,7 +35,7 @@ def test_qsa_families_disable_runtime_kv_quant_and_assign_exact_speculation() ->
     assert p_35b.kv_quant_runtime_enabled is False
     assert p_35b.kv_quant_runtime_policy == KV_RUNTIME_POLICY_OFF_QSA
     assert p_35b.q4_verify_packs_enabled is True
-    assert p_35b.moe_w4a8_enabled is True
+    assert p_35b.moe_w4a8_enabled is False
     assert p_35b.small_batch_dense_w4a8_enabled is False
 
     p_fn = build_smode_profile(
@@ -50,7 +50,7 @@ def test_qsa_families_disable_runtime_kv_quant_and_assign_exact_speculation() ->
     assert p_fn.kv_quant_runtime_enabled is False
     assert p_fn.kv_quant_runtime_policy == KV_RUNTIME_POLICY_OFF_QSA
     assert p_fn.q4_verify_packs_enabled is True
-    assert p_fn.moe_w4a8_enabled is True
+    assert p_fn.moe_w4a8_enabled is False
     assert p_fn.small_batch_dense_w4a8_enabled is False
 
 

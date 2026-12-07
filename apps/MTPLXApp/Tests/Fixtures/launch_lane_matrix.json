@@ -1161,7 +1161,7 @@
    },
    "client": "chat",
    "effective_adaptive_policy": "none",
-   "effective_depth": 3,
+   "effective_depth": 2,
    "family": "qwen4_moe",
    "prefill_chunk_is_a_launch_flag": false
   },
@@ -1180,7 +1180,7 @@
    },
    "client": "chat",
    "effective_adaptive_policy": "expected_value",
-   "effective_depth": 3,
+   "effective_depth": 2,
    "family": "qwen4_moe",
    "prefill_chunk_is_a_launch_flag": false
   },
@@ -1199,7 +1199,7 @@
    },
    "client": "chat",
    "effective_adaptive_policy": "none",
-   "effective_depth": 3,
+   "effective_depth": 2,
    "family": "qwen4_moe",
    "prefill_chunk_is_a_launch_flag": false
   },
@@ -1218,7 +1218,7 @@
    },
    "client": "openwebui",
    "effective_adaptive_policy": "none",
-   "effective_depth": 3,
+   "effective_depth": 2,
    "family": "qwen4_moe",
    "prefill_chunk_is_a_launch_flag": false
   },
@@ -1237,7 +1237,7 @@
    },
    "client": "openwebui",
    "effective_adaptive_policy": "expected_value",
-   "effective_depth": 3,
+   "effective_depth": 2,
    "family": "qwen4_moe",
    "prefill_chunk_is_a_launch_flag": false
   },
@@ -1256,7 +1256,7 @@
    },
    "client": "openwebui",
    "effective_adaptive_policy": "none",
-   "effective_depth": 3,
+   "effective_depth": 2,
    "family": "qwen4_moe",
    "prefill_chunk_is_a_launch_flag": false
   },
@@ -1275,7 +1275,7 @@
    },
    "client": "opencode",
    "effective_adaptive_policy": "none",
-   "effective_depth": 3,
+   "effective_depth": 2,
    "family": "qwen4_moe",
    "prefill_chunk_is_a_launch_flag": false
   },
@@ -1294,7 +1294,7 @@
    },
    "client": "opencode",
    "effective_adaptive_policy": "expected_value",
-   "effective_depth": 3,
+   "effective_depth": 2,
    "family": "qwen4_moe",
    "prefill_chunk_is_a_launch_flag": false
   },
@@ -1313,7 +1313,7 @@
    },
    "client": "opencode",
    "effective_adaptive_policy": "none",
-   "effective_depth": 3,
+   "effective_depth": 2,
    "family": "qwen4_moe",
    "prefill_chunk_is_a_launch_flag": false
   },
@@ -1332,7 +1332,7 @@
    },
    "client": "pi",
    "effective_adaptive_policy": "none",
-   "effective_depth": 3,
+   "effective_depth": 2,
    "family": "qwen4_moe",
    "prefill_chunk_is_a_launch_flag": false
   },
@@ -1351,7 +1351,7 @@
    },
    "client": "pi",
    "effective_adaptive_policy": "expected_value",
-   "effective_depth": 3,
+   "effective_depth": 2,
    "family": "qwen4_moe",
    "prefill_chunk_is_a_launch_flag": false
   },
@@ -1370,7 +1370,7 @@
    },
    "client": "pi",
    "effective_adaptive_policy": "none",
-   "effective_depth": 3,
+   "effective_depth": 2,
    "family": "qwen4_moe",
    "prefill_chunk_is_a_launch_flag": false
   },
@@ -1389,7 +1389,7 @@
    },
    "client": "hermes",
    "effective_adaptive_policy": "none",
-   "effective_depth": 3,
+   "effective_depth": 2,
    "family": "qwen4_moe",
    "prefill_chunk_is_a_launch_flag": false
   },
@@ -1408,7 +1408,7 @@
    },
    "client": "hermes",
    "effective_adaptive_policy": "expected_value",
-   "effective_depth": 3,
+   "effective_depth": 2,
    "family": "qwen4_moe",
    "prefill_chunk_is_a_launch_flag": false
   },
@@ -1427,7 +1427,7 @@
    },
    "client": "hermes",
    "effective_adaptive_policy": "none",
-   "effective_depth": 3,
+   "effective_depth": 2,
    "family": "qwen4_moe",
    "prefill_chunk_is_a_launch_flag": false
   },
@@ -1446,7 +1446,7 @@
    },
    "client": "claude-code",
    "effective_adaptive_policy": "none",
-   "effective_depth": 3,
+   "effective_depth": 2,
    "family": "qwen4_moe",
    "prefill_chunk_is_a_launch_flag": false
   },
@@ -1465,7 +1465,7 @@
    },
    "client": "claude-code",
    "effective_adaptive_policy": "expected_value",
-   "effective_depth": 3,
+   "effective_depth": 2,
    "family": "qwen4_moe",
    "prefill_chunk_is_a_launch_flag": false
   },
@@ -1484,7 +1484,7 @@
    },
    "client": "claude-code",
    "effective_adaptive_policy": "none",
-   "effective_depth": 3,
+   "effective_depth": 2,
    "family": "qwen4_moe",
    "prefill_chunk_is_a_launch_flag": false
   },
@@ -1503,7 +1503,7 @@
    },
    "client": "codex",
    "effective_adaptive_policy": "none",
-   "effective_depth": 3,
+   "effective_depth": 2,
    "family": "qwen4_moe",
    "prefill_chunk_is_a_launch_flag": false
   },
@@ -1522,7 +1522,7 @@
    },
    "client": "codex",
    "effective_adaptive_policy": "expected_value",
-   "effective_depth": 3,
+   "effective_depth": 2,
    "family": "qwen4_moe",
    "prefill_chunk_is_a_launch_flag": false
   },
@@ -1541,7 +1541,7 @@
    },
    "client": "codex",
    "effective_adaptive_policy": "none",
-   "effective_depth": 3,
+   "effective_depth": 2,
    "family": "qwen4_moe",
    "prefill_chunk_is_a_launch_flag": false
   },
@@ -1560,7 +1560,7 @@
    },
    "client": "deepseek-harness",
    "effective_adaptive_policy": "none",
-   "effective_depth": 3,
+   "effective_depth": 2,
    "family": "qwen4_moe",
    "prefill_chunk_is_a_launch_flag": false
   },
@@ -1579,7 +1579,7 @@
    },
    "client": "deepseek-harness",
    "effective_adaptive_policy": "expected_value",
-   "effective_depth": 3,
+   "effective_depth": 2,
    "family": "qwen4_moe",
    "prefill_chunk_is_a_launch_flag": false
   },
@@ -1598,7 +1598,7 @@
    },
    "client": "deepseek-harness",
    "effective_adaptive_policy": "none",
-   "effective_depth": 3,
+   "effective_depth": 2,
    "family": "qwen4_moe",
    "prefill_chunk_is_a_launch_flag": false
   },
@@ -1617,7 +1617,7 @@
    },
    "client": "other",
    "effective_adaptive_policy": "none",
-   "effective_depth": 3,
+   "effective_depth": 2,
    "family": "qwen4_moe",
    "prefill_chunk_is_a_launch_flag": false
   },
@@ -1636,7 +1636,7 @@
    },
    "client": "other",
    "effective_adaptive_policy": "expected_value",
-   "effective_depth": 3,
+   "effective_depth": 2,
    "family": "qwen4_moe",
    "prefill_chunk_is_a_launch_flag": false
   },
@@ -1655,7 +1655,7 @@
    },
    "client": "other",
    "effective_adaptive_policy": "none",
-   "effective_depth": 3,
+   "effective_depth": 2,
    "family": "qwen4_moe",
    "prefill_chunk_is_a_launch_flag": false
   },
@@ -1674,7 +1674,7 @@
    },
    "client": "benchmark",
    "effective_adaptive_policy": "none",
-   "effective_depth": 3,
+   "effective_depth": 2,
    "family": "qwen4_moe",
    "prefill_chunk_is_a_launch_flag": false
   },
@@ -1693,7 +1693,7 @@
    },
    "client": "benchmark",
    "effective_adaptive_policy": "expected_value",
-   "effective_depth": 3,
+   "effective_depth": 2,
    "family": "qwen4_moe",
    "prefill_chunk_is_a_launch_flag": false
   },
@@ -1712,7 +1712,7 @@
    },
    "client": "benchmark",
    "effective_adaptive_policy": "none",
-   "effective_depth": 3,
+   "effective_depth": 2,
    "family": "qwen4_moe",
    "prefill_chunk_is_a_launch_flag": false
   },

@@ -275,7 +275,7 @@ def test_smode_env_stamp_preserves_lossless_w1a_and_enables_qwen4_moe_levers() -
         assert st["MTPLX_SMODE_DENSE_W4A8"] == "1"
         assert st["MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX"] == "1"
         assert st["MTPLX_SMODE_PREFILL_W4A8_MIN_PROMPT_LEN"] == "2048"
-        assert "MTPLX_SMODE_MOE_A8_PREFILL" not in st
+        assert st["MTPLX_SMODE_MOE_A8_PREFILL"] == "0"
         assert st["MTPLX_SMODE_QSA_ROT8"] == "1"
         assert "MTPLX_NAX_VERIFY_INT8" not in st
         assert st["MTPLX_QSA_NAX_SPLIT_VERIFY"] == "1"
@@ -285,7 +285,7 @@ def test_smode_env_stamp_preserves_lossless_w1a_and_enables_qwen4_moe_levers() -
         assert st["MTPLX_BLOCK_DRAFTER_COMPACT_HEAD"] == "1"
         assert st["MTPLX_BLOCK_DRAFTER_PREFILL_CAPTURE_SKIP"] == "0"
         assert st["MTPLX_BLOCK_DRAFTER_BATCHED_ACCEPT"] == "1"
-        assert st["MTPLX_SMODE_KV_QUANT"] == "q8"
+        assert "MTPLX_SMODE_KV_QUANT" not in st
         if fam == "qwen4_moe":
             assert st["MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES"] == "4"
         st_q4 = fs.smode_env_stamp(

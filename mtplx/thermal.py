@@ -1415,6 +1415,17 @@ def restore_thermal_profile_verified(
             set_result=None,
             after=None,
         )
+    if has_external_fan_lock():
+        _emit("[max] external thermalforge-max.lock held; skipping reset to auto.")
+        return {
+            "ok": True,
+            "preserved": True,
+            "external_fan_lock": True,
+            "profile": "performance",
+            "set_result": None,
+            "after": None,
+            "message": "external thermalforge-max.lock held; fans kept at max",
+        }
     if _hw_op_fenced():
         return {
             "ok": False,
@@ -1947,6 +1958,45 @@ def reload_handoff_remaining_s(
     ts = time.time() if now is None else float(now)
     remaining = float(raw_exp) - ts
     return remaining if remaining > 0.0 else 0.0
+
+
+def has_external_fan_lock(lock_path: str | Path | None = None) -> bool:
+    """True when an external process holds ``~/.mtplx/locks/thermalforge-max.lock``.
+
+    Prevents ``OverdriveGovernor.stop()`` and ``MaxSession.stop()`` from
+    dropping fans to ``auto`` during exclusive unattended max-fan runs.
+    """
+    override = os.environ.get("MTPLX_EXTERNAL_FAN_LOCK_PATH", "").strip()
+    if lock_path is None and not override and os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    if os.environ.get("MTPLX_IGNORE_EXTERNAL_FAN_LOCK", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        return False
+    target = (
+        Path(lock_path)
+        if lock_path is not None
+        else (Path(override) if override else Path.home() / ".mtplx" / "locks" / "thermalforge-max.lock")
+    )
+    if not target.is_file():
+        return False
+    try:
+        import fcntl as _fcntl
+
+        fd = os.open(str(target), os.O_RDONLY)
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            _fcntl.flock(fd, _fcntl.LOCK_UN)
+            return False
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
 
 
 def has_active_reload_handoff(

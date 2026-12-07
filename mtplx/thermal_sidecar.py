@@ -138,6 +138,10 @@ def _restore_fans(binary: str) -> tuple[bool, str]:
 
     if is_live_thermalforge_forbidden():
         return False, "blocked by MTPLX_THERMALFORGE_FORBID_LIVE"
+    from mtplx.thermal import has_external_fan_lock as _has_ext_fan_lock
+
+    if _has_ext_fan_lock():
+        return True, "preserved by external thermalforge-max.lock"
 
     reasons: list[str] = []
     reset = _daemon_socket_send("auto")

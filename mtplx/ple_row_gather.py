@@ -326,7 +326,15 @@ def pin_metadata_enabled() -> bool:
     """True unless ``MTPLX_PLE_PIN_META=0`` disables RAM pinning of scales/biases."""
 
     parsed = _parse_bool_env(PIN_META_ENV)
-    return True if parsed is None else bool(parsed)
+    if parsed is not None:
+        return bool(parsed)
+    try:
+        mem_bytes = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        if mem_bytes > 0 and mem_bytes <= 32 * (1024**3):
+            return False
+    except (AttributeError, OSError, ValueError):
+        pass
+    return True
 
 
 def _record_native_decline(reason: str, detail: str = "") -> None:

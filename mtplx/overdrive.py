@@ -3058,6 +3058,8 @@ class OverdriveGovernor:
         try:
             from mtplx import thermal as _thermal
 
+            if _thermal.has_external_fan_lock():
+                return True
             return _thermal.has_active_reload_handoff(marker_path=self._marker_path)
         except Exception:
             return False

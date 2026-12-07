@@ -1195,13 +1195,13 @@ def smode_env_stamp(
             if not str(source.get("MTPLX_SMODE_PREFILL_W4A8_MIN_PROMPT_LEN") or "").strip():
                 stamp["MTPLX_SMODE_PREFILL_W4A8_MIN_PROMPT_LEN"] = "2048"
         # MoE A8 prefill regressed cold 11.4K prefill by -24.6% on both Qwen4-35B-A3B
-        # and Flash-Next in Stage 3A; keep opt-in via explicit MTPLX_SMODE_MOE_A8_PREFILL=1.
-        if (
-            fam in _MOE_A8_FAMILIES
-            and str(source.get(ENV_SMODE_MOE_A8_PREFILL) or "").strip().lower()
-            in {"1", "true", "yes", "on"}
-        ):
-            stamp[ENV_SMODE_MOE_A8_PREFILL] = "1"
+        # and Flash-Next in Stage 3A; explicitly stamp "0" unless opted in via =1.
+        if fam in _MOE_A8_FAMILIES:
+            raw_moe_a8 = str(source.get(ENV_SMODE_MOE_A8_PREFILL) or "").strip().lower()
+            if raw_moe_a8 in {"1", "true", "yes", "on"}:
+                stamp[ENV_SMODE_MOE_A8_PREFILL] = "1"
+            elif not _env_explicit_off(source, ENV_SMODE_MOE_A8_PREFILL):
+                stamp[ENV_SMODE_MOE_A8_PREFILL] = "0"
 
     if not _env_explicit_off(source, "MTPLX_BLOCK_DRAFTER_CAUSAL_DEPTH"):
         stamp["MTPLX_BLOCK_DRAFTER_CAUSAL_DEPTH"] = "1"
@@ -1227,9 +1227,8 @@ def smode_env_stamp(
         kv_quant if kv_quant is not None else source.get(ENV_SMODE_KV_QUANT, "")
     )
     kv_norm = str(raw_kv or "").strip().lower()
-    if kv_norm in _ROT8_KV_VALUES or (
-        fam in _QWEN4_FAMILIES and kv_norm == "" and not _env_explicit_off(source, ENV_SMODE_KV_QUANT)
-    ):
+    # Do not stamp dead "q8" onto Qwen4 QSA families where kv_quant_runtime_enabled=False.
+    if kv_norm in _ROT8_KV_VALUES:
         stamp[ENV_SMODE_KV_QUANT] = "q8"
 
     return stamp

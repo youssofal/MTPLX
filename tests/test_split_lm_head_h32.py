@@ -619,11 +619,15 @@ def test_forge_v5_policy_and_runtime_json() -> None:
     for bf16_path in (
         "language_model.model.layers.0.linear_attn.in_proj_a",
         "language_model.model.layers.0.linear_attn.in_proj_b",
-        "language_model.model.layers.0.mlp.gate",
-        "language_model.model.layers.0.mlp.shared_expert_gate",
         "language_model.model.layers.0.attn_hyper_connection.block_inject_weight",
     ):
         assert module_policy(bf16_path, cfg_h32)["kind"] == "bf16"
+    for gate_path in (
+        "language_model.model.layers.0.mlp.gate",
+        "language_model.model.layers.0.mlp.shared_expert_gate",
+    ):
+        gp = module_policy(gate_path, cfg_h32)
+        assert gp["kind"] == "affine" and gp["bits"] == 8 and gp["group_size"] == 64
 
     gdn = module_policy("language_model.model.layers.0.linear_attn.in_proj_qkv", cfg_h32)
     assert gdn["bits"] == 8 and gdn["block_size"] == 32

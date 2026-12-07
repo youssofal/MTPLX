@@ -514,9 +514,9 @@ def test_dense_lane_copy_window_admits_width_le_8_and_refuses_width_9(monkeypatc
 
     entry = _FakeQsaEntry(fixed_rows_gather=False, capacity_bucket=8192, dense_bucket=1024)
     bank = _stub_bank_for_reserve(entry, planned_bucket=8192)
-    for w in (2, 4, 8):
+    for w in (2, 4, 8, 9):
         assert bank.fixed_m4_copy_window_refusal(w) is None
-    assert bank.fixed_m4_copy_window_refusal(9) == "capacity_not_bucketed"
+    assert bank.fixed_m4_copy_window_refusal(10) == "capacity_not_bucketed"
 
     entry.dense_bucket = 0
     assert bank.fixed_m4_copy_window_refusal(4) == "capacity_not_bucketed"

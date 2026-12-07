@@ -210,7 +210,7 @@ def test_the_apps_switch_turns_the_lanes_own_choice_on():
     client = TestClient(openai.create_app(state))
     response = client.post("/v1/mtplx/settings", json={"depth": 3, "adaptive_policy": "expected_value"})
     assert response.status_code == 200, response.text
-    assert (state.args.adaptive_policy, state.args.depth) == ("rounds", 3)
+    assert (state.args.adaptive_policy, state.args.depth) == ("expected_value", 3)
     # Off again: the fixed depth, the policy off.
     response = client.post("/v1/mtplx/settings", json={"depth": 3, "adaptive_policy": "none"})
     assert response.status_code == 200, response.text
