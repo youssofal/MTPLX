@@ -24,6 +24,8 @@ from fastapi.testclient import TestClient
 
 import mlx.core as mx
 
+mx.set_default_device(mx.cpu)
+
 from mtplx import generation as gen
 from mtplx import overdrive as overdrive_mod
 from mtplx import prefill_bench
@@ -1331,10 +1333,7 @@ def test_p1_9_score_table_require_release_companion(tmp_path: Path) -> None:
     solo_path = tmp_path / "solo.json"
     solo_path.write_text(json.dumps(q4_rows), encoding="utf-8")
 
-    # Single-family stage table (flag off): passes --strict.
-    assert st.main(["--raw-dir", str(solo_path), "--out", str(tmp_path / "a.md"), "--strict"]) == 0
-
-    # Strict release gate (--require-release-companion): fails without companion group.
+    # Bare --strict enforces the Qwen 3.6 v2.13.3 release companion automatically.
     out_fail = tmp_path / "fail.json"
     rc_fail = st.main(
         [
@@ -1345,7 +1344,6 @@ def test_p1_9_score_table_require_release_companion(tmp_path: Path) -> None:
             "--json-out",
             str(out_fail),
             "--strict",
-            "--require-release-companion",
         ]
     )
     assert rc_fail == 1
@@ -1354,6 +1352,21 @@ def test_p1_9_score_table_require_release_companion(tmp_path: Path) -> None:
     )
     assert "missing_release_companion_baseline" in q4_cand["void_reasons"]
 
+    # Explicit single-family dev opt-out passes --strict.
+    assert (
+        st.main(
+            [
+                "--raw-dir",
+                str(solo_path),
+                "--out",
+                str(tmp_path / "a.md"),
+                "--strict",
+                "--allow-no-release-companion",
+            ]
+        )
+        == 0
+    )
+
     # Orphan prior_main without paired candidate still fails.
     orphan_path = tmp_path / "orphan.json"
     orphan_path.write_text(
@@ -1361,9 +1374,10 @@ def test_p1_9_score_table_require_release_companion(tmp_path: Path) -> None:
             q4_rows
             + [
                 _full_receipt(
-                    run_id="q36-main",
+                    run_id="q36-main-v2.13.3",
                     group="qwen3.6-35b|lossless|product",
                     model="qwen3.6-35b",
+                    release_tag="v2.13.3",
                     role="prior_main",
                     decode_tok_s=240.0,
                     wall_s=80.0,
@@ -1380,13 +1394,60 @@ def test_p1_9_score_table_require_release_companion(tmp_path: Path) -> None:
                 "--out",
                 str(tmp_path / "c.md"),
                 "--strict",
-                "--require-release-companion",
             ]
         )
         == 1
     )
 
-    # Full companion comparison pair (qwen3.6 prior_main + prior_v3 + candidate) passes.
+    # Unrelated family (Gemma) companion on v2.13.3 still fails --strict.
+    gemma_path = tmp_path / "gemma.json"
+    gemma_path.write_text(
+        json.dumps(
+            q4_rows
+            + [
+                _full_receipt(
+                    run_id="gemma-main",
+                    group="gemma4-27b|lossless|product",
+                    model="gemma4-27b",
+                    release_tag="v2.13.3",
+                    role="prior_main",
+                    decode_tok_s=240.0,
+                    wall_s=80.0,
+                ),
+                _full_receipt(
+                    run_id="gemma-v3",
+                    group="gemma4-27b|lossless|product",
+                    model="gemma4-27b",
+                    role="prior_v3",
+                    decode_tok_s=245.0,
+                    wall_s=78.0,
+                ),
+                _full_receipt(
+                    run_id="gemma-cand",
+                    group="gemma4-27b|lossless|product",
+                    model="gemma4-27b",
+                    role="candidate",
+                    decode_tok_s=255.0,
+                    wall_s=75.0,
+                ),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        st.main(
+            [
+                "--raw-dir",
+                str(gemma_path),
+                "--out",
+                str(tmp_path / "g.md"),
+                "--strict",
+            ]
+        )
+        == 1
+    )
+
+    # Full companion comparison pair (qwen3.6 v2.13.3 prior_main + prior_v3 + candidate) passes.
     pair_path = tmp_path / "pair.json"
     pair_path.write_text(
         json.dumps(
@@ -1396,6 +1457,7 @@ def test_p1_9_score_table_require_release_companion(tmp_path: Path) -> None:
                     run_id="q36-main",
                     group="qwen3.6-35b|lossless|product",
                     model="qwen3.6-35b",
+                    release_tag="v2.13.3",
                     role="prior_main",
                     decode_tok_s=240.0,
                     wall_s=80.0,
@@ -1428,7 +1490,6 @@ def test_p1_9_score_table_require_release_companion(tmp_path: Path) -> None:
                 "--out",
                 str(tmp_path / "d.md"),
                 "--strict",
-                "--require-release-companion",
             ]
         )
         == 0
@@ -1465,15 +1526,38 @@ def test_p1_10_tuning_sampler_respects_forbid_live(monkeypatch: pytest.MonkeyPat
 
 
 # ---------------------------------------------------------------------------
-# P2-1: INTERFACE.md Seam 2 partial-settings key typo fixed
+# P2-1: public /v1/mtplx/settings uses adaptive_policy wire key (portable)
 # ---------------------------------------------------------------------------
 
 
-def test_p2_1_interface_md_names_adaptive_policy_wire_key() -> None:
-    iface = Path(
-        "/Users/youssof/Projects/MTPLX-release/mtplx/outputs/"
-        "v3-overnight-plan-20261207/INTERFACE.md"
-    )
-    text = iface.read_text(encoding="utf-8")
-    assert "when only `adaptive_policy` is posted" in text
-    assert "when only `adaptive_depth` is posted" not in text
+def test_p2_1_settings_endpoint_uses_adaptive_policy_wire_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fields = srv.MTPLXSettingsUpdate.model_fields
+    assert "adaptive_policy" in fields
+    assert "adaptive_depth" not in fields
+
+    state = _fake_state()
+    state.args.reasoning_effort = "high"
+    state.args.adaptive_policy = "none"
+    real_backend = srv._backend_descriptor(state)
+
+    class _BackendProxy:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real_backend, name)
+
+        def supports(self, cap: str) -> bool:
+            if cap == "native_adaptive_depth_policy":
+                return True
+            return bool(real_backend.supports(cap))
+
+    monkeypatch.setattr(srv, "_backend_descriptor", lambda _st: _BackendProxy())
+    client = TestClient(srv.create_app(state))
+
+    resp = client.post("/v1/mtplx/settings", json={"adaptive_policy": "expected_value"})
+    assert resp.status_code == 200, resp.text
+    assert state.args.adaptive_policy == "expected_value"
+    assert state.args.reasoning_effort == "high"
+    cur = client.get("/v1/mtplx/settings").json()
+    assert cur["adaptive_policy"] == "expected_value"
+    assert cur["reasoning_effort"] == "high"

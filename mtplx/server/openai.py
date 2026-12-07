@@ -20575,7 +20575,22 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> boo
             merged_routes = dict(existing_routes)
             merged_routes.setdefault("moe_prefill_combine", _moe_combine_stats())
             record["prefill_routes"] = merged_routes
-        elif bool(record.get("request_cancelled") or record.get("stream_error")):
+            if not bool(
+                record.get("opencode_title_fast_path")
+                or record.get("request_cancelled")
+                or record.get("stream_error")
+            ):
+                wide = _wide_recurrence_stats()
+                wide_curr = {key: int(wide.get(key, 0) or 0) for key in wide_keys}
+                try:
+                    setattr(state, "_last_gdn_wide_recurrence_stats", wide_curr)
+                except Exception:
+                    pass
+        elif bool(
+            record.get("opencode_title_fast_path")
+            or record.get("request_cancelled")
+            or record.get("stream_error")
+        ):
             record.setdefault(
                 "prefill_routes",
                 {
@@ -20966,6 +20981,15 @@ def _opencode_title_response(
         "request_message_roles": [message.role for message in request.messages],
         "request_tool_count": 0,
         "request_client_hint": "opencode_title",
+        "prefill_routes": {
+            "gdn_wide_recurrence": {
+                "calls": 0,
+                "checks": 0,
+                "check_failures": 0,
+                "fallbacks": 0,
+                "unchecked_calls": 0,
+            }
+        },
     }
     _record_request_metrics(state, stats)
     state.requests_completed = int(getattr(state, "requests_completed", 0) or 0) + 1
@@ -21845,6 +21869,38 @@ def _round_phases_ms(stats: dict[str, Any], decode_elapsed_s: float) -> dict[str
     return phases
 
 
+def _stats_speculative_mode_hint(stats: Mapping[str, Any]) -> bool | None:
+    """Return True/False when ``stats`` explicitly names speculative vs AR mode, else None."""
+    if _is_block_drafter_stats(stats):
+        return True
+    for key in (
+        "executed_speculation_mode",
+        "speculation_executed",
+        "drafter_executed",
+        "executed_drafter",
+    ):
+        exec_spec = _normalize_executed_speculation_mode(stats.get(key))
+        if exec_spec == "off":
+            return False
+        if exec_spec in {"mtp", "block-drafter"}:
+            return True
+    for key in ("generation_mode", "request_generation_mode"):
+        raw_mode = str(stats.get(key) or "").strip().lower().replace("_", "-")
+        if not raw_mode:
+            continue
+        if raw_mode in {"ar", "off", "none"}:
+            return False
+        if raw_mode in {"mtp", "block-drafter", "dflash2", "speculative"}:
+            return True
+    for counter_key in ("mtp_depth", "draft_calls", "proposed_tokens", "accepted_tokens"):
+        try:
+            if int(stats.get(counter_key) or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
 def _native_rounds(stats: dict[str, Any]) -> dict[str, Any] | None:
     """Which path served each verify round of a request, with the reasons.
 
@@ -21895,23 +21951,50 @@ def _native_rounds(stats: dict[str, Any]) -> dict[str, Any] | None:
             return 0.9999
         return val
 
+    is_speculative = bool(_stats_speculative_mode_hint(stats))
+
     def _combine_draft_verify(
         verify_native_cnt: int,
         raw_draft_native_val: Any,
         raw_draft_total_val: Any,
-    ) -> int:
+    ) -> tuple[int, int, float | None, int, bool]:
+        """Return ``(native, mlx, native_share, expected_non_native, draft_unobserved)``.
+
+        Computes each stage's native share against its own denominator
+        (``draft_native / draft_total`` and ``verify_native / rounds``) so valid
+        runs where fewer rounds drafted than verified (e.g. context-copy rounds:
+        ``draft=480/480``, ``verify=492/492``) yield ``native_share=1.0`` with zero
+        fake ``not_offered`` MLX rounds. Speculative runs with zero observed drafts
+        return ``native=0, native_share=None`` instead of certifying unobserved drafts.
+        """
+        v_native = max(0, min(verify_native_cnt, rounds))
+        v_share = _share(v_native, rounds)
+        v_miss = max(0, rounds - v_native)
         draft_total_cnt = max(0, int(raw_draft_total_val or 0))
-        has_draft_obs = draft_total_cnt > 0 or (
-            raw_draft_total_val is None and raw_draft_native_val is not None
-        )
-        if not has_draft_obs:
-            return max(0, min(verify_native_cnt, rounds))
-        draft_native_cnt = max(0, int(raw_draft_native_val or 0))
-        combined = min(draft_native_cnt, verify_native_cnt)
-        if draft_total_cnt > rounds and draft_native_cnt < draft_total_cnt:
+        if raw_draft_total_val is None and raw_draft_native_val is not None:
+            draft_total_cnt = max(rounds, max(0, int(raw_draft_native_val or 0)))
+        if draft_total_cnt <= 0:
+            if is_speculative:
+                return 0, v_miss, None, v_miss, True
+            return v_native, v_miss, v_share, v_miss, False
+        draft_native_cnt = max(0, min(int(raw_draft_native_val or 0), draft_total_cnt))
+        d_share = _share(draft_native_cnt, draft_total_cnt)
+        assert d_share is not None and v_share is not None
+        combined_share = min(d_share, v_share)
+        d_miss = max(0, draft_total_cnt - draft_native_cnt)
+        if draft_native_cnt == 0:
+            eff_draft_native = 0
+        elif draft_total_cnt <= rounds:
+            eff_draft_native = rounds - d_miss
+        elif d_miss == 0:
+            eff_draft_native = rounds
+        else:
             scaled = (rounds * draft_native_cnt) // draft_total_cnt
-            combined = min(combined, max(0, min(rounds - 1, scaled)))
-        return max(0, min(combined, rounds))
+            eff_draft_native = max(0, min(rounds - 1, scaled))
+        native_cnt = max(0, min(v_native, eff_draft_native))
+        mlx_cnt = max(0, rounds - native_cnt)
+        expected_non_native = max(v_miss, min(rounds, d_miss))
+        return native_cnt, mlx_cnt, combined_share, expected_non_native, False
 
     if is_block_draft or (not bank and verify_total_stat > 0):
         cva = stats.get("compiled_verify_admission")
@@ -21919,14 +22002,24 @@ def _native_rounds(stats: dict[str, Any]) -> dict[str, Any] | None:
         raw_draft_native = stats.get("draft_native_rounds")
         if raw_draft_native is None and isinstance(bd_adm, Mapping):
             raw_draft_native = bd_adm.get("native_propose_rounds")
+        raw_draft_total = stats.get("draft_total_rounds")
+        if raw_draft_total is None and isinstance(bd_adm, Mapping):
+            propose_parts = (
+                bd_adm.get("native_propose_rounds"),
+                bd_adm.get("compiled_propose_rounds"),
+                bd_adm.get("eager_propose_rounds"),
+            )
+            if any(v is not None for v in propose_parts):
+                raw_draft_total = sum(max(0, int(v or 0)) for v in propose_parts)
+            elif bd_adm.get("rounds") is not None:
+                raw_draft_total = bd_adm.get("rounds")
         raw_verify_native = stats.get("verify_native_rounds")
         if raw_verify_native is None and isinstance(bd_adm, Mapping):
             raw_verify_native = bd_adm.get("native_verify_rounds")
         verify_native = max(0, int(raw_verify_native or 0))
-        native = _combine_draft_verify(
-            verify_native, raw_draft_native, stats.get("draft_total_rounds")
+        native, mlx, native_share, expected_non_native, _draft_unobs = _combine_draft_verify(
+            verify_native, raw_draft_native, raw_draft_total
         )
-        mlx = max(0, rounds - native)
         declines_src = stats.get("decline_counters") or stats.get("round_decline_counters")
         if isinstance(declines_src, Mapping):
             for reason, count in declines_src.items():
@@ -21936,8 +22029,8 @@ def _native_rounds(stats: dict[str, Any]) -> dict[str, Any] | None:
             add("block_draft_propose_eager", bd_adm.get("eager_propose_rounds"))
             add("block_draft_verify_compiled", bd_adm.get("compiled_verify_rounds"))
             add("block_draft_verify_eager", bd_adm.get("eager_verify_rounds"))
-        if mlx > 0 and not reasons:
-            add("not_offered", mlx)
+        if expected_non_native > 0 and not reasons:
+            add("not_offered", expected_non_native)
         if native > 0 or verify_native > 0:
             engine = "on"
         else:
@@ -21955,7 +22048,7 @@ def _native_rounds(stats: dict[str, Any]) -> dict[str, Any] | None:
             "rounds": rounds,
             "native": native,
             "mlx": mlx,
-            "native_share": _share(native, rounds),
+            "native_share": native_share,
             "engine": engine,
             "mlx_reasons": dict(sorted(reasons.items())),
         }
@@ -21964,7 +22057,7 @@ def _native_rounds(stats: dict[str, Any]) -> dict[str, Any] | None:
     if raw_site_native is None and stats.get("verify_native_rounds") is not None:
         raw_site_native = stats.get("verify_native_rounds")
     verify_native = max(0, min(int(raw_site_native or 0), rounds))
-    native = _combine_draft_verify(
+    native, mlx, native_share, expected_non_native, _draft_unobs = _combine_draft_verify(
         verify_native,
         stats.get("draft_native_rounds"),
         stats.get("draft_total_rounds"),
@@ -22005,7 +22098,7 @@ def _native_rounds(stats: dict[str, Any]) -> dict[str, Any] | None:
             if r_key in reasons or base_key in reasons:
                 continue
             add(r_key, count)
-    left = rounds - native - sum(reasons.values())
+    left = expected_non_native - sum(reasons.values())
     if left > 0:
         add("not_offered" if (bank or native > 0 or verify_native > 0) else "no_compiled_lane", left)
     if site:
@@ -22031,8 +22124,8 @@ def _native_rounds(stats: dict[str, Any]) -> dict[str, Any] | None:
     return {
         "rounds": rounds,
         "native": native,
-        "mlx": max(0, rounds - native),
-        "native_share": _share(native, rounds),
+        "mlx": mlx,
+        "native_share": native_share,
         "engine": engine,
         "mlx_reasons": dict(sorted(reasons.items())),
     }
@@ -32157,7 +32250,9 @@ def _compute_stage_native_metrics(
         and "prefill_native_pct" in stats
         and stats.get("prefill_native_pct") is None
         and prefill_native == 0
+        and prefill_total > 0
     ):
+        prefill_native = None
         prefill_pct = None
     else:
         prefill_pct = _stage_native_pct(prefill_native, prefill_total)
@@ -32351,7 +32446,10 @@ def build_runtime_receipt(
     ):
         if stage_key in known_fields:
             raw_stage_val = stage_metrics[stage_key]
-            receipt_kwargs[stage_key] = 0 if raw_stage_val is None else int(raw_stage_val)
+            if stage_key == "prefill_native_steps" and raw_stage_val is None:
+                receipt_kwargs[stage_key] = None
+            else:
+                receipt_kwargs[stage_key] = 0 if raw_stage_val is None else int(raw_stage_val)
     if "smode_runtime" in known_fields:
         receipt_kwargs["smode_runtime"] = _build_smode_runtime_payload(
             state, resolved_mode=resolved_mode, stats=stats
@@ -37638,7 +37736,8 @@ def _record_stream_cancellation_metric(
         envelope["lossless"] = False
     elif partial_engine.get("lossless") is False:
         envelope["lossless"] = False
-    _record_request_metrics(state, envelope)
+    if _record_request_metrics(state, envelope) is False:
+        return
     if not bool(envelope.get("warmup")):
         state.last_request_at = time.time()
         state.requests_cancelled = int(getattr(state, "requests_cancelled", 0) or 0) + 1
@@ -37817,7 +37916,8 @@ def _record_stream_error_metric(
         envelope["lossless"] = False
     elif partial_engine.get("lossless") is False:
         envelope["lossless"] = False
-    _record_request_metrics(state, envelope)
+    if _record_request_metrics(state, envelope) is False:
+        return
     if not bool(envelope.get("warmup")):
         state.last_request_at = time.time()
     if not bool(envelope.get("warmup")) and not _server_console_enabled(state):
@@ -46736,22 +46836,61 @@ class _ForegroundYield:
             return False
 
 
-def _warmup_native_rounds(gen: Any) -> tuple[bool, int | None, bool]:
-    """Return ``(sealed, native_rounds, engine_disabled)`` from a warmup result."""
+def _warmup_native_rounds(
+    gen: Any,
+    *,
+    require_draft: bool | None = None,
+) -> tuple[bool, int | None, bool]:
+    """Return ``(sealed, native_rounds, engine_disabled)`` from a warmup result.
+
+    Speculative lanes require BOTH observed native draft work (``draft_native >= 1``)
+    AND observed native verify work (``verify_native >= 1``) before sealing. Pure AR
+    lanes seal on ``verify_native >= 1``.
+    """
     stats = gen.get("stats") if isinstance(gen, Mapping) else None
     if not isinstance(stats, Mapping):
         return False, None, False
+    mode_hint = _stats_speculative_mode_hint(stats)
+    spec_required = mode_hint if mode_hint is not None else bool(require_draft)
+    cva = stats.get("compiled_verify_admission")
+    bd_adm = cva.get("block_drafter") if isinstance(cva, Mapping) else None
+    gb = stats.get("graphbank")
+    cv = gb.get("compiled_verify") if isinstance(gb, Mapping) else None
+    cv_site = cv.get("native_engine") if isinstance(cv, Mapping) else None
+
+    raw_draft_native = stats.get("draft_native_rounds")
+    if raw_draft_native is None and isinstance(bd_adm, Mapping):
+        raw_draft_native = bd_adm.get("native_propose_rounds")
+    draft_native = max(0, int(raw_draft_native or 0))
+
+    raw_verify_native = stats.get("verify_native_rounds")
+    if raw_verify_native is None and isinstance(cv_site, Mapping):
+        raw_verify_native = cv_site.get("native")
+    if raw_verify_native is None and isinstance(bd_adm, Mapping):
+        raw_verify_native = bd_adm.get("native_verify_rounds")
+
     nr = _native_rounds(dict(stats))
     if isinstance(nr, Mapping):
         engine_str = str(nr.get("engine") or "")
         disabled = engine_str == "off" or engine_str.startswith("unavailable:")
+        verify_native = (
+            max(0, int(raw_verify_native or 0))
+            if raw_verify_native is not None
+            else max(0, int(nr.get("native") or 0))
+        )
+        if spec_required:
+            combined = min(draft_native, verify_native)
+            return (draft_native >= 1 and verify_native >= 1), combined, disabled
         native_cnt = max(0, int(nr.get("native") or 0))
         return native_cnt >= 1, native_cnt, disabled
     for key in ("native_rounds", "verify_native_rounds"):
         raw_val = stats.get(key)
         if raw_val is not None:
-            native_cnt = max(0, int(raw_val or 0))
-            return native_cnt >= 1, native_cnt, False
+            verify_native = max(0, int(raw_val or 0))
+            if spec_required:
+                combined = min(draft_native, verify_native)
+                return (draft_native >= 1 and verify_native >= 1), combined, False
+            return verify_native >= 1, verify_native, False
     if any(k in stats for k in ("verify_calls", "verify_total_rounds", "graphbank")):
         return False, 0, False
     return False, None, False
@@ -46761,12 +46900,14 @@ def _run_sealed_warmup(
     run_attempt: Callable[[int, int], dict[str, Any]],
     *,
     context_tokens: int,
+    require_draft: bool | None = None,
 ) -> tuple[dict[str, Any], bool, int | None, int]:
     """Run bounded warmup attempts checking actual native round receipts (>= 1).
 
     Rungs ``>= 2048`` start at ``max_tokens=16`` and run at most one retry at
-    ``max_tokens=24`` when attempt 1 observes zero native rounds and the native
-    engine is not disabled/unavailable.
+    ``max_tokens=24`` when attempt 1 observes zero native rounds (or missing
+    native draft work on speculative lanes) and the native engine is not
+    disabled/unavailable.
     """
     budgets = (16, 24) if int(context_tokens) >= 2048 else (8,)
     last_gen: dict[str, Any] = {}
@@ -46776,7 +46917,9 @@ def _run_sealed_warmup(
     for idx, budget in enumerate(budgets):
         attempts = idx + 1
         last_gen = run_attempt(budget, idx)
-        sealed, native_cnt, disabled = _warmup_native_rounds(last_gen)
+        sealed, native_cnt, disabled = _warmup_native_rounds(
+            last_gen, require_draft=require_draft
+        )
         if sealed or disabled:
             break
     return last_gen, sealed, native_cnt, attempts
@@ -46968,6 +47111,7 @@ class _BackgroundWarmup:
                     seed=attempt_idx,
                 ),
                 context_tokens=ctx_tokens,
+                require_draft=_receipt_requires_draft_stage(self.state, None),
             )
             tok_s = generated.get("tok_s")
             if isinstance(tok_s, (int, float)):
@@ -47286,6 +47430,7 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
                         batch_key="startup.warmup_extended",
                     ).result(),
                     context_tokens=len(long_ids),
+                    require_draft=_receipt_requires_draft_stage(state, None),
                 )
                 extended["prefill_tokens"] = len(long_ids)
                 extended["tok_s"] = gen.get("tok_s")
@@ -52686,17 +52831,20 @@ def create_app(state: ServerState) -> FastAPI:
                         ):
                             state.fan_mode = FAN_MODE_OVERDRIVE
                             state.args.fan_mode = FAN_MODE_OVERDRIVE
+                            state.overdrive_mode = _overdrive.OVERDRIVE_MODE_MAX
+                            state.args.overdrive = _overdrive.OVERDRIVE_MODE_MAX
                             return {
                                 "verified": True,
                                 "ok": True,
                                 "profile": FAN_MODE_OVERDRIVE,
                                 "current_mode": FAN_MODE_OVERDRIVE,
+                                "overdrive_mode": _overdrive.OVERDRIVE_MODE_MAX,
                                 "message": "Overdrive fan mode already active via Overdrive governor.",
                                 "fan_summary": _fan_summary(),
                             }
                         if (
                             gov_mode == _overdrive.OVERDRIVE_MODE_BALANCED
-                            and mode in (FAN_MODE_MAX, FAN_MODE_OVERDRIVE)
+                            and mode == FAN_MODE_MAX
                             and callable(set_pin)
                         ):
                             pinned_ok = bool(set_pin(True))
@@ -52706,18 +52854,10 @@ def create_app(state: ServerState) -> FastAPI:
                             return {
                                 "verified": pinned_ok,
                                 "ok": pinned_ok,
-                                "profile": (
-                                    (FAN_MODE_OVERDRIVE if mode == FAN_MODE_OVERDRIVE else "performance")
-                                    if pinned_ok
-                                    else prev_mode
-                                ),
+                                "profile": "performance" if pinned_ok else prev_mode,
                                 "current_mode": mode if pinned_ok else prev_mode,
                                 "message": (
-                                    (
-                                        "Overdrive max fans pinned via Overdrive governor."
-                                        if mode == FAN_MODE_OVERDRIVE
-                                        else "Max fans pinned via Overdrive governor."
-                                    )
+                                    "Max fans pinned via Overdrive governor."
                                     if pinned_ok
                                     else "Overdrive governor failed to apply max fan speed."
                                 ),
@@ -52745,16 +52885,17 @@ def create_app(state: ServerState) -> FastAPI:
                                 ),
                                 "fan_summary": _fan_summary(),
                             }
-                        return {
-                            "verified": False,
-                            "ok": False,
-                            "current_mode": prev_mode,
-                            "message": (
-                                "Overdrive governor owns fan control while active; "
-                                "SmartFanController fan writes are fenced."
-                            ),
-                            "fan_summary": _fan_summary(),
-                        }
+                        if mode != FAN_MODE_OVERDRIVE:
+                            return {
+                                "verified": False,
+                                "ok": False,
+                                "current_mode": prev_mode,
+                                "message": (
+                                    "Overdrive governor owns fan control while active; "
+                                    "SmartFanController fan writes are fenced."
+                                ),
+                                "fan_summary": _fan_summary(),
+                            }
                 if mode in (FAN_MODE_MAX, FAN_MODE_OVERDRIVE):
                     # Fence new Smart lease registration BEFORE detaching and keep
                     # the fence closed until state.fan_mode is published so
@@ -52833,9 +52974,14 @@ def create_app(state: ServerState) -> FastAPI:
                                         new_mode = getattr(
                                             new_gov, "mode", _overdrive.OVERDRIVE_MODE_OFF
                                         )
+                                        prev_gov_owned = bool(
+                                            prev_od_mode != _overdrive.OVERDRIVE_MODE_OFF
+                                            and getattr(prev_gov, "supported", False)
+                                        )
+                                        prev_pin = bool(getattr(prev_gov, "pin_max_fans", False))
                                         if (
                                             started_ok
-                                            and new_mode != _overdrive.OVERDRIVE_MODE_OFF
+                                            and new_mode == _overdrive.OVERDRIVE_MODE_MAX
                                         ):
                                             if new_gov is not prev_gov and callable(
                                                 getattr(prev_gov, "stop", None)
@@ -52859,13 +53005,22 @@ def create_app(state: ServerState) -> FastAPI:
                                                     preserve_max_fans=(
                                                         prev_mode
                                                         in (FAN_MODE_MAX, FAN_MODE_OVERDRIVE)
+                                                        or prev_pin
                                                     ),
                                                 )
-                                            if prev_mode not in (FAN_MODE_MAX, FAN_MODE_OVERDRIVE):
+                                            if prev_gov_owned:
+                                                if not prev_pin and callable(
+                                                    getattr(prev_gov, "set_pin_max_fans", None)
+                                                ):
+                                                    prev_gov.set_pin_max_fans(False)
+                                            elif prev_mode not in (
+                                                FAN_MODE_MAX,
+                                                FAN_MODE_OVERDRIVE,
+                                            ):
                                                 restore_thermal_profile_verified()
                                             why = (
                                                 getattr(new_gov, "reason", None)
-                                                or "governor remained off"
+                                                or f"governor stayed in mode {new_mode!r}"
                                             )
                                             result = {
                                                 "ok": False,
@@ -52889,7 +53044,7 @@ def create_app(state: ServerState) -> FastAPI:
                             state._smart_fan_fenced = _overdrive_owns_fans(state)
                     except BaseException:
                         with mode_lock:
-                            state._smart_fan_fenced = False
+                            state._smart_fan_fenced = _overdrive_owns_fans(state)
                         raise
                 elif mode == FAN_MODE_SMART:
                     if prev_mode in (FAN_MODE_MAX, FAN_MODE_OVERDRIVE):
@@ -52986,7 +53141,7 @@ def create_app(state: ServerState) -> FastAPI:
                             state._smart_fan_fenced = False
                     except BaseException:
                         with mode_lock:
-                            state._smart_fan_fenced = False
+                            state._smart_fan_fenced = _overdrive_owns_fans(state)
                         raise
         except Exception as exc:
             return {

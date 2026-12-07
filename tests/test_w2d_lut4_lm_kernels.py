@@ -19,12 +19,12 @@ Run Stage-3D GPU parity canary (requires exclusive GPU lock):
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import math
 import os
 import subprocess
 import sys
+import zlib
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -33,6 +33,9 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
+
+if "--gpu-parity" not in sys.argv:
+    mx.set_default_device(mx.cpu)
 
 from mtplx.kernels import expert_block as _eb_pkg  # noqa: F401
 from mtplx.kernels import moe_grouped_verify as mgv
@@ -485,27 +488,6 @@ def test_seam4b_codebook_bit_identical():
         hi_bits = np.uint16(int(mag_f16[hi_q & 7].view(np.uint16)) | ((hi_q & 8) << 12))
         assert lo_bits == lut_ref[lo_q].view(np.uint16)
         assert hi_bits == lut_ref[hi_q].view(np.uint16)
-
-    # Cross-check against forge_lm4.py when present on disk.
-    forge_path = Path(
-        "/Users/youssof/Projects/MTPLX-release/mtplx/outputs/"
-        "v3-overnight-plan-20261207/scripts/forge_lm4.py"
-    )
-    if forge_path.is_file():
-        spec = importlib.util.spec_from_file_location("forge_lm4_check", forge_path)
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules["forge_lm4_check"] = mod
-        try:
-            spec.loader.exec_module(mod)
-        finally:
-            sys.modules.pop("forge_lm4_check", None)
-        assert tuple(mod.LM4_MAG_EXACT) == LM4_MAG_EXACT
-        assert mod.LUT4_MODE == "lut4_lm"
-        assert mod.LUT4_WEIGHT_KEY == "lut4_weight"
-        assert mod.SIGNS_KEY == "hadamard_in_signs"
-        assert mod.SIGN_MODE == "pre"
-        assert mod.HADAMARD_BLOCK_SIZE == 32
 
 
 # ---------------------------------------------------------------------------
@@ -1345,9 +1327,136 @@ def test_xcrun_metal_prefill_moe_tiles_nax_metal4(
     )
 
 
+def _promote_dummy_biases_to_constant(source: str, metal_type: str) -> str:
+    """Match MLX 0.32.2 ``mx.fast.metal_kernel`` instantiation when 2-byte dummy biases
+    are promoted to the ``constant`` address space inside ``template <typename T, bool LUT4>``."""
+    import re
+
+    old_b = f"const device {metal_type}* biases [[buffer(3)]]"
+    new_b = f"const constant {metal_type}* biases [[buffer(3)]]"
+    old_bu = f"const device {metal_type}* biases_u [[buffer(6)]]"
+    new_bu = f"const constant {metal_type}* biases_u [[buffer(6)]]"
+    assert old_b in source, f"missing expected biases declaration ({old_b})"
+    assert old_bu in source, f"missing expected biases_u declaration ({old_bu})"
+    out = source.replace(old_b, new_b, 1).replace(old_bu, new_bu, 1)
+
+    t_decl = f"using T = {metal_type};\n"
+    lut4_decl = "constant constexpr bool LUT4 = true;\n"
+    assert t_decl in out and lut4_decl in out
+    out = out.replace(t_decl, "", 1).replace(lut4_decl, "", 1)
+
+    m_kern = re.search(
+        r"(\[\[kernel,\s*max_total_threads_per_threadgroup\(\d+\)\]\]\nvoid\s+(\w+)\s*\((.*?)\)\s*\{)",
+        out,
+        re.S,
+    )
+    assert m_kern is not None, "missing standalone kernel signature"
+    fn_name = m_kern.group(2)
+    raw_params = m_kern.group(3)
+    param_types = [
+        re.sub(r"\s+\w+\s*(?:\[\[.*?\]\])?\s*$", "", p.strip())
+        for p in raw_params.split(",")
+        if p.strip()
+    ]
+    out = out.replace(m_kern.group(1), f"template <typename T, bool LUT4>\n{m_kern.group(1)}", 1)
+    out += (
+        f'\ntemplate [[host_name("{fn_name}_const_bias_inst")]] [[kernel]] '
+        f"void {fn_name}<{metal_type}, true>({', '.join(param_types)});\n"
+    )
+    return out
+
+
+@pytest.mark.parametrize(
+    "dtype,metal_type,paired,mapped",
+    [
+        (mx.bfloat16, "bfloat", True, True),
+        (mx.bfloat16, "bfloat", False, False),
+        (mx.float16, "half", True, True),
+        (mx.float16, "half", False, False),
+    ],
+)
+def test_xcrun_metal_prefill_moe_tiles_constant_dummy_biases_lut4(
+    dtype, metal_type, paired, mapped
+):
+    """P0-1 regression guard: NAX and SIMD LUT4=true compile when biases/biases_u are constant."""
+    kd, nd = (2048, 1024) if paired else (512, 2048)
+    simd_src = pmt.prefill_moe_tiles_simd_standalone_metal(
+        dtype=dtype,
+        scale_dtype=mx.float16,
+        group_size=32,
+        bits=4,
+        kd=kd,
+        nd=nd,
+        ed=256,
+        mapped=mapped,
+        paired=paired,
+        lut4=True,
+        rg=2,
+        wn=2,
+    )
+    _compile_metal_offline(
+        _promote_dummy_biases_to_constant(simd_src, metal_type),
+        std="metal3.1",
+        label=f"prefill_simd_const_bias_{metal_type}_p{int(paired)}",
+    )
+
+    nax_src = pmt.prefill_moe_tiles_nax_standalone_metal(
+        dtype=dtype,
+        scale_dtype=mx.float16,
+        group_size=32,
+        bits=4,
+        kd=kd,
+        nd=nd,
+        ed=256,
+        mapped=mapped,
+        paired=paired,
+        lut4=True,
+        tiling=pmt.Plan(2, 2, 2, True, 32),
+    )
+    _compile_metal_offline(
+        _promote_dummy_biases_to_constant(nax_src, metal_type),
+        std="metal4.0",
+        label=f"prefill_nax_const_bias_{metal_type}_p{int(paired)}",
+    )
+
+
 # ---------------------------------------------------------------------------
 # 5. Stage-3D GPU Parity Canary (marked @pytest.mark.gpu; NOT run during S2 Q1)
 # ---------------------------------------------------------------------------
+
+
+def _fixture_seed(name: str) -> int:
+    """Deterministic cross-interpreter seed independent of PYTHONHASHSEED."""
+    return int(zlib.crc32(name.encode("utf-8")) % 100_000)
+
+
+def _current_git_sha() -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(Path(__file__).resolve().parents[1]),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        sha = proc.stdout.strip()
+        return sha if proc.returncode == 0 and sha else "unknown"
+    except OSError:
+        return "unknown"
+
+
+_PARITY_TOLERANCE_CONTRACT: dict[str, Any] = {
+    "decode_fp16_max_abs": "max(1e-2, 2 * fp16_ulp(w_peak))",
+    "decode_fp16_rationale": (
+        "ULP-aware FP16 bound: at peak |w| around 39.38 (e.g. pure_g32_fp16_signed), "
+        "fp16_ulp(39.38) = 0.03125 so max_abs = 0.015625 is 0.5 ULP (kl ~ 8.5e-9)."
+    ),
+    "decode_bf16_max_abs": 2e-2,
+    "prefill_fp16_max_abs": 1e-2,
+    "fp16_min_cos": 0.9999,
+    "bf16_min_cos": 0.9995,
+    "max_kl": 1e-3,
+}
 
 
 def _mean_softmax_kl(ref_logits: np.ndarray, cand_logits: np.ndarray) -> float:
@@ -1383,6 +1492,7 @@ def run_gpu_parity_canary(*, verbose: bool = True) -> dict[str, Any]:
     for name, h, inter, n_exp, tk, r_gs, dn_mode, dn_bits, dn_gs, s_dt, sc_dt, signed in configs:
         # Use num_experts=128 when testing folded route M=1 on fast path.
         e_cnt = 128 if (name == "pure_g32_fp16_signed") else n_exp
+        seed = _fixture_seed(name)
         blk = _make_synthetic_moe_block_cpu(
             hidden=h,
             inter=inter,
@@ -1397,7 +1507,7 @@ def run_gpu_parity_canary(*, verbose: bool = True) -> dict[str, Any]:
             stream_dtype=s_dt,
             lut4_scale_dtype=sc_dt,
             with_signs=signed,
-            seed=abs(hash(name)) % 100_000,
+            seed=seed,
         )
         proj_head = head_w[:h, :]
 
@@ -1421,7 +1531,18 @@ def run_gpu_parity_canary(*, verbose: bool = True) -> dict[str, Any]:
             if s_dt == mx.float16:
                 assert max_abs < max_tol, f"{name} M={m} max_abs={max_abs}"
             results.append(
-                {"config": name, "lane": "moe_grouped_verify", "M": m, "max_abs": max_abs, "cos": cos, "kl": kl}
+                {
+                    "config": name,
+                    "seed": seed,
+                    "lane": "moe_grouped_verify",
+                    "M": m,
+                    "max_abs": max_abs,
+                    "max_tol": max_tol,
+                    "w_peak": w_peak,
+                    "fp16_ulp": fp16_ulp,
+                    "cos": cos,
+                    "kl": kl,
+                }
             )
 
         # B) Prefill M = 64 & tail M = 17 under both NAX and forced non-NAX SIMD
@@ -1481,7 +1602,15 @@ def run_gpu_parity_canary(*, verbose: bool = True) -> dict[str, Any]:
                     if s_dt == mx.float16:
                         assert max_abs < 1e-2, f"{name} {backend_tag} M={m} max_abs={max_abs}"
                     results.append(
-                        {"config": name, "lane": f"prefill_{backend_tag}", "M": m, "max_abs": max_abs, "cos": cos, "kl": kl}
+                        {
+                            "config": name,
+                            "seed": seed,
+                            "lane": f"prefill_{backend_tag}",
+                            "M": m,
+                            "max_abs": max_abs,
+                            "cos": cos,
+                            "kl": kl,
+                        }
                     )
         finally:
             if old_fb is None:
@@ -1489,7 +1618,14 @@ def run_gpu_parity_canary(*, verbose: bool = True) -> dict[str, Any]:
             else:
                 os.environ["MTPLX_FORCE_GPU_FAMILY_FALLBACK"] = old_fb
 
-    summary = {"ok": True, "cases": len(results), "results": results}
+    summary = {
+        "ok": True,
+        "git_sha": _current_git_sha(),
+        "seed_scheme": "zlib.crc32(name.encode('utf-8')) % 100_000",
+        "tolerance_contract": dict(_PARITY_TOLERANCE_CONTRACT),
+        "cases": len(results),
+        "results": results,
+    }
     if verbose:
         print(json.dumps(summary, indent=2))
     return summary

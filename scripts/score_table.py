@@ -27,6 +27,7 @@ import fnmatch
 import json
 import math
 import pathlib
+import re
 import sys
 from dataclasses import dataclass, field
 from typing import Any
@@ -196,15 +197,22 @@ def compute_stage_native_pct(
     """Return ``(prefill_pct, draft_pct, verify_pct, native_round_pct, errors)``."""
     errors: list[str] = []
 
-    def _ratio(num_key: str, den_key: str, pct_key: str) -> tuple[float | None, int | None, float | None]:
+    def _ratio(
+        num_key: str,
+        den_key: str,
+        pct_key: str,
+        *,
+        allow_null_pct_at_zero: bool = False,
+    ) -> tuple[float | None, int | None, float | None]:
         found_num, raw_num = _nested_lookup(
             raw, (num_key,), ("runtime_receipt", num_key), ("native", num_key)
         )
         num = None if (found_num and raw_num is None) else _to_int(raw_num)
         den = _to_int(_nested_get(raw, (den_key,), ("runtime_receipt", den_key), ("native", den_key)))
-        claimed = _to_float(
-            _nested_get(raw, (pct_key,), ("runtime_receipt", pct_key), ("native", pct_key))
+        found_pct, raw_pct = _nested_lookup(
+            raw, (pct_key,), ("runtime_receipt", pct_key), ("native", pct_key)
         )
+        claimed = None if (found_pct and raw_pct is None) else _to_float(raw_pct)
         if den is not None:
             if den <= 0:
                 if claimed is not None and claimed >= 99.9:
@@ -212,12 +220,19 @@ def compute_stage_native_pct(
                 return None, 0, claimed
             if found_num and raw_num is None:
                 return None, den, claimed
+            if allow_null_pct_at_zero and num == 0 and found_pct and raw_pct is None:
+                return None, den, None
             if num is not None:
                 pct = max(0.0, min(100.0, (num / den) * 100.0))
                 return pct, den, claimed
         return claimed, den, claimed
 
-    pre_pct, _, _ = _ratio("prefill_native_steps", "prefill_total_steps", "prefill_native_pct")
+    pre_pct, _, _ = _ratio(
+        "prefill_native_steps",
+        "prefill_total_steps",
+        "prefill_native_pct",
+        allow_null_pct_at_zero=True,
+    )
     dft_pct, dft_den, dft_claimed = _ratio(
         "draft_native_rounds", "draft_total_rounds", "draft_native_pct"
     )
@@ -429,14 +444,8 @@ def classify_declines(
                     total += iv
         return total
 
-    site_lifecycle_total = 0
-    for key, count in positive.items():
-        base = key[len("native_site:"):] if key.startswith("native_site:") else key
-        if base in SITE_LIFECYCLE_BASE_KEYS:
-            site_lifecycle_total += count
-
-    # Bound qwen4_draft_non_native strictly to draft-site lifecycle transitions
-    # whenever per-site breakdown (or verify-only fallback counts) is present.
+    # Require positive draft-site lifecycle attribution before exempting
+    # qwen4_draft_non_native; generic unattributed recording events fail closed.
     found_draft_life, raw_draft_life = _nested_lookup(
         raw,
         ("draft_site_lifecycle",),
@@ -457,24 +466,20 @@ def classify_declines(
             if is_draft_site and isinstance(s_data, dict):
                 draft_site_lifecycle_total += _sum_lifecycle_map(s_data.get("fallback"))
     else:
-        verify_fb = _nested_get(
-            raw,
-            ("compiled_verify", "native_engine", "fallback"),
-            ("graphbank", "compiled_verify", "native_engine", "fallback"),
-        )
-        verify_only_life = _sum_lifecycle_map(verify_fb)
-        draft_site_lifecycle_total = max(0, site_lifecycle_total - verify_only_life)
+        draft_site_lifecycle_total = 0
 
     found_bd_p_life, raw_bd_p_life = _nested_lookup(
         raw,
         ("block_draft_propose_lifecycle",),
         ("runtime_receipt", "block_draft_propose_lifecycle"),
+        ("native", "block_draft_propose_lifecycle"),
         ("compiled_verify_admission", "block_drafter", "propose_site_lifecycle"),
     )
     found_bd_v_life, raw_bd_v_life = _nested_lookup(
         raw,
         ("block_draft_verify_lifecycle",),
         ("runtime_receipt", "block_draft_verify_lifecycle"),
+        ("native", "block_draft_verify_lifecycle"),
         ("compiled_verify_admission", "block_drafter", "verify_site_lifecycle"),
     )
     verify_den = _to_int(
@@ -545,11 +550,22 @@ def classify_declines(
             is_propose = key == "block_draft_propose_compiled"
             has_explicit = found_bd_p_life if is_propose else found_bd_v_life
             raw_explicit = raw_bd_p_life if is_propose else raw_bd_v_life
-            stage_life = (
-                _sum_lifecycle_map(raw_explicit)
-                if (has_explicit and raw_explicit is not None)
-                else site_lifecycle_total
-            )
+            if has_explicit and raw_explicit is not None:
+                stage_life = _sum_lifecycle_map(raw_explicit)
+            elif isinstance(sites_map, dict):
+                stage_life = 0
+                suffixes = (
+                    (".propose", ".dflash2_draft", ".round")
+                    if is_propose
+                    else (".verify", ".round")
+                )
+                exact_names = ("propose", "round") if is_propose else ("verify", "round")
+                for s_name, s_data in sites_map.items():
+                    low = str(s_name or "").strip().lower()
+                    if (low.endswith(suffixes) or low in exact_names) and isinstance(s_data, dict):
+                        stage_life += _sum_lifecycle_map(s_data.get("fallback"))
+            else:
+                stage_life = 0
             stage_den = draft_den if is_propose else verify_den
             within_life_bound = stage_life > 0 and count <= stage_life
             within_share_bound = (
@@ -577,9 +593,23 @@ def classify_declines(
             else:
                 true_fallbacks[key] = count
         elif key == "fixed_m4_short_window":
-            # Exempt ONLY when bounded to max_tokens <= 1 or a proven 1-token cap tail.
+            # Require positive tail proof: explicit short_window_is_tail=True,
+            # explicit tail count, max_tokens <= 1, or a capped turn that hit its cap.
             bad_widths = isinstance(short_window_widths, list) and any(
                 (_to_int(w) or 0) > 1 for w in short_window_widths
+            )
+            has_positive_tail_proof = (
+                tail_flag is True
+                or (tail_count_explicit is not None and tail_count_explicit >= count)
+                or (eff_max_tokens is not None and eff_max_tokens <= 1)
+                or (
+                    eff_max_tokens is not None
+                    and eff_max_tokens > 1
+                    and (
+                        finish_reason == "length"
+                        or (eff_out_tokens is not None and eff_out_tokens >= eff_max_tokens)
+                    )
+                )
             )
             proven_not_tail = (
                 (found_tail_flag and tail_flag is False)
@@ -598,7 +628,7 @@ def classify_declines(
                     and tail_flag is not True
                 )
             )
-            if count <= tail_limit and not proven_not_tail:
+            if count <= tail_limit and has_positive_tail_proof and not proven_not_tail:
                 compile_lifecycle[key] = count
             else:
                 true_fallbacks[key] = count
@@ -797,6 +827,8 @@ class ScoredRow:
     decline_classification: str | None = None
     decline_note: str | None = None
     arm_id: str | None = None
+    model_family: str | None = None
+    release_tag: str | None = None
     is_unsupported_family: bool = False
     prior_main_unsupported: bool = False
     prior_main_status: str | None = None
@@ -900,6 +932,27 @@ def parse_receipt(
     interleaved = bool(raw.get("interleaved", False))
     arm_id_raw = raw.get("arm") or raw.get("arm_id")
     arm_id = str(arm_id_raw).strip() if isinstance(arm_id_raw, str) and arm_id_raw.strip() else None
+    family_raw = _nested_get(
+        raw,
+        ("model_family",),
+        ("family",),
+        ("family_recipe_id",),
+        ("smode_runtime", "family_recipe_id"),
+        ("runtime_receipt", "smode_runtime", "family_recipe_id"),
+    )
+    model_family = (
+        str(family_raw).strip() if isinstance(family_raw, str) and family_raw.strip() else None
+    )
+    rel_raw = _nested_get(
+        raw,
+        ("release_tag",),
+        ("git_tag",),
+        ("baseline_tag",),
+        ("tag",),
+        ("mtplx_version",),
+        ("version",),
+    )
+    release_tag = str(rel_raw).strip() if isinstance(rel_raw, str) and rel_raw.strip() else None
     run_id = str(raw.get("run_id") or raw.get("id") or f"{engine}:{model}:{mode}").strip()
     group_key = str(raw.get("group") or raw.get("task") or f"{model}|{mode}|{tier}").strip()
 
@@ -1118,6 +1171,8 @@ def parse_receipt(
         decline_classification=decline_classification,
         decline_note=decline_note,
         arm_id=arm_id,
+        model_family=model_family,
+        release_tag=release_tag,
         prior_main_unsupported=prior_main_unsupported,
         prior_delta_pct=_to_float(raw.get("prior_delta_pct")),
         external_delta_pct=_to_float(raw.get("external_delta_pct")),
@@ -1138,23 +1193,60 @@ def _append_unique(items: list[str], value: str) -> None:
         items.append(value)
 
 
+_QWEN36_FAMILY_RE = re.compile(r"qwen[-_ ]?3[._]?6(?![0-9])")
+_REQUIRED_RELEASE_TAG_RE = re.compile(r"(?<![0-9])v?2\.13\.3(?![0-9])")
+
+
+def _is_qwen36_family_row(row: ScoredRow) -> bool:
+    if row.model_family is not None:
+        return bool(_QWEN36_FAMILY_RE.search(row.model_family.lower()))
+    return bool(
+        _QWEN36_FAMILY_RE.search(row.model.lower())
+        or _QWEN36_FAMILY_RE.search(row.group_key.lower())
+    )
+
+
+def _is_v2_13_3_baseline_row(row: ScoredRow) -> bool:
+    if row.release_tag is not None:
+        return bool(_REQUIRED_RELEASE_TAG_RE.search(row.release_tag.lower()))
+    for candidate in (row.engine, row.run_id, row.arm_id or ""):
+        if candidate and _REQUIRED_RELEASE_TAG_RE.search(candidate.lower()):
+            return True
+    return False
+
+
 def attach_comparisons(
     rows: list[ScoredRow],
     *,
     max_temp_delta_c: float,
     max_time_delta_min: float,
     require_dual_baselines: bool = False,
-    require_release_companion: bool = False,
+    require_release_companion: bool | None = None,
 ) -> None:
     """Attach prior-baseline (both main and v3) and external-engine deltas + norm wall."""
+    enforce_companion = (
+        bool(require_dual_baselines)
+        if require_release_companion is None
+        else bool(require_release_companion)
+    )
     has_any_prior = any(r.role in ("prior_main", "prior_v3") for r in rows)
     by_group: dict[str, list[ScoredRow]] = {}
     for row in rows:
         by_group.setdefault(row.group_key, []).append(row)
 
     has_release_companion = any(
-        any(r.role == "prior_main" and not r.is_void() and not r.is_unsupported_family for r in grp)
-        and any(r.role == "candidate" and not r.is_void() for r in grp)
+        any(
+            r.role == "prior_main"
+            and not r.is_void()
+            and not r.is_unsupported_family
+            and _is_qwen36_family_row(r)
+            and _is_v2_13_3_baseline_row(r)
+            for r in grp
+        )
+        and any(
+            r.role == "candidate" and not r.is_void() and _is_qwen36_family_row(r)
+            for r in grp
+        )
         for grp in by_group.values()
     )
 
@@ -1206,7 +1298,7 @@ def attach_comparisons(
                 if (
                     pm_unsupported
                     and not prior_mains
-                    and require_release_companion
+                    and enforce_companion
                     and not has_release_companion
                 ):
                     _append_unique(row.warnings, "missing_release_companion_baseline")
@@ -1671,8 +1763,16 @@ def main(argv: list[str] | None = None) -> int:
         "--require-release-companion",
         action="store_true",
         help=(
-            "Require at least one supported-family public-release companion comparison "
-            "(non-void prior_main + candidate pair) whenever prior_main=unsupported_family is used."
+            "Require a Qwen 3.6 companion comparison against a v2.13.3 prior_main baseline "
+            "whenever prior_main=unsupported_family is used (enforced automatically under --strict)."
+        ),
+    )
+    parser.add_argument(
+        "--allow-no-release-companion",
+        action="store_true",
+        help=(
+            "Opt out of the automatic Qwen 3.6 v2.13.3 release companion check under --strict "
+            "for single-family development checks only."
         ),
     )
     parser.add_argument(
@@ -1681,6 +1781,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Exit 1 if any row is voided, regressed (< -5%%), or loses to an external baseline.",
     )
     args = parser.parse_args(argv)
+    if args.require_release_companion and args.allow_no_release_companion:
+        parser.error("--require-release-companion and --allow-no-release-companion are mutually exclusive")
 
     expected_declines_map: dict[str, dict[str, Any]] | None = None
     exclude_paths: set[pathlib.Path] = set()
@@ -1715,12 +1817,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.tier != "all":
         rows = [r for r in rows if r.tier == args.tier]
 
+    require_release_companion = args.require_release_companion or (
+        args.strict and not args.allow_no_release_companion
+    )
     attach_comparisons(
         rows,
         max_temp_delta_c=args.max_temp_delta_c,
         max_time_delta_min=args.max_time_delta_min,
         require_dual_baselines=args.strict,
-        require_release_companion=args.require_release_companion,
+        require_release_companion=require_release_companion,
     )
     markdown = render_markdown(rows, title=args.title)
 
