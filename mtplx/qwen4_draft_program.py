@@ -1318,6 +1318,28 @@ class Qwen4DraftProgram:
                     )
                     return (next_tok, next_widened, next_offset, *cache_outs)
 
+                if mode == "greedy_metrics":
+                    next_tok = _device_greedy_pick(
+                        row,
+                        ids_mx=ids_mx,
+                        ascending=ascending,
+                    )
+                    metrics_k = max(1, min(20, int(row.shape[0])))
+                    cand_local, cand_vals, cand_probs = _device_topk_support(
+                        row,
+                        top_k=metrics_k,
+                        temperature=1.0,
+                    )
+                    return (
+                        next_tok,
+                        cand_local,
+                        cand_vals,
+                        cand_probs,
+                        next_widened,
+                        next_offset,
+                        *cache_outs,
+                    )
+
                 assert uniform_1d is not None
                 cand_local, cand_vals, cand_probs = _device_topk_support(
                     row,
@@ -1806,18 +1828,19 @@ class Qwen4DraftProgram:
                         if depth == 1
                         else mx.concatenate(step_preds, axis=0)
                     )
+                    support_k = int(step_locals[0].size)
                     cand_locals_out = (
-                        step_locals[0].reshape(1, self._top_k)
+                        step_locals[0].reshape(1, support_k)
                         if depth == 1
                         else mx.stack(step_locals, axis=0)
                     )
                     cand_vals_out = (
-                        step_vals[0].reshape(1, self._top_k)
+                        step_vals[0].reshape(1, support_k)
                         if depth == 1
                         else mx.stack(step_vals, axis=0)
                     )
                     cand_probs_out = (
-                        step_probs[0].reshape(1, self._top_k)
+                        step_probs[0].reshape(1, support_k)
                         if depth == 1
                         else mx.stack(step_probs, axis=0)
                     )
@@ -1887,6 +1910,7 @@ class Qwen4DraftProgram:
         advance_hidden: mx.array | None = None,
         advance_tokens: Sequence[int] | np.ndarray | mx.array | None = None,
         hidden_window: mx.array | None = None,
+        include_confidence: bool = False,
     ) -> Qwen4DraftChainResult | None:
         """Execute optional cache-only advance (``W`` rows) + ``self.depth`` draft steps in ONE CB.
 
@@ -1924,11 +1948,12 @@ class Qwen4DraftProgram:
                 )
             uniforms_mx = mx.array(uniforms_host, dtype=mx.float32)
 
+        exec_mode = "greedy_metrics" if (mode == "greedy" and include_confidence) else mode
         executed = self._execute_graph(
             widened,
             token_id,
             mtp_cache,
-            mode=mode,
+            mode=exec_mode,
             depth=depth,
             uniforms_mx=uniforms_mx,
             committed=committed,
@@ -1956,14 +1981,23 @@ class Qwen4DraftProgram:
             predicted_ids = [
                 int(x) for x in np.asarray(outputs[0], dtype=np.int64).reshape(-1).tolist()
             ]
-            hiddens = list(outputs[1 : 1 + depth])
+            if exec_mode == "greedy_metrics":
+                raw_support = (
+                    np.asarray(outputs[1], dtype=np.int64),
+                    np.asarray(outputs[2], dtype=np.float32),
+                    np.asarray(outputs[3], dtype=np.float64),
+                )
+                hiddens = list(outputs[4 : 4 + depth])
+            else:
+                raw_support = None
+                hiddens = list(outputs[1 : 1 + depth])
             _REPORT["steps"] += depth
             return Qwen4DraftChainResult(
                 tokens=list(predicted_ids),
                 distributions=[None] * depth,
                 hiddens=hiddens,
                 predicted_ids=predicted_ids,
-                raw_support=None,
+                raw_support=raw_support,
                 cut_at=None,
                 native_used=native_used,
                 advanced_rows=adv_rows,

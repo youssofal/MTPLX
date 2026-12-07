@@ -1966,7 +1966,10 @@ def has_external_fan_lock(lock_path: str | Path | None = None) -> bool:
     Prevents ``OverdriveGovernor.stop()`` and ``MaxSession.stop()`` from
     dropping fans to ``auto`` during exclusive unattended max-fan runs.
     """
-    override = os.environ.get("MTPLX_EXTERNAL_FAN_LOCK_PATH", "").strip()
+    override = (
+        os.environ.get("MTPLX_FAN_LOCK_PATH", "").strip()
+        or os.environ.get("MTPLX_EXTERNAL_FAN_LOCK_PATH", "").strip()
+    )
     if lock_path is None and not override and os.environ.get("PYTEST_CURRENT_TEST"):
         return False
     if os.environ.get("MTPLX_IGNORE_EXTERNAL_FAN_LOCK", "").strip().lower() in {
@@ -2409,6 +2412,8 @@ class MaxSession:
         self.reassert_count = 0
         self.last_reassert_at: float | None = None
         self._reassert_lock = threading.Lock()
+        self._hw_lock = threading.Lock()
+        self._reassert_suspended = False
         self._reassert_stop = threading.Event()
         self._reassert_thread: threading.Thread | None = None
         self.thermal: dict[str, Any] = {
@@ -2445,13 +2450,18 @@ class MaxSession:
             self._reassert_thread = thread
             thread.start()
 
-    def _stop_reassert_thread(self) -> None:
+    def suspend_reassert(self, suspended: bool = True) -> None:
+        """Suspend or resume background Max re-assertion (serialized with in-flight calls)."""
+        with self._hw_lock:
+            self._reassert_suspended = bool(suspended)
+
+    def _stop_reassert_thread(self, *, timeout_s: float | None = None) -> None:
         with self._reassert_lock:
             self._reassert_stop.set()
             thread = self._reassert_thread
             self._reassert_thread = None
         if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=2.0)
+            thread.join(timeout=timeout_s)
 
     def _reassert_loop(self) -> None:
         while not self._reassert_stop.is_set():
@@ -2466,24 +2476,27 @@ class MaxSession:
 
     def reassert_once(self) -> dict[str, Any]:
         """Re-assert ``max`` fans once while this session still owns the lease."""
-        if not self.active or self._reassert_stop.is_set():
-            return {"ok": False, "skipped": True, "reason": "session_inactive"}
-        if self.owner_token is not None:
-            with _max_marker_lock():
-                if not _max_marker_owned_by(MAX_MARKER_FILE, self.owner_token):
-                    return {"ok": True, "skipped": True, "reason": "max_owner_changed"}
-        result = set_thermal_profile_verified(
-            "performance",
-            settle_seconds=self.reassert_settle_seconds,
-            require_actual_ramp=False,
-            log=self._emit,
-        )
-        if result.get("ok"):
-            self.reassert_count += 1
-            self.last_reassert_at = self._now()
-            self.thermal["reassert_count"] = self.reassert_count
-            self.thermal["last_reassert_at"] = self.last_reassert_at
-        return result
+        with self._hw_lock:
+            if not self.active or self._reassert_stop.is_set():
+                return {"ok": False, "skipped": True, "reason": "session_inactive"}
+            if self._reassert_suspended:
+                return {"ok": True, "skipped": True, "reason": "reassert_suspended"}
+            if self.owner_token is not None:
+                with _max_marker_lock():
+                    if not _max_marker_owned_by(MAX_MARKER_FILE, self.owner_token):
+                        return {"ok": True, "skipped": True, "reason": "max_owner_changed"}
+            result = set_thermal_profile_verified(
+                "performance",
+                settle_seconds=self.reassert_settle_seconds,
+                require_actual_ramp=False,
+                log=self._emit,
+            )
+            if result.get("ok"):
+                self.reassert_count += 1
+                self.last_reassert_at = self._now()
+                self.thermal["reassert_count"] = self.reassert_count
+                self.thermal["last_reassert_at"] = self.last_reassert_at
+            return result
 
     def start(self) -> bool:
         recovery = check_and_recover_stale_max()
@@ -2545,6 +2558,7 @@ class MaxSession:
             return False
 
         self.active = True
+        self._reassert_suspended = False
         self.last_reassert_at = self._now()
         self.thermal["enabled"] = True
         self.thermal["last_reassert_at"] = self.last_reassert_at
@@ -2553,27 +2567,35 @@ class MaxSession:
 
     def stop(self) -> dict[str, Any]:
         self.active = False
-        self._stop_reassert_thread()
-        restore: dict[str, Any]
-        if self.cleanup is not None:
-            restore = self.cleanup()
-        else:
-            with _max_marker_lock():
-                try:
-                    marker = _read_max_marker_unlocked()
-                except Exception:
-                    marker = None
-                if has_active_reload_handoff(marker):
-                    restore = {
-                        "ok": True,
-                        "skipped": True,
-                        "reason": "reload_handoff_active",
-                    }
-                else:
-                    restore = restore_thermal_profile_verified(log=self._emit)
-                    if restore.get("ok"):
-                        _clear_max_marker_unlocked()
-        self.thermal["restore"] = restore
+        with self._reassert_lock:
+            self._reassert_stop.set()
+            thread = self._reassert_thread
+            self._reassert_thread = None
+        # Serialize cleanup behind any in-flight reassert_once() call so an
+        # active Max write always finishes before Auto restore runs.
+        with self._hw_lock:
+            restore: dict[str, Any]
+            if self.cleanup is not None:
+                restore = self.cleanup()
+            else:
+                with _max_marker_lock():
+                    try:
+                        marker = _read_max_marker_unlocked()
+                    except Exception:
+                        marker = None
+                    if has_active_reload_handoff(marker):
+                        restore = {
+                            "ok": True,
+                            "skipped": True,
+                            "reason": "reload_handoff_active",
+                        }
+                    else:
+                        restore = restore_thermal_profile_verified(log=self._emit)
+                        if restore.get("ok"):
+                            _clear_max_marker_unlocked()
+            self.thermal["restore"] = restore
+        if thread is not None and thread is not threading.current_thread():
+            thread.join()
         return restore
 
     def __enter__(self) -> "MaxSession":
@@ -2764,6 +2786,20 @@ def set_fan_rpm(
             detection=None,
             attempts=[],
         )
+    if not dry_run and has_external_fan_lock():
+        return {
+            "ok": True,
+            "preserved": True,
+            "external_fan_lock": True,
+            "rpm": target_rpm,
+            "dry_run": False,
+            "hw_mutated": False,
+            "restore": None,
+            "restore_verified": True,
+            "detection": None,
+            "attempts": [],
+            "message": "external thermalforge-max.lock held; fans kept at max",
+        }
     detection = _resolve_live_detection(detect_thermal_control())
     selected = detection.get("selected")
     if not selected or str(selected.get("kind")) != "thermalforge":
@@ -3825,7 +3861,11 @@ class SmartFanController:
                     except Exception as exc:
                         res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
                     verified_auto = False
-                    if res.get("ok") and not self._is_detached(detach_epoch):
+                    if (
+                        res.get("ok")
+                        and not res.get("external_fan_lock")
+                        and not self._is_detached(detach_epoch)
+                    ):
                         verified_auto = wait_for_auto_fans(
                             timeout_s=FAN_RPM_VERIFY_TIMEOUT_S,
                             poll_interval_s=FAN_RPM_VERIFY_POLL_INTERVAL_S,
@@ -4236,6 +4276,17 @@ def set_thermal_profile(profile: str, *, dry_run: bool = False) -> dict[str, Any
             detection=None,
             attempts=[],
         )
+    if not dry_run and profile not in ("performance", "max") and has_external_fan_lock():
+        return {
+            "ok": True,
+            "preserved": True,
+            "external_fan_lock": True,
+            "profile": "performance",
+            "dry_run": False,
+            "detection": None,
+            "attempts": [],
+            "message": "external thermalforge-max.lock held; fans kept at max",
+        }
     detection = _resolve_live_detection(detect_thermal_control())
     selected = detection.get("selected")
     if not selected:
