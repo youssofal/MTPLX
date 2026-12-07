@@ -56,6 +56,7 @@ def module_weights(module: Any) -> list:
                 "_mtplx_smode_q4_gu_pack",
                 "_mtplx_smode_q4_down_pack",
                 "_v3_pack",
+                "_mtplx_hc_mixer_row",
                 "_inv_freq",
                 "_mrope_axes",
             ):
@@ -91,17 +92,43 @@ def named_model_arrays(runtime: Any) -> list[tuple[str, Any]]:
 
 def persistent_operands() -> list:
     """The small arrays a trace reads from memory and the process keeps for
-    good (``mtplx/float32_operand.py``: the block-score divisor and its like).
+    good (``mtplx/float32_operand.py``: the block-score divisor and its like,
+    plus ``hc_verify_read`` lookup tables when populated).
 
     Pinned, a launch binds the array's own buffer. Unpinned, such a buffer is
     a constant of the program whose bytes are a snapshot taken while
     recording, and on 10 Nov that snapshot was seen to hold other bytes than
     the array did (the 8-byte divisor: 0.48 and 0.42 for sqrt(128) twice).
+    Including ``hc_verify_read`` tables avoids cross-site pin races where
+    another site pins the lookup table between two recordings of
+    ``qwen4.verify``.
     """
 
     from .. import float32_operand
 
-    return list(float32_operand._BUFFERS.values())
+    arrays: list = []
+    seen: set[int] = set()
+    for value in float32_operand._BUFFERS.values():
+        if id(value) not in seen:
+            seen.add(id(value))
+            arrays.append(value)
+    try:
+        from ..kernels import hc_verify_read
+
+        state = getattr(hc_verify_read, "_STATE", None)
+        if isinstance(state, Mapping):
+            for key in ("sigmoid", "_mtplx_hc_mixer_row"):
+                val = state.get(key)
+                if hasattr(val, "nbytes") and id(val) not in seen:
+                    seen.add(id(val))
+                    arrays.append(val)
+        mixer_val = getattr(hc_verify_read, "_mtplx_hc_mixer_row", None)
+        if hasattr(mixer_val, "nbytes") and id(mixer_val) not in seen:
+            seen.add(id(mixer_val))
+            arrays.append(mixer_val)
+    except Exception:  # noqa: BLE001
+        pass
+    return arrays
 
 
 def site_for(

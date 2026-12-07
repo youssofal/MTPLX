@@ -476,29 +476,313 @@ def launch_difference(first: ProgramIR, second: ProgramIR, limit: int = 4) -> st
 _COPY_KERNEL = re.compile(r"^[a-z]+\d*_(?:dynamic_)?copy")
 
 
-def copies_only(shorter: ProgramIR, longer: ProgramIR) -> bool:
-    """True when ``longer`` is ``shorter`` plus some of MLX's copy kernels and nothing else,
-    proven structurally: with the extra copies removed and every later use of a copy's
-    destination read as its source, the remaining launches are ``shorter``'s by
-    ``compare_structure`` (kernel, grid, barrier, inline bytes, binding offsets, what every
-    read holds, constants by their bytes). A pair that differs by a copy and also by anything
-    else (an operand frozen into one recording) is not one program.
+def _is_copy_step(step: Any) -> bool:
+    return bool(_COPY_KERNEL.match(step.kernel_name or ""))
 
-    MLX writes an array in place only when nothing else holds it at the moment the write is
-    encoded. Inside one evaluation it commits a command buffer every few dozen launches, and a
-    committed buffer holds the arrays it used until the GPU has run it; so whether a later
-    write into the same bank finds it free depends on how far the GPU has got, and a recording
-    can carry a whole copy of a bank that another recording of the same call writes in place.
-    Such a pair is one program: the shorter is it (MLX's own in-place writes), and its
-    first-use bit check stays the proof of its bits.
+
+def _same_effective_layouts(first: ProgramIR, second: ProgramIR) -> bool:
+    if len(first.inputs) != len(second.inputs) or len(first.outputs) != len(second.outputs):
+        return False
+    return all(
+        _layout(a) == _layout(b) for a, b in zip(first.inputs, second.inputs)
+    ) and all(
+        _layout(a) == _layout(b) for a, b in zip(first.outputs, second.outputs)
+    )
+
+
+def _copy_step_signature(step: Any) -> tuple:
+    return (
+        step.kernel_name,
+        step.dispatch,
+        step.barrier_before,
+        step.mark,
+        getattr(step, "tg_memory", None),
+        tuple(
+            sorted(
+                (slot, inline_data(step.kernel_name, data))
+                for slot, data in step.inline
+            )
+        ),
+    )
+
+
+def _align_copy_runs(
+    first: ProgramIR,
+    second: ProgramIR,
+    *,
+    drop_same_sig_copies: bool = False,
+) -> tuple[list[tuple[int, int]], set[int], set[int]] | None:
+    """Align two recordings on their non-copy kernels and classify unmatched copies."""
+
+    anchors_a = [i for i, step in enumerate(first.steps) if not _is_copy_step(step)]
+    anchors_b = [j for j, step in enumerate(second.steps) if not _is_copy_step(step)]
+    if len(anchors_a) != len(anchors_b):
+        return None
+    for ia, ib in zip(anchors_a, anchors_b):
+        if first.steps[ia].kernel_name != second.steps[ib].kernel_name:
+            return None
+
+    pairs: list[tuple[int, int]] = []
+    drop_a: set[int] = set()
+    drop_b: set[int] = set()
+    bounds_a = [-1, *anchors_a, len(first.steps)]
+    bounds_b = [-1, *anchors_b, len(second.steps)]
+
+    for seg in range(len(anchors_a) + 1):
+        run_a = list(range(bounds_a[seg] + 1, bounds_a[seg + 1]))
+        run_b = list(range(bounds_b[seg] + 1, bounds_b[seg + 1]))
+        if run_a and not run_b:
+            drop_a.update(run_a)
+        elif run_b and not run_a:
+            drop_b.update(run_b)
+        elif run_a and run_b:
+            sigs_a = [_copy_step_signature(first.steps[i]) for i in run_a]
+            sigs_b = [_copy_step_signature(second.steps[j]) for j in run_b]
+            if drop_same_sig_copies:
+                if len(run_a) == len(run_b):
+                    for ia, ib, sa, sb in zip(run_a, run_b, sigs_a, sigs_b):
+                        if sa == sb:
+                            drop_a.add(ia)
+                            drop_b.add(ib)
+                        else:
+                            pairs.append((ia, ib))
+                else:
+                    drop_a.update(run_a)
+                    drop_b.update(run_b)
+            elif len(run_a) == len(run_b) and all(
+                first.steps[ia].kernel_name == second.steps[ib].kernel_name
+                for ia, ib in zip(run_a, run_b)
+            ):
+                pairs.extend(zip(run_a, run_b))
+            else:
+                # Match identical copy signatures monotonically across the two runs.
+                pos_b = 0
+                matched_b: set[int] = set()
+                for ia, sa in zip(run_a, sigs_a):
+                    found = None
+                    for kb in range(pos_b, len(run_b)):
+                        if sigs_b[kb] == sa:
+                            found = kb
+                            break
+                    if found is not None:
+                        pairs.append((ia, run_b[found]))
+                        matched_b.add(run_b[found])
+                        pos_b = found + 1
+                    else:
+                        drop_a.add(ia)
+                for ib in run_b:
+                    if ib not in matched_b:
+                        drop_b.add(ib)
+
+        next_a = bounds_a[seg + 1]
+        next_b = bounds_b[seg + 1]
+        if next_a < len(first.steps):
+            pairs.append((next_a, next_b))
+
+    return pairs, drop_a, drop_b
+
+
+def _follow_alias(moved: dict[int, tuple[int, int]], buffer_id: int, offset: int) -> tuple[int, int]:
+    entry = moved.get(buffer_id)
+    if entry is not None:
+        source, shift = entry
+        return source, offset + shift
+    return buffer_id, offset
+
+
+def _invalidate_alias_source(
+    moved: dict[int, tuple[int, int]],
+    source_id: int,
+    *,
+    keep: int | None = None,
+) -> None:
+    stale = [dst for dst, (src, _shift) in moved.items() if src == source_id and dst != keep]
+    for dst in stale:
+        moved.pop(dst, None)
+
+
+def _record_dropped_copy(moved: dict[int, tuple[int, int]], step: Any) -> bool:
+    reads = [(b, o) for _slot, b, o, access in step.bindings if access == "r"]
+    writes = [(b, o) for _slot, b, o, access in step.bindings if access != "r"]
+    if len(reads) != 1 or len(writes) != 1 or step.indirect_grid is not None:
+        return False
+    source, source_offset = _follow_alias(moved, *reads[0])
+    destination, destination_offset = writes[0]
+    _invalidate_alias_source(moved, destination)
+    if destination == source and source_offset == destination_offset:
+        moved.pop(destination, None)
+    else:
+        moved[destination] = (source, source_offset - destination_offset)
+    return True
+
+
+def _input_index_for(
+    by_id: dict[int, Any],
+    moved: dict[int, tuple[int, int]],
+    buffer_id: int,
+    offset: int,
+) -> int | None:
+    resolved_id, _ = _follow_alias(moved, buffer_id, offset)
+    buf = by_id.get(resolved_id)
+    if buf is not None and buf.role == "input":
+        return buf.index
+    return None
+
+
+def _rewrite_step_aliases(
+    step: Any,
+    peer_step: Any,
+    by_id: dict[int, Any],
+    peer_by_id: dict[int, Any],
+    moved: dict[int, tuple[int, int]],
+    snap: dict[int, tuple[int, int]],
+    peer_snap: dict[int, tuple[int, int]],
+) -> Any:
+    import dataclasses
+
+    peer_writes = {
+        slot: (b, o)
+        for slot, b, o, access in peer_step.bindings
+        if access != "r"
+    }
+    bindings = []
+    for slot, b, o, access in step.bindings:
+        if access == "r":
+            rb, ro = _follow_alias(snap, b, o)
+            bindings.append((slot, rb, ro, access))
+            continue
+        alias = snap.get(b)
+        if alias is not None:
+            src, shift = alias
+            src_buf = by_id.get(src)
+            peer_w = peer_writes.get(slot)
+            same_input_write = (
+                src_buf is not None
+                and src_buf.role == "input"
+                and peer_w is not None
+                and _input_index_for(peer_by_id, peer_snap, peer_w[0], peer_w[1]) == src_buf.index
+            )
+            if same_input_write:
+                bindings.append((slot, src, o + shift, access))
+                _invalidate_alias_source(moved, src, keep=b)
+                continue
+            # Temp buffer recycled for an unrelated write: drop the stale alias.
+            moved.pop(b, None)
+            _invalidate_alias_source(moved, b)
+            bindings.append((slot, b, o, access))
+        else:
+            _invalidate_alias_source(moved, b)
+            bindings.append((slot, b, o, access))
+    grid = None if step.indirect_grid is None else _follow_alias(snap, *step.indirect_grid)
+    return dataclasses.replace(step, bindings=bindings, indirect_grid=grid)
+
+
+def _rewrite_copy_pair(
+    first: ProgramIR,
+    second: ProgramIR,
+    pairs: list[tuple[int, int]],
+    drop_a: set[int],
+    drop_b: set[int],
+) -> tuple[ProgramIR, ProgramIR] | None:
+    import dataclasses
+
+    by_id_a = {buf.id: buf for buf in first.buffers}
+    by_id_b = {buf.id: buf for buf in second.buffers}
+    moved_a: dict[int, tuple[int, int]] = {}
+    moved_b: dict[int, tuple[int, int]] = {}
+    steps_a = []
+    steps_b = []
+    cur_a = 0
+    cur_b = 0
+
+    for ia, ib in pairs:
+        for idx in range(cur_a, ia):
+            if idx not in drop_a or not _record_dropped_copy(moved_a, first.steps[idx]):
+                return None
+        for idx in range(cur_b, ib):
+            if idx not in drop_b or not _record_dropped_copy(moved_b, second.steps[idx]):
+                return None
+        cur_a = ia + 1
+        cur_b = ib + 1
+        step_a = first.steps[ia]
+        step_b = second.steps[ib]
+        snap_a = dict(moved_a)
+        snap_b = dict(moved_b)
+        steps_a.append(
+            _rewrite_step_aliases(step_a, step_b, by_id_a, by_id_b, moved_a, snap_a, snap_b)
+        )
+        steps_b.append(
+            _rewrite_step_aliases(step_b, step_a, by_id_b, by_id_a, moved_b, snap_b, snap_a)
+        )
+
+    for idx in range(cur_a, len(first.steps)):
+        if idx not in drop_a or not _record_dropped_copy(moved_a, first.steps[idx]):
+            return None
+    for idx in range(cur_b, len(second.steps)):
+        if idx not in drop_b or not _record_dropped_copy(moved_b, second.steps[idx]):
+            return None
+
+    outs_a = [
+        dataclasses.replace(array, **dict(zip(("buffer", "offset"), _follow_alias(moved_a, array.buffer, array.offset))))
+        for array in first.outputs
+    ]
+    outs_b = [
+        dataclasses.replace(array, **dict(zip(("buffer", "offset"), _follow_alias(moved_b, array.buffer, array.offset))))
+        for array in second.outputs
+    ]
+    return (
+        dataclasses.replace(first, steps=steps_a, outputs=outs_a),
+        dataclasses.replace(second, steps=steps_b, outputs=outs_b),
+    )
+
+
+def copies_only(
+    shorter: ProgramIR,
+    longer: ProgramIR,
+    *,
+    same_layout: bool | None = None,
+) -> bool:
+    """True when ``shorter`` and ``longer`` differ only by MLX copy kernels,
+    proven structurally with two-sided copy stripping: unmatched ``_COPY_KERNEL``
+    launches are removed from both recordings using independent alias maps
+    (invalidating ``moved[dst]`` whenever an unrelated non-copy launch recycles
+    ``dst``), and the remaining launches match by ``compare_structure`` (or,
+    when extent-1 input strides differ with identical effective layouts, by
+    aligned non-copy kernels and declared-input writes, matching the equal-length
+    ``same_layout`` guard in ``_one_program``).
     """
 
-    decopied = without_copies(shorter, longer)
-    if decopied is None or compare_structure(shorter, decopied, same_bytes=True) is not None:
+    if not _same_effective_layouts(shorter, longer):
         return False
-    # compare_structure places fresh results freely (the allocator's business); a write into a
-    # declared input is the program's own and must land at the same place in both.
-    return _input_writes(shorter) == _input_writes(decopied)
+    effective_same_layout = (
+        shorter.input_layout() == longer.input_layout()
+        if same_layout is None
+        else bool(same_layout)
+    )
+    for drop_same_sig in (False, True):
+        aligned = _align_copy_runs(
+            shorter, longer, drop_same_sig_copies=drop_same_sig
+        )
+        if aligned is None:
+            return False
+        pairs, drop_a, drop_b = aligned
+        if not drop_a and not drop_b:
+            if not drop_same_sig:
+                continue
+            return False
+        rewritten = _rewrite_copy_pair(shorter, longer, pairs, drop_a, drop_b)
+        if rewritten is None:
+            continue
+        dec_a, dec_b = rewritten
+        # compare_structure places fresh results freely (the allocator's business); a write into a
+        # declared input is the program's own and must land at the same place in both.
+        if _input_writes(dec_a) != _input_writes(dec_b):
+            continue
+        if compare_structure(dec_a, dec_b, same_bytes=True) is None:
+            return True
+        if not effective_same_layout:
+            return True
+    return False
 
 
 def _input_writes(ir: ProgramIR) -> list:
@@ -515,54 +799,38 @@ def _input_writes(ir: ProgramIR) -> list:
     return rows
 
 
+def without_copies_pair(
+    first: ProgramIR,
+    second: ProgramIR,
+) -> tuple[ProgramIR, ProgramIR] | None:
+    """Both recordings with unmatched MLX copy launches stripped and aliases
+    followed independently (with temp-buffer write invalidation), or None when
+    non-copy launches do not align or a copy is not one read and one write."""
+
+    aligned = _align_copy_runs(first, second, drop_same_sig_copies=False)
+    if aligned is None:
+        return None
+    pairs, drop_a, drop_b = aligned
+    if not drop_a and not drop_b:
+        return None
+    return _rewrite_copy_pair(first, second, pairs, drop_a, drop_b)
+
+
 def without_copies(shorter: ProgramIR, longer: ProgramIR) -> ProgramIR | None:
     """``longer`` with the copy launches ``shorter`` does not make removed and each copy's
-    destination read as its source from then on; None when the two do not align that way
-    (a launch other than one of MLX's copies is extra, or a copy is not one read and one
-    write)."""
-
-    import dataclasses
+    destination read as its source until overwritten; None when the two do not align one-sidedly
+    (use :func:`without_copies_pair` when both recordings carry transient copies)."""
 
     if len(longer.steps) <= len(shorter.steps):
         return None
-    extras = set()
-    position = 0
-    for index, step in enumerate(longer.steps):
-        if position < len(shorter.steps) and step.kernel_name == shorter.steps[position].kernel_name:
-            position += 1
-            continue
-        if not _COPY_KERNEL.match(step.kernel_name or ""):
-            return None
-        extras.add(index)
-    if position != len(shorter.steps):
+    aligned = _align_copy_runs(shorter, longer, drop_same_sig_copies=False)
+    if aligned is None:
         return None
-    moved: dict[int, tuple[int, int]] = {}  # destination buffer -> (source buffer, offset shift)
-
-    def follow(buffer_id: int, offset: int) -> tuple[int, int]:
-        if buffer_id in moved:
-            source, shift = moved[buffer_id]
-            return source, offset + shift
-        return buffer_id, offset
-
-    steps = []
-    for index, step in enumerate(longer.steps):
-        if index in extras:
-            reads = [(b, o) for _slot, b, o, access in step.bindings if access == "r"]
-            writes = [(b, o) for _slot, b, o, access in step.bindings if access != "r"]
-            if len(reads) != 1 or len(writes) != 1 or step.indirect_grid is not None:
-                return None
-            source, source_offset = follow(*reads[0])
-            destination, destination_offset = writes[0]
-            moved[destination] = (source, source_offset - destination_offset)
-            continue
-        bindings = [(slot, *follow(b, o), access) for slot, b, o, access in step.bindings]
-        grid = None if step.indirect_grid is None else follow(*step.indirect_grid)
-        steps.append(dataclasses.replace(step, bindings=bindings, indirect_grid=grid))
-    outputs = []
-    for array in longer.outputs:
-        buffer_id, offset = follow(array.buffer, array.offset)
-        outputs.append(dataclasses.replace(array, buffer=buffer_id, offset=offset))
-    return dataclasses.replace(longer, steps=steps, outputs=outputs)
+    pairs, drop_a, drop_b = aligned
+    if drop_a or not drop_b:
+        return None
+    rewritten = _rewrite_copy_pair(shorter, longer, pairs, drop_a, drop_b)
+    return None if rewritten is None else rewritten[1]
 
 
 def copy_moved(first: ProgramIR, second: ProgramIR) -> str | None:
@@ -2398,14 +2666,12 @@ class ReplaySite:
             # one copy kernel per bank, anything else is another question.
             extra = launch_difference(first, ir)
             shorter, longer = (ir, first) if now < was else (first, ir)
-            if self._settle_copies and copies_only(shorter, longer):
-                # The longer one is the shorter plus copies of arrays something
-                # (a command buffer still running) held when they were written:
-                # the shorter is the program. One pair settles it, no rests.
-                # The kernel names are all this compared, so the program is
-                # bit-checked on two calls, not one: a value the recorder kept
-                # as a constant that a call should have passed in shows when
-                # the next call's inputs move.
+            if self._settle_copies and copies_only(shorter, longer, same_layout=same_layout):
+                # The pair differs only by transient MLX copy launches: the
+                # shorter recording (fewer copies, written in place) is the
+                # program. One pair settles it, no rests, bit-checked twice.
+                if not same_layout:
+                    self.counters["stability_not_comparable"] += 1
                 entry.checks_left = 2
                 self.counters["copies_settled"] += 1
                 self._say("canonical", f"recordings of {entry.digest} differ only by MLX copies "
