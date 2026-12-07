@@ -54,6 +54,7 @@ from ..graphbank import (
     TensorOffsetQSACache,
     promote_kv_cache_offsets,
 )
+from .. import progress_heartbeat
 from ..rope_origin import as_rope_delta, stamp_rope_delta
 from ..sampling import (
     NonFiniteLogitsError,
@@ -77,6 +78,7 @@ from .depth import (
     CausalDepthController,
     adaptive_width_enabled,
     causal_depth_controller_enabled,
+    default_depth_candidates,
     get_shared_depth_stats,
     raw_explicit_draft_width,
     resolve_explicit_draft_width,
@@ -135,6 +137,38 @@ _AUTO_COMPACT_MIN_VOCAB = 65536
 _QSA_CAPACITY_BUCKET = 2048
 _GDN_ROW_NAMES = ("qkv", "q", "k", "v", "a", "b")
 _PLE_ROW_NAMES = ("ple_hidden", "ple_ids")
+_MAX_PACING_DELAY_MS = 250.0
+_PACING_SLEEP_SLICE_S = 0.025
+
+
+def _resolve_pacing_delay_fn() -> Callable[[], float] | None:
+    """Resolve optional ``mtplx.overdrive.active_pacing_delay_ms`` helper safely."""
+    try:
+        from .. import overdrive as overdrive_mod
+    except Exception:
+        return None
+    fn = getattr(overdrive_mod, "active_pacing_delay_ms", None)
+    return fn if callable(fn) else None
+
+
+def _sleep_pacing_delay(
+    delay_ms: float,
+    abort_check: Callable[[], bool] | None,
+) -> bool:
+    """Sleep up to ``min(delay_ms, 250.0)`` ms interruptibly; True if aborted."""
+    if not (delay_ms > 0.0):
+        return False
+    remaining_s = min(float(delay_ms), _MAX_PACING_DELAY_MS) / 1000.0
+    if abort_check is None:
+        time.sleep(remaining_s)
+        return False
+    while remaining_s > 1e-9:
+        if abort_check():
+            return True
+        step = remaining_s if remaining_s <= _PACING_SLEEP_SLICE_S else _PACING_SLEEP_SLICE_S
+        time.sleep(step)
+        remaining_s -= step
+    return bool(abort_check())
 
 
 class _BlockDraftAborted(Exception):
@@ -2266,6 +2300,7 @@ class BlockDraftTargetAdapter:
         if start_pos >= total and restored_logits is not None:
             logits = restored_logits
             self.prefill_tokens_completed = int(total)
+            progress_heartbeat.tick()
         else:
             chunk_size = _resolve_prefill_chunk_size(total)
             spans = [
@@ -2289,11 +2324,14 @@ class BlockDraftTargetAdapter:
             set_force_nax_env = False
             if self.smode_session is not None:
                 from ..backends.family_settings import smode_dense_w4a8_enabled
-                from ..kernels.prefill_moe_tiles import smode_moe_a8_prefill_scope
+                from ..kernels.prefill_moe_tiles import (
+                    smode_moe_a8_enabled,
+                    smode_moe_a8_prefill_scope,
+                )
                 from ..kernels.v3_qsa_index import smode_qsa_rot8_scope
 
                 smode_prof = getattr(self.smode_session, "profile", None)
-                smode_moe_ctx = smode_moe_a8_prefill_scope(True)
+                smode_moe_ctx = smode_moe_a8_prefill_scope(bool(smode_moe_a8_enabled()))
                 smode_rot8_ctx = smode_qsa_rot8_scope(True, profile=smode_prof)
                 if (
                     "MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX" not in os.environ
@@ -2403,6 +2441,7 @@ class BlockDraftTargetAdapter:
                                             _a for _a in _st if _a is not None
                                         )
                         mx.eval(cache_states, fresh, _cap_leaves, logits if last else [])
+                        progress_heartbeat.tick()
                         if _gen_mod is not None and gdn_boundary_sink is not None:
                             if _capture_rows:
                                 _gen_mod._bank_inforward_boundaries(
@@ -2474,6 +2513,7 @@ class BlockDraftTargetAdapter:
             ]
             prompt_taps = mx.concatenate(joined_layers, axis=-1)
             mx.eval(prompt_taps)
+            progress_heartbeat.tick()
         else:
             empty_tap_dtype = self._target_stream_dtype
             if empty_tap_dtype is None:
@@ -2507,6 +2547,7 @@ class BlockDraftTargetAdapter:
         ``session_bank`` storage on subsequent multi-turn requests.
         """
 
+        progress_heartbeat.tick()
         self.flush_deferred_gdn()
         demoted: list[Any] = []
         for entry in self.cache:
@@ -2518,6 +2559,7 @@ class BlockDraftTargetAdapter:
                 demoted.append(entry.to_standard_kv_cache())
             else:
                 demoted.append(entry)
+        progress_heartbeat.tick()
 
         final_logits: mx.array | None = None
         last_tap: mx.array | None = None
@@ -2556,6 +2598,7 @@ class BlockDraftTargetAdapter:
                 final_logits,
                 *([last_tap] if last_tap is not None else []),
             )
+            progress_heartbeat.tick()
             self._advance_ple_host_hist([int(last_token)])
             self.length += 1
         return demoted, final_logits, last_tap
@@ -4311,6 +4354,7 @@ class BlockDraftTargetAdapter:
                 mx.eval(block_ids, fused_accept[0], fused_accept[1])
             else:
                 mx.eval(block_ids, cand_ids, q_probs, *read_out)
+        progress_heartbeat.tick()
 
         self.deferred_gdn_rounds += 1
         self.fused_round_rounds += 1
@@ -4579,6 +4623,7 @@ class BlockDraftTargetAdapter:
         if route != "native" and (ticket is None or ticket.kind == "fallback"):
             mx.async_eval(*outputs)
             mx.eval(block_ids, greedy_ids, greedy_bad)
+        progress_heartbeat.tick()
 
         self.deferred_gdn_rounds += 1
         self.fused_round_rounds += 1
@@ -5057,6 +5102,7 @@ class BlockDraftTargetAdapter:
             self.native_verify_rounds += 1
         else:
             self.compiled_verify_rounds += 1
+        progress_heartbeat.tick()
 
         return VerifyStepResult(
             logits=logits[0],
@@ -5145,6 +5191,7 @@ class BlockDraftTargetAdapter:
             mx.eval(logits, concatenated_taps)
 
         self.eager_verify_rounds += 1
+        progress_heartbeat.tick()
         return VerifyStepResult(
             logits=logits[0],
             taps=concatenated_taps,
@@ -5618,6 +5665,17 @@ def generate_block_draft(
                 tree_budget_eff,
             )
 
+    tap_unpad_on = _env_flag(_TAP_UNPAD_ENV, default=True)
+    early_depth_candidates = (
+        [int(explicit_draft_width)]
+        if explicit_draft_width is not None
+        else (
+            [int(c) for c in default_depth_candidates(int(spec.block_size))]
+            if int(spec.block_size) >= 2
+            else [int(spec.block_size)]
+        )
+    )
+
     def _effective_draft_width(counts: Mapping[int, int]) -> int | float:
         if counts:
             if len(counts) == 1:
@@ -5629,6 +5687,19 @@ def generate_block_draft(
             return int(explicit_draft_width)
         return int(spec.block_size)
 
+    def _dominant_block_width(counts: Mapping[int, int]) -> int | None:
+        if not counts:
+            return None
+        best_w: int | None = None
+        best_c = -1
+        for w, c in counts.items():
+            wi = int(w)
+            ci = int(c)
+            if ci > best_c or (ci == best_c and (best_w is None or wi > best_w)):
+                best_w = wi
+                best_c = ci
+        return best_w if best_c > 0 else None
+
     def _base_draft_telemetry(
         *,
         counts: Mapping[int, int],
@@ -5636,6 +5707,15 @@ def generate_block_draft(
         draft_ms_rd: float,
         verify_ms_rd: float,
         timing_fused: bool,
+        fused_round_time_s: float = 0.0,
+        drafted_tokens: int = 0,
+        rejected_drafts: int = 0,
+        bonus_tokens: int = 0,
+        correction_tokens: int = 0,
+        accepted_by_depth: Sequence[int] = (),
+        drafted_by_depth: Sequence[int] = (),
+        depth_candidates: Sequence[int] | None = None,
+        fused_sampled_accept_rounds_val: int = 0,
         t_rounds: int = 0,
         t_lookup_hits: int = 0,
         t_lookup_accepted: int = 0,
@@ -5643,12 +5723,29 @@ def generate_block_draft(
         t_last_mask: int | None = None,
     ) -> dict[str, Any]:
         return {
+            "prefill_native_steps": None,
+            "fused_round_time_s": round(float(fused_round_time_s), 6),
+            "drafted_tokens": int(drafted_tokens),
+            "rejected_drafts": int(rejected_drafts),
+            "bonus_tokens": int(bonus_tokens),
+            "correction_tokens": int(correction_tokens),
+            "accepted_by_depth": [int(x) for x in accepted_by_depth],
+            "drafted_by_depth": [int(x) for x in drafted_by_depth],
+            "block_size": int(spec.block_size),
+            "depth_candidates": (
+                [int(c) for c in depth_candidates]
+                if depth_candidates is not None
+                else list(early_depth_candidates)
+            ),
+            "active_block_width": _dominant_block_width(counts),
             "draft_bits": quant_bits,
             "draft_group_size": quant_group_size_val,
             "draft_hadamard_h32": quant_h32_val,
             "draft_width": _effective_draft_width(counts),
             "draft_width_requested": requested_draft_width,
             "adaptive_width_active": bool(adaptive_width_on),
+            "fused_sampled_accept_rounds": int(fused_sampled_accept_rounds_val),
+            "tap_unpad_enabled": bool(tap_unpad_on),
             "tree_active": bool(tree_active),
             "tree_mode": "lookup_tail" if tree_active else "off",
             "tree_budget": tree_budget_eff,
@@ -5843,7 +5940,11 @@ def generate_block_draft(
     )
     propose_s = 0.0
     verify_s = 0.0
+    fused_round_s = 0.0
     commit_s = 0.0
+    bonus_tokens = 0
+    correction_tokens = 0
+    pacing_delay_fn = _resolve_pacing_delay_fn()
     decode_started = time.perf_counter()
 
     candidates_arg = (
@@ -5889,7 +5990,6 @@ def generate_block_draft(
     fused_sampled_accept_on = batched_accept_on and _env_flag(
         _FUSED_SAMPLED_ACCEPT_ENV, default=True
     )
-    tap_unpad_on = _env_flag(_TAP_UNPAD_ENV, default=True)
     batched_accept_rounds = 0
     fused_sampled_accept_rounds = 0
     sampled_accept_spec: tuple[float, int] | None = (
@@ -6027,6 +6127,7 @@ def generate_block_draft(
                 position=prompt_taps_start,
                 sync=True,
             )
+            progress_heartbeat.tick()
         if on_prompt_ring_ready is not None and ring is not None and int(ring.end) == len(prompt_ids):
             try:
                 on_prompt_ring_ready(ring)
@@ -6319,6 +6420,8 @@ def generate_block_draft(
                         next_token = int(outcome.next_token)
                 dt_rd = time.perf_counter() - t_rd
                 verify_s += dt_rd
+                fused_round_s += dt_rd
+                progress_heartbeat.tick()
 
                 keep = accepted + 1
                 produced = [*active_drafts[:accepted], next_token]
@@ -6340,6 +6443,10 @@ def generate_block_draft(
 
                 rounds += 1
                 accepted_counts.append(accepted)
+                if accepted >= (verify_width - 1):
+                    bonus_tokens += 1
+                else:
+                    correction_tokens += 1
                 if rounds == 1 and verify_width == block_size:
                     if accepted >= 5:
                         accept_s_ema, accept_f_ema = 6.5, 0.8
@@ -6402,6 +6509,11 @@ def generate_block_draft(
                     ring.start = ring.end - ring.window
                 commit_s += time.perf_counter() - t2
                 anchor = next_token
+                if pacing_delay_fn is not None and not stopped and len(tokens) < max_tokens:
+                    _delay_ms = pacing_delay_fn()
+                    if _delay_ms > 0.0 and _sleep_pacing_delay(_delay_ms, abort_check):
+                        aborted = True
+                        break
         else:
             pending_obs = None
             while len(tokens) < max_tokens and not stopped:
@@ -6684,6 +6796,7 @@ def generate_block_draft(
                     )
                 dt_ver = time.perf_counter() - t1
                 verify_s += dt_ver
+                progress_heartbeat.tick()
 
                 keep = outcome.accepted + 1
                 produced = [*active_drafts[: outcome.accepted], int(outcome.next_token)]
@@ -6708,7 +6821,12 @@ def generate_block_draft(
                         history_tail = history_tail[-8192:]
 
                 rounds += 1
-                accepted_counts.append(int(outcome.accepted))
+                acc_int = int(outcome.accepted)
+                accepted_counts.append(acc_int)
+                if acc_int >= (verify_width - 1):
+                    bonus_tokens += 1
+                else:
+                    correction_tokens += 1
                 if rounds == 1 and verify_width == int(spec.block_size):
                     acc0 = int(outcome.accepted)
                     if acc0 >= 5:
@@ -6786,6 +6904,11 @@ def generate_block_draft(
                                 0.85 * float(width_ema.get("p8", 2.45)) + 0.15 * fixed_ms
                             )
                 anchor = int(outcome.next_token)
+                if pacing_delay_fn is not None and not stopped and len(tokens) < max_tokens:
+                    _delay_ms = pacing_delay_fn()
+                    if _delay_ms > 0.0 and _sleep_pacing_delay(_delay_ms, abort_check):
+                        aborted = True
+                        break
 
     adapter.flush_deferred_gdn()
     decode_s = time.perf_counter() - decode_started
@@ -6799,6 +6922,7 @@ def generate_block_draft(
         capture_final_state
         and final_state_out is not None
         and not aborted
+        and (abort_check is None or not abort_check())
         and tokens
         and int(adapter.length) == len(prompt_ids) + len(tokens) - 1
     ):
@@ -6849,6 +6973,7 @@ def generate_block_draft(
                                 position=last_tok_pos,
                                 sync=True,
                             )
+                            progress_heartbeat.tick()
                     if int(ring.end) == len(prompt_ids) + len(tokens):
                         final_state_out["ring"] = ring
                 except Exception as ring_exc:
@@ -6877,6 +7002,34 @@ def generate_block_draft(
         if rounds
         else [0] * (spec.drafts_per_block + 1)
     )
+    drafted_tokens = sum(max(0, int(w) - 1) * int(c) for w, c in width_counts.items())
+    rejected_drafts = max(0, drafted_tokens - accepted_drafts)
+    max_draft_depth = max((max(0, int(w) - 1) for w in width_counts), default=0)
+    if rounds and max_draft_depth > 0:
+        drafted_by_depth = [
+            sum(int(c) for w, c in width_counts.items() if int(w) - 1 > d)
+            for d in range(max_draft_depth)
+        ]
+        hist_len = len(histogram)
+        accepted_by_depth = [0] * max_draft_depth
+        running_acc = sum(int(histogram[k]) for k in range(max_draft_depth + 1, hist_len))
+        for d in range(max_draft_depth - 1, -1, -1):
+            if d + 1 < hist_len:
+                running_acc += int(histogram[d + 1])
+            accepted_by_depth[d] = running_acc
+    else:
+        drafted_by_depth = []
+        accepted_by_depth = []
+    if explicit_draft_width is not None:
+        resolved_depth_candidates = [int(explicit_draft_width)]
+    elif depth_ctrl is not None:
+        resolved_depth_candidates = [int(c) for c in depth_ctrl.candidates]
+    elif ema_width_sel is not None:
+        resolved_depth_candidates = [int(c) for c in ema_width_sel.candidates]
+    elif dynamic_width_on and int(spec.block_size) == 8 and (causal_drafter or not can_fused_round):
+        resolved_depth_candidates = [4, 8]
+    else:
+        resolved_depth_candidates = [int(spec.block_size)]
     decode_tokens = max(0, generated - 1)
     tps = (
         float(decode_tokens) / decode_s
@@ -6938,6 +7091,15 @@ def generate_block_draft(
                 draft_ms_rd=propose_ms_rd,
                 verify_ms_rd=verify_ms_rd,
                 timing_fused=bool(can_fused_round and adapter.fused_round_rounds > 0),
+                fused_round_time_s=fused_round_s,
+                drafted_tokens=drafted_tokens,
+                rejected_drafts=rejected_drafts,
+                bonus_tokens=bonus_tokens,
+                correction_tokens=correction_tokens,
+                accepted_by_depth=accepted_by_depth,
+                drafted_by_depth=drafted_by_depth,
+                depth_candidates=resolved_depth_candidates,
+                fused_sampled_accept_rounds_val=fused_sampled_accept_rounds,
                 t_rounds=tree_rounds,
                 t_lookup_hits=tree_lookup_hits,
                 t_lookup_accepted=tree_lookup_accepted,
@@ -6962,8 +7124,6 @@ def generate_block_draft(
                 "tap_rows_skipped": int(adapter.prefill_tap_rows_skipped),
             },
             "batched_accept_rounds": int(batched_accept_rounds),
-            "fused_sampled_accept_rounds": int(fused_sampled_accept_rounds),
-            "tap_unpad_enabled": bool(tap_unpad_on),
             "depth_controller": (
                 depth_ctrl.summary(context_tokens=int(adapter.length))
                 if depth_ctrl is not None
