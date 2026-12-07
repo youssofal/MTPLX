@@ -94,8 +94,15 @@ struct ChatConversationView: View {
                         // a single thinking chip + activity chip + bubble
                         // + sources footer, however many think/search
                         // rounds the tool loop persisted.
-                        AssistantBubbleView(group: group)
-                            .id(item.id)
+                        AssistantBubbleView(
+                            group: group,
+                            failureShownByConversationNotice: Self.noticeShowsFailure(
+                                of: group,
+                                error: viewModel.lastError,
+                                isLastItem: item.id == plan.transcriptItems.last?.id
+                            )
+                        )
+                        .id(item.id)
                     }
                 }
                 if viewModel.shouldRenderStreamingAssistant {
@@ -397,15 +404,55 @@ struct ChatConversationView: View {
         updateRenderPlan(showFullHeavyTranscript: true)
     }
 
+    /// A failed turn's message is shown once. While this notice is on
+    /// screen for the turn that just failed, it is the one place (it also
+    /// carries Retry), and that turn's bubble keeps only its short header.
+    /// Once the notice is gone (another conversation, a relaunch), the
+    /// bubble shows the persisted message itself.
+    static func noticeShowsFailure(
+        of group: AssistantTurnGroup,
+        error: ChatError?,
+        isLastItem: Bool
+    ) -> Bool {
+        guard isLastItem, case .server(let message)? = error else { return false }
+        let finalMessage = group.finalMessage
+        guard let failure = AssistantBubbleView.failure(
+            finishReason: finalMessage.finishReason,
+            statsJSON: finalMessage.statsJSON
+        ) else { return false }
+        return failure.errorMessage == message
+    }
+
     private func errorCard(_ error: ChatError) -> some View {
+        ChatErrorNotice(
+            error: error,
+            canRetry: viewModel.canRetryLastUserMessage,
+            onRetry: { viewModel.retryLastUserMessage() }
+        )
+    }
+}
+
+/// The one notice under the transcript when a turn went wrong: card surface
+/// and a hairline, the warning tint on the icon alone. It is also the one
+/// place a failed turn's message is shown while it is on screen
+/// (`ChatConversationView.noticeShowsFailure`).
+struct ChatErrorNotice: View {
+    let error: ChatError
+    let canRetry: Bool
+    let onRetry: () -> Void
+
+    var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 14))
+            Image(systemName: "exclamationmark.triangle")
+                .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(Brand.warning)
             VStack(alignment: .leading, spacing: 4) {
                 Text(error.errorDescription ?? tr("Something went wrong."))
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(Brand.typeHi)
+                    .lineLimit(4)
+                    .truncationMode(.tail)
+                    .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if case .daemonStopped = error {
                     Text(tr("Hit the play button to start a model, then send again."))
@@ -413,8 +460,8 @@ struct ChatConversationView: View {
                         .foregroundStyle(Brand.typeSecondary)
                 }
             }
-            if offersRetry(for: error) {
-                Button(action: { viewModel.retryLastUserMessage() }) {
+            if Self.offersRetry(for: error) {
+                Button(action: onRetry) {
                     Label(tr("Retry"), systemImage: "arrow.clockwise")
                         .font(.system(size: 11, weight: .semibold))
                         .labelStyle(.titleAndIcon)
@@ -422,16 +469,16 @@ struct ChatConversationView: View {
                         .padding(.vertical, 6)
                         .background(
                             Capsule(style: .continuous)
-                                .fill(Brand.warning.opacity(0.14))
+                                .fill(Brand.wash.opacity(0.08))
                         )
                         .overlay(
                             Capsule(style: .continuous)
-                                .stroke(Brand.warning.opacity(0.38), lineWidth: 0.5)
+                                .stroke(Brand.separator, lineWidth: 1)
                         )
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(Brand.typeHi)
-                .disabled(!viewModel.canRetryLastUserMessage)
+                .disabled(!canRetry)
                 .help(tr("Retry the last message"))
                 .accessibilityLabel(tr("Retry last message"))
             }
@@ -439,16 +486,16 @@ struct ChatConversationView: View {
         .padding(12)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Brand.warning.opacity(0.10))
+                .fill(Brand.cardSurface)
                 .overlay(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(Brand.warning.opacity(0.40), lineWidth: 0.5)
+                        .stroke(Brand.separator, lineWidth: 1)
                 )
         )
         .frame(maxWidth: 768)
     }
 
-    private func offersRetry(for error: ChatError) -> Bool {
+    static func offersRetry(for error: ChatError) -> Bool {
         if case .daemonStopped = error {
             return false
         }

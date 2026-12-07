@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import os
 
 // MARK: - ChatTurnStream
 //
@@ -46,7 +48,10 @@ final class ChatTurnStream {
 
     // Live documents. Fresh per turn; the view model exposes the
     // CURRENT conversation's pair, so the live wells re-bind on switch.
-    let reasoningDocument = StreamingDocumentStore(mode: .plainLines)
+    // Reasoning is tail-only: its box shows three lines, so the trace keeps
+    // its whole text for the settled bubble and builds no blocks while it
+    // streams.
+    let reasoningDocument = StreamingDocumentStore(mode: .tailOnly)
     let contentDocument = StreamingDocumentStore(mode: .plainLines)
 
     // Published-surface state (mirrored by ChatViewModel's computed
@@ -59,9 +64,18 @@ final class ChatTurnStream {
     var decodeReading: HeadlineDecodeReading = .absent
     var handoffAssistantMessageID: UUID?
 
-    // Coalescing buffers ahead of the documents (small, CoW-shared).
-    var reasoningBuffer = ""
-    var contentBuffer = ""
+    // Coalescing buffers ahead of the documents (small, CoW-shared). Every
+    // streamed fragment lands in one of them first, so the first write that
+    // leaves one non-empty is the turn's first token.
+    var reasoningBuffer = "" {
+        didSet { if !reasoningBuffer.isEmpty { noteFirstToken() } }
+    }
+    var contentBuffer = "" {
+        didSet { if !contentBuffer.isEmpty { noteFirstToken() } }
+    }
+
+    /// Send, first token and first glyph of this turn on the uptime clock.
+    private(set) var latency: ChatTurnLatency
 
     // Request plumbing.
     var requestId: String?
@@ -107,6 +121,35 @@ final class ChatTurnStream {
         self.conversation = conversation
         self.conversationID = conversation.id
         self.phase = phase
+        self.latency = ChatTurnLatency.started(
+            now: ProcessInfo.processInfo.systemUptime,
+            inputEvent: NSApp?.currentEvent
+        )
+        // Whichever surface paints first, thought box or answer, is the
+        // turn's first glyph.
+        let noteGlyph: @MainActor (Double) -> Void = { [weak self] uptime in
+            self?.noteFirstGlyph(at: uptime)
+        }
+        reasoningDocument.onFirstGlyph = noteGlyph
+        contentDocument.onFirstGlyph = noteGlyph
+    }
+
+    private func noteFirstToken() {
+        guard latency.firstTokenUptime == nil else { return }
+        latency.noteFirstToken(now: ProcessInfo.processInfo.systemUptime)
+    }
+
+    private func noteFirstGlyph(at uptime: Double) {
+        if latency.firstTokenUptime == nil {
+            // Text that reached a document without passing a buffer (tool
+            // narration) arrived when the document first took it.
+            let arrived = [reasoningDocument.firstAppendUptime, contentDocument.firstAppendUptime]
+                .compactMap { $0 }
+                .min()
+            latency.noteFirstToken(now: arrived ?? uptime)
+        }
+        guard latency.noteFirstGlyph(now: uptime) else { return }
+        ChatTurnLatency.report(latency, turnID: turnID, requestId: requestId)
     }
 
     /// Full accumulated reasoning (document + unflushed buffer).
@@ -118,6 +161,136 @@ final class ChatTurnStream {
     /// System uptime when the oldest currently unrevealed character in
     /// `contentBuffer` arrived from the stream, or `nil` when empty.
     var oldestBufferedArrivalUptime: Double? { typewriterPacer.oldestBufferedArrivalUptime }
+}
+
+// MARK: - ChatTurnLatency
+//
+// What the user feels between pressing Return and seeing the reply start,
+// measured inside the app on the monotonic uptime clock:
+//
+//   send         the key press or click that sent the message, read from the
+//                event being handled when the turn starts in it; otherwise
+//                the moment the turn's stream is created
+//   first token  the first streamed fragment (reasoning or answer) arrives
+//   first glyph  the first frame showing that text is committed to the
+//                window server
+//
+// One line per turn goes to the unified log (subsystem com.mtplx.app,
+// category ChatTurnLatency) and, when AIME diagnostics are on, to their
+// JSONL file, so a run driven from outside the app can read the app's own
+// click to first glyph figure instead of inferring it from the server's.
+struct ChatTurnLatency: Equatable, Sendable {
+    let sendUptime: Double
+    /// True when `sendUptime` is the input event's own timestamp.
+    let sendIsInputEvent: Bool
+    private(set) var firstTokenUptime: Double?
+    private(set) var firstGlyphUptime: Double?
+
+    /// An input event older than this did not start the turn being created
+    /// now (attachments were read, or a retry ran from a timer).
+    static let inputEventMaxAgeSeconds = 2.0
+
+    init(sendUptime: Double, sendIsInputEvent: Bool = false) {
+        self.sendUptime = sendUptime
+        self.sendIsInputEvent = sendIsInputEvent
+    }
+
+    static func started(now: Double, inputEvent: NSEvent?) -> ChatTurnLatency {
+        guard let inputEvent else { return ChatTurnLatency(sendUptime: now) }
+        return started(
+            now: now,
+            inputEventUptime: inputEvent.timestamp,
+            isSendGesture: [.keyDown, .leftMouseDown, .leftMouseUp].contains(inputEvent.type)
+        )
+    }
+
+    static func started(
+        now: Double,
+        inputEventUptime: Double,
+        isSendGesture: Bool
+    ) -> ChatTurnLatency {
+        let age = now - inputEventUptime
+        guard isSendGesture, age >= 0, age <= inputEventMaxAgeSeconds else {
+            return ChatTurnLatency(sendUptime: now)
+        }
+        return ChatTurnLatency(sendUptime: inputEventUptime, sendIsInputEvent: true)
+    }
+
+    var sendToFirstTokenMs: Double? {
+        firstTokenUptime.map { ($0 - sendUptime) * 1000 }
+    }
+
+    var sendToFirstGlyphMs: Double? {
+        firstGlyphUptime.map { ($0 - sendUptime) * 1000 }
+    }
+
+    /// The app's own share: first token in hand to first glyph committed.
+    var firstTokenToFirstGlyphMs: Double? {
+        guard let firstTokenUptime, let firstGlyphUptime else { return nil }
+        return (firstGlyphUptime - firstTokenUptime) * 1000
+    }
+
+    @discardableResult
+    mutating func noteFirstToken(now: Double) -> Bool {
+        guard firstTokenUptime == nil else { return false }
+        firstTokenUptime = max(now, sendUptime)
+        return true
+    }
+
+    /// A glyph cannot be painted before its token arrived: a surface that
+    /// reports early (a placeholder frame) is ignored until one has.
+    @discardableResult
+    mutating func noteFirstGlyph(now: Double) -> Bool {
+        guard firstGlyphUptime == nil, let firstTokenUptime else { return false }
+        firstGlyphUptime = max(now, firstTokenUptime)
+        return true
+    }
+
+    var diagnosticFields: [String: AIMEDiagnosticValue] {
+        var fields: [String: AIMEDiagnosticValue] = [
+            "send_uptime_s": .double(sendUptime),
+            "send_is_input_event": .bool(sendIsInputEvent),
+        ]
+        if let firstTokenUptime { fields["first_token_uptime_s"] = .double(firstTokenUptime) }
+        if let firstGlyphUptime { fields["first_glyph_uptime_s"] = .double(firstGlyphUptime) }
+        if let ms = sendToFirstTokenMs { fields["send_to_first_token_ms"] = .double(Self.rounded(ms)) }
+        if let ms = sendToFirstGlyphMs { fields["send_to_first_glyph_ms"] = .double(Self.rounded(ms)) }
+        if let ms = firstTokenToFirstGlyphMs {
+            fields["first_token_to_first_glyph_ms"] = .double(Self.rounded(ms))
+        }
+        return fields
+    }
+
+    /// The log line: stable key order, numbers only.
+    func logLine(turnID: UUID, requestId: String?) -> String {
+        func number(_ value: Double?) -> String {
+            value.map { String(format: "%.1f", $0) } ?? "null"
+        }
+        return "{\"event\":\"chat_turn_latency\""
+            + ",\"turn_id\":\"\(turnID.uuidString)\""
+            + ",\"request_id\":\(requestId.map { "\"\($0)\"" } ?? "null")"
+            + ",\"send_is_input_event\":\(sendIsInputEvent)"
+            + ",\"send_to_first_token_ms\":\(number(sendToFirstTokenMs))"
+            + ",\"first_token_to_first_glyph_ms\":\(number(firstTokenToFirstGlyphMs))"
+            + ",\"send_to_first_glyph_ms\":\(number(sendToFirstGlyphMs))}"
+    }
+
+    private static let log = Logger(subsystem: "com.mtplx.app", category: "ChatTurnLatency")
+
+    static func report(_ latency: ChatTurnLatency, turnID: UUID, requestId: String?) {
+        // Notice, not info: info lines live in memory only, and a run that
+        // reads this back with `log show` does so after the turn.
+        log.notice("\(latency.logLine(turnID: turnID, requestId: requestId), privacy: .public)")
+        guard AIMEDiagnostics.isEnabled else { return }
+        var fields = latency.diagnosticFields
+        fields["turn_id"] = .string(turnID.uuidString)
+        if let requestId { fields["request_id"] = .string(requestId) }
+        AIMEDiagnostics.record("chat_turn_latency", fields: fields, flushImmediately: true)
+    }
+
+    private static func rounded(_ ms: Double) -> Double {
+        (ms * 10).rounded() / 10
+    }
 }
 
 // MARK: - StreamTypewriterPacer

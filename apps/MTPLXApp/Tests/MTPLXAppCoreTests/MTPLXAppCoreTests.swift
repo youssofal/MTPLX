@@ -1749,12 +1749,23 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertTrue(command.arguments.containsInOrder(["--adaptive-min-depth", "1"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--adaptive-ev-base-depth", "2"]))
 
-        // Chat has no preset policy: "on" still names it, without parameters.
+        // Chat has no preset policy: "on" still names it, and states the
+        // same tuning values Hermes does, as `mtplx start` passes them with
+        // the policy. One switch, one argv shape on every target.
         let chat = try builder.buildServeCommand(
             configuration: configuration, target: .chat, launchID: "chat-launch")
         XCTAssertTrue(chat.arguments.containsInOrder(["--adaptive-policy", "expected_value"]))
-        XCTAssertFalse(chat.arguments.contains("--adaptive-min-depth"))
-        XCTAssertFalse(chat.arguments.contains("--adaptive-ev-base-depth"))
+        for flag in [
+            "--adaptive-min-depth", "--adaptive-ev-base-depth",
+            "--adaptive-ev-warmup-full-depth-cycles", "--adaptive-ev-exploration-interval",
+        ] {
+            XCTAssertEqual(
+                MTPLXCommandBuilder.flagValue(flag, in: chat.arguments),
+                MTPLXCommandBuilder.flagValue(flag, in: command.arguments),
+                flag
+            )
+            XCTAssertNotNil(MTPLXCommandBuilder.flagValue(flag, in: chat.arguments), flag)
+        }
     }
 
     func testCommandBuilderKeepsTargetPresetPolicyWhenAdaptiveDepthIsUnset() throws {
@@ -5522,32 +5533,38 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertEqual(carried.reasoningEffort, "high")
     }
 
+    /// The live settings handed to a fresh daemon follow the launch argv's
+    /// own rule. A chat lane takes the Settings sampler; a coding agent is
+    /// launched on its preset's (or the family's) and keeps it, as
+    /// `mtplx start` leaves it. Reasoning is carried to both.
     @MainActor
-    func testLaunchTargetsCarryCompatibleAppOwnedSamplerOnStart() async throws {
-        let settingsStore = MTPLXSettingsStore(
-            settingsURL: temporaryDirectory().appendingPathComponent("settings.json")
-        )
-        let backend = MTPLXBackendStore(
-            configuration: MTPLXAppConfiguration(
-                model: "/models/qwen",
-                port: 9
-            ),
-            settingsStore: settingsStore
-        )
+    func testLaunchTargetsCarryTheSettingsSamplerOnlyWhereTheLaunchArgvDoes() async throws {
+        for (target, carriesSampler) in [(LaunchTarget.chat, true), (.openCode, false), (.pi, false)] {
+            let settingsStore = MTPLXSettingsStore(
+                settingsURL: temporaryDirectory().appendingPathComponent("settings.json")
+            )
+            let backend = MTPLXBackendStore(
+                configuration: MTPLXAppConfiguration(
+                    model: "/models/qwen",
+                    port: 9
+                ),
+                settingsStore: settingsStore
+            )
 
-        try await backend.updateLiveSettings(MutableSettings(
-            temperature: 1.0,
-            topP: 0.8,
-            topK: 35,
-            reasoning: "on"
-        ))
+            try await backend.updateLiveSettings(MutableSettings(
+                temperature: 1.0,
+                topP: 0.8,
+                topK: 35,
+                reasoning: "on"
+            ))
 
-        backend.clearLiveMetricsState(target: .openCode)
+            backend.clearLiveMetricsState(target: target)
 
-        XCTAssertEqual(backend.settings?.temperature, 1.0)
-        XCTAssertEqual(backend.settings?.topP, 0.8)
-        XCTAssertEqual(backend.settings?.topK, 35)
-        XCTAssertEqual(backend.settings?.reasoning, "on")
+            XCTAssertEqual(backend.settings?.temperature, carriesSampler ? 1.0 : nil, "\(target)")
+            XCTAssertEqual(backend.settings?.topP, carriesSampler ? 0.8 : nil, "\(target)")
+            XCTAssertEqual(backend.settings?.topK, carriesSampler ? 35 : nil, "\(target)")
+            XCTAssertEqual(backend.settings?.reasoning, "on", "\(target)")
+        }
     }
 
     func testOpenCodeIntegrationWritesCurrentPortProviderHeadersAndNoHiddenCaps() throws {

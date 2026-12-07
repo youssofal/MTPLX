@@ -207,9 +207,10 @@ enum ThoughtViewportMetrics {
 /// `offline. L` becoming `Loffline`) before a later repaint corrected it.
 struct StreamingThoughtWell: View {
     let document: StreamingDocumentStore
+    @Environment(\.mtplxPerformanceLock) private var performanceLock
 
     var body: some View {
-        ThoughtStreamViewport(document: document)
+        ThoughtStreamViewport(document: document, performanceLock: performanceLock)
             .frame(height: ThoughtViewportMetrics.viewportHeight)
     }
 }
@@ -412,19 +413,79 @@ private struct SettledThoughtTextViewport: NSViewRepresentable {
     }
 }
 
-private struct ThoughtStreamViewport: NSViewRepresentable {
+/// Hosts the live tail surface and reports when it enters or leaves a
+/// window or is hidden, so the box repaints only while someone can see it.
+@MainActor
+final class ThoughtViewportHost: NSView {
+    let surface = LiveTailTextSurface(frame: .zero)
+    var onVisibilityChange: (() -> Void)?
+    /// A test states what the window would report; nil reads the window.
+    var visibilityOverride: StreamCadencePolicy.SurfaceVisibility?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        // Layer-backed like the surface it holds, so a repaint of the box
+        // stays in the box and never dirties the hosting window. The host
+        // draws nothing itself.
+        wantsLayer = true
+        surface.frame = bounds
+        surface.autoresizingMask = [.width, .height]
+        surface.setAccessibilityElement(false)
+        addSubview(surface)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var isFlipped: Bool { true }
+
+    var visibility: StreamCadencePolicy.SurfaceVisibility {
+        if let visibilityOverride { return visibilityOverride }
+        return StreamCadencePolicy.SurfaceVisibility(
+            isInWindow: window != nil,
+            windowIsVisible: window?.occlusionState.contains(.visible) ?? false,
+            isHidden: isHiddenOrHasHiddenAncestor
+        )
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        onVisibilityChange?()
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        onVisibilityChange?()
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        onVisibilityChange?()
+    }
+}
+
+/// The 72pt reasoning box. It mirrors the document's bounded trailing window
+/// and touches its text view only when that window's revision has changed:
+/// a SwiftUI update that brings no new text costs two integer compares.
+struct ThoughtStreamViewport: NSViewRepresentable {
     let document: StreamingDocumentStore
+    var performanceLock: Bool = false
 
     @MainActor
     final class Coordinator {
-        private static let highWaterCharacters = 4_096
-        private static let lowWaterCharacters = 2_048
-
-        weak var document: StreamingDocumentStore?
-        weak var surface: LiveTailTextSurface?
-        var appliedText = ""
-        var mutationCancellable: AnyCancellable?
-        let textAttributes: [NSAttributedString.Key: Any] = {
+        private weak var document: StreamingDocumentStore?
+        private weak var host: ThoughtViewportHost?
+        private var subscription: AnyCancellable?
+        private var occlusionSubscription: AnyCancellable?
+        /// What the text view shows now, in the document's own counters.
+        private var shownRevision: Int?
+        private var shownTrimCount = 0
+        private var shownUTF16Length = 0
+        /// Times the text view was written, for the tests.
+        private(set) var textMutationCount = 0
+        private let textAttributes: [NSAttributedString.Key: Any] = {
             let paragraph = NSMutableParagraphStyle()
             paragraph.lineBreakMode = .byCharWrapping
             paragraph.minimumLineHeight = 24
@@ -436,77 +497,128 @@ private struct ThoughtStreamViewport: NSViewRepresentable {
             ]
         }()
 
-        func attach(document: StreamingDocumentStore, surface: LiveTailTextSurface) {
-            let surfaceChanged = self.surface !== surface
-            self.surface = surface
+        func attach(
+            document: StreamingDocumentStore,
+            host: ThoughtViewportHost,
+            performanceLock: Bool
+        ) {
+            if document.mode == .tailOnly {
+                document.setTailDisplayInterval(
+                    StreamCadencePolicy.reasoningDisplayInterval(performanceLock: performanceLock)
+                )
+            }
+            let hostChanged = self.host !== host
+            if hostChanged {
+                self.host = host
+                host.onVisibilityChange = { [weak self] in self?.visibilityChanged() }
+                // Occlusion is a window fact with no view callback. The
+                // notification carries no state the box needs: it reads its
+                // own window when any window's occlusion changes.
+                occlusionSubscription = NotificationCenter.default
+                    .publisher(for: NSWindow.didChangeOcclusionStateNotification)
+                    .sink { [weak self] _ in
+                        MainActor.assumeIsolated { self?.visibilityChanged() }
+                    }
+            }
             if self.document !== document {
-                mutationCancellable?.cancel()
+                // Another conversation's turn is now the one on screen: the
+                // document this box was showing goes quiet.
+                if let previous = self.document, previous.mode == .tailOnly {
+                    previous.setTailDisplayPaused(true)
+                }
                 self.document = document
-                replace(with: document.recentText(characterLimit: Self.lowWaterCharacters))
-                mutationCancellable = document.mutationPublisher.sink { [weak self] mutation in
-                    self?.apply(mutation)
+                subscription = Self.changes(of: document).sink { [weak self] in
+                    self?.sync()
                 }
-            } else if surfaceChanged {
-                replace(with: appliedText)
+                shownRevision = nil
+            } else if hostChanged {
+                shownRevision = nil
             }
-            surface.textDidChange()
+            visibilityChanged()
         }
 
-        private func apply(_ mutation: StreamingDocumentStore.Mutation) {
-            switch mutation {
-            case .reset:
-                replace(with: "")
-            case .append(let delta):
-                append(delta)
+        func detach() {
+            subscription = nil
+            occlusionSubscription = nil
+            host?.onVisibilityChange = nil
+            if let document, document.mode == .tailOnly {
+                document.setTailDisplayPaused(true)
+            }
+            document = nil
+        }
+
+        /// A tail-only document publishes its window at the reasoning
+        /// cadence. Any other mode publishes every append.
+        private static func changes(of document: StreamingDocumentStore) -> AnyPublisher<Void, Never> {
+            document.mode == .tailOnly
+                ? document.tailPublisher.map { _ in () }.eraseToAnyPublisher()
+                : document.revisionPublisher.map { _ in () }.eraseToAnyPublisher()
+        }
+
+        private func visibilityChanged() {
+            guard let document, let host else { return }
+            let paused = StreamCadencePolicy.shouldPauseDisplay(host.visibility)
+            if document.mode == .tailOnly {
+                // Resuming publishes whatever arrived while nobody looked.
+                document.setTailDisplayPaused(paused)
+            }
+            if !paused {
+                sync()
             }
         }
 
-        private func append(_ delta: String) {
-            guard !delta.isEmpty, let surface else { return }
-            if appliedText.isEmpty {
-                surface.textStorage.setAttributedString(NSAttributedString())
-            }
-            appliedText.append(delta)
-            surface.textStorage.append(NSAttributedString(
-                string: delta,
-                attributes: textAttributes
-            ))
-            if appliedText.count > Self.highWaterCharacters {
-                var tail = String(appliedText.suffix(Self.lowWaterCharacters))
-                if let newline = tail.firstIndex(of: "\n") {
-                    tail = String(tail[tail.index(after: newline)...])
+        private func sync() {
+            guard let document, let host else { return }
+            let tailOnly = document.mode == .tailOnly
+            let revision = tailOnly ? document.tailRevision : document.revision
+            guard shownRevision != revision else { return }
+            guard !StreamCadencePolicy.shouldPauseDisplay(host.visibility) else { return }
+
+            let storage = host.surface.textStorage
+            let tail = tailOnly
+                ? document.displayTail
+                : document.recentText(characterLimit: StreamingDocumentStore.tailLowWaterUTF16)
+            let grewAtEndOnly = tailOnly
+                && shownRevision != nil
+                && shownUTF16Length > 0
+                && shownTrimCount == document.tailTrimCount
+                && document.displayTailUTF16Length >= shownUTF16Length
+                && storage.length == shownUTF16Length
+            if grewAtEndOnly {
+                let added = (tail as NSString).substring(from: shownUTF16Length)
+                if !added.isEmpty {
+                    storage.append(NSAttributedString(string: added, attributes: textAttributes))
                 }
-                replace(with: tail)
-                return
+            } else {
+                storage.setAttributedString(NSAttributedString(
+                    string: tail.isEmpty ? tr("Processing…") : tail,
+                    attributes: textAttributes
+                ))
             }
-            surface.textDidChange()
-        }
-
-        private func replace(with text: String) {
-            guard let surface else {
-                appliedText = text
-                return
+            shownRevision = revision
+            shownTrimCount = document.tailTrimCount
+            shownUTF16Length = tail.isEmpty ? 0 : storage.length
+            textMutationCount += 1
+            host.surface.textDidChange()
+            if !tail.isEmpty {
+                document.noteFirstGlyphOnNextCommit()
             }
-            appliedText = text
-            let visible = text.isEmpty ? tr("Processing…") : text
-            surface.textStorage.setAttributedString(NSAttributedString(
-                string: visible,
-                attributes: textAttributes
-            ))
-            surface.textDidChange()
         }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeNSView(context: Context) -> LiveTailTextSurface {
-        let surface = LiveTailTextSurface(frame: .zero)
-        surface.setAccessibilityElement(false)
-        context.coordinator.attach(document: document, surface: surface)
-        return surface
+    func makeNSView(context: Context) -> ThoughtViewportHost {
+        let host = ThoughtViewportHost(frame: .zero)
+        context.coordinator.attach(document: document, host: host, performanceLock: performanceLock)
+        return host
     }
 
-    func updateNSView(_ surface: LiveTailTextSurface, context: Context) {
-        context.coordinator.attach(document: document, surface: surface)
+    func updateNSView(_ host: ThoughtViewportHost, context: Context) {
+        context.coordinator.attach(document: document, host: host, performanceLock: performanceLock)
+    }
+
+    static func dismantleNSView(_ host: ThoughtViewportHost, coordinator: Coordinator) {
+        coordinator.detach()
     }
 }

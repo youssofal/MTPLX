@@ -235,7 +235,7 @@ public final class MTPLXBackendStore: ObservableObject {
     @Published public private(set) var daemonUnresponsiveFor: TimeInterval?
     @Published public private(set) var capabilities: AppCapabilities?
     @Published public private(set) var snapshot: DashboardSnapshot?
-    @Published public private(set) var latest: MetricsLatest?
+    @LiveTelemetryField public private(set) var latest: MetricsLatest?
     @Published public private(set) var rolling: RollingMetrics?
     @Published public private(set) var inFlight: [InFlightRequest] = []
     @Published public private(set) var sessions: SessionsPayload?
@@ -292,7 +292,67 @@ public final class MTPLXBackendStore: ObservableObject {
     /// Dedup key for snapshot-derived completion evidence (see
     /// `noteSnapshotCompletionEvidence`).
     private var snapshotCompletionFingerprint: String?
-    @Published public private(set) var observedUserMetricEventCount: Int = 0
+    /// Counted exactly, announced once: only whether it has left zero is
+    /// shown (`hasObservedCurrentRunMetrics`), and a published counter woke
+    /// every observer of the store on each progress frame.
+    public private(set) var observedUserMetricEventCount: Int = 0 {
+        willSet {
+            if (observedUserMetricEventCount == 0) != (newValue == 0) {
+                objectWillChange.send()
+            }
+        }
+    }
+
+    // MARK: Live telemetry gate
+    //
+    // The engine sends a progress frame ten times a second while it decodes.
+    // Each one rewrites `latest`, `smoothedMetrics` and `headlineDecode`, and
+    // as ordinary published fields each write woke everything that observes
+    // the store: with Settings open, its projection rebuilt and compared the
+    // whole configuration ten times a second for numbers it never shows,
+    // on the main thread, beside the decode.
+    //
+    // Those three are `LiveTelemetryField`s. Their `$` publishers carry every
+    // frame, so a reader that wants the stream subscribes to the field. The
+    // store's own `objectWillChange` fires for a frame only while someone is
+    // reading the fields: a read stamps the frame count, and a frame that
+    // finds the last read more than `liveDemandFrameWindow` frames back is
+    // applied in silence. A surface that shows the numbers reads them on
+    // every pass, so it is never starved; one that does not is left asleep.
+    // Snapshots, completions and resets always announce themselves, so a
+    // silent value is at most one snapshot old to anyone who looks later,
+    // and a read is answered from storage that is always current.
+    static let liveDemandFrameWindow: UInt64 = 2
+    private var liveFrameEpoch: UInt64 = 0
+    private var liveReadEpoch: UInt64 = 0
+    private var applyingMetricsEvent = false
+    private var liveWritesAnnounce = true
+    /// Progress frames applied without waking the store's observers.
+    private(set) var silentProgressFrameCount = 0
+
+    fileprivate func noteLiveTelemetryRead() {
+        // The store's own event handling reads these fields to merge into
+        // them. That is not someone looking.
+        if !applyingMetricsEvent {
+            liveReadEpoch = liveFrameEpoch
+        }
+    }
+
+    fileprivate func liveTelemetryWillChange() {
+        if liveWritesAnnounce {
+            objectWillChange.send()
+        }
+    }
+
+    /// Once per accepted progress frame: do its writes wake the observers?
+    private func beginProgressFrame() {
+        let watched = liveFrameEpoch &- liveReadEpoch <= Self.liveDemandFrameWindow
+        liveFrameEpoch &+= 1
+        liveWritesAnnounce = watched
+        if !watched {
+            silentProgressFrameCount += 1
+        }
+    }
     @Published public private(set) var piTerminalAgentRunning: Bool = false
     @Published public private(set) var piTerminalAgentProcessIDs: [Int] = []
     @Published public private(set) var piTerminalLaunchCommand: String?
@@ -359,7 +419,7 @@ public final class MTPLXBackendStore: ObservableObject {
     /// after completion instead of falling to zero, and (c) is reset
     /// cleanly on daemon stop/start so the next session begins from
     /// `.absent` rather than carrying the previous run's number.
-    @Published public private(set) var headlineDecode: HeadlineDecodeReading = .absent
+    @LiveTelemetryField public private(set) var headlineDecode: HeadlineDecodeReading = .absent
     /// Spring-friendly mirrors of the noisiest hot-path metrics.
     /// Acceptance bars, depth count, verify count, and cached tokens
     /// flicker on raw SSE data because each progress frame slightly
@@ -367,7 +427,7 @@ public final class MTPLXBackendStore: ObservableObject {
     /// removes the flicker without lying about steady-state magnitudes
     /// - the headline value still settles to the real number, it just
     /// gets there without strobing between two integers per frame.
-    @Published public private(set) var smoothedMetrics: SmoothedMetrics = SmoothedMetrics()
+    @LiveTelemetryField public private(set) var smoothedMetrics: SmoothedMetrics = SmoothedMetrics()
     /// Monotonic per-request token. Bumped whenever a brand-new request
     /// identity is first observed, so views that keep their own
     /// per-request UI state (most notably the acceptance bars' last-good
@@ -430,6 +490,7 @@ public final class MTPLXBackendStore: ObservableObject {
     private let autoTuner: AutoTuner
     private let runtimeUpdateService: MTPLXRuntimeUpdateService
     private let localFanRestorer: @Sendable () async -> Bool
+    private let localFanAutoVerifier: @Sendable () async -> Bool
     private let fanModeSetter: @Sendable (MTPLXAPIClient, String, Bool, Double?) async throws -> FanModeResponse
     private let beforePostStartRefresh: @Sendable () async -> Void
     private let beforeThermalStatusRefresh: @Sendable () async -> Void
@@ -531,6 +592,7 @@ public final class MTPLXBackendStore: ObservableObject {
         autoTuner: AutoTuner = AutoTuner(),
         runtimeUpdateService: MTPLXRuntimeUpdateService? = nil,
         localFanRestorer: (@Sendable () async -> Bool)? = nil,
+        localFanAutoVerifier: (@Sendable () async -> Bool)? = nil,
         fanModeSetter: (@Sendable (MTPLXAPIClient, String, Bool, Double?) async throws -> FanModeResponse)? = nil,
         beforePostStartRefresh: (@Sendable () async -> Void)? = nil,
         beforeThermalStatusRefresh: (@Sendable () async -> Void)? = nil,
@@ -559,6 +621,9 @@ public final class MTPLXBackendStore: ObservableObject {
             ?? MTPLXRuntimeUpdateService(environment: commandBuilder.environment)
         self.localFanRestorer = localFanRestorer ?? {
             await MTPLXBackendStore.restoreFanModeWithLocalThermalforge()
+        }
+        self.localFanAutoVerifier = localFanAutoVerifier ?? {
+            await MTPLXBackendStore.localFansReportAuto()
         }
         self.fanModeSetter = fanModeSetter ?? { client, mode, requireActualRamp, timeoutS in
             try await client.setFanMode(
@@ -687,7 +752,7 @@ public final class MTPLXBackendStore: ObservableObject {
         var next = source
         let normalized = MTPLXFanMode.normalized(source.fanMode)
         next.fanMode = normalized.rawValue
-        next.pinFansAtMaxOnStart = normalized == .max
+        next.pinFansAtMaxOnStart = MTPLXCommandBuilder.fanModePinsMaxFans(normalized)
         return next
     }
 
@@ -2284,11 +2349,22 @@ public final class MTPLXBackendStore: ObservableObject {
             await stopDeepSeekHarnessServers(deepSeekHarnessServersToStop, after: "")
             let additionalPIDs = startupPID.map { [$0] } ?? []
             await supervisor.stop(graceSeconds: 1.5, additionalProcessIDs: additionalPIDs)
-            let localFanRestoreSucceeded = shouldRestoreFans
-                ? await restoreFansLocally(
+            // The fans were handed back before the daemon stopped. A second
+            // `auto` here used to run on every Stop and wrote a second,
+            // false "Reset to Apple defaults" line to the fan log. It runs
+            // now only if the first restore failed, or if a read of the
+            // helper's status shows the stopping daemon pinned the fans
+            // again on its way out.
+            let localFanRestoreSucceeded: Bool
+            if !shouldRestoreFans {
+                localFanRestoreSucceeded = true
+            } else if fanRestoreSucceeded, await localFanAutoVerifier() {
+                localFanRestoreSucceeded = true
+            } else {
+                localFanRestoreSucceeded = await restoreFansLocally(
                     successLog: "fan profile restored with local ThermalForge after daemon stop"
                 )
-                : true
+            }
             if localFanRestoreSucceeded {
                 fanRestoreSucceeded = true
             } else if !fanRestoreSucceeded, shouldWarnIfFanRestoreFails {
@@ -2345,6 +2421,8 @@ public final class MTPLXBackendStore: ObservableObject {
     /// with a way to try again. Nil when idle or finished.
     @Published public private(set) var modelPackTransfer: ModelPackTransfer? = nil
     private var lastModelUpdateCheckAt: Date?
+    /// A freshness check was asked for mid-generation and is owed.
+    private(set) var modelUpdateCheckDeferred = false
     private var modelPackUpdateTask: Task<Void, Never>?
     /// Counts transfers, so the events of one that was stopped can never be
     /// read as the events of the next.
@@ -2361,12 +2439,44 @@ public final class MTPLXBackendStore: ObservableObject {
         modelUpdates.filter { $0.isRepairNeeded && $0.canUpdateInPlace }
     }
 
+    /// A progress frame this recent means a decode is running, whatever the
+    /// last snapshot listed.
+    private static let generationQuietSeconds: TimeInterval = 2
+
+    /// A request is being served: listed in flight, prefilling, or sending
+    /// progress frames.
+    private var isGenerationActive: Bool {
+        !inFlight.isEmpty
+            || prefillStatus != nil
+            || Date().timeIntervalSince1970 - lastProgressPublishS < Self.generationQuietSeconds
+    }
+
+    /// The check asked for while the model was generating, run once it is
+    /// not: every metrics event asks, and the first one to find the model
+    /// idle starts it.
+    private func runDeferredModelUpdateCheckIfIdle() {
+        guard modelUpdateCheckDeferred, !isGenerationActive else { return }
+        modelUpdateCheckDeferred = false
+        Task { [weak self] in
+            await self?.refreshModelUpdates()
+        }
+    }
+
     public func refreshModelUpdates(force: Bool = false) async {
         if !force,
            let last = lastModelUpdateCheckAt,
            Date().timeIntervalSince(last) < 6 * 3600 {
             return
         }
+        // The check is a `mtplx models --check-updates` subprocess: a Python
+        // start, a scan of every model folder and a call to the hub. Opening
+        // Settings mid-answer started one beside the decode. It waits for
+        // the answer to finish; a check the user asked for by hand does not.
+        if !force, isGenerationActive {
+            modelUpdateCheckDeferred = true
+            return
+        }
+        modelUpdateCheckDeferred = false
         lastModelUpdateCheckAt = Date()
         do {
             let rows: [ModelUpdateInfo]
@@ -2824,13 +2934,12 @@ public final class MTPLXBackendStore: ObservableObject {
 
     /// Zero every `@Published` metric that came from the daemon's
     /// metrics stream / snapshot endpoint. Called on stop AND at the
-    /// start of `startDaemon(target:)`. Live generation settings belong
-    /// to MTPLX, so every launch target carries the compatible sampler
-    /// and reasoning policy selected in the app.
+    /// start of `startDaemon(target:)`. The live settings picked in the
+    /// app are carried into the launch as far as its target takes them
+    /// (`liveSettingsCarriedIntoTarget`): reasoning on every target, the
+    /// sampler on the chat lanes only.
     public func clearLiveMetricsState(target: LaunchTarget? = nil) {
-        let carriedSettings = Self.targetCarriesSettingsSampler(target)
-            ? carryableLiveSettingsForCurrentModel(target: target)
-            : nil
+        let carriedSettings = carryableLiveSettingsForCurrentModel(target: target)
         health = nil
         capabilities = nil
         snapshot = nil
@@ -3013,11 +3122,6 @@ public final class MTPLXBackendStore: ObservableObject {
 
     private func flushPendingLiveSettingsIfNeeded(target: LaunchTarget? = nil) async throws {
         guard let pending = pendingLiveSettings else { return }
-        guard Self.targetCarriesSettingsSampler(target) else {
-            pendingLiveSettings = nil
-            pendingLiveSettingsModel = nil
-            return
-        }
         guard pendingLiveSettingsModel == nil || pendingLiveSettingsModel == configuration.model else {
             pendingLiveSettings = nil
             pendingLiveSettingsModel = nil
@@ -3128,7 +3232,13 @@ public final class MTPLXBackendStore: ObservableObject {
         if let reasoning = normalizedReasoning(settings.reasoning) {
             next.reasoning = reasoning
         }
-        if let reasoningEffort = normalizedReasoningEffort(settings.reasoningEffort) {
+        // Only a key the patch carries is written: a patch that sets the
+        // adaptive depth leaves the saved effort alone. "auto" is not a
+        // choice either. It is what a daemon started without an effort
+        // reports, so a patch that echoes it back must not replace an
+        // effort the user picked (xhigh, saved, then read back as high).
+        if let reasoningEffort = normalizedReasoningEffort(settings.reasoningEffort),
+           reasoningEffort != "auto" || normalizedReasoningEffort(next.reasoningEffort) == nil {
             next.reasoningEffort = reasoningEffort
         }
         if let prefillChunkTokens = settings.prefillChunkTokens {
@@ -3285,17 +3395,25 @@ public final class MTPLXBackendStore: ObservableObject {
         }
     }
 
-    private static func targetCarriesSettingsSampler(_ target: LaunchTarget?) -> Bool {
-        _ = target
-        return true
-    }
-
+    /// The live settings a daemon started for `target` is given once it is
+    /// up. The sampler follows the launch argv's own rule
+    /// (`MTPLXCommandBuilder.targetCarriesSettingsSampler`): a coding agent
+    /// is launched on its preset's sampler, or the family's, and is not
+    /// handed the Settings sampler a moment later. This used to carry it to
+    /// every target, so Pi started from the app ran on a sampler that
+    /// `mtplx start pi` never sets, against a draft sampler still on the
+    /// pack's own. Reasoning is carried everywhere, as the argv carries it.
     nonisolated static func liveSettingsCarriedIntoTarget(
         _ settings: MutableSettings,
         target: LaunchTarget?,
         configuration: MTPLXAppConfiguration
     ) -> MutableSettings? {
         var carried = settings
+        if !MTPLXCommandBuilder.targetCarriesSettingsSampler(target) {
+            carried.temperature = nil
+            carried.topP = nil
+            carried.topK = nil
+        }
         if !targetCarriesSettingsReasoning(target, model: configuration.model) {
             carried.enableThinking = nil
             carried.reasoning = nil
@@ -3806,6 +3924,13 @@ public final class MTPLXBackendStore: ObservableObject {
                 )
             }
         }
+    }
+
+    /// Applies one metrics event as the stream would. Each call counts as
+    /// its own frame: the progress throttle's clock is rewound first.
+    func applyMetricsEventForTesting(_ event: MetricsStreamEvent) {
+        lastProgressPublishS = 0
+        apply(event: event)
     }
 
     /// Package tests can exercise transport-failure policy without starting a
@@ -4812,14 +4937,13 @@ public final class MTPLXBackendStore: ObservableObject {
     }
 
     private func requiresStartupFanRamp(_ configuration: MTPLXAppConfiguration) -> Bool {
-        fanMode(for: configuration) == .max
+        MTPLXCommandBuilder.fanModePinsMaxFans(fanMode(for: configuration))
     }
 
+    /// Every mode but Default sets the fans, so Stop has them to hand back.
     private func modeRequiresFanRestore(_ mode: String?) -> Bool {
-        switch MTPLXFanMode.normalized(mode) {
-        case .max, .smart: return true
-        case .default: return false
-        }
+        // MERGE-HOOK: .overdrive (no edit needed here: any tier that is not Default restores; the Max-only rules live in MTPLXCommandBuilder.fanModePinsMaxFans)
+        MTPLXFanMode.normalized(mode) != .default
     }
 
     private var canApplyFanModeLive: Bool {
@@ -4868,7 +4992,7 @@ public final class MTPLXBackendStore: ObservableObject {
             if persistSelection {
                 var next = configuration
                 next.fanMode = canonicalMode
-                next.pinFansAtMaxOnStart = fanMode == .max
+                next.pinFansAtMaxOnStart = MTPLXCommandBuilder.fanModePinsMaxFans(fanMode)
                 guard isCurrent?() ?? true else { return }
                 try saveSettings(next)
             }
@@ -4878,11 +5002,12 @@ public final class MTPLXBackendStore: ObservableObject {
             return
         }
         do {
+            let pinsMaxFans = MTPLXCommandBuilder.fanModePinsMaxFans(fanMode)
             let result = try await fanModeSetter(
                 apiClient,
                 canonicalMode,
-                fanMode == .max,
-                fanMode == .max ? 25 : nil
+                pinsMaxFans,
+                pinsMaxFans ? 25 : nil
             )
             guard isCurrent?() ?? true else { return }
             let reportedMode = result.currentMode.map { MTPLXFanMode.normalized($0) }
@@ -4903,7 +5028,7 @@ public final class MTPLXBackendStore: ObservableObject {
                 let modeToPersist = result.verified ? (reportedMode ?? fanMode) : fanMode
                 var next = configuration
                 next.fanMode = modeToPersist.rawValue
-                next.pinFansAtMaxOnStart = modeToPersist == .max
+                next.pinFansAtMaxOnStart = MTPLXCommandBuilder.fanModePinsMaxFans(modeToPersist)
                 guard isCurrent?() ?? true else { return }
                 try saveSettings(next)
                 if !result.verified, reportedMode != fanMode, configuration.overdriveMode.isEnabled {
@@ -5016,8 +5141,61 @@ public final class MTPLXBackendStore: ObservableObject {
             ownServerRanSinceFanRestore = false
             currentFanMode = MTPLXFanMode.default.rawValue
             await supervisor.logs.append(successLog, stream: .system)
+        } else if Self.liveThermalforgeForbidden() {
+            await supervisor.logs.append(
+                "fan restore not run: \(Self.forbidLiveThermalforgeKey) is set, the fan helper stays untouched",
+                stream: .system
+            )
         }
         return restored
+    }
+
+    /// The switch that keeps this process off the fans altogether: a run
+    /// that pins them itself (an unattended benchmark holding them at max)
+    /// sets it so that no Stop, Quit or crash cleanup here hands them back.
+    nonisolated static let forbidLiveThermalforgeKey = "MTPLX_THERMALFORGE_FORBID_LIVE"
+
+    nonisolated static func liveThermalforgeForbidden(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        switch environment[forbidLiveThermalforgeKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "1", "true", "yes", "on": return true
+        default: return false
+        }
+    }
+
+    /// Whether this process may run the fan helper: never inside a test
+    /// run, never while the forbid switch is set.
+    nonisolated static var fanHardwareAllowed: Bool {
+        !isRunningUnderXCTest && !liveThermalforgeForbidden()
+    }
+
+    nonisolated private static func defaultThermalforgeCandidates() -> [String] {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return [
+            "\(home)/.mtplx/bin/thermalforge",
+            "/opt/homebrew/bin/thermalforge",
+            "/usr/local/bin/thermalforge"
+        ]
+    }
+
+    /// Whether the fan helper reports every fan on auto. A read only: it
+    /// sets nothing and logs nothing. True when the helper cannot be asked
+    /// (a test run, the forbid switch, no helper installed), since nothing
+    /// then contradicts a restore that already succeeded.
+    nonisolated static func localFansReportAuto(
+        candidates: [String]? = nil,
+        hardwareAllowed: Bool = fanHardwareAllowed
+    ) async -> Bool {
+        guard hardwareAllowed else { return true }
+        return await Task.detached(priority: .utility) {
+            let candidates = candidates ?? defaultThermalforgeCandidates()
+            guard let path = candidates.first(where: {
+                FileManager.default.isExecutableFile(atPath: $0)
+            }) else { return true }
+            return thermalforgeReportsAuto(path)
+        }.value
     }
 
     /// True inside an XCTest process. The fan restore drives real AppleSMC
@@ -5031,23 +5209,23 @@ public final class MTPLXBackendStore: ObservableObject {
     }
 
     /// `candidates` and `marker` default to the real helper paths and the
-    /// real `~/.mtplx/max-active.json`; tests pass their own.
+    /// real `~/.mtplx/max-active.json`; tests pass their own, with
+    /// `hardwareAllowed: true` for a stand-in helper. `sudoPath` is the
+    /// privileged launcher tried first; nil (always, in a test run or under
+    /// the forbid switch) runs the helper unprivileged only.
     nonisolated static func restoreFanModeWithLocalThermalforge(
         candidates: [String]? = nil,
         marker: URL? = nil,
-        hardwareAllowed: Bool = !isRunningUnderXCTest
+        hardwareAllowed: Bool = fanHardwareAllowed,
+        sudoPath: String? = fanHardwareAllowed ? "/usr/bin/sudo" : nil
     ) async -> Bool {
         guard hardwareAllowed else { return false }
         return await Task.detached(priority: .utility) {
             let home = FileManager.default.homeDirectoryForCurrentUser.path
             let marker = marker ?? URL(fileURLWithPath: "\(home)/.mtplx/max-active.json")
-            let candidates = candidates ?? [
-                "\(home)/.mtplx/bin/thermalforge",
-                "/opt/homebrew/bin/thermalforge",
-                "/usr/local/bin/thermalforge"
-            ]
+            let candidates = candidates ?? defaultThermalforgeCandidates()
             for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
-                if restoreFanMode(withThermalforge: path, marker: marker) {
+                if restoreFanMode(withThermalforge: path, marker: marker, sudoPath: sudoPath) {
                     return true
                 }
             }
@@ -5055,16 +5233,31 @@ public final class MTPLXBackendStore: ObservableObject {
         }.value
     }
 
+    /// The commands that hand the fans back, in the order they are tried.
+    /// Privileged first: the fans are set by root, so only a root `auto`
+    /// resets them. The helper run unprivileged resets nothing, returns 0
+    /// and still writes "Reset to Apple defaults" to the user's fan log:
+    /// tried first, it left a false line there on every Stop. It stays as
+    /// the fallback for a Mac with no passwordless rule for the helper.
+    nonisolated static func fanRestoreInvocations(
+        thermalforge path: String,
+        sudoPath: String?
+    ) -> [(executable: String, arguments: [String])] {
+        var invocations: [(executable: String, arguments: [String])] = []
+        if let sudoPath {
+            invocations.append((sudoPath, ["-n", path, "auto"]))
+        }
+        invocations.append((path, ["auto"]))
+        return invocations
+    }
+
     nonisolated private static func restoreFanMode(
         withThermalforge path: String,
-        marker: URL
+        marker: URL,
+        sudoPath: String?
     ) -> Bool {
-        let invocations: [(String, [String])] = [
-            (path, ["auto"]),
-            ("/usr/bin/sudo", ["-n", path, "auto"])
-        ].filter { executable, _ in
-            FileManager.default.isExecutableFile(atPath: executable)
-        }
+        let invocations = fanRestoreInvocations(thermalforge: path, sudoPath: sudoPath)
+            .filter { FileManager.default.isExecutableFile(atPath: $0.executable) }
 
         for attempt in 0..<4 {
             for (executable, arguments) in invocations {
@@ -6058,6 +6251,12 @@ public final class MTPLXBackendStore: ObservableObject {
     }
 
     private func apply(snapshot incoming: DashboardSnapshot) {
+        let wasApplyingMetricsEvent = applyingMetricsEvent
+        applyingMetricsEvent = true
+        defer {
+            applyingMetricsEvent = wasApplyingMetricsEvent
+            runDeferredModelUpdateCheckIfIdle()
+        }
         let snapshot = incoming.keepingRows(of: self.snapshot)
         self.snapshot = snapshot
         // Merge the snapshot's `latest` into the existing one rather than
@@ -6134,6 +6333,12 @@ public final class MTPLXBackendStore: ObservableObject {
     }
 
     private func apply(event: MetricsStreamEvent) {
+        applyingMetricsEvent = true
+        defer {
+            applyingMetricsEvent = false
+            liveWritesAnnounce = true
+            runDeferredModelUpdateCheckIfIdle()
+        }
         switch event {
         case .snapshot(let snapshot):
             apply(snapshot: snapshot)
@@ -6160,6 +6365,7 @@ public final class MTPLXBackendStore: ObservableObject {
                 return
             }
             if let progress = payload.values["progress"]?.objectValue {
+                beginProgressFrame()
                 // Merge into the existing latest payload rather than
                 // replacing it. The progress sub-payload often omits
                 // fields the snapshot pre-populated (e.g.
@@ -6176,7 +6382,7 @@ public final class MTPLXBackendStore: ObservableObject {
                 if let value = headlineDecodeTPS(from: mergedLatest, live: true) {
                     updateHeadlineDecode(value: value, isCompletion: false)
                 }
-                if Self.hasDecodeProgress(progress) {
+                if prefillStatus != nil, Self.hasDecodeProgress(progress) {
                     prefillStatus = nil
                 }
                 observedUserMetricEventCount += 1
@@ -6194,6 +6400,10 @@ public final class MTPLXBackendStore: ObservableObject {
             // safely replace `latest`.
             let envelope = MetricsLatest(values: payload.values["envelope"]?.objectValue ?? payload.values)
             latest = envelope
+            // The request is over: its progress frames no longer count as
+            // a decode in progress, and the next request's first frame is
+            // not held back by this one's throttle.
+            lastProgressPublishS = 0
             // Prime the snapshot-evidence dedup key so the next idle
             // poll does not count this same request a second time.
             snapshotCompletionFingerprint = Self.completionFingerprint(of: envelope.values)
@@ -6640,5 +6850,47 @@ private extension MutableSettings {
 private extension JSONValue {
     var objectValue: [String: JSONValue]? {
         if case .object(let value) = self { value } else { nil }
+    }
+}
+
+// MARK: - LiveTelemetryField
+
+/// A store field written by every progress frame. It publishes like
+/// `@Published` through its `$` publisher, which carries every write, but it
+/// leaves the decision to wake the store's own observers to the store
+/// (`MTPLXBackendStore.liveTelemetryWillChange`), and it tells the store when
+/// it is read (`noteLiveTelemetryRead`). See "Live telemetry gate".
+@propertyWrapper
+@MainActor
+public struct LiveTelemetryField<Value> {
+    private let subject: CurrentValueSubject<Value, Never>
+
+    public init(wrappedValue: Value) {
+        subject = CurrentValueSubject(wrappedValue)
+    }
+
+    public var projectedValue: AnyPublisher<Value, Never> {
+        subject.eraseToAnyPublisher()
+    }
+
+    @available(*, unavailable, message: "a live telemetry field lives on MTPLXBackendStore")
+    public var wrappedValue: Value {
+        get { fatalError("unavailable") }
+        set { fatalError("unavailable") }
+    }
+
+    public static subscript(
+        _enclosingInstance store: MTPLXBackendStore,
+        wrapped _: ReferenceWritableKeyPath<MTPLXBackendStore, Value>,
+        storage storageKeyPath: ReferenceWritableKeyPath<MTPLXBackendStore, LiveTelemetryField<Value>>
+    ) -> Value {
+        get {
+            store.noteLiveTelemetryRead()
+            return store[keyPath: storageKeyPath].subject.value
+        }
+        set {
+            store.liveTelemetryWillChange()
+            store[keyPath: storageKeyPath].subject.value = newValue
+        }
     }
 }

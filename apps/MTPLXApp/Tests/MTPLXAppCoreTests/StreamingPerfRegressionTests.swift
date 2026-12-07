@@ -394,17 +394,16 @@ final class StreamingPerfRegressionTests: XCTestCase {
         XCTAssertEqual(rest.count, 107)
     }
 
+    /// The reveal link no longer follows the panel: 30 Hz at most on a
+    /// ProMotion and a standard display alike (`StreamCadencePolicy`).
     @MainActor
-    func testDisplayLinkFrameRateRangeUsesNativeProMotionRefreshRate() {
-        let proMotion = ChatViewModel.preferredDisplayLinkFrameRateRange(maximumFramesPerSecond: 120)
-        XCTAssertEqual(proMotion.minimum, 60)
-        XCTAssertEqual(proMotion.maximum, 120)
-        XCTAssertEqual(proMotion.preferred, 120)
-
-        let standard = ChatViewModel.preferredDisplayLinkFrameRateRange(maximumFramesPerSecond: 60)
-        XCTAssertEqual(standard.minimum, 60)
-        XCTAssertEqual(standard.maximum, 60)
-        XCTAssertEqual(standard.preferred, 60)
+    func testDisplayLinkFrameRateRangeIsTheCalmAnswerCadenceOnEveryPanel() {
+        for screen in [120, 60] {
+            let range = ChatViewModel.preferredDisplayLinkFrameRateRange(maximumFramesPerSecond: screen)
+            XCTAssertEqual(range.minimum, 15, "\(screen) Hz panel")
+            XCTAssertEqual(range.maximum, 30, "\(screen) Hz panel")
+            XCTAssertEqual(range.preferred, 30, "\(screen) Hz panel")
+        }
     }
 
     @MainActor
@@ -421,9 +420,9 @@ final class StreamingPerfRegressionTests: XCTestCase {
             maximumFramesPerSecond: 120,
             performanceLock: false
         )
-        XCTAssertEqual(unlocked.minimum, 60)
-        XCTAssertEqual(unlocked.maximum, 120)
-        XCTAssertEqual(unlocked.preferred, 120)
+        XCTAssertEqual(unlocked.minimum, 15)
+        XCTAssertEqual(unlocked.maximum, 30)
+        XCTAssertEqual(unlocked.preferred, 30)
     }
 
     @MainActor

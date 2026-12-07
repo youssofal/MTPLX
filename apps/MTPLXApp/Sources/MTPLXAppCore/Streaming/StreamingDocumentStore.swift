@@ -9,6 +9,14 @@ import os
 /// The store keeps the full raw text for persistence, but the published UI
 /// surface is stable blocks. Appending text only parses newly finalized blocks
 /// and the active tail block; existing blocks keep their ids and parsed payloads.
+///
+/// `tailOnly` is the exception: it builds no blocks at all. It serves the
+/// collapsed reasoning box, which shows three lines of a trace that runs to
+/// 125,000 characters. In `plainLines` every line of that trace became a
+/// block and every new line rescanned the block list to merge old ones, work
+/// that grew with the trace and that nobody could see. `tailOnly` appends to
+/// the raw text and to a bounded trailing window, and repaints that window at
+/// the reasoning cadence.
 @MainActor
 public final class StreamingDocumentStore: ObservableObject {
     public enum Mutation: Sendable {
@@ -21,6 +29,9 @@ public final class StreamingDocumentStore: ObservableObject {
         case plainLines
         case mathLines
         case markdown
+        /// Append-only text behind a small viewport: the whole text for
+        /// expand and copy, a bounded trailing window for display, no blocks.
+        case tailOnly
     }
 
     @Published public private(set) var blocks: [StreamingDocumentBlock] = []
@@ -52,6 +63,44 @@ public final class StreamingDocumentStore: ObservableObject {
     private var lastCoalesceAttemptCandidateCount = -1
     private static let maxLiveLineCharacters = 2_048
 
+    // MARK: Tail window (`tailOnly`)
+
+    /// The trailing window a viewport shows, trimmed back to
+    /// `tailLowWaterUTF16` whenever it passes `tailHighWaterUTF16`: about 24
+    /// lines kept behind a 3-line box, at an amortized cost per appended
+    /// character that does not depend on how long the text has grown.
+    public static let tailLowWaterUTF16 = 1_200
+    public static let tailHighWaterUTF16 = 2_400
+    public private(set) var displayTail: String = ""
+    /// `displayTail.utf16.count`, kept by addition so no reader recounts it.
+    public private(set) var displayTailUTF16Length = 0
+    /// Bumped each time the front of the window is cut. While it stands
+    /// still the window has only grown at its end, so a viewport can append
+    /// the new units instead of replacing what it shows.
+    public private(set) var tailTrimCount = 0
+    /// Bumped each time a new window is published. A viewport that already
+    /// shows this revision has nothing to do.
+    public private(set) var tailRevision = 0
+    private let tailSubject = PassthroughSubject<Int, Never>()
+    private var tailGate = StreamDisplayGate(
+        minimumInterval: StreamCadencePolicy.reasoningDisplayInterval()
+    )
+    private var tailNeedsPublish = false
+    private var tailFlushTask: Task<Void, Never>?
+    /// The uptime clock; a test substitutes its own.
+    var uptimeProvider: () -> Double = { ProcessInfo.processInfo.systemUptime }
+
+    // MARK: First-glyph timing
+
+    /// Uptime of the first non-empty append since the last reset.
+    public private(set) var firstAppendUptime: Double?
+    /// Uptime at which the first frame showing this text was committed to
+    /// the window server. Nil until a surface reports it.
+    public private(set) var firstGlyphUptime: Double?
+    /// Called once, when `firstGlyphUptime` is first set.
+    public var onFirstGlyph: (@MainActor (Double) -> Void)?
+    private var firstGlyphCommitPending = false
+
     #if DEBUG
     private static let signpostLog = OSLog(
         subsystem: "com.mtplx.app",
@@ -63,6 +112,11 @@ public final class StreamingDocumentStore: ObservableObject {
         self.mode = mode
         self.tailBlockID = nextBlockID
         self.nextBlockID += 1
+        // A tail window is shown by one viewport, and only that viewport
+        // knows whether anyone can see it: until it says so, nothing is
+        // published and no timer runs (a turn streaming in a conversation
+        // that is not on screen, or behind another tab).
+        tailGate.isPaused = mode == .tailOnly
     }
 
     public var rawText: String { rawTextStorage }
@@ -76,6 +130,9 @@ public final class StreamingDocumentStore: ObservableObject {
     }
 
     public func recentText(characterLimit: Int) -> String {
+        if mode == .tailOnly {
+            return characterLimit > 0 ? String(displayTail.suffix(characterLimit)) : ""
+        }
         guard characterLimit > 0, !blocks.isEmpty else { return "" }
         var remaining = characterLimit
         var chunks: [String] = []
@@ -108,9 +165,14 @@ public final class StreamingDocumentStore: ObservableObject {
         lastScalarWasWord = false
         lineCandidateCount = 0
         lastCoalesceAttemptCandidateCount = -1
+        firstAppendUptime = nil
+        firstGlyphUptime = nil
         #if DEBUG
         diagnostics = StreamingDocumentDiagnostics()
         #endif
+        if mode == .tailOnly {
+            resetTail()
+        }
         mutationSubject.send(.reset)
         revisionSubject.send(revision)
     }
@@ -143,6 +205,9 @@ public final class StreamingDocumentStore: ObservableObject {
         }
         #endif
         rawTextStorage.append(delta)
+        if firstAppendUptime == nil {
+            firstAppendUptime = appendStarted
+        }
         let counter = Self.countWordStarts(in: delta, previousEndedInWord: lastScalarWasWord)
         wordCount += counter.count
         lastScalarWasWord = counter.endedInWord
@@ -154,6 +219,8 @@ public final class StreamingDocumentStore: ObservableObject {
             appendLineDelta(delta)
         case .markdown:
             appendMarkdownDelta(delta)
+        case .tailOnly:
+            appendTailDelta(delta)
         }
         #if DEBUG
         diagnostics.renderPublicationCount += 1
@@ -197,6 +264,143 @@ public final class StreamingDocumentStore: ObservableObject {
         revision += 1
         mutationSubject.send(.append(delta))
         revisionSubject.send(revision)
+    }
+
+    // MARK: - Tail window
+
+    /// Fires with `tailRevision` each time a new window is ready to show:
+    /// at once for the first text after a reset, then no faster than the
+    /// reasoning cadence, and not at all while the display is paused.
+    public var tailPublisher: AnyPublisher<Int, Never> {
+        tailSubject.eraseToAnyPublisher()
+    }
+
+    public var isTailDisplayPaused: Bool { tailGate.isPaused }
+
+    /// A viewport nobody can see pauses the window: text keeps arriving and
+    /// the window stays current, but nothing is published and no timer runs.
+    /// Resuming publishes the text that arrived meanwhile.
+    public func setTailDisplayPaused(_ paused: Bool) {
+        guard tailGate.isPaused != paused else { return }
+        tailGate.isPaused = paused
+        if paused {
+            tailFlushTask?.cancel()
+            tailFlushTask = nil
+        } else {
+            publishTailIfDue()
+        }
+    }
+
+    /// Seconds between repaints of the window.
+    public func setTailDisplayInterval(_ seconds: Double) {
+        tailGate.minimumInterval = max(0, seconds)
+    }
+
+    private func appendTailDelta(_ delta: String) {
+        displayTail.append(delta)
+        displayTailUTF16Length += delta.utf16.count
+        liveFinalizedCount += delta.utf8.reduce(0) { $1 == 0x0A ? $0 + 1 : $0 }
+        if displayTailUTF16Length > Self.tailHighWaterUTF16 {
+            trimDisplayTail()
+        }
+        tailNeedsPublish = true
+        publishTailIfDue()
+    }
+
+    /// Cuts the window back to its last `tailLowWaterUTF16` units, on a
+    /// character boundary, and past a line break when one is near the cut so
+    /// the window opens on a whole line.
+    private func trimDisplayTail() {
+        let units = displayTail.utf16
+        let rawCut = units.index(units.endIndex, offsetBy: -Self.tailLowWaterUTF16)
+        var cut = displayTail.rangeOfComposedCharacterSequence(at: rawCut).upperBound
+        let probeEnd = displayTail.index(cut, offsetBy: 256, limitedBy: displayTail.endIndex)
+            ?? displayTail.endIndex
+        if let newline = displayTail[cut..<probeEnd].firstIndex(of: "\n") {
+            cut = displayTail.index(after: newline)
+        }
+        displayTail = String(displayTail[cut...])
+        displayTailUTF16Length = displayTail.utf16.count
+        tailTrimCount += 1
+    }
+
+    private func publishTailIfDue() {
+        guard tailNeedsPublish else { return }
+        let now = uptimeProvider()
+        switch tailGate.decide(now: now) {
+        case .publishNow:
+            tailFlushTask?.cancel()
+            tailFlushTask = nil
+            tailNeedsPublish = false
+            tailGate.notePublished(now: now)
+            tailRevision += 1
+            tailSubject.send(tailRevision)
+        case .deferUntil(let due):
+            scheduleTailFlush(after: due - now)
+        case .paused:
+            break
+        }
+    }
+
+    /// One trailing publish for text that arrived inside the interval, so
+    /// the last words before a pause in the stream are never left unshown.
+    private func scheduleTailFlush(after delay: Double) {
+        guard tailFlushTask == nil else { return }
+        let nanoseconds = UInt64(max(0, delay) * 1_000_000_000)
+        tailFlushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: nanoseconds)
+            guard !Task.isCancelled, let self else { return }
+            self.tailFlushTask = nil
+            self.publishTailIfDue()
+        }
+    }
+
+    private func resetTail() {
+        tailFlushTask?.cancel()
+        tailFlushTask = nil
+        displayTail = ""
+        displayTailUTF16Length = 0
+        tailTrimCount += 1
+        tailNeedsPublish = false
+        tailGate.reset()
+        tailRevision += 1
+        tailSubject.send(tailRevision)
+    }
+
+    // MARK: - First-glyph timing
+
+    /// Core Animation commits a run-loop pass's drawing from a run-loop
+    /// observer at this order; an observer just after it runs once that
+    /// pass is with the window server.
+    private static let coreAnimationCommitOrder: CFIndex = 2_000_000
+
+    /// A surface calls this in the pass that first puts this text on screen.
+    /// The stamp is taken when that pass has been committed to the window
+    /// server, the nearest the app can get to the glyph reaching the glass.
+    public func noteFirstGlyphOnNextCommit() {
+        guard firstGlyphUptime == nil, !firstGlyphCommitPending, !rawTextStorage.isEmpty else {
+            return
+        }
+        firstGlyphCommitPending = true
+        let observer = CFRunLoopObserverCreateWithHandler(
+            kCFAllocatorDefault,
+            CFRunLoopActivity.beforeWaiting.rawValue,
+            false,
+            Self.coreAnimationCommitOrder + 1
+        ) { [weak self] _, _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.firstGlyphCommitPending = false
+                self.recordFirstGlyph(now: self.uptimeProvider())
+            }
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+    }
+
+    func recordFirstGlyph(now: Double) {
+        guard firstGlyphUptime == nil, !rawTextStorage.isEmpty else { return }
+        firstGlyphUptime = now
+        onFirstGlyph?(now)
     }
 
     // MARK: - Line modes
@@ -518,9 +722,7 @@ public final class StreamingDocumentStore: ObservableObject {
 
     private func kindForLine(text: String, finalized: Bool) -> StreamingDocumentBlockKind {
         switch mode {
-        case .plainText:
-            return finalized ? .plain : .unfinished
-        case .plainLines:
+        case .plainText, .plainLines, .tailOnly:
             return finalized ? .plain : .unfinished
         case .mathLines:
             let parseStarted = ProcessInfo.processInfo.systemUptime
