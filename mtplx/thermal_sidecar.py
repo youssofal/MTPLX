@@ -43,6 +43,9 @@ from mtplx.thermal import (
     _daemon_socket_send,
     _max_marker_lock,
     _max_marker_owned_by,
+    append_thermal_control_log,
+    is_live_thermalforge_forbidden,
+    reload_handoff_remaining_s,
     wait_for_auto_fans,
 )
 
@@ -133,15 +136,39 @@ def _restore_fans(binary: str) -> tuple[bool, str]:
     that to the same proof.
     """
 
+    if is_live_thermalforge_forbidden():
+        return False, "blocked by MTPLX_THERMALFORGE_FORBID_LIVE"
+
     reasons: list[str] = []
     reset = _daemon_socket_send("auto")
     if reset is None:
         reasons.append("no daemon socket")
     elif not reset["ok"]:
+        append_thermal_control_log(
+            caller="thermal_sidecar",
+            action="auto",
+            use_sudo=False,
+            rc=1,
+            mode_after=None,
+        )
         reasons.append(f"daemon replied {reset.get('response') or 'nothing'!r}")
     elif wait_for_auto_fans(timeout_s=RESTORE_VERIFY_TIMEOUT_S):
+        append_thermal_control_log(
+            caller="thermal_sidecar",
+            action="auto",
+            use_sudo=False,
+            rc=0,
+            mode_after="auto",
+        )
         return True, "daemon socket"
     else:
+        append_thermal_control_log(
+            caller="thermal_sidecar",
+            action="auto",
+            use_sudo=False,
+            rc=0,
+            mode_after=None,
+        )
         reasons.append(
             "daemon replied ok but the fans did not report auto within "
             f"{RESTORE_VERIFY_TIMEOUT_S:g}s"
@@ -158,17 +185,52 @@ def _restore_fans(binary: str) -> tuple[bool, str]:
             timeout=SUDO_AUTO_TIMEOUT_S,
         )
     except subprocess.TimeoutExpired:
+        append_thermal_control_log(
+            caller="thermal_sidecar",
+            action="auto",
+            use_sudo=True,
+            rc=None,
+            mode_after=None,
+        )
         reasons.append(f"{cli} did not finish within {SUDO_AUTO_TIMEOUT_S:g}s")
         return False, "; ".join(reasons)
     except OSError as exc:
+        append_thermal_control_log(
+            caller="thermal_sidecar",
+            action="auto",
+            use_sudo=True,
+            rc=None,
+            mode_after=None,
+        )
         reasons.append(f"{cli} could not run: {exc}")
         return False, "; ".join(reasons)
     if proc.returncode != 0:
+        append_thermal_control_log(
+            caller="thermal_sidecar",
+            action="auto",
+            use_sudo=True,
+            rc=proc.returncode,
+            mode_after=None,
+        )
         said = (proc.stderr or proc.stdout or "").strip()
         reasons.append(f"{cli} exited {proc.returncode}" + (f": {said}" if said else ""))
         return False, "; ".join(reasons)
     if wait_for_auto_fans(timeout_s=RESTORE_VERIFY_TIMEOUT_S):
+        append_thermal_control_log(
+            caller="thermal_sidecar",
+            action="auto",
+            use_sudo=True,
+            rc=0,
+            mode_after="auto",
+        )
         return True, cli
+    append_thermal_control_log(
+        caller="thermal_sidecar",
+        action="auto",
+        use_sudo=True,
+        rc=0,
+        mode_after=None,
+    )
     reasons.append(
         f"{cli} exited 0 but the fans did not report auto within {RESTORE_VERIFY_TIMEOUT_S:g}s"
     )
@@ -192,6 +254,19 @@ def _lease_current(marker_path: str | None, owner_token: str | None) -> bool:
         return _max_marker_owned_by(marker_path, owner_token)
 
 
+def _owned_reload_handoff_remaining_s(
+    marker_path: str | None,
+    owner_token: str | None,
+) -> float:
+    """Return active reload-handoff grace seconds while our lease is still current."""
+    if not marker_path:
+        return 0.0
+    with _max_marker_lock(marker_path):
+        if not _max_marker_owned_by(marker_path, owner_token):
+            return 0.0
+        return reload_handoff_remaining_s(marker_path=marker_path)
+
+
 def _restore_owned_fans(
     binary: str,
     marker_path: str | None,
@@ -199,13 +274,19 @@ def _restore_owned_fans(
 ) -> int:
     """Restore only while this sidecar still owns the global Max lease.
 
-    The marker is cleared only after the restore is verified; an unverified
-    attempt leaves it in place so the next ``mtplx start`` recovers the fans,
-    and the reason is written to the sidecar log.
+    If an unexpired ``reload_handoff`` token is armed on the marker, returns 0
+    without modifying fans or clearing the marker so the pending successor can
+    adopt the max-fan pin smoothly. Once the grace expires (or without a
+    handoff), clears the marker only after the restore is verified; an
+    unverified attempt leaves it in place so the next ``mtplx start`` recovers
+    the fans, and the reason is written to the sidecar log.
     """
 
     with _max_marker_lock(marker_path):
         if not _max_marker_owned_by(marker_path, owner_token):
+            return 0
+        if marker_path and reload_handoff_remaining_s(marker_path=marker_path) > 0.0:
+            _log("reload handoff active; deferring fan auto-restore")
             return 0
         try:
             verified, detail = _restore_fans(binary)
@@ -242,6 +323,13 @@ def main(argv: list[str] | None = None) -> int:
 
     while True:
         if not _parent_alive(args.parent_pid):
+            remaining = _owned_reload_handoff_remaining_s(args.marker, args.owner_token)
+            if remaining > 0.0 and (time.time() - started_at) <= args.max_lifetime_seconds:
+                try:
+                    time.sleep(min(max(0.1, float(args.poll_seconds)), remaining))
+                except KeyboardInterrupt:
+                    return 0
+                continue
             return _restore_owned_fans(
                 args.binary,
                 args.marker,

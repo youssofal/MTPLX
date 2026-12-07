@@ -13,13 +13,20 @@ Air/Pro/Max/Ultra/Studio/Mini/iMac) without hardcoding chip clocks:
 4. Classifies chassis thermal capability (``macbook_pro``, ``macbook_air``,
    ``desktop_studio_mini``, ``unknown``) and gracefully degrades to
    ``telemetry_only`` on fanless Macs, missing fan controllers, or non-macOS.
-5. Enforces a closed-loop thermal safety state machine with hysteresis:
-   - ``normal`` (< 85.0°C)
-   - ``step_down_mid`` (85.0°C–89.9°C; recovers only below 80.0°C)
-   - ``step_down_floor`` (90.0°C–92.9°C; recovers only below 82.0°C)
-   - ``emergency_released`` (>= 93.0°C or sensor read failure > 10.0s):
-     immediately restores Apple default fan control and saved ``pmset``
-     power mode and latches until explicit restart.
+5. Enforces a closed-loop thermal safety state machine with EMA smoothing and
+   auto-recovery:
+   - ``normal`` (EMA < 85.0 C)
+   - ``step_down_mid`` (EMA 85.0 C to 89.9 C; recovers only below 80.0 C)
+   - ``step_down_floor`` (EMA 90.0 C to 92.9 C; recovers only below 82.0 C)
+   - ``emergency_released`` (EMA >= 93.0 C or raw spike >= 97.0 C, or sensor
+     read failure > 10.0 s):
+     * On overtemp, pauses AC High Power Mode immediately, keeps max fans
+       pinned, and auto-recovers once cooled < 80.0 C continuously for 30.0 s.
+     * On sensor failure, restores Apple default fan control and power mode,
+       and auto-recovers once valid readings resume continuously for 10.0 s.
+6. Exposes an opt-in stepped inter-round thermal pacing callback
+   (``active_pacing_delay_ms()`` / ``MTPLX_OVERDRIVE_THERMAL_PACING=1``, OFF
+   by default) with a lock-free, zero-allocation hot-path read.
 
 Direct GPU DVFS register pinning is locked inside Apple's signed firmware and
 entitlement-gated daemons on stock SIP-enabled macOS. Overdrive never blind-
@@ -107,13 +114,121 @@ CHASSIS_CLASSES: tuple[str, ...] = (
     CHASSIS_UNKNOWN,
 )
 
-# Non-negotiable default thermal safety thresholds (°C) and sensor fail-safe.
+# Non-negotiable default thermal safety thresholds (C) and sensor fail-safe.
 TEMP_STEP_DOWN_MID_C = 85.0
 TEMP_RECOVER_FROM_MID_C = 80.0
 TEMP_STEP_DOWN_FLOOR_C = 90.0
 TEMP_RECOVER_FROM_FLOOR_C = 82.0
 TEMP_EMERGENCY_RELEASE_C = 93.0
+TEMP_HARD_SPIKE_RELEASE_C = 97.0
+TEMP_EMERGENCY_RECOVER_C = 80.0
+EMERGENCY_RECOVERY_HOLD_S = 30.0
 SENSOR_FAILURE_TIMEOUT_S = 10.0
+SENSOR_RECOVERY_HOLD_S = 10.0
+TEMP_EMA_ALPHA = 0.3
+
+# Truthful clock-control posture: Apple Silicon DVFS is owned by macOS firmware.
+CLOCK_CONTROL_READ_ONLY = "read_only_os_managed"
+
+# Opt-in proactive stepped inter-round thermal pacing (default OFF).
+THERMAL_PACING_ENV = "MTPLX_OVERDRIVE_THERMAL_PACING"
+THERMAL_PACING_TARGET_TEMP_ENV = "MTPLX_OVERDRIVE_TARGET_TEMP_C"
+THERMAL_PACING_TARGET_GPU_W_ENV = "MTPLX_OVERDRIVE_TARGET_GPU_W"
+THERMAL_PACING_MAX_MS_ENV = "MTPLX_OVERDRIVE_MAX_PACE_MS"
+DEFAULT_PACING_TARGET_TEMP_C = 82.0
+DEFAULT_PACING_TARGET_GPU_W = 0.0
+DEFAULT_PACING_MAX_MS = 18.0
+MAX_PACING_DELAY_MS_HARD_CAP = 250.0
+PACING_RELEASE_HYSTERESIS_C = 4.0
+PACING_STEP_DOWN_HYSTERESIS_C = 1.5
+_PACING_RUNG_FRACTIONS: tuple[float, ...] = (0.0, 1.0 / 9.0, 3.0 / 9.0, 6.0 / 9.0, 1.0)
+_PACING_TEMP_OFFSETS_C: tuple[float, ...] = (0.0, 3.0, 6.0, 9.0)
+_PACING_POWER_OFFSETS_W: tuple[float, ...] = (0.0, 3.0, 7.0, 12.0)
+_TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
+
+# Lock-free process-wide hot-path pacing delay (ms). Writers synchronize
+# ownership via _PACING_OWNER_LOCK and replace the float reference atomically.
+_ACTIVE_PACING_DELAY_MS: float = 0.0
+_ACTIVE_PACING_OWNER: "OverdriveGovernor | None" = None
+_PACING_OWNER_LOCK = threading.Lock()
+
+
+def active_pacing_delay_ms() -> float:
+    """Return active inter-round thermal pacing delay in milliseconds.
+
+    Strictly lock-free and zero-allocation on the decode hot path. Returns
+    ``0.0`` by default when pacing is disabled or no governor is active.
+    """
+    return _ACTIVE_PACING_DELAY_MS
+
+
+def _env_bool(env: Mapping[str, str], key: str, default: bool = False) -> bool:
+    raw = env.get(key)
+    if raw is None:
+        return default
+    return str(raw).strip().lower() in _TRUTHY_ENV
+
+
+def _env_float(
+    env: Mapping[str, str],
+    key: str,
+    default: float,
+    *,
+    lo: float,
+    hi: float,
+) -> float:
+    raw = env.get(key)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        val = float(str(raw).strip())
+    except ValueError:
+        return default
+    if not math.isfinite(val):
+        return default
+    return max(lo, min(hi, val))
+
+
+def _clamp_pacing_ms(ms: Any, *, cap: float = MAX_PACING_DELAY_MS_HARD_CAP) -> float:
+    if isinstance(ms, bool) or not isinstance(ms, (int, float)):
+        return 0.0
+    val = float(ms)
+    if not math.isfinite(val) or val <= 0.0:
+        return 0.0
+    upper = max(0.0, min(float(cap), MAX_PACING_DELAY_MS_HARD_CAP))
+    return min(val, upper)
+
+
+def _publish_active_pacing(
+    owner: "OverdriveGovernor",
+    delay_ms: float,
+    *,
+    claim: bool = False,
+) -> None:
+    global _ACTIVE_PACING_DELAY_MS, _ACTIVE_PACING_OWNER
+    clamped = _clamp_pacing_ms(delay_ms)
+    with _PACING_OWNER_LOCK:
+        if claim or _ACTIVE_PACING_OWNER is None:
+            _ACTIVE_PACING_OWNER = owner
+        if _ACTIVE_PACING_OWNER is owner:
+            _ACTIVE_PACING_DELAY_MS = clamped
+
+
+def _release_active_pacing(owner: "OverdriveGovernor") -> None:
+    global _ACTIVE_PACING_DELAY_MS, _ACTIVE_PACING_OWNER
+    with _PACING_OWNER_LOCK:
+        if _ACTIVE_PACING_OWNER is owner:
+            _ACTIVE_PACING_DELAY_MS = 0.0
+            _ACTIVE_PACING_OWNER = None
+
+
+def _read_cached_thermal_pressure() -> str:
+    try:
+        from mtplx import thermal_pressure as _tp
+
+        return str(_tp.current_level())
+    except Exception:
+        return "unavailable"
 
 # Balanced-mode fan curve fractions of hardware max RPM.
 BALANCED_NORMAL_FAN_FRACTION = 0.80
@@ -249,18 +364,25 @@ def resolve_overdrive_mode(
     *,
     env: Mapping[str, str] | None = None,
     strict_cli: bool = True,
+    fan_mode: Any = None,
 ) -> str:
-    """Resolve Overdrive mode from CLI flag, falling back to ``MTPLX_OVERDRIVE_MODE``.
+    """Resolve Overdrive mode from CLI flag, ``MTPLX_OVERDRIVE_MODE``, or ``fan_mode``.
 
-    Strictly defaults to ``"off"`` when neither CLI nor environment sets a valid
-    opt-in value.
+    Strictly defaults to ``"off"`` when neither CLI, environment, nor unified
+    ``fan_mode="overdrive"`` enables it. Explicit ``--overdrive`` always wins
+    for backwards compatibility.
     """
 
     if cli_value is not None and str(cli_value).strip() != "":
         return normalize_overdrive_mode(cli_value, strict=strict_cli)
     env_map = os.environ if env is None else env
     raw_env = env_map.get(OVERDRIVE_MODE_ENV)
-    return normalize_overdrive_mode(raw_env, strict=False)
+    env_mode = normalize_overdrive_mode(raw_env, strict=False)
+    if env_mode != OVERDRIVE_MODE_OFF:
+        return env_mode
+    if fan_mode is not None and str(fan_mode).strip().lower() in {"overdrive", "od"}:
+        return OVERDRIVE_MODE_MAX
+    return OVERDRIVE_MODE_OFF
 
 
 # ---------------------------------------------------------------------------
@@ -876,6 +998,8 @@ class ThermalTelemetry:
     fan_mode: str | None
     temp_sensor: str | None
     source: str
+    gpu_temp_avg_c: float | None = None
+    gpu_power_w: float | None = None
 
 
 class _SMCKeyData(ctypes.Structure):
@@ -1033,9 +1157,17 @@ def _read_applesmc_telemetry() -> ThermalTelemetry | None:
 
             die_temp_c: float | None = None
             temp_sensor: str | None = None
+            gpu_temp_avg_c: float | None = None
             if temp_readings:
                 temp_sensor = max(temp_readings, key=temp_readings.__getitem__)
                 die_temp_c = round(temp_readings[temp_sensor], 2)
+                gpu_vals = [
+                    val
+                    for key, val in temp_readings.items()
+                    if key in _SMC_GPU_TEMP_KEYS
+                ]
+                if gpu_vals:
+                    gpu_temp_avg_c = round(sum(gpu_vals) / len(gpu_vals), 2)
 
             fan_rpm: int | None = None
             if actual_rpms:
@@ -1059,6 +1191,7 @@ def _read_applesmc_telemetry() -> ThermalTelemetry | None:
                 fan_mode=fan_mode_str,
                 temp_sensor=temp_sensor,
                 source="applesmc",
+                gpu_temp_avg_c=gpu_temp_avg_c,
             )
         finally:
             if conn.value:
@@ -1235,6 +1368,10 @@ def _read_thermalforge_telemetry() -> ThermalTelemetry | None:
     global _THERMALFORGE_NEGATIVE_UNTIL
     if sys.platform != "darwin":
         return None
+    from mtplx import thermal as _thermal_guard
+
+    if _thermal_guard.is_live_thermalforge_forbidden():
+        return None
     now = time.monotonic()
     with _THERMALFORGE_CACHE_LOCK:
         if now < _THERMALFORGE_NEGATIVE_UNTIL:
@@ -1317,6 +1454,7 @@ def _read_thermalforge_telemetry() -> ThermalTelemetry | None:
 
         die_temp_c: float | None = None
         temp_sensor: str | None = None
+        gpu_temp_avg_c: float | None = None
         if readings:
             preferred = {
                 k: v
@@ -1326,6 +1464,9 @@ def _read_thermalforge_telemetry() -> ThermalTelemetry | None:
             pool = preferred or readings
             temp_sensor = max(pool, key=pool.__getitem__)
             die_temp_c = round(pool[temp_sensor], 2)
+            gpu_vals = [v for k, v in readings.items() if k.startswith("Tg")]
+            if gpu_vals:
+                gpu_temp_avg_c = round(sum(gpu_vals) / len(gpu_vals), 2)
 
         return ThermalTelemetry(
             die_temp_c=die_temp_c,
@@ -1336,6 +1477,7 @@ def _read_thermalforge_telemetry() -> ThermalTelemetry | None:
             fan_mode=fan_mode,
             temp_sensor=temp_sensor,
             source="thermalforge",
+            gpu_temp_avg_c=gpu_temp_avg_c,
         )
     except Exception:
         _mark_negative()
@@ -1380,6 +1522,11 @@ def read_thermal_telemetry(*, allow_subprocess: bool = True) -> ThermalTelemetry
                     fan_mode=smc.fan_mode if smc.fan_mode is not None else tf.fan_mode,
                     temp_sensor=tf.temp_sensor or smc.temp_sensor,
                     source="applesmc+thermalforge",
+                    gpu_temp_avg_c=(
+                        tf.gpu_temp_avg_c
+                        if tf.gpu_temp_avg_c is not None
+                        else smc.gpu_temp_avg_c
+                    ),
                 )
             return tf
 
@@ -1626,6 +1773,7 @@ class PowerModeController:
         self._supported: bool | None = None
         self._saved_ac_powermode: int | None = None
         self._mutated = False
+        self._high_power_active = False
         self._last_error: str | None = None
         self._backup_path = (
             Path(backup_path).expanduser()
@@ -1639,6 +1787,11 @@ class PowerModeController:
     def last_error(self) -> str | None:
         with self._lock:
             return self._last_error
+
+    @property
+    def high_power_active(self) -> bool:
+        with self._lock:
+            return bool(self._high_power_active)
 
     def _emit(self, msg: str) -> None:
         if self._log is not None:
@@ -1717,6 +1870,13 @@ class PowerModeController:
     def _apply_pmset_ac_powermode_locked(self, target: int) -> bool:
         if sys.platform != "darwin":
             return False
+        from mtplx import thermal as _thermal
+
+        if _thermal.is_live_thermalforge_forbidden():
+            self._last_error = (
+                "Refused live pmset mutation: MTPLX_THERMALFORGE_FORBID_LIVE is set."
+            )
+            return False
         try:
             proc = subprocess.run(
                 ["sudo", "-n", "/usr/bin/pmset", "-c", "powermode", str(int(target))],
@@ -1727,8 +1887,23 @@ class PowerModeController:
                 timeout=3.0,
                 check=False,
             )
-            return proc.returncode == 0
+            ok = proc.returncode == 0
+            _thermal.append_thermal_control_log(
+                caller="overdrive.power_mode",
+                action=f"pmset_ac_powermode:{int(target)}",
+                use_sudo=True,
+                rc=proc.returncode,
+                mode_after=f"powermode_{int(target)}" if ok else None,
+            )
+            return ok
         except Exception:
+            _thermal.append_thermal_control_log(
+                caller="overdrive.power_mode",
+                action=f"pmset_ac_powermode:{int(target)}",
+                use_sudo=True,
+                rc=None,
+                mode_after=None,
+            )
             return False
 
     def _recover_backup_locked(self, *, allow_current_pid: bool = False) -> bool:
@@ -1814,10 +1989,12 @@ class PowerModeController:
         with self._lock:
             self._last_error = None
             if self._mutated:
+                self._high_power_active = True
                 return True
             current = self.read_ac_powermode()
             if current == 2:
                 # User already had High Power Mode active on AC; do not clobber on exit.
+                self._high_power_active = True
                 return True
             if current is None:
                 return False
@@ -1835,6 +2012,7 @@ class PowerModeController:
                 return False
             self._saved_ac_powermode = current
             self._mutated = True
+            self._high_power_active = True
             self._last_error = None
             self._emit(
                 f"[overdrive] AC High Power Mode enabled (saved prior powermode={current})"
@@ -1844,6 +2022,7 @@ class PowerModeController:
     def restore(self) -> bool:
         with self._lock:
             if not self._mutated or self._saved_ac_powermode is None:
+                self._high_power_active = False
                 if self._backup_path.is_file():
                     return self._recover_backup_locked(allow_current_pid=True)
                 return True
@@ -1852,6 +2031,7 @@ class PowerModeController:
             if ok:
                 self._emit(f"[overdrive] restored AC powermode={target}")
                 self._mutated = False
+                self._high_power_active = target == 2
                 self._saved_ac_powermode = None
                 self._remove_backup_locked()
             return ok
@@ -1893,6 +2073,8 @@ def _default_fan_setter(target: str | int) -> bool:
     try:
         from mtplx import thermal as _thermal
 
+        if _thermal.is_live_thermalforge_forbidden():
+            return False
         if target == "max":
             res = _thermal.set_thermal_profile_verified(
                 "max",
@@ -1927,13 +2109,16 @@ class OverdriveGovernor:
 
     Default mode is ``"off"`` (100% passive telemetry; zero hardware writes).
     In ``"balanced"`` or ``"max"`` mode on supported hardware, runs a closed-loop
-    thermal monitor with hard safety cutoffs:
+    thermal monitor with EMA noise smoothing and automatic recovery:
 
-    - ``< 85.0°C``: ``normal``
-    - ``85.0°C–89.9°C``: ``step_down_mid`` (recovers only below ``80.0°C``)
-    - ``90.0°C–92.9°C``: ``step_down_floor`` (recovers only below ``82.0°C``)
-    - ``>= 93.0°C`` or sensor read failure ``> 10.0s``: ``emergency_released``
-      (immediately restores Apple default fan control + prior ``pmset`` mode)
+    - EMA ``< 85.0 C``: ``normal``
+    - EMA ``85.0 C`` to ``89.9 C``: ``step_down_mid`` (recovers below ``80.0 C``)
+    - EMA ``90.0 C`` to ``92.9 C``: ``step_down_floor`` (recovers below ``82.0 C``)
+    - EMA ``>= 93.0 C`` or raw spike ``>= 97.0 C``: ``emergency_released``
+      (pauses AC High Power Mode, keeps fans pinned at max, and auto-recovers
+      once cooled ``< 80.0 C`` continuously for ``30.0 s``)
+    - Sensor failure ``> 10.0 s``: ``emergency_released`` (restores Apple
+      default fans + power mode; auto-recovers after ``10.0 s`` of valid reads)
     """
 
     def __init__(
@@ -1954,14 +2139,28 @@ class OverdriveGovernor:
         step_down_floor_c: float = TEMP_STEP_DOWN_FLOOR_C,
         recover_from_floor_c: float = TEMP_RECOVER_FROM_FLOOR_C,
         emergency_release_c: float = TEMP_EMERGENCY_RELEASE_C,
+        hard_spike_release_c: float = TEMP_HARD_SPIKE_RELEASE_C,
+        emergency_recover_c: float = TEMP_EMERGENCY_RECOVER_C,
+        emergency_recovery_hold_s: float = EMERGENCY_RECOVERY_HOLD_S,
         sensor_failure_timeout_s: float = SENSOR_FAILURE_TIMEOUT_S,
+        sensor_recovery_hold_s: float = SENSOR_RECOVERY_HOLD_S,
+        temp_ema_alpha: float = TEMP_EMA_ALPHA,
         fan_reassert_interval_s: float = FAN_REASSERT_INTERVAL_S,
+        thermal_pressure_reader: Callable[[], str] | None = None,
+        gpu_power_reader: Callable[[], float | None] | None = None,
+        pacing_enabled: bool | None = None,
+        pacing_target_temp_c: float | None = None,
+        pacing_target_gpu_w: float | None = None,
+        pacing_max_ms: float | None = None,
+        marker_path: str | Path | None = None,
+        env: Mapping[str, str] | None = None,
         on_restore: Callable[[str], None] | None = None,
         log: Callable[[str], None] | None = None,
         register_lifecycle_hooks: bool = True,
         platform: str | None = None,
         pin_max_fans: bool = False,
     ) -> None:
+        env_map = os.environ if env is None else env
         self.mode = normalize_overdrive_mode(mode, strict=False)
         self._pin_max_fans = bool(pin_max_fans)
         self._platform = sys.platform if platform is None else platform
@@ -1972,8 +2171,65 @@ class OverdriveGovernor:
         self.step_down_floor_c = float(step_down_floor_c)
         self.recover_from_floor_c = float(recover_from_floor_c)
         self.emergency_release_c = float(emergency_release_c)
+        self.hard_spike_release_c = max(
+            self.emergency_release_c, float(hard_spike_release_c)
+        )
+        self.emergency_recover_c = float(emergency_recover_c)
+        self.emergency_recovery_hold_s = max(0.0, float(emergency_recovery_hold_s))
         self.sensor_failure_timeout_s = float(sensor_failure_timeout_s)
+        self.sensor_recovery_hold_s = max(0.0, float(sensor_recovery_hold_s))
+        alpha = float(temp_ema_alpha)
+        self.temp_ema_alpha = (
+            TEMP_EMA_ALPHA
+            if not math.isfinite(alpha) or alpha <= 0.0
+            else min(1.0, alpha)
+        )
         self._fan_reassert_interval_s = max(5.0, float(fan_reassert_interval_s))
+        self._thermal_pressure_reader = (
+            thermal_pressure_reader or _read_cached_thermal_pressure
+        )
+        self._gpu_power_reader = gpu_power_reader
+        self._pacing_enabled = (
+            bool(pacing_enabled)
+            if pacing_enabled is not None
+            else _env_bool(env_map, THERMAL_PACING_ENV, default=False)
+        )
+        self._pacing_target_temp_c = (
+            max(40.0, min(95.0, float(pacing_target_temp_c)))
+            if pacing_target_temp_c is not None
+            else _env_float(
+                env_map,
+                THERMAL_PACING_TARGET_TEMP_ENV,
+                DEFAULT_PACING_TARGET_TEMP_C,
+                lo=40.0,
+                hi=95.0,
+            )
+        )
+        self._pacing_target_gpu_w = (
+            max(0.0, min(200.0, float(pacing_target_gpu_w)))
+            if pacing_target_gpu_w is not None
+            else _env_float(
+                env_map,
+                THERMAL_PACING_TARGET_GPU_W_ENV,
+                DEFAULT_PACING_TARGET_GPU_W,
+                lo=0.0,
+                hi=200.0,
+            )
+        )
+        self._pacing_max_ms = (
+            _clamp_pacing_ms(pacing_max_ms)
+            if pacing_max_ms is not None
+            else _env_float(
+                env_map,
+                THERMAL_PACING_MAX_MS_ENV,
+                DEFAULT_PACING_MAX_MS,
+                lo=0.0,
+                hi=MAX_PACING_DELAY_MS_HARD_CAP,
+            )
+        )
+        self._marker_path = (
+            Path(marker_path).expanduser() if marker_path is not None else None
+        )
         self._on_restore = on_restore
         self._log = log
         self._register_lifecycle_hooks = bool(register_lifecycle_hooks)
@@ -2024,11 +2280,18 @@ class OverdriveGovernor:
 
         initial_telemetry = self._safe_read_telemetry()
         self._die_temp_c: float | None = initial_telemetry.die_temp_c
+        self._temp_ema_c: float | None = None
+        self._gpu_temp_avg_c: float | None = initial_telemetry.gpu_temp_avg_c
+        self._gpu_power_w: float | None = initial_telemetry.gpu_power_w
+        self._temp_sensor: str | None = initial_telemetry.temp_sensor
         self._fan_rpm: int | None = initial_telemetry.fan_rpm
         self._fan_count: int | None = initial_telemetry.fan_count
         self._fan_min_rpm: int | None = initial_telemetry.fan_min_rpm
         self._fan_max_rpm: int | None = initial_telemetry.fan_max_rpm
+        self._fan_mode: str | None = initial_telemetry.fan_mode
         self._gpu_freq_mhz: int | None = None
+        self._gpu_active_ratio: float | None = None
+        self._thermal_pressure: str = self._safe_read_thermal_pressure()
         self._last_telemetry_at: float | None = self._clock()
 
         self.chassis_class = (
@@ -2054,12 +2317,24 @@ class OverdriveGovernor:
         self._guard_state: str = GUARD_STATE_INACTIVE
         self._active_tier: str = ACTIVE_TIER_STOCK
         self._emergency_cause: str | None = None
+        self._emergency_cool_since: float | None = None
         self._sensor_failure_since: float | None = None
+        self._sensor_valid_since: float | None = None
         self._hw_mutated: bool = False
         self._last_fan_command: str | int | None = None
         self._last_fan_applied_at: float | None = None
         self._cooling_verified: bool = False
+        self._high_power_active: bool = False
         self._restore_invoked: bool = False
+        self._last_transition: dict[str, Any] | None = None
+        self._transition_count: int = 0
+        self._last_eval_ts: float | None = None
+
+        # Stepped inter-round thermal pacing state (lock-free float read).
+        self._pacing_delay_ms: float = 0.0
+        self._pacing_rung: int = 0
+        self._pacing_engaged_count: int = 0
+        self._manual_pacing_override: bool = False
 
     @staticmethod
     def _unavailable_telemetry() -> ThermalTelemetry:
@@ -2092,15 +2367,264 @@ class OverdriveGovernor:
             LOGGER.debug("Overdrive telemetry read failed: %s", exc)
         return self._unavailable_telemetry()
 
+    def _safe_read_thermal_pressure(self) -> str:
+        try:
+            raw = self._thermal_pressure_reader()
+            text = str(raw or "").strip().lower()
+            return text or "unavailable"
+        except Exception:
+            return "unavailable"
+
+    def _safe_read_gpu_power_w(self, telemetry: ThermalTelemetry | None = None) -> float | None:
+        if self._gpu_power_reader is not None:
+            try:
+                val = self._gpu_power_reader()
+                if (
+                    isinstance(val, (int, float))
+                    and not isinstance(val, bool)
+                    and math.isfinite(float(val))
+                    and float(val) >= 0.0
+                ):
+                    return float(val)
+            except Exception:
+                pass
+        if telemetry is not None and telemetry.gpu_power_w is not None:
+            val = telemetry.gpu_power_w
+            if (
+                isinstance(val, (int, float))
+                and not isinstance(val, bool)
+                and math.isfinite(float(val))
+                and float(val) >= 0.0
+            ):
+                return float(val)
+        return None
+
     def _sample_gpu_freq_nonblocking(self) -> int | None:
         sampler = self._gpu_sampler
         if sampler is None:
             return None
         try:
-            freq_mhz, _active = sampler.sample_since_last(pstates=self.pstates)
+            freq_mhz, active_ratio = sampler.sample_since_last(pstates=self.pstates)
+            if active_ratio is not None and math.isfinite(float(active_ratio)):
+                self._gpu_active_ratio = max(0.0, min(1.0, float(active_ratio)))
             return freq_mhz
         except Exception:
             return None
+
+    def pacing_delay_ms(self) -> float:
+        """Lock-free read of this governor's inter-round pacing delay (ms)."""
+        return self._pacing_delay_ms
+
+    def set_pacing_delay_ms(self, ms: float) -> float:
+        """Explicitly set (or clear with ``0.0``) inter-round pacing delay (ms)."""
+        clamped = _clamp_pacing_ms(ms)
+        with self._lock:
+            self._pacing_delay_ms = clamped
+            self._manual_pacing_override = clamped > 0.0
+            if clamped > 0.0:
+                self._pacing_engaged_count += 1
+            else:
+                self._pacing_rung = 0
+            _publish_active_pacing(self, clamped, claim=True)
+        return clamped
+
+    def _apply_auto_pacing_locked(
+        self,
+        smoothed_temp_c: float | None,
+        *,
+        gpu_power_w: float | None,
+        pressure: str,
+        guard_state: str,
+    ) -> float:
+        if self._manual_pacing_override:
+            return self._pacing_delay_ms
+        if (
+            not self._pacing_enabled
+            or self._pacing_max_ms <= 0.0
+            or self.mode == OVERDRIVE_MODE_OFF
+            or not self.supported
+            or guard_state == GUARD_STATE_INACTIVE
+            or (
+                guard_state == GUARD_STATE_EMERGENCY_RELEASED
+                and self._emergency_cause == "sensor_failure"
+            )
+        ):
+            self._pacing_rung = 0
+            self._pacing_delay_ms = 0.0
+            if self.mode != OVERDRIVE_MODE_OFF:
+                _publish_active_pacing(self, 0.0)
+            return 0.0
+
+        target_c = self._pacing_target_temp_c
+        target_w = self._pacing_target_gpu_w
+        release_c = target_c - PACING_RELEASE_HYSTERESIS_C
+
+        temp_cool = smoothed_temp_c is not None and smoothed_temp_c <= release_c
+        power_cool = (
+            target_w <= 0.0
+            or gpu_power_w is None
+            or gpu_power_w <= (target_w * 0.9)
+        )
+        pressure_critical = pressure in ("trapping", "sleeping")
+
+        if (
+            guard_state != GUARD_STATE_EMERGENCY_RELEASED
+            and temp_cool
+            and power_cool
+            and not pressure_critical
+        ):
+            self._pacing_rung = 0
+            self._pacing_delay_ms = 0.0
+            _publish_active_pacing(self, 0.0, claim=self._started)
+            return 0.0
+
+        temp_rung = 0
+        if (
+            guard_state == GUARD_STATE_EMERGENCY_RELEASED
+            and self._emergency_cause == "overtemp_emergency"
+            and (smoothed_temp_c is None or smoothed_temp_c > release_c)
+        ):
+            temp_rung = 4
+        elif smoothed_temp_c is not None:
+            delta_c = smoothed_temp_c - target_c
+            for idx in range(len(_PACING_TEMP_OFFSETS_C), 0, -1):
+                if delta_c >= _PACING_TEMP_OFFSETS_C[idx - 1]:
+                    temp_rung = idx
+                    break
+
+        pressure_rung = 0
+        if pressure_critical:
+            pressure_rung = 4
+        elif pressure == "heavy":
+            if smoothed_temp_c is None or smoothed_temp_c > release_c:
+                pressure_rung = 2
+        elif pressure == "moderate":
+            if smoothed_temp_c is not None and (smoothed_temp_c - target_c) >= -3.0:
+                pressure_rung = 1
+
+        power_rung = 0
+        if target_w > 0.0 and gpu_power_w is not None and gpu_power_w > target_w:
+            excess_w = gpu_power_w - target_w
+            for idx in range(len(_PACING_POWER_OFFSETS_W), 0, -1):
+                if excess_w > _PACING_POWER_OFFSETS_W[idx - 1]:
+                    power_rung = idx
+                    break
+
+        desired_rung = max(temp_rung, pressure_rung, power_rung)
+        prev_rung = self._pacing_rung
+        if desired_rung >= prev_rung:
+            next_rung = desired_rung
+        else:
+            # Hysteresis when stepping down between warm rungs (immediate drop
+            # to 0.0 already occurred above once cooled <= target - 4.0 C).
+            next_rung = prev_rung
+            while next_rung > desired_rung:
+                entry_c = target_c + _PACING_TEMP_OFFSETS_C[next_rung - 1]
+                temp_below = (
+                    smoothed_temp_c is None
+                    or smoothed_temp_c <= (entry_c - PACING_STEP_DOWN_HYSTERESIS_C)
+                )
+                if temp_below and pressure_rung < next_rung and power_rung < next_rung:
+                    next_rung -= 1
+                else:
+                    break
+
+        self._pacing_rung = next_rung
+        raw_ms = round(self._pacing_max_ms * _PACING_RUNG_FRACTIONS[next_rung], 2)
+        delay_ms = _clamp_pacing_ms(raw_ms, cap=self._pacing_max_ms)
+        self._pacing_delay_ms = delay_ms
+        if delay_ms > 0.0:
+            self._pacing_engaged_count += 1
+        _publish_active_pacing(self, delay_ms, claim=self._started or delay_ms > 0.0)
+        return delay_ms
+
+    def _fans_pinned_max_locked(self) -> bool:
+        if self._last_fan_command == "max":
+            return True
+        if (
+            self._fan_mode == "manual"
+            and self._fan_max_rpm is not None
+            and self._fan_max_rpm > 0
+            and self._fan_rpm is not None
+            and self._fan_rpm >= int(round(self._fan_max_rpm * 0.85))
+        ):
+            return True
+        return False
+
+    def _guard_level_and_label_locked(self, fans_pinned_max: bool) -> tuple[str, str]:
+        state = self._guard_state
+        if state == GUARD_STATE_INACTIVE:
+            if self.mode == OVERDRIVE_MODE_OFF:
+                return ("inactive", "Off")
+            if not self.supported:
+                return ("inactive", "Telemetry only")
+            return ("inactive", "Inactive")
+        if state == GUARD_STATE_NORMAL:
+            return ("nominal", "Active")
+        if state == GUARD_STATE_STEP_DOWN_MID:
+            return ("stepped_down", "Stepped down to Mid (High Power paused)")
+        if state == GUARD_STATE_STEP_DOWN_FLOOR:
+            return ("stepped_down", "Stepped down to Floor (Fans holding Max)")
+        if state == GUARD_STATE_EMERGENCY_RELEASED:
+            if self._emergency_cause == "sensor_failure":
+                return ("tripped", "Sensor timeout - Back on Apple's defaults")
+            if fans_pinned_max:
+                return (
+                    "high_power_paused_max_fans",
+                    f"High Power paused (>={self.emergency_release_c:.0f} C) - Fans holding Max",
+                )
+            return ("tripped", "High Power paused - Back on Apple's defaults")
+        return ("unknown", state.replace("_", " "))
+
+    def _recovery_countdown_locked(self, now: float) -> float | None:
+        if self._guard_state != GUARD_STATE_EMERGENCY_RELEASED:
+            return None
+        ref_now = (
+            max(now, self._last_eval_ts)
+            if self._last_eval_ts is not None
+            else now
+        )
+        if self._emergency_cause == "overtemp_emergency":
+            if self._emergency_cool_since is None:
+                return None
+            elapsed = max(0.0, ref_now - self._emergency_cool_since)
+            return round(
+                max(0.0, min(self.emergency_recovery_hold_s, self.emergency_recovery_hold_s - elapsed)),
+                1,
+            )
+        if self._emergency_cause == "sensor_failure":
+            if self._sensor_valid_since is None:
+                return None
+            elapsed = max(0.0, ref_now - self._sensor_valid_since)
+            return round(
+                max(0.0, min(self.sensor_recovery_hold_s, self.sensor_recovery_hold_s - elapsed)),
+                1,
+            )
+        return None
+
+    def _record_transition_locked(
+        self,
+        *,
+        prev_state: str,
+        next_state: str,
+        ts: float,
+        raw_temp_c: float | None,
+        cause: str,
+        pressure: str,
+    ) -> None:
+        self._transition_count += 1
+        self._last_transition = {
+            "from": prev_state,
+            "to": next_state,
+            "at": round(float(ts), 3),
+            "raw_temp_c": round(raw_temp_c, 2) if raw_temp_c is not None else None,
+            "ema_temp_c": (
+                round(self._temp_ema_c, 2) if self._temp_ema_c is not None else None
+            ),
+            "cause": cause,
+            "fans_pinned_max": self._fans_pinned_max_locked(),
+            "thermal_pressure": pressure,
+        }
 
     def _assess_capability(self) -> tuple[bool, str, str | None]:
         if self._platform != "darwin":
@@ -2229,6 +2753,9 @@ class OverdriveGovernor:
             self._last_fan_applied_at = ts
             if target != "auto":
                 self._hw_mutated = True
+                self._fan_mode = "manual"
+            else:
+                self._fan_mode = "auto"
         return ok
 
     def _cooling_rpm_floor(self) -> int:
@@ -2252,6 +2779,12 @@ class OverdriveGovernor:
             self._fan_min_rpm = telemetry.fan_min_rpm
         if telemetry.fan_max_rpm is not None:
             self._fan_max_rpm = telemetry.fan_max_rpm
+        if telemetry.fan_mode is not None:
+            self._fan_mode = telemetry.fan_mode
+        if telemetry.gpu_temp_avg_c is not None:
+            self._gpu_temp_avg_c = telemetry.gpu_temp_avg_c
+        if telemetry.temp_sensor is not None:
+            self._temp_sensor = telemetry.temp_sensor
 
         if telemetry.fan_count == 0:
             return (
@@ -2293,6 +2826,7 @@ class OverdriveGovernor:
                 # AND live tachometer telemetry proves physical fans are spinning.
                 if not self._apply_fan_target_locked("max", now=now):
                     self._cooling_verified = False
+                    self._high_power_active = False
                     self._power_mode.restore()
                     self.reason = (
                         "Fan max command failed; withheld AC High Power Mode."
@@ -2301,12 +2835,14 @@ class OverdriveGovernor:
                     cooling_ok, cooling_reason = self._verify_cooling_active_locked()
                     if not cooling_ok:
                         self._cooling_verified = False
+                        self._high_power_active = False
                         self._power_mode.restore()
                         self.reason = cooling_reason
                         self._emit(f"[overdrive] {cooling_reason}")
                     else:
                         self._cooling_verified = True
                         pm_ok = self._power_mode.enable_high_power_mode()
+                        self._high_power_active = bool(pm_ok)
                         pm_err = getattr(self._power_mode, "last_error", None)
                         if not pm_ok and pm_err:
                             self.reason = pm_err
@@ -2316,19 +2852,23 @@ class OverdriveGovernor:
                                 "fan max command failed",
                                 "tachometer",
                                 "recovery journal",
+                                "recovered from thermal cutoff",
                             )
                         ):
                             self.reason = None
             elif self._pin_max_fans:
+                self._high_power_active = False
                 if not self._apply_fan_target_locked("max", now=now):
                     self.reason = "Fan max command failed."
             else:
+                self._high_power_active = False
                 rpm = self._balanced_rpm_for_fraction(BALANCED_NORMAL_FAN_FRACTION)
                 if not self._apply_fan_target_locked(rpm, now=now):
                     self.reason = f"Balanced fan command ({rpm} RPM) failed."
         elif guard_state == GUARD_STATE_STEP_DOWN_MID:
             # Release High Power Mode boost to shed heat while keeping strong cooling.
             self._cooling_verified = False
+            self._high_power_active = False
             self._power_mode.restore()
             if self.mode == OVERDRIVE_MODE_MAX or self._pin_max_fans:
                 if not self._apply_fan_target_locked("max", now=now):
@@ -2340,6 +2880,7 @@ class OverdriveGovernor:
         elif guard_state == GUARD_STATE_STEP_DOWN_FLOOR:
             # Release aggressive overdrive boost and hold protective cooling.
             self._cooling_verified = False
+            self._high_power_active = False
             self._power_mode.restore()
             if not self._apply_fan_target_locked("max", now=now):
                 self.reason = "Fan max command failed at thermal floor."
@@ -2353,6 +2894,7 @@ class OverdriveGovernor:
     ) -> None:
         """Restore saved power mode and (unless holding protective cooling) Apple default fans."""
         self._cooling_verified = False
+        self._high_power_active = False
         if restore_fans and (
             self._hw_mutated or emergency or self._last_fan_command not in (None, "auto")
         ):
@@ -2365,6 +2907,7 @@ class OverdriveGovernor:
                 self._last_fan_command = "auto"
                 self._last_fan_applied_at = None
                 self._hw_mutated = False
+                self._fan_mode = "auto"
             else:
                 # Preserve _last_fan_command and _hw_mutated so subsequent stop/retry
                 # attempts re-issue auto-restore, and surface the failure in /health.
@@ -2468,8 +3011,16 @@ class OverdriveGovernor:
             self._guard_state = GUARD_STATE_INACTIVE
             self._active_tier = ACTIVE_TIER_STOCK
             self._emergency_cause = None
+            self._emergency_cool_since = None
             self._sensor_failure_since = None
+            self._sensor_valid_since = None
+            self._temp_ema_c = None
             self._cooling_verified = False
+            self._high_power_active = False
+            self._pacing_delay_ms = 0.0
+            self._pacing_rung = 0
+            self._manual_pacing_override = False
+            _publish_active_pacing(self, 0.0, claim=True)
             self.reason = None
 
             # Evaluate initial temperature immediately before starting poll loop.
@@ -2495,8 +3046,35 @@ class OverdriveGovernor:
             )
             return True
 
-    def stop(self, *, reason: str = "stop") -> None:
-        """Stop the governor thread and restore Apple default fan & power settings."""
+    def _should_preserve_fans_for_reload_locked(
+        self, preserve_max_fans: bool | None
+    ) -> bool:
+        if preserve_max_fans is not None:
+            return bool(preserve_max_fans)
+        if self._last_fan_command != "max":
+            return False
+        if self._fan_setter is not _default_fan_setter and self._marker_path is None:
+            return False
+        try:
+            from mtplx import thermal as _thermal
+
+            return _thermal.has_active_reload_handoff(marker_path=self._marker_path)
+        except Exception:
+            return False
+
+    def stop(
+        self,
+        *,
+        reason: str = "stop",
+        preserve_max_fans: bool | None = None,
+    ) -> None:
+        """Stop the governor thread and restore Apple default fan & power settings.
+
+        When a reload handoff token is active in ``max-active.json`` (or
+        ``preserve_max_fans=True``), skips resetting fans to ``auto`` so a
+        model/mode reload staying in ``max``/``overdrive`` avoids a ~2.7s hot
+        cooling dip.
+        """
         thread: threading.Thread | None = None
         with self._lock:
             self._stop_event.set()
@@ -2506,12 +3084,26 @@ class OverdriveGovernor:
             thread.join(timeout=2.0)
 
         with self._lock:
+            self._pacing_delay_ms = 0.0
+            self._pacing_rung = 0
+            self._manual_pacing_override = False
+            _release_active_pacing(self)
+            keep_fans = self._should_preserve_fans_for_reload_locked(preserve_max_fans)
             if self._hw_mutated or self._last_fan_command not in (None, "auto"):
-                self._execute_restore_locked(reason, emergency=False)
+                if keep_fans:
+                    self._emit(
+                        f"[overdrive] preserving max fans across reload handoff ({reason})"
+                    )
+                    self._execute_restore_locked(
+                        reason, emergency=False, restore_fans=False
+                    )
+                else:
+                    self._execute_restore_locked(reason, emergency=False)
             else:
                 self._power_mode.restore()
             self._uninstall_lifecycle_hooks_locked()
             self._cooling_verified = False
+            self._high_power_active = False
             if self._guard_state != GUARD_STATE_EMERGENCY_RELEASED:
                 self._guard_state = GUARD_STATE_INACTIVE
                 self._active_tier = ACTIVE_TIER_STOCK
@@ -2532,6 +3124,8 @@ class OverdriveGovernor:
     def _refresh_passive_locked(self) -> None:
         telemetry = self._safe_read_telemetry()
         self._die_temp_c = telemetry.die_temp_c
+        self._gpu_temp_avg_c = telemetry.gpu_temp_avg_c
+        self._temp_sensor = telemetry.temp_sensor
         self._fan_rpm = telemetry.fan_rpm
         if telemetry.fan_count is not None:
             self._fan_count = telemetry.fan_count
@@ -2539,45 +3133,176 @@ class OverdriveGovernor:
             self._fan_min_rpm = telemetry.fan_min_rpm
         if telemetry.fan_max_rpm is not None:
             self._fan_max_rpm = telemetry.fan_max_rpm
+        if telemetry.fan_mode is not None:
+            self._fan_mode = telemetry.fan_mode
+        power_w = self._safe_read_gpu_power_w(telemetry)
+        if power_w is not None:
+            self._gpu_power_w = power_w
+        self._thermal_pressure = self._safe_read_thermal_pressure()
         freq = self._freq_reader()
         if freq is not None:
             self._gpu_freq_mhz = int(freq)
         self._last_telemetry_at = self._clock()
+
+    def _update_ema_locked(self, raw_temp_c: float) -> float:
+        if self._temp_ema_c is None:
+            self._temp_ema_c = raw_temp_c
+        else:
+            alpha = self.temp_ema_alpha
+            self._temp_ema_c = (alpha * raw_temp_c) + ((1.0 - alpha) * self._temp_ema_c)
+        return self._temp_ema_c
 
     def evaluate_temperature(
         self,
         die_temp_c: float | None,
         *,
         now: float | None = None,
+        gpu_power_w: float | None = None,
+        thermal_pressure: str | None = None,
     ) -> str:
         """Advance the closed-loop thermal state machine by one temperature reading.
 
-        Enforces all hard safety cutoffs and hysteresis bands deterministically.
-        Returns the resulting ``thermal_guard_state``.
+        Uses EMA smoothing (``alpha ~ 0.3``) plus an immediate hard raw spike
+        cutoff (``>= 97.0 C``), and auto-recovers cleanly from
+        ``emergency_released`` once cooled ``< 80.0 C`` continuously for
+        ``30.0 s`` (or after ``10.0 s`` of valid readings following
+        ``sensor_failure``). Returns the resulting ``thermal_guard_state``.
         """
 
         ts = self._clock() if now is None else float(now)
         with self._lock:
+            self._last_eval_ts = ts
             if self.mode == OVERDRIVE_MODE_OFF or not self.supported:
                 self._guard_state = GUARD_STATE_INACTIVE
                 self._active_tier = ACTIVE_TIER_STOCK
+                self._apply_auto_pacing_locked(
+                    None,
+                    gpu_power_w=None,
+                    pressure="unavailable",
+                    guard_state=GUARD_STATE_INACTIVE,
+                )
                 return self._guard_state
 
-            # Once emergency-released, remain latched until explicit restart.
-            # On overtemp_emergency, keep High Power Mode released while
-            # continuing periodic verified "max" fan reassertion so a long
-            # inference never outlasts manual SMC fan hold at peak heat.
+            pressure = (
+                str(thermal_pressure).strip().lower()
+                if thermal_pressure is not None
+                else self._safe_read_thermal_pressure()
+            )
+            self._thermal_pressure = pressure
+            if (
+                gpu_power_w is not None
+                and isinstance(gpu_power_w, (int, float))
+                and not isinstance(gpu_power_w, bool)
+                and math.isfinite(float(gpu_power_w))
+                and float(gpu_power_w) >= 0.0
+            ):
+                self._gpu_power_w = float(gpu_power_w)
+            effective_power_w = self._gpu_power_w
+
+            # Validate reading: None / bool / NaN / inf / out-of-range counts as sensor failure.
+            valid_temp = (
+                die_temp_c is not None
+                and not isinstance(die_temp_c, bool)
+                and isinstance(die_temp_c, (int, float))
+                and math.isfinite(float(die_temp_c))
+                and 0.0 <= float(die_temp_c) <= 150.0
+            )
+
+            # Handle emergency_released with clean continuous auto-recovery
+            # instead of permanently latching until server restart.
             if self._guard_state == GUARD_STATE_EMERGENCY_RELEASED:
                 self._active_tier = ACTIVE_TIER_STOCK
-                if (
-                    die_temp_c is not None
-                    and isinstance(die_temp_c, (int, float))
-                    and math.isfinite(float(die_temp_c))
-                    and 0.0 <= float(die_temp_c) <= 150.0
-                ):
-                    self._die_temp_c = float(die_temp_c)
                 if self._emergency_cause == "overtemp_emergency":
                     self._power_mode.restore()
+                    self._high_power_active = False
+                    if not valid_temp:
+                        self._die_temp_c = None
+                        self._emergency_cool_since = None
+                        if self._sensor_failure_since is None:
+                            self._sensor_failure_since = ts
+                        elif (ts - self._sensor_failure_since) > self.sensor_failure_timeout_s:
+                            self._emergency_cause = "sensor_failure"
+                            self._temp_ema_c = None
+                            self._sensor_valid_since = None
+                            self.reason = (
+                                f"Thermal sensor read failure exceeded {self.sensor_failure_timeout_s:g}s; "
+                                "restored Apple default thermal control."
+                            )
+                            self._emit(f"[overdrive] EMERGENCY SENSOR TIMEOUT: {self.reason}")
+                            self._restore_invoked = False
+                            self._execute_restore_locked(
+                                "sensor_failure", emergency=True, restore_fans=True
+                            )
+                            self._record_transition_locked(
+                                prev_state=GUARD_STATE_EMERGENCY_RELEASED,
+                                next_state=GUARD_STATE_EMERGENCY_RELEASED,
+                                ts=ts,
+                                raw_temp_c=None,
+                                cause="sensor_failure",
+                                pressure=pressure,
+                            )
+                            self._apply_auto_pacing_locked(
+                                None,
+                                gpu_power_w=effective_power_w,
+                                pressure=pressure,
+                                guard_state=GUARD_STATE_EMERGENCY_RELEASED,
+                            )
+                            return self._guard_state
+                    else:
+                        raw_temp = float(die_temp_c)
+                        self._die_temp_c = raw_temp
+                        self._sensor_failure_since = None
+                        smoothed = self._update_ema_locked(raw_temp)
+                        cooled_below = (
+                            raw_temp < self.emergency_recover_c
+                            and pressure not in ("trapping", "sleeping")
+                        )
+                        if cooled_below:
+                            if self._emergency_cool_since is None:
+                                self._emergency_cool_since = ts
+                            cool_elapsed = ts - self._emergency_cool_since
+                            if cool_elapsed >= self.emergency_recovery_hold_s:
+                                # Continuous cooling proven: auto-recover safely
+                                # via step_down_floor (fans stay max, next cool
+                                # tick promotes smoothly back to normal).
+                                self._guard_state = GUARD_STATE_STEP_DOWN_FLOOR
+                                self._active_tier = self._tier_for_guard_state(
+                                    GUARD_STATE_STEP_DOWN_FLOOR
+                                )
+                                self._emergency_cause = None
+                                self._emergency_cool_since = None
+                                self._restore_invoked = False
+                                self._temp_ema_c = min(smoothed, raw_temp)
+                                self.reason = (
+                                    f"Recovered from thermal cutoff after {cool_elapsed:.0f}s "
+                                    f"below {self.emergency_recover_c:.1f} C; stepping up via floor."
+                                )
+                                self._emit(
+                                    f"[overdrive] thermal guard auto-recovery "
+                                    f"emergency_released -> step_down_floor "
+                                    f"(raw={raw_temp:.1f} C, held={cool_elapsed:.1f}s)"
+                                )
+                                self._apply_controls_for_state_locked(
+                                    GUARD_STATE_STEP_DOWN_FLOOR, now=ts
+                                )
+                                self._record_transition_locked(
+                                    prev_state=GUARD_STATE_EMERGENCY_RELEASED,
+                                    next_state=GUARD_STATE_STEP_DOWN_FLOOR,
+                                    ts=ts,
+                                    raw_temp_c=raw_temp,
+                                    cause="overtemp_auto_recovery",
+                                    pressure=pressure,
+                                )
+                                self._apply_auto_pacing_locked(
+                                    self._temp_ema_c,
+                                    gpu_power_w=effective_power_w,
+                                    pressure=pressure,
+                                    guard_state=GUARD_STATE_STEP_DOWN_FLOOR,
+                                )
+                                return self._guard_state
+                        else:
+                            self._emergency_cool_since = None
+
                     needs_reassert = (
                         self._last_fan_command != "max"
                         or self._last_fan_applied_at is None
@@ -2585,15 +3310,46 @@ class OverdriveGovernor:
                     )
                     if needs_reassert:
                         self._apply_fan_target_locked("max", now=ts)
-                return self._guard_state
+                    self._apply_auto_pacing_locked(
+                        self._temp_ema_c,
+                        gpu_power_w=effective_power_w,
+                        pressure=pressure,
+                        guard_state=GUARD_STATE_EMERGENCY_RELEASED,
+                    )
+                    return self._guard_state
 
-            # Validate reading: None / NaN / inf / out-of-range counts as sensor failure.
-            valid_temp = (
-                die_temp_c is not None
-                and isinstance(die_temp_c, (int, float))
-                and math.isfinite(float(die_temp_c))
-                and 0.0 <= float(die_temp_c) <= 150.0
-            )
+                if self._emergency_cause == "sensor_failure":
+                    self._apply_auto_pacing_locked(
+                        None,
+                        gpu_power_w=effective_power_w,
+                        pressure=pressure,
+                        guard_state=GUARD_STATE_EMERGENCY_RELEASED,
+                    )
+                    if not valid_temp:
+                        self._die_temp_c = None
+                        self._sensor_valid_since = None
+                        return self._guard_state
+                    raw_temp = float(die_temp_c)
+                    self._die_temp_c = raw_temp
+                    if self._sensor_valid_since is None:
+                        self._sensor_valid_since = ts
+                        return self._guard_state
+                    if (ts - self._sensor_valid_since) < self.sensor_recovery_hold_s:
+                        return self._guard_state
+                    # Valid sensor readings resumed continuously for 10s: re-arm.
+                    self._emergency_cause = None
+                    self._sensor_valid_since = None
+                    self._sensor_failure_since = None
+                    self._restore_invoked = False
+                    self._temp_ema_c = None
+                    self.reason = None
+                    self._emit(
+                        f"[overdrive] sensor recovered after {self.sensor_recovery_hold_s:g}s; "
+                        f"re-entering closed-loop control (raw={raw_temp:.1f} C)"
+                    )
+                else:
+                    return self._guard_state
+
             if not valid_temp:
                 self._die_temp_c = None
                 if self._sensor_failure_since is None:
@@ -2602,41 +3358,72 @@ class OverdriveGovernor:
                         "[overdrive] thermal sensor read missing; starting fail-safe timer"
                     )
                 elif (ts - self._sensor_failure_since) > self.sensor_failure_timeout_s:
+                    prev_for_receipt = self._guard_state
                     self._guard_state = GUARD_STATE_EMERGENCY_RELEASED
                     self._active_tier = ACTIVE_TIER_STOCK
                     self._emergency_cause = "sensor_failure"
+                    self._emergency_cool_since = None
+                    self._sensor_valid_since = None
+                    self._temp_ema_c = None
                     self.reason = (
                         f"Thermal sensor read failure exceeded {self.sensor_failure_timeout_s:g}s; "
                         "restored Apple default thermal control."
                     )
                     self._emit(f"[overdrive] EMERGENCY RELEASE: {self.reason}")
                     self._execute_restore_locked("sensor_failure", emergency=True)
+                    self._record_transition_locked(
+                        prev_state=prev_for_receipt,
+                        next_state=GUARD_STATE_EMERGENCY_RELEASED,
+                        ts=ts,
+                        raw_temp_c=None,
+                        cause="sensor_failure",
+                        pressure=pressure,
+                    )
+                    self._apply_auto_pacing_locked(
+                        None,
+                        gpu_power_w=effective_power_w,
+                        pressure=pressure,
+                        guard_state=GUARD_STATE_EMERGENCY_RELEASED,
+                    )
                 return self._guard_state
 
-            temp = float(die_temp_c)
-            self._die_temp_c = temp
+            raw_temp = float(die_temp_c)
+            self._die_temp_c = raw_temp
             self._sensor_failure_since = None
+            smoothed = self._update_ema_locked(raw_temp)
 
             raw_prev_state = self._guard_state
             prev_state = (
                 GUARD_STATE_NORMAL
-                if raw_prev_state == GUARD_STATE_INACTIVE
+                if raw_prev_state in (GUARD_STATE_INACTIVE, GUARD_STATE_EMERGENCY_RELEASED)
                 else raw_prev_state
             )
 
-            # 1. Hard emergency cutoff (>= 93.0°C).
-            # Release AC High Power Mode immediately, and hold protective max cooling
-            # rather than dropping fans to `auto` (which causes a 2-3s fan shutoff on
-            # Apple Silicon SMC while thermalmonitord re-evaluates right at peak heat).
-            # Fans return to Apple `auto` on server stop() or sensor failure.
-            if temp >= self.emergency_release_c:
+            # 1. Hard raw spike cutoff (>= 97.0 C immediate) or sustained EMA cutoff (>= 93.0 C).
+            # Pauses AC High Power Mode while holding protective max cooling so
+            # fans never spin down to idle at peak heat. Auto-recovers once
+            # cooled < 80.0 C continuously for 30.0 s.
+            hard_spike = raw_temp >= self.hard_spike_release_c
+            ema_overtemp = smoothed >= self.emergency_release_c
+            if hard_spike or ema_overtemp:
                 self._guard_state = GUARD_STATE_EMERGENCY_RELEASED
                 self._active_tier = ACTIVE_TIER_STOCK
                 self._emergency_cause = "overtemp_emergency"
-                self.reason = (
-                    f"Emergency thermal cutoff at {temp:.1f}°C "
-                    f"(>= {self.emergency_release_c:.1f}°C); released High Power Mode and held max cooling."
-                )
+                self._emergency_cool_since = None
+                if hard_spike and not ema_overtemp:
+                    trip_cause = "hard_spike_emergency"
+                    self.reason = (
+                        f"Hard spike thermal cutoff at {raw_temp:.1f} C raw "
+                        f"(>= {self.hard_spike_release_c:.1f} C, ema={smoothed:.1f} C); "
+                        "High Power Mode paused, fans holding max."
+                    )
+                else:
+                    trip_cause = "overtemp_emergency"
+                    self.reason = (
+                        f"Thermal cutoff at {smoothed:.1f} C EMA "
+                        f"(raw={raw_temp:.1f} C, >= {self.emergency_release_c:.1f} C); "
+                        "High Power Mode paused, fans holding max."
+                    )
                 self._emit(f"[overdrive] EMERGENCY RELEASE: {self.reason}")
                 self._apply_fan_target_locked("max", now=ts)
                 self._execute_restore_locked(
@@ -2644,23 +3431,37 @@ class OverdriveGovernor:
                     emergency=True,
                     restore_fans=False,
                 )
+                self._record_transition_locked(
+                    prev_state=raw_prev_state,
+                    next_state=GUARD_STATE_EMERGENCY_RELEASED,
+                    ts=ts,
+                    raw_temp_c=raw_temp,
+                    cause=trip_cause,
+                    pressure=pressure,
+                )
+                self._apply_auto_pacing_locked(
+                    smoothed,
+                    gpu_power_w=effective_power_w,
+                    pressure=pressure,
+                    guard_state=GUARD_STATE_EMERGENCY_RELEASED,
+                )
                 return self._guard_state
 
-            # 2. Step-down floor (>= 90.0°C) with hysteresis recovery (< 82.0°C).
-            if temp >= self.step_down_floor_c:
+            # 2. Step-down floor (EMA >= 90.0 C) with hysteresis recovery (< 82.0 C).
+            if smoothed >= self.step_down_floor_c:
                 next_state = GUARD_STATE_STEP_DOWN_FLOOR
             elif prev_state == GUARD_STATE_STEP_DOWN_FLOOR:
-                if temp < self.recover_from_mid_c:
+                if smoothed < self.recover_from_mid_c:
                     next_state = GUARD_STATE_NORMAL
-                elif temp < self.recover_from_floor_c:
+                elif smoothed < self.recover_from_floor_c:
                     next_state = GUARD_STATE_STEP_DOWN_MID
                 else:
                     next_state = GUARD_STATE_STEP_DOWN_FLOOR
-            # 3. Step-down mid (>= 85.0°C) with hysteresis recovery (< 80.0°C).
-            elif temp >= self.step_down_mid_c:
+            # 3. Step-down mid (EMA >= 85.0 C) with hysteresis recovery (< 80.0 C).
+            elif smoothed >= self.step_down_mid_c:
                 next_state = GUARD_STATE_STEP_DOWN_MID
             elif prev_state == GUARD_STATE_STEP_DOWN_MID:
-                if temp < self.recover_from_mid_c:
+                if smoothed < self.recover_from_mid_c:
                     next_state = GUARD_STATE_NORMAL
                 else:
                     next_state = GUARD_STATE_STEP_DOWN_MID
@@ -2670,19 +3471,36 @@ class OverdriveGovernor:
             self._guard_state = next_state
             self._active_tier = self._tier_for_guard_state(next_state)
             if next_state != raw_prev_state:
+                if (
+                    next_state == GUARD_STATE_NORMAL
+                    and self.reason
+                    and "recovered from thermal cutoff" in self.reason.lower()
+                ):
+                    self.reason = None
                 self._emit(
                     f"[overdrive] thermal guard transition {raw_prev_state} -> {next_state} "
-                    f"(die_temp_c={temp:.1f}°C, active_tier={self._active_tier})"
+                    f"(ema={smoothed:.1f} C, raw={raw_temp:.1f} C, active_tier={self._active_tier})"
                 )
                 self._apply_controls_for_state_locked(next_state, now=ts)
+                transition_cause = (
+                    "sensor_auto_recovery"
+                    if raw_prev_state == GUARD_STATE_EMERGENCY_RELEASED
+                    else "thermal_hysteresis"
+                )
+                self._record_transition_locked(
+                    prev_state=raw_prev_state,
+                    next_state=next_state,
+                    ts=ts,
+                    raw_temp_c=raw_temp,
+                    cause=transition_cause,
+                    pressure=pressure,
+                )
             elif next_state in (
                 GUARD_STATE_NORMAL,
                 GUARD_STATE_STEP_DOWN_MID,
                 GUARD_STATE_STEP_DOWN_FLOOR,
             ):
                 if self._last_fan_command in (None, "auto"):
-                    # Retry applying state controls if a prior fan command failed
-                    # (e.g. cooling failed and withheld High Power Mode).
                     self._apply_controls_for_state_locked(next_state, now=ts)
                 elif (
                     next_state == GUARD_STATE_NORMAL
@@ -2698,17 +3516,19 @@ class OverdriveGovernor:
                         )
                     )
                 ):
-                    # Re-verify live tachometer cooling when waiting for fan
-                    # spin-up, when live RPM dropped below floor, or on periodic
-                    # manual SMC hold reassertion.
                     self._apply_controls_for_state_locked(next_state, now=ts)
                 elif (
                     self._last_fan_applied_at is not None
                     and (ts - self._last_fan_applied_at) >= self._fan_reassert_interval_s
                 ):
-                    # Keep manual SMC fan hold alive past macOS thermalmonitord's
-                    # ~3-minute auto-revert timeout without cycling fan RPM.
                     self._apply_fan_target_locked(self._last_fan_command, now=ts)
+
+            self._apply_auto_pacing_locked(
+                smoothed,
+                gpu_power_w=effective_power_w,
+                pressure=pressure,
+                guard_state=next_state,
+            )
             return self._guard_state
 
     def poll_once(self, *, now: float | None = None) -> dict[str, Any]:
@@ -2717,18 +3537,25 @@ class OverdriveGovernor:
         with self._lock:
             self._refresh_passive_locked()
             if self.mode != OVERDRIVE_MODE_OFF and self.supported:
-                self.evaluate_temperature(self._die_temp_c, now=ts)
+                self.evaluate_temperature(
+                    self._die_temp_c,
+                    now=ts,
+                    gpu_power_w=self._gpu_power_w,
+                    thermal_pressure=self._thermal_pressure,
+                )
             return self.health_payload(refresh_if_stale=False)
 
     def health_payload(self, *, refresh_if_stale: bool = True) -> dict[str, Any]:
         """Return the ``/health`` ``overdrive`` JSON payload (non-blocking).
 
-        Field-for-field compatible with the macOS app's ``OverdriveHealth`` struct.
+        Preserves all legacy ``OverdriveHealth`` keys and adds truthful read-only
+        DVFS posture, recovery countdown, fan-hold state, thermal pressure, state
+        transition receipt, and stepped thermal pacing telemetry.
         """
 
         with self._lock:
+            now = self._clock()
             if refresh_if_stale and self._thread is None:
-                now = self._clock()
                 stale = (
                     self._last_telemetry_at is None
                     or (now - self._last_telemetry_at) >= PASSIVE_TELEMETRY_TTL_S
@@ -2740,6 +3567,15 @@ class OverdriveGovernor:
                 )
                 if stale:
                     self._refresh_passive_locked()
+            fans_pinned_max = self._fans_pinned_max_locked()
+            guard_level, guard_status_label = self._guard_level_and_label_locked(
+                fans_pinned_max
+            )
+            reassert_age_s = (
+                round(max(0.0, now - self._last_fan_applied_at), 1)
+                if self._last_fan_applied_at is not None
+                else None
+            )
             return {
                 "mode": self.mode,
                 "active_tier": self._active_tier,
@@ -2750,12 +3586,53 @@ class OverdriveGovernor:
                 "die_temp_c": (
                     round(self._die_temp_c, 1) if self._die_temp_c is not None else None
                 ),
+                "die_temp_ema_c": (
+                    round(self._temp_ema_c, 1) if self._temp_ema_c is not None else None
+                ),
+                "gpu_temp_avg_c": (
+                    round(self._gpu_temp_avg_c, 1)
+                    if self._gpu_temp_avg_c is not None
+                    else None
+                ),
+                "temp_sensor": self._temp_sensor,
+                "gpu_active_residency_pct": (
+                    round(self._gpu_active_ratio * 100.0, 1)
+                    if self._gpu_active_ratio is not None
+                    else None
+                ),
+                "gpu_power_w": (
+                    round(self._gpu_power_w, 2)
+                    if self._gpu_power_w is not None
+                    else None
+                ),
                 "fan_rpm": self._fan_rpm,
+                "fan_max_rpm": self._fan_max_rpm,
+                "fan_mode": self._fan_mode,
+                "fans_pinned_max": fans_pinned_max,
+                "last_fan_reassert_age_s": reassert_age_s,
                 "thermal_guard_state": self._guard_state,
+                "guard_level": guard_level,
+                "guard_status_label": guard_status_label,
+                "emergency_cause": self._emergency_cause,
+                "recovery_countdown_s": self._recovery_countdown_locked(now),
+                "thermal_pressure": self._thermal_pressure,
+                "high_power_mode_active": bool(
+                    self._high_power_active and self._guard_state == GUARD_STATE_NORMAL
+                ),
+                "clock_control": CLOCK_CONTROL_READ_ONLY,
                 "control_mode": self.control_mode,
                 "chassis_class": self.chassis_class,
                 "supported": bool(self.supported),
                 "reason": self.reason,
+                "last_transition": (
+                    dict(self._last_transition)
+                    if self._last_transition is not None
+                    else None
+                ),
+                "transition_count": self._transition_count,
+                "pacing_enabled": bool(self._pacing_enabled),
+                "pacing_delay_ms": round(float(self._pacing_delay_ms), 3),
+                "pacing_engaged_count": int(self._pacing_engaged_count),
             }
 
 

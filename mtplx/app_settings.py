@@ -14,7 +14,8 @@ clobbers macOS app settings.
 Shared cross-surface keys managed by both the app and CLI:
 - ``hidden_models: list[str]`` (default ``[]``)
 - ``model_order: list[str]`` (default ``[]``)
-- ``overdrive_mode: str`` (default ``"off"``, enum ``"off" | "balanced" | "max"``)
+- ``fan_mode: str`` (default ``"default"``, enum ``"default" | "smart" | "max" | "overdrive"``)
+- ``overdrive_mode: str`` (legacy alias, default ``"off"``, enum ``"off" | "balanced" | "max"``)
 
 Dates in the file are Apple-epoch (seconds since 2001-01-01); convert with
 ``APPLE_EPOCH_OFFSET_S`` when a Unix timestamp is needed.
@@ -30,11 +31,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from mtplx.fan_mode import (
+    FAN_MODE_CHOICES,
+    FAN_MODE_DEFAULT,
+    FAN_MODE_OVERDRIVE,
+    normalize_fan_mode as _normalize_fan_mode,
+)
+
 APPLE_EPOCH_OFFSET_S = 978_307_200
 APP_SETTINGS_PATH_ENV = "MTPLX_APP_SETTINGS_PATH"
 DEFAULT_APP_SETTINGS_PATH = Path(
     "~/Library/Application Support/MTPLX/settings.json"
 )
+DEFAULT_FAN_MODE = FAN_MODE_DEFAULT
+FAN_MODE_ENV = "MTPLX_FAN_MODE"
 OVERDRIVE_MODE_CHOICES: tuple[str, ...] = ("off", "balanced", "max")
 DEFAULT_OVERDRIVE_MODE = "off"
 OVERDRIVE_MODE_ENV = "MTPLX_OVERDRIVE_MODE"
@@ -55,6 +65,7 @@ class AppSettings:
     hidden_models: tuple[str, ...] = ()
     model_order: tuple[str, ...] = ()
     overdrive_mode: str = DEFAULT_OVERDRIVE_MODE
+    fan_mode: str = DEFAULT_FAN_MODE
 
     @property
     def onboarding_completed(self) -> bool:
@@ -104,6 +115,56 @@ def normalize_model_id_list(value: Any) -> list[str]:
         seen.add(cleaned)
         result.append(cleaned)
     return result
+
+
+def normalize_fan_mode_setting(value: Any) -> str:
+    """Leniently normalize a persisted ``fan_mode``, failing closed to ``default``."""
+
+    if not isinstance(value, str):
+        return DEFAULT_FAN_MODE
+    try:
+        return _normalize_fan_mode(value, default=DEFAULT_FAN_MODE)
+    except ValueError:
+        return DEFAULT_FAN_MODE
+
+
+def validate_fan_mode_setting(value: Any) -> str:
+    """Strictly validate an explicit ``fan_mode`` value for CLI/writes."""
+
+    if not isinstance(value, str):
+        raise ValueError(
+            "fan mode must be one of: " + ", ".join(FAN_MODE_CHOICES)
+        )
+    try:
+        return _normalize_fan_mode(value, default=DEFAULT_FAN_MODE)
+    except ValueError as exc:
+        raise ValueError(
+            f"invalid fan mode {value!r}; must be one of: "
+            + ", ".join(FAN_MODE_CHOICES)
+        ) from exc
+
+
+def resolve_effective_cooling_modes(
+    raw_fan_mode: Any,
+    raw_overdrive_mode: Any,
+) -> tuple[str, str]:
+    """Resolve ``(fan_mode, overdrive_mode)`` across unified 4-tier and legacy keys.
+
+    - Legacy ``overdrive_mode`` in ``("balanced", "max")`` promotes ``fan_mode``
+      to ``"overdrive"`` while preserving the legacy overdrive sub-mode.
+    - Unified ``fan_mode == "overdrive"`` enables ``overdrive_mode = "max"``
+      when legacy ``overdrive_mode`` is absent or ``"off"``.
+    - ``fan_mode == "max"`` with ``overdrive_mode == "off"`` stays strictly
+      ``("max", "off")`` (distinct from Overdrive).
+    """
+
+    fan = normalize_fan_mode_setting(raw_fan_mode)
+    od = normalize_overdrive_mode(raw_overdrive_mode)
+    if fan == FAN_MODE_OVERDRIVE:
+        return (FAN_MODE_OVERDRIVE, od if od != DEFAULT_OVERDRIVE_MODE else "max")
+    if od != DEFAULT_OVERDRIVE_MODE:
+        return (FAN_MODE_OVERDRIVE, od)
+    return (fan, DEFAULT_OVERDRIVE_MODE)
 
 
 def normalize_overdrive_mode(value: Any) -> str:
@@ -157,6 +218,10 @@ def read_app_settings(path: str | Path | None = None) -> AppSettings | None:
         return None
     if not isinstance(data, dict):
         return None
+    resolved_fan_mode, resolved_overdrive_mode = resolve_effective_cooling_modes(
+        data.get("fan_mode"),
+        data.get("overdrive_mode"),
+    )
     return AppSettings(
         path=settings_file,
         model=_clean_str(data.get("model")),
@@ -170,7 +235,8 @@ def read_app_settings(path: str | Path | None = None) -> AppSettings | None:
         raw=data,
         hidden_models=tuple(normalize_model_id_list(data.get("hidden_models"))),
         model_order=tuple(normalize_model_id_list(data.get("model_order"))),
-        overdrive_mode=normalize_overdrive_mode(data.get("overdrive_mode")),
+        overdrive_mode=resolved_overdrive_mode,
+        fan_mode=resolved_fan_mode,
     )
 
 
@@ -193,6 +259,13 @@ def read_overdrive_mode(path: str | Path | None = None) -> str:
 
     settings = read_app_settings(path)
     return settings.overdrive_mode if settings is not None else DEFAULT_OVERDRIVE_MODE
+
+
+def read_fan_mode(path: str | Path | None = None) -> str:
+    """Return the resolved 4-tier ``fan_mode`` (defaults to ``"default"``)."""
+
+    settings = read_app_settings(path)
+    return settings.fan_mode if settings is not None else DEFAULT_FAN_MODE
 
 
 def _atomic_write_json(target: Path, payload: Mapping[str, Any]) -> None:
@@ -259,6 +332,8 @@ def update_app_settings(
     for key, value in updates.items():
         if key in {"hidden_models", "model_order"}:
             merged[key] = normalize_model_id_list(value)
+        elif key == "fan_mode":
+            merged[key] = validate_fan_mode_setting(value)
         elif key == "overdrive_mode":
             merged[key] = validate_overdrive_mode(value)
         else:
@@ -301,6 +376,37 @@ def write_overdrive_mode(
 
     validated = validate_overdrive_mode(mode)
     update_app_settings({"overdrive_mode": validated}, path=path)
+    return validated
+
+
+def write_fan_mode(
+    mode: str,
+    *,
+    path: str | Path | None = None,
+    sync_legacy_overdrive: bool = True,
+) -> str:
+    """Atomically persist the unified 4-tier ``fan_mode`` to ``settings.json``.
+
+    When ``sync_legacy_overdrive`` is True (default), keeps the legacy
+    ``overdrive_mode`` key aligned so older surfaces and subsequent reads agree
+    (``"overdrive"`` -> ``"max"`` unless already ``"balanced"``; other tiers ->
+    ``"off"``).
+    """
+
+    validated = validate_fan_mode_setting(mode)
+    updates: dict[str, Any] = {"fan_mode": validated}
+    if sync_legacy_overdrive:
+        if validated == FAN_MODE_OVERDRIVE:
+            existing = read_app_settings(path)
+            prior_od = (
+                normalize_overdrive_mode(existing.raw.get("overdrive_mode"))
+                if existing is not None
+                else DEFAULT_OVERDRIVE_MODE
+            )
+            updates["overdrive_mode"] = prior_od if prior_od == "balanced" else "max"
+        else:
+            updates["overdrive_mode"] = DEFAULT_OVERDRIVE_MODE
+    update_app_settings(updates, path=path)
     return validated
 
 

@@ -8,6 +8,8 @@ to spin loops or clock-anchor hacks.
 
 from __future__ import annotations
 
+import json
+import math
 import os
 import pwd
 import re
@@ -20,8 +22,10 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from functools import lru_cache
+from pathlib import Path
 from typing import Any, Iterator
 
 
@@ -49,7 +53,196 @@ INSTALL_INSTRUCTIONS = {
 }
 
 
+THERMALFORGE_FORBID_LIVE_ENV = "MTPLX_THERMALFORGE_FORBID_LIVE"
+THERMAL_CONTROL_LOG_ENV = "MTPLX_THERMAL_CONTROL_LOG"
+DEFAULT_THERMAL_CONTROL_LOG = "~/.mtplx/logs/thermal-control.log"
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+_LIVE_THERMAL_BINARIES = frozenset({"sudo", "thermalforge", "tgpro", "tgpro-cli"})
+_THERMAL_AUDIT_LOCAL = threading.local()
+
+
+def is_live_thermalforge_forbidden(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when ``MTPLX_THERMALFORGE_FORBID_LIVE`` blocks live fan control."""
+    source = os.environ if env is None else env
+    raw = str(source.get(THERMALFORGE_FORBID_LIVE_ENV, "")).strip().lower()
+    return raw in _TRUTHY_ENV_VALUES
+
+
+def _is_thermalforge_or_sudo_command(command: Sequence[Any]) -> bool:
+    if not command:
+        return False
+    head = os.path.basename(str(command[0])).strip().lower()
+    if head in _LIVE_THERMAL_BINARIES:
+        return True
+    for token in command[1:]:
+        base = os.path.basename(str(token)).strip().lower()
+        if base in {"thermalforge", "tgpro", "tgpro-cli"}:
+            return True
+    return False
+
+
+def _forbidden_receipt(**fields: Any) -> dict[str, Any]:
+    receipt: dict[str, Any] = {
+        "ok": False,
+        "forbidden": True,
+        "reason": "thermalforge_forbid_live",
+        "message": (
+            "Refused live ThermalForge control: "
+            f"{THERMALFORGE_FORBID_LIVE_ENV} is set."
+        ),
+    }
+    receipt.update(fields)
+    return receipt
+
+
+def thermal_control_log_path(path: str | Path | None = None) -> tuple[Path, bool]:
+    """Return ``(resolved_path, is_redirected)`` for the JSONL fan audit log."""
+    if path is not None:
+        return (Path(path).expanduser(), True)
+    env_override = os.environ.get(THERMAL_CONTROL_LOG_ENV, "").strip()
+    if env_override:
+        return (Path(env_override).expanduser(), True)
+    return (Path(os.path.expanduser(DEFAULT_THERMAL_CONTROL_LOG)), False)
+
+
+@contextmanager
+def _suppress_nested_thermal_audit() -> Iterator[None]:
+    depth = int(getattr(_THERMAL_AUDIT_LOCAL, "depth", 0))
+    _THERMAL_AUDIT_LOCAL.depth = depth + 1
+    try:
+        yield
+    finally:
+        _THERMAL_AUDIT_LOCAL.depth = depth
+
+
+def _thermal_audit_suppressed() -> bool:
+    return int(getattr(_THERMAL_AUDIT_LOCAL, "depth", 0)) > 0
+
+
+def _command_uses_sudo(command: Any) -> bool:
+    if isinstance(command, (list, tuple)) and command:
+        return os.path.basename(str(command[0])).strip().lower() == "sudo"
+    return False
+
+
+def _attempt_rc(attempt: Mapping[str, Any] | None, *, fallback_ok: bool = False) -> int | None:
+    if isinstance(attempt, Mapping):
+        rc = attempt.get("returncode")
+        if isinstance(rc, int) and not isinstance(rc, bool):
+            return rc
+        if "ok" in attempt:
+            return 0 if attempt.get("ok") else 1
+    return 0 if fallback_ok else None
+
+
+def _summary_rpm_and_mode(summary: Mapping[str, Any] | None) -> tuple[int | None, str | None]:
+    if not isinstance(summary, Mapping) or not summary.get("ok"):
+        return (None, None)
+    fans = summary.get("fans")
+    actuals: list[int] = []
+    modes: list[str] = []
+    if isinstance(fans, list):
+        for fan in fans:
+            if not isinstance(fan, Mapping):
+                continue
+            ac = fan.get("actual_rpm")
+            if isinstance(ac, (int, float)) and not isinstance(ac, bool) and math.isfinite(float(ac)):
+                actuals.append(int(round(float(ac))))
+            md = fan.get("mode")
+            if md is not None and str(md).strip():
+                modes.append(str(md).strip().lower())
+    rpm: int | None = None
+    if actuals:
+        rpm = int(round(sum(actuals) / len(actuals)))
+    else:
+        for key in ("actual_max_rpm", "max_rpm"):
+            val = summary.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                rpm = int(round(float(val)))
+                break
+    mode: str | None = None
+    if modes:
+        auto_modes = {"auto", "automatic", "default", "system"}
+        mode = "manual" if any(m not in auto_modes for m in modes) else "auto"
+    return (rpm, mode)
+
+
+def append_thermal_control_log(
+    *,
+    caller: str,
+    action: str,
+    use_sudo: bool,
+    rc: int | None,
+    rpm_before: int | None = None,
+    rpm_after: int | None = None,
+    temp_c: float | None = None,
+    mode_after: str | None = None,
+    log_path: str | Path | None = None,
+    extra: Mapping[str, Any] | None = None,
+) -> bool:
+    """Append one single-line JSONL record for a real fan-control mutation.
+
+    Skips writing when ``MTPLX_THERMALFORGE_FORBID_LIVE`` is truthy unless the
+    caller explicitly redirected the log path via ``log_path`` or
+    ``MTPLX_THERMAL_CONTROL_LOG``.
+    """
+    target, redirected = thermal_control_log_path(log_path)
+    if is_live_thermalforge_forbidden() and not redirected:
+        return False
+    clean_rc = int(rc) if isinstance(rc, int) and not isinstance(rc, bool) else None
+    clean_before = (
+        int(round(float(rpm_before)))
+        if isinstance(rpm_before, (int, float))
+        and not isinstance(rpm_before, bool)
+        and math.isfinite(float(rpm_before))
+        else None
+    )
+    clean_after = (
+        int(round(float(rpm_after)))
+        if isinstance(rpm_after, (int, float))
+        and not isinstance(rpm_after, bool)
+        and math.isfinite(float(rpm_after))
+        else None
+    )
+    clean_temp = (
+        round(float(temp_c), 2)
+        if isinstance(temp_c, (int, float))
+        and not isinstance(temp_c, bool)
+        and math.isfinite(float(temp_c))
+        else None
+    )
+    record: dict[str, Any] = {
+        "ts_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "caller": str(caller),
+        "action": str(action),
+        "use_sudo": bool(use_sudo),
+        "rc": clean_rc,
+        "rpm_before": clean_before,
+        "rpm_after": clean_after,
+        "temp_c": clean_temp,
+        "mode_after": str(mode_after) if mode_after is not None else None,
+    }
+    if extra:
+        for key, value in extra.items():
+            if key not in record:
+                record[key] = value
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+        return True
+    except OSError:
+        return False
+
+
 def _run_probe(command: list[str], *, timeout_s: float = 3.0) -> dict[str, Any]:
+    if is_live_thermalforge_forbidden() and _is_thermalforge_or_sudo_command(command):
+        return _forbidden_receipt(
+            command=command,
+            returncode=None,
+            stdout="",
+            stderr=f"blocked by {THERMALFORGE_FORBID_LIVE_ENV}",
+        )
     try:
         proc = subprocess.run(
             command,
@@ -226,6 +419,8 @@ def _daemon_socket_send_legacy(
     timeout_s: float = 3.0,
 ) -> dict[str, Any] | None:
     """Send one newline-terminated command to a v0.1.x ThermalForge daemon socket."""
+    if is_live_thermalforge_forbidden():
+        return None
     if not _is_v2_socket_inode_valid(socket_path):
         return None
     try:
@@ -254,6 +449,8 @@ def _daemon_socket_send_framed(
     """Send one length-prefixed JSON frame to a v0.2+ ThermalForge daemon socket."""
     import json as _local_json
 
+    if is_live_thermalforge_forbidden():
+        return None
     if not _is_v2_socket_inode_valid(socket_path):
         return None
     req = _build_framed_request(command)
@@ -323,6 +520,8 @@ def _daemon_socket_send(command: str, *, timeout_s: float = 3.0) -> dict[str, An
     callers fall back to the CLI; otherwise ``{"ok": bool, "response": str,
     "command": [...]}``.
     """
+    if is_live_thermalforge_forbidden():
+        return None
     framed = _daemon_socket_send_framed(
         THERMALFORGE_DAEMON_SOCKET, command, timeout_s=timeout_s
     )
@@ -528,33 +727,20 @@ def _profile_command_candidates(tool: dict[str, Any], profile: str) -> list[list
         return []
     kind = str(tool["kind"])
     if kind == "thermalforge":
-        # ThermalForge v0.1.5+ / v0.2+ routes `max` / `auto` / `set` through
-        # its privileged daemon without sudo (and `auto` no longer quits the
-        # menu bar app). Prefer the non-sudo CLI when the daemon socket is
-        # present; otherwise keep `sudo -n` first for MTPLX's sudoers-backed
-        # private binary and v0.1.x installs without a daemon.
-        prefer_non_sudo = _prefer_non_sudo_thermalforge_cli(tool)
+        # Always try `sudo -n` BEFORE unprivileged `thermalforge` CLI fallback.
+        # Unprivileged `thermalforge auto` discards SMC write failure and still
+        # appends spurious "[FAN] Reset to Apple defaults" lines into
+        # ~/Library/Logs/ThermalForge/. Verified daemon sockets are already
+        # attempted directly before CLI candidates run.
         if profile in ("performance", "max"):
-            if prefer_non_sudo:
-                return [
-                    [path, "max"],
-                    ["sudo", "-n", path, "max"],
-                ]
             return [
                 ["sudo", "-n", path, "max"],
                 [path, "max"],
             ]
-        if profile == "silent":
-            if prefer_non_sudo:
-                return [
-                    [path, "auto"],
-                    ["sudo", "-n", path, "auto"],
-                ]
-            return [
-                ["sudo", "-n", path, "auto"],
-                [path, "auto"],
-            ]
-        return [[path, "auto"]]
+        return [
+            ["sudo", "-n", path, "auto"],
+            [path, "auto"],
+        ]
     if kind == "tgpro":
         # TG Pro CLI syntax is product-documented as best-effort across
         # versions; keep the original try-list.
@@ -982,6 +1168,15 @@ def set_thermal_profile_verified(
             except Exception:
                 pass
 
+    if is_live_thermalforge_forbidden():
+        blocked_set = _forbidden_receipt(profile=profile, dry_run=False, attempts=[])
+        return _forbidden_receipt(
+            baseline=None,
+            after=None,
+            profile=profile,
+            set_result=blocked_set,
+        )
+
     detection = _resolve_live_detection(detect_thermal_control())
     if not detection.get("available"):
         return {
@@ -1008,9 +1203,30 @@ def set_thermal_profile_verified(
     else:
         _emit("[max] baseline fans: no reading (daemon may be inactive)")
 
-    _emit(f"[max] running `{tool_kind} {'max' if profile != 'silent' else 'auto'}`...")
-    set_result = set_thermal_profile(profile)
+    action_label = "max" if profile != "silent" else "auto"
+    rpm_before, _ = _summary_rpm_and_mode(baseline)
+    _emit(f"[max] running `{tool_kind} {action_label}`...")
+    with _suppress_nested_thermal_audit():
+        set_result = set_thermal_profile(profile)
+    attempts = set_result.get("attempts") or []
+    last_attempt = attempts[-1] if isinstance(attempts, list) and attempts else None
+    cmd_used = set_result.get("command") or (
+        last_attempt.get("command") if isinstance(last_attempt, Mapping) else None
+    )
+    used_sudo = _command_uses_sudo(cmd_used)
+    rc_used = _attempt_rc(last_attempt, fallback_ok=bool(set_result.get("ok")))
     if not set_result.get("ok"):
+        if not set_result.get("forbidden") and not set_result.get("cancelled"):
+            append_thermal_control_log(
+                caller="thermal.set_thermal_profile_verified",
+                action=action_label,
+                use_sudo=used_sudo,
+                rc=rc_used,
+                rpm_before=rpm_before,
+                rpm_after=None,
+                temp_c=None,
+                mode_after=None,
+            )
         return {
             "ok": False,
             "baseline": baseline,
@@ -1031,12 +1247,23 @@ def set_thermal_profile_verified(
         }
 
     if profile == "silent":
-        # Don't try to verify silent — fans may legitimately stay where they
-        # were (the daemon eases off rather than slamming low).
+        # Don't try to verify silent: fans may legitimately ease off slowly.
+        after_silent = fan_summary()
+        rpm_after, mode_after = _summary_rpm_and_mode(after_silent)
+        append_thermal_control_log(
+            caller="thermal.set_thermal_profile_verified",
+            action=action_label,
+            use_sudo=used_sudo,
+            rc=rc_used,
+            rpm_before=rpm_before,
+            rpm_after=rpm_after,
+            temp_c=None,
+            mode_after=mode_after,
+        )
         return {
             "ok": True,
             "baseline": baseline,
-            "after": fan_summary(),
+            "after": after_silent,
             "profile": profile,
             "set_result": set_result,
             "message": "fan profile restored",
@@ -1050,6 +1277,17 @@ def set_thermal_profile_verified(
 
     after = fan_summary()
     if not _summary_indicates_max(after):
+        rpm_after, mode_after = _summary_rpm_and_mode(after)
+        append_thermal_control_log(
+            caller="thermal.set_thermal_profile_verified",
+            action=action_label,
+            use_sudo=used_sudo,
+            rc=rc_used,
+            rpm_before=rpm_before,
+            rpm_after=rpm_after,
+            temp_c=None,
+            mode_after=mode_after,
+        )
         # Helpful failure message: include what we did read so the user can
         # see whether fans were genuinely ignored vs. just slow to ramp.
         target = ", ".join(
@@ -1081,6 +1319,17 @@ def set_thermal_profile_verified(
                 break
             time.sleep(max(0.1, float(actual_ramp_poll_interval_s)))
             after = fan_summary()
+        rpm_after, mode_after = _summary_rpm_and_mode(after)
+        append_thermal_control_log(
+            caller="thermal.set_thermal_profile_verified",
+            action=action_label,
+            use_sudo=used_sudo,
+            rc=rc_used,
+            rpm_before=rpm_before,
+            rpm_after=rpm_after,
+            temp_c=None,
+            mode_after=mode_after,
+        )
         if not _summary_indicates_actual_ramp(after, fraction=float(actual_ramp_fraction)):
             target_label = _rpm_range(after.get("target_min_rpm"), after.get("target_max_rpm"))
             actual_label = _rpm_range(after.get("actual_min_rpm"), after.get("actual_max_rpm"))
@@ -1113,6 +1362,17 @@ def set_thermal_profile_verified(
             "message": f"fans ramped to max (actual {actual_label}; target {target_label})",
         }
 
+    rpm_after, mode_after = _summary_rpm_and_mode(after)
+    append_thermal_control_log(
+        caller="thermal.set_thermal_profile_verified",
+        action=action_label,
+        use_sudo=used_sudo,
+        rc=rc_used,
+        rpm_before=rpm_before,
+        rpm_after=rpm_after,
+        temp_c=None,
+        mode_after=mode_after,
+    )
     target_label = _rpm_range(after.get("target_min_rpm"), after.get("target_max_rpm"))
     actual_label = _rpm_range(after.get("actual_min_rpm"), after.get("actual_max_rpm"))
     _emit(
@@ -1149,6 +1409,12 @@ def restore_thermal_profile_verified(
             except Exception:
                 pass
 
+    if is_live_thermalforge_forbidden():
+        return _forbidden_receipt(
+            profile="silent",
+            set_result=None,
+            after=None,
+        )
     if _hw_op_fenced():
         return {
             "ok": False,
@@ -1159,7 +1425,8 @@ def restore_thermal_profile_verified(
             "message": "fan restore cancelled after detach",
         }
     _emit("[max] restoring fans to Apple auto curve...")
-    set_result = set_thermal_profile("silent")
+    with _suppress_nested_thermal_audit():
+        set_result = set_thermal_profile("silent")
     if _hw_op_fenced():
         return {
             "ok": False,
@@ -1177,6 +1444,23 @@ def restore_thermal_profile_verified(
         time.sleep(max(0.1, float(poll_interval_s)))
         after = fan_summary()
     ok = bool(set_result.get("ok")) and _summary_indicates_auto(after)
+    attempts = set_result.get("attempts") or []
+    last_attempt = attempts[-1] if isinstance(attempts, list) and attempts else None
+    cmd_used = set_result.get("command") or (
+        last_attempt.get("command") if isinstance(last_attempt, Mapping) else None
+    )
+    rpm_after, mode_after = _summary_rpm_and_mode(after)
+    if not set_result.get("forbidden") and not set_result.get("cancelled"):
+        append_thermal_control_log(
+            caller="thermal.restore_thermal_profile_verified",
+            action="auto",
+            use_sudo=_command_uses_sudo(cmd_used),
+            rc=_attempt_rc(last_attempt, fallback_ok=bool(set_result.get("ok"))),
+            rpm_before=None,
+            rpm_after=rpm_after,
+            temp_c=None,
+            mode_after="auto" if ok else mode_after,
+        )
     message = "fan profile restored" if ok else "fan restore was attempted but not verified"
     if ok:
         _emit("[max] fans restored: mode=auto")
@@ -1196,6 +1480,8 @@ def open_thermalforge_app() -> dict[str, Any]:
     app, which in turn ensures the daemon is talking. Returns ``{"ok": ...}``.
     """
 
+    if is_live_thermalforge_forbidden():
+        return _forbidden_receipt()
     app_path = "/Applications/ThermalForge.app"
     if not os.path.isdir(app_path):
         return {"ok": False, "message": f"{app_path} not found"}
@@ -1345,6 +1631,8 @@ def _install_sudoers_rule_with_sudo(
     it either rides cached credentials or fails immediately.
     """
 
+    if is_live_thermalforge_forbidden():
+        return _forbidden_receipt(step="sudo_install")
     command = ["sudo"]
     if not interactive:
         command.append("-n")
@@ -1392,6 +1680,8 @@ def _install_sudoers_rule_with_security(
     rule_line: str,
     binary_path: str,
 ) -> dict[str, Any]:
+    if is_live_thermalforge_forbidden():
+        return _forbidden_receipt(step="security_execute_with_privileges")
     security = shutil.which("security")
     if security is None and os.path.exists("/usr/bin/security"):
         security = "/usr/bin/security"
@@ -1595,9 +1885,166 @@ import fcntl  # noqa: E402  (macOS process-wide marker coordination)
 import json as _json  # noqa: E402  (avoid clashing with local json imports)
 import secrets  # noqa: E402
 import signal  # noqa: E402
-from pathlib import Path  # noqa: E402
 
 MAX_MARKER_FILE = Path("~/.mtplx/max-active.json").expanduser()
+MAX_SESSION_REASSERT_INTERVAL_S = 60.0
+DEFAULT_RELOAD_HANDOFF_GRACE_S = 15.0
+MAX_RELOAD_HANDOFF_GRACE_S = 60.0
+_MAX_HOLD_HANDOFF_MODES = frozenset({"max", "overdrive", "performance"})
+
+
+def _atomic_write_marker_unlocked(target: Path, payload: Mapping[str, Any]) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(target.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(_json.dumps(payload))
+            handle.flush()
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def reload_handoff_remaining_s(
+    marker: Mapping[str, Any] | None = None,
+    *,
+    marker_path: str | Path | None = None,
+    now: float | None = None,
+) -> float:
+    """Return remaining grace seconds on an active reload handoff, or ``0.0``."""
+    record: Mapping[str, Any] | None = marker
+    if record is None:
+        target = Path(marker_path) if marker_path is not None else MAX_MARKER_FILE
+        try:
+            loaded = _json.loads(target.read_text(encoding="utf-8"))
+            record = loaded if isinstance(loaded, dict) else None
+        except Exception:
+            record = None
+    if not isinstance(record, Mapping):
+        return 0.0
+    handoff = record.get("reload_handoff")
+    if not isinstance(handoff, Mapping):
+        return 0.0
+    next_mode = str(handoff.get("next_mode") or "").strip().lower()
+    if next_mode not in _MAX_HOLD_HANDOFF_MODES:
+        return 0.0
+    raw_exp = handoff.get("expires_at")
+    if (
+        isinstance(raw_exp, bool)
+        or not isinstance(raw_exp, (int, float))
+        or not math.isfinite(float(raw_exp))
+    ):
+        return 0.0
+    ts = time.time() if now is None else float(now)
+    remaining = float(raw_exp) - ts
+    return remaining if remaining > 0.0 else 0.0
+
+
+def has_active_reload_handoff(
+    marker: Mapping[str, Any] | None = None,
+    *,
+    marker_path: str | Path | None = None,
+    now: float | None = None,
+) -> bool:
+    """True while ``max-active.json`` holds an unexpired max/overdrive reload handoff."""
+    return reload_handoff_remaining_s(marker, marker_path=marker_path, now=now) > 0.0
+
+
+def arm_max_reload_handoff(
+    *,
+    next_mode: str = "max",
+    grace_seconds: float = DEFAULT_RELOAD_HANDOFF_GRACE_S,
+    handoff_token: str | None = None,
+    marker_path: str | Path | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Arm a short-lived reload lease handoff in ``max-active.json``.
+
+    Prevents ``OverdriveGovernor.stop()``, ``MaxSession.stop()``, and the
+    detached sidecar from dropping fans to ``auto`` during a model/mode reload
+    that immediately re-pins ``max`` or ``overdrive``. The grace window is
+    bounded to ``MAX_RELOAD_HANDOFF_GRACE_S`` so a crashed reload still
+    restores fans to Apple defaults once the token expires.
+    """
+    normalized_next = str(next_mode or "").strip().lower()
+    if normalized_next not in _MAX_HOLD_HANDOFF_MODES:
+        raise ValueError(
+            f"reload handoff next_mode must be one of {sorted(_MAX_HOLD_HANDOFF_MODES)}, got {next_mode!r}"
+        )
+    grace = float(grace_seconds)
+    if not math.isfinite(grace) or grace <= 0.0:
+        raise ValueError("grace_seconds must be a finite positive number")
+    grace = min(grace, MAX_RELOAD_HANDOFF_GRACE_S)
+    token = str(handoff_token).strip() if handoff_token else secrets.token_hex(16)
+    target = Path(marker_path) if marker_path is not None else MAX_MARKER_FILE
+    ts = time.time() if now is None else float(now)
+    expires_at = ts + grace
+    handoff = {
+        "token": token,
+        "next_mode": normalized_next,
+        "armed_at": ts,
+        "expires_at": expires_at,
+        "armed_by_pid": os.getpid(),
+    }
+    with _max_marker_lock(target):
+        try:
+            existing_raw = _json.loads(target.read_text(encoding="utf-8"))
+            existing = dict(existing_raw) if isinstance(existing_raw, dict) else {}
+        except Exception:
+            existing = {}
+        existing["reload_handoff"] = handoff
+        _atomic_write_marker_unlocked(target, existing)
+    return {
+        "ok": True,
+        "token": token,
+        "next_mode": normalized_next,
+        "armed_at": ts,
+        "expires_at": expires_at,
+        "grace_seconds": grace,
+        "marker_path": str(target),
+    }
+
+
+def clear_max_reload_handoff(
+    *,
+    handoff_token: str | None = None,
+    marker_path: str | Path | None = None,
+) -> bool:
+    """Remove a pending ``reload_handoff`` entry from ``max-active.json``."""
+    target = Path(marker_path) if marker_path is not None else MAX_MARKER_FILE
+    with _max_marker_lock(target):
+        if not target.exists():
+            return False
+        try:
+            existing_raw = _json.loads(target.read_text(encoding="utf-8"))
+            if not isinstance(existing_raw, dict):
+                return False
+        except Exception:
+            return False
+        handoff = existing_raw.get("reload_handoff")
+        if not isinstance(handoff, dict):
+            return False
+        if handoff_token is not None and handoff.get("token") != handoff_token:
+            return False
+        updated = dict(existing_raw)
+        updated.pop("reload_handoff", None)
+        if not updated:
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                return False
+        else:
+            _atomic_write_marker_unlocked(target, updated)
+        return True
 
 
 @contextmanager
@@ -1659,16 +2106,14 @@ def _write_max_marker(pid: int | None = None) -> str | None:
         binary = None
     with _max_marker_lock():
         try:
-            MAX_MARKER_FILE.parent.mkdir(parents=True, exist_ok=True)
-            MAX_MARKER_FILE.write_text(
-                _json.dumps(
-                    {
-                        "pid": int(pid),
-                        "owner_token": owner_token,
-                        "started_at": time.time(),
-                        "binary": binary or _find_thermalforge(),
-                    }
-                )
+            _atomic_write_marker_unlocked(
+                MAX_MARKER_FILE,
+                {
+                    "pid": int(pid),
+                    "owner_token": owner_token,
+                    "started_at": time.time(),
+                    "binary": binary or _find_thermalforge(),
+                },
             )
             return owner_token
         except Exception:
@@ -1733,6 +2178,13 @@ def check_and_recover_stale_max() -> dict[str, Any]:
                 }
             except OSError:
                 pass  # process is gone, marker is stale
+        if has_active_reload_handoff(marker):
+            return {
+                "recovered": False,
+                "stale_pid": stale_pid,
+                "still_running": False,
+                "handoff_preserved": True,
+            }
         restore = restore_thermal_profile_verified()
         if restore.get("ok"):
             try:
@@ -1761,6 +2213,8 @@ def _spawn_thermal_sidecar(owner_token: str | None = None) -> subprocess.Popen |
     disappears.
     """
 
+    if is_live_thermalforge_forbidden():
+        return None
     detection = detect_thermal_control()
     selected = detection.get("selected") if isinstance(detection, dict) else None
     if not selected:
@@ -1826,6 +2280,14 @@ def install_max_lifecycle_hooks() -> Any:
                     "skipped": True,
                     "reason": "max_owner_changed",
                 }
+            if has_active_reload_handoff(marker):
+                # Successor reload is pending; keep fans pinned at max and leave
+                # the marker intact so the sidecar stays armed if the reload dies.
+                return {
+                    "ok": True,
+                    "skipped": True,
+                    "reason": "reload_handoff_active",
+                }
             try:
                 restore = restore_thermal_profile_verified()
             except Exception as exc:
@@ -1860,11 +2322,18 @@ def install_max_lifecycle_hooks() -> Any:
             # signal.signal can only be called from the main thread of the
             # main interpreter; ignore in non-standard contexts (tests).
             pass
+    cleanup.owner_token = owner_token  # type: ignore[attr-defined]
     return cleanup
 
 
 class MaxSession:
-    """Verified, crash-safe lifecycle for every user-facing ``--max`` path."""
+    """Verified, crash-safe lifecycle for every user-facing ``--max`` path.
+
+    Runs a lightweight background re-assert thread (default every 60s) calling
+    ``set_thermal_profile_verified("performance")`` directly (never
+    ``thermalforge watch``) so macOS ``thermalmonitord`` does not silently
+    revert manual SMC fan holds to ``auto`` after ~3 minutes on M4/M5 Macs.
+    """
 
     def __init__(
         self,
@@ -1873,18 +2342,32 @@ class MaxSession:
         retry_open_app: bool = True,
         require_actual_ramp: bool = True,
         actual_ramp_timeout_s: float = 25.0,
+        reassert_interval_s: float = MAX_SESSION_REASSERT_INTERVAL_S,
+        reassert_settle_seconds: float = 0.3,
+        clock: Any = None,
     ) -> None:
         self.log = log
         self.retry_open_app = bool(retry_open_app)
         self.require_actual_ramp = bool(require_actual_ramp)
         self.actual_ramp_timeout_s = float(actual_ramp_timeout_s)
+        self.reassert_interval_s = max(0.0, float(reassert_interval_s))
+        self.reassert_settle_seconds = max(0.0, float(reassert_settle_seconds))
+        self._clock = clock if clock is not None else time.monotonic
         self.cleanup: Any = None
+        self.owner_token: str | None = None
         self.active = False
+        self.reassert_count = 0
+        self.last_reassert_at: float | None = None
+        self._reassert_lock = threading.Lock()
+        self._reassert_stop = threading.Event()
+        self._reassert_thread: threading.Thread | None = None
         self.thermal: dict[str, Any] = {
             "enabled": False,
             "start": None,
             "verified": None,
             "restore": None,
+            "reassert_count": 0,
+            "last_reassert_at": None,
         }
 
     def _emit(self, line: str) -> None:
@@ -1894,6 +2377,64 @@ class MaxSession:
             except Exception:
                 pass
 
+    def _now(self) -> float:
+        return float(self._clock())
+
+    def _start_reassert_thread(self) -> None:
+        if self.reassert_interval_s <= 0.0:
+            return
+        with self._reassert_lock:
+            if self._reassert_thread is not None and self._reassert_thread.is_alive():
+                return
+            self._reassert_stop.clear()
+            thread = threading.Thread(
+                target=self._reassert_loop,
+                name="mtplx-max-fan-reassert",
+                daemon=True,
+            )
+            self._reassert_thread = thread
+            thread.start()
+
+    def _stop_reassert_thread(self) -> None:
+        with self._reassert_lock:
+            self._reassert_stop.set()
+            thread = self._reassert_thread
+            self._reassert_thread = None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+
+    def _reassert_loop(self) -> None:
+        while not self._reassert_stop.is_set():
+            if self._reassert_stop.wait(self.reassert_interval_s):
+                break
+            if self._reassert_stop.is_set() or not self.active:
+                break
+            try:
+                self.reassert_once()
+            except Exception as exc:
+                self._emit(f"[max] fan re-assert error: {exc}")
+
+    def reassert_once(self) -> dict[str, Any]:
+        """Re-assert ``max`` fans once while this session still owns the lease."""
+        if not self.active or self._reassert_stop.is_set():
+            return {"ok": False, "skipped": True, "reason": "session_inactive"}
+        if self.owner_token is not None:
+            with _max_marker_lock():
+                if not _max_marker_owned_by(MAX_MARKER_FILE, self.owner_token):
+                    return {"ok": True, "skipped": True, "reason": "max_owner_changed"}
+        result = set_thermal_profile_verified(
+            "performance",
+            settle_seconds=self.reassert_settle_seconds,
+            require_actual_ramp=False,
+            log=self._emit,
+        )
+        if result.get("ok"):
+            self.reassert_count += 1
+            self.last_reassert_at = self._now()
+            self.thermal["reassert_count"] = self.reassert_count
+            self.thermal["last_reassert_at"] = self.last_reassert_at
+        return result
+
     def start(self) -> bool:
         recovery = check_and_recover_stale_max()
         self.thermal["recovery"] = recovery
@@ -1901,6 +2442,10 @@ class MaxSession:
             self._emit(
                 "[max] recovered fans from a previous --max session that did "
                 f"not exit cleanly (stale pid {recovery.get('stale_pid')})"
+            )
+        elif recovery.get("handoff_preserved"):
+            self._emit(
+                "[max] adopted active reload handoff without resetting fans to auto"
             )
         elif recovery.get("restore") and not recovery.get("marker_cleared"):
             self._emit(
@@ -1919,6 +2464,7 @@ class MaxSession:
         # max. That closes the small but important crash window during live
         # verification itself.
         self.cleanup = install_max_lifecycle_hooks()
+        self.owner_token = getattr(self.cleanup, "owner_token", None)
         verified = set_thermal_profile_verified(
             "performance",
             log=self._emit,
@@ -1949,18 +2495,34 @@ class MaxSession:
             return False
 
         self.active = True
+        self.last_reassert_at = self._now()
         self.thermal["enabled"] = True
+        self.thermal["last_reassert_at"] = self.last_reassert_at
+        self._start_reassert_thread()
         return True
 
     def stop(self) -> dict[str, Any]:
+        self.active = False
+        self._stop_reassert_thread()
         restore: dict[str, Any]
         if self.cleanup is not None:
             restore = self.cleanup()
         else:
-            restore = restore_thermal_profile_verified(log=self._emit)
-            if restore.get("ok"):
-                _clear_max_marker()
-        self.active = False
+            with _max_marker_lock():
+                try:
+                    marker = _read_max_marker_unlocked()
+                except Exception:
+                    marker = None
+                if has_active_reload_handoff(marker):
+                    restore = {
+                        "ok": True,
+                        "skipped": True,
+                        "reason": "reload_handoff_active",
+                    }
+                else:
+                    restore = restore_thermal_profile_verified(log=self._emit)
+                    if restore.get("ok"):
+                        _clear_max_marker_unlocked()
         self.thermal["restore"] = restore
         return restore
 
@@ -2142,6 +2704,16 @@ def set_fan_rpm(
     hardware pinned in manual mode.
     """
     target_rpm = max(1000, int(rpm))
+    if not dry_run and is_live_thermalforge_forbidden():
+        return _forbidden_receipt(
+            rpm=target_rpm,
+            dry_run=False,
+            hw_mutated=False,
+            restore=None,
+            restore_verified=True,
+            detection=None,
+            attempts=[],
+        )
     detection = _resolve_live_detection(detect_thermal_control())
     selected = detection.get("selected")
     if not selected or str(selected.get("kind")) != "thermalforge":
@@ -2160,12 +2732,9 @@ def set_fan_rpm(
     path = str(selected.get("path") or "").strip()
     if not path:
         commands: list[list[str]] = []
-    elif _prefer_non_sudo_thermalforge_cli(selected):
-        commands = [
-            [path, "set", str(target_rpm)],
-            ["sudo", "-n", path, "set", str(target_rpm)],
-        ]
     else:
+        # Always try `sudo -n` before unprivileged CLI fallback (direct daemon
+        # socket is already tried first below).
         commands = [
             ["sudo", "-n", path, "set", str(target_rpm)],
             [path, "set", str(target_rpm)],
@@ -2226,6 +2795,14 @@ def set_fan_rpm(
             )
             sock_res["verified"] = verified
             if verified:
+                append_thermal_control_log(
+                    caller="thermal.set_fan_rpm",
+                    action=f"set:{target_rpm}",
+                    use_sudo=False,
+                    rc=0,
+                    rpm_after=target_rpm,
+                    mode_after="manual",
+                )
                 return {
                     "ok": True,
                     "rpm": target_rpm,
@@ -2275,6 +2852,14 @@ def set_fan_rpm(
             )
             result["verified"] = verified
             if verified:
+                append_thermal_control_log(
+                    caller="thermal.set_fan_rpm",
+                    action=f"set:{target_rpm}",
+                    use_sudo=_command_uses_sudo(command),
+                    rc=_attempt_rc(result, fallback_ok=True),
+                    rpm_after=target_rpm,
+                    mode_after="manual",
+                )
                 return {
                     "ok": True,
                     "rpm": target_rpm,
@@ -2321,6 +2906,15 @@ def set_fan_rpm(
                 "message": "auto rollback raised after failed RPM verification",
             }
         restore_verified = bool(restore_result.get("ok"))
+    if attempts:
+        last = attempts[-1]
+        append_thermal_control_log(
+            caller="thermal.set_fan_rpm",
+            action=f"set:{target_rpm}",
+            use_sudo=_command_uses_sudo(last.get("command") if isinstance(last, Mapping) else None),
+            rc=_attempt_rc(last, fallback_ok=False),
+            mode_after="auto" if (wrote_manual and restore_verified) else None,
+        )
     return {
         "ok": False,
         "rpm": target_rpm,
@@ -3585,6 +4179,13 @@ class SmartFanController:
 def set_thermal_profile(profile: str, *, dry_run: bool = False) -> dict[str, Any]:
     if profile not in PROFILE_LABELS:
         raise ValueError(f"unknown thermal profile: {profile}")
+    if not dry_run and is_live_thermalforge_forbidden():
+        return _forbidden_receipt(
+            profile=profile,
+            dry_run=False,
+            detection=None,
+            attempts=[],
+        )
     detection = _resolve_live_detection(detect_thermal_control())
     selected = detection.get("selected")
     if not selected:
@@ -3643,6 +4244,14 @@ def set_thermal_profile(profile: str, *, dry_run: bool = False) -> dict[str, Any
         if ramp is not None:
             attempts.append(ramp)
             if ramp["ok"] and ramp.get("protocol") != "legacy":
+                if not _thermal_audit_suppressed():
+                    append_thermal_control_log(
+                        caller="thermal.set_thermal_profile",
+                        action="max",
+                        use_sudo=False,
+                        rc=0,
+                        mode_after="manual",
+                    )
                 return {
                     "ok": True,
                     "profile": profile,
@@ -3670,6 +4279,14 @@ def set_thermal_profile(profile: str, *, dry_run: bool = False) -> dict[str, Any
                 verified = wait_for_auto_fans()
                 reset["verified"] = verified
                 if verified:
+                    if not _thermal_audit_suppressed():
+                        append_thermal_control_log(
+                            caller="thermal.set_thermal_profile",
+                            action="auto",
+                            use_sudo=False,
+                            rc=0,
+                            mode_after="auto",
+                        )
                     return {
                         "ok": True,
                         "profile": profile,
@@ -3693,6 +4310,14 @@ def set_thermal_profile(profile: str, *, dry_run: bool = False) -> dict[str, Any
         result = _run_probe(command, timeout_s=15.0)
         attempts.append(result)
         if result["ok"]:
+            if not _thermal_audit_suppressed():
+                append_thermal_control_log(
+                    caller="thermal.set_thermal_profile",
+                    action="max" if profile in ("performance", "max") else "auto",
+                    use_sudo=_command_uses_sudo(command),
+                    rc=_attempt_rc(result, fallback_ok=True),
+                    mode_after="manual" if profile in ("performance", "max") else "auto",
+                )
             return {
                 "ok": True,
                 "profile": profile,
@@ -3701,6 +4326,16 @@ def set_thermal_profile(profile: str, *, dry_run: bool = False) -> dict[str, Any
                 "command": command,
                 "attempts": attempts,
             }
+    if attempts and not _thermal_audit_suppressed():
+        last = attempts[-1]
+        if not (isinstance(last, Mapping) and last.get("forbidden")):
+            append_thermal_control_log(
+                caller="thermal.set_thermal_profile",
+                action="max" if profile in ("performance", "max") else "auto",
+                use_sudo=_command_uses_sudo(last.get("command") if isinstance(last, Mapping) else None),
+                rc=_attempt_rc(last, fallback_ok=False),
+                mode_after=None,
+            )
     return {
         "ok": False,
         "profile": profile,
@@ -3786,6 +4421,8 @@ def _run_streaming(
     password naturally inside the user's terminal.
     """
 
+    if is_live_thermalforge_forbidden() and _is_thermalforge_or_sudo_command(command):
+        return _forbidden_receipt(command=command, returncode=None)
     try:
         proc = subprocess.run(command, check=False, timeout=timeout_s, cwd=cwd)
     except Exception as exc:
