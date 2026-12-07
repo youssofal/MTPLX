@@ -123,11 +123,16 @@ def dense_product(module: Any, name: str) -> Product:
 def _product(module: Any, what: str, *, experts: int | None) -> Product:
     """The pack of a quantized linear layer (``experts`` of them for a routed one)."""
 
-    weight, scales = module.get("weight"), module.get("scales")
-    if weight is None or scales is None or module.get("biases") is None:
+    mode = str(getattr(module, "mode", "affine"))
+    if mode != "affine":
+        raise Unfit(f"{what} is quantized in {mode!r} mode (affine required)")
+    if module.get("lut4_weight") is not None or hasattr(module, "lut4_weight"):
+        raise Unfit(f"{what} stores lut4_weight (non-affine pack)")
+    weight, scales, biases = module.get("weight"), module.get("scales"), module.get("biases")
+    if weight is None or scales is None:
         raise Unfit(f"{what} is not an affine quantized pack")
-    if getattr(module, "mode", "affine") != "affine":
-        raise Unfit(f"{what} is quantized in {getattr(module, 'mode', None)!r} mode")
+    if biases is None:
+        raise Unfit(f"{what} has biases=None (scale-only non-affine pack)")
     if "bias" in module:
         raise Unfit(f"{what} has a bias")
     group, bits = int(module.group_size), int(module.bits)
@@ -209,6 +214,11 @@ def of_block(block: Any) -> Geometry:
 def pack(module: Any) -> tuple[mx.array, mx.array, mx.array]:
     """The three arrays of a quantized layer, in the order every kernel takes them."""
 
+    mode = str(getattr(module, "mode", "affine"))
+    if mode != "affine" or hasattr(module, "lut4_weight") or module.get("lut4_weight") is not None:
+        raise Unfit(f"pack() requires affine mode, got {mode!r}")
+    if module.get("biases") is None:
+        raise Unfit("pack() requires non-None biases (scale-only pack rejected)")
     return module["weight"], module["scales"], module["biases"]
 
 
