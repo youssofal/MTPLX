@@ -209,6 +209,7 @@ from mtplx.system_memory import (
     system_pressure_level as _system_pressure_level,
     thrashing_base as _system_thrashing_base,
 )
+from mtplx import fan_mode as _fan_mode_mod
 from mtplx.fan_mode import (
     FAN_MODE_CHOICES,
     FAN_MODE_DEFAULT,
@@ -216,6 +217,16 @@ from mtplx.fan_mode import (
     FAN_MODE_SMART,
     normalize_fan_mode,
 )
+
+FAN_MODE_OVERDRIVE = str(getattr(_fan_mode_mod, "FAN_MODE_OVERDRIVE", "overdrive"))
+_SERVER_FAN_MODE_CHOICES = tuple(dict.fromkeys((*FAN_MODE_CHOICES, FAN_MODE_OVERDRIVE)))
+
+
+def _normalize_server_fan_mode(value: Any, *, default: str = FAN_MODE_DEFAULT) -> str:
+    raw = str(value if value is not None else default).strip().lower()
+    if raw in {FAN_MODE_OVERDRIVE, "overdrive"}:
+        return FAN_MODE_OVERDRIVE
+    return normalize_fan_mode(value, default=default)
 from mtplx.reasoning_codecs import (
     QWEN_STYLE_REASONING_BLOCK_RE,
     QWEN_STYLE_REASONING_CLOSE_RE,
@@ -787,6 +798,14 @@ class _LoopFedStreamQueue:
         cancel_event: Event | None = None,
     ) -> None:
         self._loop = loop
+        loop_tid = getattr(loop, "_thread_id", None)
+        if loop_tid is None:
+            try:
+                if asyncio.get_running_loop() is loop:
+                    loop_tid = threading.get_ident()
+            except RuntimeError:
+                loop_tid = None
+        self._loop_thread_id: int | None = loop_tid
         self._maxsize = (
             _default_sse_queue_maxsize()
             if maxsize is None
@@ -830,7 +849,21 @@ class _LoopFedStreamQueue:
         ev = self._cancel_event
         return ev is not None and ev.is_set()
 
+    def _on_event_loop_thread(self) -> bool:
+        loop_tid = self._loop_thread_id
+        if loop_tid is not None:
+            return threading.get_ident() == loop_tid
+        try:
+            if asyncio.get_running_loop() is self._loop:
+                self._loop_thread_id = threading.get_ident()
+                return True
+        except RuntimeError:
+            pass
+        return False
+
     def _enqueue_on_loop(self, item: tuple[str, Any], is_data: bool) -> None:
+        if self._loop_thread_id is None:
+            self._loop_thread_id = threading.get_ident()
         with self._cond:
             if self._closed:
                 if is_data and self._pending_data > 0:
@@ -863,12 +896,7 @@ class _LoopFedStreamQueue:
             self._closed = True
             self._cond.notify_all()
         try:
-            running = None
-            try:
-                running = asyncio.get_running_loop()
-            except RuntimeError:
-                running = None
-            if running is self._loop:
+            if self._on_event_loop_thread():
                 self._drain_on_loop()
             else:
                 self._loop.call_soon_threadsafe(self._drain_on_loop)
@@ -881,16 +909,12 @@ class _LoopFedStreamQueue:
     def put(self, item: tuple[str, Any]) -> None:
         is_data = isinstance(item, tuple) and len(item) >= 1 and item[0] == "tokens"
         if is_data and self._maxsize > 0:
-            on_event_loop = False
-            try:
-                on_event_loop = asyncio.get_running_loop() is self._loop
-            except RuntimeError:
-                on_event_loop = False
             with self._cond:
                 if self._closed or self._overflowed or self._is_cancelled():
                     self.dropped_on_close += 1
                     return
                 if self._pending_data >= self._maxsize:
+                    on_event_loop = self._on_event_loop_thread()
                     if not on_event_loop and self._backpressure_timeout_s > 0.0:
                         self.backpressure_waits += 1
                         deadline = time.monotonic() + self._backpressure_timeout_s
@@ -2691,12 +2715,12 @@ class MTPLXSettingsUpdate(BaseModel):
 
 
 class FanModeRequest(BaseModel):
-    """Body for ``POST /v1/mtplx/thermal/fan_mode`` — V1 native app
-    surface around ``mtplx.thermal``. ``mode`` is ``"max"`` (verified
-    ramp), ``"smart"`` (request-scoped boost), or ``"default"``/``"auto"``
-    (Apple-default restore)."""
+    """Body for ``POST /v1/mtplx/thermal/fan_mode``: V1 native app
+    surface around ``mtplx.thermal``. ``mode`` is ``"overdrive"`` (4th tier
+    above max), ``"max"`` (verified ramp), ``"smart"`` (request-scoped boost),
+    or ``"default"``/``"auto"`` (Apple-default restore)."""
 
-    mode: str = Field(..., pattern="^(default|smart|max|auto)$")
+    mode: str = Field(..., pattern="^(default|smart|max|overdrive|auto)$")
     require_actual_ramp: bool = False
     timeout_s: float | None = Field(default=None, ge=0.0, le=120.0)
 
@@ -5234,6 +5258,7 @@ class ServerState:
         # out of the loader on the first request (HTTP 500 with a traceback).
         _refuse_unresolvable_retrieval_models(self.retrieval)
         self.started_at_s = time.time()
+        _POWER_TELEMETRY_CACHE.trigger_refresh()
         self.lock = Lock()
         self.foreground_lock = Lock()
         self.foreground_active = 0
@@ -5536,6 +5561,8 @@ class ServerState:
             except Exception:
                 pass
         if self.compute_mode.wire_name != "lossless":
+            self.precision_fields = dict(self.precision_fields)
+            self.precision_fields["lossless"] = False
             os.environ["MTPLX_COMPUTE_MODE"] = self.compute_mode.wire_name
         self.execution_profile_digest = _compute_server_profile_digest(
             model_path=str(getattr(self.runtime, "model_path", None) or getattr(args, "model", "")),
@@ -6072,7 +6099,7 @@ class ServerState:
         self.requests_completed: int = 0
         self.requests_cancelled: int = 0
         self.main_system_prompt_hash: str | None = None
-        self.fan_mode = normalize_fan_mode(
+        self.fan_mode = _normalize_server_fan_mode(
             getattr(args, "fan_mode", None)
             or os.environ.get("MTPLX_FAN_MODE")
             or FAN_MODE_DEFAULT
@@ -6086,7 +6113,7 @@ class ServerState:
         self.overdrive = _overdrive.OverdriveGovernor(
             mode=self.overdrive_mode,
             pin_max_fans=(
-                self.fan_mode == FAN_MODE_MAX
+                self.fan_mode in (FAN_MODE_MAX, FAN_MODE_OVERDRIVE)
                 or bool(getattr(args, "require_max_fans", False))
             ),
             log=lambda line: LOGGER.info("%s", line),
@@ -20260,16 +20287,252 @@ def _rotate_request_log_if_needed(path: str) -> None:
         pass
 
 
-def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> None:
+_POWER_BATT_PCT_RE = re.compile(r"\b(\d{1,3})%")
+_POWER_TELEMETRY_TTL_S = 30.0
+
+
+def _parse_pmset_batt(stdout: str) -> tuple[str | None, int | None]:
+    """Parse ``pmset -g batt`` output into ``(power_source, battery_pct)``."""
+    text = str(stdout or "")
+    if not text.strip():
+        return None, None
+    lower = text.lower()
+    power_source: str | None = None
+    if "'ac power'" in lower:
+        power_source = "ac"
+    elif "'battery power'" in lower or "'ups power'" in lower:
+        power_source = "battery"
+    battery_pct: int | None = None
+    lines = text.splitlines()
+    for line in lines:
+        if "internalbattery" in line.lower():
+            match = _POWER_BATT_PCT_RE.search(line)
+            if match is not None:
+                val = int(match.group(1))
+                if 0 <= val <= 100:
+                    battery_pct = val
+                    break
+    return power_source, battery_pct
+
+
+def _read_macos_power_telemetry() -> tuple[str | None, int | None]:
+    if sys.platform != "darwin" or _env_flag_truthy("MTPLX_DISABLE_POWER_PROBE"):
+        return None, None
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/pmset", "-g", "batt"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=0.5,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None, None
+        return _parse_pmset_batt(proc.stdout)
+    except Exception:
+        return None, None
+
+
+class _PowerTelemetryCache:
+    """Non-blocking TTL cache for host ``power_source`` and ``battery_pct``.
+
+    Refreshes asynchronously on a single daemon thread at most once per
+    ``ttl_s`` so neither the decode loop nor request-log writes ever block
+    on a subprocess.
+    """
+
+    def __init__(
+        self,
+        *,
+        ttl_s: float = _POWER_TELEMETRY_TTL_S,
+        reader: Callable[[], tuple[str | None, int | None]] = _read_macos_power_telemetry,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._ttl_s = max(1.0, float(ttl_s))
+        self._reader = reader
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._power_source: str | None = None
+        self._battery_pct: int | None = None
+        self._last_attempt_s: float = float("-inf")
+        self._refreshing = False
+
+    def _refresh_worker(self) -> None:
+        try:
+            source, pct = self._reader()
+            with self._lock:
+                self._power_source = source
+                self._battery_pct = pct
+        except Exception:
+            pass
+        finally:
+            with self._lock:
+                self._refreshing = False
+
+    def trigger_refresh(self, now_s: float | None = None) -> bool:
+        if self._reader is _read_macos_power_telemetry and (
+            sys.platform != "darwin" or _env_flag_truthy("MTPLX_DISABLE_POWER_PROBE")
+        ):
+            return False
+        now = self._clock() if now_s is None else float(now_s)
+        with self._lock:
+            if self._refreshing or (now - self._last_attempt_s) < self._ttl_s:
+                return False
+            self._refreshing = True
+            self._last_attempt_s = now
+        try:
+            worker = threading.Thread(
+                target=self._refresh_worker,
+                name="mtplx-power-probe",
+                daemon=True,
+            )
+            worker.start()
+            return True
+        except Exception:
+            with self._lock:
+                self._refreshing = False
+            return False
+
+    def refresh_sync(self, now_s: float | None = None) -> dict[str, Any]:
+        now = self._clock() if now_s is None else float(now_s)
+        source, pct = self._reader()
+        with self._lock:
+            self._power_source = source
+            self._battery_pct = pct
+            self._last_attempt_s = now
+            return {"power_source": source, "battery_pct": pct}
+
+    def snapshot(self, *, trigger: bool = True) -> dict[str, Any]:
+        if trigger:
+            self.trigger_refresh()
+        with self._lock:
+            return {
+                "power_source": self._power_source,
+                "battery_pct": self._battery_pct,
+            }
+
+
+_POWER_TELEMETRY_CACHE = _PowerTelemetryCache()
+
+
+def _state_compute_mode_wire(state: Any | None) -> str:
+    """Resolve active compute mode wire string without importing mtplx.smode."""
+    if state is None:
+        return "lossless"
+    raw = getattr(state, "compute_mode", None)
+    if raw is None:
+        runtime = getattr(state, "runtime", None)
+        raw = getattr(runtime, "compute_mode", None) if runtime is not None else None
+    if raw is None:
+        return "lossless"
+    wire = getattr(raw, "wire_name", None)
+    text = str(wire if wire is not None else raw).strip().lower()
+    return text or "lossless"
+
+
+def _is_block_drafter_stats(stats: Mapping[str, Any] | None) -> bool:
+    if not isinstance(stats, Mapping):
+        return False
+    for key in (
+        "executed_speculation_mode",
+        "speculation_executed",
+        "drafter_executed",
+        "executed_drafter",
+    ):
+        if _normalize_executed_speculation_mode(stats.get(key)) == "block-drafter":
+            return True
+    if stats.get("block_draft_used") is True:
+        return True
+    cva = stats.get("compiled_verify_admission")
+    bd_adm = cva.get("block_drafter") if isinstance(cva, Mapping) else None
+    if isinstance(bd_adm, Mapping) and bool(bd_adm.get("active")):
+        return True
+    return str(stats.get("generation_mode") or "").strip().lower() == "block-drafter"
+
+
+def _extract_block_draft_width_info(
+    stats: Mapping[str, Any] | None,
+) -> tuple[dict[str, int], int | None]:
+    """Return ``(normalized_verify_width_counts, dominant_block_draft_width)``."""
+    if not isinstance(stats, Mapping):
+        return {}, None
+    cva = stats.get("compiled_verify_admission")
+    bd_adm = cva.get("block_drafter") if isinstance(cva, Mapping) else None
+    raw_counts = stats.get("verify_width_counts")
+    if not isinstance(raw_counts, Mapping) and isinstance(bd_adm, Mapping):
+        raw_counts = bd_adm.get("verify_width_counts")
+    counts: dict[str, int] = {}
+    if isinstance(raw_counts, Mapping):
+        for raw_w, raw_c in raw_counts.items():
+            try:
+                w_int = int(raw_w)
+                c_int = int(raw_c or 0)
+            except (TypeError, ValueError):
+                continue
+            if w_int > 0 and c_int > 0:
+                key = str(w_int)
+                counts[key] = counts.get(key, 0) + c_int
+    dominant: int | None = None
+    if counts:
+        dominant = int(max(counts.items(), key=lambda kv: (kv[1], int(kv[0])))[0])
+    else:
+        for cand in (
+            stats.get("block_draft_width"),
+            stats.get("active_block_width"),
+            bd_adm.get("active_block_width") if isinstance(bd_adm, Mapping) else None,
+            bd_adm.get("draft_width") if isinstance(bd_adm, Mapping) else None,
+        ):
+            if cand is not None:
+                try:
+                    w_val = int(cand)
+                    if w_val > 0:
+                        dominant = w_val
+                        break
+                except (TypeError, ValueError):
+                    continue
+    return counts, dominant
+
+
+def _remember_block_draft_runtime_widths(
+    state: Any | None,
+    *,
+    stats: Mapping[str, Any] | None,
+    width_counts: Mapping[str, int],
+    dominant_width: int | None,
+) -> None:
+    if state is None:
+        return
+    try:
+        if width_counts:
+            setattr(state, "_last_block_draft_width_counts", dict(width_counts))
+        if dominant_width is not None:
+            setattr(state, "_last_block_draft_active_width", int(dominant_width))
+        if isinstance(stats, Mapping):
+            cva = stats.get("compiled_verify_admission")
+            bd_adm = cva.get("block_drafter") if isinstance(cva, Mapping) else None
+            raw_bs = (
+                bd_adm.get("block_size")
+                if isinstance(bd_adm, Mapping) and bd_adm.get("block_size") is not None
+                else stats.get("block_size")
+            )
+            if raw_bs is not None and int(raw_bs) > 0:
+                setattr(state, "_last_block_draft_block_size", int(raw_bs))
+    except Exception:
+        pass
+
+
+def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> bool:
     """Single sink for per-request telemetry records.
 
     Appends to the in-RAM ring (dashboard `recent`) and, when
     --request-log-jsonl / MTPLX_REQUEST_LOG_JSONL is set, durably appends the
-    same record as one JSON line. The JSONL is the forensics source
-    `scripts/session_forensics.py` reads — the 2026-07-20 chess-session
-    investigation had to reconstruct history from a 32-entry RAM ring; this
-    keeps the full trail. Best-effort: telemetry must never fail a request.
+    same record as one JSON line. Returns False when suppressed because a
+    terminal stream row for the same ``request_id`` was already finalized.
+    Best-effort: telemetry must never fail a request.
     """
+    if _STREAM_ROWS.is_finalized(record.get("request_id")):
+        return False
     try:
         # Route observability (2026-08-26): the packed-SDPA route declines
         # silently unless its TRACE env is set — the 147.4k decode cliff hid
@@ -20302,13 +20565,28 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> Non
         from ..moe_prefill_combine import stats as _moe_combine_stats
 
         wide = _wide_recurrence_stats()
+        wide_keys = ("calls", "checks", "check_failures", "fallbacks", "unchecked_calls")
+        wide_curr = {key: int(wide.get(key, 0) or 0) for key in wide_keys}
+        wide_prev = getattr(state, "_last_gdn_wide_recurrence_stats", None)
+        if isinstance(wide_prev, dict):
+            wide_delta = {
+                key: (
+                    wide_curr[key] - int(wide_prev.get(key, 0) or 0)
+                    if wide_curr[key] >= int(wide_prev.get(key, 0) or 0)
+                    else wide_curr[key]
+                )
+                for key in wide_keys
+            }
+        else:
+            wide_delta = dict(wide_curr)
+        try:
+            setattr(state, "_last_gdn_wide_recurrence_stats", wide_curr)
+        except Exception:
+            pass
         record.setdefault(
             "prefill_routes",
             {
-                "gdn_wide_recurrence": {
-                    key: wide.get(key, 0)
-                    for key in ("calls", "checks", "check_failures", "fallbacks", "unchecked_calls")
-                },
+                "gdn_wide_recurrence": wide_delta,
                 "moe_prefill_combine": _moe_combine_stats(),
             },
         )
@@ -20335,9 +20613,19 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> Non
         record.get("request_received_monotonic_s"), record.get("ttft_s")
     ).items():
         record.setdefault(key, value)
+    for key, value in _POWER_TELEMETRY_CACHE.snapshot().items():
+        record.setdefault(key, value)
     # The speed and quality dial this row was served at (mtplx/precision.py).
     for key, value in (getattr(state, "precision_fields", None) or {}).items():
         record.setdefault(key, value)
+    row_compute_mode = str(
+        record.get("compute_mode") or _state_compute_mode_wire(state) or "lossless"
+    ).strip().lower()
+    if (
+        row_compute_mode != "lossless"
+        or str(record.get("generation_mode") or "").strip().lower() == "block-drafter"
+    ):
+        record["lossless"] = False
     # Why this request re-read part of its prompt, as its prefill events said.
     rereads = getattr(getattr(state, "dashboard", None), "rereads", None)
     if rereads is not None and record.get("request_id"):
@@ -20357,15 +20645,16 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> Non
             if resolved_effort is not None:
                 record["resolved_reasoning_effort"] = resolved_effort
     safe = _json_safe(record)
+    path = _request_log_path(state)
+    # A chat stream still sending writes its row itself (_StreamRows). Check
+    # atomically before updating the RAM ring or flight log so a late worker
+    # completion after a terminal stream error/cancel cannot write a duplicate.
+    held, superseded, dropped = _STREAM_ROWS._hold_if_active(safe, path)
+    if dropped:
+        return False
     # Warmup generations (startup pass and the idle background ladder) are
     # not user requests: keep them out of the RAM ring that feeds the
-    # dashboard's `latest`/`recent` — the same contract
-    # _dashboard_record_completion enforces for the bus and rolling gauge.
-    # A ladder rung firing minutes after a real request was replacing that
-    # request's receipt as /v1/mtplx/snapshot `latest`, handing the app a
-    # warmup row (request_id null) in place of the user's acceptance
-    # counters. Flight end + the durable JSONL below still record warmup
-    # rows so forensics keeps the full trail.
+    # dashboard's `latest`/`recent` (same contract as _dashboard_record_completion).
     if not bool(safe.get("warmup")):
         _append_metrics_row(state, safe)
     # Flight recorder terminal event: every completion path (normal, cancel,
@@ -20375,13 +20664,11 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> Non
         _flight(state).end(safe.get("request_id"), safe)
     except Exception:
         pass
-    path = _request_log_path(state)
-    # A chat stream still sending writes its row itself (_StreamRows).
-    held, superseded = _STREAM_ROWS.hold(safe, path)
     if superseded is not None:
         _append_request_log_line(*superseded)
     if not held:
         _append_request_log_line(safe, path)
+    return True
 
 
 def _append_request_log_line(record: dict[str, Any], path: str | None) -> None:
@@ -21489,6 +21776,20 @@ def _round_phases_ms(stats: dict[str, Any], decode_elapsed_s: float) -> dict[str
     for label, name in _ROUND_PHASE_TOTALS:
         phases[label] = per_round(name)
         total += phases[label]
+    fused_s = float(stats.get("fused_round_time_s") or 0.0)
+    verify_time_s = float(stats.get("verify_time_s") or 0.0)
+    if fused_s > 0.0:
+        fused_ms = round(fused_s * 1000.0 / rounds, 3)
+        phases["fused_round"] = fused_ms
+        total += fused_ms
+    elif (
+        float(stats.get("verify_forward_time_s") or 0.0) == 0.0
+        and float(stats.get("verify_eval_time_s") or 0.0) == 0.0
+        and verify_time_s > 0.0
+    ):
+        fused_ms = round(verify_time_s * 1000.0 / rounds, 3)
+        phases["fused_round"] = fused_ms
+        total += fused_ms
     wall = round(max(0.0, float(decode_elapsed_s)) * 1000.0 / rounds, 3)
     phases["round"] = wall
     phases["unattributed"] = round(wall - total, 3)
@@ -21499,12 +21800,23 @@ def _round_phases_ms(stats: dict[str, Any], decode_elapsed_s: float) -> dict[str
     native = verify.get("native_engine") if isinstance(verify, dict) else None
     timing = native.get("timing_ms") if isinstance(native, dict) else None
     if isinstance(timing, dict) and timing.get("samples"):
-        phases["native_share"] = round(int(timing["samples"]) / rounds, 4)
+        raw_native_calls = native.get("native_calls")
+        if raw_native_calls is None:
+            raw_native_calls = native.get("native")
+        if raw_native_calls is not None:
+            true_native = max(0, min(int(raw_native_calls or 0), rounds))
+        else:
+            true_native = max(0, min(int(timing["samples"] or 0), rounds))
+        phases["native_share"] = round(true_native / rounds, 4)
         phases["native"] = {
             name: value.get("mean")
             for name, value in timing.items()
             if isinstance(value, dict) and "mean" in value
         }
+    elif _is_block_drafter_stats(stats):
+        nr = _native_rounds(stats)
+        if isinstance(nr, dict):
+            phases["native_share"] = nr.get("native_share")
     return phases
 
 
@@ -21532,6 +21844,9 @@ def _native_rounds(stats: dict[str, Any]) -> dict[str, Any] | None:
     """
 
     rounds = int(stats.get("verify_calls") or 0)
+    verify_total_stat = int(stats.get("verify_total_rounds") or 0)
+    if rounds <= 0 and verify_total_stat > 0:
+        rounds = verify_total_stat
     if rounds <= 0:
         return None
     graphbank = stats.get("graphbank")
@@ -21539,13 +21854,67 @@ def _native_rounds(stats: dict[str, Any]) -> dict[str, Any] | None:
     bank = bank if isinstance(bank, dict) else {}
     site = bank.get("native_engine")
     site = site if isinstance(site, dict) else {}
-    native = int(site.get("native") or 0)
+    is_block_draft = _is_block_drafter_stats(stats)
     reasons: dict[str, int] = {}
 
     def add(reason: Any, count: Any) -> None:
         count = int(count or 0)
         if count > 0:
             reasons[str(reason)] = reasons.get(str(reason), 0) + count
+
+    if is_block_draft or (not bank and verify_total_stat > 0):
+        cva = stats.get("compiled_verify_admission")
+        bd_adm = cva.get("block_drafter") if isinstance(cva, Mapping) else None
+        raw_draft_native = stats.get("draft_native_rounds")
+        if raw_draft_native is None and isinstance(bd_adm, Mapping):
+            raw_draft_native = bd_adm.get("native_propose_rounds")
+        raw_verify_native = stats.get("verify_native_rounds")
+        if raw_verify_native is None and isinstance(bd_adm, Mapping):
+            raw_verify_native = bd_adm.get("native_verify_rounds")
+        draft_native = max(0, int(raw_draft_native or 0))
+        verify_native = max(0, int(raw_verify_native or 0))
+        draft_total = max(0, int(stats.get("draft_total_rounds") or 0))
+        has_draft_obs = (
+            draft_total > 0
+            or raw_draft_native is not None
+        )
+        native = min(draft_native, verify_native) if has_draft_obs else verify_native
+        native = max(0, min(native, rounds))
+        mlx = max(0, rounds - native)
+        declines_src = stats.get("decline_counters") or stats.get("round_decline_counters")
+        if isinstance(declines_src, Mapping):
+            for reason, count in declines_src.items():
+                add(reason, count)
+        if not reasons and is_block_draft and isinstance(bd_adm, Mapping):
+            add("block_draft_propose_compiled", bd_adm.get("compiled_propose_rounds"))
+            add("block_draft_propose_eager", bd_adm.get("eager_propose_rounds"))
+            add("block_draft_verify_compiled", bd_adm.get("compiled_verify_rounds"))
+            add("block_draft_verify_eager", bd_adm.get("eager_verify_rounds"))
+        if mlx > 0 and not reasons:
+            add("not_offered", mlx)
+        if native > 0 or verify_native > 0:
+            engine = "on"
+        else:
+            try:
+                from mtplx.engine import runtime as _engine_runtime
+
+                if _engine_runtime.mode() == "0":
+                    engine = "off"
+                else:
+                    why = _engine_runtime.unavailable()
+                    engine = f"unavailable: {why}" if why else "on"
+            except Exception as exc:  # noqa: BLE001 - the log row must be written
+                engine = f"unknown: {exc!r}"[:120]
+        return {
+            "rounds": rounds,
+            "native": native,
+            "mlx": mlx,
+            "native_share": round(native / rounds, 4) if rounds > 0 else None,
+            "engine": engine,
+            "mlx_reasons": dict(sorted(reasons.items())),
+        }
+
+    native = max(0, min(int(site.get("native") or 0), rounds))
 
     for reason, count in (site.get("fallback") or {}).items():
         add(reason, count)
@@ -21576,7 +21945,7 @@ def _native_rounds(stats: dict[str, Any]) -> dict[str, Any] | None:
         add(reason, count)
     left = rounds - native - sum(reasons.values())
     if left > 0:
-        add("not_offered" if bank else "no_compiled_lane", left)
+        add("not_offered" if (bank or native > 0) else "no_compiled_lane", left)
     if site:
         if site.get("mode") == "0":
             engine = "off"
@@ -21600,8 +21969,8 @@ def _native_rounds(stats: dict[str, Any]) -> dict[str, Any] | None:
     return {
         "rounds": rounds,
         "native": native,
-        "mlx": rounds - native,
-        "native_share": round(native / rounds, 4),
+        "mlx": max(0, rounds - native),
+        "native_share": round(native / rounds, 4) if rounds > 0 else None,
         "engine": engine,
         "mlx_reasons": dict(sorted(reasons.items())),
     }
@@ -21887,6 +22256,25 @@ def _metrics_envelope(
     adaptive_dtemp = stats.get("draft_sampler_adaptive_dtemp")
     if adaptive_dtemp:
         envelope["draft_sampler_adaptive_dtemp"] = adaptive_dtemp
+    if _is_block_drafter_stats(stats):
+        width_counts, dominant_width = _extract_block_draft_width_info(stats)
+        envelope["generation_mode"] = "block-drafter"
+        envelope["request_generation_mode"] = "block-drafter"
+        envelope["mtp_depth"] = None
+        envelope["request_effective_mtp_depth"] = None
+        envelope["block_draft_width"] = dominant_width
+        envelope["verify_width_counts"] = width_counts
+        envelope["lossless"] = False
+        if int(envelope.get("drafted_tokens") or 0) == 0 and width_counts:
+            drafted_total = sum(
+                max(0, int(w) - 1) * int(c) for w, c in width_counts.items()
+            )
+            envelope["drafted_tokens"] = drafted_total
+            envelope["rejected_drafts"] = max(
+                0, drafted_total - int(envelope.get("accepted_drafts") or 0)
+            )
+    elif str(envelope.get("compute_mode") or _state_compute_mode_wire(state) or "lossless").strip().lower() != "lossless":
+        envelope["lossless"] = False
     return envelope
 
 
@@ -22520,6 +22908,8 @@ DASHBOARD_READ_ONLY_SETTINGS_KEYS: tuple[str, ...] = (
     "api_key_source",
     "architecture_id",
     "backend_id",
+    "block_draft_candidates",
+    "block_draft_width",
     "chat_template_hash",
     "chat_template_profile",
     "compute_mode_immutable",
@@ -23154,7 +23544,7 @@ def _health_prefill_lanes_payload() -> dict[str, Any]:
 
 def _server_fan_mode(state: Any) -> str:
     try:
-        return normalize_fan_mode(
+        return _normalize_server_fan_mode(
             getattr(state, "fan_mode", None)
             or getattr(getattr(state, "args", None), "fan_mode", None)
             or os.environ.get("MTPLX_FAN_MODE")
@@ -23218,10 +23608,10 @@ def _thermal_health_payload(
     smart = smart_status or {}
     smart_boost_active = _smart_fan_boost_active(fan_mode, smart)
     return {
-        "max_requested": fan_mode == FAN_MODE_MAX
+        "max_requested": fan_mode in (FAN_MODE_MAX, FAN_MODE_OVERDRIVE)
         or smart_boost_active
         or os.environ.get("MTPLX_MAX_REQUESTED") == "1",
-        "max_verified": fan_mode == FAN_MODE_MAX
+        "max_verified": fan_mode in (FAN_MODE_MAX, FAN_MODE_OVERDRIVE)
         and bool(max_verified is None or max_verified.get("ok", True)),
         "actual_ramp_verified": actual_ramp_verified,
         "smart": smart,
@@ -23386,9 +23776,19 @@ def _mtplx_apply_settings_payload(
     applied: dict[str, Any] = {}
     with state.lock:
         backend = _backend_descriptor(state)
-        previous_policy = str(getattr(state.args, "adaptive_policy", "none") or "none")
+        smode_rt = _build_smode_runtime_payload(
+            state, resolved_mode=_state_compute_mode_wire(state), stats=None
+        )
+        block_drafter_active = smode_rt.get("speculation_active") == "block-drafter"
         for key, raw in payload.items():
             if raw is None:
+                continue
+            if (
+                key == "generation_mode"
+                and block_drafter_active
+                and str(raw).strip().lower() == "block-drafter"
+            ):
+                # Dashboard echo-back of the active S-Mode block-drafter mode is a no-op.
                 continue
             if key == "reasoning":
                 try:
@@ -23456,18 +23856,6 @@ def _mtplx_apply_settings_payload(
             else:
                 setattr(state.args, key, value)
             applied[key] = value
-        lane_policy = getattr(state.args, "_lane_adaptive_policy", None)
-        if (
-            lane_policy not in (None, "none", "expected_value")
-            and previous_policy == "none"
-            and applied.get("adaptive_policy") == "expected_value"
-        ):
-            # The app turns "adaptive depth" on under its own default name
-            # when the daemon runs no policy; on a lane with its own per-round
-            # choice (the 35B-A3B's ``rounds``, ``--lane-adaptive-policy``) the
-            # switch means that choice.
-            state.args.adaptive_policy = lane_policy
-            applied["adaptive_policy"] = lane_policy
         implicit_draft_updates: dict[str, Any] = {}
         draft_fields = {"draft_temperature", "draft_top_p", "draft_top_k"}
         explicit_draft = bool(draft_fields.intersection(applied))
@@ -23671,6 +24059,18 @@ def _mtplx_current_settings(state: "ServerState") -> dict[str, Any]:
     if reasoning not in {"auto", "on", "off"}:
         reasoning = "on" if bool(getattr(args, "enable_thinking", True)) else "off"
     tool_prompt_mode = _tool_prompt_mode_from_args(args)
+    smode_rt = _build_smode_runtime_payload(
+        state, resolved_mode=_state_compute_mode_wire(state), stats=None
+    )
+    block_drafter_active = smode_rt.get("speculation_active") == "block-drafter"
+    block_draft_settings: dict[str, Any] = (
+        {
+            "block_draft_width": smode_rt.get("active_block_width"),
+            "block_draft_candidates": list(smode_rt.get("depth_candidates") or []),
+        }
+        if block_drafter_active
+        else {}
+    )
     return {
         "reasoning": reasoning,
         "tool_prompt_mode": tool_prompt_mode,
@@ -23688,21 +24088,30 @@ def _mtplx_current_settings(state: "ServerState") -> dict[str, Any]:
             _CHAT_TEMPLATE_PROFILE_LOCAL,
         ),
         "chat_template_hash": getattr(state, "template_hash", None),
-        "generation_mode": str(getattr(args, "generation_mode", "mtp") or "mtp"),
+        "generation_mode": (
+            "block-drafter"
+            if block_drafter_active
+            else str(getattr(args, "generation_mode", "mtp") or "mtp")
+        ),
         "depth": int(getattr(args, "depth", 3) or 3),
         "depth_max": int(backend.draft_semantics.maximum),
         # Live-mutable like depth: the daemon builds its depth policy per
         # request from state.args, so the app's Adaptive depth toggle needs
-        # no restart. A family that owns its own draft policy reports
-        # unsupported and the toggle stays hidden.
+        # no restart. A family that owns its own draft policy or runs
+        # block-drafter reports unsupported and the toggle stays hidden.
         "adaptive_policy": str(getattr(args, "adaptive_policy", "none") or "none"),
         # What the engine actually serves for that request (PX.1): "none"
         # plus a reason when the family has a compiled verifier at one depth
         # only ("adaptive depth has no effect on this model yet").
         "adaptive_policy_effective": _engine_depth_policy(args)["policy"],
         "adaptive_policy_reason": _engine_depth_policy(args)["reason"],
-        "adaptive_depth_supported": bool(backend.supports("native_adaptive_depth_policy")),
-        "draft_control": backend.draft_semantics.to_dict(),
+        "adaptive_depth_supported": (
+            False
+            if block_drafter_active
+            else bool(backend.supports("native_adaptive_depth_policy"))
+        ),
+        "draft_control": None if block_drafter_active else backend.draft_semantics.to_dict(),
+        **block_draft_settings,
         "backend_id": backend.backend_id,
         "architecture_id": backend.architecture_id,
         "model_family": model_controls["model_family"],
@@ -30357,10 +30766,13 @@ def _precision_health(state: Any) -> dict[str, Any]:
         return {}
     from mtplx import precision as dial
 
-    return {
+    fields = {
         **(getattr(state, "precision_fields", None) or {}),
         "positions": [resolved.to_dict() for resolved in dial.positions(capability)],
     }
+    if _state_compute_mode_wire(state) != "lossless":
+        fields["lossless"] = False
+    return fields
 
 
 def _native_engine_status_fields() -> dict[str, Any]:
@@ -31039,6 +31451,303 @@ def _receipt_requires_draft_stage(
     return True
 
 
+def _normalize_smode_kv_mode(raw: Any) -> str:
+    norm = str(raw or "").strip().lower().replace("-", "_")
+    if norm in {"q8", "int8", "rot_int8", "rot8", "tiered_rot_q8", "tiered_rot_int8"}:
+        return "q8"
+    if norm in {"q4", "int4", "rot_int4", "rot4", "rot_k5v4", "k5v4", "tiered_rot_q4", "tiered_rot_int4"}:
+        return "q4"
+    return "off"
+
+
+def _resolve_smode_kv_quant_active(
+    state: Any | None,
+    *,
+    args: Any | None,
+    runtime: Any | None,
+    mode_wire: str,
+    stats: Mapping[str, Any] | None,
+) -> str:
+    """Report actual active KV quant mode without trusting dead env stamps.
+
+    Never imports ``mtplx.smode`` when lossless.
+    """
+    paged_kv = str(
+        getattr(args, "paged_kv_quantization", None)
+        or _effective_paged_kv_quantization()
+        or "off"
+    ).strip().lower()
+    if paged_kv not in {"off", "q8", "q4"}:
+        paged_kv = str(_effective_paged_kv_quantization() or "off").strip().lower()
+    if mode_wire == "lossless":
+        return paged_kv
+
+    v3_smode = stats.get("v3_smode") if isinstance(stats, Mapping) else None
+    ctx = getattr(state, "smode_runtime_context", None) if state is not None else None
+    smode_session = (
+        getattr(runtime, "smode_session", None)
+        or getattr(runtime, "_active_smode_session", None)
+        or (getattr(state, "smode_session", None) if state is not None else None)
+    )
+    kv_rt_enabled: bool | None = None
+    if isinstance(v3_smode, Mapping) and "kv_quant_runtime_enabled" in v3_smode:
+        kv_rt_enabled = bool(v3_smode.get("kv_quant_runtime_enabled"))
+    elif smode_session is not None and getattr(smode_session, "profile", None) is not None:
+        raw_en = getattr(smode_session.profile, "kv_quant_runtime_enabled", None)
+        if raw_en is not None:
+            kv_rt_enabled = bool(raw_en)
+    elif ctx is not None:
+        raw_en = (
+            ctx.get("kv_quant_runtime_enabled")
+            if isinstance(ctx, Mapping)
+            else getattr(ctx, "kv_quant_runtime_enabled", None)
+        )
+        if raw_en is None:
+            prof = ctx.get("profile") if isinstance(ctx, Mapping) else getattr(ctx, "profile", None)
+            if prof is not None:
+                raw_en = (
+                    prof.get("kv_quant_runtime_enabled")
+                    if isinstance(prof, Mapping)
+                    else getattr(prof, "kv_quant_runtime_enabled", None)
+                )
+        if raw_en is not None:
+            kv_rt_enabled = bool(raw_en)
+
+    if kv_rt_enabled is False:
+        return paged_kv
+
+    if isinstance(v3_smode, Mapping):
+        kv_tiered = v3_smode.get("kv_tiered_rot")
+        if isinstance(kv_tiered, Mapping) and "active" in kv_tiered:
+            if bool(kv_tiered.get("active")):
+                mapped = _normalize_smode_kv_mode(kv_tiered.get("kv_mode"))
+                return mapped if mapped != "off" else "q8"
+            return paged_kv
+        if "tiered_rot_kv_active" in v3_smode:
+            if bool(v3_smode.get("tiered_rot_kv_active")):
+                mapped = _normalize_smode_kv_mode(
+                    v3_smode.get("kv_mode") or os.environ.get("MTPLX_SMODE_KV_QUANT")
+                )
+                return mapped if mapped != "off" else "q8"
+            return paged_kv
+
+    if smode_session is not None and hasattr(smode_session, "tiered_rot_kv_active"):
+        if bool(getattr(smode_session, "tiered_rot_kv_active", False)):
+            sess_kv_mode = getattr(getattr(smode_session, "profile", None), "kv_mode", None)
+            mapped = _normalize_smode_kv_mode(
+                sess_kv_mode or os.environ.get("MTPLX_SMODE_KV_QUANT")
+            )
+            return mapped if mapped != "off" else "q8"
+        return paged_kv
+
+    return paged_kv
+
+
+def _extract_block_size_from_obj(obj: Any) -> int | None:
+    if obj is None:
+        return None
+    for candidate in (
+        getattr(obj, "block_size", None),
+        getattr(getattr(obj, "spec", None), "block_size", None),
+        getattr(getattr(obj, "config", None), "block_size", None),
+        getattr(getattr(getattr(obj, "drafter", None), "spec", None), "block_size", None),
+        getattr(getattr(getattr(obj, "drafter", None), "config", None), "block_size", None),
+    ):
+        if candidate is not None:
+            try:
+                val = int(candidate)
+                if val > 0:
+                    return val
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def _resolve_block_drafter_runtime_fields(
+    state: Any | None,
+    *,
+    runtime: Any | None,
+    stats: Mapping[str, Any] | None,
+    dflash2_status: Any | None,
+) -> dict[str, Any]:
+    """Return ``block_size``, ``depth_candidates``, ``active_block_width``,
+    and ``last_verify_width_counts`` for ``smode_runtime``."""
+    block_size: int | None = None
+    cva = stats.get("compiled_verify_admission") if isinstance(stats, Mapping) else None
+    bd_adm = cva.get("block_drafter") if isinstance(cva, Mapping) else None
+
+    if isinstance(bd_adm, Mapping) and bd_adm.get("block_size") is not None:
+        try:
+            val = int(bd_adm["block_size"])
+            if val > 0:
+                block_size = val
+        except (TypeError, ValueError):
+            pass
+    if block_size is None and isinstance(stats, Mapping) and stats.get("block_size") is not None:
+        try:
+            val = int(stats["block_size"])
+            if val > 0:
+                block_size = val
+        except (TypeError, ValueError):
+            pass
+    if block_size is None and runtime is not None:
+        block_size = _extract_block_size_from_obj(getattr(runtime, "block_drafter", None))
+    if block_size is None and runtime is not None:
+        bd_cache = getattr(runtime, "_mtplx_block_drafter_cache", None)
+        if isinstance(bd_cache, Mapping):
+            for entry in bd_cache.values():
+                block_size = _extract_block_size_from_obj(entry)
+                if block_size is not None:
+                    break
+    if block_size is None and isinstance(dflash2_status, Mapping) and dflash2_status.get("block_size") is not None:
+        try:
+            val = int(dflash2_status["block_size"])
+            if val > 0:
+                block_size = val
+        except (TypeError, ValueError):
+            pass
+    if block_size is None and runtime is not None:
+        block_size = _extract_block_size_from_obj(getattr(runtime, "dflash2", None))
+    if block_size is None and state is not None:
+        raw_last_bs = getattr(state, "_last_block_draft_block_size", None)
+        if raw_last_bs is not None:
+            try:
+                val = int(raw_last_bs)
+                if val > 0:
+                    block_size = val
+            except (TypeError, ValueError):
+                pass
+    if block_size is None and state is not None:
+        last_metrics = getattr(state, "last_metrics", None)
+        if isinstance(last_metrics, (list, tuple)):
+            for row in reversed(last_metrics):
+                if not isinstance(row, Mapping):
+                    continue
+                rcva = row.get("compiled_verify_admission")
+                rbd = rcva.get("block_drafter") if isinstance(rcva, Mapping) else None
+                if isinstance(rbd, Mapping) and rbd.get("block_size") is not None:
+                    try:
+                        val = int(rbd["block_size"])
+                        if val > 0:
+                            block_size = val
+                            break
+                    except (TypeError, ValueError):
+                        pass
+
+    depth_candidates: list[int] = []
+    raw_cands: Any = None
+    if isinstance(bd_adm, Mapping):
+        raw_cands = bd_adm.get("depth_candidates")
+        if raw_cands is None and isinstance(bd_adm.get("depth_controller"), Mapping):
+            raw_cands = bd_adm["depth_controller"].get("candidates")
+    if isinstance(raw_cands, (list, tuple)):
+        parsed_cands: list[int] = []
+        for item in raw_cands:
+            try:
+                v = int(item)
+                if v >= 2:
+                    parsed_cands.append(v)
+            except (TypeError, ValueError):
+                continue
+        if parsed_cands:
+            depth_candidates = sorted(set(parsed_cands))
+    if not depth_candidates and block_size is not None and block_size >= 2:
+        depth_mod = sys.modules.get("mtplx.block_draft.depth")
+        default_fn = getattr(depth_mod, "default_depth_candidates", None) if depth_mod is not None else None
+        if callable(default_fn):
+            try:
+                depth_candidates = [
+                    int(w) for w in default_fn(block_size, fused_round=True)
+                ]
+            except Exception:
+                depth_candidates = []
+        if not depth_candidates:
+            raw_w = str(os.environ.get("MTPLX_BLOCK_DRAFT_WIDTH") or "").strip()
+            if raw_w.isdigit() and int(raw_w) >= 2:
+                depth_candidates = [min(int(raw_w), block_size)]
+            elif _env_flag_truthy("MTPLX_BLOCK_DRAFT_ADAPTIVE_WIDTH"):
+                sweep = [w for w in (4, 6, 8, 12, 16) if 2 <= w <= block_size]
+                depth_candidates = sweep if sweep else [block_size]
+            else:
+                raw_env = str(os.environ.get("MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES") or "").strip()
+                if raw_env:
+                    depth_candidates = sorted(
+                        {
+                            int(part.strip())
+                            for part in raw_env.split(",")
+                            if part.strip().isdigit() and 2 <= int(part.strip()) <= block_size
+                        }
+                    )
+            if not depth_candidates:
+                if block_size <= 4:
+                    depth_candidates = [block_size]
+                elif block_size == 8:
+                    depth_candidates = [4, 8]
+                else:
+                    hi = min(12, block_size)
+                    picks = [w for w in (4, 6, 8, 10, 12) if 4 <= w <= hi]
+                    if hi not in picks:
+                        picks.append(hi)
+                    if 4 not in picks:
+                        picks.insert(0, 4)
+                    depth_candidates = sorted(set(picks))
+    if not depth_candidates:
+        raw_w = str(os.environ.get("MTPLX_BLOCK_DRAFT_WIDTH") or "").strip()
+        if raw_w.isdigit() and int(raw_w) >= 2:
+            depth_candidates = [int(raw_w)]
+        else:
+            raw_env = str(os.environ.get("MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES") or "").strip()
+            if raw_env:
+                parsed = sorted(
+                    {
+                        int(part.strip())
+                        for part in raw_env.split(",")
+                        if part.strip().isdigit() and int(part.strip()) >= 2
+                    }
+                )
+                depth_candidates = parsed
+
+    width_counts, dominant_width = _extract_block_draft_width_info(stats)
+    if not width_counts and state is not None:
+        cached_counts = getattr(state, "_last_block_draft_width_counts", None)
+        if isinstance(cached_counts, Mapping) and cached_counts:
+            width_counts, cached_dom = _extract_block_draft_width_info(
+                {"verify_width_counts": cached_counts}
+            )
+            if dominant_width is None:
+                dominant_width = cached_dom
+    if not width_counts and state is not None:
+        last_metrics = getattr(state, "last_metrics", None)
+        if isinstance(last_metrics, (list, tuple)):
+            for row in reversed(last_metrics):
+                if not isinstance(row, Mapping):
+                    continue
+                rc, rd = _extract_block_draft_width_info(row)
+                if rc or rd is not None:
+                    width_counts = rc
+                    if dominant_width is None:
+                        dominant_width = rd
+                    break
+    if dominant_width is None and state is not None:
+        raw_last_w = getattr(state, "_last_block_draft_active_width", None)
+        if raw_last_w is not None:
+            try:
+                w_val = int(raw_last_w)
+                if w_val > 0:
+                    dominant_width = w_val
+            except (TypeError, ValueError):
+                pass
+    if dominant_width is None and len(depth_candidates) == 1:
+        dominant_width = depth_candidates[0]
+
+    return {
+        "block_size": block_size,
+        "depth_candidates": depth_candidates,
+        "active_block_width": dominant_width,
+        "last_verify_width_counts": width_counts,
+    }
+
+
 def _build_smode_runtime_payload(
     state: Any | None,
     *,
@@ -31146,13 +31855,13 @@ def _build_smode_runtime_payload(
 
     attention_quant_active = _effective_attention_quant(args, runtime=runtime)
 
-    kv_quant_active = str(
-        getattr(args, "paged_kv_quantization", None)
-        or _effective_paged_kv_quantization()
-        or "off"
-    ).strip().lower()
-    if kv_quant_active not in {"off", "q8", "q4"}:
-        kv_quant_active = str(_effective_paged_kv_quantization() or "off").strip().lower()
+    kv_quant_active = _resolve_smode_kv_quant_active(
+        state,
+        args=args,
+        runtime=runtime,
+        mode_wire=mode_wire,
+        stats=stats,
+    )
 
     ngram_flag = (
         str(getattr(args, "ngram_table", "auto") or "auto")
@@ -31212,6 +31921,15 @@ def _build_smode_runtime_payload(
         "kv_quant_active": kv_quant_active,
         "ngram_table_active": ngram_table_active,
     }
+    if speculation_active == "block-drafter":
+        payload.update(
+            _resolve_block_drafter_runtime_fields(
+                state,
+                runtime=runtime,
+                stats=stats,
+                dflash2_status=dflash2_status,
+            )
+        )
     if (executed_spec is not None and executed_spec != configured_spec) or decline_reason:
         payload["speculation_configured"] = configured_spec
         payload["speculation_executed"] = speculation_active
@@ -31358,7 +32076,15 @@ def _compute_stage_native_metrics(
             # Record observed V3 decode rounds WITHOUT fabricating native_rounds!
             verify_total = int(v3_decode_rounds)
 
-    prefill_pct = _stage_native_pct(prefill_native, prefill_total)
+    if (
+        isinstance(stats, dict)
+        and "prefill_native_pct" in stats
+        and stats.get("prefill_native_pct") is None
+        and prefill_native == 0
+    ):
+        prefill_pct = None
+    else:
+        prefill_pct = _stage_native_pct(prefill_native, prefill_total)
     draft_pct = _stage_native_pct(draft_native, draft_total)
     verify_pct = _stage_native_pct(verify_native, verify_total)
     combined_pct = _honest_native_round_pct(
@@ -35942,6 +36668,8 @@ def _generation_truth_stats(
     )
     if effective_mode == "mtp" and load_mtp and runtime_mtp_enabled:
         benchmark_mode = "mtplx_mtp_loaded_mtp_decode"
+    elif effective_mode == "block-drafter":
+        benchmark_mode = "mtplx_block_drafter_decode"
     elif effective_mode == "ar" and load_mtp and runtime_mtp_enabled:
         benchmark_mode = "mtplx_mtp_loaded_target_ar"
     elif effective_mode == "ar" and not load_mtp and not runtime_mtp_enabled:
@@ -36275,6 +37003,8 @@ PUBLIC_MTPLX_STATS_KEYS = (
     "mtp_batch_session_cache_bypass",
     "mtp_disabled_reason",
     "mtp_depth",
+    "block_draft_width",
+    "verify_width_counts",
     "speculative_depth",
     "requested_mtp_depth",
     "requested_speculative_depth",
@@ -36596,6 +37326,132 @@ def _merge_final_bridge_stats_into_latest_metrics(
             latest[key] = stats[key]
 
 
+def _partial_stream_engine_fields(
+    state: Any,
+    *,
+    response_id: str | None,
+    request_observability: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Collect best-effort engine, compute-mode, power, and live worker counters
+    for cancelled or failed stream receipts so fields are not left as None."""
+    obs = request_observability if isinstance(request_observability, Mapping) else {}
+    args = getattr(state, "args", None) if state is not None else None
+    runtime = getattr(state, "runtime", None) if state is not None else None
+    compute_mode = _state_compute_mode_wire(state)
+    smode_rt: dict[str, Any] | None = None
+    if (
+        args is not None
+        or runtime is not None
+        or (state is not None and getattr(state, "compute_mode", None) is not None)
+    ):
+        try:
+            smode_rt = _build_smode_runtime_payload(
+                state, resolved_mode=compute_mode, stats=None
+            )
+        except Exception:
+            smode_rt = None
+    spec_active = (
+        smode_rt.get("speculation_active") if isinstance(smode_rt, Mapping) else None
+    )
+    if spec_active == "block-drafter":
+        generation_mode = "block-drafter"
+    else:
+        generation_mode = str(
+            obs.get("request_generation_mode")
+            or (getattr(args, "generation_mode", None) if args is not None else None)
+            or "mtp"
+        ).strip().lower() or "mtp"
+    precision_fields = (
+        getattr(state, "precision_fields", None) if state is not None else None
+    )
+    if compute_mode != "lossless" or generation_mode == "block-drafter":
+        lossless = False
+    elif isinstance(precision_fields, Mapping) and "lossless" in precision_fields:
+        lossless = bool(precision_fields["lossless"])
+    else:
+        lossless = True
+    adaptive_policy = (
+        str(getattr(args, "adaptive_policy", None) or "none")
+        if args is not None
+        else "none"
+    )
+    fields: dict[str, Any] = {
+        "compute_mode": compute_mode,
+        "generation_mode": generation_mode,
+        "lossless": lossless,
+        "adaptive_policy": adaptive_policy,
+    }
+    if smode_rt:
+        fields["smode_runtime"] = smode_rt
+    if generation_mode == "block-drafter":
+        fields["mtp_depth"] = None
+        fields["block_draft_width"] = (
+            smode_rt.get("active_block_width") if isinstance(smode_rt, Mapping) else None
+        )
+        if isinstance(smode_rt, Mapping) and smode_rt.get("last_verify_width_counts"):
+            fields["verify_width_counts"] = dict(smode_rt["last_verify_width_counts"])
+    elif generation_mode == "ar":
+        fields["mtp_depth"] = 0
+    else:
+        raw_depth = (
+            obs.get("request_effective_mtp_depth")
+            if obs.get("request_effective_mtp_depth") is not None
+            else obs.get("request_depth")
+        )
+        if raw_depth is None and args is not None:
+            raw_depth = getattr(args, "depth", None)
+        if raw_depth is not None:
+            try:
+                fields["mtp_depth"] = int(raw_depth)
+            except (TypeError, ValueError):
+                pass
+    for key, value in _POWER_TELEMETRY_CACHE.snapshot().items():
+        fields[key] = value
+    if response_id and state is not None:
+        try:
+            live = _flight(state).live_depth_snapshot(str(response_id))
+        except Exception:
+            live = {}
+        if isinstance(live, Mapping) and live:
+            for key in (
+                "verify_calls",
+                "accepted_by_depth",
+                "drafted_by_depth",
+                "verify_time_s",
+                "draft_time_s",
+                "verify_forward_time_s",
+                "accept_time_s",
+                "commit_time_s",
+                "compiled_verify_calls",
+                "eager_verify_calls",
+                "verify_route",
+                "draft_native_rounds",
+                "draft_total_rounds",
+                "draft_native_pct",
+                "verify_native_rounds",
+                "verify_total_rounds",
+                "verify_native_pct",
+                "native_round_pct",
+                "decline_counters",
+                "verify_width_counts",
+            ):
+                if key in live and live[key] is not None:
+                    fields[key] = live[key]
+            acc = live.get("accepted_by_depth")
+            if isinstance(acc, (list, tuple)) and "accepted_drafts" not in fields:
+                try:
+                    fields["accepted_drafts"] = sum(int(x or 0) for x in acc)
+                except (TypeError, ValueError):
+                    pass
+            drf = live.get("drafted_by_depth")
+            if isinstance(drf, (list, tuple)) and "drafted_tokens" not in fields:
+                try:
+                    fields["drafted_tokens"] = sum(int(x or 0) for x in drf)
+                except (TypeError, ValueError):
+                    pass
+    return fields
+
+
 def _record_stream_cancellation_metric(
     state: ServerState,
     *,
@@ -36675,7 +37531,21 @@ def _record_stream_cancellation_metric(
         if cleanup is not None:
             envelope["mlx_cache_cleanup"] = cleanup
         envelope.update(_mlx_allocator_public_stats())
+    partial_engine = _partial_stream_engine_fields(
+        state,
+        response_id=response_id,
+        request_observability=request_observability,
+    )
+    envelope.update(partial_engine)
     envelope.update(request_observability)
+    if partial_engine.get("generation_mode") == "block-drafter":
+        envelope["generation_mode"] = "block-drafter"
+        envelope["request_generation_mode"] = "block-drafter"
+        envelope["mtp_depth"] = None
+        envelope["request_effective_mtp_depth"] = None
+        envelope["lossless"] = False
+    elif partial_engine.get("lossless") is False:
+        envelope["lossless"] = False
     _record_request_metrics(state, envelope)
     if not bool(envelope.get("warmup")):
         state.last_request_at = time.time()
@@ -36837,10 +37707,24 @@ def _record_stream_error_metric(
                 envelope[key] = memory[key]
     if token_times:
         envelope.update(_producer_gap_census(token_times))
-    # Allocator truth at failure time — for memory refusals this is the
+    # Allocator truth at failure time: for memory refusals this is the
     # diagnosis, not decoration.
     envelope.update(_mlx_allocator_public_stats())
+    partial_engine = _partial_stream_engine_fields(
+        state,
+        response_id=response_id,
+        request_observability=request_observability,
+    )
+    envelope.update(partial_engine)
     envelope.update(request_observability)
+    if partial_engine.get("generation_mode") == "block-drafter":
+        envelope["generation_mode"] = "block-drafter"
+        envelope["request_generation_mode"] = "block-drafter"
+        envelope["mtp_depth"] = None
+        envelope["request_effective_mtp_depth"] = None
+        envelope["lossless"] = False
+    elif partial_engine.get("lossless") is False:
+        envelope["lossless"] = False
     _record_request_metrics(state, envelope)
     if not bool(envelope.get("warmup")):
         state.last_request_at = time.time()
@@ -39653,34 +40537,81 @@ class _StreamRows:
     holds the same dict, so the app's record gets the fields too.
     """
 
-    def __init__(self) -> None:
+    _DEFAULT_MAX_FINALIZED = 4096
+
+    def __init__(self, *, max_finalized: int = _DEFAULT_MAX_FINALIZED) -> None:
         self._lock = threading.Lock()
         self._rows: dict[str, tuple[dict[str, Any], str | None] | None] = {}
+        self._max_finalized = max(1, int(max_finalized))
+        self._finalized: OrderedDict[str, None] = OrderedDict()
+
+    def _mark_finalized_locked(self, key: str) -> None:
+        self._finalized[key] = None
+        self._finalized.move_to_end(key)
+        while len(self._finalized) > self._max_finalized:
+            self._finalized.popitem(last=False)
 
     def open(self, request_id: str) -> None:
+        key = str(request_id)
         with self._lock:
-            self._rows[str(request_id)] = None
+            self._finalized.pop(key, None)
+            self._rows[key] = None
+
+    def is_finalized(self, request_id: Any) -> bool:
+        if request_id is None:
+            return False
+        key = str(request_id)
+        if not key:
+            return False
+        with self._lock:
+            return key in self._finalized
+
+    def mark_finalized(self, request_id: Any) -> None:
+        if request_id is None:
+            return
+        key = str(request_id)
+        if not key:
+            return
+        with self._lock:
+            self._mark_finalized_locked(key)
+
+    def _hold_if_active(
+        self, row: dict[str, Any], path: str | None
+    ) -> tuple[bool, tuple[dict[str, Any], str | None] | None, bool]:
+        """``(held, superseded, dropped)``: atomic check against ``_finalized``."""
+        request_id = row.get("request_id")
+        if request_id is None:
+            return False, None, False
+        key = str(request_id)
+        with self._lock:
+            if key in self._finalized:
+                return False, None, True
+            if key not in self._rows:
+                return False, None, False
+            superseded = self._rows[key]
+            self._rows[key] = (row, path)
+        return True, superseded, False
 
     def hold(
         self, row: dict[str, Any], path: str | None
     ) -> tuple[bool, tuple[dict[str, Any], str | None] | None]:
         """``(held, superseded)``: whether ``row`` waits for its stream, and
-        an earlier attempt's held row for the caller to write now."""
+        an earlier attempt's held row for the caller to write now. Already
+        finalized request_ids return ``(True, None)`` so callers skip writing
+        a duplicate line."""
 
-        request_id = row.get("request_id")
-        if request_id is None:
-            return False, None
-        with self._lock:
-            key = str(request_id)
-            if key not in self._rows:
-                return False, None
-            superseded = self._rows[key]
-            self._rows[key] = (row, path)
-        return True, superseded
+        held, superseded, dropped = self._hold_if_active(row, path)
+        if dropped:
+            return True, None
+        return held, superseded
 
     def release(self, request_id: str) -> tuple[dict[str, Any], str | None] | None:
+        key = str(request_id)
         with self._lock:
-            return self._rows.pop(str(request_id), None)
+            held = self._rows.pop(key, None)
+            if held is not None:
+                self._mark_finalized_locked(key)
+            return held
 
 
 _STREAM_ROWS = _StreamRows()
@@ -42313,7 +43244,7 @@ def _begin_smart_fan_request(
         if bool(getattr(state, "_smart_fan_fenced", False)) or _overdrive_owns_fans(state):
             return None
         try:
-            mode = normalize_fan_mode(getattr(state, "fan_mode", FAN_MODE_DEFAULT))
+            mode = _normalize_server_fan_mode(getattr(state, "fan_mode", FAN_MODE_DEFAULT))
         except ValueError:
             mode = FAN_MODE_DEFAULT
         if mode != FAN_MODE_SMART:
@@ -45295,13 +46226,17 @@ def _run_generation_steps(
         ):
             if key in stats:
                 envelope[key] = stats[key]
-        envelope["generation_mode"] = effective_mode
+        block_drafter_executed = _is_block_drafter_stats(stats)
+        reported_mode = "block-drafter" if block_drafter_executed else effective_mode
+        envelope["generation_mode"] = reported_mode
         envelope["requested_mtp_depth"] = (
-            requested_mtp_depth if effective_mode == "mtp" else 0
+            None
+            if block_drafter_executed
+            else (requested_mtp_depth if effective_mode == "mtp" else 0)
         )
         envelope["long_context_mtp_depth_policy"] = (
             (stats.get("long_context_mtp_depth_policy") or {})
-            if effective_mode == "mtp"
+            if reported_mode == "mtp"
             else {}
         )
         if effective_mode == "ar":
@@ -45345,10 +46280,27 @@ def _run_generation_steps(
                     cached_tokens=envelope.get("cached_tokens"),
                 )
             )
+        if block_drafter_executed:
+            bd_width_counts, bd_dominant_width = _extract_block_draft_width_info(stats)
+            envelope["generation_mode"] = "block-drafter"
+            envelope["request_generation_mode"] = "block-drafter"
+            envelope["mtp_depth"] = None
+            envelope["requested_mtp_depth"] = None
+            envelope["request_effective_mtp_depth"] = None
+            envelope["long_context_mtp_depth_policy"] = {}
+            envelope["block_draft_width"] = bd_dominant_width
+            envelope["verify_width_counts"] = bd_width_counts
+            envelope["lossless"] = False
+            _remember_block_draft_runtime_widths(
+                state,
+                stats=stats,
+                width_counts=bd_width_counts,
+                dominant_width=bd_dominant_width,
+            )
         if effective_mode == "ar":
             # No draft ran: request-policy stamps (e.g. the OpenCode
             # launch_default tier) must not read as draft stats on an AR
-            # response (F8 — absent, not null-with-value).
+            # response (F8 - absent, not null-with-value).
             for key in [k for k in envelope if k.startswith("draft_sampler")]:
                 del envelope[key]
         request_spans.publish(ttft_clock, envelope, stats=stats)
@@ -45365,7 +46317,7 @@ def _run_generation_steps(
         if cleanup is not None:
             envelope["mlx_cache_cleanup"] = cleanup
         envelope.update(_mlx_allocator_public_stats())
-        stats["generation_mode"] = effective_mode
+        stats["generation_mode"] = reported_mode
         # Desync receipts (dynamic draft temperature): the resolved draft
         # sampler is visible per response, so a drifted draft is provable
         # from mtplx_stats alone. AR responses carry no draft keys at all.
@@ -45384,7 +46336,7 @@ def _run_generation_steps(
             if policy_source is not None:
                 stats["draft_sampler_policy_source"] = policy_source
         stats.update(envelope)
-        stats.update(_generation_truth_stats(state, effective_mode))
+        stats.update(_generation_truth_stats(state, reported_mode))
         if effective_mode == "ar":
             stats["mtp_depth"] = 0
             stats["verify_calls"] = 0
@@ -45462,13 +46414,14 @@ def _run_generation_steps(
                 memory_stop.get("completion_tokens"),
                 memory_stop,
             )
-        _record_request_metrics(state, dict(envelope))
-        if not bool(envelope.get("warmup")):
-            # Same contract as the batch lanes: warm rungs never stamp the
-            # traffic clock (adapting community PR #300 by @Blakeolson21).
-            state.last_request_at = time.time()
-            state.requests_completed += 1
-        _dashboard_record_completion(state, envelope=envelope, stats=stats)
+        recorded = _record_request_metrics(state, dict(envelope))
+        if recorded is not False:
+            if not bool(envelope.get("warmup")):
+                # Same contract as the batch lanes: warm rungs never stamp the
+                # traffic clock (adapting community PR #300 by @Blakeolson21).
+                state.last_request_at = time.time()
+                state.requests_completed += 1
+            _dashboard_record_completion(state, envelope=envelope, stats=stats)
         last = {
             "text": out.text,
             "tokens": out.tokens,
@@ -45854,10 +46807,14 @@ class _BackgroundWarmup:
     def _ladder_generation(self, context_tokens: int) -> dict[str, Any]:
         repeats = context_tokens // max(1, len(self.prompt_ids)) + 1
         prompt_ids = (list(self.prompt_ids) * repeats)[:context_tokens]
+        # Context rungs crossing the 2048-token bucket allocate a new cap=4096+
+        # geometry; 16 tokens completes warming + recording + verifying + >=1
+        # native round during boot warmup instead of exiting at 0% native.
+        ladder_max_tokens = 16 if int(context_tokens) >= 2048 else 8
         return _run_generation(
             self.state,
             prompt_ids,
-            max_tokens=8,
+            max_tokens=ladder_max_tokens,
             temperature=self.state.args.temperature,
             top_p=self.state.args.top_p,
             top_k=self.state.args.top_k,
@@ -46085,7 +47042,7 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
                     lambda: _run_generation(
                         state,
                         long_ids,
-                        max_tokens=8,
+                        max_tokens=16,
                         temperature=state.args.temperature,
                         top_p=state.args.top_p,
                         top_k=state.args.top_k,
@@ -51014,8 +51971,26 @@ def create_app(state: ServerState) -> FastAPI:
         active_requests = max(foreground_active, dashboard_active, scheduler_active)
         fan_mode = _server_fan_mode(state)
         smart_status = _smart_fan_status(state)
-        fan_boost_active = fan_mode == FAN_MODE_MAX or _smart_fan_boost_active(
+        fan_boost_active = fan_mode in (FAN_MODE_MAX, FAN_MODE_OVERDRIVE) or _smart_fan_boost_active(
             fan_mode, smart_status
+        )
+        receipt_fields = _runtime_receipt_health_fields(state)
+        smode_rt = receipt_fields.get("smode_runtime")
+        spec_active = (
+            smode_rt.get("speculation_active") if isinstance(smode_rt, Mapping) else None
+        )
+        health_compute_mode = str(
+            receipt_fields.get("compute_mode") or _state_compute_mode_wire(state) or "lossless"
+        ).strip().lower()
+        health_generation_mode = (
+            "block-drafter"
+            if spec_active == "block-drafter"
+            else state.args.generation_mode
+        )
+        health_lossless = (
+            False
+            if (spec_active == "block-drafter" or health_compute_mode != "lossless")
+            else bool((getattr(state, "precision_fields", None) or {}).get("lossless", True))
         )
         runtime_mode = _health_runtime_mode_label(
             state.profile.name,
@@ -51049,8 +52024,9 @@ def create_app(state: ServerState) -> FastAPI:
             # Requests the A3B compiled target-prefix route (the batch
             # service's) did not take, by reason: an image turn among them.
             "a3b_route_declines": _a3b_route_decline_counts(),
-            "generation_mode": state.args.generation_mode,
+            "generation_mode": health_generation_mode,
             "default_generation_mode": state.args.generation_mode,
+            "lossless": health_lossless,
             "runtime_mode": runtime_mode,
             "parent_runtime_released_for_aime": bool(
                 getattr(state, "aime_parent_runtime_released", False)
@@ -51165,7 +52141,7 @@ def create_app(state: ServerState) -> FastAPI:
             "qwen4_install_reports": _qwen4_install_reports(state),
             "native_engine": _native_engine_health(state),
             **_native_engine_status_fields(),
-            **_runtime_receipt_health_fields(state),
+            **receipt_fields,
             "profile_env": state.profile_env_status,
             "diagnostic_env_ablation": bool(state.args.diagnostic_env_ablation),
             "mtp_history_materialize_every": (
@@ -51348,9 +52324,9 @@ def create_app(state: ServerState) -> FastAPI:
     @app.post("/v1/mtplx/settings")
     @app.post("/mtplx/settings")
     def update_mtplx_settings(update: MTPLXSettingsUpdate) -> dict[str, Any]:
-        # `update.model_dump(exclude_none=True)` keeps the public contract
-        # unchanged: omitting a field leaves the existing server value alone.
-        payload = update.model_dump(exclude_none=True)
+        # Only mutate keys explicitly present in the request body so minimal
+        # partial JSON patches never clobber untouched fields like reasoning_effort.
+        payload = update.model_dump(exclude_unset=True, exclude_none=True)
         applied = _mtplx_apply_settings_payload(state, payload) if payload else {}
         result = _server_settings_payload(state)
         if applied:
@@ -51434,7 +52410,7 @@ def create_app(state: ServerState) -> FastAPI:
     @app.post("/v1/mtplx/thermal/fan_mode")
     @app.post("/mtplx/thermal/fan_mode")
     def mtplx_thermal_fan_mode(request: FanModeRequest) -> dict[str, Any]:
-        """Set fan mode to ``max``, ``smart``, or ``default``.
+        """Set fan mode to ``overdrive``, ``max``, ``smart``, or ``default``.
 
         Thin HTTP wrapper around ``mtplx.thermal``'s verified helpers.
         Returns the verified result plus a fresh ``fan_summary`` so the
@@ -51448,13 +52424,13 @@ def create_app(state: ServerState) -> FastAPI:
         )
 
         try:
-            mode = normalize_fan_mode(request.mode)
+            mode = _normalize_server_fan_mode(request.mode)
             transition_lock = _fan_transition_lock(state)
             mode_lock = _fan_mode_lock(state)
             with transition_lock:
                 with mode_lock:
                     try:
-                        prev_mode = normalize_fan_mode(
+                        prev_mode = _normalize_server_fan_mode(
                             getattr(state, "fan_mode", FAN_MODE_DEFAULT)
                         )
                     except ValueError:
@@ -51465,21 +52441,43 @@ def create_app(state: ServerState) -> FastAPI:
                         gov_mode = getattr(governor, "mode", None)
                         set_pin = getattr(governor, "set_pin_max_fans", None)
                         if (
+                            gov_mode == _overdrive.OVERDRIVE_MODE_MAX
+                            and mode == FAN_MODE_OVERDRIVE
+                        ):
+                            state.fan_mode = FAN_MODE_OVERDRIVE
+                            state.args.fan_mode = FAN_MODE_OVERDRIVE
+                            return {
+                                "verified": True,
+                                "ok": True,
+                                "profile": FAN_MODE_OVERDRIVE,
+                                "current_mode": FAN_MODE_OVERDRIVE,
+                                "message": "Overdrive fan mode already active via Overdrive governor.",
+                                "fan_summary": _fan_summary(),
+                            }
+                        if (
                             gov_mode == _overdrive.OVERDRIVE_MODE_BALANCED
-                            and mode == FAN_MODE_MAX
+                            and mode in (FAN_MODE_MAX, FAN_MODE_OVERDRIVE)
                             and callable(set_pin)
                         ):
                             pinned_ok = bool(set_pin(True))
                             if pinned_ok:
-                                state.fan_mode = FAN_MODE_MAX
-                                state.args.fan_mode = FAN_MODE_MAX
+                                state.fan_mode = mode
+                                state.args.fan_mode = mode
                             return {
                                 "verified": pinned_ok,
                                 "ok": pinned_ok,
-                                "profile": "performance" if pinned_ok else prev_mode,
-                                "current_mode": FAN_MODE_MAX if pinned_ok else prev_mode,
+                                "profile": (
+                                    (FAN_MODE_OVERDRIVE if mode == FAN_MODE_OVERDRIVE else "performance")
+                                    if pinned_ok
+                                    else prev_mode
+                                ),
+                                "current_mode": mode if pinned_ok else prev_mode,
                                 "message": (
-                                    "Max fans pinned via Overdrive governor."
+                                    (
+                                        "Overdrive max fans pinned via Overdrive governor."
+                                        if mode == FAN_MODE_OVERDRIVE
+                                        else "Max fans pinned via Overdrive governor."
+                                    )
                                     if pinned_ok
                                     else "Overdrive governor failed to apply max fan speed."
                                 ),
@@ -51517,11 +52515,11 @@ def create_app(state: ServerState) -> FastAPI:
                             ),
                             "fan_summary": _fan_summary(),
                         }
-                if mode == FAN_MODE_MAX:
+                if mode in (FAN_MODE_MAX, FAN_MODE_OVERDRIVE):
                     # Fence new Smart lease registration BEFORE detaching and keep
-                    # the fence closed until state.fan_mode = FAN_MODE_MAX is
-                    # published so concurrent requests cannot start a new Smart
-                    # lease in the gap across detach() + set_thermal_profile_verified().
+                    # the fence closed until state.fan_mode is published so
+                    # concurrent requests cannot start a new Smart lease in the
+                    # gap across detach() + set_thermal_profile_verified().
                     with mode_lock:
                         state._smart_fan_fenced = True
                     try:
@@ -51546,7 +52544,7 @@ def create_app(state: ServerState) -> FastAPI:
                                 "profile": "performance",
                                 "message": (
                                     "timed out draining in-flight smart fan hardware "
-                                    "operation; refusing to switch to max fan mode"
+                                    f"operation; refusing to switch to {mode} fan mode"
                                 ),
                             }
                         else:
@@ -51558,15 +52556,15 @@ def create_app(state: ServerState) -> FastAPI:
                             result = set_thermal_profile_verified("performance", **kwargs)
                         with mode_lock:
                             if result.get("ok"):
-                                state.fan_mode = FAN_MODE_MAX
-                                state.args.fan_mode = FAN_MODE_MAX
+                                state.fan_mode = mode
+                                state.args.fan_mode = mode
                             state._smart_fan_fenced = False
                     except BaseException:
                         with mode_lock:
                             state._smart_fan_fenced = False
                         raise
                 elif mode == FAN_MODE_SMART:
-                    if prev_mode == FAN_MODE_MAX:
+                    if prev_mode in (FAN_MODE_MAX, FAN_MODE_OVERDRIVE):
                         # Hardware is pinned at Max while Smart was detached;
                         # explicitly restore and verify Apple Auto before
                         # enabling idle Smart mode so fans are never left stuck
@@ -54617,7 +55615,7 @@ def create_app(state: ServerState) -> FastAPI:
                         (
                             "tokens",
                             {
-                                "tokens": list(int_tokens),
+                                "tokens": int_tokens,
                                 "timestamp_s": time.perf_counter(),
                             },
                         )
@@ -56347,6 +57345,7 @@ def create_app(state: ServerState) -> FastAPI:
                                 token_timestamp_s = time.perf_counter()
                             latest_token_enqueue_s = token_timestamp_s
                             if stream_tokens:
+                                owner_stall_probe.rearm(token_timestamp_s)
                                 streamed_token_ids.extend(int(t) for t in stream_tokens)
                                 streamed_token_times.extend(
                                     token_timestamp_s for _ in stream_tokens
@@ -58709,6 +59708,8 @@ def create_app(state: ServerState) -> FastAPI:
                                 yield SSE_KEEPALIVE_COMMENT
                             continue
                         if kind == "tokens":
+                            if item:
+                                owner_stall_probe.rearm(time.perf_counter())
                             streamed_completion_tokens += len(item)
                             for chunk in emit_text(decoder.feed(item)):
                                 yield chunk
@@ -58862,6 +59863,7 @@ def create_app(state: ServerState) -> FastAPI:
                                 request_observability=request_observability,
                                 client_disconnected=completion_client_disconnected,
                             )
+                            _STREAM_ROWS.mark_finalized(response_id)
                             stream_error_metric_recorded = True
                     elif cancelled:
                         state.dashboard.lifetime.record_cancellation()
@@ -58876,6 +59878,7 @@ def create_app(state: ServerState) -> FastAPI:
                             request_observability=request_observability,
                             client_disconnected=completion_client_disconnected,
                         )
+                        _STREAM_ROWS.mark_finalized(response_id)
                     state.dashboard.in_flight.deregister(response_id)
                     state.dashboard.progress_events.forget(response_id)
                     _flight(state).sweep(response_id)
@@ -60518,13 +61521,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--fan-mode",
-        choices=FAN_MODE_CHOICES,
-        default=normalize_fan_mode(
+        choices=_SERVER_FAN_MODE_CHOICES,
+        default=_normalize_server_fan_mode(
             os.environ.get("MTPLX_FAN_MODE") or FAN_MODE_DEFAULT
         ),
         help=(
             "Fan policy: default leaves Apple fan control alone, smart boosts "
-            "only while visible requests generate, max reports sustained max mode."
+            "only while visible requests generate, max reports sustained max mode, "
+            "overdrive enables the 4th tier above max."
         ),
     )
     parser.add_argument(
@@ -60646,7 +61650,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     except ValueError as exc:
         parser.error(str(exc))
     try:
-        args.fan_mode = normalize_fan_mode(getattr(args, "fan_mode", FAN_MODE_DEFAULT))
+        args.fan_mode = _normalize_server_fan_mode(getattr(args, "fan_mode", FAN_MODE_DEFAULT))
     except ValueError as exc:
         parser.error(str(exc))
     try:
