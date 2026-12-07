@@ -75,10 +75,117 @@ class TargetHead:
         rows_in = rows if rows.dtype == target_dt else rows.astype(target_dt)
         return self._head.as_linear(rows_in) if self._tied else self._head(rows_in)
 
+    @staticmethod
+    def _split_head_rows(head: Any, token_ids: mx.array) -> mx.array:
+        """Gather and dequantize unrotated canonical rows from a ``SplitPrecisionLMHead``."""
+
+        from mtplx.quant_hadamard import fwht_block, inverse_sign_mode
+
+        spec = head.spec
+        tids = token_ids if isinstance(token_ids, mx.array) else mx.array(token_ids, dtype=mx.uint32)
+        orig_shape = tuple(tids.shape)
+        if tids.size == 0:
+            return mx.zeros((*orig_shape, int(spec.hidden_size)), dtype=mx.float32)
+
+        inv_mode = inverse_sign_mode(spec.sign_mode)
+        use_metal = bool(getattr(head, "use_metal_fwht", False))
+        slots = head.row_positions[tids.reshape(-1).astype(mx.uint32)]
+
+        def _band(
+            idx: mx.array,
+            weight: mx.array,
+            scales: mx.array,
+            biases: mx.array | None,
+            *,
+            group_size: int,
+            bits: int,
+            block_size: int,
+            signs: mx.array | None,
+        ) -> mx.array:
+            dense = mx.dequantize(
+                weight[idx],
+                scales[idx],
+                None if biases is None else biases[idx],
+                group_size=group_size,
+                bits=bits,
+                mode="affine",
+            ).astype(mx.float32)
+            if block_size > 0:
+                dense = fwht_block(
+                    dense,
+                    block_size,
+                    signs,
+                    sign_mode=inv_mode,
+                    use_metal=use_metal,
+                )
+            return dense
+
+        hot_biases = getattr(head, "hot_biases", None)
+        cold_biases = getattr(head, "cold_biases", None)
+        hot_signs = getattr(head, "hot_signs", None)
+        cold_signs = getattr(head, "cold_signs", None)
+
+        if int(spec.hot_count) == 0:
+            out = _band(
+                slots,
+                head.cold_weight,
+                head.cold_scales,
+                cold_biases,
+                group_size=spec.cold_group_size,
+                bits=spec.cold_bits,
+                block_size=spec.cold_block_size,
+                signs=cold_signs,
+            )
+            return out.reshape(*orig_shape, int(spec.hidden_size))
+        if int(spec.cold_count) == 0:
+            out = _band(
+                slots,
+                head.hot_weight,
+                head.hot_scales,
+                hot_biases,
+                group_size=spec.hot_group_size,
+                bits=spec.hot_bits,
+                block_size=spec.hot_block_size,
+                signs=hot_signs,
+            )
+            return out.reshape(*orig_shape, int(spec.hidden_size))
+
+        is_hot = slots < int(spec.hot_count)
+        zeros = mx.zeros_like(slots)
+        safe_hot = mx.where(is_hot, slots, zeros)
+        safe_cold = mx.where(is_hot, zeros, slots - int(spec.hot_count))
+        wh = _band(
+            safe_hot,
+            head.hot_weight,
+            head.hot_scales,
+            hot_biases,
+            group_size=spec.hot_group_size,
+            bits=spec.hot_bits,
+            block_size=spec.hot_block_size,
+            signs=hot_signs,
+        )
+        wc = _band(
+            safe_cold,
+            head.cold_weight,
+            head.cold_scales,
+            cold_biases,
+            group_size=spec.cold_group_size,
+            bits=spec.cold_bits,
+            block_size=spec.cold_block_size,
+            signs=cold_signs,
+        )
+        return mx.where(is_hot[:, None], wh, wc).reshape(*orig_shape, int(spec.hidden_size))
+
     def rows(self, token_ids: mx.array) -> mx.array:
         """Dense head rows for ``token_ids`` (any shape), in float32."""
 
         head = self._head
+        if (
+            hasattr(head, "hot_weight")
+            and hasattr(head, "cold_weight")
+            and hasattr(head, "row_positions")
+        ):
+            return self._split_head_rows(head, token_ids)
         if hasattr(head, "scales"):
             dense = mx.dequantize(
                 head.weight[token_ids],

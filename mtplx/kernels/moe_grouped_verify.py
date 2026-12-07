@@ -6767,7 +6767,7 @@ def install(
                         from mtplx.kernels import moe_staged_nax as _snax
 
                         _snax_min = int(os.environ.get("MTPLX_MOE_STAGED_NAX_MIN_ROWS") or 9)
-                        if int(m) >= _snax_min and _snax.available() and _snax.serves(
+                        if int(m) >= _snax_min and _snax.enabled(smode=True) and _snax.serves(
                             int(m),
                             geom.hidden,
                             geom.inter,

@@ -1385,7 +1385,12 @@ def test_r3_p1_block_draft_bypasses_penalties_and_detects_cached_drafter(
         )
         is None
     )
-    assert empty_bypass == {}
+    # Cold and warm S-Mode requests must record request-level bypasses identically.
+    assert empty_bypass == {
+        "reason": "block_draft_bypass_structured_output",
+        "requested_speculation_mode": "auto",
+        "executed_speculation_mode": "mtp",
+    }
 
     rt._mtplx_block_drafter_cache = {("cached-path", 4): object()}
     cached_bypass: dict[str, str] = {}

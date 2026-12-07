@@ -31119,10 +31119,29 @@ def _compute_server_profile_digest(
             payload["qsa_kv_quant"] = "sym-int8"
     except Exception:
         pass
+    if _q8_nax_smode_identity_active(mode):
+        payload["q8_nax_matmul"] = "v1"
     encoded = json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _q8_nax_smode_identity_active(mode: Any) -> bool:
+    """True when S-Mode NAX 8-bit affine dense matmul participates in profile/cache identity."""
+    try:
+        from mtplx import nax_detect
+        from mtplx.engine.contracts import ComputeMode
+        from mtplx.kernels import nax_q8_matmul
+
+        if mode == ComputeMode.LOSSLESS or nax_detect.gpu_family_fallback_forced():
+            return False
+        if not nax_detect.nax_available():
+            return False
+        raw = os.environ.get(nax_q8_matmul.ENV_SMODE_ENABLE)
+        return not (raw is not None and raw.strip().lower() in nax_q8_matmul._DISABLE_TOKENS)
+    except Exception:
+        return False
 
 
 def _detect_chip_tier() -> Any:
@@ -38297,6 +38316,14 @@ def _trunk_kv_policy_fingerprint(
                 and kv_int8_smode_enabled(smode=True)
             ):
                 parts.append("qsa_kv_quant=sym-int8")
+        except Exception:
+            pass
+        try:
+            from mtplx.engine.contracts import ComputeMode, parse_compute_mode
+
+            cm_q8 = parse_compute_mode(getattr(state, "compute_mode", ComputeMode.LOSSLESS))
+            if _q8_nax_smode_identity_active(cm_q8):
+                parts.append("q8_nax_matmul=on")
         except Exception:
             pass
     mtp_batch_lane = getattr(state, "mtp_batch_lane", None)

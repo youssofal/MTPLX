@@ -1887,14 +1887,27 @@ def _apply_backend_serve_defaults(args: Any, inspection: dict[str, Any]) -> None
 
     from mtplx.launch_lane import adaptive_ev_cli_defaults
 
-    family_ev = adaptive_ev_cli_defaults(resolved_family)
+    raw_family_ev = adaptive_ev_cli_defaults(resolved_family)
+    family_ev = dict(raw_family_ev)
+    # Keep unpinned adaptive_ev_base_depth aligned with the family's default
+    # draft depth (e.g. 2 on qwen4_moe, matching MTPLXCommandBuilder.swift's
+    # --adaptive-ev-base-depth 2 even when --depth >= 3; Flash-Next stays 3
+    # and demotes expected_value to static depth 3).
+    if (
+        draft_semantics.request_field == "depth"
+        and draft_semantics.default is not None
+    ):
+        family_ev["adaptive_ev_base_depth"] = min(
+            int(family_ev["adaptive_ev_base_depth"]),
+            int(draft_semantics.default),
+        )
     generic_ev = adaptive_ev_cli_defaults(None)
     if family_ev != generic_ev:
         for attr, family_val in family_ev.items():
             flag = attr.replace("_", "-")
             if flag in cli_flags:
                 continue
-            if getattr(args, attr, None) in (None, generic_ev[attr]):
+            if getattr(args, attr, None) in (None, generic_ev[attr], raw_family_ev[attr]):
                 setattr(args, attr, family_val)
 
     if not descriptor.supports("native_adaptive_depth_policy"):
@@ -16977,6 +16990,13 @@ def _with_server_policy_args(
     from mtplx.launch_lane import adaptive_ev_cli_defaults
 
     ev_defaults = adaptive_ev_cli_defaults(family)
+    if family == "qwen4_moe":
+        from mtplx.backends.descriptors import QWEN4_MOE_DRAFT_SEMANTICS
+
+        ev_defaults["adaptive_ev_base_depth"] = min(
+            int(ev_defaults["adaptive_ev_base_depth"]),
+            int(QWEN4_MOE_DRAFT_SEMANTICS.default),
+        )
     setattr(target, "_cli_flags", getattr(source, "_cli_flags", set()) or set())
     setattr(target, "_model_explicit", bool(getattr(source, "_model_explicit", False)))
     setattr(

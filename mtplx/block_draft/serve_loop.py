@@ -508,6 +508,76 @@ _SIBLING_DRAFTER_LOGGED: set[tuple[str, str]] = set()
 _FP16_PACK_SUFFIX = "-fp16"
 
 
+def is_block_drafter_disabled_by_env(env_override: str | None = None) -> bool:
+    """Return True iff ``MTPLX_BLOCK_DRAFTER`` (or ``env_override``) explicitly disables it."""
+
+    raw = env_override if env_override is not None else os.environ.get(BLOCK_DRAFTER_ENV)
+    return raw is not None and str(raw).strip().lower() in _DISABLED_VALUES
+
+
+def _is_complete_drafter_dir(path: Path) -> bool:
+    """Return True iff ``path`` has ``config.json`` and at least one ``*.safetensors`` file."""
+
+    try:
+        if not path.is_dir() or not (path / "config.json").is_file():
+            return False
+        return any(entry.is_file() for entry in path.glob("*.safetensors"))
+    except OSError:
+        return False
+
+
+def _hf_cache_bf16_sibling_candidates(base: Path) -> list[Path]:
+    """Candidate ``block_drafter`` dirs in a shared HF cache for a ``-FP16`` snapshot."""
+
+    if base.parent.name != "snapshots":
+        return []
+    repo_dir = base.parent.parent
+    repo_name = repo_dir.name
+    if not repo_name.startswith("models--") or not repo_name.lower().endswith(_FP16_PACK_SUFFIX):
+        return []
+    stem = repo_name[: -len(_FP16_PACK_SUFFIX)]
+    if not stem or stem == "models--":
+        return []
+    sibling_repo = repo_dir.parent / stem
+    snapshots_dir = sibling_repo / "snapshots"
+    if not snapshots_dir.is_dir():
+        return []
+
+    candidates: list[Path] = []
+    ref_main = sibling_repo / "refs" / "main"
+    try:
+        if ref_main.is_file():
+            rev = ref_main.read_text(encoding="utf-8").strip()
+            if rev and "/" not in rev and "\\" not in rev and rev not in (".", ".."):
+                candidates.append(snapshots_dir / rev / DEFAULT_BLOCK_DRAFTER_SUBDIR)
+    except OSError:
+        pass
+
+    try:
+        snaps = [entry for entry in snapshots_dir.iterdir() if entry.is_dir()]
+        snaps.sort(key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+    except OSError:
+        snaps = []
+    for snap in snaps:
+        cand = snap / DEFAULT_BLOCK_DRAFTER_SUBDIR
+        if cand not in candidates:
+            candidates.append(cand)
+    return candidates
+
+
+def _log_sibling_drafter_once(model_dir: Path, resolved: Path) -> None:
+    log_key = (str(model_dir), str(resolved))
+    if log_key not in _SIBLING_DRAFTER_LOGGED:
+        _SIBLING_DRAFTER_LOGGED.add(log_key)
+        import logging
+
+        logging.getLogger(__name__).info(
+            "[mtplx] block_drafter missing in %s; resolved BF16 sibling drafter %s",
+            model_dir,
+            resolved,
+        )
+
+
 def resolve_block_drafter_path(
     model_path: str | Path | None,
     *,
@@ -516,13 +586,14 @@ def resolve_block_drafter_path(
     """Resolve a block drafter checkpoint directory for ``model_path``, or ``None``.
 
     Checks ``env_override`` (or ``MTPLX_BLOCK_DRAFTER`` env var) first:
-    - ``"0"`` / ``"off"`` / ``"false"`` / ``"no"`` / ``"none"`` disables cleanly.
+    - ``"0"`` / ``"off"`` / ``"false"`` / ``"no"`` / ``"none"`` / ``"disabled"`` disables cleanly.
     - An explicit directory (or ``config.json`` path) is validated for existence.
     - Empty or ``"1"`` / ``"auto"`` checks ``<model_path>/block_drafter/``, and
-      if absent on a ``-FP16`` pack (case-insensitive) falls back to the BF16
-      sibling ``<model_path_without_-FP16>/block_drafter/`` (also checking the
-      resolved parent sibling when ``model_path`` is a symlink).
-    Returns ``None`` cleanly whenever disabled or absent.
+      if absent/incomplete on a ``-FP16`` pack (case-insensitive) falls back to
+      the BF16 sibling ``<model_path_without_-FP16>/block_drafter/`` (and shared
+      HF cache ``models--<org>--<name>/snapshots/<rev>/block_drafter/`` when
+      ``model_path`` is a ``-FP16`` HF snapshot, preferring ``refs/main``).
+    Returns ``None`` cleanly whenever disabled, absent, or incomplete.
     """
 
     raw = env_override if env_override is not None else os.environ.get(BLOCK_DRAFTER_ENV)
@@ -547,7 +618,7 @@ def resolve_block_drafter_path(
         return None
     model_dir = Path(model_path).expanduser()
     default_dir = model_dir / DEFAULT_BLOCK_DRAFTER_SUBDIR
-    if default_dir.is_dir() and (default_dir / "config.json").is_file():
+    if _is_complete_drafter_dir(default_dir):
         return default_dir.resolve()
 
     bases: list[Path] = [model_dir]
@@ -561,29 +632,22 @@ def resolve_block_drafter_path(
 
     seen_siblings: set[Path] = set()
     for base in bases:
+        candidates: list[Path] = []
         name = base.name
-        if not name.lower().endswith(_FP16_PACK_SUFFIX):
-            continue
-        stem = name[: -len(_FP16_PACK_SUFFIX)]
-        if not stem:
-            continue
-        sibling_dir = base.parent / stem / DEFAULT_BLOCK_DRAFTER_SUBDIR
-        if sibling_dir in seen_siblings:
-            continue
-        seen_siblings.add(sibling_dir)
-        if sibling_dir.is_dir() and (sibling_dir / "config.json").is_file():
-            resolved = sibling_dir.resolve()
-            log_key = (str(model_dir), str(resolved))
-            if log_key not in _SIBLING_DRAFTER_LOGGED:
-                _SIBLING_DRAFTER_LOGGED.add(log_key)
-                import logging
+        if name.lower().endswith(_FP16_PACK_SUFFIX):
+            stem = name[: -len(_FP16_PACK_SUFFIX)]
+            if stem:
+                candidates.append(base.parent / stem / DEFAULT_BLOCK_DRAFTER_SUBDIR)
+        candidates.extend(_hf_cache_bf16_sibling_candidates(base))
 
-                logging.getLogger(__name__).info(
-                    "[mtplx] block_drafter missing in %s; resolved BF16 sibling drafter %s",
-                    model_dir,
-                    resolved,
-                )
-            return resolved
+        for sibling_dir in candidates:
+            if sibling_dir in seen_siblings:
+                continue
+            seen_siblings.add(sibling_dir)
+            if _is_complete_drafter_dir(sibling_dir):
+                resolved = sibling_dir.resolve()
+                _log_sibling_drafter_once(model_dir, resolved)
+                return resolved
     return None
 
 

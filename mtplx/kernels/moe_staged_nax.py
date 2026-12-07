@@ -236,6 +236,10 @@ def serves(
         return False
     if not _valid_down_packing(down_mode, down_bits, down_group):
         return False
+    # 4-bit down stages BF16 activations in FP16; 8-bit BF16 gate_up SwiGLU outputs
+    # can exceed half max (e.g. SiLU(256) * 256 = 65536 -> inf).
+    if dtype == mx.bfloat16 and int(routed_bits) == 8 and int(down_bits) == 4:
+        return False
     return True
 
 

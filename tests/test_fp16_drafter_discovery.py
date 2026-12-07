@@ -34,12 +34,22 @@ def _cpu_default_device():
         mx.set_default_device(prev)
 
 
-def _make_drafter_dir(path: Path, *, cfg: dict[str, Any] | None = None) -> Path:
+def _make_drafter_dir(
+    path: Path,
+    *,
+    cfg: dict[str, Any] | None = None,
+    with_weights: bool = True,
+) -> Path:
     path.mkdir(parents=True, exist_ok=True)
     (path / "config.json").write_text(
         json.dumps(cfg or {"model_type": "qwen4_block_drafter", "dtype": "bfloat16"}),
         encoding="utf-8",
     )
+    if with_weights:
+        _write_safetensors(
+            path / "model.safetensors",
+            {"norm.weight": ("BF16", _bf16(np.ones(4, dtype=np.float32)))},
+        )
     return path
 
 
@@ -331,6 +341,90 @@ def test_resolve_missing_drafter_returns_none(
     assert resolve_block_drafter_path("") is None
 
 
+def test_resolve_rejects_config_only_incomplete_drafter_dirs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(BLOCK_DRAFTER_ENV, raising=False)
+    monkeypatch.setattr(serve_loop, "_SIBLING_DRAFTER_LOGGED", set())
+
+    # Direct config-only dir (no *.safetensors) is rejected cleanly.
+    plain = tmp_path / "ConfigOnlyDirect"
+    _make_drafter_dir(plain / "block_drafter", with_weights=False)
+    assert resolve_block_drafter_path(plain) is None
+
+    # Config-only dir with a broken *.safetensors symlink is rejected cleanly.
+    broken_wt = tmp_path / "BrokenWeightLink"
+    bd_broken = _make_drafter_dir(broken_wt / "block_drafter", with_weights=False)
+    os.symlink(tmp_path / "missing.safetensors", bd_broken / "model.safetensors")
+    assert resolve_block_drafter_path(broken_wt) is None
+
+    # Valid symlinked *.safetensors (HF blob style) is accepted.
+    blob = tmp_path / "blob_weights.bin"
+    _write_safetensors(blob, {"norm.weight": ("BF16", _bf16(np.ones(4, dtype=np.float32)))})
+    valid_link_pack = tmp_path / "BlobLinkPack"
+    bd_valid = _make_drafter_dir(valid_link_pack / "block_drafter", with_weights=False)
+    os.symlink(blob, bd_valid / "model.safetensors")
+    assert resolve_block_drafter_path(valid_link_pack) == bd_valid.resolve()
+
+    # FP16 pack with config-only BF16 sibling returns None.
+    _make_drafter_dir(tmp_path / "ConfigOnlySib" / "block_drafter", with_weights=False)
+    sib_fp16 = tmp_path / "ConfigOnlySib-FP16"
+    sib_fp16.mkdir()
+    assert resolve_block_drafter_path(sib_fp16) is None
+
+    # FP16 pack with config-only direct dir skips it and uses complete BF16 sibling.
+    complete_sib = _make_drafter_dir(tmp_path / "RecoverSib" / "block_drafter", with_weights=True)
+    recover_fp16 = tmp_path / "RecoverSib-FP16"
+    _make_drafter_dir(recover_fp16 / "block_drafter", with_weights=False)
+    assert resolve_block_drafter_path(recover_fp16) == complete_sib.resolve()
+
+
+@pytest.mark.parametrize("suffix", ["-FP16", "-fp16"])
+def test_resolve_shared_hf_cache_bf16_sibling_layout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    suffix: str,
+) -> None:
+    monkeypatch.delenv(BLOCK_DRAFTER_ENV, raising=False)
+    monkeypatch.setattr(serve_loop, "_SIBLING_DRAFTER_LOGGED", set())
+
+    hub = tmp_path / "hub"
+    fp16_snap = hub / f"models--Org--Qwen4-35B{suffix}" / "snapshots" / "rev_fp16"
+    fp16_snap.mkdir(parents=True)
+
+    bf16_repo = hub / "models--Org--Qwen4-35B"
+    old_snap = _make_drafter_dir(bf16_repo / "snapshots" / "rev_old" / "block_drafter")
+    main_snap = _make_drafter_dir(bf16_repo / "snapshots" / "rev_main" / "block_drafter")
+    newest_snap = _make_drafter_dir(bf16_repo / "snapshots" / "rev_newest" / "block_drafter")
+    os.utime(bf16_repo / "snapshots" / "rev_old", (1_700_000_000, 1_700_000_000))
+    os.utime(bf16_repo / "snapshots" / "rev_main", (1_700_000_100, 1_700_000_100))
+    os.utime(bf16_repo / "snapshots" / "rev_newest", (1_700_000_200, 1_700_000_200))
+
+    # refs/main wins over a newer unreferenced snapshot when complete.
+    (bf16_repo / "refs").mkdir(parents=True)
+    (bf16_repo / "refs" / "main").write_text("rev_main\n", encoding="utf-8")
+    with caplog.at_level(logging.INFO, logger=serve_loop.__name__):
+        assert resolve_block_drafter_path(fp16_snap) == main_snap.resolve()
+    assert len([r for r in caplog.records if r.levelno == logging.INFO]) == 1
+
+    # Symlink alias pointing into the HF cache snapshot also resolves via resolved base.
+    alias = tmp_path / "my-fp16-alias"
+    os.symlink(fp16_snap, alias)
+    assert resolve_block_drafter_path(alias) == main_snap.resolve()
+
+    # If refs/main is absent or points to a config-only snapshot, fall back to newest complete snapshot.
+    (bf16_repo / "snapshots" / "rev_incomplete" / "block_drafter").mkdir(parents=True)
+    (bf16_repo / "snapshots" / "rev_incomplete" / "block_drafter" / "config.json").write_text(
+        "{}", encoding="utf-8"
+    )
+    os.utime(bf16_repo / "snapshots" / "rev_incomplete", (1_700_000_999, 1_700_000_999))
+    (bf16_repo / "refs" / "main").write_text("rev_incomplete\n", encoding="utf-8")
+    assert resolve_block_drafter_path(fp16_snap) == newest_snap.resolve()
+    assert old_snap.is_dir()
+
+
 def test_smode_missing_drafter_warns_and_records_decline_while_lossless_is_silent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -441,6 +535,183 @@ def test_smode_missing_drafter_warns_and_records_decline_while_lossless_is_silen
     )
     assert explicit_bypass["reason"] == "block_draft_bypass_no_drafter"
 
+    # P1-7: explicit MTPLX_BLOCK_DRAFTER disable tokens record block_draft_disabled_by_env.
+    with_drafter = tmp_path / "HasDrafter-FP16"
+    _make_drafter_dir(with_drafter / "block_drafter")
+    rt_with = SimpleNamespace(
+        model=SimpleNamespace(),
+        tokenizer=SimpleNamespace(decode=lambda toks: "ok", eos_token_id=None, pad_token_id=None),
+        contract=SimpleNamespace(base_hidden_variant="post_norm"),
+        mtp_enabled=True,
+        model_path=str(with_drafter),
+        diagnostic_counters={},
+    )
+    for tok in ("0", "off", "false", "no", "none", "disabled"):
+        monkeypatch.setenv(BLOCK_DRAFTER_ENV, tok)
+        env_bypass: dict[str, str] = {}
+        assert (
+            gen._maybe_generate_block_draft(
+                rt_with,
+                [1, 2, 3],
+                smode_session=object(),
+                speculation_mode="auto",
+                bypass_out=env_bypass,
+                **common,
+            )
+            is None
+        )
+        assert env_bypass == {
+            "reason": "block_draft_disabled_by_env",
+            "requested_speculation_mode": "auto",
+            "executed_speculation_mode": "mtp",
+        }
+    monkeypatch.delenv(BLOCK_DRAFTER_ENV, raising=False)
+
+
+def test_smode_cold_vs_warm_request_level_bypass_accounting_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(BLOCK_DRAFTER_ENV, raising=False)
+    monkeypatch.delenv("MTPLX_SPECULATION_MODE", raising=False)
+    monkeypatch.delenv("MTPLX_COMPUTE_MODE", raising=False)
+
+    pack = tmp_path / "Model"
+    _make_drafter_dir(pack / "block_drafter")
+
+    def _make_rt(*, warm: bool) -> Any:
+        ns = SimpleNamespace(
+            model=SimpleNamespace(),
+            tokenizer=SimpleNamespace(decode=lambda toks: "ok", eos_token_id=None, pad_token_id=None),
+            contract=SimpleNamespace(base_hidden_variant="post_norm"),
+            mtp_enabled=True,
+            model_path=str(pack),
+            diagnostic_counters={},
+        )
+        if warm:
+            ns._mtplx_block_drafter_cache = {(str(pack / "block_drafter"), 4): object()}
+        return ns
+
+    base_kw: dict[str, Any] = dict(
+        mode="mtp",
+        max_tokens=4,
+        sampler=SamplerConfig(temperature=1.0, top_p=0.95, top_k=20),
+        seed=0,
+        stop_token_ids=set(),
+        token_callback=None,
+        prefill_callback=None,
+        vision_splice=None,
+        smode_session=object(),
+        speculation_mode="auto",
+        constraint=None,
+        first_token_logprobs_top_k=None,
+    )
+
+    cases: list[tuple[dict[str, Any], str]] = [
+        ({"constraint": object()}, "block_draft_bypass_structured_output"),
+        ({"first_token_logprobs_top_k": 5}, "block_draft_bypass_logprobs"),
+        (
+            {"sampler": SamplerConfig(temperature=1.0, top_p=0.95, top_k=20, min_p=0.1)},
+            "block_draft_bypass_client_controls",
+        ),
+        (
+            {"sampler": SamplerConfig(temperature=1.0, top_p=0.95, top_k=20, presence_penalty=0.5)},
+            "block_draft_bypass_penalties",
+        ),
+        ({"repetition_stop": True}, "block_draft_bypass_repetition_stop"),
+        ({"thinking_guard": SimpleNamespace(enabled=True)}, "block_draft_bypass_thinking_guard"),
+        ({"loop_guard": True}, "block_draft_bypass_loop_guard"),
+    ]
+    for overrides, expected_reason in cases:
+        cold_out: dict[str, str] = {}
+        warm_out: dict[str, str] = {}
+        assert gen._maybe_generate_block_draft(_make_rt(warm=False), [1, 2, 3], bypass_out=cold_out, **{**base_kw, **overrides}) is None
+        assert gen._maybe_generate_block_draft(_make_rt(warm=True), [1, 2, 3], bypass_out=warm_out, **{**base_kw, **overrides}) is None
+        assert cold_out == warm_out == {
+            "reason": expected_reason,
+            "requested_speculation_mode": "auto",
+            "executed_speculation_mode": "mtp",
+        }
+
+    # ar_mode and mtp_disabled keep include_auto_loaded=False (silent on S-Mode auto).
+    ar_out: dict[str, str] = {}
+    assert gen._maybe_generate_block_draft(_make_rt(warm=False), [1, 2, 3], bypass_out=ar_out, **{**base_kw, "mode": "ar"}) is None
+    assert ar_out == {}
+
+    rt_no_mtp = _make_rt(warm=True)
+    rt_no_mtp.mtp_enabled = False
+    nomtp_out: dict[str, str] = {}
+    assert gen._maybe_generate_block_draft(rt_no_mtp, [1, 2, 3], bypass_out=nomtp_out, **base_kw) is None
+    assert nomtp_out == {}
+
+
+@pytest.mark.parametrize(
+    ("hot_count", "hot_bs", "cold_bs", "sign_mode", "scale_dtype"),
+    [
+        (10, 0, 0, "sandwich", "bfloat16"),
+        (10, 32, 64, "sandwich", "bfloat16"),
+        (10, 32, 32, "pre", "float16"),
+        (10, 64, 32, "post", "float16"),
+        (0, 0, 32, "sandwich", "bfloat16"),
+        (24, 32, 0, "sandwich", "float16"),
+    ],
+)
+def test_target_head_rows_matches_split_precision_lm_head_dequantize_canonical(
+    hot_count: int,
+    hot_bs: int,
+    cold_bs: int,
+    sign_mode: str,
+    scale_dtype: str,
+) -> None:
+    from mtplx.block_draft.model import TargetHead
+    from mtplx.kernels.split_lm_head import SplitPrecisionLMHead, SplitPrecisionVocabSpec
+
+    vocab, hidden = 24, 128
+    rng = np.random.default_rng(1234 + hot_count + hot_bs + cold_bs)
+    weight = mx.array(rng.normal(0.0, 0.25, size=(vocab, hidden)).astype(np.float32))
+    perm = rng.permutation(vocab).astype(np.uint32)
+    spec = SplitPrecisionVocabSpec(
+        vocab_size=vocab,
+        hidden_size=hidden,
+        hot_count=hot_count,
+        hot_bits=8,
+        cold_bits=4,
+        hot_group_size=64,
+        cold_group_size=32,
+        hot_block_size=hot_bs,
+        cold_block_size=cold_bs,
+        sign_mode=sign_mode,
+        scale_dtype=scale_dtype,
+    )
+    head = SplitPrecisionLMHead.from_weight(
+        weight,
+        spec,
+        perm,
+        als_iters=1,
+        use_metal_merge=False,
+        use_metal_fwht=False,
+    )
+    text_model = SimpleNamespace(
+        model=SimpleNamespace(embed_tokens=lambda ids: ids),
+        lm_head=head,
+        args=SimpleNamespace(tie_word_embeddings=False),
+    )
+    th = TargetHead(text_model)
+    canonical = np.asarray(head.dequantize_canonical(mx.float32))
+
+    # 1D, 2D (mixed hot+cold with repeats), 0D scalar, and empty token_ids shapes.
+    for ids_np in (
+        np.arange(vocab, dtype=np.int32),
+        np.array([[0, vocab - 1, 5, 5], [12, 3, 19, 1]], dtype=np.int32),
+        np.array(7, dtype=np.int32),
+        np.zeros((2, 0), dtype=np.int32),
+    ):
+        got = th.rows(mx.array(ids_np))
+        assert got.dtype == mx.float32
+        assert tuple(got.shape) == (*ids_np.shape, hidden)
+        want = canonical[ids_np]
+        np.testing.assert_allclose(np.asarray(got), want, rtol=0.0, atol=1e-6)
+
 
 def test_generate_mtpk_smode_missing_drafter_increments_decline_counter_and_warns(
     tmp_path: Path,
@@ -522,15 +793,26 @@ def test_forge_fp16_preserves_block_drafter_symlink_untouched(
     assert _read_tensors(sibling / "model-00001-of-00001.safetensors")["language_model.model.norm.weight"][0] == "F16"
     assert json.loads((sibling / "config.json").read_text(encoding="utf-8"))["text_config"]["dtype"] == "float16"
 
-    # Symlink recreated pointing to the same resolved target; target stays untouched in BF16.
+    # Symlinked block_drafter is dereferenced and APFS-cloned into a portable real dir in BF16.
     sib_drafter = sibling / "block_drafter"
-    assert sib_drafter.is_symlink()
-    assert sib_drafter.resolve() == ext_drafter.resolve()
+    assert sib_drafter.is_dir() and not sib_drafter.is_symlink()
+    assert not (sib_drafter / "config.json").is_symlink()
+    assert not (sib_drafter / "model.safetensors").is_symlink()
+    assert (sib_drafter / "config.json").read_bytes() == orig_cfg_bytes
+    assert (sib_drafter / "model.safetensors").read_bytes() == orig_weights_bytes
+    assert _read_tensors(sib_drafter / "model.safetensors")["layers.0.mlp.gate_proj.weight"][0] == "BF16"
+    # External source remains untouched.
     assert (ext_drafter / "config.json").read_bytes() == orig_cfg_bytes
     assert ext_weights.read_bytes() == orig_weights_bytes
-    assert "block_drafter" in manifest["files_copied"]
+    assert "block_drafter/config.json" in manifest["files_copied"]
+    assert "block_drafter/model.safetensors" in manifest["files_copied"]
     assert all(not r["name"].startswith("block_drafter") for r in manifest["safetensors"])
-    assert (sibling / "SHA256SUMS").is_file()
+    sums = {
+        line.split("  ", 1)[1]: line.split("  ", 1)[0]
+        for line in (sibling / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+    }
+    assert sums["block_drafter/config.json"] == hashlib.sha256(orig_cfg_bytes).hexdigest()
+    assert sums["block_drafter/model.safetensors"] == hashlib.sha256(orig_weights_bytes).hexdigest()
 
 
 def test_forge_fp16_preserves_block_drafter_real_dir_in_bf16_without_casting(
@@ -574,17 +856,19 @@ def test_forge_fp16_preserves_block_drafter_real_dir_in_bf16_without_casting(
     assert sib_cfg["dtype"] == "bfloat16"
     assert sib_cfg["torch_dtype"] == "bfloat16"
     assert sib_cfg["block_drafting"]["dtype"] == "bfloat16"
-    assert (sib_drafter / "aux.bin").is_symlink()
-    assert (sib_drafter / "aux.bin").resolve() == nested_blob.resolve()
+    assert (sib_drafter / "aux.bin").is_file() and not (sib_drafter / "aux.bin").is_symlink()
+    assert (sib_drafter / "aux.bin").read_bytes() == b"bf16-drafter-aux"
 
     assert all(not r["name"].startswith("block_drafter") for r in manifest["safetensors"])
     assert "block_drafter/model.safetensors" in manifest["files_copied"]
     assert "block_drafter/config.json" in manifest["files_copied"]
+    assert "block_drafter/aux.bin" in manifest["files_copied"]
 
-    # SHA256SUMS includes cloned block_drafter files with matching digests.
+    # SHA256SUMS includes every dereferenced block_drafter file with matching digests.
     sums = {
         line.split("  ", 1)[1]: line.split("  ", 1)[0]
         for line in (sibling / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
     }
     assert sums["block_drafter/model.safetensors"] == hashlib.sha256(drafter_weights.read_bytes()).hexdigest()
     assert sums["block_drafter/config.json"] == hashlib.sha256((drafter / "config.json").read_bytes()).hexdigest()
+    assert sums["block_drafter/aux.bin"] == hashlib.sha256(b"bf16-drafter-aux").hexdigest()

@@ -287,7 +287,8 @@ def test_cli_start_defaults_and_policy_forwarder_use_family_ev_priors(
     forwarded = public._with_server_policy_args(
         SimpleNamespace(), SimpleNamespace(), family=family
     )
-    assert forwarded.adaptive_ev_base_depth == 3
+    expected_base = 2 if family == "qwen4_moe" else 3
+    assert forwarded.adaptive_ev_base_depth == expected_base
     assert forwarded.adaptive_ev_accept_priors == "0.9,0.65,0.38"
     assert forwarded.adaptive_ev_draft_cost_s == 0.0011
     assert forwarded.adaptive_ev_extra_verify_cost_s == 0.0007
@@ -313,6 +314,7 @@ def test_apply_backend_serve_defaults_upgrades_unpinned_ev_priors_and_respects_c
     inspection = {
         "recommended_backend": backend,
         "model_family": model_type,
+        "model_type": model_type,
         "config": {"model_type": model_type},
     }
     generic_ev = ll.adaptive_ev_cli_defaults(None)
@@ -327,8 +329,9 @@ def test_apply_backend_serve_defaults_upgrades_unpinned_ev_priors_and_respects_c
 
     # Explicit CLI flag wins.
     assert args.adaptive_ev_baseline_tok_s == 88.0
-    # Unpinned 27B defaults upgrade to Qwen4 MoE priors.
-    assert args.adaptive_ev_base_depth == 3
+    # Unpinned 27B defaults upgrade to Qwen4 MoE priors; base_depth caps at family default depth
+    # (2 on qwen4_moe to match MTPLXCommandBuilder.swift --adaptive-ev-base-depth 2; 3 on qwen4_exp).
+    assert args.adaptive_ev_base_depth == (2 if model_type == "qwen4_moe" else 3)
     assert args.adaptive_ev_accept_priors == "0.9,0.65,0.38"
     assert args.adaptive_ev_draft_cost_s == 0.0011
     assert args.adaptive_ev_extra_verify_cost_s == 0.0007
@@ -336,6 +339,163 @@ def test_apply_backend_serve_defaults_upgrades_unpinned_ev_priors_and_respects_c
     assert args.adaptive_ev_min_extra_accept_probability == 0.15
     # Chat template profile rewrites to tokenizer when not explicitly pinned.
     assert args.chat_template_profile == "tokenizer"
+
+
+def test_qwen4_moe_app_start_serve_adaptive_ev_base_depth_parity() -> None:
+    """App argv, mtplx start, and bare mtplx serve resolve identical base_depth=2 on qwen4_moe."""
+
+    inspection = {
+        "recommended_backend": "qwen4_exp",
+        "model_family": "qwen4_moe",
+        "model_type": "qwen4_moe",
+        "config": {"model_type": "qwen4_moe"},
+    }
+    model_ref = "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed"
+    generic_ev = ll.adaptive_ev_cli_defaults(None)
+
+    # 1. Exact Mac App preset argv (pins the 4 structural EV flags incl. base_depth=2).
+    app_args = argparse.Namespace(
+        model=model_ref,
+        depth=3,
+        _cli_flags={
+            "depth",
+            "adaptive-policy",
+            "adaptive-min-depth",
+            "adaptive-ev-base-depth",
+            "adaptive-ev-warmup-full-depth-cycles",
+            "adaptive-ev-exploration-interval",
+        },
+        adaptive_policy="expected_value",
+        **generic_ev,
+    )
+    # 2. Bare `mtplx serve --depth 3 --adaptive-policy expected_value`.
+    serve_args = argparse.Namespace(
+        model=model_ref,
+        depth=3,
+        _cli_flags={"depth", "adaptive-policy"},
+        adaptive_policy="expected_value",
+        **generic_ev,
+    )
+    # 3. `mtplx start pi` seeded from family cli_start_defaults without pinning base_depth.
+    start_args = argparse.Namespace(
+        model=model_ref,
+        depth=3,
+        _cli_flags={"depth", "adaptive-policy"},
+        adaptive_policy="expected_value",
+        **ll.adaptive_ev_cli_defaults("qwen4_moe"),
+    )
+    for ns in (app_args, serve_args, start_args):
+        public._apply_backend_serve_defaults(ns, inspection)
+
+    for key in generic_ev:
+        assert getattr(app_args, key) == getattr(serve_args, key) == getattr(start_args, key), key
+    assert app_args.adaptive_ev_base_depth == 2
+
+    # Explicit user --adaptive-ev-base-depth 3 is still honored.
+    pinned = argparse.Namespace(
+        model=model_ref,
+        depth=3,
+        _cli_flags={"depth", "adaptive-policy", "adaptive-ev-base-depth"},
+        adaptive_policy="expected_value",
+        **{**generic_ev, "adaptive_ev_base_depth": 3},
+    )
+    public._apply_backend_serve_defaults(pinned, inspection)
+    assert pinned.adaptive_ev_base_depth == 3
+
+
+def test_qsa_verify_select_infers_and_accepts_pack_dtype() -> None:
+    """P1-5: qsa_verify_select infers FP16/BF16 from indexer weights/scales and accepts dtype."""
+
+    import inspect
+    from mtplx.kernels import qsa_verify_select as qvs
+
+    assert "dtype" in inspect.signature(qvs.install).parameters
+    assert "dtype" in inspect.signature(qvs.extend).parameters
+    assert "dtype" in inspect.signature(qvs._probe_case).parameters
+
+    fp16_idx = SimpleNamespace(
+        n_heads=2,
+        head_dim=32,
+        ratio=4,
+        block_topk=8,
+        q_proj=SimpleNamespace(scales=mx.ones((2, 1), dtype=mx.float16)),
+    )
+    bf16_idx = SimpleNamespace(
+        n_heads=2,
+        head_dim=32,
+        ratio=4,
+        block_topk=8,
+        k_norm=SimpleNamespace(weight=mx.ones((32,), dtype=mx.bfloat16)),
+    )
+    assert qvs._infer_indexer_dtype(fp16_idx) == mx.float16
+    assert qvs._infer_indexer_dtype(bf16_idx) == mx.bfloat16
+    assert qvs._infer_indexer_dtype(bf16_idx, mx.float16) == mx.float16
+    assert qvs._infer_indexer_dtype(SimpleNamespace()) is None
+
+    q, pooled, raw = qvs._probe_inputs(fp16_idx, 4, 8, 1, False, dtype=mx.float16)
+    assert (q.dtype, pooled.dtype, raw.dtype) == (mx.float16, mx.float16, mx.float16)
+
+
+def test_smode_execution_profile_digest_binds_q8_nax_matmul(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-6: S-Mode execution profile digest changes when MTPLX_NAX_Q8_MATMUL=0 on NAX hosts."""
+
+    from mtplx import nax_detect
+    from mtplx.engine.contracts import ComputeMode
+    from mtplx.kernels import nax_q8_matmul
+    from mtplx.server import openai as srv
+
+    monkeypatch.setattr(nax_detect, "nax_available", lambda: True)
+    monkeypatch.setattr(nax_detect, "gpu_family_fallback_forced", lambda: False)
+    monkeypatch.delenv(nax_q8_matmul.ENV_SMODE_ENABLE, raising=False)
+
+    assert srv._q8_nax_smode_identity_active(ComputeMode.SMODE_STANDARD) is True
+    assert srv._q8_nax_smode_identity_active(ComputeMode.LOSSLESS) is False
+
+    smode_on = srv._compute_server_profile_digest(
+        model_path="/models/qwen4-35b", backend_id="qwen4_exp", compute_mode="smode_std"
+    )
+    lossless_on = srv._compute_server_profile_digest(
+        model_path="/models/qwen4-35b", backend_id="qwen4_exp", compute_mode="lossless"
+    )
+
+    state_smode = SimpleNamespace(
+        template_hash="tmpl-0",
+        compute_mode="smode_std",
+        args=SimpleNamespace(
+            tool_prompt_mode="hybrid",
+            model="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed",
+            preserve_thinking="auto",
+        ),
+        runtime=SimpleNamespace(model_type="qwen4_moe", raw_config={"model_type": "qwen4_moe"}),
+        backend_descriptor=None,
+        mtp_batch_lane=None,
+    )
+    monkeypatch.setattr(srv, "_model_family_for_state", lambda _st: "qwen4_moe")
+    fp_on = srv._trunk_kv_policy_fingerprint(state_smode, thinking_enabled=False)
+
+    monkeypatch.setenv(nax_q8_matmul.ENV_SMODE_ENABLE, "0")
+    assert srv._q8_nax_smode_identity_active(ComputeMode.SMODE_STANDARD) is False
+    smode_off = srv._compute_server_profile_digest(
+        model_path="/models/qwen4-35b", backend_id="qwen4_exp", compute_mode="smode_std"
+    )
+    lossless_off = srv._compute_server_profile_digest(
+        model_path="/models/qwen4-35b", backend_id="qwen4_exp", compute_mode="lossless"
+    )
+    fp_off = srv._trunk_kv_policy_fingerprint(state_smode, thinking_enabled=False)
+
+    assert smode_on != smode_off
+    assert lossless_on == lossless_off
+    assert "q8_nax_matmul=on" in fp_on
+    assert "q8_nax_matmul=on" not in fp_off
+    assert fp_on != fp_off
+    state_lossless = SimpleNamespace(**{**state_smode.__dict__, "compute_mode": "lossless"})
+    fp_lossless_off = srv._trunk_kv_policy_fingerprint(state_lossless, thinking_enabled=False)
+    monkeypatch.delenv(nax_q8_matmul.ENV_SMODE_ENABLE, raising=False)
+    fp_lossless_on = srv._trunk_kv_policy_fingerprint(state_lossless, thinking_enabled=False)
+    assert fp_lossless_on == fp_lossless_off
+    assert "q8_nax_matmul=on" not in fp_lossless_on
 
 
 # ---------------------------------------------------------------------------

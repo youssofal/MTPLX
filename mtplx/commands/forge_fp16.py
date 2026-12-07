@@ -97,6 +97,46 @@ def _clone(source: Path, destination: Path) -> None:
     shutil.copy2(source, destination)
 
 
+def _clone_tree_deref(
+    source: Path,
+    destination: Path,
+    *,
+    rel_prefix: Path,
+    copied: list[str],
+    _seen_dirs: set[Path] | None = None,
+) -> None:
+    """APFS-clone a directory tree byte-for-byte, dereferencing symlinks for portability."""
+
+    try:
+        real_src = source.resolve(strict=True)
+    except OSError as exc:
+        raise Fp16SiblingError(f"{source}: failed to resolve symlink ({exc})") from exc
+    if not real_src.is_dir():
+        raise Fp16SiblingError(f"{source} is not a directory")
+    seen = set() if _seen_dirs is None else _seen_dirs
+    if real_src in seen:
+        raise Fp16SiblingError(f"symlink cycle while cloning {source}")
+    seen.add(real_src)
+    try:
+        destination.mkdir(parents=True, exist_ok=True)
+        for child in sorted(real_src.iterdir(), key=lambda p: p.name):
+            rel = rel_prefix / child.name
+            dst = destination / child.name
+            try:
+                resolved = child.resolve(strict=True)
+            except OSError as exc:
+                raise Fp16SiblingError(f"{rel}: failed to resolve symlink ({exc})") from exc
+            if resolved.is_dir():
+                _clone_tree_deref(resolved, dst, rel_prefix=rel, copied=copied, _seen_dirs=seen)
+            elif resolved.is_file():
+                _clone(resolved, dst)
+                copied.append(rel.as_posix())
+            else:
+                raise Fp16SiblingError(f"unsupported file type in {rel}: {child}")
+    finally:
+        seen.remove(real_src)
+
+
 def convert_file(source: Path, destination: Path, *, chunk: int = CHUNK_ELEMENTS) -> dict[str, Any]:
     """One safetensors file: its bfloat16 tensors cast, every other byte the parent's."""
 
@@ -291,18 +331,11 @@ def derive(
             relative = item.relative_to(parent)
             target = partial / relative
             if relative.parts[0] == "block_drafter":
-                # Keep block_drafter untouched in original BF16 precision (SwiGLU overflows FP16 65504).
+                # Keep block_drafter untouched in original BF16 precision (SwiGLU overflows FP16 65504),
+                # dereferencing symlinks via APFS CoW clone so derived packs stay portable and hashed.
                 if len(relative.parts) == 1:
                     log(f"[fp16] {relative} (preserved BF16)")
-                if item.is_symlink():
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    os.symlink(item.resolve(), target)
-                    copied.append(str(relative))
-                elif item.is_dir():
-                    target.mkdir(parents=True, exist_ok=True)
-                else:
-                    _clone(item, target)
-                    copied.append(str(relative))
+                    _clone_tree_deref(item, target, rel_prefix=relative, copied=copied)
                 continue
             if item.is_dir() or item.name == MANIFEST:
                 continue

@@ -14093,13 +14093,14 @@ def _maybe_generate_block_draft(
         reason: str,
         *,
         include_auto_loaded: bool = True,
-        include_smode: bool = False,
+        include_smode: bool | None = None,
         key: str | None = None,
     ) -> None:
+        want_smode = include_auto_loaded if include_smode is None else include_smode
         if not (
             explicit_bd
             or (include_auto_loaded and auto_bd_loaded)
-            or (include_smode and smode_active)
+            or (want_smode and smode_active)
         ):
             return
         counter_key = key if key is not None else f"block_draft_bypass_{reason}"
@@ -14152,6 +14153,16 @@ def _maybe_generate_block_draft(
         load_or_cached_block_drafter,
         resolve_block_drafter_path,
     )
+    from .block_draft.serve_loop import is_block_drafter_disabled_by_env
+
+    if is_block_drafter_disabled_by_env():
+        _note_bypass(
+            "disabled_by_env",
+            include_auto_loaded=False,
+            include_smode=True,
+            key="block_draft_disabled_by_env",
+        )
+        return None
 
     drafter_path = resolve_block_drafter_path(getattr(rt, "model_path", None))
     if drafter_path is None:

@@ -999,7 +999,10 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
     # two kernels proved against the compiled stock selector the same way.
     from mtplx.kernels import qsa_verify_select
 
-    runtime._mtplx_qsa_verify_select = qsa_verify_select.install(inner, rows=(4,))
+    stream_dtype = infer_model_stream_dtype(inner)
+    runtime._mtplx_qsa_verify_select = qsa_verify_select.install(
+        inner, rows=(4,), dtype=stream_dtype
+    )
 
     # Every other decode width (launch cut decode_widths, class A): plain
     # decode's one row and the 2 to 8 rows of the other draft depths run the
@@ -1019,7 +1022,9 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
                 )
                 for context in hc_verify_read.CONTEXTS
             ],
-            "qsa_select": [qsa_verify_select.extend(inner, _widths.DECODE_WIDTHS)],
+            "qsa_select": [
+                qsa_verify_select.extend(inner, _widths.DECODE_WIDTHS, dtype=stream_dtype)
+            ],
         }
         for lane, lane_reports in reports.items():
             for report in lane_reports:
@@ -1057,7 +1062,9 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
         if _launch_cuts.serves("hc_read_widths"):
             runtime._mtplx_hc_verify_read_copy_rows = hc_verify_read.extend(inner, copy_rows)
         if _launch_cuts.serves("qsa_select_widths"):
-            runtime._mtplx_qsa_verify_select_copy_rows = qsa_verify_select.extend(inner, copy_rows)
+            runtime._mtplx_qsa_verify_select_copy_rows = qsa_verify_select.extend(
+                inner, copy_rows, dtype=stream_dtype
+            )
 
     # The fixed bank's pooled-key row (mean, norm, rotation, select) in one
     # kernel before the stock bank write, proved against the compiled update.
@@ -1086,7 +1093,6 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
     # (issue #720, M1/M2 Apple7-8 safety).
     from mtplx.kernels import gdn_conv_norm, launch_cuts
 
-    stream_dtype = infer_model_stream_dtype(inner)
     with gdn_conv_norm.probe_dtype_scope(stream_dtype):
         runtime._mtplx_launch_cuts = launch_cuts.prove_all()
 

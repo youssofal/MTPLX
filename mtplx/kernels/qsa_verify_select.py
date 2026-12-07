@@ -93,6 +93,7 @@ _STATE: dict[str, Any] = {
     # the tie-break is a fused multiply-add.
     "divide": None,
     "fma": None,
+    "dtype": None,
     # True while install's probe traces the selector.
     "probing": False,
 }
@@ -1669,8 +1670,42 @@ def _probe_inputs(indexer: Any, rows: int, blocks: int, seed: int, ties: bool, d
     return q, pooled, raw
 
 
-def _probe_case(indexer: Any, rows: int, blocks: int, position: int, rows_gather: bool, seed: int, ties: bool) -> Optional[str]:
-    q, pooled, raw = _probe_inputs(indexer, rows, blocks, seed, ties)
+def _infer_indexer_dtype(indexer: Any, dtype: Any = None) -> Any:
+    """Return explicit ``dtype`` or infer ``float16``/``bfloat16`` from ``indexer``."""
+
+    if dtype is not None:
+        return dtype
+    params_fn = getattr(indexer, "parameters", None)
+    if callable(params_fn):
+        try:
+            from mlx.utils import tree_flatten
+
+            for _name, val in tree_flatten(params_fn()):
+                if isinstance(val, mx.array) and val.dtype in (mx.float16, mx.bfloat16):
+                    return val.dtype
+        except Exception:
+            pass
+    for obj in vars(indexer).values() if hasattr(indexer, "__dict__") else ():
+        if isinstance(obj, mx.array) and obj.dtype in (mx.float16, mx.bfloat16):
+            return obj.dtype
+        for attr in ("scales", "weight"):
+            arr = getattr(obj, attr, None)
+            if isinstance(arr, mx.array) and arr.dtype in (mx.float16, mx.bfloat16):
+                return arr.dtype
+    return None
+
+
+def _probe_case(
+    indexer: Any,
+    rows: int,
+    blocks: int,
+    position: int,
+    rows_gather: bool,
+    seed: int,
+    ties: bool,
+    dtype: Any = None,
+) -> Optional[str]:
+    q, pooled, raw = _probe_inputs(indexer, rows, blocks, seed, ties, dtype=dtype)
     pos = mx.array(int(position), dtype=mx.int32)
 
     def selector():
@@ -1764,7 +1799,7 @@ def _match_scores_spelling(indexer: Any) -> Optional[str]:
     return "no division and tie-break spelling reproduces the stock block scores"
 
 
-def install(model: Any, *, rows: Iterable[int] = (4,)) -> dict:
+def install(model: Any, *, rows: Iterable[int] = (4,), dtype: Any = None) -> dict:
     """Prove the selection on this GPU for each width in ``rows``, then enable it.
 
     ``model`` is the text model; the first QSA layer's indexer supplies the
@@ -1815,7 +1850,8 @@ def install(model: Any, *, rows: Iterable[int] = (4,)) -> dict:
     if reason is not None:
         return _off(reason, failure=True)
 
-    _STATE.update(rows=widths, geometry=geometry)
+    probe_dtype = _infer_indexer_dtype(indexer, dtype)
+    _STATE.update(rows=widths, geometry=geometry, dtype=probe_dtype)
     ratio, topk = geometry[2], geometry[3]
     seed = 20260929
     # Below the top-k (every block kept), just past it, and a long bank; at a
@@ -1833,13 +1869,22 @@ def install(model: Any, *, rows: Iterable[int] = (4,)) -> dict:
                 seed += 1
                 _STATE["probing"] = True
                 try:
-                    reason = _probe_case(indexer, width, blocks, position, rows_gather, seed, ties)
+                    reason = _probe_case(
+                        indexer,
+                        width,
+                        blocks,
+                        position,
+                        rows_gather,
+                        seed,
+                        ties,
+                        dtype=probe_dtype,
+                    )
                 except Exception as exc:  # a build failure or a refused dispatch
                     reason = f"{type(exc).__name__}: {exc}"
                 finally:
                     _STATE["probing"] = False
                 if reason is not None:
-                    _STATE.update(rows=(), geometry=None)
+                    _STATE.update(rows=(), geometry=None, dtype=None)
                     return _off(reason, failure=True)
 
     _STATE.update(installed=True, disabled_reason=None)
@@ -1853,7 +1898,7 @@ def install(model: Any, *, rows: Iterable[int] = (4,)) -> dict:
     return report
 
 
-def extend(model: Any, rows: Iterable[int]) -> dict:
+def extend(model: Any, rows: Iterable[int], *, dtype: Any = None) -> dict:
     """Prove more widths after ``install`` and add the ones that pass.
 
     For the copy lane's windows when its compiled route is on.  Each width is
@@ -1873,6 +1918,9 @@ def extend(model: Any, rows: Iterable[int]) -> dict:
         if candidate is not None:
             indexer = candidate
             break
+    probe_dtype = _infer_indexer_dtype(
+        indexer, dtype if dtype is not None else _STATE.get("dtype")
+    )
     ratio, topk = _STATE["geometry"][2], _STATE["geometry"][3]
     shapes = (
         (max(8, topk // 2), topk // 2 * ratio - 3, False),
@@ -1896,7 +1944,16 @@ def extend(model: Any, rows: Iterable[int]) -> dict:
                 seed += 1
                 _STATE["probing"] = True
                 try:
-                    reason = _probe_case(indexer, width, blocks, position, rows_gather, seed, ties)
+                    reason = _probe_case(
+                        indexer,
+                        width,
+                        blocks,
+                        position,
+                        rows_gather,
+                        seed,
+                        ties,
+                        dtype=probe_dtype,
+                    )
                 except Exception as exc:  # a build failure or a refused dispatch
                     reason = f"{type(exc).__name__}: {exc}"
                 finally:
@@ -1937,7 +1994,14 @@ def engagement() -> dict:
 
 def reset_state() -> None:
     _STATE.update(
-        installed=False, disabled_reason=None, rows=(), geometry=None, divide=None, fma=None, probing=False
+        installed=False,
+        disabled_reason=None,
+        rows=(),
+        geometry=None,
+        divide=None,
+        fma=None,
+        dtype=None,
+        probing=False,
     )
     _ENGAGED.clear()
 

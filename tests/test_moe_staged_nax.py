@@ -529,19 +529,37 @@ def test_serves_and_gate_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _snax.serves(8, **{**base, "dtype": mx.float32}) is False
     assert _snax.serves(8, **{**base, "dtype": mx.int8}) is False
 
-    # routed_mode / bits / group combinations (including affine 8b/g32 and 8b/g64!)
+    # routed_mode / bits / group combinations (including affine 8b/g32 and 8b/g64).
     assert _snax.serves(8, **{**base, "routed_mode": "lut4_lm", "routed_bits": 4, "routed_group": 32}) is True
     assert _snax.serves(8, **{**base, "routed_mode": "lut4_lm", "routed_bits": 4, "routed_group": 64}) is False
     assert _snax.serves(8, **{**base, "routed_mode": "lut4_lm", "routed_bits": 8, "routed_group": 32}) is False
-    for rb in (4, 8):
-        for rg in (32, 64):
-            assert _snax.serves(8, **{**base, "routed_mode": "affine", "routed_bits": rb, "routed_group": rg}) is True
+    for rg in (32, 64):
+        assert _snax.serves(8, **{**base, "routed_mode": "affine", "routed_bits": 4, "routed_group": rg}) is True
+        # P0-1: mixed 8b gate_up + 4b down in BF16 must be rejected (4b down stages in half,
+        # where SiLU(256)*256 = 65536 overflows to inf). FP16 and 8b/8b BF16 stay enabled.
+        assert _snax.serves(8, **{**base, "routed_mode": "affine", "routed_bits": 8, "routed_group": rg, "dtype": mx.bfloat16}) is False
+        assert _snax.serves(8, **{**base, "routed_mode": "affine", "routed_bits": 8, "routed_group": rg, "down_mode": "affine", "down_bits": 4, "down_group": rg, "dtype": mx.bfloat16}) is False
+        assert _snax.serves(8, **{**base, "routed_mode": "affine", "routed_bits": 8, "routed_group": rg, "dtype": mx.float16}) is True
+        assert _snax.serves(8, **{**base, "routed_mode": "affine", "routed_bits": 8, "routed_group": rg, "down_mode": "affine", "down_bits": 4, "down_group": rg, "dtype": mx.float16}) is True
+        assert _snax.serves(8, **{**base, "routed_mode": "affine", "routed_bits": 8, "routed_group": rg, "down_mode": "affine", "down_bits": 8, "down_group": rg, "dtype": mx.bfloat16}) is True
     for bad_rb in (2, 3, 6, 16):
         assert _snax.serves(8, **{**base, "routed_mode": "affine", "routed_bits": bad_rb, "routed_group": 64}) is False
     for bad_rg in (16, 48, 128):
         assert _snax.serves(8, **{**base, "routed_mode": "affine", "routed_bits": 4, "routed_group": bad_rg}) is False
         assert _snax.serves(8, **{**base, "routed_mode": "affine", "routed_bits": 8, "routed_group": bad_rg}) is False
     assert _snax.serves(8, **{**base, "routed_mode": "unknown"}) is False
+
+    # P1-4: explicit disable tokens force enabled(smode=True) -> False so install probe skips.
+    monkeypatch.setattr(_snax, "available", lambda: True)
+    assert _snax.enabled(smode=True) is True
+    for tok in ("0", "false", "no", "off", "disabled"):
+        monkeypatch.setenv(_snax.ENV_MOE_STAGED_NAX, tok)
+        assert _snax.enabled(smode=True) is False
+    monkeypatch.delenv(_snax.ENV_MOE_STAGED_NAX, raising=False)
+    monkeypatch.undo()
+    monkeypatch.delenv(nax_detect.FORCE_FALLBACK_ENV, raising=False)
+    monkeypatch.delenv(_snax.ENV_MOE_STAGED_NAX, raising=False)
+    assert "_snax.enabled(smode=True)" in inspect.getsource(_mgv.install)
 
     # Full 8b/g64 and 8b/g32 affine (gate_up + down) at M >= 9 for BOTH BF16 and FP16
     for dt in (mx.bfloat16, mx.float16):
