@@ -22053,9 +22053,9 @@ def _native_rounds(stats: dict[str, Any]) -> dict[str, Any] | None:
             "mlx_reasons": dict(sorted(reasons.items())),
         }
 
-    raw_site_native = site.get("native")
-    if raw_site_native is None and stats.get("verify_native_rounds") is not None:
-        raw_site_native = stats.get("verify_native_rounds")
+    raw_site_native = stats.get("verify_native_rounds")
+    if raw_site_native is None:
+        raw_site_native = site.get("native")
     verify_native = max(0, min(int(raw_site_native or 0), rounds))
     native, mlx, native_share, expected_non_native, _draft_unobs = _combine_draft_verify(
         verify_native,
@@ -32164,11 +32164,11 @@ def _compute_stage_native_metrics(
         if has_explicit_prefill:
             raw_pf_native = stats.get("prefill_native_steps")
             raw_pf_total = max(0, int(stats.get("prefill_total_steps") or 0))
-            if raw_pf_native is None and "prefill_native_steps" in stats:
+            if raw_pf_native is None:
                 prefill_native = None
                 prefill_total = raw_pf_total
             else:
-                prefill_native = max(0, int(raw_pf_native or 0))
+                prefill_native = max(0, int(raw_pf_native))
                 prefill_total = max(prefill_native, raw_pf_total)
         if has_explicit_draft:
             draft_native = max(0, int(stats.get("draft_native_rounds") or 0))
@@ -46851,7 +46851,7 @@ def _warmup_native_rounds(
     if not isinstance(stats, Mapping):
         return False, None, False
     mode_hint = _stats_speculative_mode_hint(stats)
-    spec_required = mode_hint if mode_hint is not None else bool(require_draft)
+    spec_required = bool(require_draft) or (mode_hint is True)
     cva = stats.get("compiled_verify_admission")
     bd_adm = cva.get("block_drafter") if isinstance(cva, Mapping) else None
     gb = stats.get("graphbank")

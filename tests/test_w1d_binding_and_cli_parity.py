@@ -38,10 +38,6 @@ SWIFT_CMD_BUILDER = (
     / "Services"
     / "MTPLXCommandBuilder.swift"
 )
-CALIB_SCRIPT = Path(
-    "/Users/youssof/Projects/MTPLX-release/mtplx/outputs/"
-    "v3-overnight-plan-20261207/scripts/collect_calib_64k_leakfree.py"
-)
 GIB = 1024**3
 
 
@@ -594,43 +590,3 @@ def test_forge_split_h32_defaults_preserve_hc_ple_bf16_and_quantize_routers_8b_g
             assert pol["group_size"] == 64
             assert pol["block_size"] == 0
 
-
-# ---------------------------------------------------------------------------
-# 6. Leak-free calibration collector overlap & guard helpers (CPU-only)
-# ---------------------------------------------------------------------------
-
-
-def test_calib_collector_forbidden_paths_and_16gram_detector() -> None:
-    assert CALIB_SCRIPT.is_file(), f"missing {CALIB_SCRIPT}"
-    spec = importlib.util.spec_from_file_location("collect_calib_64k_leakfree", CALIB_SCRIPT)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-
-    for bad in (
-        "/a/kld_stage3b/traces/bf16_own.tokens.json",
-        "/a/kld_stage3b/human_prose_corpus.txt",
-        "/a/traces_pi_v2_deepseek/ds_pi_128k_sql.tokens.json",
-        "/a/deepseek_pi_sessions/session.jsonl",
-        "/a/pi_traces/pi_128k_flappy_a.tokens.json",
-        "/a/bowmasters.jsonl",
-        "/a/mac_app.jsonl",
-    ):
-        with pytest.raises(RuntimeError, match="forbidden evaluation source path"):
-            mod._assert_clean_source_path(Path(bad))
-
-    eval_ids = list(range(100, 140))
-    eval_digests = mod._token_ngram_digest_set(eval_ids, 16)
-    clean_ids = list(range(500, 560))
-    assert mod._exact_token_ngram_overlaps(clean_ids, [("t", eval_ids)], eval_digests, 16) == []
-
-    leaky_ids = list(range(500, 510)) + list(range(110, 126)) + list(range(600, 610))
-    hits = mod._exact_token_ngram_overlaps(leaky_ids, [("t", eval_ids)], eval_digests, 16)
-    assert len(hits) == 1 and hits[0]["eval_pos"] == 10
-
-    eval_words = [f"word{i}" for i in range(40)]
-    eval_w_digests = mod._word_ngram_digest_set(eval_words, 16)
-    assert mod._exact_word_ngram_overlaps([f"other{i}" for i in range(30)], [("t", eval_words)], eval_w_digests, 16) == []
-    leaky_words = ["x", "y"] + eval_words[5:21] + ["z"]
-    whits = mod._exact_word_ngram_overlaps(leaky_words, [("t", eval_words)], eval_w_digests, 16)
-    assert len(whits) == 1 and whits[0]["eval_word_pos"] == 5

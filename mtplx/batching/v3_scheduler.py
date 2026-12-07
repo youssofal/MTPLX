@@ -3070,7 +3070,7 @@ class V3ContinuousScheduler:
         engine_active: bool = True,
         engine_version: str = "0.7.0",
         native_rounds: int | None = None,
-        prefill_native_steps: int = 0,
+        prefill_native_steps: int | None = None,
         prefill_total_steps: int = 0,
         draft_native_rounds: int = 0,
         draft_total_rounds: int = 0,
@@ -3110,7 +3110,11 @@ class V3ContinuousScheduler:
                 "energy_joules": energy_joules,
             }
             optional_stage = {
-                "prefill_native_steps": max(0, int(prefill_native_steps)),
+                "prefill_native_steps": (
+                    None
+                    if prefill_native_steps is None
+                    else max(0, int(prefill_native_steps))
+                ),
                 "prefill_total_steps": max(0, int(prefill_total_steps)),
                 "draft_native_rounds": max(0, int(draft_native_rounds)),
                 "draft_total_rounds": max(0, int(draft_total_rounds)),

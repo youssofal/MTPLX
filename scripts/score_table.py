@@ -460,8 +460,11 @@ def classify_declines(
         for s_name, s_data in sites_map.items():
             low = str(s_name or "").strip().lower()
             is_draft_site = (
-                low.endswith((".draft", ".propose", ".dflash2_draft", ".round"))
-                or low in ("draft", "round")
+                not low.startswith(("block_draft.", "dflash"))
+                and (
+                    low.endswith((".draft", ".round"))
+                    or low in ("draft", "round")
+                )
             )
             if is_draft_site and isinstance(s_data, dict):
                 draft_site_lifecycle_total += _sum_lifecycle_map(s_data.get("fallback"))
@@ -554,15 +557,19 @@ def classify_declines(
                 stage_life = _sum_lifecycle_map(raw_explicit)
             elif isinstance(sites_map, dict):
                 stage_life = 0
+                prefixes = ("block_draft.", "dflash")
                 suffixes = (
                     (".propose", ".dflash2_draft", ".round")
                     if is_propose
                     else (".verify", ".round")
                 )
-                exact_names = ("propose", "round") if is_propose else ("verify", "round")
+                exact_names = ("propose", "block_draft_propose") if is_propose else ("verify", "block_draft_verify")
                 for s_name, s_data in sites_map.items():
                     low = str(s_name or "").strip().lower()
-                    if (low.endswith(suffixes) or low in exact_names) and isinstance(s_data, dict):
+                    if (
+                        (low.startswith(prefixes) and low.endswith(suffixes))
+                        or low in exact_names
+                    ) and isinstance(s_data, dict):
                         stage_life += _sum_lifecycle_map(s_data.get("fallback"))
             else:
                 stage_life = 0
@@ -598,18 +605,16 @@ def classify_declines(
             bad_widths = isinstance(short_window_widths, list) and any(
                 (_to_int(w) or 0) > 1 for w in short_window_widths
             )
+            all_width_one = (
+                isinstance(short_window_widths, list)
+                and len(short_window_widths) >= count
+                and all((_to_int(w) or 0) == 1 for w in short_window_widths)
+            )
             has_positive_tail_proof = (
                 tail_flag is True
                 or (tail_count_explicit is not None and tail_count_explicit >= count)
                 or (eff_max_tokens is not None and eff_max_tokens <= 1)
-                or (
-                    eff_max_tokens is not None
-                    and eff_max_tokens > 1
-                    and (
-                        finish_reason == "length"
-                        or (eff_out_tokens is not None and eff_out_tokens >= eff_max_tokens)
-                    )
-                )
+                or all_width_one
             )
             proven_not_tail = (
                 (found_tail_flag and tail_flag is False)
@@ -1194,23 +1199,25 @@ def _append_unique(items: list[str], value: str) -> None:
 
 
 _QWEN36_FAMILY_RE = re.compile(r"qwen[-_ ]?3[._]?6(?![0-9])")
-_REQUIRED_RELEASE_TAG_RE = re.compile(r"(?<![0-9])v?2\.13\.3(?![0-9])")
+_REQUIRED_RELEASE_EXACT_RE = re.compile(r"^(?:mtplx[-_ ]?)?v?2\.13\.3$")
+_REQUIRED_RELEASE_TOKEN_RE = re.compile(
+    r"(?<![0-9a-z])v?2\.13\.3(?![0-9a-z.]|-[0-9]+-g)"
+)
 
 
 def _is_qwen36_family_row(row: ScoredRow) -> bool:
     if row.model_family is not None:
         return bool(_QWEN36_FAMILY_RE.search(row.model_family.lower()))
-    return bool(
-        _QWEN36_FAMILY_RE.search(row.model.lower())
-        or _QWEN36_FAMILY_RE.search(row.group_key.lower())
-    )
+    if row.model and row.model.strip() and row.model.strip().lower() not in ("unknown", "-", "n/a"):
+        return bool(_QWEN36_FAMILY_RE.search(row.model.lower()))
+    return bool(_QWEN36_FAMILY_RE.search(row.group_key.lower()))
 
 
 def _is_v2_13_3_baseline_row(row: ScoredRow) -> bool:
     if row.release_tag is not None:
-        return bool(_REQUIRED_RELEASE_TAG_RE.search(row.release_tag.lower()))
+        return bool(_REQUIRED_RELEASE_EXACT_RE.match(row.release_tag.strip().lower()))
     for candidate in (row.engine, row.run_id, row.arm_id or ""):
-        if candidate and _REQUIRED_RELEASE_TAG_RE.search(candidate.lower()):
+        if candidate and _REQUIRED_RELEASE_TOKEN_RE.search(candidate.strip().lower()):
             return True
     return False
 

@@ -1958,11 +1958,25 @@ def _route_logits_kernel(
     sg_load = _qmv_wide_load_word(sgb, "wrow", "k0", "ww")
     sg_dot = _qmv_wide_dot8_from_word(sgb, "ww", "scale", "bias", "xc", "result[j]")
 
+    if has_shared_gate:
+        load_s_shared = "float(gate_scales[g])"
+        load_b_shared = "float(gate_biases[g])"
+        load_s_router = f"float(router_scales[(size_t)row * {r_ng}u + g])"
+        load_b_router = f"float(router_biases[(size_t)row * {r_ng}u + g])"
+        load_s_any = f"(is_shared ? {load_s_shared} : {load_s_router})"
+        load_b_any = f"(is_shared ? {load_b_shared} : {load_b_router})"
+    else:
+        load_s_shared = load_b_shared = "0.0f"
+        load_s_router = f"float(router_scales[(size_t)row * {r_ng}u + g])"
+        load_b_router = f"float(router_biases[(size_t)row * {r_ng}u + g])"
+        load_s_any = load_s_router
+        load_b_any = load_b_router
+
     if (not has_shared_gate) or (rtb, rtg) == (sgb, sgg):
         loop_body = f"""
         for (uint g = k_lane; g < {r_ng}u; g += 8u) {{
-            const float scale = load_s(g);
-            const float bias = load_b(g);
+            const float scale = {load_s_any};
+            const float bias = {load_b_any};
             #pragma clang loop unroll(full)
             for (uint sc = 0u; sc < {r_sub_cnt}u; ++sc) {{
                 const uint k0 = g * {rtg}u + sc * 8u;
@@ -1979,8 +1993,8 @@ def _route_logits_kernel(
         loop_body = f"""
         if (is_shared) {{
             for (uint g = k_lane; g < {sg_ng}u; g += 8u) {{
-                const float scale = load_s(g);
-                const float bias = load_b(g);
+                const float scale = {load_s_shared};
+                const float bias = {load_b_shared};
                 #pragma clang loop unroll(full)
                 for (uint sc = 0u; sc < {sg_sub_cnt}u; ++sc) {{
                     const uint k0 = g * {sgg}u + sc * 8u;
@@ -1995,8 +2009,8 @@ def _route_logits_kernel(
             }}
         }} else {{
             for (uint g = k_lane; g < {r_ng}u; g += 8u) {{
-                const float scale = load_s(g);
-                const float bias = load_b(g);
+                const float scale = {load_s_router};
+                const float bias = {load_b_router};
                 #pragma clang loop unroll(full)
                 for (uint sc = 0u; sc < {r_sub_cnt}u; ++sc) {{
                     const uint k0 = g * {rtg}u + sc * 8u;
@@ -2016,13 +2030,7 @@ def _route_logits_kernel(
         const bool is_shared = (row == RNEXP);
         const device uchar* wrow = is_shared
             ? ((const device uchar*)gate_weights)
-            : ((const device uchar*)router_weights + (size_t)row * {r_w_stride}u);
-        const auto load_s = [&](uint g) -> float {{
-            return is_shared ? float(gate_scales[g]) : float(router_scales[(size_t)row * {r_ng}u + g]);
-        }};
-        const auto load_b = [&](uint g) -> float {{
-            return is_shared ? float(gate_biases[g]) : float(router_biases[(size_t)row * {r_ng}u + g]);
-        }};"""
+            : ((const device uchar*)router_weights + (size_t)row * {r_w_stride}u);"""
         write_stmt = """
                 if (is_shared) {
                     shared_logits[v] = bfloat(result[j]);
@@ -2031,13 +2039,7 @@ def _route_logits_kernel(
                 }"""
     else:
         ptr_setup = f"""
-        const device uchar* wrow = (const device uchar*)router_weights + (size_t)row * {r_w_stride}u;
-        const auto load_s = [&](uint g) -> float {{
-            return float(router_scales[(size_t)row * {r_ng}u + g]);
-        }};
-        const auto load_b = [&](uint g) -> float {{
-            return float(router_biases[(size_t)row * {r_ng}u + g]);
-        }};"""
+        const device uchar* wrow = (const device uchar*)router_weights + (size_t)row * {r_w_stride}u;"""
         write_stmt = """
                 logits[(size_t)v * RNEXP + out_row] = bfloat(result[j]);"""
 
@@ -2185,11 +2187,16 @@ def _route_logits_shared_kernel(
     pu_load = _qmv_wide_load_word(sb, "up_row", "k0", "uw")
     pu_dot = _qmv_wide_dot8_from_word(sb, "uw", "up_scale", "up_bias", "xc", "up_result[j]")
 
+    r_load_s_any = f"(is_shared ? float(gate_scales[g]) : float(router_scales[(size_t)row * {r_ng}u + g]))"
+    r_load_b_any = f"(is_shared ? float(gate_biases[g]) : float(router_biases[(size_t)row * {r_ng}u + g]))"
+    r_load_s_router = f"float(router_scales[(size_t)row * {r_ng}u + g])"
+    r_load_b_router = f"float(router_biases[(size_t)row * {r_ng}u + g])"
+
     if (rtb, rtg) == (sgb, sgg):
         router_loop = f"""
         for (uint g = k_lane; g < {r_ng}u; g += 8u) {{
-            const float scale = load_s(g);
-            const float bias = load_b(g);
+            const float scale = {r_load_s_any};
+            const float bias = {r_load_b_any};
             #pragma clang loop unroll(full)
             for (uint sc = 0u; sc < {r_sub_cnt}u; ++sc) {{
                 const uint k0 = g * {rtg}u + sc * 8u;
@@ -2206,8 +2213,8 @@ def _route_logits_shared_kernel(
         router_loop = f"""
         if (is_shared) {{
             for (uint g = k_lane; g < {sgate_ng}u; g += 8u) {{
-                const float scale = load_s(g);
-                const float bias = load_b(g);
+                const float scale = float(gate_scales[g]);
+                const float bias = float(gate_biases[g]);
                 #pragma clang loop unroll(full)
                 for (uint sc = 0u; sc < {sgate_sub_cnt}u; ++sc) {{
                     const uint k0 = g * {sgg}u + sc * 8u;
@@ -2222,8 +2229,8 @@ def _route_logits_shared_kernel(
             }}
         }} else {{
             for (uint g = k_lane; g < {r_ng}u; g += 8u) {{
-                const float scale = load_s(g);
-                const float bias = load_b(g);
+                const float scale = {r_load_s_router};
+                const float bias = {r_load_b_router};
                 #pragma clang loop unroll(full)
                 for (uint sc = 0u; sc < {r_sub_cnt}u; ++sc) {{
                     const uint k0 = g * {rtg}u + sc * 8u;
@@ -2263,12 +2270,6 @@ def _route_logits_shared_kernel(
         const device uchar* wrow = is_shared
             ? ((const device uchar*)gate_weights)
             : ((const device uchar*)router_weights + (size_t)row * {r_w_stride}u);
-        const auto load_s = [&](uint g) -> float {{
-            return is_shared ? float(gate_scales[g]) : float(router_scales[(size_t)row * {r_ng}u + g]);
-        }};
-        const auto load_b = [&](uint g) -> float {{
-            return is_shared ? float(gate_biases[g]) : float(router_biases[(size_t)row * {r_ng}u + g]);
-        }};
 
         float result[RV];
         #pragma clang loop unroll(full)

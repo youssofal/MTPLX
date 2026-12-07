@@ -564,6 +564,7 @@ def test_p0_4_serve_loop_preserves_distinct_site_reasons_and_scorer_voids_fallba
             max_tokens=1024,
             output_tokens=1024,
             finish_reason="length",
+            short_window_is_tail=True,
             decline_counters={"fixed_m4_short_window": 1},
         ),
         "sw_ok.json",

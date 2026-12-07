@@ -3091,7 +3091,14 @@ class OverdriveGovernor:
             self._manual_pacing_override = False
             _release_active_pacing(self)
             keep_fans = self._should_preserve_fans_for_reload_locked(preserve_max_fans)
-            if self._hw_mutated or self._last_fan_command not in (None, "auto"):
+            handoff_to_replacement = reason == "mode_change" and bool(preserve_max_fans)
+            if handoff_to_replacement:
+                # Incoming governor already owns the power-mode journal and max fans;
+                # skip hardware/journal restore so same-process cleanup cannot undo it.
+                self._emit(
+                    f"[overdrive] preserving max fans and power mode across replacement handoff ({reason})"
+                )
+            elif self._hw_mutated or self._last_fan_command not in (None, "auto"):
                 if keep_fans:
                     self._emit(
                         f"[overdrive] preserving max fans across reload handoff ({reason})"

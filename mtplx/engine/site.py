@@ -422,6 +422,21 @@ def describe_differences(candidate: list, reference: list, limit: int = 64) -> l
     return rows
 
 
+def _bound_free_strides(ir: ProgramIR, bound_buffers: set[int]) -> set[int]:
+    """Extent-1 strides belonging strictly to tensors bound by the current launch."""
+
+    free: set[int] = set()
+    if not bound_buffers:
+        return free
+    for arr in (*ir.inputs, *ir.outputs):
+        if arr.buffer not in bound_buffers:
+            continue
+        for extent, stride in zip(arr.shape, arr.strides or ()):
+            if int(extent) == 1:
+                free.add(int(stride))
+    return free
+
+
 def _free_strides(ir: ProgramIR) -> set[int]:
     """Stride values that address nothing: those of extent-1 dimensions."""
 
@@ -1227,13 +1242,19 @@ def compare_structure(
                 if len(bytes_a) % 8:
                     return f"{where}: inline bytes of slot {slot} differ"
                 allowed_offsets = _packed_struct_stride_offsets(a.kernel_name, len(bytes_a))
+                if a.kernel_name.startswith("arange"):
+                    free_a: set[int] = set()
+                    free_b: set[int] = set()
+                else:
+                    free_a = _bound_free_strides(first, {bid for _s, bid, _o, _acc in a.accesses()})
+                    free_b = _bound_free_strides(second, {bid for _s, bid, _o, _acc in b.accesses()})
                 for start in range(0, len(bytes_a), 8):
                     word_a = int.from_bytes(bytes_a[start:start + 8], "little", signed=True)
                     word_b = int.from_bytes(bytes_b[start:start + 8], "little", signed=True)
                     if word_a != word_b:
                         if allowed_offsets is not None and start not in allowed_offsets:
                             return f"{where}: inline word {start // 8} of slot {slot}: {word_a} against {word_b}"
-                        if not (word_a in one["free"] and word_b in two["free"]):
+                        if not (word_a in free_a and word_b in free_b):
                             return f"{where}: inline word {start // 8} of slot {slot}: {word_a} against {word_b}"
         bind_a, bind_b = list(a.accesses()), list(b.accesses())
         if [(i, acc) for i, _b, _o, acc in bind_a] != [(i, acc) for i, _b, _o, acc in bind_b]:

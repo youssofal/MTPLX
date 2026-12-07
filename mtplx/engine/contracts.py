@@ -1528,7 +1528,7 @@ class RuntimeReceipt:
     phase_operators: tuple[PhaseOperatorRecord, ...] = ()
     total_rounds: int = 0
     native_rounds: int = 0
-    prefill_native_steps: int | None = 0
+    prefill_native_steps: int | None = None
     prefill_total_steps: int = 0
     draft_native_rounds: int = 0
     draft_total_rounds: int = 0
