@@ -16,7 +16,15 @@ from pathlib import Path
 from .app_settings import OVERDRIVE_MODE_CHOICES
 from .batching.state import SchedulerMode
 from .constants import DEFAULT_RUNTIME_MODEL_DIR
+from . import fan_mode as _fan_mode_mod
 from .fan_mode import FAN_MODE_CHOICES
+
+_FAN_MODE_OVERDRIVE = str(getattr(_fan_mode_mod, "FAN_MODE_OVERDRIVE", "overdrive"))
+_CLI_FAN_MODE_CHOICES: tuple[str, ...] = (
+    FAN_MODE_CHOICES
+    if _FAN_MODE_OVERDRIVE in FAN_MODE_CHOICES
+    else (*FAN_MODE_CHOICES, _FAN_MODE_OVERDRIVE)
+)
 from .mtp_batch_numerics import MTP_BATCH_NUMERICS_CHOICES
 from .profiles import (
     DEFAULT_HF_MODEL_ID,
@@ -863,9 +871,9 @@ def _add_fan_mode_args(parser: argparse._ActionsContainer, *, max_help: str) -> 
     group = parser.add_mutually_exclusive_group()
     group.add_argument(
         "--fan-mode",
-        choices=FAN_MODE_CHOICES,
+        choices=_CLI_FAN_MODE_CHOICES,
         default="default",
-        help="Fan policy: default (macOS), smart (boost during decode), or max.",
+        help="Fan policy: default (macOS), smart (boost during decode), max, or overdrive.",
     )
     group.add_argument("--max", action="store_true", help=max_help)
 
@@ -3908,10 +3916,30 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Response-token cap. Omit to use the model's remaining context.",
     )
-    ask_p.add_argument("--temperature", type=float, default=0.6)
-    ask_p.add_argument("--top-p", type=float, default=0.95)
-    ask_p.add_argument("--top-k", type=int, default=20)
-    ask_p.add_argument("--depth", type=int, default=3)
+    ask_p.add_argument(
+        "--temperature",
+        type=float,
+        default=None,
+        help="Sampling temperature (default: model family native).",
+    )
+    ask_p.add_argument(
+        "--top-p",
+        type=float,
+        default=None,
+        help="Top-p nucleus sampling (default: model family native).",
+    )
+    ask_p.add_argument(
+        "--top-k",
+        type=int,
+        default=None,
+        help="Top-k sampling (default: model family native).",
+    )
+    ask_p.add_argument(
+        "--depth",
+        type=int,
+        default=None,
+        help="Speculative MTP draft depth (default: model family native).",
+    )
     _add_mtp_toggle_args(ask_p)
     ask_p.add_argument("--seed", type=int, default=0)
     _add_reasoning_arg(ask_p)
@@ -5157,10 +5185,30 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Response-token cap. Omit to use the model's remaining context.",
     )
-    run_p.add_argument("--temperature", type=float, default=0.6)
-    run_p.add_argument("--top-p", type=float, default=0.95)
-    run_p.add_argument("--top-k", type=int, default=20)
-    run_p.add_argument("--depth", type=int, default=3)
+    run_p.add_argument(
+        "--temperature",
+        type=float,
+        default=None,
+        help="Sampling temperature (default: model family native).",
+    )
+    run_p.add_argument(
+        "--top-p",
+        type=float,
+        default=None,
+        help="Top-p nucleus sampling (default: model family native).",
+    )
+    run_p.add_argument(
+        "--top-k",
+        type=int,
+        default=None,
+        help="Top-k sampling (default: model family native).",
+    )
+    run_p.add_argument(
+        "--depth",
+        type=int,
+        default=None,
+        help="Speculative MTP draft depth (default: model family native).",
+    )
     _add_mtp_toggle_args(run_p)
     run_p.add_argument("--seed", type=int, default=0)
     _add_reasoning_arg(run_p)
@@ -5204,10 +5252,30 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Response-token cap. Omit to use the model's remaining context.",
     )
-    chat_p.add_argument("--temperature", type=float, default=0.6)
-    chat_p.add_argument("--top-p", type=float, default=0.95)
-    chat_p.add_argument("--top-k", type=int, default=20)
-    chat_p.add_argument("--depth", type=int, default=3)
+    chat_p.add_argument(
+        "--temperature",
+        type=float,
+        default=None,
+        help="Sampling temperature (default: model family native).",
+    )
+    chat_p.add_argument(
+        "--top-p",
+        type=float,
+        default=None,
+        help="Top-p nucleus sampling (default: model family native).",
+    )
+    chat_p.add_argument(
+        "--top-k",
+        type=int,
+        default=None,
+        help="Top-k sampling (default: model family native).",
+    )
+    chat_p.add_argument(
+        "--depth",
+        type=int,
+        default=None,
+        help="Speculative MTP draft depth (default: model family native).",
+    )
     _add_mtp_toggle_args(chat_p)
     chat_p.add_argument("--seed", type=int, default=0)
     _add_reasoning_arg(chat_p)
@@ -5852,9 +5920,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     bench_p.add_argument("--cold-regression-tolerance-pct", type=float, default=2.0)
     bench_p.add_argument("--nightly-exactness-contexts", default="64,2048,6144,10240")
-    bench_p.add_argument("--temperature", type=float, default=0.6)
-    bench_p.add_argument("--top-p", type=float, default=0.95)
-    bench_p.add_argument("--top-k", type=int, default=20)
+    bench_p.add_argument(
+        "--temperature",
+        type=float,
+        default=None,
+        help="Sampling temperature (default: model family native).",
+    )
+    bench_p.add_argument(
+        "--top-p",
+        type=float,
+        default=None,
+        help="Top-p nucleus sampling (default: model family native).",
+    )
+    bench_p.add_argument(
+        "--top-k",
+        type=int,
+        default=None,
+        help="Top-k sampling (default: model family native).",
+    )
     bench_p.add_argument("--draft-temperature", type=float)
     bench_p.add_argument("--draft-top-p", type=float)
     bench_p.add_argument("--draft-top-k", type=int)

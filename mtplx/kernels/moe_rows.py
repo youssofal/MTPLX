@@ -73,6 +73,7 @@ JOINED_CUT = "moe_one_row"
 _SERVED: dict[tuple[int, str], str] = {}
 _ENGAGED: set[tuple[int, str]] = set()
 _REPORT: dict[str, Any] = {}
+_CHECKED_TABLE_DTYPES: set[Any] = set()
 
 
 def _edited(source: str, edits, what: str) -> str:
@@ -1357,10 +1358,24 @@ def _probe_case(
     return None
 
 
+def _ensure_tables_ready(dtype: Any = mx.bfloat16) -> Optional[str]:
+    """Lazily verify and initialize sigmoid and SiLU tables for ``dtype``."""
+
+    stream_dtype = check_stream_dtype(dtype, "moe_rows")
+    if stream_dtype not in _CHECKED_TABLE_DTYPES:
+        why = _tables_check(stream_dtype)
+        if why is not None:
+            return why
+        _CHECKED_TABLE_DTYPES.add(stream_dtype)
+    _tables(launch_cuts.EAGER_PLAIN, stream_dtype)
+    return None
+
+
 def reset_state() -> None:
     _SERVED.clear()
     _ENGAGED.clear()
     _REPORT.clear()
+    _CHECKED_TABLE_DTYPES.clear()
     _DRAFT.update(bound=False, reason="not installed", engaged=0)
 
 
@@ -1386,7 +1401,7 @@ def install(layers) -> dict[str, Any]:
         return report
     stream_dtype = _block_dtype(layers[0].mlp)
     try:
-        why = _tables_check(stream_dtype)
+        why = _ensure_tables_ready(stream_dtype)
     except Exception as exc:  # noqa: BLE001 - a table that cannot be checked leaves the stock block serving
         why = f"{type(exc).__name__}: {exc}"
     if why is not None:
@@ -1507,8 +1522,10 @@ def _draft_case(
 def install_draft_layer(layer: Any) -> dict[str, Any]:
     """Bind the draft head's layer to the one-row joined form when its own packs prove it.
 
-    Called after ``install`` (the tables and the joined form are proven on
-    the trunk first).  Model build, no trace.
+    Proves and binds ``mtp.layers[0]`` standalone, lazily verifying and
+    initializing the SiLU and sigmoid tables for the head's stream dtype so
+    8-bit and mixed-bit trunks do not block the 4-launch draft head lane.
+    Model build, no trace.
     """
 
     report: dict[str, Any] = {"cut": DRAFT_CUT, "bound": False, "reason": None}
@@ -1520,24 +1537,27 @@ def install_draft_layer(layer: Any) -> dict[str, Any]:
         why = "no draft head layer"
     elif not launch_cuts.serves(DRAFT_CUT):
         why = "switch off or probe failed"
-    elif _SERVED.get((1, launch_cuts.EAGER_PLAIN)) != "joined":
-        why = "the trunk's one-row joined form is not served here"
     else:
         block = getattr(layer, "mlp", None)
-        try:
-            from mtplx.qwen4_m4_stage3 import _validate_block_contract
+        if block is None:
+            why = "no draft head expert block"
+        else:
+            try:
+                from mtplx.qwen4_m4_stage3 import _validate_block_contract
 
-            setattr(block, _shared._PACKING_ATTR, _validate_block_contract(block, index=0))
-            geom = _shared.geometry_of(block, layer=layer)
-            setattr(block, _shared._GEOM_ATTR, geom)
-            why = _shared._contract(block) or _joined_reason(block) or _joined_down_reason(block)
-            if why is None:
-                for seed in (8901, 8902, 8903):
-                    why = _draft_case(block, seed, geom=geom)
-                    if why is not None:
-                        break
-        except Exception as exc:  # noqa: BLE001 - a block that cannot be proven keeps the stock chain
-            why = f"{type(exc).__name__}: {exc}"
+                setattr(block, _shared._PACKING_ATTR, _validate_block_contract(block, index=0))
+                geom = _shared.geometry_of(block, layer=layer)
+                setattr(block, _shared._GEOM_ATTR, geom)
+                why = _shared._contract(block) or _joined_reason(block) or _joined_down_reason(block)
+                if why is None:
+                    why = _ensure_tables_ready(_block_dtype(block))
+                if why is None:
+                    for seed in (8901, 8902, 8903):
+                        why = _draft_case(block, seed, geom=geom)
+                        if why is not None:
+                            break
+            except Exception as exc:  # noqa: BLE001 - a block that cannot be proven keeps the stock chain
+                why = f"{type(exc).__name__}: {exc}"
     if why is None:
         setattr(layer, _DRAFT_ATTR, "joined")
         report["bound"] = True

@@ -37,12 +37,14 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import inspect
 import json
 import math
 import os
 import re
 import struct
 import time
+import weakref
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -9937,6 +9939,9 @@ class _SidecarGather:
             from mtplx.ple_row_gather import native_ssd_enabled, open_native_ple_table
 
             if native_ssd_enabled():
+                from mtplx.runtime import pin_metadata_enabled as _runtime_pin_metadata_enabled
+
+                pin_meta = _runtime_pin_metadata_enabled()
                 try:
                     if self.row_layout == "interleaved":
                         from mtplx.ngram_row_layout import open_native_rows
@@ -9947,6 +9952,7 @@ class _SidecarGather:
                             entries,
                             bits=bits,
                             group_size=group_size,
+                            pin_metadata=pin_meta,
                             madvise_value=_advice_value,
                         )
                     else:
@@ -9955,6 +9961,7 @@ class _SidecarGather:
                             entries,
                             bits=bits,
                             group_size=group_size,
+                            pin_metadata=pin_meta,
                             madvise_value=_advice_value,
                         )
                 except Exception as exc:
@@ -12084,7 +12091,44 @@ class PLELayer(nn.Module):
         return (hidden + ple_out) if add_to_hidden else ple_out
 
 
+_DEFERRED_COMBINE_CLS_CACHE: "weakref.WeakKeyDictionary[type, bool]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _cls_accepts_deferred_combine(cls: type) -> bool:
+    cached = _DEFERRED_COMBINE_CLS_CACHE.get(cls)
+    if cached is not None:
+        return cached
+    if cls is DecoderLayer or cls.__call__ is DecoderLayer.__call__:
+        result = True
+    else:
+        try:
+            params = inspect.signature(cls.__call__).parameters
+        except (TypeError, ValueError):
+            result = False
+        else:
+            result = any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ) or ("pending" in params and "defer_combine" in params)
+    try:
+        _DEFERRED_COMBINE_CLS_CACHE[cls] = result
+    except TypeError:
+        pass
+    return result
+
+
+def _layer_supports_deferred_combine(layer: Any) -> bool:
+    """Return True when ``layer`` advertises and accepts deferred HC combine kwargs."""
+
+    if layer is None or not bool(getattr(layer, "_supports_deferred_combine", False)):
+        return False
+    return _cls_accepts_deferred_combine(type(layer))
+
+
 class DecoderLayer(nn.Module):
+    _supports_deferred_combine: bool = True
+
     def __init__(self, args: TextArgs, layer_idx: int, *, force_attention: bool = False):
         super().__init__()
         if force_attention:
@@ -12138,7 +12182,7 @@ class DecoderLayer(nn.Module):
         )
         if getattr(self.mlp, "_mtplx_moe_grouped_verify", None):
             rows = int(mixed.size // mixed.shape[-1])
-            if 2 <= rows <= 16:
+            if 1 <= rows <= 16:
                 from mtplx.kernels import moe_grouped_verify
 
                 if moe_grouped_verify.serves(self.mlp, rows, mixed.dtype):
@@ -12536,7 +12580,7 @@ class Qwen4ExpTextModel(nn.Module):
                     if handle is not None:
                         layer.ple.ple_embedding.finish_stage_overlap(handle)
                     layer_has_ple = getattr(layer, "ple", None) is not None
-                    if pending is not None and (layer_has_ple or type(layer) is not DecoderLayer):
+                    if pending is not None and (layer_has_ple or not _layer_supports_deferred_combine(layer)):
                         h = _hyper_residual_write(h, *pending)
                         pending = None
                         _record_deferred_combine_event(
@@ -12564,12 +12608,12 @@ class Qwen4ExpTextModel(nn.Module):
                     midloop_flush = bool(
                         midloop and index < last and (index + 1) % midloop == 0
                     )
-                    layer_is_base = type(layer) is DecoderLayer
+                    layer_is_base = _layer_supports_deferred_combine(layer)
                     can_defer = (
                         defer_active
                         and layer_is_base
                         and index < last
-                        and type(next_layer) is DecoderLayer
+                        and _layer_supports_deferred_combine(next_layer)
                         and not next_has_ple
                         and not capture_needed
                         and not midloop_flush
@@ -12709,12 +12753,12 @@ class Qwen4ExpTextModel(nn.Module):
                 c = ArraysCache(size=2)
                 c[0], c[1] = flat[k], flat[k + 1]
                 k += 2
-                layer_is_base = type(layer) is DecoderLayer
+                layer_is_base = _layer_supports_deferred_combine(layer)
                 can_defer = (
                     defer_active
                     and layer_is_base
                     and (
-                        (li < last_li and type(layers[li + 1]) is DecoderLayer)
+                        (li < last_li and _layer_supports_deferred_combine(layers[li + 1]))
                         or (li == last_li and defer_out)
                     )
                 )
@@ -12810,7 +12854,7 @@ class Qwen4ExpTextModel(nn.Module):
             if pending_ple_handles and (layer_idx + 1) in pending_ple_handles:
                 return False
             nxt = self.layers[layer_idx + 1]
-            return type(nxt) is DecoderLayer and getattr(nxt, "ple", None) is None
+            return _layer_supports_deferred_combine(nxt) and getattr(nxt, "ple", None) is None
 
         pending = None
         for kind, payload in self._decode_runs:
@@ -12822,7 +12866,7 @@ class Qwen4ExpTextModel(nn.Module):
                     if handle is not None:
                         layer.ple.ple_embedding.finish_stage_overlap(handle)
                 layer_has_ple = getattr(layer, "ple", None) is not None
-                if pending is not None and (layer_has_ple or type(layer) is not DecoderLayer):
+                if pending is not None and (layer_has_ple or not _layer_supports_deferred_combine(layer)):
                     h = _hyper_residual_write(h, *pending)
                     pending = None
                     _record_deferred_combine_event(
@@ -12830,7 +12874,7 @@ class Qwen4ExpTextModel(nn.Module):
                     )
                 if capture and layer_has_ple:
                     cache[i]._mtplx_verify_ple = (h, inputs)
-                if type(layer) is DecoderLayer:
+                if _layer_supports_deferred_combine(layer):
                     can_defer = _next_accepts_pending(i)
                     out_l = layer(
                         h,
@@ -12862,7 +12906,7 @@ class Qwen4ExpTextModel(nn.Module):
             if not usable:
                 for i in idxs:
                     layer = self.layers[i]
-                    if type(layer) is DecoderLayer:
+                    if _layer_supports_deferred_combine(layer):
                         can_defer = _next_accepts_pending(i)
                         out_l = layer(
                             h,
@@ -12886,14 +12930,14 @@ class Qwen4ExpTextModel(nn.Module):
                 if pending_ple_handles and (idxs[-1] + 1) in pending_ple_handles:
                     mx.async_eval(h)
                 continue
-            first_is_base = type(self.layers[idxs[0]]) is DecoderLayer
+            first_is_base = _layer_supports_deferred_combine(self.layers[idxs[0]])
             if pending is not None and not first_is_base:
                 h = _hyper_residual_write(h, *pending)
                 pending = None
                 _record_deferred_combine_event("flushes_boundary")
             has_pending_in = pending is not None
             defer_out = (
-                type(self.layers[idxs[-1]]) is DecoderLayer
+                _layer_supports_deferred_combine(self.layers[idxs[-1]])
                 and _next_accepts_pending(idxs[-1])
             )
             fn = self._get_run_fn(

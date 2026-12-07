@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from mtplx.backends.descriptors import QWEN4_MOE_DRAFT_SEMANTICS
 from mtplx.backends.family_settings import (
     compiled_verify_depths,
     family_settings,
@@ -63,6 +64,12 @@ DEFAULT_ADAPTIVE_POLICY_BY_FAMILY: dict[str, str] = {
     "qwen4_exp": "none",
     "qwen4_moe": "none",
     "qwen4": "none",
+}
+
+# Family-owned default MTP draft depths that supersede legacy client defaults
+# (matches MTPLXCommandBuilder.swift clearing preset.depth on qwen4MoEReleased).
+DEFAULT_DEPTH_BY_FAMILY: dict[str, int] = {
+    "qwen4_moe": int(QWEN4_MOE_DRAFT_SEMANTICS.default),
 }
 
 # --- the constants two owners used to disagree on ---------------------------
@@ -388,7 +395,15 @@ def resolve_launch_lane(
         requested_policy, policy_source = "expected_value", "app switch"
     elif adaptive_depth_switch is False:
         requested_policy, policy_source = "none", "app switch"
-    requested_depth = base.get("depth") or 3
+    if family_key in DEFAULT_DEPTH_BY_FAMILY:
+        requested_depth = DEFAULT_DEPTH_BY_FAMILY[family_key]
+        depth_source = "family"
+    elif base.get("depth") is not None:
+        requested_depth = int(base["depth"])
+        depth_source = "default"
+    else:
+        requested_depth = 3
+        depth_source = "family"
     resolved = resolve_depth_policy(
         family_key, requested_policy=requested_policy, requested_depth=requested_depth
     )
@@ -397,9 +412,7 @@ def resolve_launch_lane(
         choices["depth"] = _choice(resolved["depth"], "demoted", "the compiled depth")
     else:
         choices["adaptive_policy"] = _choice(resolved["policy"], policy_source)
-        choices["depth"] = _choice(
-            resolved["depth"], "default" if base.get("depth") else "family"
-        )
+        choices["depth"] = _choice(resolved["depth"], depth_source)
     if choices["adaptive_policy"]["value"] == "expected_value":
         choices["depth_policy_priors"] = _choice(depth_policy_priors(family_key), "family")
 
