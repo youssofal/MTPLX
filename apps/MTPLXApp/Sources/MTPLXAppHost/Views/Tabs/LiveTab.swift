@@ -83,7 +83,6 @@ private struct LiveTabContent: View {
     @EnvironmentObject private var settingsDrafts: SettingsDraftStore
 
     /// The way back to Default was pressed and the restart is under way.
-    @State private var switchingToDefault = false
 
     @MainActor
     init(backend: MTPLXBackendStore) {
@@ -102,13 +101,6 @@ private struct LiveTabContent: View {
             let contentWidth = max(0, geo.size.width - 40)
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    if state.computeMode.isSMode {
-                        ComputeModeStrip(
-                            pending: switchingToDefault,
-                            onSwitchToDefault: switchToDefault
-                        )
-                    }
-
                     if let notice = state.clientHandoffNotice, notice.isWarning {
                         ClientHandoffWarningBanner(notice: notice)
                     }
@@ -162,19 +154,6 @@ private struct LiveTabContent: View {
         }
     }
 
-    /// Saves Default and restarts the engine if it is running. The strip
-    /// leaves on its own once the engine reports the exact lane.
-    private func switchToDefault() {
-        guard !switchingToDefault else { return }
-        switchingToDefault = scaffold.value.daemonBusy
-        Task { @MainActor in
-            defer { switchingToDefault = false }
-            try? await backend.setComputeMode(.lossless)
-            settingsDrafts.commitImmediateComputeMode(
-                MTPLXComputeMode.normalized(backend.configuration.computeMode)
-            )
-        }
-    }
 }
 
 // MARK: - LiveHero

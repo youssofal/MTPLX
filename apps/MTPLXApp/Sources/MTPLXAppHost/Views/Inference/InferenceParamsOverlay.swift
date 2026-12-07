@@ -427,13 +427,23 @@ struct InferenceParamsOverlay: View, Equatable {
         .accessibilityLabel(tr("All settings…"))
     }
 
+    private var headerSubtitle: String {
+        if let bd = snapshot.blockDrafter {
+            return bd.label
+        }
+        if computeMode.isSMode {
+            return tr("Block Drafter")
+        }
+        return modelControls?.displayName ?? fallbackDisplayName
+    }
+
     @ViewBuilder
     private var header: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(tr("Model controls"))
                 .font(.system(.callout, design: .rounded).weight(.semibold))
                 .foregroundStyle(Brand.typeBody)
-            Text(modelControls?.displayName ?? fallbackDisplayName)
+            Text(headerSubtitle)
                 .font(.caption2)
                 .foregroundStyle(Brand.typeTertiary)
         }
@@ -696,13 +706,21 @@ struct InferenceParamsOverlay: View, Equatable {
     private var configuredModelFamily: String {
         snapshot.configuredModelFamily
     }
+    /// Python's `/v1/mtplx/settings` emits `"qwen4"` while Swift's catalog tags
+    /// Qwen 4 35B-A3B as `"qwen4_moe"`. Both share the released Qwen 4 contract
+    /// (sampler, reasoning effort levels, depth bounds).
+    static func familiesCompatible(_ lhs: String, _ rhs: String) -> Bool {
+        if lhs == rhs { return true }
+        return Qwen4Family.isReleased(lhs) && Qwen4Family.isReleased(rhs)
+    }
+
     private var compatibleSettings: MutableSettings? {
         guard let settings = snapshot.settings else { return nil }
         let settingsFamily = settings.modelControls?.modelFamily ?? settings.modelFamily
         guard let settingsFamily else {
             return MTPLXModelOption.supportsTune(family: configuredModelFamily) ? settings : nil
         }
-        return settingsFamily == configuredModelFamily ? settings : nil
+        return Self.familiesCompatible(settingsFamily, configuredModelFamily) ? settings : nil
     }
     private var compatibleStartupControls: ModelControls? {
         guard let controls = snapshot.startupControls else { return nil }
@@ -711,7 +729,7 @@ struct InferenceParamsOverlay: View, Equatable {
                 ? controls
                 : nil
         }
-        return controls.modelFamily == configuredModelFamily ? controls : nil
+        return Self.familiesCompatible(controls.modelFamily, configuredModelFamily) ? controls : nil
     }
     private var modelControls: ModelControls? {
         compatibleSettings?.modelControls ?? compatibleStartupControls
@@ -740,7 +758,7 @@ struct InferenceParamsOverlay: View, Equatable {
         if let storedFamily = snapshot.configuration.liveSettingsModelFamily,
            !storedFamily.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         {
-            return storedFamily == family ? snapshot.configuration.reasoning : nil
+            return Self.familiesCompatible(storedFamily, family) ? snapshot.configuration.reasoning : nil
         }
         return MTPLXModelOption.supportsTune(family: family) ? snapshot.configuration.reasoning : nil
     }
@@ -750,7 +768,7 @@ struct InferenceParamsOverlay: View, Equatable {
     private var compatibleConfigurationReasoningEffort: String? {
         if let storedFamily = snapshot.configuration.liveSettingsModelFamily?
             .trimmingCharacters(in: .whitespacesAndNewlines),
-           !storedFamily.isEmpty, storedFamily != selectedModelFamily
+           !storedFamily.isEmpty, !Self.familiesCompatible(storedFamily, selectedModelFamily)
         {
             return nil
         }
@@ -773,7 +791,7 @@ struct InferenceParamsOverlay: View, Equatable {
         if let storedFamily = snapshot.configuration.liveSettingsModelFamily,
            !storedFamily.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         {
-            return storedFamily == family ? mode : nil
+            return Self.familiesCompatible(storedFamily, family) ? mode : nil
         }
         // Legacy settings files came from the old Qwen-only era where
         // `mtp` was just the global default. Preserve a legacy explicit
