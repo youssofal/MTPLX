@@ -1974,7 +1974,115 @@ def _get_or_build_deferred_keep_arrays(rt: Any, max_keep: int) -> dict[int, mx.a
     return cached
 
 
-class BlockDraftTargetAdapter:
+_BLOCK_DRAFT_LIFECYCLE_REASONS = frozenset({"warming", "key_new", "recording", "verifying"})
+
+
+def _site_non_native_reason(
+    site: Any,
+    ticket: Any,
+    *,
+    has_capture_schema: bool = True,
+) -> str:
+    """Extract the ReplaySite's actual non-native reason for a compiled fallback round."""
+    if ticket is not None:
+        kind = str(getattr(ticket, "kind", "") or "").strip().lower()
+        if kind == "record":
+            return "recording"
+        if kind in ("verify", "shadow"):
+            return "verifying"
+        reason = str(getattr(ticket, "reason", "") or "").strip()
+        if reason:
+            return reason
+    if site is None:
+        return "no_site"
+    if not has_capture_schema:
+        return "no_capture_schema"
+    last = str(getattr(site, "last_decline", "") or "").strip()
+    return last or "unattributed"
+
+
+def _classify_block_draft_decline(stage: str, reason: str) -> tuple[str, bool]:
+    """Map a site reason to ``(decline_counter_key, is_lifecycle_transition)``."""
+    clean = str(reason or "").strip() or "unattributed"
+    if clean in _BLOCK_DRAFT_LIFECYCLE_REASONS:
+        return f"block_draft_{stage}_compiled", True
+    return f"block_draft_{stage}_{clean}", False
+
+
+def _snapshot_site_fallback(site: Any) -> dict[str, int]:
+    fb = getattr(site, "fallback", None) if site is not None else None
+    if not isinstance(fb, dict):
+        return {}
+    return {str(k): int(v or 0) for k, v in fb.items() if int(v or 0) > 0}
+
+
+def _merge_propose_site_fallback_delta(
+    site: Any,
+    before: dict[str, int],
+    decline_reasons: dict[str, int],
+    lifecycle_reasons: dict[str, int],
+) -> None:
+    after = _snapshot_site_fallback(site)
+    for reason, cnt_after in after.items():
+        delta = cnt_after - int(before.get(reason, 0))
+        if delta <= 0:
+            continue
+        key, is_life = _classify_block_draft_decline("propose", reason)
+        decline_reasons[key] = decline_reasons.get(key, 0) + delta
+        if is_life:
+            lifecycle_reasons[reason] = lifecycle_reasons.get(reason, 0) + delta
+
+
+def _default_block_draft_adapter_reasons(adapter: Any) -> tuple[dict[str, int], dict[str, int], dict[str, int], dict[str, int]]:
+    return (
+        dict(getattr(adapter, "verify_decline_reasons", None) or {}),
+        dict(getattr(adapter, "propose_decline_reasons", None) or {}),
+        dict(getattr(adapter, "verify_site_lifecycle", None) or {}),
+        dict(getattr(adapter, "propose_site_lifecycle", None) or {}),
+    )
+
+
+class _BlockDraftAdapterReasonMixin:
+    def _note_site_non_native(
+        self,
+        site: Any,
+        ticket: Any,
+        *,
+        fused: bool,
+        has_capture_schema: bool = True,
+    ) -> str:
+        reason = _site_non_native_reason(
+            site, ticket, has_capture_schema=has_capture_schema
+        )
+        v_key, is_life = _classify_block_draft_decline("verify", reason)
+        v_map = getattr(self, "verify_decline_reasons", None)
+        if v_map is None:
+            v_map = {}
+            self.verify_decline_reasons = v_map
+        v_map[v_key] = v_map.get(v_key, 0) + 1
+        if is_life:
+            vl_map = getattr(self, "verify_site_lifecycle", None)
+            if vl_map is None:
+                vl_map = {}
+                self.verify_site_lifecycle = vl_map
+            vl_map[reason] = vl_map.get(reason, 0) + 1
+        if fused:
+            p_key, _ = _classify_block_draft_decline("propose", reason)
+            p_map = getattr(self, "propose_decline_reasons", None)
+            if p_map is None:
+                p_map = {}
+                self.propose_decline_reasons = p_map
+            p_map[p_key] = p_map.get(p_key, 0) + 1
+            if is_life:
+                pl_map = getattr(self, "propose_site_lifecycle", None)
+                if pl_map is None:
+                    pl_map = {}
+                    self.propose_site_lifecycle = pl_map
+                pl_map[reason] = pl_map.get(reason, 0) + 1
+        return reason
+
+
+class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
     """Unified prefill + compiled/native multi-width verify adapter for block drafting.
 
     Supports both widened hyper-connection hybrids (``hc_count > 1``, e.g.
@@ -2144,6 +2252,10 @@ class BlockDraftTargetAdapter:
         self.native_verify_rounds: int = 0
         self.compiled_verify_rounds: int = 0
         self.eager_verify_rounds: int = 0
+        self.verify_decline_reasons: dict[str, int] = {}
+        self.propose_decline_reasons: dict[str, int] = {}
+        self.verify_site_lifecycle: dict[str, int] = {}
+        self.propose_site_lifecycle: dict[str, int] = {}
         self.deferred_gdn_rounds: int = 0
         self.fused_round_rounds: int = 0
         self.fused_round_native_rounds: int = 0
@@ -4365,6 +4477,12 @@ class BlockDraftTargetAdapter:
         else:
             self.compiled_verify_rounds += 1
             drafter_rt.propose_compiled += 1
+            self._note_site_non_native(
+                site,
+                ticket,
+                fused=True,
+                has_capture_schema=host["capture_schema"] is not None,
+            )
 
         return (
             block_ids,
@@ -4634,6 +4752,12 @@ class BlockDraftTargetAdapter:
         else:
             self.compiled_verify_rounds += 1
             drafter_rt.propose_compiled += 1
+            self._note_site_non_native(
+                site,
+                ticket,
+                fused=True,
+                has_capture_schema=host["capture_schema"] is not None,
+            )
 
         return block_ids, greedy_ids, greedy_bad, concatenated_taps, route
 
@@ -5102,6 +5226,12 @@ class BlockDraftTargetAdapter:
             self.native_verify_rounds += 1
         else:
             self.compiled_verify_rounds += 1
+            self._note_site_non_native(
+                site,
+                ticket,
+                fused=False,
+                has_capture_schema=host["capture_schema"] is not None,
+            )
         progress_heartbeat.tick()
 
         return VerifyStepResult(
@@ -5924,6 +6054,7 @@ def generate_block_draft(
     propose_native_start = drafter_rt.propose_native
     propose_compiled_start = drafter_rt.propose_compiled
     propose_eager_start = drafter_rt.propose_eager
+    propose_site_fb_start = _snapshot_site_fallback(getattr(drafter_rt, "_site", None))
 
     rounds = 0
     accepted_counts: list[int] = []
@@ -7047,6 +7178,19 @@ def generate_block_draft(
     propose_ms_rd = round(1000.0 * propose_s / max(1, rounds), 3)
     verify_ms_rd = round(1000.0 * verify_s / max(1, rounds), 3)
 
+    (
+        _bd_verify_declines,
+        _bd_propose_declines,
+        _bd_verify_lifecycle,
+        _bd_propose_lifecycle,
+    ) = _default_block_draft_adapter_reasons(adapter)
+    _merge_propose_site_fallback_delta(
+        getattr(drafter_rt, "_site", None),
+        propose_site_fb_start,
+        _bd_propose_declines,
+        _bd_propose_lifecycle,
+    )
+
     return BlockDraftGenerationResult(
         tokens=tokens,
         text=_decode_text(getattr(rt, "tokenizer", None), tokens, stop_ids),
@@ -7110,6 +7254,10 @@ def generate_block_draft(
             "fused_round_rounds": int(adapter.fused_round_rounds),
             "fused_round_native_rounds": int(adapter.fused_round_native_rounds),
             "verify_width_counts": dict(width_counts),
+            "verify_decline_reasons": _bd_verify_declines,
+            "propose_decline_reasons": _bd_propose_declines,
+            "verify_site_lifecycle": _bd_verify_lifecycle,
+            "propose_site_lifecycle": _bd_propose_lifecycle,
             "tap_capture_mode": (
                 adapter.tap_capture_mode if adapter.is_widened else "layer_hidden"
             ),

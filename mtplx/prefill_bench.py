@@ -1037,6 +1037,23 @@ def run_prefill_ladder(args: Any) -> dict[str, Any]:
             payload["prefill_stock_cache_only_blocked"] = (
                 f"requires {UNSAFE_STOCK_CACHE_ONLY_ALLOW_ENV}=1"
             )
+    from .commands.public import _resolve_family_sampler_values
+
+    resolved_temp, resolved_top_p, resolved_top_k = _resolve_family_sampler_values(
+        args, model_ref=str(model or "")
+    )
+    raw_draft_temp = getattr(args, "draft_temperature", None)
+    raw_draft_top_p = getattr(args, "draft_top_p", None)
+    raw_draft_top_k = getattr(args, "draft_top_k", None)
+    resolved_draft_temp = (
+        resolved_temp if raw_draft_temp is None else float(raw_draft_temp)
+    )
+    resolved_draft_top_p = (
+        resolved_top_p if raw_draft_top_p is None else float(raw_draft_top_p)
+    )
+    resolved_draft_top_k = (
+        resolved_top_k if raw_draft_top_k is None else int(raw_draft_top_k)
+    )
     if payload["dry_run"]:
         return payload
 
@@ -1107,14 +1124,14 @@ def run_prefill_ladder(args: Any) -> dict[str, Any]:
     try:
         rt = load(getattr(args, "model"), mtp=True)
         sampler = SamplerConfig(
-            temperature=float(getattr(args, "temperature", 0.6)),
-            top_p=float(getattr(args, "top_p", 0.95)),
-            top_k=int(getattr(args, "top_k", 20)),
+            temperature=resolved_temp,
+            top_p=resolved_top_p,
+            top_k=resolved_top_k,
         )
         draft_sampler = SamplerConfig(
-            temperature=float(getattr(args, "draft_temperature", None) or sampler.temperature),
-            top_p=float(getattr(args, "draft_top_p", None) or sampler.top_p),
-            top_k=int(getattr(args, "draft_top_k", None) or sampler.top_k),
+            temperature=resolved_draft_temp,
+            top_p=resolved_draft_top_p,
+            top_k=resolved_draft_top_k,
         )
         generation_mode = getattr(args, "generation_mode", None) or "mtp"
         depth = int(getattr(args, "speculative_depth", 0) or 3)

@@ -6108,6 +6108,7 @@ class ServerState:
         self.overdrive_mode = _overdrive.resolve_overdrive_mode(
             getattr(args, "overdrive", None),
             strict_cli=False,
+            fan_mode=self.fan_mode,
         )
         self.args.overdrive = self.overdrive_mode
         self.overdrive = _overdrive.OverdriveGovernor(
@@ -20531,7 +20532,7 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> boo
     terminal stream row for the same ``request_id`` was already finalized.
     Best-effort: telemetry must never fail a request.
     """
-    if _STREAM_ROWS.is_finalized(record.get("request_id")):
+    if _STREAM_ROWS.would_drop(record):
         return False
     try:
         # Route observability (2026-08-26): the packed-SDPA route declines
@@ -20558,38 +20559,56 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> boo
     except Exception:
         pass
     try:
-        # Prefill kernel routes, same cumulative-since-boot reading: forwards
-        # each fast path served, its first-use checks, and the forwards it
-        # handed back to the stock path (a silent slowdown otherwise).
+        # Prefill kernel routes: prefer the generation's exact per-request delta
+        # when supplied so concurrent cancellations cannot steal another
+        # request's GDN calls. For partial cancel/error rows lacking a delta,
+        # emit zeros without advancing the process-counter cursor.
         from ..kernels.gdn_recurrence_wide import stats as _wide_recurrence_stats
         from ..moe_prefill_combine import stats as _moe_combine_stats
 
-        wide = _wide_recurrence_stats()
         wide_keys = ("calls", "checks", "check_failures", "fallbacks", "unchecked_calls")
-        wide_curr = {key: int(wide.get(key, 0) or 0) for key in wide_keys}
-        wide_prev = getattr(state, "_last_gdn_wide_recurrence_stats", None)
-        if isinstance(wide_prev, dict):
-            wide_delta = {
-                key: (
-                    wide_curr[key] - int(wide_prev.get(key, 0) or 0)
-                    if wide_curr[key] >= int(wide_prev.get(key, 0) or 0)
-                    else wide_curr[key]
-                )
-                for key in wide_keys
-            }
+        existing_routes = record.get("prefill_routes")
+        if (
+            isinstance(existing_routes, Mapping)
+            and isinstance(existing_routes.get("gdn_wide_recurrence"), Mapping)
+        ):
+            merged_routes = dict(existing_routes)
+            merged_routes.setdefault("moe_prefill_combine", _moe_combine_stats())
+            record["prefill_routes"] = merged_routes
+        elif bool(record.get("request_cancelled") or record.get("stream_error")):
+            record.setdefault(
+                "prefill_routes",
+                {
+                    "gdn_wide_recurrence": {key: 0 for key in wide_keys},
+                    "moe_prefill_combine": _moe_combine_stats(),
+                },
+            )
         else:
-            wide_delta = dict(wide_curr)
-        try:
-            setattr(state, "_last_gdn_wide_recurrence_stats", wide_curr)
-        except Exception:
-            pass
-        record.setdefault(
-            "prefill_routes",
-            {
-                "gdn_wide_recurrence": wide_delta,
-                "moe_prefill_combine": _moe_combine_stats(),
-            },
-        )
+            wide = _wide_recurrence_stats()
+            wide_curr = {key: int(wide.get(key, 0) or 0) for key in wide_keys}
+            wide_prev = getattr(state, "_last_gdn_wide_recurrence_stats", None)
+            if isinstance(wide_prev, dict):
+                wide_delta = {
+                    key: (
+                        wide_curr[key] - int(wide_prev.get(key, 0) or 0)
+                        if wide_curr[key] >= int(wide_prev.get(key, 0) or 0)
+                        else wide_curr[key]
+                    )
+                    for key in wide_keys
+                }
+            else:
+                wide_delta = dict(wide_curr)
+            try:
+                setattr(state, "_last_gdn_wide_recurrence_stats", wide_curr)
+            except Exception:
+                pass
+            record.setdefault(
+                "prefill_routes",
+                {
+                    "gdn_wide_recurrence": wide_delta,
+                    "moe_prefill_combine": _moe_combine_stats(),
+                },
+            )
     except Exception:
         pass
     try:
@@ -20649,7 +20668,7 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> boo
     # A chat stream still sending writes its row itself (_StreamRows). Check
     # atomically before updating the RAM ring or flight log so a late worker
     # completion after a terminal stream error/cancel cannot write a duplicate.
-    held, superseded, dropped = _STREAM_ROWS._hold_if_active(safe, path)
+    held, superseded, dropped = _STREAM_ROWS.claim_terminal(safe, path)
     if dropped:
         return False
     # Warmup generations (startup pass and the idle background ladder) are
@@ -21776,6 +21795,9 @@ def _round_phases_ms(stats: dict[str, Any], decode_elapsed_s: float) -> dict[str
     for label, name in _ROUND_PHASE_TOTALS:
         phases[label] = per_round(name)
         total += phases[label]
+    has_explicit_fused = (
+        "fused_round_time_s" in stats and stats.get("fused_round_time_s") is not None
+    )
     fused_s = float(stats.get("fused_round_time_s") or 0.0)
     verify_time_s = float(stats.get("verify_time_s") or 0.0)
     if fused_s > 0.0:
@@ -21787,9 +21809,12 @@ def _round_phases_ms(stats: dict[str, Any], decode_elapsed_s: float) -> dict[str
         and float(stats.get("verify_eval_time_s") or 0.0) == 0.0
         and verify_time_s > 0.0
     ):
-        fused_ms = round(verify_time_s * 1000.0 / rounds, 3)
-        phases["fused_round"] = fused_ms
-        total += fused_ms
+        unsplit_ms = round(verify_time_s * 1000.0 / rounds, 3)
+        if has_explicit_fused:
+            phases["verify_unsplit"] = unsplit_ms
+        else:
+            phases["fused_round"] = unsplit_ms
+        total += unsplit_ms
     wall = round(max(0.0, float(decode_elapsed_s)) * 1000.0 / rounds, 3)
     phases["round"] = wall
     phases["unattributed"] = round(wall - total, 3)
@@ -21862,6 +21887,32 @@ def _native_rounds(stats: dict[str, Any]) -> dict[str, Any] | None:
         if count > 0:
             reasons[str(reason)] = reasons.get(str(reason), 0) + count
 
+    def _share(n_native: int, n_total: int) -> float | None:
+        if n_total <= 0:
+            return None
+        val = round(n_native / n_total, 4)
+        if n_native < n_total and val >= 1.0:
+            return 0.9999
+        return val
+
+    def _combine_draft_verify(
+        verify_native_cnt: int,
+        raw_draft_native_val: Any,
+        raw_draft_total_val: Any,
+    ) -> int:
+        draft_total_cnt = max(0, int(raw_draft_total_val or 0))
+        has_draft_obs = draft_total_cnt > 0 or (
+            raw_draft_total_val is None and raw_draft_native_val is not None
+        )
+        if not has_draft_obs:
+            return max(0, min(verify_native_cnt, rounds))
+        draft_native_cnt = max(0, int(raw_draft_native_val or 0))
+        combined = min(draft_native_cnt, verify_native_cnt)
+        if draft_total_cnt > rounds and draft_native_cnt < draft_total_cnt:
+            scaled = (rounds * draft_native_cnt) // draft_total_cnt
+            combined = min(combined, max(0, min(rounds - 1, scaled)))
+        return max(0, min(combined, rounds))
+
     if is_block_draft or (not bank and verify_total_stat > 0):
         cva = stats.get("compiled_verify_admission")
         bd_adm = cva.get("block_drafter") if isinstance(cva, Mapping) else None
@@ -21871,15 +21922,10 @@ def _native_rounds(stats: dict[str, Any]) -> dict[str, Any] | None:
         raw_verify_native = stats.get("verify_native_rounds")
         if raw_verify_native is None and isinstance(bd_adm, Mapping):
             raw_verify_native = bd_adm.get("native_verify_rounds")
-        draft_native = max(0, int(raw_draft_native or 0))
         verify_native = max(0, int(raw_verify_native or 0))
-        draft_total = max(0, int(stats.get("draft_total_rounds") or 0))
-        has_draft_obs = (
-            draft_total > 0
-            or raw_draft_native is not None
+        native = _combine_draft_verify(
+            verify_native, raw_draft_native, stats.get("draft_total_rounds")
         )
-        native = min(draft_native, verify_native) if has_draft_obs else verify_native
-        native = max(0, min(native, rounds))
         mlx = max(0, rounds - native)
         declines_src = stats.get("decline_counters") or stats.get("round_decline_counters")
         if isinstance(declines_src, Mapping):
@@ -21909,12 +21955,20 @@ def _native_rounds(stats: dict[str, Any]) -> dict[str, Any] | None:
             "rounds": rounds,
             "native": native,
             "mlx": mlx,
-            "native_share": round(native / rounds, 4) if rounds > 0 else None,
+            "native_share": _share(native, rounds),
             "engine": engine,
             "mlx_reasons": dict(sorted(reasons.items())),
         }
 
-    native = max(0, min(int(site.get("native") or 0), rounds))
+    raw_site_native = site.get("native")
+    if raw_site_native is None and stats.get("verify_native_rounds") is not None:
+        raw_site_native = stats.get("verify_native_rounds")
+    verify_native = max(0, min(int(raw_site_native or 0), rounds))
+    native = _combine_draft_verify(
+        verify_native,
+        stats.get("draft_native_rounds"),
+        stats.get("draft_total_rounds"),
+    )
 
     for reason, count in (site.get("fallback") or {}).items():
         add(reason, count)
@@ -21943,9 +21997,17 @@ def _native_rounds(stats: dict[str, Any]) -> dict[str, Any] | None:
         add(reason, count)
     for reason, count in (bank.get("fallback_reasons") or {}).items():
         add(reason, count)
+    declines_src = stats.get("decline_counters") or stats.get("round_decline_counters")
+    if isinstance(declines_src, Mapping):
+        for reason, count in declines_src.items():
+            r_key = str(reason)
+            base_key = r_key[len("native_site:") :] if r_key.startswith("native_site:") else r_key
+            if r_key in reasons or base_key in reasons:
+                continue
+            add(r_key, count)
     left = rounds - native - sum(reasons.values())
     if left > 0:
-        add("not_offered" if (bank or native > 0) else "no_compiled_lane", left)
+        add("not_offered" if (bank or native > 0 or verify_native > 0) else "no_compiled_lane", left)
     if site:
         if site.get("mode") == "0":
             engine = "off"
@@ -21970,7 +22032,7 @@ def _native_rounds(stats: dict[str, Any]) -> dict[str, Any] | None:
         "rounds": rounds,
         "native": native,
         "mlx": max(0, rounds - native),
-        "native_share": round(native / rounds, 4) if rounds > 0 else None,
+        "native_share": _share(native, rounds),
         "engine": engine,
         "mlx_reasons": dict(sorted(reasons.items())),
     }
@@ -22213,6 +22275,11 @@ def _metrics_envelope(
         # each, so a slow read says whether it was the GPU, the width of the
         # read or rows that were not in memory yet.
         "prefill_forwards": stats.get("prefill_forwards") or {},
+        **(
+            {"prefill_routes": dict(stats["prefill_routes"])}
+            if isinstance(stats.get("prefill_routes"), Mapping) and stats["prefill_routes"]
+            else {}
+        ),
         "prompt_state_total_time_s": float(
             stats.get("prompt_state_total_time_s") or 0.0
         ),
@@ -31569,6 +31636,7 @@ def _resolve_block_drafter_runtime_fields(
     runtime: Any | None,
     stats: Mapping[str, Any] | None,
     dflash2_status: Any | None,
+    include_last_request_cache: bool = True,
 ) -> dict[str, Any]:
     """Return ``block_size``, ``depth_candidates``, ``active_block_width``,
     and ``last_verify_width_counts`` for ``smode_runtime``."""
@@ -31708,7 +31776,7 @@ def _resolve_block_drafter_runtime_fields(
                 depth_candidates = parsed
 
     width_counts, dominant_width = _extract_block_draft_width_info(stats)
-    if not width_counts and state is not None:
+    if include_last_request_cache and not width_counts and state is not None:
         cached_counts = getattr(state, "_last_block_draft_width_counts", None)
         if isinstance(cached_counts, Mapping) and cached_counts:
             width_counts, cached_dom = _extract_block_draft_width_info(
@@ -31716,7 +31784,7 @@ def _resolve_block_drafter_runtime_fields(
             )
             if dominant_width is None:
                 dominant_width = cached_dom
-    if not width_counts and state is not None:
+    if include_last_request_cache and not width_counts and state is not None:
         last_metrics = getattr(state, "last_metrics", None)
         if isinstance(last_metrics, (list, tuple)):
             for row in reversed(last_metrics):
@@ -31728,7 +31796,7 @@ def _resolve_block_drafter_runtime_fields(
                     if dominant_width is None:
                         dominant_width = rd
                     break
-    if dominant_width is None and state is not None:
+    if include_last_request_cache and dominant_width is None and state is not None:
         raw_last_w = getattr(state, "_last_block_draft_active_width", None)
         if raw_last_w is not None:
             try:
@@ -31753,6 +31821,7 @@ def _build_smode_runtime_payload(
     *,
     resolved_mode: Any,
     stats: Mapping[str, Any] | None = None,
+    include_last_request_cache: bool = True,
 ) -> dict[str, Any]:
     """Build honest, non-empty ``smode_runtime`` payload for /health & receipts.
 
@@ -31928,6 +31997,7 @@ def _build_smode_runtime_payload(
                 runtime=runtime,
                 stats=stats,
                 dflash2_status=dflash2_status,
+                include_last_request_cache=include_last_request_cache,
             )
         )
     if (executed_spec is not None and executed_spec != configured_spec) or decline_reason:
@@ -31972,7 +32042,7 @@ def _compute_stage_native_metrics(
     require_draft: bool = True,
 ) -> dict[str, Any]:
     """Compute honest split prefill/draft/verify native metrics & decline_counters."""
-    prefill_native = 0
+    prefill_native: int | None = 0
     prefill_total = 0
     draft_native = 0
     draft_total = 0
@@ -31999,8 +32069,14 @@ def _compute_stage_native_metrics(
             "verify_total_rounds" in stats or "verify_native_rounds" in stats
         )
         if has_explicit_prefill:
-            prefill_native = max(0, int(stats.get("prefill_native_steps") or 0))
-            prefill_total = max(prefill_native, int(stats.get("prefill_total_steps") or 0))
+            raw_pf_native = stats.get("prefill_native_steps")
+            raw_pf_total = max(0, int(stats.get("prefill_total_steps") or 0))
+            if raw_pf_native is None and "prefill_native_steps" in stats:
+                prefill_native = None
+                prefill_total = raw_pf_total
+            else:
+                prefill_native = max(0, int(raw_pf_native or 0))
+                prefill_total = max(prefill_native, raw_pf_total)
         if has_explicit_draft:
             draft_native = max(0, int(stats.get("draft_native_rounds") or 0))
             draft_total = max(draft_native, int(stats.get("draft_total_rounds") or 0))
@@ -32076,7 +32152,7 @@ def _compute_stage_native_metrics(
             # Record observed V3 decode rounds WITHOUT fabricating native_rounds!
             verify_total = int(v3_decode_rounds)
 
-    if (
+    if prefill_native is None or (
         isinstance(stats, dict)
         and "prefill_native_pct" in stats
         and stats.get("prefill_native_pct") is None
@@ -32274,7 +32350,8 @@ def build_runtime_receipt(
         "verify_total_rounds",
     ):
         if stage_key in known_fields:
-            receipt_kwargs[stage_key] = int(stage_metrics[stage_key])
+            raw_stage_val = stage_metrics[stage_key]
+            receipt_kwargs[stage_key] = 0 if raw_stage_val is None else int(raw_stage_val)
     if "smode_runtime" in known_fields:
         receipt_kwargs["smode_runtime"] = _build_smode_runtime_payload(
             state, resolved_mode=resolved_mode, stats=stats
@@ -32301,7 +32378,11 @@ def _overlay_honest_receipt_payload(
     served = _served_backends_list()
     out.update(
         {
-            "prefill_native_steps": int(stage_metrics["prefill_native_steps"]),
+            "prefill_native_steps": (
+                None
+                if stage_metrics["prefill_native_steps"] is None
+                else int(stage_metrics["prefill_native_steps"])
+            ),
             "prefill_total_steps": int(stage_metrics["prefill_total_steps"]),
             "prefill_native_pct": stage_metrics["prefill_native_pct"],
             "draft_native_rounds": int(stage_metrics["draft_native_rounds"]),
@@ -37346,7 +37427,10 @@ def _partial_stream_engine_fields(
     ):
         try:
             smode_rt = _build_smode_runtime_payload(
-                state, resolved_mode=compute_mode, stats=None
+                state,
+                resolved_mode=compute_mode,
+                stats=None,
+                include_last_request_cache=False,
             )
         except Exception:
             smode_rt = None
@@ -37388,8 +37472,6 @@ def _partial_stream_engine_fields(
         fields["block_draft_width"] = (
             smode_rt.get("active_block_width") if isinstance(smode_rt, Mapping) else None
         )
-        if isinstance(smode_rt, Mapping) and smode_rt.get("last_verify_width_counts"):
-            fields["verify_width_counts"] = dict(smode_rt["last_verify_width_counts"])
     elif generation_mode == "ar":
         fields["mtp_depth"] = 0
     else:
@@ -37437,6 +37519,16 @@ def _partial_stream_engine_fields(
             ):
                 if key in live and live[key] is not None:
                     fields[key] = live[key]
+            if generation_mode == "block-drafter" and isinstance(
+                live.get("verify_width_counts"), Mapping
+            ):
+                wc, dom_w = _extract_block_draft_width_info(
+                    {"verify_width_counts": live["verify_width_counts"]}
+                )
+                if wc:
+                    fields["verify_width_counts"] = wc
+                    if dom_w is not None:
+                        fields["block_draft_width"] = dom_w
             acc = live.get("accepted_by_depth")
             if isinstance(acc, (list, tuple)) and "accepted_drafts" not in fields:
                 try:
@@ -40543,10 +40635,35 @@ class _StreamRows:
         self._lock = threading.Lock()
         self._rows: dict[str, tuple[dict[str, Any], str | None] | None] = {}
         self._max_finalized = max(1, int(max_finalized))
-        self._finalized: OrderedDict[str, None] = OrderedDict()
+        self._finalized: OrderedDict[str, tuple[int, bool]] = OrderedDict()
 
-    def _mark_finalized_locked(self, key: str) -> None:
-        self._finalized[key] = None
+    @staticmethod
+    def _row_meta(row: Mapping[str, Any]) -> tuple[int, bool]:
+        raw_attempt = row.get("server_attempts")
+        try:
+            attempt = int(raw_attempt) if raw_attempt is not None else 0
+        except (TypeError, ValueError):
+            attempt = 0
+        is_abort = bool(row.get("stream_error") or row.get("request_cancelled"))
+        return max(0, attempt), is_abort
+
+    @staticmethod
+    def _is_separate_retry(
+        prev_attempt: int,
+        prev_abort: bool,
+        new_attempt: int,
+        new_abort: bool,
+    ) -> bool:
+        return (not prev_abort) and (not new_abort) and prev_attempt > 0 and new_attempt > prev_attempt
+
+    def _mark_finalized_locked(
+        self,
+        key: str,
+        *,
+        attempt: int = 0,
+        is_abort: bool = True,
+    ) -> None:
+        self._finalized[key] = (max(0, int(attempt)), bool(is_abort))
         self._finalized.move_to_end(key)
         while len(self._finalized) > self._max_finalized:
             self._finalized.popitem(last=False)
@@ -40566,6 +40683,24 @@ class _StreamRows:
         with self._lock:
             return key in self._finalized
 
+    def would_drop(self, row: Mapping[str, Any]) -> bool:
+        request_id = row.get("request_id")
+        if request_id is None:
+            return False
+        key = str(request_id)
+        if not key:
+            return False
+        new_attempt, new_abort = self._row_meta(row)
+        with self._lock:
+            prev = self._finalized.get(key)
+            if prev is not None:
+                return not self._is_separate_retry(prev[0], prev[1], new_attempt, new_abort)
+            existing = self._rows.get(key)
+            if existing is not None:
+                prev_attempt, prev_abort = self._row_meta(existing[0])
+                return not self._is_separate_retry(prev_attempt, prev_abort, new_attempt, new_abort)
+            return False
+
     def mark_finalized(self, request_id: Any) -> None:
         if request_id is None:
             return
@@ -40575,32 +40710,58 @@ class _StreamRows:
         with self._lock:
             self._mark_finalized_locked(key)
 
-    def _hold_if_active(
+    def claim_terminal(
         self, row: dict[str, Any], path: str | None
     ) -> tuple[bool, tuple[dict[str, Any], str | None] | None, bool]:
-        """``(held, superseded, dropped)``: atomic check against ``_finalized``."""
+        """Atomically claim the single terminal outcome for ``row['request_id']``.
+
+        Returns ``(held, superseded, dropped)``. Overlapping error/cancel and
+        worker completion rows for the same attempt never emit two rows; only a
+        genuinely newer non-abort retry attempt (``server_attempts`` strictly
+        greater than the prior non-abort attempt) may emit a separate row.
+        """
         request_id = row.get("request_id")
         if request_id is None:
             return False, None, False
         key = str(request_id)
+        if not key:
+            return False, None, False
+        new_attempt, new_abort = self._row_meta(row)
         with self._lock:
-            if key in self._finalized:
+            prev = self._finalized.get(key)
+            if prev is not None:
+                if self._is_separate_retry(prev[0], prev[1], new_attempt, new_abort):
+                    self._mark_finalized_locked(key, attempt=new_attempt, is_abort=new_abort)
+                    return False, None, False
                 return False, None, True
-            if key not in self._rows:
-                return False, None, False
-            superseded = self._rows[key]
-            self._rows[key] = (row, path)
-        return True, superseded, False
+            if key in self._rows:
+                existing = self._rows[key]
+                if existing is None:
+                    self._rows[key] = (row, path)
+                    return True, None, False
+                prev_attempt, prev_abort = self._row_meta(existing[0])
+                if self._is_separate_retry(prev_attempt, prev_abort, new_attempt, new_abort):
+                    self._rows[key] = (row, path)
+                    return True, existing, False
+                return False, None, True
+            self._mark_finalized_locked(key, attempt=new_attempt, is_abort=new_abort)
+            return False, None, False
+
+    def _hold_if_active(
+        self, row: dict[str, Any], path: str | None
+    ) -> tuple[bool, tuple[dict[str, Any], str | None] | None, bool]:
+        """``(held, superseded, dropped)``: atomic terminal claim alias."""
+        return self.claim_terminal(row, path)
 
     def hold(
         self, row: dict[str, Any], path: str | None
     ) -> tuple[bool, tuple[dict[str, Any], str | None] | None]:
         """``(held, superseded)``: whether ``row`` waits for its stream, and
         an earlier attempt's held row for the caller to write now. Already
-        finalized request_ids return ``(True, None)`` so callers skip writing
-        a duplicate line."""
+        claimed/finalized request_ids return ``(True, None)`` so callers skip
+        writing a duplicate line."""
 
-        held, superseded, dropped = self._hold_if_active(row, path)
+        held, superseded, dropped = self.claim_terminal(row, path)
         if dropped:
             return True, None
         return held, superseded
@@ -40610,7 +40771,8 @@ class _StreamRows:
         with self._lock:
             held = self._rows.pop(key, None)
             if held is not None:
-                self._mark_finalized_locked(key)
+                attempt, is_abort = self._row_meta(held[0])
+                self._mark_finalized_locked(key, attempt=attempt, is_abort=is_abort)
             return held
 
 
@@ -46414,6 +46576,7 @@ def _run_generation_steps(
                 memory_stop.get("completion_tokens"),
                 memory_stop,
             )
+        envelope.setdefault("server_attempts", int(stats["server_attempts"]))
         recorded = _record_request_metrics(state, dict(envelope))
         if recorded is not False:
             if not bool(envelope.get("warmup")):
@@ -46571,6 +46734,52 @@ class _ForegroundYield:
             return _foreground_model_work_pending(self._state)
         except BaseException:
             return False
+
+
+def _warmup_native_rounds(gen: Any) -> tuple[bool, int | None, bool]:
+    """Return ``(sealed, native_rounds, engine_disabled)`` from a warmup result."""
+    stats = gen.get("stats") if isinstance(gen, Mapping) else None
+    if not isinstance(stats, Mapping):
+        return False, None, False
+    nr = _native_rounds(dict(stats))
+    if isinstance(nr, Mapping):
+        engine_str = str(nr.get("engine") or "")
+        disabled = engine_str == "off" or engine_str.startswith("unavailable:")
+        native_cnt = max(0, int(nr.get("native") or 0))
+        return native_cnt >= 1, native_cnt, disabled
+    for key in ("native_rounds", "verify_native_rounds"):
+        raw_val = stats.get(key)
+        if raw_val is not None:
+            native_cnt = max(0, int(raw_val or 0))
+            return native_cnt >= 1, native_cnt, False
+    if any(k in stats for k in ("verify_calls", "verify_total_rounds", "graphbank")):
+        return False, 0, False
+    return False, None, False
+
+
+def _run_sealed_warmup(
+    run_attempt: Callable[[int, int], dict[str, Any]],
+    *,
+    context_tokens: int,
+) -> tuple[dict[str, Any], bool, int | None, int]:
+    """Run bounded warmup attempts checking actual native round receipts (>= 1).
+
+    Rungs ``>= 2048`` start at ``max_tokens=16`` and run at most one retry at
+    ``max_tokens=24`` when attempt 1 observes zero native rounds and the native
+    engine is not disabled/unavailable.
+    """
+    budgets = (16, 24) if int(context_tokens) >= 2048 else (8,)
+    last_gen: dict[str, Any] = {}
+    sealed = False
+    native_cnt: int | None = None
+    attempts = 0
+    for idx, budget in enumerate(budgets):
+        attempts = idx + 1
+        last_gen = run_attempt(budget, idx)
+        sealed, native_cnt, disabled = _warmup_native_rounds(last_gen)
+        if sealed or disabled:
+            break
+    return last_gen, sealed, native_cnt, attempts
 
 
 class _BackgroundWarmup:
@@ -46751,11 +46960,22 @@ class _BackgroundWarmup:
         started = time.perf_counter()
         yielded = False
         try:
-            generated = self._ladder_generation(int(step["context"]))
+            ctx_tokens = int(step["context"])
+            generated, sealed, native_cnt, attempts = _run_sealed_warmup(
+                lambda tok_budget, attempt_idx: self._ladder_generation(
+                    ctx_tokens,
+                    max_tokens=tok_budget,
+                    seed=attempt_idx,
+                ),
+                context_tokens=ctx_tokens,
+            )
             tok_s = generated.get("tok_s")
             if isinstance(tok_s, (int, float)):
                 step["tok_s"] = round(float(tok_s), 2)
-            step["state"] = "ok"
+            step["attempts"] = attempts
+            step["native_rounds"] = native_cnt
+            step["sealed"] = sealed
+            step["state"] = "ok" if (sealed or ctx_tokens < 2048) else "incomplete"
         except _StreamCancelled:
             yielded = True
         except BaseException as exc:
@@ -46804,13 +47024,23 @@ class _BackgroundWarmup:
             _env_int("MTPLX_WARMUP_PREFILL_CHUNK", self.WARMUP_PREFILL_CHUNK_TOKENS),
         )
 
-    def _ladder_generation(self, context_tokens: int) -> dict[str, Any]:
+    def _ladder_generation(
+        self,
+        context_tokens: int,
+        *,
+        max_tokens: int | None = None,
+        seed: int = 0,
+    ) -> dict[str, Any]:
         repeats = context_tokens // max(1, len(self.prompt_ids)) + 1
         prompt_ids = (list(self.prompt_ids) * repeats)[:context_tokens]
         # Context rungs crossing the 2048-token bucket allocate a new cap=4096+
-        # geometry; 16 tokens completes warming + recording + verifying + >=1
-        # native round during boot warmup instead of exiting at 0% native.
-        ladder_max_tokens = 16 if int(context_tokens) >= 2048 else 8
+        # geometry; start with 16 tokens and retry up to max_tokens=24 until a
+        # native round receipt (>= 1) is observed.
+        ladder_max_tokens = (
+            (16 if int(context_tokens) >= 2048 else 8)
+            if max_tokens is None
+            else int(max_tokens)
+        )
         return _run_generation(
             self.state,
             prompt_ids,
@@ -46818,7 +47048,7 @@ class _BackgroundWarmup:
             temperature=self.state.args.temperature,
             top_p=self.state.args.top_p,
             top_k=self.state.args.top_k,
-            seed=0,
+            seed=int(seed),
             request_observability={"warmup": True, "warmup_background": True},
             cancel_event=_ForegroundYield(self.state),
             prefill_chunk_tokens=self._warmup_prefill_chunk_tokens(),
@@ -46853,6 +47083,9 @@ class _BackgroundWarmup:
                                     "kind",
                                     "context",
                                     "state",
+                                    "sealed",
+                                    "native_rounds",
+                                    "attempts",
                                     "elapsed_s",
                                     "tok_s",
                                 )
@@ -47037,22 +47270,29 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
                 # nothing is stored.
                 repeats = max(1, (2560 // max(1, len(prompt_ids))) + 1)
                 long_ids = (list(prompt_ids) * repeats)[:2560]
-                gen = _submit_foreground_model_work(
-                    state,
-                    lambda: _run_generation(
+                gen, sealed, native_cnt, attempts = _run_sealed_warmup(
+                    lambda tok_budget, attempt_idx: _submit_foreground_model_work(
                         state,
-                        long_ids,
-                        max_tokens=16,
-                        temperature=state.args.temperature,
-                        top_p=state.args.top_p,
-                        top_k=state.args.top_k,
-                        seed=0,
-                        request_observability={"warmup": True},
-                    ),
-                    batch_key="startup.warmup_extended",
-                ).result()
+                        lambda: _run_generation(
+                            state,
+                            long_ids,
+                            max_tokens=tok_budget,
+                            temperature=state.args.temperature,
+                            top_p=state.args.top_p,
+                            top_k=state.args.top_k,
+                            seed=attempt_idx,
+                            request_observability={"warmup": True},
+                        ),
+                        batch_key="startup.warmup_extended",
+                    ).result(),
+                    context_tokens=len(long_ids),
+                )
                 extended["prefill_tokens"] = len(long_ids)
                 extended["tok_s"] = gen.get("tok_s")
+                extended["attempts"] = attempts
+                extended["native_rounds"] = native_cnt
+                extended["sealed"] = sealed
+                extended["incomplete"] = not sealed
                 extended["ran"] = True
             except BaseException as exc:  # pragma: no cover - never blocks startup
                 extended["error"] = f"{type(exc).__name__}: {exc}"
@@ -52554,11 +52794,99 @@ def create_app(state: ServerState) -> FastAPI:
                             if request.timeout_s is not None:
                                 kwargs["actual_ramp_timeout_s"] = float(request.timeout_s)
                             result = set_thermal_profile_verified("performance", **kwargs)
+                            if result.get("ok") and mode == FAN_MODE_OVERDRIVE:
+                                has_gov_slot = isinstance(state, ServerState) or hasattr(
+                                    state, "overdrive"
+                                )
+                                if has_gov_slot:
+                                    prev_gov = getattr(state, "overdrive", None)
+                                    prev_od_mode = getattr(
+                                        prev_gov, "mode", _overdrive.OVERDRIVE_MODE_OFF
+                                    )
+                                    if prev_gov is None:
+                                        if prev_mode not in (FAN_MODE_MAX, FAN_MODE_OVERDRIVE):
+                                            restore_thermal_profile_verified()
+                                        result = {
+                                            "ok": False,
+                                            "profile": prev_mode,
+                                            "overdrive_mode": _overdrive.OVERDRIVE_MODE_OFF,
+                                            "overdrive_started": False,
+                                            "message": "Overdrive governor is unavailable.",
+                                        }
+                                    else:
+                                        set_mode_fn = getattr(prev_gov, "set_mode", None)
+                                        if callable(set_mode_fn):
+                                            new_gov = prev_gov
+                                            started_ok = bool(
+                                                set_mode_fn(
+                                                    _overdrive.OVERDRIVE_MODE_MAX,
+                                                    pin_max_fans=True,
+                                                )
+                                            )
+                                        else:
+                                            new_gov = _overdrive.OverdriveGovernor(
+                                                mode=_overdrive.OVERDRIVE_MODE_MAX,
+                                                pin_max_fans=True,
+                                                log=lambda line: LOGGER.info("%s", line),
+                                            )
+                                            started_ok = bool(new_gov.start())
+                                        new_mode = getattr(
+                                            new_gov, "mode", _overdrive.OVERDRIVE_MODE_OFF
+                                        )
+                                        if (
+                                            started_ok
+                                            and new_mode != _overdrive.OVERDRIVE_MODE_OFF
+                                        ):
+                                            if new_gov is not prev_gov and callable(
+                                                getattr(prev_gov, "stop", None)
+                                            ):
+                                                prev_gov.stop(
+                                                    reason="mode_change",
+                                                    preserve_max_fans=True,
+                                                )
+                                            state.overdrive = new_gov
+                                            state.overdrive_mode = new_mode
+                                            state.args.overdrive = new_mode
+                                            result = dict(result)
+                                            result["overdrive_mode"] = new_mode
+                                            result["overdrive_started"] = True
+                                        else:
+                                            if new_gov is not prev_gov and callable(
+                                                getattr(new_gov, "stop", None)
+                                            ):
+                                                new_gov.stop(
+                                                    reason="activation_failed",
+                                                    preserve_max_fans=(
+                                                        prev_mode
+                                                        in (FAN_MODE_MAX, FAN_MODE_OVERDRIVE)
+                                                    ),
+                                                )
+                                            if prev_mode not in (FAN_MODE_MAX, FAN_MODE_OVERDRIVE):
+                                                restore_thermal_profile_verified()
+                                            why = (
+                                                getattr(new_gov, "reason", None)
+                                                or "governor remained off"
+                                            )
+                                            result = {
+                                                "ok": False,
+                                                "profile": prev_mode,
+                                                "overdrive_mode": prev_od_mode,
+                                                "overdrive_started": False,
+                                                "message": (
+                                                    f"Overdrive governor failed to activate: {why}"
+                                                ),
+                                            }
+                                else:
+                                    state.overdrive_mode = _overdrive.OVERDRIVE_MODE_MAX
+                                    state.args.overdrive = _overdrive.OVERDRIVE_MODE_MAX
                         with mode_lock:
                             if result.get("ok"):
                                 state.fan_mode = mode
                                 state.args.fan_mode = mode
-                            state._smart_fan_fenced = False
+                                if mode == FAN_MODE_MAX and not _overdrive_owns_fans(state):
+                                    state.overdrive_mode = _overdrive.OVERDRIVE_MODE_OFF
+                                    state.args.overdrive = _overdrive.OVERDRIVE_MODE_OFF
+                            state._smart_fan_fenced = _overdrive_owns_fans(state)
                     except BaseException:
                         with mode_lock:
                             state._smart_fan_fenced = False
@@ -59863,7 +60191,6 @@ def create_app(state: ServerState) -> FastAPI:
                                 request_observability=request_observability,
                                 client_disconnected=completion_client_disconnected,
                             )
-                            _STREAM_ROWS.mark_finalized(response_id)
                             stream_error_metric_recorded = True
                     elif cancelled:
                         state.dashboard.lifetime.record_cancellation()
@@ -59878,7 +60205,6 @@ def create_app(state: ServerState) -> FastAPI:
                             request_observability=request_observability,
                             client_disconnected=completion_client_disconnected,
                         )
-                        _STREAM_ROWS.mark_finalized(response_id)
                     state.dashboard.in_flight.deregister(response_id)
                     state.dashboard.progress_events.forget(response_id)
                     _flight(state).sweep(response_id)
@@ -61657,6 +61983,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args.overdrive = _overdrive.resolve_overdrive_mode(
             getattr(args, "overdrive", None),
             strict_cli=True,
+            fan_mode=args.fan_mode,
         )
     except ValueError as exc:
         parser.error(str(exc))

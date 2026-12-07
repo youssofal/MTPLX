@@ -1240,6 +1240,10 @@ def _tables_check(dtype: Any = mx.bfloat16) -> Optional[str]:
 def forward(block: Any, x: mx.array, hyper: mx.array, inject: mx.array, context: str, form: str) -> mx.array:
     """The streams after the expert block: ``x`` is ``[1, rows, hidden]``."""
 
+    from mtplx.compile_state import in_compiled_step_body
+
+    if context == launch_cuts.EAGER_PLAIN and in_compiled_step_body():
+        context = launch_cuts.COMPILED
     dtype = check_stream_dtype(x.dtype, "moe_rows")
     geom = _geom_of(block, inject=inject)
     rows = int(x.size // geom.hidden)
@@ -1376,7 +1380,14 @@ def reset_state() -> None:
     _ENGAGED.clear()
     _REPORT.clear()
     _CHECKED_TABLE_DTYPES.clear()
-    _DRAFT.update(bound=False, reason="not installed", engaged=0)
+    _DRAFT.update(
+        bound=False,
+        reason="not installed",
+        engaged=0,
+        compiled_bound=False,
+        compiled_reason="not installed",
+        compiled_engaged=0,
+    )
 
 
 def install(layers) -> dict[str, Any]:
@@ -1475,7 +1486,15 @@ def install(layers) -> dict[str, Any]:
 
 DRAFT_CUT = "moe_draft_row"
 _DRAFT_ATTR = "_mtplx_moe_draft_row"
-_DRAFT: dict[str, Any] = {"bound": False, "reason": "not installed", "engaged": 0}
+_DRAFT_COMPILED_ATTR = "_mtplx_moe_draft_row_compiled"
+_DRAFT: dict[str, Any] = {
+    "bound": False,
+    "reason": "not installed",
+    "engaged": 0,
+    "compiled_bound": False,
+    "compiled_reason": "not installed",
+    "compiled_engaged": 0,
+}
 
 
 def _draft_probe() -> Optional[str]:
@@ -1519,20 +1538,60 @@ def _draft_case(
     return None
 
 
+def _draft_case_compiled(
+    block: Any,
+    seed: int,
+    *,
+    geom: Optional[_shared.MoeGeometry] = None,
+) -> Optional[str]:
+    """The joined form against the compiled stock block in the native draft chain phase."""
+
+    from mtplx.attention_context import attention_phase
+    from mtplx.compile_state import compiled_step_body
+
+    g = geom or _geom_of(block)
+    dtype = _block_dtype(block)
+    keys = mx.random.split(mx.random.key(seed), 3)
+    x = (mx.random.normal((1, 1, g.hidden), key=keys[0]) * 2.0).astype(dtype)
+    hyper = mx.random.normal((1, 1, g.hc_count * g.hidden), key=keys[1]).astype(dtype)
+    inject = mx.random.normal((1, 1, g.hc_count), key=keys[2]).astype(dtype)
+    with attention_phase("unknown"), compiled_step_body():
+        want = mx.compile(lambda a, b, c: _stock(block, a, b, c))(x, hyper, inject)
+        got = mx.compile(
+            lambda a, b, c: forward(block, a, b, c, launch_cuts.COMPILED, "joined")
+        )(x, hyper, inject)
+        mx.eval(want, got)
+    if not launch_cuts.bits_equal(want, got):
+        return (
+            "the block's output differs from the compiled stock block "
+            "(joined form, compiled draft phase)"
+        )
+    return None
+
+
 def install_draft_layer(layer: Any) -> dict[str, Any]:
     """Bind the draft head's layer to the one-row joined form when its own packs prove it.
 
-    Proves and binds ``mtp.layers[0]`` standalone, lazily verifying and
-    initializing the SiLU and sigmoid tables for the head's stream dtype so
-    8-bit and mixed-bit trunks do not block the 4-launch draft head lane.
-    Model build, no trace.
+    Proves and binds ``mtp.layers[0]`` standalone for both eager and compiled
+    (``qwen4.draft``) contexts, lazily verifying and initializing the SiLU and
+    sigmoid tables for the head's stream dtype so 8-bit and mixed-bit trunks do
+    not block the 4-launch draft head lane. Model build, no trace.
     """
 
     report: dict[str, Any] = {"cut": DRAFT_CUT, "bound": False, "reason": None}
-    _DRAFT.update(bound=False, reason=None, engaged=0)
+    _DRAFT.update(
+        bound=False,
+        reason=None,
+        engaged=0,
+        compiled_bound=False,
+        compiled_reason=None,
+        compiled_engaged=0,
+    )
     if layer is not None:
         setattr(layer, _DRAFT_ATTR, None)
+        setattr(layer, _DRAFT_COMPILED_ATTR, None)
     why: Optional[str] = None
+    compiled_why: Optional[str] = None
     if layer is None:
         why = "no draft head layer"
     elif not launch_cuts.serves(DRAFT_CUT):
@@ -1549,23 +1608,45 @@ def install_draft_layer(layer: Any) -> dict[str, Any]:
                 geom = _shared.geometry_of(block, layer=layer)
                 setattr(block, _shared._GEOM_ATTR, geom)
                 why = _shared._contract(block) or _joined_reason(block) or _joined_down_reason(block)
+                stream_dtype = _block_dtype(block)
                 if why is None:
-                    why = _ensure_tables_ready(_block_dtype(block))
+                    why = _ensure_tables_ready(stream_dtype)
                 if why is None:
                     for seed in (8901, 8902, 8903):
                         why = _draft_case(block, seed, geom=geom)
                         if why is not None:
                             break
+                if why is None:
+                    try:
+                        _tables(launch_cuts.COMPILED, stream_dtype)
+                        for seed in (8901, 8902, 8903):
+                            compiled_why = _draft_case_compiled(block, seed, geom=geom)
+                            if compiled_why is not None:
+                                break
+                    except Exception as exc:  # noqa: BLE001 - unproven compiled draft stays on stock chain
+                        compiled_why = f"{type(exc).__name__}: {exc}"
             except Exception as exc:  # noqa: BLE001 - a block that cannot be proven keeps the stock chain
                 why = f"{type(exc).__name__}: {exc}"
     if why is None:
         setattr(layer, _DRAFT_ATTR, "joined")
+        compiled_ok = compiled_why is None
+        if compiled_ok:
+            setattr(layer, _DRAFT_COMPILED_ATTR, "joined")
         report["bound"] = True
-        _DRAFT.update(bound=True, reason=None)
-        print("[mtplx] draft head expert block bound at one row (joined form, 4 launches)", flush=True)
+        _DRAFT.update(
+            bound=True,
+            reason=None,
+            compiled_bound=compiled_ok,
+            compiled_reason=compiled_why,
+        )
+        scope = "eager+compiled" if compiled_ok else "eager-only"
+        print(
+            f"[mtplx] draft head expert block bound at one row (joined form, 4 launches, {scope})",
+            flush=True,
+        )
     else:
         report["reason"] = why
-        _DRAFT.update(bound=False, reason=why)
+        _DRAFT.update(bound=False, reason=why, compiled_bound=False, compiled_reason=why)
         if layer is not None and launch_cuts.requested(DRAFT_CUT):
             launch_cuts.declined(DRAFT_CUT, f"install: {why}")
             print(f"[mtplx] launch cut {DRAFT_CUT}: the draft head keeps the stock expert block: {why}", flush=True)
@@ -1575,15 +1656,19 @@ def install_draft_layer(layer: Any) -> dict[str, Any]:
 def draft_form(layer: Any, rows: int, dtype) -> Optional[str]:
     """``"joined"`` when this call of the draft head's layer takes the one-row lane, else None."""
 
-    if rows != 1 or getattr(layer, _DRAFT_ATTR, None) is None:
-        return None
-    if dtype not in SUPPORTED_STREAM_DTYPES or not launch_cuts.requested(DRAFT_CUT):
+    if rows != 1 or dtype not in SUPPORTED_STREAM_DTYPES or not launch_cuts.requested(DRAFT_CUT):
         return None
     from mtplx.attention_context import current_attention_phase
     from mtplx.compile_state import in_compiled_step_body
 
-    if in_compiled_step_body() or current_attention_phase() != "unknown":
-        # Another lowering of the gates, or a prefill tail: the stock chain.
+    in_compiled = in_compiled_step_body()
+    attr = _DRAFT_COMPILED_ATTR if in_compiled else _DRAFT_ATTR
+    if getattr(layer, attr, None) is None:
+        if in_compiled and getattr(layer, _DRAFT_ATTR, None) is not None:
+            launch_cuts.declined(DRAFT_CUT, "compiled draft lowering not proven")
+        return None
+    if current_attention_phase() != "unknown":
+        # A prefill tail or non-draft decode phase keeps the stock chain.
         launch_cuts.declined(DRAFT_CUT, "a draft layer call outside the draft phase")
         return None
     from mtplx.models.qwen4_exp import _fused_moe_decode_enabled, _fused_moe_verify_enabled
@@ -1594,7 +1679,11 @@ def draft_form(layer: Any, rows: int, dtype) -> Optional[str]:
 
 
 def note_draft_engaged() -> None:
+    from mtplx.compile_state import in_compiled_step_body
+
     _DRAFT["engaged"] += 1
+    if in_compiled_step_body():
+        _DRAFT["compiled_engaged"] = int(_DRAFT.get("compiled_engaged", 0)) + 1
     launch_cuts.engaged(DRAFT_CUT)
     if _DRAFT["engaged"] == 1:
         print("[mtplx] draft head expert block engaged at one row (joined form)", flush=True)

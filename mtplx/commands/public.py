@@ -4472,6 +4472,10 @@ def cmd_bench_public(args: Any) -> int:
             write_prefill_ladder,
         )
 
+        temp, top_p, top_k = _resolve_family_sampler_values(args)
+        args.temperature = temp
+        args.top_p = top_p
+        args.top_k = top_k
         try:
             payload = run_prefill_ladder(args)
         except UnsafePrefillDiagnosticError as exc:
@@ -5905,6 +5909,14 @@ def _temperature_groups_from_thermalforge(
 
 
 def _sample_thermalforge_status() -> dict[str, Any]:
+    from mtplx.thermal import is_live_thermalforge_forbidden
+
+    if is_live_thermalforge_forbidden():
+        return {
+            "source": "thermalforge",
+            "forbidden": True,
+            "error": "blocked by MTPLX_THERMALFORGE_FORBID_LIVE",
+        }
     binary = _thermalforge_binary()
     if not binary:
         return {"source": "thermalforge", "error": "thermalforge not found"}
@@ -5975,6 +5987,14 @@ def _sample_thermalforge_status() -> dict[str, Any]:
 
 
 def _sample_powermetrics_once() -> dict[str, Any]:
+    from mtplx.thermal import is_live_thermalforge_forbidden
+
+    if is_live_thermalforge_forbidden():
+        return {
+            "source": "powermetrics",
+            "forbidden": True,
+            "error": "blocked by MTPLX_THERMALFORGE_FORBID_LIVE",
+        }
     if not shutil.which("powermetrics"):
         return {"source": "powermetrics", "error": "powermetrics not found"}
     if not shutil.which("sudo"):
@@ -6196,11 +6216,24 @@ class _TuneTelemetrySampler:
         )
 
     def _loop(self) -> None:
+        from mtplx.thermal import is_live_thermalforge_forbidden
+
         next_powermetrics = 0.0
         while not self._stop.is_set():
             now = time.monotonic()
             sample_started_at = time.time()
             sample: dict[str, Any] = {}
+            if is_live_thermalforge_forbidden():
+                self._powermetrics_disabled = True
+                self._add_error("thermalforge: blocked by MTPLX_THERMALFORGE_FORBID_LIVE")
+                sample_ended_at = time.time()
+                sample["sample_started_at"] = sample_started_at
+                sample["sample_ended_at"] = sample_ended_at
+                sample["timestamp"] = (sample_started_at + sample_ended_at) / 2.0
+                with self._lock:
+                    self._samples.append(sample)
+                self._stop.wait(TUNE_TELEMETRY_SAMPLE_INTERVAL_S)
+                continue
             thermal = _sample_thermalforge_status()
             if thermal.get("error"):
                 self._add_error(f"thermalforge: {thermal.get('error')}")
@@ -11340,23 +11373,27 @@ def _resolve_overdrive_mode(args: Any) -> tuple[str, bool]:
 
     from mtplx.app_settings import (
         DEFAULT_OVERDRIVE_MODE,
-        OVERDRIVE_MODE_ENV,
-        normalize_overdrive_mode,
         read_app_settings,
         validate_overdrive_mode,
     )
+    from mtplx.overdrive import resolve_overdrive_mode
 
     explicit = getattr(args, "overdrive", None)
     if explicit is not None:
         mode = validate_overdrive_mode(explicit)
         return mode, mode == DEFAULT_OVERDRIVE_MODE
+    raw_fan_mode = getattr(args, "fan_mode", None)
+    cli_flags = getattr(args, "_cli_flags", None) or ()
+    if (
+        "fan_mode" in cli_flags
+        and raw_fan_mode is not None
+        and str(raw_fan_mode).strip().lower() in {"overdrive", "od"}
+    ):
+        return resolve_overdrive_mode(None, fan_mode=raw_fan_mode), False
     settings = read_app_settings()
     if settings is not None and "overdrive_mode" in settings.raw:
         return settings.overdrive_mode, settings.overdrive_mode == DEFAULT_OVERDRIVE_MODE
-    env_raw = os.environ.get(OVERDRIVE_MODE_ENV)
-    if env_raw is not None and str(env_raw).strip():
-        return normalize_overdrive_mode(env_raw), False
-    return DEFAULT_OVERDRIVE_MODE, False
+    return resolve_overdrive_mode(None, fan_mode=raw_fan_mode), False
 
 
 def _print_serve_start_banner(args: Any) -> None:
@@ -13264,6 +13301,7 @@ def _cmd_serve_public_impl(args: Any) -> int:
                     port=int(getattr(args, "port", 8000)),
                     idle_seconds=max(60, idle_minutes * 60),
                     api_key=getattr(args, "api_key", None),
+                    max_session=max_session,
                 )
                 watchdog.start()
             app_parent_pid = _app_parent_pid_from_env(child_env)
@@ -13458,14 +13496,21 @@ class _MaxIdleWatchdog:
         idle_seconds: int,
         poll_seconds: int = 30,
         api_key: str | None = None,
+        max_session: Any = None,
     ) -> None:
         self.url = f"http://{host}:{port}/health"
         self.idle_seconds = int(idle_seconds)
         self.poll_seconds = max(1, int(poll_seconds))
         self.api_key = api_key
+        self.max_session = max_session
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._is_max = True  # the parent set fans to max before spawning us
+
+    def _set_reassert_suspended(self, suspended: bool) -> None:
+        fn = getattr(self.max_session, "suspend_reassert", None)
+        if callable(fn):
+            fn(suspended)
 
     def start(self) -> None:
         if self._thread is not None:
@@ -13510,6 +13555,7 @@ class _MaxIdleWatchdog:
                 last_started_at = started_at
                 if not self._is_max:
                     set_thermal_profile("performance")
+                    self._set_reassert_suspended(False)
                     self._is_max = True
                 continue
             if started_at and started_at != last_started_at:
@@ -13517,6 +13563,7 @@ class _MaxIdleWatchdog:
                 last_active = now
                 if not self._is_max:
                     set_thermal_profile("performance")
+                    self._set_reassert_suspended(False)
                     self._is_max = True
                 continue
             if current != last_completed:
@@ -13524,11 +13571,16 @@ class _MaxIdleWatchdog:
                 last_active = now
                 if not self._is_max:
                     set_thermal_profile("performance")
+                    self._set_reassert_suspended(False)
                     self._is_max = True
                 continue
             if (now - last_active) >= self.idle_seconds and self._is_max:
-                set_thermal_profile("silent")
-                self._is_max = False
+                self._set_reassert_suspended(True)
+                res = set_thermal_profile("silent")
+                if isinstance(res, dict) and res.get("external_fan_lock"):
+                    self._set_reassert_suspended(False)
+                else:
+                    self._is_max = False
 
 
 def _piped_prompt_text() -> str:
@@ -15675,15 +15727,15 @@ def _quickstart_openwebui_payload(
 
 
 def _pi_sampler_temperature(args: Any) -> float:
-    return float(getattr(args, "temperature", 0.6))
+    return _resolve_family_sampler_values(args)[0]
 
 
 def _pi_sampler_top_p(args: Any) -> float:
-    return float(getattr(args, "top_p", 0.95))
+    return _resolve_family_sampler_values(args)[1]
 
 
 def _pi_sampler_top_k(args: Any) -> int:
-    return int(getattr(args, "top_k", 20))
+    return _resolve_family_sampler_values(args)[2]
 
 
 def _quickstart_pi_payload(

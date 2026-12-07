@@ -56,8 +56,6 @@ COMPILE_LIFECYCLE_EXACT_KEYS = frozenset(
         "native_site:verifying",
         "warming",
         "native_site:warming",
-        "block_draft_propose_compiled",
-        "block_draft_verify_compiled",
     }
 )
 TRUE_FALLBACK_EXACT_KEYS = frozenset(
@@ -176,6 +174,22 @@ def _is_speculative_receipt(raw: dict[str, Any]) -> bool:
     return any(tok in mode_str for tok in _SPEC_MODE_TOKENS)
 
 
+def _nested_lookup(obj: dict[str, Any], *paths: tuple[str, ...]) -> tuple[bool, Any]:
+    """Return ``(found, value)`` for the first existing nested key, preserving explicit ``None``."""
+    for path in paths:
+        cur: Any = obj
+        ok = True
+        for key in path:
+            if isinstance(cur, dict) and key in cur:
+                cur = cur[key]
+            else:
+                ok = False
+                break
+        if ok:
+            return True, cur
+    return False, None
+
+
 def compute_stage_native_pct(
     raw: dict[str, Any],
 ) -> tuple[float | None, float | None, float | None, float | None, list[str]]:
@@ -183,7 +197,10 @@ def compute_stage_native_pct(
     errors: list[str] = []
 
     def _ratio(num_key: str, den_key: str, pct_key: str) -> tuple[float | None, int | None, float | None]:
-        num = _to_int(_nested_get(raw, (num_key,), ("runtime_receipt", num_key), ("native", num_key)))
+        found_num, raw_num = _nested_lookup(
+            raw, (num_key,), ("runtime_receipt", num_key), ("native", num_key)
+        )
+        num = None if (found_num and raw_num is None) else _to_int(raw_num)
         den = _to_int(_nested_get(raw, (den_key,), ("runtime_receipt", den_key), ("native", den_key)))
         claimed = _to_float(
             _nested_get(raw, (pct_key,), ("runtime_receipt", pct_key), ("native", pct_key))
@@ -193,6 +210,8 @@ def compute_stage_native_pct(
                 if claimed is not None and claimed >= 99.9:
                     errors.append(f"invalid_{pct_key}_100_at_zero_rounds")
                 return None, 0, claimed
+            if found_num and raw_num is None:
+                return None, den, claimed
             if num is not None:
                 pct = max(0.0, min(100.0, (num / den) * 100.0))
                 return pct, den, claimed
@@ -394,11 +413,81 @@ def classify_declines(
     if not positive:
         return {}, {}
 
+    def _sum_lifecycle_map(obj: Any) -> int:
+        if isinstance(obj, int) and not isinstance(obj, bool):
+            return max(0, obj)
+        if not isinstance(obj, dict):
+            return 0
+        total = 0
+        for lk, lv in obj.items():
+            lbase = str(lk)
+            if lbase.startswith("native_site:"):
+                lbase = lbase[len("native_site:") :]
+            if lbase in SITE_LIFECYCLE_BASE_KEYS:
+                iv = _to_int(lv)
+                if iv is not None and iv > 0:
+                    total += iv
+        return total
+
     site_lifecycle_total = 0
     for key, count in positive.items():
         base = key[len("native_site:"):] if key.startswith("native_site:") else key
         if base in SITE_LIFECYCLE_BASE_KEYS:
             site_lifecycle_total += count
+
+    # Bound qwen4_draft_non_native strictly to draft-site lifecycle transitions
+    # whenever per-site breakdown (or verify-only fallback counts) is present.
+    found_draft_life, raw_draft_life = _nested_lookup(
+        raw,
+        ("draft_site_lifecycle",),
+        ("runtime_receipt", "draft_site_lifecycle"),
+        ("native", "draft_site_lifecycle"),
+    )
+    sites_map = _nested_get(raw, ("sites",), ("runtime_receipt", "sites"), ("native", "sites"))
+    if found_draft_life and raw_draft_life is not None:
+        draft_site_lifecycle_total = _sum_lifecycle_map(raw_draft_life)
+    elif isinstance(sites_map, dict):
+        draft_site_lifecycle_total = 0
+        for s_name, s_data in sites_map.items():
+            low = str(s_name or "").strip().lower()
+            is_draft_site = (
+                low.endswith((".draft", ".propose", ".dflash2_draft", ".round"))
+                or low in ("draft", "round")
+            )
+            if is_draft_site and isinstance(s_data, dict):
+                draft_site_lifecycle_total += _sum_lifecycle_map(s_data.get("fallback"))
+    else:
+        verify_fb = _nested_get(
+            raw,
+            ("compiled_verify", "native_engine", "fallback"),
+            ("graphbank", "compiled_verify", "native_engine", "fallback"),
+        )
+        verify_only_life = _sum_lifecycle_map(verify_fb)
+        draft_site_lifecycle_total = max(0, site_lifecycle_total - verify_only_life)
+
+    found_bd_p_life, raw_bd_p_life = _nested_lookup(
+        raw,
+        ("block_draft_propose_lifecycle",),
+        ("runtime_receipt", "block_draft_propose_lifecycle"),
+        ("compiled_verify_admission", "block_drafter", "propose_site_lifecycle"),
+    )
+    found_bd_v_life, raw_bd_v_life = _nested_lookup(
+        raw,
+        ("block_draft_verify_lifecycle",),
+        ("runtime_receipt", "block_draft_verify_lifecycle"),
+        ("compiled_verify_admission", "block_drafter", "verify_site_lifecycle"),
+    )
+    verify_den = _to_int(
+        _nested_get(
+            raw,
+            ("verify_total_rounds",),
+            ("runtime_receipt", "verify_total_rounds"),
+            ("native", "verify_total_rounds"),
+            ("total_rounds",),
+            ("verify_calls",),
+            ("runtime_receipt", "total_rounds"),
+        )
+    )
 
     draft_den = _to_int(
         _nested_get(
@@ -417,6 +506,33 @@ def classify_declines(
         if max_tokens is not None
         else _to_int(_nested_get(raw, ("max_tokens",), ("request_max_tokens",)))
     )
+    eff_out_tokens = _to_int(
+        _nested_get(raw, ("output_tokens",), ("generated_tokens",), ("completion_tokens",))
+    )
+    raw_finish = _nested_get(raw, ("finish_reason",), ("runtime_receipt", "finish_reason"))
+    finish_reason = (
+        str(raw_finish).strip().lower()
+        if isinstance(raw_finish, str) and raw_finish.strip()
+        else None
+    )
+    found_tail_flag, tail_flag = _nested_lookup(
+        raw,
+        ("short_window_is_tail",),
+        ("fixed_m4_short_window_is_tail",),
+        ("runtime_receipt", "short_window_is_tail"),
+    )
+    short_window_widths = _nested_get(
+        raw,
+        ("short_window_widths",),
+        ("fixed_m4_short_window_widths",),
+    )
+    tail_count_explicit = _to_int(
+        _nested_get(
+            raw,
+            ("fixed_m4_short_window_tail_count",),
+            ("runtime_receipt", "fixed_m4_short_window_tail_count"),
+        )
+    )
     num_turns = _to_int(_nested_get(raw, ("num_turns",), ("turns",)))
     tail_limit = num_turns if (num_turns is not None and num_turns >= 1) else 1
 
@@ -425,10 +541,32 @@ def classify_declines(
     for key, count in positive.items():
         if key in COMPILE_LIFECYCLE_EXACT_KEYS:
             compile_lifecycle[key] = count
+        elif key in ("block_draft_propose_compiled", "block_draft_verify_compiled"):
+            is_propose = key == "block_draft_propose_compiled"
+            has_explicit = found_bd_p_life if is_propose else found_bd_v_life
+            raw_explicit = raw_bd_p_life if is_propose else raw_bd_v_life
+            stage_life = (
+                _sum_lifecycle_map(raw_explicit)
+                if (has_explicit and raw_explicit is not None)
+                else site_lifecycle_total
+            )
+            stage_den = draft_den if is_propose else verify_den
+            within_life_bound = stage_life > 0 and count <= stage_life
+            within_share_bound = (
+                stage_den is None
+                or stage_den <= 0
+                or (count / stage_den) <= max_share
+            )
+            if within_life_bound and within_share_bound:
+                compile_lifecycle[key] = count
+            else:
+                true_fallbacks[key] = count
         elif key == "qwen4_draft_non_native":
-            # Draft transitions occur alongside site key_new/recording/verifying/warming
-            # events (up to ~2x verify transitions for multi-depth draft chains).
-            within_site_bound = site_lifecycle_total > 0 and count <= site_lifecycle_total * 2
+            # Draft transitions occur alongside draft-site key_new/recording/verifying/warming
+            # events (up to ~2x transitions for multi-depth draft chains).
+            within_site_bound = (
+                draft_site_lifecycle_total > 0 and count <= draft_site_lifecycle_total * 2
+            )
             within_share_bound = (
                 draft_den is None
                 or draft_den <= 0
@@ -439,8 +577,28 @@ def classify_declines(
             else:
                 true_fallbacks[key] = count
         elif key == "fixed_m4_short_window":
-            # Allowed only on max_tokens <= 1 or a single final 1-token tail per turn.
-            if count <= tail_limit:
+            # Exempt ONLY when bounded to max_tokens <= 1 or a proven 1-token cap tail.
+            bad_widths = isinstance(short_window_widths, list) and any(
+                (_to_int(w) or 0) > 1 for w in short_window_widths
+            )
+            proven_not_tail = (
+                (found_tail_flag and tail_flag is False)
+                or bad_widths
+                or (tail_count_explicit is not None and count > tail_count_explicit)
+                or (
+                    finish_reason in ("stop", "error", "cancelled")
+                    and not (eff_max_tokens is not None and eff_max_tokens <= 1)
+                    and tail_flag is not True
+                )
+                or (
+                    eff_max_tokens is not None
+                    and eff_max_tokens > 1
+                    and eff_out_tokens is not None
+                    and eff_out_tokens < eff_max_tokens
+                    and tail_flag is not True
+                )
+            )
+            if count <= tail_limit and not proven_not_tail:
                 compile_lifecycle[key] = count
             else:
                 true_fallbacks[key] = count
@@ -986,12 +1144,19 @@ def attach_comparisons(
     max_temp_delta_c: float,
     max_time_delta_min: float,
     require_dual_baselines: bool = False,
+    require_release_companion: bool = False,
 ) -> None:
     """Attach prior-baseline (both main and v3) and external-engine deltas + norm wall."""
     has_any_prior = any(r.role in ("prior_main", "prior_v3") for r in rows)
     by_group: dict[str, list[ScoredRow]] = {}
     for row in rows:
         by_group.setdefault(row.group_key, []).append(row)
+
+    has_release_companion = any(
+        any(r.role == "prior_main" and not r.is_void() and not r.is_unsupported_family for r in grp)
+        and any(r.role == "candidate" and not r.is_void() for r in grp)
+        for grp in by_group.values()
+    )
 
     for group_rows in by_group.values():
         prior_main_unsupported_rows = [
@@ -1038,6 +1203,14 @@ def attach_comparisons(
                     _append_unique(row.warnings, "missing_prior_main_baseline")
                     if require_dual_baselines:
                         _append_unique(row.void_reasons, "missing_prior_main_baseline")
+                if (
+                    pm_unsupported
+                    and not prior_mains
+                    and require_release_companion
+                    and not has_release_companion
+                ):
+                    _append_unique(row.warnings, "missing_release_companion_baseline")
+                    _append_unique(row.void_reasons, "missing_release_companion_baseline")
                 if not prior_v3s:
                     _append_unique(row.warnings, "missing_prior_v3_baseline")
                     if require_dual_baselines:
@@ -1495,6 +1668,14 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--require-release-companion",
+        action="store_true",
+        help=(
+            "Require at least one supported-family public-release companion comparison "
+            "(non-void prior_main + candidate pair) whenever prior_main=unsupported_family is used."
+        ),
+    )
+    parser.add_argument(
         "--strict",
         action="store_true",
         help="Exit 1 if any row is voided, regressed (< -5%%), or loses to an external baseline.",
@@ -1539,6 +1720,7 @@ def main(argv: list[str] | None = None) -> int:
         max_temp_delta_c=args.max_temp_delta_c,
         max_time_delta_min=args.max_time_delta_min,
         require_dual_baselines=args.strict,
+        require_release_companion=args.require_release_companion,
     )
     markdown = render_markdown(rows, title=args.title)
 

@@ -506,6 +506,13 @@ def _copy_step_signature(step: Any) -> tuple:
     )
 
 
+def _writes_declared_input(step: Any, by_id: dict[int, Any]) -> bool:
+    return any(
+        access != "r" and b in by_id and by_id[b].role == "input"
+        for _slot, b, _offset, access in step.bindings
+    )
+
+
 def _align_copy_runs(
     first: ProgramIR,
     second: ProgramIR,
@@ -514,6 +521,8 @@ def _align_copy_runs(
 ) -> tuple[list[tuple[int, int]], set[int], set[int]] | None:
     """Align two recordings on their non-copy kernels and classify unmatched copies."""
 
+    by_id_a = {buf.id: buf for buf in first.buffers}
+    by_id_b = {buf.id: buf for buf in second.buffers}
     anchors_a = [i for i, step in enumerate(first.steps) if not _is_copy_step(step)]
     anchors_b = [j for j, step in enumerate(second.steps) if not _is_copy_step(step)]
     if len(anchors_a) != len(anchors_b):
@@ -541,14 +550,37 @@ def _align_copy_runs(
             if drop_same_sig_copies:
                 if len(run_a) == len(run_b):
                     for ia, ib, sa, sb in zip(run_a, run_b, sigs_a, sigs_b):
-                        if sa == sb:
+                        if (
+                            sa == sb
+                            and not _writes_declared_input(first.steps[ia], by_id_a)
+                            and not _writes_declared_input(second.steps[ib], by_id_b)
+                        ):
                             drop_a.add(ia)
                             drop_b.add(ib)
                         else:
                             pairs.append((ia, ib))
                 else:
-                    drop_a.update(run_a)
-                    drop_b.update(run_b)
+                    # Keep declared-input writes paired when signatures match; drop only temp copies.
+                    pos_b = 0
+                    matched_b: set[int] = set()
+                    for ia, sa in zip(run_a, sigs_a):
+                        if _writes_declared_input(first.steps[ia], by_id_a):
+                            found = None
+                            for kb in range(pos_b, len(run_b)):
+                                if sigs_b[kb] == sa and _writes_declared_input(
+                                    second.steps[run_b[kb]], by_id_b
+                                ):
+                                    found = kb
+                                    break
+                            if found is not None:
+                                pairs.append((ia, run_b[found]))
+                                matched_b.add(run_b[found])
+                                pos_b = found + 1
+                                continue
+                        drop_a.add(ia)
+                    for ib in run_b:
+                        if ib not in matched_b:
+                            drop_b.add(ib)
             elif len(run_a) == len(run_b) and all(
                 first.steps[ia].kernel_name == second.steps[ib].kernel_name
                 for ia, ib in zip(run_a, run_b)
@@ -601,13 +633,22 @@ def _invalidate_alias_source(
         moved.pop(dst, None)
 
 
-def _record_dropped_copy(moved: dict[int, tuple[int, int]], step: Any) -> bool:
+def _record_dropped_copy(
+    moved: dict[int, tuple[int, int]],
+    step: Any,
+    by_id: dict[int, Any] | None = None,
+) -> bool:
     reads = [(b, o) for _slot, b, o, access in step.bindings if access == "r"]
     writes = [(b, o) for _slot, b, o, access in step.bindings if access != "r"]
     if len(reads) != 1 or len(writes) != 1 or step.indirect_grid is not None:
         return False
     source, source_offset = _follow_alias(moved, *reads[0])
     destination, destination_offset = writes[0]
+    if by_id is not None:
+        dst_buf = by_id.get(destination)
+        if dst_buf is not None and dst_buf.role == "input":
+            # Never strip an observable copy into a declared input buffer.
+            return False
     _invalidate_alias_source(moved, destination)
     if destination == source and source_offset == destination_offset:
         moved.pop(destination, None)
@@ -697,10 +738,10 @@ def _rewrite_copy_pair(
 
     for ia, ib in pairs:
         for idx in range(cur_a, ia):
-            if idx not in drop_a or not _record_dropped_copy(moved_a, first.steps[idx]):
+            if idx not in drop_a or not _record_dropped_copy(moved_a, first.steps[idx], by_id_a):
                 return None
         for idx in range(cur_b, ib):
-            if idx not in drop_b or not _record_dropped_copy(moved_b, second.steps[idx]):
+            if idx not in drop_b or not _record_dropped_copy(moved_b, second.steps[idx], by_id_b):
                 return None
         cur_a = ia + 1
         cur_b = ib + 1
@@ -716,10 +757,10 @@ def _rewrite_copy_pair(
         )
 
     for idx in range(cur_a, len(first.steps)):
-        if idx not in drop_a or not _record_dropped_copy(moved_a, first.steps[idx]):
+        if idx not in drop_a or not _record_dropped_copy(moved_a, first.steps[idx], by_id_a):
             return None
     for idx in range(cur_b, len(second.steps)):
-        if idx not in drop_b or not _record_dropped_copy(moved_b, second.steps[idx]):
+        if idx not in drop_b or not _record_dropped_copy(moved_b, second.steps[idx], by_id_b):
             return None
 
     outs_a = [
@@ -736,20 +777,133 @@ def _rewrite_copy_pair(
     )
 
 
+def _differing_free_strides(first: ProgramIR, second: ProgramIR) -> tuple[set[int], set[int]]:
+    """Return ``(strides_a, strides_b)`` for extent-1 dimensions whose stride changed."""
+
+    free_a: set[int] = set()
+    free_b: set[int] = set()
+    for left, right in ((first.inputs, second.inputs), (first.outputs, second.outputs)):
+        for arr_a, arr_b in zip(left, right):
+            for ext_a, sa, ext_b, sb in zip(
+                arr_a.shape, arr_a.strides or (), arr_b.shape, arr_b.strides or ()
+            ):
+                if int(ext_a) == 1 and int(ext_b) == 1 and int(sa) != int(sb):
+                    free_a.add(int(sa))
+                    free_b.add(int(sb))
+    return free_a, free_b
+
+
+def _normalize_inline_stride_words(
+    bytes_a: bytes,
+    bytes_b: bytes,
+    free_a: set[int],
+    free_b: set[int],
+) -> tuple[bytes, bytes] | None:
+    """Canonicalize proven differing extent-1 stride words (4-byte or 8-byte LE).
+
+    Returns normalized equal byte strings only when every differing word in
+    ``bytes_a``/``bytes_b`` matches a differing extent-1 stride in ``free_a``/``free_b``.
+    """
+
+    n = len(bytes_a)
+    if n != len(bytes_b) or n == 0 or (n % 4) != 0 or not free_a or not free_b:
+        return None
+    out_a = bytearray(bytes_a)
+    out_b = bytearray(bytes_b)
+    pos = 0
+    while pos < n:
+        if bytes_a[pos : pos + 4] == bytes_b[pos : pos + 4]:
+            pos += 4
+            continue
+        if pos + 8 <= n:
+            s8_a = int.from_bytes(bytes_a[pos : pos + 8], "little", signed=True)
+            s8_b = int.from_bytes(bytes_b[pos : pos + 8], "little", signed=True)
+            u8_a = int.from_bytes(bytes_a[pos : pos + 8], "little", signed=False)
+            u8_b = int.from_bytes(bytes_b[pos : pos + 8], "little", signed=False)
+            if (s8_a in free_a and s8_b in free_b) or (u8_a in free_a and u8_b in free_b):
+                out_a[pos : pos + 8] = b"\x00" * 8
+                out_b[pos : pos + 8] = b"\x00" * 8
+                pos += 8
+                continue
+        s4_a = int.from_bytes(bytes_a[pos : pos + 4], "little", signed=True)
+        s4_b = int.from_bytes(bytes_b[pos : pos + 4], "little", signed=True)
+        u4_a = int.from_bytes(bytes_a[pos : pos + 4], "little", signed=False)
+        u4_b = int.from_bytes(bytes_b[pos : pos + 4], "little", signed=False)
+        if (s4_a in free_a and s4_b in free_b) or (u4_a in free_a and u4_b in free_b):
+            out_a[pos : pos + 4] = b"\x00" * 4
+            out_b[pos : pos + 4] = b"\x00" * 4
+            pos += 4
+            continue
+        return None
+    return (bytes(out_a), bytes(out_b)) if out_a == out_b else None
+
+
+def _normalize_free_stride_pair(first: ProgramIR, second: ProgramIR) -> tuple[ProgramIR, ProgramIR]:
+    """Normalize inline bytes proven to differ only in extent-1 stride values."""
+
+    import dataclasses
+
+    free_a, free_b = _differing_free_strides(first, second)
+    if not free_a or not free_b or len(first.steps) != len(second.steps):
+        return first, second
+    changed = False
+    new_steps_a = []
+    new_steps_b = []
+    for step_a, step_b in zip(first.steps, second.steps):
+        if step_a.kernel_name != step_b.kernel_name:
+            new_steps_a.append(step_a)
+            new_steps_b.append(step_b)
+            continue
+        inline_a = sorted(step_a.inline)
+        inline_b = sorted(step_b.inline)
+        if [(s, len(d)) for s, d in inline_a] != [(s, len(d)) for s, d in inline_b]:
+            new_steps_a.append(step_a)
+            new_steps_b.append(step_b)
+            continue
+        step_changed = False
+        norm_a: list[tuple[int, bytes]] = []
+        norm_b: list[tuple[int, bytes]] = []
+        for (slot, raw_a), (_slot_b, raw_b) in zip(inline_a, inline_b):
+            data_a = inline_data(step_a.kernel_name, raw_a)
+            data_b = inline_data(step_b.kernel_name, raw_b)
+            if data_a != data_b:
+                normalized = _normalize_inline_stride_words(data_a, data_b, free_a, free_b)
+                if normalized is not None:
+                    norm_a.append((slot, normalized[0]))
+                    norm_b.append((slot, normalized[1]))
+                    step_changed = True
+                    continue
+            norm_a.append((slot, raw_a))
+            norm_b.append((slot, raw_b))
+        if step_changed:
+            changed = True
+            new_steps_a.append(dataclasses.replace(step_a, inline=norm_a))
+            new_steps_b.append(dataclasses.replace(step_b, inline=norm_b))
+        else:
+            new_steps_a.append(step_a)
+            new_steps_b.append(step_b)
+    if not changed:
+        return first, second
+    return (
+        dataclasses.replace(first, steps=new_steps_a),
+        dataclasses.replace(second, steps=new_steps_b),
+    )
+
+
 def copies_only(
     shorter: ProgramIR,
     longer: ProgramIR,
     *,
     same_layout: bool | None = None,
 ) -> bool:
-    """True when ``shorter`` and ``longer`` differ only by MLX copy kernels,
-    proven structurally with two-sided copy stripping: unmatched ``_COPY_KERNEL``
-    launches are removed from both recordings using independent alias maps
-    (invalidating ``moved[dst]`` whenever an unrelated non-copy launch recycles
-    ``dst``), and the remaining launches match by ``compare_structure`` (or,
-    when extent-1 input strides differ with identical effective layouts, by
-    aligned non-copy kernels and declared-input writes, matching the equal-length
-    ``same_layout`` guard in ``_one_program``).
+    """True when ``shorter`` and ``longer`` differ only by transient MLX copy
+    kernels, proven structurally with two-sided copy stripping: unmatched
+    ``_COPY_KERNEL`` launches that write temp buffers are removed from both
+    recordings using independent alias maps (invalidating ``moved[dst]``
+    whenever an unrelated non-copy launch recycles ``dst``), observable writes
+    to declared input buffers are preserved, and the remaining launches match
+    under ``compare_structure`` (normalizing only proven differing extent-1
+    inline stride words when ``same_layout`` is False).
     """
 
     if not _same_effective_layouts(shorter, longer):
@@ -781,7 +935,9 @@ def copies_only(
         if compare_structure(dec_a, dec_b, same_bytes=True) is None:
             return True
         if not effective_same_layout:
-            return True
+            norm_a, norm_b = _normalize_free_stride_pair(dec_a, dec_b)
+            if compare_structure(norm_a, norm_b, same_bytes=True) is None:
+                return True
     return False
 
 
@@ -1503,6 +1659,7 @@ class ReplaySite:
             self._say("unavailable", f"native engine unavailable ({self._engine_error})", limit=1)
         else:
             return False
+        self.last_decline = reason
         self.counters["calls"] += 1
         self._count(reason)
         return True

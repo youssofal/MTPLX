@@ -14571,11 +14571,39 @@ def _maybe_generate_block_draft(
         verify_total_rounds=_bd_verify_total,
     )
     _bd_declines: dict[str, int] = {}
-    if _bd_draft_compiled > 0:
+    _bd_p_reasons = _bd_extra.get("propose_decline_reasons")
+    _bd_v_reasons = _bd_extra.get("verify_decline_reasons")
+    _bd_p_lifecycle = _bd_extra.get("propose_site_lifecycle")
+    _bd_v_lifecycle = _bd_extra.get("verify_site_lifecycle")
+    if isinstance(_bd_p_reasons, Mapping) and _bd_p_reasons:
+        _p_accounted = 0
+        for _rk, _rv in _bd_p_reasons.items():
+            _cnt = int(_rv or 0)
+            if _cnt > 0:
+                _bd_declines[str(_rk)] = _bd_declines.get(str(_rk), 0) + _cnt
+                _p_accounted += _cnt
+        _p_rem = _bd_draft_compiled - _p_accounted
+        if _p_rem > 0:
+            _bd_declines["block_draft_propose_compiled"] = (
+                _bd_declines.get("block_draft_propose_compiled", 0) + _p_rem
+            )
+    elif _bd_draft_compiled > 0:
         _bd_declines["block_draft_propose_compiled"] = _bd_draft_compiled
     if _bd_draft_eager > 0:
         _bd_declines["block_draft_propose_eager"] = _bd_draft_eager
-    if _bd_verify_compiled > 0:
+    if isinstance(_bd_v_reasons, Mapping) and _bd_v_reasons:
+        _v_accounted = 0
+        for _rk, _rv in _bd_v_reasons.items():
+            _cnt = int(_rv or 0)
+            if _cnt > 0:
+                _bd_declines[str(_rk)] = _bd_declines.get(str(_rk), 0) + _cnt
+                _v_accounted += _cnt
+        _v_rem = _bd_verify_compiled - _v_accounted
+        if _v_rem > 0:
+            _bd_declines["block_draft_verify_compiled"] = (
+                _bd_declines.get("block_draft_verify_compiled", 0) + _v_rem
+            )
+    elif _bd_verify_compiled > 0:
         _bd_declines["block_draft_verify_compiled"] = _bd_verify_compiled
     if _bd_verify_eager > 0:
         _bd_declines["block_draft_verify_eager"] = _bd_verify_eager
@@ -14643,6 +14671,26 @@ def _maybe_generate_block_draft(
         top_decline_reason=_bd_top_decline,
         compiled_verify_admission={
             "block_drafter": {
+                **(
+                    {"propose_site_lifecycle": dict(_bd_p_lifecycle)}
+                    if isinstance(_bd_p_lifecycle, Mapping) and _bd_p_lifecycle
+                    else {}
+                ),
+                **(
+                    {"verify_site_lifecycle": dict(_bd_v_lifecycle)}
+                    if isinstance(_bd_v_lifecycle, Mapping) and _bd_v_lifecycle
+                    else {}
+                ),
+                **(
+                    {"propose_decline_reasons": dict(_bd_p_reasons)}
+                    if isinstance(_bd_p_reasons, Mapping) and _bd_p_reasons
+                    else {}
+                ),
+                **(
+                    {"verify_decline_reasons": dict(_bd_v_reasons)}
+                    if isinstance(_bd_v_reasons, Mapping) and _bd_v_reasons
+                    else {}
+                ),
                 "active": True,
                 "block_size": int(bd.block_size),
                 "depth_candidates": list(_bd_spec_counts["depth_candidates"]),
@@ -22503,6 +22551,7 @@ def generate_mtpk(
                         advance_hidden=_adv_ghid,
                         advance_tokens=_adv_gtoks,
                         hidden_window=_adv_gwin,
+                        include_confidence=bool(_dp_gpolicy_active),
                     )
                     if _dp_gres is not None:
                         _pending_mtp_advance = None
@@ -22605,6 +22654,7 @@ def generate_mtpk(
                                 mtp_cache,
                                 committed=len(tokens),
                                 rope_delta=fixed_m4_rope_delta,
+                                include_confidence=True,
                             )
                             if _dp_gext_res is None:
                                 _dp_gnative_all = False
