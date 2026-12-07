@@ -77,8 +77,14 @@ struct AboutSheet: View {
         sectionHeader(tr("RUNTIME"))
         VStack(alignment: .leading, spacing: 6) {
             row(tr("Model"), value: health?.model ?? "--")
-            row(tr("Generation"), value: (health?.generationMode ?? "--").uppercased())
-            row(tr("MTP depth"), value: health.map { tr("D%lld", $0.depth) } ?? "--")
+            // Under the S-Mode block drafter the lane has no MTP depth: it
+            // is named by its block width.
+            if let blockDrafter = BlockDrafterReadout(health: health, settings: backend.settings) {
+                row(tr("Generation"), value: blockDrafter.label)
+            } else {
+                row(tr("Generation"), value: (health?.generationMode ?? "--").uppercased())
+                row(tr("MTP depth"), value: health.map { tr("D%lld", $0.depth) } ?? "--")
+            }
             row(tr("Context window"), value: Format.integer(health?.contextWindow))
         }
     }

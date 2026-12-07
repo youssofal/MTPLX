@@ -67,18 +67,17 @@ final class SettingsCatalogTests: XCTestCase {
         XCTAssertFalse(search.hasMatches(.performance))
     }
 
-    func testOverdriveSitsBesideTheModeAtTheTopOfTheModelPage() {
+    func testOverdriveIsACoolingTierAndItsReadingSitsUnderTheFanControl() {
         XCTAssertTrue(SettingsItem.overdriveMode.isOffered)
-        XCTAssertEqual(SettingsItem.overdriveMode.section, .model)
-        XCTAssertEqual(SettingsItem.overdriveMode.group, .modelMode)
-        // The faster drafter row is drawn only for a pack that offers one
-        // (S-Mode's add-on, so it sits under the mode); on every other model
-        // Overdrive is the row directly under the mode.
-        XCTAssertEqual(SettingsGroupID.modelMode.items, [.computeMode, .fasterDrafter, .overdriveMode, .ngramTable])
+        XCTAssertEqual(SettingsItem.overdriveMode.section, .cooling)
+        XCTAssertEqual(SettingsItem.overdriveMode.group, .fans)
+        // Overdrive is the top tier of the fan control (Default | Smart |
+        // Max | Overdrive); its row is what the engine reports back. The
+        // Model page keeps the mode, its drafter and the n-gram table.
+        XCTAssertEqual(SettingsGroupID.modelMode.items, [.computeMode, .fasterDrafter, .ngramTable])
         XCTAssertEqual(SettingsItem.overdriveMode.label, "Overdrive")
-        // Cooling keeps the fan rows and no second Overdrive control.
-        XCTAssertEqual(SettingsGroupID.fans.items, [.fanMode, .thermalPolling])
-        XCTAssertEqual(SettingsSection.cooling.items, [.fanMode, .thermalPolling])
+        XCTAssertEqual(SettingsGroupID.fans.items, [.fanMode, .overdriveMode, .thermalPolling])
+        XCTAssertEqual(SettingsSection.cooling.items, [.fanMode, .overdriveMode, .thermalPolling])
     }
 
     func testOverdriveHelpSaysWhatItDoesAndClaimsNoGPUClock() throws {
@@ -108,10 +107,12 @@ final class SettingsCatalogTests: XCTestCase {
             XCTAssertFalse(SettingsSearch(query: query).matches(.overdriveMode), query)
         }
         let search = SettingsSearch(query: "overdrive")
-        XCTAssertTrue(search.hasMatches(.model))
-        XCTAssertTrue(search.matches(SettingsGroupID.modelMode))
-        XCTAssertFalse(search.matches(.computeMode), "the search lands on Overdrive, not on every row beside it")
-        for section in SettingsSection.allCases where section != .model {
+        XCTAssertTrue(search.hasMatches(.cooling))
+        XCTAssertTrue(search.matches(SettingsGroupID.fans))
+        XCTAssertTrue(search.matches(.fanMode), "the control that picks Overdrive")
+        XCTAssertFalse(search.matches(.thermalPolling), "the search lands on Overdrive, not on every row beside it")
+        XCTAssertFalse(search.matches(.computeMode))
+        for section in SettingsSection.allCases where section != .cooling {
             XCTAssertFalse(search.hasMatches(section), "\(section)")
         }
         // "thermal" finds every row that is about heat.

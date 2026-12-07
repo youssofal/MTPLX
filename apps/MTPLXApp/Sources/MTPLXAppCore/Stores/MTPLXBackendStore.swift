@@ -4818,6 +4818,7 @@ public final class MTPLXBackendStore: ObservableObject {
     private func modeRequiresFanRestore(_ mode: String?) -> Bool {
         switch MTPLXFanMode.normalized(mode) {
         case .max, .smart: return true
+        case .overdrive: return true // F1 seam (.overdrive): pins the fans like Max.
         case .default: return false
         }
     }

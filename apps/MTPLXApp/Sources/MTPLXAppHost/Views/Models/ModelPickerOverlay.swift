@@ -1248,7 +1248,11 @@ struct ModelPickerOverlay: View, Equatable {
         config.topK = nil
         config.presencePenalty = nil
         config.reasoning = nil
-        config.reasoningEffort = nil
+        config.reasoningEffort = reasoningEffortKept(
+            config.reasoningEffort,
+            forFamily: family,
+            model: config.model
+        )
         config.prefillChunkTokens = nil
 
         config.generationMode = "mtp"
@@ -1260,6 +1264,19 @@ struct ModelPickerOverlay: View, Equatable {
             config.speculationMode = MTPLXSpeculationMode.auto.rawValue
         }
         config.liveSettingsModelFamily = canonicalFamily
+    }
+
+    /// The saved reasoning effort across a switch of model family. An
+    /// effort the user picked is theirs, not the old model's: xhigh on one
+    /// Qwen 4 pack stays xhigh on the next. It is cleared only where the new
+    /// model offers no such level, so its own default applies.
+    static func reasoningEffortKept(_ effort: String?, forFamily family: String, model: String) -> String? {
+        guard let level = effort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !level.isEmpty
+        else { return nil }
+        let offered = InferenceParamsOverlay.fallbackReasoningPolicy(forFamily: family, model: model)
+            .effortLevels ?? []
+        return offered.contains { $0.lowercased() == level } ? level : nil
     }
 
     private var restartRequired: Bool {

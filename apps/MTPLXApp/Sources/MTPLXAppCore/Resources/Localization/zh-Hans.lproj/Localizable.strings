@@ -1939,6 +1939,17 @@
 "Runs the fans at full speed and turns on High Power Mode on AC power. Steps back on its own if the Mac runs hot." = "让风扇全速运转，并在接通电源时开启高功率模式。Mac 过热时会自动退回。";
 "Starts the fans early and, on Max, turns on High Power Mode on AC power, so the Mac stays cooler and holds its speed longer. Works the same on Default and S-Mode. Applies when MTPLX restarts." = "提前启动风扇，在“最大”档位下还会在接通电源时开启高功率模式，让 Mac 保持更低温度并更久地维持速度。在默认模式和 S 模式下效果相同。MTPLX 重新启动后生效。";
 "Overdrive is on and manages the fans while MTPLX runs. Change it under Model." = "Overdrive 已开启，并在 MTPLX 运行期间管理风扇。可在“模型”中更改。";
+"S-Mode Dial" = "S 模式旋钮";
+"Compute Mode" = "计算模式";
+"Managed by the S-Mode block drafter. Applies in Default mode." = "由 S 模式块起草器管理。在默认模式下生效。";
+"Block drafter acceptance appears after your first response." = "首个响应后将显示块起草器的接受率。";
+"High Power paused, fans holding Max" = "高功率已暂停，风扇保持最大";
+"High Power returns in about %lld s" = "高功率约 %lld 秒后恢复";
+"set by macOS" = "由 macOS 决定";
+"GPU power" = "GPU 功耗";
+"Thermal pressure" = "温控压力";
+"Battery at %lld%%. macOS limits power until it charges." = "电池电量 %lld%%。充电前 macOS 会限制功率。";
+"Applies until MTPLX restarts. Turn on Advanced in Settings to keep it." = "在 MTPLX 重新启动前有效。要保留此设置，请在设置中开启“高级”。";
 "N-Gram Table" = "N-gram 表";
 "RAM" = "内存";
 "Storage" = "存储";

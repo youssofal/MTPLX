@@ -2,16 +2,18 @@ import Combine
 import SwiftUI
 import MTPLXAppCore
 
-// MARK: - Overdrive telemetry (Settings > Model)
+// MARK: - Overdrive telemetry (Settings > Cooling)
 //
-// The live half of the Overdrive setting. The control itself is a row in
-// `SettingsTab`; this file holds what the daemon reports back on `/health`
-// `overdrive`: the GPU clock as macOS runs it, read against the clock
-// states this Mac has, the die temperature, the fans, and what the thermal
-// guard is doing. Overdrive manages fans and power; the clock is macOS's
-// own and is shown as a reading, never as something Overdrive sets.
-// Nothing is shown until a daemon reports it, so a daemon without the
-// governor leaves the page exactly as it was.
+// The live half of the cooling tiers. The control itself is the
+// `Default | Smart | Max | Overdrive` row in `SettingsTab`; this file holds
+// what the daemon reports back on `/health` `overdrive`: the GPU clock as
+// macOS runs it, read against the clock states this Mac has, the die
+// temperature and the sensor it came from, the fans against their top
+// speed, GPU power, macOS thermal pressure, and what the thermal guard is
+// doing. Every figure is a reading. Overdrive manages fans and power; the
+// clock is macOS's own and the card says so, never that Overdrive sets or
+// holds it. Nothing is shown until a daemon reports it, so a daemon
+// without the governor leaves the page exactly as it was.
 
 /// What the card shows, worked out from the daemon's report. Kept apart
 /// from the view so the wording and the numbers can be checked without
@@ -37,14 +39,36 @@ struct OverdriveReadout: Equatable {
 
     /// The sampled GPU clock in MHz, grouped: "1,480". Nil without a sample.
     let clock: String?
+    /// The top clock state in MHz, grouped: "1,610". What `clock` is read
+    /// against.
+    let clockCeiling: String?
+    /// The sample as a share of the top clock state: "92%".
+    let clockShare: String?
     /// Where the sample sits between the floor and the top rung, 0...1.
     let clockFraction: Double?
     /// The detected ladder, lowest rung first.
     let rungs: [RungReadout]
     /// Die temperature in whole degrees Celsius: "71".
     let dieTemperature: String?
+    /// The sensor the temperature was read from, as macOS names it: "TCMb".
+    let temperatureSensor: String?
     /// Fan speed, grouped: "3,200".
     let fanRPM: String?
+    /// The fans' top speed, grouped: "7,826".
+    let fanCeiling: String?
+    /// GPU power in watts to one decimal: "11.9".
+    let gpuPower: String?
+    /// macOS thermal pressure in plain words: "Nominal", "Heavy (throttling)".
+    let thermalPressure: String?
+    /// macOS is slowing the GPU for heat right now.
+    let thermalThrottling: Bool
+    /// The guard gave up High Power Mode to shed heat and still holds the
+    /// fans: a step back it recovers from, not a fault.
+    let highPowerPaused: Bool
+    /// When the guard resumes after an over-temperature release.
+    let recovery: String?
+    /// Shown only on battery at 10% or less, where macOS limits power.
+    let lowBatteryNotice: String?
     /// The thermal guard's state in plain words: "Nominal", "Stepped down
     /// to Mid". A state the app has no wording for is shown as the daemon
     /// wrote it.
@@ -58,12 +82,24 @@ struct OverdriveReadout: Equatable {
     let reason: String?
 
     /// Nil when the daemon reports nothing, so no row is drawn.
-    init?(_ health: OverdriveHealth?) {
+    ///
+    /// - Parameters:
+    ///   - thermalPressureLevel: `/health` `thermal_pressure.level`.
+    ///   - fanMaxRPM: the fans' top speed as the app reads it, used when
+    ///     the daemon's report does not carry one.
+    init?(_ health: OverdriveHealth?, thermalPressureLevel: String? = nil, fanMaxRPM: Int? = nil) {
         guard let health, health.hasTelemetry else { return nil }
+        let fanTop = health.fanMaxRPM ?? fanMaxRPM
         // Lit from the sample, not from the governor's step: macOS picks
         // the clock, and the card reports where it is.
         let activeRung = health.sampledRung
         clock = health.gpuFreqMHz.map { Format.integer($0.rounded()) }
+        clockCeiling = health.maxFreqMHz.map { Format.integer($0.rounded()) }
+        if let sample = health.gpuFreqMHz, let top = health.maxFreqMHz, top > 0 {
+            clockShare = Format.percent(min(1, sample / top), fractionDigits: 0)
+        } else {
+            clockShare = nil
+        }
         clockFraction = health.clockFraction
         rungs = health.ladder.map { step in
             RungReadout(
@@ -75,8 +111,29 @@ struct OverdriveReadout: Equatable {
         dieTemperature = health.dieTempC.map {
             String(format: "%.0f", locale: L10n.language.locale, $0)
         }
+        temperatureSensor = health.tempSensor
         fanRPM = health.fanRPM.map { Format.integer($0) }
-        guardState = Self.guardWording(health)
+        fanCeiling = fanTop.map { Format.integer($0) }
+        gpuPower = health.gpuPowerW.map {
+            String(format: "%.1f", locale: L10n.language.locale, $0)
+        }
+        thermalPressure = ThermalPressureWording.label(thermalPressureLevel)
+        thermalThrottling = ThermalPressureNotice.isThrottling(thermalPressureLevel)
+        let released = health.thermalGuardState?.lowercased() == "emergency_released"
+        let fansHeld = released && Self.fansHeldAfterRelease(health, fanMaxRPM: fanTop)
+        highPowerPaused = fansHeld
+        guardState = Self.guardWording(health, fansHeld: fansHeld)
+        if fansHeld, let remaining = health.recoveryRemainingS, remaining > 0 {
+            recovery = tr("High Power returns in about %lld s", Int(remaining.rounded(.up)))
+        } else {
+            recovery = nil
+        }
+        lowBatteryNotice = health.isOnLowBattery
+            ? tr(
+                "Battery at %lld%%. macOS limits power until it charges.",
+                Int((health.batteryPct ?? 0).rounded())
+            )
+            : nil
         guardLevel = health.guardLevel
         unsupported = !health.isSupported
         // The note is about a governor that is running; an unsupported Mac
@@ -85,16 +142,47 @@ struct OverdriveReadout: Equatable {
         reason = health.reason
     }
 
-    /// The guard's five states in the app's own words.
-    private static func guardWording(_ health: OverdriveHealth) -> String? {
+    /// The guard's five states in the app's own words. A release reads
+    /// "Back on Apple's defaults" only when the fans went back too.
+    private static func guardWording(_ health: OverdriveHealth, fansHeld: Bool) -> String? {
         switch health.thermalGuardState?.lowercased() {
         case "inactive": return tr("Inactive")
         case "normal": return tr("Nominal")
         case "step_down_mid": return tr("Stepped down to %@", tr("Mid"))
         case "step_down_floor": return tr("Stepped down to %@", tr("Floor"))
-        case "emergency_released": return tr("Back on Apple's defaults")
+        case "emergency_released":
+            return fansHeld
+                ? tr("High Power paused, fans holding Max")
+                : tr("Back on Apple's defaults")
         default: return health.thermalGuardDisplay
         }
+    }
+
+    /// Whether the fans are still pinned after the guard released. An
+    /// over-temperature release gives up High Power Mode and keeps the fans
+    /// at full speed to shed the heat; a sensor failure hands both back.
+    /// The daemon's stated cause decides. Without one the fans themselves
+    /// do: their speed against their top speed, then the fan mode in force,
+    /// then the tier the daemon was started with.
+    static func fansHeldAfterRelease(_ health: OverdriveHealth, fanMaxRPM: Int?) -> Bool {
+        switch health.emergencyCause?.lowercased() {
+        case "sensor_failure": return false
+        case "overtemp_emergency": return true
+        default: break
+        }
+        if let rpm = health.fanRPM, let top = fanMaxRPM, top > 0 {
+            return Double(rpm) >= Double(top) * 0.9
+        }
+        if let fanMode = health.fanMode {
+            return MTPLXFanMode.normalized(fanMode).pinsFansAtMax
+        }
+        return health.effectiveMode == .max
+    }
+
+    /// True when there is at least one reading for the row of small stats.
+    var hasStats: Bool {
+        !rungs.isEmpty || dieTemperature != nil || fanRPM != nil
+            || gpuPower != nil || thermalPressure != nil
     }
 
     /// One line for a Mac the daemon cannot drive: the plain statement,
@@ -108,7 +196,8 @@ struct OverdriveReadout: Equatable {
 
 /// The monospaced telemetry card: the sampled clock as the headline number
 /// with its place among this Mac's clock states, the state it is in lit,
-/// the die temperature and fans beside them, and the guard's state as a pill.
+/// the die temperature, fans, GPU power and thermal pressure beside them,
+/// and the guard's state as a pill. Read-only throughout.
 struct OverdriveTelemetryCard: View {
     let readout: OverdriveReadout
     var motionEnabled: Bool = true
@@ -119,7 +208,8 @@ struct OverdriveTelemetryCard: View {
             // head: it gets the plain line below and nothing else.
             if readout.clock != nil || readout.guardState != nil || !readout.rungs.isEmpty {
                 HStack(alignment: .center, spacing: 8) {
-                    microLabel(tr("GPU clock"))
+                    // macOS owns the clock. The card reads it and says so.
+                    microLabel(tr("GPU clock") + " \u{00B7} " + tr("set by macOS"))
                     Spacer(minLength: 8)
                     guardPill
                 }
@@ -130,27 +220,64 @@ struct OverdriveTelemetryCard: View {
                         .font(.system(size: 20, weight: .semibold, design: .monospaced))
                         .monospacedDigit()
                         .foregroundStyle(Brand.typeHi)
-                    Text(verbatim: "MHz")
+                    Text(verbatim: readout.clockCeiling.map { "/ \($0) MHz" } ?? "MHz")
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
                         .foregroundStyle(Brand.typeTertiary)
+                    if let share = readout.clockShare {
+                        Spacer(minLength: 8)
+                        Text(verbatim: share)
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(Brand.typeSecondary)
+                    }
                 }
                 .accessibilityElement(children: .combine)
             }
             if let fraction = readout.clockFraction {
                 clockBar(fraction)
             }
-            if !readout.rungs.isEmpty || readout.dieTemperature != nil || readout.fanRPM != nil {
+            if readout.hasStats {
                 FlowLayout(spacing: 16) {
                     ForEach(readout.rungs) { rung in
                         stat(label: rung.label, value: rung.value, unit: "MHz", lit: rung.active)
                     }
                     if let dieTemperature = readout.dieTemperature {
-                        stat(label: tr("Die temperature"), value: dieTemperature, unit: "°C")
+                        stat(
+                            label: [tr("Die temperature"), readout.temperatureSensor]
+                                .compactMap { $0 }
+                                .joined(separator: " \u{00B7} "),
+                            value: dieTemperature,
+                            unit: "°C"
+                        )
                     }
                     if let fanRPM = readout.fanRPM {
-                        stat(label: tr("Fans"), value: fanRPM, unit: tr("rpm"))
+                        stat(
+                            label: tr("Fans"),
+                            value: fanRPM,
+                            unit: readout.fanCeiling.map { "/ \($0) " + tr("rpm") } ?? tr("rpm")
+                        )
+                    }
+                    if let gpuPower = readout.gpuPower {
+                        stat(label: tr("GPU power"), value: gpuPower, unit: "W")
+                    }
+                    if let thermalPressure = readout.thermalPressure {
+                        stat(
+                            label: tr("Thermal pressure"),
+                            value: thermalPressure,
+                            unit: "",
+                            tint: readout.thermalThrottling ? Brand.warning : nil
+                        )
                     }
                 }
+            }
+            if let recovery = readout.recovery {
+                note(recovery)
+            }
+            if let lowBattery = readout.lowBatteryNotice {
+                Label(lowBattery, systemImage: "battery.25percent")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Brand.typeTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if readout.unsupported {
                 note(readout.unsupportedMessage)
@@ -186,7 +313,13 @@ struct OverdriveTelemetryCard: View {
 
     /// One reading: a small label over its value and unit. The clock state
     /// the sample is in is drawn at full strength with a dot before its label.
-    private func stat(label: String, value: String, unit: String, lit: Bool = false) -> some View {
+    private func stat(
+        label: String,
+        value: String,
+        unit: String,
+        lit: Bool = false,
+        tint: Color? = nil
+    ) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 4) {
                 if lit {
@@ -200,7 +333,7 @@ struct OverdriveTelemetryCard: View {
                 Text(verbatim: value)
                     .font(.system(size: 12, weight: lit ? .semibold : .medium, design: .monospaced))
                     .monospacedDigit()
-                    .foregroundStyle(lit ? Brand.typeHi : Brand.typeBody)
+                    .foregroundStyle(tint ?? (lit ? Brand.typeHi : Brand.typeBody))
                 Text(verbatim: unit)
                     .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                     .foregroundStyle(Brand.typeTertiary)
@@ -229,7 +362,7 @@ struct OverdriveTelemetryCard: View {
         switch readout.guardLevel {
         case .nominal: return Brand.success
         case .steppedDown: return Brand.warning
-        case .tripped: return Brand.danger
+        case .tripped: return readout.highPowerPaused ? Brand.warning : Brand.danger
         case .inactive, .unknown: return Brand.typeSecondary
         }
     }
@@ -275,10 +408,18 @@ private final class SettingsOverdriveProjection: ObservableObject {
 
     init(backend: MTPLXBackendStore) {
         self.backend = backend
-        readout = OverdriveReadout(backend.health?.overdrive)
+        readout = Self.read(backend)
         cancellable = backend.objectWillChange.sink { [weak self] _ in
             self?.scheduleRefresh()
         }
+    }
+
+    private static func read(_ backend: MTPLXBackendStore) -> OverdriveReadout? {
+        OverdriveReadout(
+            backend.health?.overdrive,
+            thermalPressureLevel: backend.health?.thermalPressure?.level,
+            fanMaxRPM: backend.thermal?.maxRpm
+        )
     }
 
     private func scheduleRefresh() {
@@ -289,7 +430,7 @@ private final class SettingsOverdriveProjection: ObservableObject {
             guard let self else { return }
             refreshPending = false
             guard let backend else { return }
-            let next = OverdriveReadout(backend.health?.overdrive)
+            let next = Self.read(backend)
             if next != readout {
                 readout = next
             }

@@ -133,7 +133,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
     case launchOnOpen, autoRestart
     case about
     // Model
-    case computeMode, fasterDrafter, overdriveMode, ngramTable
+    case computeMode, fasterDrafter, ngramTable
     case model, contextWindow
     case modelFolders
     case downloadMirror
@@ -154,8 +154,9 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
     case piOpensIn, openCodeOpensIn, hermesOpensIn, claudeCodeOpensIn, codexOpensIn, deepseekHarnessOpensIn
     case agentWorkspace
     case hermes
-    // Cooling
-    case fanMode, thermalPolling
+    // Cooling. `overdriveMode` is the live reading of the cooling tiers:
+    // Overdrive itself is the top tier of `fanMode`, not a second control.
+    case fanMode, overdriveMode, thermalPolling
     // Advanced
     case executablePath, streamCadence, stallWatchdog
     case embeddingModels, rerankerModels, retrievalIdle, retrievalResident
@@ -178,7 +179,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .appearance, .language, .speedRecordSound, .menuBarItem: return .appearance
         case .launchOnOpen, .autoRestart: return .startup
         case .about: return .info
-        case .computeMode, .fasterDrafter, .overdriveMode, .ngramTable: return .modelMode
+        case .computeMode, .fasterDrafter, .ngramTable: return .modelMode
         case .model, .contextWindow: return .modelIdentity
         case .modelFolders: return .modelFolders
         case .downloadMirror: return .downloads
@@ -197,7 +198,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
             return .openIn
         case .agentWorkspace: return .agents
         case .hermes: return .agents
-        case .fanMode, .thermalPolling: return .fans
+        case .fanMode, .overdriveMode, .thermalPolling: return .fans
         case .executablePath, .streamCadence, .stallWatchdog: return .engine
         case .embeddingModels, .rerankerModels, .retrievalIdle, .retrievalResident: return .retrieval
         case .logs, .settingsFile: return .diagnostics
@@ -389,7 +390,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
             return ["terminal", "open in", "browser", "web", "dsh", "deepseek", "telemetry"]
         case .agentWorkspace: return ["pi", "hermes", "folder", "project"]
         case .hermes: return ["gateway", "agent", "tools"]
-        case .fanMode: return ["fan", "max", "smart", "thermal"]
+        case .fanMode: return ["fan", "max", "smart", "thermal", "overdrive", "cooling", "high power", "power mode", "heat"]
         case .thermalPolling: return ["fan", "rpm", "thermal", "monitor"]
         case .executablePath: return ["cli", "binary", "path"]
         case .streamCadence: return ["refresh", "interval", "ms", "dashboard"]

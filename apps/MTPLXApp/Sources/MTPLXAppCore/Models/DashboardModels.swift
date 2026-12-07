@@ -344,6 +344,10 @@ public struct MutableSettings: Codable, Equatable, Sendable {
     /// False for a family that owns its own draft policy; the app hides
     /// the Adaptive depth toggle then.
     public var adaptiveDepthSupported: Bool?
+    /// Read-only, sent while the S-Mode block drafter owns drafting: the
+    /// block width M in use, and the widths it may pick from.
+    public var blockDraftWidth: Int?
+    public var blockDraftCandidates: [Int]?
 
     public init(
         generationMode: String? = nil,
@@ -373,7 +377,9 @@ public struct MutableSettings: Codable, Equatable, Sendable {
         prefillChunkTokens: Int? = nil,
         prefillChunkTokensDefault: Int? = nil,
         adaptivePolicy: String? = nil,
-        adaptiveDepthSupported: Bool? = nil
+        adaptiveDepthSupported: Bool? = nil,
+        blockDraftWidth: Int? = nil,
+        blockDraftCandidates: [Int]? = nil
     ) {
         self.generationMode = generationMode
         self.depth = depth
@@ -403,6 +409,8 @@ public struct MutableSettings: Codable, Equatable, Sendable {
         self.prefillChunkTokensDefault = prefillChunkTokensDefault
         self.adaptivePolicy = adaptivePolicy
         self.adaptiveDepthSupported = adaptiveDepthSupported
+        self.blockDraftWidth = blockDraftWidth
+        self.blockDraftCandidates = blockDraftCandidates
     }
 
     enum CodingKeys: String, CodingKey {
@@ -434,6 +442,8 @@ public struct MutableSettings: Codable, Equatable, Sendable {
         case prefillChunkTokensDefault = "prefill_chunk_tokens_default"
         case adaptivePolicy = "adaptive_policy"
         case adaptiveDepthSupported = "adaptive_depth_supported"
+        case blockDraftWidth = "block_draft_width"
+        case blockDraftCandidates = "block_draft_candidates"
     }
 }
 
@@ -2023,19 +2033,35 @@ public struct SModeRuntimeHealth: Codable, Equatable, Sendable {
     public var attentionQuantActive: String?
     public var kvQuantActive: String?
     public var ngramTableActive: String?
+    /// The block drafter's configured width M, when it owns drafting.
+    public var blockSize: Int?
+    /// The widths the block drafter may pick from.
+    public var depthCandidates: [Int]?
+    /// The width of the round it is running now.
+    public var activeBlockWidth: Int?
+    /// Rounds verified at each width in the last request, by width.
+    public var lastVerifyWidthCounts: [String: Int]?
 
     public init(
         mode: String? = nil,
         speculationActive: String? = nil,
         attentionQuantActive: String? = nil,
         kvQuantActive: String? = nil,
-        ngramTableActive: String? = nil
+        ngramTableActive: String? = nil,
+        blockSize: Int? = nil,
+        depthCandidates: [Int]? = nil,
+        activeBlockWidth: Int? = nil,
+        lastVerifyWidthCounts: [String: Int]? = nil
     ) {
         self.mode = mode
         self.speculationActive = speculationActive
         self.attentionQuantActive = attentionQuantActive
         self.kvQuantActive = kvQuantActive
         self.ngramTableActive = ngramTableActive
+        self.blockSize = blockSize
+        self.depthCandidates = depthCandidates
+        self.activeBlockWidth = activeBlockWidth
+        self.lastVerifyWidthCounts = lastVerifyWidthCounts
     }
 
     enum CodingKeys: String, CodingKey {
@@ -2044,6 +2070,10 @@ public struct SModeRuntimeHealth: Codable, Equatable, Sendable {
         case attentionQuantActive = "attention_quant_active"
         case kvQuantActive = "kv_quant_active"
         case ngramTableActive = "ngram_table_active"
+        case blockSize = "block_size"
+        case depthCandidates = "depth_candidates"
+        case activeBlockWidth = "active_block_width"
+        case lastVerifyWidthCounts = "last_verify_width_counts"
     }
 
     public init(from decoder: Decoder) {
@@ -2059,6 +2089,28 @@ public struct SModeRuntimeHealth: Codable, Equatable, Sendable {
         attentionQuantActive = text(.attentionQuantActive)
         kvQuantActive = text(.kvQuantActive)
         ngramTableActive = text(.ngramTableActive)
+        blockSize = try? container.decodeIfPresent(Int.self, forKey: .blockSize)
+        depthCandidates = try? container.decodeIfPresent([Int].self, forKey: .depthCandidates)
+        activeBlockWidth = try? container.decodeIfPresent(Int.self, forKey: .activeBlockWidth)
+        lastVerifyWidthCounts = try? container.decodeIfPresent(
+            [String: Int].self, forKey: .lastVerifyWidthCounts
+        )
+    }
+
+    /// True while the S-Mode block drafter owns drafting. The MTP depth
+    /// (D1 to D3) and the adaptive depth policy do not apply then.
+    public var blockDrafterActive: Bool {
+        Self.namesBlockDrafter(speculationActive)
+    }
+
+    /// Whether a wire value names the block drafter, however it is spelled
+    /// ("block-drafter", "block_drafter").
+    public static func namesBlockDrafter(_ raw: String?) -> Bool {
+        guard let raw else { return false }
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "_", with: "-")
+        return key == "block-drafter"
     }
 
     /// Where the n-gram table lives now, when the daemon names one of the

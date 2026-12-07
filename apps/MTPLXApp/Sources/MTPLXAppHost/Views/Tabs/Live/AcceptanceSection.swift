@@ -8,6 +8,10 @@ import MTPLXAppCore
 // (acceptance probability) shares a screen with the rate the user feels
 // (TPS). Reads smoothed acceptance values from the store so the bars
 // glide rather than strobe between integers per progress frame.
+//
+// While the S-Mode block drafter owns drafting there are no MTP heads:
+// the header names the drafter and its block width, and the bars are the
+// block's draft positions (B1, B2, …), never D1/D2/D3.
 
 struct AcceptanceSection: View {
     /// Read when the section draws, never observed (`changes` says when).
@@ -24,6 +28,7 @@ struct AcceptanceSection: View {
         let observedCompletionCount: Int
         let settingsGenerationMode: String?
         let smoothedMetrics: SmoothedMetrics
+        let blockDrafter: BlockDrafterReadout?
     }
 
     @MainActor
@@ -37,7 +42,12 @@ struct AcceptanceSection: View {
                 latest: backend.latest,
                 observedCompletionCount: backend.observedCompletionCount,
                 settingsGenerationMode: backend.settings?.generationMode,
-                smoothedMetrics: backend.smoothedMetrics
+                smoothedMetrics: backend.smoothedMetrics,
+                blockDrafter: BlockDrafterReadout(
+                    health: backend.health,
+                    settings: backend.settings,
+                    latest: backend.latest
+                )
             )
         })
     }
@@ -125,6 +135,13 @@ struct AcceptanceSection: View {
                 .tracking(3)
                 .foregroundStyle(Brand.textHighlight)
                 .accessibilityHidden(true)
+            if let blockDrafter = changes.value.blockDrafter {
+                Text(verbatim: blockDrafter.label.uppercased())
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .tracking(1)
+                    .foregroundStyle(Brand.textHighlight.opacity(0.55))
+                    .lineLimit(1)
+            }
             Spacer()
             if backend.observedCompletionCount > 0,
                let meanAcceptance = smoothed.meanAcceptance {
@@ -211,6 +228,9 @@ struct AcceptanceSection: View {
     }
 
     private var emptyStateText: String {
+        if changes.value.blockDrafter != nil {
+            return tr("Block drafter acceptance appears after your first response.")
+        }
         if isARMode {
             return tr("MTP acceptance appears when draft depth is on.")
         }
@@ -250,6 +270,9 @@ struct AcceptanceSection: View {
 
         let smoothedRates = smoothed.acceptanceRateByDepth
         let smoothedMeans = smoothed.meanAcceptByDepth
+        // Per-position counters are renamed; the one-row total keeps "ALL".
+        let blockDrafter = changes.value.blockDrafter != nil
+        let total = tr("ALL")
 
         return counters.enumerated().map { idx, counter in
             let smoothedRate = smoothedRates.indices.contains(idx)
@@ -257,7 +280,9 @@ struct AcceptanceSection: View {
                 : counter.rate
             let mean = smoothedMeans.indices.contains(idx) ? smoothedMeans[idx] : nil
             return AcceptanceRow(
-                label: counter.label,
+                label: blockDrafter && counter.label != total
+                    ? BlockDrafterReadout.positionLabel(idx)
+                    : counter.label,
                 accepted: counter.accepted,
                 drafted: counter.drafted,
                 rate: smoothedRate,

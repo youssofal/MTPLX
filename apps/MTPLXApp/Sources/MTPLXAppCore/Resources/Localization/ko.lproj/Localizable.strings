@@ -1939,6 +1939,17 @@
 "Runs the fans at full speed and turns on High Power Mode on AC power. Steps back on its own if the Mac runs hot." = "팬을 최대 속도로 돌리고 전원 연결 시 고성능 모드를 켭니다. Mac이 뜨거워지면 스스로 물러납니다.";
 "Starts the fans early and, on Max, turns on High Power Mode on AC power, so the Mac stays cooler and holds its speed longer. Works the same on Default and S-Mode. Applies when MTPLX restarts." = "팬을 일찍 돌리고, ‘최대’에서는 전원 연결 시 고성능 모드를 켜서 Mac을 더 시원하게 유지하고 속도를 더 오래 지킵니다. 기본값과 S-모드에서 똑같이 작동합니다. MTPLX를 다시 시작하면 적용됩니다.";
 "Overdrive is on and manages the fans while MTPLX runs. Change it under Model." = "Overdrive가 켜져 있으며 MTPLX가 실행되는 동안 팬을 관리합니다. ‘모델’에서 변경할 수 있습니다.";
+"S-Mode Dial" = "S-모드 다이얼";
+"Compute Mode" = "연산 모드";
+"Managed by the S-Mode block drafter. Applies in Default mode." = "S-모드 블록 드래프터가 관리합니다. 기본값 모드에서 적용됩니다.";
+"Block drafter acceptance appears after your first response." = "첫 번째 응답 후에 블록 드래프터 수락률이 표시됩니다.";
+"High Power paused, fans holding Max" = "고성능 일시 중지됨, 팬은 최대 유지";
+"High Power returns in about %lld s" = "약 %lld초 후 고성능으로 돌아갑니다";
+"set by macOS" = "macOS가 설정";
+"GPU power" = "GPU 전력";
+"Thermal pressure" = "열 압력";
+"Battery at %lld%%. macOS limits power until it charges." = "배터리 %lld%%. 충전될 때까지 macOS가 전력을 제한합니다.";
+"Applies until MTPLX restarts. Turn on Advanced in Settings to keep it." = "MTPLX를 다시 시작할 때까지 적용됩니다. 유지하려면 설정에서 ‘고급’을 켜세요.";
 "N-Gram Table" = "N-gram 테이블";
 "RAM" = "RAM";
 "Storage" = "저장 장치";

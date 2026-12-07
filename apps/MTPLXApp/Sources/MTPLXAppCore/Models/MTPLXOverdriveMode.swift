@@ -101,6 +101,22 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
     public var supported: Bool?
     /// The daemon's reason when Overdrive is unsupported or held back.
     public var reason: String?
+    /// The fans' top speed, to read `fanRPM` against.
+    public var fanMaxRPM: Int?
+    /// The fan mode in force ("default", "smart", "max", "overdrive").
+    public var fanMode: String?
+    /// The sensor `dieTempC` was read from, as macOS names it ("TCMb").
+    public var tempSensor: String?
+    /// GPU power draw in watts, where the daemon measures it.
+    public var gpuPowerW: Double?
+    /// Why the guard released: "overtemp_emergency" or "sensor_failure".
+    public var emergencyCause: String?
+    /// Seconds until the guard resumes after an over-temperature release.
+    public var recoveryRemainingS: Double?
+    /// "ac" or "battery".
+    public var powerSource: String?
+    /// Battery charge, 0...100.
+    public var batteryPct: Double?
 
     public init(
         mode: String? = nil,
@@ -115,7 +131,15 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
         controlMode: String? = nil,
         chassisClass: String? = nil,
         supported: Bool? = nil,
-        reason: String? = nil
+        reason: String? = nil,
+        fanMaxRPM: Int? = nil,
+        fanMode: String? = nil,
+        tempSensor: String? = nil,
+        gpuPowerW: Double? = nil,
+        emergencyCause: String? = nil,
+        recoveryRemainingS: Double? = nil,
+        powerSource: String? = nil,
+        batteryPct: Double? = nil
     ) {
         self.mode = mode
         self.activeTier = activeTier
@@ -130,6 +154,14 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
         self.chassisClass = chassisClass
         self.supported = supported
         self.reason = reason
+        self.fanMaxRPM = fanMaxRPM
+        self.fanMode = fanMode
+        self.tempSensor = tempSensor
+        self.gpuPowerW = gpuPowerW
+        self.emergencyCause = emergencyCause
+        self.recoveryRemainingS = recoveryRemainingS
+        self.powerSource = powerSource
+        self.batteryPct = batteryPct
     }
 
     enum CodingKeys: String, CodingKey {
@@ -146,6 +178,14 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
         case chassisClass = "chassis_class"
         case supported
         case reason
+        case fanMaxRPM = "fan_max_rpm"
+        case fanMode = "fan_mode"
+        case tempSensor = "temp_sensor"
+        case gpuPowerW = "gpu_power_w"
+        case emergencyCause = "emergency_cause"
+        case recoveryRemainingS = "recovery_remaining_s"
+        case powerSource = "power_source"
+        case batteryPct = "battery_pct"
     }
 
     /// Never throws. A value that is not an object decodes as an empty
@@ -178,6 +218,14 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
         chassisClass = text(.chassisClass)
         supported = try? container.decodeIfPresent(Bool.self, forKey: .supported)
         reason = text(.reason)
+        fanMaxRPM = number(.fanMaxRPM).flatMap { Int(exactly: $0.rounded()) }
+        fanMode = text(.fanMode)
+        tempSensor = text(.tempSensor)
+        gpuPowerW = number(.gpuPowerW)
+        emergencyCause = text(.emergencyCause)
+        recoveryRemainingS = number(.recoveryRemainingS)
+        powerSource = text(.powerSource)
+        batteryPct = number(.batteryPct)
     }
 
     // MARK: Derived
@@ -208,6 +256,22 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
             .replacingOccurrences(of: " ", with: "_")
         return key.contains("desktop")
             || ["mac_studio", "studio", "mac_mini", "mini", "mac_pro", "imac"].contains(key)
+    }
+
+    /// True when the report says the fans are still held at full speed: the
+    /// fan mode in force is a pinned one, or the fans turn at their top
+    /// speed. The guard releasing High Power Mode does not release them.
+    public var fansHeldAtMax: Bool {
+        if MTPLXFanMode.normalized(fanMode ?? "default").pinsFansAtMax { return true }
+        guard let fanRPM, let fanMaxRPM, fanMaxRPM > 0 else { return false }
+        return Double(fanRPM) >= Double(fanMaxRPM) * 0.9
+    }
+
+    /// True on battery power at 10% charge or less, where macOS limits
+    /// power whatever MTPLX asks for.
+    public var isOnLowBattery: Bool {
+        guard powerSource?.lowercased() == "battery", let batteryPct else { return false }
+        return batteryPct <= 10
     }
 
     /// One of the GPU clock states macOS reports.

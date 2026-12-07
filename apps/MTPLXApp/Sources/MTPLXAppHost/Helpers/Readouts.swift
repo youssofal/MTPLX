@@ -605,14 +605,7 @@ struct SystemCoolingReadout: Equatable {
     }
 
     var thermalStateLabel: String? {
-        switch thermalPressureLevel?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "nominal": return tr("Nominal")
-        case "moderate": return tr("Moderate")
-        case "heavy": return tr("Heavy (throttling)")
-        case "trapping": return tr("Trapping (throttling)")
-        case "sleeping": return tr("Critical (throttling)")
-        default: return nil
-        }
+        ThermalPressureWording.label(thermalPressureLevel)
     }
 
     var coolingBadgeText: String {
@@ -660,6 +653,140 @@ struct SystemCoolingReadout: Equatable {
     }
 }
 
+/// macOS thermal pressure in the app's words, one wording for every
+/// surface that names it (System, Settings > Cooling).
+enum ThermalPressureWording {
+    static func label(_ level: String?) -> String? {
+        switch level?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "nominal": return tr("Nominal")
+        case "moderate": return tr("Moderate")
+        case "heavy": return tr("Heavy (throttling)")
+        case "trapping": return tr("Trapping (throttling)")
+        case "sleeping": return tr("Critical (throttling)")
+        default: return nil
+        }
+    }
+}
+
+// MARK: - Cooling tier readout
+
+/// What the `Default | Smart | Max | Overdrive` control shows: the tier the
+/// saved choice and the live fans add up to, and whether a running engine
+/// still has to restart before Overdrive matches the choice.
+struct CoolingTierReadout: Equatable {
+    let tier: MTPLXFanMode
+    /// The Overdrive choice is saved, and the running engine was started
+    /// the other way. High Power Mode and the thermal guard start with the
+    /// engine, so the change lands at its next start.
+    let restartPending: Bool
+
+    /// - Parameters:
+    ///   - effectiveFanMode: the live fan mode while the engine runs,
+    ///     otherwise the saved one.
+    ///   - liveOverdriveMode: `/health` `overdrive.mode`; nil from an
+    ///     engine that does not report it, which is never called pending.
+    init(
+        effectiveFanMode: MTPLXFanMode,
+        configuredOverdrive: MTPLXOverdriveMode,
+        daemonRunning: Bool,
+        liveOverdriveMode: String?
+    ) {
+        tier = MTPLXFanMode.tier(fanMode: effectiveFanMode.rawValue, overdrive: configuredOverdrive)
+        if daemonRunning, let liveOverdriveMode {
+            let live = MTPLXOverdriveMode.normalized(liveOverdriveMode).isEnabled
+            restartPending = live != (tier == .overdrive)
+        } else {
+            restartPending = false
+        }
+    }
+
+    @MainActor
+    init(backend: MTPLXBackendStore) {
+        let state = backend.daemonState.kind
+        self.init(
+            effectiveFanMode: backend.effectiveFanMode,
+            configuredOverdrive: backend.configuration.overdriveMode,
+            daemonRunning: state == .running || state == .warming,
+            liveOverdriveMode: backend.health?.overdrive?.mode
+        )
+    }
+}
+
+// MARK: - Block drafter readout
+
+/// The truthful name of what drafts tokens while the S-Mode block drafter
+/// owns speculation: `Block Drafter · M=4`, never an MTP depth. Nil on every
+/// other lane, where the MTP depth (D1 to D3) is the truth.
+///
+/// M is the block width. A request that verified more than one width reads
+/// as a range (`M=4-8`); before any request the configured width or the
+/// range of widths it may pick from is shown; a daemon that names no width
+/// reads `Block Drafter` alone.
+struct BlockDrafterReadout: Equatable {
+    /// "4", "4-8", or nil when the daemon names no width.
+    let width: String?
+
+    var label: String {
+        guard let width else { return tr("Block Drafter") }
+        return tr("Block Drafter") + " \u{00B7} M=" + width
+    }
+
+    /// The row label of one draft position: B1 is the first drafted token
+    /// of a block. Replaces D1, D2, D3, which name MTP heads.
+    static func positionLabel(_ index: Int) -> String { "B\(index + 1)" }
+
+    init?(health: HealthPayload?, settings: MutableSettings?, latest: MetricsLatest? = nil) {
+        let runtime = health?.effectiveSModeRuntime
+        let active = runtime?.blockDrafterActive == true
+            || SModeRuntimeHealth.namesBlockDrafter(settings?.generationMode)
+            || SModeRuntimeHealth.namesBlockDrafter(health?.generationMode)
+            || SModeRuntimeHealth.namesBlockDrafter(latest?.requestGenerationMode)
+            || SModeRuntimeHealth.namesBlockDrafter(latest?.values["generation_mode"]?.stringValue)
+        guard active else { return nil }
+        width = Self.widthText(
+            requestCounts: Self.widthCounts(latest?.values["verify_width_counts"]),
+            requestWidth: latest?.values["block_draft_width"]?.intValue,
+            lastCounts: runtime?.lastVerifyWidthCounts,
+            activeWidth: runtime?.activeBlockWidth ?? settings?.blockDraftWidth,
+            blockSize: runtime?.blockSize,
+            candidates: runtime?.depthCandidates ?? settings?.blockDraftCandidates
+        )
+    }
+
+    /// The most specific width the daemon gave, in this order: the widths
+    /// the latest request verified, its one width, the widths the last
+    /// request verified, the width in use now, the configured width, the
+    /// widths it may pick from.
+    static func widthText(
+        requestCounts: [String: Int]? = nil,
+        requestWidth: Int? = nil,
+        lastCounts: [String: Int]? = nil,
+        activeWidth: Int? = nil,
+        blockSize: Int? = nil,
+        candidates: [Int]? = nil
+    ) -> String? {
+        func span(_ widths: [Int]) -> String? {
+            let used = widths.filter { $0 > 0 }
+            guard let low = used.min(), let high = used.max() else { return nil }
+            return low == high ? String(low) : "\(low)-\(high)"
+        }
+        func used(_ counts: [String: Int]?) -> [Int] {
+            (counts ?? [:]).filter { $0.value > 0 }.compactMap { Int($0.key) }
+        }
+        return span(used(requestCounts))
+            ?? span([requestWidth].compactMap { $0 })
+            ?? span(used(lastCounts))
+            ?? span([activeWidth].compactMap { $0 })
+            ?? span([blockSize].compactMap { $0 })
+            ?? span(candidates ?? [])
+    }
+
+    private static func widthCounts(_ value: JSONValue?) -> [String: Int]? {
+        guard case let .object(object)? = value else { return nil }
+        return object.compactMapValues(\.intValue)
+    }
+}
+
 // MARK: - Activity truthfulness readouts
 
 enum AgentLaneReadout {
@@ -686,21 +813,26 @@ enum AgentLaneReadout {
     static func text(
         latest: MetricsLatest?,
         snapshotResolvedEffort: String? = nil,
-        snapshotSettingsEffort: String? = nil
+        snapshotSettingsEffort: String? = nil,
+        blockDrafter: BlockDrafterReadout? = nil
     ) -> String {
         guard let latest else { return tr("No agent lane data yet.") }
         var parts: [String] = []
         if let client = latest.requestClientHint, !client.isEmpty {
             parts.append(client)
         }
-        if let mode = latest.requestGenerationMode, !mode.isEmpty {
-            parts.append(mode.uppercased())
-        }
-        if let depth = latest.requestEffectiveMtpDepth
-            ?? latest.requestDepth
-            ?? latest.mtpDepth
-            ?? latest.speculativeDepth {
-            parts.append(tr("depth %lld", depth))
+        if let blockDrafter {
+            parts.append(blockDrafter.label)
+        } else {
+            if let mode = latest.requestGenerationMode, !mode.isEmpty {
+                parts.append(mode.uppercased())
+            }
+            if let depth = latest.requestEffectiveMtpDepth
+                ?? latest.requestDepth
+                ?? latest.mtpDepth
+                ?? latest.speculativeDepth {
+                parts.append(tr("depth %lld", depth))
+            }
         }
         if let reasoning = latest.requestReasoningMode, !reasoning.isEmpty {
             parts.append(tr("reasoning %@", reasoning))
