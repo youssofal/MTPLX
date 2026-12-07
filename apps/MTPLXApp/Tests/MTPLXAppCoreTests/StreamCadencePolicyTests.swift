@@ -2,29 +2,25 @@ import XCTest
 @testable import MTPLXAppCore
 
 final class StreamCadencePolicyTests: XCTestCase {
-    func testUnsetEnvUsesNativeProMotionAndStandardDisplayRanges() {
-        let proMotion = StreamCadencePolicy.resolve(
-            screenMaximumFramesPerSecond: 120,
-            performanceLock: false,
-            environment: [:]
-        )
-        XCTAssertEqual(proMotion.mode, .native(120))
-        XCTAssertEqual(proMotion.frameRateRange.minimum, 60)
-        XCTAssertEqual(proMotion.frameRateRange.maximum, 120)
-        XCTAssertEqual(proMotion.frameRateRange.preferred, 120)
-        XCTAssertEqual(proMotion.nominalFrameIntervalSeconds, 1.0 / 120.0, accuracy: 1e-9)
-        XCTAssertNil(proMotion.envOverrideFPS)
-
-        let standard = StreamCadencePolicy.resolve(
-            screenMaximumFramesPerSecond: 60,
-            performanceLock: false,
-            environment: [:]
-        )
-        XCTAssertEqual(standard.mode, .native(60))
-        XCTAssertEqual(standard.frameRateRange.minimum, 60)
-        XCTAssertEqual(standard.frameRateRange.maximum, 60)
-        XCTAssertEqual(standard.frameRateRange.preferred, 60)
-        XCTAssertEqual(standard.nominalFrameIntervalSeconds, 1.0 / 60.0, accuracy: 1e-9)
+    /// With no override the reveal link runs at the calm answer ceiling on
+    /// every panel: streamed repaints share the GPU with the decode, and a
+    /// 120 Hz link repainted the transcript every 8.3 ms for its whole run.
+    func testUnsetEnvRunsTheCalm30HzAnswerCadenceOnProMotionAndStandardDisplays() {
+        for screen in [120, 60] {
+            let cadence = StreamCadencePolicy.resolve(
+                screenMaximumFramesPerSecond: screen,
+                performanceLock: false,
+                environment: [:]
+            )
+            XCTAssertEqual(cadence.mode, .calm(30), "\(screen) Hz panel")
+            XCTAssertEqual(cadence.frameRateRange.minimum, 15)
+            XCTAssertEqual(cadence.frameRateRange.maximum, 30)
+            XCTAssertEqual(cadence.frameRateRange.preferred, 30)
+            XCTAssertEqual(cadence.nominalFrameIntervalSeconds, 1.0 / 30.0, accuracy: 1e-9)
+            XCTAssertEqual(cadence.screenCeilingFPS, screen)
+            XCTAssertNil(cadence.envOverrideFPS)
+            XCTAssertEqual(cadence.diagnosticFields["cadence_mode"], "calm_30hz")
+        }
     }
 
     func testEnvMaxFPSCleanlyCaps120HzDisplayTo60HzForBenchmarks() {

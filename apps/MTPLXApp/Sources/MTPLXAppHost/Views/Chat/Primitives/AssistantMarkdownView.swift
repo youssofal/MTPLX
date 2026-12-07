@@ -1392,6 +1392,11 @@ final class StreamingRichRenderModel: ObservableObject {
             deliverProse(id: id, blocks: entryBlocks)
         }
         perRevision.send(next)
+        if !next.isEmpty {
+            // The surfaces took this revision in the pass that is now being
+            // committed: that commit is the answer's first glyph.
+            document.noteFirstGlyphOnNextCommit()
+        }
         let bucket = Self.openFenceLineBucket(for: next)
         if bucket != openFenceLineBucket {
             openFenceLineBucket = bucket
@@ -1602,12 +1607,18 @@ struct StreamingCodeFragment: Equatable {
     let text: String
     let entryTag: String
     let lineCount: Int
+    /// A complete line (or a merged run of them). The line still being
+    /// typed is not: its text changes with every character, so coloring it
+    /// would lex a new string and miss the line cache on every frame. It is
+    /// drawn plain and colored once, when its line break arrives.
+    let finalized: Bool
 
     init(block: StreamingDocumentBlock, entryTag: String) {
         id = block.id
         text = block.text
         self.entryTag = entryTag
         lineCount = block.lineCount
+        finalized = block.finalized
     }
 }
 
@@ -1725,6 +1736,8 @@ struct StreamingCodeTextViewport: NSViewRepresentable {
             let entryTag: String
             let renderedUTF16Length: Int
             let lineCount: Int
+            /// Drawn with syntax colors. False for the line being typed.
+            let highlighted: Bool
         }
 
         weak var surface: LiveTailTextSurface?
@@ -1853,9 +1866,12 @@ struct StreamingCodeTextViewport: NSViewRepresentable {
             while common < count {
                 let old = coordinator.applied[common]
                 let new = fragments[common]
+                // A line that has just completed keeps its text but is now
+                // owed its colors, so it is redrawn once.
                 guard old.id == new.id,
                       old.text == new.text,
-                      old.entryTag == new.entryTag else { break }
+                      old.entryTag == new.entryTag,
+                      old.highlighted == new.finalized else { break }
                 common += 1
             }
         }
@@ -1884,18 +1900,30 @@ struct StreamingCodeTextViewport: NSViewRepresentable {
                     ]
                 ))
             }
-            suffix.append(MTPLXCodeHighlighter.highlightedFragment(
-                fragment.text.isEmpty ? " " : fragment.text,
-                language: language,
-                entryTag: fragment.entryTag
-            ))
+            let rendered = fragment.text.isEmpty ? " " : fragment.text
+            if fragment.finalized {
+                suffix.append(MTPLXCodeHighlighter.highlightedFragment(
+                    rendered,
+                    language: language,
+                    entryTag: fragment.entryTag
+                ))
+            } else {
+                suffix.append(NSAttributedString(
+                    string: rendered,
+                    attributes: [
+                        .font: MTPLXCodeHighlighter.codeFont,
+                        .foregroundColor: MTPLXCodeHighlighter.Palette.adaptive.base,
+                    ]
+                ))
+            }
             nextApplied.append(Coordinator.AppliedFragment(
                 id: fragment.id,
                 text: fragment.text,
                 entryTag: fragment.entryTag,
                 renderedUTF16Length: (hasSeparator ? 1 : 0)
                     + (fragment.text.isEmpty ? 1 : fragment.text.utf16.count),
-                lineCount: fragment.lineCount
+                lineCount: fragment.lineCount,
+                highlighted: fragment.finalized
             ))
         }
 
@@ -1966,7 +1994,8 @@ struct StreamingCodeTextViewport: NSViewRepresentable {
                 text: newHead.text,
                 entryTag: newHead.entryTag,
                 renderedUTF16Length: newHead.renderedUTF16Length - 1,
-                lineCount: newHead.lineCount
+                lineCount: newHead.lineCount,
+                highlighted: newHead.highlighted
             )
             totalLines -= headLines
         }
@@ -2027,7 +2056,8 @@ struct StreamingCodeTextViewport: NSViewRepresentable {
                         text: current.text,
                         entryTag: current.entryTag,
                         renderedUTF16Length: mergedUTF16Length,
-                        lineCount: current.lineCount
+                        lineCount: current.lineCount,
+                        highlighted: old[oldIndex...scan].allSatisfy(\.highlighted)
                     ))
                     oldIndex = scan + 1
                     newIndex += 1

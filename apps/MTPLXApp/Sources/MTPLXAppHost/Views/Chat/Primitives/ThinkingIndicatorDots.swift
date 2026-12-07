@@ -3,60 +3,88 @@ import MTPLXAppCore
 
 // MARK: - ThinkingIndicatorDots
 //
-// Three-dot pulse used next to "Thinking" / "Searching the web" /
-// "Solving" titles while a tool call, reasoning stream, or benchmark
-// problem is in flight.
+// Three dots next to "Thinking" / "Searching the web" / "Solving" titles
+// while a tool call, reasoning stream, or benchmark problem is in flight.
 //
-// The cadence used to be driven by a `Timer.publish(...)` stored as a
-// plain `let`. Any parent that re-rendered faster than the 0.18s tick
-// (the benchmark live card flushes streamed reasoning every 80ms)
-// recreated the publisher and re-subscribed before it ever fired, so
-// the dots froze on screen. The second version self-animated via a
-// `.repeatForever` kicked off in `.onAppear` - and leaked: SwiftUI
-// cannot reliably cancel repeatForever when the view unmounts (the
-// documented GaugeView pathology), so every settled turn left an
-// invisible 60 Hz animation driving display cycles forever. Post-
-// stream the app burned 25-50% CPU at "rest", compounding per
-// completed turn (2026-08-18 sampling). This version derives the
-// pulse phase from `TimelineView(.animation)` - frame scheduling is
-// owned by the mounted view, so unmounting is a hard stop by
-// construction. Reduce Motion pauses the schedule outright.
+// The dots are on screen for the whole thinking span, which is exactly when
+// the model is decoding on the GPU the window is composited on. So they are
+// a step, not an animation: one dot lights at a time, four steps a second,
+// with nothing interpolated between steps. The 30 Hz opacity and scale pulse
+// they replace kept the window's display loop awake at 30 frames a second
+// for minutes, Performance mode included.
+//
+// Performance mode, the app's Reduce Motion preference and the system's all
+// hold the dots still.
+//
+// The step is read from the wall clock through a `TimelineView` whose
+// schedule starts at a fixed date. Two earlier versions are the reason:
+// a `Timer` stored as a plain `let` was recreated by any parent that
+// re-rendered faster than its tick and never fired, so the dots froze; and
+// a `.repeatForever` started in `.onAppear` outlived the view and drove
+// display cycles for every settled turn (25 to 50 percent CPU at rest,
+// 2026-08-18). A schedule anchored to a fixed date survives re-renders, and
+// one owned by the mounted view stops when the view goes.
 
 struct ThinkingIndicatorDots: View {
     var color: Color = Brand.typeSecondary
     var size: CGFloat = 4
     var spacing: CGFloat = 3
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.mtplxPerformanceLock) private var performanceLock
+    /// The app's own Reduce Motion switch (`ThemeStore.reduceMotionPreference`),
+    /// read from its defaults key so the dots need no environment object.
+    @AppStorage("mtplx.app.reduceMotion") private var reduceMotionPreference = false
 
-    private static let period: Double = 1.0
-    private static let dotDelay: Double = 0.16
+    static let stepsPerSecond = 4.0
+    private static let stepEpoch = Date(timeIntervalSinceReferenceDate: 0)
 
     var body: some View {
-        TimelineView(
-            .animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)
-        ) { context in
-            let now = context.date.timeIntervalSinceReferenceDate
-            HStack(spacing: spacing) {
-                ForEach(0..<3, id: \.self) { index in
-                    let phase = Self.phase(at: now, index: index)
-                    Circle()
-                        .fill(color)
-                        .frame(width: size, height: size)
-                        .opacity(0.35 + 0.60 * phase)
-                        .scaleEffect(0.78 + 0.22 * phase)
+        Group {
+            if Self.holdsStill(
+                performanceLock: performanceLock,
+                reduceMotionPreference: reduceMotionPreference,
+                systemReduceMotion: systemReduceMotion
+            ) {
+                dots(lit: nil)
+            } else {
+                TimelineView(.periodic(from: Self.stepEpoch, by: 1.0 / Self.stepsPerSecond)) { context in
+                    dots(lit: Self.litDot(at: context.date.timeIntervalSinceReferenceDate))
                 }
             }
         }
         .accessibilityLabel(tr("Working"))
     }
 
-    /// 0→1→0 ease-in-out pulse, staggered per dot - same visual as the
-    /// old autoreversing 0.5 s repeatForever.
-    private static func phase(at time: Double, index: Int) -> Double {
-        let shifted = time - Double(index) * dotDelay
-        let cycle = shifted.truncatingRemainder(dividingBy: period) / period
-        let triangle = cycle < 0.5 ? cycle * 2 : (1 - cycle) * 2
-        return triangle * triangle * (3 - 2 * triangle)
+    private func dots(lit: Int?) -> some View {
+        HStack(spacing: spacing) {
+            ForEach(0..<3, id: \.self) { index in
+                Circle()
+                    .fill(color)
+                    .frame(width: size, height: size)
+                    .opacity(Self.opacity(dot: index, lit: lit, still: lit == nil))
+            }
+        }
+    }
+
+    static func holdsStill(
+        performanceLock: Bool,
+        reduceMotionPreference: Bool,
+        systemReduceMotion: Bool
+    ) -> Bool {
+        performanceLock || reduceMotionPreference || systemReduceMotion
+    }
+
+    /// Which dot is lit at `time`: 0, 1, 2, then a rest beat (nil), once a
+    /// second.
+    static func litDot(at time: Double) -> Int? {
+        let step = Int((time * stepsPerSecond).rounded(.down)) % 4
+        let wrapped = step < 0 ? step + 4 : step
+        return wrapped < 3 ? wrapped : nil
+    }
+
+    static func opacity(dot: Int, lit: Int?, still: Bool) -> Double {
+        if still { return 0.65 }
+        return dot == lit ? 0.95 : 0.35
     }
 }

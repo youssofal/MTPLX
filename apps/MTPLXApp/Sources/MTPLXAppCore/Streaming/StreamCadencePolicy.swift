@@ -3,51 +3,47 @@ import QuartzCore
 
 // MARK: - StreamCadencePolicy
 //
-// Standalone streaming refresh-rate policy and benchmark accumulator for
-// apples-to-apples 60 Hz vs 120 Hz (and 30 Hz Performance mode) UI cadence
-// comparisons.
+// Streaming refresh-rate policy. Every streamed repaint (TextKit layout,
+// glyph rasterization, window compositing) runs on the same GPU the model
+// decodes on, so the default is calm rather than native:
 //
-// Set `MTPLX_UI_STREAM_MAX_FPS=60` (or `120`, `30`, `auto`) in the app
-// environment to cap the reveal display link without toggling Performance mode
-// or changing Markdown rendering fidelity.
+//   - visible answer text: at most 30 Hz (`answerMaxFPS`);
+//   - the collapsed reasoning box: 15 to 20 Hz (`reasoningDisplayInterval`),
+//     three lines of diagnostic thought gain nothing from more;
+//   - the first visible token of a surface is never held for a frame
+//     (`StreamDisplayGate` publishes it at once), so the throttle costs
+//     nothing on send to first glyph;
+//   - a surface nobody can see repaints nothing (`shouldPauseDisplay`).
 //
-// Integration hook (3 lines when wiring into `ChatViewModel` / `UIStreamPerfProbe`):
-//   1. `ChatViewModel.preferredDisplayLinkFrameRateRange`:
-//        return StreamCadencePolicy.frameRateRange(
-//            screenMaximumFramesPerSecond: maximumFramesPerSecond,
-//            performanceLock: performanceLock
-//        )
-//   2. `ChatViewModel.nominalDisplayLinkFrameInterval`:
-//        return StreamCadencePolicy.nominalFrameInterval(
-//            screenMaximumFramesPerSecond: maxFPS,
-//            performanceLock: performanceLock
-//        )
-//   3. `UIStreamPerfProbe.startPaintWatchdog`:
-//        link.preferredFrameRateRange = StreamCadencePolicy.frameRateRange(
-//            screenMaximumFramesPerSecond: screen.maximumFramesPerSecond
-//        )
+// `MTPLX_UI_STREAM_MAX_FPS=60` (or `120`, `30`) caps the reveal display link
+// at that rate instead, for like-for-like cadence comparisons; `auto` and
+// `native` mean the calm default.
 public enum StreamCadencePolicy: Sendable {
     public static let maxFPSEnvironmentKey = "MTPLX_UI_STREAM_MAX_FPS"
     public static let minimumSupportedFPS = 15
     public static let performanceLockMaxFPS = 30
     public static let standardDisplayFPS = 60
+    /// Ceiling for visible answer text with no override.
+    public static let answerMaxFPS = 30
+    /// Ceiling for the collapsed reasoning box.
+    public static let reasoningMaxFPS = 20
 
     public enum CadenceMode: Equatable, Sendable {
-        case native(Int)
+        case calm(Int)
         case envCapped(Int)
         case performanceLock(Int)
 
         public var targetFPS: Int {
             switch self {
-            case .native(let fps), .envCapped(let fps), .performanceLock(let fps):
+            case .calm(let fps), .envCapped(let fps), .performanceLock(let fps):
                 return fps
             }
         }
 
         public var diagnosticLabel: String {
             switch self {
-            case .native(let fps):
-                return "native_\(fps)hz"
+            case .calm(let fps):
+                return "calm_\(fps)hz"
             case .envCapped(let fps):
                 return "capped_\(fps)hz"
             case .performanceLock(let fps):
@@ -122,10 +118,10 @@ public enum StreamCadencePolicy: Sendable {
     }
 
     /// Resolves the effective streaming display-link cadence for a screen and
-    /// environment. When `MTPLX_UI_STREAM_MAX_FPS` is unset, matches the exact
-    /// native behavior (`30 Hz` in Performance mode; `60–120 Hz` on ProMotion
-    /// panels; `60 Hz` on standard panels). When set (e.g. `60` on a 120 Hz
-    /// display), caps the link cleanly to `min(screenCeiling, override)`.
+    /// environment. With `MTPLX_UI_STREAM_MAX_FPS` unset the link runs at the
+    /// calm answer ceiling (`30 Hz`, in Performance mode too) whatever the
+    /// panel refreshes at. When set (e.g. `60` or `120` on a 120 Hz display),
+    /// it caps the link to `min(screenCeiling, override)` instead.
     public static func resolve(
         screenMaximumFramesPerSecond: Int,
         performanceLock: Bool = false,
@@ -160,14 +156,50 @@ public enum StreamCadencePolicy: Sendable {
             )
         }
 
+        let calm = min(screenCeiling, answerMaxFPS)
         return ResolvedCadence(
-            mode: .native(screenCeiling),
-            minimumFPS: standardDisplayFPS,
-            maximumFPS: screenCeiling,
-            preferredFPS: screenCeiling,
+            mode: .calm(calm),
+            minimumFPS: min(minimumSupportedFPS, calm),
+            maximumFPS: calm,
+            preferredFPS: calm,
             screenCeilingFPS: screenCeiling,
             envOverrideFPS: nil
         )
+    }
+
+    /// Seconds between repaints of the collapsed reasoning box: 20 Hz, or
+    /// 15 Hz in Performance mode. An override below that slows it further;
+    /// one above it never speeds the box past 20 Hz.
+    public static func reasoningDisplayInterval(
+        performanceLock: Bool = false,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Double {
+        var fps = performanceLock ? minimumSupportedFPS : reasoningMaxFPS
+        if let override = configuredMaxFPS(environment: environment) {
+            fps = min(fps, override)
+        }
+        return 1.0 / Double(max(minimumSupportedFPS, fps))
+    }
+
+    /// What a streamed surface knows about whether anyone can see it.
+    public struct SurfaceVisibility: Equatable, Sendable {
+        /// Mounted in a window. A surface on another tab is unmounted.
+        public var isInWindow: Bool
+        /// AppKit's occlusion state: not minimized, hidden or fully covered.
+        public var windowIsVisible: Bool
+        /// Hidden itself or through an ancestor.
+        public var isHidden: Bool
+
+        public init(isInWindow: Bool, windowIsVisible: Bool, isHidden: Bool) {
+            self.isInWindow = isInWindow
+            self.windowIsVisible = windowIsVisible
+            self.isHidden = isHidden
+        }
+    }
+
+    /// A surface nobody can see holds its repaints until it is seen again.
+    public static func shouldPauseDisplay(_ visibility: SurfaceVisibility) -> Bool {
+        !visibility.isInWindow || !visibility.windowIsVisible || visibility.isHidden
     }
 
     public static func effectiveMaxFPS(
@@ -215,6 +247,45 @@ public enum StreamCadencePolicy: Sendable {
             performanceLock: performanceLock,
             environment: environment
         ).headlessFlushInterval
+    }
+}
+
+// MARK: - StreamDisplayGate
+
+/// Admission control for one streamed surface's repaints. The first publish
+/// after a reset passes at once, so the first visible token never waits a
+/// frame; later ones are spaced `minimumInterval` apart, and a paused gate
+/// (a surface nobody can see) admits nothing until it resumes.
+public struct StreamDisplayGate: Equatable, Sendable {
+    public enum Decision: Equatable, Sendable {
+        case publishNow
+        /// Too soon: publish once the uptime clock reaches this value.
+        case deferUntil(Double)
+        case paused
+    }
+
+    public var minimumInterval: Double
+    public var isPaused = false
+    public private(set) var lastPublishUptime: Double?
+
+    public init(minimumInterval: Double) {
+        self.minimumInterval = minimumInterval
+    }
+
+    public func decide(now: Double) -> Decision {
+        if isPaused { return .paused }
+        guard let last = lastPublishUptime else { return .publishNow }
+        let due = last + minimumInterval
+        // Half a millisecond of slack: a timer firing a hair early is on time.
+        return now >= due - 0.0005 ? .publishNow : .deferUntil(due)
+    }
+
+    public mutating func notePublished(now: Double) {
+        lastPublishUptime = now
+    }
+
+    public mutating func reset() {
+        lastPublishUptime = nil
     }
 }
 

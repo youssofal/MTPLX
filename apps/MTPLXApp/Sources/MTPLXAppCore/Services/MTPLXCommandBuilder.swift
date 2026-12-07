@@ -363,7 +363,7 @@ public struct MTPLXCommandBuilder: Sendable {
         }
         let fanMode = MTPLXFanMode.normalized(configuration.fanMode)
         arguments.append(contentsOf: ["--fan-mode", fanMode.rawValue])
-        if fanMode == .max {
+        if Self.fanModePinsMaxFans(fanMode) {
             arguments.append("--require-max-fans")
         }
         // Overdrive (early fans, High Power Mode on AC power). An enabled
@@ -920,6 +920,32 @@ public struct MTPLXCommandBuilder: Sendable {
 // they can still force batching modes from Settings when they want a throughput
 // experiment.
 
+// MARK: - Launch rules the store shares
+
+extension MTPLXCommandBuilder {
+    /// Whether a launch for `target` takes the sampler set in Settings. The
+    /// chat lanes do; a coding agent keeps its preset's, or the family's
+    /// own. The store asks the same question before it posts live settings
+    /// to a daemon it has just started (`MTPLXBackendStore`), so the argv
+    /// and the first live update can never disagree about who owns the
+    /// sampler.
+    static func targetCarriesSettingsSampler(_ target: LaunchTarget?) -> Bool {
+        switch target {
+        case nil, .chat, .benchmark, .openWebUI:
+            return true
+        case .pi, .openCode, .hermes, .claudeCode, .codex, .deepseekHarness, .other:
+            return false
+        }
+    }
+
+    /// Whether a fan mode holds the fans at verified max: the launch then
+    /// requires the ramp (`--require-max-fans`) and Stop has fans to hand
+    /// back. One predicate for the launch argv and the store's fan state.
+    static func fanModePinsMaxFans(_ mode: MTPLXFanMode) -> Bool {
+        mode == .max || mode == .overdrive
+    }
+}
+
 struct ResolvedDaemonArgs {
     let arOnlyModel: Bool
     let schedulerMode: String
@@ -1082,7 +1108,7 @@ struct ResolvedDaemonArgs {
         ssdSessionCacheMaxSize = configuration.ssdSessionCacheMaxSize
         ssdSessionCacheMinPrefixTokens = configuration.ssdSessionCacheMinPrefixTokens
 
-        let carriesSettingsSampler = Self.targetCarriesSettingsSampler(target)
+        let carriesSettingsSampler = MTPLXCommandBuilder.targetCarriesSettingsSampler(target)
             && Self.configurationSamplerCompatible(configuration)
         let carriesCompatibleLiveSettings = Self.configurationLiveSettingsCompatible(configuration)
         let carriesSettingsReasoning = preset.acceptsSettingsReasoning
@@ -1141,10 +1167,21 @@ struct ResolvedDaemonArgs {
             case .none:
                 adaptivePolicy = familyKeepsPresetPolicy ? preset.adaptivePolicy : nil
             }
+            // A launch that names expected_value states its four tuning
+            // values on every target. Pi and Hermes carry them in their
+            // presets; the other targets left them out, so the same Adaptive
+            // depth switch produced two argv shapes, and the second matched
+            // the first only for as long as the engine's defaults did. The
+            // values are the ones `mtplx start` passes with the policy.
+            let namesExpectedValue = adaptivePolicy == "expected_value"
             adaptiveMinDepth = preset.adaptiveMinDepth
+                ?? (namesExpectedValue ? TargetPreset.expectedValueMinDepth : nil)
             adaptiveEVBaseDepth = preset.adaptiveEVBaseDepth
+                ?? (namesExpectedValue ? TargetPreset.expectedValueBaseDepth : nil)
             adaptiveEVWarmupFullDepthCycles = preset.adaptiveEVWarmupFullDepthCycles
+                ?? (namesExpectedValue ? TargetPreset.expectedValueWarmupFullDepthCycles : nil)
             adaptiveEVExplorationInterval = preset.adaptiveEVExplorationInterval
+                ?? (namesExpectedValue ? TargetPreset.expectedValueExplorationInterval : nil)
         }
         pagedKVQuantization = configuration.effectiveKVQuant(modelFamily: modelFamily)
         speculationMode = isAROnly ? .auto : configuration.effectiveSpeculationMode
@@ -1198,7 +1235,7 @@ struct ResolvedDaemonArgs {
         // catalog launch default (the tune measured this exact model on
         // this exact Mac); coding-agent lanes keep their literal preset
         // depth (OpenCode stays D3 by decision).
-        if targetCarriesSettingsSampler(target), let tuned {
+        if MTPLXCommandBuilder.targetCarriesSettingsSampler(target), let tuned {
             return tuned
         }
         return presetDepth ?? tuned
@@ -1221,15 +1258,6 @@ struct ResolvedDaemonArgs {
             return raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         default:
             return nil
-        }
-    }
-
-    private static func targetCarriesSettingsSampler(_ target: LaunchTarget?) -> Bool {
-        switch target {
-        case nil, .chat, .benchmark, .openWebUI:
-            return true
-        case .pi, .openCode, .hermes, .claudeCode, .codex, .deepseekHarness, .other:
-            return false
         }
     }
 
@@ -1556,6 +1584,16 @@ private struct TargetPreset {
     /// Mirrors mtplx/launch_lane.py PI_SCHEDULER_MODE / PI_BATCHING_PRESET.
     static let piSchedulerMode = "serial"
     static let piBatchingPreset = "latency"
+
+    /// The expected_value policy's tuning values, the engine's own defaults
+    /// (`--adaptive-min-depth`, `--adaptive-ev-base-depth`,
+    /// `--adaptive-ev-warmup-full-depth-cycles`,
+    /// `--adaptive-ev-exploration-interval`). Every launch that names the
+    /// policy states these four.
+    static let expectedValueMinDepth = 1
+    static let expectedValueBaseDepth = 2
+    static let expectedValueWarmupFullDepthCycles = 4
+    static let expectedValueExplorationInterval = 32
 
     private static let highMemoryThresholdBytes: UInt64 = 96 * 1024 * 1024 * 1024
     private static let defaultOpenCodeSessionBankMaxEntries = "6"
@@ -2113,10 +2151,10 @@ private struct TargetPreset {
                 toolPromptMode: "hybrid",
                 chatTemplateProfile: "local_qwen36",
                 adaptivePolicy: "expected_value",
-                adaptiveMinDepth: 1,
-                adaptiveEVBaseDepth: 2,
-                adaptiveEVWarmupFullDepthCycles: 4,
-                adaptiveEVExplorationInterval: 32,
+                adaptiveMinDepth: expectedValueMinDepth,
+                adaptiveEVBaseDepth: expectedValueBaseDepth,
+                adaptiveEVWarmupFullDepthCycles: expectedValueWarmupFullDepthCycles,
+                adaptiveEVExplorationInterval: expectedValueExplorationInterval,
                 reasoning: "auto",
                 preserveThinking: "auto",
                 environment: piEnv
@@ -2185,11 +2223,15 @@ private struct TargetPreset {
                 toolPromptMode: "hybrid",
                 chatTemplateProfile: "local_qwen36",
                 adaptivePolicy: "expected_value",
-                adaptiveMinDepth: 1,
-                adaptiveEVBaseDepth: 2,
-                adaptiveEVWarmupFullDepthCycles: 4,
-                adaptiveEVExplorationInterval: 32,
+                adaptiveMinDepth: expectedValueMinDepth,
+                adaptiveEVBaseDepth: expectedValueBaseDepth,
+                adaptiveEVWarmupFullDepthCycles: expectedValueWarmupFullDepthCycles,
+                adaptiveEVExplorationInterval: expectedValueExplorationInterval,
                 reasoning: "auto",
+                // As `mtplx start hermes` (mtplx/launch_lane.py
+                // _CLIENT_LANES["hermes"]): without it the app's Hermes
+                // dropped earlier turns' thinking that the CLI's kept.
+                preserveThinking: "auto",
                 environment: env
             )
         case .claudeCode, .codex, .deepseekHarness:
@@ -2201,6 +2243,17 @@ private struct TargetPreset {
             // Owner: mtplx/launch_lane.py _CLIENT_LANES["claude-code"/"codex"/
             // "deepseek-harness"]; LaunchLaneParityTests fails if this preset
             // parts from it.
+            //
+            // Tool prompt mode and chat template profile ride in the
+            // environment only, never on argv, exactly as `mtplx start`
+            // launches these clients (launch_lane.agent_env_block exports
+            // the block to every agent client; these lanes name no flag).
+            // The difference is real: the engine honors a typed
+            // `--chat-template-profile` but lets the family replace one
+            // that only the environment set. Stating the flag here would
+            // serve the app's Claude Code and Codex on another template
+            // than the CLI's, so the argv stays silent on both until the
+            // engine's lane table says otherwise.
             return TargetPreset(
                 schedulerMode: "serial",
                 batchingPreset: "latency",
