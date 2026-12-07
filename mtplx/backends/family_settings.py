@@ -167,6 +167,10 @@ _EV_PRIORS_QWEN4_MOE: dict[str, Any] = {
     "min_extra_accept": 0.15,
     "warmup_cycles": 4,
     "explore_every": 32,
+    # Kept at 3 for explicit EV-policy prior contract (pinned by
+    # tests/test_flash_next_fast_lanes.py). Default fixed draft depth for
+    # qwen4_moe is 2 (QWEN4_MOE_DRAFT_SEMANTICS.default), and the server
+    # clamps effective_base_depth to effective_max_depth at runtime.
     "base_depth": 3,
     "min_depth": 1,
 }

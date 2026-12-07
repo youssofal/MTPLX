@@ -699,23 +699,26 @@ def _bitwise_worst(mx, got, want) -> float:
     return _max_abs_diff(mx, got, want) or float("inf")
 
 
-def _check_qwen4_hc_prefill_read(mx) -> float:
+def _check_qwen4_hc_prefill_read(mx, dtype=None) -> float:
     """Bitwise: the hyper-connection read's grouped norm and sigmoid mix.
 
-    Both kernels at the family geometry (4 streams of 2560, 32 rows), so the
-    norm runs its 640-thread groups and the mix its 256-thread groups, against
+    Both kernels at the family geometry (4 streams of 2560, 32 rows) against
     ``mx.fast.rms_norm`` times the weight and the mean of ``sigmoid(up)``
-    times the norm. The projections between them are stock layers either way.
+    times the norm, probed in the model's actual compute dtype (``bfloat16``
+    or ``float16``). The projections between them are stock layers either way.
     A build failure or a thread count this GPU refuses raises from the eval.
     """
     from .kernels import hc_prefill as hc
 
+    probe_dtype = mx.bfloat16 if dtype is None else dtype
+    if probe_dtype not in (mx.bfloat16, mx.float16):
+        return float("inf")
     mx.random.seed(29)
     rows, streams, hidden = _FLASH_NEXT_ROWS, hc._HC, hc._HIDDEN
     grouped = (1, rows, streams, hidden)
-    x = (mx.random.normal((1, rows, streams * hidden)) * 3.0).astype(mx.bfloat16)
-    weight = (1.0 + 0.1 * mx.random.normal((streams * hidden,))).astype(mx.bfloat16)
-    up = (mx.random.normal(x.shape) * 12.0).astype(mx.bfloat16)
+    x = (mx.random.normal((1, rows, streams * hidden)) * 3.0).astype(probe_dtype)
+    weight = (1.0 + 0.1 * mx.random.normal((streams * hidden,))).astype(probe_dtype)
+    up = (mx.random.normal(x.shape) * 12.0).astype(probe_dtype)
     want_norm = mx.fast.rms_norm(x.reshape(grouped), None, 1e-6).reshape(x.shape) * weight
     want_mix = mx.mean(mx.sigmoid(up).reshape(grouped) * want_norm.reshape(grouped), axis=-2)
     return max(
@@ -724,44 +727,52 @@ def _check_qwen4_hc_prefill_read(mx) -> float:
     )
 
 
-def _check_qwen4_gdn_gated_norm(mx) -> float:
-    """Bitwise: the GDN norm's sigmoid output gate, for bf16 and float32 norms.
+def _check_qwen4_gdn_gated_norm(mx, dtype=None) -> float:
+    """Bitwise: the GDN norm's sigmoid output gate, for stream-dtype and float32 norms.
 
     A prefill chunk's ``[1, 32, 48, 128]`` heads in 256-thread groups, the
     gate sliced from a wider projection as in the model, against
-    ``(sigmoid(gate.astype(f32)) * x.astype(f32)).astype(bf16)``.
+    ``(sigmoid(gate.astype(f32)) * x.astype(f32)).astype(dtype)``, probed in
+    the model's actual compute dtype (``bfloat16`` or ``float16``).
     """
     from .kernels import gdn_gated_norm as gn
 
+    probe_dtype = mx.bfloat16 if dtype is None else dtype
+    if probe_dtype not in (mx.bfloat16, mx.float16):
+        return float("inf")
     mx.random.seed(31)
     rows = _FLASH_NEXT_ROWS
     heads = (1, rows, 48, 128)
-    out = (mx.random.normal(heads) * 2.0).astype(mx.bfloat16)
-    projection = (mx.random.normal((1, rows, 16480)) * 3.0).astype(mx.bfloat16)
+    out = (mx.random.normal(heads) * 2.0).astype(probe_dtype)
+    projection = (mx.random.normal((1, rows, 16480)) * 3.0).astype(probe_dtype)
     gate = projection[..., 10240:16384].reshape(heads)
     worst = 0.0
-    for weight_dtype in (mx.bfloat16, mx.float32):
+    for weight_dtype in (probe_dtype, mx.float32):
         weight = (1.0 + 0.1 * mx.random.normal((128,))).astype(weight_dtype)
         x = mx.fast.rms_norm(out, weight, 1e-6)
         want = (mx.sigmoid(gate.astype(mx.float32)) * x.astype(mx.float32)).astype(
-            mx.bfloat16
+            probe_dtype
         )
         worst = max(worst, _bitwise_worst(mx, gn.sigmoid_gate(x, gate), want))
     return worst
 
 
-def _check_qwen4_gdn_prefill_prework(mx) -> float:
+def _check_qwen4_gdn_prefill_prework(mx, dtype=None) -> float:
     """Bitwise: conv + silu + q/k l2norm against the model's staged chain.
 
     32 rows of the family's q|k|v stream (10240 channels, a strided view of
     the wider projection as the model passes it) after a live conv state, one
-    32-thread simdgroup per row and head as in production; q, k and v must
-    all carry the chain's exact bits.
+    32-thread simdgroup per row and head as in production, probed in the
+    model's actual compute dtype (``bfloat16`` or ``float16``); q, k and v
+    must all carry the chain's exact bits.
     """
     import mlx.nn as nn
 
     from .kernels import gdn_prefill_prework as pw
 
+    probe_dtype = mx.bfloat16 if dtype is None else dtype
+    if probe_dtype not in (mx.bfloat16, mx.float16):
+        return float("inf")
     mx.random.seed(37)
     rows, dim, key, head, taps = (
         _FLASH_NEXT_ROWS,
@@ -770,9 +781,9 @@ def _check_qwen4_gdn_prefill_prework(mx) -> float:
         pw._HEAD,
         pw._KERNEL,
     )
-    qkv = mx.random.normal((1, rows, 16480)).astype(mx.bfloat16)[..., :dim]
-    conv_state = mx.random.normal((1, taps - 1, dim)).astype(mx.bfloat16)
-    conv_w = (mx.random.normal((dim, taps, 1)) * 0.5).astype(mx.bfloat16)
+    qkv = mx.random.normal((1, rows, 16480)).astype(probe_dtype)[..., :dim]
+    conv_state = mx.random.normal((1, taps - 1, dim)).astype(probe_dtype)
+    conv_w = (mx.random.normal((dim, taps, 1)) * 0.5).astype(probe_dtype)
     inv_scale = head**-0.5
     got = pw.gdn_prefill_prework(qkv, conv_state, conv_w, inv_scale)
 
@@ -1714,7 +1725,7 @@ def run_kernel_selfcheck(
         (
             hc_prefill.LANE,
             hc_prefill.switched_on(),
-            lambda: _check_qwen4_hc_prefill_read(mx),
+            lambda: _check_qwen4_hc_prefill_read(mx, dtype=dtype),
             ("mtplx.kernel_selfcheck", "mtplx.kernels.hc_prefill"),
             (_check_qwen4_hc_prefill_read, hc_prefill._normalize, hc_prefill._mix),
             "",
@@ -1722,7 +1733,7 @@ def run_kernel_selfcheck(
         (
             gdn_gated_norm.LANE,
             gdn_gated_norm.switched_on(),
-            lambda: _check_qwen4_gdn_gated_norm(mx),
+            lambda: _check_qwen4_gdn_gated_norm(mx, dtype=dtype),
             ("mtplx.kernel_selfcheck", "mtplx.kernels.gdn_gated_norm"),
             (_check_qwen4_gdn_gated_norm, gdn_gated_norm.sigmoid_gate),
             "",
@@ -1730,7 +1741,7 @@ def run_kernel_selfcheck(
         (
             gdn_prefill_prework.LANE,
             gdn_prefill_prework.switched_on(),
-            lambda: _check_qwen4_gdn_prefill_prework(mx),
+            lambda: _check_qwen4_gdn_prefill_prework(mx, dtype=dtype),
             ("mtplx.kernel_selfcheck", "mtplx.kernels.gdn_prefill_prework"),
             (_check_qwen4_gdn_prefill_prework, gdn_prefill_prework.gdn_prefill_prework),
             "",

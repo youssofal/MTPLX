@@ -40,7 +40,9 @@ from ..attention_context import (
 )
 from ..cache_state import snapshot_untrimmable_cache_lazy
 from ..compile_state import compiled_step_body
+from ..engine import runtime as _engine_runtime
 from ..engine import sites as _engine_sites
+from ..engine import sites_qwen4 as _sites_qwen4
 from ..engine.site import ReplaySite, StateWindow, load_early, private_copy
 from ..fast_sampling import (
     GREEDY_STEP_READ_PLAN,
@@ -110,6 +112,8 @@ BLOCK_DRAFTER_ENV = "MTPLX_BLOCK_DRAFTER"
 DEFAULT_BLOCK_DRAFTER_SUBDIR = "block_drafter"
 VERIFY_SITE = "block_draft.verify"
 ROUND_SITE = "block_draft.round"
+ROUND_SPLIT_ENV = "MTPLX_BLOCK_DRAFT_ROUND_SPLIT"
+DEFAULT_ROUND_SPLIT = 128
 VERIFY_NATIVE_SWITCH = "MTPLX_BLOCK_DRAFTER_VERIFY_NATIVE"
 VERIFY_COMPILED_SWITCH = "MTPLX_BLOCK_DRAFTER_VERIFY_COMPILED"
 PREFILL_CHUNK = 2048
@@ -500,8 +504,12 @@ def _to_sampler_config(sampler: Sampler | SamplerConfig) -> SamplerConfig:
     )
 
 
+_SIBLING_DRAFTER_LOGGED: set[tuple[str, str]] = set()
+_FP16_PACK_SUFFIX = "-fp16"
+
+
 def resolve_block_drafter_path(
-    model_path: str | Path,
+    model_path: str | Path | None,
     *,
     env_override: str | None = None,
 ) -> Path | None:
@@ -510,7 +518,10 @@ def resolve_block_drafter_path(
     Checks ``env_override`` (or ``MTPLX_BLOCK_DRAFTER`` env var) first:
     - ``"0"`` / ``"off"`` / ``"false"`` / ``"no"`` / ``"none"`` disables cleanly.
     - An explicit directory (or ``config.json`` path) is validated for existence.
-    - Empty or ``"1"`` / ``"auto"`` checks ``<model_path>/block_drafter/``.
+    - Empty or ``"1"`` / ``"auto"`` checks ``<model_path>/block_drafter/``, and
+      if absent on a ``-FP16`` pack (case-insensitive) falls back to the BF16
+      sibling ``<model_path_without_-FP16>/block_drafter/`` (also checking the
+      resolved parent sibling when ``model_path`` is a symlink).
     Returns ``None`` cleanly whenever disabled or absent.
     """
 
@@ -522,7 +533,7 @@ def resolve_block_drafter_path(
             return None
         if low not in _AUTO_VALUES:
             candidate = Path(val).expanduser()
-            if not candidate.exists() and not candidate.is_absolute():
+            if not candidate.exists() and not candidate.is_absolute() and model_path:
                 rel = Path(model_path).expanduser() / val
                 if rel.exists():
                     candidate = rel
@@ -532,9 +543,47 @@ def resolve_block_drafter_path(
                 return candidate.resolve()
             return None
 
-    default_dir = Path(model_path).expanduser() / DEFAULT_BLOCK_DRAFTER_SUBDIR
+    if not model_path:
+        return None
+    model_dir = Path(model_path).expanduser()
+    default_dir = model_dir / DEFAULT_BLOCK_DRAFTER_SUBDIR
     if default_dir.is_dir() and (default_dir / "config.json").is_file():
         return default_dir.resolve()
+
+    bases: list[Path] = [model_dir]
+    if model_dir.is_symlink():
+        try:
+            resolved_model_dir = model_dir.resolve()
+        except OSError:
+            resolved_model_dir = None
+        if resolved_model_dir is not None and resolved_model_dir != model_dir:
+            bases.append(resolved_model_dir)
+
+    seen_siblings: set[Path] = set()
+    for base in bases:
+        name = base.name
+        if not name.lower().endswith(_FP16_PACK_SUFFIX):
+            continue
+        stem = name[: -len(_FP16_PACK_SUFFIX)]
+        if not stem:
+            continue
+        sibling_dir = base.parent / stem / DEFAULT_BLOCK_DRAFTER_SUBDIR
+        if sibling_dir in seen_siblings:
+            continue
+        seen_siblings.add(sibling_dir)
+        if sibling_dir.is_dir() and (sibling_dir / "config.json").is_file():
+            resolved = sibling_dir.resolve()
+            log_key = (str(model_dir), str(resolved))
+            if log_key not in _SIBLING_DRAFTER_LOGGED:
+                _SIBLING_DRAFTER_LOGGED.add(log_key)
+                import logging
+
+                logging.getLogger(__name__).info(
+                    "[mtplx] block_drafter missing in %s; resolved BF16 sibling drafter %s",
+                    model_dir,
+                    resolved,
+                )
+            return resolved
     return None
 
 
@@ -848,6 +897,36 @@ def _verify_site(rt: Any, *, is_widened: bool) -> ReplaySite:
     return site
 
 
+def _resolve_round_split() -> int:
+    """Resolve commit split interval (launches per CB) for ``block_draft.round``.
+
+    Reads ``MTPLX_BLOCK_DRAFT_ROUND_SPLIT`` (``0`` disables splitting into one
+    command buffer). Unset, non-integer, negative, or out-of-range values fail
+    safe to ``DEFAULT_ROUND_SPLIT`` (128).
+    """
+
+    raw = (os.environ.get(ROUND_SPLIT_ENV) or "").strip()
+    if not raw:
+        return DEFAULT_ROUND_SPLIT
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_ROUND_SPLIT
+    if value < 0 or value > 0x7FFFFFFF:
+        return DEFAULT_ROUND_SPLIT
+    return value
+
+
+def _ensure_round_spin_lead(site: ReplaySite) -> None:
+    """Configure low-jitter spin-lead wait once the site's native engine exists."""
+
+    eng = getattr(site, "_engine", None)
+    if eng is None:
+        eng = _engine_runtime._ENGINE
+    if eng is not None and not getattr(eng, "_mtplx_qwen4_spin_configured", False):
+        _sites_qwen4.ensure_spin_lead(eng)
+
+
 def _round_site(
     rt: Any,
     drafter_rt: FastBlockDrafterRuntime,
@@ -864,6 +943,7 @@ def _round_site(
     key = id(drafter_rt)
     existing = sites.get(key)
     if existing is not None:
+        _ensure_round_spin_lead(existing)
         return existing
     load_early()
     try:
@@ -924,11 +1004,12 @@ def _round_site(
     site = ReplaySite(
         ROUND_SITE,
         output_names=output_name,
-        split=0,
+        split=_resolve_round_split(),
         settle_copies=True,
     )
     site.pin_from(pins)
     site.pin_before_each_recording(live_pins)
+    _ensure_round_spin_lead(site)
     sites[key] = site
     _engine_sites.SITES.add(site)
     return site
@@ -4349,6 +4430,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         if site is not None and not site.declined() and host["capture_schema"] is not None:
             quiet = self._verify_is_quiet(site, committed_tokens, family, geometry=geometry)
             if site.plan(geometry, quiet=quiet, family=family):
+                _ensure_round_spin_lead(site)
                 first_state_out = 5 + int(host["capture_leaf_count"])
                 wkey = (width, first_input, first_state_out)
                 windows = self._round_windows_cache.get(wkey)
@@ -4636,6 +4718,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         if site is not None and not site.declined() and host["capture_schema"] is not None:
             quiet = self._verify_is_quiet(site, committed_tokens, family, geometry=geometry)
             if site.plan(geometry, quiet=quiet, family=family):
+                _ensure_round_spin_lead(site)
                 first_state_out = 4 + int(host["capture_leaf_count"])
                 wkey = (width, 8, first_state_out)
                 windows = self._round_windows_cache.get(wkey)

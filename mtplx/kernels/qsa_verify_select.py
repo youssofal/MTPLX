@@ -1649,18 +1649,22 @@ class _ProbeBank:
         return mx.swapaxes(self.pooled.astype(mx.float32), 1, 2)[:, None][..., :nb]
 
 
-def _probe_inputs(indexer: Any, rows: int, blocks: int, seed: int, ties: bool):
+def _probe_inputs(indexer: Any, rows: int, blocks: int, seed: int, ties: bool, dtype: Any = None):
+    if dtype is None:
+        from mtplx.kernels import gdn_conv_norm
+
+        dtype = gdn_conv_norm.gdn_probe_dtypes()[0]
     key = mx.random.key(seed)
     k1, k2 = mx.random.split(key, 2)
     dim = int(indexer.head_dim)
-    pooled = mx.random.normal((1, blocks, dim), key=k1).astype(mx.bfloat16)
-    q = mx.random.normal((1, rows, int(indexer.n_heads), dim), key=k2).astype(mx.bfloat16)
+    pooled = mx.random.normal((1, blocks, dim), key=k1).astype(dtype)
+    q = mx.random.normal((1, rows, int(indexer.n_heads), dim), key=k2).astype(dtype)
     if ties:
         # Blocks whose every head-dot is negative relu-score exactly 0.0; a
         # run of them makes the top-k cut fall inside a tie.
         pooled = mx.concatenate([-mx.abs(pooled[:, : blocks // 2]) , pooled[:, blocks // 2 :]], axis=1)
         q = mx.abs(q)
-    raw = mx.zeros((1, blocks * int(indexer.ratio), dim), dtype=mx.bfloat16)
+    raw = mx.zeros((1, blocks * int(indexer.ratio), dim), dtype=dtype)
     mx.eval(pooled, q, raw)
     return q, pooled, raw
 

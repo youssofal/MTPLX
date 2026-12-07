@@ -220,6 +220,90 @@ def _inline_w8a8_ref_np(
     return acc
 
 
+def _compile_metal_offline_ir(source: str, std: str) -> tuple[int, str, str]:
+    proc = subprocess.run(
+        [
+            "xcrun",
+            "-sdk",
+            "macosx",
+            "metal",
+            f"-std={std}",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-S",
+            "-emit-llvm",
+            "-x",
+            "metal",
+            "-",
+            "-o",
+            "-",
+        ],
+        input=source,
+        text=True,
+        capture_output=True,
+        timeout=30.0,
+        check=False,
+    )
+    return proc.returncode, proc.stdout, proc.stderr.strip()
+
+
+def _unpack_u8_from_u32_np(w_u32: np.ndarray) -> np.ndarray:
+    """Unpack little-endian uint8 lanes matching Metal ``as_type<uchar4>``."""
+
+    w = np.asarray(w_u32, dtype=np.uint32)
+    lanes = np.stack(
+        [
+            (w >> 0) & 0xFF,
+            (w >> 8) & 0xFF,
+            (w >> 16) & 0xFF,
+            (w >> 24) & 0xFF,
+        ],
+        axis=-1,
+    ).astype(np.uint8)
+    return lanes.reshape(*w.shape[:-1], w.shape[-1] * 4)
+
+
+def _dequant_affine8_f32_np(
+    w_u32: mx.array, scales: mx.array, biases: mx.array, *, group_size: int
+) -> np.ndarray:
+    """Exact float32 affine 8-bit dequant ``q * float32(sc) + float32(bi)``."""
+
+    q = _unpack_u8_from_u32_np(np.array(w_u32)).astype(np.float32)
+    sc = np.array(scales.astype(mx.float32))
+    bi = np.array(biases.astype(mx.float32))
+    lead = q.shape[:-1]
+    k = q.shape[-1]
+    ng = k // group_size
+    return (q.reshape(*lead, ng, group_size) * sc[..., None] + bi[..., None]).reshape(*lead, k)
+
+
+def _dequant_affine8_staged_np(
+    w_u32: mx.array,
+    scales: mx.array,
+    biases: mx.array,
+    *,
+    group_size: int,
+    stage_dtype: Any,
+) -> np.ndarray:
+    """Mirror staged NAX unpack for ``half`` (FP16) and native ``bfloat`` (BF16)."""
+
+    q = _unpack_u8_from_u32_np(np.array(w_u32)).astype(np.float32)
+    if stage_dtype == mx.float16:
+        sc = np.array(scales.astype(mx.float16).astype(mx.float32))
+        bi = np.array(biases.astype(mx.float16).astype(mx.float32))
+    elif stage_dtype == mx.bfloat16:
+        sc = np.array(scales.astype(mx.float32))
+        bi = np.array(biases.astype(mx.float32))
+    else:
+        raise ValueError(f"unsupported stage_dtype {stage_dtype!r}")
+    lead = q.shape[:-1]
+    k = q.shape[-1]
+    ng = k // group_size
+    val = (q.reshape(*lead, ng, group_size) * sc[..., None] + bi[..., None]).reshape(*lead, k)
+    return np.array(mx.array(val, dtype=mx.float32).astype(stage_dtype).astype(mx.float32))
+
+
 def _silu_np(g: np.ndarray) -> np.ndarray:
     out = np.empty_like(g, dtype=np.float32)
     mask = g < -88.0
@@ -445,15 +529,37 @@ def test_serves_and_gate_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _snax.serves(8, **{**base, "dtype": mx.float32}) is False
     assert _snax.serves(8, **{**base, "dtype": mx.int8}) is False
 
-    # routed_mode / bits / group combinations
+    # routed_mode / bits / group combinations (including affine 8b/g32 and 8b/g64!)
     assert _snax.serves(8, **{**base, "routed_mode": "lut4_lm", "routed_bits": 4, "routed_group": 32}) is True
     assert _snax.serves(8, **{**base, "routed_mode": "lut4_lm", "routed_bits": 4, "routed_group": 64}) is False
     assert _snax.serves(8, **{**base, "routed_mode": "lut4_lm", "routed_bits": 8, "routed_group": 32}) is False
-    assert _snax.serves(8, **{**base, "routed_mode": "affine", "routed_bits": 4, "routed_group": 32}) is True
-    assert _snax.serves(8, **{**base, "routed_mode": "affine", "routed_bits": 4, "routed_group": 64}) is True
-    assert _snax.serves(8, **{**base, "routed_mode": "affine", "routed_bits": 8, "routed_group": 64}) is False
-    assert _snax.serves(8, **{**base, "routed_mode": "affine", "routed_bits": 4, "routed_group": 128}) is False
+    for rb in (4, 8):
+        for rg in (32, 64):
+            assert _snax.serves(8, **{**base, "routed_mode": "affine", "routed_bits": rb, "routed_group": rg}) is True
+    for bad_rb in (2, 3, 6, 16):
+        assert _snax.serves(8, **{**base, "routed_mode": "affine", "routed_bits": bad_rb, "routed_group": 64}) is False
+    for bad_rg in (16, 48, 128):
+        assert _snax.serves(8, **{**base, "routed_mode": "affine", "routed_bits": 4, "routed_group": bad_rg}) is False
+        assert _snax.serves(8, **{**base, "routed_mode": "affine", "routed_bits": 8, "routed_group": bad_rg}) is False
     assert _snax.serves(8, **{**base, "routed_mode": "unknown"}) is False
+
+    # Full 8b/g64 and 8b/g32 affine (gate_up + down) at M >= 9 for BOTH BF16 and FP16
+    for dt in (mx.bfloat16, mx.float16):
+        for m in (9, 12, 16):
+            for grp in (32, 64):
+                assert _snax.serves(
+                    m,
+                    **{
+                        **base,
+                        "routed_mode": "affine",
+                        "routed_bits": 8,
+                        "routed_group": grp,
+                        "down_mode": "affine",
+                        "down_bits": 8,
+                        "down_group": grp,
+                        "dtype": dt,
+                    },
+                ) is True
 
     # down_mode / bits / group combinations (including affine 8b/g64 mixed layer layout!)
     assert _snax.serves(8, **{**base, "down_mode": "lut4_lm", "down_bits": 4, "down_group": 32}) is True
@@ -479,6 +585,19 @@ def test_serves_and_gate_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
 
     # Explicit kill switch MTPLX_MOE_STAGED_NAX=0
     monkeypatch.delenv(nax_detect.FORCE_FALLBACK_ENV, raising=False)
+    monkeypatch.setenv(_snax.ENV_MOE_STAGED_NAX, "0")
+    assert _snax.enabled() is False
+    assert _snax.enabled(smode=True) is False
+
+    # Strict S-Mode gate: even with available()=True and MTPLX_MOE_STAGED_NAX=1,
+    # enabled() stays False unless smode=True or _smode_active() is True.
+    monkeypatch.setattr(_snax, "available", lambda: True)
+    monkeypatch.setattr(_snax, "_smode_active", lambda: False)
+    monkeypatch.setenv(_snax.ENV_MOE_STAGED_NAX, "1")
+    assert _snax.enabled() is False
+    assert _snax.enabled(smode=True) is True
+    monkeypatch.setattr(_snax, "_smode_active", lambda: True)
+    assert _snax.enabled() is True
     monkeypatch.setenv(_snax.ENV_MOE_STAGED_NAX, "0")
     assert _snax.enabled() is False
     assert _snax.enabled(smode=True) is False
@@ -531,6 +650,40 @@ def test_input_validation_and_zero_silent_cpu_fallback() -> None:
             x, gu_w, gu_s, None, ue, po, pi, nu,
             top_k=tk, inter=ni, mode="lut4_lm", bits=4, group_size=32,
         )
+
+    # gate_up affine 8b/g64 and 8b/g32 shape/bias validation + fail-closed CPU guard
+    gu_w8 = mx.zeros((1, 2 * ni, h // 4), dtype=mx.uint32)
+    for dt in (mx.bfloat16, mx.float16):
+        xd = mx.zeros((m, h), dtype=dt)
+        other_dt = mx.float16 if dt == mx.bfloat16 else mx.bfloat16
+        for gs in (32, 64):
+            s8 = mx.zeros((1, 2 * ni, h // gs), dtype=dt)
+            b8 = mx.zeros((1, 2 * ni, h // gs), dtype=dt)
+            # Reject 4b packed width (h // 8) when bits=8 requested
+            with pytest.raises(ValueError):
+                _snax.moe_staged_nax_gate_up_glu(
+                    xd, gu_w, s8, b8, ue, po, pi, nu,
+                    top_k=tk, inter=ni, mode="affine", bits=8, group_size=gs,
+                )
+            # Reject missing biases
+            with pytest.raises(ValueError):
+                _snax.moe_staged_nax_gate_up_glu(
+                    xd, gu_w8, s8, None, ue, po, pi, nu,
+                    top_k=tk, inter=ni, mode="affine", bits=8, group_size=gs,
+                )
+            # Reject mismatched bias dtype
+            with pytest.raises(ValueError):
+                _snax.moe_staged_nax_gate_up_glu(
+                    xd, gu_w8, s8, mx.zeros((1, 2 * ni, h // gs), dtype=other_dt),
+                    ue, po, pi, nu,
+                    top_k=tk, inter=ni, mode="affine", bits=8, group_size=gs,
+                )
+            # Valid [:1] 8b view fails closed on CPU (zero silent fallback)
+            with pytest.raises(RuntimeError):
+                _snax.moe_staged_nax_gate_up_glu(
+                    xd, gu_w8, s8, b8, ue, po, pi, nu,
+                    top_k=tk, inter=ni, mode="affine", bits=8, group_size=gs,
+                )
 
     # down rejects use_int8_nax=True on non-affine-8b/g64, bad accumulate, bad biases
     hg = mx.zeros((p, ni), dtype=mx.float16)
@@ -700,6 +853,20 @@ def test_serves_shared_and_validation() -> None:
         )
 
 
+    # Valid routed affine 8b/g64 [:1] view + shared 8b/g64 fails closed on CPU
+    with pytest.raises(RuntimeError):
+        _snax.moe_staged_nax_gate_up_glu_shared(
+            sx,
+            mx.zeros((1, 2 * ni, h // 4), dtype=mx.uint32),
+            mx.zeros((1, 2 * ni, h // 64), dtype=mx.bfloat16),
+            mx.zeros((1, 2 * ni, h // 64), dtype=mx.bfloat16),
+            ue, po, pi, nu,
+            sx, sgu_w8, sgu_s64, sgu_b64,
+            top_k=tk, inter=ni, mode="affine", bits=8, group_size=64,
+            shared_bits=8, shared_group=64,
+        )
+
+
 def test_tg_memory_and_threadgroup_budgets() -> None:
     assert _snax.FWHT_THREADS <= 256 < _snax.MAX_M1_THREADS
     assert _snax.MOE_THREADS <= 256 < _snax.MAX_M1_THREADS
@@ -761,6 +928,134 @@ def test_inline_w8a8_math_cpu_exactness() -> None:
     assert np.all(np.isfinite(got_bad[0]))
 
 
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+@pytest.mark.parametrize("group_size", [32, 64])
+@pytest.mark.parametrize("shape", [(16, 256, 128, 8), (12, 192, 64, 4)])
+def test_affine_8bit_gate_up_and_down_cpu_ref(
+    dtype: Any, group_size: int, shape: tuple[int, int, int, int]
+) -> None:
+    """CPU reference verification for 8-bit affine gate_up + SwiGLU and down (FP16 & BF16)."""
+
+    m, h_dim, i_dim, tk = shape
+    e_cnt = 16
+    rng = np.random.default_rng(8800 + h_dim + group_size + (1 if dtype == mx.bfloat16 else 0))
+
+    gu_w, gu_s, gu_b = _pack_affine_random(
+        rng, e_cnt, 2 * i_dim, h_dim, bits=8, group_size=group_size, scale_dtype=dtype
+    )
+    dn_w, dn_s, dn_b = _pack_affine_random(
+        rng, e_cnt, h_dim, i_dim, bits=8, group_size=group_size, scale_dtype=dtype
+    )
+    assert tuple(gu_w.shape) == (e_cnt, 2 * i_dim, h_dim // 4)
+    assert tuple(gu_s.shape) == (e_cnt, 2 * i_dim, h_dim // group_size)
+
+    # Verify exact little-endian uchar4 lane unpack matches MLX dequantize in float32.
+    gu_f32 = _dequant_affine8_f32_np(gu_w, gu_s, gu_b, group_size=group_size)
+    gu_mlx_f32 = np.array(
+        mx.dequantize(
+            gu_w, gu_s.astype(mx.float32), gu_b.astype(mx.float32),
+            group_size=group_size, bits=8, mode="affine",
+        )
+    )
+    assert np.allclose(gu_f32, gu_mlx_f32, rtol=1e-6, atol=1e-7)
+
+    gu_stage = _dequant_affine8_staged_np(
+        gu_w, gu_s, gu_b, group_size=group_size, stage_dtype=dtype
+    )
+    dn_f32 = _dequant_affine8_f32_np(dn_w, dn_s, dn_b, group_size=group_size)
+    dn_stage = _dequant_affine8_staged_np(
+        dn_w, dn_s, dn_b, group_size=group_size, stage_dtype=dtype
+    )
+
+    eids = _make_mixed_multiplicity_routing(m, tk, e_cnt, seed=400 + m + group_size)
+    ue, po, pi, nu = _build_csr_from_expert_ids(eids)
+    ue_np, po_np, pi_np, nu_n = np.array(ue), np.array(po), np.array(pi), int(np.array(nu)[0])
+    x = mx.array((rng.standard_normal((m, h_dim)) * 0.6).astype(np.float32)).astype(dtype)
+    xf = np.array(x.astype(mx.float32))
+    q_u8 = _unpack_u8_from_u32_np(np.array(gu_w)).astype(np.float32)
+    sc_f = np.array(gu_s.astype(mx.float32))
+    bi_f = np.array(gu_b.astype(mx.float32))
+    ng = h_dim // group_size
+
+    # Verify CSR column-dot factored formula: sum_g (sc * (x_g . q_g) + bi * sum(x_g)).
+    col_ref = np.empty((m * tk, i_dim), dtype=np.float32)
+    true_hg = np.empty((m * tk, i_dim), dtype=np.float32)
+    stage_hg = np.empty((m * tk, i_dim), dtype=np.float32)
+    true_dn = np.empty((m * tk, h_dim), dtype=np.float32)
+    stage_dn = np.empty((m * tk, h_dim), dtype=np.float32)
+    for g_i in range(nu_n):
+        eid = int(ue_np[g_i])
+        for pos in range(int(po_np[g_i]), int(po_np[g_i + 1])):
+            rr = int(pi_np[pos]) // tk
+            xr = xf[rr]
+            xg = xr.reshape(ng, group_size)
+            qg = q_u8[eid].reshape(2 * i_dim, ng, group_size)
+            dots = np.einsum("gk,ngk->ng", xg, qg)
+            xsum = np.sum(xg, axis=-1)[None, :]
+            gv_col = np.sum(sc_f[eid] * dots + bi_f[eid] * xsum, axis=-1)
+            col_ref[pos] = _silu_np(gv_col[:i_dim]) * gv_col[i_dim:]
+
+            gv_t = xr @ gu_f32[eid].T
+            true_hg[pos] = _silu_np(gv_t[:i_dim]) * gv_t[i_dim:]
+            gv_s = xr @ gu_stage[eid].T
+            act_s = _silu_np(gv_s[:i_dim]) * gv_s[i_dim:]
+            stage_hg[pos] = np.array(mx.array(act_s).astype(dtype).astype(mx.float32))
+
+            p_out = int(pi_np[pos])
+            true_dn[p_out] = true_hg[pos] @ dn_f32[eid].T
+            stage_dn[p_out] = np.array(
+                mx.array(stage_hg[pos] @ dn_stage[eid].T).astype(dtype).astype(mx.float32)
+            )
+
+    col_rel = float(np.linalg.norm(col_ref - true_hg) / (np.linalg.norm(true_hg) + 1e-12))
+    assert col_rel < 1e-5, f"col_dot rel_l2={col_rel}"
+
+    max_rel = 0.008 if dtype == mx.bfloat16 else 0.002
+    min_cos = 0.9999 if dtype == mx.bfloat16 else 0.99999
+    for tag, got, ref in (("gate_up", stage_hg, true_hg), ("down", stage_dn, true_dn)):
+        rel = float(np.linalg.norm(got - ref) / (np.linalg.norm(ref) + 1e-12))
+        cos = float(np.sum(got * ref) / (np.linalg.norm(got) * np.linalg.norm(ref) + 1e-12))
+        assert rel < max_rel, f"{tag} rel_l2={rel} >= {max_rel}"
+        assert cos > min_cos, f"{tag} cos={cos} <= {min_cos}"
+
+
+def test_affine_8bit_bf16_native_avoids_half_overflow_and_underflow() -> None:
+    """Native bfloat staging stays finite > 65504 and accurate on sub-half-normal 8b scales."""
+
+    rng = np.random.default_rng(9123)
+    m, k, n, gs = 16, 256, 128, 64
+
+    # 1. Outlier activation exceeding FP16 max (65504)
+    x_np = (rng.standard_normal((m, k)) * 0.5).astype(np.float32)
+    x_np[0, 7] = 80000.0
+    x_bf = mx.array(x_np).astype(mx.bfloat16)
+    wq, sc, bi = _pack_affine_2d_random(rng, n, k, bits=8, group_size=gs, scale_dtype=mx.bfloat16)
+    w_f32 = _dequant_affine8_f32_np(wq, sc, bi, group_size=gs)
+    w_bf = _dequant_affine8_staged_np(wq, sc, bi, group_size=gs, stage_dtype=mx.bfloat16)
+    xf = np.array(x_bf.astype(mx.float32))
+    ref_out = xf @ w_f32.T
+    got_bf = xf @ w_bf.T
+    assert np.all(np.isfinite(got_bf))
+    cos_out = float(np.sum(got_bf * ref_out) / (np.linalg.norm(got_bf) * np.linalg.norm(ref_out)))
+    assert cos_out > 0.9999, f"outlier cos={cos_out}"
+    # Confirm half downcast would have overflowed on the same input.
+    assert not np.all(np.isfinite(np.array(x_bf.astype(mx.float16).astype(mx.float32))))
+
+    # 2. Tiny weights whose 8-bit affine scales fall below FP16 min normal (6.1e-5)
+    w_tiny = mx.array((rng.standard_normal((n, k)) * 1e-4).astype(np.float32)).astype(mx.bfloat16)
+    wt_q, wt_s, wt_b = mx.quantize(w_tiny, group_size=gs, bits=8, mode="affine")
+    assert float(np.max(np.abs(np.array(wt_s.astype(mx.float32))))) < 6.1e-5
+    wt_f32 = _dequant_affine8_f32_np(wt_q, wt_s, wt_b, group_size=gs)
+    wt_bf = _dequant_affine8_staged_np(wt_q, wt_s, wt_b, group_size=gs, stage_dtype=mx.bfloat16)
+    x_unit = np.array(mx.array(rng.standard_normal((m, k)).astype(np.float32)).astype(mx.bfloat16).astype(mx.float32))
+    ref_t = x_unit @ wt_f32.T
+    got_t = x_unit @ wt_bf.T
+    rel_t = float(np.linalg.norm(got_t - ref_t) / (np.linalg.norm(ref_t) + 1e-12))
+    cos_t = float(np.sum(got_t * ref_t) / (np.linalg.norm(got_t) * np.linalg.norm(ref_t)))
+    assert rel_t < 0.005, f"tiny-scale rel_l2={rel_t}"
+    assert cos_t > 0.9999, f"tiny-scale cos={cos_t}"
+
+
 def _all_metal_compile_cases() -> list[tuple[str, str]]:
     cases: list[tuple[str, str]] = [
         # 1. fwht32_prerotate
@@ -795,6 +1090,35 @@ def _all_metal_compile_cases() -> list[tuple[str, str]]:
         ("gu_aff4_g64_fp16_h32", _snax.standalone_gate_up_glu_metal(
             2560, 640, 10, mode="affine", bits=4, group_size=64,
             x_dtype=mx.float16, out_h32=True, has_out_h32_signs=True, stream_hint=False,
+        )),
+        ("gu_aff8_g64_bf16", _snax.standalone_gate_up_glu_metal(
+            2048, 512, 8, mode="affine", bits=8, group_size=64,
+            x_dtype=mx.bfloat16, out_h32=False, stream_hint=True,
+        )),
+        ("gu_aff8_g64_fp16", _snax.standalone_gate_up_glu_metal(
+            2048, 512, 8, mode="affine", bits=8, group_size=64,
+            x_dtype=mx.float16, out_h32=False, stream_hint=True,
+        )),
+        ("gu_aff8_g32_bf16_h32sg", _snax.standalone_gate_up_glu_metal(
+            2048, 512, 8, mode="affine", bits=8, group_size=32,
+            x_dtype=mx.bfloat16, out_h32=True, has_out_h32_signs=True, stream_hint=False,
+        )),
+        ("gu_aff8_g32_fp16_h32", _snax.standalone_gate_up_glu_metal(
+            2560, 640, 10, mode="affine", bits=8, group_size=32,
+            x_dtype=mx.float16, out_h32=True, has_out_h32_signs=False, stream_hint=True,
+        )),
+        ("gu_aff8_g64_bf16_k192_tail", _snax.standalone_gate_up_glu_metal(
+            192, 64, 4, mode="affine", bits=8, group_size=64,
+            x_dtype=mx.bfloat16, out_h32=False, stream_hint=True,
+        )),
+        ("gu_aff8_g32_fp16_k64_min", _snax.standalone_gate_up_glu_metal(
+            64, 64, 2, mode="affine", bits=8, group_size=32,
+            x_dtype=mx.float16, out_h32=False, stream_hint=True,
+        )),
+        ("gu_aff8_g64_bf16_fp16sc", _snax.standalone_gate_up_glu_metal(
+            2048, 512, 8, mode="affine", bits=8, group_size=64,
+            x_dtype=mx.bfloat16, scale_dtype=mx.float16, out_dtype=mx.bfloat16,
+            out_h32=False, stream_hint=True,
         )),
         # 2b. gate_up_glu_shared (wave-1 group_idx==0 fused affine shared expert)
         ("gu_shared_lm4_bf16_sa8_g64_h32sg", _snax.standalone_gate_up_glu_shared_metal(
@@ -854,6 +1178,24 @@ def _all_metal_compile_cases() -> list[tuple[str, str]]:
             x_dtype=mx.bfloat16, shared_x_dtype=mx.bfloat16,
             out_h32=False, stream_hint=True,
         )),
+        ("gu_shared_aff8_g64_bf16_sa8_g64", _snax.standalone_gate_up_glu_shared_metal(
+            16, 2048, 512, 8, mode="affine", bits=8, group_size=64,
+            shared_bits=8, shared_group=64,
+            x_dtype=mx.bfloat16, shared_x_dtype=mx.bfloat16,
+            out_h32=False, stream_hint=True,
+        )),
+        ("gu_shared_aff8_g64_fp16_sa8_g64", _snax.standalone_gate_up_glu_shared_metal(
+            16, 2048, 512, 8, mode="affine", bits=8, group_size=64,
+            shared_bits=8, shared_group=64,
+            x_dtype=mx.float16, shared_x_dtype=mx.float16,
+            out_h32=False, stream_hint=True,
+        )),
+        ("gu_shared_aff8_g64_bf16_sa8_g32_mixed", _snax.standalone_gate_up_glu_shared_metal(
+            12, 2048, 512, 8, mode="affine", bits=8, group_size=64,
+            shared_bits=8, shared_group=32,
+            x_dtype=mx.bfloat16, shared_x_dtype=mx.float16,
+            out_h32=True, has_out_h32_signs=True, stream_hint=False,
+        )),
         # 3. down
         ("dn_lm4_gb_fp16_bf16", _snax.standalone_down_metal(
             2048, 512, 8, mode="lut4_lm", bits=4, group_size=32,
@@ -885,7 +1227,17 @@ def _all_metal_compile_cases() -> list[tuple[str, str]]:
             h_dtype=mx.float16, out_dtype=mx.float16, accumulate="grouped_buf",
             use_int8_nax=False, stream_hint=True,
         )),
-        ("dn_aff8_g64_half_gb", _snax.standalone_down_metal(
+        ("dn_aff8_g32_bf16_gb", _snax.standalone_down_metal(
+            2048, 512, 8, mode="affine", bits=8, group_size=32,
+            h_dtype=mx.bfloat16, out_dtype=mx.bfloat16, accumulate="grouped_buf",
+            use_int8_nax=False, stream_hint=True,
+        )),
+        ("dn_aff8_g64_fp16_gb", _snax.standalone_down_metal(
+            2048, 512, 8, mode="affine", bits=8, group_size=64,
+            h_dtype=mx.float16, out_dtype=mx.float16, accumulate="grouped_buf",
+            use_int8_nax=False, stream_hint=True,
+        )),
+        ("dn_aff8_g64_bf16_gb", _snax.standalone_down_metal(
             2048, 512, 8, mode="affine", bits=8, group_size=64,
             h_dtype=mx.bfloat16, out_dtype=mx.bfloat16, accumulate="grouped_buf",
             use_int8_nax=False, stream_hint=True,
@@ -922,6 +1274,87 @@ _METAL_CASES = _all_metal_compile_cases()
 def test_offline_metal_compile(std: str, case_name: str, source: str) -> None:
     rc, diag = _compile_metal_offline(source, std)
     assert rc == 0, f"{case_name} failed under -std={std} (rc={rc}):\n{diag}"
+
+
+@pytest.mark.parametrize(
+    "case_name,source,want_stage,want_unpack,want_sym",
+    [
+        (
+            "gu_aff8_g64_bf16",
+            _snax.standalone_gate_up_glu_metal(
+                2048, 512, 8, mode="affine", bits=8, group_size=64, x_dtype=mx.bfloat16
+            ),
+            "tensor<threadgroup bfloat,",
+            "mtplx_unpack_aff8_32_bfloat(",
+            "__tensorops_impl_matmul2d_op_run_cooperative_tg_b16_tg_b16_f32",
+        ),
+        (
+            "gu_aff8_g32_bf16",
+            _snax.standalone_gate_up_glu_metal(
+                2048, 512, 8, mode="affine", bits=8, group_size=32, x_dtype=mx.bfloat16
+            ),
+            "tensor<threadgroup bfloat,",
+            "mtplx_unpack_aff8_32_bfloat(",
+            "__tensorops_impl_matmul2d_op_run_cooperative_tg_b16_tg_b16_f32",
+        ),
+        (
+            "gu_aff8_g64_fp16",
+            _snax.standalone_gate_up_glu_metal(
+                2048, 512, 8, mode="affine", bits=8, group_size=64, x_dtype=mx.float16
+            ),
+            "tensor<threadgroup half,",
+            "mtplx_unpack_aff8_32_half(",
+            "__tensorops_impl_matmul2d_op_run_cooperative_tg_f16_tg_f16_f32",
+        ),
+        (
+            "gu_aff8_g32_fp16",
+            _snax.standalone_gate_up_glu_metal(
+                2048, 512, 8, mode="affine", bits=8, group_size=32, x_dtype=mx.float16
+            ),
+            "tensor<threadgroup half,",
+            "mtplx_unpack_aff8_32_half(",
+            "__tensorops_impl_matmul2d_op_run_cooperative_tg_f16_tg_f16_f32",
+        ),
+        (
+            "dn_aff8_g64_bf16",
+            _snax.standalone_down_metal(
+                2048, 512, 8, mode="affine", bits=8, group_size=64,
+                h_dtype=mx.bfloat16, out_dtype=mx.bfloat16, use_int8_nax=False,
+            ),
+            "tensor<threadgroup bfloat,",
+            "mtplx_unpack_aff8_32_bfloat(",
+            "__tensorops_impl_matmul2d_op_run_cooperative_tg_b16_tg_b16_f32",
+        ),
+        (
+            "dn_aff8_g64_fp16",
+            _snax.standalone_down_metal(
+                2048, 512, 8, mode="affine", bits=8, group_size=64,
+                h_dtype=mx.float16, out_dtype=mx.float16, use_int8_nax=False,
+            ),
+            "tensor<threadgroup half,",
+            "mtplx_unpack_aff8_32_half(",
+            "__tensorops_impl_matmul2d_op_run_cooperative_tg_f16_tg_f16_f32",
+        ),
+    ],
+    ids=[
+        "gu_aff8_g64_bf16",
+        "gu_aff8_g32_bf16",
+        "gu_aff8_g64_fp16",
+        "gu_aff8_g32_fp16",
+        "dn_aff8_g64_bf16",
+        "dn_aff8_g64_fp16",
+    ],
+)
+def test_offline_metal40_aff8_native_nax_intrinsics(
+    case_name: str, source: str, want_stage: str, want_unpack: str, want_sym: str
+) -> None:
+    """Prove BF16 8b emits native bfloat NAX matmul2d and FP16 8b emits native half."""
+
+    assert want_stage in source, f"{case_name} missing {want_stage}"
+    assert want_unpack in source, f"{case_name} missing {want_unpack}"
+    rc, ir, err = _compile_metal_offline_ir(source, "metal4.0")
+    assert rc == 0, f"{case_name} IR compile failed (rc={rc}):\n{err}"
+    assert want_sym in ir, f"{case_name} missing AIR intrinsic {want_sym}"
 
 
 def test_law4_and_msl_hygiene() -> None:
@@ -1078,10 +1511,16 @@ def _run_gpu_parity() -> int:
     dn_lm4_w, dn_lm4_s = _pack_lm4_random(rng, e_cnt, h_dim, i_dim, scale_dtype=mx.bfloat16)
     gu_a4_32 = _pack_affine_random(rng, e_cnt, 2 * i_dim, h_dim, bits=4, group_size=32, scale_dtype=mx.bfloat16)
     gu_a4_64 = _pack_affine_random(rng, e_cnt, 2 * i_dim, h_dim, bits=4, group_size=64, scale_dtype=mx.float16)
+    gu_a8_32_bf = _pack_affine_random(rng, e_cnt, 2 * i_dim, h_dim, bits=8, group_size=32, scale_dtype=mx.bfloat16)
+    gu_a8_32_fp = _pack_affine_random(rng, e_cnt, 2 * i_dim, h_dim, bits=8, group_size=32, scale_dtype=mx.float16)
+    gu_a8_64_bf = _pack_affine_random(rng, e_cnt, 2 * i_dim, h_dim, bits=8, group_size=64, scale_dtype=mx.bfloat16)
+    gu_a8_64_fp = _pack_affine_random(rng, e_cnt, 2 * i_dim, h_dim, bits=8, group_size=64, scale_dtype=mx.float16)
     dn_a4_32 = _pack_affine_random(rng, e_cnt, h_dim, i_dim, bits=4, group_size=32, scale_dtype=mx.bfloat16)
     dn_a4_64 = _pack_affine_random(rng, e_cnt, h_dim, i_dim, bits=4, group_size=64, scale_dtype=mx.float16)
     dn_a8_32 = _pack_affine_random(rng, e_cnt, h_dim, i_dim, bits=8, group_size=32, scale_dtype=mx.float16)
+    dn_a8_32_bf = _pack_affine_random(rng, e_cnt, h_dim, i_dim, bits=8, group_size=32, scale_dtype=mx.bfloat16)
     dn_a8_64 = _pack_affine_random(rng, e_cnt, h_dim, i_dim, bits=8, group_size=64, scale_dtype=mx.bfloat16)
+    dn_a8_64_fp = _pack_affine_random(rng, e_cnt, h_dim, i_dim, bits=8, group_size=64, scale_dtype=mx.float16)
     gu_signs = mx.array(rng.choice(np.array([-1, 1], dtype=np.int8), size=(h_dim,)), dtype=mx.int8)
     dn_signs = mx.array(rng.choice(np.array([-1, 1], dtype=np.int8), size=(i_dim,)), dtype=mx.int8)
     mx.eval(gu_lm4_w, gu_lm4_s, dn_lm4_w, dn_lm4_s, gu_signs, dn_signs)
@@ -1091,10 +1530,17 @@ def _run_gpu_parity() -> int:
     dn_lm4_f32 = np.array(_mgv._dequant_lm4_subset_f32(dn_lm4_w, dn_lm4_s, 32))
     gu_a4_32_f32 = np.array(mx.dequantize(*gu_a4_32, group_size=32, bits=4).astype(mx.float32))
     gu_a4_64_f32 = np.array(mx.dequantize(*gu_a4_64, group_size=64, bits=4).astype(mx.float32))
+    gu_a8_32_bf_f32 = _dequant_affine8_f32_np(*gu_a8_32_bf, group_size=32)
+    gu_a8_32_fp_f32 = _dequant_affine8_f32_np(*gu_a8_32_fp, group_size=32)
+    gu_a8_64_bf_f32 = _dequant_affine8_f32_np(*gu_a8_64_bf, group_size=64)
+    gu_a8_64_fp_f32 = _dequant_affine8_f32_np(*gu_a8_64_fp, group_size=64)
     dn_a4_32_f32 = np.array(mx.dequantize(*dn_a4_32, group_size=32, bits=4).astype(mx.float32))
     dn_a4_64_f32 = np.array(mx.dequantize(*dn_a4_64, group_size=64, bits=4).astype(mx.float32))
     dn_a8_32_f32 = np.array(mx.dequantize(*dn_a8_32, group_size=32, bits=8).astype(mx.float32))
+    dn_a8_32_bf_f32 = _dequant_affine8_f32_np(*dn_a8_32_bf, group_size=32)
     dn_a8_64_f32 = np.array(mx.dequantize(*dn_a8_64, group_size=64, bits=8).astype(mx.float32))
+    dn_a8_64_bf_exact = _dequant_affine8_f32_np(*dn_a8_64, group_size=64)
+    dn_a8_64_fp_f32 = _dequant_affine8_f32_np(*dn_a8_64_fp, group_size=64)
 
     # 2. Mixed multiplicity parity across M in (2, 4, 6, 8, 12, 16)
     for m in (2, 4, 6, 8, 12, 16):
@@ -1235,6 +1681,83 @@ def _run_gpu_parity() -> int:
         _check_metrics(f"m{m}_aff8_g64_i8_gb_vs_f32", np.array(yd_8_i8_gb.astype(mx.float32)), ref_8_gb, max_abs_tol=0.08, min_cos=0.999, max_rel_rmse=0.025)
         _check_metrics(f"m{m}_aff8_g64_i8_atomic_vs_f32", np.array(yd_8_i8_at), ref_8_sum, max_abs_tol=0.05, min_cos=0.999, max_rel_rmse=0.025)
 
+        # (e) Opt-Quality affine 8b/g64 gate_up + down chained (BF16 native bfloat & FP16 half, [:1] views)
+        for tag, x_cur, x_cur_f, gu_p, gu_ref, dn_p, dn_ref, dt_cur, tol_abs, tol_cos, tol_rel in (
+            ("bf16", x_bf, xb_f32, gu_a8_64_bf, gu_a8_64_bf_f32, dn_a8_64, dn_a8_64_bf_exact, mx.bfloat16, 0.04, 0.9995, 0.015),
+            ("fp16", x_fp, xf_f32, gu_a8_64_fp, gu_a8_64_fp_f32, dn_a8_64_fp, dn_a8_64_fp_f32, mx.float16, 0.02, 0.9999, 0.005),
+        ):
+            hg_8 = _snax.moe_staged_nax_gate_up_glu(
+                x_cur,
+                _mgv.one_expert_view(gu_p[0]),
+                _mgv.one_expert_view(gu_p[1]),
+                _mgv.one_expert_view(gu_p[2]),
+                ue, po, pi, nu,
+                top_k=tk, inter=i_dim, mode="affine", bits=8, group_size=64, out_dtype=dt_cur,
+            )
+            yd_8_gb = _snax.moe_staged_nax_down(
+                hg_8,
+                _mgv.one_expert_view(dn_p[0]),
+                _mgv.one_expert_view(dn_p[1]),
+                _mgv.one_expert_view(dn_p[2]),
+                ue, po, pi, nu, scores,
+                rows=m, top_k=tk, hidden=h_dim, mode="affine", bits=8, group_size=64,
+                out_dtype=dt_cur, accumulate="grouped_buf", use_int8_nax=False,
+            )
+            yd_8_at = _snax.moe_staged_nax_down(
+                hg_8,
+                _mgv.one_expert_view(dn_p[0]),
+                _mgv.one_expert_view(dn_p[1]),
+                _mgv.one_expert_view(dn_p[2]),
+                ue, po, pi, nu, scores,
+                rows=m, top_k=tk, hidden=h_dim, mode="affine", bits=8, group_size=64,
+                out_dtype=mx.float32, accumulate="atomic", use_int8_nax=False,
+            )
+            mx.eval(hg_8, yd_8_gb, yd_8_at)
+            ref_gb8 = np.empty((m, tk, h_dim), dtype=np.float32)
+            for r in range(m):
+                for k_s in range(tk):
+                    e_id = int(eids[r, k_s])
+                    gv = x_cur_f[r] @ gu_ref[e_id].T
+                    act = _silu_np(gv[:i_dim]) * gv[i_dim:]
+                    ref_gb8[r, k_s] = act @ dn_ref[e_id].T
+            ref_sum8 = np.sum(ref_gb8 * sc_np[:, :, None], axis=1)
+            _check_metrics(f"m{m}_aff8_g64_{tag}_gb_view1", np.array(yd_8_gb.astype(mx.float32)), ref_gb8, max_abs_tol=tol_abs, min_cos=tol_cos, max_rel_rmse=tol_rel)
+            _check_metrics(f"m{m}_aff8_g64_{tag}_at_view1", np.array(yd_8_at), ref_sum8, max_abs_tol=tol_abs, min_cos=tol_cos, max_rel_rmse=tol_rel)
+
+        # (f) affine 8b/g32 gate_up (BF16 with out_h32 + signs, FP16 plain) & BF16 down
+        hg_8_32_bf = _snax.moe_staged_nax_gate_up_glu(
+            x_bf, *gu_a8_32_bf, ue, po, pi, nu,
+            top_k=tk, inter=i_dim, mode="affine", bits=8, group_size=32,
+            out_h32=True, out_h32_signs=dn_signs, out_dtype=mx.bfloat16,
+        )
+        yd_8_32_bf = _snax.moe_staged_nax_down(
+            hg_8_32_bf, *dn_a8_32_bf, ue, po, pi, nu, scores,
+            rows=m, top_k=tk, hidden=h_dim, mode="affine", bits=8, group_size=32,
+            out_dtype=mx.bfloat16, accumulate="grouped_buf", use_int8_nax=False,
+        )
+        hg_8_32_fp = _snax.moe_staged_nax_gate_up_glu(
+            x_fp, *gu_a8_32_fp, ue, po, pi, nu,
+            top_k=tk, inter=i_dim, mode="affine", bits=8, group_size=32, out_dtype=mx.float16,
+        )
+        mx.eval(hg_8_32_bf, yd_8_32_bf, hg_8_32_fp)
+        ref_832_bf = np.empty((m, tk, h_dim), dtype=np.float32)
+        for r in range(m):
+            for k_s in range(tk):
+                e_id = int(eids[r, k_s])
+                gv = xb_f32[r] @ gu_a8_32_bf_f32[e_id].T
+                act = _silu_np(gv[:i_dim]) * gv[i_dim:]
+                act_rot = np.array(_mgv._fwht32_pre_f32(mx.array(act[None, :]), dn_signs))[0]
+                ref_832_bf[r, k_s] = act_rot @ dn_a8_32_bf_f32[e_id].T
+        ref_hg832_fp = np.empty((m * tk, i_dim), dtype=np.float32)
+        for g_idx in range(nu_int):
+            e_id = int(ue_np[g_idx])
+            for pos in range(int(po_np[g_idx]), int(po_np[g_idx + 1])):
+                rr = int(pi_np[pos]) // tk
+                gv = xf_f32[rr] @ gu_a8_32_fp_f32[e_id].T
+                ref_hg832_fp[pos] = _silu_np(gv[:i_dim]) * gv[i_dim:]
+        _check_metrics(f"m{m}_aff8_g32_bf16_h32_gb", np.array(yd_8_32_bf.astype(mx.float32)), ref_832_bf, max_abs_tol=0.05, min_cos=0.9995, max_rel_rmse=0.015)
+        _check_metrics(f"m{m}_aff8_g32_fp16_gu", np.array(hg_8_32_fp.astype(mx.float32)), ref_hg832_fp, max_abs_tol=0.02, min_cos=0.9999, max_rel_rmse=0.005)
+
     # 3. Non-128-multiple K=192 tail + column_max_rows=0 / 16 sweep
     m_t, h_t, i_t, tk_t = 12, 192, 192, 4
     eids_t = _make_mixed_multiplicity_routing(m_t, tk_t, 16, seed=999)
@@ -1258,6 +1781,79 @@ def _run_gpu_parity() -> int:
         max_abs_tol=0.05,
         min_cos=0.9995,
         max_rel_rmse=0.01,
+    )
+    for tag, dt_t, tol_abs, tol_cos, tol_rel in (
+        ("bf16", mx.bfloat16, 0.04, 0.9995, 0.012),
+        ("fp16", mx.float16, 0.02, 0.9999, 0.005),
+    ):
+        gu8_t = _pack_affine_random(rng, 16, 2 * i_t, h_t, bits=8, group_size=64, scale_dtype=dt_t)
+        x8_t = mx.array(rng.standard_normal((m_t, h_t)).astype(np.float32) * 0.4).astype(dt_t)
+        mx.eval(x8_t)
+        o_cm0 = _snax.moe_staged_nax_gate_up_glu(
+            x8_t, *gu8_t, ue_t, po_t, pi_t, nu_t,
+            top_k=tk_t, inter=i_t, mode="affine", bits=8, group_size=64, column_max_rows=0,
+        )
+        o_cm16 = _snax.moe_staged_nax_gate_up_glu(
+            x8_t, *gu8_t, ue_t, po_t, pi_t, nu_t,
+            top_k=tk_t, inter=i_t, mode="affine", bits=8, group_size=64, column_max_rows=16,
+        )
+        mx.eval(o_cm0, o_cm16)
+        _check_metrics(
+            f"k192_aff8_g64_{tag}_cm0_vs_cm16",
+            np.array(o_cm0.astype(mx.float32)),
+            np.array(o_cm16.astype(mx.float32)),
+            max_abs_tol=tol_abs,
+            min_cos=tol_cos,
+            max_rel_rmse=tol_rel,
+        )
+
+    # 3b. Native BF16 range check: |x| > 65504 and sub-half-normal 8b scales stay finite & accurate
+    x_big_np = (rng.standard_normal((m_t, h_t)) * 0.2).astype(np.float32)
+    x_big_np[0, 3] = 80000.0
+    x_big = mx.array(x_big_np).astype(mx.bfloat16)
+    gu8_tiny_dense = mx.array((rng.standard_normal((16, 2 * i_t, h_t)) * 1e-5).astype(np.float32)).astype(mx.bfloat16)
+    gu8_tiny = mx.quantize(gu8_tiny_dense, group_size=64, bits=8, mode="affine")
+    dn8_tiny_dense = mx.array((rng.standard_normal((16, h_t, i_t)) * 1e-5).astype(np.float32)).astype(mx.bfloat16)
+    dn8_tiny = mx.quantize(dn8_tiny_dense, group_size=64, bits=8, mode="affine")
+    h_big_np = (rng.standard_normal((m_t * tk_t, i_t)) * 0.2).astype(np.float32)
+    h_big_np[0, 5] = 80000.0
+    h_big = mx.array(h_big_np).astype(mx.bfloat16)
+    scores_t = mx.full((m_t, tk_t), 1.0 / tk_t, dtype=mx.float32)
+    mx.eval(x_big, *gu8_tiny, *dn8_tiny, h_big, scores_t)
+    o_big_nax = _snax.moe_staged_nax_gate_up_glu(
+        x_big, *gu8_tiny, ue_t, po_t, pi_t, nu_t,
+        top_k=tk_t, inter=i_t, mode="affine", bits=8, group_size=64, column_max_rows=0,
+    )
+    o_big_col = _snax.moe_staged_nax_gate_up_glu(
+        x_big, *gu8_tiny, ue_t, po_t, pi_t, nu_t,
+        top_k=tk_t, inter=i_t, mode="affine", bits=8, group_size=64, column_max_rows=16,
+    )
+    d_big_nax = _snax.moe_staged_nax_down(
+        h_big, *dn8_tiny, ue_t, po_t, pi_t, nu_t, scores_t,
+        rows=m_t, top_k=tk_t, hidden=h_t, mode="affine", bits=8, group_size=64,
+        out_dtype=mx.bfloat16, accumulate="grouped_buf", use_int8_nax=False, column_max_rows=0,
+    )
+    d_big_col = _snax.moe_staged_nax_down(
+        h_big, *dn8_tiny, ue_t, po_t, pi_t, nu_t, scores_t,
+        rows=m_t, top_k=tk_t, hidden=h_t, mode="affine", bits=8, group_size=64,
+        out_dtype=mx.bfloat16, accumulate="grouped_buf", use_int8_nax=False, column_max_rows=16,
+    )
+    mx.eval(o_big_nax, o_big_col, d_big_nax, d_big_col)
+    _check_metrics(
+        "bf16_aff8_gu_outlier80k_tinysc",
+        np.array(o_big_nax.astype(mx.float32)),
+        np.array(o_big_col.astype(mx.float32)),
+        max_abs_tol=0.1,
+        min_cos=0.9995,
+        max_rel_rmse=0.015,
+    )
+    _check_metrics(
+        "bf16_aff8_dn_outlier80k_tinysc",
+        np.array(d_big_nax.astype(mx.float32)),
+        np.array(d_big_col.astype(mx.float32)),
+        max_abs_tol=0.05,
+        min_cos=0.9995,
+        max_rel_rmse=0.015,
     )
 
     # 4. Fused wave-1 shared expert (moe_staged_nax_gate_up_glu_shared) parity
@@ -1414,6 +2010,39 @@ def _run_gpu_parity() -> int:
             _check_metrics(f"m{m}_gush_lt64_sa8_g32_sh", np.array(sh_lt.astype(mx.float32)), _ref_shared_glu(xbf_f32, sgu_8_32_lt_f32, 64), max_abs_tol=0.05, min_cos=0.9999, max_rel_rmse=0.015)
             _check_metrics(f"m{m}_gush_gt192_hg_fp16", np.array(hg_gt.astype(mx.float32)), ref_hg_af, max_abs_tol=0.02, min_cos=0.9999, max_rel_rmse=0.008)
             _check_metrics(f"m{m}_gush_gt192_sa4_g32_sh", np.array(sh_gt.astype(mx.float32)), _ref_shared_glu(xfp_f32, sgu_4_32_gt_f32, 192), max_abs_tol=0.02, min_cos=0.9999, max_rel_rmse=0.008)
+
+            # (e2) affine 8b/g64 routed + affine 8b/g64 shared (BF16 native, FP16, and mixed BF16/FP16)
+            hg_8b, sh_8b = _snax.moe_staged_nax_gate_up_glu_shared(
+                x_bf, *gu_a8_64_bf, ue, po, pi, nu,
+                x_bf, *sgu_8_64_bf,
+                top_k=tk, inter=i_dim, mode="affine", bits=8, group_size=64,
+                shared_bits=8, shared_group=64, out_dtype=mx.bfloat16,
+            )
+            hg_8b_solo = _snax.moe_staged_nax_gate_up_glu(
+                x_bf, *gu_a8_64_bf, ue, po, pi, nu,
+                top_k=tk, inter=i_dim, mode="affine", bits=8, group_size=64,
+                out_dtype=mx.bfloat16,
+            )
+            hg_8f, sh_8f = _snax.moe_staged_nax_gate_up_glu_shared(
+                x_fp, *gu_a8_64_fp, ue, po, pi, nu,
+                x_fp, *sgu_8_64_fp,
+                top_k=tk, inter=i_dim, mode="affine", bits=8, group_size=64,
+                shared_bits=8, shared_group=64, out_dtype=mx.float16,
+            )
+            hg_8mix, sh_8mix = _snax.moe_staged_nax_gate_up_glu_shared(
+                x_bf, *gu_a8_64_bf, ue, po, pi, nu,
+                x_fp, *sgu_8_64_fp,
+                top_k=tk, inter=i_dim, mode="affine", bits=8, group_size=64,
+                shared_bits=8, shared_group=64, out_dtype=mx.bfloat16,
+            )
+            mx.eval(hg_8b, sh_8b, hg_8b_solo, hg_8f, sh_8f, hg_8mix, sh_8mix)
+            assert np.array_equal(np.array(mx.view(hg_8b, mx.uint16)), np.array(mx.view(hg_8b_solo, mx.uint16)))
+            assert np.array_equal(np.array(mx.view(hg_8mix, mx.uint16)), np.array(mx.view(hg_8b_solo, mx.uint16)))
+            ref_hg_8b = _ref_csr_gu(xbf_f32, gu_a8_64_bf_f32, ue_np, po_np, pi_np, nu_int, tk, i_dim, out_h32=False, signs_arr=None)
+            ref_hg_8f = _ref_csr_gu(xfp_f32, gu_a8_64_fp_f32, ue_np, po_np, pi_np, nu_int, tk, i_dim, out_h32=False, signs_arr=None)
+            _check_metrics(f"m{m}_gush_aff8_g64_hg_bf16", np.array(hg_8b.astype(mx.float32)), ref_hg_8b, max_abs_tol=0.04, min_cos=0.9995, max_rel_rmse=0.015)
+            _check_metrics(f"m{m}_gush_aff8_g64_hg_fp16", np.array(hg_8f.astype(mx.float32)), ref_hg_8f, max_abs_tol=0.02, min_cos=0.9999, max_rel_rmse=0.005)
+            _check_metrics(f"m{m}_gush_aff8_mix_sh_fp16", np.array(sh_8mix.astype(mx.float32)), _ref_shared_glu(xfp_f32, sgu_8_64_fp_f32, i_dim), max_abs_tol=0.02, min_cos=0.9999, max_rel_rmse=0.008)
 
     # (f) Non-128-multiple K=192 tail + num_unique==0 shared-only sanity
     sgu_k192 = _pack_affine_2d_random(rng, 2 * i_t, h_t, bits=8, group_size=64, scale_dtype=mx.float16)

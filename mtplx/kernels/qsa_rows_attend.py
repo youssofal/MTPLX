@@ -1151,11 +1151,12 @@ def _probe() -> Optional[str]:
         dict(rows=2, position=2500, seed=3),
         dict(rows=7, position=3000, seed=4, spread=0.25),
     )
-    from mtplx.kernels import qsa_nax_split_verify
+    from mtplx.kernels import gdn_conv_norm, qsa_nax_split_verify
 
+    probe_dtypes = gdn_conv_norm.gdn_probe_dtypes()
+    proved_dtypes: set[Any] = set()
     if qsa_nax_split_verify.available():
-        proved_dtypes: set[Any] = set()
-        for probe_dtype in (mx.bfloat16, mx.float16):
+        for probe_dtype in probe_dtypes:
             try:
                 split_why = _run_probe_cases(cases, dtype=probe_dtype, use_nax_split=True)
             except Exception as exc:
@@ -1177,9 +1178,13 @@ def _probe() -> Optional[str]:
                 )
         _NAX_SPLIT_PROVED_DTYPES.update(proved_dtypes)
         _NAX_SPLIT_PROVED = mx.bfloat16 in proved_dtypes
-        if _NAX_SPLIT_PROVED:
-            return None
-    return _run_probe_cases(cases, dtype=mx.bfloat16, use_nax_split=False)
+    for probe_dtype in probe_dtypes:
+        if probe_dtype in proved_dtypes:
+            continue
+        why = _run_probe_cases(cases, dtype=probe_dtype, use_nax_split=False)
+        if why is not None:
+            return why
+    return None
 
 
 launch_cuts.register(

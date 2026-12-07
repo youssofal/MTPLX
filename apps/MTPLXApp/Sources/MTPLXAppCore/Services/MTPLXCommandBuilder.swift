@@ -1137,7 +1137,16 @@ struct ResolvedDaemonArgs {
             ? (configuration.topK ?? preset.draftTopK)
             : preset.draftTopK
         toolPromptMode = preset.toolPromptMode
-        chatTemplateProfile = preset.chatTemplateProfile
+        // Mirror mtplx/commands/public.py (_apply_backend_serve_defaults):
+        // local_qwen36 only applies to Qwen 3.5 / Qwen 3.6. Emitting it on
+        // argv for Qwen 4 (or other families) pins the flag and bypasses the
+        // engine's tokenizer rewrite used by mtplx start and mtplx serve.
+        let usesLocalQwen36Template = modelFamily == "qwen3_5" || modelFamily == "qwen3_6"
+        if preset.chatTemplateProfile == "local_qwen36", !usesLocalQwen36Template {
+            chatTemplateProfile = nil
+        } else {
+            chatTemplateProfile = preset.chatTemplateProfile
+        }
         // The daemon starts with no depth policy unless told otherwise, so
         // "on" has to name the policy at launch to survive a relaunch. Unset
         // keeps the target's preset: Pi and Hermes name expected_value, the
@@ -1883,10 +1892,11 @@ private struct TargetPreset {
     /// presets pre-fill the 3.6-era coding sampler (0.6) and Pi its
     /// top-p/top-k, and an inherited value reaches `mtplx serve` as an
     /// explicit flag that replaces the family's 1.0. The coding-agent
-    /// environment, tool prompt mode and chat template profile stay exactly
-    /// as the target set them, the block `mtplx start <client>` exports for
-    /// every family. A sampler the user set in Settings still rides on the
-    /// chat-lane targets.
+    /// environment and tool prompt mode stay as the target set them, while
+    /// ResolvedDaemonArgs omits the Qwen 3.6 chat template profile flag outside
+    /// Qwen 3.5 / Qwen 3.6 so the engine applies its tokenizer rewrite (matching
+    /// `mtplx start <client>` and `mtplx serve`). A sampler the user set in
+    /// Settings still rides on the chat-lane targets.
     private func applyingQwen4ReleasedDefaults() -> TargetPreset {
         applyingEngineOwnedSampler()
     }

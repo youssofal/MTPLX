@@ -1873,17 +1873,29 @@ def _apply_backend_serve_defaults(args: Any, inspection: dict[str, Any]) -> None
         args.draft_top_k = sampler["top_k"]
         injected.add("draft-top-k")
     args._injected_default_flags = injected
+    resolved_family = model_family_from_inspection(
+        inspection,
+        model_ref=str(getattr(args, "model", None) or ""),
+        descriptor=descriptor,
+    )
     if (
         "chat-template-profile" not in cli_flags
-        and model_family_from_inspection(
-            inspection,
-            model_ref=str(getattr(args, "model", None) or ""),
-            descriptor=descriptor,
-        )
-        not in {"qwen3_5", "qwen3_6"}
+        and resolved_family not in {"qwen3_5", "qwen3_6"}
         and getattr(args, "chat_template_profile", None) == "local_qwen36"
     ):
         args.chat_template_profile = "tokenizer"
+
+    from mtplx.launch_lane import adaptive_ev_cli_defaults
+
+    family_ev = adaptive_ev_cli_defaults(resolved_family)
+    generic_ev = adaptive_ev_cli_defaults(None)
+    if family_ev != generic_ev:
+        for attr, family_val in family_ev.items():
+            flag = attr.replace("_", "-")
+            if flag in cli_flags:
+                continue
+            if getattr(args, attr, None) in (None, generic_ev[attr]):
+                setattr(args, attr, family_val)
 
     if not descriptor.supports("native_adaptive_depth_policy"):
         if (
@@ -16959,7 +16971,12 @@ def _resolve_max_idle_min(args: Any, default: int = 15) -> int:
     return int(default if raw is None else raw)
 
 
-def _with_server_policy_args(target: Any, source: Any) -> Any:
+def _with_server_policy_args(
+    target: Any, source: Any, *, family: str | None = None
+) -> Any:
+    from mtplx.launch_lane import adaptive_ev_cli_defaults
+
+    ev_defaults = adaptive_ev_cli_defaults(family)
     setattr(target, "_cli_flags", getattr(source, "_cli_flags", set()) or set())
     setattr(target, "_model_explicit", bool(getattr(source, "_model_explicit", False)))
     setattr(
@@ -17030,25 +17047,37 @@ def _with_server_policy_args(target: Any, source: Any) -> Any:
         ("chat_template_profile", "local_qwen36"),
         ("chat_template_path", None),
         ("adaptive_policy", "none"),
-        ("adaptive_min_depth", 1),
+        ("adaptive_min_depth", ev_defaults["adaptive_min_depth"]),
         ("adaptive_start_depth", 1),
         ("adaptive_increase_after", 4),
         ("adaptive_decrease_after", 1),
-        ("adaptive_ev_base_depth", 2),
-        ("adaptive_ev_accept_priors", "0.92,0.64,0.32"),
-        # The server parser's recalibrated pair (2026-08-07). The older
-        # 4.8 / 6.0 ms values were forwarded explicitly from here and made
-        # the unmeasured gate 0.475 on every request's opening cycles.
-        ("adaptive_ev_draft_cost_s", 0.0020),
-        ("adaptive_ev_extra_verify_cost_s", 0.0015),
-        ("adaptive_ev_baseline_tok_s", 40.0),
-        ("adaptive_ev_safety_margin", 0.10),
+        ("adaptive_ev_base_depth", ev_defaults["adaptive_ev_base_depth"]),
+        ("adaptive_ev_accept_priors", ev_defaults["adaptive_ev_accept_priors"]),
+        # Derived from launch_lane.depth_policy_priors(family) so quickstart
+        # stays aligned with the family block (MoE priors for qwen4_moe and
+        # qwen4_exp, recalibrated 27B priors elsewhere).
+        ("adaptive_ev_draft_cost_s", ev_defaults["adaptive_ev_draft_cost_s"]),
+        (
+            "adaptive_ev_extra_verify_cost_s",
+            ev_defaults["adaptive_ev_extra_verify_cost_s"],
+        ),
+        ("adaptive_ev_baseline_tok_s", ev_defaults["adaptive_ev_baseline_tok_s"]),
+        ("adaptive_ev_safety_margin", ev_defaults["adaptive_ev_safety_margin"]),
         ("adaptive_ev_margin_center", 1.0),
         ("adaptive_ev_margin_scale", 2.0),
         ("adaptive_ev_confidence_weight", 0.35),
-        ("adaptive_ev_min_extra_accept_probability", 0.18),
-        ("adaptive_ev_warmup_full_depth_cycles", 4),
-        ("adaptive_ev_exploration_interval", 32),
+        (
+            "adaptive_ev_min_extra_accept_probability",
+            ev_defaults["adaptive_ev_min_extra_accept_probability"],
+        ),
+        (
+            "adaptive_ev_warmup_full_depth_cycles",
+            ev_defaults["adaptive_ev_warmup_full_depth_cycles"],
+        ),
+        (
+            "adaptive_ev_exploration_interval",
+            ev_defaults["adaptive_ev_exploration_interval"],
+        ),
     ):
         setattr(target, attr, getattr(source, attr, default))
     return target

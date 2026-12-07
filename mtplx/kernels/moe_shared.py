@@ -176,7 +176,9 @@ def geometry_of(
     shared_bits = int(getattr(shared, "bits", BITS))
     shared_per_word = 32 // shared_bits if shared_bits in _packing.SHARED_BITS else 4
     if routed_gu is not None:
-        hidden = int(routed_gu.shape[2]) * 8
+        routed_bits = int(getattr(routed, "bits", BITS))
+        routed_per_word = 32 // routed_bits if routed_bits in (2, 4, 8) else 8
+        hidden = int(routed_gu.shape[2]) * routed_per_word
         inter = int(routed_gu.shape[1]) // 2
     elif shared_gu is not None:
         hidden = int(shared_gu.shape[1]) * shared_per_word

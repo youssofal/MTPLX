@@ -32,12 +32,14 @@ def qsa_prefill_mpp_compile_supported() -> bool:
     try:
         if not mx.metal.is_available() or mx.default_device() != mx.gpu:
             return False
+        from mtplx.kernels import gdn_conv_norm
         from mtplx.kernels.qsa_indexer_prefill import (
             qsa_indexer_prefill_scores_mpp,
         )
 
-        q = mx.zeros((1, 16, 4, 128), dtype=mx.bfloat16)
-        pooled = mx.zeros((1, 32, 128), dtype=mx.bfloat16)
+        probe_dtype = gdn_conv_norm.gdn_probe_dtypes()[0]
+        q = mx.zeros((1, 16, 4, 128), dtype=probe_dtype)
+        pooled = mx.zeros((1, 32, 128), dtype=probe_dtype)
         mx.eval(qsa_indexer_prefill_scores_mpp(q, pooled))
     except Exception as exc:
         print(
@@ -81,9 +83,12 @@ def qsa_prefill_score_reuse_proof() -> bool:
     rows = 2 * backend._SCORE_REUSE_QUERIES_PER_SIMDGROUP * simdgroups + 5
     blocks = 2 * 32 * key_tiles + 17
     try:
+        from mtplx.kernels import gdn_conv_norm
+
+        probe_dtype = gdn_conv_norm.gdn_probe_dtypes()[0]
         q_key, pooled_key = mx.random.split(mx.random.key(_REUSE_PROOF_KEY))
-        q = (mx.random.normal((1, rows, 4, 128), key=q_key) * 0.5).astype(mx.bfloat16)
-        pooled = (mx.random.normal((1, blocks, 128), key=pooled_key) * 0.5).astype(mx.bfloat16)
+        q = (mx.random.normal((1, rows, 4, 128), key=q_key) * 0.5).astype(probe_dtype)
+        pooled = (mx.random.normal((1, blocks, 128), key=pooled_key) * 0.5).astype(probe_dtype)
         ours = backend.qsa_indexer_prefill_scores_mpp_reuse(q, pooled)
         reference = backend.qsa_indexer_prefill_scores_mpp(q, pooled)
         same = mx.array_equal(ours, reference, equal_nan=True)

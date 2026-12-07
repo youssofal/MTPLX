@@ -309,8 +309,8 @@ final class Qwen4FamilyTests: XCTestCase {
                 launchID: "t"
             )
             XCTAssertEqual(value(after: "--tool-prompt-mode", in: qwen4.arguments), "hybrid", target.rawValue)
-            XCTAssertEqual(
-                value(after: "--chat-template-profile", in: qwen4.arguments), "local_qwen36", target.rawValue
+            XCTAssertNil(
+                value(after: "--chat-template-profile", in: qwen4.arguments), target.rawValue
             )
             XCTAssertEqual(qwen4.environment["MTPLX_TOOL_PROMPT_MODE"], "hybrid", target.rawValue)
             XCTAssertEqual(qwen4.environment["MTPLX_CHAT_TEMPLATE_PROFILE"], "local_qwen36", target.rawValue)

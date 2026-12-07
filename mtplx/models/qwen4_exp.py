@@ -1147,15 +1147,19 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
                             and int(fused_in.weight.shape[0]) == c + v_dim + 2 * hv
                         )
                         if packed_layout_ok:
-                            cur_proj = _projection(
-                                inputs,
-                                fused_in.weight,
-                                fused_in.scales,
-                                fused_in.biases,
-                                group_size=fused_in.group_size,
-                                bits=fused_in.bits,
-                                mode=fused_in.mode,
-                            )
+                            fwd_unsplit = getattr(fused_in, "forward_unsplit", None)
+                            if callable(fwd_unsplit):
+                                cur_proj = fwd_unsplit(inputs)
+                            else:
+                                cur_proj = _projection(
+                                    inputs,
+                                    fused_in.weight,
+                                    fused_in.scales,
+                                    fused_in.biases,
+                                    group_size=fused_in.group_size,
+                                    bits=fused_in.bits,
+                                    mode=fused_in.mode,
+                                )
                             res = gdn_deferred_verify.deferred_gdn_verify_step(
                                 cache[1],
                                 cache[0],
@@ -2174,6 +2178,27 @@ class GatedResidual(nn.Module):
                         group_size=q4_gs,
                     ):
                         return True
+        q8_pack = getattr(self, "_q8_verify_pack", None)
+        if q8_pack is not None:
+            from mtplx.kernels.hc_verify_read_q8 import (
+                hc_verify_q8_requant_enabled,
+                hc_verify_q8_supported,
+            )
+
+            if hc_verify_read.serves(self, hyper_input.dtype, rows, context, q8=True) or (
+                hc_verify_q8_requant_enabled()
+                and not getattr(self, "_q8_verify_prequantized", False)
+                and hc_verify_read._module_geometry(self) is not None
+            ):
+                down = getattr(self, "input_mix_weight_down", None)
+                if down is not None and hc_verify_q8_supported(
+                    self.hc_count,
+                    self.hidden_size,
+                    int(down.weight.shape[0]),
+                    rows,
+                    hyper_input.dtype,
+                ):
+                    return True
         return hc_verify_read.serves(self, hyper_input.dtype, rows, context)
 
     def _verify_rows_read(self, hyper_input: mx.array, pending, context: str = hc_verify_read.COMPILED):
@@ -2370,7 +2395,7 @@ class GatedResidual(nn.Module):
                 or (
                     hyper_input.ndim == 3
                     and hyper_input.shape[-2] >= _HC_COMPILE_MIN_ROWS
-                    and hyper_input.dtype == mx.bfloat16
+                    and hyper_input.dtype in (mx.bfloat16, mx.float16)
                     and not hasattr(self.input_mix_weight_down, "scales")
                     and _hc_prefill_read_enabled()
                 )
@@ -4007,71 +4032,110 @@ _LAYER_ATTN_RE = re.compile(r"^(.*\.layers\.(\d+)\.self_attn)\.q_proj\.weight$")
 _QSA_QKV_PROJS = ("q_proj", "k_proj", "v_proj", "indexer.index_qk_proj")
 
 
+def _qsa_proj_quant_mode(qcfg: Any, full_key: str) -> str:
+    """Resolve quantization mode for ``full_key`` from model quantization metadata."""
+    default_mode = "affine"
+    if isinstance(qcfg, dict):
+        if qcfg.get("mode"):
+            default_mode = str(qcfg["mode"]).lower()
+        entry = qcfg.get(full_key)
+        if entry is None and full_key.startswith("language_model."):
+            entry = qcfg.get(full_key[len("language_model.") :])
+        if isinstance(entry, dict) and entry.get("mode"):
+            return str(entry["mode"]).lower()
+    return default_mode
+
+
 def _fuse_qsa_qkv_sanitize(model, out: dict) -> dict:
-    """Sanitize-time QSA attention input fusion (MTPLX_FUSED_QSA_QKV).
+    """Sanitize-time QSA attention input fusion (MTPLX_FUSED_QSA_QKV, default ON).
 
     q/k/v and the indexer's qk projection all consume the layer input row;
     row-axis concat of the quantized packs is bit-exact per output row (same
-    contract as the GDN in_proj fusion), so the 13 attention layers run one
-    shared-input GEMV instead of four. Biased checkpoints and mixed packings
-    keep the stock chain."""
+    contract as the GDN in_proj fusion), so QSA attention layers run one
+    shared-input projection instead of four. Biased, rotated, non-affine, or
+    mixed-(bits, group_size, mode, dtype) projections stay unfused."""
     if not _fused_qsa_qkv_enabled():
         return out
-    fused = 0
     hits = [
         (m.group(1), int(m.group(2)))
         for m in (_LAYER_ATTN_RE.match(k) for k in list(out))
         if m is not None
     ]
+    if not hits:
+        return out
+    qcfg = getattr(getattr(model, "args", None), "quantization", None) or getattr(
+        getattr(getattr(model, "language_model", None), "args", None),
+        "quantization",
+        None,
+    )
+    k_in = _trunk_width(model)  # attention input dim = hidden (same contract as gate_up)
+    if k_in <= 0:
+        return out
+
+    def _pack_spec(prefix: str, sub: str):
+        key = f"{prefix}.{sub}"
+        if (
+            f"{key}.bias" in out
+            or f"{key}.{_LUT4_WEIGHT_KEY}" in out
+            or f"{key}.{_LUT4_SIGNS_KEY}" in out
+        ):
+            return None
+        w = out.get(f"{key}.weight")
+        s = out.get(f"{key}.scales")
+        b = out.get(f"{key}.biases")
+        if w is None or s is None or b is None:
+            return None
+        if w.ndim != 2 or s.ndim != 2 or b.ndim != 2:
+            return None
+        if w.dtype != mx.uint32 or s.dtype != b.dtype:
+            return None
+        if s.dtype not in (mx.float16, mx.bfloat16, mx.float32):
+            return None
+        if w.shape[0] != s.shape[0] or s.shape != b.shape:
+            return None
+        k_words = int(w.shape[1])
+        n_groups = int(s.shape[1])
+        if n_groups <= 0 or k_in % n_groups != 0:
+            return None
+        group_size = k_in // n_groups
+        if group_size not in (32, 64, 128):
+            return None
+        if (k_words * 32) % k_in != 0:
+            return None
+        bits = (k_words * 32) // k_in
+        if bits not in (4, 8):
+            return None
+        mode = _qsa_proj_quant_mode(qcfg, key)
+        if mode != "affine":
+            return None
+        return (w, s, b, (bits, group_size, mode, s.dtype))
+
+    fused = 0
     for prefix, idx in hits:
-        if ".mtp." in prefix:
+        if ".mtp." in prefix or idx < 0 or idx >= len(model.layers):
             continue
-        if any(f"{prefix}.{p}.bias" in out for p in _QSA_QKV_PROJS):
-            continue
-        parts = []
-        fused_subs = []
-        for sub in _QSA_QKV_PROJS:
-            w = out.get(f"{prefix}.{sub}.weight")
-            s = out.get(f"{prefix}.{sub}.scales")
-            b = out.get(f"{prefix}.{sub}.biases")
-            if w is None or s is None or b is None:
-                if sub == "indexer.index_qk_proj":
-                    continue  # optional member
-                parts = None
-                break
-            parts.append((w, s, b))
-            fused_subs.append(sub)
-        if parts is None:
-            continue
-        k_words = parts[0][0].shape[-1]
-        n_groups = parts[0][1].shape[-1]
-        if any(
-            w.shape[-1] != k_words or s.shape[-1] != n_groups
-            for w, s, _ in parts[:3]
-        ):
-            continue
-        # Include the indexer projection only when its actual pack geometry
-        # matches q/k/v; never infer this from names or config.  The v2.10
-        # production artifact is 4-bit group-64 here, despite the stale older
-        # 8-bit artifact assumption.
-        if len(parts) == 4 and (
-            parts[3][0].shape[-1] != k_words or parts[3][1].shape[-1] != n_groups
-        ):
-            parts = parts[:3]
-            fused_subs = fused_subs[:3]
         # An attention layer without an indexer keeps its three products: the
         # fused form is proven on layers that have one, and a trunk of
         # ordinary attention is outside the verify lane that asks for it.
-        attn = model.layers[idx].self_attn
-        if getattr(attn, "indexer", None) is None:
+        attn = getattr(model.layers[idx], "self_attn", None)
+        if attn is None or getattr(attn, "indexer", None) is None:
             continue
-        k_in = _trunk_width(model)  # attention input dim = hidden (same contract as gate_up)
-        if k_in % n_groups != 0:
+        qkv_specs = [_pack_spec(prefix, sub) for sub in _QSA_QKV_PROJS[:3]]
+        if any(spec is None for spec in qkv_specs):
             continue
-        group_size = k_in // n_groups
-        bits = (k_words * 32) // k_in
-        if bits not in (4, 8):
+        base_spec = qkv_specs[0][3]
+        if any(spec[3] != base_spec for spec in qkv_specs[1:]):
             continue
+        parts = [spec[:3] for spec in qkv_specs]
+        fused_subs = list(_QSA_QKV_PROJS[:3])
+        # Include the indexer projection only when its actual pack geometry,
+        # mode, and scale/bias dtype match q/k/v; never infer bits/group_size
+        # from names or config.
+        idx_spec = _pack_spec(prefix, _QSA_QKV_PROJS[3])
+        if idx_spec is not None and idx_spec[3] == base_spec:
+            parts.append(idx_spec[:3])
+            fused_subs.append(_QSA_QKV_PROJS[3])
+        bits, group_size, mode, _scale_dtype = base_spec
         rows = [w.shape[0] for w, _, _ in parts]
         splits = [sum(rows[: i + 1]) for i in range(len(rows) - 1)]
         f_w = mx.concatenate([w for w, _, _ in parts], axis=0)
@@ -4083,7 +4147,7 @@ def _fuse_qsa_qkv_sanitize(model, out: dict) -> dict:
             mx.zeros(f_b.shape, dtype=f_b.dtype),
             group_size,
             bits,
-            "affine",
+            mode,
             splits,
         )
         for name in ("q_proj", "k_proj", "v_proj"):
@@ -4108,8 +4172,8 @@ def _fused_gate_up_enabled() -> bool:
 
 
 def _fused_qsa_qkv_enabled() -> bool:
-    raw = (os.environ.get("MTPLX_FUSED_QSA_QKV") or "0").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
+    raw = (os.environ.get("MTPLX_FUSED_QSA_QKV") or "").strip().lower()
+    return True if not raw else raw in {"1", "true", "yes", "on"}
 
 
 def _ple_fast_decode_enabled() -> bool:

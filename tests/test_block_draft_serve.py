@@ -1599,9 +1599,18 @@ def test_fused_round_single_cb_widened_qwen4_text_and_vision_bit_exact(tmp_path,
     round_sites = getattr(rt, _ROUND_SITE_ATTR, {})
     site = round_sites[id(drafter_rt)]
     rep = site.report()
+    from mtplx.block_draft.serve_loop import DEFAULT_ROUND_SPLIT
+
     assert rep["programs_live"] >= 1
     assert rep["programs_refused"] == {}
-    assert rep["command_buffers_per_run"] == 1.0
+    # block_draft.round defaults to split=128 streamed command buffers so GPU starts
+    # executing the first chunk while the CPU finishes encoding the rest (Class A).
+    expected_cbs = max(1, (int(rep.get("launches_total", 0)) // max(1, int(rep.get("runs_native", 1))) + DEFAULT_ROUND_SPLIT - 1) // DEFAULT_ROUND_SPLIT)
+    assert rep["command_buffers_per_run"] >= 1.0
+    if rep.get("launches_total"):
+        assert rep["command_buffers_per_run"] == float(expected_cbs)
+    else:
+        assert rep["command_buffers_per_run"] <= 8.0
     assert rep["checks_in_place"] >= 1
     assert rep.get("relocated_bank_checks", 0) == 0
 

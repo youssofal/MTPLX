@@ -14089,17 +14089,27 @@ def _maybe_generate_block_draft(
         "ar" if (mode == "ar" or not getattr(rt, "mtp_enabled", True)) else "mtp"
     )
 
-    def _note_bypass(reason: str, *, include_auto_loaded: bool = True) -> None:
-        if not (explicit_bd or (include_auto_loaded and auto_bd_loaded)):
+    def _note_bypass(
+        reason: str,
+        *,
+        include_auto_loaded: bool = True,
+        include_smode: bool = False,
+        key: str | None = None,
+    ) -> None:
+        if not (
+            explicit_bd
+            or (include_auto_loaded and auto_bd_loaded)
+            or (include_smode and smode_active)
+        ):
             return
-        key = f"block_draft_bypass_{reason}"
+        counter_key = key if key is not None else f"block_draft_bypass_{reason}"
         if bypass_out is not None:
-            bypass_out["reason"] = key
+            bypass_out["reason"] = counter_key
             bypass_out["requested_speculation_mode"] = resolved_spec
             bypass_out["executed_speculation_mode"] = fallback_mode
         else:
             _emit_request_fallback_warning(
-                {key: 1},
+                {counter_key: 1},
                 draft_native_pct=None,
                 verify_native_pct=None,
                 native_round_pct=None,
@@ -14145,7 +14155,12 @@ def _maybe_generate_block_draft(
 
     drafter_path = resolve_block_drafter_path(getattr(rt, "model_path", None))
     if drafter_path is None:
-        _note_bypass("no_drafter", include_auto_loaded=False)
+        _note_bypass(
+            "no_drafter",
+            include_auto_loaded=False,
+            include_smode=True,
+            key="block_draft_no_drafter" if smode_active else None,
+        )
         return None
 
     drafter_rt = load_or_cached_block_drafter(rt, drafter_path)

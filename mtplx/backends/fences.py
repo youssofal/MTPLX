@@ -306,19 +306,22 @@ SELECTED_ROW_GATHER = Fence(
     check=_selected_row_gather_limits,
 )
 
-#: Kernels built for bfloat16 alone, each checking its inputs' type at the call and keeping the stock chain on
-#: another: the hyper-connection read at prefill width (``mtplx.kernels.hc_prefill``, ``prefill_hc_read``), the
-#: recurrent layer's prefill prework and gated norm (``gdn_prefill_prework``, ``gdn_gated_norm``), the dense-band
-#: prefill attention (``qsa_dense_band_sdpa``), the experts' prefill combine (``qwen4_moe_prefill_combine``), the
-#: draft step's attention rows (``qsa_draft_rows``) and the routed experts' verify route (``qwen4_m4_route``). An FP16
-#: sibling (M1 and M2) is outside all of them; this fence says so at startup instead of each call declining unseen.
-BF16_KERNELS = Fence(
-    name="bfloat16_kernels",
+#: Kernels built for 16-bit floats (``bfloat16`` and ``float16``), each checking its inputs' type at the call and
+#: keeping the stock chain on another (such as ``float32``): the hyper-connection read at prefill width
+#: (``mtplx.kernels.hc_prefill``, ``prefill_hc_read``), the recurrent layer's prefill prework and gated norm
+#: (``gdn_prefill_prework``, ``gdn_gated_norm``), the dense-band prefill attention (``qsa_dense_band_sdpa``), the
+#: experts' prefill combine (``qwen4_moe_prefill_combine``), the draft step's attention rows (``qsa_draft_rows``) and
+#: the routed experts' verify route (``qwen4_m4_route``). Both BF16 packs and FP16 siblings (M1 and M2) are inside
+#: this fence; a non-16-bit pack is reported at startup instead of each call declining unseen.
+HALF_FLOAT_KERNELS = Fence(
+    name="half_float_kernels",
     without="prompts run the stock chains of the hyper-connection read, the recurrent layer's prework and gated norm, "
     "the dense-band attention and the experts' combine, and the draft step's attention and the experts' verify route "
     "are MLX's own",
-    built_for={"float_type": "bfloat16"},
+    built_for={"float_type": ("bfloat16", "float16")},
 )
+#: Backwards-compatible alias for :data:`HALF_FLOAT_KERNELS`.
+BF16_KERNELS = HALF_FLOAT_KERNELS
 
 #: The draft head pruned to a ranked list of this tokenizer's ids.
 DRAFT_VOCABULARY = Fence(
@@ -549,7 +552,7 @@ FENCES: tuple[Fence, ...] = (
     SELECTED_ROW_GATHER,
     DRAFT_VOCABULARY,
     ROUNDED_BANK,
-    BF16_KERNELS,
+    HALF_FLOAT_KERNELS,
 )
 
 #: Fences around a block: a pack without the block has nothing to lose.
@@ -1234,6 +1237,7 @@ __all__ = [
     "FENCES",
     "FIXED_VERIFY",
     "Fence",
+    "HALF_FLOAT_KERNELS",
     "HC_VERIFY_READ_MAX_ROWS",
     "LanePlan",
     "MOE_GROUPED_VERIFY",

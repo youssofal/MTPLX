@@ -1125,8 +1125,9 @@ def test_forge_fp16_derive_patches_bundled_block_drafter_config(tmp_path: Path):
     root_cfg = json.loads((dst / "config.json").read_text(encoding="utf-8"))
     drafter_cfg = json.loads((dst / "block_drafter" / "config.json").read_text(encoding="utf-8"))
     assert root_cfg["torch_dtype"] == "float16"
-    assert drafter_cfg["dtype"] == "float16"
-    assert drafter_cfg["block_drafting"]["dtype"] == "float16"
+    # Bundled block_drafter must remain BF16 so SwiGLU activations (> 65504) do not overflow FP16.
+    assert drafter_cfg["dtype"] == "bfloat16"
+    assert drafter_cfg["block_drafting"]["dtype"] == "bfloat16"
 
 
 def test_forge_day_zero_optimized_quality_stamps_turbo():

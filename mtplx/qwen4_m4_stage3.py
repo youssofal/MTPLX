@@ -1135,6 +1135,14 @@ _SHARED_DOWN_CONTRACT = _OPTIMIZED_SPEED_CONTRACTS["shared down"]
 
 
 _STREAM_DTYPES = (mx.bfloat16, mx.float16)
+_PACKED_UINT32_BITS = (2, 4, 8)
+
+
+def _packed_elements_per_word(bits: int) -> int | None:
+    """Return quantized weights packed per uint32 word, or None if unsupported."""
+
+    b = int(bits)
+    return (32 // b) if b in _PACKED_UINT32_BITS else None
 
 
 def _contract_for(contract: tuple, dtype) -> tuple:
@@ -1185,21 +1193,47 @@ def _validate_block_contract(block: Any, *, index: int) -> _packing.ExpertPackin
     except ValueError as exc:
         raise ValueError(f"{label} routed fused GU mismatch: {exc}") from exc
 
+    try:
+        routed_bits = int(getattr(routed_mod, "bits", 4))
+        routed_down_bits = int(
+            getattr(getattr(routed_mod, "down_proj", routed_mod), "bits", routed_bits)
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} routed fused GU mismatch: invalid bits ({exc})") from exc
+    routed_per_word = _packed_elements_per_word(routed_bits)
+    if routed_per_word is None:
+        raise ValueError(
+            f"{label} routed fused GU uses unsupported {routed_bits}-bit packing "
+            "(qwen4_m4_routed_glu requires 4-bit affine)"
+        )
+
     routed_group = int(packing.routed_group)
     shared_group = _packing.SHARED_GROUP
     routed_gu_shape = tuple(block.switch_mlp.gu_weight.shape)
     if len(routed_gu_shape) != 3 or routed_gu_shape[0] != num_experts or routed_gu_shape[1] % 2 != 0:
         raise ValueError(f"{label} routed fused GU mismatch")
     inter = int(routed_gu_shape[1]) // 2
-    hidden = int(routed_gu_shape[2]) * 8
+    hidden = int(routed_gu_shape[2]) * routed_per_word
     shared_gu_shape = tuple(block.shared_expert.gu_weight.shape)
     if len(shared_gu_shape) != 2 or shared_gu_shape[0] % 2 != 0:
         raise ValueError(f"{label} shared fused GU mismatch")
     shared_inter = int(shared_gu_shape[0]) // 2
 
-    if not routed_glu_supported(hidden, inter, top_k, group_size=routed_group, bits=4):
+    if not routed_glu_supported(hidden, inter, top_k, group_size=routed_group, bits=routed_bits):
+        if routed_bits != 4:
+            raise ValueError(
+                f"{label} routed fused GU uses {routed_bits}-bit weights "
+                f"(qwen4_m4_routed_glu supports 4-bit only; "
+                f"hidden={hidden}, inter={inter}, group_size={routed_group})"
+            )
         raise ValueError(f"{label} routed fused GU mismatch")
-    if not routed_down_supported(hidden, inter, top_k, group_size=routed_group, bits=4):
+    if not routed_down_supported(hidden, inter, top_k, group_size=routed_group, bits=routed_down_bits):
+        if routed_down_bits != 4:
+            raise ValueError(
+                f"{label} routed down uses {routed_down_bits}-bit weights "
+                f"(qwen4_m4_routed_down supports 4-bit only; "
+                f"hidden={hidden}, inter={inter}, group_size={routed_group})"
+            )
         raise ValueError(f"{label} routed down mismatch")
     if hidden % shared_group != 0 or shared_inter % shared_group != 0:
         raise ValueError(f"{label} shared down mismatch")
@@ -1274,8 +1308,10 @@ def _block_geometry(block: Any) -> tuple[int, int, int, int]:
 
     switch_mlp = getattr(block, "switch_mlp", None)
     gu_weight = getattr(switch_mlp, "gu_weight", None)
+    is_lut4 = False
     if gu_weight is None:
         gu_weight = getattr(switch_mlp, "gu_lut4_weight", None)
+        is_lut4 = gu_weight is not None
     if (
         gu_weight is None
         or not hasattr(block, "num_experts")
@@ -1284,7 +1320,21 @@ def _block_geometry(block: Any) -> tuple[int, int, int, int]:
         return 2560, 512, 10, 640
     routed_gu_shape = tuple(gu_weight.shape)
     inter = int(routed_gu_shape[1]) // 2
-    hidden = int(routed_gu_shape[2]) * 8
+    if is_lut4:
+        per_word = 8
+    else:
+        raw_bits = getattr(switch_mlp, "bits", 4)
+        try:
+            per_word = _packed_elements_per_word(4 if raw_bits is None else int(raw_bits))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"unsupported packed uint32 routed weight bit width: {raw_bits!r}"
+            ) from exc
+        if per_word is None:
+            raise ValueError(
+                f"unsupported packed uint32 routed weight bit width: {raw_bits!r}"
+            )
+    hidden = int(routed_gu_shape[2]) * per_word
     return hidden, int(block.num_experts), int(block.top_k), inter
 
 

@@ -178,6 +178,7 @@ from typing import Any, Callable
 
 import mlx.core as mx
 
+from . import hc_prefill
 from .qwen4_stream_dtype import SUPPORTED_STREAM_DTYPES, kernel_suffix, specialize
 
 ROWS = 4
@@ -583,7 +584,7 @@ def route_tail_supported(
     if e % (SOFTMAX_N_READS * 32) != 0:
         return False
     threads = e // SOFTMAX_N_READS
-    if threads <= 0 or threads > 1024:
+    if threads <= 0 or threads > hc_prefill.device_threadgroup_cap():
         return False
     nsg = threads // 32
     # TG memory: local_max[32] + local_norm[32] + keys[E] + gate_values[E] + partial[nsg] + selected[K]

@@ -118,9 +118,30 @@ def test_fences_admit_qwen4_35b_a3b_with_zero_declines(_fresh_fences):
         fences.SELECTED_ROW_GATHER,
         fences.DRAFT_VOCABULARY,
         fences.ROUNDED_BANK,
+        fences.HALF_FLOAT_KERNELS,
         fences.BF16_KERNELS,
     ):
         assert plan.serves(fence), f"{fence.name} declined: {plan.verdict(fence).why_not}"
+
+    # FP16 sibling (M1/M2) also fits every fence with zero startup declines.
+    fp16_cfg = qwen4_35b_a3b_config()
+    fp16_cfg["text_config"]["dtype"] = "float16"
+    fp16_plan = fences.plan(fp16_cfg)
+    assert fp16_plan is not None
+    assert fp16_plan.declined == (), [(v.fence.name, v.why_not) for v in fp16_plan.declined]
+    assert fp16_plan.lines() == []
+    assert fp16_plan.serves(fences.HALF_FLOAT_KERNELS)
+    assert fp16_plan.serves(fences.BF16_KERNELS)
+
+    # Non-16-bit packs (float32) are truthfully declined.
+    fp32_cfg = qwen4_35b_a3b_config()
+    fp32_cfg["text_config"]["dtype"] = "float32"
+    fp32_plan = fences.plan(fp32_cfg)
+    assert fp32_plan is not None
+    assert not fp32_plan.serves(fences.HALF_FLOAT_KERNELS)
+    assert fp32_plan.verdict(fences.HALF_FLOAT_KERNELS).why_not == (
+        "float type is float32, built for bfloat16 or float16"
+    )
 
     # Flash-Next remains inside every fence with zero declines.
     fn_plan = fences.survey(FLASH_NEXT)
@@ -285,6 +306,7 @@ def _make_gdn_layer(
     return layer
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels")
 def test_default_and_parameterized_kernel_names(monkeypatch, _fresh_cuts):
     # Verify exact Metal kernel names: Flash-Next (48, 16, 128) keeps its default
@@ -319,6 +341,7 @@ def test_default_and_parameterized_kernel_names(monkeypatch, _fresh_cuts):
     assert launch_cuts.serves(gdn_commit.CUT), launch_cuts.report()[gdn_commit.CUT]["off_reason"]
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels")
 @pytest.mark.parametrize("hv,hk,hd", [(32, 16, 128), (48, 16, 128)])
 @pytest.mark.parametrize("context", [COMPILED, EAGER_VERIFY])
@@ -368,6 +391,7 @@ def test_gdn_rows_fused_class_a_bit_exact_s1_to_s8(_fresh_cuts, hv, hk, hd, cont
     assert gdn_rows_fused._first_difference(want, got) is None
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels")
 @pytest.mark.parametrize("hv,hk,hd", [(16, 16, 128), (16, 8, 128)])
 @pytest.mark.parametrize("rows", [2, 4])
@@ -407,6 +431,7 @@ def test_gdn_rows_fused_general_valid_geometries(_fresh_cuts, hv, hk, hd, rows):
     assert gdn_rows_fused._first_difference(want, got) is None
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels")
 @pytest.mark.parametrize("hv,hk,hd", [(32, 16, 128), (48, 16, 128)])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
@@ -428,6 +453,7 @@ def test_gdn_commit_class_a_bit_exact_keep0_to_s(_fresh_cuts, hv, hk, hd, dtype,
         assert diff is None, f"hv={hv}, hk={hk}, dtype={dtype}, S={rows}, keep={keep}: {diff}"
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels")
 @pytest.mark.parametrize("hv,hk,hd", [(16, 16, 128), (16, 8, 128)])
 def test_gdn_commit_general_valid_geometries(_fresh_cuts, hv, hk, hd):
@@ -438,6 +464,7 @@ def test_gdn_commit_general_valid_geometries(_fresh_cuts, hv, hk, hd):
         assert gdn_commit.check_case(*case, keep) is None
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels")
 @pytest.mark.parametrize("a_log_dtype", [mx.float32, mx.bfloat16])
 def test_qwen4_35b_gdn_layer_install_forward_and_commit(monkeypatch, _fresh_cuts, a_log_dtype):
@@ -511,6 +538,7 @@ def test_qwen4_35b_gdn_layer_install_forward_and_commit(monkeypatch, _fresh_cuts
     assert launch_cuts.bits_equal(want6[1], got6[1])
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels")
 def test_invalid_gdn_geometries_are_declined_cleanly(monkeypatch, _fresh_cuts):
     monkeypatch.setenv("MTPLX_FUSED_CONVNORM_VERIFY", "1")
@@ -530,6 +558,7 @@ def test_invalid_gdn_geometries_are_declined_cleanly(monkeypatch, _fresh_cuts):
     assert any("head geometry" in reason for reason in r_commit["reasons"])
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels")
 def test_stream_and_recurrent_kernels_support_qwen4_35b_geometry():
     """Confirm kernels behind STREAM_KERNELS, RECURRENT_KERNELS, and RECURRENT_OUTPUT_KERNEL work on Qwen4-35B-A3B."""

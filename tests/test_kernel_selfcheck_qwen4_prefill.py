@@ -480,13 +480,13 @@ def test_mixed_layer_bf16_and_fp16_moe_qualifies_both_dtypes_and_disables_if_eit
     try:
         monkeypatch.setenv("MTPLX_KERNEL_SELFCHECK_CACHE", "0")
         monkeypatch.setattr(
-            kernel_selfcheck, "_check_qwen4_hc_prefill_read", lambda _mx: 0.0
+            kernel_selfcheck, "_check_qwen4_hc_prefill_read", lambda _mx, dtype=None: 0.0
         )
         monkeypatch.setattr(
-            kernel_selfcheck, "_check_qwen4_gdn_gated_norm", lambda _mx: 0.0
+            kernel_selfcheck, "_check_qwen4_gdn_gated_norm", lambda _mx, dtype=None: 0.0
         )
         monkeypatch.setattr(
-            kernel_selfcheck, "_check_qwen4_gdn_prefill_prework", lambda _mx: 0.0
+            kernel_selfcheck, "_check_qwen4_gdn_prefill_prework", lambda _mx, dtype=None: 0.0
         )
 
         down_bf16 = QuantizedSwitchLinear(64, 64, 8, bias=False, group_size=32, bits=4)

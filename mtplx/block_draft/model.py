@@ -64,12 +64,10 @@ class TargetHead:
 
     @staticmethod
     def _head_stream_dtype(head: Any, fallback: mx.Dtype) -> mx.Dtype:
-        scales = getattr(head, "scales", None)
-        if isinstance(scales, mx.array) and scales.dtype in (mx.float16, mx.bfloat16):
-            return scales.dtype
-        weight = getattr(head, "weight", None)
-        if isinstance(weight, mx.array) and weight.dtype in (mx.float16, mx.bfloat16):
-            return weight.dtype
+        for attr in ("scales", "hot_scales", "weight", "hot_weight"):
+            arr = getattr(head, attr, None)
+            if isinstance(arr, mx.array) and arr.dtype in (mx.float16, mx.bfloat16):
+                return arr.dtype
         return fallback
 
     def logits(self, rows: mx.array) -> mx.array:

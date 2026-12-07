@@ -236,12 +236,40 @@ def native_cohort_scheduling(args: Any, generation_mode: str, *, preset_flags=()
 
 
 def depth_policy_priors(family: str | None) -> dict[str, Any]:
-    """The family's expected-value priors (server parser values when absent)."""
+    """The family's expected-value priors (server parser values when absent).
 
-    value = resolved_value(family, "depth_policy_priors") or resolved_value(
-        "qwen3_8", "depth_policy_priors"
-    )
+    Both Qwen4 MoE trunks (``qwen4_moe`` and ``qwen4_exp``) use the ~3B-active
+    MoE priors (``_EV_PRIORS_QWEN4_MOE``) rather than the dense 27B table.
+    """
+
+    key = str(family or "")
+    if key in ("qwen4_moe", "qwen4_exp"):
+        value = resolved_value("qwen4_moe", "depth_policy_priors")
+    else:
+        value = resolved_value(family, "depth_policy_priors")
+    if value is None:
+        value = resolved_value("qwen3_8", "depth_policy_priors")
     return dict(value)
+
+
+def adaptive_ev_cli_defaults(family: str | None) -> dict[str, Any]:
+    """CLI and server namespace defaults derived from ``depth_policy_priors(family)``."""
+
+    priors = depth_policy_priors(family)
+    return {
+        "adaptive_min_depth": int(priors["min_depth"]),
+        "adaptive_ev_base_depth": int(priors["base_depth"]),
+        "adaptive_ev_accept_priors": ",".join(str(v) for v in priors["accept_priors"]),
+        "adaptive_ev_draft_cost_s": round(float(priors["draft_cost_ms"]) / 1000.0, 9),
+        "adaptive_ev_extra_verify_cost_s": round(
+            float(priors["verify_extra_cost_ms"]) / 1000.0, 9
+        ),
+        "adaptive_ev_baseline_tok_s": float(priors["baseline_tok_s"]),
+        "adaptive_ev_safety_margin": float(priors["margin"]),
+        "adaptive_ev_min_extra_accept_probability": float(priors["min_extra_accept"]),
+        "adaptive_ev_warmup_full_depth_cycles": int(priors["warmup_cycles"]),
+        "adaptive_ev_exploration_interval": int(priors["explore_every"]),
+    }
 
 
 def resolve_depth_policy(
@@ -473,12 +501,13 @@ def comparable_lane(lane: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def cli_start_defaults(client: str) -> dict[str, Any]:
+def cli_start_defaults(client: str, *, family: str | None = None) -> dict[str, Any]:
     """The ``mtplx start <client>`` defaults table, generated from the lane.
 
     Sampler values are the client table's: the serve-defaults pass replaces
     them with the family sampler for families that own one (see
-    ``family_owned_sampler_overrides``).
+    ``family_owned_sampler_overrides``). Pass ``family`` to resolve
+    family-specific expected-value depth priors instead of the generic fallback.
     """
 
     base = _CLIENT_LANES[client]
@@ -498,16 +527,8 @@ def cli_start_defaults(client: str) -> dict[str, Any]:
         if base.get(key) is not None:
             table[key] = base[key]
     if base.get("adaptive_policy"):
-        priors = depth_policy_priors(None)
-        table.update(
-            {
-                "adaptive_policy": base["adaptive_policy"],
-                "adaptive_min_depth": priors["min_depth"],
-                "adaptive_ev_base_depth": priors["base_depth"],
-                "adaptive_ev_warmup_full_depth_cycles": priors["warmup_cycles"],
-                "adaptive_ev_exploration_interval": priors["explore_every"],
-            }
-        )
+        table["adaptive_policy"] = base["adaptive_policy"]
+        table.update(adaptive_ev_cli_defaults(family))
     if base.get("preserve_thinking"):
         table["reasoning"] = "auto"
         table["preserve_thinking"] = base["preserve_thinking"]

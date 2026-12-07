@@ -72,9 +72,15 @@ from mtplx.block_draft.depth import (
 )
 from mtplx.block_draft.model import BlockDrafter, ContextRing, TargetHead
 from mtplx.block_draft.probe import WidenedTargetSession, reduce_widened_tap
+from mtplx.block_draft import serve_loop as bd_serve_loop
 from mtplx.block_draft.serve_loop import (
+    DEFAULT_ROUND_SPLIT,
+    ROUND_SPLIT_ENV,
     BlockDraftTargetAdapter,
+    _ensure_round_spin_lead,
     _estimate_smode_q4_pack_bytes,
+    _resolve_round_split,
+    _round_site,
 )
 from mtplx.block_draft.spec import (
     BlockDrafterSpec,
@@ -980,6 +986,84 @@ def test_causal_depth_controller_buckets_free_label_and_probing(monkeypatch) -> 
     assert summary["enabled"] is True
     assert summary["extra_row_labels"] == 24
     assert summary["context_bucket"] == 0
+
+
+def test_block_draft_round_site_split_defaults_overrides_and_spin_lead(monkeypatch) -> None:
+    monkeypatch.setattr(bd_serve_loop, "load_early", lambda: None)
+    monkeypatch.setattr(bd_serve_loop._engine_runtime, "_ENGINE", None)
+    monkeypatch.delenv(ROUND_SPLIT_ENV, raising=False)
+    monkeypatch.delenv("MTPLX_SPIN_LEAD_US", raising=False)
+    monkeypatch.delenv("MTPLX_NATIVE_ENGINE_SPIN_US", raising=False)
+    monkeypatch.delenv("MTPLX_NATIVE_ENGINE_FAST_STEP", raising=False)
+
+    assert ROUND_SPLIT_ENV == "MTPLX_BLOCK_DRAFT_ROUND_SPLIT"
+    assert DEFAULT_ROUND_SPLIT == 128
+
+    fake_dr = SimpleNamespace(pinned_arrays=lambda: [], live_pinned_arrays=lambda: [])
+
+    # Default split=128 with MTPLX_*={} and empty/whitespace values.
+    for val in (None, "", "   "):
+        if val is None:
+            monkeypatch.delenv(ROUND_SPLIT_ENV, raising=False)
+        else:
+            monkeypatch.setenv(ROUND_SPLIT_ENV, val)
+        assert _resolve_round_split() == 128
+        site = _round_site(SimpleNamespace(), fake_dr, is_widened=True)
+        assert site._split == 128
+
+    # Valid non-negative env overrides (0 disables splitting; 256 sets 256-launch CBs).
+    for raw, expected in (("0", 0), ("128", 128), ("256", 256), (" 64 ", 64)):
+        monkeypatch.setenv(ROUND_SPLIT_ENV, raw)
+        assert _resolve_round_split() == expected
+        site = _round_site(SimpleNamespace(), fake_dr, is_widened=True)
+        assert site._split == expected
+
+    # Invalid, negative, or int32-overflowing values fail safe to 128.
+    for bad in ("-1", "-128", "abc", "12.5", "none", "nan", "true", "9999999999999"):
+        monkeypatch.setenv(ROUND_SPLIT_ENV, bad)
+        assert _resolve_round_split() == 128
+        site = _round_site(SimpleNamespace(), fake_dr, is_widened=True)
+        assert site._split == 128
+
+    # Spin-lead configures once a native engine exists (never creates one eagerly on CPU).
+    class _FakeEngine:
+        def __init__(self, initial_us: int = 0) -> None:
+            self._us = initial_us
+            self.calls: list[int] = []
+
+        def spin_lead_us(self) -> int:
+            return self._us
+
+        def set_spin_lead_us(self, us: int) -> int:
+            self._us = int(us)
+            self.calls.append(self._us)
+            return self._us
+
+    monkeypatch.delenv(ROUND_SPLIT_ENV, raising=False)
+    rt = SimpleNamespace()
+    site_cached = _round_site(rt, fake_dr, is_widened=True)
+    assert site_cached._engine is None
+
+    eng = _FakeEngine()
+    site_cached._engine = eng
+    assert _round_site(rt, fake_dr, is_widened=True) is site_cached
+    expected_spin = bd_serve_loop._engine_runtime.DEFAULT_QWEN4_SPIN_LEAD_US
+    assert eng.spin_lead_us() == expected_spin
+    assert eng.calls == [expected_spin]
+    assert getattr(eng, "_mtplx_qwen4_spin_configured", False) is True
+
+    # Already-configured engine is a fast no-op on subsequent rounds.
+    _ensure_round_spin_lead(site_cached)
+    assert eng.calls == [expected_spin]
+
+    # Explicit MTPLX_SPIN_LEAD_US=0 is respected.
+    monkeypatch.setenv("MTPLX_SPIN_LEAD_US", "0")
+    eng_zero = _FakeEngine(initial_us=expected_spin)
+    site_zero = _round_site(SimpleNamespace(), fake_dr, is_widened=True)
+    site_zero._engine = eng_zero
+    _ensure_round_spin_lead(site_zero)
+    assert eng_zero.spin_lead_us() == 0
+    assert eng_zero.calls == [0]
 
 
 # ---------------------------------------------------------------------------

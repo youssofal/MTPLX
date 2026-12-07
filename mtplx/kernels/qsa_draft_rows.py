@@ -530,9 +530,9 @@ def _probe_gqa(
             got = attention(q, keys, values, mx.array(chosen), tail_start, total, scale)
             mx.eval(stock, got)
         except Exception as exc:  # noqa: BLE001 - a build failure leaves the stock call serving
-            return f"the row-list attention did not run at {total} rows, GQA={hq} ({type(exc).__name__}: {exc})"
+            return f"the row-list attention did not run at {total} rows, GQA={hq}, dtype={dtype} ({type(exc).__name__}: {exc})"
         if not launch_cuts.bits_equal(got, stock):
-            return f"the row-list attention differs from the stock call at {total} rows (GQA={hq}, {blocks} blocks)"
+            return f"the row-list attention differs from the stock call at {total} rows (GQA={hq}, dtype={dtype}, {blocks} blocks)"
         del keys, values, mask, stock, got
         mx.clear_cache()
     return None
@@ -540,26 +540,28 @@ def _probe_gqa(
 
 def _probe() -> Optional[str]:
     """Bit for bit against the stock call on this GPU across every supported GQA
-    ratio (4B=4, 27B=6, 35B=8, Flash-Next=12) and block count boundary."""
+    ratio (4B=4, 27B=6, 35B=8, Flash-Next=12), active probe dtype, and block
+    count boundary."""
 
     import numpy as np
+
+    from mtplx.kernels import gdn_conv_norm
 
     source, reason = _sources()
     if source is None:
         return reason
     rng = np.random.default_rng(20261112)
-    err = _probe_gqa(GQA, PROBE_KEYS, rng)
-    if err is not None:
-        return err
-    for gqa in SUPPORTED_GQA:
-        if gqa == GQA:
-            continue
-        err = _probe_gqa(gqa, _EXTRA_GQA_PROBE_KEYS, rng)
+    for idx, probe_dtype in enumerate(gdn_conv_norm.gdn_probe_dtypes()):
+        primary_keys = PROBE_KEYS if idx == 0 else _EXTRA_GQA_PROBE_KEYS
+        err = _probe_gqa(GQA, primary_keys, rng, dtype=probe_dtype)
         if err is not None:
             return err
-    err = _probe_gqa(GQA, _EXTRA_GQA_PROBE_KEYS, rng, dtype=mx.float16)
-    if err is not None:
-        return err
+        for gqa in SUPPORTED_GQA:
+            if gqa == GQA:
+                continue
+            err = _probe_gqa(gqa, _EXTRA_GQA_PROBE_KEYS, rng, dtype=probe_dtype)
+            if err is not None:
+                return err
     return None
 
 

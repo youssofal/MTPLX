@@ -161,6 +161,20 @@ def _patch_config(path: Path) -> bool:
             if str(section.get(key, "")) == "bfloat16":
                 section[key] = "float16"
                 touched = True
+        sv = section.get("split_vocab")
+        if isinstance(sv, dict):
+            mods = sv.get("modules")
+            if isinstance(mods, dict):
+                for entry in mods.values():
+                    if isinstance(entry, dict) and str(entry.get("scale_dtype", "")) == "bfloat16":
+                        entry["scale_dtype"] = "float16"
+                        touched = True
+        qcfg = section.get("quantization")
+        if isinstance(qcfg, dict):
+            for entry in qcfg.values():
+                if isinstance(entry, dict) and str(entry.get("scale_dtype", "")) == "bfloat16":
+                    entry["scale_dtype"] = "float16"
+                    touched = True
     if touched:
         path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     return touched
@@ -276,6 +290,20 @@ def derive(
         for item in sorted(parent.rglob("*")):
             relative = item.relative_to(parent)
             target = partial / relative
+            if relative.parts[0] == "block_drafter":
+                # Keep block_drafter untouched in original BF16 precision (SwiGLU overflows FP16 65504).
+                if len(relative.parts) == 1:
+                    log(f"[fp16] {relative} (preserved BF16)")
+                if item.is_symlink():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    os.symlink(item.resolve(), target)
+                    copied.append(str(relative))
+                elif item.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                else:
+                    _clone(item, target)
+                    copied.append(str(relative))
+                continue
             if item.is_dir() or item.name == MANIFEST:
                 continue
             if item.suffix == ".safetensors":
@@ -288,9 +316,6 @@ def derive(
                 _clone(item, target)
                 copied.append(str(relative))
         config_patched = _patch_config(partial / "config.json")
-        block_drafter_config = partial / "block_drafter" / "config.json"
-        if block_drafter_config.is_file():
-            config_patched = _patch_config(block_drafter_config) or config_patched
         if inkling:
             from .forge_inkling import REVISION, stamp_fp16_variant
 

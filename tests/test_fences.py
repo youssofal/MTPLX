@@ -43,23 +43,42 @@ def test_dense_verify_admits_only_measured_hybrid_geometries(width, mlp, layers,
     assert fences.DENSE_VERIFY.why_not(shifted)
 
 
-def test_an_fp16_sibling_is_told_which_bfloat16_kernels_it_does_not_get():
-    """M1 and M2 run FP16 siblings. The kernels built for bfloat16 decline them call by call, so the plan says
-    so at startup. The selected-row gather copies 16-bit values of either type, so it serves them."""
+def test_fp16_sibling_is_inside_every_fence_and_non_16bit_is_declined():
+    """M1 and M2 run FP16 siblings. All seven 16-bit kernels accept both bfloat16 and float16, so an FP16
+    sibling emits no false startup alarm; only non-16-bit packs (e.g. float32) are declined."""
+
+    assert fences.BF16_KERNELS is fences.HALF_FLOAT_KERNELS
 
     config = candidate_shapes.FLASH_NEXT.config()
     config["text_config"]["dtype"] = "float16"  # what forge_fp16 writes into a sibling's config
     plan = fences.plan(config)
 
     assert plan.geometry.float_type == "float16" and plan.geometry.describe().endswith(", in float16")
-    assert {verdict.fence.name: verdict.why_not for verdict in plan.declined} == {
-        "bfloat16_kernels": "float type is float16, built for bfloat16",
-    }
+    assert plan.declined == ()
+    assert plan.lines() == []
     assert plan.serves(fences.FIXED_VERIFY) and plan.serves(fences.SELECTED_ROW_GATHER)
-    assert any(line.startswith("[mtplx] bfloat16_kernels off for this pack: float type is float16") for line in plan.lines())
+    assert plan.serves(fences.HALF_FLOAT_KERNELS) and plan.serves(fences.BF16_KERNELS)
+    assert "half_float_kernels" in plan.report()["serves"]
+    assert plan.report()["declined"] == {}
+
     # A published pack names bfloat16 (or nothing): inside every fence, as before.
     assert fences.plan(candidate_shapes.FLASH_NEXT.config()).declined == ()
     assert fences.survey(FLASH_NEXT).geometry.float_type == "bfloat16"
+
+    # A float32 pack is outside both 16-bit float fences and reported truthfully at startup.
+    fp32_config = candidate_shapes.FLASH_NEXT.config()
+    fp32_config["text_config"]["dtype"] = "float32"
+    fp32_plan = fences.plan(fp32_config)
+    assert fp32_plan.verdict(fences.HALF_FLOAT_KERNELS).why_not == (
+        "float type is float32, built for bfloat16 or float16"
+    )
+    assert not fp32_plan.serves(fences.HALF_FLOAT_KERNELS)
+    assert any(
+        line.startswith(
+            "[mtplx] half_float_kernels off for this pack: float type is float32, built for bfloat16 or float16"
+        )
+        for line in fp32_plan.lines()
+    )
 
 
 def test_a_fence_names_the_first_size_that_differs():

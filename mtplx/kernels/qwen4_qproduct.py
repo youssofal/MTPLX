@@ -633,7 +633,10 @@ def shape_wins_fence(
     * Compact MTP draft vocab (``65536 <= N < 131072``):
       - Q8: wins at ``M in 6..12`` by ``+8% to +15%`` (``-0.04 to -0.10 ms``).
     * Wide Q8 trunk projections (``10240 <= N < 65536``, e.g. ``in_proj_fused``
-      12,352 / 16,544 and ``FN q_proj / qkv_fused`` 12,288 / 13,312):
+      12,352 / 16,544 and ``FN q_proj / qkv_fused`` 12,288 / 13,312; plus
+      aligned ``8192 <= N < 10240`` with ``N % 8 == 0`` and ``K == 2048``,
+      e.g. ``35B q_proj`` 8,192 and ``qkv_fused`` 9,216 / 9,856 where
+      ``tile_n = NSG * NR = 8`` and ``VPT = 8``):
       - Q8: wins at ``M in 6..12`` by ``+9% to +31%`` (``-0.35 to -2.19 ms/rd``).
     * Medium Q8 output projections (``2048 <= N <= 4096`` and ``K <= 4096``, e.g.
       ``35B self_attn.o_proj`` & ``linear_attn.out_proj`` 2048x4096):
@@ -675,6 +678,8 @@ def shape_wins_fence(
 
     if bits == 8:
         if n >= 10240:
+            return 6 <= rows <= max_m
+        if 8192 <= n < 10240 and n % 8 == 0 and k == 2048:
             return 6 <= rows <= max_m
         if 2048 <= n <= 4096 and k <= 4096:
             return 6 <= rows <= min(8, max_m)
@@ -1085,6 +1090,47 @@ def _configure_wrapper_plans(
     object.__setattr__(inst, "_qproduct_kern", _kernel() if plans else None)
 
 
+def _maybe_smode_nax_q8(
+    x: mx.array,
+    weight: mx.array,
+    scales: mx.array,
+    biases: mx.array | None,
+    *,
+    rows: int,
+    k: int,
+    n: int,
+    bits: int,
+    group_size: int,
+    mode: str,
+) -> mx.array | None:
+    """Dispatch Class-C M5+ NAX 8-bit matmul strictly inside S-Mode verify scope."""
+    if (
+        bits != 8
+        or rows < 8
+        or rows > MAX_ROWS
+        or biases is None
+        or scales.dtype != x.dtype
+        or biases.dtype != x.dtype
+        or x.shape[-1] != k
+    ):
+        return None
+    from mtplx.kernels.nax_verify_qmm import smode_nax_verify_active
+
+    if not smode_nax_verify_active():
+        return None
+    from mtplx.kernels import nax_q8_matmul as _nq8
+
+    if not _nq8.smode_enabled():
+        return None
+    if not _nq8.wins_smode_fence(
+        rows, k, n, bits=bits, group_size=group_size, mode=mode, dtype=x.dtype
+    ):
+        return None
+    return _nq8.nax_q8_matmul(
+        mx.contiguous(x), weight, scales, biases, group_size=group_size
+    )
+
+
 class QProductQuantizedLinear(nn.QuantizedLinear):
     """``nn.QuantizedLinear`` subclass that dispatches eligible widths through qproduct.
 
@@ -1147,6 +1193,22 @@ class QProductQuantizedLinear(nn.QuantizedLinear):
             rows = 1
             for dim in shape[:-1]:
                 rows *= dim
+
+        nax_out = _maybe_smode_nax_q8(
+            x,
+            self["weight"],
+            self["scales"],
+            self.get("biases"),
+            rows=rows,
+            k=self._qproduct_k,
+            n=self._qproduct_n,
+            bits=self.bits,
+            group_size=self.group_size,
+            mode=self.mode,
+        )
+        if nax_out is not None:
+            bias = self.get("bias")
+            return nax_out + bias if bias is not None else nax_out
 
         plan = self._qproduct_plans.get((x.dtype, rows))
         if plan is None or shape[-1] != self._qproduct_k:
@@ -1211,7 +1273,8 @@ class QProductFusedProjection(nn.Module):
         _configure_wrapper_plans(inst, fenced=fenced, nax_gpu=nax_gpu)
         return inst
 
-    def __call__(self, x: mx.array):
+    def forward_unsplit(self, x: mx.array) -> mx.array:
+        """Compute the concatenated ``[..., N]`` projection without ``mx.split``."""
         smode_pack = getattr(self, "_mtplx_smode_q4_pack", None)
         if smode_pack is not None or self.bits == 4:
             from mtplx.kernels.nax_verify_qmm import (
@@ -1223,8 +1286,7 @@ class QProductFusedProjection(nn.Module):
 
             if smode_nax_verify_active():
                 if smode_pack is not None:
-                    y = smode_verify_q4_linear(x, smode_pack)
-                    return mx.split(y, self._splits, axis=-1)
+                    return smode_verify_q4_linear(x, smode_pack)
                 if nax_q4_supported(
                     x,
                     self.weight,
@@ -1234,10 +1296,9 @@ class QProductFusedProjection(nn.Module):
                     bits=self.bits,
                     mode=self.mode,
                 ):
-                    y = nax_q4_matmul(
+                    return nax_q4_matmul(
                         x, self.weight, self.scales, self.biases, group_size=self.group_size
                     )
-                    return mx.split(y, self._splits, axis=-1)
         shape = x.shape
         ndim = len(shape)
         if ndim == 3 and shape[0] == 1:
@@ -1251,10 +1312,25 @@ class QProductFusedProjection(nn.Module):
             for dim in shape[:-1]:
                 rows *= dim
 
+        nax_out = _maybe_smode_nax_q8(
+            x,
+            self.weight,
+            self.scales,
+            self.biases,
+            rows=rows,
+            k=self._qproduct_k,
+            n=self._qproduct_n,
+            bits=self.bits,
+            group_size=self.group_size,
+            mode=self.mode,
+        )
+        if nax_out is not None:
+            return nax_out
+
         plan = self._qproduct_plans.get((x.dtype, rows))
         if plan is None or shape[-1] != self._qproduct_k:
             _STATS["fallback_calls"] += 1
-            y = mx.quantized_matmul(
+            return mx.quantized_matmul(
                 x,
                 self.weight,
                 scales=self.scales,
@@ -1264,7 +1340,6 @@ class QProductFusedProjection(nn.Module):
                 bits=self.bits,
                 mode=self.mode,
             )
-            return mx.split(y, self._splits, axis=-1)
 
         template, grid, threadgroup, out_shape = plan
         x2 = mx.contiguous(x).reshape(rows, self._qproduct_k)
@@ -1277,7 +1352,10 @@ class QProductFusedProjection(nn.Module):
             output_dtypes=[x.dtype],
         )[0]
         _STATS["kernel_calls"] += 1
-        return mx.split(y.reshape(*shape[:-1], self._qproduct_n), self._splits, axis=-1)
+        return y.reshape(*shape[:-1], self._qproduct_n)
+
+    def __call__(self, x: mx.array):
+        return mx.split(self.forward_unsplit(x), self._splits, axis=-1)
 
 
 def _is_fused_proj(module: Any) -> bool:
