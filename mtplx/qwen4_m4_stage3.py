@@ -618,6 +618,14 @@ def _m4_paired_routed_glu_residual_tail_forward(
     )
 
 
+def _flush_pending_before_ple(hidden: mx.array, pending: Any) -> mx.array:
+    from .models.qwen4_exp import _hyper_residual_write, _record_deferred_combine_event
+
+    hidden = _hyper_residual_write(hidden, *pending)
+    _record_deferred_combine_event("flushes_ple")
+    return hidden
+
+
 def _m4_routed_down_residual_tail_layer_forward(
     layer: DecoderLayer,
     hidden: mx.array,
@@ -626,11 +634,19 @@ def _m4_routed_down_residual_tail_layer_forward(
     ssm_mask: mx.array,
     cache: Any,
     tap_prev_out: list[Any] | None = None,
+    pending: Any = None,
 ) -> mx.array:
     if "ple" in layer:
+        if pending is not None:
+            hidden = _flush_pending_before_ple(hidden, pending)
+            pending = None
         hidden = hidden + layer.ple(hidden, input_ids, cache)
 
-    mixed, hyper, inject = layer.attn_hyper_connection(hidden)
+    mixed, hyper, inject = (
+        layer.attn_hyper_connection(hidden)
+        if pending is None
+        else layer.attn_hyper_connection(hidden, pending=pending)
+    )
     if tap_prev_out is not None:
         tap_prev_out[0] = mixed
     if layer.is_linear:
@@ -658,11 +674,19 @@ def _m4_paired_routed_glu_residual_tail_layer_forward(
     ssm_mask: mx.array,
     cache: Any,
     tap_prev_out: list[Any] | None = None,
+    pending: Any = None,
 ) -> mx.array:
     if "ple" in layer:
+        if pending is not None:
+            hidden = _flush_pending_before_ple(hidden, pending)
+            pending = None
         hidden = hidden + layer.ple(hidden, input_ids, cache)
 
-    mixed, hyper, inject = layer.attn_hyper_connection(hidden)
+    mixed, hyper, inject = (
+        layer.attn_hyper_connection(hidden)
+        if pending is None
+        else layer.attn_hyper_connection(hidden, pending=pending)
+    )
     if tap_prev_out is not None:
         tap_prev_out[0] = mixed
     if layer.is_linear:
@@ -692,14 +716,23 @@ def _moe_grouped_verify_layer_forward(
     ssm_mask: mx.array,
     cache: Any,
     tap_prev_out: list[Any] | None = None,
-) -> mx.array:
-    """Full decoder layer forward using coalesced ``moe_grouped_verify`` for ``2 <= M <= 16``."""
+    pending: Any = None,
+    defer_combine: bool = False,
+) -> Any:
+    """Full decoder layer forward using coalesced ``moe_grouped_verify`` for ``1 <= M <= 16``."""
 
     from .kernels import moe_grouped_verify
 
     if "ple" in layer:
+        if pending is not None:
+            hidden = _flush_pending_before_ple(hidden, pending)
+            pending = None
         hidden = hidden + layer.ple(hidden, input_ids, cache)
-    mixed, hyper, inject = layer.attn_hyper_connection(hidden)
+    mixed, hyper, inject = (
+        layer.attn_hyper_connection(hidden)
+        if pending is None
+        else layer.attn_hyper_connection(hidden, pending=pending)
+    )
     if tap_prev_out is not None:
         tap_prev_out[0] = mixed
     if layer.is_linear:
@@ -709,19 +742,25 @@ def _moe_grouped_verify_layer_forward(
     mixed, hyper, inject = layer.mlp_hyper_connection(
         hyper, pending=(block_out, inject)
     )
+    down_mode = getattr(layer.mlp, "_mtplx_moe_grouped_down_mode", "auto")
+    if defer_combine:
+        block_out = moe_grouped_verify.forward(
+            layer.mlp,
+            mixed,
+            down_mode=down_mode,
+        )
+        return hyper, (block_out, inject)
     return moe_grouped_verify.forward(
         layer.mlp,
         mixed,
         hyper,
         inject,
-        down_mode=getattr(
-            layer.mlp, "_mtplx_moe_grouped_down_mode", "auto"
-        ),
+        down_mode=down_mode,
     )
 
 
 def _try_moe_grouped_verify_block(block: SparseMoeBlock, x: mx.array, rows: int) -> mx.array | None:
-    if 2 <= rows <= 16 and getattr(block, "_mtplx_moe_grouped_verify", None):
+    if 1 <= rows <= 16 and getattr(block, "_mtplx_moe_grouped_verify", None):
         from .kernels import moe_grouped_verify
 
         if moe_grouped_verify.serves(block, rows, x.dtype):
@@ -760,9 +799,21 @@ class _M4RoutedDownReduceSparseMoeBlock(SparseMoeBlock):
 
 
 class _M4RoutedDownResidualTailDecoderLayer(DecoderLayer):
-    def __call__(self, hidden, *, input_ids, ssm_mask, cache, tap_prev_out=None):
+    _supports_deferred_combine: bool = True
+
+    def __call__(
+        self,
+        hidden,
+        *,
+        input_ids,
+        ssm_mask,
+        cache,
+        tap_prev_out=None,
+        pending=None,
+        defer_combine: bool = False,
+    ):
         rows = int(hidden.size // hidden.shape[-1])
-        if 2 <= rows <= 16 and getattr(self.mlp, "_mtplx_moe_grouped_verify", None):
+        if 1 <= rows <= 16 and getattr(self.mlp, "_mtplx_moe_grouped_verify", None):
             from .kernels import moe_grouped_verify
 
             if moe_grouped_verify.serves(self.mlp, rows, hidden.dtype):
@@ -773,8 +824,10 @@ class _M4RoutedDownResidualTailDecoderLayer(DecoderLayer):
                     ssm_mask=ssm_mask,
                     cache=cache,
                     tap_prev_out=tap_prev_out,
+                    pending=pending,
+                    defer_combine=defer_combine,
                 )
-        if rows == 4:
+        if rows == 4 and not defer_combine:
             return _m4_routed_down_residual_tail_layer_forward(
                 self,
                 hidden,
@@ -782,6 +835,7 @@ class _M4RoutedDownResidualTailDecoderLayer(DecoderLayer):
                 ssm_mask=ssm_mask,
                 cache=cache,
                 tap_prev_out=tap_prev_out,
+                pending=pending,
             )
         return super().__call__(
             hidden,
@@ -789,6 +843,8 @@ class _M4RoutedDownResidualTailDecoderLayer(DecoderLayer):
             ssm_mask=ssm_mask,
             cache=cache,
             tap_prev_out=tap_prev_out,
+            pending=pending,
+            defer_combine=defer_combine,
         )
 
 
@@ -802,6 +858,7 @@ def _rows_layer_forward(
     context: str,
     form: str,
     tap_prev_out: list[Any] | None = None,
+    pending: Any = None,
 ) -> mx.array:
     """The layer at a decode width other than four (launch cut decode_widths):
     the stock layer with its expert block and residual write in the fused
@@ -810,9 +867,16 @@ def _rows_layer_forward(
     from .kernels import moe_rows
 
     if "ple" in layer:
+        if pending is not None:
+            hidden = _flush_pending_before_ple(hidden, pending)
+            pending = None
         hidden = hidden + layer.ple(hidden, input_ids, cache)
 
-    mixed, hyper, inject = layer.attn_hyper_connection(hidden)
+    mixed, hyper, inject = (
+        layer.attn_hyper_connection(hidden)
+        if pending is None
+        else layer.attn_hyper_connection(hidden, pending=pending)
+    )
     if tap_prev_out is not None:
         tap_prev_out[0] = mixed
     if layer.is_linear:
@@ -833,14 +897,30 @@ class _DraftRowDecoderLayer(DecoderLayer):
     ``moe_draft_row``, bound by ``moe_rows.install_draft_layer``); every other
     call is the stock layer."""
 
-    def __call__(self, hidden, *, input_ids, ssm_mask, cache, tap_prev_out=None):
+    _supports_deferred_combine: bool = True
+
+    def __call__(
+        self,
+        hidden,
+        *,
+        input_ids,
+        ssm_mask,
+        cache,
+        tap_prev_out=None,
+        pending=None,
+        defer_combine: bool = False,
+    ):
         from .kernels import launch_cuts, moe_rows
 
         rows = int(hidden.size // hidden.shape[-1])
         form = moe_rows.draft_form(self, rows, hidden.dtype)
-        if form is not None and not self.is_linear and "ple" not in self:
+        if form is not None and not defer_combine and not self.is_linear and "ple" not in self:
             moe_rows.note_draft_engaged()
-            mixed, hyper, inject = self.attn_hyper_connection(hidden)
+            mixed, hyper, inject = (
+                self.attn_hyper_connection(hidden)
+                if pending is None
+                else self.attn_hyper_connection(hidden, pending=pending)
+            )
             if tap_prev_out is not None:
                 tap_prev_out[0] = mixed
             block_out = self.self_attn(mixed, cache)
@@ -856,6 +936,8 @@ class _DraftRowDecoderLayer(DecoderLayer):
             ssm_mask=ssm_mask,
             cache=cache,
             tap_prev_out=tap_prev_out,
+            pending=pending,
+            defer_combine=defer_combine,
         )
 
 
@@ -876,7 +958,19 @@ def install_draft_row_layer(text: Any) -> dict[str, Any]:
 
 
 class _M4PairedRoutedGluResidualTailDecoderLayer(DecoderLayer):
-    def __call__(self, hidden, *, input_ids, ssm_mask, cache, tap_prev_out=None):
+    _supports_deferred_combine: bool = True
+
+    def __call__(
+        self,
+        hidden,
+        *,
+        input_ids,
+        ssm_mask,
+        cache,
+        tap_prev_out=None,
+        pending=None,
+        defer_combine: bool = False,
+    ):
         rows = int(hidden.size // hidden.shape[-1])
         if rows == 4:
             # In opt-in S-Mode, prefer moe_grouped_verify when installed so M=4
@@ -899,16 +993,20 @@ class _M4PairedRoutedGluResidualTailDecoderLayer(DecoderLayer):
                     ssm_mask=ssm_mask,
                     cache=cache,
                     tap_prev_out=tap_prev_out,
+                    pending=pending,
+                    defer_combine=defer_combine,
                 )
-            return _m4_paired_routed_glu_residual_tail_layer_forward(
-                self,
-                hidden,
-                input_ids=input_ids,
-                ssm_mask=ssm_mask,
-                cache=cache,
-                tap_prev_out=tap_prev_out,
-            )
-        if 2 <= rows <= 16 and getattr(self.mlp, "_mtplx_moe_grouped_verify", None):
+            if not defer_combine:
+                return _m4_paired_routed_glu_residual_tail_layer_forward(
+                    self,
+                    hidden,
+                    input_ids=input_ids,
+                    ssm_mask=ssm_mask,
+                    cache=cache,
+                    tap_prev_out=tap_prev_out,
+                    pending=pending,
+                )
+        if 1 <= rows <= 16 and getattr(self.mlp, "_mtplx_moe_grouped_verify", None):
             from .kernels import moe_grouped_verify
 
             if moe_grouped_verify.serves(self.mlp, rows, hidden.dtype):
@@ -919,8 +1017,10 @@ class _M4PairedRoutedGluResidualTailDecoderLayer(DecoderLayer):
                     ssm_mask=ssm_mask,
                     cache=cache,
                     tap_prev_out=tap_prev_out,
+                    pending=pending,
+                    defer_combine=defer_combine,
                 )
-        if rows <= 8 and hidden.dtype in _STREAM_DTYPES:
+        if rows <= 8 and not defer_combine and hidden.dtype in _STREAM_DTYPES:
             from .kernels import moe_rows
 
             served = moe_rows.form_for(self, rows)
@@ -934,6 +1034,7 @@ class _M4PairedRoutedGluResidualTailDecoderLayer(DecoderLayer):
                     context=served[0],
                     form=served[1],
                     tap_prev_out=tap_prev_out,
+                    pending=pending,
                 )
         return super().__call__(
             hidden,
@@ -941,6 +1042,8 @@ class _M4PairedRoutedGluResidualTailDecoderLayer(DecoderLayer):
             ssm_mask=ssm_mask,
             cache=cache,
             tap_prev_out=tap_prev_out,
+            pending=pending,
+            defer_combine=defer_combine,
         )
 
 

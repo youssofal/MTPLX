@@ -38,6 +38,7 @@ from .a3b_compiled_target_prefix import (
 from .a3b_whole_moe import validate_a3b_whole_moe_request
 from .adaptive import AdaptiveDepthPolicy, ExpectedValueDepthPolicy
 from .adaptive_dtemp import build_adaptive_dtemp_controller
+from .round_depth import RoundDepth
 from . import round_program as _round_program
 from .attention_context import (
     attention_phase,
@@ -6260,9 +6261,11 @@ class GenerationStats:
     total_rounds: int = field(default=0, kw_only=True)
     native_rounds: int = field(default=0, kw_only=True)
     native_round_pct: float | None = field(default=None, kw_only=True)
-    prefill_native_steps: int = field(default=0, kw_only=True)
+    prefill_native_steps: int | None = field(default=None, kw_only=True)
     prefill_total_steps: int = field(default=0, kw_only=True)
     prefill_native_pct: float | None = field(default=None, kw_only=True)
+    fused_round_time_s: float = field(default=0.0, kw_only=True)
+    prefill_routes: dict[str, object] = field(default_factory=dict, kw_only=True)
     draft_native_rounds: int = field(default=0, kw_only=True)
     draft_total_rounds: int = field(default=0, kw_only=True)
     draft_native_pct: float | None = field(default=None, kw_only=True)
@@ -11364,9 +11367,292 @@ def _chain_draft_metrics_from_support(
     }
 
 
+def _adaptive_policy_floor_depth(policy: Any) -> int:
+    """Minimum depth drafted before ``policy`` can ever stop a round early."""
+    if policy is None:
+        return 1
+    raw_base = getattr(policy, "base_depth", None)
+    if raw_base is not None:
+        return max(1, int(raw_base))
+    raw_min = getattr(policy, "min_depth", None)
+    if raw_min is not None:
+        return max(1, int(raw_min))
+    return 1
+
+
+def _adaptive_policy_can_extend(policy: Any, depth: int) -> bool:
+    """True when ``policy`` can actually stop early or extend within ``depth``."""
+    if policy is None or not hasattr(policy, "should_continue_after_draft"):
+        return False
+    return _adaptive_policy_floor_depth(policy) < int(depth)
+
+
+def _adaptive_policy_stage1_depth(policy: Any, cycle_depth: int) -> int:
+    """Stage-1 native draft chain width for an adaptive depth policy.
+
+    For ``RoundDepth`` probe rounds, the probe target depth is known upfront,
+    allowing the whole probe to run in one native ``qwen4.draft`` CB.
+    """
+    if policy is None:
+        return int(cycle_depth)
+    floor = _adaptive_policy_floor_depth(policy)
+    probes = getattr(policy, "_probes", None)
+    if isinstance(probes, list) and probes:
+        target = max(1, int(probes[0]))
+        return min(int(cycle_depth), max(floor, target))
+    return min(int(cycle_depth), floor)
+
+
+def _greedy_chain_draft_metrics(res: Any, index: int) -> dict[str, float]:
+    """Derive adaptive-policy confidence metrics from a greedy draft chain result."""
+    raw = getattr(res, "raw_support", None)
+    if raw is not None and len(raw) >= 3:
+        return _chain_draft_metrics_from_support(raw[1][index], raw[2][index])
+    return {"top1_prob_topk": 0.5}
+
+
+def _snap_context_copy_block_to_ladder(
+    block: list[int],
+    compiled_widths: frozenset[int],
+) -> list[int]:
+    """Snap a truncated context-copy block onto ``compiled_widths`` or skip it.
+
+    Prevents short warmups and ``max_tokens`` tails from firing off-ladder eager
+    ``width_off_the_ladder`` / ``ccopy_block`` fallbacks when remaining tokens
+    fall below the minimum compiled ladder width.
+    """
+    if not compiled_widths or not block:
+        return block
+    width = 1 + len(block)
+    if width in compiled_widths:
+        return block
+    target_w = max((w for w in compiled_widths if 2 <= w <= width), default=0)
+    if target_w >= 2:
+        return block[: target_w - 1]
+    return []
+
+
+_GDN_WIDE_COUNTER_KEYS: tuple[str, ...] = (
+    "calls",
+    "checks",
+    "check_failures",
+    "fallbacks",
+    "unchecked_calls",
+)
+
+
+def _snapshot_gdn_wide_recurrence() -> dict[str, int]:
+    """Snapshot cumulative process ``gdn_wide_recurrence`` counters."""
+    try:
+        from .kernels.gdn_recurrence_wide import stats as _wide_stats
+
+        raw = _wide_stats()
+        return {key: int(raw.get(key, 0) or 0) for key in _GDN_WIDE_COUNTER_KEYS}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _delta_gdn_wide_recurrence(before: Mapping[str, int]) -> dict[str, int]:
+    """Compute non-negative per-request delta for ``gdn_wide_recurrence`` counters."""
+    if not before:
+        return {}
+    after = _snapshot_gdn_wide_recurrence()
+    if not after:
+        return {}
+    return {
+        key: max(0, int(after.get(key, 0)) - int(before.get(key, 0)))
+        for key in _GDN_WIDE_COUNTER_KEYS
+    }
+
+
+def _prefill_routes_receipt(gdn_wide_before: Mapping[str, int]) -> dict[str, object]:
+    """Build per-request ``prefill_routes`` dict carrying delta ``gdn_wide_recurrence``."""
+    delta = _delta_gdn_wide_recurrence(gdn_wide_before)
+    if not delta:
+        return {}
+    return {"gdn_wide_recurrence": delta}
+
+
+_MAX_THERMAL_PACING_DELAY_MS: float = 250.0
+_THERMAL_PACING_ABORT_SLICE_S: float = 0.01
+
+
+def _resolve_thermal_pacing_fn() -> Callable[[], float] | None:
+    """Resolve optional ``mtplx.overdrive.active_pacing_delay_ms`` once per request."""
+    try:
+        from . import overdrive as _overdrive_mod
+    except Exception:  # noqa: BLE001
+        return None
+    fn = getattr(_overdrive_mod, "active_pacing_delay_ms", None)
+    return fn if callable(fn) else None
+
+
+def _apply_thermal_pacing_delay(
+    pacing_fn: Callable[[], float] | None,
+    *,
+    abort_event: Any | None = None,
+    abort_check: Callable[[], bool] | None = None,
+) -> float:
+    """Sleep interruptibly at decode round tail when pacing delay > 0 ms.
+
+    Clamped to ``<= 250.0`` ms per INTERFACE.md Seam 1. No-op at default ``0.0``.
+    """
+    if pacing_fn is None:
+        return 0.0
+    try:
+        raw_ms = float(pacing_fn())
+    except Exception:  # noqa: BLE001
+        return 0.0
+    if not (raw_ms > 0.0) or not math.isfinite(raw_ms):
+        return 0.0
+    delay_ms = min(raw_ms, _MAX_THERMAL_PACING_DELAY_MS)
+    delay_s = delay_ms / 1000.0
+    if abort_event is not None and hasattr(abort_event, "wait"):
+        abort_event.wait(delay_s)
+        return delay_ms
+    if abort_check is not None:
+        deadline = time.perf_counter() + delay_s
+        while True:
+            try:
+                if abort_check():
+                    break
+            except Exception:  # noqa: BLE001
+                break
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0.0:
+                break
+            time.sleep(min(remaining, _THERMAL_PACING_ABORT_SLICE_S))
+        return delay_ms
+    time.sleep(delay_s)
+    return delay_ms
+
+
+def _block_draft_speculative_counts(
+    bd: Any,
+    extra: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Derive speculative draft/accept/bonus/correction counts for block-drafter."""
+    rounds = max(0, int(getattr(bd, "rounds", 0) or 0))
+    accepted_drafts = max(0, int(getattr(bd, "accepted_drafts", 0) or 0))
+    block_size = max(1, int(getattr(bd, "block_size", 1) or 1))
+    raw_counts = extra.get("verify_width_counts")
+    width_counts: list[tuple[int, int]] = []
+    if isinstance(raw_counts, Mapping):
+        for raw_w, raw_c in raw_counts.items():
+            try:
+                w = int(raw_w)
+                c = int(raw_c or 0)
+            except (TypeError, ValueError):
+                continue
+            if w > 0 and c > 0:
+                width_counts.append((w, c))
+    raw_hist = getattr(bd, "accepted_histogram", None) or ()
+    hist = [max(0, int(v or 0)) for v in raw_hist]
+    hist_total = sum(hist)
+
+    if width_counts:
+        drafted_tokens = sum(max(0, w - 1) * c for w, c in width_counts)
+    elif rounds > 0 and block_size > 1:
+        drafted_tokens = rounds * (block_size - 1)
+    else:
+        drafted_tokens = 0
+    rejected_drafts = max(0, drafted_tokens - accepted_drafts)
+
+    highest_hist_nonzero = max((k for k, v in enumerate(hist) if v > 0), default=0)
+    max_width_drafts = max((max(0, w - 1) for w, _c in width_counts), default=0)
+    if rounds == 0 and not width_counts and highest_hist_nonzero == 0:
+        depth_len = 0
+    elif width_counts:
+        depth_len = max(max_width_drafts, highest_hist_nonzero)
+    else:
+        depth_len = max(block_size - 1, highest_hist_nonzero)
+
+    raw_drafted_by_depth = extra.get("drafted_by_depth")
+    if isinstance(raw_drafted_by_depth, (list, tuple)) and raw_drafted_by_depth:
+        drafted_by_depth = [max(0, int(v or 0)) for v in raw_drafted_by_depth]
+    elif depth_len == 0:
+        drafted_by_depth = []
+    elif width_counts:
+        drafted_by_depth = [
+            sum(c for w, c in width_counts if (w - 1) > d) for d in range(depth_len)
+        ]
+    else:
+        drafted_by_depth = [rounds if d < (block_size - 1) else 0 for d in range(depth_len)]
+
+    raw_accepted_by_depth = extra.get("accepted_by_depth")
+    if isinstance(raw_accepted_by_depth, (list, tuple)) and raw_accepted_by_depth:
+        accepted_by_depth = [max(0, int(v or 0)) for v in raw_accepted_by_depth]
+    elif depth_len == 0:
+        accepted_by_depth = []
+    elif hist:
+        accepted_by_depth = [
+            sum(hist[k] for k in range(d + 1, len(hist))) for d in range(depth_len)
+        ]
+    else:
+        accepted_by_depth = [0] * depth_len
+
+    raw_bonus = extra.get("bonus_tokens")
+    raw_corr = extra.get("correction_tokens")
+    if raw_bonus is not None:
+        bonus_tokens = max(0, int(raw_bonus))
+        correction_tokens = (
+            max(0, int(raw_corr)) if raw_corr is not None else max(0, rounds - bonus_tokens)
+        )
+    elif raw_corr is not None:
+        correction_tokens = max(0, int(raw_corr))
+        bonus_tokens = max(0, rounds - correction_tokens)
+    elif rounds == 0:
+        bonus_tokens = 0
+        correction_tokens = 0
+    elif rejected_drafts == 0:
+        bonus_tokens = rounds
+        correction_tokens = 0
+    elif len(width_counts) == 1 and hist_total > 0:
+        full_d = max(0, width_counts[0][0] - 1)
+        bonus_tokens = min(rounds, sum(hist[k] for k in range(full_d, len(hist))))
+        correction_tokens = max(0, rounds - bonus_tokens)
+    elif hist_total > 0:
+        full_d = max(0, block_size - 1)
+        bonus_tokens = min(rounds, sum(hist[k] for k in range(full_d, len(hist))))
+        correction_tokens = max(0, rounds - bonus_tokens)
+    else:
+        bonus_tokens = 0
+        correction_tokens = rounds
+
+    depth_ctrl = extra.get("depth_controller")
+    raw_cands = extra.get("depth_candidates")
+    if isinstance(raw_cands, (list, tuple)):
+        depth_candidates = [int(v) for v in raw_cands]
+    elif isinstance(depth_ctrl, Mapping) and isinstance(depth_ctrl.get("candidates"), (list, tuple)):
+        depth_candidates = [int(v) for v in depth_ctrl["candidates"]]
+    else:
+        depth_candidates = sorted(w for w, _c in width_counts)
+
+    raw_active_w = extra.get("active_block_width")
+    if raw_active_w is not None:
+        active_block_width: int | None = int(raw_active_w)
+    elif width_counts:
+        active_block_width = max(width_counts, key=lambda kv: (kv[1], kv[0]))[0]
+    elif isinstance(extra.get("draft_width"), int):
+        active_block_width = int(extra["draft_width"])
+    else:
+        active_block_width = None
+
+    return {
+        "drafted_tokens": drafted_tokens,
+        "rejected_drafts": rejected_drafts,
+        "bonus_tokens": bonus_tokens,
+        "correction_tokens": correction_tokens,
+        "accepted_by_depth": accepted_by_depth,
+        "drafted_by_depth": drafted_by_depth,
+        "depth_candidates": depth_candidates,
+        "active_block_width": active_block_width,
+    }
+
+
 def _compute_stage_native_pcts(
     *,
-    prefill_native_steps: int,
+    prefill_native_steps: int | None,
     prefill_total_steps: int,
     draft_native_rounds: int,
     draft_total_rounds: int,
@@ -11375,10 +11661,11 @@ def _compute_stage_native_pcts(
 ) -> tuple[float | None, float | None, float | None, float | None]:
     """Return ``(prefill_pct, draft_pct, verify_pct, native_round_pct)``.
 
-    Returns ``None`` whenever a denominator is ``0`` (never fabricates
-    ``100.0``). ``native_round_pct`` equals ``min(draft_pct, verify_pct)`` when
-    both stages ran, ``verify_pct`` for pure AR / non-speculative runs, and
-    ``None`` when no rounds ran.
+    Returns ``None`` whenever a denominator is ``0`` or when no ``ReplaySite``
+    capture was attempted for prefill (``prefill_native_steps is None``).
+    ``native_round_pct`` equals ``min(draft_pct, verify_pct)`` when both stages
+    ran, ``verify_pct`` for pure AR / non-speculative runs, and ``None`` when
+    no rounds ran.
     """
 
     pf_tot = int(prefill_total_steps)
@@ -11386,7 +11673,7 @@ def _compute_stage_native_pcts(
     vf_tot = int(verify_total_rounds)
     pf_pct = (
         round(100.0 * int(prefill_native_steps) / pf_tot, 2)
-        if pf_tot > 0
+        if (pf_tot > 0 and prefill_native_steps is not None)
         else None
     )
     dr_pct = (
@@ -14134,6 +14421,7 @@ def _maybe_generate_block_draft(
     if _bd_boundary_edges and _accepts_keyword(generate_block_draft, "gdn_boundary_sink"):
         _bd_boundary_kwargs["gdn_boundary_sink"] = prompt_gdn_boundaries
         _bd_boundary_kwargs["gdn_boundary_edges"] = _bd_boundary_edges
+    _bd_gdn_wide_before = _snapshot_gdn_wide_recurrence()
     bd = generate_block_draft(
         rt,
         prompt_ids,
@@ -14252,10 +14540,20 @@ def _maybe_generate_block_draft(
             else _bd_pf_chunks
         ),
     )
-    _bd_pf_native = max(
-        0,
-        min(_bd_pf_total, int(_bd_extra.get("prefill_native_steps") or 0)),
+    _bd_raw_pf_native = _bd_extra.get("prefill_native_steps")
+    _bd_pf_native: int | None = (
+        max(0, min(_bd_pf_total, int(_bd_raw_pf_native)))
+        if _bd_raw_pf_native is not None
+        else None
     )
+    _bd_spec_counts = _block_draft_speculative_counts(bd, _bd_extra)
+    _bd_timing_fused = (
+        bool(_bd_extra.get("round_timing_fused"))
+        or int(_bd_extra.get("fused_round_rounds") or 0) > 0
+        or (float(bd.propose_s) <= 0.0 and float(bd.verify_s) > 0.0)
+    )
+    _bd_fused_round_s = float(bd.verify_s) if _bd_timing_fused else 0.0
+    _bd_prefill_routes = _prefill_routes_receipt(_bd_gdn_wide_before)
     _bd_draft_native = int(bd.native_propose_rounds)
     _bd_draft_compiled = int(bd.compiled_propose_rounds)
     _bd_draft_eager = int(bd.eager_propose_rounds)
@@ -14292,7 +14590,7 @@ def _maybe_generate_block_draft(
         lane="block_draft",
     )
     stats = GenerationStats(
-        mode=mode,
+        mode="block-drafter",
         generated_tokens=int(bd.generated_tokens),
         elapsed_s=float(bd.total_s),
         tok_s=decode_tok_s,
@@ -14313,8 +14611,15 @@ def _maybe_generate_block_draft(
         ssd_suffix_tokens=int(new_prefill_tokens) if ssd_cache_hit else 0,
         verify_calls=int(bd.rounds),
         accepted_drafts=int(bd.accepted_drafts),
+        drafted_tokens=int(_bd_spec_counts["drafted_tokens"]),
+        rejected_drafts=int(_bd_spec_counts["rejected_drafts"]),
+        bonus_tokens=int(_bd_spec_counts["bonus_tokens"]),
+        correction_tokens=int(_bd_spec_counts["correction_tokens"]),
+        accepted_by_depth=list(_bd_spec_counts["accepted_by_depth"]),
+        drafted_by_depth=list(_bd_spec_counts["drafted_by_depth"]),
         draft_time_s=float(bd.propose_s),
         verify_time_s=float(bd.verify_s),
+        fused_round_time_s=_bd_fused_round_s,
         commit_time_s=float(bd.commit_s),
         requested_speculation_mode=resolved_spec,
         executed_speculation_mode="block-drafter",
@@ -14326,6 +14631,7 @@ def _maybe_generate_block_draft(
         prefill_native_steps=_bd_pf_native,
         prefill_total_steps=_bd_pf_total,
         prefill_native_pct=_bd_pf_pct,
+        prefill_routes=dict(_bd_prefill_routes),
         draft_native_rounds=_bd_draft_native,
         draft_total_rounds=_bd_draft_total,
         draft_native_pct=_bd_dr_pct,
@@ -14339,8 +14645,12 @@ def _maybe_generate_block_draft(
             "block_drafter": {
                 "active": True,
                 "block_size": int(bd.block_size),
+                "depth_candidates": list(_bd_spec_counts["depth_candidates"]),
+                "active_block_width": _bd_spec_counts["active_block_width"],
                 "head": str(bd.head),
                 "quant_bits": bd.quant_bits,
+                "draft_group_size": _bd_extra.get("draft_group_size"),
+                "draft_hadamard_h32": _bd_extra.get("draft_hadamard_h32"),
                 "rounds": int(bd.rounds),
                 "tokens_per_round": float(bd.tokens_per_round),
                 "accepted_per_round": float(bd.accepted_per_round),
@@ -14354,6 +14664,10 @@ def _maybe_generate_block_draft(
                 "compiled_verify_rounds": _bd_verify_compiled,
                 "eager_verify_rounds": _bd_verify_eager,
                 "fused_round_native_rounds": int(_bd_extra.get("fused_round_native_rounds", 0)),
+                "fused_sampled_accept_rounds": int(_bd_extra.get("fused_sampled_accept_rounds") or 0),
+                "tap_unpad_enabled": _bd_extra.get("tap_unpad_enabled"),
+                "depth_controller": _bd_extra.get("depth_controller"),
+                "ema_width_selector": _bd_extra.get("ema_width_selector"),
                 "verify_width_counts": dict(_bd_extra.get("verify_width_counts") or {}),
                 "cached_tokens": int(restored_length),
                 "exactness_class": str(bd.exactness_class),
@@ -14370,6 +14684,7 @@ def _maybe_generate_block_draft(
             "prefill_native_steps": _bd_pf_native,
             "prefill_total_steps": _bd_pf_total,
             "prefill_native_pct": _bd_pf_pct,
+            "prefill_routes": dict(_bd_prefill_routes),
             "draft_native_rounds": _bd_draft_native,
             "draft_total_rounds": _bd_draft_total,
             "draft_native_pct": _bd_dr_pct,
@@ -14526,6 +14841,8 @@ def generate_ar(
     if _block_draft_ar_out is not None:
         return _block_draft_ar_out
     counter_start = _runtime_counter_snapshot(rt)
+    _ar_gdn_wide_before = _snapshot_gdn_wide_recurrence()
+    _ar_thermal_pacing_fn = _resolve_thermal_pacing_fn()
     first_logprobs: FirstTokenLogprobs | None = None
     rng = np.random.default_rng(seed)
     # logit_bias / repetition_penalty / min_p, applied on every draw when a request sets them.
@@ -14906,6 +15223,8 @@ def generate_ar(
         target_eval_time += eval_elapsed
         verify_calls += 1
         logits = logits_next[:, -1, :]
+        if _ar_thermal_pacing_fn is not None:
+            _apply_thermal_pacing_delay(_ar_thermal_pacing_fn, abort_check=abort_check)
 
     if token_callback is not None and _stream_gate.window > 0:
         # Armed-stream reconcile (F35): the trim decision is known here —
@@ -14976,6 +15295,7 @@ def generate_ar(
     emit_trace(force=True, final=True)
     if _smode_session is not None:
         _smode_session.compress_gdn_states_dv(cache, stage="post_decode")
+    _ar_prefill_routes = _prefill_routes_receipt(_ar_gdn_wide_before)
     stats = GenerationStats(
         mode="ar",
         generated_tokens=len(tokens),
@@ -15099,15 +15419,12 @@ def generate_ar(
             "compute_mode": _compute_mode_label(_resolved_compute_mode),
             "requested_speculation_mode": _resolved_speculation_mode,
             "executed_speculation_mode": "ar",
-            "prefill_native_steps": 0,
+            "prefill_native_steps": None,
             "prefill_total_steps": int(
                 len((getattr(prompt_state, "prefill_forwards", None) or {}).get("rows") or ())
             ),
-            "prefill_native_pct": (
-                0.0
-                if len((getattr(prompt_state, "prefill_forwards", None) or {}).get("rows") or ()) > 0
-                else None
-            ),
+            "prefill_native_pct": None,
+            "prefill_routes": dict(_ar_prefill_routes),
             "draft_native_rounds": 0,
             "draft_total_rounds": 0,
             "draft_native_pct": None,
@@ -15127,15 +15444,12 @@ def generate_ar(
             ),
             "v3_dense_wiring": _v3_dense_wiring_receipt,
         },
-        prefill_native_steps=0,
+        prefill_native_steps=None,
         prefill_total_steps=int(
             len((getattr(prompt_state, "prefill_forwards", None) or {}).get("rows") or ())
         ),
-        prefill_native_pct=(
-            0.0
-            if len((getattr(prompt_state, "prefill_forwards", None) or {}).get("rows") or ()) > 0
-            else None
-        ),
+        prefill_native_pct=None,
+        prefill_routes=dict(_ar_prefill_routes),
         events=events,
     )
     if stats.decline_counters:
@@ -15985,7 +16299,7 @@ def generate_mtpk(
     verify_core: str = "stock",
     draft_core: str = "stock",
     mtp_corrector: Any | None = None,
-    adaptive_policy: AdaptiveDepthPolicy | ExpectedValueDepthPolicy | None = None,
+    adaptive_policy: AdaptiveDepthPolicy | ExpectedValueDepthPolicy | RoundDepth | None = None,
     online_hidden_corrector_alpha: float = 0.0,
     online_hidden_corrector_decay: float = 0.8,
     online_hidden_corrector_warmup: int = 1,
@@ -16449,6 +16763,7 @@ def generate_mtpk(
         else:
             _validate_target_prefix_sampler_request(sampler)
     counter_start = _runtime_counter_snapshot(rt)
+    _mtp_gdn_wide_before = _snapshot_gdn_wide_recurrence()
     first_logprobs: FirstTokenLogprobs | None = None
     verify_core_backend = resolve_gdn_capture_backend(verify_core)
     online_hidden_enabled = online_hidden_corrector_alpha > 0.0
@@ -18522,6 +18837,19 @@ def generate_mtpk(
     # and one boolean per cycle instead of ~20 reads. Per-cycle terms
     # (used_device_core, cycle_depth, _cc_draft_source_token, _steer_active —
     # guards can arm mid-generation) stay in the loop.
+    _qwen4_draft_prog_enabled = _qwen4_draft_program.enabled()
+    _policy_chain_supported = isinstance(
+        adaptive_policy, (ExpectedValueDepthPolicy, RoundDepth)
+    )
+    _policy_can_extend_request = _adaptive_policy_can_extend(
+        adaptive_policy, speculative_depth
+    )
+    _greedy_policy_metrics_from_chain = (
+        _policy_chain_supported
+        and _qwen4_draft_prog_enabled
+        and draft_sampler.temperature <= 0
+        and sampler.temperature <= 0
+    )
     _greedy_chain_eligible = (
         _trio_context_ok
         and draft_sampler.temperature <= 0
@@ -18529,11 +18857,15 @@ def generate_mtpk(
         and a3b_target_prefix_route is None
         and constraint is None
         and draft_margin_threshold is None
-        # Leg-2b width gating is a per-depth host check — structurally
+        # Leg-2b width gating is a per-depth host check - structurally
         # incompatible with the one-sync chain; an explicitly set threshold
         # must win over the default lane (dead-switch scar, #314).
         and _draft_conf_width_threshold is None
-        and (adaptive_policy is None or not getattr(adaptive_policy, "wants_draft_metrics", False))
+        and (
+            adaptive_policy is None
+            or not getattr(adaptive_policy, "wants_draft_metrics", False)
+            or _greedy_policy_metrics_from_chain
+        )
         and adaptive_width_policy is None
         and mtp_corrector is None
         and mtp_topk_reranker is None
@@ -18672,7 +19004,6 @@ def generate_mtpk(
     _sampled_chain_cuts = 0
     _sampled_chain_gate = None
     _sampled_chain_gate_table = None
-    _qwen4_draft_prog_enabled = _qwen4_draft_program.enabled()
     _qwen4_draft_prog_cache: dict[tuple[int, int], Any] = {}
     _qwen4_round_prog_enabled = _qwen4_round_program.enabled()
     _qwen4_round_prog_cache: dict[tuple[Any, ...], Any] = {}
@@ -18698,7 +19029,7 @@ def generate_mtpk(
     _pending_mtp_advance: _qwen4_mtp_advance.PendingMtpAdvance | None = None
     _round_reads_before = _round_reads_totals()
     _policy_metrics_from_chain = (
-        isinstance(adaptive_policy, ExpectedValueDepthPolicy)
+        _policy_chain_supported
         and sampler.temperature > 0
         and draft_sampler.temperature > 0
     )
@@ -19180,17 +19511,19 @@ def generate_mtpk(
         trace_enabled=bool(trace.enabled),
         route_tape_enabled=bool(route_tape.enabled),
     )
+    _policy_needs_step_events = bool(
+        adaptive_policy is not None
+        and hasattr(adaptive_policy, "should_continue_after_draft")
+        and _policy_can_extend_request
+    )
     _need_draft_events = bool(
         _event_dicts_enabled
-        or _policy_metrics_from_chain
         or _forkev is not None
         or _dtemp_controller is not None
         or online_correction_cache
-        or (
-            adaptive_policy is not None
-            and hasattr(adaptive_policy, "should_continue_after_draft")
-        )
+        or _policy_needs_step_events
     )
+    _thermal_pacing_fn = _resolve_thermal_pacing_fn()
     _omit_bonus_enabled = _omit_speculative_bonus_enabled()
     _batched_greedy_accept_enabled = _env_enabled_default_on("MTPLX_BATCHED_GREEDY_ACCEPT")
     _v3_verifier_env_enabled = _env_truthy("MTPLX_V3_VERIFIER")
@@ -19973,6 +20306,8 @@ def generate_mtpk(
                 emit_new_tokens()
                 if _cc_finished:
                     break
+                if _thermal_pacing_fn is not None:
+                    _apply_thermal_pacing_delay(_thermal_pacing_fn, abort_check=abort_check)
                 continue
         # ---- context-copy block rounds, BATCHED lane (2026-08-28) ----------
         # The qwen4_exp family runs verify_strategy="batched", which the copy
@@ -20018,6 +20353,10 @@ def generate_mtpk(
                 _cb_block = _cb_block[: max(1, max_tokens - len(tokens))]
                 if constraint is not None:
                     _cb_block = _cb_block[: constraint.validate_prefix(_cb_block)]
+                if _cb_compiled_widths and _cb_block:
+                    _cb_block = _snap_context_copy_block_to_ladder(
+                        _cb_block, _cb_compiled_widths
+                    )
             if _cb_block:
                 _cb_T = 1 + len(_cb_block)
                 if compiled_verify_bank is not None:
@@ -20278,6 +20617,8 @@ def generate_mtpk(
                 emit_new_tokens()
                 if _cb_finished:
                     break
+                if _thermal_pacing_fn is not None:
+                    _apply_thermal_pacing_delay(_thermal_pacing_fn, abort_check=abort_check)
                 continue
         # ---- MTPLX v3 4-Gram Prompt & Self-Copy Lookup Chain (ON BY DEFAULT, Law 2) ----
         # Proposes verified prompt/self-copy chains with ZERO GPU draft dispatches,
@@ -20472,6 +20813,8 @@ def generate_mtpk(
                             emit_trace()
                             if _rl_lc_finished:
                                 break
+                            if _thermal_pacing_fn is not None:
+                                _apply_thermal_pacing_delay(_thermal_pacing_fn, abort_check=abort_check)
                             continue
                     _lc_T = 1 + len(_lc_block)
                     _lc_bank_route = (
@@ -20810,6 +21153,8 @@ def generate_mtpk(
                     emit_new_tokens()
                     if _lc_finished:
                         break
+                    if _thermal_pacing_fn is not None:
+                        _apply_thermal_pacing_delay(_thermal_pacing_fn, abort_check=abort_check)
                     continue
         if (
             _round_lane is not None
@@ -20938,6 +21283,8 @@ def generate_mtpk(
                     maybe_eval_state_roots(event, len(tokens))
                     emit_round(event)
                     emit_trace()
+                if _thermal_pacing_fn is not None:
+                    _apply_thermal_pacing_delay(_thermal_pacing_fn, abort_check=abort_check)
                 continue
         draft_hidden = hidden
         next_token = primary
@@ -21256,13 +21603,18 @@ def generate_mtpk(
             and not (
                 _policy_metrics_from_chain
                 and adaptive_policy is not None
-                and int(adaptive_policy.base_depth) < int(cycle_depth)
+                and _adaptive_policy_can_extend(adaptive_policy, cycle_depth)
             )
         )
         _q4r_is_greedy = (
             not _q4r_is_sampled
             and _greedy_chain_eligible
             and not _draft_conf_trace
+            and not (
+                _greedy_policy_metrics_from_chain
+                and adaptive_policy is not None
+                and _adaptive_policy_can_extend(adaptive_policy, cycle_depth)
+            )
         )
         if (
             _qwen4_round_prog_enabled
@@ -21563,9 +21915,14 @@ def generate_mtpk(
                 and _draft_shortlist_state is None
                 and not _vocab_guard_applied_full
             ):
+                _dp_policy_active = (
+                    _policy_metrics_from_chain
+                    and adaptive_policy is not None
+                    and _adaptive_policy_can_extend(adaptive_policy, cycle_depth)
+                )
                 _dp_stage1_depth = (
-                    min(int(cycle_depth), max(1, int(adaptive_policy.base_depth)))
-                    if (_policy_metrics_from_chain and adaptive_policy is not None)
+                    _adaptive_policy_stage1_depth(adaptive_policy, cycle_depth)
+                    if _dp_policy_active
                     else int(cycle_depth)
                 )
                 _dp_key = (_dp_stage1_depth, id(_sc_plan))
@@ -21652,7 +22009,7 @@ def generate_mtpk(
                                 }
                                 if _dp_offsets[_dp_i] is not None:
                                     _dp_ev["position_offset"] = int(_dp_offsets[_dp_i])
-                                if _policy_metrics_from_chain and adaptive_policy is not None:
+                                if _dp_policy_active and adaptive_policy is not None:
                                     if _dp_raw is not None:
                                         _dp_ev.update(
                                             _chain_draft_metrics_from_support(
@@ -21678,14 +22035,19 @@ def generate_mtpk(
                             _sc_window.append(int(_dp_tok))
                             _sampled_chain_next_depth = _dp_i + 1
                             if _dp_stopped_by_policy:
+                                _dp_trim = len(_dp_res.tokens) - (_dp_i + 1)
+                                if _dp_trim > 0:
+                                    for _dp_ce in mtp_cache:
+                                        if hasattr(_dp_ce, "trim"):
+                                            _dp_ce.trim(_dp_trim)
                                 break
                         _sc_hidden = draft_hidden
                         if _dp_res.cut_at is not None and not _dp_stopped_by_policy:
                             _sc_cut = True
-                        # Two-stage native extension when explicit expected_value
-                        # has base_depth < cycle_depth and elects to continue.
+                        # Two-stage native extension when an adaptive policy has
+                        # floor_depth < cycle_depth and elects to continue.
                         while (
-                            _policy_metrics_from_chain
+                            _dp_policy_active
                             and adaptive_policy is not None
                             and not _sc_cut
                             and not _dp_stopped_by_policy
@@ -21912,7 +22274,11 @@ def generate_mtpk(
                 if _sampled_chain_gate is not None:
                     _sc_event["top_probability"] = _sc_top
                 _sc_policy_stop = False
-                if _policy_metrics_from_chain and adaptive_policy is not None:
+                if (
+                    _policy_metrics_from_chain
+                    and adaptive_policy is not None
+                    and _adaptive_policy_can_extend(adaptive_policy, cycle_depth)
+                ):
                     _sc_event.update(
                         _chain_draft_metrics_from_support(_sc_vals_np, _sc_probs_np)
                     )
@@ -22018,7 +22384,11 @@ def generate_mtpk(
                     if _sc_offset is not None:
                         _sc_event["position_offset"] = int(_sc_offset)
                     _sc_tail_stop = False
-                    if _policy_metrics_from_chain and adaptive_policy is not None:
+                    if (
+                        _policy_metrics_from_chain
+                        and adaptive_policy is not None
+                        and _adaptive_policy_can_extend(adaptive_policy, cycle_depth)
+                    ):
                         _sc_tail_row = (
                             _sc_logits[:, -1, :][0]
                             if _sc_logits.ndim == 3
@@ -22088,19 +22458,29 @@ def generate_mtpk(
                 and not _draft_conf_trace
                 and not _vocab_guard_applied_full
             ):
-                _dp_gkey = (int(cycle_depth), 0)
+                _dp_gpolicy_active = (
+                    _greedy_policy_metrics_from_chain
+                    and adaptive_policy is not None
+                    and _adaptive_policy_can_extend(adaptive_policy, cycle_depth)
+                )
+                _dp_gstage1_depth = (
+                    _adaptive_policy_stage1_depth(adaptive_policy, cycle_depth)
+                    if _dp_gpolicy_active
+                    else int(cycle_depth)
+                )
+                _dp_gkey = (_dp_gstage1_depth, 0)
                 _dp_gprog = _qwen4_draft_prog_cache.get(_dp_gkey)
                 if _dp_gprog is None and _dp_gkey not in _qwen4_draft_prog_cache:
                     _dp_gprog = _qwen4_draft_program.for_request(
                         rt,
-                        depth=int(cycle_depth),
+                        depth=_dp_gstage1_depth,
                         draft_sampler=draft_sampler,
                     )
                     _qwen4_draft_prog_cache[_dp_gkey] = _dp_gprog
                 if _dp_gprog is not None:
                     _dp_goffsets = [
                         mtp_position_offset_for_cache(mtp_cache, j)
-                        for j in range(cycle_depth)
+                        for j in range(_dp_gstage1_depth)
                     ]
                     _adv_gpending = _pending_mtp_advance
                     _adv_gtoks = None if _adv_gpending is None else _adv_gpending.tokens
@@ -22128,8 +22508,9 @@ def generate_mtpk(
                         _pending_mtp_advance = None
                         if mtp_cache is mtp_history_cache:
                             mtp_history_live_appended += _dp_gres.advanced_rows
-                        _chain_elapsed = time.perf_counter() - _chain_started
-                        draft_time += _chain_elapsed
+                        _dp_gnative_all = bool(_dp_gres.native_used)
+                        _dp_gstopped = False
+                        _dp_gnext_depth = 0
                         _dp_glabel = (
                             "qwen4-draft-native"
                             if _dp_gres.native_used
@@ -22150,31 +22531,146 @@ def generate_mtpk(
                             drafted += 1
                             drafted_by_depth[_dp_gi] += 1
                             if _need_draft_events:
-                                _dp_gev = {
+                                _dp_gev: dict[str, Any] = {
                                     "depth": _dp_gi + 1,
                                     "token": int(_dp_gtok),
-                                    "timing_s": {
-                                        "draft": _chain_elapsed
-                                        if _dp_gi == len(_dp_gres.tokens) - 1
-                                        else 0.0
-                                    },
+                                    "timing_s": {"draft": 0.0},
                                     "mtp_corrector": None,
                                     "draft_core": _dp_glabel,
                                 }
                                 if _dp_goffsets[_dp_gi] is not None:
                                     _dp_gev["position_offset"] = int(_dp_goffsets[_dp_gi])
+                                if _dp_gpolicy_active and adaptive_policy is not None:
+                                    _dp_gev.update(_greedy_chain_draft_metrics(_dp_gres, _dp_gi))
+                                    _dp_gpdec = adaptive_policy.should_continue_after_draft(
+                                        drafted_depth=_dp_gi + 1,
+                                        max_depth=cycle_depth,
+                                        draft_metrics=_dp_gev,
+                                    )
+                                    _dp_gev["policy_continue"] = _dp_gpdec
+                                    if not bool(_dp_gpdec.get("continue", True)):
+                                        _dp_gstopped = True
+                                        event["gated_stop_depth"] = _dp_gi + 1
+                                        event["policy_stop"] = _dp_gpdec
+                                        cycle_depth = _dp_gi + 1
                                 event["drafts"].append(_dp_gev)
+                            elif _dp_gpolicy_active and adaptive_policy is not None:
+                                _dp_gmetrics = _greedy_chain_draft_metrics(_dp_gres, _dp_gi)
+                                _dp_gpdec = adaptive_policy.should_continue_after_draft(
+                                    drafted_depth=_dp_gi + 1,
+                                    max_depth=cycle_depth,
+                                    draft_metrics=_dp_gmetrics,
+                                )
+                                if not bool(_dp_gpdec.get("continue", True)):
+                                    _dp_gstopped = True
+                                    event["gated_stop_depth"] = _dp_gi + 1
+                                    event["policy_stop"] = _dp_gpdec
+                                    cycle_depth = _dp_gi + 1
+                            draft_hidden = _dp_ghid
+                            next_token = int(_dp_gtok)
                             _dp_gsource = int(_dp_gtok)
-                        draft_hidden = _dp_gres.hiddens[-1]
-                        next_token = int(_dp_gres.tokens[-1])
-                        _greedy_chain_used = True
-                        _draft_total_rounds += 1
-                        if _dp_gres.native_used:
-                            _draft_native_rounds += 1
-                        else:
-                            _request_decline_counters["qwen4_draft_non_native"] += 1
+                            _dp_gnext_depth = _dp_gi + 1
+                            if _dp_gstopped:
+                                _dp_gtrim = len(_dp_gres.tokens) - (_dp_gi + 1)
+                                if _dp_gtrim > 0:
+                                    for _dp_ce in mtp_cache:
+                                        if hasattr(_dp_ce, "trim"):
+                                            _dp_ce.trim(_dp_gtrim)
+                                break
+                        # Two-stage native greedy extension when adaptive policy
+                        # has floor_depth < cycle_depth and elects to continue.
+                        while (
+                            _dp_gpolicy_active
+                            and adaptive_policy is not None
+                            and not _dp_gstopped
+                            and _dp_gnext_depth < cycle_depth
+                        ):
+                            _dp_gext_key = (1, 0)
+                            _dp_gext_prog = _qwen4_draft_prog_cache.get(_dp_gext_key)
+                            if _dp_gext_prog is None and _dp_gext_key not in _qwen4_draft_prog_cache:
+                                _dp_gext_prog = _qwen4_draft_program.for_request(
+                                    rt,
+                                    depth=1,
+                                    draft_sampler=draft_sampler,
+                                )
+                                _qwen4_draft_prog_cache[_dp_gext_key] = _dp_gext_prog
+                            if _dp_gext_prog is None:
+                                _dp_gnative_all = False
+                                break
+                            _dp_gext_d = _dp_gnext_depth
+                            _dp_gext_off = mtp_position_offset_for_cache(mtp_cache, 0)
+                            _dp_gext_res = _dp_gext_prog.run_chain(
+                                draft_hidden,
+                                int(next_token),
+                                mtp_cache,
+                                committed=len(tokens),
+                                rope_delta=fixed_m4_rope_delta,
+                            )
+                            if _dp_gext_res is None:
+                                _dp_gnative_all = False
+                                break
+                            _dp_gnative_all = _dp_gnative_all and bool(_dp_gext_res.native_used)
+                            _dp_gext_label = (
+                                "qwen4-draft-native"
+                                if _dp_gext_res.native_used
+                                else "qwen4-draft-compiled"
+                            )
+                            _dp_gext_tok = int(_dp_gext_res.tokens[0])
+                            _dp_gext_hid = _dp_gext_res.hiddens[0]
+                            draft_tokens.append(_dp_gext_tok)
+                            draft_probs.append(None)
+                            draft_hidden_for_update.append(_dp_gext_hid)
+                            draft_hidden_update_keys.append(
+                                (_dp_gext_d + 1, _dp_gsource)
+                                if online_hidden_corrector_key == "token"
+                                else _dp_gext_d + 1
+                            )
+                            drafted += 1
+                            drafted_by_depth[_dp_gext_d] += 1
+                            _dp_gext_metrics = _greedy_chain_draft_metrics(_dp_gext_res, 0)
+                            _dp_gext_pdec = adaptive_policy.should_continue_after_draft(
+                                drafted_depth=_dp_gext_d + 1,
+                                max_depth=cycle_depth,
+                                draft_metrics=_dp_gext_metrics,
+                            )
+                            if _need_draft_events:
+                                _dp_gext_ev: dict[str, Any] = {
+                                    "depth": _dp_gext_d + 1,
+                                    "token": _dp_gext_tok,
+                                    "timing_s": {"draft": 0.0},
+                                    "mtp_corrector": None,
+                                    "draft_core": _dp_gext_label,
+                                }
+                                if _dp_gext_off is not None:
+                                    _dp_gext_ev["position_offset"] = int(_dp_gext_off)
+                                _dp_gext_ev.update(_dp_gext_metrics)
+                                _dp_gext_ev["policy_continue"] = _dp_gext_pdec
+                                event["drafts"].append(_dp_gext_ev)
+                            draft_hidden = _dp_gext_hid
+                            next_token = _dp_gext_tok
+                            _dp_gsource = _dp_gext_tok
+                            _dp_gnext_depth = _dp_gext_d + 1
+                            if not bool(_dp_gext_pdec.get("continue", True)):
+                                _dp_gstopped = True
+                                event["gated_stop_depth"] = _dp_gnext_depth
+                                event["policy_stop"] = _dp_gext_pdec
+                                cycle_depth = _dp_gnext_depth
+                                break
+                        _chain_elapsed = time.perf_counter() - _chain_started
+                        draft_time += _chain_elapsed
+                        if _need_draft_events and event["drafts"]:
+                            event["drafts"][-1]["timing_s"]["draft"] = _chain_elapsed
+                        _sampled_chain_next_depth = _dp_gnext_depth
+                        _greedy_chain_used = _dp_gnext_depth >= cycle_depth
+                        if _greedy_chain_used:
+                            _draft_total_rounds += 1
+                            if _dp_gnative_all:
+                                _draft_native_rounds += 1
+                            else:
+                                _request_decline_counters["qwen4_draft_non_native"] += 1
         if (
             _greedy_chain_eligible
+            and not _greedy_policy_metrics_from_chain
             and not _greedy_chain_used
             and not used_device_core
             and cycle_depth > 0
@@ -24152,6 +24648,8 @@ def generate_mtpk(
                     maybe_eval_state_roots(event, len(tokens))
                     emit_round(event)
                     emit_trace()
+                    if _thermal_pacing_fn is not None:
+                        _apply_thermal_pacing_delay(_thermal_pacing_fn, abort_check=abort_check)
                     continue
                 started_bonus = time.perf_counter()
                 bonus_target_distribution_time = 0.0
@@ -24266,6 +24764,8 @@ def generate_mtpk(
                     maybe_eval_state_roots(event, len(tokens))
                     emit_round(event)
                     emit_trace()
+                    if _thermal_pacing_fn is not None:
+                        _apply_thermal_pacing_delay(_thermal_pacing_fn, abort_check=abort_check)
                     continue
                 tokens.append(bonus)
                 pending_primary = bonus
@@ -24281,6 +24781,8 @@ def generate_mtpk(
             maybe_eval_state_roots(event, len(tokens))
             emit_round(event)
             emit_trace()
+            if _thermal_pacing_fn is not None:
+                _apply_thermal_pacing_delay(_thermal_pacing_fn, abort_check=abort_check)
             continue
 
         committed = [primary] + draft_tokens[:accepted_count]
@@ -24386,6 +24888,8 @@ def generate_mtpk(
                 break
             emit_new_tokens()
             emit_trace()
+            if _thermal_pacing_fn is not None:
+                _apply_thermal_pacing_delay(_thermal_pacing_fn, abort_check=abort_check)
             continue
 
         if rejection_correction is not None:
@@ -24781,6 +25285,8 @@ def generate_mtpk(
             break
         emit_new_tokens()
         emit_trace()
+        if _thermal_pacing_fn is not None:
+            _apply_thermal_pacing_delay(_thermal_pacing_fn, abort_check=abort_check)
 
     if ccopy_index is not None:
         # Decode no longer reads it: keep it for the conversation's next turn.
@@ -25180,7 +25686,8 @@ def generate_mtpk(
                 _merged_declines[_ckey] = _merged_declines.get(_ckey, 0) + int(_cv)
     _pf_rows = (getattr(prompt_state, "prefill_forwards", None) or {}).get("rows") or ()
     _prefill_total_steps = int(len(_pf_rows))
-    _prefill_native_steps = 0
+    _prefill_native_steps: int | None = None
+    _mtp_prefill_routes = _prefill_routes_receipt(_mtp_gdn_wide_before)
     _verify_native_rounds = int(_round_coverage.native_rounds)
     _verify_total_rounds = int(_round_coverage.total_rounds)
     (
@@ -25217,6 +25724,7 @@ def generate_mtpk(
         "prefill_native_steps": _prefill_native_steps,
         "prefill_total_steps": _prefill_total_steps,
         "prefill_native_pct": _prefill_native_pct,
+        "prefill_routes": dict(_mtp_prefill_routes),
         "draft_native_rounds": int(_draft_native_rounds),
         "draft_total_rounds": int(_draft_total_rounds),
         "draft_native_pct": _draft_native_pct,
@@ -25538,6 +26046,7 @@ def generate_mtpk(
         prefill_native_steps=_prefill_native_steps,
         prefill_total_steps=_prefill_total_steps,
         prefill_native_pct=_prefill_native_pct,
+        prefill_routes=dict(_mtp_prefill_routes),
         draft_native_rounds=int(_draft_native_rounds),
         draft_total_rounds=int(_draft_total_rounds),
         draft_native_pct=_draft_native_pct,

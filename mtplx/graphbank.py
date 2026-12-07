@@ -5625,7 +5625,7 @@ class CompiledVerifyBank:
         all_rows_gather = all(entry.fixed_rows_gather for entry in qsa_entries)
         dense_bucketed_ok = (
             not all_rows_gather
-            and 2 <= int(width) <= 8
+            and 2 <= int(width) <= 9
             and all(int(getattr(entry, "dense_bucket", 0) or 0) > 0 for entry in qsa_entries)
         )
         if int(dispatch["capacity_bucket"]) <= 0 or (
