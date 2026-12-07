@@ -1561,13 +1561,7 @@ def _qwen4_vision_compiled_admitted(
 
 def _layer_cache_leaves(entry: Any) -> tuple[str, list[mx.array]] | None:
     if isinstance(entry, TensorOffsetQSACache):
-        leaves = [
-            entry.kv.cache[0],
-            entry.kv.cache[1],
-            entry.kv.cache[2],
-            entry.raw_keys,
-            entry.pooled,
-        ]
+        leaves = entry.state_leaves
         if any(leaf is None for leaf in leaves):
             return None
         return "qsa", leaves
@@ -1602,6 +1596,14 @@ def _make_shadow_cache(cache: list[Any], plan: list[tuple[int, str, int]]) -> li
                 entry.kv.cache[2],
                 step=entry.kv.step,
             )
+            twin_kv_i8 = None
+            if getattr(entry, "kv_i8", None) is not None:
+                from ..kernels.qsa_kv_int8_cache import SymInt8KVBank
+
+                twin_kv_i8 = SymInt8KVBank(
+                    *entry.kv_i8.leaves(),
+                    step=entry.kv_i8.step,
+                )
             twin = TensorOffsetQSACache(
                 kv,
                 entry.raw_keys,
@@ -1617,6 +1619,8 @@ def _make_shadow_cache(cache: list[Any], plan: list[tuple[int, str, int]]) -> li
                 dense_bucket=entry.dense_bucket,
                 dense_capacity=entry.dense_capacity,
                 indexer_budget=entry.indexer_budget,
+                kv_i8=twin_kv_i8,
+                kv_dtype=getattr(entry, "_kv_dtype", None),
             )
         elif kind == "full_attn":
             twin = TensorOffsetKVCache(
@@ -1675,11 +1679,7 @@ def _clear_shadow_refs(shadow: list[Any] | None, plan: list[tuple[int, str, int]
         if entry is None:
             continue
         if kind == "qsa":
-            entry.kv.cache[0] = None
-            entry.kv.cache[1] = None
-            entry.kv.cache[2] = None
-            entry.raw_keys = None
-            entry.pooled = None
+            entry.clear_shadow_leaves()
         else:
             for slot in range(n_leaves):
                 entry.cache[slot] = None
@@ -1694,13 +1694,7 @@ def _rebind_live_cache(
     for idx, kind, n_leaves in plan:
         entry = cache[idx]
         if kind == "qsa":
-            entry.kv.cache[0] = state_out[pos]
-            entry.kv.cache[1] = state_out[pos + 1]
-            entry.kv.cache[2] = state_out[pos + 2]
-            entry.raw_keys = state_out[pos + 3]
-            entry.pooled = state_out[pos + 4]
-            for slot in range(len(entry.kv.rollback_state)):
-                entry.kv.rollback_state[slot] = None
+            entry.set_state_leaves(state_out[pos : pos + n_leaves])
         elif kind in ("full_attn", "paged_attn"):
             for slot in range(n_leaves):
                 entry.cache[slot] = state_out[pos + slot]
@@ -1732,6 +1726,17 @@ def _state_windows(
                     (in_pos, 2, offset, int(width), out_pos),
                     (in_pos + 1, 2, offset, int(width), out_pos + 1),
                     (in_pos + 3, 1, offset, int(width), out_pos + 3),
+                )
+            )
+        elif kind == "qsa" and n_leaves == 7:
+            offset = in_pos + 4
+            windows.extend(
+                (
+                    (in_pos, 1, offset, int(width), out_pos),
+                    (in_pos + 1, 1, offset, int(width), out_pos + 1),
+                    (in_pos + 2, 1, offset, int(width), out_pos + 2),
+                    (in_pos + 3, 1, offset, int(width), out_pos + 3),
+                    (in_pos + 5, 1, offset, int(width), out_pos + 5),
                 )
             )
         elif kind == "full_attn" and n_leaves == 3:
@@ -2661,16 +2666,20 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
 
         progress_heartbeat.tick()
         self.flush_deferred_gdn()
+        self._qsa_trim_entries = []
         demoted: list[Any] = []
-        for entry in self.cache:
+        for idx in range(len(self.cache)):
+            entry = self.cache[idx]
             if isinstance(entry, TensorOffsetQSACache):
-                demoted.append(entry.demote(compact=True))
+                conv = entry.demote(compact=True)
             elif isinstance(entry, TensorOffsetKVCache):
-                demoted.append(entry.demote())
+                conv = entry.demote()
             elif callable(getattr(entry, "to_standard_kv_cache", None)):
-                demoted.append(entry.to_standard_kv_cache())
+                conv = entry.to_standard_kv_cache()
             else:
-                demoted.append(entry)
+                conv = entry
+            self.cache[idx] = conv
+            demoted.append(conv)
         progress_heartbeat.tick()
 
         final_logits: mx.array | None = None
@@ -2797,12 +2806,21 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                             )
             except Exception:
                 qsa_plan = None
+        from .. import nax_detect
+        from ..kernels.qsa_kv_int8_cache import kv_int8_smode_enabled
+
+        use_qsa_kv_int8 = bool(
+            self.smode_session is not None
+            and nax_detect.nax_available()
+            and kv_int8_smode_enabled(smode=True)
+        )
         _promoted, failures = promote_kv_cache_offsets(
             self.cache,
             reserve_tokens=promoted_reserve,
             preserve_paged=True,
             qsa_capacity_bucket=_QSA_CAPACITY_BUCKET,
             qsa_capacity_plan=qsa_plan,
+            qsa_kv_int8=use_qsa_kv_int8,
             dense_capacity_step=_QSA_CAPACITY_BUCKET,
         )
         if failures:
@@ -2820,28 +2838,31 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     e for e in self.cache if isinstance(e, TensorOffsetQSACache)
                 ]
                 if eng is not None and qsa_entries:
-                    kv_leaves = [
-                        leaf
-                        for e in qsa_entries
-                        for leaf in (e.kv.cache[0], e.kv.cache[1])
-                        if isinstance(leaf, mx.array)
-                    ]
-                    if kv_leaves:
+                    kv_refs: list[tuple[Any, str | int, mx.array]] = []
+                    for e in qsa_entries:
+                        if getattr(e, "kv_i8", None) is not None:
+                            for attr in ("k_i8", "k_sc", "v_i8", "v_sc"):
+                                leaf = getattr(e.kv_i8, attr)
+                                if isinstance(leaf, mx.array):
+                                    kv_refs.append((e.kv_i8, attr, leaf))
+                        else:
+                            for slot in (0, 1):
+                                leaf = e.kv.cache[slot]
+                                if isinstance(leaf, mx.array):
+                                    kv_refs.append((e.kv.cache, slot, leaf))
+                    if kv_refs:
+                        kv_leaves = [leaf for _, _, leaf in kv_refs]
                         mx.eval(*kv_leaves)
                         descs = eng.describe(kv_leaves)
                         to_eval: list[mx.array] = []
-                        di = 0
-                        for e in qsa_entries:
-                            for slot in (0, 1):
-                                leaf = e.kv.cache[slot]
-                                if not isinstance(leaf, mx.array):
-                                    continue
-                                d = descs[di]
-                                di += 1
-                                if d.offset != 0 or not (d.flags & 2):
-                                    fresh = private_copy(leaf)
-                                    e.kv.cache[slot] = fresh
-                                    to_eval.append(fresh)
+                        for (owner, key, leaf), d in zip(kv_refs, descs):
+                            if d.offset != 0 or not (d.flags & 2):
+                                fresh = private_copy(leaf)
+                                if isinstance(key, str):
+                                    setattr(owner, key, fresh)
+                                else:
+                                    owner[key] = fresh
+                                to_eval.append(fresh)
                         if to_eval:
                             mx.eval(*to_eval)
             except Exception:
@@ -3032,7 +3053,18 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         grew = False
         step = _QSA_CAPACITY_BUCKET
         needed = int(self.length) + int(width)
-        for idx, kind, _n in self._state_plan:
+        plan = self._state_plan
+        if not plan:
+            plan = [
+                (
+                    idx,
+                    "qsa" if isinstance(entry, TensorOffsetQSACache) else "full_attn",
+                    0,
+                )
+                for idx, entry in enumerate(self.cache)
+                if isinstance(entry, (TensorOffsetQSACache, TensorOffsetKVCache))
+            ]
+        for idx, kind, _n in plan:
             entry = self.cache[idx]
             if kind == "qsa":
                 if needed > entry.capacity:
@@ -3080,7 +3112,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     )
                     entry.ensure_capacity(target)
                     grew = True
-        if grew:
+        if grew and self._state_plan:
             self._shadow = _make_shadow_cache(self.cache, self._state_plan)
             _clear_shadow_refs(self._shadow, self._state_plan)
         return grew
@@ -3090,15 +3122,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         for idx, kind, n_leaves in self._state_plan:
             entry = self.cache[idx]
             if kind == "qsa":
-                leaves.extend(
-                    (
-                        entry.kv.cache[0],
-                        entry.kv.cache[1],
-                        entry.kv.cache[2],
-                        entry.raw_keys,
-                        entry.pooled,
-                    )
-                )
+                leaves.extend(entry.state_leaves)
             else:
                 leaves.extend(entry.cache[:n_leaves])
         return leaves
@@ -3114,6 +3138,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                         int(entry.capacity),
                         int(getattr(entry, "dense_capacity", entry.capacity)),
                         bool(entry.fixed_rows_gather),
+                        bool(getattr(entry, "kv_i8", None) is not None),
                     )
                 )
             elif kind == "full_attn":
@@ -3255,13 +3280,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             for idx, kind, n_leaves in plan:
                 entry = shadow[idx]
                 if kind == "qsa":
-                    entry.kv.cache[0] = state_in[pos]
-                    entry.kv.cache[1] = state_in[pos + 1]
-                    entry.kv.cache[2] = state_in[pos + 2]
-                    entry.raw_keys = state_in[pos + 3]
-                    entry.pooled = state_in[pos + 4]
-                    for slot in range(len(entry.kv.rollback_state)):
-                        entry.kv.rollback_state[slot] = None
+                    entry.set_state_leaves(state_in[pos : pos + n_leaves])
                     entry.rope_delta = rope_delta
                 elif kind in ("full_attn", "paged_attn"):
                     for slot in range(n_leaves):
@@ -3612,13 +3631,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             for idx, kind, n_leaves in plan:
                 entry = shadow[idx]
                 if kind == "qsa":
-                    entry.kv.cache[0] = state_in[pos]
-                    entry.kv.cache[1] = state_in[pos + 1]
-                    entry.kv.cache[2] = state_in[pos + 2]
-                    entry.raw_keys = state_in[pos + 3]
-                    entry.pooled = state_in[pos + 4]
-                    for slot in range(len(entry.kv.rollback_state)):
-                        entry.kv.rollback_state[slot] = None
+                    entry.set_state_leaves(state_in[pos : pos + n_leaves])
                     entry.rope_delta = rope_delta
                 elif kind in ("full_attn", "paged_attn"):
                     for slot in range(n_leaves):
@@ -4001,13 +4014,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             for idx, kind, n_leaves in plan:
                 entry = shadow[idx]
                 if kind == "qsa":
-                    entry.kv.cache[0] = state_in[pos_i]
-                    entry.kv.cache[1] = state_in[pos_i + 1]
-                    entry.kv.cache[2] = state_in[pos_i + 2]
-                    entry.raw_keys = state_in[pos_i + 3]
-                    entry.pooled = state_in[pos_i + 4]
-                    for slot in range(len(entry.kv.rollback_state)):
-                        entry.kv.rollback_state[slot] = None
+                    entry.set_state_leaves(state_in[pos_i : pos_i + n_leaves])
                     entry.rope_delta = rope_delta
                 else:
                     for slot in range(n_leaves):
@@ -4888,6 +4895,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 self._can_compile_verify = False
 
         self.flush_deferred_gdn()
+        self._ensure_verify_capacity(width)
         return self._verify_eager(
             input_ids=input_ids,
             width=width,

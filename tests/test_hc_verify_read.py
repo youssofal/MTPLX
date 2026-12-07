@@ -751,8 +751,8 @@ def test_the_rehearsal_architecture_is_what_mlx_reports_when_set():
 def test_probe_case_tests_real_full_width_parent_and_extend_declines_above_15(dtype):
     """Item 4: _probe_case always compares against the real full-width stock parent
     (never sliced GemvWide), and extend() declines widths > 15 where MLX runs Steel GEMM."""
-    assert hc_verify_read.MAX_ROWS == 15
-    assert hc_verify_read.EAGER_MAX_ROWS == 15
+    assert hc_verify_read.MAX_ROWS == 16
+    assert hc_verify_read.EAGER_MAX_ROWS == 16
 
     reader = _residual(dtype=dtype, seed=41)
     mixer = _residual(dtype=dtype, combine=False, seed=42)

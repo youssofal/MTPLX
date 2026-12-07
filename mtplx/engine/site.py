@@ -1190,12 +1190,18 @@ def compare_structure(
     one, two = programs
     digests: dict[int, bytes] = {}
 
+    one["recycled"] = set()
+    two["recycled"] = set()
+
     def held(program: dict, buffer_id: int, offset: int) -> tuple:
         buf = program["by_id"][buffer_id]
         relative = offset - program["bases"].get(buffer_id, 0) if buf.role == "input" else offset
         written = program["writer"].get(buffer_id)
         if written is not None:
-            return ("made", written, relative)
+            tag = written[0]
+            if tag == "w0":
+                return ("made", written[1], written[2], offset)
+            return ("made_raw", written[1], written[2], relative)
         if buf.role == "input":
             return ("input", buf.index, relative)
         if buf.role == "pinned":
@@ -1207,7 +1213,64 @@ def compare_structure(
             return ("bytes" if same_bytes else buf.role, digest, relative)
         return ("unwritten", relative)
 
-    writer_one, writer_two = one["writer"], two["writer"]
+    def _record_raw(program: dict, position: int, buffer_id: int, items: list[tuple[int, int, str]]) -> None:
+        buf = program["by_id"][buffer_id]
+        base = program["bases"].get(buffer_id, 0) if buf.role == "input" else 0
+        w_sig = tuple((s, o - base, acc) for s, o, acc in items)
+        program["writer"][buffer_id] = ("wraw", position, w_sig)
+
+    def record_writes_pair(position: int, bindings_a, bindings_b) -> None:
+        grp_a: dict[int, list[tuple[int, int, str]]] = {}
+        grp_b: dict[int, list[tuple[int, int, str]]] = {}
+        for slot, buffer_id, w_offset, access in bindings_a:
+            if access != "r":
+                grp_a.setdefault(buffer_id, []).append((slot, w_offset, access))
+        for slot, buffer_id, w_offset, access in bindings_b:
+            if access != "r":
+                grp_b.setdefault(buffer_id, []).append((slot, w_offset, access))
+        if not grp_a and not grp_b:
+            return
+        slot_to_buf_a = {items[0][0]: bid for bid, items in grp_a.items() if len(items) == 1}
+        slot_to_buf_b = {items[0][0]: bid for bid, items in grp_b.items() if len(items) == 1}
+        handled_a: set[int] = set()
+        handled_b: set[int] = set()
+        for slot, id_a in slot_to_buf_a.items():
+            id_b = slot_to_buf_b.get(slot)
+            if id_b is None:
+                continue
+            item_a = grp_a[id_a][0]
+            item_b = grp_b[id_b][0]
+            if item_a[2] != "w" or item_b[2] != "w" or item_a[1] != 0 or item_b[1] != 0:
+                continue
+            buf_a = one["by_id"][id_a]
+            buf_b = two["by_id"][id_b]
+            scratch_a = buf_a.role in ("temp", "output")
+            scratch_b = buf_b.role in ("temp", "output")
+            fresh_a = scratch_a and id_a not in one["writer"]
+            fresh_b = scratch_b and id_b not in two["writer"]
+            temp_like_a = scratch_a or id_a in one["recycled"]
+            temp_like_b = scratch_b or id_b in two["recycled"]
+            recycled_pair = (
+                (temp_like_a and temp_like_b)
+                or (fresh_a and buf_b.role == "input" and bool(getattr(buf_b, "clobbered", False)))
+                or (fresh_b and buf_a.role == "input" and bool(getattr(buf_a, "clobbered", False)))
+            )
+            if recycled_pair:
+                if buf_a.role == "input":
+                    one["recycled"].add(id_a)
+                if buf_b.role == "input":
+                    two["recycled"].add(id_b)
+                one["writer"][id_a] = ("w0", position, slot)
+                two["writer"][id_b] = ("w0", position, slot)
+                handled_a.add(id_a)
+                handled_b.add(id_b)
+        for bid, items in grp_a.items():
+            if bid not in handled_a:
+                _record_raw(one, position, bid, items)
+        for bid, items in grp_b.items():
+            if bid not in handled_b:
+                _record_raw(two, position, bid, items)
+
     for position, (a, b) in enumerate(zip(first.steps, second.steps)):
         if a == b:
             # Same kernel, arguments and buffer ids: the same launch whenever
@@ -1218,10 +1281,7 @@ def compare_structure(
                     same = False
                     break
             if same:
-                for _slot, buffer_id, _offset, access in a.bindings:
-                    if access != "r":
-                        writer_one[buffer_id] = position
-                        writer_two[buffer_id] = position
+                record_writes_pair(position, a.bindings, b.bindings)
                 continue
         where = f"launch {position} ({a.kernel_name})"
         if a.kernel_name != b.kernel_name:
@@ -1266,17 +1326,19 @@ def compare_structure(
             if left != right:
                 operand = "indirect grid" if slot == -1 else f"slot {slot}"
                 return f"{where}: {operand} reads {left} against {right}"
-        for program, bindings in ((one, bind_a), (two, bind_b)):
-            for _slot, buffer_id, _offset, access in bindings:
-                if access != "r":
-                    program["writer"][buffer_id] = position
+        record_writes_pair(position, bind_a, bind_b)
     for index, (a, b) in enumerate(zip(first.outputs, second.outputs)):
-        left, right = one["writer"].get(a.buffer), two["writer"].get(b.buffer)
+        left_w, right_w = one["writer"].get(a.buffer), two["writer"].get(b.buffer)
+        left = None if left_w is None else left_w[1]
+        right = None if right_w is None else right_w[1]
         if left != right:
             return f"output {index}: last written by launch {left} against {right}"
-        if left is None and held(one, a.buffer, a.offset) != held(two, b.buffer, b.offset):
+        left_h, right_h = held(one, a.buffer, a.offset), held(two, b.buffer, b.offset)
+        if left is not None and left_h != right_h:
+            return f"output {index}: reads {left_h} against {right_h}"
+        if left is None and left_h != right_h:
             # Handed through unwritten: the same input or constant in both.
-            return f"output {index}: passes through {held(one, a.buffer, a.offset)[:2]} against {held(two, b.buffer, b.offset)[:2]}"
+            return f"output {index}: passes through {left_h[:2]} against {right_h[:2]}"
     return None
 
 

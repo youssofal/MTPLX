@@ -6025,6 +6025,11 @@ class ServerState:
         # stream tails: dispatch it to the scheduler's idle lane, where it
         # reads the immutable bank entry on the model owner thread.
         _bank = getattr(self.sessions, "bank", None)
+        if _bank is not None and hasattr(_bank, "execution_profile_digest"):
+            try:
+                _bank.execution_profile_digest = self.execution_profile_digest
+            except Exception:
+                pass
         if _bank is not None and hasattr(_bank, "cold_enqueue_dispatch"):
             _scheduler = self.model_scheduler
             if getattr(_scheduler, "SUPPORTS_IDLE_PERSISTENCE", False):
@@ -31101,6 +31106,19 @@ def _compute_server_profile_digest(
         "paged_kv_quantization": str(paged_kv_quantization or "off"),
         "precision": str(precision or "quality"),
     }
+    try:
+        from mtplx import nax_detect
+        from mtplx.engine.contracts import ComputeMode
+        from mtplx.kernels.qsa_kv_int8_cache import kv_int8_smode_enabled
+
+        if (
+            mode != ComputeMode.LOSSLESS
+            and nax_detect.nax_available()
+            and kv_int8_smode_enabled(smode=True)
+        ):
+            payload["qsa_kv_quant"] = "sym-int8"
+    except Exception:
+        pass
     encoded = json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
     ).encode("utf-8")
@@ -38266,6 +38284,21 @@ def _trunk_kv_policy_fingerprint(
         # Entries stored before 2.12.3 may hold another conversation's pooled
         # index keys (#635). Such entries must not seed this build.
         parts.append("qsa_pooled_index=v2")
+    if _model_family_for_state(state) in ("qwen4_exp", "qwen4", "qwen4_moe"):
+        try:
+            from mtplx import nax_detect
+            from mtplx.engine.contracts import ComputeMode, parse_compute_mode
+            from mtplx.kernels.qsa_kv_int8_cache import kv_int8_smode_enabled
+
+            cm = parse_compute_mode(getattr(state, "compute_mode", ComputeMode.LOSSLESS))
+            if (
+                cm != ComputeMode.LOSSLESS
+                and nax_detect.nax_available()
+                and kv_int8_smode_enabled(smode=True)
+            ):
+                parts.append("qsa_kv_quant=sym-int8")
+        except Exception:
+            pass
     mtp_batch_lane = getattr(state, "mtp_batch_lane", None)
     if mtp_batch_lane is not None:
         parts.extend(

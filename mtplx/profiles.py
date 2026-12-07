@@ -608,6 +608,7 @@ MODEL_RUNTIME_ENV_OVERRIDE_KEYS = frozenset(
         # Opt-in S-Mode family_settings.smode_env_stamp() and ablation switches
         # (never applied in default lossless mode; stripped from untrusted pack contracts).
         "MTPLX_SMODE_QSA_ROT8",
+        "MTPLX_QSA_KV_INT8",
         "MTPLX_SMODE_QSA_ROT8_INT8_DOT",
         "MTPLX_SMODE_QSA_ROT8_MIN_BLOCKS",
         "MTPLX_SMODE_DENSE_W4A8",
@@ -683,7 +684,7 @@ def runtime_env_overrides_from_contract(contract: Mapping[str, Any] | None) -> d
     # Pack contracts may never forge explicit CLI speculation opt-in or lossy S-Mode envs.
     normalized.pop("MTPLX_SPECULATION_MODE_EXPLICIT", None)
     for _key in list(normalized):
-        if _key.startswith("MTPLX_SMODE_") or _key == "MTPLX_NAX_VERIFY_INT8":
+        if _key.startswith("MTPLX_SMODE_") or _key in ("MTPLX_NAX_VERIFY_INT8", "MTPLX_QSA_KV_INT8"):
             normalized.pop(_key, None)
     return normalized
 

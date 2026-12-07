@@ -70,14 +70,17 @@ import numpy as np
 ENV = "MTPLX_QWEN4_HC_VERIFY_READ"
 ENV_ROW_REUSE = "MTPLX_QWEN4_HC_VERIFY_ROW_REUSE"
 
-#: Rows the read serves: verify windows up to 15 rows (where MLX serves these
-#: projections with its wide product ``GemvWide``; above 15 rows MLX switches
-#: to tiled GEMM, which has different accumulation order and is therefore not
-#: this read's Class A bit-exact parent). One row keeps its own lanes (the
-#: 8-bit v3 read, or the library's one-vector gemv).
+#: Rows the read serves: verify windows up to 16 rows. The kernels themselves
+#: (and pre-quantized affine 8b/g64 or opt-in 4b verify packs) handle 1..16
+#: rows without extra threadgroup memory. For dense unquantized mixers, MLX
+#: 0.32.2 runs ``GemvWide`` up to 15 rows and transitions to tiled GEMM at 16+
+#: rows (different accumulation order, 1-ULP rounding); ``install``/``extend``
+#: probes full-width stock bit-equality and honestly declines dense ``16`` when
+#: that differs, while admitting pre-quantized Q8 / opt-in Q4 at ``16``. One
+#: row keeps its own lanes (the 8-bit v3 read, or the library's one-vector gemv).
 MIN_ROWS = 1
-MAX_ROWS = 15
-_COMPILED_WIDE_GEMV_MAX_ROWS = 15
+MAX_ROWS = 16
+_COMPILED_WIDE_GEMV_MAX_ROWS = 16
 
 #: Where a read runs (``launch_cuts.CONTEXTS``).  The kernels are the same in
 #: all three; what differs is the inject gate's lowering: fused in a compiled
@@ -92,8 +95,9 @@ from mtplx.kernels.launch_cuts import (  # noqa: E402 - beside the constants the
     call_context,
 )
 _EAGER_PHASE = {EAGER_VERIFY: "decode_verify", EAGER_PLAIN: "ar_decode"}
-#: Eager verify reads are served only where GemvWide is the true parent (<= 15 rows).
-EAGER_MAX_ROWS = 15
+#: Eager verify upper row bound (<= 16 rows; dense unquantized width 16 is still
+#: gated by full-width bit-exact ``_probe_case``; ``EAGER_PLAIN`` stays 1 row).
+EAGER_MAX_ROWS = 16
 
 #: Threads per threadgroup for all three kernels (issue #400: at most 256).
 _THREADS = 256
@@ -650,10 +654,10 @@ def _passes(rows: int) -> tuple[int, int]:
 def row_reuse_enabled() -> bool:
     """Whether multi-row verify reuses ``w_down``/``w_up`` in a single DRAM pass.
 
-    When enabled (default ON), ``ROWS = 6..15`` sets ``NV = ROWS`` while
+    When enabled (default ON), ``ROWS = 6..16`` sets ``NV = ROWS`` while
     preserving ``k_lanes`` and the exact per-vector accumulation order (Class A
     bit-identical), reading mixer weights once per threadgroup instead of
-    ``ceil(ROWS / 5)`` (2x-3x) times.
+    ``ceil(ROWS / 5)`` (2x-4x) times.
     """
 
     raw = (os.environ.get(ENV_ROW_REUSE) or "1").strip().lower()
@@ -883,7 +887,7 @@ def _register_cuts() -> None:
     launch_cuts.register(
         "hc_read_widths",
         "A",
-        "hyper-connection verify read at the copy lane's widths of 2 to 15 rows (three launches a read instead of the stock chain)",
+        "hyper-connection verify read at the copy lane's widths of 2 to 16 rows (three launches a read instead of the stock chain)",
         lambda: None,
     )
     launch_cuts.register(
@@ -1453,8 +1457,9 @@ def _probe_case(module: Any, rows: int, pending: bool, seed: int, context: str =
     combine = "block_inject_weight" in module
 
     # Always compare against the real full-width stock chain for ``rows`` (never
-    # sliced GEMV chunks): above 15 rows MLX's stock path runs tiled GEMM, which
-    # differs from GemvWide and must honestly fail Class A bit-equality.
+    # sliced GEMV chunks): when MLX switches dense projections to tiled GEMM
+    # (16+ rows in MLX 0.32.2), it differs from GemvWide and must honestly fail
+    # Class A bit-equality for unquantized mixers.
     reference = _stock_read(module, context, x, block, gates, pending)
     if not combine:
         reference = (reference, None, None)
@@ -1648,7 +1653,7 @@ def install(model: Any, *, rows: Iterable[int] = (4,), architecture: Optional[st
             return _off(f"{dtype} pre-quantized 8b/g64 mixers (serve bfloat16 and float16)")
         if not (_prequant_q8_dtypes_match(reader, dtype) and _prequant_q8_dtypes_match(mixer, dtype)):
             return _off("mixed-dtype pre-quantized 8b/g64 hyper-connection weights")
-        if not hc_verify_q8_supported(*q8_geometry, widths[0], dtype):
+        if not all(hc_verify_q8_supported(*q8_geometry, w, dtype) for w in widths):
             return _off(f"pre-quantized 8b/g64 geometry {q8_geometry} unsupported")
         allow_rq = hc_verify_q8_requant_enabled()
         try:

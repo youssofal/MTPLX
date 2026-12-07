@@ -207,13 +207,15 @@ def test_vector_sdpa_limit_scales_by_tier_and_kv_len(monkeypatch):
     assert qsa_dense_band_sdpa.vector_sdpa_qlen_heads_limit() == 32
     assert qsa_dense_band_sdpa.vector_sdpa_qlen_heads_limit(chip_tier="M1_M2", kv_len=1024) == 32
 
-    # M3-M6 raises cleanly for bounded dense banks and falls back to 32 on > 8192 KV.
+    # M3-M6 raises cleanly for bounded dense banks and falls back to 32 on > 16384 KV.
     for tier in ("M3_M4", "M5_NAX"):
         assert qsa_dense_band_sdpa.vector_sdpa_qlen_heads_limit(chip_tier=tier, kv_len=2048) == 384
         assert qsa_dense_band_sdpa.vector_sdpa_qlen_heads_limit(chip_tier=tier, kv_len=4096) == 384
         assert qsa_dense_band_sdpa.vector_sdpa_qlen_heads_limit(chip_tier=tier, kv_len=6144) == 128
+        assert qsa_dense_band_sdpa.vector_sdpa_qlen_heads_limit(chip_tier=tier, kv_len=12288) == 128
+        assert qsa_dense_band_sdpa.vector_sdpa_qlen_heads_limit(chip_tier=tier, kv_len=16384) == 128
         assert qsa_dense_band_sdpa.vector_sdpa_qlen_heads_limit(chip_tier=tier, kv_len=None) == 128
-        assert qsa_dense_band_sdpa.vector_sdpa_qlen_heads_limit(chip_tier=tier, kv_len=8193) == 32
+        assert qsa_dense_band_sdpa.vector_sdpa_qlen_heads_limit(chip_tier=tier, kv_len=16385) == 32
         assert qsa_dense_band_sdpa.vector_sdpa_qlen_heads_limit(chip_tier=tier, kv_len=262144) == 32
 
     # Env override honored.

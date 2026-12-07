@@ -330,12 +330,14 @@ def test_qsa_nax_split_verify_schedule_and_gates_cpu(monkeypatch: pytest.MonkeyP
                 assert qsv.serves_tokens(q, k, v, tidx, tok, check_device=False)
                 assert qsv.serves_blocks(q, k, v, tidx, tok, compress_ratio=4, check_device=False)
                 assert qsv.serves_dense(q, k, v, gate, check_device=False)
-        # S=1 and S=16 must be rejected (S=2..15 contract)
+        # S=1 and S=17 must be rejected (S=2..16 contract; S=16 is enabled by default)
         q1 = mx.zeros((1, 16, 1, 256), dtype=mx.bfloat16)
         q16 = mx.zeros((1, 16, 16, 256), dtype=mx.bfloat16)
+        q17 = mx.zeros((1, 16, 17, 256), dtype=mx.bfloat16)
         kv = mx.zeros((1, 2, 512, 256), dtype=mx.bfloat16)
         assert not qsv.serves_tokens(q1, kv, kv, mx.zeros((1, 64), mx.int32), mx.ones((1, 64), mx.bool_), check_device=False)
-        assert not qsv.serves_tokens(q16, kv, kv, mx.zeros((16, 64), mx.int32), mx.ones((16, 64), mx.bool_), check_device=False)
+        assert qsv.serves_tokens(q16, kv, kv, mx.zeros((16, 64), mx.int32), mx.ones((16, 64), mx.bool_), check_device=False)
+        assert not qsv.serves_tokens(q17, kv, kv, mx.zeros((17, 64), mx.int32), mx.ones((17, 64), mx.bool_), check_device=False)
 
 
 # ---------------------------------------------------------------------------

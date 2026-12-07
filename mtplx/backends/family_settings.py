@@ -1189,6 +1189,9 @@ def smode_env_stamp(
             stamp["MTPLX_NAX_VERIFY_INT8"] = "1"
         if fam in _QWEN4_FAMILIES and not _env_explicit_off(source, "MTPLX_QSA_NAX_SPLIT_VERIFY"):
             stamp["MTPLX_QSA_NAX_SPLIT_VERIFY"] = "1"
+        if fam in _QWEN4_FAMILIES and not _env_explicit_off(source, "MTPLX_QSA_KV_INT8"):
+            if not str(source.get("MTPLX_QSA_KV_INT8") or "").strip():
+                stamp["MTPLX_QSA_KV_INT8"] = "auto"
         if smode_dense_w4a8_enabled(compute_mode=compute_mode, env=source):
             stamp[ENV_SMODE_DENSE_W4A8] = "1"
             stamp["MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX"] = "1"

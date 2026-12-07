@@ -1,10 +1,10 @@
 # Copyright 2026 MTPLX Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Split-K Apple M5+ NAX verify attention kernels for QSA (``S = 2..15``).
+"""Split-K Apple M5+ NAX verify attention kernels for QSA (``S = 2..16``).
 
-At speculative-decoding verify widths (``2 <= S <= 15``, ``KVH = 2``,
+At speculative-decoding verify widths (``2 <= S <= 16``, ``KVH = 2``,
 ``GQA = 8`` on 35B or ``GQA = 12`` on 48L models), unsplit sparse attention
-dispatches only ``S * KVH = 4..30`` threadgroups, starving 40-core and 80-core
+dispatches only ``S * KVH = 4..32`` threadgroups, starving 40-core and 80-core
 Apple Silicon GPUs.
 
 This clean-room module splits the key/block loop across ``NSPLIT`` threadgroups
@@ -12,6 +12,9 @@ per ``(row, kv_head)``:
 
 - ``NSPLIT = 32`` for ``S <= 4`` (e.g. ``S=4, KVH=2 -> 256`` TGs).
 - ``NSPLIT = 16`` for ``5 <= S <= 15`` (e.g. ``S=8, KVH=2 -> 256`` TGs).
+- ``NSPLIT = 8`` for ``S = 16`` (e.g. ``S=16, KVH=2 -> 256`` TGs, half the
+  ``pacc`` bandwidth vs ``NSPLIT=16``; ON by default, disable with
+  ``MTPLX_QSA_NAX_SPLIT_VERIFY_M16=0``).
 
 Key design properties:
 
@@ -52,16 +55,19 @@ from mtplx import nax_detect
 
 __all__ = [
     "ENV_SWITCH",
+    "ENV_WIDE_M16",
     "HEAD_DIM",
     "MAX_GQA",
     "MAX_ROWS",
     "MIN_ROWS",
     "NSPLIT_HIGH",
     "NSPLIT_LOW",
+    "NSPLIT_WIDE",
     "RATIO",
     "available",
     "choose_n_splits",
     "dispatch_geometry",
+    "effective_max_rows",
     "enabled",
     "explicitly_enabled",
     "proof_admitted",
@@ -73,19 +79,23 @@ __all__ = [
     "serves_tokens",
     "smode_active",
     "stats",
+    "wide_m16_enabled",
 ]
 
 ENV_SWITCH = "MTPLX_QSA_NAX_SPLIT_VERIFY"
+ENV_WIDE_M16 = "MTPLX_QSA_NAX_SPLIT_VERIFY_M16"
 _OFF_VALUES = frozenset({"0", "off", "false", "no"})
 _ON_VALUES = frozenset({"1", "on", "true", "yes"})
 
 MIN_ROWS = 2
-MAX_ROWS = 15
+MAX_ROWS = 16
+_LEGACY_MAX_ROWS = 15
 HEAD_DIM = 256
 MAX_GQA = 16
 RATIO = 4
 NSPLIT_LOW = 32   # 2 <= S <= 4  (e.g. S=4, KVH=2 -> 256 TGs)
 NSPLIT_HIGH = 16  # 5 <= S <= 15 (e.g. S=8, KVH=2 -> 256 TGs)
+NSPLIT_WIDE = 8   # S == 16      (e.g. S=16, KVH=2 -> 256 TGs, 2 MiB pacc)
 _PASS1_THREADS = 64   # 2 simdgroups x 32 lanes (<= 704 Apple7 ceiling)
 _PASS2_THREADS = 256  # 8 simdgroups x 32 lanes (1 thread per dim of D=256)
 _LOG2E = 1.4426950408889634
@@ -109,6 +119,17 @@ def stats() -> dict[str, int]:
 def _bump(key: str) -> None:
     with _LOCK:
         _STATS[key] += 1
+
+
+def wide_m16_enabled() -> bool:
+    """Return True unless ``MTPLX_QSA_NAX_SPLIT_VERIFY_M16=0`` disables ``S=16``."""
+    raw = (os.environ.get(ENV_WIDE_M16) or "1").strip().lower()
+    return raw not in _OFF_VALUES
+
+
+def effective_max_rows() -> int:
+    """Active upper verify row bound (``16`` by default; ``15`` when M16 is disabled)."""
+    return MAX_ROWS if wide_m16_enabled() else _LEGACY_MAX_ROWS
 
 
 def enabled() -> bool:
@@ -169,13 +190,18 @@ def available() -> bool:
 
 
 def choose_n_splits(rows: int, *, n_splits: Optional[int] = None) -> int:
-    """Static split-K factor for verify row count ``rows`` (``32`` for ``S<=4``, ``16`` for ``S>=5``)."""
+    """Static split-K factor (``32`` for ``S<=4``, ``16`` for ``5<=S<=15``, ``8`` for ``S>=16``)."""
     if n_splits is not None:
         s = int(n_splits)
         if not (1 <= s <= 64):
             raise ValueError(f"n_splits must be in [1, 64], got {s}")
         return s
-    return NSPLIT_LOW if int(rows) <= 4 else NSPLIT_HIGH
+    r = int(rows)
+    if r <= 4:
+        return NSPLIT_LOW
+    if r <= _LEGACY_MAX_ROWS:
+        return NSPLIT_HIGH
+    return NSPLIT_WIDE
 
 
 def _f32_bits(value: float) -> int:
@@ -254,7 +280,7 @@ def _check_base_qkv(
     kb, hkv, cap, kd = (int(x) for x in k.shape)
     if b != 1 or kb != 1 or hd != HEAD_DIM or kd != HEAD_DIM:
         return False
-    if not (MIN_ROWS <= rows <= MAX_ROWS) or cap <= 0:
+    if not (MIN_ROWS <= rows <= effective_max_rows()) or cap <= 0:
         return False
     if hkv <= 0 or hq <= 0 or (hq % hkv) != 0:
         return False

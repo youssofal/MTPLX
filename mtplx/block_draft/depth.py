@@ -3,8 +3,8 @@
 """Shared-cost causal block-drafter verify depth controller (Class B lossless).
 
 Selects verify width ``M`` (``1`` anchor + ``d = M - 1`` draft tokens, typically
-``M in 4..12``) **before** each round's draw to maximize expected committed
-tokens per millisecond without warmup stalls:
+``M in (4, 6, 8, 12, 16)``) **before** each round's draw to maximize expected
+committed tokens per millisecond without warmup stalls or width thrashing:
 
 1. **Free +1 unverified-row labeling:** For causal block drafters whose prefix
    rows ``[0 .. M - 1]`` do not depend on row ``M``, drafting
@@ -47,8 +47,9 @@ ENV_ADAPTIVE_WIDTH: str = "MTPLX_BLOCK_DRAFT_ADAPTIVE_WIDTH"
 SUPPORTED_SWEEP_WIDTHS: tuple[int, ...] = (4, 6, 8, 12, 16)
 
 NUM_CONTEXT_BUCKETS: int = 4
+DEFAULT_LINEAR_WIDTH: int = 4
 DEFAULT_MIN_WIDTH: int = 4
-DEFAULT_MAX_WIDTH: int = 12
+DEFAULT_MAX_WIDTH: int = 16
 ACCEPT_WINDOW: int = 512
 PRIOR_WEIGHT: float = 8.0
 OWN_DECAY: float = 0.97
@@ -60,9 +61,12 @@ ROLLBACK_RATE: float = 0.02
 ROW_SLOPE_FRAC: float = 0.15
 SETTLE_CYCLES: int = 16
 PROBE_GAP: int = 8
+MIN_DWELL_ROUNDS: int = 16
+SWITCH_MIN_GAIN: float = 0.05
 MIN_PROBE_SAMPLES: int = 3
 STALE_MS: float = 4000.0
 PROBE_MIN_GAIN: float = 1.02
+SHALLOW_STALE_FLOOR_FRAC: float = 0.85
 
 _AFTER_REJECT_PRIORS: tuple[float, ...] = (0.72, 0.70, 0.69, 0.75)
 _AFTER_REJECT_TAIL: float = 0.70
@@ -110,6 +114,22 @@ def resolve_explicit_draft_width(
     return val
 
 
+def resolve_default_linear_width(
+    block_size: int | None = None,
+    *,
+    default: int = DEFAULT_LINEAR_WIDTH,
+    respect_env: bool = True,
+) -> int:
+    """Resolve active linear draft width ``M`` (explicit override or ``DEFAULT_LINEAR_WIDTH``)."""
+    explicit = resolve_explicit_draft_width(block_size, respect_env=respect_env)
+    if explicit is not None:
+        return explicit
+    val = max(2, min(int(default), DEFAULT_MAX_WIDTH))
+    if block_size is not None:
+        return max(2, min(val, max(2, int(block_size))))
+    return val
+
+
 def adaptive_width_enabled(*, respect_env: bool = True) -> bool:
     """True when ``MTPLX_BLOCK_DRAFT_ADAPTIVE_WIDTH=1`` enables acceptance-EMA sweep."""
     if not respect_env:
@@ -151,6 +171,97 @@ def context_bucket(context_tokens: int) -> int:
     return 0
 
 
+def _parse_depth_candidates_env(block_size: int) -> tuple[tuple[int, ...] | None, bool]:
+    """Parse ``MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES``, clamping values > ``block_size``."""
+    bs = max(2, min(int(block_size), DEFAULT_MAX_WIDTH))
+    raw = (os.environ.get(ENV_DEPTH_CANDIDATES) or "").strip()
+    if not raw:
+        return None, False
+    parsed: set[int] = set()
+    clamped = False
+    for part in raw.split(","):
+        part_s = part.strip()
+        if part_s.isdigit():
+            val = int(part_s)
+            if val >= 2:
+                if val > bs:
+                    clamped = True
+                parsed.add(min(val, bs))
+    if not parsed:
+        return None, False
+    return tuple(sorted(parsed)), clamped
+
+
+def _normalize_candidate_sequence(
+    candidates: Sequence[int], block_size: int
+) -> tuple[tuple[int, ...], bool]:
+    """Normalize explicit candidate widths into sorted unique values in ``[2, min(block_size, 16)]``."""
+    bs = max(2, min(int(block_size), DEFAULT_MAX_WIDTH))
+    parsed: set[int] = set()
+    clamped = False
+    for raw_w in candidates:
+        val = int(raw_w)
+        if val >= 2:
+            if val > bs:
+                clamped = True
+            parsed.add(min(val, bs))
+    return (tuple(sorted(parsed)) if parsed else (bs,)), clamped
+
+
+def _resolve_depth_candidates_with_source(
+    block_size: int,
+    *,
+    fused_round: bool = False,
+    min_width: int = DEFAULT_MIN_WIDTH,
+    max_width: int = DEFAULT_MAX_WIDTH,
+) -> tuple[tuple[int, ...], str, bool]:
+    """Resolve ``(candidates, source, clamped_to_block_size)`` with strict precedence.
+
+    Precedence:
+    1. ``MTPLX_BLOCK_DRAFT_WIDTH`` pins a single static width (zero probing /
+       zero compiled-site re-records), clamped to ``block_size``.
+    2. ``MTPLX_BLOCK_DRAFT_ADAPTIVE_WIDTH=1`` honors an explicit multi-width
+       ``MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES`` (e.g. ``"4,8"`` or ``"4,6,8"``),
+       and overrides a single-width pin (e.g. ``"4"``) or unset env with
+       ``SUPPORTED_SWEEP_WIDTHS`` inside ``[2, block_size]``.
+    3. ``MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES`` (values ``> block_size`` or
+       ``> DEFAULT_MAX_WIDTH`` clamped).
+    4. Built-in default ladder for ``(block_size, fused_round)``.
+    """
+    bs = max(2, int(block_size))
+    cap = min(bs, DEFAULT_MAX_WIDTH)
+    raw_explicit = raw_explicit_draft_width()
+    if raw_explicit is not None:
+        clamped_w = max(2, min(raw_explicit, cap))
+        return (clamped_w,), "explicit_width", (raw_explicit > cap)
+
+    env_cands, env_clamped = _parse_depth_candidates_env(bs)
+    if adaptive_width_enabled():
+        if env_cands is not None and len(env_cands) >= 2:
+            return env_cands, "adaptive_width+depth_candidates_env", env_clamped
+        sweep = tuple(w for w in SUPPORTED_SWEEP_WIDTHS if 2 <= w <= cap)
+        clamped_sweep = any(w > cap for w in SUPPORTED_SWEEP_WIDTHS)
+        return (sweep if sweep else (cap,)), "adaptive_width_env", clamped_sweep
+
+    if env_cands is not None:
+        return env_cands, "depth_candidates_env", env_clamped
+
+    lo = max(2, min(int(min_width), cap))
+    hi = max(lo, min(int(max_width), cap))
+    if cap <= lo:
+        return (cap,), "default", (bs > cap)
+    if cap == 8 and lo == 4:
+        return ((4, 8) if fused_round else (4, 6, 8)), "default", False
+    if fused_round:
+        picks = [w for w in SUPPORTED_SWEEP_WIDTHS if lo <= w <= hi]
+        if hi not in picks:
+            picks.append(hi)
+        if lo not in picks:
+            picks.insert(0, lo)
+        return tuple(sorted(set(picks))), "default", (bs > cap)
+    return tuple(range(lo, hi + 1)), "default", (bs > cap)
+
+
 def default_depth_candidates(
     block_size: int,
     *,
@@ -158,40 +269,40 @@ def default_depth_candidates(
     min_width: int = DEFAULT_MIN_WIDTH,
     max_width: int = DEFAULT_MAX_WIDTH,
 ) -> tuple[int, ...]:
-    """Resolve sorted candidate verify widths ``M`` inside ``[2, block_size]``."""
-    bs = max(2, int(block_size))
-    explicit_w = resolve_explicit_draft_width(bs)
-    if explicit_w is not None:
-        return (explicit_w,)
-    if adaptive_width_enabled():
-        sweep = tuple(w for w in SUPPORTED_SWEEP_WIDTHS if 2 <= w <= bs)
-        return sweep if sweep else (bs,)
-    raw = (os.environ.get(ENV_DEPTH_CANDIDATES) or "").strip()
-    if raw:
-        parsed: set[int] = set()
-        for part in raw.split(","):
-            part_s = part.strip()
-            if part_s.isdigit():
-                val = int(part_s)
-                if 2 <= val <= bs:
-                    parsed.add(val)
-        if parsed:
-            return tuple(sorted(parsed))
+    """Resolve sorted candidate verify widths ``M`` inside ``[2, min(block_size, DEFAULT_MAX_WIDTH)]``."""
+    cands, _src, _clamped = _resolve_depth_candidates_with_source(
+        block_size,
+        fused_round=fused_round,
+        min_width=min_width,
+        max_width=max_width,
+    )
+    return cands
 
-    lo = max(2, min(int(min_width), bs))
-    hi = max(lo, min(int(max_width), bs))
-    if bs <= lo:
-        return (bs,)
-    if bs == 8 and lo == 4:
-        return (4, 8) if fused_round else (4, 6, 8)
-    if fused_round:
-        picks = [w for w in (4, 6, 8, 10, 12) if lo <= w <= hi]
-        if hi not in picks:
-            picks.append(hi)
-        if lo not in picks:
-            picks.insert(0, lo)
-        return tuple(sorted(set(picks)))
-    return tuple(range(lo, hi + 1))
+
+def depth_policy_summary(
+    block_size: int,
+    *,
+    fused_round: bool = False,
+) -> dict[str, Any]:
+    """Return resolved candidate widths, precedence source, and clamping status."""
+    bs = max(2, int(block_size))
+    cands, source, clamped = _resolve_depth_candidates_with_source(
+        bs, fused_round=fused_round
+    )
+    return {
+        "block_size": bs,
+        "default_linear_width": DEFAULT_LINEAR_WIDTH,
+        "max_width": DEFAULT_MAX_WIDTH,
+        "fused_round": bool(fused_round),
+        "candidates": list(cands),
+        "mode": "adaptive" if len(cands) > 1 else "pinned",
+        "engaged": bool(len(cands) > 1),
+        "candidate_source": source,
+        "clamped_to_block_size": bool(clamped),
+        "explicit_draft_width": resolve_explicit_draft_width(bs),
+        "adaptive_width_env": adaptive_width_enabled(),
+        "causal_depth_enabled": causal_depth_controller_enabled(),
+    }
 
 
 def _prior_accept(after_full: bool, pos: int) -> float:
@@ -481,6 +592,8 @@ class CausalDepthController:
         settle_cycles: int = SETTLE_CYCLES,
         probe_gap: int = PROBE_GAP,
         stale_ms: float = STALE_MS,
+        min_dwell_rounds: int = MIN_DWELL_ROUNDS,
+        switch_margin: float = SWITCH_MIN_GAIN,
     ) -> None:
         self.shared = shared
         self.block_size = max(2, int(block_size))
@@ -492,12 +605,15 @@ class CausalDepthController:
         else:
             self.greedy = bool(getattr(shared, "greedy", False))
         if candidates is None:
-            cands = default_depth_candidates(self.block_size, fused_round=fused_round)
+            cands, cand_src, cand_clamped = _resolve_depth_candidates_with_source(
+                self.block_size, fused_round=fused_round
+            )
         else:
-            cands = tuple(sorted({int(w) for w in candidates if 2 <= int(w) <= self.block_size}))
-            if not cands:
-                cands = (self.block_size,)
+            cands, cand_clamped = _normalize_candidate_sequence(candidates, self.block_size)
+            cand_src = "explicit_arg"
         self.candidates: tuple[int, ...] = cands
+        self._candidate_source: str = cand_src
+        self._clamped_to_block_size: bool = bool(cand_clamped)
         self.allow_extra_probe_row: bool = (
             extra_probe_row_enabled()
             if allow_extra_probe_row is None
@@ -508,18 +624,26 @@ class CausalDepthController:
         self._settle_cycles = max(1, int(settle_cycles))
         self._probe_gap = max(1, int(probe_gap))
         self._stale_ms = max(100.0, float(stale_ms))
+        self._min_dwell_rounds = max(0, int(min_dwell_rounds))
+        self._switch_margin = max(0.0, float(switch_margin))
 
         self._own_acc: dict[tuple[bool, int], float] = {}
         self._own_seen: dict[tuple[bool, int], float] = {}
         self._after_full: bool = False
         self._last_width: int | None = None
+        self._anchor_width: int | None = None
+        self._anchor_dwell_rounds: int = 0
         self._cycles: int = 0
-        self._last_probe_cycle: int = -self._probe_gap
+        self._last_probe_cycle: int = -max(self._probe_gap, self._min_dwell_rounds)
         self._pending_probe_width: int | None = None
         self.probes_issued: int = 0
+        self.probes_skipped_implausible: int = 0
+        self.width_switches: int = 0
+        self.switches_suppressed_hysteresis: int = 0
         self.extra_row_labels: int = 0
         self.extra_row_hits: int = 0
         self.transition_cycles_skipped: int = 0
+        self._width_counts: dict[int, int] = {}
 
     def propose_width_for(self, verify_width: int) -> int:
         """Draft ``verify_width + 1`` rows only when greedy & causal under ``block_size``.
@@ -614,15 +738,36 @@ class CausalDepthController:
                 cost_map[w] = clean_c
                 score_map[w] = ev / max(1e-3, clean_c + rb * (1.0 - run_d))
 
-            best_w = max(self.candidates, key=lambda w: (score_map[w], -w))
-            best_score = score_map[best_w]
+            raw_best_w = max(self.candidates, key=lambda w: (score_map[w], -w))
+            cur_w = self._anchor_width
+            if cur_w is not None and cur_w in score_map and raw_best_w != cur_w:
+                cur_score = score_map[cur_w]
+                has_margin = score_map[raw_best_w] >= cur_score * (1.0 + self._switch_margin)
+                has_dwell = self._anchor_dwell_rounds >= self._min_dwell_rounds
+                if has_margin and has_dwell:
+                    best_w = raw_best_w
+                    best_score = score_map[raw_best_w]
+                else:
+                    best_w = cur_w
+                    best_score = cur_score
+                    self.switches_suppressed_hysteresis += 1
+            else:
+                best_w = raw_best_w
+                best_score = score_map[raw_best_w]
 
+            probe_cooldown = max(self._probe_gap, self._min_dwell_rounds)
+            dwell_ready = (
+                cur_w is None or self._anchor_dwell_rounds >= self._min_dwell_rounds
+            )
             if (
                 self._cycles >= self._settle_cycles
-                and (self._cycles - self._last_probe_cycle) >= self._probe_gap
+                and dwell_ready
+                and (self._cycles - self._last_probe_cycle) >= probe_cooldown
             ):
+                best_probe: tuple[float, int] | None = None
+                rem_i = int(remaining_tokens)
                 for c in self.candidates:
-                    if c == best_w:
+                    if c == best_w or rem_i <= c:
                         continue
                     samples, last_t = self.shared.costs.sample_info(bucket, c)
                     stale = samples > 0 and (t_now - last_t) > self._stale_ms
@@ -631,16 +776,32 @@ class CausalDepthController:
                     if not needs_probe:
                         continue
                     if c < best_w:
-                        plausible = True
+                        if samples < MIN_PROBE_SAMPLES or inverted:
+                            plausible = True
+                            opt_score = score_map[c] if not inverted else best_score * 1.5
+                        else:
+                            opt_c = max(0.2, cost_map[c] * SHALLOW_STALE_FLOOR_FRAC)
+                            opt_denom = max(1e-3, opt_c + rb * (1.0 - run_map[c]))
+                            opt_score = ev_map[c] / opt_denom
+                            plausible = opt_score > (best_score * PROBE_MIN_GAIN)
                     else:
                         floor_c = self.shared.costs.monotone_floor_ms(bucket, c)
                         opt_denom = max(1e-3, floor_c + rb * (1.0 - run_map[c]))
-                        plausible = (ev_map[c] / opt_denom) > (best_score * PROBE_MIN_GAIN)
-                    if plausible:
-                        self._last_probe_cycle = self._cycles
-                        self._pending_probe_width = c
-                        self.probes_issued += 1
-                        return c, True
+                        opt_score = ev_map[c] / opt_denom
+                        plausible = opt_score > (best_score * PROBE_MIN_GAIN)
+                    if not plausible:
+                        self.probes_skipped_implausible += 1
+                        continue
+                    # Prioritize highest optimistic tok/ms candidate so wide high-accept
+                    # wins are discovered in 1 probe pair instead of walking linearly.
+                    if best_probe is None or opt_score > best_probe[0]:
+                        best_probe = (opt_score, c)
+                if best_probe is not None:
+                    pick_c = best_probe[1]
+                    self._last_probe_cycle = self._cycles
+                    self._pending_probe_width = pick_c
+                    self.probes_issued += 1
+                    return pick_c, True
 
             return best_w, False
 
@@ -732,7 +893,18 @@ class CausalDepthController:
 
         self._after_full = full_accept
         self._last_width = vw
+        if is_probe:
+            self._last_probe_cycle = self._cycles
+        elif vw in self.candidates:
+            if self._anchor_width == vw:
+                self._anchor_dwell_rounds += 1
+            else:
+                if self._anchor_width is not None:
+                    self.width_switches += 1
+                self._anchor_width = vw
+                self._anchor_dwell_rounds = 1
         self._cycles += 1
+        self._width_counts[vw] = self._width_counts.get(vw, 0) + 1
         return extra_match
 
     def _record_label_locked(self, after_full: bool, pos: int, bit: int | float) -> None:
@@ -751,18 +923,37 @@ class CausalDepthController:
                 str(w): round(self.shared.costs.estimate_clean_ms(bucket, w), 3)
                 for w in self.candidates
             }
+            cost_samples = {
+                str(w): int(self.shared.costs.sample_info(bucket, w)[0])
+                for w in self.candidates
+            }
         return {
             "enabled": True,
+            "engaged": bool(len(self.candidates) > 1 and self._cycles > 0),
+            "mode": "adaptive" if len(self.candidates) > 1 else "pinned",
+            "block_size": int(self.block_size),
+            "candidate_source": self._candidate_source,
+            "clamped_to_block_size": bool(self._clamped_to_block_size),
             "greedy": self.greedy,
             "candidates": list(self.candidates),
+            "last_width": self._last_width,
+            "anchor_width": self._anchor_width,
+            "anchor_dwell_rounds": int(self._anchor_dwell_rounds),
+            "min_dwell_rounds": int(self._min_dwell_rounds),
+            "switch_margin": float(self._switch_margin),
+            "width_switches": int(self.width_switches),
+            "switches_suppressed_hysteresis": int(self.switches_suppressed_hysteresis),
+            "width_counts": {str(w): int(c) for w, c in sorted(self._width_counts.items())},
             "context_bucket": bucket,
             "cycles": self._cycles,
             "probes_issued": self.probes_issued,
+            "probes_skipped_implausible": self.probes_skipped_implausible,
             "extra_row_labels": self.extra_row_labels,
             "extra_row_hits": self.extra_row_hits,
             "transition_cycles_skipped": self.transition_cycles_skipped,
             "rollback_ms_ema": rb,
             "clean_cost_ms": clean_est,
+            "cost_samples": cost_samples,
             "scores_tok_per_ms": {str(w): round(v, 4) for w, v in sc.items()},
         }
 
@@ -782,17 +973,42 @@ class AcceptanceEmaWidthSelector:
         block_size: int,
         candidates: Sequence[int] | None = None,
         decay: float = 0.85,
-        hysteresis: float = 0.04,
+        hysteresis: float = SWITCH_MIN_GAIN,
+        min_dwell_rounds: int = MIN_DWELL_ROUNDS,
         base_m4_ms: float = 10.5,
         per_row_ms: float = 1.35,
-        initial_width: int = 4,
+        initial_width: int = DEFAULT_LINEAR_WIDTH,
     ) -> None:
         self.block_size = max(2, int(block_size))
-        raw_cands = SUPPORTED_SWEEP_WIDTHS if candidates is None else candidates
-        cands = tuple(sorted({int(w) for w in raw_cands if 2 <= int(w) <= self.block_size}))
-        self.candidates: tuple[int, ...] = cands if cands else (self.block_size,)
+        cap = min(self.block_size, DEFAULT_MAX_WIDTH)
+        if candidates is None:
+            raw_explicit = raw_explicit_draft_width()
+            if raw_explicit is not None:
+                clamped_w = max(2, min(raw_explicit, cap))
+                self.candidates: tuple[int, ...] = (clamped_w,)
+                self._candidate_source: str = "explicit_width"
+                self._clamped_to_block_size: bool = bool(raw_explicit > cap)
+            else:
+                env_cands, env_clamped = _parse_depth_candidates_env(self.block_size)
+                if env_cands is not None and len(env_cands) >= 2:
+                    self.candidates = env_cands
+                    self._candidate_source = "depth_candidates_env"
+                    self._clamped_to_block_size = bool(env_clamped)
+                else:
+                    sweep = tuple(w for w in SUPPORTED_SWEEP_WIDTHS if 2 <= w <= cap)
+                    self.candidates = sweep if sweep else (cap,)
+                    self._candidate_source = "default_sweep"
+                    self._clamped_to_block_size = any(
+                        w > cap for w in SUPPORTED_SWEEP_WIDTHS
+                    )
+        else:
+            cands, clamped = _normalize_candidate_sequence(candidates, self.block_size)
+            self.candidates = cands
+            self._candidate_source = "explicit_arg"
+            self._clamped_to_block_size = bool(clamped)
         self._decay = min(0.99, max(0.1, float(decay)))
         self._hysteresis = max(0.0, float(hysteresis))
+        self._min_dwell_rounds = max(0, int(min_dwell_rounds))
         self._base_m4_ms = max(0.5, float(base_m4_ms))
         self._per_row_ms = max(0.05, float(per_row_ms))
         self._s_ema: float = 3.0
@@ -806,7 +1022,12 @@ class AcceptanceEmaWidthSelector:
         self.current_width: int = (
             int(initial_width) if int(initial_width) in self.candidates else self.candidates[0]
         )
+        self._has_switched: bool = False
+        self._dwell_rounds: int = 0
+        self.width_switches: int = 0
+        self.switches_suppressed_hysteresis: int = 0
         self.rounds: int = 0
+        self._width_counts: dict[int, int] = {}
 
     def expected_tokens(self, width: int) -> float:
         p = self.p_hat
@@ -825,10 +1046,22 @@ class AcceptanceEmaWidthSelector:
             for w in self.candidates
         }
         best_w = max(self.candidates, key=lambda w: (scores[w], -w))
-        cur_score = scores.get(self.current_width, 0.0)
-        if best_w != self.current_width and scores[best_w] <= cur_score * (1.0 + self._hysteresis):
-            return self.current_width
-        self.current_width = best_w
+        if best_w != self.current_width:
+            cur_score = scores.get(self.current_width, 0.0)
+            has_margin = scores[best_w] >= cur_score * (1.0 + self._hysteresis)
+            req_dwell = (
+                self._min_dwell_rounds
+                if self._has_switched
+                else min(self._min_dwell_rounds, 8)
+            )
+            has_dwell = self._dwell_rounds >= req_dwell
+            if not (has_margin and has_dwell):
+                self.switches_suppressed_hysteresis += 1
+                return self.current_width
+            self.current_width = best_w
+            self._has_switched = True
+            self._dwell_rounds = 0
+            self.width_switches += 1
         return best_w
 
     def observe(
@@ -857,17 +1090,35 @@ class AcceptanceEmaWidthSelector:
             alpha = 0.5 if n == 0 else max(0.15, 1.0 / float(n + 1))
             self._cost_ema[vw] = (1.0 - alpha) * self._cost_ema[vw] + alpha * float(round_ms)
             self._cost_samples[vw] = n + 1
-        self.current_width = vw if vw in self.candidates else self.current_width
+        if vw in self.candidates:
+            if vw == self.current_width:
+                self._dwell_rounds += 1
+            else:
+                self.current_width = vw
+                self._dwell_rounds = 1
         self.rounds += 1
+        self._width_counts[vw] = self._width_counts.get(vw, 0) + 1
         return self.p_hat
 
     def summary(self) -> dict[str, Any]:
         return {
             "enabled": True,
+            "engaged": bool(len(self.candidates) > 1 and self.rounds > 0),
+            "mode": "adaptive" if len(self.candidates) > 1 else "pinned",
+            "block_size": int(self.block_size),
+            "candidate_source": self._candidate_source,
+            "clamped_to_block_size": bool(self._clamped_to_block_size),
             "candidates": list(self.candidates),
             "p_hat": round(self.p_hat, 4),
             "current_width": int(self.current_width),
+            "dwell_rounds": int(self._dwell_rounds),
+            "min_dwell_rounds": int(self._min_dwell_rounds),
+            "hysteresis": float(self._hysteresis),
+            "width_switches": int(self.width_switches),
+            "switches_suppressed_hysteresis": int(self.switches_suppressed_hysteresis),
             "rounds": int(self.rounds),
+            "width_counts": {str(w): int(c) for w, c in sorted(self._width_counts.items())},
+            "cost_samples": {str(w): int(self._cost_samples[w]) for w in self.candidates},
             "cost_ema_ms": {str(w): round(self._cost_ema[w], 3) for w in self.candidates},
         }
 
@@ -878,6 +1129,7 @@ __all__ = [
     "CausalDepthController",
     "ConditionedAcceptanceRates",
     "ContextCostTable",
+    "DEFAULT_LINEAR_WIDTH",
     "DEFAULT_MAX_WIDTH",
     "DEFAULT_MIN_WIDTH",
     "ENV_ADAPTIVE_WIDTH",
@@ -885,20 +1137,25 @@ __all__ = [
     "ENV_DEPTH_CANDIDATES",
     "ENV_DRAFT_WIDTH",
     "ENV_EXTRA_PROBE_ROW",
+    "MIN_DWELL_ROUNDS",
     "NUM_CONTEXT_BUCKETS",
     "OWN_DECAY",
     "PRIOR_WEIGHT",
     "PROBE_GAP",
     "SETTLE_CYCLES",
+    "SHALLOW_STALE_FLOOR_FRAC",
     "STALE_MS",
     "SUPPORTED_SWEEP_WIDTHS",
+    "SWITCH_MIN_GAIN",
     "SharedDepthStats",
     "adaptive_width_enabled",
     "causal_depth_controller_enabled",
     "context_bucket",
     "default_depth_candidates",
+    "depth_policy_summary",
     "extra_probe_row_enabled",
     "get_shared_depth_stats",
     "raw_explicit_draft_width",
+    "resolve_default_linear_width",
     "resolve_explicit_draft_width",
 ]

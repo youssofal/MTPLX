@@ -41,8 +41,10 @@ _SUPPORTED_DTYPES = (mx.bfloat16, mx.float16)
 #:   un-indexed dense contexts (> ``WIDE_KV_MAX_LEN``) where a full
 #:   ``[n_q_heads, q_len, T]`` score plane could exceed the Metal memory limit.
 #: - ``M3_M6`` (128): eliminates Flash-Next ``GQA=12`` multi-chunk triple tax at
-#:   ``M=4`` (48 <= 128, -36 launches/rd) and ``M=9`` (108 <= 128, -84/rd) and
-#:   cuts ``M=13`` (12 -> 4 chunks) and ``q_len=25/32`` (24 -> 6 chunks).
+#:   ``M=4`` (48 <= 128, -36 launches/rd) and ``M=9`` (108 <= 128, -84/rd),
+#:   keeps ``M=16, GQA=8`` (128 <= 128) in 1 single dispatch up to 16,384 KV
+#:   (``[16, 16, 16384]`` bf16 is 8 MiB), and cuts ``M=13`` (12 -> 4 chunks)
+#:   and ``q_len=25/32`` (24 -> 6 chunks).
 #: - ``SHORT_KV`` (384): for bounded dense banks (``kv_len <= 4096``, where even
 #:   ``[24, 32, 4096]`` bf16 is <= 6 MiB), keeps ``q_len <= 32`` at ``GQA=12`` in
 #:   a single dispatch (-276 launches vs 24 chunks).
@@ -51,7 +53,7 @@ VECTOR_SDPA_QLEN_HEADS_LIMIT_M3_M6 = 128
 VECTOR_SDPA_QLEN_HEADS_LIMIT_SHORT_KV = 384
 VECTOR_SDPA_MAX_QLEN = 32
 VECTOR_SDPA_SHORT_KV_MAX_LEN = 4096
-VECTOR_SDPA_WIDE_KV_MAX_LEN = 8192
+VECTOR_SDPA_WIDE_KV_MAX_LEN = 16384
 VECTOR_SDPA_LIMIT_ENV = "MTPLX_QWEN4_VERIFY_SDPA_QLEN_HEADS_LIMIT"
 
 
@@ -92,7 +94,7 @@ def vector_sdpa_qlen_heads_limit(
     """Resolve the effective ``q_len * gqa`` head-chunk limit for verify SDPA.
 
     Preserves the conservative 32 bound on M1/M2 (<= 704-thread ceiling), CPU,
-    and very long dense KV contexts (``kv_len > 8192``) to prevent OOM score
+    and very long dense KV contexts (``kv_len > 16384``) to prevent OOM score
     planes, while raising the limit cleanly on M3-M6 GPUs for bounded dense
     verify and short-prompt banks (zero numerical loss, Class A exact).
     """

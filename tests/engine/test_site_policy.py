@@ -1543,3 +1543,80 @@ def test_a_launch_that_reads_the_copy_reads_its_source():
     shorter, longer = _settle_pair([_step("k_read", [(0, 0, 8, "r")])],
                                    [copy, _step("k_read", [(0, 1, 16, "r")])])
     assert not copies_only(shorter, longer)
+
+
+def test_compare_structure_tracks_output_slot_and_partial_writes():
+    """Recycled dead input-view buffers overwritten at offset 0 match fresh temps,
+    while swapped multi-output slots and shifted partial writes are rejected."""
+    from mtplx.engine.ir import ArrayIR, BufferIR, ProgramIR, StepIR
+    from mtplx.engine.site import compare_structure
+
+    def buf(bid: int, role: str, index: int = -1, nbytes: int = 4096, clobbered: bool = False) -> BufferIR:
+        return BufferIR(id=bid, role=role, nbytes=nbytes, index=index, clobbered=clobbered)
+
+    def st(kid: int, name: str, bindings: list[tuple[int, int, int, str]]) -> StepIR:
+        return StepIR(
+            kernel=kid,
+            kernel_name=name,
+            bindings=bindings,
+            inline=[],
+            dispatch=("threads", (1, 1, 1), (1, 1, 1)),
+        )
+
+    def mk(bufs, steps, *, in_off: int = 0, out_buf: int = 3) -> ProgramIR:
+        return ProgramIR(
+            name="slot_partial",
+            buffers=bufs,
+            steps=steps,
+            inputs=[ArrayIR(buffer=0, offset=in_off, shape=(4,), dtype="float32")],
+            outputs=[ArrayIR(buffer=out_buf, offset=0, shape=(4,), dtype="float32")],
+        )
+
+    b_sep = [buf(0, "input", 0), buf(1, "temp"), buf(2, "temp"), buf(3, "temp")]
+    assert compare_structure(
+        mk(b_sep, [st(1, "two", [(0, 0, 0, "r"), (1, 1, 0, "w"), (2, 2, 0, "w")]), st(2, "use", [(0, 1, 0, "r"), (1, 3, 0, "w")])]),
+        mk(b_sep, [st(1, "two", [(0, 0, 0, "r"), (1, 1, 0, "w"), (2, 2, 0, "w")]), st(2, "use", [(0, 2, 0, "r"), (1, 3, 0, "w")])]),
+    ) is not None
+    assert compare_structure(
+        mk(b_sep, [st(1, "two", [(0, 0, 0, "r"), (1, 1, 0, "w"), (2, 2, 0, "w")])], out_buf=1),
+        mk(b_sep, [st(1, "two", [(0, 0, 0, "r"), (1, 1, 0, "w"), (2, 2, 0, "w")])], out_buf=2),
+    ) is not None
+
+    b_same = [buf(0, "input", 0), buf(1, "temp"), buf(3, "temp")]
+    assert compare_structure(
+        mk(b_same, [st(1, "two", [(0, 0, 0, "r"), (1, 1, 0, "w"), (2, 1, 64, "w")]), st(2, "use", [(0, 1, 0, "r"), (1, 3, 0, "w")])]),
+        mk(b_same, [st(1, "two", [(0, 0, 0, "r"), (1, 1, 0, "w"), (2, 1, 64, "w")]), st(2, "use", [(0, 1, 64, "r"), (1, 3, 0, "w")])]),
+    ) is not None
+    assert compare_structure(
+        mk(b_same, [st(1, "wr", [(0, 1, 16, "w")]), st(2, "rd", [(0, 1, 0, "r"), (1, 3, 0, "w")])]),
+        mk(b_same, [st(1, "wr", [(0, 1, 32, "w")]), st(2, "rd", [(0, 1, 16, "r"), (1, 3, 0, "w")])]),
+    ) is not None
+
+    # Partial in-place write at offset 0 on an input view must preserve input-relative origin
+    # (bases 0 vs 4 return different untouched bytes at offset 8).
+    b_in_only = [buf(0, "input", 0, clobbered=True), buf(3, "temp")]
+    assert compare_structure(
+        mk(b_in_only, [st(1, "wr", [(0, 0, 0, "w")]), st(2, "rd", [(0, 0, 8, "r"), (1, 3, 0, "w")])], in_off=0),
+        mk(b_in_only, [st(1, "wr", [(0, 0, 0, "w")]), st(2, "rd", [(0, 0, 8, "r"), (1, 3, 0, "w")])], in_off=4),
+    ) is not None
+
+    # Initialized scratch paired with a clobbered input at shifted base must reject
+    # (partial write at offset 0 cannot assume bytes at offset 8 were overwritten).
+    assert compare_structure(
+        mk(
+            [buf(0, "input", 0, clobbered=True), buf(1, "temp"), buf(3, "temp")],
+            [st(0, "cp", [(0, 0, 4, "r"), (1, 1, 0, "w")]), st(1, "wr", [(0, 0, 0, "w")]), st(2, "rd", [(0, 0, 8, "r"), (1, 3, 0, "w")])],
+            in_off=4,
+        ),
+        mk(
+            [buf(0, "input", 0), buf(1, "temp"), buf(3, "temp")],
+            [st(0, "cp", [(0, 0, 0, "r"), (1, 1, 0, "w")]), st(1, "wr", [(0, 1, 0, "w")]), st(2, "rd", [(0, 1, 8, "r"), (1, 3, 0, "w")])],
+            in_off=0,
+        ),
+    ) is not None
+
+    # Recycled dead clobbered input paired with a fresh never-written temp at offset 0 matches.
+    assert compare_structure(
+        mk([buf(0, "input", 0, clobbered=True), buf(3, "temp")], [st(0, "in", [(0, 0, 2048, "r"), (1, 3, 0, "w")]), st(1, "ow", [(0, 3, 0, "r"), (1, 0, 0, "w")]), st(2, "rd", [(0, 0, 0, "r"), (1, 3, 0, "w")])], in_off=2048),
+        mk([buf(0, "input", 0), buf(1, "temp"), buf(3, "temp")], [st(0, "in", [(0, 0, 0, "r"), (1, 3, 0, "w")]), st(1, "ow", [(0, 3, 0, "r"), (1, 1, 0, "w")]), st(2, "rd", [(0, 1, 0, "r"), (1, 3, 0, "w")])], in_off=0),
+    ) is None

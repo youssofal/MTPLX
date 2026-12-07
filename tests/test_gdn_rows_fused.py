@@ -281,10 +281,10 @@ def test_a_layer_takes_the_launch_only_after_install_binds_it(monkeypatch):
     for left, right in zip(unbound, prefill):
         assert launch_cuts.bits_equal(left, right)
 
-    # Seven rows are not the kernel's.
-    seven = (mx.random.normal((1, 7, 2560), key=mx.random.key(3)) * 0.5).astype(mx.bfloat16)
+    # Seventeen rows exceed the 2..16 verify band.
+    seventeen = (mx.random.normal((1, 17, 2560), key=mx.random.key(3)) * 0.5).astype(mx.bfloat16)
     with attention_phase("decode_verify"):
-        mx.eval(layer(seven, cache=_Cache()))
+        mx.eval(layer(seventeen, cache=_Cache()))
     assert launch_cuts.report()[rows_fused.CUT]["engaged"] == before + 1
 
     # The switch turns it off again.

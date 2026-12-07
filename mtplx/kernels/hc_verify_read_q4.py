@@ -1,6 +1,6 @@
 # Copyright 2026 MTPLX Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Multi-row (M=1..15) 4-bit affine 2-launch hyper-connection verify read kernels.
+"""Multi-row (M=1..16) 4-bit affine 2-launch hyper-connection verify read kernels.
 
 Opt-in via ``MTPLX_QWEN4_HC_VERIFY_Q4=1`` (OFF by default until KLD-gated on
 target checkpoints). Supports both ``group_size=32`` and ``group_size=64``
@@ -11,7 +11,7 @@ or ``~211 MB/rd`` (``group_size=32``, ``-148 MB/rd``) while keeping original
 BF16/FP16 module weights untouched for prefill.
 
 Executes every verify read (pending or non-pending, regular or final mixer) in
-**two** pure-Metal dispatches across ``M=1..15``, parameterized ``hidden``,
+**two** pure-Metal dispatches across ``M=1..16``, parameterized ``hidden``,
 ``hc in (2, 4, 8)``, and ``bfloat16``/``float16``:
 
 1. **Launch 1 (``fused_pending_norm_q4_proj``):** stream-parallel multi-row
@@ -19,8 +19,9 @@ Executes every verify read (pending or non-pending, regular or final mixer) in
    stream per simdgroup) exploiting RMSNorm linearity to fuse the optional
    pending residual write, grouped RMSNorm sum-of-squares, and shift-free
    4-bit affine projection into a single pass over ``x`` and ``W1``. Uses
-   ``NR=2`` output rows per threadgroup for ``M <= 4`` and ``NR=1`` for
-   ``M > 4`` with 8-element half-tile dequantization to prevent register spills.
+   ``NR=2`` output rows per threadgroup for ``M <= nr2_max_rows`` (default
+   ``8``, tunable via ``MTPLX_HC_Q4_NR2_MAX_ROWS``) and ``NR=1`` above, with
+   8-element half-tile dequantization to prevent register spills.
 2. **Launch 2 (``fused_up_mix_q4``):** stream-parallel multi-row 4-bit affine
    Up + Mix GEMV reading ``w2_q/s/b`` ONCE for all ``M`` rows with shift-free
    nibble unpacking, zero-spill compile-time indexed accumulators,
@@ -41,9 +42,11 @@ from mtplx.runtime_options import env_bool
 
 ENV = "MTPLX_QWEN4_HC_VERIFY_Q4"
 GROUP_SIZE_ENV = "MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE"
+ENV_NR2_MAX_ROWS = "MTPLX_HC_Q4_NR2_MAX_ROWS"
+DEFAULT_NR2_MAX_ROWS = 8
 
 MIN_ROWS = 1
-MAX_ROWS = 15
+MAX_ROWS = 16
 BITS = 4
 DEFAULT_GROUP_SIZE = 64
 SUPPORTED_GROUP_SIZES = (32, 64)
@@ -387,8 +390,24 @@ def _eps_literal(eps: float) -> str:
     return format(float(np.float32(eps)), ".9e") + "f"
 
 
+def hc_verify_q4_nr2_max_rows() -> int:
+    """Return max verify rows using ``NR=2`` in Launch 1.
+
+    Controlled by ``MTPLX_HC_Q4_NR2_MAX_ROWS`` (default ``8``). Clamped to
+    ``[0, MAX_ROWS]``.
+    """
+    raw = os.environ.get(ENV_NR2_MAX_ROWS, "").strip()
+    if not raw:
+        return DEFAULT_NR2_MAX_ROWS
+    try:
+        val = int(raw)
+    except ValueError:
+        return DEFAULT_NR2_MAX_ROWS
+    return max(0, min(val, MAX_ROWS))
+
+
 def _fused_l1_nr(rows: int) -> int:
-    return 2 if int(rows) <= 2 else 1
+    return 2 if int(rows) <= hc_verify_q4_nr2_max_rows() else 1
 
 
 def _up_lanes_per_col_q4(lowrank: int, group_size: int) -> int:
@@ -465,7 +484,7 @@ def hc_verify_q4_supported(
 
     Supports ``hc in (2, 4, 8)``, ``group_size in (32, 64)``,
     ``hidden % group_size == 0``, ``lowrank % group_size == 0``,
-    ``1 <= rows <= 15``, and ``dtype in (mx.bfloat16, mx.float16)`` — covering
+    ``1 <= rows <= 16``, and ``dtype in (mx.bfloat16, mx.float16)``, covering
     ``Qwen4-35B-A3B`` ``(4, 2048, 256)``, ``Flash-Next`` ``(4, 2560, 320)``,
     and wider dense variants.
     """
@@ -490,7 +509,7 @@ def hc_verify_q4_supported(
 
 
 @lru_cache(maxsize=None)
-def _fused_l1_q4_kernel(
+def _fused_l1_q4_kernel_cached(
     hc: int,
     hidden: int,
     lowrank: int,
@@ -499,10 +518,10 @@ def _fused_l1_q4_kernel(
     eps_lit: str,
     pending: bool,
     has_inject: bool,
+    nr: int,
 ):
     hcd = hc * hidden
     n_total = lowrank + (hc if has_inject else 0)
-    nr = _fused_l1_nr(rows)
     header = (
         _HEADER
         + f"constant constexpr int HC = {hc};\n"
@@ -515,7 +534,7 @@ def _fused_l1_q4_kernel(
         + f"constant constexpr int ROWS = {rows};\n"
         + f"constant constexpr float INV_HC = {1.0 / hc!r}f;\n"
         + f"constant constexpr float NORM_EPS = {eps_lit};\n"
-        + f"#define NR {nr}\n"
+        + f"#define NR {int(nr)}\n"
         + f"#define HC_PENDING {1 if pending else 0}\n"
         + f"#define HC_HAS_INJECT {1 if has_inject else 0}\n"
     )
@@ -534,7 +553,7 @@ def _fused_l1_q4_kernel(
     return mx.fast.metal_kernel(
         name=(
             f"mtplx_hc_verify_q4_fused_pending_norm_proj_"
-            f"gs{group_size}_h{hc}_d{hidden}_r{lowrank}_m{rows}_nr{nr}_e{eps_tag}_p{int(pending)}_i{int(has_inject)}"
+            f"gs{group_size}_h{hc}_d{hidden}_r{lowrank}_m{rows}_nr{int(nr)}_e{eps_tag}_p{int(pending)}_i{int(has_inject)}"
         ),
         input_names=inputs,
         output_names=outputs,
@@ -542,6 +561,27 @@ def _fused_l1_q4_kernel(
         source=_FUSED_L1_Q4_SOURCE,
         ensure_row_contiguous=True,
     )
+
+
+def _fused_l1_q4_kernel(
+    hc: int,
+    hidden: int,
+    lowrank: int,
+    rows: int,
+    group_size: int,
+    eps_lit: str,
+    pending: bool,
+    has_inject: bool,
+    nr: Optional[int] = None,
+):
+    eff_nr = _fused_l1_nr(rows) if nr is None else int(nr)
+    return _fused_l1_q4_kernel_cached(
+        hc, hidden, lowrank, rows, group_size, eps_lit, pending, has_inject, eff_nr
+    )
+
+
+_fused_l1_q4_kernel.cache_clear = _fused_l1_q4_kernel_cached.cache_clear  # type: ignore[attr-defined]
+_fused_l1_q4_kernel.cache_info = _fused_l1_q4_kernel_cached.cache_info  # type: ignore[attr-defined]
 
 
 @lru_cache(maxsize=None)
@@ -737,7 +777,9 @@ def _run_verify_q4(
     nr = _fused_l1_nr(rows)
     n_tgs = (n_total + nr - 1) // nr
     l1_threads = hc_i * 32
-    kl1 = _fused_l1_q4_kernel(hc_i, hidden_i, lowrank_i, rows, gs, eps_lit, pending, has_inject)
+    kl1 = _fused_l1_q4_kernel(
+        hc_i, hidden_i, lowrank_i, rows, gs, eps_lit, pending, has_inject, nr=nr
+    )
 
     l1_inputs = [x_2d, gamma, w1_q, w1_s, w1_b]
     if pending:
@@ -814,11 +856,11 @@ def hc_verify_read_q4(
     pending_block_out: Optional[mx.array] = None,
     pending_inject: Optional[mx.array] = None,
 ) -> tuple[mx.array, mx.array, mx.array]:
-    """Multi-row (M=1..15) 2-launch 4-bit affine hyper-connection verify read.
+    """Multi-row (M=1..16) 2-launch 4-bit affine hyper-connection verify read.
 
     Args:
         hyper: ``[..., HC * D]`` stream tensor in ``bfloat16`` or ``float16``
-            with ``1 <= prod(shape[:-1]) <= 15``.
+            with ``1 <= prod(shape[:-1]) <= 16``.
         norm_w: ``[HC * D]`` grouped RMSNorm gamma weights.
         pack: 6-tuple ``(w1_q, w1_s, w1_b, w2_q, w2_s, w2_b)`` from
             :func:`prepare_q4_verify_pack`.
@@ -866,7 +908,7 @@ def hc_final_mix_q4(
     pending_block_out: Optional[mx.array] = None,
     pending_inject: Optional[mx.array] = None,
 ) -> mx.array:
-    """Multi-row (M=1..15) 2-launch 4-bit affine final mixer read (``use_combine=False``).
+    """Multi-row (M=1..16) 2-launch 4-bit affine final mixer read (``use_combine=False``).
 
     Accepts either a mixer pack (``w1_q.shape[0] == lowrank``) or a full pack
     (``w1_q.shape[0] == lowrank + hc``).
@@ -1045,7 +1087,9 @@ def unbind_model_hc_q4(model: Any) -> int:
 __all__ = [
     "BITS",
     "DEFAULT_GROUP_SIZE",
+    "DEFAULT_NR2_MAX_ROWS",
     "ENV",
+    "ENV_NR2_MAX_ROWS",
     "GROUP_SIZE_ENV",
     "MAX_ROWS",
     "MIN_ROWS",
@@ -1059,6 +1103,7 @@ __all__ = [
     "hc_verify_q4_enabled",
     "hc_verify_q4_explicitly_disabled",
     "hc_verify_q4_group_size",
+    "hc_verify_q4_nr2_max_rows",
     "hc_verify_q4_smode_enabled",
     "hc_verify_q4_supported",
     "hc_verify_read_q4",

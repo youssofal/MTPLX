@@ -868,8 +868,8 @@ def test_causal_depth_controller_buckets_free_label_and_probing(monkeypatch) -> 
 
     assert default_depth_candidates(8, fused_round=True) == (4, 8)
     assert default_depth_candidates(8, fused_round=False) == (4, 6, 8)
-    assert default_depth_candidates(16, fused_round=True) == (4, 6, 8, 10, 12)
-    assert default_depth_candidates(16, fused_round=False) == (4, 5, 6, 7, 8, 9, 10, 11, 12)
+    assert default_depth_candidates(16, fused_round=True) == (4, 6, 8, 12, 16)
+    assert default_depth_candidates(16, fused_round=False) == tuple(range(4, 17))
 
     # Nearest-bucket seeding + clean vs after_reject rollback EMA + spike damping.
     costs = ContextCostTable()

@@ -3724,7 +3724,86 @@ def _linear(module, x):
         if smode_nax_verify_active():
             smode_pack = getattr(module, "_mtplx_smode_q4_pack", None)
             if smode_pack is not None:
+                # Measured M5 Max batched-30L fastest route per (M, N, K):
+                # - lm_head (N >= 65536): stock qmm4 wins at M<=4 (0.78 vs 1.27 ms) and M>=16 (1.06 vs 1.25 ms);
+                #   nax_q4_matmul wins M=5..15 (1.20 vs 1.31 ms @ M=8, 1.47 vs 1.86 ms @ M=12).
+                # - N >= 8192 (q_proj/qkv): qmm4 wins M<=4 (0.86 vs 1.18 ms); nax_q4_matmul wins M=5..16 (1.31 vs 3.00 ms @ M=16).
+                # - 2048 <= N < 8192 (out_proj/o_proj): nax_q4_matmul wins M=5..8 (0.76-0.82 ms) and M<=4 when K>=4096;
+                #   W4A8 INT8 NAX wins M=15..16 (1.10 vs 1.38 ms).
+                w4, s4, b4, gs4 = smode_pack
+                rows_m = int(x.size // max(1, int(x.shape[-1])))
+                out_n = int(w4.shape[0])
+                in_k = int(x.shape[-1])
+                if (
+                    os.environ.get("MTPLX_NAX_VERIFY_INT8") is None
+                    and os.environ.get("MTPLX_NAX_VERIFY_MIN_N") is None
+                    and os.environ.get("MTPLX_NAX_VERIFY_MIN_ROWS") is None
+                    and mx.metal.is_available()
+                    and mx.default_device() == mx.gpu
+                ):
+                    if out_n >= 65536 and (rows_m <= 4 or rows_m >= 16):
+                        return mx.quantized_matmul(
+                            x, w4, s4, b4, transpose=True, group_size=gs4, bits=4
+                        )
+                    if out_n >= 8192 and rows_m <= 4:
+                        return mx.quantized_matmul(
+                            x, w4, s4, b4, transpose=True, group_size=gs4, bits=4
+                        )
+                    if 2048 <= out_n < 8192:
+                        if rows_m >= 15:
+                            from mtplx.kernels.nax_verify_qmm import (
+                                nax_a8_verify_matmul,
+                                nax_a8_verify_supported,
+                            )
+
+                            if nax_a8_verify_supported(
+                                x, w4, s4, b4, group_size=gs4, bits=4, mode="affine", min_n=2048
+                            ):
+                                return nax_a8_verify_matmul(
+                                    x, w4, s4, b4, group_size=gs4, bits=4
+                                )
+                        elif (5 <= rows_m <= 8) or (2 <= rows_m <= 4 and in_k >= 4096):
+                            return smode_verify_q4_linear(x, smode_pack, min_n=2048)
                 return smode_verify_q4_linear(x, smode_pack)
+            if (
+                hasattr(module, "weight")
+                and hasattr(module, "scales")
+                and not hasattr(module, "hadamard_in_signs")
+                and "bias" not in module
+                and int(getattr(module, "bits", 0) or 0) == 8
+                and int(getattr(module, "group_size", 0) or 0) == 64
+                and str(getattr(module, "mode", "affine") or "affine") == "affine"
+                and (os.environ.get("MTPLX_SMODE_DENSE_W8A8") or "1").strip().lower()
+                not in {"0", "false", "no", "off"}
+            ):
+                # W8A8 INT8 NAX (2x TFLOPS, zero extra RAM, cos=0.99998) beats stock 8b QMV
+                # on 8192x2048 at M>=10 (2.17->1.79 ms @ M=12, 2.68->1.99 ms @ M=16).
+                rows_m = int(x.size // max(1, int(x.shape[-1])))
+                out_n = int(module.weight.shape[0])
+                if rows_m >= 10 and out_n >= 8192:
+                    from mtplx.kernels.nax_verify_qmm import (
+                        nax_a8_verify_matmul,
+                        nax_a8_verify_supported,
+                    )
+
+                    if nax_a8_verify_supported(
+                        x,
+                        module.weight,
+                        module.scales,
+                        getattr(module, "biases", None),
+                        group_size=64,
+                        bits=8,
+                        mode="affine",
+                        min_n=8192,
+                    ):
+                        return nax_a8_verify_matmul(
+                            x,
+                            module.weight,
+                            module.scales,
+                            module.biases,
+                            group_size=64,
+                            bits=8,
+                        )
             if (
                 hasattr(module, "weight")
                 and hasattr(module, "scales")
@@ -4092,13 +4171,13 @@ def _qsa_gather_min_context() -> int:
 
 
 def _qsa_gather_max_rows() -> int:
-    """Rows-gather serves query widths 2..this (default 8: AR pipelining and
-    batched-verify widths). Copy-block rounds (25+ rows) multiply the
-    gathered working set by S and stay on the dense path until measured."""
+    """Rows-gather serves query widths 2..this (default 16: AR pipelining and
+    batched/block-draft verify widths up to M=16). Copy-block rounds (25+ rows)
+    multiply the gathered working set by S and stay on the dense path until measured."""
     try:
-        return max(2, int(os.environ.get("MTPLX_QSA_GATHER_MAX_ROWS") or 8))
+        return max(2, int(os.environ.get("MTPLX_QSA_GATHER_MAX_ROWS") or 16))
     except ValueError:
-        return 8
+        return 16
 
 
 def _qsa_flash_enabled() -> bool:
@@ -4419,6 +4498,41 @@ _VERIFY_SDPA_AS_PARTS: contextvars.ContextVar[bool] = contextvars.ContextVar(
 )
 
 
+def _sdpa_causal_maybe_pad16(q, k, v, *, scale, mask):
+    """Route narrow causal verify SDPA (D=256) onto M5 NAX Steel Flash-Attn via
+    zero-copy-KV left-padding of ``q`` to 16 rows.
+
+    For ``mask == "causal"``, row ``r`` attends to keys ``<= (kv_len - q_len) + r``.
+    Placing the ``S`` live query rows at ``[16 - S .. 15]`` preserves the exact
+    causal endpoint ``(kv_len - 16) + (16 - S) + i == (kv_len - S) + i`` with zero
+    K/V copy and zero mask tensor allocation.
+    """
+    if (
+        isinstance(mask, str)
+        and mask == "causal"
+        and q.ndim == 4
+        and q.dtype in (mx.bfloat16, mx.float16)
+        and int(q.shape[3]) == 256
+        and int(k.shape[2]) >= 16
+        and (os.environ.get("MTPLX_QWEN4_SDPA_PAD16") or "1").strip().lower()
+        not in {"0", "false", "no", "off"}
+    ):
+        s_len = int(q.shape[2])
+        kv_len = int(k.shape[2])
+        want = (5 <= s_len <= 15) or (2 <= s_len <= 4 and kv_len <= 4096)
+        if want:
+            from mtplx import nax_detect
+
+            if mx.metal.is_available() and mx.default_device() == mx.gpu and nax_detect.nax_available():
+                pad_n = 16 - s_len
+                qp = mx.pad(q, [(0, 0), (0, 0), (pad_n, 0), (0, 0)])
+                out_p = mx.fast.scaled_dot_product_attention(
+                    qp, k, v, scale=scale, mask="causal"
+                )
+                return out_p[:, :, pad_n:, :]
+    return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
+
+
 def _verify_sdpa_parts(q, k, v, *, scale, mask) -> list:
     """``_verify_sdpa`` before its concatenation: the head chunks, in head order.
 
@@ -4450,7 +4564,7 @@ def _verify_sdpa_parts(q, k, v, *, scale, mask) -> list:
                         )
                     )
             return outs
-    return [mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)]
+    return [_sdpa_causal_maybe_pad16(q, k, v, scale=scale, mask=mask)]
 
 
 def _attention_epilogue_takes_parts(gate_heads: mx.array) -> bool:
@@ -4555,7 +4669,7 @@ def _verify_sdpa(q, k, v, *, scale, mask):
             return _sdpa_head_chunked(
                 q, k, v, scale=scale, mask=mask, heads_per_chunk=heads_per_chunk
             )
-    return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
+    return _sdpa_causal_maybe_pad16(q, k, v, scale=scale, mask=mask)
 
 
 def qsa_prefill_lane_auto_supported() -> bool:
@@ -5349,7 +5463,12 @@ def _fuse_mtp_gate_up(mtp, out: dict) -> int:
     split layout and the stock chain).
     """
 
-    if not _fused_gate_up_enabled():
+    raw_fuse_env = os.environ.get("MTPLX_FUSED_GATE_UP")
+    explicit_off = (
+        raw_fuse_env is not None
+        and raw_fuse_env.strip().lower() in {"0", "false", "no", "off"}
+    )
+    if not _fused_gate_up_enabled() and explicit_off:
         return 0
     from mtplx.kernels import launch_cuts, moe_rows
 
@@ -7628,10 +7747,15 @@ class QSAIndexer(nn.Module):
             return None
         S = int(q.shape[1])
         rows_gather = (
-            S > 1
-            and not (0 < tile < S)
-            and bool(getattr(cache, "fixed_rows_gather", False))
-        )
+            (
+                S > 1
+                and bool(getattr(cache, "fixed_rows_gather", False))
+            )
+            or (
+                getattr(cache, "kv_i8", None) is not None
+                and 1 <= S <= _qsa_gather_max_rows()
+            )
+        ) and not (0 < tile < S)
         use_pooled_direct = (
             _qsa_pooled_direct_enabled()
             and int(nb_total) >= _qsa_pooled_direct_min_blocks()
@@ -7887,7 +8011,10 @@ class QSAIndexer(nn.Module):
         rows_gather = (
             # The fixed bank decided its lane once at promotion (host ints);
             # inside the trace ``total`` is a tensor and must not be compared.
-            bool(getattr(cache, "fixed_rows_gather", False))
+            (
+                bool(getattr(cache, "fixed_rows_gather", False))
+                or (getattr(cache, "kv_i8", None) is not None and S <= _qsa_gather_max_rows())
+            )
             if fixed_capacity
             else (
                 _qsa_gather_enabled()
@@ -7896,7 +8023,7 @@ class QSAIndexer(nn.Module):
             )
         )
         if (
-            S > 1
+            (S > 1 or (fixed_capacity and getattr(cache, "kv_i8", None) is not None))
             and not (0 < tile < S)  # tiled branch produced no top_idx
             and rows_gather
         ):
@@ -8672,7 +8799,7 @@ class QSAIndexer(nn.Module):
             # maintain raw_keys and pooled blocks so later capacity growth past
             # the budget starts from exact state.
             if (
-                _qsa_dense_verify_fused_enabled()
+                (_qsa_dense_verify_fused_enabled() or getattr(cache, "kv_i8", None) is not None)
                 and not bool(getattr(cache, "fixed_rows_gather", False))
                 and cache.pooled is not None
                 and int(cache.pooled.shape[1]) <= self.block_topk
@@ -9731,13 +9858,25 @@ class Attention(nn.Module):
             # A fixed bank's leaves are inputs and outputs of every compiled
             # replay, so they never build a backlog; see the helper.
             k = _after_index_block_writes(k, cache)
-        k, v = cache.kv.update_and_fetch(k, v)
-        k, v = cache.attention_kv(k, v, S) if fixed else (k, v)
-        if _QSA_HISTORY_ONLY.get():
-            # Draft-head history append: the cache holds this chunk now, and
-            # the caller evaluates the cache arrays instead of an output.
-            return None
-        T = k.shape[2]
+        kv_i8 = getattr(cache, "kv_i8", None) if fixed else None
+        if kv_i8 is not None:
+            kv_i8.append(k, v, pos_start)
+            cache.kv.offset = pos_start + S
+            if _QSA_HISTORY_ONLY.get():
+                # Draft-head history append: the cache holds this chunk now, and
+                # the caller evaluates the cache arrays instead of an output.
+                return None
+            T = int(cache.capacity)
+            k = None
+            v = None
+        else:
+            k, v = cache.kv.update_and_fetch(k, v)
+            k, v = cache.attention_kv(k, v, S) if fixed else (k, v)
+            if _QSA_HISTORY_ONLY.get():
+                # Draft-head history append: the cache holds this chunk now, and
+                # the caller evaluates the cache arrays instead of an output.
+                return None
+            T = k.shape[2]
 
         mtp_win_start: Optional[int] = None
         mtp_win_end: Optional[int] = None
@@ -10098,7 +10237,23 @@ class Attention(nn.Module):
             )
             from mtplx.kernels import qsa_nax_half2, qsa_nax_split_verify
 
-            if (
+            if kv_i8 is not None:
+                from mtplx.kernels import launch_cuts
+                from mtplx.kernels.kv_int8_nax_attend import kv_int8_nax_attend_tokens
+
+                out = kv_int8_nax_attend_tokens(
+                    q,
+                    kv_i8.k_i8,
+                    kv_i8.k_sc,
+                    kv_i8.v_i8,
+                    kv_i8.v_sc,
+                    tok_idx,
+                    tok_ok,
+                    scale=self.scale,
+                    kv_len=pos_start + S,
+                )
+                launch_cuts.engaged("kv_int8_nax_attend")
+            elif (
                 isinstance(bank_k, mx.array)
                 and isinstance(bank_v, mx.array)
                 and tuple(bank_v.shape) == tuple(bank_k.shape)
@@ -10137,6 +10292,11 @@ class Attention(nn.Module):
                     _qsa_rows_gather_kv_route(cache, S),
                 )
             if mtp_win_gather_ctx is not None:
+                if k is None and kv_i8 is not None:
+                    from mtplx.kernels import launch_cuts
+
+                    launch_cuts.declined("kv_int8_nax_attend", "mtp_window_gather")
+                    k, v = kv_i8.dequant_slice(0, int(T), q.dtype)
                 use_win, start_clamped, qpos_w, eff_win = mtp_win_gather_ctx
                 win_idx = start_clamped + mx.arange(eff_win, dtype=mx.int32)
                 k_w = mx.take(k, win_idx, axis=2)
@@ -10153,6 +10313,68 @@ class Attention(nn.Module):
         )
         if dense_fused_shortcut:
             sel_mask = None
+        if (
+            kv_i8 is not None
+            and sel_mask is None
+            and B == 1
+            and 1 <= int(S) <= 16
+            and not self.training
+            and _is_gpu_metal_context()
+        ):
+            from mtplx.kernels import launch_cuts
+            from mtplx.kernels.kv_int8_nax_attend import kv_int8_nax_attend
+
+            out = kv_int8_nax_attend(
+                q,
+                kv_i8.k_i8,
+                kv_i8.k_sc,
+                kv_i8.v_i8,
+                kv_i8.v_sc,
+                scale=self.scale,
+                kv_len=pos_start + S,
+                causal=(S > 1),
+                anchor_pos=pos_start,
+            )
+            launch_cuts.engaged("kv_int8_nax_attend")
+            return _linear(self.o_proj, _attention_epilogue([out], gate_heads, gate, B, S))
+        if (
+            kv_i8 is not None
+            and sel_mask is not None
+            and isinstance(sel_mask, mx.array)
+            and sel_mask.ndim == 1
+            and B == 1
+            and int(S) == 1
+            and not self.training
+            and _is_gpu_metal_context()
+        ):
+            from mtplx.kernels import launch_cuts
+            from mtplx.kernels.kv_int8_nax_attend import kv_int8_nax_attend_tokens
+
+            idx_2d = sel_mask[None, :].astype(mx.int32)
+            ok_2d = mx.ones_like(idx_2d, dtype=mx.bool_)
+            out = kv_int8_nax_attend_tokens(
+                q,
+                kv_i8.k_i8,
+                kv_i8.k_sc,
+                kv_i8.v_i8,
+                kv_i8.v_sc,
+                idx_2d,
+                ok_2d,
+                scale=self.scale,
+                kv_len=pos_start + S,
+            )
+            launch_cuts.engaged("kv_int8_nax_attend")
+            return _linear(self.o_proj, _attention_epilogue([out], gate_heads, gate, B, S))
+        if kv_i8 is not None and k is None:
+            from mtplx.kernels import launch_cuts
+
+            why = f"fallback_S{int(S)}_{type(sel_mask).__name__}"
+            launch_cuts.declined("kv_int8_nax_attend", why)
+            _note_demotion(
+                "qwen4_kv_int8_fallback",
+                f"kv_int8_nax_attend declined ({why}); dequantizing T={int(T)}",
+            )
+            k, v = kv_i8.dequant_slice(0, int(T), q.dtype)
         if (
             sel_mask is None
             and (dense_fused_shortcut or _qsa_dense_verify_fused_enabled())

@@ -475,6 +475,7 @@ HOMES = (
     "mtplx.kernels.token_embedding",
     "mtplx.kernels.gdn_deferred_verify",
     "mtplx.kernels.moe_grouped_verify",
+    "mtplx.kernels.kv_int8_nax_attend",
 )
 
 

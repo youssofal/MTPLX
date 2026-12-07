@@ -45,16 +45,15 @@ repeats its parent's arithmetic in its parent's order:
   its product with the normed value is one float32 multiply, rounded once.
 
 Nothing here is trusted from argument alone.  The cut's probe compares the
-kernel with the chain on random rows at 2 to 6 rows in both element types;
+kernel with the chain on random rows at 2 to 16 rows in both element types;
 ``install`` repeats the comparison through each GDN layer itself, with the
 layer's own weights, in each context the layer is then bound for, with the
 capture rows on.  A layer that fails keeps its six launches and is counted.
 
-Scope: the widths the rows kernel serves (2 to 6), batch 1, no mask, no
-boundary capture inside the window, inside a compiled step or the eager verify
-forward.  Text and image turns run the same GDN layers.  One row keeps the
-pack's own one-launch step; 7 rows and more keep the staged chain (their conv
-parent is another lowering).
+Scope: 2 to 16 rows, batch 1, no mask, no boundary capture inside the window,
+inside a compiled step or the eager verify forward.  Text and image turns run
+the same GDN layers.  One row keeps the pack's own one-launch step; 17 rows
+and more keep the staged chain (their conv parent is another lowering).
 """
 
 from __future__ import annotations
@@ -69,9 +68,9 @@ from mtplx.kernels.launch_cuts import COMPILED, EAGER_VERIFY
 
 CUT = "gdn_rows"
 
-#: Rows the kernel serves: the rows kernel's own range.
+#: Rows the kernel serves (2 to 16).
 MIN_ROWS = 2
-MAX_ROWS = 8
+MAX_ROWS = 16
 
 #: Contexts a layer can be bound for.  The eager one-row forward is not here:
 #: one row is not this kernel's.
@@ -97,6 +96,17 @@ def geometry_supported(hv: int, hk: int, hd: int) -> bool:
 
     hv_i, hk_i, hd_i = int(hv), int(hk), int(hd)
     return hd_i == _HD and hv_i > 0 and hk_i > 0 and (hv_i % hk_i) == 0
+
+
+def threadgroup_memory_bytes(rows: int, head_dim: int = _HD) -> int:
+    """Exact static threadgroup byte footprint for ``rows`` rows (16-bit qn/kn/vn/outv).
+
+    At ``rows=16, head_dim=128`` this is ``17,024 B`` (``16.625 KiB``, well
+    under the ``32 KiB`` Apple Silicon limit).
+    """
+    s = int(rows)
+    hd = int(head_dim)
+    return 4 * s * hd * 2 + s * 8 * 4 + 2 * s * 4
 
 
 def _dims(hv: int, hk: int, hd: int) -> tuple[int, int, int, int, int, int]:
@@ -181,6 +191,123 @@ inline float gdn_rows_decay(float a_log, T a, T dt_bias) {
     const float scaled = negative * static_cast<float>(soft);
     return GdnRowsExp()(scaled);
 }
+
+// Pure Metal 3.1 (C++14) template dispatch: S <= 8 keeps k/q in registers for
+// peak reuse; S = 9..16 streams k/q from threadgroup SRAM per step instead of
+// pinning 72..128 FP32 registers per thread (exact same arithmetic order).
+template <typename T, typename StT, int S, int HD, int NSG, bool CacheKQ>
+struct GdnDeltaRecurrence {
+    static inline void run(
+        uint hv,
+        uint sg,
+        uint lane,
+        size_t DS,
+        const device StT* dstate,
+        device StT* dstate_out,
+        const threadgroup T* qn,
+        const threadgroup T* kn,
+        const threadgroup T* vn,
+        threadgroup T* outv,
+        const threadgroup float* decay,
+        const threadgroup float* beta) {
+        for (uint dv = sg; dv < (uint)HD; dv += (uint)NSG) {
+            const size_t srow = ((size_t)hv * HD + dv) * HD + 4u * lane;
+            float st[4];
+            const auto drow = dstate + srow * DS;
+            for (int i = 0; i < 4; ++i) {
+                st[i] = static_cast<float>(drow[(size_t)i * DS]);
+            }
+            for (int t = 0; t < S; ++t) {
+                const float g_t = decay[t];
+                float k_cur[4];
+                float q_cur[4];
+                for (int i = 0; i < 4; ++i) {
+                    k_cur[i] = (float)kn[t * HD + 4 * (int)lane + i];
+                    q_cur[i] = (float)qn[t * HD + 4 * (int)lane + i];
+                }
+                float kv_mem = 0.0f;
+                for (int i = 0; i < 4; ++i) {
+                    st[i] = st[i] * g_t;
+                    kv_mem += st[i] * k_cur[i];
+                }
+                kv_mem = simd_sum(kv_mem);
+
+                const float delta = ((float)vn[t * HD + dv] - kv_mem) * beta[t];
+
+                float out = 0.0f;
+                for (int i = 0; i < 4; ++i) {
+                    st[i] = st[i] + k_cur[i] * delta;
+                    out += st[i] * q_cur[i];
+                }
+                out = simd_sum(out);
+                if (lane == 0u) {
+                    outv[t * HD + dv] = static_cast<T>(out);
+                }
+            }
+            for (int i = 0; i < 4; ++i) {
+                dstate_out[srow + i] = static_cast<StT>(st[i]);
+            }
+        }
+    }
+};
+
+template <typename T, typename StT, int S, int HD, int NSG>
+struct GdnDeltaRecurrence<T, StT, S, HD, NSG, true> {
+    static inline void run(
+        uint hv,
+        uint sg,
+        uint lane,
+        size_t DS,
+        const device StT* dstate,
+        device StT* dstate_out,
+        const threadgroup T* qn,
+        const threadgroup T* kn,
+        const threadgroup T* vn,
+        threadgroup T* outv,
+        const threadgroup float* decay,
+        const threadgroup float* beta) {
+        float kr[S][4];
+        float qr[S][4];
+        for (int t = 0; t < S; ++t) {
+            for (int i = 0; i < 4; ++i) {
+                kr[t][i] = (float)kn[t * HD + 4 * (int)lane + i];
+                qr[t][i] = (float)qn[t * HD + 4 * (int)lane + i];
+            }
+        }
+        for (uint dv = sg; dv < (uint)HD; dv += (uint)NSG) {
+            const size_t srow = ((size_t)hv * HD + dv) * HD + 4u * lane;
+            float st[4];
+            const auto drow = dstate + srow * DS;
+            for (int i = 0; i < 4; ++i) {
+                st[i] = static_cast<float>(drow[(size_t)i * DS]);
+            }
+            for (int t = 0; t < S; ++t) {
+                const float g_t = decay[t];
+                float kv_mem = 0.0f;
+                for (int i = 0; i < 4; ++i) {
+                    st[i] = st[i] * g_t;
+                    kv_mem += st[i] * kr[t][i];
+                }
+                kv_mem = simd_sum(kv_mem);
+
+                const float delta = ((float)vn[t * HD + dv] - kv_mem) * beta[t];
+
+                float out = 0.0f;
+                for (int i = 0; i < 4; ++i) {
+                    st[i] = st[i] + kr[t][i] * delta;
+                    out += st[i] * qr[t][i];
+                }
+                out = simd_sum(out);
+                if (lane == 0u) {
+                    outv[t * HD + dv] = static_cast<T>(out);
+                }
+            }
+            for (int i = 0; i < 4; ++i) {
+                dstate_out[srow + i] = static_cast<StT>(st[i]);
+            }
+        }
+    }
+};
 """
 
 _SOURCE = r"""
@@ -200,10 +327,13 @@ _SOURCE = r"""
     const size_t SS = (size_t)state_strides[0];        // the flat states' steps: 1 for every
     const size_t DS = (size_t)dstate_strides[0];       // state a layer writes (see rows_step)
 
-    threadgroup float qn[S * HD];
-    threadgroup float kn[S * HD];
-    threadgroup float vn[S * HD];
-    threadgroup float outv[S * HD];
+    // Store already-rounded T (bf16/fp16) entries in threadgroup memory to halve
+    // static TG allocation (17,024 B at S=16 vs 33,408 B > 32 KiB limit in fp32)
+    // with bit-identical widening to float on read.
+    threadgroup T qn[S * HD];
+    threadgroup T kn[S * HD];
+    threadgroup T vn[S * HD];
+    threadgroup T outv[S * HD];
     threadgroup float part[S * 8];
     threadgroup float decay[S];
     threadgroup float beta[S];
@@ -240,8 +370,9 @@ _SOURCE = r"""
             acc = metal::fma(w3, GDN_STREAM(s + 3, g), acc);
             const float sv = metal::precise::divide(acc, 1.0f + metal::precise::exp(-acc));
             if (i >= 2u * (uint)HD) {
-                vn[s * HD + (i - 2u * (uint)HD)] = (float)(T)sv;
-                v_out[(size_t)s * (C - 2 * QK) + (g - 2u * (uint)QK)] = (T)sv;
+                const T v_val = (T)sv;
+                vn[s * HD + (i - 2u * (uint)HD)] = v_val;
+                v_out[(size_t)s * (C - 2 * QK) + (g - 2u * (uint)QK)] = v_val;
             } else {
                 own[s] = sv;
             }
@@ -281,13 +412,13 @@ _SOURCE = r"""
             const float normed = own[s] * inv;
             if (tid < (uint)HD) {
                 const T value = (T)(normed * inv_scale);
-                qn[s * HD + tid] = (float)value;
+                qn[s * HD + tid] = value;
                 if (owner) {
                     q_out[(size_t)s * QK + hk * (uint)HD + tid] = value;
                 }
             } else {
                 const T value = (T)normed;
-                kn[s * HD + (tid - (uint)HD)] = (float)value;
+                kn[s * HD + (tid - (uint)HD)] = value;
                 if (owner) {
                     k_out[(size_t)s * QK + hk * (uint)HD + (tid - (uint)HD)] = value;
                 }
@@ -298,46 +429,8 @@ _SOURCE = r"""
 
     // ---- delta recurrence: a simdgroup owns state rows sg, sg + NSG, ...;
     //      a lane owns four consecutive key columns of each ----
-    float kr[S][4];
-    float qr[S][4];
-    for (int t = 0; t < S; ++t) {
-        for (int i = 0; i < 4; ++i) {
-            kr[t][i] = kn[t * HD + 4 * (int)lane + i];
-            qr[t][i] = qn[t * HD + 4 * (int)lane + i];
-        }
-    }
-    for (uint dv = sg; dv < (uint)HD; dv += (uint)NSG) {
-        const size_t srow = ((size_t)hv * HD + dv) * HD + 4u * lane;
-        float st[4];
-        const auto drow = dstate + srow * DS;          // this lane's four columns, DS apart
-        for (int i = 0; i < 4; ++i) {
-            st[i] = static_cast<float>(drow[(size_t)i * DS]);
-        }
-        for (int t = 0; t < S; ++t) {
-            const float g_t = decay[t];
-            float kv_mem = 0.0f;
-            for (int i = 0; i < 4; ++i) {
-                st[i] = st[i] * g_t;
-                kv_mem += st[i] * kr[t][i];
-            }
-            kv_mem = simd_sum(kv_mem);
-
-            const float delta = (vn[t * HD + dv] - kv_mem) * beta[t];
-
-            float out = 0.0f;
-            for (int i = 0; i < 4; ++i) {
-                st[i] = st[i] + kr[t][i] * delta;
-                out += st[i] * qr[t][i];
-            }
-            out = simd_sum(out);
-            if (lane == 0u) {
-                outv[t * HD + dv] = (float)static_cast<T>(out);
-            }
-        }
-        for (int i = 0; i < 4; ++i) {
-            dstate_out[srow + i] = static_cast<StT>(st[i]);
-        }
-    }
+    GdnDeltaRecurrence<T, StT, S, HD, NSG, (S <= 8)>::run(
+        hv, sg, lane, DS, dstate, dstate_out, qn, kn, vn, outv, decay, beta);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // ---- RMS norm of each row's 128 outputs and the sigmoid output gate:
@@ -346,7 +439,7 @@ _SOURCE = r"""
         T values[4];
         float total = 0.0f;
         for (uint i = 0; i < 4u; ++i) {
-            const T value = (T)outv[row * (uint)HD + 4u * lane + i];
+            const T value = outv[row * (uint)HD + 4u * lane + i];
             values[i] = value;
             const float f = float(value);
             total += f * f;
@@ -439,22 +532,23 @@ def _decay_kernel():
 def _serving_threads_for(dtype: mx.Dtype) -> int:
     for threads in THREAD_LAYOUTS:
         try:
-            outs = rows_step(
-                mx.zeros((MIN_ROWS, _C), dtype=dtype),
-                mx.zeros((MIN_ROWS, _HV * _HD), dtype=dtype),
-                mx.zeros((MIN_ROWS, _HV), dtype=dtype),
-                mx.zeros((MIN_ROWS, _HV), dtype=dtype),
-                mx.zeros((3, _C), dtype=dtype),
-                mx.zeros((_C, 4), dtype=dtype),
-                mx.zeros((_HV,), dtype=mx.float32),
-                mx.zeros((_HV,), dtype=dtype),
-                mx.zeros((_HV, _HD, _HD), dtype=mx.float32),
-                mx.ones((_HD,), dtype=dtype),
-                eps=1e-6,
-                context=EAGER_VERIFY,
-                threads=threads,
-            )
-            mx.eval(*outs)
+            for probe_rows in (8, MAX_ROWS):
+                outs = rows_step(
+                    mx.zeros((probe_rows, _C), dtype=dtype),
+                    mx.zeros((probe_rows, _HV * _HD), dtype=dtype),
+                    mx.zeros((probe_rows, _HV), dtype=dtype),
+                    mx.zeros((probe_rows, _HV), dtype=dtype),
+                    mx.zeros((3, _C), dtype=dtype),
+                    mx.zeros((_C, 4), dtype=dtype),
+                    mx.zeros((_HV,), dtype=mx.float32),
+                    mx.zeros((_HV,), dtype=dtype),
+                    mx.zeros((_HV, _HD, _HD), dtype=mx.float32),
+                    mx.ones((_HD,), dtype=dtype),
+                    eps=1e-6,
+                    context=EAGER_VERIFY,
+                    threads=threads,
+                )
+                mx.eval(*outs)
             return threads
         except Exception:  # noqa: BLE001 - a GPU that refuses this threadgroup tries the next layout
             continue
@@ -974,20 +1068,33 @@ def install(model: Any) -> dict:
                 _build_tables(module.conv1d.weight.dtype)
                 why = decay_check(module.A_log, module.dt_bias)
             served = []
+            served_wide: set[tuple[str, int]] = set()
             if why is None:
                 for context in CONTEXTS:
                     module._mtplx_gdn_rows = frozenset({context})
+                    module._mtplx_gdn_rows_wide = frozenset()
                     try:
                         failed = _layer_case(module, 4, context, 6151 + 31 * index)
                     except Exception as exc:  # noqa: BLE001 - a layer that cannot be proven keeps its chain
                         failed = f"probe raised {type(exc).__name__}: {exc}"
                     if failed is None:
                         served.append(context)
+                        for w_rows in range(9, MAX_ROWS + 1):
+                            module._mtplx_gdn_rows_wide = frozenset({(context, w_rows)})
+                            try:
+                                wf = _layer_case(module, w_rows, context, 6151 + 31 * index + w_rows)
+                            except Exception as exc:  # noqa: BLE001
+                                wf = f"probe raised {type(exc).__name__}: {exc}"
+                            if wf is None:
+                                served_wide.add((context, w_rows))
+                            else:
+                                break
                     else:
                         reasons[failed] = reasons.get(failed, 0) + 1
             else:
                 reasons[why] = reasons.get(why, 0) + 1
             module._mtplx_gdn_rows = frozenset(served) if served else None
+            module._mtplx_gdn_rows_wide = frozenset(served_wide) if served_wide else None
             if served:
                 bound += 1
                 contexts.update(served)
@@ -1003,9 +1110,12 @@ def install(model: Any) -> dict:
         launch_cuts.declined(CUT, f"install: {why}")
         print(f"[mtplx] launch cut {CUT}: {count} GDN layer(s) keep six launches: {why}", flush=True)
     if bound:
+        has_wide = any(bool(getattr(m, "_mtplx_gdn_rows_wide", None)) for m in modules)
+        hi_label = MAX_ROWS if has_wide else min(8, MAX_ROWS)
         print(
             f"[mtplx] launch cut {CUT}: {bound} of {len(modules)} GDN layers bound "
-            f"({', '.join(sorted(contexts))}), rows {MIN_ROWS} to {MAX_ROWS}",
+            f"({', '.join(sorted(contexts))}), rows {MIN_ROWS} to {hi_label}"
+            + (f" (9 to {MAX_ROWS} in S-Mode)" if not has_wide and MAX_ROWS > 8 else ""),
             flush=True,
         )
     return report
@@ -1027,6 +1137,16 @@ def forward(module: Any, inputs: mx.array, qkv: mx.array, z: mx.array, a: mx.arr
     context = launch_cuts.call_context()
     if context not in bound:
         return None
+    if S > 8:
+        wide_bound = getattr(module, "_mtplx_gdn_rows_wide", None) or ()
+        if (context, S) not in wide_bound:
+            try:
+                from mtplx.kernels.nax_verify_qmm import smode_nax_verify_active
+
+                if not smode_nax_verify_active():
+                    return None
+            except Exception:
+                return None
     if not launch_cuts.serves(CUT):
         return None
     if not module._fused_conv_norm_rows_applies(B, min(S, 6), mask, cache):

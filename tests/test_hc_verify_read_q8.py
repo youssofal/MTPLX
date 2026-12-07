@@ -182,7 +182,8 @@ def test_support_predicate_contract():
 
     # Unsupported boundaries
     assert not hc_verify_q8_supported(4, 2048, 256, 0, mx.bfloat16)
-    assert not hc_verify_q8_supported(4, 2048, 256, 16, mx.bfloat16)
+    assert hc_verify_q8_supported(4, 2048, 256, 16, mx.bfloat16)
+    assert not hc_verify_q8_supported(4, 2048, 256, 17, mx.bfloat16)
     assert not hc_verify_q8_supported(3, 2048, 256, 4, mx.bfloat16)
     assert not hc_verify_q8_supported(16, 2048, 256, 4, mx.bfloat16)
     assert not hc_verify_q8_supported(4, 2080, 256, 4, mx.bfloat16)
@@ -578,7 +579,7 @@ def test_validation_errors():
             x, module.hc_norm.weight, pack,
             hc=4, hidden=2048, lowrank=256, pending_block_out=block,
         )
-    x_over = mx.concatenate([x, x, x, x], axis=1)  # 16 rows > MAX_ROWS=15
+    x_over = mx.concatenate([x, x, x, x, x[:, :1]], axis=1)  # 17 rows > MAX_ROWS=16
     mx.eval(x_over)
     with pytest.raises(ValueError, match="unsupported"):
         hc_verify_read_q8(

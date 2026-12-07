@@ -1049,7 +1049,10 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
         )
 
         copy_rows = tuple(
-            sorted(ladder_widths((context_copy_block_k(), context_copy_probation_k())))
+            sorted(
+                set(ladder_widths((context_copy_block_k(), context_copy_probation_k())))
+                | {10, 12, 14, 16}
+            )
         )
         if _launch_cuts.serves("hc_read_widths"):
             runtime._mtplx_hc_verify_read_copy_rows = hc_verify_read.extend(inner, copy_rows)

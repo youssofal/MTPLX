@@ -1076,8 +1076,12 @@ class TensorOffsetQSACache:
         dense_bucket: int = 0,
         dense_capacity: int | None = None,
         indexer_budget: int = 0,
+        kv_i8: Any = None,
+        kv_dtype: Any = None,
     ) -> None:
         self.kv = kv
+        self.kv_i8 = kv_i8
+        self._kv_dtype = kv_dtype
         self.raw_keys = raw_keys
         self.pooled = pooled
         self.ratio = max(1, int(compress_ratio))
@@ -1217,6 +1221,7 @@ class TensorOffsetQSACache:
     def from_qsa_cache(
         cls, entry: Any, *, reserve_tokens: int, capacity_bucket: int = 0,
         capacity_plan: FixedM4CapacityPlan | None = None, dense_bucket: int = 0,
+        kv_int8: bool = False,
     ) -> "TensorOffsetQSACache":
         if capacity_plan is not None:
             reserve_tokens = capacity_plan.reserve_tokens
@@ -1269,27 +1274,62 @@ class TensorOffsetQSACache:
             bucket=capacity_bucket,
             dense_bucket=dense_bucket,
         )
-        adopted = cls.adoptable_rows(
+        use_kv_i8 = False
+        kv_dtype = getattr(entry.kv.keys, "dtype", None)
+        if kv_int8 and mx.metal.is_available() and mx.default_device() == mx.gpu:
+            from .kernels.kv_int8_nax_attend import SUPPORTED_HEAD_DIMS
+
+            k_src = entry.kv.keys
+            v_src = entry.kv.values
+            if (
+                k_src.ndim == 4
+                and tuple(k_src.shape) == tuple(v_src.shape)
+                and int(k_src.shape[0]) == 1
+                and int(k_src.shape[3]) in SUPPORTED_HEAD_DIMS
+                and k_src.dtype in (mx.bfloat16, mx.float16)
+                and v_src.dtype == k_src.dtype
+            ):
+                use_kv_i8 = True
+
+        adopted = None if use_kv_i8 else cls.adoptable_rows(
             entry, raw_capacity, kv_step=kv_step, rows_gather=rows_gather,
             bucket=capacity_bucket,
         )
         if adopted is not None:
             raw_capacity = adopted
+        if use_kv_i8:
+            i8_quantum = math.lcm(ratio, max(1, int(kv_step)))
+            raw_capacity = ((raw_capacity + i8_quantum - 1) // i8_quantum) * i8_quantum
         pooled_capacity = raw_capacity // ratio
 
         # Allocate the admitted width directly. Growing on the KV step and
         # then padding again to the bucket can keep both copies live.
-        kv = TensorOffsetKVCache(
-            cls._fixed_bank(entry.kv.keys, raw_capacity, 2),
-            cls._fixed_bank(entry.kv.values, raw_capacity, 2),
-            offset,
-            step=getattr(entry.kv, "step", 256),
-        )
+        kv_i8_bank = None
+        if use_kv_i8:
+            from .kernels.qsa_kv_int8_cache import SymInt8KVBank
+
+            kv_i8_bank = SymInt8KVBank.from_bf16_kv(
+                entry.kv.keys[:, :, :offset, :],
+                entry.kv.values[:, :, :offset, :],
+                capacity=raw_capacity,
+                step=kv_step,
+            )
+            mx.eval(*kv_i8_bank.leaves())
+            kv = TensorOffsetKVCache(None, None, offset, step=kv_step)
+        else:
+            kv = TensorOffsetKVCache(
+                cls._fixed_bank(entry.kv.keys, raw_capacity, 2),
+                cls._fixed_bank(entry.kv.values, raw_capacity, 2),
+                offset,
+                step=kv_step,
+            )
         kv._granted = True
         raw = cls._fixed_bank(entry.raw_keys, raw_capacity, 1)
         pooled = cls._fixed_bank(entry.pooled, pooled_capacity, 1)
-        rows_gather_kv_m4 = entry.rows_gather_kv_m4
-        fused_rows_gather_kv_m4 = _env_enabled("MTPLX_QSA_M4_FUSED_KV_GATHER")
+        rows_gather_kv_m4 = None if use_kv_i8 else entry.rows_gather_kv_m4
+        fused_rows_gather_kv_m4 = (
+            False if use_kv_i8 else _env_enabled("MTPLX_QSA_M4_FUSED_KV_GATHER")
+        )
         if fused_rows_gather_kv_m4:
             if not _env_enabled("MTPLX_QWEN4_FIXED_M4_VERIFY"):
                 raise RuntimeError(
@@ -1338,8 +1378,14 @@ class TensorOffsetQSACache:
             dense_bucket=dense_bucket,
             dense_capacity=dense_capacity,
             indexer_budget=int(indexer_budget or 0),
+            kv_i8=kv_i8_bank,
+            kv_dtype=kv_dtype,
         )
-        bank.promotion = "adopted" if adopted is not None else "copied"
+        bank.promotion = (
+            "quantized_int8"
+            if use_kv_i8
+            else ("adopted" if adopted is not None else "copied")
+        )
         return bank
 
     @staticmethod
@@ -1466,7 +1512,7 @@ class TensorOffsetQSACache:
 
         if int(needed) <= self.capacity:
             return self.capacity
-        return self._bank_capacity(
+        rows = self._bank_capacity(
             needed,
             self.ratio,
             getattr(self.kv, "step", 256),
@@ -1474,14 +1520,29 @@ class TensorOffsetQSACache:
             bucket=self.capacity_bucket if bucket is None else int(bucket),
             dense_bucket=self.dense_bucket,
         )
+        if self.kv_i8 is not None:
+            i8_quantum = math.lcm(self.ratio, max(1, int(getattr(self.kv, "step", 256))))
+            rows = ((rows + i8_quantum - 1) // i8_quantum) * i8_quantum
+        return rows
 
     def growth_bytes(self, rows: int) -> tuple[int, int]:
         """(new, old) bytes of the banks growing to ``rows`` rows allocates and frees."""
 
         new = old = 0
+        if self.kv_i8 is not None:
+            kv_items = (
+                (self.kv_i8.k_i8, 1, rows),
+                (self.kv_i8.k_sc, 1, rows),
+                (self.kv_i8.v_i8, 1, rows),
+                (self.kv_i8.v_sc, 1, rows),
+            )
+        else:
+            kv_items = (
+                (self.kv.keys, 2, rows),
+                (self.kv.values, 2, rows),
+            )
         for leaf, axis, target in (
-            (self.kv.keys, 2, rows),
-            (self.kv.values, 2, rows),
+            *kv_items,
             (self.raw_keys, 1, rows),
             (self.pooled, 1, int(rows) // self.ratio),
         ):
@@ -1512,18 +1573,29 @@ class TensorOffsetQSACache:
             return False
         raw_capacity = self.growth_rows(needed)
         pooled_capacity = raw_capacity // self.ratio
-        keys = self._fixed_bank(self.kv.keys, raw_capacity, 2)
-        values = self._fixed_bank(self.kv.values, raw_capacity, 2)
         raw = self._fixed_bank(self.raw_keys, raw_capacity, 1)
         pooled = self._fixed_bank(self.pooled, pooled_capacity, 1)
-        mx.eval(keys, values, raw, pooled)
-        self.kv.keys, self.kv.values = keys, values
+        if self.kv_i8 is not None:
+            k_i8 = self._fixed_bank(self.kv_i8.k_i8, raw_capacity, 1)
+            k_sc = self._fixed_bank(self.kv_i8.k_sc, raw_capacity, 1)
+            v_i8 = self._fixed_bank(self.kv_i8.v_i8, raw_capacity, 1)
+            v_sc = self._fixed_bank(self.kv_i8.v_sc, raw_capacity, 1)
+            mx.eval(k_i8, k_sc, v_i8, v_sc, raw, pooled)
+            self.kv_i8.k_i8 = k_i8
+            self.kv_i8.k_sc = k_sc
+            self.kv_i8.v_i8 = v_i8
+            self.kv_i8.v_sc = v_sc
+        else:
+            keys = self._fixed_bank(self.kv.keys, raw_capacity, 2)
+            values = self._fixed_bank(self.kv.values, raw_capacity, 2)
+            mx.eval(keys, values, raw, pooled)
+            self.kv.keys, self.kv.values = keys, values
         self.raw_keys, self.pooled = raw, pooled
         self.dense_capacity = dense_capacity
         mx.synchronize()
         self.kv._granted = True
         self.kv.growth_after_grant = False
-        if self.fixed_rows_gather and self.fused_rows_gather_kv_m4:
+        if self.kv_i8 is None and self.fixed_rows_gather and self.fused_rows_gather_kv_m4:
             if raw_capacity >= 16_384 and raw_capacity % 4 == 0:
                 from .kernels.qwen4_qsa_m4_fused_kv_gather import (
                     bind_qwen4_qsa_m4_fused_kv_gather,
@@ -1544,7 +1616,12 @@ class TensorOffsetQSACache:
         ):
             return False
         self.fixed_rows_gather = True
-        if self.fused_rows_gather_kv_m4 and self.capacity >= 16_384 and self.capacity % 4 == 0:
+        if (
+            self.kv_i8 is None
+            and self.fused_rows_gather_kv_m4
+            and self.capacity >= 16_384
+            and self.capacity % 4 == 0
+        ):
             from .kernels.qwen4_qsa_m4_fused_kv_gather import (
                 bind_qwen4_qsa_m4_fused_kv_gather,
             )
@@ -1564,7 +1641,39 @@ class TensorOffsetQSACache:
 
     @property
     def state_leaves(self) -> list[mx.array]:
+        if self.kv_i8 is not None:
+            return [*self.kv_i8.leaves(), self.kv.cache[2], self.raw_keys, self.pooled]
         return [*self.kv.cache, self.raw_keys, self.pooled]
+
+    def set_state_leaves(self, leaves: Any) -> None:
+        if self.kv_i8 is not None:
+            self.kv_i8.k_i8 = leaves[0]
+            self.kv_i8.k_sc = leaves[1]
+            self.kv_i8.v_i8 = leaves[2]
+            self.kv_i8.v_sc = leaves[3]
+            self.kv.cache[2] = leaves[4]
+            self.raw_keys = leaves[5]
+            self.pooled = leaves[6]
+        else:
+            self.kv.cache[0] = leaves[0]
+            self.kv.cache[1] = leaves[1]
+            self.kv.cache[2] = leaves[2]
+            self.raw_keys = leaves[3]
+            self.pooled = leaves[4]
+        for slot in range(len(self.kv.rollback_state)):
+            self.kv.rollback_state[slot] = None
+
+    def clear_shadow_leaves(self) -> None:
+        if self.kv_i8 is not None:
+            self.kv_i8.k_i8 = None
+            self.kv_i8.k_sc = None
+            self.kv_i8.v_i8 = None
+            self.kv_i8.v_sc = None
+        self.kv.cache[0] = None
+        self.kv.cache[1] = None
+        self.kv.cache[2] = None
+        self.raw_keys = None
+        self.pooled = None
 
     def pooled_f32_view(self, nb: int) -> mx.array:
         """fp32-transposed [1, 1, D, nb] view of the fixed pooled bank.
@@ -1597,7 +1706,19 @@ class TensorOffsetQSACache:
 
     @property
     def nbytes(self) -> int:
+        if self.kv_i8 is not None:
+            off_b = int(self.kv.cache[2].nbytes) if isinstance(self.kv.cache[2], mx.array) else 0
+            return int(self.kv_i8.nbytes + off_b + self.raw_keys.nbytes + self.pooled.nbytes)
         return int(self.kv.nbytes + self.raw_keys.nbytes + self.pooled.nbytes)
+
+    def _resolved_kv_dtype(self) -> mx.Dtype:
+        dt = self._kv_dtype
+        if dt in (mx.bfloat16, mx.float16):
+            return dt
+        raw_dt = getattr(self.raw_keys, "dtype", None)
+        if raw_dt in (mx.bfloat16, mx.float16):
+            return raw_dt
+        return mx.bfloat16
 
     def demote(self, *, compact: bool = True, keep_capacity: bool = False):
         """Hand the state back as a stock ``QSACache``.
@@ -1622,14 +1743,22 @@ class TensorOffsetQSACache:
         entry.indexer_budget = self.indexer_budget
         if keep_capacity:
             entry.kv.step = self.kv.step
-            entry.kv.keys = self.kv.keys
-            entry.kv.values = self.kv.values
+            if self.kv_i8 is not None:
+                valid = min(int(offset), int(self.kv_i8.capacity))
+                k_dq, v_dq = self.kv_i8.dequant_slice(0, valid, self._resolved_kv_dtype())
+                k_full = self._fixed_bank(k_dq, self.capacity, 2)
+                v_full = self._fixed_bank(v_dq, self.capacity, 2)
+                mx.eval(k_full, v_full)
+                entry.kv.keys = k_full
+                entry.kv.values = v_full
+            else:
+                entry.kv.keys = self.kv.keys
+                entry.kv.values = self.kv.values
             entry.kv.offset = int(offset)
             entry.raw_keys = self.raw_keys
             entry.pooled = self.pooled
             entry.pooled_len = min(int(self.pooled.shape[1]), offset // self.ratio)
             return entry
-        entry.kv = self.kv.demote()
         if offset > self.dense_capacity:
             # Never slice a live QSA bank below its materialized token offset
             # (e.g. when decode grew past the initial dense_capacity grant while
@@ -1646,7 +1775,20 @@ class TensorOffsetQSACache:
                     ),
                 ),
             )
-        entry.kv.keys, entry.kv.values = self.attention_kv(entry.kv.keys, entry.kv.values, 1)
+        if self.kv_i8 is not None:
+            target_rows = self.attention_capacity(1)
+            valid = min(int(offset), int(target_rows), int(self.kv_i8.capacity))
+            k_dq, v_dq = self.kv_i8.dequant_slice(0, valid, self._resolved_kv_dtype())
+            k_full = self._fixed_bank(k_dq, target_rows, 2)
+            v_full = self._fixed_bank(v_dq, target_rows, 2)
+            mx.eval(k_full, v_full)
+            entry.kv.step = self.kv.step
+            entry.kv.keys = k_full
+            entry.kv.values = v_full
+            entry.kv.offset = int(offset)
+        else:
+            entry.kv = self.kv.demote()
+            entry.kv.keys, entry.kv.values = self.attention_kv(entry.kv.keys, entry.kv.values, 1)
         entry.raw_keys = self._fixed_bank(self.raw_keys, self.dense_capacity, 1)
         entry.pooled = self.selector_pooled(self.pooled, 1)
         entry.pooled_len = min(int(self.pooled.shape[1]), offset // self.ratio)
@@ -1696,6 +1838,7 @@ def promote_kv_cache_offsets(
     initial_reserve_tokens: int | None = None,
     qsa_capacity_bucket: int = 0,
     qsa_capacity_plan: FixedM4CapacityPlan | None = None,
+    qsa_kv_int8: bool = False,
     dense_capacity_step: int = 0,
     class_bound: bool = False,
     dense_answer_rows: int | None = None,
@@ -1769,6 +1912,7 @@ def promote_kv_cache_offsets(
                     ),
                     capacity_bucket=qsa_capacity_bucket,
                     capacity_plan=qsa_capacity_plan,
+                    kv_int8=qsa_kv_int8,
                 )
             except (TypeError, ValueError):
                 failures["auxiliary_qsa_state"] = (
@@ -2173,6 +2317,8 @@ def build_verify_state_spec(cache: Any) -> tuple[list[tuple[int, str, int]] | No
         if entry is None:
             continue
         if isinstance(entry, TensorOffsetQSACache):
+            if getattr(entry, "kv_i8", None) is not None:
+                return None, "unsupported_container:TensorOffsetQSACache[kv_i8]"
             spec.append((idx, VERIFY_SPEC_KIND_QSA, 5))
             continue
         if isinstance(entry, TensorOffsetKVCache) or (

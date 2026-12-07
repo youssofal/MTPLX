@@ -1140,15 +1140,24 @@ def install_smode_q4_verify_packs(rt: Any, *, group_size: int = 64) -> dict[str,
 def smode_verify_q4_linear(
     x: mx.array,
     pack: tuple[mx.array, mx.array, mx.array, int],
+    *,
+    min_n: int | None = None,
 ) -> mx.array:
-    """Execute a 4-bit S-Mode verify shadow pack using the measured fastest kernel for ``M``."""
+    """Execute a 4-bit S-Mode verify shadow pack using the measured fastest kernel for ``M``.
+
+    Preserves ``DEFAULT_MIN_N = 8192`` when ``min_n`` is omitted; pass an
+    explicit ``min_n`` (for example ``2048``) to enable NAX Q4 on narrower
+    projections such as ``out_proj`` / ``o_proj`` (2048) or ``in_proj_z`` (4096).
+    """
 
     w4, s4, b4, gs = pack
     if nax_int8_verify_enabled() and nax_a8_verify_supported(
-        x, w4, s4, b4, group_size=gs, bits=4, mode="affine"
+        x, w4, s4, b4, group_size=gs, bits=4, mode="affine", min_n=min_n
     ):
         return nax_a8_verify_matmul(x, w4, s4, b4, group_size=gs, bits=4)
-    if nax_q4_supported(x, w4, s4, b4, group_size=gs, bits=4, mode="affine"):
+    if nax_q4_supported(
+        x, w4, s4, b4, group_size=gs, bits=4, mode="affine", min_n=min_n
+    ):
         return nax_q4_matmul(x, w4, s4, b4, group_size=gs)
     return mx.quantized_matmul(
         x,
@@ -1160,6 +1169,85 @@ def smode_verify_q4_linear(
         bits=4,
         mode="affine",
     )
+
+
+def _module_has_attr(module: Any, name: str) -> bool:
+    if isinstance(module, dict) and name in module:
+        return module[name] is not None
+    return getattr(module, name, None) is not None
+
+
+def smode_w8a8_supported(
+    x: mx.array,
+    module: Any,
+    *,
+    min_n: int | None = None,
+    min_rows: int | None = None,
+    max_rows: int | None = None,
+) -> bool:
+    """True when ``module`` qualifies for inline W8A8 NAX verify on ``x``.
+
+    Requires ``nax_dense_w8a8_inline`` enabled, ``nax_available()``, an 8-bit
+    ``g64`` affine ``QuantizedLinear`` (or compatible linear wrapper) without
+    ``bias``, ``hadamard_in_signs``, or ``lut4_weight``, and ``M, N, K`` inside
+    configured bounds.
+    """
+    if module is None or isinstance(module, nn.QuantizedEmbedding):
+        return False
+    if (
+        _module_has_attr(module, "bias")
+        or _module_has_attr(module, "hadamard_in_signs")
+        or _module_has_attr(module, "lut4_weight")
+    ):
+        return False
+    weight = getattr(module, "weight", None)
+    scales = getattr(module, "scales", None)
+    biases = getattr(module, "biases", None)
+    if weight is None or scales is None or biases is None:
+        return False
+    from mtplx.kernels.nax_dense_w8a8_inline import dense_w8a8_inline_supported
+
+    return dense_w8a8_inline_supported(
+        x,
+        weight,
+        scales,
+        biases,
+        group_size=int(getattr(module, "group_size", 0) or 0),
+        bits=int(getattr(module, "bits", 0) or 0),
+        mode=str(getattr(module, "mode", "affine") or "affine"),
+        min_n=min_n,
+        min_rows=min_rows,
+        max_rows=max_rows,
+    )
+
+
+def smode_verify_w8a8_linear(
+    x: mx.array,
+    module: Any,
+    *,
+    min_n: int | None = None,
+    split_k: int | None = None,
+) -> mx.array:
+    """Invoke inline W8A8 NAX verify on an 8-bit ``g64`` affine module."""
+    from mtplx.kernels.nax_dense_w8a8_inline import dense_w8a8_inline_linear
+
+    out = dense_w8a8_inline_linear(
+        x,
+        module.weight,
+        module.scales,
+        getattr(module, "biases", None),
+        group_size=int(getattr(module, "group_size", 64) or 64),
+        bits=int(getattr(module, "bits", 8) or 8),
+        mode=str(getattr(module, "mode", "affine") or "affine"),
+        min_n=min_n,
+        split_k=split_k,
+    )
+    bias = (
+        module["bias"]
+        if (isinstance(module, dict) and "bias" in module)
+        else getattr(module, "bias", None)
+    )
+    return out + bias if bias is not None else out
 
 
 __all__ = [
@@ -1189,4 +1277,6 @@ __all__ = [
     "smode_nax_verify_active",
     "smode_nax_verify_scope",
     "smode_verify_q4_linear",
+    "smode_verify_w8a8_linear",
+    "smode_w8a8_supported",
 ]

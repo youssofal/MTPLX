@@ -1,18 +1,18 @@
 # Copyright 2026 MTPLX Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Multi-row (M=1..15) 8-bit affine hyper-connection verify read kernels.
+"""Multi-row (M=1..16) 8-bit affine hyper-connection verify read kernels.
 
 During speculative-decoding verification on ``Qwen/Qwen4-35B-A3B``
 (``hc=4, hidden=2048, lowrank=256``) and ``Flash-Next``
 (``hc=4, hidden=2560, lowrank=320``), every ``GatedResidual`` verify read
-streams unquantized BF16 mixer weights (``down``, ``inject``, ``up``) from DRAM
-— ~685 MB per 4-token verify round on Qwen4-35B (81 modules) and ~1.28 GB on
+streams unquantized BF16 mixer weights (``down``, ``inject``, ``up``) from DRAM:
+~685 MB per 4-token verify round on Qwen4-35B (81 modules) and ~1.28 GB on
 Flash-Next (97 modules).
 
 This module packs ``[down; inject]`` and ``up`` to 8-bit affine
-(``group_size=64``, ``bits=8``) at prepare time — matching the exact packing
+(``group_size=64``, ``bits=8``) at prepare time (matching the exact packing
 layout of :mod:`mtplx.kernels.hyper_connection_v3` while leaving the original
-BF16 module weights untouched for prefill — and executes the verify read in
+BF16 module weights untouched for prefill) and executes the verify read in
 **two** pure-Metal dispatches (cutting ``81 x 3 = 243 -> 81 x 2 = 162``
 launches/round on Qwen4-35B and ``97 x 3 = 291 -> 97 x 2 = 194`` on
 Flash-Next) that trace cleanly inside ``mx.compile`` and ``qwen4.verify``
@@ -28,8 +28,9 @@ native replay:
    When ``pending`` is present, the first ``M`` threadgroups execute a clean
    hoisted write of the bit-exact 16-bit ``written`` stream (zero branches or
    16-bit software ALU inside the hot GEMV loop). Uses 2-row register sharing
-   (``NR=2``) for ``M <= 4`` and ``NR=1`` for ``M > 4`` with 8-element half-tile
-   dequantization to avoid thread-local register spills across ``M=1..15``.
+   (``NR=2``) for ``M <= nr2_max_rows`` (default ``8``, tunable via
+   ``MTPLX_HC_Q8_NR2_MAX_ROWS``) and ``NR=1`` above, with 8-element half-tile
+   dequantization to avoid thread-local register spills across ``M=1..16``.
 2. **Launch 2 (``fused_up_mix_q8``):** stream-parallel multi-row 8-bit affine
    Up + Mix GEMV reading ``w2_q/s/b`` ONCE for all ``M`` rows, computing
    ``sigmoid(dot) * (stream * inv_rms * gamma)`` in zero-divergence compile-time
@@ -54,6 +55,8 @@ from mtplx.runtime_options import env_bool
 
 ENV_OPT_IN = "MTPLX_QWEN4_HC_VERIFY_Q8"
 ENV_2LAUNCH = "MTPLX_QWEN4_HC_VERIFY_Q8_2LAUNCH"
+ENV_NR2_MAX_ROWS = "MTPLX_HC_Q8_NR2_MAX_ROWS"
+DEFAULT_NR2_MAX_ROWS = 8
 
 
 def hc_verify_q8_requant_enabled() -> bool:
@@ -61,12 +64,30 @@ def hc_verify_q8_requant_enabled() -> bool:
 
     return env_bool(ENV_OPT_IN, default=False)
 
+
 MIN_ROWS = 1
-MAX_ROWS = 15
+MAX_ROWS = 16
 GROUP_SIZE = 64
 BITS = 8
 SUPPORTED_HC = (2, 4, 8)
 SUPPORTED_DTYPES = (mx.bfloat16, mx.float16)
+
+
+def hc_verify_q8_nr2_max_rows() -> int:
+    """Return max verify rows using ``NR=2`` (L1) / ``unroll2=1`` (3-launch down).
+
+    Controlled by ``MTPLX_HC_Q8_NR2_MAX_ROWS`` (default ``8``, keeping
+    ``NR=2`` and ``unroll2=1`` active across ``M=1..8``). Clamped to
+    ``[0, MAX_ROWS]``.
+    """
+    raw = os.environ.get(ENV_NR2_MAX_ROWS, "").strip()
+    if not raw:
+        return DEFAULT_NR2_MAX_ROWS
+    try:
+        val = int(raw)
+    except ValueError:
+        return DEFAULT_NR2_MAX_ROWS
+    return max(0, min(val, MAX_ROWS))
 
 _NORM_THREADS = 256
 _DOWN_SG_PER_TG = 4  # 128 threads/TG (<= 256 for G14/M1-M5 compatibility)
@@ -89,12 +110,12 @@ inline vec<T, 4> hc_pending_add4(vec<T, 4> xv, vec<T, 4> bv, T inj) {
 """
 
 # ---------------------------------------------------------------------------
-# 2-Launch Fused Path — Launch 1: Fused Pending Write + Grouped RMSNorm +
+# 2-Launch Fused Path - Launch 1: Fused Pending Write + Grouped RMSNorm +
 # Multi-Row 8-Bit Affine Down/Inject Projection
 # ---------------------------------------------------------------------------
 # One threadgroup has HC simdgroups (sg == stream h in 0..HC-1; 64/128/256
 # threads for HC=2/4/8, <= 256 for M1-M5 compatibility), computing NR output
-# rows of W1 simultaneously (NR=2 for M<=4, NR=1 for M>4).
+# rows of W1 simultaneously (NR=2 for M<=nr2_max_rows, NR=1 above).
 #
 # By linearity of grouped RMSNorm:
 #   sum_h sum_d W1[r, h, d] * (inv_rms[m, h] * gamma[h, d] * v[m, h, d])
@@ -104,7 +125,8 @@ inline vec<T, 4> hc_pending_add4(vec<T, 4> xv, vec<T, 4> bv, T inj) {
 # `ssq[m]` in a single pass over `x` (and `block_out` when pending) using
 # hardware FP32 FMA, computes `inv_rms = rsqrt(simd_sum(ssq) / D + eps)`
 # directly inside the simdgroup, and stores `simd_sum(acc) * inv_rms` into
-# `tg_red[NR][HC][ROWS]` (<= 480 B). Only ONE threadgroup_barrier is needed.
+# `tg_red[NR][HC][ROWS]` (256 B for NR=2,HC=4,M=8 or NR=1,HC=4,M=16; <= 2048 B worst case).
+# Only ONE threadgroup_barrier is needed.
 _FUSED_L1_SOURCE = r"""
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
@@ -325,7 +347,7 @@ _FUSED_L1_SOURCE = r"""
 """
 
 # ---------------------------------------------------------------------------
-# 2-Launch Fused Path — Launch 2: Zero-Spill Multi-Row 8-Bit Up + Mix GEMV
+# 2-Launch Fused Path - Launch 2: Zero-Spill Multi-Row 8-Bit Up + Mix GEMV
 # ---------------------------------------------------------------------------
 # Reads `stream_in`, `gamma`, and `inv_rms_in` directly (eliminating the
 # intermediate `normed` buffer allocation and write), keeps `dot_m[ROWS]`
@@ -783,13 +805,20 @@ def _fused_l1_nr(rows: int) -> int:
     """Choose output rows per threadgroup for Launch 1 without spilling registers.
 
     ``NR=2`` keeps 130 TGs (3.25 TGs/core on 40-core M5 Max) with zero spills
-    (empirically 0.31-0.54 ms faster/rd than ``NR=4`` on Qwen4-35B-A3B).
-    Override with ``MTPLX_QWEN4_HC_VERIFY_Q8_NR`` (1, 2, or 4).
+    across ``M <= 8`` (empirically 0.31-0.54 ms faster/rd than ``NR=4`` on
+    Qwen4-35B-A3B). Override row threshold via ``MTPLX_HC_Q8_NR2_MAX_ROWS``
+    (default ``8``), or force exact rows/TG with ``MTPLX_QWEN4_HC_VERIFY_Q8_NR``
+    (1, 2, or 4).
     """
     raw = os.environ.get("MTPLX_QWEN4_HC_VERIFY_Q8_NR", "").strip()
     if raw in ("1", "2", "4"):
         return int(raw)
-    return 2 if int(rows) <= 4 else 1
+    return 2 if int(rows) <= hc_verify_q8_nr2_max_rows() else 1
+
+
+def _down_unroll2(rows: int) -> int:
+    """Return 1 to enable 2-group K-unroll in 3-launch down GEMV for ``rows``."""
+    return 1 if int(rows) <= hc_verify_q8_nr2_max_rows() else 0
 
 
 def _fused_l2_lanes_per_col(lowrank: int) -> int:
@@ -813,7 +842,7 @@ def hc_verify_q8_supported(
     """Return True when the multi-row 8-bit verify read kernels support this call.
 
     Supports ``hc in (2, 4, 8)``, ``hidden % 64 == 0``, ``lowrank % 64 == 0``,
-    ``1 <= rows <= 15``, and ``dtype in (mx.bfloat16, mx.float16)`` — covering
+    ``1 <= rows <= 16``, and ``dtype in (mx.bfloat16, mx.float16)``, covering
     ``Qwen4-35B-A3B`` ``(4, 2048, 256)``, ``Flash-Next`` ``(4, 2560, 320)``,
     and wider dense variants.
     """
@@ -835,7 +864,7 @@ def hc_verify_q8_supported(
 
 
 @lru_cache(maxsize=None)
-def _fused_l1_kernel(
+def _fused_l1_kernel_cached(
     hc: int,
     hidden: int,
     lowrank: int,
@@ -843,10 +872,10 @@ def _fused_l1_kernel(
     eps_lit: str,
     pending: bool,
     has_inject: bool,
+    nr: int,
 ):
     hcd = hc * hidden
     n_total = lowrank + (hc if has_inject else 0)
-    nr = _fused_l1_nr(rows)
     header = (
         _HEADER
         + f"constant constexpr int HC = {hc};\n"
@@ -858,7 +887,7 @@ def _fused_l1_kernel(
         + f"constant constexpr int ROWS = {rows};\n"
         + f"constant constexpr float INV_HC = {1.0 / hc!r}f;\n"
         + f"constant constexpr float NORM_EPS = {eps_lit};\n"
-        + f"#define NR {nr}\n"
+        + f"#define NR {int(nr)}\n"
         + f"#define HC_PENDING {1 if pending else 0}\n"
         + f"#define HC_HAS_INJECT {1 if has_inject else 0}\n"
     )
@@ -877,7 +906,7 @@ def _fused_l1_kernel(
     return mx.fast.metal_kernel(
         name=(
             f"mtplx_hc_verify_q8_fused_pending_norm_proj_"
-            f"h{hc}_d{hidden}_r{lowrank}_m{rows}_nr{nr}_e{eps_tag}_p{int(pending)}_i{int(has_inject)}"
+            f"h{hc}_d{hidden}_r{lowrank}_m{rows}_nr{int(nr)}_e{eps_tag}_p{int(pending)}_i{int(has_inject)}"
         ),
         input_names=inputs,
         output_names=outputs,
@@ -885,6 +914,26 @@ def _fused_l1_kernel(
         source=_FUSED_L1_SOURCE,
         ensure_row_contiguous=True,
     )
+
+
+def _fused_l1_kernel(
+    hc: int,
+    hidden: int,
+    lowrank: int,
+    rows: int,
+    eps_lit: str,
+    pending: bool,
+    has_inject: bool,
+    nr: Optional[int] = None,
+):
+    eff_nr = _fused_l1_nr(rows) if nr is None else int(nr)
+    return _fused_l1_kernel_cached(
+        hc, hidden, lowrank, rows, eps_lit, pending, has_inject, eff_nr
+    )
+
+
+_fused_l1_kernel.cache_clear = _fused_l1_kernel_cached.cache_clear  # type: ignore[attr-defined]
+_fused_l1_kernel.cache_info = _fused_l1_kernel_cached.cache_info  # type: ignore[attr-defined]
 
 
 @lru_cache(maxsize=None)
@@ -937,10 +986,11 @@ def _norm_kernel(hc: int, hidden: int, eps_lit: str, pending: bool):
 
 
 @lru_cache(maxsize=None)
-def _down_kernel(hc: int, hidden: int, lowrank: int, rows: int, has_inject: bool):
+def _down_kernel_cached(
+    hc: int, hidden: int, lowrank: int, rows: int, has_inject: bool, unroll2: int
+):
     hcd = hc * hidden
     n_total = lowrank + (hc if has_inject else 0)
-    unroll2 = 1 if rows <= 4 else 0
     header = (
         _HEADER
         + f"constant constexpr int HC = {hc};\n"
@@ -952,17 +1002,36 @@ def _down_kernel(hc: int, hidden: int, lowrank: int, rows: int, has_inject: bool
         + f"constant constexpr float INV_HC = {1.0 / hc!r}f;\n"
         + f"#define SG_PER_TG {_DOWN_SG_PER_TG}\n"
         + f"#define HC_HAS_INJECT {1 if has_inject else 0}\n"
-        + f"#define HC_DOWN_UNROLL2 {unroll2}\n"
+        + f"#define HC_DOWN_UNROLL2 {int(unroll2)}\n"
     )
     outputs = ["small_out", "inject_out"] if has_inject else ["small_out"]
     return mx.fast.metal_kernel(
-        name=f"mtplx_hc_verify_q8_down_h{hc}_d{hidden}_r{lowrank}_m{rows}_i{int(has_inject)}",
+        name=(
+            f"mtplx_hc_verify_q8_down_h{hc}_d{hidden}_r{lowrank}_"
+            f"m{rows}_u{int(unroll2)}_i{int(has_inject)}"
+        ),
         input_names=["normed", "w1_q", "w1_s", "w1_b"],
         output_names=outputs,
         header=header,
         source=_DOWN_SOURCE,
         ensure_row_contiguous=True,
     )
+
+
+def _down_kernel(
+    hc: int,
+    hidden: int,
+    lowrank: int,
+    rows: int,
+    has_inject: bool,
+    unroll2: Optional[int] = None,
+):
+    eff_u2 = _down_unroll2(rows) if unroll2 is None else int(bool(unroll2))
+    return _down_kernel_cached(hc, hidden, lowrank, rows, has_inject, eff_u2)
+
+
+_down_kernel.cache_clear = _down_kernel_cached.cache_clear  # type: ignore[attr-defined]
+_down_kernel.cache_info = _down_kernel_cached.cache_info  # type: ignore[attr-defined]
 
 
 @lru_cache(maxsize=None)
@@ -1267,7 +1336,7 @@ def _run_verify_q8_2launch(
     n_tgs = (n_total + nr - 1) // nr
     l1_threads = hc * 32
 
-    kl1 = _fused_l1_kernel(hc, hidden, lowrank, rows, eps_lit, pending, has_inject)
+    kl1 = _fused_l1_kernel(hc, hidden, lowrank, rows, eps_lit, pending, has_inject, nr=nr)
     l1_inputs = [x_2d, gamma, w1_q, w1_s, w1_b]
     if pending:
         assert pending_block_out is not None and pending_inject is not None
@@ -1381,7 +1450,8 @@ def _run_verify_q8_3launch(
     # Kernel 2: Multi-row 8-bit affine Down (+ optional Inject) GEMV
     n_total = lowrank + (hc if has_inject else 0)
     down_threads = _DOWN_SG_PER_TG * 32
-    kdown = _down_kernel(hc, hidden, lowrank, rows, has_inject)
+    unroll2 = _down_unroll2(rows)
+    kdown = _down_kernel(hc, hidden, lowrank, rows, has_inject, unroll2=unroll2)
     if has_inject:
         small_2d, inject_2d = kdown(
             inputs=[normed_2d, w1_q, w1_s, w1_b],
@@ -1483,7 +1553,12 @@ def _run_verify_q8(
     x_2d = hyper.reshape((rows, hcd))
     eps_lit = _eps_literal(eps)
 
-    fused = hc_verify_q8_2launch_enabled() if use_2launch is None else bool(use_2launch)
+    if use_2launch is None:
+        raw_2l = os.environ.get(ENV_2LAUNCH, "").strip()
+        # 2-launch wins at M <= 4; 3-launch saves ~0.8-1.0 ms/rd at M >= 6 on 81x reads.
+        fused = hc_verify_q8_2launch_enabled() if raw_2l else (rows <= 4)
+    else:
+        fused = bool(use_2launch)
     if fused:
         return _run_verify_q8_2launch(
             x_2d,
@@ -1532,7 +1607,7 @@ def hc_verify_read_q8(
     pending_inject: Optional[mx.array] = None,
     use_2launch: Optional[bool] = None,
 ) -> tuple[mx.array, mx.array, mx.array]:
-    """Multi-row (M=1..15) 8-bit affine hyper-connection verify read.
+    """Multi-row (M=1..16) 8-bit affine hyper-connection verify read.
 
     Uses the 2-launch fused path automatically (``MTPLX_QWEN4_HC_VERIFY_Q8_2LAUNCH=1``
     by default), with clean fallback to the 3-launch path when disabled or via
@@ -1540,7 +1615,7 @@ def hc_verify_read_q8(
 
     Args:
         hyper: ``[..., HC * D]`` stream tensor in ``bfloat16`` or ``float16``
-            with ``1 <= prod(shape[:-1]) <= 15``.
+            with ``1 <= prod(shape[:-1]) <= 16``.
         norm_w: ``[HC * D]`` grouped RMSNorm gamma weights.
         pack: 6-tuple ``(w1_q, w1_s, w1_b, w2_q, w2_s, w2_b)`` from
             :func:`prepare_q8_verify_pack` (or :func:`prepare_v3_pack`).
@@ -1587,7 +1662,7 @@ def hc_final_mix_q8(
     pending_inject: Optional[mx.array] = None,
     use_2launch: Optional[bool] = None,
 ) -> mx.array:
-    """Multi-row (M=1..15) 8-bit affine final mixer read (``use_combine=False``).
+    """Multi-row (M=1..16) 8-bit affine final mixer read (``use_combine=False``).
 
     Matches ``GatedResidual(use_combine=False)`` without computing inject gates.
     Accepts either a mixer pack (``w1_q.shape[0] == lowrank``) or a full pack
@@ -1614,7 +1689,9 @@ def hc_final_mix_q8(
 
 __all__ = [
     "BITS",
+    "DEFAULT_NR2_MAX_ROWS",
     "ENV_2LAUNCH",
+    "ENV_NR2_MAX_ROWS",
     "ENV_OPT_IN",
     "GROUP_SIZE",
     "MAX_ROWS",
@@ -1623,6 +1700,7 @@ __all__ = [
     "SUPPORTED_HC",
     "hc_final_mix_q8",
     "hc_verify_q8_2launch_enabled",
+    "hc_verify_q8_nr2_max_rows",
     "hc_verify_q8_requant_enabled",
     "hc_verify_q8_supported",
     "hc_verify_read_q8",

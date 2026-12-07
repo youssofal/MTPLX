@@ -686,11 +686,9 @@ class RuntimeContract:
             ).to_dict()
         runtime_env_overrides = None
         if data.get("runtime_env_overrides") is not None:
-            from mtplx.profiles import normalize_runtime_env_overrides
+            from mtplx.profiles import runtime_env_overrides_from_contract
 
-            runtime_env_overrides = normalize_runtime_env_overrides(
-                data.get("runtime_env_overrides")
-            )
+            runtime_env_overrides = runtime_env_overrides_from_contract(data)
         return cls(
             mtplx_version=str(data["mtplx_version"]),
             arch_id=str(data["arch_id"]),

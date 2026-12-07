@@ -1170,13 +1170,14 @@ def _validate_block_contract(block: Any, *, index: int) -> _packing.ExpertPackin
     dtype = getattr(getattr(block.gate, "scales", None), "dtype", mx.bfloat16)
     if dtype not in _STREAM_DTYPES:
         dtype = mx.bfloat16
-    if type(block.switch_mlp) is not _FusedGateUpSwitchGLU:
-        raise ValueError(f"{label} lacks exact routed fused GU owner")
-    if (
-        str(getattr(block.switch_mlp, "mode", "affine")) != "affine"
-        or str(getattr(block.switch_mlp.down_proj, "mode", "affine")) != "affine"
-    ):
+    routed_mod = block.switch_mlp
+    gu_mode = str(getattr(getattr(routed_mod, "gate_proj", routed_mod), "mode", "affine"))
+    up_mode = str(getattr(getattr(routed_mod, "up_proj", routed_mod), "mode", "affine"))
+    dn_mode = str(getattr(getattr(routed_mod, "down_proj", routed_mod), "mode", "affine"))
+    if gu_mode != "affine" or up_mode != "affine" or dn_mode != "affine":
         raise ValueError(f"{label} uses non-affine routed mode (served by moe_grouped_verify)")
+    if type(routed_mod) is not _FusedGateUpSwitchGLU:
+        raise ValueError(f"{label} lacks exact routed fused GU owner")
     if type(block.shared_expert) is not _FusedGateUpMLP:
         raise ValueError(f"{label} lacks exact shared fused GU owner")
     try:

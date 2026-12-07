@@ -72,6 +72,7 @@ Supported architectures and packings:
 from __future__ import annotations
 
 from functools import lru_cache
+import os
 from typing import Any, NamedTuple, Optional
 
 import mlx.core as mx
@@ -6038,6 +6039,8 @@ def forward(
     context: Optional[str] = None,
     down_mode: str = "auto",
     use_one_expert_view: bool = True,
+    allow_staged_nax: bool = True,
+    force_staged_nax: bool = False,
 ) -> mx.array:
     """Run an MoE block (plus optional hyper-connection residual write).
 
@@ -6173,6 +6176,134 @@ def forward(
     resolved = _resolve_down_mode(
         chosen or down_mode, rows, packing, geom, dtype, fuse_res_in_down
     )
+
+    # Staged-dequant Metal 4 NAX MoE verify path (Class C, S-Mode or explicit =1,
+    # M >= 9 on Apple M5+ NAX; M <= 8 and lossless stay on exact grouped verify).
+    # Requires an explicit passing per-layer verdict recorded by install().
+    _snax_min_rows = int(os.environ.get("MTPLX_MOE_STAGED_NAX_MIN_ROWS") or 9)
+    _use_snax = False
+    if (
+        allow_staged_nax
+        and (force_staged_nax or bool(getattr(block, "_mtplx_moe_staged_nax_ok", False)))
+        and down_mode == "auto"
+        and rows >= _snax_min_rows
+        and not has_unfused_shared
+    ):
+        from mtplx.kernels import moe_staged_nax as _snax
+
+        if (force_staged_nax and _snax.available() or _snax.enabled()) and _snax.serves(
+            rows,
+            geom.hidden,
+            geom.inter,
+            geom.top_k,
+            routed_mode=packing.routed_mode,
+            routed_bits=packing.routed_bits,
+            routed_group=packing.routed_group,
+            down_mode=packing.eff_routed_down_mode,
+            down_bits=packing.eff_routed_down_bits,
+            down_group=packing.eff_routed_down_group,
+            dtype=dtype,
+        ):
+            _use_snax = True
+
+    if _use_snax:
+        from mtplx.kernels import moe_staged_nax as _snax
+
+        shared_h = None
+        if has_shared and sgate_pack is not None and sgu_pack is not None and geom.shared_inter > 0:
+            logits, shared_logits, shared_h = route_logits_shared(
+                flat_x,
+                router_pack,
+                sgate_pack,
+                sgu_pack,
+                silu_tbl,
+                packing=packing,
+                geom=geom,
+            )
+        else:
+            logits, shared_logits = route_logits(
+                flat_x, router_pack, sgate_pack, packing=packing, geom=geom
+            )
+            if has_shared and sgu_pack is not None:
+                s_gu = mx.quantized_matmul(
+                    flat_x,
+                    sgu_pack[0],
+                    sgu_pack[1],
+                    sgu_pack[2],
+                    transpose=True,
+                    group_size=packing.shared_group,
+                    bits=packing.shared_bits,
+                )
+                sg_part, su_part = mx.split(s_gu, 2, axis=-1)
+                sg_f = sg_part.astype(mx.float32)
+                shared_h = ((sg_f * mx.sigmoid(sg_f)) * su_part.astype(mx.float32)).astype(dtype)
+
+        expert_ids, route_scores, shared_factor, groups = route_tail_grouped(
+            logits,
+            shared_logits,
+            gate_tbl if has_shared else None,
+            top_k=geom.top_k,
+            norm_topk_prob=geom.norm_topk_prob,
+        )
+        x_in = (
+            _snax.fwht32_prerotate_rows(flat_x, rgu_signs, out_dtype=mx.float16)
+            if (packing.routed_mode == "lut4_lm" and packing.routed_h32)
+            else flat_x
+        )
+        cm = 2
+        h_grouped = _snax.moe_staged_nax_gate_up_glu(
+            x_in,
+            rgu_pack[0],
+            rgu_pack[1],
+            rgu_pack[2],
+            groups.unique_experts,
+            groups.pair_offsets,
+            groups.pair_indices,
+            groups.num_unique,
+            top_k=geom.top_k,
+            inter=geom.inter,
+            mode=packing.routed_mode,
+            bits=packing.routed_bits,
+            group_size=packing.routed_group,
+            out_h32=bool(packing.eff_routed_down_mode == "lut4_lm" and packing.routed_down_h32),
+            out_h32_signs=rdown_signs if packing.eff_routed_down_mode == "lut4_lm" else None,
+            column_max_rows=cm,
+        )
+        down_buf = _snax.moe_staged_nax_down(
+            h_grouped,
+            rdown_pack[0],
+            rdown_pack[1],
+            rdown_pack[2],
+            groups.unique_experts,
+            groups.pair_offsets,
+            groups.pair_indices,
+            groups.num_unique,
+            route_scores,
+            rows=rows,
+            top_k=geom.top_k,
+            hidden=geom.hidden,
+            mode=packing.eff_routed_down_mode,
+            bits=packing.eff_routed_down_bits,
+            group_size=packing.eff_routed_down_group,
+            out_dtype=dtype,
+            accumulate="grouped_buf",
+            use_int8_nax=False,
+            column_max_rows=cm,
+        )
+        out = reduce_shared_residual(
+            down_buf,
+            route_scores,
+            shared_h if has_shared else None,
+            sdown_pack if has_shared else None,
+            shared_factor if has_shared else None,
+            hyper if fuse_res_in_down else None,
+            inject if fuse_res_in_down else None,
+            shared_bits=packing.shared_bits,
+            shared_group=packing.shared_group,
+        )
+        launch_cuts.engaged(CUT)
+        launch_cuts.engaged("moe_staged_nax")
+        return out if has_residual else out.reshape(*x.shape)
 
     # Launch 1: high-occupancy router logits (+ optional shared_expert_gate logit).
     logits, shared_logits = route_logits(
@@ -6585,6 +6716,10 @@ def install(
             packing = packing_of(block)
             geom = geometry_of(block, layer=layer)
             dtype = _stream_dtype_of(block)
+            snax_probed = False
+            snax_ok = True
+            snax_fail_why: Optional[str] = None
+            setattr(block, "_mtplx_moe_staged_nax_ok", False)
             for m in rows:
                 keys = mx.random.split(mx.random.key(6100 + index * 19 + int(m)), 3)
                 x = (mx.random.normal((1, int(m), geom.hidden), key=keys[0]) * 2.0).astype(dtype)
@@ -6605,7 +6740,15 @@ def install(
                         )
                     got = _run_in_context(
                         launch_cuts.COMPILED,
-                        lambda a, b, c: forward(block, a, b, c, context=launch_cuts.COMPILED, down_mode=down_mode),
+                        lambda a, b, c: forward(
+                            block,
+                            a,
+                            b,
+                            c,
+                            context=launch_cuts.COMPILED,
+                            down_mode=down_mode,
+                            allow_staged_nax=False,
+                        ),
                         x, hyper, inject,
                     )
                     if packing.has_lut4:
@@ -6619,8 +6762,53 @@ def install(
                 except Exception as exc:  # noqa: BLE001
                     why = f"{type(exc).__name__}: {exc}"
                     break
+                if down_mode == "auto" and snax_ok:
+                    try:
+                        from mtplx.kernels import moe_staged_nax as _snax
+
+                        _snax_min = int(os.environ.get("MTPLX_MOE_STAGED_NAX_MIN_ROWS") or 9)
+                        if int(m) >= _snax_min and _snax.available() and _snax.serves(
+                            int(m),
+                            geom.hidden,
+                            geom.inter,
+                            geom.top_k,
+                            routed_mode=packing.routed_mode,
+                            routed_bits=packing.routed_bits,
+                            routed_group=packing.routed_group,
+                            down_mode=packing.eff_routed_down_mode,
+                            down_bits=packing.eff_routed_down_bits,
+                            down_group=packing.eff_routed_down_group,
+                            dtype=dtype,
+                        ):
+                            snax_probed = True
+                            got_snax = _run_in_context(
+                                launch_cuts.COMPILED,
+                                lambda a, b, c: forward(
+                                    block,
+                                    a,
+                                    b,
+                                    c,
+                                    context=launch_cuts.COMPILED,
+                                    down_mode=down_mode,
+                                    allow_staged_nax=True,
+                                    force_staged_nax=True,
+                                ),
+                                x, hyper, inject,
+                            )
+                            snax_err = _lut4_outputs_close(want, got_snax, dtype)
+                            if snax_err is not None:
+                                snax_ok = False
+                                snax_fail_why = f"staged_nax mismatch at M={m}: {snax_err}"
+                    except Exception as exc:  # noqa: BLE001
+                        snax_ok = False
+                        snax_fail_why = f"staged_nax probe {type(exc).__name__}: {exc}"
         if why is None:
             setattr(block, _ATTR, tuple(int(m) for m in rows))
+            setattr(block, "_mtplx_moe_staged_nax_ok", bool(snax_probed and snax_ok))
+            if snax_fail_why is not None:
+                sdecl = report.setdefault("staged_nax_declined", {})
+                sdecl[snax_fail_why] = sdecl.get(snax_fail_why, 0) + 1
+                launch_cuts.declined(CUT, snax_fail_why, at_install=True)
             setattr(block, _PACKING_ATTR, packing)
             setattr(block, _GEOM_ATTR, geom)
             setattr(block, _DTYPE_ATTR, dtype)

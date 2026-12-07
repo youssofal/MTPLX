@@ -921,8 +921,8 @@ def test_gpu_hc_verify_read_qualified_widths_and_honest_decline_above_15(
 ) -> None:
     from mtplx.nax_detect import gpu_architecture
 
-    assert hc_verify_read.MAX_ROWS == 15
-    assert hc_verify_read.EAGER_MAX_ROWS == 15
+    assert hc_verify_read.MAX_ROWS == 16
+    assert hc_verify_read.EAGER_MAX_ROWS == 16
 
     args = SimpleNamespace(hc_count=4, hidden_size=2560, hc_lowrank=320, rms_norm_eps=1e-6)
     hcd = args.hc_count * args.hidden_size
