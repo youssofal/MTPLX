@@ -2730,7 +2730,7 @@ class SparseMoeBlock(_Qwen3NextSparseMoeBlock):
         from mtplx.kernels import v3_affine_panel as _v3_ap
 
         for proj in (gate_p, up_p, down_p):
-            if hasattr(proj, "hadamard_in_signs"):
+            if hasattr(proj, "hadamard_in_signs") or hasattr(proj, "lut4_weight"):
                 return None
             if getattr(proj, "mode", "affine") != "affine":
                 return None
@@ -2816,6 +2816,8 @@ class SparseMoeBlock(_Qwen3NextSparseMoeBlock):
             and x.size == x.shape[-1]  # B*S == 1
             and _fused_moe_decode_enabled()
             and isinstance(sw, _FusedGateUpSwitchGLU)
+            and getattr(sw, "mode", "affine") == "affine"
+            and getattr(sw.down_proj, "mode", "affine") == "affine"
             and sw.bits == 4
             and getattr(sw.down_proj, "bits", None) == 4
             and getattr(sw.down_proj, "group_size", None) is not None
@@ -2859,6 +2861,8 @@ class SparseMoeBlock(_Qwen3NextSparseMoeBlock):
             and x.size == x.shape[-2] * x.shape[-1]  # B == 1
             and _fused_moe_verify_enabled()
             and isinstance(sw, _FusedGateUpSwitchGLU)
+            and getattr(sw, "mode", "affine") == "affine"
+            and getattr(sw.down_proj, "mode", "affine") == "affine"
             and sw.bits == 4
             and getattr(sw.down_proj, "bits", None) == 4
             and getattr(sw.down_proj, "group_size", None) is not None
@@ -3047,7 +3051,12 @@ def _preweighted_moe_applies(
         return False
     if "bias" in sw.down_proj:
         return False
-    if sw.mode != "affine" or sw.bits not in (4, 8) or sw.group_size not in (32, 64, 128):
+    if (
+        sw.mode != "affine"
+        or getattr(sw.down_proj, "mode", "affine") != "affine"
+        or sw.bits not in (4, 8)
+        or sw.group_size not in (32, 64, 128)
+    ):
         return False
     if x.dtype not in (mx.bfloat16, mx.float16):
         return False
@@ -3095,35 +3104,409 @@ def _moe_prefill_combine_applies(block, x: mx.array) -> bool:
     return _moe_prefill_combine_enabled()
 
 
+_LM4_MAG_EXACT: tuple[float, ...] = (
+    0.12841796875,
+    0.387939453125,
+    0.65673828125,
+    0.9423828125,
+    1.255859375,
+    1.6181640625,
+    2.068359375,
+    2.732421875,
+)
+_LUT4_SUPPORTED_GROUPS: tuple[int, ...] = (32, 64)
+_LUT4_WEIGHT_KEY = "lut4_weight"
+_LUT4_SIGNS_KEY = "hadamard_in_signs"
+
+
+def _validate_lut4_signs(signs: mx.array, expected_dim: int, label: str) -> bytes:
+    """Validate 1D ``int8`` ``{-1, +1}`` Hadamard sign vector and return its raw bytes."""
+    import numpy as np
+
+    if signs.dtype != mx.int8:
+        raise ValueError(f"{label}: hadamard_in_signs dtype must be int8, got {signs.dtype}")
+    if tuple(int(d) for d in signs.shape) != (int(expected_dim),):
+        raise ValueError(
+            f"{label}: hadamard_in_signs shape {tuple(signs.shape)} != ({int(expected_dim)},)"
+        )
+    with mx.stream(mx.cpu):
+        arr = np.asarray(signs, dtype=np.int8)
+    if not bool(np.all((arr == -1) | (arr == 1))):
+        raise ValueError(f"{label}: hadamard_in_signs must contain strictly {{-1, +1}}")
+    return arr.tobytes()
+
+
+def _assert_lut4_signs_equal(
+    gate_signs: Optional[mx.array],
+    up_signs: Optional[mx.array],
+    expected_dim: int,
+    label: str,
+) -> Optional[mx.array]:
+    """Assert gate_proj and up_proj carry byte-identical ``hadamard_in_signs`` (or both None)."""
+    if (gate_signs is None) != (up_signs is None):
+        raise ValueError(
+            f"{label}: gate_proj and up_proj must both provide or both omit hadamard_in_signs"
+        )
+    if gate_signs is None:
+        return None
+    assert up_signs is not None
+    gb = _validate_lut4_signs(gate_signs, expected_dim, f"{label}.gate_proj")
+    ub = _validate_lut4_signs(up_signs, expected_dim, f"{label}.up_proj")
+    if gb != ub:
+        raise ValueError(
+            f"{label}: gate_proj and up_proj hadamard_in_signs are not byte-identical"
+        )
+    return gate_signs
+
+
+def _lut4_fwht32_f32(
+    x: mx.array, signs: Optional[mx.array], *, sign_mode: str = "pre"
+) -> mx.array:
+    """Exact float32 orthonormal block-32 Sylvester Walsh-Hadamard transform."""
+    y = x.astype(mx.float32)
+    if signs is not None and sign_mode == "pre":
+        y = y * signs.astype(mx.float32)
+    dim = int(y.shape[-1])
+    if dim % 32 != 0:
+        raise ValueError(f"lut4_lm H32 requires last dim divisible by 32, got {dim}")
+    lead = y.shape[:-1]
+    nb = dim // 32
+    y = y.reshape(*lead, nb, 32)
+    stride = 1
+    while stride < 32:
+        y = y.reshape(*lead, nb, 32 // (2 * stride), 2, stride)
+        left, right = y[..., 0, :], y[..., 1, :]
+        y = mx.stack([left + right, left - right], axis=-2).reshape(*lead, nb, 32)
+        stride *= 2
+    y = y.reshape(x.shape) * (1.0 / math.sqrt(32.0))
+    if signs is not None and sign_mode == "post":
+        y = y * signs.astype(mx.float32)
+    return y
+
+
+def _lut4_dequant_f32(
+    lut4_weight: mx.array,
+    scales: mx.array,
+    group_size: int,
+    *,
+    signs: Optional[mx.array] = None,
+    hadamard_block: int = 0,
+    unrotate: bool = False,
+) -> mx.array:
+    """Exact float32 dequantizer for ``lut4_lm`` matching Seam 4B bit-for-bit."""
+    mag = mx.array(_LM4_MAG_EXACT, dtype=mx.float16).astype(mx.float32)
+    lut = mx.concatenate([mag, -mag], axis=0)
+    shifts = mx.arange(0, 32, 4, dtype=mx.uint32)
+    codes = ((lut4_weight[..., None] >> shifts) & mx.array(0xF, dtype=mx.uint32)).astype(mx.int32)
+    lead = lut4_weight.shape[:-1]
+    k = int(lut4_weight.shape[-1]) * 8
+    gs = int(group_size)
+    w_rot = (
+        mx.take(lut, codes.reshape(*lead, k), axis=0).reshape(*lead, k // gs, gs)
+        * scales.astype(mx.float32)[..., None]
+    ).reshape(*lead, k)
+    if unrotate and int(hadamard_block) == 32:
+        return _lut4_fwht32_f32(w_rot, signs, sign_mode="post")
+    return w_rot
+
+
+def _lut4_indexed_mm_ref(
+    x_2d: mx.array,
+    lut4_weight: mx.array,
+    scales: mx.array,
+    idx_1d: mx.array,
+    *,
+    group_size: int,
+    signs: Optional[mx.array],
+    hadamard_block: int,
+    sign_mode: str,
+    row_map: Optional[mx.array] = None,
+    expert_chunk: int = 8,
+) -> mx.array:
+    """Bounded-memory exact float32 ``lut4_lm`` expert gather-matmul (never calls mx.gather_qmm)."""
+    if int(hadamard_block) == 32:
+        if str(sign_mode) != "pre":
+            raise ValueError(f"lut4_lm requires sign_mode='pre', got {sign_mode!r}")
+        x_rot = _lut4_fwht32_f32(x_2d, signs, sign_mode="pre")
+    else:
+        x_rot = x_2d.astype(mx.float32)
+    eids = [int(v) for v in idx_1d.tolist()]
+    rmap = [int(v) for v in row_map.tolist()] if row_map is not None else list(range(len(eids)))
+    out_dim = int(lut4_weight.shape[1])
+    if not eids:
+        return mx.zeros((0, out_dim), dtype=x_2d.dtype)
+    by_expert: dict[int, list[int]] = {}
+    for pos, e in enumerate(eids):
+        by_expert.setdefault(e, []).append(pos)
+    uniq = sorted(by_expert.keys())
+    out_rows: list[Optional[mx.array]] = [None] * len(eids)
+    for c0 in range(0, len(uniq), expert_chunk):
+        sub = uniq[c0 : c0 + expert_chunk]
+        u_idx = mx.array(sub, dtype=mx.int32)
+        w_sub = _lut4_dequant_f32(lut4_weight[u_idx], scales[u_idx], int(group_size))
+        for li, e in enumerate(sub):
+            ps = by_expert[e]
+            toks = mx.array([rmap[p] for p in ps], dtype=mx.int32)
+            yp = (x_rot[toks] @ w_sub[li].T).astype(x_2d.dtype)
+            for j, p in enumerate(ps):
+                out_rows[p] = yp[j]
+    return mx.stack(out_rows, axis=0)
+
+
+class Lut4SwitchLinear(nn.Module):
+    """Scale-only Gaussian Lloyd-Max 4-bit (``lut4_lm``) routed SwitchLinear.
+
+    Honors the Seam 4B distinct-key contract: stores packed ``uint32`` codes
+    under ``lut4_weight`` (NEVER ``weight``), strictly non-negative FP16/BF16
+    ``scales``, NO ``biases`` (``biases = None``), and optional ``int8``
+    ``hadamard_in_signs`` (``Q = H_32 D_s``, ``sign_mode = "pre"``). Any affine
+    loader or helper probing ``.weight`` fails loudly with ``AttributeError``.
+    """
+
+    def __init__(
+        self,
+        input_dims: int,
+        output_dims: int,
+        num_experts: int,
+        *,
+        group_size: int = 32,
+        scale_dtype: mx.Dtype = mx.float16,
+        hadamard_block: int = 32,
+        sign_mode: str = "pre",
+        has_signs: bool = True,
+        lut4_weight: Optional[mx.array] = None,
+        scales: Optional[mx.array] = None,
+        hadamard_in_signs: Optional[mx.array] = None,
+    ):
+        super().__init__()
+        in_d, out_d, n_exp = int(input_dims), int(output_dims), int(num_experts)
+        gs = int(group_size)
+        hb = int(hadamard_block)
+        if gs not in _LUT4_SUPPORTED_GROUPS:
+            raise ValueError(f"Lut4SwitchLinear unsupported group_size={gs}; want {_LUT4_SUPPORTED_GROUPS}")
+        if in_d <= 0 or in_d % gs != 0 or in_d % 8 != 0:
+            raise ValueError(f"Lut4SwitchLinear input_dims={in_d} incompatible with group_size={gs}")
+        if hb not in (0, 32):
+            raise ValueError(f"Lut4SwitchLinear unsupported hadamard_block={hb}; want 0 or 32")
+        if hb == 32 and in_d % 32 != 0:
+            raise ValueError(f"Lut4SwitchLinear input_dims={in_d} not divisible by 32 for H32")
+        if str(sign_mode) != "pre":
+            raise ValueError(f"Lut4SwitchLinear unsupported sign_mode={sign_mode!r}; want 'pre'")
+        if scale_dtype not in (mx.float16, mx.bfloat16):
+            raise ValueError(f"Lut4SwitchLinear scale_dtype={scale_dtype} must be float16 or bfloat16")
+
+        self.input_dims = in_d
+        self.output_dims = out_d
+        self.num_experts = n_exp
+        self.bits = 4
+        self.group_size = gs
+        self.mode = "lut4_lm"
+        self.hadamard_block = hb
+        self.sign_mode = str(sign_mode)
+        self.weight_key = _LUT4_WEIGHT_KEY
+        self.biases = None
+
+        self.lut4_weight = (
+            lut4_weight
+            if lut4_weight is not None
+            else mx.zeros((n_exp, out_d, in_d // 8), dtype=mx.uint32)
+        )
+        self.scales = (
+            scales
+            if scales is not None
+            else mx.zeros((n_exp, out_d, in_d // gs), dtype=scale_dtype)
+        )
+        if hadamard_in_signs is not None:
+            if hb != 32:
+                raise ValueError("Lut4SwitchLinear cannot hold hadamard_in_signs when hadamard_block=0")
+            self.hadamard_in_signs: Optional[mx.array] = hadamard_in_signs
+        elif has_signs and hb == 32:
+            self.hadamard_in_signs = mx.ones((in_d,), dtype=mx.int8)
+        else:
+            self.hadamard_in_signs = None
+
+    def to_quantized(
+        self,
+        group_size: Optional[int] = None,
+        bits: Optional[int] = None,
+        mode: str = "lut4_lm",
+        **kwargs: Any,
+    ) -> "Lut4SwitchLinear":
+        """Idempotent hook for ``mlx.nn.quantize`` when ``config.json`` carries ``lut4_lm`` metadata."""
+        if str(mode) != "lut4_lm":
+            raise ValueError(f"Lut4SwitchLinear refuses re-quantization to mode={mode!r}")
+        if bits is not None and int(bits) != 4:
+            raise ValueError(f"Lut4SwitchLinear requires bits=4, got {bits!r}")
+        if group_size is not None and int(group_size) != self.group_size:
+            raise ValueError(
+                f"Lut4SwitchLinear group_size mismatch: module={self.group_size}, config={group_size}"
+            )
+        wkey = kwargs.get("weight_key", _LUT4_WEIGHT_KEY)
+        if str(wkey) != _LUT4_WEIGHT_KEY:
+            raise ValueError(f"Lut4SwitchLinear requires weight_key='lut4_weight', got {wkey!r}")
+        hb = kwargs.get("hadamard_block", self.hadamard_block)
+        if int(hb) not in (0, 32):
+            raise ValueError(f"Lut4SwitchLinear unsupported hadamard_block={hb!r}")
+        sm = kwargs.get("sign_mode", self.sign_mode)
+        if str(sm) != "pre":
+            raise ValueError(f"Lut4SwitchLinear requires sign_mode='pre', got {sm!r}")
+        return self
+
+    def dequantize_experts(
+        self,
+        expert_indices: Optional[mx.array] = None,
+        *,
+        unrotate: bool = False,
+    ) -> mx.array:
+        """Return exact float32 dequantized expert weights (optionally unrotated)."""
+        w = self.lut4_weight if expert_indices is None else self.lut4_weight[expert_indices]
+        s = self.scales if expert_indices is None else self.scales[expert_indices]
+        return _lut4_dequant_f32(
+            w,
+            s,
+            self.group_size,
+            signs=self.hadamard_in_signs,
+            hadamard_block=self.hadamard_block,
+            unrotate=unrotate,
+        )
+
+    def __call__(self, x: mx.array, indices: mx.array, sorted_indices: bool = False) -> mx.array:
+        """Execute routed projection via native Metal ``prefill_moe_tiles`` (never ``mx.gather_qmm``)."""
+        from mtplx.kernels import prefill_moe_tiles
+
+        on_gpu = _is_gpu_metal_context()
+        aligned = (
+            self.output_dims % prefill_moe_tiles.BN == 0
+            and self.input_dims % prefill_moe_tiles.BK == 0
+            and x.dtype in (mx.float16, mx.bfloat16)
+        )
+        if sorted_indices:
+            if on_gpu and aligned:
+                idx_u32 = indices.astype(mx.uint32) if indices.dtype != mx.uint32 else indices
+                x3 = x.reshape(int(idx_u32.shape[0]), 1, self.input_dims)
+                y = prefill_moe_tiles.switch_down(self, x3, idx_u32)
+                if y is None:
+                    raise RuntimeError(
+                        "Lut4SwitchLinear failed to dispatch prefill_moe_tiles; refusing affine fallback"
+                    )
+                return y.reshape(*x.shape[:-1], self.output_dims)
+            y2 = _lut4_indexed_mm_ref(
+                x.reshape(-1, self.input_dims),
+                self.lut4_weight,
+                self.scales,
+                indices.reshape(-1),
+                group_size=self.group_size,
+                signs=self.hadamard_in_signs,
+                hadamard_block=self.hadamard_block,
+                sign_mode=self.sign_mode,
+            )
+            return y2.reshape(*x.shape[:-1], self.output_dims)
+
+        if on_gpu and aligned:
+            from mlx_lm.models.switch_layers import _scatter_unsort
+
+            tokens, row_map, idx_u32, inv_order = moe_sorted_gather.sort_rows(x, indices)
+            y = prefill_moe_tiles.down(
+                tokens,
+                self.lut4_weight,
+                self.scales,
+                None,
+                idx_u32,
+                group_size=self.group_size,
+                bits=4,
+                mode="lut4_lm",
+                row_map=row_map,
+                signs=self.hadamard_in_signs,
+                hadamard_block=self.hadamard_block,
+                sign_mode=self.sign_mode,
+            )
+            if y is None:
+                raise RuntimeError(
+                    "Lut4SwitchLinear failed to dispatch prefill_moe_tiles (unsorted); refusing affine fallback"
+                )
+            return _scatter_unsort(y, inv_order, indices.shape)
+
+        flat_idx = indices.reshape(-1)
+        x_flat = x.reshape(-1, self.input_dims)
+        if int(x_flat.shape[0]) == int(flat_idx.shape[0]):
+            rmap = None
+        else:
+            k_rep = int(flat_idx.shape[0]) // int(x_flat.shape[0])
+            rmap = mx.repeat(mx.arange(int(x_flat.shape[0]), dtype=mx.uint32), k_rep)
+        y2 = _lut4_indexed_mm_ref(
+            x_flat,
+            self.lut4_weight,
+            self.scales,
+            flat_idx,
+            group_size=self.group_size,
+            signs=self.hadamard_in_signs,
+            hadamard_block=self.hadamard_block,
+            sign_mode=self.sign_mode,
+            row_map=rmap,
+        )
+        return y2.reshape(*indices.shape, 1, self.output_dims)
+
+
 class _FusedGateUpSwitchGLU(nn.Module):
     """SwitchGLU with gate_proj and up_proj concatenated into ONE
     gather_qmm (N=2*moe_intermediate) for the small-M decode/verify regime.
 
-    Rationale (2026-08-26 attribution campaign): at qL=1 the MoE runs three
-    gather_qmm dispatches per layer at N=640 — grids too small to fill the
-    M5's 40 cores. Concatenating gate+up along the output-rows axis halves
-    the large dispatches and doubles rows in flight. Per-row dot products
-    are unchanged, so results match the split path up to within-row
-    accumulation order. Large-M (prefill) calls fall through to the original
-    SwitchGLU, keeping its expert-sorted access pattern."""
+    Supports both ``mode="affine"`` (``gu_weight``, ``gu_scales``, ``gu_biases``)
+    and ``mode="lut4_lm"`` (distinct ``gu_lut4_weight`` without ``gu_weight``,
+    ``gu_scales``, ``gu_biases=None``, optional shared ``gu_hadamard_in_signs``).
+    """
 
-    def __init__(self, down_proj, gu_weight, gu_scales, gu_biases, group_size, bits, mode):
+    def __init__(
+        self,
+        down_proj,
+        gu_weight,
+        gu_scales,
+        gu_biases,
+        group_size,
+        bits,
+        mode,
+        *,
+        gu_hadamard_in_signs: Optional[mx.array] = None,
+        hadamard_block: int = 0,
+        sign_mode: str = "pre",
+    ):
         super().__init__()
-        self.gu_weight = gu_weight
-        self.gu_scales = gu_scales
-        self.gu_biases = gu_biases
-        self.group_size = group_size
-        self.bits = bits
-        self.mode = mode
+        self.group_size = int(group_size)
+        self.bits = int(bits)
+        self.mode = str(mode)
         self.down_proj = down_proj
+        if self.mode == "lut4_lm":
+            if self.bits != 4 or self.group_size not in _LUT4_SUPPORTED_GROUPS:
+                raise ValueError(
+                    f"lut4_lm _FusedGateUpSwitchGLU invalid bits={self.bits}/group_size={self.group_size}"
+                )
+            if gu_biases is not None:
+                raise ValueError("lut4_lm _FusedGateUpSwitchGLU requires gu_biases=None")
+            hb = int(hadamard_block)
+            if hb not in (0, 32):
+                raise ValueError(f"lut4_lm _FusedGateUpSwitchGLU invalid hadamard_block={hb}")
+            if str(sign_mode) != "pre":
+                raise ValueError(f"lut4_lm _FusedGateUpSwitchGLU invalid sign_mode={sign_mode!r}")
+            if gu_hadamard_in_signs is not None and hb != 32:
+                raise ValueError("lut4_lm _FusedGateUpSwitchGLU has signs with hadamard_block=0")
+            self.gu_lut4_weight = gu_weight
+            self.gu_scales = gu_scales
+            self.gu_biases = None
+            self.gu_hadamard_in_signs = gu_hadamard_in_signs
+            self.hadamard_block = hb
+            self.sign_mode = str(sign_mode)
+        else:
+            self.gu_weight = gu_weight
+            self.gu_scales = gu_scales
+            self.gu_biases = gu_biases
         # Built ONLY at sanitize time with placeholder params that strict
-        # load_weights replaces by the lazily concatenated pack tensors —
-        # the per-projection originals never materialize. A mid-session
-        # module swap cannot reclaim their memory (freed tensors keep their
-        # multi-GB safetensors shard buffers pinned via siblings; measured
-        # +0.31G per fused module straight into a Metal OOM).
+        # load_weights replaces by the lazily concatenated pack tensors.
 
     def _gu(self, x, idx, sorted_indices=False):
+        if self.mode == "lut4_lm":
+            raise RuntimeError(
+                "lut4_lm _FusedGateUpSwitchGLU refused affine gather_qmm path"
+            )
         # Expert-sorted (prefill-width) calls take the sorted-rows guard; the
         # decode and verify widths keep calling MLX directly.
         gather = moe_sorted_gather.gather_qmm if sorted_indices else mx.gather_qmm
@@ -3144,7 +3527,8 @@ class _FusedGateUpSwitchGLU(nn.Module):
     def __call__(self, x, indices) -> mx.array:
         from mlx_lm.models.switch_layers import _scatter_unsort
 
-        if indices.size < 64:
+        has_lut4 = self.mode == "lut4_lm" or str(getattr(self.down_proj, "mode", "affine")) == "lut4_lm"
+        if indices.size < 64 and not has_lut4:
             # Decode and verify widths: unsorted, straight to MLX.
             x = mx.expand_dims(x, (-2, -3))
             gate, up = self._gu(x, indices, sorted_indices=False)
@@ -3180,21 +3564,57 @@ class _FusedGateUpSwitchGLU(nn.Module):
             # Prefill chunks: either product on per-expert tiles when its switch is
             # set (mtplx.kernels.prefill_moe_tiles; None, the shipped call, otherwise).
             h = prefill_moe_tiles.switch_gate_up(self, tokens, row_map, idx)
-        h = h if h is not None else moe_sorted_gather.swiglu_rows(
-            tokens,
-            row_map,
-            self.gu_weight,
-            self.gu_scales,
-            self.gu_biases,
-            idx,
-            group_size=self.group_size,
-            bits=self.bits,
-            mode=self.mode,
-            row_weights=sorted_scores,
-        )
+        if h is None:
+            if self.mode == "lut4_lm":
+                k_dim = int(self.gu_lut4_weight.shape[2]) * 8
+                n_dim = int(self.gu_lut4_weight.shape[1])
+                aligned = (
+                    n_dim % prefill_moe_tiles.BN == 0
+                    and k_dim % prefill_moe_tiles.BK == 0
+                    and tokens.dtype in (mx.float16, mx.bfloat16)
+                )
+                if _is_gpu_metal_context() and aligned:
+                    raise RuntimeError(
+                        "lut4_lm switch_gate_up failed to dispatch prefill_moe_tiles; refusing affine fallback"
+                    )
+                gu_2d = _lut4_indexed_mm_ref(
+                    tokens.reshape(-1, k_dim),
+                    self.gu_lut4_weight,
+                    self.gu_scales,
+                    idx,
+                    group_size=self.group_size,
+                    signs=self.gu_hadamard_in_signs,
+                    hadamard_block=self.hadamard_block,
+                    sign_mode=self.sign_mode,
+                    row_map=row_map,
+                )
+                g_t, u_t = mx.split(gu_2d, 2, axis=-1)
+                h = (nn.silu(g_t) * u_t).reshape(int(idx.shape[0]), 1, n_dim // 2)
+                if sorted_scores is not None:
+                    rw = sorted_scores.reshape(-1, 1, 1)
+                    if sorted_scores.dtype == mx.float32:
+                        h = (h.astype(mx.float32) * rw).astype(tokens.dtype)
+                    else:
+                        h = h * rw
+            else:
+                h = moe_sorted_gather.swiglu_rows(
+                    tokens,
+                    row_map,
+                    self.gu_weight,
+                    self.gu_scales,
+                    self.gu_biases,
+                    idx,
+                    group_size=self.group_size,
+                    bits=self.bits,
+                    mode=self.mode,
+                    row_weights=sorted_scores,
+                )
         y = prefill_moe_tiles.switch_down(self.down_proj, h, idx)
         if y is None:
-            y = moe_sorted_gather.switch_linear(self.down_proj, h, idx, sorted_indices=True)
+            if str(getattr(self.down_proj, "mode", "affine")) == "lut4_lm":
+                y = self.down_proj(h, idx, sorted_indices=True)
+            else:
+                y = moe_sorted_gather.switch_linear(self.down_proj, h, idx, sorted_indices=True)
         return y, inv_order
 
     def sorted_experts(self, x, indices, *, scores: Optional[mx.array] = None):
@@ -4592,7 +5012,157 @@ def _fused_moe_verify_enabled() -> bool:
     return raw in {"1", "true", "yes", "on"}
 
 
-_LAYER_MLP_RE = re.compile(r"^(.*\.layers\.(\d+)\.mlp)\.switch_mlp\.gate_proj\.weight$")
+_LAYER_MLP_RE = re.compile(
+    r"^(.*\.layers\.(\d+)\.mlp)\.switch_mlp\.gate_proj\.(?:weight|lut4_weight)$"
+)
+_LUT4_SWITCH_PROJ_RE = re.compile(
+    r"^(.*\.layers\.(\d+)\.mlp)\.switch_mlp\.(gate_proj|up_proj|down_proj)\.lut4_weight$"
+)
+
+
+def _lut4_meta_for_module(
+    model: Any, mod_key: str, *, has_signs: bool
+) -> tuple[int, str]:
+    """Resolve ``(hadamard_block, sign_mode)`` from model config metadata for ``mod_key``."""
+    args = getattr(model, "args", None)
+    qcfg = getattr(args, "quantization", None)
+    had_cfg = getattr(args, "hadamard", None) or getattr(
+        getattr(getattr(model, "language_model", None), "args", None), "hadamard", None
+    )
+    entry = qcfg.get(mod_key) if isinstance(qcfg, dict) else None
+    if isinstance(entry, dict) and entry.get("mode") == "lut4_lm":
+        hb = int(entry.get("hadamard_block", 32 if has_signs else 0))
+        sm = str(entry.get("sign_mode", "pre"))
+        return hb, sm
+    if isinstance(had_cfg, dict) and had_cfg.get("enabled"):
+        hb = int(had_cfg.get("block_size", 32))
+        sm = str(had_cfg.get("sign_mode", "pre"))
+        return hb, sm
+    return (32 if has_signs else 32), "pre"
+
+
+def _install_lut4_switch_linears(model: Any, weights_map: dict[str, mx.array]) -> int:
+    """Replace any remaining ``switch_mlp.{gate,up,down}_proj`` with ``Lut4SwitchLinear``.
+
+    Runs unconditionally on ``.lut4_weight`` keys (for ``down_proj`` on fused
+    gate+up packs, and for all three projections when ``MTPLX_FUSED_GATE_UP=0``).
+    Fails closed if forbidden ``.weight`` or ``.biases`` keys coexist with
+    ``.lut4_weight``.
+    """
+    installed = 0
+    for key in sorted(list(weights_map.keys())):
+        m = _LUT4_SWITCH_PROJ_RE.match(key)
+        if m is None:
+            continue
+        mlp_prefix, idx_s, proj_name = m.group(1), m.group(2), m.group(3)
+        idx = int(idx_s)
+        mod_key = f"{mlp_prefix}.switch_mlp.{proj_name}"
+        if f"{mod_key}.weight" in weights_map:
+            raise ValueError(f"Forbidden .weight key coexists with .lut4_weight on {mod_key}")
+        if f"{mod_key}.biases" in weights_map:
+            raise ValueError(f"Forbidden .biases key on scale-only lut4_lm module {mod_key}")
+        lw = weights_map[key]
+        sc = weights_map.get(f"{mod_key}.scales")
+        if sc is None:
+            raise ValueError(f"Missing .scales tensor for lut4_lm module {mod_key}")
+        if lw.dtype != mx.uint32 or lw.ndim != 3:
+            raise ValueError(
+                f"{key}: expected 3D uint32 lut4_weight, got {tuple(lw.shape)} {lw.dtype}"
+            )
+        if sc.dtype not in (mx.float16, mx.bfloat16) or sc.ndim != 3:
+            raise ValueError(
+                f"{mod_key}.scales: expected 3D float16/bfloat16, got {tuple(sc.shape)} {sc.dtype}"
+            )
+        n_exp, out_d, packed_k = (int(d) for d in lw.shape)
+        in_d = packed_k * 8
+        if int(sc.shape[0]) != n_exp or int(sc.shape[1]) != out_d or in_d % int(sc.shape[2]) != 0:
+            raise ValueError(
+                f"{mod_key}: incompatible scales shape {tuple(sc.shape)} for lut4_weight {tuple(lw.shape)}"
+            )
+        gs = in_d // int(sc.shape[2])
+        if gs not in _LUT4_SUPPORTED_GROUPS:
+            raise ValueError(f"{mod_key}: unsupported lut4_lm group_size={gs}")
+        signs = weights_map.get(f"{mod_key}.{_LUT4_SIGNS_KEY}")
+        if signs is not None:
+            _validate_lut4_signs(signs, in_d, mod_key)
+        hb, sm = _lut4_meta_for_module(model, mod_key, has_signs=(signs is not None))
+        sw = model.layers[idx].mlp.switch_mlp
+        existing = getattr(sw, proj_name, None)
+        if (
+            isinstance(existing, Lut4SwitchLinear)
+            and existing.input_dims == in_d
+            and existing.output_dims == out_d
+            and existing.num_experts == n_exp
+            and existing.group_size == gs
+            and existing.hadamard_block == hb
+            and (existing.hadamard_in_signs is not None) == (signs is not None)
+        ):
+            continue
+        setattr(
+            sw,
+            proj_name,
+            Lut4SwitchLinear(
+                in_d,
+                out_d,
+                n_exp,
+                group_size=gs,
+                scale_dtype=sc.dtype,
+                hadamard_block=hb,
+                sign_mode=sm,
+                has_signs=(signs is not None),
+            ),
+        )
+        installed += 1
+    return installed
+
+
+def _install_lut4_from_config(model: Any, quant_cfg: dict[str, Any], had_cfg: Any = None) -> int:
+    """Instantiate ``Lut4SwitchLinear`` from ``config.json`` ``quantization`` overrides if not yet swapped."""
+    installed = 0
+    signless_default = bool(isinstance(had_cfg, dict) and had_cfg.get("signless"))
+    for mod_key, entry in sorted(quant_cfg.items()):
+        if not isinstance(entry, dict) or entry.get("mode") != "lut4_lm":
+            continue
+        m = re.match(
+            r"^.*\.layers\.(\d+)\.mlp\.switch_mlp\.(gate_proj|up_proj|down_proj)$",
+            mod_key,
+        )
+        if m is None:
+            continue
+        idx, proj_name = int(m.group(1)), m.group(2)
+        if idx >= len(model.layers):
+            continue
+        sw = model.layers[idx].mlp.switch_mlp
+        if isinstance(sw, _FusedGateUpSwitchGLU) and proj_name in ("gate_proj", "up_proj"):
+            continue
+        cur = getattr(sw, proj_name, None)
+        if cur is None or isinstance(cur, Lut4SwitchLinear):
+            continue
+        w = getattr(cur, "weight", None)
+        if w is None or w.ndim != 3:
+            continue
+        n_exp, out_d, in_d = (int(d) for d in w.shape)
+        gs = int(entry.get("group_size", 32))
+        hb = int(entry.get("hadamard_block", 32))
+        sm = str(entry.get("sign_mode", "pre"))
+        if str(entry.get("weight_key", _LUT4_WEIGHT_KEY)) != _LUT4_WEIGHT_KEY:
+            raise ValueError(f"{mod_key}: invalid weight_key={entry.get('weight_key')!r}")
+        setattr(
+            sw,
+            proj_name,
+            Lut4SwitchLinear(
+                in_d,
+                out_d,
+                n_exp,
+                group_size=gs,
+                scale_dtype=mx.float16,
+                hadamard_block=hb,
+                sign_mode=sm,
+                has_signs=(hb == 32 and not signless_default),
+            ),
+        )
+        installed += 1
+    return installed
 
 
 def _fuse_gate_up_sanitize(model, out: dict) -> dict:
@@ -4602,22 +5172,106 @@ def _fuse_gate_up_sanitize(model, out: dict) -> dict:
     each layer's switch_mlp and shared_expert modules for the fused
     variants (placeholder params), moves the pack tensors into the dict as
     lazy concatenations under the fused names, and drops the per-projection
-    keys. Materialization then only ever builds fused buffers — the split
-    originals never come off the shards. down_proj children keep their
-    stock modules and tree paths, so the quantize predicate and strict
-    load_weights treat them exactly as before."""
-    if not _fused_gate_up_enabled():
+    keys. Supports both affine packs (``.weight``/``.scales``/``.biases``) and
+    ``lut4_lm`` packs (``.lut4_weight``/``.scales`` + shared byte-identical
+    ``.hadamard_in_signs``, NO ``.biases``)."""
+    raw_fuse_env = os.environ.get("MTPLX_FUSED_GATE_UP")
+    explicit_off = (
+        raw_fuse_env is not None
+        and raw_fuse_env.strip().lower() in {"0", "false", "no", "off"}
+    )
+    has_lut4_keys = any(k.endswith(f".{_LUT4_WEIGHT_KEY}") for k in out)
+    if not _fused_gate_up_enabled() and not (has_lut4_keys and not explicit_off):
         return out
     fused = 0
-    layer_hits = [
-        (m.group(1), int(m.group(2)))
-        for m in (_LAYER_MLP_RE.match(k) for k in list(out))
-        if m is not None
-    ]
+    seen_layers: set[tuple[str, int]] = set()
+    layer_hits: list[tuple[str, int]] = []
+    for k in list(out):
+        m = _LAYER_MLP_RE.match(k)
+        if m is not None:
+            pair = (m.group(1), int(m.group(2)))
+            if pair not in seen_layers:
+                seen_layers.add(pair)
+                layer_hits.append(pair)
     for prefix, idx in layer_hits:
         layer = model.layers[idx]
         for sub, cat_axis in (("switch_mlp", 1), ("shared_expert", 0)):
             base = f"{prefix}.{sub}"
+            g_lut = out.get(f"{base}.gate_proj.{_LUT4_WEIGHT_KEY}")
+            u_lut = out.get(f"{base}.up_proj.{_LUT4_WEIGHT_KEY}")
+            if sub == "switch_mlp" and (g_lut is not None or u_lut is not None):
+                if g_lut is None or u_lut is None:
+                    raise ValueError(
+                        f"{base}: gate_proj and up_proj must both use lut4_weight"
+                    )
+                for proj in ("gate_proj", "up_proj"):
+                    if f"{base}.{proj}.weight" in out:
+                        raise ValueError(
+                            f"{base}.{proj}: forbidden .weight key coexists with .lut4_weight"
+                        )
+                    if f"{base}.{proj}.biases" in out:
+                        raise ValueError(
+                            f"{base}.{proj}: forbidden .biases key on scale-only lut4_lm module"
+                        )
+                gs = out.get(f"{base}.gate_proj.scales")
+                us = out.get(f"{base}.up_proj.scales")
+                if gs is None or us is None:
+                    raise ValueError(f"{base}: missing .scales on lut4_lm gate_proj/up_proj")
+                if (
+                    g_lut.dtype != mx.uint32
+                    or u_lut.dtype != mx.uint32
+                    or tuple(g_lut.shape) != tuple(u_lut.shape)
+                    or tuple(gs.shape) != tuple(us.shape)
+                    or gs.dtype != us.dtype
+                    or gs.dtype not in (mx.float16, mx.bfloat16)
+                ):
+                    raise ValueError(
+                        f"{base}: mismatched lut4_lm gate_proj/up_proj tensor shapes or dtypes"
+                    )
+                k_in = int(g_lut.shape[-1]) * 8
+                if k_in % int(gs.shape[-1]) != 0:
+                    raise ValueError(f"{base}: input dim {k_in} not divisible by scales groups {gs.shape[-1]}")
+                group_size = k_in // int(gs.shape[-1])
+                if group_size not in _LUT4_SUPPORTED_GROUPS:
+                    raise ValueError(f"{base}: unsupported lut4_lm group_size={group_size}")
+                g_signs = out.get(f"{base}.gate_proj.{_LUT4_SIGNS_KEY}")
+                u_signs = out.get(f"{base}.up_proj.{_LUT4_SIGNS_KEY}")
+                shared_signs = _assert_lut4_signs_equal(g_signs, u_signs, k_in, base)
+                hb, sm = _lut4_meta_for_module(
+                    model, f"{base}.gate_proj", has_signs=(shared_signs is not None)
+                )
+                mod = getattr(layer.mlp, sub)
+                gu_w = mx.concatenate([g_lut, u_lut], axis=cat_axis)
+                gu_s = mx.concatenate([gs, us], axis=cat_axis)
+                sign_placeholder = (
+                    mx.ones((k_in,), dtype=mx.int8) if shared_signs is not None else None
+                )
+                setattr(
+                    layer.mlp,
+                    sub,
+                    _FusedGateUpSwitchGLU(
+                        mod.down_proj,
+                        mx.zeros(gu_w.shape, dtype=gu_w.dtype),
+                        mx.zeros(gu_s.shape, dtype=gu_s.dtype),
+                        None,
+                        group_size,
+                        4,
+                        "lut4_lm",
+                        gu_hadamard_in_signs=sign_placeholder,
+                        hadamard_block=hb,
+                        sign_mode=sm,
+                    ),
+                )
+                out[f"{base}.gu_lut4_weight"] = gu_w
+                out[f"{base}.gu_scales"] = gu_s
+                if shared_signs is not None:
+                    out[f"{base}.gu_hadamard_in_signs"] = shared_signs
+                for proj in ("gate_proj", "up_proj"):
+                    for part in (_LUT4_WEIGHT_KEY, "scales", _LUT4_SIGNS_KEY):
+                        out.pop(f"{base}.{proj}.{part}", None)
+                fused += 1
+                continue
+
             gw = out.get(f"{base}.gate_proj.weight")
             uw = out.get(f"{base}.up_proj.weight")
             gs = out.get(f"{base}.gate_proj.scales")
@@ -13753,6 +14407,7 @@ class ModelArgs(BaseModelArgs):
     eos_token_id: Union[int, List[int], None] = None
     split_vocab: Optional[Dict[str, Any]] = None
     hadamard: Optional[Dict[str, Any]] = None
+    quantization: Optional[Dict[str, Any]] = None
 
     @classmethod
     def from_dict(cls, params):
@@ -13764,6 +14419,7 @@ class ModelArgs(BaseModelArgs):
                 eos_token_id=raw.get("eos_token_id"),
                 split_vocab=raw.get("split_vocab"),
                 hadamard=raw.get("hadamard"),
+                quantization=raw.get("quantization"),
             )
         return super().from_dict(raw)
 
@@ -13796,11 +14452,28 @@ class Model(nn.Module):
 
     def load_weights(self, file_or_weights, strict: bool = True):
         had_cfg = getattr(self.args, "hadamard", None) or getattr(self.language_model.args, "hadamard", None)
-        if isinstance(had_cfg, dict) and had_cfg.get("enabled") and had_cfg.get("modules"):
+        is_lut4_had = isinstance(had_cfg, dict) and had_cfg.get("mode") == "lut4_lm"
+        if (
+            not is_lut4_had
+            and isinstance(had_cfg, dict)
+            and had_cfg.get("enabled")
+            and had_cfg.get("modules")
+        ):
             from mtplx.quant_hadamard import has_active_hadamard_modules, install_hadamard_wrappers
 
             if has_active_hadamard_modules(had_cfg):
                 install_hadamard_wrappers(self, had_cfg, strict=strict)
+        if isinstance(file_or_weights, dict):
+            _install_lut4_switch_linears(self, file_or_weights)
+        elif isinstance(file_or_weights, (list, tuple)):
+            sw_map = {
+                k: v for k, v in file_or_weights if ".switch_mlp." in k
+            }
+            if sw_map:
+                _install_lut4_switch_linears(self, sw_map)
+        qcfg = getattr(self.args, "quantization", None)
+        if isinstance(qcfg, dict):
+            _install_lut4_from_config(self, qcfg, had_cfg=had_cfg)
         return super().load_weights(file_or_weights, strict=strict)
 
     def __call__(
@@ -14313,7 +14986,13 @@ class Model(nn.Module):
 
         had_cfg = getattr(self.args, "hadamard", None) or getattr(self.language_model.args, "hadamard", None)
         skip_hadamard_fuse = False
-        if isinstance(had_cfg, dict) and had_cfg.get("enabled") and had_cfg.get("modules"):
+        is_lut4_had = isinstance(had_cfg, dict) and had_cfg.get("mode") == "lut4_lm"
+        if (
+            not is_lut4_had
+            and isinstance(had_cfg, dict)
+            and had_cfg.get("enabled")
+            and had_cfg.get("modules")
+        ):
             from mtplx.quant_hadamard import has_active_hadamard_modules
 
             skip_hadamard_fuse = has_active_hadamard_modules(had_cfg)
@@ -14321,6 +15000,9 @@ class Model(nn.Module):
             out = _fuse_gate_up_sanitize(self, out)
             out = _fuse_gdn_in_proj_sanitize(self, out)
             out = _fuse_qsa_qkv_sanitize(self, out)
+        lut4_sw = _install_lut4_switch_linears(self, out)
+        if lut4_sw:
+            print(f"[qwen4_exp] sanitize installed Lut4SwitchLinear: {lut4_sw} modules", flush=True)
 
         # The 51B table never loads as a parameter; sidecar rows are gathered
         # lazily. Materialized shard concat is only accepted for tiny test

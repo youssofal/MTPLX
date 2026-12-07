@@ -213,15 +213,23 @@ def moe_grouped_verify_compatible(
         geom.num_experts,
         geom.top_k,
         rows=int(rows),
-        shared_inter=geom.shared_inter,
+        shared_inter=geom.shared_inter if packing.has_shared else None,
         routed_bits=packing.routed_bits,
         routed_group=packing.routed_group,
         routed_down_bits=packing.eff_routed_down_bits,
         routed_down_group=packing.eff_routed_down_group,
+        routed_mode=packing.routed_mode,
+        routed_down_mode=packing.eff_routed_down_mode,
+        routed_h32=packing.routed_h32,
+        routed_down_h32=packing.routed_down_h32,
         shared_bits=packing.shared_bits,
         shared_group=packing.shared_group,
         router_bits=packing.router_bits,
         router_group=packing.router_group,
+        shared_gate_bits=packing.eff_shared_gate_bits,
+        shared_gate_group=packing.eff_shared_gate_group,
+        has_shared=packing.has_shared,
+        hc_count=geom.hc_count,
         dtype=stream_dtype,
     )
     if not ok:
@@ -1164,6 +1172,11 @@ def _validate_block_contract(block: Any, *, index: int) -> _packing.ExpertPackin
         dtype = mx.bfloat16
     if type(block.switch_mlp) is not _FusedGateUpSwitchGLU:
         raise ValueError(f"{label} lacks exact routed fused GU owner")
+    if (
+        str(getattr(block.switch_mlp, "mode", "affine")) != "affine"
+        or str(getattr(block.switch_mlp.down_proj, "mode", "affine")) != "affine"
+    ):
+        raise ValueError(f"{label} uses non-affine routed mode (served by moe_grouped_verify)")
     if type(block.shared_expert) is not _FusedGateUpMLP:
         raise ValueError(f"{label} lacks exact shared fused GU owner")
     try:
@@ -1260,6 +1273,8 @@ def _block_geometry(block: Any) -> tuple[int, int, int, int]:
 
     switch_mlp = getattr(block, "switch_mlp", None)
     gu_weight = getattr(switch_mlp, "gu_weight", None)
+    if gu_weight is None:
+        gu_weight = getattr(switch_mlp, "gu_lut4_weight", None)
     if (
         gu_weight is None
         or not hasattr(block, "num_experts")

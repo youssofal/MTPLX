@@ -102,6 +102,17 @@ _CHUNK = 4
 
 SUPPORTED_BITS = (4, 8)
 SUPPORTED_GROUPS = (32, 64)
+SUPPORTED_MODES = ("affine", "lut4_lm")
+LM4_MAG_EXACT: tuple[float, ...] = (
+    0.12841796875,
+    0.387939453125,
+    0.65673828125,
+    0.9423828125,
+    1.255859375,
+    1.6181640625,
+    2.068359375,
+    2.732421875,
+)
 
 _ATTR = "_mtplx_moe_grouped_verify"
 _PACKING_ATTR = "_mtplx_moe_grouped_packing"
@@ -128,6 +139,10 @@ class GroupedMoePacking(NamedTuple):
     has_shared: bool = True
     routed_down_bits: Optional[int] = None
     routed_down_group: Optional[int] = None
+    routed_mode: str = "affine"
+    routed_down_mode: str = "affine"
+    routed_h32: bool = False
+    routed_down_h32: bool = False
 
     @property
     def eff_shared_gate_bits(self) -> int:
@@ -144,6 +159,14 @@ class GroupedMoePacking(NamedTuple):
     @property
     def eff_routed_down_group(self) -> int:
         return int(self.routed_group) if self.routed_down_group is None else int(self.routed_down_group)
+
+    @property
+    def eff_routed_down_mode(self) -> str:
+        return str(self.routed_down_mode)
+
+    @property
+    def has_lut4(self) -> bool:
+        return self.routed_mode == "lut4_lm" or self.eff_routed_down_mode == "lut4_lm"
 
 
 BARE_SPEED = GroupedMoePacking(
@@ -199,45 +222,59 @@ def one_expert_view(arr: mx.array) -> mx.array:
     return mx.contiguous(arr)[:1]
 
 
+def _routed_gu_tensors(routed: Any) -> tuple[mx.array, mx.array, Optional[mx.array]]:
+    if str(getattr(routed, "mode", "affine")) == "lut4_lm":
+        return routed.gu_lut4_weight, routed.gu_scales, None
+    return routed.gu_weight, routed.gu_scales, routed.gu_biases
+
+
+def _routed_down_tensors(down_proj: Any) -> tuple[mx.array, mx.array, Optional[mx.array]]:
+    if str(getattr(down_proj, "mode", "affine")) == "lut4_lm":
+        return down_proj.lut4_weight, down_proj.scales, None
+    return down_proj.weight, down_proj.scales, down_proj.biases
+
+
 def _maybe_view1(
-    w: mx.array, s: mx.array, b: mx.array, *, use_one_expert_view: bool = True
-) -> tuple[mx.array, mx.array, mx.array]:
+    w: mx.array, s: mx.array, b: Optional[mx.array], *, use_one_expert_view: bool = True
+) -> tuple[mx.array, mx.array, Optional[mx.array]]:
     if not use_one_expert_view:
         return w, s, b
-    return one_expert_view(w), one_expert_view(s), one_expert_view(b)
+    return one_expert_view(w), one_expert_view(s), (None if b is None else one_expert_view(b))
 
 
 def _cached_routed_views(
     block: Any,
     *,
     use_one_expert_view: bool = True,
-) -> tuple[tuple[mx.array, mx.array, mx.array], tuple[mx.array, mx.array, mx.array]]:
+) -> tuple[tuple[mx.array, mx.array, Optional[mx.array]], tuple[mx.array, mx.array, Optional[mx.array]]]:
     """Return (gu_pack, down_pack) for ``block.switch_mlp``, caching evaluated ``[:1]`` views."""
 
     routed = block.switch_mlp
-    raw_gu = (routed.gu_weight, routed.gu_scales, routed.gu_biases)
-    raw_dn = (routed.down_proj.weight, routed.down_proj.scales, routed.down_proj.biases)
+    raw_gu = _routed_gu_tensors(routed)
+    raw_dn = _routed_down_tensors(routed.down_proj)
     if not use_one_expert_view:
         return raw_gu, raw_dn
-    key = tuple(id(t) for t in (*raw_gu, *raw_dn))
+    key = tuple(0 if t is None else id(t) for t in (*raw_gu, *raw_dn))
     cached = getattr(block, _VIEW1_ATTR, None)
     if cached is not None and cached[0] == key:
         return cached[1], cached[2]
-    gu_v1 = tuple(one_expert_view(t) for t in raw_gu)
-    dn_v1 = tuple(one_expert_view(t) for t in raw_dn)
-    return gu_v1, dn_v1
+    gu_v1 = tuple(None if t is None else one_expert_view(t) for t in raw_gu)
+    dn_v1 = tuple(None if t is None else one_expert_view(t) for t in raw_dn)
+    return gu_v1, dn_v1  # type: ignore[return-value]
 
 
 def _prime_routed_views(block: Any) -> None:
     """Pre-evaluate and cache ``[:1]`` views at install time (zero per-step slice ops)."""
 
     routed = block.switch_mlp
-    raw_gu = (routed.gu_weight, routed.gu_scales, routed.gu_biases)
-    raw_dn = (routed.down_proj.weight, routed.down_proj.scales, routed.down_proj.biases)
-    gu_v1 = tuple(one_expert_view(t) for t in raw_gu)
-    dn_v1 = tuple(one_expert_view(t) for t in raw_dn)
-    mx.eval(*gu_v1, *dn_v1)
-    key = tuple(id(t) for t in (*raw_gu, *raw_dn))
+    raw_gu = _routed_gu_tensors(routed)
+    raw_dn = _routed_down_tensors(routed.down_proj)
+    gu_v1 = tuple(None if t is None else one_expert_view(t) for t in raw_gu)
+    dn_v1 = tuple(None if t is None else one_expert_view(t) for t in raw_dn)
+    to_eval = [t for t in (*gu_v1, *dn_v1) if t is not None]
+    if to_eval:
+        mx.eval(*to_eval)
+    key = tuple(0 if t is None else id(t) for t in (*raw_gu, *raw_dn))
     setattr(block, _VIEW1_ATTR, (key, gu_v1, dn_v1))
 
 
@@ -329,6 +366,10 @@ def supported(
     routed_group: int = 32,
     routed_down_bits: Optional[int] = None,
     routed_down_group: Optional[int] = None,
+    routed_mode: str = "affine",
+    routed_down_mode: Optional[str] = None,
+    routed_h32: bool = False,
+    routed_down_h32: bool = False,
     shared_bits: int = 8,
     shared_group: int = 64,
     shared_inter: Optional[int] = None,
@@ -350,10 +391,22 @@ def supported(
     rb, rg = int(routed_bits), int(routed_group)
     rdb = rb if routed_down_bits is None else int(routed_down_bits)
     rdg = rg if routed_down_group is None else int(routed_down_group)
+    rm = str(routed_mode)
+    rdm = rm if routed_down_mode is None else str(routed_down_mode)
     rtb, rtg = int(router_bits), int(router_group)
     hc = int(hc_count)
 
     if dtype not in SUPPORTED_DTYPES:
+        return False
+    if rm not in SUPPORTED_MODES or rdm not in SUPPORTED_MODES:
+        return False
+    if rm == "lut4_lm" and rb != 4:
+        return False
+    if rdm == "lut4_lm" and rdb != 4:
+        return False
+    if routed_h32 and rm != "lut4_lm":
+        return False
+    if routed_down_h32 and rdm != "lut4_lm":
         return False
     if not (MIN_ROWS <= m <= MAX_ROWS):
         return False
@@ -364,6 +417,10 @@ def supported(
     if h <= 0 or h % 64 != 0:
         return False
     if inter <= 0 or inter % 8 != 0:
+        return False
+    if routed_h32 and h % 32 != 0:
+        return False
+    if routed_down_h32 and inter % 32 != 0:
         return False
     if hc < 1:
         return False
@@ -475,30 +532,56 @@ def packing_of(block: Any) -> GroupedMoePacking:
         raise ValueError("moe_grouped_verify: block is missing switch_mlp or gate")
     routed_bits = int(getattr(routed, "bits", 0) or 0)
     routed_group = int(getattr(routed, "group_size", 0) or 0)
+    routed_mode = str(getattr(routed, "mode", "affine"))
     down_proj = getattr(routed, "down_proj", None)
     if down_proj is None:
         raise ValueError("moe_grouped_verify: switch_mlp has no down_proj")
     down_bits = int(getattr(down_proj, "bits", 0) or 0)
     down_group = int(getattr(down_proj, "group_size", 0) or 0)
+    down_mode = str(getattr(down_proj, "mode", "affine"))
     router_bits = int(getattr(router, "bits", 0) or 0)
     router_group = int(getattr(router, "group_size", 0) or 0)
     if (
-        routed_bits not in SUPPORTED_BITS
+        routed_mode not in SUPPORTED_MODES
+        or down_mode not in SUPPORTED_MODES
+        or routed_bits not in SUPPORTED_BITS
         or routed_group not in SUPPORTED_GROUPS
         or down_bits not in SUPPORTED_BITS
         or down_group not in SUPPORTED_GROUPS
         or router_bits not in SUPPORTED_BITS
         or router_group not in SUPPORTED_GROUPS
+        or (routed_mode == "lut4_lm" and routed_bits != 4)
+        or (down_mode == "lut4_lm" and down_bits != 4)
     ):
         raise ValueError(
             f"moe_grouped_verify: unsupported routed/down/router packing "
-            f"(gate_up {routed_bits}b/g{routed_group}, down {down_bits}b/g{down_group}, "
+            f"(gate_up {routed_mode} {routed_bits}b/g{routed_group}, "
+            f"down {down_mode} {down_bits}b/g{down_group}, "
             f"router {router_bits}b/g{router_group})"
         )
 
-    rgu_w = getattr(routed, "gu_weight", None)
-    if rgu_w is None or rgu_w.ndim != 3:
-        raise ValueError("moe_grouped_verify: switch_mlp lacks fused 3D gu_weight")
+    if routed_mode == "lut4_lm":
+        rgu_w = getattr(routed, "gu_lut4_weight", None)
+        if rgu_w is None or rgu_w.ndim != 3:
+            raise ValueError("moe_grouped_verify: lut4_lm switch_mlp lacks fused 3D gu_lut4_weight")
+        rgu_hblock = int(getattr(routed, "hadamard_block", 32) or 0)
+        if rgu_hblock not in (0, 32):
+            raise ValueError(f"moe_grouped_verify: unsupported gate_up hadamard_block={rgu_hblock}")
+        routed_h32 = rgu_hblock == 32
+    else:
+        rgu_w = getattr(routed, "gu_weight", None)
+        if rgu_w is None or rgu_w.ndim != 3:
+            raise ValueError("moe_grouped_verify: switch_mlp lacks fused 3D gu_weight")
+        routed_h32 = False
+
+    if down_mode == "lut4_lm":
+        dn_hblock = int(getattr(down_proj, "hadamard_block", 32) or 0)
+        if dn_hblock not in (0, 32):
+            raise ValueError(f"moe_grouped_verify: unsupported down hadamard_block={dn_hblock}")
+        down_h32 = dn_hblock == 32
+    else:
+        down_h32 = False
+
     hidden = int(rgu_w.shape[2]) * (32 // routed_bits)
     dtype = _stream_dtype_of(block)
     has_shared, sb, sg, sgb, sgg, _si = _detect_shared_packing(block, hidden, dtype)
@@ -514,6 +597,10 @@ def packing_of(block: Any) -> GroupedMoePacking:
         has_shared=has_shared,
         routed_down_bits=None if down_bits == routed_bits else down_bits,
         routed_down_group=None if down_group == routed_group else down_group,
+        routed_mode=routed_mode,
+        routed_down_mode=down_mode,
+        routed_h32=routed_h32,
+        routed_down_h32=down_h32,
     )
 
 
@@ -532,9 +619,14 @@ def geometry_of(
         return recorded
     packing = packing_of(block)
     routed = block.switch_mlp
-    rgu_w = getattr(routed, "gu_weight", None)
+    rgu_w = getattr(
+        routed,
+        "gu_lut4_weight" if packing.routed_mode == "lut4_lm" else "gu_weight",
+        None,
+    )
     if rgu_w is None or rgu_w.ndim != 3:
-        raise ValueError("moe_grouped_verify: switch_mlp lacks fused 3D gu_weight")
+        wname = "gu_lut4_weight" if packing.routed_mode == "lut4_lm" else "gu_weight"
+        raise ValueError(f"moe_grouped_verify: switch_mlp lacks fused 3D {wname}")
     num_experts = int(getattr(block, "num_experts", int(rgu_w.shape[0])))
     inter = int(rgu_w.shape[1]) // 2
     hidden = int(rgu_w.shape[2]) * (32 // packing.routed_bits)
@@ -589,6 +681,10 @@ def _block_contract_reason(block: Any, layer: Any = None, *, rows: int = 4) -> O
         routed_group=packing.routed_group,
         routed_down_bits=packing.eff_routed_down_bits,
         routed_down_group=packing.eff_routed_down_group,
+        routed_mode=packing.routed_mode,
+        routed_down_mode=packing.eff_routed_down_mode,
+        routed_h32=packing.routed_h32,
+        routed_down_h32=packing.routed_down_h32,
         shared_bits=packing.shared_bits,
         shared_group=packing.shared_group,
         shared_inter=geom.shared_inter if packing.has_shared else None,
@@ -603,33 +699,92 @@ def _block_contract_reason(block: Any, layer: Any = None, *, rows: int = 4) -> O
         return f"unsupported geometry/packing ({geom}, {packing}, rows={rows}, dtype={dtype})"
 
     routed = block.switch_mlp
-    for name, owner in (
-        ("gate", block.gate),
-        ("switch_mlp", routed),
-        ("switch_mlp.down_proj", routed.down_proj),
+    if str(getattr(block.gate, "mode", "")) != "affine":
+        return "gate is not affine quantized"
+    for name, owner, allowed_modes in (
+        ("gate", block.gate, ("affine",)),
+        ("switch_mlp", routed, SUPPORTED_MODES),
+        ("switch_mlp.down_proj", routed.down_proj, SUPPORTED_MODES),
     ):
-        if str(getattr(owner, "mode", "")) != "affine":
-            return f"{name} is not affine quantized"
+        if str(getattr(owner, "mode", "")) not in allowed_modes:
+            return f"{name} has unsupported quantization mode {getattr(owner, 'mode', None)!r}"
         if isinstance(owner, nn.Module) and "bias" in owner:
             return f"{name} has an additive bias"
         if getattr(owner, "bias", None) is not None:
             return f"{name} has an additive bias"
 
     h, e, inter = geom.hidden, geom.num_experts, geom.inter
-    checks = [
+    checks: list[tuple[str, Any, tuple[int, ...], Any]] = [
         ("gate.weight", block.gate.weight, (e, h * packing.router_bits // 32), mx.uint32),
         ("gate.scales", block.gate.scales, (e, h // packing.router_group), dtype),
         ("gate.biases", block.gate.biases, (e, h // packing.router_group), dtype),
-        ("routed.gu_weight", routed.gu_weight, (e, 2 * inter, h * packing.routed_bits // 32), mx.uint32),
-        ("routed.gu_scales", routed.gu_scales, (e, 2 * inter, h // packing.routed_group), dtype),
-        ("routed.gu_biases", routed.gu_biases, (e, 2 * inter, h // packing.routed_group), dtype),
-        ("routed.down.weight", routed.down_proj.weight, (e, h, inter * packing.eff_routed_down_bits // 32), mx.uint32),
-        ("routed.down.scales", routed.down_proj.scales, (e, h, inter // packing.eff_routed_down_group), dtype),
-        ("routed.down.biases", routed.down_proj.biases, (e, h, inter // packing.eff_routed_down_group), dtype),
     ]
+    if packing.routed_mode == "lut4_lm":
+        if getattr(routed, "gu_weight", None) is not None:
+            return "lut4_lm switch_mlp must not expose gu_weight"
+        if getattr(routed, "gu_biases", None) is not None:
+            return "lut4_lm switch_mlp must have gu_biases=None"
+        if packing.routed_h32 and str(getattr(routed, "sign_mode", "pre")) != "pre":
+            return f"lut4_lm switch_mlp sign_mode={getattr(routed, 'sign_mode', None)!r} != 'pre'"
+        gu_signs = getattr(routed, "gu_hadamard_in_signs", None)
+        if gu_signs is not None:
+            if not packing.routed_h32:
+                return "lut4_lm switch_mlp has gu_hadamard_in_signs with hadamard_block != 32"
+            if tuple(gu_signs.shape) != (h,) or gu_signs.dtype != mx.int8:
+                return f"routed.gu_hadamard_in_signs is {tuple(gu_signs.shape)} {gu_signs.dtype}, want {(h,)} int8"
+        checks.append(
+            ("routed.gu_lut4_weight", routed.gu_lut4_weight, (e, 2 * inter, h // 8), mx.uint32)
+        )
+        if (
+            tuple(routed.gu_scales.shape) != (e, 2 * inter, h // packing.routed_group)
+            or routed.gu_scales.dtype not in SUPPORTED_DTYPES
+        ):
+            return (
+                f"routed.gu_scales is {tuple(routed.gu_scales.shape)} {routed.gu_scales.dtype}, "
+                f"want {(e, 2 * inter, h // packing.routed_group)} float16/bfloat16"
+            )
+    else:
+        checks.extend([
+            ("routed.gu_weight", routed.gu_weight, (e, 2 * inter, h * packing.routed_bits // 32), mx.uint32),
+            ("routed.gu_scales", routed.gu_scales, (e, 2 * inter, h // packing.routed_group), dtype),
+            ("routed.gu_biases", routed.gu_biases, (e, 2 * inter, h // packing.routed_group), dtype),
+        ])
+
+    dn = routed.down_proj
+    if packing.eff_routed_down_mode == "lut4_lm":
+        if getattr(dn, "weight", None) is not None:
+            return "lut4_lm down_proj must not expose weight"
+        if getattr(dn, "biases", None) is not None:
+            return "lut4_lm down_proj must have biases=None"
+        if packing.routed_down_h32 and str(getattr(dn, "sign_mode", "pre")) != "pre":
+            return f"lut4_lm down_proj sign_mode={getattr(dn, 'sign_mode', None)!r} != 'pre'"
+        dn_signs = getattr(dn, "hadamard_in_signs", None)
+        if dn_signs is not None:
+            if not packing.routed_down_h32:
+                return "lut4_lm down_proj has hadamard_in_signs with hadamard_block != 32"
+            if tuple(dn_signs.shape) != (inter,) or dn_signs.dtype != mx.int8:
+                return f"routed.down.hadamard_in_signs is {tuple(dn_signs.shape)} {dn_signs.dtype}, want {(inter,)} int8"
+        checks.append(
+            ("routed.down.lut4_weight", dn.lut4_weight, (e, h, inter // 8), mx.uint32)
+        )
+        if (
+            tuple(dn.scales.shape) != (e, h, inter // packing.eff_routed_down_group)
+            or dn.scales.dtype not in SUPPORTED_DTYPES
+        ):
+            return (
+                f"routed.down.scales is {tuple(dn.scales.shape)} {dn.scales.dtype}, "
+                f"want {(e, h, inter // packing.eff_routed_down_group)} float16/bfloat16"
+            )
+    else:
+        checks.extend([
+            ("routed.down.weight", dn.weight, (e, h, inter * packing.eff_routed_down_bits // 32), mx.uint32),
+            ("routed.down.scales", dn.scales, (e, h, inter // packing.eff_routed_down_group), dtype),
+            ("routed.down.biases", dn.biases, (e, h, inter // packing.eff_routed_down_group), dtype),
+        ])
     for field, arr, want_shape, want_dtype in checks:
-        if tuple(arr.shape) != want_shape or arr.dtype != want_dtype:
-            return f"{field} is {tuple(arr.shape)} {arr.dtype}, want {want_shape} {want_dtype}"
+        if arr is None or tuple(arr.shape) != want_shape or arr.dtype != want_dtype:
+            got_desc = "None" if arr is None else f"{tuple(arr.shape)} {arr.dtype}"
+            return f"{field} is {got_desc}, want {want_shape} {want_dtype}"
     return None
 
 
@@ -1153,6 +1308,294 @@ def _stream_qmv_helpers(bits: int, fast: bool, *, prefix: str = "") -> str:
         rb += scb * ab + sum * bib;
         rc += scc * ac + sum * bic;
         rd += scd * ad + sum * bid;
+    }}
+    """
+
+
+def _specialize_with_rscale(
+    source: str, dtype: Any, scale_dtype: Optional[Any] = None
+) -> str:
+    """Specialize stream dtype (``bfloat``/``half``) and optional independent routed scale dtype."""
+
+    out = specialize(source, dtype)
+    if scale_dtype is not None:
+        check_stream_dtype(scale_dtype, "moe_grouped_verify routed scale dtype")
+        out = out.replace("__R_SCALE_T__", "half" if scale_dtype == mx.float16 else "bfloat")
+    return out
+
+
+def _scale_tag(scale_dtype: Any, stream_dtype: Any) -> str:
+    if scale_dtype is None or scale_dtype == stream_dtype:
+        return ""
+    return "_sf16" if scale_dtype == mx.float16 else "_sbf16"
+
+
+def _stream_lut4_helpers(
+    fast: bool,
+    *,
+    h32: bool = True,
+    has_signs: bool = True,
+    prefix: str = "",
+) -> str:
+    """Scale-only Gaussian Lloyd-Max 4-bit (``lut4_lm``) streaming dot helpers + inline H32.
+
+    Decodes each 4-bit nibble (bit 3 = sign, bits 0..2 = mag index 0..7) via a
+    zero-TG-memory ``simd_shuffle`` over ``kLm4Mag`` (exact FP16 symmetric
+    unit-Gaussian Lloyd-Max codebook). Drops ``sum(x)`` and ``sum * bias``
+    completely (scale-only).
+
+    When ``h32=True``, applies orthonormal block-32 Sylvester Walsh-Hadamard
+    rotation ``Q = H_32 D_s`` (``sign_mode = "pre"``) in registers with zero
+    threadgroup memory and zero barriers:
+    - ``fast=True`` (``VPT=16``, ``BLK=512``): lanes ``{2b, 2b+1}`` own elements
+      ``[0..15]`` and ``[16..31]`` of block ``b``. Four register butterflies
+      (strides ``1, 2, 4, 8``) + one ``simd_shuffle_xor(..., 1u)`` (stride ``16``)
+      + ``* kInvSqrt32``.
+    - ``fast=False`` (``VPT=8``, ``BLK=256``): lanes ``{4b..4b+3}`` own elements
+      ``[0..7], [8..15], [16..23], [24..31]`` of block ``b``. Three register
+      butterflies (strides ``1, 2, 4``) + ``simd_shuffle_xor(..., 1u)`` (stride ``8``)
+      + ``simd_shuffle_xor(..., 2u)`` (stride ``16``) + ``* kInvSqrt32``.
+      All 32 lanes participate convergently even on tail iterations.
+    """
+
+    p = prefix
+    use_signs = bool(h32 and has_signs)
+    sign_param = "const device int8_t* sg," if use_signs else ""
+    sign_mul = " * float(sg[i])" if use_signs else ""
+    common = f"""
+    #ifndef MTPLX_LM4_MAG_DEFINED
+    #define MTPLX_LM4_MAG_DEFINED
+    constant half kLm4Mag[8] = {{
+        0.12841796875h, 0.387939453125h, 0.65673828125h, 0.9423828125h,
+        1.255859375h,   1.6181640625h,   2.068359375h,   2.732421875h
+    }};
+    constant constexpr float kInvSqrt32 = 0.17677669529663687f;
+    #endif
+
+    inline half {p}lm4_decode_nibble(ushort my_mag, uint q) {{
+        const ushort m = simd_shuffle(my_mag, ushort(q & 7u));
+        return as_type<half>(ushort(m | ushort((q & 8u) << 12u)));
+    }}
+
+    inline float {p}lm4_dot8(uint word, const thread float* xv, ushort my_mag) {{
+        float acc = 0.0f;
+        acc = fma(xv[0], float({p}lm4_decode_nibble(my_mag, word)), acc);
+        acc = fma(xv[1], float({p}lm4_decode_nibble(my_mag, word >> 4u)), acc);
+        acc = fma(xv[2], float({p}lm4_decode_nibble(my_mag, word >> 8u)), acc);
+        acc = fma(xv[3], float({p}lm4_decode_nibble(my_mag, word >> 12u)), acc);
+        acc = fma(xv[4], float({p}lm4_decode_nibble(my_mag, word >> 16u)), acc);
+        acc = fma(xv[5], float({p}lm4_decode_nibble(my_mag, word >> 20u)), acc);
+        acc = fma(xv[6], float({p}lm4_decode_nibble(my_mag, word >> 24u)), acc);
+        acc = fma(xv[7], float({p}lm4_decode_nibble(my_mag, word >> 28u)), acc);
+        return acc;
+    }}
+    """
+
+    if fast:
+        bfly = """
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 16u; i += 2u) {
+            const float a = xt[i], b = xt[i + 1u];
+            xt[i] = a + b; xt[i + 1u] = a - b;
+        }
+        #pragma clang loop unroll(full)
+        for (uint base = 0u; base < 16u; base += 4u) {
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 2u; ++j) {
+                const float a = xt[base + j], b = xt[base + j + 2u];
+                xt[base + j] = a + b; xt[base + j + 2u] = a - b;
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint base = 0u; base < 16u; base += 8u) {
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) {
+                const float a = xt[base + j], b = xt[base + j + 4u];
+                xt[base + j] = a + b; xt[base + j + 4u] = a - b;
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 8u; ++j) {
+            const float a = xt[j], b = xt[j + 8u];
+            xt[j] = a + b; xt[j + 8u] = a - b;
+        }
+        const bool is_hi = (lane & 1u) != 0u;
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 16u; ++j) {
+            const float v = xt[j];
+            const float peer = simd_shuffle_xor(v, ushort(1u));
+            xt[j] = (is_hi ? (peer - v) : (v + peer)) * kInvSqrt32;
+        }""" if h32 else ""
+        sign_arg_fwd = "sg," if use_signs else ""
+        return common + f"""
+    inline void {p}load_x(
+        const device bfloat* x,
+        {sign_param}
+        uint lane,
+        thread float* xt
+    ) {{
+        (void)lane;
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 16u; ++i) {{
+            xt[i] = float(x[i]){sign_mul};
+        }}
+        {bfly}
+    }}
+
+    inline float {p}lm4_dot16(uint2 w, const thread float* xt, ushort my_mag) {{
+        return {p}lm4_dot8(w.x, xt, my_mag) + {p}lm4_dot8(w.y, xt + 8, my_mag);
+    }}
+
+    inline void {p}qdot_pair(
+        const device bfloat* x,
+        {sign_param}
+        uint lane, ushort my_mag,
+        uint2 wa, float sca, thread float& ra,
+        uint2 wb, float scb, thread float& rb
+    ) {{
+        float xt[16];
+        {p}load_x(x, {sign_arg_fwd} lane, xt);
+        ra = fma(sca, {p}lm4_dot16(wa, xt, my_mag), ra);
+        rb = fma(scb, {p}lm4_dot16(wb, xt, my_mag), rb);
+    }}
+
+    inline void {p}qdot_quad(
+        const device bfloat* x,
+        {sign_param}
+        uint lane, ushort my_mag,
+        uint2 wa, float sca, thread float& ra,
+        uint2 wb, float scb, thread float& rb,
+        uint2 wc, float scc, thread float& rc,
+        uint2 wd, float scd, thread float& rd
+    ) {{
+        float xt[16];
+        {p}load_x(x, {sign_arg_fwd} lane, xt);
+        ra = fma(sca, {p}lm4_dot16(wa, xt, my_mag), ra);
+        rb = fma(scb, {p}lm4_dot16(wb, xt, my_mag), rb);
+        rc = fma(scc, {p}lm4_dot16(wc, xt, my_mag), rc);
+        rd = fma(scd, {p}lm4_dot16(wd, xt, my_mag), rd);
+    }}
+    """
+
+    # fast == False: VPT = 8, BLK = 256, 4 lanes per 32-element H32 block.
+    bfly8 = """
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 8u; i += 2u) {
+            const float a = xt[i], b = xt[i + 1u];
+            xt[i] = a + b; xt[i + 1u] = a - b;
+        }
+        #pragma clang loop unroll(full)
+        for (uint base = 0u; base < 8u; base += 4u) {
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 2u; ++j) {
+                const float a = xt[base + j], b = xt[base + j + 2u];
+                xt[base + j] = a + b; xt[base + j + 2u] = a - b;
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) {
+            const float a = xt[j], b = xt[j + 4u];
+            xt[j] = a + b; xt[j + 4u] = a - b;
+        }
+        const bool is_hi8 = (lane & 1u) != 0u;
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 8u; ++j) {
+            const float v = xt[j];
+            const float peer = simd_shuffle_xor(v, ushort(1u));
+            xt[j] = is_hi8 ? (peer - v) : (v + peer);
+        }
+        const bool is_hi16 = (lane & 2u) != 0u;
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 8u; ++j) {
+            const float v = xt[j];
+            const float peer = simd_shuffle_xor(v, ushort(2u));
+            xt[j] = (is_hi16 ? (peer - v) : (v + peer)) * kInvSqrt32;
+        }""" if h32 else ""
+    sign_arg_fwd = "sg," if use_signs else ""
+    return common + f"""
+    inline void {p}load_x_masked(
+        const device bfloat* x,
+        {sign_param}
+        bool live,
+        uint lane,
+        thread float* xt
+    ) {{
+        (void)lane;
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 8u; ++i) {{
+            xt[i] = live ? (float(x[i]){sign_mul}) : 0.0f;
+        }}
+        {bfly8}
+    }}
+
+    inline void {p}qdot_pair(
+        const device bfloat* x,
+        {sign_param}
+        uint lane, ushort my_mag,
+        uint wa, float sca, thread float& ra,
+        uint wb, float scb, thread float& rb
+    ) {{
+        float xt[8];
+        {p}load_x_masked(x, {sign_arg_fwd} true, lane, xt);
+        ra = fma(sca, {p}lm4_dot8(wa, xt, my_mag), ra);
+        rb = fma(scb, {p}lm4_dot8(wb, xt, my_mag), rb);
+    }}
+
+    inline void {p}qdot_pair_masked(
+        const device bfloat* x,
+        {sign_param}
+        bool live, uint lane, ushort my_mag,
+        uint wa, float sca, thread float& ra,
+        uint wb, float scb, thread float& rb
+    ) {{
+        float xt[8];
+        {p}load_x_masked(x, {sign_arg_fwd} live, lane, xt);
+        const float da = {p}lm4_dot8(wa, xt, my_mag);
+        const float db = {p}lm4_dot8(wb, xt, my_mag);
+        if (live) {{
+            ra = fma(sca, da, ra);
+            rb = fma(scb, db, rb);
+        }}
+    }}
+
+    inline void {p}qdot_quad(
+        const device bfloat* x,
+        {sign_param}
+        uint lane, ushort my_mag,
+        uint wa, float sca, thread float& ra,
+        uint wb, float scb, thread float& rb,
+        uint wc, float scc, thread float& rc,
+        uint wd, float scd, thread float& rd
+    ) {{
+        float xt[8];
+        {p}load_x_masked(x, {sign_arg_fwd} true, lane, xt);
+        ra = fma(sca, {p}lm4_dot8(wa, xt, my_mag), ra);
+        rb = fma(scb, {p}lm4_dot8(wb, xt, my_mag), rb);
+        rc = fma(scc, {p}lm4_dot8(wc, xt, my_mag), rc);
+        rd = fma(scd, {p}lm4_dot8(wd, xt, my_mag), rd);
+    }}
+
+    inline void {p}qdot_quad_masked(
+        const device bfloat* x,
+        {sign_param}
+        bool live, uint lane, ushort my_mag,
+        uint wa, float sca, thread float& ra,
+        uint wb, float scb, thread float& rb,
+        uint wc, float scc, thread float& rc,
+        uint wd, float scd, thread float& rd
+    ) {{
+        float xt[8];
+        {p}load_x_masked(x, {sign_arg_fwd} live, lane, xt);
+        const float da = {p}lm4_dot8(wa, xt, my_mag);
+        const float db = {p}lm4_dot8(wb, xt, my_mag);
+        const float dc = {p}lm4_dot8(wc, xt, my_mag);
+        const float dd = {p}lm4_dot8(wd, xt, my_mag);
+        if (live) {{
+            ra = fma(sca, da, ra);
+            rb = fma(scb, db, rb);
+            rc = fma(scc, dc, rc);
+            rd = fma(scd, dd, rd);
+        }}
     }}
     """
 
@@ -2844,6 +3287,9 @@ def _grouped_routed_glu_sources(
     *,
     single_pass_gu: bool = False,
     stream_hint: bool = False,
+    routed_mode: str = "affine",
+    routed_h32: bool = False,
+    has_signs: bool = False,
 ) -> tuple[str, str, int, int, bool]:
     """Generate ``(header, source, col_tiles, shared_y, fast)`` for grouped routed GLU.
 
@@ -2851,14 +3297,19 @@ def _grouped_routed_glu_sources(
     via ``MTPLX_MOE_SINGLE_PASS_GU=0|1``), each of the 4 simdgroups (128 threads/TG,
     well below M1's 704-thread ceiling) evaluates 2 paired ``(gate, up)`` outputs
     ``(gate0, gate1, up0, up1)`` via ``r_qdot_quad`` -- computing row activation
-    pre-scaling ``(xv, xsum)`` **once** across both ``gate_proj`` and ``up_proj``
-    and executing SwiGLU inline with zero ``up_tg`` staging and zero routed loop
-    ``threadgroup_barrier``s (Class-A bit-exact).
+    pre-scaling ``(xv, xsum)`` (or inline ``H_32`` rotation for ``lut4_lm``) **once**
+    across both ``gate_proj`` and ``up_proj`` and executing SwiGLU inline with zero
+    ``up_tg`` staging and zero routed loop ``threadgroup_barrier``s.
     """
 
     m, h, ni, tk = int(rows), int(hidden), int(inter), int(top_k)
     b, gs = int(bits), int(group_size)
     si, sb, sg = int(shared_inter), int(shared_bits), int(shared_group)
+    is_lut4 = str(routed_mode) == "lut4_lm"
+    use_h32 = bool(is_lut4 and routed_h32)
+    use_signs = bool(use_h32 and has_signs)
+    if is_lut4 and b != 4:
+        raise ValueError(f"lut4_lm requires bits=4, got {b}")
     sp = bool(single_pass_gu) and (ni % 8 == 0)
     chunk = min(m, _CHUNK)
     up_tg_rows = 4 if (has_shared and m >= 2) else chunk
@@ -2872,6 +3323,15 @@ def _grouped_routed_glu_sources(
     wtype = "uint2" if fast else "uint"
     col_tiles = (ni // 8) if sp else (ni // 4)
     pairs = m * tk
+    r_helpers = (
+        _stream_lut4_helpers(fast, h32=use_h32, has_signs=use_signs, prefix="r_")
+        if is_lut4
+        else _stream_qmv_helpers(b, fast, prefix="r_")
+    )
+    r_sc_t = "__R_SCALE_T__" if is_lut4 else "bfloat"
+    sign_decl = "const device int8_t* sg_p = gu_signs + lane * VPT;" if use_signs else ""
+    sign_arg = "sg_p + k, " if use_signs else ""
+    my_mag_decl = "const ushort my_mag = as_type<ushort>(kLm4Mag[lane & 7u]);" if is_lut4 else ""
 
     header = f"""
     #include <metal_simdgroup>
@@ -2888,7 +3348,7 @@ def _grouped_routed_glu_sources(
     constant constexpr uint WBYTES = {wbytes}u;
     constant constexpr uint GPROW = {gprow}u;
     constant constexpr uint BPT = {bpt}u;
-    {_stream_qmv_helpers(b, fast, prefix="r_")}
+    {r_helpers}
     """
     if has_shared and m == 1:
         s_fast = routed_uses_fast(h, 2 * si, sb)
@@ -2923,20 +3383,79 @@ def _grouped_routed_glu_sources(
             f"float g{c}a = 0.0f, g{c}b = 0.0f, u{c}a = 0.0f, u{c}b = 0.0f;"
             for c in range(chunk)
         )
-        qdot_calls = "\n            ".join(
-            f"{'' if c == 0 else f'if (cnt > {c}u) '}r_qdot_quad(x{c} + k, wg0, sg0, bg0, g{c}a, wg1, sg1, bg1, g{c}b, wu0, su0, bu0, u{c}a, wu1, su1, bu1, u{c}b);"
-            for c in range(chunk)
-        )
-        qdot_safe_calls = "\n            ".join(
-            f"{'' if c == 0 else f'if (cnt > {c}u) '}r_qdot_quad_safe(x{c} + k, remaining, wg0, sg0, bg0, g{c}a, wg1, sg1, bg1, g{c}b, wu0, su0, bu0, u{c}a, wu1, su1, bu1, u{c}b);"
-            for c in range(chunk)
-        )
         glu_writes = "\n        ".join(
             f"{'' if c == 0 else f'if (cnt > {c}u) '}WRITE_SP_GLU2(p{c}, g{c}a, g{c}b, u{c}a, u{c}b);"
             for c in range(chunk)
         )
-        if fast:
-            k_loop = f"""
+        if is_lut4:
+            qdot_calls = "\n            ".join(
+                f"{'' if c == 0 else f'if (cnt > {c}u) '}r_qdot_quad(x{c} + k, {sign_arg}lane, my_mag, wg0, sg0, g{c}a, wg1, sg1, g{c}b, wu0, su0, u{c}a, wu1, su1, u{c}b);"
+                for c in range(chunk)
+            )
+            qdot_masked_calls = "\n            ".join(
+                f"{'' if c == 0 else f'if (cnt > {c}u) '}r_qdot_quad_masked(x{c} + k, {sign_arg}live, lane, my_mag, wg0, sg0, g{c}a, wg1, sg1, g{c}b, wu0, su0, u{c}a, wu1, su1, u{c}b);"
+                for c in range(chunk)
+            )
+            if fast:
+                k_loop = f"""
+        for (uint k = 0u; k < HIDDEN; k += BLK) {{
+            const {wtype} wg0 = mtplx_stream_load((const device {wtype}*)gw_p);
+            const {wtype} wg1 = mtplx_stream_load((const device {wtype}*)(gw_p + WBYTES));
+            const {wtype} wu0 = mtplx_stream_load((const device {wtype}*)uw_p);
+            const {wtype} wu1 = mtplx_stream_load((const device {wtype}*)(uw_p + WBYTES));
+            const float sg0 = float(*gs_p);
+            const float sg1 = float(gs_p[GPROW]);
+            const float su0 = float(*us_p);
+            const float su1 = float(us_p[GPROW]);
+            {qdot_calls}
+            gw_p += BLK * {b}u / 8u;
+            uw_p += BLK * {b}u / 8u;
+            gs_p += BLK / GROUP_SIZE;
+            us_p += BLK / GROUP_SIZE;
+        }}"""
+            else:
+                k_loop = f"""
+        int k = 0;
+        for (; k < int(HIDDEN) - int(BLK); k += int(BLK)) {{
+            const {wtype} wg0 = mtplx_stream_load((const device {wtype}*)gw_p);
+            const {wtype} wg1 = mtplx_stream_load((const device {wtype}*)(gw_p + WBYTES));
+            const {wtype} wu0 = mtplx_stream_load((const device {wtype}*)uw_p);
+            const {wtype} wu1 = mtplx_stream_load((const device {wtype}*)(uw_p + WBYTES));
+            const float sg0 = float(*gs_p);
+            const float sg1 = float(gs_p[GPROW]);
+            const float su0 = float(*us_p);
+            const float su1 = float(us_p[GPROW]);
+            {qdot_calls}
+            gw_p += BLK * {b}u / 8u;
+            uw_p += BLK * {b}u / 8u;
+            gs_p += BLK / GROUP_SIZE;
+            us_p += BLK / GROUP_SIZE;
+        }}
+        {{
+            const bool live = (int(HIDDEN) - k - int(lane * VPT)) > 0;
+            const {wtype} wg0 = live ? mtplx_stream_load((const device {wtype}*)gw_p) : 0u;
+            const {wtype} wg1 = live ? mtplx_stream_load((const device {wtype}*)(gw_p + WBYTES)) : 0u;
+            const {wtype} wu0 = live ? mtplx_stream_load((const device {wtype}*)uw_p) : 0u;
+            const {wtype} wu1 = live ? mtplx_stream_load((const device {wtype}*)(uw_p + WBYTES)) : 0u;
+            const float sg0 = live ? float(*gs_p) : 0.0f;
+            const float sg1 = live ? float(gs_p[GPROW]) : 0.0f;
+            const float su0 = live ? float(*us_p) : 0.0f;
+            const float su1 = live ? float(us_p[GPROW]) : 0.0f;
+            {qdot_masked_calls}
+        }}"""
+            sp_bias_row_decls = ""
+            sp_bias_p_decls = ""
+        else:
+            qdot_calls = "\n            ".join(
+                f"{'' if c == 0 else f'if (cnt > {c}u) '}r_qdot_quad(x{c} + k, wg0, sg0, bg0, g{c}a, wg1, sg1, bg1, g{c}b, wu0, su0, bu0, u{c}a, wu1, su1, bu1, u{c}b);"
+                for c in range(chunk)
+            )
+            qdot_safe_calls = "\n            ".join(
+                f"{'' if c == 0 else f'if (cnt > {c}u) '}r_qdot_quad_safe(x{c} + k, remaining, wg0, sg0, bg0, g{c}a, wg1, sg1, bg1, g{c}b, wu0, su0, bu0, u{c}a, wu1, su1, bu1, u{c}b);"
+                for c in range(chunk)
+            )
+            if fast:
+                k_loop = f"""
         for (uint k = 0u; k < HIDDEN; k += BLK) {{
             const {wtype} wg0 = mtplx_stream_load((const device {wtype}*)gw_p);
             const {wtype} wg1 = mtplx_stream_load((const device {wtype}*)(gw_p + WBYTES));
@@ -2954,8 +3473,8 @@ def _grouped_routed_glu_sources(
             us_p += BLK / GROUP_SIZE;
             ub_p += BLK / GROUP_SIZE;
         }}"""
-        else:
-            k_loop = f"""
+            else:
+                k_loop = f"""
         int k = 0;
         for (; k < int(HIDDEN) - int(BLK); k += int(BLK)) {{
             const {wtype} wg0 = mtplx_stream_load((const device {wtype}*)gw_p);
@@ -2986,6 +3505,10 @@ def _grouped_routed_glu_sources(
             const float su1 = float(us_p[GPROW]), bu1 = float(ub_p[GPROW]);
             {qdot_safe_calls}
         }}"""
+            sp_bias_row_decls = f"""const device bfloat* gb_row0 = biases + exp_m + (size_t)col0 * GPROW + lane / {scale_div}u;
+    const device bfloat* ub_row0 = biases + exp_m + (size_t)(INTER + col0) * GPROW + lane / {scale_div}u;"""
+            sp_bias_p_decls = """const device bfloat* gb_p = gb_row0;
+        const device bfloat* ub_p = ub_row0;"""
         shared_preamble = (
             f"""const bool is_up = sg_full >= 2u;
     const uint sg = sg_full & 1u;
@@ -3010,15 +3533,16 @@ def _grouped_routed_glu_sources(
     // zero up_tg staging, zero threadgroup_barrier inside the routed loop.
     const uint col0 = col_tile * 8u + sg_full * 2u;
     const uint expert = unique_experts[group_idx];
+    {my_mag_decl}
+    {sign_decl}
 
     const size_t exp_w = (size_t)expert * FUSED_OUT * WBYTES;
     const size_t exp_m = (size_t)expert * FUSED_OUT * GPROW;
     const device uchar* gw_row0 = (const device uchar*)weights + exp_w + (size_t)col0 * WBYTES + lane * BPT;
     const device uchar* uw_row0 = (const device uchar*)weights + exp_w + (size_t)(INTER + col0) * WBYTES + lane * BPT;
-    const device bfloat* gs_row0 = scales + exp_m + (size_t)col0 * GPROW + lane / {scale_div}u;
-    const device bfloat* gb_row0 = biases + exp_m + (size_t)col0 * GPROW + lane / {scale_div}u;
-    const device bfloat* us_row0 = scales + exp_m + (size_t)(INTER + col0) * GPROW + lane / {scale_div}u;
-    const device bfloat* ub_row0 = biases + exp_m + (size_t)(INTER + col0) * GPROW + lane / {scale_div}u;
+    const device {r_sc_t}* gs_row0 = scales + exp_m + (size_t)col0 * GPROW + lane / {scale_div}u;
+    const device {r_sc_t}* us_row0 = scales + exp_m + (size_t)(INTER + col0) * GPROW + lane / {scale_div}u;
+    {sp_bias_row_decls}
 
     for (uint base = start; base < end; base += {chunk}u) {{
         const uint cnt = min({chunk}u, end - base);
@@ -3028,10 +3552,9 @@ def _grouped_routed_glu_sources(
 
         const device uchar* gw_p = gw_row0;
         const device uchar* uw_p = uw_row0;
-        const device bfloat* gs_p = gs_row0;
-        const device bfloat* gb_p = gb_row0;
-        const device bfloat* us_p = us_row0;
-        const device bfloat* ub_p = ub_row0;
+        const device {r_sc_t}* gs_p = gs_row0;
+        const device {r_sc_t}* us_p = us_row0;
+        {sp_bias_p_decls}
 
         {acc_decls}
         {k_loop}
@@ -3054,14 +3577,6 @@ def _grouped_routed_glu_sources(
     acc_decls = "\n        ".join(
         f"float r{c}a = 0.0f, r{c}b = 0.0f;" for c in range(chunk)
     )
-    qdot_calls = "\n            ".join(
-        f"{'' if c == 0 else f'if (cnt > {c}u) '}r_qdot_pair(x{c} + k, wa, sca, bia, r{c}a, wb, scb, bib, r{c}b);"
-        for c in range(chunk)
-    )
-    qdot_safe_calls = "\n            ".join(
-        f"{'' if c == 0 else f'if (cnt > {c}u) '}r_qdot_pair_safe(x{c} + k, remaining, wa, sca, bia, r{c}a, wb, scb, bib, r{c}b);"
-        for c in range(chunk)
-    )
     up_writes = "\n            ".join(
         f"{'' if c == 0 else f'if (cnt > {c}u) '}{{ float ua = simd_sum(r{c}a), ub = simd_sum(r{c}b); if (lane == 0u) {{ up_tg[sg][{c}][0] = bfloat(ua); up_tg[sg][{c}][1] = bfloat(ub); }} }}"
         for c in range(chunk)
@@ -3071,8 +3586,59 @@ def _grouped_routed_glu_sources(
         for c in range(chunk)
     )
 
-    if fast:
-        k_loop = f"""
+    if is_lut4:
+        qdot_calls = "\n            ".join(
+            f"{'' if c == 0 else f'if (cnt > {c}u) '}r_qdot_pair(x{c} + k, {sign_arg}lane, my_mag, wa, sca, r{c}a, wb, scb, r{c}b);"
+            for c in range(chunk)
+        )
+        qdot_masked_calls = "\n            ".join(
+            f"{'' if c == 0 else f'if (cnt > {c}u) '}r_qdot_pair_masked(x{c} + k, {sign_arg}live, lane, my_mag, wa, sca, r{c}a, wb, scb, r{c}b);"
+            for c in range(chunk)
+        )
+        if fast:
+            k_loop = f"""
+        for (uint k = 0u; k < HIDDEN; k += BLK) {{
+            const {wtype} wa = mtplx_stream_load((const device {wtype}*)w_p);
+            const {wtype} wb = mtplx_stream_load((const device {wtype}*)(w_p + WBYTES));
+            const float sca = float(*s_p);
+            const float scb = float(s_p[GPROW]);
+            {qdot_calls}
+            w_p += BLK * {b}u / 8u;
+            s_p += BLK / GROUP_SIZE;
+        }}"""
+        else:
+            k_loop = f"""
+        int k = 0;
+        for (; k < int(HIDDEN) - int(BLK); k += int(BLK)) {{
+            const {wtype} wa = mtplx_stream_load((const device {wtype}*)w_p);
+            const {wtype} wb = mtplx_stream_load((const device {wtype}*)(w_p + WBYTES));
+            const float sca = float(*s_p);
+            const float scb = float(s_p[GPROW]);
+            {qdot_calls}
+            w_p += BLK * {b}u / 8u;
+            s_p += BLK / GROUP_SIZE;
+        }}
+        {{
+            const bool live = (int(HIDDEN) - k - int(lane * VPT)) > 0;
+            const {wtype} wa = live ? mtplx_stream_load((const device {wtype}*)w_p) : 0u;
+            const {wtype} wb = live ? mtplx_stream_load((const device {wtype}*)(w_p + WBYTES)) : 0u;
+            const float sca = live ? float(*s_p) : 0.0f;
+            const float scb = live ? float(s_p[GPROW]) : 0.0f;
+            {qdot_masked_calls}
+        }}"""
+        bias_row_decl = ""
+        bias_p_decl = ""
+    else:
+        qdot_calls = "\n            ".join(
+            f"{'' if c == 0 else f'if (cnt > {c}u) '}r_qdot_pair(x{c} + k, wa, sca, bia, r{c}a, wb, scb, bib, r{c}b);"
+            for c in range(chunk)
+        )
+        qdot_safe_calls = "\n            ".join(
+            f"{'' if c == 0 else f'if (cnt > {c}u) '}r_qdot_pair_safe(x{c} + k, remaining, wa, sca, bia, r{c}a, wb, scb, bib, r{c}b);"
+            for c in range(chunk)
+        )
+        if fast:
+            k_loop = f"""
         for (uint k = 0u; k < HIDDEN; k += BLK) {{
             const {wtype} wa = mtplx_stream_load((const device {wtype}*)w_p);
             const {wtype} wb = mtplx_stream_load((const device {wtype}*)(w_p + WBYTES));
@@ -3083,8 +3649,8 @@ def _grouped_routed_glu_sources(
             s_p += BLK / GROUP_SIZE;
             b_p += BLK / GROUP_SIZE;
         }}"""
-    else:
-        k_loop = f"""
+        else:
+            k_loop = f"""
         int k = 0;
         for (; k < int(HIDDEN) - int(BLK); k += int(BLK)) {{
             const {wtype} wa = mtplx_stream_load((const device {wtype}*)w_p);
@@ -3104,6 +3670,8 @@ def _grouped_routed_glu_sources(
             const float scb = float(s_p[GPROW]), bib = float(b_p[GPROW]);
             {qdot_safe_calls}
         }}"""
+        bias_row_decl = f"const device bfloat* b_row0 = biases + exp_m + (size_t)row_off * GPROW + lane / {scale_div}u;"
+        bias_p_decl = "const device bfloat* b_p = b_row0;"
 
     source = f"""
     const uint col_tile = threadgroup_position_in_grid.x;
@@ -3123,12 +3691,14 @@ def _grouped_routed_glu_sources(
     const uint col0 = col_tile * 4u + sg * 2u;
     const uint row_off = (is_up ? INTER : 0u) + col0;
     const uint expert = unique_experts[group_idx];
+    {my_mag_decl}
+    {sign_decl}
 
     const size_t exp_w = (size_t)expert * FUSED_OUT * WBYTES;
     const size_t exp_m = (size_t)expert * FUSED_OUT * GPROW;
     const device uchar* w_row0 = (const device uchar*)weights + exp_w + (size_t)row_off * WBYTES + lane * BPT;
-    const device bfloat* s_row0 = scales + exp_m + (size_t)row_off * GPROW + lane / {scale_div}u;
-    const device bfloat* b_row0 = biases + exp_m + (size_t)row_off * GPROW + lane / {scale_div}u;
+    const device {r_sc_t}* s_row0 = scales + exp_m + (size_t)row_off * GPROW + lane / {scale_div}u;
+    {bias_row_decl}
 
     for (uint base = start; base < end; base += {chunk}u) {{
         const uint cnt = min({chunk}u, end - base);
@@ -3137,8 +3707,8 @@ def _grouped_routed_glu_sources(
         {x_ptrs}
 
         const device uchar* w_p = w_row0;
-        const device bfloat* s_p = s_row0;
-        const device bfloat* b_p = b_row0;
+        const device {r_sc_t}* s_p = s_row0;
+        {bias_p_decl}
 
         {acc_decls}
         {k_loop}
@@ -3183,27 +3753,46 @@ def grouped_routed_glu_standalone_metal(
     single_pass_gu: bool = True,
     stream_hint: bool = True,
     dtype: Any = mx.bfloat16,
+    routed_mode: str = "affine",
+    routed_h32: bool = False,
+    has_signs: bool = False,
+    scale_dtype: Optional[Any] = None,
 ) -> str:
     """Emit a standalone compilable ``.metal`` unit for offline compiler verification."""
 
     dtype = check_stream_dtype(dtype, "moe_grouped_verify")
+    is_lut4 = str(routed_mode) == "lut4_lm"
+    eff_sd = dtype if scale_dtype is None else check_stream_dtype(scale_dtype, "moe_grouped_verify scale")
+    use_signs = bool(is_lut4 and routed_h32 and has_signs)
     hdr, body, _, _, _ = _grouped_routed_glu_sources(
         rows, hidden, inter, top_k, bits, group_size,
         has_shared, shared_inter, shared_bits, shared_group,
         single_pass_gu=single_pass_gu, stream_hint=stream_hint,
+        routed_mode=routed_mode, routed_h32=routed_h32, has_signs=use_signs,
     )
+    sc_t = "__R_SCALE_T__" if is_lut4 else "bfloat"
     params = [
         "    const device bfloat* value [[buffer(0)]]",
         "    const device uint* weights [[buffer(1)]]",
-        "    const device bfloat* scales [[buffer(2)]]",
-        "    const device bfloat* biases [[buffer(3)]]",
-        "    const device uint* unique_experts [[buffer(4)]]",
-        "    const device uint* pair_offsets [[buffer(5)]]",
-        "    const device uint* pair_indices [[buffer(6)]]",
-        "    const device uint* num_unique [[buffer(7)]]",
-        "    const device bfloat* silu_table [[buffer(8)]]",
+        f"    const device {sc_t}* scales [[buffer(2)]]",
     ]
-    slot = 9
+    slot = 3
+    if not is_lut4:
+        params.append(f"    const device bfloat* biases [[buffer({slot})]]")
+        slot += 1
+    params.extend(
+        [
+            f"    const device uint* unique_experts [[buffer({slot})]]",
+            f"    const device uint* pair_offsets [[buffer({slot + 1})]]",
+            f"    const device uint* pair_indices [[buffer({slot + 2})]]",
+            f"    const device uint* num_unique [[buffer({slot + 3})]]",
+            f"    const device bfloat* silu_table [[buffer({slot + 4})]]",
+        ]
+    )
+    slot += 5
+    if use_signs:
+        params.append(f"    const device int8_t* gu_signs [[buffer({slot})]]")
+        slot += 1
     if has_shared:
         params.extend(
             [
@@ -3233,7 +3822,7 @@ def grouped_routed_glu_standalone_metal(
         + body
         + "\n}\n"
     )
-    return specialize(full, dtype)
+    return _specialize_with_rscale(full, dtype, eff_sd if is_lut4 else None)
 
 
 @lru_cache(maxsize=128)
@@ -3251,39 +3840,54 @@ def _grouped_routed_glu_kernel(
     dtype: Any,
     single_pass_gu: bool = False,
     stream_hint: bool = False,
+    routed_mode: str = "affine",
+    routed_h32: bool = False,
+    has_signs: bool = False,
+    scale_dtype: Optional[Any] = None,
 ):
     """Coalesced routed gate/up + SwiGLU, optionally with appended shared expert TGs on a 2D grid."""
 
     m, h, ni, tk = int(rows), int(hidden), int(inter), int(top_k)
     b, gs = int(bits), int(group_size)
     si, sb, sg = int(shared_inter), int(shared_bits), int(shared_group)
+    rm = str(routed_mode)
+    is_lut4 = rm == "lut4_lm"
+    use_h32 = bool(is_lut4 and routed_h32)
+    use_signs = bool(use_h32 and has_signs)
+    eff_sd = dtype if scale_dtype is None else scale_dtype
     sp = bool(single_pass_gu) and (ni % 8 == 0)
     sh = bool(stream_hint)
     pairs = m * tk
     header, source, col_tiles, shared_y, fast = _grouped_routed_glu_sources(
         m, h, ni, tk, b, gs, has_shared, si, sb, sg,
         single_pass_gu=sp, stream_hint=sh,
+        routed_mode=rm, routed_h32=use_h32, has_signs=use_signs,
     )
     tag = "fast" if fast else "plain"
-    input_names = [
-        "value", "weights", "scales", "biases",
+    input_names = ["value", "weights", "scales"]
+    if not is_lut4:
+        input_names.append("biases")
+    input_names.extend([
         "unique_experts", "pair_offsets", "pair_indices", "num_unique",
         "silu_table",
-    ]
+    ])
+    if use_signs:
+        input_names.append("gu_signs")
     output_names = ["routed_h"]
     sh_tag = ""
     if has_shared:
         input_names.extend(["shared_gu_w", "shared_gu_s", "shared_gu_b"])
         output_names.append("shared_h")
         sh_tag = f"_sh_si{si}_sb{sb}g{sg}"
+    mode_tag = f"_lm4{'_h32' if use_h32 else ''}{'_sg' if use_signs else ''}{_scale_tag(eff_sd, dtype)}" if is_lut4 else ""
     sp_tag = "_sp" if sp else ""
     st_tag = "_st" if sh else ""
     kernel = mx.fast.metal_kernel(
-        name=f"mtplx_moe_grouped_glu_{tag}_m{m}_h{h}_i{ni}_k{tk}_b{b}g{gs}{sh_tag}{sp_tag}{st_tag}" + kernel_suffix(dtype),
+        name=f"mtplx_moe_grouped_glu_{tag}_m{m}_h{h}_i{ni}_k{tk}_b{b}g{gs}{mode_tag}{sh_tag}{sp_tag}{st_tag}" + kernel_suffix(dtype),
         input_names=input_names,
         output_names=output_names,
-        header=specialize(header, dtype),
-        source=specialize(source, dtype),
+        header=_specialize_with_rscale(header, dtype, eff_sd if is_lut4 else None),
+        source=_specialize_with_rscale(source, dtype, eff_sd if is_lut4 else None),
         ensure_row_contiguous=True,
     )
     return kernel, (col_tiles * 128, pairs + shared_y, 1)
@@ -3293,12 +3897,15 @@ def grouped_routed_glu(
     value: mx.array,
     weights: mx.array,
     scales: mx.array,
-    biases: mx.array,
+    biases: Optional[mx.array],
     groups: ExpertGroups,
     *,
     top_k: int,
     bits: int = 4,
     group_size: int = 32,
+    routed_mode: str = "affine",
+    routed_h32: bool = False,
+    signs: Optional[mx.array] = None,
     silu_tbl: Optional[mx.array] = None,
     use_one_expert_view: bool = True,
     single_pass_gu: Optional[bool] = None,
@@ -3311,20 +3918,35 @@ def grouped_routed_glu(
     inter = int(weights.shape[1]) // 2
     tk = int(top_k)
     dtype = value.dtype
+    rm = str(routed_mode)
+    is_lut4 = rm == "lut4_lm"
+    if is_lut4 and biases is not None:
+        raise ValueError("lut4_lm grouped_routed_glu requires biases=None")
+    if not is_lut4 and biases is None:
+        raise ValueError("affine grouped_routed_glu requires non-None biases")
+    use_h32 = bool(is_lut4 and routed_h32)
+    use_signs = bool(use_h32 and signs is not None)
     tbl = silu_table(dtype, compiled=True) if silu_tbl is None else silu_tbl
     w_in, s_in, b_in = _maybe_view1(weights, scales, biases, use_one_expert_view=use_one_expert_view)
     use_sp = _m27.single_pass_gu_enabled() if single_pass_gu is None else bool(single_pass_gu)
     use_st = _m27.stream_weight_hint_enabled() if stream_hint is None else bool(stream_hint)
     kernel, grid = _grouped_routed_glu_kernel(
         rows, hidden, inter, tk, int(bits), int(group_size), False, 0, 8, 64, dtype,
-        use_sp, use_st,
+        use_sp, use_st, rm, use_h32, use_signs, scales.dtype if is_lut4 else None,
     )
+    inputs: list[mx.array] = [value, w_in, s_in]
+    if not is_lut4:
+        assert b_in is not None
+        inputs.append(b_in)
+    inputs.extend([
+        groups.unique_experts, groups.pair_offsets, groups.pair_indices, groups.num_unique,
+        tbl,
+    ])
+    if use_signs:
+        assert signs is not None
+        inputs.append(signs)
     (routed_h,) = kernel(
-        inputs=[
-            value, w_in, s_in, b_in,
-            groups.unique_experts, groups.pair_offsets, groups.pair_indices, groups.num_unique,
-            tbl,
-        ],
+        inputs=inputs,
         grid=grid,
         threadgroup=(128, 1, 1),
         output_shapes=[(rows, tk, inter)],
@@ -3335,13 +3957,16 @@ def grouped_routed_glu(
 
 def grouped_routed_glu_shared(
     value: mx.array,
-    routed_gu: tuple[mx.array, mx.array, mx.array],
+    routed_gu: tuple[mx.array, mx.array, Optional[mx.array]],
     groups: ExpertGroups,
     shared_gu: Optional[tuple[mx.array, mx.array, mx.array]],
     *,
     top_k: int,
     routed_bits: int = 4,
     routed_group: int = 32,
+    routed_mode: str = "affine",
+    routed_h32: bool = False,
+    routed_signs: Optional[mx.array] = None,
     shared_bits: int = 8,
     shared_group: int = 64,
     silu_tbl: Optional[mx.array] = None,
@@ -3357,6 +3982,14 @@ def grouped_routed_glu_shared(
     inter = int(w.shape[1]) // 2
     tk = int(top_k)
     dtype = value.dtype
+    rm = str(routed_mode)
+    is_lut4 = rm == "lut4_lm"
+    if is_lut4 and b is not None:
+        raise ValueError("lut4_lm grouped_routed_glu_shared requires biases=None")
+    if not is_lut4 and b is None:
+        raise ValueError("affine grouped_routed_glu_shared requires non-None biases")
+    use_h32 = bool(is_lut4 and routed_h32)
+    use_signs = bool(use_h32 and routed_signs is not None)
     tbl = silu_table(dtype, compiled=True) if silu_tbl is None else silu_tbl
     w_in, s_in, b_in = _maybe_view1(w, s, b, use_one_expert_view=use_one_expert_view)
     use_sp = _m27.single_pass_gu_enabled() if single_pass_gu is None else bool(single_pass_gu)
@@ -3365,7 +3998,9 @@ def grouped_routed_glu_shared(
     if shared_gu is None:
         rh = grouped_routed_glu(
             value, w_in, s_in, b_in, groups,
-            top_k=tk, bits=routed_bits, group_size=routed_group, silu_tbl=tbl,
+            top_k=tk, bits=routed_bits, group_size=routed_group,
+            routed_mode=rm, routed_h32=use_h32, signs=routed_signs,
+            silu_tbl=tbl,
             use_one_expert_view=False,
             single_pass_gu=use_sp,
             stream_hint=use_st,
@@ -3376,14 +4011,22 @@ def grouped_routed_glu_shared(
     kernel, grid = _grouped_routed_glu_kernel(
         rows, hidden, inter, tk, int(routed_bits), int(routed_group),
         True, si, int(shared_bits), int(shared_group), dtype,
-        use_sp, use_st,
+        use_sp, use_st, rm, use_h32, use_signs, s.dtype if is_lut4 else None,
     )
+    inputs: list[mx.array] = [value, w_in, s_in]
+    if not is_lut4:
+        assert b_in is not None
+        inputs.append(b_in)
+    inputs.extend([
+        groups.unique_experts, groups.pair_offsets, groups.pair_indices, groups.num_unique,
+        tbl,
+    ])
+    if use_signs:
+        assert routed_signs is not None
+        inputs.append(routed_signs)
+    inputs.extend(shared_gu)
     routed_h, shared_h = kernel(
-        inputs=[
-            value, w_in, s_in, b_in,
-            groups.unique_experts, groups.pair_offsets, groups.pair_indices, groups.num_unique,
-            tbl, *shared_gu,
-        ],
+        inputs=inputs,
         grid=grid,
         threadgroup=(128, 1, 1),
         output_shapes=[(rows, tk, inter), (rows, si)],
@@ -3397,8 +4040,7 @@ def grouped_routed_glu_shared(
 # ---------------------------------------------------------------------------
 
 
-@lru_cache(maxsize=128)
-def _folded_route_glu_shared_kernel(
+def _folded_route_glu_shared_sources(
     rows: int,
     hidden: int,
     inter: int,
@@ -3411,23 +4053,21 @@ def _folded_route_glu_shared_kernel(
     shared_inter: int,
     shared_bits: int,
     shared_group: int,
-    dtype: Any,
+    *,
     single_pass_gu: bool = False,
     stream_hint: bool = False,
-):
-    """Single launch for narrow widths ``M <= 3``: per-row inline ``softmax + top-k``
-    (zero CSR overhead) + split routed GLU + appended lightweight shared GLU.
-
-    When ``single_pass_gu=True`` (default ON on non-NAX M1-M4 Macs), each of
-    the 4 simdgroups evaluates 2 paired ``(gate, up)`` outputs via ``r_qdot_quad``
-    -- sharing ``(xv, xsum)`` once across ``gate_proj`` and ``up_proj``, halving
-    redundant inline softmax+top-K TGs (``ni // 8`` vs ``ni // 4``), and removing
-    all per-slot ``threadgroup_barrier``s (100% Class-A bit-exact).
-    """
-
+    routed_mode: str = "affine",
+    routed_h32: bool = False,
+    has_signs: bool = False,
+) -> tuple[str, str, int, int, int, bool]:
     m, h, ni, e, tk = int(rows), int(hidden), int(inter), int(num_experts), int(top_k)
     rb, rg = int(routed_bits), int(routed_group)
     si, sb, sg = int(shared_inter), int(shared_bits), int(shared_group)
+    is_lut4 = str(routed_mode) == "lut4_lm"
+    use_h32 = bool(is_lut4 and routed_h32)
+    use_signs = bool(use_h32 and has_signs)
+    if is_lut4 and rb != 4:
+        raise ValueError(f"lut4_lm requires bits=4, got {rb}")
     sp = bool(single_pass_gu) and (ni % 8 == 0)
     sh = bool(stream_hint)
     assert can_fold_route(m, e)
@@ -3447,6 +4087,15 @@ def _folded_route_glu_shared_kernel(
     bpt = vpt * rb // 8
     scale_div = rg // vpt
     wtype = "uint2" if fast else "uint"
+    r_helpers = (
+        _stream_lut4_helpers(fast, h32=use_h32, has_signs=use_signs, prefix="r_")
+        if is_lut4
+        else _stream_qmv_helpers(rb, fast, prefix="r_")
+    )
+    r_sc_t = "__R_SCALE_T__" if is_lut4 else "bfloat"
+    sign_decl = "const device int8_t* sg_p = gu_signs + lane * VPT;" if use_signs else ""
+    sign_arg = "sg_p + k, " if use_signs else ""
+    my_mag_decl = "const ushort my_mag = as_type<ushort>(kLm4Mag[lane & 7u]);" if is_lut4 else ""
 
     header = f"""
     {_ROUTE_TAIL_HEADER}
@@ -3466,7 +4115,7 @@ def _folded_route_glu_shared_kernel(
     constant constexpr uint WBYTES = {wbytes}u;
     constant constexpr uint GPROW = {gprow}u;
     constant constexpr uint BPT = {bpt}u;
-    {_stream_qmv_helpers(rb, fast, prefix="r_")}
+    {r_helpers}
     """
     if has_shared and m == 1:
         s_fast = routed_uses_fast(h, 2 * si, sb)
@@ -3508,8 +4157,44 @@ def _folded_route_glu_shared_kernel(
     )
 
     if sp:
-        if fast:
-            sp_k_loop = f"""
+        if is_lut4:
+            if fast:
+                sp_k_loop = f"""
+        for (uint k = 0u; k < HIDDEN; k += BLK) {{
+            const {wtype} wg0 = mtplx_stream_load((const device {wtype}*)gw_p);
+            const {wtype} wg1 = mtplx_stream_load((const device {wtype}*)(gw_p + WBYTES));
+            const {wtype} wu0 = mtplx_stream_load((const device {wtype}*)uw_p);
+            const {wtype} wu1 = mtplx_stream_load((const device {wtype}*)(uw_p + WBYTES));
+            r_qdot_quad(x_p + k, {sign_arg}lane, my_mag, wg0, float(*gs_p), ga, wg1, float(gs_p[GPROW]), gb, wu0, float(*us_p), ua, wu1, float(us_p[GPROW]), ub);
+            gw_p += BLK * {rb}u / 8u; uw_p += BLK * {rb}u / 8u;
+            gs_p += BLK / GROUP_SIZE;
+            us_p += BLK / GROUP_SIZE;
+        }}"""
+            else:
+                sp_k_loop = f"""
+        int k = 0;
+        for (; k < int(HIDDEN) - int(BLK); k += int(BLK)) {{
+            const {wtype} wg0 = mtplx_stream_load((const device {wtype}*)gw_p);
+            const {wtype} wg1 = mtplx_stream_load((const device {wtype}*)(gw_p + WBYTES));
+            const {wtype} wu0 = mtplx_stream_load((const device {wtype}*)uw_p);
+            const {wtype} wu1 = mtplx_stream_load((const device {wtype}*)(uw_p + WBYTES));
+            r_qdot_quad(x_p + k, {sign_arg}lane, my_mag, wg0, float(*gs_p), ga, wg1, float(gs_p[GPROW]), gb, wu0, float(*us_p), ua, wu1, float(us_p[GPROW]), ub);
+            gw_p += BLK * {rb}u / 8u; uw_p += BLK * {rb}u / 8u;
+            gs_p += BLK / GROUP_SIZE;
+            us_p += BLK / GROUP_SIZE;
+        }}
+        {{
+            const bool live = (int(HIDDEN) - k - int(lane * VPT)) > 0;
+            const {wtype} wg0 = live ? mtplx_stream_load((const device {wtype}*)gw_p) : 0u;
+            const {wtype} wg1 = live ? mtplx_stream_load((const device {wtype}*)(gw_p + WBYTES)) : 0u;
+            const {wtype} wu0 = live ? mtplx_stream_load((const device {wtype}*)uw_p) : 0u;
+            const {wtype} wu1 = live ? mtplx_stream_load((const device {wtype}*)(uw_p + WBYTES)) : 0u;
+            r_qdot_quad_masked(x_p + k, {sign_arg}live, lane, my_mag, wg0, live ? float(*gs_p) : 0.0f, ga, wg1, live ? float(gs_p[GPROW]) : 0.0f, gb, wu0, live ? float(*us_p) : 0.0f, ua, wu1, live ? float(us_p[GPROW]) : 0.0f, ub);
+        }}"""
+            sp_b_decls = ""
+        else:
+            if fast:
+                sp_k_loop = f"""
         for (uint k = 0u; k < HIDDEN; k += BLK) {{
             const {wtype} wg0 = mtplx_stream_load((const device {wtype}*)gw_p);
             const {wtype} wg1 = mtplx_stream_load((const device {wtype}*)(gw_p + WBYTES));
@@ -3520,8 +4205,8 @@ def _folded_route_glu_shared_kernel(
             gs_p += BLK / GROUP_SIZE; gb_p += BLK / GROUP_SIZE;
             us_p += BLK / GROUP_SIZE; ub_p += BLK / GROUP_SIZE;
         }}"""
-        else:
-            sp_k_loop = f"""
+            else:
+                sp_k_loop = f"""
         int k = 0;
         for (; k < int(HIDDEN) - int(BLK); k += int(BLK)) {{
             const {wtype} wg0 = mtplx_stream_load((const device {wtype}*)gw_p);
@@ -3541,9 +4226,13 @@ def _folded_route_glu_shared_kernel(
             const {wtype} wu1 = mtplx_stream_load((const device {wtype}*)(uw_p + WBYTES));
             r_qdot_quad_safe(x_p + k, remaining, wg0, float(*gs_p), float(*gb_p), ga, wg1, float(gs_p[GPROW]), float(gb_p[GPROW]), gb, wu0, float(*us_p), float(*ub_p), ua, wu1, float(us_p[GPROW]), float(ub_p[GPROW]), ub);
         }}"""
+            sp_b_decls = f"""const device bfloat* gb_p = biases + exp_m + (size_t)col0 * GPROW + lane / {scale_div}u;
+        const device bfloat* ub_p = biases + exp_m + (size_t)(INTER + col0) * GPROW + lane / {scale_div}u;"""
         routed_slot_loop = f"""
     const uint col0 = col_tile * 8u + sg_full * 2u;
     const device bfloat* x_p = value + (size_t)row * HIDDEN + lane * VPT;
+    {my_mag_decl}
+    {sign_decl}
     const uint slot_begin = split * SLOTS_PER_TG;
     for (uint s = 0u; s < SLOTS_PER_TG; ++s) {{
         const uint slot = slot_begin + s;
@@ -3552,10 +4241,9 @@ def _folded_route_glu_shared_kernel(
         const size_t exp_m = (size_t)expert * FUSED_OUT * GPROW;
         const device uchar* gw_p = (const device uchar*)weights + exp_w + (size_t)col0 * WBYTES + lane * BPT;
         const device uchar* uw_p = (const device uchar*)weights + exp_w + (size_t)(INTER + col0) * WBYTES + lane * BPT;
-        const device bfloat* gs_p = scales + exp_m + (size_t)col0 * GPROW + lane / {scale_div}u;
-        const device bfloat* gb_p = biases + exp_m + (size_t)col0 * GPROW + lane / {scale_div}u;
-        const device bfloat* us_p = scales + exp_m + (size_t)(INTER + col0) * GPROW + lane / {scale_div}u;
-        const device bfloat* ub_p = biases + exp_m + (size_t)(INTER + col0) * GPROW + lane / {scale_div}u;
+        const device {r_sc_t}* gs_p = scales + exp_m + (size_t)col0 * GPROW + lane / {scale_div}u;
+        const device {r_sc_t}* us_p = scales + exp_m + (size_t)(INTER + col0) * GPROW + lane / {scale_div}u;
+        {sp_b_decls}
         float ga = 0.0f, gb = 0.0f, ua = 0.0f, ub = 0.0f;
         {sp_k_loop}
         ga = simd_sum(ga); gb = simd_sum(gb); ua = simd_sum(ua); ub = simd_sum(ub);
@@ -3566,8 +4254,36 @@ def _folded_route_glu_shared_kernel(
         }}
     }}"""
     else:
-        if fast:
-            k_loop = f"""
+        if is_lut4:
+            if fast:
+                k_loop = f"""
+        for (uint k = 0u; k < HIDDEN; k += BLK) {{
+            const {wtype} wa = mtplx_stream_load((const device {wtype}*)w_p);
+            const {wtype} wb = mtplx_stream_load((const device {wtype}*)(w_p + WBYTES));
+            r_qdot_pair(x_p + k, {sign_arg}lane, my_mag, wa, float(*s_p), ra, wb, float(s_p[GPROW]), rb);
+            w_p += BLK * {rb}u / 8u;
+            s_p += BLK / GROUP_SIZE;
+        }}"""
+            else:
+                k_loop = f"""
+        int k = 0;
+        for (; k < int(HIDDEN) - int(BLK); k += int(BLK)) {{
+            const {wtype} wa = mtplx_stream_load((const device {wtype}*)w_p);
+            const {wtype} wb = mtplx_stream_load((const device {wtype}*)(w_p + WBYTES));
+            r_qdot_pair(x_p + k, {sign_arg}lane, my_mag, wa, float(*s_p), ra, wb, float(s_p[GPROW]), rb);
+            w_p += BLK * {rb}u / 8u;
+            s_p += BLK / GROUP_SIZE;
+        }}
+        {{
+            const bool live = (int(HIDDEN) - k - int(lane * VPT)) > 0;
+            const {wtype} wa = live ? mtplx_stream_load((const device {wtype}*)w_p) : 0u;
+            const {wtype} wb = live ? mtplx_stream_load((const device {wtype}*)(w_p + WBYTES)) : 0u;
+            r_qdot_pair_masked(x_p + k, {sign_arg}live, lane, my_mag, wa, live ? float(*s_p) : 0.0f, ra, wb, live ? float(s_p[GPROW]) : 0.0f, rb);
+        }}"""
+            pair_b_decl = ""
+        else:
+            if fast:
+                k_loop = f"""
         for (uint k = 0u; k < HIDDEN; k += BLK) {{
             const {wtype} wa = mtplx_stream_load((const device {wtype}*)w_p);
             const {wtype} wb = mtplx_stream_load((const device {wtype}*)(w_p + WBYTES));
@@ -3576,8 +4292,8 @@ def _folded_route_glu_shared_kernel(
             s_p += BLK / GROUP_SIZE;
             b_p += BLK / GROUP_SIZE;
         }}"""
-        else:
-            k_loop = f"""
+            else:
+                k_loop = f"""
         int k = 0;
         for (; k < int(HIDDEN) - int(BLK); k += int(BLK)) {{
             const {wtype} wa = mtplx_stream_load((const device {wtype}*)w_p);
@@ -3593,10 +4309,13 @@ def _folded_route_glu_shared_kernel(
             const {wtype} wb = mtplx_stream_load((const device {wtype}*)(w_p + WBYTES));
             r_qdot_pair_safe(x_p + k, remaining, wa, float(*s_p), float(*b_p), ra, wb, float(s_p[GPROW]), float(b_p[GPROW]), rb);
         }}"""
+            pair_b_decl = f"const device bfloat* b_p = biases + exp_m + (size_t)row_off * GPROW + lane / {scale_div}u;"
         routed_slot_loop = f"""
     const uint col0 = col_tile * 4u + sg * 2u;
     const uint row_off = (is_up ? INTER : 0u) + col0;
     const device bfloat* x_p = value + (size_t)row * HIDDEN + lane * VPT;
+    {my_mag_decl}
+    {sign_decl}
 
     const uint slot_begin = split * SLOTS_PER_TG;
     for (uint s = 0u; s < SLOTS_PER_TG; ++s) {{
@@ -3605,8 +4324,8 @@ def _folded_route_glu_shared_kernel(
         const size_t exp_w = (size_t)expert * FUSED_OUT * WBYTES;
         const size_t exp_m = (size_t)expert * FUSED_OUT * GPROW;
         const device uchar* w_p = (const device uchar*)weights + exp_w + (size_t)row_off * WBYTES + lane * BPT;
-        const device bfloat* s_p = scales + exp_m + (size_t)row_off * GPROW + lane / {scale_div}u;
-        const device bfloat* b_p = biases + exp_m + (size_t)row_off * GPROW + lane / {scale_div}u;
+        const device {r_sc_t}* s_p = scales + exp_m + (size_t)row_off * GPROW + lane / {scale_div}u;
+        {pair_b_decl}
         float ra = 0.0f, rb = 0.0f;
         {k_loop}
         if (is_up) {{
@@ -3731,21 +4450,158 @@ def _folded_route_glu_shared_kernel(
 
     {routed_slot_loop}
     """
-    input_names = ["value", "logits", "weights", "scales", "biases", "silu_table"]
+    return header, source, col_tiles, routed_y, shared_y, fast
+
+
+def folded_route_glu_shared_standalone_metal(
+    rows: int,
+    hidden: int,
+    inter: int,
+    num_experts: int,
+    top_k: int,
+    routed_bits: int,
+    routed_group: int,
+    *,
+    norm_topk: bool = True,
+    has_shared: bool = True,
+    shared_inter: int = 512,
+    shared_bits: int = 8,
+    shared_group: int = 64,
+    single_pass_gu: bool = True,
+    stream_hint: bool = False,
+    dtype: Any = mx.bfloat16,
+    routed_mode: str = "affine",
+    routed_h32: bool = False,
+    has_signs: bool = False,
+    scale_dtype: Optional[Any] = None,
+) -> str:
+    """Emit a standalone compilable ``.metal`` unit for ``folded_route_glu_shared``."""
+
+    dtype = check_stream_dtype(dtype, "moe_grouped_verify")
+    is_lut4 = str(routed_mode) == "lut4_lm"
+    eff_sd = dtype if scale_dtype is None else check_stream_dtype(scale_dtype, "moe_grouped_verify scale")
+    use_signs = bool(is_lut4 and routed_h32 and has_signs)
+    hdr, body, _, _, _, _ = _folded_route_glu_shared_sources(
+        rows, hidden, inter, num_experts, top_k, norm_topk,
+        routed_bits, routed_group, has_shared, shared_inter, shared_bits, shared_group,
+        single_pass_gu=single_pass_gu, stream_hint=stream_hint,
+        routed_mode=routed_mode, routed_h32=routed_h32, has_signs=use_signs,
+    )
+    sc_t = "__R_SCALE_T__" if is_lut4 else "bfloat"
+    params = [
+        "    const device bfloat* value [[buffer(0)]]",
+        "    const device bfloat* logits [[buffer(1)]]",
+        "    const device uint* weights [[buffer(2)]]",
+        f"    const device {sc_t}* scales [[buffer(3)]]",
+    ]
+    slot = 4
+    if not is_lut4:
+        params.append(f"    const device bfloat* biases [[buffer({slot})]]")
+        slot += 1
+    params.append(f"    const device bfloat* silu_table [[buffer({slot})]]")
+    slot += 1
+    if use_signs:
+        params.append(f"    const device int8_t* gu_signs [[buffer({slot})]]")
+        slot += 1
+    if has_shared:
+        params.extend([
+            f"    const device bfloat* shared_logits [[buffer({slot})]]",
+            f"    const device uint* shared_gu_w [[buffer({slot + 1})]]",
+            f"    const device bfloat* shared_gu_s [[buffer({slot + 2})]]",
+            f"    const device bfloat* shared_gu_b [[buffer({slot + 3})]]",
+            f"    const device bfloat* gate_table [[buffer({slot + 4})]]",
+        ])
+        slot += 5
+    params.extend([
+        f"    device bfloat* routed_h [[buffer({slot})]]",
+        f"    device uint* expert_ids [[buffer({slot + 1})]]",
+        f"    device bfloat* route_scores [[buffer({slot + 2})]]",
+    ])
+    slot += 3
+    if has_shared:
+        params.extend([
+            f"    device bfloat* shared_h [[buffer({slot})]]",
+            f"    device bfloat* shared_factor [[buffer({slot + 1})]]",
+        ])
+    params.extend([
+        "    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]",
+        "    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]]",
+        "    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]",
+        "    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]",
+    ])
+    full = (
+        f"{hdr}\n"
+        "[[kernel, max_total_threads_per_threadgroup(128)]]\n"
+        "void mtplx_moe_folded_rglu_check(\n"
+        + ",\n".join(params)
+        + "\n) {\n"
+        + body
+        + "\n}\n"
+    )
+    return _specialize_with_rscale(full, dtype, eff_sd if is_lut4 else None)
+
+
+@lru_cache(maxsize=128)
+def _folded_route_glu_shared_kernel(
+    rows: int,
+    hidden: int,
+    inter: int,
+    num_experts: int,
+    top_k: int,
+    norm_topk: bool,
+    routed_bits: int,
+    routed_group: int,
+    has_shared: bool,
+    shared_inter: int,
+    shared_bits: int,
+    shared_group: int,
+    dtype: Any,
+    single_pass_gu: bool = False,
+    stream_hint: bool = False,
+    routed_mode: str = "affine",
+    routed_h32: bool = False,
+    has_signs: bool = False,
+    scale_dtype: Optional[Any] = None,
+):
+    """Single launch for narrow widths ``M <= 3``: per-row inline ``softmax + top-k``
+    (zero CSR overhead) + split routed GLU + appended lightweight shared GLU."""
+
+    m, h, ni, e, tk = int(rows), int(hidden), int(inter), int(num_experts), int(top_k)
+    rb, rg = int(routed_bits), int(routed_group)
+    si, sb, sg = int(shared_inter), int(shared_bits), int(shared_group)
+    rm = str(routed_mode)
+    is_lut4 = rm == "lut4_lm"
+    use_h32 = bool(is_lut4 and routed_h32)
+    use_signs = bool(use_h32 and has_signs)
+    eff_sd = dtype if scale_dtype is None else scale_dtype
+    sp = bool(single_pass_gu) and (ni % 8 == 0)
+    sh = bool(stream_hint)
+    header, source, col_tiles, routed_y, shared_y, fast = _folded_route_glu_shared_sources(
+        m, h, ni, e, tk, norm_topk, rb, rg, has_shared, si, sb, sg,
+        single_pass_gu=sp, stream_hint=sh,
+        routed_mode=rm, routed_h32=use_h32, has_signs=use_signs,
+    )
+    input_names = ["value", "logits", "weights", "scales"]
+    if not is_lut4:
+        input_names.append("biases")
+    input_names.append("silu_table")
+    if use_signs:
+        input_names.append("gu_signs")
     output_names = ["routed_h", "expert_ids", "route_scores"]
     if has_shared:
         input_names.extend(["shared_logits", "shared_gu_w", "shared_gu_s", "shared_gu_b", "gate_table"])
         output_names.extend(["shared_h", "shared_factor"])
     tag = "fast" if fast else "plain"
     sh_tag = f"_sh_si{si}_sb{sb}g{sg}" if has_shared else "_nosh"
+    mode_tag = f"_lm4{'_h32' if use_h32 else ''}{'_sg' if use_signs else ''}{_scale_tag(eff_sd, dtype)}" if is_lut4 else ""
     sp_tag = "_sp" if sp else ""
     st_tag = "_st" if sh else ""
     kernel = mx.fast.metal_kernel(
-        name=f"mtplx_moe_folded_rglu_{tag}_m{m}_h{h}_i{ni}_e{e}_k{tk}_n{int(norm_topk)}_b{rb}g{rg}{sh_tag}{sp_tag}{st_tag}" + kernel_suffix(dtype),
+        name=f"mtplx_moe_folded_rglu_{tag}_m{m}_h{h}_i{ni}_e{e}_k{tk}_n{int(norm_topk)}_b{rb}g{rg}{mode_tag}{sh_tag}{sp_tag}{st_tag}" + kernel_suffix(dtype),
         input_names=input_names,
         output_names=output_names,
-        header=specialize(header, dtype),
-        source=specialize(source, dtype),
+        header=_specialize_with_rscale(header, dtype, eff_sd if is_lut4 else None),
+        source=_specialize_with_rscale(source, dtype, eff_sd if is_lut4 else None),
         ensure_row_contiguous=True,
     )
     return kernel, (col_tiles * 128, routed_y + shared_y, 1)
@@ -3754,7 +4610,7 @@ def _folded_route_glu_shared_kernel(
 def folded_route_glu_shared(
     value: mx.array,
     logits: mx.array,
-    routed_gu: tuple[mx.array, mx.array, mx.array],
+    routed_gu: tuple[mx.array, mx.array, Optional[mx.array]],
     shared_logits: Optional[mx.array],
     shared_gu: Optional[tuple[mx.array, mx.array, mx.array]],
     silu_tbl: mx.array,
@@ -3764,6 +4620,9 @@ def folded_route_glu_shared(
     norm_topk_prob: bool = True,
     routed_bits: int = 4,
     routed_group: int = 32,
+    routed_mode: str = "affine",
+    routed_h32: bool = False,
+    routed_signs: Optional[mx.array] = None,
     shared_bits: int = 8,
     shared_group: int = 64,
     use_one_expert_view: bool = True,
@@ -3776,6 +4635,14 @@ def folded_route_glu_shared(
     inter = int(w.shape[1]) // 2
     tk = int(top_k)
     dtype = value.dtype
+    rm = str(routed_mode)
+    is_lut4 = rm == "lut4_lm"
+    if is_lut4 and b is not None:
+        raise ValueError("lut4_lm folded_route_glu_shared requires biases=None")
+    if not is_lut4 and b is None:
+        raise ValueError("affine folded_route_glu_shared requires non-None biases")
+    use_h32 = bool(is_lut4 and routed_h32)
+    use_signs = bool(use_h32 and routed_signs is not None)
     has_shared = shared_gu is not None and shared_logits is not None and gate_tbl is not None
     si = int(shared_gu[0].shape[0]) // 2 if has_shared else 0
     w_in, s_in, b_in = _maybe_view1(w, s, b, use_one_expert_view=use_one_expert_view)
@@ -3787,8 +4654,16 @@ def folded_route_glu_shared(
         dtype,
         _m27.single_pass_gu_enabled(),
         _m27.stream_weight_hint_enabled(),
+        rm, use_h32, use_signs, s.dtype if is_lut4 else None,
     )
-    inputs: list[mx.array] = [value, logits, w_in, s_in, b_in, silu_tbl]
+    inputs: list[mx.array] = [value, logits, w_in, s_in]
+    if not is_lut4:
+        assert b_in is not None
+        inputs.append(b_in)
+    inputs.append(silu_tbl)
+    if use_signs:
+        assert routed_signs is not None
+        inputs.append(routed_signs)
     out_shapes: list[tuple[int, ...]] = [(rows, tk, inter), (rows, tk), (rows, tk)]
     out_dtypes: list[Any] = [dtype, mx.uint32, dtype]
     if has_shared:
@@ -3814,8 +4689,7 @@ def folded_route_glu_shared(
 # ---------------------------------------------------------------------------
 
 
-@lru_cache(maxsize=128)
-def _fused_routed_down_shared_kernel(
+def _fused_routed_down_shared_sources(
     rows: int,
     hidden: int,
     inter: int,
@@ -3829,22 +4703,21 @@ def _fused_routed_down_shared_kernel(
     hc_count: int,
     has_residual: bool,
     use_gate_table: bool,
-    dtype: Any,
+    *,
     stream_hint: bool = False,
-):
-    """Single-launch fused routed down + parallel shared down SG + exact combine + residual.
-
-    Supports ALL packings (``Q4/g64``, ``Q4/g32``, ``Q8/g64``, ``Q8/g32``),
-    both ``fast`` and ``plain`` routed/shared down, ``M = 1`` (exact
-    ``qmv_fast``/``qmv`` for shared down) and ``M = 2..16`` (exact zero-array
-    ``qmv_wide`` for shared down), ``bfloat16`` and ``float16``, with or
-    without hyper-connection residual, and with or without shared expert.
-    """
-
+    routed_mode: str = "affine",
+    routed_h32: bool = False,
+    has_signs: bool = False,
+) -> tuple[str, str, int]:
     m, h, ni, tk = int(rows), int(hidden), int(inter), int(top_k)
     rb, rg = int(routed_bits), int(routed_group)
     si, sb, sg = int(shared_inter), int(shared_bits), int(shared_group)
     hc = int(hc_count)
+    is_lut4 = str(routed_mode) == "lut4_lm"
+    use_h32 = bool(is_lut4 and routed_h32)
+    use_signs = bool(use_h32 and has_signs)
+    if is_lut4 and rb != 4:
+        raise ValueError(f"lut4_lm requires bits=4, got {rb}")
 
     fast = routed_uses_fast(ni, h, rb)
     vpt = (16 if fast else 8) if rb == 4 else (8 if fast else 4)
@@ -3859,7 +4732,12 @@ def _fused_routed_down_shared_kernel(
     total_sgs = routed_sgs + (1 if has_shared else 0)
     threads = total_sgs * 32
 
-    use_q4_load = (rb == 4 and fast)
+    use_q4_load = (not is_lut4) and (rb == 4 and fast)
+    r_sc_t = "__R_SCALE_T__" if is_lut4 else "bfloat"
+    sign_decl = "const device int8_t* sg_p = down_signs + lane * VPT;" if use_signs else ""
+    sign_arg = "sg_p + k, " if use_signs else ""
+    my_mag_decl = "const ushort my_mag = as_type<ushort>(kLm4Mag[lane & 7u]);" if is_lut4 else ""
+
     header = f"""
     #include <metal_simdgroup>
     #include <metal_stdlib>
@@ -3877,7 +4755,9 @@ def _fused_routed_down_shared_kernel(
     constant constexpr uint BPT = {bpt}u;
     constant constexpr uint ROUTED_SGS = {routed_sgs}u;
     """
-    if use_q4_load:
+    if is_lut4:
+        header += _stream_lut4_helpers(fast, h32=use_h32, has_signs=use_signs, prefix="r_")
+    elif use_q4_load:
         header += _q4_fast_single_row_helpers(prefix="r_")
     else:
         header += _stream_qmv_helpers(rb, fast, prefix="r_")
@@ -3886,7 +4766,61 @@ def _fused_routed_down_shared_kernel(
         s_fast = routed_uses_fast(si, h, sb)
         header += _stream_qmv_helpers(sb, s_fast, prefix="s_")
 
-    if use_q4_load:
+    if is_lut4 and fast:
+        routed_body = f"""
+            float res[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+            for (uint k = 0u; k < INTER; k += 512u) {{
+                float xt[16];
+                r_load_x(x_p + k, {sign_arg}lane, xt);
+                #pragma clang loop unroll(full)
+                for (uint out = 0u; out < 4u; ++out) {{
+                    const uint2 w2 = mtplx_stream_load((const device uint2*)(w_p + out * WBYTES));
+                    res[out] = fma(float(s_p[out * GPROW]), r_lm4_dot16(w2, xt, my_mag), res[out]);
+                }}
+                w_p += 256u;
+                s_p += 512u / GROUP_SIZE;
+            }}
+            #pragma clang loop unroll(full)
+            for (uint out = 0u; out < 4u; ++out) res[out] = simd_sum(res[out]);
+            if (lane == 0u) {{
+                #pragma clang loop unroll(full)
+                for (uint out = 0u; out < 4u; ++out) dots[slot][out] = bfloat(res[out]);
+            }}"""
+    elif is_lut4:
+        routed_body = f"""
+            float ra = 0.0f, rb = 0.0f, rc = 0.0f, rd = 0.0f;
+            int k = 0;
+            for (; k < int(INTER) - int(BLK); k += int(BLK)) {{
+                const {wtype} wa = mtplx_stream_load((const device {wtype}*)w_p);
+                const {wtype} wb = mtplx_stream_load((const device {wtype}*)(w_p + WBYTES));
+                const {wtype} wc = mtplx_stream_load((const device {wtype}*)(w_p + 2u * WBYTES));
+                const {wtype} wd = mtplx_stream_load((const device {wtype}*)(w_p + 3u * WBYTES));
+                const float sca = float(*s_p);
+                const float scb = float(s_p[GPROW]);
+                const float scc = float(s_p[2u * GPROW]);
+                const float scd = float(s_p[3u * GPROW]);
+                r_qdot_quad(x_p + k, {sign_arg}lane, my_mag, wa, sca, ra, wb, scb, rb, wc, scc, rc, wd, scd, rd);
+                w_p += BLK * {rb}u / 8u;
+                s_p += BLK / GROUP_SIZE;
+            }}
+            {{
+                const bool live = (int(INTER) - k - int(lane * VPT)) > 0;
+                const {wtype} wa = live ? mtplx_stream_load((const device {wtype}*)w_p) : 0u;
+                const {wtype} wb = live ? mtplx_stream_load((const device {wtype}*)(w_p + WBYTES)) : 0u;
+                const {wtype} wc = live ? mtplx_stream_load((const device {wtype}*)(w_p + 2u * WBYTES)) : 0u;
+                const {wtype} wd = live ? mtplx_stream_load((const device {wtype}*)(w_p + 3u * WBYTES)) : 0u;
+                const float sca = live ? float(*s_p) : 0.0f;
+                const float scb = live ? float(s_p[GPROW]) : 0.0f;
+                const float scc = live ? float(s_p[2u * GPROW]) : 0.0f;
+                const float scd = live ? float(s_p[3u * GPROW]) : 0.0f;
+                r_qdot_quad_masked(x_p + k, {sign_arg}live, lane, my_mag, wa, sca, ra, wb, scb, rb, wc, scc, rc, wd, scd, rd);
+            }}
+            float da = simd_sum(ra), db = simd_sum(rb), dc = simd_sum(rc), dd = simd_sum(rd);
+            if (lane == 0u) {{
+                dots[slot][0] = bfloat(da); dots[slot][1] = bfloat(db);
+                dots[slot][2] = bfloat(dc); dots[slot][3] = bfloat(dd);
+            }}"""
+    elif use_q4_load:
         routed_body = f"""
             float res[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
             for (uint k = 0u; k < INTER; k += 512u) {{
@@ -3964,6 +4898,7 @@ def _fused_routed_down_shared_kernel(
                 dots[slot][2] = bfloat(dc); dots[slot][3] = bfloat(dd);
             }}"""
 
+    bias_p_decl = "" if is_lut4 else f"const device bfloat* b_p = biases + row_base * GPROW + lane / {scale_div}u;"
     shared_decl = "threadgroup bfloat sh_dots[4];" if has_shared else ""
     shared_sg_code = ""
     if has_shared:
@@ -4089,14 +5024,16 @@ def _fused_routed_down_shared_kernel(
     {shared_decl}
 
     if (sg < ROUTED_SGS) {{
+        {my_mag_decl}
+        {sign_decl}
         for (uint slot = sg; slot < TOP_K; slot += ROUTED_SGS) {{
             const uint pair = row * TOP_K + slot;
             const uint expert = expert_ids[pair];
             const device bfloat* x_p = routed_h + (size_t)pair * INTER + lane * VPT;
             const size_t row_base = (size_t)expert * HIDDEN + col0;
             const device uchar* w_p = (const device uchar*)weights + row_base * WBYTES + lane * BPT;
-            const device bfloat* s_p = scales + row_base * GPROW + lane / {scale_div}u;
-            const device bfloat* b_p = biases + row_base * GPROW + lane / {scale_div}u;
+            const device {r_sc_t}* s_p = scales + row_base * GPROW + lane / {scale_div}u;
+            {bias_p_decl}
             {routed_body}
         }}
     {shared_sg_code}
@@ -4119,7 +5056,142 @@ def _fused_routed_down_shared_kernel(
         {write_code}
     }}
     """
-    input_names = ["routed_h", "weights", "scales", "biases", "expert_ids", "route_scores"]
+    return header, source, threads
+
+
+def fused_routed_down_shared_standalone_metal(
+    rows: int,
+    hidden: int,
+    inter: int,
+    top_k: int,
+    routed_bits: int,
+    routed_group: int,
+    *,
+    has_shared: bool = True,
+    shared_inter: int = 512,
+    shared_bits: int = 8,
+    shared_group: int = 64,
+    hc_count: int = 4,
+    has_residual: bool = True,
+    use_gate_table: bool = False,
+    stream_hint: bool = False,
+    dtype: Any = mx.bfloat16,
+    routed_mode: str = "affine",
+    routed_h32: bool = False,
+    has_signs: bool = False,
+    scale_dtype: Optional[Any] = None,
+) -> str:
+    """Emit a standalone compilable ``.metal`` unit for ``fused_routed_down_shared``."""
+
+    dtype = check_stream_dtype(dtype, "moe_grouped_verify")
+    is_lut4 = str(routed_mode) == "lut4_lm"
+    eff_sd = dtype if scale_dtype is None else check_stream_dtype(scale_dtype, "moe_grouped_verify scale")
+    use_signs = bool(is_lut4 and routed_h32 and has_signs)
+    hdr, body, threads = _fused_routed_down_shared_sources(
+        rows, hidden, inter, top_k, routed_bits, routed_group,
+        has_shared, shared_inter, shared_bits, shared_group,
+        hc_count, has_residual, use_gate_table,
+        stream_hint=stream_hint, routed_mode=routed_mode,
+        routed_h32=routed_h32, has_signs=use_signs,
+    )
+    sc_t = "__R_SCALE_T__" if is_lut4 else "bfloat"
+    params = [
+        "    const device bfloat* routed_h [[buffer(0)]]",
+        "    const device uint* weights [[buffer(1)]]",
+        f"    const device {sc_t}* scales [[buffer(2)]]",
+    ]
+    slot = 3
+    if not is_lut4:
+        params.append(f"    const device bfloat* biases [[buffer({slot})]]")
+        slot += 1
+    params.extend([
+        f"    const device uint* expert_ids [[buffer({slot})]]",
+        f"    const device bfloat* route_scores [[buffer({slot + 1})]]",
+    ])
+    slot += 2
+    if use_signs:
+        params.append(f"    const device int8_t* down_signs [[buffer({slot})]]")
+        slot += 1
+    if has_shared:
+        params.extend([
+            f"    const device bfloat* shared_h [[buffer({slot})]]",
+            f"    const device uint* shared_w [[buffer({slot + 1})]]",
+            f"    const device bfloat* shared_s [[buffer({slot + 2})]]",
+            f"    const device bfloat* shared_b [[buffer({slot + 3})]]",
+            f"    const device bfloat* shared_factor [[buffer({slot + 4})]]",
+        ])
+        slot += 5
+        if use_gate_table:
+            params.append(f"    const device bfloat* gate_table [[buffer({slot})]]")
+            slot += 1
+    if has_residual:
+        params.extend([
+            f"    const device bfloat* hyper [[buffer({slot})]]",
+            f"    const device bfloat* inject [[buffer({slot + 1})]]",
+        ])
+        slot += 2
+    params.append(f"    device bfloat* output [[buffer({slot})]]")
+    params.extend([
+        "    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]",
+        "    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]",
+        "    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]",
+    ])
+    full = (
+        f"{hdr}\n"
+        f"[[kernel, max_total_threads_per_threadgroup({threads})]]\n"
+        "void mtplx_moe_fused_down_check(\n"
+        + ",\n".join(params)
+        + "\n) {\n"
+        + body
+        + "\n}\n"
+    )
+    return _specialize_with_rscale(full, dtype, eff_sd if is_lut4 else None)
+
+
+@lru_cache(maxsize=128)
+def _fused_routed_down_shared_kernel(
+    rows: int,
+    hidden: int,
+    inter: int,
+    top_k: int,
+    routed_bits: int,
+    routed_group: int,
+    has_shared: bool,
+    shared_inter: int,
+    shared_bits: int,
+    shared_group: int,
+    hc_count: int,
+    has_residual: bool,
+    use_gate_table: bool,
+    dtype: Any,
+    stream_hint: bool = False,
+    routed_mode: str = "affine",
+    routed_h32: bool = False,
+    has_signs: bool = False,
+    scale_dtype: Optional[Any] = None,
+):
+    """Single-launch fused routed down + parallel shared down SG + exact combine + residual."""
+
+    m, h, ni, tk = int(rows), int(hidden), int(inter), int(top_k)
+    rb, rg = int(routed_bits), int(routed_group)
+    si, sb, sg = int(shared_inter), int(shared_bits), int(shared_group)
+    hc = int(hc_count)
+    rm = str(routed_mode)
+    is_lut4 = rm == "lut4_lm"
+    use_h32 = bool(is_lut4 and routed_h32)
+    use_signs = bool(use_h32 and has_signs)
+    eff_sd = dtype if scale_dtype is None else scale_dtype
+
+    header, source, threads = _fused_routed_down_shared_sources(
+        m, h, ni, tk, rb, rg, has_shared, si, sb, sg, hc, has_residual, use_gate_table,
+        stream_hint=bool(stream_hint), routed_mode=rm, routed_h32=use_h32, has_signs=use_signs,
+    )
+    input_names = ["routed_h", "weights", "scales"]
+    if not is_lut4:
+        input_names.append("biases")
+    input_names.extend(["expert_ids", "route_scores"])
+    if use_signs:
+        input_names.append("down_signs")
     if has_shared:
         input_names.extend(["shared_h", "shared_w", "shared_s", "shared_b", "shared_factor"])
         if use_gate_table:
@@ -4129,13 +5201,14 @@ def _fused_routed_down_shared_kernel(
     tag = f"res{hc}" if has_residual else "blk"
     sh_tag = f"_si{si}_sb{sb}g{sg}{'_gt' if use_gate_table else ''}" if has_shared else "_nosh"
     m_tag = "m1" if m == 1 else "mw"
+    mode_tag = f"_lm4{'_h32' if use_h32 else ''}{'_sg' if use_signs else ''}{_scale_tag(eff_sd, dtype)}" if is_lut4 else ""
     st_tag = "_st" if bool(stream_hint) else ""
     kernel = mx.fast.metal_kernel(
-        name=f"mtplx_moe_fused_down_{tag}_{m_tag}_h{h}_i{ni}_k{tk}_b{rb}g{rg}{sh_tag}{st_tag}" + kernel_suffix(dtype),
+        name=f"mtplx_moe_fused_down_{tag}_{m_tag}_h{h}_i{ni}_k{tk}_b{rb}g{rg}{mode_tag}{sh_tag}{st_tag}" + kernel_suffix(dtype),
         input_names=input_names,
         output_names=["output"],
-        header=specialize(header, dtype),
-        source=specialize(source, dtype),
+        header=_specialize_with_rscale(header, dtype, eff_sd if is_lut4 else None),
+        source=_specialize_with_rscale(source, dtype, eff_sd if is_lut4 else None),
         ensure_row_contiguous=True,
     )
     return kernel, threads
@@ -4143,7 +5216,7 @@ def _fused_routed_down_shared_kernel(
 
 def fused_routed_down_shared(
     routed_h: mx.array,
-    routed_down: tuple[mx.array, mx.array, mx.array],
+    routed_down: tuple[mx.array, mx.array, Optional[mx.array]],
     expert_ids: mx.array,
     route_scores: mx.array,
     shared_h: Optional[mx.array] = None,
@@ -4154,6 +5227,9 @@ def fused_routed_down_shared(
     *,
     routed_bits: int = 4,
     routed_group: int = 32,
+    routed_mode: str = "affine",
+    routed_h32: bool = False,
+    routed_signs: Optional[mx.array] = None,
     shared_bits: int = 8,
     shared_group: int = 64,
     gate_tbl: Optional[mx.array] = None,
@@ -4165,6 +5241,14 @@ def fused_routed_down_shared(
     w, s, b = routed_down
     hidden = int(w.shape[1])
     dtype = routed_h.dtype
+    rm = str(routed_mode)
+    is_lut4 = rm == "lut4_lm"
+    if is_lut4 and b is not None:
+        raise ValueError("lut4_lm fused_routed_down_shared requires biases=None")
+    if not is_lut4 and b is None:
+        raise ValueError("affine fused_routed_down_shared requires non-None biases")
+    use_h32 = bool(is_lut4 and routed_h32)
+    use_signs = bool(use_h32 and routed_signs is not None)
     has_shared = shared_h is not None and shared_down is not None and shared_factor is not None
     shared_inter = int(shared_h.shape[-1]) if has_shared else 0
     has_residual = hyper is not None and inject is not None
@@ -4178,8 +5262,16 @@ def fused_routed_down_shared(
         has_shared, shared_inter, int(shared_bits), int(shared_group),
         hc_count, has_residual, use_gate_table, dtype,
         _m27.stream_weight_hint_enabled(),
+        rm, use_h32, use_signs, s.dtype if is_lut4 else None,
     )
-    inputs: list[mx.array] = [routed_h, w_in, s_in, b_in, expert_ids, route_scores]
+    inputs: list[mx.array] = [routed_h, w_in, s_in]
+    if not is_lut4:
+        assert b_in is not None
+        inputs.append(b_in)
+    inputs.extend([expert_ids, route_scores])
+    if use_signs:
+        assert routed_signs is not None
+        inputs.append(routed_signs)
     if has_shared:
         inputs.extend([shared_h, *shared_down, shared_factor])
         if use_gate_table:
@@ -4205,19 +5297,24 @@ def fused_routed_down_shared(
 # ---------------------------------------------------------------------------
 
 
-@lru_cache(maxsize=64)
-def _grouped_routed_down_kernel(
+def _grouped_routed_down_sources(
     hidden: int,
     inter: int,
     bits: int,
     group_size: int,
-    dtype: Any,
+    *,
     stream_hint: bool = False,
-):
-    """2 SGs (64 threads, 8 outputs/TG, 4 outputs/SG) coalesced routed down."""
-
+    routed_mode: str = "affine",
+    routed_h32: bool = False,
+    has_signs: bool = False,
+) -> tuple[str, str, bool]:
     h, ni = int(hidden), int(inter)
     b, gs = int(bits), int(group_size)
+    is_lut4 = str(routed_mode) == "lut4_lm"
+    use_h32 = bool(is_lut4 and routed_h32)
+    use_signs = bool(use_h32 and has_signs)
+    if is_lut4 and b != 4:
+        raise ValueError(f"lut4_lm requires bits=4, got {b}")
     fast = routed_uses_fast(ni, h, b)
     vpt = (16 if fast else 8) if b == 4 else (8 if fast else 4)
     blk = vpt * 32
@@ -4226,6 +5323,15 @@ def _grouped_routed_down_kernel(
     bpt = vpt * b // 8
     scale_div = gs // vpt
     wtype = "uint2" if fast else "uint"
+    helpers = (
+        _stream_lut4_helpers(fast, h32=use_h32, has_signs=use_signs)
+        if is_lut4
+        else _stream_qmv_helpers(b, fast)
+    )
+    r_sc_t = "__R_SCALE_T__" if is_lut4 else "bfloat"
+    sign_decl = "const device int8_t* sg_p = down_signs + lane * VPT;" if use_signs else ""
+    sign_arg = "sg_p + k, " if use_signs else ""
+    my_mag_decl = "const ushort my_mag = as_type<ushort>(kLm4Mag[lane & 7u]);" if is_lut4 else ""
 
     header = f"""
     #include <metal_simdgroup>
@@ -4240,11 +5346,72 @@ def _grouped_routed_down_kernel(
     constant constexpr uint WBYTES = {wbytes}u;
     constant constexpr uint GPROW = {gprow}u;
     constant constexpr uint BPT = {bpt}u;
-    {_stream_qmv_helpers(b, fast)}
+    {helpers}
     """
 
-    if fast:
-        k_loop = f"""
+    if is_lut4:
+        if fast:
+            k_loop = f"""
+        for (uint k = 0u; k < INTER; k += BLK) {{
+            const {wtype} wa = mtplx_stream_load((const device {wtype}*)w_p);
+            const {wtype} wb = mtplx_stream_load((const device {wtype}*)(w_p + WBYTES));
+            const {wtype} wc = mtplx_stream_load((const device {wtype}*)(w_p + 2u * WBYTES));
+            const {wtype} wd = mtplx_stream_load((const device {wtype}*)(w_p + 3u * WBYTES));
+            const float sca = float(*s_p);
+            const float scb = float(s_p[GPROW]);
+            const float scc = float(s_p[2u * GPROW]);
+            const float scd = float(s_p[3u * GPROW]);
+
+            qdot_quad(x0 + k, {sign_arg}lane, my_mag, wa, sca, r0a, wb, scb, r0b, wc, scc, r0c, wd, scd, r0d);
+            if (cnt > 1u) qdot_quad(x1 + k, {sign_arg}lane, my_mag, wa, sca, r1a, wb, scb, r1b, wc, scc, r1c, wd, scd, r1d);
+            if (cnt > 2u) qdot_quad(x2 + k, {sign_arg}lane, my_mag, wa, sca, r2a, wb, scb, r2b, wc, scc, r2c, wd, scd, r2d);
+            if (cnt > 3u) qdot_quad(x3 + k, {sign_arg}lane, my_mag, wa, sca, r3a, wb, scb, r3b, wc, scc, r3c, wd, scd, r3d);
+
+            w_p += BLK * {b}u / 8u;
+            s_p += BLK / GROUP_SIZE;
+        }}"""
+        else:
+            k_loop = f"""
+        int k = 0;
+        for (; k < int(INTER) - int(BLK); k += int(BLK)) {{
+            const {wtype} wa = mtplx_stream_load((const device {wtype}*)w_p);
+            const {wtype} wb = mtplx_stream_load((const device {wtype}*)(w_p + WBYTES));
+            const {wtype} wc = mtplx_stream_load((const device {wtype}*)(w_p + 2u * WBYTES));
+            const {wtype} wd = mtplx_stream_load((const device {wtype}*)(w_p + 3u * WBYTES));
+            const float sca = float(*s_p);
+            const float scb = float(s_p[GPROW]);
+            const float scc = float(s_p[2u * GPROW]);
+            const float scd = float(s_p[3u * GPROW]);
+
+            qdot_quad(x0 + k, {sign_arg}lane, my_mag, wa, sca, r0a, wb, scb, r0b, wc, scc, r0c, wd, scd, r0d);
+            if (cnt > 1u) qdot_quad(x1 + k, {sign_arg}lane, my_mag, wa, sca, r1a, wb, scb, r1b, wc, scc, r1c, wd, scd, r1d);
+            if (cnt > 2u) qdot_quad(x2 + k, {sign_arg}lane, my_mag, wa, sca, r2a, wb, scb, r2b, wc, scc, r2c, wd, scd, r2d);
+            if (cnt > 3u) qdot_quad(x3 + k, {sign_arg}lane, my_mag, wa, sca, r3a, wb, scb, r3b, wc, scc, r3c, wd, scd, r3d);
+
+            w_p += BLK * {b}u / 8u;
+            s_p += BLK / GROUP_SIZE;
+        }}
+        {{
+            const bool live = (int(INTER) - k - int(lane * VPT)) > 0;
+            const {wtype} wa = live ? mtplx_stream_load((const device {wtype}*)w_p) : 0u;
+            const {wtype} wb = live ? mtplx_stream_load((const device {wtype}*)(w_p + WBYTES)) : 0u;
+            const {wtype} wc = live ? mtplx_stream_load((const device {wtype}*)(w_p + 2u * WBYTES)) : 0u;
+            const {wtype} wd = live ? mtplx_stream_load((const device {wtype}*)(w_p + 3u * WBYTES)) : 0u;
+            const float sca = live ? float(*s_p) : 0.0f;
+            const float scb = live ? float(s_p[GPROW]) : 0.0f;
+            const float scc = live ? float(s_p[2u * GPROW]) : 0.0f;
+            const float scd = live ? float(s_p[3u * GPROW]) : 0.0f;
+
+            qdot_quad_masked(x0 + k, {sign_arg}live, lane, my_mag, wa, sca, r0a, wb, scb, r0b, wc, scc, r0c, wd, scd, r0d);
+            if (cnt > 1u) qdot_quad_masked(x1 + k, {sign_arg}live, lane, my_mag, wa, sca, r1a, wb, scb, r1b, wc, scc, r1c, wd, scd, r1d);
+            if (cnt > 2u) qdot_quad_masked(x2 + k, {sign_arg}live, lane, my_mag, wa, sca, r2a, wb, scb, r2b, wc, scc, r2c, wd, scd, r2d);
+            if (cnt > 3u) qdot_quad_masked(x3 + k, {sign_arg}live, lane, my_mag, wa, sca, r3a, wb, scb, r3b, wc, scc, r3c, wd, scd, r3d);
+        }}"""
+        bias_row_decl = ""
+        bias_p_decl = ""
+    else:
+        if fast:
+            k_loop = f"""
         for (uint k = 0u; k < INTER; k += BLK) {{
             const {wtype} wa = mtplx_stream_load((const device {wtype}*)w_p);
             const {wtype} wb = mtplx_stream_load((const device {wtype}*)(w_p + WBYTES));
@@ -4264,8 +5431,8 @@ def _grouped_routed_down_kernel(
             s_p += BLK / GROUP_SIZE;
             b_p += BLK / GROUP_SIZE;
         }}"""
-    else:
-        k_loop = f"""
+        else:
+            k_loop = f"""
         int k = 0;
         for (; k < int(INTER) - int(BLK); k += int(BLK)) {{
             const {wtype} wa = mtplx_stream_load((const device {wtype}*)w_p);
@@ -4302,6 +5469,8 @@ def _grouped_routed_down_kernel(
             if (cnt > 2u) qdot_quad_safe(x2 + k, remaining, wa, sca, bia, r2a, wb, scb, bib, r2b, wc, scc, bic, r2c, wd, scd, bid, r2d);
             if (cnt > 3u) qdot_quad_safe(x3 + k, remaining, wa, sca, bia, r3a, wb, scb, bib, r3b, wc, scc, bic, r3c, wd, scd, bid, r3d);
         }}"""
+        bias_row_decl = f"const device bfloat* b_row0 = biases + row_base * GPROW + lane / {scale_div}u;"
+        bias_p_decl = "const device bfloat* b_p = b_row0;"
 
     source = f"""
     const uint group_idx = threadgroup_position_in_grid.y;
@@ -4315,11 +5484,13 @@ def _grouped_routed_down_kernel(
     const uint lane = thread_index_in_simdgroup;
     const uint col0 = threadgroup_position_in_grid.x * 8u + sg * 4u;
     const uint expert = unique_experts[group_idx];
+    {my_mag_decl}
+    {sign_decl}
 
     const size_t row_base = (size_t)expert * HIDDEN + col0;
     const device uchar* w_row0 = (const device uchar*)weights + row_base * WBYTES + lane * BPT;
-    const device bfloat* s_row0 = scales + row_base * GPROW + lane / {scale_div}u;
-    const device bfloat* b_row0 = biases + row_base * GPROW + lane / {scale_div}u;
+    const device {r_sc_t}* s_row0 = scales + row_base * GPROW + lane / {scale_div}u;
+    {bias_row_decl}
 
     for (uint base = start; base < end; base += 4u) {{
         const uint cnt = min(4u, end - base);
@@ -4333,8 +5504,8 @@ def _grouped_routed_down_kernel(
         const device bfloat* x3 = routed_h + (size_t)p3 * INTER + lane * VPT;
 
         const device uchar* w_p = w_row0;
-        const device bfloat* s_p = s_row0;
-        const device bfloat* b_p = b_row0;
+        const device {r_sc_t}* s_p = s_row0;
+        {bias_p_decl}
 
         float r0a = 0.0f, r0b = 0.0f, r0c = 0.0f, r0d = 0.0f;
         float r1a = 0.0f, r1b = 0.0f, r1c = 0.0f, r1d = 0.0f;
@@ -4359,17 +5530,112 @@ def _grouped_routed_down_kernel(
         #undef WRITE_DN4
     }}
     """
+    return header, source, fast
+
+
+def grouped_routed_down_standalone_metal(
+    hidden: int,
+    inter: int,
+    bits: int,
+    group_size: int,
+    *,
+    stream_hint: bool = False,
+    dtype: Any = mx.bfloat16,
+    routed_mode: str = "affine",
+    routed_h32: bool = False,
+    has_signs: bool = False,
+    scale_dtype: Optional[Any] = None,
+) -> str:
+    """Emit a standalone compilable ``.metal`` unit for ``grouped_routed_down``."""
+
+    dtype = check_stream_dtype(dtype, "moe_grouped_verify")
+    is_lut4 = str(routed_mode) == "lut4_lm"
+    eff_sd = dtype if scale_dtype is None else check_stream_dtype(scale_dtype, "moe_grouped_verify scale")
+    use_signs = bool(is_lut4 and routed_h32 and has_signs)
+    hdr, body, _ = _grouped_routed_down_sources(
+        hidden, inter, bits, group_size,
+        stream_hint=stream_hint, routed_mode=routed_mode,
+        routed_h32=routed_h32, has_signs=use_signs,
+    )
+    sc_t = "__R_SCALE_T__" if is_lut4 else "bfloat"
+    params = [
+        "    const device bfloat* routed_h [[buffer(0)]]",
+        "    const device uint* weights [[buffer(1)]]",
+        f"    const device {sc_t}* scales [[buffer(2)]]",
+    ]
+    slot = 3
+    if not is_lut4:
+        params.append(f"    const device bfloat* biases [[buffer({slot})]]")
+        slot += 1
+    params.extend([
+        f"    const device uint* unique_experts [[buffer({slot})]]",
+        f"    const device uint* pair_offsets [[buffer({slot + 1})]]",
+        f"    const device uint* pair_indices [[buffer({slot + 2})]]",
+        f"    const device uint* num_unique [[buffer({slot + 3})]]",
+    ])
+    slot += 4
+    if use_signs:
+        params.append(f"    const device int8_t* down_signs [[buffer({slot})]]")
+        slot += 1
+    params.append(f"    device bfloat* down_buf [[buffer({slot})]]")
+    params.extend([
+        "    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]",
+        "    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]",
+        "    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]",
+    ])
+    full = (
+        f"{hdr}\n"
+        "[[kernel, max_total_threads_per_threadgroup(64)]]\n"
+        "void mtplx_moe_grouped_down_check(\n"
+        + ",\n".join(params)
+        + "\n) {\n"
+        + body
+        + "\n}\n"
+    )
+    return _specialize_with_rscale(full, dtype, eff_sd if is_lut4 else None)
+
+
+@lru_cache(maxsize=64)
+def _grouped_routed_down_kernel(
+    hidden: int,
+    inter: int,
+    bits: int,
+    group_size: int,
+    dtype: Any,
+    stream_hint: bool = False,
+    routed_mode: str = "affine",
+    routed_h32: bool = False,
+    has_signs: bool = False,
+    scale_dtype: Optional[Any] = None,
+):
+    """2 SGs (64 threads, 8 outputs/TG, 4 outputs/SG) coalesced routed down."""
+
+    h, ni = int(hidden), int(inter)
+    b, gs = int(bits), int(group_size)
+    rm = str(routed_mode)
+    is_lut4 = rm == "lut4_lm"
+    use_h32 = bool(is_lut4 and routed_h32)
+    use_signs = bool(use_h32 and has_signs)
+    eff_sd = dtype if scale_dtype is None else scale_dtype
+    header, source, fast = _grouped_routed_down_sources(
+        h, ni, b, gs, stream_hint=bool(stream_hint),
+        routed_mode=rm, routed_h32=use_h32, has_signs=use_signs,
+    )
+    input_names = ["routed_h", "weights", "scales"]
+    if not is_lut4:
+        input_names.append("biases")
+    input_names.extend(["unique_experts", "pair_offsets", "pair_indices", "num_unique"])
+    if use_signs:
+        input_names.append("down_signs")
     tag = "fast" if fast else "plain"
+    mode_tag = f"_lm4{'_h32' if use_h32 else ''}{'_sg' if use_signs else ''}{_scale_tag(eff_sd, dtype)}" if is_lut4 else ""
     st_tag = "_st" if bool(stream_hint) else ""
     return mx.fast.metal_kernel(
-        name=f"mtplx_moe_grouped_down_{tag}_h{h}_i{ni}_b{b}_g{gs}{st_tag}" + kernel_suffix(dtype),
-        input_names=[
-            "routed_h", "weights", "scales", "biases",
-            "unique_experts", "pair_offsets", "pair_indices", "num_unique",
-        ],
+        name=f"mtplx_moe_grouped_down_{tag}_h{h}_i{ni}_b{b}_g{gs}{mode_tag}{st_tag}" + kernel_suffix(dtype),
+        input_names=input_names,
         output_names=["down_buf"],
-        header=specialize(header, dtype),
-        source=specialize(source, dtype),
+        header=_specialize_with_rscale(header, dtype, eff_sd if is_lut4 else None),
+        source=_specialize_with_rscale(source, dtype, eff_sd if is_lut4 else None),
         ensure_row_contiguous=True,
     )
 
@@ -4378,11 +5644,14 @@ def grouped_routed_down(
     routed_h: mx.array,
     weights: mx.array,
     scales: mx.array,
-    biases: mx.array,
+    biases: Optional[mx.array],
     groups: ExpertGroups,
     *,
     bits: int = 4,
     group_size: int = 32,
+    routed_mode: str = "affine",
+    routed_h32: bool = False,
+    signs: Optional[mx.array] = None,
     use_one_expert_view: bool = True,
 ) -> mx.array:
     """Coalesced routed down projection, returning ``down_buf [M, K, H]``."""
@@ -4391,15 +5660,29 @@ def grouped_routed_down(
     hidden = int(weights.shape[1])
     pairs = rows * top_k
     dtype = routed_h.dtype
+    rm = str(routed_mode)
+    is_lut4 = rm == "lut4_lm"
+    if is_lut4 and biases is not None:
+        raise ValueError("lut4_lm grouped_routed_down requires biases=None")
+    if not is_lut4 and biases is None:
+        raise ValueError("affine grouped_routed_down requires non-None biases")
+    use_h32 = bool(is_lut4 and routed_h32)
+    use_signs = bool(use_h32 and signs is not None)
     w_in, s_in, b_in = _maybe_view1(weights, scales, biases, use_one_expert_view=use_one_expert_view)
     kernel = _grouped_routed_down_kernel(
-        hidden, inter, int(bits), int(group_size), dtype, _m27.stream_weight_hint_enabled()
+        hidden, inter, int(bits), int(group_size), dtype, _m27.stream_weight_hint_enabled(),
+        rm, use_h32, use_signs, scales.dtype if is_lut4 else None,
     )
+    inputs: list[mx.array] = [routed_h, w_in, s_in]
+    if not is_lut4:
+        assert b_in is not None
+        inputs.append(b_in)
+    inputs.extend([groups.unique_experts, groups.pair_offsets, groups.pair_indices, groups.num_unique])
+    if use_signs:
+        assert signs is not None
+        inputs.append(signs)
     (down_buf,) = kernel(
-        inputs=[
-            routed_h, w_in, s_in, b_in,
-            groups.unique_experts, groups.pair_offsets, groups.pair_indices, groups.num_unique,
-        ],
+        inputs=inputs,
         grid=((hidden // 8) * 64, pairs, 1),
         threadgroup=(64, 1, 1),
         output_shapes=[(rows, top_k, hidden)],
@@ -4767,6 +6050,16 @@ def forward(
 
     router_pack = (block.gate.weight, block.gate.scales, block.gate.biases)
     rgu_pack, rdown_pack = _cached_routed_views(block, use_one_expert_view=use_one_expert_view)
+    rgu_signs = (
+        getattr(block.switch_mlp, "gu_hadamard_in_signs", None)
+        if packing.routed_h32
+        else None
+    )
+    rdown_signs = (
+        getattr(block.switch_mlp.down_proj, "hadamard_in_signs", None)
+        if packing.routed_down_h32
+        else None
+    )
 
     has_shared = bool(packing.has_shared)
     has_unfused_shared = (not has_shared) and (getattr(block, "shared_expert", None) is not None)
@@ -4809,6 +6102,7 @@ def forward(
     if (
         down_mode == "auto"
         and not has_unfused_shared
+        and not packing.has_lut4
         and _m27.persistent_moe_available(
             geom.hidden,
             geom.inter,
@@ -4889,6 +6183,9 @@ def forward(
             norm_topk_prob=geom.norm_topk_prob,
             routed_bits=packing.routed_bits,
             routed_group=packing.routed_group,
+            routed_mode=packing.routed_mode,
+            routed_h32=packing.routed_h32,
+            routed_signs=rgu_signs,
             shared_bits=packing.shared_bits,
             shared_group=packing.shared_group,
             use_one_expert_view=False,  # already viewed via _cached_routed_views
@@ -4911,6 +6208,9 @@ def forward(
             top_k=geom.top_k,
             routed_bits=packing.routed_bits,
             routed_group=packing.routed_group,
+            routed_mode=packing.routed_mode,
+            routed_h32=packing.routed_h32,
+            routed_signs=rgu_signs,
             shared_bits=packing.shared_bits,
             shared_group=packing.shared_group,
             silu_tbl=silu_tbl,
@@ -4931,6 +6231,9 @@ def forward(
             inject if fuse_res_in_down else None,
             routed_bits=packing.eff_routed_down_bits,
             routed_group=packing.eff_routed_down_group,
+            routed_mode=packing.eff_routed_down_mode,
+            routed_h32=packing.routed_down_h32,
+            routed_signs=rdown_signs,
             shared_bits=packing.shared_bits,
             shared_group=packing.shared_group,
             use_one_expert_view=False,  # already viewed via _cached_routed_views
@@ -4943,6 +6246,9 @@ def forward(
             groups,
             bits=packing.eff_routed_down_bits,
             group_size=packing.eff_routed_down_group,
+            routed_mode=packing.eff_routed_down_mode,
+            routed_h32=packing.routed_down_h32,
+            signs=rdown_signs,
             use_one_expert_view=False,
         )
         out = reduce_shared_residual(
@@ -4972,6 +6278,196 @@ def forward(
     return out if has_residual else out.reshape(*x.shape)
 
 
+def _fwht32_pre_f32(x: mx.array, signs: Optional[mx.array]) -> mx.array:
+    """Exact float32 block-32 orthonormal Sylvester WHT with pre-signs (for self-check only)."""
+
+    import math
+
+    y = x.astype(mx.float32)
+    if signs is not None:
+        y = y * signs.astype(mx.float32)
+    dim = int(y.shape[-1])
+    lead = y.shape[:-1]
+    nb = dim // 32
+    y = y.reshape(*lead, nb, 32)
+    stride = 1
+    while stride < 32:
+        y = y.reshape(*lead, nb, 32 // (2 * stride), 2, stride)
+        left, right = y[..., 0, :], y[..., 1, :]
+        y = mx.stack([left + right, left - right], axis=-2).reshape(*lead, nb, 32)
+        stride *= 2
+    return y.reshape(x.shape) * (1.0 / math.sqrt(32.0))
+
+
+def _dequant_lm4_subset_f32(
+    lut4_w: mx.array, scales: mx.array, group_size: int
+) -> mx.array:
+    """Exact float32 dequantizer for ``lut4_lm`` subset ``[U, out, in//8]``."""
+
+    mag = mx.array(LM4_MAG_EXACT, dtype=mx.float16).astype(mx.float32)
+    lut = mx.concatenate([mag, -mag], axis=0)
+    shifts = mx.arange(0, 32, 4, dtype=mx.uint32)
+    codes = ((lut4_w[..., None] >> shifts) & mx.array(0xF, dtype=mx.uint32)).astype(mx.int32)
+    lead = lut4_w.shape[:-1]
+    k = int(lut4_w.shape[-1]) * 8
+    gs = int(group_size)
+    return (
+        mx.take(lut, codes.reshape(*lead, k), axis=0).reshape(*lead, k // gs, gs)
+        * scales.astype(mx.float32)[..., None]
+    ).reshape(*lead, k)
+
+
+def _lut4_indexed_mm_f32(
+    x_f32: mx.array,
+    lut4_w: mx.array,
+    scales: mx.array,
+    expert_ids_list: list[int],
+    group_size: int,
+    *,
+    expert_chunk: int = 8,
+) -> mx.array:
+    """Compute ``y[p] = x_f32[p] @ dequant(lut4_w[expert_ids_list[p]]).T`` in bounded memory."""
+
+    out_dim = int(lut4_w.shape[1])
+    total_pairs = len(expert_ids_list)
+    by_expert: dict[int, list[int]] = {}
+    for p, e in enumerate(expert_ids_list):
+        by_expert.setdefault(int(e), []).append(p)
+    uniq = sorted(by_expert.keys())
+    pieces: list[tuple[list[int], mx.array]] = []
+    for c0 in range(0, len(uniq), expert_chunk):
+        sub_e = uniq[c0 : c0 + expert_chunk]
+        u_idx = mx.array(sub_e, dtype=mx.int32)
+        w_sub = _dequant_lm4_subset_f32(lut4_w[u_idx], scales[u_idx], group_size)
+        for local_i, e in enumerate(sub_e):
+            ps = by_expert[e]
+            p_arr = mx.array(ps, dtype=mx.int32)
+            yp = x_f32[p_arr] @ w_sub[local_i].T
+            pieces.append((ps, yp))
+        mx.eval(*(yp for _, yp in pieces[-len(sub_e):]))
+    out_rows: list[Optional[mx.array]] = [None] * total_pairs
+    for ps, yp in pieces:
+        for j, p in enumerate(ps):
+            out_rows[p] = yp[j]
+    return mx.stack(out_rows, axis=0) if total_pairs else mx.zeros((0, out_dim), dtype=mx.float32)
+
+
+def _lut4_block_reference(
+    block: Any,
+    x: mx.array,
+    hyper: Optional[mx.array] = None,
+    inject: Optional[mx.array] = None,
+) -> mx.array:
+    """Independent exact float32 reference for ``lut4_lm`` / mixed ``SparseMoeBlock`` self-checks."""
+
+    from mtplx.attention_math import attention_gate
+    from mtplx.models.qwen4_exp import _hyper_residual_write
+
+    dtype = x.dtype
+    gates = mx.softmax(block.gate(x), axis=-1, precise=True)
+    k = int(block.top_k)
+    inds = mx.argpartition(gates, kth=-k, axis=-1)[..., -k:]
+    scores = mx.take_along_axis(gates, inds, axis=-1)
+    if bool(getattr(block, "norm_topk_prob", True)):
+        scores = scores / scores.sum(axis=-1, keepdims=True)
+    mx.eval(inds, scores)
+
+    flat_x = x.reshape(-1, int(x.shape[-1]))
+    rows = int(flat_x.shape[0])
+    eids_list = [int(v) for v in inds.reshape(rows * k).tolist()]
+
+    routed = block.switch_mlp
+    dn = routed.down_proj
+    if str(getattr(routed, "mode", "affine")) == "lut4_lm":
+        hblock = int(getattr(routed, "hadamard_block", 32) or 0)
+        gu_signs = getattr(routed, "gu_hadamard_in_signs", None) if hblock == 32 else None
+        x_in = _fwht32_pre_f32(flat_x, gu_signs) if hblock == 32 else flat_x.astype(mx.float32)
+        row_ids = mx.repeat(mx.arange(rows, dtype=mx.int32), k)
+        gu_f = _lut4_indexed_mm_f32(
+            x_in[row_ids],
+            routed.gu_lut4_weight,
+            routed.gu_scales,
+            eids_list,
+            int(routed.group_size),
+        )
+        g_t, u_t = mx.split(gu_f.astype(dtype), 2, axis=-1)
+        h_act = (nn.silu(g_t) * u_t).reshape(rows, k, -1)
+    else:
+        gu = mx.gather_qmm(
+            mx.expand_dims(flat_x, (-2, -3)),
+            routed.gu_weight,
+            routed.gu_scales,
+            routed.gu_biases,
+            rhs_indices=inds.reshape(rows, k),
+            transpose=True,
+            group_size=int(routed.group_size),
+            bits=int(routed.bits),
+            mode="affine",
+            sorted_indices=False,
+        )
+        g_t, u_t = mx.split(gu.squeeze(-2), 2, axis=-1)
+        h_act = nn.silu(g_t) * u_t
+
+    if str(getattr(dn, "mode", "affine")) == "lut4_lm":
+        dn_hblock = int(getattr(dn, "hadamard_block", 32) or 0)
+        dn_signs = getattr(dn, "hadamard_in_signs", None) if dn_hblock == 32 else None
+        h_flat = h_act.reshape(rows * k, -1)
+        h_in = _fwht32_pre_f32(h_flat, dn_signs) if dn_hblock == 32 else h_flat.astype(mx.float32)
+        y = _lut4_indexed_mm_f32(
+            h_in,
+            dn.lut4_weight,
+            dn.scales,
+            eids_list,
+            int(dn.group_size),
+        ).astype(dtype).reshape(rows, k, -1)
+    else:
+        y = mx.gather_qmm(
+            mx.expand_dims(h_act, -2),
+            dn.weight,
+            dn.scales,
+            dn.biases,
+            rhs_indices=inds.reshape(rows, k),
+            transpose=True,
+            group_size=int(dn.group_size),
+            bits=int(dn.bits),
+            mode="affine",
+            sorted_indices=False,
+        ).squeeze(-2)
+
+    y = y.reshape(*inds.shape, -1)
+    block_out = (y * scores[..., None]).sum(axis=-2)
+    if getattr(block, "shared_expert", None) is not None:
+        block_out = block_out + attention_gate(block.shared_expert(x), block.shared_expert_gate(x))
+    if hyper is not None and inject is not None:
+        return _hyper_residual_write(hyper, block_out, inject)
+    return block_out
+
+
+def _lut4_outputs_close(want: mx.array, got: mx.array, dtype: Any) -> Optional[str]:
+    """Return None if ``got`` matches ``want`` within strict Class-C ``lut4_lm`` bounds."""
+
+    if tuple(want.shape) != tuple(got.shape) or want.dtype != got.dtype:
+        return f"shape/dtype mismatch: got {tuple(got.shape)} {got.dtype}, want {tuple(want.shape)} {want.dtype}"
+    if not bool(mx.all(mx.isfinite(got)).item()):
+        return "non-finite output detected"
+    wf = want.astype(mx.float32).reshape(-1)
+    gf = got.astype(mx.float32).reshape(-1)
+    diff = gf - wf
+    wn = float(mx.sqrt(mx.sum(wf * wf)).item())
+    gn = float(mx.sqrt(mx.sum(gf * gf)).item())
+    dn = float(mx.sqrt(mx.sum(diff * diff)).item())
+    if wn < 1e-6:
+        max_abs = float(mx.max(mx.abs(diff)).item())
+        return None if max_abs <= 1e-3 else f"zero-ref max_abs={max_abs:.4g} > 1e-3"
+    cos = float(mx.sum(wf * gf).item()) / max(wn * gn, 1e-12)
+    rel = dn / wn
+    min_cos = 0.9995 if dtype == mx.bfloat16 else 0.9999
+    max_rel = 0.03 if dtype == mx.bfloat16 else 0.01
+    if cos < min_cos or rel > max_rel:
+        return f"cos={cos:.6f} (min {min_cos}), rel_l2={rel:.5f} (max {max_rel})"
+    return None
+
+
 def _stock_block_forward(
     block: Any,
     x: mx.array,
@@ -4980,6 +6476,13 @@ def _stock_block_forward(
 ) -> mx.array:
     from mtplx.models.qwen4_exp import SparseMoeBlock, _hyper_residual_write
 
+    routed = getattr(block, "switch_mlp", None)
+    dn = getattr(routed, "down_proj", None)
+    if (
+        str(getattr(routed, "mode", "affine")) == "lut4_lm"
+        or str(getattr(dn, "mode", "affine")) == "lut4_lm"
+    ):
+        return _lut4_block_reference(block, x, hyper, inject)
     if getattr(block, "shared_expert", None) is None:
         gates = mx.softmax(block.gate(x), axis=-1, precise=True)
         k = int(block.top_k)
@@ -5080,17 +6583,26 @@ def install(
                 else:
                     hyper, inject = None, None
                 try:
-                    want = _run_in_context(
-                        launch_cuts.COMPILED,
-                        lambda a, b, c: _stock_block_forward(block, a, b, c),
-                        x, hyper, inject,
-                    )
+                    if packing.has_lut4:
+                        want = _lut4_block_reference(block, x, hyper, inject)
+                        mx.eval(want)
+                    else:
+                        want = _run_in_context(
+                            launch_cuts.COMPILED,
+                            lambda a, b, c: _stock_block_forward(block, a, b, c),
+                            x, hyper, inject,
+                        )
                     got = _run_in_context(
                         launch_cuts.COMPILED,
                         lambda a, b, c: forward(block, a, b, c, context=launch_cuts.COMPILED, down_mode=down_mode),
                         x, hyper, inject,
                     )
-                    if not launch_cuts.bits_equal(want, got):
+                    if packing.has_lut4:
+                        tol_err = _lut4_outputs_close(want, got, dtype)
+                        if tol_err is not None:
+                            why = f"lut4_lm mismatch at M={m} ({down_mode}): {tol_err}"
+                            break
+                    elif not launch_cuts.bits_equal(want, got):
                         why = f"bit mismatch at M={m} ({down_mode})"
                         break
                 except Exception as exc:  # noqa: BLE001

@@ -539,6 +539,8 @@ def applies(
     or ``float32``) fused into the epilogue before storing ``T``.
     """
 
+    if mode != "affine" or bits not in _BITS or group_size not in _GROUPS:
+        return False
     if up is not None:
         wu, su, bu = up
         if tuple(wu.shape) != tuple(w.shape) or wu.dtype != w.dtype:
@@ -547,9 +549,6 @@ def applies(
             return False
         if bu is None or biases is None or tuple(bu.shape) != tuple(biases.shape) or bu.dtype != biases.dtype:
             return False
-
-    if mode != "affine" or bits not in _BITS or group_size not in _GROUPS:
-        return False
     if tokens.dtype not in _DTYPES or tokens.ndim != 3 or tokens.shape[1] != 1:
         return False
     if scales.dtype != tokens.dtype or biases is None or biases.dtype != tokens.dtype:
@@ -775,15 +774,19 @@ def gather_rows_qmm(
     row_map: mx.array,
     w: mx.array,
     scales: mx.array,
-    biases: mx.array,
+    biases: mx.array | None,
     rhs_indices: mx.array,
     *,
     group_size: int,
     bits: int,
+    mode: str = "affine",
     swiglu: bool = False,
     up: tuple | None = None,
     act=None,
     row_weights: mx.array | None = None,
+    signs: mx.array | None = None,
+    hadamard_block: int = 0,
+    sign_mode: str = "pre",
 ) -> mx.array | None:
     """``gather_qmm(tokens[row_map], w, ..., sorted_indices=True)`` as
     ``[rows, 1, N]`` without the copy; with ``swiglu``, ``silu(gate) * up``
@@ -793,7 +796,52 @@ def gather_rows_qmm(
     (``[rows]`` in ``tokens.dtype`` or ``float32``) is passed, each output row
     is scaled in the epilogue before storing ``T``.  ``act(up, gate)`` is the
     chain the first-use check compares against (default ``nn.silu(gate) * up``).
+    For ``mode == "lut4_lm"``, bypasses cleanly to ``prefill_moe_tiles``.
     None when the stock path must run."""
+
+    if str(mode) == "lut4_lm":
+        from mtplx.kernels import prefill_moe_tiles
+
+        if swiglu:
+            y = prefill_moe_tiles.gate_up(
+                tokens,
+                row_map,
+                w,
+                scales,
+                None,
+                rhs_indices,
+                group_size=int(group_size),
+                bits=int(bits),
+                mode="lut4_lm",
+                up=up,
+                signs=signs,
+                hadamard_block=int(hadamard_block),
+                sign_mode=str(sign_mode),
+            )
+        else:
+            y = prefill_moe_tiles.down(
+                tokens,
+                w,
+                scales,
+                None,
+                rhs_indices,
+                group_size=int(group_size),
+                bits=int(bits),
+                mode="lut4_lm",
+                row_map=row_map,
+                signs=signs,
+                hadamard_block=int(hadamard_block),
+                sign_mode=str(sign_mode),
+            )
+        if y is not None and row_weights is not None:
+            rw = row_weights.reshape(-1, 1, 1)
+            if row_weights.dtype == mx.float32:
+                y = (y.astype(mx.float32) * rw).astype(tokens.dtype)
+            else:
+                y = y * rw
+        return y
+    if str(mode) != "affine" or biases is None:
+        return None
 
     key = (
         tokens.dtype, int(group_size), int(bits), tuple(w.shape), bool(swiglu),
