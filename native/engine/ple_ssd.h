@@ -33,6 +33,10 @@
 #include <string>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <os/lock.h>
+#endif
+
 #include <dispatch/dispatch.h>
 
 namespace mtplx_engine {
@@ -120,6 +124,10 @@ struct PleSsdConfig {
   PleDtype scales_dtype = PleDtype::kBF16;
   bool pin_metadata = true;
   int madvise_mode = 1; // MADV_RANDOM
+  bool disable_readahead = true;      // fcntl(fd, F_RDAHEAD, 0)
+  bool nocache = false;               // fcntl(fd, F_NOCACHE, 1); auto-ON <= 36 GiB
+  uint32_t small_mincore_limit = 512; // covers M=16 (272 rows) w/o heap sort
+  uint32_t hot_cache_mb = 64;         // optional C++ direct-mapped row cache (0 disables)
 
   uint64_t coalesce_gap_bytes = 4096;
   uint64_t max_coalesce_span_bytes = 262144;
@@ -129,7 +137,13 @@ struct PleSsdStats {
   uint64_t native_calls = 0;
   uint64_t total_rows = 0;
   uint64_t unique_rows = 0;
+  // Total warm in-memory weight rows served without pread (mmap_warm_rows + hot_cache_hits).
   uint64_t warm_mmap_rows = 0;
+  uint64_t mmap_warm_rows = 0;
+  uint64_t hot_cache_hits = 0;
+  uint64_t hot_cache_misses = 0;
+  uint64_t hot_cache_bytes = 0;
+  uint64_t hot_cache_slots = 0;
   uint64_t cold_pread_rows = 0;
   uint64_t coalesced_pread_calls = 0;
   uint64_t weight_pread_calls = 0;
@@ -141,7 +155,12 @@ struct PleSsdStats {
   uint64_t dequant_calls = 0;
   double total_gather_us = 0.0;
   double last_gather_us = 0.0;
+  uint32_t small_mincore_limit = 512;
   bool pin_metadata = false;
+  bool disable_readahead = true;
+  bool nocache = false;
+  bool disable_readahead_applied = false;
+  bool nocache_applied = false;
   bool closed = false;
 };
 
@@ -161,6 +180,8 @@ struct PleAsyncTask {
   std::shared_ptr<PleSsdTable> table;
   std::vector<uint64_t> row_ids;
   bool dequant = false;
+  bool use_external_out = false;
+  uint8_t* external_out = nullptr;
   PleDtype out_dtype = PleDtype::kBF16;
   PleAsyncResult result;
   int error_kind = 0; // 0=ok, 1=out_of_range, 2=invalid_argument, 3=runtime_error
@@ -194,6 +215,12 @@ class PleSsdTable : public std::enable_shared_from_this<PleSsdTable> {
   size_t meta_row_bytes() const noexcept { return meta_row_bytes_; }
   bool has_metadata() const noexcept { return has_metadata_; }
   bool metadata_pinned() const noexcept { return pin_metadata_ && has_metadata_; }
+  bool disable_readahead() const noexcept { return disable_readahead_; }
+  bool nocache() const noexcept { return nocache_; }
+  uint32_t small_mincore_limit() const noexcept { return small_mincore_limit_; }
+  uint32_t hot_cache_mb() const noexcept { return hot_cache_mb_; }
+  size_t hot_cache_slots() const noexcept { return is_closed() ? 0 : hot_cache_slots_; }
+  uint64_t hot_cache_bytes() const noexcept { return is_closed() ? 0 : hot_cache_bytes_; }
   PleDtype scales_dtype() const noexcept { return scales_dtype_; }
   PleDtype weight_dtype() const noexcept { return weight_dtype_; }
   uint64_t pinned_meta_bytes() const noexcept {
@@ -236,6 +263,13 @@ class PleSsdTable : public std::enable_shared_from_this<PleSsdTable> {
       bool dequant,
       PleDtype out_dtype);
 
+  // Asynchronous NEON dequant directly into a caller-owned buffer (e.g. unified
+  // Metal shared buffer). Caller must keep `external_out` alive until join_async.
+  std::shared_ptr<PleAsyncTask> stage_async_into(
+      std::vector<uint64_t> row_ids,
+      PleDtype out_dtype,
+      uint8_t* external_out);
+
   // Blocks caller (GIL should be released by binding) until task finishes.
   static PleAsyncResult join_async(const std::shared_ptr<PleAsyncTask>& task);
 
@@ -266,6 +300,60 @@ class PleSsdTable : public std::enable_shared_from_this<PleSsdTable> {
   void init(const PleSsdConfig& cfg);
   bool try_enter_op() noexcept;
   void exit_op() noexcept;
+
+  // Fixed-budget striped direct-mapped row cache (skips mincore/pread on hot rows).
+  struct HotRowCache {
+    static constexpr size_t kStripes = 256;
+    size_t num_slots = 0;
+    size_t mask = 0;
+    size_t weight_bytes = 0;
+    size_t meta_bytes = 0;
+    size_t payload_bytes = 0;
+    uint64_t memory_bytes = 0;
+    bool store_meta = false;
+    bool direct_index = false;
+    PleAlignedBuffer keys_buf;
+    PleAlignedBuffer data_buf;
+#if defined(__APPLE__)
+    mutable os_unfair_lock stripes[kStripes]{};
+#else
+    mutable std::mutex stripes[kStripes];
+#endif
+
+    HotRowCache();
+    void init(
+        uint64_t num_rows,
+        size_t w_bytes,
+        size_t m_bytes,
+        bool include_meta,
+        uint32_t budget_mb);
+    void reset() noexcept;
+    bool enabled() const noexcept { return num_slots > 0; }
+    bool lookup(uint64_t rid, uint8_t* out_w, uint8_t* out_s, uint8_t* out_b) const noexcept;
+    void insert(uint64_t rid, const uint8_t* w, const uint8_t* s, const uint8_t* b) noexcept;
+  };
+
+  struct GatherCounts {
+    uint64_t w_hot = 0;
+    uint64_t w_hot_miss = 0;
+    uint64_t w_mmap = 0;
+    uint64_t w_cold = 0;
+    uint64_t w_calls = 0;
+    uint64_t s_warm = 0;
+    uint64_t s_cold = 0;
+    uint64_t s_calls = 0;
+    uint64_t b_warm = 0;
+    uint64_t b_cold = 0;
+    uint64_t b_calls = 0;
+  };
+
+  void gather_unique_with_hot_cache(
+      const uint64_t* unique_ids,
+      size_t unique_count,
+      uint8_t* dst_w,
+      uint8_t* dst_s,
+      uint8_t* dst_b,
+      GatherCounts* counts);
 
   void gather_region_unique(
       const MappedRegion& region,
@@ -298,6 +386,13 @@ class PleSsdTable : public std::enable_shared_from_this<PleSsdTable> {
       const uint8_t* b_row,
       PleDtype out_dtype,
       uint8_t* out_row) const noexcept;
+
+  std::shared_ptr<PleAsyncTask> launch_async_task(
+      std::vector<uint64_t> row_ids,
+      bool dequant,
+      PleDtype out_dtype,
+      bool use_external_out,
+      uint8_t* external_out);
 
   void record_timing_us(uint64_t elapsed_ns) noexcept;
 
@@ -334,6 +429,12 @@ class PleSsdTable : public std::enable_shared_from_this<PleSsdTable> {
   size_t meta_row_bytes_ = 0;
   bool has_metadata_ = false;
   bool pin_metadata_ = false;
+  bool disable_readahead_ = true;
+  bool nocache_ = false;
+  bool disable_readahead_applied_ = false;
+  bool nocache_applied_ = false;
+  uint32_t small_mincore_limit_ = 512;
+  uint32_t hot_cache_mb_ = 64;
   bool interleaved_single_io_ = false;
   size_t interleaved_record_bytes_ = 0;
   PleDtype scales_dtype_ = PleDtype::kBF16;
@@ -341,6 +442,8 @@ class PleSsdTable : public std::enable_shared_from_this<PleSsdTable> {
   uint64_t coalesce_gap_bytes_ = 4096;
   uint64_t max_coalesce_span_bytes_ = 262144;
   uint64_t pinned_meta_bytes_ = 0;
+  size_t hot_cache_slots_ = 0;
+  uint64_t hot_cache_bytes_ = 0;
 
   std::vector<OpenFile> files_;
   MappedRegion weight_region_{};
@@ -350,12 +453,16 @@ class PleSsdTable : public std::enable_shared_from_this<PleSsdTable> {
 
   PleAlignedBuffer pinned_scales_;
   PleAlignedBuffer pinned_biases_;
+  HotRowCache hot_cache_;
 
   // Thread-safe relaxed counters.
   std::atomic<uint64_t> stat_native_calls_{0};
   std::atomic<uint64_t> stat_total_rows_{0};
   std::atomic<uint64_t> stat_unique_rows_{0};
   std::atomic<uint64_t> stat_warm_mmap_rows_{0};
+  std::atomic<uint64_t> stat_mmap_warm_rows_{0};
+  std::atomic<uint64_t> stat_hot_cache_hits_{0};
+  std::atomic<uint64_t> stat_hot_cache_misses_{0};
   std::atomic<uint64_t> stat_cold_pread_rows_{0};
   std::atomic<uint64_t> stat_weight_pread_calls_{0};
   std::atomic<uint64_t> stat_meta_pread_calls_{0};

@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <optional>
 #include <stdexcept>
 
 #include "mlx/allocator.h"
@@ -73,9 +74,26 @@ struct PyV3RoundBuilder {
   std::unique_ptr<V3RoundBuilder> builder;
 };
 
+struct PleWritableBuf;
+
 struct PyPleAsyncHandle {
   std::shared_ptr<PleAsyncTask> task;
   bool joined = false;
+  nb::object out_obj = nb::none();
+  std::unique_ptr<PleWritableBuf> ext_buf;
+  bool has_external_out = false;
+
+  PyPleAsyncHandle(
+      std::shared_ptr<PleAsyncTask> t,
+      bool is_joined,
+      nb::object out = nb::none(),
+      std::unique_ptr<PleWritableBuf> ext = nullptr,
+      bool has_ext = false);
+  PyPleAsyncHandle(const PyPleAsyncHandle&) = delete;
+  PyPleAsyncHandle& operator=(const PyPleAsyncHandle&) = delete;
+  PyPleAsyncHandle(PyPleAsyncHandle&& other) noexcept;
+  PyPleAsyncHandle& operator=(PyPleAsyncHandle&& other) noexcept;
+  ~PyPleAsyncHandle();
 };
 
 struct PyPleSsdTable {
@@ -434,6 +452,7 @@ struct PleU32IndicesView {
 struct PleWritableBuf {
   Py_buffer view{};
   bool has_view = false;
+  std::optional<mx::array> mlx_pin;
   uint8_t* ptr = nullptr;
   bool provided = false;
 
@@ -452,9 +471,11 @@ struct PleWritableBuf {
     provided = true;
     if (nb::isinstance<mx::array>(obj)) {
       mx::array* a = nb::inst_ptr<mx::array>(obj);
-      if (a->status() == mx::array::Status::unscheduled) {
+      if (!a->is_available()) {
         throw nb::value_error(
-            (std::string("PleSsdTable: MLX output buffer '") + label + "' must be evaluated").c_str());
+            (std::string("PleSsdTable: MLX output buffer '") + label +
+             "' must be evaluated and available")
+                .c_str());
       }
       if (!a->flags().row_contiguous) {
         throw nb::value_error(
@@ -470,12 +491,16 @@ struct PleWritableBuf {
         ptr = nullptr;
         return;
       }
-      void* raw = mx::allocator::Buffer(const_cast<void*>(a->buffer().ptr())).raw_ptr();
+      // Retain a value copy of mx::array so the backing Metal buffer stays alive
+      // even if Python replaces the wrapper's descriptor (e.g. slice-assign).
+      mlx_pin.emplace(*a);
+      void* raw = mx::allocator::Buffer(const_cast<void*>(mlx_pin->buffer().ptr())).raw_ptr();
       if (raw == nullptr) {
+        mlx_pin.reset();
         throw nb::value_error(
             (std::string("PleSsdTable: MLX output buffer '") + label + "' has no host pointer").c_str());
       }
-      ptr = static_cast<uint8_t*>(raw) + a->offset();
+      ptr = static_cast<uint8_t*>(raw) + mlx_pin->offset();
       return;
     }
     if (PyObject_GetBuffer(obj.ptr(), &view, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) != 0) {
@@ -492,12 +517,65 @@ struct PleWritableBuf {
   }
 };
 
+inline PyPleAsyncHandle::PyPleAsyncHandle(
+    std::shared_ptr<PleAsyncTask> t,
+    bool is_joined,
+    nb::object out,
+    std::unique_ptr<PleWritableBuf> ext,
+    bool has_ext)
+    : task(std::move(t)),
+      joined(is_joined),
+      out_obj(std::move(out)),
+      ext_buf(std::move(ext)),
+      has_external_out(has_ext) {}
+
+inline PyPleAsyncHandle::PyPleAsyncHandle(PyPleAsyncHandle&& other) noexcept
+    : task(std::move(other.task)),
+      joined(other.joined),
+      out_obj(std::move(other.out_obj)),
+      ext_buf(std::move(other.ext_buf)),
+      has_external_out(other.has_external_out) {
+  other.joined = true;
+  other.has_external_out = false;
+}
+
+inline PyPleAsyncHandle& PyPleAsyncHandle::operator=(PyPleAsyncHandle&& other) noexcept {
+  if (this != &other) {
+    if (has_external_out && !joined && task) {
+      nb::gil_scoped_release release;
+      dispatch_semaphore_wait(task->done_sem, DISPATCH_TIME_FOREVER);
+    }
+    ext_buf.reset();
+    task = std::move(other.task);
+    joined = other.joined;
+    out_obj = std::move(other.out_obj);
+    ext_buf = std::move(other.ext_buf);
+    has_external_out = other.has_external_out;
+    other.joined = true;
+    other.has_external_out = false;
+  }
+  return *this;
+}
+
+inline PyPleAsyncHandle::~PyPleAsyncHandle() {
+  if (has_external_out && !joined && task) {
+    nb::gil_scoped_release release;
+    dispatch_semaphore_wait(task->done_sem, DISPATCH_TIME_FOREVER);
+  }
+  ext_buf.reset();
+}
+
 nb::dict ple_stats_dict(const PleSsdStats& s) {
   nb::dict out;
   out["native_calls"] = s.native_calls;
   out["total_rows"] = s.total_rows;
   out["unique_rows"] = s.unique_rows;
   out["warm_mmap_rows"] = s.warm_mmap_rows;
+  out["mmap_warm_rows"] = s.mmap_warm_rows;
+  out["hot_cache_hits"] = s.hot_cache_hits;
+  out["hot_cache_misses"] = s.hot_cache_misses;
+  out["hot_cache_bytes"] = s.hot_cache_bytes;
+  out["hot_cache_slots"] = s.hot_cache_slots;
   out["cold_pread_rows"] = s.cold_pread_rows;
   out["hits_memmap"] = s.warm_mmap_rows;
   out["reads_pread"] = s.cold_pread_rows;
@@ -511,7 +589,12 @@ nb::dict ple_stats_dict(const PleSsdStats& s) {
   out["dequant_calls"] = s.dequant_calls;
   out["total_gather_us"] = s.total_gather_us;
   out["last_gather_us"] = s.last_gather_us;
+  out["small_mincore_limit"] = s.small_mincore_limit;
   out["pin_metadata"] = s.pin_metadata;
+  out["disable_readahead"] = s.disable_readahead;
+  out["nocache"] = s.nocache;
+  out["disable_readahead_applied"] = s.disable_readahead_applied;
+  out["nocache_applied"] = s.nocache_applied;
   out["closed"] = s.closed;
   return out;
 }
@@ -2734,18 +2817,26 @@ NB_MODULE(_engine, m) {
              int64_t biases_stride_bytes,
              int madvise_mode,
              int64_t coalesce_gap_bytes,
-             int64_t max_coalesce_span_bytes) {
+             int64_t max_coalesce_span_bytes,
+             bool disable_readahead,
+             bool nocache,
+             int64_t small_mincore_limit,
+             int64_t hot_cache_mb) {
             if (weights_offset < 0 || weights_nbytes < 0 || row_stride_bytes < 0 ||
                 num_rows < 0 || dim < 0 || bits < 0 || group_size < 0 ||
                 scales_offset < 0 || scales_nbytes < 0 || biases_offset < 0 ||
                 biases_nbytes < 0 || scales_stride_bytes < 0 || biases_stride_bytes < 0 ||
-                coalesce_gap_bytes < 0 || max_coalesce_span_bytes < 0) {
+                coalesce_gap_bytes < 0 || max_coalesce_span_bytes < 0 ||
+                small_mincore_limit < 0 || hot_cache_mb < 0) {
               throw nb::value_error("PleSsdTable: offsets, sizes, and counts must be non-negative");
             }
             if (dim > std::numeric_limits<uint32_t>::max() ||
                 bits > std::numeric_limits<uint32_t>::max() ||
-                group_size > std::numeric_limits<uint32_t>::max()) {
-              throw nb::value_error("PleSsdTable: dim, bits, and group_size must fit in uint32");
+                group_size > std::numeric_limits<uint32_t>::max() ||
+                small_mincore_limit > std::numeric_limits<uint32_t>::max() ||
+                hot_cache_mb > std::numeric_limits<uint32_t>::max()) {
+              throw nb::value_error(
+                  "PleSsdTable: dim, bits, group_size, small_mincore_limit, and hot_cache_mb must fit in uint32");
             }
             PleSsdConfig cfg;
             cfg.path = path;
@@ -2767,6 +2858,10 @@ NB_MODULE(_engine, m) {
             cfg.scales_dtype = parse_ple_dtype_arg(scales_dtype, "scales_dtype");
             cfg.pin_metadata = pin_metadata;
             cfg.madvise_mode = madvise_mode;
+            cfg.disable_readahead = disable_readahead;
+            cfg.nocache = nocache;
+            cfg.small_mincore_limit = static_cast<uint32_t>(small_mincore_limit);
+            cfg.hot_cache_mb = static_cast<uint32_t>(hot_cache_mb);
             cfg.coalesce_gap_bytes = static_cast<uint64_t>(coalesce_gap_bytes);
             cfg.max_coalesce_span_bytes = static_cast<uint64_t>(max_coalesce_span_bytes);
 
@@ -2798,7 +2893,11 @@ NB_MODULE(_engine, m) {
           "biases_stride_bytes"_a = 0,
           "madvise_mode"_a = 1,
           "coalesce_gap_bytes"_a = 4096,
-          "max_coalesce_span_bytes"_a = 262144)
+          "max_coalesce_span_bytes"_a = 262144,
+          "disable_readahead"_a = true,
+          "nocache"_a = false,
+          "small_mincore_limit"_a = 512,
+          "hot_cache_mb"_a = 64)
       .def("close", [](PyPleSsdTable& self) {
         if (self.table) {
           nb::gil_scoped_release release;
@@ -2834,6 +2933,24 @@ NB_MODULE(_engine, m) {
       })
       .def_prop_ro("pinned_meta_bytes", [](const PyPleSsdTable& self) {
         return self.table->pinned_meta_bytes();
+      })
+      .def_prop_ro("disable_readahead", [](const PyPleSsdTable& self) {
+        return self.table->disable_readahead();
+      })
+      .def_prop_ro("nocache", [](const PyPleSsdTable& self) {
+        return self.table->nocache();
+      })
+      .def_prop_ro("small_mincore_limit", [](const PyPleSsdTable& self) {
+        return self.table->small_mincore_limit();
+      })
+      .def_prop_ro("hot_cache_mb", [](const PyPleSsdTable& self) {
+        return self.table->hot_cache_mb();
+      })
+      .def_prop_ro("hot_cache_slots", [](const PyPleSsdTable& self) {
+        return self.table->hot_cache_slots();
+      })
+      .def_prop_ro("hot_cache_bytes", [](const PyPleSsdTable& self) {
+        return self.table->hot_cache_bytes();
       })
       .def(
           "gather_u4_sync",
@@ -3079,24 +3196,52 @@ NB_MODULE(_engine, m) {
           "out_dtype"_a = nb::none())
       .def(
           "stage_async",
-          [](PyPleSsdTable& self, nb::handle row_ids_obj, bool dequant, nb::object out_dtype_obj) {
+          [](PyPleSsdTable& self,
+             nb::handle row_ids_obj,
+             bool dequant,
+             nb::object out_dtype_obj,
+             nb::object out_obj) {
             PleRowIdsView ids;
             ids.bind(row_ids_obj);
             PleSsdTable& tbl = *self.table;
+            const bool has_out = !out_obj.is_none();
+            if (has_out && !dequant) {
+              throw nb::value_error("PleSsdTable: stage_async 'out' requires dequant=True");
+            }
             const PleDtype out_dt = dequant ? resolve_dequant_out_dtype(tbl, out_dtype_obj)
                                             : tbl.scales_dtype();
+            const size_t n = ids.count;
+            std::unique_ptr<PleWritableBuf> ext;
+            uint8_t* ext_ptr = nullptr;
+            if (has_out) {
+              const size_t nbytes =
+                  n * static_cast<size_t>(tbl.dim()) * ple_dtype_itemsize(out_dt);
+              ext = std::make_unique<PleWritableBuf>();
+              ext->bind(out_obj, nbytes, "out");
+              ext_ptr = ext->ptr;
+            }
             std::vector<uint64_t> owned = ids.copy_to_vec();
             ids.release();
             std::shared_ptr<PleAsyncTask> task;
             {
               nb::gil_scoped_release release;
-              task = tbl.stage_async(std::move(owned), dequant, out_dt);
+              if (has_out) {
+                task = tbl.stage_async_into(std::move(owned), out_dt, ext_ptr);
+              } else {
+                task = tbl.stage_async(std::move(owned), dequant, out_dt);
+              }
             }
-            return PyPleAsyncHandle{std::move(task), false};
+            return PyPleAsyncHandle{
+                std::move(task),
+                false,
+                has_out ? std::move(out_obj) : nb::none(),
+                std::move(ext),
+                has_out};
           },
           "row_ids"_a,
           "dequant"_a = false,
-          "out_dtype"_a = nb::none())
+          "out_dtype"_a = nb::none(),
+          "out"_a = nb::none())
       .def(
           "join",
           [](PyPleSsdTable& self, PyPleAsyncHandle& handle) -> nb::object {
@@ -3107,11 +3252,19 @@ NB_MODULE(_engine, m) {
               throw nb::value_error("PleSsdTable: async handle belongs to a different table");
             }
             handle.joined = true;
+            const bool has_ext = handle.has_external_out;
+            handle.has_external_out = false;
             std::shared_ptr<PleAsyncTask> task = std::move(handle.task);
+            std::unique_ptr<PleWritableBuf> ext = std::move(handle.ext_buf);
+            nb::object ext_obj = std::move(handle.out_obj);
             PleAsyncResult res;
             {
               nb::gil_scoped_release release;
               res = PleSsdTable::join_async(task);
+            }
+            ext.reset();
+            if (has_ext) {
+              return ext_obj;
             }
             const PleSsdTable& tbl = *self.table;
             if (res.dequant) {

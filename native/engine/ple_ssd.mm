@@ -15,7 +15,13 @@
 #include <stdexcept>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <system_error>
+#include <thread>
 #include <unistd.h>
+
+#if defined(__APPLE__)
+#include <pthread.h>
+#endif
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
@@ -28,7 +34,8 @@ namespace mtplx_engine {
 namespace {
 
 constexpr size_t kSmallBatchStackLimit = 512;
-constexpr size_t kSmallMincoreLimit = 256;
+constexpr size_t kSmallMincoreLimit = 512;
+constexpr uint32_t kMaxConfigurableSmallMincoreLimit = 4096;
 constexpr size_t kSmallBounceBytes = 32768;
 constexpr size_t kMaxMincoreRunPages = 256; // 4 MiB @ 16 KiB pages
 constexpr size_t kMincoreGapPages = 4;
@@ -129,6 +136,169 @@ std::string pread_full(int fd, uint8_t* dst, size_t nbytes, uint64_t offset) noe
   return {};
 }
 
+// Persistent blocking-I/O threadpool for parallel random pread bursts (QD16/QD32).
+// Unlike GCD's global concurrent queue, worker threads are ready immediately
+// without waiting for workqueue overcommit ticks, and the calling thread always
+// participates as worker 0 (zero wakeup latency on single-span reads).
+class PleIoPool {
+ public:
+  static constexpr size_t kMaxThreads = kMaxIoWorkersLarge;
+
+  // Immortal singleton matching libdispatch global queue lifetime so process
+  // exit never destroys mu_ while a detached stage_async block is running.
+  static PleIoPool& instance() {
+    static PleIoPool* pool = new PleIoPool();
+    return *pool;
+  }
+
+  ~PleIoPool() = delete;
+  PleIoPool(const PleIoPool&) = delete;
+  PleIoPool& operator=(const PleIoPool&) = delete;
+
+  template <typename Fn>
+  void parallel_for(size_t count, size_t max_workers, Fn&& fn) {
+    if (count == 0) {
+      return;
+    }
+    const size_t workers = std::min(count, std::max<size_t>(1, max_workers));
+    if (workers <= 1) {
+      for (size_t i = 0; i < count; ++i) {
+        fn(i);
+      }
+      return;
+    }
+
+    JobState job;
+    job.run = [](void* raw, size_t idx) noexcept { (*static_cast<Fn*>(raw))(idx); };
+    job.ctx = static_cast<void*>(&fn);
+    job.count = count;
+    job.helper_limit = std::min(workers - 1, kMaxThreads);
+
+    bool queued = false;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      ensure_threads_locked(job.helper_limit);
+      if (!threads_.empty()) {
+        queue_.push_back(&job);
+        queued = true;
+        if (job.helper_limit == 1) {
+          wake_cv_.notify_one();
+        } else {
+          wake_cv_.notify_all();
+        }
+      }
+    }
+
+    while (true) {
+      const size_t idx = job.next_idx.fetch_add(1, std::memory_order_relaxed);
+      if (idx >= count) {
+        break;
+      }
+      fn(idx);
+    }
+
+    if (!queued) {
+      return;
+    }
+
+    std::unique_lock<std::mutex> lk(mu_);
+    erase_job_locked(&job);
+    job.exhausted = true;
+    if (job.active_helpers > 0) {
+      job.caller_waiting = true;
+      job.done_cv.wait(lk, [&]() { return job.active_helpers == 0; });
+    }
+  }
+
+ private:
+  struct JobState {
+    void (*run)(void*, size_t) noexcept = nullptr;
+    void* ctx = nullptr;
+    size_t count = 0;
+    size_t helper_limit = 0;
+    size_t helpers_joined = 0;
+    size_t active_helpers = 0;
+    bool exhausted = false;
+    bool caller_waiting = false;
+    std::atomic<size_t> next_idx{0};
+    std::condition_variable done_cv;
+  };
+
+  PleIoPool() = default;
+
+  void ensure_threads_locked(size_t needed) {
+    const size_t target = std::min(needed, kMaxThreads);
+    while (threads_.size() < target) {
+      try {
+        threads_.emplace_back([this]() { worker_loop(); });
+      } catch (const std::system_error&) {
+        break;
+      }
+    }
+  }
+
+  void erase_job_locked(const JobState* job) noexcept {
+    for (size_t i = 0; i < queue_.size(); ++i) {
+      if (queue_[i] == job) {
+        queue_.erase(queue_.begin() + static_cast<std::ptrdiff_t>(i));
+        return;
+      }
+    }
+  }
+
+  JobState* claim_job_locked() noexcept {
+    while (!queue_.empty()) {
+      JobState* j = queue_.front();
+      if (j->exhausted || j->helpers_joined >= j->helper_limit) {
+        queue_.erase(queue_.begin());
+        continue;
+      }
+      ++j->helpers_joined;
+      ++j->active_helpers;
+      if (j->helpers_joined >= j->helper_limit) {
+        queue_.erase(queue_.begin());
+      }
+      return j;
+    }
+    return nullptr;
+  }
+
+  void worker_loop() {
+#if defined(__APPLE__)
+    ::pthread_setname_np("mtplx-ple-io");
+    ::pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+    std::unique_lock<std::mutex> lk(mu_);
+    while (true) {
+      JobState* job = claim_job_locked();
+      if (job == nullptr) {
+        wake_cv_.wait(lk, [&]() { return !queue_.empty(); });
+        continue;
+      }
+      lk.unlock();
+      while (true) {
+        const size_t idx = job->next_idx.fetch_add(1, std::memory_order_relaxed);
+        if (idx >= job->count) {
+          break;
+        }
+        job->run(job->ctx, idx);
+      }
+      lk.lock();
+      job->exhausted = true;
+      erase_job_locked(job);
+      --job->active_helpers;
+      if (job->active_helpers == 0 && job->caller_waiting) {
+        job->done_cv.notify_one();
+      }
+    }
+  }
+
+  std::mutex mu_;
+  std::condition_variable wake_cv_;
+  std::vector<JobState*> queue_;
+  std::vector<std::thread> threads_;
+};
+
 // Row-ID deduplication with inline stack scratch for <= 512 rows (0 heap allocs).
 struct DedupPlan {
   uint64_t stack_unique[kSmallBatchStackLimit];
@@ -216,19 +386,18 @@ struct PreadSpan {
   uint32_t count;
 };
 
-inline void build_coalesced_spans(
+inline size_t build_coalesced_spans(
     const RowReadReq* sorted_cold,
     size_t cold_count,
     size_t row_bytes,
     unsigned page_shift,
     uint64_t coalesce_gap_bytes,
     uint64_t max_span_bytes,
-    std::vector<PreadSpan>& spans) {
-  spans.clear();
+    PreadSpan* out_spans) noexcept {
   if (cold_count == 0) {
-    return;
+    return 0;
   }
-  spans.reserve(cold_count);
+  size_t out_n = 0;
   uint64_t cur_start = sorted_cold[0].file_off;
   uint64_t cur_end = cur_start + row_bytes;
   uint32_t first = 0;
@@ -241,14 +410,15 @@ inline void build_coalesced_spans(
     if ((same_page || close_gap) && (new_end - cur_start) <= max_span_bytes) {
       cur_end = new_end;
     } else {
-      spans.push_back(PreadSpan{cur_start, cur_end, first, static_cast<uint32_t>(i - first)});
+      out_spans[out_n++] = PreadSpan{cur_start, cur_end, first, static_cast<uint32_t>(i - first)};
       cur_start = off;
       cur_end = end;
       first = static_cast<uint32_t>(i);
     }
   }
-  spans.push_back(
-      PreadSpan{cur_start, cur_end, first, static_cast<uint32_t>(cold_count - first)});
+  out_spans[out_n++] =
+      PreadSpan{cur_start, cur_end, first, static_cast<uint32_t>(cold_count - first)};
+  return out_n;
 }
 
 inline void execute_pread_spans_single(
@@ -261,7 +431,7 @@ inline void execute_pread_spans_single(
   if (span_count == 0) {
     return;
   }
-  auto run_span = [&](const PreadSpan& sp, std::vector<uint8_t>& heap_bounce) -> std::string {
+  auto run_span = [&](const PreadSpan& sp) noexcept -> std::string {
     if (sp.count == 1) {
       const RowReadReq& req = cold[sp.first_idx];
       return pread_full(
@@ -269,10 +439,13 @@ inline void execute_pread_spans_single(
     }
     const size_t span_len = static_cast<size_t>(sp.end - sp.start);
     uint8_t stack_bounce[kSmallBounceBytes];
+    std::vector<uint8_t> heap_bounce;
     uint8_t* buf = stack_bounce;
     if (span_len > kSmallBounceBytes) {
-      if (heap_bounce.size() < span_len) {
+      try {
         heap_bounce.resize(span_len);
+      } catch (const std::exception& e) {
+        return std::string("bounce allocation failed: ") + e.what();
       }
       buf = heap_bounce.data();
     }
@@ -290,8 +463,7 @@ inline void execute_pread_spans_single(
   };
 
   if (span_count == 1) {
-    std::vector<uint8_t> bounce;
-    std::string err = run_span(spans[0], bounce);
+    std::string err = run_span(spans[0]);
     if (!err.empty()) {
       throw std::runtime_error("PleSsdTable: " + err);
     }
@@ -299,31 +471,21 @@ inline void execute_pread_spans_single(
   }
 
   const size_t max_workers = (span_count >= 128) ? kMaxIoWorkersLarge : kMaxIoWorkersSmall;
-  const size_t workers = std::min(span_count, max_workers);
   struct IoShared {
-    std::atomic<size_t> next_idx{0};
     std::atomic<bool> failed{false};
     std::mutex err_mu;
     std::string first_err;
   } shared;
-  IoShared* shared_p = &shared;
-  auto* run_span_p = &run_span;
 
-  dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-  dispatch_apply(workers, q, ^(size_t /*worker_id*/) {
-    std::vector<uint8_t> bounce;
-    while (!shared_p->failed.load(std::memory_order_relaxed)) {
-      const size_t idx = shared_p->next_idx.fetch_add(1, std::memory_order_relaxed);
-      if (idx >= span_count) {
-        break;
-      }
-      std::string err = (*run_span_p)(spans[idx], bounce);
-      if (!err.empty()) {
-        if (!shared_p->failed.exchange(true, std::memory_order_acq_rel)) {
-          std::lock_guard<std::mutex> lock(shared_p->err_mu);
-          shared_p->first_err = std::move(err);
-        }
-        break;
+  PleIoPool::instance().parallel_for(span_count, max_workers, [&](size_t idx) noexcept {
+    if (shared.failed.load(std::memory_order_relaxed)) {
+      return;
+    }
+    std::string err = run_span(spans[idx]);
+    if (!err.empty()) {
+      if (!shared.failed.exchange(true, std::memory_order_acq_rel)) {
+        std::lock_guard<std::mutex> lock(shared.err_mu);
+        shared.first_err = std::move(err);
       }
     }
   });
@@ -914,6 +1076,141 @@ PleAsyncTask::PleAsyncTask() : done_sem(dispatch_semaphore_create(0)) {}
 PleAsyncTask::~PleAsyncTask() = default;
 
 // ---------------------------------------------------------------------------
+// PleSsdTable::HotRowCache (striped fixed-budget direct-mapped cache)
+// ---------------------------------------------------------------------------
+
+PleSsdTable::HotRowCache::HotRowCache() {
+#if defined(__APPLE__)
+  for (size_t i = 0; i < kStripes; ++i) {
+    stripes[i] = OS_UNFAIR_LOCK_INIT;
+  }
+#endif
+}
+
+void PleSsdTable::HotRowCache::reset() noexcept {
+  num_slots = 0;
+  mask = 0;
+  weight_bytes = 0;
+  meta_bytes = 0;
+  payload_bytes = 0;
+  memory_bytes = 0;
+  store_meta = false;
+  direct_index = false;
+  keys_buf = PleAlignedBuffer{};
+  data_buf = PleAlignedBuffer{};
+}
+
+void PleSsdTable::HotRowCache::init(
+    uint64_t num_rows,
+    size_t w_bytes,
+    size_t m_bytes,
+    bool include_meta,
+    uint32_t budget_mb) {
+  reset();
+  if (budget_mb == 0 || num_rows == 0 || w_bytes == 0) {
+    return;
+  }
+  const bool keep_meta = include_meta && m_bytes > 0;
+  const unsigned __int128 payload_128 =
+      static_cast<unsigned __int128>(w_bytes) +
+      (keep_meta ? (static_cast<unsigned __int128>(m_bytes) * 2u) : 0u);
+  if (payload_128 == 0 || payload_128 > std::numeric_limits<size_t>::max()) {
+    return;
+  }
+  const size_t p_bytes = static_cast<size_t>(payload_128);
+  const uint64_t entry_bytes = static_cast<uint64_t>(sizeof(uint64_t)) + p_bytes;
+  const uint64_t budget = static_cast<uint64_t>(budget_mb) * 1024ull * 1024ull;
+  const uint64_t max_by_budget = budget / entry_bytes;
+  if (max_by_budget == 0) {
+    return;
+  }
+  uint64_t np2 = 1;
+  while (np2 < num_rows && np2 <= (max_by_budget >> 1)) {
+    np2 <<= 1;
+  }
+  const size_t max_item = std::max(p_bytes, sizeof(uint64_t));
+  if (np2 > std::numeric_limits<size_t>::max() / max_item) {
+    return;
+  }
+  const size_t slots = static_cast<size_t>(np2);
+  const size_t k_bytes = slots * sizeof(uint64_t);
+  const size_t d_bytes = slots * p_bytes;
+  keys_buf = PleAlignedBuffer(k_bytes);
+  data_buf = PleAlignedBuffer(d_bytes);
+  std::memset(keys_buf.ptr, 0xFF, k_bytes);
+  num_slots = slots;
+  mask = slots - 1;
+  weight_bytes = w_bytes;
+  meta_bytes = keep_meta ? m_bytes : 0;
+  payload_bytes = p_bytes;
+  memory_bytes = static_cast<uint64_t>(k_bytes) + static_cast<uint64_t>(d_bytes);
+  store_meta = keep_meta;
+  direct_index = (static_cast<uint64_t>(slots) >= num_rows);
+}
+
+bool PleSsdTable::HotRowCache::lookup(
+    uint64_t rid, uint8_t* out_w, uint8_t* out_s, uint8_t* out_b) const noexcept {
+  if (num_slots == 0) {
+    return false;
+  }
+  const size_t slot = static_cast<size_t>(direct_index ? rid : hash_row_id(rid)) & mask;
+  const uint64_t* keys = reinterpret_cast<const uint64_t*>(keys_buf.ptr);
+#if defined(__APPLE__)
+  os_unfair_lock* lk = &stripes[slot & (kStripes - 1)];
+  os_unfair_lock_lock(lk);
+#else
+  std::lock_guard<std::mutex> lk(stripes[slot & (kStripes - 1)]);
+#endif
+  const bool hit = (keys[slot] == rid);
+  if (hit) {
+    const uint8_t* src = data_buf.ptr + slot * payload_bytes;
+    if (out_w != nullptr) {
+      std::memcpy(out_w, src, weight_bytes);
+    }
+    if (store_meta) {
+      if (out_s != nullptr) {
+        std::memcpy(out_s, src + weight_bytes, meta_bytes);
+      }
+      if (out_b != nullptr) {
+        std::memcpy(out_b, src + weight_bytes + meta_bytes, meta_bytes);
+      }
+    }
+  }
+#if defined(__APPLE__)
+  os_unfair_lock_unlock(lk);
+#endif
+  return hit;
+}
+
+void PleSsdTable::HotRowCache::insert(
+    uint64_t rid, const uint8_t* w, const uint8_t* s, const uint8_t* b) noexcept {
+  if (num_slots == 0 || w == nullptr) {
+    return;
+  }
+  if (store_meta && (s == nullptr || b == nullptr)) {
+    return;
+  }
+  const size_t slot = static_cast<size_t>(direct_index ? rid : hash_row_id(rid)) & mask;
+  uint64_t* keys = reinterpret_cast<uint64_t*>(keys_buf.ptr);
+#if defined(__APPLE__)
+  os_unfair_lock* lk = &stripes[slot & (kStripes - 1)];
+  os_unfair_lock_lock(lk);
+#else
+  std::lock_guard<std::mutex> lk(stripes[slot & (kStripes - 1)]);
+#endif
+  keys[slot] = rid;
+  uint8_t* dst = data_buf.ptr + slot * payload_bytes;
+  std::memcpy(dst, w, weight_bytes);
+  if (store_meta) {
+    std::memcpy(dst + weight_bytes, s, meta_bytes);
+    std::memcpy(dst + weight_bytes + meta_bytes, b, meta_bytes);
+  }
+#if defined(__APPLE__)
+  os_unfair_lock_unlock(lk);
+#endif
+}
+
+// ---------------------------------------------------------------------------
 // PleSsdTable lifecycle
 // ---------------------------------------------------------------------------
 
@@ -1005,6 +1302,7 @@ void PleSsdTable::close() noexcept {
   files_.clear();
   pinned_scales_ = PleAlignedBuffer{};
   pinned_biases_ = PleAlignedBuffer{};
+  hot_cache_.reset();
 }
 
 void PleSsdTable::init(const PleSsdConfig& cfg) {
@@ -1031,6 +1329,12 @@ void PleSsdTable::init(const PleSsdConfig& cfg) {
   group_size_ = cfg.group_size;
   scales_dtype_ = cfg.scales_dtype;
   pin_metadata_ = cfg.pin_metadata;
+  disable_readahead_ = cfg.disable_readahead;
+  nocache_ = cfg.nocache;
+  disable_readahead_applied_ = cfg.disable_readahead;
+  nocache_applied_ = cfg.nocache;
+  small_mincore_limit_ = std::min<uint32_t>(cfg.small_mincore_limit, kMaxConfigurableSmallMincoreLimit);
+  hot_cache_mb_ = cfg.hot_cache_mb;
   coalesce_gap_bytes_ = cfg.coalesce_gap_bytes;
   max_coalesce_span_bytes_ = std::max<uint64_t>(cfg.max_coalesce_span_bytes, page_size_);
 
@@ -1096,6 +1400,24 @@ void PleSsdTable::init(const PleSsdConfig& cfg) {
       ::close(fd);
       throw std::invalid_argument("PleSsdTable: path is not a regular file: " + p);
     }
+#ifdef F_RDAHEAD
+    if (cfg.disable_readahead) {
+      if (::fcntl(fd, F_RDAHEAD, 0) != 0) {
+        disable_readahead_applied_ = false;
+      }
+    }
+#else
+    disable_readahead_applied_ = false;
+#endif
+#ifdef F_NOCACHE
+    if (cfg.nocache) {
+      if (::fcntl(fd, F_NOCACHE, 1) != 0) {
+        nocache_applied_ = false;
+      }
+    }
+#else
+    nocache_applied_ = false;
+#endif
     files_.push_back(OpenFile{p, fd, static_cast<uint64_t>(st.st_size)});
     return files_.back();
   };
@@ -1155,7 +1477,7 @@ void PleSsdTable::init(const PleSsdConfig& cfg) {
     r.region_offset = offset;
     r.row_stride = stride;
     r.row_bytes = row_bytes;
-    if (num_rows_ == 0 || nbytes == 0 || row_bytes == 0) {
+    if (num_rows_ == 0 || nbytes == 0 || row_bytes == 0 || nocache_) {
       return r;
     }
     const uint64_t page_mask = static_cast<uint64_t>(page_size_) - 1;
@@ -1225,6 +1547,15 @@ void PleSsdTable::init(const PleSsdConfig& cfg) {
           b_file->fd, cfg.biases_offset, cfg.biases_nbytes, b_stride, meta_row_bytes_);
     }
   }
+
+  hot_cache_.init(
+      num_rows_,
+      weight_row_bytes_,
+      meta_row_bytes_,
+      has_metadata_ && !pin_metadata_,
+      hot_cache_mb_);
+  hot_cache_slots_ = hot_cache_.num_slots;
+  hot_cache_bytes_ = hot_cache_.memory_bytes;
 }
 
 // ---------------------------------------------------------------------------
@@ -1252,44 +1583,59 @@ void PleSsdTable::gather_region_unique(
   const uint64_t map_off = region.map_aligned_offset;
   const uint8_t* map_base = region.map_base;
   const uint64_t page_mask = static_cast<uint64_t>(page_size_) - 1;
+  const bool can_mincore = (!nocache_ && map_base != nullptr);
 
-  // Fast decode/verify path (<= 256 unique rows): direct stack mincore + memcpy.
-  if (unique_count <= kSmallMincoreLimit) {
+  // Fast decode/verify path (<= small_mincore_limit_, default 512 unique rows):
+  // direct stack mincore + memcpy with zero heap allocations up to 512 rows.
+  if (unique_count <= small_mincore_limit_) {
     RowReadReq stack_cold[kSmallMincoreLimit];
+    std::vector<RowReadReq> heap_cold;
+    RowReadReq* cold = stack_cold;
+    if (unique_count > kSmallMincoreLimit) {
+      heap_cold.resize(unique_count);
+      cold = heap_cold.data();
+    }
     size_t cold_count = 0;
     uint64_t warm_count = 0;
-    char stack_vec[16];
-    std::vector<char> heap_vec;
 
-    for (size_t u = 0; u < unique_count; ++u) {
-      const uint64_t file_off = reg_off + unique_ids[u] * stride;
-      const uint64_t rel_off = file_off - map_off;
-      const uint64_t p_start = rel_off & ~page_mask;
-      const uint64_t p_end = (rel_off + rb + page_mask) & ~page_mask;
-      const size_t span_len = static_cast<size_t>(p_end - p_start);
-      const size_t n_pages = span_len >> page_shift_;
-
-      char* vec = stack_vec;
-      if (n_pages > sizeof(stack_vec)) {
-        if (heap_vec.size() < n_pages) {
-          heap_vec.resize(n_pages);
-        }
-        vec = heap_vec.data();
+    if (!can_mincore) {
+      for (size_t u = 0; u < unique_count; ++u) {
+        cold[cold_count++] = RowReadReq{reg_off + unique_ids[u] * stride, static_cast<uint32_t>(u)};
       }
-      bool resident = (::mincore(map_base + p_start, span_len, vec) == 0);
-      if (resident) {
-        for (size_t p = 0; p < n_pages; ++p) {
-          if ((static_cast<unsigned char>(vec[p]) & MINCORE_INCORE) == 0) {
-            resident = false;
-            break;
+    } else {
+      char stack_vec[16];
+      std::vector<char> heap_vec;
+
+      for (size_t u = 0; u < unique_count; ++u) {
+        const uint64_t file_off = reg_off + unique_ids[u] * stride;
+        const uint64_t rel_off = file_off - map_off;
+        const uint64_t p_start = rel_off & ~page_mask;
+        const uint64_t p_end = (rel_off + rb + page_mask) & ~page_mask;
+        const size_t span_len = static_cast<size_t>(p_end - p_start);
+        const size_t n_pages = span_len >> page_shift_;
+
+        char* vec = stack_vec;
+        if (n_pages > sizeof(stack_vec)) {
+          if (heap_vec.size() < n_pages) {
+            heap_vec.resize(n_pages);
+          }
+          vec = heap_vec.data();
+        }
+        bool resident = (::mincore(map_base + p_start, span_len, vec) == 0);
+        if (resident) {
+          for (size_t p = 0; p < n_pages; ++p) {
+            if ((static_cast<unsigned char>(vec[p]) & MINCORE_INCORE) == 0) {
+              resident = false;
+              break;
+            }
           }
         }
-      }
-      if (resident) {
-        std::memcpy(dst_unique + u * rb, map_base + rel_off, rb);
-        ++warm_count;
-      } else {
-        stack_cold[cold_count++] = RowReadReq{file_off, static_cast<uint32_t>(u)};
+        if (resident) {
+          std::memcpy(dst_unique + u * rb, map_base + rel_off, rb);
+          ++warm_count;
+        } else {
+          cold[cold_count++] = RowReadReq{file_off, static_cast<uint32_t>(u)};
+        }
       }
     }
 
@@ -1298,27 +1644,33 @@ void PleSsdTable::gather_region_unique(
     if (cold_count > 0) {
       if (cold_count > 1) {
         std::sort(
-            stack_cold,
-            stack_cold + cold_count,
+            cold,
+            cold + cold_count,
             [](const RowReadReq& a, const RowReadReq& b) { return a.file_off < b.file_off; });
       }
-      std::vector<PreadSpan> spans;
-      build_coalesced_spans(
-          stack_cold,
+      PreadSpan stack_spans[kSmallMincoreLimit];
+      std::vector<PreadSpan> heap_spans;
+      PreadSpan* spans = stack_spans;
+      if (cold_count > kSmallMincoreLimit) {
+        heap_spans.resize(cold_count);
+        spans = heap_spans.data();
+      }
+      const size_t span_count = build_coalesced_spans(
+          cold,
           cold_count,
           rb,
           page_shift_,
           coalesce_gap_bytes_,
           max_coalesce_span_bytes_,
           spans);
-      *out_pread_calls = spans.size();
-      execute_pread_spans_single(region.fd, stack_cold, spans.data(), spans.size(), rb, dst_unique);
+      *out_pread_calls = span_count;
+      execute_pread_spans_single(region.fd, cold, spans, span_count, rb, dst_unique);
     }
     return;
   }
 
-  // Large prefill path (> 256 unique rows): sort once by file_off, batch mincore
-  // across page runs to collapse syscalls, parallel warm memcpy + parallel cold pread.
+  // Large prefill path (> small_mincore_limit_ unique rows): sort once by file_off,
+  // batch mincore across page runs when cached, parallel warm memcpy + cold pread.
   std::vector<RowReadReq> ordered(unique_count);
   for (size_t u = 0; u < unique_count; ++u) {
     ordered[u] = RowReadReq{reg_off + unique_ids[u] * stride, static_cast<uint32_t>(u)};
@@ -1327,6 +1679,23 @@ void PleSsdTable::gather_region_unique(
       ordered.begin(),
       ordered.end(),
       [](const RowReadReq& a, const RowReadReq& b) { return a.file_off < b.file_off; });
+
+  if (!can_mincore) {
+    *out_warm = 0;
+    *out_cold = ordered.size();
+    std::vector<PreadSpan> spans(ordered.size());
+    const size_t span_count = build_coalesced_spans(
+        ordered.data(),
+        ordered.size(),
+        rb,
+        page_shift_,
+        coalesce_gap_bytes_,
+        max_coalesce_span_bytes_,
+        spans.data());
+    *out_pread_calls = span_count;
+    execute_pread_spans_single(region.fd, ordered.data(), spans.data(), span_count, rb, dst_unique);
+    return;
+  }
 
   std::vector<RowReadReq> warm;
   std::vector<RowReadReq> cold;
@@ -1413,17 +1782,243 @@ void PleSsdTable::gather_region_unique(
   }
 
   if (!cold.empty()) {
-    std::vector<PreadSpan> spans;
-    build_coalesced_spans(
+    std::vector<PreadSpan> spans(cold.size());
+    const size_t span_count = build_coalesced_spans(
         cold.data(),
         cold.size(),
         rb,
         page_shift_,
         coalesce_gap_bytes_,
         max_coalesce_span_bytes_,
-        spans);
-    *out_pread_calls = spans.size();
-    execute_pread_spans_single(region.fd, cold.data(), spans.data(), spans.size(), rb, dst_unique);
+        spans.data());
+    *out_pread_calls = span_count;
+    execute_pread_spans_single(region.fd, cold.data(), spans.data(), span_count, rb, dst_unique);
+  }
+}
+
+void PleSsdTable::gather_unique_with_hot_cache(
+    const uint64_t* unique_ids,
+    size_t unique_count,
+    uint8_t* dst_w,
+    uint8_t* dst_s,
+    uint8_t* dst_b,
+    GatherCounts* counts) {
+  const bool want_w = (dst_w != nullptr);
+  const bool want_s = (has_metadata_ && dst_s != nullptr);
+  const bool want_b = (has_metadata_ && dst_b != nullptr);
+  if (unique_count == 0 || (!want_w && !want_s && !want_b)) {
+    return;
+  }
+
+  const size_t wb = weight_row_bytes_;
+  const size_t mb = meta_row_bytes_;
+
+  auto gather_raw_uncached = [&](const uint64_t* ids,
+                                 size_t n,
+                                 uint8_t* out_w,
+                                 uint8_t* out_s,
+                                 uint8_t* out_b) {
+    const bool rw = (out_w != nullptr);
+    const bool rs = (has_metadata_ && out_s != nullptr);
+    const bool rb = (has_metadata_ && out_b != nullptr);
+    if (interleaved_single_io_ && (rs || rb) && (rw || (rs && rb))) {
+      gather_interleaved_unique(
+          ids, n, out_w, out_s, out_b, &counts->w_mmap, &counts->w_cold, &counts->w_calls);
+      return;
+    }
+    if (rw) {
+      gather_region_unique(
+          weight_region_, ids, n, out_w, &counts->w_mmap, &counts->w_cold, &counts->w_calls);
+    }
+    if (rs) {
+      if (pin_metadata_) {
+        gather_pinned_meta_unique(pinned_scales_.ptr, ids, n, out_s);
+      } else {
+        gather_region_unique(
+            scales_region_, ids, n, out_s, &counts->s_warm, &counts->s_cold, &counts->s_calls);
+      }
+    }
+    if (rb) {
+      if (pin_metadata_) {
+        gather_pinned_meta_unique(pinned_biases_.ptr, ids, n, out_b);
+      } else {
+        gather_region_unique(
+            biases_region_, ids, n, out_b, &counts->b_warm, &counts->b_cold, &counts->b_calls);
+      }
+    }
+  };
+
+  if (!hot_cache_.enabled() || unique_count > small_mincore_limit_) {
+    gather_raw_uncached(unique_ids, unique_count, dst_w, dst_s, dst_b);
+    return;
+  }
+
+  uint64_t stack_miss_ids[kSmallMincoreLimit];
+  uint32_t stack_miss_idx[kSmallMincoreLimit];
+  std::vector<uint64_t> heap_miss_ids;
+  std::vector<uint32_t> heap_miss_idx;
+  uint64_t* miss_ids = stack_miss_ids;
+  uint32_t* miss_idx = stack_miss_idx;
+  if (unique_count > kSmallMincoreLimit) {
+    heap_miss_ids.resize(unique_count);
+    heap_miss_idx.resize(unique_count);
+    miss_ids = heap_miss_ids.data();
+    miss_idx = heap_miss_idx.data();
+  }
+  size_t miss_count = 0;
+
+  if (!hot_cache_.store_meta) {
+    // Metadata is pinned (or bits == 0): hot cache holds weight rows only.
+    if (want_w) {
+      for (size_t u = 0; u < unique_count; ++u) {
+        const uint64_t rid = unique_ids[u];
+        if (hot_cache_.lookup(rid, dst_w + u * wb, nullptr, nullptr)) {
+          ++counts->w_hot;
+        } else {
+          miss_ids[miss_count] = rid;
+          miss_idx[miss_count] = static_cast<uint32_t>(u);
+          ++miss_count;
+          ++counts->w_hot_miss;
+        }
+      }
+    }
+    if (want_s) {
+      gather_pinned_meta_unique(pinned_scales_.ptr, unique_ids, unique_count, dst_s);
+    }
+    if (want_b) {
+      gather_pinned_meta_unique(pinned_biases_.ptr, unique_ids, unique_count, dst_b);
+    }
+    if (miss_count == 0) {
+      return;
+    }
+    if (miss_count == unique_count) {
+      gather_region_unique(
+          weight_region_,
+          unique_ids,
+          unique_count,
+          dst_w,
+          &counts->w_mmap,
+          &counts->w_cold,
+          &counts->w_calls);
+      for (size_t u = 0; u < unique_count; ++u) {
+        hot_cache_.insert(unique_ids[u], dst_w + u * wb, nullptr, nullptr);
+      }
+      return;
+    }
+    uint8_t stack_mw[kSmallBounceBytes];
+    std::vector<uint8_t> heap_mw;
+    const size_t mw_bytes = miss_count * wb;
+    uint8_t* mw = stack_mw;
+    if (mw_bytes > sizeof(stack_mw)) {
+      heap_mw.resize(mw_bytes);
+      mw = heap_mw.data();
+    }
+    gather_region_unique(
+        weight_region_,
+        miss_ids,
+        miss_count,
+        mw,
+        &counts->w_mmap,
+        &counts->w_cold,
+        &counts->w_calls);
+    for (size_t k = 0; k < miss_count; ++k) {
+      const uint8_t* src = mw + k * wb;
+      std::memcpy(dst_w + static_cast<size_t>(miss_idx[k]) * wb, src, wb);
+      hot_cache_.insert(miss_ids[k], src, nullptr, nullptr);
+    }
+    return;
+  }
+
+  // Unpinned quantized table: each cached slot holds complete (weight, scales, biases).
+  for (size_t u = 0; u < unique_count; ++u) {
+    const uint64_t rid = unique_ids[u];
+    uint8_t* pw = want_w ? (dst_w + u * wb) : nullptr;
+    uint8_t* ps = want_s ? (dst_s + u * mb) : nullptr;
+    uint8_t* pb = want_b ? (dst_b + u * mb) : nullptr;
+    if (hot_cache_.lookup(rid, pw, ps, pb)) {
+      if (want_w) ++counts->w_hot;
+      if (want_s) ++counts->s_warm;
+      if (want_b) ++counts->b_warm;
+    } else {
+      miss_ids[miss_count] = rid;
+      miss_idx[miss_count] = static_cast<uint32_t>(u);
+      ++miss_count;
+      if (want_w) ++counts->w_hot_miss;
+    }
+  }
+  if (miss_count == 0) {
+    return;
+  }
+  const bool can_insert = want_w && want_s && want_b;
+  if (miss_count == unique_count) {
+    gather_raw_uncached(unique_ids, unique_count, dst_w, dst_s, dst_b);
+    if (can_insert) {
+      for (size_t u = 0; u < unique_count; ++u) {
+        hot_cache_.insert(unique_ids[u], dst_w + u * wb, dst_s + u * mb, dst_b + u * mb);
+      }
+    }
+    return;
+  }
+  uint8_t stack_mw[kSmallBounceBytes];
+  uint8_t stack_ms[8192];
+  uint8_t stack_mb[8192];
+  std::vector<uint8_t> heap_mw, heap_ms, heap_mb;
+  uint8_t* mw = nullptr;
+  uint8_t* ms = nullptr;
+  uint8_t* mbb = nullptr;
+  if (want_w) {
+    const size_t nbytes = miss_count * wb;
+    if (nbytes <= sizeof(stack_mw)) {
+      mw = stack_mw;
+    } else {
+      heap_mw.resize(nbytes);
+      mw = heap_mw.data();
+    }
+  }
+  if (want_s) {
+    const size_t nbytes = miss_count * mb;
+    if (nbytes <= sizeof(stack_ms)) {
+      ms = stack_ms;
+    } else {
+      heap_ms.resize(nbytes);
+      ms = heap_ms.data();
+    }
+  }
+  if (want_b) {
+    const size_t nbytes = miss_count * mb;
+    if (nbytes <= sizeof(stack_mb)) {
+      mbb = stack_mb;
+    } else {
+      heap_mb.resize(nbytes);
+      mbb = heap_mb.data();
+    }
+  }
+  uint64_t sw = 0, sc = 0, scl = 0, bw = 0, bc = 0, bcl = 0;
+  uint64_t wm = 0, wc = 0, wcl = 0;
+  if (interleaved_single_io_ && (want_s || want_b) && (want_w || (want_s && want_b))) {
+    gather_interleaved_unique(miss_ids, miss_count, mw, ms, mbb, &wm, &wc, &wcl);
+  } else {
+    if (want_w) gather_region_unique(weight_region_, miss_ids, miss_count, mw, &wm, &wc, &wcl);
+    if (want_s) gather_region_unique(scales_region_, miss_ids, miss_count, ms, &sw, &sc, &scl);
+    if (want_b) gather_region_unique(biases_region_, miss_ids, miss_count, mbb, &bw, &bc, &bcl);
+  }
+  counts->w_mmap += wm;
+  counts->w_cold += wc;
+  counts->w_calls += wcl;
+  counts->s_warm += sw;
+  counts->s_cold += sc;
+  counts->s_calls += scl;
+  counts->b_warm += bw;
+  counts->b_cold += bc;
+  counts->b_calls += bcl;
+  for (size_t k = 0; k < miss_count; ++k) {
+    const size_t u = static_cast<size_t>(miss_idx[k]);
+    if (want_w) std::memcpy(dst_w + u * wb, mw + k * wb, wb);
+    if (want_s) std::memcpy(dst_s + u * mb, ms + k * mb, mb);
+    if (want_b) std::memcpy(dst_b + u * mb, mbb + k * mb, mb);
+    if (can_insert) {
+      hot_cache_.insert(miss_ids[k], mw + k * wb, ms + k * mb, mbb + k * mb);
+    }
   }
 }
 
@@ -1437,19 +2032,26 @@ void PleSsdTable::gather_interleaved_unique(
     uint64_t* out_cold,
     uint64_t* out_pread_calls) const {
   const size_t rec_bytes = interleaved_record_bytes_;
-  std::vector<uint8_t> tmp(unique_count * rec_bytes);
+  const size_t total_bytes = unique_count * rec_bytes;
+  uint8_t stack_tmp[kSmallBounceBytes];
+  std::vector<uint8_t> heap_tmp;
+  uint8_t* tmp = stack_tmp;
+  if (total_bytes > sizeof(stack_tmp)) {
+    heap_tmp.resize(total_bytes);
+    tmp = heap_tmp.data();
+  }
   gather_region_unique(
       interleaved_region_,
       unique_ids,
       unique_count,
-      tmp.data(),
+      tmp,
       out_warm,
       out_cold,
       out_pread_calls);
   const size_t wb = weight_row_bytes_;
   const size_t mb = meta_row_bytes_;
   for (size_t u = 0; u < unique_count; ++u) {
-    const uint8_t* rec = tmp.data() + u * rec_bytes;
+    const uint8_t* rec = tmp + u * rec_bytes;
     if (dst_w != nullptr) {
       std::memcpy(dst_w + u * wb, rec, wb);
     }
@@ -1587,37 +2189,12 @@ void PleSsdTable::execute_raw_locked(
   const bool want_s = (has_metadata_ && out_scales != nullptr);
   const bool want_b = (has_metadata_ && out_biases != nullptr);
 
-  uint64_t w_warm = 0, w_cold = 0, w_calls = 0;
-  uint64_t s_warm = 0, s_cold = 0, s_calls = 0;
-  uint64_t b_warm = 0, b_cold = 0, b_calls = 0;
+  GatherCounts counts;
 
   if (all_unique) {
     // Write straight into caller output buffers with zero intermediate copy or scatter!
-    if (interleaved_single_io_ && (want_s || want_b) && (want_w || (want_s && want_b))) {
-      gather_interleaved_unique(
-          plan.unique_ids, ucount, out_weights, out_scales, out_biases, &w_warm, &w_cold, &w_calls);
-    } else {
-      if (want_w) {
-        gather_region_unique(
-            weight_region_, plan.unique_ids, ucount, out_weights, &w_warm, &w_cold, &w_calls);
-      }
-      if (want_s) {
-        if (pin_metadata_) {
-          gather_pinned_meta_unique(pinned_scales_.ptr, plan.unique_ids, ucount, out_scales);
-        } else {
-          gather_region_unique(
-              scales_region_, plan.unique_ids, ucount, out_scales, &s_warm, &s_cold, &s_calls);
-        }
-      }
-      if (want_b) {
-        if (pin_metadata_) {
-          gather_pinned_meta_unique(pinned_biases_.ptr, plan.unique_ids, ucount, out_biases);
-        } else {
-          gather_region_unique(
-              biases_region_, plan.unique_ids, ucount, out_biases, &b_warm, &b_cold, &b_calls);
-        }
-      }
-    }
+    gather_unique_with_hot_cache(
+        plan.unique_ids, ucount, out_weights, want_s ? out_scales : nullptr, want_b ? out_biases : nullptr, &counts);
   } else {
     // Gather unique rows once, then single scatter pass into output positions.
     // For small decode batches, use stack scratch for zero heap allocation.
@@ -1659,31 +2236,7 @@ void PleSsdTable::execute_raw_locked(
       }
     }
 
-    if (interleaved_single_io_ && (want_s || want_b) && (want_w || (want_s && want_b))) {
-      gather_interleaved_unique(
-          plan.unique_ids, ucount, uniq_w, uniq_s, uniq_b, &w_warm, &w_cold, &w_calls);
-    } else {
-      if (want_w) {
-        gather_region_unique(
-            weight_region_, plan.unique_ids, ucount, uniq_w, &w_warm, &w_cold, &w_calls);
-      }
-      if (want_s) {
-        if (pin_metadata_) {
-          gather_pinned_meta_unique(pinned_scales_.ptr, plan.unique_ids, ucount, uniq_s);
-        } else {
-          gather_region_unique(
-              scales_region_, plan.unique_ids, ucount, uniq_s, &s_warm, &s_cold, &s_calls);
-        }
-      }
-      if (want_b) {
-        if (pin_metadata_) {
-          gather_pinned_meta_unique(pinned_biases_.ptr, plan.unique_ids, ucount, uniq_b);
-        } else {
-          gather_region_unique(
-              biases_region_, plan.unique_ids, ucount, uniq_b, &b_warm, &b_cold, &b_calls);
-        }
-      }
-    }
+    gather_unique_with_hot_cache(plan.unique_ids, ucount, uniq_w, uniq_s, uniq_b, &counts);
 
     if (want_w) {
       scatter_rows(uniq_w, plan.inverse, count, weight_row_bytes_, out_weights);
@@ -1698,12 +2251,15 @@ void PleSsdTable::execute_raw_locked(
 
   stat_total_rows_.fetch_add(count, std::memory_order_relaxed);
   stat_unique_rows_.fetch_add(ucount, std::memory_order_relaxed);
-  stat_warm_mmap_rows_.fetch_add(w_warm, std::memory_order_relaxed);
-  stat_cold_pread_rows_.fetch_add(w_cold, std::memory_order_relaxed);
-  stat_weight_pread_calls_.fetch_add(w_calls, std::memory_order_relaxed);
-  stat_meta_pread_calls_.fetch_add(s_calls + b_calls, std::memory_order_relaxed);
-  stat_meta_warm_rows_.fetch_add(s_warm + b_warm, std::memory_order_relaxed);
-  stat_meta_cold_rows_.fetch_add(s_cold + b_cold, std::memory_order_relaxed);
+  stat_warm_mmap_rows_.fetch_add(counts.w_mmap + counts.w_hot, std::memory_order_relaxed);
+  stat_mmap_warm_rows_.fetch_add(counts.w_mmap, std::memory_order_relaxed);
+  stat_hot_cache_hits_.fetch_add(counts.w_hot, std::memory_order_relaxed);
+  stat_hot_cache_misses_.fetch_add(counts.w_hot_miss, std::memory_order_relaxed);
+  stat_cold_pread_rows_.fetch_add(counts.w_cold, std::memory_order_relaxed);
+  stat_weight_pread_calls_.fetch_add(counts.w_calls, std::memory_order_relaxed);
+  stat_meta_pread_calls_.fetch_add(counts.s_calls + counts.b_calls, std::memory_order_relaxed);
+  stat_meta_warm_rows_.fetch_add(counts.s_warm + counts.b_warm, std::memory_order_relaxed);
+  stat_meta_cold_rows_.fetch_add(counts.s_cold + counts.b_cold, std::memory_order_relaxed);
   record_timing_us(now_ns() - t0);
 }
 
@@ -1755,42 +2311,14 @@ void PleSsdTable::gather_indexed_into(
   std::vector<uint8_t> uniq_s(want_s ? unique_count * meta_row_bytes_ : 0);
   std::vector<uint8_t> uniq_b(want_b ? unique_count * meta_row_bytes_ : 0);
 
-  uint64_t w_warm = 0, w_cold = 0, w_calls = 0;
-  uint64_t s_warm = 0, s_cold = 0, s_calls = 0;
-  uint64_t b_warm = 0, b_cold = 0, b_calls = 0;
-
-  if (interleaved_single_io_ && (want_s || want_b) && (want_w || (want_s && want_b))) {
-    gather_interleaved_unique(
-        unique_ids,
-        unique_count,
-        want_w ? uniq_w.data() : nullptr,
-        want_s ? uniq_s.data() : nullptr,
-        want_b ? uniq_b.data() : nullptr,
-        &w_warm,
-        &w_cold,
-        &w_calls);
-  } else {
-    if (want_w) {
-      gather_region_unique(
-          weight_region_, unique_ids, unique_count, uniq_w.data(), &w_warm, &w_cold, &w_calls);
-    }
-    if (want_s) {
-      if (pin_metadata_) {
-        gather_pinned_meta_unique(pinned_scales_.ptr, unique_ids, unique_count, uniq_s.data());
-      } else {
-        gather_region_unique(
-            scales_region_, unique_ids, unique_count, uniq_s.data(), &s_warm, &s_cold, &s_calls);
-      }
-    }
-    if (want_b) {
-      if (pin_metadata_) {
-        gather_pinned_meta_unique(pinned_biases_.ptr, unique_ids, unique_count, uniq_b.data());
-      } else {
-        gather_region_unique(
-            biases_region_, unique_ids, unique_count, uniq_b.data(), &b_warm, &b_cold, &b_calls);
-      }
-    }
-  }
+  GatherCounts counts;
+  gather_unique_with_hot_cache(
+      unique_ids,
+      unique_count,
+      want_w ? uniq_w.data() : nullptr,
+      want_s ? uniq_s.data() : nullptr,
+      want_b ? uniq_b.data() : nullptr,
+      &counts);
 
   if (want_w) {
     scatter_rows(uniq_w.data(), inverse, out_count, weight_row_bytes_, out_weights);
@@ -1804,12 +2332,15 @@ void PleSsdTable::gather_indexed_into(
 
   stat_total_rows_.fetch_add(out_count, std::memory_order_relaxed);
   stat_unique_rows_.fetch_add(unique_count, std::memory_order_relaxed);
-  stat_warm_mmap_rows_.fetch_add(w_warm, std::memory_order_relaxed);
-  stat_cold_pread_rows_.fetch_add(w_cold, std::memory_order_relaxed);
-  stat_weight_pread_calls_.fetch_add(w_calls, std::memory_order_relaxed);
-  stat_meta_pread_calls_.fetch_add(s_calls + b_calls, std::memory_order_relaxed);
-  stat_meta_warm_rows_.fetch_add(s_warm + b_warm, std::memory_order_relaxed);
-  stat_meta_cold_rows_.fetch_add(s_cold + b_cold, std::memory_order_relaxed);
+  stat_warm_mmap_rows_.fetch_add(counts.w_mmap + counts.w_hot, std::memory_order_relaxed);
+  stat_mmap_warm_rows_.fetch_add(counts.w_mmap, std::memory_order_relaxed);
+  stat_hot_cache_hits_.fetch_add(counts.w_hot, std::memory_order_relaxed);
+  stat_hot_cache_misses_.fetch_add(counts.w_hot_miss, std::memory_order_relaxed);
+  stat_cold_pread_rows_.fetch_add(counts.w_cold, std::memory_order_relaxed);
+  stat_weight_pread_calls_.fetch_add(counts.w_calls, std::memory_order_relaxed);
+  stat_meta_pread_calls_.fetch_add(counts.s_calls + counts.b_calls, std::memory_order_relaxed);
+  stat_meta_warm_rows_.fetch_add(counts.s_warm + counts.b_warm, std::memory_order_relaxed);
+  stat_meta_cold_rows_.fetch_add(counts.s_cold + counts.b_cold, std::memory_order_relaxed);
   record_timing_us(now_ns() - t0);
 }
 
@@ -1836,8 +2367,8 @@ void PleSsdTable::execute_dequant_locked(
   const size_t out_row_bytes = static_cast<size_t>(dim_) * ple_dtype_itemsize(out_dtype);
 
   // Fast fused L1 decode path: when metadata is pinned (or bits == 0) and batch is small,
-  // warm rows dequantize straight from mmap -> out without copying packed weights at all!
-  if (ucount <= kSmallMincoreLimit && (!has_metadata_ || pin_metadata_)) {
+  // hot-cache and warm-mmap rows dequantize straight into out without extra buffers.
+  if (ucount <= small_mincore_limit_ && (!has_metadata_ || pin_metadata_)) {
     std::vector<uint8_t> uniq_out_heap;
     uint8_t stack_out[kSmallBounceBytes];
     uint8_t* target = out_buf;
@@ -1858,44 +2389,77 @@ void PleSsdTable::execute_dequant_locked(
     const uint64_t map_off = weight_region_.map_aligned_offset;
     const uint8_t* map_base = weight_region_.map_base;
     const uint64_t page_mask = static_cast<uint64_t>(page_size_) - 1;
+    const bool can_mincore = (!nocache_ && map_base != nullptr);
+    const bool use_hot = hot_cache_.enabled();
 
-    RowReadReq cold[kSmallMincoreLimit];
+    RowReadReq stack_cold[kSmallMincoreLimit];
+    std::vector<RowReadReq> heap_cold;
+    RowReadReq* cold = stack_cold;
+    if (ucount > kSmallMincoreLimit) {
+      heap_cold.resize(ucount);
+      cold = heap_cold.data();
+    }
     size_t cold_count = 0;
-    uint64_t warm_count = 0;
+    uint64_t mmap_warm_count = 0;
+    uint64_t hot_hits = 0;
+    uint64_t hot_misses = 0;
     char stack_vec[16];
     std::vector<char> heap_vec;
+    alignas(16) uint8_t stack_w_tmp[256];
+    std::vector<uint8_t> heap_w_tmp;
+    uint8_t* w_tmp = stack_w_tmp;
+    if (use_hot && wb > sizeof(stack_w_tmp)) {
+      heap_w_tmp.resize(wb);
+      w_tmp = heap_w_tmp.data();
+    }
 
     for (size_t u = 0; u < ucount; ++u) {
       const uint64_t rid = plan.unique_ids[u];
-      const uint64_t file_off = reg_off + rid * stride;
-      const uint64_t rel_off = file_off - map_off;
-      const uint64_t p_start = rel_off & ~page_mask;
-      const uint64_t p_end = (rel_off + wb + page_mask) & ~page_mask;
-      const size_t span_len = static_cast<size_t>(p_end - p_start);
-      const size_t n_pages = span_len >> page_shift_;
-
-      char* vec = stack_vec;
-      if (n_pages > sizeof(stack_vec)) {
-        if (heap_vec.size() < n_pages) heap_vec.resize(n_pages);
-        vec = heap_vec.data();
+      if (use_hot) {
+        if (hot_cache_.lookup(rid, w_tmp, nullptr, nullptr)) {
+          const uint8_t* s_ptr = has_metadata_ ? (pinned_scales_.ptr + rid * mb) : nullptr;
+          const uint8_t* b_ptr = has_metadata_ ? (pinned_biases_.ptr + rid * mb) : nullptr;
+          dequant_row(w_tmp, s_ptr, b_ptr, out_dtype, target + u * out_row_bytes);
+          ++hot_hits;
+          continue;
+        }
+        ++hot_misses;
       }
-      bool resident = (::mincore(map_base + p_start, span_len, vec) == 0);
-      if (resident) {
-        for (size_t p = 0; p < n_pages; ++p) {
-          if ((static_cast<unsigned char>(vec[p]) & MINCORE_INCORE) == 0) {
-            resident = false;
-            break;
+      const uint64_t file_off = reg_off + rid * stride;
+      if (can_mincore) {
+        const uint64_t rel_off = file_off - map_off;
+        const uint64_t p_start = rel_off & ~page_mask;
+        const uint64_t p_end = (rel_off + wb + page_mask) & ~page_mask;
+        const size_t span_len = static_cast<size_t>(p_end - p_start);
+        const size_t n_pages = span_len >> page_shift_;
+
+        char* vec = stack_vec;
+        if (n_pages > sizeof(stack_vec)) {
+          if (heap_vec.size() < n_pages) heap_vec.resize(n_pages);
+          vec = heap_vec.data();
+        }
+        bool resident = (::mincore(map_base + p_start, span_len, vec) == 0);
+        if (resident) {
+          for (size_t p = 0; p < n_pages; ++p) {
+            if ((static_cast<unsigned char>(vec[p]) & MINCORE_INCORE) == 0) {
+              resident = false;
+              break;
+            }
           }
         }
+        if (resident) {
+          const uint8_t* w_ptr = map_base + rel_off;
+          if (use_hot) {
+            hot_cache_.insert(rid, w_ptr, nullptr, nullptr);
+          }
+          const uint8_t* s_ptr = has_metadata_ ? (pinned_scales_.ptr + rid * mb) : nullptr;
+          const uint8_t* b_ptr = has_metadata_ ? (pinned_biases_.ptr + rid * mb) : nullptr;
+          dequant_row(w_ptr, s_ptr, b_ptr, out_dtype, target + u * out_row_bytes);
+          ++mmap_warm_count;
+          continue;
+        }
       }
-      if (resident) {
-        const uint8_t* s_ptr = has_metadata_ ? (pinned_scales_.ptr + rid * mb) : nullptr;
-        const uint8_t* b_ptr = has_metadata_ ? (pinned_biases_.ptr + rid * mb) : nullptr;
-        dequant_row(map_base + rel_off, s_ptr, b_ptr, out_dtype, target + u * out_row_bytes);
-        ++warm_count;
-      } else {
-        cold[cold_count++] = RowReadReq{file_off, static_cast<uint32_t>(u)};
-      }
+      cold[cold_count++] = RowReadReq{file_off, static_cast<uint32_t>(u)};
     }
 
     uint64_t pread_calls = 0;
@@ -1906,8 +2470,14 @@ void PleSsdTable::execute_dequant_locked(
             cold + cold_count,
             [](const RowReadReq& a, const RowReadReq& b) { return a.file_off < b.file_off; });
       }
-      std::vector<PreadSpan> spans;
-      build_coalesced_spans(
+      PreadSpan stack_spans[kSmallMincoreLimit];
+      std::vector<PreadSpan> heap_spans;
+      PreadSpan* spans = stack_spans;
+      if (cold_count > kSmallMincoreLimit) {
+        heap_spans.resize(cold_count);
+        spans = heap_spans.data();
+      }
+      const size_t span_count = build_coalesced_spans(
           cold,
           cold_count,
           wb,
@@ -1915,25 +2485,33 @@ void PleSsdTable::execute_dequant_locked(
           coalesce_gap_bytes_,
           max_coalesce_span_bytes_,
           spans);
-      pread_calls = spans.size();
+      pread_calls = span_count;
 
-      auto run_cold_span = [&](const PreadSpan& sp, std::vector<uint8_t>& bounce) -> std::string {
+      auto run_cold_span = [&](const PreadSpan& sp) noexcept -> std::string {
         const size_t span_len = static_cast<size_t>(sp.end - sp.start);
         uint8_t stack_buf[kSmallBounceBytes];
+        std::vector<uint8_t> bounce;
         uint8_t* buf = stack_buf;
         if (span_len > kSmallBounceBytes) {
-          if (bounce.size() < span_len) bounce.resize(span_len);
+          try {
+            bounce.resize(span_len);
+          } catch (const std::exception& e) {
+            return std::string("bounce allocation failed: ") + e.what();
+          }
           buf = bounce.data();
         }
         std::string err = pread_full(weight_region_.fd, buf, span_len, sp.start);
         if (!err.empty()) {
           return err;
         }
-        // Dequantize each row immediately while hot in L1 cache.
+        // Populate hot cache and dequantize each row immediately while hot in L1 cache.
         for (uint32_t k = 0; k < sp.count; ++k) {
           const RowReadReq& req = cold[sp.first_idx + k];
           const uint64_t rid = plan.unique_ids[req.uniq_idx];
           const uint8_t* w_ptr = buf + static_cast<size_t>(req.file_off - sp.start);
+          if (use_hot) {
+            hot_cache_.insert(rid, w_ptr, nullptr, nullptr);
+          }
           const uint8_t* s_ptr = has_metadata_ ? (pinned_scales_.ptr + rid * mb) : nullptr;
           const uint8_t* b_ptr = has_metadata_ ? (pinned_biases_.ptr + rid * mb) : nullptr;
           dequant_row(
@@ -1946,37 +2524,27 @@ void PleSsdTable::execute_dequant_locked(
         return {};
       };
 
-      if (spans.size() == 1) {
-        std::vector<uint8_t> bounce;
-        std::string err = run_cold_span(spans[0], bounce);
+      if (span_count == 1) {
+        std::string err = run_cold_span(spans[0]);
         if (!err.empty()) {
           throw std::runtime_error("PleSsdTable: " + err);
         }
       } else {
-        const size_t workers = std::min(spans.size(), kMaxIoWorkersSmall);
+        const size_t max_workers = (span_count >= 128) ? kMaxIoWorkersLarge : kMaxIoWorkersSmall;
         struct ColdShared {
-          std::atomic<size_t> next_idx{0};
           std::atomic<bool> failed{false};
           std::mutex err_mu;
           std::string first_err;
         } shared;
-        ColdShared* shared_p = &shared;
-        auto* run_cold_p = &run_cold_span;
-        const PreadSpan* sp_ptr = spans.data();
-        const size_t sp_n = spans.size();
-        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-        dispatch_apply(workers, q, ^(size_t /*w*/) {
-          std::vector<uint8_t> bounce;
-          while (!shared_p->failed.load(std::memory_order_relaxed)) {
-            const size_t idx = shared_p->next_idx.fetch_add(1, std::memory_order_relaxed);
-            if (idx >= sp_n) break;
-            std::string err = (*run_cold_p)(sp_ptr[idx], bounce);
-            if (!err.empty()) {
-              if (!shared_p->failed.exchange(true, std::memory_order_acq_rel)) {
-                std::lock_guard<std::mutex> lock(shared_p->err_mu);
-                shared_p->first_err = std::move(err);
-              }
-              break;
+        PleIoPool::instance().parallel_for(span_count, max_workers, [&](size_t idx) noexcept {
+          if (shared.failed.load(std::memory_order_relaxed)) {
+            return;
+          }
+          std::string err = run_cold_span(spans[idx]);
+          if (!err.empty()) {
+            if (!shared.failed.exchange(true, std::memory_order_acq_rel)) {
+              std::lock_guard<std::mutex> lock(shared.err_mu);
+              shared.first_err = std::move(err);
             }
           }
         });
@@ -1992,7 +2560,10 @@ void PleSsdTable::execute_dequant_locked(
 
     stat_total_rows_.fetch_add(count, std::memory_order_relaxed);
     stat_unique_rows_.fetch_add(ucount, std::memory_order_relaxed);
-    stat_warm_mmap_rows_.fetch_add(warm_count, std::memory_order_relaxed);
+    stat_warm_mmap_rows_.fetch_add(mmap_warm_count + hot_hits, std::memory_order_relaxed);
+    stat_mmap_warm_rows_.fetch_add(mmap_warm_count, std::memory_order_relaxed);
+    stat_hot_cache_hits_.fetch_add(hot_hits, std::memory_order_relaxed);
+    stat_hot_cache_misses_.fetch_add(hot_misses, std::memory_order_relaxed);
     stat_cold_pread_rows_.fetch_add(cold_count, std::memory_order_relaxed);
     stat_weight_pread_calls_.fetch_add(pread_calls, std::memory_order_relaxed);
     record_timing_us(now_ns() - t0);
@@ -2000,38 +2571,35 @@ void PleSsdTable::execute_dequant_locked(
   }
 
   // General path (large batch or unpinned metadata): gather unique rows then parallel NEON dequant.
-  std::vector<uint8_t> uniq_w(ucount * weight_row_bytes_);
-  std::vector<uint8_t> uniq_s;
-  std::vector<uint8_t> uniq_b;
-  if (has_metadata_ && !pin_metadata_) {
-    uniq_s.resize(ucount * meta_row_bytes_);
-    uniq_b.resize(ucount * meta_row_bytes_);
+  uint8_t stack_uw[kSmallBounceBytes];
+  uint8_t stack_us[8192];
+  uint8_t stack_ub[8192];
+  std::vector<uint8_t> uniq_w_heap;
+  std::vector<uint8_t> uniq_s_heap;
+  std::vector<uint8_t> uniq_b_heap;
+  const size_t uw_bytes = ucount * weight_row_bytes_;
+  uint8_t* uniq_w = stack_uw;
+  if (uw_bytes > sizeof(stack_uw)) {
+    uniq_w_heap.resize(uw_bytes);
+    uniq_w = uniq_w_heap.data();
   }
-
-  uint64_t w_warm = 0, w_cold = 0, w_calls = 0;
-  uint64_t s_warm = 0, s_cold = 0, s_calls = 0;
-  uint64_t b_warm = 0, b_cold = 0, b_calls = 0;
-
-  if (interleaved_single_io_ && has_metadata_ && !pin_metadata_) {
-    gather_interleaved_unique(
-        plan.unique_ids,
-        ucount,
-        uniq_w.data(),
-        uniq_s.data(),
-        uniq_b.data(),
-        &w_warm,
-        &w_cold,
-        &w_calls);
-  } else {
-    gather_region_unique(
-        weight_region_, plan.unique_ids, ucount, uniq_w.data(), &w_warm, &w_cold, &w_calls);
-    if (has_metadata_ && !pin_metadata_) {
-      gather_region_unique(
-          scales_region_, plan.unique_ids, ucount, uniq_s.data(), &s_warm, &s_cold, &s_calls);
-      gather_region_unique(
-          biases_region_, plan.unique_ids, ucount, uniq_b.data(), &b_warm, &b_cold, &b_calls);
+  uint8_t* uniq_s = nullptr;
+  uint8_t* uniq_b = nullptr;
+  if (has_metadata_ && !pin_metadata_) {
+    const size_t um_bytes = ucount * meta_row_bytes_;
+    if (um_bytes <= sizeof(stack_us)) {
+      uniq_s = stack_us;
+      uniq_b = stack_ub;
+    } else {
+      uniq_s_heap.resize(um_bytes);
+      uniq_b_heap.resize(um_bytes);
+      uniq_s = uniq_s_heap.data();
+      uniq_b = uniq_b_heap.data();
     }
   }
+
+  GatherCounts counts;
+  gather_unique_with_hot_cache(plan.unique_ids, ucount, uniq_w, uniq_s, uniq_b, &counts);
 
   std::vector<uint8_t> uniq_out_heap;
   uint8_t* target = out_buf;
@@ -2040,9 +2608,9 @@ void PleSsdTable::execute_dequant_locked(
     target = uniq_out_heap.data();
   }
 
-  const uint8_t* w_base = uniq_w.data();
-  const uint8_t* s_base = (has_metadata_ && !pin_metadata_) ? uniq_s.data() : pinned_scales_.ptr;
-  const uint8_t* b_base = (has_metadata_ && !pin_metadata_) ? uniq_b.data() : pinned_biases_.ptr;
+  const uint8_t* w_base = uniq_w;
+  const uint8_t* s_base = (has_metadata_ && !pin_metadata_) ? uniq_s : pinned_scales_.ptr;
+  const uint8_t* b_base = (has_metadata_ && !pin_metadata_) ? uniq_b : pinned_biases_.ptr;
   const bool use_pinned = has_metadata_ && pin_metadata_;
   const uint64_t* uids = plan.unique_ids;
   const size_t wb = weight_row_bytes_;
@@ -2075,12 +2643,15 @@ void PleSsdTable::execute_dequant_locked(
 
   stat_total_rows_.fetch_add(count, std::memory_order_relaxed);
   stat_unique_rows_.fetch_add(ucount, std::memory_order_relaxed);
-  stat_warm_mmap_rows_.fetch_add(w_warm, std::memory_order_relaxed);
-  stat_cold_pread_rows_.fetch_add(w_cold, std::memory_order_relaxed);
-  stat_weight_pread_calls_.fetch_add(w_calls, std::memory_order_relaxed);
-  stat_meta_pread_calls_.fetch_add(s_calls + b_calls, std::memory_order_relaxed);
-  stat_meta_warm_rows_.fetch_add(s_warm + b_warm, std::memory_order_relaxed);
-  stat_meta_cold_rows_.fetch_add(s_cold + b_cold, std::memory_order_relaxed);
+  stat_warm_mmap_rows_.fetch_add(counts.w_mmap + counts.w_hot, std::memory_order_relaxed);
+  stat_mmap_warm_rows_.fetch_add(counts.w_mmap, std::memory_order_relaxed);
+  stat_hot_cache_hits_.fetch_add(counts.w_hot, std::memory_order_relaxed);
+  stat_hot_cache_misses_.fetch_add(counts.w_hot_miss, std::memory_order_relaxed);
+  stat_cold_pread_rows_.fetch_add(counts.w_cold, std::memory_order_relaxed);
+  stat_weight_pread_calls_.fetch_add(counts.w_calls, std::memory_order_relaxed);
+  stat_meta_pread_calls_.fetch_add(counts.s_calls + counts.b_calls, std::memory_order_relaxed);
+  stat_meta_warm_rows_.fetch_add(counts.s_warm + counts.b_warm, std::memory_order_relaxed);
+  stat_meta_cold_rows_.fetch_add(counts.s_cold + counts.b_cold, std::memory_order_relaxed);
   record_timing_us(now_ns() - t0);
 }
 
@@ -2094,8 +2665,12 @@ void PleSsdTable::gather_dequant_into(
 // Async GCD overlap API (zero Python threads)
 // ---------------------------------------------------------------------------
 
-std::shared_ptr<PleAsyncTask> PleSsdTable::stage_async(
-    std::vector<uint64_t> row_ids, bool dequant, PleDtype out_dtype) {
+std::shared_ptr<PleAsyncTask> PleSsdTable::launch_async_task(
+    std::vector<uint64_t> row_ids,
+    bool dequant,
+    PleDtype out_dtype,
+    bool use_external_out,
+    uint8_t* external_out) {
   if (dequant) {
     if (!ple_dtype_is_float(out_dtype)) {
       throw std::invalid_argument("PleSsdTable: dequant out_dtype must be bf16, f16, or f32");
@@ -2114,6 +2689,8 @@ std::shared_ptr<PleAsyncTask> PleSsdTable::stage_async(
     task->table = shared_from_this();
     task->row_ids = std::move(row_ids);
     task->dequant = dequant;
+    task->use_external_out = use_external_out;
+    task->external_out = external_out;
     task->out_dtype = out_dtype;
     task->result.dequant = dequant;
     task->result.num_rows = task->row_ids.size();
@@ -2130,10 +2707,16 @@ std::shared_ptr<PleAsyncTask> PleSsdTable::stage_async(
     try {
       const size_t n = task->row_ids.size();
       if (task->dequant) {
-        const size_t out_bytes = n * static_cast<size_t>(tbl->dim_) * ple_dtype_itemsize(task->out_dtype);
-        task->result.dequant_out = PleAlignedBuffer(out_bytes);
-        tbl->execute_dequant_locked(
-            task->row_ids.data(), n, task->out_dtype, task->result.dequant_out.ptr);
+        if (task->use_external_out) {
+          tbl->execute_dequant_locked(
+              task->row_ids.data(), n, task->out_dtype, task->external_out);
+        } else {
+          const size_t out_bytes =
+              n * static_cast<size_t>(tbl->dim_) * ple_dtype_itemsize(task->out_dtype);
+          task->result.dequant_out = PleAlignedBuffer(out_bytes);
+          tbl->execute_dequant_locked(
+              task->row_ids.data(), n, task->out_dtype, task->result.dequant_out.ptr);
+        }
       } else {
         task->result.weights = PleAlignedBuffer(n * tbl->weight_row_bytes_);
         if (tbl->has_metadata_) {
@@ -2167,6 +2750,16 @@ std::shared_ptr<PleAsyncTask> PleSsdTable::stage_async(
   return task;
 }
 
+std::shared_ptr<PleAsyncTask> PleSsdTable::stage_async(
+    std::vector<uint64_t> row_ids, bool dequant, PleDtype out_dtype) {
+  return launch_async_task(std::move(row_ids), dequant, out_dtype, false, nullptr);
+}
+
+std::shared_ptr<PleAsyncTask> PleSsdTable::stage_async_into(
+    std::vector<uint64_t> row_ids, PleDtype out_dtype, uint8_t* external_out) {
+  return launch_async_task(std::move(row_ids), true, out_dtype, true, external_out);
+}
+
 PleAsyncResult PleSsdTable::join_async(const std::shared_ptr<PleAsyncTask>& task) {
   if (!task) {
     throw std::invalid_argument("PleSsdTable: invalid async handle");
@@ -2194,6 +2787,9 @@ PleSsdStats PleSsdTable::stats() const noexcept {
   s.total_rows = stat_total_rows_.load(std::memory_order_relaxed);
   s.unique_rows = stat_unique_rows_.load(std::memory_order_relaxed);
   s.warm_mmap_rows = stat_warm_mmap_rows_.load(std::memory_order_relaxed);
+  s.mmap_warm_rows = stat_mmap_warm_rows_.load(std::memory_order_relaxed);
+  s.hot_cache_hits = stat_hot_cache_hits_.load(std::memory_order_relaxed);
+  s.hot_cache_misses = stat_hot_cache_misses_.load(std::memory_order_relaxed);
   s.cold_pread_rows = stat_cold_pread_rows_.load(std::memory_order_relaxed);
   s.weight_pread_calls = stat_weight_pread_calls_.load(std::memory_order_relaxed);
   s.meta_pread_calls = stat_meta_pread_calls_.load(std::memory_order_relaxed);
@@ -2202,11 +2798,18 @@ PleSsdStats PleSsdTable::stats() const noexcept {
   s.meta_cold_pread_rows = stat_meta_cold_rows_.load(std::memory_order_relaxed);
   const bool closed_now = is_closed();
   s.pinned_meta_bytes = closed_now ? 0 : pinned_meta_bytes_;
+  s.hot_cache_bytes = closed_now ? 0 : hot_cache_bytes_;
+  s.hot_cache_slots = closed_now ? 0 : hot_cache_slots_;
   s.async_calls = stat_async_calls_.load(std::memory_order_relaxed);
   s.dequant_calls = stat_dequant_calls_.load(std::memory_order_relaxed);
   s.total_gather_us = static_cast<double>(stat_total_gather_ns_.load(std::memory_order_relaxed)) * 1e-3;
   s.last_gather_us = static_cast<double>(stat_last_gather_ns_.load(std::memory_order_relaxed)) * 1e-3;
+  s.small_mincore_limit = small_mincore_limit_;
   s.pin_metadata = pin_metadata_ && has_metadata_;
+  s.disable_readahead = disable_readahead_;
+  s.nocache = nocache_;
+  s.disable_readahead_applied = disable_readahead_applied_;
+  s.nocache_applied = nocache_applied_;
   s.closed = closed_now;
   return s;
 }
@@ -2216,6 +2819,9 @@ void PleSsdTable::reset_stats() noexcept {
   stat_total_rows_.store(0, std::memory_order_relaxed);
   stat_unique_rows_.store(0, std::memory_order_relaxed);
   stat_warm_mmap_rows_.store(0, std::memory_order_relaxed);
+  stat_mmap_warm_rows_.store(0, std::memory_order_relaxed);
+  stat_hot_cache_hits_.store(0, std::memory_order_relaxed);
+  stat_hot_cache_misses_.store(0, std::memory_order_relaxed);
   stat_cold_pread_rows_.store(0, std::memory_order_relaxed);
   stat_weight_pread_calls_.store(0, std::memory_order_relaxed);
   stat_meta_pread_calls_.store(0, std::memory_order_relaxed);

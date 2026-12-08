@@ -76,6 +76,8 @@ def _detect_total_system_memory_bytes() -> int | None:
 
 PLE_PIN_METADATA_AUTO_OFF_RAM_BYTES = 32 * 1024**3
 _PLE_PIN_META_ENV = "MTPLX_PLE_PIN_META"
+PLE_NOCACHE_AUTO_ON_RAM_BYTES = 36 * 1024**3
+_PLE_NOCACHE_ENV = "MTPLX_PLE_NOCACHE"
 
 
 def pin_metadata_enabled(total_memory_bytes: int | None = None) -> bool:
@@ -111,6 +113,44 @@ def _apply_small_mac_ple_pin_default(total_memory_bytes: int | None = None) -> b
     enabled = pin_metadata_enabled(total_memory_bytes)
     if not enabled:
         os.environ[_PLE_PIN_META_ENV] = "0"
+    return enabled
+
+
+def ple_nocache_enabled(total_memory_bytes: int | None = None) -> bool:
+    """Return whether PLE/n-gram SSD reads enable ``F_NOCACHE=1``.
+
+    Explicit ``MTPLX_PLE_NOCACHE`` overrides always win. When unset, auto-ON on
+    Macs with <= 36 GiB physical RAM so page-cache fill never crowds model
+    weights, and auto-OFF on >= 48 GiB Macs so OS page cache serves warm hits
+    without GPU-wired RAM.
+    """
+
+    raw = os.environ.get(_PLE_NOCACHE_ENV)
+    if raw is not None and raw.strip() != "":
+        norm = raw.strip().lower()
+        if norm in {"1", "true", "yes", "on"}:
+            return True
+        if norm in {"0", "false", "no", "off"}:
+            return False
+    total = (
+        _detect_total_system_memory_bytes()
+        if total_memory_bytes is None
+        else int(total_memory_bytes)
+    )
+    if total is not None and total <= PLE_NOCACHE_AUTO_ON_RAM_BYTES:
+        return True
+    return False
+
+
+def _apply_small_mac_ple_nocache_default(total_memory_bytes: int | None = None) -> bool:
+    """Default ``MTPLX_PLE_NOCACHE=1`` before load on <= 36 GiB Macs when unset."""
+
+    raw = os.environ.get(_PLE_NOCACHE_ENV)
+    if raw is not None and raw.strip() != "":
+        return ple_nocache_enabled(total_memory_bytes)
+    enabled = ple_nocache_enabled(total_memory_bytes)
+    if enabled:
+        os.environ[_PLE_NOCACHE_ENV] = "1"
     return enabled
 
 
@@ -850,6 +890,7 @@ def load(
     """
     path = Path(model_path)
     _apply_small_mac_ple_pin_default()
+    _apply_small_mac_ple_nocache_default()
     # The native executor (mtplx/engine) learns each Metal kernel at the
     # moment MLX compiles it, so its module has to be in the process before
     # the first kernel of this load is built. Never raises; with

@@ -53,9 +53,14 @@ from pathlib import Path
 
 __all__ = [
     "ENV_FLAG",
+    "HOT_CACHE_MB_ENV",
     "MADVISE_ENV",
     "NATIVE_SSD_ENV",
+    "NOCACHE_ENV",
     "PIN_META_ENV",
+    "PLE_NOCACHE_AUTO_ON_RAM_BYTES",
+    "DEFAULT_HOT_CACHE_MB",
+    "DEFAULT_SMALL_MINCORE_LIMIT",
     "PREFILL_WARM_ENV",
     "PREWARM_AT_LOAD_ENV",
     "PREWARM_ENV",
@@ -87,6 +92,8 @@ __all__ = [
     "native_ple_ssd_stats",
     "native_ssd_decline_counters",
     "native_ssd_enabled",
+    "nocache_enabled",
+    "hot_cache_mb_default",
     "open_native_ple_table",
     "open_native_ple_table_from_safetensors",
     "pin_metadata_enabled",
@@ -124,6 +131,11 @@ __all__ = [
 ENV_FLAG = "MTPLX_QWEN4_PLE_FIRST_GATHER_EARLY"
 NATIVE_SSD_ENV = "MTPLX_PLE_NATIVE_SSD"
 PIN_META_ENV = "MTPLX_PLE_PIN_META"
+NOCACHE_ENV = "MTPLX_PLE_NOCACHE"
+HOT_CACHE_MB_ENV = "MTPLX_PLE_HOT_CACHE_MB"
+PLE_NOCACHE_AUTO_ON_RAM_BYTES = 36 * (1024**3)
+DEFAULT_SMALL_MINCORE_LIMIT = 512
+DEFAULT_HOT_CACHE_MB = 64
 
 _TRUE = frozenset({"1", "true", "yes", "on"})
 _FALSE = frozenset({"", "0", "false", "no", "off"})
@@ -298,6 +310,9 @@ _NATIVE_EVICTED_STATS: dict[str, float | int] = {
     "total_rows": 0,
     "unique_rows": 0,
     "warm_mmap_rows": 0,
+    "mmap_warm_rows": 0,
+    "hot_cache_hits": 0,
+    "hot_cache_misses": 0,
     "cold_pread_rows": 0,
     "coalesced_pread_calls": 0,
     "total_gather_us": 0.0,
@@ -335,6 +350,41 @@ def pin_metadata_enabled() -> bool:
     except (AttributeError, OSError, ValueError):
         pass
     return True
+
+
+def nocache_enabled(total_memory_bytes: int | None = None) -> bool:
+    """True when ``PleSsdTable`` should set ``F_NOCACHE=1`` on backing fds.
+
+    Auto-ON on Macs with <= 36 GiB physical RAM (avoiding page-cache pressure
+    against model weights), auto-OFF on >= 48 GiB Macs so OS page cache serves
+    warm hits without GPU-wired RAM. ``MTPLX_PLE_NOCACHE`` always overrides.
+    """
+
+    parsed = _parse_bool_env(NOCACHE_ENV)
+    if parsed is not None:
+        return bool(parsed)
+    if total_memory_bytes is not None:
+        mem_bytes = int(total_memory_bytes)
+    else:
+        try:
+            mem_bytes = int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_PHYS_PAGES"))
+        except (AttributeError, OSError, TypeError, ValueError):
+            mem_bytes = 0
+    if mem_bytes > 0 and mem_bytes <= PLE_NOCACHE_AUTO_ON_RAM_BYTES:
+        return True
+    return False
+
+
+def hot_cache_mb_default() -> int:
+    """Default C++ direct-mapped hot-row cache budget in MiB (0 disables)."""
+
+    raw = os.environ.get(HOT_CACHE_MB_ENV)
+    if raw is None or raw.strip() == "":
+        return DEFAULT_HOT_CACHE_MB
+    val = int(raw.strip())
+    if val < 0:
+        raise ValueError(f"{HOT_CACHE_MB_ENV} must be non-negative, got {raw!r}")
+    return val
 
 
 def _record_native_decline(reason: str, detail: str = "") -> None:
@@ -421,6 +471,9 @@ def _accumulate_closed_stats(tbl) -> None:
         "total_rows",
         "unique_rows",
         "warm_mmap_rows",
+        "mmap_warm_rows",
+        "hot_cache_hits",
+        "hot_cache_misses",
         "cold_pread_rows",
         "coalesced_pread_calls",
         "async_calls",
@@ -456,6 +509,7 @@ def native_ple_ssd_stats() -> dict:
     with _NATIVE_CACHE_LOCK:
         totals = dict(_NATIVE_EVICTED_STATS)
         pinned = 0
+        hot_bytes = 0
         last_us = 0.0
         for tbl in _NATIVE_TABLE_CACHE.values():
             try:
@@ -467,6 +521,9 @@ def native_ple_ssd_stats() -> dict:
                 "total_rows",
                 "unique_rows",
                 "warm_mmap_rows",
+                "mmap_warm_rows",
+                "hot_cache_hits",
+                "hot_cache_misses",
                 "cold_pread_rows",
                 "coalesced_pread_calls",
                 "async_calls",
@@ -477,15 +534,19 @@ def native_ple_ssd_stats() -> dict:
                 st.get("total_gather_us", 0.0)
             )
             pinned += int(st.get("pinned_meta_bytes", 0))
+            hot_bytes += int(st.get("hot_cache_bytes", 0))
             last_us = float(st.get("last_gather_us", 0.0))
         cached_count = len(_NATIVE_TABLE_CACHE)
     totals["hits_memmap"] = totals["warm_mmap_rows"]
     totals["reads_pread"] = totals["cold_pread_rows"]
     totals["pinned_meta_bytes"] = pinned
+    totals["hot_cache_bytes"] = hot_bytes
     totals["last_gather_us"] = last_us
     totals["cached_tables"] = cached_count
     totals["enabled"] = native_ssd_enabled()
     totals["pin_metadata_default"] = pin_metadata_enabled()
+    totals["nocache_default"] = nocache_enabled()
+    totals["hot_cache_mb_default"] = hot_cache_mb_default()
     totals["decline_counters"] = native_ssd_decline_counters()
     return totals
 
@@ -635,12 +696,15 @@ def _resolve_quant_triplet_table(cls, extents: dict, *, pin_meta: bool, stat_cac
     fp_b = _stat_key(b_path, stat_cache)
     if fp_w is None or fp_s is None or fp_b is None:
         return None
+    nc = nocache_enabled()
+    hc_mb = hot_cache_mb_default()
     key = (
         "triplet",
         w_path, fp_w, w_off, w_nb, w_st,
         s_path, fp_s, s_off, s_nb, s_st,
         b_path, fp_b, b_off, b_nb, b_st,
         w_rows, dim, bits, group_size, s_tag, bool(pin_meta),
+        bool(nc), int(hc_mb),
     )
 
     def _make():
@@ -665,6 +729,10 @@ def _resolve_quant_triplet_table(cls, extents: dict, *, pin_meta: bool, stat_cac
             scales_stride_bytes=s_st,
             biases_stride_bytes=b_st,
             madvise_mode=adv,
+            disable_readahead=True,
+            nocache=bool(nc),
+            small_mincore_limit=DEFAULT_SMALL_MINCORE_LIMIT,
+            hot_cache_mb=int(hc_mb),
         )
 
     return _get_cached_table(key, _make)
@@ -680,7 +748,9 @@ def _resolve_raw_map_table(cls, ext: tuple, *, stat_cache: dict):
     fp = _stat_key(path, stat_cache)
     if fp is None:
         return None
-    key = ("raw", path, fp, off, nb, stride, rows, cols, tag)
+    nc = nocache_enabled()
+    hc_mb = hot_cache_mb_default()
+    key = ("raw", path, fp, off, nb, stride, rows, cols, tag, bool(nc), int(hc_mb))
 
     def _make():
         _name, adv = madvise_choice()
@@ -700,6 +770,10 @@ def _resolve_raw_map_table(cls, ext: tuple, *, stat_cache: dict):
             tag,
             False,
             madvise_mode=adv,
+            disable_readahead=True,
+            nocache=bool(nc),
+            small_mincore_limit=DEFAULT_SMALL_MINCORE_LIMIT,
+            hot_cache_mb=int(hc_mb),
         )
 
     return _get_cached_table(key, _make)
@@ -717,6 +791,10 @@ def open_native_ple_table(
     biases_path=None,
     coalesce_gap_bytes: int = 4096,
     max_coalesce_span_bytes: int = 262144,
+    disable_readahead: bool = True,
+    nocache: bool | None = None,
+    small_mincore_limit: int = DEFAULT_SMALL_MINCORE_LIMIT,
+    hot_cache_mb: int | None = None,
 ):
     """Open a native ``_engine.PleSsdTable`` from safetensors header ``entries``.
 
@@ -740,6 +818,8 @@ def open_native_ple_table(
     gs_i = int(group_size)
     adv = madvise_choice()[1] if madvise_value is None else int(madvise_value)
     pin = pin_metadata_enabled() if pin_metadata is None else bool(pin_metadata)
+    nc = nocache_enabled() if nocache is None else bool(nocache)
+    hc_mb = hot_cache_mb_default() if hot_cache_mb is None else int(hot_cache_mb)
 
     if bits_i == 0:
         native_dt = _SAFETENSORS_DTYPE_TO_NATIVE.get(w_dtype_tag)
@@ -764,6 +844,10 @@ def open_native_ple_table(
             madvise_mode=adv,
             coalesce_gap_bytes=int(coalesce_gap_bytes),
             max_coalesce_span_bytes=int(max_coalesce_span_bytes),
+            disable_readahead=bool(disable_readahead),
+            nocache=nc,
+            small_mincore_limit=int(small_mincore_limit),
+            hot_cache_mb=hc_mb,
         )
 
     s_info, s_start = entries["scales"]
@@ -800,6 +884,10 @@ def open_native_ple_table(
         madvise_mode=adv,
         coalesce_gap_bytes=int(coalesce_gap_bytes),
         max_coalesce_span_bytes=int(max_coalesce_span_bytes),
+        disable_readahead=bool(disable_readahead),
+        nocache=nc,
+        small_mincore_limit=int(small_mincore_limit),
+        hot_cache_mb=hc_mb,
     )
 
 
@@ -811,6 +899,10 @@ def open_native_ple_table_from_safetensors(
     bits: int | None = None,
     group_size: int | None = None,
     prefix: str = "ngram.",
+    disable_readahead: bool = True,
+    nocache: bool | None = None,
+    small_mincore_limit: int = DEFAULT_SMALL_MINCORE_LIMIT,
+    hot_cache_mb: int | None = None,
 ):
     """Read only the 8-byte length prefix + JSON header and open ``PleSsdTable``."""
 
@@ -849,6 +941,8 @@ def open_native_ple_table_from_safetensors(
         eff_gs = int(meta.get("ngram_group_size", 32)) if group_size is None else int(group_size)
         adv = madvise_choice()[1] if madvise_value is None else int(madvise_value)
         pin = pin_metadata_enabled() if pin_metadata is None else bool(pin_metadata)
+        nc = nocache_enabled() if nocache is None else bool(nocache)
+        hc_mb = hot_cache_mb_default() if hot_cache_mb is None else int(hot_cache_mb)
         w_item = 4 if eff_bits > 0 else (4 if w_info["dtype"] in ("U32", "F32") else 2)
         w_nb = 0 if rows == 0 else (rows - 1) * stride + w_cols * w_item
         if not has_sb or eff_bits == 0:
@@ -856,6 +950,10 @@ def open_native_ple_table_from_safetensors(
             return cls(
                 str(p), w_off, w_nb, stride, rows, w_cols, 0, 1,
                 0, 0, 0, 0, ndt, False, madvise_mode=adv,
+                disable_readahead=bool(disable_readahead),
+                nocache=nc,
+                small_mincore_limit=int(small_mincore_limit),
+                hot_cache_mb=hc_mb,
             )
         s_off, s_info = offsets["scales"]
         b_off, b_info = offsets["biases"]
@@ -870,6 +968,10 @@ def open_native_ple_table_from_safetensors(
             str(p), w_off, w_nb, stride, rows, dim, eff_bits, eff_gs,
             s_off, m_nb, b_off, m_nb, s_tag, pin,
             scales_stride_bytes=stride, biases_stride_bytes=stride, madvise_mode=adv,
+            disable_readahead=bool(disable_readahead),
+            nocache=nc,
+            small_mincore_limit=int(small_mincore_limit),
+            hot_cache_mb=hc_mb,
         )
 
     entries: dict[str, tuple[dict, int]] = {}
@@ -910,6 +1012,10 @@ def open_native_ple_table_from_safetensors(
         group_size=eff_gs,
         pin_metadata=pin_metadata,
         madvise_value=madvise_value,
+        disable_readahead=disable_readahead,
+        nocache=nocache,
+        small_mincore_limit=small_mincore_limit,
+        hot_cache_mb=hot_cache_mb,
     )
 
 

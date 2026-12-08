@@ -1500,6 +1500,7 @@ class OverlappedPLEStageHandle:
     started_s: float
     _native_ssd: Any = None
     _native_handle: Any = None
+    _native_sidecar: Any = None
     _native_rows: Optional[np.ndarray] = None
     _native_new_hist: Optional[np.ndarray] = None
     _native_map_names: tuple[str, ...] = ()
@@ -1514,6 +1515,7 @@ class OverlappedPLEStageHandle:
         elif self._native_handle is not None and not self._done:
             self._native_handle = None
             self._native_ssd = None
+            self._native_sidecar = None
             self._done = True
 
 
@@ -1581,36 +1583,40 @@ def start_overlapped_ple_stage(
     )
     batch_size, seq_len = int(ids_np.shape[0]), int(ids_np.shape[1])
     native_ssd = getattr(sidecar, "_native_ssd", None)
+    sidecar_bits = int(getattr(sidecar, "bits", 0) or 0)
+    allowed_maps = ("weight",) if sidecar_bits == 0 else ("weight", "scales", "biases")
     if (
         native_ssd is not None
         and executor is None
+        and not getattr(sidecar, "_use_segmented_gather", False)
+        and all(name in allowed_maps for name in map_names)
         and callable(getattr(native_ssd, "stage_async", None))
         and callable(getattr(native_ssd, "join", None))
         and not getattr(native_ssd, "closed", False)
     ):
-        hot_cap = int(getattr(sidecar, "_hot_cap_rows", 0) or 0)
-        hot_max = int(getattr(sidecar, "_HOT_PATH_MAX_ROWS", 0) or 0)
-        est_rows = batch_size * seq_len * int(getattr(ple_embedding, "num_heads", 8) or 8)
-        if not hot_cap or est_rows > hot_max:
-            rows, new_hist = ple_embedding._rows_np(ids_np, prev_np)
-            flat = np.ascontiguousarray(rows.reshape(-1), dtype=np.int64)
-            if flat.size > 0 and (not hot_cap or flat.size > hot_max):
-                nh = native_ssd.stage_async(flat, False)
-                return OverlappedPLEStageHandle(
-                    ple_idx=int(ple_idx),
-                    state_idx=int(state_idx),
-                    batch_size=batch_size,
-                    seq_len=seq_len,
-                    ids_np=ids_np,
-                    prev_np=prev_np,
-                    future=None,
-                    started_s=float(started_s),
-                    _native_ssd=native_ssd,
-                    _native_handle=nh,
-                    _native_rows=rows,
-                    _native_new_hist=new_hist,
-                    _native_map_names=map_names,
-                )
+        if getattr(sidecar, "_verify_revision_on_gather", False):
+            seg_table = getattr(sidecar, "_segmented_table", None)
+            if seg_table is not None:
+                seg_table.verify_revisions()
+        rows, new_hist = ple_embedding._rows_np(ids_np, prev_np)
+        flat = np.ascontiguousarray(rows.reshape(-1), dtype=np.int64)
+        nh = native_ssd.stage_async(flat, False)
+        return OverlappedPLEStageHandle(
+            ple_idx=int(ple_idx),
+            state_idx=int(state_idx),
+            batch_size=batch_size,
+            seq_len=seq_len,
+            ids_np=ids_np,
+            prev_np=prev_np,
+            future=None,
+            started_s=float(started_s),
+            _native_ssd=native_ssd,
+            _native_handle=nh,
+            _native_sidecar=sidecar,
+            _native_rows=rows,
+            _native_new_hist=new_hist,
+            _native_map_names=map_names,
+        )
     pool = _ple_overlap_executor() if executor is None else executor
     fut = pool.submit(
         _overlap_worker,
@@ -1639,17 +1645,37 @@ def join_overlapped_ple_stage(
     if handle._done and handle._result is not None:
         return handle._result
     if handle._native_handle is not None and handle._native_ssd is not None:
+        sidecar = handle._native_sidecar
         raw_out = handle._native_ssd.join(handle._native_handle)
         handle._native_handle = None
         handle._native_ssd = None
+        handle._native_sidecar = None
+        if sidecar is not None and hasattr(sidecar, "native_gathers"):
+            try:
+                sidecar.native_gathers += 1
+            except Exception:
+                pass
+        sidecar_maps = getattr(sidecar, "_maps", None) if sidecar is not None else None
         if isinstance(raw_out, tuple) and len(raw_out) == 3:
             w_arr, s_arr, b_arr = raw_out
             full_map = {"weight": w_arr, "scales": s_arr, "biases": b_arr}
-            prepared_mats: Optional[dict[str, np.ndarray]] = {
-                k: full_map[k] for k in handle._native_map_names if k in full_map and full_map[k] is not None
-            }
+            prepared_mats: Optional[dict[str, np.ndarray]] = {}
+            for k in handle._native_map_names:
+                arr = full_map.get(k)
+                if arr is None:
+                    continue
+                if sidecar_maps is not None and k in sidecar_maps:
+                    mm = sidecar_maps[k][0]
+                    if mm is not None and arr.dtype != mm.dtype:
+                        arr = arr.view(mm.dtype)
+                prepared_mats[k] = arr
         else:
-            prepared_mats = {"weight": raw_out}
+            arr = raw_out
+            if sidecar_maps is not None and "weight" in sidecar_maps:
+                mm = sidecar_maps["weight"][0]
+                if mm is not None and arr.dtype != mm.dtype:
+                    arr = arr.view(mm.dtype)
+            prepared_mats = {"weight": arr}
         assert handle._native_rows is not None and handle._native_new_hist is not None
         result = (handle._native_rows, handle._native_new_hist, prepared_mats)
         handle._result = result

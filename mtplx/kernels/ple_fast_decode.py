@@ -830,6 +830,84 @@ def _direct_memmap_fetch(
     raise RuntimeError(f"Unsupported PLE sidecar layout for maps {tuple(names)}")
 
 
+def _fetch_sidecar_rows_native(
+    sidecar: Any,
+    flat: np.ndarray,
+    names: Sequence[str],
+) -> Optional[dict[str, np.ndarray]]:
+    """Fetch ``flat`` rows via zero-GIL native ``PleSsdTable`` when available."""
+
+    if getattr(sidecar, "_use_segmented_gather", False):
+        return None
+    native_ssd = getattr(sidecar, "_native_ssd", None)
+    if native_ssd is None or getattr(native_ssd, "closed", False):
+        return None
+    gather_fn = getattr(native_ssd, "gather_u4_sync", None)
+    if not callable(gather_fn):
+        return None
+    bits = int(getattr(sidecar, "bits", 0) or 0)
+    allowed = ("weight",) if bits == 0 else ("weight", "scales", "biases")
+    if not all(name in allowed for name in names):
+        return None
+    flat_c = np.ascontiguousarray(flat, dtype=np.int64).reshape(-1)
+    try:
+        w_out, s_out, b_out = gather_fn(flat_c)
+    except IndexError:
+        raise
+    except Exception as exc:
+        from mtplx.ple_row_gather import _record_native_decline
+
+        _record_native_decline("fast_decode_gather_error", repr(exc))
+        return None
+    if hasattr(sidecar, "native_gathers"):
+        try:
+            sidecar.native_gathers += 1
+        except Exception:
+            pass
+    raw_map = {"weight": w_out, "scales": s_out, "biases": b_out}
+    sidecar_maps = getattr(sidecar, "_maps", None)
+    out: dict[str, np.ndarray] = {}
+    for name in names:
+        arr = raw_map[name]
+        if arr is None:
+            return None
+        if sidecar_maps is not None and name in sidecar_maps:
+            mm = sidecar_maps[name][0]
+            if mm is not None and arr.dtype != mm.dtype:
+                arr = arr.view(mm.dtype)
+        out[name] = arr
+    return out
+
+
+def _sidecar_fetch_rows(
+    sidecar: Any,
+    flat: np.ndarray,
+    names: Sequence[str],
+    *,
+    verify_revision: bool = False,
+    _already_verified: bool = False,
+) -> dict[str, np.ndarray]:
+    """Prefer native batched ``PleSsdTable`` pread over serial ``mm[flat]`` faults."""
+
+    do_verify = (not _already_verified) and bool(
+        verify_revision or getattr(sidecar, "_verify_revision_on_gather", False)
+    )
+    if do_verify:
+        seg_table = getattr(sidecar, "_segmented_table", None)
+        if seg_table is not None:
+            seg_table.verify_revisions()
+    native_out = _fetch_sidecar_rows_native(sidecar, flat, names)
+    if native_out is not None:
+        return native_out
+    return _direct_memmap_fetch(
+        sidecar,
+        flat,
+        names,
+        verify_revision=False,
+        _already_verified=True,
+    )
+
+
 def fast_gather_sidecar_rows_np(
     sidecar: Any,
     flat: np.ndarray,
@@ -840,9 +918,9 @@ def fast_gather_sidecar_rows_np(
 ) -> dict[str, np.ndarray]:
     """Gather raw sidecar row matrices for small decode/verify ``flat`` indices.
 
-    Bit-identical to ``sidecar._rows_matrices(flat, names)`` while skipping
-    Python ``OrderedDict`` bookkeeping, ``np.unique``/``np.stack``, and
-    per-row ``mincore``/``madvise`` syscalls.
+    Bit-identical to ``sidecar._rows_matrices(flat, names)``. Routes uncached
+    rows and ``hot_cache`` misses through ``native_ssd.gather_u4_sync`` when
+    an open ``PleSsdTable`` is attached instead of serial ``mm[flat]`` faults.
     """
 
     flat_arr = np.asarray(flat, dtype=np.int64).reshape(-1)
@@ -859,21 +937,21 @@ def fast_gather_sidecar_rows_np(
     if hot_cache is not None:
         return hot_cache.gather(
             flat_arr,
-            lambda miss_rows, req_names: _direct_memmap_fetch(
+            lambda miss_rows, req_names: _sidecar_fetch_rows(
                 sidecar,
                 miss_rows,
                 req_names,
                 verify_revision=False,
-                _already_verified=do_verify,
+                _already_verified=True,
             ),
             map_names,
         )
-    return _direct_memmap_fetch(
+    return _sidecar_fetch_rows(
         sidecar,
         flat_arr,
         map_names,
         verify_revision=False,
-        _already_verified=do_verify,
+        _already_verified=True,
     )
 
 
@@ -1157,25 +1235,55 @@ def fast_sidecar_gather_rows(
 
     flat_arr = np.asarray(flat, dtype=np.int64).reshape(-1)
     bits = int(sidecar.bits)
+    do_verify = bool(verify_revision or getattr(sidecar, "_verify_revision_on_gather", False))
     native_ssd = getattr(sidecar, "_native_ssd", None)
-    if (
+    use_direct_native_mlx = (
         native_ssd is not None
-        and hot_cache is None
-        and not verify_revision
-        and bits in (2, 4, 8)
+        and not getattr(sidecar, "_use_segmented_gather", False)
+        and bits in (0, 2, 4, 8)
         and int(flat_arr.size) <= 512
         and str(dequant_backend).strip().lower() in ("auto", "cpu")
         and callable(getattr(native_ssd, "gather_dequant_mlx_sync", None))
         and not getattr(native_ssd, "closed", False)
-    ):
+        and (
+            hot_cache is None
+            or (
+                hot_cache is getattr(sidecar, "_flat_hot", None)
+                and int(getattr(native_ssd, "hot_cache_slots", 0) or 0) > 0
+            )
+        )
+    )
+    if use_direct_native_mlx:
+        if do_verify:
+            seg_table = getattr(sidecar, "_segmented_table", None)
+            if seg_table is not None:
+                seg_table.verify_revisions()
         src_tag_n = _sidecar_src_tag(sidecar, bits)
-        src_dt_n = mx.bfloat16 if src_tag_n == "BF16" else mx.float16
-        tgt_dt_n = src_dt_n if out_dtype is None else out_dtype
-        dt_str = "bfloat16" if tgt_dt_n == mx.bfloat16 else ("float16" if tgt_dt_n == mx.float16 else None)
-        if dt_str is not None:
-            flat_c = np.ascontiguousarray(flat_arr, dtype=np.int64)
-            arr = native_ssd.gather_dequant_mlx_sync(flat_c, dt_str)
-            return arr if out_shape is None else arr.reshape(out_shape)
+        if src_tag_n in ("BF16", "F16"):
+            src_dt_n = mx.bfloat16 if src_tag_n == "BF16" else mx.float16
+            tgt_dt_n = src_dt_n if out_dtype is None else out_dtype
+            dt_str = (
+                "bfloat16"
+                if tgt_dt_n == mx.bfloat16
+                else ("float16" if tgt_dt_n == mx.float16 else None)
+            )
+            if dt_str is not None:
+                flat_c = np.ascontiguousarray(flat_arr, dtype=np.int64)
+                try:
+                    arr = native_ssd.gather_dequant_mlx_sync(flat_c, dt_str)
+                except IndexError:
+                    raise
+                except Exception as exc:
+                    from mtplx.ple_row_gather import _record_native_decline
+
+                    _record_native_decline("fast_decode_dequant_mlx_error", repr(exc))
+                else:
+                    if hasattr(sidecar, "native_gathers"):
+                        try:
+                            sidecar.native_gathers += 1
+                        except Exception:
+                            pass
+                    return arr if out_shape is None else arr.reshape(out_shape)
     names = ("weight",) if bits == 0 else ("weight", "scales", "biases")
     mats = fast_gather_sidecar_rows_np(
         sidecar,
