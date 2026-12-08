@@ -2091,7 +2091,8 @@ def _route_logits_kernel(
         const size_t hoff = (size_t)hrow * {h}u + hcol;
         float hv = float(x[hoff]);
         {h32_sign_stmt}
-        x_rot[hoff] = half(mgv_fwht32_lane(hv, slid));
+        const float rv = mgv_fwht32_lane(hv, slid);
+        x_rot[hoff] = half(isfinite(rv) ? clamp(rv, -65504.0f, 65504.0f) : rv);
         return;
     }}"""
     else:
@@ -2383,7 +2384,8 @@ def _route_logits_shared_kernel(
             const size_t hoff = (size_t)hrow * RK + hcol;
             float hv = float(x[hoff]);
             {h32_sign_stmt}
-            x_rot[hoff] = half(mgv_fwht32_lane(hv, slid));
+            const float rv = mgv_fwht32_lane(hv, slid);
+            x_rot[hoff] = half(isfinite(rv) ? clamp(rv, -65504.0f, 65504.0f) : rv);
         }}
         return;
     }}"""
@@ -3538,6 +3540,8 @@ def route_tail_grouped_with_shared_down(
         and si > 0
         and si % int(shared_group) == 0
         and int(hidden) % 32 == 0
+        and int(col_tiles_gu) > 0
+        and int(col_tiles_dn) > 0
         and num_experts % 128 == 0
         and num_experts < 65536
         and 32 <= row_threads <= cap
@@ -6460,6 +6464,7 @@ def _reduce_precomputed_shared_residual_kernel(
     hc_count: int,
     has_residual: bool,
     dtype: Any,
+    down_buf_fp32: bool = False,
 ):
     """Lightweight FP32-accumulate reduction of ``down_buf [M, K, H]`` + optional ``shared_y`` + HC residual."""
 
@@ -6506,8 +6511,9 @@ def _reduce_precomputed_shared_residual_kernel(
         input_names.extend(["hyper", "inject"])
     tag = f"res{hc}" if has_residual else "blk"
     sh_tag = "shy" if has_shared_y else "nosh"
+    db_tag = "_dbf32" if down_buf_fp32 else ""
     kernel = mx.fast.metal_kernel(
-        name=f"mtplx_moe_snax_reduce_{tag}_{sh_tag}_m{m}_h{h}_k{tk}" + kernel_suffix(dtype),
+        name=f"mtplx_moe_snax_reduce_{tag}_{sh_tag}{db_tag}_m{m}_h{h}_k{tk}" + kernel_suffix(dtype),
         input_names=input_names,
         output_names=["output"],
         header=specialize(_COMMON_HEADER, dtype),
@@ -6523,16 +6529,34 @@ def reduce_precomputed_shared_residual(
     shared_y: Optional[mx.array] = None,
     hyper: Optional[mx.array] = None,
     inject: Optional[mx.array] = None,
+    *,
+    out_dtype: Optional[Any] = None,
 ) -> mx.array:
-    """FP32 weighted combine of ``down_buf [M, K, H]`` with precomputed ``shared_y`` + HC residual."""
+    """FP32 weighted combine of ``down_buf [M, K, H]`` with precomputed ``shared_y`` + HC residual.
+
+    Accepts ``float32`` ``down_buf`` (preserving full precision before summing
+    across ``K`` experts) as well as stream-dtype ``bfloat16``/``float16``.
+    """
 
     rows, top_k, hidden = int(down_buf.shape[0]), int(down_buf.shape[1]), int(down_buf.shape[2])
-    dtype = down_buf.dtype
+    down_buf_fp32 = down_buf.dtype == mx.float32
+    if out_dtype is not None:
+        dtype = out_dtype
+    elif down_buf_fp32:
+        if shared_y is not None:
+            dtype = shared_y.dtype
+        elif hyper is not None:
+            dtype = hyper.dtype
+        else:
+            dtype = route_scores.dtype
+    else:
+        dtype = down_buf.dtype
     has_shared_y = shared_y is not None
     has_residual = hyper is not None and inject is not None
     hc_count = int(inject.shape[-1]) if has_residual else 1
     kernel, threads, y_tiles = _reduce_precomputed_shared_residual_kernel(
-        rows, hidden, top_k, has_shared_y, hc_count, has_residual, dtype
+        rows, hidden, top_k, has_shared_y, hc_count, has_residual, dtype,
+        down_buf_fp32=down_buf_fp32,
     )
     inputs: list[mx.array] = [down_buf, route_scores]
     if has_shared_y:
@@ -6888,39 +6912,91 @@ def forward(
             out_dtype=h_out_dtype,
             indirect_grid=groups.indirect_grid,
         )
-        # Launch 4: indirect device-A grouped down projection.
-        down_buf = _snax.moe_staged_nax_down(
-            h_grouped,
-            rdown_pack[0],
-            rdown_pack[1],
-            rdown_pack[2],
-            groups.unique_experts,
-            groups.pair_offsets,
-            groups.pair_indices,
-            groups.num_unique,
-            route_scores,
-            rows=rows,
-            top_k=geom.top_k,
-            hidden=geom.hidden,
-            mode=packing.eff_routed_down_mode,
-            bits=packing.eff_routed_down_bits,
-            group_size=packing.eff_routed_down_group,
-            out_dtype=dtype,
-            accumulate="grouped_buf",
-            use_int8_nax=False,
-            column_max_rows=cm,
-            indirect_grid=groups.indirect_grid,
-        )
-        # Launch 5: lightweight FP32 weighted combine (+ precomputed shared_y + HC residual).
-        if (not has_shared) or (shared_y is not None):
+        can_use_precomputed = (not has_shared) or (shared_y is not None)
+        if can_use_precomputed and rows <= _snax.DEFAULT_FUSED_DOWN_MAX_ROWS:
+            # Launch 4 (final, 4L/layer total): single-launch deterministic FP32
+            # weighted down projection + optional shared_y + optional HC residual.
+            # Eliminates the 5th reduce launch and intermediate BF16 down_buf rounding.
+            out = _snax.moe_staged_nax_down_fused(
+                h_grouped,
+                rdown_pack[0],
+                rdown_pack[1],
+                rdown_pack[2],
+                groups.unique_experts,
+                groups.pair_offsets,
+                groups.pair_indices,
+                groups.num_unique,
+                route_scores,
+                shared_y=shared_y if has_shared else None,
+                hyper=hyper if fuse_res_in_down else None,
+                inject=inject if fuse_res_in_down else None,
+                rows=rows,
+                top_k=geom.top_k,
+                hidden=geom.hidden,
+                mode=packing.eff_routed_down_mode,
+                bits=packing.eff_routed_down_bits,
+                group_size=packing.eff_routed_down_group,
+                out_dtype=dtype,
+                column_max_rows=cm,
+            )
+        elif can_use_precomputed:
+            # Launch 4: indirect device-A grouped down projection in exact FP32
+            # (M >= 9; avoids intermediate BF16 down_buf truncation before K-way sum).
+            down_buf = _snax.moe_staged_nax_down(
+                h_grouped,
+                rdown_pack[0],
+                rdown_pack[1],
+                rdown_pack[2],
+                groups.unique_experts,
+                groups.pair_offsets,
+                groups.pair_indices,
+                groups.num_unique,
+                route_scores,
+                rows=rows,
+                top_k=geom.top_k,
+                hidden=geom.hidden,
+                mode=packing.eff_routed_down_mode,
+                bits=packing.eff_routed_down_bits,
+                group_size=packing.eff_routed_down_group,
+                out_dtype=mx.float32,
+                accumulate="grouped_buf",
+                use_int8_nax=False,
+                column_max_rows=cm,
+                indirect_grid=groups.indirect_grid,
+            )
+            # Launch 5: lightweight FP32 weighted combine (+ precomputed shared_y + HC residual).
             out = reduce_precomputed_shared_residual(
                 down_buf,
                 route_scores,
                 shared_y if has_shared else None,
                 hyper if fuse_res_in_down else None,
                 inject if fuse_res_in_down else None,
+                out_dtype=dtype,
             )
         else:
+            # Rare fallback when num_experts % 128 != 0 prevented fused shared_down.
+            down_buf = _snax.moe_staged_nax_down(
+                h_grouped,
+                rdown_pack[0],
+                rdown_pack[1],
+                rdown_pack[2],
+                groups.unique_experts,
+                groups.pair_offsets,
+                groups.pair_indices,
+                groups.num_unique,
+                route_scores,
+                rows=rows,
+                top_k=geom.top_k,
+                hidden=geom.hidden,
+                mode=packing.eff_routed_down_mode,
+                bits=packing.eff_routed_down_bits,
+                group_size=packing.eff_routed_down_group,
+                out_dtype=dtype,
+                accumulate="grouped_buf",
+                use_int8_nax=False,
+                column_max_rows=cm,
+                indirect_grid=groups.indirect_grid,
+            )
             out = reduce_shared_residual(
                 down_buf,
                 route_scores,

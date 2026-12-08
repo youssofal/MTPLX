@@ -820,6 +820,13 @@ def test_tg_memory_and_threadgroup_budgets(monkeypatch: pytest.MonkeyPatch) -> N
     assert _snax.tg_memory_bytes("down", metal4=True, accumulate="grouped_buf", use_int8_nax=True) == 6976
     assert _snax.tg_memory_bytes("down", metal4=True, accumulate="atomic", use_int8_nax=True) == 7040
     assert _snax.tg_memory_bytes("down", metal4=False) == 0
+    assert _snax.tg_memory_bytes("down_fused", metal4=True, rows=8) == 10240
+    assert _snax.tg_memory_bytes("down_fused", metal4=True, rows=5) == 9472
+    assert _snax.tg_memory_bytes("down_fused", metal4=True, rows=16) == 12288
+    assert _snax.tg_memory_bytes("down_fused", metal4=False, rows=8) == 2048
+    for r in (2, 5, 8, 12, 16):
+        assert _snax.tg_memory_bytes("down_fused", metal4=True, rows=r) <= _snax.MAX_TG_BYTES
+        assert _snax.tg_memory_bytes("down_fused", metal4=False, rows=r) <= _snax.MAX_TG_BYTES
 
     for m4 in (False, True):
         for oh in (False, True):
@@ -1176,6 +1183,36 @@ def _all_metal_compile_cases() -> list[tuple[str, str]]:
             h_dtype=mx.bfloat16, out_dtype=mx.float32, score_dtype=mx.float32,
             accumulate="atomic", use_int8_nax=True, stream_hint=False,
         )),
+        ("dnf_m8_lm4_bf16_shy_res4", _snax.standalone_down_fused_metal(
+            8, 2048, 512, 8, mode="lut4_lm", bits=4, group_size=32,
+            h_dtype=mx.float16, scale_dtype=mx.float16, score_dtype=mx.bfloat16,
+            out_dtype=mx.bfloat16, shared_y_dtype=mx.bfloat16, has_residual=True, hc_count=4,
+            stream_hint=True,
+        )),
+        ("dnf_m5_lm4_fp16_nosh_blk", _snax.standalone_down_fused_metal(
+            5, 2048, 512, 8, mode="lut4_lm", bits=4, group_size=32,
+            h_dtype=mx.float16, scale_dtype=mx.float16, score_dtype=mx.float16,
+            out_dtype=mx.float16, shared_y_dtype=None, has_residual=False,
+            stream_hint=True,
+        )),
+        ("dnf_m8_aff4_g64_fp16_shy_res4", _snax.standalone_down_fused_metal(
+            8, 2560, 640, 10, mode="affine", bits=4, group_size=64,
+            h_dtype=mx.float16, scale_dtype=mx.float16, score_dtype=mx.float16,
+            out_dtype=mx.float16, shared_y_dtype=mx.float16, has_residual=True, hc_count=4,
+            stream_hint=True,
+        )),
+        ("dnf_m8_aff8_g64_bf16_shy_res4", _snax.standalone_down_fused_metal(
+            8, 2048, 512, 8, mode="affine", bits=8, group_size=64,
+            h_dtype=mx.bfloat16, scale_dtype=mx.bfloat16, score_dtype=mx.bfloat16,
+            out_dtype=mx.bfloat16, shared_y_dtype=mx.bfloat16, has_residual=True, hc_count=4,
+            stream_hint=True,
+        )),
+        ("dnf_m5_lm4_k192_tail", _snax.standalone_down_fused_metal(
+            5, 128, 192, 4, mode="lut4_lm", bits=4, group_size=32,
+            h_dtype=mx.float16, scale_dtype=mx.float16, score_dtype=mx.float16,
+            out_dtype=mx.float16, shared_y_dtype=None, has_residual=False,
+            stream_hint=False,
+        )),
     ]
     return cases
 
@@ -1271,6 +1308,72 @@ def test_offline_metal40_aff8_native_nax_intrinsics(
     assert want_sym in ir, f"{case_name} missing AIR intrinsic {want_sym}"
 
 
+def test_offline_metal40_nontemporal_nax_weight_loads() -> None:
+    """Prove __builtin_nontemporal_load emits AIR !nontemporal on NAX weight loads too."""
+
+    cases = [
+        (
+            "gu_lm4",
+            _snax.standalone_gate_up_glu_metal(
+                2048, 512, 8, rows=8, mode="lut4_lm", bits=4, group_size=32,
+                x_dtype=mx.float16, stream_hint=True,
+            ),
+            _snax.standalone_gate_up_glu_metal(
+                2048, 512, 8, rows=8, mode="lut4_lm", bits=4, group_size=32,
+                x_dtype=mx.float16, stream_hint=False,
+            ),
+        ),
+        (
+            "dn_lm4",
+            _snax.standalone_down_metal(
+                2048, 512, 8, mode="lut4_lm", bits=4, group_size=32,
+                h_dtype=mx.float16, out_dtype=mx.float32, stream_hint=True,
+            ),
+            _snax.standalone_down_metal(
+                2048, 512, 8, mode="lut4_lm", bits=4, group_size=32,
+                h_dtype=mx.float16, out_dtype=mx.float32, stream_hint=False,
+            ),
+        ),
+        (
+            "dnf_lm4",
+            _snax.standalone_down_fused_metal(
+                8, 2048, 512, 8, mode="lut4_lm", bits=4, group_size=32,
+                h_dtype=mx.float16, score_dtype=mx.bfloat16, out_dtype=mx.bfloat16,
+                stream_hint=True,
+            ),
+            _snax.standalone_down_fused_metal(
+                8, 2048, 512, 8, mode="lut4_lm", bits=4, group_size=32,
+                h_dtype=mx.float16, score_dtype=mx.bfloat16, out_dtype=mx.bfloat16,
+                stream_hint=False,
+            ),
+        ),
+        (
+            "dnf_aff8_bf16",
+            _snax.standalone_down_fused_metal(
+                8, 2048, 512, 8, mode="affine", bits=8, group_size=64,
+                h_dtype=mx.bfloat16, score_dtype=mx.bfloat16, out_dtype=mx.bfloat16,
+                stream_hint=True,
+            ),
+            _snax.standalone_down_fused_metal(
+                8, 2048, 512, 8, mode="affine", bits=8, group_size=64,
+                h_dtype=mx.bfloat16, score_dtype=mx.bfloat16, out_dtype=mx.bfloat16,
+                stream_hint=False,
+            ),
+        ),
+    ]
+    for label, src_nt, src_ca in cases:
+        rc_nt, ir_nt, err_nt = _compile_metal_offline_ir(src_nt, "metal4.0")
+        assert rc_nt == 0, f"{label} nt compile failed: {err_nt}"
+        rc_ca, ir_ca, err_ca = _compile_metal_offline_ir(src_ca, "metal4.0")
+        assert rc_ca == 0, f"{label} ca compile failed: {err_ca}"
+        # Both col_1r/2r (2) and NAX init+next (>=2) emit !nontemporal metadata.
+        nt_hits = ir_nt.count("!nontemporal")
+        assert nt_hits >= 4, f"{label}: expected >= 4 !nontemporal loads (col + NAX), got {nt_hits}"
+        assert ir_ca.count("!nontemporal") == 0, f"{label}: stream_hint=False leaked !nontemporal"
+        if label == "dnf_aff8_bf16":
+            assert "__tensorops_impl_matmul2d_op_run_cooperative_dv_b16_tg_b16_f32" in ir_nt
+
+
 def test_law4_and_msl_hygiene() -> None:
     # Encoded tokens keep forbidden identifiers out of this test file itself.
     forbidden_b64 = (
@@ -1321,6 +1424,9 @@ def test_law4_and_msl_hygiene() -> None:
         if case_name.startswith(("gu_", "dn_")):
             assert "uint64_t(unique_experts[group_idx])" in src
             assert "static_assert(sizeof(" in src or "MTPLX_HAS_METAL4_MPP" in src
+        if case_name.startswith("dnf_"):
+            assert "static_assert(sizeof(TgDownFusedNax) ==" in src
+            assert "uint64_t(unique_experts[g])" in src
 
 
 def _softmax_kl_f64(ref: np.ndarray, cand: np.ndarray) -> float:
@@ -1476,6 +1582,7 @@ def _make_tiny_moe_block(
     return block
 
 
+@pytest.mark.gpu
 def test_gpu_synthetic_kernels_parity_and_boundaries() -> None:
     """Tiny synthetic Metal unit test: M=4,5,8,12,16, FP16/BF16, lut4_lm + affine 4b/8b, empty & NaN OOB."""
 
@@ -1665,10 +1772,11 @@ def test_gpu_synthetic_kernels_parity_and_boundaries() -> None:
         mx.set_default_device(prev)
 
 
+@pytest.mark.gpu
 def test_gpu_end_to_end_forward_m1_to_m16_and_indirect_replay(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify M=1,4,5,8,12,16 routing, auto==fused at M=4, 5L/L & 2 indirect dispatches in Engine replay."""
+    """Verify M=1,4,5,8,12,16 routing, auto==fused at M=4, 4L (M<=8) / 5L FP32 (M>=9) Engine replay."""
 
     assert mx.metal.is_available(), "Metal GPU required for end-to-end replay gate"
     from mtplx.engine.runtime import engine as get_engine
@@ -1742,7 +1850,7 @@ def test_gpu_end_to_end_forward_m1_to_m16_and_indirect_replay(
                 argmax_rate = float(np.mean(np.argmax(r_log, axis=-1) == np.argmax(g_log, axis=-1)))
                 assert argmax_rate >= 0.985, f"{label} M={m}: T=0 argmax agreement {argmax_rate:.4f} < 0.985"
 
-            # Verify exact Engine native replay dispatch count (5L/layer, 2 indirect at offsets 0 & 12!)
+            # Verify exact Engine native replay dispatch count (4L/1ind at M<=8, 5L/2ind FP32 at M>=9).
             if eng is not None:
                 for m_rep in (8, 12):
                     xr = mx.array((rng.standard_normal((1, m_rep, h_dim)) * 0.4).astype(np.float32)).astype(dt)
@@ -1762,14 +1870,30 @@ def test_gpu_end_to_end_forward_m1_to_m16_and_indirect_replay(
                     tr = eng.record_end()
                     prog_ir = eng.build(tr, inputs=[xr, hr, ir_in], outputs=rec_out, name=f"k1_{label}_m{m_rep}")
                     step_names = [s.kernel_name for s in prog_ir.steps]
-                    assert len(prog_ir.steps) == 5, f"{label} M={m_rep}: expected 5 dispatches, got {len(step_names)}: {step_names}"
                     assert not any("s_copy" in n or "gather_front" in n or "fwht32_prerotate" in n for n in step_names), step_names
                     ind_steps = [s for s in prog_ir.steps if s.dispatch[0] == "indirect"]
-                    assert len(ind_steps) == 2, f"{label} M={m_rep}: expected 2 indirect steps, got {ind_steps}"
-                    offs = sorted(int(s.indirect_grid[1]) for s in ind_steps if s.indirect_grid is not None)
-                    assert offs == [0, 12], f"unexpected MtplxMoeIndirectGrid offsets: {offs}"
-                    buf_ids = {int(s.indirect_grid[0]) for s in ind_steps if s.indirect_grid is not None}
-                    assert len(buf_ids) == 1, "gate_up and down must share one 24-byte MtplxMoeIndirectGrid"
+                    if m_rep <= _snax.DEFAULT_FUSED_DOWN_MAX_ROWS:
+                        assert len(prog_ir.steps) == 4, (
+                            f"{label} M={m_rep}: expected 4 dispatches (fused FP32 down), "
+                            f"got {len(step_names)}: {step_names}"
+                        )
+                        assert not any("snax_reduce" in n for n in step_names), step_names
+                        assert any("snax_dnf_" in n for n in step_names), step_names
+                        assert len(ind_steps) == 1, f"{label} M={m_rep}: expected 1 indirect step, got {ind_steps}"
+                        offs = [int(s.indirect_grid[1]) for s in ind_steps if s.indirect_grid is not None]
+                        assert offs == [0], f"unexpected gate_up indirect offset: {offs}"
+                    else:
+                        assert len(prog_ir.steps) == 5, (
+                            f"{label} M={m_rep}: expected 5 dispatches (FP32 down_buf + reduce), "
+                            f"got {len(step_names)}: {step_names}"
+                        )
+                        assert any("snax_dn_" in n and "_fp32_" in n for n in step_names), step_names
+                        assert any("_dbf32_" in n for n in step_names), step_names
+                        assert len(ind_steps) == 2, f"{label} M={m_rep}: expected 2 indirect steps, got {ind_steps}"
+                        offs = sorted(int(s.indirect_grid[1]) for s in ind_steps if s.indirect_grid is not None)
+                        assert offs == [0, 12], f"unexpected MtplxMoeIndirectGrid offsets: {offs}"
+                        buf_ids = {int(s.indirect_grid[0]) for s in ind_steps if s.indirect_grid is not None}
+                        assert len(buf_ids) == 1, "gate_up and down must share one 24-byte MtplxMoeIndirectGrid"
                     sealed = eng.seal(prog_ir)
                     rep_out = eng.run(sealed, [xr, hr, ir_in])
                     mx.eval(rep_out)
@@ -1788,6 +1912,157 @@ def test_gpu_end_to_end_forward_m1_to_m16_and_indirect_replay(
         rep_fb = _mgv.install([blk_fb], rows=(8,), down_mode="auto")
         assert rep_fb["bound"] == 1
         assert getattr(blk_fb, "_mtplx_moe_staged_nax_ok", False) is False
+    finally:
+        mx.set_default_device(prev)
+
+
+@pytest.mark.gpu
+def test_gpu_down_fused_lpc8_and_xrot_bf16_clamp() -> None:
+    """Verify fused FP32 down (lpc=8 128B burst, num_unique==0, cnt>8, [:1] view) and BF16->FP16 x_rot clamp."""
+
+    assert mx.metal.is_available(), "Metal GPU required"
+    prev = mx.default_device()
+    mx.set_default_device(mx.gpu)
+    try:
+        rng = np.random.default_rng(202612082)
+        # 1. Exercise lpc=8 (inter=256) and lpc=4 tail (inter=192) on down_fused vs FP32 down_buf + reduce.
+        for inter_dim, m in ((256, 8), (256, 12), (192, 8)):
+            e_cnt, h_dim, tk, hc = 16, 128, 4, 4
+            pairs = m * tk
+            eids = _make_mixed_multiplicity_routing(m, tk, e_cnt, seed=400 + inter_dim + m)
+            # At m=12, force 10 distinct rows to route to expert 3 (cnt=10 > 8) to exercise
+            # the <16u> chunked NAX path while keeping top_k experts distinct within each row.
+            if m == 12:
+                eids_big = eids.copy()
+                for r_i in range(10):
+                    if 3 not in eids_big[r_i]:
+                        eids_big[r_i, 0] = 3
+                ue, po, pi, nu = _build_csr_from_expert_ids(eids_big)
+            else:
+                ue, po, pi, nu = _build_csr_from_expert_ids(eids)
+            sc_np = rng.uniform(0.05, 0.35, size=(m, tk)).astype(np.float32)
+            sc_np /= sc_np.sum(axis=-1, keepdims=True)
+            for dt in (mx.bfloat16, mx.float16):
+                scores = mx.array(sc_np, dtype=dt)
+                sy = mx.array((rng.standard_normal((m, h_dim)) * 0.2).astype(np.float32)).astype(dt)
+                hy = mx.array((rng.standard_normal((1, m, hc * h_dim)) * 0.2).astype(np.float32)).astype(dt)
+                inj = mx.array((rng.standard_normal((1, m, hc)) * 0.5).astype(np.float32)).astype(dt)
+                hg_f16 = mx.array((rng.standard_normal((pairs, inter_dim)) * 0.3).astype(np.float32)).astype(mx.float16)
+                dw, ds = _pack_lm4_random(rng, e_cnt, h_dim, inter_dim, scale_dtype=mx.float16)
+                got_f = _snax.moe_staged_nax_down_fused(
+                    hg_f16, _mgv.one_expert_view(dw), _mgv.one_expert_view(ds), None,
+                    ue, po, pi, nu, scores,
+                    shared_y=sy, hyper=hy, inject=inj,
+                    rows=m, top_k=tk, hidden=h_dim,
+                    mode="lut4_lm", bits=4, group_size=32, out_dtype=dt,
+                )
+                got_f_det = _snax.moe_staged_nax_down_fused(
+                    hg_f16, dw, ds, None, ue, po, pi, nu, scores,
+                    shared_y=sy, hyper=hy, inject=inj,
+                    rows=m, top_k=tk, hidden=h_dim,
+                    mode="lut4_lm", bits=4, group_size=32, out_dtype=dt,
+                )
+                db_f32 = _snax.moe_staged_nax_down(
+                    hg_f16, dw, ds, None, ue, po, pi, nu, scores,
+                    rows=m, top_k=tk, hidden=h_dim,
+                    mode="lut4_lm", bits=4, group_size=32,
+                    out_dtype=mx.float32, accumulate="grouped_buf",
+                )
+                ref_f = _mgv.reduce_precomputed_shared_residual(
+                    db_f32, scores, sy, hy, inj, out_dtype=dt
+                )
+                mx.eval(got_f, got_f_det, ref_f)
+                assert np.array_equal(
+                    np.array(mx.view(got_f, mx.uint16)),
+                    np.array(mx.view(got_f_det, mx.uint16)),
+                ), f"down_fused non-deterministic or [:1] view mismatch ({dt}, I={inter_dim})"
+                _check_metrics(
+                    f"dnf_vs_f32_{_snax._dtype_tag(dt)}_i{inter_dim}",
+                    np.array(got_f.astype(mx.float32)),
+                    np.array(ref_f.astype(mx.float32)),
+                    max_abs_tol=0.02,
+                    min_cos=0.99999,
+                    max_rel_rmse=0.002,
+                )
+
+                # affine 8b/g64 (native bfloat NAX on BF16) + no-shared no-residual branch
+                hg_dt = mx.array((rng.standard_normal((pairs, inter_dim)) * 0.3).astype(np.float32)).astype(dt)
+                dw8, ds8, db8 = _pack_affine_random(rng, e_cnt, h_dim, inter_dim, bits=8, group_size=64, scale_dtype=dt)
+                got_8 = _snax.moe_staged_nax_down_fused(
+                    hg_dt, _mgv.one_expert_view(dw8), _mgv.one_expert_view(ds8), _mgv.one_expert_view(db8),
+                    ue, po, pi, nu, scores,
+                    rows=m, top_k=tk, hidden=h_dim,
+                    mode="affine", bits=8, group_size=64, out_dtype=dt,
+                )
+                db8_f32 = _snax.moe_staged_nax_down(
+                    hg_dt, dw8, ds8, db8, ue, po, pi, nu, scores,
+                    rows=m, top_k=tk, hidden=h_dim,
+                    mode="affine", bits=8, group_size=64,
+                    out_dtype=mx.float32, accumulate="grouped_buf",
+                )
+                ref_8 = _mgv.reduce_precomputed_shared_residual(db8_f32, scores, out_dtype=dt)
+                mx.eval(got_8, ref_8)
+                _check_metrics(
+                    f"dnf_aff8_{_snax._dtype_tag(dt)}_i{inter_dim}",
+                    np.array(got_8.astype(mx.float32)),
+                    np.array(ref_8.astype(mx.float32)),
+                    max_abs_tol=0.02,
+                    min_cos=0.99999,
+                    max_rel_rmse=0.002,
+                )
+
+                # num_unique == 0 preserves shared_y + hyper residual exactly.
+                nu0 = mx.array([0], dtype=mx.uint32)
+                po0 = mx.zeros((pairs + 1,), dtype=mx.uint32)
+                got_0 = _snax.moe_staged_nax_down_fused(
+                    hg_f16, dw, ds, None, ue, po0, pi, nu0, scores,
+                    shared_y=sy, hyper=hy, inject=inj,
+                    rows=m, top_k=tk, hidden=h_dim,
+                    mode="lut4_lm", bits=4, group_size=32, out_dtype=dt,
+                )
+                ref_0 = (hy.astype(mx.float32).reshape(m, hc, h_dim) + sy.astype(mx.float32)[:, None, :] * inj.astype(mx.float32).reshape(m, hc, 1)).astype(dt).reshape(1, m, hc * h_dim)
+                mx.eval(got_0, ref_0)
+                assert np.array_equal(np.array(mx.view(got_0, mx.uint16)), np.array(mx.view(ref_0, mx.uint16)))
+
+        # 2. Verify BF16 -> FP16 x_rot outlier clamp prevents Inf overflow while preserving NaN.
+        h_dim = 64
+        x_np = np.zeros((4, h_dim), dtype=np.float32)
+        # Constant +20000 across 32 elements -> FWHT-32 lane 0 = 20000 * sqrt(32) = +113137 > 65504!
+        x_np[0, :32] = 20000.0
+        x_np[1, :32] = -20000.0
+        x_np[2, 0] = float("nan")
+        x_np[3, :] = 0.5
+        x_bf = mx.array(x_np).astype(mx.bfloat16)
+        xr_fw = _snax.fwht32_prerotate_rows(x_bf, out_dtype=mx.float16)
+        mx.eval(xr_fw)
+        xr_fw_np = np.array(xr_fw.astype(mx.float32))
+        assert np.isfinite(xr_fw_np[0, 0]) and xr_fw_np[0, 0] == 65504.0
+        assert np.isfinite(xr_fw_np[1, 0]) and xr_fw_np[1, 0] == -65504.0
+        assert np.isnan(xr_fw_np[2, 0])
+        assert np.all(np.isfinite(xr_fw_np[3]))
+
+        blk = _make_tiny_moe_block(
+            rng, hidden=h_dim, inter=64, shared_inter=64, num_experts=128, top_k=4,
+            routed_mode="lut4_lm", routed_bits=4, routed_group=32,
+            down_mode="lut4_lm", down_bits=4, down_group=32, dtype=mx.bfloat16, has_shared=True,
+        )
+        packing = _mgv.packing_of(blk)
+        geom = _mgv.geometry_of(blk)
+        rt_pack = (blk.gate.weight, blk.gate.scales, blk.gate.biases)
+        sg_pack = (blk.shared_expert_gate.weight, blk.shared_expert_gate.scales, blk.shared_expert_gate.biases)
+        sgu_pack = (blk.shared_expert.gu_weight, blk.shared_expert.gu_scales, blk.shared_expert.gu_biases)
+        silu_tbl, _ = _mgv._tables_for_context(mx.bfloat16, None)
+        _, _, xr_p = _mgv.route_logits_prerotate(x_bf, rt_pack, sg_pack, None, packing=packing, geom=geom)
+        _, _, _, xr_sp = _mgv.route_logits_shared_prerotate(
+            x_bf, rt_pack, sg_pack, sgu_pack, silu_tbl, None, packing=packing, geom=geom
+        )
+        mx.eval(xr_p, xr_sp)
+        for tag, arr in (("route_logits_prerotate", xr_p), ("route_logits_shared_prerotate", xr_sp)):
+            an = np.array(arr.astype(mx.float32))
+            assert np.isfinite(an[0, 0]) and an[0, 0] == 65504.0, f"{tag} +outlier not clamped: {an[0, 0]}"
+            assert np.isfinite(an[1, 0]) and an[1, 0] == -65504.0, f"{tag} -outlier not clamped: {an[1, 0]}"
+            assert np.isnan(an[2, 0]), f"{tag} NaN corrupted to {an[2, 0]}"
+            assert np.all(np.isfinite(an[3]))
     finally:
         mx.set_default_device(prev)
 

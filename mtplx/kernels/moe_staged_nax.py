@@ -12,33 +12,45 @@ and empty-expert threadgroup dispatches across speculative verify widths
    (In ``moe_grouped_verify.forward``, pre-rotation is also fused straight into
    ``route_logits_shared`` / ``route_logits`` to save a launch per layer.)
 2. ``moe_staged_nax_gate_up_glu``: zero-gather fused ``gate + up + SwiGLU`` over
-   CSR ``ExpertGroups`` (``MOE_GU_BN = 32`` cols/TG, ``SG0 = gate``, ``SG1 = up``,
-   ``MOE_THREADS = 64``), supporting ``lut4_lm`` (``4b/g32`` with ``constant half``
-   16-entry LUT, zero ``simd_shuffle`` LUT hacks), ``affine`` (``4b/g32|64``), and
-   ``affine`` (``8b/g32|64``), emitting contiguous CSR-ordered ``[P, inter]`` with
-   optional inline ``out_h32`` rotation straight into ``down_proj``.
+   CSR ``ExpertGroups`` (``MOE_GU_BN = 32`` cols/TG, 4 SGs = ``128`` threads,
+   ``16`` cols/SG ``c16_u4`` layout: ``SG0/2 = gate``, ``SG1/3 = up``), supporting
+   ``lut4_lm`` (``4b/g32`` with ``constant half`` 16-entry LUT, zero
+   ``simd_shuffle`` LUT hacks), ``affine`` (``4b/g32|64``), and ``affine``
+   (``8b/g32|64``), emitting contiguous CSR-ordered ``[P, inter]`` with optional
+   inline ``out_h32`` rotation straight into ``down_proj``.
    - ``cnt <= column_max_rows`` (default ``2``): 1x-dequant SIMD column-dot with
-     64-byte cache-line coalesced streaming ``uint4`` loads (4 lanes/col).
+     128-byte (4-bit) / 256-byte (8-bit) full cache-line coalesced nontemporal
+     ``uint4`` loads (8 lanes/col, 4 accumulators/lane when ``hidden % 256 == 0``;
+     4 lanes/col otherwise).
    - ``cnt > column_max_rows``: reads the un-gathered input ``x_rot [M, hidden]``
      directly as a Metal 4 device ``tensor`` slice (hardware bounds-clamped via
      ``dynamic_extent`` when ``M not in (8, 16)``), paired with per-simdgroup
-     double-buffered weight staging (``4 KiB/SG``, ``8,192 B/TG`` total) and
-     register weight prefetch. Zero ``threadgroup_barrier`` inside the K loop.
-     Only the expert's live routes are scattered in the single epilogue barrier.
+     double-buffered 16x32 weight staging (``2 KiB/SG``, ``8,192 B/TG`` total)
+     and 2-step contiguous nontemporal ``uint4`` prefetch (32 B for 4-bit, 64 B
+     for 8-bit). Zero ``threadgroup_barrier`` inside the K loop. Only the
+     expert's live routes are scattered in the epilogue.
    - Optional 24-byte ``MtplxMoeIndirectGrid`` (``indirect_grid[0:3]`` =
      ``{col_tiles_gu, num_unique, 1}``) registered via
      ``mtplx.engine.builder.register_indirect_grid`` so native replay skips all
      empty expert threadgroups while eager/compiled paths stay static-grid safe.
 3. ``moe_staged_nax_down``: contiguous-read device-A CSR down projection
-   (``MOE_BN = 64`` cols/TG, 2 independent simdgroups, ``8,192 B/TG`` total,
-   zero ``threadgroup_barrier`` in the entire FP16/BF16 kernel), supporting
-   ``lut4_lm`` (``4b/g32``), ``affine`` (``4b/g32|64``), and ``affine``
-   (``8b/g32|64``, native ``bfloat`` NAX for BF16 and ``half`` for FP16), plus
-   optional inline per-row-per-group ``g64`` symmetric INT8 activation
-   quantization (``int8_t x int8_t -> int32_t`` NAX ``matmul2d(R, 32, 64)``),
-   both ``grouped_buf`` (``[M, K, H]``) and weighted ``atomic`` (``[M, H]``)
-   accumulation, and optional indirect dispatch (``indirect_grid[3:6]`` =
+   (``MOE_BN = 64`` cols/TG, 4 independent simdgroups x 16 cols = ``128``
+   threads, ``8,192 B/TG`` total, zero ``threadgroup_barrier`` in the entire
+   FP16/BF16 kernel), supporting ``lut4_lm`` (``4b/g32``), ``affine``
+   (``4b/g32|64``), and ``affine`` (``8b/g32|64``, native ``bfloat`` NAX for
+   BF16 and ``half`` for FP16), plus optional inline per-row-per-group ``g64``
+   symmetric INT8 activation quantization (``64`` threads, ``int8_t x int8_t ->
+   int32_t`` NAX ``matmul2d(R, 32, 64)``), both ``grouped_buf`` (``[M, K, H]``,
+   including ``float32``) and weighted ``atomic`` (``[M, H]``) accumulation,
+   and optional indirect dispatch (``indirect_grid[3:6]`` =
    ``{col_tiles_dn, num_unique, 1}``).
+4. ``moe_staged_nax_down_fused``: single-launch deterministic FP32 CSR down
+   projection + K-way weighted combine + optional ``shared_y`` + optional HC
+   residual (``MOE_FUSED_DOWN_BN = 16`` cols/TG, 4 SGs = ``128`` threads looping
+   over ``unique_experts[sg::4]``, ``8,192 + 256 * M`` B/TG). Used for
+   ``M <= DEFAULT_FUSED_DOWN_MAX_ROWS`` (``8``) to eliminate both the 5th reduce
+   launch (``5L -> 4L``, ``-40`` launches/round) and intermediate BF16
+   ``down_buf`` truncation.
 
 Hardware guards:
 - Apple10/M5+ NAX strictly gated via ``mtplx.nax_detect.nax_available()``
@@ -73,6 +85,11 @@ MIN_ROWS = 2
 #: Widths ``M <= 4`` stay on the exact 3/4-launch ``fused`` lane; ``M >= 5``
 #: (notably ``M = 8, 12, 16``) engage indirect zero-gather staged NAX in S-Mode.
 DEFAULT_MIN_ROWS = 5
+#: Maximum verify width served by single-launch fused ``moe_staged_nax_down_fused``
+#: (4 launches/layer total, zero ``down_buf`` DRAM, deterministic FP32 sum).
+#: Widths ``M >= 9`` use indirect ``moe_staged_nax_down`` outputting FP32
+#: ``down_buf`` + ``reduce_precomputed_shared_residual`` (5 launches/layer).
+DEFAULT_FUSED_DOWN_MAX_ROWS = 8
 MAX_ROWS = 16
 MIN_TOP_K = 1
 MAX_TOP_K = 16
@@ -84,10 +101,12 @@ INDIRECT_GRID_U32 = 6
 MAX_TG_BYTES = 18 * 1024  # 18,432 B hard occupancy ceiling
 MAX_M1_THREADS = 704
 FWHT_THREADS = 128
-MOE_THREADS = 64  # 2 simdgroups x 32 lanes
-MOE_GU_BN = 32    # gate_up: SG0 = gate, SG1 = up on the same 32 output cols
-MOE_BN = 64       # down cols/TG (and hidden/inter alignment contract)
-MOE_SG_N = 32
+MOE_THREADS = 128        # 4 simdgroups x 32 lanes (16 cols/SG c16_u4 layout; <= 704 M1 cap)
+_I8_DOWN_THREADS = 64    # 2 simdgroups x 32 lanes for optional inline INT8 down path
+MOE_GU_BN = 32           # gate_up: 4 SGs (2x16 gate + 2x16 up) on 32 output cols
+MOE_BN = 64              # indirect down cols/TG (and hidden/inter alignment contract)
+MOE_FUSED_DOWN_BN = 16   # single-launch fused down+combine+residual cols/TG
+MOE_SG_N = 16            # cols per simdgroup in FP16/BF16 c16_u4 NAX kernels
 
 SUPPORTED_DTYPES = (mx.bfloat16, mx.float16)
 SUPPORTED_OUT_DTYPES = (mx.bfloat16, mx.float16, mx.float32)
@@ -117,7 +136,7 @@ _FALSY = frozenset({"0", "off", "false", "no", "disabled"})
 def min_rows() -> int:
     """Return active minimum row threshold (``ENV_MOE_STAGED_NAX_MIN_ROWS`` or ``DEFAULT_MIN_ROWS``)."""
 
-    raw = os.environ.get(ENV_MOE_STAGED_NAX_MIN_ROWS)
+    raw = os.environ.get(ENV_MOE_STAGED_NAX_MIN_ROWS, "").strip()
     if not raw:
         return DEFAULT_MIN_ROWS
     return int(raw)
@@ -266,6 +285,7 @@ def tg_memory_bytes(
     out_h32: bool = False,
     accumulate: str = "grouped_buf",
     use_int8_nax: bool = False,
+    rows: int = 8,
 ) -> int:
     """Return exact static threadgroup SRAM footprint in bytes for a kernel variant."""
 
@@ -274,10 +294,10 @@ def tg_memory_bytes(
         return 0
     if kernel == "gate_up_glu":
         if metal4:
-            # 2 simdgroups (gate, up) x double-buffered 32x32 16-bit weight tile (4096 B each).
-            # Epilogue parks up to 16x32 FP32 sums (2048 B) inside the same union.
-            return 2 * (2 * 32 * 32 * 2)
-        # Metal 3.1 portable fallback: float park[2][2*32] to combine gate (SG0) and up (SG1).
+            # 4 simdgroups (2x16 gate, 2x16 up) x double-buffered 16x32 16-bit weight tile (2048 B/SG).
+            # Epilogue unions float park[2][16*32] (4096 B) inside the same 8192 B storage.
+            return 4 * (2 * 16 * 32 * 2)
+        # Metal 3.1 portable fallback: float park[2][2*32] to combine gate and up across 4 SGs.
         return 2 * 2 * 32 * 4
     if kernel == "down":
         if not metal4:
@@ -289,9 +309,18 @@ def tg_memory_bytes(
             # + float sa[2][16] (128) + float sum_x[2][16] (128)
             # + uint32_t pair_idx[16] (64) + optional float scores[16] (64)
             return 2048 + 4096 + 256 + 256 + 128 + 128 + 64 + scores_bytes
-        # Device-A direct: 2 simdgroups x double-buffered 32x32 16-bit weight tile (4096 B each).
+        # Device-A direct c16_u4: 4 simdgroups x double-buffered 16x32 16-bit weight tile (2048 B/SG).
         # Epilogue reuses w[sg][0] for pair_idx[16] (+ optional scores[16]).
-        return 2 * (2 * 32 * 32 * 2)
+        return 4 * (2 * 16 * 32 * 2)
+    if kernel == "down_fused":
+        m = int(rows)
+        if not (MIN_ROWS <= m <= MAX_ROWS):
+            raise ValueError(f"moe_staged_nax: down_fused rows must be in [{MIN_ROWS}, {MAX_ROWS}], got {m}")
+        acc_bytes = 4 * m * MOE_FUSED_DOWN_BN * 4
+        if not metal4:
+            return acc_bytes
+        # 4 simdgroups x double-buffered 16x32 16-bit weight tile (8192 B) + out_acc[4][M*16] float.
+        return 4 * (2 * 16 * 32 * 2) + acc_bytes
     raise ValueError(f"moe_staged_nax: unknown kernel name {kernel!r}")
 
 
@@ -437,6 +466,13 @@ inline float mtplx_silu_f32(float g) {
 inline float mtplx_reduce4_xor(float v) {
   v += simd_shuffle_xor(v, ushort(1u));
   v += simd_shuffle_xor(v, ushort(2u));
+  return v;
+}
+
+inline float mtplx_reduce8_xor(float v) {
+  v += simd_shuffle_xor(v, ushort(1u));
+  v += simd_shuffle_xor(v, ushort(2u));
+  v += simd_shuffle_xor(v, ushort(4u));
   return v;
 }
 
@@ -725,6 +761,20 @@ inline float mtplx_sum_x32_vec4(const thread vec<XT, 4>* xv) {
 """
 
 
+def _col_lpc_params(k_dim: int, sg_cols: int) -> tuple[int, int, int, int, int, int, str, bool]:
+    """Choose lanes-per-column for zero-spill coalesced SIMD column-dot.
+
+    For 16 cols/SG with ``k_dim % 256 == 0``, 8 adjacent lanes read a full
+    128-byte cache line (4-bit) or 256 bytes (8-bit) with ``p_cnt == 4``
+    accumulators per row. Smaller or non-256-multiple ``k_dim`` (and 32-col
+    INT8 fallback) uses 4 lanes/col.
+    """
+
+    if sg_cols == 16 and (k_dim % 256) == 0:
+        return (8, 3, 7, 256, 4, 4, "mtplx_reduce8_xor", True)
+    return (4, 2, 3, 128, 8, sg_cols // 8, "mtplx_reduce4_xor", (k_dim % 128) == 0)
+
+
 def _nax_weight_snippets(
     mode: str,
     bits: int,
@@ -735,20 +785,25 @@ def _nax_weight_snippets(
     *,
     biases_name: str,
 ) -> tuple[str, str, str, str, str]:
-    """Return ``(b_ptr, decl, fetch_init, fetch_next, unpack)`` for 1-lane/col staging."""
+    """Return ``(b_ptr, decl, fetch_init, fetch_next, unpack)`` for 2-lane/col c16_u4 staging.
+
+    Each pair of adjacent lanes (``lr_w = lane >> 1``, ``ls_w = lane & 1``)
+    issues contiguous nontemporal ``uint4`` weight loads for consecutive
+    32-element K-steps ``s`` and ``s + 1`` (32 B contiguous for 4-bit, 64 B for
+    8-bit). Requires ``K_STEPS`` even (guaranteed by ``K % 64 == 0``).
+    """
 
     is_lut4 = mode == "lut4_lm"
-    reload_guard = "if ((s_next & 1u) == 0u) " if group_size == 64 else ""
-    grp_init = "0u"
-    grp_next = "(s_next >> 1u)" if group_size == 64 else "s_next"
+    grp_init = "0u" if group_size == 64 else "ls_w"
+    grp_next = "(s_next >> 1u)" if group_size == 64 else "(s_next + ls_w)"
 
     if is_lut4:
         return (
             "",
             "uint4 w_cur; half sc_cur;",
-            f"w_cur = *reinterpret_cast<const device uint4*>(w_row);\n"
+            f"w_cur = mtplx_stream_load(reinterpret_cast<const device uint4*>(w_row + ls_w * 4u));\n"
             f"  sc_cur = half(float(s_row[{grp_init}]));",
-            f"w_cur = *reinterpret_cast<const device uint4*>(w_row + s_next * 4u);\n"
+            f"w_cur = mtplx_stream_load(reinterpret_cast<const device uint4*>(w_row + (s_next + ls_w) * 4u));\n"
             f"      sc_cur = half(float(s_row[{grp_next}]));",
             f"mtplx_unpack_lm4_32_half(w_cur, sc_cur, {stage_expr});",
         )
@@ -756,11 +811,11 @@ def _nax_weight_snippets(
         return (
             f"const device {sc_t}* b_row = {biases_name} + exp_s_off + col_l * uint64_t(NUM_GROUPS);",
             "uint4 w_cur; half sc_cur; half bi_cur;",
-            f"w_cur = *reinterpret_cast<const device uint4*>(w_row);\n"
+            f"w_cur = mtplx_stream_load(reinterpret_cast<const device uint4*>(w_row + ls_w * 4u));\n"
             f"  sc_cur = half(float(s_row[{grp_init}]));\n"
             f"  bi_cur = half(float(b_row[{grp_init}]));",
-            f"w_cur = *reinterpret_cast<const device uint4*>(w_row + s_next * 4u);\n"
-            f"      {reload_guard}{{ const uint32_t gn = {grp_next}; sc_cur = half(float(s_row[gn])); bi_cur = half(float(b_row[gn])); }}",
+            f"w_cur = mtplx_stream_load(reinterpret_cast<const device uint4*>(w_row + (s_next + ls_w) * 4u));\n"
+            f"      {{ const uint32_t gn = {grp_next}; sc_cur = half(float(s_row[gn])); bi_cur = half(float(b_row[gn])); }}",
             f"mtplx_unpack_aff4_32_half(w_cur, sc_cur, bi_cur, {stage_expr});",
         )
     sc_nax_t = "float" if stage_bf16 else "half"
@@ -770,15 +825,15 @@ def _nax_weight_snippets(
     return (
         f"const device {sc_t}* b_row = {biases_name} + exp_s_off + col_l * uint64_t(NUM_GROUPS);",
         f"uint4 w_cur0; uint4 w_cur1; {sc_nax_t} sc_cur; {sc_nax_t} bi_cur;",
-        f"const device uint4* wf0 = reinterpret_cast<const device uint4*>(w_row);\n"
-        f"  w_cur0 = wf0[0];\n"
-        f"  w_cur1 = wf0[1];\n"
+        f"const device uint4* wf0 = reinterpret_cast<const device uint4*>(w_row + ls_w * 8u);\n"
+        f"  w_cur0 = mtplx_stream_load(wf0);\n"
+        f"  w_cur1 = mtplx_stream_load(wf0 + 1u);\n"
         f"  sc_cur = {cast_fn}(s_row[{grp_init}]){cast_end};\n"
         f"  bi_cur = {cast_fn}(b_row[{grp_init}]){cast_end};",
-        f"const device uint4* wfn = reinterpret_cast<const device uint4*>(w_row + s_next * 8u);\n"
-        f"      w_cur0 = wfn[0];\n"
-        f"      w_cur1 = wfn[1];\n"
-        f"      {reload_guard}{{ const uint32_t gn = {grp_next}; sc_cur = {cast_fn}(s_row[gn]){cast_end}; bi_cur = {cast_fn}(b_row[gn]){cast_end}; }}",
+        f"const device uint4* wfn = reinterpret_cast<const device uint4*>(w_row + (s_next + ls_w) * 8u);\n"
+        f"      w_cur0 = mtplx_stream_load(wfn);\n"
+        f"      w_cur1 = mtplx_stream_load(wfn + 1u);\n"
+        f"      {{ const uint32_t gn = {grp_next}; sc_cur = {cast_fn}(s_row[gn]){cast_end}; bi_cur = {cast_fn}(b_row[gn]){cast_end}; }}",
         f"{unpack_fn}(w_cur0, w_cur1, sc_cur, bi_cur, {stage_expr});",
     )
 
@@ -818,6 +873,7 @@ def _fwht32_sources(
   float v = float(x[off]);
   {sign_mul}
   v = mtplx_fwht32_lane(v, lane);
+  {'v = ((as_type<uint>(v) & 0x7f800000u) != 0x7f800000u) ? clamp(v, -65504.0f, 65504.0f) : v;' if (out_dtype == mx.float16) else ''}
   out[off] = {out_t}(v);
 """
     return header, source
@@ -968,7 +1024,10 @@ def _gate_up_glu_sources(
     packed_k = (hidden * bits) // 32
     num_groups = hidden // group_size
     k_steps = hidden // 32
-    k_mult_128 = (hidden % 128) == 0
+    _lpc, lpc_shift, lpc_mask, k_step_col, c_par, p_cnt, red_fn, k_mult_step = _col_lpc_params(
+        hidden, 16
+    )
+    acc_zero_init = ", ".join(["0.0f"] * p_cnt)
     g_shift = 5 if group_size == 32 else 6
     use_h32 = bool(out_h32)
     use_signs = bool(use_h32 and has_out_h32_signs)
@@ -1021,7 +1080,7 @@ def _gate_up_glu_sources(
       acc1[p] = fma(sc_w, dw.y, fma(bi_w, xs1, acc1[p]));"""
 
     if bits == 4:
-        if k_mult_128:
+        if k_mult_step:
             col_load_w = (
                 "const uint4 wp = mtplx_stream_load("
                 "reinterpret_cast<const device uint4*>(gu_w + exp_w_off + col_w * uint64_t(PACKED_K) + uint64_t(k >> 3u)));"
@@ -1043,8 +1102,8 @@ def _gate_up_glu_sources(
             "      const uint4 wp0 = mtplx_stream_load(wptr);\n"
             "      const uint4 wp1 = mtplx_stream_load(wptr + 1u);"
         )
-        col_guard_open = "" if k_mult_128 else "if (k < HIDDEN) {"
-        col_guard_close = "" if k_mult_128 else "}"
+        col_guard_open = "" if k_mult_step else "if (k < HIDDEN) {"
+        col_guard_close = "" if k_mult_step else "}"
 
     nax_b_ptr, nax_w_decl, nax_w_init, nax_w_next, nax_w_unpack = _nax_weight_snippets(
         mode,
@@ -1052,7 +1111,7 @@ def _gate_up_glu_sources(
         group_size,
         stage_bf16,
         sc_t,
-        f"&tg.sg[sg].{w_mem}[buf][lane * 32u]",
+        f"&tg.{w_mem}[sg][ls_w][lr_w * 32u]",
         biases_name="gu_biases",
     )
 
@@ -1090,7 +1149,7 @@ constant constexpr uint32_t K_STEPS = {k_steps}u;
 constant constexpr uint32_t COLUMN_MAX_ROWS = {column_max_rows}u;
 #endif
 
-// Single-branch (gate for SG0, up for SG1) coalesced 4-lanes/col 1-row dot -> park[32].
+// Single-branch 16-col slice (SG0/2 = gate, SG1/3 = up) coalesced column-dot -> park[sub16*16..+15].
 inline void mtplx_gu_half_col_1r(
     const device {x_t}* x_rot,
     const device uint32_t* gu_w,
@@ -1098,15 +1157,16 @@ inline void mtplx_gu_half_col_1r(
     uint64_t exp_w_off,
     uint64_t exp_s_off,
     uint64_t branch_col_base,
+    uint32_t sub_off,
     uint32_t row0,
     uint lane,
     threadgroup float* my_park) {{
-  const uint32_t lane_col = lane >> 2u;
-  const uint32_t lane_sub = lane & 3u;
+  const uint32_t lane_col = lane >> {lpc_shift}u;
+  const uint32_t lane_sub = lane & {lpc_mask}u;
   const uint32_t sub_k = lane_sub * 32u;
-  float acc[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+  float acc[{p_cnt}] = {{{acc_zero_init}}};
   const device {x_t}* xr0 = x_rot + uint64_t(row0) * uint64_t(HIDDEN);
-  for (uint32_t k0 = 0u; k0 < HIDDEN; k0 += 128u) {{
+  for (uint32_t k0 = 0u; k0 < HIDDEN; k0 += {k_step_col}u) {{
     const uint32_t k = k0 + sub_k;
     {col_guard_open}
     const uint32_t grp = k >> {g_shift}u;
@@ -1114,26 +1174,26 @@ inline void mtplx_gu_half_col_1r(
     mtplx_load_x32_vec4(xr0 + k, x0);
     {col_xsum_1r}
     #pragma clang loop unroll(full)
-    for (uint32_t p = 0u; p < 4u; ++p) {{
-      const uint64_t col_w = branch_col_base + uint64_t(p * 8u + lane_col);
+    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
+      const uint64_t col_w = branch_col_base + uint64_t(p * {c_par}u + lane_col);
       {col_load_w}
       {col_dot_1r}
     }}
     {col_guard_close}
   }}
   #pragma clang loop unroll(full)
-  for (uint32_t p = 0u; p < 4u; ++p) {{
-    acc[p] = mtplx_reduce4_xor(acc[p]);
+  for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
+    acc[p] = {red_fn}(acc[p]);
   }}
   if (lane_sub == 0u) {{
     #pragma clang loop unroll(full)
-    for (uint32_t p = 0u; p < 4u; ++p) {{
-      my_park[p * 8u + lane_col] = acc[p];
+    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
+      my_park[sub_off + p * {c_par}u + lane_col] = acc[p];
     }}
   }}
 }}
 
-// Single-branch (gate for SG0, up for SG1) coalesced 4-lanes/col 2-row dot -> park[2*32].
+// Single-branch 16-col slice coalesced 2-row dot -> park[row*32 + sub16*16..+15].
 inline void mtplx_gu_half_col_2r(
     const device {x_t}* x_rot,
     const device uint32_t* gu_w,
@@ -1141,18 +1201,19 @@ inline void mtplx_gu_half_col_2r(
     uint64_t exp_w_off,
     uint64_t exp_s_off,
     uint64_t branch_col_base,
+    uint32_t sub_off,
     uint32_t row0,
     uint32_t row1,
     uint lane,
     threadgroup float* my_park) {{
-  const uint32_t lane_col = lane >> 2u;
-  const uint32_t lane_sub = lane & 3u;
+  const uint32_t lane_col = lane >> {lpc_shift}u;
+  const uint32_t lane_sub = lane & {lpc_mask}u;
   const uint32_t sub_k = lane_sub * 32u;
-  float acc0[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
-  float acc1[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+  float acc0[{p_cnt}] = {{{acc_zero_init}}};
+  float acc1[{p_cnt}] = {{{acc_zero_init}}};
   const device {x_t}* xr0 = x_rot + uint64_t(row0) * uint64_t(HIDDEN);
   const device {x_t}* xr1 = x_rot + uint64_t(row1) * uint64_t(HIDDEN);
-  for (uint32_t k0 = 0u; k0 < HIDDEN; k0 += 128u) {{
+  for (uint32_t k0 = 0u; k0 < HIDDEN; k0 += {k_step_col}u) {{
     const uint32_t k = k0 + sub_k;
     {col_guard_open}
     const uint32_t grp = k >> {g_shift}u;
@@ -1162,22 +1223,22 @@ inline void mtplx_gu_half_col_2r(
     mtplx_load_x32_vec4(xr1 + k, x1);
     {col_xsum_2r}
     #pragma clang loop unroll(full)
-    for (uint32_t p = 0u; p < 4u; ++p) {{
-      const uint64_t col_w = branch_col_base + uint64_t(p * 8u + lane_col);
+    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
+      const uint64_t col_w = branch_col_base + uint64_t(p * {c_par}u + lane_col);
       {col_load_w}
       {col_dot_2r}
     }}
     {col_guard_close}
   }}
   #pragma clang loop unroll(full)
-  for (uint32_t p = 0u; p < 4u; ++p) {{
-    acc0[p] = mtplx_reduce4_xor(acc0[p]);
-    acc1[p] = mtplx_reduce4_xor(acc1[p]);
+  for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
+    acc0[p] = {red_fn}(acc0[p]);
+    acc1[p] = {red_fn}(acc1[p]);
   }}
   if (lane_sub == 0u) {{
     #pragma clang loop unroll(full)
-    for (uint32_t p = 0u; p < 4u; ++p) {{
-      const uint32_t lc = p * 8u + lane_col;
+    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
+      const uint32_t lc = sub_off + p * {c_par}u + lane_col;
       my_park[lc] = acc0[p];
       my_park[32u + lc] = acc1[p];
     }}
@@ -1185,13 +1246,10 @@ inline void mtplx_gu_half_col_2r(
 }}
 
 #if MTPLX_HAS_METAL4_MPP
-union TgGateUpSgStage {{
-  half w[2][32 * 32];
-  bfloat w_bf[2][32 * 32];
-  float park[16 * 32];
-}};
-struct alignas(16) TgGateUpNax {{
-  TgGateUpSgStage sg[2];
+union alignas(16) TgGateUpNax {{
+  half w[4][2][16 * 32];
+  bfloat w_bf[4][2][16 * 32];
+  float park[2][16 * 32];
 }};
 static_assert(sizeof(TgGateUpNax) == 8192u, "TgGateUpNax byte layout drift");
 static_assert(sizeof(TgGateUpNax) <= 18432u, "TgGateUpNax exceeds 18 KiB");
@@ -1204,10 +1262,12 @@ inline void mtplx_run_gate_up_nax(
     uint64_t exp_w_off,
     uint64_t exp_s_off,
     uint64_t branch_col_base,
+    uint32_t is_up,
+    uint32_t sub_off,
     uint sg,
     uint lane) {{
   constexpr auto mm_desc = mpp::tensor_ops::matmul2d_descriptor(
-      int(TILE_R), 32, 32, false, true, false,
+      int(TILE_R), 16, 32, false, true, false,
       mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
   mpp::tensor_ops::matmul2d<mm_desc, execution_simdgroup> mm;
 
@@ -1215,10 +1275,10 @@ inline void mtplx_run_gate_up_nax(
       const_cast<device {x_t}*>(x_rot),
       dextents<int, 2>{{int(HIDDEN), int(ROWS)}},
       array<int, 2>{{1, int(HIDDEN)}});
-  tensor<threadgroup {stage_t}, extents<int, 32, 32>, tensor_inline> tB0(
-      &tg.sg[sg].{w_mem}[0][0], extents<int, 32, 32>());
-  tensor<threadgroup {stage_t}, extents<int, 32, 32>, tensor_inline> tB1(
-      &tg.sg[sg].{w_mem}[1][0], extents<int, 32, 32>());
+  tensor<threadgroup {stage_t}, extents<int, 32, 16>, tensor_inline> tB0(
+      &tg.{w_mem}[sg][0][0], extents<int, 32, 16>());
+  tensor<threadgroup {stage_t}, extents<int, 32, 16>, tensor_inline> tB1(
+      &tg.{w_mem}[sg][1][0], extents<int, 32, 16>());
 
   auto a_init = tA.slice<32, {slice_col}>(0, 0);
   auto acc = mm.template get_destination_cooperative_tensor<decltype(a_init), decltype(tB0), float>();
@@ -1229,37 +1289,40 @@ inline void mtplx_run_gate_up_nax(
     }}
   }}
 
-  const uint64_t col_l = branch_col_base + uint64_t(lane);
+  const uint32_t lr_w = lane >> 1u;
+  const uint32_t ls_w = lane & 1u;
+  const uint64_t col_l = branch_col_base + uint64_t(lr_w);
   const device uint32_t* w_row = gu_w + exp_w_off + col_l * uint64_t(PACKED_K);
   const device {sc_t}* s_row = gu_scales + exp_s_off + col_l * uint64_t(NUM_GROUPS);
   {nax_b_ptr}
   {nax_w_decl}
   {nax_w_init}
 
-  uint32_t buf = 0u;
-  for (uint32_t s = 0u; s < K_STEPS; ++s, buf ^= 1u) {{
+  for (uint32_t s = 0u; s < K_STEPS; s += 2u) {{
     {nax_w_unpack}
     simdgroup_barrier(mem_flags::mem_threadgroup);
-    const uint32_t s_next = s + 1u;
+    const uint32_t s_next = s + 2u;
     if (s_next < K_STEPS) {{
       {nax_w_next}
     }}
-    auto a_s = tA.slice<32, {slice_col}>(int(s * 32u), 0);
-    if (buf == 0u) {{
-      mm.run(a_s, tB0, acc);
-    }} else {{
-      mm.run(a_s, tB1, acc);
+    auto a_s0 = tA.slice<32, {slice_col}>(int(s * 32u), 0);
+    auto a_s1 = tA.slice<32, {slice_col}>(int((s + 1u) * 32u), 0);
+    mm.run(a_s0, tB0, acc);
+    mm.run(a_s1, tB1, acc);
+    if (s_next < K_STEPS) {{
+      simdgroup_barrier(mem_flags::mem_threadgroup);
     }}
   }}
 
-  simdgroup_barrier(mem_flags::mem_threadgroup);
+  // Union barrier: all 4 SGs must exit K-loop before writing cross-SG tg.park[2][16*32].
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   #pragma clang loop unroll(full)
   for (uint16_t i = 0; i < acc.get_capacity(); ++i) {{
     if (acc.is_valid_element(i)) {{
       const auto coord = acc.get_multidimensional_index(i);
       const uint32_t lr = uint32_t(coord[1]);
       if (lr < ROWS) {{
-        tg.sg[sg].park[lr * 32u + uint32_t(coord[0])] = acc[i];
+        tg.park[is_up][lr * 32u + sub_off + uint32_t(coord[0])] = acc[i];
       }}
     }}
   }}
@@ -1273,8 +1336,7 @@ static_assert(sizeof(TgGateUpM31) <= 18432u, "TgGateUpM31 exceeds 18 KiB");
 #endif
 """
 
-    def _col_loop(gate_park: str, up_park: str, my_park: str) -> str:
-        return f"""
+    col_loop = f"""
     {sign_load}
     for (uint32_t rb = 0u; rb < cnt; rb += 2u) {{
       if (rb + 1u < cnt) {{
@@ -1282,19 +1344,21 @@ static_assert(sizeof(TgGateUpM31) <= 18432u, "TgGateUpM31 exceeds 18 KiB");
         const uint32_t row1 = pair_indices[beg + rb + 1u] / TOP_K;
         mtplx_gu_half_col_2r(
             x_rot, gu_w, gu_scales{bias_param_call},
-            exp_w_off, exp_s_off, branch_col_base, row0, row1, lane, {my_park});
+            exp_w_off, exp_s_off, branch_col_base, sub_off, row0, row1, lane, &tg.park[is_up][0]);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float hv = mtplx_silu_f32(({gate_park})[sg * 32u + lane]) * ({up_park})[sg * 32u + lane];
-        {h32_apply}
-        out[uint64_t(beg + rb + sg) * uint64_t(INTER) + uint64_t(n_base + lane)] = {out_t}(hv);
+        if (sg < 2u) {{
+          float hv = mtplx_silu_f32(tg.park[0][sg * 32u + lane]) * tg.park[1][sg * 32u + lane];
+          {h32_apply}
+          out[uint64_t(beg + rb + sg) * uint64_t(INTER) + uint64_t(n_base + lane)] = {out_t}(hv);
+        }}
       }} else {{
         const uint32_t row0 = pair_indices[beg + rb] / TOP_K;
         mtplx_gu_half_col_1r(
             x_rot, gu_w, gu_scales{bias_param_call},
-            exp_w_off, exp_s_off, branch_col_base, row0, lane, {my_park});
+            exp_w_off, exp_s_off, branch_col_base, sub_off, row0, lane, &tg.park[is_up][0]);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {{
-          float hv = mtplx_silu_f32(({gate_park})[lane]) * ({up_park})[lane];
+          float hv = mtplx_silu_f32(tg.park[0][lane]) * tg.park[1][lane];
           {h32_apply}
           out[uint64_t(beg + rb) * uint64_t(INTER) + uint64_t(n_base + lane)] = {out_t}(hv);
         }}
@@ -1303,9 +1367,6 @@ static_assert(sizeof(TgGateUpM31) <= 18432u, "TgGateUpM31 exceeds 18 KiB");
         threadgroup_barrier(mem_flags::mem_threadgroup);
       }}
     }}"""
-
-    col_m4 = _col_loop("&tg.sg[0].park[0]", "&tg.sg[1].park[0]", "&tg.sg[sg].park[0]")
-    col_m31 = _col_loop("&tg.park[0][0]", "&tg.park[1][0]", "&tg.park[sg][0]")
 
     source = f"""
   const uint32_t group_idx = threadgroup_position_in_grid.y;
@@ -1320,33 +1381,35 @@ static_assert(sizeof(TgGateUpM31) <= 18432u, "TgGateUpM31 exceeds 18 KiB");
   const uint32_t n_base = threadgroup_position_in_grid.x * {MOE_GU_BN}u;
   const uint sg = simdgroup_index_in_threadgroup;
   const uint lane = thread_index_in_simdgroup;
+  const uint32_t is_up = sg & 1u;
+  const uint32_t sub_off = (sg >> 1u) * 16u;
   const uint64_t expert_id = uint64_t(unique_experts[group_idx]);
   const uint64_t exp_w_off = expert_id * uint64_t(2u * INTER) * uint64_t(PACKED_K);
   const uint64_t exp_s_off = expert_id * uint64_t(2u * INTER) * uint64_t(NUM_GROUPS);
-  const uint64_t branch_col_base = (sg == 0u ? 0ull : uint64_t(INTER)) + uint64_t(n_base);
+  const uint64_t branch_col_base = (is_up == 0u ? 0ull : uint64_t(INTER)) + uint64_t(n_base + sub_off);
 
 #if MTPLX_HAS_METAL4_MPP
   threadgroup TgGateUpNax tg;
   if (cnt <= COLUMN_MAX_ROWS) {{
-    {col_m4}
+    {col_loop}
     return;
   }}
   mtplx_run_gate_up_nax(
       x_rot, gu_w, gu_scales{bias_param_call},
-      tg, exp_w_off, exp_s_off, branch_col_base, sg, lane);
+      tg, exp_w_off, exp_s_off, branch_col_base, is_up, sub_off, sg, lane);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   {sign_load}
-  for (uint32_t lr = sg; lr < cnt; lr += 2u) {{
+  for (uint32_t lr = sg; lr < cnt; lr += 4u) {{
     const uint32_t r = pair_indices[beg + lr] / TOP_K;
-    const float gv = tg.sg[0].park[r * 32u + lane];
-    const float uv = tg.sg[1].park[r * 32u + lane];
+    const float gv = tg.park[0][r * 32u + lane];
+    const float uv = tg.park[1][r * 32u + lane];
     float hv = mtplx_silu_f32(gv) * uv;
     {h32_apply}
     out[uint64_t(beg + lr) * uint64_t(INTER) + uint64_t(n_base + lane)] = {out_t}(hv);
   }}
 #else
   threadgroup TgGateUpM31 tg;
-  {col_m31}
+  {col_loop}
 #endif
 """
     return header, source
@@ -1723,7 +1786,11 @@ def _down_sources(
     packed_k = (inter * bits) // 32
     num_groups = inter // group_size
     k_steps = inter // 32
-    k_mult_128 = (inter % 128) == 0
+    sg_cols = 32 if use_int8_nax else 16
+    _lpc, lpc_shift, lpc_mask, k_step_col, c_par, p_cnt, red_fn, k_mult_step = _col_lpc_params(
+        inter, sg_cols
+    )
+    acc_zero_init = ", ".join(["0.0f"] * p_cnt)
     g_shift = 5 if group_size == 32 else 6
 
     bias_param_decl = "" if is_lut4 else f", const device {sc_t}* dn_biases"
@@ -1732,7 +1799,7 @@ def _down_sources(
     score_param_call = ", route_scores" if is_atomic else ""
 
     if bits == 4:
-        if k_mult_128:
+        if k_mult_step:
             col_load_w = (
                 "const uint4 wp = mtplx_stream_load("
                 "reinterpret_cast<const device uint4*>(dn_w + exp_w_off + col * uint64_t(PACKED_K) + uint64_t(k >> 3u)));"
@@ -1781,8 +1848,8 @@ def _down_sources(
             "      const uint4 wp0 = mtplx_stream_load(wptr);\n"
             "      const uint4 wp1 = mtplx_stream_load(wptr + 1u);"
         )
-        col_guard_open = "" if k_mult_128 else "if (k < INTER) {"
-        col_guard_close = "" if k_mult_128 else "}"
+        col_guard_open = "" if k_mult_step else "if (k < INTER) {"
+        col_guard_close = "" if k_mult_step else "}"
         col_xsum_1r = "const float xs0 = mtplx_sum_x32_vec4(x0);"
         col_xsum_2r = (
             "const float xs0 = mtplx_sum_x32_vec4(x0);\n"
@@ -1800,22 +1867,22 @@ def _down_sources(
       acc1[p] = fma(sc, d.y, fma(bi, xs1, acc1[p]));"""
 
     if is_atomic:
-        col_store_1r = """
-  if (lane_sub == 0u) {
+        col_store_1r = f"""
+  if (lane_sub == 0u) {{
     const uint32_t row0 = p_idx0 / TOP_K;
     const float w_sc0 = float(route_scores[p_idx0]);
     const uint64_t row_off0 = uint64_t(row0) * uint64_t(HIDDEN);
     #pragma clang loop unroll(full)
-    for (uint32_t p = 0u; p < 4u; ++p) {
-      const uint32_t col = sg_col_base + p * 8u + lane_col;
+    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
+      const uint32_t col = sg_col_base + p * {c_par}u + lane_col;
       atomic_fetch_add_explicit(
           reinterpret_cast<device atomic_float*>(&out[row_off0 + uint64_t(col)]),
           w_sc0 * acc[p],
           memory_order_relaxed);
-    }
-  }"""
-        col_store_2r = """
-  if (lane_sub == 0u) {
+    }}
+  }}"""
+        col_store_2r = f"""
+  if (lane_sub == 0u) {{
     const uint32_t row0 = p_idx0 / TOP_K;
     const uint32_t row1 = p_idx1 / TOP_K;
     const float w_sc0 = float(route_scores[p_idx0]);
@@ -1823,8 +1890,8 @@ def _down_sources(
     const uint64_t row_off0 = uint64_t(row0) * uint64_t(HIDDEN);
     const uint64_t row_off1 = uint64_t(row1) * uint64_t(HIDDEN);
     #pragma clang loop unroll(full)
-    for (uint32_t p = 0u; p < 4u; ++p) {
-      const uint32_t col = sg_col_base + p * 8u + lane_col;
+    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
+      const uint32_t col = sg_col_base + p * {c_par}u + lane_col;
       atomic_fetch_add_explicit(
           reinterpret_cast<device atomic_float*>(&out[row_off0 + uint64_t(col)]),
           w_sc0 * acc0[p],
@@ -1833,8 +1900,8 @@ def _down_sources(
           reinterpret_cast<device atomic_float*>(&out[row_off1 + uint64_t(col)]),
           w_sc1 * acc1[p],
           memory_order_relaxed);
-    }
-  }"""
+    }}
+  }}"""
         tg_scores_field = "  float scores[16];"
         tg_scores_init = "    tg.scores[tid] = float(route_scores[p]);"
         i8_write_val = """
@@ -1864,8 +1931,8 @@ def _down_sources(
   if (lane_sub == 0u) {{
     const uint64_t po0 = uint64_t(p_idx0) * uint64_t(HIDDEN);
     #pragma clang loop unroll(full)
-    for (uint32_t p = 0u; p < 4u; ++p) {{
-      const uint32_t col = sg_col_base + p * 8u + lane_col;
+    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
+      const uint32_t col = sg_col_base + p * {c_par}u + lane_col;
       out[po0 + uint64_t(col)] = {kern_out_t}(acc[p]);
     }}
   }}"""
@@ -1874,8 +1941,8 @@ def _down_sources(
     const uint64_t po0 = uint64_t(p_idx0) * uint64_t(HIDDEN);
     const uint64_t po1 = uint64_t(p_idx1) * uint64_t(HIDDEN);
     #pragma clang loop unroll(full)
-    for (uint32_t p = 0u; p < 4u; ++p) {{
-      const uint32_t col = sg_col_base + p * 8u + lane_col;
+    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
+      const uint32_t col = sg_col_base + p * {c_par}u + lane_col;
       out[po0 + uint64_t(col)] = {kern_out_t}(acc0[p]);
       out[po1 + uint64_t(col)] = {kern_out_t}(acc1[p]);
     }}
@@ -2081,12 +2148,12 @@ inline void mtplx_run_down_nax(
             group_size,
             dn_stage_bf16,
             sc_t,
-            "&tg.w[sg][buf][lane * 32u]",
+            "&tg.w[sg][ls_w][lr_w * 32u]",
             biases_name="dn_biases",
         )
         nax_block = f"""
 struct alignas(16) TgDownNax {{
-  {dn_stage_t} w[2][2][32 * 32];
+  {dn_stage_t} w[4][2][16 * 32];
 }};
 static_assert(sizeof(TgDownNax) == {expected_tg_bytes}u, "TgDownNax byte layout drift");
 static_assert(sizeof(TgDownNax) <= 18432u, "TgDownNax exceeds 18 KiB");
@@ -2111,7 +2178,7 @@ inline void mtplx_run_down_nax(
   (void)tid;
   const uint32_t beg_pos = beg + r_off;
   constexpr auto mm_desc = mpp::tensor_ops::matmul2d_descriptor(
-      int(R), 32, 32, false, true, false,
+      int(R), 16, 32, false, true, false,
       mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
   mpp::tensor_ops::matmul2d<mm_desc, execution_simdgroup> mm;
 
@@ -2119,10 +2186,10 @@ inline void mtplx_run_down_nax(
       const_cast<device {h_t}*>(h_grouped + uint64_t(beg_pos) * uint64_t(INTER)),
       dextents<int, 2>{{int(INTER), int(rcnt)}},
       array<int, 2>{{1, int(INTER)}});
-  tensor<threadgroup {dn_stage_t}, extents<int, 32, 32>, tensor_inline> tB0(
-      &tg.w[sg][0][0], extents<int, 32, 32>());
-  tensor<threadgroup {dn_stage_t}, extents<int, 32, 32>, tensor_inline> tB1(
-      &tg.w[sg][1][0], extents<int, 32, 32>());
+  tensor<threadgroup {dn_stage_t}, extents<int, 32, 16>, tensor_inline> tB0(
+      &tg.w[sg][0][0], extents<int, 32, 16>());
+  tensor<threadgroup {dn_stage_t}, extents<int, 32, 16>, tensor_inline> tB1(
+      &tg.w[sg][1][0], extents<int, 32, 16>());
 
   auto a_init = tA.slice<32, dynamic_extent>(0, 0);
   auto acc = mm.template get_destination_cooperative_tensor<decltype(a_init), decltype(tB0), float>();
@@ -2133,26 +2200,28 @@ inline void mtplx_run_down_nax(
     }}
   }}
 
-  const uint64_t col_l = uint64_t(sg_col_base + lane);
+  const uint32_t lr_w = lane >> 1u;
+  const uint32_t ls_w = lane & 1u;
+  const uint64_t col_l = uint64_t(sg_col_base + lr_w);
   const device uint32_t* w_row = dn_w + exp_w_off + col_l * uint64_t(PACKED_K);
   const device {sc_t}* s_row = dn_scales + exp_s_off + col_l * uint64_t(NUM_GROUPS);
   {w_bptr}
   {w_decl}
   {w_init}
 
-  uint32_t buf = 0u;
-  for (uint32_t s = 0u; s < K_STEPS; ++s, buf ^= 1u) {{
+  for (uint32_t s = 0u; s < K_STEPS; s += 2u) {{
     {w_unpack}
     simdgroup_barrier(mem_flags::mem_threadgroup);
-    const uint32_t s_next = s + 1u;
+    const uint32_t s_next = s + 2u;
     if (s_next < K_STEPS) {{
       {w_next}
     }}
-    auto a_s = tA.slice<32, dynamic_extent>(int(s * 32u), 0);
-    if (buf == 0u) {{
-      mm.run(a_s, tB0, acc);
-    }} else {{
-      mm.run(a_s, tB1, acc);
+    auto a_s0 = tA.slice<32, dynamic_extent>(int(s * 32u), 0);
+    auto a_s1 = tA.slice<32, dynamic_extent>(int((s + 1u) * 32u), 0);
+    mm.run(a_s0, tB0, acc);
+    mm.run(a_s1, tB1, acc);
+    if (s_next < K_STEPS) {{
+      simdgroup_barrier(mem_flags::mem_threadgroup);
     }}
   }}
 
@@ -2210,12 +2279,12 @@ inline void mtplx_dn_col_1r(
     uint32_t pos0,
     uint32_t p_idx0,
     uint lane) {{
-  const uint32_t lane_col = lane >> 2u;
-  const uint32_t lane_sub = lane & 3u;
+  const uint32_t lane_col = lane >> {lpc_shift}u;
+  const uint32_t lane_sub = lane & {lpc_mask}u;
   const uint32_t sub_k = lane_sub * 32u;
-  float acc[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+  float acc[{p_cnt}] = {{{acc_zero_init}}};
   const device {h_t}* hr0 = h_grouped + uint64_t(pos0) * uint64_t(INTER);
-  for (uint32_t k0 = 0u; k0 < INTER; k0 += 128u) {{
+  for (uint32_t k0 = 0u; k0 < INTER; k0 += {k_step_col}u) {{
     const uint32_t k = k0 + sub_k;
     {col_guard_open}
     const uint32_t grp = k >> {g_shift}u;
@@ -2223,16 +2292,16 @@ inline void mtplx_dn_col_1r(
     mtplx_load_x32_vec4(hr0 + k, x0);
     {col_xsum_1r}
     #pragma clang loop unroll(full)
-    for (uint32_t p = 0u; p < 4u; ++p) {{
-      const uint64_t col = uint64_t(sg_col_base + p * 8u + lane_col);
+    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
+      const uint64_t col = uint64_t(sg_col_base + p * {c_par}u + lane_col);
       {col_load_w}
       {col_dot_1r}
     }}
     {col_guard_close}
   }}
   #pragma clang loop unroll(full)
-  for (uint32_t p = 0u; p < 4u; ++p) {{
-    acc[p] = mtplx_reduce4_xor(acc[p]);
+  for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
+    acc[p] = {red_fn}(acc[p]);
   }}
   {col_store_1r}
 }}
@@ -2250,14 +2319,14 @@ inline void mtplx_dn_col_2r(
     uint32_t p_idx0,
     uint32_t p_idx1,
     uint lane) {{
-  const uint32_t lane_col = lane >> 2u;
-  const uint32_t lane_sub = lane & 3u;
+  const uint32_t lane_col = lane >> {lpc_shift}u;
+  const uint32_t lane_sub = lane & {lpc_mask}u;
   const uint32_t sub_k = lane_sub * 32u;
-  float acc0[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
-  float acc1[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+  float acc0[{p_cnt}] = {{{acc_zero_init}}};
+  float acc1[{p_cnt}] = {{{acc_zero_init}}};
   const device {h_t}* hr0 = h_grouped + uint64_t(pos0) * uint64_t(INTER);
   const device {h_t}* hr1 = h_grouped + uint64_t(pos1) * uint64_t(INTER);
-  for (uint32_t k0 = 0u; k0 < INTER; k0 += 128u) {{
+  for (uint32_t k0 = 0u; k0 < INTER; k0 += {k_step_col}u) {{
     const uint32_t k = k0 + sub_k;
     {col_guard_open}
     const uint32_t grp = k >> {g_shift}u;
@@ -2267,17 +2336,17 @@ inline void mtplx_dn_col_2r(
     mtplx_load_x32_vec4(hr1 + k, x1);
     {col_xsum_2r}
     #pragma clang loop unroll(full)
-    for (uint32_t p = 0u; p < 4u; ++p) {{
-      const uint64_t col = uint64_t(sg_col_base + p * 8u + lane_col);
+    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
+      const uint64_t col = uint64_t(sg_col_base + p * {c_par}u + lane_col);
       {col_load_w}
       {col_dot_2r}
     }}
     {col_guard_close}
   }}
   #pragma clang loop unroll(full)
-  for (uint32_t p = 0u; p < 4u; ++p) {{
-    acc0[p] = mtplx_reduce4_xor(acc0[p]);
-    acc1[p] = mtplx_reduce4_xor(acc1[p]);
+  for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
+    acc0[p] = {red_fn}(acc0[p]);
+    acc1[p] = {red_fn}(acc1[p]);
   }}
   {col_store_2r}
 }}
@@ -2301,7 +2370,7 @@ inline void mtplx_dn_col_2r(
   const uint sg = simdgroup_index_in_threadgroup;
   const uint lane = thread_index_in_simdgroup;
   const uint32_t n_base = threadgroup_position_in_grid.x * {MOE_BN}u;
-  const uint32_t sg_col_base = n_base + sg * {MOE_SG_N}u;
+  const uint32_t sg_col_base = n_base + sg * {sg_cols}u;
   const uint64_t expert_id = uint64_t(unique_experts[group_idx]);
   const uint64_t exp_w_off = expert_id * uint64_t(HIDDEN) * uint64_t(PACKED_K);
   const uint64_t exp_s_off = expert_id * uint64_t(HIDDEN) * uint64_t(NUM_GROUPS);
@@ -2444,9 +2513,10 @@ def standalone_down_metal(
         "    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]",
         "    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]",
     ])
+    threads = _I8_DOWN_THREADS if use_int8_nax else MOE_THREADS
     return (
         f"{hdr}\n"
-        f"[[kernel, max_total_threads_per_threadgroup({MOE_THREADS})]]\n"
+        f"[[kernel, max_total_threads_per_threadgroup({threads})]]\n"
         "void mtplx_moe_staged_nax_dn_check(\n"
         + ",\n".join(params)
         + "\n) {\n"
@@ -2511,8 +2581,9 @@ def _down_kernel(
         f"_{_dtype_tag(h_dtype)}_{_dtype_tag(scale_dtype)}_{_dtype_tag(kern_out_dtype)}"
         f"_cm{column_max_rows}{st_tag}{ig_tag}"
     )
+    threads = _I8_DOWN_THREADS if use_int8_nax else MOE_THREADS
     if use_indirect:
-        _engine_builder.register_indirect_grid(name, grid_slot, (MOE_THREADS, 1, 1))
+        _engine_builder.register_indirect_grid(name, grid_slot, (threads, 1, 1))
     return mx.fast.metal_kernel(
         name=name,
         input_names=input_names,
@@ -2693,11 +2764,12 @@ def moe_staged_nax_down(
         call_kwargs["template"] = [("IG", 1)]
 
     col_tiles = h // MOE_BN
+    threads = _I8_DOWN_THREADS if i8 else MOE_THREADS
     if is_atomic:
         (raw,) = kern(
             inputs=inputs,
-            grid=(col_tiles * MOE_THREADS, pairs, 1),
-            threadgroup=(MOE_THREADS, 1, 1),
+            grid=(col_tiles * threads, pairs, 1),
+            threadgroup=(threads, 1, 1),
             output_shapes=[(m, h)],
             output_dtypes=[mx.float32],
             init_value=0.0,
@@ -2707,8 +2779,8 @@ def moe_staged_nax_down(
 
     (out,) = kern(
         inputs=inputs,
-        grid=(col_tiles * MOE_THREADS, pairs, 1),
-        threadgroup=(MOE_THREADS, 1, 1),
+        grid=(col_tiles * threads, pairs, 1),
+        threadgroup=(threads, 1, 1),
         output_shapes=[(m, tk, h)],
         output_dtypes=[out_dtype],
         **call_kwargs,
@@ -2716,7 +2788,808 @@ def moe_staged_nax_down(
     return out
 
 
+# ---------------------------------------------------------------------------
+# 4. Single-Launch Fused Deterministic FP32 Down + Shared + Residual Kernel
+#    (BN = 16 cols/TG, 4 SGs = 128 thr, 0 down_buf DRAM, 4 launches/layer)
+# ---------------------------------------------------------------------------
+
+
+def _down_fused_sources(
+    rows: int,
+    hidden: int,
+    inter: int,
+    top_k: int,
+    mode: str,
+    bits: int,
+    group_size: int,
+    h_dtype: Any,
+    scale_dtype: Any,
+    score_dtype: Any,
+    out_dtype: Any,
+    *,
+    shared_y_dtype: Optional[Any],
+    has_residual: bool,
+    hc_count: int,
+    column_max_rows: int,
+    stream_hint: bool,
+) -> tuple[str, str]:
+    is_lut4 = mode == "lut4_lm"
+    has_shared_y = shared_y_dtype is not None
+    h_t = _metal_type(h_dtype)
+    sc_t = _metal_type(scale_dtype)
+    score_t = _metal_type(score_dtype)
+    out_t = _metal_type(out_dtype)
+    dn_stage_bf16 = (not is_lut4) and bits == 8 and h_dtype == mx.bfloat16
+    dn_stage_t = "bfloat" if dn_stage_bf16 else "half"
+    m = int(rows)
+    hc = int(hc_count)
+    packed_k = (inter * bits) // 32
+    num_groups = inter // group_size
+    k_steps = inter // 32
+    _lpc, lpc_shift, lpc_mask, k_step_col, c_par, p_cnt, red_fn, k_mult_step = _col_lpc_params(
+        inter, MOE_FUSED_DOWN_BN
+    )
+    acc_zero_init = ", ".join(["0.0f"] * p_cnt)
+    g_shift = 5 if group_size == 32 else 6
+
+    bias_param_decl = "" if is_lut4 else f", const device {sc_t}* dn_biases"
+    bias_param_call = "" if is_lut4 else ", dn_biases"
+
+    if bits == 4:
+        if k_mult_step:
+            col_load_w = (
+                "const uint4 wp = mtplx_stream_load("
+                "reinterpret_cast<const device uint4*>(dn_w + exp_w_off + col * uint64_t(PACKED_K) + uint64_t(k >> 3u)));"
+            )
+            col_guard_open = ""
+            col_guard_close = ""
+        else:
+            col_load_w = (
+                "const device uint4* wptr = reinterpret_cast<const device uint4*>("
+                "dn_w + exp_w_off + col * uint64_t(PACKED_K) + uint64_t(k >> 3u));\n"
+                "      const uint4 wp = (k0 + 128u <= INTER) ? mtplx_stream_load(wptr) : *wptr;"
+            )
+            col_guard_open = "if (k < INTER) {"
+            col_guard_close = "}"
+        if is_lut4:
+            col_xsum_1r = ""
+            col_xsum_2r = ""
+            col_dot_1r = """
+      const float sc = float(dn_scales[exp_s_off + col * uint64_t(NUM_GROUPS) + uint64_t(grp)]);
+      acc[p] = fma(sc, mtplx_dot_lm4_32_1r(wp, x0), acc[p]);"""
+            col_dot_2r = """
+      const float sc = float(dn_scales[exp_s_off + col * uint64_t(NUM_GROUPS) + uint64_t(grp)]);
+      const float2 d = mtplx_dot_lm4_32_2r(wp, x0, x1);
+      acc0[p] = fma(sc, d.x, acc0[p]);
+      acc1[p] = fma(sc, d.y, acc1[p]);"""
+        else:
+            col_xsum_1r = "const float xs0 = mtplx_sum_x32_vec4(x0);"
+            col_xsum_2r = (
+                "const float xs0 = mtplx_sum_x32_vec4(x0);\n"
+                "    const float xs1 = mtplx_sum_x32_vec4(x1);"
+            )
+            col_dot_1r = """
+      const uint64_t soff = exp_s_off + col * uint64_t(NUM_GROUPS) + uint64_t(grp);
+      acc[p] = fma(float(dn_scales[soff]), mtplx_dot_aff4_32_1r(wp, x0), fma(float(dn_biases[soff]), xs0, acc[p]));"""
+            col_dot_2r = """
+      const uint64_t soff = exp_s_off + col * uint64_t(NUM_GROUPS) + uint64_t(grp);
+      const float sc = float(dn_scales[soff]);
+      const float bi = float(dn_biases[soff]);
+      const float2 d = mtplx_dot_aff4_32_2r(wp, x0, x1);
+      acc0[p] = fma(sc, d.x, fma(bi, xs0, acc0[p]));
+      acc1[p] = fma(sc, d.y, fma(bi, xs1, acc1[p]));"""
+    else:
+        col_load_w = (
+            "const device uint4* wptr = reinterpret_cast<const device uint4*>("
+            "dn_w + exp_w_off + col * uint64_t(PACKED_K) + uint64_t(k >> 2u));\n"
+            "      const uint4 wp0 = mtplx_stream_load(wptr);\n"
+            "      const uint4 wp1 = mtplx_stream_load(wptr + 1u);"
+        )
+        col_guard_open = "" if k_mult_step else "if (k < INTER) {"
+        col_guard_close = "" if k_mult_step else "}"
+        col_xsum_1r = "const float xs0 = mtplx_sum_x32_vec4(x0);"
+        col_xsum_2r = (
+            "const float xs0 = mtplx_sum_x32_vec4(x0);\n"
+            "    const float xs1 = mtplx_sum_x32_vec4(x1);"
+        )
+        col_dot_1r = """
+      const uint64_t soff = exp_s_off + col * uint64_t(NUM_GROUPS) + uint64_t(grp);
+      acc[p] = fma(float(dn_scales[soff]), mtplx_dot_aff8_32_1r(wp0, wp1, x0), fma(float(dn_biases[soff]), xs0, acc[p]));"""
+        col_dot_2r = """
+      const uint64_t soff = exp_s_off + col * uint64_t(NUM_GROUPS) + uint64_t(grp);
+      const float sc = float(dn_scales[soff]);
+      const float bi = float(dn_biases[soff]);
+      const float2 d = mtplx_dot_aff8_32_2r(wp0, wp1, x0, x1);
+      acc0[p] = fma(sc, d.x, fma(bi, xs0, acc0[p]));
+      acc1[p] = fma(sc, d.y, fma(bi, xs1, acc1[p]));"""
+
+    w_bptr, w_decl, w_init, w_next, w_unpack = _nax_weight_snippets(
+        mode,
+        bits,
+        group_size,
+        dn_stage_bf16,
+        sc_t,
+        "&tg.w[sg][ls_w][lr_w * 32u]",
+        biases_name="dn_biases",
+    )
+    tg_bytes_m4 = tg_memory_bytes("down_fused", metal4=True, rows=m)
+    tg_bytes_m31 = tg_memory_bytes("down_fused", metal4=False, rows=m)
+    mode_hdr = _LM4_UNPACK_AND_DOT_HDR if is_lut4 else _AFFINE_UNPACK_AND_DOT_HDR
+    add_sh = "sum += float(shared_y[uint64_t(r) * uint64_t(HIDDEN) + uint64_t(col)]);" if has_shared_y else ""
+    if has_residual:
+        epilogue_write = f"""
+    #pragma clang loop unroll(full)
+    for (uint32_t stream = 0u; stream < {hc}u; ++stream) {{
+      const uint64_t h_idx = (uint64_t(r) * {hc}u + uint64_t(stream)) * uint64_t(HIDDEN) + uint64_t(col);
+      const float prod = float(block_out) * float(inject[r * {hc}u + stream]);
+      output[h_idx] = {out_t}(float(hyper[h_idx]) + prod);
+    }}"""
+    else:
+        epilogue_write = """
+    output[uint64_t(r) * uint64_t(HIDDEN) + uint64_t(col)] = block_out;"""
+
+    header = f"""{_METAL_MPP_GUARD}
+{_m27.stream_load_metal_header(stream_hint)}
+{_COMMON_MATH_HDR}
+{mode_hdr}
+{_X32_VEC_HDR}
+
+constant constexpr uint32_t ROWS = {m}u;
+constant constexpr uint32_t HIDDEN = {hidden}u;
+constant constexpr uint32_t INTER = {inter}u;
+constant constexpr uint32_t TOP_K = {top_k}u;
+constant constexpr uint32_t PACKED_K = {packed_k}u;
+constant constexpr uint32_t NUM_GROUPS = {num_groups}u;
+constant constexpr uint32_t FUSED_BN = {MOE_FUSED_DOWN_BN}u;
+#if MTPLX_HAS_METAL4_MPP
+constant constexpr uint32_t K_STEPS = {k_steps}u;
+constant constexpr uint32_t COLUMN_MAX_ROWS = {column_max_rows}u;
+#endif
+
+inline void mtplx_dnf_col_1r(
+    const device {h_t}* h_grouped,
+    const device uint32_t* dn_w,
+    const device {sc_t}* dn_scales{bias_param_decl},
+    const device {score_t}* route_scores,
+    threadgroup float* sg_acc,
+    uint64_t exp_w_off,
+    uint64_t exp_s_off,
+    uint32_t col_base,
+    uint32_t pos0,
+    uint32_t p_idx0,
+    uint lane) {{
+  const uint32_t lane_col = lane >> {lpc_shift}u;
+  const uint32_t lane_sub = lane & {lpc_mask}u;
+  const uint32_t sub_k = lane_sub * 32u;
+  float acc[{p_cnt}] = {{{acc_zero_init}}};
+  const device {h_t}* hr0 = h_grouped + uint64_t(pos0) * uint64_t(INTER);
+  for (uint32_t k0 = 0u; k0 < INTER; k0 += {k_step_col}u) {{
+    const uint32_t k = k0 + sub_k;
+    {col_guard_open}
+    const uint32_t grp = k >> {g_shift}u;
+    vec<{h_t}, 4> x0[8];
+    mtplx_load_x32_vec4(hr0 + k, x0);
+    {col_xsum_1r}
+    #pragma clang loop unroll(full)
+    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
+      const uint64_t col = uint64_t(col_base + p * {c_par}u + lane_col);
+      {col_load_w}
+      {col_dot_1r}
+    }}
+    {col_guard_close}
+  }}
+  #pragma clang loop unroll(full)
+  for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
+    acc[p] = {red_fn}(acc[p]);
+  }}
+  if (lane_sub == 0u) {{
+    const uint32_t row0 = p_idx0 / TOP_K;
+    const float w_sc0 = float(route_scores[p_idx0]);
+    #pragma clang loop unroll(full)
+    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
+      const uint32_t lc = p * {c_par}u + lane_col;
+      const uint32_t dst = row0 * FUSED_BN + lc;
+      sg_acc[dst] = fma(w_sc0, acc[p], sg_acc[dst]);
+    }}
+  }}
+}}
+
+inline void mtplx_dnf_col_2r(
+    const device {h_t}* h_grouped,
+    const device uint32_t* dn_w,
+    const device {sc_t}* dn_scales{bias_param_decl},
+    const device {score_t}* route_scores,
+    threadgroup float* sg_acc,
+    uint64_t exp_w_off,
+    uint64_t exp_s_off,
+    uint32_t col_base,
+    uint32_t pos0,
+    uint32_t pos1,
+    uint32_t p_idx0,
+    uint32_t p_idx1,
+    uint lane) {{
+  const uint32_t lane_col = lane >> {lpc_shift}u;
+  const uint32_t lane_sub = lane & {lpc_mask}u;
+  const uint32_t sub_k = lane_sub * 32u;
+  float acc0[{p_cnt}] = {{{acc_zero_init}}};
+  float acc1[{p_cnt}] = {{{acc_zero_init}}};
+  const device {h_t}* hr0 = h_grouped + uint64_t(pos0) * uint64_t(INTER);
+  const device {h_t}* hr1 = h_grouped + uint64_t(pos1) * uint64_t(INTER);
+  for (uint32_t k0 = 0u; k0 < INTER; k0 += {k_step_col}u) {{
+    const uint32_t k = k0 + sub_k;
+    {col_guard_open}
+    const uint32_t grp = k >> {g_shift}u;
+    vec<{h_t}, 4> x0[8];
+    vec<{h_t}, 4> x1[8];
+    mtplx_load_x32_vec4(hr0 + k, x0);
+    mtplx_load_x32_vec4(hr1 + k, x1);
+    {col_xsum_2r}
+    #pragma clang loop unroll(full)
+    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
+      const uint64_t col = uint64_t(col_base + p * {c_par}u + lane_col);
+      {col_load_w}
+      {col_dot_2r}
+    }}
+    {col_guard_close}
+  }}
+  #pragma clang loop unroll(full)
+  for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
+    acc0[p] = {red_fn}(acc0[p]);
+    acc1[p] = {red_fn}(acc1[p]);
+  }}
+  if (lane_sub == 0u) {{
+    const uint32_t row0 = p_idx0 / TOP_K;
+    const uint32_t row1 = p_idx1 / TOP_K;
+    const float w_sc0 = float(route_scores[p_idx0]);
+    const float w_sc1 = float(route_scores[p_idx1]);
+    #pragma clang loop unroll(full)
+    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
+      const uint32_t lc = p * {c_par}u + lane_col;
+      const uint32_t d0 = row0 * FUSED_BN + lc;
+      const uint32_t d1 = row1 * FUSED_BN + lc;
+      sg_acc[d0] = fma(w_sc0, acc0[p], sg_acc[d0]);
+      sg_acc[d1] = fma(w_sc1, acc1[p], sg_acc[d1]);
+    }}
+  }}
+}}
+
+#if MTPLX_HAS_METAL4_MPP
+struct alignas(16) TgDownFusedNax {{
+  {dn_stage_t} w[4][2][16 * 32];
+  float out_acc[4][ROWS * FUSED_BN];
+}};
+static_assert(sizeof(TgDownFusedNax) == {tg_bytes_m4}u, "TgDownFusedNax byte layout drift");
+static_assert(sizeof(TgDownFusedNax) <= 18432u, "TgDownFusedNax exceeds 18 KiB");
+
+template <uint32_t R>
+inline void mtplx_run_down_fused_nax(
+    const device {h_t}* h_grouped,
+    const device uint32_t* dn_w,
+    const device {sc_t}* dn_scales{bias_param_decl},
+    const device uint32_t* pair_indices,
+    const device {score_t}* route_scores,
+    threadgroup TgDownFusedNax& tg,
+    uint64_t exp_w_off,
+    uint64_t exp_s_off,
+    uint32_t col_base,
+    uint32_t beg_pos,
+    uint32_t rcnt,
+    uint sg,
+    uint lane) {{
+  constexpr auto mm_desc = mpp::tensor_ops::matmul2d_descriptor(
+      int(R), 16, 32, false, true, false,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<mm_desc, execution_simdgroup> mm;
+
+  auto tA = tensor<device {h_t}, dextents<int, 2>, tensor_inline>(
+      const_cast<device {h_t}*>(h_grouped + uint64_t(beg_pos) * uint64_t(INTER)),
+      dextents<int, 2>{{int(INTER), int(rcnt)}},
+      array<int, 2>{{1, int(INTER)}});
+  tensor<threadgroup {dn_stage_t}, extents<int, 32, 16>, tensor_inline> tB0(
+      &tg.w[sg][0][0], extents<int, 32, 16>());
+  tensor<threadgroup {dn_stage_t}, extents<int, 32, 16>, tensor_inline> tB1(
+      &tg.w[sg][1][0], extents<int, 32, 16>());
+
+  auto a_init = tA.slice<32, dynamic_extent>(0, 0);
+  auto acc = mm.template get_destination_cooperative_tensor<decltype(a_init), decltype(tB0), float>();
+  #pragma clang loop unroll(full)
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {{
+    if (acc.is_valid_element(i)) {{
+      acc[i] = 0.0f;
+    }}
+  }}
+
+  const uint32_t lr_w = lane >> 1u;
+  const uint32_t ls_w = lane & 1u;
+  const uint64_t col_l = uint64_t(col_base + lr_w);
+  const device uint32_t* w_row = dn_w + exp_w_off + col_l * uint64_t(PACKED_K);
+  const device {sc_t}* s_row = dn_scales + exp_s_off + col_l * uint64_t(NUM_GROUPS);
+  {w_bptr}
+  {w_decl}
+  {w_init}
+
+  for (uint32_t s = 0u; s < K_STEPS; s += 2u) {{
+    {w_unpack}
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    const uint32_t s_next = s + 2u;
+    if (s_next < K_STEPS) {{
+      {w_next}
+    }}
+    auto a_s0 = tA.slice<32, dynamic_extent>(int(s * 32u), 0);
+    auto a_s1 = tA.slice<32, dynamic_extent>(int((s + 1u) * 32u), 0);
+    mm.run(a_s0, tB0, acc);
+    mm.run(a_s1, tB1, acc);
+    if (s_next < K_STEPS) {{
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+  }}
+
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup uint32_t* r_buf = reinterpret_cast<threadgroup uint32_t*>(&tg.w[sg][0][0]);
+  threadgroup float* s_buf = reinterpret_cast<threadgroup float*>(r_buf + 16u);
+  if (lane < rcnt) {{
+    const uint32_t p = pair_indices[beg_pos + lane];
+    r_buf[lane] = p / TOP_K;
+    s_buf[lane] = float(route_scores[p]);
+  }}
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+
+  threadgroup float* sg_acc = &tg.out_acc[sg][0];
+  #pragma clang loop unroll(full)
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {{
+    if (acc.is_valid_element(i)) {{
+      const auto coord = acc.get_multidimensional_index(i);
+      const uint32_t lc = uint32_t(coord[0]);
+      const uint32_t lr = uint32_t(coord[1]);
+      if (lr < rcnt) {{
+        const uint32_t dst = r_buf[lr] * FUSED_BN + lc;
+        sg_acc[dst] = fma(s_buf[lr], acc[i], sg_acc[dst]);
+      }}
+    }}
+  }}
+  // WAR fence before next chunk or next expert overwrites tg.w[sg].
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+}}
+#else
+struct alignas(16) TgDownFusedM31 {{
+  float out_acc[4][ROWS * FUSED_BN];
+}};
+static_assert(sizeof(TgDownFusedM31) == {tg_bytes_m31}u, "TgDownFusedM31 byte layout drift");
+static_assert(sizeof(TgDownFusedM31) <= 18432u, "TgDownFusedM31 exceeds 18 KiB");
+#endif
+"""
+
+    col_dispatch = f"""
+      if (cnt == 1u) {{
+        mtplx_dnf_col_1r(
+            h_grouped, dn_w, dn_scales{bias_param_call}, route_scores, &tg.out_acc[sg][0],
+            exp_w_off, exp_s_off, col_base, beg, pair_indices[beg], lane);
+      }} else {{
+        for (uint32_t rb = 0u; rb < cnt; rb += 2u) {{
+          if (rb + 1u < cnt) {{
+            mtplx_dnf_col_2r(
+                h_grouped, dn_w, dn_scales{bias_param_call}, route_scores, &tg.out_acc[sg][0],
+                exp_w_off, exp_s_off, col_base,
+                beg + rb, beg + rb + 1u,
+                pair_indices[beg + rb], pair_indices[beg + rb + 1u], lane);
+          }} else {{
+            mtplx_dnf_col_1r(
+                h_grouped, dn_w, dn_scales{bias_param_call}, route_scores, &tg.out_acc[sg][0],
+                exp_w_off, exp_s_off, col_base,
+                beg + rb, pair_indices[beg + rb], lane);
+          }}
+        }}
+      }}"""
+
+    source = f"""
+  const uint tid = thread_position_in_threadgroup.x;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const uint lane = thread_index_in_simdgroup;
+  const uint32_t col_base = threadgroup_position_in_grid.x * FUSED_BN;
+  const uint32_t nu = num_unique[0];
+
+#if MTPLX_HAS_METAL4_MPP
+  threadgroup TgDownFusedNax tg;
+#else
+  threadgroup TgDownFusedM31 tg;
+#endif
+  for (uint32_t idx = lane; idx < ROWS * FUSED_BN; idx += 32u) {{
+    tg.out_acc[sg][idx] = 0.0f;
+  }}
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint32_t g = sg; g < nu; g += 4u) {{
+    const uint32_t beg = pair_offsets[g];
+    const uint32_t end = pair_offsets[g + 1u];
+    const uint32_t cnt = end - beg;
+    if (cnt == 0u) {{
+      continue;
+    }}
+    const uint64_t expert_id = uint64_t(unique_experts[g]);
+    const uint64_t exp_w_off = expert_id * uint64_t(HIDDEN) * uint64_t(PACKED_K);
+    const uint64_t exp_s_off = expert_id * uint64_t(HIDDEN) * uint64_t(NUM_GROUPS);
+#if MTPLX_HAS_METAL4_MPP
+    if (cnt <= COLUMN_MAX_ROWS) {{
+      {col_dispatch}
+    }} else if (cnt <= 8u) {{
+      mtplx_run_down_fused_nax<8u>(
+          h_grouped, dn_w, dn_scales{bias_param_call}, pair_indices, route_scores,
+          tg, exp_w_off, exp_s_off, col_base, beg, cnt, sg, lane);
+    }} else {{
+      for (uint32_t r_off = 0u; r_off < cnt; r_off += 16u) {{
+        const uint32_t rcnt = min(16u, cnt - r_off);
+        mtplx_run_down_fused_nax<16u>(
+            h_grouped, dn_w, dn_scales{bias_param_call}, pair_indices, route_scores,
+            tg, exp_w_off, exp_s_off, col_base, beg + r_off, rcnt, sg, lane);
+      }}
+    }}
+#else
+    {col_dispatch}
+#endif
+  }}
+
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint32_t idx = tid; idx < ROWS * FUSED_BN; idx += {MOE_THREADS}u) {{
+    const uint32_t r = idx / FUSED_BN;
+    const uint32_t lc = idx % FUSED_BN;
+    const uint32_t col = col_base + lc;
+    float sum = (tg.out_acc[0][idx] + tg.out_acc[1][idx]) + (tg.out_acc[2][idx] + tg.out_acc[3][idx]);
+    {add_sh}
+    const {out_t} block_out = {out_t}(sum);
+    {epilogue_write}
+  }}
+"""
+    return header, source
+
+
+def standalone_down_fused_metal(
+    rows: int,
+    hidden: int,
+    inter: int,
+    top_k: int,
+    *,
+    mode: str = "lut4_lm",
+    bits: int = 4,
+    group_size: int = 32,
+    h_dtype: Any = mx.float16,
+    scale_dtype: Optional[Any] = None,
+    score_dtype: Any = mx.bfloat16,
+    out_dtype: Any = mx.bfloat16,
+    shared_y_dtype: Optional[Any] = mx.bfloat16,
+    has_residual: bool = True,
+    hc_count: int = 4,
+    column_max_rows: int = 2,
+    stream_hint: bool = True,
+) -> str:
+    """Emit a standalone compilable ``.metal`` unit for ``moe_staged_nax_down_fused``."""
+
+    m = int(rows)
+    if not (MIN_ROWS <= m <= MAX_ROWS):
+        raise ValueError(f"rows must be in [{MIN_ROWS}, {MAX_ROWS}], got {m}")
+    if not _valid_packing(mode, bits, group_size):
+        raise ValueError(f"unsupported down packing: {mode} {bits}b/g{group_size}")
+    eff_sc = h_dtype if scale_dtype is None else scale_dtype
+    is_lut4 = str(mode) == "lut4_lm"
+    hdr, body = _down_fused_sources(
+        m,
+        int(hidden),
+        int(inter),
+        int(top_k),
+        str(mode),
+        int(bits),
+        int(group_size),
+        h_dtype,
+        eff_sc,
+        score_dtype,
+        out_dtype,
+        shared_y_dtype=shared_y_dtype,
+        has_residual=bool(has_residual),
+        hc_count=int(hc_count),
+        column_max_rows=int(column_max_rows),
+        stream_hint=bool(stream_hint),
+    )
+    h_t = _metal_type(h_dtype)
+    sc_t = _metal_type(eff_sc)
+    score_t = _metal_type(score_dtype)
+    out_t = _metal_type(out_dtype)
+    params = [
+        f"    const device {h_t}* h_grouped [[buffer(0)]]",
+        "    const device uint32_t* dn_w [[buffer(1)]]",
+        f"    const device {sc_t}* dn_scales [[buffer(2)]]",
+    ]
+    slot = 3
+    if not is_lut4:
+        params.append(f"    const device {sc_t}* dn_biases [[buffer({slot})]]")
+        slot += 1
+    params.extend([
+        f"    const device uint32_t* unique_experts [[buffer({slot})]]",
+        f"    const device uint32_t* pair_offsets [[buffer({slot + 1})]]",
+        f"    const device uint32_t* pair_indices [[buffer({slot + 2})]]",
+        f"    const device uint32_t* num_unique [[buffer({slot + 3})]]",
+        f"    const device {score_t}* route_scores [[buffer({slot + 4})]]",
+    ])
+    slot += 5
+    if shared_y_dtype is not None:
+        params.append(f"    const device {_metal_type(shared_y_dtype)}* shared_y [[buffer({slot})]]")
+        slot += 1
+    if has_residual:
+        params.append(f"    const device {out_t}* hyper [[buffer({slot})]]")
+        params.append(f"    const device {out_t}* inject [[buffer({slot + 1})]]")
+        slot += 2
+    params.append(f"    device {out_t}* output [[buffer({slot})]]")
+    params.extend([
+        "    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]",
+        "    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]]",
+        "    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]",
+        "    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]",
+    ])
+    return (
+        f"{hdr}\n"
+        f"[[kernel, max_total_threads_per_threadgroup({MOE_THREADS})]]\n"
+        "void mtplx_moe_staged_nax_dnf_check(\n"
+        + ",\n".join(params)
+        + "\n) {\n"
+        + body
+        + "\n}\n"
+    )
+
+
+@lru_cache(maxsize=256)
+def _down_fused_kernel(
+    rows: int,
+    hidden: int,
+    inter: int,
+    top_k: int,
+    mode: str,
+    bits: int,
+    group_size: int,
+    h_dtype: Any,
+    scale_dtype: Any,
+    score_dtype: Any,
+    out_dtype: Any,
+    shared_y_dtype: Optional[Any],
+    has_residual: bool,
+    hc_count: int,
+    column_max_rows: int,
+    stream_hint: bool,
+):
+    is_lut4 = mode == "lut4_lm"
+    header, source = _down_fused_sources(
+        rows,
+        hidden,
+        inter,
+        top_k,
+        mode,
+        bits,
+        group_size,
+        h_dtype,
+        scale_dtype,
+        score_dtype,
+        out_dtype,
+        shared_y_dtype=shared_y_dtype,
+        has_residual=has_residual,
+        hc_count=hc_count,
+        column_max_rows=column_max_rows,
+        stream_hint=stream_hint,
+    )
+    input_names = ["h_grouped", "dn_w", "dn_scales"]
+    if not is_lut4:
+        input_names.append("dn_biases")
+    input_names.extend(["unique_experts", "pair_offsets", "pair_indices", "num_unique", "route_scores"])
+    if shared_y_dtype is not None:
+        input_names.append("shared_y")
+    if has_residual:
+        input_names.extend(["hyper", "inject"])
+    m_tag = "lm4" if is_lut4 else f"aff{bits}"
+    sh_tag = f"_sy{_dtype_tag(shared_y_dtype)}" if shared_y_dtype is not None else "_nosh"
+    res_tag = f"_r{hc_count}" if has_residual else "_blk"
+    st_tag = "_st" if stream_hint else ""
+    name = (
+        f"mtplx_moe_snax_dnf_{m_tag}_g{group_size}_m{rows}_h{hidden}_i{inter}_k{top_k}"
+        f"_{_dtype_tag(h_dtype)}_{_dtype_tag(scale_dtype)}_{_dtype_tag(score_dtype)}_{_dtype_tag(out_dtype)}"
+        f"{sh_tag}{res_tag}_cm{column_max_rows}{st_tag}"
+    )
+    return mx.fast.metal_kernel(
+        name=name,
+        input_names=input_names,
+        output_names=["output"],
+        header=header,
+        source=source,
+        ensure_row_contiguous=True,
+    )
+
+
+def moe_staged_nax_down_fused(
+    h_grouped: mx.array,
+    dn_w: mx.array,
+    dn_scales: mx.array,
+    dn_biases: Optional[mx.array],
+    unique_experts: mx.array,
+    pair_offsets: mx.array,
+    pair_indices: mx.array,
+    num_unique: mx.array,
+    route_scores: mx.array,
+    *,
+    shared_y: Optional[mx.array] = None,
+    hyper: Optional[mx.array] = None,
+    inject: Optional[mx.array] = None,
+    rows: int,
+    top_k: int,
+    hidden: int,
+    mode: str,
+    bits: int,
+    group_size: int,
+    out_dtype: Any,
+    column_max_rows: int = 2,
+    stream_hint: Optional[bool] = None,
+) -> mx.array:
+    """Single-launch deterministic FP32 CSR down projection + combine + optional shared/HC residual.
+
+    Eliminates both the intermediate ``[M, K, H]`` ``down_buf`` (and its BF16
+    truncation before the K-way weighted sum) and the separate 5th reduce
+    dispatch. Each threadgroup owns ``16`` disjoint output columns across ``4``
+    simdgroups (``128`` threads, ``<= 704`` M1 limit) looping deterministically
+    over ``unique_experts[sg::4]`` into per-SG FP32 threadgroup accumulators.
+    Requires distinct expert IDs per token row across ``top_k`` slots (as
+    produced by top-K routing without replacement).
+    Supports zero-copy ``[:1]`` one-expert weight views and ``num_unique == 0``.
+    """
+
+    op_name = "moe_staged_nax_down_fused"
+    rm = str(mode)
+    b = int(bits)
+    gs = int(group_size)
+    m = int(rows)
+    tk = int(top_k)
+    h = int(hidden)
+    cmr = int(column_max_rows)
+
+    if cmr < 0:
+        raise ValueError(f"{op_name}: column_max_rows must be >= 0, got {cmr}")
+    if not _valid_packing(rm, b, gs):
+        raise ValueError(f"{op_name}: unsupported packing mode={rm!r} bits={b} group_size={gs}")
+    if not (MIN_ROWS <= m <= MAX_ROWS):
+        raise ValueError(f"{op_name}: rows must be in [{MIN_ROWS}, {MAX_ROWS}], got {m}")
+    if not (MIN_TOP_K <= tk <= MAX_TOP_K) or m * tk > MAX_PAIRS:
+        raise ValueError(f"{op_name}: invalid top_k={tk} for rows={m} (max pairs={MAX_PAIRS})")
+    if h <= 0 or (h % MOE_BN) != 0:
+        raise ValueError(f"{op_name}: hidden must be a positive multiple of 64, got {h}")
+    if out_dtype not in SUPPORTED_OUT_DTYPES:
+        raise ValueError(f"{op_name}: unsupported out_dtype {out_dtype!r}")
+
+    pairs = m * tk
+    if (
+        h_grouped.ndim != 2
+        or int(h_grouped.shape[0]) != pairs
+        or h_grouped.dtype not in SUPPORTED_DTYPES
+    ):
+        raise ValueError(
+            f"{op_name}: h_grouped must be [{pairs}, inter] float16/bfloat16, "
+            f"got {tuple(h_grouped.shape)} {h_grouped.dtype}"
+        )
+    inter = int(h_grouped.shape[1])
+    if inter <= 0 or (inter % MOE_BN) != 0:
+        raise ValueError(f"{op_name}: inter must be a positive multiple of 64, got {inter}")
+
+    packed_k = (inter * b) // 32
+    num_groups = inter // gs
+    if (
+        dn_w.ndim != 3
+        or int(dn_w.shape[0]) < 1
+        or int(dn_w.shape[1]) != h
+        or int(dn_w.shape[2]) != packed_k
+        or dn_w.dtype != mx.uint32
+    ):
+        raise ValueError(
+            f"{op_name}: dn_w must be [>=1, {h}, {packed_k}] uint32, "
+            f"got {tuple(dn_w.shape)} {dn_w.dtype}"
+        )
+    if (
+        dn_scales.ndim != 3
+        or int(dn_scales.shape[0]) < 1
+        or int(dn_scales.shape[1]) != h
+        or int(dn_scales.shape[2]) != num_groups
+        or dn_scales.dtype not in SUPPORTED_DTYPES
+    ):
+        raise ValueError(
+            f"{op_name}: dn_scales must be [>=1, {h}, {num_groups}] "
+            f"float16/bfloat16, got {tuple(dn_scales.shape)} {dn_scales.dtype}"
+        )
+    is_lut4 = rm == "lut4_lm"
+    if is_lut4:
+        if dn_biases is not None:
+            raise ValueError(f"{op_name}: lut4_lm requires dn_biases=None")
+    else:
+        if (
+            dn_biases is None
+            or dn_biases.ndim != 3
+            or int(dn_biases.shape[0]) < 1
+            or int(dn_biases.shape[1]) != h
+            or int(dn_biases.shape[2]) != num_groups
+            or dn_biases.dtype != dn_scales.dtype
+        ):
+            got = "None" if dn_biases is None else f"{tuple(dn_biases.shape)} {dn_biases.dtype}"
+            raise ValueError(
+                f"{op_name}: affine requires dn_biases "
+                f"[>=1, {h}, {num_groups}] {dn_scales.dtype}, got {got}"
+            )
+    if tuple(route_scores.shape) not in ((m, tk), (pairs,)) or route_scores.dtype not in SUPPORTED_SCORE_DTYPES:
+        raise ValueError(
+            f"{op_name}: route_scores must be {(m, tk)} or {(pairs,)} "
+            f"float32/float16/bfloat16, got {tuple(route_scores.shape)} {route_scores.dtype}"
+        )
+    if shared_y is not None:
+        if tuple(shared_y.shape) != (m, h) or shared_y.dtype not in SUPPORTED_OUT_DTYPES:
+            raise ValueError(
+                f"{op_name}: shared_y must be {(m, h)} float16/bfloat16/float32, "
+                f"got {tuple(shared_y.shape)} {shared_y.dtype}"
+            )
+    if (hyper is None) != (inject is None):
+        raise ValueError(f"{op_name}: hyper and inject must both be provided or both None")
+    has_residual = hyper is not None and inject is not None
+    hc_count = 1
+    if has_residual:
+        assert hyper is not None and inject is not None
+        hc_count = int(inject.shape[-1])
+        if hc_count <= 0 or int(inject.size) != m * hc_count or int(hyper.size) != m * hc_count * h:
+            raise ValueError(
+                f"{op_name}: invalid hyper/inject shapes {tuple(hyper.shape)} / {tuple(inject.shape)} "
+                f"for rows={m} hidden={h}"
+            )
+        if hyper.dtype != out_dtype or inject.dtype != out_dtype:
+            raise ValueError(
+                f"{op_name}: hyper ({hyper.dtype}) and inject ({inject.dtype}) must match out_dtype ({out_dtype})"
+            )
+
+    _validate_csr_groups(unique_experts, pair_offsets, pair_indices, num_unique, pairs, op_name)
+    _require_gpu(op_name)
+
+    use_st = _m27.stream_weight_hint_enabled() if stream_hint is None else bool(stream_hint)
+    sy_dtype = shared_y.dtype if shared_y is not None else None
+    kern = _down_fused_kernel(
+        m,
+        h,
+        inter,
+        tk,
+        rm,
+        b,
+        gs,
+        h_grouped.dtype,
+        dn_scales.dtype,
+        route_scores.dtype,
+        out_dtype,
+        sy_dtype,
+        has_residual,
+        hc_count,
+        cmr,
+        use_st,
+    )
+    inputs: list[mx.array] = [h_grouped, dn_w, dn_scales]
+    if not is_lut4:
+        assert dn_biases is not None
+        inputs.append(dn_biases)
+    inputs.extend([unique_experts, pair_offsets, pair_indices, num_unique, route_scores.reshape(pairs)])
+    if shared_y is not None:
+        inputs.append(shared_y)
+    if has_residual:
+        assert hyper is not None and inject is not None
+        inputs.extend([hyper.reshape(m, hc_count * h), inject.reshape(m, hc_count)])
+        out_shape = (m, hc_count * h)
+    else:
+        out_shape = (m, h)
+    col_tiles = h // MOE_FUSED_DOWN_BN
+    (out,) = kern(
+        inputs=inputs,
+        grid=(col_tiles * MOE_THREADS, 1, 1),
+        threadgroup=(MOE_THREADS, 1, 1),
+        output_shapes=[out_shape],
+        output_dtypes=[out_dtype],
+    )
+    return out.reshape(*hyper.shape) if (has_residual and hyper is not None) else out
+
+
 __all__ = [
+    "DEFAULT_FUSED_DOWN_MAX_ROWS",
     "DEFAULT_MIN_ROWS",
     "ENV_MOE_STAGED_NAX",
     "ENV_MOE_STAGED_NAX_MIN_ROWS",
@@ -2734,6 +3607,7 @@ __all__ = [
     "MIN_ROWS",
     "MIN_TOP_K",
     "MOE_BN",
+    "MOE_FUSED_DOWN_BN",
     "MOE_GU_BN",
     "MOE_SG_N",
     "MOE_THREADS",
@@ -2750,8 +3624,10 @@ __all__ = [
     "gate_up_col_tiles",
     "min_rows",
     "moe_staged_nax_down",
+    "moe_staged_nax_down_fused",
     "moe_staged_nax_gate_up_glu",
     "serves",
+    "standalone_down_fused_metal",
     "standalone_down_metal",
     "standalone_fwht32_metal",
     "standalone_gate_up_glu_metal",
