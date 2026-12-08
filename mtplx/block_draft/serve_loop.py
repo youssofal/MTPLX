@@ -241,8 +241,42 @@ class _QuantizedDraftTargetHead(TargetHead):
         return arrays
 
 
-def _get_or_build_q4_draft_lm_head(rt: Any, text_model: Any) -> Any | None:
-    """Build & cache a 4-bit g64 full-vocab copy of ``lm_head`` for drafter scoring."""
+_SMODE_LM_HEAD_Q4_PACK_ATTR = "_mtplx_smode_q4_pack"
+_Q4_LM_HEAD_QUANT_CHUNK_ROWS = 16384
+
+
+def _wrap_q4_lm_head(
+    q_w: mx.array, q_s: mx.array, q_b: mx.array, *, group_size: int = 64
+) -> Any:
+    """Wrap evaluated 4-bit affine ``(weight, scales, biases)`` in a frozen ``QuantizedLinear``."""
+
+    import mlx.nn as nn
+
+    in_dims = int(q_w.shape[1]) * 8
+    out_dims = int(q_w.shape[0])
+    head_q4 = nn.QuantizedLinear(
+        in_dims, out_dims, bias=False, group_size=int(group_size), bits=4, mode="affine"
+    )
+    head_q4.weight = q_w
+    head_q4.scales = q_s
+    head_q4.biases = q_b
+    head_q4.freeze()
+    return head_q4
+
+
+def _get_or_build_q4_draft_lm_head(
+    rt: Any, text_model: Any, *, reuse_only: bool = False
+) -> Any | None:
+    """Reuse (or build when opted in) a 4-bit g64 full-vocab draft ``lm_head``.
+
+    First reuses a cached draft copy or an existing ``_mtplx_smode_q4_pack``
+    tuple on ``text_model.lm_head`` with zero extra memory. When
+    ``reuse_only=True`` (the default unless ``MTPLX_BLOCK_DRAFTER_DRAFT_HEAD_BITS``
+    explicitly requests 4-bit), skips duplicating ``lm_head`` so callers share
+    the target head directly (Class B, lossless target verify unchanged). When
+    building a dedicated copy, quantizes in row chunks to avoid a ~970 MiB
+    transient full-vocab dense dequantization buffer.
+    """
 
     cached = getattr(rt, _DRAFT_LM_HEAD_Q4_ATTR, None)
     if cached is not None:
@@ -251,7 +285,29 @@ def _get_or_build_q4_draft_lm_head(rt: Any, text_model: Any) -> Any | None:
     if tied:
         return None
     lm = getattr(text_model, "lm_head", None)
-    if lm is None or not hasattr(lm, "weight") or not hasattr(lm, "scales"):
+    if lm is None:
+        return None
+    existing_pack = getattr(lm, _SMODE_LM_HEAD_Q4_PACK_ATTR, None)
+    if (
+        isinstance(existing_pack, tuple)
+        and len(existing_pack) == 4
+        and all(isinstance(existing_pack[i], mx.array) for i in range(3))
+        and int(existing_pack[3] or 0) in (32, 64)
+    ):
+        head_q4 = _wrap_q4_lm_head(
+            existing_pack[0],
+            existing_pack[1],
+            existing_pack[2],
+            group_size=int(existing_pack[3]),
+        )
+        try:
+            object.__setattr__(rt, _DRAFT_LM_HEAD_Q4_ATTR, head_q4)
+        except Exception:
+            setattr(rt, _DRAFT_LM_HEAD_Q4_ATTR, head_q4)
+        return head_q4
+    if reuse_only:
+        return None
+    if not hasattr(lm, "weight") or not hasattr(lm, "scales"):
         return None
     bits = int(getattr(lm, "bits", 0) or 0)
     gs = int(getattr(lm, "group_size", 0) or 0)
@@ -261,26 +317,34 @@ def _get_or_build_q4_draft_lm_head(rt: Any, text_model: Any) -> Any | None:
     w = lm.weight
     if not isinstance(w, mx.array) or w.ndim != 2 or int(w.shape[0]) < 65536:
         return None
-    import mlx.nn as nn
-
-    dense = mx.dequantize(
-        w,
-        lm.scales,
-        getattr(lm, "biases", None),
-        group_size=gs,
-        bits=bits,
-        mode=mode,
-    )
-    q_w, q_s, q_b = mx.quantize(dense, group_size=64, bits=4, mode="affine")
+    scales = lm.scales
+    biases = getattr(lm, "biases", None)
+    total_rows = int(w.shape[0])
+    qw_parts: list[mx.array] = []
+    qs_parts: list[mx.array] = []
+    qb_parts: list[mx.array] = []
+    for row_start in range(0, total_rows, _Q4_LM_HEAD_QUANT_CHUNK_ROWS):
+        row_end = min(total_rows, row_start + _Q4_LM_HEAD_QUANT_CHUNK_ROWS)
+        dense_chunk = mx.dequantize(
+            w[row_start:row_end],
+            scales[row_start:row_end],
+            biases[row_start:row_end] if biases is not None else None,
+            group_size=gs,
+            bits=bits,
+            mode=mode,
+        )
+        cw, cs, cb = mx.quantize(dense_chunk, group_size=64, bits=4, mode="affine")
+        mx.eval(cw, cs, cb)
+        del dense_chunk
+        qw_parts.append(cw)
+        qs_parts.append(cs)
+        qb_parts.append(cb)
+    q_w = qw_parts[0] if len(qw_parts) == 1 else mx.concatenate(qw_parts, axis=0)
+    q_s = qs_parts[0] if len(qs_parts) == 1 else mx.concatenate(qs_parts, axis=0)
+    q_b = qb_parts[0] if len(qb_parts) == 1 else mx.concatenate(qb_parts, axis=0)
     mx.eval(q_w, q_s, q_b)
-    del dense
-    in_dims = int(q_w.shape[1]) * 8
-    out_dims = int(q_w.shape[0])
-    head_q4 = nn.QuantizedLinear(in_dims, out_dims, bias=False, group_size=64, bits=4, mode="affine")
-    head_q4.weight = q_w
-    head_q4.scales = q_s
-    head_q4.biases = q_b
-    head_q4.freeze()
+    del qw_parts, qs_parts, qb_parts
+    head_q4 = _wrap_q4_lm_head(q_w, q_s, q_b, group_size=64)
     try:
         object.__setattr__(rt, _DRAFT_LM_HEAD_Q4_ATTR, head_q4)
     except Exception:
@@ -942,7 +1006,8 @@ def load_or_cached_block_drafter(
         and isinstance(getattr(text_model, "_mtplx_frspec_ids", None), mx.array)
     )
     draft_head_bits_raw = (os.environ.get(_DRAFT_HEAD_BITS_ENV) or "").strip().lower()
-    want_q4_draft_head = draft_head_bits_raw not in _DISABLED_VALUES
+    forbid_q4_draft_head = draft_head_bits_raw in _DISABLED_VALUES
+    explicit_q4_draft_head = draft_head_bits_raw in {"4", "q4", "1", "on", "true", "yes"}
     target_dtype = _detect_target_stream_dtype(text_model)
     cache_key = (
         str(resolved),
@@ -952,7 +1017,8 @@ def load_or_cached_block_drafter(
         bool(effective_h32),
         bool(compact_flag),
         bool(has_frspec_attr),
-        bool(want_q4_draft_head),
+        bool(forbid_q4_draft_head),
+        bool(explicit_q4_draft_head),
         str(target_dtype),
     )
     cache: dict[tuple[Any, ...], FastBlockDrafterRuntime] | None = getattr(rt, _CACHE_ATTR, None)
@@ -1012,8 +1078,14 @@ def load_or_cached_block_drafter(
                 compact_head = inner_head
                 compact_ids = cand_ids
 
-    use_q4_draft_head = (compact_head is None) and want_q4_draft_head
-    draft_q4_lm = _get_or_build_q4_draft_lm_head(rt, text_model) if use_q4_draft_head else None
+    use_q4_draft_head = (compact_head is None) and (not forbid_q4_draft_head)
+    draft_q4_lm = (
+        _get_or_build_q4_draft_lm_head(
+            rt, text_model, reuse_only=not explicit_q4_draft_head
+        )
+        if use_q4_draft_head
+        else None
+    )
     head: TargetHead = (
         _QuantizedDraftTargetHead(text_model, draft_q4_lm)
         if draft_q4_lm is not None
@@ -3189,8 +3261,17 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     os.environ["MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX"] = "1"
                     set_force_nax_env = True
 
+            from ..one_copy import prefill_rows_scope, prefill_rows_target
+
+            _block_size = int(getattr(self, "block_size", 4) or 4)
+            _, _prefill_qsa_plan = self._build_qsa_capacity_plan(
+                total, max(_block_size * 4, int(reserve_tokens))
+            )
+            _qsa_rows = prefill_rows_target(getattr(self, "rt", None), total, _prefill_qsa_plan)
+
             try:
                 with (
+                    prefill_rows_scope(_qsa_rows),
                     lookahead_ctx,
                     attention_phase("prefill"),
                     self._vision_scope_factory(),
@@ -3396,22 +3477,29 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         ``session_bank`` storage on subsequent multi-turn requests.
         """
 
+        from ..one_copy import one_copy_runtime
+
         progress_heartbeat.tick()
         self.flush_deferred_gdn()
         self._qsa_trim_entries = []
-        demoted: list[Any] = []
+        keep_cap = one_copy_runtime(self.rt)
+        converted: list[Any] = []
         for idx in range(len(self.cache)):
             entry = self.cache[idx]
             if isinstance(entry, TensorOffsetQSACache):
-                conv = entry.demote(compact=True)
+                conv = entry.demote(compact=not keep_cap, keep_capacity=keep_cap)
             elif isinstance(entry, TensorOffsetKVCache):
                 conv = entry.demote()
             elif callable(getattr(entry, "to_standard_kv_cache", None)):
                 conv = entry.to_standard_kv_cache()
             else:
                 conv = entry
-            self.cache[idx] = conv
-            demoted.append(conv)
+            converted.append(conv)
+        # Publish all demoted entries into self.cache in one step so list
+        # identity stays intact for one-copy lease handoff (boundary_logits
+        # inheritance) and a mid-loop error never mixes adapters with stock entries.
+        self.cache[:] = converted
+        demoted = self.cache
         progress_heartbeat.tick()
 
         final_logits: mx.array | None = None
@@ -3455,6 +3543,54 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             self._advance_ple_host_hist([int(last_token)])
             self.length += 1
         return demoted, final_logits, last_tap
+
+    def _build_qsa_capacity_plan(
+        self, context_len: int, reserve_tokens: int
+    ) -> tuple[int, Any | None]:
+        """Compute shared ``(promoted_reserve, FixedM4CapacityPlan)`` for prefill & verify."""
+
+        ctx = max(0, int(context_len))
+        block_size = int(getattr(self, "block_size", 4) or 4)
+        is_widened = bool(getattr(self, "is_widened", False))
+        smode_session = getattr(self, "smode_session", None)
+        rt = getattr(self, "rt", None)
+        promoted_reserve = max(
+            block_size * 4, min(int(reserve_tokens), _QSA_CAPACITY_BUCKET)
+        )
+        if is_widened and ctx + block_size * 4 <= _QSA_CAPACITY_BUCKET:
+            # Keep every short/medium request (<2048 tokens, including unlimited
+            # max_tokens=None coding/reasoning turns) inside the fast 2048-row
+            # dense QSA bank on token 1 instead of overflowing to 4096 on entry.
+            # When the generation grows past 2048, _ensure_verify_capacity doubles
+            # cleanly (2048 -> 4096 -> 8192 -> 16384 -> 32768 -> ...).
+            if smode_session is not None:
+                promoted_reserve = _QSA_CAPACITY_BUCKET - ctx
+            else:
+                promoted_reserve = min(promoted_reserve, _QSA_CAPACITY_BUCKET - ctx)
+        qsa_plan = None
+        if is_widened and rt is not None:
+            try:
+                from ..graphbank import FixedM4CapacityPlan
+
+                qsa_plan = FixedM4CapacityPlan.for_request(
+                    promoted_reserve,
+                    width=block_size,
+                    runtime=rt,
+                )
+                if qsa_plan is not None:
+                    min_dense = min(_QSA_CAPACITY_BUCKET, int(qsa_plan.indexer_budget))
+                    if int(qsa_plan.dense_bucket) < min_dense:
+                        qsa_plan.dense_bucket = min_dense
+                    if ctx + block_size * 4 <= min_dense:
+                        if smode_session is not None:
+                            qsa_plan.reserve_tokens = min_dense - ctx
+                        else:
+                            qsa_plan.reserve_tokens = min(
+                                int(qsa_plan.reserve_tokens), min_dense - ctx
+                            )
+            except Exception:
+                qsa_plan = None
+        return promoted_reserve, qsa_plan
 
     def _setup_compiled_verify(
         self,
@@ -3501,43 +3637,9 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             except Exception:
                 pass
 
-        promoted_reserve = max(self.block_size * 4, min(int(reserve_tokens), _QSA_CAPACITY_BUCKET))
-        if (
-            self.is_widened
-            and self.length + self.block_size * 4 <= _QSA_CAPACITY_BUCKET
-        ):
-            # Keep every short/medium request (<2048 tokens, including unlimited
-            # max_tokens=None coding/reasoning turns) inside the fast 2048-row
-            # dense QSA bank on token 1 instead of overflowing to 4096 on entry.
-            # When the generation grows past 2048, _ensure_verify_capacity doubles
-            # cleanly (2048 -> 4096 -> 8192 -> 16384 -> 32768 -> ...).
-            if self.smode_session is not None:
-                promoted_reserve = _QSA_CAPACITY_BUCKET - self.length
-            else:
-                promoted_reserve = min(promoted_reserve, _QSA_CAPACITY_BUCKET - self.length)
-        qsa_plan = None
-        if self.is_widened:
-            try:
-                from ..graphbank import FixedM4CapacityPlan
-
-                qsa_plan = FixedM4CapacityPlan.for_request(
-                    promoted_reserve,
-                    width=self.block_size,
-                    runtime=self.rt,
-                )
-                if qsa_plan is not None:
-                    min_dense = min(_QSA_CAPACITY_BUCKET, int(qsa_plan.indexer_budget))
-                    if int(qsa_plan.dense_bucket) < min_dense:
-                        qsa_plan.dense_bucket = min_dense
-                    if self.length + self.block_size * 4 <= min_dense:
-                        if self.smode_session is not None:
-                            qsa_plan.reserve_tokens = min_dense - self.length
-                        else:
-                            qsa_plan.reserve_tokens = min(
-                                int(qsa_plan.reserve_tokens), min_dense - self.length
-                            )
-            except Exception:
-                qsa_plan = None
+        promoted_reserve, qsa_plan = self._build_qsa_capacity_plan(
+            self.length, reserve_tokens
+        )
         from .. import nax_detect
         from ..backends.family_settings import smode_kv_quant_explicit_off
         from ..kernels.qsa_kv_int8_cache import kv_int8_smode_enabled
@@ -6938,10 +7040,44 @@ def generate_block_draft(
     prefill_s = time.perf_counter() - prefill_started
     ttft_s = time.perf_counter() - started_all
 
+    _cb_raised_excs: list[BaseException] = []
+    _raw_token_callback = token_callback
+    if _raw_token_callback is not None:
+
+        def _tracked_token_callback(chunk: list[int]) -> None:
+            try:
+                _raw_token_callback(chunk)
+            except BaseException as exc:
+                _cb_raised_excs.append(exc)
+                raise
+
+        token_callback = _tracked_token_callback
+
+    def _hand_back_one_copy_cache() -> None:
+        from ..one_copy import one_copy_store
+
+        if not one_copy_store(rt):
+            return
+        try:
+            adapter.demote_final_cache(last_token=None)
+        except Exception as exc:
+            import sys
+
+            print(
+                "[mtplx] one-copy hand-back on a cancelled block-draft answer failed "
+                f"({exc}); its lease will not be served",
+                file=sys.stderr,
+            )
+
     tokens: list[int] = [int(first_token)]
     stopped = int(first_token) in stop_ids
     if token_callback is not None and not stopped:
-        token_callback([int(first_token)])
+        try:
+            token_callback([int(first_token)])
+        except BaseException as exc:
+            if any(exc is cb_exc for cb_exc in _cb_raised_excs):
+                _hand_back_one_copy_cache()
+            raise
 
     propose_native_start = drafter_rt.propose_native
     propose_compiled_start = drafter_rt.propose_compiled
@@ -7173,6 +7309,7 @@ def generate_block_draft(
                 on_prompt_ring_ready(ring)
             except Exception:
                 pass
+    prompt_taps = None
 
     if len(tokens) < max_tokens and not stopped:
         assert ring is not None
@@ -7193,6 +7330,7 @@ def generate_block_draft(
                 if not cb_error:
                     cb_error.append(exc)
 
+        _demote_on_cb_exc = False
         try:
             if can_fused_round:
                 block_size = int(spec.block_size)
@@ -8191,11 +8329,16 @@ def generate_block_draft(
                 _flush_pending_post()
                 if cb_error:
                     raise cb_error[0]
+        except BaseException as exc:
+            _demote_on_cb_exc = any(exc is cb_exc for cb_exc in _cb_raised_excs)
+            raise
         finally:
             _cancel_ple = getattr(adapter, "cancel_pending_ple_aux", None)
             if callable(_cancel_ple):
                 _cancel_ple()
             _flush_pending_post()
+            if _demote_on_cb_exc:
+                _hand_back_one_copy_cache()
 
     adapter.flush_deferred_gdn()
     decode_s = time.perf_counter() - decode_started
@@ -8280,6 +8423,17 @@ def generate_block_draft(
                 "response preserved, session-bank commit skipped for this turn",
                 file=sys.stderr,
             )
+
+    elif (
+        aborted
+        or (abort_check is not None and abort_check())
+        or on_prompt_prefilled is not None
+        or restored_cache is not None
+    ):
+        # Hand back stock cache containers when final-state capture did not run
+        # so any active one-copy prompt lease or returned lease keeps readable
+        # integer offsets.
+        _hand_back_one_copy_cache()
 
     generated = len(tokens)
     accepted_arr = np.asarray(accepted_counts, dtype=np.int64)

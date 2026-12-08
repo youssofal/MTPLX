@@ -135,6 +135,43 @@ def _fuse_linear_projections(mods: Sequence[Any]) -> Any | None:
     return None
 
 
+def _slice_linear_projection(fused: Any, start: int, end: int) -> Any | None:
+    """Return a zero-copy row slice of a bias-free fused ``Linear`` or ``QuantizedLinear``."""
+
+    s = int(start)
+    e = int(end)
+    if s < 0 or e <= s:
+        return None
+    if isinstance(fused, nn.QuantizedLinear) and "bias" not in fused:
+        total_rows = int(fused.weight.shape[0])
+        if e > total_rows:
+            return None
+        bits = int(fused.bits)
+        gs = int(fused.group_size)
+        mode = str(getattr(fused, "mode", "affine"))
+        in_dims = int(fused.weight.shape[1]) * 32 // bits
+        view = nn.QuantizedLinear(
+            in_dims, e - s, bias=False, group_size=gs, bits=bits, mode=mode
+        )
+        view.weight = fused.weight[s:e]
+        view.scales = fused.scales[s:e]
+        has_biases = getattr(fused, "biases", None) is not None
+        if has_biases:
+            view.biases = fused.biases[s:e]
+        view.freeze()
+        mx.eval(view.weight, view.scales, *([view.biases] if has_biases else []))
+        return view
+    if type(fused) is nn.Linear and "bias" not in fused:
+        if e > int(fused.weight.shape[0]):
+            return None
+        view = nn.Linear(int(fused.weight.shape[1]), e - s, bias=False)
+        view.weight = fused.weight[s:e]
+        view.freeze()
+        mx.eval(view.weight)
+        return view
+    return None
+
+
 def _quantized_linear_call(mod: Any, x: mx.array) -> mx.array:
     """Call bias-free ``nn.QuantizedLinear``, routing eligible layers to NAX matmul.
 
@@ -397,16 +434,55 @@ class FastBlockDrafterRuntime:
         if self._fused_kernels_enabled:
             for layer in drafter.layers:
                 attn = layer.self_attn
-                self._fused_qkv.append(
-                    _fuse_linear_projections((attn.q_proj, attn.k_proj, attn.v_proj))
+                fused_qkv = _fuse_linear_projections(
+                    (attn.q_proj, attn.k_proj, attn.v_proj)
                 )
-                self._fused_kv.append(
-                    _fuse_linear_projections((attn.k_proj, attn.v_proj))
-                )
+                fused_kv = None
+                if fused_qkv is not None:
+                    q_rows = int(attn.q_proj.weight.shape[0])
+                    k_rows = int(attn.k_proj.weight.shape[0])
+                    v_rows = int(attn.v_proj.weight.shape[0])
+                    total_rows = q_rows + k_rows + v_rows
+                    if int(fused_qkv.weight.shape[0]) == total_rows:
+                        fused_kv = _slice_linear_projection(fused_qkv, q_rows, total_rows)
+                        q_view = _slice_linear_projection(fused_qkv, 0, q_rows)
+                        k_view = _slice_linear_projection(fused_qkv, q_rows, q_rows + k_rows)
+                        v_view = _slice_linear_projection(
+                            fused_qkv, q_rows + k_rows, total_rows
+                        )
+                        if q_view is not None and k_view is not None and v_view is not None:
+                            attn.q_proj = q_view
+                            attn.k_proj = k_view
+                            attn.v_proj = v_view
+                if fused_kv is None:
+                    fused_kv = _fuse_linear_projections((attn.k_proj, attn.v_proj))
+                    if fused_kv is not None:
+                        k_rows = int(attn.k_proj.weight.shape[0])
+                        v_rows = int(attn.v_proj.weight.shape[0])
+                        if int(fused_kv.weight.shape[0]) == k_rows + v_rows:
+                            k_view = _slice_linear_projection(fused_kv, 0, k_rows)
+                            v_view = _slice_linear_projection(
+                                fused_kv, k_rows, k_rows + v_rows
+                            )
+                            if k_view is not None and v_view is not None:
+                                attn.k_proj = k_view
+                                attn.v_proj = v_view
+                self._fused_qkv.append(fused_qkv)
+                self._fused_kv.append(fused_kv)
                 mlp = layer.mlp
-                self._fused_gu.append(
-                    _fuse_linear_projections((mlp.gate_proj, mlp.up_proj))
-                )
+                fused_gu = _fuse_linear_projections((mlp.gate_proj, mlp.up_proj))
+                if fused_gu is not None:
+                    g_rows = int(mlp.gate_proj.weight.shape[0])
+                    u_rows = int(mlp.up_proj.weight.shape[0])
+                    if int(fused_gu.weight.shape[0]) == g_rows + u_rows:
+                        g_view = _slice_linear_projection(fused_gu, 0, g_rows)
+                        u_view = _slice_linear_projection(
+                            fused_gu, g_rows, g_rows + u_rows
+                        )
+                        if g_view is not None and u_view is not None:
+                            mlp.gate_proj = g_view
+                            mlp.up_proj = u_view
+                self._fused_gu.append(fused_gu)
         else:
             self._fused_qkv = [None] * len(drafter.layers)
             self._fused_kv = [None] * len(drafter.layers)
@@ -456,19 +532,19 @@ class FastBlockDrafterRuntime:
     def _all_pins(self) -> list[mx.array]:
         arrays: list[mx.array] = []
         seen: set[int] = set()
+        for mod in self._fused_qkv:
+            if mod is not None:
+                _collect_arrays(mod, seen, arrays)
+        for mod in self._fused_gu:
+            if mod is not None:
+                _collect_arrays(mod, seen, arrays)
         _collect_arrays(self.drafter, seen, arrays)
         _collect_arrays(self.target, seen, arrays)
         if self._compact_head is not None:
             _collect_arrays(self._compact_head, seen, arrays)
         if self._compact_ids is not None:
             _collect_arrays(self._compact_ids, seen, arrays)
-        for mod in self._fused_qkv:
-            if mod is not None:
-                _collect_arrays(mod, seen, arrays)
         for mod in self._fused_kv:
-            if mod is not None:
-                _collect_arrays(mod, seen, arrays)
-        for mod in self._fused_gu:
             if mod is not None:
                 _collect_arrays(mod, seen, arrays)
         for arr in self._extra_pins:

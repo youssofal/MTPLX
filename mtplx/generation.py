@@ -14571,8 +14571,11 @@ def _maybe_generate_block_draft(
         and any(v is not None for v in _bd_cache.values())
     )
     auto_bd_loaded = resolved_spec == "auto" and smode_active and _has_loaded_bd
+    mtp_deferred = bool(getattr(rt, "_mtplx_mtp_deferred_for_block_drafter", False))
     fallback_mode = (
-        "ar" if (mode == "ar" or not getattr(rt, "mtp_enabled", True)) else "mtp"
+        "ar"
+        if (mode == "ar" or (not getattr(rt, "mtp_enabled", True) and not mtp_deferred))
+        else "mtp"
     )
 
     def _note_bypass(
@@ -14608,7 +14611,7 @@ def _maybe_generate_block_draft(
     if mode == "ar":
         _note_bypass("ar_mode", include_auto_loaded=False)
         return None
-    if not getattr(rt, "mtp_enabled", True):
+    if not getattr(rt, "mtp_enabled", True) and not mtp_deferred:
         _note_bypass("mtp_disabled", include_auto_loaded=False)
         return None
     if constraint is not None:
@@ -14683,9 +14686,11 @@ def _maybe_generate_block_draft(
         inside_image = None  # type: ignore[assignment]
 
     restored_cache = None
+    restored_entry = None
     restored_length = 0
     restored_logits = None
     restored_ring = None
+    used_near_hit = False
     cache_restore_time_s = 0.0
     cache_source: str | None = None
     ssd_cache_hit = False
@@ -14755,6 +14760,7 @@ def _maybe_generate_block_draft(
                 )
             ):
                 restored_cache = restored.cache
+                restored_entry = getattr(restored, "entry", None)
                 restored_length = cand_len
                 restored_logits = cand_logits
                 restored_ring = cand_ring
@@ -14792,6 +14798,8 @@ def _maybe_generate_block_draft(
                 near_cache, near_len, near_source, near_is_ssd, near_s = near_hit
                 cache_restore_time_s += near_s
                 restored_cache = near_cache
+                restored_entry = None
+                used_near_hit = True
                 restored_length = near_len
                 restored_logits = None
                 ring_store = _get_block_draft_ring_cache(rt)
@@ -14811,29 +14819,73 @@ def _maybe_generate_block_draft(
                     ssd_cached_tokens = 0
                     ssd_restore_s = 0.0
 
+    lease_back = None
+    if (
+        not used_near_hit
+        and session_bank is not None
+        and restored_cache is not None
+        and restored_entry is not None
+        and cache_source == "reference_lease"
+        and 0 < restored_length <= len(prompt_ids)
+    ):
+        try:
+            _inherited_bd_bounds = _inherited_gdn_boundaries(
+                restored_entry,
+                restored_length,
+                budget_bytes=getattr(session_bank, "checkpoint_budget_bytes", None),
+            )
+            lease_back = one_copy_lease_return(
+                session_bank,
+                rt,
+                restore_mode=cache_source,
+                cache=restored_cache,
+                mtp_history_cache=None,
+                token_ids=getattr(restored_entry, "token_ids", None),
+                hidden=None,
+                source=restored_entry,
+                boundaries=_inherited_bd_bounds,
+            )
+        except Exception:
+            lease_back = None
+
     prompt_gdn_boundaries: list[Any] = []
-    # Resolve prompt-storage eligibility ONCE (honoring both per-request
-    # store_prefix_snapshot and the global MTPLX_SESSION_STORE_ON_PREFILL gate)
-    # so both the bank snapshot write and the prompt ring clone skip cleanly
-    # whenever storage is disabled or refused.
+    # Resolve prompt-storage eligibility ONCE (honoring per-request
+    # store_prefix_snapshot, MTPLX_SESSION_STORE_ON_PREFILL, and the min_suffix
+    # floor for non-lease prompt snapshots). When a warm restore consumed a
+    # one-copy reference lease (lease_back is not None), re-bank the prompt
+    # lease on every turn (including < min_suffix and zero-suffix retries) so
+    # the conversation's only copy stays registered in the bank throughout
+    # decode without duplicating KV, matching generate_mtpk's prompt commit.
     prompt_store_enabled = (
         _store_on_prefill_env_enabled()
         if store_prefix_snapshot is None
         else bool(store_prefix_snapshot)
     )
-    has_unrestored_prompt = bool(
+    prompt_suffix_tokens = max(0, len(prompt_ids) - int(restored_length))
+    has_bank_prompt = bool(
         session_bank is not None
         and bank_key_ids is not None
         and len(prompt_ids) > 0
-        and restored_length < len(prompt_ids)
     )
+    has_unrestored_prompt = bool(has_bank_prompt and prompt_suffix_tokens > 0)
+    consumed_one_copy_lease = bool(lease_back is not None and one_copy_store(rt))
+    suffix_meets_min = prompt_suffix_tokens >= _store_on_prefill_min_suffix()
     want_prompt_storage = bool(
-        has_unrestored_prompt
-        and (commit_prompt_state_to_bank or capture_final_state)
-        and prompt_store_enabled
+        has_bank_prompt
+        and (
+            consumed_one_copy_lease
+            or (
+                has_unrestored_prompt
+                and prompt_store_enabled
+                and (
+                    (commit_prompt_state_to_bank and (restored_length == 0 or suffix_meets_min))
+                    or (capture_final_state and suffix_meets_min)
+                )
+            )
+        )
     )
     want_prompt_prefill_hook = bool(
-        has_unrestored_prompt and (want_prompt_storage or capture_final_state)
+        want_prompt_storage or (has_unrestored_prompt and capture_final_state)
     )
     _bd_system_end = (
         _system_prompt_end(rt, prompt_ids)
@@ -14845,17 +14897,18 @@ def _maybe_generate_block_draft(
         want_prompt_prefill_hook
         and vision_splice is None
         and _gdn_boundary_capture_enabled()
-        and len(prompt_ids) - restored_length > 1
+        and prompt_suffix_tokens > 1
     ):
         prompt_gdn_boundaries = _checkpoint_sink(
             [],
             session_bank=session_bank,
             prompt_len=len(prompt_ids),
+            restore_point=restored_length if restored_length > 0 else None,
             system_end=_bd_system_end,
             turn_start=_user_turn_start(rt, prompt_ids),
             cuts_forwards=True,
         )
-        _bd_rem = len(prompt_ids) - restored_length
+        _bd_rem = prompt_suffix_tokens
         _bd_mandatory = (
             (int(_bd_system_end - restored_length),)
             if _bd_system_end is not None and restored_length < int(_bd_system_end) < len(prompt_ids)
@@ -14876,21 +14929,68 @@ def _maybe_generate_block_draft(
 
     prompt_snapshot_stored = False
 
+    def _record_prompt_end_boundary(record: tuple[Any, ...]) -> None:
+        if any(int(r[0]) == len(prompt_ids) for r in prompt_gdn_boundaries):
+            return
+        prompt_gdn_boundaries.append(record)
+        _retain_boundary_sink(prompt_gdn_boundaries)
+
     def _on_prompt_prefilled(prompt_cache: list[Any], prompt_last_logits: mx.array) -> None:
         nonlocal prompt_snapshot_stored
         if not want_prompt_prefill_hook:
             return
         try:
-            if _cache_has_recurrent_entries(prompt_cache):
-                prompt_gdn_boundaries.append(
-                    (len(prompt_ids), snapshot_untrimmable_cache(prompt_cache), None)
-                )
+            has_recurrent = _cache_has_recurrent_entries(prompt_cache)
         except Exception:
-            pass
+            has_recurrent = False
+        use_one_copy = one_copy_store(rt)
         if want_prompt_storage and session_bank is not None and bank_key_ids is not None:
             try:
+                if use_one_copy:
+                    # One-copy store: bank a live-reference lease plus a prompt-end
+                    # recurrent anchor instead of lazy snapshot views that would
+                    # pin the backing Metal buffer and force private_copy on decode.
+                    bank_fields = prompt_lease_fields(
+                        prompt_cache,
+                        committed_mtp_cache=None,
+                        hidden=None,
+                        prompt_len=len(prompt_ids),
+                        boundaries=list(prompt_gdn_boundaries),
+                        runtime=rt,
+                        resumed_at=int(restored_length),
+                        lease_point=(
+                            lease_back.anchor
+                            if lease_back is not None and int(restored_length) < len(prompt_ids)
+                            else None
+                        ),
+                    )
+                    if has_recurrent:
+                        end_rec = next(
+                            (
+                                rec
+                                for rec in reversed(bank_fields.get("gdn_boundaries") or ())
+                                if int(rec[0]) == len(prompt_ids)
+                            ),
+                            None,
+                        )
+                        if end_rec is not None:
+                            _record_prompt_end_boundary(end_rec)
+                else:
+                    if has_recurrent:
+                        _record_prompt_end_boundary(
+                            (len(prompt_ids), snapshot_untrimmable_cache(prompt_cache), None)
+                        )
+                    bank_fields = {
+                        "keep_live_ref": False,
+                        "gdn_boundaries": list(prompt_gdn_boundaries),
+                    }
                 bank_prompt_cache = _demote_tiered_rot_kv_cache_for_bank(prompt_cache)
                 if bank_prompt_cache is not None:
+                    if (
+                        bank_prompt_cache is not prompt_cache
+                        and bank_fields.get("keep_live_ref")
+                    ):
+                        bank_fields = dict(bank_fields, keep_live_ref=False)
                     put_entry = session_bank.put(
                         runtime=rt,
                         token_ids=list(bank_key_ids),
@@ -14898,18 +14998,25 @@ def _maybe_generate_block_draft(
                         logits=prompt_last_logits.reshape(1, -1),
                         hidden=None,
                         hidden_variant=base_hidden_variant,
-                        keep_live_ref=False,
                         session_id=session_id,
                         template_hash=session_template_hash,
                         mtp_history_policy=effective_history_policy,
                         draft_head_identity=session_draft_head_identity,
                         policy_fingerprint=session_policy_fingerprint,
                         snapshot_epoch=len(prompt_ids),
-                        gdn_boundaries=list(prompt_gdn_boundaries),
+                        **bank_fields,
                     )
                     prompt_snapshot_stored = put_entry is not None
             except Exception:
                 prompt_snapshot_stored = False
+        if has_recurrent:
+            try:
+                if not any(int(r[0]) == len(prompt_ids) for r in prompt_gdn_boundaries):
+                    _record_prompt_end_boundary(
+                        (len(prompt_ids), snapshot_untrimmable_cache(prompt_cache), None)
+                    )
+            except Exception:
+                pass
 
     def _on_prompt_ring_ready(ring: Any) -> None:
         if (
@@ -14935,28 +15042,47 @@ def _maybe_generate_block_draft(
         _bd_boundary_kwargs["gdn_boundary_edges"] = _bd_boundary_edges
     _bd_gdn_wide_before = _snapshot_gdn_wide_recurrence()
     _bd_pf_custom_before = _snapshot_prefill_custom_kernels()
-    bd = generate_block_draft(
-        rt,
-        prompt_ids,
-        drafter_rt=drafter_rt,
-        sampler=sampler,
-        max_tokens=max_tokens,
-        seed=seed,
-        stop_token_ids=effective_stops,
-        token_callback=token_callback,
-        vision_splice=vision_splice,
-        smode_session=smode_session,
-        restored_cache=restored_cache,
-        restored_length=restored_length,
-        restored_logits=restored_logits,
-        restored_ring=restored_ring,
-        abort_check=abort_check,
-        capture_final_state=want_final_state,
-        final_state_out=final_state_sink if want_final_state else None,
-        on_prompt_prefilled=_on_prompt_prefilled if want_prompt_prefill_hook else None,
-        on_prompt_ring_ready=_on_prompt_ring_ready if want_prompt_storage else None,
-        **_bd_boundary_kwargs,
-    )
+    try:
+        bd = generate_block_draft(
+            rt,
+            prompt_ids,
+            drafter_rt=drafter_rt,
+            sampler=sampler,
+            max_tokens=max_tokens,
+            seed=seed,
+            stop_token_ids=effective_stops,
+            token_callback=token_callback,
+            vision_splice=vision_splice,
+            smode_session=smode_session,
+            restored_cache=restored_cache,
+            restored_length=restored_length,
+            restored_logits=restored_logits,
+            restored_ring=restored_ring,
+            abort_check=abort_check,
+            capture_final_state=want_final_state,
+            final_state_out=final_state_sink if want_final_state else None,
+            on_prompt_prefilled=_on_prompt_prefilled if want_prompt_prefill_hook else None,
+            on_prompt_ring_ready=(
+                _on_prompt_ring_ready
+                if (want_prompt_storage and prompt_suffix_tokens > 0)
+                else None
+            ),
+            **_bd_boundary_kwargs,
+        )
+    except BaseException:
+        if lease_back is not None and not prompt_snapshot_stored:
+            try:
+                lease_back.give_back()
+            except Exception:
+                pass
+        raise
+
+    if lease_back is not None and not prompt_snapshot_stored:
+        try:
+            lease_back.give_back()
+        except Exception:
+            pass
+    lease_back = None
 
     final_state: GenerationFinalState | None = None
     if (
@@ -17022,7 +17148,7 @@ def generate_mtpk(
             lane="gemma4_assistant",
         )
 
-    if not rt.mtp_enabled:
+    if not rt.mtp_enabled and not getattr(rt, "_mtplx_mtp_deferred_for_block_drafter", False):
         raise RuntimeError("generate_mtpk requires an MTP-enabled runtime")
     if getattr(rt, "backend_id", None) == "inkling2_loop":
         from .models.inkling.generation import generate
@@ -17096,6 +17222,12 @@ def generate_mtpk(
     if _block_draft_mtp_out is not None:
         _attach_dispatch_totals_to_output(_block_draft_mtp_out, _mtp_dispatch_before)
         return _block_draft_mtp_out
+    if not rt.mtp_enabled:
+        _lazy_mtp_loader = getattr(rt, "_mtplx_load_deferred_mtp", None)
+        if callable(_lazy_mtp_loader):
+            _lazy_mtp_loader()
+        if not rt.mtp_enabled:
+            raise RuntimeError("generate_mtpk requires an MTP-enabled runtime")
     # FR-Spec legacy lane (2026-08-25): when the pruned draft head is swapped
     # in globally (MTPLX_FRSPEC_LEGACY), sampled draft ids are LOCAL rows of
     # the shortlist. They are remapped to full-vocab ids at the single draft
