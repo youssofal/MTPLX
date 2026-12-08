@@ -78,11 +78,15 @@ _ENGAGED: set[str] = set()
 
 _SOURCE = r"""
     const uint lane = thread_position_in_threadgroup.x;
+    const int b = int(threadgroup_position_in_grid.y);
     threadgroup T normed_row[D];
     const int block_index = block[0];
     // The bank's capacity is read from its shape, so one build serves every
-    // bank size.
-    const int blk = min(block_index, int(pooled_shape[1]) - 1);
+    // bank size.  When NUM_BLOCKS > 1, one simdgroup per y-group covers each
+    // consecutive slot starting at clamp(block_index, 0, cap - NUM_BLOCKS).
+    const int cap = int(pooled_shape[1]);
+    const int base = max(0, min(block_index, cap - NUM_BLOCKS));
+    const int blk = base + b;
     const int start = blk * RATIO;
 
     // The block's mean, per value, then its sum of squares in lane order.
@@ -121,7 +125,8 @@ _SOURCE = r"""
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const float position = float(start + delta[0]);
-    const bool completed = nb_total[0] > block_index;
+    const int eff_idx = (blk == cap - 1) ? max(block_index, blk) : blk;
+    const bool completed = (eff_idx >= block_index) && (nb_total[0] > eff_idx);
     for (uint i = 0; i < 4u; ++i) {
         const uint d = lane * 4u + i;
         T value = normed_row[d];
@@ -137,40 +142,44 @@ _SOURCE = r"""
 #endif
             // First half: x1 * cos + (-x2) * sin; second: x2 * cos + x1 * sin.
             const float a = float(normed_row[d]);
-            const float b = d < HALF ? float(-normed_row[d + HALF]) : float(normed_row[j]);
+            const float b_val = d < HALF ? float(-normed_row[d + HALF]) : float(normed_row[j]);
 #if POOL_ROTATION == 1
-            const float rotated = metal::fma(a, c, b * s);
+            const float rotated = metal::fma(a, c, b_val * s);
 #elif POOL_ROTATION == 2
-            const float rotated = metal::fma(b, s, a * c);
+            const float rotated = metal::fma(b_val, s, a * c);
 #else
             const float cos_part = a * c;
-            const float sin_part = b * s;
+            const float sin_part = b_val * s;
             const float rotated = cos_part + sin_part;
 #endif
             value = static_cast<T>(rotated);
         }
-        row[d] = completed ? value : pooled[(size_t)blk * D + d];
+        row[(size_t)b * D + d] = completed ? value : pooled[(size_t)blk * D + d];
     }
 """
 
 
-#: Launch cut ``qsa_pooled_inplace``: the row of a block that is known at
-#: trace time to complete (every block a window of ``ratio`` rows or more
-#: fills).  The select always takes the new row there, so this form does not
-#: read the bank at all: no old row, and the capacity comes as a scalar.  The
-#: bank then has one reader in the step, its own ``slice_update``, and MLX
-#: writes the row into it in place instead of copying the whole bank first
-#: (it does not write into a buffer an earlier launch of the same command
-#: buffer read).  Each edit must apply exactly once.
+#: Launch cut ``qsa_pooled_inplace``: the row(s) of block(s) known at trace time
+#: to complete (every block a window of ``num_blocks * ratio`` rows fills).
+#: The select always takes the new row there, so this form does not read the
+#: bank at all: no old row, and the capacity comes as a scalar.  The bank then
+#: has one reader in the step, its own ``slice_update``, and MLX writes the
+#: row(s) into it in place instead of copying the whole bank first (it does not
+#: write into a buffer an earlier launch of the same command buffer read).
+#: Each edit must apply exactly once.
 _ALWAYS_EDITS = (
     (
-        "const int blk = min(block_index, int(pooled_shape[1]) - 1);",
-        "const int blk = min(block_index, capacity[0] - 1);",
+        "const int cap = int(pooled_shape[1]);",
+        "const int cap = capacity[0];",
     ),
-    ("    const bool completed = nb_total[0] > block_index;\n", ""),
     (
-        "row[d] = completed ? value : pooled[(size_t)blk * D + d];",
-        "row[d] = value;",
+        "    const int eff_idx = (blk == cap - 1) ? max(block_index, blk) : blk;\n"
+        "    const bool completed = (eff_idx >= block_index) && (nb_total[0] > eff_idx);\n",
+        "",
+    ),
+    (
+        "row[(size_t)b * D + d] = completed ? value : pooled[(size_t)blk * D + d];",
+        "row[(size_t)b * D + d] = value;",
     ),
 )
 
@@ -195,11 +204,14 @@ def _kernel(
     sum_spelling: int,
     rotation: int,
     always: bool = False,
+    num_blocks: int = 1,
 ):
+    nb = max(1, int(num_blocks))
     header = (
         f"#define D {int(head_dim)}u\n"
         f"#define HALF {int(half)}u\n"
         f"#define RATIO {int(ratio)}\n"
+        f"#define NUM_BLOCKS {nb}\n"
         f"#define MEAN_SCALE {1.0 / int(ratio)!r}f\n"
         f"#define NORM_EPS {float(np.float32(eps))!r}f\n"
         f"#define POOL_AMP {1 if amp else 0}\n"
@@ -212,10 +224,11 @@ def _kernel(
         inputs = ["raw", "pooled", "block", "nb_total", "delta", "gamma", "inv_freq"]
     if amp:
         inputs.append("amp")
+    blk_tag = f"_b{nb}" if nb > 1 else ""
     return mx.fast.metal_kernel(
         name=(
             f"mtplx_qsa_pooled_row_{dtype_name}_d{head_dim}_h{half}_r{ratio}"
-            f"_s{sum_spelling}_o{rotation}{'_amp' if amp else ''}{'_w' if always else ''}"
+            f"_s{sum_spelling}_o{rotation}{'_amp' if amp else ''}{'_w' if always else ''}{blk_tag}"
         ),
         input_names=inputs,
         output_names=["row"],
@@ -246,24 +259,27 @@ def pooled_row(
     amplitude: float = 1.0,
     spelling: Optional[tuple[int, int]] = None,
     always: bool = False,
+    num_blocks: int = 1,
 ) -> mx.array:
-    """The ``[1, 1, head_dim]`` row the stock update writes at ``min(block,
-    capacity - 1)``: the pooled, normed, rotated block when ``nb_total >
-    block``, else the bank's own row there.
+    """The ``[1, num_blocks, head_dim]`` row slice the stock update writes at
+    ``max(0, min(block, capacity - num_blocks))``: each pooled, normed, rotated
+    block when completed, else the bank's own row there.
 
-    ``always`` is for a block the caller knows completes (``nb_total > block``
-    for every offset): the same row, computed without reading ``pooled``, whose
-    shape and dtype are all that is used of it.
+    ``always`` is for blocks the caller knows all complete
+    (``nb_total >= block + num_blocks`` for every offset): the same rows,
+    computed without reading ``pooled``, whose shape and dtype are all that is
+    used of it.
     """
 
     if spelling is None:
         spelling = _STATE["spelling"] or (0, 0)
+    nb = max(1, int(num_blocks))
     head_dim = int(pooled.shape[-1])
     half = int(inv_freq.shape[-1])
     amp = float(amplitude) != 1.0
     kernel = _kernel(
         str(pooled.dtype).split(".")[-1], head_dim, half, int(ratio),
-        float(eps), amp, int(spelling[0]), int(spelling[1]), bool(always),
+        float(eps), amp, int(spelling[0]), int(spelling[1]), bool(always), nb,
     )
     frequencies = inv_freq.astype(mx.float32) if inv_freq.dtype != mx.float32 else inv_freq
     if always:
@@ -290,9 +306,9 @@ def pooled_row(
     (row,) = kernel(
         inputs=inputs,
         template=[("T", pooled.dtype)],
-        grid=(_LANES, 1, 1),
+        grid=(_LANES, nb, 1),
         threadgroup=(_LANES, 1, 1),
-        output_shapes=[(1, 1, head_dim)],
+        output_shapes=[(1, nb, head_dim)],
         output_dtypes=[pooled.dtype],
     )
     return row
@@ -360,15 +376,32 @@ class _ProbeBank:
         self.rope_delta = delta
 
 
-def _probe_update(indexer: Any, raw_keys, pooled, offset, total, rows, delta) -> mx.array:
+def _probe_update(
+    indexer: Any,
+    raw_keys,
+    pooled,
+    offset,
+    total,
+    rows,
+    delta,
+    *,
+    compiled_cache: Optional[dict[tuple[int, Any], Any]] = None,
+) -> mx.array:
     from mtplx.compile_state import compiled_step_body
 
-    def update(raw_keys, pooled, offset, total):
-        bank = _ProbeBank(raw_keys, pooled, offset, rows, delta)
-        return indexer._extend_pooled_fixed(bank, total)
+    cache_key = (int(rows), delta)
+    fn = compiled_cache.get(cache_key) if compiled_cache is not None else None
+    if fn is None:
+        def update(raw_keys, pooled, offset, total):
+            bank = _ProbeBank(raw_keys, pooled, offset, rows, delta)
+            return indexer._extend_pooled_fixed(bank, total)
+
+        fn = mx.compile(update)
+        if compiled_cache is not None:
+            compiled_cache[cache_key] = fn
 
     with compiled_step_body():
-        return mx.compile(update)(raw_keys, pooled, offset, total)
+        return fn(raw_keys, pooled, offset, total)
 
 
 def _bits(a: mx.array) -> np.ndarray:
@@ -378,9 +411,10 @@ def _bits(a: mx.array) -> np.ndarray:
 
 
 def _probe_cases(indexer: Any, dtype, seed: int):
-    """Banks and positions: inside a block, the last row of a block, the first
-    row of the next, a window crossing a boundary, with and without a rotary
-    delta; values with a wide exponent range."""
+    """Banks and positions: single-row select outcomes plus multi-block verify
+    widths M=4, 8, 12, 16 across all ``offset % ratio`` phases and bank-tail
+    boundaries, partial multi-block windows, with and without a rotary delta;
+    values with a wide exponent range."""
 
     head_dim, ratio = int(indexer.head_dim), int(indexer.ratio)
     blocks = 96
@@ -391,8 +425,22 @@ def _probe_cases(indexer: Any, dtype, seed: int):
     ).astype(dtype)
     pooled = mx.random.normal((1, blocks, head_dim), key=keys[2]).astype(dtype)
     mx.eval(raw, pooled)
+    pairs: list[tuple[int, int]] = [
+        (37 * ratio + 1, 1),
+        (40 * ratio - 1, 1),
+    ]
+    for width in (4, 8, 12, 16):
+        base_blk = 40 + width
+        for phase in range(ratio):
+            pairs.append((base_blk * ratio + phase, width))
+        pairs.append((blocks * ratio - width, width))
+    # Partial multi-block width (max_new > rows // ratio, exercises always=False).
+    if ratio >= 2:
+        partial = ratio + max(1, ratio // 2)
+        pairs.append((51 * ratio, partial))
+        pairs.append((51 * ratio + (ratio - 1), partial))
     cases = []
-    for offset, rows in ((37 * ratio + 1, 1), (40 * ratio - 1, 1), (40 * ratio, 4), (51 * ratio - 2, 4), (63 * ratio - 4, 4), (blocks * ratio - 4, 4)):
+    for offset, rows in pairs:
         for delta in (None, 7):
             cases.append((raw, pooled, offset, rows, delta))
     return cases
@@ -454,15 +502,20 @@ def install(model: Any, *, dtype=None) -> dict:
     )
     candidates = [(s, r) for s in SUMS for r in ROTATIONS]
     differing: dict[tuple[int, int], int] = {}
+    stage_case_counts: list[int] = []
     for stage, owner, stage_dtype, stage_geometry in stages:
         cases = _probe_cases(owner, stage_dtype, 20260929)
+        stage_case_counts.append(len(cases))
         wants = []
+        stock_cache: dict[tuple[int, Any], Any] = {}
         try:
             _STATE.update(installed=False, geometry=stage_geometry)
             for raw, pooled, offset, rows, delta in cases:
                 off = mx.array(offset, dtype=mx.int32)
                 tot = mx.array(offset + rows, dtype=mx.int32)
-                want = _probe_update(owner, raw, pooled, off, tot, rows, delta)
+                want = _probe_update(
+                    owner, raw, pooled, off, tot, rows, delta, compiled_cache=stock_cache
+                )
                 mx.eval(want)
                 wants.append(_bits(want))
         except Exception as exc:  # the stock update itself failed: leave it alone
@@ -471,13 +524,16 @@ def install(model: Any, *, dtype=None) -> dict:
         matching = []
         for spelling in candidates:
             _STATE.update(spelling=spelling, installed=True, probing=True)
+            fused_cache: dict[tuple[int, Any], Any] = {}
             wrong = 0
             try:
                 for (raw, pooled, offset, rows, delta), want in zip(cases, wants):
                     _COUNTS["probe_cases"] += 1
                     off = mx.array(offset, dtype=mx.int32)
                     tot = mx.array(offset + rows, dtype=mx.int32)
-                    got = _probe_update(owner, raw, pooled, off, tot, rows, delta)
+                    got = _probe_update(
+                        owner, raw, pooled, off, tot, rows, delta, compiled_cache=fused_cache
+                    )
                     mx.eval(got)
                     wrong += int(np.count_nonzero(_bits(got) != want))
             except Exception as exc:  # a build failure or a refused dispatch
@@ -501,8 +557,9 @@ def install(model: Any, *, dtype=None) -> dict:
     _STATE.update(installed=True, spelling=chosen, geometry=geometry, disabled_reason=None)
     report["float32_differing_values"] = {f"{s}/{r}": n for (s, r), n in differing.items()}
     others = [n for spelling, n in differing.items() if spelling != chosen]
+    n_f32, n_bank = stage_case_counts[0], stage_case_counts[1]
     print(
-        f"[mtplx] QSA pooled-key row on: 12 float32 and 12 {stages[1][0]} probe cases bit-equal to the "
+        f"[mtplx] QSA pooled-key row on: {n_f32} float32 and {n_bank} {stages[1][0]} probe cases bit-equal to the "
         f"compiled stock update (sum {SUMS[chosen[0]]}, rotation {ROTATIONS[chosen[1]]}; the other spellings "
         f"differ on {min(others) if others else 0} to {max(others) if others else 0} float32 values)",
         flush=True,
@@ -590,13 +647,45 @@ def _inplace_probe() -> Optional[str]:
             bank = mx.random.normal((1, capacity_blocks, head_dim), key=keys[1]).astype(dtype)
             gamma = (1.0 + 0.1 * mx.random.normal((head_dim,), key=keys[2])).astype(dtype)
             for spelling in ((0, 0), (0, 1), (0, 2), (1, 0)):
-                for block, delta in ((0, 0), (3, 0), (capacity_blocks - 1, 0), (5, -12), (capacity_blocks + 2, 7)):
-                    common = dict(ratio=ratio, eps=1e-6, amplitude=1.0, spelling=spelling)
-                    want = pooled_row(raw, bank, block, block + 1, delta, gamma, inv_freq, **common)
-                    got = pooled_row(raw, bank, block, block + 1, delta, gamma, inv_freq, always=True, **common)
-                    mx.eval(want, got)
-                    if not launch_cuts.bits_equal(want, got):
-                        return f"row differs at block {block}, delta {delta}, {capacity_blocks} blocks, spelling {spelling}, {dtype}"
+                for num_blocks in (1, 2, 3, 4):
+                    if capacity_blocks < num_blocks:
+                        continue
+                    test_pts = [
+                        (0, 0),
+                        (min(3, capacity_blocks - num_blocks), 0),
+                        (capacity_blocks - num_blocks, 0),
+                        (min(5, capacity_blocks - num_blocks), -12),
+                    ]
+                    if num_blocks == 1:
+                        test_pts.append((capacity_blocks + 2, 7))
+                    for block, delta in test_pts:
+                        common = dict(
+                            ratio=ratio,
+                            eps=1e-6,
+                            amplitude=1.0,
+                            spelling=spelling,
+                            num_blocks=num_blocks,
+                        )
+                        want = pooled_row(
+                            raw, bank, block, block + num_blocks, delta, gamma, inv_freq, **common
+                        )
+                        got = pooled_row(
+                            raw,
+                            bank,
+                            block,
+                            block + num_blocks,
+                            delta,
+                            gamma,
+                            inv_freq,
+                            always=True,
+                            **common,
+                        )
+                        mx.eval(want, got)
+                        if not launch_cuts.bits_equal(want, got):
+                            return (
+                                f"row differs at block {block}, num_blocks {num_blocks}, "
+                                f"delta {delta}, {capacity_blocks} blocks, spelling {spelling}, {dtype}"
+                            )
     return None
 
 

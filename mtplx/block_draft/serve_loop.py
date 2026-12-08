@@ -1675,6 +1675,99 @@ def _resolve_ple_layer_prev_np(
     return np.full((bsz, ctx_len), int(ple_emb.eos_id), dtype=np.int64)
 
 
+_SSD_ASYNC_OVERLAP_ENV = "MTPLX_BLOCK_DRAFT_SSD_ASYNC_OVERLAP"
+_PLE_STAGE_POOL_MAX_KEYS = 16
+_PLE_STAGE_POOL_SLOTS = 2
+
+
+def _native_ssd_direct_eligible(
+    sidecar: Any,
+    native_ssd: Any,
+    *,
+    bits: int,
+    flat_size: int,
+    src_tag: str,
+    tgt_dt: mx.Dtype | None,
+    require_async: bool = False,
+) -> tuple[mx.Dtype, str] | None:
+    """Return ``(eff_dt, dt_str)`` when zero-copy ``PleSsdTable`` NEON dequant applies.
+
+    Preserves the legacy ``_rows_matrices`` fallback when Python hot cache is active
+    and ``native_ssd`` lacks the C++ ``HotRowCache`` (``hot_cache_slots == 0``), while
+    unlocking zero-copy C++ gather/dequant on real ``PleSsdTable`` instances with an
+    active C++ hot cache.
+    """
+    if native_ssd is None or getattr(native_ssd, "closed", False):
+        return None
+    if getattr(sidecar, "_use_segmented_gather", False):
+        return None
+    if bits not in (0, 2, 4, 8):
+        return None
+    if bits == 0 and src_tag not in ("BF16", "F16"):
+        return None
+    if not (0 <= int(flat_size) <= 512):
+        return None
+    hot_ok = (
+        getattr(sidecar, "_flat_hot", None) is None
+        and not getattr(sidecar, "_hot_cap_rows", 0)
+    ) or int(getattr(native_ssd, "hot_cache_slots", 0) or 0) > 0
+    if not hot_ok:
+        return None
+    if require_async:
+        if int(flat_size) == 0:
+            return None
+        if not (
+            callable(getattr(native_ssd, "stage_async", None))
+            and callable(getattr(native_ssd, "join", None))
+            and int(getattr(native_ssd, "dim", 0) or 0) > 0
+        ):
+            return None
+    elif not callable(getattr(native_ssd, "gather_dequant_mlx_sync", None)):
+        return None
+    src_dt = mx.bfloat16 if src_tag == "BF16" else mx.float16
+    eff_dt = src_dt if tgt_dt is None else tgt_dt
+    dt_str = (
+        "bfloat16"
+        if eff_dt == mx.bfloat16
+        else ("float16" if eff_dt == mx.float16 else None)
+    )
+    if dt_str is None:
+        return None
+    return eff_dt, dt_str
+
+
+def _acquire_ple_stage_buf(
+    pool: dict[tuple[Any, ...], list[mx.array]],
+    key: tuple[Any, ...],
+    shape: tuple[int, ...],
+    dtype: mx.Dtype,
+) -> mx.array:
+    """Pop a retired pre-allocated unified Metal buffer or allocate one on CPU stream."""
+    free = pool.get(key)
+    while free:
+        cand = free.pop()
+        if cand.shape == shape and cand.dtype == dtype:
+            return cand
+    buf = mx.zeros(shape, dtype=dtype, stream=mx.cpu)
+    mx.eval(buf)
+    return buf
+
+
+def _release_ple_stage_buf(
+    pool: dict[tuple[Any, ...], list[mx.array]],
+    key: tuple[Any, ...],
+    buf: mx.array,
+) -> None:
+    """Return a unified Metal staging buffer only after GPU/GCD readers completed."""
+    free = pool.get(key)
+    if free is None:
+        if len(pool) >= _PLE_STAGE_POOL_MAX_KEYS:
+            pool.pop(next(iter(pool)))
+        pool[key] = [buf]
+    elif len(free) < _PLE_STAGE_POOL_SLOTS:
+        free.append(buf)
+
+
 def _prepare_qwen4_ple_aux_for_layer(
     text_model: Any,
     layer_index: int,
@@ -1744,35 +1837,32 @@ def _prepare_qwen4_ple_aux_for_layer(
     src_tag = _sidecar_src_tag(sidecar, bits)
     tgt_dt = _ple_layer_target_dtype(text_model, ple, out_dtype)
     native_ssd = getattr(sidecar, "_native_ssd", None)
-    if (
-        native_ssd is not None
-        and not getattr(sidecar, "_use_segmented_gather", False)
-        and getattr(sidecar, "_flat_hot", None) is None
-        and not getattr(sidecar, "_hot_cap_rows", 0)
-        and bits in (2, 4, 8)
-        and int(flat.size) <= 512
-        and not getattr(native_ssd, "closed", False)
-        and callable(getattr(native_ssd, "gather_dequant_mlx_sync", None))
-    ):
-        src_dt = mx.bfloat16 if src_tag == "BF16" else mx.float16
-        eff_dt = src_dt if tgt_dt is None else tgt_dt
-        dt_str = (
-            "bfloat16"
-            if eff_dt == mx.bfloat16
-            else ("float16" if eff_dt == mx.float16 else None)
-        )
-        if dt_str is not None:
-            flat_c = np.ascontiguousarray(flat, dtype=np.int64)
-            arr = native_ssd.gather_dequant_mlx_sync(flat_c, dt_str)
-            if hasattr(sidecar, "native_gathers"):
-                try:
-                    sidecar.native_gathers += 1
-                except Exception:
-                    pass
-            with mx.stream(mx.cpu):
-                emb = arr.reshape(B, S, -1)
-            mx.eval(emb)
-            return emb
+    direct = _native_ssd_direct_eligible(
+        sidecar,
+        native_ssd,
+        bits=bits,
+        flat_size=int(flat.size),
+        src_tag=src_tag,
+        tgt_dt=tgt_dt,
+        require_async=False,
+    )
+    if direct is not None:
+        _eff_dt, dt_str = direct
+        if getattr(sidecar, "_verify_revision_on_gather", False):
+            seg_table = getattr(sidecar, "_segmented_table", None)
+            if seg_table is not None:
+                seg_table.verify_revisions()
+        flat_c = np.ascontiguousarray(flat, dtype=np.int64)
+        arr = native_ssd.gather_dequant_mlx_sync(flat_c, dt_str)
+        if hasattr(sidecar, "native_gathers"):
+            try:
+                sidecar.native_gathers += 1
+            except Exception:
+                pass
+        with mx.stream(mx.cpu):
+            emb = arr.reshape(B, S, -1)
+        mx.eval(emb)
+        return emb
     names = ("weight",) if bits == 0 else ("weight", "scales", "biases")
     if not getattr(sidecar, "_use_segmented_gather", False) and hasattr(
         sidecar, "_rows_matrices"
@@ -2609,6 +2699,16 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         self._ple_eos_id: int = 0
         self._last_verify_block_tokens: list[int] | None = None
         self.ple_anchor_prefetches: int = 0
+        self.ple_async_overlaps: int = 0
+        self._ple_stage_pool: dict[tuple[Any, ...], list[mx.array]] = {}
+        self._ple_anchor_pool: dict[tuple[Any, ...], list[mx.array]] = {}
+        self._pending_ple_anchor: list[tuple[Any, Any, tuple[Any, ...], mx.array]] = []
+        self._pending_ple_aux_job: tuple[
+            tuple[int, ...],
+            bytes,
+            tuple[tuple[int, ...], ...],
+            list[tuple[tuple[int, ...], Any, Any, Any, tuple[Any, ...], mx.array]],
+        ] | None = None
         if self._has_ssd_ple:
             try:
                 ssd_idxs = _ssd_ple_layer_indices(self.text_model)
@@ -2707,26 +2807,226 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             self._ple_arange_cache[n] = arr
         return arr
 
+    def _drain_ple_anchor(self) -> None:
+        """Join any in-flight anchor ``stage_async`` tasks and recycle their staging buffers."""
+        pending = self._pending_ple_anchor
+        if not pending:
+            return
+        self._pending_ple_anchor = []
+        for native_ssd, nh, pool_key, buf in pending:
+            ok = False
+            try:
+                native_ssd.join(nh)
+                ok = True
+            except Exception:
+                pass
+            if ok:
+                _release_ple_stage_buf(self._ple_anchor_pool, pool_key, buf)
+
+    def cancel_pending_ple_aux(self) -> None:
+        """Drain and discard all in-flight SSD n-gram async tasks (zero UAF/aliasing)."""
+        job = self._pending_ple_aux_job
+        self._pending_ple_aux_job = None
+        if job is not None:
+            _toks, _prev_b, _groups, items = job
+            for _grp, _sidecar, native_ssd, nh, pool_key, buf in items:
+                ok = False
+                try:
+                    native_ssd.join(nh)
+                    ok = True
+                except Exception:
+                    pass
+                if ok:
+                    _release_ple_stage_buf(self._ple_stage_pool, pool_key, buf)
+        self._drain_ple_anchor()
+
+    def start_ple_aux_async(self, block_tokens: Sequence[int]) -> bool:
+        """Kick non-blocking ``PleSsdTable.stage_async`` for ``block_tokens`` into pre-allocated
+        unified Metal buffers right after drafter ``propose`` returns.
+
+        Overlaps NVMe ``pread`` + NEON dequantization with host accept-arg build and
+        verify-input setup before ``block_draft.verify`` submits.
+        """
+        self.cancel_pending_ple_aux()
+        if (
+            not self._has_ssd_ple
+            or self._ple_host_hist is None
+            or not _env_flag(_SSD_ASYNC_OVERLAP_ENV, default=True)
+        ):
+            return False
+        tok_tuple = tuple(int(t) for t in block_tokens)
+        if not tok_tuple:
+            return False
+        groups = _ssd_ple_layer_groups(
+            self.text_model, out_dtype=self._target_stream_dtype
+        )
+        if not groups:
+            return False
+        from ..kernels.ple_fast_decode import (
+            _embedding_host_consts,
+            _sidecar_src_tag,
+            fast_ngram_rows_np,
+        )
+
+        ids_np = np.asarray([tok_tuple], dtype=np.int64)
+        bsz, seq_len = 1, len(tok_tuple)
+        prev_np = np.asarray(self._ple_host_hist, dtype=np.int64)
+        if prev_np.ndim == 1:
+            prev_np = prev_np.reshape(1, -1)
+        prev_bytes = prev_np.tobytes()
+        launched: list[tuple[tuple[int, ...], Any, Any, Any, tuple[Any, ...], mx.array]] = []
+        try:
+            for grp in groups:
+                rep_idx = grp[0]
+                ple = self.inner.layers[rep_idx].ple
+                ple_emb = ple.ple_embedding
+                sidecar = getattr(ple_emb.ngram_embedding, "_sidecar", None)
+                if sidecar is None or int(prev_np.shape[0]) != bsz or int(prev_np.shape[1]) != int(ple_emb.context_len):
+                    raise TypeError("ineligible_group")
+                bits = int(sidecar.bits)
+                src_tag = _sidecar_src_tag(sidecar, bits)
+                tgt_dt = _ple_layer_target_dtype(
+                    self.text_model, ple, self._target_stream_dtype
+                )
+                native_ssd = getattr(sidecar, "_native_ssd", None)
+                n_heads = int(
+                    getattr(ple_emb, "ngram_heads", 0)
+                    or (int(ple_emb.ngram_size) - 1) * int(ple_emb.heads_per_ngram)
+                )
+                est_rows = bsz * seq_len * n_heads
+                direct = _native_ssd_direct_eligible(
+                    sidecar,
+                    native_ssd,
+                    bits=bits,
+                    flat_size=est_rows,
+                    src_tag=src_tag,
+                    tgt_dt=tgt_dt,
+                    require_async=True,
+                )
+                if direct is None:
+                    raise TypeError("ineligible_native_async")
+                if getattr(sidecar, "_verify_revision_on_gather", False):
+                    seg_table = getattr(sidecar, "_segmented_table", None)
+                    if seg_table is not None:
+                        seg_table.verify_revisions()
+                eff_dt, dt_str = direct
+                row_dim = int(native_ssd.dim)
+                mult_t, sizes, offs = _embedding_host_consts(ple_emb)
+                rows, _new_hist = fast_ngram_rows_np(
+                    ids_np,
+                    prev_np,
+                    mult=mult_t,
+                    sizes=sizes,
+                    offs=offs,
+                    eos=int(ple_emb.eos_id),
+                    ngram_size=int(ple_emb.ngram_size),
+                    heads_per_ngram=int(ple_emb.heads_per_ngram),
+                )
+                flat_c = np.ascontiguousarray(rows.reshape(-1), dtype=np.int64)
+                if int(flat_c.size) != est_rows:
+                    raise TypeError("unexpected_row_count")
+                shape = (bsz, seq_len, n_heads * row_dim)
+                pool_key = (rep_idx, shape, dt_str)
+                buf = _acquire_ple_stage_buf(self._ple_stage_pool, pool_key, shape, eff_dt)
+                nh = native_ssd.stage_async(
+                    flat_c, dequant=True, out_dtype=dt_str, out=buf
+                )
+                launched.append((grp, sidecar, native_ssd, nh, pool_key, buf))
+        except Exception:
+            for _grp, _sidecar, n_ssd, nh, pkey, buf in launched:
+                ok = False
+                try:
+                    n_ssd.join(nh)
+                    ok = True
+                except Exception:
+                    pass
+                if ok:
+                    _release_ple_stage_buf(self._ple_stage_pool, pkey, buf)
+            return False
+        self._pending_ple_aux_job = (tok_tuple, prev_bytes, groups, launched)
+        return True
+
+    def _consume_ple_aux_async(
+        self,
+        block_tokens: Sequence[int] | None,
+    ) -> tuple[
+        tuple[tuple[int, ...], ...],
+        list[mx.array],
+        list[tuple[tuple[Any, ...], mx.array]],
+    ] | None:
+        """Join the pending async PLE job if its tokens and history match verbatim."""
+        job = self._pending_ple_aux_job
+        if job is None:
+            return None
+        self._pending_ple_aux_job = None
+        tok_tuple, prev_bytes, groups, items = job
+        cur_prev = self._ple_host_hist
+        matched = (
+            block_tokens is not None
+            and cur_prev is not None
+            and tuple(int(t) for t in block_tokens) == tok_tuple
+            and np.asarray(cur_prev, dtype=np.int64).reshape(1, -1).tobytes() == prev_bytes
+        )
+        if not matched:
+            for _grp, _sidecar, n_ssd, nh, pkey, buf in items:
+                ok = False
+                try:
+                    n_ssd.join(nh)
+                    ok = True
+                except Exception:
+                    pass
+                if ok:
+                    _release_ple_stage_buf(self._ple_stage_pool, pkey, buf)
+            return None
+        aux_args: list[mx.array] = []
+        release_slots: list[tuple[tuple[Any, ...], mx.array]] = []
+        first_err: BaseException | None = None
+        for _grp, sidecar, n_ssd, nh, pkey, buf in items:
+            try:
+                out = n_ssd.join(nh)
+                if hasattr(sidecar, "native_gathers"):
+                    try:
+                        sidecar.native_gathers += 1
+                    except Exception:
+                        pass
+                arr = out if isinstance(out, mx.array) else buf
+                aux_args.append(arr)
+                release_slots.append((pkey, arr))
+            except BaseException as exc:
+                if first_err is None:
+                    first_err = exc
+        if first_err is not None:
+            for pkey, arr in release_slots:
+                _release_ple_stage_buf(self._ple_stage_pool, pkey, arr)
+            raise first_err
+        self.ple_async_overlaps += 1
+        return groups, aux_args, release_slots
+
     def prefetch_ple_anchor(self, anchor: int) -> int:
         """Issue non-blocking SSD prefetch for ``anchor``'s n-gram rows before drafter propose."""
 
+        self._drain_ple_anchor()
         if not self._has_ssd_ple or self._ple_host_hist is None:
             return 0
         try:
             from ..kernels.ple_fast_decode import (
                 _embedding_host_consts,
+                _sidecar_src_tag,
                 fast_ngram_rows_np,
             )
 
             groups = _ssd_ple_layer_groups(
                 self.text_model, out_dtype=self._target_stream_dtype
             )
+            use_async = _env_flag(_SSD_ASYNC_OVERLAP_ENV, default=True)
             total_started = 0
             anchor_arr = np.asarray([[int(anchor)]], dtype=np.int64)
             for group in groups:
-                ple_emb = self.inner.layers[group[0]].ple.ple_embedding
+                rep_idx = group[0]
+                ple = self.inner.layers[rep_idx].ple
+                ple_emb = ple.ple_embedding
                 sidecar = getattr(ple_emb.ngram_embedding, "_sidecar", None)
-                if sidecar is None or not hasattr(sidecar, "prefetch_rows_np"):
+                if sidecar is None:
                     continue
                 if int(self._ple_host_hist.shape[1]) != int(ple_emb.context_len):
                     continue
@@ -2741,11 +3041,52 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     ngram_size=int(ple_emb.ngram_size),
                     heads_per_ngram=int(ple_emb.heads_per_ngram),
                 )
-                total_started += int(sidecar.prefetch_rows_np(rows.reshape(-1)))
+                flat = rows.reshape(-1)
+                if use_async:
+                    bits = int(getattr(sidecar, "bits", 0) or 0)
+                    src_tag = _sidecar_src_tag(sidecar, bits)
+                    tgt_dt = _ple_layer_target_dtype(
+                        self.text_model, ple, self._target_stream_dtype
+                    )
+                    native_ssd = getattr(sidecar, "_native_ssd", None)
+                    direct = _native_ssd_direct_eligible(
+                        sidecar,
+                        native_ssd,
+                        bits=bits,
+                        flat_size=int(flat.size),
+                        src_tag=src_tag,
+                        tgt_dt=tgt_dt,
+                        require_async=True,
+                    )
+                    if direct is not None:
+                        if getattr(sidecar, "_verify_revision_on_gather", False):
+                            seg_table = getattr(sidecar, "_segmented_table", None)
+                            if seg_table is not None:
+                                seg_table.verify_revisions()
+                        eff_dt, dt_str = direct
+                        flat_c = np.ascontiguousarray(flat, dtype=np.int64)
+                        shape = (1, 1, int(flat_c.size) * int(native_ssd.dim))
+                        pkey = (rep_idx, shape, dt_str)
+                        buf = _acquire_ple_stage_buf(
+                            self._ple_anchor_pool, pkey, shape, eff_dt
+                        )
+                        try:
+                            nh = native_ssd.stage_async(
+                                flat_c, dequant=True, out_dtype=dt_str, out=buf
+                            )
+                        except TypeError:
+                            _release_ple_stage_buf(self._ple_anchor_pool, pkey, buf)
+                        else:
+                            self._pending_ple_anchor.append((native_ssd, nh, pkey, buf))
+                            total_started += int(flat_c.size)
+                            continue
+                if hasattr(sidecar, "prefetch_rows_np"):
+                    total_started += int(sidecar.prefetch_rows_np(flat))
             if total_started > 0:
                 self.ple_anchor_prefetches += 1
             return total_started
         except Exception:
+            self._drain_ple_anchor()
             return 0
 
     def prefill(
@@ -3527,16 +3868,29 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 leaves.extend(entry.cache[:n_leaves])
         return leaves
 
-    def _cache_capacity_signature(self) -> tuple[Any, ...]:
+    def _cache_capacity_signature(self, width: int | None = None) -> tuple[Any, ...]:
         sig: list[Any] = []
         for idx, kind, _n in self._state_plan:
             entry = self.cache[idx]
             if kind == "qsa":
+                # On the rows-gather lane (>= indexer_budget, untiled), the compiled
+                # program reads ``entry.capacity`` (8K-bucketed), NOT unbucketed
+                # ``entry.dense_capacity`` (256-row steps). Using effective
+                # ``attention_capacity(width)`` avoids spurious native program
+                # re-recordings (3 -> 1 compiled declines) on every warm follow-up
+                # turn whose prompt crosses a 256-row edge inside the same 8K bucket.
+                attn_cap_fn = getattr(entry, "attention_capacity", None)
+                if width is not None and callable(attn_cap_fn):
+                    eff_attn_cap = int(attn_cap_fn(int(width)))
+                elif bool(entry.fixed_rows_gather):
+                    eff_attn_cap = int(entry.capacity)
+                else:
+                    eff_attn_cap = int(getattr(entry, "dense_capacity", entry.capacity))
                 sig.append(
                     (
                         "qsa",
                         int(entry.capacity),
-                        int(getattr(entry, "dense_capacity", entry.capacity)),
+                        eff_attn_cap,
                         bool(entry.fixed_rows_gather),
                         bool(getattr(entry, "kv_i8", None) is not None),
                     )
@@ -4196,7 +4550,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         exact_flag = bool(self.smode_session is None and read_plan is None)
         row_stable_flag = bool(self.smode_session is None and read_plan is None)
         smode_tag = _smode_tag(self.smode_session)
-        cap_sig = self._cache_capacity_signature()
+        cap_sig = self._cache_capacity_signature(width=int(width))
         p_width = int(width) if propose_width is None else int(propose_width)
         obs_rows = int(self.block_size) if observe_rows is None else int(observe_rows)
         out_tap_rows = int(self.block_size) if tap_pad_max is None else int(tap_pad_max)
@@ -5383,29 +5737,49 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         use_aux = self.is_widened and _needs_qwen4_sidecar_aux(self.text_model)
         aux_groups: tuple[tuple[int, ...], ...] = ()
         aux_args: list[mx.array] = []
+        ple_release_slots: list[tuple[tuple[Any, ...], mx.array]] = []
+        defer_ple_join = False
         if use_aux:
-            compiled_aux_by_layer = _prepare_qwen4_ple_aux_by_layer(
-                self.text_model,
-                input_ids,
-                self.cache,
-                host_prev_np=self._ple_host_hist,
-                block_tokens=block_tokens,
-                out_dtype=self._target_stream_dtype,
-            )
             static_groups = _ssd_ple_layer_groups(
                 self.text_model, out_dtype=self._target_stream_dtype
             )
-            groups_list: list[tuple[int, ...]] = []
-            for grp in static_groups:
-                first_arr = compiled_aux_by_layer[grp[0]]
-                if all(compiled_aux_by_layer[idx] is first_arr for idx in grp):
-                    groups_list.append(grp)
-                    aux_args.append(first_arr)
-                else:
-                    for idx in grp:
-                        groups_list.append((idx,))
-                        aux_args.append(compiled_aux_by_layer[idx])
-            aux_groups = tuple(groups_list)
+            pending_job = self._pending_ple_aux_job
+            cur_prev = self._ple_host_hist
+            if (
+                pending_job is not None
+                and block_tokens is not None
+                and cur_prev is not None
+                and pending_job[0] == tuple(int(t) for t in block_tokens)
+                and pending_job[2] == static_groups
+                and np.asarray(cur_prev, dtype=np.int64).reshape(1, -1).tobytes() == pending_job[1]
+            ):
+                # Keep GCD stage_async running while program lookup, state_in gather,
+                # deferred_prev prep, and geometry assembly execute on CPU.
+                aux_groups = static_groups
+                defer_ple_join = True
+            else:
+                self.cancel_pending_ple_aux()
+                compiled_aux_by_layer = _prepare_qwen4_ple_aux_by_layer(
+                    self.text_model,
+                    input_ids,
+                    self.cache,
+                    host_prev_np=self._ple_host_hist,
+                    block_tokens=block_tokens,
+                    out_dtype=self._target_stream_dtype,
+                )
+                groups_list: list[tuple[int, ...]] = []
+                for grp in static_groups:
+                    first_arr = compiled_aux_by_layer[grp[0]]
+                    if all(compiled_aux_by_layer[idx] is first_arr for idx in grp):
+                        groups_list.append(grp)
+                        aux_args.append(first_arr)
+                    else:
+                        for idx in grp:
+                            groups_list.append((idx,))
+                            aux_args.append(compiled_aux_by_layer[idx])
+                aux_groups = tuple(groups_list)
+        elif self._pending_ple_aux_job is not None or self._pending_ple_anchor:
+            self.cancel_pending_ple_aux()
         use_rope_delta = self._rope_delta_arr is not None
         smode_tag = _smode_tag(self.smode_session)
         fuse_accept = (
@@ -5434,142 +5808,171 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             else None
         )
 
-        fn, host = self._get_compiled_verify_program(
-            width=width,
-            use_aux=use_aux,
-            aux_groups=aux_groups,
-            use_rope_delta=use_rope_delta,
-            use_deferred_gdn=use_deferred_gdn,
-            read_plan=read_plan,
-            exact_flag=exact_flag,
-            row_stable_flag=row_stable_flag,
-            smode_tag=smode_tag,
-            accept_spec=accept_spec,
-        )
+        route = ""
+        try:
+            fn, host = self._get_compiled_verify_program(
+                width=width,
+                use_aux=use_aux,
+                aux_groups=aux_groups,
+                use_rope_delta=use_rope_delta,
+                use_deferred_gdn=use_deferred_gdn,
+                read_plan=read_plan,
+                exact_flag=exact_flag,
+                row_stable_flag=row_stable_flag,
+                smode_tag=smode_tag,
+                accept_spec=accept_spec,
+            )
 
-        state_in = self._read_state_leaves()
-        prefix_args: list[mx.array] = [input_ids]
-        if aux_args:
-            prefix_args.extend(aux_args)
-        if self._rope_delta_arr is not None:
-            prefix_args.append(self._rope_delta_arr)
+            state_in = self._read_state_leaves()
+            deferred_prev_flat: list[mx.array] = []
+            prev_keep_arr: mx.array | None = None
+            if use_deferred_gdn:
+                pending_keep = int(self._deferred_pending_keep)
+                prev_keep_arr = self._deferred_keep_arrays[pending_keep]
+                zero_caps = self._deferred_zeros_for_width(width)
+                prev_caps = self._deferred_prev_captures if pending_keep > 0 else zero_caps
+                for cap3 in prev_caps:
+                    deferred_prev_flat.extend(cap3)
+                if use_deferred_ple:
+                    zero_ple = self._deferred_ple_zeros_for_width(width)
+                    prev_ple = (
+                        self._deferred_ple_prev_captures if pending_keep > 0 else zero_ple
+                    )
+                    for pair in prev_ple:
+                        deferred_prev_flat.extend(pair)
+                    self._deferred_ple_prev_captures = list(zero_ple)
+                    del zero_ple, prev_ple
+                self._deferred_pending_keep = 0
+                self._deferred_prev_width = 0
+                self._deferred_prev_captures = list(zero_caps)
+                del zero_caps, prev_caps
 
-        deferred_prev_flat: list[mx.array] = []
-        if use_deferred_gdn:
-            pending_keep = int(self._deferred_pending_keep)
-            prev_keep_arr = self._deferred_keep_arrays[pending_keep]
-            prefix_args.append(prev_keep_arr)
-            zero_caps = self._deferred_zeros_for_width(width)
-            prev_caps = self._deferred_prev_captures if pending_keep > 0 else zero_caps
-            for cap3 in prev_caps:
-                deferred_prev_flat.extend(cap3)
-            if use_deferred_ple:
-                zero_ple = self._deferred_ple_zeros_for_width(width)
-                prev_ple = (
-                    self._deferred_ple_prev_captures if pending_keep > 0 else zero_ple
-                )
-                for pair in prev_ple:
-                    deferred_prev_flat.extend(pair)
-                self._deferred_ple_prev_captures = list(zero_ple)
-                del zero_ple, prev_ple
-            self._deferred_pending_keep = 0
-            self._deferred_prev_width = 0
-            self._deferred_prev_captures = list(zero_caps)
-            del zero_caps, prev_caps
+            cap_sig = self._cache_capacity_signature(width=int(width))
+            if defer_ple_join:
+                joined = self._consume_ple_aux_async(block_tokens)
+                if joined is not None:
+                    aux_groups, aux_args, ple_release_slots = joined
+                else:
+                    compiled_aux_by_layer = _prepare_qwen4_ple_aux_by_layer(
+                        self.text_model,
+                        input_ids,
+                        self.cache,
+                        host_prev_np=self._ple_host_hist,
+                        block_tokens=block_tokens,
+                        out_dtype=self._target_stream_dtype,
+                    )
+                    aux_args = [compiled_aux_by_layer[grp[0]] for grp in aux_groups]
 
-        if fuse_accept:
-            assert q_ids is not None and q_probs is not None
-            assert u_accept is not None and u_sample is not None
-            prefix_args.extend((q_ids, q_probs, u_accept, u_sample))
+            prefix_args: list[mx.array] = [input_ids]
+            if aux_args:
+                prefix_args.extend(aux_args)
+            if self._rope_delta_arr is not None:
+                prefix_args.append(self._rope_delta_arr)
+            if prev_keep_arr is not None:
+                prefix_args.append(prev_keep_arr)
+            if fuse_accept:
+                assert q_ids is not None and q_probs is not None
+                assert u_accept is not None and u_sample is not None
+                prefix_args.extend((q_ids, q_probs, u_accept, u_sample))
 
-        n_state = len(state_in)
-        inputs = [*prefix_args, *state_in, *deferred_prev_flat]
-        # Release extra Python holder refs before site.begin to prevent state_shared.
-        del state_in, deferred_prev_flat
+            n_prefix = len(prefix_args)
+            n_state = len(state_in)
+            inputs = [*prefix_args, *state_in, *deferred_prev_flat]
+            # Release extra Python holder refs before site.begin to prevent state_shared.
+            del state_in, deferred_prev_flat
+            del aux_args, prefix_args
 
-        cap_sig = self._cache_capacity_signature()
-        family = (
-            self.tap_layers,
-            bool(use_aux),
-            aux_groups,
-            bool(use_rope_delta),
-            bool(use_deferred_gdn),
-            bool(use_deferred_ple),
-            int(self.block_size) if use_deferred_gdn else 0,
-            read_plan,
-            accept_spec,
-            bool(exact_flag),
-            bool(row_stable_flag),
-            smode_tag,
-        )
-        kin = (*family, int(width))
-        geometry = (*kin, cap_sig)
+            family = (
+                self.tap_layers,
+                bool(use_aux),
+                aux_groups,
+                bool(use_rope_delta),
+                bool(use_deferred_gdn),
+                bool(use_deferred_ple),
+                int(self.block_size) if use_deferred_gdn else 0,
+                read_plan,
+                accept_spec,
+                bool(exact_flag),
+                bool(row_stable_flag),
+                smode_tag,
+            )
+            kin = (*family, int(width))
+            geometry = (*kin, cap_sig)
 
-        site = self._verify_site
-        ticket = None
-        if (
-            site is not None
-            and self._native_enabled
-            and mx.default_device() == mx.gpu
-            and not site.declined()
-            and host["capture_schema"] is not None
-        ):
-            quiet = self._verify_is_quiet(site, committed_tokens, family, geometry=geometry)
-            if site.plan(geometry, quiet=quiet, family=family):
-                _ensure_round_spin_lead(site)
-                first_state_out = 2 + int(host["capture_leaf_count"])
-                windows = _state_windows(
-                    self._state_plan,
-                    first_input=len(prefix_args),
-                    first_output=first_state_out,
-                    width=width,
-                )
-                ticket = _begin_site_with_overlap(
-                    site,
-                    geometry,
-                    inputs,
-                    extra_refs=2,
-                    quiet=quiet,
-                    planned=True,
-                    windows=windows or None,
-                    kin=kin,
-                    should_stop=should_stop,
-                    on_submitted=on_submitted,
-                )
+            site = self._verify_site
+            ticket = None
+            if (
+                site is not None
+                and self._native_enabled
+                and mx.default_device() == mx.gpu
+                and not site.declined()
+                and host["capture_schema"] is not None
+            ):
+                quiet = self._verify_is_quiet(site, committed_tokens, family, geometry=geometry)
+                if site.plan(geometry, quiet=quiet, family=family):
+                    _ensure_round_spin_lead(site)
+                    first_state_out = 2 + int(host["capture_leaf_count"])
+                    windows = _state_windows(
+                        self._state_plan,
+                        first_input=n_prefix,
+                        first_output=first_state_out,
+                        width=width,
+                    )
+                    ticket = _begin_site_with_overlap(
+                        site,
+                        geometry,
+                        inputs,
+                        extra_refs=2,
+                        quiet=quiet,
+                        planned=True,
+                        windows=windows or None,
+                        kin=kin,
+                        should_stop=should_stop,
+                        on_submitted=on_submitted,
+                    )
 
-        identity = (id(fn), tuple(input_ids.shape))
-        use_sb_scope = (
-            self.smode_session is not None
-            and not self.is_widened
-            and int(width) <= 4
-            and not (ticket is not None and ticket.native)
-        )
-        sb_ctx = (
-            _smode_scope(self.smode_session, "small_batch_dense_verify_scope")
-            if use_sb_scope
-            else contextlib.nullcontext()
-        )
-        with compiled_dispatch(identity), sb_ctx:
-            if ticket is not None and ticket.native:
-                outputs = ticket.outputs
-                route = "native"
-            else:
-                _clear_shadow_refs(self._shadow, self._state_plan)
-                host["active_shadow"] = self._shadow
-                try:
-                    outputs = fn(*inputs)
-                except Exception as exc:
-                    if ticket is not None:
-                        ticket.abandon(
-                            f"exception:{type(exc).__name__}", repr(exc)[:200]
-                        )
-                    raise
-                finally:
-                    host["active_shadow"] = None
+            identity = (id(fn), tuple(input_ids.shape))
+            use_sb_scope = (
+                self.smode_session is not None
+                and not self.is_widened
+                and int(width) <= 4
+                and not (ticket is not None and ticket.native)
+            )
+            sb_ctx = (
+                _smode_scope(self.smode_session, "small_batch_dense_verify_scope")
+                if use_sb_scope
+                else contextlib.nullcontext()
+            )
+            with compiled_dispatch(identity), sb_ctx:
+                if ticket is not None and ticket.native:
+                    outputs = ticket.outputs
+                    route = "native"
+                else:
                     _clear_shadow_refs(self._shadow, self._state_plan)
-                route = "compiled"
+                    host["active_shadow"] = self._shadow
+                    try:
+                        outputs = fn(*inputs)
+                    except Exception as exc:
+                        if ticket is not None:
+                            ticket.abandon(
+                                f"exception:{type(exc).__name__}", repr(exc)[:200]
+                            )
+                        raise
+                    finally:
+                        host["active_shadow"] = None
+                        _clear_shadow_refs(self._shadow, self._state_plan)
+                    route = "compiled"
 
-        del inputs
+            del inputs
+        finally:
+            if self._pending_ple_aux_job is not None:
+                self.cancel_pending_ple_aux()
+            # Recycle unified staging buffers ONLY after synchronous native replay
+            # has waited on GPU completion; compiled fallback lets MLX GC them safely.
+            if route == "native" and ple_release_slots:
+                for pkey, arr in ple_release_slots:
+                    _release_ple_stage_buf(self._ple_stage_pool, pkey, arr)
+            ple_release_slots.clear()
 
         n_captures = int(host["capture_leaf_count"])
         n_read = int(host["read_leaf_count"])
@@ -5708,6 +6111,8 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         exact_flag: bool,
         row_stable_flag: bool,
     ) -> VerifyStepResult:
+        if self._pending_ple_aux_job is not None or self._pending_ple_anchor:
+            self.cancel_pending_ple_aux()
         from ..kernels.nax_verify_qmm import smode_nax_verify_scope
 
         taps_dict: dict[Any, Any] = dict.fromkeys(self.tap_layers)
@@ -6660,6 +7065,18 @@ def generate_block_draft(
             block_size=int(spec.block_size),
             fused_round=can_fused_round,
         )
+        if (
+            int(restored_length) > 0
+            and len(depth_ctrl.candidates) >= 2
+            and 4 in depth_ctrl.candidates
+        ):
+            # Warm multi-turn follow-ups (short tool calls, summaries) often drop
+            # to 2.3..2.9 tok/rd right after a high-accept turn. Start on w=4 for
+            # 4 rounds to sample actual turn acceptance before promoting to w=8.
+            depth_ctrl._anchor_width = 4
+            depth_ctrl._anchor_dwell_rounds = max(
+                0, int(depth_ctrl._min_dwell_rounds) - 4
+            )
     elif adaptive_width_on and dynamic_width_on:
         ema_width_sel = AcceptanceEmaWidthSelector(
             block_size=int(spec.block_size),
@@ -6794,9 +7211,8 @@ def generate_block_draft(
                 seal_candidates: tuple[int, ...] = ()
                 if depth_ctrl is not None and len(depth_ctrl.candidates) >= 2:
                     _sc: list[int] = []
-                    if block_size in depth_ctrl.candidates:
-                        _sc.append(block_size)
-                    for _cw in (8, 4):
+                    order = (4, 8, block_size) if int(restored_length) > 0 else (block_size, 8, 4)
+                    for _cw in order:
                         if _cw in depth_ctrl.candidates and _cw not in _sc:
                             _sc.append(_cw)
                     seal_candidates = tuple(_sc)
@@ -7546,6 +7962,10 @@ def generate_block_draft(
                     width_counts[verify_width] = width_counts.get(verify_width, 0) + 1
 
                     block = [anchor, *active_drafts]
+                    if adapter._has_ssd_ple and round_tree is None and adapter._can_compile_verify:
+                        _start_ple = getattr(adapter, "start_ple_aux_async", None)
+                        if callable(_start_ple):
+                            _start_ple(block)
                     position = adapter.length
                     t1 = time.perf_counter()
                     verify_accept_kwargs: dict[str, Any] = {}
@@ -7772,6 +8192,9 @@ def generate_block_draft(
                 if cb_error:
                     raise cb_error[0]
         finally:
+            _cancel_ple = getattr(adapter, "cancel_pending_ple_aux", None)
+            if callable(_cancel_ple):
+                _cancel_ple()
             _flush_pending_post()
 
     adapter.flush_deferred_gdn()

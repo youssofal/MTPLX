@@ -3664,8 +3664,11 @@ class _FusedGateUpSwitchGLU(nn.Module):
 
 
 #: Prefill forwards at least this wide run their dense quantized projections as
-#: one dequantize plus a dense GEMM (MTPLX_QWEN4_PREFILL_DQ_GEMM).
-_PREFILL_DQ_GEMM_MIN_ROWS = 2048
+#: one dequantize plus a dense GEMM (MTPLX_QWEN4_PREFILL_DQ_GEMM).  Lowered
+#: from 2048 to 512 so tail prefill chunks (e.g. 593 or 1,582 tokens) stay on
+#: the fast dense GEMM lane on M5+ tensor-unit GPUs (bit-identical to stock
+#: quantized_matmul at 512..4096 rows, transient single-layer weight copy only).
+_PREFILL_DQ_GEMM_MIN_ROWS = 512
 
 
 def _prefill_dq_gemm_applies(x: mx.array) -> bool:
@@ -3712,17 +3715,54 @@ def _projection(x, weight, scales, biases, *, group_size, bits, mode):
             weight, scales, biases, group_size=group_size, bits=bits, mode=mode
         )
         return mx.matmul(x, dense.T)
-    if bits == 4 and current_attention_phase() == "decode_verify":
-        from mtplx.kernels.nax_verify_qmm import (
-            nax_q4_matmul,
-            nax_q4_supported,
-            smode_nax_verify_active,
-        )
+    if current_attention_phase() == "decode_verify":
+        if bits == 4:
+            from mtplx.kernels.nax_verify_qmm import (
+                nax_q4_matmul,
+                nax_q4_supported,
+                smode_nax_verify_active,
+            )
 
-        if smode_nax_verify_active() and nax_q4_supported(
-            x, weight, scales, biases, group_size=group_size, bits=bits, mode=mode
+            if smode_nax_verify_active() and nax_q4_supported(
+                x, weight, scales, biases, group_size=group_size, bits=bits, mode=mode
+            ):
+                return nax_q4_matmul(x, weight, scales, biases, group_size=group_size)
+        elif (
+            bits == 8
+            and int(group_size) == 64
+            and str(mode or "affine") == "affine"
+            and biases is not None
+            and scales.dtype == x.dtype
+            and biases.dtype == x.dtype
+            and (os.environ.get("MTPLX_SMODE_DENSE_W8A8") or "1").strip().lower()
+            not in {"0", "false", "no", "off"}
         ):
-            return nax_q4_matmul(x, weight, scales, biases, group_size=group_size)
+            from mtplx.kernels import nax_q8_matmul as _nq8
+            from mtplx.kernels.nax_verify_qmm import smode_nax_verify_active
+
+            if smode_nax_verify_active() and _nq8.smode_enabled():
+                in_k = int(x.shape[-1])
+                rows_m = int(x.size // max(1, in_k))
+                out_n = int(weight.shape[0])
+                if _nq8.wins_smode_fence(
+                    rows_m,
+                    in_k,
+                    out_n,
+                    bits=8,
+                    group_size=64,
+                    mode="affine",
+                    dtype=x.dtype,
+                ):
+                    out = _nq8.nax_q8_matmul(
+                        mx.contiguous(x),
+                        weight,
+                        scales,
+                        biases,
+                        group_size=64,
+                        nontemporal_w=True,
+                    )
+                    if out is not None:
+                        return out
     return mx.quantized_matmul(
         x,
         weight,
@@ -7644,7 +7684,6 @@ class QSAIndexer(nn.Module):
         """
         step_rows = int(getattr(cache, "_last_write_rows", 1))
         nb_old = cache.offset // self.ratio
-        nb_total = total // self.ratio
         max_new = max(1, (step_rows + self.ratio - 1) // self.ratio)
         pooled = cache.pooled
         pooled_capacity = int(pooled.shape[1])
@@ -7652,24 +7691,52 @@ class QSAIndexer(nn.Module):
         # the time a forward gets here.)
         rope_delta = getattr(cache, "rope_delta", None)
         fused_row = self._pooled_row_applies(cache, pooled)
+        if fused_row and pooled_capacity >= max_new:
+            # Fuse all ``max_new`` candidate blocks into ONE qsa_pooled_row
+            # dispatch (grid y = max_new) and ONE slice_update, saving 6
+            # launches/layer per extra block (-60 at M=8, -180 at M=16 across
+            # 10 QSA layers).  When step_rows is a multiple of ratio every
+            # block is guaranteed to complete (all_certain=True), so the kernel
+            # skips reading ``pooled`` and MLX writes in place without copying
+            # the bank or emitting the unused ``total // ratio`` divide.
+            from mtplx.kernels import launch_cuts, qsa_pooled_row
+
+            all_certain = (
+                max_new <= step_rows // self.ratio
+                and launch_cuts.serves("qsa_pooled_inplace")
+            )
+            if all_certain:
+                launch_cuts.engaged("qsa_pooled_inplace")
+            nb_total_arg = None if all_certain else (total // self.ratio)
+            safe_base = mx.minimum(
+                nb_old, mx.array(pooled_capacity - max_new, dtype=nb_old.dtype)
+            )
+            merged = qsa_pooled_row.pooled_row(
+                cache.raw_keys,
+                pooled,
+                nb_old,
+                nb_total_arg,
+                rope_delta,
+                self.k_layernorm.weight,
+                self._inv_freq,
+                ratio=self.ratio,
+                eps=self.k_layernorm.eps,
+                amplitude=self._rope_attention_scaling,
+                always=all_certain,
+                num_blocks=max_new,
+            )
+            qsa_pooled_row.note_engaged()
+            return mx.slice_update(pooled, merged, safe_base, axes=(1,))
+        nb_total = total // self.ratio
         for rel in range(max_new):
             block = nb_old + rel
             safe_block = mx.minimum(
                 block, mx.array(pooled_capacity - 1, dtype=block.dtype)
             )
             if fused_row:
-                # The row below (mean, norm, rotation, select) in one kernel,
-                # bit for bit with it (mtplx.kernels.qsa_pooled_row).
+                # Tiny degenerate bank (pooled_capacity < max_new): per-block fused fallback.
                 from mtplx.kernels import launch_cuts, qsa_pooled_row
 
-                # Launch cut qsa_pooled_inplace: a window of ``ratio`` rows or
-                # more completes its first ``rows // ratio`` blocks whatever
-                # the offset ((offset + rows) // ratio >= offset // ratio +
-                # rows // ratio), so the select below always takes the new row
-                # for them.  The row is then computed without reading the
-                # bank, and the write under it is the bank's only reader in
-                # the step: MLX writes the row in place instead of copying the
-                # whole bank (capacity / ratio x head_dim values) first.
                 certain = rel < step_rows // self.ratio and launch_cuts.serves(
                     "qsa_pooled_inplace"
                 )
@@ -11608,13 +11675,20 @@ class _SidecarGather:
             prepared is None
             and native_ssd is not None
             and not self._use_segmented_gather
-            and not self._hot_cap_rows
+            and (
+                not self._hot_cap_rows
+                or int(getattr(native_ssd, "hot_cache_slots", 0) or 0) > 0
+            )
             and self.bits in (2, 4, 8)
             and not getattr(native_ssd, "closed", False)
             and callable(getattr(native_ssd, "gather_dequant_mlx_sync", None))
         ):
             import numpy as np
 
+            if getattr(self, "_verify_revision_on_gather", False):
+                seg_table = getattr(self, "_segmented_table", None)
+                if seg_table is not None:
+                    seg_table.verify_revisions()
             flat_c = np.ascontiguousarray(np.asarray(flat, dtype=np.int64).reshape(-1))
             if flat_c.size <= 512:
                 dt_tag = self._maps["scales"][1]
@@ -11717,6 +11791,99 @@ def _ngram_rows_np(
     S = ids_np.shape[1]
     rows = np.concatenate(blocks, axis=-1)[:, -S:]
     return rows, hist[:, -(ngram_size - 1) :]
+
+
+class _NativeDirectPLEOverlapHandle:
+    """In-flight ``PleSsdTable.stage_async(..., dequant=True, out=buf)`` handle.
+
+    Owns ``out_buf`` until ``join()`` or ``cancel()`` drains the GCD worker so
+    no buffer use-after-free or aliasing can occur on early exits or errors.
+    """
+
+    __slots__ = (
+        "ple_idx",
+        "state_idx",
+        "batch_size",
+        "seq_len",
+        "prev_np",
+        "new_hist",
+        "started_s",
+        "_native_ssd",
+        "_native_handle",
+        "_sidecar",
+        "_out_buf",
+        "_done",
+    )
+
+    def __init__(
+        self,
+        *,
+        ple_idx: int,
+        state_idx: int,
+        batch_size: int,
+        seq_len: int,
+        prev_np,
+        new_hist,
+        native_ssd: Any,
+        native_handle: Any,
+        sidecar: Any,
+        out_buf: mx.array,
+        started_s: float,
+    ) -> None:
+        self.ple_idx = ple_idx
+        self.state_idx = state_idx
+        self.batch_size = batch_size
+        self.seq_len = seq_len
+        self.prev_np = prev_np
+        self.new_hist = new_hist
+        self.started_s = started_s
+        self._native_ssd = native_ssd
+        self._native_handle = native_handle
+        self._sidecar = sidecar
+        self._out_buf = out_buf
+        self._done = False
+
+    def join(self) -> mx.array:
+        if self._done:
+            assert self._out_buf is not None
+            return self._out_buf
+        ssd = self._native_ssd
+        nh = self._native_handle
+        sidecar = self._sidecar
+        buf = self._out_buf
+        self._native_handle = None
+        self._native_ssd = None
+        self._sidecar = None
+        self._done = True
+        if ssd is not None and nh is not None:
+            out = ssd.join(nh)
+            if sidecar is not None and hasattr(sidecar, "native_gathers"):
+                try:
+                    sidecar.native_gathers += 1
+                except Exception:
+                    pass
+            if isinstance(out, mx.array):
+                self._out_buf = out
+                return out
+        return buf
+
+    def cancel(self) -> None:
+        if self._done:
+            self._out_buf = None
+            return
+        ssd = self._native_ssd
+        nh = self._native_handle
+        self._native_handle = None
+        self._native_ssd = None
+        self._sidecar = None
+        self._done = True
+        try:
+            if ssd is not None and nh is not None:
+                ssd.join(nh)
+        except Exception:
+            pass
+        finally:
+            self._out_buf = None
 
 
 class NGramEmbedding(nn.Module):
@@ -12101,11 +12268,88 @@ class NGramEmbedding(nn.Module):
         started = time.perf_counter()
         try:
             ids_np = np.asarray(input_ids, dtype=np.int64)
-            B, _S = ids_np.shape
+            B, S = ids_np.shape
             if cache is not None and cache[state_idx] is not None:
                 prev_np = np.asarray(cache[state_idx], dtype=np.int64)
             else:
                 prev_np = np.full((B, self.context_len), self.eos_id, dtype=np.int64)
+            # Zero-copy async NEON dequant directly into a unified Metal buffer
+            # overlapped behind Layers 0..ple_idx-1 (eliminates raw copy + GPU
+            # mx.dequantize on finish_stage_overlap).
+            native_ssd = getattr(sidecar, "_native_ssd", None)
+            sidecar_bits = int(getattr(sidecar, "bits", 0) or 0)
+            hot_ok = (
+                getattr(sidecar, "_flat_hot", None) is None
+                and not getattr(sidecar, "_hot_cap_rows", 0)
+            ) or int(getattr(native_ssd, "hot_cache_slots", 0) or 0) > 0
+            if (
+                native_ssd is not None
+                and hot_ok
+                and not getattr(sidecar, "_use_segmented_gather", False)
+                and not getattr(native_ssd, "closed", False)
+                and sidecar_bits in (0, 2, 4, 8)
+                and callable(getattr(native_ssd, "stage_async", None))
+                and callable(getattr(native_ssd, "join", None))
+            ):
+                maps = getattr(sidecar, "_maps", None) or {}
+                meta_entry = maps.get("weight" if sidecar_bits == 0 else "scales")
+                dt_tag = meta_entry[1] if isinstance(meta_entry, tuple) and len(meta_entry) >= 2 else ""
+                if dt_tag in ("BF16", "F16"):
+                    dt_str = "bfloat16" if dt_tag == "BF16" else "float16"
+                    eff_dt = mx.bfloat16 if dt_tag == "BF16" else mx.float16
+                    row_dim = int(getattr(native_ssd, "dim", 0) or 0)
+                    total_heads = int(self.ngram_heads)
+                    est_rows = int(B) * int(S) * total_heads
+                    if 0 < est_rows <= 512 and row_dim > 0:
+                        if getattr(sidecar, "_verify_revision_on_gather", False):
+                            seg_table = getattr(sidecar, "_segmented_table", None)
+                            if seg_table is not None:
+                                seg_table.verify_revisions()
+                        from mtplx.kernels import ple_fast_decode as _pfd
+
+                        mult, sizes, offs = self._np_consts()
+                        rows, new_hist = _pfd.fast_ngram_rows_np(
+                            ids_np,
+                            prev_np,
+                            mult=mult,
+                            sizes=sizes,
+                            offs=offs,
+                            eos=int(self.eos_id),
+                            ngram_size=int(self.ngram_size),
+                            heads_per_ngram=int(self.heads_per_ngram),
+                        )
+                        flat_c = np.ascontiguousarray(rows.reshape(-1), dtype=np.int64)
+                        # Fresh per-call unified buffer from MLX's pooled allocator
+                        # prevents aliasing if a caller chains unevaluated eager calls.
+                        stage_buf = mx.zeros(
+                            (int(B), int(S), total_heads * row_dim),
+                            dtype=eff_dt,
+                            stream=mx.cpu,
+                        )
+                        mx.eval(stage_buf)
+                        try:
+                            nh = native_ssd.stage_async(
+                                flat_c,
+                                dequant=True,
+                                out_dtype=dt_str,
+                                out=stage_buf,
+                            )
+                        except TypeError:
+                            nh = None
+                        if nh is not None:
+                            return _NativeDirectPLEOverlapHandle(
+                                ple_idx=int(ple_idx),
+                                state_idx=int(state_idx),
+                                batch_size=int(B),
+                                seq_len=int(S),
+                                prev_np=prev_np,
+                                new_hist=new_hist,
+                                native_ssd=native_ssd,
+                                native_handle=nh,
+                                sidecar=sidecar,
+                                out_buf=stage_buf,
+                                started_s=started,
+                            )
             return start_overlapped_ple_stage(
                 self,
                 ids_np,
@@ -12127,6 +12371,16 @@ class NGramEmbedding(nn.Module):
             return
         join_started = time.perf_counter()
         try:
+            if isinstance(handle, _NativeDirectPLEOverlapHandle):
+                emb = handle.join()
+                self._staged = (
+                    handle.batch_size,
+                    handle.seq_len,
+                    emb,
+                    mx.array(handle.new_hist),
+                    mx.array(handle.prev_np),
+                )
+                return
             rows, new_hist, prepared = join_overlapped_ple_stage(handle)
             B, S = handle.batch_size, handle.seq_len
             flat = rows.reshape(-1)

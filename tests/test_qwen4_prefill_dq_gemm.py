@@ -101,12 +101,12 @@ def test_an_explicit_on_forces_the_lane_without_tensor_units(monkeypatch, no_ten
         with attention_phase("decode_verify"):
             assert not qwen4_exp._prefill_dq_gemm_applies(x)
         with attention_phase("prefill"):
-            assert not qwen4_exp._prefill_dq_gemm_applies(x[:, :2047])
+            assert not qwen4_exp._prefill_dq_gemm_applies(x[:, :511])
 
 
 @pytest.mark.parametrize(
     "rows,phase,expected",
-    [(4096, "prefill", True), (2048, "prefill", True), (2047, "prefill", False),
+    [(4096, "prefill", True), (2048, "prefill", True), (512, "prefill", True), (511, "prefill", False),
      (4096, None, False), (4096, "verify", False), (1, "prefill", False)],
 )
 def test_the_lane_needs_a_wide_prefill_forward(monkeypatch, tensor_units, rows, phase, expected):
