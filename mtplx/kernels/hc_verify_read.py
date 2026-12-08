@@ -74,10 +74,13 @@ ENV_ROW_REUSE = "MTPLX_QWEN4_HC_VERIFY_ROW_REUSE"
 #: (and pre-quantized affine 8b/g64 or opt-in 4b verify packs) handle 1..16
 #: rows without extra threadgroup memory. For dense unquantized mixers, MLX
 #: 0.32.2 runs ``GemvWide`` up to 15 rows and transitions to tiled GEMM at 16+
-#: rows (different accumulation order, 1-ULP rounding); ``install``/``extend``
-#: probes full-width stock bit-equality and honestly declines dense ``16`` when
-#: that differs, while admitting pre-quantized Q8 / opt-in Q4 at ``16``. One
-#: row keeps its own lanes (the 8-bit v3 read, or the library's one-vector gemv).
+#: rows (different accumulation order, 1-ULP rounding). At compiled width 16,
+#: ``read_rows`` dispatches MLX's own ``mx.matmul`` for ``down``/``up`` paired
+#: with fused bit-exact gate/inject/mix epilogue kernels (5 launches vs 11
+#: stock, Class A bit-identical for both FP16 and BF16); eager dense 16 keeps
+#: ``GemvWide`` and is truthfully declined by ``_probe_case`` to match existing
+#: eager-verify contracts, while pre-quantized Q8 admits 16 in all contexts.
+#: One row keeps its own lanes (the 8-bit v3 read, or the library's one-vector gemv).
 MIN_ROWS = 1
 MAX_ROWS = 16
 _COMPILED_WIDE_GEMV_MAX_ROWS = 16
@@ -575,6 +578,62 @@ _UP_SOURCE = r"""
 """
 
 
+# Compiled 16-row tiled-GEMM epilogues (Class A bit-exact against MLX's
+# tiled GEMM parent at M=16 for both FP16 and BF16):
+# - _DOWN_GATE_INJECT_SOURCE fuses silu(down_raw / HC) with the small HC-row
+#   inject projection (GemvWide, 32 lanes/row) + 2 * sigmoid(logit / HC).
+# - _UP_MIX_FROM_RAW_SOURCE fuses standalone sigmoid(up_raw) * normed,
+#   +0-seeded ascending stream reduction, and * (1 / HC).
+_DOWN_GATE_INJECT_SOURCE = r"""
+    const uint block = threadgroup_position_in_grid.y;
+    if (block < GATE_BLOCKS) {
+        const uint idx = block * 128u + thread_position_in_threadgroup.x;
+        if (idx < (uint)(ROWS * LOWRANK)) {
+            const T projected = down_raw[idx];
+            const T scaled = projected / T(HC);
+            mix[idx] = scaled * hc_sigmoid(scaled, sigmoid);
+        }
+    } else if (INJECT) {
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const device T* no_bias = nullptr;
+        const uint iblock = block - GATE_BLOCKS;
+        GemvWide<T, NV, 32>::run(
+            w_inject, normed, no_bias, inject_raw, HCD, HC, ROWS, HCD, HCD,
+            1.0f, 0.0f, 0, 0, uint3(0, iblock, 0), uint3(1, INJECT_BLOCKS, 1), sg, lane);
+        const int out_row = (int)iblock * 4 + (int)sg;
+        if (lane == 0 && out_row < HC) {
+            for (int r = 0; r < ROWS; ++r) {
+                const T logit = inject_raw[(size_t)r * HC + out_row];
+                const T scaled = logit / T(HC);
+                inject[(size_t)r * HC + out_row] = T(2) * hc_sigmoid(scaled, sigmoid);
+            }
+        }
+    }
+"""
+
+_UP_MIX_FROM_RAW_SOURCE = r"""
+    const uint idx = thread_position_in_grid.x;
+    const uint total = (uint)(ROWS * D);
+    if (idx >= total) {
+        return;
+    }
+    const uint t = idx / (uint)D;
+    const uint c = idx - t * (uint)D;
+    const size_t row_base = (size_t)t * HCD + c;
+    T total_sum = T(0);
+    for (int s = 0; s < HC; ++s) {
+        const size_t off = row_base + (size_t)s * D;
+        const T gate = hc_sigmoid(up_raw[off], sigmoid + 65536);
+        const T product = gate * normed[off];
+        // Match MLX's small column reduce: seed each stream from +0 and add in order.
+        const T lane_total = product + T(0);
+        total_sum = (s == 0) ? lane_total : T(lane_total + total_sum);
+    }
+    mixed[(size_t)t * D + c] = total_sum * T(INV_HC);
+"""
+
+
 # The same two kernels at one row.  The projections are the library's
 # one-vector gemv: a simdgroup owns four output rows, lane 0 stores them and
 # then applies the row's gate to what it stored.
@@ -915,6 +974,77 @@ def _up_kernel(hc: int, width: int, lowrank: int, eps: float, rows: int, nv: int
     )
 
 
+@lru_cache(maxsize=None)
+def _down_gate_inject_kernel(hc: int, width: int, lowrank: int, eps: float, rows: int, inject: bool, nv: int):
+    gate_blocks = (rows * lowrank + _GEMV_THREADS - 1) // _GEMV_THREADS
+    header = _header(hc, width, lowrank, eps) + _COMMON + _gemv_source() + (
+        f"constant constexpr int ROWS = {rows};\n"
+        f"constant constexpr int NV = {nv};\n"
+        f"constant constexpr uint GATE_BLOCKS = {gate_blocks}u;\n"
+        f"constant constexpr uint INJECT_BLOCKS = {(hc + 3) // 4}u;\n"
+        f"constant constexpr bool INJECT = {'true' if inject else 'false'};\n"
+    )
+    return mx.fast.metal_kernel(
+        name=f"mtplx_hc_verify_down_gate_inj_h{hc}_d{width}_l{lowrank}_r{rows}_nv{nv}_i{int(inject)}",
+        input_names=["down_raw", "normed", "w_inject", "sigmoid"],
+        output_names=["mix", "inject", "inject_raw"],
+        header=header,
+        source=_DOWN_GATE_INJECT_SOURCE,
+    )
+
+
+@lru_cache(maxsize=None)
+def _up_mix_from_raw_kernel(hc: int, width: int, lowrank: int, eps: float, rows: int):
+    header = _header(hc, width, lowrank, eps) + _COMMON + (
+        f"constant constexpr int ROWS = {rows};\n"
+    )
+    return mx.fast.metal_kernel(
+        name=f"mtplx_hc_verify_up_mix_raw_h{hc}_d{width}_l{lowrank}_r{rows}",
+        input_names=["up_raw", "normed", "sigmoid"],
+        output_names=["mixed"],
+        header=header,
+        source=_UP_MIX_FROM_RAW_SOURCE,
+    )
+
+
+def _tiled_m16_products(normed, w_down, w_up, w_inject, sigmoid, *, hc: int, eps: float):
+    """Compiled 16-row projections using MLX's own tiled GEMM + fused epilogues."""
+
+    rows, hcd = int(normed.shape[0]), int(normed.shape[1])
+    width = hcd // hc
+    lowrank = int(w_down.shape[0])
+    dtype = normed.dtype
+    has_inject = w_inject is not None
+
+    down_raw = mx.matmul(normed.reshape(1, rows, hcd), w_down.T).reshape(rows, lowrank)
+    gate_blocks = (rows * lowrank + _GEMV_THREADS - 1) // _GEMV_THREADS
+    blocks = gate_blocks + ((hc + 3) // 4 if has_inject else 0)
+    nv = _effective_nv(rows)
+    mix, inject_out, _inject_raw = _down_gate_inject_kernel(
+        hc, width, lowrank, float(eps), rows, has_inject, nv
+    )(
+        inputs=[down_raw, normed, w_inject if has_inject else w_down, sigmoid],
+        template=[("T", dtype)],
+        grid=(_GEMV_THREADS, blocks, 1),
+        threadgroup=(_GEMV_THREADS, 1, 1),
+        output_shapes=[(rows, lowrank), (rows, hc), (rows, hc)],
+        output_dtypes=[dtype] * 3,
+    )
+
+    up_raw = mx.matmul(mix.reshape(1, rows, lowrank), w_up.T).reshape(rows, hcd)
+    total = rows * width
+    grid_x = ((total + _THREADS - 1) // _THREADS) * _THREADS
+    (mixed,) = _up_mix_from_raw_kernel(hc, width, lowrank, float(eps), rows)(
+        inputs=[up_raw, normed, sigmoid],
+        template=[("T", dtype)],
+        grid=(grid_x, 1, 1),
+        threadgroup=(_THREADS, 1, 1),
+        output_shapes=[(rows, width)],
+        output_dtypes=[dtype],
+    )
+    return mixed, (inject_out if has_inject else None)
+
+
 def one_row_supported(hc: int, width: int, lowrank: int) -> bool:
     """The one-row kernels step four output rows at a time, and the up
     projection's short input row stays in one simdgroup."""
@@ -1116,6 +1246,13 @@ def read_rows(
         return mixed, written, (inject_out if has_inject else None)
     if plain_inject:
         raise ValueError("the plain inject gate is a one-row lowering")
+
+    if rows == 16 and call_context() == COMPILED:
+        mixed, inject_out = _tiled_m16_products(
+            normed, w_down, w_up, w_inject if has_inject else None, sigmoid,
+            hc=hc, eps=float(eps),
+        )
+        return mixed, written, inject_out
 
     from mtplx.kernels import launch_cuts
 
@@ -1357,9 +1494,10 @@ def note_engaged(rows: int, context: str = COMPILED) -> None:
     _COUNTS["traces"] += 1
     if rows not in _ENGAGED_ROWS:
         _ENGAGED_ROWS.add(rows)
+        n_disp = 5 if (rows == 16 and not _STATE["prequant_q8"]) else 3
         print(
             "[mtplx] hyper-connection verify read engaged in a compiled verify "
-            f"trace at {rows} rows (3 dispatches per read)",
+            f"trace at {rows} rows ({n_disp} dispatches per read)",
             flush=True,
         )
 
@@ -1465,19 +1603,24 @@ def _probe_case(module: Any, rows: int, pending: bool, seed: int, context: str =
         reference = (reference, None, None)
     ref_mixed, ref_written, ref_inject = reference
 
-    mixed, written, inject = read_rows(
-        x.reshape(rows, hcd),
-        module.hc_norm.weight,
-        module.input_mix_weight_down.weight,
-        module.input_mix_weight_up.weight,
-        module.block_inject_weight.weight if combine else None,
-        block.reshape(rows, width) if pending else None,
-        gates.reshape(rows, hc) if pending else None,
-        hc=hc,
-        eps=float(module.hc_norm.eps),
-        sigmoid=sigmoid_table(dtype),
-        plain_inject=context == EAGER_PLAIN,
-    )
+    from contextlib import nullcontext
+    from mtplx.compile_state import compiled_step_body
+
+    probe_ctx = compiled_step_body() if context == COMPILED else nullcontext()
+    with probe_ctx:
+        mixed, written, inject = read_rows(
+            x.reshape(rows, hcd),
+            module.hc_norm.weight,
+            module.input_mix_weight_down.weight,
+            module.input_mix_weight_up.weight,
+            module.block_inject_weight.weight if combine else None,
+            block.reshape(rows, width) if pending else None,
+            gates.reshape(rows, hc) if pending else None,
+            hc=hc,
+            eps=float(module.hc_norm.eps),
+            sigmoid=sigmoid_table(dtype),
+            plain_inject=context == EAGER_PLAIN,
+        )
     pairs = [("mixed", ref_mixed.reshape(rows, width), mixed)]
     if combine:
         pairs.append(("inject", ref_inject.reshape(rows, hc), inject))
@@ -1803,7 +1946,11 @@ def extend(model: Any, rows: Iterable[int], context: str = COMPILED) -> dict:
     top = (
         _COMPILED_WIDE_GEMV_MAX_ROWS
         if context == COMPILED
-        else (1 if context == EAGER_PLAIN else EAGER_MAX_ROWS)
+        else (
+            1
+            if context == EAGER_PLAIN
+            else (EAGER_MAX_ROWS if _STATE["prequant_q8"] else 15)
+        )
     )
     seed = 20261110 + 1000 * CONTEXTS.index(context)
     for width in asked:

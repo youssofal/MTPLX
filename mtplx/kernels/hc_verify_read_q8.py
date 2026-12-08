@@ -51,12 +51,17 @@ from typing import Any, Optional
 import mlx.core as mx
 import numpy as np
 
+from mtplx import nax_detect
 from mtplx.runtime_options import env_bool
 
 ENV_OPT_IN = "MTPLX_QWEN4_HC_VERIFY_Q8"
 ENV_2LAUNCH = "MTPLX_QWEN4_HC_VERIFY_Q8_2LAUNCH"
 ENV_NR2_MAX_ROWS = "MTPLX_HC_Q8_NR2_MAX_ROWS"
+ENV_NAX = "MTPLX_HC_Q8_NAX"
+ENV_NAX_MIN_ROWS = "MTPLX_HC_Q8_NAX_MIN_ROWS"
 DEFAULT_NR2_MAX_ROWS = 8
+DEFAULT_2LAUNCH_MAX_ROWS = 2
+DEFAULT_NAX_MIN_ROWS = 8
 
 
 def hc_verify_q8_requant_enabled() -> bool:
@@ -89,8 +94,10 @@ def hc_verify_q8_nr2_max_rows() -> int:
         return DEFAULT_NR2_MAX_ROWS
     return max(0, min(val, MAX_ROWS))
 
-_NORM_THREADS = 256
-_DOWN_SG_PER_TG = 4  # 128 threads/TG (<= 256 for G14/M1-M5 compatibility)
+_NORM_THREADS = 128  # 4 simdgroups, 8 elements/thread via uint4 (1024 elems/chunk)
+_DOWN_SG_PER_TG = 4  # 128 threads/TG (<= 256 for Apple7/M1-M5 compatibility)
+_NAX_MAX_TG_THREADS = 256
+_NAX_MAX_TG_BYTES = 24576
 
 _HEADER = """
 #include <metal_stdlib>
@@ -106,6 +113,60 @@ inline vec<T, 4> hc_pending_add4(vec<T, 4> xv, vec<T, 4> bv, T inj) {
         out[i] = static_cast<T>(xv[i] + prod);
     }
     return out;
+}
+
+inline float4 hc_deq8_f4(uint word, half s, half b) {
+    return float4(fma(half4(as_type<uchar4>(word)), half4(s), half4(b)));
+}
+
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 310)
+inline float4 hc_deq8_f4(uint word, bfloat s, bfloat b) {
+    return fma(float4(as_type<uchar4>(word)), float(s), float(b));
+}
+#endif
+"""
+
+_NAX_HEADER = """
+#include <metal_stdlib>
+#include <metal_simdgroup>
+#if !defined(__METAL_VERSION__) || (__METAL_VERSION__ < 400) || !defined(__HAVE_TENSOR__)
+#error "hc_verify_read_q8 NAX kernels require Metal 4.0 tensor ops (Apple10+)"
+#endif
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+
+inline short2 hc_q8_nax_coord(ushort lane) {
+    const ushort qid = lane >> 2u;
+    const ushort fm = (qid & 4u) + ((lane >> 1u) & 3u);
+    const ushort fn = (qid & 2u) * 4u + (lane & 1u) * 4u;
+    return short2(fn, fm);
+}
+
+inline void hc_q8_deq8_t(uint2 wu, half sc, half bi, thread half4& lo, thread half4& hi) {
+    const half4 s4 = half4(sc);
+    const half4 b4 = half4(bi);
+    lo = fma(half4(as_type<uchar4>(wu.x)), s4, b4);
+    hi = fma(half4(as_type<uchar4>(wu.y)), s4, b4);
+}
+
+inline void hc_q8_deq8_t(uint2 wu, bfloat sc, bfloat bi, thread bfloat4& lo, thread bfloat4& hi) {
+    const float4 s4 = float4(float(sc));
+    const float4 b4 = float4(float(bi));
+    lo = bfloat4(fma(float4(as_type<uchar4>(wu.x)), s4, b4));
+    hi = bfloat4(fma(float4(as_type<uchar4>(wu.y)), s4, b4));
+}
+
+template <typename U, typename CT>
+inline void hc_q8_load_a_pair(const device U* ptr, thread CT& ct_a, short row_off) {
+    const uint4 nu = *reinterpret_cast<const device uint4*>(ptr);
+    const vec<U, 4> lo = as_type<vec<U, 4>>(nu.xy);
+    const vec<U, 4> hi = as_type<vec<U, 4>>(nu.zw);
+    #pragma clang loop unroll(full)
+    for (short c = 0; c < 4; ++c) {
+        ct_a[row_off + c] = lo[c];
+        ct_a[8 + row_off + c] = hi[c];
+    }
 }
 """
 
@@ -383,13 +444,13 @@ _FUSED_L2_SOURCE = r"""
         const device T* wb_row = w2_b + wrow * NG;
 
         for (int g = g_local; g < NG; g += G_STEP) {
-            const float s = float(ws_row[g]);
-            const float b = float(wb_row[g]);
+            const T s = ws_row[g];
+            const T b = wb_row[g];
             const uint4 wq = *reinterpret_cast<const device uint4*>(wq_row + g * 16 + q * 4);
             const int x_off = g * 64 + (int)q * 16;
             {
-                const float4 w0 = fma(float4(as_type<uchar4>(wq.x)), s, b);
-                const float4 w1 = fma(float4(as_type<uchar4>(wq.y)), s, b);
+                const float4 w0 = hc_deq8_f4(wq.x, s, b);
+                const float4 w1 = hc_deq8_f4(wq.y, s, b);
                 #pragma unroll
                 for (int m = 0; m < ROWS; ++m) {
                     const uint4 r0 = reinterpret_cast<const device uint4*>(small_in + (size_t)m * LOWRANK + x_off)[0];
@@ -398,8 +459,8 @@ _FUSED_L2_SOURCE = r"""
                 }
             }
             {
-                const float4 w2 = fma(float4(as_type<uchar4>(wq.z)), s, b);
-                const float4 w3 = fma(float4(as_type<uchar4>(wq.w)), s, b);
+                const float4 w2 = hc_deq8_f4(wq.z, s, b);
+                const float4 w3 = hc_deq8_f4(wq.w, s, b);
                 #pragma unroll
                 for (int m = 0; m < ROWS; ++m) {
                     const uint4 r1 = reinterpret_cast<const device uint4*>(small_in + (size_t)m * LOWRANK + x_off)[1];
@@ -448,77 +509,77 @@ _FUSED_L2_SOURCE = r"""
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (sg == 0u) {
-        const uint total_out = (uint)(COLS_PER_TG * ROWS);
-        for (uint idx = lane; idx < total_out; idx += 32u) {
-            const int m = (int)(idx / (uint)COLS_PER_TG);
-            const int sc = (int)(idx & (uint)(COLS_PER_TG - 1));
-            const int dc = d0 + sc;
-            if (dc < D) {
-                float sum = 0.0f;
-                #pragma unroll
-                for (int s = 0; s < HC; ++s) {
-                    sum += tg_mix[s][m][sc];
-                }
-                mixed[(size_t)m * D + dc] = static_cast<T>(sum * INV_HC);
+    const uint tid = sg * 32u + lane;
+    const uint total_out = (uint)(COLS_PER_TG * ROWS);
+    for (uint idx = tid; idx < total_out; idx += (uint)(HC * 32)) {
+        const int m = (int)(idx / (uint)COLS_PER_TG);
+        const int sc = (int)(idx & (uint)(COLS_PER_TG - 1));
+        const int dc = d0 + sc;
+        if (dc < D) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int s = 0; s < HC; ++s) {
+                sum += tg_mix[s][m][sc];
             }
+            mixed[(size_t)m * D + dc] = static_cast<T>(sum * INV_HC);
         }
     }
 """
 
 # ---------------------------------------------------------------------------
-# 3-Launch Fallback Kernels (MTPLX_QWEN4_HC_VERIFY_Q8_2LAUNCH=0 / use_2launch=False)
+# 3-Launch Portable Kernels (M1-M5, M=3..7 default, or use_2launch=False)
 # ---------------------------------------------------------------------------
 _NORM_SOURCE = r"""
     const uint tid = thread_position_in_threadgroup.x;
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     const uint slot = threadgroup_position_in_grid.x;
-    const uint row = slot / HC;
-    const uint stream = slot % HC;
+    const uint row = slot / uint(HC);
+    const uint stream = slot % uint(HC);
     const size_t base = (size_t)row * HCD + (size_t)stream * D;
 
-    threadgroup float partial[8];
-    threadgroup float inv_rms_tg;
+    threadgroup float partial[4];
 
     float sum_sq = 0.0f;
 #if HC_NORM_PENDING
     const T inj = inject_in[(size_t)row * HC + stream];
+    const size_t b_base = (size_t)row * D;
 #endif
 
 #if HC_NORM_REG_CACHE
     constexpr uint CHUNKS = (D + 1023u) / 1024u;
-    vec<T, 4> vals[CHUNKS];
+    uint4 vals[CHUNKS];
+    #pragma clang loop unroll(full)
     for (uint c = 0u; c < CHUNKS; ++c) {
-        const uint e = (tid + c * 256u) * 4u;
+        const uint e = (tid + c * 128u) * 8u;
         if (e < (uint)D) {
-            vec<T, 4> v = *reinterpret_cast<const device vec<T, 4>*>(x + base + e);
+            uint4 vu = *reinterpret_cast<const device uint4*>(x + base + e);
+            vec<T, 4> v0 = as_type<vec<T, 4>>(vu.xy);
+            vec<T, 4> v1 = as_type<vec<T, 4>>(vu.zw);
 #if HC_NORM_PENDING
-            const vec<T, 4> b = *reinterpret_cast<const device vec<T, 4>*>(block_out + (size_t)row * D + e);
-            for (int i = 0; i < 4; ++i) {
-                const T prod = b[i] * inj;
-                v[i] = v[i] + prod;
-            }
-            *reinterpret_cast<device vec<T, 4>*>(written + base + e) = v;
+            const uint4 bu = *reinterpret_cast<const device uint4*>(block_out + b_base + e);
+            v0 = hc_pending_add4(v0, as_type<vec<T, 4>>(bu.xy), inj);
+            v1 = hc_pending_add4(v1, as_type<vec<T, 4>>(bu.zw), inj);
+            vu = uint4(as_type<uint2>(v0), as_type<uint2>(v1));
+            *reinterpret_cast<device uint4*>(written + base + e) = vu;
 #endif
-            vals[c] = v;
-            const float4 fv = float4(v);
-            sum_sq += dot(fv, fv);
+            vals[c] = vu;
+            sum_sq += dot(float4(v0), float4(v0)) + dot(float4(v1), float4(v1));
         }
     }
 #else
-    for (uint e = tid * 4u; e < (uint)D; e += 1024u) {
-        vec<T, 4> v = *reinterpret_cast<const device vec<T, 4>*>(x + base + e);
+    for (uint e = tid * 8u; e < (uint)D; e += 1024u) {
+        uint4 vu = *reinterpret_cast<const device uint4*>(x + base + e);
+        vec<T, 4> v0 = as_type<vec<T, 4>>(vu.xy);
+        vec<T, 4> v1 = as_type<vec<T, 4>>(vu.zw);
 #if HC_NORM_PENDING
-        const vec<T, 4> b = *reinterpret_cast<const device vec<T, 4>*>(block_out + (size_t)row * D + e);
-        for (int i = 0; i < 4; ++i) {
-            const T prod = b[i] * inj;
-            v[i] = v[i] + prod;
-        }
-        *reinterpret_cast<device vec<T, 4>*>(written + base + e) = v;
+        const uint4 bu = *reinterpret_cast<const device uint4*>(block_out + b_base + e);
+        v0 = hc_pending_add4(v0, as_type<vec<T, 4>>(bu.xy), inj);
+        v1 = hc_pending_add4(v1, as_type<vec<T, 4>>(bu.zw), inj);
+        vu = uint4(as_type<uint2>(v0), as_type<uint2>(v1));
+        *reinterpret_cast<device uint4*>(written + base + e) = vu;
 #endif
-        const float4 fv = float4(v);
-        sum_sq += dot(fv, fv);
+        sum_sq += dot(float4(v0), float4(v0)) + dot(float4(v1), float4(v1));
     }
 #endif
 
@@ -527,42 +588,33 @@ _NORM_SOURCE = r"""
         partial[sg] = sg_sum;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        const float tot = simd_sum(lane < 8u ? partial[lane] : 0.0f);
-        if (lane == 0u) {
-            inv_rms_tg = metal::precise::rsqrt(
-                metal::precise::divide(tot, float(D)) + NORM_EPS);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv = inv_rms_tg;
+    const float tot = simd_sum(lane < 4u ? partial[lane] : 0.0f);
+    const float inv = metal::precise::rsqrt(
+        metal::precise::divide(tot, float(D)) + NORM_EPS);
 
+    const size_t g_base = (size_t)stream * D;
 #if HC_NORM_REG_CACHE
+    #pragma clang loop unroll(full)
     for (uint c = 0u; c < CHUNKS; ++c) {
-        const uint e = (tid + c * 256u) * 4u;
+        const uint e = (tid + c * 128u) * 8u;
         if (e < (uint)D) {
-            const vec<T, 4> gw = *reinterpret_cast<const device vec<T, 4>*>(gamma + (size_t)stream * D + e);
-            const vec<T, 4> v = vals[c];
-            vec<T, 4> outv;
-            for (int i = 0; i < 4; ++i) {
-                outv[i] = static_cast<T>(float(v[i]) * inv) * gw[i];
-            }
-            *reinterpret_cast<device vec<T, 4>*>(normed + base + e) = outv;
+            const uint4 gu = *reinterpret_cast<const device uint4*>(gamma + g_base + e);
+            const vec<T, 4> o0 = vec<T, 4>(float4(as_type<vec<T, 4>>(vals[c].xy)) * inv) * as_type<vec<T, 4>>(gu.xy);
+            const vec<T, 4> o1 = vec<T, 4>(float4(as_type<vec<T, 4>>(vals[c].zw)) * inv) * as_type<vec<T, 4>>(gu.zw);
+            *reinterpret_cast<device uint4*>(normed + base + e) = uint4(as_type<uint2>(o0), as_type<uint2>(o1));
         }
     }
 #else
-    for (uint e = tid * 4u; e < (uint)D; e += 1024u) {
+    for (uint e = tid * 8u; e < (uint)D; e += 1024u) {
 #if HC_NORM_PENDING
-        const vec<T, 4> v = *reinterpret_cast<const device vec<T, 4>*>(written + base + e);
+        const uint4 vu = *reinterpret_cast<const device uint4*>(written + base + e);
 #else
-        const vec<T, 4> v = *reinterpret_cast<const device vec<T, 4>*>(x + base + e);
+        const uint4 vu = *reinterpret_cast<const device uint4*>(x + base + e);
 #endif
-        const vec<T, 4> gw = *reinterpret_cast<const device vec<T, 4>*>(gamma + (size_t)stream * D + e);
-        vec<T, 4> outv;
-        for (int i = 0; i < 4; ++i) {
-            outv[i] = static_cast<T>(float(v[i]) * inv) * gw[i];
-        }
-        *reinterpret_cast<device vec<T, 4>*>(normed + base + e) = outv;
+        const uint4 gu = *reinterpret_cast<const device uint4*>(gamma + g_base + e);
+        const vec<T, 4> o0 = vec<T, 4>(float4(as_type<vec<T, 4>>(vu.xy)) * inv) * as_type<vec<T, 4>>(gu.xy);
+        const vec<T, 4> o1 = vec<T, 4>(float4(as_type<vec<T, 4>>(vu.zw)) * inv) * as_type<vec<T, 4>>(gu.zw);
+        *reinterpret_cast<device uint4*>(normed + base + e) = uint4(as_type<uint2>(o0), as_type<uint2>(o1));
     }
 #endif
 """
@@ -592,17 +644,17 @@ _DOWN_SOURCE = r"""
     for (; g + STEP_G < NG; g += STEP_G * 2) {
         const int g1 = g + STEP_G;
         const uint4 wq0 = *reinterpret_cast<const device uint4*>(wq_row + g * 16 + q * 4);
-        const float ws0 = float(ws_row[g]);
-        const float wb0 = float(wb_row[g]);
+        const T ws0 = ws_row[g];
+        const T wb0 = wb_row[g];
         const uint4 wq1 = *reinterpret_cast<const device uint4*>(wq_row + g1 * 16 + q * 4);
-        const float ws1 = float(ws_row[g1]);
-        const float wb1 = float(wb_row[g1]);
+        const T ws1 = ws_row[g1];
+        const T wb1 = wb_row[g1];
 
         {
-            const float4 w0 = fma(float4(as_type<uchar4>(wq0.x)), ws0, wb0);
-            const float4 w1 = fma(float4(as_type<uchar4>(wq0.y)), ws0, wb0);
-            const float4 w2 = fma(float4(as_type<uchar4>(wq0.z)), ws0, wb0);
-            const float4 w3 = fma(float4(as_type<uchar4>(wq0.w)), ws0, wb0);
+            const float4 w0 = hc_deq8_f4(wq0.x, ws0, wb0);
+            const float4 w1 = hc_deq8_f4(wq0.y, ws0, wb0);
+            const float4 w2 = hc_deq8_f4(wq0.z, ws0, wb0);
+            const float4 w3 = hc_deq8_f4(wq0.w, ws0, wb0);
             const int x_off = g * 64 + (int)q * 16;
             #pragma unroll
             for (int m = 0; m < ROWS; ++m) {
@@ -616,10 +668,10 @@ _DOWN_SOURCE = r"""
             }
         }
         {
-            const float4 w0 = fma(float4(as_type<uchar4>(wq1.x)), ws1, wb1);
-            const float4 w1 = fma(float4(as_type<uchar4>(wq1.y)), ws1, wb1);
-            const float4 w2 = fma(float4(as_type<uchar4>(wq1.z)), ws1, wb1);
-            const float4 w3 = fma(float4(as_type<uchar4>(wq1.w)), ws1, wb1);
+            const float4 w0 = hc_deq8_f4(wq1.x, ws1, wb1);
+            const float4 w1 = hc_deq8_f4(wq1.y, ws1, wb1);
+            const float4 w2 = hc_deq8_f4(wq1.z, ws1, wb1);
+            const float4 w3 = hc_deq8_f4(wq1.w, ws1, wb1);
             const int x_off = g1 * 64 + (int)q * 16;
             #pragma unroll
             for (int m = 0; m < ROWS; ++m) {
@@ -636,12 +688,12 @@ _DOWN_SOURCE = r"""
 #endif
     for (; g < NG; g += STEP_G) {
         const uint4 wq = *reinterpret_cast<const device uint4*>(wq_row + g * 16 + q * 4);
-        const float ws = float(ws_row[g]);
-        const float wb = float(wb_row[g]);
-        const float4 w0 = fma(float4(as_type<uchar4>(wq.x)), ws, wb);
-        const float4 w1 = fma(float4(as_type<uchar4>(wq.y)), ws, wb);
-        const float4 w2 = fma(float4(as_type<uchar4>(wq.z)), ws, wb);
-        const float4 w3 = fma(float4(as_type<uchar4>(wq.w)), ws, wb);
+        const T ws = ws_row[g];
+        const T wb = wb_row[g];
+        const float4 w0 = hc_deq8_f4(wq.x, ws, wb);
+        const float4 w1 = hc_deq8_f4(wq.y, ws, wb);
+        const float4 w2 = hc_deq8_f4(wq.z, ws, wb);
+        const float4 w3 = hc_deq8_f4(wq.w, ws, wb);
         const int x_off = g * 64 + (int)q * 16;
         #pragma unroll
         for (int m = 0; m < ROWS; ++m) {
@@ -713,13 +765,13 @@ _UP_SOURCE = r"""
         const device T* wb_row = w2_b + wrow * NG;
 
         for (int g = g_local; g < NG; g += G_STEP) {
-            const float s = float(ws_row[g]);
-            const float b = float(wb_row[g]);
+            const T s = ws_row[g];
+            const T b = wb_row[g];
             const uint4 wq = *reinterpret_cast<const device uint4*>(wq_row + g * 16 + q * 4);
-            const float4 w0 = fma(float4(as_type<uchar4>(wq.x)), s, b);
-            const float4 w1 = fma(float4(as_type<uchar4>(wq.y)), s, b);
-            const float4 w2 = fma(float4(as_type<uchar4>(wq.z)), s, b);
-            const float4 w3 = fma(float4(as_type<uchar4>(wq.w)), s, b);
+            const float4 w0 = hc_deq8_f4(wq.x, s, b);
+            const float4 w1 = hc_deq8_f4(wq.y, s, b);
+            const float4 w2 = hc_deq8_f4(wq.z, s, b);
+            const float4 w3 = hc_deq8_f4(wq.w, s, b);
             const int x_off = g * 64 + (int)q * 16;
             #pragma unroll
             for (int m = 0; m < ROWS; ++m) {
@@ -769,22 +821,368 @@ _UP_SOURCE = r"""
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (sg == 0u) {
-        const uint total_out = (uint)(COLS_PER_TG * ROWS);
-        for (uint idx = lane; idx < total_out; idx += 32u) {
-            const int m = (int)(idx / (uint)COLS_PER_TG);
-            const int sc = (int)(idx & (uint)(COLS_PER_TG - 1));
-            const int dc = d0 + sc;
-            if (dc < D) {
-                float sum = 0.0f;
-                #pragma unroll
-                for (int s = 0; s < HC; ++s) {
-                    sum += tg_mix[s][m][sc];
-                }
-                mixed[(size_t)m * D + dc] = static_cast<T>(sum * INV_HC);
+    const uint tid = sg * 32u + lane;
+    const uint total_out = (uint)(COLS_PER_TG * ROWS);
+    for (uint idx = tid; idx < total_out; idx += (uint)(HC * 32)) {
+        const int m = (int)(idx / (uint)COLS_PER_TG);
+        const int sc = (int)(idx & (uint)(COLS_PER_TG - 1));
+        const int dc = d0 + sc;
+        if (dc < D) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int s = 0; s < HC; ++s) {
+                sum += tg_mix[s][m][sc];
+            }
+            mixed[(size_t)m * D + dc] = static_cast<T>(sum * INV_HC);
+        }
+    }
+"""
+
+# ---------------------------------------------------------------------------
+# 4-Launch Apple10+ Metal 4.0 NAX Register-Direct Kernels (default M >= 8)
+# ---------------------------------------------------------------------------
+# Straggler-free split-K Down (+ optional Inject folded into uniform 32-col
+# tiles) -> tiny coalesced Reduce+Gate -> paired-stream K-split Up+Mix.
+# Zero TG weight staging keeps resident occupancy high and TG SRAM <= 24 KiB,
+# holding 81-read latency nearly flat from M=7..16 across FP16 and BF16.
+_NAX_DOWN_SOURCE = r"""
+    static_assert(N_SGS * 32 <= 256, "NAX down threadgroup must stay <= 256 threads");
+    static_assert(N_SGS * ROWS * 32 * 4 <= 24576, "NAX down TG SRAM must stay <= 24 KiB");
+
+    const uint tg = threadgroup_position_in_grid.x;
+    const uint n_tile = tg / uint(SK);
+    const uint sk = tg % uint(SK);
+    const uint n0 = n_tile * 32u;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const ushort lane = ushort(thread_index_in_simdgroup);
+    const short2 sc = hc_q8_nax_coord(lane);
+    const bool full_tile = (n0 + 32u <= uint(N_TOTAL));
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 32, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> mm;
+    auto ct_a = mm.get_left_input_cooperative_tensor<T, T, float>();
+    auto ct_b = mm.get_right_input_cooperative_tensor<T, T, float>();
+    auto acc = mm.get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(ct_a)>,
+        metal::remove_addrspace_t<decltype(ct_b)>, float>();
+    #pragma clang loop unroll(full)
+    for (short e = 0; e < 16; ++e) {
+        acc[e] = 0.0f;
+    }
+
+    const int r0 = int(sc.y);
+    const int r1 = int(sc.y) + 8;
+    const bool live0 = r0 < ROWS;
+    const bool live1 = (ROWS > 8) && (r1 < ROWS);
+    const device T* np0 = normed + (size_t)(live0 ? r0 : 0) * K + (size_t)(2 * int(sc.x));
+    const device T* np1 = normed + (size_t)(live1 ? r1 : 0) * K + (size_t)(2 * int(sc.x));
+    const device uint8_t* w_u8 = reinterpret_cast<const device uint8_t*>(w1_q);
+    const device uint8_t* wp[4];
+    const device T* wsp[4];
+    const device T* wbp[4];
+    bool clive[4];
+    #pragma clang loop unroll(full)
+    for (int p = 0; p < 4; ++p) {
+        const uint cn = n0 + uint((p >> 1) * 16 + int(sc.y) + (p & 1) * 8);
+        clive[p] = full_tile || (cn < uint(N_TOTAL));
+        const uint safe_cn = clive[p] ? cn : 0u;
+        wp[p] = w_u8 + (size_t)safe_cn * K + uint(2 * int(sc.x));
+        wsp[p] = w1_s + (size_t)safe_cn * NG;
+        wbp[p] = w1_b + (size_t)safe_cn * NG;
+    }
+
+    if (!live0) {
+        #pragma clang loop unroll(full)
+        for (short c = 0; c < 4; ++c) {
+            ct_a[c] = T(0);
+            ct_a[8 + c] = T(0);
+        }
+    }
+    if (!live1) {
+        #pragma clang loop unroll(full)
+        for (short c = 0; c < 4; ++c) {
+            ct_a[4 + c] = T(0);
+            ct_a[12 + c] = T(0);
+        }
+    }
+
+    const uint gps = (uint(NG) + uint(SK) - 1u) / uint(SK);
+    const uint g_begin = min(uint(NG), sk * gps);
+    const uint g_end = min(uint(NG), (sk + 1u) * gps);
+    for (uint g = g_begin + sg; g < g_end; g += uint(N_SGS)) {
+        const uint k0 = g * 64u;
+        T sc_v[4];
+        T bi_v[4];
+        uint2 w_lo[4];
+        uint2 w_hi[4];
+        #pragma clang loop unroll(full)
+        for (int p = 0; p < 4; ++p) {
+            if (full_tile || clive[p]) {
+                sc_v[p] = wsp[p][g];
+                bi_v[p] = wbp[p][g];
+                w_lo[p] = *reinterpret_cast<const device uint2*>(wp[p] + k0);
+                w_hi[p] = *reinterpret_cast<const device uint2*>(wp[p] + k0 + 32u);
+            } else {
+                sc_v[p] = T(0);
+                bi_v[p] = T(0);
+                w_lo[p] = uint2(0u);
+                w_hi[p] = uint2(0u);
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (int p = 0; p < 4; ++p) {
+            vec<T, 4> lo;
+            vec<T, 4> hi;
+            hc_q8_deq8_t(w_lo[p], sc_v[p], bi_v[p], lo, hi);
+            #pragma clang loop unroll(full)
+            for (short c = 0; c < 4; ++c) {
+                ct_b[p * 4 + c] = lo[c];
+                ct_b[16 + p * 4 + c] = hi[c];
+            }
+        }
+        if (live0) hc_q8_load_a_pair(np0 + k0, ct_a, 0);
+        if (live1) hc_q8_load_a_pair(np1 + k0, ct_a, 4);
+        mm.run(ct_a, ct_b, acc);
+
+        #pragma clang loop unroll(full)
+        for (int p = 0; p < 4; ++p) {
+            vec<T, 4> lo;
+            vec<T, 4> hi;
+            hc_q8_deq8_t(w_hi[p], sc_v[p], bi_v[p], lo, hi);
+            #pragma clang loop unroll(full)
+            for (short c = 0; c < 4; ++c) {
+                ct_b[p * 4 + c] = lo[c];
+                ct_b[16 + p * 4 + c] = hi[c];
+            }
+        }
+        if (live0) hc_q8_load_a_pair(np0 + k0 + 32u, ct_a, 0);
+        if (live1) hc_q8_load_a_pair(np1 + k0 + 32u, ct_a, 4);
+        mm.run(ct_a, ct_b, acc);
+    }
+
+    threadgroup float tg_red[N_SGS][ROWS][32];
+    if (live0) {
+        #pragma clang loop unroll(full)
+        for (int nh = 0; nh < 2; ++nh) {
+            #pragma clang loop unroll(full)
+            for (short c = 0; c < 4; ++c) {
+                tg_red[sg][r0][nh * 16 + int(sc.x) + c] = acc[nh * 8 + c];
             }
         }
     }
+    if (live1) {
+        #pragma clang loop unroll(full)
+        for (int nh = 0; nh < 2; ++nh) {
+            #pragma clang loop unroll(full)
+            for (short c = 0; c < 4; ++c) {
+                tg_red[sg][r1][nh * 16 + int(sc.x) + c] = acc[nh * 8 + 4 + c];
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const size_t out_base = ((size_t)sk * ROWS) * N_TOTAL + n0;
+    const uint tid = sg * 32u + uint(lane);
+    for (uint idx = tid; idx < uint(ROWS) * 32u; idx += uint(N_SGS) * 32u) {
+        const uint gm = idx >> 5u;
+        const uint dc = idx & 31u;
+        if (full_tile || n0 + dc < uint(N_TOTAL)) {
+            float sum = 0.0f;
+            #pragma clang loop unroll(full)
+            for (int s = 0; s < N_SGS; ++s) {
+                sum += tg_red[s][gm][dc];
+            }
+            down_partials[out_base + (size_t)gm * N_TOTAL + dc] = sum;
+        }
+    }
+"""
+
+_NAX_REDUCE_SOURCE = r"""
+    const uint idx = thread_position_in_grid.x;
+    const uint total = uint(ROWS) * uint(N_TOTAL);
+    if (idx >= total) return;
+    float acc = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < SK; ++s) {
+        acc += down_partials[(size_t)s * total + idx];
+    }
+    const uint m = idx / uint(N_TOTAL);
+    const uint col = idx - m * uint(N_TOTAL);
+    const float v = acc * INV_HC;
+#if HC_HAS_INJECT
+    if (col < uint(LOWRANK)) {
+        small_out[(size_t)m * LOWRANK + col] = static_cast<T>(v / (1.0f + metal::exp(-v)));
+    } else {
+        inject_out[(size_t)m * HC + (col - uint(LOWRANK))] = static_cast<T>(2.0f / (1.0f + metal::exp(-v)));
+    }
+#else
+    small_out[(size_t)m * LOWRANK + col] = static_cast<T>(v / (1.0f + metal::exp(-v)));
+#endif
+"""
+
+_NAX_UP_SOURCE = r"""
+    constexpr uint NPAIRS = uint(HC) / 2u;
+    constexpr uint TOTAL_SGS = NPAIRS * uint(K_SGS);
+    static_assert(TOTAL_SGS * 32u <= 256u, "NAX up threadgroup must stay <= 256 threads");
+#if K_SGS == 1
+    static_assert(NPAIRS * uint(ROWS) * 64u <= 24576u, "NAX up TG SRAM must stay <= 24 KiB");
+#else
+    static_assert(uint(HC) * uint(K_SGS) * uint(ROWS) * 64u <= 24576u, "NAX up TG SRAM must stay <= 24 KiB");
+#endif
+
+    const uint tg_x = threadgroup_position_in_grid.x;
+    const uint d0 = tg_x * 16u;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const ushort lane = ushort(thread_index_in_simdgroup);
+    const uint tid = sg * 32u + uint(lane);
+    const uint pair = sg / uint(K_SGS);
+    const uint ksg = sg % uint(K_SGS);
+    const short2 sc = hc_q8_nax_coord(lane);
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 32, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> mm;
+    auto ct_a = mm.get_left_input_cooperative_tensor<T, T, float>();
+    auto ct_b = mm.get_right_input_cooperative_tensor<T, T, float>();
+    auto acc = mm.get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(ct_a)>,
+        metal::remove_addrspace_t<decltype(ct_b)>, float>();
+    #pragma clang loop unroll(full)
+    for (short e = 0; e < 16; ++e) {
+        acc[e] = 0.0f;
+    }
+
+    const int r0 = int(sc.y);
+    const int r1 = int(sc.y) + 8;
+    const bool live0 = r0 < ROWS;
+    const bool live1 = (ROWS > 8) && (r1 < ROWS);
+    if (!live0) {
+        #pragma clang loop unroll(full)
+        for (short c = 0; c < 4; ++c) {
+            ct_a[c] = T(0);
+            ct_a[8 + c] = T(0);
+        }
+    }
+    if (!live1) {
+        #pragma clang loop unroll(full)
+        for (short c = 0; c < 4; ++c) {
+            ct_a[4 + c] = T(0);
+            ct_a[12 + c] = T(0);
+        }
+    }
+    const device T* sp0 = small_in + (size_t)(live0 ? r0 : 0) * LOWRANK + (size_t)(2 * int(sc.x));
+    const device T* sp1 = small_in + (size_t)(live1 ? r1 : 0) * LOWRANK + (size_t)(2 * int(sc.x));
+    const device uint8_t* w_u8 = reinterpret_cast<const device uint8_t*>(w2_q);
+    const uint s_base = pair * 2u;
+
+    for (uint g = ksg; g < uint(NG); g += uint(K_SGS)) {
+        const uint k0 = g * 64u;
+        T scv[4];
+        T biv[4];
+        uint2 wl[4];
+        uint2 wh[4];
+        #pragma clang loop unroll(full)
+        for (int p = 0; p < 4; ++p) {
+            const uint wr = (s_base + uint(p >> 1)) * uint(D) + d0 + uint(int(sc.y) + (p & 1) * 8);
+            scv[p] = w2_s[(size_t)wr * NG + g];
+            biv[p] = w2_b[(size_t)wr * NG + g];
+            const device uint8_t* wp = w_u8 + (size_t)wr * LOWRANK + k0 + uint(2 * int(sc.x));
+            wl[p] = *reinterpret_cast<const device uint2*>(wp);
+            wh[p] = *reinterpret_cast<const device uint2*>(wp + 32u);
+        }
+        #pragma clang loop unroll(full)
+        for (int p = 0; p < 4; ++p) {
+            vec<T, 4> lo;
+            vec<T, 4> hi;
+            hc_q8_deq8_t(wl[p], scv[p], biv[p], lo, hi);
+            #pragma clang loop unroll(full)
+            for (short c = 0; c < 4; ++c) {
+                ct_b[p * 4 + c] = lo[c];
+                ct_b[16 + p * 4 + c] = hi[c];
+            }
+        }
+        if (live0) hc_q8_load_a_pair(sp0 + k0, ct_a, 0);
+        if (live1) hc_q8_load_a_pair(sp1 + k0, ct_a, 4);
+        mm.run(ct_a, ct_b, acc);
+
+        #pragma clang loop unroll(full)
+        for (int p = 0; p < 4; ++p) {
+            vec<T, 4> lo;
+            vec<T, 4> hi;
+            hc_q8_deq8_t(wh[p], scv[p], biv[p], lo, hi);
+            #pragma clang loop unroll(full)
+            for (short c = 0; c < 4; ++c) {
+                ct_b[p * 4 + c] = lo[c];
+                ct_b[16 + p * 4 + c] = hi[c];
+            }
+        }
+        if (live0) hc_q8_load_a_pair(sp0 + k0 + 32u, ct_a, 0);
+        if (live1) hc_q8_load_a_pair(sp1 + k0 + 32u, ct_a, 4);
+        mm.run(ct_a, ct_b, acc);
+    }
+
+    const uint q4 = uint(sc.x) >> 2u;
+#if K_SGS == 1
+    threadgroup float4 tg_p[NPAIRS][ROWS][4];
+    const uint dc = d0 + uint(sc.x);
+    if (live0) {
+        const size_t nb = (size_t)r0 * HCD + (size_t)s_base * D + dc;
+        const float4 g0 = 1.0f / (1.0f + metal::exp(-float4(acc[0], acc[1], acc[2], acc[3])));
+        const float4 g1 = 1.0f / (1.0f + metal::exp(-float4(acc[8], acc[9], acc[10], acc[11])));
+        tg_p[pair][r0][q4] = g0 * float4(*reinterpret_cast<const device vec<T, 4>*>(normed + nb))
+                           + g1 * float4(*reinterpret_cast<const device vec<T, 4>*>(normed + nb + D));
+    }
+    if (live1) {
+        const size_t nb = (size_t)r1 * HCD + (size_t)s_base * D + dc;
+        const float4 g0 = 1.0f / (1.0f + metal::exp(-float4(acc[4], acc[5], acc[6], acc[7])));
+        const float4 g1 = 1.0f / (1.0f + metal::exp(-float4(acc[12], acc[13], acc[14], acc[15])));
+        tg_p[pair][r1][q4] = g0 * float4(*reinterpret_cast<const device vec<T, 4>*>(normed + nb))
+                           + g1 * float4(*reinterpret_cast<const device vec<T, 4>*>(normed + nb + D));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < uint(ROWS) * 4u; idx += TOTAL_SGS * 32u) {
+        const uint gm = idx >> 2u;
+        const uint gq = idx & 3u;
+        float4 sum = tg_p[0][gm][gq];
+        #pragma unroll
+        for (uint pr = 1u; pr < NPAIRS; ++pr) {
+            sum += tg_p[pr][gm][gq];
+        }
+        *reinterpret_cast<device vec<T, 4>*>(mixed + (size_t)gm * D + d0 + gq * 4u) = vec<T, 4>(sum * INV_HC);
+    }
+#else
+    threadgroup float4 tg_k[HC][K_SGS][ROWS][4];
+    if (live0) {
+        tg_k[s_base + 0u][ksg][r0][q4] = float4(acc[0], acc[1], acc[2], acc[3]);
+        tg_k[s_base + 1u][ksg][r0][q4] = float4(acc[8], acc[9], acc[10], acc[11]);
+    }
+    if (live1) {
+        tg_k[s_base + 0u][ksg][r1][q4] = float4(acc[4], acc[5], acc[6], acc[7]);
+        tg_k[s_base + 1u][ksg][r1][q4] = float4(acc[12], acc[13], acc[14], acc[15]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < uint(ROWS) * 4u; idx += TOTAL_SGS * 32u) {
+        const uint gm = idx >> 2u;
+        const uint gq = idx & 3u;
+        const uint dc = d0 + gq * 4u;
+        float4 sum(0.0f);
+        #pragma clang loop unroll(full)
+        for (uint s = 0u; s < uint(HC); ++s) {
+            float4 dot4(0.0f);
+            #pragma clang loop unroll(full)
+            for (uint k = 0u; k < uint(K_SGS); ++k) {
+                dot4 += tg_k[s][k][gm][gq];
+            }
+            const float4 g4 = 1.0f / (1.0f + metal::exp(-dot4));
+            const float4 n4 = float4(*reinterpret_cast<const device vec<T, 4>*>(
+                normed + (size_t)gm * HCD + (size_t)s * D + dc));
+            sum = fma(g4, n4, sum);
+        }
+        *reinterpret_cast<device vec<T, 4>*>(mixed + (size_t)gm * D + dc) = vec<T, 4>(sum * INV_HC);
+    }
+#endif
 """
 
 
@@ -821,6 +1219,11 @@ def _down_unroll2(rows: int) -> int:
     return 1 if int(rows) <= hc_verify_q8_nr2_max_rows() else 0
 
 
+def _down_sg_per_tg(rows: int) -> int:
+    """Return simdgroups/TG for portable 3-launch down GEMV (<= 128 threads)."""
+    return 2 if 6 <= int(rows) <= 9 else _DOWN_SG_PER_TG
+
+
 def _fused_l2_lanes_per_col(lowrank: int) -> int:
     """Use 4 lanes/col (8 cols/TG) for 2-launch Q8 Up+Mix across all lowrank % 64 == 0."""
     _ = lowrank
@@ -830,6 +1233,67 @@ def _fused_l2_lanes_per_col(lowrank: int) -> int:
 def hc_verify_q8_2launch_enabled() -> bool:
     """Return True unless ``MTPLX_QWEN4_HC_VERIFY_Q8_2LAUNCH=0`` disables 2-launch."""
     return env_bool(ENV_2LAUNCH, default=True)
+
+
+def hc_verify_q8_nax_min_rows() -> int:
+    """Return minimum verify rows for the Apple10+ NAX 4-launch Q8 path.
+
+    Controlled by ``MTPLX_HC_Q8_NAX_MIN_ROWS`` (default ``8``, keeping 2-launch
+    at ``M=1..2``, portable 3-launch at ``M=3..7``, and NAX 4-launch at
+    ``M=8..16``). Clamped to ``[MIN_ROWS, MAX_ROWS + 1]``.
+    """
+    raw = os.environ.get(ENV_NAX_MIN_ROWS, "").strip()
+    if not raw:
+        return DEFAULT_NAX_MIN_ROWS
+    try:
+        val = int(raw)
+    except ValueError:
+        return DEFAULT_NAX_MIN_ROWS
+    return max(MIN_ROWS, min(val, MAX_ROWS + 1))
+
+
+def hc_verify_q8_nax_enabled() -> bool:
+    """Return True when the Apple10+ Metal 4.0 NAX Q8 verify path is enabled."""
+    return (
+        env_bool(ENV_NAX, default=True)
+        and mx.metal.is_available()
+        and mx.default_device() == mx.gpu
+        and bool(nax_detect.nax_available())
+    )
+
+
+def _nax_down_layout(
+    hc: int, hidden: int, lowrank: int, rows: int, has_inject: bool
+) -> tuple[int, int]:
+    """Return ``(n_sgs, sk)`` keeping threads <= 256 and TG SRAM <= 24 KiB."""
+    ng = (int(hc) * int(hidden)) // GROUP_SIZE
+    n_total = int(lowrank) + (int(hc) if has_inject else 0)
+    n_tiles = (n_total + 31) // 32
+    target_sk = 8 if n_tiles <= 12 else (4 if n_tiles <= 24 else 2)
+    sk = max(1, min(target_sk, ng))
+    gps = (ng + sk - 1) // sk
+    for cand in (8, 4, 2, 1):
+        if (
+            cand <= gps
+            and cand * 32 <= _NAX_MAX_TG_THREADS
+            and cand * int(rows) * 32 * 4 <= _NAX_MAX_TG_BYTES
+        ):
+            return cand, sk
+    return 1, sk
+
+
+def _nax_up_ksgs(hc: int, lowrank: int, rows: int) -> int:
+    """Return K-split simdgroups per stream pair keeping threads <= 256 and SRAM <= 24 KiB."""
+    ng = int(lowrank) // GROUP_SIZE
+    npairs = int(hc) // 2
+    for cand in (4, 2):
+        if (
+            cand <= ng
+            and npairs * cand * 32 <= _NAX_MAX_TG_THREADS
+            and int(hc) * cand * int(rows) * 64 <= _NAX_MAX_TG_BYTES
+        ):
+            return cand
+    return 1
 
 
 def hc_verify_q8_supported(
@@ -987,7 +1451,13 @@ def _norm_kernel(hc: int, hidden: int, eps_lit: str, pending: bool):
 
 @lru_cache(maxsize=None)
 def _down_kernel_cached(
-    hc: int, hidden: int, lowrank: int, rows: int, has_inject: bool, unroll2: int
+    hc: int,
+    hidden: int,
+    lowrank: int,
+    rows: int,
+    has_inject: bool,
+    unroll2: int,
+    sg_per_tg: int,
 ):
     hcd = hc * hidden
     n_total = lowrank + (hc if has_inject else 0)
@@ -1000,7 +1470,7 @@ def _down_kernel_cached(
         + f"constant constexpr int N_TOTAL = {n_total};\n"
         + f"constant constexpr int ROWS = {rows};\n"
         + f"constant constexpr float INV_HC = {1.0 / hc!r}f;\n"
-        + f"#define SG_PER_TG {_DOWN_SG_PER_TG}\n"
+        + f"#define SG_PER_TG {int(sg_per_tg)}\n"
         + f"#define HC_HAS_INJECT {1 if has_inject else 0}\n"
         + f"#define HC_DOWN_UNROLL2 {int(unroll2)}\n"
     )
@@ -1008,7 +1478,7 @@ def _down_kernel_cached(
     return mx.fast.metal_kernel(
         name=(
             f"mtplx_hc_verify_q8_down_h{hc}_d{hidden}_r{lowrank}_"
-            f"m{rows}_u{int(unroll2)}_i{int(has_inject)}"
+            f"m{rows}_u{int(unroll2)}_sg{int(sg_per_tg)}_i{int(has_inject)}"
         ),
         input_names=["normed", "w1_q", "w1_s", "w1_b"],
         output_names=outputs,
@@ -1025,9 +1495,11 @@ def _down_kernel(
     rows: int,
     has_inject: bool,
     unroll2: Optional[int] = None,
+    sg_per_tg: Optional[int] = None,
 ):
     eff_u2 = _down_unroll2(rows) if unroll2 is None else int(bool(unroll2))
-    return _down_kernel_cached(hc, hidden, lowrank, rows, has_inject, eff_u2)
+    eff_sg = _down_sg_per_tg(rows) if sg_per_tg is None else int(sg_per_tg)
+    return _down_kernel_cached(hc, hidden, lowrank, rows, has_inject, eff_u2, eff_sg)
 
 
 _down_kernel.cache_clear = _down_kernel_cached.cache_clear  # type: ignore[attr-defined]
@@ -1054,6 +1526,105 @@ def _up_kernel(hc: int, hidden: int, lowrank: int, rows: int):
         output_names=["mixed"],
         header=header,
         source=_UP_SOURCE,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=None)
+def _nax_down_kernel(
+    hc: int,
+    hidden: int,
+    lowrank: int,
+    rows: int,
+    has_inject: bool,
+    n_sgs: int,
+    sk: int,
+):
+    hcd = hc * hidden
+    n_total = lowrank + (hc if has_inject else 0)
+    header = (
+        _NAX_HEADER
+        + f"constant constexpr int K = {hcd};\n"
+        + f"constant constexpr int NG = {hcd // GROUP_SIZE};\n"
+        + f"constant constexpr int N_TOTAL = {n_total};\n"
+        + f"constant constexpr int ROWS = {rows};\n"
+        + f"constant constexpr int N_SGS = {int(n_sgs)};\n"
+        + f"constant constexpr int SK = {int(sk)};\n"
+    )
+    return mx.fast.metal_kernel(
+        name=(
+            f"mtplx_hc_verify_q8_nax_down_h{hc}_d{hidden}_r{lowrank}_"
+            f"m{rows}_s{int(n_sgs)}_k{int(sk)}_i{int(has_inject)}"
+        ),
+        input_names=["normed", "w1_q", "w1_s", "w1_b"],
+        output_names=["down_partials"],
+        header=header,
+        source=_NAX_DOWN_SOURCE,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=None)
+def _nax_reduce_kernel(
+    hc: int,
+    lowrank: int,
+    rows: int,
+    has_inject: bool,
+    sk: int,
+):
+    n_total = lowrank + (hc if has_inject else 0)
+    header = (
+        _HEADER
+        + f"constant constexpr int HC = {hc};\n"
+        + f"constant constexpr int LOWRANK = {lowrank};\n"
+        + f"constant constexpr int N_TOTAL = {n_total};\n"
+        + f"constant constexpr int ROWS = {rows};\n"
+        + f"constant constexpr int SK = {int(sk)};\n"
+        + f"constant constexpr float INV_HC = {1.0 / hc!r}f;\n"
+        + f"#define HC_HAS_INJECT {1 if has_inject else 0}\n"
+    )
+    outputs = ["small_out", "inject_out"] if has_inject else ["small_out"]
+    return mx.fast.metal_kernel(
+        name=(
+            f"mtplx_hc_verify_q8_nax_reduce_h{hc}_r{lowrank}_"
+            f"m{rows}_k{int(sk)}_i{int(has_inject)}"
+        ),
+        input_names=["down_partials"],
+        output_names=outputs,
+        header=header,
+        source=_NAX_REDUCE_SOURCE,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=None)
+def _nax_up_kernel(
+    hc: int,
+    hidden: int,
+    lowrank: int,
+    rows: int,
+    k_sgs: int,
+):
+    header = (
+        _NAX_HEADER
+        + f"constant constexpr int HC = {hc};\n"
+        + f"constant constexpr int D = {hidden};\n"
+        + f"constant constexpr int HCD = {hc * hidden};\n"
+        + f"constant constexpr int LOWRANK = {lowrank};\n"
+        + f"constant constexpr int NG = {lowrank // GROUP_SIZE};\n"
+        + f"constant constexpr int ROWS = {rows};\n"
+        + f"constant constexpr float INV_HC = {1.0 / hc!r}f;\n"
+        + f"#define K_SGS {int(k_sgs)}\n"
+    )
+    return mx.fast.metal_kernel(
+        name=(
+            f"mtplx_hc_verify_q8_nax_up_h{hc}_d{hidden}_r{lowrank}_"
+            f"m{rows}_k{int(k_sgs)}"
+        ),
+        input_names=["small_in", "normed", "w2_q", "w2_s", "w2_b"],
+        output_names=["mixed"],
+        header=header,
+        source=_NAX_UP_SOURCE,
         ensure_row_contiguous=True,
     )
 
@@ -1449,9 +2020,12 @@ def _run_verify_q8_3launch(
 
     # Kernel 2: Multi-row 8-bit affine Down (+ optional Inject) GEMV
     n_total = lowrank + (hc if has_inject else 0)
-    down_threads = _DOWN_SG_PER_TG * 32
+    sg_per_tg = _down_sg_per_tg(rows)
+    down_threads = sg_per_tg * 32
     unroll2 = _down_unroll2(rows)
-    kdown = _down_kernel(hc, hidden, lowrank, rows, has_inject, unroll2=unroll2)
+    kdown = _down_kernel(
+        hc, hidden, lowrank, rows, has_inject, unroll2=unroll2, sg_per_tg=sg_per_tg
+    )
     if has_inject:
         small_2d, inject_2d = kdown(
             inputs=[normed_2d, w1_q, w1_s, w1_b],
@@ -1479,6 +2053,110 @@ def _run_verify_q8_3launch(
     up_tgs = (hidden + cols_per_tg - 1) // cols_per_tg
     up_threads = hc * 32
     kup = _up_kernel(hc, hidden, lowrank, rows)
+    (mixed_2d,) = kup(
+        inputs=[small_2d, normed_2d, w2_q, w2_s, w2_b],
+        template=[("T", dtype)],
+        grid=(up_tgs * up_threads, 1, 1),
+        threadgroup=(up_threads, 1, 1),
+        output_shapes=[(rows, hidden)],
+        output_dtypes=[dtype],
+    )
+    mixed_out = mixed_2d.reshape((*lead, hidden))
+    return mixed_out, stream_out, inject_out
+
+
+def _run_verify_q8_nax(
+    x_2d: mx.array,
+    gamma: mx.array,
+    pack: tuple,
+    *,
+    hyper: mx.array,
+    lead: tuple[int, ...],
+    rows: int,
+    hc: int,
+    hidden: int,
+    lowrank: int,
+    eps_lit: str,
+    dtype: mx.Dtype,
+    pending_block_out: Optional[mx.array],
+    pending_inject: Optional[mx.array],
+    has_inject: bool,
+) -> tuple[mx.array, mx.array, Optional[mx.array]]:
+    pending = pending_block_out is not None
+    w1_q, w1_s, w1_b, w2_q, w2_s, w2_b = pack
+    hcd = hc * hidden
+
+    # Kernel 1: Grouped RMSNorm (+ optional bit-exact fused pending residual write)
+    knorm = _norm_kernel(hc, hidden, eps_lit, pending)
+    if pending:
+        assert pending_block_out is not None and pending_inject is not None
+        blk_2d = pending_block_out.reshape((rows, hidden))
+        inj_2d = pending_inject.reshape((rows, hc))
+        written_2d, normed_2d = knorm(
+            inputs=[x_2d, blk_2d, inj_2d, gamma],
+            template=[("T", dtype)],
+            grid=(rows * hc * _NORM_THREADS, 1, 1),
+            threadgroup=(_NORM_THREADS, 1, 1),
+            output_shapes=[(rows, hcd), (rows, hcd)],
+            output_dtypes=[dtype, dtype],
+        )
+        stream_out = written_2d.reshape(hyper.shape)
+    else:
+        (normed_2d,) = knorm(
+            inputs=[x_2d, gamma],
+            template=[("T", dtype)],
+            grid=(rows * hc * _NORM_THREADS, 1, 1),
+            threadgroup=(_NORM_THREADS, 1, 1),
+            output_shapes=[(rows, hcd)],
+            output_dtypes=[dtype],
+        )
+        stream_out = hyper
+
+    # Kernel 2: Straggler-free split-K NAX Down (+ optional Inject) projection
+    n_total = lowrank + (hc if has_inject else 0)
+    n_tiles = (n_total + 31) // 32
+    n_sgs, sk = _nax_down_layout(hc, hidden, lowrank, rows, has_inject)
+    down_threads = n_sgs * 32
+    kdown = _nax_down_kernel(hc, hidden, lowrank, rows, has_inject, n_sgs, sk)
+    (down_partials,) = kdown(
+        inputs=[normed_2d, w1_q, w1_s, w1_b],
+        template=[("T", dtype)],
+        grid=(n_tiles * sk * down_threads, 1, 1),
+        threadgroup=(down_threads, 1, 1),
+        output_shapes=[(sk, rows, n_total)],
+        output_dtypes=[mx.float32],
+    )
+
+    # Kernel 3: Coalesced split-K reduction + SiLU / 2*sigmoid gating
+    red_threads = 128
+    red_grid = ((rows * n_total + red_threads - 1) // red_threads) * red_threads
+    kred = _nax_reduce_kernel(hc, lowrank, rows, has_inject, sk)
+    if has_inject:
+        small_2d, inject_2d = kred(
+            inputs=[down_partials],
+            template=[("T", dtype)],
+            grid=(red_grid, 1, 1),
+            threadgroup=(red_threads, 1, 1),
+            output_shapes=[(rows, lowrank), (rows, hc)],
+            output_dtypes=[dtype, dtype],
+        )
+        inject_out: Optional[mx.array] = inject_2d.reshape((*lead, hc))
+    else:
+        (small_2d,) = kred(
+            inputs=[down_partials],
+            template=[("T", dtype)],
+            grid=(red_grid, 1, 1),
+            threadgroup=(red_threads, 1, 1),
+            output_shapes=[(rows, lowrank)],
+            output_dtypes=[dtype],
+        )
+        inject_out = None
+
+    # Kernel 4: Paired-stream K-split NAX Up + Mix
+    k_sgs = _nax_up_ksgs(hc, lowrank, rows)
+    up_threads = (hc // 2) * k_sgs * 32
+    up_tgs = hidden // 16
+    kup = _nax_up_kernel(hc, hidden, lowrank, rows, k_sgs)
     (mixed_2d,) = kup(
         inputs=[small_2d, normed_2d, w2_q, w2_s, w2_b],
         template=[("T", dtype)],
@@ -1555,12 +2233,38 @@ def _run_verify_q8(
 
     if use_2launch is None:
         raw_2l = os.environ.get(ENV_2LAUNCH, "").strip()
-        # 2-launch wins at M <= 4; 3-launch saves ~0.8-1.0 ms/rd at M >= 6 on 81x reads.
-        fused = hc_verify_q8_2launch_enabled() if raw_2l else (rows <= 4)
+        if raw_2l:
+            fused = hc_verify_q8_2launch_enabled()
+            use_nax = False
+        elif rows >= hc_verify_q8_nax_min_rows() and hc_verify_q8_nax_enabled():
+            fused = False
+            use_nax = True
+        else:
+            # 2-launch saves launches at M <= 2; portable 3-launch wins M=3..7 (and non-NAX Macs).
+            fused = rows <= DEFAULT_2LAUNCH_MAX_ROWS
+            use_nax = False
     else:
         fused = bool(use_2launch)
+        use_nax = False
     if fused:
         return _run_verify_q8_2launch(
+            x_2d,
+            gamma,
+            pack,
+            hyper=hyper,
+            lead=lead,
+            rows=rows,
+            hc=hc_i,
+            hidden=hidden_i,
+            lowrank=lowrank_i,
+            eps_lit=eps_lit,
+            dtype=dtype,
+            pending_block_out=pending_block_out,
+            pending_inject=pending_inject,
+            has_inject=has_inject,
+        )
+    if use_nax:
+        return _run_verify_q8_nax(
             x_2d,
             gamma,
             pack,
@@ -1609,9 +2313,11 @@ def hc_verify_read_q8(
 ) -> tuple[mx.array, mx.array, mx.array]:
     """Multi-row (M=1..16) 8-bit affine hyper-connection verify read.
 
-    Uses the 2-launch fused path automatically (``MTPLX_QWEN4_HC_VERIFY_Q8_2LAUNCH=1``
-    by default), with clean fallback to the 3-launch path when disabled or via
-    ``use_2launch=False``.
+    Routes automatically by verify width: 2-launch fused at ``M=1..2``,
+    portable 3-launch at ``M=3..7`` (and on non-NAX Macs), and Apple10+
+    Metal 4.0 NAX 4-launch at ``M=8..16``. Explicit ``use_2launch`` or
+    ``MTPLX_QWEN4_HC_VERIFY_Q8_2LAUNCH`` overrides auto-routing;
+    ``MTPLX_HC_Q8_NAX=0`` or ``MTPLX_FORCE_GPU_FAMILY_FALLBACK=1`` disables NAX.
 
     Args:
         hyper: ``[..., HC * D]`` stream tensor in ``bfloat16`` or ``float16``
@@ -1689,8 +2395,11 @@ def hc_final_mix_q8(
 
 __all__ = [
     "BITS",
+    "DEFAULT_NAX_MIN_ROWS",
     "DEFAULT_NR2_MAX_ROWS",
     "ENV_2LAUNCH",
+    "ENV_NAX",
+    "ENV_NAX_MIN_ROWS",
     "ENV_NR2_MAX_ROWS",
     "ENV_OPT_IN",
     "GROUP_SIZE",
@@ -1700,6 +2409,8 @@ __all__ = [
     "SUPPORTED_HC",
     "hc_final_mix_q8",
     "hc_verify_q8_2launch_enabled",
+    "hc_verify_q8_nax_enabled",
+    "hc_verify_q8_nax_min_rows",
     "hc_verify_q8_nr2_max_rows",
     "hc_verify_q8_requant_enabled",
     "hc_verify_q8_supported",

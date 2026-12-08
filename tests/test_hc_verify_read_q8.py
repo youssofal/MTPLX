@@ -11,6 +11,7 @@ All tests use synthetic weights/tensors only (zero real checkpoint loads).
 
 from __future__ import annotations
 
+import inspect
 import io
 import time
 from types import SimpleNamespace
@@ -19,15 +20,25 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from mtplx.compile_state import compiled_step_body
 from mtplx.kernels import hc_verify_read
+from mtplx.kernels import hc_verify_read_q8 as q8_mod
 from mtplx.kernels.hc_verify_read_q8 import (
+    DEFAULT_NAX_MIN_ROWS,
     ENV_2LAUNCH,
+    ENV_NAX,
+    ENV_NAX_MIN_ROWS,
     hc_final_mix_q8,
     hc_verify_q8_2launch_enabled,
+    hc_verify_q8_nax_enabled,
+    hc_verify_q8_nax_min_rows,
     hc_verify_q8_supported,
     hc_verify_read_q8,
+    is_prequantized_q8_g64_linear,
+    is_prequantized_q8_g64_module,
     prepare_q8_verify_pack,
 )
+from mtplx import nax_detect
 from mtplx.kernels.hyper_connection_v3 import prepare_v3_pack
 from mtplx.models.qwen4_exp import GatedResidual
 
@@ -224,9 +235,9 @@ def test_exact_2launch_vs_3launch_dispatch_count(args, pending, monkeypatch):
     mixer = _make_module(args, dtype=mx.bfloat16, combine=False, seed=12)
     pack = prepare_q8_verify_pack(module)
     pm = prepare_q8_verify_pack(mixer)
-    x, block, gates = _make_inputs(args, rows=4, dtype=mx.bfloat16, seed=13)
+    x, block, gates = _make_inputs(args, rows=2, dtype=mx.bfloat16, seed=13)
 
-    # Default path emits exactly 2 Metal dispatches (regular + final mixer)
+    # Default path at M=2 emits exactly 2 Metal dispatches (regular + final mixer)
     outs_2l = hc_verify_read_q8(
         x, module.hc_norm.weight, pack,
         hc=args.hc_count, hidden=args.hidden_size, lowrank=args.hc_lowrank,
@@ -586,6 +597,378 @@ def test_validation_errors():
             x_over, module.hc_norm.weight, pack,
             hc=4, hidden=2048, lowrank=256,
         )
+
+
+# ---------------------------------------------------------------------------
+# 3b. NAX 4-launch routing, parity, KL bound, geometry, signatures & M=16 dense
+# ---------------------------------------------------------------------------
+
+
+def _synthetic_kl_nats(cand: mx.array, ref: mx.array, proj: mx.array) -> float:
+    """Mean KL(softmax(ref @ proj) || softmax(cand @ proj)) in float64 nats."""
+    r = np.asarray(ref.astype(mx.float32), dtype=np.float64).reshape(-1, proj.shape[0])
+    c = np.asarray(cand.astype(mx.float32), dtype=np.float64).reshape(-1, proj.shape[0])
+    w = np.asarray(proj.astype(mx.float32), dtype=np.float64)
+    lr = r @ w
+    lc = c @ w
+    lr = lr - np.max(lr, axis=-1, keepdims=True)
+    lc = lc - np.max(lc, axis=-1, keepdims=True)
+    pr = np.exp(lr)
+    pr /= np.sum(pr, axis=-1, keepdims=True)
+    log_pr = lr - np.log(np.sum(np.exp(lr), axis=-1, keepdims=True))
+    log_pc = lc - np.log(np.sum(np.exp(lc), axis=-1, keepdims=True))
+    return float(np.mean(np.sum(pr * (log_pr - log_pc), axis=-1)))
+
+
+def test_nax_default_routing_and_fallback_switches(monkeypatch):
+    monkeypatch.delenv(ENV_2LAUNCH, raising=False)
+    monkeypatch.delenv(ENV_NAX, raising=False)
+    monkeypatch.delenv(ENV_NAX_MIN_ROWS, raising=False)
+    monkeypatch.delenv(nax_detect.FORCE_FALLBACK_ENV, raising=False)
+    assert hc_verify_q8_nax_min_rows() == DEFAULT_NAX_MIN_ROWS == 8
+
+    module = _make_module(QWEN4_35B, dtype=mx.bfloat16, combine=True, seed=301)
+    mixer = _make_module(QWEN4_35B, dtype=mx.bfloat16, combine=False, seed=302)
+    pack = prepare_q8_verify_pack(module)
+    pm = prepare_q8_verify_pack(mixer)
+    has_nax = hc_verify_q8_nax_enabled()
+
+    for rows, expected in [
+        (1, 2),
+        (2, 2),
+        (3, 3),
+        (4, 3),
+        (6, 3),
+        (7, 3),
+        (8, 4 if has_nax else 3),
+        (12, 4 if has_nax else 3),
+        (16, 4 if has_nax else 3),
+    ]:
+        x, blk, inj = _make_inputs(QWEN4_35B, rows=rows, dtype=mx.bfloat16, seed=310 + rows)
+        outs = hc_verify_read_q8(
+            x, module.hc_norm.weight, pack,
+            hc=4, hidden=2048, lowrank=256,
+            pending_block_out=blk, pending_inject=inj,
+        )
+        assert _count_metal_kernels(*outs) == expected, f"rows={rows}"
+        fm = hc_final_mix_q8(
+            x, mixer.hc_norm.weight, pm,
+            hc=4, hidden=2048, lowrank=256,
+            pending_block_out=blk, pending_inject=inj,
+        )
+        assert _count_metal_kernels(fm) == expected, f"mixer rows={rows}"
+
+    x8, b8, j8 = _make_inputs(QWEN4_35B, rows=8, dtype=mx.float16, seed=350)
+    # Explicit use_2launch overrides NAX cleanly
+    assert _count_metal_kernels(*hc_verify_read_q8(
+        x8, module.hc_norm.weight.astype(mx.float16),
+        tuple(t.astype(mx.float16) if t.dtype == mx.bfloat16 else t for t in pack),
+        hc=4, hidden=2048, lowrank=256, use_2launch=False,
+    )) == 3
+    assert _count_metal_kernels(*hc_verify_read_q8(
+        x8, module.hc_norm.weight.astype(mx.float16),
+        tuple(t.astype(mx.float16) if t.dtype == mx.bfloat16 else t for t in pack),
+        hc=4, hidden=2048, lowrank=256, use_2launch=True,
+    )) == 2
+
+    # MTPLX_HC_Q8_NAX=0 forces portable 3-launch
+    x8b, b8b, j8b = _make_inputs(QWEN4_35B, rows=8, dtype=mx.bfloat16, seed=351)
+    monkeypatch.setenv(ENV_NAX, "0")
+    assert not hc_verify_q8_nax_enabled()
+    assert _count_metal_kernels(*hc_verify_read_q8(
+        x8b, module.hc_norm.weight, pack, hc=4, hidden=2048, lowrank=256,
+    )) == 3
+    monkeypatch.delenv(ENV_NAX, raising=False)
+
+    # MTPLX_FORCE_GPU_FAMILY_FALLBACK=1 forces portable 3-launch
+    monkeypatch.setenv(nax_detect.FORCE_FALLBACK_ENV, "1")
+    assert not hc_verify_q8_nax_enabled()
+    assert _count_metal_kernels(*hc_verify_read_q8(
+        x8b, module.hc_norm.weight, pack, hc=4, hidden=2048, lowrank=256,
+    )) == 3
+    monkeypatch.delenv(nax_detect.FORCE_FALLBACK_ENV, raising=False)
+
+    # ENV_2LAUNCH explicit override bypasses NAX
+    monkeypatch.setenv(ENV_2LAUNCH, "0")
+    assert _count_metal_kernels(*hc_verify_read_q8(
+        x8b, module.hc_norm.weight, pack, hc=4, hidden=2048, lowrank=256,
+    )) == 3
+    monkeypatch.setenv(ENV_2LAUNCH, "1")
+    assert _count_metal_kernels(*hc_verify_read_q8(
+        x8b, module.hc_norm.weight, pack, hc=4, hidden=2048, lowrank=256,
+    )) == 2
+
+
+@pytest.mark.parametrize("args", [QWEN4_35B, FLASH_NEXT], ids=["qwen4_35b", "flash_next"])
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16], ids=["fp16", "bf16"])
+@pytest.mark.parametrize("rows", [7, 8, 9, 12, 15, 16])
+@pytest.mark.parametrize("pending", [False, True], ids=["np", "pend"])
+def test_default_nax_and_portable_parity_and_kl(args, dtype, rows, pending, monkeypatch):
+    monkeypatch.delenv(ENV_2LAUNCH, raising=False)
+    monkeypatch.delenv(ENV_NAX, raising=False)
+    monkeypatch.delenv(ENV_NAX_MIN_ROWS, raising=False)
+    monkeypatch.delenv(nax_detect.FORCE_FALLBACK_ENV, raising=False)
+
+    seed = 400 + rows * 10 + (1 if dtype == mx.bfloat16 else 0) + (2 if pending else 0)
+    module = _make_module(args, dtype=dtype, combine=True, seed=seed)
+    mixer = _make_module(args, dtype=dtype, combine=False, seed=seed + 1)
+    pack = prepare_q8_verify_pack(module)
+    pm = prepare_q8_verify_pack(mixer)
+    x, blk, inj = _make_inputs(args, rows=rows, dtype=dtype, seed=seed + 2)
+    pend = (blk, inj) if pending else None
+
+    got_m, got_s, got_j = hc_verify_read_q8(
+        x, module.hc_norm.weight, pack,
+        hc=args.hc_count, hidden=args.hidden_size, lowrank=args.hc_lowrank,
+        eps=args.rms_norm_eps,
+        pending_block_out=blk if pending else None,
+        pending_inject=inj if pending else None,
+    )
+    ref3_m, ref3_s, ref3_j = hc_verify_read_q8(
+        x, module.hc_norm.weight, pack,
+        hc=args.hc_count, hidden=args.hidden_size, lowrank=args.hc_lowrank,
+        eps=args.rms_norm_eps,
+        pending_block_out=blk if pending else None,
+        pending_inject=inj if pending else None,
+        use_2launch=False,
+    )
+    fp32_m, fp32_s, fp32_j = _dequant_fp32_reference(
+        pack, module.hc_norm.weight, x,
+        hc=args.hc_count, hidden=args.hidden_size, lowrank=args.hc_lowrank,
+        eps=args.rms_norm_eps, pending=pend, has_inject=True,
+    )
+    stk_m, stk_s, stk_j = _stock_gated_residual(module, x, pending=pend)
+
+    fm_got = hc_final_mix_q8(
+        x, mixer.hc_norm.weight, pm,
+        hc=args.hc_count, hidden=args.hidden_size, lowrank=args.hc_lowrank,
+        eps=args.rms_norm_eps,
+        pending_block_out=blk if pending else None,
+        pending_inject=inj if pending else None,
+    )
+    fm_stk = _stock_gated_residual(mixer, x, pending=pend)
+
+    mx.eval(got_m, got_s, got_j, ref3_m, ref3_s, ref3_j, fp32_m, fp32_s, fp32_j, stk_m, stk_s, stk_j, fm_got, fm_stk)
+
+    # Bit-exact pending written stream (Class A)
+    np.testing.assert_array_equal(_bits(got_s), _bits(stk_s))
+    np.testing.assert_array_equal(_bits(ref3_s), _bits(stk_s))
+
+    # Tight cosine parity vs 3L portable and FP32 dequant oracle
+    _, _, cos_m3 = _error_metrics(got_m, ref3_m)
+    _, _, cos_j3 = _error_metrics(got_j, ref3_j)
+    _, _, cos_mf = _error_metrics(got_m, fp32_m)
+    _, _, cos_jf = _error_metrics(got_j, fp32_j)
+    _, _, cos_fm = _error_metrics(fm_got, fm_stk)
+    assert cos_m3 >= 0.99999 and cos_j3 >= 0.99999
+    assert cos_mf >= 0.99999 and cos_jf >= 0.99999
+    assert cos_fm >= 0.9999
+
+    # Class C KL delta <= 0.0005 nats vs stock reference
+    proj = (0.05 * mx.random.normal((args.hidden_size, 128), key=mx.random.key(seed + 99))).astype(mx.float32)
+    mx.eval(proj)
+    kl_stk = _synthetic_kl_nats(got_m, stk_m, proj)
+    kl_3l = _synthetic_kl_nats(got_m, ref3_m, proj)
+    assert kl_stk <= 0.0005, f"KL vs stock={kl_stk:.6e}"
+    assert kl_3l <= 0.0005, f"KL vs 3L={kl_3l:.6e}"
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16], ids=["fp16", "bf16"])
+def test_norm_pending_adversarial_two_step_rounding(dtype, monkeypatch):
+    """Verify 128-thread _NORM_SOURCE matches exact two-step rounding without FMA contraction."""
+    monkeypatch.delenv(ENV_2LAUNCH, raising=False)
+    monkeypatch.delenv(ENV_NAX, raising=False)
+    args = SimpleNamespace(hc_count=4, hidden_size=256, hc_lowrank=64, rms_norm_eps=1e-6)
+    module = _make_module(args, dtype=dtype, combine=True, seed=501)
+    pack = prepare_q8_verify_pack(module)
+    rows = 8
+    x = mx.full((rows, 4 * 256), -1.0, dtype=dtype)
+    blk = mx.full((rows, 256), 129.0 / 128.0, dtype=dtype)
+    inj = mx.full((rows, 4), 127.0 / 128.0, dtype=dtype)
+    expected = x + (blk[:, None, :] * inj[:, :, None]).reshape(rows, 4 * 256)
+    _, s_def, _ = hc_verify_read_q8(
+        x, module.hc_norm.weight, pack,
+        hc=4, hidden=256, lowrank=64,
+        pending_block_out=blk, pending_inject=inj,
+    )
+    _, s_3l, _ = hc_verify_read_q8(
+        x, module.hc_norm.weight, pack,
+        hc=4, hidden=256, lowrank=64,
+        pending_block_out=blk, pending_inject=inj,
+        use_2launch=False,
+    )
+    mx.eval(expected, s_def, s_3l)
+    np.testing.assert_array_equal(_bits(s_def), _bits(expected))
+    np.testing.assert_array_equal(_bits(s_3l), _bits(expected))
+
+
+@pytest.mark.parametrize(
+    "hc,hidden,lowrank,rows",
+    [
+        (2, 64, 64, 4),
+        (2, 1024, 64, 7),
+        (2, 1536, 128, 12),
+        (8, 1024, 256, 16),
+        (2, 8256, 64, 2),  # HC_NORM_REG_CACHE=0 wide stream
+    ],
+)
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16], ids=["fp16", "bf16"])
+def test_nax_general_geometries_and_wide_stream(hc, hidden, lowrank, rows, dtype, monkeypatch):
+    monkeypatch.delenv(ENV_2LAUNCH, raising=False)
+    monkeypatch.delenv(ENV_NAX, raising=False)
+    monkeypatch.setenv(ENV_NAX_MIN_ROWS, "1")
+    args = SimpleNamespace(hc_count=hc, hidden_size=hidden, hc_lowrank=lowrank, rms_norm_eps=1e-6)
+    module = _make_module(args, dtype=dtype, combine=True, seed=600 + hc + hidden)
+    pack = prepare_q8_verify_pack(module)
+    x, blk, inj = _make_inputs(args, rows=rows, dtype=dtype, seed=601 + rows)
+
+    got_m, got_s, got_j = hc_verify_read_q8(
+        x, module.hc_norm.weight, pack,
+        hc=hc, hidden=hidden, lowrank=lowrank,
+        pending_block_out=blk, pending_inject=inj,
+    )
+    ref_m, ref_s, ref_j = _dequant_fp32_reference(
+        pack, module.hc_norm.weight, x,
+        hc=hc, hidden=hidden, lowrank=lowrank,
+        pending=(blk, inj), has_inject=True,
+    )
+    mx.eval(got_m, got_s, got_j, ref_m, ref_s, ref_j)
+    np.testing.assert_array_equal(_bits(got_s), _bits(ref_s))
+    _, _, cos_m = _error_metrics(got_m, ref_m)
+    _, _, cos_j = _error_metrics(got_j, ref_j)
+    assert cos_m >= 0.9999 and cos_j >= 0.9999
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16], ids=["fp16", "bf16"])
+@pytest.mark.parametrize("rows", [8, 12, 16])
+def test_nax_mx_compile_replay_parity(dtype, rows, monkeypatch):
+    monkeypatch.delenv(ENV_2LAUNCH, raising=False)
+    monkeypatch.delenv(ENV_NAX, raising=False)
+    monkeypatch.delenv(ENV_NAX_MIN_ROWS, raising=False)
+    module = _make_module(QWEN4_35B, dtype=dtype, combine=True, seed=700 + rows)
+    pack = prepare_q8_verify_pack(module)
+    x1, b1, j1 = _make_inputs(QWEN4_35B, rows=rows, dtype=dtype, seed=710 + rows)
+    x2, b2, j2 = _make_inputs(QWEN4_35B, rows=rows, dtype=dtype, seed=720 + rows)
+
+    def _step(h, b, j):
+        return hc_verify_read_q8(
+            h, module.hc_norm.weight, pack,
+            hc=4, hidden=2048, lowrank=256,
+            pending_block_out=b, pending_inject=j,
+        )
+
+    compiled = mx.compile(_step)
+    for h, b, j in ((x1, b1, j1), (x2, b2, j2)):
+        co = compiled(h, b, j)
+        eo = _step(h, b, j)
+        mx.eval(*co, *eo)
+        for ca, ea in zip(co, eo):
+            np.testing.assert_array_equal(_bits(ca), _bits(ea))
+
+
+@pytest.mark.parametrize("args", [QWEN4_35B, FLASH_NEXT], ids=["qwen4_35b", "flash_next"])
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16], ids=["fp16", "bf16"])
+def test_dense_hc_verify_read_m16_compiled_bit_exact(args, dtype):
+    """Compiled M=16 tiled-GEMM + fused epilogue matches stock chain bit-for-bit."""
+    reader = _make_module(args, dtype=dtype, combine=True, seed=800)
+    mixer = _make_module(args, dtype=dtype, combine=False, seed=801)
+    sig = hc_verify_read.sigmoid_table(dtype)
+    x, blk, inj = _make_inputs(args, rows=16, dtype=dtype, seed=802, rank3=False)
+    # Include negative-zero column to confirm +0 seeded stream reduction sign parity
+    x_np = np.asarray(x.astype(mx.float32)).copy()
+    x_np[:, 0] = -0.0
+    x = mx.array(x_np).astype(dtype)
+    mx.eval(x)
+
+    def _run_fused(mod, h, b, j):
+        wi = mod.block_inject_weight.weight if "block_inject_weight" in mod else None
+        return hc_verify_read.read_rows(
+            h, mod.hc_norm.weight,
+            mod.input_mix_weight_down.weight,
+            mod.input_mix_weight_up.weight,
+            wi, b, j,
+            hc=args.hc_count, eps=args.rms_norm_eps, sigmoid=sig,
+        )
+
+    for pend in (False, True):
+        b_arg = blk if pend else None
+        j_arg = inj if pend else None
+        with compiled_step_body():
+            cf = mx.compile(lambda h, b, j: _run_fused(reader, h, b, j))
+            got_m, got_s, got_j = cf(x, b_arg, j_arg)
+            cm = mx.compile(lambda h, b, j: _run_fused(mixer, h, b, j))
+            got_fm, got_fs, got_fj = cm(x, b_arg, j_arg)
+        cs = mx.compile(lambda h: _stock_gated_residual(reader, h, (b_arg, j_arg) if pend else None))
+        stk_m, stk_s, stk_j = cs(x)
+        csm = mx.compile(lambda h: _stock_gated_residual(mixer, h, (b_arg, j_arg) if pend else None))
+        stk_fm = csm(x)
+        mx.eval(got_m, got_s, got_j, stk_m, stk_s, stk_j, got_fm, got_fs, stk_fm)
+        np.testing.assert_array_equal(_bits(got_m), _bits(stk_m))
+        np.testing.assert_array_equal(_bits(got_s), _bits(stk_s))
+        np.testing.assert_array_equal(_bits(got_j), _bits(stk_j))
+        np.testing.assert_array_equal(_bits(got_fm), _bits(stk_fm))
+        np.testing.assert_array_equal(_bits(got_fs), _bits(stk_s))
+        assert got_fj is None
+
+    # install + extend(COMPILED) admits M=16 with zero declines; EAGER_VERIFY still declines dense 16
+    layer = SimpleNamespace(attn_hyper_connection=reader, mlp_hyper_connection=reader)
+    fake_model = SimpleNamespace(layers=[layer], hyper_connection_mixer=mixer)
+    hc_verify_read.reset_for_tests()
+    try:
+        hc_verify_read.install(fake_model, rows=(4,))
+        ext_c = hc_verify_read.extend(fake_model, (12, 16), hc_verify_read.COMPILED)
+        assert 16 in ext_c["added"] and not ext_c["declined"], f"ext_c={ext_c}"
+        ext_e = hc_verify_read.extend(fake_model, (12, 16), hc_verify_read.EAGER_VERIFY)
+        assert 12 in ext_e["added"] and 16 in ext_e["declined"], f"ext_e={ext_e}"
+    finally:
+        hc_verify_read.reset_for_tests()
+
+
+def test_public_signatures_and_threadgroup_ceilings():
+    """Lock all public signatures and verify threadgroup/SRAM ceilings (<= 256 < 704)."""
+    expected_params = {
+        hc_verify_read_q8: [
+            "hyper", "norm_w", "pack", "hc", "hidden", "lowrank",
+            "eps", "pending_block_out", "pending_inject", "use_2launch",
+        ],
+        hc_final_mix_q8: [
+            "hyper", "norm_w", "pack", "hc", "hidden", "lowrank",
+            "eps", "pending_block_out", "pending_inject", "use_2launch",
+        ],
+        prepare_q8_verify_pack: ["module", "check_device", "allow_requant"],
+        hc_verify_q8_supported: ["hc", "hidden", "lowrank", "rows", "dtype"],
+        is_prequantized_q8_g64_module: ["module", "allow_requant_inject"],
+        is_prequantized_q8_g64_linear: ["mod"],
+        hc_verify_read.read_rows: [
+            "x", "gamma", "w_down", "w_up", "w_inject",
+            "block_out", "inject", "hc", "eps", "sigmoid", "plain_inject",
+        ],
+        hc_verify_read.install: ["model", "rows", "architecture"],
+        hc_verify_read.extend: ["model", "rows", "context"],
+        hc_verify_read.serves: ["module", "dtype", "rows", "context", "q8"],
+        hc_verify_read.down_projection: [
+            "normed", "w_down", "w_inject", "sigmoid", "hc", "eps", "split",
+        ],
+    }
+    for fn, names in expected_params.items():
+        assert list(inspect.signature(fn).parameters.keys()) == names, fn.__name__
+
+    assert q8_mod._NORM_THREADS <= 256 < 704
+    for hc in (2, 4, 8):
+        for hidden in (64, 1024, 2048, 2560, 5120, 8256):
+            for lowrank in (64, 128, 256, 320, 512):
+                for rows in range(1, 17):
+                    assert q8_mod._down_sg_per_tg(rows) * 32 <= 256 < 704
+                    for hi in (False, True):
+                        n_sgs, sk = q8_mod._nax_down_layout(hc, hidden, lowrank, rows, hi)
+                        assert sk >= 1 and 1 <= n_sgs <= 8
+                        assert n_sgs * 32 <= 256 < 704
+                        assert n_sgs * rows * 32 * 4 <= 24576
+                    k_sgs = q8_mod._nax_up_ksgs(hc, lowrank, rows)
+                    assert k_sgs in (1, 2, 4)
+                    assert (hc // 2) * k_sgs * 32 <= 256 < 704
+                    sram = (hc // 2) * rows * 64 if k_sgs == 1 else hc * k_sgs * rows * 64
+                    assert sram <= 24576
 
 
 # ---------------------------------------------------------------------------
