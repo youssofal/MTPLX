@@ -359,7 +359,7 @@ def test_the_server_publishes_the_reservation_before_the_load():
     body = SERVER_TEXT.split("def _publish_ngram_prewarm_reservation", 1)[1]
     body = body.split("\ndef ", 1)[0]
     assert "estimate_kv_reservation_bytes" in body
-    assert "set_prewarm_reservation(reserved, source)" in body
+    assert "set_prewarm_reservation(reserved_i, source)" in body
     order = SERVER_TEXT.index("self.ngram_prewarm_reservation = ")
     assert order < SERVER_TEXT.index("self.runtime = self.model_scheduler")
 

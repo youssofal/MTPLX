@@ -28,7 +28,7 @@ def test_the_engine_serves_its_backends_only_where_it_loads(monkeypatch):
         ],
         "reason": "",
         "module_version": "1.2",
-        "dense_shapes": [[2560, 9216], [4096, 12288]],
+        "dense_shapes": [[2560, 9216], [4096, 12288], [5120, 17408]],
     }
     monkeypatch.setattr(engine_runtime, "available", lambda: False)
     monkeypatch.setattr(engine_runtime, "unavailable", lambda: "module_missing")

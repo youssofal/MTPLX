@@ -221,7 +221,15 @@ def test_single_file_sidecar_skips_segmented_gather_uses_flat_hot_cache_and_veri
     assert np.array_equal(np.asarray(warm.astype(mx.float32)), ref_np)
     assert sidecar.hot_hits == 4 and sidecar.hot_misses == 4
     if sidecar._native_ssd is not None:
-        assert sidecar.native_gathers == 1  # zero native gather on hot-cache hits
+        if int(getattr(sidecar._native_ssd, "hot_cache_slots", 0) or 0) > 0:
+            # Direct C++ hot-cache path: warm gather enters PleSsdTable and serves
+            # every unique row from its in-memory hot cache with zero pread calls.
+            st = sidecar._native_ssd.stats()
+            assert sidecar.native_gathers == 2
+            assert st["hot_cache_hits"] == 4 and st["hot_cache_misses"] == 4
+            assert st["cold_pread_rows"] == 0
+        else:
+            assert sidecar.native_gathers == 1  # zero native gather on hot-cache hits
     else:
         assert len(warm_calls) == 1  # zero pread on hot-cache hits
 

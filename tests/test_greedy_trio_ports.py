@@ -92,6 +92,105 @@ def test_trio_fence_disarms_chain_above_context(monkeypatch, ):
     ), "fence=0 must leave the chain lane armed"
 
 
+def test_qwen4_native_greedy_draft_bypasses_eager_trio_context_fence(monkeypatch):
+    """Single-CB ReplaySite('qwen4.draft') greedy drafting stays active at
+    prompt lengths >= MTPLX_GREEDY_TRIO_MAX_CONTEXT (e.g. cold32k_t0 at 35.6K),
+    including under ExpectedValueDepthPolicy, while the legacy eager greedy
+    chain remains fenced above the threshold."""
+    from types import SimpleNamespace
+
+    import mtplx.generation as gen
+    import mtplx.graphbank as gb
+    import mtplx.qwen4_draft_program as q4dp
+    from mtplx.sampling import SamplerConfig
+    from tests.test_graphbank_compiled_verify import _tiny_mtpk_runtime
+
+    _clear(monkeypatch)
+    monkeypatch.setenv("MTPLX_GREEDY_DRAFT_CHAIN", "1")
+    monkeypatch.setenv("MTPLX_GREEDY_TRIO_MAX_CONTEXT", "1")
+    monkeypatch.setenv("MTPLX_QWEN4_DRAFT_PROGRAM", "1")
+
+    def _run(adaptive_policy=None):
+        rt, _model = _tiny_mtpk_runtime(mtp_token=1)
+        return gen.generate_mtpk(
+            rt,
+            [0, 1],
+            max_tokens=8,
+            sampler=SamplerConfig(temperature=0.0, top_p=1.0, top_k=20),
+            speculative_depth=2,
+            mtp_history_policy="committed",
+            verify_strategy="capture_commit",
+            stop_token_ids=set(),
+            adaptive_policy=adaptive_policy,
+        )
+
+    monkeypatch.setenv("MTPLX_QWEN4_DRAFT_PROGRAM", "0")
+    baseline = _run(adaptive_policy=None)
+    monkeypatch.setenv("MTPLX_QWEN4_DRAFT_PROGRAM", "1")
+
+    calls: list[dict[str, object]] = []
+
+    class _FakeGreedyDraftProgram:
+        def __init__(self, depth: int):
+            self.depth = int(depth)
+
+        def run_chain(
+            self,
+            widened,
+            token_id,
+            mtp_cache,
+            *,
+            committed=None,
+            rope_delta=None,
+            advance_hidden=None,
+            advance_tokens=None,
+            hidden_window=None,
+            include_confidence=False,
+        ):
+            calls.append(
+                {
+                    "depth": self.depth,
+                    "token_id": int(token_id),
+                    "include_confidence": bool(include_confidence),
+                }
+            )
+            for entry in mtp_cache or ():
+                if hasattr(entry, "offset"):
+                    entry.offset = int(entry.offset) + self.depth
+            return SimpleNamespace(
+                tokens=tuple(1 for _ in range(self.depth)),
+                hiddens=tuple(widened for _ in range(self.depth)),
+                advanced_rows=0,
+                native_used=True,
+                cand_vals=(),
+                cand_probs=(),
+            )
+
+    monkeypatch.setattr(
+        q4dp,
+        "for_request",
+        lambda _rt, *, depth, draft_sampler, chain_plan=None, why_not=None: _FakeGreedyDraftProgram(
+            depth
+        ),
+    )
+
+    ev_policy = gen.ExpectedValueDepthPolicy(min_depth=1, max_depth=2, base_depth=2)
+    for policy in (None, ev_policy):
+        calls.clear()
+        out = _run(adaptive_policy=policy)
+        assert gb.paged_offsets_context_ok() is False
+        assert list(out.tokens) == list(baseline.tokens)
+        assert len(calls) > 0, f"expected native qwen4 greedy draft above fence (policy={policy})"
+        assert out.stats.draft_native_pct == 100.0
+        declines = dict(out.stats.decline_counters or {})
+        assert not any(k.startswith("draft_eager:greedy_draft") for k in declines), declines
+        assert any(
+            d.get("draft_core") == "qwen4-draft-native"
+            for e in (out.stats.events or [])
+            for d in e.get("drafts", [])
+        )
+
+
 def _fingerprint(out):
     return {
         "tokens": list(out.tokens),

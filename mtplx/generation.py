@@ -19556,9 +19556,8 @@ def generate_mtpk(
         and draft_sampler.temperature <= 0
         and sampler.temperature <= 0
     )
-    _greedy_chain_eligible = (
-        _trio_context_ok
-        and draft_sampler.temperature <= 0
+    _greedy_chain_base_eligible = (
+        draft_sampler.temperature <= 0
         and sampler.temperature <= 0
         and a3b_target_prefix_route is None
         and constraint is None
@@ -19585,6 +19584,13 @@ def generate_mtpk(
         and _mtp_history_uses_committed_cache(mtp_history_policy)
         and _env_enabled_default_on("MTPLX_GREEDY_DRAFT_CHAIN")
     )
+    # Single-CB ReplaySite("qwen4.draft") uses fixed-shape TensorOffsetQSACache
+    # buckets across all context lengths (just like T>0 sampled drafting), so it
+    # must NOT inherit the legacy 12K eager greedy-trio fence (_trio_context_ok).
+    _greedy_qwen4_native_eligible = (
+        _greedy_chain_base_eligible and _qwen4_draft_prog_enabled
+    )
+    _greedy_chain_eligible = _trio_context_ok and _greedy_chain_base_eligible
     # Acceptance-EMA adaptive draft temperature (MTPLX_ADAPTIVE_DTEMP,
     # default off) — HYPER-PLAN §15 ship shape for the register-dependent
     # dtemp-0.85 lever. PRE-BOUND like the greedy chain above: activation is
@@ -22319,7 +22325,7 @@ def generate_mtpk(
         )
         _q4r_is_greedy = (
             not _q4r_is_sampled
-            and _greedy_chain_eligible
+            and _greedy_chain_base_eligible
             and not _draft_conf_trace
             and not (
                 _greedy_policy_metrics_from_chain
@@ -23155,7 +23161,7 @@ def generate_mtpk(
                 else:
                     _request_decline_counters["sampled_chain_eager"] += 1
         if (
-            _greedy_chain_eligible
+            _greedy_qwen4_native_eligible
             and not _greedy_chain_used
             and not used_device_core
             and cycle_depth > 0
@@ -23165,8 +23171,7 @@ def generate_mtpk(
         ):
             _chain_started = time.perf_counter()
             if (
-                _qwen4_draft_prog_enabled
-                and not _draft_conf_trace
+                not _draft_conf_trace
                 and not _vocab_guard_applied_full
             ):
                 _dp_gpolicy_active = (

@@ -1944,20 +1944,22 @@ def test_vision_splice_kwargs_always_match_callee_signatures():
     import inspect
     from functools import partial
 
+    import mtplx.block_draft.serve_loop
     import mtplx.generation
     import mtplx.models.inkling.generation
     import mtplx.runtime
     import mtplx.vision.splice
     from mtplx.engine import cohort_qwen35
 
-    # Inkling's loop is imported where it is called (generate_mtpk), so its own module
-    # is scanned for the signature of the ``generate`` that call reaches.
+    # Inkling's and block-draft's loops are imported where called (generate_mtpk /
+    # _maybe_generate_block_draft), so both modules are scanned for signatures.
     sources = [
         Path(openai.__file__),
         Path(mtplx.generation.__file__),
         Path(mtplx.runtime.__file__),
         Path(mtplx.vision.splice.__file__),
         Path(mtplx.models.inkling.generation.__file__),
+        Path(mtplx.block_draft.serve_loop.__file__),
     ]
 
     defs: dict[str, tuple[bool, bool]] = {}
@@ -1965,7 +1967,22 @@ def test_vision_splice_kwargs_always_match_callee_signatures():
     for source in sources:
         tree = ast.parse(source.read_text())
         for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef) and item.name == "__init__":
+                        params = [
+                            arg.arg
+                            for arg in (
+                                item.args.posonlyargs
+                                + item.args.args
+                                + item.args.kwonlyargs
+                            )
+                        ]
+                        defs[node.name] = (
+                            "vision_splice" in params,
+                            item.args.kwarg is not None,
+                        )
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 params = [
                     arg.arg
                     for arg in (
@@ -1997,15 +2014,25 @@ def test_vision_splice_kwargs_always_match_callee_signatures():
         if filename == "openai.py" and lineno in native_lines and ast.unparse(func) == "lane.prefill_request":
             assert "vision_splice" in inspect.signature(native_callback).parameters
             continue
-        if not isinstance(func, ast.Name):
+        if (
+            isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "_gen_mod"
+        ):
+            callee_name = func.attr
+        elif isinstance(func, ast.Name):
+            callee_name = func.id
+        else:
             problems.append(
                 f"{filename}:{lineno} passes vision_splice to a non-plain callee"
             )
             continue
-        declared, has_kwargs = defs.get(func.id, (False, False))
+        if callee_name == "dict":
+            continue
+        declared, has_kwargs = defs.get(callee_name, (False, False))
         if not (declared or has_kwargs):
             problems.append(
-                f"{filename}:{lineno} passes vision_splice to {func.id}() which does not accept it"
+                f"{filename}:{lineno} passes vision_splice to {callee_name}() which does not accept it"
             )
 
     assert not problems, "\n".join(problems)
@@ -3668,7 +3695,12 @@ def test_chat_long_context_depth_cap_resolves_runtime_depth(monkeypatch):
     assert captured["generation_mode"] == "mtp"
     assert captured["depth"] == 3
     assert captured["resolved_mtp_depth"] == 2
-    assert "depth=2" in captured["session_policy_fingerprint"]
+    # C3 trunk-KV identity omits decode-only knobs (depth= lives in _mtp_policy_fingerprint)
+    # so changing draft depth still hits cached trunk KV in RAM and SSD.
+    assert "depth=" not in captured["session_policy_fingerprint"]
+    assert "depth=2" in openai._mtp_policy_fingerprint(
+        state, generation_mode="mtp", depth=captured["resolved_mtp_depth"]
+    )
     observability = captured["request_observability"]
     assert observability["request_depth"] == 3
     assert observability["request_effective_mtp_depth"] == 2
@@ -4624,7 +4656,7 @@ def test_tool_choice_none_keeps_cached_schema_but_disables_calls(monkeypatch, cl
 
     def fake_run_generation(_state, prompt_ids, **kwargs):
         captured.append((list(prompt_ids), kwargs["session_policy_fingerprint"]))
-        return _fake_generation("The result is available.")
+        return _fake_generation("</think>\n\nThe result is available.")
 
     monkeypatch.setattr(openai, "_run_generation", fake_run_generation)
     client = TestClient(create_app(state))
@@ -4647,6 +4679,7 @@ def test_tool_choice_none_keeps_cached_schema_but_disables_calls(monkeypatch, cl
         if choice == "none":
             assert not response.json()["choices"][0]["message"].get("tool_calls")
     prompts = ["".join(map(chr, ids)) for ids, _fingerprint in captured]
+    assert len(prompts) == 2
     assert prompts[0].split("\n", 1)[0] == prompts[1].split("\n", 1)[0]
     # OpenCode's compact lane puts the tool name in its stable digest;
     # native/hybrid lanes carry the full JSON schema prefix.

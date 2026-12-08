@@ -11122,6 +11122,53 @@ class _SidecarGather:
         self._hot = self._flat_hot
         self._hot_cap_rows_val = self._flat_hot.capacity
 
+    def _native_hot_stat(self, key: str) -> int:
+        if self._hot_cap_rows <= 0:
+            return 0
+        native_ssd = getattr(self, "_native_ssd", None)
+        if native_ssd is None or getattr(native_ssd, "closed", False):
+            return 0
+        if int(getattr(native_ssd, "hot_cache_slots", 0) or 0) <= 0:
+            return 0
+        try:
+            return int(native_ssd.stats().get(key, 0) or 0)
+        except Exception:
+            return 0
+
+    @property
+    def hot_hits(self) -> int:
+        cur = self._native_hot_stat("hot_cache_hits")
+        base = int(getattr(self, "_native_hot_hits_base", 0))
+        return int(getattr(self, "_py_hot_hits", 0)) + max(0, cur - base)
+
+    @hot_hits.setter
+    def hot_hits(self, value: int) -> None:
+        val = int(value)
+        cur = self._native_hot_stat("hot_cache_hits")
+        if val == 0:
+            self._py_hot_hits = 0
+            self._native_hot_hits_base = cur
+            return
+        base = int(getattr(self, "_native_hot_hits_base", 0))
+        self._py_hot_hits = max(0, val - max(0, cur - base))
+
+    @property
+    def hot_misses(self) -> int:
+        cur = self._native_hot_stat("hot_cache_misses")
+        base = int(getattr(self, "_native_hot_misses_base", 0))
+        return int(getattr(self, "_py_hot_misses", 0)) + max(0, cur - base)
+
+    @hot_misses.setter
+    def hot_misses(self, value: int) -> None:
+        val = int(value)
+        cur = self._native_hot_stat("hot_cache_misses")
+        if val == 0:
+            self._py_hot_misses = 0
+            self._native_hot_misses_base = cur
+            return
+        base = int(getattr(self, "_native_hot_misses_base", 0))
+        self._py_hot_misses = max(0, val - max(0, cur - base))
+
     def verify_revisions(self, *, check_header_digest: bool = False) -> None:
         if self._segmented_table is not None:
             self._segmented_table.verify_revisions(
@@ -11541,8 +11588,8 @@ class _SidecarGather:
                 return fetched
 
             mats = hot.gather(uniq, _fetch_misses, names)
-            self.hot_hits += hot.hits - hits_before
-            self.hot_misses += hot.misses - misses_before
+            self._py_hot_hits = int(getattr(self, "_py_hot_hits", 0)) + (hot.hits - hits_before)
+            self._py_hot_misses = int(getattr(self, "_py_hot_misses", 0)) + (hot.misses - misses_before)
             return {name: mats[name][inverse] for name in names}
         miss = [int(r) for r in uniq if int(r) not in hot]
         if miss:
@@ -11569,8 +11616,8 @@ class _SidecarGather:
             pending = getattr(self, "_warm_pending", None)
             if pending:
                 pending.difference_update(miss)
-        self.hot_hits += len(uniq) - len(miss)
-        self.hot_misses += len(miss)
+        self._py_hot_hits = int(getattr(self, "_py_hot_hits", 0)) + (len(uniq) - len(miss))
+        self._py_hot_misses = int(getattr(self, "_py_hot_misses", 0)) + len(miss)
         rows = []
         for r in uniq:
             key = int(r)
