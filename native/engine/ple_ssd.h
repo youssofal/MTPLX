@@ -474,4 +474,15 @@ class PleSsdTable : public std::enable_shared_from_this<PleSsdTable> {
   std::atomic<uint64_t> stat_last_gather_ns_{0};
 };
 
+// Process-local active external-buffer stage registry enabling Engine replay
+// to commit pre-PLE command buffers (embed + Layer 0) before waiting on in-flight
+// SSD n-gram row gathers targeting unified Metal staging buffers.
+bool ple_has_active_stages() noexcept;
+bool ple_collect_overlapping_stages(
+    const uint8_t* base,
+    size_t nbytes,
+    std::vector<std::shared_ptr<PleAsyncTask>>* out);
+void ple_wait_async_task(const std::shared_ptr<PleAsyncTask>& task, uint64_t spin_us) noexcept;
+void ple_unregister_active_stage(const PleAsyncTask* raw) noexcept;
+
 } // namespace mtplx_engine

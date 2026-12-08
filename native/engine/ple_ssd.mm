@@ -266,7 +266,7 @@ class PleIoPool {
   void worker_loop() {
 #if defined(__APPLE__)
     ::pthread_setname_np("mtplx-ple-io");
-    ::pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+    ::pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
     std::unique_lock<std::mutex> lk(mu_);
     while (true) {
@@ -1069,11 +1069,206 @@ bool ple_dtype_is_float(PleDtype dt) noexcept {
 }
 
 // ---------------------------------------------------------------------------
+// Active external-buffer stage registry (for Layer-0 split-CB overlap)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct ActiveStageEntry {
+  const PleAsyncTask* raw = nullptr;
+  const uint8_t* ptr = nullptr;
+  size_t nbytes = 0;
+  std::weak_ptr<PleAsyncTask> task;
+};
+
+struct ActiveStageRegistry {
+#if defined(__APPLE__)
+  os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+#else
+  std::mutex lock;
+#endif
+  std::atomic<uint32_t> count{0};
+  std::vector<ActiveStageEntry> entries;
+
+  void acquire_lock() noexcept {
+#if defined(__APPLE__)
+    os_unfair_lock_lock(&lock);
+#else
+    lock.lock();
+#endif
+  }
+
+  void release_lock() noexcept {
+#if defined(__APPLE__)
+    os_unfair_lock_unlock(&lock);
+#else
+    lock.unlock();
+#endif
+  }
+};
+
+ActiveStageRegistry& active_stage_registry() noexcept {
+  // Intentionally leaked so process teardown never races a detached GCD block.
+  static auto* reg = new ActiveStageRegistry();
+  return *reg;
+}
+
+void ple_register_active_stage(
+    const uint8_t* ptr, size_t nbytes, const std::shared_ptr<PleAsyncTask>& task) {
+  if (ptr == nullptr || nbytes == 0 || !task) {
+    return;
+  }
+  auto& reg = active_stage_registry();
+  reg.acquire_lock();
+  reg.entries.push_back(ActiveStageEntry{task.get(), ptr, nbytes, task});
+  reg.count.store(static_cast<uint32_t>(reg.entries.size()), std::memory_order_release);
+  reg.release_lock();
+}
+
+inline bool ranges_overlap(const uint8_t* a, size_t alen, const uint8_t* b, size_t blen) noexcept {
+  if (a == nullptr || b == nullptr || alen == 0 || blen == 0) {
+    return false;
+  }
+  const uintptr_t a0 = reinterpret_cast<uintptr_t>(a);
+  const uintptr_t b0 = reinterpret_cast<uintptr_t>(b);
+  const uintptr_t a1 = (alen > std::numeric_limits<uintptr_t>::max() - a0)
+                           ? std::numeric_limits<uintptr_t>::max()
+                           : a0 + alen;
+  const uintptr_t b1 = (blen > std::numeric_limits<uintptr_t>::max() - b0)
+                           ? std::numeric_limits<uintptr_t>::max()
+                           : b0 + blen;
+  return a0 < b1 && b0 < a1;
+}
+
+} // namespace
+
+bool ple_has_active_stages() noexcept {
+  return active_stage_registry().count.load(std::memory_order_acquire) != 0;
+}
+
+void ple_unregister_active_stage(const PleAsyncTask* raw) noexcept {
+  if (raw == nullptr) {
+    return;
+  }
+  auto& reg = active_stage_registry();
+  if (reg.count.load(std::memory_order_relaxed) == 0) {
+    return;
+  }
+  reg.acquire_lock();
+  auto& vec = reg.entries;
+  for (size_t i = 0; i < vec.size();) {
+    if (vec[i].raw == raw || vec[i].task.expired()) {
+      vec[i] = std::move(vec.back());
+      vec.pop_back();
+    } else {
+      ++i;
+    }
+  }
+  reg.count.store(static_cast<uint32_t>(vec.size()), std::memory_order_release);
+  reg.release_lock();
+}
+
+void ple_snapshot_active_stages(std::vector<std::shared_ptr<PleAsyncTask>>* out) {
+  if (out == nullptr || !ple_has_active_stages()) {
+    return;
+  }
+  auto& reg = active_stage_registry();
+  reg.acquire_lock();
+  auto& vec = reg.entries;
+  out->reserve(out->size() + vec.size());
+  for (size_t i = 0; i < vec.size();) {
+    auto sp = vec[i].task.lock();
+    if (!sp) {
+      vec[i] = std::move(vec.back());
+      vec.pop_back();
+      continue;
+    }
+    out->push_back(std::move(sp));
+    ++i;
+  }
+  reg.count.store(static_cast<uint32_t>(vec.size()), std::memory_order_release);
+  reg.release_lock();
+}
+
+bool ple_collect_overlapping_stages(
+    const uint8_t* base,
+    size_t nbytes,
+    std::vector<std::shared_ptr<PleAsyncTask>>* out) {
+  if (base == nullptr || nbytes == 0 || out == nullptr || !ple_has_active_stages()) {
+    return false;
+  }
+  bool matched = false;
+  // Keep non-overlapping/duplicate locked tasks alive until after unlock so
+  // ~PleAsyncTask never re-enters ple_unregister_active_stage under this lock.
+  std::vector<std::shared_ptr<PleAsyncTask>> keep_alive;
+  auto& reg = active_stage_registry();
+  reg.acquire_lock();
+  auto& vec = reg.entries;
+  for (size_t i = 0; i < vec.size();) {
+    auto sp = vec[i].task.lock();
+    if (!sp) {
+      vec[i] = std::move(vec.back());
+      vec.pop_back();
+      continue;
+    }
+    if (ranges_overlap(base, nbytes, vec[i].ptr, vec[i].nbytes)) {
+      matched = true;
+      bool dup = false;
+      for (const auto& existing : *out) {
+        if (existing.get() == sp.get()) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup) {
+        out->push_back(std::move(sp));
+      }
+    }
+    if (sp) {
+      keep_alive.push_back(std::move(sp));
+    }
+    ++i;
+  }
+  reg.count.store(static_cast<uint32_t>(vec.size()), std::memory_order_release);
+  reg.release_lock();
+  return matched;
+}
+
+void ple_wait_async_task(const std::shared_ptr<PleAsyncTask>& task, uint64_t spin_us) noexcept {
+  if (!task) {
+    return;
+  }
+  if (task->finished.load(std::memory_order_acquire)) {
+    return;
+  }
+  if (spin_us > 0) {
+    const uint64_t start = now_ns();
+    const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+    const uint64_t budget_ns = spin_us * 1000ull;
+    const uint64_t deadline = (budget_ns > max_u64 - start) ? max_u64 : start + budget_ns;
+    while (now_ns() < deadline) {
+      if (task->finished.load(std::memory_order_acquire)) {
+        return;
+      }
+#if defined(__arm64__) || defined(__aarch64__)
+      __asm__ volatile("yield");
+#endif
+    }
+  }
+  dispatch_semaphore_wait(task->done_sem, DISPATCH_TIME_FOREVER);
+  // Broadcast latch: re-signal so subsequent join_async() or ~PyPleAsyncHandle()
+  // never deadlocks when Engine already awaited this task.
+  dispatch_semaphore_signal(task->done_sem);
+}
+
+// ---------------------------------------------------------------------------
 // PleAsyncTask
 // ---------------------------------------------------------------------------
 
 PleAsyncTask::PleAsyncTask() : done_sem(dispatch_semaphore_create(0)) {}
-PleAsyncTask::~PleAsyncTask() = default;
+PleAsyncTask::~PleAsyncTask() {
+  ple_unregister_active_stage(this);
+}
 
 // ---------------------------------------------------------------------------
 // PleSsdTable::HotRowCache (striped fixed-budget direct-mapped cache)
@@ -2700,8 +2895,14 @@ std::shared_ptr<PleAsyncTask> PleSsdTable::launch_async_task(
     throw;
   }
 
+  if (use_external_out && external_out != nullptr && !task->row_ids.empty()) {
+    const size_t ext_bytes =
+        task->row_ids.size() * static_cast<size_t>(dim_) * ple_dtype_itemsize(out_dtype);
+    ple_register_active_stage(external_out, ext_bytes, task);
+  }
+
   stat_async_calls_.fetch_add(1, std::memory_order_relaxed);
-  dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+  dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
   dispatch_async(q, ^{
     PleSsdTable* tbl = task->table.get();
     try {
@@ -2743,6 +2944,11 @@ std::shared_ptr<PleAsyncTask> PleSsdTable::launch_async_task(
       task->error_kind = 3;
       task->error_msg = "PleSsdTable: unknown async failure";
     }
+    if (task->use_external_out && task->error_kind == 0) {
+      // Unregister only on success so failed unjoined stages stay visible to
+      // Engine::commit_run until join_async() or ~PleAsyncTask() retires them.
+      ple_unregister_active_stage(task.get());
+    }
     task->finished.store(true, std::memory_order_release);
     tbl->exit_op();
     dispatch_semaphore_signal(task->done_sem);
@@ -2764,7 +2970,10 @@ PleAsyncResult PleSsdTable::join_async(const std::shared_ptr<PleAsyncTask>& task
   if (!task) {
     throw std::invalid_argument("PleSsdTable: invalid async handle");
   }
-  dispatch_semaphore_wait(task->done_sem, DISPATCH_TIME_FOREVER);
+  ple_wait_async_task(task, /*spin_us=*/0);
+  if (task->use_external_out) {
+    ple_unregister_active_stage(task.get());
+  }
   if (task->error_kind == 1) {
     throw std::out_of_range(task->error_msg);
   }

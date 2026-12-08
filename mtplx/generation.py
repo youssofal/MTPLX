@@ -14571,10 +14571,9 @@ def _maybe_generate_block_draft(
         and any(v is not None for v in _bd_cache.values())
     )
     auto_bd_loaded = resolved_spec == "auto" and smode_active and _has_loaded_bd
-    mtp_deferred = bool(getattr(rt, "_mtplx_mtp_deferred_for_block_drafter", False))
     fallback_mode = (
         "ar"
-        if (mode == "ar" or (not getattr(rt, "mtp_enabled", True) and not mtp_deferred))
+        if (mode == "ar" or not getattr(rt, "mtp_enabled", True))
         else "mtp"
     )
 
@@ -14611,7 +14610,7 @@ def _maybe_generate_block_draft(
     if mode == "ar":
         _note_bypass("ar_mode", include_auto_loaded=False)
         return None
-    if not getattr(rt, "mtp_enabled", True) and not mtp_deferred:
+    if not getattr(rt, "mtp_enabled", True):
         _note_bypass("mtp_disabled", include_auto_loaded=False)
         return None
     if constraint is not None:
@@ -17148,7 +17147,7 @@ def generate_mtpk(
             lane="gemma4_assistant",
         )
 
-    if not rt.mtp_enabled and not getattr(rt, "_mtplx_mtp_deferred_for_block_drafter", False):
+    if not rt.mtp_enabled:
         raise RuntimeError("generate_mtpk requires an MTP-enabled runtime")
     if getattr(rt, "backend_id", None) == "inkling2_loop":
         from .models.inkling.generation import generate
@@ -17222,12 +17221,6 @@ def generate_mtpk(
     if _block_draft_mtp_out is not None:
         _attach_dispatch_totals_to_output(_block_draft_mtp_out, _mtp_dispatch_before)
         return _block_draft_mtp_out
-    if not rt.mtp_enabled:
-        _lazy_mtp_loader = getattr(rt, "_mtplx_load_deferred_mtp", None)
-        if callable(_lazy_mtp_loader):
-            _lazy_mtp_loader()
-        if not rt.mtp_enabled:
-            raise RuntimeError("generate_mtpk requires an MTP-enabled runtime")
     # FR-Spec legacy lane (2026-08-25): when the pruned draft head is swapped
     # in globally (MTPLX_FRSPEC_LEGACY), sampled draft ids are LOCAL rows of
     # the shortlist. They are remapped to full-vocab ids at the single draft

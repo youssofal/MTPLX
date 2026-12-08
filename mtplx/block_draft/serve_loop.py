@@ -99,7 +99,12 @@ from .quantize import (
     resolve_quant_bits,
     resolve_quant_group_size,
 )
-from .runtime import FastBlockDrafterRuntime
+from .runtime import (
+    FastBlockDrafterRuntime,
+    FastLayoutCache,
+    _write_i32_slot,
+    begin_site_with_overlap as _begin_site_with_overlap_impl,
+)
 from .spec import ProposalHead
 from .tree import (
     DraftTree,
@@ -377,6 +382,48 @@ def _site_has_live_program(site: ReplaySite | None, geometry: Any) -> bool:
     return False
 
 
+def _read_accept_pair(decision: mx.array) -> tuple[int, int]:
+    """Read ``(accepted, next_token)`` int32 pair without ``.tolist()`` overhead."""
+
+    native_mod = _engine_runtime._NATIVE
+    reader = getattr(native_mod, "read_u32_pair", None) if native_mod is not None else None
+    if reader is not None:
+        try:
+            u0, u1 = reader(decision)
+            a = int(u0) - 0x100000000 if int(u0) >= 0x80000000 else int(u0)
+            b = int(u1) - 0x100000000 if int(u1) >= 0x80000000 else int(u1)
+            return a, b
+        except Exception:
+            pass
+    vals = decision.tolist()
+    return int(vals[0]), int(vals[1])
+
+
+def _write_scalar_i32_inplace(arr: mx.array, value: int) -> bool:
+    """Attempt zero-alloc in-place scalar update on a sole-owned evaluated int32/uint32 array."""
+
+    native_mod = _engine_runtime._NATIVE
+    writer = getattr(native_mod, "write_scalar_inplace", None) if native_mod is not None else None
+    if writer is None:
+        return False
+    try:
+        return bool(writer(arr, (int(value),)))
+    except Exception:
+        return False
+
+
+def _prev_hist_bytes(prev: Any) -> bytes:
+    """Canonical int64 row bytes for ``_ple_host_hist`` without redundant copies."""
+
+    if (
+        isinstance(prev, np.ndarray)
+        and prev.dtype == np.int64
+        and prev.flags.c_contiguous
+    ):
+        return prev.tobytes()
+    return np.asarray(prev, dtype=np.int64).reshape(1, -1).tobytes()
+
+
 def _begin_site_with_overlap(
     site: ReplaySite,
     geometry: Any,
@@ -389,186 +436,33 @@ def _begin_site_with_overlap(
     kin: Any,
     should_stop: Callable[[], bool] | None = None,
     on_submitted: Callable[[], None] | None = None,
+    before_fallback: Callable[[], None] | None = None,
+    fast_cache: FastLayoutCache | None = None,
+    layout_trusted: bool = False,
+    layout_gen: int = 0,
+    prefix_check_count: int = 0,
+    dirty_inputs: Sequence[mx.array] | None = None,
 ) -> Ticket:
-    """Invoke ``site.begin``, running ``on_submitted`` under the GPU replay when live.
+    """Delegate to ``runtime.begin_site_with_overlap`` (keeps single implementation)."""
 
-    Uses ``engine.run_patient(..., then_prepare=on_submitted)`` (which issues
-    ``submit()`` -> host callback -> ``collect()`` in ``try/finally``) so post-round
-    SSE emission and host bookkeeping overlap with Metal command-buffer execution
-    without touching ``inputs`` or leaving an uncollected flight on error.
-    """
-
-    if on_submitted is None:
-        return site.begin(
-            geometry,
-            inputs,
-            extra_refs=extra_refs,
-            quiet=quiet,
-            planned=planned,
-            windows=windows,
-            kin=kin,
-            should_stop=should_stop,
-        )
-
-    mode = _engine_runtime.mode()
-    if mode in ("0", "shadow") or getattr(site, "_open", None) is not None:
-        return site.begin(
-            geometry,
-            inputs,
-            extra_refs=extra_refs,
-            quiet=quiet,
-            planned=planned,
-            windows=windows,
-            kin=kin,
-            should_stop=should_stop,
-        )
-
-    resolve_engine = getattr(site, "_resolve_engine", None)
-    layout_key_fn = getattr(site, "_layout_key", None)
-    mixed_declines_fn = getattr(site, "_mixed_declines", None)
-    entries = getattr(site, "_entries", None)
-    engine = resolve_engine() if callable(resolve_engine) else None
-    run_patient = getattr(engine, "run_patient", None) if engine is not None else None
-    if (
-        engine is None
-        or not callable(run_patient)
-        or not callable(layout_key_fn)
-        or not callable(mixed_declines_fn)
-        or not isinstance(entries, dict)
-    ):
-        return site.begin(
-            geometry,
-            inputs,
-            extra_refs=extra_refs,
-            quiet=quiet,
-            planned=planned,
-            windows=windows,
-            kin=kin,
-            should_stop=should_stop,
-        )
-
-    started = time.perf_counter()
-    try:
-        before_inputs = started
-        mx.eval(*inputs)
-        full_key = (geometry, layout_key_fn(engine, inputs))
-        inputs_s = time.perf_counter() - before_inputs
-    except Exception:
-        return site.begin(
-            geometry,
-            inputs,
-            extra_refs=extra_refs,
-            quiet=quiet,
-            planned=planned,
-            windows=windows,
-            kin=kin,
-            should_stop=should_stop,
-        )
-
-    entry = entries.get(full_key)
-    if (
-        entry is None
-        or getattr(entry, "state", None) != "live"
-        or getattr(entry, "program", None) is None
-        or mixed_declines_fn()
-    ):
-        return site.begin(
-            geometry,
-            inputs,
-            extra_refs=extra_refs,
-            started=started,
-            entered=started,
-            quiet=quiet,
-            planned=planned,
-            windows=windows,
-            kin=kin,
-            should_stop=should_stop,
-        )
-
-    counters = site.counters
-    counters["calls"] += 1
-    move_to_end = getattr(entries, "move_to_end", None)
-    if callable(move_to_end):
-        move_to_end(full_key)
-    entry.calls += 1
-    if planned:
-        geometries = getattr(site, "_geometries", None)
-        known = geometries.get(geometry) if isinstance(geometries, dict) else None
-        if known is not None:
-            known.fenced_run = 0
-
-    try:
-        outputs, illegal = run_patient(
-            entry.program,
-            inputs,
-            extra_refs=extra_refs,
-            slice_ms=2000,
-            limit_ms=30_000,
-            should_stop=should_stop,
-            then_prepare=on_submitted,
-        )
-    except _engine_runtime.ReplayLost as exc:
-        site._refuse(entry, f"replay_lost_{exc.code}", repr(exc))
-        if exc.wrote_inputs:
-            site._count("replay_lost")
-            raise
-        reason = f"refused:{entry.refused}"
-        site._count(reason)
-        return Ticket(site, entry, "fallback", reason)
-    except Exception as exc:
-        site._refuse(entry, "run_error", repr(exc))
-        reason = f"refused:{entry.refused}"
-        site._count(reason)
-        return Ticket(site, entry, "fallback", reason)
-
-    if illegal:
-        site._count(illegal)
-        if illegal == "input_buffer_small":
-            detail = getattr(engine, "last_short_detail", None)
-            site._say(
-                "short",
-                f"program {entry.digest}: a written input arrived in a "
-                f"buffer shorter than the program needs "
-                f"({detail() if detail is not None else 'no detail'}); MLX serves",
-                limit=3,
-            )
-        return Ticket(site, entry, "fallback", illegal)
-
-    ticket = Ticket(site, entry, "native", "")
-    ticket.outputs = list(outputs)
-    counters["native"] += 1
-    counters["native_calls"] += 1
-    entry.native_runs += 1
-    dispatched = counters["cut_dispatches"]
-    for cut, count in entry.cut_dispatches.items():
-        dispatched[cut] = dispatched.get(cut, 0) + count
-    try:
-        last = engine.last_run()
-    except Exception:
-        last = None
-    now = time.perf_counter()
-    if last:
-        for name in ("launches", "command_buffers", "encode_ns", "gpu_ns", "cpu_ns"):
-            counters[name] += int(last.get(name, 0) or 0)
-        counters["inputs_grown"] += int(last.get("grown", 0) or 0)
-        counters["inputs_grown_bytes"] += int(last.get("grown_bytes", 0) or 0)
-        wall = int(last.get("wall_ns", 0) or 0)
-        gpu = int(last.get("gpu_ns", 0) or 0)
-        encode = int(last.get("encode_ns", 0) or 0)
-        inputs_ns = int(inputs_s * 1e9)
-        ticket._sample = (
-            wall,
-            gpu,
-            encode,
-            max(0, wall - gpu - encode),
-            0,
-            inputs_ns,
-            max(0, int((now - started) * 1e9) - wall - inputs_ns),
-        )
-    counters["native_wall_s"] += now - started
-    ticket._started = started
-    ticket._returned = now
-    return ticket
+    return _begin_site_with_overlap_impl(
+        site,
+        geometry,
+        inputs,
+        extra_refs=extra_refs,
+        quiet=quiet,
+        planned=planned,
+        windows=windows,
+        kin=kin,
+        should_stop=should_stop,
+        on_submitted=on_submitted,
+        before_fallback=before_fallback,
+        fast_cache=fast_cache,
+        layout_trusted=layout_trusted,
+        layout_gen=layout_gen,
+        prefix_check_count=prefix_check_count,
+        dirty_inputs=dirty_inputs,
+    )
 
 
 def _env_flag(name: str, *, default: bool = True) -> bool:
@@ -2646,6 +2540,22 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
     Qwen3.8-27B), with full vision splice / ``rope_delta`` and S-Mode support.
     """
 
+    _cached_ple_groups: tuple[tuple[int, ...], ...] | None = None
+    _cached_ple_helpers: tuple[Any, Any, Any] | None = None
+    _cached_min_cap: int = 0
+    _cap_epoch: int = 0
+    _pending_verify_finalize: Callable[[], None] | None = None
+    _verify_layout_trusted: bool = False
+    _verify_layout_gen: int = 0
+    _round_layout_trusted: bool = False
+    _round_layout_gen: int = 0
+    _round_last_ring_id: int = 0
+    _round_windows_cache: dict[tuple[int, int, int], Any] | None = None
+    _verify_fast_layout_cache: FastLayoutCache | None = None
+    _round_fast_layout_cache: FastLayoutCache | None = None
+    _cap_sig_cache: dict[tuple[int | None, int], tuple[Any, ...]] | None = None
+    _dirty_commit_offsets: list[mx.array] | None = None
+
     def __init__(
         self,
         rt: Any,
@@ -2815,6 +2725,21 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         )
         self._qsa_trim_entries: list[Any] = []
         self._round_windows_cache: dict[tuple[int, int, int], Any] = {}
+        self._verify_fast_layout_cache = FastLayoutCache(max_entries=16)
+        self._round_fast_layout_cache = FastLayoutCache(max_entries=16)
+        self._verify_layout_trusted: bool = False
+        self._verify_layout_gen: int = 0
+        self._round_layout_trusted: bool = False
+        self._round_layout_gen: int = 0
+        self._round_last_ring_id: int = 0
+        self._scalar_i32_slots: dict[Any, mx.array] = {}
+        self._cached_ple_groups: tuple[tuple[int, ...], ...] | None = None
+        self._cached_ple_helpers: tuple[Any, Any, Any] | None = None
+        self._cached_min_cap: int = 0
+        self._cap_epoch: int = 0
+        self._cap_sig_cache: dict[tuple[int | None, int], tuple[Any, ...]] = {}
+        self._pending_verify_finalize: Callable[[], None] | None = None
+        self._dirty_commit_offsets: list[mx.array] = []
 
         # Telemetry counters
         self.native_verify_rounds: int = 0
@@ -2879,6 +2804,54 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             self._ple_arange_cache[n] = arr
         return arr
 
+    def _invalidate_layout_caches(self) -> None:
+        self._verify_layout_trusted = False
+        self._verify_layout_gen += 1
+        self._round_layout_trusted = False
+        self._round_layout_gen += 1
+        self._round_last_ring_id = 0
+        self._cached_min_cap = 0
+        self._cap_epoch += 1
+        if self._cap_sig_cache is not None:
+            self._cap_sig_cache.clear()
+        if self._verify_fast_layout_cache is not None:
+            self._verify_fast_layout_cache.invalidate()
+        if self._round_fast_layout_cache is not None:
+            self._round_fast_layout_cache.invalidate()
+
+    def _get_ssd_ple_layer_groups(self) -> tuple[tuple[int, ...], ...]:
+        cached = self._cached_ple_groups
+        if cached is not None:
+            return cached
+        groups = _ssd_ple_layer_groups(
+            self.text_model, out_dtype=self._target_stream_dtype
+        )
+        self._cached_ple_groups = groups
+        return groups
+
+    def _get_ple_decode_helpers(self) -> tuple[Any, Any, Any]:
+        cached = self._cached_ple_helpers
+        if cached is not None:
+            return cached
+        from ..kernels.ple_fast_decode import (
+            _embedding_host_consts,
+            _sidecar_src_tag,
+            fast_ngram_rows_np,
+        )
+
+        helpers = (_embedding_host_consts, _sidecar_src_tag, fast_ngram_rows_np)
+        self._cached_ple_helpers = helpers
+        return helpers
+
+    def finalize_pending_verify(self) -> None:
+        """Complete any deferred post-verify cache rebind/ticket finish/PLE pool recycle."""
+
+        fn = self._pending_verify_finalize
+        if fn is None:
+            return
+        self._pending_verify_finalize = None
+        fn()
+
     def _drain_ple_anchor(self) -> None:
         """Join any in-flight anchor ``stage_async`` tasks and recycle their staging buffers."""
         pending = self._pending_ple_anchor
@@ -2929,23 +2902,22 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         tok_tuple = tuple(int(t) for t in block_tokens)
         if not tok_tuple:
             return False
-        groups = _ssd_ple_layer_groups(
-            self.text_model, out_dtype=self._target_stream_dtype
-        )
+        groups = self._get_ssd_ple_layer_groups()
         if not groups:
             return False
-        from ..kernels.ple_fast_decode import (
-            _embedding_host_consts,
-            _sidecar_src_tag,
-            fast_ngram_rows_np,
+        _embedding_host_consts, _sidecar_src_tag, fast_ngram_rows_np = (
+            self._get_ple_decode_helpers()
         )
 
         ids_np = np.asarray([tok_tuple], dtype=np.int64)
         bsz, seq_len = 1, len(tok_tuple)
-        prev_np = np.asarray(self._ple_host_hist, dtype=np.int64)
-        if prev_np.ndim == 1:
-            prev_np = prev_np.reshape(1, -1)
-        prev_bytes = prev_np.tobytes()
+        prev_raw = self._ple_host_hist
+        prev_np = (
+            prev_raw
+            if (isinstance(prev_raw, np.ndarray) and prev_raw.dtype == np.int64 and prev_raw.ndim == 2)
+            else np.asarray(prev_raw, dtype=np.int64).reshape(1, -1)
+        )
+        prev_bytes = _prev_hist_bytes(prev_np)
         launched: list[tuple[tuple[int, ...], Any, Any, Any, tuple[Any, ...], mx.array]] = []
         try:
             for grp in groups:
@@ -3018,6 +2990,33 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         self._pending_ple_aux_job = (tok_tuple, prev_bytes, groups, launched)
         return True
 
+    def _peek_ple_aux_async(
+        self,
+        block_tokens: Sequence[int] | None,
+        expected_groups: tuple[tuple[int, ...], ...],
+    ) -> list[mx.array] | None:
+        """Return pre-allocated staging buffers for an active matching PLE job without joining."""
+
+        job = self._pending_ple_aux_job
+        if job is None or block_tokens is None:
+            return None
+        cur_prev = self._ple_host_hist
+        if cur_prev is None:
+            return None
+        tok_tuple, prev_bytes, groups, items = job
+        if (
+            groups != expected_groups
+            or tuple(int(t) for t in block_tokens) != tok_tuple
+            or _prev_hist_bytes(cur_prev) != prev_bytes
+        ):
+            return None
+        bufs: list[mx.array] = []
+        for _grp, _sidecar, _n_ssd, _nh, _pkey, buf in items:
+            if not isinstance(buf, mx.array):
+                return None
+            bufs.append(buf)
+        return bufs
+
     def _consume_ple_aux_async(
         self,
         block_tokens: Sequence[int] | None,
@@ -3037,7 +3036,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             block_tokens is not None
             and cur_prev is not None
             and tuple(int(t) for t in block_tokens) == tok_tuple
-            and np.asarray(cur_prev, dtype=np.int64).reshape(1, -1).tobytes() == prev_bytes
+            and _prev_hist_bytes(cur_prev) == prev_bytes
         )
         if not matched:
             for _grp, _sidecar, n_ssd, nh, pkey, buf in items:
@@ -3081,15 +3080,10 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         if not self._has_ssd_ple or self._ple_host_hist is None:
             return 0
         try:
-            from ..kernels.ple_fast_decode import (
-                _embedding_host_consts,
-                _sidecar_src_tag,
-                fast_ngram_rows_np,
+            _embedding_host_consts, _sidecar_src_tag, fast_ngram_rows_np = (
+                self._get_ple_decode_helpers()
             )
-
-            groups = _ssd_ple_layer_groups(
-                self.text_model, out_dtype=self._target_stream_dtype
-            )
+            groups = self._get_ssd_ple_layer_groups()
             use_async = _env_flag(_SSD_ASYNC_OVERLAP_ENV, default=True)
             total_started = 0
             anchor_arr = np.asarray([[int(anchor)]], dtype=np.int64)
@@ -3431,6 +3425,8 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 pass
 
         self.length = total
+        self._cached_ple_groups = None
+        self._invalidate_layout_caches()
         self._init_ple_host_hist(prompt_ids)
         self._setup_compiled_verify(
             reserve_tokens=max(self.block_size * 4, int(reserve_tokens)),
@@ -3480,7 +3476,9 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         from ..one_copy import one_copy_runtime
 
         progress_heartbeat.tick()
+        self.finalize_pending_verify()
         self.flush_deferred_gdn()
+        self._invalidate_layout_caches()
         self._qsa_trim_entries = []
         keep_cap = one_copy_runtime(self.rt)
         converted: list[Any] = []
@@ -3729,7 +3727,10 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             and callable(getattr(entry, "is_trimmable", None))
             and entry.is_trimmable()
         ]
-        self._round_windows_cache.clear()
+        if self._round_windows_cache is not None:
+            self._round_windows_cache.clear()
+        else:
+            self._round_windows_cache = {}
         self._can_compile_verify = True
         if self._native_enabled and mx.default_device() == mx.gpu:
             self._verify_site = _verify_site(self.rt, is_widened=self.is_widened)
@@ -3893,9 +3894,11 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         return target
 
     def _ensure_verify_capacity(self, width: int) -> bool:
+        needed = int(self.length) + int(width)
+        if self._cached_min_cap > 0 and needed <= self._cached_min_cap:
+            return False
         grew = False
         step = _QSA_CAPACITY_BUCKET
-        needed = int(self.length) + int(width)
         plan = self._state_plan
         if not plan:
             plan = [
@@ -3907,6 +3910,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 for idx, entry in enumerate(self.cache)
                 if isinstance(entry, (TensorOffsetQSACache, TensorOffsetKVCache))
             ]
+        min_safe_cap = 1 << 60
         for idx, kind, _n in plan:
             entry = self.cache[idx]
             if kind == "qsa":
@@ -3945,6 +3949,18 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 ):
                     if entry.activate_rows_gather(needed):
                         grew = True
+                eff_cap = min(
+                    int(entry.capacity),
+                    int(getattr(entry, "dense_capacity", entry.capacity)),
+                )
+                if (
+                    getattr(entry, "rows_gather_enabled", False)
+                    and not getattr(entry, "fixed_rows_gather", False)
+                ):
+                    rg_min = int(getattr(entry, "rows_gather_min_context", 0) or 0)
+                    if rg_min > 0:
+                        eff_cap = min(eff_cap, max(0, rg_min - 1))
+                min_safe_cap = min(min_safe_cap, eff_cap)
             elif kind == "full_attn":
                 if entry.keys is not None and needed > int(entry.keys.shape[2]):
                     target = self._next_power_of_two_bucket(
@@ -3955,9 +3971,17 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     )
                     entry.ensure_capacity(target)
                     grew = True
-        if grew and self._state_plan:
-            self._shadow = _make_shadow_cache(self.cache, self._state_plan)
-            _clear_shadow_refs(self._shadow, self._state_plan)
+                if entry.keys is not None:
+                    min_safe_cap = min(min_safe_cap, int(entry.keys.shape[2]))
+        if grew:
+            self._invalidate_layout_caches()
+            if self._state_plan:
+                self._shadow = _make_shadow_cache(self.cache, self._state_plan)
+                _clear_shadow_refs(self._shadow, self._state_plan)
+        if self._state_plan and min_safe_cap < (1 << 60):
+            self._cached_min_cap = min_safe_cap
+        else:
+            self._cached_min_cap = 0
         return grew
 
     def _read_state_leaves(self) -> list[mx.array]:
@@ -3971,16 +3995,15 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         return leaves
 
     def _cache_capacity_signature(self, width: int | None = None) -> tuple[Any, ...]:
+        ck = (int(width) if width is not None else None, self._cap_epoch)
+        if self._cached_min_cap > 0 and self._cap_sig_cache is not None:
+            cached = self._cap_sig_cache.get(ck)
+            if cached is not None:
+                return cached
         sig: list[Any] = []
         for idx, kind, _n in self._state_plan:
             entry = self.cache[idx]
             if kind == "qsa":
-                # On the rows-gather lane (>= indexer_budget, untiled), the compiled
-                # program reads ``entry.capacity`` (8K-bucketed), NOT unbucketed
-                # ``entry.dense_capacity`` (256-row steps). Using effective
-                # ``attention_capacity(width)`` avoids spurious native program
-                # re-recordings (3 -> 1 compiled declines) on every warm follow-up
-                # turn whose prompt crosses a 256-row edge inside the same 8K bucket.
                 attn_cap_fn = getattr(entry, "attention_capacity", None)
                 if width is not None and callable(attn_cap_fn):
                     eff_attn_cap = int(attn_cap_fn(int(width)))
@@ -4002,7 +4025,10 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 sig.append(("fa", cap))
             elif kind == "paged_attn":
                 sig.append(("paged", int(getattr(entry, "num_blocks", 0))))
-        return tuple(sig)
+        out = tuple(sig)
+        if self._cached_min_cap > 0 and self._cap_sig_cache is not None:
+            self._cap_sig_cache[ck] = out
+        return out
 
     def _get_compiled_verify_program(
         self,
@@ -5097,6 +5123,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             if fuse_accept
             else None
         )
+        self.finalize_pending_verify()
         self._ensure_verify_capacity(width)
         if self._deferred_pending_keep > 0 and self._deferred_prev_width != width:
             self.flush_deferred_gdn()
@@ -5154,11 +5181,24 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         self._deferred_prev_captures = list(zero_caps)
         del zero_caps, prev_caps
 
-        prev_pos_arr = mx.array([int(prev_pos)], dtype=mx.int32)
-        anchor_id_arr = mx.array([[int(anchor)]], dtype=mx.int32)
-        pos_arr = mx.array([int(pos)], dtype=mx.int32)
-        ring_start_arr = mx.array([int(ring.start)], dtype=mx.int32)
-        ring_end_arr = mx.array([int(ring.end)], dtype=mx.int32)
+        dirty_round: list[mx.array] = [uniforms]
+        if self._dirty_commit_offsets:
+            dirty_round.extend(self._dirty_commit_offsets)
+            self._dirty_commit_offsets.clear()
+        prev_pos_arr, d0 = _write_i32_slot(self._scalar_i32_slots, "r_prev_pos", (1,), (int(prev_pos),))
+        anchor_id_arr, d1 = _write_i32_slot(self._scalar_i32_slots, "r_anchor", (1, 1), (int(anchor),))
+        pos_arr, d2 = _write_i32_slot(self._scalar_i32_slots, "r_pos", (1,), (int(pos),))
+        ring_start_arr, d3 = _write_i32_slot(self._scalar_i32_slots, "r_ring_start", (1,), (int(ring.start),))
+        ring_end_arr, d4 = _write_i32_slot(self._scalar_i32_slots, "r_ring_end", (1,), (int(ring.end),))
+        for _a, _d in (
+            (prev_pos_arr, d0),
+            (anchor_id_arr, d1),
+            (pos_arr, d2),
+            (ring_start_arr, d3),
+            (ring_end_arr, d4),
+        ):
+            if _d:
+                dirty_round.append(_a)
         assert self._rope_delta_arr is not None
         rope_delta_arr = self._rope_delta_arr
 
@@ -5171,6 +5211,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         if fuse_accept:
             assert u_accept is not None and u_sample is not None
             accept_inputs = (u_accept, u_sample)
+            dirty_round.extend(accept_inputs)
         first_input = 10 + len(accept_inputs)
         n_state = len(state_in)
         inputs = [
@@ -5230,6 +5271,9 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                         width=width,
                     )
                     self._round_windows_cache[wkey] = windows
+                r_trusted = bool(
+                    self._round_layout_trusted and id(ring) == self._round_last_ring_id
+                )
                 ticket = _begin_site_with_overlap(
                     site,
                     geometry,
@@ -5241,6 +5285,11 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     kin=kin,
                     should_stop=should_stop,
                     on_submitted=on_submitted,
+                    fast_cache=self._round_fast_layout_cache,
+                    layout_trusted=r_trusted,
+                    layout_gen=self._round_layout_gen,
+                    prefix_check_count=first_input,
+                    dirty_inputs=dirty_round if r_trusted else None,
                 )
 
         identity = (id(fn), width)
@@ -5264,7 +5313,10 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                         host["active_shadow"] = None
                         _clear_shadow_refs(self._shadow, self._state_plan)
                     route = "compiled"
-        except Exception:
+        except BaseException:
+            self._round_layout_trusted = False
+            self._round_layout_gen += 1
+            self._round_last_ring_id = 0
             if not ring.keys:
                 tail_kv = inputs[-(2 * n_ring_layers) :]
                 ring.keys = [tail_kv[2 * i] for i in range(n_ring_layers)]
@@ -5353,10 +5405,16 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         self.deferred_gdn_rounds += 1
         self.fused_round_rounds += 1
         if route == "native":
+            self._round_layout_trusted = True
+            self._round_last_ring_id = id(ring)
+            self._verify_layout_trusted = False
             self.fused_round_native_rounds += 1
             self.native_verify_rounds += 1
             drafter_rt.propose_native += 1
         else:
+            self._round_layout_trusted = False
+            self._round_layout_gen += 1
+            self._round_last_ring_id = 0
             self.compiled_verify_rounds += 1
             drafter_rt.propose_compiled += 1
             self._note_site_non_native(
@@ -5404,6 +5462,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         if obs_rows < 1 or obs_rows > block_size:
             raise ValueError(f"prev_taps_3d rows={obs_rows} out of range [1, {block_size}]")
         tap_pad_max = width if _env_flag(_TAP_UNPAD_ENV, default=True) else block_size
+        self.finalize_pending_verify()
         self._ensure_verify_capacity(width)
         if self._deferred_pending_keep > 0 and self._deferred_prev_width != width:
             self.flush_deferred_gdn()
@@ -5462,11 +5521,25 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         self._deferred_prev_captures = list(zero_caps)
         del zero_caps, prev_caps
 
-        prev_pos_arr = mx.array([int(prev_pos)], dtype=mx.int32)
-        anchor_id_arr = mx.array([[int(anchor)]], dtype=mx.int32)
-        pos_arr = mx.array([int(pos)], dtype=mx.int32)
-        ring_start_arr = mx.array([int(ring.start)], dtype=mx.int32)
-        ring_end_arr = mx.array([int(ring.end)], dtype=mx.int32)
+        dirty_round: list[mx.array] = []
+        if self._dirty_commit_offsets:
+            dirty_round.extend(self._dirty_commit_offsets)
+            self._dirty_commit_offsets.clear()
+        prev_pos_arr, d0 = _write_i32_slot(self._scalar_i32_slots, "rg_prev_pos", (1,), (int(prev_pos),))
+        anchor_id_arr, d1 = _write_i32_slot(self._scalar_i32_slots, "rg_anchor", (1, 1), (int(anchor),))
+        pos_arr, d2 = _write_i32_slot(self._scalar_i32_slots, "rg_pos", (1,), (int(pos),))
+        ring_start_arr, d3 = _write_i32_slot(self._scalar_i32_slots, "rg_ring_start", (1,), (int(ring.start),))
+        ring_end_arr, d4 = _write_i32_slot(self._scalar_i32_slots, "rg_ring_end", (1,), (int(ring.end),))
+        for _a, _d in (
+            (prev_pos_arr, d0),
+            (anchor_id_arr, d1),
+            (pos_arr, d2),
+            (ring_start_arr, d3),
+            (ring_end_arr, d4),
+        ):
+            if _d:
+                dirty_round.append(_a)
+        first_input = 8
         assert self._rope_delta_arr is not None
         rope_delta_arr = self._rope_delta_arr
 
@@ -5528,6 +5601,9 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                         width=width,
                     )
                     self._round_windows_cache[wkey] = windows
+                r_trusted = bool(
+                    self._round_layout_trusted and id(ring) == self._round_last_ring_id
+                )
                 ticket = _begin_site_with_overlap(
                     site,
                     geometry,
@@ -5539,6 +5615,11 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     kin=kin,
                     should_stop=should_stop,
                     on_submitted=on_submitted,
+                    fast_cache=self._round_fast_layout_cache,
+                    layout_trusted=r_trusted,
+                    layout_gen=self._round_layout_gen,
+                    prefix_check_count=first_input,
+                    dirty_inputs=dirty_round if r_trusted else None,
                 )
 
         identity = (id(fn), width)
@@ -5562,7 +5643,10 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                         host["active_shadow"] = None
                         _clear_shadow_refs(self._shadow, self._state_plan)
                     route = "compiled"
-        except Exception:
+        except BaseException:
+            self._round_layout_trusted = False
+            self._round_layout_gen += 1
+            self._round_last_ring_id = 0
             if not ring.keys:
                 tail_kv = inputs[-(2 * n_ring_layers) :]
                 ring.keys = [tail_kv[2 * i] for i in range(n_ring_layers)]
@@ -5639,10 +5723,16 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         self.deferred_gdn_rounds += 1
         self.fused_round_rounds += 1
         if route == "native":
+            self._round_layout_trusted = True
+            self._round_last_ring_id = id(ring)
+            self._verify_layout_trusted = False
             self.fused_round_native_rounds += 1
             self.native_verify_rounds += 1
             drafter_rt.propose_native += 1
         else:
+            self._round_layout_trusted = False
+            self._round_layout_gen += 1
+            self._round_last_ring_id = 0
             self.compiled_verify_rounds += 1
             drafter_rt.propose_compiled += 1
             self._note_site_non_native(
@@ -5677,6 +5767,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
     def flush_deferred_gdn(self) -> bool:
         """Materialize any pending deferred GDN commit into ``self.cache`` (bit-identical)."""
 
+        self.finalize_pending_verify()
         if not self._deferred_gdn_enabled or self._deferred_pending_keep <= 0:
             return False
         from ..kernels import gdn_deferred_verify
@@ -5723,6 +5814,11 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         if self._deferred_ple_enabled:
             self._deferred_ple_prev_captures = list(self._deferred_ple_zero_captures)
             self._pending_deferred_ple_caps = None
+        self._verify_layout_trusted = False
+        self._verify_layout_gen += 1
+        self._round_layout_trusted = False
+        self._round_layout_gen += 1
+        self._round_last_ring_id = 0
         return True
 
     def verify(
@@ -5738,13 +5834,29 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         accept_vocab_size: int | None = None,
         on_submitted: Callable[[], None] | None = None,
         should_stop: Callable[[], bool] | None = None,
+        defer_rebind: bool = False,
+        input_ids_override: mx.array | None = None,
     ) -> VerifyStepResult:
         """Verify ``block`` (width ``M``) returning logits, taps, and optional in-step reads."""
 
+        self.finalize_pending_verify()
         width = len(block)
         block_list = [int(t) for t in block]
         self._last_verify_block_tokens = block_list
-        input_ids = mx.array([block_list], dtype=mx.int32)
+        input_ids_dirty = False
+        if (
+            input_ids_override is not None
+            and input_ids_override.dtype == mx.int32
+            and tuple(input_ids_override.shape) == (1, width)
+        ):
+            input_ids = input_ids_override
+        else:
+            input_ids, input_ids_dirty = _write_i32_slot(
+                self._scalar_i32_slots,
+                ("verify_ids", width),
+                (1, width),
+                block_list,
+            )
         greedy = sampler.greedy
         exact_flag = bool(greedy and self.smode_session is None)
         row_stable_flag = bool(greedy and self.smode_session is None)
@@ -5754,6 +5866,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             try:
                 return self._verify_compiled(
                     input_ids=input_ids,
+                    input_ids_dirty=input_ids_dirty,
                     block_tokens=block_list,
                     width=width,
                     greedy=greedy,
@@ -5769,6 +5882,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     accept_vocab_size=accept_vocab_size,
                     on_submitted=on_submitted,
                     should_stop=should_stop,
+                    defer_rebind=defer_rebind,
                 )
             except Exception as exc:
                 from ..engine.runtime import ReplayLost
@@ -5799,6 +5913,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         self,
         *,
         input_ids: mx.array,
+        input_ids_dirty: bool = True,
         block_tokens: Sequence[int] | None = None,
         width: int,
         greedy: bool,
@@ -5814,7 +5929,9 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         accept_vocab_size: int | None = None,
         on_submitted: Callable[[], None] | None = None,
         should_stop: Callable[[], bool] | None = None,
+        defer_rebind: bool = False,
     ) -> VerifyStepResult:
+        self.finalize_pending_verify()
         self._ensure_verify_capacity(width)
         use_deferred_gdn = bool(
             self._deferred_gdn_enabled and 2 <= int(width) <= self.block_size
@@ -5842,9 +5959,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         ple_release_slots: list[tuple[tuple[Any, ...], mx.array]] = []
         defer_ple_join = False
         if use_aux:
-            static_groups = _ssd_ple_layer_groups(
-                self.text_model, out_dtype=self._target_stream_dtype
-            )
+            static_groups = self._get_ssd_ple_layer_groups()
             pending_job = self._pending_ple_aux_job
             cur_prev = self._ple_host_hist
             if (
@@ -5853,10 +5968,10 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 and cur_prev is not None
                 and pending_job[0] == tuple(int(t) for t in block_tokens)
                 and pending_job[2] == static_groups
-                and np.asarray(cur_prev, dtype=np.int64).reshape(1, -1).tobytes() == pending_job[1]
+                and _prev_hist_bytes(cur_prev) == pending_job[1]
             ):
                 # Keep GCD stage_async running while program lookup, state_in gather,
-                # deferred_prev prep, and geometry assembly execute on CPU.
+                # geometry assembly, and (when live native) Layer 0 GPU execution run.
                 aux_groups = static_groups
                 defer_ple_join = True
             else:
@@ -5911,6 +6026,8 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         )
 
         route = ""
+        ple_overlap_active = False
+        deferred_ple_to_finalize = False
         try:
             fn, host = self._get_compiled_verify_program(
                 width=width,
@@ -5950,40 +6067,6 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 del zero_caps, prev_caps
 
             cap_sig = self._cache_capacity_signature(width=int(width))
-            if defer_ple_join:
-                joined = self._consume_ple_aux_async(block_tokens)
-                if joined is not None:
-                    aux_groups, aux_args, ple_release_slots = joined
-                else:
-                    compiled_aux_by_layer = _prepare_qwen4_ple_aux_by_layer(
-                        self.text_model,
-                        input_ids,
-                        self.cache,
-                        host_prev_np=self._ple_host_hist,
-                        block_tokens=block_tokens,
-                        out_dtype=self._target_stream_dtype,
-                    )
-                    aux_args = [compiled_aux_by_layer[grp[0]] for grp in aux_groups]
-
-            prefix_args: list[mx.array] = [input_ids]
-            if aux_args:
-                prefix_args.extend(aux_args)
-            if self._rope_delta_arr is not None:
-                prefix_args.append(self._rope_delta_arr)
-            if prev_keep_arr is not None:
-                prefix_args.append(prev_keep_arr)
-            if fuse_accept:
-                assert q_ids is not None and q_probs is not None
-                assert u_accept is not None and u_sample is not None
-                prefix_args.extend((q_ids, q_probs, u_accept, u_sample))
-
-            n_prefix = len(prefix_args)
-            n_state = len(state_in)
-            inputs = [*prefix_args, *state_in, *deferred_prev_flat]
-            # Release extra Python holder refs before site.begin to prevent state_shared.
-            del state_in, deferred_prev_flat
-            del aux_args, prefix_args
-
             family = (
                 self.tap_layers,
                 bool(use_aux),
@@ -6002,24 +6085,103 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             geometry = (*kin, cap_sig)
 
             site = self._verify_site
-            ticket = None
-            if (
+            native_eligible = bool(
                 site is not None
                 and self._native_enabled
                 and mx.default_device() == mx.gpu
                 and not site.declined()
                 and host["capture_schema"] is not None
-            ):
+            )
+            if defer_ple_join:
+                # When a live sealed native program is ready, hand the pre-allocated
+                # unified Metal staging buffer directly to Engine::commit_run so
+                # embed_tokens + Layer 0 execute on GPU while PleSsdTable finishes
+                # NVMe pread + NEON dequant into that buffer for Layer 1+.
+                peeked = (
+                    self._peek_ple_aux_async(block_tokens, aux_groups)
+                    if (
+                        native_eligible
+                        and _site_has_live_program(site, geometry)
+                        and _engine_runtime.mode() not in ("0", "shadow")
+                        and _engine_runtime.available()
+                    )
+                    else None
+                )
+                if peeked is not None:
+                    aux_args = peeked
+                    ple_overlap_active = True
+                else:
+                    joined = self._consume_ple_aux_async(block_tokens)
+                    if joined is not None:
+                        aux_groups, aux_args, ple_release_slots = joined
+                    else:
+                        compiled_aux_by_layer = _prepare_qwen4_ple_aux_by_layer(
+                            self.text_model,
+                            input_ids,
+                            self.cache,
+                            host_prev_np=self._ple_host_hist,
+                            block_tokens=block_tokens,
+                            out_dtype=self._target_stream_dtype,
+                        )
+                        aux_args = [compiled_aux_by_layer[grp[0]] for grp in aux_groups]
+
+            dirty_prefix: list[mx.array] = []
+            if input_ids_dirty:
+                dirty_prefix.append(input_ids)
+            if self._dirty_commit_offsets:
+                dirty_prefix.extend(self._dirty_commit_offsets)
+                self._dirty_commit_offsets.clear()
+
+            prefix_args: list[mx.array] = [input_ids]
+            if aux_args:
+                prefix_args.extend(aux_args)
+                if not ple_overlap_active and not defer_ple_join:
+                    dirty_prefix.extend(aux_args)
+            if self._rope_delta_arr is not None:
+                prefix_args.append(self._rope_delta_arr)
+            if prev_keep_arr is not None:
+                prefix_args.append(prev_keep_arr)
+            if fuse_accept:
+                assert q_ids is not None and q_probs is not None
+                assert u_accept is not None and u_sample is not None
+                prefix_args.extend((q_ids, q_probs, u_accept, u_sample))
+                dirty_prefix.extend((q_ids, q_probs, u_accept, u_sample))
+
+            n_prefix = len(prefix_args)
+            n_state = len(state_in)
+            inputs = [*prefix_args, *state_in, *deferred_prev_flat]
+            # Release extra Python holder refs before site.begin to prevent state_shared.
+            del state_in, deferred_prev_flat
+            del aux_args, prefix_args
+
+            def _join_unjoined_ple() -> None:
+                nonlocal ple_overlap_active, ple_release_slots, aux_groups
+                if not ple_overlap_active:
+                    return
+                ple_overlap_active = False
+                joined_now = self._consume_ple_aux_async(block_tokens)
+                if joined_now is not None:
+                    aux_groups, joined_args, ple_release_slots = joined_now
+                    for g_i, arr in enumerate(joined_args):
+                        inputs[1 + g_i] = arr
+
+            ticket = None
+            if native_eligible and site is not None:
                 quiet = self._verify_is_quiet(site, committed_tokens, family, geometry=geometry)
                 if site.plan(geometry, quiet=quiet, family=family):
                     _ensure_round_spin_lead(site)
                     first_state_out = 2 + int(host["capture_leaf_count"])
-                    windows = _state_windows(
-                        self._state_plan,
-                        first_input=n_prefix,
-                        first_output=first_state_out,
-                        width=width,
-                    )
+                    wkey = (int(width), n_prefix, first_state_out)
+                    windows = self._round_windows_cache.get(wkey)
+                    if windows is None:
+                        windows = _state_windows(
+                            self._state_plan,
+                            first_input=n_prefix,
+                            first_output=first_state_out,
+                            width=width,
+                        )
+                        self._round_windows_cache[wkey] = windows
+                    v_trusted = bool(self._verify_layout_trusted)
                     ticket = _begin_site_with_overlap(
                         site,
                         geometry,
@@ -6031,6 +6193,12 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                         kin=kin,
                         should_stop=should_stop,
                         on_submitted=on_submitted,
+                        before_fallback=(_join_unjoined_ple if ple_overlap_active else None),
+                        fast_cache=self._verify_fast_layout_cache,
+                        layout_trusted=v_trusted,
+                        layout_gen=self._verify_layout_gen,
+                        prefix_check_count=n_prefix,
+                        dirty_inputs=dirty_prefix if v_trusted else None,
                     )
 
             identity = (id(fn), tuple(input_ids.shape))
@@ -6050,6 +6218,8 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     outputs = ticket.outputs
                     route = "native"
                 else:
+                    if ple_overlap_active:
+                        _join_unjoined_ple()
                     _clear_shadow_refs(self._shadow, self._state_plan)
                     host["active_shadow"] = self._shadow
                     try:
@@ -6066,15 +6236,23 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     route = "compiled"
 
             del inputs
+            if route == "native" and defer_rebind and self.is_widened and fast_deferred:
+                deferred_ple_to_finalize = True
         finally:
-            if self._pending_ple_aux_job is not None:
-                self.cancel_pending_ple_aux()
-            # Recycle unified staging buffers ONLY after synchronous native replay
-            # has waited on GPU completion; compiled fallback lets MLX GC them safely.
-            if route == "native" and ple_release_slots:
-                for pkey, arr in ple_release_slots:
-                    _release_ple_stage_buf(self._ple_stage_pool, pkey, arr)
-            ple_release_slots.clear()
+            if not deferred_ple_to_finalize:
+                if ple_overlap_active and route == "native":
+                    ple_overlap_active = False
+                    joined_fin = self._consume_ple_aux_async(block_tokens)
+                    if joined_fin is not None:
+                        _, _, ple_release_slots = joined_fin
+                elif self._pending_ple_aux_job is not None:
+                    self.cancel_pending_ple_aux()
+                # Recycle unified staging buffers ONLY after synchronous native replay
+                # has waited on GPU completion; compiled fallback lets MLX GC them safely.
+                if route == "native" and ple_release_slots:
+                    for pkey, arr in ple_release_slots:
+                        _release_ple_stage_buf(self._ple_stage_pool, pkey, arr)
+                ple_release_slots.clear()
 
         n_captures = int(host["capture_leaf_count"])
         n_read = int(host["read_leaf_count"])
@@ -6084,11 +6262,89 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         read_end = state_end + n_read
         logits = outputs[0]
         concatenated_taps = outputs[1]
-        captures_flat = outputs[2:capture_end]
-        state_out = outputs[capture_end:state_end]
         read_out = tuple(outputs[state_end:read_end])
         fused_accept_decision = outputs[read_end] if has_fused_accept else None
         fused_accept_ok = outputs[read_end + 1] if has_fused_accept else None
+
+        greedy_ids: mx.array | None = None
+        greedy_bad: mx.array | None = None
+        if read_plan == GREEDY_STEP_READ_PLAN and len(read_out) == 2:
+            greedy_ids, greedy_bad = read_out[0], read_out[1]
+
+        if deferred_ple_to_finalize:
+            self._verify_layout_trusted = True
+            self._round_layout_trusted = False
+            self.native_verify_rounds += 1
+            self.deferred_gdn_rounds += 1
+            _fin_outputs = outputs
+            _fin_ticket = ticket
+            _fin_host = host
+            _fin_width = width
+            _fin_use_ple = use_deferred_ple
+            _fin_cap_end = capture_end
+            _fin_state_end = state_end
+            _fin_ple_overlap = ple_overlap_active
+            _fin_block_tokens = block_tokens
+            _fin_release_slots = list(ple_release_slots)
+            ple_release_slots.clear()
+
+            def _do_finalize_verify() -> None:
+                rel = _fin_release_slots
+                try:
+                    if _fin_ple_overlap:
+                        joined_def = self._consume_ple_aux_async(_fin_block_tokens)
+                        if joined_def is not None:
+                            rel = joined_def[2]
+                    elif self._pending_ple_aux_job is not None:
+                        self.cancel_pending_ple_aux()
+                finally:
+                    if rel:
+                        for pkey, arr in rel:
+                            _release_ple_stage_buf(self._ple_stage_pool, pkey, arr)
+                        rel.clear()
+                    captures_f = _fin_outputs[2:_fin_cap_end]
+                    state_f = _fin_outputs[_fin_cap_end:_fin_state_end]
+                    _rebind_live_cache(self.cache, self._state_plan, state_f)
+                    n_gdn_f = len(_fin_host["capture_schema"])
+                    self._pending_deferred_caps = [
+                        (
+                            captures_f[3 * i],
+                            captures_f[3 * i + 1],
+                            captures_f[3 * i + 2],
+                        )
+                        for i in range(n_gdn_f)
+                    ]
+                    if _fin_use_ple:
+                        ple_off_f = 3 * n_gdn_f
+                        n_ple_f = len(self._deferred_ple_specs)
+                        self._pending_deferred_ple_caps = [
+                            (
+                                captures_f[ple_off_f + 2 * j],
+                                captures_f[ple_off_f + 2 * j + 1],
+                            )
+                            for j in range(n_ple_f)
+                        ]
+                    else:
+                        self._pending_deferred_ple_caps = None
+                    self._pending = ("widened_deferred", None, _fin_width)
+                    if _fin_ticket is not None:
+                        _fin_ticket.finish(_fin_outputs)
+
+            self._pending_verify_finalize = _do_finalize_verify
+            return VerifyStepResult(
+                logits=logits[0],
+                taps=concatenated_taps,
+                route="native",
+                greedy_ids=greedy_ids,
+                greedy_bad=greedy_bad,
+                read_out=read_out,
+                read_plan=read_plan,
+                fused_accept_decision=fused_accept_decision,
+                fused_accept_ok=fused_accept_ok,
+            )
+
+        captures_flat = outputs[2:capture_end]
+        state_out = outputs[capture_end:state_end]
 
         # Rebind live cache & release input leaf references so MLX donates KV banks in place.
         _rebind_live_cache(self.cache, self._state_plan, state_out)
@@ -6159,11 +6415,6 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         if ticket is not None:
             ticket.finish(outputs)
 
-        greedy_ids: mx.array | None = None
-        greedy_bad: mx.array | None = None
-        if read_plan == GREEDY_STEP_READ_PLAN and len(read_out) == 2:
-            greedy_ids, greedy_bad = read_out[0], read_out[1]
-
         # Single evaluation boundary: submit the whole verify step asynchronously for
         # in-place KV donation, then sync only the tiny host-consumed outputs.
         if route != "native" and (ticket is None or ticket.kind == "fallback"):
@@ -6178,8 +6429,12 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 mx.eval(logits, concatenated_taps)
 
         if route == "native":
+            self._verify_layout_trusted = True
+            self._round_layout_trusted = False
             self.native_verify_rounds += 1
         else:
+            self._verify_layout_trusted = False
+            self._verify_layout_gen += 1
             if on_submitted is not None:
                 on_submitted()
             self.compiled_verify_rounds += 1
@@ -6294,6 +6549,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
     def commit(self, keep: int, *, committed_tokens: int) -> None:
         """Commit the first ``keep`` verified rows without redundant blocking syncs."""
 
+        self.finalize_pending_verify()
         if self._pending is None:
             raise RuntimeError("commit called without a pending verify step")
         kind, pending, verified = self._pending
@@ -6322,10 +6578,18 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                             async_offsets.append(off)
                     else:
                         off = kv.cache[2]
-                        kv.cache[2] = mx.array(new_len, dtype=off.dtype)
+                        if not (isinstance(off, mx.array) and _write_scalar_i32_inplace(off, new_len)):
+                            fresh_off = mx.array(new_len, dtype=off.dtype)
+                            kv.cache[2] = fresh_off
+                            if self._dirty_commit_offsets is not None:
+                                self._dirty_commit_offsets.append(fresh_off)
+                            else:
+                                self._dirty_commit_offsets = [fresh_off]
                         kv._mtplx_mask_epoch = int(getattr(kv, "_mtplx_mask_epoch", 0)) + 1
                 if async_offsets:
                     mx.async_eval(*async_offsets)
+                    self._verify_layout_trusted = False
+                    self._round_layout_trusted = False
             if self._pending_deferred_caps is None:
                 raise RuntimeError("deferred GDN commit missing captured rows")
             self._deferred_prev_captures = self._pending_deferred_caps
@@ -6387,6 +6651,10 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                             if isinstance(leaf, mx.array):
                                 entry.cache[slot] = private_copy(leaf)
         self.length += keep
+        self._verify_layout_trusted = False
+        self._verify_layout_gen += 1
+        self._round_layout_trusted = False
+        self._round_layout_gen += 1
         # Schedule only tiny mutated recurrent states and scalar offsets asynchronously
         # so the GPU overlaps commit with host chain drafting / drafter propose.
         if keep < verified:
@@ -7708,15 +7976,8 @@ def generate_block_draft(
                         if fused_accept is not None:
                             dec_arr, ok_arr = fused_accept
                             if bool(ok_arr.item()):
-                                dec_list = dec_arr.tolist()
-                                accepted = int(dec_list[0])
-                                next_token = int(dec_list[1])
-                                block_row = block_ids.tolist()
-                                block_list = (
-                                    block_row[0]
-                                    if block_row and isinstance(block_row[0], list)
-                                    else block_row
-                                )
+                                accepted, next_token = _read_accept_pair(dec_arr)
+                                block_list = np.asarray(block_ids).reshape(-1).tolist()
                                 active_drafts = [int(x) for x in block_list[1:verify_width]]
                                 if len(block_list) > verify_width:
                                     extra_draft_token = int(block_list[verify_width])
@@ -7907,428 +8168,773 @@ def generate_block_draft(
                     raise cb_error[0]
             else:
                 pending_obs = None
-                while len(tokens) < max_tokens and not stopped:
-                    if abort_check is not None and abort_check():
-                        aborted = True
-                        break
-                    verify_width = (
-                        int(explicit_draft_width)
-                        if explicit_draft_width is not None
-                        else int(spec.block_size)
+                pending_commit_fn: Callable[[], None] | None = None
+                pending_next_length: int | None = None
+                is_real_drafter = isinstance(drafter_rt, FastBlockDrafterRuntime)
+                is_real_adapter = callable(getattr(adapter, "finalize_pending_verify", None))
+                can_gpu_chain_propose = bool(
+                    is_real_drafter
+                    and can_fused_obs_propose
+                    and not tree_active
+                    and mx.metal.is_available()
+                    and bool(getattr(drafter_rt, "_fused_kernels_enabled", False))
+                    and (
+                        draft_sampler.greedy
+                        or (
+                            fused_sampled_accept_on
+                            and adapter._can_compile_verify
+                            and sampled_read_plan is not None
+                            and sampled_read_plan != GREEDY_STEP_READ_PLAN
+                            and 1 <= int(drafter_rt._resolve_width(candidates_arg)) <= 64
+                        )
                     )
-                    is_depth_probe = False
-                    if explicit_draft_width is not None:
-                        pass
-                    elif depth_ctrl is not None:
-                        verify_width, is_depth_probe = depth_ctrl.choose_width(
-                            context_tokens=int(adapter.length),
-                            remaining_tokens=max_tokens - len(tokens),
+                )
+                nf_sampler_params_arr: mx.array | None = None
+                if can_gpu_chain_propose and not draft_sampler.greedy:
+                    _nf_nuc = 1.0 if (spec.head is not ProposalHead.PAIRWISE) else 0.0
+                    nf_sampler_params_arr = mx.array(
+                        [
+                            1.0 / max(float(draft_sampler.temperature), 1e-6),
+                            float(draft_sampler.top_p),
+                            _nf_nuc,
+                        ],
+                        dtype=mx.float32,
+                    )
+                    mx.eval(nf_sampler_params_arr)
+                nf_prefetched_rng: tuple[
+                    int, int, bool, mx.array, mx.array | None, mx.array | None
+                ] | None = None
+
+                def _nf_prefetch_rng(p_w: int, v_w: int, want_fa: bool) -> None:
+                    nonlocal nf_prefetched_rng
+                    if nf_prefetched_rng is not None or p_w < 2:
+                        return
+                    u_arr = mx.array(rng.random(p_w - 1).astype(np.float32), dtype=mx.float32)
+                    ua = (
+                        mx.array(rng.random(v_w - 1).astype(np.float32), dtype=mx.float32)
+                        if (want_fa and v_w >= 2)
+                        else None
+                    )
+                    us = (
+                        mx.array(rng.random(1).astype(np.float32), dtype=mx.float32)
+                        if (want_fa and v_w >= 2)
+                        else None
+                    )
+                    nf_prefetched_rng = (p_w, v_w, want_fa, u_arr, ua, us)
+
+                def _flush_pending_commit() -> None:
+                    nonlocal pending_commit_fn, pending_next_length
+                    fn_c = pending_commit_fn
+                    if fn_c is None:
+                        return
+                    pending_commit_fn = None
+                    pending_next_length = None
+                    fn_c()
+
+                try:
+                    while len(tokens) < max_tokens and not stopped:
+                        if abort_check is not None and abort_check():
+                            _flush_pending_commit()
+                            aborted = True
+                            break
+                        cur_ctx_len = (
+                            pending_next_length
+                            if pending_next_length is not None
+                            else int(adapter.length)
                         )
-                    elif ema_width_sel is not None:
-                        verify_width = ema_width_sel.choose_width(
-                            remaining_tokens=max_tokens - len(tokens)
+                        verify_width = (
+                            int(explicit_draft_width)
+                            if explicit_draft_width is not None
+                            else int(spec.block_size)
                         )
-                    elif dynamic_width_on and int(spec.block_size) == 8 and rounds >= 1:
-                        if consec_full_short >= 3 and (max_tokens - len(tokens)) > 4:
-                            verify_width = int(spec.block_size)
-                            consec_full_short = 0
-                            accept_s_ema = max(accept_s_ema, 6.5)
-                            accept_f_ema = min(accept_f_ema, 0.8)
-                            p_hat = accept_s_ema / (accept_s_ema + accept_f_ema)
-                        else:
-                            p4_ms = (
-                                float(width_ema.get("p4", 1.80))
-                                if causal_drafter
-                                else float(width_ema.get("p8", 2.20))
-                            )
-                            p8_ms = float(width_ema.get("p8", 2.20))
-                            verify_width = _choose_adaptive_round_width(
-                                p_hat,
-                                cost_4=p4_ms + float(width_ema.get("v4", 12.7)),
-                                cost_8=p8_ms + float(width_ema.get("v8", 14.3)),
+                        is_depth_probe = False
+                        if explicit_draft_width is not None:
+                            pass
+                        elif depth_ctrl is not None:
+                            verify_width, is_depth_probe = depth_ctrl.choose_width(
+                                context_tokens=cur_ctx_len,
                                 remaining_tokens=max_tokens - len(tokens),
-                                allow_tail_short=bool(width_ema.get("v4_seen", False)),
-                                current_width=prev_verify_width,
-                                hysteresis=0.04,
                             )
-                    prev_verify_width = verify_width
-                    if explicit_draft_width is not None:
-                        propose_width = verify_width if causal_drafter else int(spec.block_size)
-                    elif depth_ctrl is not None and causal_drafter:
-                        propose_width = depth_ctrl.propose_width_for(verify_width)
-                    else:
-                        propose_width = verify_width if causal_drafter else int(spec.block_size)
-
-                    t0 = time.perf_counter()
-                    if adapter._has_ssd_ple:
-                        adapter.prefetch_ple_anchor(anchor)
-
-                    round_tree: DraftTree | None = None
-                    tree_parent_q: dict[int, SparseDistribution] | None = None
-                    used_root_lookup = False
-                    if tree_active:
-                        assert tree_budget_eff is not None and tree_max_depth is not None
-                        max_tree_drafts = min(tree_budget_eff - 1, tree_max_depth)
-                        root_lookup: tuple[int, ...] = (
-                            find_prompt_lookup_continuation(
-                                history_tail, max_len=max_tree_drafts
+                        elif ema_width_sel is not None:
+                            verify_width = ema_width_sel.choose_width(
+                                remaining_tokens=max_tokens - len(tokens)
                             )
-                            if (tree_lookup_on and max_tree_drafts >= 2)
-                            else ()
+                        elif dynamic_width_on and int(spec.block_size) == 8 and rounds >= 1:
+                            if consec_full_short >= 3 and (max_tokens - len(tokens)) > 4:
+                                verify_width = int(spec.block_size)
+                                consec_full_short = 0
+                                accept_s_ema = max(accept_s_ema, 6.5)
+                                accept_f_ema = min(accept_f_ema, 0.8)
+                                p_hat = accept_s_ema / (accept_s_ema + accept_f_ema)
+                            else:
+                                p4_ms = (
+                                    float(width_ema.get("p4", 1.80))
+                                    if causal_drafter
+                                    else float(width_ema.get("p8", 2.20))
+                                )
+                                p8_ms = float(width_ema.get("p8", 2.20))
+                                verify_width = _choose_adaptive_round_width(
+                                    p_hat,
+                                    cost_4=p4_ms + float(width_ema.get("v4", 12.7)),
+                                    cost_8=p8_ms + float(width_ema.get("v8", 14.3)),
+                                    remaining_tokens=max_tokens - len(tokens),
+                                    allow_tail_short=bool(width_ema.get("v4_seen", False)),
+                                    current_width=prev_verify_width,
+                                    hysteresis=0.04,
+                                )
+                        prev_verify_width = verify_width
+                        if explicit_draft_width is not None:
+                            propose_width = verify_width if causal_drafter else int(spec.block_size)
+                        elif depth_ctrl is not None and causal_drafter:
+                            propose_width = depth_ctrl.propose_width_for(verify_width)
+                        else:
+                            propose_width = verify_width if causal_drafter else int(spec.block_size)
+
+                        t0 = time.perf_counter()
+                        want_anchor_prefetch = bool(adapter._has_ssd_ple)
+                        anchor_prefetched = False
+                        _cur_anchor = anchor
+                        _want_fa_now = bool(
+                            not draft_sampler.greedy
+                            and fused_sampled_accept_on
+                            and adapter._can_compile_verify
+                            and sampled_read_plan is not None
+                            and sampled_read_plan != GREEDY_STEP_READ_PLAN
+                            and verify_width >= 2
                         )
-                        if len(root_lookup) >= 2:
-                            used_root_lookup = True
+                        _const_nf_w = bool(
+                            explicit_draft_width is not None
+                            or (depth_ctrl is not None and len(depth_ctrl.candidates) == 1)
+                            or (
+                                depth_ctrl is None
+                                and ema_width_sel is None
+                                and not dynamic_width_on
+                            )
+                        )
+                        _can_pre_rng = bool(
+                            can_gpu_chain_propose
+                            and not draft_sampler.greedy
+                            and overlap_submit_on
+                            and _const_nf_w
+                            and (max_tokens - len(tokens)) > 1
+                        )
+                        _pre_pw = propose_width
+                        _pre_vw = verify_width
+                        _propose_hk_ran = False
+
+                        def _propose_housekeeping(
+                            _anc: int = _cur_anchor,
+                            _want_anc: bool = want_anchor_prefetch,
+                            _do_rng: bool = _can_pre_rng,
+                            _pw: int = _pre_pw,
+                            _vw: int = _pre_vw,
+                            _wfa: bool = _want_fa_now,
+                        ) -> None:
+                            nonlocal anchor_prefetched, _propose_hk_ran
+                            if _propose_hk_ran:
+                                return
+                            _propose_hk_ran = True
+                            try:
+                                _flush_pending_commit()
+                                if _want_anc and not anchor_prefetched:
+                                    anchor_prefetched = True
+                                    adapter.prefetch_ple_anchor(_anc)
+                                if _do_rng:
+                                    _nf_prefetch_rng(_pw, _vw, _wfa)
+                                progress_heartbeat.tick()
+                            finally:
+                                if overlap_submit_on and pending_post is not None:
+                                    _flush_pending_post()
+
+                        round_tree: DraftTree | None = None
+                        tree_parent_q: dict[int, SparseDistribution] | None = None
+                        used_root_lookup = False
+                        gpu_block_ids_mx: mx.array | None = None
+                        gpu_cand_ids_mx: mx.array | None = None
+                        gpu_q_probs_mx: mx.array | None = None
+                        u_acc_round: mx.array | None = None
+                        u_smp_round: mx.array | None = None
+                        if tree_active:
+                            assert tree_budget_eff is not None and tree_max_depth is not None
+                            max_tree_drafts = min(tree_budget_eff - 1, tree_max_depth)
+                            root_lookup: tuple[int, ...] = (
+                                find_prompt_lookup_continuation(
+                                    history_tail, max_len=max_tree_drafts
+                                )
+                                if (tree_lookup_on and max_tree_drafts >= 2)
+                                else ()
+                            )
+                            if len(root_lookup) >= 2:
+                                used_root_lookup = True
+                                _flush_pending_commit()
+                                if want_anchor_prefetch and not anchor_prefetched:
+                                    anchor_prefetched = True
+                                    adapter.prefetch_ple_anchor(anchor)
+                                if pending_obs is not None:
+                                    p_taps, p_pos, p_keep = pending_obs
+                                    pending_obs = None
+                                    drafter_rt.observe(
+                                        ring, p_taps[:p_keep], position=p_pos, sync=False
+                                    )
+                                active_drafts = [int(t) for t in root_lookup]
+                                active_q_rows = []
+                                extra_draft_tok_nf = None
+                                verify_width = len(active_drafts) + 1
+                                round_tree = DraftTree.from_parents(
+                                    [anchor, *active_drafts],
+                                    [-1, *range(len(active_drafts))],
+                                    node_is_lookup=[False] + [True] * len(active_drafts),
+                                    node_is_deterministic=[True] * (1 + len(active_drafts)),
+                                    budget=tree_budget_eff,
+                                    max_depth=tree_max_depth,
+                                )
+                                tree_lookup_hits += 1
+                                tree_skipped_propose_rounds += 1
+
+                        if not used_root_lookup:
+                            _pass_prop_hk = bool(
+                                is_real_drafter
+                                and overlap_submit_on
+                                and (
+                                    pending_commit_fn is not None
+                                    or want_anchor_prefetch
+                                    or _can_pre_rng
+                                    or pending_post is not None
+                                )
+                            )
+                            if not _pass_prop_hk:
+                                _flush_pending_commit()
+                                if want_anchor_prefetch and not anchor_prefetched:
+                                    anchor_prefetched = True
+                                    adapter.prefetch_ple_anchor(anchor)
+                            used_gpu_chain = False
                             if pending_obs is not None:
                                 p_taps, p_pos, p_keep = pending_obs
                                 pending_obs = None
-                                drafter_rt.observe(
-                                    ring, p_taps[:p_keep], position=p_pos, sync=False
-                                )
-                            active_drafts = [int(t) for t in root_lookup]
-                            active_q_rows = []
-                            extra_draft_tok_nf = None
-                            verify_width = len(active_drafts) + 1
-                            round_tree = DraftTree.from_parents(
-                                [anchor, *active_drafts],
-                                [-1, *range(len(active_drafts))],
-                                node_is_lookup=[False] + [True] * len(active_drafts),
-                                node_is_deterministic=[True] * (1 + len(active_drafts)),
-                                budget=tree_budget_eff,
-                                max_depth=tree_max_depth,
-                            )
-                            tree_lookup_hits += 1
-                            tree_skipped_propose_rounds += 1
-
-                    if not used_root_lookup:
-                        if pending_obs is not None:
-                            p_taps, p_pos, p_keep = pending_obs
-                            pending_obs = None
-                            p_rows_n = int(p_taps.shape[0])
-                            if 1 <= p_rows_n <= want_ring_headroom and p_rows_n >= int(p_keep):
-                                ring.end = p_pos + p_keep
-                                if (
-                                    ring.bounded
-                                    and ring.window is not None
-                                    and (ring.end - ring.start) > ring.window
-                                ):
-                                    ring.start = ring.end - ring.window
-                                proposal = drafter_rt.propose_with_observe(
-                                    ring,
-                                    p_taps,
-                                    p_pos,
-                                    anchor,
-                                    candidates=candidates_arg,
-                                    quiet=propose_quiet,
-                                    block_size_override=propose_width,
-                                )
+                                p_rows_n = int(p_taps.shape[0])
+                                if 1 <= p_rows_n <= want_ring_headroom and p_rows_n >= int(p_keep):
+                                    ring.end = p_pos + p_keep
+                                    if (
+                                        ring.bounded
+                                        and ring.window is not None
+                                        and (ring.end - ring.start) > ring.window
+                                    ):
+                                        ring.start = ring.end - ring.window
+                                    if (
+                                        can_gpu_chain_propose
+                                        and propose_width >= 2
+                                        and verify_width >= 2
+                                        and (draft_sampler.greedy or (_want_fa_now and nf_sampler_params_arr is not None))
+                                    ):
+                                        if not draft_sampler.greedy:
+                                            if (
+                                                nf_prefetched_rng is not None
+                                                and nf_prefetched_rng[0] == propose_width
+                                                and nf_prefetched_rng[1] == verify_width
+                                                and nf_prefetched_rng[2] == _want_fa_now
+                                            ):
+                                                _, _, _, u_prop_arr, u_acc_round, u_smp_round = (
+                                                    nf_prefetched_rng
+                                                )
+                                                nf_prefetched_rng = None
+                                            else:
+                                                nf_prefetched_rng = None
+                                                u_prop_arr = mx.array(
+                                                    rng.random(propose_width - 1).astype(np.float32),
+                                                    dtype=mx.float32,
+                                                )
+                                                u_acc_round = mx.array(
+                                                    rng.random(verify_width - 1).astype(np.float32),
+                                                    dtype=mx.float32,
+                                                )
+                                                u_smp_round = mx.array(
+                                                    rng.random(1).astype(np.float32),
+                                                    dtype=mx.float32,
+                                                )
+                                        else:
+                                            u_prop_arr = None
+                                        (
+                                            gpu_block_ids_mx,
+                                            chain_toks,
+                                            gpu_cand_ids_mx,
+                                            gpu_q_probs_mx,
+                                        ) = drafter_rt.propose_with_observe_chain(
+                                            ring,
+                                            p_taps,
+                                            p_pos,
+                                            anchor,
+                                            greedy=draft_sampler.greedy,
+                                            uniforms=u_prop_arr,
+                                            sampler_params=nf_sampler_params_arr,
+                                            candidates=candidates_arg,
+                                            quiet=propose_quiet,
+                                            block_size_override=propose_width,
+                                            on_submitted=(_propose_housekeeping if _pass_prop_hk else None),
+                                            should_stop=abort_check,
+                                        )
+                                        active_drafts = chain_toks[1:verify_width]
+                                        active_q_rows = []
+                                        extra_draft_tok_nf = (
+                                            int(chain_toks[verify_width])
+                                            if len(chain_toks) > verify_width
+                                            else None
+                                        )
+                                        used_gpu_chain = True
+                                    elif _pass_prop_hk:
+                                        proposal = drafter_rt.propose_with_observe(
+                                            ring,
+                                            p_taps,
+                                            p_pos,
+                                            anchor,
+                                            candidates=candidates_arg,
+                                            quiet=propose_quiet,
+                                            block_size_override=propose_width,
+                                            on_submitted=_propose_housekeeping,
+                                            should_stop=abort_check,
+                                        )
+                                    else:
+                                        proposal = drafter_rt.propose_with_observe(
+                                            ring,
+                                            p_taps,
+                                            p_pos,
+                                            anchor,
+                                            candidates=candidates_arg,
+                                            quiet=propose_quiet,
+                                            block_size_override=propose_width,
+                                        )
+                                else:
+                                    drafter_rt.observe(
+                                        ring, p_taps[:p_keep], position=p_pos, sync=False
+                                    )
+                                    if _pass_prop_hk:
+                                        proposal = drafter_rt.propose(
+                                            ring,
+                                            anchor,
+                                            candidates=candidates_arg,
+                                            quiet=propose_quiet,
+                                            block_size_override=propose_width,
+                                            on_submitted=_propose_housekeeping,
+                                            should_stop=abort_check,
+                                        )
+                                    else:
+                                        proposal = drafter_rt.propose(
+                                            ring,
+                                            anchor,
+                                            candidates=candidates_arg,
+                                            quiet=propose_quiet,
+                                            block_size_override=propose_width,
+                                        )
                             else:
-                                drafter_rt.observe(
-                                    ring, p_taps[:p_keep], position=p_pos, sync=False
-                                )
-                                proposal = drafter_rt.propose(
-                                    ring,
-                                    anchor,
-                                    candidates=candidates_arg,
-                                    quiet=propose_quiet,
-                                    block_size_override=propose_width,
-                                )
-                        else:
-                            proposal = drafter_rt.propose(
-                                ring,
-                                anchor,
-                                candidates=candidates_arg,
-                                quiet=propose_quiet,
-                                block_size_override=propose_width,
-                            )
-                        drafts, q_rows = draft_chain(proposal, draft_sampler, rng)
-                        if tree_active:
-                            assert tree_budget_eff is not None and tree_max_depth is not None
-                            cap_d = min(verify_width - 1, tree_budget_eff - 1, tree_max_depth)
-                            active_drafts = [int(t) for t in drafts[:cap_d]]
-                            active_q_rows = q_rows[:cap_d]
-                            tail_room = min(tree_budget_eff - 1, tree_max_depth) - len(active_drafts)
-                            tail_lookup: tuple[int, ...] = (
-                                find_prompt_lookup_continuation(
-                                    history_tail,
-                                    suffix_tokens=active_drafts,
-                                    max_len=tail_room,
-                                )
-                                if (tree_lookup_on and tail_room > 0 and active_drafts)
-                                else ()
-                            )
-                            n_drafted = len(active_drafts)
-                            if tail_lookup:
-                                active_drafts.extend(int(t) for t in tail_lookup)
-                                tree_lookup_hits += 1
-                            verify_width = len(active_drafts) + 1
-                            extra_draft_tok_nf = (
-                                int(drafts[n_drafted])
-                                if (not tail_lookup and len(drafts) > n_drafted)
-                                else None
-                            )
-                            lookup_flags = (
-                                [False] + [False] * n_drafted + [True] * len(tail_lookup)
-                            )
-                            det_flags = (
-                                [True]
-                                + [bool(draft_sampler.greedy)] * n_drafted
-                                + [True] * len(tail_lookup)
-                            )
-                            round_tree = DraftTree.from_parents(
-                                [anchor, *active_drafts],
-                                [-1, *range(len(active_drafts))],
-                                node_is_lookup=lookup_flags,
-                                node_is_deterministic=det_flags,
-                                budget=tree_budget_eff,
-                                max_depth=tree_max_depth,
-                            )
-                            if not draft_sampler.greedy:
-                                tree_parent_q = {
-                                    i: active_q_rows[i] for i in range(n_drafted)
-                                }
-                        else:
-                            active_drafts = drafts[: verify_width - 1]
-                            active_q_rows = q_rows[: verify_width - 1]
-                            extra_draft_tok_nf = (
-                                int(drafts[verify_width - 1])
-                                if len(drafts) >= verify_width
-                                else None
-                            )
-                    dt_prop = time.perf_counter() - t0
-                    propose_s += dt_prop
+                                if _pass_prop_hk:
+                                    proposal = drafter_rt.propose(
+                                        ring,
+                                        anchor,
+                                        candidates=candidates_arg,
+                                        quiet=propose_quiet,
+                                        block_size_override=propose_width,
+                                        on_submitted=_propose_housekeeping,
+                                        should_stop=abort_check,
+                                    )
+                                else:
+                                    proposal = drafter_rt.propose(
+                                        ring,
+                                        anchor,
+                                        candidates=candidates_arg,
+                                        quiet=propose_quiet,
+                                        block_size_override=propose_width,
+                                    )
+                            if pending_commit_fn is not None:
+                                _flush_pending_commit()
+                            if want_anchor_prefetch and not anchor_prefetched:
+                                anchor_prefetched = True
+                                adapter.prefetch_ple_anchor(anchor)
+                            if cb_error:
+                                raise cb_error[0]
+                            if not used_gpu_chain:
+                                drafts, q_rows = draft_chain(proposal, draft_sampler, rng)
+                                if tree_active:
+                                    assert tree_budget_eff is not None and tree_max_depth is not None
+                                    cap_d = min(verify_width - 1, tree_budget_eff - 1, tree_max_depth)
+                                    active_drafts = [int(t) for t in drafts[:cap_d]]
+                                    active_q_rows = q_rows[:cap_d]
+                                    tail_room = min(tree_budget_eff - 1, tree_max_depth) - len(active_drafts)
+                                    tail_lookup: tuple[int, ...] = (
+                                        find_prompt_lookup_continuation(
+                                            history_tail,
+                                            suffix_tokens=active_drafts,
+                                            max_len=tail_room,
+                                        )
+                                        if (tree_lookup_on and tail_room > 0 and active_drafts)
+                                        else ()
+                                    )
+                                    n_drafted = len(active_drafts)
+                                    if tail_lookup:
+                                        active_drafts.extend(int(t) for t in tail_lookup)
+                                        tree_lookup_hits += 1
+                                    verify_width = len(active_drafts) + 1
+                                    extra_draft_tok_nf = (
+                                        int(drafts[n_drafted])
+                                        if (not tail_lookup and len(drafts) > n_drafted)
+                                        else None
+                                    )
+                                    lookup_flags = (
+                                        [False] + [False] * n_drafted + [True] * len(tail_lookup)
+                                    )
+                                    det_flags = (
+                                        [True]
+                                        + [bool(draft_sampler.greedy)] * n_drafted
+                                        + [True] * len(tail_lookup)
+                                    )
+                                    round_tree = DraftTree.from_parents(
+                                        [anchor, *active_drafts],
+                                        [-1, *range(len(active_drafts))],
+                                        node_is_lookup=lookup_flags,
+                                        node_is_deterministic=det_flags,
+                                        budget=tree_budget_eff,
+                                        max_depth=tree_max_depth,
+                                    )
+                                    if not draft_sampler.greedy:
+                                        tree_parent_q = {
+                                            i: active_q_rows[i] for i in range(n_drafted)
+                                        }
+                                else:
+                                    active_drafts = drafts[: verify_width - 1]
+                                    active_q_rows = q_rows[: verify_width - 1]
+                                    extra_draft_tok_nf = (
+                                        int(drafts[verify_width - 1])
+                                        if len(drafts) >= verify_width
+                                        else None
+                                    )
+                        dt_prop = time.perf_counter() - t0
+                        propose_s += dt_prop
 
-                    width_counts[verify_width] = width_counts.get(verify_width, 0) + 1
+                        width_counts[verify_width] = width_counts.get(verify_width, 0) + 1
 
-                    block = [anchor, *active_drafts]
-                    if adapter._has_ssd_ple and round_tree is None and adapter._can_compile_verify:
-                        _start_ple = getattr(adapter, "start_ple_aux_async", None)
-                        if callable(_start_ple):
-                            _start_ple(block)
-                    position = adapter.length
-                    t1 = time.perf_counter()
-                    verify_accept_kwargs: dict[str, Any] = {}
-                    if (
-                        round_tree is None
-                        and not draft_sampler.greedy
-                        and fused_sampled_accept_on
-                        and adapter._can_compile_verify
-                        and sampled_read_plan is not None
-                        and sampled_read_plan != GREEDY_STEP_READ_PLAN
-                        and verify_width >= 2
-                        and len(active_q_rows) == verify_width - 1
-                    ):
-                        q_w = int(active_q_rows[0].token_ids.shape[0])
-                        if 1 <= q_w <= 128 and all(
-                            int(row.token_ids.shape[0]) == q_w for row in active_q_rows
+                        block = [anchor, *active_drafts]
+                        if adapter._has_ssd_ple and round_tree is None and adapter._can_compile_verify:
+                            _start_ple = getattr(adapter, "start_ple_aux_async", None)
+                            if callable(_start_ple):
+                                _start_ple(block)
+                        position = adapter.length
+                        t1 = time.perf_counter()
+                        verify_accept_kwargs: dict[str, Any] = {}
+                        if (
+                            round_tree is None
+                            and gpu_cand_ids_mx is not None
+                            and gpu_q_probs_mx is not None
+                            and _want_fa_now
                         ):
-                            q_ids_np = np.ascontiguousarray(
-                                np.stack([row.token_ids for row in active_q_rows], axis=0),
-                                dtype=np.int32,
+                            n_d_need = verify_width - 1
+                            qi_mx = (
+                                gpu_cand_ids_mx
+                                if int(gpu_cand_ids_mx.shape[0]) == n_d_need
+                                else gpu_cand_ids_mx[:n_d_need]
                             )
-                            q_probs_np = np.ascontiguousarray(
-                                np.stack([row.probs for row in active_q_rows], axis=0),
-                                dtype=np.float32,
+                            qp_mx = (
+                                gpu_q_probs_mx
+                                if int(gpu_q_probs_mx.shape[0]) == n_d_need
+                                else gpu_q_probs_mx[:n_d_need]
                             )
                             verify_accept_kwargs = {
-                                "q_ids": mx.array(q_ids_np, dtype=mx.int32),
-                                "q_probs": mx.array(q_probs_np, dtype=mx.float32),
-                                "u_accept": mx.array(
-                                    rng.random(verify_width - 1).astype(np.float32),
-                                    dtype=mx.float32,
+                                "q_ids": qi_mx,
+                                "q_probs": qp_mx,
+                                "u_accept": (
+                                    u_acc_round
+                                    if u_acc_round is not None
+                                    else mx.array(
+                                        rng.random(n_d_need).astype(np.float32),
+                                        dtype=mx.float32,
+                                    )
                                 ),
-                                "u_sample": mx.array(
-                                    rng.random(1).astype(np.float32), dtype=mx.float32
+                                "u_sample": (
+                                    u_smp_round
+                                    if u_smp_round is not None
+                                    else mx.array(
+                                        rng.random(1).astype(np.float32), dtype=mx.float32
+                                    )
                                 ),
                                 "accept_vocab_size": int(spec.vocab_size),
                             }
-                    _ver_on_submit = (
-                        _flush_pending_post
-                        if (overlap_submit_on and pending_post is not None)
-                        else None
-                    )
-                    if not overlap_submit_on and pending_post is not None:
-                        _flush_pending_post()
+                        elif (
+                            round_tree is None
+                            and not draft_sampler.greedy
+                            and fused_sampled_accept_on
+                            and adapter._can_compile_verify
+                            and sampled_read_plan is not None
+                            and sampled_read_plan != GREEDY_STEP_READ_PLAN
+                            and verify_width >= 2
+                            and len(active_q_rows) == verify_width - 1
+                        ):
+                            q_w = int(active_q_rows[0].token_ids.shape[0])
+                            if 1 <= q_w <= 128 and all(
+                                int(row.token_ids.shape[0]) == q_w for row in active_q_rows
+                            ):
+                                q_ids_np = np.ascontiguousarray(
+                                    np.stack([row.token_ids for row in active_q_rows], axis=0),
+                                    dtype=np.int32,
+                                )
+                                q_probs_np = np.ascontiguousarray(
+                                    np.stack([row.probs for row in active_q_rows], axis=0),
+                                    dtype=np.float32,
+                                )
+                                verify_accept_kwargs = {
+                                    "q_ids": mx.array(q_ids_np, dtype=mx.int32),
+                                    "q_probs": mx.array(q_probs_np, dtype=mx.float32),
+                                    "u_accept": mx.array(
+                                        rng.random(verify_width - 1).astype(np.float32),
+                                        dtype=mx.float32,
+                                    ),
+                                    "u_sample": mx.array(
+                                        rng.random(1).astype(np.float32), dtype=mx.float32
+                                    ),
+                                    "accept_vocab_size": int(spec.vocab_size),
+                                }
+                        if is_real_adapter:
+                            if overlap_submit_on and is_real_drafter and not tree_active:
+                                verify_accept_kwargs["defer_rebind"] = True
+                            if (
+                                gpu_block_ids_mx is not None
+                                and tuple(gpu_block_ids_mx.shape) == (1, verify_width)
+                            ):
+                                verify_accept_kwargs["input_ids_override"] = gpu_block_ids_mx
+                        _ver_on_submit = (
+                            _flush_pending_post
+                            if (overlap_submit_on and pending_post is not None)
+                            else None
+                        )
+                        if not overlap_submit_on and pending_post is not None:
+                            _flush_pending_post()
+                            if cb_error:
+                                raise cb_error[0]
+                        step = adapter.verify(
+                            block,
+                            sampler=draft_sampler,
+                            committed_tokens=len(tokens),
+                            on_submitted=_ver_on_submit,
+                            should_stop=abort_check,
+                            **verify_accept_kwargs,
+                        )
+                        if pending_post is not None:
+                            _flush_pending_post()
                         if cb_error:
                             raise cb_error[0]
-                    step = adapter.verify(
-                        block,
-                        sampler=draft_sampler,
-                        committed_tokens=len(tokens),
-                        on_submitted=_ver_on_submit,
-                        should_stop=abort_check,
-                        **verify_accept_kwargs,
-                    )
-                    if pending_post is not None:
-                        _flush_pending_post()
-                    if cb_error:
-                        raise cb_error[0]
-                    if round_tree is not None:
-                        if draft_sampler.greedy:
-                            acc_toks, acc_nodes, bonus_tok = verify_tree_greedy(
-                                round_tree, step.logits
+                        if round_tree is not None:
+                            if draft_sampler.greedy:
+                                acc_toks, acc_nodes, bonus_tok = verify_tree_greedy(
+                                    round_tree, step.logits
+                                )
+                            else:
+                                acc_toks, acc_nodes, bonus_tok = verify_tree_stochastic(
+                                    round_tree,
+                                    tree_parent_q,
+                                    step.logits,
+                                    draft_sampler.temperature,
+                                    draft_sampler.top_p,
+                                    draft_sampler.top_k,
+                                    rng,
+                                )
+                            tree_rounds += 1
+                            tree_last_retained_mask_u32 = retained_path_mask_u32(acc_nodes)
+                            tree_lookup_accepted += sum(
+                                1 for n_idx in acc_nodes[1:] if round_tree.node_is_lookup[n_idx]
                             )
-                        else:
-                            acc_toks, acc_nodes, bonus_tok = verify_tree_stochastic(
-                                round_tree,
-                                tree_parent_q,
-                                step.logits,
-                                draft_sampler.temperature,
-                                draft_sampler.top_p,
-                                draft_sampler.top_k,
-                                rng,
+                            outcome = ChainOutcome(
+                                accepted=len(acc_toks),
+                                next_token=int(bonus_tok),
+                                accept_probabilities=(),
                             )
-                        tree_rounds += 1
-                        tree_last_retained_mask_u32 = retained_path_mask_u32(acc_nodes)
-                        tree_lookup_accepted += sum(
-                            1 for n_idx in acc_nodes[1:] if round_tree.node_is_lookup[n_idx]
-                        )
-                        outcome = ChainOutcome(
-                            accepted=len(acc_toks),
-                            next_token=int(bonus_tok),
-                            accept_probabilities=(),
-                        )
-                    elif (
-                        step.fused_accept_decision is not None
-                        and step.fused_accept_ok is not None
-                        and bool(step.fused_accept_ok.item())
-                    ):
-                        dec_list = step.fused_accept_decision.tolist()
-                        outcome = ChainOutcome(
-                            accepted=int(dec_list[0]),
-                            next_token=int(dec_list[1]),
-                            accept_probabilities=(),
-                        )
-                        batched_accept_rounds += 1
-                        fused_sampled_accept_rounds += 1
-                    else:
-                        outcome = _accept_verify_step(
-                            active_drafts, active_q_rows, step, draft_sampler, rng
-                        )
-                    dt_ver = time.perf_counter() - t1
-                    verify_s += dt_ver
-                    progress_heartbeat.tick()
-
-                    keep = outcome.accepted + 1
-                    produced = [*active_drafts[: outcome.accepted], int(outcome.next_token)]
-                    emitted_chunk = []
-                    added = 0
-                    for tok in produced:
-                        if len(tokens) >= max_tokens:
-                            break
-                        tok_int = int(tok)
-                        tokens.append(tok_int)
-                        added += 1
-                        if tok_int in stop_ids:
-                            stopped = True
-                            break
-                        emitted_chunk.append(tok_int)
-
-                    need_next_round = len(tokens) < max_tokens and not stopped
-                    _nf_delay_ms = (
-                        pacing_delay_fn()
-                        if (pacing_delay_fn is not None and need_next_round)
-                        else 0.0
-                    )
-                    if token_callback is not None and emitted_chunk:
-                        if overlap_submit_on and need_next_round and _nf_delay_ms <= 0.0:
-                            _nf_chunk = emitted_chunk
-                            pending_post = lambda _c=_nf_chunk: token_callback(_c)
+                        elif (
+                            step.fused_accept_decision is not None
+                            and step.fused_accept_ok is not None
+                            and bool(step.fused_accept_ok.item())
+                        ):
+                            _acc_v, _next_v = _read_accept_pair(step.fused_accept_decision)
+                            outcome = ChainOutcome(
+                                accepted=_acc_v,
+                                next_token=_next_v,
+                                accept_probabilities=(),
+                            )
+                            batched_accept_rounds += 1
+                            fused_sampled_accept_rounds += 1
                         else:
-                            token_callback(emitted_chunk)
-                    if tree_active and added > 0:
-                        history_tail.extend(int(t) for t in produced[:added])
-                        if len(history_tail) > 16384:
-                            history_tail = history_tail[-8192:]
+                            if (
+                                not active_q_rows
+                                and not draft_sampler.greedy
+                                and gpu_cand_ids_mx is not None
+                                and gpu_q_probs_mx is not None
+                            ):
+                                cand_fb = np.asarray(gpu_cand_ids_mx, dtype=np.int64)
+                                q_fb = np.asarray(gpu_q_probs_mx, dtype=np.float64)
+                                active_q_rows = [
+                                    SparseDistribution(cand_fb[i], q_fb[i], spec.vocab_size)
+                                    for i in range(len(active_drafts))
+                                ]
+                            outcome = _accept_verify_step(
+                                active_drafts, active_q_rows, step, draft_sampler, rng
+                            )
+                        dt_ver = time.perf_counter() - t1
+                        verify_s += dt_ver
 
-                    rounds += 1
-                    acc_int = int(outcome.accepted)
-                    accepted_counts.append(acc_int)
-                    if acc_int >= (verify_width - 1):
-                        bonus_tokens += 1
-                    else:
-                        correction_tokens += 1
-                    if rounds == 1 and verify_width == int(spec.block_size):
-                        acc0 = int(outcome.accepted)
-                        if acc0 >= 5:
-                            accept_s_ema, accept_f_ema = 6.5, 0.8
-                            p_hat = accept_s_ema / (accept_s_ema + accept_f_ema)
-                        elif acc0 <= 3:
-                            accept_s_ema, accept_f_ema = 2.5 + float(acc0), 2.0
-                            p_hat = accept_s_ema / (accept_s_ema + accept_f_ema)
+                        keep = outcome.accepted + 1
+                        produced = [*active_drafts[: outcome.accepted], int(outcome.next_token)]
+                        emitted_chunk = []
+                        added = 0
+                        for tok in produced:
+                            if len(tokens) >= max_tokens:
+                                break
+                            tok_int = int(tok)
+                            tokens.append(tok_int)
+                            added += 1
+                            if tok_int in stop_ids:
+                                stopped = True
+                                break
+                            emitted_chunk.append(tok_int)
+
+                        need_next_round = len(tokens) < max_tokens and not stopped
+                        _nf_delay_ms = (
+                            pacing_delay_fn()
+                            if (pacing_delay_fn is not None and need_next_round)
+                            else 0.0
+                        )
+                        if token_callback is not None and emitted_chunk:
+                            if overlap_submit_on and need_next_round and _nf_delay_ms <= 0.0:
+                                _nf_chunk = emitted_chunk
+                                pending_post = lambda _c=_nf_chunk: token_callback(_c)
+                            else:
+                                token_callback(emitted_chunk)
+                        if tree_active and added > 0:
+                            history_tail.extend(int(t) for t in produced[:added])
+                            if len(history_tail) > 16384:
+                                history_tail = history_tail[-8192:]
+
+                        rounds += 1
+                        acc_int = int(outcome.accepted)
+                        accepted_counts.append(acc_int)
+                        if acc_int >= (verify_width - 1):
+                            bonus_tokens += 1
+                        else:
+                            correction_tokens += 1
+                        if rounds == 1 and verify_width == int(spec.block_size):
+                            acc0 = acc_int
+                            if acc0 >= 5:
+                                accept_s_ema, accept_f_ema = 6.5, 0.8
+                                p_hat = accept_s_ema / (accept_s_ema + accept_f_ema)
+                            elif acc0 <= 3:
+                                accept_s_ema, accept_f_ema = 2.5 + float(acc0), 2.0
+                                p_hat = accept_s_ema / (accept_s_ema + accept_f_ema)
+                            else:
+                                accept_s_ema, accept_f_ema, p_hat = _update_censored_accept_ema(
+                                    accept_s_ema, accept_f_ema, acc0, verify_width
+                                )
                         else:
                             accept_s_ema, accept_f_ema, p_hat = _update_censored_accept_ema(
-                                accept_s_ema, accept_f_ema, acc0, verify_width
+                                accept_s_ema, accept_f_ema, acc_int, verify_width
                             )
-                    else:
-                        accept_s_ema, accept_f_ema, p_hat = _update_censored_accept_ema(
-                            accept_s_ema, accept_f_ema, int(outcome.accepted), verify_width
-                        )
-                    if verify_width == 4:
-                        if int(outcome.accepted) >= 3:
-                            consec_full_short += 1
+                        if verify_width == 4:
+                            if acc_int >= 3:
+                                consec_full_short += 1
+                            else:
+                                consec_full_short = 0
                         else:
                             consec_full_short = 0
-                    else:
-                        consec_full_short = 0
 
-                    commit_keep = added if (not need_next_round and 0 < added < keep) else keep
-                    t2 = time.perf_counter()
-                    adapter.commit(commit_keep, committed_tokens=len(tokens))
-                    if need_next_round:
-                        if can_fused_obs_propose:
+                        commit_keep = added if (not need_next_round and 0 < added < keep) else keep
+                        can_defer_commit = bool(
+                            overlap_submit_on
+                            and need_next_round
+                            and _nf_delay_ms <= 0.0
+                            and is_real_drafter
+                            and is_real_adapter
+                            and not tree_active
+                            and step.route == "native"
+                            and can_fused_obs_propose
+                        )
+                        if can_defer_commit:
+                            _ck = commit_keep
+                            _ct = len(tokens)
+
+                            def _do_deferred_commit(
+                                _ck_v: int = _ck,
+                                _ct_v: int = _ct,
+                            ) -> None:
+                                nonlocal commit_s
+                                _tc = time.perf_counter()
+                                adapter.finalize_pending_verify()
+                                adapter.commit(_ck_v, committed_tokens=_ct_v)
+                                commit_s += time.perf_counter() - _tc
+
+                            pending_commit_fn = _do_deferred_commit
+                            pending_next_length = position + commit_keep
                             pending_obs = (step.taps, position, commit_keep)
+                            dt_com = 0.0
                         else:
-                            drafter_rt.observe(
-                                ring, step.taps[:commit_keep], position=position, sync=False
+                            t2 = time.perf_counter()
+                            if is_real_adapter:
+                                adapter.finalize_pending_verify()
+                            adapter.commit(commit_keep, committed_tokens=len(tokens))
+                            if need_next_round:
+                                if can_fused_obs_propose:
+                                    pending_obs = (step.taps, position, commit_keep)
+                                else:
+                                    drafter_rt.observe(
+                                        ring, step.taps[:commit_keep], position=position, sync=False
+                                    )
+                            elif capture_final_state and ring is not None:
+                                pending_obs = (step.taps, position, commit_keep)
+                            dt_com = time.perf_counter() - t2
+                            commit_s += dt_com
+                            progress_heartbeat.tick()
+                        if depth_ctrl is not None and not used_root_lookup:
+                            depth_ctrl.observe(
+                                verify_width=verify_width,
+                                accepted=acc_int,
+                                round_ms=(dt_prop + dt_ver + dt_com) * 1000.0,
+                                context_tokens=position,
+                                extra_draft_token=extra_draft_tok_nf,
+                                emitted_token=int(outcome.next_token),
+                                record_cost=(step.route == "native"),
+                                is_probe=is_depth_probe,
                             )
-                    elif capture_final_state and ring is not None:
-                        pending_obs = (step.taps, position, commit_keep)
-                    dt_com = time.perf_counter() - t2
-                    commit_s += dt_com
-                    if depth_ctrl is not None and not used_root_lookup:
-                        depth_ctrl.observe(
-                            verify_width=verify_width,
-                            accepted=int(outcome.accepted),
-                            round_ms=(dt_prop + dt_ver + dt_com) * 1000.0,
-                            context_tokens=position,
-                            extra_draft_token=extra_draft_tok_nf,
-                            emitted_token=int(outcome.next_token),
-                            record_cost=(step.route == "native"),
-                            is_probe=is_depth_probe,
-                        )
-                    elif ema_width_sel is not None and not used_root_lookup:
-                        ema_width_sel.observe(
-                            verify_width=verify_width,
-                            accepted=int(outcome.accepted),
-                            round_ms=(
-                                (dt_prop + dt_ver + dt_com) * 1000.0
-                                if step.route == "native"
-                                else None
-                            ),
-                        )
-                    elif dynamic_width_on and step.route == "native" and not used_root_lookup:
-                        ver_ms = dt_ver * 1000.0
-                        fixed_ms = (dt_prop + dt_com) * 1000.0
-                        if verify_width == 4 and 4.0 <= ver_ms <= 30.0:
-                            width_ema["v4"] = 0.85 * float(width_ema.get("v4", 12.7)) + 0.15 * ver_ms
-                            width_ema["v4_seen"] = True
-                            if causal_drafter and 0.3 <= fixed_ms <= 15.0:
-                                width_ema["p4"] = (
-                                    0.85 * float(width_ema.get("p4", 1.80)) + 0.15 * fixed_ms
-                                )
-                        elif verify_width == 8 and 6.0 <= ver_ms <= 40.0:
-                            width_ema["v8"] = 0.85 * float(width_ema.get("v8", 14.3)) + 0.15 * ver_ms
-                            if 0.5 <= fixed_ms <= 15.0:
-                                width_ema["p8"] = (
-                                    0.85 * float(width_ema.get("p8", 2.20)) + 0.15 * fixed_ms
-                                )
-                    anchor = int(outcome.next_token)
-                    if _nf_delay_ms > 0.0 and _sleep_pacing_delay(_nf_delay_ms, abort_check):
-                        aborted = True
-                        break
-                _flush_pending_post()
-                if cb_error:
-                    raise cb_error[0]
+                        elif ema_width_sel is not None and not used_root_lookup:
+                            ema_width_sel.observe(
+                                verify_width=verify_width,
+                                accepted=acc_int,
+                                round_ms=(
+                                    (dt_prop + dt_ver + dt_com) * 1000.0
+                                    if step.route == "native"
+                                    else None
+                                ),
+                            )
+                        elif dynamic_width_on and step.route == "native" and not used_root_lookup:
+                            ver_ms = dt_ver * 1000.0
+                            fixed_ms = (dt_prop + dt_com) * 1000.0
+                            if verify_width == 4 and 4.0 <= ver_ms <= 30.0:
+                                width_ema["v4"] = 0.85 * float(width_ema.get("v4", 12.7)) + 0.15 * ver_ms
+                                width_ema["v4_seen"] = True
+                                if causal_drafter and 0.3 <= fixed_ms <= 15.0:
+                                    width_ema["p4"] = (
+                                        0.85 * float(width_ema.get("p4", 1.80)) + 0.15 * fixed_ms
+                                    )
+                            elif verify_width == 8 and 6.0 <= ver_ms <= 40.0:
+                                width_ema["v8"] = 0.85 * float(width_ema.get("v8", 14.3)) + 0.15 * ver_ms
+                                if 0.5 <= fixed_ms <= 15.0:
+                                    width_ema["p8"] = (
+                                        0.85 * float(width_ema.get("p8", 2.20)) + 0.15 * fixed_ms
+                                    )
+                        anchor = int(outcome.next_token)
+                        if _nf_delay_ms > 0.0 and _sleep_pacing_delay(_nf_delay_ms, abort_check):
+                            aborted = True
+                            break
+                    _flush_pending_commit()
+                    _flush_pending_post()
+                    if cb_error:
+                        raise cb_error[0]
+                finally:
+                    if is_real_adapter and adapter._pending_verify_finalize is not None:
+                        try:
+                            adapter.finalize_pending_verify()
+                        except Exception:
+                            pass
         except BaseException as exc:
             _demote_on_cb_exc = any(exc is cb_exc for cb_exc in _cb_raised_excs)
             raise

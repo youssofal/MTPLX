@@ -24,8 +24,9 @@ import mlx.nn as nn
 import numpy as np
 from mlx.utils import tree_flatten
 
+from ..engine import runtime as _engine_runtime
 from ..engine import sites as _engine_sites
-from ..engine.site import ReplaySite, load_early
+from ..engine.site import ReplaySite, StateWindow, Ticket, load_early
 from .kernels import (
     gated_conv_causal,
     greedy_chain_walk,
@@ -46,6 +47,425 @@ FUSED_KERNELS_SWITCH = "MTPLX_BLOCK_DRAFTER_FUSED_KERNELS"
 
 _FALSY = frozenset({"0", "off", "false", "no"})
 _DEFAULT_UNBOUNDED_MIN_CAP = 256
+
+_LAYOUT_MISMATCH_REASONS = frozenset(
+    {
+        "input_count",
+        "input_dtype",
+        "input_shape",
+        "input_strides",
+        "input_alias",
+        "input_not_evaluated",
+    }
+)
+
+
+def _write_i32_slot(
+    slots: dict[Any, mx.array],
+    key: Any,
+    shape: tuple[int, ...],
+    values: Sequence[int],
+) -> tuple[mx.array, bool]:
+    """Update a sole-owned evaluated int32 slot in place when safe.
+
+    Returns ``(array, is_dirty)`` where ``is_dirty`` is ``False`` when the
+    existing evaluated Metal buffer was updated in place with zero allocation.
+    """
+
+    buf = slots.get(key)
+    if buf is not None and tuple(buf.shape) == shape and buf.dtype == mx.int32:
+        try:
+            native_mod = _engine_runtime._NATIVE
+            writer = getattr(native_mod, "write_scalar_inplace", None) if native_mod is not None else None
+            if writer is not None and writer(buf, values):
+                return buf, False
+        except Exception:
+            pass
+    if len(shape) == 2:
+        fresh = mx.array([list(values)], dtype=mx.int32)
+    elif len(shape) == 1:
+        fresh = mx.array(list(values), dtype=mx.int32)
+    else:
+        fresh = mx.array(int(values[0]), dtype=mx.int32)
+    slots[key] = fresh
+    return fresh, True
+
+
+class FastLayoutCache:
+    """Bounded per-geometry cache for live ``ReplaySite`` entries.
+
+    Skips per-round ``layout_key()`` hashing across ~250 steady-state inputs
+    when the caller certifies no external cache reallocation occurred since the
+    previous live native replay. Every hit is still validated in C++ inside
+    ``Engine::can_run_locked`` (status, dtype, shape, strides, offset, alias,
+    buffer bounds, sole-holder); any mismatch invalidates immediately and
+    recomputes the full ``layout_key``.
+    """
+
+    def __init__(self, *, max_entries: int = 16) -> None:
+        self._max_entries = max(1, int(max_entries))
+        self._entries: dict[
+            Any,
+            tuple[Any, Any, int, int, tuple[tuple[tuple[int, ...], Any], ...]],
+        ] = {}
+        self.hits: int = 0
+        self.misses: int = 0
+        self.invalidations: int = 0
+
+    def invalidate(self, geometry: Any | None = None) -> None:
+        if geometry is None:
+            if self._entries:
+                self.invalidations += len(self._entries)
+                self._entries.clear()
+        elif geometry in self._entries:
+            del self._entries[geometry]
+            self.invalidations += 1
+
+    def lookup(
+        self,
+        geometry: Any,
+        entries: dict[Any, Any],
+        inputs: Sequence[mx.array],
+        *,
+        generation: int,
+        prefix_check_count: int = 0,
+    ) -> tuple[Any, Any] | None:
+        slot = self._entries.get(geometry)
+        if slot is None:
+            self.misses += 1
+            return None
+        full_key, entry, n_inputs, cached_gen, prefix_sig = slot
+        k = min(max(0, int(prefix_check_count)), n_inputs)
+        if (
+            cached_gen != int(generation)
+            or len(inputs) != n_inputs
+            or len(prefix_sig) != k
+            or entries.get(full_key) is not entry
+            or getattr(entry, "state", None) != "live"
+            or getattr(entry, "program", None) is None
+        ):
+            del self._entries[geometry]
+            self.invalidations += 1
+            self.misses += 1
+            return None
+        for i in range(k):
+            arr = inputs[i]
+            exp_shape, exp_dtype = prefix_sig[i]
+            if tuple(arr.shape) != exp_shape or arr.dtype != exp_dtype:
+                del self._entries[geometry]
+                self.invalidations += 1
+                self.misses += 1
+                return None
+        self.hits += 1
+        return full_key, entry
+
+    def record(
+        self,
+        geometry: Any,
+        full_key: Any,
+        entry: Any,
+        inputs: Sequence[mx.array],
+        *,
+        generation: int,
+        prefix_check_count: int = 0,
+    ) -> None:
+        if len(self._entries) >= self._max_entries and geometry not in self._entries:
+            self._entries.pop(next(iter(self._entries)))
+        k = min(max(0, int(prefix_check_count)), len(inputs))
+        prefix_sig = tuple((tuple(inputs[i].shape), inputs[i].dtype) for i in range(k))
+        self._entries[geometry] = (
+            full_key,
+            entry,
+            len(inputs),
+            int(generation),
+            prefix_sig,
+        )
+
+
+def begin_site_with_overlap(
+    site: ReplaySite,
+    geometry: Any,
+    inputs: list[mx.array],
+    *,
+    extra_refs: int,
+    quiet: bool,
+    planned: bool,
+    windows: list[StateWindow] | None,
+    kin: Any,
+    should_stop: Callable[[], bool] | None = None,
+    on_submitted: Callable[[], None] | None = None,
+    before_fallback: Callable[[], None] | None = None,
+    fast_cache: FastLayoutCache | None = None,
+    layout_trusted: bool = False,
+    layout_gen: int = 0,
+    prefix_check_count: int = 0,
+    dirty_inputs: Sequence[mx.array] | None = None,
+) -> Ticket:
+    """Invoke ``site.begin``, overlapping ``on_submitted`` under GPU replay when live.
+
+    Uses ``engine.run_patient(..., then_prepare=on_submitted)`` (which issues
+    ``submit()`` -> host callback -> ``collect()`` in ``try/finally``) so post-round
+    SSE emission, cache rebind, and host bookkeeping overlap with Metal command-buffer
+    execution without touching ``inputs`` or leaving an uncollected flight on error.
+    Also runs ``before_fallback`` prior to any non-live fallback or recording path
+    so unjoined async SSD staging buffers are always joined before MLX reads them.
+    """
+
+    def _fallback_site_begin(
+        *,
+        started_at: float | None = None,
+    ) -> Ticket:
+        if before_fallback is not None:
+            before_fallback()
+        kw: dict[str, Any] = {
+            "extra_refs": extra_refs,
+            "quiet": quiet,
+            "planned": planned,
+            "windows": windows,
+            "kin": kin,
+            "should_stop": should_stop,
+        }
+        if started_at is not None:
+            kw["started"] = started_at
+            kw["entered"] = started_at
+        return site.begin(geometry, inputs, **kw)
+
+    want_fast_path = (
+        on_submitted is not None
+        or before_fallback is not None
+        or (fast_cache is not None and layout_trusted)
+    )
+    if not want_fast_path:
+        return site.begin(
+            geometry,
+            inputs,
+            extra_refs=extra_refs,
+            quiet=quiet,
+            planned=planned,
+            windows=windows,
+            kin=kin,
+            should_stop=should_stop,
+        )
+
+    mode = _engine_runtime.mode()
+    if mode in ("0", "shadow") or getattr(site, "_open", None) is not None:
+        return _fallback_site_begin()
+
+    resolve_engine = getattr(site, "_resolve_engine", None)
+    layout_key_fn = getattr(site, "_layout_key", None)
+    mixed_declines_fn = getattr(site, "_mixed_declines", None)
+    entries = getattr(site, "_entries", None)
+    engine = resolve_engine() if callable(resolve_engine) else None
+    run_patient = getattr(engine, "run_patient", None) if engine is not None else None
+    if (
+        engine is None
+        or not callable(run_patient)
+        or not callable(layout_key_fn)
+        or not callable(mixed_declines_fn)
+        or not isinstance(entries, dict)
+    ):
+        return _fallback_site_begin()
+
+    can_trust_engine = isinstance(engine, _engine_runtime.Engine) or bool(
+        getattr(engine, "_validates_layouts_in_submit", False)
+    )
+    started = time.perf_counter()
+    before_inputs = started
+    full_key: Any = None
+    entry: Any = None
+    used_fast = False
+
+    try:
+        if fast_cache is not None and layout_trusted and can_trust_engine:
+            hit = fast_cache.lookup(
+                geometry,
+                entries,
+                inputs,
+                generation=layout_gen,
+                prefix_check_count=prefix_check_count,
+            )
+            if hit is not None:
+                if dirty_inputs:
+                    mx.eval(*dirty_inputs)
+                full_key, entry = hit
+                used_fast = True
+        if not used_fast:
+            if dirty_inputs is not None and layout_trusted:
+                if dirty_inputs:
+                    mx.eval(*dirty_inputs)
+            else:
+                mx.eval(*inputs)
+            full_key = (geometry, layout_key_fn(engine, inputs))
+            entry = entries.get(full_key)
+        inputs_s = time.perf_counter() - before_inputs
+    except Exception:
+        if fast_cache is not None:
+            fast_cache.invalidate(geometry)
+        return _fallback_site_begin()
+
+    if (
+        entry is None
+        or getattr(entry, "state", None) != "live"
+        or getattr(entry, "program", None) is None
+        or mixed_declines_fn()
+    ):
+        if fast_cache is not None:
+            fast_cache.invalidate(geometry)
+        return _fallback_site_begin(started_at=started)
+
+    def _run_entry(target_key: Any, target_entry: Any) -> tuple[Any, str | None, Ticket | None]:
+        counters = site.counters
+        counters["calls"] += 1
+        move_to_end = getattr(entries, "move_to_end", None)
+        if callable(move_to_end):
+            move_to_end(target_key)
+        target_entry.calls += 1
+        if planned:
+            geometries = getattr(site, "_geometries", None)
+            known = geometries.get(geometry) if isinstance(geometries, dict) else None
+            if known is not None:
+                known.fenced_run = 0
+        cb_exc_box: list[BaseException] = []
+        if on_submitted is not None:
+
+            def _guarded_on_submitted() -> None:
+                try:
+                    on_submitted()
+                except BaseException as cb_exc:
+                    cb_exc_box.append(cb_exc)
+
+            prep_cb: Callable[[], None] | None = _guarded_on_submitted
+        else:
+            prep_cb = None
+        try:
+            outputs, illegal = run_patient(
+                target_entry.program,
+                inputs,
+                extra_refs=extra_refs,
+                slice_ms=2000,
+                limit_ms=30_000,
+                should_stop=should_stop,
+                then_prepare=prep_cb,
+            )
+        except _engine_runtime.ReplayLost as exc:
+            site._refuse(target_entry, f"replay_lost_{exc.code}", repr(exc))
+            if exc.wrote_inputs:
+                site._count("replay_lost")
+                raise
+            reason = f"refused:{target_entry.refused}"
+            site._count(reason)
+            if cb_exc_box:
+                raise cb_exc_box[0] from exc
+            return None, None, Ticket(site, target_entry, "fallback", reason)
+        except Exception as exc:
+            site._refuse(target_entry, "run_error", repr(exc))
+            reason = f"refused:{target_entry.refused}"
+            site._count(reason)
+            if cb_exc_box:
+                raise cb_exc_box[0] from exc
+            return None, None, Ticket(site, target_entry, "fallback", reason)
+        if cb_exc_box:
+            raise cb_exc_box[0]
+        return outputs, illegal, None
+
+    outputs, illegal, err_ticket = _run_entry(full_key, entry)
+    if err_ticket is not None:
+        if fast_cache is not None:
+            fast_cache.invalidate(geometry)
+        if before_fallback is not None:
+            before_fallback()
+        return err_ticket
+
+    if used_fast and illegal in _LAYOUT_MISMATCH_REASONS:
+        # Layout, stride, alias, or evaluation status drifted out-of-band:
+        # evict fast slot, evaluate all inputs, recompute exact layout_key, retry once.
+        if fast_cache is not None:
+            fast_cache.invalidate(geometry)
+        re_t0 = time.perf_counter()
+        try:
+            mx.eval(*inputs)
+            new_key = (geometry, layout_key_fn(engine, inputs))
+        except Exception:
+            return _fallback_site_begin()
+        inputs_s += time.perf_counter() - re_t0
+        new_entry = entries.get(new_key)
+        if (
+            new_entry is None
+            or getattr(new_entry, "state", None) != "live"
+            or getattr(new_entry, "program", None) is None
+        ):
+            return _fallback_site_begin(started_at=started)
+        full_key = new_key
+        entry = new_entry
+        outputs, illegal, err_ticket = _run_entry(full_key, entry)
+        if err_ticket is not None:
+            if before_fallback is not None:
+                before_fallback()
+            return err_ticket
+
+    if illegal:
+        if fast_cache is not None and illegal in _LAYOUT_MISMATCH_REASONS:
+            fast_cache.invalidate(geometry)
+        site._count(illegal)
+        if illegal == "input_buffer_small":
+            detail = getattr(engine, "last_short_detail", None)
+            site._say(
+                "short",
+                f"program {entry.digest}: a written input arrived in a "
+                f"buffer shorter than the program needs "
+                f"({detail() if detail is not None else 'no detail'}); MLX serves",
+                limit=3,
+            )
+        if before_fallback is not None:
+            before_fallback()
+        return Ticket(site, entry, "fallback", illegal)
+
+    if fast_cache is not None and can_trust_engine:
+        fast_cache.record(
+            geometry,
+            full_key,
+            entry,
+            inputs,
+            generation=layout_gen,
+            prefix_check_count=prefix_check_count,
+        )
+
+    counters = site.counters
+    ticket = Ticket(site, entry, "native", "")
+    ticket.outputs = outputs if isinstance(outputs, list) else list(outputs)
+    counters["native"] += 1
+    counters["native_calls"] += 1
+    entry.native_runs += 1
+    dispatched = counters["cut_dispatches"]
+    for cut, count in entry.cut_dispatches.items():
+        dispatched[cut] = dispatched.get(cut, 0) + count
+    try:
+        last = engine.last_run()
+    except Exception:
+        last = None
+    now = time.perf_counter()
+    if last:
+        for name in ("launches", "command_buffers", "encode_ns", "gpu_ns", "cpu_ns"):
+            counters[name] += int(last.get(name, 0) or 0)
+        counters["inputs_grown"] += int(last.get("grown", 0) or 0)
+        counters["inputs_grown_bytes"] += int(last.get("grown_bytes", 0) or 0)
+        wall = int(last.get("wall_ns", 0) or 0)
+        gpu = int(last.get("gpu_ns", 0) or 0)
+        encode = int(last.get("encode_ns", 0) or 0)
+        inputs_ns = int(inputs_s * 1e9)
+        ticket._sample = (
+            wall,
+            gpu,
+            encode,
+            max(0, wall - gpu - encode),
+            0,
+            inputs_ns,
+            max(0, int((now - started) * 1e9) - wall - inputs_ns),
+        )
+    counters["native_wall_s"] += now - started
+    ticket._started = started
+    ticket._returned = now
+    return ticket
 
 
 def _env_enabled(name: str, *, default: bool = True) -> bool:
@@ -491,6 +911,11 @@ class FastBlockDrafterRuntime:
         self._observe_fns: dict[tuple[int, int, str, str], Any] = {}
         self._propose_fns: dict[tuple[int, int, str, bool, int], Any] = {}
         self._obs_propose_fns: dict[tuple[int, int, int, str, bool, int], Any] = {}
+        self._obs_propose_chain_fns: dict[tuple[str, int, int, int, str, int], Any] = {}
+        self._scalar_i32_slots: dict[str, mx.array] = {}
+        self._fast_layout_cache = FastLayoutCache(max_entries=16)
+        self._last_native_ring_id: int = 0
+        self._layout_gen: int = 0
         self._site: ReplaySite | None = None
         if self._native_enabled:
             load_early()
@@ -776,6 +1201,9 @@ class FastBlockDrafterRuntime:
         n_rows = int(taps_3d.shape[1])
         if n_rows == 0:
             return
+        if id(ring) == self._last_native_ring_id:
+            self._last_native_ring_id = 0
+            self._layout_gen += 1
         pos = int(position)
         if ring.initialized and pos != ring.end:
             raise ValueError(
@@ -1573,6 +2001,245 @@ class FastBlockDrafterRuntime:
             self._obs_propose_fns[key] = fn
         return fn
 
+    def _get_obs_propose_chain_fn(
+        self,
+        *,
+        greedy: bool,
+        observe_rows: int,
+        ring_cap: int,
+        width: int,
+        ring_dtype: mx.Dtype,
+        block_size_override: int | None = None,
+    ):
+        p_block = int(self.spec.block_size if block_size_override is None else block_size_override)
+        mode_tag = "g" if greedy else "s"
+        key = (mode_tag, int(observe_rows), int(ring_cap), int(width), str(ring_dtype), p_block)
+        fn = self._obs_propose_chain_fns.get(key)
+        if fn is None:
+            if greedy:
+                inner = self.build_fused_observe_propose_greedy_callable(
+                    ring_cap=int(ring_cap),
+                    width=int(width),
+                    ring_dtype=ring_dtype,
+                    propose_block_size=p_block,
+                    observe_rows=int(observe_rows),
+                )
+
+                def _wrap_greedy(prev_taps: mx.array, *rest: mx.array):
+                    taps_3d = prev_taps[None] if prev_taps.ndim == 2 else prev_taps
+                    return inner(taps_3d, *rest)
+
+                fn = mx.compile(_wrap_greedy)
+            else:
+                inner = self.build_fused_observe_propose_sampled_callable(
+                    ring_cap=int(ring_cap),
+                    width=int(width),
+                    ring_dtype=ring_dtype,
+                    propose_block_size=p_block,
+                    observe_rows=int(observe_rows),
+                )
+
+                def _wrap_sampled(prev_taps: mx.array, *rest: mx.array):
+                    taps_3d = prev_taps[None] if prev_taps.ndim == 2 else prev_taps
+                    return inner(taps_3d, *rest)
+
+                fn = mx.compile(_wrap_sampled)
+            self._obs_propose_chain_fns[key] = fn
+        return fn
+
+    def propose_with_observe_chain(
+        self,
+        ring: StaticContextRing,
+        prev_taps_3d: mx.array,
+        prev_pos: int,
+        anchor: int,
+        *,
+        greedy: bool,
+        uniforms: mx.array | None = None,
+        sampler_params: mx.array | None = None,
+        candidates: int | None = None,
+        quiet: bool = False,
+        block_size_override: int | None = None,
+        on_submitted: Callable[[], None] | None = None,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> tuple[mx.array, list[int], mx.array | None, mx.array | None]:
+        """Fuse ``observe + propose + on-GPU chain walk`` in one CB.
+
+        Eliminates host ``np.array(table)`` copy, Python ``draft_chain`` softmax/RNG,
+        and ``q_ids``/``q_probs`` re-upload between propose and verify on split SSD runs.
+        Returns ``(block_ids_mx [1, p_block], block_tokens, cand_ids_mx, q_probs_mx)``.
+        """
+
+        started = time.perf_counter()
+        width = self._resolve_width(candidates)
+        p_block = int(
+            self.spec.block_size if block_size_override is None else block_size_override
+        )
+        n_obs = int(prev_taps_3d.shape[0] if prev_taps_3d.ndim == 2 else prev_taps_3d.shape[1])
+        n_layers = int(ring.num_layers)
+        if not greedy and (uniforms is None or sampler_params is None):
+            raise ValueError("propose_with_observe_chain(greedy=False) requires uniforms and sampler_params")
+
+        dirty: list[mx.array] = []
+        prev_pos_arr, d0 = _write_i32_slot(self._scalar_i32_slots, "prev_pos", (1,), (int(prev_pos),))
+        anchor_id_arr, d1 = _write_i32_slot(self._scalar_i32_slots, "anchor", (1, 1), (int(anchor),))
+        pos_arr, d2 = _write_i32_slot(self._scalar_i32_slots, "pos", (1,), (int(ring.end),))
+        ring_start_arr, d3 = _write_i32_slot(self._scalar_i32_slots, "ring_start", (1,), (int(ring.start),))
+        ring_end_arr, d4 = _write_i32_slot(self._scalar_i32_slots, "ring_end", (1,), (int(ring.end),))
+        for arr, is_dirty in (
+            (prev_pos_arr, d0),
+            (anchor_id_arr, d1),
+            (pos_arr, d2),
+            (ring_start_arr, d3),
+            (ring_end_arr, d4),
+        ):
+            if is_dirty:
+                dirty.append(arr)
+        flat_kv = [arr for pair in zip(ring.keys, ring.values) for arr in pair]
+        ring.keys = []
+        ring.values = []
+        if greedy:
+            inputs = [
+                prev_taps_3d,
+                prev_pos_arr,
+                anchor_id_arr,
+                pos_arr,
+                ring_start_arr,
+                ring_end_arr,
+                *flat_kv,
+            ]
+            kv_start = 6
+        else:
+            assert uniforms is not None and sampler_params is not None
+            dirty.append(uniforms)
+            inputs = [
+                prev_taps_3d,
+                prev_pos_arr,
+                anchor_id_arr,
+                pos_arr,
+                ring_start_arr,
+                ring_end_arr,
+                uniforms,
+                sampler_params,
+                *flat_kv,
+            ]
+            kv_start = 8
+        del flat_kv
+
+        can_native = (
+            self._native_enabled
+            and self._compiled_enabled
+            and self._site is not None
+            and mx.default_device() == mx.gpu
+            and not self._site.declined()
+        )
+        geometry = (
+            "obs_prop_g" if greedy else "obs_prop_s",
+            int(ring.capacity),
+            int(width),
+            str(ring.dtype),
+            bool(self._compact_head is not None),
+            p_block,
+            n_obs,
+            int(prev_taps_3d.ndim),
+            str(prev_taps_3d.dtype),
+        )
+        family = geometry[:5]
+        submitted_ran = False
+
+        def _on_sub_once() -> None:
+            nonlocal submitted_ran
+            if not submitted_ran and on_submitted is not None:
+                submitted_ran = True
+                on_submitted()
+
+        sub_cb = _on_sub_once if on_submitted is not None else None
+        ring_id = id(ring)
+        layout_trusted = ring_id == self._last_native_ring_id
+        ticket = None
+        try:
+            if can_native and self._site is not None:
+                if self._site.plan(geometry, quiet=bool(quiet), family=family):
+                    ticket = begin_site_with_overlap(
+                        self._site,
+                        geometry,
+                        inputs,
+                        extra_refs=2,
+                        quiet=bool(quiet),
+                        planned=True,
+                        windows=None,
+                        kin=geometry,
+                        should_stop=should_stop,
+                        on_submitted=sub_cb,
+                        fast_cache=self._fast_layout_cache,
+                        layout_trusted=layout_trusted,
+                        layout_gen=self._layout_gen,
+                        prefix_check_count=kv_start,
+                        dirty_inputs=dirty if layout_trusted else None,
+                    )
+
+            if ticket is not None and ticket.native:
+                outputs = ticket.outputs
+                self.propose_native += 1
+                self._last_native_ring_id = ring_id
+            else:
+                self._last_native_ring_id = 0
+                self._layout_gen += 1
+                fn = self._get_obs_propose_chain_fn(
+                    greedy=greedy,
+                    observe_rows=n_obs,
+                    ring_cap=ring.capacity,
+                    width=width,
+                    ring_dtype=ring.dtype,
+                    block_size_override=p_block,
+                )
+                try:
+                    outputs = fn(*inputs)
+                except Exception as exc:
+                    if ticket is not None:
+                        ticket.abandon(f"exception:{type(exc).__name__}", repr(exc)[:200])
+                    raise
+                self.propose_compiled += 1
+        except BaseException:
+            self._last_native_ring_id = 0
+            self._layout_gen += 1
+            if not ring.keys:
+                tail_kv = inputs[kv_start : kv_start + 2 * n_layers]
+                ring.keys = [tail_kv[2 * i] for i in range(n_layers)]
+                ring.values = [tail_kv[2 * i + 1] for i in range(n_layers)]
+            raise
+
+        if greedy:
+            block_ids = outputs[0]
+            cand_ids: mx.array | None = None
+            q_probs: mx.array | None = None
+            kv_out = outputs[1 : 1 + 2 * n_layers]
+        else:
+            block_ids = outputs[0]
+            cand_ids = outputs[1]
+            q_probs = outputs[2]
+            kv_out = outputs[3 : 3 + 2 * n_layers]
+        ring.keys = [kv_out[2 * i] for i in range(n_layers)]
+        ring.values = [kv_out[2 * i + 1] for i in range(n_layers)]
+        del inputs
+
+        if ticket is not None:
+            ticket.finish(outputs)
+        if ticket is None or ticket.kind == "fallback":
+            mx.async_eval(*outputs)
+            if greedy:
+                mx.eval(block_ids)
+            else:
+                assert cand_ids is not None and q_probs is not None
+                mx.eval(block_ids, cand_ids, q_probs)
+        if sub_cb is not None and not submitted_ran:
+            sub_cb()
+
+        self.observe_compiled += 1
+        self.propose_ms_total += 1000.0 * (time.perf_counter() - started)
+        block_tokens = [int(t) for t in np.asarray(block_ids).reshape(-1).tolist()]
+        return block_ids, block_tokens, cand_ids, q_probs
+
     def propose_with_observe(
         self,
         ring: StaticContextRing,
@@ -1583,6 +2250,8 @@ class FastBlockDrafterRuntime:
         candidates: int | None = None,
         quiet: bool = False,
         block_size_override: int | None = None,
+        on_submitted: Callable[[], None] | None = None,
+        should_stop: Callable[[], bool] | None = None,
     ) -> BlockProposal:
         """Fuse ``observe(prev_taps_3d at prev_pos) + propose(anchor at ring.end)`` in one CB."""
 
@@ -1594,11 +2263,21 @@ class FastBlockDrafterRuntime:
         n_obs = int(prev_taps_3d.shape[0] if prev_taps_3d.ndim == 2 else prev_taps_3d.shape[1])
         n_layers = int(ring.num_layers)
 
-        prev_pos_arr = mx.array([int(prev_pos)], dtype=mx.int32)
-        anchor_id_arr = mx.array([[int(anchor)]], dtype=mx.int32)
-        pos_arr = mx.array([int(ring.end)], dtype=mx.int32)
-        ring_start_arr = mx.array([int(ring.start)], dtype=mx.int32)
-        ring_end_arr = mx.array([int(ring.end)], dtype=mx.int32)
+        dirty: list[mx.array] = []
+        prev_pos_arr, d0 = _write_i32_slot(self._scalar_i32_slots, "prev_pos", (1,), (int(prev_pos),))
+        anchor_id_arr, d1 = _write_i32_slot(self._scalar_i32_slots, "anchor", (1, 1), (int(anchor),))
+        pos_arr, d2 = _write_i32_slot(self._scalar_i32_slots, "pos", (1,), (int(ring.end),))
+        ring_start_arr, d3 = _write_i32_slot(self._scalar_i32_slots, "ring_start", (1,), (int(ring.start),))
+        ring_end_arr, d4 = _write_i32_slot(self._scalar_i32_slots, "ring_end", (1,), (int(ring.end),))
+        for arr, is_dirty in (
+            (prev_pos_arr, d0),
+            (anchor_id_arr, d1),
+            (pos_arr, d2),
+            (ring_start_arr, d3),
+            (ring_end_arr, d4),
+        ):
+            if is_dirty:
+                dirty.append(arr)
         flat_kv = [arr for pair in zip(ring.keys, ring.values) for arr in pair]
         # Drop ring references before invocation so MLX/ReplaySite donate ring KV in place.
         ring.keys = []
@@ -1631,23 +2310,46 @@ class FastBlockDrafterRuntime:
             n_obs,
         )
         family = geometry[:5]
+        submitted_ran = False
+
+        def _on_sub_once() -> None:
+            nonlocal submitted_ran
+            if not submitted_ran and on_submitted is not None:
+                submitted_ran = True
+                on_submitted()
+
+        sub_cb = _on_sub_once if on_submitted is not None else None
+        ring_id = id(ring)
+        layout_trusted = ring_id == self._last_native_ring_id
         ticket = None
         try:
             if can_native and self._site is not None:
                 if self._site.plan(geometry, quiet=bool(quiet), family=family):
-                    ticket = self._site.begin(
+                    ticket = begin_site_with_overlap(
+                        self._site,
                         geometry,
                         inputs,
                         extra_refs=2,
                         quiet=bool(quiet),
                         planned=True,
+                        windows=None,
                         kin=geometry,
+                        should_stop=should_stop,
+                        on_submitted=sub_cb,
+                        fast_cache=self._fast_layout_cache,
+                        layout_trusted=layout_trusted,
+                        layout_gen=self._layout_gen,
+                        prefix_check_count=6,
+                        dirty_inputs=dirty if layout_trusted else None,
                     )
 
             if ticket is not None and ticket.native:
                 outputs = ticket.outputs
                 self.propose_native += 1
+                self._last_native_ring_id = ring_id
             elif self._compiled_enabled:
+                self._last_native_ring_id = 0
+                self._layout_gen += 1
                 fn = self._get_obs_propose_fn(
                     observe_rows=n_obs,
                     ring_cap=ring.capacity,
@@ -1664,6 +2366,8 @@ class FastBlockDrafterRuntime:
                     raise
                 self.propose_compiled += 1
             else:
+                self._last_native_ring_id = 0
+                self._layout_gen += 1
                 fn = self._get_obs_propose_fn(
                     observe_rows=n_obs,
                     ring_cap=ring.capacity,
@@ -1674,7 +2378,9 @@ class FastBlockDrafterRuntime:
                 )
                 outputs = fn(*inputs)
                 self.propose_eager += 1
-        except Exception:
+        except BaseException:
+            self._last_native_ring_id = 0
+            self._layout_gen += 1
             if not ring.keys:
                 tail_kv = inputs[6 : 6 + 2 * n_layers]
                 ring.keys = [tail_kv[2 * i] for i in range(n_layers)]
@@ -1693,12 +2399,14 @@ class FastBlockDrafterRuntime:
         if ticket is None or ticket.kind == "fallback":
             mx.async_eval(*outputs)
             mx.eval(candidate_ids, table)
+        if sub_cb is not None and not submitted_ran:
+            sub_cb()
 
         self.observe_compiled += 1
         self.propose_ms_total += 1000.0 * (time.perf_counter() - started)
         return BlockProposal(
-            candidates=np.array(candidate_ids, dtype=np.int64),
-            transitions=np.array(table, dtype=np.float32),
+            candidates=np.asarray(candidate_ids, dtype=np.int64),
+            transitions=np.asarray(table, dtype=np.float32),
             nucleus=self.spec.head is not ProposalHead.PAIRWISE,
             vocab_size=self.spec.vocab_size,
         )
@@ -1731,6 +2439,8 @@ class FastBlockDrafterRuntime:
         candidates: int | None = None,
         quiet: bool = False,
         block_size_override: int | None = None,
+        on_submitted: Callable[[], None] | None = None,
+        should_stop: Callable[[], bool] | None = None,
     ) -> BlockProposal:
         """Draft the block following ``anchor`` at ``ring.end``."""
 
@@ -1740,10 +2450,19 @@ class FastBlockDrafterRuntime:
             self.spec.block_size if block_size_override is None else block_size_override
         )
 
-        anchor_id_arr = mx.array([[int(anchor)]], dtype=mx.int32)
-        pos_arr = mx.array([int(ring.end)], dtype=mx.int32)
-        ring_start_arr = mx.array([int(ring.start)], dtype=mx.int32)
-        ring_end_arr = mx.array([int(ring.end)], dtype=mx.int32)
+        dirty: list[mx.array] = []
+        anchor_id_arr, d1 = _write_i32_slot(self._scalar_i32_slots, "anchor", (1, 1), (int(anchor),))
+        pos_arr, d2 = _write_i32_slot(self._scalar_i32_slots, "pos", (1,), (int(ring.end),))
+        ring_start_arr, d3 = _write_i32_slot(self._scalar_i32_slots, "ring_start", (1,), (int(ring.start),))
+        ring_end_arr, d4 = _write_i32_slot(self._scalar_i32_slots, "ring_end", (1,), (int(ring.end),))
+        for arr, is_dirty in (
+            (anchor_id_arr, d1),
+            (pos_arr, d2),
+            (ring_start_arr, d3),
+            (ring_end_arr, d4),
+        ):
+            if is_dirty:
+                dirty.append(arr)
         flat_kv = [arr for pair in zip(ring.keys, ring.values) for arr in pair]
         inputs = [anchor_id_arr, pos_arr, ring_start_arr, ring_end_arr, *flat_kv]
 
@@ -1762,16 +2481,34 @@ class FastBlockDrafterRuntime:
             p_block,
         )
         family = geometry[:4]
+        submitted_ran = False
+
+        def _on_sub_once() -> None:
+            nonlocal submitted_ran
+            if not submitted_ran and on_submitted is not None:
+                submitted_ran = True
+                on_submitted()
+
+        sub_cb = _on_sub_once if on_submitted is not None else None
         ticket = None
         if can_native and self._site is not None:
             if self._site.plan(geometry, quiet=bool(quiet), family=family):
-                ticket = self._site.begin(
+                ticket = begin_site_with_overlap(
+                    self._site,
                     geometry,
                     inputs,
                     extra_refs=2,  # inputs list + ring.keys/values list
                     quiet=bool(quiet),
                     planned=True,
+                    windows=None,
                     kin=geometry,
+                    should_stop=should_stop,
+                    on_submitted=sub_cb,
+                    fast_cache=self._fast_layout_cache,
+                    layout_trusted=False,
+                    layout_gen=self._layout_gen,
+                    prefix_check_count=4,
+                    dirty_inputs=dirty or None,
                 )
 
         if ticket is not None and ticket.native:
@@ -1811,10 +2548,12 @@ class FastBlockDrafterRuntime:
             mx.eval(candidate_ids, table)
             self.propose_eager += 1
 
+        if sub_cb is not None and not submitted_ran:
+            sub_cb()
         self.propose_ms_total += 1000.0 * (time.perf_counter() - started)
         return BlockProposal(
-            candidates=np.array(candidate_ids, dtype=np.int64),
-            transitions=np.array(table, dtype=np.float32),
+            candidates=np.asarray(candidate_ids, dtype=np.int64),
+            transitions=np.asarray(table, dtype=np.float32),
             nucleus=self.spec.head is not ProposalHead.PAIRWISE,
             vocab_size=self.spec.vocab_size,
         )
@@ -1823,7 +2562,9 @@ class FastBlockDrafterRuntime:
 __all__ = [
     "COMPILED_SWITCH",
     "FastBlockDrafterRuntime",
+    "FastLayoutCache",
     "NATIVE_SWITCH",
     "PROPOSE_SITE",
     "StaticContextRing",
+    "begin_site_with_overlap",
 ]

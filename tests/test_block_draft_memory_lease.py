@@ -114,8 +114,8 @@ def _make_fake_bd_result(
     )
 
 
-def _make_stub_runtime(*, one_copy: bool, mtp_enabled: bool = True, deferred_mtp: bool = False):
-    rt = SimpleNamespace(
+def _make_stub_runtime(*, one_copy: bool, mtp_enabled: bool = True):
+    return SimpleNamespace(
         model=SimpleNamespace(),
         tokenizer=SimpleNamespace(decode=lambda toks: "ok", eos_token_id=None, pad_token_id=None),
         contract=SimpleNamespace(base_hidden_variant="post_norm"),
@@ -127,9 +127,6 @@ def _make_stub_runtime(*, one_copy: bool, mtp_enabled: bool = True, deferred_mtp
         one_copy_store=one_copy,
         make_cache=lambda: _make_qsa_hybrid_cache(0),
     )
-    if deferred_mtp:
-        rt._mtplx_mtp_deferred_for_block_drafter = True
-    return rt
 
 
 def _make_tiny_drafter(
@@ -709,95 +706,6 @@ def test_fix2_q4_draft_lm_head_reuse_only_and_chunked_bit_exact(
     loaded = serve_loop.load_or_cached_block_drafter(rt_plain, drafter_dir, quant_bits=4)
     assert type(loaded.target) is TargetHead
     assert not hasattr(rt_plain, serve_loop._DRAFT_LM_HEAD_Q4_ATTR)
-
-
-def test_fix2_deferred_mtp_allows_block_draft_and_lazy_loads_on_bypass(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    """When MTP is deferred for block-drafter, block drafting runs with mtp_enabled=False;
-    if a request bypasses to MTP, generate_mtpk calls _mtplx_load_deferred_mtp() lazily."""
-
-    monkeypatch.setattr(bd_pkg, "resolve_block_drafter_path", lambda _p: "/fake/drafter")
-    monkeypatch.setattr(bd_pkg, "load_or_cached_block_drafter", lambda _r, p: SimpleNamespace(path=p))
-    monkeypatch.setattr(
-        bd_pkg,
-        "generate_block_draft",
-        lambda rt, pids, **kw: _make_fake_bd_result(len(pids), tokens=[5]),
-    )
-
-    # Genuine --no-mtp still returns None and raises in generate_mtpk.
-    rt_off = _make_stub_runtime(one_copy=False, mtp_enabled=False, deferred_mtp=False)
-    assert (
-        gen._maybe_generate_block_draft(
-            rt_off,
-            [1, 2, 3],
-            mode="mtp",
-            sampler=SamplerConfig(temperature=0.0),
-            max_tokens=2,
-            seed=0,
-            stop_token_ids=set(),
-            token_callback=None,
-            prefill_callback=None,
-            vision_splice=None,
-            smode_session=None,
-            constraint=None,
-            first_token_logprobs_top_k=None,
-            speculation_mode="block-drafter",
-        )
-        is None
-    )
-    with pytest.raises(RuntimeError, match="MTP-enabled"):
-        gen.generate_mtpk(
-            rt_off,
-            [1, 2, 3],
-            max_tokens=2,
-            sampler=SamplerConfig(temperature=0.0),
-            speculative_depth=2,
-        )
-
-    # Deferred MTP runs block drafting without loading MTP.
-    lazy_calls: list[int] = []
-    rt_def = _make_stub_runtime(one_copy=False, mtp_enabled=False, deferred_mtp=True)
-
-    def _lazy_load():
-        lazy_calls.append(1)
-        raise _StopAfterLazyLoad()
-
-    class _StopAfterLazyLoad(Exception):
-        pass
-
-    rt_def._mtplx_load_deferred_mtp = _lazy_load
-    out = gen._maybe_generate_block_draft(
-        rt_def,
-        [1, 2, 3],
-        mode="mtp",
-        sampler=SamplerConfig(temperature=0.0),
-        max_tokens=2,
-        seed=0,
-        stop_token_ids=set(),
-        token_callback=None,
-        prefill_callback=None,
-        vision_splice=None,
-        smode_session=None,
-        constraint=None,
-        first_token_logprobs_top_k=None,
-        speculation_mode="block-drafter",
-    )
-    assert out is not None
-    assert lazy_calls == []
-
-    # Bypassing (constraint set) triggers lazy MTP load inside generate_mtpk.
-    with pytest.raises(_StopAfterLazyLoad):
-        gen.generate_mtpk(
-            rt_def,
-            [1, 2, 3],
-            max_tokens=2,
-            sampler=SamplerConfig(temperature=0.0),
-            speculative_depth=2,
-            constraint=object(),
-            speculation_mode="block-drafter",
-        )
-    assert lazy_calls == [1]
 
 
 def test_fix3_prefill_wraps_in_qsa_rows_target_scope(monkeypatch: pytest.MonkeyPatch):

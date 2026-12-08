@@ -1,6 +1,7 @@
 // Sealing a program and replaying it.
 
 #import "executor.h"
+#import "ple_ssd.h"
 
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -58,6 +59,9 @@
 @end
 
 namespace mtplx_engine {
+
+// Defined in ple_ssd.mm; snapshots live external-buffer stages under one lock.
+void ple_snapshot_active_stages(std::vector<std::shared_ptr<PleAsyncTask>>* out);
 
 namespace {
 
@@ -408,12 +412,17 @@ struct Engine::OutputBufferPool {
 
 // ------------------------------------------------------------------- Engine
 
-Engine::Engine() : output_pool_(std::make_shared<OutputBufferPool>()) {}
+Engine::Engine()
+    : deferred_cb_error_(std::make_shared<std::atomic<bool>>(false)),
+      output_pool_(std::make_shared<OutputBufferPool>()) {}
 
 Engine::~Engine() {
   // Wait for any active replay before freeing shared temporaries or
   // unregistering our command queue (fixes cross-reload queue leak).
   @autoreleasepool {
+    if (flight_.err_state) {
+      flight_.err_state->store(Flight::kErrReportedOrAbandoned, std::memory_order_release);
+    }
     if (flight_.active && flight_.done != nil) {
       flight_left_gpu(wait_floor_ns_);
     }
@@ -440,6 +449,7 @@ Engine::~Engine() {
     flight_ = Flight();
     stuck_buffer_ = nil;
     fences_.clear();
+    done_event_ = nil;
     null_encoder_ = nil;
     if (queue_ != nil) {
       unregister_own_queue((__bridge void*)queue_);
@@ -475,6 +485,8 @@ std::string Engine::init() {
     }
     queue_.label = @"mtplx.engine";
     register_own_queue((__bridge void*)queue_);
+    done_event_ = [device_ newSharedEvent];
+    done_seq_ = 0;
     gpu_name = device_.name.UTF8String ?: "";
     if (@available(macOS 14.0, *)) {
       gpu_arch = device_.architecture.name.UTF8String ?: "";
@@ -863,7 +875,10 @@ std::shared_ptr<Program> Engine::seal(ProgramSpec&& spec, std::string* error) {
   // Equal inline bytes are stored once and share an id.
   std::map<std::string, std::pair<uint32_t, uint32_t>> interned;
   program->steps.reserve(spec.steps.size());
-  for (const StepSpec& step : spec.steps) {
+  program->first_step_using_buffer.assign(n_buffers, std::numeric_limits<uint32_t>::max());
+  for (size_t step_idx = 0; step_idx < spec.steps.size(); ++step_idx) {
+    const StepSpec& step = spec.steps[step_idx];
+    const uint32_t step_u32 = (uint32_t)step_idx;
     KernelInfo* kernel = kernel_by_id(step.kernel);
     if (kernel == nullptr || kernel->pso == nil) {
       *error = "unknown_kernel";
@@ -881,6 +896,9 @@ std::shared_ptr<Program> Engine::seal(ProgramSpec&& spec, std::string* error) {
       if (step.threads || b >= n_buffers || offset % alignof(uint32_t)) {
         *error = "invalid_indirect_grid";
         return nullptr;
+      }
+      if (step_u32 < program->first_step_using_buffer[b]) {
+        program->first_step_using_buffer[b] = step_u32;
       }
       const auto& buffer = program->buffers[b];
       const uint64_t size = buffer.role == Role::Pinned ? program->table[b].length : buffer.nbytes;
@@ -906,6 +924,9 @@ std::shared_ptr<Program> Engine::seal(ProgramSpec&& spec, std::string* error) {
       if (slot < 0 || slot >= kMaxSlots || buffer < 0 || (size_t)buffer >= n_buffers) {
         *error = "binding_out_of_range";
         return nullptr;
+      }
+      if (step_u32 < program->first_step_using_buffer[(size_t)buffer]) {
+        program->first_step_using_buffer[(size_t)buffer] = step_u32;
       }
       program->binds.push_back(ExecBind{(uint8_t)slot, (uint32_t)buffer, offset});
     }
@@ -1534,7 +1555,8 @@ void Engine::encode_passes(
     size_t last,
     const RunOptions& options,
     size_t* fence_index,
-    RunStats* stats) {
+    RunStats* stats,
+    bool force_chain) {
   size_t s = first;
   while (s < last) {
     bool serial = options.dispatch == kSerial;
@@ -1564,7 +1586,7 @@ void Engine::encode_passes(
     // Metal does not order two passes over buffers it does not track, in one
     // command buffer or across two, so every pass after the first of a run
     // waits on the fence of the pass before it.  MLX does the same.
-    const bool chained = end < last || *fence_index > 0 || options.split > 0;
+    const bool chained = end < last || *fence_index > 0 || options.split > 0 || force_chain;
     if (chained) {
       if (*fence_index >= fences_.size()) {
         fences_.push_back([device_ newFence]);
@@ -1596,6 +1618,10 @@ std::string Engine::bind_run(
     // One replay at a time: programs share the working memory.
     count_refusal_locked("engine_busy");
     return "engine_busy";
+  }
+  if (deferred_cb_error_ && deferred_cb_error_->exchange(false, std::memory_order_acq_rel)) {
+    count_refusal_locked("failed");
+    return "failed:command_buffer: deferred_error";
   }
   if (stuck_ && !recovered()) {
     count_refusal_locked("engine_stuck");
@@ -1718,29 +1744,220 @@ std::string Engine::bind_run(
   return "";
 }
 
-void Engine::commit_run(
+std::string Engine::commit_run(
     Program& program, const RunOptions& options, Flight* flight, RunStats* stats) {
   const size_t n_steps = program.steps.size();
   const size_t chunk = options.split > 0 ? (size_t)options.split : n_steps;
   const uint64_t encode_start = now_ns();
   size_t fence_index = 0;
   const bool hold_back = options.encode_early && !options.skip_drain;
-  flight->all = options.split > 0 || hold_back ? [NSMutableArray array] : nil;
+
+  // Detect any in-flight PleSsdTable::stage_async_into tasks writing into this
+  // run's unified Metal input buffers. When the earliest step using those
+  // buffers is s_wait > 0 (e.g. embed_tokens + Layer 0 precede layers.1.ple),
+  // commit [0, s_wait) immediately so the GPU executes Layer 0 concurrently
+  // with SSD pread + NEON dequant and post-L0 CB encoding.
+  std::vector<std::shared_ptr<PleAsyncTask>> pending_ple;
+  size_t ple_wait_step = n_steps;
+  if (ple_has_active_stages()) {
+    std::vector<std::shared_ptr<PleAsyncTask>> active_stages;
+    ple_snapshot_active_stages(&active_stages);
+    if (!active_stages.empty()) {
+      struct StageSpan {
+        uintptr_t start;
+        uintptr_t end;
+        size_t task_idx;
+        bool matched;
+      };
+      std::vector<StageSpan> spans;
+      spans.reserve(active_stages.size());
+      for (size_t i = 0; i < active_stages.size(); ++i) {
+        const auto& t = active_stages[i];
+        if (!t || !t->table || t->external_out == nullptr || t->row_ids.empty()) {
+          continue;
+        }
+        const size_t slen = t->row_ids.size() * static_cast<size_t>(t->table->dim()) *
+                            ple_dtype_itemsize(t->out_dtype);
+        if (slen == 0) {
+          continue;
+        }
+        const uintptr_t s0 = reinterpret_cast<uintptr_t>(t->external_out);
+        const uintptr_t s1 = (slen > std::numeric_limits<uintptr_t>::max() - s0)
+                                 ? std::numeric_limits<uintptr_t>::max()
+                                 : s0 + slen;
+        spans.push_back(StageSpan{s0, s1, i, false});
+      }
+      if (!spans.empty()) {
+        for (int b : program.input_buffers) {
+          id<MTLBuffer> mbuf = program.table[(size_t)b];
+          if (mbuf == nil) {
+            continue;
+          }
+          const size_t blen = (size_t)mbuf.length;
+          const uint8_t* ptr = blen > 0 ? host_bytes(mbuf) : nullptr;
+          if (ptr == nullptr) {
+            continue;
+          }
+          const uintptr_t b0 = reinterpret_cast<uintptr_t>(ptr);
+          const uintptr_t b1 = (blen > std::numeric_limits<uintptr_t>::max() - b0)
+                                   ? std::numeric_limits<uintptr_t>::max()
+                                   : b0 + blen;
+          bool buf_matched = false;
+          for (auto& span : spans) {
+            if (b0 < span.end && span.start < b1) {
+              span.matched = true;
+              buf_matched = true;
+            }
+          }
+          if (buf_matched) {
+            const uint32_t first_use = program.first_step_using_buffer[(size_t)b];
+            if (first_use < ple_wait_step) {
+              ple_wait_step = (size_t)first_use;
+            }
+          }
+        }
+        for (const auto& span : spans) {
+          if (!span.matched) {
+            continue;
+          }
+          const auto& cand = active_stages[span.task_idx];
+          bool dup = false;
+          for (const auto& existing : pending_ple) {
+            if (existing.get() == cand.get()) {
+              dup = true;
+              break;
+            }
+          }
+          if (!dup) {
+            pending_ple.push_back(cand);
+          }
+        }
+      }
+    }
+  }
+  auto check_ple_error = [&pending_ple](std::string* err_out) -> bool {
+    for (const auto& t : pending_ple) {
+      if (t->error_kind != 0) {
+        if (err_out != nullptr) {
+          *err_out = t->error_msg.empty() ? "stage_async_failed" : t->error_msg;
+        }
+        return true;
+      }
+    }
+    return false;
+  };
+  auto all_ple_done = [&pending_ple]() -> bool {
+    for (const auto& t : pending_ple) {
+      if (!t->finished.load(std::memory_order_acquire)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  bool ple_ready = pending_ple.empty();
+  if (!ple_ready) {
+    if (all_ple_done()) {
+      if (check_ple_error(nullptr)) {
+        return "ple_stage_error";
+      }
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      ple_ready = true;
+    } else if (ple_wait_step == 0 || ple_wait_step >= n_steps || hold_back) {
+      for (const auto& t : pending_ple) {
+        ple_wait_async_task(t, /*spin_us=*/200);
+      }
+      if (check_ple_error(nullptr)) {
+        return "ple_stage_error";
+      }
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      ple_ready = true;
+    }
+  }
+  const bool has_ple_split = (!ple_ready && ple_wait_step > 0 && ple_wait_step < n_steps);
+  const bool use_event =
+      (spin_lead_ns_.load(std::memory_order_relaxed) > 0 && done_event_ != nil && !options.profile);
+
+  flight->all = (options.split > 0 || hold_back || has_ple_split) ? [NSMutableArray array] : nil;
   flight->done = dispatch_semaphore_create(0);
   flight->handled = std::make_shared<std::atomic<uint64_t>>(0);
+  flight->err_state = std::make_shared<std::atomic<uint8_t>>(Flight::kErrPending);
   flight->retention = std::make_shared<FlightRetention>();
+  flight->event_seq = 0;
+  flight->woke_by_event = false;
   // Defer table/delta snapshots to abandon() so normal hot replays avoid two
   // per-round std::vector heap allocations and frees.
   dispatch_semaphore_t done = flight->done;
   std::shared_ptr<std::atomic<uint64_t>> handled = flight->handled;
+  std::shared_ptr<std::atomic<uint8_t>> err_state = flight->err_state;
   std::shared_ptr<FlightRetention> retention = flight->retention;
-  for (size_t s = 0; s < n_steps; s += chunk) {
-    const size_t end = std::min(n_steps, s + chunk);
+  std::shared_ptr<std::atomic<bool>> deferred_err = deferred_cb_error_;
+  NSMutableArray<id<MTLCommandBuffer>>* held_ple_cbs =
+      has_ple_split ? [NSMutableArray array] : nil;
+  id<MTLCommandBuffer> last_committed_pre = nil;
+
+  auto flush_held_ple = [&]() -> std::string {
+    std::string err_msg;
+    if (check_ple_error(&err_msg)) {
+      if (last_committed_pre != nil) {
+        [last_committed_pre waitUntilCompleted];
+      }
+      [held_ple_cbs removeAllObjects];
+      return std::string("failed:ple_stage: ") + err_msg;
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    for (id<MTLCommandBuffer> pending_cb in held_ple_cbs) {
+      [pending_cb commit];
+      if (flight->first_committed_at == 0) {
+        flight->first_committed_at = now_ns();
+      }
+    }
+    [held_ple_cbs removeAllObjects];
+    ple_ready = true;
+    return "";
+  };
+
+  size_t s = 0;
+  while (s < n_steps) {
+    size_t end = std::min(n_steps, s + chunk);
+    if (has_ple_split && s < ple_wait_step && end > ple_wait_step) {
+      end = ple_wait_step;
+    }
     id<MTLCommandBuffer> buffer = [queue_ commandBufferWithUnretainedReferences];
-    encode_passes(program, buffer, s, end, options, &fence_index, stats);
+    encode_passes(program, buffer, s, end, options, &fence_index, stats, has_ple_split);
     if (end == n_steps) {
-      [buffer addCompletedHandler:^(id<MTLCommandBuffer>) {
+      if (use_event) {
+        const uint64_t seq = ++done_seq_;
+        [buffer encodeSignalEvent:done_event_ value:seq];
+        flight->event_seq = seq;
+      }
+      // Snapshot strictly earlier CBs (completed_cb is `buffer` itself), so every
+      // CB in the flight is checked without creating a retain cycle if `buffer`
+      // is never committed (encode_early decline or post-split PLE failure).
+      NSArray<id<MTLCommandBuffer>>* prior_cbs =
+          (flight->all != nil && flight->all.count > 0) ? [flight->all copy] : nil;
+      [buffer addCompletedHandler:^(id<MTLCommandBuffer> completed_cb) {
         @autoreleasepool {
+          bool any_error = (completed_cb.status == MTLCommandBufferStatusError);
+          if (!any_error && prior_cbs != nil) {
+            for (id<MTLCommandBuffer> cb in prior_cbs) {
+              if (cb.status == MTLCommandBufferStatusError) {
+                any_error = true;
+                break;
+              }
+            }
+          }
+          if (any_error && err_state) {
+            uint8_t expected = Flight::kErrPending;
+            if (!err_state->compare_exchange_strong(
+                    expected,
+                    Flight::kErrHandlerSawError,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire) &&
+                expected == Flight::kErrLeftByEventClean && deferred_err) {
+              deferred_err->store(true, std::memory_order_release);
+            }
+          }
           handled->store(now_ns(), std::memory_order_release);
           // Any arrays/buffers parked into retention on abandon() stay alive
           // until this last GPU consumer completes, then release cleanly.
@@ -1750,9 +1967,22 @@ void Engine::commit_run(
       }];
     }
     if (!hold_back) {
-      [buffer commit];
-      if (flight->first_committed_at == 0) {
-        flight->first_committed_at = now_ns();
+      if (!ple_ready && s >= ple_wait_step) {
+        [held_ple_cbs addObject:buffer];
+        if (all_ple_done()) {
+          std::string ple_fail = flush_held_ple();
+          if (!ple_fail.empty()) {
+            return ple_fail;
+          }
+        }
+      } else {
+        [buffer commit];
+        if (has_ple_split && s < ple_wait_step) {
+          last_committed_pre = buffer;
+        }
+        if (flight->first_committed_at == 0) {
+          flight->first_committed_at = now_ns();
+        }
       }
     }
     stats->command_buffers += 1;
@@ -1761,9 +1991,20 @@ void Engine::commit_run(
       flight->first = buffer;
     }
     flight->last = buffer;
+    s = end;
+  }
+  if (!hold_back && !ple_ready) {
+    for (const auto& t : pending_ple) {
+      ple_wait_async_task(t, /*spin_us=*/250);
+    }
+    std::string ple_fail = flush_held_ple();
+    if (!ple_fail.empty()) {
+      return ple_fail;
+    }
   }
   flight->committed_at = now_ns();
   stats->encode_ns = flight->committed_at - encode_start;
+  return "";
 }
 
 std::string Engine::finish_early(Program& program, Flight* flight) {
@@ -1787,16 +2028,61 @@ std::string Engine::finish_early(Program& program, Flight* flight) {
 
 std::string Engine::flight_verdict(const Flight& flight, RunStats* stats) {
   id<MTLCommandBuffer> bad = nil;
-  if (flight.last.status != MTLCommandBufferStatusCompleted) {
-    bad = flight.last;
+  if (flight.woke_by_event) {
+    if (flight.last.status == MTLCommandBufferStatusError) {
+      bad = flight.last;
+    }
+    for (id<MTLCommandBuffer> buffer in flight.all) {
+      if (buffer.status == MTLCommandBufferStatusError) {
+        bad = buffer;
+        break;
+      }
+    }
+  } else {
+    if (flight.last.status != MTLCommandBufferStatusCompleted) {
+      bad = flight.last;
+    }
+    for (id<MTLCommandBuffer> buffer in flight.all) {
+      if (buffer.status != MTLCommandBufferStatusCompleted) {
+        bad = buffer;
+        break;
+      }
+    }
   }
-  for (id<MTLCommandBuffer> buffer in flight.all) {
-    if (buffer.status != MTLCommandBufferStatusCompleted) {
-      bad = buffer;
-      break;
+  if (bad == nil && flight.err_state) {
+    if (flight.woke_by_event) {
+      uint8_t expected = Flight::kErrPending;
+      if (!flight.err_state->compare_exchange_strong(
+              expected,
+              Flight::kErrLeftByEventClean,
+              std::memory_order_acq_rel,
+              std::memory_order_acquire) &&
+          expected == Flight::kErrHandlerSawError) {
+        if (flight.last.status == MTLCommandBufferStatusError) {
+          bad = flight.last;
+        }
+        for (id<MTLCommandBuffer> buffer in flight.all) {
+          if (buffer.status == MTLCommandBufferStatusError) {
+            bad = buffer;
+            break;
+          }
+        }
+        if (bad == nil) {
+          return "failed:command_buffer: unknown";
+        }
+      }
+    } else {
+      const uint8_t prev = flight.err_state->exchange(
+          Flight::kErrReportedOrAbandoned, std::memory_order_acq_rel);
+      if (prev == Flight::kErrHandlerSawError) {
+        return "failed:command_buffer: unknown";
+      }
     }
   }
   if (bad != nil) {
+    if (flight.err_state) {
+      flight.err_state->store(Flight::kErrReportedOrAbandoned, std::memory_order_release);
+    }
     // collect() calls this on a Python thread, outside any pool: the error's
     // strings come back autoreleased.
     @autoreleasepool {
@@ -1804,14 +2090,27 @@ std::string Engine::flight_verdict(const Flight& flight, RunStats* stats) {
           (bad.error.localizedDescription.UTF8String ?: "unknown");
     }
   }
-  stats->gpu_ns = (uint64_t)((flight.last.GPUEndTime - flight.first.GPUStartTime) * 1e9);
-  // The command buffer's times are seconds on the clock now_ns() reads.
-  const uint64_t gpu_start = (uint64_t)(flight.first.GPUStartTime * 1e9);
-  const uint64_t gpu_end = (uint64_t)(flight.last.GPUEndTime * 1e9);
-  const uint64_t handled = flight.handled ? flight.handled->load(std::memory_order_acquire) : 0;
-  stats->start_ns = gpu_start > flight.first_committed_at ? gpu_start - flight.first_committed_at : 0;
-  stats->notify_ns = handled > gpu_end ? handled - gpu_end : 0;
-  stats->wake_ns = flight.woke_at > handled && handled != 0 ? flight.woke_at - handled : 0;
+  const double raw_start = flight.first.GPUStartTime;
+  const double raw_end = flight.last.GPUEndTime;
+  if (raw_start > 0.0 && raw_end >= raw_start) {
+    stats->gpu_ns = (uint64_t)((raw_end - raw_start) * 1e9);
+    const uint64_t gpu_start = (uint64_t)(raw_start * 1e9);
+    const uint64_t gpu_end = (uint64_t)(raw_end * 1e9);
+    const uint64_t handled = flight.handled ? flight.handled->load(std::memory_order_acquire) : 0;
+    stats->start_ns =
+        gpu_start > flight.first_committed_at ? gpu_start - flight.first_committed_at : 0;
+    stats->notify_ns = handled > gpu_end ? handled - gpu_end : 0;
+    stats->wake_ns = flight.woke_at > handled && handled != 0 ? flight.woke_at - handled : 0;
+  } else {
+    // Event wakeup arrived ahead of Metal's completion handler populating GPUEndTime.
+    const uint64_t origin =
+        flight.first_committed_at != 0 ? flight.first_committed_at : flight.committed_at;
+    const uint64_t gpu_start = raw_start > 0.0 ? (uint64_t)(raw_start * 1e9) : origin;
+    stats->start_ns = gpu_start > origin ? gpu_start - origin : 0;
+    stats->gpu_ns = flight.woke_at > gpu_start ? flight.woke_at - gpu_start : 0;
+    stats->notify_ns = 0;
+    stats->wake_ns = 0;
+  }
   return "";
 }
 
@@ -2007,8 +2306,16 @@ std::string Engine::run(
         }
       } else if (n_steps > 0) {
         Flight flight;
-        commit_run(program, options, &flight, &stats);
-        if (options.encode_early && !options.skip_drain) {
+        std::string commit_err = commit_run(program, options, &flight, &stats);
+        if (!commit_err.empty()) {
+          if (commit_err.rfind("failed:", 0) != 0) {
+            release_run(program);
+            count_refusal_locked(commit_err);
+            return commit_err;
+          }
+          failure = std::move(commit_err);
+        }
+        if (failure.empty() && options.encode_early && !options.skip_drain) {
           const uint64_t drain_start = now_ns();
           std::string declined = finish_early(program, &flight);
           stats.prepare_ns += now_ns() - drain_start;
@@ -2019,19 +2326,25 @@ std::string Engine::run(
             return declined;
           }
         }
-        // The thread sleeps here until the GPU is done: no polling.  The wait
-        // is bounded: a launch that never ends must not hold the caller.
-        const bool completed = wait_flight(flight, program, bound);
-        flight.woke_at = now_ns();
-        stats.wait_ns = flight.woke_at - flight.committed_at;
-        if (!completed) {
-          // Nothing of this run may be read.
-          timed_out = flight.last;
-          timed_out_retention = flight.retention;
-          failure = "failed:timeout: no completion within " +
-              std::to_string(bound / 1'000'000ull) + " ms";
-        } else {
-          failure = flight_verdict(flight, &stats);
+        if (failure.empty()) {
+          // The thread sleeps here until the GPU is done: no polling.  The wait
+          // is bounded: a launch that never ends must not hold the caller.
+          const bool completed = wait_flight(flight, program, bound);
+          flight.woke_at = now_ns();
+          stats.wait_ns = flight.woke_at - flight.committed_at;
+          if (!completed) {
+            if (flight.err_state) {
+              flight.err_state->store(
+                  Flight::kErrReportedOrAbandoned, std::memory_order_release);
+            }
+            // Nothing of this run may be read.
+            timed_out = flight.last;
+            timed_out_retention = flight.retention;
+            failure = "failed:timeout: no completion within " +
+                std::to_string(bound / 1'000'000ull) + " ms";
+          } else {
+            failure = flight_verdict(flight, &stats);
+          }
         }
       }
     }
@@ -2135,7 +2448,13 @@ std::string Engine::submit(
   flight_.stats.grown_bytes = grown_now_bytes_;
   @autoreleasepool {
     if (!program->steps.empty()) {
-      commit_run(*program, options, &flight_, &flight_.stats);
+      std::string commit_err = commit_run(*program, options, &flight_, &flight_.stats);
+      if (!commit_err.empty()) {
+        release_run(*program);
+        flight_ = Flight();
+        count_refusal_locked(commit_err.rfind("failed:", 0) == 0 ? "failed" : commit_err);
+        return commit_err;
+      }
       if (options.encode_early && !options.skip_drain) {
         const uint64_t drain_start = now_ns();
         std::string declined = finish_early(*program, &flight_);
@@ -2199,6 +2518,12 @@ std::string Engine::collect(std::vector<mx::array>* outputs, uint64_t timeout_ns
 }
 
 bool Engine::wait_flight(Flight& flight, const Program& program, uint64_t timeout_ns) {
+  const bool has_event = (flight.event_seq != 0 && done_event_ != nil);
+  if (has_event && done_event_.signaledValue >= flight.event_seq) {
+    std::atomic_thread_fence(std::memory_order_acquire);
+    flight.woke_by_event = true;
+    return true;
+  }
   const uint64_t entered = now_ns();
   const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
   const uint64_t deadline =
@@ -2218,16 +2543,20 @@ bool Engine::wait_flight(Flight& flight, const Program& program, uint64_t timeou
         return true;
       }
     }
-    // ...then watch for the completion handler's mark without sleeping, for a
-    // bounded time clamped to the caller's deadline: a sleeping thread is woken
-    // tens to hundreds of microseconds after the handler runs; a watching one
-    // sees it immediately.
+    // ...then watch MTLSharedEvent (updated by GPU firmware ~38 us ahead of
+    // Metal's completion handler dispatch thread) and the handler's mark (for
+    // error status), strictly bounded to avoid idle CPU burn.
     const uint64_t woke = now_ns();
     const uint64_t target = std::max(woke, due);
     const uint64_t raw_give_up =
         spin_lead_ns > max_u64 - target ? max_u64 : target + spin_lead_ns;
     const uint64_t give_up = std::min(deadline, raw_give_up);
     while (now_ns() < give_up) {
+      if (has_event && done_event_.signaledValue >= flight.event_seq) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        flight.woke_by_event = true;
+        return true;
+      }
       if (flight.handled->load(std::memory_order_acquire) != 0) {
         // The handler signals right after its mark; consume the signal so
         // the semaphore stays balanced.
@@ -2265,6 +2594,9 @@ void Engine::give_up() {
   std::lock_guard lock(mutex_);
   if (!flight_.active) {
     return;
+  }
+  if (flight_.err_state) {
+    flight_.err_state->store(Flight::kErrReportedOrAbandoned, std::memory_order_release);
   }
   std::shared_ptr<Program> keep = std::move(flight_.program);
   if (flight_.last != nil) {

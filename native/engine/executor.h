@@ -203,6 +203,9 @@ class Program : public std::enable_shared_from_this<Program> {
   // that the program never touches the room past it (the allocator's slack,
   // which another buffer of the same array may not have).
   std::vector<uint64_t> required;
+  // First step index touching each buffer (UINT32_MAX if untouched), used to
+  // split pre-PLE command buffers (embed + Layer 0) ahead of pending SSD stages.
+  std::vector<uint32_t> first_step_using_buffer;
   // Indirect descriptors read from relocatable inputs. Check their live offsets before encoding.
   std::vector<std::pair<int, uint64_t>> indirect_inputs;
   // Per output buffer (same order as output_buffers): the length a fresh one
@@ -506,7 +509,8 @@ class Engine {
       size_t last,
       const RunOptions& options,
       size_t* fence_index,
-      RunStats* stats);
+      RunStats* stats,
+      bool force_chain = false);
 
   // Keeps MLX buffer owners, binding snapshots, and unconsumed outputs alive
   // through the last GPU consumer even if a flight is abandoned or given up.
@@ -545,6 +549,11 @@ class Engine {
 
   // A replay that has been committed and not collected yet.
   struct Flight {
+    static constexpr uint8_t kErrPending = 0;
+    static constexpr uint8_t kErrLeftByEventClean = 1;
+    static constexpr uint8_t kErrReportedOrAbandoned = 2;
+    static constexpr uint8_t kErrHandlerSawError = 3;
+
     std::shared_ptr<Program> program;
     std::shared_ptr<FlightRetention> retention;
     id<MTLCommandBuffer> first = nil;
@@ -553,11 +562,15 @@ class Engine {
     dispatch_semaphore_t done = nil;
     // Stamped by the completion handler (which may outlive this struct).
     std::shared_ptr<std::atomic<uint64_t>> handled;
+    // Per-flight completion-error handoff between waiter and last CB handler.
+    std::shared_ptr<std::atomic<uint8_t>> err_state;
     RunStats stats;
     uint64_t first_committed_at = 0;
     uint64_t committed_at = 0;
     uint64_t woke_at = 0;
     uint64_t bound = 0;
+    uint64_t event_seq = 0;
+    bool woke_by_event = false;
     bool active = false;
   };
 
@@ -579,7 +592,8 @@ class Engine {
       Program& program,
       const std::vector<const mx::array*>& inputs,
       const RunOptions& options);
-  void commit_run(Program& program, const RunOptions& options, Flight* flight, RunStats* stats);
+  std::string commit_run(
+      Program& program, const RunOptions& options, Flight* flight, RunStats* stats);
   std::string flight_verdict(const Flight& flight, RunStats* stats);
   std::string build_outputs(Program& program, std::vector<mx::array>* outputs);
   void release_run(Program& program);
@@ -606,6 +620,9 @@ class Engine {
 
   id<MTLDevice> device_ = nil;
   id<MTLCommandQueue> queue_ = nil;
+  id<MTLSharedEvent> done_event_ = nil;
+  uint64_t done_seq_ = 0;
+  std::shared_ptr<std::atomic<bool>> deferred_cb_error_;
   uint64_t wait_floor_ns_ = kDefaultWaitFloorNs;
   std::atomic<uint64_t> spin_lead_ns_{0};
   Flight flight_;
