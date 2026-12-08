@@ -14,40 +14,50 @@ and empty-expert threadgroup dispatches across speculative verify widths
 2. ``moe_staged_nax_gate_up_glu``: zero-gather fused ``gate + up + SwiGLU`` over
    CSR ``ExpertGroups`` (``MOE_GU_BN = 32`` cols/TG, 4 SGs = ``128`` threads,
    ``16`` cols/SG ``c16_u4`` layout: ``SG0/2 = gate``, ``SG1/3 = up``), supporting
-   ``lut4_lm`` (``4b/g32`` with ``constant half`` 16-entry LUT, zero
-   ``simd_shuffle`` LUT hacks), ``affine`` (``4b/g32|64``), and ``affine``
-   (``8b/g32|64``), emitting contiguous CSR-ordered ``[P, inter]`` with optional
-   inline ``out_h32`` rotation straight into ``down_proj``.
+   ``lut4_lm`` (``4b/g32`` decoded via a 256-entry ``threadgroup half2`` pair LUT
+   initialized once per TG from ``constant half kLm4Lut16[16]`` so each packed
+   byte decodes two weights in one TG read, zero ``simd_shuffle`` LUT hacks),
+   ``affine`` (``4b/g32|64``), and ``affine`` (``8b/g32|64``), emitting
+   contiguous CSR-ordered ``[P, inter]`` with optional inline ``out_h32``
+   rotation straight into ``down_proj``.
    - ``cnt <= column_max_rows`` (default ``2``): 1x-dequant SIMD column-dot with
-     128-byte (4-bit) / 256-byte (8-bit) full cache-line coalesced nontemporal
-     ``uint4`` loads (8 lanes/col, 4 accumulators/lane when ``hidden % 256 == 0``;
-     4 lanes/col otherwise).
+     hoisted 128-byte (4-bit) / 256-byte (8-bit) full cache-line coalesced
+     nontemporal ``uint4`` loads (512 B concurrent MLP per SG, ``float4`` FMA
+     accumulators, 8 lanes/col when ``hidden % 256 == 0``; 4 lanes/col else).
    - ``cnt > column_max_rows``: reads the un-gathered input ``x_rot [M, hidden]``
-     directly as a Metal 4 device ``tensor`` slice (hardware bounds-clamped via
-     ``dynamic_extent`` when ``M not in (8, 16)``), paired with per-simdgroup
-     double-buffered 16x32 weight staging (``2 KiB/SG``, ``8,192 B/TG`` total)
-     and 2-step contiguous nontemporal ``uint4`` prefetch (32 B for 4-bit, 64 B
-     for 8-bit). Zero ``threadgroup_barrier`` inside the K loop. Only the
-     expert's live routes are scattered in the epilogue.
+     directly as a Metal 4 device ``tensor`` slice (clamping ``M > 8`` experts
+     whose live token row span ``r_max - r_min + 1 <= 8`` onto the narrow
+     8-row NAX tile with zero gather; hardware bounds-clamped via
+     ``dynamic_extent`` when needed), paired with per-simdgroup double-buffered
+     16x32 weight staging (``2 KiB/SG``, ``8,192 B/TG`` total, 16-byte
+     ``uint4`` TG stores) and 2-step contiguous nontemporal ``uint4`` prefetch
+     (4 unbroken internal ``8x16x16`` matrix ops per barrier pair). Zero
+     ``threadgroup_barrier`` inside the K loop. Only live routes are scattered
+     in the epilogue.
    - Optional 24-byte ``MtplxMoeIndirectGrid`` (``indirect_grid[0:3]`` =
      ``{col_tiles_gu, num_unique, 1}``) registered via
      ``mtplx.engine.builder.register_indirect_grid`` so native replay skips all
      empty expert threadgroups while eager/compiled paths stay static-grid safe.
 3. ``moe_staged_nax_down``: contiguous-read device-A CSR down projection
    (``MOE_BN = 64`` cols/TG, 4 independent simdgroups x 16 cols = ``128``
-   threads, ``8,192 B/TG`` total, zero ``threadgroup_barrier`` in the entire
-   FP16/BF16 kernel), supporting ``lut4_lm`` (``4b/g32``), ``affine``
-   (``4b/g32|64``), and ``affine`` (``8b/g32|64``, native ``bfloat`` NAX for
-   BF16 and ``half`` for FP16), plus optional inline per-row-per-group ``g64``
-   symmetric INT8 activation quantization (``64`` threads, ``int8_t x int8_t ->
-   int32_t`` NAX ``matmul2d(R, 32, 64)``), both ``grouped_buf`` (``[M, K, H]``,
-   including ``float32``) and weighted ``atomic`` (``[M, H]``) accumulation,
-   and optional indirect dispatch (``indirect_grid[3:6]`` =
-   ``{col_tiles_dn, num_unique, 1}``).
-4. ``moe_staged_nax_down_fused``: single-launch deterministic FP32 CSR down
-   projection + K-way weighted combine + optional ``shared_y`` + optional HC
-   residual (``MOE_FUSED_DOWN_BN = 16`` cols/TG, 4 SGs = ``128`` threads looping
-   over ``unique_experts[sg::4]``, ``8,192 + 256 * M`` B/TG). Used for
+   threads, ``8,192 B/TG`` staging + ``1,024 B`` pair LUT for ``lut4_lm``, zero
+   ``threadgroup_barrier`` inside the K loop), supporting ``lut4_lm``
+   (``4b/g32``), ``affine`` (``4b/g32|64``), and ``affine`` (``8b/g32|64``,
+   native ``bfloat`` NAX for BF16 and ``half`` for FP16), plus optional inline
+   per-row-per-group ``g64`` symmetric INT8 activation quantization (``64``
+   threads, ``int8_t x int8_t -> int32_t`` NAX ``matmul2d(R, 32, 64)``), both
+   ``grouped_buf`` (``[M, K, H]``, including ``float32``) and weighted
+   ``atomic`` (``[M, H]``) accumulation, and optional indirect dispatch
+   (``indirect_grid[3:6]`` = ``{col_tiles_dn, num_unique, 1}``).
+4. ``moe_staged_nax_down_fused``: single-launch bit-exact deterministic FP32
+   CSR down projection + K-way weighted combine + optional ``shared_y`` +
+   optional HC residual (``MOE_FUSED_DOWN_BN = 16`` cols/TG, 4 SGs = ``128``
+   threads). Uses parallel ``simd_ballot`` descending-``cnt`` bucket sorting
+   and lock-free intra-TG atomic work-stealing across the 4 simdgroups into
+   disjoint per-slot FP32 accumulators ``slot_acc[M * K * 16]`` (for
+   ``M * K <= 128``; deterministic descending-``cnt`` LPT snake assignment into
+   ``out_acc[4][M * 16]`` for larger pair counts) to eliminate cross-SG
+   straggler stalls while preserving exact run-to-run bit determinism. Used for
    ``M <= DEFAULT_FUSED_DOWN_MAX_ROWS`` (``8``) to eliminate both the 5th reduce
    launch (``5L -> 4L``, ``-40`` launches/round) and intermediate BF16
    ``down_buf`` truncation.
@@ -107,6 +117,8 @@ MOE_GU_BN = 32           # gate_up: 4 SGs (2x16 gate + 2x16 up) on 32 output col
 MOE_BN = 64              # indirect down cols/TG (and hidden/inter alignment contract)
 MOE_FUSED_DOWN_BN = 16   # single-launch fused down+combine+residual cols/TG
 MOE_SG_N = 16            # cols per simdgroup in FP16/BF16 c16_u4 NAX kernels
+LM4_PAIR_LUT_BYTES = 256 * 4  # 256 x half2 = 1,024 B threadgroup pair LUT
+DOWN_FUSED_SLOT_MAX_PAIRS = 128  # max M*K for disjoint slot_acc dynamic work-stealing (<= 18 KiB)
 
 SUPPORTED_DTYPES = (mx.bfloat16, mx.float16)
 SUPPORTED_OUT_DTYPES = (mx.bfloat16, mx.float16, mx.float32)
@@ -286,22 +298,31 @@ def tg_memory_bytes(
     accumulate: str = "grouped_buf",
     use_int8_nax: bool = False,
     rows: int = 8,
+    mode: Optional[str] = None,
+    top_k: Optional[int] = None,
 ) -> int:
-    """Return exact static threadgroup SRAM footprint in bytes for a kernel variant."""
+    """Return static threadgroup SRAM footprint in bytes for a kernel variant.
+
+    When ``mode`` is omitted, returns the base staging struct footprint
+    (preserving legacy contract assertions). Pass ``mode="lut4_lm"`` (and
+    ``top_k`` for ``down_fused``) to include the 1 KiB ``half2`` pair LUT,
+    disjoint ``slot_acc`` buffer, and parallel work-stealing metadata.
+    """
 
     _ = out_h32
+    lut_extra = LM4_PAIR_LUT_BYTES if mode == "lut4_lm" else 0
     if kernel == "fwht32_prerotate":
         return 0
     if kernel == "gate_up_glu":
         if metal4:
             # 4 simdgroups (2x16 gate, 2x16 up) x double-buffered 16x32 16-bit weight tile (2048 B/SG).
             # Epilogue unions float park[2][16*32] (4096 B) inside the same 8192 B storage.
-            return 4 * (2 * 16 * 32 * 2)
+            return 4 * (2 * 16 * 32 * 2) + lut_extra
         # Metal 3.1 portable fallback: float park[2][2*32] to combine gate and up across 4 SGs.
-        return 2 * 2 * 32 * 4
+        return 2 * 2 * 32 * 4 + lut_extra
     if kernel == "down":
         if not metal4:
-            return 0
+            return lut_extra
         scores_bytes = 64 if accumulate == "atomic" else 0
         if use_int8_nax:
             # int8_t xq[2][16*64] (2048) + int8_t wq[2][32*64] (4096)
@@ -311,16 +332,23 @@ def tg_memory_bytes(
             return 2048 + 4096 + 256 + 256 + 128 + 128 + 64 + scores_bytes
         # Device-A direct c16_u4: 4 simdgroups x double-buffered 16x32 16-bit weight tile (2048 B/SG).
         # Epilogue reuses w[sg][0] for pair_idx[16] (+ optional scores[16]).
-        return 4 * (2 * 16 * 32 * 2)
+        return 4 * (2 * 16 * 32 * 2) + lut_extra
     if kernel == "down_fused":
         m = int(rows)
         if not (MIN_ROWS <= m <= MAX_ROWS):
             raise ValueError(f"moe_staged_nax: down_fused rows must be in [{MIN_ROWS}, {MAX_ROWS}], got {m}")
-        acc_bytes = 4 * m * MOE_FUSED_DOWN_BN * 4
+        if top_k is not None:
+            pairs = m * int(top_k)
+            use_slot = pairs <= DOWN_FUSED_SLOT_MAX_PAIRS
+            acc_bytes = (pairs * MOE_FUSED_DOWN_BN * 4) if use_slot else (4 * m * MOE_FUSED_DOWN_BN * 4)
+            sched_bytes = ((pairs + 15) // 16) * 16 + 8  # aligned work_order[pairs] + valid_nu + cursor
+        else:
+            acc_bytes = 4 * m * MOE_FUSED_DOWN_BN * 4
+            sched_bytes = 0
         if not metal4:
-            return acc_bytes
-        # 4 simdgroups x double-buffered 16x32 16-bit weight tile (8192 B) + out_acc[4][M*16] float.
-        return 4 * (2 * 16 * 32 * 2) + acc_bytes
+            return acc_bytes + lut_extra + sched_bytes
+        # 4 simdgroups x double-buffered 16x32 16-bit weight tile (8192 B) + accumulator.
+        return 4 * (2 * 16 * 32 * 2) + acc_bytes + lut_extra + sched_bytes
     raise ValueError(f"moe_staged_nax: unknown kernel name {kernel!r}")
 
 
@@ -487,121 +515,110 @@ inline float2 mtplx_load_float2(const device bfloat* ptr) {
 """
 
 _LM4_UNPACK_AND_DOT_HDR = _LM4_LUT_HDR + """
-inline void mtplx_unpack_lm4_32_half(uint4 p, half sc, threadgroup half* dst) {
-  threadgroup half4* d4 = reinterpret_cast<threadgroup half4*>(dst);
+// Precompute 256-entry (low-nibble, high-nibble) half2 pair LUT (1 KiB SRAM)
+// once per threadgroup so each packed byte decodes two weights in one TG read.
+inline void mtplx_init_lm4_pair_lut(threadgroup half2* pair_lut, uint tid) {
+  const uint b0 = tid;
+  const uint b1 = tid + 128u;
+  pair_lut[b0] = half2(kLm4Lut16[b0 & 15u], kLm4Lut16[b0 >> 4u]);
+  pair_lut[b1] = half2(kLm4Lut16[b1 & 15u], kLm4Lut16[b1 >> 4u]);
+}
+
+inline void mtplx_unpack_lm4_32_half(
+    uint4 p,
+    half sc,
+    threadgroup half* dst,
+    const threadgroup half2* pair_lut) {
+  threadgroup uint4* d8 = reinterpret_cast<threadgroup uint4*>(dst);
   const uint32_t ws[4] = {p.x, p.y, p.z, p.w};
   const half4 sc4 = half4(sc);
   #pragma clang loop unroll(full)
   for (uint32_t wi = 0u; wi < 4u; ++wi) {
-    const uint32_t w = ws[wi];
-    d4[wi * 2u + 0u] = sc4 * half4(
-        kLm4Lut16[(w >> 0u) & 15u],
-        kLm4Lut16[(w >> 4u) & 15u],
-        kLm4Lut16[(w >> 8u) & 15u],
-        kLm4Lut16[(w >> 12u) & 15u]);
-    d4[wi * 2u + 1u] = sc4 * half4(
-        kLm4Lut16[(w >> 16u) & 15u],
-        kLm4Lut16[(w >> 20u) & 15u],
-        kLm4Lut16[(w >> 24u) & 15u],
-        kLm4Lut16[(w >> 28u) & 15u]);
+    const uchar4 b = as_type<uchar4>(ws[wi]);
+    const half4 v0 = sc4 * half4(pair_lut[b.x], pair_lut[b.y]);
+    const half4 v1 = sc4 * half4(pair_lut[b.z], pair_lut[b.w]);
+    d8[wi] = uint4(as_type<uint2>(v0), as_type<uint2>(v1));
   }
 }
 
 template <typename XT>
-inline float mtplx_dot_lm4_32_1r(uint4 p, const thread vec<XT, 4>* x0) {
+inline float mtplx_dot_lm4_32_1r(
+    uint4 p,
+    const thread vec<XT, 4>* x0,
+    const threadgroup half2* pair_lut) {
   const uint32_t ws[4] = {p.x, p.y, p.z, p.w};
-  float d0 = 0.0f;
+  float4 d0 = float4(0.0f);
   #pragma clang loop unroll(full)
   for (uint32_t wi = 0u; wi < 4u; ++wi) {
-    const uint32_t w = ws[wi];
-    const float4 a0 = float4(x0[wi * 2u + 0u]);
-    const float4 w0 = float4(
-        float(kLm4Lut16[(w >> 0u) & 15u]),
-        float(kLm4Lut16[(w >> 4u) & 15u]),
-        float(kLm4Lut16[(w >> 8u) & 15u]),
-        float(kLm4Lut16[(w >> 12u) & 15u]));
-    d0 = fma(w0.x, a0.x, fma(w0.y, a0.y, fma(w0.z, a0.z, fma(w0.w, a0.w, d0))));
-    const float4 a1 = float4(x0[wi * 2u + 1u]);
-    const float4 w1 = float4(
-        float(kLm4Lut16[(w >> 16u) & 15u]),
-        float(kLm4Lut16[(w >> 20u) & 15u]),
-        float(kLm4Lut16[(w >> 24u) & 15u]),
-        float(kLm4Lut16[(w >> 28u) & 15u]));
-    d0 = fma(w1.x, a1.x, fma(w1.y, a1.y, fma(w1.z, a1.z, fma(w1.w, a1.w, d0))));
+    const uchar4 b = as_type<uchar4>(ws[wi]);
+    d0 = fma(float4(half4(pair_lut[b.x], pair_lut[b.y])), float4(x0[wi * 2u + 0u]), d0);
+    d0 = fma(float4(half4(pair_lut[b.z], pair_lut[b.w])), float4(x0[wi * 2u + 1u]), d0);
   }
-  return d0;
+  return (d0.x + d0.y) + (d0.z + d0.w);
 }
 
 template <typename XT>
 inline float2 mtplx_dot_lm4_32_2r(
     uint4 p,
     const thread vec<XT, 4>* x0,
-    const thread vec<XT, 4>* x1) {
+    const thread vec<XT, 4>* x1,
+    const threadgroup half2* pair_lut) {
   const uint32_t ws[4] = {p.x, p.y, p.z, p.w};
-  float d0 = 0.0f;
-  float d1 = 0.0f;
+  float4 d0 = float4(0.0f);
+  float4 d1 = float4(0.0f);
   #pragma clang loop unroll(full)
   for (uint32_t wi = 0u; wi < 4u; ++wi) {
-    const uint32_t w = ws[wi];
-    const float4 w0 = float4(
-        float(kLm4Lut16[(w >> 0u) & 15u]),
-        float(kLm4Lut16[(w >> 4u) & 15u]),
-        float(kLm4Lut16[(w >> 8u) & 15u]),
-        float(kLm4Lut16[(w >> 12u) & 15u]));
-    const float4 a0 = float4(x0[wi * 2u + 0u]);
-    const float4 b0 = float4(x1[wi * 2u + 0u]);
-    d0 = fma(w0.x, a0.x, fma(w0.y, a0.y, fma(w0.z, a0.z, fma(w0.w, a0.w, d0))));
-    d1 = fma(w0.x, b0.x, fma(w0.y, b0.y, fma(w0.z, b0.z, fma(w0.w, b0.w, d1))));
-    const float4 w1 = float4(
-        float(kLm4Lut16[(w >> 16u) & 15u]),
-        float(kLm4Lut16[(w >> 20u) & 15u]),
-        float(kLm4Lut16[(w >> 24u) & 15u]),
-        float(kLm4Lut16[(w >> 28u) & 15u]));
-    const float4 a1 = float4(x0[wi * 2u + 1u]);
-    const float4 b1 = float4(x1[wi * 2u + 1u]);
-    d0 = fma(w1.x, a1.x, fma(w1.y, a1.y, fma(w1.z, a1.z, fma(w1.w, a1.w, d0))));
-    d1 = fma(w1.x, b1.x, fma(w1.y, b1.y, fma(w1.z, b1.z, fma(w1.w, b1.w, d1))));
+    const uchar4 b = as_type<uchar4>(ws[wi]);
+    const float4 w0 = float4(half4(pair_lut[b.x], pair_lut[b.y]));
+    d0 = fma(w0, float4(x0[wi * 2u + 0u]), d0);
+    d1 = fma(w0, float4(x1[wi * 2u + 0u]), d1);
+    const float4 w1 = float4(half4(pair_lut[b.z], pair_lut[b.w]));
+    d0 = fma(w1, float4(x0[wi * 2u + 1u]), d0);
+    d1 = fma(w1, float4(x1[wi * 2u + 1u]), d1);
   }
-  return float2(d0, d1);
+  return float2((d0.x + d0.y) + (d0.z + d0.w), (d1.x + d1.y) + (d1.z + d1.w));
 }
 """
 
 _AFFINE_UNPACK_AND_DOT_HDR = """
 inline void mtplx_unpack_aff4_32_half(uint4 p, half sc, half bi, threadgroup half* dst) {
-  threadgroup half4* d4 = reinterpret_cast<threadgroup half4*>(dst);
+  threadgroup uint4* d8 = reinterpret_cast<threadgroup uint4*>(dst);
   const uint32_t ws[4] = {p.x, p.y, p.z, p.w};
   const half4 sc4 = half4(sc);
   const half4 bi4 = half4(bi);
   #pragma clang loop unroll(full)
   for (uint32_t wi = 0u; wi < 4u; ++wi) {
     const uint32_t w = ws[wi];
-    d4[wi * 2u + 0u] = fma(half4(
+    const half4 v0 = fma(half4(
         half((w >> 0u) & 15u),
         half((w >> 4u) & 15u),
         half((w >> 8u) & 15u),
         half((w >> 12u) & 15u)), sc4, bi4);
-    d4[wi * 2u + 1u] = fma(half4(
+    const half4 v1 = fma(half4(
         half((w >> 16u) & 15u),
         half((w >> 20u) & 15u),
         half((w >> 24u) & 15u),
         half((w >> 28u) & 15u)), sc4, bi4);
+    d8[wi] = uint4(as_type<uint2>(v0), as_type<uint2>(v1));
   }
 }
 
 inline void mtplx_unpack_aff8_32_half(uint4 p0, uint4 p1, half sc, half bi, threadgroup half* dst) {
-  threadgroup half4* d4 = reinterpret_cast<threadgroup half4*>(dst);
-  const uint32_t ws[8] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w};
+  threadgroup uint4* d8 = reinterpret_cast<threadgroup uint4*>(dst);
   const half4 sc4 = half4(sc);
   const half4 bi4 = half4(bi);
-  #pragma clang loop unroll(full)
-  for (uint32_t wi = 0u; wi < 8u; ++wi) {
-    const uint32_t w = ws[wi];
-    d4[wi] = fma(half4(
-        half((w >> 0u) & 255u),
-        half((w >> 8u) & 255u),
-        half((w >> 16u) & 255u),
-        half((w >> 24u) & 255u)), sc4, bi4);
-  }
+  d8[0] = uint4(
+      as_type<uint2>(fma(half4(as_type<uchar4>(p0.x)), sc4, bi4)),
+      as_type<uint2>(fma(half4(as_type<uchar4>(p0.y)), sc4, bi4)));
+  d8[1] = uint4(
+      as_type<uint2>(fma(half4(as_type<uchar4>(p0.z)), sc4, bi4)),
+      as_type<uint2>(fma(half4(as_type<uchar4>(p0.w)), sc4, bi4)));
+  d8[2] = uint4(
+      as_type<uint2>(fma(half4(as_type<uchar4>(p1.x)), sc4, bi4)),
+      as_type<uint2>(fma(half4(as_type<uchar4>(p1.y)), sc4, bi4)));
+  d8[3] = uint4(
+      as_type<uint2>(fma(half4(as_type<uchar4>(p1.z)), sc4, bi4)),
+      as_type<uint2>(fma(half4(as_type<uchar4>(p1.w)), sc4, bi4)));
 }
 
 // Single-round FP32 FMA -> bfloat4: avoids half 65504 overflow, subnormal scale
@@ -632,26 +649,24 @@ inline void mtplx_unpack_aff8_32_bfloat(
 template <typename XT>
 inline float mtplx_dot_aff4_32_1r(uint4 p, const thread vec<XT, 4>* x0) {
   const uint32_t ws[4] = {p.x, p.y, p.z, p.w};
-  float d0 = 0.0f;
+  float4 d0 = float4(0.0f);
   #pragma clang loop unroll(full)
   for (uint32_t wi = 0u; wi < 4u; ++wi) {
     const uint32_t w = ws[wi];
-    const float4 a0 = float4(x0[wi * 2u + 0u]);
     const float4 w0 = float4(
         float((w >> 0u) & 15u),
         float((w >> 4u) & 15u),
         float((w >> 8u) & 15u),
         float((w >> 12u) & 15u));
-    d0 = fma(w0.x, a0.x, fma(w0.y, a0.y, fma(w0.z, a0.z, fma(w0.w, a0.w, d0))));
-    const float4 a1 = float4(x0[wi * 2u + 1u]);
+    d0 = fma(w0, float4(x0[wi * 2u + 0u]), d0);
     const float4 w1 = float4(
         float((w >> 16u) & 15u),
         float((w >> 20u) & 15u),
         float((w >> 24u) & 15u),
         float((w >> 28u) & 15u));
-    d0 = fma(w1.x, a1.x, fma(w1.y, a1.y, fma(w1.z, a1.z, fma(w1.w, a1.w, d0))));
+    d0 = fma(w1, float4(x0[wi * 2u + 1u]), d0);
   }
-  return d0;
+  return (d0.x + d0.y) + (d0.z + d0.w);
 }
 
 template <typename XT>
@@ -660,8 +675,8 @@ inline float2 mtplx_dot_aff4_32_2r(
     const thread vec<XT, 4>* x0,
     const thread vec<XT, 4>* x1) {
   const uint32_t ws[4] = {p.x, p.y, p.z, p.w};
-  float d0 = 0.0f;
-  float d1 = 0.0f;
+  float4 d0 = float4(0.0f);
+  float4 d1 = float4(0.0f);
   #pragma clang loop unroll(full)
   for (uint32_t wi = 0u; wi < 4u; ++wi) {
     const uint32_t w = ws[wi];
@@ -670,39 +685,28 @@ inline float2 mtplx_dot_aff4_32_2r(
         float((w >> 4u) & 15u),
         float((w >> 8u) & 15u),
         float((w >> 12u) & 15u));
-    const float4 a0 = float4(x0[wi * 2u + 0u]);
-    const float4 b0 = float4(x1[wi * 2u + 0u]);
-    d0 = fma(w0.x, a0.x, fma(w0.y, a0.y, fma(w0.z, a0.z, fma(w0.w, a0.w, d0))));
-    d1 = fma(w0.x, b0.x, fma(w0.y, b0.y, fma(w0.z, b0.z, fma(w0.w, b0.w, d1))));
+    d0 = fma(w0, float4(x0[wi * 2u + 0u]), d0);
+    d1 = fma(w0, float4(x1[wi * 2u + 0u]), d1);
     const float4 w1 = float4(
         float((w >> 16u) & 15u),
         float((w >> 20u) & 15u),
         float((w >> 24u) & 15u),
         float((w >> 28u) & 15u));
-    const float4 a1 = float4(x0[wi * 2u + 1u]);
-    const float4 b1 = float4(x1[wi * 2u + 1u]);
-    d0 = fma(w1.x, a1.x, fma(w1.y, a1.y, fma(w1.z, a1.z, fma(w1.w, a1.w, d0))));
-    d1 = fma(w1.x, b1.x, fma(w1.y, b1.y, fma(w1.z, b1.z, fma(w1.w, b1.w, d1))));
+    d0 = fma(w1, float4(x0[wi * 2u + 1u]), d0);
+    d1 = fma(w1, float4(x1[wi * 2u + 1u]), d1);
   }
-  return float2(d0, d1);
+  return float2((d0.x + d0.y) + (d0.z + d0.w), (d1.x + d1.y) + (d1.z + d1.w));
 }
 
 template <typename XT>
 inline float mtplx_dot_aff8_32_1r(uint4 p0, uint4 p1, const thread vec<XT, 4>* x0) {
   const uint32_t ws[8] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w};
-  float d0 = 0.0f;
+  float4 d0 = float4(0.0f);
   #pragma clang loop unroll(full)
   for (uint32_t wi = 0u; wi < 8u; ++wi) {
-    const uint32_t w = ws[wi];
-    const float4 a = float4(x0[wi]);
-    const float4 q = float4(
-        float((w >> 0u) & 255u),
-        float((w >> 8u) & 255u),
-        float((w >> 16u) & 255u),
-        float((w >> 24u) & 255u));
-    d0 = fma(q.x, a.x, fma(q.y, a.y, fma(q.z, a.z, fma(q.w, a.w, d0))));
+    d0 = fma(float4(as_type<uchar4>(ws[wi])), float4(x0[wi]), d0);
   }
-  return d0;
+  return (d0.x + d0.y) + (d0.z + d0.w);
 }
 
 template <typename XT>
@@ -712,51 +716,100 @@ inline float2 mtplx_dot_aff8_32_2r(
     const thread vec<XT, 4>* x0,
     const thread vec<XT, 4>* x1) {
   const uint32_t ws[8] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w};
-  float d0 = 0.0f;
-  float d1 = 0.0f;
+  float4 d0 = float4(0.0f);
+  float4 d1 = float4(0.0f);
   #pragma clang loop unroll(full)
   for (uint32_t wi = 0u; wi < 8u; ++wi) {
-    const uint32_t w = ws[wi];
-    const float4 q = float4(
-        float((w >> 0u) & 255u),
-        float((w >> 8u) & 255u),
-        float((w >> 16u) & 255u),
-        float((w >> 24u) & 255u));
-    const float4 a = float4(x0[wi]);
-    const float4 b = float4(x1[wi]);
-    d0 = fma(q.x, a.x, fma(q.y, a.y, fma(q.z, a.z, fma(q.w, a.w, d0))));
-    d1 = fma(q.x, b.x, fma(q.y, b.y, fma(q.z, b.z, fma(q.w, b.w, d1))));
+    const float4 q = float4(as_type<uchar4>(ws[wi]));
+    d0 = fma(q, float4(x0[wi]), d0);
+    d1 = fma(q, float4(x1[wi]), d1);
   }
-  return float2(d0, d1);
+  return float2((d0.x + d0.y) + (d0.z + d0.w), (d1.x + d1.y) + (d1.z + d1.w));
 }
 """
 
 _X32_VEC_HDR = """
 inline void mtplx_load_x32_vec4(const device half* ptr, thread half4* dst) {
-  const device half4* p4 = reinterpret_cast<const device half4*>(ptr);
+  const device uint4* p8 = reinterpret_cast<const device uint4*>(ptr);
   #pragma clang loop unroll(full)
-  for (uint32_t i = 0u; i < 8u; ++i) {
-    dst[i] = p4[i];
+  for (uint32_t i = 0u; i < 4u; ++i) {
+    const uint4 v = p8[i];
+    dst[i * 2u + 0u] = as_type<half4>(v.xy);
+    dst[i * 2u + 1u] = as_type<half4>(v.zw);
   }
 }
 
 inline void mtplx_load_x32_vec4(const device bfloat* ptr, thread vec<bfloat, 4>* dst) {
-  const device uint2* p2 = reinterpret_cast<const device uint2*>(ptr);
+  const device uint4* p8 = reinterpret_cast<const device uint4*>(ptr);
   #pragma clang loop unroll(full)
-  for (uint32_t i = 0u; i < 8u; ++i) {
-    dst[i] = as_type<vec<bfloat, 4>>(p2[i]);
+  for (uint32_t i = 0u; i < 4u; ++i) {
+    const uint4 v = p8[i];
+    dst[i * 2u + 0u] = as_type<vec<bfloat, 4>>(v.xy);
+    dst[i * 2u + 1u] = as_type<vec<bfloat, 4>>(v.zw);
   }
 }
 
 template <typename XT>
 inline float mtplx_sum_x32_vec4(const thread vec<XT, 4>* xv) {
-  float s = 0.0f;
+  float4 s = float4(0.0f);
   #pragma clang loop unroll(full)
   for (uint32_t i = 0u; i < 8u; ++i) {
-    const float4 f = float4(xv[i]);
-    s += (f.x + f.y) + (f.z + f.w);
+    s += float4(xv[i]);
   }
-  return s;
+  return (s.x + s.y) + (s.z + s.w);
+}
+"""
+
+_BUCKET_SORT_DESC_HDR = """
+// Convergent 32-lane 1-pass bucket sort ordering non-empty experts (0..nu-1)
+// into descending token-count buckets: [>=9, 5..8, 3..4, 2, 1]. Drops cnt == 0
+// upfront so work_order holds valid indices [0..*valid_count - 1] with nu <= 256.
+inline void mtplx_bucket_sort_desc_sg0(
+    const device uint32_t* pair_offsets,
+    uint32_t nu,
+    uint lane,
+    threadgroup uint8_t* work_order,
+    threadgroup uint32_t* valid_count) {
+  uint8_t bkt_m[8];
+  uint32_t bcnt[5] = {0u, 0u, 0u, 0u, 0u};
+  const uint32_t n_chunks = (nu + 31u) >> 5u;
+  for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+    const uint32_t g = ch * 32u + lane;
+    uint32_t bk = 5u;
+    if (g < nu) {
+      const uint32_t c = pair_offsets[g + 1u] - pair_offsets[g];
+      bk = (c >= 9u) ? 0u : ((c >= 5u) ? 1u : ((c >= 3u) ? 2u : ((c == 2u) ? 3u : ((c == 1u) ? 4u : 5u))));
+    }
+    bkt_m[ch] = uint8_t(bk);
+    #pragma clang loop unroll(full)
+    for (uint32_t b = 0u; b < 5u; ++b) {
+      const uint32_t m = uint32_t(static_cast<simd_vote::vote_t>(simd_ballot(bk == b)));
+      bcnt[b] += popcount(m);
+    }
+  }
+  uint32_t boff[5];
+  uint32_t run = 0u;
+  #pragma clang loop unroll(full)
+  for (uint32_t b = 0u; b < 5u; ++b) {
+    boff[b] = run;
+    run += bcnt[b];
+  }
+  if (lane == 0u) {
+    *valid_count = run;
+  }
+  const uint32_t lower_mask = (lane == 0u) ? 0u : ((1u << lane) - 1u);
+  for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+    const uint32_t g = ch * 32u + lane;
+    const uint32_t bk = uint32_t(bkt_m[ch]);
+    #pragma clang loop unroll(full)
+    for (uint32_t b = 0u; b < 5u; ++b) {
+      const uint32_t m = uint32_t(static_cast<simd_vote::vote_t>(simd_ballot(bk == b)));
+      if (bk == b) {
+        work_order[boff[b] + popcount(m & lower_mask)] = uint8_t(g);
+      }
+      boff[b] += popcount(m);
+    }
+  }
 }
 """
 
@@ -773,6 +826,137 @@ def _col_lpc_params(k_dim: int, sg_cols: int) -> tuple[int, int, int, int, int, 
     if sg_cols == 16 and (k_dim % 256) == 0:
         return (8, 3, 7, 256, 4, 4, "mtplx_reduce8_xor", True)
     return (4, 2, 3, 128, 8, sg_cols // 8, "mtplx_reduce4_xor", (k_dim % 128) == 0)
+
+
+def _col_hoisted_p_loops(
+    *,
+    mode: str,
+    bits: int,
+    p_cnt: int,
+    c_par: int,
+    k_mult_step: bool,
+    k_sym: str,
+    w_name: str,
+    s_name: str,
+    b_name: str,
+    col_base_expr: str,
+    two_rows: bool,
+) -> str:
+    """Emit hoisted weight/scale loads + dot updates for ``p_cnt`` columns per lane.
+
+    For 4-bit weights, hoists all ``p_cnt`` (2 or 4) ``uint4`` loads before the
+    dot loop (up to 4 x 128 B = 512 B concurrent DRAM burst per simdgroup).
+    For 8-bit weights, hoists in pairs of 2 (4 ``uint4``s = 512 B concurrent
+    burst without inflating live register pressure).
+    """
+
+    is_lut4 = mode == "lut4_lm"
+    if bits == 4:
+        load_expr = (
+            f"mtplx_stream_load(reinterpret_cast<const device uint4*>("
+            f"{w_name} + exp_w_off + col_w * uint64_t(PACKED_K) + uint64_t(k >> 3u)))"
+            if k_mult_step
+            else f"((k0 + 128u <= {k_sym}) ? mtplx_stream_load(wptr) : *wptr)"
+        )
+        wptr_line = (
+            ""
+            if k_mult_step
+            else f"const device uint4* wptr = reinterpret_cast<const device uint4*>("
+            f"{w_name} + exp_w_off + col_w * uint64_t(PACKED_K) + uint64_t(k >> 3u));\n      "
+        )
+        if is_lut4:
+            dot_body = (
+                "const float2 dw = mtplx_dot_lm4_32_2r(wps[p], x0, x1, pair_lut);\n"
+                "      acc0[p] = fma(scs[p], dw.x, acc0[p]);\n"
+                "      acc1[p] = fma(scs[p], dw.y, acc1[p]);"
+                if two_rows
+                else "acc[p] = fma(scs[p], mtplx_dot_lm4_32_1r(wps[p], x0, pair_lut), acc[p]);"
+            )
+            return f"""    uint4 wps[{p_cnt}];
+    float scs[{p_cnt}];
+    #pragma clang loop unroll(full)
+    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
+      const uint64_t col_w = {col_base_expr} + uint64_t(p * {c_par}u + lane_col);
+      {wptr_line}wps[p] = {load_expr};
+      scs[p] = float({s_name}[exp_s_off + col_w * uint64_t(NUM_GROUPS) + uint64_t(grp)]);
+    }}
+    #pragma clang loop unroll(full)
+    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
+      {dot_body}
+    }}"""
+        dot_body = (
+            "const float2 dw = mtplx_dot_aff4_32_2r(wps[p], x0, x1);\n"
+            "      acc0[p] = fma(scs[p], dw.x, fma(bis[p], xs0, acc0[p]));\n"
+            "      acc1[p] = fma(scs[p], dw.y, fma(bis[p], xs1, acc1[p]));"
+            if two_rows
+            else "acc[p] = fma(scs[p], mtplx_dot_aff4_32_1r(wps[p], x0), fma(bis[p], xs0, acc[p]));"
+        )
+        return f"""    uint4 wps[{p_cnt}];
+    float scs[{p_cnt}];
+    float bis[{p_cnt}];
+    #pragma clang loop unroll(full)
+    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
+      const uint64_t col_w = {col_base_expr} + uint64_t(p * {c_par}u + lane_col);
+      {wptr_line}wps[p] = {load_expr};
+      const uint64_t soff = exp_s_off + col_w * uint64_t(NUM_GROUPS) + uint64_t(grp);
+      scs[p] = float({s_name}[soff]);
+      bis[p] = float({b_name}[soff]);
+    }}
+    #pragma clang loop unroll(full)
+    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
+      {dot_body}
+    }}"""
+
+    # 8-bit affine: hoist 2 columns at a time (4 x uint4 = 512 B burst, zero spill).
+    dot_body_8 = (
+        "const float2 dw = mtplx_dot_aff8_32_2r(wp0[q], wp1[q], x0, x1);\n"
+        "        acc0[pb + q] = fma(scs[q], dw.x, fma(bis[q], xs0, acc0[pb + q]));\n"
+        "        acc1[pb + q] = fma(scs[q], dw.y, fma(bis[q], xs1, acc1[pb + q]));"
+        if two_rows
+        else "acc[pb + q] = fma(scs[q], mtplx_dot_aff8_32_1r(wp0[q], wp1[q], x0), fma(bis[q], xs0, acc[pb + q]));"
+    )
+    if (p_cnt % 2) == 0:
+        return f"""    #pragma clang loop unroll(full)
+    for (uint32_t pb = 0u; pb < {p_cnt}u; pb += 2u) {{
+      uint4 wp0[2];
+      uint4 wp1[2];
+      float scs[2];
+      float bis[2];
+      #pragma clang loop unroll(full)
+      for (uint32_t q = 0u; q < 2u; ++q) {{
+        const uint64_t col_w = {col_base_expr} + uint64_t((pb + q) * {c_par}u + lane_col);
+        const device uint4* wptr = reinterpret_cast<const device uint4*>(
+            {w_name} + exp_w_off + col_w * uint64_t(PACKED_K) + uint64_t(k >> 2u));
+        wp0[q] = mtplx_stream_load(wptr);
+        wp1[q] = mtplx_stream_load(wptr + 1u);
+        const uint64_t soff = exp_s_off + col_w * uint64_t(NUM_GROUPS) + uint64_t(grp);
+        scs[q] = float({s_name}[soff]);
+        bis[q] = float({b_name}[soff]);
+      }}
+      #pragma clang loop unroll(full)
+      for (uint32_t q = 0u; q < 2u; ++q) {{
+        {dot_body_8}
+      }}
+    }}"""
+    single_dot = (
+        "const float2 dw = mtplx_dot_aff8_32_2r(wp0, wp1, x0, x1);\n"
+        "      acc0[p] = fma(sc_w, dw.x, fma(bi_w, xs0, acc0[p]));\n"
+        "      acc1[p] = fma(sc_w, dw.y, fma(bi_w, xs1, acc1[p]));"
+        if two_rows
+        else "acc[p] = fma(sc_w, mtplx_dot_aff8_32_1r(wp0, wp1, x0), fma(bi_w, xs0, acc[p]));"
+    )
+    return f"""    #pragma clang loop unroll(full)
+    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
+      const uint64_t col_w = {col_base_expr} + uint64_t(p * {c_par}u + lane_col);
+      const device uint4* wptr = reinterpret_cast<const device uint4*>(
+          {w_name} + exp_w_off + col_w * uint64_t(PACKED_K) + uint64_t(k >> 2u));
+      const uint4 wp0 = mtplx_stream_load(wptr);
+      const uint4 wp1 = mtplx_stream_load(wptr + 1u);
+      const uint64_t soff = exp_s_off + col_w * uint64_t(NUM_GROUPS) + uint64_t(grp);
+      const float sc_w = float({s_name}[soff]);
+      const float bi_w = float({b_name}[soff]);
+      {single_dot}
+    }}"""
 
 
 def _nax_weight_snippets(
@@ -805,7 +989,7 @@ def _nax_weight_snippets(
             f"  sc_cur = half(float(s_row[{grp_init}]));",
             f"w_cur = mtplx_stream_load(reinterpret_cast<const device uint4*>(w_row + (s_next + ls_w) * 4u));\n"
             f"      sc_cur = half(float(s_row[{grp_next}]));",
-            f"mtplx_unpack_lm4_32_half(w_cur, sc_cur, {stage_expr});",
+            f"mtplx_unpack_lm4_32_half(w_cur, sc_cur, {stage_expr}, pair_lut);",
         )
     if bits == 4:
         return (
@@ -1034,76 +1218,51 @@ def _gate_up_glu_sources(
 
     bias_param_decl = "" if is_lut4 else f", const device {sc_t}* gu_biases"
     bias_param_call = "" if is_lut4 else ", gu_biases"
+    lut_param_decl = ", const threadgroup half2* pair_lut" if is_lut4 else ""
+    lut_param_call = ", lm4_pair_lut" if is_lut4 else ""
+    lut_tg_decl = "threadgroup half2 lm4_pair_lut[256];" if is_lut4 else ""
+    lut_tg_init = (
+        "mtplx_init_lm4_pair_lut(lm4_pair_lut, sg * 32u + lane);\n"
+        "  threadgroup_barrier(mem_flags::mem_threadgroup);"
+        if is_lut4
+        else ""
+    )
+    lut_static_bytes = LM4_PAIR_LUT_BYTES if is_lut4 else 0
 
-    if is_lut4:
-        col_xsum_1r = ""
-        col_xsum_2r = ""
-        col_dot_1r = """
-      const float sc_w = float(gu_scales[exp_s_off + col_w * uint64_t(NUM_GROUPS) + uint64_t(grp)]);
-      acc[p] = fma(sc_w, mtplx_dot_lm4_32_1r(wp, x0), acc[p]);"""
-        col_dot_2r = """
-      const float sc_w = float(gu_scales[exp_s_off + col_w * uint64_t(NUM_GROUPS) + uint64_t(grp)]);
-      const float2 dw = mtplx_dot_lm4_32_2r(wp, x0, x1);
-      acc0[p] = fma(sc_w, dw.x, acc0[p]);
-      acc1[p] = fma(sc_w, dw.y, acc1[p]);"""
-    elif bits == 4:
-        col_xsum_1r = "const float xs0 = mtplx_sum_x32_vec4(x0);"
-        col_xsum_2r = (
-            "const float xs0 = mtplx_sum_x32_vec4(x0);\n"
-            "    const float xs1 = mtplx_sum_x32_vec4(x1);"
-        )
-        col_dot_1r = """
-      const uint64_t s_off = exp_s_off + col_w * uint64_t(NUM_GROUPS) + uint64_t(grp);
-      acc[p] = fma(float(gu_scales[s_off]), mtplx_dot_aff4_32_1r(wp, x0), fma(float(gu_biases[s_off]), xs0, acc[p]));"""
-        col_dot_2r = """
-      const uint64_t s_off = exp_s_off + col_w * uint64_t(NUM_GROUPS) + uint64_t(grp);
-      const float sc_w = float(gu_scales[s_off]);
-      const float bi_w = float(gu_biases[s_off]);
-      const float2 dw = mtplx_dot_aff4_32_2r(wp, x0, x1);
-      acc0[p] = fma(sc_w, dw.x, fma(bi_w, xs0, acc0[p]));
-      acc1[p] = fma(sc_w, dw.y, fma(bi_w, xs1, acc1[p]));"""
-    else:
-        col_xsum_1r = "const float xs0 = mtplx_sum_x32_vec4(x0);"
-        col_xsum_2r = (
-            "const float xs0 = mtplx_sum_x32_vec4(x0);\n"
-            "    const float xs1 = mtplx_sum_x32_vec4(x1);"
-        )
-        col_dot_1r = """
-      const uint64_t s_off = exp_s_off + col_w * uint64_t(NUM_GROUPS) + uint64_t(grp);
-      acc[p] = fma(float(gu_scales[s_off]), mtplx_dot_aff8_32_1r(wp0, wp1, x0), fma(float(gu_biases[s_off]), xs0, acc[p]));"""
-        col_dot_2r = """
-      const uint64_t s_off = exp_s_off + col_w * uint64_t(NUM_GROUPS) + uint64_t(grp);
-      const float sc_w = float(gu_scales[s_off]);
-      const float bi_w = float(gu_biases[s_off]);
-      const float2 dw = mtplx_dot_aff8_32_2r(wp0, wp1, x0, x1);
-      acc0[p] = fma(sc_w, dw.x, fma(bi_w, xs0, acc0[p]));
-      acc1[p] = fma(sc_w, dw.y, fma(bi_w, xs1, acc1[p]));"""
-
-    if bits == 4:
-        if k_mult_step:
-            col_load_w = (
-                "const uint4 wp = mtplx_stream_load("
-                "reinterpret_cast<const device uint4*>(gu_w + exp_w_off + col_w * uint64_t(PACKED_K) + uint64_t(k >> 3u)));"
-            )
-            col_guard_open = ""
-            col_guard_close = ""
-        else:
-            col_load_w = (
-                "const device uint4* wptr = reinterpret_cast<const device uint4*>("
-                "gu_w + exp_w_off + col_w * uint64_t(PACKED_K) + uint64_t(k >> 3u));\n"
-                "      const uint4 wp = (k0 + 128u <= HIDDEN) ? mtplx_stream_load(wptr) : *wptr;"
-            )
-            col_guard_open = "if (k < HIDDEN) {"
-            col_guard_close = "}"
-    else:
-        col_load_w = (
-            "const device uint4* wptr = reinterpret_cast<const device uint4*>("
-            "gu_w + exp_w_off + col_w * uint64_t(PACKED_K) + uint64_t(k >> 2u));\n"
-            "      const uint4 wp0 = mtplx_stream_load(wptr);\n"
-            "      const uint4 wp1 = mtplx_stream_load(wptr + 1u);"
-        )
-        col_guard_open = "" if k_mult_step else "if (k < HIDDEN) {"
-        col_guard_close = "" if k_mult_step else "}"
+    col_xsum_1r = "" if is_lut4 else "const float xs0 = mtplx_sum_x32_vec4(x0);"
+    col_xsum_2r = (
+        ""
+        if is_lut4
+        else "const float xs0 = mtplx_sum_x32_vec4(x0);\n    const float xs1 = mtplx_sum_x32_vec4(x1);"
+    )
+    col_guard_open = "" if k_mult_step else "if (k < HIDDEN) {"
+    col_guard_close = "" if k_mult_step else "}"
+    col_p_loop_1r = _col_hoisted_p_loops(
+        mode=mode,
+        bits=bits,
+        p_cnt=p_cnt,
+        c_par=c_par,
+        k_mult_step=k_mult_step,
+        k_sym="HIDDEN",
+        w_name="gu_w",
+        s_name="gu_scales",
+        b_name="gu_biases",
+        col_base_expr="branch_col_base",
+        two_rows=False,
+    )
+    col_p_loop_2r = _col_hoisted_p_loops(
+        mode=mode,
+        bits=bits,
+        p_cnt=p_cnt,
+        c_par=c_par,
+        k_mult_step=k_mult_step,
+        k_sym="HIDDEN",
+        w_name="gu_w",
+        s_name="gu_scales",
+        b_name="gu_biases",
+        col_base_expr="branch_col_base",
+        two_rows=True,
+    )
 
     nax_b_ptr, nax_w_decl, nax_w_init, nax_w_next, nax_w_unpack = _nax_weight_snippets(
         mode,
@@ -1160,7 +1319,7 @@ inline void mtplx_gu_half_col_1r(
     uint32_t sub_off,
     uint32_t row0,
     uint lane,
-    threadgroup float* my_park) {{
+    threadgroup float* my_park{lut_param_decl}) {{
   const uint32_t lane_col = lane >> {lpc_shift}u;
   const uint32_t lane_sub = lane & {lpc_mask}u;
   const uint32_t sub_k = lane_sub * 32u;
@@ -1173,12 +1332,7 @@ inline void mtplx_gu_half_col_1r(
     vec<{x_t}, 4> x0[8];
     mtplx_load_x32_vec4(xr0 + k, x0);
     {col_xsum_1r}
-    #pragma clang loop unroll(full)
-    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
-      const uint64_t col_w = branch_col_base + uint64_t(p * {c_par}u + lane_col);
-      {col_load_w}
-      {col_dot_1r}
-    }}
+{col_p_loop_1r}
     {col_guard_close}
   }}
   #pragma clang loop unroll(full)
@@ -1205,7 +1359,7 @@ inline void mtplx_gu_half_col_2r(
     uint32_t row0,
     uint32_t row1,
     uint lane,
-    threadgroup float* my_park) {{
+    threadgroup float* my_park{lut_param_decl}) {{
   const uint32_t lane_col = lane >> {lpc_shift}u;
   const uint32_t lane_sub = lane & {lpc_mask}u;
   const uint32_t sub_k = lane_sub * 32u;
@@ -1222,12 +1376,7 @@ inline void mtplx_gu_half_col_2r(
     mtplx_load_x32_vec4(xr0 + k, x0);
     mtplx_load_x32_vec4(xr1 + k, x1);
     {col_xsum_2r}
-    #pragma clang loop unroll(full)
-    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
-      const uint64_t col_w = branch_col_base + uint64_t(p * {c_par}u + lane_col);
-      {col_load_w}
-      {col_dot_2r}
-    }}
+{col_p_loop_2r}
     {col_guard_close}
   }}
   #pragma clang loop unroll(full)
@@ -1252,10 +1401,12 @@ union alignas(16) TgGateUpNax {{
   float park[2][16 * 32];
 }};
 static_assert(sizeof(TgGateUpNax) == 8192u, "TgGateUpNax byte layout drift");
-static_assert(sizeof(TgGateUpNax) <= 18432u, "TgGateUpNax exceeds 18 KiB");
+static_assert(sizeof(TgGateUpNax) + {lut_static_bytes}u <= 18432u, "TgGateUpNax exceeds 18 KiB");
 
+template <uint32_t R, size_t SLICE_R>
 inline void mtplx_run_gate_up_nax(
-    const device {x_t}* x_rot,
+    const device {x_t}* x_base,
+    uint32_t eff_rows,
     const device uint32_t* gu_w,
     const device {sc_t}* gu_scales{bias_param_decl},
     threadgroup TgGateUpNax& tg,
@@ -1265,22 +1416,22 @@ inline void mtplx_run_gate_up_nax(
     uint32_t is_up,
     uint32_t sub_off,
     uint sg,
-    uint lane) {{
+    uint lane{lut_param_decl}) {{
   constexpr auto mm_desc = mpp::tensor_ops::matmul2d_descriptor(
-      int(TILE_R), 16, 32, false, true, false,
+      int(R), 16, 32, false, true, false,
       mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
   mpp::tensor_ops::matmul2d<mm_desc, execution_simdgroup> mm;
 
   auto tA = tensor<device {x_t}, dextents<int, 2>, tensor_inline>(
-      const_cast<device {x_t}*>(x_rot),
-      dextents<int, 2>{{int(HIDDEN), int(ROWS)}},
+      const_cast<device {x_t}*>(x_base),
+      dextents<int, 2>{{int(HIDDEN), int(eff_rows)}},
       array<int, 2>{{1, int(HIDDEN)}});
   tensor<threadgroup {stage_t}, extents<int, 32, 16>, tensor_inline> tB0(
       &tg.{w_mem}[sg][0][0], extents<int, 32, 16>());
   tensor<threadgroup {stage_t}, extents<int, 32, 16>, tensor_inline> tB1(
       &tg.{w_mem}[sg][1][0], extents<int, 32, 16>());
 
-  auto a_init = tA.slice<32, {slice_col}>(0, 0);
+  auto a_init = tA.slice<32, SLICE_R>(0, 0);
   auto acc = mm.template get_destination_cooperative_tensor<decltype(a_init), decltype(tB0), float>();
   #pragma clang loop unroll(full)
   for (uint16_t i = 0; i < acc.get_capacity(); ++i) {{
@@ -1305,8 +1456,8 @@ inline void mtplx_run_gate_up_nax(
     if (s_next < K_STEPS) {{
       {nax_w_next}
     }}
-    auto a_s0 = tA.slice<32, {slice_col}>(int(s * 32u), 0);
-    auto a_s1 = tA.slice<32, {slice_col}>(int((s + 1u) * 32u), 0);
+    auto a_s0 = tA.slice<32, SLICE_R>(int(s * 32u), 0);
+    auto a_s1 = tA.slice<32, SLICE_R>(int((s + 1u) * 32u), 0);
     mm.run(a_s0, tB0, acc);
     mm.run(a_s1, tB1, acc);
     if (s_next < K_STEPS) {{
@@ -1321,7 +1472,7 @@ inline void mtplx_run_gate_up_nax(
     if (acc.is_valid_element(i)) {{
       const auto coord = acc.get_multidimensional_index(i);
       const uint32_t lr = uint32_t(coord[1]);
-      if (lr < ROWS) {{
+      if (lr < eff_rows) {{
         tg.park[is_up][lr * 32u + sub_off + uint32_t(coord[0])] = acc[i];
       }}
     }}
@@ -1332,7 +1483,7 @@ struct alignas(16) TgGateUpM31 {{
   float park[2][2 * 32];
 }};
 static_assert(sizeof(TgGateUpM31) == 512u, "TgGateUpM31 byte layout drift");
-static_assert(sizeof(TgGateUpM31) <= 18432u, "TgGateUpM31 exceeds 18 KiB");
+static_assert(sizeof(TgGateUpM31) + {lut_static_bytes}u <= 18432u, "TgGateUpM31 exceeds 18 KiB");
 #endif
 """
 
@@ -1344,7 +1495,7 @@ static_assert(sizeof(TgGateUpM31) <= 18432u, "TgGateUpM31 exceeds 18 KiB");
         const uint32_t row1 = pair_indices[beg + rb + 1u] / TOP_K;
         mtplx_gu_half_col_2r(
             x_rot, gu_w, gu_scales{bias_param_call},
-            exp_w_off, exp_s_off, branch_col_base, sub_off, row0, row1, lane, &tg.park[is_up][0]);
+            exp_w_off, exp_s_off, branch_col_base, sub_off, row0, row1, lane, &tg.park[is_up][0]{lut_param_call});
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg < 2u) {{
           float hv = mtplx_silu_f32(tg.park[0][sg * 32u + lane]) * tg.park[1][sg * 32u + lane];
@@ -1355,7 +1506,7 @@ static_assert(sizeof(TgGateUpM31) <= 18432u, "TgGateUpM31 exceeds 18 KiB");
         const uint32_t row0 = pair_indices[beg + rb] / TOP_K;
         mtplx_gu_half_col_1r(
             x_rot, gu_w, gu_scales{bias_param_call},
-            exp_w_off, exp_s_off, branch_col_base, sub_off, row0, lane, &tg.park[is_up][0]);
+            exp_w_off, exp_s_off, branch_col_base, sub_off, row0, lane, &tg.park[is_up][0]{lut_param_call});
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {{
           float hv = mtplx_silu_f32(tg.park[0][lane]) * tg.park[1][lane];
@@ -1367,6 +1518,39 @@ static_assert(sizeof(TgGateUpM31) <= 18432u, "TgGateUpM31 exceeds 18 KiB");
         threadgroup_barrier(mem_flags::mem_threadgroup);
       }}
     }}"""
+
+    if m > 8:
+        nax_dispatch = f"""
+  uint32_t r_lo = ROWS;
+  uint32_t r_hi = 0u;
+  for (uint32_t lr = lane; lr < cnt; lr += 32u) {{
+    const uint32_t rr = pair_indices[beg + lr] / TOP_K;
+    r_lo = min(r_lo, rr);
+    r_hi = max(r_hi, rr);
+  }}
+  const uint32_t r_min = simd_min(r_lo);
+  const uint32_t r_span = simd_max(r_hi) - r_min + 1u;
+  uint32_t r_base = 0u;
+  if (r_span <= 8u) {{
+    r_base = r_min;
+    mtplx_run_gate_up_nax<8u, dynamic_extent>(
+        x_rot + uint64_t(r_min) * uint64_t(HIDDEN), r_span,
+        gu_w, gu_scales{bias_param_call},
+        tg, exp_w_off, exp_s_off, branch_col_base, is_up, sub_off, sg, lane{lut_param_call});
+  }} else {{
+    mtplx_run_gate_up_nax<TILE_R, {slice_col}>(
+        x_rot, ROWS,
+        gu_w, gu_scales{bias_param_call},
+        tg, exp_w_off, exp_s_off, branch_col_base, is_up, sub_off, sg, lane{lut_param_call});
+  }}"""
+        nax_row_expr = "(pair_indices[beg + lr] / TOP_K) - r_base"
+    else:
+        nax_dispatch = f"""
+  mtplx_run_gate_up_nax<TILE_R, {slice_col}>(
+      x_rot, ROWS,
+      gu_w, gu_scales{bias_param_call},
+      tg, exp_w_off, exp_s_off, branch_col_base, is_up, sub_off, sg, lane{lut_param_call});"""
+        nax_row_expr = "pair_indices[beg + lr] / TOP_K"
 
     source = f"""
   const uint32_t group_idx = threadgroup_position_in_grid.y;
@@ -1387,6 +1571,8 @@ static_assert(sizeof(TgGateUpM31) <= 18432u, "TgGateUpM31 exceeds 18 KiB");
   const uint64_t exp_w_off = expert_id * uint64_t(2u * INTER) * uint64_t(PACKED_K);
   const uint64_t exp_s_off = expert_id * uint64_t(2u * INTER) * uint64_t(NUM_GROUPS);
   const uint64_t branch_col_base = (is_up == 0u ? 0ull : uint64_t(INTER)) + uint64_t(n_base + sub_off);
+  {lut_tg_decl}
+  {lut_tg_init}
 
 #if MTPLX_HAS_METAL4_MPP
   threadgroup TgGateUpNax tg;
@@ -1394,13 +1580,11 @@ static_assert(sizeof(TgGateUpM31) <= 18432u, "TgGateUpM31 exceeds 18 KiB");
     {col_loop}
     return;
   }}
-  mtplx_run_gate_up_nax(
-      x_rot, gu_w, gu_scales{bias_param_call},
-      tg, exp_w_off, exp_s_off, branch_col_base, is_up, sub_off, sg, lane);
+{nax_dispatch}
   threadgroup_barrier(mem_flags::mem_threadgroup);
   {sign_load}
   for (uint32_t lr = sg; lr < cnt; lr += 4u) {{
-    const uint32_t r = pair_indices[beg + lr] / TOP_K;
+    const uint32_t r = {nax_row_expr};
     const float gv = tg.park[0][r * 32u + lane];
     const float uv = tg.park[1][r * 32u + lane];
     float hv = mtplx_silu_f32(gv) * uv;
@@ -1797,74 +1981,51 @@ def _down_sources(
     bias_param_call = "" if is_lut4 else ", dn_biases"
     score_param_decl = f", const device {score_t}* route_scores" if is_atomic else ""
     score_param_call = ", route_scores" if is_atomic else ""
+    lut_param_decl = ", const threadgroup half2* pair_lut" if is_lut4 else ""
+    lut_param_call = ", lm4_pair_lut" if is_lut4 else ""
+    lut_tg_decl = "threadgroup half2 lm4_pair_lut[256];" if is_lut4 else ""
+    lut_tg_init = (
+        "mtplx_init_lm4_pair_lut(lm4_pair_lut, tid);\n"
+        "  threadgroup_barrier(mem_flags::mem_threadgroup);"
+        if is_lut4
+        else ""
+    )
+    lut_static_bytes = LM4_PAIR_LUT_BYTES if is_lut4 else 0
 
-    if bits == 4:
-        if k_mult_step:
-            col_load_w = (
-                "const uint4 wp = mtplx_stream_load("
-                "reinterpret_cast<const device uint4*>(dn_w + exp_w_off + col * uint64_t(PACKED_K) + uint64_t(k >> 3u)));"
-            )
-            col_guard_open = ""
-            col_guard_close = ""
-        else:
-            col_load_w = (
-                "const device uint4* wptr = reinterpret_cast<const device uint4*>("
-                "dn_w + exp_w_off + col * uint64_t(PACKED_K) + uint64_t(k >> 3u));\n"
-                "      const uint4 wp = (k0 + 128u <= INTER) ? mtplx_stream_load(wptr) : *wptr;"
-            )
-            col_guard_open = "if (k < INTER) {"
-            col_guard_close = "}"
-        if is_lut4:
-            col_xsum_1r = ""
-            col_xsum_2r = ""
-            col_dot_1r = """
-      const float sc = float(dn_scales[exp_s_off + col * uint64_t(NUM_GROUPS) + uint64_t(grp)]);
-      acc[p] = fma(sc, mtplx_dot_lm4_32_1r(wp, x0), acc[p]);"""
-            col_dot_2r = """
-      const float sc = float(dn_scales[exp_s_off + col * uint64_t(NUM_GROUPS) + uint64_t(grp)]);
-      const float2 d = mtplx_dot_lm4_32_2r(wp, x0, x1);
-      acc0[p] = fma(sc, d.x, acc0[p]);
-      acc1[p] = fma(sc, d.y, acc1[p]);"""
-        else:
-            col_xsum_1r = "const float xs0 = mtplx_sum_x32_vec4(x0);"
-            col_xsum_2r = (
-                "const float xs0 = mtplx_sum_x32_vec4(x0);\n"
-                "    const float xs1 = mtplx_sum_x32_vec4(x1);"
-            )
-            col_dot_1r = """
-      const uint64_t soff = exp_s_off + col * uint64_t(NUM_GROUPS) + uint64_t(grp);
-      acc[p] = fma(float(dn_scales[soff]), mtplx_dot_aff4_32_1r(wp, x0), fma(float(dn_biases[soff]), xs0, acc[p]));"""
-            col_dot_2r = """
-      const uint64_t soff = exp_s_off + col * uint64_t(NUM_GROUPS) + uint64_t(grp);
-      const float sc = float(dn_scales[soff]);
-      const float bi = float(dn_biases[soff]);
-      const float2 d = mtplx_dot_aff4_32_2r(wp, x0, x1);
-      acc0[p] = fma(sc, d.x, fma(bi, xs0, acc0[p]));
-      acc1[p] = fma(sc, d.y, fma(bi, xs1, acc1[p]));"""
-    else:
-        col_load_w = (
-            "const device uint4* wptr = reinterpret_cast<const device uint4*>("
-            "dn_w + exp_w_off + col * uint64_t(PACKED_K) + uint64_t(k >> 2u));\n"
-            "      const uint4 wp0 = mtplx_stream_load(wptr);\n"
-            "      const uint4 wp1 = mtplx_stream_load(wptr + 1u);"
-        )
-        col_guard_open = "" if k_mult_step else "if (k < INTER) {"
-        col_guard_close = "" if k_mult_step else "}"
-        col_xsum_1r = "const float xs0 = mtplx_sum_x32_vec4(x0);"
-        col_xsum_2r = (
-            "const float xs0 = mtplx_sum_x32_vec4(x0);\n"
-            "    const float xs1 = mtplx_sum_x32_vec4(x1);"
-        )
-        col_dot_1r = """
-      const uint64_t soff = exp_s_off + col * uint64_t(NUM_GROUPS) + uint64_t(grp);
-      acc[p] = fma(float(dn_scales[soff]), mtplx_dot_aff8_32_1r(wp0, wp1, x0), fma(float(dn_biases[soff]), xs0, acc[p]));"""
-        col_dot_2r = """
-      const uint64_t soff = exp_s_off + col * uint64_t(NUM_GROUPS) + uint64_t(grp);
-      const float sc = float(dn_scales[soff]);
-      const float bi = float(dn_biases[soff]);
-      const float2 d = mtplx_dot_aff8_32_2r(wp0, wp1, x0, x1);
-      acc0[p] = fma(sc, d.x, fma(bi, xs0, acc0[p]));
-      acc1[p] = fma(sc, d.y, fma(bi, xs1, acc1[p]));"""
+    col_xsum_1r = "" if is_lut4 else "const float xs0 = mtplx_sum_x32_vec4(x0);"
+    col_xsum_2r = (
+        ""
+        if is_lut4
+        else "const float xs0 = mtplx_sum_x32_vec4(x0);\n    const float xs1 = mtplx_sum_x32_vec4(x1);"
+    )
+    col_guard_open = "" if k_mult_step else "if (k < INTER) {"
+    col_guard_close = "" if k_mult_step else "}"
+    col_p_loop_1r = _col_hoisted_p_loops(
+        mode=mode,
+        bits=bits,
+        p_cnt=p_cnt,
+        c_par=c_par,
+        k_mult_step=k_mult_step,
+        k_sym="INTER",
+        w_name="dn_w",
+        s_name="dn_scales",
+        b_name="dn_biases",
+        col_base_expr="uint64_t(sg_col_base)",
+        two_rows=False,
+    )
+    col_p_loop_2r = _col_hoisted_p_loops(
+        mode=mode,
+        bits=bits,
+        p_cnt=p_cnt,
+        c_par=c_par,
+        k_mult_step=k_mult_step,
+        k_sym="INTER",
+        w_name="dn_w",
+        s_name="dn_scales",
+        b_name="dn_biases",
+        col_base_expr="uint64_t(sg_col_base)",
+        two_rows=True,
+    )
 
     if is_atomic:
         col_store_1r = f"""
@@ -2156,7 +2317,7 @@ struct alignas(16) TgDownNax {{
   {dn_stage_t} w[4][2][16 * 32];
 }};
 static_assert(sizeof(TgDownNax) == {expected_tg_bytes}u, "TgDownNax byte layout drift");
-static_assert(sizeof(TgDownNax) <= 18432u, "TgDownNax exceeds 18 KiB");
+static_assert(sizeof(TgDownNax) + {lut_static_bytes}u <= 18432u, "TgDownNax exceeds 18 KiB");
 
 template <uint32_t R>
 inline void mtplx_run_down_nax(
@@ -2174,7 +2335,7 @@ inline void mtplx_run_down_nax(
     uint32_t rcnt,
     uint tid,
     uint sg,
-    uint lane) {{
+    uint lane{lut_param_decl}) {{
   (void)tid;
   const uint32_t beg_pos = beg + r_off;
   constexpr auto mm_desc = mpp::tensor_ops::matmul2d_descriptor(
@@ -2278,7 +2439,7 @@ inline void mtplx_dn_col_1r(
     uint32_t sg_col_base,
     uint32_t pos0,
     uint32_t p_idx0,
-    uint lane) {{
+    uint lane{lut_param_decl}) {{
   const uint32_t lane_col = lane >> {lpc_shift}u;
   const uint32_t lane_sub = lane & {lpc_mask}u;
   const uint32_t sub_k = lane_sub * 32u;
@@ -2291,12 +2452,7 @@ inline void mtplx_dn_col_1r(
     vec<{h_t}, 4> x0[8];
     mtplx_load_x32_vec4(hr0 + k, x0);
     {col_xsum_1r}
-    #pragma clang loop unroll(full)
-    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
-      const uint64_t col = uint64_t(sg_col_base + p * {c_par}u + lane_col);
-      {col_load_w}
-      {col_dot_1r}
-    }}
+{col_p_loop_1r}
     {col_guard_close}
   }}
   #pragma clang loop unroll(full)
@@ -2318,7 +2474,7 @@ inline void mtplx_dn_col_2r(
     uint32_t pos1,
     uint32_t p_idx0,
     uint32_t p_idx1,
-    uint lane) {{
+    uint lane{lut_param_decl}) {{
   const uint32_t lane_col = lane >> {lpc_shift}u;
   const uint32_t lane_sub = lane & {lpc_mask}u;
   const uint32_t sub_k = lane_sub * 32u;
@@ -2335,12 +2491,7 @@ inline void mtplx_dn_col_2r(
     mtplx_load_x32_vec4(hr0 + k, x0);
     mtplx_load_x32_vec4(hr1 + k, x1);
     {col_xsum_2r}
-    #pragma clang loop unroll(full)
-    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
-      const uint64_t col = uint64_t(sg_col_base + p * {c_par}u + lane_col);
-      {col_load_w}
-      {col_dot_2r}
-    }}
+{col_p_loop_2r}
     {col_guard_close}
   }}
   #pragma clang loop unroll(full)
@@ -2356,6 +2507,7 @@ inline void mtplx_dn_col_2r(
 #endif
 """
 
+    nax_lut_call = "" if use_int8_nax else lut_param_call
     source = f"""
   const uint32_t group_idx = threadgroup_position_in_grid.y;
   {group_guard}
@@ -2374,6 +2526,8 @@ inline void mtplx_dn_col_2r(
   const uint64_t expert_id = uint64_t(unique_experts[group_idx]);
   const uint64_t exp_w_off = expert_id * uint64_t(HIDDEN) * uint64_t(PACKED_K);
   const uint64_t exp_s_off = expert_id * uint64_t(HIDDEN) * uint64_t(NUM_GROUPS);
+  {lut_tg_decl}
+  {lut_tg_init}
 
 #if MTPLX_HAS_METAL4_MPP
   threadgroup TgDownNax tg;
@@ -2381,7 +2535,7 @@ inline void mtplx_dn_col_2r(
     if (cnt == 1u) {{
       mtplx_dn_col_1r(
           h_grouped, dn_w, dn_scales{bias_param_call}{score_param_call}, out,
-          exp_w_off, exp_s_off, sg_col_base, beg, pair_indices[beg], lane);
+          exp_w_off, exp_s_off, sg_col_base, beg, pair_indices[beg], lane{lut_param_call});
     }} else {{
       for (uint32_t rb = 0u; rb < cnt; rb += 2u) {{
         if (rb + 1u < cnt) {{
@@ -2389,25 +2543,25 @@ inline void mtplx_dn_col_2r(
               h_grouped, dn_w, dn_scales{bias_param_call}{score_param_call}, out,
               exp_w_off, exp_s_off, sg_col_base,
               beg + rb, beg + rb + 1u,
-              pair_indices[beg + rb], pair_indices[beg + rb + 1u], lane);
+              pair_indices[beg + rb], pair_indices[beg + rb + 1u], lane{lut_param_call});
         }} else {{
           mtplx_dn_col_1r(
               h_grouped, dn_w, dn_scales{bias_param_call}{score_param_call}, out,
               exp_w_off, exp_s_off, sg_col_base,
-              beg + rb, pair_indices[beg + rb], lane);
+              beg + rb, pair_indices[beg + rb], lane{lut_param_call});
         }}
       }}
     }}
   }} else if (cnt <= 8u) {{
     mtplx_run_down_nax<8u>(
         h_grouped, dn_w, dn_scales{bias_param_call}, pair_indices{score_param_call}, out,
-        tg, exp_w_off, exp_s_off, sg_col_base, beg, 0u, cnt, tid, sg, lane);
+        tg, exp_w_off, exp_s_off, sg_col_base, beg, 0u, cnt, tid, sg, lane{nax_lut_call});
   }} else {{
     for (uint32_t r_off = 0u; r_off < cnt; r_off += 16u) {{
       const uint32_t rcnt = min(16u, cnt - r_off);
       mtplx_run_down_nax<16u>(
           h_grouped, dn_w, dn_scales{bias_param_call}, pair_indices{score_param_call}, out,
-          tg, exp_w_off, exp_s_off, sg_col_base, beg, r_off, rcnt, tid, sg, lane);
+          tg, exp_w_off, exp_s_off, sg_col_base, beg, r_off, rcnt, tid, sg, lane{nax_lut_call});
       if (r_off + 16u < cnt) {{
         {chunk_barrier}
       }}
@@ -2421,12 +2575,12 @@ inline void mtplx_dn_col_2r(
           h_grouped, dn_w, dn_scales{bias_param_call}{score_param_call}, out,
           exp_w_off, exp_s_off, sg_col_base,
           beg + rb, beg + rb + 1u,
-          pair_indices[beg + rb], pair_indices[beg + rb + 1u], lane);
+          pair_indices[beg + rb], pair_indices[beg + rb + 1u], lane{lut_param_call});
     }} else {{
       mtplx_dn_col_1r(
           h_grouped, dn_w, dn_scales{bias_param_call}{score_param_call}, out,
           exp_w_off, exp_s_off, sg_col_base,
-          beg + rb, pair_indices[beg + rb], lane);
+          beg + rb, pair_indices[beg + rb], lane{lut_param_call});
     }}
   }}
 #endif
@@ -2834,74 +2988,50 @@ def _down_fused_sources(
 
     bias_param_decl = "" if is_lut4 else f", const device {sc_t}* dn_biases"
     bias_param_call = "" if is_lut4 else ", dn_biases"
+    lut_param_decl = ", const threadgroup half2* pair_lut" if is_lut4 else ""
+    lut_param_call = ", lm4_pair_lut" if is_lut4 else ""
+    lut_tg_decl = "threadgroup half2 lm4_pair_lut[256];" if is_lut4 else ""
+    lut_tg_init = "mtplx_init_lm4_pair_lut(lm4_pair_lut, tid);" if is_lut4 else ""
+    lut_static_bytes = LM4_PAIR_LUT_BYTES if is_lut4 else 0
+    pairs = m * int(top_k)
+    use_slot = pairs <= DOWN_FUSED_SLOT_MAX_PAIRS
+    order_aligned = ((pairs + 15) // 16) * 16
+    sched_static_bytes = order_aligned + (8 if use_slot else 4)
 
-    if bits == 4:
-        if k_mult_step:
-            col_load_w = (
-                "const uint4 wp = mtplx_stream_load("
-                "reinterpret_cast<const device uint4*>(dn_w + exp_w_off + col * uint64_t(PACKED_K) + uint64_t(k >> 3u)));"
-            )
-            col_guard_open = ""
-            col_guard_close = ""
-        else:
-            col_load_w = (
-                "const device uint4* wptr = reinterpret_cast<const device uint4*>("
-                "dn_w + exp_w_off + col * uint64_t(PACKED_K) + uint64_t(k >> 3u));\n"
-                "      const uint4 wp = (k0 + 128u <= INTER) ? mtplx_stream_load(wptr) : *wptr;"
-            )
-            col_guard_open = "if (k < INTER) {"
-            col_guard_close = "}"
-        if is_lut4:
-            col_xsum_1r = ""
-            col_xsum_2r = ""
-            col_dot_1r = """
-      const float sc = float(dn_scales[exp_s_off + col * uint64_t(NUM_GROUPS) + uint64_t(grp)]);
-      acc[p] = fma(sc, mtplx_dot_lm4_32_1r(wp, x0), acc[p]);"""
-            col_dot_2r = """
-      const float sc = float(dn_scales[exp_s_off + col * uint64_t(NUM_GROUPS) + uint64_t(grp)]);
-      const float2 d = mtplx_dot_lm4_32_2r(wp, x0, x1);
-      acc0[p] = fma(sc, d.x, acc0[p]);
-      acc1[p] = fma(sc, d.y, acc1[p]);"""
-        else:
-            col_xsum_1r = "const float xs0 = mtplx_sum_x32_vec4(x0);"
-            col_xsum_2r = (
-                "const float xs0 = mtplx_sum_x32_vec4(x0);\n"
-                "    const float xs1 = mtplx_sum_x32_vec4(x1);"
-            )
-            col_dot_1r = """
-      const uint64_t soff = exp_s_off + col * uint64_t(NUM_GROUPS) + uint64_t(grp);
-      acc[p] = fma(float(dn_scales[soff]), mtplx_dot_aff4_32_1r(wp, x0), fma(float(dn_biases[soff]), xs0, acc[p]));"""
-            col_dot_2r = """
-      const uint64_t soff = exp_s_off + col * uint64_t(NUM_GROUPS) + uint64_t(grp);
-      const float sc = float(dn_scales[soff]);
-      const float bi = float(dn_biases[soff]);
-      const float2 d = mtplx_dot_aff4_32_2r(wp, x0, x1);
-      acc0[p] = fma(sc, d.x, fma(bi, xs0, acc0[p]));
-      acc1[p] = fma(sc, d.y, fma(bi, xs1, acc1[p]));"""
-    else:
-        col_load_w = (
-            "const device uint4* wptr = reinterpret_cast<const device uint4*>("
-            "dn_w + exp_w_off + col * uint64_t(PACKED_K) + uint64_t(k >> 2u));\n"
-            "      const uint4 wp0 = mtplx_stream_load(wptr);\n"
-            "      const uint4 wp1 = mtplx_stream_load(wptr + 1u);"
-        )
-        col_guard_open = "" if k_mult_step else "if (k < INTER) {"
-        col_guard_close = "" if k_mult_step else "}"
-        col_xsum_1r = "const float xs0 = mtplx_sum_x32_vec4(x0);"
-        col_xsum_2r = (
-            "const float xs0 = mtplx_sum_x32_vec4(x0);\n"
-            "    const float xs1 = mtplx_sum_x32_vec4(x1);"
-        )
-        col_dot_1r = """
-      const uint64_t soff = exp_s_off + col * uint64_t(NUM_GROUPS) + uint64_t(grp);
-      acc[p] = fma(float(dn_scales[soff]), mtplx_dot_aff8_32_1r(wp0, wp1, x0), fma(float(dn_biases[soff]), xs0, acc[p]));"""
-        col_dot_2r = """
-      const uint64_t soff = exp_s_off + col * uint64_t(NUM_GROUPS) + uint64_t(grp);
-      const float sc = float(dn_scales[soff]);
-      const float bi = float(dn_biases[soff]);
-      const float2 d = mtplx_dot_aff8_32_2r(wp0, wp1, x0, x1);
-      acc0[p] = fma(sc, d.x, fma(bi, xs0, acc0[p]));
-      acc1[p] = fma(sc, d.y, fma(bi, xs1, acc1[p]));"""
+    col_xsum_1r = "" if is_lut4 else "const float xs0 = mtplx_sum_x32_vec4(x0);"
+    col_xsum_2r = (
+        ""
+        if is_lut4
+        else "const float xs0 = mtplx_sum_x32_vec4(x0);\n    const float xs1 = mtplx_sum_x32_vec4(x1);"
+    )
+    col_guard_open = "" if k_mult_step else "if (k < INTER) {"
+    col_guard_close = "" if k_mult_step else "}"
+    col_p_loop_1r = _col_hoisted_p_loops(
+        mode=mode,
+        bits=bits,
+        p_cnt=p_cnt,
+        c_par=c_par,
+        k_mult_step=k_mult_step,
+        k_sym="INTER",
+        w_name="dn_w",
+        s_name="dn_scales",
+        b_name="dn_biases",
+        col_base_expr="uint64_t(col_base)",
+        two_rows=False,
+    )
+    col_p_loop_2r = _col_hoisted_p_loops(
+        mode=mode,
+        bits=bits,
+        p_cnt=p_cnt,
+        c_par=c_par,
+        k_mult_step=k_mult_step,
+        k_sym="INTER",
+        w_name="dn_w",
+        s_name="dn_scales",
+        b_name="dn_biases",
+        col_base_expr="uint64_t(col_base)",
+        two_rows=True,
+    )
 
     w_bptr, w_decl, w_init, w_next, w_unpack = _nax_weight_snippets(
         mode,
@@ -2912,8 +3042,98 @@ def _down_fused_sources(
         "&tg.w[sg][ls_w][lr_w * 32u]",
         biases_name="dn_biases",
     )
-    tg_bytes_m4 = tg_memory_bytes("down_fused", metal4=True, rows=m)
-    tg_bytes_m31 = tg_memory_bytes("down_fused", metal4=False, rows=m)
+    acc_bytes = (pairs * MOE_FUSED_DOWN_BN * 4) if use_slot else (4 * m * MOE_FUSED_DOWN_BN * 4)
+    tg_bytes_m4 = 4 * (2 * 16 * 32 * 2) + acc_bytes
+    tg_bytes_m31 = acc_bytes
+    acc_field = "float slot_acc[PAIRS * FUSED_BN];" if use_slot else "float out_acc[4][ROWS * FUSED_BN];"
+    dst_acc_arg = "&tg.slot_acc[0]" if use_slot else "&tg.out_acc[sg][0]"
+    if use_slot:
+        col_store_1r = f"""  if (lane_sub == 0u) {{
+    const float w_sc0 = float(route_scores[p_idx0]);
+    #pragma clang loop unroll(full)
+    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
+      dst_acc[p_idx0 * FUSED_BN + p * {c_par}u + lane_col] = w_sc0 * acc[p];
+    }}
+  }}"""
+        col_store_2r = f"""  if (lane_sub == 0u) {{
+    const float w_sc0 = float(route_scores[p_idx0]);
+    const float w_sc1 = float(route_scores[p_idx1]);
+    #pragma clang loop unroll(full)
+    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
+      const uint32_t lc = p * {c_par}u + lane_col;
+      dst_acc[p_idx0 * FUSED_BN + lc] = w_sc0 * acc0[p];
+      dst_acc[p_idx1 * FUSED_BN + lc] = w_sc1 * acc1[p];
+    }}
+  }}"""
+        nax_meta_fill = "r_buf[lane] = p;\n    s_buf[lane] = float(route_scores[p]);"
+        nax_acc_ptr = "threadgroup float* dst_acc = &tg.slot_acc[0];"
+        nax_acc_write = "dst_acc[r_buf[lr] * FUSED_BN + lc] = s_buf[lr] * acc[i];"
+        acc_zero = f"for (uint32_t idx = tid; idx < PAIRS * FUSED_BN; idx += {MOE_THREADS}u) {{\n    tg.slot_acc[idx] = 0.0f;\n  }}"
+        cursor_decl = "threadgroup atomic_uint work_cursor;"
+        cursor_init = "if (tid == 0u) {\n    atomic_store_explicit(&work_cursor, 0u, memory_order_relaxed);\n  }"
+        loop_open = """while (true) {
+    uint32_t oi = 0u;
+    if (lane == 0u) {
+      oi = atomic_fetch_add_explicit(&work_cursor, 1u, memory_order_relaxed);
+    }
+    oi = simd_broadcast_first(oi);
+    if (oi >= vnu) {
+      break;
+    }
+    const uint32_t g = uint32_t(work_order[oi]);"""
+        if int(top_k) == 8:
+            epilogue_sum = """const uint32_t bp = r * TOP_K;
+    const float s0 = (tg.slot_acc[(bp + 0u) * FUSED_BN + lc] + tg.slot_acc[(bp + 1u) * FUSED_BN + lc])
+                   + (tg.slot_acc[(bp + 2u) * FUSED_BN + lc] + tg.slot_acc[(bp + 3u) * FUSED_BN + lc]);
+    const float s1 = (tg.slot_acc[(bp + 4u) * FUSED_BN + lc] + tg.slot_acc[(bp + 5u) * FUSED_BN + lc])
+                   + (tg.slot_acc[(bp + 6u) * FUSED_BN + lc] + tg.slot_acc[(bp + 7u) * FUSED_BN + lc]);
+    float sum = s0 + s1;"""
+        else:
+            epilogue_sum = """const uint32_t bp = r * TOP_K;
+    float sum = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint32_t ks = 0u; ks < TOP_K; ++ks) {
+      sum += tg.slot_acc[(bp + ks) * FUSED_BN + lc];
+    }"""
+    else:
+        col_store_1r = f"""  if (lane_sub == 0u) {{
+    const uint32_t row0 = p_idx0 / TOP_K;
+    const float w_sc0 = float(route_scores[p_idx0]);
+    #pragma clang loop unroll(full)
+    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
+      const uint32_t dst = row0 * FUSED_BN + p * {c_par}u + lane_col;
+      dst_acc[dst] = fma(w_sc0, acc[p], dst_acc[dst]);
+    }}
+  }}"""
+        col_store_2r = f"""  if (lane_sub == 0u) {{
+    const uint32_t row0 = p_idx0 / TOP_K;
+    const uint32_t row1 = p_idx1 / TOP_K;
+    const float w_sc0 = float(route_scores[p_idx0]);
+    const float w_sc1 = float(route_scores[p_idx1]);
+    #pragma clang loop unroll(full)
+    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
+      const uint32_t lc = p * {c_par}u + lane_col;
+      const uint32_t d0 = row0 * FUSED_BN + lc;
+      const uint32_t d1 = row1 * FUSED_BN + lc;
+      dst_acc[d0] = fma(w_sc0, acc0[p], dst_acc[d0]);
+      dst_acc[d1] = fma(w_sc1, acc1[p], dst_acc[d1]);
+    }}
+  }}"""
+        nax_meta_fill = "r_buf[lane] = p / TOP_K;\n    s_buf[lane] = float(route_scores[p]);"
+        nax_acc_ptr = "threadgroup float* dst_acc = &tg.out_acc[sg][0];"
+        nax_acc_write = "const uint32_t dst = r_buf[lr] * FUSED_BN + lc;\n        dst_acc[dst] = fma(s_buf[lr], acc[i], dst_acc[dst]);"
+        acc_zero = "for (uint32_t idx = lane; idx < ROWS * FUSED_BN; idx += 32u) {\n    tg.out_acc[sg][idx] = 0.0f;\n  }"
+        cursor_decl = ""
+        cursor_init = ""
+        loop_open = """for (uint32_t wi = 0u; wi < vnu; wi += 4u) {
+    const uint32_t wave = wi >> 2u;
+    const uint32_t oi = wi + (((wave & 1u) == 0u) ? sg : (3u - sg));
+    if (oi >= vnu) {
+      break;
+    }
+    const uint32_t g = uint32_t(work_order[oi]);"""
+        epilogue_sum = "float sum = (tg.out_acc[0][idx] + tg.out_acc[1][idx]) + (tg.out_acc[2][idx] + tg.out_acc[3][idx]);"
+
     mode_hdr = _LM4_UNPACK_AND_DOT_HDR if is_lut4 else _AFFINE_UNPACK_AND_DOT_HDR
     add_sh = "sum += float(shared_y[uint64_t(r) * uint64_t(HIDDEN) + uint64_t(col)]);" if has_shared_y else ""
     if has_residual:
@@ -2933,14 +3153,17 @@ def _down_fused_sources(
 {_COMMON_MATH_HDR}
 {mode_hdr}
 {_X32_VEC_HDR}
+{_BUCKET_SORT_DESC_HDR}
 
 constant constexpr uint32_t ROWS = {m}u;
 constant constexpr uint32_t HIDDEN = {hidden}u;
 constant constexpr uint32_t INTER = {inter}u;
 constant constexpr uint32_t TOP_K = {top_k}u;
+constant constexpr uint32_t PAIRS = {pairs}u;
 constant constexpr uint32_t PACKED_K = {packed_k}u;
 constant constexpr uint32_t NUM_GROUPS = {num_groups}u;
 constant constexpr uint32_t FUSED_BN = {MOE_FUSED_DOWN_BN}u;
+static_assert(PAIRS <= 256u, "PAIRS exceeds uint8_t work_order capacity");
 #if MTPLX_HAS_METAL4_MPP
 constant constexpr uint32_t K_STEPS = {k_steps}u;
 constant constexpr uint32_t COLUMN_MAX_ROWS = {column_max_rows}u;
@@ -2951,13 +3174,13 @@ inline void mtplx_dnf_col_1r(
     const device uint32_t* dn_w,
     const device {sc_t}* dn_scales{bias_param_decl},
     const device {score_t}* route_scores,
-    threadgroup float* sg_acc,
+    threadgroup float* dst_acc,
     uint64_t exp_w_off,
     uint64_t exp_s_off,
     uint32_t col_base,
     uint32_t pos0,
     uint32_t p_idx0,
-    uint lane) {{
+    uint lane{lut_param_decl}) {{
   const uint32_t lane_col = lane >> {lpc_shift}u;
   const uint32_t lane_sub = lane & {lpc_mask}u;
   const uint32_t sub_k = lane_sub * 32u;
@@ -2970,28 +3193,14 @@ inline void mtplx_dnf_col_1r(
     vec<{h_t}, 4> x0[8];
     mtplx_load_x32_vec4(hr0 + k, x0);
     {col_xsum_1r}
-    #pragma clang loop unroll(full)
-    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
-      const uint64_t col = uint64_t(col_base + p * {c_par}u + lane_col);
-      {col_load_w}
-      {col_dot_1r}
-    }}
+{col_p_loop_1r}
     {col_guard_close}
   }}
   #pragma clang loop unroll(full)
   for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
     acc[p] = {red_fn}(acc[p]);
   }}
-  if (lane_sub == 0u) {{
-    const uint32_t row0 = p_idx0 / TOP_K;
-    const float w_sc0 = float(route_scores[p_idx0]);
-    #pragma clang loop unroll(full)
-    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
-      const uint32_t lc = p * {c_par}u + lane_col;
-      const uint32_t dst = row0 * FUSED_BN + lc;
-      sg_acc[dst] = fma(w_sc0, acc[p], sg_acc[dst]);
-    }}
-  }}
+{col_store_1r}
 }}
 
 inline void mtplx_dnf_col_2r(
@@ -2999,7 +3208,7 @@ inline void mtplx_dnf_col_2r(
     const device uint32_t* dn_w,
     const device {sc_t}* dn_scales{bias_param_decl},
     const device {score_t}* route_scores,
-    threadgroup float* sg_acc,
+    threadgroup float* dst_acc,
     uint64_t exp_w_off,
     uint64_t exp_s_off,
     uint32_t col_base,
@@ -3007,7 +3216,7 @@ inline void mtplx_dnf_col_2r(
     uint32_t pos1,
     uint32_t p_idx0,
     uint32_t p_idx1,
-    uint lane) {{
+    uint lane{lut_param_decl}) {{
   const uint32_t lane_col = lane >> {lpc_shift}u;
   const uint32_t lane_sub = lane & {lpc_mask}u;
   const uint32_t sub_k = lane_sub * 32u;
@@ -3024,12 +3233,7 @@ inline void mtplx_dnf_col_2r(
     mtplx_load_x32_vec4(hr0 + k, x0);
     mtplx_load_x32_vec4(hr1 + k, x1);
     {col_xsum_2r}
-    #pragma clang loop unroll(full)
-    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
-      const uint64_t col = uint64_t(col_base + p * {c_par}u + lane_col);
-      {col_load_w}
-      {col_dot_2r}
-    }}
+{col_p_loop_2r}
     {col_guard_close}
   }}
   #pragma clang loop unroll(full)
@@ -3037,29 +3241,18 @@ inline void mtplx_dnf_col_2r(
     acc0[p] = {red_fn}(acc0[p]);
     acc1[p] = {red_fn}(acc1[p]);
   }}
-  if (lane_sub == 0u) {{
-    const uint32_t row0 = p_idx0 / TOP_K;
-    const uint32_t row1 = p_idx1 / TOP_K;
-    const float w_sc0 = float(route_scores[p_idx0]);
-    const float w_sc1 = float(route_scores[p_idx1]);
-    #pragma clang loop unroll(full)
-    for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
-      const uint32_t lc = p * {c_par}u + lane_col;
-      const uint32_t d0 = row0 * FUSED_BN + lc;
-      const uint32_t d1 = row1 * FUSED_BN + lc;
-      sg_acc[d0] = fma(w_sc0, acc0[p], sg_acc[d0]);
-      sg_acc[d1] = fma(w_sc1, acc1[p], sg_acc[d1]);
-    }}
-  }}
+{col_store_2r}
 }}
 
 #if MTPLX_HAS_METAL4_MPP
 struct alignas(16) TgDownFusedNax {{
   {dn_stage_t} w[4][2][16 * 32];
-  float out_acc[4][ROWS * FUSED_BN];
+  {acc_field}
 }};
 static_assert(sizeof(TgDownFusedNax) == {tg_bytes_m4}u, "TgDownFusedNax byte layout drift");
-static_assert(sizeof(TgDownFusedNax) <= 18432u, "TgDownFusedNax exceeds 18 KiB");
+static_assert(
+    sizeof(TgDownFusedNax) + {lut_static_bytes + sched_static_bytes}u <= 18432u,
+    "TgDownFusedNax exceeds 18 KiB");
 
 template <uint32_t R>
 inline void mtplx_run_down_fused_nax(
@@ -3075,7 +3268,7 @@ inline void mtplx_run_down_fused_nax(
     uint32_t beg_pos,
     uint32_t rcnt,
     uint sg,
-    uint lane) {{
+    uint lane{lut_param_decl}) {{
   constexpr auto mm_desc = mpp::tensor_ops::matmul2d_descriptor(
       int(R), 16, 32, false, true, false,
       mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
@@ -3129,12 +3322,11 @@ inline void mtplx_run_down_fused_nax(
   threadgroup float* s_buf = reinterpret_cast<threadgroup float*>(r_buf + 16u);
   if (lane < rcnt) {{
     const uint32_t p = pair_indices[beg_pos + lane];
-    r_buf[lane] = p / TOP_K;
-    s_buf[lane] = float(route_scores[p]);
+    {nax_meta_fill}
   }}
   simdgroup_barrier(mem_flags::mem_threadgroup);
 
-  threadgroup float* sg_acc = &tg.out_acc[sg][0];
+  {nax_acc_ptr}
   #pragma clang loop unroll(full)
   for (uint16_t i = 0; i < acc.get_capacity(); ++i) {{
     if (acc.is_valid_element(i)) {{
@@ -3142,8 +3334,7 @@ inline void mtplx_run_down_fused_nax(
       const uint32_t lc = uint32_t(coord[0]);
       const uint32_t lr = uint32_t(coord[1]);
       if (lr < rcnt) {{
-        const uint32_t dst = r_buf[lr] * FUSED_BN + lc;
-        sg_acc[dst] = fma(s_buf[lr], acc[i], sg_acc[dst]);
+        {nax_acc_write}
       }}
     }}
   }}
@@ -3152,31 +3343,33 @@ inline void mtplx_run_down_fused_nax(
 }}
 #else
 struct alignas(16) TgDownFusedM31 {{
-  float out_acc[4][ROWS * FUSED_BN];
+  {acc_field}
 }};
 static_assert(sizeof(TgDownFusedM31) == {tg_bytes_m31}u, "TgDownFusedM31 byte layout drift");
-static_assert(sizeof(TgDownFusedM31) <= 18432u, "TgDownFusedM31 exceeds 18 KiB");
+static_assert(
+    sizeof(TgDownFusedM31) + {lut_static_bytes + sched_static_bytes}u <= 18432u,
+    "TgDownFusedM31 exceeds 18 KiB");
 #endif
 """
 
     col_dispatch = f"""
       if (cnt == 1u) {{
         mtplx_dnf_col_1r(
-            h_grouped, dn_w, dn_scales{bias_param_call}, route_scores, &tg.out_acc[sg][0],
-            exp_w_off, exp_s_off, col_base, beg, pair_indices[beg], lane);
+            h_grouped, dn_w, dn_scales{bias_param_call}, route_scores, {dst_acc_arg},
+            exp_w_off, exp_s_off, col_base, beg, pair_indices[beg], lane{lut_param_call});
       }} else {{
         for (uint32_t rb = 0u; rb < cnt; rb += 2u) {{
           if (rb + 1u < cnt) {{
             mtplx_dnf_col_2r(
-                h_grouped, dn_w, dn_scales{bias_param_call}, route_scores, &tg.out_acc[sg][0],
+                h_grouped, dn_w, dn_scales{bias_param_call}, route_scores, {dst_acc_arg},
                 exp_w_off, exp_s_off, col_base,
                 beg + rb, beg + rb + 1u,
-                pair_indices[beg + rb], pair_indices[beg + rb + 1u], lane);
+                pair_indices[beg + rb], pair_indices[beg + rb + 1u], lane{lut_param_call});
           }} else {{
             mtplx_dnf_col_1r(
-                h_grouped, dn_w, dn_scales{bias_param_call}, route_scores, &tg.out_acc[sg][0],
+                h_grouped, dn_w, dn_scales{bias_param_call}, route_scores, {dst_acc_arg},
                 exp_w_off, exp_s_off, col_base,
-                beg + rb, pair_indices[beg + rb], lane);
+                beg + rb, pair_indices[beg + rb], lane{lut_param_call});
           }}
         }}
       }}"""
@@ -3186,19 +3379,27 @@ static_assert(sizeof(TgDownFusedM31) <= 18432u, "TgDownFusedM31 exceeds 18 KiB")
   const uint sg = simdgroup_index_in_threadgroup;
   const uint lane = thread_index_in_simdgroup;
   const uint32_t col_base = threadgroup_position_in_grid.x * FUSED_BN;
-  const uint32_t nu = num_unique[0];
+  const uint32_t nu = min(num_unique[0], PAIRS);
 
 #if MTPLX_HAS_METAL4_MPP
   threadgroup TgDownFusedNax tg;
 #else
   threadgroup TgDownFusedM31 tg;
 #endif
-  for (uint32_t idx = lane; idx < ROWS * FUSED_BN; idx += 32u) {{
-    tg.out_acc[sg][idx] = 0.0f;
+  {lut_tg_decl}
+  threadgroup uint8_t work_order[{order_aligned}];
+  threadgroup uint32_t valid_nu[1];
+  {cursor_decl}
+  {lut_tg_init}
+  {acc_zero}
+  {cursor_init}
+  if (sg == 0u) {{
+    mtplx_bucket_sort_desc_sg0(pair_offsets, nu, lane, work_order, valid_nu);
   }}
-  simdgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint32_t vnu = valid_nu[0];
 
-  for (uint32_t g = sg; g < nu; g += 4u) {{
+  {loop_open}
     const uint32_t beg = pair_offsets[g];
     const uint32_t end = pair_offsets[g + 1u];
     const uint32_t cnt = end - beg;
@@ -3214,13 +3415,13 @@ static_assert(sizeof(TgDownFusedM31) <= 18432u, "TgDownFusedM31 exceeds 18 KiB")
     }} else if (cnt <= 8u) {{
       mtplx_run_down_fused_nax<8u>(
           h_grouped, dn_w, dn_scales{bias_param_call}, pair_indices, route_scores,
-          tg, exp_w_off, exp_s_off, col_base, beg, cnt, sg, lane);
+          tg, exp_w_off, exp_s_off, col_base, beg, cnt, sg, lane{lut_param_call});
     }} else {{
       for (uint32_t r_off = 0u; r_off < cnt; r_off += 16u) {{
         const uint32_t rcnt = min(16u, cnt - r_off);
         mtplx_run_down_fused_nax<16u>(
             h_grouped, dn_w, dn_scales{bias_param_call}, pair_indices, route_scores,
-            tg, exp_w_off, exp_s_off, col_base, beg + r_off, rcnt, sg, lane);
+            tg, exp_w_off, exp_s_off, col_base, beg + r_off, rcnt, sg, lane{lut_param_call});
       }}
     }}
 #else
@@ -3233,7 +3434,7 @@ static_assert(sizeof(TgDownFusedM31) <= 18432u, "TgDownFusedM31 exceeds 18 KiB")
     const uint32_t r = idx / FUSED_BN;
     const uint32_t lc = idx % FUSED_BN;
     const uint32_t col = col_base + lc;
-    float sum = (tg.out_acc[0][idx] + tg.out_acc[1][idx]) + (tg.out_acc[2][idx] + tg.out_acc[3][idx]);
+    {epilogue_sum}
     {add_sh}
     const {out_t} block_out = {out_t}(sum);
     {epilogue_write}
@@ -3428,10 +3629,14 @@ def moe_staged_nax_down_fused(
     Eliminates both the intermediate ``[M, K, H]`` ``down_buf`` (and its BF16
     truncation before the K-way weighted sum) and the separate 5th reduce
     dispatch. Each threadgroup owns ``16`` disjoint output columns across ``4``
-    simdgroups (``128`` threads, ``<= 704`` M1 limit) looping deterministically
-    over ``unique_experts[sg::4]`` into per-SG FP32 threadgroup accumulators.
-    Requires distinct expert IDs per token row across ``top_k`` slots (as
-    produced by top-K routing without replacement).
+    simdgroups (``128`` threads, ``<= 704`` M1 limit). Active experts are
+    bucket-sorted in parallel by descending token count via ``simd_ballot``;
+    when ``M * K <= DOWN_FUSED_SLOT_MAX_PAIRS`` (``128``), simdgroups steal
+    experts dynamically via an intra-TG atomic cursor into disjoint per-slot
+    FP32 accumulators (``slot_acc[M * K * 16]``) and reduce slots in fixed
+    order so outputs remain bit-exact deterministic even under duplicate expert
+    IDs. Larger pair counts use deterministic descending-count LPT snake
+    assignment into ``out_acc[4][M * 16]`` (distinct experts per row).
     Supports zero-copy ``[:1]`` one-expert weight views and ``num_unique == 0``.
     """
 
@@ -3591,6 +3796,7 @@ def moe_staged_nax_down_fused(
 __all__ = [
     "DEFAULT_FUSED_DOWN_MAX_ROWS",
     "DEFAULT_MIN_ROWS",
+    "DOWN_FUSED_SLOT_MAX_PAIRS",
     "ENV_MOE_STAGED_NAX",
     "ENV_MOE_STAGED_NAX_MIN_ROWS",
     "EXACTNESS_CLASS",
@@ -3599,6 +3805,7 @@ __all__ = [
     "INV_SQRT32_F32",
     "LM4_LUT16_EXACT",
     "LM4_MAG_EXACT",
+    "LM4_PAIR_LUT_BYTES",
     "MAX_M1_THREADS",
     "MAX_PAIRS",
     "MAX_ROWS",
