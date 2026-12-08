@@ -15,6 +15,18 @@ overlay MTPLX writes on each launch (``mtplx.patch.yml`` beside it) that:
   (``OFF_ROWS``, each with the reason), on top of the harness's own telemetry
   switch in the environment (``TELEMETRY_ENV``).
 
+Note on search and cache-hit display: MTPLX disables ``web-search-deepseek``
+because it calls the vendor's hosted search API rather than a local offline
+search tool. Without a separate search provider configured, ``web_search``
+reports missing configuration and an agent may fall back to ``web_fetch``,
+which appends brand-new page tokens to the prompt. The upstream browser UI
+(``@deepseek-ai/dsh-client-ui-chat``, kept unmodified in ``node_modules``)
+displays cumulative ``cached / total`` prompt token share across all turns,
+so cold turn-1 tokens and new ``web_fetch`` page tokens lower its footer
+percentage even at 100% prefix reuse. Check MTPLX's request log or
+``/health`` for both per-turn ``prefix_reuse_pct`` and
+``prompt_cached_share_pct``.
+
 ``audit_rows`` reads the tree the harness actually composes with that overlay
 (``dsh --dump-config``) and names any row that looks like reporting and is not
 switched off, and any row MTPLX has not reviewed: a newer harness that adds a
@@ -97,11 +109,23 @@ OFF_ROWS: dict[str, str] = {
     "message-feedback": "like and dislike on answers, which feeds the same upload",
     "ui-message-feedback": "the like and dislike buttons in the browser app",
     "llm-deepseek": "the vendor's own model API (the session runs on MTPLX)",
-    "web-search-deepseek": "web search through the vendor's API",
+    "web-search-deepseek": (
+        "web search through the vendor's hosted API (disabled for local "
+        "offline sessions; web_fetch appends brand-new page tokens instead)"
+    ),
     # Not reporting, but a second model request at the start of each session
     # that would queue behind (or delay) the real turn on a local server.
     "session-title-llm": "a separate model request per session to write its title",
 }
+
+# User-facing note explaining why the upstream footer Cache hit % drops after
+# web_fetch even when MTPLX reuses 100% of the previous turn's prefix.
+WEB_SEARCH_AND_CACHE_NOTE = (
+    "web-search-deepseek is disabled (non-hosted local session); web_fetch "
+    "appends brand-new page tokens, and the upstream client UI shows "
+    "cumulative cached / total prompt share rather than MTPLX's per-turn "
+    "prefix_reuse_pct (both metrics are logged in MTPLX request logs and /health)."
+)
 
 # Names that read as reporting. An enabled row matching one of these that is
 # not in OFF_ROWS or REVIEWED_SAFE_ROWS stops the launch (fail closed).
@@ -279,6 +303,8 @@ def overlay_text(rows: list[dict[str, Any]]) -> str:
         "# vendor session log, feedback uploads and vendor routes. Edits here are",
         "# replaced on the next launch; settings you change in the harness itself",
         "# are kept in its home folder beside this file.",
+        "#",
+        "# Note: " + WEB_SEARCH_AND_CACHE_NOTE,
     ]
     return "\n".join(header) + "\n" + json.dumps(rows, indent=2) + "\n"
 
@@ -666,6 +692,7 @@ def start_web(
         "url": url,
         "address": url.split("?", 1)[0],
         "log": str(log),
+        "note": WEB_SEARCH_AND_CACHE_NOTE,
     }
 
 
