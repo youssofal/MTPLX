@@ -357,7 +357,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .computeMode: return ["s-mode", "smode", "default", "compute", "lossless", "exact", "speed", "quality", "faster"]
         case .fasterDrafter: return ["drafter", "dflash", "block drafter", "s-mode", "smode", "download", "upgrade", "speed", "faster"]
         case .overdriveMode: return ["overdrive", "fan", "fans", "cooling", "thermal", "high power", "power mode", "heat"]
-        case .ngramTable: return ["ngram", "n-gram", "table", "ram", "storage", "ssd", "memory", "35b"]
+        case .ngramTable: return ["ngram", "n-gram", "table", "ram", "storage", "ssd", "memory", "35b", "flash-next"]
         case .model: return ["path", "huggingface", "hf"]
         case .contextWindow: return ["context", "tokens", "length"]
         case .advancedControls: return ["advanced", "simple", "overrides", "expert"]

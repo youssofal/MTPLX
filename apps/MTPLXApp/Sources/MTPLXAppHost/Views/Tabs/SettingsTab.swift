@@ -792,7 +792,8 @@ private struct SettingsTabContent: View {
             : (MTPLXModelOption.option(matching: draftConfig.model)?.sizeBytes ?? 0)
         return NgramTableMemoryHint(
             packBytes: packBytes,
-            macBytes: Int64(ProcessInfo.processInfo.physicalMemory)
+            macBytes: Int64(ProcessInfo.processInfo.physicalMemory),
+            tableGigabytes: NgramTableMemoryHint.tableGigabytes(forFamily: settingsModelFamily)
         )
     }
 
@@ -806,11 +807,14 @@ private struct SettingsTabContent: View {
                 ? projection.snapshot.ngramTableRunning
                 : nil
         )
-        let readoutText = mode == .ssd
+        let isQwen4MoE = settingsModelFamily == Qwen4Family.moe
+        let readoutText = (mode == .ssd && isQwen4MoE)
             ? tr("Streams the 12.8 GB n-gram table from SSD to save memory with near-RAM speed.")
             : ModelControlWording.ngramTableText(mode)
         let readoutDetail = detail?.text ?? (
-            mode == .auto ? tr("Saves about 12.8 GB of RAM when streamed from SSD.") : nil
+            (mode == .auto && isQwen4MoE)
+                ? tr("Saves about 12.8 GB of RAM when streamed from SSD.")
+                : nil
         )
         SettingsReadoutRow(item: .ngramTable) {
             ChromeSegmentedControl(

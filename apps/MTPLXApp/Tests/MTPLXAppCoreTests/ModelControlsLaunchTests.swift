@@ -177,8 +177,24 @@ final class ModelControlsLaunchTests: XCTestCase {
                 XCTAssertEqual(value("--ngram-table", in: command.arguments), expected, "\(stored) in \(mode)")
             }
         }
-        XCTAssertTrue(MTPLXNgramTableMode.isOffered(forFamily: Qwen4Family.moe))
-        for family in [Qwen4Family.dense, Qwen4Family.flashNext, "qwen3_8", "gemma4", "inkling2"] {
+        for family in [Qwen4Family.moe, Qwen4Family.flashNext] {
+            XCTAssertTrue(MTPLXNgramTableMode.isOffered(forFamily: family), family)
+        }
+        for (stored, expected) in [("ssd", String?.none), ("auto", "auto"), ("gpu", "gpu"), ("ram", "gpu")] {
+            for mode in ["simple", "advanced"] {
+                let command = try builder(fake).buildServeCommand(
+                    configuration: MTPLXAppConfiguration(
+                        executablePath: fake.path,
+                        model: Self.flashNext,
+                        modelControlsMode: mode,
+                        ngramTableMode: stored
+                    ),
+                    target: .pi
+                )
+                XCTAssertEqual(value("--ngram-table", in: command.arguments), expected, "flashNext \(stored) in \(mode)")
+            }
+        }
+        for family in [Qwen4Family.dense, "qwen3_8", "gemma4", "inkling2"] {
             XCTAssertFalse(MTPLXNgramTableMode.isOffered(forFamily: family), family)
             XCTAssertEqual(
                 MTPLXAppConfiguration(ngramTableMode: "gpu").effectiveNgramTableMode(modelFamily: family),
@@ -198,6 +214,16 @@ final class ModelControlsLaunchTests: XCTestCase {
         XCTAssertTrue(hint.pinnedIsTight, "a 36 GB Mac cannot pin a 36 GB pack and still hold a conversation")
         // A pack smaller than the table is not a pack with a table.
         XCTAssertNil(NgramTableMemoryHint(packBytes: 9_000_000_000, macBytes: 36 * 1_073_741_824))
+        // Flash-Next Opt-Speed: 115.06 GB on disk, of which the table is 32.00 GB.
+        XCTAssertEqual(NgramTableMemoryHint.tableGigabytes(forFamily: Qwen4Family.flashNext), 32.00, accuracy: 1e-9)
+        let fnHint = try XCTUnwrap(NgramTableMemoryHint(
+            packBytes: 115_061_255_377,
+            macBytes: 256 * 1_073_741_824,
+            tableGigabytes: NgramTableMemoryHint.tableGigabytes(forFamily: Qwen4Family.flashNext)
+        ))
+        XCTAssertEqual(fnHint.streamedGigabytes, 84, "streamed from storage")
+        XCTAssertEqual(fnHint.pinnedGigabytes, 116, "pinned in RAM")
+        XCTAssertFalse(fnHint.pinnedIsTight, "a 256 GB Mac has room to pin Flash-Next in RAM")
     }
 
     // MARK: Adaptive depth policy

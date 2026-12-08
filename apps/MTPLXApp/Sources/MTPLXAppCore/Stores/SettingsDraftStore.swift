@@ -185,6 +185,7 @@ public final class SettingsDraftStore: ObservableObject {
         result.presencePenalty = source.presencePenalty
         result.reasoning = source.reasoning
         result.reasoningEffort = source.reasoningEffort
+        result.reasoningEffortByFamily = source.reasoningEffortByFamily
         result.controlClientSettings = source.controlClientSettings
         result.liveSettingsModelFamily = source.liveSettingsModelFamily
         result.prefillChunkTokens = source.prefillChunkTokens

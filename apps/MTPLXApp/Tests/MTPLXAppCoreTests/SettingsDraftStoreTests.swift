@@ -303,4 +303,45 @@ final class SettingsDraftStoreTests: XCTestCase {
         XCTAssertEqual(drafts.draft.adaptiveDepth, true)
         XCTAssertEqual(drafts.mergedForSave(against: external).adaptiveDepth, true)
     }
+
+    /// Switching model family saves per-family reasoning effort immediately.
+    /// An unsaved edit on Settings must not overwrite `reasoningEffortByFamily`.
+    func testUnsavedDraftDoesNotOverwriteReasoningEffortByFamilyAfterFamilySwitch() {
+        let drafts = SettingsDraftStore()
+        var initial = persisted()
+        initial.liveSettingsModelFamily = "qwen4"
+        initial.reasoningEffort = "xhigh"
+        initial.reasoningEffortByFamily = ["qwen4": "xhigh"]
+        TabScoped(drafts: drafts).appear(with: initial)
+
+        // User edits an unrelated Settings field without saving yet.
+        drafts.draft.port = 9003
+        XCTAssertTrue(drafts.hasUnsavedChanges)
+
+        // Top-bar picker switches Qwen 4 (xhigh) -> Qwen 3.6 (medium), updating per-family map.
+        var external = initial
+        external.liveSettingsModelFamily = "qwen36"
+        external.reasoningEffort = "medium"
+        external.reasoningEffortByFamily = ["qwen4": "xhigh", "qwen36": "medium"]
+
+        // Even before syncNonDraftedFields runs, Save preserves external per-family effort.
+        let unsyncedMerged = drafts.mergedForSave(against: external)
+        XCTAssertEqual(unsyncedMerged.port, 9003)
+        XCTAssertEqual(unsyncedMerged.liveSettingsModelFamily, "qwen36")
+        XCTAssertEqual(unsyncedMerged.reasoningEffort, "medium")
+        XCTAssertEqual(unsyncedMerged.reasoningEffortByFamily, ["qwen4": "xhigh", "qwen36": "medium"])
+
+        // After syncNonDraftedFields, draft tracks external map while keeping pending port edit.
+        drafts.syncNonDraftedFields(from: external)
+        XCTAssertEqual(drafts.draft.reasoningEffortByFamily, ["qwen4": "xhigh", "qwen36": "medium"])
+        XCTAssertEqual(drafts.lastSynced.reasoningEffortByFamily, ["qwen4": "xhigh", "qwen36": "medium"])
+        XCTAssertEqual(drafts.draft.port, 9003)
+        XCTAssertTrue(drafts.hasUnsavedChanges)
+
+        // Also ensure a deleted/cleared family entry in external is not resurrected from stale draft.
+        var cleared = external
+        cleared.reasoningEffortByFamily = ["qwen36": "medium"]
+        let clearedMerged = drafts.mergedForSave(against: cleared)
+        XCTAssertEqual(clearedMerged.reasoningEffortByFamily, ["qwen36": "medium"])
+    }
 }

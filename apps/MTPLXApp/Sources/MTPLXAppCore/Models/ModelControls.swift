@@ -141,10 +141,11 @@ public enum MTPLXNgramTableMode: String, CaseIterable, Codable, Sendable {
         self == .ssd ? [] : ["--ngram-table", rawValue]
     }
 
-    /// Qwen4-35B-A3B: the pack whose table is small enough to pin, so the
-    /// placement is a real choice. Every other model keeps the engine's own.
+    /// Qwen4-35B-A3B (12.8 GB) and Qwen3.8-Flash-Next (32 GB): the families
+    /// whose packs ship an n-gram table that users can stream from SSD or pin
+    /// in RAM on large-memory Macs. Every other model keeps the engine's own.
     public static func isOffered(forFamily family: String) -> Bool {
-        family == Qwen4Family.moe
+        family == Qwen4Family.moe || family == Qwen4Family.flashNext
     }
 }
 
@@ -217,8 +218,15 @@ public enum MTPLXDraftDepth {
 /// What the n-gram table costs in memory for one pack, so the control can
 /// say what each choice means on this Mac.
 public struct NgramTableMemoryHint: Equatable, Sendable {
-    /// The table's own size. The Qwen4-35B-A3B v5 packs ship a 12.80 GB table.
+    /// The table's own size. The Qwen4-35B-A3B v5 packs ship a 12.80 GB table;
+    /// Qwen3.8-Flash-Next packs ship a 32.00 GB table.
     public static let tableGigabytes = 12.80
+    public static let flashNextTableGigabytes = 32.00
+
+    /// Declared n-gram table size in decimal GB for `family`.
+    public static func tableGigabytes(forFamily family: String) -> Double {
+        family == Qwen4Family.flashNext ? flashNextTableGigabytes : tableGigabytes
+    }
 
     /// Memory in use with the table streamed from storage, in whole GB.
     public let streamedGigabytes: Int
@@ -228,12 +236,16 @@ public struct NgramTableMemoryHint: Equatable, Sendable {
     public let macGigabytes: Int
 
     /// Nil for a pack whose size the catalog does not know.
-    public init?(packBytes: Int64, macBytes: Int64) {
-        guard packBytes > 0, macBytes > 0 else { return nil }
+    public init?(
+        packBytes: Int64,
+        macBytes: Int64,
+        tableGigabytes: Double = NgramTableMemoryHint.tableGigabytes
+    ) {
+        guard packBytes > 0, macBytes > 0, tableGigabytes > 0 else { return nil }
         let packGigabytes = Double(packBytes) / 1_000_000_000
-        guard packGigabytes > Self.tableGigabytes else { return nil }
+        guard packGigabytes > tableGigabytes else { return nil }
         pinnedGigabytes = Int(packGigabytes.rounded(.up))
-        streamedGigabytes = Int((packGigabytes - Self.tableGigabytes).rounded(.up))
+        streamedGigabytes = Int((packGigabytes - tableGigabytes).rounded(.up))
         macGigabytes = Int((Double(macBytes) / 1_073_741_824).rounded())
     }
 
