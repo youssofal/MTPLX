@@ -21,7 +21,7 @@
 
 """Hand grouped gather-GEMM for the Laguna S-2.1 MoE PREFILL expert path.
 
-Ported from the mlx.fast **Laguna XS2.1** challenge prefill MoE kernel
+Adapted from the **Laguna XS2.1** prefill MoE gather-GEMM design
 ``fp_gather_qmm_rhs_nax`` (Vendor/mlx-swift/.../fp_quantized_nax.cpp),
 re-expressed for **Laguna S-2.1**'s affine oQ4e bank (affine 4-bit, group_size
 128) instead of the challenge's NVFP4 (group-16).

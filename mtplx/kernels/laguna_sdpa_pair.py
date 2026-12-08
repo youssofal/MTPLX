@@ -21,7 +21,7 @@
 
 """Group-3 GQA decode attention for Laguna S-2.1.
 
-Ported from the mlx.fast **Laguna XS2.1** challenge kernel ``sdpa_vector`` (its
+Adapted from the **Laguna XS2.1** ``sdpa_vector`` paired-head design (its
 ``DARKBLOOM_GQA_PAIR_HEADS`` fast path), re-expressed as a Python
 ``mx.fast.metal_kernel`` and *adapted* to Laguna S-2.1's head geometry.
 

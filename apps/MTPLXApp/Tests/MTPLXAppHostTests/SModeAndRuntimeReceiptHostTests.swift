@@ -164,6 +164,30 @@ final class SModeAndRuntimeReceiptHostTests: XCTestCase {
         XCTAssertEqual(roomyPinned.text, "About 36 GB in memory with this pack.")
         XCTAssertFalse(roomyPinned.caution)
 
+        // Flash-Next 125B (32 GB table) on 128 GB warns and shows running placement.
+        let fn128 = try XCTUnwrap(NgramTableMemoryHint(
+            packBytes: 115_061_255_377,
+            macBytes: 128 * 1_073_741_824,
+            tableGigabytes: NgramTableMemoryHint.tableGigabytes(forFamily: Qwen4Family.flashNext)
+        ))
+        XCTAssertTrue(fn128.pinnedIsTight)
+        let fnCaution = try XCTUnwrap(ModelControlWording.ngramTableDetail(.gpu, hint: fn128, running: .ssd))
+        XCTAssertEqual(
+            fnCaution.text,
+            "RAM needs about 116 GB and this Mac has 128 GB. Storage is the safe choice here. Running now: Storage."
+        )
+        XCTAssertTrue(fnCaution.caution)
+
+        // On a 256 GB Mac, Flash-Next pins cleanly with no caution.
+        let fn256 = try XCTUnwrap(NgramTableMemoryHint(
+            packBytes: 115_061_255_377,
+            macBytes: 256 * 1_073_741_824,
+            tableGigabytes: NgramTableMemoryHint.tableGigabytes(forFamily: Qwen4Family.flashNext)
+        ))
+        XCTAssertFalse(fn256.pinnedIsTight)
+        let fnRoomy = try XCTUnwrap(ModelControlWording.ngramTableDetail(.gpu, hint: fn256, running: nil))
+        XCTAssertFalse(fnRoomy.caution)
+
         // A pack of unknown size says nothing rather than guess.
         XCTAssertNil(NgramTableMemoryHint(packBytes: 0, macBytes: 36 * 1_073_741_824))
         XCTAssertNil(ModelControlWording.ngramTableDetail(.auto, hint: nil, running: nil))

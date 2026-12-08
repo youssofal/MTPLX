@@ -1,6 +1,6 @@
 """Stable counting sort for the MoE route table, ported to Laguna S-2.1.
 
-Port of the mlx.fast **Laguna XS2.1** challenge kernel
+Adapted from the **Laguna XS2.1** counting-sort router design
 ``DARKBLOOM_ROUTE_COUNTING_SORT`` (the ``routeTileHistKernel`` /
 ``routeScanKernel`` / ``routeScatterKernel`` chain in
 ``Vendor/mlx-swift-lm/Libraries/MLXLMCommon/SwitchLayers.swift``), re-expressed

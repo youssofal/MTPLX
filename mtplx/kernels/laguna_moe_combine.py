@@ -22,11 +22,8 @@
 """D10 -- Laguna S-2.1 fused MoE combine: weighted expert reduce + routed
 scale (2.5) + shared-expert add + residual add, in one dispatch.
 
-Ported from the mlx.fast *Laguna XS2.1* challenge MoE-tail fusion
-``lagunaPrefillMoETailKernel`` / ``lagunaSharedDownResidualKernel``
-(Sources/MLXFastModel/LagunaRuntimeModel.swift, ~L9328-9360, L6560-6622),
-reshaped from the challenge's 8-experts / hidden-2048 to Laguna **S-2.1**'s
-**top-10 experts / hidden-3072**.
+Adapted from the *Laguna XS2.1* MoE-tail fusion design, reshaped from
+8-experts / hidden-2048 to Laguna **S-2.1**'s **top-10 experts / hidden-3072**.
 
 ## What the challenge kernel fuses
 

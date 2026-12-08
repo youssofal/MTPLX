@@ -21,11 +21,8 @@
 
 """Fused per-head softplus gate + affine o_proj GEMV for the Laguna S-2.1 decode.
 
-Ported from the mlx.fast **Laguna XS2.1** challenge kernels
-``lagunaGatedAffineOProjSource`` (the gate folded into an affine INT GEMV) and
-``lagunaGateProductSoftplusSource`` (the exact softplus gate product) in
-Sources/MLXFastModel/LagunaRuntimeModel.swift, synthesised into ONE
-``mx.fast.metal_kernel`` and *adapted* to Laguna S-2.1:
+Synthesized into ONE ``mx.fast.metal_kernel`` combining the softplus gate
+product with the affine INT GEMV for Laguna S-2.1 (vs XS2.1):
 
     attention heads    XS2.1 48 full / 64 sliding  ->  S2.1 48 full / 72 sliding
     hidden (out)       2048                          ->  3072

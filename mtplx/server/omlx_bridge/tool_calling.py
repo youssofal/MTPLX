@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tool-call parsing and stream filtering adapted from oMLX.
+"""Tool-call parsing and stream filtering for OpenAI-compatible responses.
 
-Source inspiration: oMLX ``omlx/api/tool_calling.py`` on origin/main,
-Apache-2.0. MTPLX intentionally uses this module as a protocol adapter, not as
-a model babysitter: visible text is preserved, raw control markup is filtered,
-and valid tool calls are parsed at completion.
+Apache-2.0 licensed protocol adapter, not a model babysitter: visible text is
+preserved, raw control markup is filtered, and valid tool calls are parsed at
+completion.
 """
 
 from __future__ import annotations

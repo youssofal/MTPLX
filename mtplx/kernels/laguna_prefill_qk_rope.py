@@ -26,12 +26,9 @@ is the SAME per-(head, position) math the decode kernel is bit-exact against,
 applied over ``T > 1`` positions instead of the single decode token, with a
 per-position offset so every row of the sequence gets a distinct rotation.
 
-Ported from the challenge's own prefill QK-norm+rope fusions
-(``laguna_full_qk_norm_yarn_bf16_128_v4`` /
-``laguna_sliding_qk_norm_rope_bf16_128_v1`` in
-``Sources/MLXFastModel/LagunaRuntimeModel.swift``), re-expressed for S-2.1's two
-attention families and its exact rope constants.  Both families in ONE kernel
-family (specialized by the spec), one dispatch per layer:
+Prefill QK-norm+rope fusions for S-2.1's two attention families and exact rope
+constants.  Both families in ONE kernel family (specialized by the spec), one
+dispatch per layer:
 
   FULL attention layers  (48 q heads, 8 kv heads): partial YaRN rope over the
       first ``rot_dims = 64`` dims (head_dim * partial_rotary 0.5), theta

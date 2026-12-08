@@ -19,8 +19,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
 
-"""Tiled (flash) prefill attention for Laguna S-2.1, ported from the mlx.fast
-**Laguna XS2.1** challenge's P2 *steel* attention path (``steel_attention`` /
+"""Tiled (flash) prefill attention for Laguna S-2.1, adapted from the
+**Laguna XS2.1** *steel* attention path (``steel_attention`` /
 its ``_nax`` M5 twin under ``Vendor/mlx-swift/.../steel/attn/``).
 
 ## What is being ported (and what is NOT)

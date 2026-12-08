@@ -1204,7 +1204,12 @@ struct ResolvedDaemonArgs {
                 hasLocalDrafter: hasLocalDrafter
             )
         attentionQuant = configuration.effectiveAttentionQuant(modelFamily: modelFamily)
-        ngramTableMode = configuration.effectiveNgramTableMode(modelFamily: modelFamily)
+        ngramTableMode = configuration.effectiveNgramTableMode(
+            modelFamily: modelFamily,
+            macBytes: Int64(clamping: TargetPreset.physicalMemoryBytes(
+                processEnvironment: processEnvironment
+            ))
+        )
         ngramPrewarm = configuration.effectiveNgramPrewarm(modelFamily: modelFamily)
         contextWindow = configuration.compatibleContextWindowOverride(modelFamily: modelFamily)
 
@@ -1617,7 +1622,7 @@ private struct TargetPreset {
     private static let defaultOpenCodeSessionBankMaxEntries = "6"
     private static let highMemoryOpenCodeSessionBankMaxEntries = "32"
 
-    private static func physicalMemoryBytes(
+    static func physicalMemoryBytes(
         processEnvironment: [String: String]
     ) -> UInt64 {
         if let raw = processEnvironment["MTPLX_APP_TEST_PHYSICAL_MEMORY_BYTES"],

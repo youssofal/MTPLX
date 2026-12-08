@@ -21,11 +21,9 @@
 
 """Fused input-RMSNorm + Q/K/V/gate projection for the Laguna S-2.1 decode step.
 
-Ported from the mlx.fast **Laguna XS2.1** challenge kernel
-``lagunaFusedQKVProjection`` (``lagunaFusedQKVProjectionSource`` in
-Sources/MLXFastModel/LagunaRuntimeModel.swift), re-expressed as a Python
-``mx.fast.metal_kernel`` and *adapted* to Laguna S-2.1, which is a different
-model from the challenge's XS2.1:
+Adapted from the **Laguna XS2.1** fused QKV-gate projection design,
+re-expressed as a Python ``mx.fast.metal_kernel`` for Laguna S-2.1, which
+differs from XS2.1:
 
     hidden axis        XS2.1 2048    ->  S2.1 3072
     q_proj out         heads*128     ->  heads*128 (heads 48 full / 72 sliding)

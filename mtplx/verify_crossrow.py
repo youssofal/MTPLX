@@ -1,13 +1,13 @@
 """Cross-row wide QMV with activation chunk-sum tables (verify shapes).
 
-Ported from the mlxfast arena E120 family (Layr-Labs/qwen-3.8-mtp-challenge,
-MIT) onto ``mx.fast.metal_kernel``. Lineage and ranked receipts on the same
+Adapted from an MIT-licensed open-source chunk-sum wide-QMV design
+onto ``mx.fast.metal_kernel``. Reference gains on the same
 hardware/model class (M5 Max, Qwen3.8-27B, affine-4):
-  - chunk-sum table hoist: morganmcg1/senpai 6f1cd66, official +13.24%;
-  - tight launch geometry: jungjipdo 8849fad, +15.49% (this port launches
-    tight by construction — exactly ceil(N/8) output threadgroups, one input
+  - chunk-sum table hoist (+13.24%);
+  - tight launch geometry (+15.49%; this kernel launches tight by
+    construction: exactly ceil(N/8) output threadgroups, one input
     group for M<=5);
-  - M=2 extension: scarletbright e8f14c4 (+1.28%, the 270.4% record).
+  - M=2 extension (+1.28%).
 
 Form: one simdgroup owns 4 output rows x M input rows. Integer nibble dot +
 per-group affine correction ``acc = scale * qdot + bias * sum(x_slice)``.

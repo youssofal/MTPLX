@@ -2,10 +2,9 @@
 top-k, selected by the challenge's **bitonic sort network** (not MTPLX's
 tree-reduction selector).
 
-Ported from the mlx.fast *Laguna XS2.1* challenge decode router
-``lagunaDecodeRouterTop8Kernel`` (Sources/MLXFastModel/LagunaRuntimeModel.swift,
-~L8192-8331), reshaped from the challenge's 256-expert / **top-8** selection to
-Laguna **S-2.1**'s 256-expert / **top-10** selection.
+Adapted from the *Laguna XS2.1* bitonic-sort decode router design, reshaped
+from 256-expert / **top-8** selection to Laguna **S-2.1**'s 256-expert /
+**top-10** selection.
 
 ## What the challenge kernel is
 

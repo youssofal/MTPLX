@@ -3,8 +3,8 @@
 This is the third consumer of the indexer's per-query ``block_ids`` /
 ``block_valid`` contract, sitting between the Metal 4 MPP flash kernel
 (:mod:`mtplx.kernels.qsa_prefill_flash`, M4/M5 only) and the portable gather
-tier.  It dispatches the vendored oMLX Steel MMA kernel
-(``native_extensions/qsa_kernels``, Apache-2.0, oMLX PR #3244) which streams
+tier.  It dispatches the vendored Steel MMA kernel
+(``native_extensions/qsa_kernels``, Apache-2.0; see ``NOTICE``) which streams
 the selected four-token blocks straight out of the KV cache: no gathered
 ``[S, selected, Hkv, D]`` tensor and no dense ``[S, T]`` mask.  It is the fast
 lane for M3-class GPUs, which have no G17 tensor units and therefore can never
@@ -93,14 +93,14 @@ _TOP_K_BLOCKS = 512
 _EXPECTED_SCALE = 0.0625  # 1 / sqrt(256), exactly representable
 _SUPPORTED_DTYPES = (mx.float16, mx.bfloat16)
 
-# The one packaged Steel specialization. oMLX's production glue uses (64, 64);
+# The one packaged Steel specialization. Production glue uses (64, 64);
 # the fast.py defaults (128, 32) are not what was measured on M3 and are not
 # instantiated in MTPLX's metallib.
 _KEY_TILE = 64
 _DIMENSION_TILE = 64
 
 # Max abs error the readiness proof accepts against the pure-MLX reference:
-# the oMLX long-prefix bound tests/test_qsa_prefill_direct_numeric.py pins.
+# the long-prefix bound tests/test_qsa_prefill_direct_numeric.py pins.
 _PROOF_MAX_ERROR = 5e-3
 
 _DEMOTION_KIND = "qsa_prefill_direct_retired"

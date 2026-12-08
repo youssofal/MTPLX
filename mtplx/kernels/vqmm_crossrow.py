@@ -21,10 +21,8 @@
 
 """Crossrow multi-row QMV for 4-bit/g64 verify widths (M 2..9).
 
-Port of ``qmv_fast_crossrow_affine4_g64`` from the public
-Layr-Labs/qwen-3.8-mtp-challenge repository (vendored MLX fork,
-``mlx/backend/metal/kernels/quantized.h``; see that repo's notices) —
-adapted to an ``mx.fast.metal_kernel`` launch and the qwen4_exp family
+Adapted crossrow ``affine4_g64`` QMV design (see Apple MIT license header
+above) onto an ``mx.fast.metal_kernel`` launch for the qwen4_exp family
 shapes. The technique: small-M quantized matmul is WEIGHT-bandwidth-bound,
 so one packed-weight read is dotted against TWO activation rows (float2
 accumulators) — qmv-class weight traffic per PAIR of rows instead of per

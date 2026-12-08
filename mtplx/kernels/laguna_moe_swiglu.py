@@ -1,6 +1,6 @@
 """Fused routed-expert SwiGLU-QMV for the Laguna S-2.1 MoE decode step.
 
-Ported from the mlx.fast **Laguna XS2.1** challenge kernel that fuses one
+Adapted from the **Laguna XS2.1** fused SwiGLU design that collapses one
 routed expert's SwiGLU (``down(silu(gate(x)) * up(x))``) into a single hand QMV
 dispatch, re-expressed for **Laguna S-2.1**'s affine oQ4e bank instead of the
 challenge's NVFP4:

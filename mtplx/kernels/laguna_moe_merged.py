@@ -1,6 +1,6 @@
 """Merged routed+shared SwiGLU-QMV for the Laguna S-2.1 MoE decode step (D9).
 
-The mlx.fast **Laguna XS2.1** challenge has a "9-slot merged" MoE kernel: it
+The **Laguna XS2.1** "9-slot merged" MoE design: it
 fuses the token's top-8 routed experts **and** the one shared expert into a
 single dispatch (8 routed + 1 shared = 9 slots). For **Laguna S-2.1** the top-k
 is 10, so the merge is **11 slots** (top-10 routed + 1 shared); this module

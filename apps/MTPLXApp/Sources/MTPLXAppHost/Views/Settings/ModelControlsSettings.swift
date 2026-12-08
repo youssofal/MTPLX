@@ -196,14 +196,15 @@ enum ModelControlWording {
         running: MTPLXNgramTableMode?
     ) -> (text: String, caution: Bool)? {
         if mode == .gpu, let hint, hint.pinnedIsTight {
-            return (
-                tr(
-                    "RAM needs about %lld GB and this Mac has %lld GB. Storage is the safe choice here.",
-                    hint.pinnedGigabytes,
-                    hint.macGigabytes
-                ),
-                true
+            var text = tr(
+                "RAM needs about %lld GB and this Mac has %lld GB. Storage is the safe choice here.",
+                hint.pinnedGigabytes,
+                hint.macGigabytes
             )
+            if let running {
+                text += " " + tr("Running now: %@.", running.title)
+            }
+            return (text, true)
         }
         var parts: [String] = []
         if let hint {

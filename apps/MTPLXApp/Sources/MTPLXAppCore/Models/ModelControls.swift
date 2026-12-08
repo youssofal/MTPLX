@@ -234,6 +234,21 @@ public struct NgramTableMemoryHint: Equatable, Sendable {
     public let pinnedGigabytes: Int
     /// This Mac's unified memory, in whole GB.
     public let macGigabytes: Int
+    private let pinnedFitsInWorkingSet: Bool
+
+    /// Mirrors `ple_gpu_resident.gpu_ple_admission_decision` and
+    /// `model_catalog.recommended_ngram_table_mode`: pack weights plus n-gram
+    /// table and scaled runtime headroom (8 to 16 GiB) must fit inside the
+    /// 75% Metal working set.
+    public static func pinnedFits(packBytes: Int64, macBytes: Int64) -> Bool {
+        guard packBytes > 0, macBytes > 0 else { return false }
+        let gib = 1_073_741_824.0
+        let totalGiB = Double(macBytes) / gib
+        let workingSetGiB = totalGiB * 0.75
+        let headroomGiB = min(16.0, max(8.0, totalGiB / 8.0))
+        let packGiB = Double(packBytes) / gib
+        return (packGiB + headroomGiB) <= workingSetGiB
+    }
 
     /// Nil for a pack whose size the catalog does not know.
     public init?(
@@ -247,11 +262,12 @@ public struct NgramTableMemoryHint: Equatable, Sendable {
         pinnedGigabytes = Int(packGigabytes.rounded(.up))
         streamedGigabytes = Int((packGigabytes - tableGigabytes).rounded(.up))
         macGigabytes = Int((Double(macBytes) / 1_073_741_824).rounded())
+        pinnedFitsInWorkingSet = Self.pinnedFits(packBytes: packBytes, macBytes: macBytes)
     }
 
-    /// The pinned table leaves no room for a conversation on this Mac.
+    /// The pinned table plus runtime headroom exceeds the 75% Metal working set.
     public var pinnedIsTight: Bool {
-        pinnedGigabytes >= macGigabytes
+        !pinnedFitsInWorkingSet
     }
 }
 

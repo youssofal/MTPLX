@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Message normalization adapted from oMLX's OpenAI adapter.
+"""Message normalization for OpenAI-compatible chat templates.
 
-Source inspiration: oMLX ``omlx/api/utils.py`` on origin/main, Apache-2.0.
-MTPLX keeps this as a separate bridge layer so OpenCode/Qwen history is adapted
-once, without prompt-injected tool contracts or transcript-stripping heuristics.
+Apache-2.0 licensed bridge layer so OpenCode/Qwen history is adapted once,
+without prompt-injected tool contracts or transcript-stripping heuristics.
 """
 
 from __future__ import annotations

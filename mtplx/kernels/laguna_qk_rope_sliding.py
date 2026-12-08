@@ -21,10 +21,8 @@
 
 """Fused Q/K RMSNorm + plain RoPE for the Laguna S-2.1 sliding decode step.
 
-Ported from the mlx.fast **Laguna XS2.1** challenge kernel
-``laguna_sliding_qk_norm_rope_bf16_128_v1`` (``lagunaSlidingQKNormRoPEKernel`` /
-``lagunaSlidingQKNormRoPE`` in Sources/MLXFastModel/LagunaRuntimeModel.swift),
-re-expressed as a Python ``mx.fast.metal_kernel`` and *adapted* to Laguna S-2.1:
+Adapted from the **Laguna XS2.1** fused sliding QK-norm + plain RoPE design,
+re-expressed as a Python ``mx.fast.metal_kernel`` for Laguna S-2.1:
 
     sliding-attention heads   XS2.1 64   ->  S2.1 72   (**changed**)
     kv heads                  8          ->  8         (unchanged)

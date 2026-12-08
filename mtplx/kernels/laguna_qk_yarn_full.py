@@ -21,11 +21,9 @@
 
 """Fused Q/K RMSNorm + partial-YaRN RoPE for the Laguna S-2.1 decode step.
 
-Ported from the mlx.fast **Laguna XS2.1** challenge kernel
-``laguna_full_qk_norm_yarn_bf16_128_v4`` (``lagunaFullQKNormYaRNKernel`` /
-``lagunaFullQKNormYaRN`` in Sources/MLXFastModel/LagunaRuntimeModel.swift),
-re-expressed as a Python ``mx.fast.metal_kernel`` and *adapted* to Laguna S-2.1,
-which is a different model from the challenge's XS2.1:
+Adapted from the **Laguna XS2.1** fused QK-norm + partial-YaRN RoPE design,
+re-expressed as a Python ``mx.fast.metal_kernel`` for Laguna S-2.1,
+which differs from XS2.1:
 
     full-attention heads   XS2.1 48   ->  S2.1 48   (unchanged)
     kv heads               8          ->  8         (unchanged)

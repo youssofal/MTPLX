@@ -9,9 +9,7 @@ stock op chain barely grows with rows while the kernel's serial reduction rounds
 do, so the fused kernel loses at batch; prefill runs many rows deliberately, so
 this variant drops the cap and lets the caller decide.
 
-Ported from the challenge's own fused router-selection epilogue
-(``lagunaResidualRMSNormRouterSource`` in
-``Sources/MLXFastModel/LagunaRuntimeModel.swift``), re-expressed for S-2.1's
+Prefill variant of the fused router-selection epilogue, shaped for S-2.1's
 256 experts / top-10 / norm_topk_prob routing.
 
 S-2.1 routing (``LagunaSparseMoeBlock``): logits come from the BF16 router gate

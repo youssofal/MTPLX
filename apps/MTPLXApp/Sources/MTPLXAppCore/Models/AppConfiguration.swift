@@ -1288,11 +1288,36 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         return MTPLXNgramPrewarm.normalized(ngramPrewarm)
     }
 
+    /// Known pack byte size for `model` from the official catalog or registered
+    /// custom models, or `0` when unknown.
+    public var resolvedModelPackBytes: Int64 {
+        if let official = MTPLXModelOption.option(matching: model), official.sizeBytes > 0 {
+            return official.sizeBytes
+        }
+        if let custom = customModels.first(where: { $0.matches(model) }), custom.sizeBytes > 0 {
+            return custom.sizeBytes
+        }
+        return 0
+    }
+
     /// The n-gram table placement as the launch reads it. Not an Advanced
     /// override: it applies in both modes, on the models that have a table.
-    public func effectiveNgramTableMode(modelFamily family: String) -> MTPLXNgramTableMode {
+    /// Because `ngramTableMode` is stored app-wide, a RAM (`gpu`) choice made
+    /// for a smaller model downgrades to `auto` whenever the active model does
+    /// not fit safely inside this Mac's Metal working set plus headroom (or
+    /// when its local pack size is unknown), letting the engine's byte-level
+    /// admission check stream from storage instead of force-pinning.
+    public func effectiveNgramTableMode(
+        modelFamily family: String,
+        packBytes: Int64? = nil,
+        macBytes: Int64 = Int64(clamping: ProcessInfo.processInfo.physicalMemory)
+    ) -> MTPLXNgramTableMode {
         guard MTPLXNgramTableMode.isOffered(forFamily: family) else { return .ssd }
-        return MTPLXNgramTableMode.normalized(ngramTableMode)
+        let mode = MTPLXNgramTableMode.normalized(ngramTableMode)
+        guard mode == .gpu else { return mode }
+        let bytes = packBytes ?? resolvedModelPackBytes
+        guard bytes > 0 else { return .auto }
+        return NgramTableMemoryHint.pinnedFits(packBytes: bytes, macBytes: macBytes) ? .gpu : .auto
     }
 
     /// The pinned draft depth as the launch reads it.

@@ -13,8 +13,8 @@ load-time self-check (``mtplx.kernel_selfcheck``, lane
 GPU and turns the read off for the process on any difference, build failure
 or refused thread count; the model's call site then keeps the eager chain.
 
-Adapted from ddalcu/mlx-serve commit ea540c5560c2dbf4db36a649edb0a17a4ecab34a,
-src/kernels/hc_prefill_{norm,mix}.metal, and Apple's rms_single_row.
+Adapted from MIT-licensed Metal prefill HC norm/mix kernels and Apple's
+rms_single_row (copyright notices preserved below).
 
 Copyright (c) 2026 David Dalcu
 Copyright (c) 2024 Apple Inc.

@@ -32,8 +32,12 @@ final class ModelControlsLaunchTests: XCTestCase {
         return url
     }
 
-    private func builder(_ fake: URL) -> MTPLXCommandBuilder {
-        MTPLXCommandBuilder(environment: ["PATH": fake.deletingLastPathComponent().path])
+    private func builder(_ fake: URL, macGiB: UInt64? = nil) -> MTPLXCommandBuilder {
+        var env = ["PATH": fake.deletingLastPathComponent().path]
+        if let macGiB {
+            env["MTPLX_APP_TEST_PHYSICAL_MEMORY_BYTES"] = String(macGiB * 1_073_741_824)
+        }
+        return MTPLXCommandBuilder(environment: env)
     }
 
     private func value(_ flag: String, in arguments: [String]) -> String? {
@@ -165,7 +169,7 @@ final class ModelControlsLaunchTests: XCTestCase {
         for (stored, expected) in [("ssd", String?.none), ("storage", nil), ("auto", "auto"),
                                    ("gpu", "gpu"), ("ram", "gpu"), ("nonsense", nil)] {
             for mode in ["simple", "advanced"] {
-                let command = try builder(fake).buildServeCommand(
+                let command = try builder(fake, macGiB: 128).buildServeCommand(
                     configuration: MTPLXAppConfiguration(
                         executablePath: fake.path,
                         model: Self.qwen4MoE,
@@ -182,7 +186,7 @@ final class ModelControlsLaunchTests: XCTestCase {
         }
         for (stored, expected) in [("ssd", String?.none), ("auto", "auto"), ("gpu", "gpu"), ("ram", "gpu")] {
             for mode in ["simple", "advanced"] {
-                let command = try builder(fake).buildServeCommand(
+                let command = try builder(fake, macGiB: 256).buildServeCommand(
                     configuration: MTPLXAppConfiguration(
                         executablePath: fake.path,
                         model: Self.flashNext,
@@ -224,6 +228,89 @@ final class ModelControlsLaunchTests: XCTestCase {
         XCTAssertEqual(fnHint.streamedGigabytes, 84, "streamed from storage")
         XCTAssertEqual(fnHint.pinnedGigabytes, 116, "pinned in RAM")
         XCTAssertFalse(fnHint.pinnedIsTight, "a 256 GB Mac has room to pin Flash-Next in RAM")
+    }
+
+    /// App-wide RAM (`gpu`) pins only when pack + scaled headroom (8..16 GiB)
+    /// fit inside the 75% Metal working set; otherwise launch degrades to
+    /// `auto` and `pinnedIsTight` warns before load.
+    func testNgramTableOOMGuardAcrossMacMemoryTiers() throws {
+        let fake = try makeExecutable()
+        let gib: Int64 = 1_073_741_824
+        let qwen4Packs: [(String, Int64)] = [
+            ("Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed", 35_761_600_248),
+            ("Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed", 36_835_336_223),
+            ("Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality", 52_224_663_340),
+        ]
+        let flashNextPacks: [(String, Int64)] = [
+            ("Youssofal/Qwen3.8-Flash-Next-MTPLX-Bare-Speed", 106_336_814_165),
+            ("Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Speed", 115_061_255_377),
+            ("Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Quality", 169_958_537_520),
+        ]
+
+        // Qwen4-35B fits pinned across all 96/128/256/512 GB Macs.
+        for macGiB: UInt64 in [96, 128, 256, 512] {
+            for (model, bytes) in qwen4Packs {
+                let hint = try XCTUnwrap(NgramTableMemoryHint(
+                    packBytes: bytes,
+                    macBytes: Int64(macGiB) * gib,
+                    tableGigabytes: NgramTableMemoryHint.tableGigabytes(forFamily: Qwen4Family.moe)
+                ))
+                XCTAssertFalse(hint.pinnedIsTight, "\(model) on \(macGiB) GB")
+                let cmd = try builder(fake, macGiB: macGiB).buildServeCommand(
+                    configuration: MTPLXAppConfiguration(
+                        executablePath: fake.path,
+                        model: model,
+                        ngramTableMode: "gpu"
+                    ),
+                    target: .pi
+                )
+                XCTAssertEqual(value("--ngram-table", in: cmd.arguments), "gpu", "\(model) on \(macGiB) GB")
+            }
+        }
+
+        // Flash-Next 125B (32 GB table): tight on 96/128 GB (downgrades to auto),
+        // safe to pin on 256/512 GB Macs (e.g. M5 Ultra).
+        for (macGiB, expectTight, expectFlag) in [
+            (UInt64(96), true, "auto"),
+            (UInt64(128), true, "auto"),
+            (UInt64(256), false, "gpu"),
+            (UInt64(512), false, "gpu"),
+        ] {
+            for (model, bytes) in flashNextPacks {
+                let hint = try XCTUnwrap(NgramTableMemoryHint(
+                    packBytes: bytes,
+                    macBytes: Int64(macGiB) * gib,
+                    tableGigabytes: NgramTableMemoryHint.tableGigabytes(forFamily: Qwen4Family.flashNext)
+                ))
+                XCTAssertEqual(hint.pinnedIsTight, expectTight, "\(model) on \(macGiB) GB")
+                for stored in ["gpu", "ram"] {
+                    let cmd = try builder(fake, macGiB: macGiB).buildServeCommand(
+                        configuration: MTPLXAppConfiguration(
+                            executablePath: fake.path,
+                            model: model,
+                            ngramTableMode: stored
+                        ),
+                        target: .pi
+                    )
+                    XCTAssertEqual(
+                        value("--ngram-table", in: cmd.arguments),
+                        expectFlag,
+                        "\(model) \(stored) on \(macGiB) GB"
+                    )
+                }
+            }
+        }
+
+        // Unlisted local Flash-Next path defers RAM choice to engine auto admission.
+        let unlisted = try builder(fake, macGiB: 128).buildServeCommand(
+            configuration: MTPLXAppConfiguration(
+                executablePath: fake.path,
+                model: "/Volumes/models/custom-qwen3.8-flash-next",
+                ngramTableMode: "gpu"
+            ),
+            target: .pi
+        )
+        XCTAssertEqual(value("--ngram-table", in: unlisted.arguments), "auto")
     }
 
     // MARK: Adaptive depth policy

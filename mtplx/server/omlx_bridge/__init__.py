@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""oMLX-style OpenAI/OpenCode bridge primitives for MTPLX.
+"""OpenAI/OpenCode bridge primitives for MTPLX.
 
-This package deliberately mirrors the clean oMLX protocol shape: preserve the
+This package preserves the clean OpenAI-compatible protocol shape: keep the
 client transcript, let native Qwen tool formatting do the heavy lifting when it
 is available, suppress tool-control markup from visible streaming text, and
 parse generated tool calls at completion instead of cancelling the model mid

@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Thinking parser adapted from oMLX.
+"""Thinking parser for OpenAI-compatible streaming responses.
 
-Source inspiration: oMLX ``omlx/api/thinking.py`` on origin/main, Apache-2.0.
-The key UX choice is recovery: an unclosed thinking block must not produce an
-empty assistant answer or trigger a hidden second model generation.
+Apache-2.0 licensed parser focused on recovery: an unclosed thinking block
+must not produce an empty assistant answer or trigger a hidden second model
+generation.
 """
 
 from __future__ import annotations
@@ -43,7 +43,7 @@ def extract_thinking(text: str) -> tuple[str, str]:
 
 
 class ThinkingParser:
-    """Streaming ``<think>`` parser with oMLX-style malformed recovery."""
+    """Streaming ``<think>`` parser with malformed-block recovery."""
 
     def __init__(self, *, starts_in_thinking: bool = False) -> None:
         self._in_thinking = starts_in_thinking

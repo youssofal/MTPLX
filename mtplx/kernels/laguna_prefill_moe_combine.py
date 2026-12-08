@@ -29,10 +29,8 @@ over ``M = T`` tokens.  After the grouped gather-GEMM
     weighted reduce over top_k  ->  x routed_scaling (2.5)  ->  + shared expert
     ->  + residual
 
-Ported from the challenge's own decode routed-down + combine fusion (the
-"exact router reduction, routed scale, and BF16 residual add" path in
-``Sources/MLXFastModel/LagunaRuntimeModel.swift`` -- prefill there stayed on the
-stock separate ops), re-expressed prefill-shaped and for S-2.1's top-10 /
+Prefill variant of the decode routed-down + combine fusion (exact router
+reduction, routed scale, and BF16 residual add), shaped for S-2.1's top-10 /
 routed_scaling 2.5 / BF16 residual.
 
 Why the scale and residual live HERE (they are split off the stock router/decoder

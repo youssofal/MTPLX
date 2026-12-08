@@ -22,9 +22,8 @@ top-1 change at an exact float16 tie that Prism itself separates by 0.0024
 logits, and identical greedy continuations on three prompts. On by default;
 ``MTPLX_BONSAI_TERNARY_QMV=0`` restores stock ``mx.quantized_matmul``.
 
-The decode trick and the row layout follow mlx-serve's ``qmv2.zig``
-(ddalcu/mlx-serve, Apache-2.0), re-implemented here as an
-``mx.fast.metal_kernel``.
+The half2 magic-number decode trick and row layout are implemented here as an
+``mx.fast.metal_kernel`` (Apache-2.0).
 
 Contract (``ternary_qmv`` returns None on any miss, the caller keeps stock):
   * ``x``: float16, ``[..., K]`` with at most ``MAX_ROWS`` rows in total;

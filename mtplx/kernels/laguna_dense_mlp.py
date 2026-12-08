@@ -1,9 +1,7 @@
 """Fused dense (layer-0) SwiGLU-QMV for the Laguna S-2.1 decode step.
 
-Ported from the mlx.fast **Laguna XS2.1** challenge's layer-0 dense-MLP fusion
-(``lagunaDenseGateUpSwiGLU`` + ``lagunaDenseDownResidual`` in
-``Sources/MLXFastModel/LagunaRuntimeModel.swift``) and *adapted* to Laguna
-S-2.1, which differs from the challenge in both geometry and quantization:
+Adapted from the **Laguna XS2.1** layer-0 dense-MLP two-dispatch fusion
+for Laguna S-2.1, which differs in both geometry and quantization:
 
     axis (hidden)       XS2.1 2048    ->  S2.1 3072
     dense intermediate  XS2.1 8192    ->  S2.1 12288

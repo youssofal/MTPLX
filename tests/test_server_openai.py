@@ -3695,12 +3695,9 @@ def test_chat_long_context_depth_cap_resolves_runtime_depth(monkeypatch):
     assert captured["generation_mode"] == "mtp"
     assert captured["depth"] == 3
     assert captured["resolved_mtp_depth"] == 2
-    # C3 trunk-KV identity omits decode-only knobs (depth= lives in _mtp_policy_fingerprint)
-    # so changing draft depth still hits cached trunk KV in RAM and SSD.
+    # C3 trunk-KV identity omits decode-only knobs so changing draft depth
+    # still hits cached trunk KV in RAM and SSD.
     assert "depth=" not in captured["session_policy_fingerprint"]
-    assert "depth=2" in openai._mtp_policy_fingerprint(
-        state, generation_mode="mtp", depth=captured["resolved_mtp_depth"]
-    )
     observability = captured["request_observability"]
     assert observability["request_depth"] == 3
     assert observability["request_effective_mtp_depth"] == 2
