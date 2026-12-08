@@ -112,12 +112,18 @@ def test_a_new_conversation_after_a_restart_is_left_alone(monkeypatch):
     assert result is None and outcome is None
 
 
-def test_other_families_never_read_the_bank_stream(monkeypatch):
+def test_other_families_recover_bank_stream_after_restart(monkeypatch):
     monkeypatch.setattr(oa, "_reasoning_history_scoped_active", lambda state: False)
     plain = SimpleNamespace(decode=InklingTokenizer().decode)  # no inkling_protocol
     banked = PREFIX + answer(model=True)
     result, outcome = _gate(_restarted(banked, tokenizer=plain), PREFIX + answer(model=False) + RESULT)
-    assert result is None and outcome is None
+    assert result is not None and outcome["applied"] is True
+    assert outcome["committed_source"] == "bank"
+    assert outcome["cp_spliced"] == 97 and outcome["cp_spliced"] > outcome["cp_raw"]
+    assert result[1][:97] == banked[:97] and result[1][-len(RESULT):] == RESULT
+    # Fail closed when the bank holds no stream for the restarted non-Inkling session.
+    result_empty, outcome_empty = _gate(_restarted((), tokenizer=plain), PREFIX + answer(model=False) + RESULT)
+    assert result_empty is None and outcome_empty is None
 
 
 def test_an_image_conversation_restored_after_a_restart_keeps_its_repair():
@@ -153,6 +159,12 @@ def test_an_image_conversation_restored_after_a_restart_keeps_its_repair():
     served, receipt = gate(InklingTokenizer())
     assert served is not None and receipt["canonicalized"] is True
     assert receipt["session_committed_tokens"] == len(held)
-    # Another family keeps today's rule: no registry stream, no crossing of an image.
-    served, receipt = gate(SimpleNamespace(decode=InklingTokenizer().decode))
+    # Non-Inkling families also recover their banked stream post-restart and pass the image gate.
+    plain = SimpleNamespace(decode=InklingTokenizer().decode)
+    served, receipt = gate(plain)
+    assert served is not None and receipt["canonicalized"] is True
+    assert receipt["session_committed_tokens"] == len(held)
+    # Without a banked stream, crossing an image still fails closed.
+    held.clear()
+    served, receipt = gate(plain)
     assert served is None and receipt["refused"] == "canonicalization_crossed_an_image_not_in_the_session"

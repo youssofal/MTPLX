@@ -8380,7 +8380,7 @@ def _vision_gate_canonicalization(
     served ids run along it, so with first_image_pad_position and
     cached_tokens one request line reads "held N, shares M, restored K".
     ``compared_stream`` is what the committed-reasoning gate filled in: the
-    stream it compared with when that was not the registry's (Inkling).
+    stream it compared with when that was not the registry's.
     """
 
     from mtplx.vision.splice import unkeyed_ids, vision_bank_key_ids
@@ -8391,9 +8391,7 @@ def _vision_gate_canonicalization(
         committed = tuple(compared_stream[0])
     elif session_id is not None and callable(peek):
         committed = tuple(getattr(peek(session_id), "committed_token_ids", ()) or ())
-    if not committed and getattr(
-        getattr(getattr(state, "runtime", None), "tokenizer", None), "inkling_protocol", False
-    ) is True:
+    if not committed:
         # The stream the gate compared with when the conversation was not in
         # the registry (_maybe_canonicalize_committed_reasoning).
         committed = _session_stream_from_bank(state, session_id, raw_keyed)
@@ -18109,7 +18107,7 @@ def _maybe_canonicalize_committed_reasoning(
     compared with the committed stream in that view, and the ids returned are
     in it (``_vision_gate_canonicalization`` decides what is served).
 
-    ``compared_stream`` (Inkling): a list this fills with the one stream the
+    ``compared_stream``: a list this fills with the one stream the
     gate compared the prompt with, when that is not simply the registry's
     (a stream from the bank after a restart, the banked branch a resent
     history continues, or a stream found by the prefix it shares when no
@@ -18168,7 +18166,7 @@ def _maybe_canonicalize_committed_reasoning(
     committed_source = "session"
     compare_ids: list[int] | None = None
     shared_others: list[tuple[int, ...]] = []
-    if not committed and getattr(state.runtime.tokenizer, "inkling_protocol", False) is True:
+    if not committed:
         # The conversation is not in the registry (the server restarted, or it
         # was evicted idle) but its entries may be in the bank. Without a
         # stream to compare with, the history the client resends leaves every
@@ -18180,11 +18178,11 @@ def _maybe_canonicalize_committed_reasoning(
             committed_source = "bank"
             if not committed:
                 # Nothing under this id either: a client that sends no session
-                # id (Hermes) is a new session to a registry that restarted or
-                # let it go idle, and a client that forks a conversation names
-                # a new one. The bank's streams that share the prompt into its
-                # first answer may hold it; their turns are served only where
-                # they say exactly what the client sent (strict below).
+                # id (e.g. anonymous multi-turn after restart) or forks under a
+                # new id may still match a banked stream sharing the prompt
+                # into its first finished assistant turn. Those streams are
+                # always spliced strictly (text-identical BPE re-expression
+                # only; no cross-session reasoning substitution).
                 shared = _shared_streams_from_bank(state, compare_ids)
                 if shared:
                     committed, shared_others = shared[0], shared[1:]
@@ -18201,7 +18199,7 @@ def _maybe_canonicalize_committed_reasoning(
         _declined("image_keying_failed", session_id=session_id)
         return None
     inkling = getattr(state.runtime.tokenizer, "inkling_protocol", False) is True
-    if inkling and compared_stream is not None:
+    if (inkling or committed_source != "session") and compared_stream is not None:
         compared_stream[:] = [tuple(committed)]
     cp_raw = common_prefix_len(compare_ids, committed)
     if cp_raw >= min(len(committed), len(compare_ids)):
@@ -18320,6 +18318,38 @@ def _maybe_canonicalize_committed_reasoning(
                     }
                 outcome.clear()
                 outcome.update(branch)
+        _record(template_observability)
+        _record(request_observability)
+        return spliced
+    if committed_source == "bank_prefix":
+        # Shared-prefix recovery without a matching session id: only perform
+        # strict text-identical BPE token splicing (never inject dropped
+        # reasoning across potentially distinct conversations).
+        spliced = _splice_prompt_onto_committed(
+            state, messages, compare_ids, committed, cp_raw, outcome
+        )
+        reach = int(outcome.get("cp_spliced") or cp_raw)
+        best_trial: dict[str, Any] | None = None
+        for stream in shared_others:
+            if stream == tuple(committed):
+                continue
+            cp_stream = int(common_prefix_len(compare_ids, stream))
+            trial: dict[str, Any] = {
+                "applied": False,
+                "cp_raw": cp_stream,
+                "committed_len": int(len(stream)),
+                "committed_source": "bank_prefix",
+            }
+            result = _splice_prompt_onto_committed(
+                state, messages, compare_ids, stream, cp_stream, trial
+            )
+            if result is not None and int(trial.get("cp_spliced") or 0) > reach:
+                spliced, reach, best_trial = result, int(trial["cp_spliced"]), trial
+                if compared_stream is not None:
+                    compared_stream[:] = [tuple(stream)]
+        if best_trial is not None:
+            outcome.clear()
+            outcome.update(best_trial)
         _record(template_observability)
         _record(request_observability)
         return spliced
@@ -18455,25 +18485,119 @@ def _session_streams_from_bank(
     ]
 
 
+def _find_token_subsequence(
+    haystack: Sequence[int],
+    needle: Sequence[int],
+    start: int = 0,
+) -> int:
+    """Return first index >= ``start`` where ``needle`` matches in ``haystack``, else -1."""
+    n_len = len(needle)
+    h_len = len(haystack)
+    if n_len == 0 or start < 0 or start + n_len > h_len:
+        return -1
+    first = int(needle[0])
+    limit = h_len - n_len + 1
+    pos = start
+    if isinstance(haystack, list):
+        while pos < limit:
+            try:
+                pos = haystack.index(first, pos, limit)
+            except ValueError:
+                return -1
+            if n_len == 1 or all(
+                int(haystack[pos + j]) == int(needle[j]) for j in range(1, n_len)
+            ):
+                return pos
+            pos += 1
+        return -1
+    while pos < limit:
+        if int(haystack[pos]) == first and (
+            n_len == 1
+            or all(int(haystack[pos + j]) == int(needle[j]) for j in range(1, n_len))
+        ):
+            return pos
+        pos += 1
+    return -1
+
+
+_NON_INKLING_ASSISTANT_MARKERS: tuple[tuple[str, str], ...] = (
+    ("<|im_start|>assistant\n", "<|im_end|>"),
+    ("<|im_start|>assistant", "<|im_end|>"),
+    ("<|turn>model\n", "<turn|>"),
+    ("<|turn>model", "<turn|>"),
+)
+
+
+def _encode_marker_ids(tokenizer: Any, marker: str) -> list[int]:
+    encode = getattr(tokenizer, "encode", None)
+    if not callable(encode):
+        return []
+    try:
+        ids = encode(marker, add_special_tokens=False)
+    except TypeError:
+        try:
+            ids = encode(marker)
+        except Exception:  # noqa: BLE001
+            return []
+    except Exception:  # noqa: BLE001
+        return []
+    if not isinstance(ids, (list, tuple)) or not ids:
+        return []
+    try:
+        return [int(x) for x in ids]
+    except (TypeError, ValueError):
+        return []
+
+
+def _non_inkling_answer_floor(
+    prompt_ids: Sequence[int],
+    tokenizer: Any,
+) -> int | None:
+    """Token index immediately after the first finished assistant turn header, or None.
+
+    Requires an explicit closing turn delimiter strictly after the opening header
+    so first-turn prompts (no completed assistant turn yet) never match another
+    conversation's banked stream.
+    """
+    prompt = prompt_ids if isinstance(prompt_ids, list) else [int(x) for x in prompt_ids]
+    if not prompt or tokenizer is None:
+        return None
+    for open_marker, close_marker in _NON_INKLING_ASSISTANT_MARKERS:
+        open_ids = _encode_marker_ids(tokenizer, open_marker)
+        close_ids = _encode_marker_ids(tokenizer, close_marker)
+        if not open_ids or not close_ids:
+            continue
+        open_pos = _find_token_subsequence(prompt, open_ids, 0)
+        if open_pos < 0:
+            continue
+        body_start = open_pos + len(open_ids)
+        close_pos = _find_token_subsequence(prompt, close_ids, body_start)
+        if close_pos >= body_start:
+            return body_start
+    return None
+
+
 def _shared_streams_from_bank(
     state: Any,
     prompt_ids: Sequence[int],
     limit: int = 4,
 ) -> list[tuple[int, ...]]:
     """The bank's stored entries of any conversation that share ``prompt_ids``
-    into its first answer (``SessionBank.shared_streams``, Inkling's dialect
-    marks where that answer starts): the streams the gate may compare a
-    resent history with when no stream is held under its conversation's id.
-    [] for a prompt whose history holds no finished answer, or when the bank
-    holds none."""
-    from mtplx.models.inkling.protocol import answer_floor
-
+    into its first finished assistant turn (``SessionBank.shared_streams``):
+    used when no stream is held under the conversation's own id. Returns [] for
+    a prompt with no finished assistant turn, or when the bank holds none."""
     bank = getattr(getattr(state, "sessions", None), "bank", None)
     lookup = getattr(bank, "shared_streams", None)
     model_path = getattr(getattr(state, "runtime", None), "model_path", None)
-    if not callable(lookup) or model_path is None:
+    tokenizer = getattr(getattr(state, "runtime", None), "tokenizer", None)
+    if not callable(lookup) or model_path is None or tokenizer is None:
         return []
-    floor = answer_floor(prompt_ids, state.runtime.tokenizer)
+    if getattr(tokenizer, "inkling_protocol", False) is True:
+        from mtplx.models.inkling.protocol import answer_floor
+
+        floor = answer_floor(prompt_ids, tokenizer)
+    else:
+        floor = _non_inkling_answer_floor(prompt_ids, tokenizer)
     if floor is None:
         return []
     return [
@@ -31447,13 +31571,11 @@ def _q8_nax_smode_identity_active(mode: Any) -> bool:
     try:
         from mtplx import nax_detect
         from mtplx.engine.contracts import ComputeMode
-        from mtplx.kernels import nax_q8_matmul, qwen4_qproduct
+        from mtplx.kernels import nax_q8_matmul
 
         if mode == ComputeMode.LOSSLESS or nax_detect.gpu_family_fallback_forced():
             return False
         if not nax_detect.nax_available():
-            return False
-        if not qwen4_qproduct.qwen4_qproduct_enabled():
             return False
         raw = os.environ.get(nax_q8_matmul.ENV_SMODE_ENABLE)
         return not (raw is not None and raw.strip().lower() in nax_q8_matmul._DISABLE_TOKENS)
@@ -32830,6 +32952,144 @@ def _compute_stage_native_metrics(
     }
 
 
+_UINT32_MAX = 0xFFFFFFFF
+
+
+def _sum_site_report_dispatches(
+    reports: Sequence[tuple[str, Mapping[str, Any]]],
+) -> dict[str, Any]:
+    total_launches = 0
+    total_custom = 0
+    total_mlx = 0
+    total_cbs = 0
+    per_site: dict[str, dict[str, Any]] = {}
+    for fallback_name, rep in reports:
+        if not isinstance(rep, Mapping):
+            continue
+        native = max(0, int(rep.get("native") or rep.get("native_calls") or 0))
+        if rep.get("launches_total") is not None:
+            launches = max(0, int(rep.get("launches_total") or 0))
+        elif native > 0 and rep.get("launches_per_run") is not None:
+            launches = max(0, int(round(float(rep["launches_per_run"]) * native)))
+        else:
+            launches = 0
+        if rep.get("command_buffers_total") is not None:
+            cbs = max(0, int(rep.get("command_buffers_total") or 0))
+        elif native > 0 and rep.get("command_buffers_per_run") is not None:
+            cbs = max(0, int(round(float(rep["command_buffers_per_run"]) * native)))
+        else:
+            cbs = 0
+        if rep.get("custom_launches_total") is not None:
+            custom = max(0, min(launches, int(rep.get("custom_launches_total") or 0)))
+        else:
+            custom = 0
+        mlx_rec = (
+            max(0, int(rep.get("mlx_recorded_launches_total") or 0))
+            if rep.get("mlx_recorded_launches_total") is not None
+            else max(0, launches - custom)
+        )
+        if launches <= 0 and cbs <= 0:
+            continue
+        sname = str(rep.get("site") or fallback_name or "unknown")
+        total_launches += launches
+        total_custom += custom
+        total_mlx += mlx_rec
+        total_cbs += cbs
+        entry: dict[str, Any] = {
+            "native_runs": native,
+            "launches": launches,
+            "custom_launches": custom,
+            "mlx_recorded_launches": mlx_rec,
+            "command_buffers": cbs,
+        }
+        if native > 0:
+            entry["launches_per_run"] = round(launches / native, 2)
+            entry["command_buffers_per_run"] = round(cbs / native, 2)
+        per_site[sname] = entry
+    return {
+        "native_program_launches": total_launches,
+        "custom_metal_dispatches": total_custom,
+        "mlx_recorded_dispatches": total_mlx,
+        "native_command_buffers": total_cbs,
+        "native_site_dispatches": per_site,
+    }
+
+
+def _extract_dispatch_receipt_metrics(
+    stats: Mapping[str, Any] | None,
+    native_health: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Extract real recorded Metal launch & command-buffer counts for receipts."""
+    if isinstance(stats, Mapping):
+        v3r = stats.get("v3_runtime_receipt")
+        v3_map = v3r if isinstance(v3r, Mapping) else {}
+        explicit_keys = (
+            "native_program_launches",
+            "custom_metal_dispatches",
+            "mlx_recorded_dispatches",
+            "native_command_buffers",
+        )
+        src: Mapping[str, Any] | None = None
+        if any(int(stats.get(k) or 0) > 0 for k in explicit_keys):
+            src = stats
+        elif any(int(v3_map.get(k) or 0) > 0 for k in explicit_keys):
+            src = v3_map
+        if src is not None:
+            custom = max(0, int(src.get("custom_metal_dispatches") or 0))
+            mlx_rec = max(0, int(src.get("mlx_recorded_dispatches") or 0))
+            total_l = max(
+                custom + mlx_rec,
+                int(src.get("native_program_launches") or 0),
+            )
+            cbs = max(0, int(src.get("native_command_buffers") or 0))
+            per_site = src.get("native_site_dispatches")
+            py_x = max(0, int(stats.get("python_crossings") or v3_map.get("python_crossings") or 0))
+            return {
+                "native_program_launches": total_l,
+                "custom_metal_dispatches": custom,
+                "mlx_recorded_dispatches": mlx_rec,
+                "native_command_buffers": cbs,
+                "native_site_dispatches": dict(per_site) if isinstance(per_site, Mapping) else {},
+                "python_crossings": py_x,
+            }
+        # Derive from nested per-request site reports when direct totals were absent.
+        cv = stats.get("compiled_verify")
+        if not isinstance(cv, Mapping):
+            gb = stats.get("graphbank")
+            cv = gb.get("compiled_verify") if isinstance(gb, Mapping) else None
+        site_reps: list[tuple[str, Mapping[str, Any]]] = []
+        if isinstance(cv, Mapping):
+            for sname, sub in (
+                ("verify", cv.get("native_engine")),
+                ("qwen4.draft", (cv.get("qwen4_draft_program") or {}).get("native_engine") if isinstance(cv.get("qwen4_draft_program"), Mapping) else None),
+                ("draft", (cv.get("draft_program") or {}).get("native_engine") if isinstance(cv.get("draft_program"), Mapping) else None),
+                ("qwen4.round", (cv.get("qwen4_round") or {}).get("native_engine") if isinstance(cv.get("qwen4_round"), Mapping) else None),
+            ):
+                if isinstance(sub, Mapping):
+                    site_reps.append((sname, sub))
+        derived = _sum_site_report_dispatches(site_reps)
+        derived["python_crossings"] = max(0, int(stats.get("python_crossings") or 0))
+        return derived
+
+    if isinstance(native_health, Mapping):
+        sites_map = native_health.get("sites")
+        if isinstance(sites_map, Mapping):
+            derived = _sum_site_report_dispatches(
+                [(str(k), v) for k, v in sites_map.items() if isinstance(v, Mapping)]
+            )
+            derived["python_crossings"] = 0
+            return derived
+
+    return {
+        "native_program_launches": 0,
+        "custom_metal_dispatches": 0,
+        "mlx_recorded_dispatches": 0,
+        "native_command_buffers": 0,
+        "native_site_dispatches": {},
+        "python_crossings": 0,
+    }
+
+
 def _aggregate_native_round_counts(
     native_health: dict[str, Any] | None,
     *,
@@ -32960,6 +33220,7 @@ def build_runtime_receipt(
             if storage_adm is not None:
                 admitted_bytes = int(getattr(storage_adm, "total_projected_peak_bytes", 0) or 0)
 
+    dispatch_metrics = _extract_dispatch_receipt_metrics(stats, native_health)
     receipt_kwargs: dict[str, Any] = {
         "engine_active": engine_active,
         "engine_version": engine_version,
@@ -32978,6 +33239,15 @@ def build_runtime_receipt(
         "compile_count": int(stage_metrics["compile_count"]),
         "rerecord_count": int(stage_metrics["rerecord_count"]),
         "pipelines_created_while_serving": _pipelines_created_while_serving_count(),
+        "custom_metal_dispatches": min(
+            _UINT32_MAX, max(0, int(dispatch_metrics["custom_metal_dispatches"]))
+        ),
+        "mlx_recorded_dispatches": min(
+            _UINT32_MAX, max(0, int(dispatch_metrics["mlx_recorded_dispatches"]))
+        ),
+        "python_crossings": min(
+            _UINT32_MAX, max(0, int(dispatch_metrics["python_crossings"]))
+        ),
         "energy_source": energy_source,
         "energy_joules": energy_joules,
     }
@@ -33020,6 +33290,10 @@ def _overlay_honest_receipt_payload(
         state, resolved_mode=resolved_mode, stats=stats
     )
     served = _served_backends_list()
+    disp = _extract_dispatch_receipt_metrics(
+        stats,
+        _native_engine_health(state) if stats is None else None,
+    )
     out.update(
         {
             "prefill_native_steps": (
@@ -33036,6 +33310,15 @@ def _overlay_honest_receipt_payload(
             "verify_total_rounds": int(stage_metrics["verify_total_rounds"]),
             "verify_native_pct": stage_metrics["verify_native_pct"],
             "native_round_pct": stage_metrics["native_round_pct"],
+            "custom_metal_dispatches": int(disp["custom_metal_dispatches"]),
+            "mlx_recorded_dispatches": int(disp["mlx_recorded_dispatches"]),
+            "native_program_launches": int(disp["native_program_launches"]),
+            "native_command_buffers": int(disp["native_command_buffers"]),
+            **(
+                {"native_site_dispatches": dict(disp["native_site_dispatches"])}
+                if disp.get("native_site_dispatches")
+                else {}
+            ),
             "decline_counters": declines,
             "smode_runtime": smode_rt,
             "served_backends": served,
@@ -33188,6 +33471,16 @@ def _request_runtime_receipt_fields(
         "top_decline_reason": payload["top_decline_reason"],
         "pipelines_created_while_serving": payload["pipelines_created_while_serving"],
         "smode_pipelines_built": _smode_pipelines_built_count(payload["compute_mode"]),
+        "custom_metal_dispatches": int(payload.get("custom_metal_dispatches") or 0),
+        "mlx_recorded_dispatches": int(payload.get("mlx_recorded_dispatches") or 0),
+        "native_program_launches": int(payload.get("native_program_launches") or 0),
+        "native_command_buffers": int(payload.get("native_command_buffers") or 0),
+        **(
+            {"native_site_dispatches": dict(payload["native_site_dispatches"])}
+            if isinstance(payload.get("native_site_dispatches"), Mapping)
+            and payload["native_site_dispatches"]
+            else {}
+        ),
         "energy_source": payload["energy_source"],
         "energy_joules": payload["energy_joules"],
     }
@@ -46842,6 +47135,14 @@ def _run_generation_steps(
                 cancel_event=cancel_event,
             )
             _energy_start_source, _energy_start_j = detect_energy_telemetry()
+            _dispatch_start_snap: dict[str, Any] | None = None
+            if not stream_mode:
+                try:
+                    from mtplx.engine import sites as _engine_sites
+
+                    _dispatch_start_snap = _engine_sites.dispatch_totals()
+                except Exception:  # noqa: BLE001
+                    _dispatch_start_snap = None
             _capture_request_telemetry_baseline(
                 state,
                 _rt_rid,
@@ -47084,6 +47385,31 @@ def _run_generation_steps(
                 if _spec_val is not None:
                     stats[_spec_attr] = _spec_val
         _energy_end_source, _energy_end_j = detect_energy_telemetry()
+        if (
+            _dispatch_start_snap is not None
+            and int(stats.get("native_program_launches") or 0) <= 0
+        ):
+            try:
+                from mtplx.engine import sites as _engine_sites
+
+                _disp_delta = _engine_sites.delta_dispatch_totals(_dispatch_start_snap)
+                if int(_disp_delta.get("native_program_launches") or 0) > 0:
+                    stats["custom_metal_dispatches"] = int(
+                        _disp_delta["custom_metal_dispatches"]
+                    )
+                    stats["mlx_recorded_dispatches"] = int(
+                        _disp_delta["mlx_recorded_dispatches"]
+                    )
+                    stats["native_program_launches"] = int(
+                        _disp_delta["native_program_launches"]
+                    )
+                    stats["native_command_buffers"] = int(
+                        _disp_delta["native_command_buffers"]
+                    )
+                    if _disp_delta.get("per_site"):
+                        stats["native_site_dispatches"] = dict(_disp_delta["per_site"])
+            except Exception:  # noqa: BLE001
+                pass
         if (
             _energy_start_j is not None
             and _energy_end_j is not None
@@ -47685,6 +48011,80 @@ def _run_sealed_warmup(
     return last_gen, sealed, native_cnt, attempts
 
 
+def _prewarm_qwen4_draft_for_state(
+    state: Any,
+    *,
+    cancel_event: Any | None = None,
+) -> dict[str, Any]:
+    """Pre-seal Lossless ``qwen4.draft`` programs across ``adv_rows`` and coarse QSA buckets."""
+    runtime = getattr(state, "runtime", None)
+    args = getattr(state, "args", None)
+    if runtime is None or args is None or not getattr(runtime, "mtp_enabled", False):
+        return {"ran": False, "reason": "mtp_disabled"}
+    gen_mode = str(getattr(args, "generation_mode", "mtp") or "mtp").strip().lower()
+    if gen_mode == "ar":
+        return {"ran": False, "reason": "ar_mode"}
+    spec_flag = (
+        str(getattr(args, "speculation", "auto") or "auto")
+        .strip()
+        .lower()
+        .replace("_", "-")
+    )
+    if spec_flag in ("off", "block-drafter"):
+        return {"ran": False, "reason": f"speculation_{spec_flag}"}
+    bd_cache = getattr(runtime, "_mtplx_block_drafter_cache", None)
+    bd_cache_loaded = isinstance(bd_cache, Mapping) and any(
+        v is not None for v in bd_cache.values()
+    )
+    d2_status = getattr(runtime, "dflash2_status", None)
+    d2_active = (
+        isinstance(d2_status, Mapping) and d2_status.get("enabled") is True
+    ) or (
+        getattr(runtime, "dflash2", None) is not None
+        and not (isinstance(d2_status, Mapping) and d2_status.get("enabled") is False)
+    )
+    if spec_flag == "auto" and (
+        getattr(runtime, "block_drafter", None) is not None
+        or bd_cache_loaded
+        or d2_active
+        or getattr(state, "block_drafter_active", False)
+    ):
+        return {"ran": False, "reason": "block_drafter_active"}
+    raw_depth = getattr(args, "depth", None)
+    depth = max(1, int(2 if raw_depth is None else raw_depth))
+    raw_temp = getattr(args, "temperature", None)
+    raw_top_p = getattr(args, "top_p", None)
+    raw_top_k = getattr(args, "top_k", None)
+    sampler = SamplerConfig(
+        temperature=1.0 if raw_temp is None else float(raw_temp),
+        top_p=0.95 if raw_top_p is None else float(raw_top_p),
+        top_k=20 if raw_top_k is None else int(raw_top_k),
+    )
+    caps = getattr(state, "metal_memory_caps", None)
+    mem_budget = int(caps.get("memory_limit_bytes") or 0) if isinstance(caps, Mapping) else None
+    from mtplx.generation import prewarm_qwen4_draft_programs
+
+    lock = getattr(state, "lock", None)
+    if lock is not None and hasattr(lock, "__enter__") and hasattr(lock, "__exit__"):
+        with lock:
+            return prewarm_qwen4_draft_programs(
+                runtime,
+                sampler=sampler,
+                depth=depth,
+                context_window=int(getattr(state, "context_window", 0) or 0) or None,
+                memory_budget_bytes=mem_budget,
+                cancel_event=cancel_event,
+            )
+    return prewarm_qwen4_draft_programs(
+        runtime,
+        sampler=sampler,
+        depth=depth,
+        context_window=int(getattr(state, "context_window", 0) or 0) or None,
+        memory_budget_bytes=mem_budget,
+        cancel_event=cancel_event,
+    )
+
+
 class _BackgroundWarmup:
     """Silent post-ready warming plan executed on the idle model lane.
 
@@ -47728,6 +48128,7 @@ class _BackgroundWarmup:
         self.resubmits = 0
         self.started_at_s: float | None = None
         self.finished_at_s: float | None = None
+        self._draft_prewarm_done = False
         self._publish()
 
     def snapshot(self) -> dict[str, Any]:
@@ -47862,29 +48263,54 @@ class _BackgroundWarmup:
         self._publish()
         started = time.perf_counter()
         yielded = False
-        try:
-            ctx_tokens = int(step["context"])
-            generated, sealed, native_cnt, attempts = _run_sealed_warmup(
-                lambda tok_budget, attempt_idx: self._ladder_generation(
-                    ctx_tokens,
-                    max_tokens=tok_budget,
-                    seed=attempt_idx,
-                ),
-                context_tokens=ctx_tokens,
-                require_draft=_receipt_requires_draft_stage(self.state, None),
-            )
-            tok_s = generated.get("tok_s")
-            if isinstance(tok_s, (int, float)):
-                step["tok_s"] = round(float(tok_s), 2)
-            step["attempts"] = attempts
-            step["native_rounds"] = native_cnt
-            step["sealed"] = sealed
-            step["state"] = "ok" if (sealed or ctx_tokens < 2048) else "incomplete"
-        except _StreamCancelled:
-            yielded = True
-        except BaseException as exc:
-            step["state"] = "failed"
-            step["error"] = f"{type(exc).__name__}: {exc}"
+        if index == 0 and not self._draft_prewarm_done:
+            try:
+                dp_res = _prewarm_qwen4_draft_for_state(
+                    self.state,
+                    cancel_event=_ForegroundYield(self.state),
+                )
+            except BaseException as exc:  # pragma: no cover - best-effort prewarm
+                dp_res = {"ran": False, "error": f"{type(exc).__name__}: {exc}"}
+            if dp_res.get("cancelled"):
+                yielded = True
+            else:
+                self._draft_prewarm_done = True
+                if dp_res.get("ran"):
+                    try:
+                        self._status_host["draft_prewarm"] = dict(dp_res)
+                    except BaseException:
+                        pass
+                    try:
+                        _safe_stdout_print(
+                            "[mtplx] qwen4.draft prewarm "
+                            + json.dumps(dp_res, ensure_ascii=False)
+                        )
+                    except BaseException:
+                        pass
+        if not yielded:
+            try:
+                ctx_tokens = int(step["context"])
+                generated, sealed, native_cnt, attempts = _run_sealed_warmup(
+                    lambda tok_budget, attempt_idx: self._ladder_generation(
+                        ctx_tokens,
+                        max_tokens=tok_budget,
+                        seed=attempt_idx,
+                    ),
+                    context_tokens=ctx_tokens,
+                    require_draft=_receipt_requires_draft_stage(self.state, None),
+                )
+                tok_s = generated.get("tok_s")
+                if isinstance(tok_s, (int, float)):
+                    step["tok_s"] = round(float(tok_s), 2)
+                step["attempts"] = attempts
+                step["native_rounds"] = native_cnt
+                step["sealed"] = sealed
+                step["state"] = "ok" if (sealed or ctx_tokens < 2048) else "incomplete"
+            except _StreamCancelled:
+                yielded = True
+            except BaseException as exc:
+                step["state"] = "failed"
+                step["error"] = f"{type(exc).__name__}: {exc}"
         step["elapsed_s"] = round(
             float(step.get("elapsed_s") or 0.0) + time.perf_counter() - started, 3
         )
@@ -48172,6 +48598,13 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
                 # shape classes beyond the tiny prompt are compiled at startup,
                 # not on the first user request. No session bank is passed, so
                 # nothing is stored.
+                dp_res = _submit_foreground_model_work(
+                    state,
+                    lambda: _prewarm_qwen4_draft_for_state(state),
+                    batch_key="startup.warmup_draft_prewarm",
+                ).result()
+                if isinstance(dp_res, dict) and dp_res.get("ran"):
+                    extended["draft_prewarm"] = dp_res
                 repeats = max(1, (2560 // max(1, len(prompt_ids))) + 1)
                 long_ids = (list(prompt_ids) * repeats)[:2560]
                 gen, sealed, native_cnt, attempts = _run_sealed_warmup(

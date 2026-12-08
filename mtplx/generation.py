@@ -11449,11 +11449,380 @@ def _snap_context_copy_block_to_ladder(
 
 _GDN_WIDE_COUNTER_KEYS: tuple[str, ...] = (
     "calls",
+    "wy_calls",
     "checks",
     "check_failures",
     "fallbacks",
     "unchecked_calls",
 )
+
+
+_DEFAULT_QWEN4_DRAFT_PREWARM_BUCKETS: tuple[int, ...] = (
+    1024,
+    2048,
+    4096,
+    8192,
+    16384,
+    24576,
+    32768,
+    40960,
+)
+_QWEN4_DRAFT_PREWARM_DISABLE = frozenset({"0", "false", "no", "off", "none"})
+
+
+def _parse_qwen4_draft_prewarm_buckets(
+    raw: str | None = None,
+    *,
+    context_window: int | None = None,
+) -> list[int]:
+    """Resolve QSA capacity buckets for background ``qwen4.draft`` prewarming."""
+    text = os.environ.get("MTPLX_WARMUP_DRAFT_BUCKETS") if raw is None else raw
+    if text is None:
+        buckets = list(_DEFAULT_QWEN4_DRAFT_PREWARM_BUCKETS)
+    else:
+        stripped = str(text).strip().lower()
+        if not stripped or stripped in _QWEN4_DRAFT_PREWARM_DISABLE:
+            return []
+        buckets = []
+        for part in stripped.split(","):
+            token = part.strip()
+            if not token:
+                continue
+            try:
+                val = int(token)
+            except ValueError:
+                continue
+            if val >= 256 and val not in buckets:
+                buckets.append(val)
+    if context_window is not None and int(context_window) > 0:
+        win = int(context_window)
+        buckets = [b for b in buckets if b <= max(win, 1024)]
+    return sorted(buckets)
+
+
+def _estimate_mtp_qsa_bucket_bytes(layers: Sequence[Any], cap: int, dtype_bytes: int) -> int:
+    """Estimate bytes of a temporary synthetic MTP ``QSACache`` at capacity ``cap``."""
+    total = 0
+    bpe = max(1, int(dtype_bytes))
+    for layer in layers:
+        attn = getattr(layer, "self_attn", None)
+        idx = getattr(attn, "indexer", None)
+        if attn is None or idx is None:
+            continue
+        n_kv = max(1, int(getattr(attn, "n_kv_heads", 1) or 1))
+        h_dim = max(1, int(getattr(attn, "head_dim", 128) or 128))
+        i_dim = max(1, int(getattr(idx, "head_dim", 64) or 64))
+        ratio = max(1, int(getattr(idx, "ratio", 4) or 4))
+        kv_bytes = 2 * n_kv * cap * h_dim * bpe
+        raw_bytes = cap * i_dim * bpe
+        pooled_bytes = max(1, cap // ratio) * i_dim * bpe
+        total += kv_bytes + raw_bytes + pooled_bytes
+    return total
+
+
+def _resolve_qwen4_mtp_widened_spec(prog: Any) -> tuple[int, mx.Dtype] | None:
+    """Inspect ``Qwen4DraftProgram`` MTP module for ``(widened_dim, activation_dtype)``."""
+    mtp = getattr(prog, "_mtp", None)
+    if mtp is None:
+        return None
+    if hasattr(mtp, "named_modules"):
+        for _mname, sub in mtp.named_modules():
+            hc_n = getattr(sub, "hc_count", None)
+            h_sz = getattr(sub, "hidden_size", None)
+            if hc_n and h_sz:
+                norm = getattr(sub, "hc_norm", None)
+                w = getattr(norm, "weight", None)
+                dt = getattr(w, "dtype", None)
+                if dt is None:
+                    dt = mx.float16
+                return int(hc_n) * int(h_sz), dt
+    text = getattr(prog, "_text", None)
+    args = getattr(text, "args", None) or getattr(text, "config", None)
+    h_sz = getattr(args, "hidden_size", None)
+    if h_sz:
+        hc_n = int(getattr(args, "hc_count", None) or getattr(args, "mhc_n", None) or 4)
+        layers = getattr(prog, "_layers", ()) or ()
+        dt = mx.float16
+        if layers:
+            for attr in ("input_layernorm", "post_attention_layernorm"):
+                w = getattr(getattr(layers[0], attr, None), "weight", None)
+                if w is not None and hasattr(w, "dtype"):
+                    dt = w.dtype
+                    break
+        return hc_n * int(h_sz), dt
+    return None
+
+
+def _default_draft_prewarm_budget_bytes(memory_budget_bytes: int | None = None) -> int:
+    """Keep temporary synthetic MTP prewarm cache modest on small Macs."""
+    budget = int(memory_budget_bytes or 0)
+    if budget <= 0:
+        try:
+            page_sz = int(os.sysconf("SC_PAGE_SIZE"))
+            pages = int(os.sysconf("SC_PHYS_PAGES"))
+            budget = page_sz * pages
+        except Exception:  # noqa: BLE001
+            budget = 0
+    if budget >= (32 << 30):
+        return 128 << 20
+    if budget >= (16 << 30):
+        return 32 << 20
+    return 8 << 20
+
+
+def prewarm_qwen4_draft_programs(
+    rt: Any,
+    *,
+    sampler: SamplerConfig,
+    depth: int = 2,
+    buckets: Sequence[int] | None = None,
+    context_window: int | None = None,
+    memory_budget_bytes: int | None = None,
+    include_vision_delta: bool = True,
+    include_tail_depth1: bool = True,
+    cancel_event: Any | None = None,
+    max_calls_per_key: int = 10,
+) -> dict[str, Any]:
+    """Seal ``ReplaySite("qwen4.draft")`` across ``adv_rows=0..depth`` and coarse QSA buckets.
+
+    Runs only the lightweight MTP draft layer on a temporary synthetic cache
+    (zero trunk prefill), walking every geometry through the full ``ReplaySite``
+    warm -> record -> seal -> bit-check lifecycle (including double bit-check
+    ``checks_left=2`` on copy-settled pairs) until ``native_used`` is True.
+    """
+    started = time.perf_counter()
+    depth_i = max(1, int(depth))
+    out: dict[str, Any] = {
+        "ran": False,
+        "depth": depth_i,
+        "buckets_warmed": [],
+        "buckets_skipped_budget": [],
+        "keys_live": 0,
+        "keys_total": 0,
+        "calls": 0,
+        "refused": 0,
+        "cancelled": False,
+        "elapsed_s": 0.0,
+    }
+    if rt is None or not getattr(rt, "mtp_enabled", False):
+        out["reason"] = "mtp_disabled"
+        return out
+    if not (_qwen4_draft_program.enabled() and _qwen4_draft_program.native_enabled()):
+        out["reason"] = "draft_program_disabled"
+        return out
+    if not hasattr(rt, "make_mtp_cache") or not callable(rt.make_mtp_cache):
+        out["reason"] = "no_make_mtp_cache"
+        return out
+    if buckets is None:
+        bucket_list = _parse_qwen4_draft_prewarm_buckets(context_window=context_window)
+    else:
+        bucket_list = sorted({int(b) for b in buckets if int(b) >= 256})
+    if not bucket_list:
+        out["reason"] = "no_buckets"
+        return out
+
+    sampled = float(getattr(sampler, "temperature", 0.0) or 0.0) > 0.0
+    chain_plan = None
+    try:
+        if sampled:
+            chain_plan, _sc_reason = _qwen4_sampled_chain.claim(rt, sampler)
+        progs: dict[int, Any] = {}
+        prog_main = _qwen4_draft_program.for_request(
+            rt,
+            depth=depth_i,
+            draft_sampler=sampler,
+            chain_plan=chain_plan,
+        )
+        if prog_main is None:
+            out["reason"] = "ineligible"
+            return out
+        progs[depth_i] = prog_main
+        if include_tail_depth1 and depth_i > 1:
+            prog_d1 = _qwen4_draft_program.for_request(
+                rt,
+                depth=1,
+                draft_sampler=sampler,
+                chain_plan=chain_plan,
+            )
+            if prog_d1 is not None:
+                progs[1] = prog_d1
+        spec = _resolve_qwen4_mtp_widened_spec(prog_main)
+        if spec is None:
+            out["reason"] = "no_widened_spec"
+            return out
+        widened_dim, act_dtype = spec
+        layers = tuple(getattr(prog_main, "_layers", ()) or ())
+        if not layers:
+            out["reason"] = "no_layers"
+            return out
+        dtype_bytes = 2 if act_dtype in (mx.float16, mx.bfloat16) else 4
+        max_bytes = _default_draft_prewarm_budget_bytes(memory_budget_bytes)
+        has_mrope = bool(
+            include_vision_delta
+            and any(
+                getattr(getattr(layer, "self_attn", None), "_mrope_axes", None) is not None
+                for layer in layers
+            )
+        )
+        site = _qwen4_draft_program.draft_site(rt)
+        if site.declined():
+            out["reason"] = f"site_declined:{site.last_decline}"
+            return out
+
+        def _cancelled() -> bool:
+            return cancel_event is not None and bool(cancel_event.is_set())
+
+        # Deterministic non-zero hidden pattern so RMSNorm never hits 0/0.
+        max_rows = depth_i + 1
+        base_vec = (
+            mx.sin(mx.arange(widened_dim, dtype=mx.float32) * 0.013) * 0.025 + 0.005
+        ).astype(act_dtype)
+        row_windows: dict[int, mx.array] = {}
+        for adv_rows in range(max_rows):
+            scales = mx.array(
+                [1.0 + 0.05 * r for r in range(adv_rows + 1)], dtype=act_dtype
+            ).reshape(1, adv_rows + 1, 1)
+            win = mx.contiguous(base_vec.reshape(1, 1, widened_dim) * scales)
+            row_windows[adv_rows] = win
+        mx.eval(*row_windows.values())
+
+        out["ran"] = True
+        cap_calls = max(2, int(max_calls_per_key))
+        ratios = [
+            max(1, int(getattr(getattr(layer.self_attn, "indexer", None), "ratio", 4) or 4))
+            for layer in layers
+        ]
+        step_ratio = ratios[0] if ratios else 4
+
+        for cap in bucket_list:
+            if _cancelled():
+                out["cancelled"] = True
+                break
+            est_bytes = _estimate_mtp_qsa_bucket_bytes(layers, cap, dtype_bytes)
+            if est_bytes > max_bytes:
+                out["buckets_skipped_budget"].append(int(cap))
+                continue
+            mtp_cache = rt.make_mtp_cache()
+            if not mtp_cache or len(mtp_cache) != len(layers):
+                break
+            bucket_live_any = False
+            try:
+                margin = max(16, (depth_i + max_rows + 4) * step_ratio)
+                raw_off = max(step_ratio, cap - margin)
+                base_offset = (raw_off // step_ratio) * step_ratio
+                rope_variants: tuple[int | None, ...] = (
+                    (None, 0) if (has_mrope and cap <= 4096) else (None,)
+                )
+                depth_variants = [depth_i] + ([1] if 1 in progs and 1 != depth_i else [])
+                for rd in rope_variants:
+                    for d_cur in depth_variants:
+                        if rd is not None and d_cur != depth_i:
+                            continue
+                        prog = progs[d_cur]
+                        for adv_rows in range(depth_i + 1):
+                            if _cancelled():
+                                out["cancelled"] = True
+                                break
+                            out["keys_total"] += 1
+                            win = row_windows[adv_rows]
+                            widened = win if adv_rows == 0 else win[:, -1:, :]
+                            adv_toks = tuple(10 + i for i in range(adv_rows)) if adv_rows > 0 else None
+                            tok_id = 42 + adv_rows
+                            for call_idx in range(cap_calls):
+                                if _cancelled():
+                                    out["cancelled"] = True
+                                    break
+                                # Alternate between two distinct interior offsets inside
+                                # the same bucket so bit-check verifies offset invariance.
+                                off = base_offset + (call_idx % 2) * step_ratio
+                                for ce, r_i in zip(mtp_cache, ratios):
+                                    ce.kv.offset = off
+                                    ce.pooled_len = off // r_i
+                                uniforms = (
+                                    [0.23 + 0.17 * ((call_idx + j) % 4) for j in range(d_cur)]
+                                    if sampled
+                                    else None
+                                )
+                                site.last_decline = ""
+                                res = prog.run_chain(
+                                    widened,
+                                    tok_id,
+                                    mtp_cache,
+                                    uniforms=uniforms,
+                                    committed=None,
+                                    rope_delta=rd,
+                                    advance_tokens=adv_toks,
+                                    hidden_window=win if adv_rows > 0 else None,
+                                )
+                                out["calls"] += 1
+                                if res is None:
+                                    break
+                                if res.native_used:
+                                    out["keys_live"] += 1
+                                    bucket_live_any = True
+                                    break
+                                last_dec = str(getattr(site, "last_decline", "") or "")
+                                if last_dec.startswith("refused:"):
+                                    out["refused"] += 1
+                                    break
+                                if last_dec in ("disabled", "unavailable", "record_only"):
+                                    break
+                        if out["cancelled"]:
+                            break
+                    if out["cancelled"]:
+                        break
+            finally:
+                del mtp_cache
+                try:
+                    mx.clear_cache()
+                except Exception:  # noqa: BLE001
+                    pass
+            if bucket_live_any:
+                out["buckets_warmed"].append(int(cap))
+    except Exception as exc:  # noqa: BLE001 - prewarm never breaks serving
+        out["error"] = f"{type(exc).__name__}: {str(exc)[:180]}"
+    finally:
+        if chain_plan is not None:
+            try:
+                _qwen4_sampled_chain.release(chain_plan)
+            except Exception:  # noqa: BLE001
+                pass
+        out["elapsed_s"] = round(time.perf_counter() - started, 4)
+    return out
+
+
+def _snapshot_site_dispatch_totals() -> dict[str, Any]:
+    """Snapshot lifetime ``ReplaySite`` dispatch/CB counters across active sites."""
+    try:
+        from .engine import sites as _engine_sites
+
+        return _engine_sites.dispatch_totals()
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _attach_dispatch_totals_to_output(
+    out_obj: Any,
+    before: Mapping[str, Any],
+) -> None:
+    """Attach per-request native launch/CB deltas onto a ``GenerationOutput``."""
+    if out_obj is None or not before:
+        return
+    try:
+        from .engine import sites as _engine_sites
+
+        delta = _engine_sites.delta_dispatch_totals(before)
+    except Exception:  # noqa: BLE001
+        return
+    stats_obj = getattr(out_obj, "stats", None)
+    receipt = getattr(stats_obj, "v3_runtime_receipt", None)
+    if isinstance(receipt, dict):
+        receipt["custom_metal_dispatches"] = int(delta.get("custom_metal_dispatches", 0))
+        receipt["mlx_recorded_dispatches"] = int(delta.get("mlx_recorded_dispatches", 0))
+        receipt["native_program_launches"] = int(delta.get("native_program_launches", 0))
+        receipt["native_command_buffers"] = int(delta.get("native_command_buffers", 0))
+        if delta.get("per_site"):
+            receipt["native_site_dispatches"] = dict(delta["per_site"])
 
 
 def _snapshot_gdn_wide_recurrence() -> dict[str, int]:
@@ -15001,6 +15370,7 @@ def generate_ar(
         if _resolved_compute_mode != _V3ComputeMode.LOSSLESS
         else None
     )
+    _ar_dispatch_before = _snapshot_site_dispatch_totals()
     _ar_block_draft_bypass: dict[str, str] = {}
     _block_draft_ar_out = _maybe_generate_block_draft(
         rt,
@@ -15034,6 +15404,7 @@ def generate_ar(
         bypass_out=_ar_block_draft_bypass,
     )
     if _block_draft_ar_out is not None:
+        _attach_dispatch_totals_to_output(_block_draft_ar_out, _ar_dispatch_before)
         return _block_draft_ar_out
     counter_start = _runtime_counter_snapshot(rt)
     _ar_gdn_wide_before = _snapshot_gdn_wide_recurrence()
@@ -16689,6 +17060,7 @@ def generate_mtpk(
         if _resolved_compute_mode != _V3ComputeMode.LOSSLESS
         else None
     )
+    _mtp_dispatch_before = _snapshot_site_dispatch_totals()
     _mtp_block_draft_bypass: dict[str, str] = {}
     _block_draft_mtp_out = _maybe_generate_block_draft(
         rt,
@@ -16722,6 +17094,7 @@ def generate_mtpk(
         bypass_out=_mtp_block_draft_bypass,
     )
     if _block_draft_mtp_out is not None:
+        _attach_dispatch_totals_to_output(_block_draft_mtp_out, _mtp_dispatch_before)
         return _block_draft_mtp_out
     # FR-Spec legacy lane (2026-08-25): when the pruned draft head is swapped
     # in globally (MTPLX_FRSPEC_LEGACY), sampled draft ids are LOCAL rows of
@@ -25960,11 +26333,27 @@ def generate_mtpk(
         lane="mtpk",
     )
     _executed_spec_mode = "mtp" if getattr(rt, "mtp_enabled", True) else "ar"
+    _mtp_dispatch_delta: dict[str, Any] = {}
+    try:
+        from .engine import sites as _engine_sites
+
+        _mtp_dispatch_delta = _engine_sites.delta_dispatch_totals(_mtp_dispatch_before)
+    except Exception:  # noqa: BLE001
+        _mtp_dispatch_delta = {}
     _v3_runtime_receipt: dict[str, object] = {
         "compute_mode": _compute_mode_label(_resolved_compute_mode),
         "requested_speculation_mode": _resolved_speculation_mode,
         "executed_speculation_mode": _executed_spec_mode,
         **_v3_cov_dict,
+        "custom_metal_dispatches": int(_mtp_dispatch_delta.get("custom_metal_dispatches", 0)),
+        "mlx_recorded_dispatches": int(_mtp_dispatch_delta.get("mlx_recorded_dispatches", 0)),
+        "native_program_launches": int(_mtp_dispatch_delta.get("native_program_launches", 0)),
+        "native_command_buffers": int(_mtp_dispatch_delta.get("native_command_buffers", 0)),
+        **(
+            {"native_site_dispatches": dict(_mtp_dispatch_delta["per_site"])}
+            if _mtp_dispatch_delta.get("per_site")
+            else {}
+        ),
         "prefill_native_steps": _prefill_native_steps,
         "prefill_total_steps": _prefill_total_steps,
         "prefill_native_pct": _prefill_native_pct,

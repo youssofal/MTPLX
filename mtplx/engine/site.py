@@ -1533,12 +1533,13 @@ class _Geometry:
     evaluated (``ReplaySite.plan``): how often it was called, and the keys
     (the geometry at one input layout each) seen under it."""
 
-    __slots__ = ("calls", "entries", "fenced_run")
+    __slots__ = ("calls", "entries", "fenced_run", "family")
 
     def __init__(self) -> None:
         self.calls = 0
         self.entries: dict[Any, "_Entry"] = {}
         self.fenced_run = 0  # planned calls in a row that arrived at a fenced layout
+        self.family: Any = None
 
 
 class _Entry:
@@ -1547,7 +1548,8 @@ class _Entry:
     __slots__ = (
         "calls", "state", "program", "ir", "signature", "refused", "detail",
         "native_runs", "clobbered", "profiled", "digest", "check_blocked", "rechecks",
-        "owned_bytes", "rests", "rest_until", "kin", "cut_dispatches", "forward_routes", "checks_left",
+        "owned_bytes", "rests", "rest_until", "kin", "family", "cut_dispatches",
+        "custom_launches", "forward_routes", "checks_left",
     )
 
     def __init__(self, digest: str) -> None:
@@ -1562,6 +1564,7 @@ class _Entry:
         self.detail = ""
         self.native_runs = 0
         self.cut_dispatches: dict[str, int] = {}
+        self.custom_launches = 0
         self.forward_routes = None  # model bindings captured for this particular recorded graph
         self.clobbered: tuple[int, ...] = ()
         self.profiled = False
@@ -1572,6 +1575,7 @@ class _Entry:
         self.rests = 0  # times the recheck budget was spent and started over
         self.rest_until = 0  # the call count at which the key is recorded again
         self.kin: Any = None  # the step this key is one layout of (``begin``'s ``kin``)
+        self.family: Any = None  # caller family registered in ``plan`` for immediate live promotion
         # Bit checks still to pass before the program goes live: one, or two
         # for a program settled from recordings that differed by MLX copies.
         self.checks_left = 1
@@ -1795,6 +1799,7 @@ class ReplaySite:
             "verify_s": 0.0,
             "native_wall_s": 0.0,
             "launches": 0,
+            "custom_launches": 0,
             "cut_dispatches": {},
             "command_buffers": 0,
             "encode_ns": 0,
@@ -1897,6 +1902,22 @@ class ReplaySite:
             "programs_evicted": int(c["programs_evicted"]),
         }
 
+    def dispatch_counters(self) -> dict[str, int]:
+        """Lifetime native Metal dispatch and command-buffer counters."""
+        c = self.counters
+        launches = max(0, int(c.get("launches", 0) or 0))
+        custom = max(0, min(launches, int(c.get("custom_launches", 0) or 0)))
+        return {
+            "native_runs": max(0, int(c.get("native", 0) or 0)),
+            "launches": launches,
+            "custom_launches": custom,
+            "mlx_recorded_launches": max(0, launches - custom),
+            "command_buffers": max(0, int(c.get("command_buffers", 0) or 0)),
+            "encode_ns": max(0, int(c.get("encode_ns", 0) or 0)),
+            "gpu_ns": max(0, int(c.get("gpu_ns", 0) or 0)),
+            "cpu_ns": max(0, int(c.get("cpu_ns", 0) or 0)),
+        }
+
     def _say(self, topic: str, line: str, limit: int = 3) -> None:
         seen = self._logged.get(topic, 0)
         self._logged[topic] = seen + 1
@@ -1972,6 +1993,13 @@ class ReplaySite:
         if native:
             if cut_dispatches := delta("cut_dispatches"):
                 report["cut_dispatches"] = cut_dispatches
+            launches_delta = max(0, int(delta("launches")))
+            custom_delta = max(0, min(launches_delta, int(delta("custom_launches"))))
+            cb_delta = max(0, int(delta("command_buffers")))
+            report["launches_total"] = launches_delta
+            report["custom_launches_total"] = custom_delta
+            report["mlx_recorded_launches_total"] = max(0, launches_delta - custom_delta)
+            report["command_buffers_total"] = cb_delta
             for name in ("launches", "command_buffers"):
                 report[f"{name}_per_run"] = round(delta(name) / native, 2)
             for name in ("encode_ns", "gpu_ns", "cpu_ns"):
@@ -2123,6 +2151,8 @@ class ReplaySite:
             first = False
             self._geometries.move_to_end(geometry)
         known.calls += 1
+        if family is not None:
+            known.family = family
         if any(entry.state == "evicted" for entry in known.entries.values()):
             # An evicted program's key starts again, as a key never seen.
             known.entries = {k: e for k, e in known.entries.items() if e.state != "evicted"}
@@ -2130,11 +2160,7 @@ class ReplaySite:
         # layout the rounds after it arrive at.
         steady = [entry for entry in known.entries.values() if entry.state != "fenced"]
         if any(entry.state == "live" for entry in steady):
-            if family is not None:
-                self._live_families[family] = None
-                self._live_families.move_to_end(family)
-                while len(self._live_families) > _REMEMBERED_FAMILIES:
-                    self._live_families.popitem(last=False)
+            self._note_live_family(family)
             return True
         warm = self._warm_calls()
         if family is not None and family in self._live_families:
@@ -2280,6 +2306,8 @@ class ReplaySite:
             counters["keys_created"] += 1
             entry = _Entry(key_digest(key))
             entry.kin = geometry if kin is None else kin
+            if known is not None and known.family is not None:
+                entry.family = known.family
             self._entries[key] = entry
             self._trim_entries()
             entry.calls = 1
@@ -2928,8 +2956,12 @@ class ReplaySite:
         except Exception:  # noqa: BLE001 - times are a report, never a reason to fail a call
             last = None
         now = time.perf_counter()
+        run_launches = 0
+        run_cbs = 0
         if last:
-            for name in ("launches", "command_buffers", "encode_ns", "gpu_ns", "cpu_ns"):
+            run_launches = int(last.get("launches", 0) or 0)
+            run_cbs = int(last.get("command_buffers", 0) or 0)
+            for name in ("encode_ns", "gpu_ns", "cpu_ns"):
                 counters[name] += int(last.get(name, 0) or 0)
             counters["inputs_grown"] += int(last.get("grown", 0) or 0)
             counters["inputs_grown_bytes"] += int(last.get("grown_bytes", 0) or 0)
@@ -2942,6 +2974,15 @@ class ReplaySite:
                 max(0, int((started - entered) * 1e9)), inputs_ns,
                 max(0, int((now - started) * 1e9) - wall - inputs_ns),
             )
+        if run_launches <= 0 and (last is None or "launches" not in last) and entry.ir is not None:
+            run_launches = max(0, int(entry.ir.launches()))
+        if run_cbs <= 0 and run_launches > 0 and (last is None or "command_buffers" not in last):
+            split_n = int(getattr(entry.program, "split", 0) or 0)
+            run_cbs = 1 if split_n <= 0 else (run_launches + split_n - 1) // split_n
+        counters["launches"] += run_launches
+        counters["command_buffers"] += run_cbs
+        if run_launches > 0 and entry.custom_launches > 0:
+            counters["custom_launches"] += min(run_launches, int(entry.custom_launches))
         counters["native_wall_s"] += now - started
         ticket._started = entered
         ticket._returned = now
@@ -3070,6 +3111,7 @@ class ReplaySite:
         entry.state = "live"
         self.counters["programs_live"] += 1
         self._note_steady(entry)
+        self._note_live_family(entry.family)
         self._say(
             "live",
             f"program {entry.digest} live: {entry.ir.launches()} launches, "
@@ -3387,6 +3429,16 @@ class ReplaySite:
             return True
         return False
 
+    def _note_live_family(self, family: Any) -> None:
+        """Promote ``family`` into ``_live_families`` as soon as one geometry goes live."""
+
+        if family is None:
+            return
+        self._live_families[family] = None
+        self._live_families.move_to_end(family)
+        while len(self._live_families) > _REMEMBERED_FAMILIES:
+            self._live_families.popitem(last=False)
+
     def _note_steady(self, entry: _Entry) -> None:
         """A program went live: remember what it launches, for its step."""
 
@@ -3478,6 +3530,9 @@ class ReplaySite:
             from mtplx.kernels.launch_cuts import replay_counts
 
             entry.cut_dispatches = replay_counts(entry.ir.steps)
+            entry.custom_launches = sum(
+                1 for step in entry.ir.steps if (step.kernel_name or "").startswith("custom_kernel_")
+            )
             indirect = sum(step.indirect_grid is not None for step in entry.ir.steps)
             if indirect:
                 entry.cut_dispatches["indirect_dispatches"] = indirect

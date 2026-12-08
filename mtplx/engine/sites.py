@@ -261,6 +261,116 @@ def monotonic_totals(sites_iter: Iterable[ReplaySite] | None = None) -> dict[str
     return totals
 
 
+def dispatch_totals(sites_iter: Iterable[ReplaySite] | None = None) -> dict[str, Any]:
+    """Snapshot lifetime native dispatch and command-buffer counters across active sites."""
+    per_site: dict[str, dict[str, int]] = {}
+    total_runs = 0
+    total_launches = 0
+    total_custom = 0
+    total_mlx = 0
+    total_cbs = 0
+    for site in list(SITES if sites_iter is None else sites_iter):
+        fn = getattr(site, "dispatch_counters", None)
+        if callable(fn):
+            dc = fn()
+        else:
+            c = getattr(site, "counters", None) or {}
+            launches = max(0, int(c.get("launches", 0) or 0))
+            custom = max(0, min(launches, int(c.get("custom_launches", 0) or 0)))
+            dc = {
+                "native_runs": max(0, int(c.get("native", 0) or 0)),
+                "launches": launches,
+                "custom_launches": custom,
+                "mlx_recorded_launches": max(0, launches - custom),
+                "command_buffers": max(0, int(c.get("command_buffers", 0) or 0)),
+            }
+        runs = max(0, int(dc.get("native_runs", 0) or 0))
+        launches = max(0, int(dc.get("launches", 0) or 0))
+        custom = max(0, min(launches, int(dc.get("custom_launches", 0) or 0)))
+        mlx_rec = max(0, launches - custom)
+        cbs = max(0, int(dc.get("command_buffers", 0) or 0))
+        total_runs += runs
+        total_launches += launches
+        total_custom += custom
+        total_mlx += mlx_rec
+        total_cbs += cbs
+        sname = str(getattr(site, "name", "unknown") or "unknown")
+        bucket = per_site.setdefault(
+            sname,
+            {
+                "native_runs": 0,
+                "launches": 0,
+                "custom_launches": 0,
+                "mlx_recorded_launches": 0,
+                "command_buffers": 0,
+            },
+        )
+        bucket["native_runs"] += runs
+        bucket["launches"] += launches
+        bucket["custom_launches"] += custom
+        bucket["mlx_recorded_launches"] += mlx_rec
+        bucket["command_buffers"] += cbs
+    return {
+        "native_runs": total_runs,
+        "native_program_launches": total_launches,
+        "custom_metal_dispatches": total_custom,
+        "mlx_recorded_dispatches": total_mlx,
+        "native_command_buffers": total_cbs,
+        "per_site": per_site,
+    }
+
+
+def delta_dispatch_totals(
+    before: Mapping[str, Any] | None,
+    sites_iter: Iterable[ReplaySite] | None = None,
+) -> dict[str, Any]:
+    """Compute non-negative per-request delta across active ``ReplaySite`` counters."""
+    after = dispatch_totals(sites_iter)
+    if not isinstance(before, Mapping):
+        before = {}
+    before_sites = before.get("per_site") if isinstance(before.get("per_site"), Mapping) else {}
+    per_site: dict[str, dict[str, Any]] = {}
+    total_runs = 0
+    total_launches = 0
+    total_custom = 0
+    total_mlx = 0
+    total_cbs = 0
+    for sname, cur in sorted(after["per_site"].items()):
+        prev = before_sites.get(sname) if isinstance(before_sites.get(sname), Mapping) else {}
+        runs = max(0, int(cur.get("native_runs", 0)) - int(prev.get("native_runs", 0) or 0))
+        launches = max(0, int(cur.get("launches", 0)) - int(prev.get("launches", 0) or 0))
+        custom = max(0, int(cur.get("custom_launches", 0)) - int(prev.get("custom_launches", 0) or 0))
+        custom = min(custom, launches)
+        mlx_rec = max(0, launches - custom)
+        cbs = max(0, int(cur.get("command_buffers", 0)) - int(prev.get("command_buffers", 0) or 0))
+        if runs <= 0 and launches <= 0 and cbs <= 0:
+            continue
+        total_runs += runs
+        total_launches += launches
+        total_custom += custom
+        total_mlx += mlx_rec
+        total_cbs += cbs
+        entry: dict[str, Any] = {
+            "native_runs": runs,
+            "launches": launches,
+            "custom_launches": custom,
+            "mlx_recorded_launches": mlx_rec,
+            "command_buffers": cbs,
+        }
+        if runs > 0:
+            entry["launches_per_run"] = round(launches / runs, 2)
+            entry["command_buffers_per_run"] = round(cbs / runs, 2)
+        per_site[sname] = entry
+    return {
+        "native_runs": total_runs,
+        "native_program_launches": total_launches,
+        "custom_metal_dispatches": total_custom,
+        "mlx_recorded_dispatches": total_mlx,
+        "native_command_buffers": total_cbs,
+        "per_site": per_site,
+    }
+
+
 def _classify_site_stage(site_name: str) -> str | None:
     lowered = str(site_name or "").strip().lower()
     if "prefill" in lowered:
@@ -313,6 +423,10 @@ _OPTIONAL_SUM_INT_KEYS = (
     "copies_settled",
     "copies_settled_rechecked",
     "abandoned",
+    "launches_total",
+    "custom_launches_total",
+    "mlx_recorded_launches_total",
+    "command_buffers_total",
 )
 _WEIGHTED_PER_RUN_KEYS = (
     ("launches_per_run", 2),
@@ -581,6 +695,8 @@ __all__ = [
     "SITES",
     "aggregate_stage_counts",
     "commit_recurrent",
+    "delta_dispatch_totals",
+    "dispatch_totals",
     "model_arrays",
     "module_weights",
     "monotonic_totals",

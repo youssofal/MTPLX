@@ -432,7 +432,7 @@ def test_openai_power_reader_and_cache_identity_fixes(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     from mtplx import nax_detect
-    from mtplx.kernels import moe_staged_nax, qwen4_qproduct
+    from mtplx.kernels import moe_staged_nax, nax_q8_matmul
     from mtplx.server import openai as srv
 
     # 1. Live power reader computes delta watts without resetting cumulative sampler.
@@ -481,11 +481,11 @@ def test_openai_power_reader_and_cache_identity_fixes(
     monkeypatch.setenv(moe_staged_nax.ENV_MOE_STAGED_NAX, "0")
     assert srv._moe_staged_nax_smode_identity_active(ComputeMode.SMODE_STANDARD) is False
 
-    # 3. P1-6: qwen4_qproduct_enabled() defaults False when unset, True when =1.
-    monkeypatch.delenv(qwen4_qproduct.ENV_VAR, raising=False)
-    assert srv._q8_nax_smode_identity_active(ComputeMode.SMODE_STANDARD) is False
-    monkeypatch.setenv(qwen4_qproduct.ENV_VAR, "1")
+    # 3. _q8_nax_smode_identity_active defaults True when unset, False when disabled.
+    monkeypatch.delenv(nax_q8_matmul.ENV_SMODE_ENABLE, raising=False)
     assert srv._q8_nax_smode_identity_active(ComputeMode.SMODE_STANDARD) is True
+    monkeypatch.setenv(nax_q8_matmul.ENV_SMODE_ENABLE, "0")
+    assert srv._q8_nax_smode_identity_active(ComputeMode.SMODE_STANDARD) is False
 
     # 4. Silent except now increments counter and logs loud warning.
     monkeypatch.setattr(
