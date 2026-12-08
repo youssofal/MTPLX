@@ -2043,3 +2043,16 @@
 "Save and open Dashboard" = "保存してダッシュボードを開く";
 "Couldn't save your setup" = "設定を保存できませんでした";
 "Your model and tuning are kept, so nothing is downloaded again. Press the button below to save again." = "モデルとチューニングは保持されているため、再ダウンロードは発生しません。下のボタンを押してもう一度保存してください。";
+"S-Mode isn't available for this model." = "このモデルではSモードを利用できません。";
+"Download the faster drafter below to use S-Mode on this model." = "このモデルでSモードを使うには、下の高速ドラフターをダウンロードしてください。";
+"macOS thermal throttling active" = "macOS のサーマルスロットリングが作動中";
+"Apple thermal throttling (High Power still ON)" = "Apple サーマルスロットリング中（高出力はオンのまま）";
+"Storage (Default)" = "ストレージ（デフォルト）";
+"Streams the 12.8 GB n-gram table from SSD to save memory with near-RAM speed." = "12.8 GB の n-gram テーブルを SSD からストリーミングし、RAM に近い速度を保ちながらメモリを節約します。";
+"Saves about 12.8 GB of RAM when streamed from SSD." = "SSD からストリーミングすると RAM を約 12.8 GB 節約します。";
+"Runs the fans at full speed and turns on High Power Mode on AC and battery. macOS manages thermal limits on its own." = "ファンを最大速度で回し、電源接続時とバッテリー駆動時の両方で高出力モードを有効にします。温度制限は macOS が自動で管理します。";
+"GPU Die" = "GPU ダイ";
+"Peak Board" = "ボード最高温度";
+"Peak Board (%@)" = "ボード最高温度 (%@)";
+"Low" = "低";
+"High Power paused" = "高出力は一時停止中";

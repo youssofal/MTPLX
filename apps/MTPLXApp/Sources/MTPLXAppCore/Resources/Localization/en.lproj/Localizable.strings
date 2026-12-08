@@ -2043,3 +2043,16 @@
 "Save and open Dashboard" = "Save and open Dashboard";
 "Couldn't save your setup" = "Couldn't save your setup";
 "Your model and tuning are kept, so nothing is downloaded again. Press the button below to save again." = "Your model and tuning are kept, so nothing is downloaded again. Press the button below to save again.";
+"S-Mode isn't available for this model." = "S-Mode isn't available for this model.";
+"Download the faster drafter below to use S-Mode on this model." = "Download the faster drafter below to use S-Mode on this model.";
+"macOS thermal throttling active" = "macOS thermal throttling active";
+"Apple thermal throttling (High Power still ON)" = "Apple thermal throttling (High Power still ON)";
+"Storage (Default)" = "Storage (Default)";
+"Streams the 12.8 GB n-gram table from SSD to save memory with near-RAM speed." = "Streams the 12.8 GB n-gram table from SSD to save memory with near-RAM speed.";
+"Saves about 12.8 GB of RAM when streamed from SSD." = "Saves about 12.8 GB of RAM when streamed from SSD.";
+"Runs the fans at full speed and turns on High Power Mode on AC and battery. macOS manages thermal limits on its own." = "Runs the fans at full speed and turns on High Power Mode on AC and battery. macOS manages thermal limits on its own.";
+"GPU Die" = "GPU Die";
+"Peak Board" = "Peak Board";
+"Peak Board (%@)" = "Peak Board (%@)";
+"Low" = "Low";
+"High Power paused" = "High Power paused";

@@ -34,10 +34,10 @@ final class OverdriveSettingsTests: XCTestCase {
     func testAFullReportShowsTheClockTheLadderAndTheGuard() throws {
         let readout = try XCTUnwrap(OverdriveReadout(laptopStepDown))
         XCTAssertEqual(readout.clock, Format.integer(1070))
-        XCTAssertEqual(try XCTUnwrap(readout.clockFraction), (1070.4 - 880) / (1610 - 880), accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(readout.clockFraction), (1070.4 - 636) / (1610 - 636), accuracy: 1e-9)
 
         XCTAssertEqual(readout.rungs.map(\.rung), [.floor, .mid, .max], "lowest rung first")
-        XCTAssertEqual(readout.rungs.map(\.label), ["Floor", "Mid", "Max"])
+        XCTAssertEqual(readout.rungs.map(\.label), ["Low", "Mid", "Max"])
         XCTAssertEqual(readout.rungs.map(\.value), [Format.integer(880), Format.integer(1070), Format.integer(1610)])
         XCTAssertEqual(readout.rungs.map(\.active), [false, true, false], "the clock state the sample is in is lit")
 
@@ -82,9 +82,9 @@ final class OverdriveSettingsTests: XCTestCase {
         XCTAssertEqual(try guardState("inactive"), "Inactive")
         XCTAssertEqual(try guardState("normal"), "Nominal")
         XCTAssertEqual(try guardState("step_down_mid"), "Stepped down to Mid")
-        XCTAssertEqual(try guardState("step_down_floor"), "Stepped down to Floor")
+        XCTAssertEqual(try guardState("step_down_floor"), "Stepped down to Low")
         XCTAssertEqual(try guardState("emergency_released"), "Back on Apple's defaults")
-        XCTAssertEqual(try guardState("Step_Down_Floor"), "Stepped down to Floor", "whatever the case")
+        XCTAssertEqual(try guardState("Step_Down_Floor"), "Stepped down to Low", "whatever the case")
         // A state from a newer daemon is shown as written, never dropped.
         XCTAssertEqual(try guardState("sensor_fault_hold"), "sensor fault hold")
     }
@@ -140,7 +140,7 @@ final class OverdriveSettingsTests: XCTestCase {
     func testTheCardReadsInTheActiveLanguage() throws {
         L10n.activate(.german)
         let readout = try XCTUnwrap(OverdriveReadout(laptopStepDown))
-        XCTAssertEqual(readout.rungs.map(\.label), ["Untergrenze", "Mitte", "Max"])
+        XCTAssertEqual(readout.rungs.map(\.label), ["Niedrig", "Mitte", "Max"])
         XCTAssertEqual(readout.guardState, "Auf Mitte zurückgeschaltet")
         let unsupported = try XCTUnwrap(OverdriveReadout(OverdriveHealth(supported: false)))
         XCTAssertEqual(unsupported.unsupportedMessage, "Overdrive ist auf diesem Mac nicht verfügbar.")

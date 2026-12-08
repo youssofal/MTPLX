@@ -2043,3 +2043,16 @@
 "Save and open Dashboard" = "Enregistrer et ouvrir le tableau de bord";
 "Couldn't save your setup" = "Impossible d'enregistrer votre configuration";
 "Your model and tuning are kept, so nothing is downloaded again. Press the button below to save again." = "Votre modèle et le réglage sont conservés, rien n'est donc téléchargé à nouveau. Cliquez sur le bouton ci-dessous pour enregistrer à nouveau.";
+"S-Mode isn't available for this model." = "Le Mode S n'est pas disponible pour ce modèle.";
+"Download the faster drafter below to use S-Mode on this model." = "Téléchargez le drafter plus rapide ci-dessous pour utiliser le Mode S avec ce modèle.";
+"macOS thermal throttling active" = "Bridage thermique de macOS actif";
+"Apple thermal throttling (High Power still ON)" = "Bridage thermique d'Apple (Puissance élevée toujours ACTIVÉE)";
+"Storage (Default)" = "Stockage (par défaut)";
+"Streams the 12.8 GB n-gram table from SSD to save memory with near-RAM speed." = "Diffuse la table n-gram de 12,8 Go depuis le SSD pour économiser la mémoire à une vitesse proche de la RAM.";
+"Saves about 12.8 GB of RAM when streamed from SSD." = "Économise environ 12,8 Go de RAM en diffusion depuis le SSD.";
+"Runs the fans at full speed and turns on High Power Mode on AC and battery. macOS manages thermal limits on its own." = "Fait tourner les ventilateurs à pleine vitesse et active le mode Puissance élevée sur secteur et sur batterie. macOS gère lui-même les limites thermiques.";
+"GPU Die" = "Puce GPU";
+"Peak Board" = "Pic carte";
+"Peak Board (%@)" = "Pic carte (%@)";
+"Low" = "Bas";
+"High Power paused" = "Puissance élevée en pause";

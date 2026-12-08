@@ -1,0 +1,285 @@
+import Foundation
+import XCTest
+
+@testable import MTPLXAppCore
+
+/// W1-UI core contract tests:
+/// - S-Mode gating across all 38 official catalog packs (12 supported, 26 unsupported)
+/// - Local drafter auto-detection (`block_drafter/` and `drafter/`)
+/// - `SModeRuntimeHealth.namesBlockDrafter` matching `dflash2*` wire strings
+/// - Additive `OverdriveHealth` fields, `636 MHz` P3 bar floor, and CLTM vs paused states
+/// - `NgramTableMemoryHint.tableGigabytes == 12.80` with default `--ngram-table` kept at `auto`
+final class W1UISModeAndOverdriveCoreTests: XCTestCase {
+    private var scratch: URL!
+
+    override func setUpWithError() throws {
+        scratch = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mtplx-w1ui-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: scratch)
+    }
+
+    // MARK: - S-Mode eligibility across all 38 official catalog models
+
+    func testOfficialCatalogHas12SupportedAnd26UnsupportedSModeModels() {
+        let catalog = MTPLXModelOption.officialCatalog
+        XCTAssertEqual(catalog.count, 38, "expected 38 official catalog packs")
+
+        let supported = catalog.filter { MTPLXComputeMode.isSModeSupported(forFamily: $0.modelFamily) }
+        let unsupported = catalog.filter { !MTPLXComputeMode.isSModeSupported(forFamily: $0.modelFamily) }
+
+        XCTAssertEqual(supported.count, 12, "6 qwen4_moe + 6 inkling2")
+        XCTAssertEqual(unsupported.count, 26, "26 non-drafter official packs")
+        XCTAssertEqual(Set(supported.map(\.modelFamily)), [Qwen4Family.moe, "inkling2"])
+
+        for option in catalog {
+            let expected = option.modelFamily == Qwen4Family.moe || option.modelFamily == "inkling2"
+            XCTAssertEqual(
+                MTPLXComputeMode.isSModeSupported(forFamily: option.modelFamily),
+                expected,
+                "\(option.id) (\(option.modelFamily))"
+            )
+        }
+
+        // Explicitly spot-check founder-named models.
+        for id in [
+            "qwen36-35b-a3b-optimized-speed",
+            "qwen36-35b-a3b-optimized-speed-fp16",
+            "qwen36-35b-a3b-optimized-balance",
+            "qwen36-35b-a3b-optimized-balance-fp16",
+            "flash-next-bare-speed",
+            "qwen38-27b-optimized-speed",
+            "bonsai-2-27b-optimized-speed",
+            "qwen35-9b-optimized-speed",
+            "gemma4-optimized-speed",
+            "laguna-s21-oq4e",
+        ] {
+            let opt = catalog.first { $0.id == id }
+            XCTAssertNotNil(opt, "missing catalog id \(id)")
+            XCTAssertFalse(
+                MTPLXComputeMode.isSModeSupported(forFamily: opt!.modelFamily),
+                "\(id) must not advertise S-Mode"
+            )
+        }
+
+        for id in [
+            "qwen4-35b-a3b-bare-speed",
+            "qwen4-35b-a3b-optimized-speed",
+            "qwen4-35b-a3b-optimized-quality",
+            "qwen4-35b-a3b-bare-speed-fp16",
+            "qwen4-35b-a3b-optimized-speed-fp16",
+            "qwen4-35b-a3b-optimized-quality-fp16",
+            "inkling2-mini-bare-speed",
+            "inkling2-mini-optimized-speed-fp16",
+        ] {
+            let opt = catalog.first { $0.id == id }
+            XCTAssertNotNil(opt, "missing catalog id \(id)")
+            XCTAssertTrue(
+                MTPLXComputeMode.isSModeSupported(forFamily: opt!.modelFamily),
+                "\(id) must support S-Mode"
+            )
+        }
+    }
+
+    func testLocalAndOptionalDrafterFlagsEnableSModeAndIgnoreEmptyStubs() throws {
+        XCTAssertTrue(MTPLXComputeMode.isSModeSupported(forFamily: "qwen3_6", hasLocalDrafter: true))
+        XCTAssertTrue(MTPLXComputeMode.isSModeSupported(forFamily: "qwen3_6", hasOptionalDrafter: true))
+        XCTAssertTrue(MTPLXComputeMode.isSModeSupported(forFamily: "inkling2_loop"))
+        XCTAssertFalse(MTPLXComputeMode.isSModeSupported(forFamily: "qwen4"))
+
+        // Custom folder without drafter -> false.
+        let emptyPack = scratch.appendingPathComponent("custom-qwen36", isDirectory: true)
+        try FileManager.default.createDirectory(at: emptyPack, withIntermediateDirectories: true)
+        XCTAssertFalse(MTPLXComputeMode.hasLocalBlockDrafter(atModelPath: emptyPack.path))
+
+        // Zero-byte safetensors stub -> still false.
+        let stubDir = emptyPack.appendingPathComponent("block_drafter", isDirectory: true)
+        try FileManager.default.createDirectory(at: stubDir, withIntermediateDirectories: true)
+        let stubFile = stubDir.appendingPathComponent("model.safetensors")
+        try Data().write(to: stubFile)
+        XCTAssertFalse(MTPLXComputeMode.hasLocalBlockDrafter(atModelPath: emptyPack.path))
+
+        // Non-empty safetensors weight file -> true.
+        try Data([0x01, 0x02, 0x03]).write(to: stubFile)
+        XCTAssertTrue(MTPLXComputeMode.hasLocalBlockDrafter(atModelPath: emptyPack.path))
+
+        // `drafter/` subdir works too.
+        let altPack = scratch.appendingPathComponent("custom-alt", isDirectory: true)
+        let altDir = altPack.appendingPathComponent("drafter", isDirectory: true)
+        try FileManager.default.createDirectory(at: altDir, withIntermediateDirectories: true)
+        try Data([0x42]).write(to: altDir.appendingPathComponent("weights.safetensors"))
+        XCTAssertTrue(MTPLXComputeMode.hasLocalBlockDrafter(atModelPath: altPack.path))
+    }
+
+    func testEffectiveComputeModeClampsUnsupportedWithoutErasingSavedChoice() throws {
+        var config = MTPLXAppConfiguration(
+            executablePath: "/usr/bin/env",
+            model: "Youssofal/Qwen3.6-35B-A3B-MTPLX-Optimized-Speed",
+            computeMode: MTPLXComputeMode.smodeStandard.rawValue,
+            modelControlsMode: "advanced",
+            speculationMode: "block-drafter"
+        )
+        XCTAssertEqual(config.effectiveComputeMode(modelFamily: "qwen3_6"), .lossless)
+        XCTAssertEqual(config.effectiveComputeMode(modelFamily: Qwen4Family.moe), .smodeStandard)
+        XCTAssertEqual(config.effectiveSpeculationMode(modelFamily: "qwen3_6"), .auto)
+        XCTAssertEqual(config.effectiveSpeculationMode(modelFamily: Qwen4Family.moe), .blockDrafter)
+        XCTAssertEqual(config.computeMode, "smode_std", "saved preference stays intact")
+
+        let builder = MTPLXCommandBuilder(environment: [:])
+        let qwen36Cmd = try builder.buildServeCommand(configuration: config)
+        XCTAssertFalse(qwen36Cmd.arguments.contains("--s-mode"))
+        XCTAssertFalse(qwen36Cmd.arguments.contains("block-drafter"))
+
+        config.model = "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed"
+        let qwen4Cmd = try builder.buildServeCommand(configuration: config)
+        XCTAssertTrue(qwen4Cmd.arguments.contains("--s-mode"))
+        XCTAssertEqual(MTPLXCommandBuilder.flagValue("--speculation", in: qwen4Cmd.arguments), "block-drafter")
+    }
+
+    @MainActor
+    func testBackendStoreNeverEnablesSModeForUnsupportedModel() async throws {
+        let settingsURL = scratch.appendingPathComponent("settings.json")
+        let initial = MTPLXAppConfiguration(
+            model: "Youssofal/Qwen3.6-35B-A3B-MTPLX-Optimized-Speed",
+            computeMode: MTPLXComputeMode.lossless.rawValue
+        )
+        let store = MTPLXSettingsStore(settingsURL: settingsURL)
+        try store.save(initial)
+        let backend = MTPLXBackendStore(configuration: initial, settingsStore: store)
+
+        XCTAssertFalse(backend.isSModeSupportedForConfiguredModel)
+        XCTAssertEqual(backend.activeComputeMode, .lossless)
+
+        try await backend.setComputeMode(.smodeStandard)
+        XCTAssertEqual(backend.configuration.computeMode, MTPLXComputeMode.lossless.rawValue)
+        XCTAssertEqual(backend.activeComputeMode, .lossless)
+    }
+
+    // MARK: - Block drafter HUD name matching (`dflash2*`)
+
+    func testNamesBlockDrafterMatchesAllDFlash2VariantsAndRejectsMTP() {
+        for raw in [
+            "block-drafter",
+            "block_drafter",
+            "dflash2",
+            "dflash2-block-draft",
+            "dflash2_block_draft",
+            "dflash2-tree-verify",
+            "dflash2_tree_verify",
+            "DFLASH2_M16",
+            "  dflash2-block-draft \n",
+        ] {
+            XCTAssertTrue(SModeRuntimeHealth.namesBlockDrafter(raw), raw)
+        }
+        for raw in ["mtp", "ar", "off", "auto", "ngram", "", "   "] {
+            XCTAssertFalse(SModeRuntimeHealth.namesBlockDrafter(raw), raw)
+        }
+        XCTAssertFalse(SModeRuntimeHealth.namesBlockDrafter(nil))
+    }
+
+    func testSModeRuntimeDecodesSupportFlagsLeniently() throws {
+        let json = Data("""
+        {
+          "mode": "lossless",
+          "smode_supported": false,
+          "smode_unavailable_reason": "no_block_drafter",
+          "speculation_active": "dflash2_block_draft",
+          "block_size": 8
+        }
+        """.utf8)
+        let runtime = try JSONDecoder().decode(SModeRuntimeHealth.self, from: json)
+        XCTAssertEqual(runtime.smodeSupported, false)
+        XCTAssertEqual(runtime.smodeUnavailableReason, "no_block_drafter")
+        XCTAssertTrue(runtime.blockDrafterActive)
+        XCTAssertEqual(runtime.blockSize, 8)
+    }
+
+    // MARK: - Overdrive additive contract & 636 MHz P3 scaling
+
+    func testOverdriveHealthDecodesDualTempCLTMAndMinMHzAlias() throws {
+        let json = Data("""
+        {
+          "mode": "max",
+          "gpu_freq_mhz": 658,
+          "max_freq_mhz": 1620,
+          "mid_freq_mhz": 1278,
+          "floor_freq_mhz": 636,
+          "cltm_floor_freq_mhz": 636,
+          "min_freq_mhz": 338,
+          "gpu_temp_avg_c": 73.08,
+          "soc_hotspot_temp_c": 86.0,
+          "soc_hotspot_sensor": "TCMb",
+          "gpu_power_w": 7.16,
+          "live_powermode": 2,
+          "powermode_paused_by_guard": false,
+          "apple_cltm": true,
+          "gpu_cltm_clamped_pct": 94.0,
+          "gpu_cltm_pstate": "P3 \u{00B7} 636 MHz",
+          "thermal_guard_state": "cltm_clamped",
+          "recovery_countdown_s": 14.5
+        }
+        """.utf8)
+        let od = try JSONDecoder().decode(OverdriveHealth.self, from: json)
+        XCTAssertEqual(od.gpuTempAvgC, 73.08)
+        XCTAssertEqual(od.socHotspotTempC, 86.0)
+        XCTAssertEqual(od.socHotspotSensor, "TCMb")
+        XCTAssertEqual(od.gpuPowerW, 7.16)
+        XCTAssertEqual(od.livePowermode, 2)
+        XCTAssertEqual(od.powermodePausedByGuard, false)
+        XCTAssertEqual(od.appleCltm, true)
+        XCTAssertEqual(od.gpuCltmClampedPct, 94.0)
+        XCTAssertEqual(od.gpuCltmPState, "P3 \u{00B7} 636 MHz")
+        XCTAssertEqual(od.cltmFloorFreqMHz, 636)
+        XCTAssertEqual(od.minFreqMHz, 338)
+        XCTAssertEqual(od.recoveryRemainingS, 14.5)
+        XCTAssertFalse(od.isHighPowerPausedByGuard)
+        XCTAssertTrue(od.isAppleCLTMClamped(thermalPressureLevel: "heavy"))
+        XCTAssertTrue(od.isHighPowerActiveDuringCLTM)
+        XCTAssertEqual(od.guardLevel, .steppedDown)
+        XCTAssertEqual(
+            try XCTUnwrap(od.clockFraction),
+            (658.0 - 636.0) / (1620.0 - 636.0),
+            accuracy: 1e-9
+        )
+
+        // Verify `min_mhz` alias also decodes cleanly.
+        let aliasJSON = Data("""
+        {"mode": "max", "gpu_freq_mhz": 658, "max_freq_mhz": 1620, "min_mhz": 600}
+        """.utf8)
+        let alias = try JSONDecoder().decode(OverdriveHealth.self, from: aliasJSON)
+        XCTAssertEqual(alias.minFreqMHz, 600)
+        XCTAssertEqual(
+            try XCTUnwrap(alias.clockFraction),
+            (658.0 - 600.0) / (1620.0 - 600.0),
+            accuracy: 1e-9
+        )
+
+        // Verify `thermal_throttling_source: "apple_cltm"` (W1-OD wire key) activates CLTM state.
+        let srcJSON = Data("""
+        {
+          "mode": "max",
+          "thermal_guard_state": "active",
+          "thermal_throttling_source": "apple_cltm",
+          "powermode_paused_by_guard": false,
+          "high_power_mode_active": true
+        }
+        """.utf8)
+        let srcOD = try JSONDecoder().decode(OverdriveHealth.self, from: srcJSON)
+        XCTAssertEqual(srcOD.thermalThrottlingSource, "apple_cltm")
+        XCTAssertTrue(srcOD.isAppleCLTMClamped(thermalPressureLevel: nil))
+        XCTAssertTrue(srcOD.isHighPowerActiveDuringCLTM)
+
+        // Verify `active` guard state maps to `.nominal`.
+        XCTAssertEqual(OverdriveHealth(thermalGuardState: "active").guardLevel, .nominal)
+    }
+
+    func testNgramDefaultRemainsAutoUntilAtomicGateCommit() {
+        let cfg = MTPLXAppConfiguration()
+        XCTAssertEqual(cfg.ngramTableMode, MTPLXNgramTableMode.auto.rawValue)
+        XCTAssertEqual(MTPLXNgramTableMode.auto.cliArguments, [])
+        XCTAssertEqual(NgramTableMemoryHint.tableGigabytes, 12.80, accuracy: 1e-9)
+    }
+}

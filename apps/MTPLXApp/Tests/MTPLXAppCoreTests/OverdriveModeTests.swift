@@ -54,7 +54,7 @@ final class OverdriveModeTests: XCTestCase {
         )
         XCTAssertEqual(
             MTPLXOverdriveMode.max.help,
-            "Runs the fans at full speed and turns on High Power Mode on AC power. Steps back on its own if the Mac runs hot."
+            "Runs the fans at full speed and turns on High Power Mode on AC and battery. macOS manages thermal limits on its own."
         )
         // Fans and power only: no wording may say Overdrive sets the GPU's clock.
         for mode in MTPLXOverdriveMode.allCases {
@@ -328,7 +328,7 @@ final class OverdriveModeTests: XCTestCase {
         XCTAssertEqual(overdrive.thermalGuardDisplay, "step down mid")
         XCTAssertFalse(overdrive.isDesktopChassis)
         let fraction = try XCTUnwrap(overdrive.clockFraction)
-        XCTAssertEqual(fraction, (1070.5 - 880) / (1610 - 880), accuracy: 1e-9)
+        XCTAssertEqual(fraction, (1070.5 - 636) / (1610 - 636), accuracy: 1e-9)
     }
 
     func testAPartialReportLeavesTheRestNil() throws {
@@ -518,14 +518,25 @@ final class OverdriveModeTests: XCTestCase {
     }
 
     func testTheClockIsPlacedOnTheLadderAndClamped() throws {
-        func fraction(_ mhz: Double) -> Double? {
-            OverdriveHealth(gpuFreqMHz: mhz, maxFreqMHz: 1610, midFreqMHz: 1070, floorFreqMHz: 880).clockFraction
+        // Explicit hardware floor (cltm_floor_freq_mhz) anchors the bar.
+        func hwFraction(_ mhz: Double) -> Double? {
+            OverdriveHealth(
+                gpuFreqMHz: mhz, maxFreqMHz: 1620, midFreqMHz: 1278, floorFreqMHz: 796, cltmFloorFreqMHz: 636
+            ).clockFraction
         }
-        XCTAssertEqual(try XCTUnwrap(fraction(880)), 0, accuracy: 1e-9)
-        XCTAssertEqual(try XCTUnwrap(fraction(1610)), 1, accuracy: 1e-9)
-        XCTAssertEqual(try XCTUnwrap(fraction(1245)), 0.5, accuracy: 1e-9)
-        XCTAssertEqual(try XCTUnwrap(fraction(400)), 0, accuracy: 1e-9, "below the floor")
-        XCTAssertEqual(try XCTUnwrap(fraction(2000)), 1, accuracy: 1e-9, "above the top rung")
+        XCTAssertEqual(try XCTUnwrap(hwFraction(636)), 0, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(hwFraction(658)), (658 - 636) / (1620 - 636), accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(hwFraction(1620)), 1, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(hwFraction(400)), 0, accuracy: 1e-9, "below the P3 floor")
+        XCTAssertEqual(try XCTUnwrap(hwFraction(2000)), 1, accuracy: 1e-9, "above the top rung")
+
+        // Legacy 50% P-state floor (796 / 880 MHz) falls back to 636 MHz so 658 MHz renders inside the bar.
+        let legacy658 = try XCTUnwrap(
+            OverdriveHealth(gpuFreqMHz: 658, maxFreqMHz: 1620, floorFreqMHz: 796).clockFraction
+        )
+        XCTAssertEqual(legacy658, (658 - 636) / (1620 - 636), accuracy: 1e-9)
+        XCTAssertGreaterThan(legacy658, 0)
+
         // No span to place it on.
         XCTAssertNil(OverdriveHealth(gpuFreqMHz: 1000, maxFreqMHz: 1000, floorFreqMHz: 1000).clockFraction)
         XCTAssertNil(OverdriveHealth(maxFreqMHz: 1610, floorFreqMHz: 880).clockFraction)
@@ -567,7 +578,7 @@ final class OverdriveModeTests: XCTestCase {
         let keys = [
             "Apple's own cooling and power. Nothing is changed.",
             "Starts the fans early, at about 80%, so speed holds steadier on long runs.",
-            "Runs the fans at full speed and turns on High Power Mode on AC power. Steps back on its own if the Mac runs hot.",
+            "Runs the fans at full speed and turns on High Power Mode on AC and battery. macOS manages thermal limits on its own.",
             "Manage models",
             "Drag a row onto another to reorder, or use the arrows. Hidden models stay on disk.",
             "Show hidden models",

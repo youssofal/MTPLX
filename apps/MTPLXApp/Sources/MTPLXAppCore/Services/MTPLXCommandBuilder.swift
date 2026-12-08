@@ -319,10 +319,8 @@ public struct MTPLXCommandBuilder: Sendable {
         if let contextWindow = resolved.contextWindow, contextWindow > 0 {
             arguments.append(contentsOf: ["--context-window", String(contextWindow)])
         }
-        // Default sends nothing; S-Mode sends `--s-mode`.
-        arguments.append(
-            contentsOf: MTPLXComputeMode.normalized(configuration.computeMode).cliArguments
-        )
+        // Default (and models without S-Mode support) sends nothing; supported S-Mode sends `--s-mode`.
+        arguments.append(contentsOf: resolved.computeMode.cliArguments)
         // The model controls, each as its own flag so the app's launch
         // reads the way `mtplx serve` would be typed. Every one is absent
         // at its default: a Simple launch adds no flag here.
@@ -985,6 +983,7 @@ struct ResolvedDaemonArgs {
     /// The KV cache width this launch states, Off included; nil when it
     /// says nothing (Simple mode, or a model without the lane).
     let pagedKVQuantization: String?
+    let computeMode: MTPLXComputeMode
     let speculationMode: MTPLXSpeculationMode
     let attentionQuant: MTPLXAttentionQuant
     let ngramTableMode: MTPLXNgramTableMode
@@ -1192,8 +1191,18 @@ struct ResolvedDaemonArgs {
             adaptiveEVExplorationInterval = preset.adaptiveEVExplorationInterval
                 ?? (namesExpectedValue ? TargetPreset.expectedValueExplorationInterval : nil)
         }
+        let hasLocalDrafter = MTPLXComputeMode.hasLocalBlockDrafter(atModelPath: configuration.model)
+        computeMode = configuration.effectiveComputeMode(
+            modelFamily: modelFamily,
+            hasLocalDrafter: hasLocalDrafter
+        )
         pagedKVQuantization = configuration.effectiveKVQuant(modelFamily: modelFamily)
-        speculationMode = isAROnly ? .auto : configuration.effectiveSpeculationMode
+        speculationMode = isAROnly
+            ? .auto
+            : configuration.effectiveSpeculationMode(
+                modelFamily: modelFamily,
+                hasLocalDrafter: hasLocalDrafter
+            )
         attentionQuant = configuration.effectiveAttentionQuant(modelFamily: modelFamily)
         ngramTableMode = configuration.effectiveNgramTableMode(modelFamily: modelFamily)
         ngramPrewarm = configuration.effectiveNgramPrewarm(modelFamily: modelFamily)

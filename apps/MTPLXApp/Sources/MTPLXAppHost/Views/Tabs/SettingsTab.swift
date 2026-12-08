@@ -17,6 +17,7 @@ import AppKit
 private struct SettingsBackendSnapshot: Equatable {
     let configuration: MTPLXAppConfiguration
     let configuredModelFamily: String
+    let configuredModelHasLocalDrafter: Bool
     let daemonRunning: Bool
     /// The cooling tier the control shows, and whether a running engine
     /// still has to restart for Overdrive to match it.
@@ -49,12 +50,14 @@ private struct SettingsBackendSnapshot: Equatable {
     init(
         backend: MTPLXBackendStore,
         configuredModelFamily: String,
+        configuredModelHasLocalDrafter: Bool,
         configuredModelPackBytes: Int64,
         configuredModelRepoID: String,
         configuredModelFolder: String?
     ) {
         configuration = backend.configuration
         self.configuredModelFamily = configuredModelFamily
+        self.configuredModelHasLocalDrafter = configuredModelHasLocalDrafter
         self.configuredModelPackBytes = configuredModelPackBytes
         configuredModelCheck = backend.modelUpdates.checkRow(
             installedPath: configuredModelFolder,
@@ -99,6 +102,7 @@ private final class SettingsBackendProjection: ObservableObject {
     private var refreshPending = false
     private var familyModel: String
     private var configuredModelFamily: String
+    private var configuredModelHasLocalDrafter: Bool
     private var configuredModelPackBytes: Int64
     /// The configured model's Hugging Face repo, looked up once per model:
     /// the name the engine's check rows are matched by.
@@ -115,15 +119,18 @@ private final class SettingsBackendProjection: ObservableObject {
         let packBytes = option?.sizeBytes ?? 0
         let repoID = option?.hfModelID ?? model
         let folder = Self.resolvedFolder(model)
+        let hasLocalDrafter = backend.configuredModelHasLocalDrafter
         self.backend = backend
         familyModel = model
         configuredModelFamily = family
+        configuredModelHasLocalDrafter = hasLocalDrafter
         configuredModelPackBytes = packBytes
         configuredModelRepoID = repoID
         configuredModelFolder = folder
         snapshot = SettingsBackendSnapshot(
             backend: backend,
             configuredModelFamily: family,
+            configuredModelHasLocalDrafter: hasLocalDrafter,
             configuredModelPackBytes: packBytes,
             configuredModelRepoID: repoID,
             configuredModelFolder: folder
@@ -145,9 +152,11 @@ private final class SettingsBackendProjection: ObservableObject {
             configuredModelRepoID = option?.hfModelID ?? model
             configuredModelFolder = Self.resolvedFolder(model)
         }
+        configuredModelHasLocalDrafter = backend.configuredModelHasLocalDrafter
         let next = SettingsBackendSnapshot(
             backend: backend,
             configuredModelFamily: configuredModelFamily,
+            configuredModelHasLocalDrafter: configuredModelHasLocalDrafter,
             configuredModelPackBytes: configuredModelPackBytes,
             configuredModelRepoID: configuredModelRepoID,
             configuredModelFolder: configuredModelFolder
@@ -224,6 +233,8 @@ private struct SettingsTabContent: View {
     /// Advanced Settings is closed until asked for. Opening it changes
     /// nothing about what runs; the Simple | Advanced switch inside does.
     @State private var advancedExpanded = false
+    /// Quiet emphasis for the S-Mode unavailable notice after a click.
+    @State private var sModeUnavailableHighlighted = false
 
     @EnvironmentObject private var router: AppRouter
 
@@ -615,25 +626,54 @@ private struct SettingsTabContent: View {
 
     @ViewBuilder
     private var modelSection: some View {
-        let computeMode = MTPLXComputeMode.normalized(draftConfig.computeMode)
+        let supported = settingsModelSupportsSMode
+        let unavailableReason = supported ? nil : tr("S-Mode isn't available for this model.")
+        let computeMode = draftConfig.effectiveComputeMode(
+            modelFamily: settingsModelFamily,
+            hasLocalDrafter: settingsModelHasLocalDrafter,
+            hasOptionalDrafter: settingsModelHasOptionalDrafter
+        )
+        let inklingNeedsDrafter = settingsInklingNeedsDrafterDownload
         SettingsGroup(group: .modelMode) {
             SettingsReadoutRow(item: .computeMode) {
                 SModeRedDialView(
                     mode: Binding(
-                        get: { MTPLXComputeMode.normalized(draftConfig.computeMode) },
-                        set: { drafts.draft.computeMode = $0.rawValue }
+                        get: { computeMode },
+                        set: { next in
+                            guard supported || !next.isSMode else { return }
+                            drafts.draft.computeMode = next.rawValue
+                        }
                     ),
                     identifier: ModelControlIdentifier.computeMode,
-                    motionEnabled: settingsMotionEnabled
+                    motionEnabled: settingsMotionEnabled,
+                    sModeUnavailableReason: unavailableReason,
+                    onUnavailableTap: { sModeUnavailableHighlighted = true }
                 )
             } readout: {
                 ModelControlReadout(
                     tag: ModelControlWording.computeModeTag(computeMode),
-                    text: computeMode.explanation,
-                    flag: computeMode.cliFlagDisplay,
+                    text: unavailableReason ?? computeMode.explanation,
+                    detail: unavailableReason != nil
+                        ? MTPLXComputeMode.lossless.explanation
+                        : (inklingNeedsDrafter
+                            ? tr("Download the faster drafter below to use S-Mode on this model.")
+                            : nil),
+                    flag: supported ? computeMode.cliFlagDisplay : nil,
                     identifier: ModelControlIdentifier.computeModeExplanation
                 )
-                .id(computeMode)
+                .padding(.horizontal, sModeUnavailableHighlighted && !supported ? 8 : 0)
+                .padding(.vertical, sModeUnavailableHighlighted && !supported ? 5 : 0)
+                .background {
+                    if sModeUnavailableHighlighted && !supported {
+                        RoundedRectangle(cornerRadius: Brand.Radii.s, style: .continuous)
+                            .fill(Brand.wash.opacity(0.05))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: Brand.Radii.s, style: .continuous)
+                                    .strokeBorder(Brand.separatorStrong, lineWidth: Brand.hairline)
+                            }
+                    }
+                }
+                .id("\(computeMode.rawValue)-\(supported)")
                 .transition(.opacity)
             }
             fasterDrafterRow
@@ -642,6 +682,10 @@ private struct SettingsTabContent: View {
             }
         }
         .animation(settingsMotionEnabled ? .easeOut(duration: 0.18) : nil, value: computeMode)
+        .animation(settingsMotionEnabled ? .easeOut(duration: 0.18) : nil, value: sModeUnavailableHighlighted)
+        .onChange(of: draftConfig.model) { _, _ in
+            sModeUnavailableHighlighted = false
+        }
         // Opening the Model page is the moment to learn what the configured
         // pack offers or needs; the store keeps this to one check per 6 h.
         .task { await backend.refreshModelUpdates() }
@@ -762,6 +806,12 @@ private struct SettingsTabContent: View {
                 ? projection.snapshot.ngramTableRunning
                 : nil
         )
+        let readoutText = mode == .ssd
+            ? tr("Streams the 12.8 GB n-gram table from SSD to save memory with near-RAM speed.")
+            : ModelControlWording.ngramTableText(mode)
+        let readoutDetail = detail?.text ?? (
+            mode == .auto ? tr("Saves about 12.8 GB of RAM when streamed from SSD.") : nil
+        )
         SettingsReadoutRow(item: .ngramTable) {
             ChromeSegmentedControl(
                 segments: MTPLXNgramTableMode.allCases.map {
@@ -777,8 +827,8 @@ private struct SettingsTabContent: View {
         } readout: {
             ModelControlReadout(
                 tag: mode.title,
-                text: ModelControlWording.ngramTableText(mode),
-                detail: detail?.text,
+                text: readoutText,
+                detail: readoutDetail,
                 detailIsCaution: detail?.caution ?? false,
                 flag: mode.cliArguments.isEmpty ? nil : mode.cliArguments.joined(separator: " "),
                 identifier: ModelControlIdentifier.ngramTableExplanation
@@ -880,19 +930,26 @@ private struct SettingsTabContent: View {
     @ViewBuilder
     private func advancedSpeculationRow(family: String) -> some View {
         let offered = MTPLXDraftDepth.range(forFamily: family) != nil
-        let selection = draftConfig.speculationSelection
+        let blockDrafterOffered = settingsModelSupportsSMode
+        let choices = MTPLXSpeculationMode.allCases.filter { blockDrafterOffered || $0 != .blockDrafter }
+        let selection: MTPLXSpeculationMode = (!blockDrafterOffered && draftConfig.speculationSelection == .blockDrafter)
+            ? .auto
+            : draftConfig.speculationSelection
         SettingsRow(
             item: .speculation,
             caption: offered ? selection.help : Self.notForThisModel,
             layout: .stacked
         ) {
             ChromeSegmentedControl(
-                segments: MTPLXSpeculationMode.allCases.map {
+                segments: choices.map {
                     .init(id: $0.rawValue, value: $0, title: $0.title)
                 },
                 selection: Binding(
-                    get: { draftConfig.speculationSelection },
-                    set: { drafts.draft.selectSpeculation($0) }
+                    get: { selection },
+                    set: { next in
+                        guard blockDrafterOffered || next != .blockDrafter else { return }
+                        drafts.draft.selectSpeculation(next)
+                    }
                 ),
                 identifier: ModelControlIdentifier.speculation,
                 label: SettingsItem.speculation.label,
@@ -2118,6 +2175,34 @@ private struct SettingsTabContent: View {
             return projection.snapshot.configuredModelFamily
         }
         return MTPLXModelOption.modelFamily(for: draftConfig.model)
+    }
+
+    private var settingsModelHasLocalDrafter: Bool {
+        if draftConfig.model == persistedConfiguration.model {
+            return projection.snapshot.configuredModelHasLocalDrafter
+        }
+        return MTPLXComputeMode.hasLocalBlockDrafter(atModelPath: draftConfig.model)
+    }
+
+    private var settingsModelHasOptionalDrafter: Bool {
+        guard draftConfig.model == persistedConfiguration.model else { return false }
+        return projection.snapshot.configuredModelCheck?.optionalDrafter?.available == true
+    }
+
+    private var settingsModelSupportsSMode: Bool {
+        MTPLXComputeMode.isSModeSupported(
+            forFamily: settingsModelFamily,
+            hasLocalDrafter: settingsModelHasLocalDrafter,
+            hasOptionalDrafter: settingsModelHasOptionalDrafter
+        )
+    }
+
+    private var settingsInklingNeedsDrafterDownload: Bool {
+        guard settingsModelFamily == "inkling2", !settingsModelHasLocalDrafter else { return false }
+        guard draftConfig.model == persistedConfiguration.model,
+              let state = projection.snapshot.fasterDrafter
+        else { return false }
+        return state != .installed
     }
 
     private var compatibleSettings: MutableSettings? {

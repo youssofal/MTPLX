@@ -96,7 +96,8 @@ final class SettingsCatalogTests: XCTestCase {
             }
         }
         XCTAssertEqual(MTPLXOverdriveMode.off.help, "Apple's own cooling and power. Nothing is changed.")
-        XCTAssertTrue(MTPLXOverdriveMode.max.help.contains("Steps back on its own if the Mac runs hot"))
+        XCTAssertTrue(MTPLXOverdriveMode.max.help.contains("High Power Mode on AC and battery"))
+        XCTAssertFalse(MTPLXOverdriveMode.max.help.contains("Steps back on its own"))
     }
 
     func testOverdriveIsFoundByTheWordsAUserWouldType() {

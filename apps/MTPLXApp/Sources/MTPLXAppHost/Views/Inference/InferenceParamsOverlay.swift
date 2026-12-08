@@ -67,6 +67,12 @@ struct InferenceParamsSnapshot: Equatable, Sendable {
     /// The mode in force: the engine's while it runs, the saved one
     /// otherwise. The app's accent follows it.
     let activeComputeMode: MTPLXComputeMode
+    /// Cached local drafter presence (`block_drafter/` or `drafter/`).
+    let hasLocalDrafter: Bool
+    /// Whether update check advertised an optional S-Mode drafter.
+    let hasOptionalDrafter: Bool
+    /// Daemon-reported S-Mode support flag when running.
+    let healthSModeSupported: Bool?
     /// False only with no engine up (stopped or crashed): a restart-required
     /// choice then has nothing to restart and applies as it is picked.
     let engineUp: Bool
@@ -87,6 +93,9 @@ struct InferenceParamsSnapshot: Equatable, Sendable {
         currentFanMode = backend.currentFanMode
         fanModeApplyNotice = backend.fanModeApplyNotice
         activeComputeMode = backend.activeComputeMode
+        hasLocalDrafter = backend.configuredModelHasLocalDrafter
+        hasOptionalDrafter = backend.configuredModelHasOptionalDrafter
+        healthSModeSupported = backend.health?.effectiveSModeRuntime?.smodeSupported
         let state = backend.daemonState.kind
         engineUp = state != .stopped && state != .crashed
         cooling = CoolingTierReadout(backend: backend)
@@ -165,6 +174,9 @@ struct InferenceParamsOverlay: View, Equatable {
     // Compute mode draft - restart required (daemon `--s-mode`). Staged by
     // the dial and committed through the Apply bar.
     @State private var computeMode: MTPLXComputeMode = .lossless
+    /// Highlight the quiet inline notice after the user taps S-Mode on an
+    /// unsupported model.
+    @State private var sModeUnavailableTapped: Bool = false
 
     // Reasoning draft - live-mutable. "auto" lets the daemon decide per
     // turn, "on" always reasons, "off" suppresses reasoning entirely.
@@ -204,6 +216,7 @@ struct InferenceParamsOverlay: View, Equatable {
         let depth: Int
         let adaptiveChoice: Bool?
         let computeMode: MTPLXComputeMode
+        let sModeUnavailableTapped: Bool
         let reasoningMode: String
         let reasoningEffort: String
         let controlClientSettings: Bool
@@ -249,6 +262,7 @@ struct InferenceParamsOverlay: View, Equatable {
                     try? await backend.refreshLiveSettingsFromDaemon(persist: true)
                 }
             } else {
+                sModeUnavailableTapped = false
                 runExitChoreography()
             }
         }
@@ -286,6 +300,7 @@ struct InferenceParamsOverlay: View, Equatable {
             depth: depth,
             adaptiveChoice: adaptiveChoice,
             computeMode: computeMode,
+            sModeUnavailableTapped: sModeUnavailableTapped,
             reasoningMode: reasoningMode,
             reasoningEffort: reasoningEffort,
             controlClientSettings: controlClientSettings,
@@ -431,7 +446,7 @@ struct InferenceParamsOverlay: View, Equatable {
         if let bd = snapshot.blockDrafter {
             return bd.label
         }
-        if !snapshot.engineUp && computeMode.isSMode {
+        if !snapshot.engineUp && computeMode.isSMode && sModeSupported {
             return tr("Block Drafter")
         }
         return modelControls?.displayName ?? fallbackDisplayName
@@ -461,6 +476,9 @@ struct InferenceParamsOverlay: View, Equatable {
     /// as it is picked.
     @ViewBuilder
     private var sModeSection: some View {
+        let supported = sModeSupported
+        let displayedMode: MTPLXComputeMode = supported ? computeMode : .lossless
+        let unavailableReason = supported ? nil : tr("S-Mode isn't available for this model.")
         InferenceSection(visible: rowsVisibleCount > 0) {
             HStack(alignment: .center, spacing: 8) {
                 sectionHeader(
@@ -468,27 +486,44 @@ struct InferenceParamsOverlay: View, Equatable {
                     hint: computeModeDirty ? "restart" : nil
                 )
                 ChromeTag(
-                    text: ModelControlWording.computeModeTag(computeMode),
-                    tint: SModeRedDialView.tint(for: computeMode)
+                    text: ModelControlWording.computeModeTag(displayedMode),
+                    tint: SModeRedDialView.tint(for: displayedMode)
                 )
             }
             SModeRedDialView(
                 mode: Binding(
-                    get: { computeMode },
+                    get: { displayedMode },
                     set: { next in
+                        guard supported || !next.isSMode else { return }
                         computeMode = next
                         if !snapshot.engineUp { applyPendingChanges() }
                     }
                 ),
                 identifier: Self.computeModeIdentifier,
-                motionEnabled: motionEnabled
+                motionEnabled: motionEnabled,
+                sModeUnavailableReason: unavailableReason,
+                onUnavailableTap: { sModeUnavailableTapped = true }
             )
             .frame(maxWidth: .infinity)
             .disabled(applying)
-            Text(computeMode.explanation)
-                .font(.caption2)
-                .foregroundStyle(Brand.typeTertiary)
-                .fixedSize(horizontal: false, vertical: true)
+            if let unavailableReason {
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    if sModeUnavailableTapped {
+                        Image(systemName: "info.circle")
+                            .font(.caption2)
+                    }
+                    Text(unavailableReason)
+                        .font(.caption2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .foregroundStyle(sModeUnavailableTapped ? Brand.typeBody : Brand.typeSecondary)
+                .animation(motionEnabled ? .easeOut(duration: 0.16) : nil, value: sModeUnavailableTapped)
+            } else {
+                Text(displayedMode.explanation)
+                    .font(.caption2)
+                    .foregroundStyle(Brand.typeTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
@@ -496,12 +531,24 @@ struct InferenceParamsOverlay: View, Equatable {
     /// `<name>.default` and `<name>.s-mode`.
     static let computeModeIdentifier = "model-controls.compute-mode"
 
+    private var sModeSupported: Bool {
+        if snapshot.engineUp, snapshot.healthSModeSupported == false {
+            return false
+        }
+        return MTPLXComputeMode.isSModeSupported(
+            forFamily: selectedModelFamily,
+            hasLocalDrafter: snapshot.hasLocalDrafter,
+            hasOptionalDrafter: snapshot.hasOptionalDrafter
+        )
+    }
+
     private var configuredComputeMode: MTPLXComputeMode {
-        MTPLXComputeMode.normalized(snapshot.configuration.computeMode)
+        guard sModeSupported else { return .lossless }
+        return MTPLXComputeMode.normalized(snapshot.configuration.computeMode)
     }
 
     private var computeModeDirty: Bool {
-        computeMode != configuredComputeMode
+        sModeSupported && computeMode != configuredComputeMode
     }
 
     /// True while a choice that restarts the engine is staged.
@@ -1466,6 +1513,7 @@ struct InferenceParamsOverlay: View, Equatable {
             Spacer()
             Button(tr("Revert")) {
                 computeMode = configuredComputeMode
+                sModeUnavailableTapped = false
                 contextWindow = currentContextWindow
                 contextWindowDirty = false
             }
@@ -1692,7 +1740,10 @@ struct InferenceParamsOverlay: View, Equatable {
         applying = true
         var config = backend.configuration
         let pickedMode = computeMode
-        config.computeMode = pickedMode.rawValue
+        let commitMode = computeModeDirty && sModeSupported
+        if commitMode {
+            config.computeMode = pickedMode.rawValue
+        }
         if contextWindowDirty {
             config.contextWindow = contextWindow > 0 ? contextWindow : nil
             config.contextWindowModelFamily = selectedModelFamily
@@ -1711,7 +1762,9 @@ struct InferenceParamsOverlay: View, Equatable {
             await MainActor.run {
                 if success {
                     // Settings shows the mode without a false unsaved edit.
-                    drafts.commitImmediateComputeMode(pickedMode)
+                    if commitMode {
+                        drafts.commitImmediateComputeMode(pickedMode)
+                    }
                     contextWindowDirty = false
                 }
                 applying = false
@@ -1771,6 +1824,7 @@ struct InferenceParamsOverlay: View, Equatable {
         // one picked for this engine's session. Neither is Auto.
         adaptiveChoice = snapshot.configuration.effectiveAdaptiveDepth ?? adaptiveSessionChoice
         computeMode = configuredComputeMode
+        sModeUnavailableTapped = false
         reasoningMode = normalizedReasoningMode(
             settings?.reasoning
                 ?? compatibleConfigurationReasoning

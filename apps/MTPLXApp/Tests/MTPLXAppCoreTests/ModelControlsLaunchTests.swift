@@ -190,9 +190,10 @@ final class ModelControlsLaunchTests: XCTestCase {
     }
 
     func testNgramTableMemoryHintMatchesThePacksOnA36GBMac() throws {
-        // Bare Speed: 35.3 GB on disk, of which the table is 11.9 GB.
+        XCTAssertEqual(NgramTableMemoryHint.tableGigabytes, 12.80, accuracy: 1e-9)
+        // Bare Speed: 35.3 GB on disk, of which the table is 12.80 GB.
         let hint = try XCTUnwrap(NgramTableMemoryHint(packBytes: 35_300_000_000, macBytes: 36 * 1_073_741_824))
-        XCTAssertEqual(hint.streamedGigabytes, 24, "streamed from storage")
+        XCTAssertEqual(hint.streamedGigabytes, 23, "streamed from storage")
         XCTAssertEqual(hint.pinnedGigabytes, 36, "pinned in RAM")
         XCTAssertTrue(hint.pinnedIsTight, "a 36 GB Mac cannot pin a 36 GB pack and still hold a conversation")
         // A pack smaller than the table is not a pack with a table.

@@ -4,17 +4,18 @@ import Foundation
 /// (`mtplx serve --overdrive balanced|max`).
 ///
 /// It starts the fans early and, on Max, turns on macOS High Power Mode on
-/// AC power, so the Mac stays cooler and holds its speed longer. It changes
-/// no output and works the same on Default and S-Mode. It does not set the
-/// GPU's clock: macOS owns that.
+/// AC and battery power, so the Mac stays cooler and holds its speed longer.
+/// It changes no output and works the same on Default and S-Mode. It does not
+/// set the GPU's clock: macOS owns that.
 ///
 /// Strictly Off by default. Off sends no flag, so a runtime that predates
 /// `--overdrive` still starts. With the flag missing the daemon reads
 /// settings.json and then `MTPLX_OVERDRIVE_MODE`, so an Off launch removes
 /// that variable from the daemon's environment: an inherited `max` cannot run
 /// under a switch that reads Off.
-/// A thermal guard steps the daemon back as the Mac warms and returns the
-/// fans and power mode to Apple's defaults when it runs hot or stops.
+/// Apple's thermal controller manages silicon thermal limits independently;
+/// Overdrive holds fans and High Power Mode unless a safety fault occurs or
+/// the daemon stops.
 public enum MTPLXOverdriveMode: String, CaseIterable, Codable, Equatable, Sendable {
     case off
     case balanced
@@ -41,7 +42,7 @@ public enum MTPLXOverdriveMode: String, CaseIterable, Codable, Equatable, Sendab
         case .balanced:
             return tr("Starts the fans early, at about 80%, so speed holds steadier on long runs.")
         case .max:
-            return tr("Runs the fans at full speed and turns on High Power Mode on AC power. Steps back on its own if the Mac runs hot.")
+            return tr("Runs the fans at full speed and turns on High Power Mode on AC and battery. macOS manages thermal limits on its own.")
         }
     }
 
@@ -75,6 +76,11 @@ public enum MTPLXOverdriveMode: String, CaseIterable, Codable, Equatable, Sendab
 /// and never makes `/health` undecodable: the liveness watchdog would count
 /// a live daemon as gone.
 public struct OverdriveHealth: Codable, Equatable, Sendable {
+    /// Default hardware P3 CLTM clamp floor (MHz) when an older daemon only
+    /// reports a legacy 50% P-state floor (such as 796 MHz) instead of a real
+    /// hardware floor.
+    public static let defaultClockBarFloorMHz: Double = 636
+
     /// The tier the daemon was started with ("off", "balanced", "max").
     public var mode: String?
     /// The step the governor is on now ("max", "mid", "floor"), or "stock"
@@ -86,11 +92,38 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
     public var maxFreqMHz: Double?
     public var midFreqMHz: Double?
     public var floorFreqMHz: Double?
+    /// True hardware CLTM P3 clamp floor reported from `pmgr` (e.g. 636 MHz).
+    public var cltmFloorFreqMHz: Double?
+    /// True hardware minimum GPU P-state (`P1`) reported from `pmgr`.
+    public var minFreqMHz: Double?
+    /// Legacy single peak die/board temperature in Celsius.
     public var dieTempC: Double?
+    /// Mean live GPU die temperature (`Tg**` average, excluding battery/cal).
+    public var gpuTempAvgC: Double?
+    /// Peak SoC/board hotspot temperature (`TCMb`).
+    public var socHotspotTempC: Double?
+    /// Sensor name for `socHotspotTempC` (e.g. `"TCMb"`).
+    public var socHotspotSensor: String?
     public var fanRPM: Int?
-    /// The thermal guard's own word for its state: "inactive", "normal",
-    /// "step_down_mid", "step_down_floor" or "emergency_released".
+    /// The thermal guard's own word for its state: "active", "cltm_clamped",
+    /// "emergency_released", "off" (or legacy "inactive", "normal",
+    /// "step_down_mid", "step_down_floor").
     public var thermalGuardState: String?
+    /// Live `pmset` powermode value (`0` Auto, `1` Low, `2` High Power).
+    public var livePowermode: Int?
+    /// True ONLY when the daemon itself mutated and stepped `pmset` powermode
+    /// down. False when macOS CLTM clamps while High Power stays enabled.
+    public var powermodePausedByGuard: Bool?
+    /// True when the daemon reports active Apple CLTM throttling.
+    public var appleCltm: Bool?
+    /// Who is throttling clocks when active (e.g. `"apple_cltm"`).
+    public var thermalThrottlingSource: String?
+    /// Live High Power Mode active flag reported by the daemon.
+    public var highPowerModeActive: Bool?
+    /// Share of the sample window clamped by Apple CLTM (`0...100`).
+    public var gpuCltmClampedPct: Double?
+    /// Active CLTM clamp P-state label (e.g. `"P3 · 636 MHz"`).
+    public var gpuCltmPState: String?
     /// "thermal_headroom" when the daemon manages fans and power,
     /// "telemetry_only" when it only reports.
     public var controlMode: String?
@@ -125,9 +158,21 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
         maxFreqMHz: Double? = nil,
         midFreqMHz: Double? = nil,
         floorFreqMHz: Double? = nil,
+        cltmFloorFreqMHz: Double? = nil,
+        minFreqMHz: Double? = nil,
         dieTempC: Double? = nil,
+        gpuTempAvgC: Double? = nil,
+        socHotspotTempC: Double? = nil,
+        socHotspotSensor: String? = nil,
         fanRPM: Int? = nil,
         thermalGuardState: String? = nil,
+        livePowermode: Int? = nil,
+        powermodePausedByGuard: Bool? = nil,
+        appleCltm: Bool? = nil,
+        thermalThrottlingSource: String? = nil,
+        highPowerModeActive: Bool? = nil,
+        gpuCltmClampedPct: Double? = nil,
+        gpuCltmPState: String? = nil,
         controlMode: String? = nil,
         chassisClass: String? = nil,
         supported: Bool? = nil,
@@ -147,9 +192,21 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
         self.maxFreqMHz = maxFreqMHz
         self.midFreqMHz = midFreqMHz
         self.floorFreqMHz = floorFreqMHz
+        self.cltmFloorFreqMHz = cltmFloorFreqMHz
+        self.minFreqMHz = minFreqMHz
         self.dieTempC = dieTempC
+        self.gpuTempAvgC = gpuTempAvgC
+        self.socHotspotTempC = socHotspotTempC
+        self.socHotspotSensor = socHotspotSensor
         self.fanRPM = fanRPM
         self.thermalGuardState = thermalGuardState
+        self.livePowermode = livePowermode
+        self.powermodePausedByGuard = powermodePausedByGuard
+        self.appleCltm = appleCltm
+        self.thermalThrottlingSource = thermalThrottlingSource
+        self.highPowerModeActive = highPowerModeActive
+        self.gpuCltmClampedPct = gpuCltmClampedPct
+        self.gpuCltmPState = gpuCltmPState
         self.controlMode = controlMode
         self.chassisClass = chassisClass
         self.supported = supported
@@ -171,9 +228,21 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
         case maxFreqMHz = "max_freq_mhz"
         case midFreqMHz = "mid_freq_mhz"
         case floorFreqMHz = "floor_freq_mhz"
+        case cltmFloorFreqMHz = "cltm_floor_freq_mhz"
+        case minFreqMHz = "min_freq_mhz"
         case dieTempC = "die_temp_c"
+        case gpuTempAvgC = "gpu_temp_avg_c"
+        case socHotspotTempC = "soc_hotspot_temp_c"
+        case socHotspotSensor = "soc_hotspot_sensor"
         case fanRPM = "fan_rpm"
         case thermalGuardState = "thermal_guard_state"
+        case livePowermode = "live_powermode"
+        case powermodePausedByGuard = "powermode_paused_by_guard"
+        case appleCltm = "apple_cltm"
+        case thermalThrottlingSource = "thermal_throttling_source"
+        case highPowerModeActive = "high_power_mode_active"
+        case gpuCltmClampedPct = "gpu_cltm_clamped_pct"
+        case gpuCltmPState = "gpu_cltm_pstate"
         case controlMode = "control_mode"
         case chassisClass = "chassis_class"
         case supported
@@ -188,11 +257,17 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
         case batteryPct = "battery_pct"
     }
 
+    private enum AliasCodingKeys: String, CodingKey {
+        case minMHz = "min_mhz"
+        case recoveryCountdownS = "recovery_countdown_s"
+    }
+
     /// Never throws. A value that is not an object decodes as an empty
     /// payload (`hasTelemetry` false), which the app treats like no payload.
     public init(from decoder: Decoder) {
         self.init()
         guard let container = try? decoder.container(keyedBy: CodingKeys.self) else { return }
+        let aliases = try? decoder.container(keyedBy: AliasCodingKeys.self)
         func text(_ key: CodingKeys) -> String? {
             guard let raw = try? container.decodeIfPresent(String.self, forKey: key) else { return nil }
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -204,16 +279,34 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
             else { return nil }
             return value
         }
+        func aliasNumber(_ key: AliasCodingKeys) -> Double? {
+            guard let value = try? aliases?.decodeIfPresent(Double.self, forKey: key),
+                  value.isFinite
+            else { return nil }
+            return value
+        }
         mode = text(.mode)
         activeTier = text(.activeTier)
         gpuFreqMHz = number(.gpuFreqMHz)
         maxFreqMHz = number(.maxFreqMHz)
         midFreqMHz = number(.midFreqMHz)
         floorFreqMHz = number(.floorFreqMHz)
+        cltmFloorFreqMHz = number(.cltmFloorFreqMHz)
+        minFreqMHz = number(.minFreqMHz) ?? aliasNumber(.minMHz)
         dieTempC = number(.dieTempC)
+        gpuTempAvgC = number(.gpuTempAvgC)
+        socHotspotTempC = number(.socHotspotTempC)
+        socHotspotSensor = text(.socHotspotSensor)
         // A fan speed arrives as a whole number or as a sampled average.
         fanRPM = number(.fanRPM).flatMap { Int(exactly: $0.rounded()) }
         thermalGuardState = text(.thermalGuardState)
+        livePowermode = try? container.decodeIfPresent(Int.self, forKey: .livePowermode)
+        powermodePausedByGuard = try? container.decodeIfPresent(Bool.self, forKey: .powermodePausedByGuard)
+        appleCltm = try? container.decodeIfPresent(Bool.self, forKey: .appleCltm)
+        thermalThrottlingSource = text(.thermalThrottlingSource)
+        highPowerModeActive = try? container.decodeIfPresent(Bool.self, forKey: .highPowerModeActive)
+        gpuCltmClampedPct = number(.gpuCltmClampedPct)
+        gpuCltmPState = text(.gpuCltmPState)
         controlMode = text(.controlMode)
         chassisClass = text(.chassisClass)
         supported = try? container.decodeIfPresent(Bool.self, forKey: .supported)
@@ -223,7 +316,7 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
         tempSensor = text(.tempSensor)
         gpuPowerW = number(.gpuPowerW)
         emergencyCause = text(.emergencyCause)
-        recoveryRemainingS = number(.recoveryRemainingS)
+        recoveryRemainingS = number(.recoveryRemainingS) ?? aliasNumber(.recoveryCountdownS)
         powerSource = text(.powerSource)
         batteryPct = number(.batteryPct)
     }
@@ -279,11 +372,43 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
         case floor, mid, max
     }
 
+    /// True only when the daemon actually stepped `pmset` powermode down
+    /// (`powermode_paused_by_guard == true`).
+    public var isHighPowerPausedByGuard: Bool {
+        powermodePausedByGuard == true
+    }
+
+    /// True when macOS CLTM (`thermalmonitord`) is clamping clocks while the
+    /// daemon itself has not stepped High Power Mode down.
+    public func isAppleCLTMClamped(thermalPressureLevel: String? = nil) -> Bool {
+        if isHighPowerPausedByGuard { return false }
+        if emergencyCause?.lowercased() == "sensor_failure" { return false }
+        if appleCltm == true { return true }
+        if thermalThrottlingSource?.lowercased() == "apple_cltm" { return true }
+        if thermalGuardState?.lowercased() == "cltm_clamped" { return true }
+        if let pct = gpuCltmClampedPct, pct > 0 { return true }
+        if effectiveMode.isEnabled, ThermalPressureNotice.isThrottling(thermalPressureLevel) {
+            return true
+        }
+        return false
+    }
+
+    /// True when High Power Mode (`powermode 2`) remains active under CLTM.
+    public var isHighPowerActiveDuringCLTM: Bool {
+        guard !isHighPowerPausedByGuard else { return false }
+        if let livePowermode { return livePowermode == 2 }
+        if let highPowerModeActive { return highPowerModeActive }
+        return effectiveMode == .max
+    }
+
     /// The reported clock states, lowest first, leaving out the ones the
-    /// daemon did not report.
+    /// daemon did not report. Prefers the true hardware CLTM P3 floor when
+    /// reported.
     public var ladder: [(rung: Rung, mhz: Double)] {
         var rungs: [(rung: Rung, mhz: Double)] = []
-        if let floorFreqMHz { rungs.append((rung: .floor, mhz: floorFreqMHz)) }
+        if let floor = cltmFloorFreqMHz ?? floorFreqMHz {
+            rungs.append((rung: .floor, mhz: floor))
+        }
         if let midFreqMHz { rungs.append((rung: .mid, mhz: midFreqMHz)) }
         if let maxFreqMHz { rungs.append((rung: .max, mhz: maxFreqMHz)) }
         return rungs
@@ -309,15 +434,38 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
         return ladder.min { abs($0.mhz - gpuFreqMHz) < abs($1.mhz - gpuFreqMHz) }?.rung
     }
 
-    /// Where the sampled clock sits between the floor and the top of the
-    /// ladder, 0...1, for the clock bar. Nil without a sample or a ladder
-    /// to place it on.
+    /// Minimum MHz anchor for the GPU clock bar. Prefers the daemon's true
+    /// hardware CLTM P3 floor (`cltm_floor_freq_mhz`), then `min_freq_mhz`
+    /// (`min_mhz`), and falls back to `636 MHz` whenever only a higher legacy
+    /// 50% P-state floor (e.g. `796 MHz`) is present so clocks like `658 MHz`
+    /// render honestly inside the bar.
+    public var effectiveClockBarFloorMHz: Double? {
+        if let cltmFloorFreqMHz, cltmFloorFreqMHz > 0 { return cltmFloorFreqMHz }
+        if let minFreqMHz, minFreqMHz > 0 { return minFreqMHz }
+        if let floorFreqMHz {
+            if let maxFreqMHz, maxFreqMHz > Self.defaultClockBarFloorMHz {
+                return Swift.min(floorFreqMHz, Self.defaultClockBarFloorMHz)
+            }
+            return floorFreqMHz
+        }
+        if let maxFreqMHz, maxFreqMHz > Self.defaultClockBarFloorMHz {
+            return Self.defaultClockBarFloorMHz
+        }
+        return midFreqMHz
+    }
+
+    /// Where the sampled clock sits between the hardware clock floor and the
+    /// top of the ladder, 0...1, for the clock bar. Nil without a sample or a
+    /// span to place it on.
     public var clockFraction: Double? {
         guard let gpuFreqMHz,
-              let low = floorFreqMHz ?? midFreqMHz,
               let high = maxFreqMHz ?? midFreqMHz,
+              let low = effectiveClockBarFloorMHz,
               high > low
         else { return nil }
+        if cltmFloorFreqMHz == nil, minFreqMHz == nil, let floorFreqMHz, floorFreqMHz >= high {
+            return nil
+        }
         return Swift.min(1, Swift.max(0, (gpuFreqMHz - low) / (high - low)))
     }
 
@@ -346,11 +494,11 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
             .contains(where: state.contains) {
             return .tripped
         }
-        if ["step", "throttl", "reduc", "cool", "back", "warm", "hot", "limit", "derat"]
+        if ["step", "throttl", "reduc", "cool", "back", "warm", "hot", "limit", "derat", "cltm", "clamp"]
             .contains(where: state.contains) {
             return .steppedDown
         }
-        if ["ok", "nominal", "normal", "clear", "stable", "armed", "holding", "steady"]
+        if ["ok", "nominal", "normal", "clear", "stable", "armed", "holding", "steady", "active"]
             .contains(state) {
             return .nominal
         }

@@ -2043,3 +2043,16 @@
 "Save and open Dashboard" = "Simpan dan buka Dashboard";
 "Couldn't save your setup" = "Pengaturan Anda tidak dapat disimpan";
 "Your model and tuning are kept, so nothing is downloaded again. Press the button below to save again." = "Model dan penyetelan Anda tetap tersimpan, jadi tidak ada yang diunduh lagi. Tekan tombol di bawah untuk menyimpan lagi.";
+"S-Mode isn't available for this model." = "Mode S tidak tersedia untuk model ini.";
+"Download the faster drafter below to use S-Mode on this model." = "Unduh drafter lebih cepat di bawah ini untuk memakai Mode S pada model ini.";
+"macOS thermal throttling active" = "Pembatasan termal macOS aktif";
+"Apple thermal throttling (High Power still ON)" = "Pembatasan termal Apple (Daya Tinggi tetap AKTIF)";
+"Storage (Default)" = "Penyimpanan (Bawaan)";
+"Streams the 12.8 GB n-gram table from SSD to save memory with near-RAM speed." = "Mengalirkan tabel n-gram 12,8 GB dari SSD untuk menghemat memori dengan kecepatan mendekati RAM.";
+"Saves about 12.8 GB of RAM when streamed from SSD." = "Menghemat sekitar 12,8 GB RAM saat dialirkan dari SSD.";
+"Runs the fans at full speed and turns on High Power Mode on AC and battery. macOS manages thermal limits on its own." = "Menjalankan kipas pada kecepatan penuh dan mengaktifkan Mode Daya Tinggi pada daya AC maupun baterai. macOS mengatur batas termal secara mandiri.";
+"GPU Die" = "Chip GPU";
+"Peak Board" = "Puncak papan";
+"Peak Board (%@)" = "Puncak papan (%@)";
+"Low" = "Rendah";
+"High Power paused" = "Daya Tinggi dijeda";

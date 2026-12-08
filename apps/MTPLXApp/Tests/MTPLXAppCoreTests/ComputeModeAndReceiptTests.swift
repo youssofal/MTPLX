@@ -84,7 +84,7 @@ final class ComputeModeAndReceiptTests: XCTestCase {
         let builder = MTPLXCommandBuilder()
         let base = MTPLXAppConfiguration(
             executablePath: "/usr/bin/env",
-            model: "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed"
+            model: "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed"
         )
 
         let losslessInvocation = try builder.buildServeCommand(configuration: base)
@@ -98,13 +98,30 @@ final class ComputeModeAndReceiptTests: XCTestCase {
         let stdInvocation = try builder.buildServeCommand(configuration: std)
         XCTAssertEqual(stdInvocation.arguments.filter { $0.hasPrefix("--s-mode") }, ["--s-mode"])
 
-        // A settings file that still names the retired tier launches S-Mode.
+        // A settings file that still names the retired tier launches S-Mode on supported models.
         let stored = Data(
-            "{\"compute_mode\": \"smode_extreme\", \"executable_path\": \"/usr/bin/env\"}".utf8
+            "{\"compute_mode\": \"smode_extreme\", \"executable_path\": \"/usr/bin/env\", \"model\": \"Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed\"}".utf8
         )
         let migrated = try JSONDecoder().decode(MTPLXAppConfiguration.self, from: stored)
         let migratedInvocation = try builder.buildServeCommand(configuration: migrated)
         XCTAssertEqual(migratedInvocation.arguments.filter { $0.hasPrefix("--s-mode") }, ["--s-mode"])
+
+        // Unsupported models never receive --s-mode even when compute_mode is smode_std.
+        for unsupported in [
+            "Youssofal/Qwen3.6-35B-A3B-MTPLX-Optimized-Speed",
+            "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed",
+            "Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Speed",
+            "Youssofal/Gemma4-MTPLX-Optimized-Speed",
+        ] {
+            var cfg = base
+            cfg.model = unsupported
+            cfg.computeMode = MTPLXComputeMode.smodeStandard.rawValue
+            let inv = try builder.buildServeCommand(configuration: cfg)
+            XCTAssertFalse(
+                inv.arguments.contains(where: { $0.hasPrefix("--s-mode") }),
+                "\(unsupported) must not receive --s-mode"
+            )
+        }
     }
 
     func testHealthPayloadDecodesC6RuntimeReceiptAndEnergyUnavailableFallback() throws {

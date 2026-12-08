@@ -2043,3 +2043,16 @@
 "Save and open Dashboard" = "सहेजें और डैशबोर्ड खोलें";
 "Couldn't save your setup" = "आपका सेटअप सहेजा नहीं जा सका";
 "Your model and tuning are kept, so nothing is downloaded again. Press the button below to save again." = "आपका मॉडल और ट्यूनिंग सुरक्षित हैं, इसलिए कुछ भी दोबारा डाउनलोड नहीं होता। फिर से सहेजने के लिए नीचे का बटन दबाएँ।";
+"S-Mode isn't available for this model." = "इस मॉडल के लिए S-मोड उपलब्ध नहीं है।";
+"Download the faster drafter below to use S-Mode on this model." = "इस मॉडल पर S-मोड उपयोग करने के लिए नीचे तेज़ ड्राफ़्टर डाउनलोड करें।";
+"macOS thermal throttling active" = "macOS थर्मल थ्रॉटलिंग सक्रिय";
+"Apple thermal throttling (High Power still ON)" = "Apple थर्मल थ्रॉटलिंग (हाई पावर अभी भी चालू)";
+"Storage (Default)" = "स्टोरेज (डिफ़ॉल्ट)";
+"Streams the 12.8 GB n-gram table from SSD to save memory with near-RAM speed." = "लगभग RAM जैसी गति के साथ मेमोरी बचाने के लिए 12.8 GB n-gram तालिका को SSD से स्ट्रीम करता है।";
+"Saves about 12.8 GB of RAM when streamed from SSD." = "SSD से स्ट्रीम करने पर लगभग 12.8 GB RAM की बचत होती है।";
+"Runs the fans at full speed and turns on High Power Mode on AC and battery. macOS manages thermal limits on its own." = "पंखे पूरी गति पर चलाता है और AC तथा बैटरी दोनों पर हाई पावर मोड चालू करता है। macOS थर्मल सीमाएं स्वयं प्रबंधित करता है।";
+"GPU Die" = "GPU चिप";
+"Peak Board" = "बोर्ड शीर्ष";
+"Peak Board (%@)" = "बोर्ड शीर्ष (%@)";
+"Low" = "निम्न";
+"High Power paused" = "हाई पावर रुका हुआ है";

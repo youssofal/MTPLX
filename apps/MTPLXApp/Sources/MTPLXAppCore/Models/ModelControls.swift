@@ -215,8 +215,8 @@ public enum MTPLXDraftDepth {
 /// What the n-gram table costs in memory for one pack, so the control can
 /// say what each choice means on this Mac.
 public struct NgramTableMemoryHint: Equatable, Sendable {
-    /// The table's own size. The Qwen4-35B-A3B packs ship one 11.9 GB table.
-    public static let tableGigabytes = 11.9
+    /// The table's own size. The Qwen4-35B-A3B v5 packs ship a 12.80 GB table.
+    public static let tableGigabytes = 12.80
 
     /// Memory in use with the table streamed from storage, in whole GB.
     public let streamedGigabytes: Int

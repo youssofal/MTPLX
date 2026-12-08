@@ -62,7 +62,32 @@ struct MenuBarDashboard: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
+            if let thermalTag = Self.thermalStatusTag(
+                overdrive: backend.health?.overdrive,
+                thermalPressureLevel: backend.health?.thermalPressure?.level
+            ) {
+                ChromeTag(text: thermalTag, tint: Brand.warning, uppercased: false)
+            }
         }
+    }
+
+    /// Quiet menu bar thermal pill: reports "High Power paused" ONLY when the
+    /// daemon actually stepped `pmset` powermode down (`powermode_paused_by_guard == true`),
+    /// and reports macOS CLTM throttling truthfully otherwise.
+    static func thermalStatusTag(
+        overdrive: OverdriveHealth?,
+        thermalPressureLevel: String?
+    ) -> String? {
+        guard let overdrive else { return nil }
+        if overdrive.isHighPowerPausedByGuard {
+            return tr("High Power paused")
+        }
+        if overdrive.isAppleCLTMClamped(thermalPressureLevel: thermalPressureLevel) {
+            return overdrive.isHighPowerActiveDuringCLTM
+                ? tr("Apple thermal throttling (High Power still ON)")
+                : tr("macOS thermal throttling active")
+        }
+        return nil
     }
 
     // MARK: The dial

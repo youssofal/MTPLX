@@ -2043,3 +2043,16 @@
 "Save and open Dashboard" = "Сохранить и открыть панель управления";
 "Couldn't save your setup" = "Не удалось сохранить настройку";
 "Your model and tuning are kept, so nothing is downloaded again. Press the button below to save again." = "Ваша модель и настройка сохранены, поэтому ничего не загружается заново. Нажмите кнопку ниже, чтобы сохранить ещё раз.";
+"S-Mode isn't available for this model." = "Режим S недоступен для этой модели.";
+"Download the faster drafter below to use S-Mode on this model." = "Скачайте быстрый драфтер ниже, чтобы использовать Режим S с этой моделью.";
+"macOS thermal throttling active" = "Активен термотроттлинг macOS";
+"Apple thermal throttling (High Power still ON)" = "Термотроттлинг Apple (Высокая мощность всё ещё ВКЛ)";
+"Storage (Default)" = "Накопитель (по умолчанию)";
+"Streams the 12.8 GB n-gram table from SSD to save memory with near-RAM speed." = "Читает таблицу n-грамм 12,8 ГБ потоково с SSD, экономя память при скорости, близкой к RAM.";
+"Saves about 12.8 GB of RAM when streamed from SSD." = "Экономит около 12,8 ГБ RAM при потоковом чтении с SSD.";
+"Runs the fans at full speed and turns on High Power Mode on AC and battery. macOS manages thermal limits on its own." = "Включает вентиляторы на полную скорость и активирует режим высокой мощности от сети и от батареи. macOS сама управляет тепловыми пределами.";
+"GPU Die" = "Кристалл GPU";
+"Peak Board" = "Пик платы";
+"Peak Board (%@)" = "Пик платы (%@)";
+"Low" = "Низкий";
+"High Power paused" = "Высокая мощность на паузе";

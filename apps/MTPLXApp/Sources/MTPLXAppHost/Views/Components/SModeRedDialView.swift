@@ -29,9 +29,16 @@ struct SModeRedDialView: View {
     let identifier: String
     /// False under Performance mode or Reduce Motion: the cap jumps.
     var motionEnabled: Bool = true
+    /// Non-nil when the current model does not support S-Mode. The dial stays
+    /// clickable (never silently `.disabled(true)`) so tapping, dragging or
+    /// keyboard selection of S-Mode triggers `onUnavailableTap`.
+    var sModeUnavailableReason: String? = nil
+    /// Invoked whenever the user tries to select S-Mode while unavailable.
+    var onUnavailableTap: (() -> Void)? = nil
 
     @Environment(\.isEnabled) private var isEnabled
     @State private var hoveredDetent: MTPLXComputeMode?
+    @State private var dragNotifiedUnavailable = false
 
     private static let knobSize: CGFloat = 44
     /// How far the cap sits inside the bezel: the ring the marks live in.
@@ -41,6 +48,14 @@ struct SModeRedDialView: View {
     private static let labelWidth: CGFloat = 64
     /// A drag this far to one side picks that side.
     private static let dragThreshold: CGFloat = 8
+
+    private var sModeUnavailable: Bool {
+        sModeUnavailableReason != nil
+    }
+
+    private var displayedMode: MTPLXComputeMode {
+        sModeUnavailable ? .lossless : mode
+    }
 
     var body: some View {
         HStack(spacing: 10) {
@@ -73,10 +88,25 @@ struct SModeRedDialView: View {
         return nil
     }
 
+    /// Pure transition rule for tests and interaction handlers.
+    static func resolveSelection(
+        current: MTPLXComputeMode,
+        target: MTPLXComputeMode,
+        unavailable: Bool
+    ) -> (next: MTPLXComputeMode?, blocked: Bool) {
+        if target.isSMode, unavailable {
+            return (nil, true)
+        }
+        let displayed: MTPLXComputeMode = unavailable ? .lossless : current
+        guard target != displayed else { return (nil, false) }
+        return (target, false)
+    }
+
     // MARK: Knob
 
     private var knob: some View {
-        ZStack {
+        let active = displayedMode
+        return ZStack {
             // Bezel: the recess the cap turns in.
             Circle()
                 .fill(Brand.wash.opacity(0.05))
@@ -85,8 +115,13 @@ struct SModeRedDialView: View {
                 }
             // One mark per detent; the one in force takes its mode's color.
             ForEach(MTPLXComputeMode.allCases, id: \.self) { detent in
+                let muted = detent.isSMode && sModeUnavailable
                 Capsule(style: .continuous)
-                    .fill(detent == mode ? Self.tint(for: detent) : Brand.typeTertiary)
+                    .fill(
+                        detent == active
+                            ? Self.tint(for: detent)
+                            : Brand.typeTertiary.opacity(muted ? 0.42 : 1)
+                    )
                     .frame(width: 2, height: 4)
                     .offset(y: -(Self.knobSize / 2 - Self.ringWidth / 2))
                     .rotationEffect(Self.angle(for: detent))
@@ -95,38 +130,47 @@ struct SModeRedDialView: View {
             Circle()
                 .fill(Brand.raisedSurface)
                 .overlay {
-                    Circle().strokeBorder(Self.tint(for: mode).opacity(0.6), lineWidth: Brand.hairlineStrong)
+                    Circle().strokeBorder(Self.tint(for: active).opacity(0.6), lineWidth: Brand.hairlineStrong)
                 }
                 .overlay(alignment: .top) {
                     Capsule(style: .continuous)
-                        .fill(Self.tint(for: mode))
+                        .fill(Self.tint(for: active))
                         .frame(width: 2.5, height: 9)
                         .padding(.top, 3.5)
                 }
                 .padding(Self.ringWidth)
-                .rotationEffect(Self.angle(for: mode))
+                .rotationEffect(Self.angle(for: active))
         }
         .frame(width: Self.knobSize, height: Self.knobSize)
         .contentShape(Circle())
-        .animation(motionEnabled ? .spring(response: 0.24, dampingFraction: 0.82) : nil, value: mode)
-        .onTapGesture { select(mode.isSMode ? .lossless : .smodeStandard) }
+        .help(sModeUnavailableReason ?? "")
+        .animation(motionEnabled ? .spring(response: 0.24, dampingFraction: 0.82) : nil, value: active)
+        .onTapGesture { select(active.isSMode ? .lossless : .smodeStandard) }
         .gesture(
             DragGesture(minimumDistance: 4)
                 .onChanged { drag in
                     if let detent = Self.detent(forDragTranslation: drag.translation.width) {
+                        if detent.isSMode, sModeUnavailable {
+                            guard !dragNotifiedUnavailable else { return }
+                            dragNotifiedUnavailable = true
+                        }
                         select(detent)
                     }
+                }
+                .onEnded { _ in
+                    dragNotifiedUnavailable = false
                 }
         )
         .focusable()
         .onKeyPress(.leftArrow) { select(.lossless); return .handled }
         .onKeyPress(.rightArrow) { select(.smodeStandard); return .handled }
-        .onKeyPress(.space) { select(mode.isSMode ? .lossless : .smodeStandard); return .handled }
+        .onKeyPress(.space) { select(active.isSMode ? .lossless : .smodeStandard); return .handled }
         .accessibilityElement()
         .accessibilityLabel(tr("S-Mode Dial"))
-        .accessibilityValue(mode.title)
+        .accessibilityValue(active.title)
+        .accessibilityHint(sModeUnavailableReason ?? "")
         .accessibilityAddTraits(.isButton)
-        .accessibilityAction { select(mode.isSMode ? .lossless : .smodeStandard) }
+        .accessibilityAction { select(active.isSMode ? .lossless : .smodeStandard) }
         .accessibilityAdjustableAction { direction in
             switch direction {
             case .increment: select(.smodeStandard)
@@ -140,7 +184,8 @@ struct SModeRedDialView: View {
     // MARK: Detent names
 
     private func detentLabel(_ detent: MTPLXComputeMode) -> some View {
-        let selected = detent == mode
+        let muted = detent.isSMode && sModeUnavailable
+        let selected = detent == displayedMode
         return Button {
             select(detent)
         } label: {
@@ -149,8 +194,9 @@ struct SModeRedDialView: View {
                 .foregroundStyle(
                     selected
                         ? Self.tint(for: detent)
-                        : (hoveredDetent == detent ? Brand.typeBody : Brand.typeSecondary)
+                        : (!muted && hoveredDetent == detent ? Brand.typeBody : Brand.typeSecondary)
                 )
+                .opacity(muted ? 0.42 : 1)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
                 .frame(width: Self.labelWidth, alignment: detent.isSMode ? .leading : .trailing)
@@ -158,15 +204,28 @@ struct SModeRedDialView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .help(muted ? (sModeUnavailableReason ?? "") : "")
         .onHover { hoveredDetent = $0 ? detent : (hoveredDetent == detent ? nil : hoveredDetent) }
         .accessibilityLabel(detent.title)
+        .accessibilityHint(muted ? (sModeUnavailableReason ?? "") : "")
         .accessibilityAddTraits(selected ? [.isSelected] : [])
         .accessibilityIdentifier("\(identifier).\(detent.isSMode ? "s-mode" : "default")")
     }
 
     private func select(_ next: MTPLXComputeMode) {
-        guard isEnabled, next != mode else { return }
+        guard isEnabled else { return }
+        let resolution = Self.resolveSelection(
+            current: mode,
+            target: next,
+            unavailable: sModeUnavailable
+        )
+        if resolution.blocked {
+            Haptics.tick(.alignment)
+            onUnavailableTap?()
+            return
+        }
+        guard let accepted = resolution.next else { return }
         Haptics.tick(.levelChange)
-        mode = next
+        mode = accepted
     }
 }

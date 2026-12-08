@@ -138,15 +138,15 @@ final class SModeAndRuntimeReceiptHostTests: XCTestCase {
     // MARK: N-Gram Table wording
 
     func testNgramTableReadoutStatesTheMemoryCostOfEachChoiceOnA36GBMac() throws {
-        // Qwen4-35B-A3B Bare Speed: a 35.3 GB pack with an 11.9 GB table.
+        // Qwen4-35B-A3B Bare Speed: a 35.3 GB pack with a 12.80 GB table.
         let hint = try XCTUnwrap(NgramTableMemoryHint(packBytes: 35_300_000_000, macBytes: 36 * 1_073_741_824))
         XCTAssertEqual(hint.pinnedGigabytes, 36)
-        XCTAssertEqual(hint.streamedGigabytes, 24)
+        XCTAssertEqual(hint.streamedGigabytes, 23)
         XCTAssertEqual(hint.macGigabytes, 36)
         XCTAssertTrue(hint.pinnedIsTight)
 
         let auto = try XCTUnwrap(ModelControlWording.ngramTableDetail(.auto, hint: hint, running: nil))
-        XCTAssertEqual(auto.text, "With this pack: about 24 GB in memory from Storage, about 36 GB from RAM.")
+        XCTAssertEqual(auto.text, "With this pack: about 23 GB in memory from Storage, about 36 GB from RAM.")
         XCTAssertFalse(auto.caution)
 
         let pinned = try XCTUnwrap(ModelControlWording.ngramTableDetail(.gpu, hint: hint, running: nil))
@@ -154,7 +154,7 @@ final class SModeAndRuntimeReceiptHostTests: XCTestCase {
         XCTAssertTrue(pinned.caution)
 
         let streamed = try XCTUnwrap(ModelControlWording.ngramTableDetail(.ssd, hint: hint, running: .ssd))
-        XCTAssertEqual(streamed.text, "About 24 GB in memory with this pack. Running now: Storage.")
+        XCTAssertEqual(streamed.text, "About 23 GB in memory with this pack. Running now: Storage.")
         XCTAssertFalse(streamed.caution)
 
         // A roomy Mac pins without a caution.
@@ -197,17 +197,34 @@ final class SModeAndRuntimeReceiptHostTests: XCTestCase {
 
     func testActiveComputeModePersistsSModeAcrossRelaunchWhenStopped() async {
         await MainActor.run {
+            let supportedModel = "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed"
             let store = MTPLXBackendStore(
-                configuration: MTPLXAppConfiguration(computeMode: MTPLXComputeMode.smodeStandard.rawValue)
+                configuration: MTPLXAppConfiguration(
+                    model: supportedModel,
+                    computeMode: MTPLXComputeMode.smodeStandard.rawValue
+                )
             )
             XCTAssertEqual(store.activeComputeMode, .smodeStandard)
             XCTAssertTrue(store.activeComputeMode.isSMode)
 
-            // A configuration that still names the retired tier is S-Mode.
-            let retired = MTPLXBackendStore(configuration: MTPLXAppConfiguration(computeMode: "smode_extreme"))
+            // A configuration that still names the retired tier is S-Mode on supported models.
+            let retired = MTPLXBackendStore(
+                configuration: MTPLXAppConfiguration(model: supportedModel, computeMode: "smode_extreme")
+            )
             XCTAssertEqual(retired.activeComputeMode, .smodeStandard)
 
-            let losslessStore = MTPLXBackendStore(configuration: MTPLXAppConfiguration())
+            // Switching to an unsupported model stays on Default without wiping saved preference.
+            let unsupported = MTPLXBackendStore(
+                configuration: MTPLXAppConfiguration(
+                    model: "Youssofal/Qwen3.6-35B-A3B-MTPLX-Optimized-Speed",
+                    computeMode: MTPLXComputeMode.smodeStandard.rawValue
+                )
+            )
+            XCTAssertEqual(unsupported.activeComputeMode, .lossless)
+            XCTAssertFalse(unsupported.activeComputeMode.isSMode)
+            XCTAssertEqual(unsupported.configuration.computeMode, MTPLXComputeMode.smodeStandard.rawValue)
+
+            let losslessStore = MTPLXBackendStore(configuration: MTPLXAppConfiguration(model: supportedModel))
             XCTAssertEqual(losslessStore.activeComputeMode, .lossless)
             XCTAssertFalse(losslessStore.activeComputeMode.isSMode)
         }

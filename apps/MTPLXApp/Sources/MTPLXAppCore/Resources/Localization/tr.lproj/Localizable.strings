@@ -2043,3 +2043,16 @@
 "Save and open Dashboard" = "Kaydet ve Panoyu aç";
 "Couldn't save your setup" = "Kurulumunuz kaydedilemedi";
 "Your model and tuning are kept, so nothing is downloaded again. Press the button below to save again." = "Modeliniz ve ayarınız korunur, bu yüzden hiçbir şey yeniden indirilmez. Yeniden kaydetmek için aşağıdaki düğmeye basın.";
+"S-Mode isn't available for this model." = "S-Modu bu model için kullanılamıyor.";
+"Download the faster drafter below to use S-Mode on this model." = "Bu modelde S-Modu'nu kullanmak için aşağıdan daha hızlı taslak oluşturucuyu indirin.";
+"macOS thermal throttling active" = "macOS termal kısma etkin";
+"Apple thermal throttling (High Power still ON)" = "Apple termal kısma (Yüksek Güç hâlâ AÇIK)";
+"Storage (Default)" = "Depolama (Varsayılan)";
+"Streams the 12.8 GB n-gram table from SSD to save memory with near-RAM speed." = "12,8 GB n-gram tablosunu SSD'den akıtarak RAM'e yakın hızda bellek tasarrufu sağlar.";
+"Saves about 12.8 GB of RAM when streamed from SSD." = "SSD'den akıtıldığında yaklaşık 12,8 GB RAM tasarrufu sağlar.";
+"Runs the fans at full speed and turns on High Power Mode on AC and battery. macOS manages thermal limits on its own." = "Fanları tam hızda çalıştırır ve hem prizde hem pilde Yüksek Güç Modu'nu açar. Termal sınırları macOS kendi yönetir.";
+"GPU Die" = "GPU Çipi";
+"Peak Board" = "Kart Zirvesi";
+"Peak Board (%@)" = "Kart Zirvesi (%@)";
+"Low" = "Düşük";
+"High Power paused" = "Yüksek Güç duraklatıldı";

@@ -74,3 +74,60 @@ public enum MTPLXComputeMode: String, CaseIterable, Codable, Sendable {
             .replacingOccurrences(of: "-", with: "_")
     }
 }
+
+public extension MTPLXComputeMode {
+    /// True when the model family ships a bundled or optional S-Mode block
+    /// drafter (`qwen4_moe`, `inkling2`), or when the pack carries a local
+    /// drafter on disk or advertises an optional drafter download.
+    static func isSModeSupported(
+        forFamily family: String,
+        hasLocalDrafter: Bool = false,
+        hasOptionalDrafter: Bool = false
+    ) -> Bool {
+        if hasLocalDrafter || hasOptionalDrafter { return true }
+        let normalized = family
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+        return normalized == Qwen4Family.moe
+            || normalized == "inkling2"
+            || normalized == "inkling2_loop"
+    }
+
+    /// True when a local pack directory on disk holds a non-empty
+    /// `.safetensors` file under `block_drafter/` or `drafter/`.
+    static func hasLocalBlockDrafter(atModelPath model: String) -> Bool {
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let folderURL: URL
+        if trimmed.hasPrefix("file://"), let parsed = URL(string: trimmed), parsed.isFileURL {
+            folderURL = parsed
+        } else if trimmed.hasPrefix("/") || trimmed.hasPrefix("~") {
+            folderURL = URL(
+                fileURLWithPath: NSString(string: trimmed).expandingTildeInPath,
+                isDirectory: true
+            )
+        } else if let installed = MTPLXModelOption.option(matching: trimmed)?.installedLocalPath {
+            folderURL = URL(
+                fileURLWithPath: NSString(string: installed).expandingTildeInPath,
+                isDirectory: true
+            )
+        } else {
+            return false
+        }
+        let fm = FileManager.default
+        for subdir in ["block_drafter", "drafter"] {
+            let dir = folderURL.appendingPathComponent(subdir, isDirectory: true)
+            guard let entries = try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.fileSizeKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for entry in entries where entry.pathExtension.lowercased() == "safetensors" {
+                let size = (try? entry.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                if size > 0 { return true }
+            }
+        }
+        return false
+    }
+}

@@ -2043,3 +2043,16 @@
 "Save and open Dashboard" = "저장하고 대시보드 열기";
 "Couldn't save your setup" = "설정을 저장할 수 없습니다";
 "Your model and tuning are kept, so nothing is downloaded again. Press the button below to save again." = "모델과 튜닝은 유지되므로 아무것도 다시 다운로드되지 않습니다. 아래 버튼을 눌러 다시 저장하십시오.";
+"S-Mode isn't available for this model." = "이 모델에서는 S-모드를 사용할 수 없습니다.";
+"Download the faster drafter below to use S-Mode on this model." = "이 모델에서 S-모드를 사용하려면 아래에서 빠른 드래프터를 다운로드하세요.";
+"macOS thermal throttling active" = "macOS 열 스로틀링 활성";
+"Apple thermal throttling (High Power still ON)" = "Apple 열 스로틀링 중 (고성능 모드 계속 켜짐)";
+"Storage (Default)" = "저장 장치 (기본값)";
+"Streams the 12.8 GB n-gram table from SSD to save memory with near-RAM speed." = "12.8 GB n-gram 테이블을 SSD에서 스트리밍하여 RAM에 가까운 속도로 메모리를 절약합니다.";
+"Saves about 12.8 GB of RAM when streamed from SSD." = "SSD에서 스트리밍하면 약 12.8 GB의 RAM을 절약합니다.";
+"Runs the fans at full speed and turns on High Power Mode on AC and battery. macOS manages thermal limits on its own." = "팬을 최대 속도로 돌리고 전원 어댑터와 배터리 모두에서 고성능 모드를 켭니다. 열 한도는 macOS가 자체적으로 관리합니다.";
+"GPU Die" = "GPU 다이";
+"Peak Board" = "보드 최고 온도";
+"Peak Board (%@)" = "보드 최고 온도 (%@)";
+"Low" = "낮음";
+"High Power paused" = "고성능 일시 중지됨";

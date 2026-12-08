@@ -2043,3 +2043,16 @@
 "Save and open Dashboard" = "حفظ وفتح لوحة التحكم";
 "Couldn't save your setup" = "تعذّر حفظ إعدادك";
 "Your model and tuning are kept, so nothing is downloaded again. Press the button below to save again." = "تم الاحتفاظ بنموذجك وبالضبط، لذا لن يُعاد تنزيل أي شيء. اضغط على الزر أدناه للحفظ مجدداً.";
+"S-Mode isn't available for this model." = "وضع S غير متاح لهذا النموذج.";
+"Download the faster drafter below to use S-Mode on this model." = "نزّل المسوِّد الأسرع أدناه لاستخدام وضع S مع هذا النموذج.";
+"macOS thermal throttling active" = "الحد الحراري في macOS نشط";
+"Apple thermal throttling (High Power still ON)" = "الحد الحراري من Apple (الطاقة العالية لا تزال قيد التشغيل)";
+"Storage (Default)" = "التخزين (افتراضي)";
+"Streams the 12.8 GB n-gram table from SSD to save memory with near-RAM speed." = "يبث جدول n-gram بحجم 12.8 GB من قرص SSD لتوفير الذاكرة بسرعة قريبة من RAM.";
+"Saves about 12.8 GB of RAM when streamed from SSD." = "يوفر نحو 12.8 GB من ذاكرة RAM عند البث من SSD.";
+"Runs the fans at full speed and turns on High Power Mode on AC and battery. macOS manages thermal limits on its own." = "يشغّل المراوح بأقصى سرعة ويفعّل نمط الطاقة العالية على الشاحن والبطارية. يدير macOS الحدود الحرارية تلقائياً.";
+"GPU Die" = "شريحة GPU";
+"Peak Board" = "ذروة اللوحة";
+"Peak Board (%@)" = "ذروة اللوحة (%@)";
+"Low" = "منخفض";
+"High Power paused" = "الطاقة العالية متوقفة مؤقتاً";

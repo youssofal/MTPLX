@@ -421,7 +421,7 @@ final class W1FSModeAndCoolingTests: XCTestCase {
 
         XCTAssertEqual(MTPLXFanMode.allCases.map(\.pinsFansAtMax), [false, false, true, true])
         XCTAssertEqual(MTPLXFanMode.allCases.map(\.overdriveMode), [.off, .off, .off, .max])
-        XCTAssertTrue(MTPLXFanMode.overdrive.help.contains("High Power Mode on AC power"))
+        XCTAssertTrue(MTPLXFanMode.overdrive.help.contains("High Power Mode on AC and battery"))
         XCTAssertFalse(MTPLXFanMode.max.help.contains("High Power"))
 
         // A settings file from before the four tiers stores them apart.
@@ -511,7 +511,8 @@ final class W1FSModeAndCoolingTests: XCTestCase {
     func testAnOverTemperatureReleaseSaysTheFansAreStillHeld() throws {
         let overtemp = OverdriveHealth(
             mode: "max", activeTier: "stock", gpuFreqMHz: 900, maxFreqMHz: 1620, midFreqMHz: 1278,
-            floorFreqMHz: 796, dieTempC: 93.4, fanRPM: 7826, thermalGuardState: "emergency_released",
+            floorFreqMHz: 636, dieTempC: 93.4, fanRPM: 7826, thermalGuardState: "emergency_released",
+            powermodePausedByGuard: true,
             fanMaxRPM: 7826, fanMode: "overdrive", tempSensor: "TCMb", gpuPowerW: 11.88,
             emergencyCause: "overtemp_emergency", recoveryRemainingS: 23.2
         )
@@ -530,18 +531,33 @@ final class W1FSModeAndCoolingTests: XCTestCase {
         XCTAssertTrue(readout.thermalThrottling)
         XCTAssertNil(readout.lowBatteryNotice)
 
+        // When powermode was NOT stepped down (_mutated == false), never claim High Power paused.
+        var unmutated = overtemp
+        unmutated.powermodePausedByGuard = false
+        let cltmReadout = try XCTUnwrap(OverdriveReadout(unmutated, thermalPressureLevel: "heavy"))
+        XCTAssertEqual(cltmReadout.guardState, "Apple thermal throttling (High Power still ON)")
+        XCTAssertFalse(cltmReadout.highPowerPaused)
+        XCTAssertTrue(cltmReadout.appleCltmActive)
+        XCTAssertNil(cltmReadout.recovery)
+
         // A sensor failure hands the fans back too, and says so.
         var sensor = overtemp
         sensor.emergencyCause = "sensor_failure"
         XCTAssertEqual(OverdriveReadout(sensor)?.guardState, "Back on Apple's defaults")
         XCTAssertNil(OverdriveReadout(sensor)?.recovery)
 
-        // A daemon that names no cause: the fans' own speed decides.
-        let atMax = OverdriveHealth(mode: "max", fanRPM: 7700, thermalGuardState: "emergency_released")
+        // When the guard actually stepped powermode down with no explicit cause, fan speed decides.
+        let atMax = OverdriveHealth(
+            mode: "max", fanRPM: 7700, thermalGuardState: "emergency_released",
+            powermodePausedByGuard: true
+        )
         XCTAssertEqual(
             OverdriveReadout(atMax, fanMaxRPM: 7826)?.guardState, "High Power paused, fans holding Max"
         )
-        let spunDown = OverdriveHealth(mode: "max", fanRPM: 2100, thermalGuardState: "emergency_released")
+        let spunDown = OverdriveHealth(
+            mode: "max", fanRPM: 2100, thermalGuardState: "emergency_released",
+            powermodePausedByGuard: true
+        )
         XCTAssertEqual(OverdriveReadout(spunDown, fanMaxRPM: 7826)?.guardState, "Back on Apple's defaults")
     }
 

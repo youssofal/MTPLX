@@ -1199,9 +1199,47 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         advancedControlsActive ? adaptiveDepth : nil
     }
 
+    /// The compute mode as the launch reads it. Returns `.lossless` when the
+    /// model does not support S-Mode, preserving the saved `computeMode` so
+    /// switching back to a supported model keeps the user's choice.
+    public func effectiveComputeMode(
+        modelFamily: String,
+        hasLocalDrafter: Bool = false,
+        hasOptionalDrafter: Bool = false
+    ) -> MTPLXComputeMode {
+        guard MTPLXComputeMode.isSModeSupported(
+            forFamily: modelFamily,
+            hasLocalDrafter: hasLocalDrafter,
+            hasOptionalDrafter: hasOptionalDrafter
+        ) else {
+            return .lossless
+        }
+        return MTPLXComputeMode.normalized(computeMode)
+    }
+
     /// The speculation override as the launch reads it.
     public var effectiveSpeculationMode: MTPLXSpeculationMode {
         advancedControlsActive ? MTPLXSpeculationMode.normalized(speculationMode) : .auto
+    }
+
+    /// The speculation override scoped to a model family: drops
+    /// `block-drafter` back to `.auto` on models without S-Mode drafter support.
+    public func effectiveSpeculationMode(
+        modelFamily: String,
+        hasLocalDrafter: Bool = false,
+        hasOptionalDrafter: Bool = false
+    ) -> MTPLXSpeculationMode {
+        let mode = effectiveSpeculationMode
+        if mode == .blockDrafter,
+           !MTPLXComputeMode.isSModeSupported(
+               forFamily: modelFamily,
+               hasLocalDrafter: hasLocalDrafter,
+               hasOptionalDrafter: hasOptionalDrafter
+           )
+        {
+            return .auto
+        }
+        return mode
     }
 
     /// The attention width as the launch reads it. Only the Qwen 4

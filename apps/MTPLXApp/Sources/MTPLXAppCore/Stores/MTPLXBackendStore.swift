@@ -963,21 +963,87 @@ public final class MTPLXBackendStore: ObservableObject {
         return result
     }
 
+    private var cachedLocalDrafterModel: String?
+    private var cachedLocalDrafterPresent = false
+
+    /// Cached check for a local `block_drafter/` or `drafter/` directory inside
+    /// `configuration.model`, refreshed only when the model path changes or a
+    /// drafter install finishes so 500ms SSE ticks perform zero filesystem I/O.
+    public var configuredModelHasLocalDrafter: Bool {
+        let model = configuration.model
+        if cachedLocalDrafterModel != model {
+            cachedLocalDrafterModel = model
+            cachedLocalDrafterPresent = MTPLXComputeMode.hasLocalBlockDrafter(atModelPath: model)
+        }
+        return cachedLocalDrafterPresent
+    }
+
+    /// True when the configured model advertises an optional S-Mode drafter
+    /// in the latest update check rows.
+    public var configuredModelHasOptionalDrafter: Bool {
+        let model = configuration.model
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let folder: String? = (trimmed.hasPrefix("/") || trimmed.hasPrefix("~") || trimmed.hasPrefix("file://"))
+            ? ModelLibrary.canonicalURL(for: trimmed).path
+            : nil
+        let repoID = MTPLXModelOption.option(matching: model)?.hfModelID ?? model
+        return modelUpdates.checkRow(installedPath: folder, repoID: repoID)?.optionalDrafter?.available == true
+    }
+
+    /// True when the configured model supports S-Mode (by family, local
+    /// drafter directory, or advertised optional drafter).
+    public var isSModeSupportedForConfiguredModel: Bool {
+        let family = MTPLXModelOption.modelFamily(for: configuration.model)
+        if MTPLXComputeMode.isSModeSupported(forFamily: family) { return true }
+        if configuredModelHasOptionalDrafter { return true }
+        return configuredModelHasLocalDrafter
+    }
+
     /// Active compute mode: live server mode when running, falling back to the
-    /// persisted launch setting so an opt-in lossy S-Mode warning remains
-    /// visible across app relaunches.
+    /// effective launch mode for the configured model (`.lossless` on models
+    /// without S-Mode support while preserving the saved preference).
     public var activeComputeMode: MTPLXComputeMode {
         if case .running = daemonState, let health {
+            if health.effectiveSModeRuntime?.smodeSupported == false {
+                return .lossless
+            }
             let live = health.effectiveComputeMode
             if live.isSMode || health.runtimeReceipt != nil || health.computeMode != nil {
+                if live.isSMode,
+                   health.effectiveSModeRuntime?.smodeSupported == nil,
+                   health.effectiveSModeRuntime?.blockDrafterActive != true
+                {
+                    let liveModel = health.modelPath.isEmpty ? health.model : health.modelPath
+                    let liveFamily = MTPLXModelOption.modelFamily(for: liveModel)
+                    if !liveFamily.isEmpty, liveFamily != "unknown",
+                       !MTPLXComputeMode.isSModeSupported(
+                           forFamily: liveFamily,
+                           hasLocalDrafter: liveModel == configuration.model
+                               ? configuredModelHasLocalDrafter
+                               : MTPLXComputeMode.hasLocalBlockDrafter(atModelPath: liveModel),
+                           hasOptionalDrafter: liveModel == configuration.model && configuredModelHasOptionalDrafter
+                       )
+                    {
+                        return .lossless
+                    }
+                }
                 return live
             }
         }
-        return MTPLXComputeMode.normalized(configuration.computeMode)
+        let family = MTPLXModelOption.modelFamily(for: configuration.model)
+        return configuration.effectiveComputeMode(
+            modelFamily: family,
+            hasLocalDrafter: configuredModelHasLocalDrafter,
+            hasOptionalDrafter: configuredModelHasOptionalDrafter
+        )
     }
 
     /// Persist a new immutable compute mode and restart the daemon when running.
+    /// Ignores requests to turn on S-Mode for an unsupported model.
     public func setComputeMode(_ mode: MTPLXComputeMode) async throws {
+        if mode.isSMode && !isSModeSupportedForConfiguredModel {
+            return
+        }
         var next = configuration
         next.computeMode = mode.rawValue
         try await applyConfiguration(next, restartIfRunning: true)
@@ -2697,11 +2763,13 @@ public final class MTPLXBackendStore: ObservableObject {
         case .completed:
             modelPackTransfer = nil
         }
-        if kind == .drafter,
-           let index = modelUpdates.firstIndex(where: { $0.id == update.id }) {
-            // Shown as installed at once. The check below confirms it from
-            // disk, and a check that cannot run leaves this in place.
-            modelUpdates[index].optionalDrafter?.installed = true
+        if kind == .drafter {
+            cachedLocalDrafterModel = nil
+            if let index = modelUpdates.firstIndex(where: { $0.id == update.id }) {
+                // Shown as installed at once. The check below confirms it from
+                // disk, and a check that cannot run leaves this in place.
+                modelUpdates[index].optionalDrafter?.installed = true
+            }
         }
         // The running daemon has the old tensors mapped; flag the
         // restart affordance when the pack is the one it serves (matched

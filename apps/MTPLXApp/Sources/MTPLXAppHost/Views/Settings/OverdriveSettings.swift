@@ -30,7 +30,7 @@ struct OverdriveReadout: Equatable {
 
         var label: String {
             switch rung {
-            case .floor: return tr("Floor")
+            case .floor: return tr("Low")
             case .mid: return tr("Mid")
             case .max: return tr("Max")
             }
@@ -48,10 +48,16 @@ struct OverdriveReadout: Equatable {
     let clockFraction: Double?
     /// The detected ladder, lowest rung first.
     let rungs: [RungReadout]
-    /// Die temperature in whole degrees Celsius: "71".
+    /// Legacy single peak die temperature in whole degrees Celsius: "86".
     let dieTemperature: String?
-    /// The sensor the temperature was read from, as macOS names it: "TCMb".
+    /// The sensor `dieTemperature` was read from, as macOS names it: "TCMb".
     let temperatureSensor: String?
+    /// Mean live GPU die temperature (`Tg**` avg) in whole degrees Celsius: "73".
+    let gpuDieTemperature: String?
+    /// Peak SoC/board hotspot temperature (`TCMb`) in whole degrees Celsius: "86".
+    let hotspotTemperature: String?
+    /// Sensor label for `hotspotTemperature`, e.g. "TCMb".
+    let hotspotSensor: String?
     /// Fan speed, grouped: "3,200".
     let fanRPM: String?
     /// The fans' top speed, grouped: "7,826".
@@ -62,8 +68,13 @@ struct OverdriveReadout: Equatable {
     let thermalPressure: String?
     /// macOS is slowing the GPU for heat right now.
     let thermalThrottling: Bool
-    /// The guard gave up High Power Mode to shed heat and still holds the
-    /// fans: a step back it recovers from, not a fault.
+    /// Apple CLTM (`thermalmonitord`) is clamping clocks while High Power Mode
+    /// was NOT stepped back by MTPLX's thermal guard.
+    let appleCltmActive: Bool
+    /// Active CLTM clamp P-state label when reported, e.g. "P3 · 636 MHz".
+    let cltmPState: String?
+    /// The guard actually stepped `pmset` High Power Mode down (`_mutated == true`)
+    /// and still holds the fans at max.
     let highPowerPaused: Bool
     /// When the guard resumes after an over-temperature release.
     let recovery: String?
@@ -112,6 +123,14 @@ struct OverdriveReadout: Equatable {
             String(format: "%.0f", locale: L10n.language.locale, $0)
         }
         temperatureSensor = health.tempSensor
+        gpuDieTemperature = health.gpuTempAvgC.map {
+            String(format: "%.0f", locale: L10n.language.locale, $0)
+        }
+        let rawHotspot = health.socHotspotTempC ?? (health.gpuTempAvgC != nil ? health.dieTempC : nil)
+        hotspotTemperature = rawHotspot.map {
+            String(format: "%.0f", locale: L10n.language.locale, $0)
+        }
+        hotspotSensor = health.socHotspotSensor ?? health.tempSensor
         fanRPM = health.fanRPM.map { Format.integer($0) }
         fanCeiling = fanTop.map { Format.integer($0) }
         gpuPower = health.gpuPowerW.map {
@@ -119,10 +138,21 @@ struct OverdriveReadout: Equatable {
         }
         thermalPressure = ThermalPressureWording.label(thermalPressureLevel)
         thermalThrottling = ThermalPressureNotice.isThrottling(thermalPressureLevel)
-        let released = health.thermalGuardState?.lowercased() == "emergency_released"
-        let fansHeld = released && Self.fansHeldAfterRelease(health, fanMaxRPM: fanTop)
+        cltmPState = health.gpuCltmPState
+        let pausedByGuard = health.isHighPowerPausedByGuard
+        let fansHeld = pausedByGuard && Self.fansHeldAfterRelease(health, fanMaxRPM: fanTop)
+        let cltmActive = health.isAppleCLTMClamped(thermalPressureLevel: thermalPressureLevel)
         highPowerPaused = fansHeld
-        guardState = Self.guardWording(health, fansHeld: fansHeld)
+        appleCltmActive = cltmActive
+        if pausedByGuard {
+            guardState = fansHeld
+                ? tr("High Power paused, fans holding Max")
+                : tr("Back on Apple's defaults")
+        } else if cltmActive {
+            guardState = Self.cltmWording(health)
+        } else {
+            guardState = Self.guardWording(health)
+        }
         if fansHeld, let remaining = health.recoveryRemainingS, remaining > 0 {
             recovery = tr("High Power returns in about %lld s", Int(remaining.rounded(.up)))
         } else {
@@ -134,7 +164,18 @@ struct OverdriveReadout: Equatable {
                 Int((health.batteryPct ?? 0).rounded())
             )
             : nil
-        guardLevel = health.guardLevel
+        if cltmActive {
+            guardLevel = .steppedDown
+        } else if pausedByGuard {
+            guardLevel = .tripped
+        } else if health.thermalGuardState?.lowercased() == "emergency_released",
+                  health.powermodePausedByGuard == false,
+                  health.emergencyCause?.lowercased() != "sensor_failure"
+        {
+            guardLevel = .nominal
+        } else {
+            guardLevel = health.guardLevel
+        }
         unsupported = !health.isSupported
         // The note is about a governor that is running; an unsupported Mac
         // gets the plain reason instead.
@@ -142,18 +183,30 @@ struct OverdriveReadout: Equatable {
         reason = health.reason
     }
 
-    /// The guard's five states in the app's own words. A release reads
-    /// "Back on Apple's defaults" only when the fans went back too.
-    private static func guardWording(_ health: OverdriveHealth, fansHeld: Bool) -> String? {
+    private static func cltmWording(_ health: OverdriveHealth) -> String {
+        health.isHighPowerActiveDuringCLTM
+            ? tr("Apple thermal throttling (High Power still ON)")
+            : tr("macOS thermal throttling active")
+    }
+
+    /// The guard's states in plain words when `powermode_paused_by_guard` is
+    /// not true. Never emits "High Power paused" unless the daemon actually
+    /// stepped `pmset` powermode down (`_mutated == true`).
+    private static func guardWording(_ health: OverdriveHealth) -> String? {
         switch health.thermalGuardState?.lowercased() {
-        case "inactive": return tr("Inactive")
+        case "inactive", "off": return tr("Inactive")
+        case "active": return tr("Active")
         case "normal": return tr("Nominal")
+        case "cltm_clamped": return cltmWording(health)
         case "step_down_mid": return tr("Stepped down to %@", tr("Mid"))
-        case "step_down_floor": return tr("Stepped down to %@", tr("Floor"))
+        case "step_down_floor": return tr("Stepped down to %@", tr("Low"))
         case "emergency_released":
-            return fansHeld
-                ? tr("High Power paused, fans holding Max")
-                : tr("Back on Apple's defaults")
+            if health.powermodePausedByGuard == false,
+               health.emergencyCause?.lowercased() != "sensor_failure"
+            {
+                return tr("Active")
+            }
+            return tr("Back on Apple's defaults")
         default: return health.thermalGuardDisplay
         }
     }
@@ -181,7 +234,8 @@ struct OverdriveReadout: Equatable {
 
     /// True when there is at least one reading for the row of small stats.
     var hasStats: Bool {
-        !rungs.isEmpty || dieTemperature != nil || fanRPM != nil
+        !rungs.isEmpty || gpuDieTemperature != nil || hotspotTemperature != nil
+            || dieTemperature != nil || fanRPM != nil
             || gpuPower != nil || thermalPressure != nil
     }
 
@@ -241,7 +295,17 @@ struct OverdriveTelemetryCard: View {
                     ForEach(readout.rungs) { rung in
                         stat(label: rung.label, value: rung.value, unit: "MHz", lit: rung.active)
                     }
-                    if let dieTemperature = readout.dieTemperature {
+                    if readout.gpuDieTemperature != nil || readout.hotspotTemperature != nil {
+                        if let gpuDie = readout.gpuDieTemperature {
+                            stat(label: tr("GPU Die"), value: gpuDie, unit: "°C")
+                        }
+                        if let hotspot = readout.hotspotTemperature {
+                            let label = readout.hotspotSensor.map {
+                                tr("Peak Board (%@)", $0)
+                            } ?? tr("Peak Board")
+                            stat(label: label, value: hotspot, unit: "°C")
+                        }
+                    } else if let dieTemperature = readout.dieTemperature {
                         stat(
                             label: [tr("Die temperature"), readout.temperatureSensor]
                                 .compactMap { $0 }
@@ -264,7 +328,7 @@ struct OverdriveTelemetryCard: View {
                         stat(
                             label: tr("Thermal pressure"),
                             value: thermalPressure,
-                            unit: "",
+                            unit: readout.appleCltmActive ? (readout.cltmPState ?? "") : "",
                             tint: readout.thermalThrottling ? Brand.warning : nil
                         )
                     }
@@ -374,13 +438,16 @@ struct OverdriveTelemetryCard: View {
                 Circle()
                     .fill(guardTint)
                     .frame(width: 5, height: 5)
-                Text(tr("Thermal guard"))
-                    .foregroundStyle(Brand.typeTertiary)
+                if !readout.appleCltmActive {
+                    Text(tr("Thermal guard"))
+                        .foregroundStyle(Brand.typeTertiary)
+                }
                 Text(verbatim: state)
                     .foregroundStyle(guardTint)
             }
             .font(.system(size: 10, weight: .semibold, design: .monospaced))
             .lineLimit(1)
+            .minimumScaleFactor(0.78)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background {

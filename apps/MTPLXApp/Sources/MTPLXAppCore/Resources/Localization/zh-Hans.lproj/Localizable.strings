@@ -2043,3 +2043,16 @@
 "Save and open Dashboard" = "保存并打开仪表盘";
 "Couldn't save your setup" = "无法保存你的设置";
 "Your model and tuning are kept, so nothing is downloaded again. Press the button below to save again." = "你的模型和调优已保留，因此不会重新下载任何内容。请点按下方按钮再次保存。";
+"S-Mode isn't available for this model." = "此模型不支持 S 模式。";
+"Download the faster drafter below to use S-Mode on this model." = "请在下方下载快速草稿器，以在此模型上使用 S 模式。";
+"macOS thermal throttling active" = "macOS 温控降频已触发";
+"Apple thermal throttling (High Power still ON)" = "Apple 温控降频中（高功率模式仍开启）";
+"Storage (Default)" = "存储（默认）";
+"Streams the 12.8 GB n-gram table from SSD to save memory with near-RAM speed." = "从 SSD 流式读取 12.8 GB n-gram 表，以接近内存的速度节省内存占用。";
+"Saves about 12.8 GB of RAM when streamed from SSD." = "从 SSD 流式读取可节省约 12.8 GB 内存。";
+"Runs the fans at full speed and turns on High Power Mode on AC and battery. macOS manages thermal limits on its own." = "让风扇全速运转，并在接通电源和电池供电时开启高功率模式。温度限制由 macOS 自行管理。";
+"GPU Die" = "GPU 核心";
+"Peak Board" = "主板峰值";
+"Peak Board (%@)" = "主板峰值 (%@)";
+"Low" = "低";
+"High Power paused" = "高功率已暂停";

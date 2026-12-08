@@ -2029,6 +2029,8 @@ public struct DeclineCounters: Codable, Equatable, Sendable {
 /// selected mode. Every field is optional and read on its own.
 public struct SModeRuntimeHealth: Codable, Equatable, Sendable {
     public var mode: String?
+    public var smodeSupported: Bool?
+    public var smodeUnavailableReason: String?
     public var speculationActive: String?
     public var attentionQuantActive: String?
     public var kvQuantActive: String?
@@ -2044,6 +2046,8 @@ public struct SModeRuntimeHealth: Codable, Equatable, Sendable {
 
     public init(
         mode: String? = nil,
+        smodeSupported: Bool? = nil,
+        smodeUnavailableReason: String? = nil,
         speculationActive: String? = nil,
         attentionQuantActive: String? = nil,
         kvQuantActive: String? = nil,
@@ -2054,6 +2058,8 @@ public struct SModeRuntimeHealth: Codable, Equatable, Sendable {
         lastVerifyWidthCounts: [String: Int]? = nil
     ) {
         self.mode = mode
+        self.smodeSupported = smodeSupported
+        self.smodeUnavailableReason = smodeUnavailableReason
         self.speculationActive = speculationActive
         self.attentionQuantActive = attentionQuantActive
         self.kvQuantActive = kvQuantActive
@@ -2066,6 +2072,8 @@ public struct SModeRuntimeHealth: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case mode
+        case smodeSupported = "smode_supported"
+        case smodeUnavailableReason = "smode_unavailable_reason"
         case speculationActive = "speculation_active"
         case attentionQuantActive = "attention_quant_active"
         case kvQuantActive = "kv_quant_active"
@@ -2085,6 +2093,8 @@ public struct SModeRuntimeHealth: Codable, Equatable, Sendable {
             return trimmed.isEmpty ? nil : trimmed
         }
         mode = text(.mode)
+        smodeSupported = try? container.decodeIfPresent(Bool.self, forKey: .smodeSupported)
+        smodeUnavailableReason = text(.smodeUnavailableReason)
         speculationActive = text(.speculationActive)
         attentionQuantActive = text(.attentionQuantActive)
         kvQuantActive = text(.kvQuantActive)
@@ -2104,13 +2114,14 @@ public struct SModeRuntimeHealth: Codable, Equatable, Sendable {
     }
 
     /// Whether a wire value names the block drafter, however it is spelled
-    /// ("block-drafter", "block_drafter").
+    /// ("block-drafter", "block_drafter", "dflash2", "dflash2-block-draft",
+    /// "dflash2_block_draft", "dflash2-tree-verify", "dflash2_tree_verify").
     public static func namesBlockDrafter(_ raw: String?) -> Bool {
         guard let raw else { return false }
         let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
             .replacingOccurrences(of: "_", with: "-")
-        return key == "block-drafter"
+        return key == "block-drafter" || key.hasPrefix("dflash2")
     }
 
     /// Where the n-gram table lives now, when the daemon names one of the
