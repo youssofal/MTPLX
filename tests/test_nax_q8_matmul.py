@@ -161,14 +161,19 @@ def _mirror_nax_q8_np(
     sc = np.asarray(scales_io, dtype=np.float32)[..., None]
     bi = np.asarray(biases_io, dtype=np.float32)[..., None]
 
-    # Exact single-round affine unpack (fma in FP64 -> T mirrors fused half4 FMA
-    # without intermediate overflow, and FP32 FMA -> bfloat4 for BF16).
+    # Exact single-round affine unpack (fma in FP64 -> half mirrors fused half4
+    # FMA for FP16; FP32 FMA clamped to [-65504, 65504] -> half mirrors BF16
+    # mixed-precision dv_b16_tg_f16_f32 weight staging without 7-bit LSB loss).
     if dtype == mx.float16:
         w_exact = q_u8.astype(np.float64) * sc.astype(np.float64) + bi.astype(np.float64)
         w_staged = _round_fp16_np(w_exact).reshape(n, k)
     else:
-        w_f32 = (q_u8.astype(np.float32) * sc + bi).astype(np.float32)
-        w_staged = _round_bf16_np(w_f32).reshape(n, k)
+        w_f32 = np.clip(
+            (q_u8.astype(np.float32) * sc + bi).astype(np.float32),
+            -65504.0,
+            65504.0,
+        )
+        w_staged = _round_fp16_np(w_f32).reshape(n, k)
 
     xf = _round_io_np(x_io, dtype)
     k_blocks = k // 64
@@ -271,6 +276,7 @@ def test_public_api_contract_and_signatures() -> None:
     assert q8.SUPPORTED_GROUPS == (32, 64)
     assert q8.SUPPORTED_DTYPES == (mx.float16, mx.bfloat16)
     assert q8.SUPPORTED_SPLIT_K == (1, 2, 4)
+    assert q8.SUPPORTED_STAGE_K == (32, 64, 128)
 
     sig_avail = inspect.signature(q8.available)
     assert list(sig_avail.parameters.keys()) == []
@@ -482,39 +488,40 @@ def test_tile_geometry_tg_budget_and_single_weight_read() -> None:
         (4, 32): 16384,
         (8, 16): 16384,
     }
-    expected_tg_sx = {
-        (8, 1, 32): 6144,
-        (8, 2, 16): 6144,
-        (8, 2, 32): 10240,
-        (8, 4, 16): 10240,
-        (8, 4, 32): 18432,
-        (8, 8, 16): 18432,
-        (16, 1, 32): 8192,
-        (16, 2, 16): 8192,
-        (16, 2, 32): 12288,
-        (16, 4, 16): 12288,
-        (16, 4, 32): 20480,
-        (16, 8, 16): 20480,
+    expected_tg_k128 = {
+        (1, 32): 8192,
+        (2, 16): 8192,
+        (2, 32): 16384,
+        (4, 16): 16384,
+        (4, 32): 32768,
+        (8, 16): 32768,
     }
     for bm in (8, 16):
         for n_sgs, sg_n in q8.SUPPORTED_TILES:
             tg32 = q8.estimate_tg_bytes(bm, n_sgs, sg_n, stage_k=32)
             tg64 = q8.estimate_tg_bytes(bm, n_sgs, sg_n, stage_k=64)
-            tgsx = q8.estimate_tg_bytes(bm, n_sgs, sg_n, stage_k=64, stage_x=True)
+            tg128 = q8.estimate_tg_bytes(bm, n_sgs, sg_n, stage_k=128)
             threads = n_sgs * 32
             assert tg32 == expected_tg_k32[(n_sgs, sg_n)] <= q8.MAX_TG_BYTES
             assert tg64 == expected_tg_k64[(n_sgs, sg_n)] <= q8.MAX_TG_BYTES
-            assert tgsx == expected_tg_sx[(bm, n_sgs, sg_n)] <= q8.MAX_TG_BYTES
-            assert tg32 % 16 == 0 and tg64 % 16 == 0 and tgsx % 16 == 0
+            assert tg128 == expected_tg_k128[(n_sgs, sg_n)]
+            if n_sgs * sg_n <= 64:
+                assert tg128 <= q8.MAX_TG_BYTES
+            else:
+                with pytest.raises(ValueError, match="TG memory"):
+                    q8.build_metal_source(mx.float16, 64, bm, n_sgs, sg_n, stage_k=128)
+            assert tg32 % 16 == 0 and tg64 % 16 == 0 and tg128 % 16 == 0
             assert 32 <= threads <= q8.MAX_THREADS_PER_TG < q8.M1_THREAD_CEILING
 
     # Device-A sources must never emit threadgroup_barrier (simdgroup_barrier only).
     for dt in (mx.float16, mx.bfloat16):
-        for sk_k in (32, 64):
-            for n_sgs, sg_n in ((1, 32), (2, 32), (4, 32)):
-                src = q8.build_metal_source(dt, 64, 8, n_sgs, sg_n, stage_k=sk_k, stage_x=False)
+        for sk_k in (32, 64, 128):
+            tile_set = ((1, 32), (2, 32)) if sk_k == 128 else ((1, 32), (2, 32), (4, 32))
+            for n_sgs, sg_n in tile_set:
+                src = q8.build_metal_source(dt, 64, 8, n_sgs, sg_n, stage_k=sk_k)
                 assert "threadgroup_barrier" not in src
                 assert "simdgroup_barrier(mem_flags::mem_threadgroup);" in src
+                assert "half w[" in src
 
     # Verify select_tile across all Qwen4 targets + general shapes, M=1..16.
     for narrow in (False, True):
@@ -546,72 +553,84 @@ def test_tile_geometry_tg_budget_and_single_weight_read() -> None:
 
                 if not narrow and (k, n) in {(tk, tn) for _, tk, tn in QWEN4_TARGET_SHAPES}:
                     n_tiles = (n + bn - 1) // bn
-                    if n != 12352:
-                        assert n % bn == 0, f"Unexpected N tail waste on (K={k}, N={n}) with BN={bn}"
-                    assert n_tiles * sk >= 64
+                    assert n % bn == 0, f"Unexpected N tail waste on (K={k}, N={n}) with BN={bn}"
+                    assert n_tiles * sk >= 32
 
-    # Verify out_proj / o_proj (4096 -> 2048) auto-selects split_k=4 (128 TGs)
-    # and respects explicit split_k in (1, 2, 4).
-    assert q8.select_tile(8, 4096, 2048, narrow_tiles=False) == (8, 2, 32, 4)
-    assert q8.select_tile(16, 4096, 2048, narrow_tiles=False) == (16, 2, 32, 4)
+    # Every Qwen4 target auto-selects single-launch BN=64 (2x32, sk=1) so kAlignedN==true
+    # and explicit split_k in (1, 2, 4) overrides are still honored.
+    assert q8.select_tile(8, 4096, 2048, narrow_tiles=False) == (8, 2, 32, 1)
+    assert q8.select_tile(16, 4096, 2048, narrow_tiles=False) == (16, 2, 32, 1)
     for sk in (1, 2, 4):
         assert q8.select_tile(8, 4096, 2048, split_k=sk, narrow_tiles=False)[3] == sk
 
-    # Wide projections (N >= 9856) auto-select BN=128 (4x32), sk=1; 4096..8192 use BN=64 (2x32), sk=1.
-    assert q8.select_tile(8, 2048, 12352, narrow_tiles=False) == (8, 4, 32, 1)
-    assert q8.select_tile(8, 2048, 248320, narrow_tiles=False) == (8, 4, 32, 1)
-    assert q8.select_tile(8, 2048, 9856, narrow_tiles=False) == (8, 4, 32, 1)
+    assert q8.select_tile(8, 2048, 12352, narrow_tiles=False) == (8, 2, 32, 1)
+    assert q8.select_tile(8, 2048, 248320, narrow_tiles=False) == (8, 2, 32, 1)
+    assert q8.select_tile(8, 2048, 9856, narrow_tiles=False) == (8, 2, 32, 1)
     assert q8.select_tile(8, 2048, 4096, narrow_tiles=False) == (8, 2, 32, 1)
     assert q8.select_tile(8, 2048, 6144, narrow_tiles=False) == (8, 2, 32, 1)
 
-    # Auto stage selection: device-A k32 (<9856), device-A k64 (9856..65535), staged-x k64 (>=65536).
-    assert q8._auto_stage_params(4096) == (32, False)
-    assert q8._auto_stage_params(8192) == (32, False)
-    assert q8._auto_stage_params(9856) == (64, False)
-    assert q8._auto_stage_params(12352) == (64, False)
-    assert q8._auto_stage_params(65536) == (64, True)
-    assert q8._auto_stage_params(248320) == (64, True)
+    # Auto stage_k selection: 128B full cacheline burst when K%128==0 and BN<=64, else 64.
+    assert q8._auto_stage_k(2048, bn=64) == 128
+    assert q8._auto_stage_k(2560, bn=64) == 128
+    assert q8._auto_stage_k(4096, bn=64) == 128
+    assert q8._auto_stage_k(128, bn=32) == 128
+    assert q8._auto_stage_k(64, bn=64) == 64
+    assert q8._auto_stage_k(192, bn=64) == 64
+    assert q8._auto_stage_k(2048, bn=128) == 64
 
 
 def test_wins_smode_fence_boundaries() -> None:
     """Empirical M5 Max S-Mode fence routes strictly winning (M, K, N, dtype) cells."""
-    # M <= 4 never fires (zero QMV/qproduct regression at M=4).
-    assert not q8.wins_smode_fence(4, 2048, 12352, dtype=mx.float16)
-    assert not q8.wins_smode_fence(4, 2048, 248320, dtype=mx.bfloat16)
-    assert not q8.wins_smode_fence(6, 2048, 248320, dtype=mx.bfloat16)
-    # GDN.in_proj_fused (12352): M=8..16 FP16, M=9..16 BF16.
-    assert q8.wins_smode_fence(8, 2048, 12352, dtype=mx.float16)
-    assert not q8.wins_smode_fence(8, 2048, 12352, dtype=mx.bfloat16)
-    assert q8.wins_smode_fence(12, 2048, 12352, dtype=mx.bfloat16)
-    assert q8.wins_smode_fence(16, 2048, 12352, dtype=mx.float16)
-    assert q8.wins_smode_fence(16, 2048, 12352, dtype=mx.bfloat16)
-    # QSA.qkv_fused (9856) and q_proj (8192).
-    assert q8.wins_smode_fence(8, 2048, 9856, dtype=mx.float16)
-    assert not q8.wins_smode_fence(8, 2048, 9856, dtype=mx.bfloat16)
-    assert not q8.wins_smode_fence(8, 2048, 8192, dtype=mx.float16)
-    assert q8.wins_smode_fence(9, 2048, 9856, dtype=mx.bfloat16)
-    assert q8.wins_smode_fence(12, 2048, 9856, dtype=mx.bfloat16)
-    assert q8.wins_smode_fence(16, 2048, 9856, dtype=mx.bfloat16)
-    assert q8.wins_smode_fence(16, 2048, 8192, dtype=mx.float16)
-    # dense_6144 (2048->6144).
-    assert q8.wins_smode_fence(6, 2048, 6144, dtype=mx.float16)
-    assert q8.wins_smode_fence(8, 2048, 6144, dtype=mx.float16)
-    assert not q8.wins_smode_fence(8, 2048, 6144, dtype=mx.bfloat16)
-    assert q8.wins_smode_fence(12, 2048, 6144, dtype=mx.bfloat16)
-    # out_proj (4096->2048) and in_proj_z (2048->4096): M=9..16.
-    assert not q8.wins_smode_fence(8, 4096, 2048, dtype=mx.float16)
-    assert q8.wins_smode_fence(9, 4096, 2048, dtype=mx.float16)
-    assert q8.wins_smode_fence(16, 4096, 2048, dtype=mx.bfloat16)
-    assert not q8.wins_smode_fence(8, 2048, 4096, dtype=mx.float16)
-    assert q8.wins_smode_fence(12, 2048, 4096, dtype=mx.bfloat16)
-    # compact_head (65536) and lm_head (248320): M=8..16 both dtypes.
-    assert q8.wins_smode_fence(8, 2048, 65536, dtype=mx.float16)
-    assert q8.wins_smode_fence(16, 2048, 65536, dtype=mx.bfloat16)
-    assert q8.wins_smode_fence(8, 2048, 248320, dtype=mx.float16)
-    assert q8.wins_smode_fence(12, 2048, 248320, dtype=mx.bfloat16)
-    assert q8.wins_smode_fence(16, 2048, 248320, dtype=mx.bfloat16)
+    # M <= 6 stays on faster scalar QMV / qproduct (zero M=4..6 regression).
+    for dt in (mx.float16, mx.bfloat16):
+        for m_low in (4, 5, 6):
+            for k, n in (
+                (2048, 12352),
+                (2048, 10240),
+                (2048, 9856),
+                (2048, 8192),
+                (2048, 6144),
+                (2048, 4096),
+                (4096, 2048),
+                (2048, 65536),
+                (2048, 248320),
+            ):
+                assert not q8.wins_smode_fence(m_low, k, n, dtype=dt)
+
+    # M=7..16 wins EVERY Qwen4-35B trunk dense shape + vocab head on BOTH BF16 & FP16.
+    for dt in (mx.float16, mx.bfloat16):
+        for m_hi in (7, 8, 9, 12, 16):
+            for k, n in (
+                (2048, 12352),
+                (2048, 10240),
+                (2048, 9856),
+                (2048, 9216),
+                (2048, 8192),
+                (2048, 6144),
+                (2048, 4096),
+                (4096, 2048),
+                (6144, 2560),
+                (2048, 65536),
+                (2048, 248320),
+            ):
+                assert q8.wins_smode_fence(m_hi, k, n, dtype=dt), f"Expected ON: {dt} M={m_hi} {k}->{n}"
+
+    # Unaligned N % 64 != 0 (Flash-Next 16544): FP16 wins M=7..16, BF16 fenced to M=9..16.
+    assert q8.wins_smode_fence(7, 2560, 16544, dtype=mx.float16)
+    assert q8.wins_smode_fence(8, 2560, 16544, dtype=mx.float16)
+    assert not q8.wins_smode_fence(7, 2560, 16544, dtype=mx.bfloat16)
+    assert not q8.wins_smode_fence(8, 2560, 16544, dtype=mx.bfloat16)
+    assert q8.wins_smode_fence(9, 2560, 16544, dtype=mx.bfloat16)
+    assert q8.wins_smode_fence(12, 2560, 16544, dtype=mx.bfloat16)
+
+    # K % 128 == 64 falls back to stage_k=64 -> fenced to M=9..16.
+    assert not q8.wins_smode_fence(8, 2112, 8192, dtype=mx.float16)
+    assert not q8.wins_smode_fence(8, 2112, 248320, dtype=mx.bfloat16)
+    assert q8.wins_smode_fence(9, 2112, 8192, dtype=mx.bfloat16)
+
     # Unsupported width / bits stay rejected.
     assert not q8.wins_smode_fence(12, 2048, 1024, dtype=mx.float16)
+    assert not q8.wins_smode_fence(12, 2048, 2048, dtype=mx.bfloat16)
     assert not q8.wins_smode_fence(12, 2048, 12352, bits=4, dtype=mx.float16)
 
 
@@ -759,6 +778,67 @@ def test_cpu_mirror_nan_row_isolation() -> None:
         assert np.all(np.isfinite(y[r]))
 
 
+def test_cpu_mirror_bf16_half_staging_preserves_q8_lsb_and_cuts_kl() -> None:
+    """Mixed dv_b16_tg_f16_f32 cuts lm_head weight RMSE ~8x and excess KL >8x vs bfloat4."""
+    rng = np.random.default_rng(20261208)
+    m, k, n, gs = 8, 512, 2048, 64
+    q_u8 = rng.integers(0, 256, size=(n, k // gs, gs), dtype=np.uint8)
+    sc = _round_bf16_np(rng.uniform(1.0e-4, 1.7e-3, size=(n, k // gs)).astype(np.float32))
+    bi = _round_bf16_np(-128.0 * sc)
+    # All lm_head-range scales remain strictly normal in FP16 (no subnormal loss).
+    assert float(np.min(np.abs(sc))) >= 2.0**-14
+    assert np.array_equal(sc, sc.astype(np.float16).astype(np.float32))
+
+    w_u32 = np.ascontiguousarray(q_u8.reshape(n, k)).view(np.dtype("<u4"))
+    w_ref = (q_u8.astype(np.float32) * sc[..., None] + bi[..., None]).reshape(n, k)
+    w_bf = _round_bf16_np(w_ref)
+    w_hf = _round_fp16_np(np.clip(w_ref, -65504.0, 65504.0))
+    rmse_bf = float(np.sqrt(np.mean((w_bf - w_ref) ** 2)))
+    rmse_hf = float(np.sqrt(np.mean((w_hf - w_ref) ** 2)))
+    assert rmse_bf / rmse_hf >= 6.0
+
+    def _kl(r_l: np.ndarray, c_l: np.ndarray) -> float:
+        r = r_l.astype(np.float64) - np.max(r_l, axis=-1, keepdims=True)
+        c = c_l.astype(np.float64) - np.max(c_l, axis=-1, keepdims=True)
+        lpr = r - np.log(np.sum(np.exp(r), axis=-1, keepdims=True))
+        lpc = c - np.log(np.sum(np.exp(c), axis=-1, keepdims=True))
+        return float(np.mean(np.sum(np.exp(lpr) * (lpr - lpc), axis=-1)))
+
+    x = _round_bf16_np(rng.normal(0.0, 2.5, size=(m, k)).astype(np.float32))
+    y_fp32 = x.astype(np.float64) @ w_ref.astype(np.float64).T
+    y_floor = _round_bf16_np(y_fp32.astype(np.float32))
+    y_old = _round_bf16_np((x @ w_bf.T).astype(np.float32))
+    y_new = _mirror_nax_q8_np(x, w_u32, sc, bi, dtype=mx.bfloat16, group_size=gs, split_k=1)
+
+    excess_old = max(0.0, _kl(y_fp32, y_old) - _kl(y_fp32, y_floor))
+    excess_new = max(1e-12, _kl(y_fp32, y_new) - _kl(y_fp32, y_floor))
+    assert excess_old / excess_new >= 8.0
+    assert _metrics_np(y_new, y_fp32)["cos"] > _metrics_np(y_old, y_fp32)["cos"]
+
+
+def test_cpu_mirror_bf16_extreme_weight_clamp_and_subnormal_scale() -> None:
+    """Clamped FP32-FMA half staging avoids |w|>65504 Inf, 0*Inf NaN, and scale flush."""
+    m, k, n, gs = 8, 128, 64, 64
+    w_u32 = np.tile(np.array([0x00FF00FF], dtype=np.dtype("<u4")), (n, k // 4))
+    sc_huge = np.full((n, k // gs), 1.0e6, dtype=np.float32)
+    bi_huge = np.full((n, k // gs), -1.0e5, dtype=np.float32)
+    x_ones = np.ones((m, k), dtype=np.float32)
+    y_huge = _mirror_nax_q8_np(x_ones, w_u32, sc_huge, bi_huge, dtype=mx.bfloat16, group_size=gs)
+    assert np.all(np.isfinite(y_huge))
+    assert np.all(y_huge == 0.0)
+
+    rng = np.random.default_rng(707)
+    q_sub = rng.integers(0, 256, size=(n, k), dtype=np.uint8)
+    w_sub = np.ascontiguousarray(q_sub).view(np.dtype("<u4"))
+    sc_sub = _round_bf16_np(np.full((n, k // gs), 1.7e-6, dtype=np.float32))
+    bi_sub = _round_bf16_np(np.full((n, k // gs), 1.0e-3, dtype=np.float32))
+    x_sub = _round_bf16_np(rng.normal(0.0, 1.0, size=(m, k)).astype(np.float32))
+    w_ref = (q_sub.reshape(n, k // gs, gs).astype(np.float32) * sc_sub[..., None] + bi_sub[..., None]).reshape(n, k)
+    y_ref = _round_bf16_np((x_sub @ w_ref.T).astype(np.float32))
+    y_got = _mirror_nax_q8_np(x_sub, w_sub, sc_sub, bi_sub, dtype=mx.bfloat16, group_size=gs)
+    assert _metrics_np(y_got, y_ref)["cos"] >= 0.99999
+
+
 # ---------------------------------------------------------------------------
 # 4. Strict Offline Metal 4.0 Compile Gate & AIR NAX Intrinsic Verification
 # ---------------------------------------------------------------------------
@@ -816,19 +896,47 @@ def test_offline_metal40_strict_compile_full_matrix() -> None:
                 ),
             ))
 
-    # Also verify stage_k=64 device-A and stage_x=True wide-vocab specs under -Werror.
-    for sx in (False, True):
-        for spec in q8.kernel_specs_for_offline_compile(
-            dtypes=(mx.float16, mx.bfloat16),
-            group_sizes=(32, 64),
-            bms=(8, 16),
-            tiles=((2, 32), (4, 32)),
-            split_ks=(1,),
-            stage_k=64,
-            stage_x=sx,
-            include_reduce=False,
-        ):
-            jobs.append((spec.name, q8.render_offline_metal_source(spec)))
+    # Also verify stage_k=64 and stage_k=128 device-A specs (incl. unaligned constant) under -Werror.
+    for spec in q8.kernel_specs_for_offline_compile(
+        dtypes=(mx.float16, mx.bfloat16),
+        group_sizes=(32, 64),
+        bms=(8, 16),
+        tiles=((2, 32), (4, 32)),
+        split_ks=(1,),
+        stage_k=64,
+        include_reduce=False,
+    ):
+        jobs.append((spec.name, q8.render_offline_metal_source(spec)))
+
+    for spec in q8.kernel_specs_for_offline_compile(
+        dtypes=(mx.float16, mx.bfloat16),
+        group_sizes=(32, 64),
+        bms=(8, 16),
+        tiles=((1, 32), (2, 16), (2, 32), (4, 16)),
+        split_ks=(1, 2, 4),
+        stage_k=128,
+        include_reduce=False,
+    ):
+        jobs.append((spec.name, q8.render_offline_metal_source(spec)))
+    for spec in q8.kernel_specs_for_offline_compile(
+        dtypes=(mx.float16, mx.bfloat16),
+        group_sizes=(64,),
+        bms=(8, 16),
+        tiles=((2, 32),),
+        split_ks=(1, 4),
+        stage_k=128,
+        include_reduce=False,
+    ):
+        jobs.append((
+            f"{spec.name}_tail_const",
+            q8.render_offline_metal_source(
+                spec,
+                m=5 if spec.bm == 8 else 12,
+                k=128 if spec.split_k == 4 else 256,
+                n=96,
+                input_addr_space="constant",
+            ),
+        ))
 
     def _run(item: tuple[str, str]) -> str | None:
         name, src = item
@@ -872,33 +980,40 @@ def test_offline_metal40_air_emits_nax_tensor_op_intrinsics() -> None:
         ),
         (
             mx.bfloat16,
-            "__tensorops_impl_matmul2d_op_run_cooperative_dv_b16_tg_b16_f32",
+            "__tensorops_impl_matmul2d_op_run_cooperative_dv_b16_tg_f16_f32",
             "@air.fma.v4f32",
         ),
     )
-    jobs: list[tuple[q8.OfflineKernelSpec, str, str, str]] = []
+    jobs: list[tuple[q8.OfflineKernelSpec, str, str, int, str]] = []
     for dt, expected_mm, expected_fma in cases:
-        specs = q8.kernel_specs_for_offline_compile(
-            dtypes=(dt,),
-            group_sizes=(32, 64),
-            bms=(8, 16),
-            tiles=((2, 32), (4, 16)),
-            split_ks=(1, 2, 4),
-            stage_k=32,
-            nontemporal_w=True,
-            include_reduce=False,
-        )
-        for spec in specs:
-            jobs.append((spec, expected_mm, expected_fma, q8.render_offline_metal_source(spec)))
+        for sk_k, min_calls in ((32, 2), (128, 1)):
+            specs = q8.kernel_specs_for_offline_compile(
+                dtypes=(dt,),
+                group_sizes=(32, 64),
+                bms=(8, 16),
+                tiles=((2, 32), (4, 16)),
+                split_ks=(1, 2, 4),
+                stage_k=sk_k,
+                nontemporal_w=True,
+                include_reduce=False,
+            )
+            for spec in specs:
+                jobs.append((
+                    spec,
+                    expected_mm,
+                    expected_fma,
+                    min_calls,
+                    q8.render_offline_metal_source(spec),
+                ))
 
-    def _check(item: tuple[q8.OfflineKernelSpec, str, str, str]) -> str | None:
-        spec, expected_mm, expected_fma, src = item
+    def _check(item: tuple[q8.OfflineKernelSpec, str, str, int, str]) -> str | None:
+        spec, expected_mm, expected_fma, min_calls, src = item
         ok, ir, err = _emit_metal_air(src, std="metal4.0")
         if not ok:
             return f"{spec.name} AIR emit failed:\n{err}"
         mm_calls = ir.count(expected_mm)
-        if mm_calls < 2:
-            return f"{spec.name}: expected >= 2 refs to {expected_mm}, got {mm_calls}"
+        if mm_calls < min_calls:
+            return f"{spec.name}: expected >= {min_calls} refs to {expected_mm}, got {mm_calls}"
         if expected_fma not in ir:
             return f"{spec.name}: missing vectorized FMA intrinsic {expected_fma}"
         if "!nontemporal" not in ir:

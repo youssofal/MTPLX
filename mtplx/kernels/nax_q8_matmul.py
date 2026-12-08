@@ -2,30 +2,38 @@
 # SPDX-License-Identifier: Apache-2.0
 """Clean-room Apple M5+ Metal 4.0 NAX 8-bit affine dense matmul (M = 1..16).
 
-Exactness class: Class C (bounded rounding, native ``half`` for FP16 and native
-``bfloat`` for BF16 staged dequant into FP32-accumulated
-``mpp::tensor_ops::matmul2d``; target cosine similarity >= 0.99999 vs
-``mx.quantized_matmul``).
+Exactness class: Class C (bounded rounding, native ``half`` staged dequant into
+FP32-accumulated ``mpp::tensor_ops::matmul2d`` for both FP16
+(``dv_f16_tg_f16_f32``) and BF16 (``dv_b16_tg_f16_f32``); target cosine
+similarity >= 0.99999 vs ``mx.quantized_matmul``).
 
-Architecture (single-SG device-A double-buffered weight stage):
-- Reads activations ``x`` directly from a Metal 4.0 device tensor slice (zero
-  threadgroup ``x`` staging, zero cross-simdgroup synchronization).
-- Each simdgroup owns an independent double-buffered threadgroup weight stage
-  (4 KiB/SG at ``stage_k=32`` or 8 KiB/SG at ``stage_k=64``; ``s4x32``/``s8x16``
-  at ``stage_k=64`` use single-buffered 4 KiB/SG to stay <= 16 KiB <= 24 KiB).
-  Inner K loop uses ``simdgroup_barrier(mem_flags::mem_threadgroup)`` ONLY
+Architecture (single-SG device-A 128-byte cacheline weight stage):
+- Reads activations ``x`` directly from a Metal 4.0 device tensor slice (native
+  ``half`` for FP16, native ``bfloat`` for BF16; zero threadgroup ``x`` staging,
+  zero cross-simdgroup synchronization).
+- Stages dequantized weights in ``half`` (10-bit explicit mantissa) for both
+  FP16 and BF16 so normal 8-bit affine codes keep all 8 bits without 7-bit
+  ``bfloat`` LSB truncation. On BF16, affine ``q * sc + bi`` is evaluated in
+  FP32 FMA (no subnormal scale flush) and clamped to ``[-65504, 65504]`` before
+  single-rounding to ``half4`` (zero overflow/NaN on extreme synthetic weights).
+- Default ``stage_k=128`` (when ``K % 128 == 0`` and ``BN <= 64``) issues full
+  128-byte aligned cacheline nontemporal weight bursts (``s2x32``, 64 threads,
+  16 KiB single-buffered TG SRAM, 8 lanes x ``uint4`` per row). Falls back to
+  ``stage_k=64`` for ``K % 128 == 64`` or ``BN == 128`` and supports
+  ``stage_k=32`` double-buffered staging.
+- Inner K loop uses ``simdgroup_barrier(mem_flags::mem_threadgroup)`` ONLY
   (zero ``threadgroup_barrier`` anywhere in the kernel).
-- Overlaps next K-step ``uint4`` weight prefetch (optionally nontemporal via
-  ``__builtin_nontemporal_load`` to protect L1/L2/SLC residency of hot tensors)
-  with ``matmul2d`` execution; scales and biases stay cached to avoid sub-64B
-  sector amplification.
-- Applies a golden-ratio K-start offset across column tiles so parallel tiles
-  do not stampede the same cold activation cache line simultaneously.
+- Overlaps next K-step ``uint4`` weight prefetch (nontemporal via
+  ``__builtin_nontemporal_load`` when ``stage_k >= 64`` to protect L1/L2/SLC
+  residency of hot tensors) with ``matmul2d`` execution; scales and biases stay
+  cached to avoid sector amplification.
+- Applies a per-threadgroup golden-ratio K-start offset across trunk column
+  tiles (``N < 65536``) while streaming wide vocabulary heads sequentially.
 - Supports ``bits == 8``, ``mode == "affine"``, ``group_size in (32, 64)``,
   ``dtype in (mx.float16, mx.bfloat16)``, ``M in 1..16`` (``BM = 8`` for
   ``M <= 8``, ``BM = 16`` for ``9 <= M <= 16``), ``K >= 64`` (``K % 64 == 0``),
-  ``N >= 32`` (``N % 32 == 0``), and ``split_k in (1, 2, 4)`` with a single
-  fused vectorized FP32 partial reduction launch.
+  ``N >= 32`` (``N % 32 == 0``), single-pass default (``split_k=1``), and
+  optional explicit ``split_k in (2, 4)`` with a fused FP32 partial reduction.
 - Hardware guards: Apple10+ (M5+) for NAX, Apple9+ (M3+) for native BF16,
   threadgroup memory strictly ``<= 24 KiB`` (enforced by Metal ``static_assert``),
   threads strictly ``<= 256`` (``< 704`` Apple7/M1 limit), and **zero silent
@@ -110,7 +118,7 @@ _DISABLE_TOKENS = frozenset({"0", "false", "no", "off"})
 SUPPORTED_GROUPS: tuple[int, ...] = (32, 64)
 SUPPORTED_DTYPES: tuple[mx.Dtype, ...] = (mx.float16, mx.bfloat16)
 SUPPORTED_SPLIT_K: tuple[int, ...] = (1, 2, 4)
-SUPPORTED_STAGE_K: tuple[int, ...] = (32, 64)
+SUPPORTED_STAGE_K: tuple[int, ...] = (32, 64, 128)
 
 # Supported (n_sgs, sg_n) geometries: BN = n_sgs * sg_n, threads = n_sgs * 32 <= 256.
 SUPPORTED_TILES: tuple[tuple[int, int], ...] = (
@@ -341,64 +349,50 @@ def wins_smode_fence(
 ) -> bool:
     """Empirical Apple M5 Max S-Mode speed fence vs both stock MLX and qproduct.
 
-    Calibrated via zero-contention batched-CB rotated cold-DRAM A B A B sweeps
-    (FP16 + BF16, ``group_size=64``) across Qwen4-35B-A3B dense projections and
-    ``lm_head``:
-    - ``M <= 5``: stock MLX / qproduct wins every shape -> False (no M=4 reg).
-    - ``lm_head`` (``N >= 131072``): ``8 <= M <= 16`` (1.12-1.15 ms, 479 GB/s).
-    - Compact ``lm_head`` (``65536 <= N < 131072``): ``8 <= M <= 16`` (0.33 ms).
-    - Wide input proj (``10240 <= N < 65536``, e.g. GDN 12352): ``8 <= M <= 16``
-      (FP16) and ``9 <= M <= 16`` (BF16).
-    - QSA fused/q proj (``8192 <= N < 10240``): ``9 <= M <= 16`` for both dtypes,
-      plus ``M == 8`` on FP16 ``N >= 9216`` (``qkv_fused`` 9856).
-    - Mid dense (``4096 < N < 8192``, e.g. 6144): ``9 <= M <= 16`` (both dtypes)
-      plus ``6 <= M <= 8`` (FP16).
-    - Output / gate proj (``2048 <= N <= 4096`` with ``K >= 4096`` or ``N == 4096``):
-      ``9 <= M <= 16`` (both dtypes).
+    Calibrated via low-jitter batched-CB rotated cold-DRAM A B A B sweeps
+    (FP16 + BF16, ``group_size=64``) across Qwen4-35B-A3B and Flash-Next dense
+    projections plus ``lm_head`` using single-launch ``s2x32`` ``stage_k=128``
+    (128B cacheline bursts) and mixed-precision ``half`` weight staging:
+    - ``M <= 6``: scalar QMV / qproduct wins every shape -> False (no M=4..6 reg).
+    - ``M in 7..16`` (both FP16 and BF16): wins every ``K % 128 == 0, N % 64 == 0``
+      trunk dense projection (``N >= 2048`` with ``K >= 4096`` or ``N >= 4096``
+      with ``K >= 2048``) and vocab head (``N >= 65536``).
+    - Unaligned ``N % 64 != 0`` (e.g. ``16544``) on BF16 or ``K % 128 != 0``
+      stays on ``9 <= M <= 16`` (``qproduct`` wins ``M=7..8`` on BF16 tail tiles).
     """
-    if m < 6 or not serves(m, k, n, bits=bits, group_size=group_size, mode=mode, dtype=dtype):
+    if m < 7 or not serves(m, k, n, bits=bits, group_size=group_size, mode=mode, dtype=dtype):
         return False
     if n >= 65536:
-        return 8 <= m <= 16
-    if n >= 10240:
-        return (8 <= m <= 16) if dtype == mx.float16 else (9 <= m <= 16)
-    if n >= 8192:
-        if 9 <= m <= 16:
-            return True
-        return m == 8 and dtype == mx.float16 and n >= 9216
-    if n > 4096:
-        return (6 <= m <= 16) if dtype == mx.float16 else (9 <= m <= 16)
-    if 2048 <= n <= 4096 and (k >= 4096 or (n == 4096 and k >= 2048)):
-        return 9 <= m <= 16
+        return (7 <= m <= 16) if (k % 128) == 0 else (9 <= m <= 16)
+    if n >= 2048 and (k >= 4096 or (n >= 4096 and k >= 2048)):
+        if (k % 128) != 0:
+            return 9 <= m <= 16
+        if dtype == mx.bfloat16 and (n % 64) != 0:
+            return 9 <= m <= 16
+        return 7 <= m <= 16
     return False
 
 
-def _w_buf_count(n_sgs: int, sg_n: int, stage_k: int, *, stage_x: bool = False) -> int:
-    """Return number of per-SG threadgroup weight buffers (2 unless exceeding 24 KiB)."""
-    if stage_x:
-        return 1
+def _w_buf_count(n_sgs: int, sg_n: int, stage_k: int) -> int:
+    """Return number of per-SG threadgroup weight buffers (stays <= 24 KiB)."""
     if stage_k == 32:
         return 2
-    return 2 if (n_sgs * sg_n <= 64) else 1
+    if stage_k == 64:
+        return 2 if (n_sgs * sg_n <= 64) else 1
+    return 1
 
 
-def _auto_stage_params(n: int, *, narrow_tiles: bool = False, bm: int = 8) -> tuple[int, bool]:
-    """Return optimal ``(stage_k, stage_x)`` for output width ``n`` on Apple10+.
+def _auto_stage_k(k: int, *, bn: int = 64) -> int:
+    """Return optimal ``stage_k`` for inner dimension ``k`` and tile width ``bn``.
 
-    - ``N >= 65536`` (``lm_head`` / compact head): ``stage_k=64, stage_x=True``
-      shares double-buffered ``x`` across all 4 SGs (avoids 4x duplicate LSU reads
-      against the 540 MB weight stream; measured 1.12-1.14 ms = 479 GB/s).
-    - ``9856 <= N < 65536`` (``in_proj_fused`` / ``qkv_fused``): ``stage_k=64,
-      stage_x=False`` (full 64 B coalesced nontemporal weight burst, zero TG
-      ``x`` stage, zero ``threadgroup_barrier``, per-TG golden-ratio K spread).
-    - ``N < 9856`` (``q_proj``, ``6144``, ``4096``, ``out_proj``): ``stage_k=32,
-      stage_x=False`` (4 KiB/SG double-buffered weight stage, 8 SGs/core).
+    Uses ``stage_k=128`` (full 128-byte aligned cacheline nontemporal burst,
+    16 KiB single-buffered TG SRAM for ``s2x32``) whenever ``K % 128 == 0`` and
+    ``bn <= 64``; falls back to ``stage_k=64`` for ``K % 128 == 64`` or wider
+    manual tile overrides (``s4x32`` / ``s8x16``).
     """
-    if n >= 65536 and not (bm == 8 and narrow_tiles):
-        return 64, True
-    if n >= 9856:
-        return 64, False
-    return 32, False
+    if k >= 128 and (k % 128) == 0 and bn <= 64:
+        return 128
+    return 64
 
 
 def estimate_tg_bytes(
@@ -407,19 +401,15 @@ def estimate_tg_bytes(
     sg_n: int,
     *,
     stage_k: int = DEFAULT_STAGE_K,
-    stage_x: bool = False,
 ) -> int:
     """Return exact byte size of ``struct alignas(16) TgMem`` for a tile geometry.
 
-    Device-A direct tensor layout (``stage_x=False``, default for all trunk
-    projections) eliminates threadgroup ``x`` staging completely:
-    - ``T w[n_sgs][w_bufs][sg_n * stage_k]`` (2 bytes/element for ``half``/``bfloat``).
-      * At ``stage_k=32`` (always double-buffered, ``w_bufs=2``):
-        ``128 * bn`` bytes (4 KiB for ``s1x32``, 8 KiB for ``s2x32``, 16 KiB for ``s4x32``).
-      * At ``stage_k=64`` (``w_bufs=2`` for ``bn <= 64``, ``w_bufs=1`` for ``bn == 128``):
-        ``256 * bn`` for ``bn <= 64`` (8 KiB / 16 KiB) and ``128 * bn`` (16 KiB) for ``bn == 128``.
-    Wide vocabulary heads (``stage_x=True``, ``N >= 65536``) add shared
-    double-buffered ``T x[2][bm * stage_k]`` with ``w_bufs=1`` (18/20 KiB for ``s4x32``).
+    Device-A direct tensor layout eliminates threadgroup ``x`` staging entirely:
+    ``half w[n_sgs][w_bufs][sg_n * stage_k]`` (2 bytes/element):
+    - ``stage_k=32`` (``w_bufs=2``): ``128 * bn`` B (4 / 8 / 16 KiB).
+    - ``stage_k=64`` (``w_bufs=2`` for ``bn <= 64``, else ``1``): 8 / 16 / 16 KiB.
+    - ``stage_k=128`` (``w_bufs=1``): ``256 * bn`` B (8 KiB for ``bn=32``,
+      16 KiB for ``bn=64``; ``bn=128`` is 32 KiB > 24 KiB ceiling).
     """
     if bm not in (8, 16):
         raise ValueError(f"Unsupported bm={bm}; expected 8 or 16")
@@ -427,9 +417,8 @@ def estimate_tg_bytes(
         raise ValueError(f"Unsupported (n_sgs, sg_n)=({n_sgs}, {sg_n})")
     if not _is_strict_int(stage_k) or stage_k not in SUPPORTED_STAGE_K:
         raise ValueError(f"Unsupported stage_k={stage_k!r}; expected one of {SUPPORTED_STAGE_K}")
-    w_bufs = _w_buf_count(n_sgs, sg_n, stage_k, stage_x=stage_x)
-    x_bytes = (2 * bm * stage_k * 2) if stage_x else 0
-    return x_bytes + n_sgs * w_bufs * sg_n * stage_k * 2
+    w_bufs = _w_buf_count(n_sgs, sg_n, stage_k)
+    return n_sgs * w_bufs * sg_n * stage_k * 2
 
 
 def select_tile(
@@ -448,11 +437,14 @@ def select_tile(
     - ``bm = 8`` for ``1 <= M <= 8`` and ``bm = 16`` for ``9 <= M <= 16``, so
       ``gy == 1`` always and every weight byte is read **once** across all ``M``
       rows (and partitioned disjointly across K when ``split_k > 1``).
-    - Default M5 NAX column width ``sg_n = 32`` fills the native 32-column MMA
-      unit (``12352 = 64 * 193``, ``9856 = 64 * 154``, ``8192 = 64 * 128``,
-      ``248320 = 64 * 3880``).
+    - Default M5 NAX tile ``(2, 32)`` (``BN = 64``, 64 threads, 16 KiB at
+      ``stage_k=128``) divides every Qwen4-35B dense width cleanly
+      (``2048..12352``, ``65536``, ``248320``) so ``kAlignedN == true`` and
+      supports full 128-byte cacheline weight bursts in a single launch
+      (``split_k = 1`` by default, avoiding extra FP32 partial-reduction launches).
     - Guarantees ``threads <= 256 < 704`` and ``estimate_tg_bytes <= 24 KiB``.
     """
+    _ = target_min_tgs  # Kept for signature stability; single-launch wins on all target widths.
     if not (_is_strict_int(m) and _is_strict_int(k) and _is_strict_int(n)):
         raise ValueError(f"Expected integer m, k, n; got m={m!r}, k={k!r}, n={n!r}")
     if not (MIN_ROWS <= m <= MAX_ROWS):
@@ -467,25 +459,11 @@ def select_tile(
 
     if n < 64 or n <= 1024:
         n_sgs, sg_n = (2, 16) if (bm == 8 and use_narrow) else (1, 32)
-    elif n >= 9856 and not (bm == 8 and use_narrow):
-        n_sgs, sg_n = (4, 32)
     else:
         n_sgs, sg_n = (4, 16) if (bm == 8 and use_narrow) else (2, 32)
 
-    bn = n_sgs * sg_n
     if split_k is None:
-        n_tiles = (n + bn - 1) // bn
-        k_blocks = k // BK
         eff_sk = 1
-        # Only split-K on deep output projections (N <= 2048, K >= 4096) where
-        # single-pass TGs <= 32 under-fill 40-core GPUs; 2048->4096/6144/8192 run
-        # fastest single-pass (zero FP32 partial reduction launch).
-        if n <= 2048 and k >= 4096 and n_tiles < int(target_min_tgs):
-            for cand in (2, 4):
-                if k_blocks >= cand * 8:
-                    eff_sk = cand
-                    if n_tiles * eff_sk >= int(target_min_tgs):
-                        break
     else:
         if not _is_strict_int(split_k) or split_k not in SUPPORTED_SPLIT_K:
             raise ValueError(
@@ -526,16 +504,6 @@ _MPP_HEADER_CACHED = """\
 using namespace metal;
 
 template <typename PtrT>
-inline uint4 q8_load_x_u4(const device PtrT* p) {
-  return *reinterpret_cast<const device uint4*>(p);
-}
-
-template <typename PtrT>
-inline uint4 q8_load_x_u4(const constant PtrT* p) {
-  return *reinterpret_cast<const constant uint4*>(p);
-}
-
-template <typename PtrT>
 inline uint4 q8_load_w_u4(const device PtrT* p) {
   return *reinterpret_cast<const device uint4*>(p);
 }
@@ -570,16 +538,6 @@ _MPP_HEADER_NONTEMPORAL = """\
 using namespace metal;
 
 template <typename PtrT>
-inline uint4 q8_load_x_u4(const device PtrT* p) {
-  return *reinterpret_cast<const device uint4*>(p);
-}
-
-template <typename PtrT>
-inline uint4 q8_load_x_u4(const constant PtrT* p) {
-  return *reinterpret_cast<const constant uint4*>(p);
-}
-
-template <typename PtrT>
 inline uint4 q8_load_w_u4(const device PtrT* p) {
 #if defined(MTPLX_Q8_NONTEMPORAL)
   return __builtin_nontemporal_load(reinterpret_cast<const device uint4*>(p));
@@ -609,17 +567,18 @@ inline void q8_unpack_16(uint4 p, half sc, half bi, threadgroup uint4* dst) {
 }
 """
 
-_UNPACK_BFLOAT_HDR = """\
-// Unpack 16 packed uint8 affine weights (one 128-bit uint4) -> two 128-bit TG stores.
-// Evaluates affine q * sc + bi in FP32 FMA before single-rounding to bfloat4:
-// avoids both half 65504 overflow and intermediate BF16 cancellation near zero.
+_UNPACK_BFLOAT_TO_HALF_HDR = """\
+// Unpack 16 packed uint8 affine weights (one 128-bit uint4) -> two 128-bit half TG stores.
+// Evaluates affine q * sc + bi in FP32 FMA (no subnormal scale flush, zero 0*Inf NaN)
+// and clamps to finite half range [-65504, 65504] before rounding to half4 (10-bit
+// mantissa: preserves all 8 bits of normal affine Q8 codes without bfloat4 LSB loss).
 inline void q8_unpack_16(uint4 p, bfloat sc, bfloat bi, threadgroup uint4* dst) {
   const float4 sc4 = float4(float(sc));
   const float4 bi4 = float4(float(bi));
-  const bfloat4 v0 = bfloat4(fma(float4(as_type<uchar4>(p.x)), sc4, bi4));
-  const bfloat4 v1 = bfloat4(fma(float4(as_type<uchar4>(p.y)), sc4, bi4));
-  const bfloat4 v2 = bfloat4(fma(float4(as_type<uchar4>(p.z)), sc4, bi4));
-  const bfloat4 v3 = bfloat4(fma(float4(as_type<uchar4>(p.w)), sc4, bi4));
+  const half4 v0 = half4(clamp(fma(float4(as_type<uchar4>(p.x)), sc4, bi4), -65504.0f, 65504.0f));
+  const half4 v1 = half4(clamp(fma(float4(as_type<uchar4>(p.y)), sc4, bi4), -65504.0f, 65504.0f));
+  const half4 v2 = half4(clamp(fma(float4(as_type<uchar4>(p.z)), sc4, bi4), -65504.0f, 65504.0f));
+  const half4 v3 = half4(clamp(fma(float4(as_type<uchar4>(p.w)), sc4, bi4), -65504.0f, 65504.0f));
   dst[0] = uint4(as_type<uint2>(v0), as_type<uint2>(v1));
   dst[1] = uint4(as_type<uint2>(v2), as_type<uint2>(v3));
 }
@@ -653,7 +612,7 @@ def build_metal_header(dtype: mx.Dtype, *, nontemporal_w: bool = True) -> str:
     base = _MPP_HEADER_NONTEMPORAL if nontemporal_w else _MPP_HEADER_CACHED
     if io_t == "half":
         return base + "\n" + _UNPACK_HALF_HDR
-    return base + "\n" + _UNPACK_BFLOAT_HDR
+    return base + "\n" + _UNPACK_BFLOAT_TO_HALF_HDR
 
 
 def build_reduce_header(dtype: mx.Dtype) -> str:
@@ -670,7 +629,6 @@ def _validate_kernel_params(
     sg_n: int,
     split_k: int,
     stage_k: int = DEFAULT_STAGE_K,
-    stage_x: bool = False,
 ) -> tuple[str, int, int, int, int]:
     io_t = _metal_type(dtype)
     if not _is_strict_int(group_size) or group_size not in SUPPORTED_GROUPS:
@@ -683,12 +641,10 @@ def _validate_kernel_params(
         raise ValueError(f"Unsupported split_k={split_k!r}; expected one of {SUPPORTED_SPLIT_K}")
     if not _is_strict_int(stage_k) or stage_k not in SUPPORTED_STAGE_K:
         raise ValueError(f"Unsupported stage_k={stage_k!r}; expected one of {SUPPORTED_STAGE_K}")
-    if stage_x and stage_k != 64:
-        raise ValueError(f"stage_x=True requires stage_k=64; got stage_k={stage_k}")
     bn = n_sgs * sg_n
     threads = n_sgs * 32
-    w_bufs = _w_buf_count(n_sgs, sg_n, stage_k, stage_x=stage_x)
-    tg_bytes = estimate_tg_bytes(bm, n_sgs, sg_n, stage_k=stage_k, stage_x=stage_x)
+    w_bufs = _w_buf_count(n_sgs, sg_n, stage_k)
+    tg_bytes = estimate_tg_bytes(bm, n_sgs, sg_n, stage_k=stage_k)
     if threads > MAX_THREADS_PER_TG or threads >= M1_THREAD_CEILING:
         raise ValueError(f"Thread count {threads} exceeds ceiling")
     if tg_bytes > MAX_TG_BYTES:
@@ -706,178 +662,20 @@ def build_metal_source(
     split_k: int = 1,
     stage_k: int = DEFAULT_STAGE_K,
     k_spread: bool = True,
-    stage_x: bool = False,
 ) -> str:
     """Build the Metal 4.0 NAX ``matmul2d`` kernel body for 8-bit affine projections.
 
     Expects compile-time template constants ``M``, ``K``, ``N`` (supplied via
     ``mx.fast.metal_kernel(..., template=[("M", m), ("K", k), ("N", n)])``).
-    When ``stage_x=False`` (default for all trunk projections), each simdgroup
-    streams ``x`` directly from a device tensor slice and synchronizes solely
-    with ``simdgroup_barrier``. When ``stage_x=True`` (wide vocab heads
-    ``N >= 65536``), all SGs share a double-buffered threadgroup ``x`` stage to
-    eliminate duplicate LSU reads against the 540 MB cold weight stream.
+    Each simdgroup streams activations ``x`` directly from a device tensor slice
+    (native ``half`` or ``bfloat``), stages dequantized weights in ``half``
+    (preserving all 8 bits of normal Q8 affine codes via ``dv_b16_tg_f16_f32``
+    on BF16), and synchronizes solely with ``simdgroup_barrier``.
     """
     io_t, bn, threads, w_bufs, expected_tg_bytes = _validate_kernel_params(
-        dtype, group_size, bm, n_sgs, sg_n, split_k, stage_k, stage_x=stage_x
+        dtype, group_size, bm, n_sgs, sg_n, split_k, stage_k
     )
     zero_lit = "0.0h" if io_t == "half" else "bfloat(0.0f)"
-
-    if stage_x:
-        w_passes = sg_n // 8
-        x_vec4s = bm * 8
-        g_expr_x = "(k_pos >> 6u)" if group_size == 64 else "((k_pos >> 5u) + (q_idx >> 1u))"
-        tg_sync = (
-            "simdgroup_barrier(mem_flags::mem_threadgroup);"
-            if n_sgs == 1
-            else "threadgroup_barrier(mem_flags::mem_threadgroup);"
-        )
-        if split_k == 1:
-            k_b = "  const uint32_t k_start = 0u;\n  const uint32_t k_end = uint32_t(K);"
-            ow = f"out[uint64_t(gm) * uint64_t(N) + uint64_t(gn)] = {io_t}(ct[i]);"
-        else:
-            k_b = (
-                "  const uint32_t sk = threadgroup_position_in_grid.z;\n"
-                "  constexpr uint32_t K_BLOCKS = uint32_t(K) / 64u;\n"
-                f"  constexpr uint32_t KB_PER_SK = (K_BLOCKS + {split_k}u - 1u) / {split_k}u;\n"
-                "  const uint32_t k_start = min(uint32_t(K), sk * KB_PER_SK * 64u);\n"
-                "  const uint32_t k_end = min(uint32_t(K), (sk + 1u) * KB_PER_SK * 64u);"
-            )
-            ow = (
-                "out[uint64_t(sk) * uint64_t(M) * uint64_t(N) "
-                "+ uint64_t(gm) * uint64_t(N) + uint64_t(gn)] = ct[i];"
-            )
-
-        def _load_x(kv: str, be: str, ind: str) -> str:
-            return (
-                f"{ind}{{\n"
-                f"{ind}  threadgroup uint4* xdst = reinterpret_cast<threadgroup uint4*>(&tg.x[{be}][0]);\n"
-                f"{ind}  #pragma clang loop unroll(full)\n"
-                f"{ind}  for (uint32_t v = tid; v < {x_vec4s}u; v += {threads}u) {{\n"
-                f"{ind}    const uint32_t xr = v >> 3u;\n"
-                f"{ind}    const uint32_t xc = (v & 7u) << 3u;\n"
-                f"{ind}    if (kAlignedM || xr < uint32_t(M)) {{\n"
-                f"{ind}      xdst[v] = q8_load_x_u4(x + uint64_t(xr) * uint64_t(K) + uint64_t({kv} + xc));\n"
-                f"{ind}    }} else {{\n"
-                f"{ind}      xdst[v] = uint4(0u);\n"
-                f"{ind}    }}\n"
-                f"{ind}  }}\n"
-                f"{ind}}}"
-            )
-
-        def _pf_wx(kv: str, ind: str) -> str:
-            ge = g_expr_x.replace("k_pos", kv)
-            return (
-                f"{ind}{{\n"
-                f"{ind}  const uint64_t wk_off = uint64_t(({kv} >> 2u) + (q_idx << 2u));\n"
-                f"{ind}  const uint64_t g_off = uint64_t({ge});\n"
-                f"{ind}  #pragma clang loop unroll(full)\n"
-                f"{ind}  for (uint32_t p = 0u; p < {w_passes}u; ++p) {{\n"
-                f"{ind}    if (kAlignedN || (gn0 + p * 8u) < uint32_t(N)) {{\n"
-                f"{ind}      pw[p] = q8_load_w_u4(w + w_base0 + uint64_t(p) * W_ROW_STEP + wk_off);\n"
-                f"{ind}      const uint64_t sbo = sb_base0 + uint64_t(p) * SB_ROW_STEP + g_off;\n"
-                f"{ind}      psc[p] = scales[sbo];\n"
-                f"{ind}      pbi[p] = biases[sbo];\n"
-                f"{ind}    }} else {{\n"
-                f"{ind}      pw[p] = uint4(0u); psc[p] = {zero_lit}; pbi[p] = {zero_lit};\n"
-                f"{ind}    }}\n"
-                f"{ind}  }}\n"
-                f"{ind}}}"
-            )
-
-        return f"""\
-  static_assert((uint32_t(M) >= {MIN_ROWS}u) && (uint32_t(M) <= {MAX_ROWS}u),
-                "nax_q8_matmul requires 1 <= M <= 16");
-  static_assert(uint32_t(M) <= {bm}u,
-                "nax_q8_matmul requires M <= BM");
-  static_assert((uint32_t(K) >= {MIN_K}u) && ((uint32_t(K) % {BK}u) == 0u),
-                "nax_q8_matmul requires K >= 64 and K % 64 == 0");
-  static_assert((uint32_t(N) >= {MIN_N}u) && ((uint32_t(N) % {MIN_N}u) == 0u),
-                "nax_q8_matmul requires N >= 32 and N % 32 == 0");
-  static_assert(({threads}u <= {MAX_THREADS_PER_TG}u) && ({threads}u < {M1_THREAD_CEILING}u),
-                "nax_q8_matmul exceeds threadgroup size ceiling");
-
-  constexpr uint32_t NUM_GROUPS = uint32_t(K) / {group_size}u;
-  constexpr uint32_t PACKED_K = uint32_t(K) / 4u;
-  constexpr uint64_t W_ROW_STEP = uint64_t(8u) * uint64_t(PACKED_K);
-  constexpr uint64_t SB_ROW_STEP = uint64_t(8u) * uint64_t(NUM_GROUPS);
-  constexpr bool kAlignedM = (uint32_t(M) == {bm}u);
-  constexpr bool kAlignedN = ((uint32_t(N) % {bn}u) == 0u);
-
-  const uint32_t n_tile = threadgroup_position_in_grid.x * {bn}u;
-  if (n_tile >= uint32_t(N)) return;
-{k_b}
-
-  const uint sg = simdgroup_index_in_threadgroup;
-  const uint lane = thread_index_in_simdgroup;
-  const uint tid = sg * 32u + lane;
-
-  struct alignas(16) TgMem {{
-    {io_t} x[2][{bm * 64}];
-    {io_t} w[{n_sgs}][{sg_n * 64}];
-  }};
-  static_assert(sizeof(TgMem) == {expected_tg_bytes}u, "nax_q8_matmul TgMem size drift");
-  static_assert(sizeof(TgMem) <= {MAX_TG_BYTES}u, "nax_q8_matmul TgMem exceeds 24 KiB ceiling");
-  threadgroup TgMem tg;
-
-  constexpr auto mm_desc = mpp::tensor_ops::matmul2d_descriptor(
-      {bm}, {sg_n}, 64, false, true, false,
-      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-  mpp::tensor_ops::matmul2d<mm_desc, execution_simdgroup> mm;
-  auto tA0 = tensor<threadgroup {io_t}, extents<int, 64, {bm}>, tensor_inline>(&tg.x[0][0], extents<int, 64, {bm}>());
-  auto tA1 = tensor<threadgroup {io_t}, extents<int, 64, {bm}>, tensor_inline>(&tg.x[1][0], extents<int, 64, {bm}>());
-  auto tB = tensor<threadgroup {io_t}, extents<int, 64, {sg_n}>, tensor_inline>(&tg.w[sg][0], extents<int, 64, {sg_n}>());
-  auto ct = mm.get_destination_cooperative_tensor<decltype(tA0), decltype(tB), float>();
-  #pragma clang loop unroll(full)
-  for (uint16_t i = 0u; i < ct.get_capacity(); ++i) {{
-    if (ct.is_valid_element(i)) ct[i] = 0.0f;
-  }}
-
-  if (k_start < k_end) {{
-    const uint32_t r_local = lane >> 2u;
-    const uint32_t q_idx = lane & 3u;
-    const uint32_t gn0 = n_tile + sg * {sg_n}u + r_local;
-    const uint64_t w_base0 = uint64_t(gn0) * uint64_t(PACKED_K);
-    const uint64_t sb_base0 = uint64_t(gn0) * uint64_t(NUM_GROUPS);
-    threadgroup uint4* wd4_base = reinterpret_cast<threadgroup uint4*>(&tg.w[sg][r_local * 64u + q_idx * 16u]);
-    uint4 pw[{w_passes}];
-    {io_t} psc[{w_passes}];
-    {io_t} pbi[{w_passes}];
-{_load_x("k_start", "0u", "    ")}
-{_pf_wx("k_start", "    ")}
-    #pragma clang loop unroll(full)
-    for (uint32_t p = 0u; p < {w_passes}u; ++p) q8_unpack_16(pw[p], psc[p], pbi[p], wd4_base + p * 64u);
-    {tg_sync}
-    uint32_t buf = 0u;
-    for (uint32_t k0 = k_start; k0 < k_end; k0 += 64u) {{
-      const uint32_t k_next = k0 + 64u;
-      const bool has_next = (k_next < k_end);
-      if (has_next) {{
-{_pf_wx("k_next", "        ")}
-{_load_x("k_next", "buf ^ 1u", "        ")}
-      }}
-      if (buf == 0u) mm.run(tA0, tB, ct); else mm.run(tA1, tB, ct);
-      if (has_next) {{
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        #pragma clang loop unroll(full)
-        for (uint32_t p = 0u; p < {w_passes}u; ++p) q8_unpack_16(pw[p], psc[p], pbi[p], wd4_base + p * 64u);
-        {tg_sync}
-        buf ^= 1u;
-      }}
-    }}
-  }}
-  #pragma clang loop unroll(full)
-  for (uint16_t i = 0u; i < ct.get_capacity(); ++i) {{
-    if (ct.is_valid_element(i)) {{
-      const auto coord = ct.get_multidimensional_index(i);
-      const uint32_t gn = n_tile + sg * {sg_n}u + uint32_t(coord[0]);
-      const uint32_t gm = uint32_t(coord[1]);
-      if ((kAlignedM || gm < uint32_t(M)) && (kAlignedN || gn < uint32_t(N))) {{
-        {ow}
-      }}
-    }}
-  }}
-"""
 
     if stage_k == 32:
         # 2 lanes/row (16 packed u8 per lane = 32 B/row) x 16 rows per pass.
@@ -895,7 +693,7 @@ def build_metal_source(
         else:
             g_expr = "(s_var)"
             reload_sb_cond = "true"
-    else:
+    elif stage_k == 64:
         # 4 lanes/row (16 packed u8 per lane = 64 B contiguous sector/row) x 8 rows per pass.
         rows_per_pass = 8
         w_passes = sg_n // rows_per_pass
@@ -911,6 +709,24 @@ def build_metal_source(
         else:
             g_expr = "(((s_var) << 1u) + (q_idx >> 1u))"
             reload_sb_cond = "true"
+    else:
+        # stage_k == 128: 8 lanes/row (16 packed u8 per lane = full 128 B cacheline/row) x 4 rows per pass.
+        rows_per_pass = 4
+        w_passes = sg_n // rows_per_pass
+        lane_map = (
+            "    const uint32_t r_local = lane >> 3u;\n"
+            "    const uint32_t q_idx = lane & 7u;"
+        )
+        step_shift = 7
+        wk_step_u32 = 32  # 128 bytes = 32 uint32 words per K-step
+        if group_size == 64:
+            g_expr = "(((s_var) << 1u) + (q_idx >> 2u))"
+            reload_sb_cond = "true"
+        else:
+            g_expr = "(((s_var) << 2u) + (q_idx >> 1u))"
+            reload_sb_cond = "true"
+
+    k_align_req = 128 if stage_k == 128 else BK
 
     if split_k == 1:
         k_bounds = (
@@ -919,6 +735,18 @@ def build_metal_source(
         )
         out_write = (
             f"out[uint64_t(gm) * uint64_t(N) + uint64_t(gn)] = {io_t}(ct[i]);"
+        )
+    elif stage_k == 128:
+        k_bounds = (
+            "  const uint32_t sk = threadgroup_position_in_grid.z;\n"
+            "  constexpr uint32_t TOT_STEPS = uint32_t(K) >> 7u;\n"
+            f"  constexpr uint32_t STEPS_PER_SK = (TOT_STEPS + {split_k}u - 1u) / {split_k}u;\n"
+            "  const uint32_t step_begin = min(TOT_STEPS, sk * STEPS_PER_SK);\n"
+            "  const uint32_t step_end = min(TOT_STEPS, (sk + 1u) * STEPS_PER_SK);"
+        )
+        out_write = (
+            "out[uint64_t(sk) * uint64_t(M) * uint64_t(N) "
+            "+ uint64_t(gm) * uint64_t(N) + uint64_t(gn)] = ct[i];"
         )
     else:
         steps_per_blk = BK // stage_k
@@ -1016,9 +844,9 @@ def build_metal_source(
 
     if w_bufs == 2:
         tb_decl = (
-            f"  auto tB0 = tensor<threadgroup {io_t}, extents<int, {stage_k}, {sg_n}>, tensor_inline>(\n"
+            f"  auto tB0 = tensor<threadgroup half, extents<int, {stage_k}, {sg_n}>, tensor_inline>(\n"
             f"      &tg.w[sg][0][0], extents<int, {stage_k}, {sg_n}>());\n"
-            f"  auto tB1 = tensor<threadgroup {io_t}, extents<int, {stage_k}, {sg_n}>, tensor_inline>(\n"
+            f"  auto tB1 = tensor<threadgroup half, extents<int, {stage_k}, {sg_n}>, tensor_inline>(\n"
             f"      &tg.w[sg][1][0], extents<int, {stage_k}, {sg_n}>());"
         )
         wd4_decl = (
@@ -1054,7 +882,7 @@ def build_metal_source(
         )
     else:
         tb_decl = (
-            f"  auto tB0 = tensor<threadgroup {io_t}, extents<int, {stage_k}, {sg_n}>, tensor_inline>(\n"
+            f"  auto tB0 = tensor<threadgroup half, extents<int, {stage_k}, {sg_n}>, tensor_inline>(\n"
             f"      &tg.w[sg][0][0], extents<int, {stage_k}, {sg_n}>());"
         )
         wd4_decl = (
@@ -1088,8 +916,8 @@ def build_metal_source(
                 "nax_q8_matmul requires 1 <= M <= 16");
   static_assert(uint32_t(M) <= {bm}u,
                 "nax_q8_matmul requires M <= BM (single weight read per projection)");
-  static_assert((uint32_t(K) >= {MIN_K}u) && ((uint32_t(K) % {BK}u) == 0u),
-                "nax_q8_matmul requires K >= 64 and K % 64 == 0");
+  static_assert((uint32_t(K) >= {k_align_req}u) && ((uint32_t(K) % {k_align_req}u) == 0u),
+                "nax_q8_matmul requires K aligned to stage granularity");
   static_assert((uint32_t(N) >= {MIN_N}u) && ((uint32_t(N) % {MIN_N}u) == 0u),
                 "nax_q8_matmul requires N >= 32 and N % 32 == 0");
   static_assert(({threads}u <= {MAX_THREADS_PER_TG}u) && ({threads}u < {M1_THREAD_CEILING}u),
@@ -1112,7 +940,7 @@ def build_metal_source(
   const uint lane = thread_index_in_simdgroup;
 
   struct alignas(16) TgMem {{
-    {io_t} w[{n_sgs}][{w_bufs}][{sg_n * stage_k}];
+    half w[{n_sgs}][{w_bufs}][{sg_n * stage_k}];
   }};
   static_assert(sizeof(TgMem) == {expected_tg_bytes}u,
                 "nax_q8_matmul TgMem size drift");
@@ -1282,13 +1110,11 @@ def kernel_specs_for_offline_compile(
     stage_k: int = DEFAULT_STAGE_K,
     nontemporal_w: bool = True,
     k_spread: bool = True,
-    stage_x: bool = False,
     include_reduce: bool = True,
 ) -> list[OfflineKernelSpec]:
     """Return exact Metal shader specs for offline ``xcrun metal`` compilation."""
     specs: list[OfflineKernelSpec] = []
     nt_tag = "nt" if nontemporal_w else "ca"
-    sx_tag = "_sx" if stage_x else ""
     for dt in dtypes:
         io_t = _metal_type(dt)
         tag = _dtype_tag(dt)
@@ -1298,7 +1124,7 @@ def kernel_specs_for_offline_compile(
                 for n_sgs, sg_n in tiles:
                     threads = n_sgs * 32
                     tg_bytes = estimate_tg_bytes(
-                        bm, n_sgs, sg_n, stage_k=stage_k, stage_x=stage_x
+                        bm, n_sgs, sg_n, stage_k=stage_k
                     )
                     for sk in split_ks:
                         out_t = io_t if sk == 1 else "float"
@@ -1306,7 +1132,7 @@ def kernel_specs_for_offline_compile(
                             OfflineKernelSpec(
                                 name=(
                                     f"mtplx_nax_q8_{tag}_g{gs}_bm{bm}"
-                                    f"_s{n_sgs}x{sg_n}_k{stage_k}_sk{sk}_{nt_tag}{sx_tag}"
+                                    f"_s{n_sgs}x{sg_n}_k{stage_k}_sk{sk}_{nt_tag}"
                                 ),
                                 kind="matmul",
                                 dtype=dt,
@@ -1327,7 +1153,6 @@ def kernel_specs_for_offline_compile(
                                     split_k=sk,
                                     stage_k=stage_k,
                                     k_spread=k_spread,
-                                    stage_x=stage_x,
                                 ),
                                 threads=threads,
                                 tg_bytes=tg_bytes,
@@ -1386,14 +1211,13 @@ def _compiled_matmul_kernel(
     stage_k: int = DEFAULT_STAGE_K,
     nontemporal_w: bool = True,
     k_spread: bool = True,
-    stage_x: bool = False,
 ):
     _, bn, threads, _, _ = _validate_kernel_params(
-        dtype, group_size, bm, n_sgs, sg_n, split_k, stage_k, stage_x=stage_x
+        dtype, group_size, bm, n_sgs, sg_n, split_k, stage_k
     )
     tag = _dtype_tag(dtype)
     nt_tag = "nt" if nontemporal_w else "ca"
-    sp_tag = "sx" if stage_x else ("sp" if k_spread else "ls")
+    sp_tag = "sp" if k_spread else "ls"
     kern = mx.fast.metal_kernel(
         name=(
             f"mtplx_nax_q8_{tag}_g{group_size}_bm{bm}"
@@ -1411,7 +1235,6 @@ def _compiled_matmul_kernel(
             split_k=split_k,
             stage_k=stage_k,
             k_spread=k_spread,
-            stage_x=stage_x,
         ),
         ensure_row_contiguous=True,
     )
@@ -1515,42 +1338,25 @@ def _dispatch_tile(
     nontemporal_w: bool = True,
     stage_k: int | None = None,
     k_spread: bool | None = None,
-    stage_x: bool | None = None,
 ) -> mx.array:
     """Internal dispatch supporting explicit ``(n_sgs, sg_n, stage_k)`` for GPU sweeps."""
     _require_nax_gpu(x.dtype)
     orig_lead, m, k, n, gs = _validate_inputs(
         x, w, scales, biases, group_size=group_size, split_k=split_k
     )
-    bm_est = 8 if m <= 8 else 16
-    auto_sk_k, auto_sx = _auto_stage_params(
-        n, narrow_tiles=_narrow_tile_available(), bm=bm_est
-    )
-    eff_stage_k = auto_sk_k if stage_k is None else int(stage_k)
-    eff_stage_x = (
-        auto_sx if (stage_x is None and eff_stage_k == 64) else bool(stage_x)
-    )
-    # Apply nontemporal loads only on full 64-byte coalesced bursts (stage_k=64);
-    # 32-byte rows stay L2-cached to avoid 2x 64-byte sector amplification.
-    eff_nt = bool(nontemporal_w) and (eff_stage_k == 64)
-    eff_spread = (eff_stage_k == 64 and not eff_stage_x) if k_spread is None else bool(k_spread)
-
-    bm, auto_sgs, auto_sgn, eff_sk = select_tile(
-        m, k, n, split_k=split_k, stage_k=eff_stage_k
-    )
+    bm, auto_sgs, auto_sgn, eff_sk = select_tile(m, k, n, split_k=split_k)
     eff_sgs = auto_sgs if n_sgs is None else int(n_sgs)
     eff_sgn = auto_sgn if sg_n is None else int(sg_n)
-    if split_k is None and (eff_sgs != auto_sgs or eff_sgn != auto_sgn):
-        ov_bn = eff_sgs * eff_sgn
-        n_tiles = (n + ov_bn - 1) // ov_bn
-        k_blocks = k // BK
-        eff_sk = 1
-        if n <= 2048 and k >= 4096 and n_tiles < DEFAULT_TARGET_MIN_TGS:
-            for cand in (2, 4):
-                if k_blocks >= cand * 8:
-                    eff_sk = cand
-                    if n_tiles * eff_sk >= DEFAULT_TARGET_MIN_TGS:
-                        break
+    eff_bn = eff_sgs * eff_sgn
+    eff_stage_k = _auto_stage_k(k, bn=eff_bn) if stage_k is None else int(stage_k)
+    if eff_stage_k == 128 and (k % 128) != 0:
+        raise ValueError(f"nax_q8_matmul: stage_k=128 requires K % 128 == 0, got K={k}")
+    # Apply nontemporal loads on >= 64-byte coalesced bursts (stage_k in 64, 128);
+    # 32-byte rows stay L2-cached to avoid sector amplification.
+    eff_nt = bool(nontemporal_w) and (eff_stage_k >= 64)
+    # Trunk projections benefit from per-TG golden-ratio K-spread; wide vocab
+    # heads (N >= 65536) stream sequentially across memory channels.
+    eff_spread = (n < 65536 and eff_stage_k >= 64) if k_spread is None else bool(k_spread)
 
     x2 = x.reshape(m, k)
     kern, bn, threads, out_dtype = _compiled_matmul_kernel(
@@ -1563,7 +1369,6 @@ def _dispatch_tile(
         stage_k=eff_stage_k,
         nontemporal_w=eff_nt,
         k_spread=eff_spread,
-        stage_x=eff_stage_x,
     )
     gx = ((n + bn - 1) // bn) * threads
     gy = 1  # Always 1 for 1 <= M <= 16 (single weight read per projection).
