@@ -48,8 +48,11 @@ ENV = "MTPLX_QWEN4_QSA_VERIFY_SELECT"
 ENV_SINGLE_PASS = "MTPLX_QSA_SINGLE_PASS_SELECT"
 ENV_RADIX_TOPK = "MTPLX_QSA_RADIX_TOPK"
 ENV_NONTEMPORAL = "MTPLX_QSA_VERIFY_SELECT_NT"
+ENV_POOLED_NAX = "MTPLX_QSA_POOLED_NAX"
 NONTEMPORAL_MIN_BLOCKS = 2048  # 8,192 tokens at ratio=4
 _POOLED_STAGE_Q_MAX_BYTES = 16384  # 16 KiB TG SRAM cap for cooperative Q staging
+_POOLED_NAX_MAX_TG_BYTES = 28672  # 28 KiB TG SRAM cap for Metal 4 MPP NAX scorer
+_POOLED_NAX_MIN_BLOCKS_SMODE = 1024  # 4,096 tokens at ratio=4
 
 #: Maximum blocks handled in registers by the single-pass multi-row radix selector
 #: (32,768 blocks = 131,072 tokens at compress ratio 4).
@@ -276,6 +279,201 @@ _POOLED_SCORES_SOURCE = r"""
                 float val = score - blk_f * TIE;
 #endif
                 out[(size_t(batch) * S_ROWS + s) * size_t(nb) + blk] = val;
+            }
+        }
+    }
+"""
+
+_POOLED_SCORES_NAX_HEADER = r"""
+#include <metal_stdlib>
+#include <metal_simdgroup>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+"""
+
+_POOLED_SCORES_NAX_SOURCE = r"""
+    // Fused 1-launch Metal 4.0 MPP NAX pooled-key scorer (KT x KT -> float32)
+    // + ReLU + ascending head sum + scale + causal mask + tie-break.
+    // q: [B, S_TOTAL, HEADS, D_DIM] (QT in {float, bfloat, half}),
+    // pooled: [B, CAP, D_DIM] (KT in {bfloat, half}, read-only direct device tensor),
+    // pos: [B] int32, divisor: [1] float32, meta: [1] uint32 (nb).
+    // out: [S_TOTAL, NB] (B==1) or [B, S_TOTAL, NB] (B>1) float32.
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint bid = threadgroup_position_in_grid.y;
+#if Q_CHUNKS == 1
+    const uint batch = bid;
+    constexpr uint s_base = 0u;
+    constexpr uint s_count = S_TOTAL;
+    constexpr uint qm_active = S_TOTAL * HEADS;
+    constexpr uint active_qt = (qm_active + 15u) >> 4;
+#else
+    const uint batch = bid / Q_CHUNKS;
+    const uint q_chunk = bid - batch * Q_CHUNKS;
+    const uint s_base = q_chunk * S_CHUNK;
+    const uint s_rem = (s_base < S_TOTAL) ? (S_TOTAL - s_base) : 0u;
+    const uint s_count = (s_rem < S_CHUNK) ? s_rem : S_CHUNK;
+    if (s_count == 0u) {
+        return;
+    }
+    const uint qm_active = s_count * HEADS;
+    const uint active_qt = (qm_active + 15u) >> 4;
+#endif
+
+    const uint nb = meta[0];
+    const uint cap = pooled_shape[1];
+    const int p0 = pos[batch];
+    const int max_qpos = p0 + int(s_base + s_count) - 1;
+    const int max_vis = (max_qpos >= 0) ? ((max_qpos + 1) / RATIO) : 0;
+    const float div_val = divisor[0];
+    const uint n_block_tiles = (nb + 31u) >> 5;
+    constexpr uint QM_MAX = S_CHUNK * HEADS;
+    constexpr uint QM_TILES = (QM_MAX + 15u) >> 4;
+    constexpr uint QM_PAD = QM_TILES * 16u;
+
+    threadgroup KT tg_q[QM_PAD * D_DIM];
+    threadgroup float tg_dots[NUM_SG * 512u];
+    static_assert(
+        (sizeof(tg_q) + sizeof(tg_dots)) <= 28672u,
+        "qsa pooled NAX threadgroup SRAM exceeded 28 KiB ceiling"
+    );
+
+    const size_t q_base = (size_t(batch) * size_t(S_TOTAL) + size_t(s_base))
+        * size_t(HEADS) * size_t(D_DIM);
+    for (uint idx = tid; idx < QM_PAD * D_DIM; idx += TG_THREADS) {
+        const uint r = idx / D_DIM;
+        const uint d = idx - r * D_DIM;
+        tg_q[idx] = (r < qm_active) ? KT(q[q_base + size_t(r) * size_t(D_DIM) + d]) : KT(0.0f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr auto mm_desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 32,
+        false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<mm_desc, execution_simdgroup> mm;
+    threadgroup float* my_dots = tg_dots + sg * 512u;
+    const device KT* pool_b = pooled + size_t(batch) * size_t(cap) * size_t(D_DIM);
+
+    const uint tg_stride = threadgroups_per_grid.x;
+    for (uint tg_x = threadgroup_position_in_grid.x; ; tg_x += tg_stride) {
+        const uint tile_idx = tg_x * NUM_SG + sg;
+        if (tile_idx >= n_block_tiles) {
+            break;
+        }
+        const uint b0 = tile_idx * 32u;
+        const uint blk = b0 + lane;
+        if (int(b0) >= max_vis) {
+            if (blk < nb) {
+                for (uint ls = 0u; ls < s_count; ++ls) {
+                    const size_t row = size_t(batch) * size_t(S_TOTAL) + size_t(s_base + ls);
+                    out[row * size_t(nb) + blk] = -INFINITY;
+                }
+            }
+            continue;
+        }
+
+        float row_acc[S_CHUNK];
+        #pragma unroll
+        for (uint ls = 0u; ls < S_CHUNK; ++ls) {
+            row_acc[ls] = 0.0f;
+        }
+
+        if (b0 + 32u <= cap) {
+            // Read-only MPP view over pooled keys (never written; AIR stays read-only).
+            auto tK_dev = tensor<device KT, extents<int, D_DIM, 32>, tensor_inline>(
+                const_cast<device KT*>(pool_b + size_t(b0) * size_t(D_DIM)),
+                extents<int, D_DIM, 32>());
+            for (uint qt = 0u; qt < active_qt; ++qt) {
+                auto tQ = tensor<threadgroup KT, extents<int, D_DIM, 16>, tensor_inline>(
+                    tg_q + qt * 16u * D_DIM, extents<int, D_DIM, 16>());
+                auto sQ0 = tQ.template slice<32, 16>(0, 0);
+                auto sK0 = tK_dev.template slice<32, 32>(0, 0);
+                auto ct = mm.template get_destination_cooperative_tensor<
+                    metal::remove_addrspace_t<decltype(sQ0)>,
+                    metal::remove_addrspace_t<decltype(sK0)>,
+                    float>();
+                #pragma unroll
+                for (uint16_t i = 0u; i < ct.get_capacity(); ++i) {
+                    if (ct.is_valid_element(i)) {
+                        ct[i] = 0.0f;
+                    }
+                }
+                #pragma unroll
+                for (uint k0 = 0u; k0 < D_DIM; k0 += 32u) {
+                    auto sQ = tQ.template slice<32, 16>(int(k0), 0);
+                    auto sK = tK_dev.template slice<32, 32>(int(k0), 0);
+                    mm.run(sQ, sK, ct);
+                }
+                #pragma unroll
+                for (uint16_t i = 0u; i < ct.get_capacity(); ++i) {
+                    if (ct.is_valid_element(i)) {
+                        const auto coord = ct.get_multidimensional_index(i);
+                        my_dots[uint(coord[1]) * 32u + uint(coord[0])] = ct[i];
+                    }
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                const uint m_base = qt * 16u;
+                #pragma unroll
+                for (uint lm = 0u; lm < 16u; ++lm) {
+                    const uint gm = m_base + lm;
+                    if (gm < qm_active) {
+                        const float v = my_dots[lm * 32u + lane];
+                        const float relu = metal::isnan(v) ? v : (v > 0.0f ? v : 0.0f);
+                        const uint ls = gm / HEADS;
+                        row_acc[ls] = relu + row_acc[ls];
+                    }
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        } else if (blk < nb && int(blk) < max_vis) {
+            const device KT* kp = pool_b + size_t(blk) * size_t(D_DIM);
+            for (uint ls = 0u; ls < s_count; ++ls) {
+                float tot = 0.0f;
+                for (uint h = 0u; h < HEADS; ++h) {
+                    const threadgroup KT* qp = tg_q + (ls * HEADS + h) * D_DIM;
+                    float dot = 0.0f;
+                    for (uint d = 0u; d < D_DIM; ++d) {
+                        dot = metal::fma(float(qp[d]), float(kp[d]), dot);
+                    }
+                    const float relu = metal::isnan(dot) ? dot : (dot > 0.0f ? dot : 0.0f);
+                    tot = relu + tot;
+                }
+                row_acc[ls] = tot;
+            }
+        }
+
+        if (blk < nb) {
+            const float blk_f = float(int(blk));
+            #pragma unroll
+            for (uint ls = 0u; ls < S_CHUNK; ++ls) {
+                if (ls >= s_count) {
+                    break;
+                }
+                const uint s = s_base + ls;
+                const int qpos = p0 + int(s);
+                const int vis = (qpos >= 0) ? ((qpos + 1) / RATIO) : 0;
+                float val = -INFINITY;
+                if (int(blk) < vis) {
+                    const float total = row_acc[ls];
+#if QSA_DIVIDE == 1
+                    const float score = metal::fast::divide(total, div_val);
+#elif QSA_DIVIDE == 2
+                    const float score = total * metal::precise::divide(1.0f, div_val);
+#elif QSA_DIVIDE == 3
+                    const float score = total * metal::fast::divide(1.0f, div_val);
+#else
+                    const float score = metal::precise::divide(total, div_val);
+#endif
+#if QSA_FMA_TIE
+                    val = metal::fma(-blk_f, TIE, score);
+#else
+                    val = score - blk_f * TIE;
+#endif
+                }
+                const size_t row = size_t(batch) * size_t(S_TOTAL) + size_t(s);
+                out[row * size_t(nb) + blk] = val;
             }
         }
     }
@@ -960,6 +1158,91 @@ def single_pass_supported(
     return 1 <= int(topk) <= SINGLE_PASS_MAX_TOPK
 
 
+def pooled_nax_enabled() -> bool:
+    """True unless ``MTPLX_QSA_POOLED_NAX=0`` disables Metal 4.0 MPP NAX pooled scoring."""
+    raw = (os.environ.get(ENV_POOLED_NAX) or "1").strip().lower()
+    return raw not in {"0", "false", "no", "off", "disabled"}
+
+
+def _pooled_nax_chunk_and_sg(
+    rows: int,
+    heads: int,
+    dim: int,
+    active_nb: int,
+) -> Optional[tuple[int, int]]:
+    """Choose ``(s_chunk, num_sg)`` fitting ``<= 28 KiB`` TG SRAM.
+
+    Prefers 4 simdgroups (128 threads/TG) across all contexts: measured 10L
+    ABAB shows ``num_sg=4`` beats ``num_sg=1`` by ~2x even at 4K (1,024 blocks)
+    via 4x faster cooperative ``tg_q`` loads and higher per-TG latency hiding.
+    """
+    if rows < 1 or heads < 1 or dim < 32 or (dim % 32) != 0 or active_nb < 1:
+        return None
+    for num_sg in (4, 2, 1):
+        avail = _POOLED_NAX_MAX_TG_BYTES - num_sg * 512 * 4
+        max_qm_tiles = avail // (16 * dim * 2)
+        if max_qm_tiles < 1:
+            continue
+        max_rows = (max_qm_tiles * 16) // heads
+        if max_rows >= 1:
+            return min(rows, max_rows), num_sg
+    return None
+
+
+def pooled_nax_supported(
+    q: mx.array,
+    pooled: mx.array,
+    *,
+    nb: Optional[int] = None,
+    check_device: bool = True,
+) -> bool:
+    """True when Metal 4.0 MPP NAX ``pooled_block_scores`` supports ``(q, pooled)``."""
+    if not pooled_nax_enabled():
+        return False
+    from mtplx.nax_detect import nax_available
+
+    if not nax_available():
+        return False
+    if check_device and not (mx.metal.is_available() and mx.default_device() == mx.gpu):
+        return False
+    if q.ndim != 4 or pooled.ndim != 3:
+        return False
+    if pooled.dtype not in (mx.bfloat16, mx.float16):
+        return False
+    if q.dtype not in (mx.float32, mx.bfloat16, mx.float16):
+        return False
+    b, rows, heads, dim = (int(d) for d in q.shape)
+    pb, cap, pdim = (int(d) for d in pooled.shape)
+    if b < 1 or pb != b or pdim != dim:
+        return False
+    active_nb = cap if nb is None else int(nb)
+    if not (0 < active_nb <= cap):
+        return False
+    return _pooled_nax_chunk_and_sg(rows, heads, dim, active_nb) is not None
+
+
+def pooled_nax_auto_active(
+    q: mx.array,
+    pooled: mx.array,
+    *,
+    nb: Optional[int] = None,
+    check_device: bool = True,
+) -> bool:
+    """True when S-Mode should engage Class C NAX pooled scoring automatically.
+
+    Lossless mode keeps the scalar Class A bit-exact path untouched; S-Mode
+    engages fused NAX ``KT x KT -> float32`` scoring (``~1.9e-6`` max abs err,
+    ``1.00000`` top-512 recall on Qwen4 32K, 2.2x to 5.4x faster at 32K..128K).
+    """
+    if _STATE["probing"]:
+        return False
+    from mtplx.kernels.qsa_kv_int8_cache import smode_active
+
+    if not smode_active():
+        return False
+    return pooled_nax_supported(q, pooled, nb=nb, check_device=check_device)
+
+
 def nontemporal_pooled_enabled(active_nb: int, override: Optional[bool] = None) -> bool:
     """True when pooled-key streaming loads should use ``__builtin_nontemporal_load``."""
     if override is not None:
@@ -1213,6 +1496,41 @@ def _pooled_scores_kernel(
     )
 
 
+@lru_cache(maxsize=128)
+def _pooled_scores_nax_kernel(
+    rows: int,
+    s_chunk: int,
+    heads: int,
+    head_dim: int,
+    ratio: int,
+    divide: int,
+    fma_tie: bool,
+    num_sg: int,
+):
+    q_chunks = (int(rows) + int(s_chunk) - 1) // int(s_chunk)
+    header = (
+        _POOLED_SCORES_NAX_HEADER
+        + _header(heads, ratio, 1, divide, fma_tie)
+        + f"#define S_TOTAL {int(rows)}u\n"
+        + f"#define S_CHUNK {int(s_chunk)}u\n"
+        + f"#define Q_CHUNKS {int(q_chunks)}u\n"
+        + f"#define D_DIM {int(head_dim)}u\n"
+        + f"#define NUM_SG {int(num_sg)}u\n"
+        + f"#define TG_THREADS {int(num_sg) * 32}u\n"
+    )
+    return mx.fast.metal_kernel(
+        name=(
+            f"mtplx_qsa_verify_pooled_nax_s{rows}_c{s_chunk}_h{heads}_d{head_dim}_"
+            f"r{ratio}_sg{num_sg}_div{divide}{'_fma' if fma_tie else ''}"
+        ),
+        input_names=["q", "pooled", "pos", "divisor", "meta"],
+        output_names=["out"],
+        header=header,
+        source=_POOLED_SCORES_NAX_SOURCE,
+        ensure_row_contiguous=True,
+    )
+
+
 @lru_cache(maxsize=None)
 def _mask_kernel(ratio: int, topk: int):
     return mx.fast.metal_kernel(
@@ -1348,16 +1666,17 @@ def pooled_block_scores(
     nb: Optional[int] = None,
     divide: Optional[int] = None,
     fma_tie: Optional[bool] = None,
+    use_nax: Optional[bool] = None,
 ) -> mx.array:
     """Fused 1-launch BF16/FP16-direct pooled key scoring + ReLU + head-sum + mask + tie-break.
 
     Eliminates ``pooled_f32_view`` (BF16->FP32 cast & transpose of the entire
     pooled key bank), the intermediate ``[B, S, H, NB]`` FP32 score tensor,
     and skips pooled DRAM loads entirely for invisible blocks ``>= max_visible``.
-    Cuts per-round indexer DRAM bandwidth by 5.12x at full 1M context (and by
-    up to >100x at 4K–32K context on a pre-allocated 1M fixed bank) while
-    clamping Metal grid dimensions strictly ``<= 65,535`` and using 64-bit
-    ``size_t`` addressing.
+    In S-Mode on Apple10+ NAX GPUs (or when ``use_nax=True``), routes to the
+    fused Metal 4.0 MPP ``matmul2d`` kernel (Class C, ``~1.9e-6`` max abs err
+    vs scalar FP32 sum, ``KT x KT -> float32``, zero extra cache leaves).
+    Lossless mode keeps the scalar Class A bit-exact kernel.
     """
 
     if q.ndim != 4:
@@ -1370,6 +1689,10 @@ def pooled_block_scores(
         raise ValueError(
             f"pooled shape {tuple(pooled.shape)} incompatible with q shape {tuple(q.shape)}"
         )
+    if rows < 1 or heads < 1 or int(ratio) < 1:
+        raise ValueError(
+            f"rows={rows}, heads={heads}, ratio={ratio} must all be >= 1"
+        )
     active_nb = cap if nb is None else int(nb)
     if not (0 < active_nb <= cap):
         raise ValueError(f"nb={active_nb} must satisfy 0 < nb <= pooled capacity {cap}")
@@ -1377,11 +1700,39 @@ def pooled_block_scores(
         divide = int(_STATE["divide"] or 0)
     if fma_tie is None:
         fma_tie = bool(_STATE["fma"])
-    total_tgs = (active_nb + _POOLED_BLOCKS_PER_TG - 1) // _POOLED_BLOCKS_PER_TG
-    grid_tgs_x = min(total_tgs, MAX_METAL_GRID_TGS)
     out_shape = (rows, active_nb) if batch == 1 else (batch, rows, active_nb)
     meta = mx.array([active_nb], dtype=mx.uint32)
     div_f32 = divisor if divisor.dtype == mx.float32 else divisor.astype(mx.float32)
+
+    want_nax = (
+        pooled_nax_auto_active(q, pooled, nb=active_nb, check_device=True)
+        if use_nax is None
+        else (bool(use_nax) and pooled_nax_supported(q, pooled, nb=active_nb, check_device=True))
+    )
+    if want_nax:
+        geom = _pooled_nax_chunk_and_sg(rows, heads, dim, active_nb)
+        if geom is not None:
+            s_chunk, num_sg = geom
+            q_chunks = (rows + s_chunk - 1) // s_chunk
+            n_block_tiles = (active_nb + 31) // 32
+            total_tgs = (n_block_tiles + num_sg - 1) // num_sg
+            grid_tgs_x = min(total_tgs, MAX_METAL_GRID_TGS)
+            tg_threads = num_sg * 32
+            nax_kernel = _pooled_scores_nax_kernel(
+                rows, s_chunk, heads, dim, int(ratio), int(divide), bool(fma_tie), num_sg
+            )
+            (out,) = nax_kernel(
+                inputs=[q, pooled, _as_batch_positions(pos_start, batch), div_f32.reshape((1,)), meta],
+                template=[("QT", q.dtype), ("KT", pooled.dtype)],
+                grid=(grid_tgs_x * tg_threads, batch * q_chunks, 1),
+                threadgroup=(tg_threads, 1, 1),
+                output_shapes=[out_shape],
+                output_dtypes=[mx.float32],
+            )
+            return out
+
+    total_tgs = (active_nb + _POOLED_BLOCKS_PER_TG - 1) // _POOLED_BLOCKS_PER_TG
+    grid_tgs_x = min(total_tgs, MAX_METAL_GRID_TGS)
     # Measured M5 Max ABAB: below ~96K tokens (24,576 blocks), Q stays hot in L1
     # and skipping TG Q-staging preserves higher TG residency; at 128K staging cuts
     # latency by ~28% (0.562 -> 0.405 ms/layer at M=8).
@@ -2106,6 +2457,7 @@ def reset_for_tests() -> None:
 
 __all__ = [
     "ENV",
+    "ENV_POOLED_NAX",
     "ENV_RADIX_TOPK",
     "ENV_SINGLE_PASS",
     "MAX_METAL_GRID_TGS",
@@ -2125,6 +2477,9 @@ __all__ = [
     "mask_fits",
     "note_engaged",
     "pooled_block_scores",
+    "pooled_nax_auto_active",
+    "pooled_nax_enabled",
+    "pooled_nax_supported",
     "radix_block_topk",
     "reset_for_tests",
     "reset_state",

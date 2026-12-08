@@ -7691,18 +7691,39 @@ class QSAIndexer(nn.Module):
         # the time a forward gets here.)
         rope_delta = getattr(cache, "rope_delta", None)
         fused_row = self._pooled_row_applies(cache, pooled)
+        partial_inplace = False
+        if (
+            in_compiled_step_body()
+            and pooled_capacity >= max_new
+            and step_rows > self.ratio
+            and max_new > step_rows // self.ratio
+        ):
+            from mtplx.kernels import launch_cuts
+
+            # Partial multi-block verify windows (e.g. M=6 at ratio=4: max_new=2,
+            # floor(6/4)=1) always complete the first ``step_rows // ratio`` blocks
+            # and leave at most one trailing slot (``nb_old + max_new - 1``)
+            # incomplete (``>= total // ratio``) on low-phase offsets. Every QSA
+            # reader masks ``block >= visible <= total // ratio`` to -inf, demotion
+            # truncates ``pooled_len = offset // ratio``, and the next completing
+            # step overwrites that slot before it can become visible. Writing all
+            # ``max_new`` rows unconditionally skips reading ``pooled`` so MLX
+            # donates the bank in place (dropping the per-layer full-bank copy and
+            # ``total // ratio`` divide: -20 launches across 10 QSA layers at M=6,
+            # Class A bit-exact on every visible/committed block).
+            partial_inplace = launch_cuts.serves("qsa_pooled_inplace")
         if fused_row and pooled_capacity >= max_new:
             # Fuse all ``max_new`` candidate blocks into ONE qsa_pooled_row
             # dispatch (grid y = max_new) and ONE slice_update, saving 6
             # launches/layer per extra block (-60 at M=8, -180 at M=16 across
-            # 10 QSA layers).  When step_rows is a multiple of ratio every
-            # block is guaranteed to complete (all_certain=True), so the kernel
-            # skips reading ``pooled`` and MLX writes in place without copying
-            # the bank or emitting the unused ``total // ratio`` divide.
+            # 10 QSA layers).  When all ``max_new`` blocks can be written
+            # unconditionally (multiples of ratio or ``partial_inplace``), the
+            # kernel skips reading ``pooled`` and MLX writes in place without
+            # copying the bank or emitting the unused ``total // ratio`` divide.
             from mtplx.kernels import launch_cuts, qsa_pooled_row
 
             all_certain = (
-                max_new <= step_rows // self.ratio
+                (max_new <= step_rows // self.ratio or partial_inplace)
                 and launch_cuts.serves("qsa_pooled_inplace")
             )
             if all_certain:
@@ -7729,11 +7750,20 @@ class QSAIndexer(nn.Module):
             pooled = mx.slice_update(pooled, merged, safe_base, axes=(1,))
             cache.pooled = pooled
             return pooled
-        nb_total = total // self.ratio
+        nb_total = None if partial_inplace else (total // self.ratio)
+        safe_base_loop = (
+            mx.minimum(nb_old, mx.array(pooled_capacity - max_new, dtype=nb_old.dtype))
+            if partial_inplace
+            else None
+        )
         for rel in range(max_new):
             block = nb_old + rel
-            safe_block = mx.minimum(
-                block, mx.array(pooled_capacity - 1, dtype=block.dtype)
+            safe_block = (
+                safe_base_loop + rel
+                if safe_base_loop is not None
+                else mx.minimum(
+                    block, mx.array(pooled_capacity - 1, dtype=block.dtype)
+                )
             )
             if fused_row:
                 # Tiny degenerate bank (pooled_capacity < max_new): per-block fused fallback.
@@ -7791,7 +7821,11 @@ class QSAIndexer(nn.Module):
                 candidate = _apply_partial_rope(
                     candidate[:, :, None, :], cos, sin
                 )[:, :, 0, :]
-            if qwen4_opdiet_enabled("bank"):
+            if partial_inplace:
+                pooled = mx.slice_update(
+                    pooled, candidate.astype(pooled.dtype), safe_block, axes=(1,)
+                )
+            elif qwen4_opdiet_enabled("bank"):
                 # One conditional pass over the bank instead of two, and that
                 # pass stays a CONTIGUOUS copy.
                 #
@@ -7910,9 +7944,20 @@ class QSAIndexer(nn.Module):
                 and 1 <= S <= _qsa_gather_max_rows()
             )
         ) and not (0 < tile < S)
+        min_direct_blocks = _qsa_pooled_direct_min_blocks()
+        if (
+            not (os.environ.get("MTPLX_QWEN4_QSA_POOLED_DIRECT_MIN_BLOCKS") or "").strip()
+            and pooled is not None
+            and qsa_verify_select.pooled_nax_auto_active(
+                q, pooled, nb=nb_total, check_device=False
+            )
+        ):
+            min_direct_blocks = min(
+                min_direct_blocks, qsa_verify_select._POOLED_NAX_MIN_BLOCKS_SMODE
+            )
         use_pooled_direct = (
             _qsa_pooled_direct_enabled()
-            and int(nb_total) >= _qsa_pooled_direct_min_blocks()
+            and int(nb_total) >= min_direct_blocks
             and pooled is not None
             and pooled.ndim == 3
             and int(pooled.shape[0]) == 1
