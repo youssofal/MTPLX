@@ -635,12 +635,88 @@ def qsa_indexer_prefill_scores_mpp(
 # answer (rows aflash-1116-0827).  Its two constants below were chosen on that
 # GPU, so any other class keeps the tile kernel until it has such a row;
 # ``=reuse`` serves it there too.
+PREFILL_SPLIT_KEYS = 2048
+PREFILL_SPLIT_MIN_KV = 16384
 _SCORE_REUSE_SIMDGROUPS = 8
-_SCORE_REUSE_KEY_TILES = 16
+_SCORE_REUSE_KEY_TILES = 16  # 16 * 32 * 4 = 2048 keys (PREFILL_SPLIT_KEYS)
 _SCORE_REUSE_QUERIES_PER_SIMDGROUP = 16
 _SCORE_KERNEL_ENV = "MTPLX_QSA_PREFILL_SCORE_KERNEL"
+_SCORE_SPLIT_KEYS_ENV = "MTPLX_QSA_INDEXER_SPLIT_KEYS"
+_SCORE_NT_ENV = "MTPLX_QSA_INDEXER_PREFILL_NT"
 #: Values of the switch that keep the tile kernel.
 _SCORE_KERNEL_TILE = frozenset({"tile", "0", "off", "false", "no"})
+
+
+def choose_reuse_key_tiles(
+    rows: int,
+    blocks: int,
+    *,
+    ratio: int = 4,
+    simdgroups: int = _SCORE_REUSE_SIMDGROUPS,
+    split_keys: int | None = None,
+    gpu_cores: int = 40,
+) -> int:
+    """Pick reuse ``key_tiles`` (each 32 pooled blocks) capped by ``PREFILL_SPLIT_KEYS=2048``.
+
+    Keeps the tuned ``16`` tiles (= 2,048 tokens at ratio 4) when ``blocks * ratio < 16384``
+    or when the grid already saturates GPU cores, and halves to ``8`` or ``4`` on long-context
+    prefill chunks whose wave count would otherwise leave cores idle.
+    """
+    if split_keys is None:
+        raw = (os.environ.get(_SCORE_SPLIT_KEYS_ENV) or "").strip()
+        try:
+            sk = int(raw) if raw else PREFILL_SPLIT_KEYS
+        except ValueError:
+            sk = PREFILL_SPLIT_KEYS
+    else:
+        sk = int(split_keys)
+    r = max(1, int(ratio))
+    max_tiles = max(1, min(_SCORE_REUSE_KEY_TILES, sk // (32 * r))) if sk > 0 else _SCORE_REUSE_KEY_TILES
+    if int(blocks) * r < PREFILL_SPLIT_MIN_KV:
+        return max_tiles
+    q_per_tg = _SCORE_REUSE_QUERIES_PER_SIMDGROUP * max(1, int(simdgroups))
+    q_tiles = (max(1, int(rows)) + q_per_tg - 1) // q_per_tg
+    k_tiles = (max(1, int(blocks)) + 31) // 32
+    target_tgs = max(1, int(gpu_cores)) * 4
+    kt = max_tiles
+    while kt > 4 and q_tiles * ((k_tiles + kt - 1) // kt) < target_tgs:
+        kt //= 2
+    return max(1, kt)
+
+
+def _reuse_nt_enabled(blocks: int) -> bool:
+    raw = (os.environ.get(_SCORE_NT_ENV) or "0").strip().lower()
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    return int(blocks) * 4 >= PREFILL_SPLIT_MIN_KV
+
+
+_MPP_SCORE_REUSE_NT_HEADER = """
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 310) && defined(__has_builtin)
+#if __has_builtin(__builtin_nontemporal_load)
+#define QSA_REUSE_HAS_NT 1
+#endif
+#endif
+
+template <typename E>
+inline vec<E, 4> qsa_reuse_load4(const device E* ptr, int64_t source, int64_t stride, bool unit_aligned) {
+    if (unit_aligned) {
+#if defined(QSA_REUSE_NT) && (QSA_REUSE_NT == 1) && defined(QSA_REUSE_HAS_NT)
+        const uint2 raw = __builtin_nontemporal_load(reinterpret_cast<const device uint2*>(ptr + source));
+        return as_type<vec<E, 4>>(raw);
+#else
+        return *reinterpret_cast<const device vec<E, 4>*>(ptr + source);
+#endif
+    }
+    vec<E, 4> out;
+    for (uint elem = 0u; elem < 4u; ++elem) {
+        out[elem] = ptr[source + int64_t(elem) * stride];
+    }
+    return out;
+}
+"""
 
 _MPP_SCORE_REUSE_SOURCE = r"""
     constexpr uint QSA_SCORE_HEADS = uint(HEADS);
@@ -663,7 +739,17 @@ _MPP_SCORE_REUSE_SOURCE = r"""
     const uint key_group_stride = threadgroups_per_grid.x;
     const uint query_tile_stride = threadgroups_per_grid.y;
 
+#if QSA_REUSE_DB
+    // Double-buffered key tile (2 * 32 * 128 * 2 = 16 KiB) cuts barriers 2 -> 1 per step.
+    threadgroup InT pooled_tile[2][QSA_SCORE_KEY_TILE * QSA_SCORE_HEAD_DIM];
+    uint tile_par = 0u;
+#else
     threadgroup InT pooled_tile[QSA_SCORE_KEY_TILE * QSA_SCORE_HEAD_DIM];
+#endif
+    const bool q_unit_aligned = (q_strides[3] == 1) && ((q_strides[1] & 3) == 0)
+        && ((q_strides[2] & 3) == 0) && ((reinterpret_cast<size_t>(q) & 7u) == 0u);
+    const bool p_unit_aligned = (pooled_strides[2] == 1) && ((pooled_strides[1] & 3) == 0)
+        && ((reinterpret_cast<size_t>(pooled) & 7u) == 0u);
 
     constexpr auto descriptor = mpp::tensor_ops::matmul2d_descriptor(
         16, 32, 16, false, true, true,
@@ -708,9 +794,13 @@ _MPP_SCORE_REUSE_SOURCE = r"""
                             int64_t(head) * q_strides[2] +
                             int64_t(k_frag * 16u + uint(coordinate.x)) *
                                 q_strides[3];
-                        for (uint elem = 0u; elem < 4u; ++elem) {
-                            values[elem] = q[
-                                source + int64_t(elem) * q_strides[3]];
+                        if (q_unit_aligned) {
+                            values = *reinterpret_cast<const device vec<InT, 4>*>(q + source);
+                        } else {
+                            for (uint elem = 0u; elem < 4u; ++elem) {
+                                values[elem] = q[
+                                    source + int64_t(elem) * q_strides[3]];
+                            }
                         }
                     }
                     for (short elem = 0; elem < ELEMENT_COLUMNS; ++elem) {
@@ -730,6 +820,11 @@ _MPP_SCORE_REUSE_SOURCE = r"""
                     break;  // the same for every thread of the threadgroup
                 }
                 const uint block0 = key_tile * QSA_SCORE_KEY_TILE;
+#if QSA_REUSE_DB
+                threadgroup InT* cur_tile = pooled_tile[tile_par];
+#else
+                threadgroup InT* cur_tile = pooled_tile;
+#endif
                 for (uint item = tid; item < TILE_VECTORS; item += THREADS) {
                     const uint key_local = item / VECTORS_PER_KEY;
                     const uint dim4 = item - key_local * VECTORS_PER_KEY;
@@ -739,16 +834,11 @@ _MPP_SCORE_REUSE_SOURCE = r"""
                         const int64_t source =
                             int64_t(block) * pooled_strides[1] +
                             int64_t(dim4 * 4u) * pooled_strides[2];
-                        for (uint elem = 0u; elem < 4u; ++elem) {
-                            values[elem] = pooled[
-                                source + int64_t(elem) * pooled_strides[2]];
-                        }
+                        values = qsa_reuse_load4(pooled, source, pooled_strides[2], p_unit_aligned);
                     }
                     const uint destination =
                         key_local * QSA_SCORE_HEAD_DIM + dim4 * 4u;
-                    for (uint elem = 0u; elem < 4u; ++elem) {
-                        pooled_tile[destination + elem] = values[elem];
-                    }
+                    *reinterpret_cast<threadgroup vec<InT, 4>*>(cur_tile + destination) = values;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -775,7 +865,7 @@ _MPP_SCORE_REUSE_SOURCE = r"""
                                     k_frag * 16u + uint(coordinate.x);
                                 const threadgroup vec<InT, 4>* source4 =
                                     reinterpret_cast<const threadgroup vec<InT, 4>*>(
-                                        pooled_tile + source);
+                                        cur_tile + source);
                                 const vec<InT, 4> values = source4[0];
                                 for (short elem = 0; elem < ELEMENT_COLUMNS; ++elem) {
                                     right[
@@ -807,22 +897,35 @@ _MPP_SCORE_REUSE_SOURCE = r"""
                         }
                     }
                 }
-                // Every simdgroup finishes reading pooled_tile before next step/group/tile.
+#if QSA_REUSE_DB
+                tile_par ^= 1u;
+#else
                 threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
             }
         }
     }
 """
 
 
-@lru_cache(maxsize=4)
-def _prefill_mpp_score_reuse_kernel(simdgroups: int, key_tiles: int):
+@lru_cache(maxsize=32)
+def _prefill_mpp_score_reuse_kernel(
+    simdgroups: int,
+    key_tiles: int,
+    nt_pooled: bool = False,
+    double_buf: bool = True,
+):
+    nt_tag = "_nt" if nt_pooled else ""
+    db_tag = "" if double_buf else "_sb"
     return mx.fast.metal_kernel(
-        name=f"mtplx_qsa_prefill_mpp_scores_q16_h4d128_s{simdgroups}k{key_tiles}",
+        name=f"mtplx_qsa_prefill_mpp_scores_q16_h4d128_s{simdgroups}k{key_tiles}{nt_tag}{db_tag}",
         input_names=["q", "pooled"],
         output_names=["scores"],
         header=(
             _MPP_SCORE_HEADER
+            + f"#define QSA_REUSE_NT {1 if nt_pooled else 0}\n"
+            + f"#define QSA_REUSE_DB {1 if double_buf else 0}\n"
+            + _MPP_SCORE_REUSE_NT_HEADER
             + f"constant constexpr uint QSA_REUSE_SIMDGROUPS = {int(simdgroups)};\n"
             + f"constant constexpr uint QSA_REUSE_KEY_TILES = {int(key_tiles)};\n"
             + f"constant constexpr uint QSA_REUSE_QUERIES = {_SCORE_REUSE_QUERIES_PER_SIMDGROUP};\n"
@@ -837,21 +940,31 @@ def qsa_indexer_prefill_scores_mpp_reuse(
     pooled: mx.array,
     *,
     simdgroups: int = _SCORE_REUSE_SIMDGROUPS,
-    key_tiles: int = _SCORE_REUSE_KEY_TILES,
+    key_tiles: int | None = None,
 ) -> mx.array:
     """The tile kernel's scores, each query row read once for ``key_tiles``
     key tiles (same signature contract as :func:`qsa_indexer_prefill_scores_mpp`)."""
 
     if not qsa_indexer_prefill_scores_mpp_supported(q_chunk, pooled):
         raise ValueError("QSA MPP prefill scores called for an unsupported signature")
-    kernel = _prefill_mpp_score_reuse_kernel(int(simdgroups), int(key_tiles))
     rows = int(q_chunk.shape[1])
     heads = int(q_chunk.shape[2])
     head_dim = int(q_chunk.shape[3])
     blocks = int(pooled.shape[1])
+    eff_kt = (
+        choose_reuse_key_tiles(rows, blocks, simdgroups=int(simdgroups))
+        if key_tiles is None
+        else int(key_tiles)
+    )
+    kernel = _prefill_mpp_score_reuse_kernel(
+        int(simdgroups),
+        eff_kt,
+        _reuse_nt_enabled(blocks),
+        head_dim <= 128,
+    )
     query_rows_per_group = _SCORE_REUSE_QUERIES_PER_SIMDGROUP * int(simdgroups)
     query_tiles = (rows + query_rows_per_group - 1) // query_rows_per_group
-    key_groups = ((blocks + 31) // 32 + int(key_tiles) - 1) // int(key_tiles)
+    key_groups = ((blocks + 31) // 32 + eff_kt - 1) // eff_kt
     threads = 32 * int(simdgroups)
     key_group_tgs = min(key_groups, MAX_METAL_GRID_TGS)
     query_tgs = min(query_tiles, MAX_METAL_GRID_TGS)

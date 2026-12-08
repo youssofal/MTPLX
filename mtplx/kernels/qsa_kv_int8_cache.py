@@ -26,9 +26,11 @@ import mlx.core as mx
 from mtplx import nax_detect
 from mtplx.kernels.kv_int8_nax_attend import (
     EXACTNESS_CLASS,
+    NONTEMPORAL_MIN_KV,
     SUPPORTED_HEAD_DIMS,
     SUPPORTED_QUANT_DTYPES,
     append_kv_sym_int8,
+    nontemporal_kv_enabled,
     quantize_kv_sym_int8,
 )
 
@@ -36,9 +38,11 @@ __all__ = [
     "DEFAULT_STEP",
     "ENV_QSA_KV_INT8",
     "EXACTNESS_CLASS",
+    "NONTEMPORAL_MIN_KV",
     "SymInt8KVBank",
     "kv_int8_env_mode",
     "kv_int8_smode_enabled",
+    "nontemporal_kv_enabled",
     "smode_active",
 ]
 

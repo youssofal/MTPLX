@@ -10393,6 +10393,11 @@ class Attention(nn.Module):
                 from mtplx.kernels import launch_cuts
                 from mtplx.kernels.kv_int8_nax_attend import kv_int8_nax_attend_tokens
 
+                fuse_gate = (
+                    mtp_win_gather_ctx is None
+                    and gate_heads is not None
+                    and gate_heads.dtype == q.dtype
+                )
                 out = kv_int8_nax_attend_tokens(
                     q,
                     kv_i8.k_i8,
@@ -10402,9 +10407,13 @@ class Attention(nn.Module):
                     tok_idx,
                     tok_ok,
                     scale=self.scale,
-                    kv_len=pos_start + S,
+                    kv_len=pos_start,
+                    kv_len_bias=S,
+                    gate=gate_heads if fuse_gate else None,
                 )
                 launch_cuts.engaged("kv_int8_nax_attend")
+                if fuse_gate:
+                    return _linear(self.o_proj, out.reshape(B, S, -1))
             elif (
                 isinstance(bank_k, mx.array)
                 and isinstance(bank_v, mx.array)
@@ -10476,6 +10485,7 @@ class Attention(nn.Module):
             from mtplx.kernels import launch_cuts
             from mtplx.kernels.kv_int8_nax_attend import kv_int8_nax_attend
 
+            fuse_gate = gate_heads is not None and gate_heads.dtype == q.dtype
             out = kv_int8_nax_attend(
                 q,
                 kv_i8.k_i8,
@@ -10483,11 +10493,15 @@ class Attention(nn.Module):
                 kv_i8.v_i8,
                 kv_i8.v_sc,
                 scale=self.scale,
-                kv_len=pos_start + S,
+                kv_len=pos_start,
+                kv_len_bias=S,
                 causal=(S > 1),
                 anchor_pos=pos_start,
+                gate=gate_heads if fuse_gate else None,
             )
             launch_cuts.engaged("kv_int8_nax_attend")
+            if fuse_gate:
+                return _linear(self.o_proj, out.reshape(B, S, -1))
             return _linear(self.o_proj, _attention_epilogue([out], gate_heads, gate, B, S))
         if (
             kv_i8 is not None
@@ -10504,6 +10518,7 @@ class Attention(nn.Module):
 
             idx_2d = sel_mask[None, :].astype(mx.int32)
             ok_2d = mx.ones_like(idx_2d, dtype=mx.bool_)
+            fuse_gate = gate_heads is not None and gate_heads.dtype == q.dtype
             out = kv_int8_nax_attend_tokens(
                 q,
                 kv_i8.k_i8,
@@ -10513,9 +10528,13 @@ class Attention(nn.Module):
                 idx_2d,
                 ok_2d,
                 scale=self.scale,
-                kv_len=pos_start + S,
+                kv_len=pos_start,
+                kv_len_bias=S,
+                gate=gate_heads if fuse_gate else None,
             )
             launch_cuts.engaged("kv_int8_nax_attend")
+            if fuse_gate:
+                return _linear(self.o_proj, out.reshape(B, S, -1))
             return _linear(self.o_proj, _attention_epilogue([out], gate_heads, gate, B, S))
         if kv_i8 is not None and k is None:
             from mtplx.kernels import launch_cuts

@@ -47,6 +47,9 @@ import numpy as np
 ENV = "MTPLX_QWEN4_QSA_VERIFY_SELECT"
 ENV_SINGLE_PASS = "MTPLX_QSA_SINGLE_PASS_SELECT"
 ENV_RADIX_TOPK = "MTPLX_QSA_RADIX_TOPK"
+ENV_NONTEMPORAL = "MTPLX_QSA_VERIFY_SELECT_NT"
+NONTEMPORAL_MIN_BLOCKS = 2048  # 8,192 tokens at ratio=4
+_POOLED_STAGE_Q_MAX_BYTES = 16384  # 16 KiB TG SRAM cap for cooperative Q staging
 
 #: Maximum blocks handled in registers by the single-pass multi-row radix selector
 #: (32,768 blocks = 131,072 tokens at compress ratio 4).
@@ -144,11 +147,29 @@ _SCORES_SOURCE = r"""
     }
 """
 
+_NT_HELPER_HEADER = r"""
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 310) && defined(__has_builtin)
+#if __has_builtin(__builtin_nontemporal_load)
+#define QVS_HAS_NT 1
+#endif
+#endif
+
+template <typename E>
+inline E qvs_load_scalar_nt(const device E* p) {
+#if defined(QVS_NT_POOLED) && (QVS_NT_POOLED == 1) && defined(QVS_HAS_NT)
+    return __builtin_nontemporal_load(p);
+#else
+    return *p;
+#endif
+}
+"""
+
 _POOLED_SCORES_SOURCE = r"""
     // Fused BF16/FP16-direct pooled key scoring + ReLU + head sum + scale + causal mask + tie-break.
     // q: [B, S, H, D] (QT), pooled: [B, CAP, D] (KT), pos: [B] int32,
     // divisor: [1] float32, meta: [1] uint32 (nb).
     // out: [S, NB] (B==1) or [B, S, NB] (B>1) float32.
+    const uint tid = thread_position_in_threadgroup.x;
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
     const uint batch = threadgroup_position_in_grid.y;
@@ -161,6 +182,17 @@ _POOLED_SCORES_SOURCE = r"""
     const float div_val = divisor[0];
     const uint tgs_x = threadgroups_per_grid.x;
     const uint total_tgs = (nb + BLOCKS_PER_TG - 1u) / BLOCKS_PER_TG;
+
+#if STAGE_Q
+    threadgroup float tg_q[STAGE_Q_ELEMS];
+    const size_t q_batch_base = size_t(batch) * size_t(STAGE_Q_ELEMS);
+    for (uint idx = tid; idx < STAGE_Q_ELEMS; idx += 256u) {
+        tg_q[idx] = float(q[q_batch_base + size_t(idx)]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#else
+    (void)tid;
+#endif
 
     for (uint tg_x = threadgroup_position_in_grid.x; tg_x < total_tgs; tg_x += tgs_x) {
         const uint blk = tg_x * BLOCKS_PER_TG + sg;
@@ -181,7 +213,7 @@ _POOLED_SCORES_SOURCE = r"""
         float k_reg[D_ITERS];
         for (uint it = 0u; it < D_ITERS; ++it) {
             const uint d = it * 32u + lane;
-            k_reg[it] = (d < D_DIM) ? float(k_ptr[d]) : 0.0f;
+            k_reg[it] = (d < D_DIM) ? float(qvs_load_scalar_nt(k_ptr + d)) : 0.0f;
         }
 #endif
         const float blk_f = float(int(blk));
@@ -195,17 +227,30 @@ _POOLED_SCORES_SOURCE = r"""
                 continue;
             }
             float total = 0.0f;
+#if STAGE_Q
+            const threadgroup float* q_row = tg_q + (s * HEADS) * D_DIM;
+#else
             const device QT* q_row = q + ((size_t(batch) * S_ROWS + s) * HEADS) * D_DIM;
+#endif
             for (uint h = 0u; h < HEADS; ++h) {
+#if STAGE_Q
+                const threadgroup float* q_h = q_row + h * D_DIM;
+#else
                 const device QT* q_h = q_row + size_t(h) * D_DIM;
+#endif
                 float acc = 0.0f;
                 for (uint it = 0u; it < D_ITERS; ++it) {
                     const uint d = it * 32u + lane;
                     if (d < D_DIM) {
-#if CACHE_K_REGS
-                        acc = metal::fma(float(q_h[d]), k_reg[it], acc);
+#if STAGE_Q
+                        const float qv = q_h[d];
 #else
-                        acc = metal::fma(float(q_h[d]), float(k_ptr[d]), acc);
+                        const float qv = float(q_h[d]);
+#endif
+#if CACHE_K_REGS
+                        acc = metal::fma(qv, k_reg[it], acc);
+#else
+                        acc = metal::fma(qv, float(qvs_load_scalar_nt(k_ptr + d)), acc);
 #endif
                     }
                 }
@@ -451,7 +496,11 @@ _SINGLE_PASS_SELECT_SOURCE = r"""
         }
         const device KT* k_ptr = pooled + size_t(blk) * size_t(D_DIM);
         for (uint d = 0u; d < D_DIM; ++d) {
+#if defined(QVS_NT_POOLED) && (QVS_NT_POOLED == 1)
+            const float kv = float(qvs_load_scalar_nt(k_ptr + d));
+#else
             const float kv = float(k_ptr[d]);
+#endif
             #pragma unroll
             for (uint h = 0u; h < HEADS; ++h) {
 #if STAGE_IQ
@@ -911,7 +960,19 @@ def single_pass_supported(
     return 1 <= int(topk) <= SINGLE_PASS_MAX_TOPK
 
 
-@lru_cache(maxsize=64)
+def nontemporal_pooled_enabled(active_nb: int, override: Optional[bool] = None) -> bool:
+    """True when pooled-key streaming loads should use ``__builtin_nontemporal_load``."""
+    if override is not None:
+        return bool(override)
+    raw = (os.environ.get(ENV_NONTEMPORAL) or "auto").strip().lower()
+    if raw in {"0", "false", "no", "off", "disabled"}:
+        return False
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    return int(active_nb) >= NONTEMPORAL_MIN_BLOCKS
+
+
+@lru_cache(maxsize=128)
 def _single_pass_select_kernel(
     heads: int,
     head_dim: int,
@@ -924,10 +985,13 @@ def _single_pass_select_kernel(
     fma_tie: bool,
     apply_tie: bool,
     prefer_lower_tie: bool,
+    nt_pooled: bool = False,
 ):
     stage_iq = 1 if (heads * head_dim * 4) <= _SINGLE_PASS_IQ_MAX_BYTES else 0
     header = (
-        _RADIX_COMMON_HEADER
+        f"#define QVS_NT_POOLED {1 if nt_pooled else 0}\n"
+        + _NT_HELPER_HEADER
+        + _RADIX_COMMON_HEADER
         + _header(heads, ratio, topk, divide, fma_tie)
         + f"#define D_DIM {int(head_dim)}u\n"
         + f"#define TG_SIZE {int(tg_size)}u\n"
@@ -947,10 +1011,11 @@ def _single_pass_select_kernel(
     else:
         out_names = ["dense_mask"]
         mtag = "msk"
+    nt_tag = "_nt" if nt_pooled else ""
     return mx.fast.metal_kernel(
         name=(
             f"mtplx_qsa_verify_sp_{mtag}_h{heads}_d{head_dim}_r{ratio}_k{topk}_"
-            f"tg{tg_size}_p{per}_div{divide}_f{int(fma_tie)}_t{int(apply_tie)}_l{int(prefer_lower_tie)}"
+            f"tg{tg_size}_p{per}_div{divide}_f{int(fma_tie)}_t{int(apply_tie)}_l{int(prefer_lower_tie)}{nt_tag}"
         ),
         input_names=["q", "pooled", "pos", "divisor", "meta"],
         output_names=out_names,
@@ -1046,8 +1111,9 @@ def single_pass_select_rows(
     use_fma = bool(_STATE["fma"]) if fma_tie is None else bool(fma_tie)
 
     tg, per = _radix_tg_and_per(active_nb)
+    use_nt = nontemporal_pooled_enabled(active_nb)
     kernel = _single_pass_select_kernel(
-        heads, dim, ratio_i, topk_i, tg, per, out_mode, div_mode, use_fma, bool(apply_tie), bool(prefer_lower_tie)
+        heads, dim, ratio_i, topk_i, tg, per, out_mode, div_mode, use_fma, bool(apply_tie), bool(prefer_lower_tie), use_nt
     )
     if logical_kv_len is None:
         meta = mx.array([active_nb, 0xFFFFFFFF], dtype=mx.uint32)
@@ -1114,20 +1180,30 @@ def _pooled_scores_kernel(
     ratio: int,
     divide: int,
     fma_tie: bool,
+    stage_q_rows: int = 0,
+    nt_pooled: bool = False,
 ):
     d_iters = (int(head_dim) + 31) // 32
     cache_k_regs = 1 if int(head_dim) <= 512 else 0
+    stage_q = 1 if stage_q_rows > 0 else 0
+    stage_elems = max(1, int(stage_q_rows) * int(heads) * int(head_dim))
     header = (
-        _header(heads, ratio, 1, divide, fma_tie)
+        f"#define QVS_NT_POOLED {1 if nt_pooled else 0}\n"
+        + _NT_HELPER_HEADER
+        + _header(heads, ratio, 1, divide, fma_tie)
         + f"#define D_DIM {int(head_dim)}u\n"
         + f"#define D_ITERS {int(d_iters)}u\n"
         + f"#define BLOCKS_PER_TG {_POOLED_BLOCKS_PER_TG}u\n"
         + f"#define CACHE_K_REGS {cache_k_regs}\n"
+        + f"#define STAGE_Q {stage_q}\n"
+        + f"#define STAGE_Q_ELEMS {stage_elems}u\n"
     )
+    sq_tag = f"_sq{stage_q_rows}" if stage_q else ""
+    nt_tag = "_nt" if nt_pooled else ""
     return mx.fast.metal_kernel(
         name=(
             f"mtplx_qsa_verify_pooled_scores_h{heads}_d{head_dim}_r{ratio}_"
-            f"div{divide}{'_fma' if fma_tie else ''}"
+            f"div{divide}{'_fma' if fma_tie else ''}{sq_tag}{nt_tag}"
         ),
         input_names=["q", "pooled", "pos", "divisor", "meta"],
         output_names=["out"],
@@ -1306,7 +1382,23 @@ def pooled_block_scores(
     out_shape = (rows, active_nb) if batch == 1 else (batch, rows, active_nb)
     meta = mx.array([active_nb], dtype=mx.uint32)
     div_f32 = divisor if divisor.dtype == mx.float32 else divisor.astype(mx.float32)
-    kernel = _pooled_scores_kernel(heads, dim, int(ratio), int(divide), bool(fma_tie))
+    # Measured M5 Max ABAB: below ~96K tokens (24,576 blocks), Q stays hot in L1
+    # and skipping TG Q-staging preserves higher TG residency; at 128K staging cuts
+    # latency by ~28% (0.562 -> 0.405 ms/layer at M=8).
+    stage_q_rows = (
+        rows
+        if (active_nb >= 24576 and (rows * heads * dim * 4) <= _POOLED_STAGE_Q_MAX_BYTES)
+        else 0
+    )
+    use_nt = nontemporal_pooled_enabled(active_nb) if active_nb >= 24576 else (
+        nontemporal_pooled_enabled(active_nb)
+        if (os.environ.get(ENV_NONTEMPORAL) or "").strip()
+        else False
+    )
+    kernel = _pooled_scores_kernel(
+        heads, dim, int(ratio), int(divide), bool(fma_tie),
+        stage_q_rows=stage_q_rows, nt_pooled=use_nt,
+    )
     (out,) = kernel(
         inputs=[q, pooled, _as_batch_positions(pos_start, batch), div_f32.reshape((1,)), meta],
         template=[("QT", q.dtype), ("KT", pooled.dtype)],

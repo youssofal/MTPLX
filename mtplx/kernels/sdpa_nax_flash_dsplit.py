@@ -58,6 +58,76 @@ nax_flash_dsplit_dispatch_counts: dict[str, int] = {}
 
 WIDE_MAX_Q = 32
 WIDE_MAX_ROWS = 192
+DSPLIT4_AUTO_MIN_CAPACITY = 8192
+DSPLIT_NT_MIN_CAPACITY = 16384
+ENV_DSPLIT_NT = "MTPLX_NAX_FLASH_DSPLIT_NT"
+_OFF_VALUES = frozenset({"0", "off", "false", "no", "disabled"})
+_ON_VALUES = frozenset({"1", "on", "true", "yes"})
+
+_DSPLIT_HEADER = (
+    _HEADER
+    + """
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 310) && defined(__has_builtin)
+#if __has_builtin(__builtin_nontemporal_load)
+#define MTPLX_DSPLIT_HAS_NT 1
+#endif
+#endif
+
+template <typename E, bool NT>
+inline vec<E, 4> mtplx_dsplit_load_v4(const device E* p) {
+#if defined(MTPLX_DSPLIT_HAS_NT)
+  if constexpr (NT) {
+    const uint2 raw = __builtin_nontemporal_load(reinterpret_cast<const device uint2*>(p));
+    return as_type<vec<E, 4>>(raw);
+  }
+#endif
+  return reinterpret_cast<const device vec<E, 4>*>(p)[0];
+}
+"""
+)
+
+
+def nontemporal_kv_enabled(capacity: int, override: bool | None = None) -> bool:
+    """True when cold KV streaming loads should use ``__builtin_nontemporal_load``."""
+    if override is not None:
+        return bool(override)
+    raw = (os.environ.get(ENV_DSPLIT_NT) or "auto").strip().lower()
+    if raw in _OFF_VALUES:
+        return False
+    if raw in _ON_VALUES:
+        return True
+    return int(capacity) >= DSPLIT_NT_MIN_CAPACITY
+
+
+def _resolve_ndh(
+    d: int | None = None,
+    capacity: int | None = None,
+    *,
+    quarters: bool = True,
+) -> int:
+    """Choose head-dim split factor (2 halves or 4 quarters).
+
+    - ``MTPLX_NAX_FLASH_DSPLIT4=0`` forces 2 everywhere.
+    - ``MTPLX_NAX_FLASH_DSPLIT4=1`` requests 4 everywhere.
+    - Unset or ``auto`` auto-enables 4 for ``D == 256`` at ``capacity >= 8192``
+      (27B long-context path; shorter banks stay bit-exact on 2).
+    """
+    if not quarters:
+        return 2
+    raw = (os.environ.get("MTPLX_NAX_FLASH_DSPLIT4") or "").strip().lower()
+    if raw in _OFF_VALUES:
+        return 2
+    want4 = (raw in _ON_VALUES) or (
+        raw in ("", "auto")
+        and d == 256
+        and capacity is not None
+        and int(capacity) >= DSPLIT4_AUTO_MIN_CAPACITY
+    )
+    if not want4:
+        return 2
+    from ..kernel_selfcheck import lane_disabled
+
+    return 2 if lane_disabled("nax_flash_dsplit4_sdpa") else 4
 
 # Template params: InT, PartT, D, QL, GQA_F, TG_M (16-row blocks per threadgroup), NDH
 # (head-dim parts per 16-row block: 2 shipping, 4 opt-in).
@@ -146,8 +216,8 @@ _SOURCE = r"""
             const int kr = t0 + hh * 16 + sc.y + i * kElemRowsJump;
             vec<InT, 4> kk4 = vec<InT, 4>(InT(0));
             if (tile_full || kr < kv_end) {
-              kk4 = reinterpret_cast<const device vec<InT, 4>*>(
-                  k_head + (size_t)kr * D + db + kk * 16 + sc.x)[0];
+              kk4 = mtplx_dsplit_load_v4<InT, NT_KV>(
+                  k_head + (size_t)kr * D + db + kk * 16 + sc.x);
             }
             for (short j = 0; j < kElemCols; j++)
               ct_kb[hh * kElemsPerFrag + i * kElemCols + j] = kk4[j];
@@ -252,8 +322,8 @@ _SOURCE = r"""
               const int kr = t0 + kk * 16 + sc.y + i * kElemRowsJump;
               vec<InT, 4> v4 = vec<InT, 4>(InT(0));
               if (tile_full || kr < kv_end) {
-                v4 = reinterpret_cast<const device vec<InT, 4>*>(
-                    v_head + (size_t)kr * D + db + g * 32 + hh * 16 + sc.x)[0];
+                v4 = mtplx_dsplit_load_v4<InT, NT_KV>(
+                    v_head + (size_t)kr * D + db + g * 32 + hh * 16 + sc.x);
               }
               for (short j = 0; j < kElemCols; j++)
                 ct_vb[hh * kElemsPerFrag + i * kElemCols + j] = v4[j];
@@ -300,7 +370,7 @@ def _nax_flash_dsplit_kernel():
             input_names=["queries", "keys", "values", "offset", "kcap",
                          "scale", "blocks"],
             output_names=["partials", "sums", "maxs"],
-            header=_HEADER,
+            header=_DSPLIT_HEADER,
             source=_SOURCE,
         )
     except Exception:  # noqa: BLE001 — toolchain without Metal4/MPP support
@@ -335,21 +405,21 @@ def _default_dsplit4_blocks(capacity: int) -> int:
     return 128 if capacity >= 65536 else 64
 
 
-def wide_shape(live: int, *, quarters: bool = True) -> tuple[int, int]:
+def wide_shape(
+    live: int,
+    *,
+    quarters: bool = True,
+    d: int | None = None,
+    capacity: int | None = None,
+) -> tuple[int, int]:
     """(NDH, TG_M) of the wide route for ``live`` query rows per KV head.
 
-    Quarters with ``MTPLX_NAX_FLASH_DSPLIT4=1`` (unless its self-check lane failed), halves
-    otherwise or with ``quarters=False``. TG_M: ``MTPLX_NAX_FLASH_WIDE_TGM`` when set (1 to 4, at most 2 with quarters:
-    the score exchange holds 2 x 2 KB per simdgroup in 32 KB); else 2 with halves, as before,
-    and with quarters 2 when the 16-row blocks pair up, 1 otherwise (an odd block count in
-    groups of two leaves the last group one empty block, which costs as much as a full one).
+    Quarters with ``MTPLX_NAX_FLASH_DSPLIT4=1`` or automatically when ``d == 256``
+    and ``capacity >= DSPLIT4_AUTO_MIN_CAPACITY`` (unless its self-check lane
+    failed or ``MTPLX_NAX_FLASH_DSPLIT4=0``). Halves otherwise or with
+    ``quarters=False``.
     """
-    ndh = 2
-    if quarters and os.environ.get("MTPLX_NAX_FLASH_DSPLIT4", "0") == "1":
-        from ..kernel_selfcheck import lane_disabled
-
-        if not lane_disabled("nax_flash_dsplit4_sdpa"):
-            ndh = 4
+    ndh = _resolve_ndh(d=d, capacity=capacity, quarters=quarters)
     m_blocks = (live + 15) // 16
     raw = (os.environ.get("MTPLX_NAX_FLASH_WIDE_TGM") or "").strip()
     try:
@@ -378,6 +448,7 @@ def _dsplit_dispatch(
     scale: float,
     wide: bool,
     ndh: int | None = None,
+    nontemporal_kv: bool | None = None,
 ) -> mx.array | None:
     """Shared gate + dispatch. ``wide=False`` is the shipping M<=32 contract.
 
@@ -431,14 +502,9 @@ def _dsplit_dispatch(
         offset_arr = mx.array([offset_int], dtype=mx.int32)
 
     if wide:
-        ndh, wide_tg_m = wide_shape(live)
+        ndh, wide_tg_m = wide_shape(live, d=d, capacity=capacity)
     elif ndh is None:
-        ndh = 4 if os.environ.get("MTPLX_NAX_FLASH_DSPLIT4", "0") == "1" else 2
-        if ndh == 4:
-            from ..kernel_selfcheck import lane_disabled
-
-            if lane_disabled("nax_flash_dsplit4_sdpa"):
-                ndh = 2  # the quarter-split probe failed on this machine: keep the shipping split
+        ndh = _resolve_ndh(d=d, capacity=capacity, quarters=True)
     if ndh not in (2, 4):
         return _bail("ndh")
     if wide:
@@ -450,6 +516,7 @@ def _dsplit_dispatch(
     blocks = int(os.environ.get("MTPLX_NAX_FLASH_DSPLIT_BLOCKS", "0") or 0) or default_blocks
     blocks = max(32, (blocks // 32) * 32)
     blocks_arr = mx.array([blocks], dtype=mx.int32)
+    eff_nt = nontemporal_kv_enabled(capacity, nontemporal_kv)
 
     kernel = _nax_flash_dsplit_kernel()
     reduce_kernel = _paged_reduce_kernel()
@@ -475,6 +542,7 @@ def _dsplit_dispatch(
                 ("GQA_F", gqa_factor),
                 ("TG_M", tg_m),
                 ("NDH", ndh),
+                ("NT_KV", eff_nt),
             ],
             grid=(hk * nthreads, row_groups, blocks),
             threadgroup=(nthreads, 1, 1),
@@ -508,16 +576,17 @@ def sdpa_nax_flash_dsplit(
     offset: int | mx.array,
     scale: float,
     ndh: int | None = None,
+    nontemporal_kv: bool | None = None,
 ) -> mx.array | None:
     """Head-dim-split TensorOps flash SDPA. Same contract as the packed kernel.
 
-    ``ndh`` is the number of head-dim parts per M block: None reads the switch
-    (``MTPLX_NAX_FLASH_DSPLIT4=1`` selects 4, otherwise the shipping 2); the kernel
-    self-check passes 4 explicitly.
+    ``ndh`` is the number of head-dim parts per M block: None auto-selects 4 for
+    ``D == 256`` at ``capacity >= 8192`` (override via ``MTPLX_NAX_FLASH_DSPLIT4``);
+    the kernel self-check passes 4 explicitly.
     """
     return _dsplit_dispatch(
         queries=queries, keys=keys, values=values, offset=offset, scale=scale, wide=False,
-        ndh=ndh,
+        ndh=ndh, nontemporal_kv=nontemporal_kv,
     )
 
 
@@ -528,9 +597,11 @@ def sdpa_nax_flash_dsplit_wide(
     values: mx.array,
     offset: int | mx.array,
     scale: float,
+    nontemporal_kv: bool | None = None,
 ) -> mx.array | None:
     """Wide verify windows (6 x q_len up to 192 rows): the dsplit kernel with the query rows
     tiled in groups inside one launch (grid.y), same tail-causal semantics."""
     return _dsplit_dispatch(
         queries=queries, keys=keys, values=values, offset=offset, scale=scale, wide=True,
+        nontemporal_kv=nontemporal_kv,
     )

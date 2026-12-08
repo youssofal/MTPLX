@@ -104,7 +104,19 @@ _THREADS = _SIMD_WIDTH
 _EXPECTED_SCALE = 0.0625  # 1 / sqrt(256), exactly representable
 _SUPPORTED_DTYPES = (mx.float16, mx.bfloat16)
 
-__all__ = ["qsa_prefill_flash", "qsa_prefill_flash_supported"]
+PREFILL_SPLIT_KEYS = 2048
+PREFILL_SPLIT_MIN_KV = 16384
+PREFILL_SPLIT_MAX_SCRATCH_BYTES = 256 * 1024 * 1024
+_SPLIT_KEYS_ENV = "MTPLX_QSA_PREFILL_SPLIT_KEYS"
+_PREFILL_NT_ENV = "MTPLX_QSA_PREFILL_NT"
+
+__all__ = [
+    "PREFILL_SPLIT_KEYS",
+    "PREFILL_SPLIT_MIN_KV",
+    "choose_prefill_key_splits",
+    "qsa_prefill_flash",
+    "qsa_prefill_flash_supported",
+]
 
 
 _HEADER = """
@@ -1181,6 +1193,93 @@ _PAIR_ENV = "MTPLX_QSA_PREFILL_PAIR"
 _PAIR_HEADER = _SPLIT_HEADER + """
 #include <metal_simdgroup>
 
+#ifndef QSA_PF_NT_KV
+#define QSA_PF_NT_KV false
+#endif
+
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 310) && defined(__has_builtin)
+#if __has_builtin(__builtin_nontemporal_load)
+#define QSA_PF_HAS_NT 1
+#endif
+#endif
+
+template <typename E>
+inline bool qsa_pf_aligned16(const device E* ptr) {
+    return (reinterpret_cast<size_t>(ptr) & 15u) == 0u;
+}
+
+template <typename E, bool NT = false>
+inline QSASplitWide8<E> qsa_pf_load8(const device E* lane_base, size_t at,
+                                     size_t stride, bool vec16) {
+    QSASplitWide8<E> loaded;
+    if (vec16) {
+#if defined(QSA_PF_HAS_NT)
+        const uint4 raw = NT
+            ? __builtin_nontemporal_load(reinterpret_cast<const device uint4*>(lane_base + at))
+            : *reinterpret_cast<const device uint4*>(lane_base + at);
+#else
+        const uint4 raw = *reinterpret_cast<const device uint4*>(lane_base + at);
+#endif
+        const vec<E, 4> low = as_type<vec<E, 4>>(raw.xy);
+        const vec<E, 4> high = as_type<vec<E, 4>>(raw.zw);
+        QSA_UNROLL for (short elem = 0; elem < 4; ++elem) {
+            loaded.e[elem] = low[elem];
+            loaded.e[4 + elem] = high[elem];
+        }
+        return loaded;
+    }
+    if (stride == 1u) {
+        const vec<E, 4> low =
+            *reinterpret_cast<const device vec<E, 4>*>(lane_base + at);
+        const vec<E, 4> high =
+            *reinterpret_cast<const device vec<E, 4>*>(lane_base + at + 4u);
+        QSA_UNROLL for (short elem = 0; elem < 4; ++elem) {
+            loaded.e[elem] = low[elem];
+            loaded.e[4 + elem] = high[elem];
+        }
+        return loaded;
+    }
+    QSA_UNROLL for (short elem = 0; elem < 8; ++elem) {
+        loaded.e[elem] = lane_base[at + size_t(elem) * stride];
+    }
+    return loaded;
+}
+
+#define QSA_PF_PV_GROUP(GROUP, DEST, NT_FLAG)                                  \\
+    {                                                                          \\
+        const size_t group_at = size_t((GROUP) * 32) * v_step64;               \\
+        const QSASplitWide8<T> v_0 =                                           \\
+            qsa_pf_load8<T, NT_FLAG>(v_lane, v_at[0] + group_at, v_step64, v_vec16); \\
+        const QSASplitWide8<T> v_1 =                                           \\
+            qsa_pf_load8<T, NT_FLAG>(v_lane, v_at[1] + group_at, v_step64, v_vec16); \\
+        QSA_UNROLL for (short elem = 0; elem < 8; ++elem) {                    \\
+            const short at = (elem >> 2) * 8 + (elem & 3);                     \\
+            pv_b[at] = v_0.e[elem];                                            \\
+            pv_b[at + 4] = v_1.e[elem];                                        \\
+            pv_b[16 + at] = v_0.e[elem];                                       \\
+            pv_b[16 + at + 4] = v_1.e[elem];                                   \\
+            pv_a[elem] = p_high[elem];                                         \\
+            pv_a[8 + elem] = p_low[elem];                                      \\
+        }                                                                      \\
+        mm_pv.run(pv_a, pv_b, DEST);                                           \\
+        if (has_hi) {                                                          \\
+            const QSASplitWide8<T> v_2 =                                       \\
+                qsa_pf_load8<T, NT_FLAG>(v_lane, v_at[2] + group_at, v_step64, v_vec16); \\
+            const QSASplitWide8<T> v_3 =                                       \\
+                qsa_pf_load8<T, NT_FLAG>(v_lane, v_at[3] + group_at, v_step64, v_vec16); \\
+            QSA_UNROLL for (short elem = 0; elem < 8; ++elem) {                \\
+                const short at = (elem >> 2) * 8 + (elem & 3);                 \\
+                pv_b[at] = v_2.e[elem];                                        \\
+                pv_b[at + 4] = v_3.e[elem];                                    \\
+                pv_b[16 + at] = v_2.e[elem];                                   \\
+                pv_b[16 + at + 4] = v_3.e[elem];                               \\
+                pv_a[elem] = p_high[8 + elem];                                 \\
+                pv_a[8 + elem] = p_low[8 + elem];                              \\
+            }                                                                  \\
+            mm_pv.run(pv_a, pv_b, DEST);                                       \\
+        }                                                                      \\
+    }
+
 inline uint qsa_pair_lower_bound(const threadgroup uint* arr, uint len, uint target_bid) {
     uint lo = 0u;
     uint hi = len;
@@ -1235,10 +1334,19 @@ _PAIR_SOURCE = r"""
         ? metal::max(0, metal::min(qpos1 + 1, total_tokens) - tail_start1)
         : 0;
 
-    threadgroup uint tg_a[514];
-    threadgroup uint tg_b[514];
+    union alignas(16) PairScratch {
+        struct {
+            uint a[514];
+            uint b[514];
+            ushort dpre[514];
+        } merge;
+        float xchg[2][2][16 * 32];
+    };
+    threadgroup PairScratch tg_scratch;
+    threadgroup uint* tg_a = tg_scratch.merge.a;
+    threadgroup uint* tg_b = tg_scratch.merge.b;
+    threadgroup ushort* tg_dpre = tg_scratch.merge.dpre;
     threadgroup uint tg_uni[1026];
-    threadgroup ushort tg_dpre[514];
     threadgroup uint tg_sg_tot[2];
     threadgroup uint tg_len_a;
     threadgroup uint tg_len_b;
@@ -1401,13 +1509,21 @@ _PAIR_SOURCE = r"""
     }
 
     const uint q_step = uint(q_strides[3]);
-    const uint k_step = uint(k_strides[3]);
-    const uint v_step = uint(v_strides[3]);
-    const uint k_row = uint(k_strides[2]);
-    const uint v_row = uint(v_strides[2]);
+    const size_t k_step64 = size_t(k_strides[3]);
+    const size_t v_step64 = size_t(v_strides[3]);
+    const size_t k_row64 = size_t(k_strides[2]);
+    const size_t v_row64 = size_t(v_strides[2]);
+    const bool k_vec16 = (k_step64 == 1u)
+        && ((size_t(k_strides[1]) & 7u) == 0u)
+        && ((k_row64 & 7u) == 0u)
+        && qsa_pf_aligned16(k);
+    const bool v_vec16 = (v_step64 == 1u)
+        && ((size_t(v_strides[1]) & 7u) == 0u)
+        && ((v_row64 & 7u) == 0u)
+        && qsa_pf_aligned16(v);
     const int lane_dim = half_base + 2 * int(sc.x);
-    const device T* k_lane = k + (size_t(kv_head) * size_t(k_strides[1]) + size_t(lane_dim) * size_t(k_strides[3]));
-    const device T* v_lane = v + (size_t(kv_head) * size_t(v_strides[1]) + size_t(lane_dim) * size_t(v_strides[3]));
+    const device T* k_lane = k + (size_t(kv_head) * size_t(k_strides[1]) + size_t(lane_dim) * k_step64);
+    const device T* v_lane = v + (size_t(kv_head) * size_t(v_strides[1]) + size_t(lane_dim) * v_step64);
 
     T q_frag[QK_STEPS][16];
     const int h_local = int(sc.y);
@@ -1433,7 +1549,8 @@ _PAIR_SOURCE = r"""
     float row_max[2] = {-INFINITY, -INFINITY};
     float row_sum[2] = {0.0f, 0.0f};
     const float scale_log2 = scale[0] * LOG2E;
-    threadgroup float xchg[2][8 * 32];
+    // Reuses dead merge scratch via PairScratch union: 12.3 KiB total TG, 1 barrier/tile.
+    uint xchg_par = 0u;
     const int local_blk = int(lane) >> 2;
     const int within = int(lane) & 3;
 
@@ -1461,21 +1578,22 @@ _PAIR_SOURCE = r"""
         const int first_tok = simd_shuffle(tok, ushort(metal::ctz(mask_all)));
         const int safe_tok = (ok0 || ok1) ? tok : first_tok;
 
-        uint k_at[4];
-        uint v_at[4];
-        const uint t0 = uint(simd_shuffle(safe_tok, ushort(sc.y)));
-        const uint t1 = uint(simd_shuffle(safe_tok, ushort(sc.y + 8)));
-        const uint t2 = uint(simd_shuffle(safe_tok, ushort(16 + sc.y)));
-        const uint t3 = uint(simd_shuffle(safe_tok, ushort(16 + sc.y + 8)));
-        k_at[0] = t0 * k_row; k_at[1] = t1 * k_row; k_at[2] = t2 * k_row; k_at[3] = t3 * k_row;
-        v_at[0] = t0 * v_row; v_at[1] = t1 * v_row; v_at[2] = t2 * v_row; v_at[3] = t3 * v_row;
+        size_t k_at[4];
+        size_t v_at[4];
+        const size_t t0 = size_t(simd_shuffle(safe_tok, ushort(sc.y)));
+        const size_t t1 = size_t(simd_shuffle(safe_tok, ushort(sc.y + 8)));
+        const size_t t2 = size_t(simd_shuffle(safe_tok, ushort(16 + sc.y)));
+        const size_t t3 = size_t(simd_shuffle(safe_tok, ushort(16 + sc.y + 8)));
+        k_at[0] = t0 * k_row64; k_at[1] = t1 * k_row64; k_at[2] = t2 * k_row64; k_at[3] = t3 * k_row64;
+        v_at[0] = t0 * v_row64; v_at[1] = t1 * v_row64; v_at[2] = t2 * v_row64; v_at[3] = t3 * v_row64;
 
         QSA_UNROLL for (short e = 0; e < 16; ++e) qk_c[e] = 0.0f;
         QSA_UNROLL for (int step = 0; step < QK_STEPS; ++step) {
             QSA_UNROLL for (short e = 0; e < 16; ++e) qk_a[e] = q_frag[step][e];
+            const size_t d_off = size_t(step * 32) * k_step64;
             QSA_UNROLL for (short part = 0; part < 4; ++part) {
-                const QSASplitWide8<T> loaded = qsa_split_load8(
-                    k_lane, k_at[part] + uint(step * 32) * k_step, k_step);
+                const QSASplitWide8<T> loaded = qsa_pf_load8<T, QSA_PF_NT_KV>(
+                    k_lane, k_at[part] + d_off, k_step64, k_vec16);
                 QSA_UNROLL for (short e = 0; e < 8; ++e) {
                     qk_b[(e >> 2) * 16 + part * 4 + (e & 3)] = loaded.e[e];
                 }
@@ -1485,20 +1603,26 @@ _PAIR_SOURCE = r"""
 
         const bool has_hi = ((mask_all >> 16u) != 0u);
         float scores[16];
-        const uint my_off = uint(lane) * 8u;
+        const uint my_off = uint(lane) * 16u;
         const uint other = 1u - dim_half;
-        QSA_UNROLL for (short e = 0; e < 8; ++e) xchg[dim_half][my_off + uint(e)] = qk_c[e];
+        threadgroup float* mine = &tg_scratch.xchg[xchg_par][dim_half][my_off];
+        QSA_UNROLL for (short q4 = 0; q4 < 4; ++q4) {
+            *reinterpret_cast<threadgroup float4*>(mine + uint(q4) * 4u) = float4(
+                qk_c[q4 * 4 + 0], qk_c[q4 * 4 + 1], qk_c[q4 * 4 + 2], qk_c[q4 * 4 + 3]);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        QSA_UNROLL for (short e = 0; e < 8; ++e) scores[e] = qk_c[e] + xchg[other][my_off + uint(e)];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (has_hi) {
-            QSA_UNROLL for (short e = 0; e < 8; ++e) xchg[dim_half][my_off + uint(e)] = qk_c[8 + e];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            QSA_UNROLL for (short e = 0; e < 8; ++e) scores[8 + e] = qk_c[8 + e] + xchg[other][my_off + uint(e)];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        } else {
+        const threadgroup float* theirs = &tg_scratch.xchg[xchg_par][other][my_off];
+        QSA_UNROLL for (short q4 = 0; q4 < 4; ++q4) {
+            const float4 tv = *reinterpret_cast<const threadgroup float4*>(theirs + uint(q4) * 4u);
+            scores[q4 * 4 + 0] = qk_c[q4 * 4 + 0] + tv.x;
+            scores[q4 * 4 + 1] = qk_c[q4 * 4 + 1] + tv.y;
+            scores[q4 * 4 + 2] = qk_c[q4 * 4 + 2] + tv.z;
+            scores[q4 * 4 + 3] = qk_c[q4 * 4 + 3] + tv.w;
+        }
+        if (!has_hi) {
             QSA_UNROLL for (short e = 0; e < 8; ++e) scores[8 + e] = -INFINITY;
         }
+        xchg_par ^= 1u;
 
         float probabilities[16];
         float correction[2];
@@ -1558,10 +1682,10 @@ _PAIR_SOURCE = r"""
             p_high[e] = hi;
             p_low[e] = PT(probabilities[e] - float(hi));
         }
-        QSA_SPLIT_PV_GROUP(0, out_0)
-        QSA_SPLIT_PV_GROUP(1, out_1)
-        QSA_SPLIT_PV_GROUP(2, out_2)
-        QSA_SPLIT_PV_GROUP(3, out_3)
+        QSA_PF_PV_GROUP(0, out_0, QSA_PF_NT_KV)
+        QSA_PF_PV_GROUP(1, out_1, QSA_PF_NT_KV)
+        QSA_PF_PV_GROUP(2, out_2, QSA_PF_NT_KV)
+        QSA_PF_PV_GROUP(3, out_3, QSA_PF_NT_KV)
     }
 
     QSA_UNROLL for (short row_part = 0; row_part < 2; ++row_part) {
@@ -1577,6 +1701,346 @@ _PAIR_SOURCE = r"""
         QSA_SPLIT_STORE(2, out_2)
         QSA_SPLIT_STORE(3, out_3)
     }
+"""
+
+# 2-pass Split-K prefill flash (SPLIT_KEYS=2048 default for KV >= 16,384):
+# splits each (row, kv_head)'s selected block tiles across NSPLIT threadgroups
+# (64 threads/TG, aligned 16B uint4 loads, double-buffered 1-barrier exchange,
+# 64-bit size_t addressing) and merges with a 256-thread coalesced FP32 LSE pass.
+_SPLITK_SOURCE = r"""
+    constexpr int HEAD_DIM = 256;
+    constexpr int HALF_DIM = 128;
+    constexpr int BLOCK_TOKENS = 4;
+    constexpr int TILE_BLOCKS = 8;
+    constexpr int QK_STEPS = 4;
+    constexpr float LOG2E = 1.4426950408889634f;
+
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint dim_half = tid >> 5;
+    const ushort lane = ushort(tid & 31u);
+    const int half_base = int(dim_half) * HALF_DIM;
+
+    const int row = int(threadgroup_position_in_grid.x);
+    const int kv_head = int(threadgroup_position_in_grid.y);
+    const int split_idx = int(threadgroup_position_in_grid.z);
+    const int rows = int(params[2]);
+    if (row >= rows || kv_head >= KV_HEADS || split_idx >= NSPLIT) {
+        return;
+    }
+
+    const int pos_start = int(params[0]);
+    const int total_tokens = int(params[1]);
+    const int cap = int(k_shape[2]);
+    const int query_pos = pos_start + row;
+    const int complete_blocks = (query_pos + 1) / BLOCK_TOKENS;
+    const int tail_start = complete_blocks * BLOCK_TOKENS;
+    const int tail_count = metal::max(0, metal::min(query_pos + 1, total_tokens) - tail_start);
+    const short2 sc = qsa_nax_coord(lane);
+
+    const int sel_tiles = (TOP_K_BLOCKS + TILE_BLOCKS - 1) / TILE_BLOCKS;
+    const int total_tiles = sel_tiles + (tail_count > 0 ? 1 : 0);
+    const int t_lo = (split_idx * total_tiles) / NSPLIT;
+    const int t_hi = ((split_idx + 1) * total_tiles) / NSPLIT;
+
+    if (t_lo >= t_hi) {
+        QSA_UNROLL for (short rp = 0; rp < 2; ++rp) {
+            const int m_row = int(sc.y) + int(rp) * QSA_ELEM_ROWS_JUMP;
+            if (m_row >= GQA) continue;
+            const int qh = kv_head * GQA + m_row;
+            const size_t ml_slot = (size_t(qh) * size_t(rows) + size_t(row)) * size_t(NSPLIT) + size_t(split_idx);
+            if (dim_half == 0u && sc.x == 0) {
+                pml[ml_slot * 2u + 0u] = -INFINITY;
+                pml[ml_slot * 2u + 1u] = 0.0f;
+            }
+            const size_t pbase = ml_slot * size_t(HEAD_DIM) + size_t(half_base) + size_t(2 * int(sc.x));
+            QSA_UNROLL for (int g = 0; g < 4; ++g) {
+                device float* dst = pacc + pbase + size_t(g * 32);
+                *reinterpret_cast<device float4*>(dst) = float4(0.0f);
+                *reinterpret_cast<device float4*>(dst + 4) = float4(0.0f);
+            }
+        }
+        return;
+    }
+
+    constexpr auto desc_qk = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 32, false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc_qk, metal::execution_simdgroup> mm_qk;
+    auto qk_a = mm_qk.get_left_input_cooperative_tensor<T, T, float>();
+    auto qk_b = mm_qk.get_right_input_cooperative_tensor<T, T, float>();
+    auto qk_c = mm_qk.get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(qk_a)>,
+        metal::remove_addrspace_t<decltype(qk_b)>, float>();
+
+    constexpr auto desc_pv = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 32, false, false, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc_pv, metal::execution_simdgroup> mm_pv;
+    auto pv_a = mm_pv.get_left_input_cooperative_tensor<PT, T, float>();
+    auto pv_b = mm_pv.get_right_input_cooperative_tensor<PT, T, float>();
+    auto out_0 = mm_pv.get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(pv_a)>,
+        metal::remove_addrspace_t<decltype(pv_b)>, float>();
+    auto out_1 = mm_pv.get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(pv_a)>,
+        metal::remove_addrspace_t<decltype(pv_b)>, float>();
+    auto out_2 = mm_pv.get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(pv_a)>,
+        metal::remove_addrspace_t<decltype(pv_b)>, float>();
+    auto out_3 = mm_pv.get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(pv_a)>,
+        metal::remove_addrspace_t<decltype(pv_b)>, float>();
+    QSA_UNROLL for (short e = 0; e < 16; ++e) {
+        out_0[e] = 0.0f;
+        out_1[e] = 0.0f;
+        out_2[e] = 0.0f;
+        out_3[e] = 0.0f;
+    }
+
+    const size_t q_step64 = size_t(q_strides[3]);
+    const size_t k_step64 = size_t(k_strides[3]);
+    const size_t v_step64 = size_t(v_strides[3]);
+    const size_t k_row64 = size_t(k_strides[2]);
+    const size_t v_row64 = size_t(v_strides[2]);
+    const bool q_vec16 = (q_step64 == 1u)
+        && ((size_t(q_strides[1]) & 7u) == 0u)
+        && ((size_t(q_strides[2]) & 7u) == 0u)
+        && qsa_pf_aligned16(q);
+    const bool k_vec16 = (k_step64 == 1u)
+        && ((size_t(k_strides[1]) & 7u) == 0u)
+        && ((k_row64 & 7u) == 0u)
+        && qsa_pf_aligned16(k);
+    const bool v_vec16 = (v_step64 == 1u)
+        && ((size_t(v_strides[1]) & 7u) == 0u)
+        && ((v_row64 & 7u) == 0u)
+        && qsa_pf_aligned16(v);
+    const int lane_dim = half_base + 2 * int(sc.x);
+    const device T* k_lane = k + (size_t(kv_head) * size_t(k_strides[1]) + size_t(lane_dim) * k_step64);
+    const device T* v_lane = v + (size_t(kv_head) * size_t(v_strides[1]) + size_t(lane_dim) * v_step64);
+
+    T q_frag[QK_STEPS][16];
+    QSA_UNROLL for (int step = 0; step < QK_STEPS; ++step) {
+        QSA_UNROLL for (short rp = 0; rp < 2; ++rp) {
+            const int m_row = int(sc.y) + int(rp) * QSA_ELEM_ROWS_JUMP;
+            QSASplitWide8<T> loaded;
+            if (m_row < GQA) {
+                const int qh = kv_head * GQA + m_row;
+                const device T* q_lane = q + (size_t(qh) * size_t(q_strides[1]) +
+                    size_t(row) * size_t(q_strides[2]) +
+                    size_t(lane_dim) * q_step64);
+                loaded = qsa_pf_load8<T, false>(q_lane, size_t(step * 32) * q_step64, q_step64, q_vec16);
+            } else {
+                QSA_UNROLL for (short e = 0; e < 8; ++e) loaded.e[e] = T(0);
+            }
+            QSA_UNROLL for (short e = 0; e < 8; ++e) {
+                q_frag[step][(e >> 2) * 8 + rp * 4 + (e & 3)] = loaded.e[e];
+            }
+        }
+    }
+
+    float row_max[2] = {-INFINITY, -INFINITY};
+    float row_sum[2] = {0.0f, 0.0f};
+    const float scale_log2 = scale[0] * LOG2E;
+    threadgroup float xchg[2][2][16 * 32];
+    uint xchg_par = 0u;
+    const size_t id_row_base = size_t(row) * size_t(block_ids_strides[0]);
+    const size_t ok_row_base = size_t(row) * size_t(block_valid_strides[0]);
+    const size_t id_st = size_t(block_ids_strides[1]);
+    const size_t ok_st = size_t(block_valid_strides[1]);
+    const int local_blk = int(lane) >> 2;
+    const int within = int(lane) & 3;
+    const int last_valid_cap = (cap > 0) ? (cap - 1) : 0;
+
+    for (int ti = t_lo; ti < t_hi; ++ti) {
+        const bool is_tail = (tail_count > 0) && (ti == sel_tiles);
+        bool ok = false;
+        int tok = last_valid_cap;
+        if (is_tail) {
+            const int t = tail_start + int(lane);
+            if (int(lane) < tail_count && t >= 0 && t < total_tokens && t < cap) {
+                ok = true;
+                tok = t;
+            }
+        } else {
+            const int bs = ti * TILE_BLOCKS + local_blk;
+            if (bs < TOP_K_BLOCKS && bool(block_valid[ok_row_base + size_t(bs) * ok_st])) {
+                const int bid = int(block_ids[id_row_base + size_t(bs) * id_st]);
+                if (bid >= 0 && bid < complete_blocks) {
+                    const int t = bid * BLOCK_TOKENS + within;
+                    if (t < cap) {
+                        ok = true;
+                        tok = t;
+                    }
+                }
+            }
+        }
+        const uint tile_mask = uint(simd_vote::vote_t(simd_ballot(ok)));
+        if (tile_mask == 0u) continue;
+        const int first_tok = simd_shuffle(tok, ushort(metal::ctz(tile_mask)));
+        const int safe_tok = ok ? tok : first_tok;
+
+        size_t k_at[4];
+        size_t v_at[4];
+        const size_t t0 = size_t(simd_shuffle(safe_tok, ushort(sc.y)));
+        const size_t t1 = size_t(simd_shuffle(safe_tok, ushort(sc.y + 8)));
+        const size_t t2 = size_t(simd_shuffle(safe_tok, ushort(16 + sc.y)));
+        const size_t t3 = size_t(simd_shuffle(safe_tok, ushort(16 + sc.y + 8)));
+        k_at[0] = t0 * k_row64; k_at[1] = t1 * k_row64; k_at[2] = t2 * k_row64; k_at[3] = t3 * k_row64;
+        v_at[0] = t0 * v_row64; v_at[1] = t1 * v_row64; v_at[2] = t2 * v_row64; v_at[3] = t3 * v_row64;
+
+        QSA_UNROLL for (short e = 0; e < 16; ++e) qk_c[e] = 0.0f;
+        QSA_UNROLL for (int step = 0; step < QK_STEPS; ++step) {
+            QSA_UNROLL for (short e = 0; e < 16; ++e) qk_a[e] = q_frag[step][e];
+            const size_t d_off = size_t(step * 32) * k_step64;
+            QSA_UNROLL for (short part = 0; part < 4; ++part) {
+                const QSASplitWide8<T> loaded = qsa_pf_load8<T, QSA_PF_NT_KV>(
+                    k_lane, k_at[part] + d_off, k_step64, k_vec16);
+                QSA_UNROLL for (short e = 0; e < 8; ++e) {
+                    qk_b[(e >> 2) * 16 + part * 4 + (e & 3)] = loaded.e[e];
+                }
+            }
+            mm_qk.run(qk_a, qk_b, qk_c);
+        }
+
+        const bool has_hi = ((tile_mask >> 16u) != 0u);
+        float scores[16];
+        const uint my_off = uint(lane) * 16u;
+        const uint other = 1u - dim_half;
+        threadgroup float* mine = &xchg[xchg_par][dim_half][my_off];
+        QSA_UNROLL for (short q4 = 0; q4 < 4; ++q4) {
+            *reinterpret_cast<threadgroup float4*>(mine + uint(q4) * 4u) = float4(
+                qk_c[q4 * 4 + 0], qk_c[q4 * 4 + 1], qk_c[q4 * 4 + 2], qk_c[q4 * 4 + 3]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const threadgroup float* theirs = &xchg[xchg_par][other][my_off];
+        QSA_UNROLL for (short q4 = 0; q4 < 4; ++q4) {
+            const float4 tv = *reinterpret_cast<const threadgroup float4*>(theirs + uint(q4) * 4u);
+            scores[q4 * 4 + 0] = qk_c[q4 * 4 + 0] + tv.x;
+            scores[q4 * 4 + 1] = qk_c[q4 * 4 + 1] + tv.y;
+            scores[q4 * 4 + 2] = qk_c[q4 * 4 + 2] + tv.z;
+            scores[q4 * 4 + 3] = qk_c[q4 * 4 + 3] + tv.w;
+        }
+        if (!has_hi) {
+            QSA_UNROLL for (short e = 0; e < 8; ++e) scores[8 + e] = -INFINITY;
+        }
+        xchg_par ^= 1u;
+
+        float probabilities[16];
+        float correction[2];
+        QSA_UNROLL for (short rp = 0; rp < 2; ++rp) {
+            const int m_row = int(sc.y) + int(rp) * QSA_ELEM_ROWS_JUMP;
+            const bool live = (m_row < GQA);
+            float tile_max = -INFINITY;
+            QSA_UNROLL for (short nh = 0; nh < 2; ++nh) {
+                QSA_UNROLL for (short c = 0; c < 4; ++c) {
+                    const short at = nh * 8 + rp * 4 + c;
+                    const uint bit = uint(nh) * 16u + uint(sc.x) + uint(c);
+                    const bool v_ok = live && (((tile_mask >> bit) & 1u) != 0u);
+                    const float sv = v_ok ? (scores[at] * scale_log2) : -INFINITY;
+                    probabilities[at] = sv;
+                    tile_max = metal::max(tile_max, sv);
+                }
+            }
+            tile_max = metal::max(tile_max, simd_shuffle_xor(tile_max, ushort(1)));
+            tile_max = metal::max(tile_max, simd_shuffle_xor(tile_max, ushort(8)));
+            const bool had_prev = (row_sum[rp] > 0.0f);
+            const bool has_tile = (tile_max > -INFINITY);
+            const float new_max = had_prev ? metal::max(row_max[rp], tile_max) : tile_max;
+            const float corr = (had_prev && new_max > row_max[rp])
+                ? fast::exp2(row_max[rp] - new_max)
+                : 1.0f;
+            correction[rp] = corr;
+            float tile_sum = 0.0f;
+            QSA_UNROLL for (short nh = 0; nh < 2; ++nh) {
+                QSA_UNROLL for (short c = 0; c < 4; ++c) {
+                    const short at = nh * 8 + rp * 4 + c;
+                    const uint bit = uint(nh) * 16u + uint(sc.x) + uint(c);
+                    const bool v_ok = live && has_tile && (((tile_mask >> bit) & 1u) != 0u);
+                    const float p = v_ok ? fast::exp2(probabilities[at] - new_max) : 0.0f;
+                    probabilities[at] = p;
+                    tile_sum += p;
+                }
+            }
+            tile_sum += simd_shuffle_xor(tile_sum, ushort(1));
+            tile_sum += simd_shuffle_xor(tile_sum, ushort(8));
+            if (has_tile) {
+                row_max[rp] = new_max;
+                row_sum[rp] = metal::fma(row_sum[rp], corr, tile_sum);
+            }
+        }
+
+        if (simd_any(correction[0] != 1.0f || correction[1] != 1.0f)) {
+            QSA_SPLIT_RESCALE(out_0)
+            QSA_SPLIT_RESCALE(out_1)
+            QSA_SPLIT_RESCALE(out_2)
+            QSA_SPLIT_RESCALE(out_3)
+        }
+
+        PT p_high[16];
+        PT p_low[16];
+        QSA_UNROLL for (short e = 0; e < 16; ++e) {
+            const PT hi = PT(probabilities[e]);
+            p_high[e] = hi;
+            p_low[e] = PT(probabilities[e] - float(hi));
+        }
+        QSA_PF_PV_GROUP(0, out_0, QSA_PF_NT_KV)
+        QSA_PF_PV_GROUP(1, out_1, QSA_PF_NT_KV)
+        QSA_PF_PV_GROUP(2, out_2, QSA_PF_NT_KV)
+        QSA_PF_PV_GROUP(3, out_3, QSA_PF_NT_KV)
+    }
+
+    QSA_UNROLL for (short rp = 0; rp < 2; ++rp) {
+        const int m_row = int(sc.y) + int(rp) * QSA_ELEM_ROWS_JUMP;
+        if (m_row >= GQA) continue;
+        const int qh = kv_head * GQA + m_row;
+        const size_t ml_slot = (size_t(qh) * size_t(rows) + size_t(row)) * size_t(NSPLIT) + size_t(split_idx);
+        if (dim_half == 0u && sc.x == 0) {
+            pml[ml_slot * 2u + 0u] = row_max[rp];
+            pml[ml_slot * 2u + 1u] = row_sum[rp];
+        }
+        const size_t pbase = ml_slot * size_t(HEAD_DIM) + size_t(half_base) + size_t(2 * int(sc.x));
+        float4 lo, hi;
+        QSA_UNROLL for (short c = 0; c < 4; ++c) { lo[c] = out_0[rp * 4 + c]; hi[c] = out_0[8 + rp * 4 + c]; }
+        *reinterpret_cast<device float4*>(pacc + pbase + 0u) = lo;
+        *reinterpret_cast<device float4*>(pacc + pbase + 4u) = hi;
+        QSA_UNROLL for (short c = 0; c < 4; ++c) { lo[c] = out_1[rp * 4 + c]; hi[c] = out_1[8 + rp * 4 + c]; }
+        *reinterpret_cast<device float4*>(pacc + pbase + 32u) = lo;
+        *reinterpret_cast<device float4*>(pacc + pbase + 36u) = hi;
+        QSA_UNROLL for (short c = 0; c < 4; ++c) { lo[c] = out_2[rp * 4 + c]; hi[c] = out_2[8 + rp * 4 + c]; }
+        *reinterpret_cast<device float4*>(pacc + pbase + 64u) = lo;
+        *reinterpret_cast<device float4*>(pacc + pbase + 68u) = hi;
+        QSA_UNROLL for (short c = 0; c < 4; ++c) { lo[c] = out_3[rp * 4 + c]; hi[c] = out_3[8 + rp * 4 + c]; }
+        *reinterpret_cast<device float4*>(pacc + pbase + 96u) = lo;
+        *reinterpret_cast<device float4*>(pacc + pbase + 100u) = hi;
+    }
+"""
+
+_SPLITK_MERGE_SOURCE = r"""
+    const uint d = thread_position_in_threadgroup.x;
+    const size_t slot = size_t(threadgroup_position_in_grid.y);
+    const device float* ml_base = pml + slot * size_t(NSPLIT) * 2u;
+    const device float* o_base = pacc + slot * size_t(NSPLIT) * 256u + size_t(d);
+
+    float m_max = -INFINITY;
+    for (int sp = 0; sp < NSPLIT; ++sp) {
+        if (ml_base[sp * 2 + 1] > 0.0f) {
+            m_max = metal::max(m_max, ml_base[sp * 2 + 0]);
+        }
+    }
+    float l_tot = 0.0f;
+    float acc = 0.0f;
+    if (m_max > -INFINITY) {
+        for (int sp = 0; sp < NSPLIT; ++sp) {
+            const float l_sp = ml_base[sp * 2 + 1];
+            if (l_sp > 0.0f) {
+                const float w = metal::precise::exp2(ml_base[sp * 2 + 0] - m_max);
+                l_tot = metal::fma(l_sp, w, l_tot);
+                acc = metal::fma(w, o_base[size_t(sp) * 256u], acc);
+            }
+        }
+    }
+    const float norm_val = (l_tot > 0.0f) ? metal::precise::divide(acc, l_tot) : 0.0f;
+    out[slot * 256u + size_t(d)] = OUT_T(norm_val);
 """
 
 
@@ -1729,6 +2193,7 @@ _SPLIT_MAX_BOUND = 0.05
 _SPLIT_CHECKED: dict[str, bool] = {}
 _STATS = {
     "split_calls": 0,
+    "splitk_calls": 0,
     "pair_calls": 0,
     "direct_calls": 0,
     "staged_calls": 0,
@@ -1737,6 +2202,73 @@ _STATS = {
     "split_fallbacks": 0,
     "split_unchecked_calls": 0,
 }
+
+
+def _prefill_nt_enabled(total_tokens: int) -> bool:
+    raw = (os.environ.get(_PREFILL_NT_ENV) or "0").strip().lower()
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    return int(total_tokens) >= PREFILL_SPLIT_MIN_KV
+
+
+def choose_prefill_key_splits(
+    rows: int,
+    kv_heads: int,
+    query_heads: int,
+    total_tokens: int,
+    top_k_blocks: int,
+    *,
+    compress_ratio: int = _COMPRESS_RATIO,
+    split_keys: int | None = None,
+    gpu_cores: int = 40,
+    max_scratch_bytes: int = PREFILL_SPLIT_MAX_SCRATCH_BYTES,
+) -> int:
+    """Choose Split-K partition count for long-context QSA prefill (``KV >= 16,384``).
+
+    Targets at most ``SPLIT_KEYS = 2048`` keys per split (``MTPLX_QSA_PREFILL_SPLIT_KEYS``
+    overrides; ``0`` disables), and also splits under-saturated long-context suffix
+    chunks (``rows * kv_heads < 4 * gpu_cores``) so all GPU cores stay busy. Always
+    clamps FP32 partial scratch strictly ``<= max_scratch_bytes`` (default 256 MiB)
+    and ``1 <= n_splits <= 16``.
+    """
+    if split_keys is None:
+        raw = (os.environ.get(_SPLIT_KEYS_ENV) or "").strip().lower()
+        if raw in {"0", "off", "false", "no"}:
+            return 1
+        if raw:
+            try:
+                sk = int(raw)
+            except ValueError:
+                sk = PREFILL_SPLIT_KEYS
+        else:
+            sk = PREFILL_SPLIT_KEYS
+    else:
+        sk = int(split_keys)
+    if sk <= 0 or int(total_tokens) < PREFILL_SPLIT_MIN_KV:
+        return 1
+    r = int(rows)
+    hkv = int(kv_heads)
+    hq = int(query_heads)
+    sel_tokens = int(top_k_blocks) * int(compress_ratio)
+    sel_tiles = (int(top_k_blocks) + _TILE_BLOCKS - 1) // _TILE_BLOCKS
+    if r <= 0 or hkv <= 0 or hq <= 0 or sel_tiles < 4:
+        return 1
+    by_keys = (sel_tokens + sk - 1) // sk
+    base_tgs = r * hkv
+    target_tgs = max(1, int(gpu_cores)) * 4
+    by_occ = (target_tgs + base_tgs - 1) // base_tgs if base_tgs < target_tgs else 1
+    want = max(by_keys, by_occ)
+    if want <= 1:
+        return 1
+    # Keep at least 8 32-key tiles (256 keys) per split so merge overhead stays tiny.
+    max_by_tiles = max(1, sel_tiles // 8)
+    # Scratch = hq * r * ns * (256 + 2) * 4 bytes.
+    bytes_per_split = hq * r * (_HEAD_DIM + 2) * 4
+    max_by_mem = max(1, int(max_scratch_bytes) // max(1, bytes_per_split))
+    ns = min(want, 16, max_by_tiles, max_by_mem)
+    return max(1, int(ns))
 
 
 def pair_enabled() -> bool:
@@ -1799,6 +2331,93 @@ def _kernel(variant: str = "direct"):
     )
 
 
+@lru_cache(maxsize=4)
+def _pair_nt_kernel():
+    return mx.fast.metal_kernel(
+        name="mtplx_qsa_prefill_flash_nax_m16_n32_d256_b4_pair_nt",
+        input_names=["q", "k", "v", "block_ids", "block_valid", "params", "scale"],
+        output_names=["out"],
+        header="#define QSA_PF_NT_KV true\n" + _PAIR_HEADER,
+        source=_PAIR_SOURCE,
+        ensure_row_contiguous=False,
+    )
+
+
+@lru_cache(maxsize=4)
+def _splitk_kernel(nt_kv: bool = False):
+    nt_tag = "_nt" if nt_kv else ""
+    hdr = ("#define QSA_PF_NT_KV true\n" if nt_kv else "") + _PAIR_HEADER
+    return mx.fast.metal_kernel(
+        name=f"mtplx_qsa_prefill_flash_nax_splitk_p1{nt_tag}",
+        input_names=["q", "k", "v", "block_ids", "block_valid", "params", "scale"],
+        output_names=["pacc", "pml"],
+        header=hdr,
+        source=_SPLITK_SOURCE,
+        ensure_row_contiguous=False,
+    )
+
+
+@lru_cache(maxsize=2)
+def _splitk_merge_kernel():
+    return mx.fast.metal_kernel(
+        name="mtplx_qsa_prefill_flash_nax_splitk_merge",
+        input_names=["pacc", "pml"],
+        output_names=["out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_SPLITK_MERGE_SOURCE,
+        ensure_row_contiguous=True,
+    )
+
+
+def _launch_splitk(
+    queries,
+    keys,
+    values,
+    block_ids,
+    block_valid,
+    *,
+    pos_start,
+    total_tokens,
+    scale,
+    n_splits,
+):
+    batch, query_heads, rows, head_dim = (int(x) for x in queries.shape)
+    kv_heads = int(keys.shape[1])
+    gqa = query_heads // kv_heads
+    top_k_blocks = int(block_ids.shape[1])
+    ns = int(n_splits)
+    params = mx.array([int(pos_start), int(total_tokens), rows], dtype=mx.int32)
+    scale_arg = mx.array([float(scale)], dtype=mx.float32)
+    nt_kv = _prefill_nt_enabled(int(total_tokens))
+    pacc, pml = _splitk_kernel(nt_kv)(
+        inputs=[queries, keys, values, block_ids, block_valid, params, scale_arg],
+        template=[
+            ("T", queries.dtype),
+            ("PT", mx.float16),
+            ("KV_HEADS", kv_heads),
+            ("GQA", gqa),
+            ("TOP_K_BLOCKS", top_k_blocks),
+            ("NSPLIT", ns),
+        ],
+        grid=(rows * _SPLIT_THREADS, kv_heads, ns),
+        threadgroup=(_SPLIT_THREADS, 1, 1),
+        output_shapes=[
+            (query_heads, rows, ns, head_dim),
+            (query_heads, rows, ns, 2),
+        ],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+    (out,) = _splitk_merge_kernel()(
+        inputs=[pacc, pml],
+        template=[("OUT_T", queries.dtype), ("NSPLIT", ns)],
+        grid=(_HEAD_DIM, query_heads * rows, 1),
+        threadgroup=(_HEAD_DIM, 1, 1),
+        output_shapes=[(batch, query_heads, rows, head_dim)],
+        output_dtypes=[queries.dtype],
+    )
+    return out
+
+
 def _launch_pair(
     queries,
     keys,
@@ -1817,7 +2436,9 @@ def _launch_pair(
     params = mx.array([int(pos_start), int(total_tokens), rows], dtype=mx.int32)
     scale_arg = mx.array([float(scale)], dtype=mx.float32)
     pair_rows = (rows + 1) // 2
-    (out,) = _kernel("pair")(
+    nt_kv = _prefill_nt_enabled(int(total_tokens))
+    kern = _pair_nt_kernel() if nt_kv else _kernel("pair")
+    (out,) = kern(
         inputs=[
             queries,
             keys,
@@ -1956,8 +2577,17 @@ def _split_checked(
         or top_k <= 0
     ):
         return None
-    use_pair = pair_enabled() and gqa <= 8 and rows >= 2 and top_k <= _TOP_K_BLOCKS
-    sub_variant = "pair" if use_pair else "split"
+    n_splits = choose_prefill_key_splits(
+        rows,
+        kv_heads,
+        q_heads,
+        int(total_tokens),
+        top_k,
+        compress_ratio=int(compress_ratio),
+    )
+    use_splitk = n_splits > 1
+    use_pair = (not use_splitk) and pair_enabled() and gqa <= 8 and rows >= 2 and top_k <= _TOP_K_BLOCKS
+    sub_variant = "splitk" if use_splitk else ("pair" if use_pair else "split")
     key = f"{queries.dtype}:{sub_variant}:g{gqa}"
     passed = _SPLIT_CHECKED.get(key)
     if passed is False:
@@ -1971,6 +2601,12 @@ def _split_checked(
     )
     if passed is True:
         _STATS["split_calls"] += 1
+        if use_splitk:
+            _STATS["splitk_calls"] += 1
+            return _launch_splitk(
+                queries, keys, values, block_ids, block_valid,
+                pos_start=pos_start, total_tokens=total_tokens, scale=scale, n_splits=n_splits,
+            )
         if use_pair:
             _STATS["pair_calls"] += 1
         return _launch(sub_variant, queries, keys, values, block_ids, block_valid, **arguments)
@@ -1986,7 +2622,13 @@ def _split_checked(
     _STATS["split_checks"] += 1
     head = min(rows, _SPLIT_CHECK_ROWS)
     try:
-        ours = _launch(sub_variant, queries, keys, values, block_ids, block_valid, **arguments)
+        if use_splitk:
+            ours = _launch_splitk(
+                queries, keys, values, block_ids, block_valid,
+                pos_start=pos_start, total_tokens=total_tokens, scale=scale, n_splits=n_splits,
+            )
+        else:
+            ours = _launch(sub_variant, queries, keys, values, block_ids, block_valid, **arguments)
         reference = _launch(
             "direct",
             queries[:, :, :head],
@@ -2027,7 +2669,9 @@ def _split_checked(
         return None
     _SPLIT_CHECKED[key] = True
     _STATS["split_calls"] += 1
-    if use_pair:
+    if use_splitk:
+        _STATS["splitk_calls"] += 1
+    elif use_pair:
         _STATS["pair_calls"] += 1
     print(
         f"[qsa-prefill-split] on for {key}: first call within {relative_rms:.4f} RMS and "

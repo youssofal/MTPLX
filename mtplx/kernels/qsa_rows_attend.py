@@ -877,14 +877,18 @@ def attention(
     scale: float,
     *,
     use_nax_split: Optional[bool] = None,
+    ancestors_u32: Optional[mx.array] = None,
+    anchor_pos: Optional[int | mx.array] = None,
 ) -> mx.array:
     """``_qsa_rows_gather_attention`` for a group-shared K/V bank, without the gathered copies.
 
-    Default Class A serving routes ``2 <= S <= 15, D = 256`` through
+    Default Class A serving routes ``2 <= S <= 16, D = 256`` through
     :mod:`mtplx.kernels.qsa_nax_split_verify` ONLY after ``_probe()`` proves
     exact bit-equality against stock attention on this GPU (including BF16 dot
     rounding). Pass ``use_nax_split=True`` to opt in explicitly or
     ``use_nax_split=False`` to force the 4-launch ``GEMVKernel``/``GEMVTKernel`` path.
+    Optional ``ancestors_u32`` + ``anchor_pos`` apply tree visibility on top of
+    ``token_ok`` for ``t >= anchor_pos`` (zero cost when ``None``).
     """
 
     from mtplx.kernels import qsa_nax_split_verify
@@ -904,15 +908,39 @@ def attention(
         ):
             launch_cuts.engaged(CUT)
             return qsa_nax_split_verify.qsa_nax_split_verify_tokens(
-                q, keys, bank_values, token_idx, token_ok, scale=scale
+                q,
+                keys,
+                bank_values,
+                token_idx,
+                token_ok,
+                scale=scale,
+                ancestors_u32=ancestors_u32,
+                anchor_pos=anchor_pos,
             )
 
     from mtplx.float32_operand import float32_operand
 
+    eff_ok = token_ok
+    if ancestors_u32 is not None:
+        rows = int(q.shape[2])
+        if anchor_pos is None:
+            raise ValueError("anchor_pos is required when ancestors_u32 is provided")
+        anc = (
+            anchor_pos.astype(mx.int32).reshape((1, 1))
+            if isinstance(anchor_pos, mx.array)
+            else mx.array([[int(anchor_pos)]], dtype=mx.int32)
+        )
+        rel = token_idx.astype(mx.int32) - anc
+        is_prefix = rel < 0
+        in_win = (rel >= 0) & (rel < min(rows, 32))
+        safe_shift = mx.where(in_win, rel, mx.zeros_like(rel)).astype(mx.uint32)
+        bit_set = ((ancestors_u32[:, None] >> safe_shift) & mx.array(1, dtype=mx.uint32)) != 0
+        eff_ok = token_ok & (is_prefix | (in_win & bit_set))
+
     heads = int(q.shape[1])
     raw = scores(q, keys, token_idx)
     scaled = raw.astype(mx.float32) * float32_operand(scale)
-    scaled = mx.where(token_ok[None, None, None], scaled, mx.array(-mx.inf, dtype=mx.float32))
+    scaled = mx.where(eff_ok[None, None, None], scaled, mx.array(-mx.inf, dtype=mx.float32))
     probs = mx.softmax(scaled, axis=-1)
     launch_cuts.engaged(CUT)
     return values(probs, bank_values, token_idx, heads=heads, dtype=q.dtype)

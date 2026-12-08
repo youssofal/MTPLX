@@ -57,6 +57,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import lru_cache
 import math
+import os
 import struct
 import threading
 from typing import Any
@@ -71,6 +72,8 @@ __all__ = [
     "ATTEND_THREADS",
     "BARRIERS_PER_KV_TILE",
     "BK_TOK",
+    "ENV_INLINE_Q",
+    "ENV_NONTEMPORAL_KV",
     "EXACTNESS_CLASS",
     "M1_MAX_THREADS",
     "MAX_GQA",
@@ -78,6 +81,7 @@ __all__ = [
     "MAX_SPLITS",
     "MAX_TG_BYTES",
     "MAX_TREE_Q_LEN",
+    "NONTEMPORAL_MIN_KV",
     "QUANT_THREADS",
     "SUPPORTED_ATTEND_DTYPES",
     "SUPPORTED_BLOCK_SIZES",
@@ -94,6 +98,7 @@ __all__ = [
     "combine_tg_bytes",
     "dispatch_geometry",
     "eval_key_visible",
+    "inline_q_enabled",
     "kernel_specs_for_offline_compile",
     "kv_int8_attend_reference_np",
     "kv_int8_attend_tokens_reference_np",
@@ -101,6 +106,7 @@ __all__ = [
     "kv_int8_nax_attend_tokens",
     "kv_int8_nax_combine",
     "nax_mpp_enabled",
+    "nontemporal_kv_enabled",
     "quant_kv_tg_bytes",
     "quant_q_tg_bytes",
     "quantize_kv_sym_int8",
@@ -110,6 +116,7 @@ __all__ = [
     "runtime_chunk_tokens",
     "select_bm",
     "stats",
+    "tok_attend_fq_tg_bytes",
     "tok_attend_tg_bytes",
     "tok_dispatch_geometry",
 ]
@@ -136,6 +143,11 @@ M1_MAX_THREADS = 704
 BARRIERS_PER_KV_TILE = 3
 LAZY_RESCALE_LOG2_DELTA = 8.0
 DEFAULT_TARGET_TGS = 128
+NONTEMPORAL_MIN_KV = 8192
+ENV_NONTEMPORAL_KV = "MTPLX_KV_I8_NONTEMPORAL"
+ENV_INLINE_Q = "MTPLX_KV_I8_INLINE_Q"
+_OFF_ENV_VALUES = frozenset({"0", "off", "false", "no", "disabled"})
+_ON_ENV_VALUES = frozenset({"1", "on", "true", "yes"})
 _LOG2E = 1.4426950408889634
 _NEG_FLT_MAX_LIT = "-3.402823466e+38f"
 _PARAMS_LEN = 16
@@ -151,9 +163,30 @@ _STATS: dict[str, int] = {
     "attend_split_calls": 0,
     "attend_sparse_calls": 0,
     "attend_tokens_calls": 0,
+    "attend_tokens_inline_q_calls": 0,
+    "attend_nontemporal_calls": 0,
     "attend_tree_calls": 0,
+    "attend_gated_calls": 0,
     "combine_calls": 0,
 }
+
+
+def nontemporal_kv_enabled(t_cap: int, override: bool | None = None) -> bool:
+    """True when cold KV streaming loads should use ``__builtin_nontemporal_load``."""
+    if override is not None:
+        return bool(override)
+    raw = (os.environ.get(ENV_NONTEMPORAL_KV) or "auto").strip().lower()
+    if raw in _OFF_ENV_VALUES:
+        return False
+    if raw in _ON_ENV_VALUES:
+        return True
+    return int(t_cap) >= NONTEMPORAL_MIN_KV
+
+
+def inline_q_enabled() -> bool:
+    """True when ``kv_int8_nax_attend_tokens`` fuses Q quantization into TG SRAM."""
+    raw = (os.environ.get(ENV_INLINE_Q) or "1").strip().lower()
+    return raw not in _OFF_ENV_VALUES
 
 
 def stats() -> dict[str, int]:
@@ -315,6 +348,15 @@ def tok_attend_tg_bytes(head_dim: int) -> int:
     return total
 
 
+def tok_attend_fq_tg_bytes(head_dim: int) -> int:
+    """Exact ``sizeof(TokAttendTgMem)`` with inline TG-staged ``q_stage[16*D]``."""
+    d = int(head_dim)
+    total = tok_attend_tg_bytes(d) + TOK_BM * d
+    assert total % 16 == 0
+    assert total <= MAX_TG_BYTES
+    return total
+
+
 def choose_num_splits(
     kv_len: int,
     hkv: int,
@@ -391,6 +433,7 @@ def build_attend_params(
     scale: float,
     num_blocks: int = 0,
     block_size: int = 0,
+    kv_len_bias: int = 0,
 ) -> mx.array:
     """Pack the ``[16] uint32`` kernel descriptor with zero host syncs.
 
@@ -427,7 +470,7 @@ def build_attend_params(
             scale_bits,
             int(num_blocks),
             int(block_size),
-            0,
+            _i32_bits(int(kv_len_bias)),
             0,
         ]
         assert len(params_list) == _PARAMS_LEN
@@ -990,6 +1033,8 @@ def kv_int8_attend_tokens_reference_np(
     *,
     scale: float | None = None,
     kv_len: int | None = None,
+    anchor_pos: int | None = None,
+    ancestors_u32: np.ndarray | None = None,
     quantized: bool = False,
 ) -> np.ndarray:
     """FP32 reference for per-row sparse token-list attention."""
@@ -1002,6 +1047,8 @@ def kv_int8_attend_tokens_reference_np(
     gqa = hq // hkv
     n_kv = t_cap if kv_len is None else max(0, min(int(kv_len), t_cap))
     eff_scale = np.float32((d ** -0.5) if scale is None else float(scale))
+    eff_anchor = (n_kv - ql) if anchor_pos is None else int(anchor_pos)
+    anc = None if ancestors_u32 is None else np.asarray(ancestors_u32, dtype=np.uint32)
 
     idx_arr = np.asarray(tok_idx, dtype=np.int64)
     ok_arr = np.asarray(tok_ok, dtype=np.bool_)
@@ -1020,6 +1067,14 @@ def kv_int8_attend_tokens_reference_np(
     for qr in range(ql):
         row_idx = idx_arr[qr]
         vis = ok_arr[qr] & (row_idx >= 0) & (row_idx < n_kv)
+        if anc is not None:
+            am = int(anc[qr])
+            rel = row_idx - eff_anchor
+            in_tail = row_idx >= eff_anchor
+            in_tree = (rel >= 0) & (rel < min(ql, MAX_TREE_Q_LEN))
+            safe_rel = np.where(in_tree, rel, 0)
+            bit_ok = ((np.uint32(am) >> safe_rel.astype(np.uint32)) & np.uint32(1)) != 0
+            vis = vis & (~in_tail | (in_tree & bit_ok))
         sel = row_idx[vis]
         for kvh in range(hkv):
             for g in range(gqa):
@@ -1062,22 +1117,98 @@ def kv_int8_attend_tokens_reference_np(
 # ---------------------------------------------------------------------------
 
 
-def _quant_header(dtype: mx.Dtype) -> str:
+_STRIDED_AND_NT_HDR = """
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 310) && defined(__has_builtin)
+#if __has_builtin(__builtin_nontemporal_load)
+#define MTPLX_KV_I8_HAS_NT 1
+#endif
+#endif
+
+inline uint4 mtplx_load_u4_kv(const device int8_t* base, uint64_t byte_off) {
+#if defined(MTPLX_KV_I8_NT) && (MTPLX_KV_I8_NT == 1) && defined(MTPLX_KV_I8_HAS_NT)
+  return __builtin_nontemporal_load(reinterpret_cast<const device uint4*>(base + byte_off));
+#else
+  return *reinterpret_cast<const device uint4*>(base + byte_off);
+#endif
+}
+
+inline uint4 mtplx_load_u4_kv(const constant int8_t* base, uint64_t byte_off) {
+  return *reinterpret_cast<const constant uint4*>(base + byte_off);
+}
+
+template <typename T>
+inline T mtplx_exact_sigmoid(T v) {
+  const T one = static_cast<T>(1.0f);
+  const T yv = one / (one + static_cast<T>(metal::precise::exp(metal::abs(float(v)))));
+  return (v < static_cast<T>(0.0f)) ? yv : (one - yv);
+}
+
+template <typename T, int N>
+inline vec<T, N> mtplx_load_vec_strided(const device T* ptr, size_t base, uint32_t d0, size_t ds) {
+  if (ds == 1u && ((base & (uint32_t(N) - 1u)) == 0u) &&
+      ((reinterpret_cast<size_t>(ptr) & (sizeof(vec<T, N>) - 1u)) == 0u)) {
+    return *reinterpret_cast<const device vec<T, N>*>(ptr + base + size_t(d0));
+  }
+  vec<T, N> out;
+  #pragma unroll
+  for (int e = 0; e < N; ++e) {
+    out[e] = ptr[base + size_t(d0 + uint32_t(e)) * ds];
+  }
+  return out;
+}
+
+template <typename T, int N>
+inline vec<T, N> mtplx_load_vec_strided(const constant T* ptr, size_t base, uint32_t d0, size_t ds) {
+  if (ds == 1u && ((base & (uint32_t(N) - 1u)) == 0u) &&
+      ((reinterpret_cast<size_t>(ptr) & (sizeof(vec<T, N>) - 1u)) == 0u)) {
+    return *reinterpret_cast<const constant vec<T, N>*>(ptr + base + size_t(d0));
+  }
+  vec<T, N> out;
+  #pragma unroll
+  for (int e = 0; e < N; ++e) {
+    out[e] = ptr[base + size_t(d0 + uint32_t(e)) * ds];
+  }
+  return out;
+}
+"""
+
+
+def _quant_header(dtype: mx.Dtype, *, include_strided: bool = False) -> str:
     # _v3_preamble gives mtplx::is_nan_f32 / is_finite_f32 / quiet_nan_f32.
     base_dt = mx.bfloat16 if dtype == mx.bfloat16 else mx.float16
     in_t = _metal_type_name(dtype)
+    extra = _STRIDED_AND_NT_HDR if include_strided else ""
     return (
         _v3_preamble(use_mpp=False, dtype=base_dt)
         + f"\ntypedef {in_t} mtplx_q_in_t;\n"
+        + extra
     )
 
 
-def _build_quant_kv_source(head_dim: int) -> str:
+def _build_quant_kv_source(head_dim: int, *, strided: bool = False) -> str:
     # 128 threads/TG (4 simdgroups): SGs 0..1 quantize K, SGs 2..3 quantize V.
     # 64 threads/vector: D=256 -> 4 elems/thread (char4 = 128 B/SG coalesced),
     #                    D=128 -> 2 elems/thread (char2 =  64 B/SG coalesced).
     elems = head_dim // 64
     tg_bytes = quant_kv_tg_bytes()
+    if strided:
+        load_stmt = f"""
+  const vec<mtplx_q_in_t, {elems}> raw = (is_v == 0u)
+      ? mtplx_load_vec_strided<mtplx_q_in_t, {elems}>(
+            k_in,
+            size_t(kv_head) * size_t(k_in_strides[1]) + size_t(tok) * size_t(k_in_strides[2]),
+            d0,
+            size_t(k_in_strides[3]))
+      : mtplx_load_vec_strided<mtplx_q_in_t, {elems}>(
+            v_in,
+            size_t(kv_head) * size_t(v_in_strides[1]) + size_t(tok) * size_t(v_in_strides[2]),
+            d0,
+            size_t(v_in_strides[3]));"""
+    else:
+        load_stmt = f"""
+  const device mtplx_q_in_t* src_ptr = (is_v == 0u) ? k_in : v_in;
+  const vec<mtplx_q_in_t, {elems}> raw =
+      *reinterpret_cast<const device vec<mtplx_q_in_t, {elems}>*>(src_ptr + row_off + d0);"""
     return f"""
   const uint32_t Hkv = params[0];
   const uint32_t T = params[1];
@@ -1103,10 +1234,7 @@ def _build_quant_kv_source(head_dim: int) -> str:
   }};
   static_assert(sizeof(QuantKvTg) == {tg_bytes}u, "QuantKvTg size mismatch");
   threadgroup QuantKvTg tg;
-
-  const device mtplx_q_in_t* src_ptr = (is_v == 0u) ? k_in : v_in;
-  const vec<mtplx_q_in_t, {elems}> raw =
-      *reinterpret_cast<const device vec<mtplx_q_in_t, {elems}>*>(src_ptr + row_off + d0);
+{load_stmt}
 
   float vals[{elems}];
   float lmax = 0.0f;
@@ -1274,11 +1402,12 @@ def _build_quant_q_source(head_dim: int) -> str:
 
 
 _TOK_ATTEND_HELPERS_HDR = """
+template <typename IdxPtr, typename OkPtr>
 inline int32_t mtplx_resolve_row_tok(
     uint32_t slot,
     uint32_t eff_end,
-    const device int32_t* tok_idx_row,
-    const device bool* tok_ok_row,
+    IdxPtr tok_idx_row,
+    OkPtr tok_ok_row,
     uint32_t kv_len) {
   if (slot >= eff_end) {
     return -1;
@@ -1292,14 +1421,37 @@ inline int32_t mtplx_resolve_row_tok(
   }
   return tok;
 }
+
+template <typename IdxPtr, typename OkPtr>
+inline int32_t mtplx_resolve_row_tok_strided(
+    uint32_t slot,
+    uint32_t eff_end,
+    IdxPtr tok_idx_base,
+    size_t idx_s1,
+    OkPtr tok_ok_base,
+    size_t ok_s1,
+    uint32_t kv_len) {
+  if (slot >= eff_end) {
+    return -1;
+  }
+  if (!tok_ok_base[size_t(slot) * ok_s1]) {
+    return -1;
+  }
+  const int32_t tok = tok_idx_base[size_t(slot) * idx_s1];
+  if (tok < 0 || uint32_t(tok) >= kv_len) {
+    return -1;
+  }
+  return tok;
+}
 """
 
 
 _ATTEND_HELPERS_HDR = """
+template <typename IdxPtr>
 inline int32_t mtplx_resolve_sparse_tok(
     uint32_t cand,
     uint32_t eff_end,
-    const device int32_t* block_ids,
+    IdxPtr block_ids,
     uint32_t num_blocks,
     uint32_t block_size,
     uint32_t kv_len,
@@ -1332,6 +1484,10 @@ def _build_attend_source(
     use_sparse: bool,
     use_tree: bool,
     split_out: bool,
+    dyn_kv_len: bool = False,
+    kv_signed: bool = True,
+    anc_mode: str = "static",
+    use_gate: bool = False,
 ) -> str:
     d = int(head_dim)
     expected_tg = attend_tg_bytes(bm, d)
@@ -1406,7 +1562,7 @@ def _build_attend_source(
                 f"{{ const uint32_t c_idx = {base_tok} + {tok_e};\n"
                 f"      const int32_t ph = {_phys_expr('c_idx')};\n"
                 f"      {reg_name}[{p}] = (ph >= 0) ? "
-                f"*reinterpret_cast<const device uint4*>({src_ptr} + uint64_t(ph) * {d}u + ld_col16) : uint4(0u); }}"
+                f"mtplx_load_u4_kv({src_ptr}, uint64_t(ph) * {d}u + ld_col16) : uint4(0u); }}"
             )
         return "\n    ".join(lines)
 
@@ -1493,6 +1649,46 @@ def _build_attend_source(
     ct_runs = "\n    ".join(f"mm_pv.run(tP, sV{c}, ct_o{c});" for c in range(pv_subs))
 
     if not split_out:
+        if use_gate:
+            empty_store = (
+                f"const uint32_t hq_tot = Hkv * gqa;\n"
+                f"      const mtplx_io_t aval = mtplx_io_t(oval);\n"
+                f"      const size_t goff = size_t(qr) * size_t(gate_strides[1]) + size_t(qh) * size_t(gate_strides[2]) + size_t(col) * size_t(gate_strides[3]);\n"
+                f"      const mtplx_io_t sig = mtplx_exact_sigmoid(gate[goff]);\n"
+                f"      out[(uint64_t(qr) * uint64_t(hq_tot) + uint64_t(qh)) * {d}u + col] = mtplx_io_t(float(aval) * float(sig));"
+            )
+            mpp_stores = "\n        ".join(
+                f"{{ const uint32_t dc = pv_d_base + {c * 32}u + col;\n"
+                f"          const mtplx_io_t aval = mtplx_io_t(r_nan ? mtplx::quiet_nan_f32() : ((r_l > 0.0f) ? (ct_o{c}[i] * inv_l) : 0.0f));\n"
+                f"          const mtplx_io_t sig = mtplx_exact_sigmoid(gate[g_row_off + size_t(dc) * size_t(gate_strides[3])]);\n"
+                f"          out[out_row_off + dc] = mtplx_io_t(float(aval) * float(sig)); }}"
+                for c in range(pv_subs)
+            )
+            mpp_row_off_code = (
+                f"const uint64_t out_row_off = (uint64_t(qr) * uint64_t(Hkv * gqa) + uint64_t(qh)) * {d}u;\n"
+                f"        const size_t g_row_off = size_t(qr) * size_t(gate_strides[1]) + size_t(qh) * size_t(gate_strides[2]);"
+            )
+            fb_store = (
+                f"const mtplx_io_t aval = mtplx_io_t(oval);\n"
+                f"      const size_t goff = size_t(qr) * size_t(gate_strides[1]) + size_t(qh) * size_t(gate_strides[2]) + size_t(fb_d) * size_t(gate_strides[3]);\n"
+                f"      const mtplx_io_t sig = mtplx_exact_sigmoid(gate[goff]);\n"
+                f"      out[(uint64_t(qr) * uint64_t(Hkv * gqa) + uint64_t(qh)) * {d}u + fb_d] = mtplx_io_t(float(aval) * float(sig));"
+            )
+        else:
+            empty_store = (
+                f"out[(uint64_t(qh) * uint64_t(q_len) + uint64_t(qr)) * {d}u + col] = mtplx_io_t(oval);"
+            )
+            mpp_stores = "\n        ".join(
+                f"out[out_row_off + pv_d_base + {c * 32}u + col] = "
+                f"mtplx_io_t(r_nan ? mtplx::quiet_nan_f32() : ((r_l > 0.0f) ? (ct_o{c}[i] * inv_l) : 0.0f));"
+                for c in range(pv_subs)
+            )
+            mpp_row_off_code = (
+                f"const uint64_t out_row_off = (uint64_t(qh) * uint64_t(q_len) + uint64_t(qr)) * {d}u;"
+            )
+            fb_store = (
+                f"out[(uint64_t(qh) * uint64_t(q_len) + uint64_t(qr)) * {d}u + fb_d] = mtplx_io_t(oval);"
+            )
         empty_epilogue = f"""
     for (uint32_t idx = tid; idx < m_valid * {d}u; idx += {ATTEND_THREADS}u) {{
       const uint32_t r = idx / {d}u;
@@ -1503,15 +1699,10 @@ def _build_attend_source(
       const uint32_t qh = kv_head * gqa + g;
       const float qs_check = q_sc[q_sc_base + gr];
       const float oval = mtplx::is_nan_f32(qs_check) ? mtplx::quiet_nan_f32() : 0.0f;
-      out[(uint64_t(qh) * uint64_t(q_len) + uint64_t(qr)) * {d}u + col] = mtplx_io_t(oval);
+      {empty_store}
     }}
     return;"""
 
-        mpp_stores = "\n        ".join(
-            f"out[out_row_off + pv_d_base + {c * 32}u + col] = "
-            f"mtplx_io_t(r_nan ? mtplx::quiet_nan_f32() : ((r_l > 0.0f) ? (ct_o{c}[i] * inv_l) : 0.0f));"
-            for c in range(pv_subs)
-        )
         mpp_epilogue = f"""
   #pragma unroll
   for (uint16_t i = 0u; i < ct_o0.get_capacity(); ++i) {{
@@ -1524,7 +1715,7 @@ def _build_attend_source(
         const uint32_t qr = gr / gqa;
         const uint32_t g = gr - qr * gqa;
         const uint32_t qh = kv_head * gqa + g;
-        const uint64_t out_row_off = (uint64_t(qh) * uint64_t(q_len) + uint64_t(qr)) * {d}u;
+        {mpp_row_off_code}
         const bool r_nan = (tg.row_nan[r] != 0u);
         const float r_l = tg.row_l[r];
         const float inv_l = (r_l > 0.0f) ? (1.0f / r_l) : 0.0f;
@@ -1543,7 +1734,7 @@ def _build_attend_source(
       const bool r_nan = (tg.row_nan[r] != 0u);
       const float r_l = tg.row_l[r];
       const float oval = r_nan ? mtplx::quiet_nan_f32() : ((r_l > 0.0f) ? (o_fb[ri] / r_l) : 0.0f);
-      out[(uint64_t(qh) * uint64_t(q_len) + uint64_t(qr)) * {d}u + fb_d] = mtplx_io_t(oval);
+      {fb_store}
     }}
   }}"""
     else:
@@ -1623,10 +1814,25 @@ def _build_attend_source(
     }}
   }}"""
 
-    q_len_decl = "\n  const uint32_t q_len = params[2];" if (use_tree or not split_out) else ""
+    need_q_len = use_tree or (not split_out and not use_gate) or anc_mode == "derive"
+    q_len_decl = "\n  const uint32_t q_len = params[2];" if need_q_len else ""
     causal_decl = "" if use_tree else "\n  const uint32_t causal = params[9];"
     fb_d_expr = "tid" if d == 256 else "(tid & 127u)"
     fb_row_base_expr = "0u" if d == 256 else f"((tid >> 7u) * {fb_rows}u)"
+    if dyn_kv_len:
+        if kv_signed:
+            kv_len_expr = "uint32_t(clamp(int64_t(kv_len_in[0]) + int64_t(int32_t(params[14])), int64_t(0), int64_t(t_cap)))"
+        else:
+            kv_len_expr = "uint32_t(clamp(int64_t(uint64_t(kv_len_in[0])) + int64_t(int32_t(params[14])), int64_t(0), int64_t(t_cap)))"
+    else:
+        kv_len_expr = "min(params[5], t_cap)"
+    kv_len_stmt = f"const uint32_t kv_len = {kv_len_expr};"
+    if anc_mode == "dyn":
+        anc_stmt = "const int32_t anchor_pos = int32_t(anc_in[0]);"
+    elif anc_mode == "derive":
+        anc_stmt = "const int32_t anchor_pos = int32_t(kv_len) - int32_t(q_len);"
+    else:
+        anc_stmt = "const int32_t anchor_pos = int32_t(params[10]);"
 
     return f"""
   const uint32_t Hkv = params[0];
@@ -1634,9 +1840,9 @@ def _build_attend_source(
   const uint32_t fused_m = params[3];
   const uint32_t padded_m = params[4];
   const uint32_t t_cap = params[6];
-  const uint32_t kv_len = min(params[5], t_cap);
+  {kv_len_stmt}
   const uint32_t num_splits = params[7];{causal_decl}
-  const int32_t anchor_pos = int32_t(params[10]);
+  {anc_stmt}
   const float scale_log2 = as_type<float>(params[11]);
 
   const uint32_t m_tile = threadgroup_position_in_grid.x * {bm}u;
@@ -1651,8 +1857,8 @@ def _build_attend_source(
   const uint64_t q_sc_base = uint64_t(kv_head) * uint64_t(padded_m);
   const uint64_t kv_sc_base = uint64_t(kv_head) * uint64_t(t_cap);
   const device int8_t* q_tile_ptr = q_i8 + (q_sc_base + uint64_t(m_tile)) * {d}u;
-  const device int8_t* k_head_ptr = k_i8 + kv_sc_base * {d}u;
-  const device int8_t* v_head_ptr = v_i8 + kv_sc_base * {d}u;
+  auto k_head_ptr = k_i8 + kv_sc_base * {d}u;
+  auto v_head_ptr = v_i8 + kv_sc_base * {d}u;
 
   {sparse_params}
   const uint32_t num_tiles = (eff_end > split_start) ? ((eff_end - split_start + 31u) >> 5u) : 0u;
@@ -2019,6 +2225,13 @@ def _build_tok_attend_source(
     *,
     head_dim: int,
     split_out: bool,
+    inline_q: bool = False,
+    strided_sel: bool = False,
+    use_tree: bool = False,
+    dyn_kv_len: bool = False,
+    kv_signed: bool = True,
+    anc_mode: str = "static",
+    use_gate: bool = False,
 ) -> str:
     """Per-row sparse token-list Split-KV Flash Attention (128 threads, TOK_BM=16).
 
@@ -2029,7 +2242,7 @@ def _build_tok_attend_source(
     Metal 3.1 portable SIMD fallback, and existing ``kv_int8_nax_combine``.
     """
     d = int(head_dim)
-    expected_tg = tok_attend_tg_bytes(d)
+    expected_tg = tok_attend_fq_tg_bytes(d) if inline_q else tok_attend_tg_bytes(d)
     load_passes = (BK_TOK * d) // (TOK_ATTEND_THREADS * 16)  # 4 for D=256, 2 for D=128
     tok_shift = 4 if d == 256 else 3
     col_mask = 15 if d == 256 else 7
@@ -2037,8 +2250,15 @@ def _build_tok_attend_source(
     pv_sg_d = d // 4
     pv_subs = pv_sg_d // 32  # 2 for D=256, 1 for D=128
     fb_d_passes = d // TOK_ATTEND_THREADS  # 2 for D=256, 1 for D=128
+    q_elems_per_lane = d // 32  # 8 for D=256, 4 for D=128
+    q_chunks = q_elems_per_lane // 4  # 2 for D=256, 1 for D=128 (MSL vec max N=4)
 
     def _phys_expr(slot_var: str) -> str:
+        if strided_sel:
+            return (
+                f"mtplx_resolve_row_tok_strided({slot_var}, eff_end, "
+                "tok_idx_row, idx_s1, tok_ok_row, ok_s1, kv_len)"
+            )
         return (
             f"mtplx_resolve_row_tok({slot_var}, eff_end, tok_idx_row, tok_ok_row, kv_len)"
         )
@@ -2051,7 +2271,7 @@ def _build_tok_attend_source(
                 f"{{ const uint32_t c_idx = {base_tok} + {tok_e};\n"
                 f"      const int32_t ph = {_phys_expr('c_idx')};\n"
                 f"      {reg_name}[{p}] = (ph >= 0) ? "
-                f"*reinterpret_cast<const device uint4*>({src_ptr} + uint64_t(ph) * {d}u + ld_col16) : uint4(0u); }}"
+                f"mtplx_load_u4_kv({src_ptr}, uint64_t(ph) * {d}u + ld_col16) : uint4(0u); }}"
             )
         return "\n    ".join(lines)
 
@@ -2076,54 +2296,85 @@ def _build_tok_attend_source(
     ct_scales = " ".join(f"ct_o{c}[i] *= a;" for c in range(pv_subs))
     ct_runs = "\n    ".join(f"mm_pv.run(tP, sV{c}, ct_o{c});" for c in range(pv_subs))
 
-    if not split_out:
-        empty_epilogue = f"""
+    if inline_q:
+        empty_nan_check_direct = f"""
+    const uint32_t e_sg = simdgroup_index_in_threadgroup;
+    const uint32_t e_lane = thread_index_in_simdgroup;
+    for (uint32_t g = e_sg; g < gqa; g += 4u) {{
+      const uint32_t qh = kv_head * gqa + g;
+      const size_t qb = size_t(qh) * size_t(q_in_strides[1]) + size_t(q_row) * size_t(q_in_strides[2]);
+      const size_t qds = size_t(q_in_strides[3]);
+      uint32_t lnan = 0u;
+      #pragma unroll
+      for (uint32_t ch = 0u; ch < {q_chunks}u; ++ch) {{
+        const vec<mtplx_io_t, 4> qv =
+            mtplx_load_vec_strided<mtplx_io_t, 4>(q_in, qb, e_lane * {q_elems_per_lane}u + ch * 4u, qds);
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {{
+          if (!mtplx::is_finite_f32(float(qv[i]))) {{ lnan = 1u; }}
+        }}
+      }}
+      const bool bad = (simd_or(lnan) != 0u);
+      const float oval = bad ? mtplx::quiet_nan_f32() : 0.0f;
+      #pragma unroll
+      for (uint32_t e = 0u; e < {q_elems_per_lane}u; ++e) {{
+        const uint32_t col = e_lane * {q_elems_per_lane}u + e;
+        {"{ const mtplx_io_t aval = mtplx_io_t(oval); const size_t goff = size_t(q_row) * size_t(gate_strides[1]) + size_t(qh) * size_t(gate_strides[2]) + size_t(col) * size_t(gate_strides[3]); const mtplx_io_t sig = mtplx_exact_sigmoid(gate[goff]); out[(uint64_t(q_row) * uint64_t(Hkv * gqa) + uint64_t(qh)) * " + str(d) + "u + col] = mtplx_io_t(float(aval) * float(sig)); }" if use_gate else "out[(uint64_t(qh) * uint64_t(q_len) + uint64_t(q_row)) * " + str(d) + "u + col] = mtplx_io_t(oval);"}
+      }}
+    }}
+    return;"""
+        empty_nan_check_split = f"""
+    const uint32_t e_sg = simdgroup_index_in_threadgroup;
+    const uint32_t e_lane = thread_index_in_simdgroup;
+    for (uint32_t g = e_sg; g < gqa; g += 4u) {{
+      const uint32_t qh = kv_head * gqa + g;
+      const size_t qb = size_t(qh) * size_t(q_in_strides[1]) + size_t(q_row) * size_t(q_in_strides[2]);
+      const size_t qds = size_t(q_in_strides[3]);
+      uint32_t lnan = 0u;
+      #pragma unroll
+      for (uint32_t ch = 0u; ch < {q_chunks}u; ++ch) {{
+        const vec<mtplx_io_t, 4> qv =
+            mtplx_load_vec_strided<mtplx_io_t, 4>(q_in, qb, e_lane * {q_elems_per_lane}u + ch * 4u, qds);
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {{
+          if (!mtplx::is_finite_f32(float(qv[i]))) {{ lnan = 1u; }}
+        }}
+      }}
+      const bool bad = (simd_or(lnan) != 0u);
+      if (e_lane == 0u) {{
+        const uint32_t gr = m_tile + g;
+        const uint64_t ml_off =
+            (uint64_t(kv_head) * uint64_t(fused_m) + uint64_t(gr)) * uint64_t(num_splits) + uint64_t(split_idx);
+        if (bad) {{
+          part_m[ml_off] = mtplx::quiet_nan_f32();
+          part_l[ml_off] = mtplx::quiet_nan_f32();
+        }} else {{
+          part_m[ml_off] = {_NEG_FLT_MAX_LIT};
+          part_l[ml_off] = 0.0f;
+        }}
+      }}
+    }}
+    return;"""
+    else:
+        empty_direct_store = (
+            f"const mtplx_io_t aval = mtplx_io_t(oval);\n"
+            f"      const size_t goff = size_t(q_row) * size_t(gate_strides[1]) + size_t(qh) * size_t(gate_strides[2]) + size_t(col) * size_t(gate_strides[3]);\n"
+            f"      const mtplx_io_t sig = mtplx_exact_sigmoid(gate[goff]);\n"
+            f"      out[(uint64_t(q_row) * uint64_t(Hkv * gqa) + uint64_t(qh)) * {d}u + col] = mtplx_io_t(float(aval) * float(sig));"
+            if use_gate
+            else f"out[(uint64_t(qh) * uint64_t(q_len) + uint64_t(q_row)) * {d}u + col] = mtplx_io_t(oval);"
+        )
+        empty_nan_check_direct = f"""
     for (uint32_t idx = tid; idx < gqa * {d}u; idx += {TOK_ATTEND_THREADS}u) {{
       const uint32_t g = idx / {d}u;
       const uint32_t col = idx - g * {d}u;
       const uint32_t qh = kv_head * gqa + g;
       const float qs_check = q_sc[q_sc_base + uint64_t(m_tile + g)];
       const float oval = mtplx::is_nan_f32(qs_check) ? mtplx::quiet_nan_f32() : 0.0f;
-      out[(uint64_t(qh) * uint64_t(q_len) + uint64_t(q_row)) * {d}u + col] = mtplx_io_t(oval);
+      {empty_direct_store}
     }}
     return;"""
-
-        mpp_stores = "\n        ".join(
-            f"out[out_row_off + pv_d_base + {c * 32}u + col] = "
-            f"mtplx_io_t(r_nan ? mtplx::quiet_nan_f32() : ((r_l > 0.0f) ? (ct_o{c}[i] * inv_l) : 0.0f));"
-            for c in range(pv_subs)
-        )
-        mpp_epilogue = f"""
-  #pragma unroll
-  for (uint16_t i = 0u; i < ct_o0.get_capacity(); ++i) {{
-    if (ct_o0.is_valid_element(i)) {{
-      const auto coord = ct_o0.get_multidimensional_index(i);
-      const uint32_t r = uint32_t(coord[1]);
-      if (r < gqa) {{
-        const uint32_t col = uint32_t(coord[0]);
-        const uint32_t qh = kv_head * gqa + r;
-        const uint64_t out_row_off = (uint64_t(qh) * uint64_t(q_len) + uint64_t(q_row)) * {d}u;
-        const bool r_nan = (tg.row_nan[r] != 0u);
-        const float r_l = tg.row_l[r];
-        const float inv_l = (r_l > 0.0f) ? (1.0f / r_l) : 0.0f;
-        {mpp_stores}
-      }}
-    }}
-  }}"""
-        fb_epilogue = f"""
-  for (uint32_t ri = 0u; ri < gqa; ++ri) {{
-    const uint32_t qh = kv_head * gqa + ri;
-    const uint64_t out_row_off = (uint64_t(qh) * uint64_t(q_len) + uint64_t(q_row)) * {d}u;
-    const bool r_nan = (tg.row_nan[ri] != 0u);
-    const float r_l = tg.row_l[ri];
-    #pragma unroll
-    for (uint32_t dp = 0u; dp < {fb_d_passes}u; ++dp) {{
-      const float oval = r_nan ? mtplx::quiet_nan_f32() : ((r_l > 0.0f) ? (o_fb[ri * {fb_d_passes}u + dp] / r_l) : 0.0f);
-      out[out_row_off + tid + dp * {TOK_ATTEND_THREADS}u] = mtplx_io_t(oval);
-    }}
-  }}"""
-    else:
-        empty_epilogue = f"""
+        empty_nan_check_split = f"""
     if (tid < gqa) {{
       const uint32_t gr = m_tile + tid;
       const uint64_t ml_off =
@@ -2138,6 +2389,78 @@ def _build_tok_attend_source(
       }}
     }}
     return;"""
+
+    if not split_out:
+        empty_epilogue = empty_nan_check_direct
+        if use_gate:
+            mpp_row_off = (
+                f"const uint64_t out_row_off = (uint64_t(q_row) * uint64_t(Hkv * gqa) + uint64_t(qh)) * {d}u;\n"
+                f"        const size_t g_row_off = size_t(q_row) * size_t(gate_strides[1]) + size_t(qh) * size_t(gate_strides[2]);"
+            )
+            mpp_stores = "\n        ".join(
+                f"{{ const uint32_t dc = pv_d_base + {c * 32}u + col;\n"
+                f"          const mtplx_io_t aval = mtplx_io_t(r_nan ? mtplx::quiet_nan_f32() : ((r_l > 0.0f) ? (ct_o{c}[i] * inv_l) : 0.0f));\n"
+                f"          const mtplx_io_t sig = mtplx_exact_sigmoid(gate[g_row_off + size_t(dc) * size_t(gate_strides[3])]);\n"
+                f"          out[out_row_off + dc] = mtplx_io_t(float(aval) * float(sig)); }}"
+                for c in range(pv_subs)
+            )
+            fb_row_off = (
+                f"const uint64_t out_row_off = (uint64_t(q_row) * uint64_t(Hkv * gqa) + uint64_t(qh)) * {d}u;\n"
+                f"    const size_t g_row_off = size_t(q_row) * size_t(gate_strides[1]) + size_t(qh) * size_t(gate_strides[2]);"
+            )
+            fb_store = (
+                f"const uint32_t dc = tid + dp * {TOK_ATTEND_THREADS}u;\n"
+                f"      const mtplx_io_t aval = mtplx_io_t(oval);\n"
+                f"      const mtplx_io_t sig = mtplx_exact_sigmoid(gate[g_row_off + size_t(dc) * size_t(gate_strides[3])]);\n"
+                f"      out[out_row_off + dc] = mtplx_io_t(float(aval) * float(sig));"
+            )
+        else:
+            mpp_row_off = (
+                f"const uint64_t out_row_off = (uint64_t(qh) * uint64_t(q_len) + uint64_t(q_row)) * {d}u;"
+            )
+            mpp_stores = "\n        ".join(
+                f"out[out_row_off + pv_d_base + {c * 32}u + col] = "
+                f"mtplx_io_t(r_nan ? mtplx::quiet_nan_f32() : ((r_l > 0.0f) ? (ct_o{c}[i] * inv_l) : 0.0f));"
+                for c in range(pv_subs)
+            )
+            fb_row_off = (
+                f"const uint64_t out_row_off = (uint64_t(qh) * uint64_t(q_len) + uint64_t(q_row)) * {d}u;"
+            )
+            fb_store = (
+                f"out[out_row_off + tid + dp * {TOK_ATTEND_THREADS}u] = mtplx_io_t(oval);"
+            )
+
+        mpp_epilogue = f"""
+  #pragma unroll
+  for (uint16_t i = 0u; i < ct_o0.get_capacity(); ++i) {{
+    if (ct_o0.is_valid_element(i)) {{
+      const auto coord = ct_o0.get_multidimensional_index(i);
+      const uint32_t r = uint32_t(coord[1]);
+      if (r < gqa) {{
+        const uint32_t col = uint32_t(coord[0]);
+        const uint32_t qh = kv_head * gqa + r;
+        {mpp_row_off}
+        const bool r_nan = (tg.row_nan[r] != 0u);
+        const float r_l = tg.row_l[r];
+        const float inv_l = (r_l > 0.0f) ? (1.0f / r_l) : 0.0f;
+        {mpp_stores}
+      }}
+    }}
+  }}"""
+        fb_epilogue = f"""
+  for (uint32_t ri = 0u; ri < gqa; ++ri) {{
+    const uint32_t qh = kv_head * gqa + ri;
+    {fb_row_off}
+    const bool r_nan = (tg.row_nan[ri] != 0u);
+    const float r_l = tg.row_l[ri];
+    #pragma unroll
+    for (uint32_t dp = 0u; dp < {fb_d_passes}u; ++dp) {{
+      const float oval = r_nan ? mtplx::quiet_nan_f32() : ((r_l > 0.0f) ? (o_fb[ri * {fb_d_passes}u + dp] / r_l) : 0.0f);
+      {fb_store}
+    }}
+  }}"""
+    else:
+        empty_epilogue = empty_nan_check_split
 
         mpp_stores = "\n        ".join(
             f"part_o[p_row_off + pv_d_base + {c * 32}u + col] = ct_o{c}[i];"
@@ -2202,14 +2525,167 @@ def _build_tok_attend_source(
   }}"""
 
     fused_m_decl = "\n  const uint32_t fused_m = params[3];" if split_out else ""
+    padded_m_decl = "" if inline_q else "\n  const uint32_t padded_m = params[4];"
+    if dyn_kv_len:
+        if kv_signed:
+            kv_len_expr = "uint32_t(clamp(int64_t(kv_len_in[0]) + int64_t(int32_t(params[14])), int64_t(0), int64_t(t_cap)))"
+        else:
+            kv_len_expr = "uint32_t(clamp(int64_t(uint64_t(kv_len_in[0])) + int64_t(int32_t(params[14])), int64_t(0), int64_t(t_cap)))"
+    else:
+        kv_len_expr = "min(params[5], t_cap)"
+    kv_len_stmt = f"const uint32_t kv_len = {kv_len_expr};"
+    if use_tree:
+        if anc_mode == "dyn":
+            anc_decl = "\n  const int32_t anchor_pos = int32_t(anc_in[0]);"
+        elif anc_mode == "derive":
+            anc_decl = "\n  const int32_t anchor_pos = int32_t(kv_len) - int32_t(q_len);"
+        else:
+            anc_decl = "\n  const int32_t anchor_pos = int32_t(params[10]);"
+    else:
+        anc_decl = ""
+    q_ptr_decl = (
+        ""
+        if inline_q
+        else (
+            "const uint64_t q_sc_base = uint64_t(kv_head) * uint64_t(padded_m);\n"
+            f"  const device int8_t* q_tile_ptr = q_i8 + (q_sc_base + uint64_t(m_tile)) * {d}u;\n"
+        )
+    )
+    m_tile_decl = "const uint32_t m_tile = q_row * gqa;\n  " if (split_out or not inline_q) else ""
+    if strided_sel:
+        sel_ptr_decl = (
+            "const size_t idx_s1 = size_t(tok_idx_strides[1]);\n"
+            "  const size_t ok_s1 = size_t(tok_ok_strides[1]);\n"
+            "  auto tok_idx_row = tok_idx + size_t(q_row) * size_t(tok_idx_strides[0]);\n"
+            "  auto tok_ok_row = tok_ok + size_t(q_row) * size_t(tok_ok_strides[0]);"
+        )
+    else:
+        sel_ptr_decl = (
+            "const uint64_t sel_off = uint64_t(q_row) * uint64_t(k_sel);\n"
+            "  auto tok_idx_row = tok_idx + sel_off;\n"
+            "  auto tok_ok_row = tok_ok + sel_off;"
+        )
+    q_stage_field = f"\n    int8_t q_stage[{TOK_BM * d}];" if inline_q else ""
+    if inline_q:
+        q_init_code = f"""
+  {{
+    const uint32_t q_sg = simdgroup_index_in_threadgroup;
+    const uint32_t q_lane = thread_index_in_simdgroup;
+    const uint32_t d0 = q_lane * {q_elems_per_lane}u;
+    for (uint32_t qr_h = q_sg; qr_h < {TOK_BM}u; qr_h += 4u) {{
+      if (qr_h < gqa) {{
+        const uint32_t qh = kv_head * gqa + qr_h;
+        const size_t qb = size_t(qh) * size_t(q_in_strides[1]) + size_t(q_row) * size_t(q_in_strides[2]);
+        const size_t qds = size_t(q_in_strides[3]);
+        float vals[{q_elems_per_lane}];
+        float lmax = 0.0f;
+        uint32_t lnan = 0u;
+        #pragma unroll
+        for (uint32_t ch = 0u; ch < {q_chunks}u; ++ch) {{
+          const vec<mtplx_io_t, 4> raw =
+              mtplx_load_vec_strided<mtplx_io_t, 4>(q_in, qb, d0 + ch * 4u, qds);
+          #pragma unroll
+          for (uint32_t i = 0u; i < 4u; ++i) {{
+            const float fv = float(raw[i]);
+            vals[ch * 4u + i] = fv;
+            if (!mtplx::is_finite_f32(fv)) {{
+              lnan = 1u;
+            }} else {{
+              lmax = max(lmax, fabs(fv));
+            }}
+          }}
+        }}
+        const float amax = simd_max(lmax);
+        const uint32_t any_nan = simd_or(lnan);
+        const bool bad = (any_nan != 0u) || !mtplx::is_finite_f32(amax);
+        const bool nonzero = (!bad) && (amax > 0.0f);
+        const float sc = bad ? mtplx::quiet_nan_f32() : (nonzero ? (amax * (1.0f / 127.0f)) : 0.0f);
+        const float inv = nonzero ? (127.0f / amax) : 0.0f;
+        const bool use_div = nonzero && !mtplx::is_finite_f32(inv);
+        #pragma unroll
+        for (uint32_t ch = 0u; ch < {q_chunks}u; ++ch) {{
+          vec<int8_t, 4> qvec = vec<int8_t, 4>(int8_t(0));
+          if (nonzero) {{
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {{
+              const float ev = vals[ch * 4u + i];
+              const float scaled = use_div ? (ev / sc) : (ev * inv);
+              qvec[i] = int8_t(clamp(int32_t(rint(scaled)), -127, 127));
+            }}
+          }}
+          *reinterpret_cast<threadgroup vec<int8_t, 4>*>(&tg.q_stage[qr_h * {d}u + d0 + ch * 4u]) = qvec;
+        }}
+        if (q_lane == 0u) {{
+          tg.q_sc_scaled[qr_h] = bad ? 0.0f : (sc * scale_log2);
+          tg.row_nan[qr_h] = bad ? uint8_t(1u) : uint8_t(0u);
+        }}
+      }} else {{
+        #pragma unroll
+        for (uint32_t ch = 0u; ch < {q_chunks}u; ++ch) {{
+          *reinterpret_cast<threadgroup vec<int8_t, 4>*>(&tg.q_stage[qr_h * {d}u + d0 + ch * 4u]) =
+              vec<int8_t, 4>(int8_t(0));
+        }}
+        if (q_lane == 0u) {{
+          tg.q_sc_scaled[qr_h] = 0.0f;
+          tg.row_nan[qr_h] = uint8_t(0u);
+        }}
+      }}
+    }}
+  }}"""
+        tQ_decl = (
+            f"auto tQ = tensor<threadgroup int8_t, extents<int, {d}, 8>, tensor_inline>(\n"
+            f"      &tg.q_stage[qk_m_base * {d}u],\n"
+            f"      extents<int, {d}, 8>());"
+        )
+        fb_qp_decl = (
+            f"const threadgroup vec<int8_t, 4>* qp =\n"
+            f"              reinterpret_cast<const threadgroup vec<int8_t, 4>*>(&tg.q_stage[r * {d}u]);"
+        )
+        init_nan_in_loop = "\n    if (ti == 0u && row_active) { my_nan = uint32_t(tg.row_nan[sm_row]); }"
+    else:
+        q_init_code = """
+  if (row_active) {
+    const float qs_raw = q_sc[q_sc_base + uint64_t(m_tile + sm_row)];
+    if (mtplx::is_nan_f32(qs_raw)) {
+      my_nan = 1u;
+    }
+    if (sm_sub == 0u) {
+      tg.q_sc_scaled[sm_row] = (my_nan == 0u) ? (qs_raw * scale_log2) : 0.0f;
+    }
+  } else if (sm_sub == 0u) {
+    tg.q_sc_scaled[sm_row] = 0.0f;
+  }"""
+        tQ_decl = (
+            f"auto tQ = tensor<device int8_t, extents<int, {d}, 8>, tensor_inline>(\n"
+            f"      const_cast<device int8_t*>(q_tile_ptr + uint64_t(qk_m_base) * {d}u),\n"
+            f"      extents<int, {d}, 8>());"
+        )
+        fb_qp_decl = (
+            f"const device vec<int8_t, 4>* qp =\n"
+            f"              reinterpret_cast<const device vec<int8_t, 4>*>(q_tile_ptr + uint64_t(r) * {d}u);"
+        )
+        init_nan_in_loop = ""
+
+    if use_tree:
+        tree_anc_init = "\n  const uint32_t my_anc = (q_row < q_len) ? ancestors_u32[q_row] : 0u;"
+        tok_vis_expr = (
+            "const int32_t kp = tg.key_pos[t];\n"
+            "      const bool tree_ok = (kp < anchor_pos) || "
+            "((uint32_t(kp - anchor_pos) < q_len) && (uint32_t(kp - anchor_pos) < 32u) && "
+            "(((my_anc >> uint32_t(kp - anchor_pos)) & 1u) != 0u));\n"
+            "      const bool v_ok = row_active && (kp >= 0) && tree_ok;"
+        )
+    else:
+        tree_anc_init = ""
+        tok_vis_expr = "const bool v_ok = row_active && (tg.key_pos[t] >= 0);"
+
     return f"""
   const uint32_t Hkv = params[0];
   const uint32_t gqa = params[1];
-  const uint32_t q_len = params[2];{fused_m_decl}
-  const uint32_t padded_m = params[4];
+  const uint32_t q_len = params[2];{fused_m_decl}{padded_m_decl}
   const uint32_t t_cap = params[6];
-  const uint32_t kv_len = min(params[5], t_cap);
-  const uint32_t num_splits = params[7];
+  {kv_len_stmt}
+  const uint32_t num_splits = params[7];{anc_decl}
   const float scale_log2 = as_type<float>(params[11]);
   const uint32_t k_sel = params[12];
 
@@ -2221,15 +2697,10 @@ def _build_tok_attend_source(
   }}
 
   const uint32_t tid = thread_position_in_threadgroup.x;
-  const uint32_t m_tile = q_row * gqa;
-  const uint64_t q_sc_base = uint64_t(kv_head) * uint64_t(padded_m);
-  const uint64_t kv_sc_base = uint64_t(kv_head) * uint64_t(t_cap);
-  const device int8_t* q_tile_ptr = q_i8 + (q_sc_base + uint64_t(m_tile)) * {d}u;
-  const device int8_t* k_head_ptr = k_i8 + kv_sc_base * {d}u;
-  const device int8_t* v_head_ptr = v_i8 + kv_sc_base * {d}u;
-  const uint64_t sel_off = uint64_t(q_row) * uint64_t(k_sel);
-  const device int32_t* tok_idx_row = tok_idx + sel_off;
-  const device bool* tok_ok_row = tok_ok + sel_off;
+  {m_tile_decl}const uint64_t kv_sc_base = uint64_t(kv_head) * uint64_t(t_cap);
+  {q_ptr_decl}auto k_head_ptr = k_i8 + kv_sc_base * {d}u;
+  auto v_head_ptr = v_i8 + kv_sc_base * {d}u;
+  {sel_ptr_decl}
 
   uint32_t chunk_tokens = params[8];
   if (chunk_tokens == 0u) {{
@@ -2244,7 +2715,7 @@ def _build_tok_attend_source(
     {empty_epilogue}
   }}
 
-  struct alignas(16) TokAttendTgMem {{
+  struct alignas(16) TokAttendTgMem {{{q_stage_field}
     int8_t k_stage[{BK_TOK * d}];
     int8_t v_stage[{BK_TOK * d}];
     union {{
@@ -2266,22 +2737,11 @@ def _build_tok_attend_source(
 
   const uint32_t sm_row = tid >> 3u;
   const uint32_t sm_sub = tid & 7u;
-  const bool row_active = (sm_row < gqa);
+  const bool row_active = (sm_row < gqa);{tree_anc_init}
 
   float my_m = {_NEG_FLT_MAX_LIT};
   float my_l = 0.0f;
-  uint32_t my_nan = 0u;
-  if (row_active) {{
-    const float qs_raw = q_sc[q_sc_base + uint64_t(m_tile + sm_row)];
-    if (mtplx::is_nan_f32(qs_raw)) {{
-      my_nan = 1u;
-    }}
-    if (sm_sub == 0u) {{
-      tg.q_sc_scaled[sm_row] = (my_nan == 0u) ? (qs_raw * scale_log2) : 0.0f;
-    }}
-  }} else if (sm_sub == 0u) {{
-    tg.q_sc_scaled[sm_row] = 0.0f;
-  }}
+  uint32_t my_nan = 0u;{q_init_code}
 
   const uint32_t ld_tok0 = tid >> {tok_shift}u;
   const uint32_t ld_col16 = (tid & {col_mask}u) << 4u;
@@ -2298,9 +2758,7 @@ def _build_tok_attend_source(
       false, true, false,
       mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
   mpp::tensor_ops::matmul2d<qk_desc, execution_simdgroup> mm_qk;
-  auto tQ = tensor<device int8_t, extents<int, {d}, 8>, tensor_inline>(
-      const_cast<device int8_t*>(q_tile_ptr + uint64_t(qk_m_base) * {d}u),
-      extents<int, {d}, 8>());
+  {tQ_decl}
   auto tK = tensor<threadgroup int8_t, extents<int, {d}, 16>, tensor_inline>(
       &tg.k_stage[qk_n_base * {d}u],
       extents<int, {d}, 16>());
@@ -2401,8 +2859,7 @@ def _build_tok_attend_source(
         if (mtplx::is_nan_f32(ks)) {{
           tg.sp.scores[idx] = mtplx::quiet_nan_f32();
         }} else {{
-          const device vec<int8_t, 4>* qp =
-              reinterpret_cast<const device vec<int8_t, 4>*>(q_tile_ptr + uint64_t(r) * {d}u);
+          {fb_qp_decl}
           const threadgroup vec<int8_t, 4>* kp =
               reinterpret_cast<const threadgroup vec<int8_t, 4>*>(&tg.k_stage[t * {d}u]);
           int32_t acc_i32 = 0;
@@ -2437,14 +2894,14 @@ def _build_tok_attend_source(
     bool vis[4];
     float tmax = {_NEG_FLT_MAX_LIT};
     float tvmax = 0.0f;
-    uint32_t tile_vis = 0u;
+    uint32_t tile_vis = 0u;{init_nan_in_loop}
     uint32_t tile_nan = my_nan;
     const uint32_t sm_t_base = sm_sub * 4u;
 
     #pragma unroll
     for (uint32_t e = 0u; e < 4u; ++e) {{
       const uint32_t t = sm_t_base + e;
-      const bool v_ok = row_active && (tg.key_pos[t] >= 0);
+      {tok_vis_expr}
       vis[e] = v_ok;
       const float s_val = row_active ? tg.sp.scores[sm_row * {BK_TOK}u + t] : 0.0f;
       const float vs_val = row_active ? tg.v_sc[t] : 0.0f;
@@ -2604,13 +3061,25 @@ def _build_tok_attend_source(
 """
 
 
-def _build_combine_source(head_dim: int) -> str:
+def _build_combine_source(head_dim: int, *, use_gate: bool = False) -> str:
     d = int(head_dim)
     tg_bytes = combine_tg_bytes()
+    q_len_decl = "" if use_gate else "\n  const uint32_t q_len = params[2];"
+    if use_gate:
+        store_stmt = f"""const mtplx_io_t aval = mtplx_io_t(out_val);
+  const size_t goff = size_t(qr) * size_t(gate_strides[1])
+      + size_t(qh) * size_t(gate_strides[2])
+      + size_t(d) * size_t(gate_strides[3]);
+  const mtplx_io_t sig = mtplx_exact_sigmoid(gate[goff]);
+  out[(uint64_t(qr) * uint64_t(Hkv * gqa) + uint64_t(qh)) * {d}u + uint64_t(d)] =
+      mtplx_io_t(float(aval) * float(sig));"""
+    else:
+        store_stmt = (
+            f"out[(uint64_t(qh) * uint64_t(q_len) + uint64_t(qr)) * {d}u + uint64_t(d)] = mtplx_io_t(out_val);"
+        )
     return f"""
   const uint32_t Hkv = params[0];
-  const uint32_t gqa = params[1];
-  const uint32_t q_len = params[2];
+  const uint32_t gqa = params[1];{q_len_decl}
   const uint32_t fused_m = params[3];
   const uint32_t num_splits = params[4];
 
@@ -2704,38 +3173,73 @@ def _build_combine_source(head_dim: int) -> str:
   const uint32_t qr = r / gqa;
   const uint32_t g = r - qr * gqa;
   const uint32_t qh = kv_head * gqa + g;
-  out[(uint64_t(qh) * uint64_t(q_len) + uint64_t(qr)) * {d}u + uint64_t(d)] = mtplx_io_t(out_val);
+  {store_stmt}
 """
 
 
-def _attend_header(dtype: mx.Dtype, *, use_mpp: bool, use_sparse: bool) -> str:
-    hdr = _v3_preamble(use_mpp=use_mpp, dtype=dtype)
+def _attend_header(
+    dtype: mx.Dtype,
+    *,
+    use_mpp: bool,
+    use_sparse: bool,
+    nontemporal_kv: bool = False,
+) -> str:
+    nt_def = f"\n#define MTPLX_KV_I8_NT {1 if nontemporal_kv else 0}\n"
+    hdr = _v3_preamble(use_mpp=use_mpp, dtype=dtype) + nt_def + _STRIDED_AND_NT_HDR
     if use_sparse:
         hdr += _ATTEND_HELPERS_HDR
     return hdr
 
 
-def _tok_attend_header(dtype: mx.Dtype, *, use_mpp: bool) -> str:
-    return _v3_preamble(use_mpp=use_mpp, dtype=dtype) + _TOK_ATTEND_HELPERS_HDR
+def _tok_attend_header(
+    dtype: mx.Dtype,
+    *,
+    use_mpp: bool,
+    nontemporal_kv: bool = False,
+) -> str:
+    nt_def = f"\n#define MTPLX_KV_I8_NT {1 if nontemporal_kv else 0}\n"
+    return (
+        _v3_preamble(use_mpp=use_mpp, dtype=dtype)
+        + nt_def
+        + _STRIDED_AND_NT_HDR
+        + _TOK_ATTEND_HELPERS_HDR
+    )
 
 
 def _tok_attend_io_params(
     dtype: mx.Dtype,
     *,
     split_out: bool,
+    inline_q: bool = False,
+    use_tree: bool = False,
+    dyn_kv_len: bool = False,
+    kv_signed: bool = True,
+    anc_mode: str = "static",
+    use_gate: bool = False,
 ) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]]:
     io_t = _metal_type_name(dtype)
-    inputs: tuple[tuple[str, str], ...] = (
-        ("q_i8", "int8_t"),
-        ("q_sc", "float"),
-        ("k_i8", "int8_t"),
-        ("k_sc", "float"),
-        ("v_i8", "int8_t"),
-        ("v_sc", "float"),
-        ("params", "uint32_t"),
-        ("tok_idx", "int32_t"),
-        ("tok_ok", "bool"),
+    inputs: list[tuple[str, str]] = (
+        [("q_in", io_t)] if inline_q else [("q_i8", "int8_t"), ("q_sc", "float")]
     )
+    inputs.extend(
+        [
+            ("k_i8", "int8_t"),
+            ("k_sc", "float"),
+            ("v_i8", "int8_t"),
+            ("v_sc", "float"),
+            ("params", "uint32_t"),
+            ("tok_idx", "int32_t"),
+            ("tok_ok", "bool"),
+        ]
+    )
+    if use_tree:
+        inputs.append(("ancestors_u32", "uint32_t"))
+    if dyn_kv_len:
+        inputs.append(("kv_len_in", "int32_t" if kv_signed else "uint32_t"))
+    if use_tree and anc_mode == "dyn":
+        inputs.append(("anc_in", "uint32_t"))
+    if use_gate and not split_out:
+        inputs.append(("gate", io_t))
     if split_out:
         outputs: tuple[tuple[str, str], ...] = (
             ("part_o", "float"),
@@ -2744,7 +3248,7 @@ def _tok_attend_io_params(
         )
     else:
         outputs = (("out", io_t),)
-    return inputs, outputs
+    return tuple(inputs), outputs
 
 
 def _attend_io_params(
@@ -2753,6 +3257,10 @@ def _attend_io_params(
     use_sparse: bool,
     use_tree: bool,
     split_out: bool,
+    dyn_kv_len: bool = False,
+    kv_signed: bool = True,
+    anc_mode: str = "static",
+    use_gate: bool = False,
 ) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]]:
     io_t = _metal_type_name(dtype)
     inputs: list[tuple[str, str]] = [
@@ -2768,6 +3276,12 @@ def _attend_io_params(
         inputs.append(("block_ids", "int32_t"))
     if use_tree:
         inputs.append(("ancestors_u32", "uint32_t"))
+    if dyn_kv_len:
+        inputs.append(("kv_len_in", "int32_t" if kv_signed else "uint32_t"))
+    if anc_mode == "dyn":
+        inputs.append(("anc_in", "uint32_t"))
+    if use_gate and not split_out:
+        inputs.append(("gate", io_t))
 
     if split_out:
         outputs: list[tuple[str, str]] = [
@@ -2907,12 +3421,12 @@ def kernel_specs_for_offline_compile(
 def _quant_kv_kernel(dtype: mx.Dtype, head_dim: int):
     tag = _dtype_tag(dtype)
     return mx.fast.metal_kernel(
-        name=f"mtplx_quant_kv_sym_i8_{tag}_d{head_dim}",
+        name=f"mtplx_quant_kv_sym_i8_{tag}_d{head_dim}_st",
         input_names=["k_in", "v_in", "params"],
         output_names=["k_i8", "k_sc", "v_i8", "v_sc"],
-        header=_quant_header(dtype),
-        source=_build_quant_kv_source(head_dim),
-        ensure_row_contiguous=True,
+        header=_quant_header(dtype, include_strided=True),
+        source=_build_quant_kv_source(head_dim, strided=True),
+        ensure_row_contiguous=False,
     )
 
 
@@ -2929,20 +3443,27 @@ def _quant_q_kernel(dtype: mx.Dtype, head_dim: int):
     )
 
 
-@lru_cache(maxsize=16)
-def _combine_kernel(dtype: mx.Dtype, head_dim: int):
+@lru_cache(maxsize=32)
+def _combine_kernel(dtype: mx.Dtype, head_dim: int, use_gate: bool = False):
     tag = _dtype_tag(dtype)
+    gtag = "_gt" if use_gate else ""
+    inputs = ["part_o", "part_m", "part_l", "params"]
+    if use_gate:
+        inputs.append("gate")
+    hdr = _v3_preamble(use_mpp=False, dtype=dtype) + (
+        _STRIDED_AND_NT_HDR if use_gate else ""
+    )
     return mx.fast.metal_kernel(
-        name=f"mtplx_kv_i8_nax_combine_{tag}_d{head_dim}",
-        input_names=["part_o", "part_m", "part_l", "params"],
+        name=f"mtplx_kv_i8_nax_combine_{tag}_d{head_dim}{gtag}",
+        input_names=inputs,
         output_names=["out"],
-        header=_v3_preamble(use_mpp=False, dtype=dtype),
-        source=_build_combine_source(head_dim),
-        ensure_row_contiguous=True,
+        header=hdr,
+        source=_build_combine_source(head_dim, use_gate=use_gate),
+        ensure_row_contiguous=not use_gate,
     )
 
 
-@lru_cache(maxsize=128)
+@lru_cache(maxsize=256)
 def _attend_kernel(
     dtype: mx.Dtype,
     head_dim: int,
@@ -2951,52 +3472,125 @@ def _attend_kernel(
     use_tree: bool,
     split_out: bool,
     use_mpp: bool,
+    nontemporal_kv: bool = False,
+    dyn_kv_len: bool = False,
+    kv_signed: bool = True,
+    anc_mode: str = "static",
+    use_gate: bool = False,
 ):
     in_p, out_p = _attend_io_params(
         dtype,
         use_sparse=use_sparse,
         use_tree=use_tree,
         split_out=split_out,
+        dyn_kv_len=dyn_kv_len,
+        kv_signed=kv_signed,
+        anc_mode=anc_mode,
+        use_gate=use_gate,
     )
     tag = _dtype_tag(dtype)
     mtag = "mpp" if use_mpp else "simd"
     stag = "sp" if use_sparse else "dn"
     ttag = "tr" if use_tree else "ca"
     otag = "sk" if split_out else "dr"
+    ext = ""
+    if nontemporal_kv:
+        ext += "_nt"
+    if dyn_kv_len:
+        ext += "_dki" if kv_signed else "_dku"
+    if anc_mode != "static":
+        ext += f"_a{anc_mode[0]}"
+    if use_gate and not split_out:
+        ext += "_gt"
     return mx.fast.metal_kernel(
-        name=f"mtplx_kv_i8_nax_attend_{tag}_d{head_dim}_bm{bm}_{stag}_{ttag}_{otag}_{mtag}",
+        name=f"mtplx_kv_i8_nax_attend_{tag}_d{head_dim}_bm{bm}_{stag}_{ttag}_{otag}_{mtag}{ext}",
         input_names=[name for name, _ in in_p],
         output_names=[name for name, _ in out_p],
-        header=_attend_header(dtype, use_mpp=use_mpp, use_sparse=use_sparse),
+        header=_attend_header(
+            dtype,
+            use_mpp=use_mpp,
+            use_sparse=use_sparse,
+            nontemporal_kv=nontemporal_kv,
+        ),
         source=_build_attend_source(
             head_dim=head_dim,
             bm=bm,
             use_sparse=use_sparse,
             use_tree=use_tree,
             split_out=split_out,
+            dyn_kv_len=dyn_kv_len,
+            kv_signed=kv_signed,
+            anc_mode=anc_mode,
+            use_gate=use_gate,
         ),
-        ensure_row_contiguous=True,
+        ensure_row_contiguous=not (use_gate and not split_out),
     )
 
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=256)
 def _tok_attend_kernel(
     dtype: mx.Dtype,
     head_dim: int,
     split_out: bool,
     use_mpp: bool,
+    nontemporal_kv: bool = False,
+    inline_q: bool = False,
+    strided_sel: bool = False,
+    use_tree: bool = False,
+    dyn_kv_len: bool = False,
+    kv_signed: bool = True,
+    anc_mode: str = "static",
+    use_gate: bool = False,
 ):
-    in_p, out_p = _tok_attend_io_params(dtype, split_out=split_out)
+    in_p, out_p = _tok_attend_io_params(
+        dtype,
+        split_out=split_out,
+        inline_q=inline_q,
+        use_tree=use_tree,
+        dyn_kv_len=dyn_kv_len,
+        kv_signed=kv_signed,
+        anc_mode=anc_mode,
+        use_gate=use_gate,
+    )
     tag = _dtype_tag(dtype)
     mtag = "mpp" if use_mpp else "simd"
     otag = "sk" if split_out else "dr"
+    ext = ""
+    if nontemporal_kv:
+        ext += "_nt"
+    if inline_q:
+        ext += "_iq"
+    if strided_sel:
+        ext += "_ss"
+    if use_tree:
+        ext += "_tr"
+    if dyn_kv_len:
+        ext += "_dki" if kv_signed else "_dku"
+    if use_tree and anc_mode != "static":
+        ext += f"_a{anc_mode[0]}"
+    if use_gate and not split_out:
+        ext += "_gt"
     return mx.fast.metal_kernel(
-        name=f"mtplx_kv_i8_nax_tok_attend_{tag}_d{head_dim}_{otag}_{mtag}",
+        name=f"mtplx_kv_i8_nax_tok_attend_{tag}_d{head_dim}_{otag}_{mtag}{ext}",
         input_names=[name for name, _ in in_p],
         output_names=[name for name, _ in out_p],
-        header=_tok_attend_header(dtype, use_mpp=use_mpp),
-        source=_build_tok_attend_source(head_dim=head_dim, split_out=split_out),
-        ensure_row_contiguous=True,
+        header=_tok_attend_header(
+            dtype,
+            use_mpp=use_mpp,
+            nontemporal_kv=nontemporal_kv,
+        ),
+        source=_build_tok_attend_source(
+            head_dim=head_dim,
+            split_out=split_out,
+            inline_q=inline_q,
+            strided_sel=strided_sel,
+            use_tree=use_tree,
+            dyn_kv_len=dyn_kv_len,
+            kv_signed=kv_signed,
+            anc_mode=anc_mode,
+            use_gate=use_gate,
+        ),
+        ensure_row_contiguous=not (inline_q or strided_sel or (use_gate and not split_out)),
     )
 
 
@@ -3204,8 +3798,13 @@ def kv_int8_nax_combine(
     q_len: int,
     head_dim: int,
     out_dtype: mx.Dtype,
+    gate: mx.array | None = None,
 ) -> mx.array:
-    """Deterministic FP32 Split-KV log-sum-exp combine writing ``[1, Hq, q_len, D]``."""
+    """Deterministic FP32 Split-KV log-sum-exp combine.
+
+    Returns ``[1, Hq, q_len, D]`` when ``gate is None`` or ``[1, q_len, Hq, D]``
+    multiplied by exact ``sigmoid(gate)`` when ``gate: [1, q_len, Hq, D]`` is given.
+    """
     n_hkv = int(hkv)
     n_gqa = int(gqa)
     ql = int(q_len)
@@ -3228,19 +3827,124 @@ def kv_int8_nax_combine(
         raise ValueError(f"part_m/part_l shape mismatch for {(n_hkv, fused_m, ns)}")
     if part_o.dtype != mx.float32 or part_m.dtype != mx.float32 or part_l.dtype != mx.float32:
         raise ValueError("part_o, part_m, and part_l must all be float32")
+    use_gate = gate is not None
+    hq_tot = n_hkv * n_gqa
+    if use_gate:
+        assert gate is not None
+        if not isinstance(gate, mx.array):
+            raise TypeError("gate must be an mx.array")
+        if tuple(int(x) for x in gate.shape) != (1, ql, hq_tot, d):
+            raise ValueError(f"gate must have shape {(1, ql, hq_tot, d)}, got {gate.shape}")
+        if gate.dtype != out_dtype:
+            raise ValueError(f"gate dtype {gate.dtype} != out_dtype {out_dtype}")
 
     _require_metal_gpu("kv_int8_nax_combine")
     params = mx.array([n_hkv, n_gqa, ql, fused_m, ns], dtype=mx.uint32)
-    kern = _combine_kernel(out_dtype, d)
+    kern = _combine_kernel(out_dtype, d, use_gate=use_gate)
+    if use_gate:
+        assert gate is not None
+        # _combine_kernel(use_gate=True) disables ensure_row_contiguous so gate
+        # can stay strided; ensure unstrided partial inputs are row-contiguous
+        # (zero-launch no-op when already contiguous).
+        inputs: list[mx.array] = [
+            mx.contiguous(part_o),
+            mx.contiguous(part_m),
+            mx.contiguous(part_l),
+            params,
+            gate,
+        ]
+    else:
+        inputs = [part_o, part_m, part_l, params]
+    out_shape = (1, ql, hq_tot, d) if use_gate else (1, hq_tot, ql, d)
     out = kern(
-        inputs=[part_o, part_m, part_l, params],
+        inputs=inputs,
         grid=(fused_m * d, n_hkv, 1),
         threadgroup=(d, 1, 1),
-        output_shapes=[(1, n_hkv * n_gqa, ql, d)],
+        output_shapes=[out_shape],
         output_dtypes=[out_dtype],
     )[0]
     _bump("combine_calls")
     return out
+
+
+def _validate_gate(gate: mx.array, q_len: int, hq: int, d: int, out_dtype: mx.Dtype) -> None:
+    if not isinstance(gate, mx.array):
+        raise TypeError("gate must be an mx.array")
+    if tuple(int(x) for x in gate.shape) != (1, q_len, hq, d):
+        raise ValueError(f"gate must have shape {(1, q_len, hq, d)}, got {gate.shape}")
+    if gate.dtype != out_dtype:
+        raise ValueError(f"gate dtype {gate.dtype} != out_dtype {out_dtype}")
+
+
+def _validate_prequant_kv_q_shapes(
+    q_i8: mx.array,
+    q_sc: mx.array,
+    k_i8: mx.array,
+    k_sc: mx.array,
+    v_i8: mx.array,
+    v_sc: mx.array,
+    *,
+    hq: int | None,
+    q_len: int | None,
+    out_dtype: mx.Dtype | None,
+) -> tuple[int, int, int, int, int, int, int, mx.Dtype]:
+    if not all(isinstance(x, mx.array) for x in (q_i8, q_sc, k_i8, k_sc, v_i8, v_sc)):
+        raise TypeError("q_i8, q_sc, k_i8, k_sc, v_i8, and v_sc must be mx.array")
+    if q_i8.ndim != 3 or q_sc.ndim != 2:
+        raise ValueError(f"pre-quantized q must be [Hkv, PADDED_M, D] and [Hkv, PADDED_M], got {q_i8.shape}, {q_sc.shape}")
+    if q_i8.dtype != mx.int8 or q_sc.dtype != mx.float32:
+        raise ValueError(f"q_i8 must be int8 and q_sc float32, got {q_i8.dtype}, {q_sc.dtype}")
+    if k_i8.ndim != 3 or v_i8.ndim != 3 or k_sc.ndim != 2 or v_sc.ndim != 2:
+        raise ValueError("cache tensors must be [Hkv, T_cap, D] and [Hkv, T_cap]")
+    if k_i8.dtype != mx.int8 or v_i8.dtype != mx.int8 or k_sc.dtype != mx.float32 or v_sc.dtype != mx.float32:
+        raise ValueError("cache leaf dtype mismatch")
+    hkv, t_cap, d = (int(x) for x in k_i8.shape)
+    qhkv, padded_m, qd = (int(x) for x in q_i8.shape)
+    if d not in SUPPORTED_HEAD_DIMS or qhkv != hkv or qd != d:
+        raise ValueError(f"q_i8 shape {q_i8.shape} incompatible with k_i8 {k_i8.shape}")
+    if tuple(int(x) for x in q_sc.shape) != (hkv, padded_m):
+        raise ValueError(f"q_sc shape {q_sc.shape} != {(hkv, padded_m)}")
+    if tuple(int(x) for x in v_i8.shape) != (hkv, t_cap, d):
+        raise ValueError(f"v_i8 shape {v_i8.shape} != k_i8 {k_i8.shape}")
+    if tuple(int(x) for x in k_sc.shape) != (hkv, t_cap) or tuple(int(x) for x in v_sc.shape) != (hkv, t_cap):
+        raise ValueError("k_sc/v_sc shape mismatch")
+    if out_dtype not in SUPPORTED_ATTEND_DTYPES:
+        raise ValueError(f"out_dtype must be in {SUPPORTED_ATTEND_DTYPES} when q_sc is passed, got {out_dtype}")
+    if hq is None or q_len is None:
+        raise ValueError("hq and q_len must be provided (or inferable) when q_sc is passed")
+    n_hq = int(hq)
+    ql = int(q_len)
+    if hkv < 1 or n_hq < 1 or (n_hq % hkv) != 0:
+        raise ValueError(f"hq ({n_hq}) must be a positive multiple of hkv ({hkv})")
+    gqa = n_hq // hkv
+    if not (1 <= gqa <= MAX_GQA) or not (1 <= ql <= MAX_Q_LEN):
+        raise ValueError(f"invalid gqa={gqa} or q_len={ql}")
+    return n_hq, hkv, gqa, ql, t_cap, d, padded_m, out_dtype
+
+
+def _empty_attend_output_gated(
+    q: mx.array,
+    hq: int,
+    q_len: int,
+    d: int,
+    *,
+    out_dtype: mx.Dtype,
+    q_sc: mx.array | None = None,
+    gate: mx.array | None = None,
+) -> mx.array:
+    if q_sc is None:
+        base = _empty_attend_output(q, hq, q_len, d)
+    else:
+        hkv = int(q_sc.shape[0])
+        gqa = hq // hkv
+        fused_m = q_len * gqa
+        rf = mx.isfinite(q_sc[:, :fused_m]).reshape((hkv, q_len, gqa)).transpose(0, 2, 1).reshape((1, hq, q_len, 1))
+        zeros = mx.zeros((1, hq, q_len, d), dtype=out_dtype)
+        nans = mx.full((1, hq, q_len, d), float("nan"), dtype=out_dtype)
+        base = mx.where(rf, zeros, nans)
+    if gate is None:
+        return base
+    return (base.transpose(0, 2, 1, 3) * mx.sigmoid(gate)).astype(out_dtype)
 
 
 def _empty_attend_output(q: mx.array, hq: int, q_len: int, d: int) -> mx.array:
@@ -3310,6 +4014,7 @@ def _validate_attend_args(
     block_ids: mx.array | None,
     block_size: int,
     num_splits: int | None,
+    kv_len_bias: int = 0,
 ) -> dict[str, Any]:
     hq, hkv, _gqa, q_len, t_cap, d = _validate_kv_q_shapes(q, k_i8, k_sc, v_i8, v_sc)
 
@@ -3321,6 +4026,8 @@ def _validate_attend_args(
         n_kv = t_cap if kv_len is None else _check_not_bool_int(kv_len, "kv_len")
         if not (0 <= n_kv <= t_cap):
             raise ValueError(f"kv_len ({n_kv}) must be in [0, t_cap={t_cap}]")
+        if kv_len_bias != 0:
+            n_kv = max(0, min(n_kv + kv_len_bias, t_cap))
         kv_val = n_kv
         static_kv_len = n_kv
 
@@ -3425,11 +4132,19 @@ def kv_int8_nax_attend(
     block_size: int = 4,
     num_splits: int | None = None,
     use_mpp: bool | None = None,
+    gate: mx.array | None = None,
+    nontemporal_kv: bool | None = None,
+    kv_len_bias: int = 0,
+    q_sc: mx.array | None = None,
+    out_dtype: mx.Dtype | None = None,
+    q_len: int | None = None,
+    hq: int | None = None,
 ) -> mx.array:
     """Fused ``M = q_len * gqa`` symmetric INT8 Split-KV Flash Attention.
 
     Args:
-        q: ``[1, Hq, q_len, D]`` query tensor in ``bfloat16`` or ``float16``.
+        q: ``[1, Hq, q_len, D]`` query tensor in ``bfloat16`` or ``float16``, or
+            pre-quantized ``[Hkv, PADDED_M, D] int8`` when ``q_sc`` is supplied.
         k_i8: ``[Hkv, T_cap, D]`` symmetric quantized ``int8`` keys.
         k_sc: ``[Hkv, T_cap]`` ``float32`` per-(head, token) key scales.
         v_i8: ``[Hkv, T_cap, D]`` symmetric quantized ``int8`` values.
@@ -3437,49 +4152,142 @@ def kv_int8_nax_attend(
         scale: Attention logit scale (defaults to ``D ** -0.5``).
         kv_len: Valid logical KV token count ``<= T_cap`` (defaults to ``T_cap``).
             May be a Python ``int`` or a scalar ``()`` / 1-element ``(1,)``
-            ``int32`` or ``uint32`` ``mx.array`` (zero host sync inside
-            ``mx.compile``; dense mode sets ``params[8] = 0`` so the kernel
-            partitions only the live active tokens at runtime).
+            ``int32`` or ``uint32`` ``mx.array`` (read directly by the attend
+            kernel with zero ``pack_params`` launch).
         causal: Apply causal mask ``t <= anchor_pos + q_row`` (when ``ancestors_u32`` is None).
         anchor_pos: Logical KV position of query row 0 (defaults to ``kv_len - q_len``).
-            May be a Python ``int`` or a scalar ``()`` / 1-element ``(1,)``
-            ``int32`` or ``uint32`` ``mx.array`` (zero host sync).
         ancestors_u32: Optional ``[q_len] uint32`` tree ancestor bitmask (``q_len <= 32``).
-            Keys with ``t < anchor_pos`` are always visible; keys with ``t >= anchor_pos``
-            are visible iff ``j = t - anchor_pos < q_len`` and bit ``j`` of
-            ``ancestors_u32[q_row]`` is ``1``.
         block_ids: Optional ``[num_blocks] int32`` sparse physical block indices.
-            Negative IDs and tokens past ``kv_len`` are safely masked.
         block_size: Tokens per sparse block (default ``4``, must divide ``32``).
         num_splits: Optional explicit Split-KV partition count in ``1..64``.
         use_mpp: Optional override selecting Metal 4.0 MPP (``True``) or Metal 3.1
-            portable SIMD path (``False``). Defaults to ``nax_detect.nax_available()``.
+            portable SIMD path (``False``).
+        gate: Optional ``[1, q_len, Hq, D]`` gate tensor matching output dtype.
+            When provided, fuses exact ``sigmoid(gate)`` multiplication and
+            returns ``[1, q_len, Hq, D]``.
+        nontemporal_kv: Optional override for ``__builtin_nontemporal_load`` on
+            cold KV streaming reads (auto-ON for ``T_cap >= 8192``).
+        kv_len_bias: Constant signed integer added to dynamic ``kv_len`` inside
+            the kernel (e.g. ``S`` when passing pre-append ``pos``).
+        q_sc: Optional ``[Hkv, PADDED_M] float32`` pre-quantized query scales
+            (pairs with ``quantize_q_sym_int8``).
+        out_dtype: Output dtype when ``q_sc`` is supplied (inferred from
+            ``gate.dtype`` if omitted).
+        q_len: Logical query length when ``q_sc`` is supplied (inferred from
+            ``gate.shape[1]`` if omitted).
+        hq: Query head count when ``q_sc`` is supplied (inferred from
+            ``gate.shape[2]`` if omitted).
 
     Returns:
-        ``[1, Hq, q_len, D]`` tensor matching ``q.dtype``.
+        ``[1, Hq, q_len, D]`` when ``gate is None``, or ``[1, q_len, Hq, D]``
+        when ``gate`` is supplied.
     """
-    geom = _validate_attend_args(
-        q,
-        k_i8,
-        k_sc,
-        v_i8,
-        v_sc,
-        scale=scale,
-        kv_len=kv_len,
-        causal=causal,
-        anchor_pos=anchor_pos,
-        ancestors_u32=ancestors_u32,
-        block_ids=block_ids,
-        block_size=block_size,
-        num_splits=num_splits,
-    )
-    hq = geom["hq"]
+    bias = _check_not_bool_int(kv_len_bias, "kv_len_bias")
+    if not (-(1 << 31) <= bias <= (1 << 31) - 1):
+        raise ValueError(f"kv_len_bias ({bias}) out of int32 range")
+    if q_sc is None:
+        geom = _validate_attend_args(
+            q,
+            k_i8,
+            k_sc,
+            v_i8,
+            v_sc,
+            scale=scale,
+            kv_len=kv_len,
+            causal=causal,
+            anchor_pos=anchor_pos,
+            ancestors_u32=ancestors_u32,
+            block_ids=block_ids,
+            block_size=block_size,
+            num_splits=num_splits,
+            kv_len_bias=bias,
+        )
+        eff_dtype = q.dtype
+        preq_padded_m = 0
+    else:
+        eff_hq = hq if hq is not None else (int(gate.shape[2]) if gate is not None else None)
+        eff_ql = q_len if q_len is not None else (int(gate.shape[1]) if gate is not None else None)
+        eff_od = out_dtype if out_dtype is not None else (gate.dtype if gate is not None else None)
+        p_hq, p_hkv, p_gqa, p_ql, p_cap, p_d, preq_padded_m, eff_dtype = (
+            _validate_prequant_kv_q_shapes(
+                q, q_sc, k_i8, k_sc, v_i8, v_sc, hq=eff_hq, q_len=eff_ql, out_dtype=eff_od
+            )
+        )
+        kv_is_arr = isinstance(kv_len, mx.array)
+        if kv_is_arr:
+            kv_val_p: int | mx.array = _validate_scalar_index_array(kv_len, "kv_len")
+            static_kv = p_cap
+        else:
+            n_kv = p_cap if kv_len is None else _check_not_bool_int(kv_len, "kv_len")
+            if not (0 <= n_kv <= p_cap):
+                raise ValueError(f"kv_len ({n_kv}) must be in [0, t_cap={p_cap}]")
+            if bias != 0:
+                n_kv = max(0, min(n_kv + bias, p_cap))
+            kv_val_p = n_kv
+            static_kv = n_kv
+        eff_scale_p = (1.0 / math.sqrt(float(p_d))) if scale is None else float(scale)
+        if not math.isfinite(eff_scale_p):
+            raise ValueError(f"scale must be finite, got {eff_scale_p}")
+        anc_is_arr = isinstance(anchor_pos, mx.array)
+        if anc_is_arr:
+            anc_val_p: int | mx.array | None = _validate_scalar_index_array(anchor_pos, "anchor_pos")
+        elif anchor_pos is None:
+            anc_val_p = None if kv_is_arr else (static_kv - p_ql)
+        else:
+            anc_val_p = _check_not_bool_int(anchor_pos, "anchor_pos")
+        use_tree_p = ancestors_u32 is not None
+        if use_tree_p:
+            assert ancestors_u32 is not None
+            if not isinstance(ancestors_u32, mx.array) or ancestors_u32.dtype != mx.uint32 or ancestors_u32.shape != (p_ql,) or p_ql > MAX_TREE_Q_LEN:
+                raise ValueError("invalid ancestors_u32")
+        use_sparse_p = block_ids is not None
+        nb_p = 0
+        bsz_p = int(block_size)
+        if use_sparse_p:
+            assert block_ids is not None
+            if not isinstance(block_ids, mx.array) or block_ids.ndim != 1 or block_ids.dtype != mx.int32 or bsz_p not in SUPPORTED_BLOCK_SIZES:
+                raise ValueError("invalid block_ids or block_size")
+            nb_p = int(block_ids.shape[0])
+        geom = dispatch_geometry(
+            hq=p_hq,
+            hkv=p_hkv,
+            q_len=p_ql,
+            head_dim=p_d,
+            kv_len=static_kv,
+            num_blocks=nb_p if use_sparse_p else None,
+            block_size=bsz_p,
+            num_splits=num_splits,
+        )
+        if preq_padded_m < geom["padded_m"]:
+            raise ValueError(
+                f"pre-quantized q_i8 padded_m ({preq_padded_m}) < required ({geom['padded_m']})"
+            )
+        use_rc = (not use_sparse_p) and (kv_is_arr or (anc_is_arr and (bool(causal) or use_tree_p)))
+        geom.update(
+            {
+                "t_cap": p_cap,
+                "kv_len": kv_val_p,
+                "kv_is_dynamic": kv_is_arr,
+                "anchor_is_dynamic": anc_is_arr,
+                "use_runtime_chunk": use_rc,
+                "chunk_tokens_param": 0 if use_rc else geom["chunk_tokens"],
+                "scale": eff_scale_p,
+                "causal": bool(causal),
+                "anchor_pos": anc_val_p,
+                "use_tree": use_tree_p,
+                "use_sparse": use_sparse_p,
+                "num_blocks": nb_p,
+                "block_size": bsz_p,
+            }
+        )
+
+    hq_v = geom["hq"]
     hkv = geom["hkv"]
     gqa = geom["gqa"]
-    q_len = geom["q_len"]
+    ql_v = geom["q_len"]
     d = geom["head_dim"]
     fused_m = geom["fused_m"]
-    padded_m = geom["padded_m"]
+    padded_m = preq_padded_m if q_sc is not None else geom["padded_m"]
     bm = geom["bm"]
     row_tiles = geom["row_tiles"]
     ns = geom["num_splits"]
@@ -3489,71 +4297,131 @@ def kv_int8_nax_attend(
     use_tree = geom["use_tree"]
     num_blocks = geom["num_blocks"]
     bsz = geom["block_size"]
+    use_gate = gate is not None
+    if use_gate:
+        assert gate is not None
+        _validate_gate(gate, ql_v, hq_v, d, eff_dtype)
+
+    dyn_kv = geom["kv_is_dynamic"]
 
     if (
         t_cap == 0
-        or (not geom["kv_is_dynamic"] and kv_val == 0)
+        or (not dyn_kv and kv_val == 0)
         or (use_sparse and num_blocks == 0)
     ):
-        return _empty_attend_output(q, hq, q_len, d)
+        return _empty_attend_output_gated(
+            q, hq_v, ql_v, d, out_dtype=eff_dtype, q_sc=q_sc, gate=gate
+        )
 
     _require_metal_gpu("kv_int8_nax_attend")
     eff_mpp = nax_mpp_enabled(use_mpp)
-    q_i8, q_sc = quantize_q_sym_int8(q, hkv, pad_to_multiple=bm)
+    eff_nt = nontemporal_kv_enabled(t_cap, nontemporal_kv)
+    if q_sc is None:
+        q_i8_buf, q_sc_buf = quantize_q_sym_int8(q, hkv, pad_to_multiple=bm)
+    else:
+        q_i8_buf, q_sc_buf = q, q_sc
+
+    anc_val = geom["anchor_pos"]
+    if geom["anchor_is_dynamic"]:
+        anc_mode = "dyn"
+        anc_param = 0
+    elif anc_val is None:
+        anc_mode = "derive"
+        anc_param = 0
+    else:
+        anc_mode = "static"
+        anc_param = int(anc_val)
 
     params = build_attend_params(
         hkv=hkv,
         gqa=gqa,
-        q_len=q_len,
+        q_len=ql_v,
         fused_m=fused_m,
         padded_m=padded_m,
-        kv_len=kv_val,
+        kv_len=0 if dyn_kv else int(kv_val),
         t_cap=t_cap,
         num_splits=ns,
         chunk_tokens=geom["chunk_tokens_param"],
         causal=geom["causal"],
-        anchor_pos=geom["anchor_pos"],
+        anchor_pos=anc_param,
         scale=geom["scale"],
         num_blocks=num_blocks,
         block_size=bsz,
+        kv_len_bias=bias if dyn_kv else 0,
     )
 
-    inputs: list[mx.array] = [q_i8, q_sc, k_i8, k_sc, v_i8, v_sc, params]
+    kv_signed = (kv_val.dtype == mx.int32) if dyn_kv else True
+    split_out = ns > 1
+    direct_gated = use_gate and not split_out
+
+    if direct_gated:
+        # _attend_kernel(use_gate=True, split_out=False) sets
+        # ensure_row_contiguous=False so gate can stay strided; ensure every
+        # unstrided input is row-contiguous (zero-launch no-op if already so).
+        inputs: list[mx.array] = [
+            mx.contiguous(q_i8_buf),
+            mx.contiguous(q_sc_buf),
+            mx.contiguous(k_i8),
+            mx.contiguous(k_sc),
+            mx.contiguous(v_i8),
+            mx.contiguous(v_sc),
+            params,
+        ]
+    else:
+        inputs = [q_i8_buf, q_sc_buf, k_i8, k_sc, v_i8, v_sc, params]
     if use_sparse:
         assert block_ids is not None
-        inputs.append(block_ids)
+        inputs.append(mx.contiguous(block_ids) if direct_gated else block_ids)
     if use_tree:
         assert ancestors_u32 is not None
-        inputs.append(ancestors_u32)
+        inputs.append(mx.contiguous(ancestors_u32) if direct_gated else ancestors_u32)
+    if dyn_kv:
+        assert isinstance(kv_val, mx.array)
+        inputs.append(mx.contiguous(kv_val) if direct_gated else kv_val)
+    if anc_mode == "dyn":
+        assert isinstance(anc_val, mx.array)
+        inputs.append(mx.contiguous(anc_val) if direct_gated else anc_val)
+    if direct_gated:
+        assert gate is not None
+        inputs.append(gate)
 
-    split_out = ns > 1
     kern = _attend_kernel(
-        q.dtype,
+        eff_dtype,
         d,
         bm,
         use_sparse,
         use_tree,
         split_out,
         eff_mpp,
+        nontemporal_kv=eff_nt,
+        dyn_kv_len=dyn_kv,
+        kv_signed=kv_signed,
+        anc_mode=anc_mode,
+        use_gate=direct_gated,
     )
     grid = (row_tiles * ATTEND_THREADS, hkv, ns)
     tg = (ATTEND_THREADS, 1, 1)
 
     _bump("attend_calls")
     _bump("attend_mpp_calls" if eff_mpp else "attend_simd_calls")
+    if eff_nt:
+        _bump("attend_nontemporal_calls")
     if use_sparse:
         _bump("attend_sparse_calls")
     if use_tree:
         _bump("attend_tree_calls")
+    if use_gate:
+        _bump("attend_gated_calls")
 
     if not split_out:
         _bump("attend_direct_calls")
+        out_shape = (1, ql_v, hq_v, d) if use_gate else (1, hq_v, ql_v, d)
         return kern(
             inputs=inputs,
             grid=grid,
             threadgroup=tg,
-            output_shapes=[(1, hq, q_len, d)],
-            output_dtypes=[q.dtype],
+            output_shapes=[out_shape],
+            output_dtypes=[eff_dtype],
         )[0]
 
     _bump("attend_split_calls")
@@ -3574,9 +4442,10 @@ def kv_int8_nax_attend(
         part_l,
         hkv=hkv,
         gqa=gqa,
-        q_len=q_len,
+        q_len=ql_v,
         head_dim=d,
-        out_dtype=q.dtype,
+        out_dtype=eff_dtype,
+        gate=gate,
     )
 
 
@@ -3605,21 +4474,53 @@ def kv_int8_nax_attend_tokens(
     kv_len: int | mx.array | None = None,
     num_splits: int | None = None,
     use_mpp: bool | None = None,
+    anchor_pos: int | mx.array | None = None,
+    ancestors_u32: mx.array | None = None,
+    gate: mx.array | None = None,
+    nontemporal_kv: bool | None = None,
+    kv_len_bias: int = 0,
+    q_sc: mx.array | None = None,
+    out_dtype: mx.Dtype | None = None,
+    q_len: int | None = None,
+    hq: int | None = None,
+    inline_q: bool | None = None,
 ) -> mx.array:
     """Per-row sparse token-list symmetric INT8 Split-KV Flash Attention.
 
     Directly consumes QSA ``rows_gather`` token lists (``tok_idx: [S, K_sel]``
-    ``int32``, ``tok_ok: [S, K_sel]`` ``bool``, also accepting ``[1, S, K_sel]``)
-    with exact per-row mask fidelity and zero gathered K/V copies.
+    ``int32``, ``tok_ok: [S, K_sel]`` ``bool``, also accepting ``[1, S, K_sel]``,
+    including broadcast/strided views with zero copy launch) with exact per-row
+    mask fidelity and zero gathered K/V copies.
 
-    Visibility matches ``qsa_nax_split_verify`` token mode exactly: slot ``j``
-    of row ``r`` is visible iff ``tok_ok[r, j]`` is true and
-    ``0 <= tok_idx[r, j] < min(kv_len, T_cap)``. No extra causal mask is
-    applied because ``tok_ok`` already encodes the per-row causal boundary.
+    Optional ``ancestors_u32: [S] uint32`` applies tree visibility on top of
+    ``tok_ok`` for ``t >= anchor_pos`` (zero cost when ``None``). Optional
+    ``gate: [1, S, Hq, D]`` fuses exact ``sigmoid(gate)`` multiplication and
+    returns ``[1, S, Hq, D]``.
     """
-    hq, hkv, gqa, q_len, t_cap, d = _validate_kv_q_shapes(q, k_i8, k_sc, v_i8, v_sc)
-    idx_2d = _normalize_row_sel(tok_idx, q_len, "tok_idx")
-    ok_2d = _normalize_row_sel(tok_ok, q_len, "tok_ok")
+    bias = _check_not_bool_int(kv_len_bias, "kv_len_bias")
+    if not (-(1 << 31) <= bias <= (1 << 31) - 1):
+        raise ValueError(f"kv_len_bias ({bias}) out of int32 range")
+    if q_sc is None:
+        hq_v, hkv, gqa, ql_v, t_cap, d = _validate_kv_q_shapes(q, k_i8, k_sc, v_i8, v_sc)
+        eff_dtype = q.dtype
+        preq_padded_m = 0
+    else:
+        inferred_ql = q_len
+        if inferred_ql is None:
+            if isinstance(tok_idx, mx.array) and tok_idx.ndim == 2:
+                inferred_ql = int(tok_idx.shape[0])
+            elif isinstance(tok_idx, mx.array) and tok_idx.ndim == 3 and int(tok_idx.shape[0]) == 1:
+                inferred_ql = int(tok_idx.shape[1])
+        eff_hq = hq if hq is not None else (int(gate.shape[2]) if gate is not None else None)
+        eff_od = out_dtype if out_dtype is not None else (gate.dtype if gate is not None else None)
+        hq_v, hkv, gqa, ql_v, t_cap, d, preq_padded_m, eff_dtype = (
+            _validate_prequant_kv_q_shapes(
+                q, q_sc, k_i8, k_sc, v_i8, v_sc, hq=eff_hq, q_len=inferred_ql, out_dtype=eff_od
+            )
+        )
+
+    idx_2d = _normalize_row_sel(tok_idx, ql_v, "tok_idx")
+    ok_2d = _normalize_row_sel(tok_ok, ql_v, "tok_ok")
     if idx_2d.dtype != mx.int32:
         raise ValueError(f"tok_idx must be int32, got {idx_2d.dtype}")
     if ok_2d.dtype != mx.bool_:
@@ -3628,6 +4529,11 @@ def kv_int8_nax_attend_tokens(
         raise ValueError(f"tok_idx shape {idx_2d.shape} != tok_ok shape {ok_2d.shape}")
     k_sel = int(idx_2d.shape[1])
 
+    use_gate = gate is not None
+    if use_gate:
+        assert gate is not None
+        _validate_gate(gate, ql_v, hq_v, d, eff_dtype)
+
     kv_is_arr = isinstance(kv_len, mx.array)
     if kv_is_arr:
         kv_val: int | mx.array = _validate_scalar_index_array(kv_len, "kv_len")
@@ -3635,65 +4541,171 @@ def kv_int8_nax_attend_tokens(
         n_kv = t_cap if kv_len is None else _check_not_bool_int(kv_len, "kv_len")
         if not (0 <= n_kv <= t_cap):
             raise ValueError(f"kv_len ({n_kv}) must be in [0, t_cap={t_cap}]")
-        kv_val = n_kv
+        kv_val = max(0, min(n_kv + bias, t_cap)) if bias != 0 else n_kv
+
+    use_tree = ancestors_u32 is not None
+    anc_mode = "static"
+    anc_param = 0
+    anc_arr: mx.array | None = None
+    if use_tree:
+        if not isinstance(ancestors_u32, mx.array):
+            raise TypeError("ancestors_u32 must be an mx.array")
+        if ql_v > MAX_TREE_Q_LEN:
+            raise ValueError(
+                f"uint32 ancestors_u32 supports q_len <= {MAX_TREE_Q_LEN}, got {ql_v}"
+            )
+        if ancestors_u32.ndim != 1 or int(ancestors_u32.shape[0]) != ql_v:
+            raise ValueError(
+                f"ancestors_u32 must have shape ({ql_v},), got {ancestors_u32.shape}"
+            )
+        if ancestors_u32.dtype != mx.uint32:
+            raise ValueError(f"ancestors_u32 must be uint32, got {ancestors_u32.dtype}")
+        if isinstance(anchor_pos, mx.array):
+            anc_arr = _validate_scalar_index_array(anchor_pos, "anchor_pos")
+            anc_mode = "dyn"
+        elif anchor_pos is None:
+            if kv_is_arr:
+                anc_mode = "derive"
+            else:
+                anc_param = int(kv_val) - ql_v
+        else:
+            anc_param = _check_not_bool_int(anchor_pos, "anchor_pos")
+            if not (-(1 << 31) <= anc_param <= (1 << 31) - 1):
+                raise ValueError(f"anchor_pos ({anc_param}) out of int32 range")
 
     eff_scale = (1.0 / math.sqrt(float(d))) if scale is None else float(scale)
     if not math.isfinite(eff_scale):
         raise ValueError(f"scale must be finite, got {eff_scale}")
 
     geom = tok_dispatch_geometry(
-        hq=hq,
+        hq=hq_v,
         hkv=hkv,
-        q_len=q_len,
+        q_len=ql_v,
         head_dim=d,
         k_sel=k_sel,
         num_splits=num_splits,
     )
     if k_sel == 0 or t_cap == 0 or (not kv_is_arr and kv_val == 0):
-        return _empty_attend_output(q, hq, q_len, d)
+        return _empty_attend_output_gated(
+            q, hq_v, ql_v, d, out_dtype=eff_dtype, q_sc=q_sc, gate=gate
+        )
 
     _require_metal_gpu("kv_int8_nax_attend_tokens")
     eff_mpp = nax_mpp_enabled(use_mpp)
+    eff_nt = nontemporal_kv_enabled(t_cap, nontemporal_kv)
     fused_m = geom["fused_m"]
-    padded_m = geom["padded_m"]
+    padded_m = preq_padded_m if q_sc is not None else geom["padded_m"]
     ns = geom["num_splits"]
-    q_i8, q_sc = quantize_q_sym_int8(q, hkv, pad_to_multiple=1, min_padded_m=padded_m)
+    use_inline_q = (
+        False
+        if q_sc is not None
+        else (inline_q_enabled() if inline_q is None else bool(inline_q))
+    )
+    if q_sc is not None and preq_padded_m < geom["padded_m"]:
+        raise ValueError(
+            f"pre-quantized q_i8 padded_m ({preq_padded_m}) < required ({geom['padded_m']})"
+        )
 
     params = build_attend_params(
         hkv=hkv,
         gqa=gqa,
-        q_len=q_len,
+        q_len=ql_v,
         fused_m=fused_m,
         padded_m=padded_m,
-        kv_len=kv_val,
+        kv_len=0 if kv_is_arr else int(kv_val),
         t_cap=t_cap,
         num_splits=ns,
         chunk_tokens=geom["chunk_tokens"],
         causal=False,
-        anchor_pos=0,
+        anchor_pos=anc_param,
         scale=eff_scale,
         num_blocks=k_sel,
         block_size=1,
+        kv_len_bias=bias if kv_is_arr else 0,
     )
 
+    kv_signed = (kv_val.dtype == mx.int32) if kv_is_arr else True
     split_out = ns > 1
-    kern = _tok_attend_kernel(q.dtype, d, split_out, eff_mpp)
-    grid = (q_len * TOK_ATTEND_THREADS, hkv, ns)
+
+    # _tok_attend_kernel runs with strided_sel=True (ensure_row_contiguous=False)
+    # so q (inline_q), tok_idx, tok_ok, and gate avoid copy launches. Ensure all
+    # unstrided inputs (KV banks, pre-quantized Q, ancestors_u32, scalar tensors)
+    # are row-contiguous (zero-launch no-op when already contiguous).
+    k_i8_c = mx.contiguous(k_i8)
+    k_sc_c = mx.contiguous(k_sc)
+    v_i8_c = mx.contiguous(v_i8)
+    v_sc_c = mx.contiguous(v_sc)
+    if use_inline_q:
+        inputs: list[mx.array] = [q, k_i8_c, k_sc_c, v_i8_c, v_sc_c, params, idx_2d, ok_2d]
+    elif q_sc is not None:
+        inputs = [
+            mx.contiguous(q),
+            mx.contiguous(q_sc),
+            k_i8_c,
+            k_sc_c,
+            v_i8_c,
+            v_sc_c,
+            params,
+            idx_2d,
+            ok_2d,
+        ]
+    else:
+        q_i8_buf, q_sc_buf = quantize_q_sym_int8(
+            q, hkv, pad_to_multiple=1, min_padded_m=padded_m
+        )
+        inputs = [q_i8_buf, q_sc_buf, k_i8_c, k_sc_c, v_i8_c, v_sc_c, params, idx_2d, ok_2d]
+
+    if use_tree:
+        assert ancestors_u32 is not None
+        inputs.append(mx.contiguous(ancestors_u32))
+    if kv_is_arr:
+        assert isinstance(kv_val, mx.array)
+        inputs.append(mx.contiguous(kv_val))
+    if use_tree and anc_mode == "dyn":
+        assert anc_arr is not None
+        inputs.append(mx.contiguous(anc_arr))
+    if use_gate and not split_out:
+        assert gate is not None
+        inputs.append(gate)
+
+    kern = _tok_attend_kernel(
+        eff_dtype,
+        d,
+        split_out,
+        eff_mpp,
+        nontemporal_kv=eff_nt,
+        inline_q=use_inline_q,
+        strided_sel=True,
+        use_tree=use_tree,
+        dyn_kv_len=kv_is_arr,
+        kv_signed=kv_signed,
+        anc_mode=anc_mode,
+        use_gate=use_gate and not split_out,
+    )
+    grid = (ql_v * TOK_ATTEND_THREADS, hkv, ns)
     tg = (TOK_ATTEND_THREADS, 1, 1)
-    inputs = [q_i8, q_sc, k_i8, k_sc, v_i8, v_sc, params, idx_2d, ok_2d]
 
     _bump("attend_calls")
     _bump("attend_tokens_calls")
     _bump("attend_mpp_calls" if eff_mpp else "attend_simd_calls")
+    if use_inline_q:
+        _bump("attend_tokens_inline_q_calls")
+    if eff_nt:
+        _bump("attend_nontemporal_calls")
+    if use_tree:
+        _bump("attend_tree_calls")
+    if use_gate:
+        _bump("attend_gated_calls")
 
     if not split_out:
         _bump("attend_direct_calls")
+        out_shape = (1, ql_v, hq_v, d) if use_gate else (1, hq_v, ql_v, d)
         return kern(
             inputs=inputs,
             grid=grid,
             threadgroup=tg,
-            output_shapes=[(1, hq, q_len, d)],
-            output_dtypes=[q.dtype],
+            output_shapes=[out_shape],
+            output_dtypes=[eff_dtype],
         )[0]
 
     _bump("attend_split_calls")
@@ -3714,9 +4726,10 @@ def kv_int8_nax_attend_tokens(
         part_l,
         hkv=hkv,
         gqa=gqa,
-        q_len=q_len,
+        q_len=ql_v,
         head_dim=d,
-        out_dtype=q.dtype,
+        out_dtype=eff_dtype,
+        gate=gate,
     )
 
 

@@ -54,22 +54,27 @@ import mlx.core as mx
 from mtplx import nax_detect
 
 __all__ = [
+    "ENV_NDH",
+    "ENV_NONTEMPORAL",
     "ENV_SWITCH",
     "ENV_WIDE_M16",
     "HEAD_DIM",
     "MAX_GQA",
     "MAX_ROWS",
     "MIN_ROWS",
+    "NONTEMPORAL_MIN_KV",
     "NSPLIT_HIGH",
     "NSPLIT_LOW",
     "NSPLIT_WIDE",
     "RATIO",
     "available",
     "choose_n_splits",
+    "choose_ndh",
     "dispatch_geometry",
     "effective_max_rows",
     "enabled",
     "explicitly_enabled",
+    "nontemporal_kv_enabled",
     "proof_admitted",
     "qsa_nax_split_verify_blocks",
     "qsa_nax_split_verify_dense",
@@ -84,6 +89,10 @@ __all__ = [
 
 ENV_SWITCH = "MTPLX_QSA_NAX_SPLIT_VERIFY"
 ENV_WIDE_M16 = "MTPLX_QSA_NAX_SPLIT_VERIFY_M16"
+ENV_NDH = "MTPLX_QSA_NAX_SPLIT_VERIFY_NDH"
+ENV_NONTEMPORAL = "MTPLX_QSA_NAX_SPLIT_VERIFY_NT"
+NONTEMPORAL_MIN_KV = 16384
+NDH4_AUTO_MIN_KV = 8192
 _OFF_VALUES = frozenset({"0", "off", "false", "no"})
 _ON_VALUES = frozenset({"1", "on", "true", "yes"})
 
@@ -216,6 +225,64 @@ def _pack_params_2(a: int | mx.array, b: int | mx.array) -> mx.array:
     return mx.array([operator.index(a), operator.index(b)], dtype=mx.int32)
 
 
+def nontemporal_kv_enabled(capacity: int, override: Optional[bool] = None) -> bool:
+    """True when cold KV streaming loads should use ``__builtin_nontemporal_load``."""
+    if override is not None:
+        return bool(override)
+    raw = (os.environ.get(ENV_NONTEMPORAL) or "auto").strip().lower()
+    if raw in _OFF_VALUES:
+        return False
+    if raw in _ON_VALUES:
+        return True
+    return int(capacity) >= NONTEMPORAL_MIN_KV
+
+
+def choose_ndh(
+    *,
+    capacity: int = 0,
+    gqa: int = 8,
+    ndh: Optional[int] = None,
+) -> int:
+    """Head-dim split factor per threadgroup: ``2`` (64 thr, 128 dims/SG) or ``4`` (128 thr, 64 dims/SG).
+
+    ``MTPLX_QSA_NAX_SPLIT_VERIFY_NDH`` overrides with ``2`` or ``4``; ``auto``
+    defaults to ``4`` for long-context 27B/35B banks (``capacity >= 8192``) and
+    ``2`` on shorter caches.
+    """
+    if ndh is not None:
+        v = int(ndh)
+        if v not in (2, 4):
+            raise ValueError(f"ndh must be 2 or 4, got {v}")
+        return v
+    raw = (os.environ.get(ENV_NDH) or "auto").strip().lower()
+    if raw == "2":
+        return 2
+    if raw == "4":
+        return 4
+    _ = gqa
+    return 4 if int(capacity) >= NDH4_AUTO_MIN_KV else 2
+
+
+def _pack_params_3(a: int | mx.array, b: int | mx.array, c: int | mx.array) -> mx.array:
+    if isinstance(a, mx.array) or isinstance(b, mx.array) or isinstance(c, mx.array):
+        pa = a.astype(mx.int32).reshape((1,)) if isinstance(a, mx.array) else mx.array([operator.index(a)], dtype=mx.int32)
+        pb = b.astype(mx.int32).reshape((1,)) if isinstance(b, mx.array) else mx.array([operator.index(b)], dtype=mx.int32)
+        pc = c.astype(mx.int32).reshape((1,)) if isinstance(c, mx.array) else mx.array([operator.index(c)], dtype=mx.int32)
+        return mx.concatenate([pa, pb, pc], axis=0)
+    return mx.array([operator.index(a), operator.index(b), operator.index(c)], dtype=mx.int32)
+
+
+def _validate_ancestors_u32(ancestors_u32: mx.array, rows: int) -> None:
+    if not isinstance(ancestors_u32, mx.array):
+        raise TypeError("ancestors_u32 must be an mx.array")
+    if rows > 32:
+        raise ValueError(f"uint32 ancestors_u32 supports rows <= 32, got {rows}")
+    if ancestors_u32.ndim != 1 or int(ancestors_u32.shape[0]) != rows:
+        raise ValueError(f"ancestors_u32 must have shape ({rows},), got {tuple(ancestors_u32.shape)}")
+    if ancestors_u32.dtype != mx.uint32:
+        raise ValueError(f"ancestors_u32 must be uint32, got {ancestors_u32.dtype}")
+
+
 def dispatch_geometry(
     *,
     heads: int,
@@ -225,6 +292,7 @@ def dispatch_geometry(
     head_dim: int = HEAD_DIM,
     ratio: int = RATIO,
     n_splits: Optional[int] = None,
+    ndh: int = 2,
 ) -> dict[str, Any]:
     """Pure-arithmetic dispatch geometry & TG memory audit (zero GPU work)."""
     h = int(heads)
@@ -233,6 +301,8 @@ def dispatch_geometry(
     d = int(head_dim)
     gqa = h // max(1, hkv)
     ns = choose_n_splits(s, n_splits=n_splits)
+    n_dh = choose_ndh(ndh=ndh)
+    p1_threads = 32 * n_dh
     nsteps = (int(selected_blocks) + 7) // 8 + 1
     return {
         "heads": h,
@@ -242,13 +312,14 @@ def dispatch_geometry(
         "head_dim": d,
         "ratio": int(ratio),
         "n_splits": ns,
-        "pass1_threads": _PASS1_THREADS,
+        "ndh": n_dh,
+        "pass1_threads": p1_threads,
         "pass2_threads": _PASS2_THREADS,
         "pass1_tgs": (s, hkv, ns),
         "pass1_total_tgs": s * hkv * ns,
         "pass2_tgs": (1, h * s, 1),
         "pass2_total_tgs": h * s,
-        "pass1_tg_bytes": 2 * 8 * 32 * 4,  # 2,048 B compact cross-sg exchange
+        "pass1_tg_bytes": (2 * 8 * 32 * 4) if n_dh == 2 else (2 * n_dh * 16 * 32 * 4),
         "n_steps": nsteps,
         "pacc_bytes_f32": h * s * ns * d * 4,
         "pml_bytes_f32": h * s * ns * 2 * 4,
@@ -393,7 +464,23 @@ _PASS1_HEADER = """
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 
+#ifndef QSV_NDH
+#define QSV_NDH 2
+#endif
+#ifndef QSV_USE_TREE
+#define QSV_USE_TREE 0
+#endif
+#ifndef QSV_NT_KV
+#define QSV_NT_KV false
+#endif
+
 #define QSV_UNROLL _Pragma("clang loop unroll(full)")
+
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 310) && defined(__has_builtin)
+#if __has_builtin(__builtin_nontemporal_load)
+#define QSV_HAS_NT 1
+#endif
+#endif
 
 inline short2 qsv_lane_coord(ushort lane) {
     const short q = short(lane >> 2);
@@ -417,9 +504,15 @@ inline bool qsv_is_16b_aligned(const constant E* ptr) {
     return (reinterpret_cast<size_t>(ptr) & 15u) == 0u;
 }
 
-template <typename E>
+template <typename E, bool NT = false>
 inline QsvVec8<E> qsv_load16b(const device E* p) {
+#if defined(QSV_HAS_NT)
+    const uint4 raw = NT
+        ? __builtin_nontemporal_load(reinterpret_cast<const device uint4*>(p))
+        : *reinterpret_cast<const device uint4*>(p);
+#else
     const uint4 raw = *reinterpret_cast<const device uint4*>(p);
+#endif
     QsvVec8<E> out;
     const vec<E, 4> lo = as_type<vec<E, 4>>(raw.xy);
     const vec<E, 4> hi = as_type<vec<E, 4>>(raw.zw);
@@ -430,7 +523,7 @@ inline QsvVec8<E> qsv_load16b(const device E* p) {
     return out;
 }
 
-template <typename E>
+template <typename E, bool NT = false>
 inline QsvVec8<E> qsv_load16b(const constant E* p) {
     const uint4 raw = *reinterpret_cast<const constant uint4*>(p);
     QsvVec8<E> out;
@@ -443,10 +536,10 @@ inline QsvVec8<E> qsv_load16b(const constant E* p) {
     return out;
 }
 
-template <typename E, typename Ptr>
+template <typename E, bool NT = false, typename Ptr>
 inline QsvVec8<E> qsv_load8(Ptr base, size_t at, size_t d_stride, bool vec16) {
     if (vec16) {
-        return qsv_load16b<E>(base + at);
+        return qsv_load16b<E, NT>(base + at);
     }
     QsvVec8<E> out;
     if (d_stride == 1u) {
@@ -460,6 +553,18 @@ inline QsvVec8<E> qsv_load8(Ptr base, size_t at, size_t d_stride, bool vec16) {
     }
     return out;
 }
+
+#if QSV_USE_TREE
+#define QSV_APPLY_TREE_MASK(_OK, _TOK)                                                  \\
+    if ((_OK) && (_TOK) >= tree_anchor) {                                               \\
+        const uint _rel = uint((_TOK) - tree_anchor);                                   \\
+        if (_rel >= uint(rows) || _rel >= 32u || (((tree_anc >> _rel) & 1u) == 0u)) {   \\
+            (_OK) = false;                                                              \\
+        }                                                                               \\
+    }
+#else
+#define QSV_APPLY_TREE_MASK(_OK, _TOK)
+#endif
 
 #define QSV_RESOLVE_STEP(ST, OUT_MASK, OUT_TOK)                                         \\
     {                                                                                   \\
@@ -507,6 +612,7 @@ inline QsvVec8<E> qsv_load8(Ptr base, size_t at, size_t d_stride, bool vec16) {
                 _tok = _t;                                                              \\
             }                                                                           \\
         }                                                                               \\
+        QSV_APPLY_TREE_MASK(_ok, _tok)                                                  \\
         const uint _bm = uint(simd_vote::vote_t(simd_ballot(_ok)));                     \\
         (OUT_MASK) = _bm;                                                               \\
         if (_bm != 0u) {                                                                \\
@@ -520,8 +626,8 @@ inline QsvVec8<E> qsv_load8(Ptr base, size_t at, size_t d_stride, bool vec16) {
 #define QSV_PV_GROUP(GRP, DEST)                                                         \\
     {                                                                                   \\
         const size_t _goff = size_t((GRP) * 32) * v_d_st;                               \\
-        const QsvVec8<T> _v0 = qsv_load8<T>(v_lane, v_at0 + _goff, v_d_st, v_vec16);    \\
-        const QsvVec8<T> _v1 = qsv_load8<T>(v_lane, v_at1 + _goff, v_d_st, v_vec16);    \\
+        const QsvVec8<T> _v0 = qsv_load8<T, QSV_NT_KV>(v_lane, v_at0 + _goff, v_d_st, v_vec16); \\
+        const QsvVec8<T> _v1 = qsv_load8<T, QSV_NT_KV>(v_lane, v_at1 + _goff, v_d_st, v_vec16); \\
         QSV_UNROLL for (short _e = 0; _e < 8; ++_e) {                                   \\
             const short _at = (_e >> 2) * 8 + (_e & 3);                                 \\
             pv_b[_at] = _v0.e[_e];                                                      \\
@@ -533,8 +639,8 @@ inline QsvVec8<E> qsv_load8(Ptr base, size_t at, size_t d_stride, bool vec16) {
         }                                                                               \\
         mm_pv.run(pv_a, pv_b, DEST);                                                    \\
         if (has_hi_half) {                                                              \\
-            const QsvVec8<T> _v2 = qsv_load8<T>(v_lane, v_at2 + _goff, v_d_st, v_vec16); \\
-            const QsvVec8<T> _v3 = qsv_load8<T>(v_lane, v_at3 + _goff, v_d_st, v_vec16); \\
+            const QsvVec8<T> _v2 = qsv_load8<T, QSV_NT_KV>(v_lane, v_at2 + _goff, v_d_st, v_vec16); \\
+            const QsvVec8<T> _v3 = qsv_load8<T, QSV_NT_KV>(v_lane, v_at3 + _goff, v_d_st, v_vec16); \\
             QSV_UNROLL for (short _e = 0; _e < 8; ++_e) {                               \\
                 const short _at = (_e >> 2) * 8 + (_e & 3);                             \\
                 pv_b[_at] = _v2.e[_e];                                                  \\
@@ -571,14 +677,15 @@ inline QsvVec8<E> qsv_load8(Ptr base, size_t at, size_t d_stride, bool vec16) {
 
 _PASS1_SOURCE = r"""
     constexpr int D = 256;
-    constexpr int HALF_D = 128;
-    constexpr int QK_ITERS = 4;  // 4 * 32 = 128 dims per simdgroup
+    constexpr int PART_D = D / QSV_NDH;       // 128 (NDH=2) or 64 (NDH=4)
+    constexpr int QK_ITERS = PART_D / 32;     // 4 (NDH=2) or 2 (NDH=4)
+    constexpr int NGROUPS = PART_D / 32;      // 4 (NDH=2) or 2 (NDH=4)
 
-    // Grid layout: (S * 64, KVH, NSPLIT) with TG = (64, 1, 1).
+    // Grid layout: (S * (32 * QSV_NDH), KVH, NSPLIT) with TG = (32 * QSV_NDH, 1, 1).
     const uint tid = thread_position_in_threadgroup.x;
-    const uint dh = tid >> 5;           // 0 or 1: 128-dim half owned
+    const uint dh = tid >> 5;                 // 0..QSV_NDH-1
     const ushort lane = ushort(tid & 31u);
-    const int half_base = int(dh) * HALF_D;
+    const int part_base_d = int(dh) * PART_D;
 
     const int row = int(threadgroup_position_in_grid.x);
     const int kvh = int(threadgroup_position_in_grid.y);
@@ -599,12 +706,21 @@ _PASS1_SOURCE = r"""
     int num_blk_steps = 0;
     int dense_valid_end = 0;
     int nsteps = 0;
+#if QSV_USE_TREE
+    int tree_anchor = 0;
+    const uint tree_anc = (row < rows) ? ancestors_u32[size_t(row) * size_t(ancestors_u32_strides[0])] : 0u;
+#endif
 
     if constexpr (MODE == 0) {
         sel_len = int(idx_buf_shape[1]);
         const int pos_start = int(params[0]);
         total_toks = int(params[1]);
+#if QSV_USE_TREE
+        tree_anchor = int(params[2]);
+        const int qpos = pos_start + rows - 1;
+#else
         const int qpos = pos_start + row;
+#endif
         complete_blocks = (qpos >= 0) ? ((qpos + 1) / 4) : 0;
         tail_start = complete_blocks * 4;
         tail_count = metal::max(0, metal::min(qpos + 1, total_toks) - tail_start);
@@ -612,11 +728,19 @@ _PASS1_SOURCE = r"""
         nsteps = num_blk_steps + (tail_count > 0 ? 1 : 0);
     } else if constexpr (MODE == 1) {
         sel_len = int(idx_buf_shape[1]);
+#if QSV_USE_TREE
+        tree_anchor = int(params[0]);
+#endif
         nsteps = (sel_len + 31) / 32;
     } else {
         const int kv_len = metal::min(int(params[0]), cap);
+#if QSV_USE_TREE
+        tree_anchor = (int(params[1]) != 0) ? int(params[2]) : (kv_len - rows);
+        dense_valid_end = metal::max(0, kv_len);
+#else
         const int q_max_t = kv_len - rows + row;
         dense_valid_end = (q_max_t < 0) ? 0 : metal::min(q_max_t + 1, kv_len);
+#endif
         nsteps = (dense_valid_end + 31) / 32;
     }
 
@@ -634,8 +758,8 @@ _PASS1_SOURCE = r"""
                 pml[ml_slot * 2u + 0u] = -INFINITY;
                 pml[ml_slot * 2u + 1u] = 0.0f;
             }
-            const size_t part_base = ml_slot * size_t(D) + size_t(half_base) + size_t(2 * int(sc.x));
-            QSV_UNROLL for (int g = 0; g < 4; ++g) {
+            const size_t part_base = ml_slot * size_t(D) + size_t(part_base_d) + size_t(2 * int(sc.x));
+            QSV_UNROLL for (int g = 0; g < NGROUPS; ++g) {
                 device float* dst = pacc + part_base + size_t(g * 32);
                 *reinterpret_cast<device float4*>(dst) = float4(0.0f);
                 *reinterpret_cast<device float4*>(dst + 4) = float4(0.0f);
@@ -667,17 +791,21 @@ _PASS1_SOURCE = r"""
     auto out_1 = mm_pv.get_destination_cooperative_tensor<
         metal::remove_addrspace_t<decltype(pv_a)>,
         metal::remove_addrspace_t<decltype(pv_b)>, float>();
+#if QSV_NDH == 2
     auto out_2 = mm_pv.get_destination_cooperative_tensor<
         metal::remove_addrspace_t<decltype(pv_a)>,
         metal::remove_addrspace_t<decltype(pv_b)>, float>();
     auto out_3 = mm_pv.get_destination_cooperative_tensor<
         metal::remove_addrspace_t<decltype(pv_a)>,
         metal::remove_addrspace_t<decltype(pv_b)>, float>();
+#endif
     QSV_UNROLL for (short e = 0; e < 16; ++e) {
         out_0[e] = 0.0f;
         out_1[e] = 0.0f;
+#if QSV_NDH == 2
         out_2[e] = 0.0f;
         out_3[e] = 0.0f;
+#endif
     }
 
     const size_t q_d_st = size_t(q_strides[3]);
@@ -699,7 +827,7 @@ _PASS1_SOURCE = r"""
         && ((v_r_st & 7u) == 0u)
         && qsv_is_16b_aligned(v);
 
-    const int lane_dim = half_base + 2 * int(sc.x);
+    const int lane_dim = part_base_d + 2 * int(sc.x);
     auto k_lane = k + size_t(kvh) * size_t(k_strides[1]) + size_t(lane_dim) * k_d_st;
     auto v_lane = v + size_t(kvh) * size_t(v_strides[1]) + size_t(lane_dim) * v_d_st;
 
@@ -731,8 +859,14 @@ _PASS1_SOURCE = r"""
     const size_t id_st = (MODE < 2) ? size_t(idx_buf_strides[1]) : 0u;
     const size_t ok_st = (MODE < 2) ? size_t(idx_valid_strides[1]) : 0u;
 
-    // Compact 2,048 B cross-simdgroup score exchange (one 16-key half at a time).
+#if QSV_NDH == 2
+    // Compact 2,048 B cross-simdgroup score exchange (preserves max TG residency).
     threadgroup float xchg[2][8 * 32];
+#else
+    // Double-buffered 16 KiB cross-simdgroup score exchange: 1 barrier per 32-key tile.
+    threadgroup float xchg[2][QSV_NDH][16 * 32];
+    uint xchg_par = 0u;
+#endif
 
     float row_max[2] = {-INFINITY, -INFINITY};
     float row_sum[2] = {0.0f, 0.0f};
@@ -782,10 +916,10 @@ _PASS1_SOURCE = r"""
                 qk_a[e] = q_frag[it][e];
             }
             const size_t d_off = size_t(it * 32) * k_d_st;
-            const QsvVec8<T> l0 = qsv_load8<T>(k_lane, k_at0 + d_off, k_d_st, k_vec16);
-            const QsvVec8<T> l1 = qsv_load8<T>(k_lane, k_at1 + d_off, k_d_st, k_vec16);
-            const QsvVec8<T> l2 = qsv_load8<T>(k_lane, k_at2 + d_off, k_d_st, k_vec16);
-            const QsvVec8<T> l3 = qsv_load8<T>(k_lane, k_at3 + d_off, k_d_st, k_vec16);
+            const QsvVec8<T> l0 = qsv_load8<T, QSV_NT_KV>(k_lane, k_at0 + d_off, k_d_st, k_vec16);
+            const QsvVec8<T> l1 = qsv_load8<T, QSV_NT_KV>(k_lane, k_at1 + d_off, k_d_st, k_vec16);
+            const QsvVec8<T> l2 = qsv_load8<T, QSV_NT_KV>(k_lane, k_at2 + d_off, k_d_st, k_vec16);
+            const QsvVec8<T> l3 = qsv_load8<T, QSV_NT_KV>(k_lane, k_at3 + d_off, k_d_st, k_vec16);
             QSV_UNROLL for (short e = 0; e < 8; ++e) {
                 const short dst_base = (e >> 2) * 16 + (e & 3);
                 qk_b[dst_base + 0] = l0.e[e];
@@ -796,9 +930,9 @@ _PASS1_SOURCE = r"""
             mm_qk.run(qk_a, qk_b, qk_c);
         }
 
-        // Cross-simdgroup partial score sum via 2,048 B exchange (16 keys at a time).
         const bool has_hi_half = ((tile_mask >> 16u) != 0u);
         float scores[16];
+#if QSV_NDH == 2
         const uint my_off = uint(lane) * 8u;
         const uint other = 1u - dh;
         QSV_UNROLL for (short e = 0; e < 8; ++e) {
@@ -823,6 +957,32 @@ _PASS1_SOURCE = r"""
                 scores[8 + e] = -INFINITY;
             }
         }
+#else
+        const uint my_off = uint(lane) * 16u;
+        threadgroup float* my_xchg = &xchg[xchg_par][dh][my_off];
+        QSV_UNROLL for (short q4 = 0; q4 < 4; ++q4) {
+            *reinterpret_cast<threadgroup float4*>(my_xchg + uint(q4) * 4u) = float4(
+                qk_c[q4 * 4 + 0], qk_c[q4 * 4 + 1], qk_c[q4 * 4 + 2], qk_c[q4 * 4 + 3]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Deterministic ascending sum across od=0..QSV_NDH-1 so every SG observes identical bits.
+        QSV_UNROLL for (short q4 = 0; q4 < 4; ++q4) {
+            float4 acc4 = *reinterpret_cast<const threadgroup float4*>(&xchg[xchg_par][0][my_off + uint(q4) * 4u]);
+            QSV_UNROLL for (uint od = 1u; od < uint(QSV_NDH); ++od) {
+                acc4 += *reinterpret_cast<const threadgroup float4*>(&xchg[xchg_par][od][my_off + uint(q4) * 4u]);
+            }
+            scores[q4 * 4 + 0] = acc4.x;
+            scores[q4 * 4 + 1] = acc4.y;
+            scores[q4 * 4 + 2] = acc4.z;
+            scores[q4 * 4 + 3] = acc4.w;
+        }
+        if (!has_hi_half) {
+            QSV_UNROLL for (short e = 0; e < 8; ++e) {
+                scores[8 + e] = -INFINITY;
+            }
+        }
+        xchg_par ^= 1u;
+#endif
 
         // Online base-2 FP32 softmax with NaN-safe empty/masked guard.
         float probs[16];
@@ -883,8 +1043,10 @@ _PASS1_SOURCE = r"""
         if (simd_any(factor[0] != 1.0f || factor[1] != 1.0f)) {
             QSV_RESCALE(out_0)
             QSV_RESCALE(out_1)
+#if QSV_NDH == 2
             QSV_RESCALE(out_2)
             QSV_RESCALE(out_3)
+#endif
         }
 
         // Two-term FP16 (hi + lo) probability split packed into a single 16x32x32 NAX PV op.
@@ -898,8 +1060,10 @@ _PASS1_SOURCE = r"""
 
         QSV_PV_GROUP(0, out_0)
         QSV_PV_GROUP(1, out_1)
+#if QSV_NDH == 2
         QSV_PV_GROUP(2, out_2)
         QSV_PV_GROUP(3, out_3)
+#endif
     }
 
     // Store unnormalized FP32 partials [H, S, NSPLIT, 256] and stats [H, S, NSPLIT, 2].
@@ -913,11 +1077,13 @@ _PASS1_SOURCE = r"""
             pml[ml_slot * 2u + 0u] = row_max[rp];
             pml[ml_slot * 2u + 1u] = row_sum[rp];
         }
-        const size_t part_base = ml_slot * size_t(D) + size_t(half_base);
+        const size_t part_base = ml_slot * size_t(D) + size_t(part_base_d);
         QSV_STORE_PART(0, out_0)
         QSV_STORE_PART(1, out_1)
+#if QSV_NDH == 2
         QSV_STORE_PART(2, out_2)
         QSV_STORE_PART(3, out_3)
+#endif
     }
 """
 
@@ -1010,13 +1176,28 @@ _MERGE_GATED_SOURCE = r"""
 """
 
 
-@lru_cache(maxsize=1)
-def _pass1_kernel():
+@lru_cache(maxsize=16)
+def _pass1_kernel(ndh: int = 2, use_tree: bool = False, nt_kv: bool = False):
+    inputs = ["q", "k", "v", "idx_buf", "idx_valid", "params"]
+    if use_tree:
+        inputs.append("ancestors_u32")
+    suffix = ""
+    if ndh != 2:
+        suffix += f"_ndh{ndh}"
+    if use_tree:
+        suffix += "_tree"
+    if nt_kv:
+        suffix += "_nt"
+    defs = (
+        f"#define QSV_NDH {int(ndh)}\n"
+        f"#define QSV_USE_TREE {1 if use_tree else 0}\n"
+        f"#define QSV_NT_KV {'true' if nt_kv else 'false'}\n"
+    )
     return mx.fast.metal_kernel(
-        name="mtplx_qsa_nax_split_verify_p1",
-        input_names=["q", "k", "v", "idx_buf", "idx_valid", "params"],
+        name=f"mtplx_qsa_nax_split_verify_p1{suffix}",
+        input_names=inputs,
         output_names=["pacc", "pml"],
-        header=_PASS1_HEADER,
+        header=defs + _PASS1_HEADER,
         source=_PASS1_SOURCE,
         ensure_row_contiguous=False,
     )
@@ -1084,13 +1265,25 @@ def _run_pass1(
     mode: int,
     scale: float,
     n_splits: int,
+    ndh: Optional[int] = None,
+    nontemporal_kv: Optional[bool] = None,
+    ancestors_u32: Optional[mx.array] = None,
 ) -> tuple[mx.array, mx.array]:
     _, hq, rows, _ = (int(x) for x in q.shape)
     hkv = int(k.shape[1])
+    cap = int(k.shape[2])
     gqa = hq // hkv
+    eff_ndh = choose_ndh(capacity=cap, gqa=gqa, ndh=ndh)
+    eff_nt = nontemporal_kv_enabled(cap, nontemporal_kv)
+    use_tree = ancestors_u32 is not None
+    p1_threads = 32 * eff_ndh
     scale_log2_bits = _f32_bits(float(scale) * _LOG2E)
-    pacc, pml = _pass1_kernel()(
-        inputs=[q, k, v, idx_2d, ok_2d, params],
+    inputs: list[mx.array] = [q, k, v, idx_2d, ok_2d, params]
+    if use_tree:
+        assert ancestors_u32 is not None
+        inputs.append(ancestors_u32)
+    pacc, pml = _pass1_kernel(eff_ndh, use_tree, eff_nt)(
+        inputs=inputs,
         template=[
             ("T", q.dtype),
             ("GQA", gqa),
@@ -1098,8 +1291,8 @@ def _run_pass1(
             ("NSPLIT", int(n_splits)),
             ("SCALE_LOG2_BITS", scale_log2_bits),
         ],
-        grid=(rows * _PASS1_THREADS, hkv, int(n_splits)),
-        threadgroup=(_PASS1_THREADS, 1, 1),
+        grid=(rows * p1_threads, hkv, int(n_splits)),
+        threadgroup=(p1_threads, 1, 1),
         output_shapes=[
             (hq, rows, int(n_splits), HEAD_DIM),
             (hq, rows, int(n_splits), 2),
@@ -1119,10 +1312,16 @@ def qsa_nax_split_verify_tokens(
     scale: float,
     n_splits: Optional[int] = None,
     output_dtype: Optional[mx.Dtype] = None,
+    ndh: Optional[int] = None,
+    nontemporal_kv: Optional[bool] = None,
+    ancestors_u32: Optional[mx.array] = None,
+    anchor_pos: Optional[int | mx.array] = None,
 ) -> mx.array:
     """Split-K M5 NAX sparse verify attention over ``token_idx`` / ``token_ok``.
 
     Returns ``[1, Hq, S, 256]`` in ``output_dtype`` (default ``q.dtype``).
+    When ``ancestors_u32: [S] uint32`` is provided, keys with ``t >= anchor_pos``
+    require bit ``(t - anchor_pos)`` of ``ancestors_u32[row]`` set.
     """
     _require_nax("qsa_nax_split_verify_tokens")
     if not math.isfinite(float(scale)) or float(scale) <= 0.0:
@@ -1136,13 +1335,21 @@ def qsa_nax_split_verify_tokens(
     out_dt = q.dtype if output_dtype is None else output_dtype
     if out_dt not in _OUT_DTYPES:
         raise TypeError(f"unsupported output_dtype {out_dt}")
+    if ancestors_u32 is not None:
+        _validate_ancestors_u32(ancestors_u32, rows)
+        if anchor_pos is None:
+            raise ValueError("anchor_pos is required when ancestors_u32 is provided")
+        params = _pack_params_2(anchor_pos, 0)
+    else:
+        params = _pack_params_2(0, 0)
     idx_2d = _normalize_2d_sel(token_idx, rows, "token_idx").astype(mx.int32)
     ok_2d = _normalize_2d_sel(token_ok, rows, "token_ok").astype(mx.bool_)
     ns = choose_n_splits(rows, n_splits=n_splits)
 
     pacc, pml = _run_pass1(
-        q, k, v, idx_2d, ok_2d, _pack_params_2(0, 0),
+        q, k, v, idx_2d, ok_2d, params,
         mode=1, scale=scale, n_splits=ns,
+        ndh=ndh, nontemporal_kv=nontemporal_kv, ancestors_u32=ancestors_u32,
     )
     (out,) = _merge_plain_kernel()(
         inputs=[pacc, pml],
@@ -1169,6 +1376,10 @@ def qsa_nax_split_verify_blocks(
     compress_ratio: int = RATIO,
     n_splits: Optional[int] = None,
     output_dtype: Optional[mx.Dtype] = None,
+    ndh: Optional[int] = None,
+    nontemporal_kv: Optional[bool] = None,
+    ancestors_u32: Optional[mx.array] = None,
+    anchor_pos: Optional[int | mx.array] = None,
 ) -> mx.array:
     """Split-K M5 NAX sparse verify attention over 4-token block selections + causal tail.
 
@@ -1188,13 +1399,20 @@ def qsa_nax_split_verify_blocks(
     out_dt = q.dtype if output_dtype is None else output_dtype
     if out_dt not in _OUT_DTYPES:
         raise TypeError(f"unsupported output_dtype {out_dt}")
+    if ancestors_u32 is not None:
+        _validate_ancestors_u32(ancestors_u32, rows)
+        eff_anc = pos_start if anchor_pos is None else anchor_pos
+        params = _pack_params_3(pos_start, total_tokens, eff_anc)
+    else:
+        params = _pack_params_2(pos_start, total_tokens)
     ids_2d = _normalize_2d_sel(block_ids, rows, "block_ids").astype(mx.int32)
     val_2d = _normalize_2d_sel(block_valid, rows, "block_valid").astype(mx.bool_)
     ns = choose_n_splits(rows, n_splits=n_splits)
 
     pacc, pml = _run_pass1(
-        q, k, v, ids_2d, val_2d, _pack_params_2(pos_start, total_tokens),
+        q, k, v, ids_2d, val_2d, params,
         mode=0, scale=scale, n_splits=ns,
+        ndh=ndh, nontemporal_kv=nontemporal_kv, ancestors_u32=ancestors_u32,
     )
     (out,) = _merge_plain_kernel()(
         inputs=[pacc, pml],
@@ -1218,6 +1436,10 @@ def qsa_nax_split_verify_dense(
     kv_len: Optional[int | mx.array] = None,
     n_splits: Optional[int] = None,
     gate_table: Optional[mx.array] = None,
+    ndh: Optional[int] = None,
+    nontemporal_kv: Optional[bool] = None,
+    ancestors_u32: Optional[mx.array] = None,
+    anchor_pos: Optional[int | mx.array] = None,
 ) -> mx.array:
     """Split-K M5 NAX dense causal verify attention + exact ``sigmoid(gate)`` -> ``[1, S, Hq*256]``."""
     _require_nax("qsa_nax_split_verify_dense")
@@ -1240,11 +1462,20 @@ def qsa_nax_split_verify_dense(
                 f"gate_table must be (65536,) {dtype}, got {tuple(gate_table.shape)} {gate_table.dtype}"
             )
     kv_val = cap if kv_len is None else kv_len
+    if ancestors_u32 is not None:
+        _validate_ancestors_u32(ancestors_u32, rows)
+        if anchor_pos is None:
+            params = _pack_params_3(kv_val, 0, 0)
+        else:
+            params = _pack_params_3(kv_val, 1, anchor_pos)
+    else:
+        params = _pack_params_2(kv_val, 0)
     ns = choose_n_splits(rows, n_splits=n_splits)
 
     pacc, pml = _run_pass1(
-        q, k, v, _dummy_i32_2d(), _dummy_bool_2d(), _pack_params_2(kv_val, 0),
+        q, k, v, _dummy_i32_2d(), _dummy_bool_2d(), params,
         mode=2, scale=scale, n_splits=ns,
+        ndh=ndh, nontemporal_kv=nontemporal_kv, ancestors_u32=ancestors_u32,
     )
     m_inputs = [pacc, pml, gate_4d, gate_table] if has_table else [pacc, pml, gate_4d]
     (out,) = _merge_gated_kernel(has_table)(
