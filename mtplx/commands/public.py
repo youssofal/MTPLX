@@ -11562,6 +11562,13 @@ def _serve_dry_run_env_delta(env: dict[str, str]) -> dict[str, str]:
     return delta
 
 
+def _normalize_ngram_table_public(raw: Any) -> str:
+    """Normalize ``--ngram-table`` (including ``ram`` -> ``gpu`` alias); keep ``auto`` default."""
+    from mtplx.profiles import normalize_ngram_table_mode
+
+    return normalize_ngram_table_mode(None if raw is None else str(raw))
+
+
 def _serve_dry_run_payload(
     args: Any,
     *,
@@ -11595,7 +11602,7 @@ def _serve_dry_run_payload(
         "overdrive_mode": str(overdrive_mode or "off"),
         "speculation": str(speculation or "auto"),
         "attention_quant": str(attention_quant or "auto"),
-        "ngram_table": str(ngram_table or "auto"),
+        "ngram_table": _normalize_ngram_table_public(ngram_table),
         "generation_mode": str(generation_mode),
         "depth": int(getattr(args, "depth", 3)),
         "argv": argv,
@@ -13277,7 +13284,13 @@ def _cmd_serve_public_impl(args: Any) -> int:
         def _emit(line: str) -> None:
             _safe_serve_watchdog_log(line)
 
-        max_session = MaxSession(log=_emit)
+        # When Overdrive is enabled for the child server, OverdriveGovernor owns
+        # the 60s manual fan re-assert loop; suspend MaxSession's loop to avoid
+        # paired duplicate thermalforge max commands every minute (D1 defect #4).
+        max_session = MaxSession(
+            log=_emit,
+            reassert_suspended=(overdrive_mode != "off"),
+        )
         max_verified = max_session.start()
         if not max_verified:
             verified = max_session.thermal.get("verified") or {}
@@ -13563,6 +13576,16 @@ class _MaxIdleWatchdog:
                 payload = _http_json(self.url, timeout=2.0)
             if not payload.get("ok"):
                 continue
+            od_payload = payload.get("overdrive")
+            od_owns_fans = bool(
+                isinstance(od_payload, dict)
+                and str(od_payload.get("mode") or "off").strip().lower() != "off"
+                and bool(od_payload.get("supported"))
+            )
+            if od_owns_fans:
+                self._set_reassert_suspended(True)
+            elif isinstance(od_payload, dict) and self._is_max:
+                self._set_reassert_suspended(False)
             current = int(payload.get("requests_completed") or 0)
             started_at = float(payload.get("last_request_started_at") or 0.0)
             active_requests = int(
@@ -13580,7 +13603,8 @@ class _MaxIdleWatchdog:
                 last_started_at = started_at
                 if not self._is_max:
                     set_thermal_profile("performance")
-                    self._set_reassert_suspended(False)
+                    if not od_owns_fans:
+                        self._set_reassert_suspended(False)
                     self._is_max = True
                 continue
             if started_at and started_at != last_started_at:
@@ -13588,7 +13612,8 @@ class _MaxIdleWatchdog:
                 last_active = now
                 if not self._is_max:
                     set_thermal_profile("performance")
-                    self._set_reassert_suspended(False)
+                    if not od_owns_fans:
+                        self._set_reassert_suspended(False)
                     self._is_max = True
                 continue
             if current != last_completed:
@@ -13596,14 +13621,16 @@ class _MaxIdleWatchdog:
                 last_active = now
                 if not self._is_max:
                     set_thermal_profile("performance")
-                    self._set_reassert_suspended(False)
+                    if not od_owns_fans:
+                        self._set_reassert_suspended(False)
                     self._is_max = True
                 continue
             if (now - last_active) >= self.idle_seconds and self._is_max:
                 self._set_reassert_suspended(True)
                 res = set_thermal_profile("silent")
                 if isinstance(res, dict) and res.get("external_fan_lock"):
-                    self._set_reassert_suspended(False)
+                    if not od_owns_fans:
+                        self._set_reassert_suspended(False)
                 else:
                     self._is_max = False
 
@@ -15109,7 +15136,7 @@ def _batching_command_suffix(
     attention_quant = str(getattr(args, "attention_quant", "auto") or "auto")
     if attention_quant != "auto":
         parts.extend(["--attention-quant", shlex.quote(attention_quant)])
-    ngram_table = str(getattr(args, "ngram_table", "auto") or "auto")
+    ngram_table = _normalize_ngram_table_public(getattr(args, "ngram_table", "auto"))
     if ngram_table != "auto":
         parts.extend(["--ngram-table", shlex.quote(ngram_table)])
     if getattr(args, "precision", None):
@@ -19167,7 +19194,7 @@ def _cmd_quickstart_public_impl(args: Any) -> int:
             "overdrive_mode": overdrive_mode,
             "speculation": str(getattr(args, "speculation", "auto") or "auto"),
             "attention_quant": str(getattr(args, "attention_quant", "auto") or "auto"),
-            "ngram_table": str(getattr(args, "ngram_table", "auto") or "auto"),
+            "ngram_table": _normalize_ngram_table_public(getattr(args, "ngram_table", "auto")),
             "download_if_missing": download,
             "window": _start_window_preview(dry_run_inspection, args=args, target=target),
             "default_model_selection": default_selection,

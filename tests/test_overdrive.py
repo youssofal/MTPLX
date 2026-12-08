@@ -26,12 +26,13 @@ from mtplx.overdrive import (
     CHASSIS_UNKNOWN,
     CONTROL_MODE_TELEMETRY_ONLY,
     CONTROL_MODE_THERMAL_HEADROOM,
+    GUARD_STATE_ACTIVE,
     GUARD_STATE_CHOICES,
+    GUARD_STATE_CLTM_CLAMPED,
     GUARD_STATE_EMERGENCY_RELEASED,
     GUARD_STATE_INACTIVE,
     GUARD_STATE_NORMAL,
-    GUARD_STATE_STEP_DOWN_FLOOR,
-    GUARD_STATE_STEP_DOWN_MID,
+    GUARD_STATE_OFF,
     OVERDRIVE_MODE_BALANCED,
     OVERDRIVE_MODE_CHOICES,
     OVERDRIVE_MODE_MAX,
@@ -234,18 +235,23 @@ def test_parse_voltage_states_m4_table():
     assert len(table.pstates) == 11
     assert table.max_freq_mhz == 1578
     assert table.mid_freq_mhz == 1280
-    assert table.floor_freq_mhz == 848
+    assert table.floor_freq_mhz == 668
+    assert table.cltm_floor_freq_mhz == 668
+    assert table.min_freq_mhz == 338
 
 
 def test_parse_voltage_states_m5_max_exact_tiers():
     table = _make_m5_table()
     assert table.available is True
     assert len(table.pstates) == 13
-    assert table.floor_freq_mhz == 796
+    assert table.min_freq_mhz == 338
+    assert table.floor_freq_mhz == 636
+    assert table.cltm_floor_freq_mhz == 636
     assert table.mid_freq_mhz == 1278
     assert table.max_freq_mhz == 1620
     assert table.freq_for_state_name("OFF") == 0
     assert table.freq_for_state_name("P1") == 338
+    assert table.freq_for_state_name("P3") == 636
     assert table.freq_for_state_name("P4") == 796
     assert table.freq_for_state_name("P9") == 1278
     assert table.freq_for_state_name("P13") == 1620
@@ -387,62 +393,34 @@ def test_thermal_state_machine_hysteresis_and_emergency_release():
         platform="darwin",
     )
 
-    # 84°C -> normal (max tier, max fans, high power mode).
-    assert gov.evaluate_temperature(84.0, now=100.0) == GUARD_STATE_NORMAL
+    # 84 C, 86 C, 90.5 C, 93.1 C all stay active under nominal pressure (85/90/93 C ladder deleted).
+    assert gov.evaluate_temperature(84.0, now=100.0, thermal_pressure="nominal") == GUARD_STATE_ACTIVE
     assert gov.active_tier == ACTIVE_TIER_MAX
     assert fan_cmds == ["max"]
     assert power_ctrl.active is True
 
-    # 86°C -> step_down_mid (mid tier, releases High Power Mode boost).
-    assert gov.evaluate_temperature(86.0, now=102.0) == GUARD_STATE_STEP_DOWN_MID
-    assert gov.active_tier == ACTIVE_TIER_MID
-    assert power_ctrl.active is False
+    for i, hot_c in enumerate((86.0, 90.5, 93.1, 98.0), start=1):
+        assert gov.evaluate_temperature(hot_c, now=100.0 + 2.0 * i, thermal_pressure="nominal") == GUARD_STATE_ACTIVE
+        assert gov.active_tier == ACTIVE_TIER_MAX
+        assert power_ctrl.active is True
 
-    # 83°C -> stays step_down_mid (hysteresis: requires < 80°C).
-    assert gov.evaluate_temperature(83.0, now=104.0) == GUARD_STATE_STEP_DOWN_MID
-    assert gov.active_tier == ACTIVE_TIER_MID
-
-    # Exact 80.0°C boundary -> still step_down_mid (requires strictly < 80.0°C).
-    assert gov.evaluate_temperature(80.0, now=105.0) == GUARD_STATE_STEP_DOWN_MID
-
-    # 79.0°C -> recovers to normal (max tier, re-enables High Power Mode).
-    assert gov.evaluate_temperature(79.0, now=106.0) == GUARD_STATE_NORMAL
+    # Moderate/Heavy macOS thermal pressure surfaces cltm_clamped while holding powermode & max fans.
+    assert gov.evaluate_temperature(86.0, now=110.0, thermal_pressure="heavy") == GUARD_STATE_CLTM_CLAMPED
     assert gov.active_tier == ACTIVE_TIER_MAX
     assert power_ctrl.active is True
 
-    # 90.5°C -> step_down_floor (floor tier, releases High Power Mode).
-    assert gov.evaluate_temperature(90.5, now=108.0) == GUARD_STATE_STEP_DOWN_FLOOR
-    assert gov.active_tier == ACTIVE_TIER_FLOOR
-    assert power_ctrl.active is False
-
-    # 84.0°C and 82.0°C -> stays step_down_floor (hysteresis: requires < 82.0°C).
-    assert gov.evaluate_temperature(84.0, now=110.0) == GUARD_STATE_STEP_DOWN_FLOOR
-    assert gov.evaluate_temperature(82.0, now=111.0) == GUARD_STATE_STEP_DOWN_FLOOR
-
-    # 81.0°C -> recovers one rung to step_down_mid (< 82°C, >= 80°C).
-    assert gov.evaluate_temperature(81.0, now=112.0) == GUARD_STATE_STEP_DOWN_MID
-    assert gov.active_tier == ACTIVE_TIER_MID
-
-    # 79.0°C -> recovers to normal.
-    assert gov.evaluate_temperature(79.0, now=114.0) == GUARD_STATE_NORMAL
-    assert gov.active_tier == ACTIVE_TIER_MAX
-
-    # 93.1°C -> immediate emergency_released + restore fans auto + restore pmset + callback.
-    assert gov.evaluate_temperature(93.1, now=116.0) == GUARD_STATE_EMERGENCY_RELEASED
+    # Critical trapping pressure triggers emergency_released while holding protective max fans.
+    assert gov.evaluate_temperature(92.0, now=116.0, thermal_pressure="trapping") == GUARD_STATE_EMERGENCY_RELEASED
     assert gov.active_tier == ACTIVE_TIER_STOCK
-    # Overtemp emergency releases High Power Mode while holding protective max cooling
-    # (never drops fans to auto/idle at >= 93°C); clean stop() returns fans to Apple auto.
     assert fan_cmds[-1] == "max"
     assert power_ctrl.active is False
-    assert restore_events == ["overtemp_emergency"]
-    assert gov.reason is not None and "93.1" in gov.reason
+    assert restore_events == ["critical_thermal_pressure"]
 
-    # Latched: dropping back to 55°C NEVER auto-re-arms after emergency cutoff.
-    assert gov.evaluate_temperature(55.0, now=130.0) == GUARD_STATE_EMERGENCY_RELEASED
-    assert gov.active_tier == ACTIVE_TIER_STOCK
-    assert restore_events == ["overtemp_emergency"]
+    # Recovers once trapping clears back to nominal.
+    assert gov.evaluate_temperature(75.0, now=130.0, thermal_pressure="nominal") == GUARD_STATE_ACTIVE
+    assert gov.active_tier == ACTIVE_TIER_MAX
 
-    # Clean shutdown after overtemp emergency restores Apple auto fan control.
+    # Clean shutdown restores Apple auto fan control.
     gov.stop(reason="shutdown")
     assert fan_cmds[-1] == "auto"
 
@@ -473,9 +451,9 @@ def test_balanced_mode_fan_curve_and_clean_stop_restore():
     assert fan_cmds == [6261]
     assert power_ctrl.enable_calls == 0
 
-    # Step down mid bumps balanced cooling slightly (~85% = 6652) to shed heat.
-    assert gov.evaluate_temperature(86.0, now=2.0) == GUARD_STATE_STEP_DOWN_MID
-    assert fan_cmds[-1] == 6652
+    # Balanced holds steady ~80% RPM without premature 85 C step-down ladder.
+    assert gov.evaluate_temperature(86.0, now=2.0, thermal_pressure="nominal") == GUARD_STATE_ACTIVE
+    assert fan_cmds[-1] == 6261
 
     # Clean stop() restores Apple auto fans and calls restore callback.
     gov.stop(reason="shutdown")
@@ -748,12 +726,22 @@ EXPECTED_OVERDRIVE_HEALTH_KEYS = {
     "max_freq_mhz",
     "mid_freq_mhz",
     "floor_freq_mhz",
+    "cltm_floor_freq_mhz",
+    "min_freq_mhz",
     "die_temp_c",
     "die_temp_ema_c",
     "gpu_temp_avg_c",
+    "gpu_die_c",
+    "soc_hotspot_temp_c",
+    "soc_hotspot_sensor",
+    "tcmb_c",
     "temp_sensor",
     "gpu_active_residency_pct",
     "gpu_power_w",
+    "gpu_w",
+    "package_w",
+    "gpu_cltm_clamped_pct",
+    "gpu_cltm_pstate",
     "fan_rpm",
     "fan_max_rpm",
     "fan_mode",
@@ -765,6 +753,9 @@ EXPECTED_OVERDRIVE_HEALTH_KEYS = {
     "emergency_cause",
     "recovery_countdown_s",
     "thermal_pressure",
+    "live_powermode",
+    "powermode_paused_by_guard",
+    "thermal_throttling_source",
     "high_power_mode_active",
     "clock_control",
     "control_mode",
@@ -803,7 +794,9 @@ def test_health_payload_schema_conformance():
     assert payload["gpu_freq_mhz"] == 1620
     assert payload["max_freq_mhz"] == 1620
     assert payload["mid_freq_mhz"] == 1278
-    assert payload["floor_freq_mhz"] == 796
+    assert payload["floor_freq_mhz"] == 636
+    assert payload["cltm_floor_freq_mhz"] == 636
+    assert payload["min_freq_mhz"] == 338
     assert payload["die_temp_c"] == 42.5
     assert payload["fan_rpm"] == 0
     assert payload["reason"] is None
@@ -870,7 +863,9 @@ def test_openai_server_cli_overdrive_flag_and_health_endpoint(monkeypatch):
     assert health["overdrive"]["active_tier"] == "stock"
     assert health["overdrive"]["max_freq_mhz"] == 1620
     assert health["overdrive"]["mid_freq_mhz"] == 1278
-    assert health["overdrive"]["floor_freq_mhz"] == 796
+    assert health["overdrive"]["floor_freq_mhz"] == 636
+    assert health["overdrive"]["cltm_floor_freq_mhz"] == 636
+    assert health["overdrive"]["min_freq_mhz"] == 338
 
 
 def test_lifespan_starts_and_stops_active_overdrive_governor():
@@ -893,6 +888,7 @@ def test_lifespan_starts_and_stops_active_overdrive_governor():
         fan_setter=lambda target: (fan_cmds.append(target) or True),
         power_mode_controller=power_ctrl,
         poll_interval_s=5.0,
+        thermal_pressure_reader=lambda: "nominal",
         on_restore=lambda cause: restore_events.append(cause),
         register_lifecycle_hooks=False,
         platform="darwin",
@@ -902,7 +898,7 @@ def test_lifespan_starts_and_stops_active_overdrive_governor():
         health = client.get("/health").json()["overdrive"]
         assert health["mode"] == "max"
         assert health["active_tier"] == "max"
-        assert health["thermal_guard_state"] == "normal"
+        assert health["thermal_guard_state"] == "active"
         assert fan_cmds == ["max"]
         assert power_ctrl.active is True
 
@@ -991,13 +987,16 @@ def test_governor_reasserts_manual_fan_hold_periodically():
     gov.evaluate_temperature(65.0, now=60.0)
     assert fan_cmds == ["max", "max"]
 
-    # Overtemp emergency releases High Power Mode while CONTINUING periodic verified
-    # "max" fan reassertion across fan_reassert_interval_s so long inference never
-    # outlasts manual SMC hold at peak heat; stop() restores Apple auto cleanly.
-    gov.evaluate_temperature(94.0, now=65.0)
+    # 94 C alone stays active; critical trapping pressure releases High Power Mode
+    # while CONTINUING periodic verified "max" fan reassertion across
+    # fan_reassert_interval_s so long inference never outlasts manual SMC hold.
+    gov.evaluate_temperature(94.0, now=65.0, thermal_pressure="nominal")
+    assert fan_cmds == ["max", "max"]
+    assert power_ctrl.active is True
+    gov.evaluate_temperature(94.0, now=70.0, thermal_pressure="trapping")
     assert fan_cmds == ["max", "max"]
     assert power_ctrl.active is False
-    gov.evaluate_temperature(55.0, now=200.0)
+    gov.evaluate_temperature(88.0, now=200.0, thermal_pressure="trapping")
     assert fan_cmds == ["max", "max", "max"]
     assert power_ctrl.active is False
     gov.stop(reason="shutdown")

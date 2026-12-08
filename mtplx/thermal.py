@@ -54,6 +54,7 @@ INSTALL_INSTRUCTIONS = {
 
 
 THERMALFORGE_FORBID_LIVE_ENV = "MTPLX_THERMALFORGE_FORBID_LIVE"
+NO_LIVE_THERMALFORGE_ENV = "MTPLX_NO_LIVE_THERMALFORGE"
 THERMAL_CONTROL_LOG_ENV = "MTPLX_THERMAL_CONTROL_LOG"
 DEFAULT_THERMAL_CONTROL_LOG = "~/.mtplx/logs/thermal-control.log"
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
@@ -62,10 +63,13 @@ _THERMAL_AUDIT_LOCAL = threading.local()
 
 
 def is_live_thermalforge_forbidden(env: Mapping[str, str] | None = None) -> bool:
-    """Return True when ``MTPLX_THERMALFORGE_FORBID_LIVE`` blocks live fan control."""
+    """Return True when live fan control is forbidden by environment guard."""
     source = os.environ if env is None else env
-    raw = str(source.get(THERMALFORGE_FORBID_LIVE_ENV, "")).strip().lower()
-    return raw in _TRUTHY_ENV_VALUES
+    for key in (THERMALFORGE_FORBID_LIVE_ENV, NO_LIVE_THERMALFORGE_ENV):
+        raw = str(source.get(key, "")).strip().lower()
+        if raw in _TRUTHY_ENV_VALUES:
+            return True
+    return False
 
 
 def _is_thermalforge_or_sudo_command(command: Sequence[Any]) -> bool:
@@ -1897,7 +1901,8 @@ import json as _json  # noqa: E402  (avoid clashing with local json imports)
 import secrets  # noqa: E402
 import signal  # noqa: E402
 
-MAX_MARKER_FILE = Path("~/.mtplx/max-active.json").expanduser()
+_DEFAULT_MAX_MARKER_FILE = Path("~/.mtplx/max-active.json").expanduser()
+MAX_MARKER_FILE = _DEFAULT_MAX_MARKER_FILE
 MAX_SESSION_REASSERT_INTERVAL_S = 60.0
 DEFAULT_RELOAD_HANDOFF_GRACE_S = 15.0
 MAX_RELOAD_HANDOFF_GRACE_S = 60.0
@@ -2000,6 +2005,139 @@ def has_external_fan_lock(lock_path: str | Path | None = None) -> bool:
             os.close(fd)
     except OSError:
         return False
+
+
+DEFAULT_OVERDRIVE_FAN_LEASE_TTL_S = 150.0
+
+
+def _overdrive_owner_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # OverdriveGovernor runs under the same UID as MaxSession; EPERM proves PID reuse by another UID.
+        return False
+    except OSError:
+        return False
+
+
+def set_overdrive_fan_owner(
+    owner_pid: int | None = None,
+    *,
+    owner_token: str | None = None,
+    ttl_seconds: float = DEFAULT_OVERDRIVE_FAN_LEASE_TTL_S,
+    now: float | None = None,
+    marker_path: str | Path | None = None,
+) -> bool:
+    """Record a leased ``OverdriveGovernor`` owner for manual fan re-assertion.
+
+    Prevents a parent ``MaxSession`` 60s background thread from issuing paired
+    duplicate ``thermalforge max`` commands while Overdrive owns fans.
+    """
+    pid = os.getpid() if owner_pid is None else int(owner_pid)
+    ttl = float(ttl_seconds)
+    if not math.isfinite(ttl) or ttl <= 0.0:
+        ttl = DEFAULT_OVERDRIVE_FAN_LEASE_TTL_S
+    ts = time.time() if now is None else float(now)
+    target = Path(marker_path) if marker_path is not None else MAX_MARKER_FILE
+    if target == _DEFAULT_MAX_MARKER_FILE and os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    try:
+        with _max_marker_lock(target):
+            try:
+                existing_raw = _json.loads(target.read_text(encoding="utf-8"))
+                existing = dict(existing_raw) if isinstance(existing_raw, dict) else {}
+            except Exception:
+                existing = {}
+            existing["overdrive_owner_pid"] = pid
+            existing["overdrive_owner_expires_at"] = ts + ttl
+            if owner_token is not None:
+                existing["overdrive_owner_token"] = str(owner_token)
+            else:
+                existing.pop("overdrive_owner_token", None)
+            _atomic_write_marker_unlocked(target, existing)
+        return True
+    except Exception:
+        return False
+
+
+def clear_overdrive_fan_owner(
+    owner_pid: int | None = None,
+    *,
+    owner_token: str | None = None,
+    marker_path: str | Path | None = None,
+) -> bool:
+    """Clear ``OverdriveGovernor`` fan ownership if held by ``owner_pid`` (and matching ``owner_token``)."""
+    pid = os.getpid() if owner_pid is None else int(owner_pid)
+    target = Path(marker_path) if marker_path is not None else MAX_MARKER_FILE
+    if target == _DEFAULT_MAX_MARKER_FILE and os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    try:
+        with _max_marker_lock(target):
+            if not target.exists():
+                return False
+            try:
+                existing_raw = _json.loads(target.read_text(encoding="utf-8"))
+                if not isinstance(existing_raw, dict):
+                    return False
+            except Exception:
+                return False
+            current = existing_raw.get("overdrive_owner_pid")
+            if current is None or isinstance(current, bool) or int(current) != pid:
+                return False
+            if owner_token is not None and existing_raw.get("overdrive_owner_token") != str(owner_token):
+                return False
+            updated = dict(existing_raw)
+            updated.pop("overdrive_owner_pid", None)
+            updated.pop("overdrive_owner_token", None)
+            updated.pop("overdrive_owner_expires_at", None)
+            if not updated:
+                target.unlink(missing_ok=True)
+            else:
+                _atomic_write_marker_unlocked(target, updated)
+        return True
+    except Exception:
+        return False
+
+
+def has_active_overdrive_fan_owner(
+    marker: Mapping[str, Any] | None = None,
+    *,
+    marker_path: str | Path | None = None,
+    now: float | None = None,
+) -> bool:
+    """True when a live ``OverdriveGovernor`` holds an unexpired fan lease."""
+    loaded: Any
+    if marker is not None:
+        loaded = marker
+    else:
+        target = Path(marker_path) if marker_path is not None else MAX_MARKER_FILE
+        if target == _DEFAULT_MAX_MARKER_FILE and os.environ.get("PYTEST_CURRENT_TEST"):
+            return False
+        try:
+            loaded = _json.loads(target.read_text(encoding="utf-8"))
+        except Exception:
+            return False
+    if not isinstance(loaded, Mapping):
+        return False
+    raw_pid = loaded.get("overdrive_owner_pid")
+    if isinstance(raw_pid, bool) or not isinstance(raw_pid, int) or raw_pid <= 0:
+        return False
+    raw_exp = loaded.get("overdrive_owner_expires_at")
+    if (
+        isinstance(raw_exp, bool)
+        or not isinstance(raw_exp, (int, float))
+        or not math.isfinite(float(raw_exp))
+    ):
+        return False
+    ts = time.time() if now is None else float(now)
+    if float(raw_exp) <= ts:
+        return False
+    return _overdrive_owner_pid_alive(raw_pid)
 
 
 def has_active_reload_handoff(
@@ -2231,6 +2369,12 @@ def check_and_recover_stale_max() -> dict[str, Any]:
                 }
             except OSError:
                 pass  # process is gone, marker is stale
+        if has_active_overdrive_fan_owner(marker):
+            return {
+                "recovered": False,
+                "stale_pid": marker.get("overdrive_owner_pid"),
+                "still_running": True,
+            }
         if has_active_reload_handoff(marker):
             return {
                 "recovered": False,
@@ -2397,6 +2541,7 @@ class MaxSession:
         actual_ramp_timeout_s: float = 25.0,
         reassert_interval_s: float = MAX_SESSION_REASSERT_INTERVAL_S,
         reassert_settle_seconds: float = 0.3,
+        reassert_suspended: bool = False,
         clock: Any = None,
     ) -> None:
         self.log = log
@@ -2413,7 +2558,8 @@ class MaxSession:
         self.last_reassert_at: float | None = None
         self._reassert_lock = threading.Lock()
         self._hw_lock = threading.Lock()
-        self._reassert_suspended = False
+        self._initial_reassert_suspended = bool(reassert_suspended)
+        self._reassert_suspended = bool(reassert_suspended)
         self._reassert_stop = threading.Event()
         self._reassert_thread: threading.Thread | None = None
         self.thermal: dict[str, Any] = {
@@ -2481,6 +2627,10 @@ class MaxSession:
                 return {"ok": False, "skipped": True, "reason": "session_inactive"}
             if self._reassert_suspended:
                 return {"ok": True, "skipped": True, "reason": "reassert_suspended"}
+            if has_external_fan_lock():
+                return {"ok": True, "skipped": True, "reason": "external_fan_lock"}
+            if has_active_overdrive_fan_owner(marker_path=MAX_MARKER_FILE):
+                return {"ok": True, "skipped": True, "reason": "overdrive_owns_fans"}
             if self.owner_token is not None:
                 with _max_marker_lock():
                     if not _max_marker_owned_by(MAX_MARKER_FILE, self.owner_token):
@@ -2558,7 +2708,7 @@ class MaxSession:
             return False
 
         self.active = True
-        self._reassert_suspended = False
+        self._reassert_suspended = bool(self._initial_reassert_suspended)
         self.last_reassert_at = self._now()
         self.thermal["enabled"] = True
         self.thermal["last_reassert_at"] = self.last_reassert_at

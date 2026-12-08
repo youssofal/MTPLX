@@ -31,23 +31,20 @@ from mtplx.fan_mode import (
     normalize_fan_mode,
 )
 from mtplx.overdrive import (
-    ACTIVE_TIER_FLOOR,
     ACTIVE_TIER_MAX,
     ACTIVE_TIER_MID,
     ACTIVE_TIER_STOCK,
     CHASSIS_MACBOOK_PRO,
     CLOCK_CONTROL_READ_ONLY,
-    EMERGENCY_RECOVERY_HOLD_S,
+    GUARD_STATE_ACTIVE,
+    GUARD_STATE_CLTM_CLAMPED,
     GUARD_STATE_EMERGENCY_RELEASED,
     GUARD_STATE_INACTIVE,
     GUARD_STATE_NORMAL,
-    GUARD_STATE_STEP_DOWN_FLOOR,
-    GUARD_STATE_STEP_DOWN_MID,
     OVERDRIVE_MODE_BALANCED,
     OVERDRIVE_MODE_MAX,
     OVERDRIVE_MODE_OFF,
     TEMP_EMA_ALPHA,
-    TEMP_HARD_SPIKE_RELEASE_C,
     GPUPStateTable,
     OverdriveGovernor,
     PowerModeController,
@@ -96,12 +93,16 @@ class _StubPowerMode(PowerModeController):
         if not self._stub_supported:
             return False
         self.active = True
+        self._mutated = True
+        self._live_powermode = 2
         return True
 
     def restore(self) -> bool:
         if self.active:
             self.restore_calls += 1
             self.active = False
+            self._mutated = False
+            self._live_powermode = 0
         return True
 
 
@@ -261,57 +262,59 @@ def test_app_settings_4tier_fan_mode_and_legacy_overdrive_compat(tmp_path: Path)
 
 
 # ---------------------------------------------------------------------------
-# 2. EMA smoothing, >= 97 C hard raw spike cap, and non-latching auto-recovery
+# 2. EMA smoothing, no premature temp ladder, critical pressure release & recovery
 # ---------------------------------------------------------------------------
 
 
 def test_ema_smooths_single_sample_spikes_and_97c_raw_trips_immediately() -> None:
     assert math.isclose(TEMP_EMA_ALPHA, 0.3, rel_tol=1e-6)
-    assert math.isclose(TEMP_HARD_SPIKE_RELEASE_C, 97.0, rel_tol=1e-6)
 
     fan_cmds: list[str | int] = []
     restores: list[str] = []
     pctrl = _StubPowerMode(supported=True)
     gov = _make_governor(fan_cmds=fan_cmds, restore_events=restores, power_ctrl=pctrl)
 
-    # Baseline 76 C -> normal.
-    assert gov.evaluate_temperature(76.0, now=10.0) == GUARD_STATE_NORMAL
+    # Baseline 76 C -> active.
+    assert gov.evaluate_temperature(76.0, now=10.0, thermal_pressure="nominal") == GUARD_STATE_ACTIVE
     assert pctrl.active is True
 
-    # Single noisy spike to 86 C -> EMA = 0.3*86 + 0.7*76 = 79.0 C -> stays normal.
-    assert gov.evaluate_temperature(86.0, now=12.0) == GUARD_STATE_NORMAL
+    # Single spike to 86 C -> EMA = 0.3*86 + 0.7*76 = 79.0 C -> stays active (no ladder).
+    assert gov.evaluate_temperature(86.0, now=12.0, thermal_pressure="nominal") == GUARD_STATE_ACTIVE
     assert gov.health_payload(refresh_if_stale=False)["die_temp_ema_c"] == 79.0
 
-    # Single noisy spike to 94 C (< 97 C hard cap) -> EMA = 0.3*94 + 0.7*79 = 83.5 C -> stays normal.
-    assert gov.evaluate_temperature(94.0, now=14.0) == GUARD_STATE_NORMAL
+    # High nominal spikes (94 C, 97.2 C) stay active while Apple CLTM manages silicon DVFS.
+    assert gov.evaluate_temperature(94.0, now=14.0, thermal_pressure="nominal") == GUARD_STATE_ACTIVE
+    assert gov.evaluate_temperature(97.2, now=16.0, thermal_pressure="nominal") == GUARD_STATE_ACTIVE
     assert restores == []
+    assert pctrl.active is True
 
-    # Cool back down for a tick, then hit >= 97.0 C raw spike -> immediate emergency_released!
-    assert gov.evaluate_temperature(74.0, now=16.0) == GUARD_STATE_NORMAL
-    assert gov.evaluate_temperature(97.2, now=18.0) == GUARD_STATE_EMERGENCY_RELEASED
+    # Critical macOS thermal pressure ("trapping") trips emergency_released immediately.
+    assert (
+        gov.evaluate_temperature(97.2, now=18.0, thermal_pressure="trapping")
+        == GUARD_STATE_EMERGENCY_RELEASED
+    )
     assert pctrl.active is False
     assert fan_cmds[-1] == "max"
-    assert restores == ["overtemp_emergency"]
+    assert restores == ["critical_thermal_pressure"]
 
     payload = gov.health_payload(refresh_if_stale=False)
-    assert payload["emergency_cause"] == "overtemp_emergency"
+    assert payload["emergency_cause"] == "critical_thermal_pressure"
+    assert payload["powermode_paused_by_guard"] is True
     assert payload["fans_pinned_max"] is True
     assert payload["guard_level"] == "high_power_paused_max_fans"
     assert "apple's defaults" not in payload["guard_status_label"].lower()
     assert "max" in payload["guard_status_label"].lower()
-    assert payload["last_transition"]["cause"] == "hard_spike_emergency"
+    assert payload["last_transition"]["cause"] == "critical_thermal_pressure"
     assert payload["last_transition"]["to"] == GUARD_STATE_EMERGENCY_RELEASED
     assert payload["clock_control"] == CLOCK_CONTROL_READ_ONLY
 
 
 def test_overtemp_emergency_auto_recovers_after_30s_continuous_below_80c() -> None:
-    assert math.isclose(EMERGENCY_RECOVERY_HOLD_S, 30.0, rel_tol=1e-6)
-
     fan_cmds: list[str | int] = []
     restores: list[str] = []
     pctrl = _StubPowerMode(supported=True)
     clock_box = [0.0]
-    pressure_box = ["heavy"]
+    pressure_box = ["nominal"]
     gov = _make_governor(
         fan_cmds=fan_cmds,
         restore_events=restores,
@@ -320,58 +323,46 @@ def test_overtemp_emergency_auto_recovers_after_30s_continuous_below_80c() -> No
         pressure_box=pressure_box,
     )
 
-    # Sustained 94 C trips EMA >= 93 C emergency cutoff.
-    clock_box[0] = 0.0
-    assert gov.evaluate_temperature(94.0, now=0.0) == GUARD_STATE_EMERGENCY_RELEASED
+    # Engage active mode first so _StubPowerMode mutates pmset.
+    assert gov.evaluate_temperature(72.0, now=0.0) == GUARD_STATE_ACTIVE
+    assert pctrl.active is True
     assert fan_cmds == ["max"]
+
+    # Critical trapping pressure enters emergency_released while holding max fans.
+    clock_box[0] = 2.0
+    pressure_box[0] = "trapping"
+    assert gov.evaluate_temperature(94.0, now=2.0) == GUARD_STATE_EMERGENCY_RELEASED
+    assert fan_cmds[-1] == "max"
     assert pctrl.active is False
 
-    # Still hot (82 C >= 80 C): countdown not started.
+    # Remains in emergency_released while trapping persists.
     clock_box[0] = 5.0
     assert gov.evaluate_temperature(82.0, now=5.0) == GUARD_STATE_EMERGENCY_RELEASED
     h_hot = gov.health_payload(refresh_if_stale=False)
-    assert h_hot["recovery_countdown_s"] is None
+    assert h_hot["emergency_cause"] == "critical_thermal_pressure"
+    assert h_hot["powermode_paused_by_guard"] is True
     assert h_hot["fans_pinned_max"] is True
-    assert h_hot["thermal_pressure"] == "heavy"
+    assert h_hot["thermal_pressure"] == "trapping"
     assert "apple's defaults" not in h_hot["guard_status_label"].lower()
 
-    # Drops to 79.0 C at t=10 -> starts 30.0 s countdown.
+    # Pressure drops to heavy -> auto-recovers to cltm_clamped and re-enables High Power.
     clock_box[0] = 10.0
-    assert gov.evaluate_temperature(79.0, now=10.0) == GUARD_STATE_EMERGENCY_RELEASED
-    assert gov.health_payload(refresh_if_stale=False)["recovery_countdown_s"] == 30.0
-
-    # At t=39.0 (29s elapsed < 30s) -> still in emergency_released with 1.0 s left.
-    clock_box[0] = 39.0
-    assert gov.evaluate_temperature(79.0, now=39.0) == GUARD_STATE_EMERGENCY_RELEASED
-    assert gov.health_payload(refresh_if_stale=False)["recovery_countdown_s"] == 1.0
-
-    # Brief blip to 80.0 C (not strictly < 80.0 C) resets the continuous timer!
-    clock_box[0] = 39.5
-    assert gov.evaluate_temperature(80.0, now=39.5) == GUARD_STATE_EMERGENCY_RELEASED
-    assert gov.health_payload(refresh_if_stale=False)["recovery_countdown_s"] is None
-
-    # Restart cool hold at t=40.0; even at t=69.9 still latched.
-    clock_box[0] = 40.0
-    assert gov.evaluate_temperature(78.5, now=40.0) == GUARD_STATE_EMERGENCY_RELEASED
-    clock_box[0] = 69.9
-    assert gov.evaluate_temperature(78.5, now=69.9) == GUARD_STATE_EMERGENCY_RELEASED
-
-    # At t=70.0 (30.0 s continuous < 80.0 C) -> auto-recovers cleanly to step_down_floor!
-    clock_box[0] = 70.0
-    pressure_box[0] = "nominal"
-    assert gov.evaluate_temperature(78.5, now=70.0) == GUARD_STATE_STEP_DOWN_FLOOR
-    assert gov.active_tier == ACTIVE_TIER_FLOOR
+    pressure_box[0] = "heavy"
+    assert gov.evaluate_temperature(80.0, now=10.0) == GUARD_STATE_CLTM_CLAMPED
+    assert gov.active_tier == ACTIVE_TIER_MAX
+    assert pctrl.active is True
     h_rec = gov.health_payload(refresh_if_stale=False)
     assert h_rec["emergency_cause"] is None
-    assert h_rec["recovery_countdown_s"] is None
-    assert h_rec["guard_level"] == "stepped_down"
+    assert h_rec["powermode_paused_by_guard"] is False
+    assert h_rec["guard_level"] == "cltm_clamped"
     assert h_rec["last_transition"]["from"] == GUARD_STATE_EMERGENCY_RELEASED
-    assert h_rec["last_transition"]["to"] == GUARD_STATE_STEP_DOWN_FLOOR
-    assert h_rec["last_transition"]["cause"] == "overtemp_auto_recovery"
+    assert h_rec["last_transition"]["to"] == GUARD_STATE_CLTM_CLAMPED
+    assert h_rec["last_transition"]["cause"] == "emergency_auto_recovery"
 
-    # Next cool tick promotes cleanly from step_down_floor -> normal & re-enables High Power!
-    clock_box[0] = 72.0
-    assert gov.evaluate_temperature(78.0, now=72.0) == GUARD_STATE_NORMAL
+    # Pressure clears to nominal -> transitions to active (nominal guard_level).
+    clock_box[0] = 12.0
+    pressure_box[0] = "nominal"
+    assert gov.evaluate_temperature(78.0, now=12.0) == GUARD_STATE_ACTIVE
     assert gov.active_tier == ACTIVE_TIER_MAX
     assert pctrl.active is True
     h_norm = gov.health_payload(refresh_if_stale=False)
@@ -379,10 +370,11 @@ def test_overtemp_emergency_auto_recovers_after_30s_continuous_below_80c() -> No
     assert h_norm["high_power_mode_active"] is True
     assert h_norm["reason"] is None
 
-    # Verify a subsequent overtemp emergency fires on_restore again (not permanently suppressed).
-    clock_box[0] = 80.0
-    assert gov.evaluate_temperature(98.0, now=80.0) == GUARD_STATE_EMERGENCY_RELEASED
-    assert restores == ["overtemp_emergency", "overtemp_emergency"]
+    # Subsequent trapping emergency fires on_restore again (not permanently suppressed).
+    clock_box[0] = 20.0
+    pressure_box[0] = "trapping"
+    assert gov.evaluate_temperature(98.0, now=20.0) == GUARD_STATE_EMERGENCY_RELEASED
+    assert restores == ["critical_thermal_pressure", "critical_thermal_pressure"]
 
     # Clean shutdown returns fans to auto.
     gov.stop(reason="shutdown")
@@ -424,26 +416,26 @@ def test_sensor_failure_restores_auto_and_auto_recovers_after_10s_valid_reads() 
     assert gov.evaluate_temperature(66.0, now=30.0) == GUARD_STATE_NORMAL
     assert fan_cmds[-1] == "max"
     assert pctrl.active is True
-    assert gov.health_payload(refresh_if_stale=False)["last_transition"]["cause"] == "sensor_auto_recovery"
+    assert gov.health_payload(refresh_if_stale=False)["last_transition"]["cause"] == "emergency_auto_recovery"
 
 
 def test_sustained_ramp_steps_down_mid_floor_emergency_under_ema() -> None:
     gov = _make_governor()
-    assert gov.evaluate_temperature(75.0, now=0.0) == GUARD_STATE_NORMAL
+    assert gov.evaluate_temperature(75.0, now=0.0, thermal_pressure="nominal") == GUARD_STATE_ACTIVE
 
     seen: list[str] = []
     t = 2.0
     for _ in range(25):
-        state = gov.evaluate_temperature(94.5, now=t)
+        state = gov.evaluate_temperature(94.5, now=t, thermal_pressure="nominal")
         if not seen or seen[-1] != state:
             seen.append(state)
         t += 2.0
-    assert seen == [
-        GUARD_STATE_NORMAL,
-        GUARD_STATE_STEP_DOWN_MID,
-        GUARD_STATE_STEP_DOWN_FLOOR,
-        GUARD_STATE_EMERGENCY_RELEASED,
-    ]
+    assert seen == [GUARD_STATE_ACTIVE]
+    assert gov.evaluate_temperature(94.5, now=t, thermal_pressure="heavy") == GUARD_STATE_CLTM_CLAMPED
+    assert (
+        gov.evaluate_temperature(94.5, now=t + 2.0, thermal_pressure="trapping")
+        == GUARD_STATE_EMERGENCY_RELEASED
+    )
 
 
 # ---------------------------------------------------------------------------

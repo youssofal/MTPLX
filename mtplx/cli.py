@@ -409,7 +409,7 @@ Useful controls:
   --paged-kv-quant MODE     Paged KV cache quantization: off (default), q8, or q4
   --speculation MODE        Speculative decoding: auto (default), mtp, block-drafter, or off
   --attention-quant MODE    Attention verify quant: auto (default), exact, hc-q8, or hc-q4
-  --ngram-table MODE        N-gram table residency: auto (default), gpu (RAM), or ssd
+  --ngram-table MODE        N-gram table residency: auto (default), gpu (or ram), or ssd
   --overdrive MODE          Thermal governor: off (default), balanced, or max
                             (orthogonal to --s-mode)
   --reasoning-effort LEVEL  Reasoning effort level (auto, xhigh, high, medium, low)
@@ -894,7 +894,7 @@ def _add_v3_runtime_knob_args(target: argparse._ActionsContainer) -> None:
     """Register V3 runtime control flags identically across ``serve`` and ``start``."""
     from .profiles import (
         ATTENTION_QUANT_CHOICES,
-        NGRAM_TABLE_CHOICES,
+        NGRAM_TABLE_CLI_CHOICES,
         SPECULATION_MODE_CHOICES,
     )
 
@@ -923,11 +923,11 @@ def _add_v3_runtime_knob_args(target: argparse._ActionsContainer) -> None:
     target.add_argument(
         "--ngram-table",
         dest="ngram_table",
-        choices=NGRAM_TABLE_CHOICES,
+        choices=NGRAM_TABLE_CLI_CHOICES,
         default="auto",
         help=(
             "N-gram embedding table placement: auto (default: GPU RAM on high-RAM Macs, "
-            "SSD streaming on tighter Macs), gpu, or ssd "
+            "SSD streaming on tighter Macs), gpu (alias: ram), or ssd "
             "(maps to MTPLX_PLE_GPU=auto|1|0)."
         ),
     )

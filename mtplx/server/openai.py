@@ -1650,12 +1650,9 @@ def _server_runtime_env_overrides(
             if pack_attn in {"hc-q8", "hc-q4"}:
                 overrides.pop("MTPLX_ATTENTION_QUANT", None)
 
-    ngram_table = (
-        str(getattr(args, "ngram_table", "auto") or "auto")
-        .strip()
-        .lower()
-        .replace("_", "-")
-    )
+    from mtplx.profiles import normalize_ngram_table_mode as _normalize_ngram_table
+
+    ngram_table = _normalize_ngram_table(getattr(args, "ngram_table", "auto"))
     if ngram_table == "gpu":
         overrides["MTPLX_PLE_GPU"] = "1"
     elif ngram_table == "ssd":
@@ -6116,12 +6113,16 @@ class ServerState:
             fan_mode=self.fan_mode,
         )
         self.args.overdrive = self.overdrive_mode
+        self._overdrive_power_reader = _IOReportLivePowerReader()
         self.overdrive = _overdrive.OverdriveGovernor(
             mode=self.overdrive_mode,
             pin_max_fans=(
                 self.fan_mode in (FAN_MODE_MAX, FAN_MODE_OVERDRIVE)
                 or bool(getattr(args, "require_max_fans", False))
             ),
+            gpu_power_reader=self._overdrive_power_reader.read_gpu_w,
+            package_power_reader=self._overdrive_power_reader.read_package_w,
+            manage_battery_powermode=True,
             log=lambda line: LOGGER.info("%s", line),
         )
         from mtplx.thermal import SmartFanController
@@ -17490,6 +17491,29 @@ def _committed_reasoning_canonicalization_enabled() -> bool:
 
 _COMMITTED_SPLICE_WINDOW = 8
 _COMMITTED_SPLICE_MAX_SPANS = 256
+_COMMITTED_SPLICE_WARN_SPANS = 128
+_COMMITTED_SPLICE_WARN_LOCK = Lock()
+_COMMITTED_SPLICE_WARNED = False
+
+
+def _warn_once_high_splice_spans(
+    spans: int, *, max_spans: int, stopped_reason: str | None
+) -> None:
+    global _COMMITTED_SPLICE_WARNED
+    if spans <= _COMMITTED_SPLICE_WARN_SPANS:
+        return
+    with _COMMITTED_SPLICE_WARN_LOCK:
+        if _COMMITTED_SPLICE_WARNED:
+            return
+        _COMMITTED_SPLICE_WARNED = True
+    LOGGER.warning(
+        "[mtplx] BPE token splice used %d spans (> %d warn threshold, cap=%d, stopped_reason=%s); "
+        "long sessions approaching max_spans may fall back to re-prefill.",
+        int(spans),
+        _COMMITTED_SPLICE_WARN_SPANS,
+        int(max_spans),
+        stopped_reason,
+    )
 
 
 def _is_chat_control_token(tokenizer: Any, token_id: int) -> bool:
@@ -17521,6 +17545,7 @@ def _splice_committed_token_ids(
     max_spans: int = _COMMITTED_SPLICE_MAX_SPANS,
     substitute_reasoning: bool = False,
     visible_gate: Callable[[str, bool], str] | None = None,
+    include_stopped_reason: bool = False,
 ) -> tuple[list[int], dict[str, Any]]:
     """Re-express ``prompt_ids`` with the session's committed ids wherever the
     two decode to the same text.
@@ -17566,9 +17591,13 @@ def _splice_committed_token_ids(
     stream = list(map(int, committed))
     receipt: dict[str, Any] = {"spans": 0, "tokens_in": 0, "tokens_out": 0}
     if not prompt or not stream:
+        if include_stopped_reason:
+            receipt["stopped_reason"] = None
         return prompt, receipt
     common = common_prefix_len(prompt, stream)
     if common >= len(prompt) or common >= len(stream):
+        if include_stopped_reason:
+            receipt["stopped_reason"] = None
         return prompt, receipt
 
     def _text(ids: Sequence[int]) -> str | None:
@@ -17588,6 +17617,7 @@ def _splice_committed_token_ids(
     p = common
     c = common
     spans = 0
+    stopped_reason: str | None = None
     while p < len(prompt) and c < len(stream):
         if prompt[p] == stream[c]:
             # The whole equal run at once (C-speed slices): a token at a time
@@ -17599,6 +17629,7 @@ def _splice_committed_token_ids(
             c += run
             continue
         if spans >= max_spans:
+            stopped_reason = "max_spans_exceeded"
             break
         # Whitespace the response stripped. The visible content is served
         # with its leading and trailing whitespace removed, so the model's
@@ -17640,6 +17671,7 @@ def _splice_committed_token_ids(
             if found is not None:
                 break
         if found is None:
+            stopped_reason = "window_exceeded"
             break
         dp, dc = found
         out.extend(stream[c : c + dc])
@@ -17653,6 +17685,12 @@ def _splice_committed_token_ids(
     if spans:
         receipt["first_divergence"] = int(common)
         receipt["cp_after"] = int(common_prefix_len(out, stream))
+    if include_stopped_reason:
+        receipt["stopped_reason"] = stopped_reason
+    if spans > _COMMITTED_SPLICE_WARN_SPANS:
+        _warn_once_high_splice_spans(
+            spans, max_spans=max_spans, stopped_reason=stopped_reason
+        )
     return out, receipt
 
 
@@ -18472,7 +18510,10 @@ def _committed_splice_reach(
     if not _committed_token_splice_enabled():
         return None
     spliced_ids, receipt = _splice_committed_token_ids(
-        prompt_ids, committed, state.runtime.tokenizer
+        prompt_ids,
+        committed,
+        state.runtime.tokenizer,
+        include_stopped_reason=True,
     )
     if not receipt.get("spans"):
         return None
@@ -18500,9 +18541,10 @@ def _splice_prompt_onto_committed(
         state.runtime.tokenizer,
         substitute_reasoning=substitute_reasoning,
         visible_gate=visible_gate,
+        include_stopped_reason=True,
     )
     if not receipt.get("spans"):
-        if receipt.get("stopped"):
+        if receipt.get("stopped") or receipt.get("stopped_reason"):
             # The turn walk names why the prompt left the bank where it did.
             outcome["token_splice"] = receipt
         return None
@@ -20528,6 +20570,238 @@ def _remember_block_draft_runtime_widths(
         pass
 
 
+_SESSION_PREFIX_REUSE_LOCK = Lock()
+_MAX_TRACKED_PREFIX_SESSIONS = 256
+_ACTIVE_REQUEST_TELEMETRY_LOCK = Lock()
+_ACTIVE_REQUEST_TELEMETRY_BASELINES: dict[str, dict[str, Any]] = {}
+_MAX_ACTIVE_TELEMETRY_BASELINES = 256
+
+
+def _capture_request_telemetry_baseline(
+    state: Any,
+    request_id: str | None,
+    *,
+    energy_source: Any = None,
+    energy_start_j: float | None = None,
+) -> None:
+    """Record per-request start energy & native stage totals for cancel flush."""
+    rid = str(request_id or "").strip()
+    if not rid:
+        return
+    if energy_source is None and energy_start_j is None:
+        try:
+            energy_source, energy_start_j = detect_energy_telemetry()
+        except Exception:
+            energy_source, energy_start_j = None, None
+    stage_start: dict[str, Any] | None = None
+    try:
+        native_health = _native_engine_health(state)
+        if isinstance(native_health, dict):
+            stage_start = _compute_stage_native_metrics(native_health, stats=None)
+    except Exception:
+        stage_start = None
+    with _ACTIVE_REQUEST_TELEMETRY_LOCK:
+        if len(_ACTIVE_REQUEST_TELEMETRY_BASELINES) >= _MAX_ACTIVE_TELEMETRY_BASELINES:
+            oldest = next(iter(_ACTIVE_REQUEST_TELEMETRY_BASELINES), None)
+            if oldest is not None:
+                _ACTIVE_REQUEST_TELEMETRY_BASELINES.pop(oldest, None)
+        _ACTIVE_REQUEST_TELEMETRY_BASELINES[rid] = {
+            "energy_source": energy_source,
+            "energy_start_j": energy_start_j,
+            "stage_start": stage_start,
+        }
+
+
+def _pop_request_telemetry_baseline(request_id: str | None) -> dict[str, Any] | None:
+    rid = str(request_id or "").strip()
+    if not rid:
+        return None
+    with _ACTIVE_REQUEST_TELEMETRY_LOCK:
+        return _ACTIVE_REQUEST_TELEMETRY_BASELINES.pop(rid, None)
+
+
+def _stamp_prefix_reuse_metrics(state: Any, record: dict[str, Any]) -> None:
+    """Stamp per-turn & cumulative ``prefix_reuse_pct`` and ``prompt_cached_share_pct``."""
+    raw_pt = record.get("prompt_tokens")
+    raw_ct = record.get("cached_tokens")
+    raw_out = record.get("completion_tokens")
+    prompt_tokens = int(raw_pt) if isinstance(raw_pt, (int, float)) and not isinstance(raw_pt, bool) else None
+    cached_tokens = int(raw_ct) if isinstance(raw_ct, (int, float)) and not isinstance(raw_ct, bool) else None
+    completion_tokens = int(raw_out) if isinstance(raw_out, (int, float)) and not isinstance(raw_out, bool) else 0
+
+    if prompt_tokens is not None and prompt_tokens > 0 and cached_tokens is not None:
+        share_pct: float | None = round(
+            max(0.0, min(100.0, 100.0 * max(0, cached_tokens) / prompt_tokens)), 2
+        )
+    else:
+        share_pct = None
+    record.setdefault("prompt_cached_share_pct", share_pct)
+
+    session_id = str(record.get("session_id") or "").strip()
+    is_warmup = bool(record.get("warmup"))
+    if not session_id or is_warmup or state is None:
+        record.setdefault("prefix_reuse_pct", None)
+        record.setdefault("cumulative_prefix_reuse_pct", None)
+        record.setdefault("cumulative_prompt_cached_share_pct", share_pct)
+        return
+
+    with _SESSION_PREFIX_REUSE_LOCK:
+        tracker = getattr(state, "_session_prefix_reuse_tracker", None)
+        if not isinstance(tracker, dict):
+            tracker = {}
+            try:
+                setattr(state, "_session_prefix_reuse_tracker", tracker)
+            except Exception:
+                record.setdefault("prefix_reuse_pct", None)
+                record.setdefault("cumulative_prefix_reuse_pct", None)
+                record.setdefault("cumulative_prompt_cached_share_pct", share_pct)
+                return
+        entry = tracker.get(session_id)
+        if entry is None:
+            if len(tracker) >= _MAX_TRACKED_PREFIX_SESSIONS:
+                oldest = next(iter(tracker), None)
+                if oldest is not None:
+                    tracker.pop(oldest, None)
+            entry = {
+                "prev_context_tokens": 0,
+                "cum_prompt_tokens": 0,
+                "cum_cached_tokens": 0,
+                "cum_warm_cached_tokens": 0,
+                "cum_prev_context_tokens": 0,
+            }
+            tracker[session_id] = entry
+
+        prev_ctx = int(entry["prev_context_tokens"])
+        if prev_ctx > 0 and cached_tokens is not None:
+            reuse_pct: float | None = round(
+                max(0.0, min(100.0, 100.0 * max(0, cached_tokens) / prev_ctx)), 2
+            )
+            entry["cum_warm_cached_tokens"] += min(max(0, cached_tokens), prev_ctx)
+            entry["cum_prev_context_tokens"] += prev_ctx
+        else:
+            reuse_pct = None
+
+        if prompt_tokens is not None and prompt_tokens > 0 and cached_tokens is not None:
+            entry["cum_prompt_tokens"] += prompt_tokens
+            entry["cum_cached_tokens"] += max(0, cached_tokens)
+
+        cum_prompt = int(entry["cum_prompt_tokens"])
+        cum_cached = int(entry["cum_cached_tokens"])
+        cum_prev = int(entry["cum_prev_context_tokens"])
+        cum_warm_cached = int(entry["cum_warm_cached_tokens"])
+
+        cum_share_pct = (
+            round(max(0.0, min(100.0, 100.0 * cum_cached / cum_prompt)), 2)
+            if cum_prompt > 0
+            else None
+        )
+        cum_reuse_pct = (
+            round(max(0.0, min(100.0, 100.0 * cum_warm_cached / cum_prev)), 2)
+            if cum_prev > 0
+            else None
+        )
+
+        # Advance prev_context_tokens on completed (non-error, non-cancelled) turns
+        # or when a banked final state explicitly recorded tokens.
+        banked_tok = int(record.get("session_final_state_banked_tokens") or 0)
+        if (
+            prompt_tokens is not None
+            and prompt_tokens > 0
+            and not bool(record.get("request_cancelled"))
+            and not bool(record.get("stream_error"))
+        ):
+            entry["prev_context_tokens"] = prompt_tokens + max(0, completion_tokens)
+        elif banked_tok > 0:
+            entry["prev_context_tokens"] = banked_tok
+
+    record.setdefault("prefix_reuse_pct", reuse_pct)
+    record.setdefault("cumulative_prefix_reuse_pct", cum_reuse_pct)
+    record.setdefault("cumulative_prompt_cached_share_pct", cum_share_pct)
+
+
+def _record_session_native_totals(state: Any, record: dict[str, Any]) -> None:
+    """Accumulate rounds-weighted native stage counters on ``state`` for /health & logs."""
+    if state is None or bool(record.get("warmup")):
+        return
+    try:
+        totals = getattr(state, "_session_native_stage_totals", None)
+        if not isinstance(totals, dict):
+            totals = {
+                "prefill_native_steps": 0,
+                "prefill_total_steps": 0,
+                "draft_native_rounds": 0,
+                "draft_total_rounds": 0,
+                "verify_native_rounds": 0,
+                "verify_total_rounds": 0,
+            }
+            setattr(state, "_session_native_stage_totals", totals)
+        pf_n = record.get("prefill_native_steps")
+        pf_t = record.get("prefill_total_steps")
+        if (
+            isinstance(pf_n, int)
+            and not isinstance(pf_n, bool)
+            and isinstance(pf_t, int)
+            and not isinstance(pf_t, bool)
+            and pf_t > 0
+        ):
+            totals["prefill_native_steps"] += max(0, pf_n)
+            totals["prefill_total_steps"] += max(pf_n, pf_t)
+        dn = record.get("draft_native_rounds")
+        dt = record.get("draft_total_rounds")
+        if (
+            isinstance(dn, int)
+            and not isinstance(dn, bool)
+            and isinstance(dt, int)
+            and not isinstance(dt, bool)
+            and dt > 0
+        ):
+            totals["draft_native_rounds"] += max(0, dn)
+            totals["draft_total_rounds"] += max(dn, dt)
+        vn = record.get("verify_native_rounds")
+        vt = record.get("verify_total_rounds")
+        if (
+            isinstance(vn, int)
+            and not isinstance(vn, bool)
+            and isinstance(vt, int)
+            and not isinstance(vt, bool)
+            and vt > 0
+        ):
+            totals["verify_native_rounds"] += max(0, vn)
+            totals["verify_total_rounds"] += max(vn, vt)
+        weighted = _honest_native_round_pct(
+            draft_native_rounds=int(totals["draft_native_rounds"]),
+            draft_total_rounds=int(totals["draft_total_rounds"]),
+            verify_native_rounds=int(totals["verify_native_rounds"]),
+            verify_total_rounds=int(totals["verify_total_rounds"]),
+            require_draft=int(totals["draft_total_rounds"]) > 0,
+        )
+        record.setdefault("session_native_round_pct_weighted", weighted)
+        smode_rt = record.get("smode_runtime")
+        if isinstance(smode_rt, Mapping) and "kv_quant_active" in smode_rt:
+            kv_q = str(smode_rt.get("kv_quant_active") or "off").strip().lower()
+            setattr(state, "_last_qsa_kv_int8_active", kv_q == "qsa-int8")
+    except Exception:
+        pass
+
+
+def _stamp_splice_telemetry(record: dict[str, Any]) -> None:
+    """Expose top-level ``splice_span_count`` and ``splice_stopped_reason``."""
+    crc = record.get("committed_reasoning_canonicalization")
+    ts = crc.get("token_splice") if isinstance(crc, Mapping) else None
+    if isinstance(ts, Mapping):
+        record.setdefault("splice_span_count", int(ts.get("spans") or 0))
+        stopped = ts.get("stopped_reason")
+        if stopped is None and ts.get("stopped") in (
+            "window_exceeded",
+            "max_spans_exceeded",
+        ):
+            stopped = ts.get("stopped")
+        record.setdefault("splice_stopped_reason", stopped)
+    else:
+        record.setdefault("splice_span_count", 0)
+        record.setdefault("splice_stopped_reason", None)
+
+
 def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> bool:
     """Single sink for per-request telemetry records.
 
@@ -20654,6 +20928,19 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> boo
         record.setdefault(key, value)
     for key, value in _POWER_TELEMETRY_CACHE.snapshot().items():
         record.setdefault(key, value)
+    # Lock-free cached Overdrive thermal/clock snapshot (zero OS calls).
+    governor = getattr(state, "overdrive", None)
+    snap_fn = getattr(governor, "cached_telemetry_snapshot", None)
+    if callable(snap_fn):
+        try:
+            for key, value in snap_fn().items():
+                record.setdefault(key, value)
+        except Exception:
+            pass
+    _stamp_prefix_reuse_metrics(state, record)
+    _stamp_splice_telemetry(record)
+    _record_session_native_totals(state, record)
+    _pop_request_telemetry_baseline(record.get("request_id"))
     # The speed and quality dial this row was served at (mtplx/precision.py).
     for key, value in (getattr(state, "precision_fields", None) or {}).items():
         record.setdefault(key, value)
@@ -31075,6 +31362,32 @@ def _effective_attention_quant(
     return "exact"
 
 
+_CACHE_IDENTITY_ERROR_LOCK = Lock()
+_CACHE_IDENTITY_ERROR_COUNTERS: dict[str, int] = {}
+_CACHE_IDENTITY_ERROR_WARNED: set[tuple[str, str]] = set()
+
+
+def _note_cache_identity_error(site: str, exc: BaseException) -> None:
+    """Count and loudly warn on cache-identity probe errors so typos never collide keys."""
+    exc_name = type(exc).__name__
+    key = (site, exc_name)
+    should_warn = False
+    with _CACHE_IDENTITY_ERROR_LOCK:
+        count = _CACHE_IDENTITY_ERROR_COUNTERS.get(site, 0) + 1
+        _CACHE_IDENTITY_ERROR_COUNTERS[site] = count
+        if key not in _CACHE_IDENTITY_ERROR_WARNED or (count % 100) == 0:
+            _CACHE_IDENTITY_ERROR_WARNED.add(key)
+            should_warn = True
+    if should_warn:
+        LOGGER.warning(
+            "[mtplx] cache identity probe failed at %s (count=%d): %s: %s",
+            site,
+            count,
+            exc_name,
+            exc,
+        )
+
+
 def _compute_server_profile_digest(
     *,
     model_path: str,
@@ -31117,8 +31430,8 @@ def _compute_server_profile_digest(
             and kv_int8_smode_enabled(smode=True)
         ):
             payload["qsa_kv_quant"] = "sym-int8"
-    except Exception:
-        pass
+    except Exception as exc:
+        _note_cache_identity_error("profile_digest.qsa_kv_quant", exc)
     if _q8_nax_smode_identity_active(mode):
         payload["q8_nax_matmul"] = "v1"
     if _moe_staged_nax_smode_identity_active(mode):
@@ -31140,12 +31453,12 @@ def _q8_nax_smode_identity_active(mode: Any) -> bool:
             return False
         if not nax_detect.nax_available():
             return False
-        raw_qp = os.environ.get(qwen4_qproduct.ENV_VAR)
-        if raw_qp is not None and raw_qp.strip().lower() in ("0", "false", "no", "off", "disabled"):
+        if not qwen4_qproduct.qwen4_qproduct_enabled():
             return False
         raw = os.environ.get(nax_q8_matmul.ENV_SMODE_ENABLE)
         return not (raw is not None and raw.strip().lower() in nax_q8_matmul._DISABLE_TOKENS)
-    except Exception:
+    except Exception as exc:
+        _note_cache_identity_error("profile_digest.q8_nax_matmul", exc)
         return False
 
 
@@ -31160,11 +31473,12 @@ def _moe_staged_nax_smode_identity_active(mode: Any) -> bool:
             return False
         if not nax_detect.nax_available():
             return False
-        raw = os.environ.get(moe_staged_nax.ENV_ENABLE)
+        raw = os.environ.get(moe_staged_nax.ENV_MOE_STAGED_NAX)
         return not (
             raw is not None and raw.strip().lower() in ("0", "false", "no", "off", "disabled")
         )
-    except Exception:
+    except Exception as exc:
+        _note_cache_identity_error("profile_digest.moe_staged_nax", exc)
         return False
 
 
@@ -31215,6 +31529,7 @@ class _IOReportEnergySampler:
         self._channels_key: Any = None
         self._prev_sample: Any = None
         self._cumulative_joules: float = 0.0
+        self._cumulative_gpu_joules: float = 0.0
 
     def _cf_str(self, text: str) -> Any:
         return self._cf.CFStringCreateWithCString(None, text.encode("utf-8"), 0x08000100)
@@ -31340,18 +31655,27 @@ class _IOReportEnergySampler:
             self._available = False
         return self._available
 
-    def sample_cumulative_joules(self) -> tuple[bool, float | None]:
+    def sample_cumulative_breakdown(self) -> tuple[bool, float | None, float | None]:
+        """Return ``(available, cumulative_gpu_joules, cumulative_package_joules)``."""
         with self._lock:
             if not self._init_locked():
-                return False, None
+                return False, None, None
             if not self._sub or not self._sub_channels or not self._prev_sample:
-                return True, round(self._cumulative_joules, 6)
+                return (
+                    True,
+                    round(self._cumulative_gpu_joules, 6),
+                    round(self._cumulative_joules, 6),
+                )
             try:
                 now_sample = self._ior.IOReportCreateSamples(
                     self._sub, self._sub_channels, None
                 )
                 if not now_sample:
-                    return True, round(self._cumulative_joules, 6)
+                    return (
+                        True,
+                        round(self._cumulative_gpu_joules, 6),
+                        round(self._cumulative_joules, 6),
+                    )
                 delta = self._ior.IOReportCreateSamplesDelta(
                     self._prev_sample, now_sample, None
                 )
@@ -31363,6 +31687,7 @@ class _IOReportEnergySampler:
                         if arr:
                             count = int(self._cf.CFArrayGetCount(arr))
                             delta_j = 0.0
+                            delta_gpu_j = 0.0
                             for idx in range(count):
                                 elem = self._cf.CFArrayGetValueAtIndex(arr, idx)
                                 name = self._py_str(
@@ -31380,16 +31705,95 @@ class _IOReportEnergySampler:
                                     self._ior.IOReportSimpleGetIntegerValue(elem, 0)
                                 )
                                 if raw_val > 0:
-                                    delta_j += raw_val * scale
+                                    channel_j = raw_val * scale
+                                    delta_j += channel_j
+                                    if name == "GPU Energy":
+                                        delta_gpu_j += channel_j
                             self._cumulative_joules += max(0.0, delta_j)
+                            self._cumulative_gpu_joules += max(0.0, delta_gpu_j)
                     finally:
                         self._cf.CFRelease(delta)
             except Exception:
-                return True, round(self._cumulative_joules, 6)
-            return True, round(self._cumulative_joules, 6)
+                return (
+                    True,
+                    round(self._cumulative_gpu_joules, 6),
+                    round(self._cumulative_joules, 6),
+                )
+            return (
+                True,
+                round(self._cumulative_gpu_joules, 6),
+                round(self._cumulative_joules, 6),
+            )
+
+    def sample_cumulative_joules(self) -> tuple[bool, float | None]:
+        available, _gpu_j, pkg_j = self.sample_cumulative_breakdown()
+        return available, pkg_j
 
 
 _IOREPORT_ENERGY_SAMPLER = _IOReportEnergySampler()
+
+
+class _IOReportLivePowerReader:
+    """Non-blocking unprivileged GPU & package watt reader over cumulative IOReport totals.
+
+    Tracks its own timestamped baseline against ``_IOReportEnergySampler`` so
+    Overdrive telemetry reads never disturb per-request cumulative energy deltas.
+    """
+
+    def __init__(
+        self,
+        sampler: Any | None = None,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        min_window_s: float = 0.05,
+    ) -> None:
+        self._sampler = sampler if sampler is not None else _IOREPORT_ENERGY_SAMPLER
+        self._clock = clock
+        self._min_window_s = max(0.01, float(min_window_s))
+        self._lock = Lock()
+        self._prev_ts: float | None = None
+        self._prev_gpu_j: float | None = None
+        self._prev_pkg_j: float | None = None
+        self._last_gpu_w: float | None = None
+        self._last_pkg_w: float | None = None
+
+    def _refresh_locked(self) -> tuple[float | None, float | None]:
+        if sys.platform != "darwin":
+            return (None, None)
+        now = float(self._clock())
+        if (
+            self._prev_ts is not None
+            and (now - self._prev_ts) < self._min_window_s
+            and (self._last_gpu_w is not None or self._last_pkg_w is not None)
+        ):
+            return (self._last_gpu_w, self._last_pkg_w)
+        ok, gpu_j, pkg_j = self._sampler.sample_cumulative_breakdown()
+        if not ok or gpu_j is None or pkg_j is None:
+            return (self._last_gpu_w, self._last_pkg_w)
+        if self._prev_ts is None or self._prev_gpu_j is None or self._prev_pkg_j is None:
+            self._prev_ts = now
+            self._prev_gpu_j = float(gpu_j)
+            self._prev_pkg_j = float(pkg_j)
+            return (self._last_gpu_w, self._last_pkg_w)
+        dt = now - self._prev_ts
+        if dt < self._min_window_s:
+            return (self._last_gpu_w, self._last_pkg_w)
+        self._last_gpu_w = round(max(0.0, (float(gpu_j) - self._prev_gpu_j) / dt), 2)
+        self._last_pkg_w = round(max(0.0, (float(pkg_j) - self._prev_pkg_j) / dt), 2)
+        self._prev_ts = now
+        self._prev_gpu_j = float(gpu_j)
+        self._prev_pkg_j = float(pkg_j)
+        return (self._last_gpu_w, self._last_pkg_w)
+
+    def read_gpu_w(self) -> float | None:
+        with self._lock:
+            gpu_w, _pkg_w = self._refresh_locked()
+            return gpu_w
+
+    def read_package_w(self) -> float | None:
+        with self._lock:
+            _gpu_w, pkg_w = self._refresh_locked()
+            return pkg_w
 
 
 def detect_energy_telemetry() -> tuple[Any, float | None]:
@@ -31674,11 +32078,61 @@ def _receipt_requires_draft_stage(
 
 def _normalize_smode_kv_mode(raw: Any) -> str:
     norm = str(raw or "").strip().lower().replace("-", "_")
+    if norm in {"qsa_int8", "sym_int8", "qsa_kv_int8", "qsa_sym_int8"}:
+        return "qsa-int8"
     if norm in {"q8", "int8", "rot_int8", "rot8", "tiered_rot_q8", "tiered_rot_int8"}:
         return "q8"
     if norm in {"q4", "int4", "rot_int4", "rot4", "rot_k5v4", "k5v4", "tiered_rot_q4", "tiered_rot_int4"}:
         return "q4"
     return "off"
+
+
+def _has_live_qsa_kv_int8_cache(
+    state: Any | None,
+    *,
+    runtime: Any | None,
+    smode_session: Any | None,
+    stats: Mapping[str, Any] | None,
+    v3_smode: Mapping[str, Any] | None,
+) -> bool:
+    """True only when symmetric INT8 QSA KV (``SymInt8KVBank``) is actually live."""
+    if isinstance(stats, Mapping):
+        if stats.get("qsa_kv_int8_active") is True:
+            return True
+        cva = stats.get("compiled_verify_admission")
+        bd_meta = cva.get("block_drafter") if isinstance(cva, Mapping) else None
+        if isinstance(bd_meta, Mapping) and bd_meta.get("qsa_kv_int8_active") is True:
+            return True
+        lc = stats.get("launch_cuts")
+        if isinstance(lc, Mapping):
+            engaged = lc.get("engaged") if isinstance(lc.get("engaged"), Mapping) else lc
+            raw_cnt = engaged.get("kv_int8_nax_attend")
+            if isinstance(raw_cnt, (int, float)) and not isinstance(raw_cnt, bool) and raw_cnt > 0:
+                return True
+            if isinstance(raw_cnt, Mapping):
+                c_val = raw_cnt.get("engaged") or raw_cnt.get("calls") or 0
+                if isinstance(c_val, (int, float)) and c_val > 0:
+                    return True
+    if isinstance(v3_smode, Mapping) and v3_smode.get("qsa_kv_int8_active") is True:
+        return True
+    if smode_session is not None and getattr(smode_session, "qsa_kv_int8_active", False) is True:
+        return True
+
+    def _cache_has_kv_i8(cache_obj: Any) -> bool:
+        if isinstance(cache_obj, (list, tuple)):
+            for entry in cache_obj:
+                if getattr(entry, "kv_i8", None) is not None:
+                    return True
+        return False
+
+    if runtime is not None:
+        for attr in ("cache", "active_cache", "kv_cache"):
+            if _cache_has_kv_i8(getattr(runtime, attr, None)):
+                return True
+    if state is not None and stats is None:
+        if getattr(state, "_last_qsa_kv_int8_active", False) is True:
+            return True
+    return False
 
 
 def _resolve_smode_kv_quant_active(
@@ -31691,6 +32145,7 @@ def _resolve_smode_kv_quant_active(
 ) -> str:
     """Report actual active KV quant mode without trusting dead env stamps.
 
+    Returns ``"qsa-int8" | "q8" | "q4" | "off"`` from live cache/kernel truth.
     Never imports ``mtplx.smode`` when lossless.
     """
     paged_kv = str(
@@ -31710,6 +32165,15 @@ def _resolve_smode_kv_quant_active(
         or getattr(runtime, "_active_smode_session", None)
         or (getattr(state, "smode_session", None) if state is not None else None)
     )
+    if _has_live_qsa_kv_int8_cache(
+        state,
+        runtime=runtime,
+        smode_session=smode_session,
+        stats=stats,
+        v3_smode=v3_smode if isinstance(v3_smode, Mapping) else None,
+    ):
+        return "qsa-int8"
+
     kv_rt_enabled: bool | None = None
     if isinstance(v3_smode, Mapping) and "kv_quant_runtime_enabled" in v3_smode:
         kv_rt_enabled = bool(v3_smode.get("kv_quant_runtime_enabled"))
@@ -31738,6 +32202,8 @@ def _resolve_smode_kv_quant_active(
         return paged_kv
 
     if isinstance(v3_smode, Mapping):
+        if _normalize_smode_kv_mode(v3_smode.get("kv_mode")) == "qsa-int8" and kv_rt_enabled is True:
+            return "qsa-int8"
         kv_tiered = v3_smode.get("kv_tiered_rot")
         if isinstance(kv_tiered, Mapping) and "active" in kv_tiered:
             if bool(kv_tiered.get("active")):
@@ -31752,14 +32218,17 @@ def _resolve_smode_kv_quant_active(
                 return mapped if mapped != "off" else "q8"
             return paged_kv
 
-    if smode_session is not None and hasattr(smode_session, "tiered_rot_kv_active"):
-        if bool(getattr(smode_session, "tiered_rot_kv_active", False)):
-            sess_kv_mode = getattr(getattr(smode_session, "profile", None), "kv_mode", None)
-            mapped = _normalize_smode_kv_mode(
-                sess_kv_mode or os.environ.get("MTPLX_SMODE_KV_QUANT")
-            )
-            return mapped if mapped != "off" else "q8"
-        return paged_kv
+    if smode_session is not None:
+        sess_kv_mode = getattr(getattr(smode_session, "profile", None), "kv_mode", None)
+        if kv_rt_enabled is True and _normalize_smode_kv_mode(sess_kv_mode) == "qsa-int8":
+            return "qsa-int8"
+        if hasattr(smode_session, "tiered_rot_kv_active"):
+            if bool(getattr(smode_session, "tiered_rot_kv_active", False)):
+                mapped = _normalize_smode_kv_mode(
+                    sess_kv_mode or os.environ.get("MTPLX_SMODE_KV_QUANT")
+                )
+                return mapped if mapped != "off" else "q8"
+            return paged_kv
 
     return paged_kv
 
@@ -32092,6 +32561,8 @@ def _build_smode_runtime_payload(
         .lower()
         .replace("_", "-")
     )
+    if ngram_flag == "ram":
+        ngram_flag = "gpu"
     ple_env = str(os.environ.get("MTPLX_PLE_GPU") or "").strip().lower()
     ngram_table_active: str = "off"
     gpu_ple_detected: bool | None = None
@@ -32121,7 +32592,7 @@ def _build_smode_runtime_payload(
         ngram_table_active = "ssd"
     elif ngram_flag in {"gpu", "ssd"}:
         ngram_table_active = ngram_flag
-    elif ple_env in {"1", "true", "yes", "on", "gpu"}:
+    elif ple_env in {"1", "true", "yes", "on", "gpu", "ram"}:
         ngram_table_active = "gpu"
     elif ple_env in {"0", "false", "no", "off", "ssd"}:
         ngram_table_active = "ssd"
@@ -32302,6 +32773,20 @@ def _compute_stage_native_metrics(
                 else:
                     verify_native += n_cnt
                     verify_total += s_total
+        if prefill_total == 0:
+            raw_nh_pf_total = native_health.get("prefill_total_steps")
+            raw_nh_pf_native = native_health.get("prefill_native_steps")
+            if (
+                isinstance(raw_nh_pf_total, int)
+                and not isinstance(raw_nh_pf_total, bool)
+                and raw_nh_pf_total > 0
+            ):
+                if raw_nh_pf_native is None:
+                    prefill_native = None
+                    prefill_total = raw_nh_pf_total
+                elif isinstance(raw_nh_pf_native, int) and not isinstance(raw_nh_pf_native, bool):
+                    prefill_native = max(0, raw_nh_pf_native)
+                    prefill_total = max(prefill_native, raw_nh_pf_total)
         if verify_total == 0 and int(v3_decode_rounds) > 0:
             # Record observed V3 decode rounds WITHOUT fabricating native_rounds!
             verify_total = int(v3_decode_rounds)
@@ -32310,7 +32795,7 @@ def _compute_stage_native_metrics(
         isinstance(stats, dict)
         and "prefill_native_pct" in stats
         and stats.get("prefill_native_pct") is None
-        and prefill_native == 0
+        and stats.get("prefill_native_steps") is None
         and prefill_total > 0
     ):
         prefill_native = None
@@ -32578,6 +33063,36 @@ def _runtime_receipt_health_fields(state: Any) -> dict[str, Any]:
         v3_decode_rounds=v3_decode_rounds,
         require_draft=_receipt_requires_draft_stage(state, None),
     )
+    sess_totals = (
+        getattr(state, "_session_native_stage_totals", None)
+        if state is not None
+        else None
+    )
+    if (
+        isinstance(sess_totals, Mapping)
+        and int(stage_metrics.get("prefill_total_steps") or 0) == 0
+        and int(sess_totals.get("prefill_total_steps") or 0) > 0
+    ):
+        pf_n = max(0, int(sess_totals.get("prefill_native_steps") or 0))
+        pf_t = max(pf_n, int(sess_totals.get("prefill_total_steps") or 0))
+        stage_metrics = dict(stage_metrics)
+        stage_metrics["prefill_native_steps"] = pf_n
+        stage_metrics["prefill_total_steps"] = pf_t
+        stage_metrics["prefill_native_pct"] = _stage_native_pct(pf_n, pf_t)
+    session_weighted_pct: float | None = None
+    if isinstance(sess_totals, Mapping) and (
+        int(sess_totals.get("verify_total_rounds") or 0) > 0
+        or int(sess_totals.get("draft_total_rounds") or 0) > 0
+    ):
+        session_weighted_pct = _honest_native_round_pct(
+            draft_native_rounds=int(sess_totals.get("draft_native_rounds") or 0),
+            draft_total_rounds=int(sess_totals.get("draft_total_rounds") or 0),
+            verify_native_rounds=int(sess_totals.get("verify_native_rounds") or 0),
+            verify_total_rounds=int(sess_totals.get("verify_total_rounds") or 0),
+            require_draft=int(sess_totals.get("draft_total_rounds") or 0) > 0,
+        )
+    else:
+        session_weighted_pct = stage_metrics["native_round_pct"]
     receipt = build_runtime_receipt(state)
     payload = _overlay_honest_receipt_payload(
         receipt.to_dict(),
@@ -32605,6 +33120,7 @@ def _runtime_receipt_health_fields(state: Any) -> dict[str, Any]:
         "verify_total_rounds": payload["verify_total_rounds"],
         "verify_native_pct": payload["verify_native_pct"],
         "native_round_pct": payload["native_round_pct"],
+        "session_native_round_pct_weighted": session_weighted_pct,
         "decline_counters": payload["decline_counters"],
         "smode_runtime": payload["smode_runtime"],
         "top_decline_reason": payload["top_decline_reason"],
@@ -36214,6 +36730,21 @@ def _native_engine_health(
         status=st,
         native_health=report,
     )
+    sess_totals = (
+        getattr(state, "_session_native_stage_totals", None)
+        if state is not None
+        else None
+    )
+    if (
+        isinstance(sess_totals, Mapping)
+        and int(report.get("prefill_total_steps") or 0) == 0
+        and int(sess_totals.get("prefill_total_steps") or 0) > 0
+    ):
+        pf_n = max(0, int(sess_totals.get("prefill_native_steps") or 0))
+        pf_t = max(pf_n, int(sess_totals.get("prefill_total_steps") or 0))
+        report["prefill_native_steps"] = pf_n
+        report["prefill_total_steps"] = pf_t
+        report["prefill_native_pct"] = _stage_native_pct(pf_n, pf_t)
     return report
 
 
@@ -37700,7 +38231,135 @@ def _partial_stream_engine_fields(
                     fields["drafted_tokens"] = sum(int(x or 0) for x in drf)
                 except (TypeError, ValueError):
                     pass
+            # Derive stage percentages when live flight recorded counts without pcts.
+            if (
+                "draft_native_rounds" in fields
+                and "draft_total_rounds" in fields
+                and fields.get("draft_native_pct") is None
+            ):
+                fields["draft_native_pct"] = _stage_native_pct(
+                    int(fields["draft_native_rounds"] or 0),
+                    int(fields["draft_total_rounds"] or 0),
+                )
+            if (
+                "verify_native_rounds" in fields
+                and "verify_total_rounds" in fields
+                and fields.get("verify_native_pct") is None
+            ):
+                fields["verify_native_pct"] = _stage_native_pct(
+                    int(fields["verify_native_rounds"] or 0),
+                    int(fields["verify_total_rounds"] or 0),
+                )
+            if (
+                fields.get("native_round_pct") is None
+                and ("verify_total_rounds" in fields or "draft_total_rounds" in fields)
+            ):
+                fields["native_round_pct"] = _honest_native_round_pct(
+                    draft_native_rounds=int(fields.get("draft_native_rounds") or 0),
+                    draft_total_rounds=int(fields.get("draft_total_rounds") or 0),
+                    verify_native_rounds=int(fields.get("verify_native_rounds") or 0),
+                    verify_total_rounds=int(fields.get("verify_total_rounds") or 0),
+                    require_draft=generation_mode in ("mtp", "block-drafter"),
+                )
+
+    baseline = _pop_request_telemetry_baseline(response_id)
+    if baseline is not None:
+        start_src = baseline.get("energy_source")
+        start_j = baseline.get("energy_start_j")
+        if start_j is not None:
+            try:
+                end_src, end_j = detect_energy_telemetry()
+                if end_j is not None and end_src == start_src:
+                    fields["energy_source"] = getattr(end_src, "value", str(end_src))
+                    fields["energy_joules"] = round(
+                        max(0.0, float(end_j) - float(start_j)), 6
+                    )
+            except Exception:
+                pass
+        stage_start = baseline.get("stage_start")
+        if (
+            isinstance(stage_start, Mapping)
+            and fields.get("verify_native_pct") is None
+            and fields.get("draft_native_pct") is None
+        ):
+            try:
+                nh_now = _native_engine_health(state)
+                if isinstance(nh_now, dict):
+                    stage_now = _compute_stage_native_metrics(nh_now, stats=None)
+                    dn = max(
+                        0,
+                        int(stage_now.get("draft_native_rounds") or 0)
+                        - int(stage_start.get("draft_native_rounds") or 0),
+                    )
+                    dt = max(
+                        dn,
+                        int(stage_now.get("draft_total_rounds") or 0)
+                        - int(stage_start.get("draft_total_rounds") or 0),
+                    )
+                    vn = max(
+                        0,
+                        int(stage_now.get("verify_native_rounds") or 0)
+                        - int(stage_start.get("verify_native_rounds") or 0),
+                    )
+                    vt = max(
+                        vn,
+                        int(stage_now.get("verify_total_rounds") or 0)
+                        - int(stage_start.get("verify_total_rounds") or 0),
+                    )
+                    pf_n_now = stage_now.get("prefill_native_steps")
+                    pf_n_start = stage_start.get("prefill_native_steps")
+                    pf_t_delta = max(
+                        0,
+                        int(stage_now.get("prefill_total_steps") or 0)
+                        - int(stage_start.get("prefill_total_steps") or 0),
+                    )
+                    if pf_n_now is not None and pf_n_start is not None and pf_t_delta > 0:
+                        pf_n_delta = max(0, int(pf_n_now) - int(pf_n_start))
+                        pf_t_delta = max(pf_n_delta, pf_t_delta)
+                        fields["prefill_native_steps"] = pf_n_delta
+                        fields["prefill_total_steps"] = pf_t_delta
+                        fields["prefill_native_pct"] = _stage_native_pct(
+                            pf_n_delta, pf_t_delta
+                        )
+                    fields["draft_native_rounds"] = dn
+                    fields["draft_total_rounds"] = dt
+                    fields["draft_native_pct"] = _stage_native_pct(dn, dt)
+                    fields["verify_native_rounds"] = vn
+                    fields["verify_total_rounds"] = vt
+                    fields["verify_native_pct"] = _stage_native_pct(vn, vt)
+                    fields["native_round_pct"] = _honest_native_round_pct(
+                        draft_native_rounds=dn,
+                        draft_total_rounds=dt,
+                        verify_native_rounds=vn,
+                        verify_total_rounds=vt,
+                        require_draft=generation_mode in ("mtp", "block-drafter"),
+                    )
+                    start_dec = stage_start.get("decline_counters") or {}
+                    now_dec = stage_now.get("decline_counters") or {}
+                    delta_dec: dict[str, int] = {}
+                    for dk, dv in now_dec.items():
+                        diff = int(dv or 0) - int(start_dec.get(dk, 0) or 0)
+                        if diff > 0:
+                            delta_dec[str(dk)] = diff
+                    fields.setdefault("decline_counters", dict(sorted(delta_dec.items())))
+            except Exception:
+                pass
+    fields.setdefault("decline_counters", {})
     return fields
+
+
+def _merge_partial_metric_layer(
+    envelope: dict[str, Any],
+    layer: Mapping[str, Any],
+) -> None:
+    """Merge ``layer`` into ``envelope`` without clobbering values with None or non-empty dicts with {}."""
+    for key, val in layer.items():
+        existing = envelope.get(key)
+        if val is None and existing is not None:
+            continue
+        if isinstance(val, Mapping) and not val and isinstance(existing, Mapping) and existing:
+            continue
+        envelope[key] = val
 
 
 def _record_stream_cancellation_metric(
@@ -37787,8 +38446,8 @@ def _record_stream_cancellation_metric(
         response_id=response_id,
         request_observability=request_observability,
     )
-    envelope.update(partial_engine)
-    envelope.update(request_observability)
+    _merge_partial_metric_layer(envelope, partial_engine)
+    _merge_partial_metric_layer(envelope, request_observability)
     if partial_engine.get("generation_mode") == "block-drafter":
         envelope["generation_mode"] = "block-drafter"
         envelope["request_generation_mode"] = "block-drafter"
@@ -37967,8 +38626,8 @@ def _record_stream_error_metric(
         response_id=response_id,
         request_observability=request_observability,
     )
-    envelope.update(partial_engine)
-    envelope.update(request_observability)
+    _merge_partial_metric_layer(envelope, partial_engine)
+    _merge_partial_metric_layer(envelope, request_observability)
     if partial_engine.get("generation_mode") == "block-drafter":
         envelope["generation_mode"] = "block-drafter"
         envelope["request_generation_mode"] = "block-drafter"
@@ -38340,8 +38999,8 @@ def _trunk_kv_policy_fingerprint(
                 and kv_int8_smode_enabled(smode=True)
             ):
                 parts.append("qsa_kv_quant=sym-int8")
-        except Exception:
-            pass
+        except Exception as exc:
+            _note_cache_identity_error("session_cache_key.qsa_kv_quant", exc)
         try:
             from mtplx.engine.contracts import ComputeMode, parse_compute_mode
 
@@ -38350,8 +39009,8 @@ def _trunk_kv_policy_fingerprint(
                 parts.append("q8_nax_matmul=on")
             if _moe_staged_nax_smode_identity_active(cm_q8):
                 parts.append("moe_staged_nax=on")
-        except Exception:
-            pass
+        except Exception as exc:
+            _note_cache_identity_error("session_cache_key.nax_smode", exc)
     mtp_batch_lane = getattr(state, "mtp_batch_lane", None)
     if mtp_batch_lane is not None:
         parts.extend(
@@ -39862,7 +40521,10 @@ def _generation_final_postcommit_compatibility(
             }
     if _committed_token_splice_enabled():
         spliced_history, splice_receipt = _splice_committed_token_ids(
-            history_ids, final_token_ids, state.runtime.tokenizer
+            history_ids,
+            final_token_ids,
+            state.runtime.tokenizer,
+            include_stopped_reason=True,
         )
         if splice_receipt.get("spans"):
             if spliced_history == final_token_ids:
@@ -44741,6 +45403,12 @@ def _run_v3_scheduler_generation_dispatched(
         or time.perf_counter()
     )
     energy_start_source, energy_start_j = detect_energy_telemetry()
+    _capture_request_telemetry_baseline(
+        state,
+        req_id,
+        energy_source=energy_start_source,
+        energy_start_j=energy_start_j,
+    )
 
     spec = V3RequestSpec(
         request_id=req_id,
@@ -46174,6 +46842,12 @@ def _run_generation_steps(
                 cancel_event=cancel_event,
             )
             _energy_start_source, _energy_start_j = detect_energy_telemetry()
+            _capture_request_telemetry_baseline(
+                state,
+                _rt_rid,
+                energy_source=_energy_start_source,
+                energy_start_j=_energy_start_j,
+            )
             with (
                 round_context_scope(_gen_round_ctx),
                 (_temporary_env(request_env) if not stream_mode else nullcontext()),
@@ -53051,9 +53725,21 @@ def create_app(state: ServerState) -> FastAPI:
                                                 )
                                             )
                                         else:
+                                            pwr_reader = getattr(
+                                                state, "_overdrive_power_reader", None
+                                            )
+                                            if pwr_reader is None:
+                                                pwr_reader = _IOReportLivePowerReader()
+                                                try:
+                                                    state._overdrive_power_reader = pwr_reader
+                                                except Exception:
+                                                    pass
                                             new_gov = _overdrive.OverdriveGovernor(
                                                 mode=_overdrive.OVERDRIVE_MODE_MAX,
                                                 pin_max_fans=True,
+                                                gpu_power_reader=pwr_reader.read_gpu_w,
+                                                package_power_reader=pwr_reader.read_package_w,
+                                                manage_battery_powermode=True,
                                                 log=lambda line: LOGGER.info("%s", line),
                                             )
                                             started_ok = bool(new_gov.start())
@@ -61583,11 +62269,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--ngram-table",
-        choices=["auto", "gpu", "ssd"],
+        choices=["auto", "gpu", "ram", "ssd"],
         default="auto",
         help=(
             "N-gram embedding table placement for supported Qwen4 packs: "
-            "auto (RAM on high-RAM Macs, SSD on tight-RAM Macs), gpu, or ssd."
+            "auto (RAM on high-RAM Macs, SSD on tight-RAM Macs), gpu (alias: ram), or ssd."
         ),
     )
     parser.add_argument(
@@ -62241,6 +62927,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     if spec_norm == "off":
         args.generation_mode = "ar"
+    try:
+        from mtplx.profiles import normalize_ngram_table_mode as _normalize_ngram_table
+
+        args.ngram_table = _normalize_ngram_table(getattr(args, "ngram_table", "auto"))
+    except ValueError as exc:
+        parser.error(str(exc))
     if getattr(args, "reasoning", None) is None:
         args.reasoning = args.reasoning_mode
     args.reasoning = _normalize_reasoning_mode(args.reasoning)

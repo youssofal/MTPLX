@@ -103,6 +103,8 @@ SPECULATION_MODE_CHOICES: tuple[str, ...] = ("auto", "mtp", "block-drafter", "of
 ATTENTION_QUANT_CHOICES: tuple[str, ...] = ("auto", "exact", "hc-q8", "hc-q4")
 NON_LOSSLESS_ATTENTION_QUANT_MODES: frozenset[str] = frozenset({"hc-q8", "hc-q4"})
 NGRAM_TABLE_CHOICES: tuple[str, ...] = ("auto", "gpu", "ssd")
+NGRAM_TABLE_CLI_CHOICES: tuple[str, ...] = ("auto", "gpu", "ram", "ssd")
+NGRAM_TABLE_ALIASES: dict[str, str] = {"ram": "gpu"}
 NGRAM_TABLE_TO_PLE_GPU: dict[str, str] = {
     "auto": "auto",
     "gpu": "1",
@@ -133,12 +135,13 @@ def normalize_attention_quant(raw: str | None) -> str:
 
 
 def normalize_ngram_table_mode(raw: str | None) -> str:
-    """Normalize ``--ngram-table`` (``auto``, ``gpu``, or ``ssd``)."""
+    """Normalize ``--ngram-table`` (``auto``, ``gpu``, or ``ssd``; ``ram`` -> ``gpu``)."""
     val = str("auto" if raw is None else raw).strip().lower().replace("_", "-")
     if not val:
         return "auto"
+    val = NGRAM_TABLE_ALIASES.get(val, val)
     if val not in NGRAM_TABLE_CHOICES:
-        choices = ", ".join(NGRAM_TABLE_CHOICES)
+        choices = ", ".join(NGRAM_TABLE_CLI_CHOICES)
         raise ValueError(f"invalid ngram-table mode {raw!r}; expected one of: {choices}")
     return val
 
