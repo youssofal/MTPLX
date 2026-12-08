@@ -3766,7 +3766,7 @@ def _linear(module, x):
                     and mx.metal.is_available()
                     and mx.default_device() == mx.gpu
                 ):
-                    if out_n >= 65536 and (rows_m <= 4 or rows_m >= 16):
+                    if out_n >= 65536 and rows_m <= 4:
                         return mx.quantized_matmul(
                             x, w4, s4, b4, transpose=True, group_size=gs4, bits=4
                         )
@@ -3801,10 +3801,31 @@ def _linear(module, x):
                 and (os.environ.get("MTPLX_SMODE_DENSE_W8A8") or "1").strip().lower()
                 not in {"0", "false", "no", "off"}
             ):
-                # W8A8 INT8 NAX (2x TFLOPS, zero extra RAM, cos=0.99998) beats stock 8b QMV
-                # on 8192x2048 at M>=10 (2.17->1.79 ms @ M=12, 2.68->1.99 ms @ M=16).
+                # Prefer single-SG device-A / wide-vocab nax_q8_matmul (1.46x-1.89x faster
+                # than two-launch W8A8 INT8 NAX on M=10..16, e.g. lm_head 1.12 vs 1.92 ms,
+                # gdn_in 0.072 vs 0.137 ms); fall back to nax_a8 only if MTPLX_NAX_Q8_MATMUL=0.
                 rows_m = int(x.size // max(1, int(x.shape[-1])))
+                in_k = int(x.shape[-1])
                 out_n = int(module.weight.shape[0])
+                biases8 = getattr(module, "biases", None)
+                if (
+                    biases8 is not None
+                    and module.scales.dtype == x.dtype
+                    and biases8.dtype == x.dtype
+                ):
+                    from mtplx.kernels import nax_q8_matmul as _nq8
+
+                    if _nq8.smode_enabled() and _nq8.wins_smode_fence(
+                        rows_m, in_k, out_n, bits=8, group_size=64, mode="affine", dtype=x.dtype
+                    ):
+                        return _nq8.nax_q8_matmul(
+                            mx.contiguous(x),
+                            module.weight,
+                            module.scales,
+                            biases8,
+                            group_size=64,
+                            nontemporal_w=True,
+                        )
                 if rows_m >= 10 and out_n >= 8192:
                     from mtplx.kernels.nax_verify_qmm import (
                         nax_a8_verify_matmul,

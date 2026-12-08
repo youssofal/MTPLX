@@ -102,6 +102,19 @@ def nax_int8_verify_enabled() -> bool:
     return _env_enabled(ENV_NAX_INT8, default=False) and nax_verify_enabled()
 
 
+def bf16_hardware_supported(architecture: str | None = None) -> bool:
+    """True on Apple9+ GPUs (M3/M4/M5+: gen >= 15, phone class gen >= 16) with native BF16."""
+    arch = nax_detect.gpu_architecture() if architecture is None else architecture
+    if not isinstance(arch, str) or not arch.strip():
+        return False
+    match = _ARCH_GEN_RE.search(arch.lower())
+    if match is None:
+        return False
+    gen = int(match.group(1))
+    suffix = match.group(2)
+    return gen >= (16 if suffix == "p" else 15)
+
+
 def nax_narrow_tile_available(architecture: str | None = None) -> bool:
     """True on Apple11/M6+ NAX GPUs supporting half-height 8x16x16 narrow tiles."""
     if not nax_detect.nax_available():
@@ -146,36 +159,134 @@ def smode_nax_verify_scope(active: bool = True) -> Iterator[None]:
         _SMODE_NAX_VERIFY_ACTIVE.reset(token)
 
 
+_Q4_LOAD_CACHED_HDR = """
+template <typename PtrT>
+inline uint4 q4_load_w_u4(const device PtrT* p) {
+  return *reinterpret_cast<const device uint4*>(p);
+}
+
+template <typename PtrT>
+inline uint4 q4_load_w_u4(const constant PtrT* p) {
+  return *reinterpret_cast<const constant uint4*>(p);
+}
+"""
+
+_Q4_LOAD_NONTEMPORAL_HDR = """
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 310) && defined(__has_builtin)
+#if __has_builtin(__builtin_nontemporal_load)
+#define MTPLX_Q4_NONTEMPORAL 1
+#endif
+#endif
+
+template <typename PtrT>
+inline uint4 q4_load_w_u4(const device PtrT* p) {
+#if defined(MTPLX_Q4_NONTEMPORAL)
+  return __builtin_nontemporal_load(reinterpret_cast<const device uint4*>(p));
+#else
+  return *reinterpret_cast<const device uint4*>(p);
+#endif
+}
+
+template <typename PtrT>
+inline uint4 q4_load_w_u4(const constant PtrT* p) {
+  return *reinterpret_cast<const constant uint4*>(p);
+}
+"""
+
 _EXACT_Q4_UNPACK_HDR = """
-inline void load_w4_32_half_exact(
-    const device uint32_t* w_ptr,
+// Unpack 32 LSB-first 4-bit affine weights (one 128-bit uint4) -> four 128-bit TG stores.
+// Uses vector uchar4 nibble extraction (zero subnormal scale underflow) + half4 FMA.
+inline void q4_unpack_32_half(
+    uint4 p,
     const half sc,
     const half bi,
-    threadgroup half* dst) {
-  const uint4 p = *(const device uint4*)(w_ptr);
-  const half sc_hi = sc * half(1.0f / 16.0f);
-  threadgroup half4* d4 = reinterpret_cast<threadgroup half4*>(dst);
+    threadgroup uint4* d4) {
+  const half4 sc4 = half4(sc);
+  const half4 bi4 = half4(bi);
   const uint32_t ws[4] = {p.x, p.y, p.z, p.w};
-  #pragma unroll
+  #pragma clang loop unroll(full)
   for (uint32_t wi = 0u; wi < 4u; ++wi) {
-    const ushort lo = ushort(ws[wi] & 0xFFFFu);
-    const ushort hi = ushort(ws[wi] >> 16u);
-    d4[wi * 2u + 0u] = half4(
-        fma(half(lo & 0x000Fu), sc, bi),
-        fma(half(lo & 0x00F0u), sc_hi, bi),
-        fma(half((lo >> 8u) & 0x000Fu), sc, bi),
-        fma(half((lo >> 8u) & 0x00F0u), sc_hi, bi));
-    d4[wi * 2u + 1u] = half4(
-        fma(half(hi & 0x000Fu), sc, bi),
-        fma(half(hi & 0x00F0u), sc_hi, bi),
-        fma(half((hi >> 8u) & 0x000Fu), sc, bi),
-        fma(half((hi >> 8u) & 0x00F0u), sc_hi, bi));
+    const uchar4 b = as_type<uchar4>(ws[wi]);
+    const half4 q_lo = fma(half4(b & uchar4(0x0Fu)), sc4, bi4);
+    const half4 q_hi = fma(half4(b >> uchar4(4u)), sc4, bi4);
+    const half4 v0 = half4(q_lo.x, q_hi.x, q_lo.y, q_hi.y);
+    const half4 v1 = half4(q_lo.z, q_hi.z, q_lo.w, q_hi.w);
+    d4[wi] = uint4(as_type<uint2>(v0), as_type<uint2>(v1));
   }
 }
 """
 
+_Q4_REDUCE_HDR = """
+#include <metal_stdlib>
+using namespace metal;
 
-@lru_cache(maxsize=64)
+inline void q4_store_scalar(device half* out, uint64_t idx, float v) {
+  out[idx] = half(v);
+}
+
+inline void q4_store_scalar(device bfloat* out, uint64_t idx, float v) {
+  out[idx] = bfloat(v);
+}
+
+inline void q4_store_vec4(device half* out, uint64_t v_idx, float4 v) {
+  reinterpret_cast<device half4*>(out)[v_idx] = half4(v);
+}
+
+inline void q4_store_vec4(device bfloat* out, uint64_t v_idx, float4 v) {
+  reinterpret_cast<device bfloat4*>(out)[v_idx] = bfloat4(v);
+}
+"""
+
+_Q4_REDUCE_THREADS = 256
+_Q4_MAX_TG_BYTES = 24 * 1024
+_Q4_M1_THREAD_CEILING = 704
+
+
+@lru_cache(maxsize=16)
+def _nax_q4_reduce_kernel(dtype: mx.Dtype, split_k: int, vec4: bool):
+    dt_tag = "bf16" if dtype == mx.bfloat16 else "fp16"
+    sk = int(split_k)
+    if vec4:
+        acc_lines = ["  float4 acc = p4[i64];"]
+        for s in range(1, sk):
+            acc_lines.append(f"  acc += p4[i64 + stride * {s}u];")
+        src = (
+            f"  static_assert({_Q4_REDUCE_THREADS}u < {_Q4_M1_THREAD_CEILING}u, \"M1 thread limit\");\n"
+            "  const uint32_t idx = thread_position_in_grid.x;\n"
+            "  constexpr uint32_t PLANE_V4 = (uint32_t(M) * uint32_t(N)) / 4u;\n"
+            "  if (idx >= PLANE_V4) return;\n"
+            "  const uint64_t i64 = uint64_t(idx);\n"
+            "  const uint64_t stride = uint64_t(PLANE_V4);\n"
+            "  const device float4* p4 = reinterpret_cast<const device float4*>(partials);\n"
+            + "\n".join(acc_lines)
+            + "\n  q4_store_vec4(out, i64, acc);\n"
+        )
+    else:
+        acc_lines = ["  float acc = partials[i64];"]
+        for s in range(1, sk):
+            acc_lines.append(f"  acc += partials[i64 + stride * {s}u];")
+        src = (
+            f"  static_assert({_Q4_REDUCE_THREADS}u < {_Q4_M1_THREAD_CEILING}u, \"M1 thread limit\");\n"
+            "  const uint32_t idx = thread_position_in_grid.x;\n"
+            "  constexpr uint32_t PLANE = uint32_t(M) * uint32_t(N);\n"
+            "  if (idx >= PLANE) return;\n"
+            "  const uint64_t i64 = uint64_t(idx);\n"
+            "  const uint64_t stride = uint64_t(PLANE);\n"
+            + "\n".join(acc_lines)
+            + "\n  q4_store_scalar(out, i64, acc);\n"
+        )
+    tag = "v4" if vec4 else "s1"
+    return mx.fast.metal_kernel(
+        name=f"mtplx_nax_q4_reduce_{dt_tag}_sk{sk}_{tag}",
+        input_names=["partials"],
+        output_names=["out"],
+        header=_Q4_REDUCE_HDR,
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=128)
 def _nax_q4_kernel(
     dtype: mx.Dtype,
     gs: int,
@@ -183,173 +294,236 @@ def _nax_q4_kernel(
     n_sgs: int,
     sg_n: int,
     split_k: int,
+    nontemporal_w: bool = False,
+    k_spread: bool = True,
+    single_m_tile: bool = True,
 ):
     bn = n_sgs * sg_n
     threads = n_sgs * 32
+    if threads > 256 or threads >= _Q4_M1_THREAD_CEILING:
+        raise ValueError(f"nax_q4_matmul thread count {threads} exceeds ceiling")
     w_passes = sg_n // 16
+    w_bufs = 2 if bn <= 64 else 1
+    tg_bytes = n_sgs * w_bufs * sg_n * 64 * 2
+    if tg_bytes > _Q4_MAX_TG_BYTES:
+        raise ValueError(f"nax_q4_matmul TG memory {tg_bytes} exceeds {_Q4_MAX_TG_BYTES}")
     is_bf16 = dtype == mx.bfloat16
-    out_t = "bfloat" if is_bf16 else "half"
-
-    if is_bf16:
-        x_store = """
-      threadgroup half4* xd = reinterpret_cast<threadgroup half4*>(&tg.x[buf][idx]);
-      if (xr < m_valid) {
-        const uint2 raw = *(const device uint2*)(x + uint64_t(m_tile + xr) * uint64_t(K) + uint64_t(k0 + xc));
-        *xd = half4(float4(as_type<vec<bfloat, 4>>(raw)));
-      } else {
-        *xd = half4(0.0h);
-      }"""
-    else:
-        x_store = """
-      threadgroup half4* xd = reinterpret_cast<threadgroup half4*>(&tg.x[buf][idx]);
-      if (xr < m_valid) {
-        *xd = *(const device half4*)(x + uint64_t(m_tile + xr) * uint64_t(K) + uint64_t(k0 + xc));
-      } else {
-        *xd = half4(0.0h);
-      }"""
-
-    w_loads = []
-    for wp in range(w_passes):
-        w_loads.append(f"""
-    {{
-      const uint32_t rl = {wp * 16}u + r_local;
-      const uint32_t gn = n_tile + sg * {sg_n}u + rl;
-      threadgroup half* wdst = &tg.w[sg][rl * 64u + h_idx * 32u];
-      if (gn < uint32_t(N)) {{
-        const uint32_t k_sub = k0 + h_idx * 32u;
-        const uint32_t g = k_sub / {gs}u;
-        load_w4_32_half_exact(
-            w + uint64_t(gn) * uint64_t(PACKED_K) + (k_sub >> 3u),
-            half(scales[uint64_t(gn) * uint64_t(NUM_GROUPS) + g]),
-            half(biases[uint64_t(gn) * uint64_t(NUM_GROUPS) + g]),
-            wdst);
-      }} else {{
-        threadgroup uint4* z4 = reinterpret_cast<threadgroup uint4*>(wdst);
-        z4[0] = uint4(0u); z4[1] = uint4(0u); z4[2] = uint4(0u); z4[3] = uint4(0u);
-      }}
-    }}""")
-    w_load_str = "\n".join(w_loads)
+    io_t = "bfloat" if is_bf16 else "half"
+    g_expr = "s_var" if gs == 64 else "((s_var << 1u) + h_idx)"
 
     if split_k == 1:
-        k_bounds = "const uint32_t k_start = 0u; const uint32_t k_end = uint32_t(K);"
-        out_write = f"out[uint64_t(gm) * uint64_t(N) + uint64_t(gn)] = {out_t}(ct[i]);"
+        k_bounds = (
+            "  const uint32_t step_begin = 0u;\n"
+            "  const uint32_t step_end = uint32_t(K) >> 6u;"
+        )
+        out_write = f"out[uint64_t(gm) * uint64_t(N) + uint64_t(gn)] = {io_t}(ct[i]);"
         out_dtype = dtype
     else:
         k_bounds = f"""
   const uint32_t sk = threadgroup_position_in_grid.z;
-  constexpr uint32_t K_BLOCKS = uint32_t(K) / 64u;
+  constexpr uint32_t K_BLOCKS = uint32_t(K) >> 6u;
   constexpr uint32_t KB_PER_SK = (K_BLOCKS + {split_k}u - 1u) / {split_k}u;
-  const uint32_t k_start = min(uint32_t(K), sk * KB_PER_SK * 64u);
-  const uint32_t k_end = min(uint32_t(K), (sk + 1u) * KB_PER_SK * 64u);"""
+  const uint32_t step_begin = min(K_BLOCKS, sk * KB_PER_SK);
+  const uint32_t step_end = min(K_BLOCKS, (sk + 1u) * KB_PER_SK);"""
         out_write = (
             "out[uint64_t(sk) * uint64_t(M) * uint64_t(N) "
             "+ uint64_t(gm) * uint64_t(N) + uint64_t(gn)] = ct[i];"
         )
         out_dtype = mx.float32
 
-    desc_k = 64 if (n_sgs >= 8 or sg_n >= 32) else 32
-    if desc_k == 64:
-        mm_decl = f"""
+    if k_spread:
+        spread_init = (
+            f"    const uint32_t tile_id = threadgroup_position_in_grid.x * {n_sgs}u + sg;\n"
+            "    const uint32_t step_first = step_begin + uint32_t("
+            "(uint64_t((tile_id * 40503u) & 0xFFFFu) * uint64_t(n_steps)) >> 16u);"
+        )
+    else:
+        spread_init = "    const uint32_t step_first = step_begin;"
+
+    def _emit_prefetch(step_var: str, indent: str) -> str:
+        ge = g_expr.replace("s_var", step_var)
+        return (
+            f"{indent}{{\n"
+            f"{indent}  const uint64_t wk_off = uint64_t(({step_var} << 3u) + (h_idx << 2u));\n"
+            f"{indent}  const uint64_t g_off = uint64_t({ge});\n"
+            f"{indent}  #pragma clang loop unroll(full)\n"
+            f"{indent}  for (uint32_t p = 0u; p < {w_passes}u; ++p) {{\n"
+            f"{indent}    if (kAlignedN || (gn0 + p * 16u) < uint32_t(N)) {{\n"
+            f"{indent}      pw[p] = q4_load_w_u4(w + w_base0 + uint64_t(p) * W_ROW_STEP + wk_off);\n"
+            f"{indent}      const uint64_t sbo = sb_base0 + uint64_t(p) * SB_ROW_STEP + g_off;\n"
+            f"{indent}      psc[p] = half(scales[sbo]);\n"
+            f"{indent}      pbi[p] = half(biases[sbo]);\n"
+            f"{indent}    }} else {{\n"
+            f"{indent}      pw[p] = uint4(0u);\n"
+            f"{indent}      psc[p] = 0.0h;\n"
+            f"{indent}      pbi[p] = 0.0h;\n"
+            f"{indent}    }}\n"
+            f"{indent}  }}\n"
+            f"{indent}}}"
+        )
+
+    pro_w = _emit_prefetch("step_first", "    ")
+    nxt_w = _emit_prefetch("s_next", "        ")
+
+    if single_m_tile:
+        a_probe_expr = "a_dev.template slice<64, M>(0, 0)"
+        a_slice_expr = "a_dev.template slice<64, M>(int(s_cur << 6u), 0)"
+        gm_expr = "uint32_t(coord[1])"
+        m_tile_guard = ""
+    else:
+        a_probe_expr = "a_dev.template slice<64, dynamic_extent>(0, int(m_tile))"
+        a_slice_expr = "a_dev.template slice<64, dynamic_extent>(int(s_cur << 6u), int(m_tile))"
+        gm_expr = "m_tile + uint32_t(coord[1])"
+        m_tile_guard = "  if (m_tile >= uint32_t(M)) return;\n"
+
+    if w_bufs == 2:
+        tb_decl = (
+            f"  auto tB0 = tensor<threadgroup half, extents<int, 64, {sg_n}>, tensor_inline>(\n"
+            f"      &tg.w[sg][0][0], extents<int, 64, {sg_n}>());\n"
+            f"  auto tB1 = tensor<threadgroup half, extents<int, 64, {sg_n}>, tensor_inline>(\n"
+            f"      &tg.w[sg][1][0], extents<int, 64, {sg_n}>());"
+        )
+        wd4_decl = (
+            "    threadgroup uint4* wd4_0 = reinterpret_cast<threadgroup uint4*>(\n"
+            "        &tg.w[sg][0][r_local * 64u + h_idx * 32u]);\n"
+            "    threadgroup uint4* wd4_1 = reinterpret_cast<threadgroup uint4*>(\n"
+            "        &tg.w[sg][1][r_local * 64u + h_idx * 32u]);"
+        )
+        loop_body = (
+            "    uint32_t s_cur = step_first;\n"
+            "    uint32_t buf = 0u;\n"
+            "    for (uint32_t walked = 0u; walked < n_steps; ++walked) {\n"
+            "      threadgroup uint4* wd4 = (buf == 0u) ? wd4_0 : wd4_1;\n"
+            "      #pragma clang loop unroll(full)\n"
+            f"      for (uint32_t p = 0u; p < {w_passes}u; ++p) {{\n"
+            "        q4_unpack_32_half(pw[p], psc[p], pbi[p], wd4 + p * 128u);\n"
+            "      }\n"
+            "      simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+            "      const uint32_t s_next = (s_cur + 1u < step_end) ? (s_cur + 1u) : step_begin;\n"
+            "      const bool has_next = (walked + 1u < n_steps);\n"
+            "      if (has_next) {\n"
+            f"{nxt_w}\n"
+            "      }\n"
+            f"      auto a_sl = {a_slice_expr};\n"
+            "      if (buf == 0u) {\n"
+            "        mm.run(a_sl, tB0, ct);\n"
+            "      } else {\n"
+            "        mm.run(a_sl, tB1, ct);\n"
+            "      }\n"
+            "      buf ^= 1u;\n"
+            "      s_cur = s_next;\n"
+            "    }"
+        )
+    else:
+        tb_decl = (
+            f"  auto tB0 = tensor<threadgroup half, extents<int, 64, {sg_n}>, tensor_inline>(\n"
+            f"      &tg.w[sg][0][0], extents<int, 64, {sg_n}>());"
+        )
+        wd4_decl = (
+            "    threadgroup uint4* wd4_0 = reinterpret_cast<threadgroup uint4*>(\n"
+            "        &tg.w[sg][0][r_local * 64u + h_idx * 32u]);"
+        )
+        loop_body = (
+            "    uint32_t s_cur = step_first;\n"
+            "    for (uint32_t walked = 0u; walked < n_steps; ++walked) {\n"
+            "      #pragma clang loop unroll(full)\n"
+            f"      for (uint32_t p = 0u; p < {w_passes}u; ++p) {{\n"
+            "        q4_unpack_32_half(pw[p], psc[p], pbi[p], wd4_0 + p * 128u);\n"
+            "      }\n"
+            "      simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+            "      const uint32_t s_next = (s_cur + 1u < step_end) ? (s_cur + 1u) : step_begin;\n"
+            "      const bool has_next = (walked + 1u < n_steps);\n"
+            "      if (has_next) {\n"
+            f"{nxt_w}\n"
+            "      }\n"
+            f"      auto a_sl = {a_slice_expr};\n"
+            "      mm.run(a_sl, tB0, ct);\n"
+            "      if (has_next) {\n"
+            "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+            "      }\n"
+            "      s_cur = s_next;\n"
+            "    }"
+        )
+
+    src = f"""
+  static_assert(({threads}u <= 256u) && ({threads}u < {_Q4_M1_THREAD_CEILING}u),
+                "nax_q4_matmul exceeds threadgroup size ceiling");
+  constexpr uint32_t NUM_GROUPS = uint32_t(K) / {gs}u;
+  constexpr uint32_t PACKED_K = uint32_t(K) / 8u;
+  constexpr uint64_t W_ROW_STEP = uint64_t(16u) * uint64_t(PACKED_K);
+  constexpr uint64_t SB_ROW_STEP = uint64_t(16u) * uint64_t(NUM_GROUPS);
+  constexpr bool kAlignedN = ((uint32_t(N) % {bn}u) == 0u);
+  const uint32_t n_tile = threadgroup_position_in_grid.x * {bn}u;
+  const uint32_t m_tile = threadgroup_position_in_grid.y * {bm}u;
+  (void)m_tile;
+  if (n_tile >= uint32_t(N)) return;
+{m_tile_guard}{k_bounds}
+
+  const uint sg = simdgroup_index_in_threadgroup;
+  const uint lane = thread_index_in_simdgroup;
+
+  struct alignas(16) TgMem {{
+    half w[{n_sgs}][{w_bufs}][{sg_n * 64}];
+  }};
+  static_assert(sizeof(TgMem) == {tg_bytes}u, "nax_q4_matmul TgMem size drift");
+  static_assert(sizeof(TgMem) <= {_Q4_MAX_TG_BYTES}u, "nax_q4_matmul TgMem exceeds 24 KiB");
+  threadgroup TgMem tg;
+
   constexpr auto mm_desc = mpp::tensor_ops::matmul2d_descriptor(
       {bm}, {sg_n}, 64, false, true, false,
       mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
   mpp::tensor_ops::matmul2d<mm_desc, execution_simdgroup> mm;
 
-  auto tA0 = tensor<threadgroup half, extents<int, 64, {bm}>, tensor_inline>(&tg.x[0][0], extents<int, 64, {bm}>());
-  auto tA1 = tensor<threadgroup half, extents<int, 64, {bm}>, tensor_inline>(&tg.x[1][0], extents<int, 64, {bm}>());
-  auto tB  = tensor<threadgroup half, extents<int, 64, {sg_n}>, tensor_inline>(&tg.w[sg][0], extents<int, 64, {sg_n}>());
-  auto ct = mm.get_destination_cooperative_tensor<decltype(tA0), decltype(tB), float>();"""
-        mm_run = """
-    if (buf == 0u) {
-      mm.run(tA0, tB, ct);
-    } else {
-      mm.run(tA1, tB, ct);
-    }"""
-    else:
-        mm_decl = f"""
-  constexpr auto mm_desc = mpp::tensor_ops::matmul2d_descriptor(
-      {bm}, {sg_n}, 32, false, true, false,
-      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-  mpp::tensor_ops::matmul2d<mm_desc, execution_simdgroup> mm;
-
-  auto tA0 = tensor<threadgroup half, extents<int, 64, {bm}>, tensor_inline>(&tg.x[0][0], extents<int, 64, {bm}>());
-  auto tA1 = tensor<threadgroup half, extents<int, 64, {bm}>, tensor_inline>(&tg.x[1][0], extents<int, 64, {bm}>());
-  auto tB  = tensor<threadgroup half, extents<int, 64, {sg_n}>, tensor_inline>(&tg.w[sg][0], extents<int, 64, {sg_n}>());
-  auto sA0_lo = tA0.slice<32, {bm}>(0, 0);
-  auto sA0_hi = tA0.slice<32, {bm}>(32, 0);
-  auto sA1_lo = tA1.slice<32, {bm}>(0, 0);
-  auto sA1_hi = tA1.slice<32, {bm}>(32, 0);
-  auto sB_lo  = tB.slice<32, {sg_n}>(0, 0);
-  auto sB_hi  = tB.slice<32, {sg_n}>(32, 0);
-
-  auto ct = mm.get_destination_cooperative_tensor<decltype(sA0_lo), decltype(sB_lo), float>();"""
-        mm_run = """
-    if (buf == 0u) {
-      mm.run(sA0_lo, sB_lo, ct);
-      mm.run(sA0_hi, sB_hi, ct);
-    } else {
-      mm.run(sA1_lo, sB_lo, ct);
-      mm.run(sA1_hi, sB_hi, ct);
-    }"""
-
-    src = f"""
-  constexpr uint32_t NUM_GROUPS = uint32_t(K) / {gs}u;
-  constexpr uint32_t PACKED_K = uint32_t(K) / 8u;
-  const uint32_t n_tile = threadgroup_position_in_grid.x * {bn}u;
-  const uint32_t m_tile = threadgroup_position_in_grid.y * {bm}u;
-  if (n_tile >= uint32_t(N) || m_tile >= uint32_t(M)) return;
-  {k_bounds}
-
-  const uint tid = thread_position_in_threadgroup.x;
-  const uint sg = simdgroup_index_in_threadgroup;
-  const uint lane = thread_index_in_simdgroup;
-  const uint32_t m_valid = min({bm}u, uint32_t(M) - m_tile);
-
-  struct TgMem {{
-    half x[2][{bm * 64}];
-    half w[{n_sgs}][{sg_n * 64}];
-  }};
-  threadgroup TgMem tg;
-  {mm_decl}
-  #pragma unroll
-  for (uint16_t i = 0; i < ct.get_capacity(); ++i) {{
+  auto a_dev = tensor<device {io_t}, extents<int, K, M>, tensor_inline>(
+      const_cast<device {io_t}*>(x), extents<int, K, M>());
+{tb_decl}
+  auto a_probe = {a_probe_expr};
+  auto ct = mm.get_destination_cooperative_tensor<decltype(a_probe), decltype(tB0), float>();
+  #pragma clang loop unroll(full)
+  for (uint16_t i = 0u; i < ct.get_capacity(); ++i) {{
     if (ct.is_valid_element(i)) ct[i] = 0.0f;
   }}
 
-  const uint32_t r_local = lane >> 1u;
-  const uint32_t h_idx = lane & 1u;
+  if (step_begin < step_end) {{
+    const uint32_t r_local = lane >> 1u;
+    const uint32_t h_idx = lane & 1u;
+    const uint32_t gn0 = n_tile + sg * {sg_n}u + r_local;
+    const uint64_t w_base0 = uint64_t(gn0) * uint64_t(PACKED_K);
+    const uint64_t sb_base0 = uint64_t(gn0) * uint64_t(NUM_GROUPS);
+{wd4_decl}
+    const uint32_t n_steps = step_end - step_begin;
+{spread_init}
 
-  uint32_t buf = 0u;
-  for (uint32_t k0 = k_start; k0 < k_end; k0 += 64u) {{
-    for (uint32_t idx = tid * 4u; idx < {bm * 64}u; idx += {threads * 4}u) {{
-      const uint32_t xr = idx >> 6u;
-      const uint32_t xc = idx & 63u;
-      {x_store}
-    }}
-    {w_load_str}
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    {mm_run}
-    buf ^= 1u;
+    uint4 pw[{w_passes}];
+    half psc[{w_passes}];
+    half pbi[{w_passes}];
+
+{pro_w}
+{loop_body}
   }}
 
-  #pragma unroll
-  for (uint16_t i = 0; i < ct.get_capacity(); ++i) {{
+  #pragma clang loop unroll(full)
+  for (uint16_t i = 0u; i < ct.get_capacity(); ++i) {{
     if (ct.is_valid_element(i)) {{
       const auto coord = ct.get_multidimensional_index(i);
       const uint32_t gn = n_tile + sg * {sg_n}u + uint32_t(coord[0]);
-      const uint32_t gm = m_tile + uint32_t(coord[1]);
-      if (gm < uint32_t(M) && gn < uint32_t(N)) {{
+      const uint32_t gm = {gm_expr};
+      if (gm < uint32_t(M) && (kAlignedN || gn < uint32_t(N))) {{
         {out_write}
       }}
     }}
   }}
 """
     dt_tag = "bf16" if is_bf16 else "fp16"
+    nt_tag = "nt" if nontemporal_w else "ca"
+    sp_tag = "sp" if k_spread else "ls"
+    mt_tag = "m1" if single_m_tile else "mg"
+    load_hdr = _Q4_LOAD_NONTEMPORAL_HDR if nontemporal_w else _Q4_LOAD_CACHED_HDR
     kern = mx.fast.metal_kernel(
-        name=f"mtplx_nax_q4_{dt_tag}_g{gs}_bm{bm}_s{n_sgs}x{sg_n}_sk{split_k}",
+        name=f"mtplx_nax_q4_{dt_tag}_g{gs}_bm{bm}_s{n_sgs}x{sg_n}_sk{split_k}_{nt_tag}_{sp_tag}_{mt_tag}",
         input_names=["x", "w", "scales", "biases"],
         output_names=["out"],
-        header=_v3_preamble(use_mpp=True, dtype=dtype) + _EXACT_Q4_UNPACK_HDR,
+        header=_v3_preamble(use_mpp=True, dtype=dtype) + load_hdr + _EXACT_Q4_UNPACK_HDR,
         source=src,
         ensure_row_contiguous=True,
     )
@@ -366,29 +540,78 @@ def _select_q4_tile(
     """Return ``(bm, n_sgs, sg_n, split_k)`` tuned for ``M = 2..16`` on M5/M6 NAX.
 
     All returned geometries keep ``threads = n_sgs * 32 <= 256`` (well below
-    Apple7's 704-thread ceiling). For ``M <= 8``, ``bm = 8`` halves staged ``x``
-    threadgroup SRAM; on narrow-tile GPUs (M6+), ``sg_n = 16`` matches native
-    ``8x16x16`` half-height issue rate even on wide vocabulary heads.
+    Apple7's 704-thread ceiling) and ``tg_bytes <= 16 KiB`` (<= 24 KiB cap).
+    On Apple10 (M5, ``not use_narrow``), selects native 32-column tiles
+    (``(bm, 4, 32, 1)``, 128 threads, 8 SGs/core occupancy, zero split-K launch)
+    instead of narrow ``sg_n = 16`` tiles (reserved for Apple11/M6+ when
+    ``bm == 8``). Preserves ``(8, 2, 32, 1)`` for wide vocab ``M <= 4``
+    compatibility (live wide vocab routes ``M <= 4`` to faster scalar ``qmm4``).
     """
 
     bm = 8 if m <= 8 else 16
     use_narrow = nax_narrow_tile_available() if narrow_tiles is None else bool(narrow_tiles)
-    if n >= 65536:
-        if bm == 8 and use_narrow:
-            # 8x16 narrow tile with 4 simdgroups (128 threads, BN=64).
+    narrow_8 = bm == 8 and use_narrow
+    if n >= 131072:
+        if narrow_8:
             return 8, 4, 16, 1
-        # On M5, s2x32_dk64 uses 8 KB TG memory (4 TGs/core on M5 Max) and measured
-        # 790 us vs 860 us on 248K x 2048 LM heads (362 vs 332 GB/s).
-        return bm, 2, 32, 1
+        if m <= 4:
+            return 8, 2, 32, 1
+        return bm, 4, 32, 1
+    if n >= 65536:
+        if narrow_8:
+            return 8, 4, 16, 1
+        return bm, 4, 32, 1
     if n >= 12288:
-        return bm, 8, 16, 1
+        if narrow_8:
+            return 8, 8, 16, 1
+        return bm, 4, 32, 1
     if n >= 8192:
-        return bm, 4, 16, 1
-    if n >= 2048 and n <= 4096 and k >= 4096:
-        return bm, 4, 16, 4
+        if narrow_8:
+            return 8, 4, 16, 1
+        return bm, 4, 32, 1
+    if 2048 <= n <= 4096 and k >= 4096:
+        if narrow_8:
+            return 8, 4, 16, 4
+        return bm, 4, 32, 1
     if n < 1024 and k >= 4096:
-        return bm, 2, 16, 8
-    return bm, 4, 16, 1
+        if narrow_8:
+            return 8, 2, 16, 8
+        return bm, 4, 32, 1
+    if narrow_8:
+        return 8, 4, 16, 1
+    return bm, 4, 32, 1
+
+
+def drafter_nax_q4_wins(
+    m: int,
+    k: int,
+    n: int,
+    *,
+    dtype: Any = mx.bfloat16,
+) -> bool:
+    """Empirical Apple M5 Max fence for 4-bit g64/g32 block-drafter projections.
+
+    Calibrated via zero-contention batched-CB sweeps (warm SLC + cold DRAM):
+    - ``M <= 4``: scalar ``qmm4`` wins every drafter projection (incl. ``gu_mod``
+      12288 and ``compact_head``) -> False (eliminates M=4 regression).
+    - ``N >= 8192`` (``gu_mod`` 12288, ``compact_head`` 32K/64K): ``M >= 5``.
+    - ``2048 <= N < 8192, K >= 6144`` (``down_proj`` 6144->2048, ``fc`` 10240->2048): ``M >= 6``.
+    - ``512 <= N < 2048, K >= 2048`` (``kv`` 2048->512): ``M >= 7``.
+    - ``2048 <= N < 8192, K < 6144`` (``qkv`` 2048->2560, ``o_proj`` 2048->2048): ``M >= 9``.
+    """
+    if m < 5 or m > MAX_NAX_ROWS or k < 64 or (k % 64) != 0:
+        return False
+    if dtype == mx.bfloat16:
+        arch = nax_detect.gpu_architecture()
+        if isinstance(arch, str) and not bf16_hardware_supported(arch):
+            return False
+    if n >= 8192:
+        return True
+    if n >= 2048:
+        return m >= 6 if k >= 6144 else m >= 9
+    if n >= 512 and k >= 2048:
+        return m >= 7
+    return False
 
 
 def nax_q4_supported(
@@ -412,6 +635,10 @@ def nax_q4_supported(
         return False
     if x.dtype not in SUPPORTED_DTYPES or scales.dtype != x.dtype or biases.dtype != x.dtype:
         return False
+    if x.dtype == mx.bfloat16:
+        arch = nax_detect.gpu_architecture()
+        if isinstance(arch, str) and not bf16_hardware_supported(arch):
+            return False
     if x.ndim < 2 or weight.ndim != 2 or weight.dtype != mx.uint32:
         return False
     rows = 1
@@ -438,8 +665,22 @@ def nax_q4_matmul(
     biases: mx.array,
     *,
     group_size: int = 64,
+    nontemporal_w: bool | None = None,
+    tile_override: tuple[int, int, int] | None = None,
+    k_spread: bool | None = None,
 ) -> mx.array:
-    """Compute ``x @ dequant(weight).T`` via Metal 4 NAX ``half`` ``matmul2d``."""
+    """Compute ``x @ dequant(weight).T`` via Metal 4 NAX device-A ``matmul2d``.
+
+    Reads ``x`` directly from device memory (zero threadgroup ``x`` staging) and
+    stages only per-simdgroup ``half`` weights with ``simdgroup_barrier``
+    synchronization (zero ``threadgroup_barrier``). When ``nontemporal_w`` is
+    ``None``, automatically enables nontemporal weight loads for wide vocabulary
+    heads (``N >= 65536``) while keeping smaller drafter projections cached in
+    SLC. When ``k_spread`` is ``None``, spreads K-start offsets for
+    ``N < 131072`` (eliminating L2 ``x`` stampedes on drafter projections) while
+    streaming sequentially on full vocabulary ``lm_head`` (``N >= 131072``) for
+    DRAM row-buffer locality.
+    """
 
     orig_lead = x.shape[:-1]
     k = int(x.shape[-1])
@@ -449,11 +690,24 @@ def nax_q4_matmul(
     n = int(weight.shape[0])
     x2 = x.reshape(m, k)
     bm, n_sgs, sg_n, split_k = _select_q4_tile(m, n, k)
+    if tile_override is not None:
+        n_sgs, sg_n, split_k = (int(tile_override[0]), int(tile_override[1]), int(tile_override[2]))
+    eff_nt = (n >= 65536) if nontemporal_w is None else bool(nontemporal_w)
+    eff_spread = (n < 131072) if k_spread is None else bool(k_spread)
+    gy = (m + bm - 1) // bm
+    single_m_tile = gy == 1
     kern, bn, threads, out_dtype = _nax_q4_kernel(
-        x2.dtype, int(group_size), bm, n_sgs, sg_n, split_k
+        x2.dtype,
+        int(group_size),
+        bm,
+        n_sgs,
+        sg_n,
+        split_k,
+        nontemporal_w=eff_nt,
+        k_spread=eff_spread,
+        single_m_tile=single_m_tile,
     )
     gx = ((n + bn - 1) // bn) * threads
-    gy = (m + bm - 1) // bm
     osh = (split_k, m, n) if split_k > 1 else (m, n)
     raw = kern(
         inputs=[x2, weight, scales, biases],
@@ -463,7 +717,22 @@ def nax_q4_matmul(
         output_shapes=[osh],
         output_dtypes=[out_dtype],
     )[0]
-    out2 = raw.sum(axis=0).astype(x2.dtype) if split_k > 1 else raw
+    if split_k > 1:
+        total = m * n
+        use_vec4 = (total % 4) == 0
+        rkern = _nax_q4_reduce_kernel(x2.dtype, split_k, use_vec4)
+        work = (total // 4) if use_vec4 else total
+        rtgs = (work + _Q4_REDUCE_THREADS - 1) // _Q4_REDUCE_THREADS
+        (out2,) = rkern(
+            inputs=[raw],
+            template=[("M", m), ("N", n)],
+            grid=(rtgs * _Q4_REDUCE_THREADS, 1, 1),
+            threadgroup=(_Q4_REDUCE_THREADS, 1, 1),
+            output_shapes=[(m, n)],
+            output_dtypes=[x2.dtype],
+        )
+    else:
+        out2 = raw
     return out2.reshape(*orig_lead, n)
 
 
@@ -858,6 +1127,10 @@ def nax_a8_verify_supported(
         return False
     if x.dtype not in SUPPORTED_DTYPES or scales.dtype != x.dtype or biases.dtype != x.dtype:
         return False
+    if x.dtype == mx.bfloat16:
+        arch = nax_detect.gpu_architecture()
+        if isinstance(arch, str) and not bf16_hardware_supported(arch):
+            return False
     if x.ndim < 2 or weight.ndim != 2 or weight.dtype != mx.uint32:
         return False
     rows = 1
@@ -1158,7 +1431,7 @@ def smode_verify_q4_linear(
     if nax_q4_supported(
         x, w4, s4, b4, group_size=gs, bits=4, mode="affine", min_n=min_n
     ):
-        return nax_q4_matmul(x, w4, s4, b4, group_size=gs)
+        return nax_q4_matmul(x, w4, s4, b4, group_size=gs, nontemporal_w=True)
     return mx.quantized_matmul(
         x,
         w4,
@@ -1169,85 +1442,6 @@ def smode_verify_q4_linear(
         bits=4,
         mode="affine",
     )
-
-
-def _module_has_attr(module: Any, name: str) -> bool:
-    if isinstance(module, dict) and name in module:
-        return module[name] is not None
-    return getattr(module, name, None) is not None
-
-
-def smode_w8a8_supported(
-    x: mx.array,
-    module: Any,
-    *,
-    min_n: int | None = None,
-    min_rows: int | None = None,
-    max_rows: int | None = None,
-) -> bool:
-    """True when ``module`` qualifies for inline W8A8 NAX verify on ``x``.
-
-    Requires ``nax_dense_w8a8_inline`` enabled, ``nax_available()``, an 8-bit
-    ``g64`` affine ``QuantizedLinear`` (or compatible linear wrapper) without
-    ``bias``, ``hadamard_in_signs``, or ``lut4_weight``, and ``M, N, K`` inside
-    configured bounds.
-    """
-    if module is None or isinstance(module, nn.QuantizedEmbedding):
-        return False
-    if (
-        _module_has_attr(module, "bias")
-        or _module_has_attr(module, "hadamard_in_signs")
-        or _module_has_attr(module, "lut4_weight")
-    ):
-        return False
-    weight = getattr(module, "weight", None)
-    scales = getattr(module, "scales", None)
-    biases = getattr(module, "biases", None)
-    if weight is None or scales is None or biases is None:
-        return False
-    from mtplx.kernels.nax_dense_w8a8_inline import dense_w8a8_inline_supported
-
-    return dense_w8a8_inline_supported(
-        x,
-        weight,
-        scales,
-        biases,
-        group_size=int(getattr(module, "group_size", 0) or 0),
-        bits=int(getattr(module, "bits", 0) or 0),
-        mode=str(getattr(module, "mode", "affine") or "affine"),
-        min_n=min_n,
-        min_rows=min_rows,
-        max_rows=max_rows,
-    )
-
-
-def smode_verify_w8a8_linear(
-    x: mx.array,
-    module: Any,
-    *,
-    min_n: int | None = None,
-    split_k: int | None = None,
-) -> mx.array:
-    """Invoke inline W8A8 NAX verify on an 8-bit ``g64`` affine module."""
-    from mtplx.kernels.nax_dense_w8a8_inline import dense_w8a8_inline_linear
-
-    out = dense_w8a8_inline_linear(
-        x,
-        module.weight,
-        module.scales,
-        getattr(module, "biases", None),
-        group_size=int(getattr(module, "group_size", 64) or 64),
-        bits=int(getattr(module, "bits", 8) or 8),
-        mode=str(getattr(module, "mode", "affine") or "affine"),
-        min_n=min_n,
-        split_k=split_k,
-    )
-    bias = (
-        module["bias"]
-        if (isinstance(module, dict) and "bias" in module)
-        else getattr(module, "bias", None)
-    )
-    return out + bias if bias is not None else out
 
 
 __all__ = [
@@ -1263,6 +1457,8 @@ __all__ = [
     "MIN_NAX_ROWS",
     "SUPPORTED_A8_BITS",
     "SUPPORTED_A8_GROUPS",
+    "bf16_hardware_supported",
+    "drafter_nax_q4_wins",
     "install_smode_q4_verify_packs",
     "nax_a8_verify_matmul",
     "nax_a8_verify_supported",
@@ -1277,6 +1473,4 @@ __all__ = [
     "smode_nax_verify_active",
     "smode_nax_verify_scope",
     "smode_verify_q4_linear",
-    "smode_verify_w8a8_linear",
-    "smode_w8a8_supported",
 ]

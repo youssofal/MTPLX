@@ -200,6 +200,36 @@ class ExpertGroups(NamedTuple):
     pair_offsets: mx.array    # [P + 1] uint32
     pair_indices: mx.array    # [P] uint32 (flat pair_idx = row * K + k_slot)
     num_unique: mx.array      # [1] uint32
+    indirect_grid: Optional[mx.array] = None  # optional [6] uint32 MtplxMoeIndirectGrid (24 B)
+
+
+_STAGED_NAX_MOD: Any = None
+
+
+def _staged_nax() -> Any:
+    """Return cached ``mtplx.kernels.moe_staged_nax`` module without per-call import cost."""
+
+    global _STAGED_NAX_MOD
+    if _STAGED_NAX_MOD is None:
+        from mtplx.kernels import moe_staged_nax as _mod
+
+        _STAGED_NAX_MOD = _mod
+    return _STAGED_NAX_MOD
+
+
+_FWHT32_INLINE_HDR = """
+    constant constexpr float kMgvInvSqrt32 = 0.17677669529663687f;
+
+    inline float mgv_fwht32_lane(float v, uint lane) {
+        #pragma clang loop unroll(full)
+        for (uint step = 0u; step < 5u; ++step) {
+            const uint mask = 1u << step;
+            const float peer = simd_shuffle_xor(v, ushort(mask));
+            v = ((lane & mask) != 0u) ? (peer - v) : (v + peer);
+        }
+        return v * kMgvInvSqrt32;
+    }
+"""
 
 
 # ---------------------------------------------------------------------------
@@ -1809,6 +1839,8 @@ def _route_logits_kernel(
     shared_gate_bits: int,
     shared_gate_group: int,
     dtype: Any,
+    prerotate_h32: bool = False,
+    has_h32_signs: bool = False,
 ):
     """Compute ``logits [M, E]`` (and optional ``shared_logits [M]``) in 1 launch.
 
@@ -2044,6 +2076,27 @@ def _route_logits_kernel(
         write_stmt = """
                 logits[(size_t)v * RNEXP + out_row] = bfloat(result[j]);"""
 
+    h32_active = bool(prerotate_h32)
+    h32_signs_active = bool(h32_active and has_h32_signs)
+    h32_blocks_per_row = h // 32
+    h32_extra_blocks = (r * h32_blocks_per_row) if h32_active else 0
+    if h32_active:
+        h32_sign_stmt = "hv *= float(h32_signs[hcol]);" if h32_signs_active else ""
+        h32_branch = f"""
+    if (blk >= {total_blocks}u) {{
+        const uint hb = blk - {total_blocks}u;
+        const uint hrow = hb / {h32_blocks_per_row}u;
+        const uint hblk = hb % {h32_blocks_per_row}u;
+        const uint hcol = hblk * 32u + slid;
+        const size_t hoff = (size_t)hrow * {h}u + hcol;
+        float hv = float(x[hoff]);
+        {h32_sign_stmt}
+        x_rot[hoff] = half(mgv_fwht32_lane(hv, slid));
+        return;
+    }}"""
+    else:
+        h32_branch = ""
+
     source = f"""
     constexpr uint RK = {h}u;
     constexpr uint RNEXP = {e}u;
@@ -2054,6 +2107,7 @@ def _route_logits_kernel(
 
     const uint blk = threadgroup_position_in_grid.x;
     const uint slid = thread_index_in_simdgroup;
+    {h32_branch}
     const uint out_row = blk * RPS + slid / RPR;
     const uint rem = slid % RPR;
     const uint v_lane = rem / 8u;
@@ -2085,16 +2139,22 @@ def _route_logits_kernel(
     if has_shared_gate:
         input_names.extend(["gate_weights", "gate_scales", "gate_biases"])
         output_names.append("shared_logits")
+    if h32_signs_active:
+        input_names.append("h32_signs")
+    if h32_active:
+        output_names.append("x_rot")
     tag = f"sg{sgb}g{sgg}" if has_shared_gate else "nosg"
+    h32_tag = f"_h32{'sg' if h32_signs_active else ''}" if h32_active else ""
+    hdr = (_COMMON_HEADER + _FWHT32_INLINE_HDR) if h32_active else _COMMON_HEADER
     kernel = mx.fast.metal_kernel(
-        name=f"mtplx_moe_grouped_rlog_r{r}_h{h}_e{e}_rb{rtb}g{rtg}_{tag}" + kernel_suffix(dtype),
+        name=f"mtplx_moe_grouped_rlog_r{r}_h{h}_e{e}_rb{rtb}g{rtg}_{tag}{h32_tag}" + kernel_suffix(dtype),
         input_names=input_names,
         output_names=output_names,
-        header=specialize(_COMMON_HEADER, dtype),
+        header=specialize(hdr, dtype),
         source=specialize(source, dtype),
         ensure_row_contiguous=True,
     )
-    return kernel, ((total_blocks * 32, 1, 1), (32, 1, 1))
+    return kernel, (((total_blocks + h32_extra_blocks) * 32, 1, 1), (32, 1, 1))
 
 
 def route_logits(
@@ -2140,6 +2200,62 @@ def route_logits(
     return logits, None
 
 
+def route_logits_prerotate(
+    x: mx.array,
+    router: tuple[mx.array, mx.array, mx.array],
+    gate: Optional[tuple[mx.array, mx.array, mx.array]],
+    h32_signs: Optional[mx.array],
+    *,
+    packing: GroupedMoePacking,
+    geom: GroupedMoeGeometry,
+) -> tuple[mx.array, Optional[mx.array], mx.array]:
+    """Compute ``(logits, shared_logits | None, x_rot_fp16)`` in a single Metal launch."""
+
+    rows = int(x.shape[0])
+    dtype = x.dtype
+    if rows == 1:
+        logits, shared_logits = route_logits(x, router, gate, packing=packing, geom=geom)
+        return logits, shared_logits, _staged_nax().fwht32_prerotate_rows(x, h32_signs, out_dtype=mx.float16)
+    has_sg = gate is not None
+    has_signs = h32_signs is not None
+    kernel, (grid, tg) = _route_logits_kernel(
+        rows,
+        geom.hidden,
+        geom.num_experts,
+        packing.router_bits,
+        packing.router_group,
+        has_sg,
+        packing.eff_shared_gate_bits,
+        packing.eff_shared_gate_group,
+        dtype,
+        prerotate_h32=True,
+        has_h32_signs=has_signs,
+    )
+    inputs: list[mx.array] = [x, *router]
+    out_shapes = [(rows, geom.num_experts)]
+    out_dtypes: list[Any] = [dtype]
+    if has_sg:
+        assert gate is not None
+        inputs.extend(gate)
+        out_shapes.append((rows,))
+        out_dtypes.append(dtype)
+    if has_signs:
+        assert h32_signs is not None
+        inputs.append(h32_signs)
+    out_shapes.append((rows, geom.hidden))
+    out_dtypes.append(mx.float16)
+    outs = kernel(
+        inputs=inputs,
+        grid=grid,
+        threadgroup=tg,
+        output_shapes=out_shapes,
+        output_dtypes=out_dtypes,
+    )
+    if has_sg:
+        return outs[0], outs[1], outs[2]
+    return outs[0], None, outs[1]
+
+
 @lru_cache(maxsize=64)
 def _route_logits_shared_kernel(
     rows: int,
@@ -2153,6 +2269,8 @@ def _route_logits_shared_kernel(
     shared_gate_bits: int,
     shared_gate_group: int,
     dtype: Any,
+    prerotate_h32: bool = False,
+    has_h32_signs: bool = False,
 ):
     """Combined router logits + shared gate + shared gate/up + SwiGLU (legacy API)."""
 
@@ -2246,6 +2364,32 @@ def _route_logits_shared_kernel(
             }}
         }}"""
 
+    h32_active = bool(prerotate_h32)
+    h32_signs_active = bool(h32_active and has_h32_signs)
+    base_blocks = router_blocks + pair_blocks
+    sgs_per_tg = threads // 32
+    h32_num_blks = h // 32
+    h32_tgs_per_row = (h32_num_blks + sgs_per_tg - 1) // sgs_per_tg
+    h32_extra_blocks = (r * h32_tgs_per_row) if h32_active else 0
+    if h32_active:
+        h32_sign_stmt = "hv *= float(h32_signs[hcol]);" if h32_signs_active else ""
+        h32_branch = f"""
+    if (moe_block >= {base_blocks}u) {{
+        const uint hb = moe_block - {base_blocks}u;
+        const uint hrow = hb / {h32_tgs_per_row}u;
+        const uint hblk = (hb % {h32_tgs_per_row}u) * {sgs_per_tg}u + sgid;
+        if (hblk < {h32_num_blks}u) {{
+            const uint hcol = hblk * 32u + slid;
+            const size_t hoff = (size_t)hrow * RK + hcol;
+            float hv = float(x[hoff]);
+            {h32_sign_stmt}
+            x_rot[hoff] = half(mgv_fwht32_lane(hv, slid));
+        }}
+        return;
+    }}"""
+    else:
+        h32_branch = ""
+
     source = f"""
     constexpr uint ROUTER_BLOCKS = {router_blocks}u;
     constexpr uint RK = {h}u;
@@ -2259,6 +2403,7 @@ def _route_logits_shared_kernel(
     const uint moe_block = threadgroup_position_in_grid.x;
     const uint sgid = simdgroup_index_in_threadgroup;
     const uint slid = thread_index_in_simdgroup;
+    {h32_branch}
     const uint row_in_tg = sgid * RPS + slid / RPR;
     const uint rem = slid % RPR;
     const uint v_lane = rem / 8u;
@@ -2354,25 +2499,33 @@ def _route_logits_shared_kernel(
         }}
     }}
     """
+    h32_tag = f"_h32{'sg' if h32_signs_active else ''}" if h32_active else ""
     name = (
         f"mtplx_moe_grouped_logits_r{r}_h{h}_e{e}_si{si}"
-        f"_rb{rtb}g{rtg}_sb{sb}g{sg}_sgb{sgb}g{sgg}" + kernel_suffix(dtype)
+        f"_rb{rtb}g{rtg}_sb{sb}g{sg}_sgb{sgb}g{sgg}{h32_tag}" + kernel_suffix(dtype)
     )
+    input_names = [
+        "x",
+        "router_weights", "router_scales", "router_biases",
+        "gate_weights", "gate_scales", "gate_biases",
+        "gu_weights", "gu_scales", "gu_biases",
+        "silu_table",
+    ]
+    output_names = ["logits", "shared_logits", "shared_h"]
+    if h32_signs_active:
+        input_names.append("h32_signs")
+    if h32_active:
+        output_names.append("x_rot")
+    hdr = (_COMMON_HEADER + _FWHT32_INLINE_HDR) if h32_active else _COMMON_HEADER
     kernel = mx.fast.metal_kernel(
         name=name,
-        input_names=[
-            "x",
-            "router_weights", "router_scales", "router_biases",
-            "gate_weights", "gate_scales", "gate_biases",
-            "gu_weights", "gu_scales", "gu_biases",
-            "silu_table",
-        ],
-        output_names=["logits", "shared_logits", "shared_h"],
-        header=specialize(_COMMON_HEADER, dtype),
+        input_names=input_names,
+        output_names=output_names,
+        header=specialize(hdr, dtype),
         source=specialize(source, dtype),
         ensure_row_contiguous=True,
     )
-    total_blocks = router_blocks + pair_blocks
+    total_blocks = base_blocks + h32_extra_blocks
     return kernel, ((threads * total_blocks, 1, 1), (threads, 1, 1))
 
 
@@ -2420,6 +2573,55 @@ def route_logits_shared(
     )
 
 
+def route_logits_shared_prerotate(
+    x: mx.array,
+    router: tuple[mx.array, mx.array, mx.array],
+    gate: tuple[mx.array, mx.array, mx.array],
+    shared_gu: tuple[mx.array, mx.array, mx.array],
+    silu_tbl: mx.array,
+    h32_signs: Optional[mx.array],
+    *,
+    packing: GroupedMoePacking,
+    geom: GroupedMoeGeometry,
+) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+    """Compute ``(logits, shared_logits, shared_h, x_rot_fp16)`` in ONE Metal launch."""
+
+    rows = int(x.shape[0])
+    dtype = x.dtype
+    if rows == 1:
+        logits, shared_logits, shared_h = route_logits_shared(
+            x, router, gate, shared_gu, silu_tbl, packing=packing, geom=geom
+        )
+        return logits, shared_logits, shared_h, _staged_nax().fwht32_prerotate_rows(x, h32_signs, out_dtype=mx.float16)
+    has_signs = h32_signs is not None
+    kernel, (grid, tg) = _route_logits_shared_kernel(
+        rows,
+        geom.hidden,
+        geom.num_experts,
+        geom.shared_inter,
+        packing.router_bits,
+        packing.router_group,
+        packing.shared_bits,
+        packing.shared_group,
+        packing.eff_shared_gate_bits,
+        packing.eff_shared_gate_group,
+        dtype,
+        prerotate_h32=True,
+        has_h32_signs=has_signs,
+    )
+    inputs: list[mx.array] = [x, *router, *gate, *shared_gu, silu_tbl]
+    if has_signs:
+        assert h32_signs is not None
+        inputs.append(h32_signs)
+    return kernel(
+        inputs=inputs,
+        grid=grid,
+        threadgroup=tg,
+        output_shapes=[(rows, geom.num_experts), (rows,), (rows, geom.shared_inter), (rows, geom.hidden)],
+        output_dtypes=[dtype, dtype, dtype, mx.float16],
+    )
+
+
 # ---------------------------------------------------------------------------
 # Kernel 2b: Single-TG Fused Route Tail + CSR Grouping (supports multi-pass!)
 # ---------------------------------------------------------------------------
@@ -2430,6 +2632,81 @@ def _route_tail_max_tg_threads() -> int:
     return 1024 if nax_detect.nax_available() else 512
 
 
+def _route_tail_shared_down_snippet(
+    rows: int,
+    total_threads: int,
+    hidden: int,
+    shared_inter: int,
+    shared_bits: int,
+    shared_group: int,
+) -> tuple[str, int]:
+    """Build zero-barrier ``shared_down`` work executed on idle cores alongside TG 0."""
+
+    sgs_per_tg = total_threads // 32
+    cols_per_tg = sgs_per_tg * 4
+    x_tiles = (hidden + cols_per_tg - 1) // cols_per_tg
+    rpy = rows if rows <= 8 else 4
+    y_tiles = (rows + rpy - 1) // rpy
+    dng = shared_inter // shared_group
+    sub_cnt = shared_group // 8
+    w_stride = shared_inter * shared_bits // 8
+    sh_load = _qmv_wide_load_word(shared_bits, "wrow", "k0", "sww")
+    sh_dot = _qmv_wide_dot8_from_word(shared_bits, "sww", "sc", "bi", "xc", "sh_res[j]")
+    snippet = f"""
+        if (threadgroup_position_in_grid.x > 0u) {{
+            const uint sh_id = threadgroup_position_in_grid.x - 1u;
+            const uint sh_tx = sh_id % {x_tiles}u;
+            const uint sh_ty = sh_id / {x_tiles}u;
+            const uint r0 = sh_ty * {rpy}u;
+            const uint rcnt = min({rpy}u, {rows}u - r0);
+            const uint sg_row = lane / 8u;
+            const uint k_lane = lane % 8u;
+            const uint col_sh = sh_tx * {cols_per_tg}u + sg * 4u + sg_row;
+            if (col_sh < {hidden}u) {{
+                const device uchar* wrow = (const device uchar*)shared_w + (size_t)col_sh * {w_stride}u;
+                const device bfloat* srow = shared_s + (size_t)col_sh * {dng}u;
+                const device bfloat* brow = shared_b + (size_t)col_sh * {dng}u;
+                float sh_res[{rpy}];
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < {rpy}u; ++j) sh_res[j] = 0.0f;
+                for (uint g = k_lane; g < {dng}u; g += 8u) {{
+                    const float sc = float(srow[g]);
+                    const float bi = float(brow[g]);
+                    #pragma clang loop unroll(full)
+                    for (uint sub = 0u; sub < {sub_cnt}u; ++sub) {{
+                        const uint k0 = g * {shared_group}u + sub * 8u;
+                        {sh_load}
+                        #pragma clang loop unroll(full)
+                        for (uint j = 0u; j < {rpy}u; ++j) {{
+                            if (j < rcnt) {{
+                                const device bfloat* xc = shared_h + (size_t)(r0 + j) * {shared_inter}u + k0;
+                                {sh_dot}
+                            }}
+                        }}
+                    }}
+                }}
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < {rpy}u; ++j) {{
+                    sh_res[j] += simd_shuffle_down(sh_res[j], 4);
+                    sh_res[j] += simd_shuffle_down(sh_res[j], 2);
+                    sh_res[j] += simd_shuffle_down(sh_res[j], 1);
+                }}
+                if (k_lane == 0u) {{
+                    #pragma clang loop unroll(full)
+                    for (uint j = 0u; j < {rpy}u; ++j) {{
+                        if (j < rcnt) {{
+                            const uint rr = r0 + j;
+                            const bfloat gval = gate_table[as_type<ushort>(shared_logits[rr])];
+                            shared_y[(size_t)rr * {hidden}u + col_sh] = bfloat(float(gval) * float(bfloat(sh_res[j])));
+                        }}
+                    }}
+                }}
+            }}
+            return;
+        }}"""
+    return snippet, x_tiles * y_tiles
+
+
 def _route_tail_grouped_kernel(
     rows: int,
     num_experts: int,
@@ -2438,12 +2715,18 @@ def _route_tail_grouped_kernel(
     has_shared: bool,
     dtype: Any,
     max_tg_threads: Optional[int] = None,
+    col_tiles_gu: int = 0,
+    col_tiles_dn: int = 0,
+    shared_down_cfg: Optional[tuple[int, int, int, int]] = None,
 ):
     cap = (
         _route_tail_max_tg_threads()
         if max_tg_threads is None
         else int(max_tg_threads)
     )
+    if shared_down_cfg is not None:
+        # Keep TG <= 512 when appending shared_down TGs (stays <= Apple7 704 cap & avoids high-reg abort).
+        cap = min(cap, 512)
     return _route_tail_grouped_kernel_cached(
         int(rows),
         int(num_experts),
@@ -2452,6 +2735,9 @@ def _route_tail_grouped_kernel(
         bool(has_shared),
         dtype,
         cap,
+        int(col_tiles_gu),
+        int(col_tiles_dn),
+        shared_down_cfg,
     )
 
 
@@ -2464,6 +2750,9 @@ def _route_tail_grouped_kernel_cached(
     has_shared: bool,
     dtype: Any,
     max_tg_threads: int,
+    col_tiles_gu: int = 0,
+    col_tiles_dn: int = 0,
+    shared_down_cfg: Optional[tuple[int, int, int, int]] = None,
 ):
     """Single-launch fused softmax + stable top-K + renorm + gate lookup + CSR grouping.
 
@@ -2476,6 +2765,36 @@ def _route_tail_grouped_kernel_cached(
     m, e, k = int(rows), int(num_experts), int(top_k)
     cap = int(max_tg_threads)
     p = m * k
+    emit_indirect = int(col_tiles_gu) > 0 and int(col_tiles_dn) > 0
+    has_sdown = bool(has_shared and shared_down_cfg is not None and m >= 2)
+    ig_tag = f"_ig{col_tiles_gu}x{col_tiles_dn}" if emit_indirect else ""
+    sd_tag = (
+        f"_sdh{shared_down_cfg[0]}i{shared_down_cfg[1]}b{shared_down_cfg[2]}g{shared_down_cfg[3]}"
+        if has_sdown and shared_down_cfg is not None
+        else ""
+    )
+    ig_write_u = (
+        f"""
+            indirect_grid[0] = {int(col_tiles_gu)}u;
+            indirect_grid[1] = u_tot;
+            indirect_grid[2] = 1u;
+            indirect_grid[3] = {int(col_tiles_dn)}u;
+            indirect_grid[4] = u_tot;
+            indirect_grid[5] = 1u;"""
+        if emit_indirect
+        else ""
+    )
+    ig_write_tot = (
+        f"""
+            indirect_grid[0] = {int(col_tiles_gu)}u;
+            indirect_grid[1] = total_unique;
+            indirect_grid[2] = 1u;
+            indirect_grid[3] = {int(col_tiles_dn)}u;
+            indirect_grid[4] = total_unique;
+            indirect_grid[5] = 1u;"""
+        if emit_indirect
+        else ""
+    )
     use_1sg_per_row = (
         e % 32 == 0
         and 32 <= e <= 256
@@ -2493,6 +2812,9 @@ def _route_tail_grouped_kernel_cached(
         total_threads = max(m * 32, e)
         total_simds = total_threads // 32
         ept = e // 32
+        sdown_code = ""
+        if has_sdown and shared_down_cfg is not None:
+            sdown_code, _ = _route_tail_shared_down_snippet(m, total_threads, *shared_down_cfg)
         renorm_1sg = """
             bfloat total = bfloat(0.0f);
             #pragma clang loop unroll(full)
@@ -2519,6 +2841,7 @@ def _route_tail_grouped_kernel_cached(
         const uint tid = thread_position_in_threadgroup.x;
         const uint lane = thread_index_in_simdgroup;
         const uint sg = simdgroup_index_in_threadgroup;
+        {sdown_code}
 
         threadgroup atomic_uint mask_lo[EXPERTS];
         threadgroup atomic_uint mask_hi[EXPERTS];
@@ -2612,7 +2935,7 @@ def _route_tail_grouped_kernel_cached(
 
         if (tid == 0u) {{
             num_unique[0] = u_tot;
-            pair_offsets[P] = P;
+            pair_offsets[P] = P;{ig_write_u}
         }}
         if (active) {{
             const uint rank = u_base + u_pre;
@@ -2643,9 +2966,14 @@ def _route_tail_grouped_kernel_cached(
             input_names.extend(["shared_logits", "gate_table"])
             output_names.append("shared_factor")
         output_names.extend(["unique_experts", "pair_offsets", "pair_indices", "num_unique"])
+        if emit_indirect:
+            output_names.append("indirect_grid")
+        if has_sdown:
+            input_names.extend(["shared_h", "shared_w", "shared_s", "shared_b"])
+            output_names.append("shared_y")
         sh_tag = "sh" if has_shared else "nosh"
         kernel = mx.fast.metal_kernel(
-            name=f"mtplx_moe_grouped_route_tailbm_{sh_tag}_m{m}_e{e}_k{k}_n{int(norm_topk)}" + kernel_suffix(dtype),
+            name=f"mtplx_moe_grouped_route_tailbm_{sh_tag}_m{m}_e{e}_k{k}_n{int(norm_topk)}{ig_tag}{sd_tag}" + kernel_suffix(dtype),
             input_names=input_names,
             output_names=output_names,
             header=specialize(_ROUTE_TAIL_HEADER, dtype),
@@ -2657,6 +2985,9 @@ def _route_tail_grouped_kernel_cached(
         total_threads = m * 32
         total_simds = m
         ept = e // 32
+        sdown_code = ""
+        if has_sdown and shared_down_cfg is not None:
+            sdown_code, _ = _route_tail_shared_down_snippet(m, total_threads, *shared_down_cfg)
         renorm_1sg = """
             bfloat total = bfloat(0.0f);
             #pragma clang loop unroll(full)
@@ -2683,6 +3014,7 @@ def _route_tail_grouped_kernel_cached(
         const uint tid = thread_position_in_threadgroup.x;
         const uint lane = thread_index_in_simdgroup;
         const uint sg = simdgroup_index_in_threadgroup;
+        {sdown_code}
 
         threadgroup uint winners[P];
         threadgroup uint sg_tmp[TOTAL_SIMDS];
@@ -2768,7 +3100,9 @@ def _route_tail_grouped_kernel_cached(
         }}
         rank += sg_base;
 
-        if (tid == 0u) num_unique[0] = total_unique;
+        if (tid == 0u) {{
+            num_unique[0] = total_unique;{ig_write_tot}
+        }}
         if (is_first) {{
             uint cnt = 0u;
             for (uint i = tid; i < P; ++i) cnt += uint(winners[i] == my_e);
@@ -2813,9 +3147,14 @@ def _route_tail_grouped_kernel_cached(
             input_names.extend(["shared_logits", "gate_table"])
             output_names.append("shared_factor")
         output_names.extend(["unique_experts", "pair_offsets", "pair_indices", "num_unique"])
+        if emit_indirect:
+            output_names.append("indirect_grid")
+        if has_sdown:
+            input_names.extend(["shared_h", "shared_w", "shared_s", "shared_b"])
+            output_names.append("shared_y")
         sh_tag = "sh" if has_shared else "nosh"
         kernel = mx.fast.metal_kernel(
-            name=f"mtplx_moe_grouped_route_tail1sg_{sh_tag}_m{m}_e{e}_k{k}_n{int(norm_topk)}" + kernel_suffix(dtype),
+            name=f"mtplx_moe_grouped_route_tail1sg_{sh_tag}_m{m}_e{e}_k{k}_n{int(norm_topk)}{ig_tag}{sd_tag}" + kernel_suffix(dtype),
             input_names=input_names,
             output_names=output_names,
             header=specialize(_ROUTE_TAIL_HEADER, dtype),
@@ -2830,6 +3169,9 @@ def _route_tail_grouped_kernel_cached(
     total_threads = rows_per_pass * row_threads
     total_simds = total_threads // 32
     assert e % 128 == 0 and row_threads <= cap and e < 65536 and p <= total_threads
+    sdown_code = ""
+    if has_sdown and shared_down_cfg is not None:
+        sdown_code, _ = _route_tail_shared_down_snippet(m, total_threads, *shared_down_cfg)
 
     renorm_code = """
             bfloat total = bfloat(0.0f);
@@ -2860,6 +3202,7 @@ def _route_tail_grouped_kernel_cached(
     const uint tid = thread_position_in_threadgroup.x;
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
+    {sdown_code}
     const uint slot_row = tid / ROW_THREADS;
     const uint local = tid % ROW_THREADS;
     const uint row_warp = local / 32u;
@@ -2997,7 +3340,9 @@ def _route_tail_grouped_kernel_cached(
     }}
     rank += sg_base;
 
-    if (tid == 0u) num_unique[0] = total_unique;
+    if (tid == 0u) {{
+        num_unique[0] = total_unique;{ig_write_tot}
+    }}
     if (is_first) {{
         uint cnt = 0u;
         for (uint i = tid; i < P; ++i) cnt += uint(winners[i] == my_e);
@@ -3042,10 +3387,15 @@ def _route_tail_grouped_kernel_cached(
         input_names.extend(["shared_logits", "gate_table"])
         output_names.append("shared_factor")
     output_names.extend(["unique_experts", "pair_offsets", "pair_indices", "num_unique"])
+    if emit_indirect:
+        output_names.append("indirect_grid")
+    if has_sdown:
+        input_names.extend(["shared_h", "shared_w", "shared_s", "shared_b"])
+        output_names.append("shared_y")
     sh_tag = "sh" if has_shared else "nosh"
     tg_tag = "" if cap >= 1024 else f"_tg{cap}"
     kernel = mx.fast.metal_kernel(
-        name=f"mtplx_moe_grouped_route_tail_{sh_tag}_m{m}_e{e}_k{k}_n{int(norm_topk)}{tg_tag}" + kernel_suffix(dtype),
+        name=f"mtplx_moe_grouped_route_tail_{sh_tag}_m{m}_e{e}_k{k}_n{int(norm_topk)}{tg_tag}{ig_tag}{sd_tag}" + kernel_suffix(dtype),
         input_names=input_names,
         output_names=output_names,
         header=specialize(_ROUTE_TAIL_HEADER, dtype),
@@ -3055,6 +3405,19 @@ def _route_tail_grouped_kernel_cached(
     return kernel, total_threads
 
 
+def _build_indirect_grid_fallback(num_unique: mx.array, col_tiles_gu: int, col_tiles_dn: int) -> mx.array:
+    return mx.concatenate(
+        [
+            mx.array([int(col_tiles_gu)], dtype=mx.uint32),
+            num_unique,
+            mx.array([1, int(col_tiles_dn)], dtype=mx.uint32),
+            num_unique,
+            mx.array([1], dtype=mx.uint32),
+        ],
+        axis=0,
+    )
+
+
 def route_tail_grouped(
     logits: mx.array,
     shared_logits: Optional[mx.array],
@@ -3062,12 +3425,14 @@ def route_tail_grouped(
     *,
     top_k: int,
     norm_topk_prob: bool = True,
+    col_tiles_gu: int = 0,
+    col_tiles_dn: int = 0,
 ) -> tuple[mx.array, mx.array, Optional[mx.array], ExpertGroups]:
     """Compute ``(expert_ids, route_scores, shared_factor, groups)``.
 
-    Fuses routing tail + CSR expert grouping into ONE Metal launch whenever
-    ``E % 128 == 0`` and ``E // 4 <= 1024`` (ALL widths ``M = 1..16`` on both
-    Qwen4-35B-A3B and Flash-Next!).
+    Fuses routing tail + CSR expert grouping (+ optional 24-byte
+    ``MtplxMoeIndirectGrid`` when ``col_tiles_gu > 0 and col_tiles_dn > 0``)
+    into ONE Metal launch whenever ``E % 128 == 0`` and ``E // 4 <= 1024``.
     """
 
     rows, num_experts = int(logits.shape[0]), int(logits.shape[1])
@@ -3075,6 +3440,7 @@ def route_tail_grouped(
     dtype = logits.dtype
     pairs = rows * k
     has_shared = shared_logits is not None and gate_tbl is not None
+    emit_indirect = int(col_tiles_gu) > 0 and int(col_tiles_dn) > 0
 
     max_tg_threads = _route_tail_max_tg_threads()
     row_threads = num_experts // 4
@@ -3092,15 +3458,20 @@ def route_tail_grouped(
             has_shared,
             dtype,
             max_tg_threads,
+            col_tiles_gu=int(col_tiles_gu) if emit_indirect else 0,
+            col_tiles_dn=int(col_tiles_dn) if emit_indirect else 0,
         )
         inputs = [logits, shared_logits, gate_tbl] if has_shared else [logits]
         out_shapes = [(rows, k), (rows, k)]
-        out_dtypes = [mx.uint32, dtype]
+        out_dtypes: list[Any] = [mx.uint32, dtype]
         if has_shared:
             out_shapes.append((rows,))
             out_dtypes.append(dtype)
         out_shapes.extend([(pairs,), (pairs + 1,), (pairs,), (1,)])
         out_dtypes.extend([mx.uint32, mx.uint32, mx.uint32, mx.uint32])
+        if emit_indirect:
+            out_shapes.append((6,))
+            out_dtypes.append(mx.uint32)
         outs = kernel(
             inputs=inputs,
             grid=(total_threads, 1, 1),
@@ -3108,11 +3479,14 @@ def route_tail_grouped(
             output_shapes=out_shapes,
             output_dtypes=out_dtypes,
         )
+        eids, scores = outs[0], outs[1]
+        idx = 2
+        sfactor = outs[idx] if has_shared else None
         if has_shared:
-            eids, scores, sfactor, uexp, poff, pidx, nuniq = outs
-            return eids, scores, sfactor, ExpertGroups(uexp, poff, pidx, nuniq)
-        eids, scores, uexp, poff, pidx, nuniq = outs
-        return eids, scores, None, ExpertGroups(uexp, poff, pidx, nuniq)
+            idx += 1
+        uexp, poff, pidx, nuniq = outs[idx : idx + 4]
+        ig = outs[idx + 4] if emit_indirect else None
+        return eids, scores, sfactor, ExpertGroups(uexp, poff, pidx, nuniq, ig)
 
     # General fallback for arbitrary num_experts (still exact + static shapes).
     gates = mx.softmax(logits, axis=-1, precise=True)
@@ -3122,7 +3496,109 @@ def route_tail_grouped(
         scores = scores / scores.sum(axis=-1, keepdims=True)
     sfactor = gate_tbl[shared_logits.view(mx.uint16)].astype(dtype) if has_shared else None
     groups = group_expert_pairs(eids, num_experts)
+    if emit_indirect:
+        ig = _build_indirect_grid_fallback(groups.num_unique, col_tiles_gu, col_tiles_dn)
+        groups = ExpertGroups(groups.unique_experts, groups.pair_offsets, groups.pair_indices, groups.num_unique, ig)
     return eids, scores.astype(dtype), sfactor, groups
+
+
+def route_tail_grouped_with_shared_down(
+    logits: mx.array,
+    shared_logits: Optional[mx.array],
+    gate_tbl: Optional[mx.array],
+    shared_h: Optional[mx.array],
+    shared_down: Optional[tuple[mx.array, mx.array, mx.array]],
+    *,
+    top_k: int,
+    norm_topk_prob: bool,
+    col_tiles_gu: int,
+    col_tiles_dn: int,
+    hidden: int,
+    shared_bits: int,
+    shared_group: int,
+) -> tuple[mx.array, mx.array, Optional[mx.array], ExpertGroups, Optional[mx.array]]:
+    """Run ``route_tail_grouped`` (with 24-byte ``indirect_grid``) plus ``shared_down`` on idle cores."""
+
+    rows, num_experts = int(logits.shape[0]), int(logits.shape[1])
+    k = int(top_k)
+    dtype = logits.dtype
+    pairs = rows * k
+    has_shared = (
+        shared_logits is not None
+        and gate_tbl is not None
+        and shared_h is not None
+        and shared_down is not None
+    )
+    cap = min(_route_tail_max_tg_threads(), 512)
+    row_threads = num_experts // 4
+    si = int(shared_h.shape[-1]) if (has_shared and shared_h is not None) else 0
+    if (
+        has_shared
+        and rows >= 2
+        and si > 0
+        and si % int(shared_group) == 0
+        and int(hidden) % 32 == 0
+        and num_experts % 128 == 0
+        and num_experts < 65536
+        and 32 <= row_threads <= cap
+        and pairs <= min(rows, cap // row_threads) * row_threads
+    ):
+        assert shared_logits is not None and gate_tbl is not None
+        assert shared_h is not None and shared_down is not None
+        cfg = (int(hidden), si, int(shared_bits), int(shared_group))
+        kernel, total_threads = _route_tail_grouped_kernel(
+            rows,
+            num_experts,
+            k,
+            bool(norm_topk_prob),
+            True,
+            dtype,
+            cap,
+            col_tiles_gu=int(col_tiles_gu),
+            col_tiles_dn=int(col_tiles_dn),
+            shared_down_cfg=cfg,
+        )
+        _, extra_tgs = _route_tail_shared_down_snippet(rows, total_threads, *cfg)
+        outs = kernel(
+            inputs=[logits, shared_logits, gate_tbl, shared_h, *shared_down],
+            grid=((1 + extra_tgs) * total_threads, 1, 1),
+            threadgroup=(total_threads, 1, 1),
+            output_shapes=[
+                (rows, k),
+                (rows, k),
+                (rows,),
+                (pairs,),
+                (pairs + 1,),
+                (pairs,),
+                (1,),
+                (6,),
+                (rows, int(hidden)),
+            ],
+            output_dtypes=[
+                mx.uint32,
+                dtype,
+                dtype,
+                mx.uint32,
+                mx.uint32,
+                mx.uint32,
+                mx.uint32,
+                mx.uint32,
+                dtype,
+            ],
+        )
+        eids, scores, sfactor, uexp, poff, pidx, nuniq, ig, shared_y = outs
+        return eids, scores, sfactor, ExpertGroups(uexp, poff, pidx, nuniq, ig), shared_y
+
+    eids, scores, sfactor, groups = route_tail_grouped(
+        logits,
+        shared_logits,
+        gate_tbl,
+        top_k=k,
+        norm_topk_prob=norm_topk_prob,
+        col_tiles_gu=int(col_tiles_gu),
+        col_tiles_dn=int(col_tiles_dn),
+    )
+    return eids, scores, sfactor, groups, None
 
 
 # ---------------------------------------------------------------------------
@@ -5975,6 +6451,109 @@ def reduce_shared_residual(
     return output.reshape(*hyper.shape) if has_residual else output
 
 
+@lru_cache(maxsize=128)
+def _reduce_precomputed_shared_residual_kernel(
+    rows: int,
+    hidden: int,
+    top_k: int,
+    has_shared_y: bool,
+    hc_count: int,
+    has_residual: bool,
+    dtype: Any,
+):
+    """Lightweight FP32-accumulate reduction of ``down_buf [M, K, H]`` + optional ``shared_y`` + HC residual."""
+
+    m, h, tk, hc = int(rows), int(hidden), int(top_k), int(hc_count)
+    rows_per_y = m if m <= 8 else 4
+    y_tiles = (m + rows_per_y - 1) // rows_per_y
+    threads = rows_per_y * 32  # <= 256 (well under Apple7 704-thread cap)
+    add_sh = "acc += float(shared_y[(size_t)r * HIDDEN + col]);" if has_shared_y else ""
+    if has_residual:
+        write_code = f"""
+        #pragma clang loop unroll(full)
+        for (uint stream = 0u; stream < {hc}u; ++stream) {{
+            const size_t h_idx = ((size_t)r * {hc}u + stream) * HIDDEN + col;
+            const float prod = float(block_out) * float(inject[r * {hc}u + stream]);
+            output[h_idx] = bfloat(float(hyper[h_idx]) + prod);
+        }}"""
+    else:
+        write_code = """
+        output[(size_t)r * HIDDEN + col] = block_out;"""
+    source = f"""
+    constexpr uint ROWS = {m}u;
+    constexpr uint RPY = {rows_per_y}u;
+    constexpr uint HIDDEN = {h}u;
+    constexpr uint TOP_K = {tk}u;
+
+    const uint col = threadgroup_position_in_grid.x * 32u + thread_index_in_simdgroup;
+    const uint r = threadgroup_position_in_grid.y * RPY + simdgroup_index_in_threadgroup;
+    if (r >= ROWS) return;
+
+    float acc = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint slot = 0u; slot < TOP_K; ++slot) {{
+        const uint pair = r * TOP_K + slot;
+        acc = fma(float(down_buf[(size_t)pair * HIDDEN + col]), float(route_scores[pair]), acc);
+    }}
+    {add_sh}
+    const bfloat block_out = bfloat(acc);
+    {write_code}
+    """
+    input_names = ["down_buf", "route_scores"]
+    if has_shared_y:
+        input_names.append("shared_y")
+    if has_residual:
+        input_names.extend(["hyper", "inject"])
+    tag = f"res{hc}" if has_residual else "blk"
+    sh_tag = "shy" if has_shared_y else "nosh"
+    kernel = mx.fast.metal_kernel(
+        name=f"mtplx_moe_snax_reduce_{tag}_{sh_tag}_m{m}_h{h}_k{tk}" + kernel_suffix(dtype),
+        input_names=input_names,
+        output_names=["output"],
+        header=specialize(_COMMON_HEADER, dtype),
+        source=specialize(source, dtype),
+        ensure_row_contiguous=True,
+    )
+    return kernel, threads, y_tiles
+
+
+def reduce_precomputed_shared_residual(
+    down_buf: mx.array,
+    route_scores: mx.array,
+    shared_y: Optional[mx.array] = None,
+    hyper: Optional[mx.array] = None,
+    inject: Optional[mx.array] = None,
+) -> mx.array:
+    """FP32 weighted combine of ``down_buf [M, K, H]`` with precomputed ``shared_y`` + HC residual."""
+
+    rows, top_k, hidden = int(down_buf.shape[0]), int(down_buf.shape[1]), int(down_buf.shape[2])
+    dtype = down_buf.dtype
+    has_shared_y = shared_y is not None
+    has_residual = hyper is not None and inject is not None
+    hc_count = int(inject.shape[-1]) if has_residual else 1
+    kernel, threads, y_tiles = _reduce_precomputed_shared_residual_kernel(
+        rows, hidden, top_k, has_shared_y, hc_count, has_residual, dtype
+    )
+    inputs: list[mx.array] = [down_buf, route_scores]
+    if has_shared_y:
+        assert shared_y is not None
+        inputs.append(shared_y)
+    if has_residual:
+        assert hyper is not None and inject is not None
+        inputs.extend([hyper, inject])
+        out_shape = (rows, hc_count * hidden)
+    else:
+        out_shape = (rows, hidden)
+    (output,) = kernel(
+        inputs=inputs,
+        grid=((hidden // 32) * threads, y_tiles, 1),
+        threadgroup=(threads, 1, 1),
+        output_shapes=[out_shape],
+        output_dtypes=[dtype],
+    )
+    return output.reshape(*hyper.shape) if has_residual else output
+
+
 # ---------------------------------------------------------------------------
 # High-level forward, stock oracle, install, and serves APIs
 # ---------------------------------------------------------------------------
@@ -6111,8 +6690,10 @@ def forward(
 
     has_residual = hyper is not None and inject is not None
     # Optional runtime-gated macOS 27 single-dispatch persistent MoE fast path.
-    # Strictly OFF by default (MTPLX_MOE_PERSISTENT_M27=0) and falls back cleanly
-    # to the split pipeline below on macOS 14-26 and M1/M2 GPUs.
+    # Strictly OFF by default (MTPLX_MOE_PERSISTENT_M27=0; checked inside
+    # persistent_moe_available). Note: moe_persistent_m27 is affine-only (no
+    # lut4_lm kernel yet), so keep the not-has_lut4 guard here; lut4_lm runs
+    # via indirect staged NAX below.
     if (
         down_mode == "auto"
         and not has_unfused_shared
@@ -6177,20 +6758,20 @@ def forward(
         chosen or down_mode, rows, packing, geom, dtype, fuse_res_in_down
     )
 
-    # Staged-dequant Metal 4 NAX MoE verify path (Class C, S-Mode or explicit =1,
-    # M >= 9 on Apple M5+ NAX; M <= 8 and lossless stay on exact grouped verify).
+    # Staged-dequant Metal 4 NAX MoE verify path (Class C, S-Mode only,
+    # M >= moe_staged_nax.DEFAULT_MIN_ROWS on Apple10/M5+ NAX; M <= 4 and
+    # lossless stay on the exact 3/4-launch fused grouped-verify path).
     # Requires an explicit passing per-layer verdict recorded by install().
-    _snax_min_rows = int(os.environ.get("MTPLX_MOE_STAGED_NAX_MIN_ROWS") or 9)
+    _snax = _staged_nax()
+    _snax_min_rows = _snax.min_rows()
     _use_snax = False
     if (
         allow_staged_nax
-        and (force_staged_nax or bool(getattr(block, "_mtplx_moe_staged_nax_ok", False)))
-        and down_mode == "auto"
         and rows >= _snax_min_rows
+        and down_mode == "auto"
+        and (force_staged_nax or bool(getattr(block, "_mtplx_moe_staged_nax_ok", False)))
         and not has_unfused_shared
     ):
-        from mtplx.kernels import moe_staged_nax as _snax
-
         if (force_staged_nax and _snax.available() or _snax.enabled()) and _snax.serves(
             rows,
             geom.hidden,
@@ -6207,23 +6788,47 @@ def forward(
             _use_snax = True
 
     if _use_snax:
-        from mtplx.kernels import moe_staged_nax as _snax
-
+        need_in_h32 = bool(packing.routed_mode == "lut4_lm" and packing.routed_h32)
         shared_h = None
+        # Launch 1: router logits + shared gate + shared gate/up/SwiGLU (+ fused FWHT-32 x_rot).
         if has_shared and sgate_pack is not None and sgu_pack is not None and geom.shared_inter > 0:
-            logits, shared_logits, shared_h = route_logits_shared(
-                flat_x,
-                router_pack,
-                sgate_pack,
-                sgu_pack,
-                silu_tbl,
-                packing=packing,
-                geom=geom,
-            )
+            if need_in_h32:
+                logits, shared_logits, shared_h, x_in = route_logits_shared_prerotate(
+                    flat_x,
+                    router_pack,
+                    sgate_pack,
+                    sgu_pack,
+                    silu_tbl,
+                    rgu_signs,
+                    packing=packing,
+                    geom=geom,
+                )
+            else:
+                logits, shared_logits, shared_h = route_logits_shared(
+                    flat_x,
+                    router_pack,
+                    sgate_pack,
+                    sgu_pack,
+                    silu_tbl,
+                    packing=packing,
+                    geom=geom,
+                )
+                x_in = flat_x
         else:
-            logits, shared_logits = route_logits(
-                flat_x, router_pack, sgate_pack, packing=packing, geom=geom
-            )
+            if need_in_h32:
+                logits, shared_logits, x_in = route_logits_prerotate(
+                    flat_x,
+                    router_pack,
+                    sgate_pack,
+                    rgu_signs,
+                    packing=packing,
+                    geom=geom,
+                )
+            else:
+                logits, shared_logits = route_logits(
+                    flat_x, router_pack, sgate_pack, packing=packing, geom=geom
+                )
+                x_in = flat_x
             if has_shared and sgu_pack is not None:
                 s_gu = mx.quantized_matmul(
                     flat_x,
@@ -6238,19 +6843,31 @@ def forward(
                 sg_f = sg_part.astype(mx.float32)
                 shared_h = ((sg_f * mx.sigmoid(sg_f)) * su_part.astype(mx.float32)).astype(dtype)
 
-        expert_ids, route_scores, shared_factor, groups = route_tail_grouped(
+        gu_col_tiles = _snax.gate_up_col_tiles(geom.inter)
+        dn_col_tiles = _snax.down_col_tiles(geom.hidden)
+        # Launch 2: route tail + CSR + 24-byte MtplxMoeIndirectGrid (+ overlapped shared_down on idle cores).
+        expert_ids, route_scores, shared_factor, groups, shared_y = route_tail_grouped_with_shared_down(
             logits,
             shared_logits,
             gate_tbl if has_shared else None,
+            shared_h if has_shared else None,
+            sdown_pack if has_shared else None,
             top_k=geom.top_k,
             norm_topk_prob=geom.norm_topk_prob,
-        )
-        x_in = (
-            _snax.fwht32_prerotate_rows(flat_x, rgu_signs, out_dtype=mx.float16)
-            if (packing.routed_mode == "lut4_lm" and packing.routed_h32)
-            else flat_x
+            col_tiles_gu=gu_col_tiles,
+            col_tiles_dn=dn_col_tiles,
+            hidden=geom.hidden,
+            shared_bits=packing.shared_bits,
+            shared_group=packing.shared_group,
         )
         cm = 2
+        dn_is_bf16_aff8 = (
+            dtype == mx.bfloat16
+            and packing.eff_routed_down_mode == "affine"
+            and packing.eff_routed_down_bits == 8
+        )
+        h_out_dtype = mx.bfloat16 if dn_is_bf16_aff8 else x_in.dtype
+        # Launch 3: indirect zero-gather device-A gate+up+SwiGLU (+ optional inline out_h32).
         h_grouped = _snax.moe_staged_nax_gate_up_glu(
             x_in,
             rgu_pack[0],
@@ -6268,7 +6885,10 @@ def forward(
             out_h32=bool(packing.eff_routed_down_mode == "lut4_lm" and packing.routed_down_h32),
             out_h32_signs=rdown_signs if packing.eff_routed_down_mode == "lut4_lm" else None,
             column_max_rows=cm,
+            out_dtype=h_out_dtype,
+            indirect_grid=groups.indirect_grid,
         )
+        # Launch 4: indirect device-A grouped down projection.
         down_buf = _snax.moe_staged_nax_down(
             h_grouped,
             rdown_pack[0],
@@ -6289,18 +6909,29 @@ def forward(
             accumulate="grouped_buf",
             use_int8_nax=False,
             column_max_rows=cm,
+            indirect_grid=groups.indirect_grid,
         )
-        out = reduce_shared_residual(
-            down_buf,
-            route_scores,
-            shared_h if has_shared else None,
-            sdown_pack if has_shared else None,
-            shared_factor if has_shared else None,
-            hyper if fuse_res_in_down else None,
-            inject if fuse_res_in_down else None,
-            shared_bits=packing.shared_bits,
-            shared_group=packing.shared_group,
-        )
+        # Launch 5: lightweight FP32 weighted combine (+ precomputed shared_y + HC residual).
+        if (not has_shared) or (shared_y is not None):
+            out = reduce_precomputed_shared_residual(
+                down_buf,
+                route_scores,
+                shared_y if has_shared else None,
+                hyper if fuse_res_in_down else None,
+                inject if fuse_res_in_down else None,
+            )
+        else:
+            out = reduce_shared_residual(
+                down_buf,
+                route_scores,
+                shared_h,
+                sdown_pack,
+                shared_factor,
+                hyper if fuse_res_in_down else None,
+                inject if fuse_res_in_down else None,
+                shared_bits=packing.shared_bits,
+                shared_group=packing.shared_group,
+            )
         launch_cuts.engaged(CUT)
         launch_cuts.engaged("moe_staged_nax")
         return out if has_residual else out.reshape(*x.shape)
@@ -6764,9 +7395,8 @@ def install(
                     break
                 if down_mode == "auto" and snax_ok:
                     try:
-                        from mtplx.kernels import moe_staged_nax as _snax
-
-                        _snax_min = int(os.environ.get("MTPLX_MOE_STAGED_NAX_MIN_ROWS") or 9)
+                        _snax = _staged_nax()
+                        _snax_min = _snax.min_rows()
                         if int(m) >= _snax_min and _snax.enabled(smode=True) and _snax.serves(
                             int(m),
                             geom.hidden,

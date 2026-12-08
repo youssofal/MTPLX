@@ -1106,7 +1106,7 @@ def _maybe_smode_nax_q8(
     """Dispatch Class-C M5+ NAX 8-bit matmul strictly inside S-Mode verify scope."""
     if (
         bits != 8
-        or rows < 8
+        or rows < 2
         or rows > MAX_ROWS
         or biases is None
         or scales.dtype != x.dtype
@@ -1127,7 +1127,7 @@ def _maybe_smode_nax_q8(
     ):
         return None
     return _nq8.nax_q8_matmul(
-        mx.contiguous(x), weight, scales, biases, group_size=group_size
+        mx.contiguous(x), weight, scales, biases, group_size=group_size, nontemporal_w=True
     )
 
 
@@ -1297,7 +1297,12 @@ class QProductFusedProjection(nn.Module):
                     mode=self.mode,
                 ):
                     return nax_q4_matmul(
-                        x, self.weight, self.scales, self.biases, group_size=self.group_size
+                        x,
+                        self.weight,
+                        self.scales,
+                        self.biases,
+                        group_size=self.group_size,
+                        nontemporal_w=True,
                     )
         shape = x.shape
         ndim = len(shape)
@@ -1409,7 +1414,18 @@ def _module_static_check(
     if vpt == 0:
         return False, "lane_vpt"
     if fenced and not shape_has_any_fenced_win(n, k, bits, scales_dtype=s.dtype, nax_gpu=nax_gpu):
-        return False, "fenced_stock_faster"
+        allow_nax_q8 = False
+        if bits == 8 and _is_nax_gpu(nax_gpu):
+            from mtplx.kernels import nax_q8_matmul as _nq8
+
+            allow_nax_q8 = any(
+                _nq8.wins_smode_fence(
+                    m, k, n, bits=8, group_size=gs, mode=mode, dtype=s.dtype
+                )
+                for m in range(MIN_ROWS, MAX_ROWS + 1)
+            )
+        if not allow_nax_q8:
+            return False, "fenced_stock_faster"
     if verify:
         fast_vpt = vpt == 2 * (32 // bits)
         if not self_check_class(bits, gs, s.dtype, fast_vpt=fast_vpt):

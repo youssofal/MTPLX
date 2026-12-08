@@ -207,9 +207,14 @@ class _QuantizedDraftTargetHead(TargetHead):
             and hasattr(head, "scales")
             and hasattr(head, "biases")
         ):
-            from ..kernels.nax_verify_qmm import nax_q4_matmul, nax_q4_supported
+            from ..kernels.nax_verify_qmm import (
+                ENV_NAX_MIN_ROWS,
+                nax_q4_matmul,
+                nax_q4_supported,
+            )
 
             gs = int(getattr(head, "group_size", 64) or 64)
+            eff_min_rows = 5 if os.environ.get(ENV_NAX_MIN_ROWS) is None else None
             if nax_q4_supported(
                 rows_in,
                 head.weight,
@@ -218,6 +223,7 @@ class _QuantizedDraftTargetHead(TargetHead):
                 group_size=gs,
                 bits=4,
                 mode=str(getattr(head, "mode", "affine") or "affine"),
+                min_rows=eff_min_rows,
             ):
                 return nax_q4_matmul(
                     rows_in, head.weight, head.scales, head.biases, group_size=gs

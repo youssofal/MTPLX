@@ -341,6 +341,24 @@ def test_contract_symbols_and_signatures() -> None:
     sig_fwht = inspect.signature(_snax.fwht32_prerotate_rows)
     assert list(sig_fwht.parameters.keys()) == ["x", "signs", "out_dtype"]
 
+    assert _snax.DEFAULT_MIN_ROWS == 5
+    assert _snax.ENV_MOE_STAGED_NAX == "MTPLX_MOE_STAGED_NAX"
+    assert _snax.ENV_MOE_STAGED_NAX_MIN_ROWS == "MTPLX_MOE_STAGED_NAX_MIN_ROWS"
+    assert _snax.MOE_GU_BN == 32
+    assert _snax.MOE_BN == 64
+    assert _snax.INDIRECT_GRID_U32 == 6
+    assert _snax.gate_up_col_tiles(512) == 16
+    assert _snax.down_col_tiles(2048) == 32
+
+    # Dead regressed moe_staged_nax_gate_up_glu_shared must stay removed.
+    for removed in (
+        "moe_staged_nax_gate_up_glu_shared",
+        "standalone_gate_up_glu_shared_metal",
+        "serves_shared",
+        "_gate_up_glu_shared_kernel",
+    ):
+        assert not hasattr(_snax, removed), f"dead symbol {removed} reintroduced"
+
     sig_gu = inspect.signature(_snax.moe_staged_nax_gate_up_glu)
     for name in (
         "x_rot",
@@ -359,42 +377,11 @@ def test_contract_symbols_and_signatures() -> None:
         "out_h32",
         "out_h32_signs",
         "column_max_rows",
+        "indirect_grid",
     ):
         assert name in sig_gu.parameters
     assert sig_gu.parameters["column_max_rows"].default == 2
-
-    sig_gush = inspect.signature(_snax.moe_staged_nax_gate_up_glu_shared)
-    for name in (
-        "x_rot",
-        "gu_w",
-        "gu_scales",
-        "gu_biases",
-        "unique_experts",
-        "pair_offsets",
-        "pair_indices",
-        "num_unique",
-        "shared_x",
-        "shared_gu_w",
-        "shared_gu_scales",
-        "shared_gu_biases",
-        "top_k",
-        "inter",
-        "mode",
-        "bits",
-        "group_size",
-        "shared_bits",
-        "shared_group",
-        "shared_inter",
-        "out_h32",
-        "out_h32_signs",
-        "column_max_rows",
-        "out_dtype",
-        "stream_hint",
-    ):
-        assert name in sig_gush.parameters
-    assert sig_gush.parameters["column_max_rows"].default == 2
-    assert callable(_snax.serves_shared)
-    assert callable(_snax.standalone_gate_up_glu_shared_metal)
+    assert sig_gu.parameters["indirect_grid"].default is None
 
     sig_dn = inspect.signature(_snax.moe_staged_nax_down)
     for name in (
@@ -417,9 +404,11 @@ def test_contract_symbols_and_signatures() -> None:
         "accumulate",
         "use_int8_nax",
         "column_max_rows",
+        "indirect_grid",
     ):
         assert name in sig_dn.parameters
     assert sig_dn.parameters["column_max_rows"].default == 2
+    assert sig_dn.parameters["indirect_grid"].default is None
 
 
 def test_lm4_lut16_bit_exact_against_moe_grouped_verify() -> None:
@@ -734,170 +723,100 @@ def test_input_validation_and_zero_silent_cpu_fallback() -> None:
         )
 
 
-def test_serves_shared_and_validation() -> None:
-    for bad_si in (-64, 0, 16, 32, 96, 500):
-        assert _snax.serves_shared(bad_si, shared_bits=8, shared_group=64) is False
-    for good_si in (64, 128, 256, 512, 640):
-        for sb in (4, 8):
-            for sg in (32, 64):
-                assert _snax.serves_shared(good_si, shared_bits=sb, shared_group=sg) is True
-    for bad_sb in (2, 3, 6, 16):
-        assert _snax.serves_shared(512, shared_bits=bad_sb, shared_group=64) is False
-    for bad_sg in (16, 48, 128):
-        assert _snax.serves_shared(512, shared_bits=8, shared_group=bad_sg) is False
+def test_indirect_grid_validation_and_unified_min_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(_snax.ENV_MOE_STAGED_NAX_MIN_ROWS, raising=False)
+    assert _snax.min_rows() == _snax.DEFAULT_MIN_ROWS == 5
+    monkeypatch.setenv(_snax.ENV_MOE_STAGED_NAX_MIN_ROWS, "4")
+    assert _snax.min_rows() == 4
+    monkeypatch.setenv(_snax.ENV_MOE_STAGED_NAX_MIN_ROWS, "9")
+    assert _snax.min_rows() == 9
+    monkeypatch.delenv(_snax.ENV_MOE_STAGED_NAX_MIN_ROWS, raising=False)
 
-    m, h, ni, tk = 4, 128, 64, 2
+    # moe_grouped_verify must read unified _snax.min_rows() with zero hardcoded "or 9".
+    fwd_src = inspect.getsource(_mgv.forward)
+    inst_src = inspect.getsource(_mgv.install)
+    assert "_snax.min_rows()" in fwd_src
+    assert "_snax.min_rows()" in inst_src
+    assert "or 9)" not in fwd_src
+    assert "or 9)" not in inst_src
+
+    # Hardware gate must use Apple10+ nax_detect, never MTLGPUFamilyMetal4.
+    mod_src = _MODULE_PATH.read_text(encoding="utf-8")
+    assert "MTLGPUFamilyMetal4" not in mod_src or "never ``MTLGPUFamilyMetal4``" in mod_src
+    assert "nax_detect.nax_available()" in mod_src
+    assert "MTLGPUFamilyMetal4" not in (_REPO_ROOT / "mtplx" / "kernels" / "moe_grouped_verify.py").read_text(
+        encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError):
+        _snax.gate_up_col_tiles(48)
+    with pytest.raises(ValueError):
+        _snax.down_col_tiles(96)
+    with pytest.raises(ValueError):
+        _snax.standalone_gate_up_glu_metal(2048, 512, 8, rows=1)
+    with pytest.raises(ValueError):
+        _snax.standalone_gate_up_glu_metal(2048, 512, 8, rows=17)
+
+    m, h, ni, tk = 8, 128, 64, 2
     x_rot = mx.zeros((m, h), dtype=mx.float16)
-    sx = mx.zeros((m, h), dtype=mx.bfloat16)
     gu_w = mx.zeros((1, 2 * ni, h // 8), dtype=mx.uint32)
-    gu_s = mx.zeros((1, 2 * ni, h // 32), dtype=mx.bfloat16)
-    gu_b = mx.zeros((1, 2 * ni, h // 32), dtype=mx.bfloat16)
+    gu_s = mx.zeros((1, 2 * ni, h // 32), dtype=mx.float16)
+    dn_w = mx.zeros((1, h, ni // 8), dtype=mx.uint32)
+    dn_s = mx.zeros((1, h, ni // 32), dtype=mx.float16)
+    hg = mx.zeros((m * tk, ni), dtype=mx.float16)
+    scores = mx.zeros((m, tk), dtype=mx.float32)
     ue, po, pi, nu = _build_csr_from_expert_ids(np.zeros((m, tk), dtype=np.int32))
-    sgu_w8 = mx.zeros((2 * ni, h // 4), dtype=mx.uint32)
-    sgu_s64 = mx.zeros((2 * ni, h // 64), dtype=mx.bfloat16)
-    sgu_b64 = mx.zeros((2 * ni, h // 64), dtype=mx.bfloat16)
 
-    # Unsupported shared packing
-    with pytest.raises(ValueError):
-        _snax.moe_staged_nax_gate_up_glu_shared(
-            x_rot, gu_w, gu_s, None, ue, po, pi, nu,
-            sx, sgu_w8, sgu_s64, sgu_b64,
-            top_k=tk, inter=ni, mode="lut4_lm", bits=4, group_size=32,
-            shared_bits=6, shared_group=64,
-        )
-    with pytest.raises(ValueError):
-        _snax.moe_staged_nax_gate_up_glu_shared(
-            x_rot, gu_w, gu_s, None, ue, po, pi, nu,
-            sx, sgu_w8, sgu_s64, sgu_b64,
-            top_k=tk, inter=ni, mode="lut4_lm", bits=4, group_size=32,
-            shared_bits=8, shared_group=128,
-        )
-    # Bad shared_x shape / dtype
-    with pytest.raises(ValueError):
-        _snax.moe_staged_nax_gate_up_glu_shared(
-            x_rot, gu_w, gu_s, None, ue, po, pi, nu,
-            mx.zeros((m + 1, h), dtype=mx.bfloat16), sgu_w8, sgu_s64, sgu_b64,
-            top_k=tk, inter=ni, mode="lut4_lm", bits=4, group_size=32,
-            shared_bits=8, shared_group=64,
-        )
-    with pytest.raises(ValueError):
-        _snax.moe_staged_nax_gate_up_glu_shared(
-            x_rot, gu_w, gu_s, None, ue, po, pi, nu,
-            mx.zeros((m, h), dtype=mx.float32), sgu_w8, sgu_s64, sgu_b64,
-            top_k=tk, inter=ni, mode="lut4_lm", bits=4, group_size=32,
-            shared_bits=8, shared_group=64,
-        )
-    # Odd or non-64-multiple shared_inter, and mismatched explicit shared_inter
-    with pytest.raises(ValueError):
-        _snax.moe_staged_nax_gate_up_glu_shared(
-            x_rot, gu_w, gu_s, None, ue, po, pi, nu,
-            sx, mx.zeros((2 * ni + 1, h // 4), dtype=mx.uint32), sgu_s64, sgu_b64,
-            top_k=tk, inter=ni, mode="lut4_lm", bits=4, group_size=32,
-            shared_bits=8, shared_group=64,
-        )
-    with pytest.raises(ValueError):
-        _snax.moe_staged_nax_gate_up_glu_shared(
-            x_rot, gu_w, gu_s, None, ue, po, pi, nu,
-            sx, mx.zeros((64, h // 4), dtype=mx.uint32),
-            mx.zeros((64, h // 64), dtype=mx.bfloat16),
-            mx.zeros((64, h // 64), dtype=mx.bfloat16),
-            top_k=tk, inter=ni, mode="lut4_lm", bits=4, group_size=32,
-            shared_bits=8, shared_group=64,
-        )
-    with pytest.raises(ValueError):
-        _snax.moe_staged_nax_gate_up_glu_shared(
-            x_rot, gu_w, gu_s, None, ue, po, pi, nu,
-            sx, sgu_w8, sgu_s64, sgu_b64,
-            top_k=tk, inter=ni, mode="lut4_lm", bits=4, group_size=32,
-            shared_bits=8, shared_group=64, shared_inter=128,
-        )
-    # Wrong packed width (4b requested with 8b weight), missing/mismatched biases, routed bias
-    with pytest.raises(ValueError):
-        _snax.moe_staged_nax_gate_up_glu_shared(
-            x_rot, gu_w, gu_s, None, ue, po, pi, nu,
-            sx, sgu_w8, sgu_s64, sgu_b64,
-            top_k=tk, inter=ni, mode="lut4_lm", bits=4, group_size=32,
-            shared_bits=4, shared_group=64,
-        )
-    with pytest.raises(ValueError):
-        _snax.moe_staged_nax_gate_up_glu_shared(
-            x_rot, gu_w, gu_s, None, ue, po, pi, nu,
-            sx, sgu_w8, sgu_s64, None,  # type: ignore[arg-type]
-            top_k=tk, inter=ni, mode="lut4_lm", bits=4, group_size=32,
-            shared_bits=8, shared_group=64,
-        )
-    with pytest.raises(ValueError):
-        _snax.moe_staged_nax_gate_up_glu_shared(
-            x_rot, gu_w, gu_s, None, ue, po, pi, nu,
-            sx, sgu_w8, sgu_s64, mx.zeros((2 * ni, h // 64), dtype=mx.float16),
-            top_k=tk, inter=ni, mode="lut4_lm", bits=4, group_size=32,
-            shared_bits=8, shared_group=64,
-        )
-    with pytest.raises(ValueError):
-        _snax.moe_staged_nax_gate_up_glu_shared(
-            x_rot, gu_w, gu_s, gu_b, ue, po, pi, nu,
-            sx, sgu_w8, sgu_s64, sgu_b64,
-            top_k=tk, inter=ni, mode="lut4_lm", bits=4, group_size=32,
-            shared_bits=8, shared_group=64,
-        )
-    # standalone helper bounds
-    with pytest.raises(ValueError):
-        _snax.standalone_gate_up_glu_shared_metal(1, 2048, 512, 8)
-    with pytest.raises(ValueError):
-        _snax.standalone_gate_up_glu_shared_metal(17, 2048, 512, 8)
-    with pytest.raises(ValueError):
-        _snax.standalone_gate_up_glu_shared_metal(8, 2048, 512, 8, shared_bits=2)
-    with pytest.raises(ValueError):
-        _snax.standalone_gate_up_glu_shared_metal(8, 2048, 512, 8, shared_inter=96)
+    # Bad indirect_grid shape / dtype rejected before GPU call
+    for bad_ig in (
+        mx.zeros((2,), dtype=mx.uint32),
+        mx.zeros((2, 3), dtype=mx.uint32),
+        mx.zeros((6,), dtype=mx.int32),
+        mx.zeros((3,), dtype=mx.float32),
+    ):
+        with pytest.raises(ValueError):
+            _snax.moe_staged_nax_gate_up_glu(
+                x_rot, gu_w, gu_s, None, ue, po, pi, nu,
+                top_k=tk, inter=ni, mode="lut4_lm", bits=4, group_size=32,
+                indirect_grid=bad_ig,
+            )
+        with pytest.raises(ValueError):
+            _snax.moe_staged_nax_down(
+                hg, dn_w, dn_s, None, ue, po, pi, nu, scores,
+                rows=m, top_k=tk, hidden=h, mode="lut4_lm", bits=4, group_size=32,
+                out_dtype=mx.float16, indirect_grid=bad_ig,
+            )
 
-    # Valid mixed-dtype [:1] view and unequal shared_inter fail closed on CPU (zero silent fallback)
-    with pytest.raises(RuntimeError):
-        _snax.moe_staged_nax_gate_up_glu_shared(
-            x_rot, gu_w, gu_s, None, ue, po, pi, nu,
-            sx, sgu_w8, sgu_s64, sgu_b64,
-            top_k=tk, inter=ni, mode="lut4_lm", bits=4, group_size=32,
-            shared_bits=8, shared_group=64, out_h32=True,
-        )
-    si_big = 128
-    with pytest.raises(RuntimeError):
-        _snax.moe_staged_nax_gate_up_glu_shared(
-            x_rot, gu_w, gu_s, None, ue, po, pi, nu,
-            sx,
-            mx.zeros((2 * si_big, h // 8), dtype=mx.uint32),
-            mx.zeros((2 * si_big, h // 64), dtype=mx.float16),
-            mx.zeros((2 * si_big, h // 64), dtype=mx.float16),
-            top_k=tk, inter=ni, mode="lut4_lm", bits=4, group_size=32,
-            shared_bits=4, shared_group=64, shared_inter=si_big,
-        )
+    # Valid (6,) and (3,) uint32 indirect grids fail closed on CPU (zero silent fallback)
+    for good_ig in (mx.zeros((3,), dtype=mx.uint32), mx.zeros((6,), dtype=mx.uint32)):
+        with pytest.raises(RuntimeError):
+            _snax.moe_staged_nax_gate_up_glu(
+                x_rot, gu_w, gu_s, None, ue, po, pi, nu,
+                top_k=tk, inter=ni, mode="lut4_lm", bits=4, group_size=32,
+                indirect_grid=good_ig,
+            )
+        with pytest.raises(RuntimeError):
+            _snax.moe_staged_nax_down(
+                hg, dn_w, dn_s, None, ue, po, pi, nu, scores,
+                rows=m, top_k=tk, hidden=h, mode="lut4_lm", bits=4, group_size=32,
+                out_dtype=mx.float16, indirect_grid=good_ig,
+            )
 
 
-    # Valid routed affine 8b/g64 [:1] view + shared 8b/g64 fails closed on CPU
-    with pytest.raises(RuntimeError):
-        _snax.moe_staged_nax_gate_up_glu_shared(
-            sx,
-            mx.zeros((1, 2 * ni, h // 4), dtype=mx.uint32),
-            mx.zeros((1, 2 * ni, h // 64), dtype=mx.bfloat16),
-            mx.zeros((1, 2 * ni, h // 64), dtype=mx.bfloat16),
-            ue, po, pi, nu,
-            sx, sgu_w8, sgu_s64, sgu_b64,
-            top_k=tk, inter=ni, mode="affine", bits=8, group_size=64,
-            shared_bits=8, shared_group=64,
-        )
-
-
-def test_tg_memory_and_threadgroup_budgets() -> None:
+def test_tg_memory_and_threadgroup_budgets(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _snax.FWHT_THREADS <= 256 < _snax.MAX_M1_THREADS
     assert _snax.MOE_THREADS <= 256 < _snax.MAX_M1_THREADS
 
     assert _snax.tg_memory_bytes("fwht32_prerotate") == 0
-    assert _snax.tg_memory_bytes("gate_up_glu", metal4=True) == 10304
-    assert _snax.tg_memory_bytes("gate_up_glu", metal4=False, out_h32=False) == 0
+    assert _snax.tg_memory_bytes("gate_up_glu", metal4=True) == 8192
+    assert _snax.tg_memory_bytes("gate_up_glu", metal4=False, out_h32=False) == 512
     assert _snax.tg_memory_bytes("gate_up_glu", metal4=False, out_h32=True) == 512
-    assert _snax.tg_memory_bytes("gate_up_glu_shared", metal4=True) == 10304
-    assert _snax.tg_memory_bytes("gate_up_glu_shared", metal4=False, out_h32=False) == 0
-    assert _snax.tg_memory_bytes("gate_up_glu_shared", metal4=False, out_h32=True) == 512
-    assert _snax.tg_memory_bytes("down", metal4=True, accumulate="grouped_buf", use_int8_nax=False) == 10304
-    assert _snax.tg_memory_bytes("down", metal4=True, accumulate="atomic", use_int8_nax=False) == 10368
+    with pytest.raises(ValueError):
+        _snax.tg_memory_bytes("gate_up_glu_shared", metal4=True)
+    assert _snax.tg_memory_bytes("down", metal4=True, accumulate="grouped_buf", use_int8_nax=False) == 8192
+    assert _snax.tg_memory_bytes("down", metal4=True, accumulate="atomic", use_int8_nax=False) == 8192
     assert _snax.tg_memory_bytes("down", metal4=True, accumulate="grouped_buf", use_int8_nax=True) == 6976
     assert _snax.tg_memory_bytes("down", metal4=True, accumulate="atomic", use_int8_nax=True) == 7040
     assert _snax.tg_memory_bytes("down", metal4=False) == 0
@@ -905,13 +824,28 @@ def test_tg_memory_and_threadgroup_budgets() -> None:
     for m4 in (False, True):
         for oh in (False, True):
             assert _snax.tg_memory_bytes("gate_up_glu", metal4=m4, out_h32=oh) <= _snax.MAX_TG_BYTES
-            assert _snax.tg_memory_bytes("gate_up_glu_shared", metal4=m4, out_h32=oh) <= _snax.MAX_TG_BYTES
         for acc in ("grouped_buf", "atomic"):
             for i8 in (False, True):
                 assert (
                     _snax.tg_memory_bytes("down", metal4=m4, accumulate=acc, use_int8_nax=i8)
                     <= _snax.MAX_TG_BYTES
                 )
+
+    # Non-NAX (Apple7/M1) fallback must keep every TG strictly <= 704 threads.
+    monkeypatch.setenv(nax_detect.FORCE_FALLBACK_ENV, "1")
+    assert _snax.available() is False
+    assert _mgv._route_tail_max_tg_threads() <= _snax.MAX_M1_THREADS
+    for m in (1, 4, 5, 8, 12, 16):
+        _, rt_thr = _mgv._route_tail_grouped_kernel(
+            m, 256, 8, True, True, mx.float16,
+            col_tiles_gu=16, col_tiles_dn=32,
+            shared_down_cfg=(2048, 512, 8, 64) if m >= 2 else None,
+        )
+        assert rt_thr <= _snax.MAX_M1_THREADS, f"route_tail M={m} threads={rt_thr} > 704"
+        _, red_thr, _ = _mgv._reduce_precomputed_shared_residual_kernel(
+            m, 2048, 8, True, 4, True, mx.float16
+        )
+        assert red_thr <= _snax.MAX_M1_THREADS, f"reduce M={m} threads={red_thr} > 704"
 
 
 def test_inline_w8a8_math_cpu_exactness() -> None:
@@ -1138,83 +1072,45 @@ def _all_metal_compile_cases() -> list[tuple[str, str]]:
             x_dtype=mx.bfloat16, scale_dtype=mx.float16, out_dtype=mx.bfloat16,
             out_h32=False, stream_hint=True,
         )),
-        # 2b. gate_up_glu_shared (wave-1 group_idx==0 fused affine shared expert)
-        ("gu_shared_lm4_bf16_sa8_g64_h32sg", _snax.standalone_gate_up_glu_shared_metal(
-            8, 2048, 512, 8, mode="lut4_lm", bits=4, group_size=32,
-            shared_bits=8, shared_group=64,
-            x_dtype=mx.float16, scale_dtype=mx.bfloat16, out_dtype=mx.float16,
-            shared_x_dtype=mx.bfloat16, shared_scale_dtype=mx.bfloat16,
-            out_h32=True, has_out_h32_signs=True, stream_hint=True,
-        )),
-        ("gu_shared_lm4_fp16_sa8_g64_h32sg", _snax.standalone_gate_up_glu_shared_metal(
-            16, 2048, 512, 8, mode="lut4_lm", bits=4, group_size=32,
-            shared_bits=8, shared_group=64,
+        # 2b. Zero-gather indirect & non-multiple-of-8 dynamic_extent gate_up_glu
+        ("gu_ind_m5_lm4_fp16_h32sg", _snax.standalone_gate_up_glu_metal(
+            2048, 512, 8, rows=5, mode="lut4_lm", bits=4, group_size=32,
             x_dtype=mx.float16, scale_dtype=mx.float16, out_dtype=mx.float16,
-            shared_x_dtype=mx.float16, shared_scale_dtype=mx.float16,
-            out_h32=True, has_out_h32_signs=True, stream_hint=True,
+            out_h32=True, has_out_h32_signs=True, stream_hint=True, use_indirect=True,
         )),
-        ("gu_shared_lm4_bf16_sa4_g64_h32", _snax.standalone_gate_up_glu_shared_metal(
-            12, 2048, 512, 8, mode="lut4_lm", bits=4, group_size=32,
-            shared_bits=4, shared_group=64,
-            x_dtype=mx.bfloat16, scale_dtype=mx.bfloat16, out_dtype=mx.bfloat16,
-            shared_x_dtype=mx.bfloat16, shared_scale_dtype=mx.bfloat16,
-            out_h32=True, has_out_h32_signs=False, stream_hint=True,
+        ("gu_ind_m8_lm4_bf16_h32sg", _snax.standalone_gate_up_glu_metal(
+            2048, 512, 8, rows=8, mode="lut4_lm", bits=4, group_size=32,
+            x_dtype=mx.bfloat16, scale_dtype=mx.bfloat16, out_dtype=mx.float16,
+            out_h32=True, has_out_h32_signs=True, stream_hint=True, use_indirect=True,
         )),
-        ("gu_shared_lm4_fp16_sa4_g64_noh32", _snax.standalone_gate_up_glu_shared_metal(
-            4, 2048, 512, 8, mode="lut4_lm", bits=4, group_size=32,
-            shared_bits=4, shared_group=64,
-            x_dtype=mx.float16, shared_x_dtype=mx.float16,
-            out_h32=False, stream_hint=False,
+        ("gu_ind_m12_aff4_g64_fp16", _snax.standalone_gate_up_glu_metal(
+            2048, 512, 8, rows=12, mode="affine", bits=4, group_size=64,
+            x_dtype=mx.float16, out_h32=False, stream_hint=True, use_indirect=True,
         )),
-        ("gu_shared_aff4_g64_fp16_sa8_g64", _snax.standalone_gate_up_glu_shared_metal(
-            8, 2048, 512, 8, mode="affine", bits=4, group_size=64,
-            shared_bits=8, shared_group=64,
-            x_dtype=mx.float16, shared_x_dtype=mx.float16,
-            out_h32=False, stream_hint=True,
+        ("gu_ind_m16_aff8_g64_bf16", _snax.standalone_gate_up_glu_metal(
+            2048, 512, 8, rows=16, mode="affine", bits=8, group_size=64,
+            x_dtype=mx.bfloat16, out_h32=False, stream_hint=True, use_indirect=True,
         )),
-        ("gu_shared_aff4_g32_bf16_sa4_g64", _snax.standalone_gate_up_glu_shared_metal(
-            16, 2048, 512, 8, mode="affine", bits=4, group_size=32,
-            shared_bits=4, shared_group=64,
-            x_dtype=mx.bfloat16, shared_x_dtype=mx.bfloat16,
-            out_h32=False, stream_hint=True,
-        )),
-        ("gu_shared_aff4_g32_bf16_sa8_g32_lt", _snax.standalone_gate_up_glu_shared_metal(
-            5, 2048, 512, 8, mode="affine", bits=4, group_size=32,
-            shared_inter=256, shared_bits=8, shared_group=32,
-            x_dtype=mx.bfloat16, shared_x_dtype=mx.bfloat16,
-            out_h32=False, stream_hint=False,
-        )),
-        ("gu_shared_lm4_k192_sa4_g32_gt", _snax.standalone_gate_up_glu_shared_metal(
-            2, 192, 64, 4, mode="lut4_lm", bits=4, group_size=32,
-            shared_inter=128, shared_bits=4, shared_group=32,
-            x_dtype=mx.float16, shared_x_dtype=mx.float16,
-            out_h32=True, has_out_h32_signs=True, stream_hint=True,
-        )),
-        ("gu_shared_lm4_k192_sa8_g64_m9", _snax.standalone_gate_up_glu_shared_metal(
-            9, 192, 128, 4, mode="lut4_lm", bits=4, group_size=32,
-            shared_inter=128, shared_bits=8, shared_group=64,
-            x_dtype=mx.bfloat16, shared_x_dtype=mx.bfloat16,
-            out_h32=False, stream_hint=True,
-        )),
-        ("gu_shared_aff8_g64_bf16_sa8_g64", _snax.standalone_gate_up_glu_shared_metal(
-            16, 2048, 512, 8, mode="affine", bits=8, group_size=64,
-            shared_bits=8, shared_group=64,
-            x_dtype=mx.bfloat16, shared_x_dtype=mx.bfloat16,
-            out_h32=False, stream_hint=True,
-        )),
-        ("gu_shared_aff8_g64_fp16_sa8_g64", _snax.standalone_gate_up_glu_shared_metal(
-            16, 2048, 512, 8, mode="affine", bits=8, group_size=64,
-            shared_bits=8, shared_group=64,
-            x_dtype=mx.float16, shared_x_dtype=mx.float16,
-            out_h32=False, stream_hint=True,
-        )),
-        ("gu_shared_aff8_g64_bf16_sa8_g32_mixed", _snax.standalone_gate_up_glu_shared_metal(
-            12, 2048, 512, 8, mode="affine", bits=8, group_size=64,
-            shared_bits=8, shared_group=32,
-            x_dtype=mx.bfloat16, shared_x_dtype=mx.float16,
-            out_h32=True, has_out_h32_signs=True, stream_hint=False,
+        ("gu_ind_m12_k192_lm4_bf16", _snax.standalone_gate_up_glu_metal(
+            192, 64, 4, rows=12, mode="lut4_lm", bits=4, group_size=32,
+            x_dtype=mx.bfloat16, out_h32=True, has_out_h32_signs=True, stream_hint=True, use_indirect=True,
         )),
         # 3. down
+        ("dn_ind_lm4_gb_fp16", _snax.standalone_down_metal(
+            2048, 512, 8, mode="lut4_lm", bits=4, group_size=32,
+            h_dtype=mx.float16, scale_dtype=mx.float16, out_dtype=mx.float16,
+            accumulate="grouped_buf", stream_hint=True, use_indirect=True,
+        )),
+        ("dn_ind_aff8_g64_gb_bf16", _snax.standalone_down_metal(
+            2048, 512, 8, mode="affine", bits=8, group_size=64,
+            h_dtype=mx.bfloat16, scale_dtype=mx.bfloat16, out_dtype=mx.bfloat16,
+            accumulate="grouped_buf", stream_hint=True, use_indirect=True,
+        )),
+        ("dn_ind_aff8_g64_i8_at_bf16", _snax.standalone_down_metal(
+            2048, 512, 8, mode="affine", bits=8, group_size=64,
+            h_dtype=mx.bfloat16, out_dtype=mx.float32,
+            accumulate="atomic", use_int8_nax=True, stream_hint=True, use_indirect=True,
+        )),
         ("dn_lm4_gb_fp16_bf16", _snax.standalone_down_metal(
             2048, 512, 8, mode="lut4_lm", bits=4, group_size=32,
             h_dtype=mx.float16, scale_dtype=mx.bfloat16, out_dtype=mx.bfloat16,
@@ -1300,38 +1196,38 @@ def test_offline_metal_compile(std: str, case_name: str, source: str) -> None:
         (
             "gu_aff8_g64_bf16",
             _snax.standalone_gate_up_glu_metal(
-                2048, 512, 8, mode="affine", bits=8, group_size=64, x_dtype=mx.bfloat16
+                2048, 512, 8, rows=8, mode="affine", bits=8, group_size=64, x_dtype=mx.bfloat16
             ),
-            "tensor<threadgroup bfloat,",
+            "tensor<device bfloat,",
             "mtplx_unpack_aff8_32_bfloat(",
-            "__tensorops_impl_matmul2d_op_run_cooperative_tg_b16_tg_b16_f32",
+            "__tensorops_impl_matmul2d_op_run_cooperative_dv_b16_tg_b16_f32",
         ),
         (
             "gu_aff8_g32_bf16",
             _snax.standalone_gate_up_glu_metal(
-                2048, 512, 8, mode="affine", bits=8, group_size=32, x_dtype=mx.bfloat16
+                2048, 512, 8, rows=12, mode="affine", bits=8, group_size=32, x_dtype=mx.bfloat16
             ),
-            "tensor<threadgroup bfloat,",
+            "tensor<device bfloat,",
             "mtplx_unpack_aff8_32_bfloat(",
-            "__tensorops_impl_matmul2d_op_run_cooperative_tg_b16_tg_b16_f32",
+            "__tensorops_impl_matmul2d_op_run_cooperative_dv_b16_tg_b16_f32",
         ),
         (
             "gu_aff8_g64_fp16",
             _snax.standalone_gate_up_glu_metal(
-                2048, 512, 8, mode="affine", bits=8, group_size=64, x_dtype=mx.float16
+                2048, 512, 8, rows=8, mode="affine", bits=8, group_size=64, x_dtype=mx.float16
             ),
-            "tensor<threadgroup half,",
+            "tensor<device half,",
             "mtplx_unpack_aff8_32_half(",
-            "__tensorops_impl_matmul2d_op_run_cooperative_tg_f16_tg_f16_f32",
+            "__tensorops_impl_matmul2d_op_run_cooperative_dv_f16_tg_f16_f32",
         ),
         (
-            "gu_aff8_g32_fp16",
+            "gu_lm4_g32_bf16",
             _snax.standalone_gate_up_glu_metal(
-                2048, 512, 8, mode="affine", bits=8, group_size=32, x_dtype=mx.float16
+                2048, 512, 8, rows=8, mode="lut4_lm", bits=4, group_size=32, x_dtype=mx.bfloat16
             ),
-            "tensor<threadgroup half,",
-            "mtplx_unpack_aff8_32_half(",
-            "__tensorops_impl_matmul2d_op_run_cooperative_tg_f16_tg_f16_f32",
+            "tensor<device bfloat,",
+            "mtplx_unpack_lm4_32_half(",
+            "__tensorops_impl_matmul2d_op_run_cooperative_dv_b16_tg_f16_f32",
         ),
         (
             "dn_aff8_g64_bf16",
@@ -1339,9 +1235,9 @@ def test_offline_metal_compile(std: str, case_name: str, source: str) -> None:
                 2048, 512, 8, mode="affine", bits=8, group_size=64,
                 h_dtype=mx.bfloat16, out_dtype=mx.bfloat16, use_int8_nax=False,
             ),
-            "tensor<threadgroup bfloat,",
+            "tensor<device bfloat,",
             "mtplx_unpack_aff8_32_bfloat(",
-            "__tensorops_impl_matmul2d_op_run_cooperative_tg_b16_tg_b16_f32",
+            "__tensorops_impl_matmul2d_op_run_cooperative_dv_b16_tg_b16_f32",
         ),
         (
             "dn_aff8_g64_fp16",
@@ -1349,16 +1245,16 @@ def test_offline_metal_compile(std: str, case_name: str, source: str) -> None:
                 2048, 512, 8, mode="affine", bits=8, group_size=64,
                 h_dtype=mx.float16, out_dtype=mx.float16, use_int8_nax=False,
             ),
-            "tensor<threadgroup half,",
+            "tensor<device half,",
             "mtplx_unpack_aff8_32_half(",
-            "__tensorops_impl_matmul2d_op_run_cooperative_tg_f16_tg_f16_f32",
+            "__tensorops_impl_matmul2d_op_run_cooperative_dv_f16_tg_f16_f32",
         ),
     ],
     ids=[
         "gu_aff8_g64_bf16",
         "gu_aff8_g32_bf16",
         "gu_aff8_g64_fp16",
-        "gu_aff8_g32_fp16",
+        "gu_lm4_g32_bf16",
         "dn_aff8_g64_bf16",
         "dn_aff8_g64_fp16",
     ],
@@ -1410,17 +1306,14 @@ def test_law4_and_msl_hygiene() -> None:
             assert re.search(r"\bgu_biases\b", src) is None and re.search(r"\bdn_biases\b", src) is None, (
                 f"lut4_lm kernel {case_name} must omit routed biases parameter"
             )
-        if case_name.startswith("gu_shared_"):
-            assert src.count("threadgroup TgGateUpNax tg;") == 1, (
-                f"{case_name} must share a single TgGateUpNax instance (no doubled TG SRAM)"
-            )
-            assert "TgGateUpSgScratch u[2];" in src, (
-                f"{case_name} must preserve per-SG disjoint TgGateUpSgScratch u[2]"
-            )
-            assert "static_assert(sizeof(TgGateUpNax) == 10304u" in src
-            assert "if (raw_group_idx == 0u)" in src
-            assert "const uint32_t group_idx = raw_group_idx - 1u;" in src
-            assert re.search(r"\bshared_gu_biases\b", src) is not None
+        if case_name.startswith("gu_ind_") or case_name.startswith("dn_ind_"):
+            assert "indirect_grid[1]" in src, f"{case_name} must read indirect_grid[1]"
+        if case_name.startswith("gu_"):
+            assert "static_assert(sizeof(TgGateUpNax) == 8192u" in src
+            assert "kLm4Lut16" in src if "lm4" in case_name else True
+            assert "simd_shuffle(kLm4" not in src
+        if case_name.startswith("dn_") and "_i8" not in case_name:
+            assert "static_assert(sizeof(TgDownNax) == 8192u" in src
         if case_name.startswith("dn_") and "_gb" in case_name:
             assert "route_scores" not in src, (
                 f"grouped_buf kernel {case_name} must omit route_scores parameter"
@@ -1428,6 +1321,475 @@ def test_law4_and_msl_hygiene() -> None:
         if case_name.startswith(("gu_", "dn_")):
             assert "uint64_t(unique_experts[group_idx])" in src
             assert "static_assert(sizeof(" in src or "MTPLX_HAS_METAL4_MPP" in src
+
+
+def _softmax_kl_f64(ref: np.ndarray, cand: np.ndarray) -> float:
+    """Mean row-wise KL(softmax(ref) || softmax(cand)) in float64 nats."""
+
+    r = ref.astype(np.float64)
+    c = cand.astype(np.float64)
+    r = r - r.max(axis=-1, keepdims=True)
+    c = c - c.max(axis=-1, keepdims=True)
+    lr = r - np.log(np.exp(r).sum(axis=-1, keepdims=True))
+    lc = c - np.log(np.exp(c).sum(axis=-1, keepdims=True))
+    p = np.exp(lr)
+    return float(np.mean(np.sum(p * (lr - lc), axis=-1)))
+
+
+def _make_tiny_moe_block(
+    rng: np.random.Generator,
+    *,
+    hidden: int,
+    inter: int,
+    shared_inter: int,
+    num_experts: int,
+    top_k: int,
+    routed_mode: str,
+    routed_bits: int,
+    routed_group: int,
+    down_mode: str,
+    down_bits: int,
+    down_group: int,
+    dtype: mx.Dtype,
+    has_shared: bool = True,
+    with_h32: bool = True,
+):
+    from types import SimpleNamespace
+    import mlx.nn as nn
+
+    def _qlinear_2d(out_d: int, in_d: int, bits: int, gs: int, scale: float = 0.06):
+        ql = nn.QuantizedLinear(in_d, out_d, bias=False, group_size=gs, bits=bits)
+        wf = mx.array((rng.standard_normal((out_d, in_d)) * scale).astype(np.float32)).astype(dtype)
+        w, s, b = mx.quantize(wf, group_size=gs, bits=bits)
+        ql.weight, ql.scales, ql.biases = w, s, b
+        return ql
+
+    gate = _qlinear_2d(num_experts, hidden, 8, 64, scale=0.25)
+    if routed_mode == "lut4_lm":
+        gu_w, gu_s = _pack_lm4_random(rng, num_experts, 2 * inter, hidden, scale_dtype=dtype)
+        gu_b = None
+        gu_signs = (
+            mx.array(rng.choice(np.array([-1, 1], dtype=np.int8), size=(hidden,)), dtype=mx.int8)
+            if with_h32
+            else None
+        )
+    else:
+        gu_w, gu_s, gu_b = _pack_affine_random(
+            rng, num_experts, 2 * inter, hidden, bits=routed_bits, group_size=routed_group, scale_dtype=dtype
+        )
+        gu_signs = None
+
+    if down_mode == "lut4_lm":
+        dn_w, dn_s = _pack_lm4_random(rng, num_experts, hidden, inter, scale_dtype=dtype)
+        dn_b = None
+        dn_signs = (
+            mx.array(rng.choice(np.array([-1, 1], dtype=np.int8), size=(inter,)), dtype=mx.int8)
+            if with_h32
+            else None
+        )
+    else:
+        dn_w, dn_s, dn_b = _pack_affine_random(
+            rng, num_experts, hidden, inter, bits=down_bits, group_size=down_group, scale_dtype=dtype
+        )
+        dn_signs = None
+
+    class _CallableSwitch(SimpleNamespace):
+        def __call__(self, xin, inds):
+            b_sz, seq, _ = xin.shape
+            flat = xin.reshape(b_sz * seq, hidden)
+            gu_all = mx.gather_qmm(
+                flat[:, None, None, :], gu_w, gu_s, gu_b,
+                rhs_indices=inds.reshape(b_sz * seq, top_k),
+                transpose=True, group_size=routed_group, bits=routed_bits,
+            ).reshape(b_sz, seq, top_k, 2 * inter)
+            gp = gu_all[..., :inter]
+            up = gu_all[..., inter:]
+            act = nn.silu(gp) * up
+            return mx.gather_qmm(
+                act[..., None, :], dn_w, dn_s, dn_b,
+                rhs_indices=inds,
+                transpose=True, group_size=down_group, bits=down_bits,
+            ).reshape(b_sz, seq, top_k, hidden)
+
+    down_proj = SimpleNamespace(
+        weight=None if down_mode == "lut4_lm" else dn_w,
+        lut4_weight=dn_w if down_mode == "lut4_lm" else None,
+        scales=dn_s,
+        biases=dn_b,
+        bits=down_bits,
+        group_size=down_group,
+        mode=down_mode,
+        hadamard_block=32 if (down_mode == "lut4_lm" and with_h32) else 0,
+        hadamard_in_signs=dn_signs,
+    )
+    switch_mlp = _CallableSwitch(
+        gu_weight=None if routed_mode == "lut4_lm" else gu_w,
+        gu_lut4_weight=gu_w if routed_mode == "lut4_lm" else None,
+        gu_scales=gu_s,
+        gu_biases=gu_b,
+        gate_proj=SimpleNamespace(weight=gu_w[:, :inter, :], scales=gu_s[:, :inter, :], biases=None if gu_b is None else gu_b[:, :inter, :]),
+        up_proj=SimpleNamespace(weight=gu_w[:, inter:, :], scales=gu_s[:, inter:, :], biases=None if gu_b is None else gu_b[:, inter:, :]),
+        down_proj=down_proj,
+        bits=routed_bits,
+        group_size=routed_group,
+        mode=routed_mode,
+        hadamard_block=32 if (routed_mode == "lut4_lm" and with_h32) else 0,
+        gu_hadamard_in_signs=gu_signs,
+    )
+
+    if has_shared:
+        sgate = _qlinear_2d(1, hidden, 8, 64, scale=0.2)
+        sgu_f = mx.array((rng.standard_normal((2 * shared_inter, hidden)) * 0.06).astype(np.float32)).astype(dtype)
+        sgu_w, sgu_s, sgu_b = mx.quantize(sgu_f, group_size=64, bits=8)
+        sdn = _qlinear_2d(hidden, shared_inter, 8, 64, scale=0.06)
+        class _CallableShared(SimpleNamespace):
+            def __call__(self, xin):
+                gu_s_out = mx.quantized_matmul(
+                    xin, sgu_w, sgu_s, sgu_b, transpose=True, group_size=64, bits=8
+                )
+                return sdn(nn.silu(gu_s_out[..., :shared_inter]) * gu_s_out[..., shared_inter:])
+
+        shared_expert = _CallableShared(
+            gu_weight=sgu_w,
+            gu_scales=sgu_s,
+            gu_biases=sgu_b,
+            gate_proj=SimpleNamespace(bits=8, group_size=64, weight=sgu_w[:shared_inter], scales=sgu_s[:shared_inter], biases=sgu_b[:shared_inter]),
+            up_proj=SimpleNamespace(bits=8, group_size=64, weight=sgu_w[shared_inter:], scales=sgu_s[shared_inter:], biases=sgu_b[shared_inter:]),
+            down_proj=sdn,
+            bits=8,
+            group_size=64,
+            mode="affine",
+        )
+    else:
+        sgate = None
+        shared_expert = None
+
+    block = SimpleNamespace(
+        gate=gate,
+        switch_mlp=switch_mlp,
+        shared_expert=shared_expert,
+        shared_expert_gate=sgate,
+        top_k=top_k,
+        num_experts=num_experts,
+        norm_topk_prob=True,
+    )
+    return block
+
+
+def test_gpu_synthetic_kernels_parity_and_boundaries() -> None:
+    """Tiny synthetic Metal unit test: M=4,5,8,12,16, FP16/BF16, lut4_lm + affine 4b/8b, empty & NaN OOB."""
+
+    assert mx.metal.is_available(), "Metal GPU required for synthetic GPU parity gate"
+    prev = mx.default_device()
+    mx.set_default_device(mx.gpu)
+    try:
+        if _snax.available():
+            from mtplx.engine.runtime import engine as _get_engine
+
+            _get_engine()
+        rng = np.random.default_rng(20261208)
+        e_cnt, h_dim, i_dim, tk = 16, 128, 64, 4
+        proj = rng.standard_normal((h_dim, 64)).astype(np.float32) * (1.0 / math.sqrt(h_dim))
+
+        for dt in (mx.float16, mx.bfloat16):
+            gu_lm4_w, gu_lm4_s = _pack_lm4_random(rng, e_cnt, 2 * i_dim, h_dim, scale_dtype=dt)
+            dn_lm4_w, dn_lm4_s = _pack_lm4_random(rng, e_cnt, h_dim, i_dim, scale_dtype=dt)
+            gu_a4 = _pack_affine_random(rng, e_cnt, 2 * i_dim, h_dim, bits=4, group_size=32, scale_dtype=dt)
+            dn_a4 = _pack_affine_random(rng, e_cnt, h_dim, i_dim, bits=4, group_size=64, scale_dtype=dt)
+            gu_a8 = _pack_affine_random(rng, e_cnt, 2 * i_dim, h_dim, bits=8, group_size=64, scale_dtype=dt)
+            dn_a8 = _pack_affine_random(rng, e_cnt, h_dim, i_dim, bits=8, group_size=64, scale_dtype=dt)
+            gu_signs = mx.array(rng.choice(np.array([-1, 1], dtype=np.int8), size=(h_dim,)), dtype=mx.int8)
+            dn_signs = mx.array(rng.choice(np.array([-1, 1], dtype=np.int8), size=(i_dim,)), dtype=mx.int8)
+            gu_lm4_f32 = np.array(_mgv._dequant_lm4_subset_f32(gu_lm4_w, gu_lm4_s, 32))
+            dn_lm4_f32 = np.array(_mgv._dequant_lm4_subset_f32(dn_lm4_w, dn_lm4_s, 32))
+            gu_a4_f32 = np.array(mx.dequantize(*gu_a4, group_size=32, bits=4).astype(mx.float32))
+            dn_a4_f32 = np.array(mx.dequantize(*dn_a4, group_size=64, bits=4).astype(mx.float32))
+            gu_a8_f32 = _dequant_affine8_f32_np(*gu_a8, group_size=64)
+            dn_a8_f32 = _dequant_affine8_f32_np(*dn_a8, group_size=64)
+
+            for m in (4, 5, 8, 12, 16):
+                eids = _make_mixed_multiplicity_routing(m, tk, e_cnt, seed=900 + m)
+                ue, po, pi, nu = _build_csr_from_expert_ids(eids)
+                u_int = int(np.array(nu)[0])
+                ig = mx.array(
+                    [_snax.gate_up_col_tiles(i_dim), u_int, 1, _snax.down_col_tiles(h_dim), u_int, 1],
+                    dtype=mx.uint32,
+                )
+                sc_np = rng.uniform(0.05, 0.35, size=(m, tk)).astype(np.float32)
+                sc_np /= sc_np.sum(axis=-1, keepdims=True)
+                scores = mx.array(sc_np, dtype=dt)
+                # Append NaN sentinel rows right after row m-1 to verify dynamic_extent clamping!
+                x_pad = mx.concatenate(
+                    [
+                        mx.array((rng.standard_normal((m, h_dim)) * 0.4).astype(np.float32)).astype(dt),
+                        mx.full((4, h_dim), float("nan"), dtype=dt),
+                    ],
+                    axis=0,
+                )
+                mx.eval(ue, po, pi, nu, ig, scores, x_pad)
+                x = x_pad[:m]
+
+                # 1. lut4_lm + Hadamard signs + [:1] views + indirect_grid (6,)
+                xr = _snax.fwht32_prerotate_rows(x, gu_signs, out_dtype=mx.float16)
+                hg = _snax.moe_staged_nax_gate_up_glu(
+                    xr, _mgv.one_expert_view(gu_lm4_w), _mgv.one_expert_view(gu_lm4_s), None,
+                    ue, po, pi, nu, top_k=tk, inter=i_dim, mode="lut4_lm", bits=4, group_size=32,
+                    out_h32=True, out_h32_signs=dn_signs, out_dtype=mx.float16, indirect_grid=ig,
+                )
+                hg_dir = _snax.moe_staged_nax_gate_up_glu(
+                    xr, gu_lm4_w, gu_lm4_s, None,
+                    ue, po, pi, nu, top_k=tk, inter=i_dim, mode="lut4_lm", bits=4, group_size=32,
+                    out_h32=True, out_h32_signs=dn_signs, out_dtype=mx.float16,
+                )
+                yd = _snax.moe_staged_nax_down(
+                    hg, _mgv.one_expert_view(dn_lm4_w), _mgv.one_expert_view(dn_lm4_s), None,
+                    ue, po, pi, nu, scores, rows=m, top_k=tk, hidden=h_dim,
+                    mode="lut4_lm", bits=4, group_size=32, out_dtype=dt,
+                    accumulate="grouped_buf", indirect_grid=ig,
+                )
+                yd_at = _snax.moe_staged_nax_down(
+                    hg, dn_lm4_w, dn_lm4_s, None,
+                    ue, po, pi, nu, scores, rows=m, top_k=tk, hidden=h_dim,
+                    mode="lut4_lm", bits=4, group_size=32, out_dtype=mx.float32,
+                    accumulate="atomic", indirect_grid=ig[3:6],
+                )
+                mx.eval(hg, hg_dir, yd, yd_at)
+                assert np.array_equal(np.array(mx.view(hg, mx.uint16)), np.array(mx.view(hg_dir, mx.uint16)))
+
+                xr_f32 = np.array(_mgv._fwht32_pre_f32(x, gu_signs))
+                ref = np.zeros((m, h_dim), dtype=np.float32)
+                for r_i in range(m):
+                    for k_i in range(tk):
+                        e_i = int(eids[r_i, k_i])
+                        gv = xr_f32[r_i] @ gu_lm4_f32[e_i].T
+                        act = _silu_np(gv[:i_dim]) * gv[i_dim:]
+                        ar = np.array(_mgv._fwht32_pre_f32(mx.array(act[None, :]), dn_signs))[0]
+                        ref[r_i] += float(np.array(scores[r_i, k_i].astype(mx.float32))) * (ar @ dn_lm4_f32[e_i].T)
+                got_gb = np.sum(
+                    np.array(yd.astype(mx.float32)) * np.array(scores.astype(mx.float32))[:, :, None],
+                    axis=1,
+                )
+                got_at = np.array(yd_at)
+                assert np.all(np.isfinite(got_gb)) and np.all(np.isfinite(got_at))
+                ref_log = ref @ proj
+                got_log = got_gb @ proj
+                kl_gb = _softmax_kl_f64(ref_log, got_log)
+                assert kl_gb <= 0.002, f"lm4 {dt} M={m} KL={kl_gb:.6g} > 0.002"
+                assert np.array_equal(np.argmax(ref_log, axis=-1), np.argmax(got_log, axis=-1)), (
+                    f"lm4 {dt} M={m} T=0 argmax mismatch"
+                )
+                min_cos = 0.9999 if dt == mx.float16 else 0.999
+                max_rel = 0.01 if dt == mx.float16 else 0.025
+                _check_metrics(f"lm4_{_snax._dtype_tag(dt)}_m{m}_gb", got_gb, ref, max_abs_tol=0.08, min_cos=min_cos, max_rel_rmse=max_rel)
+                _check_metrics(f"lm4_{_snax._dtype_tag(dt)}_m{m}_at", got_at, ref, max_abs_tol=0.08, min_cos=min_cos, max_rel_rmse=max_rel)
+
+                # 2. affine 4b/g32 -> 4b/g64 (tests native mixed dv_b16_tg_f16 on BF16 + NaN-sentinel x!)
+                hg4 = _snax.moe_staged_nax_gate_up_glu(
+                    x, *gu_a4, ue, po, pi, nu, top_k=tk, inter=i_dim,
+                    mode="affine", bits=4, group_size=32, out_dtype=dt, indirect_grid=ig,
+                )
+                yd4 = _snax.moe_staged_nax_down(
+                    hg4, *dn_a4, ue, po, pi, nu, scores, rows=m, top_k=tk, hidden=h_dim,
+                    mode="affine", bits=4, group_size=64, out_dtype=mx.float32,
+                    accumulate="atomic", indirect_grid=ig,
+                )
+                # 3. affine 8b/g64 -> 8b/g64 (tests native dv_b16_tg_b16 on BF16 + NaN-sentinel x!)
+                hg8 = _snax.moe_staged_nax_gate_up_glu(
+                    x, *gu_a8, ue, po, pi, nu, top_k=tk, inter=i_dim,
+                    mode="affine", bits=8, group_size=64, out_dtype=dt, indirect_grid=ig,
+                )
+                yd8 = _snax.moe_staged_nax_down(
+                    hg8, *dn_a8, ue, po, pi, nu, scores, rows=m, top_k=tk, hidden=h_dim,
+                    mode="affine", bits=8, group_size=64, out_dtype=mx.float32,
+                    accumulate="atomic", indirect_grid=ig,
+                )
+                mx.eval(yd4, yd8)
+                x_f32 = np.array(x.astype(mx.float32))
+                ref4 = np.zeros((m, h_dim), dtype=np.float32)
+                ref8 = np.zeros((m, h_dim), dtype=np.float32)
+                sc_f32 = np.array(scores.astype(mx.float32))
+                for r_i in range(m):
+                    for k_i in range(tk):
+                        e_i = int(eids[r_i, k_i])
+                        g4 = x_f32[r_i] @ gu_a4_f32[e_i].T
+                        ref4[r_i] += sc_f32[r_i, k_i] * ((_silu_np(g4[:i_dim]) * g4[i_dim:]) @ dn_a4_f32[e_i].T)
+                        g8 = x_f32[r_i] @ gu_a8_f32[e_i].T
+                        ref8[r_i] += sc_f32[r_i, k_i] * ((_silu_np(g8[:i_dim]) * g8[i_dim:]) @ dn_a8_f32[e_i].T)
+                r4_log, g4_log = ref4 @ proj, np.array(yd4) @ proj
+                r8_log, g8_log = ref8 @ proj, np.array(yd8) @ proj
+                assert _softmax_kl_f64(r4_log, g4_log) <= 0.002
+                assert _softmax_kl_f64(r8_log, g8_log) <= 0.002
+                assert np.array_equal(np.argmax(r4_log, axis=-1), np.argmax(g4_log, axis=-1))
+                assert np.array_equal(np.argmax(r8_log, axis=-1), np.argmax(g8_log, axis=-1))
+                _check_metrics(f"aff4_{_snax._dtype_tag(dt)}_m{m}", np.array(yd4), ref4, max_abs_tol=0.06, min_cos=min_cos, max_rel_rmse=max_rel)
+                _check_metrics(f"aff8_{_snax._dtype_tag(dt)}_m{m}", np.array(yd8), ref8, max_abs_tol=0.06, min_cos=min_cos, max_rel_rmse=max_rel)
+
+        # Empty experts (num_unique == 0) + zero-count CSR slot + non-128-multiple K=192 boundary
+        m_b, h_b, i_b, tk_b = 5, 192, 64, 4
+        p_b = m_b * tk_b
+        wb, sb = _pack_lm4_random(rng, 4, 2 * i_b, h_b, scale_dtype=mx.float16)
+        dw_b, ds_b = _pack_lm4_random(rng, 4, h_b, i_b, scale_dtype=mx.float16)
+        xb = mx.array((rng.standard_normal((m_b, h_b)) * 0.3).astype(np.float16))
+        sc_b = mx.full((m_b, tk_b), 0.25, dtype=mx.float16)
+        ue0 = mx.zeros((p_b,), dtype=mx.uint32)
+        po0 = mx.zeros((p_b + 1,), dtype=mx.uint32)
+        pi0 = mx.arange(p_b, dtype=mx.uint32)
+        nu0 = mx.array([0], dtype=mx.uint32)
+        ig0 = mx.array([i_b // 32, 0, 1, h_b // 64, 0, 1], dtype=mx.uint32)
+        h_empty = _snax.moe_staged_nax_gate_up_glu(
+            xb, wb, sb, None, ue0, po0, pi0, nu0,
+            top_k=tk_b, inter=i_b, mode="lut4_lm", bits=4, group_size=32, indirect_grid=ig0,
+        )
+        d_empty = _snax.moe_staged_nax_down(
+            mx.zeros((p_b, i_b), dtype=mx.float16), dw_b, ds_b, None, ue0, po0, pi0, nu0, sc_b,
+            rows=m_b, top_k=tk_b, hidden=h_b, mode="lut4_lm", bits=4, group_size=32,
+            out_dtype=mx.float32, accumulate="atomic", indirect_grid=ig0,
+        )
+        mx.eval(h_empty, d_empty)
+        assert np.all(np.array(d_empty) == 0.0)
+        # Zero-count slot interleaved between live experts at K=192
+        po_z = mx.array([0, 0, 5, 5, p_b] + [p_b] * (p_b - 4), dtype=mx.uint32)
+        ue_z = mx.array([0, 1, 2, 3] + [0] * (p_b - 4), dtype=mx.uint32)
+        nu_z = mx.array([4], dtype=mx.uint32)
+        h_nax = _snax.moe_staged_nax_gate_up_glu(
+            xb, wb, sb, None, ue_z, po_z, pi0, nu_z,
+            top_k=tk_b, inter=i_b, mode="lut4_lm", bits=4, group_size=32, column_max_rows=2,
+        )
+        h_col = _snax.moe_staged_nax_gate_up_glu(
+            xb, wb, sb, None, ue_z, po_z, pi0, nu_z,
+            top_k=tk_b, inter=i_b, mode="lut4_lm", bits=4, group_size=32, column_max_rows=32,
+        )
+        mx.eval(h_nax, h_col)
+        _check_metrics("k192_zero_slot_nax_vs_col", np.array(h_nax.astype(mx.float32)), np.array(h_col.astype(mx.float32)), max_abs_tol=0.05, min_cos=0.9999, max_rel_rmse=0.01)
+    finally:
+        mx.set_default_device(prev)
+
+
+def test_gpu_end_to_end_forward_m1_to_m16_and_indirect_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify M=1,4,5,8,12,16 routing, auto==fused at M=4, 5L/L & 2 indirect dispatches in Engine replay."""
+
+    assert mx.metal.is_available(), "Metal GPU required for end-to-end replay gate"
+    from mtplx.engine.runtime import engine as get_engine
+    from mtplx.kernels import launch_cuts
+    from mtplx.kernels.nax_verify_qmm import smode_nax_verify_scope
+
+    monkeypatch.delenv(_snax.ENV_MOE_STAGED_NAX, raising=False)
+    monkeypatch.delenv(_snax.ENV_MOE_STAGED_NAX_MIN_ROWS, raising=False)
+    monkeypatch.delenv(nax_detect.FORCE_FALLBACK_ENV, raising=False)
+
+    prev = mx.default_device()
+    mx.set_default_device(mx.gpu)
+    try:
+        eng = get_engine() if _snax.available() else None
+        rng = np.random.default_rng(20261209)
+        h_dim, i_dim, si_dim, e_cnt, tk, hc = 128, 64, 64, 128, 4, 4
+        proj = rng.standard_normal((h_dim, 64)).astype(np.float32) * (1.0 / math.sqrt(h_dim))
+
+        configs = [
+            ("lm4_fp16", "lut4_lm", 4, 32, "lut4_lm", 4, 32, mx.float16, True),
+            ("lm4_bf16", "lut4_lm", 4, 32, "lut4_lm", 4, 32, mx.bfloat16, True),
+            ("mix_bf16", "lut4_lm", 4, 32, "affine", 8, 64, mx.bfloat16, True),
+            ("aff8_fp16_nosh", "affine", 8, 64, "affine", 8, 64, mx.float16, False),
+        ]
+        for label, rm, rb, rg, dm, db, dg, dt, has_sh in configs:
+            blk = _make_tiny_moe_block(
+                rng,
+                hidden=h_dim, inter=i_dim, shared_inter=si_dim, num_experts=e_cnt, top_k=tk,
+                routed_mode=rm, routed_bits=rb, routed_group=rg,
+                down_mode=dm, down_bits=db, down_group=dg,
+                dtype=dt, has_shared=has_sh,
+            )
+            inst_rows = (1, 4, 5, 8, 12, 16) if (rm == "lut4_lm" or dm == "lut4_lm") else (1, 4, 5, 8)
+            rep = _mgv.install([blk], rows=inst_rows, down_mode="auto")
+            assert rep["bound"] == 1, f"{label} install failed: {rep}"
+            assert rep["shared_fused"] == (1 if has_sh else 0), f"{label} shared_fused mismatch: {rep}"
+            assert bool(getattr(blk, "_mtplx_moe_staged_nax_ok", False)) == _snax.available()
+
+            for m in (1, 4, 5, 8, 12, 16):
+                x = mx.array((rng.standard_normal((1, m, h_dim)) * 0.4).astype(np.float32)).astype(dt)
+                hyper = mx.array((rng.standard_normal((1, m, hc * h_dim)) * 0.2).astype(np.float32)).astype(dt)
+                inject = mx.array((rng.standard_normal((1, m, hc)) * 0.5).astype(np.float32)).astype(dt)
+                mx.eval(x, hyper, inject)
+
+                with smode_nax_verify_scope(True), launch_cuts.capture_forward() as routes:
+                    y_auto = _mgv.forward(blk, x, hyper, inject, down_mode="auto")
+                    mx.eval(y_auto)
+
+                if m in (1, 4):
+                    y_fused = _mgv.forward(blk, x, hyper, inject, down_mode="fused")
+                    mx.eval(y_fused)
+                    assert np.array_equal(
+                        np.array(mx.view(y_auto, mx.uint16)),
+                        np.array(mx.view(y_fused, mx.uint16)),
+                    ), f"{label} M={m}: auto drifted from fused"
+                    assert "moe_staged_nax" not in routes.used
+                elif _snax.available():
+                    assert "moe_staged_nax" in routes.used, f"{label} M={m}: expected moe_staged_nax engaged"
+
+                if rm == "lut4_lm" or dm == "lut4_lm":
+                    ref = _mgv._lut4_block_reference(blk, x, hyper, inject)
+                else:
+                    ref = _mgv._stock_block_forward(blk, x, hyper, inject)
+                mx.eval(ref)
+                err = _mgv._lut4_outputs_close(ref, y_auto, dt)
+                assert err is None, f"{label} M={m} failed parity: {err}"
+                r_np = np.array(ref.astype(mx.float32)).reshape(m * hc, h_dim)
+                g_np = np.array(y_auto.astype(mx.float32)).reshape(m * hc, h_dim)
+                r_log, g_log = r_np @ proj, g_np @ proj
+                assert _softmax_kl_f64(r_log, g_log) <= 0.002
+                argmax_rate = float(np.mean(np.argmax(r_log, axis=-1) == np.argmax(g_log, axis=-1)))
+                assert argmax_rate >= 0.985, f"{label} M={m}: T=0 argmax agreement {argmax_rate:.4f} < 0.985"
+
+            # Verify exact Engine native replay dispatch count (5L/layer, 2 indirect at offsets 0 & 12!)
+            if eng is not None:
+                for m_rep in (8, 12):
+                    xr = mx.array((rng.standard_normal((1, m_rep, h_dim)) * 0.4).astype(np.float32)).astype(dt)
+                    hr = mx.array((rng.standard_normal((1, m_rep, hc * h_dim)) * 0.2).astype(np.float32)).astype(dt)
+                    ir_in = mx.array((rng.standard_normal((1, m_rep, hc)) * 0.5).astype(np.float32)).astype(dt)
+                    mx.eval(xr, hr, ir_in)
+
+                    def _step(a, b, c):
+                        with smode_nax_verify_scope(True):
+                            return [_mgv.forward(blk, a, b, c, down_mode="auto")]
+
+                    eager_out = _step(xr, hr, ir_in)
+                    mx.eval(eager_out)
+                    eng.record_begin()
+                    rec_out = _step(xr, hr, ir_in)
+                    mx.eval(rec_out)
+                    tr = eng.record_end()
+                    prog_ir = eng.build(tr, inputs=[xr, hr, ir_in], outputs=rec_out, name=f"k1_{label}_m{m_rep}")
+                    step_names = [s.kernel_name for s in prog_ir.steps]
+                    assert len(prog_ir.steps) == 5, f"{label} M={m_rep}: expected 5 dispatches, got {len(step_names)}: {step_names}"
+                    assert not any("s_copy" in n or "gather_front" in n or "fwht32_prerotate" in n for n in step_names), step_names
+                    ind_steps = [s for s in prog_ir.steps if s.dispatch[0] == "indirect"]
+                    assert len(ind_steps) == 2, f"{label} M={m_rep}: expected 2 indirect steps, got {ind_steps}"
+                    offs = sorted(int(s.indirect_grid[1]) for s in ind_steps if s.indirect_grid is not None)
+                    assert offs == [0, 12], f"unexpected MtplxMoeIndirectGrid offsets: {offs}"
+                    buf_ids = {int(s.indirect_grid[0]) for s in ind_steps if s.indirect_grid is not None}
+                    assert len(buf_ids) == 1, "gate_up and down must share one 24-byte MtplxMoeIndirectGrid"
+                    sealed = eng.seal(prog_ir)
+                    rep_out = eng.run(sealed, [xr, hr, ir_in])
+                    mx.eval(rep_out)
+                    assert np.array_equal(
+                        np.array(mx.view(rep_out[0], mx.uint16)),
+                        np.array(mx.view(eager_out[0], mx.uint16)),
+                    ), f"{label} M={m_rep}: indirect replay differed from eager"
+
+        # Verify forced non-NAX fallback skips staged NAX cleanly and preserves output parity.
+        monkeypatch.setenv(nax_detect.FORCE_FALLBACK_ENV, "1")
+        blk_fb = _make_tiny_moe_block(
+            rng, hidden=h_dim, inter=i_dim, shared_inter=si_dim, num_experts=e_cnt, top_k=tk,
+            routed_mode="lut4_lm", routed_bits=4, routed_group=32,
+            down_mode="lut4_lm", down_bits=4, down_group=32, dtype=mx.float16,
+        )
+        rep_fb = _mgv.install([blk_fb], rows=(8,), down_mode="auto")
+        assert rep_fb["bound"] == 1
+        assert getattr(blk_fb, "_mtplx_moe_staged_nax_ok", False) is False
+    finally:
+        mx.set_default_device(prev)
 
 
 # ---------------------------------------------------------------------------
@@ -1874,214 +2236,6 @@ def _run_gpu_parity() -> int:
         max_rel_rmse=0.015,
     )
 
-    # 4. Fused wave-1 shared expert (moe_staged_nax_gate_up_glu_shared) parity
-    sgu_8_64_bf = _pack_affine_2d_random(rng, 2 * i_dim, h_dim, bits=8, group_size=64, scale_dtype=mx.bfloat16)
-    sgu_8_64_fp = _pack_affine_2d_random(rng, 2 * i_dim, h_dim, bits=8, group_size=64, scale_dtype=mx.float16)
-    sgu_4_64_bf = _pack_affine_2d_random(rng, 2 * i_dim, h_dim, bits=4, group_size=64, scale_dtype=mx.bfloat16)
-    sgu_4_64_fp = _pack_affine_2d_random(rng, 2 * i_dim, h_dim, bits=4, group_size=64, scale_dtype=mx.float16)
-    sgu_8_32_lt = _pack_affine_2d_random(rng, 2 * 64, h_dim, bits=8, group_size=32, scale_dtype=mx.bfloat16)
-    sgu_4_32_gt = _pack_affine_2d_random(rng, 2 * 192, h_dim, bits=4, group_size=32, scale_dtype=mx.float16)
-    sgu_8_64_bf_f32 = np.array(mx.dequantize(*sgu_8_64_bf, group_size=64, bits=8).astype(mx.float32))
-    sgu_8_64_fp_f32 = np.array(mx.dequantize(*sgu_8_64_fp, group_size=64, bits=8).astype(mx.float32))
-    sgu_4_64_bf_f32 = np.array(mx.dequantize(*sgu_4_64_bf, group_size=64, bits=4).astype(mx.float32))
-    sgu_4_64_fp_f32 = np.array(mx.dequantize(*sgu_4_64_fp, group_size=64, bits=4).astype(mx.float32))
-    sgu_8_32_lt_f32 = np.array(mx.dequantize(*sgu_8_32_lt, group_size=32, bits=8).astype(mx.float32))
-    sgu_4_32_gt_f32 = np.array(mx.dequantize(*sgu_4_32_gt, group_size=32, bits=4).astype(mx.float32))
-
-    def _ref_csr_gu(
-        x_f32: np.ndarray,
-        gu_f32: np.ndarray,
-        ue_a: np.ndarray,
-        po_a: np.ndarray,
-        pi_a: np.ndarray,
-        nu_n: int,
-        top_k_v: int,
-        inter_v: int,
-        *,
-        out_h32: bool,
-        signs_arr: Optional[mx.array],
-    ) -> np.ndarray:
-        out_ref = np.empty((x_f32.shape[0] * top_k_v, inter_v), dtype=np.float32)
-        for g_i in range(nu_n):
-            e_id = int(ue_a[g_i])
-            for pos in range(int(po_a[g_i]), int(po_a[g_i + 1])):
-                rr = int(pi_a[pos]) // top_k_v
-                gv = x_f32[rr] @ gu_f32[e_id].T
-                act = _silu_np(gv[:inter_v]) * gv[inter_v:]
-                if out_h32:
-                    act = np.array(_mgv._fwht32_pre_f32(mx.array(act[None, :]), signs_arr))[0]
-                out_ref[pos] = act
-        return out_ref
-
-    def _ref_shared_glu(sx_f32: np.ndarray, sw_f32: np.ndarray, si_v: int) -> np.ndarray:
-        sgv = sx_f32 @ sw_f32.T
-        return _silu_np(sgv[:, :si_v]) * sgv[:, si_v:]
-
-    for m in (2, 4, 5, 8, 12, 16):
-        eids = _make_mixed_multiplicity_routing(m, tk, e_cnt, seed=700 + m)
-        ue, po, pi, nu = _build_csr_from_expert_ids(eids)
-        x_bf = mx.array(rng.standard_normal((m, h_dim)).astype(np.float32) * 0.4).astype(mx.bfloat16)
-        x_fp = x_bf.astype(mx.float16)
-        x_rot_fp = _snax.fwht32_prerotate_rows(x_bf, gu_signs, out_dtype=mx.float16)
-        x_rot_bf = _snax.fwht32_prerotate_rows(x_bf, gu_signs, out_dtype=mx.bfloat16)
-        mx.eval(ue, po, pi, nu, x_bf, x_fp, x_rot_fp, x_rot_bf)
-        ue_np, po_np, pi_np = np.array(ue), np.array(po), np.array(pi)
-        nu_int = int(np.array(nu)[0])
-        xbf_f32 = np.array(x_bf.astype(mx.float32))
-        xfp_f32 = np.array(x_fp.astype(mx.float32))
-        xrf_f32 = np.array(x_rot_fp.astype(mx.float32))
-        xrb_f32 = np.array(x_rot_bf.astype(mx.float32))
-
-        # (a) lut4_lm + out_h32 + signs ([:1] view, mixed x_rot=fp16 / shared_x=bf16) + affine 8b/g64 shared
-        hg_m, sh_m = _snax.moe_staged_nax_gate_up_glu_shared(
-            x_rot_fp, _mgv.one_expert_view(gu_lm4_w), _mgv.one_expert_view(gu_lm4_s), None,
-            ue, po, pi, nu,
-            x_bf, *sgu_8_64_bf,
-            top_k=tk, inter=i_dim, mode="lut4_lm", bits=4, group_size=32,
-            shared_bits=8, shared_group=64,
-            out_h32=True, out_h32_signs=dn_signs, out_dtype=mx.float16,
-        )
-        hg_solo = _snax.moe_staged_nax_gate_up_glu(
-            x_rot_fp, _mgv.one_expert_view(gu_lm4_w), _mgv.one_expert_view(gu_lm4_s), None,
-            ue, po, pi, nu,
-            top_k=tk, inter=i_dim, mode="lut4_lm", bits=4, group_size=32,
-            out_h32=True, out_h32_signs=dn_signs, out_dtype=mx.float16,
-        )
-        mx.eval(hg_m, sh_m, hg_solo)
-        assert hg_m.shape == (m * tk, i_dim) and hg_m.dtype == mx.float16
-        assert sh_m.shape == (m, i_dim) and sh_m.dtype == mx.bfloat16
-        assert np.array_equal(np.array(mx.view(hg_m, mx.uint16)), np.array(mx.view(hg_solo, mx.uint16)))
-        ref_hg_lm4_fp = _ref_csr_gu(
-            xrf_f32, gu_lm4_f32, ue_np, po_np, pi_np, nu_int, tk, i_dim,
-            out_h32=True, signs_arr=dn_signs,
-        )
-        _check_metrics(f"m{m}_gush_lm4_h32_hg_fp16", np.array(hg_m.astype(mx.float32)), ref_hg_lm4_fp, max_abs_tol=0.05, min_cos=0.9999, max_rel_rmse=0.015)
-        _check_metrics(f"m{m}_gush_sa8_g64_sh_bf16", np.array(sh_m.astype(mx.float32)), _ref_shared_glu(xbf_f32, sgu_8_64_bf_f32, i_dim), max_abs_tol=0.05, min_cos=0.9999, max_rel_rmse=0.015)
-
-        # (b) lut4_lm + out_h32 + signs (fp16) + affine 8b/g64 fp16 shared
-        hg_fp, sh_fp = _snax.moe_staged_nax_gate_up_glu_shared(
-            x_rot_fp, gu_lm4_w, gu_lm4_s, None,
-            ue, po, pi, nu,
-            x_fp, *sgu_8_64_fp,
-            top_k=tk, inter=i_dim, mode="lut4_lm", bits=4, group_size=32,
-            shared_bits=8, shared_group=64,
-            out_h32=True, out_h32_signs=dn_signs, out_dtype=mx.float16,
-        )
-        mx.eval(hg_fp, sh_fp)
-        assert sh_fp.dtype == mx.float16
-        _check_metrics(f"m{m}_gush_sa8_g64_sh_fp16", np.array(sh_fp.astype(mx.float32)), _ref_shared_glu(xfp_f32, sgu_8_64_fp_f32, i_dim), max_abs_tol=0.02, min_cos=0.9999, max_rel_rmse=0.008)
-
-        # (c) lut4_lm + out_h32 (no signs, bf16) + affine 4b/g64 bf16 shared
-        hg_b4, sh_b4 = _snax.moe_staged_nax_gate_up_glu_shared(
-            x_rot_bf, gu_lm4_w, gu_lm4_s, None,
-            ue, po, pi, nu,
-            x_bf, *sgu_4_64_bf,
-            top_k=tk, inter=i_dim, mode="lut4_lm", bits=4, group_size=32,
-            shared_bits=4, shared_group=64,
-            out_h32=True, out_dtype=mx.bfloat16,
-        )
-        mx.eval(hg_b4, sh_b4)
-        assert hg_b4.dtype == mx.bfloat16 and sh_b4.dtype == mx.bfloat16
-        ref_hg_lm4_bf = _ref_csr_gu(
-            xrb_f32, gu_lm4_f32, ue_np, po_np, pi_np, nu_int, tk, i_dim,
-            out_h32=True, signs_arr=None,
-        )
-        _check_metrics(f"m{m}_gush_lm4_h32_hg_bf16", np.array(hg_b4.astype(mx.float32)), ref_hg_lm4_bf, max_abs_tol=0.06, min_cos=0.9999, max_rel_rmse=0.015)
-        _check_metrics(f"m{m}_gush_sa4_g64_sh_bf16", np.array(sh_b4.astype(mx.float32)), _ref_shared_glu(xbf_f32, sgu_4_64_bf_f32, i_dim), max_abs_tol=0.05, min_cos=0.9999, max_rel_rmse=0.015)
-
-        # (d) affine 4b/g64 routed (fp16) + affine 4b/g64 fp16 shared (aliased x_rot is shared_x)
-        hg_af, sh_af = _snax.moe_staged_nax_gate_up_glu_shared(
-            x_fp, *gu_a4_64, ue, po, pi, nu,
-            x_fp, *sgu_4_64_fp,
-            top_k=tk, inter=i_dim, mode="affine", bits=4, group_size=64,
-            shared_bits=4, shared_group=64, out_dtype=mx.float16,
-        )
-        mx.eval(hg_af, sh_af)
-        ref_hg_af = _ref_csr_gu(
-            xfp_f32, gu_a4_64_f32, ue_np, po_np, pi_np, nu_int, tk, i_dim,
-            out_h32=False, signs_arr=None,
-        )
-        _check_metrics(f"m{m}_gush_aff4_g64_hg_fp16", np.array(hg_af.astype(mx.float32)), ref_hg_af, max_abs_tol=0.02, min_cos=0.9999, max_rel_rmse=0.008)
-        _check_metrics(f"m{m}_gush_sa4_g64_sh_fp16", np.array(sh_af.astype(mx.float32)), _ref_shared_glu(xfp_f32, sgu_4_64_fp_f32, i_dim), max_abs_tol=0.02, min_cos=0.9999, max_rel_rmse=0.008)
-
-        # (e) Unequal shared_inter (< inter and > inter) with g32 shared packing
-        if m in (4, 8, 12, 16):
-            hg_lt, sh_lt = _snax.moe_staged_nax_gate_up_glu_shared(
-                x_bf, *gu_a4_32, ue, po, pi, nu,
-                x_bf, *sgu_8_32_lt,
-                top_k=tk, inter=i_dim, mode="affine", bits=4, group_size=32,
-                shared_bits=8, shared_group=32, shared_inter=64, out_dtype=mx.bfloat16,
-            )
-            hg_gt, sh_gt = _snax.moe_staged_nax_gate_up_glu_shared(
-                x_fp, *gu_a4_64, ue, po, pi, nu,
-                x_fp, *sgu_4_32_gt,
-                top_k=tk, inter=i_dim, mode="affine", bits=4, group_size=64,
-                shared_bits=4, shared_group=32, shared_inter=192, out_dtype=mx.float16,
-            )
-            mx.eval(hg_lt, sh_lt, hg_gt, sh_gt)
-            assert sh_lt.shape == (m, 64) and sh_gt.shape == (m, 192)
-            ref_hg_a32 = _ref_csr_gu(
-                xbf_f32, gu_a4_32_f32, ue_np, po_np, pi_np, nu_int, tk, i_dim,
-                out_h32=False, signs_arr=None,
-            )
-            _check_metrics(f"m{m}_gush_lt64_hg_bf16", np.array(hg_lt.astype(mx.float32)), ref_hg_a32, max_abs_tol=0.05, min_cos=0.9999, max_rel_rmse=0.015)
-            _check_metrics(f"m{m}_gush_lt64_sa8_g32_sh", np.array(sh_lt.astype(mx.float32)), _ref_shared_glu(xbf_f32, sgu_8_32_lt_f32, 64), max_abs_tol=0.05, min_cos=0.9999, max_rel_rmse=0.015)
-            _check_metrics(f"m{m}_gush_gt192_hg_fp16", np.array(hg_gt.astype(mx.float32)), ref_hg_af, max_abs_tol=0.02, min_cos=0.9999, max_rel_rmse=0.008)
-            _check_metrics(f"m{m}_gush_gt192_sa4_g32_sh", np.array(sh_gt.astype(mx.float32)), _ref_shared_glu(xfp_f32, sgu_4_32_gt_f32, 192), max_abs_tol=0.02, min_cos=0.9999, max_rel_rmse=0.008)
-
-            # (e2) affine 8b/g64 routed + affine 8b/g64 shared (BF16 native, FP16, and mixed BF16/FP16)
-            hg_8b, sh_8b = _snax.moe_staged_nax_gate_up_glu_shared(
-                x_bf, *gu_a8_64_bf, ue, po, pi, nu,
-                x_bf, *sgu_8_64_bf,
-                top_k=tk, inter=i_dim, mode="affine", bits=8, group_size=64,
-                shared_bits=8, shared_group=64, out_dtype=mx.bfloat16,
-            )
-            hg_8b_solo = _snax.moe_staged_nax_gate_up_glu(
-                x_bf, *gu_a8_64_bf, ue, po, pi, nu,
-                top_k=tk, inter=i_dim, mode="affine", bits=8, group_size=64,
-                out_dtype=mx.bfloat16,
-            )
-            hg_8f, sh_8f = _snax.moe_staged_nax_gate_up_glu_shared(
-                x_fp, *gu_a8_64_fp, ue, po, pi, nu,
-                x_fp, *sgu_8_64_fp,
-                top_k=tk, inter=i_dim, mode="affine", bits=8, group_size=64,
-                shared_bits=8, shared_group=64, out_dtype=mx.float16,
-            )
-            hg_8mix, sh_8mix = _snax.moe_staged_nax_gate_up_glu_shared(
-                x_bf, *gu_a8_64_bf, ue, po, pi, nu,
-                x_fp, *sgu_8_64_fp,
-                top_k=tk, inter=i_dim, mode="affine", bits=8, group_size=64,
-                shared_bits=8, shared_group=64, out_dtype=mx.bfloat16,
-            )
-            mx.eval(hg_8b, sh_8b, hg_8b_solo, hg_8f, sh_8f, hg_8mix, sh_8mix)
-            assert np.array_equal(np.array(mx.view(hg_8b, mx.uint16)), np.array(mx.view(hg_8b_solo, mx.uint16)))
-            assert np.array_equal(np.array(mx.view(hg_8mix, mx.uint16)), np.array(mx.view(hg_8b_solo, mx.uint16)))
-            ref_hg_8b = _ref_csr_gu(xbf_f32, gu_a8_64_bf_f32, ue_np, po_np, pi_np, nu_int, tk, i_dim, out_h32=False, signs_arr=None)
-            ref_hg_8f = _ref_csr_gu(xfp_f32, gu_a8_64_fp_f32, ue_np, po_np, pi_np, nu_int, tk, i_dim, out_h32=False, signs_arr=None)
-            _check_metrics(f"m{m}_gush_aff8_g64_hg_bf16", np.array(hg_8b.astype(mx.float32)), ref_hg_8b, max_abs_tol=0.04, min_cos=0.9995, max_rel_rmse=0.015)
-            _check_metrics(f"m{m}_gush_aff8_g64_hg_fp16", np.array(hg_8f.astype(mx.float32)), ref_hg_8f, max_abs_tol=0.02, min_cos=0.9999, max_rel_rmse=0.005)
-            _check_metrics(f"m{m}_gush_aff8_mix_sh_fp16", np.array(sh_8mix.astype(mx.float32)), _ref_shared_glu(xfp_f32, sgu_8_64_fp_f32, i_dim), max_abs_tol=0.02, min_cos=0.9999, max_rel_rmse=0.008)
-
-    # (f) Non-128-multiple K=192 tail + num_unique==0 shared-only sanity
-    sgu_k192 = _pack_affine_2d_random(rng, 2 * i_t, h_t, bits=8, group_size=64, scale_dtype=mx.float16)
-    sgu_k192_f32 = np.array(mx.dequantize(*sgu_k192, group_size=64, bits=8).astype(mx.float32))
-    hg_k192, sh_k192 = _snax.moe_staged_nax_gate_up_glu_shared(
-        x_t, w_t, s_t, None, ue_t, po_t, pi_t, nu_t,
-        x_t, *sgu_k192,
-        top_k=tk_t, inter=i_t, mode="lut4_lm", bits=4, group_size=32,
-        shared_bits=8, shared_group=64,
-    )
-    _, sh_nu0 = _snax.moe_staged_nax_gate_up_glu_shared(
-        x_t, w_t, s_t, None, ue_t, po_t, pi_t, mx.array([0], dtype=mx.uint32),
-        x_t, *sgu_k192,
-        top_k=tk_t, inter=i_t, mode="lut4_lm", bits=4, group_size=32,
-        shared_bits=8, shared_group=64,
-    )
-    mx.eval(hg_k192, sh_k192, sh_nu0)
-    ref_sh_k192 = _ref_shared_glu(np.array(x_t.astype(mx.float32)), sgu_k192_f32, i_t)
-    _check_metrics("k192_gush_hg_vs_cm16_col", np.array(hg_k192.astype(mx.float32)), np.array(out_cm16.astype(mx.float32)), max_abs_tol=0.05, min_cos=0.9999, max_rel_rmse=0.01)
-    _check_metrics("k192_gush_sa8_g64_sh_fp16", np.array(sh_k192.astype(mx.float32)), ref_sh_k192, max_abs_tol=0.02, min_cos=0.9999, max_rel_rmse=0.008)
-    assert np.array_equal(np.array(mx.view(sh_nu0, mx.uint16)), np.array(mx.view(sh_k192, mx.uint16)))
     print("ALL GPU PARITY CHECKS PASSED.")
     return 0
 

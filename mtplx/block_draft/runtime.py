@@ -136,11 +136,15 @@ def _fuse_linear_projections(mods: Sequence[Any]) -> Any | None:
 
 
 def _quantized_linear_call(mod: Any, x: mx.array) -> mx.array:
-    """Call bias-free ``nn.QuantizedLinear``, routing 4-bit layers to ``nax_q4_matmul``.
+    """Call bias-free ``nn.QuantizedLinear``, routing eligible layers to NAX matmul.
 
+    Routes winning 4-bit drafter projections (wide gate/up, ``compact_head``, and
+    measured winning narrow projections) through ``nax_q4_matmul``, and wide 8-bit
+    ``compact_head`` projections (``N >= 16384``) through ``nax_q8_matmul``.
     Leaves ``Had32QuantizedLinear`` (not an ``nn.QuantizedLinear`` subclass),
-    biased layers, and ``bits in (2, 3, 8)`` untouched on their original paths.
-    Safe inside ``mx.compile`` for 2D ``[M, K]`` and 3D ``[1, R, K]`` inputs.
+    biased layers, and ``bits in (2, 3)`` or narrow ``bits == 8`` untouched on
+    their original paths. Safe inside ``mx.compile`` for 2D ``[M, K]`` and 3D
+    ``[1, R, K]`` inputs.
     """
 
     if isinstance(mod, nn.QuantizedLinear) and "bias" not in mod:
@@ -149,8 +153,31 @@ def _quantized_linear_call(mod: Any, x: mx.array) -> mx.array:
         mode = str(getattr(mod, "mode", "affine") or "affine")
         biases = getattr(mod, "biases", None)
         if bits == 4 and biases is not None:
-            from ..kernels.nax_verify_qmm import nax_q4_matmul, nax_q4_supported
+            from ..kernels.nax_verify_qmm import (
+                ENV_NAX_MIN_N,
+                ENV_NAX_MIN_ROWS,
+                drafter_nax_q4_wins,
+                nax_q4_matmul,
+                nax_q4_supported,
+            )
 
+            rows = 1
+            for dim in x.shape[:-1]:
+                rows *= int(dim)
+            k_dim = int(x.shape[-1])
+            out_n = int(mod.weight.shape[0])
+            env_pinned = (
+                os.environ.get(ENV_NAX_MIN_N) is not None
+                or os.environ.get(ENV_NAX_MIN_ROWS) is not None
+            )
+            eff_min_n = None
+            eff_min_rows = None
+            if not env_pinned:
+                if drafter_nax_q4_wins(rows, k_dim, out_n, dtype=x.dtype):
+                    eff_min_n = out_n
+                else:
+                    # Keep M <= 4 (incl. gu_mod 12288 / compact_head) on faster scalar qmm4.
+                    eff_min_rows = max(5, rows + 1)
             if nax_q4_supported(
                 x,
                 mod.weight,
@@ -159,10 +186,32 @@ def _quantized_linear_call(mod: Any, x: mx.array) -> mx.array:
                 group_size=gs,
                 bits=4,
                 mode=mode,
+                min_n=eff_min_n,
+                min_rows=eff_min_rows,
             ):
                 return nax_q4_matmul(
                     x, mod.weight, mod.scales, biases, group_size=gs
                 )
+        if bits == 8 and biases is not None:
+            out_n = int(mod.weight.shape[0])
+            if out_n >= 16384 and mod.scales.dtype == x.dtype and biases.dtype == x.dtype:
+                from ..kernels import nax_q8_matmul as _nq8
+
+                rows = 1
+                for dim in x.shape[:-1]:
+                    rows *= int(dim)
+                k_dim = int(x.shape[-1])
+                if _nq8.smode_enabled() and _nq8.wins_smode_fence(
+                    rows, k_dim, out_n, bits=8, group_size=gs, mode=mode, dtype=x.dtype
+                ):
+                    return _nq8.nax_q8_matmul(
+                        mx.contiguous(x),
+                        mod.weight,
+                        mod.scales,
+                        biases,
+                        group_size=gs,
+                        nontemporal_w=(out_n >= 65536),
+                    )
         return mx.quantized_matmul(
             x,
             mod.weight,
