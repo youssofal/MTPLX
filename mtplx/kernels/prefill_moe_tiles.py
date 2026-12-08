@@ -149,6 +149,7 @@ __all__ = [
     "stats",
     "switch_down",
     "switch_gate_up",
+    "warmup_lut4_canary",
 ]
 
 ENV_DOWN = "MTPLX_QWEN4_PREFILL_MOE_DOWN_TILES"
@@ -165,11 +166,13 @@ ENV_ONE_EXPERT_VIEW = "MTPLX_MOE_ONE_EXPERT_VIEW_BIND"
 _ONE_EXPERT_VIEW_MIN_BYTES = 50 * 1024 * 1024
 _A8_BITS = (4, 6, 8)
 _A8_GROUPS = (32, 64, 128)
-_A8_BM = 32
+_A8_BM = 64
+_A8_BM_WIDE = 96
 _A8_BN = 64
 _A8_BK = 64
-_A8_THREADS = 128  # 4 simdgroups <= 704 M1 ceiling
+_A8_THREADS = 128  # 4 simdgroups (6 -> 192 wide), <= 704 M1 ceiling
 _A8_DEFAULT_MIN_ROWS = 1024
+_A8_MIN_ROUTES_PER_EXPERT = 6
 _FALSY = frozenset({"0", "false", "no", "off", "disabled"})
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _SMODE_MOE_A8_ACTIVE: ContextVar[bool] = ContextVar(
@@ -209,12 +212,72 @@ inline void mtplx_dequantize_lut4_tg256(
     const threadgroup half2* lut2,
     threadgroup T* dst
 ) {
-    const float sc = float(scale_val);
-    #pragma unroll
-    for (int i = 0; i < CH_BYTES; ++i) {
-        const half2 p = lut2[src[i]];
-        dst[2 * i]     = static_cast<T>(float(p.x) * sc);
-        dst[2 * i + 1] = static_cast<T>(float(p.y) * sc);
+    if constexpr (CH_BYTES == 16) {
+        const uint4 p = *reinterpret_cast<const device uint4*>(src);
+        const uint32_t ws[4] = {p.x, p.y, p.z, p.w};
+        if constexpr (metal::is_same<T, half>::value && metal::is_same<ST, half>::value) {
+            const half2 sc = half2(scale_val);
+            threadgroup half2* d2 = reinterpret_cast<threadgroup half2*>(dst);
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t v = ws[w];
+                d2[w * 4 + 0] = lut2[v & 0xFFu] * sc;
+                d2[w * 4 + 1] = lut2[(v >> 8u) & 0xFFu] * sc;
+                d2[w * 4 + 2] = lut2[(v >> 16u) & 0xFFu] * sc;
+                d2[w * 4 + 3] = lut2[v >> 24u] * sc;
+            }
+        } else {
+            const float sc = float(scale_val);
+            threadgroup vec<T, 2>* d2 = reinterpret_cast<threadgroup vec<T, 2>*>(dst);
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t v = ws[w];
+                const half2 q0 = lut2[v & 0xFFu];
+                const half2 q1 = lut2[(v >> 8u) & 0xFFu];
+                const half2 q2 = lut2[(v >> 16u) & 0xFFu];
+                const half2 q3 = lut2[v >> 24u];
+                d2[w * 4 + 0] = vec<T, 2>(static_cast<T>(float(q0.x) * sc), static_cast<T>(float(q0.y) * sc));
+                d2[w * 4 + 1] = vec<T, 2>(static_cast<T>(float(q1.x) * sc), static_cast<T>(float(q1.y) * sc));
+                d2[w * 4 + 2] = vec<T, 2>(static_cast<T>(float(q2.x) * sc), static_cast<T>(float(q2.y) * sc));
+                d2[w * 4 + 3] = vec<T, 2>(static_cast<T>(float(q3.x) * sc), static_cast<T>(float(q3.y) * sc));
+            }
+        }
+    } else if constexpr ((CH_BYTES & 3) == 0) {
+        const device uint32_t* wp = reinterpret_cast<const device uint32_t*>(src);
+        threadgroup vec<T, 2>* d2 = reinterpret_cast<threadgroup vec<T, 2>*>(dst);
+        if constexpr (metal::is_same<T, half>::value && metal::is_same<ST, half>::value) {
+            const half2 sc = half2(scale_val);
+            #pragma unroll
+            for (int w = 0; w < CH_BYTES / 4; ++w) {
+                const uint32_t v = wp[w];
+                d2[w * 4 + 0] = lut2[v & 0xFFu] * sc;
+                d2[w * 4 + 1] = lut2[(v >> 8u) & 0xFFu] * sc;
+                d2[w * 4 + 2] = lut2[(v >> 16u) & 0xFFu] * sc;
+                d2[w * 4 + 3] = lut2[v >> 24u] * sc;
+            }
+        } else {
+            const float sc = float(scale_val);
+            #pragma unroll
+            for (int w = 0; w < CH_BYTES / 4; ++w) {
+                const uint32_t v = wp[w];
+                const half2 q0 = lut2[v & 0xFFu];
+                const half2 q1 = lut2[(v >> 8u) & 0xFFu];
+                const half2 q2 = lut2[(v >> 16u) & 0xFFu];
+                const half2 q3 = lut2[v >> 24u];
+                d2[w * 4 + 0] = vec<T, 2>(static_cast<T>(float(q0.x) * sc), static_cast<T>(float(q0.y) * sc));
+                d2[w * 4 + 1] = vec<T, 2>(static_cast<T>(float(q1.x) * sc), static_cast<T>(float(q1.y) * sc));
+                d2[w * 4 + 2] = vec<T, 2>(static_cast<T>(float(q2.x) * sc), static_cast<T>(float(q2.y) * sc));
+                d2[w * 4 + 3] = vec<T, 2>(static_cast<T>(float(q3.x) * sc), static_cast<T>(float(q3.y) * sc));
+            }
+        }
+    } else {
+        const float sc = float(scale_val);
+        #pragma unroll
+        for (int i = 0; i < CH_BYTES; ++i) {
+            const half2 p = lut2[src[i]];
+            dst[2 * i]     = static_cast<T>(float(p.x) * sc);
+            dst[2 * i + 1] = static_cast<T>(float(p.y) * sc);
+        }
     }
 }
 #endif
@@ -608,13 +671,23 @@ _SOURCE = r"""
                                 STEEL_PRAGMA_UNROLL
                                 for (short r = 0; r < 2; r++) {
                                     const device T* src = lane_rows[i][r] + col + j * 16;
-                                    STEEL_PRAGMA_UNROLL
-                                    for (short c = 0; c < 4; c++) {
-                                        if constexpr (decltype(full)::value) {
-                                            frag[r * 4 + c] = src[c];
-                                        } else {
-                                            frag[r * 4 + c] = lane_live[i][r] ? src[c] : T(0);
-                                        }
+                                    if constexpr (decltype(full)::value) {
+                                        const vec<T, 4> tv = *reinterpret_cast<const device vec<T, 4>*>(src);
+                                        frag[r * 4 + 0] = tv.x;
+                                        frag[r * 4 + 1] = tv.y;
+                                        frag[r * 4 + 2] = tv.z;
+                                        frag[r * 4 + 3] = tv.w;
+                                    } else if (lane_live[i][r]) {
+                                        const vec<T, 4> tv = *reinterpret_cast<const device vec<T, 4>*>(src);
+                                        frag[r * 4 + 0] = tv.x;
+                                        frag[r * 4 + 1] = tv.y;
+                                        frag[r * 4 + 2] = tv.z;
+                                        frag[r * 4 + 3] = tv.w;
+                                    } else {
+                                        frag[r * 4 + 0] = T(0);
+                                        frag[r * 4 + 1] = T(0);
+                                        frag[r * 4 + 2] = T(0);
+                                        frag[r * 4 + 3] = T(0);
                                     }
                                 }
                             }
@@ -661,13 +734,17 @@ _SOURCE = r"""
                         continue;
                     }
                     for (short n = 0; n < TNF; n += 2) {
+                        vec<T, 4> ov;
                         for (short c = 0; c < 4; c++) {
                             const short e = r * 4 + c;
                             const T gate = static_cast<T>(acc.frag_at(i, n)[e]);
                             const T up = static_cast<T>(acc.frag_at(i, n + 1)[e]);
                             const T act = Multiply()(gate, Sigmoid()(gate));
-                            out[size_t(row) * OUTC + (n / 2) * 16 + coord.x + c] = Multiply()(act, up);
+                            ov[c] = Multiply()(act, up);
                         }
+                        *reinterpret_cast<device vec<T, 4>*>(
+                            out + size_t(row) * OUTC + (n / 2) * 16 + coord.x
+                        ) = ov;
                     }
                 }
             }
@@ -971,6 +1048,7 @@ def _launch_simd(
     paired: bool = False,
     lut4: bool = False,
     up=None,
+    _experts_override: int | None = None,
 ):
     """One product on the simdgroup-matrix kernel: ``gather_qmm`` of the
     expert-sorted rows, ``[rows, 1, N]``; ``paired``: ``w`` is a fused
@@ -980,7 +1058,7 @@ def _launch_simd(
     weight rows (2 or 4: 64 or 128 of them)."""
 
     rows = int(idx.shape[0])
-    experts = int(w.shape[0])
+    experts = int(w.shape[0]) if _experts_override is None else int(_experts_override)
     n = int(w.shape[1])
     k = int(w.shape[2]) * 32 // int(bits)
     b_buf = _no_bias(x.dtype) if lut4 else biases
@@ -1334,12 +1412,13 @@ def _launch(
     tiling: Plan,
     lut4: bool = False,
     up=None,
+    _experts_override: int | None = None,
 ):
     """One product.  ``paired``: ``w`` is a fused [gate | up] weight (``up`` None)
     or the gate weight with ``up`` the up projection's (weight, scales, biases)."""
 
     rows = int(idx.shape[0])
-    experts = int(w.shape[0])
+    experts = int(w.shape[0]) if _experts_override is None else int(_experts_override)
     n = int(w.shape[1])
     k = int(w.shape[2]) * 32 // int(bits)
     b_buf = _no_bias(x.dtype) if lut4 else biases
@@ -1451,6 +1530,69 @@ def _checked(key: tuple, ours_fn, shipped_fn) -> tuple[bool, mx.array | None]:
     return True, ours
 
 
+_FWHT32_VEC_SRC = r"""
+    // 4 consecutive lanes cooperatively transform one 32-element Sylvester FWHT block:
+    // each lane holds 2 x vec4 (elements sub*4..+3 and 16 + sub*4..+3), executing
+    // strides 1, 2, and 16 in registers and strides 4 (lane^1) and 8 (lane^2) via shuffle.
+    // Threadgroup size 256 (8 simdgroups, <= 704 Apple7 ceiling), works on M1-M5.
+    const uint64_t tid_g = uint64_t(thread_position_in_grid.x);
+    const uint64_t blk_g = tid_g >> 2u;
+    const uint64_t blks_per_row = uint64_t(x_shape[1]) >> 5u;
+    const uint64_t total_blks = uint64_t(x_shape[0]) * blks_per_row;
+    if (blk_g >= total_blks) {
+        return;
+    }
+    const uint sub = uint(tid_g) & 3u;
+    const uint64_t base = blk_g * 32u + uint64_t(sub) * 4u;
+    float4 v0 = float4(*reinterpret_cast<const device vec<T, 4>*>(x + base));
+    float4 v1 = float4(*reinterpret_cast<const device vec<T, 4>*>(x + base + 16u));
+    if constexpr (HAS_SIGNS) {
+        const uint blk_in_row = uint(blk_g % blks_per_row);
+        const uint s_off = blk_in_row * 32u + sub * 4u;
+        v0 *= float4(*reinterpret_cast<const device vec<ST, 4>*>(signs + s_off));
+        v1 *= float4(*reinterpret_cast<const device vec<ST, 4>*>(signs + s_off + 16u));
+    }
+    const float4 a0(v0.x + v0.y, v0.x - v0.y, v0.z + v0.w, v0.z - v0.w);
+    const float4 a1(v1.x + v1.y, v1.x - v1.y, v1.z + v1.w, v1.z - v1.w);
+    const float4 b0(a0.x + a0.z, a0.y + a0.w, a0.x - a0.z, a0.y - a0.w);
+    const float4 b1(a1.x + a1.z, a1.y + a1.w, a1.x - a1.z, a1.y - a1.w);
+    const float4 p4_0 = simd_shuffle_xor(b0, ushort(1));
+    const float4 p4_1 = simd_shuffle_xor(b1, ushort(1));
+    const bool s4 = (sub & 1u) != 0u;
+    const float4 c0 = s4 ? (p4_0 - b0) : (b0 + p4_0);
+    const float4 c1 = s4 ? (p4_1 - b1) : (b1 + p4_1);
+    const float4 p8_0 = simd_shuffle_xor(c0, ushort(2));
+    const float4 p8_1 = simd_shuffle_xor(c1, ushort(2));
+    const bool s8 = (sub & 2u) != 0u;
+    const float4 d0 = s8 ? (p8_0 - c0) : (c0 + p8_0);
+    const float4 d1 = s8 ? (p8_1 - c1) : (c1 + p8_1);
+    constexpr float INV_SQRT32 = 0.17677669529663689f;
+    *reinterpret_cast<device vec<T, 4>*>(y + base) = vec<T, 4>((d0 + d1) * INV_SQRT32);
+    *reinterpret_cast<device vec<T, 4>*>(y + base + 16u) = vec<T, 4>((d0 - d1) * INV_SQRT32);
+"""
+
+_NO_SIGNS: mx.array | None = None
+
+
+def _no_signs() -> mx.array:
+    global _NO_SIGNS
+    if _NO_SIGNS is None:
+        _NO_SIGNS = mx.ones((4,), dtype=mx.int8)
+    return _NO_SIGNS
+
+
+@lru_cache(maxsize=1)
+def _fwht32_vec_kernel():
+    return mx.fast.metal_kernel(
+        name="mtplx_prefill_fwht32_vec",
+        input_names=["x", "signs"],
+        output_names=["y"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_FWHT32_VEC_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
 def _rotate_lut4_input(
     x: mx.array,
     *,
@@ -1467,6 +1609,43 @@ def _rotate_lut4_input(
         raise ValueError(f"lut4_lm requires hadamard_block in (0, 32), got {hb}")
     if str(sign_mode) != "pre":
         raise ValueError(f"lut4_lm requires sign_mode='pre', got {sign_mode!r}")
+    k_dim = int(x.shape[-1])
+    if (
+        x.size > 0
+        and k_dim >= 32
+        and (k_dim % 32) == 0
+        and x.dtype in _DTYPES
+        and (
+            signs is None
+            or (
+                isinstance(signs, mx.array)
+                and signs.ndim == 1
+                and int(signs.shape[0]) == k_dim
+                and signs.dtype in (mx.int8, mx.bfloat16, mx.float16, mx.float32)
+            )
+        )
+        and mx.metal.is_available()
+        and mx.default_device() == mx.gpu
+    ):
+        n_rows = int(x.size) // k_dim
+        total_threads = n_rows * (k_dim // 32) * 4
+        tg = 256 if total_threads >= 256 else max(32, ((total_threads + 31) // 32) * 32)
+        grid_x = ((total_threads + tg - 1) // tg) * tg
+        has_signs = signs is not None
+        s_in = signs if has_signs else _no_signs()
+        (y,) = _fwht32_vec_kernel()(
+            inputs=[x.reshape(n_rows, k_dim), s_in],
+            template=[
+                ("T", x.dtype),
+                ("ST", s_in.dtype),
+                ("HAS_SIGNS", bool(has_signs)),
+            ],
+            grid=(grid_x, 1, 1),
+            threadgroup=(tg, 1, 1),
+            output_shapes=[tuple(int(d) for d in x.shape)],
+            output_dtypes=[x.dtype],
+        )
+        return y
     from mtplx.quant_hadamard import fwht_block
 
     return fwht_block(x, 32, signs, sign_mode="pre")
@@ -1486,6 +1665,104 @@ def _dequant_lut4_rows_f32(w_sub: mx.array, s_sub: mx.array, group_size: int) ->
     ).reshape(*lead, k)
 
 
+def _lut4_canary_key(
+    op: str,
+    dtype: mx.Dtype,
+    scale_dtype: mx.Dtype,
+    group_size: int,
+    bits: int,
+    w_shape: tuple[int, ...],
+    extra_flag: bool,
+    tiling: Any,
+) -> tuple:
+    # Regime-independent key: lut4_lm does not compare against MLX's sorted affine
+    # kernel, so one verified canary covers both wide and narrow tail chunks.
+    return (
+        op,
+        "lut4_lm",
+        dtype,
+        scale_dtype,
+        int(group_size),
+        int(bits),
+        tuple(int(d) for d in w_shape),
+        bool(extra_flag),
+        tiling,
+    )
+
+
+def warmup_lut4_canary(
+    *,
+    dtype: mx.Dtype = mx.bfloat16,
+    scale_dtype: mx.Dtype | None = None,
+    group_size: int = 32,
+    bits: int = 4,
+    experts: int = 256,
+    hidden_size: int = 2048,
+    inter_size: int = 512,
+    rows_samples: tuple[int, ...] = (2048 * 8, 256 * 8),
+) -> int:
+    """Pre-compile and verify ``lut4_lm`` prefill tile kernels outside cold TTFT.
+
+    Runs a tiny 1-expert, 2-row synthetic canary for each distinct tiling plan
+    reached by ``rows_samples`` (both ``gate_up`` and ``down``) without
+    allocating full multi-expert weight tensors. Returns the number of newly
+    verified keys latched into ``_CHECKED``.
+    """
+    if not (mx.metal.is_available() and mx.default_device() == mx.gpu):
+        return 0
+    sdt = dtype if scale_dtype is None else scale_dtype
+    gs = int(group_size)
+    b = int(bits)
+    if b != 4 or gs not in _LUT4_GROUPS or dtype not in _DTYPES:
+        return 0
+    if (2 * inter_size) % BN != 0 or hidden_size % BN != 0:
+        return 0
+    if hidden_size % BK != 0 or inter_size % BK != 0:
+        return 0
+    mode_path = _path()
+    if mode_path is None:
+        return 0
+    verified = 0
+    # Tiny 2-row input/output check against 1-expert slices avoids ~300 MB temp RAM.
+    rng = mx.random.key(17)
+    x_h = _rotate_lut4_input(
+        (mx.random.normal((2, 1, hidden_size), key=rng) * 0.1).astype(dtype),
+        signs=None,
+        hadamard_block=32,
+        sign_mode="pre",
+    )
+    x_i = (mx.random.normal((2, 1, inter_size), key=rng) * 0.1).astype(dtype)
+    rm = mx.array([0, 1], dtype=mx.uint32)
+    idx_s = mx.array([0, 0], dtype=mx.uint32)
+    w_gu = mx.random.randint(0, 0x7FFFFFFF, (1, 2 * inter_size, hidden_size // 8), key=rng).astype(mx.uint32)
+    s_gu = (mx.abs(mx.random.normal((1, 2 * inter_size, hidden_size // gs), key=rng)) * 0.05).astype(sdt)
+    w_dn = mx.random.randint(0, 0x7FFFFFFF, (1, hidden_size, inter_size // 8), key=rng).astype(mx.uint32)
+    s_dn = (mx.abs(mx.random.normal((1, hidden_size, inter_size // gs), key=rng)) * 0.05).astype(sdt)
+    for r_cnt in rows_samples:
+        if mode_path == "simd":
+            tg = ("simd", _simd_row_groups(r_cnt, experts, lut4=True))
+            td = ("simd", _simd_row_groups(r_cnt, experts, lut4=True))
+            fn_g = lambda tg=tg: _launch_simd(x_h, rm, w_gu, s_gu, None, idx_s, group_size=gs, bits=b, rg=tg[1], paired=True, lut4=True, _experts_override=experts)
+            fn_d = lambda td=td: _launch_simd(x_i, None, w_dn, s_dn, None, idx_s, group_size=gs, bits=b, rg=td[1], lut4=True, _experts_override=experts)
+        else:
+            tg = plan(r_cnt, experts, paired=True)
+            td = plan(r_cnt, experts, paired=False)
+            fn_g = lambda tg=tg: _launch(x_h, rm, w_gu, s_gu, None, idx_s, group_size=gs, bits=b, paired=True, tiling=tg, lut4=True, _experts_override=experts)
+            fn_d = lambda td=td: _launch(x_i, None, w_dn, s_dn, None, idx_s, group_size=gs, bits=b, paired=False, tiling=td, lut4=True, _experts_override=experts)
+        kg = _lut4_canary_key("gate_up", dtype, sdt, gs, b, (experts, 2 * inter_size, hidden_size // 8), False, tg)
+        if _CHECKED.get(kg) is None:
+            _checked_lut4(kg, fn_g, x_rot=x_h, row_map=rm, w=w_gu, scales=s_gu, idx=idx_s, group_size=gs, paired=True)
+            verified += 1
+        kd_key = _lut4_canary_key("down", dtype, sdt, gs, b, (experts, hidden_size, inter_size // 8), False, td)
+        if _CHECKED.get(kd_key) is None:
+            _checked_lut4(kd_key, fn_d, x_rot=x_i, row_map=None, w=w_dn, scales=s_dn, idx=idx_s, group_size=gs, paired=False)
+            verified += 1
+    return verified
+
+
+_LUT4_CANARY_MAX_COLS = 128
+
+
 def _checked_lut4(
     key: tuple,
     ours_fn,
@@ -1499,7 +1776,13 @@ def _checked_lut4(
     paired: bool,
     up=None,
 ) -> mx.array:
-    """Bounded-memory first-use canary for ``lut4_lm`` (fails closed on mismatch)."""
+    """Fast, bounded-memory first-use canary for ``lut4_lm`` (fails closed on mismatch).
+
+    Samples at most 2 boundary positions (first, last) and at most 128 output
+    columns (<= 2 MB temp RAM instead of 32 MB full-expert FP32 dequant),
+    latching the verdict per regime-independent kernel key so cold tail chunks
+    do not stall mid-graph.
+    """
 
     from mtplx.compile_state import in_compiled_step_body
 
@@ -1514,53 +1797,61 @@ def _checked_lut4(
     try:
         ours = ours_fn()
         rows = int(idx.shape[0])
-        # Sample up to 4 positions (first, 1/3, 2/3, last) spanning experts -> <= 32 MB temp RAM.
-        cand_pos = sorted({0, rows // 3, (2 * rows) // 3, rows - 1})
+        cand_pos = [0] if rows <= 1 else [0, rows - 1]
         pos_arr = mx.array(cand_pos, dtype=mx.int32)
-        sample_e = [int(v) for v in idx[pos_arr].tolist()]
-        sample_tok = (
-            [int(v) for v in row_map[pos_arr].tolist()]
-            if row_map is not None
-            else cand_pos
-        )
+        e_arr = idx[pos_arr].astype(mx.int32)
+        tok_arr = row_map[pos_arr].astype(mx.int32) if row_map is not None else pos_arr
         x_flat = x_rot.reshape(-1, int(x_rot.shape[-1]))
         dtype = x_rot.dtype
-        ref_rows: list[mx.array] = []
+        out_c = int(ours.shape[-1])
+        c_chk = min(out_c, _LUT4_CANARY_MAX_COLS)
+        xv = mx.take(x_flat, tok_arr, axis=0).astype(mx.float32)  # [P, K]
         import mlx.nn as nn
 
-        for r_i, e_i in zip(sample_tok, sample_e):
-            xv = x_flat[r_i : r_i + 1].astype(mx.float32)
-            # Tile kernel dequantizes weights to T before MMA; compare against exact float32
-            # dequant cast to float32 (both agree within T rounding bounds).
-            we = _dequant_lut4_rows_f32(w[e_i], scales[e_i], int(group_size))
-            if paired:
-                if up is None:
-                    yv = (xv @ we.T).astype(dtype)
-                    g_t, u_t = mx.split(yv, 2, axis=-1)
-                else:
-                    we_u = _dequant_lut4_rows_f32(up[0][e_i], up[1][e_i], int(group_size))
-                    g_t = (xv @ we.T).astype(dtype)
-                    u_t = (xv @ we_u.T).astype(dtype)
-                ref_rows.append((nn.silu(g_t) * u_t).reshape(1, -1))
+        if paired:
+            if up is None:
+                half_n = int(w.shape[1]) // 2
+                wg_s = mx.take(w[:, :c_chk, :], e_arr, axis=0)
+                sg_s = mx.take(scales[:, :c_chk, :], e_arr, axis=0)
+                wu_s = mx.take(w[:, half_n : half_n + c_chk, :], e_arr, axis=0)
+                su_s = mx.take(scales[:, half_n : half_n + c_chk, :], e_arr, axis=0)
             else:
-                ref_rows.append((xv @ we.T).astype(dtype).reshape(1, -1))
-        want = mx.concatenate(ref_rows, axis=0)
-        got = ours[pos_arr, 0, :]
-        mx.eval(ours, want, got)
-        if not bool(mx.all(mx.isfinite(ours)).item()):
-            raise RuntimeError("non-finite output in lut4_lm prefill tile kernel")
+                wg_s = mx.take(w[:, :c_chk, :], e_arr, axis=0)
+                sg_s = mx.take(scales[:, :c_chk, :], e_arr, axis=0)
+                wu_s = mx.take(up[0][:, :c_chk, :], e_arr, axis=0)
+                su_s = mx.take(up[1][:, :c_chk, :], e_arr, axis=0)
+            wg_f = _dequant_lut4_rows_f32(wg_s, sg_s, int(group_size))  # [P, c_chk, K]
+            wu_f = _dequant_lut4_rows_f32(wu_s, su_s, int(group_size))
+            g_t = mx.sum(wg_f * xv[:, None, :], axis=-1).astype(dtype)
+            u_t = mx.sum(wu_f * xv[:, None, :], axis=-1).astype(dtype)
+            want = nn.silu(g_t) * u_t
+        else:
+            w_s = mx.take(w[:, :c_chk, :], e_arr, axis=0)
+            s_s = mx.take(scales[:, :c_chk, :], e_arr, axis=0)
+            w_f = _dequant_lut4_rows_f32(w_s, s_s, int(group_size))
+            want = mx.sum(w_f * xv[:, None, :], axis=-1).astype(dtype)
+        got = ours[pos_arr, 0, :c_chk]
         wf = want.astype(mx.float32).reshape(-1)
         gf = got.astype(mx.float32).reshape(-1)
         diff = gf - wf
-        wn = float(mx.sqrt(mx.sum(wf * wf)).item())
-        gn = float(mx.sqrt(mx.sum(gf * gf)).item())
-        dn = float(mx.sqrt(mx.sum(diff * diff)).item())
+        finite_ok = mx.all(mx.isfinite(ours))
+        wn_a = mx.sqrt(mx.sum(wf * wf))
+        gn_a = mx.sqrt(mx.sum(gf * gf))
+        dn_a = mx.sqrt(mx.sum(diff * diff))
+        dot_a = mx.sum(wf * gf)
+        max_a = mx.max(mx.abs(diff))
+        mx.eval(ours, finite_ok, wn_a, gn_a, dn_a, dot_a, max_a)
+        if not bool(finite_ok.item()):
+            raise RuntimeError("non-finite output in lut4_lm prefill tile kernel")
+        wn = float(wn_a.item())
+        gn = float(gn_a.item())
+        dn = float(dn_a.item())
         if wn < 1e-6:
-            max_abs = float(mx.max(mx.abs(diff)).item())
+            max_abs = float(max_a.item())
             if max_abs > 1e-3:
                 raise RuntimeError(f"zero-ref max_abs={max_abs:.4g} > 1e-3")
         else:
-            cos = float(mx.sum(wf * gf).item()) / max(wn * gn, 1e-12)
+            cos = float(dot_a.item()) / max(wn * gn, 1e-12)
             rel = dn / wn
             min_cos = 0.9995 if dtype == mx.bfloat16 else 0.9999
             max_rel = 0.03 if dtype == mx.bfloat16 else 0.01
@@ -1636,9 +1927,9 @@ def gate_up(
             return _launch(x_in, row_map, w, scales, biases, idx, **kw)
 
     if is_lut4:
-        key = (
-            "gate_up", "lut4_lm", x_in.dtype, scales.dtype, int(group_size), int(bits),
-            tuple(w.shape), up is not None, tiling, _regime(rows, experts),
+        key = _lut4_canary_key(
+            "gate_up", x_in.dtype, scales.dtype, int(group_size), int(bits),
+            tuple(w.shape), up is not None, tiling,
         )
         out = _checked_lut4(
             key, ours, x_rot=x_in, row_map=row_map, w=w, scales=scales,
@@ -1726,9 +2017,9 @@ def down(
             return _launch(h_in, row_map, w, scales, biases, idx, **kw)
 
     if is_lut4:
-        key = (
-            "down", "lut4_lm", h_in.dtype, scales.dtype, int(group_size), int(bits),
-            tuple(w.shape), row_map is not None, tiling, _regime(rows, experts),
+        key = _lut4_canary_key(
+            "down", h_in.dtype, scales.dtype, int(group_size), int(bits),
+            tuple(w.shape), row_map is not None, tiling,
         )
         out = _checked_lut4(
             key, ours, x_rot=h_in, row_map=row_map, w=w, scales=scales,
@@ -2005,43 +2296,62 @@ def moe_a8_min_rows() -> int:
 def _quantize_tokens_a8_kernel(dtype: mx.Dtype, gs: int):
     elems = gs // 32
     dt_tag = "bf16" if dtype == mx.bfloat16 else "fp16"
-    src = f"""
-  const uint32_t g = threadgroup_position_in_grid.x;
-  const uint32_t row = threadgroup_position_in_grid.y;
-  const uint32_t lane = thread_index_in_simdgroup;
-  const uint32_t ng = uint32_t(K) / {gs}u;
-  if (row >= uint32_t(M) || g >= ng) return;
-
-  const uint64_t base = uint64_t(row) * uint64_t(K) + uint64_t(g) * {gs}u + uint64_t(lane) * {elems}u;
-  float vals[{elems}];
-  float lmax = 0.0f;
-  bool lnan = false;
-  #pragma unroll
-  for (uint32_t e = 0u; e < {elems}u; ++e) {{
-    const float v = float(x[base + e]);
-    vals[e] = v;
-    if (isnan(v)) {{
-      lnan = true;
-    }} else {{
-      lmax = max(lmax, fabs(v));
-    }}
-  }}
+    in_t = "bfloat" if dtype == mx.bfloat16 else "half"
+    if elems == 1:
+        load_and_store = """
+  const float v0 = float(x[base]);
+  const bool lnan = isnan(v0);
+  const float lmax = lnan ? 0.0f : fabs(v0);
   const float gmax = simd_max(lmax);
   const bool any_nan = simd_any(lnan);
   const float sc = any_nan ? NAN : ((gmax > 0.0f) ? (gmax * (1.0f / 127.0f)) : 0.0f);
   const float inv = (any_nan || gmax <= 0.0f) ? 0.0f : (127.0f / gmax);
-
-  int32_t lsum = 0;
-  #pragma unroll
-  for (uint32_t e = 0u; e < {elems}u; ++e) {{
-    int8_t q = int8_t(0);
-    if (!any_nan && inv > 0.0f) {{
-      q = int8_t(clamp(rint(vals[e] * inv), -127.0f, 127.0f));
-    }}
-    qa[base + e] = q;
-    lsum += int32_t(q);
+  const int8_t q0 = (!any_nan && inv > 0.0f) ? int8_t(clamp(rint(v0 * inv), -127.0f, 127.0f)) : int8_t(0);
+  qa[base] = q0;
+  const int32_t rsum = simd_sum(int32_t(q0));"""
+    elif elems == 2:
+        load_and_store = f"""
+  const float2 vf = float2(*reinterpret_cast<const device vec<{in_t}, 2>*>(x + base));
+  const bool lnan = isnan(vf.x) || isnan(vf.y);
+  const float lmax = lnan ? 0.0f : max(fabs(vf.x), fabs(vf.y));
+  const float gmax = simd_max(lmax);
+  const bool any_nan = simd_any(lnan);
+  const float sc = any_nan ? NAN : ((gmax > 0.0f) ? (gmax * (1.0f / 127.0f)) : 0.0f);
+  const float inv = (any_nan || gmax <= 0.0f) ? 0.0f : (127.0f / gmax);
+  char2 q(0, 0);
+  if (!any_nan && inv > 0.0f) {{
+    q.x = int8_t(clamp(rint(vf.x * inv), -127.0f, 127.0f));
+    q.y = int8_t(clamp(rint(vf.y * inv), -127.0f, 127.0f));
   }}
-  const int32_t rsum = simd_sum(lsum);
+  *reinterpret_cast<device char2*>(qa + base) = q;
+  const int32_t rsum = simd_sum(int32_t(q.x) + int32_t(q.y));"""
+    else:
+        load_and_store = f"""
+  const float4 vf = float4(*reinterpret_cast<const device vec<{in_t}, 4>*>(x + base));
+  const bool lnan = isnan(vf.x) || isnan(vf.y) || isnan(vf.z) || isnan(vf.w);
+  const float lmax = lnan ? 0.0f : max(max(fabs(vf.x), fabs(vf.y)), max(fabs(vf.z), fabs(vf.w)));
+  const float gmax = simd_max(lmax);
+  const bool any_nan = simd_any(lnan);
+  const float sc = any_nan ? NAN : ((gmax > 0.0f) ? (gmax * (1.0f / 127.0f)) : 0.0f);
+  const float inv = (any_nan || gmax <= 0.0f) ? 0.0f : (127.0f / gmax);
+  char4 q(0, 0, 0, 0);
+  if (!any_nan && inv > 0.0f) {{
+    q.x = int8_t(clamp(rint(vf.x * inv), -127.0f, 127.0f));
+    q.y = int8_t(clamp(rint(vf.y * inv), -127.0f, 127.0f));
+    q.z = int8_t(clamp(rint(vf.z * inv), -127.0f, 127.0f));
+    q.w = int8_t(clamp(rint(vf.w * inv), -127.0f, 127.0f));
+  }}
+  *reinterpret_cast<device char4*>(qa + base) = q;
+  const int32_t rsum = simd_sum(int32_t(q.x) + int32_t(q.y) + int32_t(q.z) + int32_t(q.w));"""
+    src = f"""
+  const uint32_t ng = uint32_t(K) / {gs}u;
+  const uint32_t g = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup;
+  const uint32_t row = threadgroup_position_in_grid.y;
+  const uint32_t lane = thread_index_in_simdgroup;
+  if (row >= uint32_t(x_shape[0]) || g >= ng) return;
+
+  const uint64_t base = uint64_t(row) * uint64_t(K) + uint64_t(g) * {gs}u + uint64_t(lane) * {elems}u;
+  {load_and_store}
   if (lane == 0u) {{
     const uint64_t soff = uint64_t(row) * uint64_t(ng) + uint64_t(g);
     sa[soff] = sc;
@@ -2076,191 +2386,189 @@ def quantize_tokens_a8(
     kern = _quantize_tokens_a8_kernel(x2.dtype, gs)
     qa, sa, ra = kern(
         inputs=[x2],
-        template=[("M", n_tokens), ("K", k)],
-        grid=(ng * 32, n_tokens, 1),
-        threadgroup=(32, 1, 1),
+        template=[("K", k)],
+        grid=(((ng + 3) // 4) * 128, n_tokens, 1),
+        threadgroup=(128, 1, 1),
         output_shapes=[(n_tokens, k), (n_tokens, ng), (n_tokens, ng)],
         output_dtypes=[mx.int8, mx.float32, mx.int32],
     )
     return qa, sa, ra
 
 
-@lru_cache(maxsize=32)
-def _moe_a8_gate_up_kernel(dtype: mx.Dtype, bits: int, gs: int):
-    """Clean-room BM=32, BN=64, BK=64 M5 NAX INT8 MoE Gate+Up+SwiGLU kernel.
+@lru_cache(maxsize=64)
+def _moe_a8_gate_up_kernel(dtype: mx.Dtype, bits: int, gs: int, rg: int = 4):
+    """Double-buffered direct-A 16x32x32 NAX INT8 MoE Gate+Up+SwiGLU kernel.
 
     Supports affine ``bits in (4, 6, 8)`` and ``group_size in (32, 64, 128)``:
-    - ``bits == 4``: unsigned nibbles ``[0..15]`` recentered by ``-8``,
-      compensated by exact ``+8 * ra`` in ``int32``.
+    - ``bits == 4``: unsigned nibbles ``[0..15]`` fit directly in signed ``int8``
+      (``z_w = 0``), unpacked via SWAR word shifts into ``uint4`` TG stores.
     - ``bits == 6``: unsigned 6-bit codes ``[0..63]`` fit directly in signed
       ``int8`` (``z_w = 0``), unpacked LSB-first in native checkpoint K order.
     - ``bits == 8``: unsigned bytes ``[0..255]`` mapped to signed ``int8``
       ``[-128..127]`` via ``XOR 0x80``, compensated by exact ``+128 * ra`` in
       ``int32``.
 
-    Pairs 16 gate + 16 up rows per column simdgroup (32 output columns/TG),
-    computing SwiGLU directly in FP32 accumulators with zero TG handoff.
-    Uses 128 threads/TG (4 simdgroups, well below Apple7's 704-thread ceiling)
+    Each simdgroup owns 16 rows x 32 output columns (32 gate + 32 up) using the
+    high-throughput ``matmul2d(16, 32, 32)`` INT8 NAX descriptor, reading ``qa``
+    directly from device memory, double-buffering the 64x64 INT8 weight tile
+    plus group scales/biases in threadgroup memory (1 barrier per 64-K step),
+    and folding scales via analytic coordinates (zero ``get_multidimensional_index``).
+    Uses ``rg * 32`` threads/TG (128 or 192, well below Apple7's 704 ceiling)
     and is gated strictly behind ``nax_detect.nax_available()``.
     """
-    from mtplx.kernels.v3_affine_panel import _v3_preamble
-
     is_bf16 = dtype == mx.bfloat16
     out_t = "bfloat" if is_bf16 else "half"
-    zw = 8 if bits == 4 else (0 if bits == 6 else 128)
+    zw = 0 if bits in (4, 6) else 128
+    bm_val = 16 * int(rg)
+    n_sub_sc = 2 if gs == 32 else 1
 
     if bits == 4:
         row_bytes_expr = "size_t(KD) / 2u"
         w_unpack = """
-      const device uint4* wp = reinterpret_cast<const device uint4*>(w_row_ptr + (k0 >> 1u) + half_r * 16u);
-      const uint4 p = wp[0];
-      const uint32_t ws[4] = {p.x, p.y, p.z, p.w};
-      #pragma unroll
-      for (uint32_t wi = 0u; wi < 4u; ++wi) {
-        const uint32_t word = ws[wi];
-        wdst[wi * 8u + 0u] = int8_t(int32_t((word >> 0u) & 0xFu) - 8);
-        wdst[wi * 8u + 1u] = int8_t(int32_t((word >> 4u) & 0xFu) - 8);
-        wdst[wi * 8u + 2u] = int8_t(int32_t((word >> 8u) & 0xFu) - 8);
-        wdst[wi * 8u + 3u] = int8_t(int32_t((word >> 12u) & 0xFu) - 8);
-        wdst[wi * 8u + 4u] = int8_t(int32_t((word >> 16u) & 0xFu) - 8);
-        wdst[wi * 8u + 5u] = int8_t(int32_t((word >> 20u) & 0xFu) - 8);
-        wdst[wi * 8u + 6u] = int8_t(int32_t((word >> 24u) & 0xFu) - 8);
-        wdst[wi * 8u + 7u] = int8_t(int32_t((word >> 28u) & 0xFu) - 8);
-      }"""
+      const uint4 p = *reinterpret_cast<const device uint4*>(w_ptr + (k0 >> 1u));
+      threadgroup uint4* wd4 = reinterpret_cast<threadgroup uint4*>(dst);
+      auto up4 = [](uint32_t xv) -> uint32_t {
+        return (xv & 0x000Fu) | ((xv & 0x00F0u) << 4u) | ((xv & 0x0F00u) << 8u) | ((xv & 0xF000u) << 12u);
+      };
+      wd4[0] = uint4(up4(p.x), up4(p.x >> 16u), up4(p.y), up4(p.y >> 16u));
+      wd4[1] = uint4(up4(p.z), up4(p.z >> 16u), up4(p.w), up4(p.w >> 16u));"""
     elif bits == 6:
         row_bytes_expr = "(size_t(KD) * 3u) / 4u"
-        # 32 6-bit codes = 24 consecutive bytes (8 triples of 3 bytes -> 4 codes each).
         w_unpack = """
-      const device uint8_t* src = w_row_ptr + ((k0 * 3u) >> 2u) + half_r * 24u;
+      const device uint8_t* src = w_ptr + ((k0 * 3u) >> 2u);
       #pragma unroll
       for (uint32_t ti = 0u; ti < 8u; ++ti) {
         const uint8_t b0 = src[ti * 3u + 0u];
         const uint8_t b1 = src[ti * 3u + 1u];
         const uint8_t b2 = src[ti * 3u + 2u];
-        wdst[ti * 4u + 0u] = int8_t(b0 & 0x3Fu);
-        wdst[ti * 4u + 1u] = int8_t(((b0 >> 6u) & 0x03u) | ((b1 & 0x0Fu) << 2u));
-        wdst[ti * 4u + 2u] = int8_t(((b1 >> 4u) & 0x0Fu) | ((b2 & 0x03u) << 4u));
-        wdst[ti * 4u + 3u] = int8_t((b2 >> 2u) & 0x3Fu);
+        dst[ti * 4u + 0u] = int8_t(b0 & 0x3Fu);
+        dst[ti * 4u + 1u] = int8_t(((b0 >> 6u) & 0x03u) | ((b1 & 0x0Fu) << 2u));
+        dst[ti * 4u + 2u] = int8_t(((b1 >> 4u) & 0x0Fu) | ((b2 & 0x03u) << 4u));
+        dst[ti * 4u + 3u] = int8_t((b2 >> 2u) & 0x3Fu);
       }"""
     else:
         row_bytes_expr = "size_t(KD)"
-        # Exact unsigned [0..255] -> signed [-128..127] via XOR 0x80;
-        # compensated in exact int32 by +128 * ra[m, g].
         w_unpack = """
-      const device uint4* wp = reinterpret_cast<const device uint4*>(w_row_ptr + k0 + half_r * 32u);
-      threadgroup uint4* wd4 = reinterpret_cast<threadgroup uint4*>(wdst);
+      const device uint4* wp = reinterpret_cast<const device uint4*>(w_ptr + k0);
+      threadgroup uint4* wd4 = reinterpret_cast<threadgroup uint4*>(dst);
       wd4[0] = wp[0] ^ uint4(0x80808080u);
       wd4[1] = wp[1] ^ uint4(0x80808080u);"""
 
-    def _accum_body(g_expr: str) -> str:
-        udot_g = "ct_g[i]" if zw == 0 else f"(ct_g[i] + {zw} * rav)"
-        udot_u = "ct_u[i]" if zw == 0 else f"(ct_u[i] + {zw} * rav)"
+    if gs == 32:
+        sc_load = """
+      if (w_half == 0u) {
+        const uint32_t g0 = ki * 2u;
+        sw_buf[buf_idx][0][w_r] = float(sc_ptr[g0]);
+        bw_buf[buf_idx][0][w_r] = float(bi_ptr[g0]);
+        sw_buf[buf_idx][1][w_r] = float(sc_ptr[g0 + 1u]);
+        bw_buf[buf_idx][1][w_r] = float(bi_ptr[g0 + 1u]);
+      }"""
+    elif gs == 64:
+        sc_load = """
+      if (w_half == 0u) {
+        sw_buf[buf_idx][0][w_r] = float(sc_ptr[ki]);
+        bw_buf[buf_idx][0][w_r] = float(bi_ptr[ki]);
+      }"""
+    else:
+        sc_load = """
+      if (w_half == 0u && (ki & 1u) == 1u) {
+        const uint32_t g0 = ki >> 1u;
+        sw_buf[buf_idx][0][w_r] = float(sc_ptr[g0]);
+        bw_buf[buf_idx][0][w_r] = float(bi_ptr[g0]);
+      }"""
+
+    def _fold(slot_idx: int, g_expr: str) -> str:
+        ug = "float(ct_g[e])" if zw == 0 else "float(ct_g[e] + 128 * rv)"
+        uu = "float(ct_u[e])" if zw == 0 else "float(ct_u[e] + 128 * rv)"
         return f"""
-      const uint32_t g = {g_expr};
-      if (lid < 32u) {{
-        if (lid < uint32_t(tile_rows)) {{
-          const uint64_t aoff = uint64_t(tg.tok_ids[lid]) * uint64_t(NG) + uint64_t(g);
-          tg.sa[lid] = sa[aoff];
-          tg.ra[lid] = ra[aoff];
-        }} else {{
-          tg.sa[lid] = 0.0f;
-          tg.ra[lid] = 0;
-        }}
-      }}
-      if (lid < 64u) {{
-        const uint32_t cg_r = lid >> 5u;
-        const uint32_t is_up = (lid >> 4u) & 1u;
-        const uint32_t c_loc = lid & 15u;
-        const size_t col = size_t(ct) * 32u + size_t(cg_r * 16u + c_loc);
-        if (is_up != 0u) {{
-          const size_t wr = size_t(expert) * size_t(UD) + size_t(UOFF) + col;
-          const size_t off = wr * size_t(NG) + size_t(g);
-          tg.sw[lid] = float(scales_u[off]);
-          tg.bw[lid] = float(biases_u[off]);
-        }} else {{
-          const size_t wr = size_t(expert) * size_t(ND) + col;
-          const size_t off = wr * size_t(NG) + size_t(g);
-          tg.sw[lid] = float(scales[off]);
-          tg.bw[lid] = float(biases[off]);
-        }}
-      }}
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      #pragma unroll
-      for (uint16_t i = 0u; i < ct_g.get_capacity(); ++i) {{
-        if (ct_g.is_valid_element(i)) {{
-          const auto coord = ct_g.get_multidimensional_index(i);
-          const uint32_t ln = uint32_t(coord[0]);
-          const uint32_t lm = rg * 16u + uint32_t(coord[1]);
-          const float sav = tg.sa[lm];
-          const int32_t rav = tg.ra[lm];
-          const uint32_t gi = cg * 32u + ln;
-          const uint32_t ui = cg * 32u + 16u + ln;
-          if (isnan(sav)) {{
-            acc_g[i] = sav;
-            acc_u[i] = sav;
+      {{
+        const uint32_t g_i = {g_expr};
+        const float4 swg0 = *reinterpret_cast<const threadgroup float4*>(&sw_buf[cur][{slot_idx}][lx]);
+        const float4 swg1 = *reinterpret_cast<const threadgroup float4*>(&sw_buf[cur][{slot_idx}][lx + 16]);
+        const float4 bwg0 = *reinterpret_cast<const threadgroup float4*>(&bw_buf[cur][{slot_idx}][lx]);
+        const float4 bwg1 = *reinterpret_cast<const threadgroup float4*>(&bw_buf[cur][{slot_idx}][lx + 16]);
+        const float4 swu0 = *reinterpret_cast<const threadgroup float4*>(&sw_buf[cur][{slot_idx}][32 + lx]);
+        const float4 swu1 = *reinterpret_cast<const threadgroup float4*>(&sw_buf[cur][{slot_idx}][32 + lx + 16]);
+        const float4 bwu0 = *reinterpret_cast<const threadgroup float4*>(&bw_buf[cur][{slot_idx}][32 + lx]);
+        const float4 bwu1 = *reinterpret_cast<const threadgroup float4*>(&bw_buf[cur][{slot_idx}][32 + lx + 16]);
+        const float s0 = r0_ok ? sa0[g_i] : 0.0f;
+        const float s1 = r1_ok ? sa1[g_i] : 0.0f;
+        const int32_t r0v = r0_ok ? ra0[g_i] : 0;
+        const int32_t r1v = r1_ok ? ra1[g_i] : 0;
+        const float rf0 = float(r0v);
+        const float rf1 = float(r1v);
+        const bool nan0 = isnan(s0);
+        const bool nan1 = isnan(s1);
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {{
+          if (nan0) {{
+            acc_g[c] = s0; acc_u[c] = s0;
+            acc_g[8 + c] = s0; acc_u[8 + c] = s0;
           }} else {{
-            const int32_t ug = {udot_g};
-            const int32_t uu = {udot_u};
-            acc_g[i] = fma(sav, fma(tg.sw[gi], float(ug), tg.bw[gi] * float(rav)), acc_g[i]);
-            acc_u[i] = fma(sav, fma(tg.sw[ui], float(uu), tg.bw[ui] * float(rav)), acc_u[i]);
+            const int32_t rv = r0v;
+            {{ const int e = c;
+               acc_g[e] = fma(s0, fma(swg0[c], {ug}, bwg0[c] * rf0), acc_g[e]);
+               acc_u[e] = fma(s0, fma(swu0[c], {uu}, bwu0[c] * rf0), acc_u[e]); }}
+            {{ const int e = 8 + c;
+               acc_g[e] = fma(s0, fma(swg1[c], {ug}, bwg1[c] * rf0), acc_g[e]);
+               acc_u[e] = fma(s0, fma(swu1[c], {uu}, bwu1[c] * rf0), acc_u[e]); }}
+          }}
+          if (nan1) {{
+            acc_g[4 + c] = s1; acc_u[4 + c] = s1;
+            acc_g[12 + c] = s1; acc_u[12 + c] = s1;
+          }} else {{
+            const int32_t rv = r1v;
+            {{ const int e = 4 + c;
+               acc_g[e] = fma(s1, fma(swg0[c], {ug}, bwg0[c] * rf1), acc_g[e]);
+               acc_u[e] = fma(s1, fma(swu0[c], {uu}, bwu0[c] * rf1), acc_u[e]); }}
+            {{ const int e = 12 + c;
+               acc_g[e] = fma(s1, fma(swg1[c], {ug}, bwg1[c] * rf1), acc_g[e]);
+               acc_u[e] = fma(s1, fma(swu1[c], {uu}, bwu1[c] * rf1), acc_u[e]); }}
           }}
         }}
       }}"""
 
     if gs == 32:
         k_body = f"""
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    #pragma unroll
-    for (uint16_t i = 0u; i < ct_g.get_capacity(); ++i) {{
-      if (ct_g.is_valid_element(i)) {{ ct_g[i] = 0; ct_u[i] = 0; }}
-    }}
-    mm.run(sA_lo, sBg_lo, ct_g);
-    mm.run(sA_lo, sBu_lo, ct_u);
-    {{ {_accum_body("k0 / 32u")} }}
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    #pragma unroll
-    for (uint16_t i = 0u; i < ct_g.get_capacity(); ++i) {{
-      if (ct_g.is_valid_element(i)) {{ ct_g[i] = 0; ct_u[i] = 0; }}
-    }}
-    mm.run(sA_hi, sBg_hi, ct_g);
-    mm.run(sA_hi, sBu_hi, ct_u);
-    {{ {_accum_body("(k0 + 32u) / 32u")} }}
-    threadgroup_barrier(mem_flags::mem_threadgroup);"""
+      ld_a(k0);
+      mm_set.run(ct_a, wg0, ct_g);
+      mm_set.run(ct_a, wu0, ct_u);
+      {_fold(0, "ki * 2u")}
+      ld_a(k0 + 32u);
+      mm_set.run(ct_a, wg1, ct_g);
+      mm_set.run(ct_a, wu1, ct_u);
+      {_fold(1, "ki * 2u + 1u")}"""
     elif gs == 64:
         k_body = f"""
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    #pragma unroll
-    for (uint16_t i = 0u; i < ct_g.get_capacity(); ++i) {{
-      if (ct_g.is_valid_element(i)) {{ ct_g[i] = 0; ct_u[i] = 0; }}
-    }}
-    mm.run(sA_lo, sBg_lo, ct_g);
-    mm.run(sA_lo, sBu_lo, ct_u);
-    mm.run(sA_hi, sBg_hi, ct_g);
-    mm.run(sA_hi, sBu_hi, ct_u);
-    {{ {_accum_body("k0 / 64u")} }}
-    threadgroup_barrier(mem_flags::mem_threadgroup);"""
+      ld_a(k0);
+      mm_set.run(ct_a, wg0, ct_g);
+      mm_set.run(ct_a, wu0, ct_u);
+      ld_a(k0 + 32u);
+      mm_acc.run(ct_a, wg1, ct_g);
+      mm_acc.run(ct_a, wu1, ct_u);
+      {_fold(0, "ki")}"""
     else:
         k_body = f"""
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if ((k0 & 64u) == 0u) {{
-      #pragma unroll
-      for (uint16_t i = 0u; i < ct_g.get_capacity(); ++i) {{
-        if (ct_g.is_valid_element(i)) {{ ct_g[i] = 0; ct_u[i] = 0; }}
+      ld_a(k0);
+      if ((ki & 1u) == 0u) {{
+        mm_set.run(ct_a, wg0, ct_g);
+        mm_set.run(ct_a, wu0, ct_u);
+      }} else {{
+        mm_acc.run(ct_a, wg0, ct_g);
+        mm_acc.run(ct_a, wu0, ct_u);
       }}
-    }}
-    mm.run(sA_lo, sBg_lo, ct_g);
-    mm.run(sA_lo, sBu_lo, ct_u);
-    mm.run(sA_hi, sBg_hi, ct_g);
-    mm.run(sA_hi, sBu_hi, ct_u);
-    if ((k0 & 64u) == 64u) {{
-      {_accum_body("k0 / 128u")}
-    }}
-    threadgroup_barrier(mem_flags::mem_threadgroup);"""
+      ld_a(k0 + 32u);
+      mm_acc.run(ct_a, wg1, ct_g);
+      mm_acc.run(ct_a, wu1, ct_u);
+      if ((ki & 1u) == 1u) {{
+        {_fold(0, "ki >> 1u")}
+      }}"""
 
     src = f"""
-  constexpr uint32_t BM = 32u;
+  constexpr uint32_t BM = {bm_val}u;
   constexpr uint32_t NG = uint32_t(KD) / {gs}u;
   constexpr size_t ROW_BYTES = {row_bytes_expr};
+  constexpr uint32_t K_IT = uint32_t(KD) / 64u;
 
   const int ct = int(threadgroup_position_in_grid.x);
   const int tile = int(threadgroup_position_in_grid.y);
@@ -2284,106 +2592,137 @@ def _moe_a8_gate_up_kernel(dtype: mx.Dtype, bits: int, gs: int):
   const uint32_t sg = simdgroup_index_in_threadgroup;
   const uint32_t lane = thread_index_in_simdgroup;
   const uint32_t lid = sg * 32u + lane;
-  const uint32_t rg = sg >> 1u;
-  const uint32_t cg = sg & 1u;
 
-  struct TgMem {{
-    int8_t a[32 * 64];
-    int8_t w[64 * 64];
-    float sw[64];
-    float bw[64];
-    float sa[32];
-    int32_t ra[32];
-    uint32_t tok_ids[32];
+  alignas(16) threadgroup int8_t w_buf[2][64 * 64];
+  alignas(16) threadgroup float sw_buf[2][{n_sub_sc}][64];
+  alignas(16) threadgroup float bw_buf[2][{n_sub_sc}][64];
+
+  const bool loads = lid < 128u;
+  const uint32_t w_r = (loads ? lid : 0u) >> 1u;
+  const uint32_t w_half = (loads ? lid : 0u) & 1u;
+  const uint32_t is_up = w_r >> 5u;
+  const size_t w_col = size_t(ct) * 32u + size_t(w_r & 31u);
+  const size_t w_row_idx = (is_up != 0u)
+      ? (size_t(expert) * size_t(UD) + size_t(UOFF) + w_col)
+      : (size_t(expert) * size_t(ND) + w_col);
+  const device uint8_t* w_ptr = ((is_up != 0u)
+      ? reinterpret_cast<const device uint8_t*>(wu)
+      : reinterpret_cast<const device uint8_t*>(w))
+      + w_row_idx * ROW_BYTES + size_t(w_half) * size_t({bits * 4}u);
+  const device {out_t}* sc_ptr = ((is_up != 0u) ? scales_u : scales) + w_row_idx * size_t(NG);
+  const device {out_t}* bi_ptr = ((is_up != 0u) ? biases_u : biases) + w_row_idx * size_t(NG);
+
+  const auto load_w = [&](uint32_t ki, uint32_t buf_idx) {{
+    if (!loads) return;
+    const uint32_t k0 = ki * 64u;
+    threadgroup int8_t* dst = &w_buf[buf_idx][w_r * 64u + w_half * 32u];
+    {w_unpack}
+    {sc_load}
   }};
-  threadgroup TgMem tg;
 
-  if (lid < 32u) {{
-    tg.tok_ids[lid] = (int(lid) < tile_rows) ? row_map[row0 + int(lid)] : 0u;
-  }}
+  load_w(0u, 0u);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  constexpr auto mm_desc = mpp::tensor_ops::matmul2d_descriptor(
-      16, 16, 32, false, true, false,
-      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-  mpp::tensor_ops::matmul2d<mm_desc, execution_simdgroup> mm;
+  const int ly = int(((lane >> 1u) & 3u) | ((lane >> 2u) & 4u));
+  const int lx = int(((lane & 1u) | ((lane >> 2u) & 2u)) * 4u);
+  const int sg_r0 = int(sg * 16u);
+  const bool sg_live = sg_r0 < tile_rows;
+  const bool r0_ok = (sg_r0 + ly) < tile_rows;
+  const bool r1_ok = (sg_r0 + ly + 8) < tile_rows;
+  const uint32_t tok0 = r0_ok ? row_map[row0 + sg_r0 + ly] : 0u;
+  const uint32_t tok1 = r1_ok ? row_map[row0 + sg_r0 + ly + 8] : 0u;
+  const device int8_t* qa0 = qa + uint64_t(tok0) * uint64_t(KD) + uint64_t(lx);
+  const device int8_t* qa1 = qa + uint64_t(tok1) * uint64_t(KD) + uint64_t(lx);
+  const device float* sa0 = sa + uint64_t(tok0) * uint64_t(NG);
+  const device float* sa1 = sa + uint64_t(tok1) * uint64_t(NG);
+  const device int32_t* ra0 = ra + uint64_t(tok0) * uint64_t(NG);
+  const device int32_t* ra1 = ra + uint64_t(tok1) * uint64_t(NG);
 
-  auto tA = tensor<threadgroup int8_t, extents<int, 64, 16>, tensor_inline>(
-      &tg.a[rg * 16u * 64u], extents<int, 64, 16>());
-  auto tBg = tensor<threadgroup int8_t, extents<int, 64, 16>, tensor_inline>(
-      &tg.w[cg * 32u * 64u], extents<int, 64, 16>());
-  auto tBu = tensor<threadgroup int8_t, extents<int, 64, 16>, tensor_inline>(
-      &tg.w[(cg * 32u + 16u) * 64u], extents<int, 64, 16>());
-  auto sA_lo = tA.slice<32, 16>(0, 0);
-  auto sA_hi = tA.slice<32, 16>(32, 0);
-  auto sBg_lo = tBg.slice<32, 16>(0, 0);
-  auto sBg_hi = tBg.slice<32, 16>(32, 0);
-  auto sBu_lo = tBu.slice<32, 16>(0, 0);
-  auto sBu_hi = tBu.slice<32, 16>(32, 0);
-  auto ct_g = mm.get_destination_cooperative_tensor<decltype(sA_lo), decltype(sBg_lo), int32_t>();
-  auto ct_u = mm.get_destination_cooperative_tensor<decltype(sA_lo), decltype(sBu_lo), int32_t>();
+  constexpr auto d_set = mpp::tensor_ops::matmul2d_descriptor(
+      16, 32, 32, false, true, true,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+  constexpr auto d_acc = mpp::tensor_ops::matmul2d_descriptor(
+      16, 32, 32, false, true, true,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<d_set, execution_simdgroup> mm_set;
+  mpp::tensor_ops::matmul2d<d_acc, execution_simdgroup> mm_acc;
+
+  auto ct_a = mm_set.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+  auto tW_d = tensor<threadgroup int8_t, extents<int, 32, 32>, tensor_inline>(
+      &w_buf[0][0], extents<int, 32, 32>());
+  auto ct_g = mm_set.get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(ct_a)>, decltype(tW_d), int32_t>();
+  auto ct_u = ct_g;
+
+  const auto ld_a = [&](uint32_t k_off) {{
+    const char4 v0l = r0_ok ? as_type<char4>(*reinterpret_cast<const device uint32_t*>(qa0 + k_off)) : char4(0);
+    const char4 v1l = r1_ok ? as_type<char4>(*reinterpret_cast<const device uint32_t*>(qa1 + k_off)) : char4(0);
+    const char4 v0h = r0_ok ? as_type<char4>(*reinterpret_cast<const device uint32_t*>(qa0 + k_off + 16u)) : char4(0);
+    const char4 v1h = r1_ok ? as_type<char4>(*reinterpret_cast<const device uint32_t*>(qa1 + k_off + 16u)) : char4(0);
+    ct_a[0] = v0l.x; ct_a[1] = v0l.y; ct_a[2] = v0l.z; ct_a[3] = v0l.w;
+    ct_a[4] = v1l.x; ct_a[5] = v1l.y; ct_a[6] = v1l.z; ct_a[7] = v1l.w;
+    ct_a[8] = v0h.x; ct_a[9] = v0h.y; ct_a[10] = v0h.z; ct_a[11] = v0h.w;
+    ct_a[12] = v1h.x; ct_a[13] = v1h.y; ct_a[14] = v1h.z; ct_a[15] = v1h.w;
+  }};
 
   float acc_g[16];
   float acc_u[16];
   #pragma unroll
-  for (uint16_t i = 0u; i < 16u; ++i) {{
+  for (int i = 0; i < 16; ++i) {{
     acc_g[i] = 0.0f;
     acc_u[i] = 0.0f;
   }}
 
-  const uint32_t w_r = lid >> 1u;     // 0..63
-  const uint32_t half_r = lid & 1u;   // 0..1 (32 values each)
-  const uint32_t w_cg = w_r >> 5u;
-  const uint32_t w_is_up = (w_r >> 4u) & 1u;
-  const uint32_t w_cloc = w_r & 15u;
-  const size_t w_col = size_t(ct) * 32u + size_t(w_cg * 16u + w_cloc);
-  const device uint8_t* w_row_ptr = (w_is_up != 0u)
-      ? (reinterpret_cast<const device uint8_t*>(wu)
-         + (size_t(expert) * size_t(UD) + size_t(UOFF) + w_col) * ROW_BYTES)
-      : (reinterpret_cast<const device uint8_t*>(w)
-         + (size_t(expert) * size_t(ND) + w_col) * ROW_BYTES);
-  threadgroup int8_t* wdst = &tg.w[w_r * 64u + half_r * 32u];
-
-  const uint32_t a_r = lid >> 2u;     // 0..31
-  const uint32_t a_c = (lid & 3u) * 16u;
-  const bool a_live = int(a_r) < tile_rows;
-  const device int8_t* a_row_ptr = qa + uint64_t(tg.tok_ids[a_r]) * uint64_t(KD) + uint64_t(a_c);
-  threadgroup uint4* a_dst = reinterpret_cast<threadgroup uint4*>(&tg.a[a_r * 64u + a_c]);
-
-  for (uint32_t k0 = 0u; k0 < uint32_t(KD); k0 += 64u) {{
-    *a_dst = a_live
-        ? *reinterpret_cast<const device uint4*>(a_row_ptr + k0)
-        : uint4(0u);
-    {{
-      {w_unpack}
+  for (uint32_t ki = 0u; ki < K_IT; ++ki) {{
+    const uint32_t cur = ki & 1u;
+    const uint32_t k0 = ki * 64u;
+    if (ki + 1u < K_IT) {{
+      load_w(ki + 1u, cur ^ 1u);
     }}
-    {k_body}
+    if (sg_live) {{
+      auto tWg = tensor<threadgroup int8_t, extents<int, 64, 32>, tensor_inline>(
+          &w_buf[cur][0], extents<int, 64, 32>());
+      auto tWu = tensor<threadgroup int8_t, extents<int, 64, 32>, tensor_inline>(
+          &w_buf[cur][32 * 64], extents<int, 64, 32>());
+      auto wg0 = tWg.slice<32, 32>(0, 0);
+      auto wu0 = tWu.slice<32, 32>(0, 0);
+      auto wg1 = tWg.slice<32, 32>(32, 0);
+      auto wu1 = tWu.slice<32, 32>(32, 0);
+      {k_body}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }}
 
-  const int sg_rows = clamp(tile_rows - int(rg * 16u), 0, 16);
-  if (sg_rows > 0) {{
-    device {out_t}* out_base = y
-        + size_t(row0 + int(rg * 16u)) * size_t(OUTC)
-        + size_t(ct) * 32u + size_t(cg * 16u);
+  if (r0_ok) {{
+    device {out_t}* op = y + size_t(row0 + sg_r0 + ly) * size_t(OUTC) + size_t(ct) * 32u + size_t(lx);
+    float4 v0, v1;
     #pragma unroll
-    for (uint16_t i = 0u; i < ct_g.get_capacity(); ++i) {{
-      if (ct_g.is_valid_element(i)) {{
-        const auto coord = ct_g.get_multidimensional_index(i);
-        const int lc = int(coord[0]);
-        const int lr = int(coord[1]);
-        if (lr < sg_rows) {{
-          const float gv = acc_g[i];
-          const float uv = acc_u[i];
-          const float act = gv / (1.0f + metal::exp(-gv));
-          out_base[size_t(lr) * size_t(OUTC) + size_t(lc)] = {out_t}(act * uv);
-        }}
-      }}
+    for (int c = 0; c < 4; ++c) {{
+      const float g0 = acc_g[c], u0 = acc_u[c];
+      const float g1 = acc_g[8 + c], u1 = acc_u[8 + c];
+      v0[c] = (g0 / (1.0f + metal::exp(-g0))) * u0;
+      v1[c] = (g1 / (1.0f + metal::exp(-g1))) * u1;
     }}
+    *reinterpret_cast<device vec<{out_t}, 4>*>(op) = vec<{out_t}, 4>(v0);
+    *reinterpret_cast<device vec<{out_t}, 4>*>(op + 16) = vec<{out_t}, 4>(v1);
+  }}
+  if (r1_ok) {{
+    device {out_t}* op = y + size_t(row0 + sg_r0 + ly + 8) * size_t(OUTC) + size_t(ct) * 32u + size_t(lx);
+    float4 v0, v1;
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {{
+      const float g0 = acc_g[4 + c], u0 = acc_u[4 + c];
+      const float g1 = acc_g[12 + c], u1 = acc_u[12 + c];
+      v0[c] = (g0 / (1.0f + metal::exp(-g0))) * u0;
+      v1[c] = (g1 / (1.0f + metal::exp(-g1))) * u1;
+    }}
+    *reinterpret_cast<device vec<{out_t}, 4>*>(op) = vec<{out_t}, 4>(v0);
+    *reinterpret_cast<device vec<{out_t}, 4>*>(op + 16) = vec<{out_t}, 4>(v1);
   }}
 """
     dt_tag = "bf16" if is_bf16 else "fp16"
     return mx.fast.metal_kernel(
-        name=f"mtplx_prefill_moe_a8_gu_{dt_tag}_b{bits}_g{gs}",
+        name=f"mtplx_prefill_moe_a8_gu_{dt_tag}_b{bits}_g{gs}_r{int(rg)}",
         input_names=[
             "qa", "sa", "ra",
             "w", "scales", "biases",
@@ -2391,7 +2730,7 @@ def _moe_a8_gate_up_kernel(dtype: mx.Dtype, bits: int, gs: int):
             "tile_start", "row_start", "row_map",
         ],
         output_names=["y"],
-        header=_v3_preamble(use_mpp=True, dtype=dtype),
+        header="#include <metal_stdlib>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace metal;\n",
         source=src,
         ensure_row_contiguous=True,
     )
@@ -2433,11 +2772,17 @@ def gate_up_a8_applies(
         return False
     if row_map is None or row_map.ndim != 1 or row_map.dtype != mx.uint32:
         return False
-    rows = int(idx.shape[0])
-    floor = moe_a8_min_rows() if min_rows_override is None else int(min_rows_override)
-    if rows < floor or int(row_map.shape[0]) != rows:
-        return False
     if w.ndim != 3 or w.dtype != mx.uint32:
+        return False
+    rows = int(idx.shape[0])
+    experts = int(w.shape[0])
+    if min_rows_override is not None:
+        floor = int(min_rows_override)
+    elif (os.environ.get(ENV_SMODE_MOE_A8_MIN_ROWS) or "").strip():
+        floor = moe_a8_min_rows()
+    else:
+        floor = max(moe_a8_min_rows(), _A8_MIN_ROUTES_PER_EXPERT * experts)
+    if rows < floor or int(row_map.shape[0]) != rows:
         return False
     n = int(w.shape[1])
     k_bits = int(w.shape[2]) * 32
@@ -2505,8 +2850,11 @@ def gate_up_a8(
         wu, su, bu = up
         up_rows, up_offset, out_cols = int(wu.shape[1]), 0, n
     qa, sa, ra = quantize_tokens_a8(tokens, group_size=gs)
-    tile_start, row_start = _schedule(idx, experts, _A8_BM)
-    tiles = (rows + _A8_BM - 1) // _A8_BM + experts
+    rg = 6 if (experts > 0 and rows >= 48 * experts) else 4
+    bm = 16 * rg
+    threads = 32 * rg
+    tile_start, row_start = _schedule(idx, experts, bm)
+    tiles = (rows + bm - 1) // bm + experts
     cols = out_cols // (_A8_BN // 2)
     # Default-ON one-expert view binding inside S-Mode A8 prefill (when validation off)
     # avoids MLX splitting command buffers at the 50 MB buffer-accountant cap.
@@ -2517,7 +2865,7 @@ def gate_up_a8(
         if wu is w
         else one_expert_view_if_aliased(wu, force=use_view)
     )
-    kern = _moe_a8_gate_up_kernel(tokens.dtype, b, gs)
+    kern = _moe_a8_gate_up_kernel(tokens.dtype, b, gs, rg=rg)
     (y,) = kern(
         inputs=[qa, sa, ra, w_bind, scales, biases, wu_bind, su, bu, tile_start, row_start, row_map],
         template=[
@@ -2528,8 +2876,8 @@ def gate_up_a8(
             ("OUTC", out_cols),
             ("ED", experts),
         ],
-        grid=(cols * _A8_THREADS, tiles, 1),
-        threadgroup=(_A8_THREADS, 1, 1),
+        grid=(cols * threads, tiles, 1),
+        threadgroup=(threads, 1, 1),
         output_shapes=[(rows, out_cols)],
         output_dtypes=[tokens.dtype],
     )

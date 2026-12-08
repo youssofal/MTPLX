@@ -42,9 +42,10 @@ from __future__ import annotations
 
 import os
 import sys
-from functools import lru_cache
+from functools import lru_cache, partial
 
 import mlx.core as mx
+import mlx.nn as nn
 
 ENV = "MTPLX_GDN_WIDE_RECURRENCE"
 
@@ -71,6 +72,7 @@ _SUPPORTED_DTYPES = (mx.bfloat16, mx.float16, mx.float32)
 
 _STATS: dict[str, int] = {
     "calls": 0,
+    "wy_calls": 0,
     "checks": 0,
     "check_failures": 0,
     "fallbacks": 0,
@@ -327,7 +329,7 @@ def _check(key: tuple, q, k, v, g, beta, state) -> bool:
     return True
 
 
-def recurrence(q, k, v, g, beta, state, mask=None):
+def recurrence(q, k, v, g, beta, state, mask=None, *, _allow_wy: bool = True):
     """``(y, state)`` of the gated delta recurrence, or ``None`` when the stock
     kernel must run (switch off, another phase, shape or device, a mask, a
     failed first-use check, or an unchecked call inside a compiled step).
@@ -339,6 +341,17 @@ def recurrence(q, k, v, g, beta, state, mask=None):
 
     if not enabled() or not _prefill_forward():
         return None
+    if _allow_wy and mask is None and state is not None and isinstance(q, mx.array) and q.ndim == 4:
+        from mtplx.kernels import gdn_chunked_wy_nax
+
+        if int(q.shape[1]) >= gdn_chunked_wy_nax.MIN_ROWS and gdn_chunked_wy_nax.enabled():
+            wy_served = gdn_chunked_wy_nax.try_chunked_wy_nax(
+                q, k, v, beta, g, state, is_log_g=False
+            )
+            if wy_served is not None:
+                _STATS["calls"] += 1
+                _STATS["wy_calls"] += 1
+                return wy_served
     if not _applies(q, k, v, g, beta, state, mask):
         return None
     key = (
@@ -406,10 +419,22 @@ def serve_stock_hybrid_experts(model) -> dict:
     return {"served": True, "already": False, "layers": len(recurrent), "enabled": enabled()}
 
 
+@partial(mx.compile, shapeless=True)
+def _compute_log_g(A_log: mx.array, a: mx.array, dt_bias: mx.array) -> mx.array:
+    return -mx.exp(A_log.astype(mx.float32)) * nn.softplus(a + dt_bias)
+
+
 def gated_delta_update(q, k, v, a, b, A_log, dt_bias, state=None, mask=None, use_kernel=True):
     """mlx-lm's ``gated_delta_update``, the recurrence served here when it
     applies.  The gates are computed as mlx-lm computes them, and every call
-    this kernel does not take goes to mlx-lm's own function unchanged."""
+    this kernel does not take goes to mlx-lm's own function unchanged.
+
+    On Apple10+ tensor-unit GPUs (``nax_available()``) with ``T >= 256``,
+    dispatches :mod:`mtplx.kernels.gdn_chunked_wy_nax` directly with log-space
+    decay gates (skipping an ``exp -> log`` round-trip) and falls back to the
+    32-column sequential recurrence (128 <= T < 256 or ineligible geometry) or
+    mlx-lm's stock kernel.
+    """
 
     from mlx_lm.models import gated_delta as stock
 
@@ -418,7 +443,33 @@ def gated_delta_update(q, k, v, a, b, A_log, dt_bias, state=None, mask=None, use
             batch, _, _, key_dim = (int(x) for x in q.shape)
             value_heads, value_dim = (int(x) for x in v.shape[-2:])
             state = mx.zeros((batch, value_heads, value_dim, key_dim), dtype=mx.float32)
-        served = recurrence(q, k, v, stock.compute_g(A_log, a, dt_bias), mx.sigmoid(b), state, None)
+        if isinstance(q, mx.array) and q.ndim == 4:
+            from mtplx.kernels import gdn_chunked_wy_nax
+
+            if int(q.shape[1]) >= gdn_chunked_wy_nax.MIN_ROWS and gdn_chunked_wy_nax.enabled():
+                wy_served = gdn_chunked_wy_nax.try_chunked_wy_nax(
+                    q,
+                    k,
+                    v,
+                    mx.sigmoid(b),
+                    _compute_log_g(A_log, a, dt_bias),
+                    state,
+                    is_log_g=True,
+                )
+                if wy_served is not None:
+                    _STATS["calls"] += 1
+                    _STATS["wy_calls"] += 1
+                    return wy_served
+        served = recurrence(
+            q,
+            k,
+            v,
+            stock.compute_g(A_log, a, dt_bias),
+            mx.sigmoid(b),
+            state,
+            None,
+            _allow_wy=False,
+        )
         if served is not None:
             return served
     return stock.gated_delta_update(
