@@ -16,19 +16,32 @@ Architecture (single-SG device-A 128-byte cacheline weight stage):
   ``bfloat`` LSB truncation. On BF16, affine ``q * sc + bi`` is evaluated in
   FP32 FMA (no subnormal scale flush) and clamped to ``[-65504, 65504]`` before
   single-rounding to ``half4`` (zero overflow/NaN on extreme synthetic weights).
-- Default ``stage_k=128`` (when ``K % 128 == 0`` and ``BN <= 64``) issues full
-  128-byte aligned cacheline nontemporal weight bursts (``s2x32``, 64 threads,
-  16 KiB single-buffered TG SRAM, 8 lanes x ``uint4`` per row). Falls back to
-  ``stage_k=64`` for ``K % 128 == 64`` or ``BN == 128`` and supports
-  ``stage_k=32`` double-buffered staging.
+- Default single-launch intra-TG K-split tile ``(1, 32)`` with ``k_sgs=8``,
+  ``stage_k=32`` (``BN=32``, 256 threads, 16 KiB union TG SRAM overlapping weight
+  staging and the 1-shot FP32 epilogue fold, ``w_passes=2`` = 8 prefetch
+  ``uint32`` registers per thread) launches ``>= 64`` threadgroups (``512``
+  simdgroups, ``12.8`` SGs/core on a 40-core M5 Max) on ``4096 -> 2048``
+  ``out_proj/o_proj`` instead of ``32`` TGs / ``64`` SGs (which left 8 of 40
+  cores idle and stalled at ``~146 GB/s`` under serial layer dependencies).
+  The 8 interleaved K-simdgroups read 8 adjacent 32-byte chunks (256 contiguous
+  bytes = 2 full 128-byte cachelines per row) in lockstep.
+- Deep-K skinny projections (``K >= 6144`` and ``K > 2 * N``) and under-wide
+  grids (``N // 32 < gpu_core_count()``, e.g. small widths or ``> 64``-core
+  dual-die GPUs) select ``(1, 16)`` with ``k_sgs=4`` and double-buffered
+  ``stage_k=64`` (``w_bufs=2``, ``BN=16``, 128 threads, 16 KiB union TG SRAM,
+  zero trailing K-loop barrier). Explicit ``stage_k in (32, 64, 128)`` and
+  ``k_sgs in (1, 2, 4, 8)`` remain supported via one parameterized shader.
 - Inner K loop uses ``simdgroup_barrier(mem_flags::mem_threadgroup)`` ONLY
-  (zero ``threadgroup_barrier`` anywhere in the kernel).
+  (zero ``threadgroup_barrier`` inside the K loop; ``k_sgs > 1`` performs one
+  deterministic FP32 reduction epilogue per threadgroup at exit).
 - Overlaps next K-step ``uint4`` weight prefetch (nontemporal via
-  ``__builtin_nontemporal_load`` when ``stage_k >= 64`` to protect L1/L2/SLC
-  residency of hot tensors) with ``matmul2d`` execution; scales and biases stay
+  ``__builtin_nontemporal_load`` whenever cooperative TG row fetch
+  ``stage_k * k_sgs >= 64`` bytes, protecting L1/L2/SLC residency of hot KV
+  cache and activations) with ``matmul2d`` execution; scales and biases stay
   cached to avoid sector amplification.
-- Applies a per-threadgroup golden-ratio K-start offset across trunk column
-  tiles (``N < 65536``) while streaming wide vocabulary heads sequentially.
+- Applies a per-threadgroup golden-ratio K-start offset across both trunk
+  projections and wide vocabulary heads (prevents lockstep DRAM/L2 collision on
+  freshly normalized activation slices).
 - Supports ``bits == 8``, ``mode == "affine"``, ``group_size in (32, 64)``,
   ``dtype in (mx.float16, mx.bfloat16)``, ``M in 1..16`` (``BM = 8`` for
   ``M <= 8``, ``BM = 16`` for ``9 <= M <= 16``), ``K >= 64`` (``K % 64 == 0``),
@@ -43,9 +56,11 @@ Architecture (single-SG device-A 128-byte cacheline weight stage):
 
 from __future__ import annotations
 
+import ctypes
 from dataclasses import dataclass
 from functools import lru_cache
 import os
+import platform
 import re
 import threading
 from typing import Any
@@ -74,6 +89,7 @@ __all__ = [
     "REDUCE_THREADS",
     "SUPPORTED_DTYPES",
     "SUPPORTED_GROUPS",
+    "SUPPORTED_K_SGS",
     "SUPPORTED_SPLIT_K",
     "SUPPORTED_STAGE_K",
     "SUPPORTED_TILES",
@@ -85,10 +101,12 @@ __all__ = [
     "build_reduce_header",
     "build_reduce_source",
     "estimate_tg_bytes",
+    "gpu_core_count",
     "kernel_specs_for_offline_compile",
     "nax_q8_matmul",
     "render_offline_metal_source",
     "reset_stats",
+    "select_k_sgs",
     "select_tile",
     "serves",
     "smode_enabled",
@@ -117,17 +135,19 @@ _DISABLE_TOKENS = frozenset({"0", "false", "no", "off"})
 
 SUPPORTED_GROUPS: tuple[int, ...] = (32, 64)
 SUPPORTED_DTYPES: tuple[mx.Dtype, ...] = (mx.float16, mx.bfloat16)
+SUPPORTED_K_SGS: tuple[int, ...] = (1, 2, 4, 8)
 SUPPORTED_SPLIT_K: tuple[int, ...] = (1, 2, 4)
 SUPPORTED_STAGE_K: tuple[int, ...] = (32, 64, 128)
 
-# Supported (n_sgs, sg_n) geometries: BN = n_sgs * sg_n, threads = n_sgs * 32 <= 256.
+# Supported (n_sgs, sg_n) geometries: BN = n_sgs * sg_n, total threads = n_sgs * k_sgs * 32 <= 256.
 SUPPORTED_TILES: tuple[tuple[int, int], ...] = (
-    (1, 32),  # BN=32,   32 threads (1 SG)
-    (2, 16),  # BN=32,   64 threads (2 SGs)
-    (2, 32),  # BN=64,   64 threads (2 SGs) - primary M5 native 32-col NAX tile
-    (4, 16),  # BN=64,  128 threads (4 SGs) - narrow-tile / high-SG alternative
-    (4, 32),  # BN=128, 128 threads (4 SGs)
-    (8, 16),  # BN=128, 256 threads (8 SGs)
+    (1, 16),  # BN=16,   32 * k_sgs threads (deep-K skinny / >64-core GPU saturation)
+    (1, 32),  # BN=32,   32 * k_sgs threads (primary universal tile, >=64 TGs on N=2048)
+    (2, 16),  # BN=32,   64 * k_sgs threads (narrow-tile BN=32 alternative)
+    (2, 32),  # BN=64,   64 * k_sgs threads (wide single-SG-K alternative)
+    (4, 16),  # BN=64,  128 * k_sgs threads (narrow-tile BN=64 alternative)
+    (4, 32),  # BN=128, 128 * k_sgs threads
+    (8, 16),  # BN=128, 256 * k_sgs threads
 )
 
 # Representative Qwen4-35B-A3B 8-bit affine dense target shapes as (K, N).
@@ -176,6 +196,8 @@ class OfflineKernelSpec:
     sample_m: int
     sample_k: int
     sample_n: int
+    k_sgs: int = 1
+    stage_k: int = DEFAULT_STAGE_K
 
 
 def stats() -> dict[str, int]:
@@ -211,6 +233,99 @@ def _dtype_tag(dtype: Any) -> str:
         if dtype == mx.bfloat16:
             return "bf16"
     raise ValueError(f"nax_q8_matmul: unsupported dtype {dtype!r}; expected float16 or bfloat16")
+
+
+@lru_cache(maxsize=1)
+def gpu_core_count() -> int:
+    """Return physical Apple GPU core count via IOKit (zero Metal device creation)."""
+    if platform.system() == "Darwin":
+        try:
+            cf = ctypes.cdll.LoadLibrary(
+                "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+            )
+            iokit = ctypes.cdll.LoadLibrary(
+                "/System/Library/Frameworks/IOKit.framework/IOKit"
+            )
+            iokit.IOServiceMatching.restype = ctypes.c_void_p
+            iokit.IOServiceMatching.argtypes = [ctypes.c_char_p]
+            iokit.IOServiceGetMatchingServices.restype = ctypes.c_int32
+            iokit.IOServiceGetMatchingServices.argtypes = [
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
+            iokit.IOIteratorNext.restype = ctypes.c_uint32
+            iokit.IOIteratorNext.argtypes = [ctypes.c_uint32]
+            iokit.IOObjectRelease.restype = ctypes.c_int32
+            iokit.IOObjectRelease.argtypes = [ctypes.c_uint32]
+            iokit.IORegistryEntryCreateCFProperty.restype = ctypes.c_void_p
+            iokit.IORegistryEntryCreateCFProperty.argtypes = [
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+            ]
+            cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+            cf.CFStringCreateWithCString.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+                ctypes.c_uint32,
+            ]
+            cf.CFGetTypeID.restype = ctypes.c_ulong
+            cf.CFGetTypeID.argtypes = [ctypes.c_void_p]
+            cf.CFNumberGetTypeID.restype = ctypes.c_ulong
+            cf.CFNumberGetTypeID.argtypes = []
+            cf.CFNumberGetValue.restype = ctypes.c_bool
+            cf.CFNumberGetValue.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_long,
+                ctypes.c_void_p,
+            ]
+            cf.CFRelease.argtypes = [ctypes.c_void_p]
+
+            matching = iokit.IOServiceMatching(b"IOAccelerator")
+            if matching:
+                iterator = ctypes.c_uint32(0)
+                if iokit.IOServiceGetMatchingServices(0, matching, ctypes.byref(iterator)) == 0:
+                    key = cf.CFStringCreateWithCString(None, b"gpu-core-count", 0x08000100)
+                    num_type = cf.CFNumberGetTypeID()
+                    cores = 0
+                    try:
+                        while True:
+                            svc = iokit.IOIteratorNext(iterator)
+                            if not svc:
+                                break
+                            try:
+                                prop = iokit.IORegistryEntryCreateCFProperty(svc, key, None, 0)
+                                if prop:
+                                    try:
+                                        if cf.CFGetTypeID(prop) == num_type:
+                                            val = ctypes.c_int32(0)
+                                            if (
+                                                cf.CFNumberGetValue(prop, 3, ctypes.byref(val))
+                                                and val.value > 0
+                                            ):
+                                                cores = max(cores, int(val.value))
+                                    finally:
+                                        cf.CFRelease(prop)
+                            finally:
+                                iokit.IOObjectRelease(svc)
+                    finally:
+                        cf.CFRelease(key)
+                        iokit.IOObjectRelease(iterator)
+                    if cores > 0:
+                        return cores
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+            pass
+    # Conservative architecture-class fallback when IOKit is unavailable.
+    arch = (nax_detect.gpu_architecture() or "").lower()
+    if arch.endswith("d"):
+        return 80
+    if arch.endswith("s"):
+        return 40
+    if arch.endswith("c") or arch.endswith("p"):
+        return 20
+    return 10
 
 
 def bf16_hardware_supported(architecture: str | None = None) -> bool:
@@ -349,50 +464,110 @@ def wins_smode_fence(
 ) -> bool:
     """Empirical Apple M5 Max S-Mode speed fence vs both stock MLX and qproduct.
 
-    Calibrated via low-jitter batched-CB rotated cold-DRAM A B A B sweeps
-    (FP16 + BF16, ``group_size=64``) across Qwen4-35B-A3B and Flash-Next dense
-    projections plus ``lm_head`` using single-launch ``s2x32`` ``stage_k=128``
-    (128B cacheline bursts) and mixed-precision ``half`` weight staging:
-    - ``M <= 6``: scalar QMV / qproduct wins every shape -> False (no M=4..6 reg).
-    - ``M in 7..16`` (both FP16 and BF16): wins every ``K % 128 == 0, N % 64 == 0``
-      trunk dense projection (``N >= 2048`` with ``K >= 4096`` or ``N >= 4096``
-      with ``K >= 2048``) and vocab head (``N >= 65536``).
-    - Unaligned ``N % 64 != 0`` (e.g. ``16544``) on BF16 or ``K % 128 != 0``
-      stays on ``9 <= M <= 16`` (``qproduct`` wins ``M=7..8`` on BF16 tail tiles).
+    Calibrated via true-serial cold-DRAM rotated A B A B sweeps (1 dispatch at
+    a time behind a live data dependency, matching 40-layer serving graphs,
+    FP16 + BF16, ``group_size=64``) using single-launch intra-TG K-split
+    ``1x32 k_sgs=8 stage_k=32`` (256B cooperative TG bursts, ``>= 64`` TGs /
+    ``>= 512`` SGs) and ``1x16 k_sgs=4 stage_k=64`` double-buffered (for deep-K
+    skinny projections ``K >= 6144, K > 2 * N``):
+    - ``M <= 5``: scalar QMV / qproduct stays competitive or faster -> False.
+    - ``M in 6..16`` (both FP16 and BF16): wins ``K % 256 == 0, N % 64 == 0``
+      trunk dense projections (``N >= 2048`` with ``K >= 4096`` or ``N >= 4096``
+      with ``K >= 2048``) and vocab heads (``N >= 65536``).
+    - Odd-32 widths (``N % 64 == 32``, e.g. ``16544``): ``BN=32`` aligns every
+      column cleanly with zero tail branching, winning ``M in 7..16`` on both
+      FP16 and BF16 (``M=6`` stays on qproduct for BF16 safety).
+    - Non-256-aligned ``K`` (e.g. ``K % 128 == 64``) stays on ``9 <= M <= 16``.
     """
-    if m < 7 or not serves(m, k, n, bits=bits, group_size=group_size, mode=mode, dtype=dtype):
+    if m < 6 or not serves(m, k, n, bits=bits, group_size=group_size, mode=mode, dtype=dtype):
         return False
     if n >= 65536:
-        return (7 <= m <= 16) if (k % 128) == 0 else (9 <= m <= 16)
+        return (6 <= m <= 16) if (k % 256) == 0 else (9 <= m <= 16)
     if n >= 2048 and (k >= 4096 or (n >= 4096 and k >= 2048)):
-        if (k % 128) != 0:
+        if (k % 256) != 0:
             return 9 <= m <= 16
-        if dtype == mx.bfloat16 and (n % 64) != 0:
-            return 9 <= m <= 16
-        return 7 <= m <= 16
+        if (n % 64) != 0:
+            return 7 <= m <= 16
+        return 6 <= m <= 16
     return False
 
 
-def _w_buf_count(n_sgs: int, sg_n: int, stage_k: int) -> int:
-    """Return number of per-SG threadgroup weight buffers (stays <= 24 KiB)."""
+def _w_buf_count(n_sgs: int, sg_n: int, stage_k: int, *, k_sgs: int = 1) -> int:
+    """Return number of per-SG threadgroup weight buffers (stays <= 16 KiB)."""
+    total_bn = n_sgs * k_sgs * sg_n
     if stage_k == 32:
-        return 2
+        return 2 if total_bn <= 128 else 1
     if stage_k == 64:
-        return 2 if (n_sgs * sg_n <= 64) else 1
+        return 2 if total_bn <= 64 else 1
     return 1
 
 
-def _auto_stage_k(k: int, *, bn: int = 64) -> int:
-    """Return optimal ``stage_k`` for inner dimension ``k`` and tile width ``bn``.
+def _is_deep_k_skinny(k: int, n: int, *, cores: int) -> bool:
+    """True when BN=16 double-buffered stage_k=64 outperforms BN=32 k_sgs=8."""
+    return (k >= 6144 and k > 2 * n) or ((n // 32) < cores and k >= 256)
 
-    Uses ``stage_k=128`` (full 128-byte aligned cacheline nontemporal burst,
-    16 KiB single-buffered TG SRAM for ``s2x32``) whenever ``K % 128 == 0`` and
-    ``bn <= 64``; falls back to ``stage_k=64`` for ``K % 128 == 64`` or wider
-    manual tile overrides (``s4x32`` / ``s8x16``).
+
+def _auto_stage_k(
+    k: int,
+    *,
+    bn: int = 32,
+    k_sgs: int = 1,
+    sg_n: int | None = None,
+) -> int:
+    """Return optimal ``stage_k`` for inner dimension ``k`` and tile geometry.
+
+    - ``(1, 16)`` with ``k_sgs > 1`` uses double-buffered ``stage_k=64`` (16 KiB
+      for ``k_sgs=4``, 256B cooperative TG row fetch per step).
+    - ``sg_n == 32`` (or ``bn == 32``) with ``k_sgs > 1`` uses ``stage_k=32``
+      (16 KiB for ``k_sgs=8``, 256B cooperative TG row fetch, ``w_passes=2``).
+    - Legacy single-SG-K (``k_sgs == 1``) keeps ``stage_k=128`` when
+      ``K % 128 == 0`` and ``bn <= 64``, else ``stage_k=64``.
     """
+    if k_sgs > 1:
+        if sg_n == 16 and bn == 16 and (k % 64) == 0:
+            return 64
+        return 32
     if k >= 128 and (k % 128) == 0 and bn <= 64:
         return 128
     return 64
+
+
+def select_k_sgs(
+    k: int,
+    n_sgs: int,
+    sg_n: int,
+    *,
+    stage_k: int = DEFAULT_STAGE_K,
+    split_k: int = 1,
+) -> int:
+    """Return optimal intra-TG K-split factor in ``(1, 2, 4, 8)`` within limits.
+
+    Maximizes active simdgroups per GPU core (single launch, zero reduce
+    dispatch) while keeping ``n_sgs * k_sgs * 32 <= 256``, TG SRAM <= 16 KiB,
+    and at least 1 K-step per simdgroup inside each ``split_k`` slice.
+    """
+    if not _is_strict_int(k) or k < MIN_K or (k % BK) != 0:
+        raise ValueError(f"Expected k >= 64 and k % 64 == 0; got k={k!r}")
+    if (n_sgs, sg_n) not in SUPPORTED_TILES:
+        raise ValueError(f"Unsupported tile (n_sgs={n_sgs}, sg_n={sg_n})")
+    if not _is_strict_int(stage_k) or stage_k not in SUPPORTED_STAGE_K:
+        raise ValueError(f"Unsupported stage_k={stage_k!r}; expected one of {SUPPORTED_STAGE_K}")
+    if not _is_strict_int(split_k) or split_k not in SUPPORTED_SPLIT_K:
+        raise ValueError(f"Unsupported split_k={split_k!r}; expected one of {SUPPORTED_SPLIT_K}")
+
+    k_blocks = k // BK
+    kb_per_sk = max(1, (k_blocks + split_k - 1) // split_k)
+    steps_per_sk = (kb_per_sk * BK) // stage_k
+    max_by_threads = (MAX_THREADS_PER_TG // 32) // n_sgs
+    max_by_sram = (16 * 1024) // (n_sgs * sg_n * stage_k * 2)
+    cap = min(8, max_by_threads, max_by_sram, max(1, steps_per_sk))
+    if n_sgs == 1 and sg_n == 16 and stage_k == 64:
+        # Keep w_bufs=2 double-buffered (4 * 2 * 16 * 64 * 2 = 16 KiB).
+        cap = min(cap, 4)
+    for cand in (8, 4, 2, 1):
+        if cand <= cap:
+            return cand
+    return 1
 
 
 def estimate_tg_bytes(
@@ -401,15 +576,15 @@ def estimate_tg_bytes(
     sg_n: int,
     *,
     stage_k: int = DEFAULT_STAGE_K,
+    k_sgs: int = 1,
 ) -> int:
-    """Return exact byte size of ``struct alignas(16) TgMem`` for a tile geometry.
+    """Return exact byte size of ``TgMem`` for a tile geometry and ``k_sgs``.
 
-    Device-A direct tensor layout eliminates threadgroup ``x`` staging entirely:
-    ``half w[n_sgs][w_bufs][sg_n * stage_k]`` (2 bytes/element):
-    - ``stage_k=32`` (``w_bufs=2``): ``128 * bn`` B (4 / 8 / 16 KiB).
-    - ``stage_k=64`` (``w_bufs=2`` for ``bn <= 64``, else ``1``): 8 / 16 / 16 KiB.
-    - ``stage_k=128`` (``w_bufs=1``): ``256 * bn`` B (8 KiB for ``bn=32``,
-      16 KiB for ``bn=64``; ``bn=128`` is 32 KiB > 24 KiB ceiling).
+    Device-A direct tensor layout eliminates threadgroup ``x`` staging entirely.
+    For ``k_sgs == 1``, ``struct alignas(16) TgMem`` holds only
+    ``half w[n_sgs][w_bufs][sg_n * stage_k]``. For ``k_sgs > 1``,
+    ``union alignas(16) TgMem`` overlaps ``w`` with the 1-shot FP32 epilogue
+    reduction scratch ``float red[n_sgs][k_sgs][bm * sg_n]`` (zero extra SRAM).
     """
     if bm not in (8, 16):
         raise ValueError(f"Unsupported bm={bm}; expected 8 or 16")
@@ -417,8 +592,15 @@ def estimate_tg_bytes(
         raise ValueError(f"Unsupported (n_sgs, sg_n)=({n_sgs}, {sg_n})")
     if not _is_strict_int(stage_k) or stage_k not in SUPPORTED_STAGE_K:
         raise ValueError(f"Unsupported stage_k={stage_k!r}; expected one of {SUPPORTED_STAGE_K}")
-    w_bufs = _w_buf_count(n_sgs, sg_n, stage_k)
-    return n_sgs * w_bufs * sg_n * stage_k * 2
+    if not _is_strict_int(k_sgs) or k_sgs not in SUPPORTED_K_SGS:
+        raise ValueError(f"Unsupported k_sgs={k_sgs!r}; expected one of {SUPPORTED_K_SGS}")
+    tot_sgs = n_sgs * k_sgs
+    w_bufs = _w_buf_count(n_sgs, sg_n, stage_k, k_sgs=k_sgs)
+    w_bytes = tot_sgs * w_bufs * sg_n * stage_k * 2
+    if k_sgs == 1:
+        return w_bytes
+    red_bytes = tot_sgs * bm * sg_n * 4
+    return max(w_bytes, red_bytes)
 
 
 def select_tile(
@@ -430,21 +612,27 @@ def select_tile(
     narrow_tiles: bool | None = None,
     target_min_tgs: int = DEFAULT_TARGET_MIN_TGS,
     stage_k: int = DEFAULT_STAGE_K,
+    gpu_cores: int | None = None,
 ) -> tuple[int, int, int, int]:
     """Select ``(bm, n_sgs, sg_n, split_k)`` for ``M in 1..16``.
 
-    Design rationale:
+    Design rationale (true-serial M5 Max calibration, scales across GPU core counts):
     - ``bm = 8`` for ``1 <= M <= 8`` and ``bm = 16`` for ``9 <= M <= 16``, so
       ``gy == 1`` always and every weight byte is read **once** across all ``M``
       rows (and partitioned disjointly across K when ``split_k > 1``).
-    - Default M5 NAX tile ``(2, 32)`` (``BN = 64``, 64 threads, 16 KiB at
-      ``stage_k=128``) divides every Qwen4-35B dense width cleanly
-      (``2048..12352``, ``65536``, ``248320``) so ``kAlignedN == true`` and
-      supports full 128-byte cacheline weight bursts in a single launch
-      (``split_k = 1`` by default, avoiding extra FP32 partial-reduction launches).
+    - Default tile ``(1, 32)`` (``BN = 32``) launches ``>= 64`` threadgroups on
+      ``N = 2048`` (saturating all 40 cores on M5 Max, 32 on M5 Max bin, 16-20
+      on M5 Pro, 10 on M5) and divides every supported width (``N % 32 == 0``,
+      including ``16544``) cleanly so ``kAlignedN == true`` everywhere. Paired
+      with ``k_sgs = 8, stage_k = 32`` (256 threads, 16 KiB union TG SRAM), it
+      reaches ``512`` active SGs on ``4096 -> 2048`` in a single Metal launch.
+    - Deep-K skinny projections (``K >= 6144`` and ``K > 2 * N``, e.g.
+      ``6144 -> 2560``) and widths with ``N // 32 < gpu_cores`` (e.g. small
+      ``N`` or ``> 64``-core dual-die GPUs) select ``(1, 16)`` (``BN = 16``,
+      doubling TG count; paired with double-buffered ``k_sgs = 4, stage_k = 64``).
     - Guarantees ``threads <= 256 < 704`` and ``estimate_tg_bytes <= 24 KiB``.
     """
-    _ = target_min_tgs  # Kept for signature stability; single-launch wins on all target widths.
+    _ = target_min_tgs  # Kept for signature stability; single-launch intra-TG K-split wins.
     if not (_is_strict_int(m) and _is_strict_int(k) and _is_strict_int(n)):
         raise ValueError(f"Expected integer m, k, n; got m={m!r}, k={k!r}, n={n!r}")
     if not (MIN_ROWS <= m <= MAX_ROWS):
@@ -456,11 +644,14 @@ def select_tile(
 
     bm = 8 if m <= 8 else 16
     use_narrow = _narrow_tile_available() if narrow_tiles is None else bool(narrow_tiles)
+    cores = gpu_core_count() if gpu_cores is None else max(1, int(gpu_cores))
 
-    if n < 64 or n <= 1024:
-        n_sgs, sg_n = (2, 16) if (bm == 8 and use_narrow) else (1, 32)
+    if _is_deep_k_skinny(k, n, cores=cores):
+        n_sgs, sg_n = (1, 16)
+    elif bm == 8 and use_narrow:
+        n_sgs, sg_n = (2, 16)
     else:
-        n_sgs, sg_n = (4, 16) if (bm == 8 and use_narrow) else (2, 32)
+        n_sgs, sg_n = (1, 32)
 
     if split_k is None:
         eff_sk = 1
@@ -629,6 +820,7 @@ def _validate_kernel_params(
     sg_n: int,
     split_k: int,
     stage_k: int = DEFAULT_STAGE_K,
+    k_sgs: int = 1,
 ) -> tuple[str, int, int, int, int]:
     io_t = _metal_type(dtype)
     if not _is_strict_int(group_size) or group_size not in SUPPORTED_GROUPS:
@@ -641,10 +833,12 @@ def _validate_kernel_params(
         raise ValueError(f"Unsupported split_k={split_k!r}; expected one of {SUPPORTED_SPLIT_K}")
     if not _is_strict_int(stage_k) or stage_k not in SUPPORTED_STAGE_K:
         raise ValueError(f"Unsupported stage_k={stage_k!r}; expected one of {SUPPORTED_STAGE_K}")
+    if not _is_strict_int(k_sgs) or k_sgs not in SUPPORTED_K_SGS:
+        raise ValueError(f"Unsupported k_sgs={k_sgs!r}; expected one of {SUPPORTED_K_SGS}")
     bn = n_sgs * sg_n
-    threads = n_sgs * 32
-    w_bufs = _w_buf_count(n_sgs, sg_n, stage_k)
-    tg_bytes = estimate_tg_bytes(bm, n_sgs, sg_n, stage_k=stage_k)
+    threads = n_sgs * k_sgs * 32
+    w_bufs = _w_buf_count(n_sgs, sg_n, stage_k, k_sgs=k_sgs)
+    tg_bytes = estimate_tg_bytes(bm, n_sgs, sg_n, stage_k=stage_k, k_sgs=k_sgs)
     if threads > MAX_THREADS_PER_TG or threads >= M1_THREAD_CEILING:
         raise ValueError(f"Thread count {threads} exceeds ceiling")
     if tg_bytes > MAX_TG_BYTES:
@@ -662,6 +856,7 @@ def build_metal_source(
     split_k: int = 1,
     stage_k: int = DEFAULT_STAGE_K,
     k_spread: bool = True,
+    k_sgs: int = 1,
 ) -> str:
     """Build the Metal 4.0 NAX ``matmul2d`` kernel body for 8-bit affine projections.
 
@@ -670,11 +865,16 @@ def build_metal_source(
     Each simdgroup streams activations ``x`` directly from a device tensor slice
     (native ``half`` or ``bfloat``), stages dequantized weights in ``half``
     (preserving all 8 bits of normal Q8 affine codes via ``dv_b16_tg_f16_f32``
-    on BF16), and synchronizes solely with ``simdgroup_barrier``.
+    on BF16), and uses ``simdgroup_barrier`` solely inside the K loop. When
+    ``k_sgs > 1``, ``k_sgs`` simdgroups per column tile read interleaved adjacent
+    K steps cooperatively (256B = 2 full cachelines per row for ``k_sgs=8,
+    stage_k=32`` or ``k_sgs=4, stage_k=64``) and fold FP32 accumulators once in
+    the epilogue through an overlapped ``union TgMem`` (zero extra SRAM).
     """
     io_t, bn, threads, w_bufs, expected_tg_bytes = _validate_kernel_params(
-        dtype, group_size, bm, n_sgs, sg_n, split_k, stage_k
+        dtype, group_size, bm, n_sgs, sg_n, split_k, stage_k, k_sgs=k_sgs
     )
+    tot_sgs = n_sgs * k_sgs
     zero_lit = "0.0h" if io_t == "half" else "bfloat(0.0f)"
 
     if stage_k == 32:
@@ -689,7 +889,7 @@ def build_metal_source(
         wk_step_u32 = 8  # 32 bytes = 8 uint32 words per K-step
         if group_size == 64:
             g_expr = "((s_var) >> 1u)"
-            reload_sb_cond = "(((s_next) >> 1u) != ((s_cur) >> 1u))"
+            reload_sb_cond = "(((s_next) >> 1u) != ((s_cur) >> 1u))" if k_sgs == 1 else "true"
         else:
             g_expr = "(s_var)"
             reload_sb_cond = "true"
@@ -730,23 +930,16 @@ def build_metal_source(
 
     if split_k == 1:
         k_bounds = (
-            "  const uint32_t step_begin = 0u;\n"
-            f"  const uint32_t step_end = uint32_t(K) >> {step_shift}u;"
-        )
-        out_write = (
-            f"out[uint64_t(gm) * uint64_t(N) + uint64_t(gn)] = {io_t}(ct[i]);"
+            "  const uint32_t sk_begin = 0u;\n"
+            f"  const uint32_t sk_end = uint32_t(K) >> {step_shift}u;"
         )
     elif stage_k == 128:
         k_bounds = (
             "  const uint32_t sk = threadgroup_position_in_grid.z;\n"
             "  constexpr uint32_t TOT_STEPS = uint32_t(K) >> 7u;\n"
             f"  constexpr uint32_t STEPS_PER_SK = (TOT_STEPS + {split_k}u - 1u) / {split_k}u;\n"
-            "  const uint32_t step_begin = min(TOT_STEPS, sk * STEPS_PER_SK);\n"
-            "  const uint32_t step_end = min(TOT_STEPS, (sk + 1u) * STEPS_PER_SK);"
-        )
-        out_write = (
-            "out[uint64_t(sk) * uint64_t(M) * uint64_t(N) "
-            "+ uint64_t(gm) * uint64_t(N) + uint64_t(gn)] = ct[i];"
+            "  const uint32_t sk_begin = min(TOT_STEPS, sk * STEPS_PER_SK);\n"
+            "  const uint32_t sk_end = min(TOT_STEPS, (sk + 1u) * STEPS_PER_SK);"
         )
     else:
         steps_per_blk = BK // stage_k
@@ -754,34 +947,74 @@ def build_metal_source(
             "  const uint32_t sk = threadgroup_position_in_grid.z;\n"
             "  constexpr uint32_t K_BLOCKS = uint32_t(K) / 64u;\n"
             f"  constexpr uint32_t KB_PER_SK = (K_BLOCKS + {split_k}u - 1u) / {split_k}u;\n"
-            f"  const uint32_t step_begin = min(uint32_t(K) >> {step_shift}u, sk * KB_PER_SK * {steps_per_blk}u);\n"
-            f"  const uint32_t step_end = min(uint32_t(K) >> {step_shift}u, (sk + 1u) * KB_PER_SK * {steps_per_blk}u);"
-        )
-        out_write = (
-            "out[uint64_t(sk) * uint64_t(M) * uint64_t(N) "
-            "+ uint64_t(gm) * uint64_t(N) + uint64_t(gn)] = ct[i];"
+            f"  const uint32_t sk_begin = min(uint32_t(K) >> {step_shift}u, sk * KB_PER_SK * {steps_per_blk}u);\n"
+            f"  const uint32_t sk_end = min(uint32_t(K) >> {step_shift}u, (sk + 1u) * KB_PER_SK * {steps_per_blk}u);"
         )
 
-    if k_spread:
-        # Per-threadgroup 16-bit golden-ratio K-start offset: keeps all SGs in
-        # the same TG sharing the same x slice in L1 while spreading distinct
-        # TGs across K (measured 13-20% faster than per-SG spread at M=12..16).
-        if stage_k == 32 and group_size == 64:
+    if n_sgs == 1:
+        sg_col_decl = "  constexpr uint32_t sg_col = 0u;"
+    elif k_sgs == 1:
+        sg_col_decl = "  const uint32_t sg_col = sg;"
+    else:
+        sg_col_decl = f"  const uint32_t sg_col = sg % {n_sgs}u;"
+
+    if k_sgs == 1:
+        sg_k_decl = ""
+        part_init = "  const uint32_t n_steps = sk_end - sk_begin;"
+        if k_spread:
+            if stage_k == 32 and group_size == 64:
+                spread_init = (
+                    "    const uint32_t tile_id = threadgroup_position_in_grid.x;\n"
+                    "    const uint32_t n_pairs = n_steps >> 1u;\n"
+                    "    const uint32_t pair_off = uint32_t("
+                    "(uint64_t((tile_id * 40503u) & 0xFFFFu) * uint64_t(n_pairs)) >> 16u);\n"
+                    "    const uint32_t step_first = sk_begin + (pair_off << 1u);"
+                )
+            else:
+                spread_init = (
+                    "    const uint32_t tile_id = threadgroup_position_in_grid.x;\n"
+                    "    const uint32_t step_first = sk_begin + uint32_t("
+                    "(uint64_t((tile_id * 40503u) & 0xFFFFu) * uint64_t(n_steps)) >> 16u);"
+                )
+        else:
+            spread_init = "    const uint32_t step_first = sk_begin;"
+        idx_init = "    uint32_t s_cur = step_first;"
+        step_next = "      const uint32_t s_next = (s_cur + 1u < sk_end) ? (s_cur + 1u) : sk_begin;"
+        idx_update = "      s_cur = s_next;"
+    else:
+        sg_k_decl = (
+            "  const uint32_t sg_k = sg;\n"
+            if n_sgs == 1
+            else f"  const uint32_t sg_k = sg / {n_sgs}u;\n"
+        )
+        part_init = (
+            "  const uint32_t sk_len = sk_end - sk_begin;\n"
+            f"  const uint32_t n_steps = (sk_len > sg_k) ? ((sk_len - 1u - sg_k) / {k_sgs}u + 1u) : 0u;"
+        )
+        if k_spread:
             spread_init = (
                 "    const uint32_t tile_id = threadgroup_position_in_grid.x;\n"
-                "    const uint32_t n_pairs = n_steps >> 1u;\n"
-                "    const uint32_t pair_off = uint32_t("
-                "(uint64_t((tile_id * 40503u) & 0xFFFFu) * uint64_t(n_pairs)) >> 16u);\n"
-                "    const uint32_t step_first = step_begin + (pair_off << 1u);"
+                "    const uint32_t idx_first = uint32_t("
+                "(uint64_t((tile_id * 40503u) & 0xFFFFu) * uint64_t(n_steps)) >> 16u);\n"
+                f"    const uint32_t step_first = sk_begin + sg_k + idx_first * {k_sgs}u;"
             )
         else:
             spread_init = (
-                "    const uint32_t tile_id = threadgroup_position_in_grid.x;\n"
-                "    const uint32_t step_first = step_begin + uint32_t("
-                "(uint64_t((tile_id * 40503u) & 0xFFFFu) * uint64_t(n_steps)) >> 16u);"
+                "    const uint32_t idx_first = 0u;\n"
+                "    const uint32_t step_first = sk_begin + sg_k;"
             )
-    else:
-        spread_init = "    const uint32_t step_first = step_begin;"
+        idx_init = (
+            "    uint32_t idx_cur = idx_first;\n"
+            "    uint32_t s_cur = step_first;"
+        )
+        step_next = (
+            "      const uint32_t idx_next = (idx_cur + 1u < n_steps) ? (idx_cur + 1u) : 0u;\n"
+            f"      const uint32_t s_next = sk_begin + sg_k + idx_next * {k_sgs}u;"
+        )
+        idx_update = (
+            "      idx_cur = idx_next;\n"
+            "      s_cur = s_next;"
+        )
 
     def _emit_prefetch_w(step_var: str, indent: str, *, conditional_sb: bool) -> str:
         ge = g_expr.replace("s_var", step_var)
@@ -856,7 +1089,7 @@ def build_metal_source(
             f"        &tg.w[sg][1][r_local * {stage_k}u + q_idx * 16u]);"
         )
         loop_body = (
-            "    uint32_t s_cur = step_first;\n"
+            f"{idx_init}\n"
             "    uint32_t buf = 0u;\n"
             "    for (uint32_t walked = 0u; walked < n_steps; ++walked) {\n"
             "      threadgroup uint4* wd4 = (buf == 0u) ? wd4_0 : wd4_1;\n"
@@ -865,7 +1098,7 @@ def build_metal_source(
             f"        q8_unpack_16(pw[p], psc[p], pbi[p], wd4 + p * {wd4_stride_u4}u);\n"
             "      }\n"
             "      simdgroup_barrier(mem_flags::mem_threadgroup);\n"
-            "      const uint32_t s_next = (s_cur + 1u < step_end) ? (s_cur + 1u) : step_begin;\n"
+            f"{step_next}\n"
             "      const bool has_next = (walked + 1u < n_steps);\n"
             "      if (has_next) {\n"
             f"{nxt_w}\n"
@@ -877,7 +1110,7 @@ def build_metal_source(
             "        mm.run(a_sl, tB1, ct);\n"
             "      }\n"
             "      buf ^= 1u;\n"
-            "      s_cur = s_next;\n"
+            f"{idx_update}\n"
             "    }"
         )
     else:
@@ -890,14 +1123,14 @@ def build_metal_source(
             f"        &tg.w[sg][0][r_local * {stage_k}u + q_idx * 16u]);"
         )
         loop_body = (
-            "    uint32_t s_cur = step_first;\n"
+            f"{idx_init}\n"
             "    for (uint32_t walked = 0u; walked < n_steps; ++walked) {\n"
             "      #pragma clang loop unroll(full)\n"
             f"      for (uint32_t p = 0u; p < {w_passes}u; ++p) {{\n"
             f"        q8_unpack_16(pw[p], psc[p], pbi[p], wd4_0 + p * {wd4_stride_u4}u);\n"
             "      }\n"
             "      simdgroup_barrier(mem_flags::mem_threadgroup);\n"
-            "      const uint32_t s_next = (s_cur + 1u < step_end) ? (s_cur + 1u) : step_begin;\n"
+            f"{step_next}\n"
             "      const bool has_next = (walked + 1u < n_steps);\n"
             "      if (has_next) {\n"
             f"{nxt_w}\n"
@@ -907,8 +1140,82 @@ def build_metal_source(
             "      if (has_next) {\n"
             "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
             "      }\n"
-            "      s_cur = s_next;\n"
+            f"{idx_update}\n"
             "    }"
+        )
+
+    if k_sgs == 1:
+        tg_decl = (
+            "  struct alignas(16) TgMem {\n"
+            f"    half w[{tot_sgs}][{w_bufs}][{sg_n * stage_k}];\n"
+            "  };"
+        )
+        out_write = (
+            f"out[uint64_t(gm) * uint64_t(N) + uint64_t(gn)] = {io_t}(ct[i]);"
+            if split_k == 1
+            else (
+                "out[uint64_t(sk) * uint64_t(M) * uint64_t(N) "
+                "+ uint64_t(gm) * uint64_t(N) + uint64_t(gn)] = ct[i];"
+            )
+        )
+        epilogue = (
+            "  #pragma clang loop unroll(full)\n"
+            "  for (uint16_t i = 0u; i < ct.get_capacity(); ++i) {\n"
+            "    if (ct.is_valid_element(i)) {\n"
+            "      const auto coord = ct.get_multidimensional_index(i);\n"
+            f"      const uint32_t gn = n_tile + sg_col * {sg_n}u + uint32_t(coord[0]);\n"
+            "      const uint32_t gm = uint32_t(coord[1]);\n"
+            "      if ((kAlignedM || gm < uint32_t(M)) && (kAlignedN || gn < uint32_t(N))) {\n"
+            f"        {out_write}\n"
+            "      }\n"
+            "    }\n"
+            "  }"
+        )
+    else:
+        tg_decl = (
+            "  union alignas(16) TgMem {\n"
+            f"    half w[{tot_sgs}][{w_bufs}][{sg_n * stage_k}];\n"
+            f"    float red[{n_sgs}][{k_sgs}][{bm * sg_n}];\n"
+            "  };"
+        )
+        out_write = (
+            f"out[uint64_t(gm) * uint64_t(N) + uint64_t(gn)] = {io_t}(acc);"
+            if split_k == 1
+            else (
+                "out[uint64_t(sk) * uint64_t(M) * uint64_t(N) "
+                "+ uint64_t(gm) * uint64_t(N) + uint64_t(gn)] = acc;"
+            )
+        )
+        epilogue = (
+            "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            "  #pragma clang loop unroll(full)\n"
+            "  for (uint16_t i = 0u; i < ct.get_capacity(); ++i) {\n"
+            "    if (ct.is_valid_element(i)) {\n"
+            "      const auto coord = ct.get_multidimensional_index(i);\n"
+            "      const uint32_t c_loc = uint32_t(coord[0]);\n"
+            "      const uint32_t r_loc = uint32_t(coord[1]);\n"
+            "      if (kAlignedM || r_loc < uint32_t(M)) {\n"
+            f"        tg.red[sg_col][sg_k][r_loc * {sg_n}u + c_loc] = ct[i];\n"
+            "      }\n"
+            "    }\n"
+            "  }\n"
+            "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            f"  constexpr uint32_t TILE_ELEMS = uint32_t(M) * {sg_n}u;\n"
+            f"  constexpr uint32_t COL_THREADS = {k_sgs * 32}u;\n"
+            "  const uint32_t col_tid = sg_k * 32u + lane;\n"
+            "  for (uint32_t idx = col_tid; idx < TILE_ELEMS; idx += COL_THREADS) {\n"
+            f"    const uint32_t gm = idx / {sg_n}u;\n"
+            f"    const uint32_t c_loc = idx - gm * {sg_n}u;\n"
+            f"    const uint32_t gn = n_tile + sg_col * {sg_n}u + c_loc;\n"
+            "    if (kAlignedN || gn < uint32_t(N)) {\n"
+            "      float acc = 0.0f;\n"
+            "      #pragma clang loop unroll(full)\n"
+            f"      for (uint32_t ks = 0u; ks < {k_sgs}u; ++ks) {{\n"
+            "        acc += tg.red[sg_col][ks][idx];\n"
+            "      }\n"
+            f"      {out_write}\n"
+            "    }\n"
+            "  }"
         )
 
     return f"""\
@@ -938,10 +1245,9 @@ def build_metal_source(
 
   const uint sg = simdgroup_index_in_threadgroup;
   const uint lane = thread_index_in_simdgroup;
-
-  struct alignas(16) TgMem {{
-    half w[{n_sgs}][{w_bufs}][{sg_n * stage_k}];
-  }};
+{sg_col_decl}
+{sg_k_decl}
+{tg_decl}
   static_assert(sizeof(TgMem) == {expected_tg_bytes}u,
                 "nax_q8_matmul TgMem size drift");
   static_assert(sizeof(TgMem) <= {MAX_TG_BYTES}u,
@@ -969,13 +1275,13 @@ def build_metal_source(
     }}
   }}
 
-  if (step_begin < step_end) {{
+{part_init}
+  if (n_steps > 0u) {{
 {lane_map}
-    const uint32_t gn0 = n_tile + sg * {sg_n}u + r_local;
+    const uint32_t gn0 = n_tile + sg_col * {sg_n}u + r_local;
     const uint64_t w_base0 = uint64_t(gn0) * uint64_t(PACKED_K);
     const uint64_t sb_base0 = uint64_t(gn0) * uint64_t(NUM_GROUPS);
 {wd4_decl}
-    const uint32_t n_steps = step_end - step_begin;
 {spread_init}
 
     uint4 pw[{w_passes}];
@@ -986,17 +1292,7 @@ def build_metal_source(
 {loop_body}
   }}
 
-  #pragma clang loop unroll(full)
-  for (uint16_t i = 0u; i < ct.get_capacity(); ++i) {{
-    if (ct.is_valid_element(i)) {{
-      const auto coord = ct.get_multidimensional_index(i);
-      const uint32_t gn = n_tile + sg * {sg_n}u + uint32_t(coord[0]);
-      const uint32_t gm = uint32_t(coord[1]);
-      if ((kAlignedM || gm < uint32_t(M)) && (kAlignedN || gn < uint32_t(N))) {{
-        {out_write}
-      }}
-    }}
-  }}
+{epilogue}
 """
 
 
@@ -1108,6 +1404,7 @@ def kernel_specs_for_offline_compile(
     tiles: tuple[tuple[int, int], ...] = ((1, 32), (2, 32), (4, 16)),
     split_ks: tuple[int, ...] = SUPPORTED_SPLIT_K,
     stage_k: int = DEFAULT_STAGE_K,
+    k_sgs: int = 1,
     nontemporal_w: bool = True,
     k_spread: bool = True,
     include_reduce: bool = True,
@@ -1115,6 +1412,7 @@ def kernel_specs_for_offline_compile(
     """Return exact Metal shader specs for offline ``xcrun metal`` compilation."""
     specs: list[OfflineKernelSpec] = []
     nt_tag = "nt" if nontemporal_w else "ca"
+    ks_tag = f"_ks{k_sgs}" if k_sgs > 1 else ""
     for dt in dtypes:
         io_t = _metal_type(dt)
         tag = _dtype_tag(dt)
@@ -1122,9 +1420,9 @@ def kernel_specs_for_offline_compile(
         for gs in group_sizes:
             for bm in bms:
                 for n_sgs, sg_n in tiles:
-                    threads = n_sgs * 32
+                    threads = n_sgs * k_sgs * 32
                     tg_bytes = estimate_tg_bytes(
-                        bm, n_sgs, sg_n, stage_k=stage_k
+                        bm, n_sgs, sg_n, stage_k=stage_k, k_sgs=k_sgs
                     )
                     for sk in split_ks:
                         out_t = io_t if sk == 1 else "float"
@@ -1132,7 +1430,7 @@ def kernel_specs_for_offline_compile(
                             OfflineKernelSpec(
                                 name=(
                                     f"mtplx_nax_q8_{tag}_g{gs}_bm{bm}"
-                                    f"_s{n_sgs}x{sg_n}_k{stage_k}_sk{sk}_{nt_tag}"
+                                    f"_s{n_sgs}x{sg_n}{ks_tag}_k{stage_k}_sk{sk}_{nt_tag}"
                                 ),
                                 kind="matmul",
                                 dtype=dt,
@@ -1153,6 +1451,7 @@ def kernel_specs_for_offline_compile(
                                     split_k=sk,
                                     stage_k=stage_k,
                                     k_spread=k_spread,
+                                    k_sgs=k_sgs,
                                 ),
                                 threads=threads,
                                 tg_bytes=tg_bytes,
@@ -1164,6 +1463,8 @@ def kernel_specs_for_offline_compile(
                                 sample_m=bm,
                                 sample_k=4096 if sk > 1 else 2048,
                                 sample_n=2048 if sk > 1 else 12352,
+                                k_sgs=k_sgs,
+                                stage_k=stage_k,
                             )
                         )
         if include_reduce:
@@ -1211,17 +1512,19 @@ def _compiled_matmul_kernel(
     stage_k: int = DEFAULT_STAGE_K,
     nontemporal_w: bool = True,
     k_spread: bool = True,
+    k_sgs: int = 1,
 ):
     _, bn, threads, _, _ = _validate_kernel_params(
-        dtype, group_size, bm, n_sgs, sg_n, split_k, stage_k
+        dtype, group_size, bm, n_sgs, sg_n, split_k, stage_k, k_sgs=k_sgs
     )
     tag = _dtype_tag(dtype)
     nt_tag = "nt" if nontemporal_w else "ca"
     sp_tag = "sp" if k_spread else "ls"
+    ks_tag = f"_ks{k_sgs}" if k_sgs > 1 else ""
     kern = mx.fast.metal_kernel(
         name=(
             f"mtplx_nax_q8_{tag}_g{group_size}_bm{bm}"
-            f"_s{n_sgs}x{sg_n}_k{stage_k}_sk{split_k}_{nt_tag}_{sp_tag}"
+            f"_s{n_sgs}x{sg_n}{ks_tag}_k{stage_k}_sk{split_k}_{nt_tag}_{sp_tag}"
         ),
         input_names=["x", "w", "scales", "biases"],
         output_names=["out"],
@@ -1235,6 +1538,7 @@ def _compiled_matmul_kernel(
             split_k=split_k,
             stage_k=stage_k,
             k_spread=k_spread,
+            k_sgs=k_sgs,
         ),
         ensure_row_contiguous=True,
     )
@@ -1338,25 +1642,42 @@ def _dispatch_tile(
     nontemporal_w: bool = True,
     stage_k: int | None = None,
     k_spread: bool | None = None,
+    k_sgs: int | None = None,
 ) -> mx.array:
-    """Internal dispatch supporting explicit ``(n_sgs, sg_n, stage_k)`` for GPU sweeps."""
+    """Internal dispatch supporting explicit ``(n_sgs, sg_n, stage_k, k_sgs)`` overrides."""
     _require_nax_gpu(x.dtype)
     orig_lead, m, k, n, gs = _validate_inputs(
         x, w, scales, biases, group_size=group_size, split_k=split_k
     )
+    explicit_tile = (n_sgs is not None) or (sg_n is not None) or (stage_k is not None)
     bm, auto_sgs, auto_sgn, eff_sk = select_tile(m, k, n, split_k=split_k)
     eff_sgs = auto_sgs if n_sgs is None else int(n_sgs)
     eff_sgn = auto_sgn if sg_n is None else int(sg_n)
     eff_bn = eff_sgs * eff_sgn
-    eff_stage_k = _auto_stage_k(k, bn=eff_bn) if stage_k is None else int(stage_k)
+    if explicit_tile:
+        eff_k_sgs = 1 if k_sgs is None else int(k_sgs)
+        eff_stage_k = (
+            _auto_stage_k(k, bn=eff_bn, k_sgs=eff_k_sgs, sg_n=eff_sgn)
+            if stage_k is None
+            else int(stage_k)
+        )
+    else:
+        eff_stage_k = 64 if (eff_sgs == 1 and eff_sgn == 16) else 32
+        eff_k_sgs = (
+            select_k_sgs(k, eff_sgs, eff_sgn, stage_k=eff_stage_k, split_k=eff_sk)
+            if k_sgs is None
+            else int(k_sgs)
+        )
     if eff_stage_k == 128 and (k % 128) != 0:
         raise ValueError(f"nax_q8_matmul: stage_k=128 requires K % 128 == 0, got K={k}")
-    # Apply nontemporal loads on >= 64-byte coalesced bursts (stage_k in 64, 128);
-    # 32-byte rows stay L2-cached to avoid sector amplification.
-    eff_nt = bool(nontemporal_w) and (eff_stage_k >= 64)
-    # Trunk projections benefit from per-TG golden-ratio K-spread; wide vocab
-    # heads (N >= 65536) stream sequentially across memory channels.
-    eff_spread = (n < 65536 and eff_stage_k >= 64) if k_spread is None else bool(k_spread)
+    # Apply nontemporal loads when cooperative TG row fetch is >= 64 bytes
+    # (256B = 2 cachelines for k_sgs=8/stage_k=32 and k_sgs=4/stage_k=64);
+    # single-SG 32-byte rows stay L2-cached to avoid sector amplification.
+    coop_row_bytes = eff_stage_k * eff_k_sgs
+    eff_nt = bool(nontemporal_w) and (coop_row_bytes >= 64)
+    # Per-TG golden-ratio K-spread avoids lockstep collision on freshly written x
+    # across both trunk projections and wide vocabulary heads.
+    eff_spread = (coop_row_bytes >= 64) if k_spread is None else bool(k_spread)
 
     x2 = x.reshape(m, k)
     kern, bn, threads, out_dtype = _compiled_matmul_kernel(
@@ -1369,6 +1690,7 @@ def _dispatch_tile(
         stage_k=eff_stage_k,
         nontemporal_w=eff_nt,
         k_spread=eff_spread,
+        k_sgs=eff_k_sgs,
     )
     gx = ((n + bn - 1) // bn) * threads
     gy = 1  # Always 1 for 1 <= M <= 16 (single weight read per projection).

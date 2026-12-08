@@ -473,6 +473,7 @@ def test_input_validation_errors_when_nax_ready(monkeypatch: pytest.MonkeyPatch)
 def test_tile_geometry_tg_budget_and_single_weight_read() -> None:
     """Every supported tile fits <= 24 KiB TG SRAM and <= 256 (< 704) threads."""
     expected_tg_k32 = {
+        (1, 16): 2048,
         (1, 32): 4096,
         (2, 16): 4096,
         (2, 32): 8192,
@@ -481,6 +482,7 @@ def test_tile_geometry_tg_budget_and_single_weight_read() -> None:
         (8, 16): 16384,
     }
     expected_tg_k64 = {
+        (1, 16): 4096,
         (1, 32): 8192,
         (2, 16): 8192,
         (2, 32): 16384,
@@ -489,6 +491,7 @@ def test_tile_geometry_tg_budget_and_single_weight_read() -> None:
         (8, 16): 16384,
     }
     expected_tg_k128 = {
+        (1, 16): 4096,
         (1, 32): 8192,
         (2, 16): 8192,
         (2, 32): 16384,
@@ -556,20 +559,23 @@ def test_tile_geometry_tg_budget_and_single_weight_read() -> None:
                     assert n % bn == 0, f"Unexpected N tail waste on (K={k}, N={n}) with BN={bn}"
                     assert n_tiles * sk >= 32
 
-    # Every Qwen4 target auto-selects single-launch BN=64 (2x32, sk=1) so kAlignedN==true
-    # and explicit split_k in (1, 2, 4) overrides are still honored.
-    assert q8.select_tile(8, 4096, 2048, narrow_tiles=False) == (8, 2, 32, 1)
-    assert q8.select_tile(16, 4096, 2048, narrow_tiles=False) == (16, 2, 32, 1)
+    # Qwen4 targets auto-select single-launch BN=32 (1x32, sk=1, paired with k_sgs=8 stage_k=32)
+    # on <= 64-core Macs so >= 64 TGs saturate all 40 M5 Max cores and kAlignedN==true everywhere;
+    # explicit split_k in (1, 2, 4) overrides are still honored.
+    assert q8.select_tile(8, 4096, 2048, narrow_tiles=False, gpu_cores=40) == (8, 1, 32, 1)
+    assert q8.select_tile(16, 4096, 2048, narrow_tiles=False, gpu_cores=40) == (16, 1, 32, 1)
     for sk in (1, 2, 4):
-        assert q8.select_tile(8, 4096, 2048, split_k=sk, narrow_tiles=False)[3] == sk
+        assert q8.select_tile(8, 4096, 2048, split_k=sk, narrow_tiles=False, gpu_cores=40)[3] == sk
 
-    assert q8.select_tile(8, 2048, 12352, narrow_tiles=False) == (8, 2, 32, 1)
-    assert q8.select_tile(8, 2048, 248320, narrow_tiles=False) == (8, 2, 32, 1)
-    assert q8.select_tile(8, 2048, 9856, narrow_tiles=False) == (8, 2, 32, 1)
-    assert q8.select_tile(8, 2048, 4096, narrow_tiles=False) == (8, 2, 32, 1)
-    assert q8.select_tile(8, 2048, 6144, narrow_tiles=False) == (8, 2, 32, 1)
+    assert q8.select_tile(8, 2048, 12352, narrow_tiles=False, gpu_cores=40) == (8, 1, 32, 1)
+    assert q8.select_tile(8, 2048, 248320, narrow_tiles=False, gpu_cores=40) == (8, 1, 32, 1)
+    assert q8.select_tile(8, 2048, 9856, narrow_tiles=False, gpu_cores=40) == (8, 1, 32, 1)
+    assert q8.select_tile(8, 2048, 4096, narrow_tiles=False, gpu_cores=40) == (8, 1, 32, 1)
+    assert q8.select_tile(8, 2048, 6144, narrow_tiles=False, gpu_cores=40) == (8, 1, 32, 1)
+    assert q8.select_tile(8, 6144, 2560, narrow_tiles=False, gpu_cores=40) == (8, 1, 16, 1)
 
-    # Auto stage_k selection: 128B full cacheline burst when K%128==0 and BN<=64, else 64.
+    # Auto stage_k selection: k_sgs=1 uses 128 when K%128==0 and BN<=64, else 64;
+    # k_sgs>1 uses 32 (BN=32) or double-buffered 64 (BN=16).
     assert q8._auto_stage_k(2048, bn=64) == 128
     assert q8._auto_stage_k(2560, bn=64) == 128
     assert q8._auto_stage_k(4096, bn=64) == 128
@@ -577,13 +583,15 @@ def test_tile_geometry_tg_budget_and_single_weight_read() -> None:
     assert q8._auto_stage_k(64, bn=64) == 64
     assert q8._auto_stage_k(192, bn=64) == 64
     assert q8._auto_stage_k(2048, bn=128) == 64
+    assert q8._auto_stage_k(4096, bn=32, k_sgs=8, sg_n=32) == 32
+    assert q8._auto_stage_k(6144, bn=16, k_sgs=4, sg_n=16) == 64
 
 
 def test_wins_smode_fence_boundaries() -> None:
     """Empirical M5 Max S-Mode fence routes strictly winning (M, K, N, dtype) cells."""
-    # M <= 6 stays on faster scalar QMV / qproduct (zero M=4..6 regression).
+    # M <= 5 stays on faster scalar QMV / qproduct (zero M=4..5 regression).
     for dt in (mx.float16, mx.bfloat16):
-        for m_low in (4, 5, 6):
+        for m_low in (4, 5):
             for k, n in (
                 (2048, 12352),
                 (2048, 10240),
@@ -597,9 +605,9 @@ def test_wins_smode_fence_boundaries() -> None:
             ):
                 assert not q8.wins_smode_fence(m_low, k, n, dtype=dt)
 
-    # M=7..16 wins EVERY Qwen4-35B trunk dense shape + vocab head on BOTH BF16 & FP16.
+    # M=6..16 wins EVERY Qwen4-35B trunk dense shape + vocab head on BOTH BF16 & FP16.
     for dt in (mx.float16, mx.bfloat16):
-        for m_hi in (7, 8, 9, 12, 16):
+        for m_hi in (6, 7, 8, 9, 12, 16):
             for k, n in (
                 (2048, 12352),
                 (2048, 10240),
@@ -615,15 +623,17 @@ def test_wins_smode_fence_boundaries() -> None:
             ):
                 assert q8.wins_smode_fence(m_hi, k, n, dtype=dt), f"Expected ON: {dt} M={m_hi} {k}->{n}"
 
-    # Unaligned N % 64 != 0 (Flash-Next 16544): FP16 wins M=7..16, BF16 fenced to M=9..16.
+    # Odd-32 width (N % 64 == 32, e.g. 2560->16544): BN=32 aligns cleanly -> M=7..16 ON both dtypes.
+    assert not q8.wins_smode_fence(6, 2560, 16544, dtype=mx.float16)
+    assert not q8.wins_smode_fence(6, 2560, 16544, dtype=mx.bfloat16)
     assert q8.wins_smode_fence(7, 2560, 16544, dtype=mx.float16)
     assert q8.wins_smode_fence(8, 2560, 16544, dtype=mx.float16)
-    assert not q8.wins_smode_fence(7, 2560, 16544, dtype=mx.bfloat16)
-    assert not q8.wins_smode_fence(8, 2560, 16544, dtype=mx.bfloat16)
+    assert q8.wins_smode_fence(7, 2560, 16544, dtype=mx.bfloat16)
+    assert q8.wins_smode_fence(8, 2560, 16544, dtype=mx.bfloat16)
     assert q8.wins_smode_fence(9, 2560, 16544, dtype=mx.bfloat16)
     assert q8.wins_smode_fence(12, 2560, 16544, dtype=mx.bfloat16)
 
-    # K % 128 == 64 falls back to stage_k=64 -> fenced to M=9..16.
+    # K % 256 != 0 stays conservatively fenced to M=9..16.
     assert not q8.wins_smode_fence(8, 2112, 8192, dtype=mx.float16)
     assert not q8.wins_smode_fence(8, 2112, 248320, dtype=mx.bfloat16)
     assert q8.wins_smode_fence(9, 2112, 8192, dtype=mx.bfloat16)
@@ -854,8 +864,8 @@ def test_offline_metal40_strict_compile_full_matrix() -> None:
         split_ks=(1, 2, 4),
         include_reduce=True,
     )
-    # 2 dtypes * 2 gs * 2 bm * 6 tiles * 3 sk = 144 matmul + 2 * 2 reduce = 148 specs.
-    assert len(specs) == 148
+    # 2 dtypes * 2 gs * 2 bm * 7 tiles * 3 sk = 168 matmul + 2 * 2 reduce = 172 specs.
+    assert len(specs) == 172
 
     jobs: list[tuple[str, str]] = []
     for spec in specs:
