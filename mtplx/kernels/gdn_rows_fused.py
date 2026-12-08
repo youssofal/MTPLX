@@ -59,12 +59,16 @@ and more keep the staged chain (their conv parent is another lowering).
 from __future__ import annotations
 
 from functools import lru_cache
+import logging
 from typing import Any, Optional
 
 import mlx.core as mx
 
+from mtplx.backends.fences import M1_MAX_THREADS_PER_THREADGROUP
 from mtplx.kernels import launch_cuts
 from mtplx.kernels.launch_cuts import COMPILED, EAGER_VERIFY
+
+logger = logging.getLogger(__name__)
 
 CUT = "gdn_rows"
 
@@ -550,7 +554,16 @@ def _serving_threads_for(dtype: mx.Dtype) -> int:
                 )
                 mx.eval(*outs)
             return threads
-        except Exception:  # noqa: BLE001 - a GPU that refuses this threadgroup tries the next layout
+        except Exception as exc:  # noqa: BLE001 - a GPU that refuses this threadgroup tries the next layout
+            launch_cuts.declined(CUT, f"threadgroup_{threads}_refused:{type(exc).__name__}")
+            logger.warning(
+                "launch cut %s: threadgroup layout %d refused for %s (%s: %s); trying next layout",
+                CUT,
+                threads,
+                dtype,
+                type(exc).__name__,
+                exc,
+            )
             continue
     return 0
 
@@ -648,7 +661,27 @@ def rows_step(
         )
     if threads is None:
         threads = serving_threads(dtype)
-    kernel = _kernel(float(eps), int(threads), hv, hk, hd)
+    threads_i = int(threads)
+    if threads_i <= 0:
+        launch_cuts.declined(CUT, "no_serving_threadgroup_layout")
+        raise RuntimeError("launch cut gdn_rows: no dispatchable threadgroup layout on this GPU")
+    if threads_i > M1_MAX_THREADS_PER_THREADGROUP:
+        from mtplx.kernels.hc_prefill import device_threadgroup_cap
+
+        tg_cap = int(device_threadgroup_cap())
+        if threads_i > tg_cap:
+            clamped = min(THREADS, tg_cap)
+            launch_cuts.declined(CUT, f"threadgroup_clamped_{threads_i}_to_{clamped}")
+            logger.warning(
+                "launch cut %s: clamping threadgroup %d to %d (device cap %d, M1 ceiling %d)",
+                CUT,
+                threads_i,
+                clamped,
+                tg_cap,
+                M1_MAX_THREADS_PER_THREADGROUP,
+            )
+            threads_i = clamped
+    kernel = _kernel(float(eps), threads_i, hv, hk, hd)
     # The two states go in as their flat reshape, read at the step MLX hands
     # the kernel: a reshape that cannot view a state flat copies it, and any
     # other layout (a slice of a larger buffer, a strided or broadcast view)
@@ -676,8 +709,8 @@ def rows_step(
             gate_table(dtype, context),
         ],
         template=[("T", dtype), ("StT", delta_state.dtype), ("S", rows)],
-        grid=(int(threads), 1, hv),
-        threadgroup=(int(threads), 1, 1),
+        grid=(threads_i, 1, hv),
+        threadgroup=(threads_i, 1, 1),
         output_shapes=[(rows, v_dim), (3, c), (hv, hd, hd), (rows, qk), (rows, qk), (rows, v_dim)],
         output_dtypes=[dtype, dtype, delta_state.dtype, dtype, dtype, dtype],
     )
@@ -1085,9 +1118,19 @@ def install(model: Any) -> dict:
                                 wf = _layer_case(module, w_rows, context, 6151 + 31 * index + w_rows)
                             except Exception as exc:  # noqa: BLE001
                                 wf = f"probe raised {type(exc).__name__}: {exc}"
+                                logger.warning(
+                                    "launch cut %s: layer %d wide probe S=%d (%s) raised %s: %s",
+                                    CUT,
+                                    index,
+                                    w_rows,
+                                    context,
+                                    type(exc).__name__,
+                                    exc,
+                                )
                             if wf is None:
                                 served_wide.add((context, w_rows))
                             else:
+                                launch_cuts.declined(CUT, f"install_wide_s{w_rows}: {wf}")
                                 break
                     else:
                         reasons[failed] = reasons.get(failed, 0) + 1
@@ -1145,7 +1188,16 @@ def forward(module: Any, inputs: mx.array, qkv: mx.array, z: mx.array, a: mx.arr
 
                 if not smode_nax_verify_active():
                     return None
-            except Exception:
+            except Exception as exc:
+                reason = f"wide_smode_gate_error:{type(exc).__name__}"
+                launch_cuts.declined(CUT, reason)
+                logger.warning(
+                    "launch cut %s: wide-row S=%d S-Mode gate failed (%s: %s); falling back to six-launch chain",
+                    CUT,
+                    S,
+                    type(exc).__name__,
+                    exc,
+                )
                 return None
     if not launch_cuts.serves(CUT):
         return None

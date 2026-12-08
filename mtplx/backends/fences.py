@@ -21,11 +21,14 @@ where the fences stand.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import logging
 import re
 from typing import Any, Callable, Mapping
 
 from . import signature
 from .geometry import Geometry
+
+logger = logging.getLogger(__name__)
 
 _DECLINES: dict[str, dict[str, int]] = {}
 
@@ -354,7 +357,28 @@ V3_SUPPORTED_FAMILIES: tuple[str, ...] = (
     "qwen4_moe",
     "qwen4_exp",
     "inkling2_loop",
+    "gemma4",
 )
+
+#: Model types sharing the Qwen 3.5/3.6/3.8 interleaved M-RoPE vision fast lane
+#: (both dense and MoE siblings; Law 1 forbids ``image_request_not_dense``
+#: declines on vision-capable MoE checkpoints).
+QWEN_MROPE_VISION_MODEL_TYPES: frozenset[str] = frozenset(
+    {
+        "qwen3_5",
+        "qwen3_5_text",
+        "qwen3_5_moe",
+        "qwen3_5_moe_text",
+        "qwen3_6",
+        "qwen3_6_text",
+        "qwen3_6_moe",
+        "qwen3_6_moe_text",
+        "prism_hadamard_qwen35",
+    }
+)
+
+#: Apple M1 (Apple7) hard threadgroup ceiling for non-NAX Metal pipelines.
+M1_MAX_THREADS_PER_THREADGROUP = 704
 
 #: Raw Metal GPU family enum values (``MTLDevice.h``).
 #: ``MTLGPUFamilyMetal4`` (5002) is intentionally excluded from tier gating
@@ -698,6 +722,7 @@ class V3RoutePlan:
     has_vision: bool
     float_type: str
     kernels: tuple[V3KernelCapability, ...]
+    supports_bfloat: bool = True
 
     def capability(self, name: str) -> V3KernelCapability:
         for cap in self.kernels:
@@ -742,6 +767,7 @@ class V3RoutePlan:
             "model_type": self.model_type,
             "is_nax": self.is_nax,
             "dual_die": self.dual_die,
+            "supports_bfloat": self.supports_bfloat,
             "compute_mode": self.compute_mode,
             "has_vision": self.has_vision,
             "float_type": self.float_type,
@@ -769,6 +795,8 @@ def v3_family_of(config: Mapping[str, Any] | None) -> str | None:
 
     if mt.startswith("inkling2_loop") or text_mt.startswith("inkling2_loop"):
         return "inkling2_loop"
+    if mt in ("gemma4", "gemma4_text") or text_mt in ("gemma4", "gemma4_text"):
+        return "gemma4"
 
     from . import qwen4_defaults as q4d
 
@@ -789,11 +817,74 @@ def v3_family_of(config: Mapping[str, Any] | None) -> str | None:
             num_experts = int(text.get("num_experts") or 0) if isinstance(text, Mapping) else 0
             return "qwen4_moe" if num_experts > 0 else "qwen4"
 
-    if mt in ("qwen3_5_mtp", "qwen3_5_moe", "qwen3_5_moe_text"):
+    if mt in (
+        "qwen3_5_mtp",
+        "qwen3_5_moe",
+        "qwen3_5_moe_text",
+        "qwen3_6_moe",
+        "qwen3_6_moe_text",
+    ) or text_mt in (
+        "qwen3_5_moe",
+        "qwen3_5_moe_text",
+        "qwen3_6_moe",
+        "qwen3_6_moe_text",
+    ):
         return "qwen3_5_moe"
-    if mt in ("qwen3_5", "qwen3_5_text"):
+    if mt in (
+        "qwen3_5",
+        "qwen3_5_text",
+        "qwen3_6",
+        "qwen3_6_text",
+        "prism_hadamard_qwen35",
+    ) or text_mt in (
+        "qwen3_5",
+        "qwen3_5_text",
+        "qwen3_6",
+        "qwen3_6_text",
+    ):
         return "qwen3_5"
     return None
+
+
+def vision_fast_lane_family_admitted(
+    config_or_family: Mapping[str, Any] | str | None,
+) -> bool:
+    """Whether ``config_or_family`` belongs to a Law 1 vision fast-lane family.
+
+    Includes both dense and MoE Qwen 3.5/3.6/3.8 checkpoints (preventing
+    ``image_request_not_dense`` drift), Qwen 4 dense/MoE/Flash-Next, Gemma 4,
+    and Inkling 2 Mini.
+    """
+
+    if config_or_family is None:
+        return False
+    if isinstance(config_or_family, Mapping):
+        if not isinstance(config_or_family.get("vision_config"), Mapping):
+            return False
+        fam = v3_family_of(config_or_family)
+        if fam in V3_SUPPORTED_FAMILIES:
+            return True
+        mt = str(config_or_family.get("model_type") or "").strip().lower()
+        text = signature.text_section(config_or_family)
+        text_mt = str(text.get("model_type") or "").strip().lower() if isinstance(text, Mapping) else ""
+        return mt in QWEN_MROPE_VISION_MODEL_TYPES or text_mt in QWEN_MROPE_VISION_MODEL_TYPES
+    raw = str(config_or_family).strip().lower()
+    if raw == "inkling_2_mini":
+        return True
+    return raw in V3_SUPPORTED_FAMILIES or raw in QWEN_MROPE_VISION_MODEL_TYPES
+
+
+def _config_float_type(text: Mapping[str, Any], config: Mapping[str, Any]) -> str:
+    """Return the first declared dtype across ``text`` then outer ``config``."""
+
+    for section in (text, config):
+        if not isinstance(section, Mapping):
+            continue
+        for key in ("dtype", "torch_dtype"):
+            val = section.get(key)
+            if isinstance(val, str) and val.strip():
+                return _dtype_name(val)
+    return "bfloat16"
 
 
 def _dtype_name(dtype: Any) -> str:
@@ -858,17 +949,35 @@ def v3_dense_mlp_admitted(
 def _resolve_v3_hw(
     is_nax: bool | None,
     dual_die: bool | None,
-) -> tuple[bool, bool]:
-    if is_nax is not None and dual_die is not None:
-        return bool(is_nax), bool(dual_die)
+    supports_bfloat: bool | None = None,
+) -> tuple[bool, bool, bool]:
+    if is_nax is not None and dual_die is not None and supports_bfloat is not None:
+        return bool(is_nax), bool(dual_die), bool(supports_bfloat)
+    det_nax = bool(is_nax) if is_nax is not None else False
+    det_dual = bool(dual_die) if dual_die is not None else False
+    # Preserve explicit is_nax callers when supports_bfloat is omitted.
+    det_bf16 = True if supports_bfloat is None else bool(supports_bfloat)
     try:
         from mtplx import nax_detect
 
-        det_nax = nax_detect.nax_available() if is_nax is None else bool(is_nax)
-        det_dual = nax_detect.dual_die_gpu() if dual_die is None else bool(dual_die)
-        return det_nax, det_dual
-    except Exception:
-        return bool(is_nax), bool(dual_die)
+        if is_nax is None:
+            det_nax = bool(nax_detect.nax_available())
+        if dual_die is None:
+            det_dual = bool(nax_detect.dual_die_gpu())
+        if supports_bfloat is None and is_nax is None:
+            spec = classify_apple_chip_tier(gpu_arch=nax_detect.gpu_architecture())
+            if spec is not None:
+                det_bf16 = bool(spec.supports_bfloat)
+        return det_nax, det_dual, det_bf16
+    except Exception as exc:
+        reason = f"nax_detect_failed:{type(exc).__name__}"
+        count_decline("v3_hw_detect", reason)
+        logger.warning(
+            "v3 hardware detection failed (%s: %s); falling back to portable non-NAX defaults",
+            type(exc).__name__,
+            exc,
+        )
+        return det_nax, det_dual, det_bf16
 
 
 def _normalize_compute_mode(compute_mode: Any) -> str:
@@ -892,33 +1001,30 @@ def v3_plan(
     *,
     is_nax: bool | None = None,
     dual_die: bool | None = None,
+    supports_bfloat: bool | None = None,
     compute_mode: Any = "lossless",
     verify_width: int = 4,
     context_len: int = 4096,
 ) -> V3RoutePlan | None:
     """Build the V3 pure-Metal capability & route plan for any V3 model family.
 
-    Covers all six V3 families with zero Flash-Next-only closed-set shape fences:
-    ``qwen3_5`` (4B/9B/27B), ``qwen3_5_moe`` (35B-A3B), ``qwen4`` (Dense),
-    ``qwen4_moe``, ``qwen4_exp`` (Flash-Next), and ``inkling2_loop``.
+    Covers all canonical V3 families with zero Flash-Next-only closed-set shape
+    fences: ``qwen3_5`` (4B/9B/27B, incl. dense Qwen 3.6/3.8), ``qwen3_5_moe``
+    (35B-A3B, incl. MoE Qwen 3.6), ``qwen4`` (Dense), ``qwen4_moe``,
+    ``qwen4_exp`` (Flash-Next), ``inkling2_loop``, and ``gemma4``.
     """
 
     family = v3_family_of(config)
     if family is None or not isinstance(config, Mapping):
         return None
 
-    hw_nax, hw_dual = _resolve_v3_hw(is_nax, dual_die)
+    hw_nax, hw_dual, hw_bf16 = _resolve_v3_hw(is_nax, dual_die, supports_bfloat)
     mode_wire = _normalize_compute_mode(compute_mode)
     text = signature.text_section(config)
     model_type = str(config.get("model_type") or text.get("model_type") or family)
     has_vision = isinstance(config.get("vision_config"), Mapping)
-    float_type = "bfloat16"
-    for section in (text, config):
-        for key in ("dtype", "torch_dtype"):
-            val = section.get(key) if isinstance(section, Mapping) else None
-            if isinstance(val, str) and val:
-                float_type = _dtype_name(val)
-                break
+    float_type = _config_float_type(text, config)
+    bf16_blocked = (not hw_bf16) and float_type == "bfloat16"
 
     backend_name = (
         "metal4_nax_splitk"
@@ -926,8 +1032,99 @@ def v3_plan(
         else ("metal4_nax" if hw_nax else "metal3_simd")
     )
 
+    if family == "gemma4":
+        smode_on = mode_wire != "lossless"
+        caps = (
+            V3KernelCapability(
+                name="v3_gdn_tree",
+                family_applicable=False,
+                admitted=False,
+                backend="not_applicable",
+                exactness_class="C",
+            ),
+            V3KernelCapability(
+                name="v3_gqa_paged_attend",
+                family_applicable=False,
+                admitted=False,
+                backend="not_applicable",
+                exactness_class="C",
+                cell_fence="gemma4 uses native sliding+full attention route",
+            ),
+            V3KernelCapability(
+                name="v3_dense_mlp",
+                family_applicable=False,
+                admitted=False,
+                backend="not_applicable",
+                exactness_class="C",
+            ),
+            V3KernelCapability(
+                name="v3_affine_moe_panel",
+                family_applicable=False,
+                admitted=False,
+                backend="not_applicable",
+                exactness_class="C",
+            ),
+            V3KernelCapability(
+                name="v3_hc_decode",
+                family_applicable=False,
+                admitted=False,
+                backend="not_applicable",
+                exactness_class="C",
+            ),
+            V3KernelCapability(
+                name="v3_qsa_index",
+                family_applicable=False,
+                admitted=False,
+                backend="not_applicable",
+                exactness_class="C",
+            ),
+            V3KernelCapability(
+                name="v3_inkling_loop",
+                family_applicable=False,
+                admitted=False,
+                backend="not_applicable",
+                exactness_class="A/B/C",
+            ),
+            V3KernelCapability(
+                name="v3_vision_fast_lane",
+                family_applicable=has_vision,
+                admitted=has_vision,
+                backend=(
+                    "gemma4_vision_tower_untouched_bf16"
+                    if float_type == "bfloat16"
+                    else "gemma4_vision_tower_untouched_fp16"
+                ),
+                exactness_class="A",
+                cell_fence="law1_vision_untouched_precision",
+            ),
+            V3KernelCapability(
+                name="v3_smode_hooks",
+                family_applicable=smode_on,
+                admitted=smode_on,
+                backend=mode_wire if smode_on else "off_zero_leak",
+                exactness_class="lossy_opt_in" if smode_on else "A",
+                cell_fence="strictly_opt_in_zero_overhead_when_lossless",
+            ),
+        )
+        return V3RoutePlan(
+            family=family,
+            model_type=model_type,
+            is_nax=hw_nax,
+            dual_die=hw_dual,
+            compute_mode=mode_wire,
+            has_vision=has_vision,
+            float_type=float_type,
+            kernels=caps,
+            supports_bfloat=hw_bf16,
+        )
+
     if family == "inkling2_loop":
         head_dim = int(text.get("head_dim") or 128)
+        inkling_reason = ""
+        if head_dim != 128:
+            inkling_reason = f"unsupported_head_dim_{head_dim}"
+        elif bf16_blocked:
+            inkling_reason = "bfloat16_requires_apple9_use_fp16_sibling"
         caps = (
             V3KernelCapability(
                 name="v3_gdn_tree",
@@ -976,11 +1173,11 @@ def v3_plan(
             V3KernelCapability(
                 name="v3_inkling_loop",
                 family_applicable=True,
-                admitted=(head_dim == 128),
+                admitted=(not inkling_reason),
                 backend="nax_mpp_bfloat" if hw_nax else "simd_portable",
                 exactness_class="A/B/C",
                 cell_fence="w8_b1_default + toggleable(bfloat_mma,cached_residual_mix) + m5_8row_short_conv_guard + v3_grammar_gpu",
-                reason="" if head_dim == 128 else f"unsupported_head_dim_{head_dim}",
+                reason=inkling_reason,
             ),
             V3KernelCapability(
                 name="v3_vision_fast_lane",
@@ -1008,11 +1205,13 @@ def v3_plan(
             has_vision=has_vision,
             float_type=float_type,
             kernels=caps,
+            supports_bfloat=hw_bf16,
         )
 
     # Hybrid Qwen families (qwen3_5, qwen3_5_moe, qwen4, qwen4_moe, qwen4_exp).
     geom = Geometry.from_config(config)
     float_type = _dtype_name(geom.float_type)
+    bf16_blocked = (not hw_bf16) and float_type == "bfloat16"
 
     # 1. v3_gdn_tree: zero closed-set shape fences (any B, Hv % Hk == 0, Dk <= 1024).
     rec = geom.recurrent
@@ -1032,6 +1231,8 @@ def v3_plan(
     if attn_applicable:
         if float_type not in ("bfloat16", "float16"):
             attn_reason = f"unsupported_dtype_{float_type}"
+        elif bf16_blocked:
+            attn_reason = "bfloat16_requires_apple9_use_fp16_sibling"
         elif geom.head_dim not in (64, 128, 256):
             attn_reason = f"unsupported_head_dim_{geom.head_dim}"
         elif geom.heads <= 0 or geom.kv_heads <= 0 or (geom.heads % geom.kv_heads) != 0:
@@ -1062,16 +1263,20 @@ def v3_plan(
     dense_mlp_ok = False
     dense_mlp_reason = ""
     if is_dense:
-        dense_mlp_ok, why_mlp = v3_dense_mlp_admitted(
-            max(V3_DENSE_MLP_MIN_ROWS, min(int(verify_width), V3_DENSE_MLP_MAX_ROWS)),
-            geom.width,
-            int(geom.mlp_width or 0),
-            bits=q_bits,
-            group_size=q_gs,
-            dtype=float_type,
-            record_decline=False,
-        )
-        dense_mlp_reason = why_mlp or ""
+        if bf16_blocked:
+            dense_mlp_ok = False
+            dense_mlp_reason = "bfloat16_requires_apple9_use_fp16_sibling"
+        else:
+            dense_mlp_ok, why_mlp = v3_dense_mlp_admitted(
+                max(V3_DENSE_MLP_MIN_ROWS, min(int(verify_width), V3_DENSE_MLP_MAX_ROWS)),
+                geom.width,
+                int(geom.mlp_width or 0),
+                bits=q_bits,
+                group_size=q_gs,
+                dtype=float_type,
+                record_decline=False,
+            )
+            dense_mlp_reason = why_mlp or ""
 
     # 4. v3_affine_moe_panel: MoE trunks (qwen3_5_moe, qwen4_moe, qwen4_exp).
     is_moe = geom.experts is not None
@@ -1080,6 +1285,8 @@ def v3_plan(
         assert geom.experts is not None
         if float_type not in ("bfloat16", "float16"):
             moe_reason = f"unsupported_dtype_{float_type}"
+        elif bf16_blocked:
+            moe_reason = "bfloat16_requires_apple9_use_fp16_sibling"
         elif geom.experts.width % 32 != 0 or geom.width % 32 != 0:
             moe_reason = f"unaligned_moe_dims_{geom.width}x{geom.experts.width}"
     moe_grouped_ok = is_moe and not MOE_GROUPED_VERIFY.why_not(geom)
@@ -1217,6 +1424,7 @@ def v3_plan(
         has_vision=has_vision,
         float_type=float_type,
         kernels=caps,
+        supports_bfloat=hw_bf16,
     )
 
 
@@ -1240,6 +1448,7 @@ __all__ = [
     "HALF_FLOAT_KERNELS",
     "HC_VERIFY_READ_MAX_ROWS",
     "LanePlan",
+    "M1_MAX_THREADS_PER_THREADGROUP",
     "MOE_GROUPED_VERIFY",
     "MOE_GROUPED_VERIFY_MAX_ROWS",
     "MOE_GROUPED_VERIFY_MIN_ROWS",
@@ -1249,6 +1458,7 @@ __all__ = [
     "MTL_GPU_FAMILY_APPLE8",
     "MTL_GPU_FAMILY_APPLE9",
     "MTL_GPU_FAMILY_METAL4",
+    "QWEN_MROPE_VISION_MODEL_TYPES",
     "RECOMMENDED_FAST_COPY_BLOCK_K",
     "RECURRENT_KERNELS",
     "RECURRENT_OUTPUT_KERNEL",
@@ -1274,4 +1484,5 @@ __all__ = [
     "v3_dense_mlp_admitted",
     "v3_family_of",
     "v3_plan",
+    "vision_fast_lane_family_admitted",
 ]

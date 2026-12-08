@@ -31,6 +31,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
+import logging
 from threading import Lock
 from typing import Any, Mapping, Sequence
 
@@ -44,6 +45,8 @@ from mtplx.engine.contracts import (
     KvLayout,
     parse_compute_mode,
 )
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "V3DenseWiringReport",
@@ -85,6 +88,38 @@ def reset_v3_dense_route_counts() -> None:
 
 def _is_gpu_metal() -> bool:
     return bool(mx.metal.is_available() and mx.default_device() == mx.gpu)
+
+
+def _chip_supports_bfloat() -> bool:
+    """True on Apple9+ (M3-M6) or when architecture is unknown; False on M1/M2 (Apple7/Apple8)."""
+
+    from mtplx import nax_detect
+
+    spec = fences.classify_apple_chip_tier(gpu_arch=nax_detect.gpu_architecture())
+    return True if spec is None else bool(spec.supports_bfloat)
+
+
+def _effective_force_simd(
+    force_simd: bool | None,
+    *,
+    site: str,
+    warn_on_override: bool = True,
+) -> bool:
+    """Resolve ``force_simd`` honoring ``nax_detect.nax_available()`` (Apple10+ NAX & fallback switch)."""
+
+    from mtplx import nax_detect
+
+    if not nax_detect.nax_available():
+        if warn_on_override and force_simd is False:
+            reason = "nax_unavailable_forced_simd"
+            _count(f"{site}.{reason}")
+            fences.count_decline(site, reason)
+            logger.warning(
+                "%s: force_simd=False requested while NAX is unavailable; forcing portable SIMD path",
+                site,
+            )
+        return True
+    return bool(force_simd) if force_simd is not None else False
 
 
 def _unwrap_text_inner(model_or_runtime: Any) -> tuple[Any, Any, list[Any]]:
@@ -191,7 +226,8 @@ class V3SModeDenseContext:
         from mtplx.smode.gdn_state_dv import quantize_gdn_state_dv
 
         _count("gdn.smode_dv_quantize")
-        return quantize_gdn_state_dv(state, self.profile, bits=bits, force_simd=force_simd)
+        eff_simd = _effective_force_simd(force_simd, site="gdn.smode_dv", warn_on_override=False)
+        return quantize_gdn_state_dv(state, self.profile, bits=bits, force_simd=eff_simd)
 
     def decompress_gdn_state(self, compressed: Any, *, force_simd: bool = False) -> mx.array:
         if not self.active:
@@ -199,7 +235,8 @@ class V3SModeDenseContext:
         from mtplx.smode.gdn_state_dv import dequantize_gdn_state_dv
 
         _count("gdn.smode_dv_dequantize")
-        return dequantize_gdn_state_dv(compressed, self.profile, force_simd=force_simd)
+        eff_simd = _effective_force_simd(force_simd, site="gdn.smode_dv", warn_on_override=False)
+        return dequantize_gdn_state_dv(compressed, self.profile, force_simd=eff_simd)
 
     def maybe_prefill_w4a8_linear(
         self,
@@ -245,7 +282,7 @@ class V3SModeDenseContext:
             group_size=gs,
             xor_recentered=False,
             allow_refusal_return_none=True,
-            force_simd=force_simd,
+            force_simd=_effective_force_simd(force_simd, site="mlp.smode_prefill_w4a8", warn_on_override=False),
         )
         if out_2d is None:
             return None
@@ -390,18 +427,24 @@ def verify_gdn_tree_layer(
     q = (inv_scale * inv_scale) * mx.fast.rms_norm(q, None, 1e-6)
     k = inv_scale * mx.fast.rms_norm(k, None, 1e-6)
 
-    use_v3 = (
-        not getattr(gdn, "training", False)
-        and _is_gpu_metal()
-        and gdn_tree_supported(
-            num_heads=gdn.num_v_heads,
-            num_k_heads=gdn.num_k_heads,
-            dv=gdn.head_v_dim,
-            dk=gdn.head_k_dim,
-            num_nodes=W,
+    gdn_decline_reason: str | None = None
+    if getattr(gdn, "training", False):
+        gdn_decline_reason = "training"
+    elif not _is_gpu_metal():
+        gdn_decline_reason = "cpu"
+    elif not gdn_tree_supported(
+        num_heads=gdn.num_v_heads,
+        num_k_heads=gdn.num_k_heads,
+        dv=gdn.head_v_dim,
+        dk=gdn.head_k_dim,
+        num_nodes=W,
+    ):
+        gdn_decline_reason = (
+            f"unsupported_shape_hv{gdn.num_v_heads}_hk{gdn.num_k_heads}"
+            f"_dv{gdn.head_v_dim}_dk{gdn.head_k_dim}_w{W}"
         )
-    )
-    if use_v3:
+    if gdn_decline_reason is None:
+        eff_force_simd = _effective_force_simd(force_simd, site="v3_gdn_tree")
         _count("gdn.v3_tree_verify")
         gated, decay, beta = gdn_tree_verify_gated(
             delta_state,
@@ -419,10 +462,16 @@ def verify_gdn_tree_layer(
             rms_norm_eps=float(getattr(gdn, "layer_norm_epsilon", 1e-6)),
             scale_q=False,
             split_k=split_k,
-            force_simd=force_simd,
+            force_simd=eff_force_simd,
         )
     else:
         _count("gdn.v3_fallback")
+        fences.count_decline("v3_gdn_tree", gdn_decline_reason)
+        if gdn_decline_reason != "training":
+            logger.warning(
+                "v3_gdn_tree verify declined (%s); falling back to Python recurrence",
+                gdn_decline_reason,
+            )
         decay, beta = gdn_compute_decay_beta(a, b, gdn.A_log, gdn.dt_bias)
         repeat = gdn.num_v_heads // gdn.num_k_heads
         q_exp = mx.repeat(q.astype(mx.float32), repeat, axis=2) if repeat > 1 else q.astype(mx.float32)
@@ -504,18 +553,23 @@ def commit_gdn_tree_layer(
         conv_stream = mx.concatenate([conv_pre, sel_qkv], axis=1)
         conv_tail = mx.contiguous(conv_stream[:, -(gdn.conv_kernel_size - 1) :, :])
 
-        use_v3 = (
-            not getattr(gdn, "training", False)
-            and _is_gpu_metal()
-            and gdn_tree_supported(
-                num_heads=gdn.num_v_heads,
-                num_k_heads=gdn.num_k_heads,
-                dv=gdn.head_v_dim,
-                dk=gdn.head_k_dim,
-                num_nodes=W,
+        commit_decline_reason: str | None = None
+        if getattr(gdn, "training", False):
+            commit_decline_reason = "training"
+        elif not _is_gpu_metal():
+            commit_decline_reason = "cpu"
+        elif not gdn_tree_supported(
+            num_heads=gdn.num_v_heads,
+            num_k_heads=gdn.num_k_heads,
+            dv=gdn.head_v_dim,
+            dk=gdn.head_k_dim,
+            num_nodes=W,
+        ):
+            commit_decline_reason = (
+                f"unsupported_shape_hv{gdn.num_v_heads}_hk{gdn.num_k_heads}"
+                f"_dv{gdn.head_v_dim}_dk{gdn.head_k_dim}_w{W}"
             )
-        )
-        if use_v3:
+        if commit_decline_reason is None:
             _count("gdn.v3_commit_path")
             acc_batch = [valid_ids for _ in range(B)]
             s_out = gdn_commit_path(
@@ -529,6 +583,12 @@ def commit_gdn_tree_layer(
             )
         else:
             _count("gdn.v3_fallback")
+            fences.count_decline("v3_gdn_tree_commit", commit_decline_reason)
+            if commit_decline_reason != "training":
+                logger.warning(
+                    "v3_gdn_tree commit declined (%s); falling back to Python recurrence",
+                    commit_decline_reason,
+                )
             repeat = gdn.num_v_heads // gdn.num_k_heads
             k_exp = mx.repeat(k.astype(mx.float32), repeat, axis=2) if repeat > 1 else k.astype(mx.float32)
             v_f32 = v.astype(mx.float32)
@@ -779,8 +839,21 @@ def v3_paged_attention_layer(
         total_len,
         model_family=model_family,
     )
+    if admitted and queries.dtype == mx.bfloat16 and not _chip_supports_bfloat():
+        admitted = False
+        decline_reason = "bfloat16_requires_apple9_use_fp16_sibling"
     if admitted and _is_gpu_metal():
+        requested_backend = str(backend).strip().lower()
         resolved_backend = v3_attn.resolve_backend(backend)
+        if requested_backend in ("nax", "mpp", "metal4") and resolved_backend != "nax":
+            reason = "nax_unavailable_forced_simd"
+            _count(f"attn.v3_paged_declined.{reason}")
+            fences.count_decline("v3_gqa_paged_attend", reason)
+            logger.warning(
+                "v3_gqa_paged_attend: requested backend=%r while NAX is unavailable; routed to %r",
+                backend,
+                resolved_backend,
+            )
         _count(f"attn.v3_paged_{layer_state.layout.wire_name}")
         _count(f"attn.v3_paged_{resolved_backend}")
         if B > 1:
@@ -801,7 +874,13 @@ def v3_paged_attention_layer(
         )
         route_used = f"v3_gqa_paged_attend:{resolved_backend}:{layer_state.layout.wire_name}"
     else:
-        _count(f"attn.v3_paged_declined.{decline_reason or 'cpu'}")
+        reason = decline_reason or "cpu"
+        _count(f"attn.v3_paged_declined.{reason}")
+        fences.count_decline("v3_gqa_paged_attend", reason)
+        logger.warning(
+            "v3_gqa_paged_attend declined (%s); falling back to reference_paged_gqa_attention",
+            reason,
+        )
         attn_out = v3_attn.reference_paged_gqa_attention(
             queries,
             layer_state.bank.k_pages,
@@ -812,7 +891,7 @@ def v3_paged_attention_layer(
             layout=layer_state.layout,
             tree_mask=tree_mask,
         )
-        route_used = f"reference_fallback:{decline_reason or 'cpu'}"
+        route_used = f"reference_fallback:{reason}"
 
     if not commit_immediately:
         for sid, boff in zip(slots, base_offsets):
@@ -892,6 +971,15 @@ def _wrap_dense_mlp_cell_fenced(
         return False
 
     h_dim, i_dim, g_bits, g_gs, w_dtype, d_bits, d_gs = spec
+    if w_dtype == mx.bfloat16 and not _chip_supports_bfloat():
+        reason = "bfloat16_requires_apple9_use_fp16_sibling"
+        _count(f"mlp.v3_declined.{reason}")
+        fences.count_decline("v3_dense_mlp", reason)
+        logger.warning(
+            "v3_dense_mlp declined (%s); preserving stock MLP on non-Apple9 hardware",
+            reason,
+        )
+        return False
     ok_g, why_g = fences.v3_dense_mlp_admitted(
         min_rows, h_dim, i_dim, bits=g_bits, group_size=g_gs, dtype=w_dtype,
         min_rows=min_rows, max_rows=max_rows, record_decline=False,
@@ -955,6 +1043,14 @@ def _wrap_dense_mlp_cell_fenced(
                     mode="gemv",
                 )
             _count("mlp.v3_declined.runtime_dtype_or_cpu")
+            fences.count_decline("v3_dense_mlp", "runtime_dtype_or_cpu")
+            logger.warning(
+                "v3_dense_mlp declined at M=%d (x.dtype=%s, weight=%s, gpu=%s); falling back to stock MLP",
+                m_rows,
+                x.dtype,
+                w_dtype,
+                _is_gpu_metal(),
+            )
             return super().__call__(x)
 
     _V3CellFencedDenseMLP.__name__ = orig_cls.__name__
@@ -976,8 +1072,15 @@ def _unwrap_dense_mlp(mlp: Any) -> bool:
         if hasattr(mlp, attr):
             try:
                 delattr(mlp, attr)
-            except Exception:
-                pass
+            except Exception as exc:
+                _count("mlp.v3_unwrap_delattr_error")
+                fences.count_decline("v3_dense_wiring", f"unwrap_delattr:{type(exc).__name__}")
+                logger.warning(
+                    "v3_dense_wiring: failed deleting %s during MLP unwrap (%s: %s)",
+                    attr,
+                    type(exc).__name__,
+                    exc,
+                )
     return True
 
 
@@ -1008,6 +1111,7 @@ class V3DenseWiringReport:
             "attn_layers_wired": self.attn_layers_wired,
             "mlp_layers_wired": self.mlp_layers_wired,
             "mlp_cell_fence": list(self.mlp_cell_fence),
+            "vision_fast_lane_admitted": fences.vision_fast_lane_family_admitted(self.family),
             "route_plan": self.route_plan.report() if self.route_plan is not None else None,
             "route_counts": v3_dense_route_counts(),
         }
@@ -1051,8 +1155,22 @@ def install_v3_dense_wiring(
     cfg = _config_from_model(model_or_runtime, explicit_config=config)
     try:
         plan = fences.v3_plan(cfg, compute_mode=mode.wire_name)
-    except (KeyError, ValueError, TypeError):
+    except (KeyError, ValueError, TypeError) as exc:
+        reason = f"plan_error:{type(exc).__name__}"
+        _count(f"wiring.v3_plan_declined.{type(exc).__name__}")
+        fences.count_decline("v3_dense_wiring", reason)
+        logger.warning(
+            "v3_dense_wiring: fences.v3_plan failed (%s: %s); continuing without route plan",
+            type(exc).__name__,
+            exc,
+        )
         plan = None
+
+    resolved_family = (
+        plan.family
+        if plan is not None
+        else (fences.v3_family_of(cfg) or str(cfg.get("model_type") or "qwen3_5"))
+    )
 
     gdn_layers = [layer for layer in layers if getattr(layer, "is_linear", False) and hasattr(layer, "linear_attn")]
     attn_layers = [layer for layer in layers if not getattr(layer, "is_linear", False) and hasattr(layer, "self_attn")]
@@ -1060,7 +1178,7 @@ def install_v3_dense_wiring(
     vision_fp16 = bool(plan is not None and plan.float_type == "float16")
     smode_ctx = V3SModeDenseContext(
         mode,
-        model_type=str(plan.family if plan is not None else "qwen3_5"),
+        model_type=str(resolved_family),
         num_recurrent_layers=len(gdn_layers),
         vision_is_fp16_sibling=vision_fp16,
     )
@@ -1091,8 +1209,8 @@ def install_v3_dense_wiring(
         object.__setattr__(
             attn,
             "v3_paged_attend",
-            lambda x, layer_state, *, _attn=attn, **kw: v3_paged_attention_layer(
-                _attn, x, layer_state, **kw
+            lambda x, layer_state, *, _attn=attn, _fam=resolved_family, **kw: v3_paged_attention_layer(
+                _attn, x, layer_state, model_family=kw.pop("model_family", _fam), **kw
             ),
         )
         object.__setattr__(attn, "_mtplx_v3_paged_attn_wired", True)
@@ -1163,6 +1281,16 @@ def install_v3_dense_wiring(
                                 residual=h,
                                 mode="gemv",
                             )
+                        _count("mlp.v3_declined.legacy_helper_runtime_mismatch")
+                        fences.count_decline("v3_dense_mlp", "legacy_helper_runtime_mismatch")
+                        logger.warning(
+                            "v3_dense_mlp legacy helper declined at M=%d (x.dtype=%s, h.dtype=%s, weight=%s, gpu=%s); keeping Class-A output",
+                            m_rows,
+                            x.dtype,
+                            h.dtype,
+                            _w_dtype,
+                            _is_gpu_metal(),
+                        )
                         return _orig(helper_mlp, h, x, draft=draft, attention_rows=attention_rows)
 
                     object.__setattr__(legacy_helper, "_mtplx_v3_orig_output", orig_output)
@@ -1170,7 +1298,7 @@ def install_v3_dense_wiring(
                     object.__setattr__(legacy_helper, "output", _v3_helper_output)
 
     report = V3DenseWiringReport(
-        family=plan.family if plan is not None else "qwen3_5",
+        family=resolved_family,
         compute_mode=mode.wire_name,
         smode_active=smode_ctx.active,
         gdn_layers_wired=gdn_wired,
@@ -1219,8 +1347,15 @@ def uninstall_v3_dense_wiring(model_or_runtime: Any) -> int:
             if hasattr(obj, attr):
                 try:
                     delattr(obj, attr)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _count("wiring.v3_uninstall_delattr_error")
+                    fences.count_decline("v3_dense_wiring", f"uninstall_delattr:{type(exc).__name__}")
+                    logger.warning(
+                        "v3_dense_wiring: failed deleting %s during uninstall (%s: %s)",
+                        attr,
+                        type(exc).__name__,
+                        exc,
+                    )
     return unwrapped
 
 
@@ -1287,6 +1422,12 @@ def v3_tree_verify_and_commit(
     model, text_model, layers = _unwrap_text_inner(model_or_runtime)
     inner = getattr(text_model, "model", text_model)
     smode_ctx: V3SModeDenseContext | None = getattr(model, "_mtplx_v3_smode_ctx", None)
+    installed_report = getattr(model, "_mtplx_v3_dense_wiring", None)
+    model_family = (
+        installed_report.family
+        if isinstance(installed_report, V3DenseWiringReport)
+        else "qwen3_5"
+    )
 
     ids = input_ids if input_ids.ndim == 2 else input_ids.reshape(1, -1)
     W = int(ids.shape[1])
@@ -1324,6 +1465,7 @@ def v3_tree_verify_and_commit(
                 rope_delta=rope_delta,
                 split_kv=split_kv,
                 backend=paged_backend,
+                model_family=model_family,
                 commit_immediately=False,
             )
             attn_payloads.append((idx, lcache, payload))
