@@ -7726,7 +7726,9 @@ class QSAIndexer(nn.Module):
                 num_blocks=max_new,
             )
             qsa_pooled_row.note_engaged()
-            return mx.slice_update(pooled, merged, safe_base, axes=(1,))
+            pooled = mx.slice_update(pooled, merged, safe_base, axes=(1,))
+            cache.pooled = pooled
+            return pooled
         nb_total = total // self.ratio
         for rel in range(max_new):
             block = nb_old + rel

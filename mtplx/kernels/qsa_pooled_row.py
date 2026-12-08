@@ -394,7 +394,10 @@ def _probe_update(
     if fn is None:
         def update(raw_keys, pooled, offset, total):
             bank = _ProbeBank(raw_keys, pooled, offset, rows, delta)
-            return indexer._extend_pooled_fixed(bank, total)
+            out = indexer._extend_pooled_fixed(bank, total)
+            if bank.pooled is not out:
+                raise RuntimeError("_extend_pooled_fixed did not update cache.pooled")
+            return bank.pooled
 
         fn = mx.compile(update)
         if compiled_cache is not None:

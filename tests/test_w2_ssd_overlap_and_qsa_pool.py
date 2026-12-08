@@ -102,7 +102,10 @@ def _make_banks(blocks: int, seed: int, dtype=mx.bfloat16):
 
 def _run_extend(indexer: QSAIndexer, raw, pooled, offset: int, rows: int, delta):
     def _fn(r, p, off, tot):
-        return indexer._extend_pooled_fixed(_DummyBank(r, p, off, rows, delta), tot)
+        bank = _DummyBank(r, p, off, rows, delta)
+        out = indexer._extend_pooled_fixed(bank, tot)
+        assert bank.pooled is out, "_extend_pooled_fixed must update cache.pooled"
+        return bank.pooled
 
     with compiled_step_body():
         out = mx.compile(_fn)(
@@ -338,6 +341,61 @@ def test_qsa_pooled_row_multiblock_single_dispatch_parity(tmp_path: Path):
     ops_m6 = _dot_ops(indexer, raw, pooled, 40 * RATIO + 2, 6, tmp_path)
     assert ops_m6["CustomKernel"] == 1, ops_m6
     assert ops_m6["DynamicSliceUpdate"] == 1, ops_m6
+
+
+def test_qsa_pooled_row_persists_cache_pooled_across_discarded_return_steps():
+    """Regression: dense_causal_fused and _QSA_HISTORY_ONLY discard _extend_pooled's
+    return value and rely on cache.pooled being updated across verify steps."""
+    indexer = _make_indexer(dtype=mx.bfloat16)
+    assert qpr.install(_model_wrap(indexer))["installed"]
+    installed = dict(qpr._STATE)
+
+    blocks = 64
+    raw, pooled_init = _make_banks(blocks, seed=314, dtype=mx.bfloat16)
+
+    for width in (1, 4, 6, 8, 12, 16):
+        def _step_discard_return(r, p, off, tot, _w=width):
+            bank = _DummyBank(r, p, off, _w, None)
+            _ = indexer._extend_pooled_fixed(bank, tot)
+            return bank.pooled
+
+        qpr._STATE["installed"] = False
+        stock_fn = mx.compile(_step_discard_return)
+        want_p = pooled_init
+        off = 4 * RATIO
+        with compiled_step_body():
+            for _ in range(3):
+                want_p = stock_fn(
+                    raw,
+                    want_p,
+                    mx.array(off, dtype=mx.int32),
+                    mx.array(off + width, dtype=mx.int32),
+                )
+                mx.eval(want_p)
+                off += width
+
+        qpr._STATE.update(installed)
+        fused_fn = mx.compile(_step_discard_return)
+        got_p = pooled_init
+        off = 4 * RATIO
+        with compiled_step_body():
+            for _ in range(3):
+                got_p = fused_fn(
+                    raw,
+                    got_p,
+                    mx.array(off, dtype=mx.int32),
+                    mx.array(off + width, dtype=mx.int32),
+                )
+                mx.eval(got_p)
+                off += width
+
+        np.testing.assert_array_equal(
+            _bits_u16(got_p),
+            _bits_u16(want_p),
+            err_msg=f"cache.pooled stale across discarded-return steps for width={width}",
+        )
+        if width >= RATIO:
+            assert not np.array_equal(_bits_u16(got_p), _bits_u16(pooled_init)), width
 
 
 # ---------------------------------------------------------------------------
