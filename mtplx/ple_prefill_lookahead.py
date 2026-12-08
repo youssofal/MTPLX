@@ -74,19 +74,23 @@ __all__ = [
     "COUNTERS",
     "EARLY_ENV_FLAG",
     "ENV_FLAG",
+    "SLOTS_ENV_FLAG",
     "STRICT_ENV_FLAG",
     "EarlyFirstGather",
     "PrefillLookahead",
     "active_early_first_gather",
     "active_lookahead",
     "count",
+    "default_max_in_flight",
     "early_enabled",
     "enabled",
     "first_gather_early_scope",
     "inertness_verdict",
+    "install_low_entropy_lookahead",
     "last_early_status",
     "last_scope_status",
     "prefill_lookahead_scope",
+    "prepare_sidecar_span_rows",
     "reject_unwired_prefill_loop",
     "reset_counters",
     "snapshot_counters",
@@ -94,6 +98,9 @@ __all__ = [
 ]
 
 ENV_FLAG = "MTPLX_QWEN4_PLE_PREFILL_LOOKAHEAD"
+SLOTS_ENV_FLAG = "MTPLX_QWEN4_PLE_PREFILL_LOOKAHEAD_SLOTS"
+_SMALL_MAC_RAM_LIMIT_BYTES = 36 * (1024**3)
+_MAX_IN_FLIGHT_CAP = 4
 
 #: Measurement law vs serving contract.  The engagement verdict below exists so
 #: an A/B can never report the control under the candidate's label (the
@@ -519,12 +526,345 @@ def first_gather_early_scope(early: "EarlyFirstGather | None", reason: str | Non
         early.close()
 
 
-class PrefillLookahead:
-    """One prepared prefill chunk, at most, at a time.
+def _system_ram_bytes() -> int | None:
+    try:
+        pages = int(os.sysconf("SC_PHYS_PAGES"))
+        page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        if pages > 0 and page_size > 0:
+            return pages * page_size
+    except (AttributeError, OSError, ValueError):
+        pass
+    return None
 
-    ``prepare`` runs on a single dedicated worker thread; the owner thread
-    never blocks on it except in :meth:`take`, and only for the span it is
-    about to consume anyway.
+
+def default_max_in_flight(total_ram_bytes: int | None = None) -> int:
+    """RAM-bounded async lookahead slot depth (1 on <= 36 GiB Macs, 2 on >= 48 GiB).
+
+    Each in-flight slot holds one prepared raw NumPy chunk staging dict (a few
+    megabytes). Overridable via ``MTPLX_QWEN4_PLE_PREFILL_LOOKAHEAD_SLOTS``
+    (positive integer clamped to ``[1, 4]``).
+    """
+    raw = (os.environ.get(SLOTS_ENV_FLAG) or "").strip()
+    if raw:
+        try:
+            val = int(raw)
+        except ValueError as exc:
+            raise ValueError(
+                f"{SLOTS_ENV_FLAG} must be a positive integer, got {raw!r}"
+            ) from exc
+        if val <= 0:
+            raise ValueError(
+                f"{SLOTS_ENV_FLAG} must be a positive integer, got {raw!r}"
+            )
+        return min(val, _MAX_IN_FLIGHT_CAP)
+    ram = _system_ram_bytes() if total_ram_bytes is None else int(total_ram_bytes)
+    if ram is None or ram <= _SMALL_MAC_RAM_LIMIT_BYTES:
+        return 1
+    return 2
+
+
+def _gather_readonly_rows_off_thread(
+    sidecar: Any,
+    flat: Any,
+    names: tuple[str, ...],
+    *,
+    vectorized: bool | None = None,
+    record: dict[str, Any] | None = None,
+    warm: str | None = None,
+) -> dict[str, Any] | None:
+    """Thread-safe read-only gather bypassing the owner-thread hot-row LRU.
+
+    Used strictly for large low-entropy prefill spans whose total hashed row
+    count exceeds the sidecar hot threshold while ``len(unique)`` drops at or
+    below it due to repeated prompt tokens. Never touches ``_flat_hot`` /
+    ``_hot``; returns bytes bit-identical to the owner-thread path.
+    """
+    import numpy as np
+
+    from mtplx.ple_row_gather import (
+        advise_rows,
+        cold_map_names,
+        enabled as _vectorized_enabled,
+        gather_matrices,
+        warm_decision,
+    )
+
+    uniq, inverse = np.unique(flat, return_inverse=True)
+    if getattr(sidecar, "_use_segmented_gather", False):
+        seg_table = getattr(sidecar, "_segmented_table", None)
+        if seg_table is not None:
+            mats = seg_table.gather_rows(
+                flat,
+                names=names,
+                verify_revision=bool(
+                    getattr(sidecar, "_verify_revision_on_gather", False)
+                ),
+                warm_mode=warm or getattr(sidecar, "prefill_warm", "advise"),
+            )
+            if record is not None:
+                record["path"] = "segmented"
+                record["rows"] = int(len(uniq))
+                record["resident_fraction"] = None
+            return mats
+    native_ssd = getattr(sidecar, "_native_ssd", None)
+    allowed_names = (
+        {"weight"}
+        if int(getattr(sidecar, "bits", 0) or 0) == 0
+        else {"weight", "scales", "biases"}
+    )
+    if (
+        native_ssd is not None
+        and not getattr(native_ssd, "closed", False)
+        and set(names).issubset(allowed_names)
+    ):
+        before_cold = int(native_ssd.stats().get("cold_pread_rows", 0))
+        mats = sidecar._native_gather_mats(flat, names)
+        after_cold = int(native_ssd.stats().get("cold_pread_rows", 0))
+        if after_cold > before_cold:
+            sidecar.pread_gathers = int(getattr(sidecar, "pread_gathers", 0)) + 1
+        else:
+            sidecar.vectorized_gathers = (
+                int(getattr(sidecar, "vectorized_gathers", 0)) + 1
+            )
+        if record is not None:
+            record["path"] = "native_ssd"
+            record["rows"] = int(len(uniq))
+            record["resident_fraction"] = None
+        return mats
+    raw_maps = getattr(sidecar, "_maps", None)
+    if not raw_maps:
+        return None
+    maps = {name: raw_maps[name][0] for name in names}
+    path = "pread"
+    fraction = None
+    if vectorized is None:
+        vectorized = _vectorized_enabled()
+    cold = None
+    if bool(vectorized) and len(uniq):
+        path, fraction = warm_decision(list(maps.values()), uniq)
+        cold = None if path == "vectorized" else cold_map_names(maps, uniq)
+    pool = getattr(sidecar, "_pool", None)
+    prefill_warm = warm or getattr(sidecar, "prefill_warm", "advise")
+    if path == "vectorized":
+        sidecar.vectorized_gathers = (
+            int(getattr(sidecar, "vectorized_gathers", 0)) + 1
+        )
+    elif (
+        bool(vectorized)
+        and pool is not None
+        and len(uniq)
+        and prefill_warm == "advise"
+        and advise_rows(
+            [maps[name] for name in cold] if cold else list(maps.values()),
+            uniq,
+        )
+        is not None
+    ):
+        sidecar.advised_gathers = int(getattr(sidecar, "advised_gathers", 0)) + 1
+        path = "advise"
+    else:
+        sidecar.pread_gathers = int(getattr(sidecar, "pread_gathers", 0)) + 1
+        if pool is not None and len(uniq):
+            if cold:
+                sidecar._warm(uniq, counted=False, only=cold)
+            else:
+                sidecar._warm(uniq, counted=False)
+    if record is not None:
+        record["path"] = path
+        record["rows"] = int(len(uniq))
+        record["resident_fraction"] = fraction
+    return gather_matrices(maps, uniq, inverse, names)
+
+
+def prepare_sidecar_span_rows(
+    embedding: Any,
+    plan_ids: Any,
+    start: int,
+    end: int,
+    *,
+    vectorized: bool | None = None,
+    record: dict[str, Any] | None = None,
+    warm: str | None = None,
+    min_servable_rows: int = 0,
+):
+    """Prepare one planned prefill span off-thread, including low-entropy chunks.
+
+    Delegates to ``embedding.prefill_lookahead_prepare`` first. If the sidecar
+    declines solely because repetitive tokens yielded ``len(unique)`` at or
+    below its hot-LRU threshold while the span's total row count strictly
+    exceeds ``min_servable_rows``, gathers the unique rows directly from the
+    read-only native SSD table or memmaps without touching the owner-thread LRU.
+    """
+    prepared = embedding.prefill_lookahead_prepare(
+        plan_ids, start, end, vectorized=vectorized, record=record, warm=warm
+    )
+    if prepared is not None:
+        return prepared
+    ngram_emb = getattr(embedding, "ngram_embedding", None)
+    sidecar = getattr(ngram_emb, "_sidecar", None)
+    if sidecar is None:
+        return None
+    ngram_heads = int(getattr(embedding, "ngram_heads", 0) or 0)
+    span_rows = max(0, int(end) - int(start)) * ngram_heads
+    threshold = max(0, int(min_servable_rows))
+    if span_rows <= threshold:
+        return None
+    flat = embedding._prefill_span_rows(plan_ids, start, end)
+    if int(flat.size) <= threshold:
+        return None
+    names = tuple(embedding._sidecar_map_names(sidecar))
+    mats = _gather_readonly_rows_off_thread(
+        sidecar, flat, names, vectorized=vectorized, record=record, warm=warm
+    )
+    if mats is None:
+        return None
+    count("low_entropy_bypass_hit")
+    return (flat, mats)
+
+
+def install_low_entropy_lookahead(
+    model: Any, *, total_ram_bytes: int | None = None
+) -> bool:
+    """Attach low-entropy async bypass + RAM-bounded double-buffering on ``model``.
+
+    Wraps instance methods ``ple_prefill_lookahead`` (and ``ple_first_gather_early``
+    when present) without mutating the model class. Returns True when installed.
+    """
+    target = None
+    candidates = [
+        model,
+        getattr(model, "language_model", None),
+        getattr(model, "model", None),
+        getattr(getattr(model, "language_model", None), "model", None),
+    ]
+    for obj in candidates:
+        if obj is not None and callable(getattr(obj, "ple_prefill_lookahead", None)):
+            target = obj
+            break
+    if target is None:
+        return False
+    if getattr(target, "_mtplx_ple_lookahead_v2_wrapped", False):
+        return False
+    ple_stage_idx = getattr(target, "_ple_stage_idx", None)
+    layers = getattr(target, "layers", None)
+    if ple_stage_idx is None or not layers:
+        return False
+    try:
+        embedding = layers[ple_stage_idx].ple.ple_embedding
+    except (AttributeError, IndexError, TypeError):
+        return False
+    if getattr(embedding, "_gpu_ple_table", None) is not None:
+        return False
+    if getattr(getattr(embedding, "ngram_embedding", None), "_sidecar", None) is None:
+        return False
+
+    orig_lookahead = target.ple_prefill_lookahead
+    slots = default_max_in_flight(total_ram_bytes=total_ram_bytes)
+
+    def _wrapped_ple_prefill_lookahead(token_ids, spans):
+        if not enabled():
+            return None
+        if getattr(embedding, "_gpu_ple_table", None) is not None:
+            return orig_lookahead(token_ids, spans)
+        sidecar = getattr(getattr(embedding, "ngram_embedding", None), "_sidecar", None)
+        if sidecar is None or os.environ.get("MTPLX_NGRAM_STAGE", "1") == "0":
+            return orig_lookahead(token_ids, spans)
+        embedding._np_consts()
+        vectorized = early_enabled()
+        min_rows = (
+            int(sidecar._HOT_PATH_MAX_ROWS)
+            if getattr(sidecar, "_hot_cap_rows", 0)
+            else 0
+        )
+        cur_slots = default_max_in_flight(total_ram_bytes=total_ram_bytes)
+        look = PrefillLookahead(
+            token_ids,
+            spans,
+            prepare=lambda start, end: prepare_sidecar_span_rows(
+                embedding,
+                look.token_ids,
+                start,
+                end,
+                vectorized=vectorized,
+                min_servable_rows=min_rows,
+            ),
+            rows_per_token=int(embedding.ngram_heads),
+            min_servable_rows=min_rows,
+            max_in_flight=cur_slots,
+        )
+        return look
+
+    orig_early = getattr(target, "ple_first_gather_early", None)
+    if callable(orig_early):
+
+        def _wrapped_ple_first_gather_early(token_ids, span):
+            if not early_enabled():
+                return None
+            if getattr(embedding, "_gpu_ple_table", None) is not None:
+                return orig_early(token_ids, span)
+            sidecar = getattr(
+                getattr(embedding, "ngram_embedding", None), "_sidecar", None
+            )
+            if sidecar is None or os.environ.get("MTPLX_NGRAM_STAGE", "1") == "0":
+                return orig_early(token_ids, span)
+            start, end = int(span[0]), int(span[1])
+            min_rows = (
+                int(sidecar._HOT_PATH_MAX_ROWS)
+                if getattr(sidecar, "_hot_cap_rows", 0)
+                else 0
+            )
+            if (end - start) * int(embedding.ngram_heads) <= min_rows:
+                count("early_span_not_servable")
+                return None
+            embedding._np_consts()
+            return EarlyFirstGather(
+                token_ids,
+                (start, end),
+                prepare=lambda ids, a, b, record: prepare_sidecar_span_rows(
+                    embedding,
+                    ids,
+                    a,
+                    b,
+                    vectorized=True,
+                    record=record,
+                    warm="pool",
+                    min_servable_rows=min_rows,
+                ),
+                prefetch_rest=lambda ids, a, record: embedding.first_gather_prefetch_rest(
+                    ids, a, record
+                ),
+            )
+
+        object.__setattr__(target, "ple_first_gather_early", _wrapped_ple_first_gather_early)
+
+    object.__setattr__(target, "ple_prefill_lookahead", _wrapped_ple_prefill_lookahead)
+    object.__setattr__(target, "_mtplx_ple_lookahead_v2_wrapped", True)
+    object.__setattr__(target, "_mtplx_ple_lookahead_slots", slots)
+    return True
+
+
+_LOOKAHEAD_POOL = None
+
+
+def _lookahead_pool():
+    global _LOOKAHEAD_POOL
+    if _LOOKAHEAD_POOL is None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        # Single ordered worker avoids head-of-line contention between chunk k+1
+        # and chunk k+2 while immediately pipelining k+2 behind k+1.
+        _LOOKAHEAD_POOL = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="ple-lookahead"
+        )
+    return _LOOKAHEAD_POOL
+
+
+class PrefillLookahead:
+    """Bounded async lookahead for prefill chunks (1 slot default, 2 double-buffered).
+
+    ``prepare`` runs on a single ordered worker thread; the owner thread never
+    blocks on it except in :meth:`take`, and only for the span it is about to
+    consume anyway.
     """
 
     def __init__(
@@ -536,6 +876,7 @@ class PrefillLookahead:
         submit: Callable[..., Any] | None = None,
         rows_per_token: int | None = None,
         min_servable_rows: int = 0,
+        max_in_flight: int = 1,
     ) -> None:
         import numpy as np
 
@@ -546,6 +887,7 @@ class PrefillLookahead:
         self._spans = [(int(a), int(b)) for a, b in spans]
         self._prepare = prepare
         self._submit = submit
+        self._max_in_flight = max(1, min(int(max_in_flight), _MAX_IN_FLIGHT_CAP))
         # The sidecar's OWN eligibility rule, handed down by the model
         # builder rather than restated here: ``prepare_rows_np`` declines a
         # gather whose unique row count is ``<= _SidecarGather.
@@ -562,13 +904,9 @@ class PrefillLookahead:
         self._min_servable_rows = max(0, int(min_servable_rows))
         self._pool = None
         if submit is None:
-            from concurrent.futures import ThreadPoolExecutor
-
-            self._pool = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="ple-lookahead"
-            )
+            self._pool = _lookahead_pool()
             self._submit = self._pool.submit
-        self._pending: tuple[int, Any] | None = None
+        self._pending_slots: dict[int, Any] = {}
         self._early: "EarlyFirstGather | None" = None
         self._hint: int | None = 0
         self._closed = False
@@ -677,6 +1015,42 @@ class PrefillLookahead:
 
     # -- one-slot lifecycle -------------------------------------------------
 
+    @property
+    def max_in_flight(self) -> int:
+        return self._max_in_flight
+
+    @property
+    def _pending(self) -> tuple[int, Any] | None:
+        if not self._pending_slots:
+            return None
+        first_key = next(iter(self._pending_slots))
+        return (first_key, self._pending_slots[first_key])
+
+    @_pending.setter
+    def _pending(self, value: tuple[int, Any] | None) -> None:
+        self._pending_slots.clear()
+        if value is not None:
+            self._pending_slots[int(value[0])] = value[1]
+
+    def _enqueue_one(self, index: int) -> bool:
+        idx = int(index)
+        if not (0 <= idx < len(self._spans)):
+            return False
+        if idx in self._pending_slots or len(self._pending_slots) >= self._max_in_flight:
+            return False
+        start, end = self._spans[idx]
+        self._pending_slots[idx] = self._submit(self._prepare, start, end)
+        self.submits += 1
+        count("submitted")
+        return True
+
+    def _top_up_from(self, start_index: int) -> None:
+        nxt = int(start_index)
+        while len(self._pending_slots) < self._max_in_flight and 0 <= nxt < len(self._spans):
+            if nxt not in self._pending_slots:
+                self._enqueue_one(nxt)
+            nxt += 1
+
     def adopt_early(self, early: "EarlyFirstGather | None") -> bool:
         """Take the request-arrival first-chunk gather as this lane's slot 0.
 
@@ -693,7 +1067,7 @@ class PrefillLookahead:
         edge, a different chunk width): the lane then submits span 0 itself.
         """
 
-        if self._closed or early is None or self._pending is not None:
+        if self._closed or early is None or self._pending_slots:
             return False
         if not self._spans:
             return False
@@ -703,45 +1077,52 @@ class PrefillLookahead:
         if not early.matches_plan(self._ids):
             count("early_plan_mismatch")
             return False
-        self._pending = (0, early.adopt())
+        self._pending_slots[0] = early.adopt()
         self._early = early
         self.submits += 1
         count("early_adopted")
+        if self._max_in_flight > 1:
+            self._top_up_from(1)
         return True
 
     def submit(self, index: int) -> None:
-        """Prepare span ``index`` on the worker unless a slot is already held."""
+        """Prepare span ``index`` on the worker up to ``max_in_flight`` slots."""
 
         if self._closed or index is None:
             return
-        if self._pending is not None:
+        idx = int(index)
+        if not (0 <= idx < len(self._spans)):
             return
-        if not (0 <= index < len(self._spans)):
+        if self._max_in_flight == 1:
+            self._enqueue_one(idx)
             return
-        start, end = self._spans[index]
-        self._pending = (index, self._submit(self._prepare, start, end))
-        self.submits += 1
-        count("submitted")
+        self._top_up_from(idx)
 
     def take(self, index: int):
         """Result prepared for ``index``, or None; the slot is always released."""
 
-        if int(index) == 0 and self._early is not None:
+        idx = int(index)
+        if idx == 0 and self._early is not None:
             self._early.note_needed()
-        pending = self._pending
-        if pending is None:
+        if not self._pending_slots:
             self.misses += 1
-            self._outcomes[int(index)] = "miss_empty"
+            self._outcomes[idx] = "miss_empty"
             count("miss_empty")
             return None
-        self._pending = None
-        pending_index, future = pending
-        if pending_index != index:
-            self._discard(future)
+        if idx not in self._pending_slots:
+            stale = list(self._pending_slots.values())
+            self._pending_slots.clear()
+            for fut in stale:
+                self._discard(fut)
             self.misses += 1
-            self._outcomes[int(index)] = "miss_wrong_span"
+            self._outcomes[idx] = "miss_wrong_span"
             count("miss_wrong_span")
             return None
+        # Drop any skipped earlier spans before taking ``idx``.
+        for key in [k for k in self._pending_slots if k < idx]:
+            self._discard(self._pending_slots.pop(key))
+        future = self._pending_slots.pop(idx)
+        pending_index = idx
         try:
             prepared = future.result()
         except BaseException:
@@ -760,15 +1141,15 @@ class PrefillLookahead:
             # apart from the engagement verdict.
             self.misses += 1
             self.ineligible += 1
-            small = not self.span_is_servable(int(index))
+            small = not self.span_is_servable(idx)
             outcome = "ineligible_small" if small else "ineligible"
             if small:
                 self.ineligible_small += 1
-            self._outcomes[int(index)] = outcome
+            self._outcomes[idx] = outcome
             count(f"miss_{outcome}")
             return None
         self.hits += 1
-        self._outcomes[int(index)] = "hit"
+        self._outcomes[idx] = "hit"
         count("hit")
         return prepared
 
@@ -842,13 +1223,14 @@ class PrefillLookahead:
         if self._closed:
             return
         self._closed = True
-        pending, self._pending = self._pending, None
-        if pending is not None:
-            self._discard(pending[1])
+        pending_items = list(self._pending_slots.values())
+        self._pending_slots.clear()
+        for fut in pending_items:
+            self._discard(fut)
             count("discarded_on_close")
-        if self._pool is not None:
-            self._pool.shutdown(wait=True)
-            self._pool = None
+        # Shared process-wide pool is reused across requests to avoid per-request
+        # thread spawn/teardown overhead; clear reference for lifecycle contracts.
+        self._pool = None
 
 
 @contextlib.contextmanager

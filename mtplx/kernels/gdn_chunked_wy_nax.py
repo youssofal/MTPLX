@@ -70,6 +70,7 @@ _STATE_RMS_BOUND = 1e-3
 
 _STATS: dict[str, int] = {
     "calls": 0,
+    "wy_calls": 0,
     "checks": 0,
     "check_failures": 0,
     "fallbacks": 0,
@@ -88,6 +89,7 @@ __all__ = [
     "launch_chunked_wy_nax",
     "stats",
     "try_chunked_wy_nax",
+    "warmup_chunked_wy_nax",
 ]
 
 
@@ -1208,7 +1210,58 @@ def _check(key: tuple, q, k, v, beta, g, state_in, *, is_log_g: bool) -> bool:
         )
         return False
     _CHECKED[key] = True
+    print(
+        f"[gdn-chunked-wy-nax] on for {key}: first {head} rows within {out_f:.1e} RMS "
+        f"(outputs) and {st_f:.1e} (state) of the stock kernel",
+        file=sys.stderr,
+        flush=True,
+    )
     return True
+
+
+def warmup_chunked_wy_nax(
+    *,
+    dtype: mx.Dtype = mx.bfloat16,
+    key_heads: int = 16,
+    key_dim: int = 128,
+    value_heads: int = 32,
+    value_dim: int = 128,
+    gate_dtype: mx.Dtype = mx.float32,
+    beta_dtype: mx.Dtype | None = None,
+    is_log_g: bool = True,
+) -> bool:
+    """Pre-compile and verify the chunked WY NAX kernels outside cold Turn-1 TTFT.
+
+    Runs the tiny 128-row synthetic canary once per template key (< 2 MB temp RAM)
+    and latches the verdict in ``_CHECKED``. Returns True when newly verified.
+    """
+    if not enabled():
+        return False
+    bdt = dtype if beta_dtype is None else beta_dtype
+    if dtype not in _SUPPORTED_DTYPES or gate_dtype not in _SUPPORTED_DTYPES or bdt not in _SUPPORTED_DTYPES:
+        return False
+    hk, dk, hv, dv = int(key_heads), int(key_dim), int(value_heads), int(value_dim)
+    if hk <= 0 or hv <= 0 or (hv % hk) != 0 or dk not in _SUPPORTED_DK or dv <= 0 or (dv % _VT) != 0:
+        return False
+    try:
+        if not (mx.metal.is_available() and mx.default_device() == mx.gpu):
+            return False
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        return False
+    key = (str(dtype), str(gate_dtype), str(bdt), hk, dk, hv, dv, bool(is_log_g))
+    if _CHECKED.get(key) is not None:
+        return False
+    rng = mx.random.key(29)
+    k_q, k_k, k_v, k_b, k_g = mx.random.split(rng, 5)
+    head = _CHECK_ROWS
+    q = (mx.random.normal((1, head, hk, dk), key=k_q) * (dk ** -0.5)).astype(dtype)
+    k = (mx.random.normal((1, head, hk, dk), key=k_k) * (dk ** -0.5)).astype(dtype)
+    v = (mx.random.normal((1, head, hv, dv), key=k_v) * 0.25).astype(dtype)
+    beta = mx.sigmoid(mx.random.normal((1, head, hv), key=k_b)).astype(bdt)
+    log_g = -mx.abs(mx.random.normal((1, head, hv), key=k_g) * 0.15) - 0.01
+    g = log_g.astype(gate_dtype) if is_log_g else mx.exp(log_g).astype(gate_dtype)
+    state_in = mx.zeros((1, hv, dv, dk), dtype=mx.float32)
+    return _check(key, q, k, v, beta, g, state_in, is_log_g=is_log_g)
 
 
 def try_chunked_wy_nax(
@@ -1249,6 +1302,7 @@ def try_chunked_wy_nax(
         _STATS["fallbacks"] += 1
         return None
     _STATS["calls"] += 1
+    _STATS["wy_calls"] += 1
     return launch_chunked_wy_nax(q, k, v, beta, g, state_in, is_log_g=is_log_g)
 
 

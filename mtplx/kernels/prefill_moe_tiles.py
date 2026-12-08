@@ -125,11 +125,13 @@ import numpy as np
 from mtplx import nax_detect
 
 __all__ = [
+    "ENV_FUSED_OUT_H32",
     "ENV_ONE_EXPERT_VIEW",
     "ENV_SMODE_MOE_A8",
     "ENV_SMODE_MOE_A8_MIN_ROWS",
     "down",
     "down_enabled",
+    "fused_out_h32_enabled",
     "gate_up",
     "gate_up_a8",
     "gate_up_a8_applies",
@@ -161,8 +163,14 @@ ENV_ROUTE_STATS = "MTPLX_QWEN4_PREFILL_MOE_ROUTE_STATS"
 #: Opt-in S-Mode dynamic per-group INT8 activation MoE Gate+Up prefill (Q4/Q6/Q8).
 ENV_SMODE_MOE_A8 = "MTPLX_SMODE_MOE_A8_PREFILL"
 ENV_SMODE_MOE_A8_MIN_ROWS = "MTPLX_SMODE_MOE_A8_MIN_ROWS"
+#: Fused output block-32 FWHT epilogue inside ``switch_gate_up`` feeding ``lut4_lm`` ``down_proj``.
+ENV_FUSED_OUT_H32 = "MTPLX_PREFILL_MOE_FUSED_OUT_H32"
 #: Optional one-expert ``w[:1]`` view binding to avoid MLX's 50 MB CB split cap.
 ENV_ONE_EXPERT_VIEW = "MTPLX_MOE_ONE_EXPERT_VIEW_BIND"
+_PREROTATED_H: ContextVar[tuple[Any, Any, Any, int, str] | None] = ContextVar(
+    "mtplx_prefill_moe_prerotated_h", default=None
+)
+_SIGN_DTYPES = (mx.int8, mx.bfloat16, mx.float16, mx.float32)
 _ONE_EXPERT_VIEW_MIN_BYTES = 50 * 1024 * 1024
 _A8_BITS = (4, 6, 8)
 _A8_GROUPS = (32, 64, 128)
@@ -280,12 +288,53 @@ inline void mtplx_dequantize_lut4_tg256(
         }
     }
 }
+template <typename OST>
+inline float4 mtplx_ld_sign4(const device OST* p) {
+    return float4(*reinterpret_cast<const device vec<OST, 4>*>(p));
+}
+
+template <typename OST>
+inline float4 mtplx_ld_sign4(const constant OST* p) {
+    return float4(*reinterpret_cast<const constant vec<OST, 4>*>(p));
+}
+
+inline float4 mtplx_fwht16_nax(float4 v, short coord_x) {
+    const float4 a(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+    const float4 b(a.x + a.z, a.y + a.w, a.x - a.z, a.y - a.w);
+    const float4 p4 = metal::simd_shuffle_xor(b, ushort(1));
+    const bool s4 = (coord_x & 4) != 0;
+    const float4 c = s4 ? (p4 - b) : (b + p4);
+    const float4 p8 = metal::simd_shuffle_xor(c, ushort(8));
+    const bool s8 = (coord_x & 8) != 0;
+    return s8 ? (p8 - c) : (c + p8);
+}
+
+inline void mtplx_fwht32_quad(thread float4& v0, thread float4& v1, uint sub) {
+    const float4 a0(v0.x + v0.y, v0.x - v0.y, v0.z + v0.w, v0.z - v0.w);
+    const float4 a1(v1.x + v1.y, v1.x - v1.y, v1.z + v1.w, v1.z - v1.w);
+    const float4 b0(a0.x + a0.z, a0.y + a0.w, a0.x - a0.z, a0.y - a0.w);
+    const float4 b1(a1.x + a1.z, a1.y + a1.w, a1.x - a1.z, a1.y - a1.w);
+    const float4 p4_0 = metal::simd_shuffle_xor(b0, ushort(1));
+    const float4 p4_1 = metal::simd_shuffle_xor(b1, ushort(1));
+    const bool s4 = (sub & 1u) != 0u;
+    const float4 c0 = s4 ? (p4_0 - b0) : (b0 + p4_0);
+    const float4 c1 = s4 ? (p4_1 - b1) : (b1 + p4_1);
+    const float4 p8_0 = metal::simd_shuffle_xor(c0, ushort(2));
+    const float4 p8_1 = metal::simd_shuffle_xor(c1, ushort(2));
+    const bool s8 = (sub & 2u) != 0u;
+    const float4 d0 = s8 ? (p8_0 - c0) : (c0 + p8_0);
+    const float4 d1 = s8 ? (p8_1 - c1) : (c1 + p8_1);
+    constexpr float INV_SQRT32 = 0.17677669529663689f;
+    v0 = (d0 + d1) * INV_SQRT32;
+    v1 = (d0 - d1) * INV_SQRT32;
+}
 #endif
 """
 _STATS: dict[str, int] = {
     "down_calls": 0,
     "gate_up_calls": 0,
     "gate_up_a8_calls": 0,
+    "fused_out_h32_calls": 0,
     "one_expert_views_bound": 0,
     "fallbacks": 0,
     "checks": 0,
@@ -379,6 +428,15 @@ def gate_up_enabled(*, mode: str = "affine") -> bool:
     return _truthy(ENV_GATE_UP)
 
 
+def fused_out_h32_enabled() -> bool:
+    """True when ``switch_gate_up`` fuses ``down_proj``'s block-32 FWHT into its epilogue."""
+
+    raw = (os.environ.get(ENV_FUSED_OUT_H32) or "").strip().lower()
+    if raw in _FALSY:
+        return False
+    return True
+
+
 def min_rows(*, mode: str = "affine") -> int:
     """The fewest routed rows a call needs (1 for ``lut4_lm``, shipped floor for affine)."""
 
@@ -466,7 +524,7 @@ _SOURCE = r"""
     constexpr int COLS = OUTC / OUT_STEP;
     constexpr int THREADS = RG * WN * 32;
 
-    threadgroup T w_tile[(DB ? 2 : 1) * TILE];
+    alignas(16) threadgroup T w_tile[(DB ? 2 : 1) * TILE];
     threadgroup half2 lut2[LUT4 ? 256 : 1];
 
     int tile;
@@ -719,7 +777,161 @@ _SOURCE = r"""
         }
     });
 
-    if (rows > 0) {
+    if constexpr (PAIR && OUT_H32) {
+        // Fuse block-32 Sylvester FWHT (with optional pre-rotation signs) directly into
+        // the SwiGLU epilogue so downstream lut4_lm down_proj skips a standalone DRAM pass.
+        // Every threadgroup covers OUT_STEP == BN / 2 == 32 contiguous output columns.
+        // Bit-identical to storing T SwiGLU output then running mtplx_prefill_fwht32_vec.
+        constexpr float INV_SQRT32 = 0.17677669529663689f;
+        const int col_base = ct * (BN / 2);
+        device T* out = y + size_t(row0 + int(rg) * SMR) * OUTC + size_t(col_base);
+        if constexpr (TNF == 4) {
+            // WN == 1: one simdgroup holds all 32 columns (n=0: 0..15, n=2: 16..31).
+            // Zero threadgroup memory and zero barriers required.
+            if (rows > 0) {
+                float4 s0(1.0f);
+                float4 s1(1.0f);
+                if constexpr (HAS_OUT_SIGNS) {
+                    s0 = mtplx_ld_sign4(out_signs + col_base + coord.x);
+                    s1 = mtplx_ld_sign4(out_signs + col_base + 16 + coord.x);
+                }
+                for (short i = 0; i < TMF; i++) {
+                    for (short r = 0; r < 2; r++) {
+                        const short row = i * 16 + coord.y + r * 8;
+                        vec<T, 4> ov0, ov1;
+                        for (short c = 0; c < 4; c++) {
+                            const short e = r * 4 + c;
+                            const T g0 = static_cast<T>(acc.frag_at(i, 0)[e]);
+                            const T u0 = static_cast<T>(acc.frag_at(i, 1)[e]);
+                            ov0[c] = Multiply()(Multiply()(g0, Sigmoid()(g0)), u0);
+                            const T g1 = static_cast<T>(acc.frag_at(i, 2)[e]);
+                            const T u1 = static_cast<T>(acc.frag_at(i, 3)[e]);
+                            ov1[c] = Multiply()(Multiply()(g1, Sigmoid()(g1)), u1);
+                        }
+                        float4 v0 = float4(ov0);
+                        float4 v1 = float4(ov1);
+                        if constexpr (HAS_OUT_SIGNS) {
+                            v0 *= s0;
+                            v1 *= s1;
+                        }
+                        const float4 d0 = mtplx_fwht16_nax(v0, coord.x);
+                        const float4 d1 = mtplx_fwht16_nax(v1, coord.x);
+                        if (row < rows) {
+                            *reinterpret_cast<device vec<T, 4>*>(out + size_t(row) * OUTC + coord.x) =
+                                vec<T, 4>((d0 + d1) * INV_SQRT32);
+                            *reinterpret_cast<device vec<T, 4>*>(out + size_t(row) * OUTC + 16 + coord.x) =
+                                vec<T, 4>((d0 - d1) * INV_SQRT32);
+                        }
+                    }
+                }
+            }
+        } else {
+            // WN == 2 (TNF == 2): cg=0 holds cols 0..15, cg=1 holds cols 16..31.
+            // Reuse dead w_tile to exchange only the final stride-16 half-block.
+            // Barriers run unconditionally across all row groups (including rows == 0).
+            if constexpr (!DB) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            threadgroup float* h_s = reinterpret_cast<threadgroup float*>(w_tile);
+            constexpr int W_TILE_FLOATS = ((DB ? 2 : 1) * TILE * int(sizeof(T))) / 4;
+            const int half_off = int(cg) * 16;
+            const int peer_off = (1 - int(cg)) * 16;
+            float4 s_half(1.0f);
+            if constexpr (HAS_OUT_SIGNS) {
+                s_half = mtplx_ld_sign4(out_signs + col_base + half_off + coord.x);
+            }
+            if constexpr (RG * SMR * 36 <= W_TILE_FLOATS) {
+                // Fast path (covers all default plans): single barrier for the whole tile.
+                constexpr int H_STRIDE = 36;
+                float4 d_loc[TMF][2];
+                if (rows > 0) {
+                    for (short i = 0; i < TMF; i++) {
+                        for (short r = 0; r < 2; r++) {
+                            const short row = i * 16 + coord.y + r * 8;
+                            vec<T, 4> ov;
+                            for (short c = 0; c < 4; c++) {
+                                const short e = r * 4 + c;
+                                const T gate = static_cast<T>(acc.frag_at(i, 0)[e]);
+                                const T up = static_cast<T>(acc.frag_at(i, 1)[e]);
+                                ov[c] = Multiply()(Multiply()(gate, Sigmoid()(gate)), up);
+                            }
+                            float4 v = float4(ov);
+                            if constexpr (HAS_OUT_SIGNS) {
+                                v *= s_half;
+                            }
+                            const float4 d = mtplx_fwht16_nax(v, coord.x);
+                            d_loc[i][r] = d;
+                            if (row < rows) {
+                                *reinterpret_cast<threadgroup float4*>(
+                                    h_s + (int(rg) * SMR + int(row)) * H_STRIDE + half_off + coord.x
+                                ) = d;
+                            }
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (rows > 0) {
+                    for (short i = 0; i < TMF; i++) {
+                        for (short r = 0; r < 2; r++) {
+                            const short row = i * 16 + coord.y + r * 8;
+                            if (row < rows) {
+                                const float4 peer = *reinterpret_cast<const threadgroup float4*>(
+                                    h_s + (int(rg) * SMR + int(row)) * H_STRIDE + peer_off + coord.x
+                                );
+                                const float4 comb = (cg == 0) ? (d_loc[i][r] + peer) : (peer - d_loc[i][r]);
+                                *reinterpret_cast<device vec<T, 4>*>(
+                                    out + size_t(row) * OUTC + half_off + coord.x
+                                ) = vec<T, 4>(comb * INV_SQRT32);
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Slabbed fallback for oversized forced plans (RG batched if needed).
+                constexpr int MAX_RG_BATCH = W_TILE_FLOATS / 256;
+                for (int rg0 = 0; rg0 < RG; rg0 += MAX_RG_BATCH) {
+                    const bool in_batch = int(rg) >= rg0 && int(rg) < rg0 + MAX_RG_BATCH;
+                    const int rg_loc = int(rg) - rg0;
+                    for (short i = 0; i < TMF; i++) {
+                        for (short r = 0; r < 2; r++) {
+                            const short row = i * 16 + coord.y + r * 8;
+                            float4 d(0.0f);
+                            if (in_batch && rows > 0) {
+                                vec<T, 4> ov;
+                                for (short c = 0; c < 4; c++) {
+                                    const short e = r * 4 + c;
+                                    const T gate = static_cast<T>(acc.frag_at(i, 0)[e]);
+                                    const T up = static_cast<T>(acc.frag_at(i, 1)[e]);
+                                    ov[c] = Multiply()(Multiply()(gate, Sigmoid()(gate)), up);
+                                }
+                                float4 v = float4(ov);
+                                if constexpr (HAS_OUT_SIGNS) {
+                                    v *= s_half;
+                                }
+                                d = mtplx_fwht16_nax(v, coord.x);
+                                if (row < rows) {
+                                    *reinterpret_cast<threadgroup float4*>(
+                                        h_s + (rg_loc * 8 + int(coord.y)) * 32 + half_off + coord.x
+                                    ) = d;
+                                }
+                            }
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                            if (in_batch && rows > 0 && row < rows) {
+                                const float4 peer = *reinterpret_cast<const threadgroup float4*>(
+                                    h_s + (rg_loc * 8 + int(coord.y)) * 32 + peer_off + coord.x
+                                );
+                                const float4 comb = (cg == 0) ? (d + peer) : (peer - d);
+                                *reinterpret_cast<device vec<T, 4>*>(
+                                    out + size_t(row) * OUTC + half_off + coord.x
+                                ) = vec<T, 4>(comb * INV_SQRT32);
+                            }
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                        }
+                    }
+                }
+            }
+        }
+    } else if (rows > 0) {
         if constexpr (PAIR) {
             // An even fragment holds gate values and the next one the up values
             // of the same outputs.  Each is rounded to T as the stock gather's
@@ -797,7 +1009,7 @@ _SIMD_SOURCE = r"""
 
     using mma_t = BlockMMA<T, T, SM, BN, BK, 1, WN, false, true, BK_PAD, BK_PAD>;
 
-    threadgroup T x_tile[BM * BK_PAD];
+    alignas(16) threadgroup T x_tile[BM * BK_PAD];
     threadgroup T w_tile[BN * BK_PAD];
     threadgroup half2 lut2[LUT4 ? 256 : 1];
     static_assert(!LUT4 || THREADS <= 256, "LUT4 SIMD threadgroup must not exceed 256 threads");
@@ -933,7 +1145,62 @@ _SIMD_SOURCE = r"""
         }
     }
 
-    if (rows > 0) {
+    if constexpr (PAIR && OUT_H32) {
+        static_assert((BN / 2) % 32 == 0, "OUT_H32 requires BN / 2 divisible by 32");
+        constexpr int HALF_BN = BN / 2;
+        constexpr int BPR = HALF_BN / 32;
+        constexpr short TMS = SM / 8;
+        constexpr short TNS = BN / (8 * WN);
+        const int col_base = ct * HALF_BN;
+        device T* out = y + size_t(row0 + rg * SM) * OUTC + size_t(col_base);
+        threadgroup float* h_s = reinterpret_cast<threadgroup float*>(x_tile);
+        const int rg_tid = cg * 32 + lane;
+        const int blk = rg_tid >> 2;
+        const uint sub = uint(rg_tid) & 3u;
+        const bool active_blk = blk < 8 * BPR;
+        const short r_in_slab = short(active_blk ? (blk / BPR) : 0);
+        const int b_in_row = active_blk ? (blk % BPR) : 0;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (short i = 0; i < TMS; i++) {
+            if (rows > 0) {
+                const short row = mma_op.sm + i * 8;
+                if (row < rows) {
+                    for (short j = 0; j < TNS / 2; j++) {
+                        for (short e = 0; e < 2; e++) {
+                            const T gate = static_cast<T>(mma_op.Ctile.frag_at(i, j)[e]);
+                            const T up = static_cast<T>(mma_op.Ctile.frag_at(i, j + TNS / 2)[e]);
+                            const T act = Multiply()(gate, Sigmoid()(gate));
+                            const T ov = Multiply()(act, up);
+                            h_s[(rg * 8 + int(mma_op.sm)) * HALF_BN + int(mma_op.sn) + int(j) * 8 * WN + int(e)] =
+                                float(ov);
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const short out_row = i * 8 + r_in_slab;
+            const bool live_row = active_blk && (out_row < rows);
+            float4 v0(0.0f);
+            float4 v1(0.0f);
+            if (live_row) {
+                const int s_off = (rg * 8 + int(r_in_slab)) * HALF_BN + b_in_row * 32 + int(sub) * 4;
+                v0 = *reinterpret_cast<const threadgroup float4*>(h_s + s_off);
+                v1 = *reinterpret_cast<const threadgroup float4*>(h_s + s_off + 16);
+                if constexpr (HAS_OUT_SIGNS) {
+                    const int g_off = col_base + b_in_row * 32 + int(sub) * 4;
+                    v0 *= mtplx_ld_sign4(out_signs + g_off);
+                    v1 *= mtplx_ld_sign4(out_signs + g_off + 16);
+                }
+            }
+            mtplx_fwht32_quad(v0, v1, sub);
+            if (live_row) {
+                const size_t d_off = size_t(out_row) * OUTC + size_t(b_in_row * 32 + int(sub) * 4);
+                *reinterpret_cast<device vec<T, 4>*>(out + d_off) = vec<T, 4>(v0);
+                *reinterpret_cast<device vec<T, 4>*>(out + d_off + 16) = vec<T, 4>(v1);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else if (rows > 0) {
         if constexpr (PAIR) {
             // Each value rounded to T as the gather's own store rounds it,
             // then silu(gate) * up with MLX's functors, a rounding after each
@@ -1009,7 +1276,7 @@ def _simd_kernel():
         name="mtplx_prefill_moe_tiles_simd",
         input_names=[
             "x", "w", "scales", "biases", "wu", "scales_u", "biases_u",
-            "tile_start", "row_start", "row_map",
+            "tile_start", "row_start", "row_map", "out_signs",
         ],
         output_names=["y"],
         source=_SIMD_SOURCE,
@@ -1048,6 +1315,8 @@ def _launch_simd(
     paired: bool = False,
     lut4: bool = False,
     up=None,
+    out_h32: bool = False,
+    out_signs: mx.array | None = None,
     _experts_override: int | None = None,
 ):
     """One product on the simdgroup-matrix kernel: ``gather_qmm`` of the
@@ -1082,14 +1351,18 @@ def _launch_simd(
     tile_start, row_start = _schedule(idx, experts, bm)
     tiles = (rows + bm - 1) // bm + experts  # every expert adds at most one partial tile
     mapped = row_map is not None
+    use_out_h32 = bool(paired and out_h32)
+    has_out_signs = bool(use_out_h32 and out_signs is not None)
+    os_in = out_signs if has_out_signs else _no_signs()
     (y,) = _simd_kernel()(
         inputs=[
             x.reshape(-1, k), w, scales, b_buf, wu, su, bu,
-            tile_start, row_start, row_map if mapped else _no_map(),
+            tile_start, row_start, row_map if mapped else _no_map(), os_in,
         ],
         template=[
             ("T", x.dtype),
             ("ST", scales.dtype),
+            ("OST", os_in.dtype),
             ("GS", int(group_size)),
             ("BITS", int(bits)),
             ("KD", k),
@@ -1101,6 +1374,8 @@ def _launch_simd(
             ("MAPPED", bool(mapped)),
             ("PAIR", bool(paired)),
             ("LUT4", bool(lut4)),
+            ("OUT_H32", use_out_h32),
+            ("HAS_OUT_SIGNS", has_out_signs),
             ("RG", int(rg)),
             ("WN", int(wn)),
             ("LT", loading),
@@ -1124,7 +1399,7 @@ def _kernel():
         name="mtplx_prefill_moe_tiles",
         input_names=[
             "x", "w", "scales", "biases", "wu", "scales_u", "biases_u",
-            "tile_start", "row_start", "row_map",
+            "tile_start", "row_start", "row_map", "out_signs",
         ],
         output_names=["y"],
         source=_SOURCE,
@@ -1139,6 +1414,18 @@ def _metal_type_name(dtype: Any) -> str:
     if dtype == mx.bfloat16:
         return "bfloat"
     raise ValueError(f"Unsupported prefill_moe_tiles dtype={dtype!r}")
+
+
+def _sign_metal_type_name(dtype: Any) -> str:
+    if dtype == mx.int8:
+        return "char"
+    if dtype == mx.float16:
+        return "half"
+    if dtype == mx.bfloat16:
+        return "bfloat"
+    if dtype == mx.float32:
+        return "float"
+    raise ValueError(f"Unsupported prefill_moe_tiles sign dtype={dtype!r}")
 
 
 def _mlx_preamble_text() -> str:
@@ -1170,6 +1457,9 @@ def prefill_moe_tiles_simd_standalone_metal(
     lut4: bool = True,
     rg: int = 2,
     wn: int = 2,
+    out_h32: bool = False,
+    has_out_signs: bool = False,
+    out_sign_dtype: Any = mx.int8,
 ) -> str:
     """Emit a standalone compilable Metal 3.1 unit for ``_SIMD_SOURCE``."""
 
@@ -1179,6 +1469,9 @@ def prefill_moe_tiles_simd_standalone_metal(
     preamble = _mlx_preamble_text()
     t_str = _metal_type_name(dtype)
     st_str = _metal_type_name(scale_dtype)
+    ost_str = _sign_metal_type_name(out_sign_dtype)
+    use_out_h32 = bool(paired and out_h32)
+    use_out_signs = bool(use_out_h32 and has_out_signs)
     ud_v = nd if ud is None else int(ud)
     uoff_v = (nd // 2 if paired else 0) if uoff is None else int(uoff)
     outc_v = (nd // 2 if paired else nd) if outc is None else int(outc)
@@ -1190,6 +1483,7 @@ def prefill_moe_tiles_simd_standalone_metal(
         f"{preamble}\n{headers}\n"
         f"using T = {t_str};\n"
         f"using ST = {st_str};\n"
+        f"using OST = {ost_str};\n"
         f"constant constexpr int GS = {int(group_size)};\n"
         f"constant constexpr int BITS = {int(bits)};\n"
         f"constant constexpr int KD = {int(kd)};\n"
@@ -1201,6 +1495,8 @@ def prefill_moe_tiles_simd_standalone_metal(
         f"constant constexpr bool MAPPED = {'true' if mapped else 'false'};\n"
         f"constant constexpr bool PAIR = {'true' if paired else 'false'};\n"
         f"constant constexpr bool LUT4 = {'true' if lut4 else 'false'};\n"
+        f"constant constexpr bool OUT_H32 = {'true' if use_out_h32 else 'false'};\n"
+        f"constant constexpr bool HAS_OUT_SIGNS = {'true' if use_out_signs else 'false'};\n"
         f"constant constexpr int RG = {int(rg)};\n"
         f"constant constexpr int WN = {int(wn)};\n"
         f"constant constexpr int LT = {lt};\n"
@@ -1216,7 +1512,8 @@ def prefill_moe_tiles_simd_standalone_metal(
         "    const device int* tile_start [[buffer(7)]],\n"
         "    const device int* row_start [[buffer(8)]],\n"
         "    const device uint* row_map [[buffer(9)]],\n"
-        f"    device {t_str}* y [[buffer(10)]],\n"
+        f"    const device {ost_str}* out_signs [[buffer(10)]],\n"
+        f"    device {t_str}* y [[buffer(11)]],\n"
         "    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],\n"
         "    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],\n"
         "    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]\n"
@@ -1242,6 +1539,9 @@ def prefill_moe_tiles_nax_standalone_metal(
     paired: bool = True,
     lut4: bool = True,
     tiling: Plan | None = None,
+    out_h32: bool = False,
+    has_out_signs: bool = False,
+    out_sign_dtype: Any = mx.int8,
 ) -> str:
     """Emit a standalone compilable Metal 4.0 unit for ``_SOURCE`` (NAX)."""
 
@@ -1253,6 +1553,9 @@ def prefill_moe_tiles_nax_standalone_metal(
     preamble = _mlx_preamble_text()
     t_str = _metal_type_name(dtype)
     st_str = _metal_type_name(scale_dtype)
+    ost_str = _sign_metal_type_name(out_sign_dtype)
+    use_out_h32 = bool(paired and out_h32)
+    use_out_signs = bool(use_out_h32 and has_out_signs)
     pl = Plan(2, 2, 2, True, 0) if tiling is None else tiling
     ud_v = nd if ud is None else int(ud)
     uoff_v = (nd // 2 if paired else 0) if uoff is None else int(uoff)
@@ -1261,6 +1564,7 @@ def prefill_moe_tiles_nax_standalone_metal(
         f"{preamble}\n{headers}\n{_LUT4_HEADER}\n"
         f"using T = {t_str};\n"
         f"using ST = {st_str};\n"
+        f"using OST = {ost_str};\n"
         f"constant constexpr int GS = {int(group_size)};\n"
         f"constant constexpr int BITS = {int(bits)};\n"
         f"constant constexpr int KD = {int(kd)};\n"
@@ -1272,6 +1576,8 @@ def prefill_moe_tiles_nax_standalone_metal(
         f"constant constexpr bool PAIR = {'true' if paired else 'false'};\n"
         f"constant constexpr bool MAPPED = {'true' if mapped else 'false'};\n"
         f"constant constexpr bool LUT4 = {'true' if lut4 else 'false'};\n"
+        f"constant constexpr bool OUT_H32 = {'true' if use_out_h32 else 'false'};\n"
+        f"constant constexpr bool HAS_OUT_SIGNS = {'true' if use_out_signs else 'false'};\n"
         f"constant constexpr int TMF = {int(pl.tm)};\n"
         f"constant constexpr int TNF = {int(pl.tn)};\n"
         f"constant constexpr int RG = {int(pl.rg)};\n"
@@ -1290,7 +1596,8 @@ def prefill_moe_tiles_nax_standalone_metal(
         "    const device int* tile_start [[buffer(7)]],\n"
         "    const device int* row_start [[buffer(8)]],\n"
         "    const device uint* row_map [[buffer(9)]],\n"
-        f"    device {t_str}* y [[buffer(10)]],\n"
+        f"    const device {ost_str}* out_signs [[buffer(10)]],\n"
+        f"    device {t_str}* y [[buffer(11)]],\n"
         "    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],\n"
         "    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],\n"
         "    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]\n"
@@ -1412,6 +1719,8 @@ def _launch(
     tiling: Plan,
     lut4: bool = False,
     up=None,
+    out_h32: bool = False,
+    out_signs: mx.array | None = None,
     _experts_override: int | None = None,
 ):
     """One product.  ``paired``: ``w`` is a fused [gate | up] weight (``up`` None)
@@ -1440,16 +1749,20 @@ def _launch(
     else:
         grid = (cols * threads, tiles, 1)
     mapped = row_map is not None
+    use_out_h32 = bool(paired and out_h32)
+    has_out_signs = bool(use_out_h32 and out_signs is not None)
+    os_in = out_signs if has_out_signs else _no_signs()
     w_bind, _keep_w = one_expert_view_if_aliased(w)
     wu_bind, _keep_wu = (w_bind, _keep_w) if wu is w else one_expert_view_if_aliased(wu)
     (y,) = _kernel()(
         inputs=[
             x.reshape(-1, k), w_bind, scales, b_buf, wu_bind, su, bu, tile_start, row_start,
-            row_map if mapped else _no_map(),
+            row_map if mapped else _no_map(), os_in,
         ],
         template=[
             ("T", x.dtype),
             ("ST", scales.dtype),
+            ("OST", os_in.dtype),
             ("GS", int(group_size)),
             ("BITS", int(bits)),
             ("KD", k),
@@ -1461,6 +1774,8 @@ def _launch(
             ("PAIR", bool(paired)),
             ("MAPPED", bool(mapped)),
             ("LUT4", bool(lut4)),
+            ("OUT_H32", use_out_h32),
+            ("HAS_OUT_SIGNS", has_out_signs),
             ("TMF", int(tiling.tm)),
             ("TNF", int(tiling.tn)),
             ("RG", int(tiling.rg)),
@@ -1665,6 +1980,39 @@ def _dequant_lut4_rows_f32(w_sub: mx.array, s_sub: mx.array, group_size: int) ->
     ).reshape(*lead, k)
 
 
+def _validate_out_h32(
+    out_hadamard_block: int,
+    out_signs: mx.array | None,
+    out_sign_mode: str,
+    out_cols: int,
+) -> tuple[bool, mx.array | None]:
+    hb = int(out_hadamard_block)
+    if hb == 0:
+        if out_signs is not None:
+            raise ValueError("prefill_moe_tiles received out_signs with out_hadamard_block=0")
+        return False, None
+    if hb != 32:
+        raise ValueError(f"prefill_moe_tiles requires out_hadamard_block in (0, 32), got {hb}")
+    if str(out_sign_mode) != "pre":
+        raise ValueError(f"prefill_moe_tiles requires out_sign_mode='pre', got {out_sign_mode!r}")
+    if out_cols % 32 != 0:
+        raise ValueError(
+            f"prefill_moe_tiles out_hadamard_block=32 requires out_cols % 32 == 0, got {out_cols}"
+        )
+    if out_signs is not None and (
+        not isinstance(out_signs, mx.array)
+        or out_signs.ndim != 1
+        or int(out_signs.shape[0]) != out_cols
+        or out_signs.dtype not in _SIGN_DTYPES
+    ):
+        raise ValueError(
+            f"prefill_moe_tiles out_signs must be 1D ({out_cols},) in {_SIGN_DTYPES}, "
+            f"got {type(out_signs).__name__} {getattr(out_signs, 'shape', None)} "
+            f"{getattr(out_signs, 'dtype', None)}"
+        )
+    return True, out_signs
+
+
 def _lut4_canary_key(
     op: str,
     dtype: mx.Dtype,
@@ -1674,10 +2022,12 @@ def _lut4_canary_key(
     w_shape: tuple[int, ...],
     extra_flag: bool,
     tiling: Any,
+    out_h32: bool = False,
+    out_sign_dtype: Any = None,
 ) -> tuple:
     # Regime-independent key: lut4_lm does not compare against MLX's sorted affine
     # kernel, so one verified canary covers both wide and narrow tail chunks.
-    return (
+    base = (
         op,
         "lut4_lm",
         dtype,
@@ -1688,6 +2038,9 @@ def _lut4_canary_key(
         bool(extra_flag),
         tiling,
     )
+    if out_h32:
+        return (*base, True, None if out_sign_dtype is None else str(out_sign_dtype))
+    return base
 
 
 def warmup_lut4_canary(
@@ -1700,20 +2053,25 @@ def warmup_lut4_canary(
     hidden_size: int = 2048,
     inter_size: int = 512,
     rows_samples: tuple[int, ...] = (2048 * 8, 256 * 8),
+    in_sign_dtypes: tuple[mx.Dtype | None, ...] = (mx.int8, None),
+    out_h32_specs: tuple[tuple[bool, mx.Dtype | None], ...] = ((False, None), (True, mx.int8)),
+    warm_down: bool = True,
 ) -> int:
     """Pre-compile and verify ``lut4_lm`` prefill tile kernels outside cold TTFT.
 
-    Runs a tiny 1-expert, 2-row synthetic canary for each distinct tiling plan
-    reached by ``rows_samples`` (both ``gate_up`` and ``down``) without
-    allocating full multi-expert weight tensors. Returns the number of newly
-    verified keys latched into ``_CHECKED``.
+    Runs a tiny 1-expert, 2-row synthetic canary (<= 2 MB temp RAM) for each
+    distinct tiling plan reached by ``rows_samples`` across requested
+    ``gate_up`` ``out_h32_specs`` (and ``down`` when ``warm_down`` is True),
+    plus ``mtplx_prefill_fwht32_vec`` for each requested ``in_sign_dtypes``
+    (both ``HAS_SIGNS=True`` and ``HAS_SIGNS=False``). Returns the number of
+    newly verified keys latched into ``_CHECKED``.
     """
     if not (mx.metal.is_available() and mx.default_device() == mx.gpu):
         return 0
     sdt = dtype if scale_dtype is None else scale_dtype
     gs = int(group_size)
     b = int(bits)
-    if b != 4 or gs not in _LUT4_GROUPS or dtype not in _DTYPES:
+    if b != 4 or gs not in _LUT4_GROUPS or dtype not in _DTYPES or sdt not in _DTYPES:
         return 0
     if (2 * inter_size) % BN != 0 or hidden_size % BN != 0:
         return 0
@@ -1725,12 +2083,26 @@ def warmup_lut4_canary(
     verified = 0
     # Tiny 2-row input/output check against 1-expert slices avoids ~300 MB temp RAM.
     rng = mx.random.key(17)
-    x_h = _rotate_lut4_input(
-        (mx.random.normal((2, 1, hidden_size), key=rng) * 0.1).astype(dtype),
-        signs=None,
-        hadamard_block=32,
-        sign_mode="pre",
-    )
+    raw_h = (mx.random.normal((2, 1, hidden_size), key=rng) * 0.1).astype(dtype)
+    seen_in_keys: set[str | None] = set()
+    seen_in_sdt: list[mx.Dtype | None] = []
+    for isdt in in_sign_dtypes:
+        if isdt is not None and isdt not in _SIGN_DTYPES:
+            continue
+        ikey = None if isdt is None else str(isdt)
+        if ikey not in seen_in_keys:
+            seen_in_keys.add(ikey)
+            seen_in_sdt.append(isdt)
+    if not seen_in_sdt:
+        seen_in_sdt = [None]
+    rot_samples: list[mx.array] = []
+    for isdt in seen_in_sdt:
+        s_vec = None if isdt is None else mx.ones((hidden_size,), dtype=isdt)
+        rot_samples.append(
+            _rotate_lut4_input(raw_h, signs=s_vec, hadamard_block=32, sign_mode="pre")
+        )
+    mx.eval(*rot_samples)
+    x_h = rot_samples[0]
     x_i = (mx.random.normal((2, 1, inter_size), key=rng) * 0.1).astype(dtype)
     rm = mx.array([0, 1], dtype=mx.uint32)
     idx_s = mx.array([0, 0], dtype=mx.uint32)
@@ -1738,25 +2110,70 @@ def warmup_lut4_canary(
     s_gu = (mx.abs(mx.random.normal((1, 2 * inter_size, hidden_size // gs), key=rng)) * 0.05).astype(sdt)
     w_dn = mx.random.randint(0, 0x7FFFFFFF, (1, hidden_size, inter_size // 8), key=rng).astype(mx.uint32)
     s_dn = (mx.abs(mx.random.normal((1, hidden_size, inter_size // gs), key=rng)) * 0.05).astype(sdt)
+    out_sign_bufs: dict[str, mx.array] = {}
+    seen_spec_keys: set[tuple[bool, str | None]] = set()
+    norm_specs: list[tuple[bool, mx.Dtype | None]] = []
+    for use_h32, osdt in out_h32_specs:
+        flag = bool(use_h32)
+        sdt_opt = osdt if flag else None
+        if sdt_opt is not None and sdt_opt not in _SIGN_DTYPES:
+            continue
+        skey = (flag, None if sdt_opt is None else str(sdt_opt))
+        if skey not in seen_spec_keys:
+            seen_spec_keys.add(skey)
+            norm_specs.append((flag, sdt_opt))
+    if not norm_specs:
+        norm_specs = [(False, None)]
+    for use_h32, osdt in norm_specs:
+        if use_h32 and osdt is not None and str(osdt) not in out_sign_bufs:
+            vals = (mx.random.randint(0, 2, (inter_size,), key=rng) * 2 - 1).astype(osdt)
+            out_sign_bufs[str(osdt)] = vals
     for r_cnt in rows_samples:
         if mode_path == "simd":
             tg = ("simd", _simd_row_groups(r_cnt, experts, lut4=True))
             td = ("simd", _simd_row_groups(r_cnt, experts, lut4=True))
-            fn_g = lambda tg=tg: _launch_simd(x_h, rm, w_gu, s_gu, None, idx_s, group_size=gs, bits=b, rg=tg[1], paired=True, lut4=True, _experts_override=experts)
-            fn_d = lambda td=td: _launch_simd(x_i, None, w_dn, s_dn, None, idx_s, group_size=gs, bits=b, rg=td[1], lut4=True, _experts_override=experts)
         else:
             tg = plan(r_cnt, experts, paired=True)
             td = plan(r_cnt, experts, paired=False)
-            fn_g = lambda tg=tg: _launch(x_h, rm, w_gu, s_gu, None, idx_s, group_size=gs, bits=b, paired=True, tiling=tg, lut4=True, _experts_override=experts)
-            fn_d = lambda td=td: _launch(x_i, None, w_dn, s_dn, None, idx_s, group_size=gs, bits=b, paired=False, tiling=td, lut4=True, _experts_override=experts)
-        kg = _lut4_canary_key("gate_up", dtype, sdt, gs, b, (experts, 2 * inter_size, hidden_size // 8), False, tg)
-        if _CHECKED.get(kg) is None:
-            _checked_lut4(kg, fn_g, x_rot=x_h, row_map=rm, w=w_gu, scales=s_gu, idx=idx_s, group_size=gs, paired=True)
-            verified += 1
-        kd_key = _lut4_canary_key("down", dtype, sdt, gs, b, (experts, hidden_size, inter_size // 8), False, td)
-        if _CHECKED.get(kd_key) is None:
-            _checked_lut4(kd_key, fn_d, x_rot=x_i, row_map=None, w=w_dn, scales=s_dn, idx=idx_s, group_size=gs, paired=False)
-            verified += 1
+        for use_h32, osdt in norm_specs:
+            os_arr = out_sign_bufs[str(osdt)] if (use_h32 and osdt is not None) else None
+            if mode_path == "simd":
+                fn_g = lambda tg=tg, uh=use_h32, oa=os_arr: _launch_simd(
+                    x_h, rm, w_gu, s_gu, None, idx_s, group_size=gs, bits=b,
+                    rg=tg[1], paired=True, lut4=True, out_h32=uh, out_signs=oa,
+                    _experts_override=experts,
+                )
+            else:
+                fn_g = lambda tg=tg, uh=use_h32, oa=os_arr: _launch(
+                    x_h, rm, w_gu, s_gu, None, idx_s, group_size=gs, bits=b,
+                    paired=True, tiling=tg, lut4=True, out_h32=uh, out_signs=oa,
+                    _experts_override=experts,
+                )
+            kg = _lut4_canary_key(
+                "gate_up", dtype, sdt, gs, b, (experts, 2 * inter_size, hidden_size // 8),
+                False, tg, out_h32=use_h32, out_sign_dtype=osdt,
+            )
+            if _CHECKED.get(kg) is None:
+                _checked_lut4(
+                    kg, fn_g, x_rot=x_h, row_map=rm, w=w_gu, scales=s_gu, idx=idx_s,
+                    group_size=gs, paired=True, out_h32=use_h32, out_signs=os_arr,
+                )
+                verified += 1
+        if warm_down:
+            if mode_path == "simd":
+                fn_d = lambda td=td: _launch_simd(
+                    x_i, None, w_dn, s_dn, None, idx_s, group_size=gs, bits=b,
+                    rg=td[1], lut4=True, _experts_override=experts,
+                )
+            else:
+                fn_d = lambda td=td: _launch(
+                    x_i, None, w_dn, s_dn, None, idx_s, group_size=gs, bits=b,
+                    paired=False, tiling=td, lut4=True, _experts_override=experts,
+                )
+            kd_key = _lut4_canary_key("down", dtype, sdt, gs, b, (experts, hidden_size, inter_size // 8), False, td)
+            if _CHECKED.get(kd_key) is None:
+                _checked_lut4(kd_key, fn_d, x_rot=x_i, row_map=None, w=w_dn, scales=s_dn, idx=idx_s, group_size=gs, paired=False)
+                verified += 1
     return verified
 
 
@@ -1775,6 +2192,8 @@ def _checked_lut4(
     group_size: int,
     paired: bool,
     up=None,
+    out_h32: bool = False,
+    out_signs: mx.array | None = None,
 ) -> mx.array:
     """Fast, bounded-memory first-use canary for ``lut4_lm`` (fails closed on mismatch).
 
@@ -1825,6 +2244,9 @@ def _checked_lut4(
             g_t = mx.sum(wg_f * xv[:, None, :], axis=-1).astype(dtype)
             u_t = mx.sum(wu_f * xv[:, None, :], axis=-1).astype(dtype)
             want = nn.silu(g_t) * u_t
+            if out_h32:
+                os_slice = out_signs[:c_chk] if out_signs is not None else None
+                want = _rotate_lut4_input(want, signs=os_slice, hadamard_block=32, sign_mode="pre")
         else:
             w_s = mx.take(w[:, :c_chk, :], e_arr, axis=0)
             s_s = mx.take(scales[:, :c_chk, :], e_arr, axis=0)
@@ -1881,6 +2303,9 @@ def gate_up(
     signs: mx.array | None = None,
     hadamard_block: int = 0,
     sign_mode: str = "pre",
+    out_hadamard_block: int = 0,
+    out_signs: mx.array | None = None,
+    out_sign_mode: str = "pre",
 ):
     """``silu(gate) * up`` of the fused ``[gate | up]`` (or separate ``up``) sorted
     gather over ``tokens[row_map]``, as ``[rows, 1, OUTC]``; None when the shipped
@@ -1888,7 +2313,9 @@ def gate_up(
 
     For ``mode == "lut4_lm"``, forced ON across both NAX (M5) and SIMD (M1-M4)
     with ``min_rows=1``; optionally rotates ``tokens`` once via ``fwht_block``
-    when ``hadamard_block == 32``.
+    when ``hadamard_block == 32``. When ``out_hadamard_block == 32`` (for both
+    ``lut4_lm`` and ``affine``), fuses block-32 FWHT (with optional ``out_signs``)
+    directly into the SwiGLU epilogue, bit-identical to a standalone FWHT-32 pass.
     """
 
     m_str = str(mode)
@@ -1904,6 +2331,11 @@ def gate_up(
         group_size=group_size, bits=bits, mode=m_str, rows_of_x=None, up=up,
     ):
         return None
+    out_cols = int(w.shape[1]) if up is not None else int(w.shape[1]) // 2
+    use_out_h32, valid_out_signs = _validate_out_h32(
+        out_hadamard_block, out_signs, out_sign_mode, out_cols
+    )
+    out_sign_dt = valid_out_signs.dtype if (use_out_h32 and valid_out_signs is not None) else None
     x_in = (
         _rotate_lut4_input(tokens, signs=signs, hadamard_block=hadamard_block, sign_mode=sign_mode)
         if is_lut4
@@ -1918,10 +2350,14 @@ def gate_up(
                 x_in, row_map, w, scales, biases, idx,
                 group_size=int(group_size), bits=int(bits), rg=tiling[1],
                 paired=True, lut4=is_lut4, up=up,
+                out_h32=use_out_h32, out_signs=valid_out_signs,
             )
     else:
         tiling = plan(rows, experts, paired=True)
-        kw = dict(group_size=int(group_size), bits=int(bits), paired=True, tiling=tiling, lut4=is_lut4, up=up)
+        kw = dict(
+            group_size=int(group_size), bits=int(bits), paired=True, tiling=tiling,
+            lut4=is_lut4, up=up, out_h32=use_out_h32, out_signs=valid_out_signs,
+        )
 
         def ours():
             return _launch(x_in, row_map, w, scales, biases, idx, **kw)
@@ -1930,10 +2366,12 @@ def gate_up(
         key = _lut4_canary_key(
             "gate_up", x_in.dtype, scales.dtype, int(group_size), int(bits),
             tuple(w.shape), up is not None, tiling,
+            out_h32=use_out_h32, out_sign_dtype=out_sign_dt,
         )
         out = _checked_lut4(
             key, ours, x_rot=x_in, row_map=row_map, w=w, scales=scales,
             idx=idx, group_size=int(group_size), paired=True, up=up,
+            out_h32=use_out_h32, out_signs=valid_out_signs,
         )
         _STATS["gate_up_calls"] += 1
         return out
@@ -1942,11 +2380,18 @@ def gate_up(
         def shipped():
             from mtplx import moe_sorted_gather
 
-            return moe_sorted_gather.swiglu_rows(
+            base = moe_sorted_gather.swiglu_rows(
                 tokens, row_map, w, scales, biases, idx, group_size=group_size, bits=bits, mode=mode
             )
+            if use_out_h32:
+                return _rotate_lut4_input(
+                    base, signs=valid_out_signs, hadamard_block=32, sign_mode="pre"
+                )
+            return base
 
-    key = ("gate_up", tokens.dtype, int(group_size), int(bits), tuple(w.shape), tiling, _regime(rows, experts))
+    key_base = ("gate_up", tokens.dtype, int(group_size), int(bits), tuple(w.shape), tiling, _regime(rows, experts))
+    out_sign_key = None if out_sign_dt is None else str(out_sign_dt)
+    key = (*key_base, "h32", out_sign_key) if use_out_h32 else key_base
     passed, first = _checked(key, ours, shipped)
     if not passed:
         _STATS["fallbacks"] += 1
@@ -2057,11 +2502,59 @@ def _prefill_forward() -> bool:
     return current_attention_phase() == "prefill" and not in_compiled_step_body()
 
 
-def switch_gate_up(module, tokens, row_map, idx):
+def _down_proj_h32_spec(
+    module: Any, out_cols: int, dtype: mx.Dtype
+) -> tuple[Any, mx.array | None] | None:
+    """Return ``(down_proj, signs)`` when ``module.down_proj`` will consume a
+    pre-rotated block-32 FWHT activation directly inside :func:`switch_down`."""
+
+    dp = getattr(module, "down_proj", None)
+    if dp is None or str(getattr(dp, "mode", "affine")) != "lut4_lm":
+        return None
+    if not down_enabled(mode="lut4_lm") or dtype not in _DTYPES:
+        return None
+    try:
+        if "bias" in dp:
+            return None
+    except TypeError:
+        pass
+    if getattr(dp, "biases", None) is not None:
+        return None
+    if int(getattr(dp, "bits", 0) or 0) != 4:
+        return None
+    dp_gs = int(getattr(dp, "group_size", 0) or 0)
+    if dp_gs not in _LUT4_GROUPS or out_cols % dp_gs != 0:
+        return None
+    if int(getattr(dp, "hadamard_block", 0) or 0) != 32:
+        return None
+    if str(getattr(dp, "sign_mode", "pre")) != "pre":
+        return None
+    dp_w = getattr(dp, "lut4_weight", None)
+    dp_s = getattr(dp, "scales", None)
+    if not isinstance(dp_w, mx.array) or dp_w.ndim != 3 or dp_w.dtype != mx.uint32:
+        return None
+    if not isinstance(dp_s, mx.array) or dp_s.dtype not in _DTYPES:
+        return None
+    if int(dp_w.shape[1]) % BN != 0 or int(dp_w.shape[2]) * 8 != out_cols or out_cols % BK != 0:
+        return None
+    dp_signs = getattr(dp, "hadamard_in_signs", None)
+    if dp_signs is not None and (
+        not isinstance(dp_signs, mx.array)
+        or dp_signs.ndim != 1
+        or int(dp_signs.shape[0]) != out_cols
+        or dp_signs.dtype not in _SIGN_DTYPES
+    ):
+        return None
+    return dp, dp_signs
+
+
+def switch_gate_up(module, tokens, row_map, idx, *, out_h32: bool | None = None):
     """The model's call site for gate/up: ``module`` is the fused gate/up switch
     block (``gu_weight`` or ``gu_lut4_weight``, ``gu_scales``, ``gu_biases``,
     ``group_size``, ``bits``, ``mode``)."""
 
+    _PREROTATED_H.set(None)
+    allow_h32 = fused_out_h32_enabled() if out_h32 is None else bool(out_h32)
     mod_mode = str(getattr(module, "mode", "affine"))
     if mod_mode == "lut4_lm":
         w = module.gu_lut4_weight
@@ -2069,7 +2562,8 @@ def switch_gate_up(module, tokens, row_map, idx):
             from mtplx.kernels import prefill_moe_route_stats
 
             prefill_moe_route_stats.note(idx, int(w.shape[0]), int(tokens.shape[0]))
-        return gate_up(
+        dp_spec = _down_proj_h32_spec(module, int(w.shape[1]) // 2, tokens.dtype) if allow_h32 else None
+        out = gate_up(
             tokens,
             row_map,
             w,
@@ -2082,7 +2576,13 @@ def switch_gate_up(module, tokens, row_map, idx):
             signs=getattr(module, "gu_hadamard_in_signs", None),
             hadamard_block=int(getattr(module, "hadamard_block", 32) or 0),
             sign_mode=str(getattr(module, "sign_mode", "pre")),
+            out_hadamard_block=32 if dp_spec is not None else 0,
+            out_signs=dp_spec[1] if dp_spec is not None else None,
+            out_sign_mode="pre",
         )
+        if out is not None and dp_spec is not None:
+            _PREROTATED_H.set((out, dp_spec[0], dp_spec[1], 32, "pre"))
+        return out
     if os.environ.get(ENV_ROUTE_STATS) and _prefill_forward():
         from mtplx.kernels import prefill_moe_route_stats
 
@@ -2105,10 +2605,21 @@ def switch_gate_up(module, tokens, row_map, idx):
             return a8_out
     if not gate_up_enabled():
         return None
-    return gate_up(
+    dp_spec = (
+        _down_proj_h32_spec(module, int(module.gu_weight.shape[1]) // 2, tokens.dtype)
+        if allow_h32
+        else None
+    )
+    out = gate_up(
         tokens, row_map, module.gu_weight, module.gu_scales, module.gu_biases, idx,
         group_size=module.group_size, bits=module.bits, mode=module.mode,
+        out_hadamard_block=32 if dp_spec is not None else 0,
+        out_signs=dp_spec[1] if dp_spec is not None else None,
+        out_sign_mode="pre",
     )
+    if out is not None and dp_spec is not None:
+        _PREROTATED_H.set((out, dp_spec[0], dp_spec[1], 32, "pre"))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -3009,13 +3520,27 @@ def switch_down(down_proj, h, idx):
     """The model's call site for the down product: ``down_proj`` is the block's
     quantized switch linear (affine or ``lut4_lm``)."""
 
+    entry = _PREROTATED_H.get()
+    if entry is not None:
+        _PREROTATED_H.set(None)
     dp_mode = str(getattr(down_proj, "mode", "affine"))
     if dp_mode == "lut4_lm":
         if "bias" in down_proj:
             return None
         if getattr(down_proj, "biases", None) is not None:
             raise ValueError("lut4_lm down_proj must have biases=None")
-        return down(
+        dp_signs = getattr(down_proj, "hadamard_in_signs", None)
+        dp_hb = int(getattr(down_proj, "hadamard_block", 32) or 0)
+        dp_sm = str(getattr(down_proj, "sign_mode", "pre"))
+        already_rotated = (
+            entry is not None
+            and entry[0] is h
+            and entry[1] is down_proj
+            and entry[2] is dp_signs
+            and entry[3] == dp_hb
+            and entry[4] == dp_sm
+        )
+        out = down(
             h,
             down_proj.lut4_weight,
             down_proj.scales,
@@ -3024,10 +3549,13 @@ def switch_down(down_proj, h, idx):
             group_size=down_proj.group_size,
             bits=down_proj.bits,
             mode="lut4_lm",
-            signs=getattr(down_proj, "hadamard_in_signs", None),
-            hadamard_block=int(getattr(down_proj, "hadamard_block", 32) or 0),
-            sign_mode=str(getattr(down_proj, "sign_mode", "pre")),
+            signs=None if already_rotated else dp_signs,
+            hadamard_block=0 if already_rotated else dp_hb,
+            sign_mode=dp_sm,
         )
+        if already_rotated and out is not None:
+            _STATS["fused_out_h32_calls"] += 1
+        return out
     if not down_enabled() or not _prefill_forward():
         return None
     if "scales" not in down_proj or "bias" in down_proj or down_proj.get("biases") is None:

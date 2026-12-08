@@ -1533,6 +1533,15 @@ def load(
 
         runtime.qwen4_buffer_rule_report = _buffer_limits.enable(_signature.QWEN4)
         logger.info("[qwen4-buffer-rule] %s", runtime.qwen4_buffer_rule_report)
+        from .ple_prefill_lookahead import install_low_entropy_lookahead
+
+        if install_low_entropy_lookahead(runtime.model):
+            logger.info("[ple-lookahead] low-entropy async bypass + double-buffer installed")
+        runtime.qwen4_prefill_warmup_report = _warmup_qwen4_prefill_kernels(
+            runtime.model, config
+        )
+        if runtime.qwen4_prefill_warmup_report.get("lut4_verified") or runtime.qwen4_prefill_warmup_report.get("gdn_wy_verified"):
+            logger.info("[prefill-warmup] %s", runtime.qwen4_prefill_warmup_report)
     if whole_moe_plan is not None:
         if compiled_target_factory is None:
             from .a3b_whole_moe import A3BWholeMoeConfigError
@@ -1573,6 +1582,193 @@ def load(
     except ImportError:
         pass
     return runtime
+
+
+def _resolve_qwen4_activation_dtype(inner: Any, text_cfg: dict[str, Any]) -> Any:
+    """Infer the unquantized activation dtype (``bfloat16`` or ``float16``) without eval."""
+    import mlx.core as mx
+
+    layers = getattr(inner, "layers", None) or ()
+    for layer in layers:
+        for attr in ("input_layernorm", "post_attention_layernorm"):
+            norm = getattr(layer, attr, None)
+            w = getattr(norm, "weight", None)
+            dt = getattr(w, "dtype", None)
+            if isinstance(dt, mx.Dtype) and dt in (mx.bfloat16, mx.float16):
+                return dt
+    final_w = getattr(getattr(inner, "norm", None), "weight", None)
+    fdt = getattr(final_w, "dtype", None)
+    if isinstance(fdt, mx.Dtype) and fdt in (mx.bfloat16, mx.float16):
+        return fdt
+    raw = str(text_cfg.get("dtype") or text_cfg.get("torch_dtype") or "").strip().lower()
+    if raw in ("float16", "fp16", "half"):
+        return mx.float16
+    if raw in ("bfloat16", "bf16"):
+        return mx.bfloat16
+    return mx.bfloat16
+
+
+def _warmup_qwen4_prefill_kernels(model: Any, config: dict[str, Any] | None) -> dict[str, Any]:
+    """Hoist cold Metal 4 prefill shader compiles and tiny canaries into model load.
+
+    No-op when ``MTPLX_SKIP_PREFILL_WARMUP=1``, on CPU or non-NAX Macs (M1-M4),
+    or on tiny synthetic test models (``hidden_size < 256`` or ``layers < 4``).
+    Allocates only tiny ``<= 2 MB`` synthetic buffers and never forces weight loads.
+    """
+    skip_raw = (os.environ.get("MTPLX_SKIP_PREFILL_WARMUP") or "").strip().lower()
+    if skip_raw in {"1", "true", "yes", "on"}:
+        return {"skipped": "env", "lut4_verified": 0, "gdn_wy_verified": 0}
+    import time
+
+    import mlx.core as mx
+
+    try:
+        if not (mx.metal.is_available() and mx.default_device() == mx.gpu):
+            return {"skipped": "no_gpu", "lut4_verified": 0, "gdn_wy_verified": 0}
+    except Exception:
+        return {"skipped": "no_gpu", "lut4_verified": 0, "gdn_wy_verified": 0}
+    from . import nax_detect
+
+    if not nax_detect.nax_available():
+        return {"skipped": "no_nax", "lut4_verified": 0, "gdn_wy_verified": 0}
+
+    cfg = config or {}
+    tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    text_model = getattr(model, "language_model", model)
+    inner = getattr(text_model, "model", text_model)
+    layers = getattr(inner, "layers", None) or ()
+    hidden_cfg = int(tc.get("hidden_size") or 0)
+    num_layers_cfg = int(tc.get("num_hidden_layers") or len(layers))
+    if len(layers) < 4 or num_layers_cfg < 4 or (hidden_cfg and hidden_cfg < 256):
+        return {"skipped": "tiny_model", "lut4_verified": 0, "gdn_wy_verified": 0}
+
+    top_k = max(1, int(tc.get("num_experts_per_tok") or 8))
+    act_dtype = _resolve_qwen4_activation_dtype(inner, tc)
+    rows_samples = (4096 * top_k, 256 * top_k)
+
+    # Group distinct lut4_lm MoE geometries from module metadata only.
+    from .kernels import gdn_chunked_wy_nax, prefill_moe_tiles
+
+    fused_h32_on = prefill_moe_tiles.fused_out_h32_enabled()
+    lut4_groups: dict[tuple, dict[str, Any]] = {}
+    gdn_geoms: set[tuple[int, int, int, int]] = set()
+    for layer in layers:
+        mlp = getattr(layer, "mlp", None)
+        sw = getattr(mlp, "switch_mlp", None)
+        if sw is not None and str(getattr(sw, "mode", "affine")) == "lut4_lm":
+            gu_w = getattr(sw, "gu_lut4_weight", None)
+            gu_s = getattr(sw, "gu_scales", None)
+            if isinstance(gu_w, mx.array) and isinstance(gu_s, mx.array) and gu_w.ndim == 3:
+                experts = int(gu_w.shape[0])
+                inter = int(gu_w.shape[1]) // 2
+                hidden = int(gu_w.shape[2]) * 8
+                gs = int(getattr(sw, "group_size", 32) or 32)
+                bits = int(getattr(sw, "bits", 4) or 4)
+                if hidden >= 256 and inter >= 64:
+                    gkey = (str(act_dtype), str(gu_s.dtype), gs, bits, experts, hidden, inter)
+                    slot = lut4_groups.setdefault(
+                        gkey,
+                        {
+                            "dtype": act_dtype,
+                            "scale_dtype": gu_s.dtype,
+                            "in_signs": {},
+                            "out_specs": {},
+                            "warm_down": False,
+                        },
+                    )
+                    in_s = getattr(sw, "gu_hadamard_in_signs", None)
+                    in_dt = in_s.dtype if isinstance(in_s, mx.array) else None
+                    slot["in_signs"][None if in_dt is None else str(in_dt)] = in_dt
+                    # Also warm HAS_SIGNS=False alongside live pack's sign dtype so
+                    # un-signed callers never stall mid-request.
+                    slot["in_signs"][None] = None
+                    dp = getattr(sw, "down_proj", None)
+                    dp_is_lut4 = dp is not None and str(getattr(dp, "mode", "affine")) == "lut4_lm"
+                    if dp_is_lut4:
+                        slot["warm_down"] = True
+                        dp_hb = int(getattr(dp, "hadamard_block", 0) or 0)
+                        dp_s = getattr(dp, "hadamard_in_signs", None)
+                        dp_dt = dp_s.dtype if isinstance(dp_s, mx.array) else None
+                        if fused_h32_on and dp_hb == 32 and str(getattr(dp, "sign_mode", "pre")) == "pre":
+                            slot["out_specs"][(True, None if dp_dt is None else str(dp_dt))] = (True, dp_dt)
+                        else:
+                            slot["out_specs"][(False, None)] = (False, None)
+                            slot["in_signs"][None if dp_dt is None else str(dp_dt)] = dp_dt
+                    else:
+                        slot["out_specs"][(False, None)] = (False, None)
+        lin = getattr(layer, "linear_attn", None)
+        if lin is not None:
+            hk = int(getattr(lin, "num_k_heads", 0) or 0)
+            dk = int(getattr(lin, "head_k_dim", 0) or 0)
+            hv = int(getattr(lin, "num_v_heads", 0) or 0)
+            dv = int(getattr(lin, "head_v_dim", 0) or 0)
+            if hk > 0 and hv > 0 and dk > 0 and dv > 0:
+                gdn_geoms.add((hk, dk, hv, dv))
+
+    t0 = time.perf_counter()
+    lut4_verified = 0
+    gdn_wy_verified = 0
+    errors: list[str] = []
+    for (_dt_s, _sdt_s, gs, bits, experts, hidden, inter), slot in lut4_groups.items():
+        try:
+            in_sdts = tuple(
+                slot["in_signs"][k]
+                for k in sorted(slot["in_signs"], key=lambda x: (x is None, str(x)))
+            )
+            out_specs = tuple(
+                slot["out_specs"][k]
+                for k in sorted(slot["out_specs"], key=lambda x: (not x[0], x[1] is None, str(x[1])))
+            )
+            lut4_verified += int(
+                prefill_moe_tiles.warmup_lut4_canary(
+                    dtype=slot["dtype"],
+                    scale_dtype=slot["scale_dtype"],
+                    group_size=gs,
+                    bits=bits,
+                    experts=experts,
+                    hidden_size=hidden,
+                    inter_size=inter,
+                    rows_samples=rows_samples,
+                    in_sign_dtypes=in_sdts,
+                    out_h32_specs=out_specs,
+                    warm_down=bool(slot["warm_down"]),
+                )
+            )
+        except Exception as exc:
+            errors.append(f"lut4:{type(exc).__name__}:{exc}")
+            logger.warning("[prefill-warmup] lut4_lm warmup skipped after error: %s", exc)
+
+    if gdn_chunked_wy_nax.enabled():
+        for hk, dk, hv, dv in sorted(gdn_geoms):
+            try:
+                if gdn_chunked_wy_nax.warmup_chunked_wy_nax(
+                    dtype=act_dtype,
+                    key_heads=hk,
+                    key_dim=dk,
+                    value_heads=hv,
+                    value_dim=dv,
+                    gate_dtype=mx.float32,
+                    beta_dtype=act_dtype,
+                    is_log_g=True,
+                ):
+                    gdn_wy_verified += 1
+            except Exception as exc:
+                errors.append(f"gdn_wy:{type(exc).__name__}:{exc}")
+                logger.warning("[prefill-warmup] gdn_chunked_wy_nax warmup skipped: %s", exc)
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    report: dict[str, Any] = {
+        "skipped": None,
+        "dtype": str(act_dtype),
+        "lut4_verified": lut4_verified,
+        "lut4_geoms": len(lut4_groups),
+        "gdn_wy_verified": gdn_wy_verified,
+        "gdn_geoms": len(gdn_geoms),
+        "elapsed_ms": elapsed_ms,
+    }
+    if errors:
+        report["errors"] = errors
+    return report
 
 
 def inspect(path: Path | str):
