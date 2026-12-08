@@ -1049,6 +1049,49 @@ _SMODE_LOSSLESS_MODES = frozenset({"", "lossless", "none", "0", "off", "false"})
 _QWEN4_FAMILIES = frozenset({"qwen4", "qwen4_moe", "qwen4_exp"})
 _MOE_A8_FAMILIES = frozenset({"qwen4_moe", "qwen4_exp", "qwen3_5_moe"})
 _ROT8_KV_VALUES = frozenset({"q8", "rot8", "rot-int8", "rot_int8", "int8"})
+_QSA_INT8_KV_VALUES = frozenset({"qsa-int8", "qsa_int8", "sym-int8", "sym_int8"})
+
+
+def smode_kv_quant_explicit_off(
+    *,
+    kv_quant: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """True when ``kv_quant`` or ``MTPLX_SMODE_KV_QUANT`` explicitly disables S-Mode KV quant."""
+    source = os.environ if env is None else env
+    raw = kv_quant if kv_quant is not None else source.get(ENV_SMODE_KV_QUANT, "")
+    return str(raw or "").strip().lower() in _SMODE_FALSY
+
+
+def smode_qsa_kv_int8_enabled(
+    family: str | None,
+    *,
+    compute_mode: Any | None = "smode_std",
+    kv_quant: str | None = None,
+    capabilities: Iterable[str] = (),
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """True when symmetric INT8 QSA KV (Class C) is active in opt-in S-Mode."""
+    if not _is_smode(compute_mode):
+        return False
+    fam = str(family or "").strip().lower()
+    if fam not in _QWEN4_FAMILIES:
+        return False
+    source = os.environ if env is None else env
+    if smode_kv_quant_explicit_off(kv_quant=kv_quant, env=source):
+        return False
+    if _env_explicit_off(source, "MTPLX_QSA_KV_INT8"):
+        return False
+    raw_qsa = str(source.get("MTPLX_QSA_KV_INT8") or "").strip().lower()
+    if raw_qsa in {"1", "true", "yes", "on"}:
+        return True
+    raw_kv = str(
+        kv_quant if kv_quant is not None else source.get(ENV_SMODE_KV_QUANT, "")
+    ).strip().lower()
+    if raw_kv in _QSA_INT8_KV_VALUES:
+        return True
+    have = frozenset(capabilities)
+    return TENSOR_UNIT_GPU in have
 
 
 def _normalize_compute_mode(compute_mode: Any | None) -> str:
@@ -1178,6 +1221,12 @@ def smode_env_stamp(
     if fam in _QWEN4_FAMILIES and not _env_explicit_off(source, ENV_SMODE_QSA_ROT8):
         stamp[ENV_SMODE_QSA_ROT8] = "1"
 
+    raw_kv = (
+        kv_quant if kv_quant is not None else source.get(ENV_SMODE_KV_QUANT, "")
+    )
+    kv_norm = str(raw_kv or "").strip().lower()
+    kv_explicit_off = kv_norm in _SMODE_FALSY
+
     if TENSOR_UNIT_GPU in have:
         if not str(source.get("MTPLX_NAX_VERIFY_MIN_ROWS") or "").strip():
             stamp["MTPLX_NAX_VERIFY_MIN_ROWS"] = "2"
@@ -1193,9 +1242,15 @@ def smode_env_stamp(
             stamp["MTPLX_NAX_VERIFY_INT8"] = "1"
         if fam in _QWEN4_FAMILIES and not _env_explicit_off(source, "MTPLX_QSA_NAX_SPLIT_VERIFY"):
             stamp["MTPLX_QSA_NAX_SPLIT_VERIFY"] = "1"
-        if fam in _QWEN4_FAMILIES and not _env_explicit_off(source, "MTPLX_QSA_KV_INT8"):
-            if not str(source.get("MTPLX_QSA_KV_INT8") or "").strip():
-                stamp["MTPLX_QSA_KV_INT8"] = "auto"
+        if fam in _QWEN4_FAMILIES:
+            raw_qsa_kv = str(source.get("MTPLX_QSA_KV_INT8") or "").strip()
+            if kv_explicit_off:
+                if not raw_qsa_kv:
+                    stamp["MTPLX_QSA_KV_INT8"] = "0"
+            elif not _env_explicit_off(source, "MTPLX_QSA_KV_INT8") and not raw_qsa_kv:
+                stamp["MTPLX_QSA_KV_INT8"] = (
+                    "1" if kv_norm in _QSA_INT8_KV_VALUES else "auto"
+                )
         if smode_dense_w4a8_enabled(compute_mode=compute_mode, env=source):
             stamp[ENV_SMODE_DENSE_W4A8] = "1"
             stamp["MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX"] = "1"
@@ -1230,13 +1285,18 @@ def smode_env_stamp(
         # Stage 3A Wave D/E: M=4 hits the fused 4-row verify lane (14.9 ms/rd vs 18.5 ms/rd at M=5).
         stamp["MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES"] = "4"
 
-    raw_kv = (
-        kv_quant if kv_quant is not None else source.get(ENV_SMODE_KV_QUANT, "")
-    )
-    kv_norm = str(raw_kv or "").strip().lower()
-    # Do not stamp dead "q8" onto Qwen4 QSA families where kv_quant_runtime_enabled=False.
+    # Qwen4 QSA uses symmetric INT8 KV via MTPLX_QSA_KV_INT8 (Class C, default "auto" on
+    # tensor-unit GPUs with kill switch MTPLX_SMODE_KV_QUANT=off). Never stamp dead "q8"
+    # onto Qwen4 QSA when kv_quant is unset; honor explicit q8/qsa-int8 opt-ins only.
     if kv_norm in _ROT8_KV_VALUES:
         stamp[ENV_SMODE_KV_QUANT] = "q8"
+    elif (
+        kv_norm in _QSA_INT8_KV_VALUES
+        and fam in _QWEN4_FAMILIES
+        and not _env_explicit_off(source, "MTPLX_QSA_KV_INT8")
+        and not str(source.get("MTPLX_QSA_KV_INT8") or "").strip()
+    ):
+        stamp["MTPLX_QSA_KV_INT8"] = "1"
 
     return stamp
 

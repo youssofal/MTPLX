@@ -16,6 +16,7 @@ the process; a request reports its own share through a counter snapshot.
 
 from __future__ import annotations
 
+import threading
 import weakref
 from typing import Any, Callable, Iterable, Mapping
 
@@ -28,6 +29,36 @@ from .switches import set_now
 
 #: Every site of the process, for /health.
 SITES: "weakref.WeakSet[ReplaySite]" = weakref.WeakSet()
+
+_PREFILL_STEPS_LOCK = threading.Lock()
+_PREFILL_NATIVE_STEPS = 0
+_PREFILL_TOTAL_STEPS = 0
+
+
+def record_prefill_steps(native_steps: int, total_steps: int) -> None:
+    """Accumulate process-level custom-kernel prefill chunk coverage for ``/health``."""
+    tot = max(0, int(total_steps))
+    if tot == 0:
+        return
+    nat = max(0, min(tot, int(native_steps)))
+    global _PREFILL_NATIVE_STEPS, _PREFILL_TOTAL_STEPS
+    with _PREFILL_STEPS_LOCK:
+        _PREFILL_NATIVE_STEPS += nat
+        _PREFILL_TOTAL_STEPS += tot
+
+
+def prefill_step_totals() -> tuple[int, int]:
+    """Return process-level ``(prefill_native_steps, prefill_total_steps)``."""
+    with _PREFILL_STEPS_LOCK:
+        return _PREFILL_NATIVE_STEPS, _PREFILL_TOTAL_STEPS
+
+
+def reset_prefill_steps() -> None:
+    """Zero process-level prefill step counters (diagnostics/tests)."""
+    global _PREFILL_NATIVE_STEPS, _PREFILL_TOTAL_STEPS
+    with _PREFILL_STEPS_LOCK:
+        _PREFILL_NATIVE_STEPS = 0
+        _PREFILL_TOTAL_STEPS = 0
 
 
 def module_weights(module: Any) -> list:
@@ -234,10 +265,17 @@ def _classify_site_stage(site_name: str) -> str | None:
     lowered = str(site_name or "").strip().lower()
     if "prefill" in lowered:
         return "prefill"
-    if "draft" in lowered:
-        return "draft"
-    if any(token in lowered for token in ("verify", "round", "decode", "step")):
+    if (
+        lowered == "round"
+        or lowered.endswith(".round")
+        or ".round." in lowered
+        or lowered.endswith("_round")
+    ):
+        return "round"
+    if any(token in lowered for token in ("verify", "decode", "step")):
         return "verify"
+    if any(token in lowered for token in ("draft", "propose")):
+        return "draft"
     return None
 
 
@@ -387,9 +425,13 @@ def _collect_site_reports(
 
 def aggregate_stage_counts(
     site_reports: Mapping[str, Mapping[str, Any]] | None = None,
+    *,
+    prefill_native_steps: int | None = None,
+    prefill_total_steps: int | None = None,
 ) -> dict[str, Any]:
     """Aggregate honest per-stage native/total counters and decline reasons across sites."""
-    reports = _collect_site_reports() if site_reports is None else site_reports
+    live_lookup = site_reports is None
+    reports = _collect_site_reports() if live_lookup else site_reports
     prefill_native = prefill_total = 0
     draft_native = draft_total = 0
     verify_native = verify_total = 0
@@ -406,6 +448,12 @@ def aggregate_stage_counts(
         if stage == "prefill":
             prefill_native += native
             prefill_total += calls
+        elif stage == "round":
+            has_draft_site = True
+            draft_native += native
+            draft_total += calls
+            verify_native += native
+            verify_total += calls
         elif stage == "draft":
             has_draft_site = True
             draft_native += native
@@ -423,7 +471,31 @@ def aggregate_stage_counts(
         for key in MONOTONIC_COUNTER_KEYS:
             totals[key] += max(0, int(rep.get(key) or 0))
 
-    prefill_pct = compute_stage_native_pct(prefill_native, prefill_total)
+    out_prefill_native: int | None = prefill_native
+    if prefill_total_steps is not None:
+        ext_total = max(0, int(prefill_total_steps))
+        if prefill_total == 0 and ext_total > 0:
+            prefill_total = ext_total
+            if prefill_native_steps is None:
+                out_prefill_native = None
+            else:
+                out_prefill_native = max(0, min(ext_total, int(prefill_native_steps)))
+        elif ext_total > 0 and prefill_native_steps is not None:
+            prefill_total += ext_total
+            out_prefill_native = prefill_native + max(
+                0, min(ext_total, int(prefill_native_steps))
+            )
+    elif live_lookup and prefill_total == 0:
+        rec_native, rec_total = prefill_step_totals()
+        if rec_total > 0:
+            out_prefill_native = rec_native
+            prefill_total = rec_total
+
+    prefill_pct = (
+        compute_stage_native_pct(out_prefill_native, prefill_total)
+        if out_prefill_native is not None
+        else None
+    )
     draft_pct = compute_stage_native_pct(draft_native, draft_total)
     verify_pct = compute_stage_native_pct(verify_native, verify_total)
     round_pct = compute_native_round_pct(
@@ -434,7 +506,7 @@ def aggregate_stage_counts(
         require_draft=has_draft_site,
     )
     return {
-        "prefill_native_steps": prefill_native,
+        "prefill_native_steps": out_prefill_native,
         "prefill_total_steps": prefill_total,
         "prefill_native_pct": round(prefill_pct, 4) if prefill_pct is not None else None,
         "draft_native_rounds": draft_native,
@@ -454,7 +526,12 @@ def process_report() -> dict[str, Any]:
 
     live_sites = list(SITES)
     site_reports = _collect_site_reports(live_sites)
-    stage_summary = aggregate_stage_counts(site_reports)
+    rec_native, rec_total = prefill_step_totals()
+    stage_summary = aggregate_stage_counts(
+        site_reports,
+        prefill_native_steps=rec_native if rec_total > 0 else None,
+        prefill_total_steps=rec_total if rec_total > 0 else None,
+    )
     report: dict[str, Any] = {
         "mode": _runtime.mode(),
         "replay": replay_allowed(),
@@ -509,6 +586,9 @@ __all__ = [
     "monotonic_totals",
     "named_model_arrays",
     "persistent_operands",
+    "prefill_step_totals",
     "process_report",
+    "record_prefill_steps",
+    "reset_prefill_steps",
     "site_for",
 ]

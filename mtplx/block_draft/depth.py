@@ -30,6 +30,7 @@ committed tokens per millisecond without warmup stalls or width thrashing:
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import threading
@@ -38,6 +39,8 @@ from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 ENV_CAUSAL_DEPTH: str = "MTPLX_BLOCK_DRAFTER_CAUSAL_DEPTH"
 ENV_EXTRA_PROBE_ROW: str = "MTPLX_BLOCK_DRAFTER_EXTRA_PROBE_ROW"
@@ -50,6 +53,8 @@ NUM_CONTEXT_BUCKETS: int = 4
 DEFAULT_LINEAR_WIDTH: int = 4
 DEFAULT_MIN_WIDTH: int = 4
 DEFAULT_MAX_WIDTH: int = 16
+DEFAULT_BASE_M4_MS: float = 14.5
+DEFAULT_PER_ROW_MS: float = 0.50
 ACCEPT_WINDOW: int = 512
 PRIOR_WEIGHT: float = 8.0
 OWN_DECAY: float = 0.97
@@ -103,6 +108,7 @@ def resolve_explicit_draft_width(
     block_size: int | None = None,
     *,
     respect_env: bool = True,
+    warn: bool = True,
 ) -> int | None:
     """Resolve explicit linear draft width ``M``, clamped to ``block_size`` when provided."""
     val = raw_explicit_draft_width(respect_env=respect_env)
@@ -110,7 +116,17 @@ def resolve_explicit_draft_width(
         return None
     if block_size is not None:
         bs = max(2, int(block_size))
-        return max(2, min(val, bs))
+        clamped = max(2, min(val, bs))
+        if warn and val > bs:
+            logger.warning(
+                "[mtplx] %s=%d exceeds drafter block_size=%d; clamping to %d in linear mode "
+                "(widths > block_size require branching tree verify)",
+                ENV_DRAFT_WIDTH,
+                val,
+                bs,
+                clamped,
+            )
+        return clamped
     return val
 
 
@@ -171,7 +187,11 @@ def context_bucket(context_tokens: int) -> int:
     return 0
 
 
-def _parse_depth_candidates_env(block_size: int) -> tuple[tuple[int, ...] | None, bool]:
+def _parse_depth_candidates_env(
+    block_size: int,
+    *,
+    warn: bool = False,
+) -> tuple[tuple[int, ...] | None, bool]:
     """Parse ``MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES``, clamping values > ``block_size``."""
     bs = max(2, min(int(block_size), DEFAULT_MAX_WIDTH))
     raw = (os.environ.get(ENV_DEPTH_CANDIDATES) or "").strip()
@@ -189,7 +209,17 @@ def _parse_depth_candidates_env(block_size: int) -> tuple[tuple[int, ...] | None
                 parsed.add(min(val, bs))
     if not parsed:
         return None, False
-    return tuple(sorted(parsed)), clamped
+    result = tuple(sorted(parsed))
+    if clamped and warn:
+        logger.warning(
+            "[mtplx] %s=%r contains width(s) > drafter block_size=%d; clamping to %s in linear mode "
+            "(widths > block_size require branching tree verify)",
+            ENV_DEPTH_CANDIDATES,
+            raw,
+            bs,
+            list(result),
+        )
+    return result, clamped
 
 
 def _normalize_candidate_sequence(
@@ -299,7 +329,7 @@ def depth_policy_summary(
         "engaged": bool(len(cands) > 1),
         "candidate_source": source,
         "clamped_to_block_size": bool(clamped),
-        "explicit_draft_width": resolve_explicit_draft_width(bs),
+        "explicit_draft_width": resolve_explicit_draft_width(bs, warn=False),
         "adaptive_width_env": adaptive_width_enabled(),
         "causal_depth_enabled": causal_depth_controller_enabled(),
     }
@@ -337,8 +367,8 @@ class ContextCostTable:
     def __init__(
         self,
         *,
-        base_m4_ms: float = 10.5,
-        per_row_ms: float = 1.35,
+        base_m4_ms: float = DEFAULT_BASE_M4_MS,
+        per_row_ms: float = DEFAULT_PER_ROW_MS,
     ) -> None:
         self._base_m4_ms = max(0.5, float(base_m4_ms))
         self._per_row_ms = max(0.05, float(per_row_ms))
@@ -533,8 +563,8 @@ class SharedDepthStats:
     def __init__(
         self,
         *,
-        base_m4_ms: float = 10.5,
-        per_row_ms: float = 1.35,
+        base_m4_ms: float = DEFAULT_BASE_M4_MS,
+        per_row_ms: float = DEFAULT_PER_ROW_MS,
         greedy: bool = False,
     ) -> None:
         self.lock = threading.Lock()
@@ -551,8 +581,8 @@ def get_shared_depth_stats(
     mode_tag: str,
     block_size: int,
     greedy: bool,
-    base_m4_ms: float = 10.5,
-    per_row_ms: float = 1.35,
+    base_m4_ms: float = DEFAULT_BASE_M4_MS,
+    per_row_ms: float = DEFAULT_PER_ROW_MS,
 ) -> SharedDepthStats:
     """Fetch or create a runtime-scoped :class:`SharedDepthStats` bucket."""
     store = getattr(rt, _SHARED_STATS_ATTR, None)
@@ -975,8 +1005,8 @@ class AcceptanceEmaWidthSelector:
         decay: float = 0.85,
         hysteresis: float = SWITCH_MIN_GAIN,
         min_dwell_rounds: int = MIN_DWELL_ROUNDS,
-        base_m4_ms: float = 10.5,
-        per_row_ms: float = 1.35,
+        base_m4_ms: float = DEFAULT_BASE_M4_MS,
+        per_row_ms: float = DEFAULT_PER_ROW_MS,
         initial_width: int = DEFAULT_LINEAR_WIDTH,
     ) -> None:
         self.block_size = max(2, int(block_size))
@@ -1129,9 +1159,11 @@ __all__ = [
     "CausalDepthController",
     "ConditionedAcceptanceRates",
     "ContextCostTable",
+    "DEFAULT_BASE_M4_MS",
     "DEFAULT_LINEAR_WIDTH",
     "DEFAULT_MAX_WIDTH",
     "DEFAULT_MIN_WIDTH",
+    "DEFAULT_PER_ROW_MS",
     "ENV_ADAPTIVE_WIDTH",
     "ENV_CAUSAL_DEPTH",
     "ENV_DEPTH_CANDIDATES",
