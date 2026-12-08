@@ -874,7 +874,7 @@ def test_health_telemetry_schema_null_at_zero_and_min_draft_verify(
         "speculation_active": "mtp",
         "attention_quant_active": "exact",
         "kv_quant_active": "off",
-        "ngram_table_active": "auto",
+        "ngram_table_active": "ssd",
     }
     assert "mtplx.smode" not in sys.modules
 
@@ -1013,7 +1013,7 @@ def test_cli_flags_and_runtime_env_overrides_strip_hc_q8_on_lossless(
     parsed = openai_mod.parse_args(["--model", "fake-model"])
     assert parsed.speculation == "auto"
     assert parsed.attention_quant == "auto"
-    assert parsed.ngram_table == "auto"
+    assert parsed.ngram_table == "ssd"
 
     parsed_explicit = openai_mod.parse_args(
         [

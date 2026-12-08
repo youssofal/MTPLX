@@ -1243,16 +1243,33 @@ struct ModelPickerOverlay: View, Equatable {
             return
         }
 
+        // Remember the level the family being left was on (none clears it), so
+        // a hop through a model with no effort levels gives it back.
+        let sourceFamily = (storedFamily?.isEmpty == false ? storedFamily : nil) ?? previousFamily
+        if let sourceBucket = reasoningEffortBucket(forFamily: sourceFamily) {
+            let level = config.reasoningEffort?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            config.reasoningEffortByFamily[sourceBucket] = level?.isEmpty == false ? level : nil
+        }
+
         config.temperature = nil
         config.topP = nil
         config.topK = nil
         config.presencePenalty = nil
         config.reasoning = nil
+        let targetBucket = reasoningEffortBucket(forFamily: family)
         config.reasoningEffort = reasoningEffortKept(
             config.reasoningEffort,
             forFamily: family,
             model: config.model
-        )
+        ) ?? targetBucket.flatMap { bucket in
+            reasoningEffortKept(
+                config.reasoningEffortByFamily[bucket],
+                forFamily: family,
+                model: config.model
+            )
+        }
         config.prefillChunkTokens = nil
 
         config.generationMode = "mtp"
@@ -1264,6 +1281,19 @@ struct ModelPickerOverlay: View, Equatable {
             config.speculationMode = MTPLXSpeculationMode.auto.rawValue
         }
         config.liveSettingsModelFamily = canonicalFamily
+    }
+
+    /// Canonical bucket key for remembering a family's reasoning effort
+    /// across hops through models without effort levels (released dense and
+    /// MoE Qwen 4 share the same effort ladder).
+    private static func reasoningEffortBucket(forFamily family: String?) -> String? {
+        guard let raw = family?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty, raw != "unknown"
+        else { return nil }
+        if Qwen4Family.isReleased(raw) {
+            return Qwen4Family.dense
+        }
+        return raw
     }
 
     /// The saved reasoning effort across a switch of model family. An

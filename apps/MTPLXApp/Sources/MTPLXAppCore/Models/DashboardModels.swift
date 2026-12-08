@@ -2125,11 +2125,14 @@ public struct SModeRuntimeHealth: Codable, Equatable, Sendable {
     }
 
     /// Where the n-gram table lives now, when the daemon names one of the
-    /// two places.
+    /// two concrete placements (`gpu` or `ssd`). Returns `nil` for `"off"`,
+    /// `"auto"`, empty, or unrecognized strings.
     public var ngramTablePlacement: MTPLXNgramTableMode? {
-        guard let ngramTableActive else { return nil }
-        let placement = MTPLXNgramTableMode.normalized(ngramTableActive)
-        return placement == .auto ? nil : placement
+        switch ModelControlText.folded(ngramTableActive) {
+        case "gpu", "ram", "memory": return .gpu
+        case "ssd", "storage", "disk": return .ssd
+        default: return nil
+        }
     }
 }
 

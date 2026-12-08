@@ -127,16 +127,18 @@ public enum MTPLXNgramTableMode: String, CaseIterable, Codable, Sendable {
 
     public static func normalized(_ raw: String?) -> MTPLXNgramTableMode {
         switch ModelControlText.folded(raw) {
+        case "auto": return .auto
         case "gpu", "ram", "memory": return .gpu
         case "ssd", "storage", "disk": return .ssd
-        default: return .auto
+        default: return .ssd
         }
     }
 
-    /// Auto is the engine's own default and sends no flag, so an untouched
-    /// control launches exactly like `mtplx serve`.
+    /// Storage (`ssd`) is the engine's own default and sends no flag, so an
+    /// untouched control launches exactly like `mtplx serve` without wiring
+    /// ~12 GB of RAM.
     public var cliArguments: [String] {
-        self == .auto ? [] : ["--ngram-table", rawValue]
+        self == .ssd ? [] : ["--ngram-table", rawValue]
     }
 
     /// Qwen4-35B-A3B: the pack whose table is small enough to pin, so the

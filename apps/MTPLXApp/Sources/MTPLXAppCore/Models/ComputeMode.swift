@@ -117,15 +117,20 @@ public extension MTPLXComputeMode {
         }
         let fm = FileManager.default
         for subdir in ["block_drafter", "drafter"] {
-            let dir = folderURL.appendingPathComponent(subdir, isDirectory: true)
+            let dir = folderURL.appendingPathComponent(subdir, isDirectory: true).resolvingSymlinksInPath()
             guard let entries = try? fm.contentsOfDirectory(
                 at: dir,
-                includingPropertiesForKeys: [.fileSizeKey],
+                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
                 options: [.skipsHiddenFiles]
             ) else { continue }
             for entry in entries where entry.pathExtension.lowercased() == "safetensors" {
-                let size = (try? entry.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-                if size > 0 { return true }
+                // Check extension before resolving symlinks because HF cache
+                // blobs carry content-hash names without `.safetensors`.
+                let target = entry.resolvingSymlinksInPath()
+                let values = try? target.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+                if values?.isRegularFile == true, (values?.fileSize ?? 0) > 0 {
+                    return true
+                }
             }
         }
         return false

@@ -409,7 +409,7 @@ Useful controls:
   --paged-kv-quant MODE     Paged KV cache quantization: off (default), q8, or q4
   --speculation MODE        Speculative decoding: auto (default), mtp, block-drafter, or off
   --attention-quant MODE    Attention verify quant: auto (default), exact, hc-q8, or hc-q4
-  --ngram-table MODE        N-gram table residency: auto (default), gpu (or ram), or ssd
+  --ngram-table MODE        N-gram table residency: ssd (default), auto, or gpu (or ram)
   --overdrive MODE          Thermal governor: off (default), balanced, or max
                             (orthogonal to --s-mode)
   --reasoning-effort LEVEL  Reasoning effort level (auto, xhigh, high, medium, low)
@@ -924,11 +924,11 @@ def _add_v3_runtime_knob_args(target: argparse._ActionsContainer) -> None:
         "--ngram-table",
         dest="ngram_table",
         choices=NGRAM_TABLE_CLI_CHOICES,
-        default="auto",
+        default="ssd",
         help=(
-            "N-gram embedding table placement: auto (default: GPU RAM on high-RAM Macs, "
-            "SSD streaming on tighter Macs), gpu (alias: ram), or ssd "
-            "(maps to MTPLX_PLE_GPU=auto|1|0)."
+            "N-gram embedding table placement: ssd (default: streamed from SSD "
+            "without wiring RAM), auto (GPU RAM on high-RAM Macs, SSD streaming on "
+            "tighter Macs), or gpu (alias: ram) (maps to MTPLX_PLE_GPU=0|auto|1)."
         ),
     )
 
@@ -1196,7 +1196,8 @@ def _add_paged_kv_quant_args(
             "bounded chunked dequantization. Prefill runs unquantized (peak prefill "
             "memory unchanged). The compiled verify step keeps running on the "
             "quantized pages and dequantizes them in its attention; the dense "
-            "two-pass and dense-decode layouts are not used while active."
+            "two-pass and dense-decode layouts are not used while active. "
+            "With --s-mode, typing off also turns off S-Mode's own 8-bit KV."
         )
     )
     parser.add_argument(
@@ -1555,7 +1556,7 @@ def _build_cli_runtime_receipt_fields(
     precision: str = "quality",
     speculation: str = "auto",
     attention_quant: str = "auto",
-    ngram_table: str = "auto",
+    ngram_table: str = "ssd",
 ) -> dict[str, Any]:
     import hashlib
 
@@ -1677,7 +1678,7 @@ def _enrich_dry_run_payload_with_receipt(
     mode = parse_compute_mode(compute_mode)
     spec_mode = normalize_speculation_mode(getattr(args, "speculation", "auto"))
     attn_mode = normalize_attention_quant(getattr(args, "attention_quant", "auto"))
-    ngram_mode = normalize_ngram_table_mode(getattr(args, "ngram_table", "auto"))
+    ngram_mode = normalize_ngram_table_mode(getattr(args, "ngram_table", "ssd"))
     s_mode_flags = _cli_s_mode_argv_tokens(mode)
     if s_mode_flags:
         argv = payload.get("argv")
@@ -1703,7 +1704,7 @@ def _enrich_dry_run_payload_with_receipt(
         knob_flags.append(("--speculation", spec_mode))
     if attn_mode != "auto":
         knob_flags.append(("--attention-quant", attn_mode))
-    if ngram_mode != "auto":
+    if ngram_mode != "ssd":
         knob_flags.append(("--ngram-table", ngram_mode))
     if knob_flags:
         for nested_key in ("openwebui", "opencode", "pi", "hermes", "agent_client"):

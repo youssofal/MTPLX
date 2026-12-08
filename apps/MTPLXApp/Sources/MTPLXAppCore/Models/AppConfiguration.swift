@@ -257,9 +257,10 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
     /// Advanced override (`mtplx serve --attention-quant`): "auto",
     /// "exact", "hc-q8" or "hc-q4".
     public var attentionQuant: String
-    /// Where the n-gram table lives (`mtplx serve --ngram-table`): "auto",
-    /// "gpu" (RAM) or "ssd" (Storage). Shown at the top of Settings > Model
-    /// for the models that have a table, and sent whenever it is not Auto.
+    /// Where the n-gram table lives (`mtplx serve --ngram-table`): "ssd"
+    /// (Storage, default), "auto" (RAM when it fits), or "gpu" (RAM). Shown
+    /// at the top of Settings > Model for the models that have a table, and
+    /// sent whenever it is not Storage (`ssd`).
     public var ngramTableMode: String
     /// Advanced override (`mtplx serve --ngram-prewarm`): "auto", "all"
     /// or "off".
@@ -296,12 +297,23 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
     /// before it saved the inference panel's 2,048 fallback as if the user
     /// had chosen it (see `sanitize`).
     public var prefillChunkFallbackMigrated: Bool
+    /// One-shot guard for the 2026-12-08 n-gram table default flip
+    /// (legacy saved default `"auto"` -> `"ssd"`, so existing users do not
+    /// stay pinned to ~12 GB wired RAM; any `"auto"` chosen after sticks).
+    /// False only for a settings file written before the flip: a
+    /// configuration this build creates holds no legacy default, so the
+    /// Auto a new user picks is kept at the next launch.
+    public var ngramTableDefaultMigrated: Bool
     /// OpenAI-style presence penalty (0 = exact no-op; Qwen recommends 0
     /// for coding). Round-trips through the daemon's live settings like
     /// temperature/topP/topK.
     public var presencePenalty: Double?
     public var reasoning: String?
     public var reasoningEffort: String?
+    /// Last user-selected reasoning effort remembered per canonical family
+    /// bucket so hopping through a family without effort levels (for example
+    /// Qwen 4 -> Qwen 3.6 -> Qwen 4) restores the saved level.
+    public var reasoningEffortByFamily: [String: String]
     public var controlClientSettings: Bool
     /// Family that owns the persisted sampler/reasoning values above.
     /// Missing means legacy Qwen-era settings; those are back-compatible
@@ -472,7 +484,7 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         modelControlsMode: String = MTPLXModelControlsMode.simple.rawValue,
         speculationMode: String = MTPLXSpeculationMode.auto.rawValue,
         attentionQuant: String = MTPLXAttentionQuant.auto.rawValue,
-        ngramTableMode: String = MTPLXNgramTableMode.auto.rawValue,
+        ngramTableMode: String = MTPLXNgramTableMode.ssd.rawValue,
         ngramPrewarm: String = MTPLXNgramPrewarm.auto.rawValue,
         draftDepth: Int? = nil,
         ssdSessionCache: String = "target-default",
@@ -488,9 +500,11 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         profileLegacyDefaultMigrated: Bool = false,
         streamCadenceMigrated: Bool = false,
         prefillChunkFallbackMigrated: Bool = false,
+        ngramTableDefaultMigrated: Bool = true,
         presencePenalty: Double? = nil,
         reasoning: String? = nil,
         reasoningEffort: String? = nil,
+        reasoningEffortByFamily: [String: String] = [:],
         controlClientSettings: Bool = true,
         liveSettingsModelFamily: String? = nil,
         apiKey: String? = nil,
@@ -577,9 +591,11 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         self.profileLegacyDefaultMigrated = profileLegacyDefaultMigrated
         self.streamCadenceMigrated = streamCadenceMigrated
         self.prefillChunkFallbackMigrated = prefillChunkFallbackMigrated
+        self.ngramTableDefaultMigrated = ngramTableDefaultMigrated
         self.presencePenalty = presencePenalty
         self.reasoning = reasoning
         self.reasoningEffort = reasoningEffort
+        self.reasoningEffortByFamily = reasoningEffortByFamily
         self.controlClientSettings = controlClientSettings
         self.liveSettingsModelFamily = liveSettingsModelFamily
         self.apiKey = apiKey
@@ -885,9 +901,11 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         case profileLegacyDefaultMigrated = "profile_legacy_default_migrated"
         case streamCadenceMigrated = "stream_cadence_migrated"
         case prefillChunkFallbackMigrated = "prefill_chunk_fallback_migrated"
+        case ngramTableDefaultMigrated = "ngram_table_default_migrated"
         case presencePenalty = "presence_penalty"
         case reasoning
         case reasoningEffort = "reasoning_effort"
+        case reasoningEffortByFamily = "reasoning_effort_by_family"
         case controlClientSettings = "control_client_settings"
         case liveSettingsModelFamily = "live_settings_model_family"
         case apiKey = "api_key"
@@ -1018,9 +1036,15 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         profileLegacyDefaultMigrated = field(Bool.self, .profileLegacyDefaultMigrated) ?? false
         streamCadenceMigrated = field(Bool.self, .streamCadenceMigrated) ?? false
         prefillChunkFallbackMigrated = field(Bool.self, .prefillChunkFallbackMigrated) ?? false
+        ngramTableDefaultMigrated = field(Bool.self, .ngramTableDefaultMigrated) ?? false
         presencePenalty = field(Double.self, .presencePenalty)
         reasoning = field(String.self, .reasoning)
         reasoningEffort = field(String.self, .reasoningEffort)
+        reasoningEffortByFamily = container.lenientDecodeDictionaryIfPresent(
+            of: String.self,
+            forKey: .reasoningEffortByFamily,
+            issues: issues
+        ) ?? defaults.reasoningEffortByFamily
         controlClientSettings = field(Bool.self, .controlClientSettings) ?? true
         liveSettingsModelFamily = field(String.self, .liveSettingsModelFamily)
         apiKey = field(String.self, .apiKey)
@@ -1267,7 +1291,7 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
     /// The n-gram table placement as the launch reads it. Not an Advanced
     /// override: it applies in both modes, on the models that have a table.
     public func effectiveNgramTableMode(modelFamily family: String) -> MTPLXNgramTableMode {
-        guard MTPLXNgramTableMode.isOffered(forFamily: family) else { return .auto }
+        guard MTPLXNgramTableMode.isOffered(forFamily: family) else { return .ssd }
         return MTPLXNgramTableMode.normalized(ngramTableMode)
     }
 
@@ -1482,6 +1506,16 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
                 prefillChunkTokens = nil
             }
             prefillChunkFallbackMigrated = true
+        }
+        // One-shot migration (2026-12-08): earlier builds wrote `"auto"` as
+        // the default n-gram table mode (which pins ~12 GB wired RAM on
+        // high-RAM Macs). Move that legacy default once to `"ssd"` (Storage);
+        // an `"auto"` chosen after this migration sticks.
+        if !ngramTableDefaultMigrated {
+            if MTPLXNgramTableMode.normalized(ngramTableMode) == .auto {
+                ngramTableMode = MTPLXNgramTableMode.ssd.rawValue
+            }
+            ngramTableDefaultMigrated = true
         }
         // Retired experimental cohorts toggle (hidden from Settings UI):
         // always clear any persisted `true` so users cannot remain trapped

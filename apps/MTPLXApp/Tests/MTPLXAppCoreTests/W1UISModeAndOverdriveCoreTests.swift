@@ -276,10 +276,102 @@ final class W1UISModeAndOverdriveCoreTests: XCTestCase {
         XCTAssertEqual(OverdriveHealth(thermalGuardState: "active").guardLevel, .nominal)
     }
 
-    func testNgramDefaultRemainsAutoUntilAtomicGateCommit() {
+    func testNgramDefaultIsSsdAndLegacyAutoMigratesOnce() throws {
         let cfg = MTPLXAppConfiguration()
-        XCTAssertEqual(cfg.ngramTableMode, MTPLXNgramTableMode.auto.rawValue)
-        XCTAssertEqual(MTPLXNgramTableMode.auto.cliArguments, [])
+        XCTAssertEqual(cfg.ngramTableMode, MTPLXNgramTableMode.ssd.rawValue)
+        XCTAssertEqual(MTPLXNgramTableMode.ssd.cliArguments, [])
+        XCTAssertEqual(MTPLXNgramTableMode.auto.cliArguments, ["--ngram-table", "auto"])
+        XCTAssertEqual(MTPLXNgramTableMode.gpu.cliArguments, ["--ngram-table", "gpu"])
         XCTAssertEqual(NgramTableMemoryHint.tableGigabytes, 12.80, accuracy: 1e-9)
+
+        // Legacy settings.json saved `"ngram_table_mode": "auto"` without the
+        // one-shot migration flag -> moves once to `"ssd"`.
+        let legacyAuto = try JSONDecoder().decode(
+            MTPLXAppConfiguration.self,
+            from: Data(#"{"ngram_table_mode":"auto"}"#.utf8)
+        )
+        XCTAssertEqual(legacyAuto.ngramTableMode, MTPLXNgramTableMode.ssd.rawValue)
+        XCTAssertTrue(legacyAuto.ngramTableDefaultMigrated)
+
+        // Deliberate `"auto"` saved AFTER migration sticks across reloads.
+        let explicitAuto = try JSONDecoder().decode(
+            MTPLXAppConfiguration.self,
+            from: Data(#"{"ngram_table_mode":"auto","ngram_table_default_migrated":true}"#.utf8)
+        )
+        XCTAssertEqual(explicitAuto.ngramTableMode, MTPLXNgramTableMode.auto.rawValue)
+        XCTAssertTrue(explicitAuto.ngramTableDefaultMigrated)
+
+        // A new install has no legacy default: the Auto its user picks in the
+        // first session survives the save and the next launch's load.
+        var fresh = MTPLXAppConfiguration()
+        fresh.ngramTableMode = MTPLXNgramTableMode.auto.rawValue
+        let reloaded = try JSONDecoder().decode(
+            MTPLXAppConfiguration.self,
+            from: JSONEncoder().encode(fresh)
+        )
+        XCTAssertEqual(reloaded.ngramTableMode, MTPLXNgramTableMode.auto.rawValue)
+
+        // Legacy `"gpu"` (explicit RAM pin) survives untouched.
+        let legacyGPU = try JSONDecoder().decode(
+            MTPLXAppConfiguration.self,
+            from: Data(#"{"ngram_table_mode":"gpu"}"#.utf8)
+        )
+        XCTAssertEqual(legacyGPU.ngramTableMode, MTPLXNgramTableMode.gpu.rawValue)
+        XCTAssertTrue(legacyGPU.ngramTableDefaultMigrated)
+
+        // Health placement ignores "off" and "auto" instead of misreporting Storage.
+        let offRT = try JSONDecoder().decode(
+            SModeRuntimeHealth.self,
+            from: Data(#"{"mode":"lossless","ngram_table_active":"off"}"#.utf8)
+        )
+        XCTAssertNil(offRT.ngramTablePlacement)
+        let autoRT = try JSONDecoder().decode(
+            SModeRuntimeHealth.self,
+            from: Data(#"{"mode":"lossless","ngram_table_active":"auto"}"#.utf8)
+        )
+        XCTAssertNil(autoRT.ngramTablePlacement)
+        let gpuRT = try JSONDecoder().decode(
+            SModeRuntimeHealth.self,
+            from: Data(#"{"mode":"smode_std","ngram_table_active":"gpu"}"#.utf8)
+        )
+        XCTAssertEqual(gpuRT.ngramTablePlacement, .gpu)
+        let ssdRT = try JSONDecoder().decode(
+            SModeRuntimeHealth.self,
+            from: Data(#"{"mode":"smode_std","ngram_table_active":"ssd"}"#.utf8)
+        )
+        XCTAssertEqual(ssdRT.ngramTablePlacement, .ssd)
+    }
+
+    func testHasLocalBlockDrafterFollowsSymlinkedHFBlobs() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mtplx-drafter-sym-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let blobs = root.appendingPathComponent("blobs", isDirectory: true)
+        let snapshot = root.appendingPathComponent("snapshot", isDirectory: true)
+        let pack = root.appendingPathComponent("pack", isDirectory: true)
+        try FileManager.default.createDirectory(at: blobs, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: snapshot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: pack, withIntermediateDirectories: true)
+
+        // Extensionless content-hash blob, matching HF hub layout.
+        let blob = blobs.appendingPathComponent("50dd263ecee4e8e8ec26c1a7c3d3b963")
+        try Data([1, 2, 3, 4]).write(to: blob)
+        let linkedWeights = snapshot.appendingPathComponent("model.safetensors")
+        try FileManager.default.createSymbolicLink(at: linkedWeights, withDestinationURL: blob)
+        let drafterLink = pack.appendingPathComponent("block_drafter")
+        try FileManager.default.createSymbolicLink(at: drafterLink, withDestinationURL: snapshot)
+
+        XCTAssertTrue(MTPLXComputeMode.hasLocalBlockDrafter(atModelPath: pack.path))
+
+        // Empty blob target returns false.
+        let emptyBlob = blobs.appendingPathComponent("emptyblob")
+        try Data().write(to: emptyBlob)
+        try FileManager.default.removeItem(at: linkedWeights)
+        try FileManager.default.createSymbolicLink(at: linkedWeights, withDestinationURL: emptyBlob)
+        XCTAssertFalse(MTPLXComputeMode.hasLocalBlockDrafter(atModelPath: pack.path))
+
+        // Broken symlink returns false.
+        try FileManager.default.removeItem(at: emptyBlob)
+        XCTAssertFalse(MTPLXComputeMode.hasLocalBlockDrafter(atModelPath: pack.path))
     }
 }

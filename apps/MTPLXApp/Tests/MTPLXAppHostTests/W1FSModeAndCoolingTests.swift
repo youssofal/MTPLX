@@ -409,6 +409,125 @@ final class W1FSModeAndCoolingTests: XCTestCase {
         XCTAssertEqual(config.liveSettingsModelFamily, "qwen4_moe")
     }
 
+    func testEffortRestoresAfterHopThroughModelWithoutEffortLevels() {
+        // S5-7 P2: Qwen 4 (xhigh) -> Qwen 3.6 35B -> Qwen 4 Bare Speed.
+        let qwen4OptQ = "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality"
+        let qwen36 = "Youssofal/Qwen3.6-35B-A3B-MTPLX-Optimized-Speed"
+        let qwen4Bare = "Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed"
+
+        var config = MTPLXAppConfiguration(model: qwen36)
+        config.liveSettingsModelFamily = "qwen4_moe"
+        config.reasoningEffort = "xhigh"
+        ModelPickerOverlay.normalizeModelScopedDefaults(&config, previousModel: qwen4OptQ)
+        XCTAssertNil(config.reasoningEffort, "Qwen 3.6 has no effort levels")
+        XCTAssertEqual(config.reasoningEffortByFamily["qwen4"], "xhigh")
+
+        config.model = qwen4Bare
+        ModelPickerOverlay.normalizeModelScopedDefaults(&config, previousModel: qwen36)
+        XCTAssertEqual(config.reasoningEffort, "xhigh", "Returning to Qwen 4 restores xhigh")
+
+        // Explicitly clearing effort on Qwen 4 before hopping does not resurrect xhigh.
+        config.reasoningEffort = nil
+        config.model = qwen36
+        ModelPickerOverlay.normalizeModelScopedDefaults(&config, previousModel: qwen4Bare)
+        XCTAssertNil(config.reasoningEffortByFamily["qwen4"])
+
+        config.model = qwen4OptQ
+        ModelPickerOverlay.normalizeModelScopedDefaults(&config, previousModel: qwen36)
+        XCTAssertNil(config.reasoningEffort)
+    }
+
+    func testRunningSModeDialRemainsEnabledWhenServerReportsCoarseQwen4() {
+        // S5-7 P1: live server emits model_family "qwen4" for Qwen 4 35B-A3B.
+        let barePath = "/models/Qwen4-35B-A3B-MTPLX-Bare-Speed-v5-LM4-GPTQ"
+        XCTAssertEqual(
+            InferenceParamsOverlay.effectiveSModeFamily(
+                reportedFamily: "qwen4",
+                configuredFamily: "qwen4_moe",
+                liveModelRef: barePath
+            ),
+            "qwen4_moe"
+        )
+        XCTAssertTrue(
+            InferenceParamsOverlay.resolveSModeSupported(
+                engineUp: true,
+                healthSModeSupported: nil,
+                reportedFamily: "qwen4",
+                configuredFamily: "qwen4_moe",
+                liveModelRef: barePath,
+                activeComputeMode: .smodeStandard,
+                blockDrafterActive: true,
+                hasLocalDrafter: false,
+                hasOptionalDrafter: false
+            )
+        )
+        // Also supported when running lossless on Qwen 4 35B-A3B with coarse "qwen4".
+        XCTAssertTrue(
+            InferenceParamsOverlay.resolveSModeSupported(
+                engineUp: true,
+                healthSModeSupported: nil,
+                reportedFamily: "qwen4",
+                configuredFamily: "qwen4_moe",
+                liveModelRef: barePath,
+                activeComputeMode: .lossless,
+                blockDrafterActive: false,
+                hasLocalDrafter: false,
+                hasOptionalDrafter: false
+            )
+        )
+        // True dense Qwen 4 without a drafter stays gated off.
+        XCTAssertFalse(
+            InferenceParamsOverlay.resolveSModeSupported(
+                engineUp: true,
+                healthSModeSupported: nil,
+                reportedFamily: "qwen4",
+                configuredFamily: "qwen4",
+                liveModelRef: "/models/Qwen4-9B-MTPLX-Optimized-Speed",
+                activeComputeMode: .lossless,
+                blockDrafterActive: false,
+                hasLocalDrafter: false,
+                hasOptionalDrafter: false
+            )
+        )
+        // Dense Qwen 4 WITH a local drafter is allowed.
+        XCTAssertTrue(
+            InferenceParamsOverlay.resolveSModeSupported(
+                engineUp: true,
+                healthSModeSupported: nil,
+                reportedFamily: "qwen4",
+                configuredFamily: "qwen4",
+                liveModelRef: "/models/Qwen4-9B-MTPLX-Optimized-Speed",
+                activeComputeMode: .lossless,
+                blockDrafterActive: false,
+                hasLocalDrafter: true,
+                hasOptionalDrafter: false
+            )
+        )
+        // Explicit server denial always wins.
+        XCTAssertFalse(
+            InferenceParamsOverlay.resolveSModeSupported(
+                engineUp: true,
+                healthSModeSupported: false,
+                reportedFamily: "qwen4",
+                configuredFamily: "qwen4_moe",
+                liveModelRef: barePath,
+                activeComputeMode: .smodeStandard,
+                blockDrafterActive: true,
+                hasLocalDrafter: true,
+                hasOptionalDrafter: true
+            )
+        )
+        // Qwen 3.6 stays gated off.
+        XCTAssertFalse(
+            InferenceParamsOverlay.resolveSModeSupported(
+                engineUp: false,
+                healthSModeSupported: nil,
+                reportedFamily: "qwen3_6",
+                configuredFamily: "qwen3_6"
+            )
+        )
+    }
+
     // MARK: Cooling tiers (D-21)
 
     func testOverdriveIsTheFourthTierStrictlyAboveMax() {

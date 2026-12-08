@@ -531,12 +531,70 @@ struct InferenceParamsOverlay: View, Equatable {
     /// `<name>.default` and `<name>.s-mode`.
     static let computeModeIdentifier = "model-controls.compute-mode"
 
-    private var sModeSupported: Bool {
-        if snapshot.engineUp, snapshot.healthSModeSupported == false {
+    /// Refines a coarse server-reported `"qwen4"` family using the live model
+    /// reference or configured family so `Qwen4-35B-A3B` resolves to
+    /// `"qwen4_moe"` while true dense `qwen4` trunks stay `"qwen4"`.
+    static func effectiveSModeFamily(
+        reportedFamily: String,
+        configuredFamily: String,
+        liveModelRef: String? = nil
+    ) -> String {
+        let normalizedReported = reportedFamily
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+        guard normalizedReported == Qwen4Family.dense else {
+            return reportedFamily
+        }
+        if let liveModelRef,
+           let hinted = Qwen4Family.family(forHint: liveModelRef)
+        {
+            return hinted
+        }
+        if configuredFamily == Qwen4Family.moe {
+            return Qwen4Family.moe
+        }
+        return reportedFamily
+    }
+
+    static func resolveSModeSupported(
+        engineUp: Bool,
+        healthSModeSupported: Bool?,
+        reportedFamily: String,
+        configuredFamily: String,
+        liveModelRef: String? = nil,
+        activeComputeMode: MTPLXComputeMode = .lossless,
+        blockDrafterActive: Bool = false,
+        hasLocalDrafter: Bool = false,
+        hasOptionalDrafter: Bool = false
+    ) -> Bool {
+        if engineUp, healthSModeSupported == false {
             return false
         }
+        if engineUp, activeComputeMode.isSMode || blockDrafterActive {
+            return true
+        }
+        let family = effectiveSModeFamily(
+            reportedFamily: reportedFamily,
+            configuredFamily: configuredFamily,
+            liveModelRef: liveModelRef
+        )
         return MTPLXComputeMode.isSModeSupported(
-            forFamily: selectedModelFamily,
+            forFamily: family,
+            hasLocalDrafter: hasLocalDrafter,
+            hasOptionalDrafter: hasOptionalDrafter
+        )
+    }
+
+    private var sModeSupported: Bool {
+        Self.resolveSModeSupported(
+            engineUp: snapshot.engineUp,
+            healthSModeSupported: snapshot.healthSModeSupported,
+            reportedFamily: selectedModelFamily,
+            configuredFamily: configuredModelFamily,
+            liveModelRef: modelControls?.modelRef,
+            activeComputeMode: snapshot.activeComputeMode,
+            blockDrafterActive: snapshot.blockDrafter != nil,
             hasLocalDrafter: snapshot.hasLocalDrafter,
             hasOptionalDrafter: snapshot.hasOptionalDrafter
         )

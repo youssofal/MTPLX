@@ -34,9 +34,6 @@ import mlx.nn as nn
 import numpy as np
 import pytest
 
-if "--gpu-parity" not in sys.argv:
-    mx.set_default_device(mx.cpu)
-
 from mtplx.kernels import expert_block as _eb_pkg  # noqa: F401
 from mtplx.kernels import moe_grouped_verify as mgv
 from mtplx.kernels import moe_sorted_gather_nax as msgn
@@ -45,6 +42,24 @@ from mtplx.kernels.expert_block import geometry as eb_geom
 from mtplx.models import qwen4_exp as q4
 from mtplx import qwen4_m4_stage3 as s3
 from mtplx.turboquant import value_centroids
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _cpu_default_device():
+    """Hold the CPU default device for this module's tests only.
+
+    Set at import it outlived collection: every other file of a combined
+    session then ran with a CPU default device, where no launch cut serves.
+    """
+    if "--gpu-parity" in sys.argv:
+        yield
+        return
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        yield
+    finally:
+        mx.set_default_device(prev)
 
 LM4_MAG_EXACT: tuple[float, ...] = (
     0.12841796875,

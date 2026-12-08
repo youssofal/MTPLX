@@ -574,7 +574,12 @@ def test_prefix_reuse_splice_warn_and_cancel_flush(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     from test_server_openai import _fake_state
+    from mtplx.engine import sites
     from mtplx.server import openai as srv
+
+    # /health reads the session's prefill steps only while the process-wide
+    # counters are empty, and an earlier test's generation leaves them filled.
+    sites.reset_prefill_steps()
 
     st = _fake_state()
     st.overdrive = OverdriveGovernor(
@@ -708,31 +713,34 @@ def test_prefix_reuse_splice_warn_and_cancel_flush(
     assert cancel_row["decline_counters"] == {"q4_draft": 5, "resting": 1}
 
 
-def test_ngram_table_ram_alias_keeps_auto_default() -> None:
-    """ram -> gpu alias works everywhere while default remains 'auto' (W1-SSD-DEF)."""
+def test_ngram_table_ram_alias_and_ssd_default() -> None:
+    """ram -> gpu alias works everywhere and default is 'ssd' across all surfaces."""
     from mtplx import cli
     from mtplx.commands import public as pub
     from mtplx.server import openai as srv
 
     assert NGRAM_TABLE_CHOICES == ("auto", "gpu", "ssd")
     assert "ram" in NGRAM_TABLE_CLI_CHOICES
-    assert normalize_ngram_table_mode(None) == "auto"
-    assert normalize_ngram_table_mode("") == "auto"
+    assert normalize_ngram_table_mode(None) == "ssd"
+    assert normalize_ngram_table_mode("") == "ssd"
+    assert normalize_ngram_table_mode("auto") == "auto"
     assert normalize_ngram_table_mode("ram") == "gpu"
     assert normalize_ngram_table_mode("RAM") == "gpu"
     assert normalize_ngram_table_mode("gpu") == "gpu"
     assert normalize_ngram_table_mode("ssd") == "ssd"
+    assert ngram_table_to_ple_gpu_env(None) == "0"
     assert ngram_table_to_ple_gpu_env("ram") == "1"
     assert ngram_table_to_ple_gpu_env("auto") == "auto"
 
-    # Bare server parse_args defaults to 'auto' and normalizes 'ram' -> 'gpu'.
-    assert srv.parse_args([]).ngram_table == "auto"
+    # Bare server parse_args defaults to 'ssd' and normalizes 'ram' -> 'gpu'.
+    assert srv.parse_args([]).ngram_table == "ssd"
     assert srv.parse_args(["--ngram-table", "ram"]).ngram_table == "gpu"
+    assert srv.parse_args(["--ngram-table", "auto"]).ngram_table == "auto"
 
-    # CLI parser defaults to 'auto' and accepts 'ram' on both `serve` and `start`.
+    # CLI parser defaults to 'ssd' and accepts 'ram' on both `serve` and `start`.
     parser = cli.build_parser()
     ns_default = parser.parse_args(["serve", "--model", "dummy-model"])
-    assert ns_default.ngram_table == "auto"
+    assert ns_default.ngram_table == "ssd"
     ns_ram = parser.parse_args(["serve", "--model", "dummy-model", "--ngram-table", "ram"])
     assert ns_ram.ngram_table == "ram"
     assert pub._normalize_ngram_table_public(ns_ram.ngram_table) == "gpu"

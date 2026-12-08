@@ -68,7 +68,7 @@ def test_runtime_receipt_zero_denominators_are_none_never_100() -> None:
     assert receipt.native_round_pct is None
 
     payload = receipt.to_dict()
-    assert payload["prefill_native_steps"] == 0
+    assert payload["prefill_native_steps"] is None
     assert payload["prefill_total_steps"] == 0
     assert payload["prefill_native_pct"] is None
     assert payload["draft_native_rounds"] == 0
@@ -93,6 +93,13 @@ def test_runtime_receipt_zero_denominators_are_none_never_100() -> None:
     assert math.isnan(float(abi.native_round_pct))
     _, expected_size = contracts.ABI_STRUCT_EXPECTED_SIZES["RuntimeReceiptABI"]
     assert expected_size == 192
+
+    # "No prefill capture" (None) is not "captured, zero native" (0 of 4 is 0.0%).
+    measured = contracts.RuntimeReceipt(
+        engine_active=True, prefill_native_steps=0, prefill_total_steps=4
+    )
+    assert measured.to_dict()["prefill_native_steps"] == 0
+    assert measured.prefill_native_pct == 0.0
 
 
 def test_runtime_receipt_native_round_pct_exact_formula() -> None:
@@ -299,7 +306,7 @@ def test_new_flags_registered_with_defaults_and_help(subcmd: str) -> None:
     args = parser.parse_args([subcmd, "--dry-run"])
     assert args.speculation == "auto"
     assert args.attention_quant == "auto"
-    assert args.ngram_table == "auto"
+    assert args.ngram_table == "ssd"
 
     parsed = parser.parse_args(
         [
@@ -445,6 +452,8 @@ def test_serve_and_start_kv_quant_and_overdrive_orthogonal_to_s_mode(
     assert p_smode["compute_mode"] == "smode_std"
     assert p_smode["overdrive_mode"] == "off"
     assert p_smode["env"]["MTPLX_PAGED_KV_QUANT"] == "off"
+    assert p_smode["env"]["MTPLX_SMODE_KV_QUANT"] == "off"
+    assert p_smode["env"]["MTPLX_QSA_KV_INT8"] == "0"
 
     # Explicit --ngram-table auto overrides inherited MTPLX_PLE_GPU=0.
     monkeypatch.setenv("MTPLX_PLE_GPU", "0")
@@ -475,7 +484,7 @@ def test_serve_and_start_kv_quant_and_overdrive_orthogonal_to_s_mode(
             "--attention-quant",
             "hc-q4",
             "--ngram-table",
-            "ssd",
+            "auto",
             "--overdrive",
             "balanced",
             "--kv-quant",
@@ -492,12 +501,12 @@ def test_serve_and_start_kv_quant_and_overdrive_orthogonal_to_s_mode(
     p_start = json.loads(cap4.out)
     assert p_start["speculation"] == "block-drafter"
     assert p_start["attention_quant"] == "hc-q4"
-    assert p_start["ngram_table"] == "ssd"
+    assert p_start["ngram_table"] == "auto"
     assert p_start["overdrive_mode"] == "balanced"
     pi_cmd = p_start["pi"]["server_command"]
     assert "--speculation block-drafter" in pi_cmd
     assert "--attention-quant hc-q4" in pi_cmd
-    assert "--ngram-table ssd" in pi_cmd
+    assert "--ngram-table auto" in pi_cmd
     assert "--overdrive balanced" in pi_cmd
     assert "--s-mode" in pi_cmd
 

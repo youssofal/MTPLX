@@ -11562,8 +11562,12 @@ def _serve_dry_run_env_delta(env: dict[str, str]) -> dict[str, str]:
     return delta
 
 
+#: Every spelling of the KV cache width flag, as ``args._cli_flags`` records it.
+_KV_QUANT_FLAGS = frozenset({"kv-quant", "paged-kv-quant", "paged-kv-quantization"})
+
+
 def _normalize_ngram_table_public(raw: Any) -> str:
-    """Normalize ``--ngram-table`` (including ``ram`` -> ``gpu`` alias); keep ``auto`` default."""
+    """Normalize ``--ngram-table`` (including ``ram`` -> ``gpu`` alias); default ``ssd``."""
     from mtplx.profiles import normalize_ngram_table_mode
 
     return normalize_ngram_table_mode(None if raw is None else str(raw))
@@ -11581,7 +11585,7 @@ def _serve_dry_run_payload(
     overdrive_mode: str = "off",
     speculation: str = "auto",
     attention_quant: str = "auto",
-    ngram_table: str = "auto",
+    ngram_table: str = "ssd",
 ) -> dict[str, Any]:
     host = str(getattr(args, "host", "127.0.0.1"))
     port = int(getattr(args, "port", 8000))
@@ -13199,9 +13203,18 @@ def _cmd_serve_public_impl(args: Any) -> int:
     )
 
     serve_cli_flags = set(getattr(args, "_cli_flags", ()) or ())
+    if (
+        _KV_QUANT_FLAGS & serve_cli_flags
+        and str(getattr(args, "paged_kv_quantization", "off") or "off") == "off"
+        and _effective_requested_compute_mode(args) != "lossless"
+    ):
+        # A typed `--kv-quant off` beside S-Mode also turns off S-Mode's own
+        # symmetric INT8 KV. With the flag left out, S-Mode keeps it on.
+        child_env_base["MTPLX_SMODE_KV_QUANT"] = "off"
+        child_env_base["MTPLX_QSA_KV_INT8"] = "0"
     speculation_mode = normalize_speculation_mode(getattr(args, "speculation", "auto"))
     attention_quant_mode = normalize_attention_quant(getattr(args, "attention_quant", "auto"))
-    ngram_table_mode = normalize_ngram_table_mode(getattr(args, "ngram_table", "auto"))
+    ngram_table_mode = normalize_ngram_table_mode(getattr(args, "ngram_table", "ssd"))
     if attention_quant_mode in NON_LOSSLESS_ATTENTION_QUANT_MODES and not getattr(
         args, "_attention_quant_warned", False
     ):
@@ -13232,11 +13245,11 @@ def _cmd_serve_public_impl(args: Any) -> int:
         or "MTPLX_ATTENTION_QUANT" not in child_env_base
     ):
         child_env_base["MTPLX_ATTENTION_QUANT"] = attention_quant_mode
-    if "ngram-table" in serve_cli_flags or ngram_table_mode != "auto":
+    if "ngram-table" in serve_cli_flags or ngram_table_mode != "ssd":
         cmd.extend(["--ngram-table", ngram_table_mode])
     if (
         "ngram-table" in serve_cli_flags
-        or ngram_table_mode != "auto"
+        or ngram_table_mode != "ssd"
         or "MTPLX_PLE_GPU" not in child_env_base
     ):
         child_env_base["MTPLX_PLE_GPU"] = ngram_table_to_ple_gpu_env(ngram_table_mode)
@@ -15127,8 +15140,12 @@ def _batching_command_suffix(
                     shlex.quote(str(ssd_min_prefix)),
                 ]
             )
+    # A flag the user typed at its default value still reaches the server
+    # command: `mtplx serve` reads a typed `--kv-quant off` and a typed
+    # `--ngram-table ssd` differently from the same flag left out.
+    start_cli_flags = set(getattr(args, "_cli_flags", ()) or ())
     paged_kv_quantization = str(getattr(args, "paged_kv_quantization", "off") or "off")
-    if paged_kv_quantization != "off":
+    if paged_kv_quantization != "off" or _KV_QUANT_FLAGS & start_cli_flags:
         parts.extend(["--paged-kv-quantization", shlex.quote(paged_kv_quantization)])
     speculation = str(getattr(args, "speculation", "auto") or "auto")
     if speculation != "auto":
@@ -15136,8 +15153,8 @@ def _batching_command_suffix(
     attention_quant = str(getattr(args, "attention_quant", "auto") or "auto")
     if attention_quant != "auto":
         parts.extend(["--attention-quant", shlex.quote(attention_quant)])
-    ngram_table = _normalize_ngram_table_public(getattr(args, "ngram_table", "auto"))
-    if ngram_table != "auto":
+    ngram_table = _normalize_ngram_table_public(getattr(args, "ngram_table", "ssd"))
+    if ngram_table != "ssd" or "ngram-table" in start_cli_flags:
         parts.extend(["--ngram-table", shlex.quote(ngram_table)])
     if getattr(args, "precision", None):
         parts.extend(["--precision", shlex.quote(str(args.precision))])
@@ -17078,7 +17095,7 @@ def _with_server_policy_args(
         # V3 runtime control knobs (INTERFACE.md §1): identical defaults across serve and start.
         ("speculation", "auto"),
         ("attention_quant", "auto"),
-        ("ngram_table", "auto"),
+        ("ngram_table", "ssd"),
         # The dial (mtplx/precision.py); None: the server's default, Quality.
         ("precision", None),
         # Load-time opt-in compute mode (None -> lossless default; never enabled silently).
@@ -19194,7 +19211,7 @@ def _cmd_quickstart_public_impl(args: Any) -> int:
             "overdrive_mode": overdrive_mode,
             "speculation": str(getattr(args, "speculation", "auto") or "auto"),
             "attention_quant": str(getattr(args, "attention_quant", "auto") or "auto"),
-            "ngram_table": _normalize_ngram_table_public(getattr(args, "ngram_table", "auto")),
+            "ngram_table": _normalize_ngram_table_public(getattr(args, "ngram_table", "ssd")),
             "download_if_missing": download,
             "window": _start_window_preview(dry_run_inspection, args=args, target=target),
             "default_model_selection": default_selection,

@@ -104,6 +104,7 @@ ATTENTION_QUANT_CHOICES: tuple[str, ...] = ("auto", "exact", "hc-q8", "hc-q4")
 NON_LOSSLESS_ATTENTION_QUANT_MODES: frozenset[str] = frozenset({"hc-q8", "hc-q4"})
 NGRAM_TABLE_CHOICES: tuple[str, ...] = ("auto", "gpu", "ssd")
 NGRAM_TABLE_CLI_CHOICES: tuple[str, ...] = ("auto", "gpu", "ram", "ssd")
+DEFAULT_NGRAM_TABLE_MODE: str = "ssd"
 NGRAM_TABLE_ALIASES: dict[str, str] = {"ram": "gpu"}
 NGRAM_TABLE_TO_PLE_GPU: dict[str, str] = {
     "auto": "auto",
@@ -135,10 +136,10 @@ def normalize_attention_quant(raw: str | None) -> str:
 
 
 def normalize_ngram_table_mode(raw: str | None) -> str:
-    """Normalize ``--ngram-table`` (``auto``, ``gpu``, or ``ssd``; ``ram`` -> ``gpu``)."""
-    val = str("auto" if raw is None else raw).strip().lower().replace("_", "-")
+    """Normalize ``--ngram-table`` (``ssd`` default, ``auto``, or ``gpu``; ``ram`` -> ``gpu``)."""
+    val = str(DEFAULT_NGRAM_TABLE_MODE if raw is None else raw).strip().lower().replace("_", "-")
     if not val:
-        return "auto"
+        return DEFAULT_NGRAM_TABLE_MODE
     val = NGRAM_TABLE_ALIASES.get(val, val)
     if val not in NGRAM_TABLE_CHOICES:
         choices = ", ".join(NGRAM_TABLE_CLI_CHOICES)
@@ -155,7 +156,7 @@ def runtime_knob_env(
     *,
     speculation: str | None = "auto",
     attention_quant: str | None = "auto",
-    ngram_table: str | None = "auto",
+    ngram_table: str | None = DEFAULT_NGRAM_TABLE_MODE,
 ) -> dict[str, str]:
     """Return canonical env mapping for the three V3 runtime control flags."""
     return {

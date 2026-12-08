@@ -1563,7 +1563,7 @@ def _server_runtime_env_overrides(
         if not str(os.environ.get(key) or "").strip():
             overrides[key] = value
     # Wave 1 unified CLI flags (--speculation, --attention-quant, --ngram-table).
-    # Always read defensively with default "auto" for programmatic/test namespaces.
+    # Always read defensively with each flag's default for programmatic/test namespaces.
     from mtplx.engine.contracts import ComputeMode
 
     resolved_mode = _resolve_server_compute_mode(args)
@@ -1652,10 +1652,20 @@ def _server_runtime_env_overrides(
 
     from mtplx.profiles import normalize_ngram_table_mode as _normalize_ngram_table
 
-    ngram_table = _normalize_ngram_table(getattr(args, "ngram_table", "auto"))
+    # The table streams from SSD by default. RAM and auto are asked for by
+    # name, so they always apply; the default yields to an operator's own
+    # MTPLX_PLE_GPU, and a typed ``--ngram-table ssd`` does not. A namespace
+    # built without the flag (never by ``parse_args``) states nothing.
+    raw_ngram_table = getattr(args, "ngram_table", None)
+    ngram_table = _normalize_ngram_table(raw_ngram_table)
     if ngram_table == "gpu":
         overrides["MTPLX_PLE_GPU"] = "1"
-    elif ngram_table == "ssd":
+    elif ngram_table == "auto":
+        overrides["MTPLX_PLE_GPU"] = "auto"
+    elif raw_ngram_table is not None and (
+        "ngram-table" in (getattr(args, "_cli_flags", None) or ())
+        or not str(os.environ.get("MTPLX_PLE_GPU") or "").strip()
+    ):
         overrides["MTPLX_PLE_GPU"] = "0"
     return overrides
 
@@ -4397,39 +4407,62 @@ def _parse_metal_memory_size_bytes(raw: str | int | None, default_bytes: int) ->
         return int(default_bytes)
 
 
-def _gpu_ple_resident_bytes(model: Any) -> int:
-    """Sum unique GPU-resident PLE table bytes pinned on ``model`` (0 if SSD-streamed)."""
+def _ple_embeddings(model: Any) -> Iterable[Any]:
+    """Each PLE layer's n-gram embedding module on ``model`` (none on other families)."""
     if model is None:
-        return 0
-    seen_ids: set[int] = set()
-    total = 0
-    candidates = [model]
+        return
     lm = getattr(model, "language_model", None)
-    if lm is not None:
-        candidates.append(lm)
     inner = getattr(lm if lm is not None else model, "model", None)
-    if inner is not None:
-        candidates.append(inner)
-    for obj in candidates:
+    for obj in (model, lm, inner):
         layers = getattr(obj, "layers", None)
         if not isinstance(layers, (list, tuple)):
             continue
         for layer in layers:
-            ple = getattr(layer, "ple", None)
-            ple_emb = getattr(ple, "ple_embedding", None) if ple is not None else None
-            gpu_tbl = getattr(ple_emb, "_gpu_ple_table", None) if ple_emb is not None else None
-            if gpu_tbl is None:
-                continue
-            tbl_bytes = getattr(gpu_tbl, "table_bytes", None)
-            if not isinstance(tbl_bytes, int) or tbl_bytes <= 0:
-                continue
-            key_obj = getattr(gpu_tbl, "weight", None)
-            key = id(key_obj) if key_obj is not None else id(gpu_tbl)
-            if key in seen_ids:
-                continue
-            seen_ids.add(key)
-            total += int(tbl_bytes)
+            ple_emb = getattr(getattr(layer, "ple", None), "ple_embedding", None)
+            if ple_emb is not None:
+                yield ple_emb
+
+
+def _gpu_ple_resident_bytes(model: Any) -> int:
+    """Sum unique GPU-resident PLE table bytes pinned on ``model`` (0 if SSD-streamed)."""
+    seen_ids: set[int] = set()
+    total = 0
+    for ple_emb in _ple_embeddings(model):
+        gpu_tbl = getattr(ple_emb, "_gpu_ple_table", None)
+        tbl_bytes = getattr(gpu_tbl, "table_bytes", None)
+        if not isinstance(tbl_bytes, int) or tbl_bytes <= 0:
+            continue
+        key_obj = getattr(gpu_tbl, "weight", None)
+        key = id(key_obj) if key_obj is not None else id(gpu_tbl)
+        if key in seen_ids:
+            continue
+        seen_ids.add(key)
+        total += int(tbl_bytes)
     return total
+
+
+def _has_streamed_ple_sidecar(model: Any) -> bool:
+    """True when at least one PLE layer on ``model`` reads its table from an SSD sidecar.
+
+    ``post_weight_load`` attaches the sidecar only to the layers it does not pin.
+    """
+    return any(
+        getattr(getattr(ple_emb, "ngram_embedding", None), "_sidecar", None) is not None
+        for ple_emb in _ple_embeddings(model)
+    )
+
+
+def _compute_ngram_table_streamed_bytes(model: Any, model_path: Any, gpu_ple_bytes: int) -> int:
+    """N-gram sidecar bytes still streamed from SSD.
+
+    A fully pinned table streams nothing: its files are a safetensors header
+    larger than the pinned tensors, which once printed as "0.0G streamed from SSD".
+    """
+    from mtplx.engine_session import ngram_table_bytes as _ngram_table_bytes
+
+    if int(gpu_ple_bytes) > 0 and not _has_streamed_ple_sidecar(model):
+        return 0
+    return max(0, _ngram_table_bytes(model_path) - int(gpu_ple_bytes))
 
 
 def _detect_total_ram_bytes_for_metal_caps() -> tuple[int | None, str]:
@@ -5791,12 +5824,10 @@ class ServerState:
         # portion as a note instead of shrinking the window and bank; when
         # ``post_weight_load`` pins the table in GPU RAM, its real wired bytes
         # are added to ``_plan_weights_bytes`` above.
-        from mtplx.engine_session import ngram_table_bytes as _ngram_table_bytes
-
-        _plan_table_streamed_bytes = max(
-            0,
-            _ngram_table_bytes(getattr(self.runtime, "model_path", None))
-            - int(_plan_gpu_ple_bytes),
+        _plan_table_streamed_bytes = _compute_ngram_table_streamed_bytes(
+            getattr(self.runtime, "model", None),
+            getattr(self.runtime, "model_path", None),
+            int(_plan_gpu_ple_bytes),
         )
         # env override > model-config-derived geometry > flagship default
         _plan_kv_bytes_per_token = 0
@@ -32677,49 +32708,15 @@ def _build_smode_runtime_payload(
         stats=stats,
     )
 
-    ngram_flag = (
-        str(getattr(args, "ngram_table", "auto") or "auto")
-        .strip()
-        .lower()
-        .replace("_", "-")
-    )
-    if ngram_flag == "ram":
-        ngram_flag = "gpu"
-    ple_env = str(os.environ.get("MTPLX_PLE_GPU") or "").strip().lower()
-    ngram_table_active: str = "off"
-    gpu_ple_detected: bool | None = None
-    has_ple_sidecar = False
-    if runtime is not None:
-        model_obj = getattr(runtime, "model", None)
-        text_obj = getattr(model_obj, "language_model", model_obj)
-        named_mods = getattr(text_obj, "named_modules", None)
-        if callable(named_mods):
-            try:
-                for _mname, mod in named_mods():
-                    if getattr(mod, "_gpu_resident_table", None) is not None or bool(
-                        getattr(mod, "gpu_resident", False)
-                    ):
-                        has_ple_sidecar = True
-                        gpu_ple_detected = True
-                        break
-                    if getattr(mod, "_sidecar", None) is not None:
-                        has_ple_sidecar = True
-                        if gpu_ple_detected is None:
-                            gpu_ple_detected = False
-            except Exception:
-                pass
-    if gpu_ple_detected is True:
+    # Where the n-gram table lives: what the loaded model holds, else what the
+    # launch asked for (the same order as ``_server_runtime_env_overrides``).
+    # A model without a table reports "off".
+    model_obj = getattr(runtime, "model", None)
+    ngram_table_active = "off"
+    if _gpu_ple_resident_bytes(model_obj) > 0:
         ngram_table_active = "gpu"
-    elif gpu_ple_detected is False:
+    elif _has_streamed_ple_sidecar(model_obj):
         ngram_table_active = "ssd"
-    elif ngram_flag in {"gpu", "ssd"}:
-        ngram_table_active = ngram_flag
-    elif ple_env in {"1", "true", "yes", "on", "gpu", "ram"}:
-        ngram_table_active = "gpu"
-    elif ple_env in {"0", "false", "no", "off", "ssd"}:
-        ngram_table_active = "ssd"
-    elif has_ple_sidecar:
-        ngram_table_active = "auto"
     else:
         cfg = _loaded_model_config_for_state(state) or {}
         text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), Mapping) else cfg
@@ -32728,7 +32725,21 @@ def _build_smode_runtime_payload(
             "qwen4_exp",
             "qwen4",
         }:
-            ngram_table_active = "auto"
+            from mtplx.profiles import normalize_ngram_table_mode as _normalize_ngram_table
+
+            try:
+                ngram_flag = _normalize_ngram_table(getattr(args, "ngram_table", None))
+            except ValueError:
+                ngram_flag = "ssd"
+            ple_env = str(os.environ.get("MTPLX_PLE_GPU") or "").strip().lower()
+            if ngram_flag != "ssd" or "ngram-table" in (getattr(args, "_cli_flags", None) or ()):
+                ngram_table_active = ngram_flag
+            elif ple_env in {"1", "true", "yes", "on"}:
+                ngram_table_active = "gpu"
+            elif ple_env == "auto":
+                ngram_table_active = "auto"
+            else:
+                ngram_table_active = "ssd"
 
     payload: dict[str, Any] = {
         "mode": mode_wire,
@@ -62703,10 +62714,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--ngram-table",
         choices=["auto", "gpu", "ram", "ssd"],
-        default="auto",
+        default="ssd",
         help=(
             "N-gram embedding table placement for supported Qwen4 packs: "
-            "auto (RAM on high-RAM Macs, SSD on tight-RAM Macs), gpu (alias: ram), or ssd."
+            "ssd (default: streamed from SSD without wiring RAM), "
+            "auto (RAM on high-RAM Macs, SSD on tight-RAM Macs), or gpu (alias: ram)."
         ),
     )
     parser.add_argument(
@@ -63363,7 +63375,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     try:
         from mtplx.profiles import normalize_ngram_table_mode as _normalize_ngram_table
 
-        args.ngram_table = _normalize_ngram_table(getattr(args, "ngram_table", "auto"))
+        args.ngram_table = _normalize_ngram_table(getattr(args, "ngram_table", "ssd"))
     except ValueError as exc:
         parser.error(str(exc))
     if getattr(args, "reasoning", None) is None:

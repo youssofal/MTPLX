@@ -1185,7 +1185,7 @@ final class W1F2StreamingAndParityTests: XCTestCase {
     func testTheNgramTableFlagIsTheSettingOnEveryTarget() throws {
         let (builder, executable) = try makeBuilder()
         let cases: [(stored: String, flag: String?)] = [
-            ("auto", nil), ("gpu", "gpu"), ("ssd", "ssd"), ("RAM", "gpu"), ("storage", "ssd"),
+            ("ssd", nil), ("storage", nil), ("auto", "auto"), ("gpu", "gpu"), ("RAM", "gpu"),
         ]
         for mode in ["simple", "advanced"] {
             for (stored, expected) in cases {

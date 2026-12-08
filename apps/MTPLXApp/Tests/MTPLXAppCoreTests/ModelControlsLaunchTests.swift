@@ -158,12 +158,12 @@ final class ModelControlsLaunchTests: XCTestCase {
     // MARK: N-Gram Table
 
     /// The table's placement sits at the top of the page for everyone, so
-    /// it is sent in Simple mode too. Auto is the engine's default and
-    /// sends nothing.
+    /// it is sent in Simple mode too. Storage (`ssd`) is the engine's default
+    /// and sends nothing.
     func testNgramTableIsSentInBothModesOnTheModelThatHasOne() throws {
         let fake = try makeExecutable()
-        for (stored, expected) in [("auto", String?.none), ("gpu", "gpu"), ("ssd", "ssd"), ("ram", "gpu"),
-                                   ("storage", "ssd"), ("nonsense", nil)] {
+        for (stored, expected) in [("ssd", String?.none), ("storage", nil), ("auto", "auto"),
+                                   ("gpu", "gpu"), ("ram", "gpu"), ("nonsense", nil)] {
             for mode in ["simple", "advanced"] {
                 let command = try builder(fake).buildServeCommand(
                     configuration: MTPLXAppConfiguration(
@@ -182,7 +182,7 @@ final class ModelControlsLaunchTests: XCTestCase {
             XCTAssertFalse(MTPLXNgramTableMode.isOffered(forFamily: family), family)
             XCTAssertEqual(
                 MTPLXAppConfiguration(ngramTableMode: "gpu").effectiveNgramTableMode(modelFamily: family),
-                .auto,
+                .ssd,
                 family
             )
         }
@@ -490,7 +490,7 @@ final class ModelControlsLaunchTests: XCTestCase {
         )
         XCTAssertEqual(unknown.speculationMode, "auto")
         XCTAssertEqual(unknown.attentionQuant, "auto")
-        XCTAssertEqual(unknown.ngramTableMode, "auto")
+        XCTAssertEqual(unknown.ngramTableMode, "ssd")
     }
 
     func testSpeculationOffIsTheBaselineLaneAndSimpleModeHandsDraftingBack() {
