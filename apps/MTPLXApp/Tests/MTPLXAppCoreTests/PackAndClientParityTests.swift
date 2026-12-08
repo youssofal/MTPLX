@@ -266,6 +266,9 @@ final class PackAndClientParityTests: XCTestCase {
     func testAnUnindexedSingleFilePackWithAVisionTowerSupportsVision() throws {
         for (fileName, key) in [
             ("model.safetensors", "vision_tower.patch_embed.proj.weight"),
+            ("model.safetensors", "model.vision_tower.patch_embed.proj.weight"),
+            ("model.safetensors", "embed_vision.embedding.weight"),
+            ("model.safetensors", "model.embed_vision.embedding.weight"),
             ("model.safetensors", "visual.blocks.0.attn.qkv.weight"),
             ("model.safetensors", "model.visual.patch_embed.proj.weight"),
             ("weights.safetensors", "vision_tower.patch_embed.proj.weight"),
@@ -346,6 +349,35 @@ final class PackAndClientParityTests: XCTestCase {
             to: folder.appendingPathComponent("model.safetensors")
         )
         XCTAssertFalse(MTPLXModelOption.supportsVision(model: folder.path))
+
+        // Every engine prefix in artifacts._VISION_TENSOR_PREFIXES is recognized in indexed packs too.
+        for key in [
+            "vision_tower.patch_embed.proj.weight",
+            "model.vision_tower.encoder.layers.0.weight",
+            "embed_vision.proj.weight",
+            "model.embed_vision.proj.weight",
+            "model.visual.patch_embed.proj.weight",
+            "visual.blocks.0.attn.qkv.weight",
+        ] {
+            let indexedVision = scratch.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try write(#"{"vision_config":{}}"#, to: indexedVision.appendingPathComponent("config.json"))
+            try write(
+                #"{"weight_map":{"model.embed_tokens.weight":"m.safetensors","\#(key)":"m.safetensors"}}"#,
+                to: indexedVision.appendingPathComponent("model.safetensors.index.json")
+            )
+            XCTAssertTrue(MTPLXModelOption.supportsVision(model: indexedVision.path), key)
+        }
+
+        // Substring occurrences that are not leading prefixes stay text-only.
+        for key in ["foo.model.vision_tower.weight", "model.not_embed_vision.weight"] {
+            let indexedText = scratch.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try write(#"{"vision_config":{}}"#, to: indexedText.appendingPathComponent("config.json"))
+            try write(
+                #"{"weight_map":{"\#(key)":"m.safetensors"}}"#,
+                to: indexedText.appendingPathComponent("model.safetensors.index.json")
+            )
+            XCTAssertFalse(MTPLXModelOption.supportsVision(model: indexedText.path), key)
+        }
     }
 
     func testTheRunningDaemonsAnswerOutranksThePackOnDisk() throws {

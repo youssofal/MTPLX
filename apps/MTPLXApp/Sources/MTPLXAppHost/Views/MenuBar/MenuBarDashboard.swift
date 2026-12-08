@@ -66,7 +66,7 @@ struct MenuBarDashboard: View {
                 overdrive: backend.health?.overdrive,
                 thermalPressureLevel: backend.health?.thermalPressure?.level
             ) {
-                ChromeTag(text: thermalTag, tint: Brand.warning, uppercased: false)
+                Self.thermalStatusPill(thermalTag)
             }
         }
     }
@@ -88,6 +88,29 @@ struct MenuBarDashboard: View {
                 : tr("macOS thermal throttling active")
         }
         return nil
+    }
+
+    /// Single-line capsule pill that scales down to fit the 292 pt popover
+    /// content width (320 pt popover minus 14 pt padding on each side) so
+    /// longer localized CLTM notices (e.g. RU/DE/FR/ES) never clip.
+    static func thermalStatusPill(_ text: String) -> some View {
+        Text(verbatim: text)
+            .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
+            .tracking(0.2)
+            .foregroundStyle(Brand.warning)
+            .lineLimit(1)
+            .minimumScaleFactor(0.72)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2.5)
+            .background {
+                Capsule(style: .continuous)
+                    .fill(Brand.warning.opacity(0.10))
+                    .overlay {
+                        Capsule(style: .continuous)
+                            .strokeBorder(Brand.warning.opacity(0.32), lineWidth: Brand.hairline)
+                    }
+            }
+            .help(text)
     }
 
     // MARK: The dial

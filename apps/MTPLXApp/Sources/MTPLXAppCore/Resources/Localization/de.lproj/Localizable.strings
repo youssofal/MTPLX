@@ -1937,7 +1937,7 @@
 "Apple's own cooling and power. Nothing is changed." = "Apples eigene Kühlung und Energieverwaltung. Nichts wird verändert.";
 "Starts the fans early, at about 80%, so speed holds steadier on long runs." = "Startet die Lüfter früh, bei etwa 80 %, damit das Tempo bei langen Läufen stabiler bleibt.";
 "Runs the fans at full speed and turns on High Power Mode on AC power. Steps back on its own if the Mac runs hot." = "Lässt die Lüfter mit voller Drehzahl laufen und schaltet am Netzteil den Modus „Hohe Leistung“ ein. Nimmt sich von selbst zurück, wenn der Mac heiß wird.";
-"Starts the fans early and, on Max, turns on High Power Mode on AC power, so the Mac stays cooler and holds its speed longer. Works the same on Default and S-Mode. Applies when MTPLX restarts." = "Startet die Lüfter früh und schaltet bei „Max“ am Netzteil den Modus „Hohe Leistung“ ein, damit der Mac kühler bleibt und sein Tempo länger hält. Funktioniert in Standard und im S-Modus gleich. Gilt nach einem Neustart von MTPLX.";
+"Starts the fans early and, on Max, turns on High Power Mode on AC and battery, so the Mac stays cooler and holds its speed longer. Works the same on Default and S-Mode. Applies when MTPLX restarts." = "Startet die Lüfter früh und schaltet bei „Max“ am Netzteil und im Batteriebetrieb den Modus „Hohe Leistung“ ein, damit der Mac kühler bleibt und sein Tempo länger hält. Funktioniert in Standard und im S-Modus gleich. Gilt nach einem Neustart von MTPLX.";
 "Overdrive is on and manages the fans while MTPLX runs. Change it under Model." = "Overdrive ist an und steuert die Lüfter, solange MTPLX läuft. Ändern lässt es sich unter „Modell“.";
 "S-Mode Dial" = "S-Modus-Regler";
 "Compute Mode" = "Rechenmodus";

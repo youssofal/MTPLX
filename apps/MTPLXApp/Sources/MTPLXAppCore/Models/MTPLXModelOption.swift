@@ -31,7 +31,12 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
 
     /// Engine twin: artifacts._VISION_TENSOR_PREFIXES.
     private static func isVisionTensorName(_ name: String) -> Bool {
-        name.hasPrefix("vision_tower.") || name.hasPrefix("model.visual.") || name.hasPrefix("visual.")
+        name.hasPrefix("vision_tower.")
+            || name.hasPrefix("model.vision_tower.")
+            || name.hasPrefix("embed_vision.")
+            || name.hasPrefix("model.embed_vision.")
+            || name.hasPrefix("model.visual.")
+            || name.hasPrefix("visual.")
     }
 
     /// Largest safetensors header this probe will read. A 27B pack's header
@@ -1938,7 +1943,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Qwen4 35B-A3B Bare Speed",
                 "Qwen 4 Bare Speed",
             ],
-            sizeBytes: 35_374_832_271,
+            sizeBytes: 35_761_600_248,
             peakMemoryGiB: 32.0,
             recommendedFor: [.modernApple]
         ),
@@ -1957,7 +1962,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Qwen4 35B-A3B Optimized Speed",
                 "Qwen 4 Optimized Speed",
             ],
-            sizeBytes: 37_447_459_022,
+            sizeBytes: 36_835_336_223,
             peakMemoryGiB: 36.0,
             recommendedFor: [.modernApple]
         ),
@@ -1999,7 +2004,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Qwen4 35B-A3B Bare Speed FP16",
                 "Qwen 4 Bare Speed FP16",
             ],
-            sizeBytes: 35_374_836_970,
+            sizeBytes: 35_761_581_389,
             // Same packs and tensor bytes as the parent; floor carried over.
             peakMemoryGiB: 32.0,
             recommendedFor: [.legacyApple]
@@ -2019,7 +2024,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Qwen4 35B-A3B Optimized Speed FP16",
                 "Qwen 4 Optimized Speed FP16",
             ],
-            sizeBytes: 37_447_464_092,
+            sizeBytes: 36_835_317_079,
             // Same packs and tensor bytes as the parent; floor carried over.
             peakMemoryGiB: 36.0,
             recommendedFor: [.legacyApple]

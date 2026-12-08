@@ -1937,7 +1937,7 @@
 "Apple's own cooling and power. Nothing is changed." = "Apple'ın kendi soğutma ve güç yönetimi. Hiçbir şey değiştirilmez.";
 "Starts the fans early, at about 80%, so speed holds steadier on long runs." = "Fanları erkenden, yaklaşık %80'de çalıştırır; böylece uzun çalışmalarda hız daha dengeli kalır.";
 "Runs the fans at full speed and turns on High Power Mode on AC power. Steps back on its own if the Mac runs hot." = "Fanları tam hızda çalıştırır ve prize takılıyken Yüksek Güç modunu açar. Mac ısınırsa kendiliğinden geri çekilir.";
-"Starts the fans early and, on Max, turns on High Power Mode on AC power, so the Mac stays cooler and holds its speed longer. Works the same on Default and S-Mode. Applies when MTPLX restarts." = "Fanları erkenden çalıştırır ve Maks'ta prize takılıyken Yüksek Güç modunu açar; böylece Mac daha serin kalır ve hızını daha uzun süre korur. Varsayılan'da ve S-Modu'nda aynı şekilde çalışır. MTPLX yeniden başlatıldığında uygulanır.";
+"Starts the fans early and, on Max, turns on High Power Mode on AC and battery, so the Mac stays cooler and holds its speed longer. Works the same on Default and S-Mode. Applies when MTPLX restarts." = "Fanları erkenden çalıştırır ve Maks'ta hem prizde hem pilde Yüksek Güç modunu açar; böylece Mac daha serin kalır ve hızını daha uzun süre korur. Varsayılan'da ve S-Modu'nda aynı şekilde çalışır. MTPLX yeniden başlatıldığında uygulanır.";
 "Overdrive is on and manages the fans while MTPLX runs. Change it under Model." = "Overdrive açık ve MTPLX çalışırken fanları yönetiyor. Model bölümünden değiştirebilirsiniz.";
 "S-Mode Dial" = "S-Modu Kadranı";
 "Compute Mode" = "Hesaplama Modu";

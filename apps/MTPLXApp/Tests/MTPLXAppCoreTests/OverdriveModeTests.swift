@@ -589,7 +589,7 @@ final class OverdriveModeTests: XCTestCase {
             "Move %@ down",
             "Show %@ in the list",
             "Hide %@ from the list",
-            "Starts the fans early and, on Max, turns on High Power Mode on AC power, so the Mac stays cooler and holds its speed longer. Works the same on Default and S-Mode. Applies when MTPLX restarts.",
+            "Starts the fans early and, on Max, turns on High Power Mode on AC and battery, so the Mac stays cooler and holds its speed longer. Works the same on Default and S-Mode. Applies when MTPLX restarts.",
             "Overdrive is not available on this Mac.",
             "GPU clock",
             "Die temperature",

@@ -83,7 +83,8 @@ final class SettingsCatalogTests: XCTestCase {
     func testOverdriveHelpSaysWhatItDoesAndClaimsNoGPUClock() throws {
         let caption = try XCTUnwrap(SettingsItem.overdriveMode.caption)
         XCTAssertTrue(caption.contains("Starts the fans early"), caption)
-        XCTAssertTrue(caption.contains("High Power Mode on AC power"), caption)
+        XCTAssertTrue(caption.contains("High Power Mode on AC and battery"), caption)
+        XCTAssertFalse(caption.contains("on AC power"), caption)
         XCTAssertTrue(caption.contains("Works the same on Default and S-Mode"), caption)
         XCTAssertTrue(caption.contains("Applies when MTPLX restarts"), caption)
         // Overdrive manages fans and power. It never sets, picks or raises

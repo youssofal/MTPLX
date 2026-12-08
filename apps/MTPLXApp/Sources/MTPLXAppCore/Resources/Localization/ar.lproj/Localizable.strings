@@ -1937,7 +1937,7 @@
 "Apple's own cooling and power. Nothing is changed." = "تبريد Apple وإدارة طاقتها كما هما. لا يتغيّر شيء.";
 "Starts the fans early, at about 80%, so speed holds steadier on long runs." = "يشغّل المراوح مبكراً، عند نحو 80%، لتبقى السرعة أكثر ثباتاً في الجلسات الطويلة.";
 "Runs the fans at full speed and turns on High Power Mode on AC power. Steps back on its own if the Mac runs hot." = "يشغّل المراوح بأقصى سرعة ويفعّل نمط الطاقة العالية عند التوصيل بالكهرباء. يتراجع تلقائياً إذا سخن الـ Mac.";
-"Starts the fans early and, on Max, turns on High Power Mode on AC power, so the Mac stays cooler and holds its speed longer. Works the same on Default and S-Mode. Applies when MTPLX restarts." = "يشغّل المراوح مبكراً، وفي وضع «الأقصى» يفعّل نمط الطاقة العالية عند التوصيل بالكهرباء، ليبقى الـ Mac أبرد ويحافظ على سرعته مدة أطول. يعمل بالطريقة نفسها في الوضع الافتراضي ووضع S. يُطبَّق عند إعادة تشغيل MTPLX.";
+"Starts the fans early and, on Max, turns on High Power Mode on AC and battery, so the Mac stays cooler and holds its speed longer. Works the same on Default and S-Mode. Applies when MTPLX restarts." = "يشغّل المراوح مبكراً، وفي وضع «الأقصى» يفعّل نمط الطاقة العالية على الشاحن والبطارية، ليبقى الـ Mac أبرد ويحافظ على سرعته مدة أطول. يعمل بالطريقة نفسها في الوضع الافتراضي ووضع S. يُطبَّق عند إعادة تشغيل MTPLX.";
 "Overdrive is on and manages the fans while MTPLX runs. Change it under Model." = "Overdrive مفعّل ويدير المراوح أثناء تشغيل MTPLX. يمكنك تغييره ضمن «النموذج».";
 "S-Mode Dial" = "قرص وضع S";
 "Compute Mode" = "وضع الحساب";

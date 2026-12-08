@@ -381,7 +381,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "coding tasks."
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed",
-        size_bytes=35_374_832_271,
+        size_bytes=35_761_600_248,
         peak_memory_gib=32.0,
         ssd_resident_memory_gib=24.0,
         gpu_pinned_memory_gib=36.0,
@@ -402,7 +402,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "4-bit dynamic quant. Great coding speeds and good quality."
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed",
-        size_bytes=37_447_459_022,
+        size_bytes=36_835_336_223,
         peak_memory_gib=36.0,
         ssd_resident_memory_gib=26.0,
         gpu_pinned_memory_gib=38.0,
@@ -448,7 +448,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "coding tasks. FP16 build for M1 and M2 Macs."
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed-FP16",
-        size_bytes=35_374_836_970,
+        size_bytes=35_761_581_389,
         peak_memory_gib=32.0,
         ssd_resident_memory_gib=24.0,
         gpu_pinned_memory_gib=36.0,
@@ -470,7 +470,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "FP16 build for M1 and M2 Macs."
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16",
-        size_bytes=37_447_464_092,
+        size_bytes=36_835_317_079,
         peak_memory_gib=36.0,
         ssd_resident_memory_gib=26.0,
         gpu_pinned_memory_gib=38.0,

@@ -1937,7 +1937,7 @@
 "Apple's own cooling and power. Nothing is changed." = "Pendinginan dan daya bawaan Apple. Tidak ada yang diubah.";
 "Starts the fans early, at about 80%, so speed holds steadier on long runs." = "Menyalakan kipas lebih awal, di sekitar 80%, agar kecepatan lebih stabil pada sesi panjang.";
 "Runs the fans at full speed and turns on High Power Mode on AC power. Steps back on its own if the Mac runs hot." = "Menjalankan kipas pada kecepatan penuh dan mengaktifkan Mode Daya Tinggi saat memakai adaptor daya. Mundur dengan sendirinya jika Mac panas.";
-"Starts the fans early and, on Max, turns on High Power Mode on AC power, so the Mac stays cooler and holds its speed longer. Works the same on Default and S-Mode. Applies when MTPLX restarts." = "Menyalakan kipas lebih awal dan, pada Maks, mengaktifkan Mode Daya Tinggi saat memakai adaptor daya, agar Mac tetap lebih dingin dan mempertahankan kecepatannya lebih lama. Bekerja sama di Default dan Mode S. Berlaku saat MTPLX dimulai ulang.";
+"Starts the fans early and, on Max, turns on High Power Mode on AC and battery, so the Mac stays cooler and holds its speed longer. Works the same on Default and S-Mode. Applies when MTPLX restarts." = "Menyalakan kipas lebih awal dan, pada Maks, mengaktifkan Mode Daya Tinggi pada daya AC maupun baterai, agar Mac tetap lebih dingin dan mempertahankan kecepatannya lebih lama. Bekerja sama di Default dan Mode S. Berlaku saat MTPLX dimulai ulang.";
 "Overdrive is on and manages the fans while MTPLX runs. Change it under Model." = "Overdrive aktif dan mengatur kipas selama MTPLX berjalan. Ubah di bagian Model.";
 "S-Mode Dial" = "Dial Mode S";
 "Compute Mode" = "Mode Komputasi";

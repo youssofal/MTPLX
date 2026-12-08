@@ -1937,7 +1937,7 @@
 "Apple's own cooling and power. Nothing is changed." = "使用 Apple 自带的散热和电源管理，不做任何更改。";
 "Starts the fans early, at about 80%, so speed holds steadier on long runs." = "提前以约 80% 的转速启动风扇，让长时间运行时速度更稳定。";
 "Runs the fans at full speed and turns on High Power Mode on AC power. Steps back on its own if the Mac runs hot." = "让风扇全速运转，并在接通电源时开启高功率模式。Mac 过热时会自动退回。";
-"Starts the fans early and, on Max, turns on High Power Mode on AC power, so the Mac stays cooler and holds its speed longer. Works the same on Default and S-Mode. Applies when MTPLX restarts." = "提前启动风扇，在“最大”档位下还会在接通电源时开启高功率模式，让 Mac 保持更低温度并更久地维持速度。在默认模式和 S 模式下效果相同。MTPLX 重新启动后生效。";
+"Starts the fans early and, on Max, turns on High Power Mode on AC and battery, so the Mac stays cooler and holds its speed longer. Works the same on Default and S-Mode. Applies when MTPLX restarts." = "提前启动风扇，在“最大”档位下还会在接通电源和电池供电时开启高功率模式，让 Mac 保持更低温度并更久地维持速度。在默认模式和 S 模式下效果相同。MTPLX 重新启动后生效。";
 "Overdrive is on and manages the fans while MTPLX runs. Change it under Model." = "Overdrive 已开启，并在 MTPLX 运行期间管理风扇。可在“模型”中更改。";
 "S-Mode Dial" = "S 模式旋钮";
 "Compute Mode" = "计算模式";

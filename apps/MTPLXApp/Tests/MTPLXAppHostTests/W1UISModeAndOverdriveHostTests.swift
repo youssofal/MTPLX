@@ -200,4 +200,40 @@ final class W1UISModeAndOverdriveHostTests: XCTestCase {
         XCTAssertEqual(readout.hotspotTemperature, "86")
         XCTAssertEqual(readout.hotspotSensor, "TCMb")
     }
+
+    func testMenuBarCLTMPillFitsPopoverWidthAcrossAllLocales() throws {
+        // MenuBarDashboard popover is 320 pt wide with 14 pt horizontal padding (292 pt content width).
+        let maxContentWidth: CGFloat = 292.0
+        let horizontalPadding: CGFloat = 12.0
+        let minScale: CGFloat = 0.72
+        let font = NSFont.monospacedSystemFont(ofSize: 9.5, weight: .heavy)
+        let key = "Apple thermal throttling (High Power still ON)"
+
+        for language in AppLanguage.allCases {
+            let localized = L10n.string(key, language: language)
+            XCTAssertFalse(localized.isEmpty, language.code)
+
+            // Verify SwiftUI pill never overflows the 292 pt container (unlike ChromeTag.fixedSize()).
+            let host = NSHostingView(
+                rootView: MenuBarDashboard.thermalStatusPill(localized)
+                    .frame(maxWidth: maxContentWidth, alignment: .leading)
+            )
+            host.frame = CGRect(x: 0, y: 0, width: maxContentWidth, height: 40)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertLessThanOrEqual(
+                host.fittingSize.width,
+                maxContentWidth + 0.5,
+                "\(language.code) pill overflowed 292 pt popover content width"
+            )
+
+            // Verify scaled single-line glyph width (with tracking conservative/unscaled) fits without truncation.
+            let rawGlyphWidth = (localized as NSString).size(withAttributes: [.font: font]).width
+            let unscaledTracking = CGFloat(max(localized.count - 1, 0)) * 0.2
+            XCTAssertLessThanOrEqual(
+                rawGlyphWidth * minScale + unscaledTracking + horizontalPadding,
+                maxContentWidth,
+                "\(language.code) CLTM pill needs smaller minimumScaleFactor: \(localized)"
+            )
+        }
+    }
 }
