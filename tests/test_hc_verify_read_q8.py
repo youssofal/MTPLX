@@ -25,11 +25,14 @@ from mtplx.kernels import hc_verify_read
 from mtplx.kernels import hc_verify_read_q8 as q8_mod
 from mtplx.kernels.hc_verify_read_q8 import (
     DEFAULT_NAX_MIN_ROWS,
+    DEFAULT_NAX_UP_MIN_ROWS,
     ENV_2LAUNCH,
     ENV_NAX,
     ENV_NAX_MIN_ROWS,
+    ENV_OPT_IN,
     hc_final_mix_q8,
     hc_verify_q8_2launch_enabled,
+    hc_verify_q8_dispatch_count,
     hc_verify_q8_nax_enabled,
     hc_verify_q8_nax_min_rows,
     hc_verify_q8_supported,
@@ -625,7 +628,8 @@ def test_nax_default_routing_and_fallback_switches(monkeypatch):
     monkeypatch.delenv(ENV_NAX, raising=False)
     monkeypatch.delenv(ENV_NAX_MIN_ROWS, raising=False)
     monkeypatch.delenv(nax_detect.FORCE_FALLBACK_ENV, raising=False)
-    assert hc_verify_q8_nax_min_rows() == DEFAULT_NAX_MIN_ROWS == 8
+    assert hc_verify_q8_nax_min_rows() == DEFAULT_NAX_MIN_ROWS == 9
+    assert DEFAULT_NAX_UP_MIN_ROWS == 7
 
     module = _make_module(QWEN4_35B, dtype=mx.bfloat16, combine=True, seed=301)
     mixer = _make_module(QWEN4_35B, dtype=mx.bfloat16, combine=False, seed=302)
@@ -640,10 +644,16 @@ def test_nax_default_routing_and_fallback_switches(monkeypatch):
         (4, 3),
         (6, 3),
         (7, 3),
-        (8, 4 if has_nax else 3),
+        (8, 3),
+        (9, 4 if has_nax else 3),
         (12, 4 if has_nax else 3),
         (16, 4 if has_nax else 3),
     ]:
+        assert hc_verify_q8_dispatch_count(rows) == expected, f"rows={rows}"
+        fused, use_nax_4l, use_nax_up = q8_mod._resolve_q8_route(rows)
+        assert fused == (rows <= 2)
+        assert use_nax_4l == (has_nax and rows >= 9)
+        assert use_nax_up == (has_nax and 7 <= rows <= 8)
         x, blk, inj = _make_inputs(QWEN4_35B, rows=rows, dtype=mx.bfloat16, seed=310 + rows)
         outs = hc_verify_read_q8(
             x, module.hc_norm.weight, pack,
@@ -658,45 +668,109 @@ def test_nax_default_routing_and_fallback_switches(monkeypatch):
         )
         assert _count_metal_kernels(fm) == expected, f"mixer rows={rows}"
 
-    x8, b8, j8 = _make_inputs(QWEN4_35B, rows=8, dtype=mx.float16, seed=350)
-    # Explicit use_2launch overrides NAX cleanly
+    x9, _, _ = _make_inputs(QWEN4_35B, rows=9, dtype=mx.float16, seed=350)
+    # Explicit use_2launch overrides NAX cleanly (both 4L and 3L NAX-up)
+    assert q8_mod._resolve_q8_route(8, use_2launch=False) == (False, False, False)
     assert _count_metal_kernels(*hc_verify_read_q8(
-        x8, module.hc_norm.weight.astype(mx.float16),
+        x9, module.hc_norm.weight.astype(mx.float16),
         tuple(t.astype(mx.float16) if t.dtype == mx.bfloat16 else t for t in pack),
         hc=4, hidden=2048, lowrank=256, use_2launch=False,
     )) == 3
     assert _count_metal_kernels(*hc_verify_read_q8(
-        x8, module.hc_norm.weight.astype(mx.float16),
+        x9, module.hc_norm.weight.astype(mx.float16),
         tuple(t.astype(mx.float16) if t.dtype == mx.bfloat16 else t for t in pack),
         hc=4, hidden=2048, lowrank=256, use_2launch=True,
     )) == 2
 
-    # MTPLX_HC_Q8_NAX=0 forces portable 3-launch
-    x8b, b8b, j8b = _make_inputs(QWEN4_35B, rows=8, dtype=mx.bfloat16, seed=351)
-    monkeypatch.setenv(ENV_NAX, "0")
-    assert not hc_verify_q8_nax_enabled()
+    # ENV_NAX_MIN_ROWS=8 opts M=8 into 4L NAX; ENV_NAX_MIN_ROWS=17 disables NAX completely
+    x8b, _, _ = _make_inputs(QWEN4_35B, rows=8, dtype=mx.bfloat16, seed=352)
+    monkeypatch.setenv(ENV_NAX_MIN_ROWS, "8")
+    assert hc_verify_q8_dispatch_count(8) == (4 if has_nax else 3)
     assert _count_metal_kernels(*hc_verify_read_q8(
         x8b, module.hc_norm.weight, pack, hc=4, hidden=2048, lowrank=256,
+    )) == (4 if has_nax else 3)
+    monkeypatch.setenv(ENV_NAX_MIN_ROWS, "17")
+    assert q8_mod._resolve_q8_route(8) == (False, False, False)
+    assert q8_mod._resolve_q8_route(16) == (False, False, False)
+    monkeypatch.delenv(ENV_NAX_MIN_ROWS, raising=False)
+
+    # MTPLX_HC_Q8_NAX=0 forces portable 3-launch across M=7..16
+    x9b, _, _ = _make_inputs(QWEN4_35B, rows=9, dtype=mx.bfloat16, seed=351)
+    monkeypatch.setenv(ENV_NAX, "0")
+    assert not hc_verify_q8_nax_enabled()
+    assert q8_mod._resolve_q8_route(8) == (False, False, False)
+    assert _count_metal_kernels(*hc_verify_read_q8(
+        x9b, module.hc_norm.weight, pack, hc=4, hidden=2048, lowrank=256,
     )) == 3
     monkeypatch.delenv(ENV_NAX, raising=False)
 
     # MTPLX_FORCE_GPU_FAMILY_FALLBACK=1 forces portable 3-launch
     monkeypatch.setenv(nax_detect.FORCE_FALLBACK_ENV, "1")
     assert not hc_verify_q8_nax_enabled()
+    assert q8_mod._resolve_q8_route(8) == (False, False, False)
     assert _count_metal_kernels(*hc_verify_read_q8(
-        x8b, module.hc_norm.weight, pack, hc=4, hidden=2048, lowrank=256,
+        x9b, module.hc_norm.weight, pack, hc=4, hidden=2048, lowrank=256,
     )) == 3
     monkeypatch.delenv(nax_detect.FORCE_FALLBACK_ENV, raising=False)
 
     # ENV_2LAUNCH explicit override bypasses NAX
     monkeypatch.setenv(ENV_2LAUNCH, "0")
+    assert q8_mod._resolve_q8_route(8) == (False, False, False)
     assert _count_metal_kernels(*hc_verify_read_q8(
-        x8b, module.hc_norm.weight, pack, hc=4, hidden=2048, lowrank=256,
+        x9b, module.hc_norm.weight, pack, hc=4, hidden=2048, lowrank=256,
     )) == 3
     monkeypatch.setenv(ENV_2LAUNCH, "1")
     assert _count_metal_kernels(*hc_verify_read_q8(
-        x8b, module.hc_norm.weight, pack, hc=4, hidden=2048, lowrank=256,
+        x9b, module.hc_norm.weight, pack, hc=4, hidden=2048, lowrank=256,
     )) == 2
+
+
+def test_note_engaged_reports_true_dispatch_count(monkeypatch, capsys):
+    """Verify eager and compiled note_engaged logs match exact 2/3/4/5 dispatch counts."""
+    has_nax = hc_verify_q8_nax_enabled()
+    monkeypatch.delenv(ENV_2LAUNCH, raising=False)
+    monkeypatch.delenv(ENV_NAX, raising=False)
+    monkeypatch.delenv(ENV_NAX_MIN_ROWS, raising=False)
+    monkeypatch.delenv(ENV_OPT_IN, raising=False)
+    monkeypatch.delenv(nax_detect.FORCE_FALLBACK_ENV, raising=False)
+    hc_verify_read.reset_for_tests()
+    try:
+        # Dense unquantized: 3 normally, 5 at compiled M=16
+        hc_verify_read.note_engaged(8, hc_verify_read.COMPILED)
+        hc_verify_read.note_engaged(16, hc_verify_read.COMPILED)
+        hc_verify_read.note_engaged(8, hc_verify_read.EAGER_VERIFY)
+        out_dense = capsys.readouterr().out
+        assert "at 8 rows (3 dispatches per read)" in out_dense
+        assert "at 16 rows (5 dispatches per read)" in out_dense
+        assert "eager verify forward at 8 rows (3 dispatches per read)" in out_dense
+
+        # Pre-quantized Q8: 2 at M=2, 3 at M=8, 4 (or 3 non-NAX) at M=9, 16 (both eager & compiled)
+        hc_verify_read.reset_for_tests()
+        hc_verify_read._STATE["prequant_q8"] = True
+        exp_hi = 4 if has_nax else 3
+        hc_verify_read.note_engaged(2, hc_verify_read.COMPILED)
+        hc_verify_read.note_engaged(8, hc_verify_read.COMPILED)
+        hc_verify_read.note_engaged(9, hc_verify_read.COMPILED)
+        hc_verify_read.note_engaged(16, hc_verify_read.EAGER_VERIFY)
+        out_pq = capsys.readouterr().out
+        assert "at 2 rows (2 dispatches per read)" in out_pq
+        assert "at 8 rows (3 dispatches per read)" in out_pq
+        assert f"at 9 rows ({exp_hi} dispatches per read)" in out_pq
+        assert f"eager verify forward at 16 rows ({exp_hi} dispatches per read)" in out_pq
+
+        # Opt-in requant Q8 on dense weights (MTPLX_QWEN4_HC_VERIFY_Q8=1) with MIN_ROWS=8
+        hc_verify_read.reset_for_tests()
+        monkeypatch.setenv(ENV_OPT_IN, "1")
+        hc_verify_read.note_engaged(16, hc_verify_read.COMPILED)
+        monkeypatch.setenv(ENV_NAX_MIN_ROWS, "8")
+        hc_verify_read.note_engaged(8, hc_verify_read.COMPILED)
+        hc_verify_read.note_engaged(8, hc_verify_read.EAGER_VERIFY)
+        out_opt = capsys.readouterr().out
+        assert f"at 16 rows ({exp_hi} dispatches per read)" in out_opt
+        assert f"at 8 rows ({exp_hi} dispatches per read)" in out_opt
+        assert f"eager verify forward at 8 rows ({exp_hi} dispatches per read)" in out_opt
+    finally:
+        hc_verify_read.reset_for_tests()
 
 
 @pytest.mark.parametrize("args", [QWEN4_35B, FLASH_NEXT], ids=["qwen4_35b", "flash_next"])
@@ -840,7 +914,7 @@ def test_nax_general_geometries_and_wide_stream(hc, hidden, lowrank, rows, dtype
 
 
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16], ids=["fp16", "bf16"])
-@pytest.mark.parametrize("rows", [8, 12, 16])
+@pytest.mark.parametrize("rows", [7, 8, 9, 12, 16])
 def test_nax_mx_compile_replay_parity(dtype, rows, monkeypatch):
     monkeypatch.delenv(ENV_2LAUNCH, raising=False)
     monkeypatch.delenv(ENV_NAX, raising=False)

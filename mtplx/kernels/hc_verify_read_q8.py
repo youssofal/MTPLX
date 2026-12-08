@@ -12,13 +12,23 @@ Flash-Next (97 modules).
 This module packs ``[down; inject]`` and ``up`` to 8-bit affine
 (``group_size=64``, ``bits=8``) at prepare time (matching the exact packing
 layout of :mod:`mtplx.kernels.hyper_connection_v3` while leaving the original
-BF16 module weights untouched for prefill) and executes the verify read in
-**two** pure-Metal dispatches (cutting ``81 x 3 = 243 -> 81 x 2 = 162``
-launches/round on Qwen4-35B and ``97 x 3 = 291 -> 97 x 2 = 194`` on
-Flash-Next) that trace cleanly inside ``mx.compile`` and ``qwen4.verify``
-native replay:
+BF16 module weights untouched for prefill) and executes the verify read via
+pure-Metal dispatches that trace cleanly inside ``mx.compile`` and native
+replay, routed automatically by verify width:
 
-1. **Launch 1 (``fused_pending_norm_q8_proj``):** stream-parallel multi-row
+- **``M=1..2`` (2-launch fused):** ``fused_pending_norm_q8_proj`` (optional
+  pending write + grouped RMSNorm + Down/Inject Q8 GEMV via RMSNorm linearity)
+  followed by ``fused_up_mix_q8`` (Up + Mix Q8 GEMV).
+- **``M=3..6`` (3-launch portable, also M1-M4 fallback at all ``M >= 3``):**
+  ``_norm_kernel`` -> ``_down_kernel`` -> ``_up_kernel``.
+- **``M=7..8`` (3-launch hybrid NAX-up on Apple10+, 0 extra launches):**
+  ``_norm_kernel`` -> ``_down_kernel`` -> ``_nax_up_kernel`` (cuts 81 launches
+  per round vs 4-launch NAX at ``M=8`` while beating portable 3-launch).
+- **``M=9..16`` (4-launch NAX on Apple10+, ``DEFAULT_NAX_MIN_ROWS = 9``):**
+  ``_norm_kernel`` -> ``_nax_down_kernel`` -> ``_nax_reduce_kernel`` ->
+  ``_nax_up_kernel``.
+
+1. **2-Launch Kernel 1 (``fused_pending_norm_q8_proj``):** stream-parallel multi-row
    8-bit affine Down + Inject GEMV (``HC`` simdgroups per threadgroup, one
    stream per simdgroup) that exploits RMSNorm linearity
    ``sum_h inv_rms[m, h] * sum_d (W1[r, h, d] * gamma[h, d]) * v[m, h, d]``
@@ -31,15 +41,14 @@ native replay:
    (``NR=2``) for ``M <= nr2_max_rows`` (default ``8``, tunable via
    ``MTPLX_HC_Q8_NR2_MAX_ROWS``) and ``NR=1`` above, with 8-element half-tile
    dequantization to avoid thread-local register spills across ``M=1..16``.
-2. **Launch 2 (``fused_up_mix_q8``):** stream-parallel multi-row 8-bit affine
+2. **2-Launch Kernel 2 (``fused_up_mix_q8``):** stream-parallel multi-row 8-bit affine
    Up + Mix GEMV reading ``w2_q/s/b`` ONCE for all ``M`` rows, computing
    ``sigmoid(dot) * (stream * inv_rms * gamma)`` in zero-divergence compile-time
    unrolled registers, and reducing the mean across ``HC`` streams with
    coalesced writes into ``mixed [M, D]``.
 
-Clean fallback to the original 3-launch path (``norm -> down_inject -> up_mix``)
-remains available via ``MTPLX_QWEN4_HC_VERIFY_Q8_2LAUNCH=0`` or
-``use_2launch=False``.
+Explicit overrides remain available via ``MTPLX_QWEN4_HC_VERIFY_Q8_2LAUNCH``,
+``MTPLX_HC_Q8_NAX=0``, ``MTPLX_HC_Q8_NAX_MIN_ROWS``, or ``use_2launch``.
 """
 
 from __future__ import annotations
@@ -61,7 +70,8 @@ ENV_NAX = "MTPLX_HC_Q8_NAX"
 ENV_NAX_MIN_ROWS = "MTPLX_HC_Q8_NAX_MIN_ROWS"
 DEFAULT_NR2_MAX_ROWS = 8
 DEFAULT_2LAUNCH_MAX_ROWS = 2
-DEFAULT_NAX_MIN_ROWS = 8
+DEFAULT_NAX_UP_MIN_ROWS = 7
+DEFAULT_NAX_MIN_ROWS = 9
 
 
 def hc_verify_q8_requant_enabled() -> bool:
@@ -527,7 +537,7 @@ _FUSED_L2_SOURCE = r"""
 """
 
 # ---------------------------------------------------------------------------
-# 3-Launch Portable Kernels (M1-M5, M=3..7 default, or use_2launch=False)
+# 3-Launch Portable Kernels (M1-M5, M=3..8 default, or use_2launch=False)
 # ---------------------------------------------------------------------------
 _NORM_SOURCE = r"""
     const uint tid = thread_position_in_threadgroup.x;
@@ -839,7 +849,8 @@ _UP_SOURCE = r"""
 """
 
 # ---------------------------------------------------------------------------
-# 4-Launch Apple10+ Metal 4.0 NAX Register-Direct Kernels (default M >= 8)
+# 4-Launch Apple10+ Metal 4.0 NAX Register-Direct Kernels (default M >= 9;
+# _NAX_UP_SOURCE also serves the 3-launch hybrid path at M=7..8 with 0 extra launches)
 # ---------------------------------------------------------------------------
 # Straggler-free split-K Down (+ optional Inject folded into uniform 32-col
 # tiles) -> tiny coalesced Reduce+Gate -> paired-stream K-split Up+Mix.
@@ -1238,9 +1249,10 @@ def hc_verify_q8_2launch_enabled() -> bool:
 def hc_verify_q8_nax_min_rows() -> int:
     """Return minimum verify rows for the Apple10+ NAX 4-launch Q8 path.
 
-    Controlled by ``MTPLX_HC_Q8_NAX_MIN_ROWS`` (default ``8``, keeping 2-launch
-    at ``M=1..2``, portable 3-launch at ``M=3..7``, and NAX 4-launch at
-    ``M=8..16``). Clamped to ``[MIN_ROWS, MAX_ROWS + 1]``.
+    Controlled by ``MTPLX_HC_Q8_NAX_MIN_ROWS`` (default ``9``, keeping 2-launch
+    at ``M=1..2``, portable 3-launch at ``M=3..6``, 3-launch hybrid NAX-up at
+    ``M=7..8`` with zero extra launches, and NAX 4-launch at ``M=9..16``).
+    Clamped to ``[MIN_ROWS, MAX_ROWS + 1]``.
     """
     raw = os.environ.get(ENV_NAX_MIN_ROWS, "").strip()
     if not raw:
@@ -1260,6 +1272,39 @@ def hc_verify_q8_nax_enabled() -> bool:
         and mx.default_device() == mx.gpu
         and bool(nax_detect.nax_available())
     )
+
+
+def _resolve_q8_route(
+    rows: int,
+    *,
+    use_2launch: Optional[bool] = None,
+) -> tuple[bool, bool, bool]:
+    """Return ``(use_2launch, use_nax_4launch, use_nax_up_3launch)`` for ``rows``."""
+    rows_i = int(rows)
+    if use_2launch is not None:
+        return (bool(use_2launch), False, False)
+    raw_2l = os.environ.get(ENV_2LAUNCH, "").strip()
+    if raw_2l:
+        return (hc_verify_q8_2launch_enabled(), False, False)
+    if hc_verify_q8_nax_enabled():
+        nax_min = hc_verify_q8_nax_min_rows()
+        if rows_i >= nax_min:
+            return (False, True, False)
+        if nax_min <= MAX_ROWS and rows_i >= DEFAULT_NAX_UP_MIN_ROWS:
+            return (False, False, True)
+    return (rows_i <= DEFAULT_2LAUNCH_MAX_ROWS, False, False)
+
+
+def hc_verify_q8_dispatch_count(
+    rows: int,
+    *,
+    use_2launch: Optional[bool] = None,
+) -> int:
+    """Return the exact Metal dispatch count per Q8 verify read for ``rows``."""
+    fused, use_nax, _ = _resolve_q8_route(rows, use_2launch=use_2launch)
+    if fused:
+        return 2
+    return 4 if use_nax else 3
 
 
 def _nax_down_layout(
@@ -1987,6 +2032,7 @@ def _run_verify_q8_3launch(
     pending_block_out: Optional[mx.array],
     pending_inject: Optional[mx.array],
     has_inject: bool,
+    use_nax_up: bool = False,
 ) -> tuple[mx.array, mx.array, Optional[mx.array]]:
     pending = pending_block_out is not None
     w1_q, w1_s, w1_b, w2_q, w2_s, w2_b = pack
@@ -2047,12 +2093,18 @@ def _run_verify_q8_3launch(
         )
         inject_out = None
 
-    # Kernel 3: Stream-parallel multi-row 8-bit affine Up + Mix GEMV
-    lpc = _up_lanes_per_col(lowrank)
-    cols_per_tg = 32 // lpc
-    up_tgs = (hidden + cols_per_tg - 1) // cols_per_tg
-    up_threads = hc * 32
-    kup = _up_kernel(hc, hidden, lowrank, rows)
+    # Kernel 3: Stream-parallel multi-row 8-bit affine Up + Mix (NAX at M=7..8 on Apple10+)
+    if use_nax_up:
+        k_sgs = _nax_up_ksgs(hc, lowrank, rows)
+        up_threads = (hc // 2) * k_sgs * 32
+        up_tgs = hidden // 16
+        kup = _nax_up_kernel(hc, hidden, lowrank, rows, k_sgs)
+    else:
+        lpc = _up_lanes_per_col(lowrank)
+        cols_per_tg = 32 // lpc
+        up_tgs = (hidden + cols_per_tg - 1) // cols_per_tg
+        up_threads = hc * 32
+        kup = _up_kernel(hc, hidden, lowrank, rows)
     (mixed_2d,) = kup(
         inputs=[small_2d, normed_2d, w2_q, w2_s, w2_b],
         template=[("T", dtype)],
@@ -2231,21 +2283,7 @@ def _run_verify_q8(
     x_2d = hyper.reshape((rows, hcd))
     eps_lit = _eps_literal(eps)
 
-    if use_2launch is None:
-        raw_2l = os.environ.get(ENV_2LAUNCH, "").strip()
-        if raw_2l:
-            fused = hc_verify_q8_2launch_enabled()
-            use_nax = False
-        elif rows >= hc_verify_q8_nax_min_rows() and hc_verify_q8_nax_enabled():
-            fused = False
-            use_nax = True
-        else:
-            # 2-launch saves launches at M <= 2; portable 3-launch wins M=3..7 (and non-NAX Macs).
-            fused = rows <= DEFAULT_2LAUNCH_MAX_ROWS
-            use_nax = False
-    else:
-        fused = bool(use_2launch)
-        use_nax = False
+    fused, use_nax, use_nax_up = _resolve_q8_route(rows, use_2launch=use_2launch)
     if fused:
         return _run_verify_q8_2launch(
             x_2d,
@@ -2295,6 +2333,7 @@ def _run_verify_q8(
         pending_block_out=pending_block_out,
         pending_inject=pending_inject,
         has_inject=has_inject,
+        use_nax_up=use_nax_up,
     )
 
 
@@ -2314,8 +2353,9 @@ def hc_verify_read_q8(
     """Multi-row (M=1..16) 8-bit affine hyper-connection verify read.
 
     Routes automatically by verify width: 2-launch fused at ``M=1..2``,
-    portable 3-launch at ``M=3..7`` (and on non-NAX Macs), and Apple10+
-    Metal 4.0 NAX 4-launch at ``M=8..16``. Explicit ``use_2launch`` or
+    portable 3-launch at ``M=3..6`` (and on non-NAX Macs for all ``M >= 3``),
+    3-launch hybrid NAX-up at ``M=7..8`` on Apple10+ (zero extra launches), and
+    Apple10+ Metal 4.0 NAX 4-launch at ``M=9..16``. Explicit ``use_2launch`` or
     ``MTPLX_QWEN4_HC_VERIFY_Q8_2LAUNCH`` overrides auto-routing;
     ``MTPLX_HC_Q8_NAX=0`` or ``MTPLX_FORCE_GPU_FAMILY_FALLBACK=1`` disables NAX.
 
@@ -2396,6 +2436,7 @@ def hc_final_mix_q8(
 __all__ = [
     "BITS",
     "DEFAULT_NAX_MIN_ROWS",
+    "DEFAULT_NAX_UP_MIN_ROWS",
     "DEFAULT_NR2_MAX_ROWS",
     "ENV_2LAUNCH",
     "ENV_NAX",
@@ -2409,6 +2450,7 @@ __all__ = [
     "SUPPORTED_HC",
     "hc_final_mix_q8",
     "hc_verify_q8_2launch_enabled",
+    "hc_verify_q8_dispatch_count",
     "hc_verify_q8_nax_enabled",
     "hc_verify_q8_nax_min_rows",
     "hc_verify_q8_nr2_max_rows",

@@ -77,9 +77,9 @@ ENV_ROW_REUSE = "MTPLX_QWEN4_HC_VERIFY_ROW_REUSE"
 #: rows (different accumulation order, 1-ULP rounding). At compiled width 16,
 #: ``read_rows`` dispatches MLX's own ``mx.matmul`` for ``down``/``up`` paired
 #: with fused bit-exact gate/inject/mix epilogue kernels (5 launches vs 11
-#: stock, Class A bit-identical for both FP16 and BF16); eager dense 16 keeps
-#: ``GemvWide`` and is truthfully declined by ``_probe_case`` to match existing
-#: eager-verify contracts, while pre-quantized Q8 admits 16 in all contexts.
+#: stock, Class A bit-identical for both FP16 and BF16); eager dense 16 is
+#: deterministically capped at 15 rows by ``extend()`` before probing to match
+#: existing eager-verify contracts, while pre-quantized Q8 admits 16 in all contexts.
 #: One row keeps its own lanes (the 8-bit v3 read, or the library's one-vector gemv).
 MIN_ROWS = 1
 MAX_ROWS = 16
@@ -98,8 +98,8 @@ from mtplx.kernels.launch_cuts import (  # noqa: E402 - beside the constants the
     call_context,
 )
 _EAGER_PHASE = {EAGER_VERIFY: "decode_verify", EAGER_PLAIN: "ar_decode"}
-#: Eager verify upper row bound (<= 16 rows; dense unquantized width 16 is still
-#: gated by full-width bit-exact ``_probe_case``; ``EAGER_PLAIN`` stays 1 row).
+#: Eager verify upper row bound (<= 16 rows; dense unquantized eager verify is
+#: capped at 15 rows by ``extend()`` before probing; ``EAGER_PLAIN`` stays 1 row).
 EAGER_MAX_ROWS = 16
 
 #: Threads per threadgroup for all three kernels (issue #400: at most 256).
@@ -1474,6 +1474,19 @@ def installed_sigmoid() -> mx.array:
     return table
 
 
+def _engaged_dispatch_count(rows: int, context: str) -> int:
+    from mtplx.kernels.hc_verify_read_q8 import (
+        hc_verify_q8_dispatch_count,
+        hc_verify_q8_requant_enabled,
+    )
+
+    if _STATE["prequant_q8"] or hc_verify_q8_requant_enabled():
+        return hc_verify_q8_dispatch_count(rows)
+    if context == COMPILED and rows == 16:
+        return 5
+    return 3
+
+
 def note_engaged(rows: int, context: str = COMPILED) -> None:
     """Counts traced reads; the first per width leaves one log line."""
 
@@ -1484,17 +1497,18 @@ def note_engaged(rows: int, context: str = COMPILED) -> None:
         _COUNTS["eager_reads"] += 1
         if (context, rows) not in _ENGAGED_EAGER:
             _ENGAGED_EAGER.add((context, rows))
+            n_disp = _engaged_dispatch_count(rows, context)
             where = "eager verify forward" if context == EAGER_VERIFY else "eager decode forward"
             print(
                 f"[mtplx] hyper-connection verify read engaged in the {where} "
-                f"at {rows} row{'s' if rows != 1 else ''} (3 dispatches per read)",
+                f"at {rows} row{'s' if rows != 1 else ''} ({n_disp} dispatches per read)",
                 flush=True,
             )
         return
     _COUNTS["traces"] += 1
     if rows not in _ENGAGED_ROWS:
         _ENGAGED_ROWS.add(rows)
-        n_disp = 5 if (rows == 16 and not _STATE["prequant_q8"]) else 3
+        n_disp = _engaged_dispatch_count(rows, context)
         print(
             "[mtplx] hyper-connection verify read engaged in a compiled verify "
             f"trace at {rows} rows ({n_disp} dispatches per read)",
