@@ -693,12 +693,29 @@ def _stage2_probs_kernel(dtype_tag: str, chunk_cap: int, elem_cap: int):
     )
 
 
+_MAX_PERSISTENT_PINS = 256
+_PERSISTENT_PIN_KEYS: set[tuple] = set()
+
+
+def _register_persistent_pin(key: tuple, arr: mx.array) -> mx.array:
+    """Expose small constant buffers to ``sites.persistent_operands()`` before
+    the first ``ReplaySite`` recording so cross-site pinning (e.g. ``qwen4.draft``
+    pinning ``params`` between recordings of ``qwen4.verify``) never trips
+    ``signature_unstable``."""
+    if key not in _PERSISTENT_PIN_KEYS and len(_PERSISTENT_PIN_KEYS) < _MAX_PERSISTENT_PINS:
+        from .. import float32_operand
+
+        float32_operand._BUFFERS[key] = arr  # type: ignore[index]
+        _PERSISTENT_PIN_KEYS.add(key)
+    return arr
+
+
 @lru_cache(maxsize=256)
 def _meta_array(vocab: int, num_chunks: int, top_k: int) -> mx.array:
     """Persistent uint32 kernel metadata buffer (stable pointer for ReplaySite/compile)."""
     arr = mx.array([vocab, num_chunks, top_k], dtype=mx.uint32)
     mx.eval(arr)
-    return arr
+    return _register_persistent_pin(("metal_topk_meta", int(vocab), int(num_chunks), int(top_k)), arr)
 
 
 @lru_cache(maxsize=256)
@@ -714,7 +731,10 @@ def _params_array(
         dtype=mx.float32,
     )
     mx.eval(arr)
-    return arr
+    return _register_persistent_pin(
+        ("metal_topk_params", float(inv_temp), float(top_p), float(min_p), bool(greedy)),
+        arr,
+    )
 
 
 def _leading_rows(logits: mx.array) -> int | None:

@@ -509,7 +509,6 @@ def _copy_step_signature(step: Any) -> tuple:
     return (
         step.kernel_name,
         step.dispatch,
-        step.barrier_before,
         step.mark,
         getattr(step, "tg_memory", None),
         tuple(
@@ -564,11 +563,28 @@ def _align_copy_runs(
             sigs_b = [_copy_step_signature(second.steps[j]) for j in run_b]
             if drop_same_sig_copies:
                 if len(run_a) == len(run_b):
+                    def _copy_src_key(step: Any, by_id: dict[int, Any]) -> tuple | None:
+                        reads = [(b, o) for _s, b, o, acc in step.bindings if acc == "r"]
+                        if len(reads) != 1:
+                            return None
+                        bid, off = reads[0]
+                        buf = by_id.get(bid)
+                        if buf is not None and buf.role == "input":
+                            return ("input", buf.index, off)
+                        return None
+
                     for ia, ib, sa, sb in zip(run_a, run_b, sigs_a, sigs_b):
+                        step_a_c = first.steps[ia]
+                        step_b_c = second.steps[ib]
+                        src_a = _copy_src_key(step_a_c, by_id_a)
+                        src_b = _copy_src_key(step_b_c, by_id_b)
+                        diff_input_src = (
+                            src_a is not None and src_b is not None and src_a != src_b
+                        )
                         if (
-                            sa == sb
-                            and not _writes_declared_input(first.steps[ia], by_id_a)
-                            and not _writes_declared_input(second.steps[ib], by_id_b)
+                            (sa == sb or diff_input_src)
+                            and not _writes_declared_input(step_a_c, by_id_a)
+                            and not _writes_declared_input(step_b_c, by_id_b)
                         ):
                             drop_a.add(ia)
                             drop_b.add(ib)
@@ -1007,6 +1023,60 @@ def _has_packed_struct_non_stride_diff(first: ProgramIR, second: ProgramIR) -> b
     return False
 
 
+def _copies_only_check(
+    shorter: ProgramIR,
+    longer: ProgramIR,
+    *,
+    same_layout: bool | None = None,
+) -> str | None:
+    """Return None when ``shorter`` and ``longer`` differ only by transient MLX
+    copy kernels, else a short diagnostic naming why settling declined."""
+
+    if not _same_effective_layouts(shorter, longer):
+        return "effective_layout_differs"
+    effective_same_layout = (
+        shorter.input_layout() == longer.input_layout()
+        if same_layout is None
+        else bool(same_layout)
+    )
+    last_reason = "no_unmatched_copies"
+    for drop_same_sig in (False, True):
+        aligned = _align_copy_runs(
+            shorter, longer, drop_same_sig_copies=drop_same_sig
+        )
+        if aligned is None:
+            return "non_copy_anchor_mismatch"
+        pairs, drop_a, drop_b = aligned
+        if not drop_a and not drop_b:
+            if not drop_same_sig:
+                continue
+            return last_reason
+        rewritten = _rewrite_copy_pair(shorter, longer, pairs, drop_a, drop_b)
+        if rewritten is None:
+            last_reason = "copy_rewrite_rejected"
+            continue
+        dec_a, dec_b = rewritten
+        # compare_structure places fresh results freely (the allocator's business);
+        # observable writes into declared inputs must match, while recycled dead
+        # clobbered input buffers overwritten at offset 0 follow compare_structure.
+        if not _same_observable_input_writes(dec_a, dec_b):
+            last_reason = "observable_input_writes_differ"
+            continue
+        diff = compare_structure(dec_a, dec_b, same_bytes=True, _ignore_barriers=True)
+        if diff is None:
+            return None
+        last_reason = diff
+        if not effective_same_layout:
+            norm_a, norm_b = _normalize_free_stride_pair(dec_a, dec_b)
+            norm_diff = compare_structure(
+                norm_a, norm_b, same_bytes=True, _ignore_barriers=True
+            )
+            if norm_diff is None:
+                return None
+            last_reason = norm_diff
+    return last_reason
+
+
 def copies_only(
     shorter: ProgramIR,
     longer: ProgramIR,
@@ -1019,43 +1089,12 @@ def copies_only(
     recordings using independent alias maps (invalidating ``moved[dst]``
     whenever an unrelated non-copy launch recycles ``dst``), observable writes
     to declared input buffers are preserved, and the remaining launches match
-    under ``compare_structure`` (normalizing only proven differing extent-1
-    inline stride words when ``same_layout`` is False).
+    under ``compare_structure`` (ignoring ``barrier_before`` encoder-split
+    shifts caused by transient copies, and normalizing only proven differing
+    extent-1 inline stride words when ``same_layout`` is False).
     """
 
-    if not _same_effective_layouts(shorter, longer):
-        return False
-    effective_same_layout = (
-        shorter.input_layout() == longer.input_layout()
-        if same_layout is None
-        else bool(same_layout)
-    )
-    for drop_same_sig in (False, True):
-        aligned = _align_copy_runs(
-            shorter, longer, drop_same_sig_copies=drop_same_sig
-        )
-        if aligned is None:
-            return False
-        pairs, drop_a, drop_b = aligned
-        if not drop_a and not drop_b:
-            if not drop_same_sig:
-                continue
-            return False
-        rewritten = _rewrite_copy_pair(shorter, longer, pairs, drop_a, drop_b)
-        if rewritten is None:
-            continue
-        dec_a, dec_b = rewritten
-        # compare_structure places fresh results freely (the allocator's business); a write into a
-        # declared input is the program's own and must land at the same place in both.
-        if _input_writes(dec_a) != _input_writes(dec_b):
-            continue
-        if compare_structure(dec_a, dec_b, same_bytes=True) is None:
-            return True
-        if not effective_same_layout:
-            norm_a, norm_b = _normalize_free_stride_pair(dec_a, dec_b)
-            if compare_structure(norm_a, norm_b, same_bytes=True) is None:
-                return True
-    return False
+    return _copies_only_check(shorter, longer, same_layout=same_layout) is None
 
 
 def _input_writes(ir: ProgramIR) -> list:
@@ -1070,6 +1109,146 @@ def _input_writes(ir: ProgramIR) -> list:
             if access != "r" and b in by_id and by_id[b].role == "input"
         ))
     return rows
+
+
+def _same_observable_input_writes(first: ProgramIR, second: ProgramIR) -> bool:
+    """True when aligned recordings perform identical observable declared-input writes.
+
+    Permits allocator recycling of a dead ``clobbered`` declared-input buffer
+    for a full-buffer write (``access == "w"``, ``offset == 0``) on a non-copy
+    launch where the peer writes a scratch buffer (matching ``compare_structure``).
+    """
+
+    if len(first.steps) != len(second.steps):
+        return False
+    if _input_writes(first) == _input_writes(second):
+        return True
+
+    by_id_a = {buf.id: buf for buf in first.buffers}
+    by_id_b = {buf.id: buf for buf in second.buffers}
+    bases_a = _input_bases(first)
+    bases_b = _input_bases(second)
+
+    def _liveness(ir: ProgramIR, by_id: dict[int, Any]) -> tuple[dict[int, int], set[int], dict[int, set[int]]]:
+        last_read: dict[int, int] = {}
+        written_ever: set[int] = set()
+        for pos, step in enumerate(ir.steps):
+            for _slot, bid, _off, acc in step.accesses():
+                if acc == "r" and bid not in written_ever:
+                    last_read[bid] = pos
+            for _slot, bid, _off, acc in step.bindings:
+                if acc != "r":
+                    written_ever.add(bid)
+        passthrough = {
+            arr.buffer
+            for arr in ir.outputs
+            if arr.buffer in by_id and by_id[arr.buffer].role == "input" and arr.buffer not in written_ever
+        }
+        idx_map: dict[int, set[int]] = {}
+        for buf in ir.buffers:
+            if buf.role == "input" and buf.index >= 0:
+                idx_map.setdefault(buf.index, set()).add(buf.id)
+        return last_read, passthrough, idx_map
+
+    last_a, pass_a, idx_a = _liveness(first, by_id_a)
+    last_b, pass_b, idx_b = _liveness(second, by_id_b)
+    written_a: set[int] = set()
+    written_b: set[int] = set()
+    recycled_a: set[int] = set()
+    recycled_b: set[int] = set()
+
+    def _obs_side(
+        pos: int,
+        step: Any,
+        by_id: dict[int, Any],
+        bases: dict[int, int],
+        slot_self: dict[int, tuple[int, tuple[int, int, str]]],
+        slot_peer: dict[int, tuple[int, tuple[int, int, str]]],
+        peer_by_id: dict[int, Any],
+        last_self: dict[int, int],
+        pass_self: set[int],
+        last_peer: dict[int, int],
+        pass_peer: set[int],
+        peer_idx_map: dict[int, set[int]],
+        written_self: set[int],
+        written_peer: set[int],
+        recycled_self: set[int],
+        recycled_peer: set[int],
+    ) -> list[tuple[int, int, int]]:
+        obs: list[tuple[int, int, int]] = []
+        for slot, bid, off, acc in step.bindings:
+            if acc == "r" or bid not in by_id or by_id[bid].role != "input":
+                continue
+            buf = by_id[bid]
+            base = bases.get(bid, 0)
+            self_entry = slot_self.get(slot)
+            peer_entry = slot_peer.get(slot)
+            if (
+                self_entry is not None
+                and self_entry[0] == bid
+                and acc == "w"
+                and off == 0
+                and bool(getattr(buf, "clobbered", False))
+                and peer_entry is not None
+            ):
+                pbid, (_ps, poff, pacc) = peer_entry
+                pbuf = peer_by_id.get(pbid)
+                peer_ids = peer_idx_map.get(buf.index, ())
+                live_self = last_self.get(bid, -1) > pos or bid in pass_self
+                live_peer = any(last_peer.get(pid, -1) > pos or pid in pass_peer for pid in peer_ids)
+                scratch_peer = pbuf is not None and pbuf.role in ("temp", "output")
+                temp_peer = scratch_peer or pbid in recycled_peer
+                fresh_peer = scratch_peer and pbid not in written_peer
+                # Base-0 recycled dead inputs match any scratch buffer in compare_structure;
+                # shifted input views require a fresh never-written scratch buffer.
+                pair_ok = (bid in recycled_self and temp_peer) or (
+                    bid not in written_self and (temp_peer if base == 0 else fresh_peer)
+                )
+                if pacc == "w" and poff == 0 and not live_self and not live_peer and pair_ok:
+                    recycled_self.add(bid)
+                    continue
+            obs.append((slot, buf.index, off - base))
+        return sorted(obs)
+
+    for pos, (step_a, step_b) in enumerate(zip(first.steps, second.steps)):
+        grp_a: dict[int, list[tuple[int, int, str]]] = {}
+        grp_b: dict[int, list[tuple[int, int, str]]] = {}
+        for slot, bid, off, acc in step_a.bindings:
+            if acc != "r":
+                grp_a.setdefault(bid, []).append((slot, off, acc))
+        for slot, bid, off, acc in step_b.bindings:
+            if acc != "r":
+                grp_b.setdefault(bid, []).append((slot, off, acc))
+        in_a = sorted(
+            (slot, by_id_a[bid].index, off - bases_a.get(bid, 0))
+            for slot, bid, off, acc in step_a.bindings
+            if acc != "r" and bid in by_id_a and by_id_a[bid].role == "input"
+        )
+        in_b = sorted(
+            (slot, by_id_b[bid].index, off - bases_b.get(bid, 0))
+            for slot, bid, off, acc in step_b.bindings
+            if acc != "r" and bid in by_id_b and by_id_b[bid].role == "input"
+        )
+        if in_a != in_b:
+            if _is_copy_step(step_a) or _is_copy_step(step_b):
+                return False
+            slot_a = {items[0][0]: (bid, items[0]) for bid, items in grp_a.items() if len(items) == 1}
+            slot_b = {items[0][0]: (bid, items[0]) for bid, items in grp_b.items() if len(items) == 1}
+            obs_a = _obs_side(
+                pos, step_a, by_id_a, bases_a, slot_a, slot_b, by_id_b,
+                last_a, pass_a, last_b, pass_b, idx_b,
+                written_a, written_b, recycled_a, recycled_b,
+            )
+            obs_b = _obs_side(
+                pos, step_b, by_id_b, bases_b, slot_b, slot_a, by_id_a,
+                last_b, pass_b, last_a, pass_a, idx_a,
+                written_b, written_a, recycled_b, recycled_a,
+            )
+            if obs_a != obs_b:
+                return False
+        written_a.update(grp_a.keys())
+        written_b.update(grp_b.keys())
+    return True
 
 
 def without_copies_pair(
@@ -1133,6 +1312,7 @@ def compare_structure(
     *,
     same_bytes: bool = False,
     _ignore_inline_bytes: bool = False,
+    _ignore_barriers: bool = False,
 ) -> str | None:
     """None when two recordings of one geometry are the same program, else why not.
 
@@ -1286,7 +1466,9 @@ def compare_structure(
         where = f"launch {position} ({a.kernel_name})"
         if a.kernel_name != b.kernel_name:
             return f"launch {position}: kernel {a.kernel_name} against {b.kernel_name}"
-        if (a.dispatch != b.dispatch or a.barrier_before != b.barrier_before or a.mark != b.mark
+        if (a.dispatch != b.dispatch
+                or (not _ignore_barriers and a.barrier_before != b.barrier_before)
+                or a.mark != b.mark
                 or getattr(a, "tg_memory", None) != getattr(b, "tg_memory", None)):
             return f"{where}: grid, barrier or mark differs"
         inline_a, inline_b = sorted(a.inline), sorted(b.inline)
@@ -3002,7 +3184,7 @@ class ReplaySite:
                     same_bytes=self._settle_copies,
                     _ignore_inline_bytes=True,
                 )
-                if struct_diff is None and _input_writes(first) == _input_writes(ir):
+                if struct_diff is None and _same_observable_input_writes(first, ir):
                     if not self._settle_copies and not _has_packed_struct_non_stride_diff(first, ir):
                         self.counters["stability_not_comparable"] += 1
                         self._say(
@@ -3025,6 +3207,25 @@ class ReplaySite:
                             return "same"
                 elif struct_diff is not None:
                     difference = struct_diff
+            # Equal-length recordings that each carry transient MLX copies in
+            # different places (or at the same slot for different sources) are
+            # one program once copies are stripped on both sides.
+            settle_why: str | None = None
+            if self._settle_copies:
+                settle_why = _copies_only_check(first, ir, same_layout=same_layout)
+                if settle_why is None:
+                    if not same_layout:
+                        self.counters["stability_not_comparable"] += 1
+                    entry.checks_left = 2
+                    self.counters["copies_settled"] += 1
+                    moved_note = copy_moved(first, ir) or "transient temp copies"
+                    self._say(
+                        "canonical",
+                        f"recordings of {entry.digest} differ only by moved MLX copies "
+                        f"({was} launches each, {moved_note}); the held recording is the program",
+                        limit=4,
+                    )
+                    return "same"
             # One length, and the first launch where the two differ is a copy
             # in one of them: the copy MLX makes of an array it cannot write
             # in place (something still held it) moved to another array, so
@@ -3036,28 +3237,33 @@ class ReplaySite:
             # any other difference is the program's own and refuses the key.
             moved = copy_moved(first, ir)
             if moved is not None:
-                what = f"have one length ({was} launches) and a copy in another place ({moved})"
-                spent = f"{was} launches each, a copy in another place ({moved})"
+                why_suffix = f" [settle declined: {settle_why}]" if settle_why else ""
+                what = f"have one length ({was} launches) and a copy in another place ({moved}){why_suffix}"
+                spent = f"{was} launches each, a copy in another place ({moved}){why_suffix}"
                 difference = None
         else:
             # Which kernels make the difference: a whole-bank copy reads as
             # one copy kernel per bank, anything else is another question.
             extra = launch_difference(first, ir)
             shorter, longer = (ir, first) if now < was else (first, ir)
-            if self._settle_copies and copies_only(shorter, longer, same_layout=same_layout):
-                # The pair differs only by transient MLX copy launches: the
-                # shorter recording (fewer copies, written in place) is the
-                # program. One pair settles it, no rests, bit-checked twice.
-                if not same_layout:
-                    self.counters["stability_not_comparable"] += 1
-                entry.checks_left = 2
-                self.counters["copies_settled"] += 1
-                self._say("canonical", f"recordings of {entry.digest} differ only by MLX copies "
-                                       f"({was} launches, then {now}: {extra}); the shorter, written "
-                                       f"in place, is the program", limit=4)
-                return "shorter_settled" if now < was else "same"
-            what = f"differ in length ({was} launches, then {now}: {extra})"
-            spent = f"{was} launches against {now} ({extra})"
+            settle_why = None
+            if self._settle_copies:
+                settle_why = _copies_only_check(shorter, longer, same_layout=same_layout)
+                if settle_why is None:
+                    # The pair differs only by transient MLX copy launches: the
+                    # shorter recording (fewer copies, written in place) is the
+                    # program. One pair settles it, no rests, bit-checked twice.
+                    if not same_layout:
+                        self.counters["stability_not_comparable"] += 1
+                    entry.checks_left = 2
+                    self.counters["copies_settled"] += 1
+                    self._say("canonical", f"recordings of {entry.digest} differ only by MLX copies "
+                                           f"({was} launches, then {now}: {extra}); the shorter, written "
+                                           f"in place, is the program", limit=4)
+                    return "shorter_settled" if now < was else "same"
+            why_suffix = f" [settle declined: {settle_why}]" if settle_why else ""
+            what = f"differ in length ({was} launches, then {now}: {extra}){why_suffix}"
+            spent = f"{was} launches against {now} ({extra}){why_suffix}"
         if difference is None:
             entry.rechecks += 1
             if entry.rechecks <= _RECHECKS:

@@ -6606,6 +6606,8 @@ class PromptState:
     checkpoint_coverage: dict = field(default_factory=dict)
     # The forwards that read this prompt's new tokens (_prefill_forwards).
     prefill_forwards: dict = field(default_factory=dict)
+    # Count of prefill forwards that engaged custom Metal prefill kernels.
+    prefill_native_steps: int | None = None
 
 
 class PostcommitAbort(RuntimeError):
@@ -7518,6 +7520,7 @@ def _prefill_restored_prompt_suffix(
         fused_embeddings = _suffix_chunk_embeddings(fused_array)
         started = time.perf_counter()
         fused_gather_before = _ple_stage_seconds()
+        fused_native_before = _snapshot_prefill_custom_kernels()[0]
         # One fused forward is one `stage()`: nothing to look ahead TO, which
         # is the lane's own `single_span` decline -- counted in the W84
         # receipt by the scope, never a raise.
@@ -7551,6 +7554,9 @@ def _prefill_restored_prompt_suffix(
             wall_s=chunk_elapsed,
             ple_gather_s=_ple_stage_seconds() - fused_gather_before,
             group_chunks=1.0,
+            native_kernel=(
+                1.0 if _snapshot_prefill_custom_kernels()[0] > fused_native_before else 0.0
+            ),
         )
         _runtime_count(rt, "restored_suffix_prefill_fused")
         _runtime_count(rt, "prefill_chunks")
@@ -7627,6 +7633,7 @@ def _prefill_restored_prompt_suffix(
             chunk_embeddings = _suffix_chunk_embeddings(chunk_array)
             started = time.perf_counter()
             chunk_gather_before = _ple_stage_seconds()
+            chunk_native_before = _snapshot_prefill_custom_kernels()[0]
             with (
                 attention_phase("prefill"),
                 _inforward_capture_scope(
@@ -7667,6 +7674,9 @@ def _prefill_restored_prompt_suffix(
                 wall_s=chunk_elapsed,
                 ple_gather_s=_ple_stage_seconds() - chunk_gather_before,
                 group_chunks=1.0,
+                native_kernel=(
+                    1.0 if _snapshot_prefill_custom_kernels()[0] > chunk_native_before else 0.0
+                ),
             )
             _runtime_count(rt, "restored_suffix_prefill_chunks")
             _runtime_count(rt, "prefill_chunks")
@@ -10107,6 +10117,11 @@ def restore_or_prefill_prompt_state(
         # bill (one_copy.note_anchor); a read of shapes, once per process.
         one_copy_note_anchor(rt, state.trunk_cache)
         state.prefill_forwards = _prefill_forwards()
+        state.prefill_native_steps = sum(
+            1
+            for record in _PREFILL_CHUNK_RECORDS
+            if float(record.get("native_kernel") or 0.0) > 0.0
+        )
         if session_bank is not None:
             sink_cuts_forwards = (
                 _sink_cuts_forwards(state.gdn_boundaries)
@@ -11473,6 +11488,104 @@ def _prefill_routes_receipt(gdn_wide_before: Mapping[str, int]) -> dict[str, obj
     return {"gdn_wide_recurrence": delta}
 
 
+_PREFILL_CUSTOM_KERNEL_COUNTERS: tuple[
+    tuple[str, tuple[str, ...], tuple[str, ...]], ...
+] = (
+    ("mtplx.kernels.gdn_recurrence_wide", ("calls",), ("fallbacks",)),
+    ("mtplx.kernels.gdn_chunked_wy_nax", ("calls",), ("fallbacks",)),
+    (
+        "mtplx.kernels.qsa_prefill_flash",
+        ("split_calls", "pair_calls", "direct_calls", "staged_calls"),
+        ("split_fallbacks",),
+    ),
+    ("mtplx.kernels.hc_prefill_nax", ("nax_calls",), ("fallback_calls",)),
+    ("mtplx.kernels.prefill_attention_nax", ("calls",), ("fallbacks",)),
+    ("mtplx.kernels.prefill_dense_rows", ("calls",), ()),
+    ("mtplx.kernels.prefill_hc_read", ("reads",), ("fallbacks",)),
+    (
+        "mtplx.kernels.prefill_moe_tiles",
+        ("down_calls", "gate_up_calls", "gate_up_a8_calls"),
+        ("fallbacks",),
+    ),
+    ("mtplx.kernels.prefill_sparse_groups", ("served",), ("declined",)),
+)
+
+
+def _snapshot_prefill_custom_kernels() -> tuple[int, int]:
+    """Return cumulative ``(calls, fallbacks)`` across already-imported custom prefill kernels."""
+    calls = 0
+    fallbacks = 0
+    for mod_name, call_keys, fb_keys in _PREFILL_CUSTOM_KERNEL_COUNTERS:
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            continue
+        stats_fn = getattr(mod, "stats", None)
+        if not callable(stats_fn):
+            continue
+        try:
+            raw = stats_fn()
+        except Exception:  # noqa: BLE001
+            continue
+        if not isinstance(raw, Mapping):
+            continue
+        for key in call_keys:
+            calls += max(0, int(raw.get(key, 0) or 0))
+        for key in fb_keys:
+            fallbacks += max(0, int(raw.get(key, 0) or 0))
+    return calls, fallbacks
+
+
+def _resolve_prefill_native_steps(
+    total_steps: int,
+    *,
+    explicit_native: int | None = None,
+    recorded_native: int | None = None,
+    custom_before: tuple[int, int] | None = None,
+    prefill_routes: Mapping[str, object] | None = None,
+) -> int:
+    """Resolve honest custom-kernel prefill chunk coverage clamped to ``[0, total_steps]``."""
+    tot = max(0, int(total_steps))
+    if tot == 0:
+        return 0
+    if explicit_native is not None:
+        return max(0, min(tot, int(explicit_native)))
+    if recorded_native is not None:
+        return max(0, min(tot, int(recorded_native)))
+    calls_d = 0
+    fb_d = 0
+    if custom_before is not None:
+        now_calls, now_fb = _snapshot_prefill_custom_kernels()
+        calls_d = max(0, now_calls - int(custom_before[0]))
+        fb_d = max(0, now_fb - int(custom_before[1]))
+    gdn_raw = (
+        prefill_routes.get("gdn_wide_recurrence")
+        if isinstance(prefill_routes, Mapping)
+        else None
+    )
+    if isinstance(gdn_raw, Mapping):
+        calls_d = max(calls_d, max(0, int(gdn_raw.get("calls", 0) or 0)))
+        fb_d = max(fb_d, max(0, int(gdn_raw.get("fallbacks", 0) or 0)))
+    if calls_d <= 0:
+        return 0
+    if fb_d <= 0:
+        return tot
+    return max(0, min(tot, int(round(tot * calls_d / (calls_d + fb_d)))))
+
+
+def _record_process_prefill_steps(native_steps: int, total_steps: int) -> None:
+    """Forward per-request prefill chunk coverage to ``engine.sites`` for ``/health``."""
+    if int(total_steps) <= 0:
+        return
+    try:
+        from .engine import sites as _engine_sites
+
+        rec_fn = getattr(_engine_sites, "record_prefill_steps", None)
+        if callable(rec_fn):
+            rec_fn(int(native_steps), int(total_steps))
+    except Exception:  # noqa: BLE001
+        pass
+
+
 _MAX_THERMAL_PACING_DELAY_MS: float = 250.0
 _THERMAL_PACING_ABORT_SLICE_S: float = 0.01
 
@@ -12729,6 +12842,7 @@ def _prefill_committed_mtp_history_streaming(
                 )
             started = time.perf_counter()
             gather_before = _ple_stage_seconds()
+            cold_native_before = _snapshot_prefill_custom_kernels()[0]
             with (
                 attention_phase("prefill"),
                 _inforward_capture_scope(
@@ -12763,6 +12877,9 @@ def _prefill_committed_mtp_history_streaming(
                 end=float(end),
                 wall_s=chunk_wall_s,
                 ple_gather_s=_ple_stage_seconds() - gather_before,
+                native_kernel=(
+                    1.0 if _snapshot_prefill_custom_kernels()[0] > cold_native_before else 0.0
+                ),
             )
             _runtime_count(rt, "prefill_chunks")
             _history_before = prompt_history_time
@@ -14448,6 +14565,7 @@ def _maybe_generate_block_draft(
         _bd_boundary_kwargs["gdn_boundary_sink"] = prompt_gdn_boundaries
         _bd_boundary_kwargs["gdn_boundary_edges"] = _bd_boundary_edges
     _bd_gdn_wide_before = _snapshot_gdn_wide_recurrence()
+    _bd_pf_custom_before = _snapshot_prefill_custom_kernels()
     bd = generate_block_draft(
         rt,
         prompt_ids,
@@ -14567,11 +14685,6 @@ def _maybe_generate_block_draft(
         ),
     )
     _bd_raw_pf_native = _bd_extra.get("prefill_native_steps")
-    _bd_pf_native: int | None = (
-        max(0, min(_bd_pf_total, int(_bd_raw_pf_native)))
-        if _bd_raw_pf_native is not None
-        else None
-    )
     _bd_spec_counts = _block_draft_speculative_counts(bd, _bd_extra)
     _bd_timing_fused = (
         bool(_bd_extra.get("round_timing_fused"))
@@ -14580,6 +14693,13 @@ def _maybe_generate_block_draft(
     )
     _bd_fused_round_s = float(bd.verify_s) if _bd_timing_fused else 0.0
     _bd_prefill_routes = _prefill_routes_receipt(_bd_gdn_wide_before)
+    _bd_pf_native = _resolve_prefill_native_steps(
+        _bd_pf_total,
+        explicit_native=int(_bd_raw_pf_native) if _bd_raw_pf_native is not None else None,
+        custom_before=_bd_pf_custom_before,
+        prefill_routes=_bd_prefill_routes,
+    )
+    _record_process_prefill_steps(_bd_pf_native, _bd_pf_total)
     _bd_draft_native = int(bd.native_propose_rounds)
     _bd_draft_compiled = int(bd.compiled_propose_rounds)
     _bd_draft_eager = int(bd.eager_propose_rounds)
@@ -14740,6 +14860,7 @@ def _maybe_generate_block_draft(
                 "fused_round_native_rounds": int(_bd_extra.get("fused_round_native_rounds", 0)),
                 "fused_sampled_accept_rounds": int(_bd_extra.get("fused_sampled_accept_rounds") or 0),
                 "tap_unpad_enabled": _bd_extra.get("tap_unpad_enabled"),
+                "qsa_kv_int8_active": bool(_bd_extra.get("qsa_kv_int8_active", False)),
                 "depth_controller": _bd_extra.get("depth_controller"),
                 "ema_width_selector": _bd_extra.get("ema_width_selector"),
                 "verify_width_counts": dict(_bd_extra.get("verify_width_counts") or {}),
@@ -15370,6 +15491,23 @@ def generate_ar(
     if _smode_session is not None:
         _smode_session.compress_gdn_states_dv(cache, stage="post_decode")
     _ar_prefill_routes = _prefill_routes_receipt(_ar_gdn_wide_before)
+    _ar_pf_total = int(
+        len((getattr(prompt_state, "prefill_forwards", None) or {}).get("rows") or ())
+    )
+    _ar_pf_native = _resolve_prefill_native_steps(
+        _ar_pf_total,
+        recorded_native=getattr(prompt_state, "prefill_native_steps", None),
+        prefill_routes=_ar_prefill_routes,
+    )
+    _ar_pf_pct, _, _, _ = _compute_stage_native_pcts(
+        prefill_native_steps=_ar_pf_native,
+        prefill_total_steps=_ar_pf_total,
+        draft_native_rounds=0,
+        draft_total_rounds=0,
+        verify_native_rounds=0,
+        verify_total_rounds=0,
+    )
+    _record_process_prefill_steps(_ar_pf_native, _ar_pf_total)
     stats = GenerationStats(
         mode="ar",
         generated_tokens=len(tokens),
@@ -15493,11 +15631,9 @@ def generate_ar(
             "compute_mode": _compute_mode_label(_resolved_compute_mode),
             "requested_speculation_mode": _resolved_speculation_mode,
             "executed_speculation_mode": "ar",
-            "prefill_native_steps": None,
-            "prefill_total_steps": int(
-                len((getattr(prompt_state, "prefill_forwards", None) or {}).get("rows") or ())
-            ),
-            "prefill_native_pct": None,
+            "prefill_native_steps": _ar_pf_native,
+            "prefill_total_steps": _ar_pf_total,
+            "prefill_native_pct": _ar_pf_pct,
             "prefill_routes": dict(_ar_prefill_routes),
             "draft_native_rounds": 0,
             "draft_total_rounds": 0,
@@ -15518,11 +15654,9 @@ def generate_ar(
             ),
             "v3_dense_wiring": _v3_dense_wiring_receipt,
         },
-        prefill_native_steps=None,
-        prefill_total_steps=int(
-            len((getattr(prompt_state, "prefill_forwards", None) or {}).get("rows") or ())
-        ),
-        prefill_native_pct=None,
+        prefill_native_steps=_ar_pf_native,
+        prefill_total_steps=_ar_pf_total,
+        prefill_native_pct=_ar_pf_pct,
         prefill_routes=dict(_ar_prefill_routes),
         events=events,
     )
@@ -19085,6 +19219,11 @@ def generate_mtpk(
         from .engine import sites_qwen4 as _sites_qwen4
 
         _sites_qwen4.ensure_spin_lead()
+    _qwen4_draft_site_base = (
+        _qwen4_draft_program.draft_site(rt).snapshot()
+        if _qwen4_draft_prog_enabled and _qwen4_draft_program.native_enabled()
+        else None
+    )
     _qwen4_round_before = _qwen4_round_program.report()
     _qwen4_round_site_base = (
         _qwen4_round_program.round_site(rt).snapshot()
@@ -25548,6 +25687,14 @@ def generate_mtpk(
             compiled_verify_report["draft_program"]["native_engine"] = _draft_program.draft_site(
                 rt
             ).report(since=_draft_site_base)
+        _qwen4_draft_site_report: dict[str, Any] | None = None
+        if _qwen4_draft_site_base is not None:
+            _qwen4_draft_site_report = _qwen4_draft_program.draft_site(rt).report(
+                since=_qwen4_draft_site_base
+            )
+            compiled_verify_report["qwen4_draft_program"] = {
+                "native_engine": _qwen4_draft_site_report,
+            }
         _qwen4_round_now = _qwen4_round_program.report()
         _qwen4_round_delta = {
             "rounds": _qwen4_round_now["rounds"] - _qwen4_round_before["rounds"],
@@ -25762,8 +25909,29 @@ def generate_mtpk(
                 _merged_declines[_ckey] = _merged_declines.get(_ckey, 0) + int(_cv)
     _pf_rows = (getattr(prompt_state, "prefill_forwards", None) or {}).get("rows") or ()
     _prefill_total_steps = int(len(_pf_rows))
-    _prefill_native_steps: int | None = None
     _mtp_prefill_routes = _prefill_routes_receipt(_mtp_gdn_wide_before)
+    _prefill_native_steps = _resolve_prefill_native_steps(
+        _prefill_total_steps,
+        recorded_native=getattr(prompt_state, "prefill_native_steps", None),
+        prefill_routes=_mtp_prefill_routes,
+    )
+    _record_process_prefill_steps(_prefill_native_steps, _prefill_total_steps)
+    _draft_site_lifecycle: dict[str, int] = {}
+    if _qwen4_draft_site_base is not None:
+        _q4d_rep = (
+            compiled_verify_report.get("qwen4_draft_program", {}).get("native_engine")
+            if isinstance(compiled_verify_report, dict)
+            else None
+        )
+        if not isinstance(_q4d_rep, Mapping):
+            _q4d_rep = _qwen4_draft_program.draft_site(rt).report(
+                since=_qwen4_draft_site_base
+            )
+        _q4d_fb = _q4d_rep.get("fallback") if isinstance(_q4d_rep, Mapping) else None
+        if isinstance(_q4d_fb, Mapping):
+            _draft_site_lifecycle = {
+                str(k): int(v) for k, v in _q4d_fb.items() if int(v or 0) > 0
+            }
     _verify_native_rounds = int(_round_coverage.native_rounds)
     _verify_total_rounds = int(_round_coverage.total_rounds)
     (
@@ -25809,6 +25977,11 @@ def generate_mtpk(
         "verify_native_pct": _verify_native_pct,
         "native_round_pct": _overall_native_round_pct,
         "decline_counters": dict(_merged_declines),
+        **(
+            {"draft_site_lifecycle": dict(_draft_site_lifecycle)}
+            if _draft_site_lifecycle
+            else {}
+        ),
         "top_decline_reason": _top_decline_reason,
         "v3_coordinator_available": bool(_v3_coordinator.available),
         "v3_dense_wiring": _v3_dense_wiring_receipt,

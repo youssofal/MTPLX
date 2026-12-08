@@ -1,10 +1,11 @@
 # Copyright 2026 MTPLX Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for single-CB ``qwen4.round`` (fused draft + fixed-M4 verify)."""
+"""Tests for ``qwen4.round`` (fused draft + fixed-M4 verify, default split=128 CBs)."""
 
 from __future__ import annotations
 
 import dataclasses
+import math
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +47,20 @@ def _arm_common_env(
     monkeypatch.setenv("MTPLX_NATIVE_ENGINE", "1")
     monkeypatch.setenv("MTPLX_NATIVE_ENGINE_WARM_CALLS", str(warm_calls))
     monkeypatch.setenv("MTPLX_NATIVE_ENGINE_QUIET_TOKENS", "0")
+    monkeypatch.delenv(qrp.ROUND_SPLIT_ENV, raising=False)
+
+
+def _assert_default_round_cb_split(site_rep: dict[str, Any]) -> None:
+    """Assert exact streamed CB count for default ``split=128``."""
+    launches = float(site_rep["launches_per_run"])
+    cbs = float(site_rep["command_buffers_per_run"])
+    assert launches > qrp.DEFAULT_ROUND_SPLIT
+    expected = float(math.ceil(launches / qrp.DEFAULT_ROUND_SPLIT))
+    assert cbs > 1.0
+    assert cbs == expected, (
+        f"expected {expected} CBs/run for {launches} launches/run at "
+        f"split={qrp.DEFAULT_ROUND_SPLIT}, got {cbs}"
+    )
 
 
 class _NonAscendingCompactHead:
@@ -172,14 +187,14 @@ def test_greedy_text_bit_exact_and_native_single_cb(
         assert rep["rounds"] > 0
         assert rep["native_rounds"] > 0
         assert rep["declined"] == {}
-        assert site_rep["command_buffers_per_run"] == 1.0
+        _assert_default_round_cb_split(site_rep)
         assert (site_rep.get("checks_in_place") or 0) >= 1
         assert (site_rep.get("relocated_bank_checks") or 0) == 0
         assert site_rep["programs_refused"] == {}
 
         req_q4r = e2e_tiny.bank_report(got2)["qwen4_round"]
         assert req_q4r["native_rounds"] > 0
-        assert req_q4r["native_engine"]["command_buffers_per_run"] == 1.0
+        _assert_default_round_cb_split(req_q4r["native_engine"])
     finally:
         pack[3]()
 
@@ -292,7 +307,7 @@ def test_sampled_text_bit_exact_and_zero_ss_minimum_refusal(
         site_rep = qrp.round_site(rt).report()
         assert rep["native_rounds"] > 0
         assert rep["declined"] == {}
-        assert site_rep["command_buffers_per_run"] == 1.0
+        _assert_default_round_cb_split(site_rep)
         assert (site_rep.get("checks_in_place") or 0) >= 1
         assert (site_rep.get("relocated_bank_checks") or 0) == 0
         assert site_rep["programs_refused"] == {}
@@ -371,7 +386,7 @@ def test_vision_rope_delta_native_single_cb(
         assert rep["vision_rounds"] == rep["rounds"]
         assert rep["native_rounds"] > 0
         assert rep["declined"] == {}
-        assert site_rep["command_buffers_per_run"] == 1.0
+        _assert_default_round_cb_split(site_rep)
         assert (site_rep.get("checks_in_place") or 0) >= 1
         assert (site_rep.get("relocated_bank_checks") or 0) == 0
         assert site_rep["programs_refused"] == {}
@@ -470,7 +485,7 @@ def test_dummy_aux_mode_no_ple_native_single_cb(monkeypatch: pytest.MonkeyPatch)
             assert rep["declined"] == {}
 
         site_rep = qrp.round_site(rt).report()
-        assert site_rep["command_buffers_per_run"] == 1.0
+        _assert_default_round_cb_split(site_rep)
         assert site_rep["programs_refused"] == {}
     finally:
         qwen4_exp.ArraysCache = previous_arrays_cache
@@ -637,7 +652,7 @@ def test_frspec_non_ascending_compact_head_round_parity(
         rep = qrp.report()
         site_rep = qrp.round_site(rt).report()
         assert rep["native_rounds"] > 0
-        assert site_rep["command_buffers_per_run"] == 1.0
+        _assert_default_round_cb_split(site_rep)
         assert site_rep["programs_refused"] == {}
     finally:
         pack[3]()
@@ -847,6 +862,47 @@ def test_logits_and_hidden_zero_ulp_parity_against_2cb(
         assert len(captured_1cb) >= len(captured_2cb)
         for idx, (ref_bits, got_bits) in enumerate(zip(captured_2cb, captured_1cb)):
             assert np.array_equal(ref_bits, got_bits), f"bf16 logit bit mismatch at round {idx}"
+    finally:
+        pack[3]()
+
+
+def test_round_split_zero_single_cb_kill_switch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``MTPLX_QWEN4_ROUND_SPLIT=0`` preserves the legacy single-CB path (1.0 CB/run)."""
+    _require_gpu_and_engine()
+    pack = e2e_tiny.build_pack(ngram="device")
+    try:
+        rt_split, _ = e2e_tiny.bind_runtime(pack, monkeypatch, executor="native")
+        _arm_common_env(monkeypatch, round_prog="1", deferred_gdn=True)
+        ref = e2e_tiny.generate(
+            pack,
+            rt_split,
+            monkeypatch,
+            ids=e2e_tiny.TEXT_IDS,
+            sampler=e2e_tiny.GREEDY,
+            max_tokens=24,
+            seed=e2e_tiny.SEED,
+            speculative_depth=2,
+        )
+        _assert_default_round_cb_split(qrp.round_site(rt_split).report())
+
+        rt_single, _ = e2e_tiny.bind_runtime(pack, monkeypatch, executor="native")
+        _arm_common_env(monkeypatch, round_prog="1", deferred_gdn=True)
+        monkeypatch.setenv(qrp.ROUND_SPLIT_ENV, "0")
+        got = e2e_tiny.generate(
+            pack,
+            rt_single,
+            monkeypatch,
+            ids=e2e_tiny.TEXT_IDS,
+            sampler=e2e_tiny.GREEDY,
+            max_tokens=24,
+            seed=e2e_tiny.SEED,
+            speculative_depth=2,
+        )
+        assert got.tokens == ref.tokens
+        single_rep = qrp.round_site(rt_single).report()
+        assert single_rep["native"] > 0
+        assert single_rep["command_buffers_per_run"] == 1.0
+        assert single_rep["programs_refused"] == {}
     finally:
         pack[3]()
 

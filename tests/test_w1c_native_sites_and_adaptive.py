@@ -812,7 +812,7 @@ def test_snap_context_copy_block_to_ladder() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 6. block_draft GenerationStats, prefill_native_pct=None, delta gdn_wide
+# 6. block_draft GenerationStats, prefill_native_pct, delta gdn_wide
 # ---------------------------------------------------------------------------
 
 
@@ -917,10 +917,10 @@ def test_block_draft_generation_stats_and_extra_forwarding(monkeypatch: pytest.M
     assert st.verify_time_s == pytest.approx(0.095)
     assert st.fused_round_time_s == pytest.approx(0.095)
     assert st.prefill_total_steps == 2
-    assert st.prefill_native_steps is None
-    assert st.prefill_native_pct is None
-    assert st.v3_runtime_receipt["prefill_native_steps"] is None
-    assert st.v3_runtime_receipt["prefill_native_pct"] is None
+    assert st.prefill_native_steps == 2
+    assert st.prefill_native_pct == pytest.approx(100.0)
+    assert st.v3_runtime_receipt["prefill_native_steps"] == 2
+    assert st.v3_runtime_receipt["prefill_native_pct"] == pytest.approx(100.0)
     assert st.prefill_routes["gdn_wide_recurrence"]["calls"] == 30
     assert st.prefill_routes["gdn_wide_recurrence"]["checks"] == 0
     assert st.v3_runtime_receipt["prefill_routes"]["gdn_wide_recurrence"]["calls"] == 30
@@ -933,6 +933,7 @@ def test_block_draft_generation_stats_and_extra_forwarding(monkeypatch: pytest.M
     assert bd_adm["draft_hadamard_h32"] is True
     assert bd_adm["fused_sampled_accept_rounds"] == 9
     assert bd_adm["tap_unpad_enabled"] is True
+    assert bd_adm["qsa_kv_int8_active"] is False
     assert bd_adm["depth_controller"] == {"candidates": [4, 8], "selected": 4}
     assert bd_adm["ema_width_selector"] == {"ema_accept": 1.8}
 
@@ -977,9 +978,10 @@ def test_prefill_native_pct_none_and_gdn_wide_delta_for_ar_and_mtp(
 
     rt = _StubRuntime()
     out_ar = gen.generate_ar(rt, [1, 2, 3], max_tokens=2, sampler=SamplerConfig(temperature=0.0))
-    assert out_ar.stats.prefill_native_steps is None
+    assert out_ar.stats.prefill_total_steps == 0
+    assert out_ar.stats.prefill_native_steps == 0
     assert out_ar.stats.prefill_native_pct is None
-    assert out_ar.stats.v3_runtime_receipt["prefill_native_steps"] is None
+    assert out_ar.stats.v3_runtime_receipt["prefill_native_steps"] == 0
     assert out_ar.stats.v3_runtime_receipt["prefill_native_pct"] is None
     assert out_ar.stats.prefill_routes["gdn_wide_recurrence"]["calls"] == 0
 
@@ -992,9 +994,10 @@ def test_prefill_native_pct_none_and_gdn_wide_delta_for_ar_and_mtp(
         verify_strategy="batched",
         stop_token_ids=set(),
     )
-    assert out_mtp.stats.prefill_native_steps is None
+    assert out_mtp.stats.prefill_total_steps == 0
+    assert out_mtp.stats.prefill_native_steps == 0
     assert out_mtp.stats.prefill_native_pct is None
-    assert out_mtp.stats.v3_runtime_receipt["prefill_native_steps"] is None
+    assert out_mtp.stats.v3_runtime_receipt["prefill_native_steps"] == 0
     assert out_mtp.stats.v3_runtime_receipt["prefill_native_pct"] is None
     assert out_mtp.stats.prefill_routes["gdn_wide_recurrence"]["calls"] == 0
 

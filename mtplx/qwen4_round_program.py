@@ -13,7 +13,9 @@ command buffers per speculative round with a host sync in between:
    optional in-step target argmax/support read).
 
 This module fuses BOTH stages into ONE ``ReplaySite("qwen4.round")`` native
-Metal command buffer (``split=0``, ``command_buffers_per_run == 1.0``):
+Metal program (default ``split=128`` streamed command buffers via
+``MTPLX_QWEN4_ROUND_SPLIT``, matching ``block_draft.round``; set ``=0`` for a
+single unsplit command buffer, ``command_buffers_per_run == 1.0``):
 
 * **Stage 1 (MTP draft):** runs optional compiled ``adv_fn`` + ``D`` compiled
   ``step_fn`` iterations (reusing :class:`mtplx.qwen4_draft_program.Qwen4DraftProgram`'s
@@ -76,6 +78,8 @@ from .sampling import SamplerConfig, SparseDistribution
 
 SWITCH = "MTPLX_QWEN4_ROUND_PROGRAM"
 NATIVE_SWITCH = "MTPLX_QWEN4_ROUND_PROGRAM_NATIVE"
+ROUND_SPLIT_ENV = "MTPLX_QWEN4_ROUND_SPLIT"
+DEFAULT_ROUND_SPLIT = 128
 ROUND_SITE = "qwen4.round"
 
 _SITE_ATTRIBUTE = "_mtplx_qwen4_native_round_site"
@@ -257,6 +261,26 @@ def _output_name(index: int) -> str:
     return f"qwen4_round_out[{index}]"
 
 
+def _resolve_round_split() -> int:
+    """Resolve streamed CB split interval (launches per CB) for ``qwen4.round``.
+
+    Reads ``MTPLX_QWEN4_ROUND_SPLIT`` (``0`` disables splitting into one
+    command buffer). Unset, invalid, or negative values default to
+    ``DEFAULT_ROUND_SPLIT`` (128), matching ``block_draft.round``.
+    """
+
+    raw = (os.environ.get(ROUND_SPLIT_ENV) or "").strip()
+    if not raw:
+        return DEFAULT_ROUND_SPLIT
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_ROUND_SPLIT
+    if value < 0 or value > 0x7FFFFFFF:
+        return DEFAULT_ROUND_SPLIT
+    return value
+
+
 def round_site(rt: Any) -> ReplaySite:
     """Process-lifetime ``ReplaySite("qwen4.round")`` attached to ``rt``."""
 
@@ -274,7 +298,7 @@ def round_site(rt: Any) -> ReplaySite:
         site = ReplaySite(
             ROUND_SITE,
             output_names=_output_name,
-            split=0,
+            split=_resolve_round_split(),
             settle_copies=True,
         )
         site.pin_from(lambda: _pins(get_rt()))

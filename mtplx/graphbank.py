@@ -1569,7 +1569,7 @@ class TensorOffsetQSACache:
                 needed, self.ratio, self.kv.step, rows_gather=self.fixed_rows_gather
             )
         if int(needed) <= self.capacity:
-            self.dense_capacity = dense_capacity
+            self.dense_capacity = min(self.capacity, dense_capacity)
             return False
         raw_capacity = self.growth_rows(needed)
         pooled_capacity = raw_capacity // self.ratio
@@ -1591,7 +1591,7 @@ class TensorOffsetQSACache:
             mx.eval(keys, values, raw, pooled)
             self.kv.keys, self.kv.values = keys, values
         self.raw_keys, self.pooled = raw, pooled
-        self.dense_capacity = dense_capacity
+        self.dense_capacity = min(raw_capacity, dense_capacity)
         mx.synchronize()
         self.kv._granted = True
         self.kv.growth_after_grant = False
@@ -4228,6 +4228,18 @@ class CompiledVerifyBank:
                     growth_tokens=int(dispatch["growth_tokens"]),
                     capacity_limit=dispatch["capacity_limit"],
                 )
+                physical_capacity = min(entry.capacity for entry in qsa_entries)
+                if (
+                    all(entry.fixed_rows_gather for entry in qsa_entries)
+                    and required_end <= physical_capacity < next_capacity
+                ):
+                    # Rows-gather banks are already allocated through
+                    # physical_capacity (rounded to capacity_bucket). Consume
+                    # the remaining allocated rows before jumping to the next
+                    # bucket to avoid premature syncs, memory growth, and extra
+                    # ReplaySite geometry keys mid-turn.
+                    next_capacity = physical_capacity
+                    next_growth_tokens = int(dispatch["growth_tokens"])
                 admit = self.capacity_plan.admit_growth if self.capacity_plan else None
                 growing = _fixed_m4_growing(qsa_entries, next_capacity)
                 if growing:
