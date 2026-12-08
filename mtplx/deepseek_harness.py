@@ -141,22 +141,23 @@ def overlay_path() -> Path:
 
 
 def resolve_executable() -> str | None:
-    """The ``dsh`` the user's own terminal would run, else a known install path."""
-
-    found = shutil.which(EXECUTABLE)
-    if found:
-        return found
+    """Use the user's harness when it can create sessions, else the private install."""
     from mtplx import deepseek_install
 
-    home = Path.home()
-    for candidate in (
-        home / ".local" / "bin" / EXECUTABLE,
-        Path("/opt/homebrew/bin") / EXECUTABLE,
-        Path("/usr/local/bin") / EXECUTABLE,
-        home / ".npm-global" / "bin" / EXECUTABLE,
-    ):
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
+    found = shutil.which(EXECUTABLE)
+    if found is None:
+        home = Path.home()
+        for candidate in (
+            home / ".local" / "bin" / EXECUTABLE,
+            Path("/opt/homebrew/bin") / EXECUTABLE,
+            Path("/usr/local/bin") / EXECUTABLE,
+            home / ".npm-global" / "bin" / EXECUTABLE,
+        ):
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                found = str(candidate)
+                break
+    if found and not deepseek_install.has_broken_workspace_preset(found):
+        return found
     root = root_dir()
     return str(deepseek_install.executable(root)) if deepseek_install.installed(root) else None
 
@@ -290,9 +291,10 @@ def launch_env(*, api_key: str | None, home: str | Path | None = None) -> dict[s
     from mtplx import deepseek_install
 
     root = root_dir()
-    if resolve_executable() == str(deepseek_install.executable(root)):
+    harness = deepseek_install.executable(root)
+    if resolve_executable() == str(harness):
         node_bin = deepseek_install.runtime_directory(root) / "node" / "bin"
-        env["PATH"] = os.pathsep.join((str(node_bin), os.environ.get("PATH", os.defpath)))
+        env["PATH"] = os.pathsep.join((str(node_bin), str(harness.parent), os.environ.get("PATH", os.defpath)))
     env.update(TELEMETRY_ENV)
     return env
 

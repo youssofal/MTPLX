@@ -502,20 +502,20 @@
       }
     },
     "node_modules/@deepseek-ai/cordis": {
-      "version": "4.1.0",
-      "resolved": "https://registry.npmjs.org/@deepseek-ai/cordis/-/cordis-4.1.0.tgz",
-      "integrity": "sha512-CJrjNyBkKn1SfvBQUcgFYKFnLjS+uKrhdMsbHU60xabvi12d+xQ+IQSNlME5Z+B+4Zi6n4BDknKY94tEPeo47w==",
+      "version": "4.0.2",
+      "resolved": "https://registry.npmjs.org/@deepseek-ai/cordis/-/cordis-4.0.2.tgz",
+      "integrity": "sha512-asOnXP1TzFSFQlHb1iegDZp0z/8WD1c7YNrwJR/Tx2bzNuMXfcekE/I67Iv6SQXeLB4csxqCngzQKANP7gdw0g==",
       "license": "MIT",
       "dependencies": {
-        "@deepseek-ai/cosmokit": "~1.9.0",
+        "@deepseek-ai/cosmokit": "^1.8.3",
         "@standard-schema/spec": "^1.1.0"
       },
       "bin": {
         "cordis": "bin.js"
       },
       "peerDependencies": {
-        "@deepseek-ai/cordis-plugin-include": "~1.1.0",
-        "@deepseek-ai/cordis-plugin-loader": "~1.1.0"
+        "@deepseek-ai/cordis-plugin-include": "^1.0.7",
+        "@deepseek-ai/cordis-plugin-loader": "^1.0.3"
       },
       "peerDependenciesMeta": {
         "@deepseek-ai/cordis-plugin-include": {
@@ -527,59 +527,58 @@
       }
     },
     "node_modules/@deepseek-ai/cordis-plugin-group": {
-      "version": "1.1.0",
-      "resolved": "https://registry.npmjs.org/@deepseek-ai/cordis-plugin-group/-/cordis-plugin-group-1.1.0.tgz",
-      "integrity": "sha512-VVGcw29YWG83D9YqYsivyfIkcPdd+tgrc/Lj4GkxS5n0i6++jpY6nNSKM/6JU7F7phUT/Q5Y9o30rcYbE1pW4w==",
+      "version": "1.0.2",
+      "resolved": "https://registry.npmjs.org/@deepseek-ai/cordis-plugin-group/-/cordis-plugin-group-1.0.2.tgz",
+      "integrity": "sha512-OeGiPD793Mhma9+rGIox95neuufwOFTqQ5jooFgrMK/Mn7Fp7Hkv/d7VKMXZz40iks2fZCbiFE6p9WjTVTQRdg==",
       "license": "MIT",
       "peer": true,
       "peerDependencies": {
-        "@deepseek-ai/cordis": "~4.1.0",
-        "@deepseek-ai/cordis-plugin-loader": "~1.1.0"
+        "@deepseek-ai/cordis": "^4.0.2",
+        "@deepseek-ai/cordis-plugin-loader": "^1.0.3"
       }
     },
     "node_modules/@deepseek-ai/cordis-plugin-hmr": {
-      "version": "1.1.0",
-      "resolved": "https://registry.npmjs.org/@deepseek-ai/cordis-plugin-hmr/-/cordis-plugin-hmr-1.1.0.tgz",
-      "integrity": "sha512-/iwd7wMTOvysv0YFXfPjsJc69Fbvx8kLPHXQ+MrELWv3UxORGgIP5kaXEcDIgMF8NR1yQMMwh5uuveb0jvVzow==",
+      "version": "1.0.17",
+      "resolved": "https://registry.npmjs.org/@deepseek-ai/cordis-plugin-hmr/-/cordis-plugin-hmr-1.0.17.tgz",
+      "integrity": "sha512-o1BooaJpwd+C80Tn5+B48MGqrfNZydlfRVQjmCrrULA4nCmlMqBKjDF2FmcZoNP+L2uX9m/6DdGKVtFpQRQVUQ==",
       "license": "MIT",
       "dependencies": {
         "@babel/code-frame": "^7.29.0",
-        "@deepseek-ai/cosmokit": "~1.9.0",
-        "@deepseek-ai/schemastery": "~3.19.0",
+        "@deepseek-ai/cosmokit": "^1.8.3",
+        "@deepseek-ai/schemastery": "^3.18.2",
         "chokidar": "^4.0.3",
         "picomatch": "^4.0.3"
       },
       "peerDependencies": {
-        "@deepseek-ai/cordis": "~4.1.0",
-        "@deepseek-ai/cordis-plugin-timer": "~1.2.0"
+        "@deepseek-ai/cordis": "^4.0.2",
+        "@deepseek-ai/cordis-plugin-timer": "^1.1.4"
       }
     },
     "node_modules/@deepseek-ai/cordis-plugin-include": {
-      "version": "1.1.0",
-      "resolved": "https://registry.npmjs.org/@deepseek-ai/cordis-plugin-include/-/cordis-plugin-include-1.1.0.tgz",
-      "integrity": "sha512-tD5JTHTDU1j1bkjgTK150UUSzypBSVhHoEl7/vgpYiDt7Czg43++IFUKaRlwXHMl5WC51S8T2V7p2IHpJ1Ny0A==",
+      "version": "1.0.7",
+      "resolved": "https://registry.npmjs.org/@deepseek-ai/cordis-plugin-include/-/cordis-plugin-include-1.0.7.tgz",
+      "integrity": "sha512-bZ4S1YuOmwOeE97HnslQ6ggVQbaWz4GejJ8OcY4P/DIyc1Qhu/3Szt1XSw6c/pd37kRkxxJXGwt4cmCxWSBBuw==",
       "license": "MIT",
       "dependencies": {
-        "@deepseek-ai/cosmokit": "~1.9.0",
+        "@deepseek-ai/cosmokit": "^1.8.3",
         "js-yaml": "^4.1.0"
       },
       "peerDependencies": {
-        "@deepseek-ai/cordis": "~4.1.0",
-        "@deepseek-ai/cordis-plugin-loader": "~1.1.0"
+        "@deepseek-ai/cordis": "^4.0.2",
+        "@deepseek-ai/cordis-plugin-loader": "^1.0.3"
       }
     },
     "node_modules/@deepseek-ai/cordis-plugin-loader": {
-      "version": "1.1.0",
-      "resolved": "https://registry.npmjs.org/@deepseek-ai/cordis-plugin-loader/-/cordis-plugin-loader-1.1.0.tgz",
-      "integrity": "sha512-154u0LnADauDvOdQ41QtoOrRFQtvP2Ih68aYYaXzI/l7gRPwX/5MDtDDsJWeDffQA3ELn2xt3MUYsyizi+O9KA==",
+      "version": "1.0.3",
+      "resolved": "https://registry.npmjs.org/@deepseek-ai/cordis-plugin-loader/-/cordis-plugin-loader-1.0.3.tgz",
+      "integrity": "sha512-YNcHiH7TRFrgnRbQU7qdS1spABUFFHg04QpB9DdboPEjgKLTFfeEAvr6Y7qll3/nGgqywDQdk1tYshqKO0p1WQ==",
       "license": "MIT",
       "dependencies": {
-        "@deepseek-ai/cosmokit": "~1.9.0",
-        "@deepseek-ai/schemastery": "~3.19.0"
+        "@deepseek-ai/cosmokit": "^1.8.3"
       },
       "peerDependencies": {
-        "@deepseek-ai/cordis": "~4.1.0",
-        "node-addon-require-builtin": "^0.1.9"
+        "@deepseek-ai/cordis": "^4.0.2",
+        "node-addon-require-builtin": "^0.1.4"
       },
       "peerDependenciesMeta": {
         "node-addon-require-builtin": {
@@ -588,21 +587,21 @@
       }
     },
     "node_modules/@deepseek-ai/cordis-plugin-timer": {
-      "version": "1.2.0",
-      "resolved": "https://registry.npmjs.org/@deepseek-ai/cordis-plugin-timer/-/cordis-plugin-timer-1.2.0.tgz",
-      "integrity": "sha512-DTFp2IcK4Xnp0BWG546fwgeKjrBcSm9a9QjCtaV5Ko9hxiB/Cg03FINSNiR7OEbeg7/s4Y7QBxgQYFVYRl9V+g==",
+      "version": "1.1.4",
+      "resolved": "https://registry.npmjs.org/@deepseek-ai/cordis-plugin-timer/-/cordis-plugin-timer-1.1.4.tgz",
+      "integrity": "sha512-GhxOiU+TF2BbNBKlV2N24zvfv2Kh7RxkFW1hjML6s+DOb+y2zomzbeC5zHIIjsc/rpRwbKpDNucPGSwkH0ChXw==",
       "license": "MIT",
       "dependencies": {
-        "@deepseek-ai/cosmokit": "~1.9.0"
+        "@deepseek-ai/cosmokit": "^1.8.3"
       },
       "peerDependencies": {
-        "@deepseek-ai/cordis": "~4.1.0"
+        "@deepseek-ai/cordis": "^4.0.2"
       }
     },
     "node_modules/@deepseek-ai/cosmokit": {
-      "version": "1.9.0",
-      "resolved": "https://registry.npmjs.org/@deepseek-ai/cosmokit/-/cosmokit-1.9.0.tgz",
-      "integrity": "sha512-5O1S53mZiJyZYcvxxD0Qv1EY7qFPSxbGyD8CbVK6gw7W9FvcXZj2YIX1ZkOqyQQ3Xt2rFkZDHJv0+V3Zmmp8CA==",
+      "version": "1.8.3",
+      "resolved": "https://registry.npmjs.org/@deepseek-ai/cosmokit/-/cosmokit-1.8.3.tgz",
+      "integrity": "sha512-qBo+ronVM6Eu2WNVJXi8JcMiqZ19T9BRIpV+5qJUFPXjGH/Z0QKcQMC/IZJ7L394YTOtJgcovbk9qP0w2GsBXQ==",
       "license": "MIT"
     },
     "node_modules/@deepseek-ai/dsh": {
@@ -4231,12 +4230,12 @@
       }
     },
     "node_modules/@deepseek-ai/schemastery": {
-      "version": "3.19.0",
-      "resolved": "https://registry.npmjs.org/@deepseek-ai/schemastery/-/schemastery-3.19.0.tgz",
-      "integrity": "sha512-bDXoYQa7ghAhmdYD5VPlzKxEzJV/aKkz5l4V5h1u06z8GAPN1ROewSjvR9WiXhpa52E9fng8lpH5QdCRIQgnyQ==",
+      "version": "3.18.2",
+      "resolved": "https://registry.npmjs.org/@deepseek-ai/schemastery/-/schemastery-3.18.2.tgz",
+      "integrity": "sha512-njDtZsznjYxok7KLLlHOPyuv2efdWVbSflAHgztSfbMsg+CVraEoRe2DjOCgClYv3ZCSm7WXoaUkbB/+RY7tWQ==",
       "license": "MIT",
       "dependencies": {
-        "@deepseek-ai/cosmokit": "~1.9.0",
+        "@deepseek-ai/cosmokit": "^1.8.3",
         "@standard-schema/spec": "^1.1.0"
       }
     },

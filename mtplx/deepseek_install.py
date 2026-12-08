@@ -31,9 +31,33 @@ def executable(root: Path) -> Path:
     return runtime_directory(root) / HARNESS_BIN
 
 
+def has_broken_workspace_preset(binary: str | Path) -> bool:
+    """The npm harness 0.1.2-rc.1 reads a service-owner field removed in Cordis 4.1.0."""
+    entry = Path(binary).resolve()
+    package = entry.parent.parent
+    if entry.name != "bin.js" or package.parts[-2:] != ("@deepseek-ai", "dsh"):
+        return False
+    try:
+        if json.loads((package / "package.json").read_bytes())["version"] != "0.1.2-rc.1":
+            return False
+        # npm can nest this dependency inside dsh or hoist it beside dsh.
+        for scope in (package / "node_modules/@deepseek-ai", package.parent):
+            manifest = scope / "cordis/package.json"
+            if manifest.is_file():
+                return json.loads(manifest.read_bytes())["version"] == "4.1.0"
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return False
+
+
 def installed(root: Path) -> bool:
     runtime = runtime_directory(root)
-    return os.access(runtime / "node/bin/node", os.X_OK) and os.access(runtime / HARNESS_BIN, os.X_OK)
+    binary = runtime / HARNESS_BIN
+    return (
+        os.access(runtime / "node/bin/node", os.X_OK)
+        and os.access(binary, os.X_OK)
+        and not has_broken_workspace_preset(binary)
+    )
 
 
 def _install_node(stage: Path) -> Path:

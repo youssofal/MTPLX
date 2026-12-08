@@ -411,3 +411,33 @@ def test_existing_harness_keeps_its_own_node(monkeypatch, tmp_path):
     monkeypatch.setattr(shutil, "which", lambda _: "/custom/bin/dsh")
     assert dh.ensure_executable() == "/custom/bin/dsh"
     assert "PATH" not in dh.launch_env(api_key=None)
+
+
+def test_workspace_preset_rejects_broken_npm_pair_and_uses_the_repaired_copy(monkeypatch, tmp_path):
+    from mtplx import deepseek_install as installer
+
+    private = installer.runtime_directory(tmp_path)
+    external = tmp_path / "global"
+    for prefix in (external, private):
+        scope = prefix / "node_modules/@deepseek-ai"
+        package = scope / "dsh"
+        (package / "lib").mkdir(parents=True)
+        entry = package / "lib/bin.js"
+        entry.touch(mode=0o755)
+        (package / "package.json").write_text('{"version":"0.1.2-rc.1"}')
+        binary = prefix / installer.HARNESS_BIN
+        binary.parent.mkdir()
+        binary.symlink_to(entry)
+        cordis = (package / "node_modules/@deepseek-ai" if prefix == external else scope) / "cordis"
+        cordis.mkdir(parents=True)
+        (cordis / "package.json").write_text('{"version":"4.1.0"}')
+    node = private / "node/bin/node"
+    node.parent.mkdir(parents=True)
+    node.touch(mode=0o755)
+    which = shutil.which
+    monkeypatch.setattr(dh, "root_dir", lambda: tmp_path)
+    monkeypatch.setattr(shutil, "which", lambda _: str(external / installer.HARNESS_BIN))
+    assert dh.resolve_executable() is None
+    (private / "node_modules/@deepseek-ai/cordis/package.json").write_text('{"version":"4.0.2"}')
+    assert dh.ensure_executable() == str(installer.executable(tmp_path))
+    assert which("dsh", path=dh.launch_env(api_key=None)["PATH"]) == str(installer.executable(tmp_path))
