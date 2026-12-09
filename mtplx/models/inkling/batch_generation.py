@@ -268,6 +268,10 @@ class _BatchSlot:
         self.dflash_ctx: Any = None
         self.dflash_calib: TreeCalib | None = None
         self.dflash2_rounds_run: int = 0
+        self.dflash2_draft_native: int = 0
+        self.dflash2_draft_total: int = 0
+        self.dflash2_verify_native: int = 0
+        self.dflash2_verify_total: int = 0
 
     @property
     def remaining(self) -> int:
@@ -471,6 +475,39 @@ class _BatchSlot:
                 else 0
             )
         )
+        dflash2_batch_stage: dict[str, Any] = {}
+        if self.dflash2_rounds_run > 0:
+            from mtplx.engine.contracts import (
+                compute_native_round_pct as _compute_native_round_pct,
+                compute_stage_native_pct as _compute_stage_native_pct,
+            )
+
+            dn = int(self.dflash2_draft_native)
+            dt = int(self.dflash2_draft_total)
+            vn = int(self.dflash2_verify_native)
+            vt = int(self.dflash2_verify_total)
+            dp = _compute_stage_native_pct(dn, dt)
+            vp = _compute_stage_native_pct(vn, vt)
+            op = _compute_native_round_pct(
+                draft_native_rounds=dn,
+                draft_total_rounds=dt,
+                verify_native_rounds=vn,
+                verify_total_rounds=vt,
+                require_draft=True,
+            )
+            dflash2_batch_stage = {
+                "executed_speculation_mode": "block-drafter",
+                "total_rounds": vt,
+                "native_rounds": min(dn, vn) if (dt > 0 and vt > 0) else 0,
+                "native_round_pct": round(op, 4) if op is not None else None,
+                "draft_native_rounds": dn,
+                "draft_total_rounds": dt,
+                "draft_native_pct": round(dp, 4) if dp is not None else None,
+                "verify_native_rounds": vn,
+                "verify_total_rounds": vt,
+                "verify_native_pct": round(vp, 4) if vp is not None else None,
+                "inkling_draft_sampling": {"drafter": "dflash2"},
+            }
         stats = GenerationStats(
             mode="mtp" if has_spec else "ar",
             generated_tokens=len(self.tokens),
@@ -513,6 +550,7 @@ class _BatchSlot:
             constraint_masked_steps=getattr(self.request.constraint, "masked_steps", 0),
             constraint_mask_time_s=getattr(self.request.constraint, "mask_time_s", 0.0),
             thinking_guard=(self.guard.summary() if self.guard is not None else {}),
+            **dflash2_batch_stage,
             **control_stats,
             **self.copy.finish(len(self.tokens)),
         )
@@ -1857,9 +1895,18 @@ def _step_batch_dflash2_round(
     # 1. Batched 5-layer DFlash2 draft forward + per-slot tree construction.
     trees: list[DraftTree] = []
     copy_spliced: list[bool] = [False] * B
+    drafter_obj = getattr(dflash2, "drafter", None)
+    draft_native_before = (
+        int(drafter_obj.draft_replay_stats().get("native_rounds", 0))
+        if drafter_obj is not None and callable(getattr(drafter_obj, "draft_replay_stats", None))
+        else 0
+    )
+    round_draft_ran = False
+    round_draft_native = False
     if w_round <= 1:
         trees = [_make_root_only_tree(a) for a in anchors]
     else:
+        round_draft_ran = True
         lattices = _draft_lattices_batch(
             dflash2,
             rt.model.embed_tokens,
@@ -1869,6 +1916,10 @@ def _step_batch_dflash2_round(
             max_positions=w_round - 1,
             use_metal=use_metal,
         )
+        if drafter_obj is not None and callable(getattr(drafter_obj, "draft_replay_stats", None)):
+            round_draft_native = (
+                int(drafter_obj.draft_replay_stats().get("native_rounds", 0)) > draft_native_before
+            )
         max_children = int(getattr(dflash2, "max_children", 4))
         for b, slot in enumerate(active):
             slot_w = 1 if slot.remaining <= 1 else w_round
@@ -1916,11 +1967,17 @@ def _step_batch_dflash2_round(
     capture_ids = tuple(
         getattr(dflash2, "capture_ids", ()) or getattr(rt.model, "capture_ids", ())
     )
+    btv_site = getattr(rt.model, "_mtplx_inkling_batch_tree_verify_site", None)
+    verify_native_before = int((getattr(btv_site, "counters", None) or {}).get("native", 0))
     logits, features, pending = batch_tree_verify_step(
         rt.model,
         trees,
         batch_cache,
         capture_ids=capture_ids,
+    )
+    btv_site_after = getattr(rt.model, "_mtplx_inkling_batch_tree_verify_site", None)
+    round_verify_native = (
+        int((getattr(btv_site_after, "counters", None) or {}).get("native", 0)) > verify_native_before
     )
     V = int(logits.shape[-1])
 
@@ -2074,6 +2131,13 @@ def _step_batch_dflash2_round(
         slot.tokens.extend(emitted)
         slot.rounds += 1
         slot.dflash2_rounds_run += 1
+        if round_draft_ran:
+            slot.dflash2_draft_total += 1
+            if round_draft_native:
+                slot.dflash2_draft_native += 1
+        slot.dflash2_verify_total += 1
+        if round_verify_native:
+            slot.dflash2_verify_native += 1
         proposed_b = max(0, trees[b].width - 1)
         slot.drafted += proposed_b
         slot.accepted += accepted_by_row[b]

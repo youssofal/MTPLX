@@ -1020,7 +1020,9 @@ class AcceptanceEmaWidthSelector:
                 self._clamped_to_block_size: bool = bool(raw_explicit > cap)
             else:
                 env_cands, env_clamped = _parse_depth_candidates_env(self.block_size)
-                if env_cands is not None and len(env_cands) >= 2:
+                if env_cands is not None and (
+                    len(env_cands) >= 2 or not adaptive_width_enabled()
+                ):
                     self.candidates = env_cands
                     self._candidate_source = "depth_candidates_env"
                     self._clamped_to_block_size = bool(env_clamped)

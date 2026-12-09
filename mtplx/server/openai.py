@@ -20865,6 +20865,10 @@ def _extract_block_draft_width_info(
     raw_counts = stats.get("verify_width_counts")
     if not isinstance(raw_counts, Mapping) and isinstance(bd_adm, Mapping):
         raw_counts = bd_adm.get("verify_width_counts")
+    if not isinstance(raw_counts, Mapping):
+        inkling_ds = stats.get("inkling_draft_sampling")
+        if isinstance(inkling_ds, Mapping) and isinstance(inkling_ds.get("tree_widths"), Mapping):
+            raw_counts = inkling_ds.get("tree_widths")
     counts: dict[str, int] = {}
     if isinstance(raw_counts, Mapping):
         for raw_w, raw_c in raw_counts.items():
@@ -33119,6 +33123,40 @@ def _compute_stage_native_metrics(
                 verify_native = max(0, int(nr.get("native") or 0))
                 for k, v in (nr.get("mlx_reasons") or {}).items():
                     _add_decline(k, v)
+        if draft_total == 0 and verify_total == 0:
+            inkling_ds = stats.get("inkling_draft_sampling")
+            if isinstance(inkling_ds, Mapping) and str(inkling_ds.get("drafter") or "").lower().startswith("dflash2"):
+                dr_req = inkling_ds.get("draft_replay")
+                if isinstance(dr_req, Mapping):
+                    dn_i = max(0, int(dr_req.get("native_rounds") or 0))
+                    dt_i = max(
+                        dn_i,
+                        int(dr_req.get("total_rounds") or 0)
+                        or (
+                            dn_i
+                            + max(0, int(dr_req.get("mlx_rounds") or 0))
+                            + max(0, int(dr_req.get("eager_rounds") or 0))
+                        ),
+                    )
+                    draft_native = dn_i
+                    draft_total = dt_i
+                fv_req = inkling_ds.get("fast_verify_request")
+                if isinstance(fv_req, Mapping):
+                    vn_i = max(0, int(fv_req.get("native_rounds") or 0)) + max(
+                        0, int(fv_req.get("w1_native_rounds") or 0)
+                    )
+                    vt_i = max(
+                        vn_i,
+                        int(fv_req.get("total_rounds") or 0)
+                        or (
+                            vn_i
+                            + max(0, int(fv_req.get("mlx_replay_rounds") or 0))
+                            + max(0, int(fv_req.get("fast_rounds") or 0))
+                            + max(0, int(fv_req.get("reference_rounds") or 0))
+                        ),
+                    )
+                    verify_native = vn_i
+                    verify_total = vt_i
         if isinstance(stats.get("decline_counters"), Mapping):
             for k, v in stats["decline_counters"].items():
                 _add_decline(k, v)

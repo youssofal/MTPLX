@@ -15056,6 +15056,28 @@ def _maybe_generate_block_draft(
         prompt_gdn_boundaries.append(record)
         _retain_boundary_sink(prompt_gdn_boundaries)
 
+    def _snapshot_and_eval_untrimmable(cache_obj: list[Any]) -> Any:
+        # Materialize cloned recurrent leaves immediately so unevaluated
+        # ``value + 0`` graph nodes never pin live GDN buffers as non-donatable
+        # (prevents Round-1 ``state_shared`` refusals on fresh requests).
+        snap = snapshot_untrimmable_cache(cache_obj)
+        leaves: list[mx.array] = []
+
+        def _collect(node: Any) -> None:
+            if isinstance(node, mx.array):
+                leaves.append(node)
+            elif isinstance(node, (list, tuple)):
+                for item in node:
+                    _collect(item)
+            elif isinstance(node, dict):
+                for item in node.values():
+                    _collect(item)
+
+        _collect(getattr(snap, "states", None))
+        if leaves:
+            mx.eval(*leaves)
+        return snap
+
     def _on_prompt_prefilled(prompt_cache: list[Any], prompt_last_logits: mx.array) -> None:
         nonlocal prompt_snapshot_stored
         if not want_prompt_prefill_hook:
@@ -15099,7 +15121,7 @@ def _maybe_generate_block_draft(
                 else:
                     if has_recurrent:
                         _record_prompt_end_boundary(
-                            (len(prompt_ids), snapshot_untrimmable_cache(prompt_cache), None)
+                            (len(prompt_ids), _snapshot_and_eval_untrimmable(prompt_cache), None)
                         )
                     bank_fields = {
                         "keep_live_ref": False,
@@ -15134,7 +15156,7 @@ def _maybe_generate_block_draft(
             try:
                 if not any(int(r[0]) == len(prompt_ids) for r in prompt_gdn_boundaries):
                     _record_prompt_end_boundary(
-                        (len(prompt_ids), snapshot_untrimmable_cache(prompt_cache), None)
+                        (len(prompt_ids), _snapshot_and_eval_untrimmable(prompt_cache), None)
                     )
             except Exception:
                 pass

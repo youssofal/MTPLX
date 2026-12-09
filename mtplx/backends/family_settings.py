@@ -1309,10 +1309,13 @@ def smode_env_stamp(
         stamp["MTPLX_BLOCK_DRAFTER_PREFILL_CAPTURE_SKIP"] = "0"
     if not _env_explicit_off(source, "MTPLX_BLOCK_DRAFTER_BATCHED_ACCEPT"):
         stamp["MTPLX_BLOCK_DRAFTER_BATCHED_ACCEPT"] = "1"
-    if fam == "qwen4_moe" and not str(source.get("MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES") or "").strip():
-        # Founder launch pin: keep S-Mode default at static M=4 until an interleaved
-        # M=4 vs M=8 vs adaptive (4,8) gate cell covers both coding and prose prompts
-        # (M=8 wins long coding +6-8%, while M=4 wins 4K/16K prose +4-14%).
+    if (
+        fam in {"qwen4_moe", "qwen3_8"}
+        and not str(source.get("MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES") or "").strip()
+    ):
+        # Keep S-Mode default at static M=4 on qwen4_moe (until interleaved M=4 vs M=8
+        # gate covers coding + prose) and dense qwen3_8 (27B dense M=8 costs ~90 ms/rd
+        # vs ~56 ms/rd at M=4 and misses small_batch_dense_verify_scope, losing -28% decode).
         stamp["MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES"] = "4"
 
     # Qwen4 QSA uses symmetric INT8 KV via MTPLX_QSA_KV_INT8 (Class C, default "auto" on

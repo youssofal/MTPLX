@@ -3080,6 +3080,29 @@ class SessionBank:
                 }
             )
             return None
+        if cache_has_recurrent:
+            # Materialize cloned recurrent leaves now (leaving trimmable lazy KV
+            # views untouched) so unevaluated ``value + 0`` graph edges never pin
+            # the live GDN buffers as non-donatable during native verify.
+            import mlx.core as _mx
+
+            rec_leaves: list[Any] = []
+
+            def _collect_rec(node: Any) -> None:
+                if isinstance(node, _mx.array):
+                    rec_leaves.append(node)
+                elif isinstance(node, (list, tuple)):
+                    for item in node:
+                        _collect_rec(item)
+                elif isinstance(node, dict):
+                    for item in node.values():
+                        _collect_rec(item)
+
+            for entry_obj, state_obj in zip(cache or (), snapshot.states):
+                if state_obj is not None and not _is_trimmable(entry_obj):
+                    _collect_rec(state_obj)
+            if rec_leaves:
+                _mx.eval(*rec_leaves)
         if (
             not keep_live_ref
             and mtp_history_snapshot is None

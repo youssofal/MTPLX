@@ -4039,6 +4039,13 @@ class FastTreeVerifier:
         self.last_route = "uninitialized"
         self.last_decline: str | None = None
         self.replay_buckets: Counter[int] = Counter()
+        self.decline_counts: Counter[str] = Counter()
+
+    def _record_decline(self, reason: str | None) -> None:
+        key = str(reason or "unknown").strip().lower().replace(" ", "_")
+        if not key.startswith("dflash2_verify_"):
+            key = f"dflash2_verify_{key}"
+        self.decline_counts[key] += 1
 
     def decline_reason(self, tree: DraftTree, cache: Sequence[Any]) -> str | None:
         if not fast_tree_verify_enabled():
@@ -4082,10 +4089,20 @@ class FastTreeVerifier:
             and self.rt.fast.decline(1, cache) is None
         ):
             ids = mx.array(tree.tokens, dtype=mx.int32)
+            engine_site.reset_route()
             logits, captures, deltas = self.rt.fast.step(ids, state)
-            self.w1_native_rounds += 1
-            self.last_route = "fast_w1_native"
-            self.last_decline = None
+            step_route = engine_site.last_route()
+            route_name = step_route.get("route")
+            if route_name == "native":
+                self.w1_native_rounds += 1
+                self.last_route = "fast_w1_native"
+                self.last_decline = None
+            else:
+                self.mlx_replay_rounds += 1
+                reason = step_route.get("reason") or route_name or "w1_mlx"
+                self.last_route = f"fast_w1_{route_name or 'mlx'}"
+                self.last_decline = str(reason)
+                self._record_decline(f"w1_{reason}")
 
             def _commit_w1(path_rows: Sequence[int]) -> None:
                 if list(path_rows) != [0]:
@@ -4215,6 +4232,7 @@ class FastTreeVerifier:
                 self.mlx_replay_rounds += 1
                 self.last_route = f"fast_replay_mlx:{reason}"
                 self.last_decline = reason
+                self._record_decline(reason)
             elif not replay.plan(geometry, family=geometry):
                 reason = replay.last_decline or "declined"
                 del inputs
@@ -4242,6 +4260,7 @@ class FastTreeVerifier:
                 self.mlx_replay_rounds += 1
                 self.last_route = f"fast_replay_mlx:{reason}"
                 self.last_decline = reason
+                self._record_decline(reason)
             else:
                 ticket = replay.begin(geometry, inputs, planned=True, started=started)
                 del inputs
@@ -4287,12 +4306,14 @@ class FastTreeVerifier:
                         self.mlx_replay_rounds += 1
                         self.last_route = f"fast_replay_mlx:{reason}"
                         self.last_decline = reason
+                        self._record_decline(reason)
                     else:
                         ticket.finish(_flatten_outputs(logits, captures, deltas))
                         reason = ticket.reason or ticket.kind
                         self.mlx_replay_rounds += 1
                         self.last_route = f"fast_replay_{ticket.kind}"
                         self.last_decline = reason if ticket.kind == "fallback" else None
+                        self._record_decline(reason)
 
             logits_out = logits[0, :rows, :] if w_pad != rows else logits[0]
             captures_out = [c[:, :rows, :] if w_pad != rows else c for c in captures]
@@ -4326,6 +4347,9 @@ class FastTreeVerifier:
         self.fast_rounds += 1
         self.last_route = "fast_metal" if metal_on else "fast_decode_state_cpu"
         self.last_decline = native_decline
+        self._record_decline(
+            native_decline or ("fast_metal" if metal_on else "cpu_decode_state")
+        )
 
         def _commit(path_rows: Sequence[int]) -> None:
             compact_tree_kv_conv_into_state(state, deltas, path_rows, use_metal=metal_on)
@@ -4371,12 +4395,14 @@ class FastTreeVerifier:
         if force_reference:
             self.last_route = "reference"
             self.last_decline = "forced_reference"
+            self._record_decline("forced_reference")
             return self.verify_reference(tree, cache, capture_ids=capture_ids)
 
         reason = self.decline_reason(tree, cache)
         if reason is not None:
             self.last_route = "reference"
             self.last_decline = reason
+            self._record_decline(reason)
             return self.verify_reference(tree, cache, capture_ids=capture_ids)
 
         if not _gpu_ready(True):
@@ -4398,6 +4424,7 @@ class FastTreeVerifier:
             "last_route": self.last_route,
             "last_decline": self.last_decline,
             "replay_buckets": dict(self.replay_buckets),
+            "decline_counts": dict(self.decline_counts),
         }
 
 

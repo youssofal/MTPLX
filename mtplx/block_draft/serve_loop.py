@@ -82,6 +82,7 @@ from .depth import (
     CausalDepthController,
     DEFAULT_BASE_M4_MS,
     DEFAULT_PER_ROW_MS,
+    _parse_depth_candidates_env,
     adaptive_width_enabled,
     causal_depth_controller_enabled,
     default_depth_candidates,
@@ -2260,6 +2261,10 @@ def _clear_shadow_refs(shadow: list[Any] | None, plan: list[tuple[int, str, int]
         else:
             for slot in range(n_leaves):
                 entry.cache[slot] = None
+        if getattr(entry, "_mtplx_verify_rows", None) is not None:
+            entry._mtplx_verify_rows = None
+        if getattr(entry, "_mtplx_verify_ple", None) is not None:
+            entry._mtplx_verify_ple = None
 
 
 def _rebind_live_cache(
@@ -2487,37 +2492,56 @@ def _resolve_deferred_gdn_specs(
     return specs if specs else None
 
 
+def _warm_deferred_gdn_tables(rt: Any, specs: list[tuple[int, Any]]) -> None:
+    """Warm deferred-GDN lookup tables once per runtime without caching donated arrays."""
+
+    warm_set = getattr(rt, _DEFERRED_ZERO_CACHE_ATTR, None)
+    if not isinstance(warm_set, set):
+        warm_set = set()
+        try:
+            setattr(rt, _DEFERRED_ZERO_CACHE_ATTR, warm_set)
+        except Exception:
+            pass
+    dtypes: set[mx.Dtype] = set()
+    gate_types: set[str] = set()
+    for _idx, gdn in specs:
+        dtypes.add(gdn.conv1d.weight.dtype)
+        gate_types.add(str(getattr(gdn, "output_gate_type", "sigmoid")))
+    if not dtypes:
+        return
+    key = (tuple(sorted(str(d) for d in dtypes)), tuple(sorted(gate_types)))
+    if key in warm_set:
+        return
+    from ..kernels import gdn_deferred_verify
+    from ..kernels.launch_cuts import COMPILED
+
+    gdn_deferred_verify.warm_tables(tuple(dtypes), (COMPILED,), tuple(gate_types))
+    gdn_deferred_verify.serving_threads()
+    warm_set.add(key)
+
+
 def _get_or_build_deferred_zero_captures(
     rt: Any,
     specs: list[tuple[int, Any]],
     *,
     prev_max: int,
 ) -> list[tuple[mx.array, mx.array, mx.array]]:
-    """Return cached static zero packed captures ``(proj, k, v)`` of width ``prev_max``."""
+    """Build fresh single-owner zero packed captures ``(proj, k, v)`` of width ``prev_max``.
 
-    cache_map = getattr(rt, _DEFERRED_ZERO_CACHE_ATTR, None)
-    if not isinstance(cache_map, dict):
-        cache_map = {}
-        try:
-            setattr(rt, _DEFERRED_ZERO_CACHE_ATTR, cache_map)
-        except Exception:
-            pass
-    key = (int(prev_max), tuple(idx for idx, _ in specs))
-    cached = cache_map.get(key)
-    if cached is not None:
-        return cached
+    Never caches the returned arrays on ``rt``: native ReplaySite programs may donate
+    ``deferred_prev_flat`` inputs in place into same-shape outputs (``alias_input``),
+    so passing persistently cached zero arrays on ``pending_keep == 0`` (round 1 or
+    after an adaptive width-switch flush) aliases outputs onto the cache and causes
+    ``state_shared`` refusals on the following round.
+    """
 
     from ..kernels import gdn_deferred_verify
-    from ..kernels.launch_cuts import COMPILED
 
+    _warm_deferred_gdn_tables(rt, specs)
     caps: list[tuple[mx.array, mx.array, mx.array]] = []
     leaves: list[mx.array] = []
-    dtypes: set[mx.Dtype] = set()
-    gate_types: set[str] = set()
     for _idx, gdn in specs:
         dtype = gdn.conv1d.weight.dtype
-        dtypes.add(dtype)
-        gate_types.add(str(getattr(gdn, "output_gate_type", "sigmoid")))
         cap = gdn_deferred_verify.empty_packed_capture(
             int(prev_max),
             hv=int(gdn.num_v_heads),
@@ -2529,12 +2553,8 @@ def _get_or_build_deferred_zero_captures(
         t3 = (cap.proj, cap.k, cap.v)
         caps.append(t3)
         leaves.extend(t3)
-    if dtypes:
-        gdn_deferred_verify.warm_tables(tuple(dtypes), (COMPILED,), tuple(gate_types))
-        gdn_deferred_verify.serving_threads()
     if leaves:
         mx.eval(*leaves)
-    cache_map[key] = caps
     return caps
 
 
@@ -3845,33 +3865,49 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         if self._rope_delta_arr is not None:
             stamp_rope_delta(self.cache, self._rope_delta_arr)
 
-        if self.is_widened and mx.default_device() == mx.gpu:
+        if mx.default_device() == mx.gpu:
             try:
                 from ..engine import runtime as _eng_rt
 
                 eng = _eng_rt.engine()
-                qsa_entries = [
-                    e for e in self.cache if isinstance(e, TensorOffsetQSACache)
-                ]
-                if eng is not None and qsa_entries:
-                    kv_refs: list[tuple[Any, str | int, mx.array]] = []
-                    for e in qsa_entries:
-                        if getattr(e, "kv_i8", None) is not None:
-                            for attr in ("k_i8", "k_sc", "v_i8", "v_sc"):
-                                leaf = getattr(e.kv_i8, attr)
+                if eng is not None:
+                    state_refs: list[tuple[Any, str | int, mx.array]] = []
+                    for e in self.cache:
+                        if isinstance(e, TensorOffsetQSACache):
+                            if getattr(e, "kv_i8", None) is not None:
+                                for attr in ("k_i8", "k_sc", "v_i8", "v_sc"):
+                                    leaf = getattr(e.kv_i8, attr)
+                                    if isinstance(leaf, mx.array):
+                                        state_refs.append((e.kv_i8, attr, leaf))
+                            else:
+                                for slot in (0, 1):
+                                    leaf = e.kv.cache[slot]
+                                    if isinstance(leaf, mx.array):
+                                        state_refs.append((e.kv.cache, slot, leaf))
+                            off_leaf = e.kv.cache[2]
+                            if isinstance(off_leaf, mx.array):
+                                state_refs.append((e.kv.cache, 2, off_leaf))
+                            for attr in ("raw_keys", "pooled"):
+                                leaf = getattr(e, attr, None)
                                 if isinstance(leaf, mx.array):
-                                    kv_refs.append((e.kv_i8, attr, leaf))
+                                    state_refs.append((e, attr, leaf))
+                        elif isinstance(e, TensorOffsetKVCache):
+                            for slot in range(len(e.cache)):
+                                leaf = e.cache[slot]
+                                if isinstance(leaf, mx.array):
+                                    state_refs.append((e.cache, slot, leaf))
                         else:
-                            for slot in (0, 1):
-                                leaf = e.kv.cache[slot]
-                                if isinstance(leaf, mx.array):
-                                    kv_refs.append((e.kv.cache, slot, leaf))
-                    if kv_refs:
-                        kv_leaves = [leaf for _, _, leaf in kv_refs]
-                        mx.eval(*kv_leaves)
-                        descs = eng.describe(kv_leaves)
+                            raw_c = getattr(e, "cache", None)
+                            if isinstance(raw_c, list) and not hasattr(e, "block_size"):
+                                for slot, leaf in enumerate(raw_c):
+                                    if isinstance(leaf, mx.array):
+                                        state_refs.append((raw_c, slot, leaf))
+                    if state_refs:
+                        leaves_check = [leaf for _, _, leaf in state_refs]
+                        mx.eval(*leaves_check)
+                        descs = eng.describe(leaves_check)
                         to_eval: list[mx.array] = []
-                        for (owner, key, leaf), d in zip(kv_refs, descs):
+                        for (owner, key, leaf), d in zip(state_refs, descs):
                             if d.offset != 0 or not (d.flags & 2):
                                 fresh = private_copy(leaf)
                                 if isinstance(key, str):
@@ -3935,11 +3971,9 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             specs = _resolve_deferred_gdn_specs(self.inner, plan, self.cache)
             if specs:
                 self._deferred_gdn_specs = specs
-                zero_caps = _get_or_build_deferred_zero_captures(
-                    self.rt, specs, prev_max=self.block_size
-                )
-                self._deferred_zero_captures = zero_caps
-                self._deferred_prev_captures = list(zero_caps)
+                _warm_deferred_gdn_tables(self.rt, specs)
+                self._deferred_zero_captures = []
+                self._deferred_prev_captures = []
                 self._deferred_keep_arrays = _get_or_build_deferred_keep_arrays(
                     self.rt, self.block_size
                 )
@@ -3986,35 +4020,19 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                             ple_ok = False
                             break
                     if ple_ok and ple_specs:
-                        ple_zeros = [
-                            (
-                                mx.zeros((1, int(self.block_size), c_dim), dtype=c_dt),
-                                mx.zeros((1, int(self.block_size)), dtype=mx.int64),
-                            )
-                            for _idx, _cl, _nc, c_dim, c_dt in ple_specs
-                        ]
-                        mx.eval(*[arr for pair in ple_zeros for arr in pair])
                         self._deferred_ple_specs = ple_specs
-                        self._deferred_ple_zero_captures = ple_zeros
-                        self._deferred_ple_zero_captures_by_width = {
-                            int(self.block_size): ple_zeros
-                        }
-                        self._deferred_ple_prev_captures = list(ple_zeros)
+                        self._deferred_ple_zero_captures = []
+                        self._deferred_ple_zero_captures_by_width = {}
+                        self._deferred_ple_prev_captures = []
                         self._deferred_ple_enabled = True
 
     def _deferred_zeros_for_width(self, width: int) -> list[tuple[mx.array, mx.array, mx.array]]:
-        w = int(width)
-        if w == int(self.block_size) and self._deferred_zero_captures:
-            return self._deferred_zero_captures
         return _get_or_build_deferred_zero_captures(
-            self.rt, self._deferred_gdn_specs, prev_max=w
+            self.rt, self._deferred_gdn_specs, prev_max=int(width)
         )
 
     def _deferred_ple_zeros_for_width(self, width: int) -> list[tuple[mx.array, mx.array]]:
         w = int(width)
-        cached = self._deferred_ple_zero_captures_by_width.get(w)
-        if cached is not None:
-            return cached
         ple_zeros = [
             (
                 mx.zeros((1, w, c_dim), dtype=c_dt),
@@ -4024,7 +4042,6 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         ]
         if ple_zeros:
             mx.eval(*[arr for pair in ple_zeros for arr in pair])
-        self._deferred_ple_zero_captures_by_width[w] = ple_zeros
         return ple_zeros
 
     @staticmethod
@@ -4461,12 +4478,11 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                         captures_flat.extend(ple_rows)
                     schema.append((idx, has_ple and not use_deferred_ple))
                 if ple_specs:
-                    cur_ids64 = input_ids.astype(mx.int64)
                     for p_idx, clen, _nctx, _cdim, _cdt in ple_specs:
                         p_entry = shadow[p_idx]
                         cur_rows = p_entry.cache[2][:, clen - int(width) : clen, :]
                         captures_flat.append(cur_rows)
-                        captures_flat.append(cur_ids64)
+                        captures_flat.append(input_ids.astype(mx.int64))
                         comm_conv, comm_ng = ple_committed[p_idx]
                         p_entry.cache[2] = comm_conv
                         p_entry.cache[3] = comm_ng
@@ -4802,12 +4818,11 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     captures_flat.extend(ple_rows)
                 schema.append((idx, has_ple and not use_deferred_ple))
             if ple_specs:
-                cur_ids64 = verify_block_ids.astype(mx.int64)
                 for p_idx, clen, _nctx, _cdim, _cdt in ple_specs:
                     p_entry = shadow[p_idx]
                     cur_rows = p_entry.cache[2][:, clen - width : clen, :]
                     captures_flat.append(cur_rows)
-                    captures_flat.append(cur_ids64)
+                    captures_flat.append(verify_block_ids.astype(mx.int64))
                     comm_conv, comm_ng = ple_committed[p_idx]
                     p_entry.cache[2] = comm_conv
                     p_entry.cache[3] = comm_ng
@@ -5185,12 +5200,11 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     captures_flat.extend(ple_rows)
                 schema.append((idx, has_ple and not use_deferred_ple))
             if ple_specs:
-                cur_ids64 = verify_block_ids.astype(mx.int64)
                 for p_idx, clen, _nctx, _cdim, _cdt in ple_specs:
                     p_entry = shadow[p_idx]
                     cur_rows = p_entry.cache[2][:, clen - width : clen, :]
                     captures_flat.append(cur_rows)
-                    captures_flat.append(cur_ids64)
+                    captures_flat.append(verify_block_ids.astype(mx.int64))
                     comm_conv, comm_ng = ple_committed[p_idx]
                     p_entry.cache[2] = comm_conv
                     p_entry.cache[3] = comm_ng
@@ -5337,24 +5351,28 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         state_in = self._read_state_leaves()
         pending_keep = int(self._deferred_pending_keep)
         prev_keep_arr = self._deferred_keep_arrays[pending_keep]
-        zero_caps = self._deferred_zeros_for_width(width)
-        prev_caps = self._deferred_prev_captures if pending_keep > 0 else zero_caps
+        prev_caps = (
+            self._deferred_prev_captures
+            if pending_keep > 0
+            else self._deferred_zeros_for_width(width)
+        )
+        self._deferred_prev_captures = []
         deferred_prev_flat: list[mx.array] = []
         for cap3 in prev_caps:
             deferred_prev_flat.extend(cap3)
+        del prev_caps
         if use_deferred_ple:
-            zero_ple = self._deferred_ple_zeros_for_width(width)
             prev_ple = (
-                self._deferred_ple_prev_captures if pending_keep > 0 else zero_ple
+                self._deferred_ple_prev_captures
+                if pending_keep > 0
+                else self._deferred_ple_zeros_for_width(width)
             )
+            self._deferred_ple_prev_captures = []
             for pair in prev_ple:
                 deferred_prev_flat.extend(pair)
-            self._deferred_ple_prev_captures = list(zero_ple)
-            del zero_ple, prev_ple
+            del prev_ple
         self._deferred_pending_keep = 0
         self._deferred_prev_width = 0
-        self._deferred_prev_captures = list(zero_caps)
-        del zero_caps, prev_caps
 
         dirty_round: list[mx.array] = [uniforms]
         if self._dirty_commit_offsets:
@@ -5677,24 +5695,28 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         state_in = self._read_state_leaves()
         pending_keep = int(self._deferred_pending_keep)
         prev_keep_arr = self._deferred_keep_arrays[pending_keep]
-        zero_caps = self._deferred_zeros_for_width(width)
-        prev_caps = self._deferred_prev_captures if pending_keep > 0 else zero_caps
+        prev_caps = (
+            self._deferred_prev_captures
+            if pending_keep > 0
+            else self._deferred_zeros_for_width(width)
+        )
+        self._deferred_prev_captures = []
         deferred_prev_flat: list[mx.array] = []
         for cap3 in prev_caps:
             deferred_prev_flat.extend(cap3)
+        del prev_caps
         if use_deferred_ple:
-            zero_ple = self._deferred_ple_zeros_for_width(width)
             prev_ple = (
-                self._deferred_ple_prev_captures if pending_keep > 0 else zero_ple
+                self._deferred_ple_prev_captures
+                if pending_keep > 0
+                else self._deferred_ple_zeros_for_width(width)
             )
+            self._deferred_ple_prev_captures = []
             for pair in prev_ple:
                 deferred_prev_flat.extend(pair)
-            self._deferred_ple_prev_captures = list(zero_ple)
-            del zero_ple, prev_ple
+            del prev_ple
         self._deferred_pending_keep = 0
         self._deferred_prev_width = 0
-        self._deferred_prev_captures = list(zero_caps)
-        del zero_caps, prev_caps
 
         dirty_round: list[mx.array] = []
         if self._dirty_commit_offsets:
@@ -5972,9 +5994,9 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             ):
                 p_entry = self.cache[p_idx]
                 full_conv = mx.concatenate([p_entry.cache[2], prev_rows], axis=1)
-                comm_conv = full_conv[:, keep : keep + conv_len, :]
+                comm_conv = private_copy(full_conv[:, keep : keep + conv_len, :])
                 full_ng = mx.concatenate([p_entry.cache[3], prev_ids], axis=1)
-                comm_ng = full_ng[:, keep : keep + ngram_ctx]
+                comm_ng = private_copy(full_ng[:, keep : keep + ngram_ctx])
                 p_entry.cache[2] = comm_conv
                 p_entry.cache[3] = comm_ng
                 p_entry._mtplx_verify_ple = None
@@ -5984,10 +6006,10 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             mx.eval(*to_eval)
         self._deferred_pending_keep = 0
         self._deferred_prev_width = 0
-        self._deferred_prev_captures = list(self._deferred_zero_captures)
+        self._deferred_prev_captures = []
         self._pending_deferred_caps = None
         if self._deferred_ple_enabled:
-            self._deferred_ple_prev_captures = list(self._deferred_ple_zero_captures)
+            self._deferred_ple_prev_captures = []
             self._pending_deferred_ple_caps = None
         self._verify_layout_trusted = False
         self._verify_layout_gen += 1
@@ -6223,23 +6245,27 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             if use_deferred_gdn:
                 pending_keep = int(self._deferred_pending_keep)
                 prev_keep_arr = self._deferred_keep_arrays[pending_keep]
-                zero_caps = self._deferred_zeros_for_width(width)
-                prev_caps = self._deferred_prev_captures if pending_keep > 0 else zero_caps
+                prev_caps = (
+                    self._deferred_prev_captures
+                    if pending_keep > 0
+                    else self._deferred_zeros_for_width(width)
+                )
+                self._deferred_prev_captures = []
                 for cap3 in prev_caps:
                     deferred_prev_flat.extend(cap3)
+                del prev_caps
                 if use_deferred_ple:
-                    zero_ple = self._deferred_ple_zeros_for_width(width)
                     prev_ple = (
-                        self._deferred_ple_prev_captures if pending_keep > 0 else zero_ple
+                        self._deferred_ple_prev_captures
+                        if pending_keep > 0
+                        else self._deferred_ple_zeros_for_width(width)
                     )
+                    self._deferred_ple_prev_captures = []
                     for pair in prev_ple:
                         deferred_prev_flat.extend(pair)
-                    self._deferred_ple_prev_captures = list(zero_ple)
-                    del zero_ple, prev_ple
+                    del prev_ple
                 self._deferred_pending_keep = 0
                 self._deferred_prev_width = 0
-                self._deferred_prev_captures = list(zero_caps)
-                del zero_caps, prev_caps
 
             cap_sig = self._cache_capacity_signature(width=int(width))
             family = (
@@ -6795,6 +6821,12 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             if deferred_this_round:
                 if self._pending_deferred_caps is None:
                     raise RuntimeError("deferred GDN commit missing captured rows")
+                for idx, _gdn in self._deferred_gdn_specs:
+                    entry = self.cache[idx]
+                    if getattr(entry, "_mtplx_verify_rows", None) is not None:
+                        entry._mtplx_verify_rows = None
+                    if getattr(entry, "_mtplx_verify_ple", None) is not None:
+                        entry._mtplx_verify_ple = None
                 self._deferred_prev_captures = self._pending_deferred_caps
                 self._deferred_prev_width = verified
                 self._deferred_pending_keep = keep
@@ -7613,13 +7645,27 @@ def generate_block_draft(
         else None
     )
     # Lossless greedy stays fixed M=block_size (Class A bit-identical to M=1 AR)
-    # unless MTPLX_BLOCK_DRAFT_WIDTH or MTPLX_BLOCK_DRAFT_ADAPTIVE_WIDTH overrides.
-    # S-Mode (greedy + sampled) and Lossless sampled use adaptive verify depth
-    # (M=4..12, clamped to block_size) across ALL context lengths.
+    # unless MTPLX_BLOCK_DRAFT_WIDTH, MTPLX_BLOCK_DRAFT_ADAPTIVE_WIDTH, or
+    # MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES overrides.
+    # Dense (non-widened) S-Mode defaults to M=4 when depth candidates are unset
+    # so 27B-class models avoid ~90 ms/rd fixed M=8 and engage small_batch_dense_verify_scope.
+    parsed_env_cands, _ = _parse_depth_candidates_env(int(spec.block_size))
+    env_depth_cands_on = parsed_env_cands is not None and int(spec.block_size) >= 4
+    dense_smode_default_m4 = bool(
+        explicit_draft_width is None
+        and not adaptive_width_on
+        and parsed_env_cands is None
+        and not adapter.is_widened
+        and smode_session is not None
+        and int(spec.block_size) >= 6
+        and _env_flag(_DYNAMIC_WIDTH_ENV, default=True)
+    )
     dynamic_width_on = (
         explicit_draft_width is None
         and (
             (adaptive_width_on and int(spec.block_size) >= 4)
+            or env_depth_cands_on
+            or dense_smode_default_m4
             or (
                 int(spec.block_size) >= 6
                 and adapter.is_widened
@@ -7627,6 +7673,16 @@ def generate_block_draft(
                 and _env_flag(_DYNAMIC_WIDTH_ENV, default=True)
             )
         )
+    )
+    prior_base_m4_ms = (
+        (DEFAULT_BASE_M4_MS if smode_session is not None else 16.0)
+        if adapter.is_widened
+        else 56.0
+    )
+    prior_per_row_ms = (
+        (DEFAULT_PER_ROW_MS if smode_session is not None else 0.90)
+        if adapter.is_widened
+        else 8.5
     )
     depth_ctrl: CausalDepthController | None = None
     ema_width_sel: AcceptanceEmaWidthSelector | None = None
@@ -7636,12 +7692,13 @@ def generate_block_draft(
             mode_tag="smode" if smode_session is not None else "lossless",
             block_size=int(spec.block_size),
             greedy=draft_sampler.greedy,
-            base_m4_ms=DEFAULT_BASE_M4_MS if smode_session is not None else 16.0,
-            per_row_ms=DEFAULT_PER_ROW_MS if smode_session is not None else 0.90,
+            base_m4_ms=prior_base_m4_ms,
+            per_row_ms=prior_per_row_ms,
         )
         depth_ctrl = CausalDepthController(
             shared_stats,
             block_size=int(spec.block_size),
+            candidates=(4,) if dense_smode_default_m4 else None,
             fused_round=can_fused_round,
         )
         if (
@@ -7656,11 +7713,14 @@ def generate_block_draft(
             depth_ctrl._anchor_dwell_rounds = max(
                 0, int(depth_ctrl._min_dwell_rounds) - 4
             )
-    elif adaptive_width_on and dynamic_width_on:
+    elif dynamic_width_on and (
+        adaptive_width_on or env_depth_cands_on or dense_smode_default_m4
+    ):
         ema_width_sel = AcceptanceEmaWidthSelector(
             block_size=int(spec.block_size),
-            base_m4_ms=DEFAULT_BASE_M4_MS if smode_session is not None else 16.0,
-            per_row_ms=DEFAULT_PER_ROW_MS if smode_session is not None else 0.90,
+            candidates=(4,) if dense_smode_default_m4 else None,
+            base_m4_ms=prior_base_m4_ms,
+            per_row_ms=prior_per_row_ms,
         )
     width_ema_key = ("smode" if smode_session is not None else "lossless", ctx_bucket)
     width_ema_store = getattr(rt, _WIDTH_EMA_ATTR, None)
@@ -8480,6 +8540,7 @@ def generate_block_draft(
                         _const_nf_w = bool(
                             explicit_draft_width is not None
                             or (depth_ctrl is not None and len(depth_ctrl.candidates) == 1)
+                            or (ema_width_sel is not None and len(ema_width_sel.candidates) == 1)
                             or (
                                 depth_ctrl is None
                                 and ema_width_sel is None
@@ -9083,14 +9144,16 @@ def generate_block_draft(
                         elif dynamic_width_on and step.route == "native" and not used_root_lookup:
                             ver_ms = dt_ver * 1000.0
                             fixed_ms = (dt_prop + dt_com) * 1000.0
-                            if verify_width == 4 and 4.0 <= ver_ms <= 30.0:
+                            ver_max_4 = 30.0 if adapter.is_widened else 250.0
+                            ver_max_8 = 40.0 if adapter.is_widened else 300.0
+                            if verify_width == 4 and 4.0 <= ver_ms <= ver_max_4:
                                 width_ema["v4"] = 0.85 * float(width_ema.get("v4", 12.7)) + 0.15 * ver_ms
                                 width_ema["v4_seen"] = True
                                 if causal_drafter and 0.3 <= fixed_ms <= 15.0:
                                     width_ema["p4"] = (
                                         0.85 * float(width_ema.get("p4", 1.80)) + 0.15 * fixed_ms
                                     )
-                            elif verify_width == 8 and 6.0 <= ver_ms <= 40.0:
+                            elif verify_width == 8 and 6.0 <= ver_ms <= ver_max_8:
                                 width_ema["v8"] = 0.85 * float(width_ema.get("v8", 14.3)) + 0.15 * ver_ms
                                 if 0.5 <= fixed_ms <= 15.0:
                                     width_ema["p8"] = (

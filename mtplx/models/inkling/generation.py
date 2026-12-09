@@ -64,9 +64,150 @@ from .batch_generation import (
 )
 
 
+from collections.abc import Mapping
+from mtplx.engine.contracts import (
+    compute_native_round_pct as _compute_native_round_pct,
+    compute_stage_native_pct as _compute_stage_native_pct,
+)
+
 # Minimum populated DFlash2 sidecar rows required after a prefix restore (when total prompt
 # length reaches this threshold) before routing decode through DFlash2 instead of the bundled drafter.
 MIN_DFLASH2_RESTORED_CTX = 64
+
+
+def _snapshot_dflash2_counter_dict(src: Mapping[str, object] | None) -> dict[str, object]:
+    if not isinstance(src, Mapping):
+        return {}
+    out = dict(src)
+    decl = src.get("decline_counts")
+    out["decline_counts"] = dict(decl) if isinstance(decl, Mapping) else {}
+    return out
+
+
+def _dflash2_stage_metrics_from_delta(
+    draft_before: Mapping[str, object] | None,
+    draft_after: Mapping[str, object] | None,
+    verify_before: Mapping[str, object] | None,
+    verify_after: Mapping[str, object] | None,
+    *,
+    fallback_rounds: int = 0,
+) -> tuple[dict[str, object], dict[str, object], dict[str, object]]:
+    """Compute honest per-request Inkling DFlash2 stage native metrics and decline counters."""
+    db = draft_before if isinstance(draft_before, Mapping) else {}
+    da = draft_after if isinstance(draft_after, Mapping) else {}
+    vb = verify_before if isinstance(verify_before, Mapping) else {}
+    va = verify_after if isinstance(verify_after, Mapping) else {}
+
+    def _delta(after: Mapping[str, object], before: Mapping[str, object], key: str) -> int:
+        return max(0, int(after.get(key) or 0) - int(before.get(key) or 0))
+
+    draft_native = _delta(da, db, "native_rounds")
+    draft_mlx = _delta(da, db, "mlx_rounds")
+    draft_eager = _delta(da, db, "eager_rounds")
+    draft_total = draft_native + draft_mlx + draft_eager
+
+    verify_dflash_native = _delta(va, vb, "native_rounds")
+    verify_w1_native = _delta(va, vb, "w1_native_rounds")
+    verify_native = verify_dflash_native + verify_w1_native
+    verify_mlx = _delta(va, vb, "mlx_replay_rounds")
+    verify_fast = _delta(va, vb, "fast_rounds")
+    verify_ref = _delta(va, vb, "reference_rounds")
+    verify_total = verify_native + verify_mlx + verify_fast + verify_ref
+    if verify_total == 0 and int(fallback_rounds) > 0:
+        verify_total = int(fallback_rounds)
+
+    declines: dict[str, int] = {}
+
+    def _merge_decline_delta(
+        after: Mapping[str, object],
+        before: Mapping[str, object],
+        non_native_total: int,
+        fallback_key: str,
+    ) -> None:
+        a_dec = after.get("decline_counts") if isinstance(after.get("decline_counts"), Mapping) else {}
+        b_dec = before.get("decline_counts") if isinstance(before.get("decline_counts"), Mapping) else {}
+        attributed = 0
+        for rk, rv in a_dec.items():
+            diff = max(0, int(rv or 0) - int(b_dec.get(rk, 0) or 0))
+            if diff > 0:
+                key = str(rk)
+                declines[key] = declines.get(key, 0) + diff
+                attributed += diff
+        rem = non_native_total - attributed
+        if rem > 0:
+            declines[fallback_key] = declines.get(fallback_key, 0) + rem
+
+    _merge_decline_delta(da, db, draft_mlx + draft_eager, "dflash2_draft_non_native")
+    _merge_decline_delta(
+        va, vb, verify_mlx + verify_fast + verify_ref, "dflash2_verify_non_native"
+    )
+    declines = dict(sorted(declines.items()))
+    top_decline = max(declines, key=lambda k: declines[k]) if declines else None
+
+    raw_draft_pct = _compute_stage_native_pct(draft_native, draft_total)
+    raw_verify_pct = _compute_stage_native_pct(verify_native, verify_total)
+    raw_overall_pct = _compute_native_round_pct(
+        draft_native_rounds=draft_native,
+        draft_total_rounds=draft_total,
+        verify_native_rounds=verify_native,
+        verify_total_rounds=verify_total,
+        require_draft=True,
+    )
+    draft_pct = round(raw_draft_pct, 4) if raw_draft_pct is not None else None
+    verify_pct = round(raw_verify_pct, 4) if raw_verify_pct is not None else None
+    overall_pct = round(raw_overall_pct, 4) if raw_overall_pct is not None else None
+
+    native_rounds = (
+        min(draft_native, verify_native)
+        if (draft_total > 0 and verify_total > 0)
+        else 0
+    )
+    stage_kwargs: dict[str, object] = {
+        "executed_speculation_mode": "block-drafter",
+        "total_rounds": verify_total,
+        "native_rounds": native_rounds,
+        "native_round_pct": overall_pct,
+        "draft_native_rounds": draft_native,
+        "draft_total_rounds": draft_total,
+        "draft_native_pct": draft_pct,
+        "verify_native_rounds": verify_native,
+        "verify_total_rounds": verify_total,
+        "verify_native_pct": verify_pct,
+        "decline_counters": declines,
+        "round_decline_counters": dict(declines),
+        "top_decline_reason": top_decline,
+        "v3_runtime_receipt": {
+            "executed_speculation_mode": "block-drafter",
+            "draft_native_rounds": draft_native,
+            "draft_total_rounds": draft_total,
+            "draft_native_pct": draft_pct,
+            "verify_native_rounds": verify_native,
+            "verify_total_rounds": verify_total,
+            "verify_native_pct": verify_pct,
+            "native_round_pct": overall_pct,
+            "decline_counters": dict(declines),
+            "top_decline_reason": top_decline,
+        },
+    }
+    draft_replay_delta: dict[str, object] = {
+        "native_rounds": draft_native,
+        "mlx_rounds": draft_mlx,
+        "eager_rounds": draft_eager,
+        "total_rounds": draft_total,
+        "last_route": str(da.get("last_route") or ""),
+        "last_decline": da.get("last_decline"),
+    }
+    fast_verify_delta: dict[str, object] = {
+        "native_rounds": verify_dflash_native,
+        "w1_native_rounds": verify_w1_native,
+        "mlx_replay_rounds": verify_mlx,
+        "fast_rounds": verify_fast,
+        "reference_rounds": verify_ref,
+        "total_rounds": verify_total,
+        "last_route": str(va.get("last_route") or ""),
+        "last_decline": va.get("last_decline"),
+    }
+    return stage_kwargs, draft_replay_delta, fast_verify_delta
 
 
 def served_proposals(device_ok, draft_temperature, proposals, dspark_tokens, *, draft_config=None):
@@ -1065,6 +1206,17 @@ def _stream_body(
     _buffer_limits.decode_enter()
     pending = bool(tokens)
     boundary = Boundary(tokens, cache, len(prompt_ids))
+    dflash2_drafter = getattr(dflash2, "drafter", None) if use_dflash2 else None
+    dflash2_draft_before = (
+        _snapshot_dflash2_counter_dict(dflash2_drafter.draft_replay_stats())
+        if dflash2_drafter is not None and callable(getattr(dflash2_drafter, "draft_replay_stats", None))
+        else {}
+    )
+    dflash2_verify_before = (
+        _snapshot_dflash2_counter_dict(dflash2_verifier.stats())
+        if use_dflash2 and dflash2_verifier is not None and callable(getattr(dflash2_verifier, "stats", None))
+        else {}
+    )
     with attention_phase("decode_verify"):
         if use_dflash2:
             while (
@@ -1601,6 +1753,31 @@ def _stream_body(
             prompt_gdn_boundaries=tuple(prompt.gdn_boundaries or ()),
         )
     decode_s, elapsed = perf_counter() - decode_start, perf_counter() - start
+    dflash2_stage_kwargs: dict[str, object] = {}
+    dflash2_draft_replay_delta: dict[str, object] = {}
+    dflash2_fast_verify_delta: dict[str, object] = {}
+    if use_dflash2:
+        dflash2_draft_after = (
+            _snapshot_dflash2_counter_dict(dflash2_drafter.draft_replay_stats())
+            if dflash2_drafter is not None and callable(getattr(dflash2_drafter, "draft_replay_stats", None))
+            else {}
+        )
+        dflash2_verify_after = (
+            _snapshot_dflash2_counter_dict(dflash2_verifier.stats())
+            if dflash2_verifier is not None and callable(getattr(dflash2_verifier, "stats", None))
+            else {}
+        )
+        (
+            dflash2_stage_kwargs,
+            dflash2_draft_replay_delta,
+            dflash2_fast_verify_delta,
+        ) = _dflash2_stage_metrics_from_delta(
+            dflash2_draft_before,
+            dflash2_draft_after,
+            dflash2_verify_before,
+            dflash2_verify_after,
+            fallback_rounds=rounds,
+        )
     stats = GenerationStats(
         mode="mtp",
         generated_tokens=len(tokens),
@@ -1660,6 +1837,8 @@ def _stream_body(
                 "tree_widths": dict(Counter(tree_widths)),
                 "copy_spliced_rounds": copy_spliced_rounds,
                 "fast_verify": dflash2_verifier.stats() if dflash2_verifier is not None else {},
+                "fast_verify_request": dflash2_fast_verify_delta,
+                "draft_replay": dflash2_draft_replay_delta,
                 "v3_toggles": {
                     **v3_toggle_state(),
                     "v3_grammar_rounds": v3_grammar_rounds,
@@ -1700,6 +1879,7 @@ def _stream_body(
         constraint_masked_steps=getattr(constraint, "masked_steps", 0),
         constraint_mask_time_s=getattr(constraint, "mask_time_s", 0.0),
         thinking_guard=(guard.summary() if guard is not None else {}),
+        **dflash2_stage_kwargs,
         **control_stats,
         **copy.finish(len(tokens)),
     )

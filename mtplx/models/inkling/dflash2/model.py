@@ -1567,6 +1567,7 @@ class DFlash2Drafter(nn.Module):
         object.__setattr__(self, "_draft_replay_eager_rounds", 0)
         object.__setattr__(self, "_draft_replay_last_route", "")
         object.__setattr__(self, "_draft_replay_last_decline", None)
+        object.__setattr__(self, "_draft_replay_declines", {})
 
     def draft_head(self, target_unembed: mx.array | AffineWeight) -> mx.array | AffineWeight:
         """Return the active draft vocabulary head (Q8 draft_unembed when engaged, else target)."""
@@ -1718,6 +1719,16 @@ class DFlash2Drafter(nn.Module):
             logits = mx.tanh(logits / cap) * cap
         return logits
 
+    def _record_draft_decline(self, reason: str | None) -> None:
+        key = str(reason or "unknown").strip().lower().replace(" ", "_")
+        if not key.startswith("dflash2_draft_"):
+            key = f"dflash2_draft_{key}"
+        counts = getattr(self, "_draft_replay_declines", None)
+        if not isinstance(counts, dict):
+            counts = {}
+            object.__setattr__(self, "_draft_replay_declines", counts)
+        counts[key] = int(counts.get(key, 0)) + 1
+
     def draft_replay_stats(self) -> dict[str, Any]:
         """Return native ReplaySite telemetry for ``DFlash2Drafter.draft_lattice``."""
         return {
@@ -1727,6 +1738,7 @@ class DFlash2Drafter(nn.Module):
             "eager_rounds": int(getattr(self, "_draft_replay_eager_rounds", 0)),
             "last_route": str(getattr(self, "_draft_replay_last_route", "")),
             "last_decline": getattr(self, "_draft_replay_last_decline", None),
+            "decline_counts": dict(getattr(self, "_draft_replay_declines", {}) or {}),
         }
 
     def _draft_forward_body(
@@ -1910,6 +1922,7 @@ class DFlash2Drafter(nn.Module):
                     )
                     object.__setattr__(self, "_draft_replay_last_route", f"draft_replay_mlx:{reason}")
                     object.__setattr__(self, "_draft_replay_last_decline", reason)
+                    self._record_draft_decline(reason)
                 else:
                     ticket = replay.begin(geometry, inputs, planned=True, started=started)
                     del inputs
@@ -1953,6 +1966,7 @@ class DFlash2Drafter(nn.Module):
                             "_draft_replay_last_decline",
                             reason if ticket.kind == "fallback" else None,
                         )
+                        self._record_draft_decline(reason)
                 c_out, u_out, all_scores = outputs[0], outputs[1], outputs[2]
                 m_out, k_out = int(c_out.shape[0]), int(c_out.shape[1])
                 scores0_out = all_scores[0]
@@ -1975,6 +1989,7 @@ class DFlash2Drafter(nn.Module):
         )
         object.__setattr__(self, "_draft_replay_last_route", "draft_eager")
         object.__setattr__(self, "_draft_replay_last_decline", replay_decline)
+        self._record_draft_decline(replay_decline)
 
         noise_embeds = embed_fn(block_ids)
         blk_hidden = self.forward_block(
