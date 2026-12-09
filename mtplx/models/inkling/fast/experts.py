@@ -2996,17 +2996,41 @@ def panel_v2_enabled() -> bool:
     return raw.strip().lower() not in ("0", "off", "false", "no")
 
 
-def panel_v2_bm(rows: int) -> int:
-    """Tile member cap BM for PANEL_V2: 4 across W = 2..32 on Apple GPUs.
+def _panel_gpu_cores() -> int:
+    try:
+        from mtplx.kernels.moe_persistent_m27 import gpu_core_count
 
-    Measured cold across all 48 real model visits on M5 Max (W = 6, 8, 12, 16, 20):
-    BM = 4 keeps all accumulators and decoded weights inside the high-occupancy
-    register tier (~535 GB/s), beating BM = 8 by -0.18 to -2.60 ms/round even at W = 20.
+        return int(gpu_core_count())
+    except Exception:
+        return 40
+
+
+def panel_v2_swap_xy(*, cores: int | None = None) -> bool:
+    """Arm-gated 80c dual-die grid axis swap (tile-major X) for PANEL_V2 SLC A/B.
+
+    Leaves ``<=40c`` Macs untouched (False). Set ``MTPLX_INKLING_EXPERT_PANEL_V2_80C_GRID=1``
+    on ``>=65c`` dual-die GPUs to place expert tiles along ``grid.x``.
     """
-    _ = rows
+    nc = _panel_gpu_cores() if cores is None else int(cores)
+    if nc < 65:
+        return False
+    raw = os.environ.get("MTPLX_INKLING_EXPERT_PANEL_V2_80C_GRID", "0").strip().lower()
+    return raw in ("1", "on", "true", "yes", "tile_x")
+
+
+def panel_v2_bm(rows: int, *, cores: int | None = None) -> int:
+    """Tile member cap BM for PANEL_V2.
+
+    Keeps ``BM = 4`` across all widths on ``<=40c`` Macs (measured fastest on M5 Max).
+    On ``>=65c`` dual-die GPUs, promotes to ``BM = 8`` for wide batched decode
+    (``rows >= 33``, cutting expert weight reloads in half while saturating 80 cores).
+    """
     raw = os.environ.get("MTPLX_INKLING_EXPERT_PANEL_V2_BM", "").strip()
     if raw in ("4", "8"):
         return int(raw)
+    nc = _panel_gpu_cores() if cores is None else int(cores)
+    if nc >= 65 and int(rows) >= 33:
+        return 8
     return 4
 
 
@@ -3038,7 +3062,7 @@ def _route_group_v2_kernel():
 
 
 @lru_cache(maxsize=None)
-def _up_swiglu_v2_kernel(fp4, xh=True, lut=False, caps=()):
+def _up_swiglu_v2_kernel(fp4, xh=True, lut=False, caps=(), swap_xy=False):
     use_xh = int(bool(fp4 and xh))
     use_lut = int(bool(fp4 and lut))
     fp4_only = lambda *names: list(names) if fp4 else []
@@ -3051,8 +3075,20 @@ def _up_swiglu_v2_kernel(fp4, xh=True, lut=False, caps=()):
         f"mtplx_inkling_panel_v2_up_swiglu_{'nvfp4' if fp4 else 'mxfp8'}"
         + ("_xh" if use_xh else "")
         + ("_lut" if use_lut else "")
+        + ("_tx" if swap_xy else "")
         + (f"_{cap_tag}" if cap_tag else "")
     )
+    src = UP_SWIGLU_V2
+    if swap_xy:
+        src = src.replace(
+            "const uint tile_idx = threadgroup_position_in_grid.y;",
+            "const uint tile_idx = threadgroup_position_in_grid.x;",
+            1,
+        ).replace(
+            "const uint mid_row = (threadgroup_position_in_grid.x * 4u + sg) * 2u + half_sg;",
+            "const uint mid_row = (threadgroup_position_in_grid.y * 4u + sg) * 2u + half_sg;",
+            1,
+        )
     return launch_limits.kernel(
         name=name,
         input_names=[
@@ -3060,7 +3096,7 @@ def _up_swiglu_v2_kernel(fp4, xh=True, lut=False, caps=()):
             *fp4_only("row_outer", "expert_outer"),
         ],
         output_names=["h"],
-        source=UP_SWIGLU_V2,
+        source=src,
         header=_v2_header(extra),
         ensure_row_contiguous=True,
     )
@@ -3086,7 +3122,7 @@ def _mid_quant_v2_kernel(fp4, xh=True):
 
 
 @lru_cache(maxsize=None)
-def _down_v2_kernel(fp4, xh=True, lut=False):
+def _down_v2_kernel(fp4, xh=True, lut=False, swap_xy=False):
     use_xh = int(bool(fp4 and xh))
     use_lut = int(bool(fp4 and lut))
     extra = f"#define FP4 {int(fp4)}\n#define XH {use_xh}\n#define LUT {use_lut}\n"
@@ -3094,12 +3130,24 @@ def _down_v2_kernel(fp4, xh=True, lut=False):
         f"mtplx_inkling_panel_v2_down_{'nvfp4' if fp4 else 'mxfp8'}"
         + ("_xh" if use_xh else "")
         + ("_lut" if use_lut else "")
+        + ("_tx" if swap_xy else "")
     )
+    src = DOWN_V2
+    if swap_xy:
+        src = src.replace(
+            "const uint tile_idx = threadgroup_position_in_grid.y;",
+            "const uint tile_idx = threadgroup_position_in_grid.x;",
+            1,
+        ).replace(
+            "const uint row0 = (threadgroup_position_in_grid.x * 4u + sg) * 4u + half_sg * 2u;",
+            "const uint row0 = (threadgroup_position_in_grid.y * 4u + sg) * 4u + half_sg * 2u;",
+            1,
+        )
     return launch_limits.kernel(
         name=name,
         input_names=["tile_exp", "tile_cnt", "tile_picks", "mid_q", "codes", "scales"],
         output_names=["raw"],
-        source=DOWN_V2,
+        source=src,
         header=_v2_header(extra),
         ensure_row_contiguous=True,
     )
@@ -3126,15 +3174,17 @@ def _panel_v2_products(block, fp4, rows, logits, values, outer, dtype=mx.bfloat1
         output_shapes=[(pairs,), (pairs,), (max_tiles,), (max_tiles,), (max_tiles * bm,)],
         output_dtypes=[mx.uint32, mx.float32, mx.uint32, mx.uint32, mx.uint32],
     )
+    swap_xy = panel_v2_swap_xy()
     caps = _caps(float(block.gate_cap), float(block.up_cap))
-    (h_mid,) = _up_swiglu_v2_kernel(fp4, xh=in_xh, lut=lut, caps=caps)(
+    up_grid = (32 * max_tiles, 4 * (MIDDLE // 8), 1) if swap_xy else (32 * (MIDDLE // 8), 4 * max_tiles, 1)
+    (h_mid,) = _up_swiglu_v2_kernel(fp4, xh=in_xh, lut=lut, caps=caps, swap_xy=swap_xy)(
         inputs=[
             tile_exp, tile_cnt, tile_picks, values,
             block.gate_up.codes, block.gate_up.scales,
             *([outer, block.gate_up.outer] if fp4 else []),
         ],
         template=[("T", dtype), ("BM", bm)],
-        grid=(32 * (MIDDLE // 8), 4 * max_tiles, 1),
+        grid=up_grid,
         threadgroup=(32, 4, 1),
         output_shapes=[(pairs, MIDDLE)],
         output_dtypes=[dtype],
@@ -3149,10 +3199,11 @@ def _panel_v2_products(block, fp4, rows, logits, values, outer, dtype=mx.bfloat1
     )
     mid_q = mid_outs[0]
     mid_outer_m = mid_outs[1] if fp4 else None
-    (raw2,) = _down_v2_kernel(fp4, xh=mid_xh, lut=lut)(
+    dn_grid = (32 * max_tiles, 4 * (HIDDEN // 16), 1) if swap_xy else (32 * (HIDDEN // 16), 4 * max_tiles, 1)
+    (raw2,) = _down_v2_kernel(fp4, xh=mid_xh, lut=lut, swap_xy=swap_xy)(
         inputs=[tile_exp, tile_cnt, tile_picks, mid_q, block.down.codes, block.down.scales],
         template=[("BM", bm)],
-        grid=(32 * (HIDDEN // 16), 4 * max_tiles, 1),
+        grid=dn_grid,
         threadgroup=(32, 4, 1),
         output_shapes=[(pairs, HIDDEN)],
         output_dtypes=[mx.float32],

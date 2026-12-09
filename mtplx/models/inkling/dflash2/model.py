@@ -1547,6 +1547,7 @@ class DFlash2Drafter(nn.Module):
         self.width = config.block_size
         self.mask_token_id = config.mask_token_id
         self.target_layer_ids = config.target_layer_ids
+        self.quant_bits = quant_bits
         eff_head_bits = (
             dflash2_draft_head_bits()
             if draft_head_bits is _AUTO_DRAFT_HEAD

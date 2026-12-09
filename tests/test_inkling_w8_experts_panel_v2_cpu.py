@@ -1065,7 +1065,11 @@ def test_panel_v2_dispatch_static_grids_telemetry_and_kill_switch(monkeypatch):
         monkeypatch.setattr(
             fx,
             "_up_swiglu_v2_kernel",
-            lambda fp4, xh=True, lut=False, caps=(): _make_stub(f"up_v2_fp4{int(fp4)}_xh{int(xh)}"),
+            lambda fp4, xh=True, lut=False, caps=(), swap_xy=False: _make_stub(
+                f"up_v2_fp4{int(fp4)}_xh{int(xh)}_tx{int(swap_xy)}"
+                if swap_xy
+                else f"up_v2_fp4{int(fp4)}_xh{int(xh)}"
+            ),
         )
         monkeypatch.setattr(
             fx,
@@ -1075,7 +1079,11 @@ def test_panel_v2_dispatch_static_grids_telemetry_and_kill_switch(monkeypatch):
         monkeypatch.setattr(
             fx,
             "_down_v2_kernel",
-            lambda fp4, xh=True, lut=False: _make_stub(f"dn_v2_fp4{int(fp4)}_xh{int(xh)}"),
+            lambda fp4, xh=True, lut=False, swap_xy=False: _make_stub(
+                f"dn_v2_fp4{int(fp4)}_xh{int(xh)}_tx{int(swap_xy)}"
+                if swap_xy
+                else f"dn_v2_fp4{int(fp4)}_xh{int(xh)}"
+            ),
         )
         monkeypatch.setattr(fx, "_route_plan_kernel", lambda wide=False: _make_stub(f"legacy_route_w{int(wide)}"))
         monkeypatch.setattr(fx, "_panel_raw", lambda *a, **kw: (calls.append(("legacy_panel", {})), mx.zeros((a[6] * 8, 2304), mx.float32))[1])
@@ -1172,3 +1180,148 @@ def test_panel_v2_products_zero_host_syncs_ast():
             and node.value.id == "mx"
         ):
             raise AssertionError("Forbidden mx.eval() inside _panel_v2_products")
+
+
+def test_panel_v2_80c_bm_and_swap_xy_gating(monkeypatch):
+    """Verify <=40c Macs remain untouched while >=65c dual-die GPUs enable wide-batch BM=8
+    and env-gated swapped-XY tile-major dispatch (with offline Metal 3.1 compile check)."""
+    monkeypatch.delenv("MTPLX_INKLING_EXPERT_PANEL_V2_BM", raising=False)
+    monkeypatch.delenv("MTPLX_INKLING_EXPERT_PANEL_V2_80C_GRID", raising=False)
+
+    # <=40c stays BM=4 for all widths and never swaps XY even if env is set.
+    for rows in (2, 8, 16, 32, 33, 64):
+        assert fx.panel_v2_bm(rows, cores=40) == 4
+        assert fx.panel_v2_bm(rows, cores=16) == 4
+    monkeypatch.setenv("MTPLX_INKLING_EXPERT_PANEL_V2_80C_GRID", "1")
+    assert fx.panel_v2_swap_xy(cores=40) is False
+    assert fx.panel_v2_swap_xy(cores=64) is False
+
+    # >=65c promotes BM=8 only for wide batched decode (rows >= 33); env overrides win.
+    assert fx.panel_v2_bm(32, cores=80) == 4
+    assert fx.panel_v2_bm(33, cores=80) == 8
+    assert fx.panel_v2_bm(64, cores=80) == 8
+    monkeypatch.setenv("MTPLX_INKLING_EXPERT_PANEL_V2_BM", "4")
+    assert fx.panel_v2_bm(64, cores=80) == 4
+    monkeypatch.setenv("MTPLX_INKLING_EXPERT_PANEL_V2_BM", "8")
+    assert fx.panel_v2_bm(8, cores=40) == 8
+    monkeypatch.delenv("MTPLX_INKLING_EXPERT_PANEL_V2_BM", raising=False)
+
+    # >=65c swap_xy defaults False and enables when MTPLX_INKLING_EXPERT_PANEL_V2_80C_GRID=1.
+    monkeypatch.delenv("MTPLX_INKLING_EXPERT_PANEL_V2_80C_GRID", raising=False)
+    assert fx.panel_v2_swap_xy(cores=80) is False
+    monkeypatch.setenv("MTPLX_INKLING_EXPERT_PANEL_V2_80C_GRID", "1")
+    assert fx.panel_v2_swap_xy(cores=80) is True
+
+    # Dispatch check with swapped XY on mocked 80c GPU (zero GPU execution).
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        calls: list[tuple[str, dict]] = []
+
+        def _make_stub(tag: str):
+            def _run(**kw):
+                calls.append((tag, kw))
+                return [
+                    mx.zeros(shape, dtype=dt)
+                    for shape, dt in zip(kw["output_shapes"], kw["output_dtypes"])
+                ]
+
+            return _run
+
+        monkeypatch.setattr(fx, "_panel_gpu_cores", lambda: 80)
+        monkeypatch.setattr(fx, "_route_group_v2_kernel", lambda: _make_stub("route_v2"))
+        monkeypatch.setattr(
+            fx,
+            "_up_swiglu_v2_kernel",
+            lambda fp4, xh=True, lut=False, caps=(), swap_xy=False: _make_stub(
+                f"up_v2_tx{int(swap_xy)}"
+            ),
+        )
+        monkeypatch.setattr(
+            fx,
+            "_mid_quant_v2_kernel",
+            lambda fp4, xh=True: _make_stub("mq_v2"),
+        )
+        monkeypatch.setattr(
+            fx,
+            "_down_v2_kernel",
+            lambda fp4, xh=True, lut=False, swap_xy=False: _make_stub(
+                f"dn_v2_tx{int(swap_xy)}"
+            ),
+        )
+        blk = _dummy_block("nvfp4")
+        w = 8
+        mt = fx.panel_v2_max_tiles(w, 4)
+        fx._panel_v2_products(
+            blk,
+            True,
+            w,
+            mx.zeros((w, 128), mx.float32),
+            mx.zeros((w, 2304), mx.float16),
+            mx.ones((w,), mx.float32),
+            dtype=mx.bfloat16,
+        )
+        assert [c[0] for c in calls] == ["route_v2", "up_v2_tx1", "mq_v2", "dn_v2_tx1"]
+        assert calls[1][1]["grid"] == (32 * mt, 4 * (fx.MIDDLE // 8), 1)
+        assert calls[3][1]["grid"] == (32 * mt, 4 * (fx.HIDDEN // 16), 1)
+    finally:
+        mx.set_default_device(prev_dev)
+
+    # Offline Metal 3.1 -Wall -Werror compile check for swapped-XY UP_SWIGLU_V2 and DOWN_V2.
+    if shutil.which("xcrun") is not None:
+        preamble = "#include <metal_stdlib>\nusing namespace metal;\nusing bfloat16_t = bfloat;\n"
+        up_swapped = fx.UP_SWIGLU_V2.replace(
+            "const uint tile_idx = threadgroup_position_in_grid.y;",
+            "const uint tile_idx = threadgroup_position_in_grid.x;",
+            1,
+        ).replace(
+            "const uint mid_row = (threadgroup_position_in_grid.x * 4u + sg) * 2u + half_sg;",
+            "const uint mid_row = (threadgroup_position_in_grid.y * 4u + sg) * 2u + half_sg;",
+            1,
+        )
+        dn_swapped = fx.DOWN_V2.replace(
+            "const uint tile_idx = threadgroup_position_in_grid.y;",
+            "const uint tile_idx = threadgroup_position_in_grid.x;",
+            1,
+        ).replace(
+            "const uint row0 = (threadgroup_position_in_grid.x * 4u + sg) * 4u + half_sg * 2u;",
+            "const uint row0 = (threadgroup_position_in_grid.y * 4u + sg) * 4u + half_sg * 2u;",
+            1,
+        )
+        assert up_swapped != fx.UP_SWIGLU_V2
+        assert dn_swapped != fx.DOWN_V2
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            up_sig = """kernel void k_up_swiglu_v2_tx(
+                const device uint* tile_exp [[buffer(0)]],
+                const device uint* tile_cnt [[buffer(1)]],
+                const device uint* tile_picks [[buffer(2)]],
+                const device half* xin [[buffer(3)]],
+                const device uint* codes [[buffer(4)]],
+                const device uchar* scales [[buffer(5)]],
+                const device float* row_outer [[buffer(6)]],
+                const device float* expert_outer [[buffer(7)]],
+                device T* h [[buffer(8)]],
+                uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+                uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+                uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {
+                (void)THREADS;"""
+            up_extra = "#define FP4 1\n#define XH 1\n#define LUT 0\n#define GATE_CAP 4.0f\n#define UP_CAP 25.0f\n"
+            up_code = f"{preamble}\ntypedef bfloat16_t T; constant constexpr int BM = 8;\n{fx._v2_header(up_extra)}\n{up_sig}\n{up_swapped}\n}}\n"
+            _compile_metal31(up_code, "up_swiglu_v2_tx_bm8", td_path)
+
+            dn_sig = """kernel void k_down_v2_tx(
+                const device uint* tile_exp [[buffer(0)]],
+                const device uint* tile_cnt [[buffer(1)]],
+                const device uint* tile_picks [[buffer(2)]],
+                const device half* mid_q [[buffer(3)]],
+                const device uint* codes [[buffer(4)]],
+                const device uchar* scales [[buffer(5)]],
+                device float* raw [[buffer(6)]],
+                uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+                uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+                uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {
+                (void)THREADS;"""
+            dn_extra = "#define FP4 1\n#define XH 1\n#define LUT 0\n"
+            dn_code = f"{preamble}\nconstant constexpr int BM = 8;\n{fx._v2_header(dn_extra)}\n{dn_sig}\n{dn_swapped}\n}}\n"
+            _compile_metal31(dn_code, "down_v2_tx_bm8", td_path)

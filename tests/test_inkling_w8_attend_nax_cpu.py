@@ -1047,19 +1047,38 @@ def test_attend_nax_split_k_bands_env_switch_and_m1_m4_fallback(monkeypatch):
     assert attend_nax.window_n_splits(257) == 8
     assert attend_nax.window_n_splits(1024) == 8
 
-    assert attend_nax.global_n_splits(0) == 1
-    assert attend_nax.global_n_splits(255) == 1
-    assert attend_nax.global_n_splits(256) == 8
-    assert attend_nax.global_n_splits(2048) == 8
-    assert attend_nax.global_n_splits(4096) == 8
-    assert attend_nax.global_n_splits(4097) == 16
-    assert attend_nax.global_n_splits(8192) == 16
-    assert attend_nax.global_n_splits(8193) == 32
-    assert attend_nax.global_n_splits(16384) == 32
-    assert attend_nax.global_n_splits(32768) == 32
-    assert attend_nax.global_n_splits(32769) == 64
-    assert attend_nax.global_n_splits(150000) == 64
-    assert attend_nax.global_n_splits(200000) == 64
+    # <=40c Macs keep the original (1, 8, 16, 32, 64) split-K schedule untouched.
+    assert attend_nax.global_n_splits(0, cores=40) == 1
+    assert attend_nax.global_n_splits(255, cores=40) == 1
+    assert attend_nax.global_n_splits(256, cores=40) == 8
+    assert attend_nax.global_n_splits(2048, cores=40) == 8
+    assert attend_nax.global_n_splits(4096, cores=40) == 8
+    assert attend_nax.global_n_splits(4097, cores=40) == 16
+    assert attend_nax.global_n_splits(8192, cores=40) == 16
+    assert attend_nax.global_n_splits(8193, cores=40) == 32
+    assert attend_nax.global_n_splits(16384, cores=40) == 32
+    assert attend_nax.global_n_splits(32768, cores=40) == 32
+    assert attend_nax.global_n_splits(32769, cores=40) == 64
+    assert attend_nax.global_n_splits(150000, cores=40) == 64
+    assert attend_nax.global_n_splits(200000, cores=40) == 64
+
+    # >=65c dual-die GPUs (80c M5 Ultra) use expanded (1, 8, 32, 64, 96, 128) schedule.
+    assert attend_nax.SPLIT_BANDS_80C == (1, 8, 16, 32, 64, 96, 128)
+    assert attend_nax.global_n_splits(0, cores=80) == 1
+    assert attend_nax.global_n_splits(255, cores=80) == 1
+    assert attend_nax.global_n_splits(256, cores=80) == 8
+    assert attend_nax.global_n_splits(2048, cores=80) == 8
+    assert attend_nax.global_n_splits(2049, cores=80) == 32
+    assert attend_nax.global_n_splits(8192, cores=80) == 32
+    assert attend_nax.global_n_splits(8193, cores=80) == 64
+    assert attend_nax.global_n_splits(32768, cores=80) == 64
+    assert attend_nax.global_n_splits(32769, cores=80) == 96
+    assert attend_nax.global_n_splits(131072, cores=80) == 96
+    assert attend_nax.global_n_splits(131073, cores=80) == 128
+    assert attend_nax.global_n_splits(200000, cores=80) == 128
+    assert attend_nax.global_n_splits(16384) == attend_nax.global_n_splits(
+        16384, cores=attend_nax._gpu_core_count()
+    )
 
     # Default env ON, kill-switch OFF.
     monkeypatch.delenv(attend_nax.ENV_SWITCH, raising=False)

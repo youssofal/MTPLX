@@ -842,6 +842,12 @@ class AdaptiveTreeBudget:
         self.max_width = max(2, min(int(max_width), 32))
         self.nax = bool(nax)
         self.long_global_tiled = bool(long_global_tiled)
+        try:
+            from mtplx.kernels.moe_persistent_m27 import gpu_core_count
+
+            dual_80c = bool(self.nax and gpu_core_count() >= 65)
+        except Exception:
+            dual_80c = False
         if kv_tile_width is None:
             # 16-row NAX global KV tile width when tiled NAX global attention is active
             # (so W=6..8 and even W=12 stay inside 1 single NAX global KV pass at 16K & 150K!).
@@ -849,11 +855,14 @@ class AdaptiveTreeBudget:
         else:
             self.kv_tile_width = max(1, int(kv_tile_width))
         if draft_cost_ms is None:
-            self.draft_cost_ms = 3.5 if (self.nax and self.long_global_tiled) else 5.5
+            if dual_80c:
+                self.draft_cost_ms = 1.6
+            else:
+                self.draft_cost_ms = 3.5 if (self.nax and self.long_global_tiled) else 5.5
         else:
             self.draft_cost_ms = float(draft_cost_ms)
-        self.kv_tile_ms_per_1k = float(kv_tile_ms_per_1k)
-        self.kv_row_ms_per_1k = float(kv_row_ms_per_1k)
+        self.kv_tile_ms_per_1k = float(0.28 if (dual_80c and kv_tile_ms_per_1k == 0.55) else kv_tile_ms_per_1k)
+        self.kv_row_ms_per_1k = float(0.04 if (dual_80c and kv_row_ms_per_1k == 0.08) else kv_row_ms_per_1k)
         self.tie_margin = float(tie_margin)
         self._buckets: tuple[int, ...] = DEFAULT_TREE_BUCKETS
         self.calibrated_buckets: dict[int, float] = {}
@@ -862,7 +871,9 @@ class AdaptiveTreeBudget:
         else:
             ladder = [0.0]
             for w in range(1, 33):
-                if self.nax and self.long_global_tiled:
+                if dual_80c:
+                    cost = 10.5 if w == 1 else (11.5 + 0.72 * (w - 1))
+                elif self.nax and self.long_global_tiled:
                     # Flatter PANEL_V2 + attend_nax marginal scaling on NAX Macs.
                     cost = 18.0 if w == 1 else (18.5 + 1.35 * (w - 1))
                 elif w == 1:

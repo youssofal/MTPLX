@@ -359,6 +359,12 @@ def _maybe_attach_inkling_dflash2(
             f"Install/repair with: {install_cmd}"
         )
         print(warning, file=sys.stderr, flush=True)
+        try:
+            from .attention import _note_route
+
+            _note_route("dflash2.fallback.drafter_load_failed")
+        except Exception:
+            pass
         return None, {
             "enabled": False,
             "requested": True,
@@ -372,6 +378,12 @@ def _maybe_attach_inkling_dflash2(
         }
 
     if bridge is None:
+        try:
+            from .attention import _note_route
+
+            _note_route("dflash2.fallback.drafter_not_attached")
+        except Exception:
+            pass
         return None, {
             "enabled": False,
             "requested": True,
@@ -383,11 +395,22 @@ def _maybe_attach_inkling_dflash2(
             "install_command": install_cmd,
         }
 
+    drafter_obj = getattr(bridge, "drafter", None)
+    proj_bits = getattr(drafter_obj, "quant_bits", None)
+    head_obj = getattr(drafter_obj, "draft_unembed", None) or target_unembed
+    head_bits = getattr(head_obj, "bits", "fp16/bf16")
+    print(
+        f"[mtplx] inkling: DFlash2 drafter active ({trigger}, proj=Q{proj_bits or 'fp'}, "
+        f"head={head_bits}b, source={sidecar_dir})",
+        flush=True,
+    )
     return bridge, {
         "enabled": True,
         "requested": True,
         "selected_drafter": "dflash2",
         "reason": trigger,
+        "quant_bits": proj_bits,
+        "head_bits": head_bits,
         "source_dir": str(sidecar_dir),
         "from_hf_cache": from_hf_cache,
         "install_command": None,

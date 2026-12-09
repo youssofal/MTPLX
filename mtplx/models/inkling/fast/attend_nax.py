@@ -107,11 +107,39 @@ def window_n_splits(valid_count: int) -> int:
     return 1 if int(valid_count) <= 256 else 8
 
 
-def global_n_splits(ctx_len: int) -> int:
-    """Fixed-band NAX split-K schedule for global attention (1, 8, 16, 32, 64)."""
+SPLIT_BANDS_80C = (1, 8, 16, 32, 64, 96, 128)
+
+
+def _gpu_core_count() -> int:
+    try:
+        from mtplx.kernels.moe_persistent_m27 import gpu_core_count
+
+        return int(gpu_core_count())
+    except Exception:
+        return 40
+
+
+def global_n_splits(ctx_len: int, *, cores: int | None = None) -> int:
+    """Fixed-band NAX split-K schedule for global attention.
+
+    Keeps ``(1, 8, 16, 32, 64)`` untouched on ``<=40c`` Macs and expands to
+    ``(1, 8, 32, 64, 96, 128)`` on dual-die ``>=65c`` GPUs (80c M5 Ultra),
+    yielding 1,024 threadgroups (12.8 TGs/core) at >128K context.
+    """
     n = int(ctx_len)
     if n < 256:
         return 1
+    nc = _gpu_core_count() if cores is None else int(cores)
+    if nc >= 65:
+        if n <= 2048:
+            return 8
+        if n <= 8192:
+            return 32
+        if n <= 32768:
+            return 64
+        if n <= 131072:
+            return 96
+        return 128
     if n <= 4096:
         return 8
     if n <= 8192:

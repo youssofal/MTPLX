@@ -219,11 +219,13 @@ def dflash2_dir_has_weights(directory: str | os.PathLike[str]) -> bool:
     return False
 
 
-def dflash2_quant_bits(default: int | None = 8) -> int | None:
+def dflash2_quant_bits(default: int | None = 4) -> int | None:
     """Load-time affine quantization bit width for DFlash2 draft projections only.
 
-    Controlled by ``MTPLX_INKLING_DFLASH2_BITS``. Defaults to 8-bit group-64 so
-    draft weight reads are halved while target weights remain completely untouched.
+    Controlled by ``MTPLX_INKLING_DFLASH2_BITS`` (``4``, ``6``, ``8``, or ``off``).
+    Defaults to 4-bit group-64 (cutting 5-layer draft projection traffic from ~379 MB
+    to ~201 MB per round; ~410 MB/rd total savings paired with a native 4-bit target
+    unembed head) while keeping target model weights completely untouched.
     """
     raw = os.environ.get(DFLASH2_QUANT_BITS_ENV)
     if raw is None:
@@ -666,6 +668,17 @@ def resolve_dflash2_dir(
                 return matches[0]
 
     if allow_hf_cache:
+        flat_name = repo_id.replace("/", "--")
+        mtplx_roots = []
+        env_models = os.environ.get("MTPLX_MODELS_DIR", "").strip()
+        if env_models:
+            mtplx_roots.append(Path(env_models).expanduser())
+        mtplx_roots.append(Path.home() / ".mtplx" / "models")
+        if cache_roots is None:
+            for mroot in mtplx_roots:
+                cand = mroot / flat_name
+                if _probe_dflash2_dir(cand, require_weights=require_weights):
+                    return cand
         return resolve_hf_cache_snapshot(
             repo_id=repo_id,
             cache_roots=cache_roots,

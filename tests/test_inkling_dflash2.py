@@ -1453,3 +1453,108 @@ def test_context_kv_partial_rollback_after_capacity_sized_append():
     ctx3.rollback(1)
     k3, _, _ = ctx3.ordered_kv(0)
     np.testing.assert_array_equal(np.asarray(k3)[0, 0, :, 0], [1.0])
+
+
+def test_dflash2_patch_b_defaults_models_dir_and_80c_tree_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify Patch B DFlash2 Q4 default, MTPLX_MODELS_DIR lookup, 80c AdaptiveTreeBudget,
+    and runtime attach/fallback telemetry while leaving <=40c Macs untouched."""
+    from types import SimpleNamespace
+    import mtplx.kernels.moe_persistent_m27 as m27
+    from mtplx.models.inkling import attention as inkling_attention
+    from mtplx.models.inkling.dflash2.config import DFLASH2_QUANT_BITS_ENV, dflash2_quant_bits
+    from mtplx.models.inkling.runtime import _maybe_attach_inkling_dflash2
+
+    # 1. Default DFlash2 projection quantization is Q4; env overrides work cleanly.
+    monkeypatch.delenv(DFLASH2_QUANT_BITS_ENV, raising=False)
+    assert dflash2_quant_bits() == 4
+    monkeypatch.setenv(DFLASH2_QUANT_BITS_ENV, "8")
+    assert dflash2_quant_bits() == 8
+    monkeypatch.setenv(DFLASH2_QUANT_BITS_ENV, "off")
+    assert dflash2_quant_bits() is None
+    monkeypatch.delenv(DFLASH2_QUANT_BITS_ENV, raising=False)
+
+    # 2. MTPLX_MODELS_DIR flat-name lookup when allow_hf_cache=True and cache_roots is None.
+    cfg_dict = {
+        "architectures": ["DFlash2DraftModel"],
+        "is_causal": False,
+        "hidden_size": 2304,
+        "num_hidden_layers": 5,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "intermediate_size": 6912,
+        "vocab_size": 201024,
+        "sliding_window": 2048,
+        "dflash_config": {
+            "block_size": 8,
+            "mask_token_id": 200056,
+            "target_layer_ids": [5, 23, 41, 48],
+        },
+    }
+    models_root = tmp_path / "mtplx_models"
+    flat_dir = models_root / "incoai--Inkling-2-Mini-DFlash2"
+    flat_dir.mkdir(parents=True)
+    (flat_dir / "config.json").write_text(json.dumps(cfg_dict), encoding="utf-8")
+    (flat_dir / "model.safetensors").write_bytes(b"fake-weights")
+    monkeypatch.delenv(DFLASH2_PATH_ENV, raising=False)
+    monkeypatch.setenv("MTPLX_MODELS_DIR", str(models_root))
+    assert resolve_dflash2_dir(None, allow_hf_cache=True, require_weights=True) == flat_dir
+
+    # 3. AdaptiveTreeBudget: <=40c stays untouched; >=65c NAX switches to dual-die constants.
+    monkeypatch.setattr(m27, "gpu_core_count", lambda: 40)
+    b40 = AdaptiveTreeBudget(max_width=16, nax=True, long_global_tiled=True)
+    assert b40.draft_cost_ms == pytest.approx(3.5)
+    assert b40.kv_tile_ms_per_1k == pytest.approx(0.55)
+    assert b40.kv_row_ms_per_1k == pytest.approx(0.08)
+    assert b40._base_ms[1] == pytest.approx(18.0)
+
+    monkeypatch.setattr(m27, "gpu_core_count", lambda: 80)
+    b80 = AdaptiveTreeBudget(max_width=16, nax=True, long_global_tiled=True)
+    assert b80.draft_cost_ms == pytest.approx(1.6)
+    assert b80.kv_tile_ms_per_1k == pytest.approx(0.28)
+    assert b80.kv_row_ms_per_1k == pytest.approx(0.04)
+    assert b80._base_ms[1] == pytest.approx(10.5)
+    assert b80._base_ms[2] == pytest.approx(12.22)
+
+    b80_no_nax = AdaptiveTreeBudget(max_width=16, nax=False)
+    assert b80_no_nax.draft_cost_ms == pytest.approx(5.5)
+    assert b80_no_nax.kv_tile_ms_per_1k == pytest.approx(0.55)
+
+    # 4. Runtime attach logs active status + quant_bits/head_bits, and notes fallback routes.
+    routes: list[str] = []
+    monkeypatch.setattr(inkling_attention, "_note_route", lambda key: routes.append(str(key)))
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    tcfg = {"hidden_size": 2304, "vocab_size": 201024}
+
+    def _ok_attach(_tcfg, _path, *, explicit_path, **_kw):
+        return SimpleNamespace(
+            drafter=SimpleNamespace(quant_bits=4, draft_unembed=SimpleNamespace(bits=4))
+        )
+
+    bridge, status = _maybe_attach_inkling_dflash2(
+        pack, tcfg, target_unembed=None, compute_mode="smode_std", attach_fn=_ok_attach
+    )
+    assert bridge is not None
+    assert status["quant_bits"] == 4
+    assert status["head_bits"] == 4
+    assert "DFlash2 drafter active" in capsys.readouterr().out
+
+    def _boom_attach(_tcfg, _path, *, explicit_path, **_kw):
+        raise RuntimeError("boom")
+
+    bridge_err, status_err = _maybe_attach_inkling_dflash2(
+        pack, tcfg, target_unembed=None, compute_mode="smode_std", attach_fn=_boom_attach
+    )
+    assert bridge_err is None
+    assert status_err["reason"] == "drafter_load_failed"
+    assert "dflash2.fallback.drafter_load_failed" in routes
+
+    bridge_none, status_none = _maybe_attach_inkling_dflash2(
+        pack, tcfg, target_unembed=None, compute_mode="smode_std", attach_fn=lambda *a, **kw: None
+    )
+    assert bridge_none is None
+    assert status_none["reason"] == "drafter_not_attached"
+    assert "dflash2.fallback.drafter_not_attached" in routes
