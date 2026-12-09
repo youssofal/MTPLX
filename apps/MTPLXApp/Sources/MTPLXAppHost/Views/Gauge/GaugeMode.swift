@@ -5,7 +5,8 @@ import MTPLXAppCore
 //
 // The hero gauge is *one* surface that morphs between five states:
 //
-// - `.tps`       - decode rate, headline TPS on a 0-100 log arc.
+// - `.tps`       - decode rate, headline TPS on a dial face sized to the
+//                  fastest decode seen (100, 200, 300, 400 or 800).
 // - `.prefill`   - prefill rate, headline TPS on a 0-1500 log arc, with
 //                  token-progress + ETA shown in the caption.
 // - `.dim`       - daemon stopped or pre-warmup, dim arc, power glyph.
@@ -29,15 +30,31 @@ enum GaugeMode: Equatable {
 
     // MARK: Axis
 
-    /// Upper bound of the speedometer scale. `.tps` is clamped at 100
-    /// tok/s (the project decode target); `.prefill` at 1500 tok/s
-    /// (above the historical M5 Max ceiling). Other modes have no axis.
+    /// Upper bound of the speedometer scale. `.tps` ends at the top of
+    /// its dial face; `.prefill` at 1500 tok/s (above the historical M5
+    /// Max ceiling). Other modes have no axis.
     var axisMax: Double {
         switch self {
-        case .tps: return 100
+        case .tps: return tickStops.last ?? 100
         case .prefill: return 1500
         case .dim, .loading, .degraded: return 1
         }
+    }
+
+    /// Decode dial faces, slowest first. Each has seven labels, so the
+    /// marks never move when the face changes, only their numbers.
+    static let decodeFaces: [[Double]] = [
+        [0, 5, 10, 25, 50, 75, 100],
+        [0, 10, 25, 50, 100, 150, 200],
+        [0, 25, 50, 100, 150, 200, 300],
+        [0, 25, 50, 100, 200, 300, 400],
+        [0, 50, 100, 200, 400, 600, 800],
+    ]
+
+    /// The slowest face that still holds `peak`, so the needle sweeps
+    /// toward the redline and never rests on the end stop.
+    static func decodeFace(peak: Double) -> [Double] {
+        decodeFaces.first { peak < ($0.last ?? 0) } ?? decodeFaces[decodeFaces.count - 1]
     }
 
     /// Speedtest-style tick labels rendered along the inside of the
@@ -45,8 +62,8 @@ enum GaugeMode: Equatable {
     /// so they always line up exactly.
     var tickStops: [Double] {
         switch self {
-        case .tps:
-            return [0, 5, 10, 25, 50, 75, 100]
+        case let .tps(decode, max):
+            return Self.decodeFace(peak: Swift.max(decode ?? 0, max))
         case .prefill:
             return [0, 10, 50, 100, 250, 500, 1000, 1500]
         case .dim, .loading, .degraded:

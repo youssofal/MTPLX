@@ -325,7 +325,12 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
     /// Runs the import probe. Nil when the venv's python can import the
     /// native stack, else the interpreter's output. `-I` (isolated mode)
     /// ignores PYTHONPATH and user site-packages, so the probe sees exactly
-    /// what the daemon's hermetic launch sees.
+    /// what the daemon's hermetic launch sees. Isolated mode also ignores
+    /// PYTHONPYCACHEPREFIX, and this venv's standard library is the one
+    /// inside the signed app, so `-B` keeps the probe from writing
+    /// bytecode there and breaking the app's signature.
+    static let importHealthProbeArguments = ["-I", "-B", "-c", importHealthProbeSource]
+
     func runtimeImportProbeFailure(runtimeDir: URL) -> String? {
         let venvPython = runtimeDir
             .appendingPathComponent("bin")
@@ -333,7 +338,7 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
         do {
             _ = try run(
                 executable: venvPython,
-                arguments: ["-I", "-c", Self.importHealthProbeSource],
+                arguments: Self.importHealthProbeArguments,
                 displayCommand: "runtime python -c '\(Self.importHealthProbeSource)'",
                 timeout: 120
             )

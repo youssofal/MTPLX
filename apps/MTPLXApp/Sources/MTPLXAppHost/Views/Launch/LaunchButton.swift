@@ -161,6 +161,8 @@ private struct PremiumPuckBody: View {
         // the scale, so the ring lifts with the puck on hover.
         .sModeOutline(
             Circle(),
+            lineWidth: SModePuckRing.lineWidth,
+            gap: SModePuckRing.gap,
             startAngle: .degrees(-90),
             delay: SModeIgnition.pucks,
             duration: SModeIgnition.short

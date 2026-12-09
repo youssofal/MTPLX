@@ -487,7 +487,7 @@ struct ThoughtStreamViewport: NSViewRepresentable {
         private(set) var textMutationCount = 0
         private let textAttributes: [NSAttributedString.Key: Any] = {
             let paragraph = NSMutableParagraphStyle()
-            paragraph.lineBreakMode = .byCharWrapping
+            paragraph.lineBreakMode = .byWordWrapping
             paragraph.minimumLineHeight = 24
             paragraph.maximumLineHeight = 24
             return [

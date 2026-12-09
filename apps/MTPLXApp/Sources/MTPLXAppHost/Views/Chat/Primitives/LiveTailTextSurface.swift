@@ -14,6 +14,24 @@ class StreamingStaticLayer: CALayer {
     override func action(forKey event: String) -> (any CAAction)? {
         NSNull()
     }
+
+    /// The scale a hand-made layer has to be given. AppKit keeps
+    /// `contentsScale` current only on the backing layer it creates itself.
+    /// One returned from `makeBackingLayer()`, like any sublayer, stays at
+    /// 1x and is stretched soft onto a Retina panel until its owner sets it.
+    @MainActor
+    static func backingScale(for view: NSView) -> CGFloat {
+        backingScale(
+            window: view.window?.backingScaleFactor,
+            screen: NSScreen.main?.backingScaleFactor
+        )
+    }
+
+    /// The window's scale, the main screen's before there is a window,
+    /// Retina when there is neither.
+    static func backingScale(window: CGFloat?, screen: CGFloat?) -> CGFloat {
+        window ?? screen ?? 2
+    }
 }
 
 /// A fixed-size TextKit surface that draws the bottom of bounded text storage.
@@ -61,8 +79,9 @@ final class LiveTailTextSurface: NSView {
         layer?.drawsAsynchronously = false
         layerContentsPlacement = .topLeft
         layerContentsRedrawPolicy = .onSetNeedsDisplay
+        updateBackingScale()
         textContainer.lineFragmentPadding = 0
-        textContainer.lineBreakMode = .byCharWrapping
+        textContainer.lineBreakMode = .byWordWrapping
         textContainer.widthTracksTextView = false
         textContainer.heightTracksTextView = false
         layoutManager.allowsNonContiguousLayout = true
@@ -78,6 +97,26 @@ final class LiveTailTextSurface: NSView {
     override func layout() {
         super.layout()
         updateContainerWidth()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateBackingScale()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateBackingScale()
+    }
+
+    /// This view draws into its own `StreamingStaticLayer`, which AppKit
+    /// never rescales, so the text is drawn at the panel's scale only if
+    /// the layer is told it here.
+    private func updateBackingScale() {
+        let scale = StreamingStaticLayer.backingScale(for: self)
+        guard let layer, abs(layer.contentsScale - scale) >= 0.01 else { return }
+        layer.contentsScale = scale
+        needsDisplay = true
     }
 
     func textDidChange() {

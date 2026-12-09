@@ -1130,9 +1130,7 @@ final class StreamingProseNSView: NSView {
     }
 
     private var currentBackingScale: CGFloat {
-        window?.backingScaleFactor
-            ?? NSScreen.main?.backingScaleFactor
-            ?? 2.0
+        StreamingStaticLayer.backingScale(for: self)
     }
 
     private func updateBandBackingScale() {

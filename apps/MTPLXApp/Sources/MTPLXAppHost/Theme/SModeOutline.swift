@@ -49,6 +49,17 @@ enum SModeIgnition {
     }
 }
 
+/// The ring around a top bar puck. Neighbouring pucks sit `spacing` apart
+/// and each ring reaches `outset` past its puck, so two rings take half
+/// of that space and leave the other half clear between them.
+enum SModePuckRing {
+    static let spacing: CGFloat = 8
+    static let lineWidth: CGFloat = 1
+    static let gap: CGFloat = 1
+    static var outset: CGFloat { gap + lineWidth }
+    static var clearance: CGFloat { spacing - 2 * outset }
+}
+
 /// Whether S-Mode's rules may travel here: not under Reduce Motion (the
 /// system's or the app's) and not in Performance mode.
 @propertyWrapper

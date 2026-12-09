@@ -90,7 +90,7 @@ struct TopChromeStrip: View {
 
             Spacer(minLength: 12)
 
-            HStack(alignment: .center, spacing: 8) {
+            HStack(alignment: .center, spacing: SModePuckRing.spacing) {
                 RefreshButton {
                     Task { await backend.refresh() }
                 }

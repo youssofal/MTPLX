@@ -102,8 +102,12 @@ struct AcceptanceSection: View {
                         )
                     }
                 }
-            } else {
-                emptyState
+            } else if let hint = Self.emptyStateText(
+                blockDrafter: changes.value.blockDrafter != nil || Brand.isSModeActive,
+                arMode: isARMode,
+                awaitingFirstResponse: backend.observedCompletionCount == 0
+            ) {
+                emptyState(hint)
             }
         }
         .padding(Brand.Spacing.s4)
@@ -219,22 +223,34 @@ struct AcceptanceSection: View {
         )
     }
 
-    @ViewBuilder
-    private var emptyState: some View {
-        Text(emptyStateText)
+    private func emptyState(_ hint: String) -> some View {
+        Text(hint)
             .font(.callout)
             .foregroundStyle(Brand.textHighlight.opacity(0.6))
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var emptyStateText: String {
-        if changes.value.blockDrafter != nil {
-            return tr("Block drafter acceptance appears after your first response.")
+    /// The line shown in place of the bars, or nil for none. The two
+    /// "after your first response" lines stand only until that response:
+    /// past it they would sit beside the live mean P and contradict it.
+    /// S-Mode names the block drafter as soon as it is selected, before
+    /// the engine has reported one.
+    static func emptyStateText(
+        blockDrafter: Bool,
+        arMode: Bool,
+        awaitingFirstResponse: Bool
+    ) -> String? {
+        if blockDrafter {
+            return awaitingFirstResponse
+                ? tr("Block drafter acceptance appears after your first response.")
+                : nil
         }
-        if isARMode {
+        if arMode {
             return tr("MTP acceptance appears when draft depth is on.")
         }
-        return tr("Counters appear after your first MTP response.")
+        return awaitingFirstResponse
+            ? tr("Counters appear after your first MTP response.")
+            : nil
     }
 
     private var isARMode: Bool {

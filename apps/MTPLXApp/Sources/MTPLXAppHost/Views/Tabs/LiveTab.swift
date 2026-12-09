@@ -200,6 +200,10 @@ private struct LiveHero: View {
     let availableWidth: CGFloat
     @StateObject private var inputs: BackendProjection<LiveHeroInputs>
     @EnvironmentObject private var themeStore: ThemeStore
+    /// The fastest live decode this hero has shown. A first response has
+    /// no finished turn to take a peak from, and a reading that hovers at
+    /// the top of a dial face would otherwise swap faces back and forth.
+    @State private var liveDecodePeak: Double = 0
 
     @MainActor
     init(backend: MTPLXBackendStore, availableWidth: CGFloat) {
@@ -218,10 +222,12 @@ private struct LiveHero: View {
 
     @ViewBuilder
     private func heroSection(availableWidth: CGFloat) -> some View {
-        let mode = currentMode()
         let hasRealRequest = backend.observedCompletionCount > 0
         let decodeSummary = DecodeChartSummary(rolling: hasRealRequest ? backend.rolling : nil)
         let stickyMax = decodeSummary.allTimeMax
+        // The fastest decode seen picks the dial face, so the face fits
+        // this Mac and holds still while the needle moves.
+        let mode = currentMode(decodePeak: max(stickyMax, liveDecodePeak))
         // Shrink the hero gauge on narrow windows so it never clips the
         // ring; the canonical 280pt hero holds on normal/wide layouts.
         let diameter = min(280, max(150, availableWidth - 16))
@@ -241,6 +247,11 @@ private struct LiveHero: View {
                 onPowerTap: { quickStart() }
             )
             .padding(.top, 8)
+            .onChange(of: mode) { _, mode in
+                if case let .tps(decode?, _) = mode, decode > liveDecodePeak {
+                    liveDecodePeak = decode
+                }
+            }
 
             heroCaption(mode: mode)
         }
@@ -328,7 +339,7 @@ private struct LiveHero: View {
 
     // MARK: - Mode computation
 
-    private func currentMode() -> GaugeMode {
+    private func currentMode(decodePeak: Double) -> GaugeMode {
         switch backend.daemonState.kind {
         case .stopped, .crashed: return .dim
         case .degraded: return .degraded
@@ -374,7 +385,7 @@ private struct LiveHero: View {
         let hasRealDecode = backend.observedCompletionCount > 0
             || backend.inFlight.contains { $0.hasDecodeProgress }
         let decode = hasRealDecode ? (backend.headlineDecode.value ?? 0) : 0
-        return .tps(decode: decode, max: 100)
+        return .tps(decode: decode, max: decodePeak)
     }
 
     /// The in-flight request that owns the active prefill, for the gate's

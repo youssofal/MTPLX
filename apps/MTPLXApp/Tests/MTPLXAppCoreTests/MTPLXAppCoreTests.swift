@@ -11213,7 +11213,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertTrue(executable.path.hasSuffix("runtime-venv/bin/mtplx"))
         XCTAssertEqual(
             probeInvocations(fixture.probeLog),
-            ["-I -c \(MTPLXRuntimeBootstrapper.importHealthProbeSource)"]
+            ["-I -B -c \(MTPLXRuntimeBootstrapper.importHealthProbeSource)"]
         )
         XCTAssertEqual(
             MTPLXRuntimeBootstrapper.recordedImportHealth(runtimeDir: fixture.runtimeDir),
