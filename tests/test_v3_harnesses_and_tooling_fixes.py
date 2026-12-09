@@ -1137,11 +1137,11 @@ def test_forge_day_zero_optimized_quality_stamps_turbo():
 
 def test_qwen4_35b_a3b_catalog_and_turbo_defaults_parity():
     expected = (
-        ("qwen4-35b-a3b-bare-speed", "Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed", model_catalog.MODERN_TIER, 32.0),
-        ("qwen4-35b-a3b-optimized-speed", "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed", model_catalog.MODERN_TIER, 36.0),
+        ("qwen4-35b-a3b-bare-speed", "Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed", model_catalog.MODERN_TIER, 36.0),
+        ("qwen4-35b-a3b-optimized-speed", "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed", model_catalog.MODERN_TIER, 48.0),
         ("qwen4-35b-a3b-optimized-quality", "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality", model_catalog.MODERN_TIER, 64.0),
-        ("qwen4-35b-a3b-bare-speed-fp16", "Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed-FP16", model_catalog.LEGACY_TIER, 32.0),
-        ("qwen4-35b-a3b-optimized-speed-fp16", "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16", model_catalog.LEGACY_TIER, 36.0),
+        ("qwen4-35b-a3b-bare-speed-fp16", "Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed-FP16", model_catalog.LEGACY_TIER, 36.0),
+        ("qwen4-35b-a3b-optimized-speed-fp16", "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16", model_catalog.LEGACY_TIER, 48.0),
         ("qwen4-35b-a3b-optimized-quality-fp16", "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality-FP16", model_catalog.LEGACY_TIER, 64.0),
     )
     for catalog_id, hf_id, tier, peak_gib in expected:
