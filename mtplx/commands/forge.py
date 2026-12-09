@@ -3479,6 +3479,18 @@ _BENIGN_FAMILY_VERIFY_DECLINES = frozenset(
         "block_draft_bypass_hardware_ineligible",
         "block_draft_bypass_disabled",
         "block_draft_disabled_by_env",
+        # Normal cold-start ReplaySite capture/compile lifecycle states on first
+        # boot before the compiled native Metal program locks in (never real fallbacks).
+        "key_new",
+        "recording",
+        "verifying",
+        "warming",
+        "native_site:key_new",
+        "native_site:recording",
+        "native_site:verifying",
+        "native_site:warming",
+        "block_draft_propose_compiled",
+        "block_draft_verify_compiled",
     }
 )
 
