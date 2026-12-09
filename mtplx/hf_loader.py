@@ -752,7 +752,12 @@ def _resolve_hf_dir_snapshot(
             if main_ref.is_file():
                 ref_files.append(main_ref)
             ref_files.extend(
-                p for p in sorted(refs_dir.iterdir()) if p.is_file() and p.name != "main"
+                p
+                for p in sorted(refs_dir.iterdir())
+                # macOS leaves binary AppleDouble sidecars beside real files on
+                # exFAT/FAT volumes (refs/._main next to refs/main); they are
+                # not refs and are not UTF-8.
+                if p.is_file() and p.name != "main" and not p.name.startswith(".")
             )
         for ref_file in ref_files:
             try:

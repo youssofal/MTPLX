@@ -213,3 +213,26 @@ def test_iter_hf_cache_models_skips_incomplete_sidecar_snapshot_for_older_comple
     assert len(found) == 1
     assert found[0][0] == repo
     assert found[0][1].resolve() == old_snap.resolve()
+
+
+def test_hf_refs_apple_double_sidecar_does_not_break_snapshot_resolution(tmp_path, monkeypatch):
+    """macOS writes a binary ._<name> sidecar next to files on exFAT/FAT volumes.
+
+    A ._main sitting beside refs/main is not a ref, but it was read as UTF-8
+    text, so every resolution against that cache died with UnicodeDecodeError
+    before any snapshot was considered.
+    """
+    hf_home = tmp_path / "hf_home"
+    hub = hf_home / "hub"
+    repo = "someone/exfat-sidecar-model"
+    snap = _write_hf_snapshot(hub, repo)
+    refs = hub / "models--someone--exfat-sidecar-model" / "refs"
+    # AppleDouble header (00 05 16 07) whose byte 37 is 0xb0, as macOS writes it.
+    (refs / "._main").write_bytes(b"\x00\x05\x16\x07" + b"\x00" * 33 + b"\xb0\x00\x00\x00")
+    monkeypatch.setenv("HF_HOME", str(hf_home))
+    monkeypatch.delenv("HF_HUB_CACHE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_HUB_CACHE", raising=False)
+
+    assert hf_loader.resolve_hf_repo_snapshot(repo).resolve() == snap.resolve()
+    found = hf_loader.iter_hf_cache_models(hub, require_complete=True)
+    assert [row[1].resolve() for row in found] == [snap.resolve()]
