@@ -52,6 +52,135 @@ final class AppBuildScriptTests: XCTestCase {
         return try XCTUnwrap(Int(run.stdout), "app_build_number.sh \(arguments) printed \(run.stdout)")
     }
 
+    // MARK: Native runtime wheel
+
+    /// A stand-in wheel: a zip whose members are `members`.
+    private func makeWheel(named name: String, members: [String], in directory: URL) throws {
+        let staging = directory.appendingPathComponent("staging-\(UUID().uuidString)")
+        for member in members {
+            let file = staging.appendingPathComponent(member)
+            try FileManager.default.createDirectory(
+                at: file.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try Data("x".utf8).write(to: file)
+        }
+        let zip = Process()
+        zip.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        zip.arguments = ["-q", "-r", directory.appendingPathComponent(name).path, "."]
+        zip.currentDirectoryURL = staging
+        zip.standardOutput = FileHandle.nullDevice
+        zip.standardError = FileHandle.nullDevice
+        try zip.run()
+        zip.waitUntilExit()
+        XCTAssertEqual(zip.terminationStatus, 0, "could not build the stand-in wheel \(name)")
+        try FileManager.default.removeItem(at: staging)
+    }
+
+    private func requireNativeWheel(_ bundle: URL) throws -> (status: Int32, message: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/bash")
+        process.arguments = [
+            Self.packageRoot.appendingPathComponent("script/require_native_runtime_wheel.sh").path,
+            bundle.path,
+        ]
+        let stderr = Pipe()
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = stderr
+        process.standardInput = FileHandle.nullDevice
+        try process.run()
+        let data = stderr.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+    }
+
+    private func makeBundle() throws -> (bundle: URL, runtime: URL) {
+        let bundle = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mtplx-native-wheel-tests-\(UUID().uuidString)/MTPLX.app")
+        let runtime = bundle.appendingPathComponent("Contents/Resources/Runtime")
+        try FileManager.default.createDirectory(at: runtime, withIntermediateDirectories: true)
+        return (bundle, runtime)
+    }
+
+    private static let engineMembers = ["mtplx/__init__.py", "mtplx/_engine.cpython-314-darwin.so"]
+    private static let pureMembers = ["mtplx/__init__.py", "mtplx/engine/runtime.py"]
+    private static let baselineWheel = "mtplx-3.0.0-cp314-cp314-macosx_14_0_arm64.whl"
+    private static let nativeWheel = "mtplx-3.0.0-cp314-cp314-macosx_15_0_arm64.whl"
+
+    func testAPublicBundleWithoutANativeWheelFailsTheBuild() throws {
+        let (bundle, runtime) = try makeBundle()
+        // No wheel at all.
+        var run = try requireNativeWheel(bundle)
+        XCTAssertEqual(run.status, 1)
+        XCTAssertTrue(run.message.contains("no runtime wheel under Contents/Resources/Runtime"), run.message)
+
+        // The baseline alone, with no Native wheel beside it.
+        try makeWheel(named: Self.baselineWheel, members: Self.engineMembers, in: runtime)
+        run = try requireNativeWheel(bundle)
+        XCTAssertEqual(run.status, 1)
+        XCTAssertTrue(run.message.contains("no native runtime wheel"), run.message)
+
+        // A wheel in Native that carries no compiled engine is pure Python
+        // whatever it is called.
+        let native = runtime.appendingPathComponent("Native")
+        try FileManager.default.createDirectory(at: native, withIntermediateDirectories: true)
+        try makeWheel(named: Self.nativeWheel, members: Self.pureMembers, in: native)
+        run = try requireNativeWheel(bundle)
+        XCTAssertEqual(run.status, 1)
+        XCTAssertTrue(run.message.contains("macosx_15_0_arm64.whl has no compiled engine"), run.message)
+    }
+
+    func testAPublicBundleWhoseBaselineWheelIsPurePythonFailsTheBuild() throws {
+        // The wheel every Mac falls back to: it installs, runs, and serves
+        // every model on the slower MLX path. The build must refuse it.
+        let (bundle, runtime) = try makeBundle()
+        try makeWheel(named: "mtplx-3.0.0-py3-none-any.whl", members: Self.pureMembers, in: runtime)
+        let native = runtime.appendingPathComponent("Native")
+        try FileManager.default.createDirectory(at: native, withIntermediateDirectories: true)
+        try makeWheel(named: Self.nativeWheel, members: Self.engineMembers, in: native)
+        try Data("# selector\n".utf8).write(to: runtime.appendingPathComponent("select_runtime_wheel.py"))
+
+        let run = try requireNativeWheel(bundle)
+        XCTAssertEqual(run.status, 1)
+        XCTAssertTrue(run.message.contains("py3-none-any.whl has no compiled engine"), run.message)
+        XCTAssertTrue(run.message.contains("pure-Python wheel"), run.message)
+    }
+
+    func testAPublicBundleWithBothEngineWheelsAndTheSelectorPasses() throws {
+        let (bundle, runtime) = try makeBundle()
+        try makeWheel(named: Self.baselineWheel, members: Self.engineMembers, in: runtime)
+        let native = runtime.appendingPathComponent("Native")
+        try FileManager.default.createDirectory(at: native, withIntermediateDirectories: true)
+        try makeWheel(named: Self.nativeWheel, members: Self.engineMembers, in: native)
+        // The wheels alone are not enough: nothing would pick between them.
+        var run = try requireNativeWheel(bundle)
+        XCTAssertEqual(run.status, 1)
+        XCTAssertTrue(run.message.contains("no wheel selector"), run.message)
+
+        try Data("# selector\n".utf8).write(to: runtime.appendingPathComponent("select_runtime_wheel.py"))
+        run = try requireNativeWheel(bundle)
+        XCTAssertEqual(run.status, 0, run.message)
+    }
+
+    func testThePublicReleaseBuildRunsTheNativeWheelCheck() throws {
+        let script = try String(
+            contentsOf: Self.packageRoot.appendingPathComponent("script/build_and_run.sh"),
+            encoding: .utf8
+        )
+        let publicBlock = try XCTUnwrap(
+            script.range(of: "public release bundle has no bundled runtime wheel")
+        )
+        let check = try XCTUnwrap(
+            script.range(of: "\"$ROOT/script/require_native_runtime_wheel.sh\" \"$BUNDLE_DIR\"")
+        )
+        XCTAssertLessThan(publicBlock.lowerBound, check.lowerBound, "the check belongs to the public release gate")
+        XCTAssertTrue(
+            FileManager.default.isExecutableFile(
+                atPath: Self.packageRoot.appendingPathComponent("script/require_native_runtime_wheel.sh").path
+            )
+        )
+    }
+
     // MARK: CFBundleVersion
 
     func testTheReleaseOf2123RanksAboveEveryShipped2122Build() throws {

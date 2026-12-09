@@ -428,19 +428,32 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         return Self.readJSONObject(at: file.path)
     }
 
+    /// The hybrid-attention geometries the engine's dense verify serves, by
+    /// depth: the 4B and 9B at 32 layers, the 27B at 64. The engine's own
+    /// table is `DENSE_VERIFY_GEOMETRIES`; a pack of any other depth makes
+    /// no claim. Checking 32 layers alone left every 27B without its badge.
+    private static let denseVerifyGeometries: [Int: (heads: Int, valueHeads: Int)] = [
+        32: (heads: 16, valueHeads: 32),
+        64: (heads: 24, valueHeads: 48),
+    ]
+
     /// Installed packs supply their own dimensions. Catalog rows supply the
     /// published dimensions for the picker before a download is available.
     var denseVerifyShape: [Int]? {
         if let config = localCheckpointConfig {
             let text = config["text_config"] as? [String: Any] ?? config
             guard let width = text["hidden_size"] as? Int, let mlp = text["intermediate_size"] as? Int,
-                  text["num_hidden_layers"] as? Int == 32, text["head_dim"] as? Int == 256,
-                  text["num_attention_heads"] as? Int == 16, text["num_key_value_heads"] as? Int == 4,
-                  text["linear_num_key_heads"] as? Int == 16, text["linear_num_value_heads"] as? Int == 32,
+                  let depth = text["num_hidden_layers"] as? Int,
+                  let geometry = Self.denseVerifyGeometries[depth],
+                  text["head_dim"] as? Int == 256,
+                  text["num_attention_heads"] as? Int == geometry.heads,
+                  text["num_key_value_heads"] as? Int == 4,
+                  text["linear_num_key_heads"] as? Int == 16,
+                  text["linear_num_value_heads"] as? Int == geometry.valueHeads,
                   text["linear_key_head_dim"] as? Int == 128, text["linear_value_head_dim"] as? Int == 128,
                   (text["linear_conv_kernel_dim"] as? Int ?? 4) == 4 else { return nil }
             if let layers = text["layer_types"] as? [String] {
-                guard layers.count == 32, layers.enumerated().allSatisfy({ index, kind in
+                guard layers.count == depth, layers.enumerated().allSatisfy({ index, kind in
                     kind == (index % 4 == 3 ? "full_attention" : "linear_attention")
                 }) else { return nil }
             } else if (text["full_attention_interval"] as? Int ?? 4) != 4 { return nil }
@@ -1821,7 +1834,8 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             // Measured 2026-08-14: request-log MLX high-water 19.6 GiB during
             // quiet-window 2.4k-context serving (boot + Flappy arms + rung).
             peakMemoryGiB: 20.0,
-            recommendedFor: [.modernApple]
+            recommendedFor: [.modernApple],
+            catalogDenseShape: [5120, 17408]
         ),
         MTPLXModelOption(
             id: "qwen38-27b-optimized-speed",
@@ -1843,7 +1857,8 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             // Measured 2026-08-14: request-log MLX high-water 24.6 GiB during
             // quiet-window 2.4k-context serving (boot + Flappy arms + rung).
             peakMemoryGiB: 25.0,
-            recommendedFor: [.modernApple]
+            recommendedFor: [.modernApple],
+            catalogDenseShape: [5120, 17408]
         ),
         MTPLXModelOption(
             id: "qwen38-27b-optimized-quality",
@@ -1865,7 +1880,8 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             // Measured 2026-08-14: request-log MLX high-water 32.9 GiB during
             // quiet-window 2.4k-context serving (boot + Flappy arms + rung).
             peakMemoryGiB: 33.0,
-            recommendedFor: [.modernApple]
+            recommendedFor: [.modernApple],
+            catalogDenseShape: [5120, 17408]
         ),
         // Qwen 3.8 FP16 precision siblings (built 2026-08-15): the same
         // quantized packs byte for byte, every 16-bit tensor cast
@@ -1893,7 +1909,8 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             sizeBytes: 16_314_184_539,
             // Same packs and tensor bytes as the parent; peak carried over.
             peakMemoryGiB: 20.0,
-            recommendedFor: [.legacyApple]
+            recommendedFor: [.legacyApple],
+            catalogDenseShape: [5120, 17408]
         ),
         MTPLXModelOption(
             id: "qwen38-27b-optimized-speed-fp16",
@@ -1914,7 +1931,8 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             sizeBytes: 20_703_971_173,
             // Same packs and tensor bytes as the parent; peak carried over.
             peakMemoryGiB: 25.0,
-            recommendedFor: [.legacyApple]
+            recommendedFor: [.legacyApple],
+            catalogDenseShape: [5120, 17408]
         ),
         MTPLXModelOption(
             id: "qwen38-27b-optimized-quality-fp16",
@@ -1935,7 +1953,8 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             sizeBytes: 29_973_199_603,
             // Same packs and tensor bytes as the parent; peak carried over.
             peakMemoryGiB: 33.0,
-            recommendedFor: [.legacyApple]
+            recommendedFor: [.legacyApple],
+            catalogDenseShape: [5120, 17408]
         ),
         // Qwen 4 35B-A3B (MTPLX 3): the released Qwen 4 mixture-of-experts
         // trunk (256 routed experts, 8 active), a qwen4_moe checkpoint with

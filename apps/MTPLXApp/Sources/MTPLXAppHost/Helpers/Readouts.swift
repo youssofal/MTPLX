@@ -685,13 +685,17 @@ struct CoolingTierReadout: Equatable {
     ///     otherwise the saved one.
     ///   - liveOverdriveMode: `/health` `overdrive.mode`; nil from an
     ///     engine that does not report it, which is never called pending.
+    ///   - fanless: this Mac reports no fans, so a saved Max or Overdrive
+    ///     reads as Default, the tier the launch runs.
     init(
         effectiveFanMode: MTPLXFanMode,
         configuredOverdrive: MTPLXOverdriveMode,
         daemonRunning: Bool,
-        liveOverdriveMode: String?
+        liveOverdriveMode: String?,
+        fanless: Bool = false
     ) {
         tier = MTPLXFanMode.tier(fanMode: effectiveFanMode.rawValue, overdrive: configuredOverdrive)
+            .launchable(fanless: fanless)
         if daemonRunning, let liveOverdriveMode {
             let live = MTPLXOverdriveMode.normalized(liveOverdriveMode)
             let desired = configuredOverdrive.isEnabled ? configuredOverdrive : tier.overdriveMode
@@ -708,7 +712,8 @@ struct CoolingTierReadout: Equatable {
             effectiveFanMode: backend.effectiveFanMode,
             configuredOverdrive: backend.configuration.overdriveMode,
             daemonRunning: state == .running || state == .warming,
-            liveOverdriveMode: backend.health?.overdrive?.mode
+            liveOverdriveMode: backend.health?.overdrive?.mode,
+            fanless: MTPLXFanHardware.hostIsFanless
         )
     }
 }

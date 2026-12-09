@@ -59,6 +59,51 @@ struct ComputeModeStrip: View {
     }
 }
 
+// MARK: - NativeEngineFallbackBanner
+//
+// The server runs without its compiled Metal engine. Drawn at the top of
+// the Live tab and inside the runtime receipt, in the warning color: this is
+// a defect the user should see without opening a card, not a mode.
+
+struct NativeEngineFallbackBanner: View {
+    let notice: NativeEngineFallbackNotice
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.title3)
+                .foregroundStyle(Brand.warning)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(notice.title)
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(Brand.warning)
+                Text(notice.message)
+                    .font(.caption)
+                    .foregroundStyle(Brand.textHighlight.opacity(0.75))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            RoundedRectangle(cornerRadius: Brand.Radii.m, style: .continuous)
+                .fill(Brand.warning.opacity(0.12))
+                .overlay {
+                    RoundedRectangle(cornerRadius: Brand.Radii.m, style: .continuous)
+                        .strokeBorder(Brand.warning.opacity(0.45), lineWidth: Brand.hairlineStrong)
+                }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier(Self.identifier)
+    }
+
+    /// UI automation addresses the banner by this name.
+    static let identifier = "runtime.native-engine-fallback"
+}
+
 // MARK: - RuntimeReceiptReadout
 
 /// What the runtime receipt shows, worked out from `/health`. Kept apart
@@ -95,6 +140,9 @@ struct RuntimeReceiptReadout: Equatable {
     static let fullyNativeFloor = 99.0
 
     let nativeEngineActive: Bool
+    /// Set when the compiled engine itself did not load, which is more
+    /// than one model running off the native routes.
+    let engineFallback: NativeEngineFallbackNotice?
     let engineVersion: String?
     /// Native rounds first, then prefill, draft and verify.
     let stages: [Stage]
@@ -114,6 +162,7 @@ struct RuntimeReceiptReadout: Equatable {
         completionTokens: Int? = nil
     ) {
         nativeEngineActive = health.effectiveNativeEngineActive
+        engineFallback = NativeEngineFallbackNotice.from(health)
         let version = health.runtimeReceipt?.engineVersion ?? health.nativeEngineVersion
         engineVersion = (version?.isEmpty == false && version != "0.0.0") ? version : nil
 
@@ -202,6 +251,9 @@ struct RuntimeReceiptHUD: View {
             }
         } content: {
             VStack(alignment: .leading, spacing: 16) {
+                if let notice = readout.engineFallback {
+                    NativeEngineFallbackBanner(notice: notice)
+                }
                 EqualColumnsLayout(spacing: 20) {
                     ForEach(readout.stages) { stage in
                         stageMeter(stage)

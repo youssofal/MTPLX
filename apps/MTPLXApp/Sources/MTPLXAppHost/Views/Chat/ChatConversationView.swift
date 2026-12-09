@@ -535,6 +535,10 @@ private struct ChatConversationEmptyStateView: View {
 
     private var startupTitle: String {
         switch startupPhase {
+        case .updatingRuntime:
+            return tr("Updating runtime")
+        case .installingDrafter:
+            return tr("Installing faster drafter")
         case .launching:
             return tr("Starting %@", selectedModelName)
         case .waitingForOwnedHealth:
@@ -554,6 +558,10 @@ private struct ChatConversationEmptyStateView: View {
 
     private var startupDetail: String {
         switch startupPhase {
+        case .updatingRuntime:
+            return tr("Installing this version's engine. This happens once after an update and can take a few minutes.")
+        case .installingDrafter:
+            return tr("Downloading this model's faster drafter. This happens once, and the model itself is not downloaded again.")
         case .launching:
             return tr("Starting the local model…")
         case .waitingForOwnedHealth:

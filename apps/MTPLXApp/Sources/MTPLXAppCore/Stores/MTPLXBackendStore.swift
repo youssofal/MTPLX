@@ -489,6 +489,19 @@ public final class MTPLXBackendStore: ObservableObject {
     private let modelDownloader: ModelDownloader
     private let autoTuner: AutoTuner
     private let runtimeUpdateService: MTPLXRuntimeUpdateService
+    /// True while a start waits on the runtime install, so a late status
+    /// from it cannot relabel a launch that has already moved on.
+    private var preparingRuntimeForStart = false
+    /// Packs this app run already tried to fetch a drafter for. One try per
+    /// pack per run: an offline Mac pays for the attempt once, and the
+    /// download in Settings stays for a retry by hand.
+    private var drafterAutoFetchAttempted: Set<String> = []
+    /// The fetch a start is waiting on, so Stop can end it.
+    private var drafterAutoFetchTask: Task<DrafterAutoFetch.Outcome, Never>?
+    /// A launch fetches a missing drafter, except in a test run: a test
+    /// that starts a daemon must never reach the model hub from the Mac it
+    /// runs on. Tests of the fetch call it directly with a stand-in CLI.
+    private let fetchesDrafterOnLaunch = !MTPLXBackendStore.isRunningUnderXCTest
     private let localFanRestorer: @Sendable () async -> Bool
     private let localFanAutoVerifier: @Sendable () async -> Bool
     private let fanModeSetter: @Sendable (MTPLXAPIClient, String, Bool, Double?) async throws -> FanModeResponse
@@ -1121,6 +1134,17 @@ public final class MTPLXBackendStore: ObservableObject {
             supervisor.setAutomaticRestartEnabled(next.automaticDaemonRestart)
             lastDaemonTarget = target
             try await prepareRuntimeForDaemonStart()
+            // S-Mode switched on for a pack with no drafter yet: fetch it
+            // while the old engine still serves, so the new one starts in
+            // the mode that was asked for. A Stop pressed during the fetch
+            // ends it, and the engine stays stopped: the change is saved
+            // and applies at the next start.
+            let stopsBeforeFetch = stopGeneration
+            if fetchesDrafterOnLaunch,
+               await installDrafterIfLaunchUsesIt(configuration: next) != nil,
+               stopGeneration != stopsBeforeFetch {
+                return
+            }
             if target == .openCode {
                 let result = try openCodeIntegration.sync(configuration: next)
                 await supervisor.logs.append(
@@ -1329,7 +1353,7 @@ public final class MTPLXBackendStore: ObservableObject {
             ownServerRanSinceFanRestore = ownServerRanSinceFanRestore
                 || adoptedFanMode.map { MTPLXFanMode.normalized($0) != .default } ?? true
             health = adoptedHealth
-            currentFanMode = adoptedFanMode ?? MTPLXFanMode.normalized(configuration.fanMode).rawValue
+            currentFanMode = adoptedFanMode ?? fanMode(for: configuration).rawValue
             fanRestoreRequiredOnStop = fanRestoreRequiredOnStop
                 || modeRequiresFanRestore(currentFanMode)
             daemonState = .running
@@ -1562,6 +1586,15 @@ public final class MTPLXBackendStore: ObservableObject {
                 await abandonStoppedStart(during: "checking who holds the port")
                 return
             }
+            // A server that already holds this model is shown as it is;
+            // only a launch of this app's own fetches a drafter for it.
+            if pendingAttach == nil, fetchesDrafterOnLaunch {
+                await installDrafterIfLaunchUsesIt(configuration: configuration)
+                if startWasStopped(since: generation) {
+                    await abandonStoppedStart(during: "installing the faster drafter")
+                    return
+                }
+            }
             if target == .openCode {
                 let result = try openCodeIntegration.sync(configuration: configuration)
                 await supervisor.logs.append(
@@ -1629,6 +1662,7 @@ public final class MTPLXBackendStore: ObservableObject {
                     "Port %@ already serves this model from an MTPLX server started outside the app, so the app shows that server instead of loading the model a second time. Stop disconnects the app and leaves that server running.",
                     String(configuration.port)
                 )
+                labelOutsideServerVersion(pid: attached.startup?.pid)
                 // Its scheduler is whatever its owner started it with; the
                 // flags this start would have used say nothing about it.
                 lastLaunchScheduling = nil
@@ -1667,9 +1701,18 @@ public final class MTPLXBackendStore: ObservableObject {
                 if let startupHealth {
                     health = startupHealth
                     currentFanMode = verifiedFanMode(from: startupHealth)
-                        ?? MTPLXFanMode.normalized(configuration.fanMode).rawValue
+                        ?? fanMode(for: configuration).rawValue
                     fanRestoreRequiredOnStop = fanRestoreRequiredOnStop
                         || modeRequiresFanRestore(currentFanMode)
+                    if NativeEngineFallbackNotice.from(startupHealth) != nil {
+                        // This copy's own server came up without its compiled
+                        // engine. Have the next start check the runtime: it
+                        // reinstalls a venv whose engine cannot load, once
+                        // per bundled wheel.
+                        MTPLXRuntimeBootstrapper.requestRuntimeImportRecheck(
+                            environment: commandBuilder.environment
+                        )
+                    }
                 }
             }
             let lifecycleEpoch = supervisor.supervisionSnapshot().lifecycleEpoch
@@ -2149,6 +2192,30 @@ public final class MTPLXBackendStore: ObservableObject {
         return false
     }
 
+    /// Adds the attached server's MTPLX version to its notice when it is
+    /// not this app's: an old `mtplx serve` from a terminal otherwise reads
+    /// as the app's own engine. `/health` carries no version, so it is read
+    /// from the server's own command, off the main thread.
+    private func labelOutsideServerVersion(pid: Int?) {
+        let environment = commandBuilder.environment
+        guard let pid, let appVersion = AttachedServerVersion.appVersion(environment: environment) else {
+            return
+        }
+        Task { [weak self] in
+            let serverVersion = await Task.detached(priority: .utility) {
+                AttachedServerVersion.version(ofProcess: Int32(pid), environment: environment)
+            }.value
+            guard let self,
+                  self.attachedToOutsideServer,
+                  self.health?.startup?.pid == pid,
+                  let notice = self.outsideServerNotice,
+                  let label = AttachedServerVersion.notice(serverVersion: serverVersion, appVersion: appVersion),
+                  !notice.hasSuffix(label)
+            else { return }
+            self.outsideServerNotice = notice + " " + label
+        }
+    }
+
     /// Occupant-aware copy for startup failures. Port collisions get a
     /// sentence a user can act on instead of the raw error description.
     nonisolated static func humanizedStartFailure(_ error: Error, port: Int) -> String {
@@ -2212,15 +2279,95 @@ public final class MTPLXBackendStore: ObservableObject {
         }
     }
 
+    /// Fetches the pack's block drafter before a launch that would draft
+    /// with it and finds none on disk (`DrafterAutoFetch`): Default mode on
+    /// an M5 or newer Mac with 48 GB or more, or S-Mode on any Mac. It
+    /// never fails the launch: offline, an error or a Stop leave the engine
+    /// on the model's own MTP head, exactly as before. Nil when this launch
+    /// has nothing to fetch.
+    @discardableResult
+    func installDrafterIfLaunchUsesIt(
+        configuration: MTPLXAppConfiguration,
+        chipGeneration: Int? = DetectedHardware.generationNumber(
+            in: HardwareInspector.detectLocalHardware().chipName
+        ),
+        memoryBytes: UInt64? = nil
+    ) async -> DrafterAutoFetch.Outcome? {
+        // A transfer the user started owns the pack until it ends.
+        guard modelPackUpdatingRepoID == nil else { return nil }
+        let row = modelUpdates.checkRow(
+            installedPath: DrafterAutoFetch.packFolder(for: configuration.model)?.path,
+            repoID: MTPLXModelOption.option(matching: configuration.model)?.hfModelID ?? configuration.model
+        )
+        let decision = DrafterAutoFetch.decision(
+            configuration: configuration,
+            chipGeneration: chipGeneration,
+            memoryBytes: memoryBytes ?? ProcessInfo.processInfo.physicalMemory,
+            checkRow: row?.optionalDrafter
+        )
+        guard case .fetch(let pack, let drafterFolder) = decision,
+              drafterAutoFetchAttempted.insert(pack.path).inserted
+        else { return nil }
+
+        let phaseBefore = startupPhase
+        startupPhase = .installingDrafter
+        await supervisor.logs.append(
+            "this launch drafts with the block drafter and \(pack.path) has none; fetching it first",
+            stream: .system
+        )
+        let downloader = modelDownloader
+        let environment = MTPLXAppConfiguration.hfMirrorEnvironment(configuration.hfEndpoint) ?? [:]
+        let task = Task.detached(priority: .userInitiated) {
+            await DrafterAutoFetch.fetch(
+                pack: pack,
+                drafterFolder: drafterFolder,
+                downloader: downloader,
+                environment: environment
+            )
+        }
+        drafterAutoFetchTask = task
+        let outcome = await task.value
+        drafterAutoFetchTask = nil
+        if startupPhase == .installingDrafter { startupPhase = phaseBefore }
+
+        switch outcome {
+        case .installed:
+            cachedLocalDrafterModel = nil
+            if let row, let index = modelUpdates.firstIndex(where: { $0.id == row.id }) {
+                modelUpdates[index].optionalDrafter?.installed = true
+            }
+            await supervisor.logs.append("faster drafter installed into \(pack.path)", stream: .system)
+        case .failedOpen(let reason):
+            await supervisor.logs.append(
+                "the faster drafter was not installed (\(reason)); starting with the model's own MTP head",
+                stream: .system
+            )
+        }
+        return outcome
+    }
+
     /// Make sure a runtime exists before spawning the daemon. The decision
     /// is local (bundled wheel, app-owned venv); the runtime card's
     /// manifest comparison and version probe run afterwards in the
     /// background rather than ahead of the launch.
     private func prepareRuntimeForDaemonStart() async throws {
         startupPhase = .launching
-        defer { scheduleRuntimeUpdateStatusRefresh() }
+        preparingRuntimeForStart = true
+        defer {
+            preparingRuntimeForStart = false
+            scheduleRuntimeUpdateStatusRefresh()
+        }
         do {
-            _ = try await runtimeUpdateService.prepareRuntimeForLaunch()
+            _ = try await runtimeUpdateService.prepareRuntimeForLaunch { [weak self] key in
+                // The routine check is one version probe and stays
+                // "Launching". An install, a repair, or a wait on another
+                // install takes minutes: name it.
+                guard key != "Checking MTPLX runtime" else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.preparingRuntimeForStart else { return }
+                    self.startupPhase = .updatingRuntime
+                }
+            }
             runtimeUpdateFailure = nil
         } catch {
             runtimeUpdateFailure = (error as? LocalizedError)?.errorDescription
@@ -2326,6 +2473,7 @@ public final class MTPLXBackendStore: ObservableObject {
         // lifecycle before asking the supervisor to stop so its terminal
         // snapshot cannot run a duplicate passive cleanup afterward.
         stopGeneration &+= 1
+        drafterAutoFetchTask?.cancel()
         let stoppingLifecycleEpoch = supervisor.supervisionSnapshot().lifecycleEpoch
         if stoppingLifecycleEpoch > 0 {
             lastTerminalCleanupLifecycleEpoch = max(
@@ -2830,7 +2978,7 @@ public final class MTPLXBackendStore: ObservableObject {
             health = existing
             currentFanMode = verifiedFanMode(from: existing)
                 ?? currentFanMode
-                ?? MTPLXFanMode.normalized(configuration.fanMode).rawValue
+                ?? fanMode(for: configuration).rawValue
             fanRestoreRequiredOnStop = fanRestoreRequiredOnStop
                 || modeRequiresFanRestore(currentFanMode)
             try await flushPendingLiveSettingsIfNeeded(target: .benchmark)
@@ -2855,7 +3003,7 @@ public final class MTPLXBackendStore: ObservableObject {
             health = ready
             currentFanMode = verifiedFanMode(from: ready)
                 ?? currentFanMode
-                ?? MTPLXFanMode.normalized(configuration.fanMode).rawValue
+                ?? fanMode(for: configuration).rawValue
             fanRestoreRequiredOnStop = fanRestoreRequiredOnStop
                 || modeRequiresFanRestore(currentFanMode)
             try await flushPendingLiveSettingsIfNeeded(target: .benchmark)
@@ -4254,7 +4402,7 @@ public final class MTPLXBackendStore: ObservableObject {
         daemonUnresponsiveFor = nil
         currentFanMode = verifiedFanMode(from: payload)
             ?? currentFanMode
-            ?? MTPLXFanMode.normalized(configuration.fanMode).rawValue
+            ?? fanMode(for: configuration).rawValue
         // A recovery still waiting for some other launch has nothing to do.
         lateHealthRecoveryTask?.cancel()
         lateHealthRecoveryTask = nil
@@ -4416,7 +4564,7 @@ public final class MTPLXBackendStore: ObservableObject {
                     // nil-default every 3 s on daemons without a receipt.
                     let resolvedFanMode = self.verifiedFanMode(from: health)
                         ?? self.currentFanMode
-                        ?? MTPLXFanMode.normalized(self.configuration.fanMode).rawValue
+                        ?? self.fanMode(for: self.configuration).rawValue
                     if self.currentFanMode != resolvedFanMode {
                         self.currentFanMode = resolvedFanMode
                     }
@@ -5002,8 +5150,13 @@ public final class MTPLXBackendStore: ObservableObject {
         return trimmed.isEmpty ? tr("Download failed. Try again.") : trimmed
     }
 
+    /// The fan mode a launch of `configuration` runs with: the saved one,
+    /// or Default where the saved one pins fans this Mac does not have. The
+    /// same rule as the launch argv, so the store never waits for a ramp
+    /// the launch did not ask for.
     private func fanMode(for configuration: MTPLXAppConfiguration) -> MTPLXFanMode {
         MTPLXFanMode.normalized(configuration.fanMode)
+            .launchable(fanless: MTPLXFanHardware.isFanless(environment: commandBuilder.environment))
     }
 
     private func requiresStartupFanRamp(_ configuration: MTPLXAppConfiguration) -> Bool {
@@ -5029,10 +5182,10 @@ public final class MTPLXBackendStore: ObservableObject {
     /// `configuration` (never the `"default"` hardware restore state written on
     /// Stop).
     public var effectiveFanMode: MTPLXFanMode {
-        if canApplyFanModeLive {
-            return MTPLXFanMode.normalized(currentFanMode ?? configuration.fanMode)
+        if canApplyFanModeLive, let currentFanMode {
+            return MTPLXFanMode.normalized(currentFanMode)
         }
-        return MTPLXFanMode.normalized(configuration.fanMode)
+        return fanMode(for: configuration)
     }
 
     /// POST `/v1/mtplx/thermal/fan_mode {"mode": mode}` and update
@@ -5162,7 +5315,7 @@ public final class MTPLXBackendStore: ObservableObject {
         switch phase {
         case .waitingForOwnedHealth, .rampingFans, .warming:
             return true
-        case .idle, .launching, .ready, .failed:
+        case .idle, .updatingRuntime, .installingDrafter, .launching, .ready, .failed:
             return fanRestoreRequiredOnStop || modeRequiresFanRestore(currentFanMode)
         }
     }
@@ -6317,7 +6470,7 @@ public final class MTPLXBackendStore: ObservableObject {
                 guard !Task.isCancelled else { return }
                 self.health = recoveredHealth
                 self.currentFanMode = self.verifiedFanMode(from: recoveredHealth)
-                    ?? MTPLXFanMode.normalized(self.configuration.fanMode).rawValue
+                    ?? self.fanMode(for: self.configuration).rawValue
                 self.fanRestoreRequiredOnStop = self.fanRestoreRequiredOnStop
                     || self.modeRequiresFanRestore(self.currentFanMode)
                 let lifecycleEpoch = self.supervisor.supervisionSnapshot().lifecycleEpoch

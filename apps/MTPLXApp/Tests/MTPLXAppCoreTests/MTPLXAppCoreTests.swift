@@ -1172,13 +1172,13 @@ final class MTPLXAppCoreTests: XCTestCase {
         let command = try builder.buildServeCommand(
             configuration: MTPLXAppConfiguration(
                 executablePath: fake.path,
-                model: "/Users/youssof/Documents/MTPLX/models/Qwen3.6-35B-A3B-MTPLX-Official4-CyanKiwiMTP-CleanRecipe",
+                model: "/Users/tester/Documents/MTPLX/models/Qwen3.6-35B-A3B-MTPLX-Official4-CyanKiwiMTP-CleanRecipe",
                 profile: "sustained"
             )
         )
 
-        XCTAssertTrue(command.arguments.containsInOrder(["--depth", "1"]))
-        XCTAssertTrue(command.arguments.containsInOrder(["--verify-strategy", "target_prefix"]))
+        XCTAssertFalse(command.arguments.containsInOrder(["--depth", "1"]))
+        XCTAssertFalse(command.arguments.containsInOrder(["--verify-strategy", "target_prefix"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--temperature", "0.6"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--top-p", "0.95"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--top-k", "20"]))
@@ -1194,7 +1194,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         let command = try builder.buildServeCommand(
             configuration: MTPLXAppConfiguration(
                 executablePath: fake.path,
-                model: "/Users/youssof/.mtplx/models/Youssofal--Qwen3.6-27B-MTPLX-Optimized-Speed",
+                model: "/Users/tester/.mtplx/models/Youssofal--Qwen3.6-27B-MTPLX-Optimized-Speed",
                 profile: "auto"
             )
         )
@@ -1219,7 +1219,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         let command = try builder.buildServeCommand(
             configuration: MTPLXAppConfiguration(
                 executablePath: fake.path,
-                model: "/Users/youssof/.mtplx/models/Youssofal--Qwen3.6-27B-MTPLX-Optimized-Speed-FP16",
+                model: "/Users/tester/.mtplx/models/Youssofal--Qwen3.6-27B-MTPLX-Optimized-Speed-FP16",
                 profile: "auto"
             )
         )
@@ -1240,7 +1240,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         let command = try builder.buildServeCommand(
             configuration: MTPLXAppConfiguration(
                 executablePath: fake.path,
-                model: "/Users/youssof/.mtplx/models/Youssofal--Qwen3.6-27B-MTPLX-Optimized-Quality",
+                model: "/Users/tester/.mtplx/models/Youssofal--Qwen3.6-27B-MTPLX-Optimized-Quality",
                 profile: "auto"
             )
         )
@@ -1456,7 +1456,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         let command = try builder.buildServeCommand(
             configuration: MTPLXAppConfiguration(
                 executablePath: fake.path,
-                model: "/Users/youssof/.mtplx/models/Youssofal--Qwen3.6-27B-MTPLX-Optimized-Quality-FP16",
+                model: "/Users/tester/.mtplx/models/Youssofal--Qwen3.6-27B-MTPLX-Optimized-Quality-FP16",
                 profile: "auto"
             )
         )
@@ -1473,8 +1473,8 @@ final class MTPLXAppCoreTests: XCTestCase {
         let fake = try makeExecutable(named: "mtplx")
         let builder = MTPLXCommandBuilder(environment: ["PATH": fake.deletingLastPathComponent().path])
         for model in [
-            "/Users/youssof/.mtplx/models/Youssofal--Qwen3.5-9B-MTPLX-Optimized-Speed",
-            "/Users/youssof/.mtplx/models/Youssofal--Qwen3.5-9B-MTPLX-Optimized-Speed-FP16",
+            "/Users/tester/.mtplx/models/Youssofal--Qwen3.5-9B-MTPLX-Optimized-Speed",
+            "/Users/tester/.mtplx/models/Youssofal--Qwen3.5-9B-MTPLX-Optimized-Speed-FP16",
         ] {
             let command = try builder.buildServeCommand(
                 configuration: MTPLXAppConfiguration(
@@ -1507,7 +1507,7 @@ final class MTPLXAppCoreTests: XCTestCase {
             // though the engine's turbo set carries it.
             "Youssofal/Qwen3.6-27B-MTPLX-Optimized",
             // A renamed local dir of a flagship artifact.
-            "/Users/youssof/models/my-favorite-model",
+            "/Users/tester/models/my-favorite-model",
         ] {
             let command = try builder.buildServeCommand(
                 configuration: MTPLXAppConfiguration(
@@ -1529,7 +1529,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         let command = try builder.buildServeCommand(
             configuration: MTPLXAppConfiguration(
                 executablePath: fake.path,
-                model: "/Users/youssof/.mtplx/models/Youssofal--Qwen3.6-27B-MTPLX-Optimized-Speed",
+                model: "/Users/tester/.mtplx/models/Youssofal--Qwen3.6-27B-MTPLX-Optimized-Speed",
                 profile: "sustained",
                 modelControlsMode: "advanced",
                 profileLegacyDefaultMigrated: true
@@ -2682,7 +2682,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         let command = try builder.buildServeCommand(
             configuration: MTPLXAppConfiguration(
                 executablePath: fake.path,
-                model: "/Users/youssof/Documents/MTPLX/models/Step-3.7-Flash-MTPLX-step3p5",
+                model: "/Users/tester/Documents/MTPLX/models/Step-3.7-Flash-MTPLX-step3p5",
                 profile: "sustained",
                 pagedKVQuantization: "q8",
                 liveSettingsModelFamily: "step",
@@ -2729,7 +2729,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         let command = try builder.buildServeCommand(
             configuration: MTPLXAppConfiguration(
                 executablePath: fake.path,
-                model: "/Users/youssof/Documents/MTPLX/models/Step-3.7-Flash-MTPLX-step3p5",
+                model: "/Users/tester/Documents/MTPLX/models/Step-3.7-Flash-MTPLX-step3p5",
                 profile: "sustained",
                 pagedKVQuantization: "q8",
                 liveSettingsModelFamily: "step",
@@ -2758,7 +2758,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         let command = try builder.buildServeCommand(
             configuration: MTPLXAppConfiguration(
                 executablePath: fake.path,
-                model: "/Users/youssof/Documents/MTPLX/models/Step-3.7-Flash-MTPLX-step3p5",
+                model: "/Users/tester/Documents/MTPLX/models/Step-3.7-Flash-MTPLX-step3p5",
                 reasoning: "on",
                 reasoningEffort: "high",
                 liveSettingsModelFamily: "step"
@@ -2782,7 +2782,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         let command = try builder.buildServeCommand(
             configuration: MTPLXAppConfiguration(
                 executablePath: fake.path,
-                model: "/Users/youssof/Documents/MTPLX/models/Step-3.7-Flash-MTPLX-step3p5",
+                model: "/Users/tester/Documents/MTPLX/models/Step-3.7-Flash-MTPLX-step3p5",
                 reasoning: "off",
                 reasoningEffort: "high",
                 liveSettingsModelFamily: "step"
@@ -3630,7 +3630,7 @@ final class MTPLXAppCoreTests: XCTestCase {
 
     func testHermesGatewayStatusClassifiesStaleLaunchAgent() throws {
         let output = """
-        Launchd plist: /Users/youssof/Library/LaunchAgents/ai.hermes.gateway.plist
+        Launchd plist: /Users/tester/Library/LaunchAgents/ai.hermes.gateway.plist
         Service definition is stale relative to the current Hermes install
           Run: hermes gateway start
         Gateway service is loaded
@@ -3703,22 +3703,22 @@ final class MTPLXAppCoreTests: XCTestCase {
     func testHermesTerminalCleanupOnlyMatchesAppLaunchedChat() throws {
         XCTAssertTrue(
             HermesIntegration.isAppLaunchedTerminalAgentCommand(
-                "/Users/youssof/.local/bin/hermes -p mtplx chat --model mtplx-qwen36-27b-optimized-speed --toolsets terminal,file,web,browser,messaging --yolo --source mtplx-app"
+                "/Users/tester/.local/bin/hermes -p mtplx chat --model mtplx-qwen36-27b-optimized-speed --toolsets terminal,file,web,browser,messaging --yolo --source mtplx-app"
             )
         )
         XCTAssertTrue(
             HermesIntegration.isAppLaunchedTerminalAgentCommand(
-                "/Users/youssof/.hermes/hermes-agent/venv/bin/python3 /Users/youssof/.local/bin/hermes -p mtplx chat --model mtplx-qwen36-27b-optimized-speed --toolsets terminal,file,web,browser,messaging --yolo --source mtplx-app"
+                "/Users/tester/.hermes/hermes-agent/venv/bin/python3 /Users/tester/.local/bin/hermes -p mtplx chat --model mtplx-qwen36-27b-optimized-speed --toolsets terminal,file,web,browser,messaging --yolo --source mtplx-app"
             )
         )
         XCTAssertFalse(
             HermesIntegration.isAppLaunchedTerminalAgentCommand(
-                "/Users/youssof/.local/bin/hermes -p personal chat --source cli"
+                "/Users/tester/.local/bin/hermes -p personal chat --source cli"
             )
         )
         XCTAssertFalse(
             HermesIntegration.isAppLaunchedTerminalAgentCommand(
-                "/Users/youssof/.hermes/hermes-agent/venv/bin/python -m hermes_cli.main gateway run --replace"
+                "/Users/tester/.hermes/hermes-agent/venv/bin/python -m hermes_cli.main gateway run --replace"
             )
         )
         XCTAssertFalse(
@@ -3817,12 +3817,12 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertEqual(qwen9b.shortName, "Qwen 3.5 9B Optimized Speed")
         XCTAssertTrue(
             qwen9b.matches(
-                "/Users/youssof/Documents/MTPLX/models/Qwen-Qwen3.5-9B-MTPLX-Speed-6bit-OfficialCLI"
+                "/Users/tester/Documents/MTPLX/models/Qwen-Qwen3.5-9B-MTPLX-Speed-6bit-OfficialCLI"
             )
         )
         XCTAssertEqual(
             MTPLXModelOption.displayName(
-                for: "/Users/youssof/Documents/MTPLX/models/Qwen-Qwen3.5-9B-MTPLX-Speed-6bit-OfficialCLI"
+                for: "/Users/tester/Documents/MTPLX/models/Qwen-Qwen3.5-9B-MTPLX-Speed-6bit-OfficialCLI"
             ),
             "Qwen 3.5 9B Optimized Speed"
         )
@@ -3868,7 +3868,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertEqual(qwen35b.shortName, "Qwen 3.6 35B-A3B Optimized Speed")
         XCTAssertTrue(
             qwen35b.matches(
-                "/Users/youssof/Documents/MTPLX/models/Qwen3.6-35B-A3B-MTPLX-Official4-CyanKiwiMTP-CleanRecipe"
+                "/Users/tester/Documents/MTPLX/models/Qwen3.6-35B-A3B-MTPLX-Official4-CyanKiwiMTP-CleanRecipe"
             )
         )
         XCTAssertEqual(MTPLXModelOption.modelFamily(for: qwen35b.resolvedReference), "qwen3_6")
@@ -3924,7 +3924,7 @@ final class MTPLXAppCoreTests: XCTestCase {
     func testAppConfigurationCompatibleTunedDepthMatchesQwen35BLocalPath() throws {
         let tunedAt = Date(timeIntervalSince1970: 1_780_000_000)
         let config = MTPLXAppConfiguration(
-            model: "/Users/youssof/Documents/MTPLX/models/Qwen3.6-35B-A3B-MTPLX-Official4-CyanKiwiMTP-CleanRecipe",
+            model: "/Users/tester/Documents/MTPLX/models/Qwen3.6-35B-A3B-MTPLX-Official4-CyanKiwiMTP-CleanRecipe",
             tunedControlRecord: TunedControlRecord(
                 modelID: "Youssofal/Qwen3.6-35B-A3B-MTPLX-Optimized-Speed",
                 modelFamily: "qwen3_6",
@@ -3951,7 +3951,7 @@ final class MTPLXAppCoreTests: XCTestCase {
             tunedAt: tunedAt
         )
         let qwen27B = MTPLXAppConfiguration(
-            model: "/Users/youssof/.mtplx/models/Youssofal--Qwen3.6-27B-MTPLX-Optimized-Speed",
+            model: "/Users/tester/.mtplx/models/Youssofal--Qwen3.6-27B-MTPLX-Optimized-Speed",
             tunedControlRecord: record
         )
         let gemmaLegacy = MTPLXAppConfiguration(
@@ -5730,7 +5730,7 @@ final class MTPLXAppCoreTests: XCTestCase {
 
         let result = try integration.sync(
             configuration: MTPLXAppConfiguration(
-                model: "/Users/youssof/Documents/MTPLX/models/hf-release/Gemma4-MTPLX-Optimized-Speed",
+                model: "/Users/tester/Documents/MTPLX/models/hf-release/Gemma4-MTPLX-Optimized-Speed",
                 host: "127.0.0.1",
                 port: 18095,
                 contextWindow: nil
@@ -5765,7 +5765,7 @@ final class MTPLXAppCoreTests: XCTestCase {
 
         let result = try integration.sync(
             configuration: MTPLXAppConfiguration(
-                model: "/Users/youssof/Documents/MTPLX/models/Qwen3.6-35B-A3B-MTPLX-Optimized-Speed",
+                model: "/Users/tester/Documents/MTPLX/models/Qwen3.6-35B-A3B-MTPLX-Optimized-Speed",
                 host: "127.0.0.1",
                 port: 18097,
                 contextWindow: nil
@@ -5792,7 +5792,7 @@ final class MTPLXAppCoreTests: XCTestCase {
 
         let result = try integration.sync(
             configuration: MTPLXAppConfiguration(
-                model: "/Users/youssof/Documents/MTPLX/models/Qwen3.5-4B-MTPLX-Optimized-Speed",
+                model: "/Users/tester/Documents/MTPLX/models/Qwen3.5-4B-MTPLX-Optimized-Speed",
                 host: "127.0.0.1",
                 port: 18098,
                 contextWindow: nil
@@ -5819,7 +5819,7 @@ final class MTPLXAppCoreTests: XCTestCase {
 
         let result = try integration.sync(
             configuration: MTPLXAppConfiguration(
-                model: "/Users/youssof/Documents/MTPLX/models/Step-3.7-Flash-MTPLX-step3p5",
+                model: "/Users/tester/Documents/MTPLX/models/Step-3.7-Flash-MTPLX-step3p5",
                 host: "127.0.0.1",
                 port: 18096,
                 contextWindow: nil
@@ -6268,7 +6268,7 @@ final class MTPLXAppCoreTests: XCTestCase {
 
         let result = try integration.sync(
             configuration: MTPLXAppConfiguration(
-                model: "/Users/youssof/Documents/MTPLX/models/hf-release/Gemma4-MTPLX-Optimized-Speed",
+                model: "/Users/tester/Documents/MTPLX/models/hf-release/Gemma4-MTPLX-Optimized-Speed",
                 host: "127.0.0.1",
                 port: 18095,
                 contextWindow: nil
@@ -6292,7 +6292,7 @@ final class MTPLXAppCoreTests: XCTestCase {
 
         let result = try integration.sync(
             configuration: MTPLXAppConfiguration(
-                model: "/Users/youssof/Documents/MTPLX/models/Step-3.7-Flash-MTPLX-step3p5",
+                model: "/Users/tester/Documents/MTPLX/models/Step-3.7-Flash-MTPLX-step3p5",
                 host: "127.0.0.1",
                 port: 18096,
                 contextWindow: nil
@@ -9623,7 +9623,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         let command = try builder.buildServeCommand(
             configuration: MTPLXAppConfiguration(
                 executablePath: fake.path,
-                model: "/Users/youssof/Documents/MTPLX/models/hf-release/Gemma4-MTPLX-Optimized-Speed",
+                model: "/Users/tester/Documents/MTPLX/models/hf-release/Gemma4-MTPLX-Optimized-Speed",
                 tunedControlRecord: TunedControlRecord(
                     modelID: "Youssofal/Gemma4-MTPLX-Optimized-Speed",
                     modelFamily: "gemma4",

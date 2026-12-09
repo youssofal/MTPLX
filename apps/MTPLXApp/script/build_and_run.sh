@@ -499,6 +499,14 @@ if [[ "$PUBLIC_RELEASE" == "1" ]]; then
     echo "set MTPLX_RUNTIME_WHEEL to the release wheel (absolute path)" >&2
     exit 1
   fi
+  # The check above accepts any wheel. Both wheels a release ships, the
+  # baseline and the one in Runtime/Native, must carry the compiled
+  # engine: a pure-Python wheel installs, runs, and serves every model on
+  # the slower MLX path. A Sparkle rehearsal bundle is never shipped and
+  # may say so to build without them.
+  if [[ "${MTPLX_APP_ALLOW_PURE_RUNTIME_WHEEL:-0}" != "1" ]]; then
+    "$ROOT/script/require_native_runtime_wheel.sh" "$BUNDLE_DIR"
+  fi
   if [[ ! -x "$BUNDLE_DIR/Contents/Resources/PythonRuntime/bin/python3" ]]; then
     echo "error: public release bundle has no bundled Python runtime under Contents/Resources/PythonRuntime" >&2
     echo "set MTPLX_BUNDLED_PYTHON_DIR to an extracted python-build-standalone tree" >&2

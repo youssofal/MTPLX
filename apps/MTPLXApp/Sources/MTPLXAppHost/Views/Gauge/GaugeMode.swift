@@ -245,6 +245,8 @@ enum GaugeMode: Equatable {
 /// The intermediate daemon states between "stopped" and "running" map
 /// to this enum so the gauge spinner can label itself appropriately.
 public enum LoadingPhase: String, Equatable, Sendable {
+    case updatingRuntime
+    case installingDrafter
     case starting
     case waitingForServer
     case rampingFans
@@ -253,6 +255,8 @@ public enum LoadingPhase: String, Equatable, Sendable {
 
     public var label: String {
         switch self {
+        case .updatingRuntime: return tr("UPDATING RUNTIME")
+        case .installingDrafter: return tr("INSTALLING DRAFTER")
         case .starting: return tr("STARTING")
         case .waitingForServer: return tr("WAITING FOR MODEL")
         case .rampingFans: return tr("RAMPING FANS")

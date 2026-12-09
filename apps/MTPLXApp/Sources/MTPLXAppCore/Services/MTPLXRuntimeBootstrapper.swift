@@ -45,8 +45,53 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
 
     private let environment: [String: String]
 
+    /// One install at a time in this process. Play, the model update check,
+    /// a pack download and the tuner all call `installOrUpdate`, and on the
+    /// first launch after an app update every one of them finds the same
+    /// stale venv: two `pip install` runs in one `site-packages` tear it.
+    private static let installGate = NSLock()
+
+    /// The lock file two copies of the app share, beside the venv it guards.
+    static func installLockURL(environment: [String: String]) -> URL {
+        URL(fileURLWithPath: MTPLXCommandBuilder.appRuntimeDirectory(environment: environment))
+            .deletingLastPathComponent()
+            .appendingPathComponent("runtime-install.lock")
+    }
+
     /// Status callbacks carry English localization keys, never rendered text.
+    ///
+    /// Serialized: a second caller waits for the first and then finds the
+    /// venv it installed, so it returns without installing anything.
     public func installOrUpdate(status: (@Sendable (String) -> Void)? = nil) throws -> URL {
+        if !Self.installGate.try() {
+            status?("Waiting for the MTPLX runtime install to finish")
+            Self.installGate.lock()
+        }
+        defer { Self.installGate.unlock() }
+        // The advisory lock covers a second copy of the app on the same
+        // venv. Close-on-exec keeps it out of every child, so a daemon can
+        // never hold it. A lock file that cannot be opened is not a reason
+        // to refuse an install: the process gate above still holds.
+        let lockURL = Self.installLockURL(environment: environment)
+        try? FileManager.default.createDirectory(
+            at: lockURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        let lockFile = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o644)
+        if lockFile >= 0, flock(lockFile, LOCK_EX | LOCK_NB) != 0 {
+            status?("Waiting for the MTPLX runtime install to finish")
+            flock(lockFile, LOCK_EX)
+        }
+        defer {
+            if lockFile >= 0 {
+                flock(lockFile, LOCK_UN)
+                close(lockFile)
+            }
+        }
+        return try installOrUpdateLocked(status: status)
+    }
+
+    private func installOrUpdateLocked(status: (@Sendable (String) -> Void)?) throws -> URL {
         status?("Checking MTPLX runtime")
         let minimumVersion = minimumRuntimeVersion()
         let bundledWheel = MTPLXCommandBuilder.bundledRuntimeWheelPath(environment: environment)
@@ -187,11 +232,85 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
 
     // MARK: - Runtime import health (self-healing venv)
 
-    /// The imports a daemon launch actually needs to survive. `mlx.core`
-    /// is the native-extension pair (core.cpython-*.so ↔ libmlx dylib)
-    /// that a torn upgrade or a foreign pip session leaves mismatched;
-    /// `mtplx` catches a gutted package install.
-    static let importHealthProbeSource = "import mlx.core, mtplx"
+    /// What a daemon launch needs to run at full speed. `mlx.core` is the
+    /// native-extension pair (core.cpython-*.so ↔ libmlx dylib) that a torn
+    /// upgrade or a foreign pip session leaves mismatched; `mtplx` catches a
+    /// gutted package install. The last statement loads the compiled engine
+    /// and runs its start check, the one the server runs before it serves:
+    /// an engine built for another MLX, one that fails its self check, or
+    /// one whose file is gone leaves the imports green and the server on
+    /// the slower MLX path.
+    ///
+    /// The start check is safe beside a running model: it takes MLX's Metal
+    /// device from one 64-byte buffer, frees it, and opens a command queue.
+    /// It loads no weights and submits no GPU work.
+    static let importHealthProbeSource =
+        "import sys, mlx.core, mtplx; from mtplx.engine import runtime; "
+        + "sys.exit(0 if runtime.available() else '\(engineUnavailableMarker)' + runtime.unavailable())"
+
+    /// What the probe's last line starts with when the imports work and the
+    /// compiled engine does not load.
+    static let engineUnavailableMarker = "native engine unavailable: "
+
+    /// What the probe found.
+    enum ProbeResult: Equatable {
+        case healthy
+        /// The imports fail: the daemon would die before `/health`.
+        case importFailed(output: String)
+        /// The imports work and the compiled engine does not load: the
+        /// server would run, on the slower MLX path.
+        case engineUnavailable(reason: String)
+    }
+
+    /// Whether `wheel` is built to carry the compiled engine. Every wheel a
+    /// release bundle ships is a platform wheel and does. A pure-Python
+    /// wheel (`py3-none-any`: a development or rehearsal build) has none,
+    /// so the engine reporting itself missing there is the wheel as built.
+    static func wheelShipsEngine(_ wheel: URL) -> Bool {
+        !wheel.lastPathComponent.hasSuffix("-none-any.whl")
+    }
+
+    static func probeResult(failureOutput output: String) -> ProbeResult {
+        let last = output
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .last { !$0.isEmpty }
+        guard let last, last.hasPrefix(engineUnavailableMarker) else {
+            return .importFailed(output: output)
+        }
+        return .engineUnavailable(reason: String(last.dropFirst(engineUnavailableMarker.count)))
+    }
+
+    /// Marker recording the wheel whose compiled engine still would not load
+    /// after a reinstall, and why. With it the venv is reused as it is: the
+    /// same wheel on the same Mac fails the same way, so rebuilding again
+    /// would cost minutes and a download on every launch. It lives inside
+    /// the venv, so a new wheel or a rebuild starts without it.
+    static func engineUnavailableMarkerURL(runtimeDir: URL) -> URL {
+        runtimeDir.appendingPathComponent("native-engine-unavailable.txt")
+    }
+
+    /// The reason recorded for `fingerprint`, nil when its engine loads (or
+    /// has not been tried).
+    static func recordedEngineUnavailable(fingerprint: String, runtimeDir: URL) -> String? {
+        guard let raw = try? String(
+            contentsOf: engineUnavailableMarkerURL(runtimeDir: runtimeDir),
+            encoding: .utf8
+        ) else {
+            return nil
+        }
+        let lines = raw.split(whereSeparator: \.isNewline).map(String.init)
+        guard lines.first == fingerprint else { return nil }
+        return lines.dropFirst().first ?? ""
+    }
+
+    static func recordEngineUnavailable(reason: String, fingerprint: String, runtimeDir: URL) {
+        try? "\(fingerprint)\n\(reason)\n".write(
+            to: engineUnavailableMarkerURL(runtimeDir: runtimeDir),
+            atomically: true,
+            encoding: .utf8
+        )
+    }
 
     /// Marker recording the wheel fingerprint whose venv passed the
     /// import probe. Lives inside the venv so it dies with the install
@@ -331,7 +450,8 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
     /// bytecode there and breaking the app's signature.
     static let importHealthProbeArguments = ["-I", "-B", "-c", importHealthProbeSource]
 
-    func runtimeImportProbeFailure(runtimeDir: URL) -> String? {
+    /// Probes the venv installed from `wheel`.
+    func runtimeImportProbe(runtimeDir: URL, wheel: URL) -> ProbeResult {
         let venvPython = runtimeDir
             .appendingPathComponent("bin")
             .appendingPathComponent("python")
@@ -339,19 +459,19 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
             _ = try run(
                 executable: venvPython,
                 arguments: Self.importHealthProbeArguments,
-                displayCommand: "runtime python -c '\(Self.importHealthProbeSource)'",
+                displayCommand: "runtime python import and engine check",
                 timeout: 120
             )
-            return nil
+            return .healthy
         } catch MTPLXRuntimeBootstrapperError.commandFailed(_, _, let output) {
-            return output
+            let result = Self.probeResult(failureOutput: output)
+            if result == .engineUnavailable(reason: "module_missing"), !Self.wheelShipsEngine(wheel) {
+                return .healthy
+            }
+            return result
         } catch {
-            return error.localizedDescription
+            return .importFailed(output: error.localizedDescription)
         }
-    }
-
-    func runtimeImportProbeSucceeds(runtimeDir: URL) -> Bool {
-        runtimeImportProbeFailure(runtimeDir: runtimeDir) == nil
     }
 
     /// Reuse gate for an already-installed app-managed venv: fast-path on
@@ -382,8 +502,18 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
            Self.recordedImportHealth(runtimeDir: runtimeDir) == fingerprint {
             return true
         }
-        guard runtimeImportProbeSucceeds(runtimeDir: runtimeDir) else {
+        switch runtimeImportProbe(runtimeDir: runtimeDir, wheel: selected) {
+        case .healthy:
+            break
+        case .importFailed:
             return false
+        case .engineUnavailable:
+            // Rebuild once per wheel. A venv this wheel was already
+            // reinstalled into, with the engine still refusing to load, is
+            // kept: it serves, and the app says it is on the MLX path.
+            guard let fingerprint,
+                  Self.recordedEngineUnavailable(fingerprint: fingerprint, runtimeDir: runtimeDir) != nil
+            else { return false }
         }
         if let fingerprint {
             Self.recordImportHealth(fingerprint: fingerprint, runtimeDir: runtimeDir)
@@ -502,6 +632,10 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
                 output: error.localizedDescription
             )
         }
+        // Quit stops an install in flight too. The lock above dies with the
+        // app, so a `pip` left running by the quit an app update asks for
+        // would install the old wheel under the new app's install.
+        AppQuitChildren.shared.track(process)
         if finished.wait(timeout: .now() + timeout) == .timedOut {
             process.terminate()
             if finished.wait(timeout: .now() + 10) == .timedOut {
@@ -653,7 +787,25 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
         // being trusted: pip can resolve an mlx whose extension and dylib
         // disagree, and surfacing that here (with a retryable error) beats
         // a daemon that dies before /health with no explanation.
-        if let failure = runtimeImportProbeFailure(runtimeDir: runtimeDir) {
+        let fingerprint = try? Self.wheelFingerprint(of: wheel)
+        switch runtimeImportProbe(runtimeDir: runtimeDir, wheel: wheel) {
+        case .healthy:
+            try? FileManager.default.removeItem(
+                at: Self.engineUnavailableMarkerURL(runtimeDir: runtimeDir)
+            )
+        case .engineUnavailable(let reason):
+            // The package was just reinstalled from this bundle and its
+            // engine still does not load, so another install changes
+            // nothing. The runtime works, slower: keep it and say so
+            // loudly here; the running server reports the same reason and
+            // the app shows it as a notice. Refusing the runtime would
+            // leave a Mac whose GPU fails the engine's self check with no
+            // engine at all.
+            Self.logger.error("Native engine unavailable after install; serving on the MLX path: \(reason, privacy: .public)")
+            if let fingerprint {
+                Self.recordEngineUnavailable(reason: reason, fingerprint: fingerprint, runtimeDir: runtimeDir)
+            }
+        case .importFailed(let failure):
             let os = ProcessInfo.processInfo.operatingSystemVersion
             if !Self.importFailsOnThisMacOS(os) {
                 // No rebuild fixes a macOS that cannot load MLX; everywhere
@@ -671,7 +823,7 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
             )
         }
         Self.recordWheelFingerprint(for: wheel, runtimeDir: runtimeDir)
-        if let fingerprint = try? Self.wheelFingerprint(of: wheel) {
+        if let fingerprint {
             Self.recordImportHealth(fingerprint: fingerprint, runtimeDir: runtimeDir)
         }
         Self.clearRuntimeImportRecheck(environment: environment)

@@ -788,6 +788,12 @@ struct InferenceParamsOverlay: View, Equatable {
                 .font(.caption2)
                 .foregroundStyle(Brand.typeTertiary)
                 .fixedSize(horizontal: false, vertical: true)
+            if let note = FanModeToggle.fanlessNote {
+                Text(note)
+                    .font(.caption2)
+                    .foregroundStyle(Brand.typeTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             // Saved but not applied live: say so instead of reading as verified.
             if let notice = snapshot.fanModeApplyNotice {
                 Text(notice)

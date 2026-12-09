@@ -10,6 +10,10 @@ import MTPLXAppCore
 // (the fans change live through `/v1/mtplx/thermal/fan_mode`). Reserves a
 // fixed-width spinner slot so applying a live change never shifts the
 // picker or triggers a parent reflow.
+//
+// A Mac that reports no fans is offered Default and Smart only: Max and
+// Overdrive pin fans it does not have. The count is the Mac's own answer
+// (`MTPLXFanHardware`), never a list of models.
 
 struct FanModeToggle: View {
     let activeMode: MTPLXFanMode
@@ -17,7 +21,24 @@ struct FanModeToggle: View {
     /// True where the row should fill its width (the popover) instead of
     /// hugging its segments (a Settings row).
     var fillsWidth: Bool = false
+    /// The tiers offered, lowest first.
+    var tiers: [MTPLXFanMode] = FanModeToggle.offeredTiers
     let onSelect: (MTPLXFanMode) -> Void
+
+    /// The tiers this Mac can run.
+    static var offeredTiers: [MTPLXFanMode] {
+        MTPLXFanMode.offered(fanless: MTPLXFanHardware.hostIsFanless)
+    }
+
+    /// One plain sentence for a Mac without fans, nil everywhere else. Each
+    /// surface draws it in its own caption style under the control.
+    static var fanlessNote: String? {
+        fanlessNote(fanless: MTPLXFanHardware.hostIsFanless)
+    }
+
+    static func fanlessNote(fanless: Bool) -> String? {
+        fanless ? tr("This Mac has no fans, so Max and Overdrive are not available on it.") : nil
+    }
 
     var body: some View {
         HStack(spacing: 8) {
@@ -41,7 +62,7 @@ struct FanModeToggle: View {
                     onSelect(next)
                 }
             )) {
-                ForEach(MTPLXFanMode.allCases, id: \.self) { mode in
+                ForEach(tiers, id: \.self) { mode in
                     Text(mode.title).tag(mode)
                 }
             }

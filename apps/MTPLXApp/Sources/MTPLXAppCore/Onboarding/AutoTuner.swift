@@ -321,6 +321,7 @@ public struct AutoTuner: Sendable {
                 do {
                     subprocess.set(process)
                     try process.run()
+                    AppQuitChildren.shared.track(process)
                 } catch {
                     subprocess.clear(process)
                     continuation.yield(.failed(exitCode: nil, stderrTail: error.localizedDescription))

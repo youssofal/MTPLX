@@ -5,7 +5,7 @@ final class MTPLXForgeProvenanceTests: XCTestCase {
     // MARK: Real fixture parses without forge_provenance
 
     /// Verbatim copy of
-    /// `/Users/youssof/Documents/MTPLX/models/Qwen3.6-27B-MTPLX-GDN8-Speed4-CyanKiwiMTP/mtplx_runtime.json`
+    /// `/Users/tester/Documents/MTPLX/models/Qwen3.6-27B-MTPLX-GDN8-Speed4-CyanKiwiMTP/mtplx_runtime.json`
     /// - the production runtime metadata that ships with the
     /// Optimized-Speed flagship. Lives here so the Codable extension
     /// can be verified against the actual on-disk schema without a
@@ -39,7 +39,7 @@ final class MTPLXForgeProvenanceTests: XCTestCase {
     """
 
     /// Verbatim copy of
-    /// `/Users/youssof/Documents/MTPLX/models/Qwen3.6-27B-MTPLX-Flat4-CyanKiwiMTP/mtplx_runtime.json`
+    /// `/Users/tester/Documents/MTPLX/models/Qwen3.6-27B-MTPLX-Flat4-CyanKiwiMTP/mtplx_runtime.json`
     /// - the Flat4 variant the existing build_flat4_cyankiwi_mtp_requant.py
     /// script writes. Has the richer optional fields (artifact_role,
     /// base_trunk, mtp_sidecar, speed_evidence) the Forge will set.

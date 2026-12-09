@@ -186,7 +186,8 @@ public struct HuggingFaceProbe: Sendable {
         }
 
         let hasMTP = Self.configDeclaresMTP(config)
-        let treePaths = await fetchRepoTreePaths(repo: repo)
+        let tree = await fetchRepoTree(repo: repo)
+        let treePaths = tree?.paths
         if !hasMTP {
             return ForgeSourceProbe(
                 verdict: .noMtpHeads,
@@ -269,13 +270,41 @@ public struct HuggingFaceProbe: Sendable {
         }
 
         let hasMtpWeights = hasSidecar || hasIndexMTPWeights
+        let weightBytes = tree?.weightBytes ?? 0
         return ForgeSourceProbe(
             verdict: .forgeable,
             hfRepo: repo,
             sourceFormat: format,
             hasMtpWeights: hasMtpWeights,
+            estimatedSizeBytes: weightBytes > 0 ? weightBytes : nil,
+            estimatedPeakGiB: Self.estimatedForgedPeakGiB(sourceWeightBytes: weightBytes, format: format),
+            modelType: Self.declaredModelType(config),
             message: Self.forgeableMessage(format: format, hasSidecar: hasSidecar)
         )
+    }
+
+    /// The `model_type` a source's config states: the text tower's where
+    /// there is one, else the root's.
+    static func declaredModelType(_ config: [String: Any]) -> String? {
+        let text = config["text_config"] as? [String: Any]
+        return (text?["model_type"] as? String) ?? (config["model_type"] as? String)
+    }
+
+    /// Memory the forged model needs to run, from the size of the source's
+    /// weights. A full-precision source (16 bits a weight) is forged to
+    /// about 4.5 at the default recipe (4-bit, group 64, plus scales); a
+    /// source that is already quantized keeps its size. Running a pack
+    /// takes about a fifth more than its weights. An estimate for the plan's
+    /// "fits this Mac" line, never a measurement: nil when the hub gave no
+    /// sizes, so the plan says nothing instead of "fits everywhere".
+    static func estimatedForgedPeakGiB(sourceWeightBytes: Int64, format: ForgeSourceFormat) -> Double? {
+        guard sourceWeightBytes > 0 else { return nil }
+        let forgedShare: Double
+        switch format {
+        case .bf16Native, .hfSafetensors, .unknown: forgedShare = 4.5 / 16
+        case .mlxAffine, .mlxAffineWithMtp, .compressedTensorsAwq, .compressedTensorsNvfp4: forgedShare = 1
+        }
+        return Double(sourceWeightBytes) * forgedShare * 1.2 / 1_073_741_824
     }
 
     private func fetchMtplxRuntimeJSON(repo: String) async -> [String: Any]? {
@@ -705,7 +734,9 @@ public struct HuggingFaceProbe: Sendable {
 
     // MARK: - Step 2: GET <endpoint>/api/models/<repo>/tree/main
 
-    private func fetchRepoTreePaths(repo: String) async -> [String]? {
+    /// The repo's files, and the bytes of its published weights: the tree
+    /// lists each file with its size, the real one for a large file.
+    private func fetchRepoTree(repo: String) async -> (paths: [String], weightBytes: Int64)? {
         guard let url = URL(string: "\(endpointBase)/api/models/\(repo)/tree/main") else {
             return nil
         }
@@ -715,7 +746,22 @@ public struct HuggingFaceProbe: Sendable {
         guard let entries = try? JSONSerialization.jsonObject(with: body) as? [[String: Any]] else {
             return nil
         }
-        return entries.compactMap { $0["path"] as? String }
+        return (
+            entries.compactMap { $0["path"] as? String },
+            Self.publishedWeightBytes(entries)
+        )
+    }
+
+    /// Sum of the `.safetensors` sizes in a tree listing. A large file
+    /// carries its real size under `lfs`; `size` alone is right for the rest.
+    static func publishedWeightBytes(_ entries: [[String: Any]]) -> Int64 {
+        entries.reduce(Int64(0)) { total, entry in
+            guard let path = entry["path"] as? String,
+                  path.lowercased().hasSuffix(".safetensors") else { return total }
+            let lfs = (entry["lfs"] as? [String: Any])?["size"] as? NSNumber
+            let size = lfs ?? (entry["size"] as? NSNumber)
+            return total + (size?.int64Value ?? 0)
+        }
     }
 
     /// Requires at least one published `.safetensors` weight shard. An index
@@ -888,7 +934,7 @@ public struct HuggingFaceProbe: Sendable {
     /// (its configured name included), or inside the main shards as the
     /// safetensors index lists them.
     private func publishedMTPWeights(repo: String, config: [String: Any]) async -> PublishedMTPWeights {
-        guard let paths = await fetchRepoTreePaths(repo: repo) else { return .unknown }
+        guard let paths = await fetchRepoTree(repo: repo)?.paths else { return .unknown }
         if Self.treeHasMTPSidecar(paths, config: config) { return .published }
         guard let indexPath = Self.safetensorsIndexPath(in: paths) else { return .absent }
         guard let index = await fetchRepoJSON(repo: repo, path: indexPath) else { return .unknown }

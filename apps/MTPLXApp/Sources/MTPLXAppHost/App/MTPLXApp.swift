@@ -132,6 +132,14 @@ struct MTPLXApp: App {
                 startFailureReportURL: StartFailureReport.defaultURL()
             )
         )
+        // Existing users skip onboarding, so after an in-app update nothing
+        // else brings the terminal's `mtplx` to this version. Once per app
+        // version, off the main thread; a new user's onboarding does it.
+        if backend.configuration.onboardingCompletedAt != nil {
+            Task.detached(priority: .utility) {
+                RuntimeSetupService().syncTerminalCLIAfterAppUpdate()
+            }
+        }
         let hermesAgentStore = HermesAgentStore()
         let benchmarkOrchestrator = BenchmarkOrchestrator()
         let stopCoordinator = AppStopCoordinator()
@@ -226,6 +234,11 @@ struct MTPLXApp: App {
             await hermesAgentStore.stop()
         }
         AppTerminationCoordinator.shared.cleanup = { [stopCoordinator, backend] in
+            // A pack download, a tune or a Forge build runs as its own
+            // child. Left behind by a quit, most of all the quit an app
+            // update asks for, it keeps writing while the new app
+            // reinstalls the runtime under it.
+            await AppQuitChildren.shared.stopAll()
             await stopCoordinator.stopAll(reason: "app_termination")
             // stopDaemon() now detaches the slow process reap; wait for it
             // here so quitting the app never orphans the serve child.

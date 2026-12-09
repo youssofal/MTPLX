@@ -1505,7 +1505,7 @@ private struct SettingsTabContent: View {
             }
             SettingsInfoRow(item: .fanMode) {
                 Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 4) {
-                    ForEach(MTPLXFanMode.allCases, id: \.self) { mode in
+                    ForEach(FanModeToggle.offeredTiers, id: \.self) { mode in
                         let selected = mode == activeFanMode
                         GridRow {
                             Text(mode.title)
@@ -1521,6 +1521,13 @@ private struct SettingsTabContent: View {
                             }
                         }
                     }
+                }
+            }
+            if let note = FanModeToggle.fanlessNote {
+                SettingsInfoRow(item: .fanMode) {
+                    Text(note)
+                        .foregroundStyle(Brand.typeTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             if projection.snapshot.cooling.restartPending, !fanModePending {

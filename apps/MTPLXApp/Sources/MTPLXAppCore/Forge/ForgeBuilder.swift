@@ -287,7 +287,7 @@ public struct ForgeBuilder: Sendable {
             brandedName: String,
             outputDir: String,
             runID: String,
-            maxFans: Bool = true,
+            maxFans: Bool = false,
             allowDegradedMtp: Bool = false,
             modelDirectory: String = ModelLibrary.defaultPrimaryDirectory().path
         ) {
@@ -337,6 +337,61 @@ public struct ForgeBuilder: Sendable {
         }
     }
 
+    /// Whether a build on this Mac may ask for pinned fans (`--max`).
+    ///
+    /// With `--max` the engine refuses to load the model for verification
+    /// when the fans did not start, and it finds that out after the whole
+    /// download and conversion. So the app asks only where the fans can be
+    /// pinned: the Mac has fans, and a fan helper that can hold them is
+    /// installed. Everywhere else the build runs on the Mac's own cooling.
+    static func canPinFans(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        fanControl: FanControlInstaller? = nil
+    ) -> Bool {
+        guard !MTPLXFanHardware.isFanless(environment: environment) else { return false }
+        // A test run never reaches the Mac's real fan helper.
+        if fanControl == nil, MTPLXBackendStore.isRunningUnderXCTest { return false }
+        return (fanControl ?? FanControlInstaller(processEnvironment: environment))
+            .helperPresent(requireMaxHold: true)
+    }
+
+    /// The `mtplx forge build` argument list for `request`.
+    static func buildArguments(for request: BuildRequest, recipeJSON: String, outputDir: String) -> [String] {
+        var arguments: [String] = [
+            "forge", "build",
+            "--repo", request.sourceRepo,
+            "--out", outputDir,
+            "--run-id", request.runID,
+            "--recipe", recipeJSON,
+            "--branded-name", request.brandedName,
+            "--model-root", request.modelDirectory,
+        ]
+        if request.maxFans {
+            arguments.append("--max")
+        }
+        if request.allowDegradedMtp {
+            arguments.append("--allow-degraded-mtp")
+        }
+        return arguments
+    }
+
+    /// The build child's environment: the caller's own (Forge needs its hub
+    /// and developer variables), the model folders, and the fan helper
+    /// shipped inside the app so `--max` can find it.
+    static func buildEnvironment(
+        for request: BuildRequest,
+        processEnvironment: [String: String],
+        bundledThermalForge: String? = MTPLXCommandBuilder.bundledThermalForgePath()
+    ) -> [String: String] {
+        var environment = MTPLXCommandBuilder.namingBundledThermalForge(
+            in: processEnvironment,
+            bundled: bundledThermalForge
+        )
+        environment["MTPLX_MODEL_DIR"] = request.modelDirectory
+        environment["MTPLX_FORGE_MODEL_ROOT"] = request.modelDirectory
+        return MTPLXCommandBuilder.pythonBytecodeSafeEnvironment(environment: environment)
+    }
+
     public func stream(_ request: BuildRequest) -> AsyncStream<ForgeEvent> {
         AsyncStream<ForgeEvent>(ForgeEvent.self, bufferingPolicy: .unbounded) { continuation in
             let outputDir = URL(fileURLWithPath: request.outputDir, isDirectory: true)
@@ -367,30 +422,16 @@ public struct ForgeBuilder: Sendable {
             }
             let recipeJSON = String(data: recipeData, encoding: .utf8) ?? "{}"
 
-            var arguments: [String] = [
-                "forge", "build",
-                "--repo", request.sourceRepo,
-                "--out", outputDir.path,
-                "--run-id", request.runID,
-                "--recipe", recipeJSON,
-                "--branded-name", request.brandedName,
-                "--model-root", request.modelDirectory,
-            ]
-            if request.maxFans {
-                arguments.append("--max")
-            }
-            if request.allowDegradedMtp {
-                arguments.append("--allow-degraded-mtp")
-            }
-
             let process = Process()
             process.executableURL = executable
-            process.arguments = arguments
-            var environment = processEnvironment
-            environment["MTPLX_MODEL_DIR"] = request.modelDirectory
-            environment["MTPLX_FORGE_MODEL_ROOT"] = request.modelDirectory
-            process.environment = MTPLXCommandBuilder.pythonBytecodeSafeEnvironment(
-                environment: environment
+            process.arguments = Self.buildArguments(
+                for: request,
+                recipeJSON: recipeJSON,
+                outputDir: outputDir.path
+            )
+            process.environment = Self.buildEnvironment(
+                for: request,
+                processEnvironment: processEnvironment
             )
 
             let errPipe = Pipe()
@@ -411,6 +452,7 @@ public struct ForgeBuilder: Sendable {
 
             do {
                 try process.run()
+                AppQuitChildren.shared.track(process)
             } catch {
                 continuation.yield(.failed(exitCode: nil, phase: nil, stderrTail: error.localizedDescription))
                 continuation.finish()

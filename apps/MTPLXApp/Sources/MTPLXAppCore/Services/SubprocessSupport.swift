@@ -165,3 +165,59 @@ final class SubprocessPipeDrain: @unchecked Sendable {
         buffer.snapshotData()
     }
 }
+
+// MARK: - AppQuitChildren
+//
+// The app's long-running children that write to disk on their own: a pack
+// download or update, a tune, a Forge build. Quitting the app, including
+// the quit an app update asks for, used to leave them running. The orphan
+// kept writing while the new app reinstalled the runtime under it, and a
+// download started again fetched everything a second time. Each is tracked
+// from its `run()`, and quit stops whatever is still running.
+
+public final class AppQuitChildren: @unchecked Sendable {
+    public static let shared = AppQuitChildren()
+
+    private let lock = NSLock()
+    private var processes: [Process] = []
+
+    public init() {}
+
+    /// Call right after a successful `run()`. Children that have exited
+    /// are dropped here, so the list stays as short as what is running.
+    func track(_ process: Process) {
+        lock.withLock {
+            processes.removeAll { !$0.isRunning }
+            processes.append(process)
+        }
+    }
+
+    /// Stops every tracked child and returns once they have exited: SIGINT
+    /// first, so a transfer closes its files and keeps what it has staged,
+    /// then SIGTERM, then SIGKILL for one that ignores both. The graces are
+    /// short because the app is quitting and the user is waiting on it.
+    public func stopAll(
+        interruptGrace: TimeInterval = 3,
+        terminateGrace: TimeInterval = 2
+    ) async {
+        let running = lock.withLock { processes.filter(\.isRunning) }
+        guard !running.isEmpty else { return }
+        running.forEach { $0.interrupt() }
+        if await Self.allExited(running, within: interruptGrace) { return }
+        running.filter(\.isRunning).forEach { $0.terminate() }
+        if await Self.allExited(running, within: terminateGrace) { return }
+        for process in running where process.isRunning {
+            kill(process.processIdentifier, SIGKILL)
+        }
+        _ = await Self.allExited(running, within: 1)
+    }
+
+    private static func allExited(_ processes: [Process], within grace: TimeInterval) async -> Bool {
+        let deadline = Date().addingTimeInterval(grace)
+        while processes.contains(where: \.isRunning) {
+            if Date() >= deadline { return false }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return true
+    }
+}

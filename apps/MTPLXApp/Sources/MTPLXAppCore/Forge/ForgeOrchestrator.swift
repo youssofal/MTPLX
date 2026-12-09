@@ -223,6 +223,14 @@ public final class ForgeOrchestrator: ObservableObject {
         if let modelLibrary {
             self.modelLibrary = modelLibrary
         }
+        // The one place every build passes: a recipe kept from another
+        // source, or restored from an older session, is moved onto a format
+        // this source's engine kernels serve.
+        let offered = ForgeRecipe.bodyFormats(forSource: probe.hfRepo, modelType: probe.modelType)
+        let recipe = state.recipe.constrained(to: offered)
+        if recipe != state.recipe {
+            state.updateRecipe(recipe)
+        }
 
         // Reset per-build live signals before launching.
         convertPhases = [:]
@@ -262,7 +270,10 @@ public final class ForgeOrchestrator: ObservableObject {
             brandedName: brandedName,
             outputDir: outputDir.path,
             runID: String(runID),
-            maxFans: true,
+            // Pinned fans only where they can be pinned. On a Mac without
+            // fans, or one with no fan helper installed, `--max` made the
+            // engine refuse the model after the whole conversion had run.
+            maxFans: ForgeBuilder.canPinFans(),
             allowDegradedMtp: state.recipe.degradesMtp,
             modelDirectory: self.modelLibrary.primaryDirectory.path
         )

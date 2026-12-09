@@ -40,6 +40,18 @@ public enum MTPLXFanMode: String, CaseIterable, Codable, Equatable, Sendable {
         self == .max || self == .overdrive
     }
 
+    /// The tier a launch can run on this Mac. A Mac that reports no fans
+    /// has nothing to pin, so Max and Overdrive start as Default there.
+    public func launchable(fanless: Bool) -> MTPLXFanMode {
+        fanless && pinsFansAtMax ? .default : self
+    }
+
+    /// The tiers the cooling control offers: all four, or on a Mac without
+    /// fans only the ones that pin nothing.
+    public static func offered(fanless: Bool) -> [MTPLXFanMode] {
+        fanless ? allCases.filter { !$0.pinsFansAtMax } : allCases
+    }
+
     /// What the launch's `--overdrive` choice is for this tier. Only the
     /// Overdrive tier turns it on.
     public var overdriveMode: MTPLXOverdriveMode {

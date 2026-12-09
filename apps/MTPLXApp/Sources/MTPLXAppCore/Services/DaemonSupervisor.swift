@@ -44,6 +44,12 @@ public enum DaemonSupervisorError: Error, Equatable, CustomStringConvertible, Lo
 
 public enum DaemonStartupPhase: Equatable, Sendable {
     case idle
+    /// The app is installing or repairing its own runtime before the
+    /// launch: minutes of pip on the first Play after an app update.
+    case updatingRuntime
+    /// The launch would draft with the block drafter and the pack has
+    /// none: it is being fetched first (`DrafterAutoFetch`).
+    case installingDrafter
     case launching
     case waitingForOwnedHealth
     case rampingFans

@@ -184,6 +184,61 @@ public struct ForgeRecipe: Equatable, Sendable, Codable {
     public var degradesMtp: Bool {
         mtpPolicy == .requantize
     }
+
+    // MARK: Body formats the Advanced editor offers
+
+    /// One body format: a bit width and a group size.
+    public struct BodyFormat: Equatable, Hashable, Sendable {
+        public let bits: Int
+        public let groupSize: Int
+
+        public init(bits: Int, groupSize: Int) {
+            self.bits = bits
+            self.groupSize = groupSize
+        }
+    }
+
+    /// Every width and group size, for a source with no narrower rule.
+    public static let allBodyFormats: [BodyFormat] = [3, 4, 5, 6, 8].flatMap { bits in
+        [32, 64, 128].map { BodyFormat(bits: bits, groupSize: $0) }
+    }
+
+    /// The only formats the Metal engine serves for the Qwen 4
+    /// mixture-of-experts trunks (Qwen4-35B-A3B and Flash-Next). Any other
+    /// width or group forges and loads, and then every routed-expert layer
+    /// of the model declines the native kernels and runs on the slow path.
+    public static let qwen4MoEBodyFormats: [BodyFormat] = [
+        BodyFormat(bits: 4, groupSize: 32),
+        BodyFormat(bits: 4, groupSize: 64),
+        BodyFormat(bits: 8, groupSize: 64),
+    ]
+
+    /// The body formats to offer for a source: the natively served ones for
+    /// a Qwen 4 mixture-of-experts model, told from the repo's name or the
+    /// `model_type` its config states, and every format otherwise.
+    public static func bodyFormats(forSource repo: String, modelType: String? = nil) -> [BodyFormat] {
+        let family = Qwen4Family.family(forHint: modelType ?? "") ?? Qwen4Family.family(forHint: repo)
+        return family == Qwen4Family.moe || family == Qwen4Family.flashNext
+            ? qwen4MoEBodyFormats
+            : allBodyFormats
+    }
+
+    /// This recipe, moved onto one of `formats` when it is not one: the
+    /// same width at an offered group size, else another width, group 64
+    /// first in both cases. A recipe that is already offered is returned
+    /// as is.
+    public func constrained(to formats: [BodyFormat]) -> ForgeRecipe {
+        guard let first = formats.first,
+              !formats.contains(BodyFormat(bits: bodyBits, groupSize: bodyGroupSize))
+        else { return self }
+        let sameWidth = formats.filter { $0.bits == bodyBits }
+        let target = sameWidth.first { $0.groupSize == 64 } ?? sameWidth.first
+            ?? formats.first { $0.groupSize == 64 } ?? first
+        var moved = self
+        moved.bodyBits = target.bits
+        moved.bodyGroupSize = target.groupSize
+        return moved
+    }
 }
 
 // MARK: - ForgeSourceProbe
@@ -215,8 +270,12 @@ public struct ForgeSourceProbe: Equatable, Sendable {
     public var hfRepo: String
     public var sourceFormat: ForgeSourceFormat
     public var hasMtpWeights: Bool
+    /// Bytes of the source's published weights, when the hub listed them.
     public var estimatedSizeBytes: Int64?
+    /// Memory the forged model needs to run, estimated from that size.
     public var estimatedPeakGiB: Double?
+    /// The `model_type` the source's config states.
+    public var modelType: String?
     /// One-sentence explanation rendered under the result strip.
     public var message: String
     /// Surfaced when the probe failed (network error / status code).
@@ -229,11 +288,13 @@ public struct ForgeSourceProbe: Equatable, Sendable {
         hasMtpWeights: Bool = false,
         estimatedSizeBytes: Int64? = nil,
         estimatedPeakGiB: Double? = nil,
+        modelType: String? = nil,
         message: String,
         diagnostic: String? = nil
     ) {
         self.verdict = verdict
         self.hfRepo = hfRepo
+        self.modelType = modelType
         self.sourceFormat = sourceFormat
         self.hasMtpWeights = hasMtpWeights
         self.estimatedSizeBytes = estimatedSizeBytes

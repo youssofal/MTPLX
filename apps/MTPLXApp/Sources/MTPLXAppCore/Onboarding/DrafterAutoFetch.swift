@@ -1,0 +1,180 @@
+import Foundation
+
+// MARK: - DrafterAutoFetch
+//
+// The block drafter is a separate, smaller download (0.8 to 3.9 GB). A new
+// `mtplx pull` brings it with the pack. A pack already on disk from an
+// older version has none, and neither does a pack whose S-Mode was switched
+// on later. Without it the engine drafts with the model's own MTP head and
+// says nothing: the upgrader on the fastest Mac kept the slower lane until
+// they found a button in Settings. So the Play that would use the drafter
+// fetches it first.
+//
+// Two launches fetch:
+//   - Default mode with speculation on Auto, on an M5 or newer Mac with
+//     48 GB or more, for the packs Default mode drafts with it on.
+//   - S-Mode switched on, or the block drafter picked by name, for any pack
+//     that publishes one, on any Mac.
+// Native MTP and Off never fetch: the user chose not to draft with it.
+//
+// It always fails open. Offline, an error, a Stop: the launch goes on and
+// the engine drafts with the model's own MTP head, as it did before.
+
+public enum DrafterAutoFetch {
+    public enum Skip: String, Equatable, Sendable {
+        /// Speculation is Native MTP or Off.
+        case speculationPinned
+        /// The model's family publishes no block drafter.
+        case noDrafterForModel
+        /// The drafter serves S-Mode only and this launch is Default mode.
+        case sModeOnlyDrafter
+        /// Default mode drafts with it from M5 and 48 GB up; this Mac is below.
+        case macBelowDefaultModeFloor
+        /// The model is not a pack folder on this Mac.
+        case packNotOnDisk
+        case drafterInstalled
+    }
+
+    public enum Decision: Equatable, Sendable {
+        case fetch(pack: URL, drafterFolder: URL)
+        case skip(Skip)
+    }
+
+    public enum Outcome: Equatable, Sendable {
+        case installed
+        /// Why nothing was installed. The launch goes on either way.
+        case failedOpen(String)
+    }
+
+    /// Default mode drafts with the block drafter from this chip generation
+    /// and this much memory up. The engine applies the same floor itself.
+    public static let defaultModeMinimumGeneration = 5
+    public static let defaultModeMinimumMemoryBytes: UInt64 = 48 << 30
+
+    /// What the engine publishes for a model family: the folder inside the
+    /// pack the drafter lands in, and whether Default mode drafts with it.
+    /// The engine's own registry is the authority; this only decides whether
+    /// a fetch is worth trying, and a try for a pack with no drafter fails
+    /// and the launch goes on.
+    static func published(forFamily family: String) -> (folder: String, defaultMode: Bool)? {
+        switch family.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+        {
+        case Qwen4Family.moe: return ("block_drafter", true)
+        case "inkling2", "inkling2_loop": return ("drafter", true)
+        case "qwen3_8": return ("block_drafter", false)
+        default: return nil
+        }
+    }
+
+    /// Whether the launch of `configuration` should fetch a drafter first.
+    /// Reads the saved choices and the pack's folder, nothing else: no
+    /// subprocess and no network.
+    ///
+    /// - Parameter checkRow: the pack's `optional_drafter` from the last
+    ///   update check, when one is cached. It wins over the family table.
+    public static func decision(
+        configuration: MTPLXAppConfiguration,
+        chipGeneration: Int?,
+        memoryBytes: UInt64,
+        checkRow: OptionalDrafterInfo? = nil
+    ) -> Decision {
+        let speculation = configuration.effectiveSpeculationMode
+        guard speculation != .mtp, speculation != .off else { return .skip(.speculationPinned) }
+
+        let family = MTPLXModelOption.modelFamily(for: configuration.model)
+        let table = published(forFamily: family)
+        if let checkRow, !checkRow.available { return .skip(.noDrafterForModel) }
+        guard table != nil || checkRow != nil else { return .skip(.noDrafterForModel) }
+        if checkRow?.installed == true { return .skip(.drafterInstalled) }
+
+        let sModeAsked = MTPLXComputeMode.normalized(configuration.computeMode).isSMode
+            || speculation == .blockDrafter
+        if !sModeAsked {
+            guard checkRow?.defaultInLossless ?? table?.defaultMode ?? false else {
+                return .skip(.sModeOnlyDrafter)
+            }
+            guard let chipGeneration,
+                  chipGeneration >= defaultModeMinimumGeneration,
+                  memoryBytes >= defaultModeMinimumMemoryBytes
+            else { return .skip(.macBelowDefaultModeFloor) }
+        }
+
+        guard let pack = packFolder(for: configuration.model) else { return .skip(.packNotOnDisk) }
+        if MTPLXComputeMode.hasLocalBlockDrafter(atModelPath: pack.path) {
+            return .skip(.drafterInstalled)
+        }
+        let drafterFolder = checkRow?.targetPath.map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? pack.appendingPathComponent(table?.folder ?? "block_drafter", isDirectory: true)
+        return .fetch(pack: pack, drafterFolder: drafterFolder)
+    }
+
+    /// The folder of a pack that is on this Mac: a path, or a catalog pack's
+    /// installed location. Nil for a repo id that has not been downloaded.
+    static func packFolder(for model: String) -> URL? {
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let path: String
+        if trimmed.hasPrefix("/") || trimmed.hasPrefix("~") || trimmed.hasPrefix("file://") {
+            path = ModelLibrary.canonicalURL(for: trimmed).path
+        } else if let installed = MTPLXModelOption.option(matching: trimmed)?.installedLocalPath {
+            path = NSString(string: installed).expandingTildeInPath
+        } else {
+            return nil
+        }
+        let folder = URL(fileURLWithPath: path, isDirectory: true)
+        guard FileManager.default.fileExists(atPath: folder.appendingPathComponent("config.json").path) else {
+            return nil
+        }
+        return folder
+    }
+
+    /// Runs `mtplx models --install-drafter <pack> --progress-json` and
+    /// waits for it. Build and consume it off the main actor: the stream
+    /// resolves the runtime and spawns the CLI as it is built.
+    ///
+    /// A connection that never came up ends the wait at the first retry the
+    /// CLI announces, so an offline Mac is not held through every retry.
+    /// Once bytes are landing the CLI's own retries are left to work.
+    /// Cancelling the task stops the CLI; what it fetched stays for a later
+    /// attempt to resume.
+    public static func fetch(
+        pack: URL,
+        drafterFolder: URL,
+        downloader: ModelDownloader,
+        environment: [String: String] = [:]
+    ) async -> Outcome {
+        // The first sample is what an earlier, interrupted install left; only
+        // growth past it says this connection works.
+        var firstSample: Int64?
+        var bytesLanded = false
+        for await event in downloader.installDrafterStream(
+            target: pack.path,
+            drafterDirectory: drafterFolder,
+            totalBytes: nil,
+            extraEnvironment: environment
+        ) {
+            switch event {
+            case .progress(let bytesOnDisk, _, _, _):
+                if let firstSample {
+                    bytesLanded = bytesLanded || bytesOnDisk > firstSample
+                } else {
+                    firstSample = bytesOnDisk
+                }
+            case .retrying, .stalled:
+                if !bytesLanded { return .failedOpen("no connection to the model hub") }
+            case .complete:
+                return MTPLXComputeMode.hasLocalBlockDrafter(atModelPath: pack.path)
+                    ? .installed
+                    : .failedOpen("the install finished without a drafter in the pack")
+            case .failed(_, let stderrTail):
+                let reason = stderrTail.trimmingCharacters(in: .whitespacesAndNewlines)
+                return .failedOpen(reason.isEmpty ? "the install failed" : reason)
+            case .cancelled:
+                return .failedOpen("stopped")
+            case .started, .status:
+                break
+            }
+        }
+        return .failedOpen(Task.isCancelled ? "stopped" : "the install ended without a result")
+    }
+}

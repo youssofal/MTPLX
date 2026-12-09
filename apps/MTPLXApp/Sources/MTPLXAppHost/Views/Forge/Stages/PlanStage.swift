@@ -388,6 +388,10 @@ struct PlanStage: View {
             if showingAdvanced {
                 RecipeAdvancedEditor(
                     recipe: $localRecipe,
+                    formats: ForgeRecipe.bodyFormats(
+                        forSource: orchestrator.state.sourceProbe?.hfRepo ?? "",
+                        modelType: orchestrator.state.sourceProbe?.modelType
+                    ),
                     onChange: { newRecipe in
                         orchestrator.updateRecipe(newRecipe)
                     }
@@ -569,13 +573,28 @@ struct PlanStage: View {
 // propagates immediately to the orchestrator so the surrounding
 // summary chips + degraded-MTP warning update in sync.
 
-private struct RecipeAdvancedEditor: View {
+struct RecipeAdvancedEditor: View {
     @Binding var recipe: ForgeRecipe
+    /// The body formats this source can be forged to.
+    var formats: [ForgeRecipe.BodyFormat] = ForgeRecipe.allBodyFormats
     var onChange: (ForgeRecipe) -> Void
 
-    private let bitsOptions: [Int] = [3, 4, 5, 6, 8]
-    private let groupSizeOptions: [Int] = [32, 64, 128]
     private let hostPrefersFP16 = HardwareInspector.hostPrefersFP16Forge()
+
+    /// The widths offered, lowest first.
+    var bitsOptions: [Int] {
+        Array(Set(formats.map(\.bits))).sorted()
+    }
+
+    /// The group sizes offered at the width picked.
+    var groupSizeOptions: [Int] {
+        Array(Set(formats.filter { $0.bits == recipe.bodyBits }.map(\.groupSize))).sorted()
+    }
+
+    /// True when the source narrows the formats: the editor says why.
+    var isRestricted: Bool {
+        formats.count < ForgeRecipe.allBodyFormats.count
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -589,13 +608,21 @@ private struct RecipeAdvancedEditor: View {
                 .frame(maxWidth: 320)
             }
             row(label: tr("Group size")) {
-                Picker("", selection: groupBinding) {
-                    ForEach(groupSizeOptions, id: \.self) { v in
-                        Text("g\(v)").tag(v)
+                VStack(alignment: .leading, spacing: 4) {
+                    Picker("", selection: groupBinding) {
+                        ForEach(groupSizeOptions, id: \.self) { v in
+                            Text("g\(v)").tag(v)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 220)
+                    if isRestricted {
+                        Text(tr("This model runs on the Metal engine at 4-bit g32, 4-bit g64 and 8-bit g64 only, so those are the formats offered."))
+                            .font(.caption2)
+                            .foregroundStyle(Brand.typeTertiary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 220)
             }
             row(label: tr("MTP policy")) {
                 Picker("", selection: policyBinding) {
@@ -651,6 +678,9 @@ private struct RecipeAdvancedEditor: View {
             get: { recipe.bodyBits },
             set: {
                 recipe.bodyBits = $0
+                // A width that is not offered at the group size in place
+                // takes one that is.
+                recipe = recipe.constrained(to: formats)
                 Haptics.tick(.alignment)
                 onChange(recipe)
             }

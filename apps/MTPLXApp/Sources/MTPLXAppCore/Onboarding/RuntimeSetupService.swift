@@ -272,6 +272,47 @@ public struct RuntimeSetupService: Sendable {
         }
     }
 
+    // MARK: Terminal command after an app update
+
+    /// Records the app version whose terminal command sync last ran. Beside
+    /// the venv, with the other notes about the app's own runtime, where no
+    /// settings draft can wind it back.
+    static func terminalCLISyncMarkerURL(environment: [String: String]) -> URL {
+        URL(fileURLWithPath: MTPLXCommandBuilder.appRuntimeDirectory(environment: environment))
+            .deletingLastPathComponent()
+            .appendingPathComponent("terminal-cli-synced-version")
+    }
+
+    /// The step onboarding runs for the terminal's `mtplx`, for the users
+    /// who never see onboarding again. An in-app update replaces the app
+    /// and, at the next Play, its own runtime; a Homebrew or pip `mtplx`
+    /// stayed on the old version, and typing `mtplx serve` started an old
+    /// engine under a new app. This brings the app's runtime to the bundled
+    /// version (so the terminal wrapper runs current code before the first
+    /// Play too), then upgrades or shadows a stale terminal command.
+    ///
+    /// Runs once per app version: nil when this version already synced,
+    /// when the app has no version (a development run), or when the engine
+    /// could not be installed, which leaves it for the next launch.
+    @discardableResult
+    public func syncTerminalCLIAfterAppUpdate() -> RuntimeSetupRow? {
+        guard let appVersion, let current = MTPLXSemanticVersion(appVersion) else { return nil }
+        let marker = Self.terminalCLISyncMarkerURL(environment: processEnvironment)
+        if let synced = (try? String(contentsOf: marker, encoding: .utf8)).flatMap(MTPLXSemanticVersion.init),
+           synced >= current {
+            return nil
+        }
+        guard let executable = try? engineInstaller({ _ in }) else { return nil }
+        let rows = RuntimeSetupRowsBox()
+        syncGlobalCLI(engineExecutable: executable, rows: rows) {}
+        try? FileManager.default.createDirectory(
+            at: marker.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try? "\(current)\n".write(to: marker, atomically: true, encoding: .utf8)
+        return rows.ordered().first { $0.id == .globalCLI }
+    }
+
     // MARK: Global CLI
 
     private func syncGlobalCLI(

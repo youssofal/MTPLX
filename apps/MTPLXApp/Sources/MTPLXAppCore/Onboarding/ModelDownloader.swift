@@ -333,6 +333,7 @@ public struct ModelDownloader: Sendable {
 
             do {
                 try process.run()
+                AppQuitChildren.shared.track(process)
             } catch {
                 continuation.yield(.failed(exitCode: nil, stderrTail: error.localizedDescription))
                 continuation.finish()

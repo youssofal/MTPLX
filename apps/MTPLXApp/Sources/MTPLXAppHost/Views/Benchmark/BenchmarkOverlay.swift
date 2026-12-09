@@ -385,6 +385,10 @@ struct BenchmarkOverlay: View {
 
     private var startPendingTitle: String {
         switch backend.startupPhase {
+        case .updatingRuntime:
+            return tr("Updating runtime...")
+        case .installingDrafter:
+            return tr("Installing faster drafter...")
         case .launching:
             return tr("Starting runtime...")
         case .waitingForOwnedHealth:

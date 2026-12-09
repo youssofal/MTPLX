@@ -52,6 +52,7 @@ private struct LiveTabScaffold: Equatable {
     let memoryPlan: MemoryPlanStatus?
     let ssdLowDisk: SSDLowDiskNotice?
     let thermalPressure: ThermalPressureNotice?
+    let engineFallback: NativeEngineFallbackNotice?
     let daemonRunning: Bool
     let daemonBusy: Bool
     let computeMode: MTPLXComputeMode
@@ -73,6 +74,7 @@ private struct LiveTabScaffold: Equatable {
         thermalPressure = kind == .running
             ? ThermalPressureNotice.from(backend.health?.thermalPressure)
             : nil
+        engineFallback = daemonBusy ? NativeEngineFallbackNotice.from(backend.health) : nil
         computeMode = backend.activeComputeMode
     }
 }
@@ -118,6 +120,10 @@ private struct LiveTabContent: View {
                             symbol: "link",
                             tint: Color.mtplxSuccess
                         )
+                    }
+
+                    if let notice = state.engineFallback {
+                        NativeEngineFallbackBanner(notice: notice)
                     }
 
                     MemoryGuardBanner(
@@ -404,6 +410,8 @@ private struct LiveHero: View {
 
     private func loadingPhase() -> LoadingPhase {
         switch backend.startupPhase {
+        case .updatingRuntime: return .updatingRuntime
+        case .installingDrafter: return .installingDrafter
         case .launching: return .starting
         case .waitingForOwnedHealth: return .waitingForServer
         case .rampingFans: return .rampingFans

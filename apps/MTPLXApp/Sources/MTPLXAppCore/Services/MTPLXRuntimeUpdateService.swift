@@ -210,8 +210,13 @@ public struct MTPLXRuntimeUpdateService: Sendable {
     /// the manifest in the background instead. Blocking work (version
     /// probe, pip install) runs on the caller's non-main executor because
     /// this is a nonisolated async function.
-    public func prepareRuntimeForLaunch() async throws -> URL {
-        try MTPLXRuntimeBootstrapper(environment: environment).installOrUpdate()
+    ///
+    /// `status` receives the installer's localization keys, so a launch
+    /// that waits on an install can say so.
+    public func prepareRuntimeForLaunch(
+        status: (@Sendable (String) -> Void)? = nil
+    ) async throws -> URL {
+        try MTPLXRuntimeBootstrapper(environment: environment).installOrUpdate(status: status)
     }
 
     public static func snapshot(

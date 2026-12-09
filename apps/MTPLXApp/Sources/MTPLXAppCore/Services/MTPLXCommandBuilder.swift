@@ -360,7 +360,11 @@ public struct MTPLXCommandBuilder: Sendable {
         if configuration.enableThermalPolling {
             arguments.append("--enable-thermal-poll")
         }
+        // A saved Max or Overdrive on a Mac without fans starts as Default:
+        // with `--require-max-fans` the serve wrapper would refuse to load
+        // the model over a fan ramp that can never be verified.
         let fanMode = MTPLXFanMode.normalized(configuration.fanMode)
+            .launchable(fanless: MTPLXFanHardware.isFanless(environment: self.environment))
         arguments.append(contentsOf: ["--fan-mode", fanMode.rawValue])
         if Self.fanModePinsMaxFans(fanMode) {
             arguments.append("--require-max-fans")
@@ -854,6 +858,20 @@ public struct MTPLXCommandBuilder: Sendable {
             .sorted { $0.lastPathComponent > $1.lastPathComponent }
             .first?
             .path
+    }
+
+    /// `environment` with the fan helper shipped inside the app named in it,
+    /// under the key `appSubprocessEnvironment` sets. For a child that keeps
+    /// its caller's environment (Forge) and still has to find the helper.
+    /// A helper the caller already named is left as it is.
+    static func namingBundledThermalForge(
+        in environment: [String: String],
+        bundled: String? = bundledThermalForgePath()
+    ) -> [String: String] {
+        guard environment[bundledThermalForgeEnvKey] == nil, let bundled else { return environment }
+        var named = environment
+        named[bundledThermalForgeEnvKey] = bundled
+        return named
     }
 
     public static func bundledThermalForgePath() -> String? {
@@ -1946,8 +1964,6 @@ private struct TargetPreset {
 
     private func applyingQwen36_35BOptimizedSpeedDefaults() -> TargetPreset {
         var preset = self
-        preset.depth = 1
-        preset.verifyStrategy = "target_prefix"
         preset.temperature = 0.6
         preset.topP = 0.95
         preset.topK = 20
