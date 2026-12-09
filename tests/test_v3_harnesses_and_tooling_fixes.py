@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from mtplx import model_catalog, overdrive, release_gates
+from mtplx import model_catalog, overdrive, release_gates, thermal
 from mtplx.commands import forge_day_zero, forge_fp16, public
 from mtplx.server import openai, responses as responses_api
 from mtplx.tokenizers.qwen4_encoder import TOOL_CALL_CLOSE, TOOL_CALL_OPEN, encode_qwen4_chat
@@ -898,7 +898,7 @@ def test_overdrive_off_mode_skips_thermalforge_subprocesses_and_caches_negative_
     assert spawn_calls == []
 
     # Verify negative lookup cache (>=60s TTL) prevents repeated subprocess storms.
-    overdrive._THERMALFORGE_NEGATIVE_CACHE_UNTIL = 0.0
+    monkeypatch.setattr(overdrive, "_THERMALFORGE_NEGATIVE_UNTIL", 0.0)
     attempts = {"count": 0}
     now_box = {"t": 1000.0}
 
@@ -910,6 +910,26 @@ def test_overdrive_off_mode_skips_thermalforge_subprocesses_and_caches_negative_
         return SimpleNamespace(returncode=1, stdout="", stderr="failed")
 
     monkeypatch.setattr(subprocess, "run", failing_run)
+    monkeypatch.setattr(thermal, "_daemon_socket_send", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        thermal,
+        "detect_thermal_control",
+        lambda: {
+            "available": True,
+            "selected": {
+                "kind": "thermalforge",
+                "path": "/usr/local/bin/thermalforge",
+                "supports_max_hold": True,
+                "version": None,
+            },
+            "tools": [],
+        },
+    )
+    # Safe to clear live-forbid env guards ONLY after subprocess.run, daemon socket,
+    # and binary detection are fully mocked above (0 real subprocess/socket calls).
+    monkeypatch.delenv(thermal.THERMALFORGE_FORBID_LIVE_ENV, raising=False)
+    monkeypatch.delenv(thermal.NO_LIVE_THERMALFORGE_ENV, raising=False)
+
     assert overdrive._read_thermalforge_telemetry() is None
     first_attempts = attempts["count"]
     assert first_attempts >= 1
@@ -921,7 +941,7 @@ def test_overdrive_off_mode_skips_thermalforge_subprocesses_and_caches_negative_
     now_box["t"] += 35.0
     assert overdrive._read_thermalforge_telemetry() is None
     assert attempts["count"] > first_attempts
-    overdrive._THERMALFORGE_NEGATIVE_CACHE_UNTIL = 0.0
+    overdrive._THERMALFORGE_NEGATIVE_UNTIL = 0.0
 
 
 # ---------------------------------------------------------------------------
