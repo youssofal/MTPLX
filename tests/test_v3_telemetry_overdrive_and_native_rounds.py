@@ -24,8 +24,6 @@ from fastapi.testclient import TestClient
 
 import mlx.core as mx
 
-mx.set_default_device(mx.cpu)
-
 from mtplx import generation as gen
 from mtplx import overdrive as overdrive_mod
 from mtplx import prefill_bench
@@ -866,7 +864,7 @@ def test_p1_2_overdrive_resolves_from_fan_mode_and_transitions_live_governor(
     monkeypatch.setattr(thermal, "fan_summary", lambda: {"ok": True})
 
     class _FailGov:
-        def __init__(self, *, mode, pin_max_fans=False, log=None):
+        def __init__(self, *, mode, pin_max_fans=False, log=None, **_kw):
             self.mode = mode
             self.reason = "unsupported_chassis"
             self._started = False
@@ -887,7 +885,7 @@ def test_p1_2_overdrive_resolves_from_fan_mode_and_transitions_live_governor(
 
     # Succeeds only after governor actually transitions and starts.
     class _OkGov:
-        def __init__(self, *, mode, pin_max_fans=False, log=None):
+        def __init__(self, *, mode, pin_max_fans=False, log=None, **_kw):
             self.mode = mode
             self.pin_max_fans = pin_max_fans
             self.supported = True

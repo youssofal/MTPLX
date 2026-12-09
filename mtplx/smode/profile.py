@@ -128,15 +128,15 @@ SMODE_FAMILY_RECIPES: dict[str, SModeFamilyRecipe] = {
         kv_quant_runtime_enabled=False,
         kv_quant_runtime_policy=KV_RUNTIME_POLICY_OFF_QSA,
         kv_compiled_verify_min_context=DEFAULT_COMPILED_VERIFY_KV_MIN_CONTEXT,
-        q4_verify_packs_enabled=True,
+        q4_verify_packs_enabled=False,
         qsa_index_rot8_enabled=True,
         moe_prefill_w4a8_enabled=False,
         small_batch_dense_w4a8_enabled=False,
         gdn_dv_compress_enabled=True,
         rationale=(
-            "Qwen4-35B-A3B uses DFlash2 block drafting (fallback native MTP) + Q4 verify "
-            "packs + QSA rot-INT8 scorer; runtime KV quant stays OFF because QSA caps "
-            "decode reads at 2,048 tokens."
+            "Qwen4-35B-A3B uses DFlash2 block drafting (fallback native MTP) + QSA "
+            "rot-INT8 scorer (Q4 verify packs stay opt-in via MTPLX_SMODE_Q4_VERIFY_PACKS=1); "
+            "runtime tiered KV quant stays OFF because QSA caps decode reads at 2,048 tokens."
         ),
     ),
     "qwen4_exp": SModeFamilyRecipe(
@@ -147,15 +147,15 @@ SMODE_FAMILY_RECIPES: dict[str, SModeFamilyRecipe] = {
         kv_quant_runtime_enabled=False,
         kv_quant_runtime_policy=KV_RUNTIME_POLICY_OFF_QSA,
         kv_compiled_verify_min_context=DEFAULT_COMPILED_VERIFY_KV_MIN_CONTEXT,
-        q4_verify_packs_enabled=True,
+        q4_verify_packs_enabled=False,
         qsa_index_rot8_enabled=True,
         moe_prefill_w4a8_enabled=False,
         small_batch_dense_w4a8_enabled=False,
         gdn_dv_compress_enabled=True,
         rationale=(
             "Qwen3.8-Flash-Next uses compiled 1-CB native MTP by default + QSA rot-INT8 "
-            "scorer + Q4 verify packs where RAM fits; runtime KV quant stays OFF because "
-            "QSA caps decode reads at 2,048 tokens."
+            "scorer (Q4 verify packs stay opt-in via MTPLX_SMODE_Q4_VERIFY_PACKS=1); "
+            "runtime tiered KV quant stays OFF because QSA caps decode reads at 2,048 tokens."
         ),
     ),
     "qwen4": SModeFamilyRecipe(
@@ -166,7 +166,7 @@ SMODE_FAMILY_RECIPES: dict[str, SModeFamilyRecipe] = {
         kv_quant_runtime_enabled=False,
         kv_quant_runtime_policy=KV_RUNTIME_POLICY_OFF_QSA,
         kv_compiled_verify_min_context=DEFAULT_COMPILED_VERIFY_KV_MIN_CONTEXT,
-        q4_verify_packs_enabled=True,
+        q4_verify_packs_enabled=False,
         qsa_index_rot8_enabled=True,
         moe_prefill_w4a8_enabled=False,
         small_batch_dense_w4a8_enabled=True,

@@ -771,11 +771,16 @@ def test_resolve_and_load_or_cached_block_drafter(tmp_path, monkeypatch):
     mx.eval(compact_ids, inner_head.parameters())
     rt.model._mtplx_frspec_draft_head = _FullVocabWrapper(inner_head, 128)
     rt.model._mtplx_frspec_ids = compact_ids
-    # Default leaves full vocabulary active (never silently truncates via partial MTP frspec);
-    # explicit use_compact_head=True unwraps _mtplx_frspec_draft_head to .head matching compact_ids.
+    # Default enables compact draft head (unwrapping _mtplx_frspec_draft_head to .head matching
+    # compact_ids for 8x lower draft-head bandwidth); explicit use_compact_head=False keeps full vocab.
+    loaded_disabled = load_or_cached_block_drafter(
+        rt, drafter_dir, quant_bits=8, use_compact_head=False
+    )
+    assert loaded_disabled._compact_head is None
+    assert loaded_disabled._compact_ids is None
     loaded_default = load_or_cached_block_drafter(rt, drafter_dir, quant_bits=8)
-    assert loaded_default._compact_head is None
-    assert loaded_default._compact_ids is None
+    assert loaded_default._compact_head is inner_head
+    assert loaded_default._compact_ids is compact_ids
     loaded_wrapped = load_or_cached_block_drafter(
         rt, drafter_dir, quant_bits=8, use_compact_head=True
     )
@@ -1654,8 +1659,8 @@ def test_fused_round_single_cb_widened_qwen4_text_and_vision_bit_exact(tmp_path,
 
 
 def test_auto_compact_frspec_65k_4bit_enables_by_default(tmp_path, monkeypatch):
-    """Full-vocab draft LM head stays default even when an MTP frspec head is attached;
-    explicit use_compact_head=True or MTPLX_BLOCK_DRAFTER_COMPACT_HEAD=1 opts in."""
+    """Attached FR-Spec compact draft LM head is enabled by default (Class B lossless);
+    explicit use_compact_head=False or MTPLX_BLOCK_DRAFTER_COMPACT_HEAD=0 opts out."""
 
     monkeypatch.delenv("MTPLX_BLOCK_DRAFTER_COMPACT_HEAD", raising=False)
     rt = _build_dense_runtime(tmp_path, seed=141)
@@ -1697,14 +1702,19 @@ def test_auto_compact_frspec_65k_4bit_enables_by_default(tmp_path, monkeypatch):
     rt.model._mtplx_frspec_ids = fake_ids
 
     loaded_default = load_or_cached_block_drafter(rt, drafter_dir, quant_bits=4)
-    assert loaded_default._compact_head is None
-    assert loaded_default._compact_ids is None
+    assert loaded_default._compact_head is fake_inner
+    assert loaded_default._compact_ids is fake_ids
 
-    loaded_on = load_or_cached_block_drafter(
-        rt, drafter_dir, quant_bits=4, use_compact_head=True
+    loaded_off = load_or_cached_block_drafter(
+        rt, drafter_dir, quant_bits=4, use_compact_head=False
     )
-    assert loaded_on._compact_head is fake_inner
-    assert loaded_on._compact_ids is fake_ids
+    assert loaded_off._compact_head is None
+    assert loaded_off._compact_ids is None
+
+    monkeypatch.setenv("MTPLX_BLOCK_DRAFTER_COMPACT_HEAD", "0")
+    loaded_env_off = load_or_cached_block_drafter(rt, drafter_dir, quant_bits=4)
+    assert loaded_env_off._compact_head is None
+    assert loaded_env_off._compact_ids is None
 
     monkeypatch.setenv("MTPLX_BLOCK_DRAFTER_COMPACT_HEAD", "1")
     loaded_env_on = load_or_cached_block_drafter(rt, drafter_dir, quant_bits=4)

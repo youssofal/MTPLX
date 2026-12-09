@@ -9,12 +9,21 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any
 
 from mtplx.commands.forge_qwen4_exp import (
-    NGRAM_FILE, MTP_FILE, MTP_NORM_SHIFT_SUFFIXES, QUALITY_RECIPE, Qwen4ForgeError,
-    read_safetensors_header, recipe_params,
+    NGRAM_FILE,
+    MTP_FILE,
+    MTP_NORM_SHIFT_SUFFIXES,
+    QUALITY_RECIPE,
+    QUALITY_RECIPES,
+    QWEN4_QUALITY_RECIPE,
+    Qwen4ForgeError,
+    ngram_layer,
+    read_safetensors_header,
+    recipe_params,
 )
 
 ITEM_BYTES = {"BF16": 2, "F16": 2, "F32": 4, "U32": 4, "I64": 8, "I32": 4}
@@ -135,7 +144,7 @@ def source_layout(tensors: dict, hidden: int) -> dict:
     """Map HF names/layouts to stored names using only header geometry."""
     refs = {}
     for raw, info in tensors.items():
-        if ".ngram_embedding.shard_" in raw:
+        if ".ngram_embedding.shard_" in raw or raw.endswith(".ngram_embedding.weight"):
             continue
         key = raw
         if key.startswith("model.visual."):
@@ -258,14 +267,26 @@ def audit_pack(source: Path, pack: Path, recipe: dict, *, expected_checksums: di
     cfg = json.loads((source / "config.json").read_text())
     hidden = int(cfg.get("text_config", cfg)["hidden_size"])
     refs = source_layout(source_tensors, hidden)
-    table = sorted((k for k in source_tensors if ".ngram_embedding.shard_" in k),
-                   key=lambda k: int(k.rsplit("shard_", 1)[1].split(".")[0]))
-    if not table:
+    sharded_table = sorted(
+        (k for k in source_tensors if ".ngram_embedding.shard_" in k),
+        key=lambda k: int(k.rsplit("shard_", 1)[1].split(".")[0]),
+    )
+    combined_table = sorted(
+        k for k in source_tensors if k.endswith(".ngram_embedding.weight")
+    )
+    table = sharded_table or combined_table
+    if table:
+        refs["ngram.weight"] = {
+            "shape": [
+                sum(source_tensors[k]["shape"][0] for k in table),
+                source_tensors[table[0]]["shape"][1],
+            ]
+        }
+        table_meta = files.get(NGRAM_FILE, {}).get("metadata", {})
+        if (int(table_meta.get("ngram_bits", 4)), int(table_meta.get("ngram_group_size", 32))) != (4, 32):
+            raise Qwen4ForgeError("N-gram header must declare the fixed-M4 4-bit/g32 layout")
+    elif ngram_layer(cfg) is not None:
         raise Qwen4ForgeError("Source has no n-gram table")
-    refs["ngram.weight"] = {"shape": [sum(source_tensors[k]["shape"][0] for k in table), source_tensors[table[0]]["shape"][1]]}
-    table_meta = files.get(NGRAM_FILE, {}).get("metadata", {})
-    if (int(table_meta.get("ngram_bits", 4)), int(table_meta.get("ngram_group_size", 32))) != (4, 32):
-        raise Qwen4ForgeError("N-gram header must declare the fixed-M4 4-bit/g32 layout")
     primary = {k for k in tensors if not k.endswith((".scales", ".biases"))}
     if primary != set(refs):
         raise Qwen4ForgeError(f"Tensor accounting failed: missing={sorted(set(refs) - primary)[:8]}, extra={sorted(primary - set(refs))[:8]}")
@@ -291,7 +312,7 @@ def audit_pack(source: Path, pack: Path, recipe: dict, *, expected_checksums: di
                 raise Qwen4ForgeError(f"Source/output shape mismatch: {key}")
             precision = info["dtype"]
             rules[key] = (0, 0)
-        if recipe.get("name") == QUALITY_RECIPE:
+        if recipe.get("name") in QUALITY_RECIPES:
             expected = "BF16" if cls in BF16_CLASSES else "I64" if cls == "ple_integer_buffers" else (
                 "Q4/g32 affine; BF16 scales and biases" if cls == "ngram_table" else "Q8/g64 affine; BF16 scales and biases")
             if precision != expected:
@@ -361,24 +382,119 @@ def source_identity(source: Path) -> dict[str, Any]:
             "content_sha256": digest, "files": files}
 
 
-def quality_metadata(source: dict, audit: dict) -> dict:
+def _slugify_served_id(name: str, *, fallback: str) -> str:
+    slug = re.sub(r"[^a-z0-9.-]+", "-", str(name or "").strip().lower()).strip("-")
+    return slug or fallback
+
+
+def _is_qwen4_35b_identity(
+    *,
+    config: dict[str, Any] | None,
+    branded_name: str | None,
+    source_repo: str | None,
+) -> bool:
+    if isinstance(config, dict):
+        tcfg = config.get("text_config") if isinstance(config.get("text_config"), dict) else {}
+        mtypes = {
+            str(config.get("model_type") or "").strip().lower(),
+            str(tcfg.get("model_type") or "").strip().lower(),
+        }
+        if mtypes & {"qwen4_moe", "qwen4_moe_text"}:
+            return True
+    hints = f"{branded_name or ''} {source_repo or ''}".lower()
+    return "qwen4-35b" in hints or "qwen4_35b" in hints
+
+
+def quality_metadata(
+    source: dict,
+    audit: dict,
+    *,
+    recipe_name: str | None = None,
+    branded_name: str | None = None,
+    config: dict[str, Any] | None = None,
+    source_repo: str | None = None,
+) -> dict:
     from mtplx.commands.forge_qwen4_exp import (
         QUALITY_NAME, QUALITY_REPO, QUALITY_SERVED_ID, QUALITY_ENGINE_FLOOR, named_recipe,
     )
 
+    resolved_recipe_name = str(recipe_name or QUALITY_RECIPE).strip()
+    if resolved_recipe_name not in QUALITY_RECIPES:
+        resolved_recipe_name = QUALITY_RECIPE
+    resolved_source_repo = str(source_repo or source.get("repo") or "").strip()
+    is_qwen4_35b = _is_qwen4_35b_identity(
+        config=config,
+        branded_name=branded_name,
+        source_repo=resolved_source_repo,
+    )
+    if resolved_recipe_name == QUALITY_RECIPE and not is_qwen4_35b:
+        return {
+            "name": QUALITY_NAME, "repo": QUALITY_REPO, "served_id": QUALITY_SERVED_ID,
+            "min_engine_version": QUALITY_ENGINE_FLOOR, "recipe": named_recipe(QUALITY_RECIPE),
+            "source": source, "stored_precision": audit["stored_precision"],
+            "tensor_payload_bytes": audit["tensor_payload_bytes"], "files": audit["files"],
+            "ram_guidance": {
+                "256 GB": "Fits at 128K with the n-gram table streamed from SSD (planning estimate; measure the final pack).",
+                "192 GB": "Fits with the n-gram table streamed from SSD. Validate the context workload on this machine.",
+                "128 GB": "Cannot load: body, MTP and vision alone are approximately 128.46 GiB.",
+            },
+            "performance": "Q8 weights transfer more bytes per parameter than the Speed pack, so bandwidth-limited decode is expected to be slower. Speed is unmeasured until the first run; no speed claim.",
+            "license": {"id": "other", "name": "qwen-community-1.0", "file": "LICENSE"},
+            "credits": {"base_model": "Qwen/Qwen3.8-Flash-Next", "engine": "MTPLX",
+                        "carried_from": "Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Speed",
+                        "upstream_card": "README-upstream-qwen.md"},
+        }
+
+    default_name = (
+        "Qwen4-35B-A3B-MTPLX-Optimized-Quality"
+        if is_qwen4_35b
+        else "Qwen4-MTPLX-Optimized-Quality"
+    )
+    resolved_name = str(branded_name or default_name).strip() or default_name
+    if is_qwen4_35b and resolved_name == "Qwen4-35B-A3B-MTPLX-Optimized-Quality":
+        resolved_served_id = "mtplx-qwen4-35b-a3b-optimized-quality"
+        resolved_repo = f"Youssofal/{resolved_name}"
+    else:
+        fallback_id = (
+            "mtplx-qwen4-35b-a3b-optimized-quality"
+            if is_qwen4_35b
+            else "mtplx-qwen4-optimized-quality"
+        )
+        resolved_served_id = _slugify_served_id(resolved_name, fallback=fallback_id)
+        resolved_repo = resolved_name
+    base_model = resolved_source_repo or ("Qwen/Qwen4-35B-A3B" if is_qwen4_35b else "Qwen4")
+    total_bytes = int(audit.get("tensor_payload_bytes") or 0)
+    ngram_bytes = int(
+        ((audit.get("stored_precision") or {}).get("ngram_table") or {}).get("bytes") or 0
+    )
+    resident_gib = max(0.0, (total_bytes - ngram_bytes) / float(2**30))
+    if is_qwen4_35b:
+        ram_guidance = {
+            "64 GB+": "Fits comfortably with the n-gram table streamed from SSD (body, MTP and vision are approximately 39.4 GiB).",
+            "48 GB": "Fits at moderate context with the n-gram table streamed from SSD; validate long-context headroom on this machine.",
+            "36 GB": "Cannot load: body, MTP and vision alone exceed 36 GB unified memory.",
+        }
+    else:
+        ram_guidance = {
+            "estimate": (
+                f"Resident body, MTP and vision payload is approximately {resident_gib:.2f} GiB "
+                "with any n-gram table streamed from SSD; validate memory headroom on this machine."
+            ),
+        }
     return {
-        "name": QUALITY_NAME, "repo": QUALITY_REPO, "served_id": QUALITY_SERVED_ID,
-        "min_engine_version": QUALITY_ENGINE_FLOOR, "recipe": named_recipe(QUALITY_RECIPE),
-        "source": source, "stored_precision": audit["stored_precision"],
-        "tensor_payload_bytes": audit["tensor_payload_bytes"], "files": audit["files"],
-        "ram_guidance": {
-            "256 GB": "Fits at 128K with the n-gram table streamed from SSD (planning estimate; measure the final pack).",
-            "192 GB": "Fits with the n-gram table streamed from SSD. Validate the context workload on this machine.",
-            "128 GB": "Cannot load: body, MTP and vision alone are approximately 128.46 GiB.",
-        },
-        "performance": "Q8 weights transfer more bytes per parameter than the Speed pack, so bandwidth-limited decode is expected to be slower. Speed is unmeasured until the first run; no speed claim.",
+        "name": resolved_name,
+        "repo": resolved_repo,
+        "served_id": resolved_served_id,
+        "min_engine_version": QUALITY_ENGINE_FLOOR,
+        "recipe": named_recipe(
+            QWEN4_QUALITY_RECIPE if resolved_recipe_name == QWEN4_QUALITY_RECIPE else resolved_recipe_name
+        ),
+        "source": source,
+        "stored_precision": audit["stored_precision"],
+        "tensor_payload_bytes": audit["tensor_payload_bytes"],
+        "files": audit["files"],
+        "ram_guidance": ram_guidance,
+        "performance": "Q8 weights transfer more bytes per parameter than the Speed pack, so decode is expected to be slower. Speed is unmeasured until the first run; no speed claim.",
         "license": {"id": "other", "name": "qwen-community-1.0", "file": "LICENSE"},
-        "credits": {"base_model": "Qwen/Qwen3.8-Flash-Next", "engine": "MTPLX",
-                    "carried_from": "Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Speed",
-                    "upstream_card": "README-upstream-qwen.md"},
+        "credits": {"base_model": base_model, "engine": "MTPLX"},
     }

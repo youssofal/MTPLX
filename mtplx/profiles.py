@@ -147,6 +147,32 @@ def normalize_ngram_table_mode(raw: str | None) -> str:
     return val
 
 
+NGRAM_TABLE_AUTO_PROMOTE_MIN_RAM_BYTES = 192 * 1024**3
+
+
+def default_ngram_table_auto_promotes_high_ram(
+    total_ram_bytes: int | None = None,
+    *,
+    memory_budget: str | None = None,
+) -> bool:
+    """True when default ``--ngram-table ssd`` should auto-promote to ``MTPLX_PLE_GPU=auto``.
+
+    Keeps 8-128 GiB laptops light on SSD streaming while 192-512 GiB Studio/Ultra
+    Macs automatically get RAM-resident n-gram tables and 1-CB fused rounds when
+    weights + table fit (honoring ``--memory-budget`` / ``MTPLX_MEMORY_BUDGET``).
+    """
+    from .memory_plan import detect_total_ram_bytes, parse_memory_limit_bytes
+
+    ram = detect_total_ram_bytes() if total_ram_bytes is None else int(total_ram_bytes)
+    if ram is None or ram <= 0:
+        return False
+    raw_budget = memory_budget if memory_budget is not None else os.environ.get("MTPLX_MEMORY_BUDGET")
+    budget_bytes = parse_memory_limit_bytes(str(raw_budget)) if raw_budget else None
+    if budget_bytes is not None and budget_bytes > 0:
+        ram = min(ram, budget_bytes)
+    return ram >= NGRAM_TABLE_AUTO_PROMOTE_MIN_RAM_BYTES
+
+
 def ngram_table_to_ple_gpu_env(mode: str | None) -> str:
     """Map ``--ngram-table`` (``auto`` | ``gpu`` | ``ssd``) to ``MTPLX_PLE_GPU`` (``auto`` | ``1`` | ``0``)."""
     return NGRAM_TABLE_TO_PLE_GPU[normalize_ngram_table_mode(mode)]

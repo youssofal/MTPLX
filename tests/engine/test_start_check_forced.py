@@ -3,9 +3,15 @@ release gate drives the fallback on an installed wheel without touching the inst
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import mlx.core as mx
 
 from mtplx.engine import runtime
+
+_NATIVE_VERSION = (
+    Path(__file__).resolve().parents[2] / "native" / "VERSION"
+).read_text(encoding="utf-8").strip()
 
 
 class _GoodEngine:
@@ -18,7 +24,7 @@ for _method in runtime.REQUIRED_ENGINE_METHODS:
 
 class _GoodModule:
     NATIVE_API = runtime.NATIVE_API
-    __version__ = "0.7.0"
+    __version__ = _NATIVE_VERSION
     BUILT_AGAINST_MLX = mx.__version__
     Engine = _GoodEngine
 

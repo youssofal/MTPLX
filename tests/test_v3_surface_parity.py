@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -71,9 +72,8 @@ SPEED_PACKS: tuple[tuple[str, str, str], ...] = (
     ("flash_next_optimized", FLASH_NEXT_OPTIMIZED_SPEED_HF_MODEL_ID, "qwen4_exp"),
 )
 
-_NATIVE_SO_CANDIDATE = Path(
-    "/Users/youssof/Projects/mtplx.wt/v3-integration/native/build/cpython-313-darwin/_engine.cpython-313-darwin.so"
-)
+ROOT = Path(__file__).resolve().parents[1]
+_NATIVE_VERSION = (ROOT / "native" / "VERSION").read_text(encoding="utf-8").strip()
 
 
 def _hardware_for_ram(ram_gb: int) -> dict[str, Any]:
@@ -841,7 +841,7 @@ def test_loud_engine_off_and_shadow_gate_v3_badge_on_health_and_cli(
         "_native_engine_status_fields",
         lambda: {
             "native_engine_active": False,
-            "native_engine_version": "0.7.0",
+            "native_engine_version": _NATIVE_VERSION,
             "native_engine_api": 2,
             "native_engine_reason": "shadow_mode",
         },
@@ -859,14 +859,14 @@ def test_loud_engine_off_and_shadow_gate_v3_badge_on_health_and_cli(
     assert cli_shadow["native_engine_active"] is False
     assert cli_shadow["native_engine_version"] is None
 
-    # Case C: Active native engine (api == 2, version == "0.7.0") — badge metadata lights up
+    # Case C: Active native engine (api == 2, version == _NATIVE_VERSION) — badge metadata lights up
     # immediately on pre-warmup /health before request #1 completes!
     monkeypatch.setattr(
         srv,
         "_native_engine_status_fields",
         lambda: {
             "native_engine_active": True,
-            "native_engine_version": "0.7.0",
+            "native_engine_version": _NATIVE_VERSION,
             "native_engine_api": 2,
             "native_engine_reason": None,
         },
@@ -874,7 +874,7 @@ def test_loud_engine_off_and_shadow_gate_v3_badge_on_health_and_cli(
     health_on = client.get("/health").json()
     assert health_on["native_engine_active"] is True
     assert health_on["native_engine_api"] == 2
-    assert health_on["native_engine_version"] == "0.7.0"
+    assert health_on["native_engine_version"] == _NATIVE_VERSION
     assert health_on["native_engine_reason"] is None
     assert health_on["requests_completed"] == 0
     assert len(health_on["active_v3_routes"]) > 0
@@ -902,7 +902,7 @@ def test_loud_engine_off_and_shadow_gate_v3_badge_on_health_and_cli(
         "_native_engine_status_fields",
         lambda: {
             "native_engine_active": True,
-            "native_engine_version": "0.7.0",
+            "native_engine_version": _NATIVE_VERSION,
             "native_engine_api": 2,
             "native_engine_reason": None,
         },
@@ -922,48 +922,83 @@ def test_loud_engine_off_and_shadow_gate_v3_badge_on_health_and_cli(
     assert resp_on.status_code == 200
     stats_on = resp_on.json()["mtplx_stats"]
     assert stats_on["native_engine_active"] is True
-    assert stats_on["native_engine_version"] == "0.7.0"
+    assert stats_on["native_engine_version"] == _NATIVE_VERSION
 
     capsys.readouterr()
     assert cli.main(["start", "--dry-run", "--json"]) == 0
     cli_on = json.loads(capsys.readouterr().out)
     assert cli_on["native_engine_active"] is True
-    assert cli_on["native_engine_version"] == "0.7.0"
+    assert cli_on["native_engine_version"] == _NATIVE_VERSION
 
 
-def test_live_compiled_native_engine_health_parity_when_binary_present(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """When the compiled native module is present, verify real loader state on /health."""
-    candidate = (
-        os.environ.get("MTPLX_NATIVE_ENGINE_MODULE")
-        or os.environ.get("INKLING_TEST_ENGINE")
-        or (str(_NATIVE_SO_CANDIDATE) if _NATIVE_SO_CANDIDATE.is_file() else "")
+def _resolve_checkout_or_installed_native_binary() -> Path | None:
+    """Resolve the compiled native engine binary from env, current checkout, or installed package."""
+    for env_name in ("MTPLX_NATIVE_ENGINE_MODULE", "INKLING_TEST_ENGINE"):
+        raw = os.environ.get(env_name, "").strip()
+        if raw:
+            p = Path(raw).expanduser()
+            if p.is_file():
+                return p.resolve()
+    for path in engine_runtime._candidate_paths():
+        if path.is_file():
+            return path.resolve()
+    build_dir = ROOT / "native" / "build"
+    if build_dir.is_dir():
+        matches = sorted(build_dir.rglob("_engine*.so"))
+        if matches:
+            return matches[0].resolve()
+    return None
+
+
+def test_live_compiled_native_engine_health_parity_when_binary_present() -> None:
+    """Verify real compiled native loader state on /health in an isolated subprocess."""
+    candidate = _resolve_checkout_or_installed_native_binary()
+    if candidate is None:
+        pytest.skip("compiled native engine binary not present in this checkout or installed package")
+
+    probe_code = """
+import json, sys
+from pathlib import Path
+from fastapi.testclient import TestClient
+from mtplx.engine import runtime as engine_runtime
+from mtplx.server import openai as srv
+from tests.test_v3_surface_parity import _synthetic_qwen4_state
+
+expected_path = Path(sys.argv[1]).resolve()
+expected_version = sys.argv[2]
+state = _synthetic_qwen4_state()
+client = TestClient(srv.create_app(state))
+health = client.get("/health").json()
+loaded_file = (
+    str(Path(engine_runtime._NATIVE.__file__).resolve())
+    if engine_runtime._NATIVE is not None and getattr(engine_runtime._NATIVE, "__file__", None)
+    else None
+)
+assert loaded_file == str(expected_path), f"loaded {loaded_file!r} != expected {str(expected_path)!r}"
+assert health["native_engine_active"] is True, health
+assert health["native_engine_api"] == 2, health
+assert health["native_engine_version"] == expected_version, health
+assert health["native_engine_reason"] is None, health
+assert len(health["active_v3_routes"]) > 0, health
+assert health["native_engine"]["serves"] == health["active_v3_routes"], health
+print(json.dumps({"loaded_file": loaded_file, "version": health["native_engine_version"]}))
+"""
+    sub_env = os.environ.copy()
+    sub_env["MTPLX_NATIVE_ENGINE_MODULE"] = str(candidate)
+    sub_env["MTPLX_THERMALFORGE_FORBID_LIVE"] = "1"
+    sub_env.pop("MTPLX_NATIVE_ENGINE", None)
+    existing_pp = sub_env.get("PYTHONPATH", "")
+    sub_env["PYTHONPATH"] = f"{ROOT}{os.pathsep}{existing_pp}" if existing_pp else str(ROOT)
+
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code, str(candidate), _NATIVE_VERSION],
+        cwd=str(ROOT),
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        check=False,
     )
-    if not candidate or not Path(candidate).is_file():
-        pytest.skip("compiled native engine binary not present in this checkout")
-
-    saved_native = engine_runtime._NATIVE
-    saved_reason = engine_runtime._REASON
-    monkeypatch.setenv("MTPLX_NATIVE_ENGINE_MODULE", candidate)
-    monkeypatch.delenv("MTPLX_NATIVE_ENGINE", raising=False)
-    # Never re-exec a nanobind C++ extension that is already loaded in-process.
-    if engine_runtime._NATIVE is None:
-        engine_runtime._REASON = None
-    try:
-        state = _synthetic_qwen4_state()
-        client = TestClient(srv.create_app(state))
-        health = client.get("/health").json()
-        assert health["native_engine_active"] is True
-        assert health["native_engine_api"] == 2
-        assert health["native_engine_version"] == "0.7.0"
-        assert health["native_engine_reason"] is None
-        assert len(health["active_v3_routes"]) > 0
-        assert health["native_engine"]["serves"] == health["active_v3_routes"]
-    finally:
-        if saved_native is None and engine_runtime._NATIVE is not None:
-            # Keep loaded C++ module cached so later tests never double-register nanobind types.
-            pass
-        else:
-            engine_runtime._NATIVE = saved_native
-            engine_runtime._REASON = saved_reason
+    assert proc.returncode == 0, f"subprocess failed:\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert Path(payload["loaded_file"]).resolve() == candidate.resolve()
+    assert payload["version"] == _NATIVE_VERSION

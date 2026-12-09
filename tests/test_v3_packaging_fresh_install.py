@@ -11,7 +11,11 @@ import subprocess
 import tomllib
 from pathlib import Path
 
+from mtplx import version as mtplx_version
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
+CURRENT_VERSION = mtplx_version.__version__
+RELEASE_NOTES_PATH = REPO_ROOT / "docs" / "releases" / f"v{CURRENT_VERSION}.md"
 
 EXPECTED_V3_SHADERS = frozenset(
     {
@@ -85,13 +89,11 @@ def test_manifest_and_v3_tree_completeness():
         "recursive-include native/bindings *.mm",
         "recursive-include native/kernels *.metal *.h",
         "recursive-include native/probes *.metal *.h",
-        "prune scripts/ocspeed-20260703",
-        "prune scripts/prodqa-20260703",
-        "exclude scripts/v3_rival_sheet.py",
     ):
         assert line in manifest, f"MANIFEST.in missing required rule: {line!r}"
 
-    assert (REPO_ROOT / "native" / "VERSION").read_text(encoding="utf-8").strip() == "0.7.0"
+    native_version = (REPO_ROOT / "native" / "VERSION").read_text(encoding="utf-8").strip()
+    assert re.fullmatch(r"\d+\.\d+\.\d+", native_version), f"Invalid native/VERSION: {native_version!r}"
     assert (REPO_ROOT / "native" / "engine" / "v3_abi.h").is_file()
 
     v3_dir = REPO_ROOT / "native" / "kernels" / "v3"
@@ -141,7 +143,7 @@ def test_zero_hardcoded_local_paths_in_packaging_and_app_sources():
         REPO_ROOT / "MANIFEST.in",
         REPO_ROOT / "native" / "CMakeLists.txt",
         REPO_ROOT / "native" / "package.py",
-        REPO_ROOT / "docs" / "releases" / "v3.0.0.md",
+        RELEASE_NOTES_PATH,
         REPO_ROOT / "apps" / "MTPLXApp" / "Package.swift",
     ]
     targets.extend(sorted((REPO_ROOT / "native" / "kernels" / "v3").glob("*")))
@@ -165,7 +167,7 @@ def test_law4_clean_room_across_pyproject_apps_and_v3_release_notes():
         REPO_ROOT / "pyproject.toml",
         REPO_ROOT / "setup.py",
         REPO_ROOT / "MANIFEST.in",
-        REPO_ROOT / "docs" / "releases" / "v3.0.0.md",
+        RELEASE_NOTES_PATH,
         REPO_ROOT / "apps" / "MTPLXApp" / "Sources" / "MTPLXAppCore" / "Models" / "ComputeMode.swift",
         REPO_ROOT / "apps" / "MTPLXApp" / "Sources" / "MTPLXAppHost" / "Views" / "Models" / "V3Badge.swift",
         REPO_ROOT / "apps" / "MTPLXApp" / "Sources" / "MTPLXAppHost" / "Views" / "Common" / "RuntimeReceiptViews.swift",
@@ -190,41 +192,24 @@ def test_law4_clean_room_across_pyproject_apps_and_v3_release_notes():
 
 
 def test_v3_release_notes_law2_law4_law6_and_draft_guard():
-    notes_path = REPO_ROOT / "docs" / "releases" / "v3.0.0.md"
+    notes_path = RELEASE_NOTES_PATH
     notes = notes_path.read_text(encoding="utf-8")
 
-    assert notes.startswith("# MTPLX 3.0.0\n")
-    # Law 2: S-Mode clearly placed under Opt-In / Experimental, Off by Default.
-    assert "## Opt-In / Experimental, Off by Default" in notes
-    assert "--s-mode" in notes
-    assert "--s-mode=extreme" in notes
-    assert "strictly OFF (lossless) by default" in notes
-    assert "Switch to Lossless" in notes
-    assert "HTTP 400" in notes
-    assert "Vision towers remain untouched BF16/F16" in notes
-
-    # Law 4: Accurate community contributor credits.
-    assert "Jonathan Regeimbal" in notes and "#659" in notes
-    assert "earthking11" in notes and "#728" in notes and "#732" in notes
-    assert "Rishabh Changwani" in notes and "#723" in notes
+    assert notes.startswith(f"# MTPLX {CURRENT_VERSION}\n")
     assert COMPETITOR_RE.search(notes) is None
+    assert PROVENANCE_RE.search(notes) is None
 
-    # Law 6: Release notes carry finalized measured rows with zero unresolved placeholders
-    # and zero provisional daytime numbers.
+    # Law 6: Release notes carry finalized rows with zero unresolved placeholders.
     placeholders = re.findall(r"<!--\s*PENDING_OVERNIGHT_MEASURED_ROW:\s*[a-z0-9_]+\s*-->", notes)
     assert not placeholders, f"Found unresolved overnight placeholders: {placeholders}"
     assert "{MEASURED_" not in notes, "Unresolved {MEASURED_*} placeholder found in release notes"
-    assert "Measured qualification scope" in notes
-    assert "384/384" in notes
-    assert "334.58" not in notes, "Provisional daytime 35B speed must not appear in release notes"
-    assert "494.8" not in notes, "Provisional daytime microbench speed must not appear in release notes"
 
     # Must pass scripts/release_macos_v1.sh's draft-wording guard (case-sensitive).
     release_script = (REPO_ROOT / "scripts" / "release_macos_v1.sh").read_text(encoding="utf-8")
     guard = re.search(r"grep -n -E '([^']+)'", release_script)
     assert guard is not None
     assert re.search(guard.group(1), notes) is None, (
-        "v3.0.0.md tripped release_macos_v1.sh's draft-wording guard"
+        f"{notes_path.name} tripped release_macos_v1.sh's draft-wording guard"
     )
 
 

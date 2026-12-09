@@ -1,10 +1,9 @@
-"""Unit tests for clean-room block FWHT, non-negative ALS/WLS, split vocab, and forge v5."""
+"""Unit tests for clean-room block FWHT, non-negative ALS/WLS, split vocab, and Hadamard wrappers."""
 
 from __future__ import annotations
 
 import json
 import math
-import struct
 from pathlib import Path
 
 import mlx.core as mx
@@ -14,15 +13,6 @@ import pytest
 from mlx.utils import tree_flatten
 from mlx_lm.models.switch_layers import QuantizedSwitchLinear, SwitchGLU, SwitchLinear
 
-from mtplx.commands.forge_split_h32 import (
-    EXPECTED_VISION_TENSORS,
-    ForgeSplitH32Error,
-    QWEN4_NATIVE_SAMPLER,
-    V5SplitH32Config,
-    build_mtplx_runtime_json,
-    module_policy,
-    plan_v5_split_h32,
-)
 from mtplx.kernels.split_lm_head import (
     DEFAULT_HIDDEN_SIZE,
     DEFAULT_HOT_COUNT,
@@ -606,120 +596,6 @@ def test_build_token_frequency_ranking_and_roundtrip(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Forge v5 policy, runtime JSON, and synthetic header dry-run tests
-# ---------------------------------------------------------------------------
-
-
-def test_forge_v5_policy_and_runtime_json() -> None:
-    cfg_h32 = V5SplitH32Config()
-    cfg_compat = V5SplitH32Config(runtime_compat=True)
-
-    assert module_policy("language_model.lm_head", cfg_h32)["kind"] == "split_vocab"
-    assert module_policy("language_model.model.embed_tokens", cfg_h32)["kind"] == "split_vocab"
-    for bf16_path in (
-        "language_model.model.layers.0.linear_attn.in_proj_a",
-        "language_model.model.layers.0.linear_attn.in_proj_b",
-        "language_model.model.layers.0.attn_hyper_connection.block_inject_weight",
-    ):
-        assert module_policy(bf16_path, cfg_h32)["kind"] == "bf16"
-    for gate_path in (
-        "language_model.model.layers.0.mlp.gate",
-        "language_model.model.layers.0.mlp.shared_expert_gate",
-    ):
-        gp = module_policy(gate_path, cfg_h32)
-        assert gp["kind"] == "affine" and gp["bits"] == 8 and gp["group_size"] == 64
-
-    gdn = module_policy("language_model.model.layers.0.linear_attn.in_proj_qkv", cfg_h32)
-    assert gdn["bits"] == 8 and gdn["block_size"] == 32
-    assert module_policy("language_model.model.layers.0.linear_attn.in_proj_qkv", cfg_compat)["block_size"] == 0
-
-    exp = module_policy("language_model.model.layers.0.mlp.switch_mlp.down_proj", cfg_h32)
-    assert exp["bits"] == 4 and exp["block_size"] == 32 and exp["use_als"] is True
-    exp_c = module_policy("language_model.model.layers.0.mlp.switch_mlp.down_proj", cfg_compat)
-    assert exp_c["bits"] == 4 and exp_c["block_size"] == 0 and exp_c["use_als"] is True
-
-    spec = cfg_h32.vocab_spec(DEFAULT_VOCAB_SIZE, DEFAULT_HIDDEN_SIZE)
-    rt = build_mtplx_runtime_json(
-        source=Path("/fake/abc123"),
-        cfg=cfg_h32,
-        vocab_spec=spec,
-        ranking=None,
-        rotated_module_count=372,
-    )
-    assert rt["recommended_profile"] == "turbo"
-    assert rt["mtp_depth_max"] == 3
-    assert rt["sampler"] == QWEN4_NATIVE_SAMPLER
-    assert rt["split_vocab"]["enabled"] is True
-    assert rt["split_vocab"]["hot_count"] == 12_416
-    assert rt["split_vocab"]["cold_count"] == 235_904
-    assert rt["hadamard"]["enabled"] is True
-    assert rt["hadamard"]["dense_block_size"] == 32
-    assert rt["hadamard"]["vocab_hot_block_size"] == 128
-    assert rt["forge_provenance"]["vision_policy"] == "law1_untouched_bf16_333_tensors"
-    assert rt["kl_vs_bf16"]["status"] == "pending_eval"
-
-
-def _write_fake_safetensors(path: Path, entries: dict[str, tuple[str, list[int]]]) -> None:
-    item_sz = {"BF16": 2, "I64": 8}
-    header: dict[str, object] = {"__metadata__": {"format": "pt"}}
-    off = 0
-    for k, (dt, shape) in entries.items():
-        nb = math.prod(shape) * item_sz[dt]
-        header[k] = {"dtype": dt, "shape": shape, "data_offsets": [off, off + nb]}
-        off += nb
-    raw_hdr = json.dumps(header, separators=(",", ":")).encode("utf-8")
-    with path.open("wb") as handle:
-        handle.write(struct.pack("<Q", len(raw_hdr)))
-        handle.write(raw_hdr)
-        handle.truncate(8 + len(raw_hdr) + off)
-
-
-def test_plan_v5_dry_run_law1_fail_closed(tmp_path: Path) -> None:
-    cfg_json = {
-        "model_type": "qwen4_moe",
-        "text_config": {
-            "vocab_size": 256,
-            "hidden_size": 128,
-            "moe_intermediate_size": 64,
-        },
-    }
-    (tmp_path / "config.json").write_text(json.dumps(cfg_json), encoding="utf-8")
-    entries: dict[str, tuple[str, list[int]]] = {
-        "model.language_model.embed_tokens.weight": ("BF16", [256, 128]),
-        "lm_head.weight": ("BF16", [256, 128]),
-        "model.language_model.layers.0.linear_attn.in_proj_qkv.weight": ("BF16", [128, 128]),
-        "model.language_model.layers.0.linear_attn.in_proj_a.weight": ("BF16", [16, 128]),
-        "model.language_model.layers.0.mlp.experts.gate_up_proj": ("BF16", [4, 128, 128]),
-        "model.language_model.layers.0.mlp.experts.down_proj": ("BF16", [4, 128, 64]),
-    }
-    # Fewer than 333 vision tensors must fail closed!
-    for i in range(10):
-        entries[f"model.visual.t{i}"] = ("BF16", [4])
-    _write_fake_safetensors(tmp_path / "model-00001-of-00001.safetensors", entries)
-    (tmp_path / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": {k: "model-00001-of-00001.safetensors" for k in entries}}),
-        encoding="utf-8",
-    )
-    cfg = V5SplitH32Config(hot_count=16)
-    with pytest.raises(ForgeSplitH32Error, match="Law 1"):
-        plan_v5_split_h32(tmp_path, cfg)
-
-    # Top up to exact 333 BF16 vision tensors -> succeeds!
-    for i in range(10, EXPECTED_VISION_TENSORS):
-        entries[f"model.visual.t{i}"] = ("BF16", [4])
-    _write_fake_safetensors(tmp_path / "model-00001-of-00001.safetensors", entries)
-    (tmp_path / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": {k: "model-00001-of-00001.safetensors" for k in entries}}),
-        encoding="utf-8",
-    )
-    plan = plan_v5_split_h32(tmp_path, cfg)
-    assert plan["vision_source_check"]["ok"] is True
-    assert plan["vision_source_check"]["count"] == 333
-    assert plan["bytes"]["trunk_bytes"] > 0
-    assert plan["rotated_module_count"] == 6  # embed, lm_head, in_proj_qkv, gate, up, down
-
-
-# ---------------------------------------------------------------------------
 # Runtime Hadamard wrapper & checkpoint installer tests
 # ---------------------------------------------------------------------------
 
@@ -1088,7 +964,7 @@ def test_install_hadamard_wrappers_schema_prefix_and_strict_load() -> None:
             super().__init__()
             self.language_model = _TextModel()
 
-    # Exact forge_split_h32.py quantization + hadamard emission layout.
+    # Quantization + hadamard emission layout.
     rng = np.random.default_rng(7070)
     src = _HouseModel()
     per_module_bits = {
@@ -1137,7 +1013,7 @@ def test_install_hadamard_wrappers_schema_prefix_and_strict_load() -> None:
     saved_weights.update(extra_signs)
     mx.eval(list(saved_weights.values()))
 
-    # Exact config.json["hadamard"] schema from forge_split_h32.py.
+    # config.json["hadamard"] schema.
     hadamard_cfg = {
         "enabled": True,
         "version": 1,

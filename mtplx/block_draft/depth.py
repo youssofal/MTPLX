@@ -21,10 +21,10 @@ committed tokens per millisecond without warmup stalls or width thrashing:
 3. **Conditioned hierarchical acceptance rates:** Shared 512-label sliding
    window per ``(after_full, pos)`` with empirical Beta prior weight ``8.0``,
    blended with per-request exponentially decayed counts (``decay = 0.97``).
-4. **Targeted stale / plausible probing:** After ``SETTLE_CYCLES = 16`` and
+4. **Targeted stale / plausible probing:** After ``SETTLE_CYCLES = 6`` and
    every ``PROBE_GAP = 8`` rounds, probes only shallower widths or deeper widths
    whose optimistic ceiling ``E[tok]_c / monotone_floor_cost[c]`` can still beat
-   the current best, and only when ``samples < 3``, age ``> 4000 ms``, or a cost
+   the current best, and only when ``samples < 2``, age ``> 4000 ms``, or a cost
    inversion exists.
 """
 
@@ -54,7 +54,7 @@ DEFAULT_LINEAR_WIDTH: int = 4
 DEFAULT_MIN_WIDTH: int = 4
 DEFAULT_MAX_WIDTH: int = 16
 DEFAULT_BASE_M4_MS: float = 14.5
-DEFAULT_PER_ROW_MS: float = 0.50
+DEFAULT_PER_ROW_MS: float = 0.85
 ACCEPT_WINDOW: int = 512
 PRIOR_WEIGHT: float = 8.0
 OWN_DECAY: float = 0.97
@@ -64,11 +64,11 @@ SPIKE_RATIO: float = 2.0
 SPIKE_DAMP: float = 0.2
 ROLLBACK_RATE: float = 0.02
 ROW_SLOPE_FRAC: float = 0.15
-SETTLE_CYCLES: int = 16
+SETTLE_CYCLES: int = 6
 PROBE_GAP: int = 8
-MIN_DWELL_ROUNDS: int = 16
+MIN_DWELL_ROUNDS: int = 8
 SWITCH_MIN_GAIN: float = 0.05
-MIN_PROBE_SAMPLES: int = 3
+MIN_PROBE_SAMPLES: int = 2
 STALE_MS: float = 4000.0
 PROBE_MIN_GAIN: float = 1.02
 SHALLOW_STALE_FLOOR_FRAC: float = 0.85
@@ -281,7 +281,7 @@ def _resolve_depth_candidates_with_source(
     if cap <= lo:
         return (cap,), "default", (bs > cap)
     if cap == 8 and lo == 4:
-        return ((4, 8) if fused_round else (4, 6, 8)), "default", False
+        return (4, 8), "default", False
     if fused_round:
         picks = [w for w in SUPPORTED_SWEEP_WIDTHS if lo <= w <= hi]
         if hi not in picks:

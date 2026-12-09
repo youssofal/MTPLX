@@ -95,7 +95,14 @@ def test_the_streamed_ngram_table_reads_back_through_the_runtime_gather(tmp_path
         group_size=int(meta["ngram_group_size"]),
     )
     ids = np.array([0, 6, 7, 11, 3], dtype=np.int64)  # both shards, both edges
-    want = mx.dequantize(q, s, b, group_size=32, bits=4)[mx.array(ids)]
+    if gather._native_ssd is not None:
+        # Native NEON gather dequantizes in fp32 then rounds RNE to bf16
+        # (matching Metal GPU bit-exact); MLX CPU dequantize double-rounds bf16.
+        want = mx.dequantize(
+            q, s.astype(mx.float32), b.astype(mx.float32), group_size=32, bits=4
+        ).astype(mx.bfloat16)[mx.array(ids)]
+    else:
+        want = mx.dequantize(q, s, b, group_size=32, bits=4)[mx.array(ids)]
     got = gather.gather_np(ids)
     assert got.shape == (5, 160)
     assert bool(mx.all(got.astype(mx.float32) == want.astype(mx.float32)))
@@ -190,7 +197,8 @@ def _attach(pack: Path, args: TextArgs) -> Qwen4ExpMTP:
 
 
 @pytest.mark.parametrize("layout", ["hub", "transformers"])
-def test_a_bf16_head_loads_with_absolute_norms_and_split_experts(tmp_path, layout):
+def test_a_bf16_head_loads_with_absolute_norms_and_split_experts(tmp_path, monkeypatch, layout):
+    monkeypatch.setenv("MTPLX_FUSED_GATE_UP", "0")
     args = _tiny_args()
     raw, expected = _raw_head(args, layout=layout)
     source = _head_source(tmp_path, raw, args)
@@ -239,7 +247,8 @@ def test_a_bf16_head_loads_with_absolute_norms_and_split_experts(tmp_path, layou
 
 
 @pytest.mark.parametrize("bits,group", [(4, 32), (8, 64)])
-def test_a_quantized_head_loads_with_the_trunk_recipe(tmp_path, bits, group):
+def test_a_quantized_head_loads_with_the_trunk_recipe(tmp_path, monkeypatch, bits, group):
+    monkeypatch.setenv("MTPLX_FUSED_GATE_UP", "0")
     args = _tiny_args()
     if bits == 8:
         args.moe_intermediate_size = 128
@@ -382,5 +391,14 @@ def test_quality_pack_loaded_roundtrip_checks_every_stored_tensor_class(tmp_path
     table.attach_sidecar(pack / lane.NGRAM_FILE)
     ids = np.array([0, table.rows // 2 - 1, table.rows // 2, table.rows - 1, 0], dtype=np.int64)
     packed = mx.load(str(pack / lane.NGRAM_FILE))
-    expected = mx.dequantize(packed["ngram.weight"], packed["ngram.scales"], packed["ngram.biases"], bits=4, group_size=32)[mx.array(ids)]
+    if table._sidecar._native_ssd is not None:
+        expected = mx.dequantize(
+            packed["ngram.weight"],
+            packed["ngram.scales"].astype(mx.float32),
+            packed["ngram.biases"].astype(mx.float32),
+            bits=4,
+            group_size=32,
+        ).astype(mx.bfloat16)[mx.array(ids)]
+    else:
+        expected = mx.dequantize(packed["ngram.weight"], packed["ngram.scales"], packed["ngram.biases"], bits=4, group_size=32)[mx.array(ids)]
     assert bool(mx.all(table._sidecar.gather_np(ids).astype(mx.float32) == expected.astype(mx.float32)))

@@ -91,8 +91,8 @@ NATIVE_MTP_60_MODEL = DEFAULT_MODEL_ID
 
 # Help lines for the agent clients of MTPLX 3 (release_gates.V3_AGENT_CLIENTS): shown only where offered.
 _V3_MAIN_EXAMPLES = (
-    "  mtplx start claude-code              Serve MTPLX and open Claude Code in Terminal\n"
-    "  mtplx start codex                    Serve MTPLX and open Codex in Terminal\n"
+    "  mtplx start claude-code           Serve MTPLX and open Claude Code in Terminal\n"
+    "  mtplx start codex                 Serve MTPLX and open Codex in Terminal\n"
 )
 _V3_START_ONE_COMMAND = "Claude Code and Codex are one command away: `mtplx start claude-code`, `mtplx start codex`.\n"
 _V3_START_SHORTCUTS = (
@@ -378,9 +378,9 @@ where to chat (browser, terminal, Pi, OpenCode, or Hermes).
 {v3_text(_V3_START_ONE_COMMAND)}On later runs it offers "same as last time?" so the chat is one keypress away.
 
 What gets asked:
-  1. Model — your configured model, the verified default, custom HF, or local
-  2. Mode  — Auto (recommended; Turbo auto-selects for the quantized flagships), Sustained, or Sustained Max (Stable and Burst remain available via --profile)
-  3. Where — Web UI (default), terminal CLI, Pi, OpenCode Desktop, or Hermes
+  1. Model: your configured model, the verified default, custom HF, or local
+  2. Mode:  Auto (recommended; Turbo auto-selects for the quantized flagships), Sustained, or Sustained Max (Stable and Burst remain available via --profile)
+  3. Where: Web UI (default), terminal CLI, Pi, OpenCode Desktop, or Hermes
   + Optional Live Dashboard companion (for server targets)
 
 Power-user shortcuts (any of these skip the onboarding wizard):
@@ -1761,6 +1761,15 @@ def _enrich_dry_run_payload_with_receipt(
     payload.setdefault("speculation", spec_mode)
     payload.setdefault("attention_quant", attn_mode)
     payload.setdefault("ngram_table", ngram_mode)
+    env_delta_ngram = payload.get("env")
+    env_ple = (
+        str(env_delta_ngram.get("MTPLX_PLE_GPU") or "").strip().lower()
+        if isinstance(env_delta_ngram, dict)
+        else ""
+    )
+    ngram_receipt_mode = (
+        "auto" if (ngram_mode == "ssd" and env_ple == "auto") else ngram_mode
+    )
     receipt_fields = _build_cli_runtime_receipt_fields(
         compute_mode=mode,
         model=str(payload.get("model") or getattr(args, "model", "") or ""),
@@ -1770,7 +1779,7 @@ def _enrich_dry_run_payload_with_receipt(
         precision=str(getattr(args, "precision", None) or "quality"),
         speculation=spec_mode,
         attention_quant=attn_mode,
-        ngram_table=ngram_mode,
+        ngram_table=ngram_receipt_mode,
     )
     payload.update(receipt_fields)
     if bool(getattr(args, "compare_s_mode", False)):
@@ -2425,8 +2434,8 @@ def _cmd_profiles(args: argparse.Namespace) -> int:
         return 0
     print(f"library default: {DEFAULT_PROFILE_NAME}")
     print(
-        "start/serve default: resolves per model — turbo for the quantized "
-        "27B/9B flagships and the Flash-Next packs, sustained otherwise"
+        "start/serve default: resolves per model (turbo for the quantized "
+        "27B/9B flagships and the Flash-Next packs, sustained otherwise)"
     )
     for profile in payload["profiles"]:
         print(f"{profile['name']}: {profile['summary']}")
@@ -3484,7 +3493,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=_profile_arg,
         metavar=_PROFILE_METAVAR,
         default=DEFAULT_PROFILE_NAME,
-        help="Runtime profile (default: auto — Turbo for flagships, Sustained otherwise).",
+        help="Runtime profile (default: auto; Turbo for flagships, Sustained otherwise).",
     )
     start_model_group.add_argument(
         "--download",
@@ -3496,6 +3505,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-drafter",
         action="store_true",
         advanced_help="Skip automatic best-effort download of the optional block drafter.",
+    )
+    _add_advanced_argument(
+        start_model_group,
+        "--offline",
+        action="store_true",
+        advanced_help="Skip automatic network fetches (such as optional block drafters) and use local cache only.",
     )
     start_model_group.add_argument(
         "--yes",
@@ -4054,7 +4069,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="127.0.0.1",
         help=(
             "Bind address. Default 127.0.0.1 is this Mac only; 0.0.0.0 shares "
-            "the API with other devices and VM guests (requires an API key — "
+            "the API with other devices and VM guests (requires an API key; "
             "add --api-key-file ~/.mtplx/api-key to generate one)"
         ),
     )
@@ -4973,6 +4988,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow recipes that intentionally requantize MTP weights",
     )
+    forge_build_p.add_argument(
+        "--no-drafter",
+        action="store_true",
+        help="Skip automatic best-effort download of the optional block drafter after build",
+    )
+    forge_build_p.add_argument(
+        "--offline",
+        action="store_true",
+        help="Skip automatic optional block drafter download after build",
+    )
     forge_build_p.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
     forge_build_p.set_defaults(func=cmd_forge_public)
 
@@ -5035,7 +5060,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "After the rows pass, write/update the pack's mtplx_runtime.json "
             "in place (the first-load smoke baseline that clears the "
-            "'unverified' marker) — no rebuild or copy"
+            "'unverified' marker), no rebuild or copy"
         ),
     )
     forge_verify_p.add_argument(
@@ -5384,12 +5409,18 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         advanced_help="Skip automatic best-effort download of the optional block drafter.",
     )
+    _add_advanced_argument(
+        serve_model_group,
+        "--offline",
+        action="store_true",
+        advanced_help="Skip automatic network fetches (such as optional block drafters) and use local cache only.",
+    )
     serve_model_group.add_argument(
         "--profile",
         type=_profile_arg,
         metavar=_PROFILE_METAVAR,
         default=DEFAULT_PROFILE_NAME,
-        help="Runtime profile (default: auto — Turbo for flagships, Sustained otherwise).",
+        help="Runtime profile (default: auto; Turbo for flagships, Sustained otherwise).",
     )
     _add_advanced_argument(
         serve_model_group,

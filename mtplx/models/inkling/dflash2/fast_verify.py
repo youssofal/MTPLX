@@ -203,6 +203,7 @@ def site(rt: Any):
             # Tree verify only reads its inputs (state commits happen after verify), so strided
             # views (conv tails cut from a longer buffer, prefill windows) replay directly.
             fence_strided=False,
+            settle_copies=True,
             split=0,
         )
         replay.pin_before_each_recording(engine_site.weight_tables)

@@ -203,6 +203,13 @@ def is_qwen4_exp_source(config: dict[str, Any]) -> bool:
     return signature.is_qwen4(config)
 
 
+def resolve_body_dtype(recipe: dict[str, Any]) -> str:
+    """Resolve ``recipe['body_dtype']`` (auto/bf16/fp16) using Forge's host rule."""
+    from mtplx.commands.forge import _body_dtype
+
+    return _body_dtype(recipe)
+
+
 # --------------------------------------------------------------------------- recipe
 def recipe_params(recipe: dict[str, Any]) -> dict[str, int]:
     """Resolved widths for the three quantized payloads of a Flash-Next pack."""
@@ -228,7 +235,7 @@ def recipe_params(recipe: dict[str, Any]) -> dict[str, int]:
         expected = NAMED_RECIPES[recipe["name"]]
         if any(recipe.get(k) != v for k, v in expected.items()) or recipe.get("module_overrides"):
             raise Qwen4ForgeError("The named Quality recipe cannot be overridden; use its Q8/g64 contract")
-        if recipe.get("body_dtype", "bf16") not in ("bf16", "bfloat16"):
+        if resolve_body_dtype(recipe) != "bf16":
             raise Qwen4ForgeError("The named Quality recipe requires BF16 structural tensors")
     mtp_bits = recipe.get("qwen4_mtp_bits")
     mtp_bits = body_bits if mtp_bits is None else int(mtp_bits)
@@ -242,10 +249,19 @@ def recipe_params(recipe: dict[str, Any]) -> dict[str, int]:
 
 
 # --------------------------------------------------------------------------- n-gram sidecar
-def ngram_sidecar_layout(rows: int, dim: int, *, bits: int, group: int) -> dict[str, Any]:
+def ngram_sidecar_layout(
+    rows: int,
+    dim: int,
+    *,
+    bits: int,
+    group: int,
+    float_dtype: str = "BF16",
+) -> dict[str, Any]:
     """Safetensors header for the streamed table (pure arithmetic; unit-tested)."""
+    if float_dtype not in ("BF16", "F16"):
+        raise Qwen4ForgeError(f"unsupported n-gram float_dtype: {float_dtype!r}")
     if bits == 0:
-        tensors = {"ngram.weight": ("BF16", [rows, dim], 2)}
+        tensors = {"ngram.weight": (float_dtype, [rows, dim], 2)}
     else:
         if dim % group:
             raise Qwen4ForgeError(f"n-gram dim {dim} is not divisible by group {group}")
@@ -253,8 +269,8 @@ def ngram_sidecar_layout(rows: int, dim: int, *, bits: int, group: int) -> dict[
             raise Qwen4ForgeError(f"n-gram dim {dim} x {bits} bits does not pack into uint32 rows")
         tensors = {
             "ngram.weight": ("U32", [rows, dim * bits // 32], 4),
-            "ngram.scales": ("BF16", [rows, dim // group], 2),
-            "ngram.biases": ("BF16", [rows, dim // group], 2),
+            "ngram.scales": (float_dtype, [rows, dim // group], 2),
+            "ngram.biases": (float_dtype, [rows, dim // group], 2),
         }
     header: dict[str, Any] = {"__metadata__": {
         "ngram_bits": str(bits), "ngram_group_size": str(group), "rows": str(rows), "dim": str(dim),
@@ -320,9 +336,14 @@ def write_ngram_sidecar(
     bits: int,
     group: int,
     progress: Progress = _noop_progress,
+    target_dtype: str = "bf16",
 ) -> dict[str, Any]:
     import mlx.core as mx
     import numpy as np
+
+    is_fp16 = str(target_dtype or "bf16").strip().lower() in ("fp16", "float16", "f16")
+    float_header_dtype = "F16" if is_fp16 else "BF16"
+    mx_float = mx.float16 if is_fp16 else mx.bfloat16
 
     config = _load_json(source / "config.json")
     shards = ngram_shards(source, config)
@@ -344,7 +365,7 @@ def write_ngram_sidecar(
             f"n-gram sidecar {bits}-bit/g{group} is outside the production layout "
             f"{NGRAM_PRODUCTION_LAYOUT}; the fixed-M4 verify lane will refuse it"
         )
-    header = ngram_sidecar_layout(rows, dim, bits=bits, group=group)
+    header = ngram_sidecar_layout(rows, dim, bits=bits, group=group, float_dtype=float_header_dtype)
     encoded = json.dumps(header, separators=(",", ":")).encode("utf-8")
     encoded += b" " * ((8 - len(encoded) % 8) % 8)
     data_start = 8 + len(encoded)
@@ -352,7 +373,7 @@ def write_ngram_sidecar(
     out = destination / NGRAM_FILE
     partial = out.with_suffix(".partial")
     destination.mkdir(parents=True, exist_ok=True)
-    _log(f"n-gram table: {len(shards)} shards, {rows} rows x {dim} -> {bits}-bit/g{group}, {total / 2**30:.1f} GiB")
+    _log(f"n-gram table: {len(shards)} shards, {rows} rows x {dim} -> {bits}-bit/g{group} ({float_header_dtype}), {total / 2**30:.1f} GiB")
     with partial.open("wb") as handle:
         handle.write(struct.pack("<Q", len(encoded)))
         handle.write(encoded)
@@ -380,14 +401,16 @@ def write_ngram_sidecar(
         ).reshape(count, dim)
         table = mx.array(raw).view(mx.bfloat16)
         if bits == 0:
-            maps["ngram.weight"][row:row + count] = np.asarray(table.view(mx.uint16))
+            maps["ngram.weight"][row:row + count] = np.asarray(table.astype(mx_float).view(mx.uint16))
         else:
             q, s, b = mx.quantize(table, group_size=group, bits=bits)
-            mx.eval(q, s, b)
+            s_out = s.astype(mx_float)
+            b_out = b.astype(mx_float)
+            mx.eval(q, s_out, b_out)
             maps["ngram.weight"][row:row + count] = np.asarray(q)
-            maps["ngram.scales"][row:row + count] = np.asarray(s.astype(mx.bfloat16).view(mx.uint16))
-            maps["ngram.biases"][row:row + count] = np.asarray(b.astype(mx.bfloat16).view(mx.uint16))
-            del q, s, b
+            maps["ngram.scales"][row:row + count] = np.asarray(s_out.view(mx.uint16))
+            maps["ngram.biases"][row:row + count] = np.asarray(b_out.view(mx.uint16))
+            del q, s, b, s_out, b_out
         del table
         mx.clear_cache()
         row += count
@@ -397,7 +420,7 @@ def write_ngram_sidecar(
     del maps
     os.replace(partial, out)
     _log(f"n-gram table written in {time.monotonic() - started:.0f}s")
-    return {"rows": rows, "dim": dim, "bits": bits, "group_size": group, "bytes": total}
+    return {"rows": rows, "dim": dim, "bits": bits, "group_size": group, "bytes": total, "float_dtype": float_header_dtype}
 
 
 # --------------------------------------------------------------------------- body
@@ -432,6 +455,21 @@ def body_rule(model: Any, recipe: dict[str, Any]) -> Callable[[str, Any], Any]:
     return predicate
 
 
+def _patch_config_fp16(config: dict[str, Any]) -> None:
+    """Update bfloat16 float-type declarations in ``config`` to float16."""
+    for section in (
+        config,
+        config.get("text_config"),
+        config.get("vision_config"),
+        config.get("mtp_config"),
+    ):
+        if not isinstance(section, dict):
+            continue
+        for key in ("torch_dtype", "dtype"):
+            if str(section.get(key, "")) == "bfloat16":
+                section[key] = "float16"
+
+
 def convert_body(
     source: Path,
     destination: Path,
@@ -441,6 +479,7 @@ def convert_body(
     body_group: int,
     shard_bytes: int = 4 * 2**30,
     progress: Progress = _noop_progress,
+    target_dtype: str | None = None,
 ) -> dict[str, Any]:
     """Construct the MTPLX backend, sanitize, quantize, and stream shards out."""
     import mlx.core as mx
@@ -448,6 +487,13 @@ def convert_body(
     from mlx_lm.utils import quantize_model
 
     from mtplx.models.qwen4_exp import Model, ModelArgs
+
+    resolved_dtype = (
+        str(target_dtype).strip().lower()
+        if target_dtype is not None
+        else resolve_body_dtype(recipe)
+    )
+    is_fp16 = resolved_dtype in ("fp16", "float16", "f16")
 
     config = _load_json(source / "config.json")
     if ngram_layer(config) is not None:
@@ -465,7 +511,10 @@ def convert_body(
                         and not k.endswith(".ngram_embedding.weight")
                         and not k.startswith(("mtp.", "model.visual.", "vision_tower."))})
     weights = model.sanitize(weights)
-    dtype_name = config.get("torch_dtype") or _text_config(config).get("dtype")
+    if is_fp16:
+        dtype_name = "float16"
+    else:
+        dtype_name = config.get("torch_dtype") or _text_config(config).get("dtype")
     if dtype_name in ("float16", "bfloat16", "float32"):
         dtype = getattr(mx, dtype_name)
         cast_ok = getattr(model, "cast_predicate", lambda _: True)
@@ -480,6 +529,8 @@ def convert_body(
     model, config = quantize_model(
         model, config, body_group, body_bits, mode="affine", quant_predicate=body_rule(model, recipe)
     )
+    if is_fp16:
+        _patch_config_fp16(config)
     params = tree_flatten(model.parameters())
     model.update(tree_map(lambda _: mx.array([]), model.parameters()))
     del model
@@ -602,10 +653,15 @@ def write_mtp_sidecar(
     mtp_group: int,
     qsa_8bit: bool = False,
     overrides: tuple[tuple[str, tuple[int, int] | None], ...] = (),
+    target_dtype: str = "bf16",
 ) -> dict[str, Any]:
     import mlx.core as mx
 
     from mtplx.expert_layout import split_fused_experts
+
+    is_fp16 = str(target_dtype or "bf16").strip().lower() in ("fp16", "float16", "f16")
+    mx_float = mx.float16 if is_fp16 else mx.bfloat16
+    float_label = "fp16" if is_fp16 else "bf16"
 
     config = _load_json(source / "config.json")
     hidden = int(_text_config(config)["hidden_size"])
@@ -631,11 +687,14 @@ def write_mtp_sidecar(
     for key, value in tensors.items():
         rule = mtp_module_rule(key, mtp_bits=mtp_bits, mtp_group=mtp_group, qsa_8bit=qsa_8bit, overrides=overrides)
         if rule is None or value.ndim < 2:
-            packed["mtp." + key] = value.astype(mx.bfloat16) if value.dtype == mx.float32 else value
-            modules[key] = "bf16"
+            if is_fp16:
+                packed["mtp." + key] = value.astype(mx_float) if value.dtype in (mx.bfloat16, mx.float32) else value
+            else:
+                packed["mtp." + key] = value.astype(mx.bfloat16) if value.dtype == mx.float32 else value
+            modules[key] = float_label
             continue
         bits, group = rule
-        q, s, b = mx.quantize(value.astype(mx.bfloat16), group_size=group, bits=bits)
+        q, s, b = mx.quantize(value.astype(mx_float), group_size=group, bits=bits)
         base = "mtp." + key[: -len(".weight")]
         packed[f"{base}.weight"], packed[f"{base}.scales"], packed[f"{base}.biases"] = q, s, b
         modules[key] = f"{bits}b/g{group}"
@@ -643,11 +702,18 @@ def write_mtp_sidecar(
     destination.mkdir(parents=True, exist_ok=True)
     mx.save_safetensors(str(destination / MTP_FILE), packed, metadata={"format": "mlx"})
     size = (destination / MTP_FILE).stat().st_size
-    _log(f"MTP sidecar written ({size / 2**30:.2f} GiB, {len(packed)} tensors)")
-    return {"written": True, "bytes": size, "modules": modules}
+    _log(f"MTP sidecar written ({size / 2**30:.2f} GiB, {len(packed)} tensors, {float_label})")
+    return {"written": True, "bytes": size, "modules": modules, "dtype": float_label}
 
 
-def _clone_ngram_sidecar(existing: Path, destination: Path, *, bits: int, group: int) -> dict[str, Any]:
+def _clone_ngram_sidecar(
+    existing: Path,
+    destination: Path,
+    *,
+    bits: int,
+    group: int,
+    target_dtype: str = "bf16",
+) -> dict[str, Any]:
     """APFS copy-on-write clone of an already-quantized n-gram sidecar."""
     import subprocess
 
@@ -662,6 +728,35 @@ def _clone_ngram_sidecar(existing: Path, destination: Path, *, bits: int, group:
     out = destination / NGRAM_FILE
     if out.exists():
         out.unlink()
+    is_fp16 = str(target_dtype or "bf16").strip().lower() in ("fp16", "float16", "f16")
+    has_bf16 = any(
+        k != "__metadata__" and isinstance(v, dict) and v.get("dtype") == "BF16"
+        for k, v in header.items()
+    )
+    if is_fp16 and has_bf16:
+        from mtplx.commands.forge_fp16 import convert_file
+
+        partial = out.with_suffix(".fp16-partial")
+        if partial.exists():
+            partial.unlink()
+        try:
+            convert_file(existing, partial)
+            os.replace(partial, out)
+        except BaseException:
+            if partial.exists():
+                partial.unlink()
+            raise
+        size = out.stat().st_size
+        _log(f"n-gram table cloned and cast to F16 from {existing} ({size / 2**30:.1f} GiB)")
+        return {
+            "rows": int(meta.get("rows", 0)),
+            "dim": int(meta.get("dim", 0)),
+            "bits": bits,
+            "group_size": group,
+            "bytes": size,
+            "cloned_from": str(existing),
+            "float_dtype": "F16",
+        }
     cp = subprocess.run(["cp", "-c", str(existing), str(out)], capture_output=True, text=True)
     if cp.returncode != 0:
         shutil.copy2(existing, out)
@@ -689,24 +784,34 @@ def run_lane(
     """Body + n-gram sidecar + MTP sidecar. Vision, validation, verify and
     stamping are the caller's ordinary steps."""
     params = recipe_params(recipe)
+    resolved_dtype = resolve_body_dtype(recipe)
     if recipe.get("name") in QUALITY_RECIPES:
         from mtplx.commands.forge_qwen4_audit import validate_bf16_source
 
         validate_bf16_source(source)
     qsa_8bit = bool(recipe.get("qwen4_qsa_8bit", False))
-    report: dict[str, Any] = {"recipe": params}
+    report: dict[str, Any] = {"recipe": params, "body_dtype": resolved_dtype}
     has_ngram = ngram_layer(_load_json(source / "config.json")) is not None
     if has_ngram:
         progress("convert", 0.0, "ngram_sidecar", False)
         reuse = reuse_ngram_path or (Path(recipe["reuse_ngram_path"]) if recipe.get("reuse_ngram_path") else None)
         if reuse is not None and reuse.is_file():
             report["ngram"] = _clone_ngram_sidecar(
-                reuse, destination, bits=params["ngram_bits"], group=params["ngram_group"]
+                reuse,
+                destination,
+                bits=params["ngram_bits"],
+                group=params["ngram_group"],
+                target_dtype=resolved_dtype,
             )
             progress("convert", 0.30, "ngram_sidecar", False)
         else:
             report["ngram"] = write_ngram_sidecar(
-                source, destination, bits=params["ngram_bits"], group=params["ngram_group"], progress=progress
+                source,
+                destination,
+                bits=params["ngram_bits"],
+                group=params["ngram_group"],
+                progress=progress,
+                target_dtype=resolved_dtype,
             )
     else:
         _log("no n-gram rows in this trunk: no table sidecar is written")
@@ -719,8 +824,13 @@ def run_lane(
             *[{"suffix": s, "bits": 8, "group_size": 64} for s in QSA_PROJ_SUFFIXES],
         ]
     report["body"] = convert_body(
-        source, destination, recipe=body_recipe,
-        body_bits=params["body_bits"], body_group=params["body_group"], progress=progress,
+        source,
+        destination,
+        recipe=body_recipe,
+        body_bits=params["body_bits"],
+        body_group=params["body_group"],
+        progress=progress,
+        target_dtype=resolved_dtype,
     )
     progress("convert", 0.97, "extract_mtp", False)
     report["mtp"] = write_mtp_sidecar(
@@ -730,9 +840,12 @@ def run_lane(
         mtp_group=params["mtp_group"],
         qsa_8bit=qsa_8bit,
         overrides=head_overrides(recipe),
+        target_dtype=resolved_dtype,
     )
     config_path = destination / "config.json"
     config = _load_json(config_path)
+    if resolved_dtype == "fp16":
+        _patch_config_fp16(config)
     extra = config.get("mlx_lm_extra_tensors") if isinstance(config.get("mlx_lm_extra_tensors"), dict) else {}
     if has_ngram:
         config.setdefault("text_config", {})["ngram_sidecar"] = True
@@ -742,6 +855,7 @@ def run_lane(
     config["mlx_lm_extra_tensors"] = extra
     config["mtplx_recipe"] = {
         "name": recipe.get("name"),
+        "body_dtype": resolved_dtype,
         "base": {"bits": params["body_bits"], "group_size": params["body_group"]},
         "ngram": {"bits": params["ngram_bits"], "group_size": params["ngram_group"]} if has_ngram else None,
         "mtp": {"bits": params["mtp_bits"], "group_size": params["mtp_group"]},

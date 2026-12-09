@@ -470,6 +470,40 @@ def _gemma_pair_required_probe_message(compatibility: dict[str, Any] | None) -> 
     return None
 
 
+def _is_inkling2_source(
+    config: dict[str, Any] | None,
+    compatibility: dict[str, Any] | None = None,
+) -> bool:
+    if isinstance(config, dict):
+        tcfg = text_config(config)
+        mtypes = {
+            str(config.get("model_type") or "").strip().lower(),
+            str(tcfg.get("model_type") or "").strip().lower(),
+        }
+        if mtypes & {"inkling2_loop", "inkling2_loop_text"}:
+            return True
+    if isinstance(compatibility, dict):
+        if str(compatibility.get("recommended_backend") or "").strip().lower() == "inkling2_loop":
+            return True
+        if str(compatibility.get("arch_id") or "").strip().lower() == "inkling2-loop":
+            return True
+    return False
+
+
+def _inkling_prequantized_probe_message(
+    config: dict[str, Any] | None,
+    compatibility: dict[str, Any] | None = None,
+) -> str | None:
+    if not _is_inkling2_source(config, compatibility):
+        return None
+    return (
+        "Inkling 2 Mini ships pre-quantized upstream (NVFP4) and cannot be "
+        "standard-forged from BF16 via `mtplx forge build`. Use the pre-built "
+        "Youssofal/Inkling-2-Mini-MTPLX-* packs or run `mtplx forge inkling` / "
+        "`mtplx forge inkling-native`."
+    )
+
+
 def _probe_runtime_mtp_evidence(
     source_ref: str,
     *,
@@ -792,6 +826,25 @@ def probe_source(source: str) -> dict[str, Any]:
             "estimated_peak_gib": _estimated_peak_gib(estimated_size),
             "message": message,
             "diagnostic": None,
+            "source_sha": source_sha,
+            **compatibility_fields,
+        }
+
+    inkling_message = _inkling_prequantized_probe_message(config, compatibility)
+    if inkling_message is not None:
+        return {
+            "verdict": "unsupported_source",
+            "forgeable": False,
+            "supported": False,
+            "already_mtplx": False,
+            "source": source,
+            "hf_repo": repo_id or source,
+            "source_format": source_format,
+            "has_mtp_weights": bool(has_mtp),
+            "estimated_size_bytes": estimated_size,
+            "estimated_peak_gib": _estimated_peak_gib(estimated_size),
+            "message": inkling_message,
+            "diagnostic": "inkling_prequantized_nvfp4_upstream",
             "source_sha": source_sha,
             **compatibility_fields,
         }
@@ -1129,7 +1182,7 @@ def _cmd_build(args: Any, *, model_root: str | Path | None = None) -> int:
     recipe = _read_recipe(args.recipe)
     if getattr(args, "dtype", None):
         recipe["body_dtype"] = str(args.dtype)
-    _body_dtype(recipe)  # validate early, before any download starts
+    resolved_body_dtype = _body_dtype(recipe)  # validate early, before any download starts
     _guard_degraded_mtp(recipe, allow=bool(getattr(args, "allow_degraded_mtp", False)))
     quality = recipe.get("name") in QUALITY_RECIPES
     verification = getattr(args, "verification", "full-load")
@@ -1184,19 +1237,32 @@ def _cmd_build(args: Any, *, model_root: str | Path | None = None) -> int:
     )
     source_format = str(probe.get("source_format") or SOURCE_UNKNOWN)
     _err(f"[forge] source format: {source_format}")
-    if source_format in {SOURCE_MLX_AFFINE, SOURCE_MLX_AFFINE_WITH_MTP} or probe.get("already_mtplx"):
-        if _body_dtype(recipe) == "fp16":
+    mirrored_mlx = bool(
+        source_format in {SOURCE_MLX_AFFINE, SOURCE_MLX_AFFINE_WITH_MTP}
+        or probe.get("already_mtplx")
+    )
+    if mirrored_mlx:
+        if resolved_body_dtype == "fp16":
             _err(
                 "[forge] source is already MLX; body dtype follows the source "
                 "weights (fp16 request applies only to fresh conversions)"
             )
         _mirror_model_tree(source_path, destination)
         _write_progress(run, "convert", progress=1.0, label="to_mlx", finished=True)
+    elif str(probe.get("recommended_backend") or "") == "inkling2_loop":
+        raise ForgeError(
+            _inkling_prequantized_probe_message(
+                None,
+                {"recommended_backend": "inkling2_loop"},
+            )
+            or "Inkling 2 Mini ships pre-quantized upstream (NVFP4) and cannot be standard-forged.",
+            code=2,
+        )
     elif (
         source_format == SOURCE_BF16_NATIVE
         and str(probe.get("recommended_backend") or "") == "qwen4_exp"
     ):
-        # Flash-Next: the pinned mlx-lm has no qwen4_exp, and the family needs
+        # Flash-Next / Qwen4: the pinned mlx-lm has no qwen4_exp, and the family needs
         # the n-gram table streamed into its SSD sidecar rather than converted
         # as a 95 GiB parameter (#390). MTPLX's own backend does the body.
         from mtplx.commands.forge_qwen4_exp import Qwen4ForgeError, run_lane
@@ -1239,13 +1305,20 @@ def _cmd_build(args: Any, *, model_root: str | Path | None = None) -> int:
         raise ForgeError("forge cancelled", code=130)
 
     _ensure_vision_tower(source_path, destination)
+    if not mirrored_mlx and resolved_body_dtype == "fp16":
+        _cast_vision_tower_fp16_if_present(destination)
     _validate_vision_payload(source_path, destination)
 
     if not quality:
+        sidecar_recipe = (
+            {**recipe, "body_dtype": "bf16"}
+            if mirrored_mlx and resolved_body_dtype == "fp16"
+            else recipe
+        )
         _calibrate_sidecar(
             source_path,
             destination,
-            recipe=recipe,
+            recipe=sidecar_recipe,
             run=run,
         )
 
@@ -1263,16 +1336,30 @@ def _cmd_build(args: Any, *, model_root: str | Path | None = None) -> int:
                         label="native_mtp_source_audited", finished=verification == "streaming")
         atomic_write_json(run / "streaming_audit.json", audit)
         config = _load_json(destination / "config.json")
-        config["mtplx_quality"] = quality_metadata(quality_source, audit)
+        config["mtplx_quality"] = quality_metadata(
+            quality_source,
+            audit,
+            recipe_name=str(recipe.get("name") or ""),
+            branded_name=branded_name,
+            config=config,
+            source_repo=source_repo or str(args.repo),
+        )
         atomic_write_json(destination / "config.json", config)
         if verification == "streaming":
             from mtplx.backends.descriptors import QWEN4_EXP_SAMPLER_DEFAULTS
 
+            tcfg = text_config(config)
+            streaming_family = (
+                "qwen4_moe"
+                if str(config.get("model_type") or "").strip().lower() == "qwen4_moe"
+                or str(tcfg.get("model_type") or "").strip().lower() == "qwen4_moe_text"
+                else "qwen4_exp"
+            )
             # Do not calibrate, load the model, or reuse a source's serving stamp.
             runtime_metadata = {
                 "mtplx_version": __version__,
                 "arch_id": "qwen4-next",
-                "model_family": "qwen4_exp",
+                "model_family": streaming_family,
                 "served_model_id": config["mtplx_quality"]["served_id"],
                 "mtp_depth_max": 3,
                 "recommended_profile": "turbo",
@@ -1377,10 +1464,21 @@ def _cmd_build(args: Any, *, model_root: str | Path | None = None) -> int:
         existing=existing_runtime,
     )
     atomic_write_json(destination / "mtplx_runtime.json", runtime_metadata)
+    drafter_fetch = _maybe_auto_fetch_forged_drafter(
+        destination,
+        no_drafter=bool(getattr(args, "no_drafter", False)),
+        offline=bool(getattr(args, "offline", False)),
+    )
     _write_brand(run, branded_name, runtime_metadata)
     _write_forge(run, destination, runtime_metadata)
     if bool(getattr(args, "json", False)):
-        _json_out({"local_path": str(destination), "runtime_metadata": runtime_metadata})
+        out_payload: dict[str, Any] = {
+            "local_path": str(destination),
+            "runtime_metadata": runtime_metadata,
+        }
+        if isinstance(drafter_fetch, dict) and drafter_fetch.get("attempted"):
+            out_payload["optional_drafter"] = drafter_fetch
+        _json_out(out_payload)
     return 0
 
 
@@ -2189,6 +2287,105 @@ def _validate_mtp_sidecar_payload(destination: Path) -> dict[str, Any] | None:
     return audit
 
 
+def _cast_vision_tower_fp16_if_present(destination: Path) -> bool:
+    """Cast a grafted BF16 vision tower shard to F16 for fp16 Forge builds.
+
+    Runs on pure CPU numpy via ``forge_fp16.convert_file`` so fresh M1/M2 fp16
+    conversions never emit a mixed FP16 trunk + BF16 vision tower (Law 1).
+    """
+    from mtplx.vision_graft import VISION_FILE
+
+    vision_path = destination / VISION_FILE
+    if not vision_path.is_file():
+        return False
+    from mtplx.commands.forge_fp16 import Fp16SiblingError, convert_file, read_header
+
+    _, header = read_header(vision_path)
+    has_bf16 = any(
+        key != "__metadata__" and isinstance(info, dict) and info.get("dtype") == "BF16"
+        for key, info in header.items()
+    )
+    if not has_bf16:
+        return False
+    tmp_path = vision_path.with_name(f"{vision_path.stem}.fp16-tmp.safetensors")
+    if tmp_path.exists():
+        tmp_path.unlink()
+    try:
+        convert_file(vision_path, tmp_path)
+        os.replace(tmp_path, vision_path)
+    except Fp16SiblingError as exc:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise ForgeError(f"fp16 vision tower cast failed: {exc}") from exc
+    except BaseException:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+    config_path = destination / "config.json"
+    if config_path.is_file():
+        config = _load_json(config_path)
+        vision_cfg = config.get("vision_config")
+        if isinstance(vision_cfg, dict):
+            changed = False
+            for key in ("torch_dtype", "dtype"):
+                if str(vision_cfg.get(key, "")) == "bfloat16":
+                    vision_cfg[key] = "float16"
+                    changed = True
+            if changed:
+                atomic_write_json(config_path, config)
+    _err(f"[forge] cast vision tower {VISION_FILE} from BF16 to F16 for fp16 build")
+    return True
+
+
+def _maybe_auto_fetch_forged_drafter(
+    destination: Path,
+    *,
+    no_drafter: bool = False,
+    offline: bool = False,
+) -> dict[str, Any] | None:
+    """Best-effort offline-safe drafter fetch after forging a Qwen4-35B pack."""
+    if no_drafter or offline or not destination.is_dir():
+        return None
+    config_path = destination / "config.json"
+    if not config_path.is_file():
+        return None
+    try:
+        config = _load_json(config_path)
+    except Exception:
+        return None
+    if not isinstance(config, dict):
+        return None
+    tcfg = text_config(config)
+    mtypes = {
+        str(config.get("model_type") or "").strip().lower(),
+        str(tcfg.get("model_type") or "").strip().lower(),
+    }
+    if not (mtypes & {"qwen4_moe", "qwen4_moe_text"}):
+        return None
+    try:
+        from mtplx.commands.public import _maybe_auto_fetch_optional_drafter
+
+        return _maybe_auto_fetch_optional_drafter(
+            destination,
+            no_drafter=no_drafter,
+            offline=offline,
+            emit_stderr_note=True,
+        )
+    except KeyboardInterrupt:
+        raise
+    except Exception as exc:
+        _err(
+            f"[forge] optional block drafter fetch skipped ({exc}); "
+            "native MTP remains active"
+        )
+        return {
+            "attempted": True,
+            "installed": False,
+            "fallback": "mtp",
+            "error": str(exc),
+        }
+
+
 def _ensure_vision_tower(source: Path, destination: Path) -> None:
     """Restore the vision tower that text-only convert lanes drop.
 
@@ -2322,6 +2519,32 @@ def _patch_config_for_mtp_contract(destination: Path, contract: dict[str, Any]) 
     atomic_write_json(config_path, config)
 
 
+def _is_fixed_wiring_mtp_family(config: dict[str, Any] | None) -> bool:
+    """Families with one fixed MTP contract (no hidden/concat/pos axes to sweep).
+
+    Running the 64-variant eager ``mtp-chain-probe`` (1,536 calls) on Qwen4
+    (``qwen4_moe`` / ``qwen4_exp``) or Inkling 2 Mini (``inkling2_loop``)
+    cannot distinguish variants and risks hitting the 900s calibration timeout.
+    """
+    if not isinstance(config, dict) or not config:
+        return False
+    tcfg = text_config(config)
+    mtypes = {
+        str(config.get("model_type") or "").strip().lower(),
+        str(tcfg.get("model_type") or "").strip().lower(),
+    }
+    if mtypes & {"inkling2_loop", "inkling2_loop_text"}:
+        return True
+    try:
+        from mtplx.backends import signature
+
+        if signature.is_qwen4(config):
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _calibrate_mtp_contract(
     model_path: Path,
     run: Path,
@@ -2345,6 +2568,21 @@ def _calibrate_mtp_contract(
             "calibrate",
             progress=1.0,
             label="contract_calibration_skipped",
+            finished=True,
+            mtp_contract=fallback,
+        )
+        return fallback
+    model_config = _load_model_config_for_contract(model_path)
+    if _is_fixed_wiring_mtp_family(model_config) and recipe.get("calibrate_contract") is not True:
+        _err(
+            "[forge] skipping 64-variant eager MTP chain probe for fixed-wiring family; "
+            "using family contract"
+        )
+        _write_progress(
+            run,
+            "calibrate",
+            progress=1.0,
+            label="fixed_family_contract",
             finished=True,
             mtp_contract=fallback,
         )
@@ -2697,12 +2935,60 @@ def _runtime_has_mtp_contract(
     return True
 
 
-def _start_max_session_if_requested(enabled: bool) -> Any | None:
+def _detect_fanless_for_forge() -> tuple[bool, str | None]:
+    """Return ``(True, reason)`` when dynamic host hardware detection reports 0 fans."""
+    try:
+        from mtplx.commands.public import _detect_fanless_chassis
+
+        return _detect_fanless_chassis()
+    except Exception:
+        return (False, None)
+
+
+def _max_failure_is_missing_controller(detail: str) -> bool:
+    lower = str(detail or "").strip().lower()
+    if not lower:
+        return False
+    return any(
+        marker in lower
+        for marker in (
+            "no fan controller",
+            "no supported fan controller",
+            "fan controller unavailable",
+            "fan controller not found",
+            "thermalforge is not installed",
+            "thermalforge not installed",
+            "thermalforge not found",
+            "missing thermalforge",
+            "install thermalforge",
+            "mtplx max --install",
+        )
+    )
+
+
+def _start_max_session_if_requested(
+    enabled: bool,
+    *,
+    require_max_fans: bool = False,
+) -> Any | None:
     if not enabled:
+        return None
+    fanless, fanless_reason = _detect_fanless_for_forge()
+    if fanless:
+        _err(
+            f"[forge] WARNING: {fanless_reason or 'fanless Mac detected (0 cooling fans)'}; "
+            "demoting --max to default cooling."
+        )
         return None
     try:
         from mtplx.thermal import MaxSession
     except Exception as exc:
+        if not require_max_fans:
+            _err(
+                f"[forge] WARNING: max-fan controller unavailable ({exc}); "
+                "continuing with default cooling."
+            )
+            return None
         raise ForgeError(
             f"verified max-fan mode is unavailable; refusing Forge model load: {exc}"
         ) from exc
@@ -2710,6 +2996,18 @@ def _start_max_session_if_requested(enabled: bool) -> Any | None:
     if not session.start():
         verified = session.thermal.get("verified") or {}
         detail = str(verified.get("message") or "fan ramp did not verify").strip()
+        set_result = verified.get("set_result") or session.thermal.get("start") or {}
+        detection = set_result.get("detection") if isinstance(set_result, dict) else None
+        controller_absent = (
+            (isinstance(detection, dict) and detection.get("available") is False)
+            or _max_failure_is_missing_controller(detail)
+        )
+        if controller_absent and not require_max_fans:
+            _err(
+                f"[forge] WARNING: max-fan controller unavailable ({detail}); "
+                "continuing with default cooling."
+            )
+            return None
         raise ForgeError(
             "verified max-fan mode did not start; refusing Forge model load: "
             + detail
@@ -3045,6 +3343,14 @@ def _run_verify(
     max_tokens: int = FORGE_VERIFY_DEFAULT_MAX_TOKENS,
     prompt_suite: str = FORGE_VERIFY_DEFAULT_PROMPT_SUITE,
 ) -> list[dict[str, Any]]:
+    if max_fans:
+        fanless, fanless_reason = _detect_fanless_for_forge()
+        if fanless:
+            _err(
+                f"[forge] WARNING: {fanless_reason or 'fanless Mac detected (0 cooling fans)'}; "
+                "demoting --max to default cooling during verification."
+            )
+            max_fans = False
     if _verify_rows_lane(model_path) == "family-serve":
         return _run_verify_family_serve(
             model_path,
@@ -3079,6 +3385,8 @@ def _run_verify(
         str(prompt_suite),
         "--yes",
     ]
+    if _model_uses_v3_native_turbo_profile(model_path):
+        command.extend(["--profile", "turbo"])
     # Tune pins fans only when asked, so a build without --max leaves them on
     # automatic; --max keeps the strict verified-ramp behavior.
     if max_fans:
@@ -3162,6 +3470,156 @@ def _verify_rows_lane(model_path: Path) -> str:
     return "tune"
 
 
+_BENIGN_FAMILY_VERIFY_DECLINES = frozenset(
+    {
+        "block_draft_bypass_ar_mode",
+        "block_draft_no_drafter",
+        "block_draft_bypass_no_drafter",
+        "block_draft_bypass_not_installed",
+        "block_draft_bypass_hardware_ineligible",
+        "block_draft_bypass_disabled",
+        "block_draft_disabled_by_env",
+    }
+)
+
+
+def _extract_health_decline_counters(health: dict[str, Any] | None) -> dict[str, int]:
+    declines: dict[str, int] = {}
+    if not isinstance(health, dict):
+        return declines
+    raw_declines = health.get("decline_counters")
+    if isinstance(raw_declines, dict):
+        for key, count in raw_declines.items():
+            try:
+                val = int(count or 0)
+            except (TypeError, ValueError):
+                val = 0
+            if val > 0:
+                declines[str(key)] = declines.get(str(key), 0) + val
+    install_reports = health.get("qwen4_install_reports")
+    if isinstance(install_reports, dict):
+        lane_plan = install_reports.get("lane_plan")
+        if isinstance(lane_plan, dict):
+            lane_declines = lane_plan.get("declines")
+            if isinstance(lane_declines, dict):
+                for fence_name, bucket in lane_declines.items():
+                    if isinstance(bucket, dict):
+                        for reason, count in bucket.items():
+                            try:
+                                val = int(count or 0)
+                            except (TypeError, ValueError):
+                                val = 0
+                            if val > 0:
+                                key = f"{fence_name}:{reason}"
+                                declines[key] = declines.get(key, 0) + val
+                    else:
+                        try:
+                            val = int(bucket or 0)
+                        except (TypeError, ValueError):
+                            val = 0
+                        if val > 0:
+                            declines[str(fence_name)] = declines.get(str(fence_name), 0) + val
+    return declines
+
+
+def _validate_family_serve_native_health(
+    *,
+    health: dict[str, Any] | None,
+    spec_samples: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Verify native Metal V3 activation and zero unexpected fallbacks (Law 2).
+
+    Raises ``ForgeError`` when the native engine reports inactive, when any
+    unexpected kernel/fence decline counter fired, or when speculative rounds
+    fell below 95% native execution.
+    """
+    native_engine_active: bool | None = None
+    native_engine_reason: str | None = None
+    if isinstance(health, dict):
+        if "native_engine_active" in health and health["native_engine_active"] is not None:
+            native_engine_active = bool(health["native_engine_active"])
+            native_engine_reason = str(health.get("native_engine_reason") or "").strip() or None
+        elif isinstance(health.get("native_engine"), dict):
+            ne = health["native_engine"]
+            if "active" in ne and ne["active"] is not None:
+                native_engine_active = bool(ne["active"])
+            elif "available" in ne and ne["available"] is not None:
+                native_engine_active = bool(ne["available"])
+            native_engine_reason = str(ne.get("reason") or ne.get("error") or "").strip() or None
+
+    all_declines = _extract_health_decline_counters(health)
+    for sample in spec_samples:
+        if not isinstance(sample, dict):
+            continue
+        for field_name in ("decline_counters", "round_decline_counters"):
+            src = sample.get(field_name)
+            if isinstance(src, dict):
+                for key, count in src.items():
+                    try:
+                        val = int(count or 0)
+                    except (TypeError, ValueError):
+                        val = 0
+                    if val > 0:
+                        skey = str(key)
+                        all_declines[skey] = max(all_declines.get(skey, 0), val)
+
+    unexpected_declines = {
+        key: count
+        for key, count in all_declines.items()
+        if count > 0 and key not in _BENIGN_FAMILY_VERIFY_DECLINES
+    }
+
+    stage_pcts: dict[str, float] = {}
+    for pct_key in ("native_round_pct", "prefill_native_pct", "draft_native_pct", "verify_native_pct"):
+        vals = [
+            float(sample[pct_key])
+            for sample in spec_samples
+            if isinstance(sample, dict)
+            and sample.get(pct_key) is not None
+            and not isinstance(sample.get(pct_key), bool)
+        ]
+        if vals:
+            stage_pcts[pct_key] = min(vals)
+
+    problems: list[str] = []
+    if native_engine_active is False:
+        reason_text = f" ({native_engine_reason})" if native_engine_reason else ""
+        problems.append(f"native_engine_active=False{reason_text}")
+    if unexpected_declines:
+        formatted = ", ".join(f"{k}={v}" for k, v in sorted(unexpected_declines.items()))
+        problems.append(f"unexpected decline_counters: {formatted}")
+    round_pct = stage_pcts.get("native_round_pct")
+    total_rounds_seen = max(
+        (
+            int(sample.get("verify_total_rounds") or sample.get("rounds") or sample.get("verify_calls") or 0)
+            for sample in spec_samples
+            if isinstance(sample, dict)
+        ),
+        default=0,
+    )
+    has_rounds_field = any(
+        isinstance(sample, dict)
+        and any(k in sample for k in ("verify_total_rounds", "rounds", "verify_calls"))
+        for sample in spec_samples
+    )
+    if round_pct is not None and (not has_rounds_field or total_rounds_seen > 0) and round_pct < 95.0:
+        problems.append(f"native_round_pct={round_pct:.1f}% < 95.0%")
+
+    summary = {
+        "native_engine_active": native_engine_active,
+        "native_engine_reason": native_engine_reason,
+        "decline_counters": dict(all_declines),
+        "unexpected_decline_counters": dict(unexpected_declines),
+        **stage_pcts,
+    }
+    if problems:
+        raise ForgeError(
+            "family-serve verify failed native Metal V3 gate (refusing verified stamp): "
+            + "; ".join(problems)
+        )
+    return summary
+
+
 def _run_verify_family_serve(
     model_path: Path,
     run: Path,
@@ -3177,6 +3635,15 @@ def _run_verify_family_serve(
     import socket
     import urllib.error
     import urllib.request
+
+    if max_fans:
+        fanless, fanless_reason = _detect_fanless_for_forge()
+        if fanless:
+            _err(
+                f"[forge] WARNING: {fanless_reason or 'fanless Mac detected (0 cooling fans)'}; "
+                "demoting --max to default cooling during family-serve verify."
+            )
+            max_fans = False
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", 0))
@@ -3202,6 +3669,8 @@ def _run_verify_family_serve(
     )
     proc = None
     rows: list[dict[str, Any]] = []
+    health_payload: dict[str, Any] | None = None
+    spec_samples: list[dict[str, Any]] = []
     try:
         with serve_log.open("w", encoding="utf-8") as log_handle:
             proc = subprocess.Popen(
@@ -3217,6 +3686,7 @@ def _run_verify_family_serve(
                     "127.0.0.1",
                     "--port",
                     str(port),
+                    "--no-drafter",
                     "--yes",
                 ],
                 stdout=log_handle,
@@ -3233,6 +3703,13 @@ def _run_verify_family_serve(
                 try:
                     with urllib.request.urlopen(f"{base}/health", timeout=5) as resp:
                         if resp.status == 200:
+                            raw_health = resp.read().decode("utf-8")
+                            try:
+                                parsed = json.loads(raw_health)
+                                if isinstance(parsed, dict):
+                                    health_payload = parsed
+                            except ValueError:
+                                health_payload = None
                             break
                 except (urllib.error.URLError, OSError):
                     pass
@@ -3281,6 +3758,8 @@ def _run_verify_family_serve(
             _measure("mtp", "warmup")  # first-load warm; discarded
             for depth, mode in ((0, "ar"), (None, "mtp")):
                 samples = [_measure(mode, f"{mode}-{index}") for index in range(reps)]
+                if mode != "ar":
+                    spec_samples.extend(samples)
                 tok_s = [float(s.get("decode_tok_s") or s.get("tok_s") or 0.0) for s in samples]
                 best = max(samples, key=lambda s: float(s.get("decode_tok_s") or 0.0))
                 row_depth = depth
@@ -3291,23 +3770,35 @@ def _run_verify_family_serve(
                         or 3
                     )
                 acceptance = best.get("acceptance_by_position") or []
-                rows.append(
-                    {
-                        "depth": int(row_depth),
-                        "tok_s": max(tok_s),
-                        "tok_s_samples": tok_s,
-                        "acceptance_by_position": [
-                            float(value) for value in acceptance
-                        ],
-                        "generated_tokens": int(best.get("generated_tokens") or 0),
-                        "lane": "family-serve",
-                        "generation_mode": str(best.get("generation_mode") or mode),
-                    }
-                )
+                row_payload: dict[str, Any] = {
+                    "depth": int(row_depth),
+                    "tok_s": max(tok_s),
+                    "tok_s_samples": tok_s,
+                    "acceptance_by_position": [
+                        float(value) for value in acceptance
+                    ],
+                    "generated_tokens": int(best.get("generated_tokens") or 0),
+                    "lane": "family-serve",
+                    "generation_mode": str(best.get("generation_mode") or mode),
+                }
+                for pct_key in ("native_round_pct", "prefill_native_pct", "draft_native_pct", "verify_native_pct"):
+                    if best.get(pct_key) is not None and not isinstance(best.get(pct_key), bool):
+                        row_payload[pct_key] = float(best[pct_key])
+                if isinstance(best.get("decline_counters"), dict):
+                    row_payload["decline_counters"] = dict(best["decline_counters"])
+                rows.append(row_payload)
                 _err(
                     f"[forge] family-serve row depth={row_depth}: "
                     f"{max(tok_s):.2f} tok/s (samples {['%.1f' % value for value in tok_s]})"
                 )
+            try:
+                with urllib.request.urlopen(f"{base}/health", timeout=5) as resp:
+                    if resp.status == 200:
+                        parsed = json.loads(resp.read().decode("utf-8"))
+                        if isinstance(parsed, dict):
+                            health_payload = parsed
+            except Exception:
+                pass
     finally:
         if proc is not None and proc.poll() is None:
             proc.terminate()
@@ -3320,6 +3811,27 @@ def _run_verify_family_serve(
                 smart_fans.end_request(smart_request_id, wait_for_restore=False)
             except Exception:
                 pass
+    try:
+        native_summary = _validate_family_serve_native_health(
+            health=health_payload,
+            spec_samples=spec_samples,
+        )
+    except ForgeError as exc:
+        _write_build_outcome(
+            run,
+            _build_outcome_payload(
+                model_path,
+                rows=_annotate_verify_rows(rows),
+                verdict="native_engine_fallback",
+                failure_reasons=["native_engine_fallback"],
+                diagnostic=str(exc),
+                phase="verify",
+            ),
+        )
+        raise
+    for row in rows:
+        row["native_engine_active"] = native_summary.get("native_engine_active")
+        row.setdefault("decline_counters", dict(native_summary.get("decline_counters") or {}))
     rows = _annotate_verify_rows(rows)
     _write_verify(run, rows)
     return rows
@@ -3834,25 +4346,70 @@ def _verification_predates_forge(runtime: dict[str, Any] | None) -> bool:
 
 _PROFILE_NAMES = frozenset({"stable", "sustained", "turbo"})
 
+_V3_NATIVE_TURBO_MODEL_TYPES = frozenset(
+    {
+        "qwen3_5",
+        "qwen3_5_text",
+        "qwen3_8",
+        "qwen3_8_text",
+        "qwen3_5_moe",
+        "qwen3_5_moe_text",
+        "qwen4_moe",
+        "qwen4_moe_text",
+        "qwen4_exp",
+        "qwen4_exp_text",
+        "inkling2_loop",
+        "inkling2_loop_text",
+    }
+)
+
+
+def _model_uses_v3_native_turbo_profile(model_path: Path) -> bool:
+    """True when ``model_path/config.json`` is a V3 native-engine verify family.
+
+    Freshly forged packs carry local branded names not listed in
+    ``_TURBO_DEFAULT_PUBLIC_MODEL_IDS``. Stamping them ``turbo`` ensures dense
+    Qwen3.8-27B / Qwen3.5 / Qwen3.6 and Qwen4 packs activate the compiled V3
+    native Metal verify engine instead of falling back to eager Python MLX.
+    """
+    config_path = model_path / "config.json"
+    if not config_path.is_file():
+        return False
+    try:
+        config = _load_json(config_path)
+    except Exception:
+        return False
+    if not isinstance(config, dict):
+        return False
+    tcfg = text_config(config)
+    model_types = {
+        str(config.get("model_type") or "").strip().lower(),
+        str(tcfg.get("model_type") or "").strip().lower(),
+    }
+    if model_types & _V3_NATIVE_TURBO_MODEL_TYPES:
+        return True
+    try:
+        from mtplx.backends import fences, signature
+        from mtplx.backends.geometry import Geometry
+
+        if signature.is_qwen4(config):
+            return True
+        geometry = Geometry.from_config(config)
+        if not fences.DENSE_VERIFY.why_not(geometry) or not fences.FIXED_VERIFY.why_not(geometry):
+            return True
+    except Exception:
+        pass
+    return False
+
 
 def _recommended_profile_stamp(model_path: Path, *, best_depth: int, recipe: dict[str, Any] | None = None) -> str:
     """Profile per-model launch resolution will actually pick for this artifact.
 
-    A recipe may say it itself (``recommended_profile``).  The per-model
-    resolution below promotes a known list of flagship ids to turbo, so a
-    Speed pack of a model nobody has named yet would be stamped, and then
-    served, on the slower default without a word; its recipe is where the
-    profile its family's Speed packs serve under is written down.
-
-    A hard-coded "sustained" stamp lied for flagship-identified rebuilds
-    (drop-day forge-local builds carry first-party branded names): serve
-    resolves them to turbo, and a mismatched stamp then hid the artifact's
-    profile-scoped runtime contract on the profile it actually runs under
-    (``_profile_scoped_model_runtime_contract``). Identity at forge time is
-    exactly what serve-time identity will see: the artifact directory —
-    its existing mtplx_runtime.json id claim, else its branded dir name —
-    mapped through the same ``public_model_id_for_ref`` resolver. Artifacts
-    with no MTP depth win keep the "stable" recommendation.
+    A recipe may say it itself (``recommended_profile``). The per-model
+    resolution below promotes a known list of flagship ids and any V3
+    native-engine verify family (Qwen3.5/3.6/3.8 dense & MoE, Qwen4, Inkling 2)
+    to turbo so freshly forged packs never silently serve on eager Python MLX.
+    Artifacts with no MTP depth win keep the "stable" recommendation.
     """
 
     if best_depth <= 0:
@@ -3862,7 +4419,12 @@ def _recommended_profile_stamp(model_path: Path, *, best_depth: int, recipe: dic
         return declared
     from mtplx.commands.public import resolved_default_profile_name_for_ref
 
-    return resolved_default_profile_name_for_ref(model_path)
+    resolved = resolved_default_profile_name_for_ref(model_path)
+    if resolved == "turbo":
+        return "turbo"
+    if _model_uses_v3_native_turbo_profile(model_path):
+        return "turbo"
+    return resolved
 
 
 def _resolve_source_identity(source_repo: str, source_sha: str) -> tuple[str, str]:
@@ -3928,10 +4490,15 @@ def _stamp_runtime_metadata(
     metadata["mtplx_version"] = __version__
     metadata.setdefault("arch_id", _arch_id_from_config(config, inspection))
     metadata["mtp_depth_max"] = max(verified_depth_max, int(metadata.get("mtp_depth_max") or 0))
-    metadata.setdefault(
-        "recommended_profile",
-        _recommended_profile_stamp(model_path, best_depth=best_depth, recipe=recipe),
-    )
+    recommended_profile = _recommended_profile_stamp(model_path, best_depth=best_depth, recipe=recipe)
+    if (
+        best_depth > 0
+        and recommended_profile == "turbo"
+        and str(metadata.get("recommended_profile") or "").strip().lower() == "sustained"
+    ):
+        metadata["recommended_profile"] = "turbo"
+    else:
+        metadata.setdefault("recommended_profile", recommended_profile)
     _stamp_verified_depth_default(metadata, best_depth=best_depth)
     # Stamp the FAMILY's sampler law, not a fixed 0.6 — the Qwen3.8/Qwen4
     # families serve at temperature 1.0, and a contract advertising 0.6
@@ -3966,6 +4533,29 @@ def _stamp_runtime_metadata(
     if artifact_fingerprint is not None:
         speed_evidence["artifact_fingerprint"] = artifact_fingerprint
     metadata["speed_evidence"] = speed_evidence
+    native_rows = [row for row in rows if isinstance(row, dict) and "native_engine_active" in row]
+    if native_rows:
+        spec_native_rows = [row for row in native_rows if int(row.get("depth") or 0) > 0] or native_rows
+        merged_declines: dict[str, int] = {}
+        for row in spec_native_rows:
+            src = row.get("decline_counters")
+            if isinstance(src, dict):
+                for key, val in src.items():
+                    try:
+                        count = int(val or 0)
+                    except (TypeError, ValueError):
+                        count = 0
+                    if count > 0:
+                        merged_declines[str(key)] = max(merged_declines.get(str(key), 0), count)
+        native_stamp: dict[str, Any] = {
+            "native_engine_active": spec_native_rows[-1].get("native_engine_active"),
+            "decline_counters": merged_declines,
+        }
+        for pct_key in ("native_round_pct", "prefill_native_pct", "draft_native_pct", "verify_native_pct"):
+            vals = [float(row[pct_key]) for row in spec_native_rows if row.get(pct_key) is not None]
+            if vals:
+                native_stamp[pct_key] = min(vals)
+        metadata["native_verification"] = native_stamp
     if config.get("model_type") == "inkling2_loop":
         draft = config["mtp_config"]
         draft_contract = {"block_drafter": {

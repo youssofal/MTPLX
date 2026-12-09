@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 
 import mlx.core as mx
@@ -64,9 +65,11 @@ from mtplx.models.inkling.dflash2.bridge import compact_tree_kv_and_conv
 from mtplx.models.inkling.model import Convolution
 from mtplx.models.inkling.precision import AffineWeight
 
-REAL_DFLASH2_SNAPSHOT = Path(
-    "/Users/youssof/Models/hf/hub/models--incoai--Inkling-2-Mini-DFlash2/snapshots/"
-    "4f9088ea66c21f2b99ed657d1941c306b03e84d2"
+_REAL_DFLASH2_SNAPSHOT_ENV = os.environ.get("MTPLX_TEST_DFLASH2_SNAPSHOT", "").strip()
+REAL_DFLASH2_SNAPSHOT: Path | None = (
+    Path(_REAL_DFLASH2_SNAPSHOT_ENV).expanduser()
+    if _REAL_DFLASH2_SNAPSHOT_ENV
+    else None
 )
 
 
@@ -285,8 +288,9 @@ def test_config_auto_detection_and_real_snapshot_metadata(tmp_path: Path, monkey
     with pytest.raises(ValueError, match="selector_softcap_mode"):
         DFlash2Config.from_dict(bad_mode)
 
-    # If the real local HF snapshot config.json is present on this machine, verify its metadata (JSON only!).
-    if (REAL_DFLASH2_SNAPSHOT / "config.json").is_file():
+    # If an explicit local HF snapshot path is provided via MTPLX_TEST_DFLASH2_SNAPSHOT,
+    # verify its config metadata (JSON only!).
+    if REAL_DFLASH2_SNAPSHOT is not None and (REAL_DFLASH2_SNAPSHOT / "config.json").is_file():
         real_cfg = DFlash2Config.from_dir(REAL_DFLASH2_SNAPSHOT, target_vocab_size=200058)
         assert real_cfg.num_hidden_layers == 5
         assert real_cfg.hidden_size == 2304

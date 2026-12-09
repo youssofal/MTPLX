@@ -1279,7 +1279,7 @@ def smode_env_stamp(
                 stamp["MTPLX_QSA_KV_INT8"] = (
                     "1" if kv_norm in _QSA_INT8_KV_VALUES else "auto"
                 )
-        if smode_dense_w4a8_enabled(compute_mode=compute_mode, env=source) and fam != "qwen3_8":
+        if smode_dense_w4a8_enabled(compute_mode=compute_mode, env=source) and fam in _QWEN4_FAMILIES:
             stamp[ENV_SMODE_DENSE_W4A8] = "1"
             stamp["MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX"] = "1"
             if not str(source.get("MTPLX_SMODE_PREFILL_W4A8_MIN_PROMPT_LEN") or "").strip():
@@ -1310,7 +1310,9 @@ def smode_env_stamp(
     if not _env_explicit_off(source, "MTPLX_BLOCK_DRAFTER_BATCHED_ACCEPT"):
         stamp["MTPLX_BLOCK_DRAFTER_BATCHED_ACCEPT"] = "1"
     if fam == "qwen4_moe" and not str(source.get("MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES") or "").strip():
-        # Stage 3A Wave D/E: M=4 hits the fused 4-row verify lane (14.9 ms/rd vs 18.5 ms/rd at M=5).
+        # Founder launch pin: keep S-Mode default at static M=4 until an interleaved
+        # M=4 vs M=8 vs adaptive (4,8) gate cell covers both coding and prose prompts
+        # (M=8 wins long coding +6-8%, while M=4 wins 4K/16K prose +4-14%).
         stamp["MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES"] = "4"
 
     # Qwen4 QSA uses symmetric INT8 KV via MTPLX_QSA_KV_INT8 (Class C, default "auto" on

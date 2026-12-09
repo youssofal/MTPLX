@@ -43,7 +43,7 @@ def test_depth_precedence_clamping_to_16_and_zero_thrash_hysteresis(monkeypatch)
     assert DEFAULT_MAX_WIDTH == 16
     assert DEFAULT_LINEAR_WIDTH == 4
     assert SUPPORTED_SWEEP_WIDTHS == (4, 6, 8, 12, 16)
-    assert MIN_DWELL_ROUNDS >= 16
+    assert MIN_DWELL_ROUNDS == 8
     assert SWITCH_MIN_GAIN >= 0.05
 
     monkeypatch.delenv(ENV_DRAFT_WIDTH, raising=False)
@@ -57,7 +57,7 @@ def test_depth_precedence_clamping_to_16_and_zero_thrash_hysteresis(monkeypatch)
 
     # Default ladders up to M=16, clamping block_size > 16 cleanly to 16.
     assert default_depth_candidates(8, fused_round=True) == (4, 8)
-    assert default_depth_candidates(8, fused_round=False) == (4, 6, 8)
+    assert default_depth_candidates(8, fused_round=False) == (4, 8)
     assert default_depth_candidates(16, fused_round=True) == (4, 6, 8, 12, 16)
     assert default_depth_candidates(16, fused_round=False) == tuple(range(4, 17))
     assert default_depth_candidates(32, fused_round=True) == (4, 6, 8, 12, 16)
@@ -166,18 +166,18 @@ def test_depth_precedence_clamping_to_16_and_zero_thrash_hysteresis(monkeypatch)
     assert sel_switches <= 1, f"AcceptanceEmaWidthSelector thrashed with {sel_switches} switches"
 
     # Explicit dwell lock verification: immediately after switching 4 -> 16,
-    # 15 consecutive zero-accept rounds still hold 16; round 16 drops to 4.
+    # MIN_DWELL_ROUNDS - 1 consecutive zero-accept rounds still hold; next round drops to 4.
     sel_dwell = AcceptanceEmaWidthSelector(block_size=16, base_m4_ms=10.0, per_row_ms=0.8)
     for _ in range(16):
         sel_dwell.observe(verify_width=4, accepted=3, round_ms=10.0)
     promoted = sel_dwell.choose_width(remaining_tokens=500)
     assert promoted >= 8
-    for _ in range(15):
+    for _ in range(MIN_DWELL_ROUNDS - 1):
         sel_dwell.observe(verify_width=promoted, accepted=0, round_ms=18.0)
         assert sel_dwell.choose_width(remaining_tokens=500) == promoted
     sel_dwell.observe(verify_width=promoted, accepted=0, round_ms=18.0)
     assert sel_dwell.choose_width(remaining_tokens=500) == 4
-    assert sel_dwell.switches_suppressed_hysteresis >= 10
+    assert sel_dwell.switches_suppressed_hysteresis >= MIN_DWELL_ROUNDS - 2
 
 
 def test_module_hygiene_no_em_dash() -> None:

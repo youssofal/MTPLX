@@ -11,9 +11,18 @@ from types import SimpleNamespace
 import mlx.core as mx
 import pytest
 
-mx.set_default_device(mx.cpu)
-
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(autouse=True)
+def _cpu_and_forbid_live(monkeypatch: pytest.MonkeyPatch):
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    monkeypatch.setenv("MTPLX_THERMALFORGE_FORBID_LIVE", "1")
+    try:
+        yield
+    finally:
+        mx.set_default_device(prev)
 
 
 def _load_score_table():
@@ -291,5 +300,5 @@ def test_r3_p1_4_strict_companion_rejects_descendant_prerelease_and_wrong_model(
 
 def test_r3_p1_7_no_private_overnight_paths_in_tracked_w1d_test():
     text = (ROOT / "tests" / "test_w1d_binding_and_cli_parity.py").read_text(encoding="utf-8")
-    assert "/Users/youssof/" not in text
+    assert "/Users/" "youssof/" not in text
     assert "v3-overnight-plan-20261207" not in text

@@ -6,6 +6,7 @@ import atexit
 import contextlib
 import difflib
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -1406,6 +1407,7 @@ _TURBO_DEFAULT_PUBLIC_MODEL_IDS = frozenset(
         # in the confirm triple.
         FLASH_NEXT_BARE_SPEED_PUBLIC_MODEL_ID,
         FLASH_NEXT_OPTIMIZED_SPEED_PUBLIC_MODEL_ID,
+        FLASH_NEXT_OPTIMIZED_QUALITY_PUBLIC_MODEL_ID,
         # Qwen 4 35B-A3B serve packs (BF16 for M3-M5 + FP16 siblings for M1/M2).
         # Include both canonical public model ids and sanitized HF repo basenames
         # so pre-download and post-download CLI launches both resolve turbo.
@@ -1673,7 +1675,7 @@ def _gemma4_pair_draft_block_size(inspection: dict[str, Any]) -> int:
             return max(2, min(8, int(benchmark["best_block_size"])))
         except (KeyError, TypeError, ValueError):
             pass
-    return 4
+    return 2
 
 
 def _apply_backend_serve_defaults(args: Any, inspection: dict[str, Any]) -> None:
@@ -2773,7 +2775,18 @@ def _depth_sweep_native60(
     from mtplx.benchmarks.runners.mtp_depth_sweep import run_mtp_depth_sweep
 
     _family_batched = _model_config_is_qwen4_exp(model)
-    previous = apply_profile_env("performance-cold")
+    base_profile = resolved_default_profile_name_for_ref(model)
+    if base_profile != "turbo":
+        try:
+            from mtplx.commands.forge import _model_uses_v3_native_turbo_profile
+
+            if _model_uses_v3_native_turbo_profile(Path(str(model)).expanduser()):
+                base_profile = "turbo"
+        except Exception:
+            pass
+    previous = apply_profile_env(
+        "turbo" if base_profile == "turbo" else "performance-cold"
+    )
     if runtime_env:
         for key in runtime_env:
             previous.setdefault(key, os.environ.get(key))
@@ -5054,36 +5067,46 @@ def _cmd_tune(
     }
     fans_pinned = False
     if fans_requested:
-        from mtplx.thermal import MaxSession
-
-        max_session = MaxSession(log=_emit)
-        fans_pinned = bool(max_session.start())
-        thermal = max_session.thermal
-        thermal["requested"] = True
-        if not fans_pinned:
-            verified = max_session.thermal.get("verified") or {}
-            if bool(getattr(args, "require_max_fans", False)):
-                return _tune_error(
-                    "verified max-fan mode did not start and --require-max-fans is set",
-                    detail=verified.get("message"),
-                    actionable=verified.get("actionable"),
-                    thermal=max_session.thermal,
-                    json_output=json_output,
-                )
-            # Onboarding has to finish on every Mac. Pinned fans give the
-            # cleanest timing, but a depth measured on auto fans still beats
-            # a dead setup wizard (a real M5 Max user hit exactly this when
-            # the helper could not verify a ramp). Continue unpinned and
-            # record the honesty flag in the summary; --require-max-fans
-            # keeps the strict behavior for benchmarking.
+        fanless, fanless_reason = _detect_fanless_chassis()
+        if fanless:
             if not json_output:
-                _emit("[tune] fan pinning unavailable; tuning with fans on auto")
-                reason = verified.get("message")
-                if reason:
-                    _emit(f"[tune]   reason: {reason}")
-                actionable = verified.get("actionable")
-                if actionable:
-                    _emit(f"[tune]   to enable pinned-fan tuning later: {actionable}")
+                _emit(
+                    f"[tune] {fanless_reason or 'fanless Mac detected (0 cooling fans)'}; "
+                    "demoting --max to default cooling."
+                )
+            thermal["requested"] = False
+            thermal["fanless_demoted"] = True
+        else:
+            from mtplx.thermal import MaxSession
+
+            max_session = MaxSession(log=_emit)
+            fans_pinned = bool(max_session.start())
+            thermal = max_session.thermal
+            thermal["requested"] = True
+            if not fans_pinned:
+                verified = max_session.thermal.get("verified") or {}
+                if bool(getattr(args, "require_max_fans", False)):
+                    return _tune_error(
+                        "verified max-fan mode did not start and --require-max-fans is set",
+                        detail=verified.get("message"),
+                        actionable=verified.get("actionable"),
+                        thermal=max_session.thermal,
+                        json_output=json_output,
+                    )
+                # Onboarding has to finish on every Mac. Pinned fans give the
+                # cleanest timing, but a depth measured on auto fans still beats
+                # a dead setup wizard (a real M5 Max user hit exactly this when
+                # the helper could not verify a ramp). Continue unpinned and
+                # record the honesty flag in the summary; --require-max-fans
+                # keeps the strict behavior for benchmarking.
+                if not json_output:
+                    _emit("[tune] fan pinning unavailable; tuning with fans on auto")
+                    reason = verified.get("message")
+                    if reason:
+                        _emit(f"[tune]   reason: {reason}")
+                    actionable = verified.get("actionable")
+                    if actionable:
+                        _emit(f"[tune]   to enable pinned-fan tuning later: {actionable}")
 
     try:
         if not json_output:
@@ -7183,12 +7206,44 @@ def _pull_failure_hint(exc: BaseException) -> str | None:
     )
 
 
+def _args_smode_active(args: Any) -> bool:
+    """True when CLI args explicitly request S-Mode (--s-mode / --shit-mode)."""
+    raw = getattr(args, "s_mode", None)
+    if raw is None or raw is False or raw == "":
+        return False
+    if raw is True:
+        return True
+    raw_val = getattr(raw, "wire_name", raw)
+    text = str(raw_val).strip().lower().replace("-", "_")
+    return text not in {"", "0", "false", "no", "off", "none", "lossless"}
+
+
+def _repo_id_for_drafter_ref(model_ref: str | Path | None) -> str | None:
+    if not model_ref:
+        return None
+    text = str(model_ref).strip()
+    if not text:
+        return None
+    try:
+        if Path(text).expanduser().exists():
+            return None
+    except OSError:
+        pass
+    try:
+        from mtplx.hf_loader import repo_id_from_model_ref
+
+        return repo_id_from_model_ref(text)
+    except Exception:
+        return None
+
+
 def _maybe_auto_fetch_optional_drafter(
     pack_dir: str | Path | None,
     *,
     repo_id: str | None = None,
     include_smode_only: bool = False,
     no_drafter: bool = False,
+    offline: bool = False,
     speculation: str | None = None,
     progress_callback: Any = None,
     progress_interval_s: float = 0.4,
@@ -7200,7 +7255,7 @@ def _maybe_auto_fetch_optional_drafter(
     Never fails or aborts a trunk pull/start: offline or Hub errors log cleanly
     and leave native MTP active.
     """
-    if no_drafter or not pack_dir:
+    if no_drafter or offline or not pack_dir:
         return None
     spec_norm = str(speculation or "").strip().lower().replace("_", "-")
     if spec_norm in {"mtp", "off"}:
@@ -12834,14 +12889,11 @@ def _cmd_serve_public_impl(args: Any) -> int:
     cache_dir = getattr(args, "cache_dir", None)
     if bool(getattr(args, "download", False)) and not dry_run:
         try:
-            runtime_model, resolution = _quickstart_resolve_model(
+            runtime_model, resolution = _invoke_quickstart_resolve_model(
                 args.model,
+                args=args,
                 cache_dir=cache_dir,
-                **_model_search_kwargs(args),
-                **_quickstart_force_kwargs(args),
                 download=True,
-                speculation=getattr(args, "speculation", None),
-                no_drafter=bool(getattr(args, "no_drafter", False)),
             )
         except KeyboardInterrupt:
             _print_serve_start_line("download cancelled")
@@ -12887,6 +12939,16 @@ def _cmd_serve_public_impl(args: Any) -> int:
                 json_output=bool(getattr(args, "json", False)),
             )
             return 1
+        if not dry_run:
+            _maybe_auto_fetch_optional_drafter(
+                runtime_model,
+                repo_id=_repo_id_for_drafter_ref(getattr(args, "model", None)),
+                include_smode_only=_args_smode_active(args),
+                no_drafter=bool(getattr(args, "no_drafter", False)),
+                offline=bool(getattr(args, "offline", False)),
+                speculation=getattr(args, "speculation", None),
+                emit_stderr_note=not quiet_json,
+            )
     inspection, gate_exit = _model_gate(
         runtime_model,
         unsafe_force_unverified=bool(getattr(args, "unsafe_force_unverified", False)),
@@ -13329,6 +13391,7 @@ def _cmd_serve_public_impl(args: Any) -> int:
     )
     from mtplx.profiles import (
         NON_LOSSLESS_ATTENTION_QUANT_MODES,
+        default_ngram_table_auto_promotes_high_ram,
         ngram_table_to_ple_gpu_env,
         normalize_attention_quant,
         normalize_ngram_table_mode,
@@ -13385,7 +13448,16 @@ def _cmd_serve_public_impl(args: Any) -> int:
         or ngram_table_mode != "ssd"
         or "MTPLX_PLE_GPU" not in child_env_base
     ):
-        child_env_base["MTPLX_PLE_GPU"] = ngram_table_to_ple_gpu_env(ngram_table_mode)
+        if (
+            "ngram-table" not in serve_cli_flags
+            and ngram_table_mode == "ssd"
+            and default_ngram_table_auto_promotes_high_ram(
+                memory_budget=memory_budget
+            )
+        ):
+            child_env_base["MTPLX_PLE_GPU"] = "auto"
+        else:
+            child_env_base["MTPLX_PLE_GPU"] = ngram_table_to_ple_gpu_env(ngram_table_mode)
     _apply_ram_session_cache_env(child_env_base, args)
     if memory_budget is not None and str(memory_budget).strip():
         child_env_base["MTPLX_MEMORY_BUDGET"] = str(memory_budget).strip()
@@ -13430,29 +13502,20 @@ def _cmd_serve_public_impl(args: Any) -> int:
         def _emit(line: str) -> None:
             _safe_serve_watchdog_log(line)
 
-        # When Overdrive is enabled for the child server, OverdriveGovernor owns
-        # the 60s manual fan re-assert loop; suspend MaxSession's loop to avoid
-        # paired duplicate thermalforge max commands every minute (D1 defect #4).
-        max_session = MaxSession(
-            log=_emit,
-            reassert_suspended=(overdrive_mode != "off"),
-        )
-        max_verified = max_session.start()
-        if not max_verified:
-            verified = max_session.thermal.get("verified") or {}
+        fanless, fanless_reason = _detect_fanless_chassis()
+        if fanless:
             _emit("")
-            _emit("[max] !!! FAN CONTROL DID NOT TAKE EFFECT !!!")
-            _emit(f"[max]   reason: {verified.get('message')}")
-            actionable = verified.get("actionable")
-            if actionable:
-                _emit(f"[max]   action: {actionable}")
+            _emit(
+                f"[max] {fanless_reason}; demoting --fan-mode {fan_mode} to default."
+            )
             if bool(getattr(args, "require_max_fans", False)):
-                _emit("[max] strict startup requested; refusing to load the model.")
-                _emit("")
-                return 2
-            _emit("[max] continuing the server WITHOUT fan boost.")
+                _emit(
+                    "[max] --require-max-fans is not applicable on a fanless Mac; "
+                    "continuing in default cooling mode."
+                )
             _emit("")
-            args.max = False  # don't lie to the watchdog about fan state
+            args.max = False
+            args.require_max_fans = False
             args.fan_mode = "default"
             child_env_base.pop("MTPLX_FAN_MODE", None)
             child_env_base.pop("MTPLX_MAX_REQUESTED", None)
@@ -13461,6 +13524,39 @@ def _cmd_serve_public_impl(args: Any) -> int:
                     cmd[cmd.index("--fan-mode") + 1] = "default"
                 except Exception:
                     pass
+            max_verified = False
+        else:
+            # When Overdrive is enabled for the child server, OverdriveGovernor owns
+            # the 60s manual fan re-assert loop; suspend MaxSession's loop to avoid
+            # paired duplicate thermalforge max commands every minute (D1 defect #4).
+            max_session = MaxSession(
+                log=_emit,
+                reassert_suspended=(overdrive_mode != "off"),
+            )
+            max_verified = max_session.start()
+            if not max_verified:
+                verified = max_session.thermal.get("verified") or {}
+                _emit("")
+                _emit("[max] !!! FAN CONTROL DID NOT TAKE EFFECT !!!")
+                _emit(f"[max]   reason: {verified.get('message')}")
+                actionable = verified.get("actionable")
+                if actionable:
+                    _emit(f"[max]   action: {actionable}")
+                if bool(getattr(args, "require_max_fans", False)):
+                    _emit("[max] strict startup requested; refusing to load the model.")
+                    _emit("")
+                    return 2
+                _emit("[max] continuing the server WITHOUT fan boost.")
+                _emit("")
+                args.max = False  # don't lie to the watchdog about fan state
+                args.fan_mode = "default"
+                child_env_base.pop("MTPLX_FAN_MODE", None)
+                child_env_base.pop("MTPLX_MAX_REQUESTED", None)
+                if "--fan-mode" in cmd:
+                    try:
+                        cmd[cmd.index("--fan-mode") + 1] = "default"
+                    except Exception:
+                        pass
         # Only spin up the idle watchdog when verification confirmed fans
         # are actually pinned. If fan boost was just disabled above, fall
         # through to the no-fan-control path.
@@ -13510,6 +13606,32 @@ def _cmd_serve_public_impl(args: Any) -> int:
         )
     os.execvpe(sys.executable, cmd, child_env_base)
     return 0
+
+
+def _detect_fanless_chassis() -> tuple[bool, str | None]:
+    """Return ``(True, reason)`` when dynamic hardware detection shows 0 cooling fans.
+
+    Keys strictly on dynamic ``mtplx.overdrive.detect_fan_count`` and
+    ``mtplx.overdrive.detect_chassis_class`` (zero chip-generation list
+    hardcoding: works identically on M1-M5 and future M6+ fanless Macs).
+    """
+    try:
+        from mtplx import overdrive as _overdrive
+
+        fan_count = _overdrive.detect_fan_count(allow_subprocess=True)
+        if fan_count == 0:
+            return (True, "fanless Mac detected (0 cooling fans)")
+        if fan_count is not None and fan_count > 0:
+            return (False, None)
+        chassis = _overdrive.detect_chassis_class(
+            fan_count=fan_count,
+            allow_subprocess=True,
+        )
+        if chassis == _overdrive.CHASSIS_MACBOOK_AIR:
+            return (True, "fanless MacBook Air chassis detected (0 cooling fans)")
+    except Exception:
+        pass
+    return (False, None)
 
 
 def _app_parent_pid_from_env(env: dict[str, str]) -> int | None:
@@ -14612,6 +14734,45 @@ def _quickstart_force_kwargs(args: Any) -> dict[str, bool]:
     }
 
 
+def _invoke_quickstart_resolve_model(
+    model: str,
+    *,
+    args: Any,
+    cache_dir: str | None,
+    download: bool,
+    no_drafter_override: bool | None = None,
+) -> tuple[str | None, dict[str, Any]]:
+    """Invoke ``_quickstart_resolve_model`` forwarding drafter flags when accepted."""
+    kwargs: dict[str, Any] = {
+        "cache_dir": cache_dir,
+        **_model_search_kwargs(args),
+        **_quickstart_force_kwargs(args),
+        "download": download,
+    }
+    extra_drafter_kwargs: dict[str, Any] = {
+        "speculation": getattr(args, "speculation", None),
+        "no_drafter": (
+            bool(no_drafter_override)
+            if no_drafter_override is not None
+            else bool(getattr(args, "no_drafter", False))
+        ),
+        "include_smode_only": _args_smode_active(args),
+        "offline": bool(getattr(args, "offline", False)),
+    }
+    try:
+        sig = inspect.signature(_quickstart_resolve_model)
+        accepts_var_kw = any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in sig.parameters.values()
+        )
+        for key, value in extra_drafter_kwargs.items():
+            if accepts_var_kw or key in sig.parameters:
+                kwargs[key] = value
+    except (TypeError, ValueError):
+        kwargs.update(extra_drafter_kwargs)
+    return _quickstart_resolve_model(model, **kwargs)
+
+
 def _quickstart_resolve_model(
     model: str,
     *,
@@ -14622,17 +14783,33 @@ def _quickstart_resolve_model(
     yes: bool = False,
     speculation: str | None = None,
     no_drafter: bool = False,
+    include_smode_only: bool = False,
+    offline: bool = False,
 ) -> tuple[str | None, dict[str, Any]]:
     resolve_kwargs: dict[str, Any] = {"cache_dir": cache_dir}
     if search_dirs:
         resolve_kwargs["search_dirs"] = search_dirs
     runtime_model, resolve_error = _resolve_runtime_model_path(model, **resolve_kwargs)
     if resolve_error is None:
+        drafter_fetch = _maybe_auto_fetch_optional_drafter(
+            runtime_model,
+            repo_id=_repo_id_for_drafter_ref(model),
+            include_smode_only=include_smode_only,
+            no_drafter=no_drafter,
+            offline=offline,
+            speculation=speculation,
+            emit_stderr_note=True,
+        )
         return runtime_model, {
             "model": model,
             "runtime_model": runtime_model,
             "downloaded": False,
             "download_ref": None,
+            **(
+                {"optional_drafter": drafter_fetch}
+                if isinstance(drafter_fetch, dict) and drafter_fetch.get("attempted")
+                else {}
+            ),
         }
     if not download:
         return None, {
@@ -14740,7 +14917,9 @@ def _quickstart_resolve_model(
     drafter_fetch = _maybe_auto_fetch_optional_drafter(
         runtime_model,
         repo_id=download_ref,
+        include_smode_only=include_smode_only,
         no_drafter=no_drafter,
+        offline=offline,
         speculation=speculation,
         emit_stderr_note=True,
     )
@@ -17108,8 +17287,13 @@ def _quickstart_apply_local_model_defaults(
     model_path = Path(str(model)).expanduser()
     native = native_exact_requested(MTPBatchNumerics.B1_EXACT)
     if native and not model_path.exists():
-        local, _ = _quickstart_resolve_model(model, cache_dir=getattr(args, "cache_dir", None),
-                                             download=False, **_model_search_kwargs(args))
+        local, _ = _invoke_quickstart_resolve_model(
+            model,
+            args=args,
+            cache_dir=getattr(args, "cache_dir", None),
+            download=False,
+            no_drafter_override=True,
+        )
         if local is not None:
             model_path = Path(local)
     if not model_path.exists():
@@ -19515,14 +19699,11 @@ def _cmd_quickstart_public_impl(args: Any) -> int:
             if download and "download" not in (getattr(args, "_cli_flags", None) or set())
             else []
         )
-        runtime_model, resolution = _quickstart_resolve_model(
+        runtime_model, resolution = _invoke_quickstart_resolve_model(
             model,
+            args=args,
             cache_dir=cache_dir,
-            **_model_search_kwargs(args),
-            **_quickstart_force_kwargs(args),
             download=download and not unplugged,
-            speculation=getattr(args, "speculation", None),
-            no_drafter=bool(getattr(args, "no_drafter", False)),
         )
         if runtime_model is None and unplugged:
             resolution = {
@@ -19612,14 +19793,11 @@ def _cmd_quickstart_public_impl(args: Any) -> int:
             )
             if answer in {"", "y", "yes"}:
                 try:
-                    runtime_model, resolution = _quickstart_resolve_model(
+                    runtime_model, resolution = _invoke_quickstart_resolve_model(
                         download_model,
+                        args=args,
                         cache_dir=cache_dir,
-                        **_model_search_kwargs(args),
-                        **_quickstart_force_kwargs(args),
                         download=True,
-                        speculation=getattr(args, "speculation", None),
-                        no_drafter=bool(getattr(args, "no_drafter", False)),
                     )
                 except KeyboardInterrupt:
                     if json_output:

@@ -34,7 +34,7 @@ def test_qsa_families_disable_runtime_kv_quant_and_assign_exact_speculation() ->
     assert p_35b.fallback_speculation_strategy == SPECULATION_NATIVE_MTP
     assert p_35b.kv_quant_runtime_enabled is False
     assert p_35b.kv_quant_runtime_policy == KV_RUNTIME_POLICY_OFF_QSA
-    assert p_35b.q4_verify_packs_enabled is True
+    assert p_35b.q4_verify_packs_enabled is False
     assert p_35b.moe_w4a8_enabled is False
     assert p_35b.small_batch_dense_w4a8_enabled is False
 
@@ -49,7 +49,7 @@ def test_qsa_families_disable_runtime_kv_quant_and_assign_exact_speculation() ->
     assert p_fn.fallback_speculation_strategy == SPECULATION_DFLASH2
     assert p_fn.kv_quant_runtime_enabled is False
     assert p_fn.kv_quant_runtime_policy == KV_RUNTIME_POLICY_OFF_QSA
-    assert p_fn.q4_verify_packs_enabled is True
+    assert p_fn.q4_verify_packs_enabled is False
     assert p_fn.moe_w4a8_enabled is False
     assert p_fn.small_batch_dense_w4a8_enabled is False
 
@@ -117,7 +117,7 @@ def test_recipe_serialization_and_resolver_aliases() -> None:
     assert payload["family_recipe_id"] == "qwen4_moe"
     assert payload["speculation_strategy"] == SPECULATION_DFLASH2
     assert payload["kv_quant_runtime_enabled"] is False
-    assert payload["q4_verify_packs_enabled"] is True
+    assert payload["q4_verify_packs_enabled"] is False
 
 
 def test_real_installed_qwen38_27b_and_qwen36_35b_a3b_config_resolution() -> None:

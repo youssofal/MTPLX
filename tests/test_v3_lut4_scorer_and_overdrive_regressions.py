@@ -20,9 +20,6 @@ from types import SimpleNamespace
 from typing import Any
 
 import mlx.core as mx
-
-mx.set_default_device(mx.cpu)
-
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
@@ -697,8 +694,9 @@ def test_r2_p0_6_typed_receipt_and_scorer_preserve_null_prefill() -> None:
     assert built.prefill_native_pct is None
     assert built.to_dict()["prefill_native_steps"] is None
 
-    # Legacy recorded shape (0, 5, None) in build_runtime_receipt and score_table -> None!
-    built_legacy = srv.build_runtime_receipt(
+    # Explicit integer prefill_native_steps=0 with prefill_total_steps=5 stays 0 (0.0%) in
+    # build_runtime_receipt, while score_table handles legacy (0, 2, None) receipts.
+    built_zero_int = srv.build_runtime_receipt(
         state,
         stats={
             "prefill_native_steps": 0,
@@ -710,8 +708,8 @@ def test_r2_p0_6_typed_receipt_and_scorer_preserve_null_prefill() -> None:
             "verify_total_rounds": 10,
         },
     )
-    assert built_legacy.prefill_native_steps is None
-    assert built_legacy.prefill_native_pct is None
+    assert built_zero_int.prefill_native_steps == 0
+    assert built_zero_int.prefill_native_pct == 0.0
 
     st = _load_score_table()
     pre_legacy, _, _, _, errs_legacy = st.compute_stage_native_pct(
@@ -852,7 +850,9 @@ def test_r2_p1_2_fan_mode_overdrive_transitions_balanced_governor_to_max(
             self.stopped.append(dict(kw))
 
     class _FailMaxGov:
-        def __init__(self, *, mode: str, pin_max_fans: bool = False, log: Any = None) -> None:
+        def __init__(
+            self, *, mode: str, pin_max_fans: bool = False, log: Any = None, **_kw: Any
+        ) -> None:
             self.mode = mode
             self.pin_max_fans = pin_max_fans
             self.reason = "max_start_failed"
@@ -864,7 +864,9 @@ def test_r2_p1_2_fan_mode_overdrive_transitions_balanced_governor_to_max(
             pass
 
     class _OkMaxGov:
-        def __init__(self, *, mode: str, pin_max_fans: bool = False, log: Any = None) -> None:
+        def __init__(
+            self, *, mode: str, pin_max_fans: bool = False, log: Any = None, **_kw: Any
+        ) -> None:
             self.mode = mode
             self.pin_max_fans = pin_max_fans
             self.supported = True

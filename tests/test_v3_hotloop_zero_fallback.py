@@ -747,7 +747,7 @@ def test_seam4_inkling_overnight_qualify_env_aliases_activate_kernels(monkeypatc
     ):
         monkeypatch.delenv(key, raising=False)
 
-    # Exact env vars exported by scripts/v3_overnight_qualify.py MUST activate both kernels.
+    # Compatibility env var aliases MUST activate both kernels.
     monkeypatch.setenv("MTPLX_INKLING_BFLOAT_MMA", "1")
     monkeypatch.setenv("MTPLX_INKLING_CACHED_RESIDUAL_MIX", "1")
     assert attend_nax.exp_bfloat_mma_enabled() is True

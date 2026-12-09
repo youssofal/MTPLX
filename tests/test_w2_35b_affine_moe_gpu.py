@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import gc
 import math
+import os
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -787,6 +788,10 @@ def test_v3_dense_mlp_gpu_parity_all_flagship_shapes(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(
+    os.environ.get("MTPLX_RUN_GPU_MICROBENCH") != "1",
+    reason="Zero-assert provisional GPU microbenchmark report requires MTPLX_RUN_GPU_MICROBENCH=1",
+)
 def test_provisional_gpu_microbenchmarks_report(capsys) -> None:
     """Emit provisional M5 Max us/launch & effective GB/s tables (for verification report)."""
     lines = ["\n=== PROVISIONAL M5 MAX GPU MICROBENCHMARKS (Laptop Active — Provisional Only) ==="]

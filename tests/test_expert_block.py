@@ -97,7 +97,6 @@ def test_widths_stop_where_the_model_library_sorts_its_gathers():
 
 
 def test_wide_verify_matches_the_stock_block_across_the_gather_sort_boundary(monkeypatch):
-    from mtplx.kernels import expert_block_wide
     from mtplx.kernels.first_use import ProofCache
 
     monkeypatch.setenv(launch_cuts.ENV, "a,+verify_expert_widths")
@@ -106,7 +105,7 @@ def test_wide_verify_matches_the_stock_block_across_the_gather_sort_boundary(mon
     model = make_model([block])
     layer = model.language_model.model.layers[0]
     assert expert_block.install(model)["layers"] == 1
-    expert_block_wide.install([layer], ProofCache(None, None))
+    expert_block.install_wide([layer], ProofCache(None, None))
     g = geometry.of_block(block)
     for rows in (7, 8):
         h, x = expert_block._operands(g, rows, 39 + rows)

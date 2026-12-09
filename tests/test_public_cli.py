@@ -1291,11 +1291,9 @@ def test_start_auto_default_can_route_to_fp16(monkeypatch, tmp_path, capsys):
 
     payload = json.loads(capsys.readouterr().out)
     assert code == 0
-    assert payload["model"] == QWEN38_OPTIMIZED_SPEED_FP16_HF_MODEL_ID
+    assert payload["model"] == "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality-FP16"
     assert payload["default_model_selection"]["variant"] == "fp16"
-    assert payload["default_model_selection"]["precision"].startswith(
-        "FP16 build for M1 and M2 Macs"
-    )
+    assert "FP16 build for M1 and M2 Macs" in payload["default_model_selection"]["precision"]
 
 
 def test_start_default_openwebui_dry_run_uses_resolved_model(
@@ -1308,8 +1306,8 @@ def test_start_default_openwebui_dry_run_uses_resolved_model(
 
     payload = json.loads(capsys.readouterr().out)
     assert code == 0
-    assert payload["model"] == DEFAULT_HF_MODEL_ID
-    assert payload["openwebui"]["model_id"] == DEFAULT_PUBLIC_MODEL_ID
+    assert payload["model"] == "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality"
+    assert payload["openwebui"]["model_id"] == "mtplx-qwen4-35b-a3b-optimized-quality"
     assert payload["openwebui"]["model_id"] != "none"
     assert f"--model {payload['model']}" in payload["openwebui"]["server_command"]
     assert "--model None" not in payload["openwebui"]["server_command"]
@@ -2633,6 +2631,7 @@ def test_serve_require_max_fans_fails_closed_before_child_launch(monkeypatch, ca
             calls.append("stop")
             return {"ok": True}
 
+    monkeypatch.setattr("mtplx.overdrive.detect_fan_count", lambda **_kw: 2)
     monkeypatch.setattr("mtplx.thermal.MaxSession", FakeMaxSession)
     monkeypatch.setattr(public, "_serve_should_onboard", lambda _args: False)
     monkeypatch.setattr(public, "_port_is_busy", lambda *_args, **_kwargs: False)
@@ -2670,6 +2669,117 @@ def test_serve_require_max_fans_fails_closed_before_child_launch(monkeypatch, ca
     assert calls == ["start"]
     assert "strict startup requested" in captured
     assert "refusing to load the model" in captured
+
+
+@pytest.mark.parametrize(
+    ("case_label", "fan_count", "hw_model", "cli_flags"),
+    [
+        (
+            "future_m6_unknown_model_zero_fans",
+            0,
+            "Mac18,9",
+            ["--fan-mode", "max", "--require-max-fans"],
+        ),
+        (
+            "m5_macbook_air_overdrive_zero_fans",
+            0,
+            "Mac17,3",
+            ["--fan-mode", "overdrive", "--require-max-fans"],
+        ),
+        (
+            "m5_macbook_air_chassis_fallback_when_smc_unavailable",
+            None,
+            "Mac17,4",
+            ["--max", "--require-max-fans"],
+        ),
+        (
+            "m4_macbook_air_max_zero_fans",
+            0,
+            "Mac16,12",
+            ["--fan-mode", "max", "--require-max-fans"],
+        ),
+    ],
+)
+def test_serve_fan_modes_without_fans_demote_to_default(
+    monkeypatch, capsys, case_label, fan_count, hw_model, cli_flags
+):
+    from mtplx import overdrive as overdrive_mod
+
+    max_session_calls: list[str] = []
+    launched: list[tuple[list[str], dict[str, str]]] = []
+
+    class ForbiddenMaxSession:
+        def __init__(self, **_kwargs):
+            max_session_calls.append("init")
+
+        def start(self):
+            max_session_calls.append("start")
+            return False
+
+    orig_detect_chassis = overdrive_mod.detect_chassis_class
+    monkeypatch.setattr(overdrive_mod, "detect_fan_count", lambda **_kw: fan_count)
+    monkeypatch.setattr(
+        overdrive_mod,
+        "detect_chassis_class",
+        lambda **_kw: orig_detect_chassis(
+            platform="darwin",
+            hw_model=hw_model,
+            has_battery=True,
+            fan_count=fan_count,
+            allow_subprocess=False,
+        ),
+    )
+    monkeypatch.setattr("mtplx.thermal.MaxSession", ForbiddenMaxSession)
+    monkeypatch.setattr(public, "_serve_should_onboard", lambda _args: False)
+    monkeypatch.setattr(public, "_port_is_busy", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(
+        public,
+        "_resolve_runtime_model_path",
+        lambda model, cache_dir=None: ("/tmp/model", None),
+    )
+    monkeypatch.setattr(
+        public,
+        "_model_gate",
+        lambda runtime_model, *, unsafe_force_unverified, yes: ({}, None),
+    )
+    monkeypatch.setattr(public, "_model_draft_lm_head_spec", lambda *_args: None)
+    monkeypatch.setattr(public, "_model_draft_sampler_spec", lambda *_args: None)
+    monkeypatch.setattr(
+        public,
+        "_app_parent_pid_from_env",
+        lambda _env: 99999,
+    )
+    monkeypatch.setattr(
+        public,
+        "_run_server_child_with_app_parent_watchdog",
+        lambda cmd, *, env, cwd, app_parent_pid: (launched.append((list(cmd), dict(env))) or 0),
+    )
+
+    args = build_parser().parse_args(
+        [
+            "serve",
+            "--model",
+            "/tmp/model",
+            "--yes",
+            *cli_flags,
+            "--app-launch-id",
+            "native-fanless-test",
+        ]
+    )
+
+    code = public.cmd_serve_public(args)
+    captured = capsys.readouterr().err
+
+    assert code == 0, f"{case_label}: expected clean demotion (exit 0), got {code}"
+    assert max_session_calls == [], f"{case_label}: MaxSession must not run on 0-fan Mac"
+    assert len(launched) == 1, f"{case_label}: server child should launch after demotion"
+    child_cmd, child_env = launched[0]
+    assert child_cmd[child_cmd.index("--fan-mode") + 1] == "default"
+    assert "MTPLX_FAN_MODE" not in child_env
+    assert "MTPLX_MAX_REQUESTED" not in child_env
+    assert "fanless" in captured.lower()
+    assert "default" in captured.lower()
+    assert "--require-max-fans" in captured
 
 
 def test_start_parser_accepts_target_choices():
@@ -3129,7 +3239,7 @@ def test_tune_default_dry_run_is_not_legacy_models_path(monkeypatch, tmp_path, c
 
     payload = json.loads(capsys.readouterr().out)
     assert code == 0
-    assert payload["model"] == DEFAULT_HF_MODEL_ID
+    assert payload["model"] == "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality"
     first_command = payload["candidates"][0]["command"]
     assert "--model" in first_command
     assert first_command[first_command.index("--model") + 1] == payload["model"]
@@ -4719,7 +4829,7 @@ def test_bench_tune_dry_run_warns_when_config_model_differs_from_default(
 ):
     config = tmp_path / "config.toml"
     configured_model = (
-        "/Users/youssof/Documents/CustomModels/Qwen3.6-27B-MTPLX-Optimized-Speed"
+        "/Users/example/Documents/CustomModels/Qwen3.6-27B-MTPLX-Optimized-Speed"
     )
     config.write_text(
         f'model = "{configured_model}"\n',
@@ -4730,7 +4840,7 @@ def test_bench_tune_dry_run_warns_when_config_model_differs_from_default(
         public,
         "select_default_model",
         lambda: SimpleNamespace(
-            model="/Users/youssof/.mtplx/hf-upload/Qwen3.6-27B-MTPLX-Optimized"
+            model="/Users/example/.mtplx/hf-upload/Qwen3.6-27B-MTPLX-Optimized"
         ),
     )
 
@@ -5171,20 +5281,20 @@ def test_tune_model_source_notes_warn_when_config_model_differs_from_default(
         public,
         "select_default_model",
         lambda: SimpleNamespace(
-            model="/Users/youssof/.mtplx/hf-upload/Qwen3.6-27B-MTPLX-Optimized"
+            model="/Users/example/.mtplx/hf-upload/Qwen3.6-27B-MTPLX-Optimized"
         ),
     )
     args = SimpleNamespace(
         _cli_flags=set(),
         mtplx_config={
-            "path": "/Users/youssof/.mtplx/config.toml",
-            "model": "/Users/youssof/Documents/MTPLX/models/Qwen3.6-27B-MTPLX-Optimized-Speed",
+            "path": "/Users/example/.mtplx/config.toml",
+            "model": "/Users/example/Documents/MTPLX/models/Qwen3.6-27B-MTPLX-Optimized-Speed",
         },
     )
 
     notes = public._tune_model_source_notes(
         args,
-        runtime_model="/Users/youssof/Documents/MTPLX/models/Qwen3.6-27B-MTPLX-Optimized-Speed",
+        runtime_model="/Users/example/Documents/MTPLX/models/Qwen3.6-27B-MTPLX-Optimized-Speed",
     )
 
     assert any("using configured model" in note for note in notes)
@@ -6043,7 +6153,7 @@ def test_bench_suite_quick_uses_verified_local_default_when_model_omitted(
     monkeypatch, capsys
 ):
     local_default = (
-        "/Users/youssof/Documents/MTPLX/models/Qwen3.6-27B-MTPLX-Optimized-Speed"
+        "/Users/example/Documents/MTPLX/models/Qwen3.6-27B-MTPLX-Optimized-Speed"
     )
     monkeypatch.setattr(
         public,
@@ -6483,7 +6593,8 @@ def test_integrate_claude_code_json_uses_anthropic_root_and_auth_token(capsys, m
     assert env["API_TIMEOUT_MS"] == "3000000"
 
 
-def test_integrate_opencode_json_uses_mtplx_owned_generation_contract(capsys):
+def test_integrate_opencode_json_uses_mtplx_owned_generation_contract(monkeypatch, capsys):
+    _pin_big_apple_silicon(monkeypatch)
     code = main(
         [
             "integrate",
@@ -6510,23 +6621,20 @@ def test_integrate_opencode_json_uses_mtplx_owned_generation_contract(capsys):
     assert (
         payload["config"]["provider"]["mtplx"]["options"]["apiKey"] == "$MTPLX_API_KEY"
     )
-    # The default model is the Qwen3.8 coding flagship: verified reasoning
-    # codec (so reasoning_content round-trips), the family effort dial
-    # (default medium) mirrored into options.reasoningEffort, and OpenCode's
-    # built-in effort picker trimmed to the xhigh/medium/low family levels.
-    # Every family level gets an EXPLICIT variant (2026-08-28: OpenCode's
-    # picker only shows levels it has variants for on custom providers, so
-    # implicit builtins hid xhigh/medium/low).
+    # V3 64+ GB default is Qwen4-35B-A3B: verified reasoning codec, family effort
+    # dial (default high) mirrored into options.reasoningEffort, and explicit
+    # OpenCode variants for every family level (off/low/high/xhigh).
     assert model["reasoning"] is True
     assert model["temperature"] is True
     assert "interleaved" not in model
-    assert model["options"] == {"reasoningEffort": "medium"}
+    assert model["options"] == {"reasoningEffort": "high"}
     assert model["variants"] == {
         "none": {"disabled": True},
         "minimal": {"disabled": True},
-        "high": {"disabled": True},
+        "medium": {"disabled": True},
+        "off": {"reasoningEffort": "off"},
         "low": {"reasoningEffort": "low"},
-        "medium": {"reasoningEffort": "medium"},
+        "high": {"reasoningEffort": "high"},
         "xhigh": {"reasoningEffort": "xhigh"},
     }
 

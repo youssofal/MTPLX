@@ -53,9 +53,22 @@ from mtplx.mtp_patch import MTPContract
 from mtplx.runtime import MTPLXRuntime, load as load_runtime
 from mtplx.sampling import SamplerConfig
 
-MODEL_35B_PATH = Path(
-    "/Users/youssof/.mtplx/models/Youssofal--Qwen3.6-35B-A3B-MTPLX-Optimized-Speed"
-)
+_LIVE_E2E_GPU_ENABLED = os.environ.get("MTPLX_RUN_LIVE_E2E_GPU") == "1"
+
+
+def _resolve_model_35b_path() -> Path:
+    override = os.environ.get("MTPLX_TEST_35B_MODEL_PATH", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return (
+        Path.home()
+        / ".mtplx"
+        / "models"
+        / "Youssofal--Qwen3.6-35B-A3B-MTPLX-Optimized-Speed"
+    )
+
+
+MODEL_35B_PATH = _resolve_model_35b_path()
 
 
 # ---------------------------------------------------------------------------
@@ -835,13 +848,24 @@ Rewritten Python code:
 """
 
 
-def _unload_runtime(rt) -> None:
-    """Law 5: completely unload one resident model before loading another."""
-    del rt
+def _release_gpu_memory() -> None:
+    """Law 5: reclaim Metal buffers AFTER the caller drops its runtime references."""
     gc.collect()
-    mx.clear_cache()
+    try:
+        mx.synchronize()
+    except Exception:
+        pass
+    try:
+        mx.clear_cache()
+    except Exception:
+        pass
+    gc.collect()
 
 
+@pytest.mark.skipif(
+    not _LIVE_E2E_GPU_ENABLED,
+    reason="Real-weight live GPU E2E tests require explicit MTPLX_RUN_LIVE_E2E_GPU=1",
+)
 @pytest.mark.skipif(
     not MODEL_35B_PATH.exists(),
     reason=f"Real 35B-A3B model pack not found at {MODEL_35B_PATH}",
@@ -863,14 +887,6 @@ def test_live_35b_lossless_code_rewrite_greedy_and_sampled_parity(monkeypatch):
         )
         # 2. Greedy MTP-3 Default Lossless (Law 2 ON: 4-gram lookup + C2F + MoE panel fence!)
         mtp_on = generate_mtpk(
-            rt,
-            prompt_ids,
-            max_tokens=max_toks,
-            sampler=SamplerConfig(temperature=0.0),
-            speculative_depth=3,
-        )
-        # 2b. Second warm turn on same runtime (measures steady-state native_round_pct!)
-        mtp_on_warm = generate_mtpk(
             rt,
             prompt_ids,
             max_tokens=max_toks,
@@ -911,41 +927,38 @@ def test_live_35b_lossless_code_rewrite_greedy_and_sampled_parity(monkeypatch):
             seed=42,
         )
 
-        # Parity check vs AR reference
-        greedy_exact_match = list(mtp_on.tokens) == list(ar_out.tokens)
-        rp_exact_match = list(mtp_rp.tokens) == list(ar_out.tokens[: len(mtp_rp.tokens)])
-        common_prefix = 0
-        for a, b in zip(ar_out.tokens, mtp_on.tokens):
-            if a == b:
-                common_prefix += 1
-            else:
-                break
-        prefix_ratio = common_prefix / max(1, min(len(ar_out.tokens), len(mtp_on.tokens)))
+        # Strict parity check vs AR reference (non-empty, matched length, exact token equality)
+        ar_tokens = list(ar_out.tokens)
+        mtp_on_tokens = list(mtp_on.tokens)
+        mtp_pure_tokens = list(mtp_pure.tokens)
+        mtp_rp_tokens = list(mtp_rp.tokens)
+        expected_rp_len = min(64, len(ar_tokens))
+        greedy_exact_match = len(mtp_on_tokens) == len(ar_tokens) and mtp_on_tokens == ar_tokens
+        pure_exact_match = len(mtp_pure_tokens) == len(ar_tokens) and mtp_pure_tokens == ar_tokens
+        rp_exact_match = (
+            len(mtp_rp_tokens) == expected_rp_len
+            and mtp_rp_tokens == ar_tokens[:expected_rp_len]
+        )
 
-        on_tok_rd = len(mtp_on.tokens) / max(1, mtp_on.stats.total_rounds)
-        pure_tok_rd = len(mtp_pure.tokens) / max(1, mtp_pure.stats.total_rounds)
+        on_tok_rd = len(mtp_on_tokens) / max(1, mtp_on.stats.total_rounds)
+        pure_tok_rd = len(mtp_pure_tokens) / max(1, mtp_pure.stats.total_rounds)
 
         print(
             "\n[W3A-1 LIVE 35B-A3B LOSSLESS — PROVISIONAL (active laptop)]"
             f"\n  prompt_tokens={len(prompt_ids)} max_tokens={max_toks}"
-            f"\n  AR greedy:          tokens={len(ar_out.tokens)} tok_s={ar_out.stats.decode_tok_s:.2f} (PROVISIONAL)"
-            f"\n  MTP-3 Default ON:   tokens={len(mtp_on.tokens)} rounds={mtp_on.stats.total_rounds} "
+            f"\n  AR greedy:          tokens={len(ar_tokens)} tok_s={ar_out.stats.decode_tok_s:.2f} (PROVISIONAL)"
+            f"\n  MTP-3 Default ON:   tokens={len(mtp_on_tokens)} rounds={mtp_on.stats.total_rounds} "
             f"tok/rd={on_tok_rd:.2f} tok_s={mtp_on.stats.decode_tok_s:.2f} (PROVISIONAL)"
-            f"\n  MTP-3 ON (warm):    tokens={len(mtp_on_warm.tokens)} rounds={mtp_on_warm.stats.total_rounds} "
-            f"tok/rd={len(mtp_on_warm.tokens)/max(1, mtp_on_warm.stats.total_rounds):.2f} "
-            f"tok_s={mtp_on_warm.stats.decode_tok_s:.2f} (PROVISIONAL) "
-            f"native={mtp_on_warm.stats.native_rounds}/{mtp_on_warm.stats.total_rounds} "
-            f"({mtp_on_warm.stats.native_round_pct:.1f}%) top_decline={mtp_on_warm.stats.top_decline_reason}"
-            f"\n  MTP-3 Pure (no-lc): tokens={len(mtp_pure.tokens)} rounds={mtp_pure.stats.total_rounds} "
+            f"\n  MTP-3 Pure (no-lc): tokens={len(mtp_pure_tokens)} rounds={mtp_pure.stats.total_rounds} "
             f"tok/rd={pure_tok_rd:.2f} tok_s={mtp_pure.stats.decode_tok_s:.2f} (PROVISIONAL) "
             f"native={mtp_pure.stats.native_rounds}/{mtp_pure.stats.total_rounds} "
             f"({mtp_pure.stats.native_round_pct:.1f}%) top_decline={mtp_pure.stats.top_decline_reason}"
-            f"\n  MTP-3 RoundProg=1:  tokens={len(mtp_rp.tokens)} rounds={mtp_rp.stats.total_rounds} "
+            f"\n  MTP-3 RoundProg=1:  tokens={len(mtp_rp_tokens)} rounds={mtp_rp.stats.total_rounds} "
             f"tok_s={mtp_rp.stats.decode_tok_s:.2f} (PROVISIONAL) exact_vs_ar={rp_exact_match} "
             f"native={mtp_rp.stats.native_rounds}/{mtp_rp.stats.total_rounds} "
             f"({mtp_rp.stats.native_round_pct:.1f}%) top_decline={mtp_rp.stats.top_decline_reason} "
             f"declines={mtp_rp.stats.round_decline_counters}"
-            f"\n  Parity vs AR:       exact={greedy_exact_match} prefix={common_prefix}/{len(ar_out.tokens)} ({100*prefix_ratio:.1f}%)"
+            f"\n  Parity vs AR:       on_exact={greedy_exact_match} pure_exact={pure_exact_match} rp_exact={rp_exact_match}"
             f"\n  Lookup chain:       {mtp_on.stats.v3_lookup_chain}"
             f"\n  Context copy:       rounds={mtp_on.stats.context_copy_rounds} acc={mtp_on.stats.context_copy_accepted_tokens}"
             f"\n  Coarse-to-fine:     {mtp_on.stats.v3_coarse_to_fine}"
@@ -964,7 +977,19 @@ def test_live_35b_lossless_code_rewrite_greedy_and_sampled_parity(monkeypatch):
         )
 
         # Assertions (Law 2 + Law 6)
-        assert prefix_ratio >= 0.95, f"Greedy parity diverged at token {common_prefix}/{len(ar_out.tokens)}"
+        assert len(ar_tokens) > 0, "AR greedy produced empty output"
+        assert len(mtp_on_tokens) == len(ar_tokens), (
+            f"MTP-3 Default ON length mismatch: {len(mtp_on_tokens)} vs AR {len(ar_tokens)}"
+        )
+        assert mtp_on_tokens == ar_tokens, "MTP-3 Default ON greedy tokens diverged from AR reference"
+        assert len(mtp_pure_tokens) == len(ar_tokens), (
+            f"MTP-3 Pure length mismatch: {len(mtp_pure_tokens)} vs AR {len(ar_tokens)}"
+        )
+        assert mtp_pure_tokens == ar_tokens, "MTP-3 Pure greedy tokens diverged from AR reference"
+        assert len(mtp_rp_tokens) > 0, "MTPLX_ROUND_PROGRAM=1 produced empty output"
+        assert len(mtp_rp_tokens) == expected_rp_len, (
+            f"MTPLX_ROUND_PROGRAM=1 length mismatch: {len(mtp_rp_tokens)} vs expected {expected_rp_len}"
+        )
         assert rp_exact_match, "MTPLX_ROUND_PROGRAM=1 diverged from AR greedy output"
         assert mtp_on.stats.v3_lookup_chain["enabled"] is True
         assert mtp_on.stats.v3_lookup_chain["adaptive_depth_default"] is False
@@ -990,9 +1015,14 @@ def test_live_35b_lossless_code_rewrite_greedy_and_sampled_parity(monkeypatch):
         assert mtp_sampled.stats.v3_smode["smode_pipelines_built"] == 0
         assert mtp_sampled.stats.v3_smode["smode_bytes_allocated"] == 0
     finally:
-        _unload_runtime(rt)
+        rt = None
+        _release_gpu_memory()
 
 
+@pytest.mark.skipif(
+    not _LIVE_E2E_GPU_ENABLED,
+    reason="Real-weight live GPU E2E tests require explicit MTPLX_RUN_LIVE_E2E_GPU=1",
+)
 @pytest.mark.skipif(
     not MODEL_35B_PATH.exists(),
     reason=f"Real 35B-A3B model pack not found at {MODEL_35B_PATH}",
@@ -1028,6 +1058,7 @@ def test_live_35b_smode_std_and_extreme_sequential(monkeypatch):
             f"\n  smode_std={sm_std}",
             flush=True,
         )
+        assert len(out_std.tokens) > 0
         assert out_std.stats.compute_mode == "smode_std"
         assert sm_std["active"] is True
         assert sm_std["vision_tower_untouched"] is True
@@ -1037,7 +1068,9 @@ def test_live_35b_smode_std_and_extreme_sequential(monkeypatch):
         assert sm_std["gdn_state_dv"]["compression_ratio"] > 1.5
         assert sm_std["relaxed_acceptance"] is False
     finally:
-        _unload_runtime(rt_std)
+        out_std = None
+        rt_std = None
+        _release_gpu_memory()
 
     # ---- Arm 2: S-Mode Extreme (strictly after unloading S-Mode Standard — Law 5!) ----
     monkeypatch.setenv("MTPLX_SMODE_KV_CROSSOVER", "64")
@@ -1065,6 +1098,7 @@ def test_live_35b_smode_std_and_extreme_sequential(monkeypatch):
             f"\n  smode_extreme={sm_ext}",
             flush=True,
         )
+        assert len(out_ext.tokens) > 0
         assert out_ext.stats.compute_mode == "smode_extreme"
         assert sm_ext["active"] is True
         assert sm_ext["vision_tower_untouched"] is True
@@ -1079,4 +1113,6 @@ def test_live_35b_smode_std_and_extreme_sequential(monkeypatch):
         assert ver_ext["rounds"] > 0
         assert ver_ext["total_kl_nats"] >= 0.0
     finally:
-        _unload_runtime(rt_ext)
+        out_ext = None
+        rt_ext = None
+        _release_gpu_memory()

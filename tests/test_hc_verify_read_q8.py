@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Multi-row (M=1..15) 8-bit affine hyper-connection verify read tests.
 
-Run under the GPU lock:
-    PYTHONPATH=$(pwd) python3 /Users/youssof/Projects/MTPLX-release/mtplx/outputs/v3-plan-20261203/run_with_gpu_lock.py \
-        /Users/youssof/Projects/MTPLX-release/mtplx/.venv/bin/python -m pytest -v -s tests/test_hc_verify_read_q8.py
+Run:
+    PYTHONPATH=. pytest -v -s tests/test_hc_verify_read_q8.py
 
 All tests use synthetic weights/tensors only (zero real checkpoint loads).
 """

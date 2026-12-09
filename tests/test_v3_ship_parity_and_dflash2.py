@@ -167,15 +167,23 @@ def test_memory_plan_prices_block_drafter_weights_and_ring_kv(tmp_path: Path) ->
     assert adm_yes.total_projected_peak_bytes - adm_no.total_projected_peak_bytes == int(0.85 * gib)
 
 
-def test_qwen38_27b_smode_w4a8_force_nax_is_fenced_off() -> None:
-    st_27b = family_settings.smode_env_stamp(
-        "qwen3_8",
-        compute_mode="smode_std",
-        capabilities=(family_settings.TENSOR_UNIT_GPU,),
-        env={},
-    )
-    assert "MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX" not in st_27b
-    assert family_settings.ENV_SMODE_DENSE_W4A8 not in st_27b
+def test_qwen38_27b_smode_w4a8_force_nax_is_fenced_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for non_qwen4 in ("qwen3_8", "qwen3_5", "qwen3_5_moe", "inkling2_loop"):
+        st_non = family_settings.smode_env_stamp(
+            non_qwen4,
+            compute_mode="smode_std",
+            capabilities=(family_settings.TENSOR_UNIT_GPU,),
+            env={},
+        )
+        assert "MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX" not in st_non
+        assert family_settings.ENV_SMODE_DENSE_W4A8 not in st_non
+        assert st_non["MTPLX_NAX_VERIFY_MIN_ROWS"] == "2"
+        assert st_non["MTPLX_NAX_VERIFY_MAX_ROWS"] == "16"
+        assert st_non["MTPLX_BLOCK_DRAFTER_COMPACT_HEAD"] == "1"
+        assert st_non["MTPLX_BLOCK_DRAFTER_PREFILL_CAPTURE_SKIP"] == "0"
+        assert st_non["MTPLX_SMODE_Q4_VERIFY_PACKS"] == "0"
 
     st_35b = family_settings.smode_env_stamp(
         "qwen4_moe",
@@ -184,6 +192,36 @@ def test_qwen38_27b_smode_w4a8_force_nax_is_fenced_off() -> None:
         env={},
     )
     assert st_35b["MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX"] == "1"
+
+    # P0-6: _served_family_env_stamp runs smode_env_stamp for non-Qwen4 S-Mode (e.g. qwen3_8)
+    # while keeping W4A8 fenced off and leaving Lossless untouched.
+    monkeypatch.setattr(openai_mod, "_served_model_family", lambda _a: "qwen3_8")
+    monkeypatch.setattr(openai_mod, "_qwen4_tensor_unit_gpu", lambda: True)
+    monkeypatch.setattr(openai_mod, "_qwen4_dual_die_high_ram_gpu", lambda: False)
+    args_smode = SimpleNamespace(
+        model="Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed",
+        s_mode="standard",
+        attention_quant="auto",
+        load_mtp=True,
+    )
+    monkeypatch.setattr(
+        openai_mod, "_resolve_server_compute_mode", lambda _a: ComputeMode.SMODE_STANDARD
+    )
+    stamped_27b = openai_mod._served_family_env_stamp(args_smode)
+    assert stamped_27b["MTPLX_NAX_VERIFY_MIN_ROWS"] == "2"
+    assert stamped_27b["MTPLX_NAX_VERIFY_MAX_ROWS"] == "16"
+    assert stamped_27b["MTPLX_SMODE_Q4_VERIFY_PACKS"] == "0"
+    assert stamped_27b["MTPLX_BLOCK_DRAFTER_COMPACT_HEAD"] == "1"
+    assert stamped_27b["MTPLX_BLOCK_DRAFTER_PREFILL_CAPTURE_SKIP"] == "0"
+    assert "MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX" not in stamped_27b
+    assert family_settings.ENV_SMODE_DENSE_W4A8 not in stamped_27b
+
+    monkeypatch.setattr(
+        openai_mod, "_resolve_server_compute_mode", lambda _a: ComputeMode.LOSSLESS
+    )
+    stamped_27b_lossless = openai_mod._served_family_env_stamp(args_smode)
+    assert "MTPLX_SMODE_Q4_VERIFY_PACKS" not in stamped_27b_lossless
+    assert "MTPLX_BLOCK_DRAFTER_PREFILL_CAPTURE_SKIP" not in stamped_27b_lossless
 
 
 # ---------------------------------------------------------------------------
@@ -1012,3 +1050,128 @@ def test_n4_mtp_prewarm_skips_using_default_lossless_block_drafter_state(
     monkeypatch.setattr(serve_loop, "resolve_block_drafter_path", lambda _p: drafter)
     result = srv._prewarm_qwen4_draft_for_state(state)
     assert result == {"ran": False, "reason": "block_drafter_active"}
+
+
+# ---------------------------------------------------------------------------
+# Block 6: Headliner Defaults Surgical Fixes (P0-2/3/4/6 + P1-3/6/7 + CLI tidy)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_3_flash_next_optimized_quality_in_turbo_defaults() -> None:
+    from mtplx.profiles import FLASH_NEXT_OPTIMIZED_QUALITY_PUBLIC_MODEL_ID
+
+    assert FLASH_NEXT_OPTIMIZED_QUALITY_PUBLIC_MODEL_ID in public_cmd._TURBO_DEFAULT_PUBLIC_MODEL_IDS
+
+
+def test_p1_6_inkling_replay_sites_pass_settle_copies_true(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mtplx.models.inkling.dflash2 import fast_verify as ink_fv, model as ink_d2_model
+    from mtplx.models.inkling.fast import engine_site as ink_eng_site
+
+    calls: list[dict[str, Any]] = []
+
+    def fake_site_for(rt, attr, name, **kwargs):
+        calls.append({"attr": attr, "name": name, "settle_copies": kwargs.get("settle_copies")})
+        return SimpleNamespace(
+            name=name,
+            settle_copies=kwargs.get("settle_copies"),
+            pin_before_each_recording=lambda _fn: None,
+        )
+
+    monkeypatch.setattr(sites, "site_for", fake_site_for)
+
+    class _FakeDrafter:
+        pass
+
+    rt_fv = SimpleNamespace(model=SimpleNamespace(capture_ids=(5, 23, 41, 48)))
+    s_fv = ink_fv.site(rt_fv)
+    drafter = _FakeDrafter()
+    s_d2 = ink_d2_model.draft_site(drafter)
+    rt_step = SimpleNamespace()
+    s_step = ink_eng_site.site(rt_step)
+
+    assert s_fv.settle_copies is True
+    assert s_d2.settle_copies is True
+    assert s_step.settle_copies is True
+    assert [c["settle_copies"] for c in calls] == [True, True, True]
+
+
+def test_p1_7_gemma4_default_draft_depth_is_two() -> None:
+    assert public_cmd._gemma4_pair_draft_block_size({}) == 2
+    desc = descriptors.descriptor_for_backend_id("gemma4_assistant")
+    assert desc.draft_semantics.default == 2
+
+
+def test_p0_4_adaptive_4_8_drops_to_m4_on_low_accept_prose_and_keeps_m8_on_coding() -> None:
+    import inspect
+    from mtplx.block_draft import depth as bd_depth
+
+    assert bd_depth.DEFAULT_PER_ROW_MS == pytest.approx(0.85)
+    assert bd_depth.SETTLE_CYCLES == 6
+    assert bd_depth.MIN_DWELL_ROUNDS == 8
+    assert bd_depth.MIN_PROBE_SAMPLES == 2
+    assert "0.90" in inspect.getsource(serve_loop.generate_block_draft)
+
+    # Low-accept prose: with measured M=4 (13.3ms) vs M=8 (16.7ms) and ~1.5 accepted/rd,
+    # controller drops to M=4 right after MIN_DWELL_ROUNDS=8 rounds.
+    shared_prose = bd_depth.SharedDepthStats(base_m4_ms=16.0, per_row_ms=0.90, greedy=False)
+    ctrl_prose = bd_depth.CausalDepthController(shared_prose, block_size=8, candidates=(4, 8))
+    w0, _ = ctrl_prose.choose_width(context_tokens=4096, remaining_tokens=512, now_ms=0.0)
+    assert w0 == 8
+    t = 100.0
+    for _ in range(10):
+        ctrl_prose.observe(
+            verify_width=8,
+            accepted=1,
+            round_ms=16.7,
+            context_tokens=4096,
+            record_cost=True,
+            now_ms=t,
+        )
+        t += 20.0
+    w_prose, _ = ctrl_prose.choose_width(context_tokens=4096, remaining_tokens=512, now_ms=t)
+    assert w_prose == 4
+
+    # High-accept coding: probes M=4 after SETTLE_CYCLES=6 / MIN_DWELL_ROUNDS=8,
+    # then stays on M=8 (is_probe=False) once M=4's real cost (15.2ms vs 18.9ms) is known.
+    shared_code = bd_depth.SharedDepthStats(base_m4_ms=16.0, per_row_ms=0.90, greedy=False)
+    for idx in range(bd_depth.MIN_PROBE_SAMPLES):
+        shared_code.costs.record(2, 4, 15.2, after_reject=False, now_ms=50.0 + idx * 10.0)
+        shared_code.costs.record(2, 8, 18.9, after_reject=False, now_ms=55.0 + idx * 10.0)
+    ctrl_code = bd_depth.CausalDepthController(shared_code, block_size=8, candidates=(4, 8))
+    t = 100.0
+    for _ in range(10):
+        ctrl_code.observe(
+            verify_width=8,
+            accepted=4,
+            round_ms=18.9,
+            context_tokens=26000,
+            record_cost=True,
+            now_ms=t,
+        )
+        t += 20.0
+    w_code, is_probe_code = ctrl_code.choose_width(
+        context_tokens=26000, remaining_tokens=512, now_ms=t
+    )
+    assert (w_code, is_probe_code) == (8, False)
+
+
+def test_cli_help_alignment_and_zero_em_dashes_in_start_and_serve_help() -> None:
+    pub_help = cli._format_public_help()
+    if "mtplx start claude-code" in pub_help:
+        start_line = next(ln for ln in pub_help.splitlines() if "mtplx start --fresh" in ln)
+        claude_line = next(ln for ln in pub_help.splitlines() if "mtplx start claude-code" in ln)
+        codex_line = next(ln for ln in pub_help.splitlines() if "mtplx start codex" in ln)
+        serve_line = next(ln for ln in pub_help.splitlines() if "mtplx serve --port 8000" in ln)
+        col = start_line.index("Re-run")
+        assert claude_line.index("Serve") == col
+        assert codex_line.index("Serve") == col
+        assert serve_line.index("API") == col
+
+    assert "\u2014" not in cli._format_start_help()
+    parser = cli.build_parser()
+    for sub_name in ("start", "serve"):
+        sub_actions = [a for a in parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict)]
+        sub_p = sub_actions[0].choices[sub_name]
+        assert "\u2014" not in sub_p.format_help()

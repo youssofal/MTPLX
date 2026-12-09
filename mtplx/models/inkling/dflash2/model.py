@@ -155,6 +155,7 @@ def draft_site(drafter: Any):
             names=_named_drafter_weights,
             output_names=_draft_output_name,
             fence_strided=False,
+            settle_copies=True,
             split=0,
         )
         ref = weakref.ref(drafter)

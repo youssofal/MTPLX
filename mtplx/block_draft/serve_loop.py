@@ -974,10 +974,12 @@ def load_or_cached_block_drafter(
     ``16``/``bf16`` keeps high precision). ``MTPLX_BLOCK_DRAFTER_GROUP_SIZE``
     overrides group size (``32``, ``64``, ``128``) when ``quant_group_size`` is
     omitted, and ``MTPLX_BLOCK_DRAFTER_H32=1`` (or ``hadamard_h32=True``) enables
-    block-Hadamard-32 pre-rotation for low-bit accuracy. Keeps full-vocabulary
-    drafter scoring by default and falls back to a full-vocabulary 4-bit
+    block-Hadamard-32 pre-rotation for low-bit accuracy. Reuses an attached
+    FR-Spec compact draft LM head by default when present (100% Class B
+    lossless target verify; disable via ``MTPLX_BLOCK_DRAFTER_COMPACT_HEAD=0``
+    or ``use_compact_head=False``), and falls back to a full-vocabulary 4-bit
     draft-only LM head copy when ``compact_head`` is unavailable and the target
-    LM head is 8-bit+ with >= 65,536 rows (100% lossless target verify).
+    LM head is 8-bit+ with >= 65,536 rows.
     """
 
     resolved = Path(path).expanduser().resolve()
@@ -998,7 +1000,7 @@ def load_or_cached_block_drafter(
     )
     text_model = _text_model_of(rt)
     if use_compact_head is None:
-        compact_flag = _env_flag(_COMPACT_HEAD_ENV, default=False)
+        compact_flag = _env_flag(_COMPACT_HEAD_ENV, default=True)
     else:
         compact_flag = bool(use_compact_head)
     has_frspec_attr = (
@@ -7635,7 +7637,7 @@ def generate_block_draft(
             block_size=int(spec.block_size),
             greedy=draft_sampler.greedy,
             base_m4_ms=DEFAULT_BASE_M4_MS if smode_session is not None else 16.0,
-            per_row_ms=DEFAULT_PER_ROW_MS if smode_session is not None else 0.55,
+            per_row_ms=DEFAULT_PER_ROW_MS if smode_session is not None else 0.90,
         )
         depth_ctrl = CausalDepthController(
             shared_stats,
@@ -7658,7 +7660,7 @@ def generate_block_draft(
         ema_width_sel = AcceptanceEmaWidthSelector(
             block_size=int(spec.block_size),
             base_m4_ms=DEFAULT_BASE_M4_MS if smode_session is not None else 16.0,
-            per_row_ms=DEFAULT_PER_ROW_MS if smode_session is not None else 0.55,
+            per_row_ms=DEFAULT_PER_ROW_MS if smode_session is not None else 0.90,
         )
     width_ema_key = ("smode" if smode_session is not None else "lossless", ctx_bucket)
     width_ema_store = getattr(rt, _WIDTH_EMA_ATTR, None)

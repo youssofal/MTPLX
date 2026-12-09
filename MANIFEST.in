@@ -3,10 +3,7 @@ include CHANGELOG.md
 recursive-include scripts *.py *.sh
 
 # Historical developer-only benchmark/profiling runs contain private checkout paths.
-prune scripts/ocspeed-20260703
-prune scripts/prodqa-20260703
 exclude scripts/streamscope_run.py
-exclude scripts/v3_rival_sheet.py
 exclude scripts/deepseek_v4_guard_window.py
 exclude scripts/deepseek_v4_moe_tail_arms.sh
 exclude scripts/deepseek_v4_moe_tail_gate.py

@@ -12227,6 +12227,28 @@ def _compute_stage_native_pcts(
     return pf_pct, dr_pct, vf_pct, overall
 
 
+def _is_flash_next_image_admitted(
+    *,
+    vision_splice: Any | None,
+    dense_mrope_request: Any | None,
+    dense_admitted: bool,
+    qwen4_fixed_m4_compiled_verify: bool,
+) -> bool:
+    """Return True when a request's image path is admitted to the draft program.
+
+    Text requests (``vision_splice is None``) are always admitted. Image
+    requests are admitted when either the dense M-RoPE route or Qwen4 /
+    Flash-Next fixed-M4 compiled verify owns post-prefill decode positions.
+    """
+
+    if vision_splice is None:
+        return True
+    return bool(
+        (dense_mrope_request is not None and dense_admitted)
+        or qwen4_fixed_m4_compiled_verify
+    )
+
+
 _FALLBACK_LOGGER = logging.getLogger(__name__)
 _SPECULATION_MODES = frozenset({"auto", "mtp", "block-drafter", "off"})
 
@@ -20011,10 +20033,11 @@ def generate_mtpk(
             # image_request_not_dense on an admitted Qwen4/Flash-Next image turn.
             (
                 "image_request_not_dense",
-                vision_splice is not None
-                and not (
-                    (_dense_mrope_request is not None and _dense_admitted)
-                    or qwen4_fixed_m4_compiled_verify
+                not _is_flash_next_image_admitted(
+                    vision_splice=vision_splice,
+                    dense_mrope_request=_dense_mrope_request,
+                    dense_admitted=bool(_dense_admitted),
+                    qwen4_fixed_m4_compiled_verify=bool(qwen4_fixed_m4_compiled_verify),
                 ),
             ),
             ("draft_margin_threshold", draft_margin_threshold is not None),

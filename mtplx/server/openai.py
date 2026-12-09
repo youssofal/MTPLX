@@ -1652,23 +1652,34 @@ def _server_runtime_env_overrides(
             if pack_attn in {"hc-q8", "hc-q4"}:
                 overrides.pop("MTPLX_ATTENTION_QUANT", None)
 
-    from mtplx.profiles import normalize_ngram_table_mode as _normalize_ngram_table
+    from mtplx.profiles import (
+        default_ngram_table_auto_promotes_high_ram as _ngram_auto_promotes_high_ram,
+        normalize_ngram_table_mode as _normalize_ngram_table,
+    )
 
-    # The table streams from SSD by default. RAM and auto are asked for by
-    # name, so they always apply; the default yields to an operator's own
-    # MTPLX_PLE_GPU, and a typed ``--ngram-table ssd`` does not. A namespace
-    # built without the flag (never by ``parse_args``) states nothing.
+    # The table streams from SSD by default on 8-128 GiB Macs. RAM and auto
+    # are asked for by name, so they always apply; the default yields to an
+    # operator's own MTPLX_PLE_GPU, and a typed ``--ngram-table ssd`` does not.
+    # On 192 GiB+ Studio/Ultra Macs, an unforced default promotes to ``auto``
+    # so RAM-resident n-gram pinning + 1-CB fused rounds engage automatically.
+    # A namespace built without the flag (never by ``parse_args``) states nothing.
     raw_ngram_table = getattr(args, "ngram_table", None)
     ngram_table = _normalize_ngram_table(raw_ngram_table)
+    explicit_ngram_flag = "ngram-table" in (getattr(args, "_cli_flags", None) or ())
     if ngram_table == "gpu":
         overrides["MTPLX_PLE_GPU"] = "1"
     elif ngram_table == "auto":
         overrides["MTPLX_PLE_GPU"] = "auto"
-    elif raw_ngram_table is not None and (
-        "ngram-table" in (getattr(args, "_cli_flags", None) or ())
-        or not str(os.environ.get("MTPLX_PLE_GPU") or "").strip()
-    ):
-        overrides["MTPLX_PLE_GPU"] = "0"
+    elif raw_ngram_table is not None:
+        if explicit_ngram_flag:
+            overrides["MTPLX_PLE_GPU"] = "0"
+        elif not str(os.environ.get("MTPLX_PLE_GPU") or "").strip():
+            if _ngram_auto_promotes_high_ram(
+                memory_budget=getattr(args, "memory_budget", None)
+            ):
+                overrides["MTPLX_PLE_GPU"] = "auto"
+            else:
+                overrides["MTPLX_PLE_GPU"] = "0"
     return overrides
 
 
@@ -1778,28 +1789,28 @@ def _served_family_env_stamp(args: argparse.Namespace) -> dict[str, str]:
                     "MTPLX_FRSPEC_PACK_BITS",
                 ):
                     stamp.pop(key, None)
-            try:
-                from mtplx.engine.contracts import ComputeMode
+        try:
+            from mtplx.engine.contracts import ComputeMode
 
-                mode = _resolve_server_compute_mode(args)
-                attn_quant = resolved_attn_quant
-                if mode == ComputeMode.LOSSLESS and attn_quant in {"auto", "exact"}:
-                    # Keep default lossless strictly exact: never stamp HC_VERIFY_Q8/Q4.
+            mode = _resolve_server_compute_mode(args)
+            attn_quant = resolved_attn_quant
+            if mode == ComputeMode.LOSSLESS and attn_quant in {"auto", "exact"}:
+                # Keep default lossless strictly exact: never stamp HC_VERIFY_Q8/Q4.
+                stamp.pop("MTPLX_QWEN4_HC_VERIFY_Q8", None)
+                stamp.pop("MTPLX_QWEN4_HC_VERIFY_Q4", None)
+                stamp.pop("MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE", None)
+            elif mode in {ComputeMode.SMODE_STANDARD, ComputeMode.SMODE_EXTREME}:
+                smode_stamp = smode_env_stamp(
+                    family,
+                    compute_mode=mode,
+                    capabilities=capabilities,
+                    attention_quant=attn_quant,
+                )
+                if smode_stamp.get("MTPLX_QWEN4_HC_VERIFY_Q4") == "1":
                     stamp.pop("MTPLX_QWEN4_HC_VERIFY_Q8", None)
-                    stamp.pop("MTPLX_QWEN4_HC_VERIFY_Q4", None)
-                    stamp.pop("MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE", None)
-                elif mode in {ComputeMode.SMODE_STANDARD, ComputeMode.SMODE_EXTREME}:
-                    smode_stamp = smode_env_stamp(
-                        family,
-                        compute_mode=mode,
-                        capabilities=capabilities,
-                        attention_quant=attn_quant,
-                    )
-                    if smode_stamp.get("MTPLX_QWEN4_HC_VERIFY_Q4") == "1":
-                        stamp.pop("MTPLX_QWEN4_HC_VERIFY_Q8", None)
-                    stamp.update(smode_stamp)
-            except Exception:
-                pass
+                stamp.update(smode_stamp)
+        except Exception:
+            pass
         return stamp
     except Exception:
         return {}

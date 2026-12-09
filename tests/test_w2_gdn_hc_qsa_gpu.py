@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Wave 2-3 Live Metal GPU Verification Suite (GDN Tree + HC 2-Launch + QSA + Segmented PLE).
 
-Run under the Law 5 GPU lock:
-    PYTHONPATH=. python3 /Users/youssof/Projects/MTPLX-release/mtplx/outputs/v3-plan-20261203/run_with_gpu_lock.py \
-        /Users/youssof/Projects/MTPLX-release/mtplx/.venv/bin/python -m pytest -v tests/test_w2_gdn_hc_qsa_gpu.py
+Run:
+    PYTHONPATH=. pytest -v tests/test_w2_gdn_hc_qsa_gpu.py
 
 All tests operate exclusively on synthetic tensors and tiny synthetic models
 (never loading multi-GB checkpoints).

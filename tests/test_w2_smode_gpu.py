@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Live M5 Max Metal GPU Verification & Provisional Long-Context Benchmark Suite for W2-7 S-Mode.
 
-Run strictly under the Law-5 GPU lock:
-  python3 /Users/youssof/Projects/MTPLX-release/mtplx/outputs/v3-plan-20261203/run_with_gpu_lock.py \
-      pytest -v -s tests/test_w2_smode_gpu.py
+Run:
+  PYTHONPATH=. pytest -v -s tests/test_w2_smode_gpu.py
 """
 
 from __future__ import annotations
@@ -44,14 +43,6 @@ from mtplx.smode import (
     smode_bytes_allocated,
     smode_pipelines_built,
     smode_telemetry_snapshot,
-)
-from mtplx.smode.compare_runner import (
-    ArmOutcome,
-    ConcurrentArmError,
-    format_compare_receipt_markdown,
-    run_paired_kv_compare,
-    run_paired_qsa_compare,
-    run_sequential_compare,
 )
 from mtplx.smode.gdn_state_dv import (
     dequantize_gdn_state_dv,
@@ -934,156 +925,7 @@ def test_gpu_gdn_dv_axis_beats_naive_dk_axis_and_nan_isolation(
 
 
 # ===========================================================================
-# 6. Sequential Paired --compare-s-mode Harness & Provisional GPU Benchmarks
-# ===========================================================================
-
-
-def test_compare_runner_enforces_strict_sequential_law5() -> None:
-    """Verify compare_runner rejects concurrent arms (Law 5) and verifies zero-leak on Lossless."""
-    lo_prof = build_smode_profile(ComputeMode.LOSSLESS, model_type="qwen3_5")
-    sm_prof = build_smode_profile(ComputeMode.SMODE_STANDARD, model_type="qwen3_5")
-
-    order: list[str] = []
-
-    def _run_lo(_p: SModeProfile) -> ArmOutcome:
-        order.append("lossless_start")
-        # Attempting to start a nested arm concurrently MUST raise ConcurrentArmError!
-        with pytest.raises(ConcurrentArmError):
-            run_sequential_compare(
-                workload_name="nested_illegal",
-                context_tokens=1024,
-                lossless_profile=lo_prof,
-                smode_profile=sm_prof,
-                run_lossless_arm=lambda _: ArmOutcome(1, 1, 1, 1, 1, 1),
-                run_smode_arm=lambda _: ArmOutcome(1, 1, 1, 1, 1, 1),
-            )
-        order.append("lossless_end")
-        return ArmOutcome(
-            tok_per_s=100.0, ttft_ms=10.0, step_us=10000.0,
-            peak_memory_bytes=1024, kv_or_state_bytes=1024, effective_gb_s=200.0,
-            logits=np.array([[1.0, 2.0, 0.5]], dtype=np.float32),
-        )
-
-    def _run_sm(_p: SModeProfile) -> ArmOutcome:
-        order.append("smode_start")
-        order.append("smode_end")
-        return ArmOutcome(
-            tok_per_s=180.0, ttft_ms=8.0, step_us=5555.0,
-            peak_memory_bytes=512, kv_or_state_bytes=512, effective_gb_s=360.0,
-            logits=np.array([[1.01, 1.99, 0.50]], dtype=np.float32),
-        )
-
-    receipt = run_sequential_compare(
-        workload_name="seq_guard_test",
-        context_tokens=4096,
-        lossless_profile=lo_prof,
-        smode_profile=sm_prof,
-        run_lossless_arm=_run_lo,
-        run_smode_arm=_run_sm,
-    )
-    assert order == ["lossless_start", "lossless_end", "smode_start", "smode_end"]
-    assert receipt.sequential_verified
-    assert receipt.zero_leak_verified
-    assert receipt.provisional
-    assert receipt.lossless_arm.profile_digest != receipt.smode_arm.profile_digest
-    assert receipt.tok_s_speedup == pytest.approx(1.8, rel=1e-3)
-    assert receipt.memory_reduction_ratio == pytest.approx(2.0, rel=1e-3)
-    assert receipt.kl_divergence_mean < 1e-3
-    assert "PROVISIONAL" in format_compare_receipt_markdown([receipt])
-
-
-def test_provisional_m5_max_gpu_long_context_microbenchmark_32k_64k_128k() -> None:
-    """PROVISIONAL M5 Max GPU long-context microbenchmark (32K, 64K, 128K KV & QSA).
-
-    Clearly labeled PROVISIONAL per Law 5/6 (run during interactive session without
-    overnight max-fan thermal calibration). Uses real Metal GPU execution on M5 Max.
-    """
-    receipts = []
-
-    # 1. Tiered Rotated KV Attention (rot_int8 Standard & rot_k5v4 Extreme) vs BF16 SDPA
-    #    Geometry representative of Qwen 35B/27B full-KV layer: Hq=16, Hkv=4, D=128, tail=256.
-    for kv_len in (32768, 65536, 131072):
-        rec_i8 = run_paired_kv_compare(
-            kv_len=kv_len,
-            num_q_heads=16,
-            num_kv_heads=4,
-            head_dim=128,
-            tail_tokens=256,
-            smode_mode=ComputeMode.SMODE_STANDARD,
-            warmup_iters=6,
-            timed_iters=32,
-            provisional=True,
-        )
-        assert rec_i8.zero_leak_verified and rec_i8.sequential_verified
-        assert rec_i8.memory_reduction_ratio > 1.85
-        assert rec_i8.kl_divergence_mean < 1e-2
-        receipts.append(rec_i8)
-        _clear_mlx_cache()
-
-        rec_k5 = run_paired_kv_compare(
-            kv_len=kv_len,
-            num_q_heads=16,
-            num_kv_heads=4,
-            head_dim=128,
-            tail_tokens=256,
-            smode_mode=ComputeMode.SMODE_EXTREME,
-            warmup_iters=6,
-            timed_iters=32,
-            provisional=True,
-        )
-        assert rec_k5.zero_leak_verified and rec_k5.sequential_verified
-        assert rec_k5.memory_reduction_ratio > 2.6
-        assert rec_k5.kl_divergence_mean < 2e-2
-        receipts.append(rec_k5)
-        _clear_mlx_cache()
-
-    # 2. QSA INT8 Rotated Pooled-Key Indexer vs FP32 QSA Scorer at 32K, 64K, 128K blocks
-    #    Flash-Next (4x128) & Qwen4 Dense (16x256).
-    for n_blocks in (32768, 65536, 131072):
-        rec_qsa_fn = run_paired_qsa_compare(
-            num_pooled_blocks=n_blocks,
-            num_heads=4,
-            head_dim=128,
-            q_rows=1,
-            topk=512,
-            model_type="qwen4_exp",
-            warmup_iters=8,
-            timed_iters=64,
-            provisional=True,
-        )
-        assert rec_qsa_fn.zero_leak_verified and rec_qsa_fn.sequential_verified
-        assert rec_qsa_fn.memory_reduction_ratio > 3.7
-        assert rec_qsa_fn.topk_overlap is not None and rec_qsa_fn.topk_overlap > 0.95
-        assert rec_qsa_fn.kl_divergence_mean < 1e-3
-        receipts.append(rec_qsa_fn)
-        _clear_mlx_cache()
-
-    rec_qsa_dense = run_paired_qsa_compare(
-        num_pooled_blocks=65536,
-        num_heads=16,
-        head_dim=256,
-        q_rows=1,
-        topk=512,
-        model_type="qwen4",
-        warmup_iters=8,
-        timed_iters=64,
-        provisional=True,
-    )
-    assert rec_qsa_dense.zero_leak_verified and rec_qsa_dense.sequential_verified
-    assert rec_qsa_dense.memory_reduction_ratio > 3.7
-    assert rec_qsa_dense.topk_overlap is not None and rec_qsa_dense.topk_overlap > 0.95
-    assert rec_qsa_dense.kl_divergence_mean < 1e-3
-    receipts.append(rec_qsa_dense)
-    _clear_mlx_cache()
-
-    table = format_compare_receipt_markdown(receipts)
-    print("\n\n=== PROVISIONAL M5 Max GPU Long-Context S-Mode Benchmark Table ===")
-    print(table)
-    print("==================================================================\n")
-
-
-# ===========================================================================
-# 7. Static Clean-Room & Metal Guard Verification for mtplx/smode/
+# 6. Static Clean-Room & Metal Guard Verification for mtplx/smode/
 # ===========================================================================
 
 
@@ -1097,7 +939,6 @@ def test_smode_package_static_hardware_and_cleanroom_invariants() -> None:
         "qsa_index_rot8.py",
         "prefill_w4a8.py",
         "gdn_state_dv.py",
-        "compare_runner.py",
     }
     actual_files = {p.name for p in smode_dir.glob("*.py")}
     assert actual_files == expected_files, f"Unexpected smode files: {actual_files}"

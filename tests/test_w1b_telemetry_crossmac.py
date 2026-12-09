@@ -860,12 +860,13 @@ def test_inspect_fails_closed_on_zero_vision_pack_unless_forced(
 
 
 # ---------------------------------------------------------------------------
-# 7. Local version bump 2.13.3 -> 3.0.0
+# 7. Version single-source consistency (mtplx.version vs pyproject.toml)
 # ---------------------------------------------------------------------------
 
 
-def test_version_bumped_to_3_0_0() -> None:
-    assert mtplx_version.__version__ == "3.0.0"
-    assert mtplx_version.DISPLAY_VERSION == "3.0.0"
+def test_version_matches_pyproject_and_display_version() -> None:
+    expected = mtplx_version.__version__
+    assert expected and expected.count(".") >= 2
+    assert mtplx_version.DISPLAY_VERSION == expected
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "3.0.0"
+    assert pyproject["project"]["version"] == expected

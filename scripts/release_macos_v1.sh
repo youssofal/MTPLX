@@ -117,7 +117,7 @@ if [[ ! -x "$ROOT/.venv/bin/python" ]]; then
   exit 1
 fi
 echo "Release gate: pytest"
-(cd "$ROOT" && MTPLX_THERMALFORGE_FORBID_LIVE=1 "$ROOT/.venv/bin/python" -m pytest -q)
+(cd "$ROOT" && MTPLX_THERMALFORGE_FORBID_LIVE=1 "$ROOT/.venv/bin/python" -m pytest -q -rs)
 echo "Release gate: swift test"
 (cd "$APP_ROOT" && MTPLX_THERMALFORGE_FORBID_LIVE=1 swift test)
 

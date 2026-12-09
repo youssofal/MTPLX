@@ -130,8 +130,11 @@ def _gdn_commit_path_reference_np(
 
 def test_v3_abi_layout_and_backward_compat_exports():
     mod = _mod()
+    expected_version = (
+        Path(__file__).resolve().parents[2] / "native" / "VERSION"
+    ).read_text(encoding="utf-8").strip()
     assert mod.NATIVE_API == 2
-    assert mod.__version__ == "0.7.0"
+    assert mod.__version__ == expected_version
     assert mod.SUPPORTS_V3_ROUND_ENGINE is True
     assert mod.SUPPORTS_V3_METAL_REGISTRY is True
     assert mod.SUPPORTS_V3_TREE_COMMIT is True

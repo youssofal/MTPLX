@@ -873,7 +873,7 @@ def test_causal_depth_controller_buckets_free_label_and_probing(monkeypatch) -> 
     assert context_bucket(262144) == 3
 
     assert default_depth_candidates(8, fused_round=True) == (4, 8)
-    assert default_depth_candidates(8, fused_round=False) == (4, 6, 8)
+    assert default_depth_candidates(8, fused_round=False) == (4, 8)
     assert default_depth_candidates(16, fused_round=True) == (4, 6, 8, 12, 16)
     assert default_depth_candidates(16, fused_round=False) == tuple(range(4, 17))
 

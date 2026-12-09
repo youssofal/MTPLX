@@ -39,6 +39,7 @@ import gc
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -76,22 +77,42 @@ from mtplx.vision import load_vision_tower, vision_spec_for_model_dir
 from mtplx.vision.processing import decode_image, image_pad_token_count, preprocess_images
 from mtplx.vision.splice import VisionSplice
 
-PACK_4B = Path("/Users/youssof/.mtplx/models/Youssofal--Qwen3.5-4B-MTPLX-Optimized-Speed")
-STAGED_4B_VISION = Path(
-    "/Volumes/ExternalSSD/MTPLX-models-offload-20261124/hf-staging/Qwen3.5-4B-MTPLX-Optimized-Speed"
+def _resolve_pack_path(env_var: str, default_name: str) -> Path:
+    override = os.environ.get(env_var, "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".mtplx" / "models" / default_name
+
+
+_LIVE_E2E_GPU_ENABLED = os.environ.get("MTPLX_RUN_LIVE_E2E_GPU") == "1"
+PACK_4B = _resolve_pack_path(
+    "MTPLX_TEST_4B_MODEL_PATH",
+    "Youssofal--Qwen3.5-4B-MTPLX-Optimized-Speed",
 )
-PACK_27B = Path("/Users/youssof/.mtplx/models/Youssofal--Qwen3.8-27B-MTPLX-Optimized-Speed")
-PACK_INKLING = Path("/Users/youssof/.mtplx/models/Youssofal--Inkling-2-Mini-MTPLX-Optimized-Speed")
+STAGED_4B_VISION = (
+    Path(os.environ["MTPLX_TEST_4B_VISION_PATH"]).expanduser()
+    if os.environ.get("MTPLX_TEST_4B_VISION_PATH", "").strip()
+    else PACK_4B
+)
+PACK_27B = _resolve_pack_path(
+    "MTPLX_TEST_27B_MODEL_PATH",
+    "Youssofal--Qwen3.8-27B-MTPLX-Optimized-Speed",
+)
+PACK_INKLING = _resolve_pack_path(
+    "MTPLX_TEST_INKLING_MODEL_PATH",
+    "Youssofal--Inkling-2-Mini-MTPLX-Optimized-Speed",
+)
 
 
 def _require_gpu() -> None:
+    if not _LIVE_E2E_GPU_ENABLED:
+        pytest.skip("Real-weight live GPU E2E tests require explicit MTPLX_RUN_LIVE_E2E_GPU=1")
     if not (mx.metal.is_available() and mx.default_device() == mx.gpu):
         pytest.skip("Metal GPU required for W3A-3 live GPU tests")
 
 
-def _unload_gpu(*objs: Any) -> None:
-    for obj in objs:
-        del obj
+def _release_gpu_memory() -> None:
+    """Law 5: reclaim Metal buffers AFTER the caller clears its runtime references."""
     gc.collect()
     try:
         mx.synchronize()
@@ -745,7 +766,9 @@ def test_real_qwen35_4b_gpu_v3_wiring_and_vision_fast_lane(monkeypatch: pytest.M
     finally:
         if rt is not None:
             uninstall_v3_dense_wiring(rt)
-        _unload_gpu(vision_tower, rt)
+        vision_tower = None
+        rt = None
+        _release_gpu_memory()
 
 
 # ---------------------------------------------------------------------------
@@ -1050,7 +1073,9 @@ def test_real_qwen38_27b_gpu_v3_wiring_vision_and_smode_parity() -> None:
     finally:
         if rt is not None:
             uninstall_v3_dense_wiring(rt)
-        _unload_gpu(vision_tower, rt)
+        vision_tower = None
+        rt = None
+        _release_gpu_memory()
 
 
 # ---------------------------------------------------------------------------
@@ -1231,4 +1256,5 @@ def test_real_inkling2_mini_gpu_v3_toggles_grammar_and_vision(
             f"vision_emb_shape={tuple(int(d) for d in vis_emb.shape)} (provisional)"
         )
     finally:
-        _unload_gpu(rt)
+        rt = None
+        _release_gpu_memory()

@@ -12,6 +12,7 @@ import asyncio
 from concurrent.futures import Future
 import contextvars
 import os
+from pathlib import Path
 import queue as queue_mod
 import sys
 import threading
@@ -835,12 +836,15 @@ def test_health_telemetry_schema_null_at_zero_and_min_draft_verify(
     for var in ("MTPLX_QWEN4_HC_VERIFY_Q8", "MTPLX_QWEN4_HC_VERIFY_Q4", "MTPLX_BLOCK_DRAFTER", "MTPLX_PLE_GPU"):
         monkeypatch.delenv(var, raising=False)
 
+    native_version = (
+        Path(__file__).resolve().parents[1] / "native" / "VERSION"
+    ).read_text(encoding="utf-8").strip()
     monkeypatch.setattr(
         openai_mod,
         "_native_engine_status_fields",
         lambda: {
             "native_engine_active": True,
-            "native_engine_version": "0.7.0",
+            "native_engine_version": native_version,
             "native_engine_api": 2,
             "native_engine_reason": "",
         },
@@ -869,13 +873,17 @@ def test_health_telemetry_schema_null_at_zero_and_min_draft_verify(
         "qwen3_5_moe",
         "qwen3_5",
     }
-    assert h0["smode_runtime"] == {
+    expected_smode_rt = {
         "mode": "lossless",
         "speculation_active": "mtp",
         "attention_quant_active": "exact",
         "kv_quant_active": "off",
         "ngram_table_active": "ssd",
     }
+    actual_smode_rt = dict(h0["smode_runtime"])
+    if "block_drafter_unavailable_reason" in actual_smode_rt:
+        assert actual_smode_rt.pop("block_drafter_unavailable_reason") == "drafter_not_installed"
+    assert actual_smode_rt == expected_smode_rt
     assert "mtplx.smode" not in sys.modules
 
     # Draft 0/10, Verify 10/10 -> native_round_pct MUST be 0.0 (not 100.0!).

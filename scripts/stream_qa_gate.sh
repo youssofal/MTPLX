@@ -47,12 +47,18 @@ import sys
 
 root = pathlib.Path(sys.argv[1])
 failures = []
-for card_path in sorted(root.glob("*/scorecard.json")):
+cards = sorted(root.glob("*/scorecard.json"))
+if not cards:
+    failures.append(f"no scorecard.json files found under {root}")
+for card_path in cards:
     card = json.loads(card_path.read_text())
     client = card.get("client") or {}
     bar = client.get("ship_bar") or {}
     gaps = client.get("emit_gap_ms") or {}
-    arm = card.get("arm")
+    arm = card.get("arm") or card_path.parent.name
+    content_emits = client.get("content_emits")
+    if not isinstance(content_emits, (int, float)) or content_emits <= 0:
+        failures.append(f"{arm}: content_emits={content_emits!r} <= 0 (empty stream)")
     # Calibrated on the first full quiet runs (2026-08-19, v2.9 RC):
     # a clean battery still shows at most one isolated 150-250ms gap per
     # arm (warm-up first rounds, or a single skipped content round with
@@ -60,8 +66,11 @@ for card_path in sorted(root.glob("*/scorecard.json")):
     # and never measured. The bar that separates a healthy battery from
     # the 2.8.3 lumping: no gap may reach 250ms, and 150-250ms gaps may
     # happen at most once per arm.
-    if (gaps.get("max") or 0) > 250:
-        failures.append(f"{arm}: max emit gap {gaps.get('max')}ms > 250ms")
+    max_gap = gaps.get("max")
+    if max_gap is None:
+        failures.append(f"{arm}: missing emit_gap_ms.max")
+    elif max_gap > 250:
+        failures.append(f"{arm}: max emit gap {max_gap}ms > 250ms")
     if bar.get("stalls_over_150ms", 1) > 1:
         failures.append(f"{arm}: {bar.get('stalls_over_150ms')} gaps >150ms (allowed: 1)")
     if bar.get("emit_gap_p95_ok") is False:

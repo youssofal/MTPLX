@@ -6061,7 +6061,7 @@ def test_mtp_batch_cancellation_metric_matches_finalize_ownership(
 
     openai._record_stream_cancellation_metric(
         state,
-        response_id="chatcmpl_mtp_cancel",
+        response_id=f"chatcmpl_mtp_cancel_{owner_admitted}",
         session_id=None,
         prompt_tokens=100,
         streamed_completion_tokens=1,
@@ -7583,7 +7583,7 @@ def test_streaming_long_content_first_write_survives_hidden_tool_guard(monkeypat
     text = (
         "<tool_call>\n<function=write>\n"
         f"<parameter=content>\n{long_content}\n</parameter>\n"
-        "<parameter=filePath>\n/Users/youssof/Documents/Flappy Bird 3D optimization/index.html\n</parameter>\n"
+        "<parameter=filePath>\n/Users/example/Documents/Flappy Bird 3D optimization/index.html\n</parameter>\n"
         "</function>\n</tool_call>"
     )
     monkeypatch.setattr(openai, "_run_generation", _fake_streaming_generation(text))
@@ -8330,11 +8330,11 @@ def test_agent_transcript_canonicalization_compacts_current_large_glob_output(le
         },
     }
     lines = [
-        "/Users/youssof/Documents/bow masters 3d/src/game/Arrow.ts",
-        "/Users/youssof/Documents/bow masters 3d/src/game/ObstacleManager.ts",
+        "/Users/example/Documents/bow masters 3d/src/game/Arrow.ts",
+        "/Users/example/Documents/bow masters 3d/src/game/ObstacleManager.ts",
     ]
     lines.extend(
-        f"/Users/youssof/Documents/bow masters 3d/node_modules/pkg_{index}/index.d.ts"
+        f"/Users/example/Documents/bow masters 3d/node_modules/pkg_{index}/index.d.ts"
         for index in range(900)
     )
     large_output = "\n".join(lines)
@@ -8361,7 +8361,7 @@ def test_agent_transcript_canonicalization_compacts_current_large_glob_output(le
     assert "read_hint_count=2" in compacted
     assert "<next_read_hints>" in compacted
     assert (
-        'filePath="/Users/youssof/Documents/bow masters 3d/src/game/Arrow.ts"'
+        'filePath="/Users/example/Documents/bow masters 3d/src/game/Arrow.ts"'
         in compacted
     )
     assert "Avoid broad list/glob/grep repeats" in compacted
@@ -8390,7 +8390,7 @@ def test_agent_transcript_canonicalization_adds_read_ranges_for_build_output(leg
             "> bowmasters@1.0.0 typecheck",
             "src/game/ObstacleManager.ts:240:13 - error TS2322: Type 'string' is not assignable to type 'number'.",
             "src/game/HUD.ts(88,5): warning TS6133: 'power' is declared but never read.",
-            'File "/Users/youssof/Documents/bow masters 3d/scripts/check.py", line 42, in <module>',
+            'File "/Users/example/Documents/bow masters 3d/scripts/check.py", line 42, in <module>',
             "Traceback (most recent call last):",
         ]
         + [
@@ -8423,7 +8423,7 @@ def test_agent_transcript_canonicalization_adds_read_ranges_for_build_output(leg
     assert 'filePath="src/game/ObstacleManager.ts" start="220" end="273"' in compacted
     assert 'filePath="src/game/HUD.ts" start="68" end="108"' in compacted
     assert (
-        'filePath="/Users/youssof/Documents/bow masters 3d/scripts/check.py" start="22" end="62"'
+        'filePath="/Users/example/Documents/bow masters 3d/scripts/check.py" start="22" end="62"'
         in compacted
     )
     assert "Do not rerun the broad tool command unchanged" in compacted

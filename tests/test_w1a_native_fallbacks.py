@@ -733,23 +733,56 @@ def test_block_draft_serve_loop_keeps_ring_and_inter_round_taps_in_ring_dtype() 
 
 
 def test_flash_next_vision_not_declined_as_image_request_not_dense() -> None:
-    src = inspect.getsource(gen.generate_mtpk)
-    assert "(_dense_mrope_request is not None and _dense_admitted)" in src
-    assert "or qwen4_fixed_m4_compiled_verify" in src
-    # Verify exact boolean contract:
-    def _is_blocked(vision_splice, dense_req, dense_adm, qwen4_m4):
-        return vision_splice is not None and not (
-            (dense_req is not None and dense_adm) or qwen4_m4
+    # Admitted Flash-Next / Qwen4 fixed-M4 image request: admitted (not blocked).
+    assert (
+        gen._is_flash_next_image_admitted(
+            vision_splice=object(),
+            dense_mrope_request=None,
+            dense_admitted=False,
+            qwen4_fixed_m4_compiled_verify=True,
         )
-
-    # Admitted Flash-Next / Qwen4 image request: NOT blocked!
-    assert _is_blocked(object(), None, False, True) is False
-    # Admitted dense image request: NOT blocked!
-    assert _is_blocked(object(), object(), True, False) is False
-    # Unadmitted non-dense image request: still blocked!
-    assert _is_blocked(object(), None, False, False) is True
-    # Text request: never blocked!
-    assert _is_blocked(None, None, False, False) is False
+        is True
+    )
+    # Admitted dense M-RoPE image request: admitted (not blocked).
+    assert (
+        gen._is_flash_next_image_admitted(
+            vision_splice=object(),
+            dense_mrope_request=object(),
+            dense_admitted=True,
+            qwen4_fixed_m4_compiled_verify=False,
+        )
+        is True
+    )
+    # Dense M-RoPE request object present but dense_admitted=False without Qwen4 M4: rejected.
+    assert (
+        gen._is_flash_next_image_admitted(
+            vision_splice=object(),
+            dense_mrope_request=object(),
+            dense_admitted=False,
+            qwen4_fixed_m4_compiled_verify=False,
+        )
+        is False
+    )
+    # Unadmitted non-dense image request: rejected.
+    assert (
+        gen._is_flash_next_image_admitted(
+            vision_splice=object(),
+            dense_mrope_request=None,
+            dense_admitted=False,
+            qwen4_fixed_m4_compiled_verify=False,
+        )
+        is False
+    )
+    # Text-only request (no vision_splice): always admitted.
+    assert (
+        gen._is_flash_next_image_admitted(
+            vision_splice=None,
+            dense_mrope_request=None,
+            dense_admitted=False,
+            qwen4_fixed_m4_compiled_verify=False,
+        )
+        is True
+    )
 
 
 # ---------------------------------------------------------------------------

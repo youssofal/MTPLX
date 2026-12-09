@@ -1,7 +1,8 @@
-"""CPU-only verification of the NATIVE_API=2 / 0.7.0 contract and loud engine-off state."""
+"""CPU-only verification of the NATIVE_API=2 contract and loud engine-off state."""
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,6 +12,9 @@ from fastapi.testclient import TestClient
 
 from mtplx.engine import coverage, runtime
 from mtplx.server import inkling_streams, openai
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_NATIVE_VERSION = (_REPO_ROOT / "native" / "VERSION").read_text(encoding="utf-8").strip()
 
 
 def _complete_fake_module(**overrides):
@@ -22,7 +26,7 @@ def _complete_fake_module(**overrides):
 
     attrs = {
         "NATIVE_API": runtime.NATIVE_API,
-        "__version__": "0.7.0",
+        "__version__": _NATIVE_VERSION,
         "BUILT_AGAINST_MLX": mx.__version__,
         "self_check": lambda: "",
         "abi_probe": lambda a: int(a.size),
@@ -35,9 +39,10 @@ def _complete_fake_module(**overrides):
 
 
 def test_native_api_version_and_source_constants():
-    root = Path(__file__).resolve().parents[2]
+    root = _REPO_ROOT
     assert runtime.NATIVE_API == 2
-    assert (root / "native" / "VERSION").read_text().strip() == "0.7.0"
+    native_version = (root / "native" / "VERSION").read_text(encoding="utf-8").strip()
+    assert re.fullmatch(r"\d+\.\d+\.\d+", native_version), f"Invalid native/VERSION: {native_version!r}"
     mm = (root / "native" / "bindings" / "module.mm").read_text()
     assert "constexpr int kNativeApi = 2;" in mm
 
@@ -96,7 +101,7 @@ def test_status_summary_reports_loud_off_states_and_active_state(monkeypatch):
     monkeypatch.setenv(runtime.SWITCH_ENV, "shadow")
     shadow = runtime.status_summary()
     assert shadow["native_engine_active"] is False
-    assert shadow["native_engine_version"] == "0.7.0"
+    assert shadow["native_engine_version"] == _NATIVE_VERSION
     assert shadow["native_engine_api"] == 2
     assert "shadow" in (shadow["native_engine_reason"] or "")
 
@@ -105,7 +110,7 @@ def test_status_summary_reports_loud_off_states_and_active_state(monkeypatch):
     active = runtime.status_summary()
     assert active == {
         "native_engine_active": True,
-        "native_engine_version": "0.7.0",
+        "native_engine_version": _NATIVE_VERSION,
         "native_engine_api": 2,
         "native_engine_reason": None,
     }

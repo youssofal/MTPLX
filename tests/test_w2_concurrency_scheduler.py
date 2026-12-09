@@ -20,6 +20,7 @@ Exercises:
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import threading
 from typing import Any
 
@@ -1372,7 +1373,10 @@ def test_w2_8_server_scheduler_adapter_multithreaded_stress_and_c6_receipt():
         assert health["storage_admission"]["admitted"] is True
 
         # Verify Contract C6 RuntimeReceipt + ABI round-trip!
-        receipt = adapter.build_runtime_receipt(engine_active=True, engine_version="0.7.0")
+        native_version = (
+            Path(__file__).resolve().parents[1] / "native" / "VERSION"
+        ).read_text(encoding="utf-8").strip()
+        receipt = adapter.build_runtime_receipt(engine_active=True, engine_version=native_version)
         assert receipt.engine_active is True
         assert receipt.total_rounds >= 1
         assert receipt.prefix_restored_tokens > 0

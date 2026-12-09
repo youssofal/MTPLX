@@ -60,7 +60,6 @@ from mtplx.smode.profile import (
 
 _LAZY_SUBMODULES = frozenset(
     {
-        "compare_runner",
         "gdn_state_dv",
         "kv_tiered_rot",
         "prefill_w4a8",
@@ -110,14 +109,6 @@ _LAZY_SYMBOLS: dict[str, tuple[str, str]] = {
     "GdnDvCompressedState": ("mtplx.smode.gdn_state_dv", "GdnDvCompressedState"),
     "quantize_gdn_state_dv": ("mtplx.smode.gdn_state_dv", "quantize_gdn_state_dv"),
     "dequantize_gdn_state_dv": ("mtplx.smode.gdn_state_dv", "dequantize_gdn_state_dv"),
-    "ArmMeasurement": ("mtplx.smode.compare_runner", "ArmMeasurement"),
-    "ArmOutcome": ("mtplx.smode.compare_runner", "ArmOutcome"),
-    "CompareSModeReceipt": ("mtplx.smode.compare_runner", "CompareSModeReceipt"),
-    "ConcurrentArmError": ("mtplx.smode.compare_runner", "ConcurrentArmError"),
-    "format_compare_receipt_markdown": ("mtplx.smode.compare_runner", "format_compare_receipt_markdown"),
-    "run_paired_kv_compare": ("mtplx.smode.compare_runner", "run_paired_kv_compare"),
-    "run_paired_qsa_compare": ("mtplx.smode.compare_runner", "run_paired_qsa_compare"),
-    "run_sequential_compare": ("mtplx.smode.compare_runner", "run_sequential_compare"),
 }
 
 

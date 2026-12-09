@@ -14,6 +14,10 @@ from mtplx.commands import public as pub
 from mtplx.engine.contracts import ComputeMode
 from mtplx.server import openai as srv
 
+_NATIVE_VERSION = (
+    Path(__file__).resolve().parents[1] / "native" / "VERSION"
+).read_text(encoding="utf-8").strip()
+
 
 def _make_dummy_pack(root: Path, *, model_type: str = "qwen4_moe", ngram_bytes: int = 0) -> Path:
     pack = root / "dummy-pack"
@@ -36,6 +40,7 @@ def test_ngram_table_default_is_ssd_across_python_surfaces(
     for var in ("MTPLX_PLE_GPU", "MTPLX_SPECULATION_MODE", "MTPLX_ATTENTION_QUANT"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("mtplx.memory_plan.detect_total_ram_bytes", lambda: 128 * 1024**3)
 
     assert profiles.DEFAULT_NGRAM_TABLE_MODE == "ssd"
     assert profiles.normalize_ngram_table_mode(None) == "ssd"
@@ -164,8 +169,9 @@ def test_ngram_table_operator_env_and_explicit_ssd_override(
     )
     assert ov_auto["MTPLX_PLE_GPU"] == "auto"
 
-    # With nothing exported, the default beats the Qwen 4 family stamp's own "auto".
+    # With nothing exported on <192 GiB Macs, the default beats the Qwen 4 family stamp's own "auto".
     monkeypatch.delenv("MTPLX_PLE_GPU")
+    monkeypatch.setattr("mtplx.memory_plan.detect_total_ram_bytes", lambda: 128 * 1024**3)
     family_auto = fs.fast_lane_env_stamp("qwen4_moe")["MTPLX_PLE_GPU"]
     assert family_auto == "auto"
     monkeypatch.setattr(srv, "_served_family_env_stamp", lambda _a: {"MTPLX_PLE_GPU": family_auto})
@@ -225,7 +231,7 @@ def test_gpu_resident_ngram_table_suppresses_stale_ssd_banner_and_reports_gpu(
     monkeypatch.setattr(
         srv,
         "_native_engine_status_fields",
-        lambda: {"native_engine_active": True, "native_engine_version": "0.7.0", "native_engine_api": 2},
+        lambda: {"native_engine_active": True, "native_engine_version": _NATIVE_VERSION, "native_engine_api": 2},
     )
     monkeypatch.setattr(srv, "_native_engine_health", lambda *_a, **_k: {"serves": [], "sites": {}})
     st_gpu = SimpleNamespace(
@@ -332,3 +338,65 @@ def test_smode_kv_quant_off_disables_qsa_kv_int8_without_breaking_default(
     )
     p_start_off = json.loads(capsys.readouterr().out)
     assert "--paged-kv-quantization off" in p_start_off["pi"]["server_command"]
+
+
+def test_ngram_table_high_ram_studio_ultra_auto_promotes_to_auto(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """P1-1: >=192 GiB Studio/Ultra promotes unforced default ngram-table to MTPLX_PLE_GPU=auto,
+    while <192 GiB stays SSD (0), explicit `--ngram-table ssd` forces 0 even on 512 GiB,
+    and `--memory-budget 128G` clamps 512 GiB back to SSD (0)."""
+    for var in ("MTPLX_PLE_GPU", "MTPLX_MEMORY_BUDGET"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(srv, "_served_model_type_is_qwen3_5_moe", lambda _a: False)
+    monkeypatch.setattr(srv, "_served_model_type_is_qwen4_exp", lambda _a: False)
+    monkeypatch.setattr(srv, "_served_family_env_stamp", lambda _a: {"MTPLX_PLE_GPU": "auto"})
+    pack = _make_dummy_pack(tmp_path)
+
+    # 128 GiB laptop stays on SSD (0).
+    monkeypatch.setattr("mtplx.memory_plan.detect_total_ram_bytes", lambda: 128 * 1024**3)
+    ov_128 = srv._server_runtime_env_overrides(srv.parse_args(["--model", str(pack)]), {})
+    assert ov_128["MTPLX_PLE_GPU"] == "0"
+    assert cli.main(["serve", "--model", str(pack), "--dry-run", "--json"]) == 0
+    p_128 = json.loads(capsys.readouterr().out)
+    assert p_128["env"]["MTPLX_PLE_GPU"] == "0"
+    assert p_128["smode_runtime"]["ngram_table_active"] == "ssd"
+
+    # 192 GiB and 512 GiB Studio/Ultra auto-promote unforced default to "auto".
+    for ram_gib in (192, 512):
+        monkeypatch.setattr(
+            "mtplx.memory_plan.detect_total_ram_bytes", lambda g=ram_gib: g * 1024**3
+        )
+        ov_hi = srv._server_runtime_env_overrides(srv.parse_args(["--model", str(pack)]), {})
+        assert ov_hi["MTPLX_PLE_GPU"] == "auto"
+        assert cli.main(["serve", "--model", str(pack), "--dry-run", "--json"]) == 0
+        p_hi = json.loads(capsys.readouterr().out)
+        assert p_hi["env"]["MTPLX_PLE_GPU"] == "auto"
+        assert p_hi["smode_runtime"]["ngram_table_active"] == "auto"
+
+    # Explicit `--ngram-table ssd` forces SSD (0) even on 512 GiB.
+    ov_ssd_512 = srv._server_runtime_env_overrides(
+        srv.parse_args(["--model", str(pack), "--ngram-table", "ssd"]), {}
+    )
+    assert ov_ssd_512["MTPLX_PLE_GPU"] == "0"
+    assert (
+        cli.main(["serve", "--model", str(pack), "--ngram-table", "ssd", "--dry-run", "--json"])
+        == 0
+    )
+    p_ssd_512 = json.loads(capsys.readouterr().out)
+    assert p_ssd_512["env"]["MTPLX_PLE_GPU"] == "0"
+    assert p_ssd_512["smode_runtime"]["ngram_table_active"] == "ssd"
+
+    # Explicit `--memory-budget 128G` clamps 512 GiB below 192 GiB -> SSD (0).
+    assert (
+        cli.main(
+            ["serve", "--model", str(pack), "--memory-budget", "128G", "--dry-run", "--json"]
+        )
+        == 0
+    )
+    p_budget = json.loads(capsys.readouterr().out)
+    assert p_budget["env"]["MTPLX_PLE_GPU"] == "0"
+    assert p_budget["smode_runtime"]["ngram_table_active"] == "ssd"

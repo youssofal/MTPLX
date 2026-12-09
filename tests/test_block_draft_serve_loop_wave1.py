@@ -886,8 +886,10 @@ def test_site_has_live_program_reads_geometries_map() -> None:
 
 def test_reseeded_depth_priors_pick_w8_and_revert_when_slow() -> None:
     assert bd_depth.DEFAULT_BASE_M4_MS == pytest.approx(14.5)
-    assert bd_depth.DEFAULT_PER_ROW_MS == pytest.approx(0.50)
-    assert bd_depth.MIN_DWELL_ROUNDS >= 16
+    assert bd_depth.DEFAULT_PER_ROW_MS == pytest.approx(0.85)
+    assert bd_depth.SETTLE_CYCLES == 6
+    assert bd_depth.MIN_DWELL_ROUNDS == 8
+    assert bd_depth.MIN_PROBE_SAMPLES == 2
     assert bd_depth.SWITCH_MIN_GAIN >= 0.05
 
     shared = bd_depth.SharedDepthStats(greedy=False)

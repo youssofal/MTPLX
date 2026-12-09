@@ -23,7 +23,6 @@ import pytest
 from mtplx import launch_lane as ll
 from mtplx import runtime as rt_mod
 from mtplx.cli import build_parser
-from mtplx.commands import forge_split_h32 as fsh
 from mtplx.commands import public as public_cmd
 from mtplx.kernels import launch_cuts, moe_grouped_verify, moe_rows
 from mtplx.models import qwen4_exp
@@ -550,43 +549,4 @@ def test_launch_lane_matches_swift_builder_and_qwen4_moe_depth_2() -> None:
         text=True,
     ).strip()
     assert out == "False"
-
-
-# ---------------------------------------------------------------------------
-# 5. forge_split_h32.py defaults (mhc_bf16=True, ple_bf16=True, routers 8b/g64)
-# ---------------------------------------------------------------------------
-
-
-def test_forge_split_h32_defaults_preserve_hc_ple_bf16_and_quantize_routers_8b_g64() -> None:
-    cfg = fsh.V5SplitH32Config()
-    assert cfg.mhc_bf16 is True
-    assert cfg.ple_bf16 is True
-    assert "mlp.gate" not in fsh._BF16_KEEP_SUFFIXES
-    assert "shared_expert_gate" not in fsh._BF16_KEEP_SUFFIXES
-
-    for bf16_path in (
-        "language_model.model.layers.0.attn_hyper_connection.input_mix_weight_down",
-        "language_model.model.layers.0.attn_hyper_connection.input_mix_weight_up",
-        "language_model.model.layers.0.mlp_hyper_connection.input_mix_weight_down",
-        "language_model.model.layers.0.mlp_hyper_connection.input_mix_weight_up",
-        "language_model.model.hyper_connection_mixer.input_mix_weight_down",
-        "language_model.model.layers.1.ple.key_proj",
-        "language_model.model.layers.1.ple.value_proj",
-        "language_model.model.layers.0.attn_hyper_connection.block_inject_weight",
-        "language_model.model.layers.0.linear_attn.in_proj_a",
-        "language_model.model.layers.0.linear_attn.in_proj_b",
-    ):
-        assert fsh.module_policy(bf16_path, cfg)["kind"] == "bf16", bf16_path
-
-    # Even with group_size=32 on routed experts, routers quantize to 8b/g64 affine
-    for test_cfg in (cfg, fsh.V5SplitH32Config(group_size=32)):
-        for router_path in (
-            "language_model.model.layers.0.mlp.gate",
-            "language_model.model.layers.0.mlp.shared_expert_gate",
-        ):
-            pol = fsh.module_policy(router_path, test_cfg)
-            assert pol["kind"] == "affine"
-            assert pol["bits"] == 8
-            assert pol["group_size"] == 64
-            assert pol["block_size"] == 0
 
