@@ -68,7 +68,8 @@ public enum CodexDesktopIntegration {
     static let ownedKeys: Set<String> = ["model", "model_provider", "web_search", "model_context_window"]
     static let providerTable = "model_providers.\(AgentCLIIntegration.codexProviderID)"
     /// A new copy's composer effort (the app starts a custom model at low);
-    /// MTPLX's measured coding-agent default. The user's own line wins.
+    /// MTPLX's measured coding-agent default. The user's own line wins while
+    /// it names a level the local server takes (`codexLocalEfforts`).
     static let defaultEffort = "medium"
     static let configHeader =
         "# MTPLX sets model, model_provider, web_search, model_context_window and "
@@ -249,7 +250,12 @@ public enum CodexDesktopIntegration {
             if statement.table.isEmpty {
                 if let key = statement.key, ownedKeys.contains(key) { continue }
                 if statement.lines == [configHeader] { continue }
-                hasEffort = hasEffort || statement.key == "model_reasoning_effort"
+                if statement.key == "model_reasoning_effort" {
+                    // A level the local server refuses ("max") fails every
+                    // request: it is dropped, and the default written below.
+                    guard Self.isLocalEffortLine(statement.lines) else { continue }
+                    hasEffort = true
+                }
                 top.append(contentsOf: statement.lines)
             } else if !isOwnedTable(statement.table) {
                 tables.append(contentsOf: statement.lines)
@@ -265,6 +271,16 @@ public enum CodexDesktopIntegration {
         if !tables.isEmpty { out += tables + [""] }
         out += provider
         return out.joined(separator: "\n") + "\n"
+    }
+
+    /// True when a `model_reasoning_effort = "..."` statement names a level
+    /// the local server takes.
+    static func isLocalEffortLine(_ lines: [String]) -> Bool {
+        guard case .some(.some(.string(let level))) = TOMLLines.topLevelValue(
+            lines.joined(separator: "\n"),
+            key: "model_reasoning_effort"
+        ) else { return false }
+        return AgentCLIIntegration.codexLocalEfforts.contains(level.lowercased())
     }
 
     public static func plan(

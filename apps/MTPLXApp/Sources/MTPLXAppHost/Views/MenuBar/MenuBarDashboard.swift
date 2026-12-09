@@ -56,7 +56,15 @@ struct MenuBarDashboard: View {
                 MenuBarStatus(daemonState: backend.daemonState, connectionState: backend.connectionState)
             }
             if let model = backend.snapshot?.modelId, !model.isEmpty {
-                Text(MTPLXModelOption.displayName(for: model))
+                // The top bar's name for the same model.
+                Text(MTPLXModelOption.displayName(
+                    for: MTPLXModelOption.activeModelReference(
+                        configured: backend.configuration.model,
+                        liveModel: model,
+                        liveModelPath: backend.health?.modelPath
+                    ),
+                    customModels: backend.configuration.customModels
+                ))
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)

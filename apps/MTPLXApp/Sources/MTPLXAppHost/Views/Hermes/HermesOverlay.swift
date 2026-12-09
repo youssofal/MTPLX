@@ -366,7 +366,9 @@ struct HermesPanel: View {
             )
             capabilityRow(
                 tr("Where"),
-                tr("Hermes chats in a Terminal window. This panel shows its tools, messaging, and status.")
+                showsDesktopCopy
+                    ? tr("Hermes chats in the Hermes Desktop app. This panel shows its tools, messaging, and status.")
+                    : tr("Hermes chats in a Terminal window. This panel shows its tools, messaging, and status.")
             )
             capabilityRow(
                 tr("Messaging"),
@@ -603,10 +605,12 @@ struct HermesPanel: View {
     private var composer: some View {
         if !HermesIntegration.nativeDashboardSupported {
             HStack(spacing: 9) {
-                Image(systemName: "terminal")
+                Image(systemName: showsDesktopCopy ? "macwindow" : "terminal")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Brand.typeSecondary)
-                Text(tr("Hermes is chatting in your Terminal window. This panel shows its status and setup."))
+                Text(showsDesktopCopy
+                    ? tr("Hermes chats in the Hermes Desktop app. This panel shows its tools, messaging, and status.")
+                    : tr("Hermes is chatting in your Terminal window. This panel shows its status and setup."))
                     .font(.system(.callout, design: .rounded))
                     .foregroundStyle(Brand.typeSecondary)
                 Spacer(minLength: 0)
@@ -682,7 +686,7 @@ struct HermesPanel: View {
                     .overlay {
                         Circle().strokeBorder(Brand.accentChrome.opacity(0.30), lineWidth: Brand.hairline)
                     }
-                Image(systemName: "terminal")
+                Image(systemName: showsDesktopCopy ? "macwindow" : "terminal")
                     .font(.system(size: 26, weight: .semibold))
                     .foregroundStyle(Brand.accentChrome)
             }
@@ -694,7 +698,9 @@ struct HermesPanel: View {
 
             Text(hermes.terminalAgentRunning
                 ? tr("Your Hermes agent is chatting in a Terminal window. Switch to it to keep going, or open a fresh one.")
-                : tr("Hermes runs in a Terminal window with file, web, browser, and messaging tools. Open it to start chatting."))
+                : (showsDesktopCopy
+                    ? tr("Hermes opens in the Hermes Desktop app with file, web, browser, and messaging tools. Open it to start chatting.")
+                    : tr("Hermes runs in a Terminal window with file, web, browser, and messaging tools. Open it to start chatting.")))
                 .font(.callout)
                 .foregroundStyle(Brand.typeSecondary)
                 .multilineTextAlignment(.center)
@@ -707,7 +713,9 @@ struct HermesPanel: View {
                 HStack(spacing: 8) {
                     Image(systemName: "arrow.up.forward.app")
                         .font(.system(size: 12, weight: .bold))
-                    Text(hermes.terminalAgentRunning ? tr("Open a new Terminal") : tr("Open Hermes in Terminal"))
+                    Text(hermes.terminalAgentRunning
+                        ? tr("Open a new Terminal")
+                        : (showsDesktopCopy ? tr("Open Hermes Desktop") : tr("Open Hermes in Terminal")))
                 }
             }
             .buttonStyle(.mtplxPrimary)
@@ -717,17 +725,28 @@ struct HermesPanel: View {
         .padding(40)
     }
 
-    /// Open (or re-open) Hermes in a Terminal window. When the daemon is
+    /// The panel names Hermes Desktop when that is where Start opens Hermes
+    /// and no Terminal session is running; Terminal otherwise.
+    private var showsDesktopCopy: Bool {
+        hermes.opensInDesktop && !hermes.terminalAgentRunning
+    }
+
+    /// Open (or re-open) Hermes where Start opens it. When the daemon is
     /// stopped, starting it with the Hermes target already spawns the
-    /// Terminal handoff, so we just start; when it's already running we
-    /// launch a fresh Terminal directly.
+    /// handoff, so we just start; when it's already running we open the
+    /// Desktop app or a fresh Terminal directly. With a Terminal session
+    /// running the button says "new Terminal" and opens one.
     private func openTerminal() async {
         localError = nil
         if backend.daemonState.kind != .running {
             guard await ensureDaemonReady() else { return }
             return
         }
-        hermes.openTerminal(configuration: backend.configuration)
+        if hermes.terminalAgentRunning {
+            hermes.openTerminal(configuration: backend.configuration)
+        } else {
+            hermes.open(configuration: backend.configuration)
+        }
     }
 
     private var toolTimeline: some View {

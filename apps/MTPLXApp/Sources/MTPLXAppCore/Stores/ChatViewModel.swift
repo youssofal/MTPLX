@@ -595,7 +595,18 @@ public final class ChatViewModel: ObservableObject {
         // disables Send for the same reason.
         guard !isExtractingAttachments else { return }
 
-        let conversation = current ?? createNewConversation()
+        let conversation: ChatConversation
+        if let current {
+            conversation = current
+        } else {
+            // The first message of a fresh chat creates its conversation,
+            // which selects it, and selecting another chat clears the
+            // strip. These files belong to the message being sent: without
+            // this the first message lost its image or document.
+            let (pending, states) = (pendingAttachments, attachmentStates)
+            conversation = createNewConversation()
+            (pendingAttachments, attachmentStates) = (pending, states)
+        }
         let attachments = pendingAttachments.filter(Self.isSendableAttachment)
         pendingAttachments.removeAll(where: Self.isSendableAttachment)
         for attachment in attachments {

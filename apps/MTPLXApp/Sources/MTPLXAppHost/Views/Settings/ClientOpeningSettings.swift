@@ -24,6 +24,8 @@ struct ClientOpeningRows: View {
     ]
 
     @State private var terminals: [ClientOpenings.TerminalApp] = []
+    /// False until the first look for installed terminals has finished.
+    @State private var terminalsLoaded = false
     @State private var choices: [String: String] = [:]
     @State private var saveError: String?
 
@@ -61,6 +63,7 @@ struct ClientOpeningRows: View {
         }.value
         terminals = found
         choices = ClientOpenings.savedChoices()
+        terminalsLoaded = true
     }
 
     private func picker(client: ClientOpenings.Client, target: LaunchTarget) -> some View {
@@ -99,11 +102,15 @@ struct ClientOpeningRows: View {
         }
         let current = selectedValue(for: client)
         if !options.contains(where: { $0.value == current }) {
+            // Missing only once the look for terminals has finished: before
+            // that nothing is listed yet, and the first frame called an
+            // installed Terminal "not installed".
+            let missing = terminalsLoaded
             options.append(Option(
                 value: current,
-                title: tr("%@ (not installed)", current),
+                title: missing ? tr("%@ (not installed)", current) : current,
                 mark: nil,
-                symbol: "questionmark.app"
+                symbol: missing ? "questionmark.app" : "terminal"
             ))
         }
         return options

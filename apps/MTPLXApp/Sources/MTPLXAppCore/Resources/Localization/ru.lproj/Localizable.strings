@@ -695,7 +695,6 @@
 "hit · total %@ tok" = "попадание · всего %@ tok";
 "Homebrew" = "Homebrew";
 "Homebrew CLI updated to %@" = "CLI Homebrew обновлена до %@";
-"Homebrew didn't update (%@), so your terminal now uses the app's CLI (%@). Open a new terminal." = "Homebrew не обновился (%@), поэтому теперь ваш терминал использует CLI приложения (%@). Откройте новый терминал.";
 "Homebrew finished, but MTPLX still was not available on PATH." = "Homebrew завершил работу, но MTPLX по-прежнему недоступен в PATH.";
 "Homebrew finished, but MTPLX still was not available on PATH: %@" = "Homebrew завершил работу, но MTPLX по-прежнему недоступен в PATH: %@";
 "Homebrew required" = "Требуется Homebrew";
@@ -1024,7 +1023,6 @@
 "Paged-attention KV cache precision. Restart required." = "Точность кэша KV пейджингового внимания. Требуется перезапуск.";
 "parser off" = "парсер выкл.";
 "Paste a complete MTPLX model directory on this Mac." = "Вставьте полный путь к каталогу модели MTPLX на этом Mac.";
-"Paste a Hugging Face link. The model is checked before anything downloads." = "Вставьте ссылку Hugging Face. Модель проверяется до начала загрузки.";
 "Paste a Hugging Face org/repo or choose a model folder on this Mac. Added models stay in this list." = "Вставьте org/repo с Hugging Face или выберите папку с моделью на этом Mac. Добавленные модели останутся в этом списке.";
 "Paste a Hugging Face repo or link." = "Вставьте ссылку или репозиторий Hugging Face.";
 "Paste a local model folder first." = "Сначала вставьте локальную папку с моделью.";
@@ -2059,3 +2057,13 @@
 "INSTALLING DRAFTER" = "УСТАНОВКА ДРАФТЕРА";
 "Downloading this model's faster drafter. This happens once, and the model itself is not downloaded again." = "Загружается ускоренный драфтер этой модели. Это происходит один раз, а сама модель повторно не загружается.";
 "This model runs on the Metal engine at 4-bit g32, 4-bit g64 and 8-bit g64 only, so those are the formats offered." = "Эта модель работает на движке Metal только в форматах 4 бит g32, 4 бит g64 и 8 бит g64, поэтому предлагаются только они.";
+"Homebrew couldn't update mtplx, so your terminal now uses the app's CLI (%@, was %@). Open a new terminal." = "Homebrew не смог обновить mtplx, поэтому теперь ваш терминал использует CLI приложения (%@, было %@). Откройте новый терминал.";
+"Hermes chats in the Hermes Desktop app. This panel shows its tools, messaging, and status." = "Hermes общается в приложении Hermes Desktop. На этой панели показаны его инструменты, сообщения и статус.";
+"Hermes opens in the Hermes Desktop app with file, web, browser, and messaging tools. Open it to start chatting." = "Hermes открывается в приложении Hermes Desktop с инструментами для файлов, веба, браузера и сообщений. Откройте его, чтобы начать общение.";
+"Open Hermes Desktop" = "Открыть Hermes Desktop";
+"Starting…" = "Запуск…";
+"Build canceled" = "Сборка отменена";
+"%@ already downloaded stays in %@, so the next build reuses it. Delete it there if you no longer want it." = "Уже загруженные %1$@ остаются в %2$@, поэтому следующая сборка использует их повторно. Удалите их там, если они больше не нужны.";
+"Files the build already wrote stay in %@. Delete them there if you no longer want them." = "Файлы, которые сборка уже записала, остаются в %@. Удалите их там, если они больше не нужны.";
+"This folder has no config.json, so it is not a model folder." = "В этой папке нет config.json, поэтому это не папка с моделью.";
+"Paste a Hugging Face link, or the path of a model folder on this Mac. It is checked before anything downloads." = "Вставьте ссылку Hugging Face или путь к папке с моделью на этом Mac. Проверка выполняется до начала загрузки.";

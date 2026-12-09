@@ -695,7 +695,6 @@
 "hit · total %@ tok" = "hit · total %@ tok";
 "Homebrew" = "Homebrew";
 "Homebrew CLI updated to %@" = "CLI Homebrew diperbarui ke %@";
-"Homebrew didn't update (%@), so your terminal now uses the app's CLI (%@). Open a new terminal." = "Homebrew tidak diperbarui (%@), sehingga terminal Anda sekarang menggunakan CLI aplikasi (%@). Buka terminal baru.";
 "Homebrew finished, but MTPLX still was not available on PATH." = "Homebrew selesai, tetapi MTPLX masih belum tersedia di PATH.";
 "Homebrew finished, but MTPLX still was not available on PATH: %@" = "Homebrew selesai, tetapi MTPLX masih belum tersedia di PATH: %@";
 "Homebrew required" = "Memerlukan Homebrew";
@@ -1024,7 +1023,6 @@
 "Paged-attention KV cache precision. Restart required." = "Presisi cache KV paged-attention. Perlu mulai ulang.";
 "parser off" = "parser nonaktif";
 "Paste a complete MTPLX model directory on this Mac." = "Tempel direktori model MTPLX lengkap di Mac ini.";
-"Paste a Hugging Face link. The model is checked before anything downloads." = "Tempel tautan Hugging Face. Model diperiksa sebelum ada yang diunduh.";
 "Paste a Hugging Face org/repo or choose a model folder on this Mac. Added models stay in this list." = "Tempel org/repo Hugging Face atau pilih folder model di Mac ini. Model yang ditambahkan akan tetap ada di daftar ini.";
 "Paste a Hugging Face repo or link." = "Tempel repo atau tautan Hugging Face.";
 "Paste a local model folder first." = "Tempel folder model lokal terlebih dahulu.";
@@ -2059,3 +2057,13 @@
 "INSTALLING DRAFTER" = "MEMASANG DRAFTER";
 "Downloading this model's faster drafter. This happens once, and the model itself is not downloaded again." = "Mengunduh drafter lebih cepat untuk model ini. Ini terjadi sekali, dan modelnya sendiri tidak diunduh lagi.";
 "This model runs on the Metal engine at 4-bit g32, 4-bit g64 and 8-bit g64 only, so those are the formats offered." = "Model ini berjalan di mesin Metal hanya pada 4-bit g32, 4-bit g64, dan 8-bit g64, jadi hanya format itu yang ditawarkan.";
+"Homebrew couldn't update mtplx, so your terminal now uses the app's CLI (%@, was %@). Open a new terminal." = "Homebrew tidak dapat memperbarui mtplx, sehingga terminal Anda sekarang menggunakan CLI aplikasi (%@, sebelumnya %@). Buka terminal baru.";
+"Hermes chats in the Hermes Desktop app. This panel shows its tools, messaging, and status." = "Hermes mengobrol di aplikasi Hermes Desktop. Panel ini menampilkan alat, perpesanan, dan statusnya.";
+"Hermes opens in the Hermes Desktop app with file, web, browser, and messaging tools. Open it to start chatting." = "Hermes terbuka di aplikasi Hermes Desktop dengan alat file, web, browser, dan perpesanan. Buka untuk mulai mengobrol.";
+"Open Hermes Desktop" = "Buka Hermes Desktop";
+"Starting…" = "Memulai…";
+"Build canceled" = "Build dibatalkan";
+"%@ already downloaded stays in %@, so the next build reuses it. Delete it there if you no longer want it." = "%1$@ yang sudah diunduh tetap berada di %2$@, sehingga build berikutnya memakainya lagi. Hapus di sana jika Anda tidak lagi memerlukannya.";
+"Files the build already wrote stay in %@. Delete them there if you no longer want them." = "File yang sudah ditulis build tetap berada di %@. Hapus di sana jika Anda tidak lagi memerlukannya.";
+"This folder has no config.json, so it is not a model folder." = "Folder ini tidak memiliki config.json, jadi bukan folder model.";
+"Paste a Hugging Face link, or the path of a model folder on this Mac. It is checked before anything downloads." = "Tempel tautan Hugging Face atau path folder model di Mac ini. Diperiksa sebelum ada yang diunduh.";

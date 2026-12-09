@@ -1130,6 +1130,14 @@ public struct HermesIntegration: Sendable {
         )
     }
 
+    /// True when Start opens Hermes in its Desktop app: the app is built or
+    /// installed, and no terminal is picked for Hermes. `launch` decides by
+    /// the same two facts, so the panel names the window that really opens.
+    public func opensInDesktop() -> Bool {
+        ClientOpenings.currentSurface(.hermes) != ClientOpenings.terminalChoice
+            && desktopApplicationURL() != nil
+    }
+
     /// Desktop-first launch: the built Desktop app when present (same flow
     /// as the OpenCode card), the Terminal handoff otherwise or when a
     /// terminal is picked for Hermes. A present-but-broken Desktop bundle
@@ -1145,7 +1153,7 @@ public struct HermesIntegration: Sendable {
         }
         // A terminal picked for Hermes (Settings, or `hermes_opens_in`) skips
         // the Desktop app.
-        if ClientOpenings.currentSurface(.hermes) == ClientOpenings.terminalChoice {
+        guard opensInDesktop() else {
             return await launchInTerminal(configuration: configuration, isCurrent: isCurrent)
         }
         guard let desktop = await launchDesktopApplication(

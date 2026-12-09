@@ -3038,6 +3038,12 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         let resolved: String
         if let option = option(matching: model) {
             resolved = option.displayName
+        } else if let folder = canonicalFolderPath(model),
+                  let listed = ModelLibrary.listedPackName(atFolder: folder)
+        {
+            // A pack folder carries the name its picker row has. The top bar
+            // showed the folder's own long name for the same model.
+            resolved = listed
         } else {
             // Plain path-tail split - no URL(fileURLWithPath:), which
             // hits the filesystem to resolve the working directory.
@@ -3049,6 +3055,21 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             cache[model] = resolved
         }
         return resolved
+    }
+
+    /// The model the top bar names, the same in every engine state: the
+    /// pack a running engine says it loaded (its folder), else the picked
+    /// one. The id an engine serves a pack under ("mtplx-qwen4-...") is an
+    /// internal name and is only used when the catalog knows it; the bar
+    /// used to switch to it the moment the engine came up.
+    public static func activeModelReference(
+        configured: String,
+        liveModel: String?,
+        liveModelPath: String?
+    ) -> String {
+        if let path = liveModelPath, !path.isEmpty { return path }
+        if let liveModel, option(matching: liveModel) != nil { return liveModel }
+        return configured
     }
 
     public static func displayName(for model: String, customModels: [MTPLXModelOption]) -> String {

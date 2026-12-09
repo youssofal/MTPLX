@@ -124,6 +124,11 @@ public struct HuggingFaceProbe: Sendable {
     // untouched and the two flows evolve independently.
 
     public func forgeProbe(repo rawRepo: String) async -> ForgeSourceProbe {
+        // A model folder already on this Mac is read where it is. Forge
+        // refused the path and downloaded the same 113 GB source again.
+        if let folder = MTPLXModelOption.canonicalFolderPath(rawRepo) {
+            return await Self.forgeProbe(localFolder: folder)
+        }
         guard let repo = Self.normalizedRepoID(rawRepo) else {
             return ForgeSourceProbe(
                 verdict: .probeFailed,
@@ -185,13 +190,29 @@ public struct HuggingFaceProbe: Sendable {
             config = dict
         }
 
-        let hasMTP = Self.configDeclaresMTP(config)
-        let tree = await fetchRepoTree(repo: repo)
+        return await Self.forgeVerdict(
+            source: repo,
+            config: config,
+            tree: await fetchRepoTree(repo: repo),
+            indexJSON: { await self.fetchRepoJSON(repo: repo, path: $0) }
+        )
+    }
+
+    /// The verdict once a source's config and file list are in hand, for a
+    /// Hugging Face repo and for a local folder alike. `indexJSON` reads the
+    /// safetensors index, asked for only when no MTP sidecar is listed.
+    private static func forgeVerdict(
+        source: String,
+        config: [String: Any],
+        tree: (paths: [String], weightBytes: Int64)?,
+        indexJSON: (String) async -> [String: Any]?
+    ) async -> ForgeSourceProbe {
+        let hasMTP = configDeclaresMTP(config)
         let treePaths = tree?.paths
         if !hasMTP {
             return ForgeSourceProbe(
                 verdict: .noMtpHeads,
-                hfRepo: repo,
+                hfRepo: source,
                 sourceFormat: Self.classifySourceFormat(
                     config: config,
                     hasMTP: false,
@@ -205,7 +226,7 @@ public struct HuggingFaceProbe: Sendable {
         guard let paths = treePaths else {
             return ForgeSourceProbe(
                 verdict: .probeFailed,
-                hfRepo: repo,
+                hfRepo: source,
                 sourceFormat: .unknown,
                 hasMtpWeights: false,
                 message: tr("Couldn't inspect repository files to verify published weights."),
@@ -218,7 +239,7 @@ public struct HuggingFaceProbe: Sendable {
         if !hasPublishedWeights {
             return ForgeSourceProbe(
                 verdict: .noMtpHeads,
-                hfRepo: repo,
+                hfRepo: source,
                 sourceFormat: format,
                 hasMtpWeights: false,
                 message: tr("Source is config-only: no model weights (*.safetensors) are present, so there is nothing to forge."),
@@ -230,10 +251,10 @@ public struct HuggingFaceProbe: Sendable {
         var hasIndexMTPWeights = false
         if !hasSidecar {
             if let indexPath = Self.safetensorsIndexPath(in: paths) {
-                guard let indexJSON = await fetchRepoJSON(repo: repo, path: indexPath) else {
+                guard let indexJSON = await indexJSON(indexPath) else {
                     return ForgeSourceProbe(
                         verdict: .probeFailed,
-                        hfRepo: repo,
+                        hfRepo: source,
                         sourceFormat: format,
                         hasMtpWeights: false,
                         message: tr("Couldn't inspect repository files to verify published weights."),
@@ -249,7 +270,7 @@ public struct HuggingFaceProbe: Sendable {
                 if !indexEvidence {
                     return ForgeSourceProbe(
                         verdict: .noMtpHeads,
-                        hfRepo: repo,
+                        hfRepo: source,
                         sourceFormat: format,
                         hasMtpWeights: false,
                         message: tr("No MTP head weights were found in the published files. Forge cannot synthesize missing MTP weights."),
@@ -260,7 +281,7 @@ public struct HuggingFaceProbe: Sendable {
             } else if Self.configuredMTPSidecarPath(in: config) != nil {
                 return ForgeSourceProbe(
                     verdict: .noMtpHeads,
-                    hfRepo: repo,
+                    hfRepo: source,
                     sourceFormat: format,
                     hasMtpWeights: false,
                     message: tr("No MTP head weights were found in the published files. Forge cannot synthesize missing MTP weights."),
@@ -273,7 +294,7 @@ public struct HuggingFaceProbe: Sendable {
         let weightBytes = tree?.weightBytes ?? 0
         return ForgeSourceProbe(
             verdict: .forgeable,
-            hfRepo: repo,
+            hfRepo: source,
             sourceFormat: format,
             hasMtpWeights: hasMtpWeights,
             estimatedSizeBytes: weightBytes > 0 ? weightBytes : nil,
@@ -281,6 +302,66 @@ public struct HuggingFaceProbe: Sendable {
             modelType: Self.declaredModelType(config),
             message: Self.forgeableMessage(format: format, hasSidecar: hasSidecar)
         )
+    }
+
+    /// `forgeProbe` for a model folder on this Mac: the same checks, read
+    /// from its files. `folder` is the canonical path, which is also the
+    /// source `mtplx forge build --repo` is given.
+    private static func forgeProbe(localFolder folder: String) async -> ForgeSourceProbe {
+        let root = URL(fileURLWithPath: folder, isDirectory: true)
+        func json(_ path: String) -> [String: Any]? {
+            (try? Data(contentsOf: root.appendingPathComponent(path)))
+                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        }
+        guard let config = json("config.json") else {
+            return ForgeSourceProbe(
+                verdict: .probeFailed,
+                hfRepo: folder,
+                sourceFormat: .unknown,
+                hasMtpWeights: false,
+                message: tr("This folder has no config.json, so it is not a model folder."),
+                diagnostic: "missing_config"
+            )
+        }
+        if let runtime = json("mtplx_runtime.json") {
+            return ForgeSourceProbe(
+                verdict: .alreadyMTPLX,
+                hfRepo: folder,
+                sourceFormat: runtime["mtp_sidecar"] != nil ? .mlxAffineWithMtp : .mlxAffine,
+                hasMtpWeights: true,
+                message: tr(
+                    "Already MTPLX-branded (depth %lld verified). Install instead of rebuilding.",
+                    (runtime["mtp_depth_max"] as? Int) ?? 1
+                ),
+                diagnostic: nil
+            )
+        }
+        return await forgeVerdict(
+            source: folder,
+            config: config,
+            tree: localFileList(folder: folder),
+            indexJSON: { json($0) }
+        )
+    }
+
+    /// A folder's files as a repo's file list gives them: paths relative to
+    /// the folder, and the size of its weights. Hidden entries are left out.
+    private static func localFileList(folder: String) -> (paths: [String], weightBytes: Int64) {
+        let root = URL(fileURLWithPath: folder, isDirectory: true)
+        var paths: [String] = []
+        var weightBytes: Int64 = 0
+        let files = FileManager.default.enumerator(atPath: folder)
+        while let path = files?.nextObject() as? String {
+            if path.split(separator: "/").contains(where: { $0.hasPrefix(".") }) { continue }
+            paths.append(path)
+            // A Hugging Face cache snapshot lists its shards as links.
+            if path.lowercased().hasSuffix(".safetensors"),
+               let size = try? root.appendingPathComponent(path).resolvingSymlinksInPath()
+                   .resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                weightBytes += Int64(size)
+            }
+        }
+        return (paths, weightBytes)
     }
 
     /// The `model_type` a source's config states: the text tower's where

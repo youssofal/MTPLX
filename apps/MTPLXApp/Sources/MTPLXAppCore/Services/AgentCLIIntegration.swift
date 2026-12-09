@@ -113,6 +113,22 @@ public struct AgentCLIIntegration: Sendable {
     static let codexProviderID = "mtplx"
     static let codexAPIKeyEnv = "MTPLX_API_KEY"
     static let codexWebSearch = "disabled"
+    /// The reasoning levels both Codex and the local server take. Codex also
+    /// knows "max" and "ultra"; the server refuses them, so a session left on
+    /// one (from the user's own `~/.codex/config.toml`) failed every request.
+    static let codexLocalEfforts: Set<String> = ["none", "minimal", "low", "medium", "high", "xhigh"]
+
+    /// The reasoning level a Codex launch states, from MTPLX's own setting:
+    /// thinking off is "none", a picked level is that level, and Auto is the
+    /// measured coding-agent default.
+    static func codexReasoningEffort(configuration: MTPLXAppConfiguration) -> String {
+        func folded(_ value: String?) -> String {
+            (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+        if folded(configuration.reasoning) == "off" { return "none" }
+        let effort = folded(configuration.reasoningEffort)
+        return codexLocalEfforts.contains(effort) ? effort : CodexDesktopIntegration.defaultEffort
+    }
 
     /// `~/.mtplx/clients`: Claude Code's MTPLX settings file lives here.
     public let clientsDirectory: URL
@@ -153,6 +169,8 @@ public struct AgentCLIIntegration: Sendable {
     /// `anthropic_tool_search` (Claude Code only): off, `ENABLE_TOOL_SEARCH`
     /// is "false" and every tool is sent up front, as
     /// `mtplx.agent_clients.claude_code_env(tool_search=False)` writes it.
+    /// `reasoningEffort` (Codex only) is stated on the command line, above
+    /// the user's own Codex config; nil leaves that config's level in force.
     public static func plan(
         client: AgentCLIClient,
         baseURL: String,
@@ -161,7 +179,8 @@ public struct AgentCLIIntegration: Sendable {
         apiKey: String?,
         settingsPath: String,
         executable: String? = nil,
-        toolSearch: Bool = true
+        toolSearch: Bool = true,
+        reasoningEffort: String? = nil
     ) -> AgentCLIPlan {
         let root = baseURL.hasSuffix("/") ? String(baseURL.dropLast()) : baseURL
         let key = apiKey.flatMap { $0.isEmpty ? nil : $0 } ?? localAPIKey
@@ -199,7 +218,11 @@ public struct AgentCLIIntegration: Sendable {
             )
         case .codex:
             var argv = [executable ?? client.executableName]
-            for override in codexConfigOverrides(baseURL: root, contextWindow: contextWindow) {
+            for override in codexConfigOverrides(
+                baseURL: root,
+                contextWindow: contextWindow,
+                reasoningEffort: reasoningEffort
+            ) {
                 argv.append(contentsOf: ["-c", override])
             }
             argv.append(contentsOf: ["-m", modelID])
@@ -214,7 +237,11 @@ public struct AgentCLIIntegration: Sendable {
     }
 
     /// The `-c key=value` overrides, as TOML values, in a fixed order.
-    static func codexConfigOverrides(baseURL: String, contextWindow: Int?) -> [String] {
+    static func codexConfigOverrides(
+        baseURL: String,
+        contextWindow: Int?,
+        reasoningEffort: String? = nil
+    ) -> [String] {
         let provider = "model_providers.\(codexProviderID)"
         var overrides = [
             "model_provider=\"\(codexProviderID)\"",
@@ -230,6 +257,9 @@ public struct AgentCLIIntegration: Sendable {
         ]
         if let contextWindow, contextWindow > 0 {
             overrides.append("model_context_window=\(contextWindow)")
+        }
+        if let reasoningEffort, codexLocalEfforts.contains(reasoningEffort) {
+            overrides.append("model_reasoning_effort=\"\(reasoningEffort)\"")
         }
         return overrides
     }
@@ -389,7 +419,10 @@ public struct AgentCLIIntegration: Sendable {
             contextWindow: servedWindow.flatMap { $0.tokens > 0 ? $0.tokens : nil },
             apiKey: apiKey,
             settingsPath: claudeCodeSettingsURL.path,
-            toolSearch: toolSearch
+            toolSearch: toolSearch,
+            reasoningEffort: client == .codex
+                ? Self.codexReasoningEffort(configuration: configuration)
+                : nil
         )
     }
 

@@ -188,6 +188,9 @@ struct OnboardingExperienceView: View {
             completionSaveFailure = nil
             router.onboardingPhase = .completed
             router.primaryMode = .dashboard
+            // A tab saved by an earlier install (Forge, Settings) is not
+            // where a finished setup lands: Live has the Play button.
+            router.select(.live)
         case .saveFailed(let reason):
             completionSaveFailure = reason
         }

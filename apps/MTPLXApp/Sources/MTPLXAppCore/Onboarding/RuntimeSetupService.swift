@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 
 // MARK: - RuntimeSetupRow
 //
@@ -137,6 +138,8 @@ public struct RuntimeSetupService: Sendable {
     public typealias EngineInstaller = @Sendable (@escaping @Sendable (String) -> Void) throws -> URL
     public typealias FanControlEnsurer = @Sendable (URL, @escaping @Sendable (String) -> Void) -> FanControlSetupResult
     public typealias HomebrewUpgrader = @Sendable () throws -> URL
+
+    private static let logger = Logger(subsystem: "com.mtplx.app", category: "RuntimeSetup")
 
     private let processEnvironment: [String: String]
     private let appVersion: String?
@@ -461,15 +464,22 @@ public struct RuntimeSetupService: Sendable {
                     arguments: [upgradedVersion]
                 )
             } catch {
+                // Homebrew's own output (every outdated package, its repair
+                // advice) goes to the log. The row says what the user now
+                // has: the terminal runs the app's CLI.
                 let message = (error as? LocalizedError)?.errorDescription
                     ?? error.localizedDescription
+                Self.logger.error("Homebrew CLI upgrade failed: \(message, privacy: .public)")
                 shimOverStaleCLI(
                     engineExecutable: engineExecutable,
                     rows: rows,
                     oldVersion: version,
                     latest: latest,
-                    detailKeyWhenShimmed: "Homebrew didn't update (%@), so your terminal now uses the app's CLI (%@). Open a new terminal.",
-                    detailArgumentsWhenShimmed: [message, String(describing: latest)]
+                    detailKeyWhenShimmed: "Homebrew couldn't update mtplx, so your terminal now uses the app's CLI (%@, was %@). Open a new terminal.",
+                    detailArgumentsWhenShimmed: [
+                        String(describing: latest),
+                        String(describing: version),
+                    ]
                 )
             }
             publish()

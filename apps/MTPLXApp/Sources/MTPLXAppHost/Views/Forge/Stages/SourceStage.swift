@@ -40,7 +40,7 @@ struct SourceStage: View {
     var body: some View {
         ForgeStageShell(
             title: tr("Pick a model"),
-            subtitle: tr("Paste a Hugging Face link. The model is checked before anything downloads."),
+            subtitle: tr("Paste a Hugging Face link, or the path of a model folder on this Mac. It is checked before anything downloads."),
             step: .source,
             symbol: "link.circle.fill",
             symbolTint: Brand.accentChrome
@@ -160,7 +160,11 @@ struct SourceStage: View {
         // tab. The model picker overlay (chrome-strip button) will
         // surface it on its next render.
         var config = backend.configuration
-        config.rememberCustomModel(repoID: probe.hfRepo)
+        if MTPLXModelOption.localFolderModel(path: probe.hfRepo) != nil {
+            config.rememberLocalFolderModel(path: probe.hfRepo)
+        } else {
+            config.rememberCustomModel(repoID: probe.hfRepo)
+        }
         try? backend.saveSettings(config)
         orchestrator.resetWizard()
     }

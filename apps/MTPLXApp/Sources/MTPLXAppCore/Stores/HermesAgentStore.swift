@@ -247,6 +247,8 @@ public final class HermesAgentStore: ObservableObject {
     @Published public private(set) var gatewayRepairInFlight: Bool = false
     @Published public private(set) var gatewayRepairMessage: String?
     @Published public private(set) var terminalAgentRunning: Bool = false
+    /// Start opens Hermes in its Desktop app, not a Terminal window.
+    @Published public private(set) var opensInDesktop: Bool = false
 
     private let integration: HermesIntegration
     private var sidecar: HermesSidecar?
@@ -282,7 +284,7 @@ public final class HermesAgentStore: ObservableObject {
         gatewayRepairMessage = nil
         let status = await integration.installStatus()
         installStatus = status
-        terminalAgentRunning = integration.hasLaunchedTerminalAgent()
+        refreshTerminalAgentState()
         profiles = integration.discoverProfiles()
         if let remembered = configuration.lastHermesProfile,
            let profile = profiles.first(where: { $0.name == remembered }) {
@@ -516,6 +518,27 @@ public final class HermesAgentStore: ObservableObject {
 
     public func refreshTerminalAgentState() {
         terminalAgentRunning = integration.hasLaunchedTerminalAgent()
+        #if os(macOS)
+        opensInDesktop = integration.opensInDesktop()
+        #endif
+    }
+
+    /// Opens Hermes where Start opens it: its Desktop app when that is the
+    /// destination, a Terminal window otherwise or if the app does not open.
+    public func open(configuration: MTPLXAppConfiguration) {
+        #if os(macOS)
+        if opensInDesktop {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let desktop = await self.integration.launchDesktopApplication(configuration: configuration)
+                if desktop?.action != .launched {
+                    self.openTerminal(configuration: configuration)
+                }
+            }
+            return
+        }
+        #endif
+        openTerminal(configuration: configuration)
     }
 
     /// Narrow package test seam for the Store-owned manual Terminal lease.

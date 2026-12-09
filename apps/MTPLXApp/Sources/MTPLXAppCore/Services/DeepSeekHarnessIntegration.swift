@@ -54,13 +54,65 @@ public struct DeepSeekHarnessIntegration: Sendable {
 
     private let processEnvironment: [String: String]
     private let runner: @Sendable (URL, [String], [String: String]) async throws -> (Int32, Data, Data)
+    /// The harness's own settings file inside MTPLX's harness home.
+    private let settingsURL: URL
 
     public init(
         processEnvironment: [String: String] = ProcessInfo.processInfo.environment,
-        runner: (@Sendable (URL, [String], [String: String]) async throws -> (Int32, Data, Data))? = nil
+        runner: (@Sendable (URL, [String], [String: String]) async throws -> (Int32, Data, Data))? = nil,
+        settingsURL: URL? = nil
     ) {
         self.processEnvironment = processEnvironment
         self.runner = runner ?? Self.run
+        self.settingsURL = settingsURL
+            ?? URL(fileURLWithPath: processEnvironment["HOME"] ?? NSHomeDirectory(), isDirectory: true)
+                .appendingPathComponent(".mtplx/clients/\(Self.clientID)/home/settings.yaml")
+    }
+
+    // MARK: - The remembered model
+
+    /// The harness keeps the model last picked in its composer
+    /// (`agent-default-model` in its settings.yaml), and that outranks the
+    /// default MTPLX's overlay names on each launch. Its route lists the one
+    /// model the server has loaded, so a pick left from another pack sent the
+    /// first message to a model that is not there (UNKNOWN_MODEL).
+    ///
+    /// Returns `text` without the remembered pick unless it names
+    /// `servedModelID`; nil when nothing has to change. With the block gone
+    /// the overlay's default, the served model, is what the composer opens on.
+    static func settingsDroppingStaleModel(_ text: String, servedModelID: String) -> String? {
+        var lines = text.components(separatedBy: "\n")
+        guard let start = lines.firstIndex(where: { $0.hasPrefix("agent-default-model:") }) else { return nil }
+        var end = start + 1
+        while end < lines.count, let first = lines[end].first, first == " " || first == "\t" {
+            end += 1
+        }
+        let remembered = lines[(start + 1)..<end]
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { $0.hasPrefix("model:") }
+            .map { $0.dropFirst("model:".count).trimmingCharacters(in: CharacterSet(charactersIn: " \t\"'")) }
+        if remembered == servedModelID { return nil }
+        lines.removeSubrange(start..<end)
+        return lines.joined(separator: "\n")
+    }
+
+    /// Applies `settingsDroppingStaleModel` to the harness's settings file.
+    /// True when a stale pick was removed. Without a served model to compare
+    /// with, or with a file that is missing or unreadable, nothing is
+    /// touched: the launch goes on either way.
+    @discardableResult
+    func dropStaleModelPick(servedModelID: String?) -> Bool {
+        guard let servedModelID, !servedModelID.isEmpty,
+              let text = try? String(contentsOf: settingsURL, encoding: .utf8),
+              let updated = Self.settingsDroppingStaleModel(text, servedModelID: servedModelID)
+        else { return false }
+        do {
+            try Data(updated.utf8).write(to: settingsURL, options: [.atomic])
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: settingsURL.path)
+            return true
+        } catch {
+            return false
+        }
     }
 
     /// `mtplx connect deepseek-harness` for the daemon bound to `host` on
@@ -119,16 +171,20 @@ public struct DeepSeekHarnessIntegration: Sendable {
     }
 
     /// Opens DeepSeek Harness on the daemon bound to `host` at `port`.
+    /// `servedModelID` is the model that daemon serves (`/health` `model`):
+    /// the composer opens on it, never on a pick left from another pack.
     public func launch(
         host: String = "127.0.0.1",
         port: Int,
         apiKey: String?,
         workspace: String,
         surface: String? = nil,
-        executablePath: String? = nil
+        executablePath: String? = nil,
+        servedModelID: String? = nil
     ) async -> LaunchResult {
         let arguments = Self.arguments(host: host, port: port, workspace: workspace, surface: surface)
         let command = (["mtplx"] + arguments).joined(separator: " ")
+        dropStaleModelPick(servedModelID: servedModelID)
         // Settings -> Executable path, resolved as the daemon's own launch
         // resolves it, so the harness opens through the CLI that serves.
         guard let executable = try? MTPLXCommandBuilder.resolveInstalledExecutable(

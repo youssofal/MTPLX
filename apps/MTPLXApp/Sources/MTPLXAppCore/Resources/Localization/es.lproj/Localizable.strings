@@ -693,7 +693,6 @@
 "hit · total %@ tok" = "acierto · total %@ tok";
 "Homebrew" = "Homebrew";
 "Homebrew CLI updated to %@" = "CLI de Homebrew actualizada a %@";
-"Homebrew didn't update (%@), so your terminal now uses the app's CLI (%@). Open a new terminal." = "Homebrew no se actualizó (%@), así que tu terminal ahora usa la CLI de la app (%@). Abre un terminal nuevo.";
 "Homebrew finished, but MTPLX still was not available on PATH." = "Homebrew terminó, pero MTPLX seguía sin estar disponible en el PATH.";
 "Homebrew finished, but MTPLX still was not available on PATH: %@" = "Homebrew terminó, pero MTPLX seguía sin estar disponible en el PATH: %@";
 "Homebrew required" = "Se requiere Homebrew";
@@ -1016,7 +1015,6 @@
 "Paged-attention KV cache precision. Restart required." = "Precisión de la caché KV de atención paginada. Se requiere reiniciar.";
 "parser off" = "analizador desactivado";
 "Paste a complete MTPLX model directory on this Mac." = "Pega un directorio de modelo MTPLX completo de este Mac.";
-"Paste a Hugging Face link. The model is checked before anything downloads." = "Pega un enlace de Hugging Face. El modelo se comprueba antes de descargar nada.";
 "Paste a Hugging Face org/repo or choose a model folder on this Mac. Added models stay in this list." = "Pega un org/repo de Hugging Face o elige una carpeta de modelo en este Mac. Los modelos añadidos permanecen en esta lista.";
 "Paste a Hugging Face repo or link." = "Pega un repositorio o enlace de Hugging Face.";
 "Paste a local model folder first." = "Pega primero una carpeta de modelo local.";
@@ -2059,3 +2057,13 @@
 "INSTALLING DRAFTER" = "INSTALANDO EL BORRADOR";
 "Downloading this model's faster drafter. This happens once, and the model itself is not downloaded again." = "Descargando el borrador más rápido de este modelo. Ocurre una vez, y el modelo en sí no se vuelve a descargar.";
 "This model runs on the Metal engine at 4-bit g32, 4-bit g64 and 8-bit g64 only, so those are the formats offered." = "Este modelo funciona en el motor Metal solo con 4 bits g32, 4 bits g64 y 8 bits g64, así que esos son los formatos que se ofrecen.";
+"Homebrew couldn't update mtplx, so your terminal now uses the app's CLI (%@, was %@). Open a new terminal." = "Homebrew no pudo actualizar mtplx, así que tu terminal ahora usa la CLI de la app (%@, antes %@). Abre un terminal nuevo.";
+"Hermes chats in the Hermes Desktop app. This panel shows its tools, messaging, and status." = "Hermes chatea en la app Hermes Desktop. Este panel muestra sus herramientas, mensajería y estado.";
+"Hermes opens in the Hermes Desktop app with file, web, browser, and messaging tools. Open it to start chatting." = "Hermes se abre en la app Hermes Desktop con herramientas de archivos, web, navegador y mensajería. Ábrela para empezar a chatear.";
+"Open Hermes Desktop" = "Abrir Hermes Desktop";
+"Starting…" = "Iniciando…";
+"Build canceled" = "Construcción cancelada";
+"%@ already downloaded stays in %@, so the next build reuses it. Delete it there if you no longer want it." = "Los %1$@ ya descargados se quedan en %2$@, así que la próxima construcción los reutiliza. Bórralos allí si ya no los quieres.";
+"Files the build already wrote stay in %@. Delete them there if you no longer want them." = "Los archivos que la construcción ya escribió se quedan en %@. Bórralos allí si ya no los quieres.";
+"This folder has no config.json, so it is not a model folder." = "Esta carpeta no tiene config.json, así que no es una carpeta de modelo.";
+"Paste a Hugging Face link, or the path of a model folder on this Mac. It is checked before anything downloads." = "Pega un enlace de Hugging Face o la ruta de una carpeta de modelo en este Mac. Se comprueba antes de descargar nada.";

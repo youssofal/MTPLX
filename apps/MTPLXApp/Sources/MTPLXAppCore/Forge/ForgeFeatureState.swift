@@ -457,7 +457,21 @@ public struct ForgeBrandInfo: Equatable, Sendable {
     }
 
     public static func defaultBaseName(sourceRepo: String) -> String {
-        sanitizedBaseName(sourceRepo.replacingOccurrences(of: "/", with: "-"))
+        sanitizedBaseName(sourceLabel(sourceRepo).replacingOccurrences(of: "/", with: "-"))
+    }
+
+    /// A repo id as it is. A local folder by its own name, or, for a
+    /// Hugging Face cache snapshot, by the repo it is a snapshot of: the
+    /// whole path once became the model's name.
+    static func sourceLabel(_ source: String) -> String {
+        guard let folder = MTPLXModelOption.canonicalFolderPath(source) else { return source }
+        let url = URL(fileURLWithPath: folder)
+        let parent = url.deletingLastPathComponent()
+        let repoFolder = parent.deletingLastPathComponent().lastPathComponent
+        if parent.lastPathComponent == "snapshots", repoFolder.hasPrefix("models--") {
+            return repoFolder.dropFirst("models--".count).replacingOccurrences(of: "--", with: "/")
+        }
+        return url.lastPathComponent
     }
 
     public static func baseName(fromBrandedName brandedName: String) -> String {

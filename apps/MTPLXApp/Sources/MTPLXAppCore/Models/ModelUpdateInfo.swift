@@ -46,6 +46,10 @@ public struct ModelUpdateInfo: Codable, Equatable, Sendable, Identifiable {
     /// the same delta download an update uses: only those files are fetched.
     public var isRepairNeeded: Bool { state == "repair-needed" }
     public var canUpdateInPlace: Bool { isPrimary != false }
+    /// A faster drafter is published for this pack, installed or not. S-Mode
+    /// is offered on it, and the launch reads the same answer: Settings and
+    /// the command line once disagreed, and a saved S-Mode started Default.
+    public var offersOptionalDrafter: Bool { optionalDrafter?.available == true }
     /// The faster drafter is published and this pack does not carry it.
     public var isDrafterInstallable: Bool {
         guard let optionalDrafter else { return false }
@@ -305,6 +309,17 @@ extension Array where Element == ModelUpdateInfo {
     /// string comparisons, so a view may call it while it draws; both
     /// sides carry the resolved folder (`ModelLibrary.canonicalURL` here,
     /// the engine's resolved library roots there).
+    /// The check row of `model`, a pack folder or a repo id, matched the way
+    /// `checkRow(installedPath:repoID:)` matches.
+    public func checkRow(forModel model: String) -> ModelUpdateInfo? {
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isFolder = trimmed.hasPrefix("/") || trimmed.hasPrefix("~") || trimmed.hasPrefix("file://")
+        return checkRow(
+            installedPath: isFolder ? ModelLibrary.canonicalURL(for: trimmed).path : nil,
+            repoID: MTPLXModelOption.option(matching: model)?.hfModelID ?? model
+        )
+    }
+
     public func checkRow(installedPath: String?, repoID: String) -> ModelUpdateInfo? {
         if let installedPath {
             return first { $0.path == installedPath }

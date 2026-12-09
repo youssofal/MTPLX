@@ -176,7 +176,15 @@ struct OverdriveReadout: Equatable {
         } else {
             guardLevel = health.guardLevel
         }
-        unsupported = !health.isSupported
+        // On Default cooling the daemon manages nothing and does not look
+        // for the fan helper, so its "telemetry only, no fan controller" is
+        // not a finding: the card said fan control was missing on a Mac
+        // where Setup had just installed it. A Mac without fans is
+        // unsupported on every tier, and any other reason is shown as given.
+        let helperNotLookedFor = !health.effectiveMode.isEnabled
+            && health.controlMode?.lowercased() == "telemetry_only"
+            && !health.isFanlessChassis
+        unsupported = !health.isSupported && !helperNotLookedFor
         // The note is about a governor that is running; an unsupported Mac
         // gets the plain reason instead.
         showsDesktopNote = health.isDesktopChassis && health.isSupported
@@ -286,6 +294,13 @@ struct OverdriveTelemetryCard: View {
                     }
                 }
                 .accessibilityElement(children: .combine)
+            } else if readout.guardState != nil || !readout.rungs.isEmpty {
+                // The heading is drawn for the guard's state too. Without
+                // a sample it says so, never an empty line under "GPU clock".
+                Text(tr("Unavailable"))
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Brand.typeTertiary)
+                    .accessibilityLabel(tr("GPU clock") + ": " + tr("Unavailable"))
             }
             if let fraction = readout.clockFraction {
                 clockBar(fraction)

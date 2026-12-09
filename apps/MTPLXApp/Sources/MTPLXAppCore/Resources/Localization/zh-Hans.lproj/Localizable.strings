@@ -695,7 +695,6 @@
 "hit · total %@ tok" = "命中 · 共计 %@ tok";
 "Homebrew" = "Homebrew";
 "Homebrew CLI updated to %@" = "Homebrew CLI 已更新至 %@";
-"Homebrew didn't update (%@), so your terminal now uses the app's CLI (%@). Open a new terminal." = "Homebrew 未更新 (%@)，因此你的终端现在使用应用的 CLI (%@)。请打开新终端。";
 "Homebrew finished, but MTPLX still was not available on PATH." = "Homebrew 执行完成，但 MTPLX 仍未在 PATH 中可用。";
 "Homebrew finished, but MTPLX still was not available on PATH: %@" = "Homebrew 执行完成，但 MTPLX 仍未在 PATH 中可用：%@";
 "Homebrew required" = "需要 Homebrew";
@@ -1024,7 +1023,6 @@
 "Paged-attention KV cache precision. Restart required." = "分页注意力 KV 缓存精度。需要重启。";
 "parser off" = "解析器已关闭";
 "Paste a complete MTPLX model directory on this Mac." = "粘贴此 Mac 上完整的 MTPLX 模型目录。";
-"Paste a Hugging Face link. The model is checked before anything downloads." = "粘贴 Hugging Face 链接。下载之前会先检查模型。";
 "Paste a Hugging Face org/repo or choose a model folder on this Mac. Added models stay in this list." = "粘贴 Hugging Face org/repo，或选择这台 Mac 上的模型文件夹。添加的模型将保留在此列表中。";
 "Paste a Hugging Face repo or link." = "粘贴 Hugging Face 仓库或链接。";
 "Paste a local model folder first." = "请先粘贴本地模型文件夹。";
@@ -2059,3 +2057,13 @@
 "INSTALLING DRAFTER" = "正在安装起草器";
 "Downloading this model's faster drafter. This happens once, and the model itself is not downloaded again." = "正在下载此模型的更快起草器。只会进行一次，模型本身不会重新下载。";
 "This model runs on the Metal engine at 4-bit g32, 4-bit g64 and 8-bit g64 only, so those are the formats offered." = "此模型在 Metal 引擎上仅支持 4 位 g32、4 位 g64 和 8 位 g64，因此只提供这些格式。";
+"Homebrew couldn't update mtplx, so your terminal now uses the app's CLI (%@, was %@). Open a new terminal." = "Homebrew 无法更新 mtplx，因此你的终端现在使用应用的 CLI（%@，原为 %@）。请打开新终端。";
+"Hermes chats in the Hermes Desktop app. This panel shows its tools, messaging, and status." = "Hermes 在 Hermes Desktop 应用中聊天。此面板显示其工具、消息传递和状态。";
+"Hermes opens in the Hermes Desktop app with file, web, browser, and messaging tools. Open it to start chatting." = "Hermes 在 Hermes Desktop 应用中打开，带有文件、网页、浏览器和消息传递工具。打开它开始聊天。";
+"Open Hermes Desktop" = "打开 Hermes Desktop";
+"Starting…" = "正在启动…";
+"Build canceled" = "构建已取消";
+"%@ already downloaded stays in %@, so the next build reuses it. Delete it there if you no longer want it." = "已下载的 %1$@ 保留在 %2$@ 中，下次构建会继续使用。如果不再需要，请在那里删除。";
+"Files the build already wrote stay in %@. Delete them there if you no longer want them." = "构建已写入的文件保留在 %@ 中。如果不再需要，请在那里删除。";
+"This folder has no config.json, so it is not a model folder." = "此文件夹没有 config.json，因此不是模型文件夹。";
+"Paste a Hugging Face link, or the path of a model folder on this Mac. It is checked before anything downloads." = "粘贴 Hugging Face 链接，或这台 Mac 上模型文件夹的路径。下载之前会先检查。";

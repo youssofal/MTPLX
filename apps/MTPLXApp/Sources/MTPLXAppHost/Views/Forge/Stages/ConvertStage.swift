@@ -97,14 +97,12 @@ struct ConvertStage: View {
 
     private var telemetryRow: some View {
         let progress = orchestrator.downloadProgress
-        let rate = progress?.bytesPerSecond ?? 0
-        let eta = progress?.etaSeconds
         let status = downloadStatusText(progress)
         return HStack(spacing: 14) {
             Text(status)
                 .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .foregroundStyle(rate > 50_000 ? Brand.typeSecondary : Brand.typeTertiary)
-            if rate > 0, let eta, eta > 0 {
+                .foregroundStyle(progress?.isFlowing == true ? Brand.typeSecondary : Brand.typeTertiary)
+            if let eta = progress?.trustedETASeconds {
                 Text(tr("ETA %@", formatDuration(eta)))
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .foregroundStyle(Brand.typeTertiary)
@@ -114,8 +112,11 @@ struct ConvertStage: View {
     }
 
     private func downloadStatusText(_ progress: ForgeDownloadProgress?) -> String {
-        guard let progress else { return "-" }
-        if progress.bytesPerSecond > 50_000 {
+        // Nothing on disk yet: the transfer is still connecting.
+        guard let progress, progress.bytesOnDisk > 0 || progress.label != nil else {
+            return tr("Starting…")
+        }
+        if progress.isFlowing {
             return formatRate(progress.bytesPerSecond)
         }
         let label = progress.label?.replacingOccurrences(of: "_", with: " ") ?? "waiting"

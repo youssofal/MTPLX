@@ -695,7 +695,6 @@
 "hit · total %@ tok" = "ヒット · 合計%@ tok";
 "Homebrew" = "Homebrew";
 "Homebrew CLI updated to %@" = "Homebrew CLIを%@にアップデートしました";
-"Homebrew didn't update (%@), so your terminal now uses the app's CLI (%@). Open a new terminal." = "Homebrewがアップデートされなかったため（%@）、ターミナルではアプリのCLI（%@）が使用されます。新しいターミナルを開いてください。";
 "Homebrew finished, but MTPLX still was not available on PATH." = "Homebrewは完了しましたが、MTPLXがまだPATHにありませんでした。";
 "Homebrew finished, but MTPLX still was not available on PATH: %@" = "Homebrewは完了しましたが、MTPLXがまだPATHにありませんでした: %@";
 "Homebrew required" = "Homebrewが必要です";
@@ -1024,7 +1023,6 @@
 "Paged-attention KV cache precision. Restart required." = "Paged-attention KVキャッシュの精度。再起動が必要です。";
 "parser off" = "パーサーオフ";
 "Paste a complete MTPLX model directory on this Mac." = "このMac上の完全なMTPLXモデルディレクトリを貼り付けてください。";
-"Paste a Hugging Face link. The model is checked before anything downloads." = "Hugging Faceのリンクを貼り付けてください。ダウンロードの前にモデルを確認します。";
 "Paste a Hugging Face org/repo or choose a model folder on this Mac. Added models stay in this list." = "Hugging Faceのorg/repoを貼り付けるか、このMac上のモデルフォルダを選択してください。追加されたモデルはこのリストに残ります。";
 "Paste a Hugging Face repo or link." = "Hugging Faceリポジトリまたはリンクを貼り付けてください。";
 "Paste a local model folder first." = "最初にローカルモデルフォルダを貼り付けてください。";
@@ -2059,3 +2057,13 @@
 "INSTALLING DRAFTER" = "ドラフターをインストール中";
 "Downloading this model's faster drafter. This happens once, and the model itself is not downloaded again." = "このモデルの高速ドラフターをダウンロードしています。一度だけ行われ、モデル本体が再ダウンロードされることはありません。";
 "This model runs on the Metal engine at 4-bit g32, 4-bit g64 and 8-bit g64 only, so those are the formats offered." = "このモデルは Metal エンジン上で 4 ビット g32、4 ビット g64、8 ビット g64 のみで動作するため、これらの形式だけを選べます。";
+"Homebrew couldn't update mtplx, so your terminal now uses the app's CLI (%@, was %@). Open a new terminal." = "Homebrewでmtplxをアップデートできなかったため、ターミナルではアプリのCLI（%@、旧: %@）が使用されます。新しいターミナルを開いてください。";
+"Hermes chats in the Hermes Desktop app. This panel shows its tools, messaging, and status." = "HermesはHermes Desktopアプリでチャットします。このパネルにはツール、メッセージング、ステータスが表示されます。";
+"Hermes opens in the Hermes Desktop app with file, web, browser, and messaging tools. Open it to start chatting." = "HermesはHermes Desktopアプリで開き、ファイル、Web、ブラウザ、メッセージングのツールを備えています。開いてチャットを始めましょう。";
+"Open Hermes Desktop" = "Hermes Desktopを開く";
+"Starting…" = "開始中…";
+"Build canceled" = "ビルドをキャンセルしました";
+"%@ already downloaded stays in %@, so the next build reuses it. Delete it there if you no longer want it." = "ダウンロード済みの%1$@は%2$@に残り、次のビルドで再利用されます。不要な場合はそこから削除してください。";
+"Files the build already wrote stay in %@. Delete them there if you no longer want them." = "ビルドがすでに書き込んだファイルは%@に残ります。不要な場合はそこから削除してください。";
+"This folder has no config.json, so it is not a model folder." = "このフォルダにはconfig.jsonがないため、モデルフォルダではありません。";
+"Paste a Hugging Face link, or the path of a model folder on this Mac. It is checked before anything downloads." = "Hugging Faceのリンク、またはこのMac上のモデルフォルダのパスを貼り付けてください。ダウンロードの前に確認します。";

@@ -186,16 +186,23 @@ public struct MTPLXCommandBuilder: Sendable {
     /// what `mtplx start <target>` would have done. Concrete cache
     /// limits that the user sees in Settings are always passed through
     /// as-is, so the launched daemon matches the visible cap.
+    ///
+    /// `hasOptionalDrafter`: the pack publishes an optional block drafter
+    /// (the engine's check row, `ModelUpdateInfo.offersOptionalDrafter`).
+    /// The engine finds an installed one in the pack or in the shared model
+    /// cache, where this builder's own look at the pack folder cannot see it.
     public func buildServeCommand(
         configuration: MTPLXAppConfiguration,
         target: LaunchTarget? = nil,
-        launchID: String? = nil
+        launchID: String? = nil,
+        hasOptionalDrafter: Bool = false
     ) throws -> DaemonCommand {
         let executableURL = try resolveExecutable(configuration.executablePath)
         let resolved = ResolvedDaemonArgs(
             configuration: configuration,
             target: target,
-            processEnvironment: environment
+            processEnvironment: environment,
+            hasOptionalDrafter: hasOptionalDrafter
         )
 
         // Final allowlist before argv: no config string, however it got
@@ -1021,7 +1028,8 @@ struct ResolvedDaemonArgs {
     init(
         configuration: MTPLXAppConfiguration,
         target: LaunchTarget?,
-        processEnvironment: [String: String] = ProcessInfo.processInfo.environment
+        processEnvironment: [String: String] = ProcessInfo.processInfo.environment,
+        hasOptionalDrafter: Bool = false
     ) {
         let launchFamily = ModelLaunchFamily.detect(configuration.model)
         let isAROnly = launchFamily == .laguna || MTPLXModelOption.isAROnlyReference(configuration.model)
@@ -1211,16 +1219,21 @@ struct ResolvedDaemonArgs {
                 ?? (namesExpectedValue ? TargetPreset.expectedValueExplorationInterval : nil)
         }
         let hasLocalDrafter = MTPLXComputeMode.hasLocalBlockDrafter(atModelPath: configuration.model)
+        // The same three answers Settings shows the mode by. Without the
+        // third, S-Mode saved on a pack whose drafter sits in the shared
+        // cache (Qwen 3.8 27B) launched without `--s-mode`.
         computeMode = configuration.effectiveComputeMode(
             modelFamily: modelFamily,
-            hasLocalDrafter: hasLocalDrafter
+            hasLocalDrafter: hasLocalDrafter,
+            hasOptionalDrafter: hasOptionalDrafter
         )
         pagedKVQuantization = configuration.effectiveKVQuant(modelFamily: modelFamily)
         speculationMode = isAROnly
             ? .auto
             : configuration.effectiveSpeculationMode(
                 modelFamily: modelFamily,
-                hasLocalDrafter: hasLocalDrafter
+                hasLocalDrafter: hasLocalDrafter,
+                hasOptionalDrafter: hasOptionalDrafter
             )
         attentionQuant = configuration.effectiveAttentionQuant(modelFamily: modelFamily)
         ngramTableMode = configuration.effectiveNgramTableMode(

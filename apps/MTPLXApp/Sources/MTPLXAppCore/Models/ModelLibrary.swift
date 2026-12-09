@@ -295,6 +295,26 @@ public struct ModelLibrary: Equatable, Sendable {
         return result
     }
 
+    /// The name the picker lists the pack in `folder` under, for the places
+    /// that name a model from its path alone: the catalog's when the pack
+    /// declares a catalog model, else the pack's own display name, else the
+    /// name it declares. Nil when the folder holds no pack to read, and the
+    /// caller keeps the folder's name.
+    static func listedPackName(atFolder folder: String) -> String? {
+        let directory = URL(fileURLWithPath: folder, isDirectory: true)
+        let metadata = MTPLXRuntimeMetadata.read(at: directory.appendingPathComponent("mtplx_runtime.json").path)
+        let declared = [metadata?.publicModelID, metadata?.rawJSON["served_model_id"] as? String]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        let reference = declared ?? directory.lastPathComponent.replacingOccurrences(of: "--", with: "/")
+        if let official = MTPLXModelOption.option(matching: reference) {
+            return official.displayName
+        }
+        if let name = packDisplayName(in: directory) { return name }
+        guard declared != nil || reference.contains("/") else { return nil }
+        return reference.split(separator: "/").last.map(String.init)
+    }
+
     static func packDisplayName(in directory: URL) -> String? {
         guard let data = try? Data(contentsOf: directory.appendingPathComponent("mtplx-pack.json")),
               let metadata = try? JSONSerialization.jsonObject(with: data) as? [String: Any],

@@ -339,6 +339,11 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
         supported != false
     }
 
+    /// A MacBook Air: no fans, so no cooling tier can change anything.
+    public var isFanlessChassis: Bool {
+        chassisClass?.lowercased().replacingOccurrences(of: "-", with: "_") == "macbook_air"
+    }
+
     /// A Mac Studio, Mac mini, Mac Pro or iMac: a chassis with cooling to
     /// spare, where the guard rarely has to step in.
     public var isDesktopChassis: Bool {

@@ -2207,7 +2207,7 @@ private struct SettingsTabContent: View {
 
     private var settingsModelHasOptionalDrafter: Bool {
         guard draftConfig.model == persistedConfiguration.model else { return false }
-        return projection.snapshot.configuredModelCheck?.optionalDrafter?.available == true
+        return projection.snapshot.configuredModelCheck?.offersOptionalDrafter == true
     }
 
     private var settingsModelSupportsSMode: Bool {

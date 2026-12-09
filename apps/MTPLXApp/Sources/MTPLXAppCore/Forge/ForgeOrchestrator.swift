@@ -52,6 +52,10 @@ public final class ForgeOrchestrator: ObservableObject {
     /// shows a Resume / Discard banner when this is non-empty.
     @Published public private(set) var orphanRuns: [ForgeOrphanRun] = []
 
+    /// What the last canceled build left in the model folder, for the note
+    /// on the Plan stage. Nil when it wrote nothing, and once a build starts.
+    @Published public private(set) var canceledBuildLeftover: ForgeCanceledLeftover?
+
     // MARK: Init
 
     public init(
@@ -120,6 +124,7 @@ public final class ForgeOrchestrator: ObservableObject {
         probeFailure = nil
         publishProgress = nil
         publishFailure = nil
+        canceledBuildLeftover = nil
     }
 
     public func selectSubMode(_ mode: ForgeSubMode) {
@@ -243,6 +248,7 @@ public final class ForgeOrchestrator: ObservableObject {
         buildFailure = nil
         buildPhase = nil
         backendUnavailable = false
+        canceledBuildLeftover = nil
         isBuilding = true
 
         // Auto-advance the wizard to the convert step so the
@@ -294,6 +300,17 @@ public final class ForgeOrchestrator: ObservableObject {
         buildTask?.cancel()
         buildTask = nil
         isBuilding = false
+        // Cancel used to drop back to the recipe and say nothing, with
+        // gigabytes of the source still in the model folder.
+        canceledBuildLeftover = ForgeCanceledLeftover.after(
+            downloadedBytes: downloadProgress?.bytesOnDisk ?? 0,
+            phasesStarted: !convertPhases.isEmpty,
+            source: state.sourceProbe?.hfRepo,
+            modelFolder: modelLibrary.primaryDirectory.path
+        )
+        // The unfinished run is listed, with its Discard, without waiting
+        // for the tab to be opened again.
+        scanForOrphanRuns()
         // Roll wizard back to the Plan step so the user can adjust
         // recipe + retry; partial files in the run dir survive for
         // an opportunistic resume in the future.
@@ -680,6 +697,33 @@ public final class ForgeOrchestrator: ObservableObject {
         isProbing = false
         isBuilding = false
         isPublishing = false
+    }
+}
+
+// MARK: - ForgeCanceledLeftover
+
+public struct ForgeCanceledLeftover: Equatable, Sendable {
+    /// Bytes of the source already downloaded, as the engine counted them.
+    /// Nil for a local source, or when the size is not known.
+    public let downloadedBytes: Int64?
+    /// The model folder the files are in.
+    public let modelFolder: String
+
+    /// What a build canceled at this point left behind; nil when it had
+    /// written nothing. A local source downloads nothing: the engine's
+    /// byte count for it is the size of the user's own folder.
+    static func after(
+        downloadedBytes: Int64,
+        phasesStarted: Bool,
+        source: String?,
+        modelFolder: String
+    ) -> ForgeCanceledLeftover? {
+        guard downloadedBytes > 0 || phasesStarted else { return nil }
+        let localSource = source.flatMap(MTPLXModelOption.canonicalFolderPath) != nil
+        return ForgeCanceledLeftover(
+            downloadedBytes: localSource || downloadedBytes <= 0 ? nil : downloadedBytes,
+            modelFolder: modelFolder
+        )
     }
 }
 

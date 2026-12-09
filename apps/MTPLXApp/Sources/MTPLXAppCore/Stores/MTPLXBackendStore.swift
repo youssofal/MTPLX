@@ -994,13 +994,13 @@ public final class MTPLXBackendStore: ObservableObject {
     /// True when the configured model advertises an optional block drafter
     /// in the latest update check rows.
     public var configuredModelHasOptionalDrafter: Bool {
-        let model = configuration.model
-        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        let folder: String? = (trimmed.hasPrefix("/") || trimmed.hasPrefix("~") || trimmed.hasPrefix("file://"))
-            ? ModelLibrary.canonicalURL(for: trimmed).path
-            : nil
-        let repoID = MTPLXModelOption.option(matching: model)?.hfModelID ?? model
-        return modelUpdates.checkRow(installedPath: folder, repoID: repoID)?.optionalDrafter?.available == true
+        hasOptionalDrafter(forModel: configuration.model)
+    }
+
+    /// The one answer to "does this pack publish an optional drafter" that
+    /// Settings, the header and every launch read.
+    func hasOptionalDrafter(forModel model: String) -> Bool {
+        modelUpdates.checkRow(forModel: model)?.offersOptionalDrafter == true
     }
 
     /// True when the configured model supports S-Mode (by family, local
@@ -1196,7 +1196,8 @@ public final class MTPLXBackendStore: ObservableObject {
             let command = try commandBuilder.buildServeCommand(
                 configuration: next,
                 target: target,
-                launchID: launchID
+                launchID: launchID,
+                hasOptionalDrafter: hasOptionalDrafter(forModel: next.model)
             )
             await recordLaunchScheduling(
                 command: command,
@@ -1333,7 +1334,8 @@ public final class MTPLXBackendStore: ObservableObject {
             let command = (try? commandBuilder.buildServeCommand(
                 configuration: configuration,
                 target: target,
-                launchID: UUID().uuidString
+                launchID: UUID().uuidString,
+                hasOptionalDrafter: hasOptionalDrafter(forModel: configuration.model)
             )) ?? DaemonCommand(
                 executableURL: URL(fileURLWithPath: "/usr/bin/true"),
                 arguments: ["--model", configuration.model]
@@ -1619,7 +1621,8 @@ public final class MTPLXBackendStore: ObservableObject {
             let command = try commandBuilder.buildServeCommand(
                 configuration: configuration,
                 target: target,
-                launchID: launchID
+                launchID: launchID,
+                hasOptionalDrafter: hasOptionalDrafter(forModel: configuration.model)
             )
             await recordLaunchScheduling(
                 command: command,
@@ -1892,7 +1895,8 @@ public final class MTPLXBackendStore: ObservableObject {
             let probeCommand = try? commandBuilder.buildServeCommand(
                 configuration: configuration,
                 target: target,
-                launchID: launchID
+                launchID: launchID,
+                hasOptionalDrafter: hasOptionalDrafter(forModel: configuration.model)
             )
             if let probeCommand,
                supervisor.canAdoptExisting(
@@ -5764,7 +5768,8 @@ public final class MTPLXBackendStore: ObservableObject {
             port: configuration.port,
             apiKey: activeAPIKey,
             workspace: PiIntegration.resolvedWorkspacePath(configuration: configuration),
-            executablePath: configuration.executablePath
+            executablePath: configuration.executablePath,
+            servedModelID: health?.model
         )
         if let pid = launch.processID {
             launchedDeepSeekHarnessServers.insert(pid)

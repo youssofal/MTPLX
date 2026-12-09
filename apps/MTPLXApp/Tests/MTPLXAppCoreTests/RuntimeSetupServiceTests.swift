@@ -363,6 +363,13 @@ final class RuntimeSetupServiceTests: XCTestCase {
         // shim shadows it so the terminal still serves the engine.
         XCTAssertEqual(result.row(.globalCLI)?.state, .done)
         XCTAssertNil(result.row(.globalCLI)?.command)
+        // One clean line beside the green check: what the terminal runs
+        // now. Homebrew's own output (once a wall of outdated packages)
+        // goes to the log, never into the row.
+        XCTAssertEqual(
+            result.row(.globalCLI)?.detail,
+            "Homebrew couldn't update mtplx, so your terminal now uses the app's CLI (1.0.0, was 0.3.7). Open a new terminal."
+        )
         try assertTerminalWrapper(home: home, engine: engine)
     }
 

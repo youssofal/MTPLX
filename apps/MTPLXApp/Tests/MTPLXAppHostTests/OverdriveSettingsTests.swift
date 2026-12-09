@@ -137,6 +137,33 @@ final class OverdriveSettingsTests: XCTestCase {
         XCTAssertEqual(noReason.unsupportedMessage, "Overdrive is not available on this Mac.")
     }
 
+    /// Live QA, 9 Dec 2026: Setup said "Fan control ready", then Cooling on
+    /// the Default tier said the fan controller was missing. On that tier
+    /// the daemon does not look for the helper, so the card does not repeat
+    /// its guess; with a tier that manages cooling it reports what it found.
+    func testDefaultCoolingDoesNotClaimTheFanHelperIsMissing() throws {
+        let reason = "Fan controller (ThermalForge) is not available; running in telemetry-only mode."
+        let onDefault = try XCTUnwrap(OverdriveReadout(OverdriveHealth(
+            mode: "off", dieTempC: 52, fanRPM: 1400, thermalGuardState: "off",
+            controlMode: "telemetry_only", chassisClass: "macbook_pro", supported: false, reason: reason
+        )))
+        XCTAssertFalse(onDefault.unsupported)
+        XCTAssertNil(onDefault.clock, "no sample: the card draws its placeholder, not an empty line")
+        XCTAssertNotNil(onDefault.guardState)
+
+        let onOverdrive = try XCTUnwrap(OverdriveReadout(OverdriveHealth(
+            mode: "max", controlMode: "telemetry_only", chassisClass: "macbook_pro",
+            supported: false, reason: reason
+        )))
+        XCTAssertTrue(onOverdrive.unsupported)
+        XCTAssertTrue(onOverdrive.unsupportedMessage.hasSuffix(reason))
+
+        let fanlessOnDefault = try XCTUnwrap(OverdriveReadout(OverdriveHealth(
+            mode: "off", controlMode: "telemetry_only", chassisClass: "macbook_air", supported: false
+        )))
+        XCTAssertTrue(fanlessOnDefault.unsupported, "a Mac without fans is unsupported on every tier")
+    }
+
     func testTheCardReadsInTheActiveLanguage() throws {
         L10n.activate(.german)
         let readout = try XCTUnwrap(OverdriveReadout(laptopStepDown))
@@ -157,6 +184,7 @@ final class OverdriveSettingsTests: XCTestCase {
             ("desktop", studio),
             ("partial", OverdriveHealth(mode: "balanced", gpuFreqMHz: 1480)),
             ("unsupported", OverdriveHealth(supported: false, reason: "This Mac has no clock control.")),
+            ("no clock sample", OverdriveHealth(mode: "off", dieTempC: 52, fanRPM: 1400, thermalGuardState: "off")),
         ]
         for report in reports {
             let readout = try XCTUnwrap(OverdriveReadout(report.health), report.name)

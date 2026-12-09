@@ -61,6 +61,22 @@ public struct ForgeDownloadProgress: Equatable, Sendable {
         self.label = label
         self.stalledSeconds = stalledSeconds
     }
+
+    /// Throughput worth quoting. Below it the transfer is connecting,
+    /// resuming or stalled.
+    public static let flowingBytesPerSecond: Double = 50_000
+
+    /// Bytes are landing at a real rate.
+    public var isFlowing: Bool {
+        bytesOnDisk > 0 && bytesPerSecond > Self.flowingBytesPerSecond
+    }
+
+    /// The time left, once bytes are landing at a real rate. Nil before
+    /// that: an estimate from the first trickle read "1,571 hours".
+    public var trustedETASeconds: Double? {
+        guard isFlowing, let etaSeconds, etaSeconds > 0 else { return nil }
+        return etaSeconds
+    }
 }
 
 // MARK: - ForgeVerifyRow

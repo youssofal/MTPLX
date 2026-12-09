@@ -45,6 +45,7 @@ struct PlanStage: View {
         ) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
+                    canceledBuildRow
                     sourceRow
                     modelNameRow
                     feasibilityRow
@@ -288,6 +289,26 @@ struct PlanStage: View {
                     detail: tr("The build downloads the model and writes a converted copy. Free up disk space or pick a smaller model.")
                 )
             }
+        }
+    }
+
+    /// After Cancel: what the build left on disk and where.
+    @ViewBuilder
+    private var canceledBuildRow: some View {
+        if let leftover = orchestrator.canceledBuildLeftover {
+            let folder = (leftover.modelFolder as NSString).abbreviatingWithTildeInPath
+            bannerCard(
+                icon: "internaldrive",
+                tint: Brand.typeSecondary,
+                headline: tr("Build canceled"),
+                detail: leftover.downloadedBytes.map {
+                    tr(
+                        "%@ already downloaded stays in %@, so the next build reuses it. Delete it there if you no longer want it.",
+                        ByteCountFormatter.string(fromByteCount: $0, countStyle: .file),
+                        folder
+                    )
+                } ?? tr("Files the build already wrote stay in %@. Delete them there if you no longer want them.", folder)
+            )
         }
     }
 

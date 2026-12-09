@@ -39,9 +39,11 @@ private struct ContentViewBackendSnapshot: Equatable {
         connectionState = backend.connectionState
         startupPhase = backend.startupPhase
         configuration = backend.configuration
-        activeModelLabel = backend.health?.model
-            ?? backend.snapshot?.modelId
-            ?? backend.configuration.model
+        activeModelLabel = MTPLXModelOption.activeModelReference(
+            configured: backend.configuration.model,
+            liveModel: backend.health?.model ?? backend.snapshot?.modelId,
+            liveModelPath: backend.health?.modelPath
+        )
         visionEnabled = MTPLXModelOption.supportsVision(
             model: backend.configuration.model,
             liveVision: backend.health?.vision?.enabled
