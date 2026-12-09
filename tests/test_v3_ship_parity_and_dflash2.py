@@ -67,6 +67,9 @@ def test_release_workflow_downloads_both_macos14_and_macos15_wheels() -> None:
     assert 'mtplx-${TAG#v}-cp3*-cp3*-macosx_14_0_arm64.whl' in yml
     assert 'mtplx-${TAG#v}-cp3*-cp3*-macosx_15_0_arm64.whl' in yml
     assert 'mtplx-${TAG#v}.tar.gz' in yml
+    assert "macosx_14_0_arm64.whl" in yml
+    assert "find dist -name '*macosx_15_0_arm64.whl'" in yml
+    assert "macOS 14 and 15 arm64 wheels" in yml
 
 
 def test_smode_profile_forces_simd_header_on_non_nax_macs(
@@ -381,6 +384,8 @@ def test_offline_safe_auto_fetch_falls_back_to_mtp_without_crashing(
 
     monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
     monkeypatch.delenv("MTPLX_OFFLINE", raising=False)
+    monkeypatch.setattr(nax_detect, "nax_available", lambda: True)
+    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "64G")
     monkeypatch.setattr(
         model_updates,
         "optional_drafter_status",
@@ -388,6 +393,7 @@ def test_offline_safe_auto_fetch_falls_back_to_mtp_without_crashing(
             "available": True,
             "installed": False,
             "default_in_lossless": True,
+            "family": "qwen4_moe",
             "repo_id": "RadixArk/Qwen4-35B-A3B-Dflash2",
         },
     )
@@ -449,3 +455,457 @@ def test_calibration_disables_static_tune_on_qwen4_moe_and_inkling_and_pins_mtp(
         Path(__file__).resolve().parents[1] / "mtplx/benchmarks/runners/mtp_depth_sweep.py"
     ).read_text(encoding="utf-8")
     assert '"speculation_mode": "mtp"' in sweep_src
+
+
+# ---------------------------------------------------------------------------
+# Block 4: B1-B4 Blockers & P2 Cleanups
+# ---------------------------------------------------------------------------
+
+
+def test_b1_generate_ar_carries_decorator_stack_and_runs_on_counted_runtimes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ast
+    from mtplx.kernels.launch_cuts import _REQUEST_CUTS
+
+    # 1. Verify decorator stack sits on generate_ar and helpers stay bare.
+    gen_path = Path(__file__).resolve().parents[1] / "mtplx/generation.py"
+    tree = ast.parse(gen_path.read_text(encoding="utf-8"))
+    by_name = {n.name: [ast.unparse(d) for d in n.decorator_list] for n in tree.body if isinstance(n, ast.FunctionDef)}
+    assert by_name["_default_lossless_block_drafter_family"] == []
+    assert by_name["_maybe_generate_block_draft"] == []
+    assert by_name["generate_ar"] == [
+        "_with_prefill_context_tokens",
+        "_with_inkling_attention_receipt",
+        "_with_inkling_convolution_receipt",
+        "counted_request",
+    ]
+
+    # 2. Helper works outside any counted scope on BOTH counted runtime kinds.
+    assert _REQUEST_CUTS.get() is None
+    rt_moe = SimpleNamespace(
+        routed_moe_lane=True,
+        model=SimpleNamespace(args=SimpleNamespace(model_type="qwen4_moe")),
+        tokenizer=SimpleNamespace(decode=lambda toks: "", eos_token_id=None, pad_token_id=None),
+        mtp_enabled=True,
+        backend_id="qwen4_moe",
+        model_path=None,
+        diagnostic_counters={},
+    )
+    rt_dense = SimpleNamespace(
+        dense_verify_default=True,
+        model=SimpleNamespace(args=SimpleNamespace(model_type="qwen3_5")),
+        tokenizer=SimpleNamespace(decode=lambda toks: "", eos_token_id=None, pad_token_id=None),
+        mtp_enabled=True,
+        backend_id="qwen3_next",
+        model_path=None,
+        diagnostic_counters={},
+    )
+    assert gen._default_lossless_block_drafter_family(rt_moe) is True
+    assert gen._default_lossless_block_drafter_family(rt_dense) is False
+
+    # 3. Full generate_ar call on pure CPU (max_tokens=0, mocked prefill) succeeds
+    #    on both routed_moe_lane=True and dense_verify_default=True and attaches launch_cuts.
+    fake_prompt_state = SimpleNamespace(
+        trunk_cache=[],
+        logits=None,
+        prompt_eval_time_s=0.001,
+        cached_tokens=0,
+        cache_hit=False,
+        suffix_tokens=4,
+        cache_source="none",
+        restore_mode="cold",
+        cache_restore_time_s=0.0,
+        ssd_cache_hit=False,
+        ssd_cached_tokens=0,
+        ssd_restore_s=0.0,
+        ssd_suffix_tokens=0,
+        cache_miss_reason=None,
+        prefill_chunk_count=1,
+        prefill_chunk_tokens=4,
+    )
+    monkeypatch.setattr(gen, "restore_or_prefill_prompt_state", lambda *_a, **_kw: fake_prompt_state)
+    monkeypatch.setattr(gen, "_runtime_counter_snapshot", lambda _rt: {})
+    monkeypatch.setattr(gen, "_snapshot_gdn_wide_recurrence", lambda: {})
+    monkeypatch.setattr(gen, "_snapshot_site_dispatch_totals", lambda: {})
+
+    for rt in (rt_moe, rt_dense):
+        out = gen.generate_ar(
+            rt,
+            [1, 2, 3, 4],
+            max_tokens=0,
+            sampler=SamplerConfig(temperature=1.0, top_p=0.95, top_k=20),
+            seed=0,
+            stop_token_ids=set(),
+        )
+        assert out.tokens == []
+        assert hasattr(out.stats, "launch_cuts")
+        assert isinstance(out.stats.launch_cuts, dict)
+
+
+def test_b3_drafter_memory_exclusion_resident_pricing_planner_replay_and_gating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import struct
+    from mtplx.engine_session import model_weights_bytes
+
+    gib = memory_plan.GIB
+
+    # 1. model_weights_bytes excludes block_drafter/ and drafter/ (and hidden staging)
+    #    while preserving mtp/weights.safetensors.
+    pack = tmp_path / "Qwen4-35B-A3B-MTPLX-Bare-Speed"
+    (pack / "mtp").mkdir(parents=True)
+    (pack / "block_drafter").mkdir()
+    (pack / "drafter").mkdir()
+    (pack / ".block_drafter.staging").mkdir()
+    (pack / "model.safetensors").write_bytes(b"a" * 2048)
+    (pack / "mtp" / "weights.safetensors").write_bytes(b"b" * 512)
+    (pack / "block_drafter" / "model.safetensors").write_bytes(b"c" * 99999)
+    (pack / "drafter" / "model.safetensors").write_bytes(b"d" * 88888)
+    (pack / ".block_drafter.staging" / "model.safetensors").write_bytes(b"e" * 77777)
+    assert model_weights_bytes(pack) == 2560
+
+    # 2. qwen3_5 64L + MTP maps to qwen3_8 default (1.25 GiB) and BF16 safetensors
+    #    header estimates 4-bit resident bytes (NOT raw 3.58 GiB BF16 disk size).
+    q27_cfg = {
+        "model_type": "qwen3_5",
+        "text_config": {
+            "model_type": "qwen3_5_text",
+            "num_hidden_layers": 64,
+            "mtp_num_hidden_layers": 1,
+        },
+    }
+    assert memory_plan.block_drafter_memory_bytes(q27_cfg, active=True) == int(1.25 * gib)
+
+    # Synthetic BF16 safetensors header representing 3.58 GiB linear weights -> 4-bit ~1.01 GiB + 64 MiB ring.
+    bf16_dir = tmp_path / "q27_bf16_drafter"
+    bf16_dir.mkdir()
+    (bf16_dir / "config.json").write_text(json.dumps({"hidden_size": 5120}), encoding="utf-8")
+    # 5 layers x [5120, 17408] x 3 proj + fc [5120, 25600] ~ 1.47B params = 2.94 GiB BF16
+    hdr = {
+        "fc.weight": {"dtype": "BF16", "shape": [5120, 25600], "data_offsets": [0, 5120 * 25600 * 2]},
+        "layers.0.mlp.up_proj.weight": {
+            "dtype": "BF16",
+            "shape": [17408, 5120],
+            "data_offsets": [0, 17408 * 5120 * 2],
+        },
+    }
+    hdr_bytes = json.dumps(hdr).encode("utf-8")
+    (bf16_dir / "model.safetensors").write_bytes(struct.pack("<Q", len(hdr_bytes)) + hdr_bytes)
+    monkeypatch.delenv("MTPLX_BLOCK_DRAFTER_BITS", raising=False)
+    est_27b = memory_plan.block_drafter_memory_bytes(q27_cfg, drafter_path=bf16_dir, active=True)
+    raw_27b = (5120 * 25600 + 17408 * 5120) * 2
+    assert est_27b < raw_27b // 2, f"Expected 4-bit estimate << BF16 raw bytes, got {est_27b} vs {raw_27b}"
+    # Loaded resident bytes override folder estimate directly.
+    assert memory_plan.block_drafter_memory_bytes(
+        q27_cfg, drafter_path=bf16_dir, loaded_weights_bytes=500_000_000, active=True
+    ) == 500_000_000 + memory_plan.BLOCK_DRAFTER_RING_KV_BYTES
+
+    # 3. Planner replay matching Fable YoYo's exact four target windows (local packs if present).
+    home_models = Path.home() / ".mtplx" / "models"
+    q_bare = home_models / "Youssofal--Qwen4-35B-A3B-MTPLX-Bare-Speed"
+    q_opts = home_models / "Youssofal--Qwen4-35B-A3B-MTPLX-Optimized-Speed"
+    q_optq = home_models / "Youssofal--Qwen4-35B-A3B-MTPLX-Optimized-Quality"
+    q27 = home_models / "Youssofal--Qwen3.8-27B-MTPLX-Optimized-Speed"
+    ring = memory_plan.BLOCK_DRAFTER_RING_KV_BYTES
+    d_q4 = 790_326_352
+    if all(d.is_dir() for d in (q_bare, q_opts, q_optq, q27)):
+        def _replay(pack_dir: Path, ram_gib: int, bd: int) -> memory_plan.MemoryPlan:
+            cfg = json.loads((pack_dir / "config.json").read_text(encoding="utf-8"))
+            w = model_weights_bytes(pack_dir)
+            assert w is not None and w > 0
+            return memory_plan.plan_memory(
+                total_ram_bytes=ram_gib * gib,
+                model_weights_bytes=w,
+                kv_bytes_per_token=memory_plan.dense_kv_bytes_per_token_from_config(cfg) or 65536,
+                aux_bytes_per_token=memory_plan.qsa_aux_bytes_per_token_from_config(cfg),
+                mtp_history_bytes_per_token=memory_plan.mtp_history_bytes_per_token_from_config(cfg),
+                prefill_transient_bytes_per_token=0,
+                model_max_context=int((cfg.get("text_config") or cfg).get("max_position_embeddings") or 262144),
+                block_drafter_bytes=bd,
+            )
+
+        assert _replay(q_bare, 36, 0).context_window_fit == 61_440
+        assert _replay(q_opts, 48, d_q4 + ring).context_window_fit == 344_064
+        assert _replay(q_optq, 64, d_q4 + ring).context_window_fit == 253_952
+        p27_36 = _replay(q27, 36, int(1.25 * gib))
+        assert p27_36.model_fits is True
+        assert p27_36.context_window_fit == 36_864
+
+    # 4. Auto-fetch is strictly hardware-gated (36 GB / 24 GB / M1-M4 NEVER auto-download).
+    q4_pack = tmp_path / "Youssofal--Qwen4-35B-A3B-MTPLX-Bare-Speed"
+    q4_pack.mkdir()
+    (q4_pack / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}), encoding="utf-8")
+    install_calls: list[str] = []
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    monkeypatch.delenv("MTPLX_OFFLINE", raising=False)
+    monkeypatch.setattr(
+        model_updates,
+        "optional_drafter_status",
+        lambda *_a, **_kw: {
+            "available": True,
+            "installed": False,
+            "default_in_lossless": True,
+            "family": "qwen4_moe",
+            "repo_id": "RadixArk/Qwen4-35B-A3B-Dflash2",
+        },
+    )
+    monkeypatch.setattr(
+        model_updates,
+        "install_optional_drafter",
+        lambda target, **_kw: (install_calls.append(target), {"drafter_repo_id": "RadixArk/Qwen4-35B-A3B-Dflash2"})[1],
+    )
+    # 36 GB Mac -> skipped
+    monkeypatch.setattr(nax_detect, "nax_available", lambda: True)
+    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "36G")
+    res_36 = public_cmd._maybe_auto_fetch_optional_drafter(q4_pack, emit_stderr_note=False)
+    assert res_36 is not None and res_36.get("skipped_reason") == "hardware_ineligible"
+    assert install_calls == []
+    # M1-M4 (nax_available=False) on 64 GB -> skipped
+    monkeypatch.setattr(nax_detect, "nax_available", lambda: False)
+    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "64G")
+    res_m4 = public_cmd._maybe_auto_fetch_optional_drafter(q4_pack, emit_stderr_note=False)
+    assert res_m4 is not None and res_m4.get("skipped_reason") == "hardware_ineligible"
+    assert install_calls == []
+    # M5 >= 48 GB -> fetches
+    monkeypatch.setattr(nax_detect, "nax_available", lambda: True)
+    res_m5 = public_cmd._maybe_auto_fetch_optional_drafter(q4_pack, emit_stderr_note=False)
+    assert res_m5 is not None and res_m5.get("installed") is True
+    assert len(install_calls) == 1
+
+    # 5. CLI start --no-drafter & --speculation parse and forward through _quickstart_resolve_model.
+    parser = cli.build_parser()
+    start_parsed = parser.parse_args(["start", "--no-drafter", "--speculation", "mtp"])
+    assert start_parsed.no_drafter is True
+    assert start_parsed.speculation == "mtp"
+    serve_parsed = parser.parse_args(["serve", "--no-drafter", "--speculation", "mtp"])
+    assert serve_parsed.no_drafter is True
+
+    captured_fetch: dict[str, Any] = {}
+    resolve_calls = {"n": 0}
+
+    def fake_resolve(_ref, **_kw):
+        resolve_calls["n"] += 1
+        if resolve_calls["n"] == 1:
+            return None, {"error": "model is not available locally"}
+        return str(q4_pack), None
+
+    monkeypatch.setattr(public_cmd, "_resolve_runtime_model_path", fake_resolve)
+    monkeypatch.setattr(
+        public_cmd,
+        "inspect_model",
+        lambda _ref: SimpleNamespace(to_dict=lambda: {"compatibility": {"can_run": True}}),
+    )
+    import mtplx.hf_loader as hf_loader_mod
+
+    monkeypatch.setattr(hf_loader_mod, "pull_model", lambda *_a, **_kw: {"path": str(q4_pack)})
+    monkeypatch.setattr(
+        public_cmd,
+        "_maybe_auto_fetch_optional_drafter",
+        lambda path, **kw: captured_fetch.update({"path": path, **kw}) or None,
+    )
+    public_cmd._quickstart_resolve_model(
+        "Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed",
+        cache_dir=None,
+        download=True,
+        speculation="mtp",
+        no_drafter=True,
+    )
+    assert captured_fetch["speculation"] == "mtp"
+    assert captured_fetch["no_drafter"] is True
+
+    # 6. Scheduler ModelMemoryProfile receives plan.block_drafter_bytes.
+    captured_profile: list[Any] = []
+    import mtplx.batching.v3_scheduler as v3_sched_mod
+
+    monkeypatch.setattr(
+        v3_sched_mod.V3ServerSchedulerAdapter,
+        "from_memory_plan",
+        classmethod(lambda cls, **kw: (captured_profile.append(kw["model_profile"]), SimpleNamespace())[1]),
+    )
+    fake_state = SimpleNamespace(
+        compute_mode=ComputeMode.LOSSLESS,
+        runtime=SimpleNamespace(mtp_enabled=True, model=None),
+        memory_plan=SimpleNamespace(model_weights_bytes=22 * gib, block_drafter_bytes=int(0.85 * gib)),
+        context_window=32768,
+        args=SimpleNamespace(max_active_requests=None, verify_core="native_v3"),
+        model_id="qwen4",
+        model_scheduler=None,
+    )
+    openai_mod._init_v3_scheduler_adapter(fake_state, ram_bytes=64 * gib)
+    assert len(captured_profile) == 1
+    assert captured_profile[0].block_drafter_bytes == int(0.85 * gib)
+
+
+def test_b4_all_three_drafters_pinned_to_apache_revisions_and_plumbed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import mtplx.hf_loader as hf_loader_mod
+
+    expected = {
+        "qwen4_moe": ("RadixArk/Qwen4-35B-A3B-Dflash2", "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8"),
+        "inkling2_loop": ("incoai/Inkling-2-Mini-DFlash2", "4f9088ea66c21f2b99ed657d1941c306b03e84d2"),
+        "qwen3_8": ("incoai/Qwen3.8-27B-DFlash2", "015e795645c74b1a0eeef3b570031fb62e769bc5"),
+    }
+    for fam, (repo_id, sha) in expected.items():
+        spec = model_updates._OPTIONAL_DRAFTER_REGISTRY[fam]
+        assert spec.repo_id == repo_id
+        assert spec.revision == sha
+        assert hf_loader_mod._is_commit_sha(spec.revision)
+
+    # Verify install_optional_drafter forwards spec.revision -> pull_optional_component
+    pack = tmp_path / "Youssofal--Qwen4-35B-A3B-MTPLX-Bare-Speed"
+    pack.mkdir()
+    (pack / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}), encoding="utf-8")
+
+    dry = model_updates.install_optional_drafter(str(pack), manifest=None, dry_run=True)
+    assert dry["revision"] == expected["qwen4_moe"][1]
+
+    seen_pull: dict[str, Any] = {}
+
+    def fake_pull_component(repo_id, *, destination, revision=None, **_kw):
+        seen_pull.update({"repo_id": repo_id, "destination": destination, "revision": revision})
+        return {"repo_id": repo_id, "path": str(destination), "resolved_sha": revision, "size_bytes": 123}
+
+    monkeypatch.setattr(model_updates, "pull_optional_component", fake_pull_component)
+    res = model_updates.install_optional_drafter(str(pack), manifest=None, dry_run=False)
+    assert seen_pull["repo_id"] == expected["qwen4_moe"][0]
+    assert seen_pull["revision"] == expected["qwen4_moe"][1]
+    assert res["revision"] == expected["qwen4_moe"][1]
+
+    # Verify pull_optional_component itself forwards revision into snapshot query and downloader.
+    seen_hf: dict[str, Any] = {}
+    dest = pack / "block_drafter"
+
+    def fake_query(repo_id, *, revision=None):
+        seen_hf["query_revision"] = revision
+        return revision, {"config.json": {"size": 2, "blob_id": "b1"}, "model.safetensors": {"size": 4, "blob_id": "b2"}}
+
+    def fake_dl_snapshot(*, repo_id, revision, destination, **_kw):
+        seen_hf["dl_revision"] = revision
+        destination.mkdir(parents=True, exist_ok=True)
+        (destination / "config.json").write_text("{}", encoding="utf-8")
+        (destination / "model.safetensors").write_bytes(b"1234")
+        return destination, 6
+
+    monkeypatch.setattr(hf_loader_mod, "_query_repo_snapshot", fake_query)
+    monkeypatch.setattr(hf_loader_mod, "_download_snapshot_with_structured_progress", fake_dl_snapshot)
+    monkeypatch.setattr(hf_loader_mod, "_verify_staged_manifest_files", lambda *_a, **_kw: None)
+    hf_loader_mod.pull_optional_component(
+        expected["qwen4_moe"][0],
+        destination=dest,
+        revision=expected["qwen4_moe"][1],
+        headroom_bytes=0,
+    )
+    assert seen_hf["query_revision"] == expected["qwen4_moe"][1]
+    assert seen_hf["dl_revision"] == expected["qwen4_moe"][1]
+
+
+def test_p2_qwen38_heuristic_health_hint_simd_tag_and_verify_declines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Tightened qwen3_8 heuristic rejects Qwen 3.6 27B and Bonsai 27B, accepts Qwen 3.8 27B.
+    q36 = tmp_path / "Youssofal--Qwen3.6-27B-MTPLX-Optimized-Speed-V2"
+    q36.mkdir()
+    (q36 / "config.json").write_text(
+        json.dumps({"model_type": "qwen3_5", "text_config": {"model_type": "qwen3_5_text", "num_hidden_layers": 64, "mtp_num_hidden_layers": 1}}),
+        encoding="utf-8",
+    )
+    bonsai = tmp_path / "Ternary-Bonsai-2-27B-MTPLX-Optimized-Speed"
+    bonsai.mkdir()
+    (bonsai / "config.json").write_text(
+        json.dumps({"model_type": "prism_hadamard_qwen35", "text_config": {"model_type": "qwen3_5_text", "num_hidden_layers": 64, "mtp_num_hidden_layers": 1}}),
+        encoding="utf-8",
+    )
+    (bonsai / "mtplx_runtime.json").write_text(json.dumps({"model_family": "qwen3_8"}), encoding="utf-8")
+    q38 = tmp_path / "Youssofal--Qwen3.8-27B-MTPLX-Optimized-Speed"
+    q38.mkdir()
+    (q38 / "config.json").write_text(
+        json.dumps({"model_type": "qwen3_5", "text_config": {"model_type": "qwen3_5_text", "num_hidden_layers": 64, "mtp_num_hidden_layers": 1}}),
+        encoding="utf-8",
+    )
+    assert model_updates._detect_optional_drafter_family(q36) is None
+    assert serve_loop._block_drafter_family_for_model_dir(q36) is None
+    assert model_updates._detect_optional_drafter_family(bonsai) is None
+    assert serve_loop._block_drafter_family_for_model_dir(bonsai) is None
+    assert model_updates._detect_optional_drafter_family(q38) == "qwen3_8"
+    assert serve_loop._block_drafter_family_for_model_dir(q38) == "qwen3_8"
+
+    # 2. Deduplicated repo IDs come from model_updates.
+    assert serve_loop._registered_block_drafter_repos("qwen4_moe") == ("RadixArk/Qwen4-35B-A3B-Dflash2",)
+    assert serve_loop._registered_block_drafter_repos("qwen3_8") == ("incoai/Qwen3.8-27B-DFlash2",)
+
+    # 3. /health smode_runtime reports missing drafter reason + install command on eligible M5 >=48 GB.
+    q4_pack = tmp_path / "Youssofal--Qwen4-35B-A3B-MTPLX-Bare-Speed"
+    q4_pack.mkdir()
+    (q4_pack / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}), encoding="utf-8")
+    monkeypatch.setattr(nax_detect, "nax_available", lambda: True)
+    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "64G")
+    monkeypatch.setattr(serve_loop, "resolve_block_drafter_path", lambda _mp: None)
+    state_missing = SimpleNamespace(
+        args=SimpleNamespace(speculation="auto", generation_mode="mtp", load_mtp=True, model="Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed", ngram_table="ssd"),
+        runtime=SimpleNamespace(mtp_enabled=True, backend_id="qwen4_exp", model_path=str(q4_pack), model=SimpleNamespace(args=SimpleNamespace(model_type="qwen4_moe"))),
+        model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed",
+        compute_mode=ComputeMode.LOSSLESS,
+        memory_budget_bytes=64 * memory_plan.GIB,
+        block_drafter_active=False,
+    )
+    smode_rt = openai_mod._build_smode_runtime_payload(state_missing, resolved_mode=ComputeMode.LOSSLESS)
+    assert smode_rt["speculation_active"] == "mtp"
+    assert smode_rt["block_drafter_unavailable_reason"] == "drafter_not_installed"
+    assert "mtplx models --install-drafter" in smode_rt["block_drafter_install_command"]
+
+    # 4. S-Mode M1-M4 pipeline names end in _simd (mocking mx.fast.metal_kernel, ZERO Metal compilation).
+    import mlx.core as mx
+    from mtplx.smode import prefill_w4a8
+
+    recorded_names: list[str] = []
+    monkeypatch.setattr(nax_detect, "nax_available", lambda: False)
+    monkeypatch.setattr(mx.fast, "metal_kernel", lambda *, name, **_kw: (recorded_names.append(name), name)[1])
+    prefill_w4a8.reset_prefill_w4a8_caches()
+    try:
+        prefill_w4a8._quant_act_int8_kernel(force_simd=False)
+        prefill_w4a8._w4a8_prefill_kernel(force_simd=False)
+        prefill_w4a8._w4a8_splitk_reduce_kernel(force_simd=False)
+        prefill_w4a8._moe_w4a8_prefill_kernel(64, 4, 8, force_simd=False)
+        assert len(recorded_names) == 4
+        assert all(name.endswith("_simd") for name in recorded_names), recorded_names
+    finally:
+        prefill_w4a8.reset_prefill_w4a8_caches()
+
+    # 5. All 4 compiled-verify skip branches in serve_loop record explicit decline counters.
+    adapter = object.__new__(serve_loop.BlockDraftTargetAdapter)
+    adapter._compiled_enabled = True
+    adapter.verify_decline_reasons = {}
+    adapter.verify_site_lifecycle = {}
+    adapter.text_model = SimpleNamespace()
+    adapter.vision_splice = None
+
+    # Skip 1: tiered_rot_kv_adapters
+    adapter.smode_session = SimpleNamespace(tiered_kv_adapters=[object()])
+    adapter.is_widened = False
+    adapter.rope_delta = None
+    adapter.block_size = 8
+    adapter._setup_compiled_verify(reserve_tokens=64)
+    assert adapter.verify_decline_reasons["block_draft_verify_tiered_rot_kv_eager"] == 1
+
+    # Skip 2: dense vision unsplit attention
+    adapter.smode_session = None
+    adapter.is_widened = False
+    adapter.rope_delta = 3
+    monkeypatch.setattr(serve_loop, "_split_full_attention_installed", lambda _m: False)
+    adapter._setup_compiled_verify(reserve_tokens=64)
+    assert adapter.verify_decline_reasons["block_draft_verify_dense_vision_unsplit_attention_eager"] == 1
+
+    # Skip 3: Qwen4 vision not compiled-admitted
+    adapter.is_widened = True
+    adapter.rope_delta = 3
+    monkeypatch.setattr(serve_loop, "_qwen4_vision_compiled_admitted", lambda *_a: False)
+    adapter._setup_compiled_verify(reserve_tokens=64)
+    assert adapter.verify_decline_reasons["block_draft_verify_qwen4_vision_compiled_not_admitted"] == 1
+
+    # Skip 4: Qwen4 wide block exceeds verify_route_max_rows
+    adapter.rope_delta = None
+    adapter.block_size = 999
+    adapter._setup_compiled_verify(reserve_tokens=64)
+    assert adapter.verify_decline_reasons["block_draft_verify_qwen4_verify_width_exceeds_route_max"] == 1

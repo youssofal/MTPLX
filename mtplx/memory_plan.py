@@ -45,9 +45,11 @@ BLOCK_DRAFTER_DEFAULT_BYTES_BY_FAMILY: dict[str, int] = {
     "qwen4_moe": int(0.85 * GIB),
     "qwen4_moe_text": int(0.85 * GIB),
     "inkling2_loop": int(1.0 * GIB),
+    "inkling2_loop_text": int(1.0 * GIB),
     "inkling2": int(1.0 * GIB),
     "inkling": int(1.0 * GIB),
     "qwen3_8": int(1.25 * GIB),
+    "qwen3_8_27b": int(1.25 * GIB),
 }
 DEFAULT_BLOCK_DRAFTER_BYTES = int(0.85 * GIB)
 
@@ -849,6 +851,134 @@ def effective_planning_ram_bytes(
     return total
 
 
+def _block_drafter_family_from_config(config: dict | None) -> str:
+    """Resolve drafter family key for ``BLOCK_DRAFTER_DEFAULT_BYTES_BY_FAMILY``."""
+    if not isinstance(config, dict):
+        return ""
+    text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+    for src in (text, config):
+        mt = str(src.get("model_type") or "").strip().lower().replace("-", "_")
+        if mt in BLOCK_DRAFTER_DEFAULT_BYTES_BY_FAMILY:
+            return mt
+    mt = _model_type_from_config(config).replace("-", "_")
+    if mt in {"qwen3_5", "qwen3_5_text"}:
+        n_layers = text.get("num_hidden_layers") or config.get("num_hidden_layers")
+        n_mtp = text.get("mtp_num_hidden_layers") or config.get("mtp_num_hidden_layers")
+        if n_layers == 64 and int(n_mtp or 0) >= 1:
+            return "qwen3_8"
+    return mt
+
+
+def _estimate_drafter_dir_resident_bytes(
+    root: Path,
+    *,
+    family: str,
+) -> int | None:
+    """Estimate live resident weight bytes from a drafter directory without MLX.
+
+    BF16 checkpoints are quantized on load (4-bit group-64 for Qwen block
+    drafters, 8-bit group-64 for Inkling <= 64 cores), so raw BF16 file size
+    severely overcharges resident memory (e.g. 3.58 GiB disk vs ~1.18 GiB
+    loaded 4-bit for Qwen 3.8 27B). Reads safetensors JSON headers when
+    present; falls back to raw ``*.safetensors`` size for synthetic/already-
+    quantized directories.
+    """
+    import json
+    import struct
+
+    shards = [s for s in sorted(root.glob("*.safetensors")) if s.is_file()]
+    if not shards:
+        return None
+    raw_total = sum(int(s.stat().st_size) for s in shards)
+    if raw_total <= 0:
+        return None
+
+    cfg_path = root / "config.json"
+    if not cfg_path.is_file():
+        return raw_total
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return raw_total
+    if not isinstance(cfg, dict):
+        return raw_total
+    if cfg.get("quantization") or cfg.get("quantization_config"):
+        return raw_total
+
+    is_inkling = family.startswith("inkling") or (
+        isinstance(cfg.get("architectures"), list)
+        and "DFlash2DraftModel" in cfg["architectures"]
+    )
+    env_bits_raw = (
+        os.environ.get("MTPLX_INKLING_DFLASH2_BITS")
+        if is_inkling
+        else os.environ.get("MTPLX_BLOCK_DRAFTER_BITS")
+    )
+    if env_bits_raw is not None:
+        norm = str(env_bits_raw).strip().lower()
+        if norm in {"0", "16", "bf16", "fp16", "off", "false", "no", "none"}:
+            return raw_total
+        try:
+            target_bits = int(norm)
+        except ValueError:
+            target_bits = 8 if is_inkling else 4
+        if target_bits not in (2, 3, 4, 6, 8):
+            return raw_total
+    else:
+        target_bits = 8 if is_inkling else 4
+
+    group_size = 64
+    if not is_inkling:
+        env_gs = (os.environ.get("MTPLX_BLOCK_DRAFTER_GROUP_SIZE") or "").strip()
+        if env_gs.isdigit() and int(env_gs) in (32, 64, 128):
+            group_size = int(env_gs)
+
+    estimated = 0
+    parsed_any = False
+    for shard in shards:
+        try:
+            with shard.open("rb") as fh:
+                hdr_raw = fh.read(8)
+                if len(hdr_raw) < 8:
+                    return raw_total
+                hdr_len = struct.unpack("<Q", hdr_raw)[0]
+                if hdr_len <= 0 or hdr_len > 32 * 1024 * 1024:
+                    return raw_total
+                hdr = json.loads(fh.read(hdr_len))
+        except (OSError, ValueError, struct.error):
+            return raw_total
+        if not isinstance(hdr, dict):
+            return raw_total
+        for name, meta in hdr.items():
+            if name == "__metadata__" or not isinstance(meta, dict):
+                continue
+            parsed_any = True
+            offsets = meta.get("data_offsets")
+            if not (isinstance(offsets, list) and len(offsets) == 2):
+                return raw_total
+            nbytes = int(offsets[1]) - int(offsets[0])
+            dtype = str(meta.get("dtype") or "")
+            shape = meta.get("shape") or []
+            if (
+                dtype in ("BF16", "F16", "F32")
+                and len(shape) == 2
+                and name.endswith(".weight")
+                and not any(
+                    tok in name
+                    for tok in ("candidate_selector", "embed", "norm", "lm_head")
+                )
+                and int(shape[-1]) > 0
+                and int(shape[-1]) % group_size == 0
+            ):
+                out_dim, in_dim = int(shape[0]), int(shape[1])
+                packed = out_dim * ((in_dim * target_bits + 7) // 8)
+                scales_biases = 2 * out_dim * (in_dim // group_size) * 2
+                estimated += packed + scales_biases
+            else:
+                estimated += max(0, nbytes)
+    return estimated if (parsed_any and estimated > 0) else raw_total
+
+
 def block_drafter_memory_bytes(
     config: dict | None = None,
     *,
@@ -860,7 +990,8 @@ def block_drafter_memory_bytes(
     """Resident bytes for an active DFlash2 / block drafter (weights + ring KV).
 
     Returns 0 when ``active`` is False. Uses ``loaded_weights_bytes`` when
-    provided, otherwise measures ``*.safetensors`` files under ``drafter_path``,
+    provided (exact live resident bytes after load-time quantization),
+    otherwise estimates quantized resident bytes from ``drafter_path``,
     falling back to per-family defaults (~0.85 GiB for Qwen4-35B, ~1.0 GiB for
     Inkling 2 Mini, ~1.25 GiB for Qwen3.8-27B).
     """
@@ -869,20 +1000,17 @@ def block_drafter_memory_bytes(
     ring = max(0, int(ring_kv_bytes))
     if loaded_weights_bytes is not None and int(loaded_weights_bytes) > 0:
         return int(loaded_weights_bytes) + ring
+    family = _block_drafter_family_from_config(config)
     if drafter_path is not None:
         try:
             root = Path(drafter_path).expanduser()
             if root.is_dir():
-                total = 0
-                for shard in root.glob("*.safetensors"):
-                    if shard.is_file():
-                        total += int(shard.stat().st_size)
-                if total > 0:
-                    return total + ring
+                estimated = _estimate_drafter_dir_resident_bytes(root, family=family)
+                if estimated is not None and estimated > 0:
+                    return estimated + ring
         except OSError:
             pass
-    mt = _model_type_from_config(config)
-    return BLOCK_DRAFTER_DEFAULT_BYTES_BY_FAMILY.get(mt, DEFAULT_BLOCK_DRAFTER_BYTES)
+    return BLOCK_DRAFTER_DEFAULT_BYTES_BY_FAMILY.get(family, DEFAULT_BLOCK_DRAFTER_BYTES)
 
 
 def os_headroom_floor_bytes(
@@ -1976,18 +2104,6 @@ _FUSED_QSA_SPARSE_FLASH_MODEL_TYPES = frozenset(
 _FUSED_QSA_DICT_DEFAULT_TYPES = frozenset(
     {"qwen4_moe", "qwen4_moe_text", "qwen4", "qwen4_text"}
 )
-
-
-def _model_type_from_config(config: dict | None) -> str:
-    if not isinstance(config, dict):
-        return ""
-    mt = str(config.get("model_type") or "").strip().lower()
-    if mt:
-        return mt
-    text = config.get("text_config")
-    if isinstance(text, dict):
-        return str(text.get("model_type") or "").strip().lower()
-    return ""
 
 
 def _is_qwen4_fused_qsa_family(config: dict | None) -> bool:

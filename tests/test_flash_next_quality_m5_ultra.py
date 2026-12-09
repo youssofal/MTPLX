@@ -66,13 +66,14 @@ def test_m5_ultra_brand_string_classifies_as_modern_m5():
 
 @pytest.mark.parametrize("ram_gib", M5_ULTRA_TIERS)
 def test_catalog_leads_with_optimized_speed_then_quality_on_m5_ultra_tiers(ram_gib):
-    # Optimized Speed leads and Quality follows, as the 27B trio does.
-    lead = ["flash-next-optimized-speed", QUALITY_ID]
+    # V3 flagship Qwen4-35B Opt-Quality leads 64..512 GiB, with Flash-Next Opt-Speed
+    # and Quality directly behind it from 192 GiB.
+    lead = ["qwen4-35b-a3b-optimized-quality", "flash-next-optimized-speed", QUALITY_ID]
     raw = recommended_catalog_ids(memory_gib=ram_gib, chip_tier=MODERN_TIER)
-    assert raw[:2] == lead
+    assert raw[:3] == lead
     assert raw.count(QUALITY_ID) == 1
     visible = recommended_models(memory_gib=ram_gib, chip_tier=MODERN_TIER)
-    assert [m.id for m in visible[:2]] == lead
+    assert [m.id for m in visible[:3]] == lead
     assert default_catalog_model(memory_gib=ram_gib, chip_tier=MODERN_TIER).id == lead[0]
     pack = catalog_model_with_id(QUALITY_ID)
     assert pack.hf_model_id == QUALITY_HF
@@ -84,8 +85,8 @@ def test_catalog_leads_with_optimized_speed_then_quality_on_m5_ultra_tiers(ram_g
 def test_quality_is_offered_but_not_first_below_256_gib():
     for ram_gib in (192, 255.9):
         raw = recommended_catalog_ids(memory_gib=ram_gib, chip_tier=MODERN_TIER)
-        assert raw[0] == "qwen38-27b-optimized-speed"
-        assert QUALITY_ID in raw
+        assert raw[0] == "qwen4-35b-a3b-optimized-quality"
+        assert raw[1:3] == ["flash-next-optimized-speed", QUALITY_ID]
         assert QUALITY_ID in [m.id for m in recommended_models(memory_gib=ram_gib, chip_tier=MODERN_TIER)]
     pack = catalog_model_with_id(QUALITY_ID)
     assert evaluate_feasibility(pack, chip_tier=MODERN_TIER, ram_gib=192, disk_free_gib=1000).verdict == "tight_fit"
@@ -106,10 +107,10 @@ def test_mtplx_start_default_is_optimized_speed_on_m5_ultra(ram_gib, monkeypatch
     # The brand string path, not a pre-classified generation.
     hardware = {"system": "Darwin", "machine": "arm64", "chip": "Apple M5 Ultra", "memory_gib": float(ram_gib)}
     selection = defaults.select_default_model(hardware=hardware)
-    assert selection.hf_model == "Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Speed"
-    assert selection.display_name == "Qwen 3.8 Flash-Next Optimized Speed"
+    assert selection.hf_model == "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality"
+    assert selection.display_name == "Qwen 4 35B-A3B Optimized Quality"
     assert selection.chip_generation == "m5"
-    assert defaults.public_model_id_for_ref(selection.hf_model) == "mtplx-flash-next-optimized-speed"
+    assert defaults.public_model_id_for_ref(selection.hf_model) == "qwen4-35b-a3b-mtplx-optimized-quality"
 
 
 def test_served_id_and_hf_repo_resolve_through_cli_paths():
@@ -228,6 +229,6 @@ def test_swift_catalog_matches_python_on_the_quality_pack():
     assert f"sizeBytes: {pack.size_bytes:_}" in swift
     assert f"peakMemoryGiB: {pack.peak_memory_gib}" in swift
     assert 'hfModelID: "Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Quality"' in swift
-    assert "hardware.unifiedMemoryGiB >= 256" in swift and "hardware.unifiedMemoryGiB >= 96" in swift
+    assert "hardware.unifiedMemoryGiB < 192" in swift and "hardware.unifiedMemoryGiB >= 96" in swift
     feasibility = Path("apps/MTPLXApp/Sources/MTPLXAppCore/Onboarding/ModelFeasibility.swift").read_text()
     assert "memorySafetyFactor: Double = 1.5" in feasibility

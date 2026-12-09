@@ -217,11 +217,27 @@ def _is_ngram_table_filename(name: str) -> bool:
     )
 
 
+_OPTIONAL_DRAFTER_SUBDIRS = frozenset({"block_drafter", "drafter"})
+
+
+def _is_optional_drafter_path(root: Path, shard: Path) -> bool:
+    """True when ``shard`` lives under an optional drafter subdir (priced separately)."""
+    try:
+        rel_parts = shard.relative_to(root).parts[:-1]
+    except ValueError:
+        return False
+    return any(
+        part in _OPTIONAL_DRAFTER_SUBDIRS
+        or part.startswith((".block_drafter.", ".drafter."))
+        for part in rel_parts
+    )
+
+
 def model_weights_bytes(model_path: Any) -> int | None:
     """Total bytes of the model's safetensors shards (weights actually wired
     into memory), following symlink wrappers. None when unknown.
 
-    Recursive on purpose: shipped layouts nest shards below the root — the
+    Recursive on purpose: shipped layouts nest shards below the root - the
     MTP sidecar lives at ``mtp/weights.safetensors`` (artifacts.py) and
     wrapper dirs keep shards under a subdirectory. The old top-level-only
     scan undercounted those (or returned None outright), silently skewing
@@ -230,15 +246,16 @@ def model_weights_bytes(model_path: Any) -> int | None:
     The Flash-Next n-gram sidecar (~30 GiB, single or sharded) is excluded by
     name: it streams from SSD unless ``post_weight_load`` pins it in GPU RAM
     (which the server adds back explicitly via ``_gpu_ple_resident_bytes``).
-    Counting streamed SSD pages here was the 2026-08-28 defect chain (false
-    MODEL DOES NOT FIT, 30G-pessimistic window and bank on 128G Macs)."""
+    Optional ``block_drafter/`` and ``drafter/`` subdirectories are also
+    excluded here and priced separately by ``block_drafter_memory_bytes`` ONLY
+    when the drafter is actually active."""
     try:
         root = Path(str(model_path))
         if not root.is_dir():
             return None
         total = 0
         for shard in root.rglob("*.safetensors"):
-            if _is_ngram_table_filename(shard.name):
+            if _is_ngram_table_filename(shard.name) or _is_optional_drafter_path(root, shard):
                 continue
             try:
                 total += shard.stat().st_size

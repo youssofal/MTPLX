@@ -93,6 +93,7 @@ from .depth import (
 from .model import TargetHead, load_block_drafter
 from .probe import reduce_widened_tap
 from .quantize import (
+    drafter_parameter_bytes,
     drafter_quantization_info,
     quantize_block_drafter,
     resolve_hadamard_h32,
@@ -731,10 +732,10 @@ def block_drafter_dir_has_weights(path: str | Path) -> bool:
     return _is_complete_drafter_dir(Path(path).expanduser())
 
 
-_FAMILY_BLOCK_DRAFTER_REPOS: dict[str, tuple[str, ...]] = {
-    "qwen4_moe": ("RadixArk/Qwen4-35B-A3B-Dflash2",),
-    "qwen3_8": ("incoai/Qwen3.8-27B-DFlash2",),
-}
+def _registered_block_drafter_repos(family: str) -> tuple[str, ...]:
+    from ..model_updates import optional_drafter_repos_for_family
+
+    return optional_drafter_repos_for_family(family)
 
 
 def _block_drafter_hf_cache_roots() -> list[Path]:
@@ -804,39 +805,11 @@ def resolve_hf_cache_block_drafter_snapshot(
 
 def _block_drafter_family_for_model_dir(model_dir: Path) -> str | None:
     """Return ``qwen4_moe`` or ``qwen3_8`` ONLY when ``model_dir`` clearly identifies that family."""
+    from ..model_updates import _detect_optional_drafter_family
 
-    cfg_path = model_dir / "config.json"
-    if cfg_path.is_file():
-        try:
-            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            cfg = None
-        if isinstance(cfg, dict):
-            text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
-            for raw_mt in (text_cfg.get("model_type"), cfg.get("model_type")):
-                mt = str(raw_mt or "").strip().lower().replace("-", "_")
-                if mt in {"qwen4_moe", "qwen4_moe_text"}:
-                    return "qwen4_moe"
-                if mt in {"qwen3_8", "qwen3_8_27b"}:
-                    return "qwen3_8"
-                if mt in {"qwen3_5", "qwen3_5_text"}:
-                    n_layers = text_cfg.get("num_hidden_layers") or cfg.get("num_hidden_layers")
-                    n_mtp = text_cfg.get("mtp_num_hidden_layers") or cfg.get("mtp_num_hidden_layers")
-                    if n_layers == 64 and int(n_mtp or 0) >= 1:
-                        return "qwen3_8"
-    rt_path = model_dir / "mtplx_runtime.json"
-    if rt_path.is_file():
-        try:
-            rt_meta = json.loads(rt_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            rt_meta = None
-        if isinstance(rt_meta, dict):
-            for key in ("model_family", "model_type", "arch_id", "backend_id"):
-                val = str(rt_meta.get(key) or "").strip().lower().replace("-", "_")
-                if val in {"qwen4_moe", "qwen4_moe_text"}:
-                    return "qwen4_moe"
-                if val in {"qwen3_8", "qwen3_8_27b"}:
-                    return "qwen3_8"
+    family = _detect_optional_drafter_family(model_dir)
+    if family in {"qwen4_moe", "qwen3_8"}:
+        return family
     return None
 
 
@@ -975,7 +948,7 @@ def resolve_block_drafter_path(
             if family is not None:
                 break
         if family is not None:
-            for repo_id in _FAMILY_BLOCK_DRAFTER_REPOS.get(family, ()):
+            for repo_id in _registered_block_drafter_repos(family):
                 snap = resolve_hf_cache_block_drafter_snapshot(
                     repo_id, cache_roots=cache_roots
                 )
@@ -1051,10 +1024,20 @@ def load_or_cached_block_drafter(
     )
     cache: dict[tuple[Any, ...], FastBlockDrafterRuntime] | None = getattr(rt, _CACHE_ATTR, None)
     if isinstance(cache, dict) and cache_key in cache:
-        return cache[cache_key]
+        cached_rt = cache[cache_key]
+        cached_bytes = int(getattr(cached_rt, "resident_bytes", 0) or 0)
+        if cached_bytes > 0 and not int(getattr(rt, "block_drafter_bytes", 0) or 0):
+            try:
+                object.__setattr__(rt, "block_drafter_bytes", cached_bytes)
+            except Exception:
+                try:
+                    setattr(rt, "block_drafter_bytes", cached_bytes)
+                except Exception:
+                    pass
+        return cached_rt
 
     # Keep BF16-trained block drafters in their native checkpoint dtype (BF16):
-    # real DFlash2 SwiGLU MLP activations exceed float16's 65,504 ceiling and
+    # real block-drafter SwiGLU MLP activations exceed float16's 65,504 ceiling and
     # overflow to inf/NaN when downcast to FP16, whereas casting only the tiny
     # taps/embed/LM-head boundary tensors keeps StaticContextRing in BF16 (never
     # FP32), preserves 100% fused Metal / NAX Q4 speed, and keeps full acceptance.
@@ -1141,6 +1124,19 @@ def load_or_cached_block_drafter(
         compact_head=compact_head,
         compact_ids=compact_ids,
     )
+    try:
+        resident_bytes = int(drafter_parameter_bytes(drafter))
+    except Exception:
+        resident_bytes = 0
+    drafter_rt.resident_bytes = resident_bytes
+    if resident_bytes > 0:
+        try:
+            object.__setattr__(rt, "block_drafter_bytes", resident_bytes)
+        except Exception:
+            try:
+                setattr(rt, "block_drafter_bytes", resident_bytes)
+            except Exception:
+                pass
     if not isinstance(cache, dict):
         cache = {}
         try:
@@ -2627,6 +2623,20 @@ def _default_block_draft_adapter_reasons(adapter: Any) -> tuple[dict[str, int], 
 
 
 class _BlockDraftAdapterReasonMixin:
+    def _note_verify_decline(self, reason: str) -> None:
+        v_key, is_life = _classify_block_draft_decline("verify", reason)
+        v_map = getattr(self, "verify_decline_reasons", None)
+        if v_map is None:
+            v_map = {}
+            self.verify_decline_reasons = v_map
+        v_map[v_key] = v_map.get(v_key, 0) + 1
+        if is_life:
+            vl_map = getattr(self, "verify_site_lifecycle", None)
+            if vl_map is None:
+                vl_map = {}
+                self.verify_site_lifecycle = vl_map
+            vl_map[reason] = vl_map.get(reason, 0) + 1
+
     def _note_site_non_native(
         self,
         site: Any,
@@ -3765,6 +3775,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         if self.smode_session is not None and getattr(
             self.smode_session, "tiered_kv_adapters", None
         ):
+            self._note_verify_decline("tiered_rot_kv_eager")
             return
         # Bare unpatched qwen3_5 models read cache.offset instead of cache.rope_offset;
         # keep vision requests on eager where DenseMRopeAdapter applies state.plan().
@@ -3773,6 +3784,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             and self.rope_delta is not None
             and not _split_full_attention_installed(self.text_model)
         ):
+            self._note_verify_decline("dense_vision_unsplit_attention_eager")
             return
         # Widened Qwen4 vision requests require M-RoPE axes and a text-only tail block
         # for fixed-bank rope_delta parity (otherwise stay eager, bit-exact with AR).
@@ -3783,6 +3795,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 self.text_model, self.vision_splice, prompt_ids
             )
         ):
+            self._note_verify_decline("qwen4_vision_compiled_not_admitted")
             return
         # Respect Qwen4 verify width ceiling so compiled trace matches eager verify routes.
         if self.is_widened:
@@ -3790,6 +3803,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 from ..models.qwen4_exp import verify_route_max_rows
 
                 if self.block_size > verify_route_max_rows():
+                    self._note_verify_decline("qwen4_verify_width_exceeds_route_max")
                     return
             except Exception:
                 pass

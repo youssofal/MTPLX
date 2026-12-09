@@ -3491,6 +3491,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Download the selected/default model if missing.",
     )
+    _add_advanced_argument(
+        start_model_group,
+        "--no-drafter",
+        action="store_true",
+        advanced_help="Skip automatic best-effort download of the optional block drafter.",
+    )
     start_model_group.add_argument(
         "--yes",
         action="store_true",
@@ -5371,6 +5377,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--download",
         action="store_true",
         help="Download a Hugging Face model if not cached.",
+    )
+    _add_advanced_argument(
+        serve_model_group,
+        "--no-drafter",
+        action="store_true",
+        advanced_help="Skip automatic best-effort download of the optional block drafter.",
     )
     serve_model_group.add_argument(
         "--profile",

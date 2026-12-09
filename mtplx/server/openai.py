@@ -3211,6 +3211,20 @@ def _model_family_for_state(state: "ServerState") -> str:
         return "unknown"
 
 
+def _is_default_lossless_block_drafter_state(state: Any, runtime: Any) -> bool:
+    """True when ``state``/``runtime`` is the allowlisted Qwen4-35B-A3B MoE family."""
+    if _model_family_for_state(state) == "qwen4_moe":
+        return True
+    if runtime is None:
+        return False
+    try:
+        from mtplx.generation import _default_lossless_block_drafter_family
+
+        return bool(_default_lossless_block_drafter_family(runtime))
+    except Exception:
+        return False
+
+
 def _reasoning_codec_for_state(state: "ServerState") -> "ReasoningCodec":
     """Family-resolved reasoning codec (effort levels live per-family)."""
     descriptor = _backend_descriptor(state)
@@ -5663,8 +5677,35 @@ class ServerState:
         self.v3_scheduler_hook = _load_optional_v3_scheduler_hook()
         self.block_drafter_active = False
         self.block_drafter_path: str | None = None
+        self.block_drafter_loaded_bytes: int = 0
+        self.block_drafter_unavailable_reason: str | None = None
+        self.block_drafter_install_command: str | None = None
         if self.runtime is not None and getattr(self.runtime, "dflash2", None) is not None:
             self.block_drafter_active = True
+            self.block_drafter_loaded_bytes = int(
+                getattr(self.runtime, "dflash2_bytes", 0) or 0
+            )
+        elif (
+            self.runtime is not None
+            and getattr(self.runtime, "backend_id", None) == "inkling2_loop"
+        ):
+            _ink_status = getattr(self.runtime, "dflash2_status", None)
+            if (
+                isinstance(_ink_status, Mapping)
+                and _ink_status.get("enabled") is False
+                and _ink_status.get("reason")
+                in {"drafter_not_found", "drafter_missing_weights"}
+                and _ink_status.get("trigger")
+                in {"lossless_default_dflash2", "s_mode", "speculation_block_drafter"}
+            ):
+                _ink_cmd = _ink_status.get("install_command")
+                self.block_drafter_unavailable_reason = str(_ink_status["reason"])
+                self.block_drafter_install_command = str(_ink_cmd) if _ink_cmd else None
+                if _ink_status.get("trigger") == "lossless_default_dflash2":
+                    _startup_line(
+                        "[5/6] Block drafter not installed; using native MTP."
+                        + (f" Install with: {_ink_cmd}" if _ink_cmd else "")
+                    )
         elif (
             self.runtime is not None
             and bool(getattr(self.runtime, "mtp_enabled", False))
@@ -5683,7 +5724,7 @@ class ServerState:
             elif _spec_flag == "auto":
                 if self.compute_mode.wire_name != "lossless":
                     _want_eager_bd = True
-                elif _model_family_for_state(self) == "qwen4_moe":
+                elif _is_default_lossless_block_drafter_state(self, self.runtime):
                     try:
                         from mtplx.nax_detect import lossless_default_dflash2_eligible
 
@@ -5706,7 +5747,7 @@ class ServerState:
                             getattr(self.runtime, "model_path", None)
                         )
                         if _bd_path is not None:
-                            self.model_scheduler.submit_foreground(
+                            _bd_rt = self.model_scheduler.submit_foreground(
                                 load_or_cached_block_drafter,
                                 self.runtime,
                                 _bd_path,
@@ -5714,9 +5755,46 @@ class ServerState:
                             ).result()
                             self.block_drafter_active = True
                             self.block_drafter_path = str(_bd_path)
+                            self.block_drafter_loaded_bytes = int(
+                                getattr(_bd_rt, "resident_bytes", 0)
+                                or getattr(self.runtime, "block_drafter_bytes", 0)
+                                or 0
+                            )
                             _startup_line(
                                 f"[5/6] Block drafter loaded: {_bd_path}"
                             )
+                        else:
+                            from mtplx.model_updates import optional_drafter_status
+
+                            _mp = getattr(self.runtime, "model_path", None)
+                            _dstatus = (
+                                optional_drafter_status(
+                                    _mp,
+                                    repo_id=getattr(args, "model", None),
+                                    check_hf_cache=False,
+                                )
+                                if _mp
+                                else None
+                            )
+                            if isinstance(_dstatus, Mapping) and _dstatus.get("available"):
+                                _missing_reason = (
+                                    "drafter_missing_weights"
+                                    if _dstatus.get("config_only")
+                                    else "drafter_not_installed"
+                                )
+                                _install_cmd = _dstatus.get("install_command")
+                                self.block_drafter_unavailable_reason = _missing_reason
+                                self.block_drafter_install_command = (
+                                    str(_install_cmd) if _install_cmd else None
+                                )
+                                _startup_line(
+                                    "[5/6] Block drafter not installed; using native MTP."
+                                    + (
+                                        f" Install with: {_install_cmd}"
+                                        if _install_cmd
+                                        else ""
+                                    )
+                                )
                 except Exception as _bd_exc:
                     LOGGER.warning(
                         "[mtplx] block drafter preload skipped (%s); falling back to native MTP",
@@ -6031,7 +6109,12 @@ class ServerState:
                 block_drafter_memory_bytes as _plan_block_drafter_bytes,
             )
 
-            _plan_bd_loaded = int(getattr(self.runtime, "dflash2_bytes", 0) or 0) or None
+            _plan_bd_loaded = (
+                int(getattr(self.runtime, "dflash2_bytes", 0) or 0)
+                or int(getattr(self, "block_drafter_loaded_bytes", 0) or 0)
+                or int(getattr(self.runtime, "block_drafter_bytes", 0) or 0)
+                or None
+            )
             _plan_inputs["block_drafter_bytes"] = _plan_block_drafter_bytes(
                 _plan_model_config,
                 drafter_path=getattr(self, "block_drafter_path", None),
@@ -22984,6 +23067,11 @@ def _metrics_envelope(
             )
     if str(envelope.get("compute_mode") or _state_compute_mode_wire(state) or "lossless").strip().lower() != "lossless":
         envelope["lossless"] = False
+    else:
+        envelope.setdefault(
+            "lossless",
+            bool((getattr(state, "precision_fields", None) or {}).get("lossless", True)),
+        )
     return envelope
 
 
@@ -32772,6 +32860,28 @@ def _build_smode_runtime_payload(
         or last_inkling_mode == "block-drafter"
         or (state is not None and getattr(state, "block_drafter_active", False))
     )
+    bd_unavailable_reason: str | None = (
+        str(getattr(state, "block_drafter_unavailable_reason", None) or "").strip() or None
+        if state is not None
+        else None
+    )
+    bd_install_command: str | None = (
+        str(getattr(state, "block_drafter_install_command", None) or "").strip() or None
+        if state is not None
+        else None
+    )
+    if (
+        not bd_unavailable_reason
+        and isinstance(dflash2_status, Mapping)
+        and dflash2_status.get("enabled") is False
+        and dflash2_status.get("reason")
+        in {"drafter_not_found", "drafter_missing_weights"}
+        and dflash2_status.get("trigger")
+        in {"lossless_default_dflash2", "s_mode", "speculation_block_drafter"}
+    ):
+        bd_unavailable_reason = str(dflash2_status["reason"])
+        if dflash2_status.get("install_command"):
+            bd_install_command = str(dflash2_status["install_command"])
     if (
         not bd_loaded
         and spec_flag == "auto"
@@ -32780,7 +32890,7 @@ def _build_smode_runtime_payload(
         and mtp_enabled
         and gen_mode != "ar"
         and not dflash2_declined_load
-        and _model_family_for_state(state) == "qwen4_moe"
+        and _is_default_lossless_block_drafter_state(state, runtime)
     ):
         try:
             from mtplx.block_draft.serve_loop import (
@@ -32795,9 +32905,25 @@ def _build_smode_runtime_payload(
                     "qwen4_moe",
                     memory_budget_bytes=getattr(state, "memory_budget_bytes", None),
                 )
-                and resolve_block_drafter_path(getattr(runtime, "model_path", None)) is not None
             ):
-                bd_loaded = True
+                _mp = getattr(runtime, "model_path", None)
+                if resolve_block_drafter_path(_mp) is not None:
+                    bd_loaded = True
+                elif not bd_unavailable_reason:
+                    bd_unavailable_reason = "drafter_not_installed"
+                    if not bd_install_command and _mp:
+                        from mtplx.model_updates import optional_drafter_status
+
+                        _ds = optional_drafter_status(
+                            _mp,
+                            repo_id=getattr(args, "model", None) if args is not None else None,
+                            check_hf_cache=False,
+                        )
+                        if isinstance(_ds, Mapping):
+                            if _ds.get("config_only"):
+                                bd_unavailable_reason = "drafter_missing_weights"
+                            if _ds.get("install_command"):
+                                bd_install_command = str(_ds["install_command"])
         except Exception:
             pass
     if spec_flag == "off" or gen_mode == "ar":
@@ -32888,6 +33014,10 @@ def _build_smode_runtime_payload(
                 include_last_request_cache=include_last_request_cache,
             )
         )
+    elif bd_unavailable_reason:
+        payload["block_drafter_unavailable_reason"] = bd_unavailable_reason
+        if bd_install_command:
+            payload["block_drafter_install_command"] = bd_install_command
     if (executed_spec is not None and executed_spec != configured_spec) or decline_reason:
         payload["speculation_configured"] = configured_spec
         payload["speculation_executed"] = speculation_active
@@ -36881,6 +37011,10 @@ def _init_v3_scheduler_adapter(
             if isinstance(arg_max, int) and arg_max > 0:
                 explicit_cap = arg_max
 
+        _plan_for_profile = getattr(state, "memory_plan", None)
+        _profile_bd_bytes = int(
+            getattr(_plan_for_profile, "block_drafter_bytes", 0) or 0
+        )
         mem_profile = ModelMemoryProfile(
             config=cfg,
             model_weights_bytes=weights,
@@ -36888,6 +37022,7 @@ def _init_v3_scheduler_adapter(
             kv_layout=kv_layout.wire_name,
             profile_digest=profile_digest,
             has_mtp=bool(getattr(getattr(state, "runtime", None), "mtp_enabled", False)),
+            block_drafter_bytes=_profile_bd_bytes,
         )
         # Qwen4 batched execution driver creates fresh per-slot KV caches in prefill_fn
         # and does not yet restore KV tensors from CowSlotView pages, so COW prefix
@@ -38887,8 +39022,7 @@ def _record_stream_cancellation_metric(
         envelope["request_generation_mode"] = "block-drafter"
         envelope["mtp_depth"] = None
         envelope["request_effective_mtp_depth"] = None
-        envelope["lossless"] = False
-    elif partial_engine.get("lossless") is False:
+    if partial_engine.get("lossless") is False:
         envelope["lossless"] = False
     if _record_request_metrics(state, envelope) is False:
         return
@@ -39067,8 +39201,7 @@ def _record_stream_error_metric(
         envelope["request_generation_mode"] = "block-drafter"
         envelope["mtp_depth"] = None
         envelope["request_effective_mtp_depth"] = None
-        envelope["lossless"] = False
-    elif partial_engine.get("lossless") is False:
+    if partial_engine.get("lossless") is False:
         envelope["lossless"] = False
     if _record_request_metrics(state, envelope) is False:
         return
@@ -47780,7 +47913,6 @@ def _run_generation_steps(
             envelope["long_context_mtp_depth_policy"] = {}
             envelope["block_draft_width"] = bd_dominant_width
             envelope["verify_width_counts"] = bd_width_counts
-            envelope["lossless"] = False
             _remember_block_draft_runtime_widths(
                 state,
                 stats=stats,

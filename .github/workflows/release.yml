@@ -16,7 +16,7 @@ on:
         required: true
         default: false
       publish_release_wheels:
-        description: "Publish the sdist and the macOS 14 arm64 wheels attached to the GitHub release of `ref` (a version tag) to PyPI, keeping files PyPI already has"
+        description: "Publish the sdist and the macOS 14 and 15 arm64 wheels attached to the GitHub release of `ref` (a version tag) to PyPI, keeping files PyPI already has"
         type: boolean
         required: false
         default: false
@@ -127,6 +127,8 @@ jobs:
             --pattern "mtplx-${TAG#v}.tar.gz"
           ls -la dist
           test "$(find dist -name '*.whl' | wc -l)" -ge 1
+          test "$(find dist -name '*macosx_14_0_arm64.whl' | wc -l)" -ge 1
+          test "$(find dist -name '*macosx_15_0_arm64.whl' | wc -l)" -ge 1
       # 2.13.0 first reached PyPI with a wheel that had no executor. Every wheel published here must carry the
       # compiled executor for its own Python.
       - name: Refuse a wheel without the native executor

@@ -14559,10 +14559,6 @@ def _stamp_early_backend_speculation_route(
     return output
 
 
-@_with_prefill_context_tokens
-@_with_inkling_attention_receipt
-@_with_inkling_convolution_receipt
-@counted_request
 def _default_lossless_block_drafter_family(rt: Any) -> bool:
     """True ONLY for ``qwen4_moe`` (Qwen4-35B-A3B), never Flash-Next or Qwen 3.x."""
     candidates: list[str] = []
@@ -15500,6 +15496,10 @@ def _maybe_generate_block_draft(
     )
 
 
+@_with_prefill_context_tokens
+@_with_inkling_attention_receipt
+@_with_inkling_convolution_receipt
+@counted_request
 def generate_ar(
     rt: MTPLXRuntime,
     prompt_ids: list[int],

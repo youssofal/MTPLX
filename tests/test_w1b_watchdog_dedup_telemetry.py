@@ -493,7 +493,7 @@ def test_metrics_envelope_and_record_metrics_block_drafter_and_lossless_false(tm
         state=state_lossless,
     )
     assert env_lossless["generation_mode"] == "block-drafter"
-    assert env_lossless.get("lossless", True) is True
+    assert env_lossless["lossless"] is True
     env_lossless["request_id"] = "chatcmpl-lossless-bd-check"
     srv._record_request_metrics(state_lossless, dict(env_lossless))
     rows_after_lossless = [
@@ -725,6 +725,114 @@ def test_cancelled_and_error_rows_populate_engine_fields_and_live_counters(monke
     assert cancel_row["decline_counters"] == {"block_draft_verify_compiled": 3}
     assert err_row["verify_calls"] == 999
     assert err_row["verify_native_pct"] == 99.7
+
+
+def test_b2_composed_block_drafter_metrics_preserve_lossless_and_flag_smode(
+    monkeypatch, tmp_path: Path
+):
+    """B2 regression test: _run_generation_steps, cancellation, and error paths
+    all record lossless == True on Lossless DFlash2 and lossless == False on S-Mode DFlash2."""
+    from mtplx.generation import GenerationOutput, GenerationStats
+
+    def _run_case(mode: ComputeMode, *, expect_lossless: bool) -> None:
+        state = _fake_state()
+        log_path = tmp_path / f"metrics_{mode.wire_name}.jsonl"
+        monkeypatch.setenv("MTPLX_REQUEST_LOG_JSONL", str(log_path))
+        state.args.generation_mode = "mtp"
+        state.args.depth = 3
+        state.args.adaptive_policy = "expected_value"
+        state.compute_mode = mode
+        state.precision_fields = {"precision": "quality", "lossless": expect_lossless}
+        state.block_drafter_active = True
+        state.runtime.block_drafter = SimpleNamespace(spec=SimpleNamespace(block_size=8))
+        state.runtime.mtp_enabled = True
+        state.flight = FlightRecorder(None)
+        state.begin_foreground = lambda: None
+        state.end_foreground = lambda: None
+        state.requests_completed = 0
+
+        def fake_generate_mtpk(_rt, prompt_ids, **_kwargs):
+            st = GenerationStats(
+                mode="mtp",
+                generated_tokens=8,
+                elapsed_s=0.1,
+                tok_s=80.0,
+                prompt_eval_time_s=0.02,
+                verify_calls=4,
+                accepted_drafts=4,
+                rejected_drafts=4,
+                drafted_tokens=8,
+                speculative_depth=0,
+                executed_speculation_mode="block-drafter",
+                draft_native_rounds=4,
+                verify_native_rounds=4,
+                draft_total_rounds=4,
+                verify_total_rounds=4,
+                compiled_verify_admission={
+                    "block_drafter": {
+                        "active": True,
+                        "block_size": 8,
+                        "verify_width_counts": {"4": 4},
+                    }
+                },
+            )
+            return GenerationOutput(
+                tokens=[11, 12, 13, 14, 15, 16, 17, 18],
+                text="ok",
+                stats=st,
+                finish_reason="stop",
+            )
+
+        monkeypatch.setattr(srv, "generate_mtpk", fake_generate_mtpk)
+        monkeypatch.setattr(srv, "_auto_clear_mlx_cache_after_completed_request", lambda *_a, **_kw: None)
+        monkeypatch.setattr(srv, "_mlx_allocator_public_stats", lambda: {})
+
+        list(
+            srv._run_generation_steps(
+                state,
+                [1, 2, 3, 4],
+                max_tokens=16,
+                temperature=1.0,
+                top_p=0.95,
+                top_k=20,
+                seed=0,
+                request_observability={"request_id": f"req-run-{mode.wire_name}"},
+            )
+        )
+        srv._record_stream_cancellation_metric(
+            state,
+            response_id=f"req-cancel-{mode.wire_name}",
+            session_id="sess-b2",
+            prompt_tokens=4,
+            streamed_completion_tokens=4,
+            stream_started_s=time.perf_counter() - 0.1,
+            reason="client_disconnected",
+            request_observability={"request_id": f"req-cancel-{mode.wire_name}"},
+            client_disconnected=True,
+        )
+        srv._record_stream_error_metric(
+            state,
+            response_id=f"req-err-{mode.wire_name}",
+            session_id="sess-b2",
+            prompt_tokens=4,
+            streamed_completion_tokens=4,
+            stream_started_s=time.perf_counter() - 0.1,
+            error=RuntimeError("boom"),
+            request_observability={"request_id": f"req-err-{mode.wire_name}"},
+        )
+
+        rows = [
+            json.loads(line)
+            for line in log_path.read_text(encoding="utf-8").strip().splitlines()
+        ]
+        assert len(rows) == 3
+        for row in rows:
+            assert row["generation_mode"] == "block-drafter"
+            assert "lossless" in row
+            assert row["lossless"] is expect_lossless, (mode.wire_name, row.get("request_id"), row["lossless"])
+
+    _run_case(ComputeMode.LOSSLESS, expect_lossless=True)
+    _run_case(ComputeMode.SMODE_STANDARD, expect_lossless=False)
 
 
 def test_parse_pmset_batt_and_non_blocking_cache():

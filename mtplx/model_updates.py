@@ -99,6 +99,7 @@ _OPTIONAL_DRAFTER_REGISTRY: dict[str, OptionalDrafterSpec] = {
         repo_id="incoai/Inkling-2-Mini-DFlash2",
         target_subdir="drafter",
         approx_bytes=989_975_616,
+        revision="4f9088ea66c21f2b99ed657d1941c306b03e84d2",
         default_in_lossless=True,
     ),
     "qwen4_moe": OptionalDrafterSpec(
@@ -107,6 +108,7 @@ _OPTIONAL_DRAFTER_REGISTRY: dict[str, OptionalDrafterSpec] = {
         repo_id="RadixArk/Qwen4-35B-A3B-Dflash2",
         target_subdir="block_drafter",
         approx_bytes=790_333_844,
+        revision="162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
         default_in_lossless=True,
     ),
     "qwen3_8": OptionalDrafterSpec(
@@ -115,9 +117,18 @@ _OPTIONAL_DRAFTER_REGISTRY: dict[str, OptionalDrafterSpec] = {
         repo_id="incoai/Qwen3.8-27B-DFlash2",
         target_subdir="block_drafter",
         approx_bytes=3_849_113_004,
+        revision="015e795645c74b1a0eeef3b570031fb62e769bc5",
         default_in_lossless=False,
     ),
 }
+
+
+def optional_drafter_repos_for_family(family: str | None) -> tuple[str, ...]:
+    """Return registered optional drafter repo IDs for ``family``."""
+    spec = _OPTIONAL_DRAFTER_REGISTRY.get(str(family or "").strip().lower())
+    if spec is None or not spec.repo_id:
+        return ()
+    return (spec.repo_id,)
 
 
 def _detect_optional_drafter_family(
@@ -140,32 +151,57 @@ def _detect_optional_drafter_family(
             candidates.append(_normalize(text_cfg.get("model_type")))
     runtime = _read_json_dict(pack_dir / "mtplx_runtime.json") if pack_dir.is_dir() else None
     if isinstance(runtime, dict):
+        candidates.append(_normalize(runtime.get("model_family")))
         candidates.append(_normalize(runtime.get("arch_id")))
         candidates.append(_normalize(runtime.get("backend_id")))
         candidates.append(_normalize(runtime.get("model_type")))
+
     for cand in candidates:
-        if cand in {"inkling2_loop", "inkling2"}:
+        if cand in {"inkling2_loop", "inkling2", "inkling2_loop_text"}:
             return "inkling2_loop"
         if cand in {"qwen4_moe", "qwen4_moe_text", "qwen4_35b_a3b"}:
             return "qwen4_moe"
-        if cand in {"qwen3_8", "qwen3_8_27b"}:
-            return "qwen3_8"
-    if isinstance(config, dict):
-        text_cfg = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
-        mt_norm = _normalize(text_cfg.get("model_type") or config.get("model_type"))
-        n_layers = text_cfg.get("num_hidden_layers") or config.get("num_hidden_layers")
-        n_mtp = text_cfg.get("mtp_num_hidden_layers") or config.get("mtp_num_hidden_layers")
-        if mt_norm in {"qwen3_5", "qwen3_5_text"} and n_layers == 64 and int(n_mtp or 0) >= 1:
-            return "qwen3_8"
-    for name_hint in (repo_id, pack_dir.name if pack_dir else None):
-        if not name_hint:
-            continue
-        lower = str(name_hint).lower()
+
+    name_hints: list[str] = []
+    if repo_id:
+        name_hints.append(str(repo_id))
+    if pack_dir:
+        name_hints.append(pack_dir.name)
+        if pack_dir.parent.name == "snapshots" and pack_dir.parent.parent.name:
+            name_hints.append(pack_dir.parent.parent.name)
+        if pack_dir.is_dir():
+            source_marker = read_source_marker(pack_dir)
+            if isinstance(source_marker, dict) and isinstance(source_marker.get("repo_id"), str):
+                name_hints.append(source_marker["repo_id"])
+
+    lower_hints = [hint.lower() for hint in name_hints if hint]
+    for lower in lower_hints:
         if "inkling-2-mini" in lower or "inkling2" in lower:
             return "inkling2_loop"
-        if "qwen4-35b-a3b" in lower:
+        if "qwen4-35b-a3b" in lower or "qwen4_35b_a3b" in lower:
             return "qwen4_moe"
-        if "qwen3.8-27b" in lower or "qwen38-27b" in lower:
+
+    # Never pair the Qwen3.8-27B drafter with Bonsai / prism-hadamard or Qwen 3.5/3.6 27B packs.
+    is_excluded_27b = any(
+        "prism_hadamard" in cand or "bonsai" in cand for cand in candidates
+    ) or any(
+        any(
+            marker in lower
+            for marker in ("bonsai", "qwen3.6", "qwen3_6", "qwen36", "qwen3.5", "qwen3_5", "qwen35")
+        )
+        for lower in lower_hints
+    )
+    if is_excluded_27b:
+        return None
+
+    for cand in candidates:
+        if cand in {"qwen3_8", "qwen3_8_27b"}:
+            return "qwen3_8"
+    for lower in lower_hints:
+        if any(
+            marker in lower
+            for marker in ("qwen3.8-27b", "qwen3_8_27b", "qwen3.8_27b", "qwen38-27b", "qwen-3.8-27b")
+        ):
             return "qwen3_8"
     return None
 
@@ -308,6 +344,8 @@ def optional_drafter_status(
         "config_only": config_only,
         "location": location,
     }
+    if family:
+        payload["family"] = family
     if revision:
         payload["revision"] = revision
     if hf_cache_path is not None:

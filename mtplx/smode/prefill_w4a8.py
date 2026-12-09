@@ -34,6 +34,7 @@ from mtplx.engine.contracts import ChipTier
 from mtplx.smode.profile import (
     PrefillW4A8RefusedError,
     SModeProfile,
+    _effective_force_simd,
     extract_v3_metal_kernel,
     load_v3_common_header,
     record_smode_allocation,
@@ -190,12 +191,13 @@ def _dummy_buffers():
 def _quant_act_int8_kernel(force_simd: bool = False):
     import mlx.core as mx
 
+    effective_simd = _effective_force_simd(force_simd)
     hdr, body = extract_v3_metal_kernel(
         "mtplx_smode_w4a8_prefill.metal",
         "mtplx_smode_quant_act_int8",
-        force_simd=force_simd,
+        force_simd=effective_simd,
     )
-    tag = "simd" if force_simd else "mpp"
+    tag = "simd" if effective_simd else "mpp"
     name = f"mtplx_smode_quant_act_int8_{tag}"
     record_smode_pipeline(name)
     preamble = """
@@ -219,12 +221,13 @@ def _quant_act_int8_kernel(force_simd: bool = False):
 def _w4a8_prefill_kernel(force_simd: bool = False):
     import mlx.core as mx
 
+    effective_simd = _effective_force_simd(force_simd)
     hdr, body = extract_v3_metal_kernel(
         "mtplx_smode_w4a8_prefill.metal",
         "mtplx_smode_w4a8_prefill",
-        force_simd=force_simd,
+        force_simd=effective_simd,
     )
-    tag = "simd" if force_simd else "mpp"
+    tag = "simd" if effective_simd else "mpp"
     name = f"mtplx_smode_w4a8_prefill_{tag}"
     record_smode_pipeline(name)
     preamble = """
@@ -248,12 +251,13 @@ def _w4a8_prefill_kernel(force_simd: bool = False):
 def _w4a8_splitk_reduce_kernel(force_simd: bool = False):
     import mlx.core as mx
 
+    effective_simd = _effective_force_simd(force_simd)
     hdr, body = extract_v3_metal_kernel(
         "mtplx_smode_w4a8_prefill.metal",
         "mtplx_smode_w4a8_splitk_reduce",
-        force_simd=force_simd,
+        force_simd=effective_simd,
     )
-    tag = "simd" if force_simd else "mpp"
+    tag = "simd" if effective_simd else "mpp"
     name = f"mtplx_smode_w4a8_splitk_reduce_{tag}"
     record_smode_pipeline(name)
     preamble = """
@@ -1788,11 +1792,12 @@ def _moe_w4a8_prefill_kernel(
 ):
     import mlx.core as mx
 
-    tag = "simd" if force_simd else "nax"
+    effective_simd = _effective_force_simd(force_simd)
+    tag = "simd" if effective_simd else "nax"
     name = f"mtplx_smode_moe_w{w_bits}a8_g{group_size}_x{xor_rec}_{tag}"
     record_smode_pipeline(name)
     hdr = (
-        load_v3_common_header(force_simd=force_simd)
+        load_v3_common_header(force_simd=effective_simd)
         + "\n"
         + _W4A8_FAST_HEADER_EXTRA
         + "\n"

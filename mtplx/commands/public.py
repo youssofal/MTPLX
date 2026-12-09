@@ -7202,7 +7202,8 @@ def _maybe_auto_fetch_optional_drafter(
     """
     if no_drafter or not pack_dir:
         return None
-    if str(speculation or "").strip().lower().replace("_", "-") in {"mtp", "off"}:
+    spec_norm = str(speculation or "").strip().lower().replace("_", "-")
+    if spec_norm in {"mtp", "off"}:
         return None
     for env_key in ("HF_HUB_OFFLINE", "MTPLX_OFFLINE"):
         if str(os.environ.get(env_key) or "").strip().lower() in {"1", "true", "yes", "on"}:
@@ -7218,7 +7219,11 @@ def _maybe_auto_fetch_optional_drafter(
     if not root.is_dir():
         return None
     try:
-        from mtplx.model_updates import install_optional_drafter, optional_drafter_status
+        from mtplx.model_updates import (
+            _detect_optional_drafter_family,
+            install_optional_drafter,
+            optional_drafter_status,
+        )
 
         status = optional_drafter_status(root, repo_id=repo_id, check_hf_cache=True)
     except Exception:
@@ -7227,8 +7232,28 @@ def _maybe_auto_fetch_optional_drafter(
         return status
     if status.get("installed"):
         return status
-    if not status.get("default_in_lossless") and not include_smode_only:
+    explicit_bd = spec_norm in {"block-drafter", "block", "dflash2"}
+    if not status.get("default_in_lossless") and not include_smode_only and not explicit_bd:
         return status
+    if not include_smode_only and not explicit_bd:
+        try:
+            from mtplx.nax_detect import lossless_default_dflash2_eligible
+
+            family = status.get("family") or _detect_optional_drafter_family(
+                root, repo_id=repo_id
+            )
+            if not lossless_default_dflash2_eligible(family):
+                return {
+                    **status,
+                    "attempted": False,
+                    "skipped_reason": "hardware_ineligible",
+                }
+        except Exception:
+            return {
+                **status,
+                "attempted": False,
+                "skipped_reason": "hardware_ineligible",
+            }
     try:
         installed = install_optional_drafter(
             str(root),
@@ -12815,6 +12840,8 @@ def _cmd_serve_public_impl(args: Any) -> int:
                 **_model_search_kwargs(args),
                 **_quickstart_force_kwargs(args),
                 download=True,
+                speculation=getattr(args, "speculation", None),
+                no_drafter=bool(getattr(args, "no_drafter", False)),
             )
         except KeyboardInterrupt:
             _print_serve_start_line("download cancelled")
@@ -14593,6 +14620,8 @@ def _quickstart_resolve_model(
     download: bool,
     unsafe_force_unverified: bool = False,
     yes: bool = False,
+    speculation: str | None = None,
+    no_drafter: bool = False,
 ) -> tuple[str | None, dict[str, Any]]:
     resolve_kwargs: dict[str, Any] = {"cache_dir": cache_dir}
     if search_dirs:
@@ -14711,6 +14740,8 @@ def _quickstart_resolve_model(
     drafter_fetch = _maybe_auto_fetch_optional_drafter(
         runtime_model,
         repo_id=download_ref,
+        no_drafter=no_drafter,
+        speculation=speculation,
         emit_stderr_note=True,
     )
     return runtime_model, {
@@ -19490,6 +19521,8 @@ def _cmd_quickstart_public_impl(args: Any) -> int:
             **_model_search_kwargs(args),
             **_quickstart_force_kwargs(args),
             download=download and not unplugged,
+            speculation=getattr(args, "speculation", None),
+            no_drafter=bool(getattr(args, "no_drafter", False)),
         )
         if runtime_model is None and unplugged:
             resolution = {
@@ -19585,6 +19618,8 @@ def _cmd_quickstart_public_impl(args: Any) -> int:
                         **_model_search_kwargs(args),
                         **_quickstart_force_kwargs(args),
                         download=True,
+                        speculation=getattr(args, "speculation", None),
+                        no_drafter=bool(getattr(args, "no_drafter", False)),
                     )
                 except KeyboardInterrupt:
                     if json_output:

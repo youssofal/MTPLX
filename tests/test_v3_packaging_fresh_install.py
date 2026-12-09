@@ -209,9 +209,13 @@ def test_v3_release_notes_law2_law4_law6_and_draft_guard():
     assert "Rishabh Changwani" in notes and "#723" in notes
     assert COMPETITOR_RE.search(notes) is None
 
-    # Law 6: Explicit placeholders for overnight A B A B rows, zero provisional numbers.
+    # Law 6: Release notes carry finalized measured rows with zero unresolved placeholders
+    # and zero provisional daytime numbers.
     placeholders = re.findall(r"<!--\s*PENDING_OVERNIGHT_MEASURED_ROW:\s*[a-z0-9_]+\s*-->", notes)
-    assert len(placeholders) >= 15, f"Expected >= 15 overnight placeholders, found {len(placeholders)}"
+    assert not placeholders, f"Found unresolved overnight placeholders: {placeholders}"
+    assert "{MEASURED_" not in notes, "Unresolved {MEASURED_*} placeholder found in release notes"
+    assert "Measured qualification scope" in notes
+    assert "384/384" in notes
     assert "334.58" not in notes, "Provisional daytime 35B speed must not appear in release notes"
     assert "494.8" not in notes, "Provisional daytime microbench speed must not appear in release notes"
 
@@ -244,20 +248,21 @@ def test_mac_app_red_v3_badge_gating_and_13_locales():
 
     required_keys = [
         "Served by the V3 Metal engine",
-        "Off (Lossless)",
-        "S-Mode Standard",
-        "S-Mode Extreme",
-        "S-Mode Standard active (lossy)",
-        "S-Mode Extreme active (lossy)",
-        "Switch to Lossless",
+        "Default is exact. S-Mode is faster. Applies when MTPLX restarts.",
+        "S-Mode is on. Faster, and output can differ slightly from Default.",
+        "Speculation",
+        "Block Drafter",
+        "Native MTP",
+        "Faster drafter",
+        "Faster drafter available",
+        "Faster drafter installed",
+        "The block drafter is drafting, so MTP depth is not in use.",
         "Runtime Receipt",
         "Native Rounds",
-        "Active Routes",
         "Compute Mode",
         "GPU Energy",
         "MLX Fallback",
         "Unavailable",
-        "None",
     ]
     tables: dict[str, dict[str, str]] = {}
     for lproj in lproj_dirs:

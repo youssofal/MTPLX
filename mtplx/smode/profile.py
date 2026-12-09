@@ -1326,9 +1326,7 @@ def extract_v3_metal_kernel(
             depth -= 1
             if depth == 0:
                 body = clean_src[brace_start + 1 : i]
-                common_h = load_v3_common_header(
-                    force_simd=_effective_force_simd(force_simd)
-                )
+                common_h = load_v3_common_header(force_simd=force_simd)
                 return common_h + "\n" + shader_header, body
 
     raise ValueError(f"Unbalanced braces in {shader_name}:{kernel_name}")
