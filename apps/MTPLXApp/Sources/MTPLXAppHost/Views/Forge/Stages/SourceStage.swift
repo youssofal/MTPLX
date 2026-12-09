@@ -40,7 +40,7 @@ struct SourceStage: View {
     var body: some View {
         ForgeStageShell(
             title: tr("Pick a model"),
-            subtitle: tr("Paste a Hugging Face link. We'll check the model before downloading anything."),
+            subtitle: tr("Paste a Hugging Face link. The model is checked before anything downloads."),
             step: .source,
             symbol: "link.circle.fill",
             symbolTint: Brand.accentChrome

@@ -5,9 +5,10 @@ import XCTest
 @testable import MTPLXAppCore
 @testable import MTPLXAppHost
 
-/// The S-Mode dial, the app-wide S-Mode accent, the truthful block drafter
-/// readout, the reasoning effort that must survive unrelated commits, and
-/// the four cooling tiers with Overdrive above Max.
+/// The S-Mode dial, the S-Mode crimson that outlines and never recolors,
+/// the truthful block drafter readout, the reasoning effort that must
+/// survive unrelated commits, and the four cooling tiers with Overdrive
+/// above Max.
 @MainActor
 final class W1FSModeAndCoolingTests: XCTestCase {
     override func setUp() {
@@ -132,27 +133,23 @@ final class W1FSModeAndCoolingTests: XCTestCase {
         )
     }
 
-    func testAccentTokensFollowTheSModeSwitchAndDefaultStaysSteel() {
-        Brand.setSModeActive(false)
-        XCTAssertFalse(Brand.isSModeActive)
-        XCTAssertEqual(Brand.accentChrome, Brand.steel)
-        XCTAssertEqual(Color.mtplxAccent, Brand.steel)
-
-        Brand.setSModeActive(true)
-        XCTAssertTrue(Brand.isSModeActive)
-        XCTAssertEqual(Brand.accentChrome, Brand.sModeRed)
-        XCTAssertEqual(Color.mtplxAccent, Brand.sModeRed)
+    /// S-Mode never recolors the app: the accent, the chrome sheen and
+    /// every standard control stay steel while it is the active mode.
+    func testTheAccentStaysSteelInSMode() {
+        let sheenInDefault = Brand.chromeAccentStops
+        for active in [false, true, false] {
+            Brand.setSModeActive(active)
+            XCTAssertEqual(Brand.isSModeActive, active)
+            XCTAssertEqual(Brand.accentChrome, Brand.steel)
+            XCTAssertEqual(Color.mtplxAccent, Brand.steel)
+            XCTAssertEqual(Brand.chromeAccentStops, sheenInDefault)
+        }
         XCTAssertNotEqual(Brand.sModeRed, Brand.steel)
-
-        Brand.setSModeActive(false)
-        XCTAssertEqual(Brand.accentChrome, Brand.steel)
     }
 
-    /// The whole point of the central switch: a view that is already on
-    /// screen and only names `Brand.accentChrome` turns red when the mode
-    /// flips, and steel again when it flips back, with no call-site change
-    /// and without being rebuilt.
-    func testAMountedViewRecolorsWhenTheModeFlips() throws {
+    /// A view that is on screen and names the accent stays steel when the
+    /// mode flips: what the founder ruled out was red replacing the white.
+    func testAMountedAccentViewDoesNotTurnRedWhenTheModeFlips() throws {
         struct Swatch: View {
             var body: some View { Rectangle().fill(Brand.accentChrome) }
         }
@@ -166,24 +163,56 @@ final class W1FSModeAndCoolingTests: XCTestCase {
         Brand.setSModeActive(true)
         RunLoop.main.run(until: Date().addingTimeInterval(0.1))
         let second = try XCTUnwrap(Self.render(Swatch(), size: size, in: first.host))
-        let crimson = try XCTUnwrap(Self.rgb(second.bitmap, x: 12, y: 12))
-        XCTAssertEqual(crimson.r, 0xF2 / 255.0, accuracy: 0.02)
-        XCTAssertEqual(crimson.g, 0x55 / 255.0, accuracy: 0.02)
+        let still = try XCTUnwrap(Self.rgb(second.bitmap, x: 12, y: 12))
+        XCTAssertEqual(still.r, steel.r, accuracy: 0.005)
+        XCTAssertEqual(still.g, steel.g, accuracy: 0.005)
+        XCTAssertEqual(still.b, steel.b, accuracy: 0.005)
+        XCTAssertFalse(Self.hasCrimson(second.bitmap))
+    }
 
-        Brand.setSModeActive(false)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
-        let third = try XCTUnwrap(Self.render(Swatch(), size: size, in: first.host))
-        let back = try XCTUnwrap(Self.rgb(third.bitmap, x: 12, y: 12))
-        XCTAssertEqual(back.r, 0xC8 / 255.0, accuracy: 0.02)
-
-        // On cream the accent is the darker crimson.
-        Brand.setSModeActive(true)
-        let light = try XCTUnwrap(
-            Self.render(Swatch().environment(\.colorScheme, .light), size: size, appearance: .aqua)
+    /// S-Mode is a crimson rule outside the surface: the surface keeps its
+    /// own color to its own edge, a clear gap follows, then the rule. It
+    /// takes no part in layout and is gone in Default.
+    func testTheSModeOutlineSitsOutsideTheSurfaceAndMovesNoLayout() throws {
+        struct Plate: View {
+            let outlined: Bool
+            var body: some View {
+                // A 40 pt white plate with 10 pt of room around it.
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.white)
+                    .frame(width: 40, height: 40)
+                    .sModeOutline(RoundedRectangle(cornerRadius: 8, style: .continuous), isOn: outlined)
+                    .padding(10)
+                    .background(Color.black)
+            }
+        }
+        let size = CGSize(width: 60, height: 60)
+        XCTAssertEqual(
+            NSHostingView(rootView: Plate(outlined: true)).fittingSize,
+            NSHostingView(rootView: Plate(outlined: false)).fittingSize
         )
-        let lightCrimson = try XCTUnwrap(Self.rgb(light.bitmap, x: 12, y: 12))
-        XCTAssertEqual(lightCrimson.r, 0xC4 / 255.0, accuracy: 0.02)
-        XCTAssertEqual(lightCrimson.g, 0x23 / 255.0, accuracy: 0.02)
+
+        let off = try XCTUnwrap(Self.render(Plate(outlined: false), size: size))
+        XCTAssertFalse(Self.hasCrimson(off.bitmap))
+
+        let on = try XCTUnwrap(Self.render(Plate(outlined: true), size: size))
+        let scale = on.bitmap.pixelsWide / Int(size.width)
+        func pixel(_ x: Double, _ y: Double) throws -> (r: Double, g: Double, b: Double) {
+            try XCTUnwrap(Self.rgb(on.bitmap, x: Int(x * Double(scale)), y: Int(y * Double(scale))))
+        }
+        // The plate is still white, at its center and just inside its edge.
+        for point in [(30.0, 30.0), (11.0, 30.0)] {
+            let p = try pixel(point.0, point.1)
+            XCTAssertGreaterThan(min(p.r, p.g, p.b), 0.95, "plate at \(point)")
+        }
+        // 1 pt outside the plate's left edge: the gap, still the backdrop.
+        let gap = try pixel(9.0, 30.0)
+        XCTAssertLessThan(max(gap.r, gap.g, gap.b), 0.2)
+        // 2.75 pt outside: the middle of the 1.5 pt rule.
+        let rule = try pixel(7.25, 30.0)
+        XCTAssertGreaterThan(rule.r, 0.7)
+        XCTAssertLessThan(rule.g, 0.45)
+        XCTAssertLessThan(rule.b, 0.45)
     }
 
     // MARK: The dial (D-15)
@@ -749,7 +778,7 @@ final class W1FSModeAndCoolingTests: XCTestCase {
     func testTheNewWordsAreTranslated() {
         let keys = [
             "S-Mode Dial", "Compute Mode", "set by macOS", "GPU power", "Thermal pressure",
-            "Managed by the S-Mode block drafter. Applies in Default mode.",
+            "S-Mode drafts in blocks. This setting applies in Default.",
             "Block drafter acceptance appears after your first response.",
             "High Power paused, fans holding Max",
             "Applies until MTPLX restarts. Turn on Advanced in Settings to keep it.",

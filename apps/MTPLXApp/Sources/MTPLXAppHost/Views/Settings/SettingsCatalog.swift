@@ -288,7 +288,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         // The row writes its own help from the drafter's state; this is
         // what search reads for a model that offers one.
         case .fasterDrafter: return tr("An optional add-on that makes S-Mode draft faster on models that offer one. Downloads only the drafter; the model itself is not downloaded again.")
-        case .overdriveMode: return tr("Starts the fans early and, on Max, turns on High Power Mode on AC and battery, so the Mac stays cooler and holds its speed longer. Works the same on Default and S-Mode. Applies when MTPLX restarts.")
+        case .overdriveMode: return tr("Starts the fans early. Max also turns on High Power Mode on AC and battery. Works the same on Default and S-Mode. Applies when MTPLX restarts.")
         case .ngramTable: return tr("Where this model keeps its n-gram table. Both are fast: RAM is quickest, Storage streams it from the SSD and saves memory.")
         case .model: return tr("Path or Hugging Face id of the model MTPLX serves. The model menu in the top bar sets it for you.")
         case .contextWindow: return tr("Empty serves the largest window this Mac fits.")
@@ -302,7 +302,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .profile: return tr("Auto picks the recommended profile for the selected model.")
         case .modelFolders: return tr("Downloads and Forge write to the primary folder. Additional folders are searched in order.")
         case .downloadMirror: return tr("Hugging Face endpoint for model downloads. Your HF token is never sent to a mirror.")
-        case .schedulingMode: return tr("Auto picks the best mode for what you're using. Pick a mode below to use it everywhere. Saved as soon as you pick it. Benchmark runs keep their own single-stream setup.")
+        case .schedulingMode: return tr("Auto picks a mode for each app. Choose one to use it everywhere.")
         case .concurrencyCap: return tr("The most requests that run together in the side-by-side modes. The rest wait their turn. Flash-Next always answers one at a time.")
         case .decodeBatchMax: return tr("How many answers share each GPU step when several requests run together. More serves more clients in total, each a little slower. Same modes as above; not used by Flash-Next.")
         case .admissionWindow: return tr("How long a new request waits for others so they can start together. 0 starts at once; any wait adds to that request's first token. Same modes as above; not used by Flash-Next.")
@@ -317,8 +317,8 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .ssdPolicy: return nil
         case .ssdFolder: return tr("Defaults to ~/.mtplx/session-bank when blank.")
         case .ssdMaxSize: return tr("Auto scales with your Mac's RAM tier (16 GB to 100 GB). Old entries are evicted to stay under the cap.")
-        case .ssdMinPrompt: return tr("Shorter prompts aren't worth the write churn.")
-        case .clearCache: return tr("Clears every saved prompt cache. Anything mid-flight keeps running.")
+        case .ssdMinPrompt: return tr("Prompts shorter than this are not saved to SSD.")
+        case .clearCache: return tr("Clears every saved prompt cache. Running requests are not affected.")
         case .hostPort: return tr("Where clients reach MTPLX on this Mac.")
         case .apiKey: return tr("When set, clients must send this key.")
         case .piOpensIn: return tr("Pi runs in the terminal you pick.")
@@ -333,7 +333,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .thermalPolling: return tr("Required to verify fan ramp before benchmarks.")
         case .executablePath: return tr("Defaults to mtplx in PATH if blank.")
         case .streamCadence: return nil
-        case .stallWatchdog: return tr("Seconds a response may wait on a model that is making no progress before it is cancelled. 0 turns the watchdog off; long prompts and deep reasoning keep reporting progress and are never cut short by this.")
+        case .stallWatchdog: return tr("Seconds a stalled response waits before it is cancelled. 0 turns this off.")
         case .embeddingModels: return tr("One per line: a Hugging Face id or local path, optionally REF=served-id. Serves /v1/embeddings.")
         case .rerankerModels: return tr("Serves /v1/rerank. Listing the same reference here and above loads one copy of the weights for both roles.")
         case .retrievalIdle: return tr("Minutes of inactivity before retrieval weights are unloaded. 0 keeps them resident; they reload on the next request.")

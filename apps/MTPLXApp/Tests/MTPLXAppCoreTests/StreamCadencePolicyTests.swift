@@ -2,25 +2,31 @@ import XCTest
 @testable import MTPLXAppCore
 
 final class StreamCadencePolicyTests: XCTestCase {
-    /// With no override the reveal link runs at the calm answer ceiling on
-    /// every panel: streamed repaints share the GPU with the decode, and a
-    /// 120 Hz link repainted the transcript every 8.3 ms for its whole run.
-    func testUnsetEnvRunsTheCalm30HzAnswerCadenceOnProMotionAndStandardDisplays() {
+    /// With no override the reveal link runs at exactly 60 Hz on every
+    /// panel: every refresh of a standard display, every second one of a
+    /// 120 Hz display. At 200 tok/s that is about 13 characters a tick. The
+    /// floor equals the target, so the system can never halve the link under
+    /// load and double the step.
+    func testUnsetEnvRunsTheAnswerLinkAtExactly60HzOnProMotionAndStandardDisplays() {
         for screen in [120, 60] {
             let cadence = StreamCadencePolicy.resolve(
                 screenMaximumFramesPerSecond: screen,
                 performanceLock: false,
                 environment: [:]
             )
-            XCTAssertEqual(cadence.mode, .calm(30), "\(screen) Hz panel")
-            XCTAssertEqual(cadence.frameRateRange.minimum, 15)
-            XCTAssertEqual(cadence.frameRateRange.maximum, 30)
-            XCTAssertEqual(cadence.frameRateRange.preferred, 30)
-            XCTAssertEqual(cadence.nominalFrameIntervalSeconds, 1.0 / 30.0, accuracy: 1e-9)
+            XCTAssertEqual(cadence.mode, .calm(60), "\(screen) Hz panel")
+            XCTAssertEqual(cadence.frameRateRange.minimum, 60)
+            XCTAssertEqual(cadence.frameRateRange.maximum, 60)
+            XCTAssertEqual(cadence.frameRateRange.preferred, 60)
+            XCTAssertEqual(cadence.nominalFrameIntervalSeconds, 1.0 / 60.0, accuracy: 1e-9)
             XCTAssertEqual(cadence.screenCeilingFPS, screen)
             XCTAssertNil(cadence.envOverrideFPS)
-            XCTAssertEqual(cadence.diagnosticFields["cadence_mode"], "calm_30hz")
+            XCTAssertEqual(cadence.diagnosticFields["cadence_mode"], "calm_60hz")
         }
+        // About 4 characters a token: 200 tok/s lands 13 characters a tick,
+        // the step 100 tok/s had at the old 30 Hz.
+        let charactersPerTick = 200.0 * 4.0 / Double(StreamCadencePolicy.answerMaxFPS)
+        XCTAssertEqual(charactersPerTick, 13.3, accuracy: 0.1)
     }
 
     func testEnvMaxFPSCleanlyCaps120HzDisplayTo60HzForBenchmarks() {

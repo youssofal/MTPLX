@@ -14,10 +14,16 @@ import MTPLXAppCore
 //   - with keyboard focus, the arrow keys pick a side and Space flips.
 //
 // The whole dial is flat geometry: a hairline bezel, two detent marks, a
-// cap and its pointer. No glow, no shadow, no gradient and nothing that
-// animates on its own; the only motion is the cap turning once when the
-// mode changes, and that is skipped under Performance mode or Reduce
-// Motion. It costs nothing while a model streams.
+// cap and its pointer. Nothing animates on its own. Turning it to S-Mode
+// turns the cap once and draws a crimson ring around the bezel, outside
+// it, starting at the S-Mode detent (`sModeOutline`); both are skipped
+// under Performance mode or Reduce Motion. At rest it is still vector
+// geometry and costs nothing while a model streams.
+//
+// Nothing in the dial changes size when the mode changes: both names are
+// set in one weight and one fixed width, and the selection is carried by
+// color alone. A weight that followed the selection made the names a
+// point or two wider and narrower on every turn.
 //
 // The dial only edits the binding. What a change does (apply now, or wait
 // for Apply + Restart) is the owner's decision.
@@ -37,6 +43,7 @@ struct SModeRedDialView: View {
     var onUnavailableTap: (() -> Void)? = nil
 
     @Environment(\.isEnabled) private var isEnabled
+    @FocusState private var knobFocused: Bool
     @State private var hoveredDetent: MTPLXComputeMode?
     @State private var dragNotifiedUnavailable = false
 
@@ -48,6 +55,14 @@ struct SModeRedDialView: View {
     private static let labelWidth: CGFloat = 64
     /// A drag this far to one side picks that side.
     private static let dragThreshold: CGFloat = 8
+    /// The cap lands on its detent and stays: critically damped, so the
+    /// pointer never runs past the mark and comes back.
+    static let turn: Animation = .spring(response: 0.26, dampingFraction: 1.0)
+    /// One weight for both names, selected or not.
+    static let labelFont: Font = .system(size: 12.5, weight: .semibold)
+    /// How far outside the bezel the keyboard focus ring sits: clear of the
+    /// S-Mode ring, which ends 3.5 pt out.
+    private static let focusRingGap: CGFloat = 5
 
     private var sModeUnavailable: Bool {
         sModeUnavailableReason != nil
@@ -142,9 +157,25 @@ struct SModeRedDialView: View {
                 .rotationEffect(Self.angle(for: active))
         }
         .frame(width: Self.knobSize, height: Self.knobSize)
+        // The S-Mode ring follows the dial's own mode, so it answers the
+        // click that turned it. It starts at the S-Mode detent.
+        .sModeOutline(
+            Circle(),
+            isOn: active.isSMode,
+            startAngle: Self.angle(for: .smodeStandard) - .degrees(90),
+            motionEnabled: motionEnabled
+        )
+        // Keyboard focus, in the app's own ink. Drawn outside the bezel in
+        // an overlay, so it changes no layout.
+        .overlay {
+            Circle()
+                .strokeBorder(Brand.typeHi.opacity(knobFocused ? 0.85 : 0), lineWidth: 1.5)
+                .padding(-(Self.focusRingGap + 1.5))
+                .allowsHitTesting(false)
+        }
         .contentShape(Circle())
         .help(sModeUnavailableReason ?? "")
-        .animation(motionEnabled ? .spring(response: 0.24, dampingFraction: 0.82) : nil, value: active)
+        .animation(motionEnabled ? Self.turn : nil, value: active)
         .onTapGesture { select(active.isSMode ? .lossless : .smodeStandard) }
         .gesture(
             DragGesture(minimumDistance: 4)
@@ -161,7 +192,11 @@ struct SModeRedDialView: View {
                     dragNotifiedUnavailable = false
                 }
         )
-        .focusable()
+        // Keyboard focus only: a click turns the dial and does not take
+        // focus, and the system's accent-colored ring is never drawn.
+        .focusable(interactions: .activate)
+        .focusEffectDisabled()
+        .focused($knobFocused)
         .onKeyPress(.leftArrow) { select(.lossless); return .handled }
         .onKeyPress(.rightArrow) { select(.smodeStandard); return .handled }
         .onKeyPress(.space) { select(active.isSMode ? .lossless : .smodeStandard); return .handled }
@@ -190,10 +225,10 @@ struct SModeRedDialView: View {
             select(detent)
         } label: {
             Text(detent.title)
-                .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
+                .font(Self.labelFont)
                 .foregroundStyle(
                     selected
-                        ? Self.tint(for: detent)
+                        ? Brand.typeHi
                         : (!muted && hoveredDetent == detent ? Brand.typeBody : Brand.typeSecondary)
                 )
                 .opacity(muted ? 0.42 : 1)

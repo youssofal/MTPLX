@@ -43,12 +43,12 @@ extension Color {
 // NSColor is built once (static lets); resolving a token at draw time is
 // a key-path read, never an allocation.
 //
-// Each palette also carries the S-Mode accent: one calibrated crimson and
-// its two sheen tones. While S-Mode is the active compute mode the accent
-// tokens (`Brand.accentChrome`, `Brand.chromeAccent`) return it instead of
-// steel, so every accent in the app turns red from one switch
-// (`Brand.setSModeActive`). Surfaces and type are never touched: the red
-// sits over the same jet or cream the user chose.
+// Each palette also carries the S-Mode crimson and its two companion
+// tones. They color one thing: the rule drawn outside the instruments
+// while S-Mode is the active compute mode (`sModeOutline`), with the
+// bright tone on its leading edge and the deep one as its glow. Surfaces,
+// type and the steel accent are never touched: the red sits outside the
+// same jet or cream the user chose.
 
 struct BrandPalette: Sendable {
     /// One sRGB tone with an alpha. The NSColor is created when the
@@ -143,13 +143,13 @@ struct BrandPalette: Sendable {
     let shadowMid: Tone
     let shadowHi: Tone
 
-    // S-Mode accent
-    /// The accent while S-Mode is active. At least 5:1 on every card,
-    /// panel and window surface of its palette.
+    // S-Mode
+    /// The S-Mode outline. At least 5:1 on every card, panel and window
+    /// surface of its palette.
     let sModeAccent: Tone
-    /// Edge stops of the S-Mode sheen (the lit rim of the bevel).
+    /// The outline's leading edge while it draws.
     let sModeSheenBright: Tone
-    /// Middle stop of the S-Mode sheen (the bevel's shadowed belly).
+    /// The glow under that leading edge.
     let sModeSheenDeep: Tone
 
     /// Jet Chrome. True-neutral dark surfaces (R == G == B), off-white
@@ -281,11 +281,12 @@ struct BrandPalette: Sendable {
 // the app's compute mode by `Brand.setSModeActive`.
 //
 // It is an Observation subject, and that is the whole mechanism: a view
-// that reads an accent token while its body runs has read this flag, so
-// SwiftUI re-runs exactly those bodies when the flag flips and they pick
-// up the other color. Nothing else in the tree is touched, no view loses
-// its state, and no call site names S-Mode. The flag sits behind a lock
-// because a token may be read off the main thread.
+// that reads `Brand.isSModeActive` while its body runs has read this flag,
+// so SwiftUI re-runs exactly those bodies when the flag flips. The only
+// readers are the S-Mode outlines (`sModeOutline`), which draw a crimson
+// rule outside the instruments. Nothing else in the tree is touched and no
+// view loses its state. The flag sits behind a lock because it may be
+// read off the main thread.
 
 final class SModeAccent: Observable, @unchecked Sendable {
     static let shared = SModeAccent()
@@ -321,27 +322,36 @@ final class SModeAccent: Observable, @unchecked Sendable {
 // and aliased to `accentChrome` so any missed call site still renders
 // as chrome instead of regressing to the old "AI blue."
 //
-// Red has two meanings and no others: the accent while S-Mode is the
-// active compute mode (`setSModeActive`), and the V3 engine badge
-// (`nativeEngineBadge`). Default mode stays steel.
+// Red has two meanings and no others: the outline drawn outside the
+// instruments while S-Mode is the active compute mode (`sModeOutline`),
+// and the V3 engine badge (`nativeEngineBadge`). The accent itself is
+// steel in both modes: S-Mode never recolors a surface, a control or a
+// number.
 
 enum Brand {
     // MARK: - S-Mode accent
 
-    /// Routes every accent token to the S-Mode crimson (`true`) or back to
-    /// steel (`false`). Called with the app's active compute mode; a call
-    /// that changes nothing costs one comparison.
+    /// Draws (`true`) or retracts (`false`) the S-Mode outlines. Called
+    /// with the app's active compute mode; a call that changes nothing
+    /// costs one comparison.
     @MainActor
     static func setSModeActive(_ active: Bool) {
         _ = SModeAccent.shared.set(active)
     }
 
-    /// True while the accent tokens return the S-Mode crimson.
+    /// True while S-Mode is the active compute mode.
     static var isSModeActive: Bool { SModeAccent.shared.isActive }
 
-    /// The S-Mode crimson whatever the active mode, for a control that
-    /// names S-Mode itself (the dial's S-Mode detent).
+    /// The S-Mode crimson: the outline at rest, and a control that names
+    /// S-Mode itself (the dial's S-Mode detent).
     static let sModeRed = BrandPalette.color(\.sModeAccent)
+
+    /// The bright leading edge of an S-Mode outline while it draws.
+    static let sModeSpark = BrandPalette.color(\.sModeSheenBright)
+
+    /// The glow under that leading edge. It exists only while the outline
+    /// draws; an outline at rest has no shadow.
+    static let sModeGlow = BrandPalette.color(\.sModeSheenDeep)
 
     /// The Default-mode steel whatever the active mode, for a control that
     /// names Default itself (the dial's Default detent).
@@ -417,23 +427,14 @@ enum Brand {
         endPoint: .bottom
     )
 
-    // MARK: - Chrome accents (steel on Default, crimson in S-Mode)
+    // MARK: - Chrome accents (steel in every mode)
 
     /// Polished-steel 5-stop sheen used for `MTPLXChromeText`, the gauge
     /// max tick, hero TPS, ALL-TIME MAX badge, and panel highlights.
     /// Bright top / dim middle / bright bottom so the gradient reads as
     /// light catching a curved bevel. On cream the same shape runs in
     /// graphite: lighter steel at the edges, near-black in the middle.
-    /// In S-Mode the same bevel runs in crimson.
-    static var chromeAccentStops: [Gradient.Stop] {
-        isSModeActive ? sModeSheenStops : steelSheenStops
-    }
-
-    static var chromeAccent: LinearGradient {
-        isSModeActive ? sModeSheen : steelSheen
-    }
-
-    private static let steelSheenStops: [Gradient.Stop] = [
+    static let chromeAccentStops: [Gradient.Stop] = [
         .init(color: BrandPalette.color(\.chromeStop0), location: 0.00),
         .init(color: BrandPalette.color(\.chromeStop1), location: 0.25),
         .init(color: BrandPalette.color(\.chromeStop2), location: 0.55),
@@ -441,20 +442,11 @@ enum Brand {
         .init(color: BrandPalette.color(\.chromeStop4), location: 1.00),
     ]
 
-    private static let sModeSheenStops: [Gradient.Stop] = [
-        .init(color: BrandPalette.color(\.sModeSheenBright), location: 0.00),
-        .init(color: BrandPalette.color(\.sModeAccent), location: 0.25),
-        .init(color: BrandPalette.color(\.sModeSheenDeep), location: 0.55),
-        .init(color: BrandPalette.color(\.sModeAccent), location: 0.80),
-        .init(color: BrandPalette.color(\.sModeSheenBright), location: 1.00),
-    ]
+    static let chromeAccent = LinearGradient(stops: chromeAccentStops, startPoint: .top, endPoint: .bottom)
 
-    private static let steelSheen = LinearGradient(stops: steelSheenStops, startPoint: .top, endPoint: .bottom)
-    private static let sModeSheen = LinearGradient(stops: sModeSheenStops, startPoint: .top, endPoint: .bottom)
-
-    /// The app's one accent. Desaturated steel on Default (polished
-    /// metal, never blue); the calibrated crimson while S-Mode is active.
-    static var accentChrome: Color { isSModeActive ? sModeRed : steel }
+    /// The app's one accent: desaturated steel (polished metal, never
+    /// blue), in Default and in S-Mode alike.
+    static let accentChrome = steel
 
     /// Warm-steel sister tone. Used only to distinguish prefill from
     /// decode on the gauge and to mark warm semantic states.

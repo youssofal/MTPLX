@@ -40,7 +40,7 @@ struct RequestsTab: View {
             }
         } content: {
             if requests.isEmpty {
-                Text(tr("In-flight requests appear here in real time. Each row carries a Cancel button that flips the worker's cancel_event on a best-effort basis."))
+                Text(tr("Running requests appear here. Cancel stops one."))
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 80, alignment: .leading)

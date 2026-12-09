@@ -26,7 +26,7 @@ struct VerifyStage: View {
     var body: some View {
         ForgeStageShell(
             title: tr("Measuring real speed"),
-            subtitle: tr("Running your new model on this Mac to see how fast it actually is."),
+            subtitle: tr("Measuring your new model's speed on this Mac."),
             step: .verify,
             symbol: "checkmark.seal.fill",
             symbolTint: Brand.success

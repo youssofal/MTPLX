@@ -33,7 +33,7 @@ public enum DaemonSupervisorError: Error, Equatable, CustomStringConvertible, Lo
             }
             return tr("Port is already used by another local app (%@).", pidText)
         case .launchIdentityMismatch(let expected, let observed):
-            return tr("MTPLX startup didn't match what we expected. Expected %@, got %@.", expected, observed ?? tr("nothing"))
+            return tr("MTPLX started with the wrong setup. Expected %@, got %@.", expected, observed ?? tr("nothing"))
         case .fanRampTimeout:
             return tr("Couldn't get your fans to max in time.")
         }

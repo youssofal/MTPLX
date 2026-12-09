@@ -89,7 +89,7 @@ public struct AppliesAppearance: ViewModifier {
 /// - `preferredColorScheme` from the store, so the tokens resolve to the
 ///   look the user chose regardless of the macOS Appearance setting.
 /// - `.tint` so all standard controls pick up the brand tone: off-white
-///   or ink on Default, the S-Mode crimson while S-Mode is active.
+///   on jet, ink on cream, in every compute mode.
 /// - `.background(Brand.bgOuter)` as the floor color (the piano radial
 ///   sits on top of this in `ContentView`).
 public struct AppliesBrand: ViewModifier {
@@ -98,7 +98,7 @@ public struct AppliesBrand: ViewModifier {
     public func body(content: Content) -> some View {
         content
             .modifier(AppliesAppearance())
-            .tint(Brand.isSModeActive ? Brand.sModeRed : Brand.accent)
+            .tint(Brand.accent)
             .background(Brand.bgOuter)
     }
 }
@@ -115,9 +115,9 @@ public extension View {
         modifier(AppliesAppearance())
     }
 
-    /// Keeps the app's accent in step with the compute mode: crimson while
-    /// `active`, steel otherwise. Attach to a view that is always mounted
-    /// and knows the active mode.
+    /// Keeps the S-Mode outlines in step with the compute mode: drawn
+    /// while `active`, retracted otherwise. Attach to a view that is always
+    /// mounted and knows the active mode.
     func syncsSModeAccent(active: Bool) -> some View {
         onChange(of: active, initial: true) { _, next in
             Brand.setSModeActive(next)
@@ -135,7 +135,7 @@ extension Color {
     /// Subtle separator on card boundaries and tab-bar hairlines.
     static var mtplxSeparator: Color { Brand.separator }
 
-    /// Warning amber used by ThermalRuleBanner + NewMaxToast.
+    /// Warning amber used by the cooling and memory banners.
     static var mtplxWarning: Color { Brand.warning }
 
     /// Danger red used by ConnectionIssueBanner + degraded states.

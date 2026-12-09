@@ -157,6 +157,14 @@ private struct PremiumPuckBody: View {
             configuration.label
         }
         .frame(width: Brand.controlSize, height: Brand.controlSize)
+        // In S-Mode each puck is ringed in crimson from 12 o'clock. Before
+        // the scale, so the ring lifts with the puck on hover.
+        .sModeOutline(
+            Circle(),
+            startAngle: .degrees(-90),
+            delay: SModeIgnition.pucks,
+            duration: SModeIgnition.short
+        )
         .scaleEffect(scale)
         .shadow(
             color: Brand.accentChrome.opacity(haloOpacity),

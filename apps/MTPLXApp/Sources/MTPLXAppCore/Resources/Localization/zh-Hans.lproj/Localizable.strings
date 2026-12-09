@@ -199,7 +199,7 @@
 "another app" = "另一个应用";
 "Another MTPLX server holds port %@ (pid %@); this app is not connected to it." = "另一个 MTPLX 服务器占用了端口 %@（pid %@）；此应用未连接到它。";
 "Another MTPLX server holds port %@; this app is not connected to it." = "另一个 MTPLX 服务器占用了端口 %@；此应用未连接到它。";
-"Another process is pushing this Mac into memory pressure. Decode can dip while the spike lasts; the engine's own footprint is steady and nothing has been evicted." = "另一个进程正使这台 Mac 陷入内存压力。峰值期间解码速度可能下降；引擎自身的内存占用保持稳定，未逐出任何内容。";
+"Another app is using a lot of memory. Speed may dip until it settles." = "另一个应用占用了大量内存。在它平稳之前速度可能下降。";
 "Another server holds port %@; this app is not connected to it." = "另一个服务器占用了端口 %@；此应用未连接到它。";
 "ANSWER" = "答案";
 "API key" = "API 密钥";
@@ -235,7 +235,7 @@
 "auto bf16" = "自动 bf16";
 "Auto budgets half the RAM left after the model loads. Old prompts are evicted past the cap." = "“自动”会将模型加载后剩余内存的一半作为预算。超过上限后会逐出旧提示。";
 "auto fp16" = "自动 fp16";
-"Auto picks the best mode for what you're using. Pick a mode below to use it everywhere. Saved as soon as you pick it. Benchmark runs keep their own single-stream setup." = "自动会为你正在使用的场景挑选最合适的模式。在下方选择一个模式即可全局使用。选择后立即保存。基准测试运行保留各自的单流设置。";
+"Auto picks a mode for each app. Choose one to use it everywhere." = "自动会为每个应用选择模式。选定一种即可在所有应用中使用。";
 "Auto picks the recommended profile for the selected model." = "“自动”会为所选模型选择推荐的配置。";
 "Auto scales with your Mac's RAM tier (16 GB to 100 GB). Old entries are evicted to stay under the cap." = "“自动”会根据你 Mac 的内存档位（16 GB 到 100 GB）进行调整。会逐出旧条目以保持在上限以下。";
 "Auto-approve on, tap to require approval" = "自动批准已开启，点按以要求批准";
@@ -292,7 +292,6 @@
 "Cache is empty" = "缓存为空";
 "Cache size" = "缓存大小";
 "Cache Summary" = "缓存摘要";
-"Cache Truth" = "缓存实况";
 "cached" = "已缓存";
 "Cached" = "已缓存";
 "cached %@" = "已缓存 %@";
@@ -300,7 +299,7 @@
 "Cached prompts survive an engine restart. Restart required after changes." = "已缓存的提示在引擎重启后仍会保留。更改后需要重启。";
 "Calibrate" = "校准";
 "Calibrating" = "正在校准";
-"Calms the UI so it doesn't slow down the model. Turn on for accurate benchmarks." = "让界面保持安静，以免拖慢模型。开启以获得准确的基准测试结果。";
+"Pauses animations so the model keeps the GPU. Use it for benchmarks." = "暂停动画，把 GPU 留给模型。用于基准测试。";
 "Can't be undone." = "无法撤销。";
 "Can't reach Hugging Face" = "无法连接 Hugging Face";
 "Can't reach MTPLX at %@." = "无法连接位于 %@ 的 MTPLX。";
@@ -355,8 +354,7 @@
 "Clear run" = "清除运行记录";
 "Clear search" = "清除搜索";
 "Clear session cache" = "清除会话缓存";
-"Clears every saved prompt cache. Anything mid-flight keeps running." = "清除所有已保存的提示缓存。正在进行的请求将继续运行。";
-"Clears every saved prompt cache. Anything mid-flight keeps running. Next chats will start from scratch." = "清除所有已保存的提示缓存。正在进行的请求将继续运行。接下来的聊天将从头开始。";
+"Clears every saved prompt cache. Running requests are not affected." = "清除所有已保存的提示缓存。正在运行的请求不受影响。";
 "CLI install" = "CLI 安装";
 "CLI latest" = "最新 CLI";
 "CLI path" = "CLI 路径";
@@ -379,7 +377,7 @@
 "compressed-tensors AWQ" = "compressed-tensors AWQ";
 "compressed-tensors NVFP4" = "compressed-tensors NVFP4";
 "Compressed-tensors NVFP4 MTP source detected. Forge will convert FP4 weights to MLX-affine and verify." = "检测到 compressed-tensors NVFP4 格式的 MTP 源。Forge 会将 FP4 权重转换为 MLX-affine 并进行验证。";
-"Compressing the speed-prediction weights drops accuracy from ~80% to ~10%. The built model won't actually run faster than the slow baseline." = "压缩速度预测权重会导致准确率从约 80% 下降至约 10%。构建出的模型实际运行速度不会快于较慢的基线。";
+"Compressing the draft head drops its accuracy from about 80% to 10%, so the model would not run faster." = "压缩草稿头会让其准确率从约 80% 降到 10%，模型不会因此更快。";
 "config.json is unavailable (HTTP %@)." = "config.json 不可用（HTTP %@）。";
 "config.json was malformed." = "config.json 格式错误。";
 "Connect Cursor, Cline, or any compatible app." = "连接 Cursor、Cline 或任何兼容的应用。";
@@ -533,7 +531,6 @@
 "Empty serves the largest window this Mac fits." = "留空则使用此 Mac 能容纳的最大窗口。";
 "Empty uses the engine's own plan, about three quarters of this Mac's memory. Raise it to serve longer contexts on a Mac with headroom." = "留空表示使用引擎自己的规划，约为这台 Mac 内存的四分之三。内存有余量时可调高，以服务更长的上下文。";
 "Enable thermal polling" = "启用散热状态轮询";
-"Enable thermal polling in Settings to verify fan ramp before benchmarking. Headline numbers without verified fans are diagnostic-only." = "在“设置”中启用散热状态轮询，以便在基准测试前验证风扇升速。未验证风扇状态时的主要指标仅供诊断参考。";
 "Enable web search for this conversation" = "为此对话启用网页搜索";
 "Endpoint" = "端点";
 "Endpoint name" = "端点名称";
@@ -599,11 +596,10 @@
 "Finding the fastest setting for your Mac." = "正在为你的 Mac 寻找最快设置。";
 "Finished requests will show up here." = "已完成的请求将显示在此处。";
 "Flash-Next" = "Flash-Next";
-"Flash-Next keeps KV on 12 of 48 layers (~24 KB/token), and its QSA attention has no validated quantized-cache lane yet." = "Flash-Next 在 48 层中的 12 层上保留 KV（约 24 KB/token），且其 QSA 注意力尚无经过验证的量化缓存通道。";
+"Not available on Flash-Next." = "Flash-Next 不支持。";
 "Flat 4-bit quantization. Quickest Flash-Next speeds for chat and coding." = "统一 4 位量化。Flash-Next 聊天和编程速度最快。";
 "Folder" = "文件夹";
 "Folders" = "文件夹";
-"For accurate benchmarks, your fans need to be at max. Thermal throttling makes numbers meaningless." = "为获得准确的基准测试结果，风扇需要处于最大转速。热降频会导致测试数据失去意义。";
 "Forge" = "Forge";
 "Forge backend not available" = "Forge 后端不可用";
 "Forge backend not available. Install or update MTPLX 1.x to use this tab." = "Forge 后端不可用。安装或更新 MTPLX 1.x 以使用此标签页。";
@@ -727,7 +723,7 @@
 "in" = "输入";
 "In Flight" = "进行中";
 "in progress" = "处理中";
-"In-flight requests appear here in real time. Each row carries a Cancel button that flips the worker's cancel_event on a best-effort basis." = "进行中的请求在此实时显示。每行带有一个“取消”按钮，会尽力翻转工作线程的 cancel_event。";
+"Running requests appear here. Cancel stops one." = "正在运行的请求显示在这里。点取消可停止其中一个。";
 "Info" = "信息";
 "Install" = "安装";
 "Install Homebrew from brew.sh, then press Retry." = "从 brew.sh 安装 Homebrew，然后按“重试”。";
@@ -795,7 +791,7 @@
 "long turn slow" = "长轮次缓慢";
 "Mac model" = "Mac 机型";
 "Manual runtime update required" = "需要手动更新运行时";
-"Mapping weights and building the draft head. Large Step loads can take a minute or two cold." = "正在映射权重并构建草稿头。大型 Step 模型冷启动加载可能需要一到两分钟。";
+"Loading the model. Large models can take a minute or two." = "正在载入模型。大型模型可能需要一两分钟。";
 "matched %@" = "已匹配 %@";
 "Max" = "最大";
 "max %@" = "最大 %@";
@@ -898,7 +894,7 @@
 "MTPLX runtime ready" = "MTPLX 运行时已就绪";
 "MTPLX saved the measured setting for this model." = "MTPLX 已保存此模型的实测设置。";
 "MTPLX speaks %lld languages. Your pick applies right away, and you can change it anytime in Settings." = "MTPLX 支持 %lld 种语言。你的选择会立即生效，也可随时在“设置”中更改。";
-"MTPLX startup didn't match what we expected. Expected %@, got %@." = "MTPLX 启动结果与预期不符。预期为 %@，实际为 %@。";
+"MTPLX started with the wrong setup. Expected %@, got %@." = "MTPLX 以错误的配置启动。应为 %@，实际为 %@。";
 "MTPLX stopped, tap to start" = "MTPLX 已停止，点按以启动";
 "MTPLX suffix locked" = "MTPLX 后缀已锁定";
 "MTPLX took too long to start up." = "MTPLX 启动耗时过长。";
@@ -1025,13 +1021,13 @@
 "Override" = "覆盖";
 "p%lld %lld%%" = "p%lld %lld%%";
 "Pack sidecar" = "打包边车";
-"Packing the speed-prediction head. We'll measure the real speed up next." = "正在打包速度预测头。接下来我们将测量实际速度。";
-"Packs KV into 4-bit nibbles with per-token scales; keep as an experiment until measured." = "将 KV 打包为带有每个词元缩放因子的 4 位半字节；在实测之前请作为试验性功能保留。";
+"Packing the draft head. The speed test is next." = "正在打包草稿头。接下来是速度测试。";
+"4-bit KV cache. Experimental." = "4 位 KV 缓存。实验性。";
 "Packs: %lld" = "模型包：%lld";
 "Paged-attention KV cache precision. Restart required." = "分页注意力 KV 缓存精度。需要重启。";
 "parser off" = "解析器已关闭";
 "Paste a complete MTPLX model directory on this Mac." = "粘贴此 Mac 上完整的 MTPLX 模型目录。";
-"Paste a Hugging Face link. We'll check the model before downloading anything." = "粘贴 Hugging Face 链接。在下载任何内容之前，我们将先检查该模型。";
+"Paste a Hugging Face link. The model is checked before anything downloads." = "粘贴 Hugging Face 链接。下载之前会先检查模型。";
 "Paste a Hugging Face org/repo or choose a model folder on this Mac. Added models stay in this list." = "粘贴 Hugging Face org/repo，或选择这台 Mac 上的模型文件夹。添加的模型将保留在此列表中。";
 "Paste a Hugging Face repo or link." = "粘贴 Hugging Face 仓库或链接。";
 "Paste a local model folder first." = "请先粘贴本地模型文件夹。";
@@ -1053,7 +1049,7 @@
 "Performance" = "性能";
 "Performance Lock cadence" = "性能锁定周期";
 "Performance Lock overrides this to %lld ms." = "性能锁定会将此项覆盖为 %lld ms。";
-"Performance Lock pauses animations and drops polling to 1 Hz so the dashboard never steals GPU from the model." = "性能锁定会暂停动画并将轮询频率降低至 1 Hz，以确保仪表盘绝不会占用模型的 GPU 资源。";
+"Pauses animations and slows live stats so the model keeps the GPU." = "暂停动画并放慢实时统计，把 GPU 留给模型。";
 "Performance mode" = "性能模式";
 "Persistent Cache (SSD)" = "持久缓存 (SSD)";
 "Phase" = "阶段";
@@ -1226,6 +1222,7 @@
 "Restart MTPLX with the last target." = "使用上次的目标重启 MTPLX。";
 "Restart required" = "需要重启";
 "Restart this session's MTPLX after a crash" = "崩溃后重启此会话的 MTPLX";
+"restart" = "重启";
 "restart to apply" = "重启以应用";
 "Restart-Required Settings" = "需要重启的设置";
 "Restarting MTPLX (attempt %lld)." = "正在重启 MTPLX（第 %lld 次尝试）。";
@@ -1264,7 +1261,7 @@
 "Running now: %@ (%@ / %@)." = "当前运行：%@（%@ / %@）。";
 "Running the first warmup tokens before chat opens." = "在聊天打开前运行首批预热词元。";
 "Running tool…" = "正在运行工具…";
-"Running your new model on this Mac to see how fast it actually is." = "在这台 Mac 上运行你的新模型以测试其实际速度。";
+"Measuring your new model's speed on this Mac." = "正在这台 Mac 上测量新模型的速度。";
 "Running · connecting live stats" = "运行中 · 正在连接实时统计";
 "Running · live stats unavailable" = "运行中 · 实时统计不可用";
 "Running · reconnecting live stats" = "运行中 · 正在重新连接实时统计";
@@ -1328,9 +1325,9 @@
 "SETTINGS POLICY" = "设置策略";
 "Settings · Performance mode on" = "设置 · 性能模式已开启";
 "Settings…" = "设置…";
-"Share your build with the world. Your token stays in the macOS Keychain, never on disk." = "与全世界分享你的构建。你的令牌保存在 macOS 钥匙串中，绝不会写入磁盘。";
+"Publish your build to Hugging Face. Your token stays in the Keychain." = "将你的构建发布到 Hugging Face。令牌保存在钥匙串中。";
 "Shared with the mtplx folders command. Nothing is copied or moved." = "与 mtplx folders 命令共享。不会复制或移动任何内容。";
-"Shorter prompts aren't worth the write churn." = "较短的提示词不值得产生额外的写盘开销。";
+"Prompts shorter than this are not saved to SSD." = "短于此长度的提示词不会保存到 SSD。";
 "Show" = "显示";
 "Show %@" = "显示 %@";
 "Show %lld sources" = "显示 %lld 个来源";
@@ -1374,7 +1371,6 @@
 "Source is config-only: no model weights (*.safetensors) are present, so there is nothing to forge." = "该源仅包含配置文件：不存在模型权重（*.safetensors），因此没有可供 Forge 构建的内容。";
 "Spawning the hidden mtplx serve process." = "正在启动隐藏的 mtplx serve 进程。";
 "Speed" = "速度";
-"Speed Truth" = "速度实况";
 "SSD %@" = "SSD %@";
 "SSD restore %@" = "SSD 恢复 %@";
 "Stalled for %llds" = "已停顿 %lld 秒";
@@ -1432,7 +1428,7 @@
 "Stopping problem %lld..." = "正在停止题目 %lld...";
 "Stopping…" = "正在停止…";
 "STOPPING…" = "正在停止…";
-"Stores KV in int8 with per-token scales. Use it when memory matters more than 20k decode speed." = "以 int8 存储带有每个词元缩放因子的 KV。当内存比 20k 解码速度更重要时使用。";
+"8-bit KV cache. Saves memory." = "8 位 KV 缓存。节省内存。";
 "Stream" = "流式传输";
 "Stream cadence" = "流式节奏";
 "Stream error: %@" = "流错误：%@";
@@ -1450,7 +1446,7 @@
 "target %@ rpm" = "目标 %@ 转/分";
 "Target default" = "目标默认值";
 "Target default budgets half the RAM left after the model loads; bounded uses the limits below." = "“目标默认值”会将模型加载后剩余内存的一半作为预算；“有界”使用下方的限制。";
-"Target default is %@ for %@. Explicit choices override every launch target." = "%2$@ 的目标默认值为 %1$@。显式选择将覆盖每个启动目标。";
+"The default is %@ for %@." = "%2$@ 的默认值是 %1$@。";
 "Telegram configured with a home channel." = "Telegram 已配置主频道。";
 "Telegram configured; no home channel set." = "Telegram 已配置；未设置主频道。";
 "Temperature" = "温度";
@@ -1459,29 +1455,27 @@
 "texts" = "文本";
 "That folder doesn't exist on this Mac." = "该文件夹在这台 Mac 上不存在。";
 "That folder is not a complete MTPLX model yet." = "该文件夹尚不是完整的 MTPLX 模型。";
-"The allocator briefly ran near its ceiling (a prefill spike does this). Nothing has been evicted; caches yield to SSD before any swap if it stays here." = "分配器曾短暂接近其上限（预填充峰值会导致此情况）。尚未逐出任何内容；若保持在此状态，缓存将在发生任何交换之前让位给 SSD。";
+"Memory peaked briefly while reading the prompt. Nothing was lost." = "读取提示词时内存短暂达到峰值。没有丢失任何内容。";
 "The app is closing the model server and restoring fans." = "应用正在关闭模型服务器并恢复风扇转速。";
 "The build downloads the model and writes a converted copy. Free up disk space or pick a smaller model." = "构建过程会下载模型并写入转换后的副本。请释放磁盘空间或选择较小的模型。";
 "The change could not be applied, so MTPLX is still running the previous settings: %@" = "无法应用此更改，因此 MTPLX 仍在使用之前的设置运行：%@";
 "The download could not reach Hugging Face. Check the network connection and try again." = "下载无法连接 Hugging Face。请检查网络连接并重试。";
 "The download could not reach Hugging Face. Check the network connection and try again. If huggingface.co is blocked on your network, set an HF download mirror in Settings under Model > Downloads, for example https://hf-mirror.com." = "下载无法连接 Hugging Face。请检查网络连接并重试。如果 huggingface.co 在你的网络中受阻，可在“设置”中的“模型 > 下载”下设置 HF 下载镜像，例如 https://hf-mirror.com。";
-"The engine emptied its caches to avoid swapping. Speed is protected, but warm turns will restore from SSD." = "引擎已清空缓存以避免使用交换空间。速度不受影响，但热会话的后续轮次将从 SSD 恢复。";
+"Caches were cleared to avoid swap. The next turn reloads from SSD." = "为避免交换已清空缓存。下一轮将从 SSD 重新载入。";
 "The fastest way to run local AI." = "运行本地 AI 的最快方式。";
 "The installed Homebrew runtime is below the compatibility floor." = "已安装的 Homebrew 运行时低于最低兼容版本。";
 "The language MTPLX uses across the app. Changes apply immediately." = "MTPLX 在整个应用中使用的语言。更改立即生效。";
 "The model rejected the request. Set an API key in Settings." = "模型拒绝了请求。请在“设置”中配置 API 密钥。";
 "The model server reported an error." = "模型服务器报告了一个错误。";
-"The MTPLX suffix is locked and this build has passed the speed gate." = "MTPLX 后缀已锁定，且此构建已通过速度门槛。";
+"This build passed the speed test. The MTPLX name is set." = "此构建已通过速度测试。MTPLX 名称已确定。";
 "The reasoning for this problem wasn't saved. Reopen a problem you solved in this session to read its full working." = "此题目的推理未保存。重新打开你在本次会话中解决的题目可阅读其完整步骤。";
 "There is not enough free disk space to finish this download." = "可用磁盘空间不足，无法完成此下载。";
 "Thermal" = "散热";
-"Thermal polling is off" = "散热状态轮询已关闭";
 "thinking off" = "思考已关闭";
 "thinking on" = "思考已开启";
-"This adopted prior-session daemon is not protected. Start a fresh daemon." = "从上一会话接管的守护进程不受保护。请启动新的守护进程。";
-"This daemon was launched before restart protection was enabled. Start a fresh daemon." = "此守护进程在启用重启保护之前已启动。请启动新的守护进程。";
+"This server started before restart protection was on. Restart it to turn protection on." = "此服务器在重启保护开启之前启动。重启它即可开启保护。";
 "This Hugging Face repo is private or gated. Set HF_TOKEN or HUGGING_FACE_HUB_TOKEN, then try again." = "此 Hugging Face 仓库为私有或受控。请设置 HF_TOKEN 或 HUGGING_FACE_HUB_TOKEN，然后重试。";
-"This Mac is under memory pressure. Nothing has been evicted; caches yield to SSD before any swap if it stays here." = "这台 Mac 正承受内存压力。尚未逐出任何内容；若保持在此状态，缓存将在发生任何交换之前让位给 SSD。";
+"Memory is tight. Caches move to SSD before the Mac swaps." = "内存紧张。在 Mac 开始交换之前，缓存会先移到 SSD。";
 "this model" = "此模型";
 "This model" = "此模型";
 "This model can't see images." = "此模型无法查看图片。";
@@ -1538,7 +1532,6 @@
 "Turn it on in Settings → Cooling to see live fan speeds." = "在“设置”→“冷却”中开启以查看实时风扇转速。";
 "Turn it on in Settings → Thermal to see live fan speeds." = "在“设置”→“散热”中开启以查看实时风扇转速。";
 "Turn on Thermal Polling above to confirm fan state." = "在上方开启“散热状态轮询”以确认风扇状态。";
-"Turn on Thermal Polling in Settings to confirm. Performance Lock also calms the UI so it doesn't compete with the model." = "在“设置”中开启“散热状态轮询”以进行确认。“性能锁定”也会减少界面活动，避免与模型争用资源。";
 "uncapped lease" = "无上限租约";
 "Unified Memory" = "统一内存";
 "Unified total" = "统一内存总量";
@@ -1602,8 +1595,7 @@
 "Waiting for problem…" = "正在等待题目…";
 "Waiting for the requested fan profile." = "正在等待所请求的风扇模式。";
 "Waiting on Hugging Face" = "正在等待 Hugging Face";
-"Warm prompt restore and bounded SessionBank allocation. Restart required." = "热提示恢复和有界的 SessionBank 分配。需要重启。";
-"Warm sessions are being demoted to SSD ahead of any swap. Turns may restore from disk (seconds) instead of RAM." = "热会话将在发生任何交换之前降级到 SSD。轮次可能会从磁盘恢复（需数秒）而非从内存恢复。";
+"Memory is tight. Saved chats moved to SSD and take a few seconds to resume." = "内存紧张。已保存的对话移到 SSD，恢复需要几秒。";
 "Warming" = "正在预热";
 "Warming model..." = "正在预热模型...";
 "Warming up %@" = "正在预热 %@";
@@ -1617,7 +1609,6 @@
 "Weights" = "权重";
 "Welcome to MTPLX" = "欢迎使用 MTPLX";
 "What MTPLX holds, against the limit its memory guard works to." = "MTPLX 占用的内存，与内存保护机制所依据的上限对比。";
-"What the engine is actually holding vs your Mac's total." = "引擎实际持有的内存与你的 Mac 总内存的对比。";
 "WhatsApp enabled." = "WhatsApp 已启用。";
 "When set, clients must send this key." = "设置后，客户端必须发送此密钥。";
 "Where" = "位置";
@@ -1658,9 +1649,9 @@
 "Your earlier chats could not be opened. They were kept as %@ and a new chat history was started." = "无法打开你之前的聊天。它们已保留为 %@，并已创建新的聊天记录。";
 "Chats cannot be saved right now, so this session's chats will not be kept." = "目前无法保存聊天，因此本次会话的聊天不会被保留。";
 "Unsaved changes" = "未保存的更改";
-"Your edits are kept while you use other tabs. Save them to apply, or revert to the saved values." = "你切换到其他标签页时，编辑内容会保留。保存以应用更改，或还原为已保存的值。";
+"Save to apply, or revert." = "保存以应用，或还原。";
 "Stall watchdog" = "停滞看门狗";
-"Seconds a response may wait on a model that is making no progress before it is cancelled. 0 turns the watchdog off; long prompts and deep reasoning keep reporting progress and are never cut short by this." = "响应在等待无进展的模型多少秒后被取消。0 表示关闭看门狗；长提示和深度推理会持续报告进展，绝不会因此被中断。";
+"Seconds a stalled response waits before it is cancelled. 0 turns this off." = "停滞的响应在被取消前等待的秒数。0 表示关闭。";
 "Adaptive depth" = "自适应深度";
 "Stops a draft early when the next token is unlikely to be accepted. Off drafts to the full depth every cycle." = "当下一个 token 不太可能被接受时提前停止草稿。关闭后每个周期都草拟到完整深度。";
 "Appearance" = "外观";
@@ -1893,8 +1884,6 @@
 "Forge is not available in the installed MTPLX. Install or update MTPLX to use it." = "已安装的 MTPLX 中没有 Forge。安装或更新 MTPLX 后即可使用。";
 "Forge is not available in the installed MTPLX. Install or update MTPLX to publish." = "已安装的 MTPLX 中没有 Forge。安装或更新 MTPLX 后即可发布。";
 "A build is in progress. Go back to it." = "有构建正在进行。返回该构建。";
-"MTP writes several tokens per step, which is where MTPLX's speed comes from. Baseline writes one token at a time: the same quality, slower. Use it to compare." = "MTP 每步写出多个 token，这正是 MTPLX 速度的来源。Baseline 每次只写一个 token：质量相同，但更慢。用于对比。";
-"Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "关闭后不加载草稿头，无论生成模式如何设置，模型都以 Baseline 运行：更慢。请保持开启。";
 "S-Mode" = "S 模式";
 "Runtime Receipt" = "运行回执";
 "Native Rounds" = "原生轮次";
@@ -1924,10 +1913,10 @@
 "Overdrive controls the fans while it is active. Fan mode saved; it applies when MTPLX restarts." = "Overdrive 启用期间由它控制风扇。风扇模式已保存，将在 MTPLX 重新启动时生效。";
 
 /* Model controls, runtime receipt and model picker families (3.0) */
-"Bit-faithful, lossless verification matching the quantized model weights exactly." = "逐位忠实的无损验证，与量化后的模型权重完全一致。";
-"Boosts decode and prefill speed with faster quantized verification. Quality stays on par with or higher than typical local engines, with small numerical differences versus exact Default mode." = "通过更快的量化验证提升解码和预填充速度。质量与常见本地引擎持平或更高，与精确的默认模式相比仅有很小的数值差异。";
+"Exact. Every token is verified against the model's weights." = "精确。每个词元都按模型权重验证。";
+"Faster decode and prefill. Output can differ slightly from Default." = "解码和预填充更快。输出可能与默认模式略有不同。";
 "Default is exact. S-Mode is faster. Applies when MTPLX restarts." = "默认模式精确。S 模式更快。MTPLX 重新启动后生效。";
-"S-Mode is on: faster verification, with small numerical differences versus Default." = "S 模式已开启：验证更快，与默认模式相比有很小的数值差异。";
+"S-Mode is on. Faster, and output can differ slightly from Default." = "S 模式已开启。速度更快，输出可能与默认模式略有不同。";
 "Switch to Default" = "切换到默认";
 "Exact" = "精确";
 "Faster" = "更快";
@@ -1937,11 +1926,11 @@
 "Apple's own cooling and power. Nothing is changed." = "使用 Apple 自带的散热和电源管理，不做任何更改。";
 "Starts the fans early, at about 80%, so speed holds steadier on long runs." = "提前以约 80% 的转速启动风扇，让长时间运行时速度更稳定。";
 "Runs the fans at full speed and turns on High Power Mode on AC power. Steps back on its own if the Mac runs hot." = "让风扇全速运转，并在接通电源时开启高功率模式。Mac 过热时会自动退回。";
-"Starts the fans early and, on Max, turns on High Power Mode on AC and battery, so the Mac stays cooler and holds its speed longer. Works the same on Default and S-Mode. Applies when MTPLX restarts." = "提前启动风扇，在“最大”档位下还会在接通电源和电池供电时开启高功率模式，让 Mac 保持更低温度并更久地维持速度。在默认模式和 S 模式下效果相同。MTPLX 重新启动后生效。";
+"Starts the fans early. Max also turns on High Power Mode on AC and battery. Works the same on Default and S-Mode. Applies when MTPLX restarts." = "提前启动风扇。最大档还会开启高性能模式，接电源和用电池时都一样。默认模式和 S 模式下效果相同。MTPLX 重启后生效。";
 "Overdrive is on and manages the fans while MTPLX runs. Change it under Model." = "Overdrive 已开启，并在 MTPLX 运行期间管理风扇。可在“模型”中更改。";
 "S-Mode Dial" = "S 模式旋钮";
 "Compute Mode" = "计算模式";
-"Managed by the S-Mode block drafter. Applies in Default mode." = "由 S 模式块起草器管理。在默认模式下生效。";
+"S-Mode drafts in blocks. This setting applies in Default." = "S 模式按块生成草稿。此设置在默认模式下生效。";
 "Block drafter acceptance appears after your first response." = "首个响应后将显示块起草器的接受率。";
 "High Power paused, fans holding Max" = "高功率已暂停，风扇保持最大";
 "High Power returns in about %lld s" = "高功率约 %lld 秒后恢复";

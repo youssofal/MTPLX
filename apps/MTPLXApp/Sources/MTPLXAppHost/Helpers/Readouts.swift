@@ -738,21 +738,9 @@ struct BlockDrafterReadout: Equatable {
 
     init?(health: HealthPayload?, settings: MutableSettings?, latest: MetricsLatest? = nil) {
         let runtime = health?.effectiveSModeRuntime
-        let liveLane = [
-            runtime?.speculationActive,
-            settings?.generationMode,
-            health?.generationMode,
-        ]
-        .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-        .first { !$0.isEmpty }
-        let active: Bool
-        if let liveLane {
-            active = SModeRuntimeHealth.namesBlockDrafter(liveLane)
-        } else {
-            active = SModeRuntimeHealth.namesBlockDrafter(latest?.requestGenerationMode)
-                || SModeRuntimeHealth.namesBlockDrafter(latest?.values["generation_mode"]?.stringValue)
+        guard Self.blockDrafterIsDrafting(health: health, settings: settings, latest: latest) else {
+            return nil
         }
-        guard active else { return nil }
         width = Self.widthText(
             requestCounts: Self.widthCounts(latest?.values["verify_width_counts"]),
             requestWidth: latest?.values["block_draft_width"]?.intValue,
@@ -761,6 +749,41 @@ struct BlockDrafterReadout: Equatable {
             blockSize: runtime?.blockSize,
             candidates: runtime?.depthCandidates ?? settings?.blockDraftCandidates
         )
+    }
+
+    /// Whether the block drafter is what drafts right now. Three sources,
+    /// most direct first, so an MTP depth can never show while blocks are
+    /// being drafted and the block drafter is never named on an MTP lane:
+    ///
+    /// 1. The daemon's own statement of what speculates. It is the truth,
+    ///    whatever anything else says.
+    /// 2. The generation mode on `/health` and on the settings endpoint.
+    ///    They are polled apart and can disagree for a moment after a mode
+    ///    change, so the block drafter named by either one wins over a
+    ///    stale "mtp". The exception is a daemon that reports Default: the
+    ///    block drafter is S-Mode only, so there the name is the stale one.
+    /// 3. With no mode reported at all, the latest request's own lane.
+    static func blockDrafterIsDrafting(
+        health: HealthPayload?,
+        settings: MutableSettings?,
+        latest: MetricsLatest?
+    ) -> Bool {
+        func stated(_ value: String?) -> String? {
+            let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        if let speculating = stated(health?.effectiveSModeRuntime?.speculationActive) {
+            return SModeRuntimeHealth.namesBlockDrafter(speculating)
+        }
+        let modes = [health?.generationMode, settings?.generationMode].compactMap(stated)
+        if !modes.isEmpty {
+            let reportsDefault = health.map {
+                ($0.runtimeReceipt?.computeMode ?? $0.computeMode) != nil && !$0.effectiveComputeMode.isSMode
+            } ?? false
+            return !reportsDefault && modes.contains(where: SModeRuntimeHealth.namesBlockDrafter)
+        }
+        return SModeRuntimeHealth.namesBlockDrafter(latest?.requestGenerationMode)
+            || SModeRuntimeHealth.namesBlockDrafter(latest?.values["generation_mode"]?.stringValue)
     }
 
     /// The most specific width the daemon gave, in this order: the widths

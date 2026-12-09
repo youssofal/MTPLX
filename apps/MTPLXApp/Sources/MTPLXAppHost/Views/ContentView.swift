@@ -179,6 +179,9 @@ struct ContentView: View {
                 .environmentObject(themeStore)
                 .interactiveDismissDisabled(backendProjection.snapshot.modelDownloadBusy)
         }
+        // One switch for every surface in the window that holds its motion
+        // in Performance mode (the chat surfaces, the S-Mode outlines).
+        .environment(\.mtplxPerformanceLock, backendProjection.snapshot.configuration.performanceLock)
         .appliesBrand()
     }
 

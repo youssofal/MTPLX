@@ -483,10 +483,12 @@ struct InferenceParamsOverlay: View, Equatable {
             HStack(alignment: .center, spacing: 8) {
                 sectionHeader(
                     tr("Compute Mode").uppercased(),
-                    hint: computeModeDirty ? "restart" : nil
+                    hint: tr("restart"),
+                    hintShown: computeModeDirty
                 )
-                ChromeTag(
+                ChromeTagSlot(
                     text: ModelControlWording.computeModeTag(displayedMode),
+                    candidates: ModelControlWording.computeModeTags,
                     tint: SModeRedDialView.tint(for: displayedMode)
                 )
             }
@@ -519,10 +521,13 @@ struct InferenceParamsOverlay: View, Equatable {
                 .foregroundStyle(sModeUnavailableTapped ? Brand.typeBody : Brand.typeSecondary)
                 .animation(motionEnabled ? .easeOut(duration: 0.16) : nil, value: sModeUnavailableTapped)
             } else {
-                Text(displayedMode.explanation)
-                    .font(.caption2)
-                    .foregroundStyle(Brand.typeTertiary)
-                    .fixedSize(horizontal: false, vertical: true)
+                StableReadoutStack(choices: MTPLXComputeMode.allCases, selection: displayedMode) { choice in
+                    Text(choice.explanation)
+                        .font(.caption2)
+                        .foregroundStyle(Brand.typeTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .animation(motionEnabled ? .easeOut(duration: 0.18) : nil, value: displayedMode)
             }
         }
     }
@@ -1253,7 +1258,7 @@ struct InferenceParamsOverlay: View, Equatable {
                     .monospacedDigit()
             }
             .accessibilityElement(children: .combine)
-            Text(tr("Managed by the S-Mode block drafter. Applies in Default mode."))
+            Text(tr("S-Mode drafts in blocks. This setting applies in Default."))
                 .font(.caption2)
                 .foregroundStyle(Brand.typeTertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1404,7 +1409,7 @@ struct InferenceParamsOverlay: View, Equatable {
     @ViewBuilder
     private var contextWindowSection: some View {
         InferenceSection(visible: rowsVisibleCount > 6) {
-            sectionHeader(tr("CONTEXT WINDOW"), hint: "restart")
+            sectionHeader(tr("CONTEXT WINDOW"), hint: tr("restart"))
             if let sliderRange = contextWindowSliderRange {
                 // Restart-required: the drag stages the window for the
                 // Apply bar instead of committing it. The bar's dirty flag
@@ -1547,7 +1552,7 @@ struct InferenceParamsOverlay: View, Equatable {
                     Text(tr("Performance mode"))
                         .font(.system(.callout))
                         .foregroundStyle(Brand.typeBody)
-                    Text(tr("Calms the UI so it doesn't slow down the model. Turn on for accurate benchmarks."))
+                    Text(tr("Pauses animations so the model keeps the GPU. Use it for benchmarks."))
                         .font(.caption2)
                         .foregroundStyle(Brand.typeTertiary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1603,8 +1608,11 @@ struct InferenceParamsOverlay: View, Equatable {
 
     // MARK: - Helpers
 
+    /// A section title, with an optional hint after it. A hint that comes
+    /// and goes (`hintShown`) is always laid out, so showing it moves
+    /// nothing in the row.
     @ViewBuilder
-    private func sectionHeader(_ title: String, hint: String? = nil) -> some View {
+    private func sectionHeader(_ title: String, hint: String? = nil, hintShown: Bool = true) -> some View {
         HStack {
             Text(title)
                 .font(.system(size: 10, weight: .heavy, design: .monospaced))
@@ -1614,6 +1622,8 @@ struct InferenceParamsOverlay: View, Equatable {
                 Text("\u{00B7} \(hint)")
                     .font(.system(size: 10, weight: .medium, design: .monospaced))
                     .foregroundStyle(Brand.warning.opacity(0.85))
+                    .opacity(hintShown ? 1 : 0)
+                    .accessibilityHidden(!hintShown)
             }
             Spacer()
         }
@@ -2176,8 +2186,7 @@ private struct DraftSlider: View {
                     }
                 }
             )
-            // Ink on Default; the S-Mode accent while S-Mode is active.
-            .tint(Brand.isSModeActive ? Brand.accentChrome : Brand.typeBody)
+            .tint(Brand.typeBody)
             .controlHoverLift(motionEnabled: motionEnabled)
         }
         .onChange(of: value) { _, _ in

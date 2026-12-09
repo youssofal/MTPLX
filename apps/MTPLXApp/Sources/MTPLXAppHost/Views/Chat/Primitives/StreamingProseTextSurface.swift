@@ -814,6 +814,9 @@ private final class StreamingProseBandLayer: StreamingStaticLayer {
 @MainActor
 final class StreamingProseNSView: NSView {
     static let bandHeight: CGFloat = 256
+    /// Points of margin around a dirty line for ascenders, descenders and
+    /// decorations that reach past its line fragment.
+    private static let dirtyRectSlack: CGFloat = 4
 
     let textStorage = NSTextStorage()
     private let layoutManager = NSLayoutManager()
@@ -837,6 +840,14 @@ final class StreamingProseNSView: NSView {
     /// Test-visible per-band invalidation counts so tests prove newlines at
     /// line 50+ never dirty or re-upload earlier bands (bands 0..2).
     private(set) var bandInvalidationCounts: [Int: Int] = [:]
+    /// Test-visible band-local rect of the most recent partial invalidation,
+    /// so tests prove a tail edit re-rasterizes its own lines and not the
+    /// empty remainder of the 256 pt band.
+    private(set) var lastPartialBandDirtyRect: CGRect?
+    /// The sub-pixel shift applied to the band sublayers (see
+    /// `snapBandsToDevicePixels`). Zero whenever the view already sits on
+    /// whole device pixels, which is every layout on a 2x panel.
+    private(set) var devicePixelSnapOffset: CGSize = .zero
 
     var bandCount: Int { bandLayers.count }
 
@@ -901,11 +912,13 @@ final class StreamingProseNSView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         updateBandBackingScale()
+        snapBandsToDevicePixels()
     }
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         updateBandBackingScale()
+        snapBandsToDevicePixels()
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -918,6 +931,7 @@ final class StreamingProseNSView: NSView {
         if bounds.width > 1 {
             updateWidthAndMeasureIfNeeded(bounds.width, notifyIntrinsicSize: true)
         }
+        snapBandsToDevicePixels()
     }
 
     func fittingHeight(forWidth width: CGFloat) -> CGFloat {
@@ -981,12 +995,18 @@ final class StreamingProseNSView: NSView {
         }
         needsFullBandSync = false
 
+        // Nothing is drawn below the text, so the dirty rect ends where the
+        // text does (the taller of before and after, so a reformat that
+        // shrinks still clears its old lines). A one-line tail edit uploads
+        // that line, not the rest of its 256 pt band.
         syncBandLayers(
             width: activeWidth,
             height: nextHeight,
             dirtyFromY: dirtyTopY,
+            dirtyToY: max(previousHeight, nextHeight) + Self.dirtyRectSlack,
             forceRedrawAll: forceAll
         )
+        snapBandsToDevicePixels()
 
         if abs(nextHeight - previousHeight) >= 0.5 {
             measuredHeight = nextHeight
@@ -1025,6 +1045,14 @@ final class StreamingProseNSView: NSView {
             defer { NSGraphicsContext.current = previous }
 
             ctx.saveGState()
+            // A raw layer context does not inherit AppKit's text defaults.
+            // Without these the live glyphs lose font smoothing in the
+            // non-opaque band and read thinner and greyer than the settled
+            // text that replaces them.
+            ctx.setAllowsAntialiasing(true)
+            ctx.setShouldAntialias(true)
+            ctx.setAllowsFontSmoothing(true)
+            ctx.setShouldSmoothFonts(true)
             ctx.clip(to: drawLocalRect)
             ctx.translateBy(x: 0, y: -bandOriginY)
             renderDocumentRect(docDirtyRect, viewWidth: localBounds.width)
@@ -1119,6 +1147,40 @@ final class StreamingProseNSView: NSView {
         }
     }
 
+    /// The shift that moves a point at `windowOrigin` onto the nearest
+    /// whole device pixel, in this flipped view's coordinates (window y
+    /// runs up, the view's runs down).
+    static func devicePixelSnapOffset(windowOrigin: NSPoint, scale: CGFloat) -> CGSize {
+        guard scale > 0 else { return .zero }
+        func remainder(_ value: CGFloat) -> CGFloat {
+            let pixels = value * scale
+            let shift = (pixels.rounded() - pixels) / scale
+            // Float noise on an aligned origin is not a shift.
+            return abs(shift) < 0.001 ? 0 : shift
+        }
+        return CGSize(width: remainder(windowOrigin.x), height: -remainder(windowOrigin.y))
+    }
+
+    /// Core Animation bilinear-filters a bitmap layer whose origin falls
+    /// between device pixels, which softens every glyph in it. The bands are
+    /// integral in this view, but the view's own origin in the window need
+    /// not be (a centered column on a 1x display sits on a half point), so
+    /// the remainder is taken out with one sublayer translation. It moves
+    /// no layout and costs nothing once applied.
+    private func snapBandsToDevicePixels() {
+        guard let window, let layer else { return }
+        let offset = Self.devicePixelSnapOffset(
+            windowOrigin: convert(NSPoint.zero, to: nil),
+            scale: window.backingScaleFactor
+        )
+        guard offset != devicePixelSnapOffset else { return }
+        devicePixelSnapOffset = offset
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.sublayerTransform = CATransform3DMakeTranslation(offset.width, offset.height, 0)
+        CATransaction.commit()
+    }
+
     private func invalidateAllBands() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -1133,6 +1195,7 @@ final class StreamingProseNSView: NSView {
         width: CGFloat,
         height: CGFloat,
         dirtyFromY: CGFloat,
+        dirtyToY: CGFloat = .greatestFiniteMagnitude,
         forceRedrawAll: Bool
     ) {
         guard width > 1, let hostLayer = layer else { return }
@@ -1171,18 +1234,17 @@ final class StreamingProseNSView: NSView {
             if forceRedrawAll || widthChanged || scaleChanged {
                 band.setNeedsDisplay()
                 bandInvalidationCounts[index, default: 0] += 1
-            } else if bandBottomY > dirtyFromY {
+            } else if bandBottomY > dirtyFromY, bandTopY < dirtyToY {
                 let localTop = max(0, dirtyFromY - bandTopY)
-                if localTop <= 0.5 {
-                    band.setNeedsDisplay()
-                } else {
-                    band.setNeedsDisplay(CGRect(
-                        x: 0,
-                        y: localTop,
-                        width: width,
-                        height: max(1, Self.bandHeight - localTop)
-                    ))
-                }
+                let localBottom = min(Self.bandHeight, dirtyToY - bandTopY)
+                let dirty = CGRect(
+                    x: 0,
+                    y: localTop,
+                    width: width,
+                    height: max(1, localBottom - localTop)
+                )
+                band.setNeedsDisplay(dirty)
+                lastPartialBandDirtyRect = dirty
                 bandInvalidationCounts[index, default: 0] += 1
             }
         }
@@ -1273,7 +1335,7 @@ final class StreamingProseNSView: NSView {
                 effectiveRange: nil
             )
             height = usedRect.maxY
-            lastTailLineTopY = max(0, floor(usedRect.minY) - 4)
+            lastTailLineTopY = max(0, floor(usedRect.minY) - Self.dirtyRectSlack)
         } else {
             lastTailLineTopY = nil
         }
@@ -1291,7 +1353,7 @@ final class StreamingProseNSView: NSView {
         let glyphRange = layoutManager.glyphRange(forCharacterRange: charRange, actualCharacterRange: nil)
         guard glyphRange.length > 0 else { return 0 }
         let lineRect = layoutManager.lineFragmentRect(forGlyphAt: glyphRange.location, effectiveRange: nil)
-        return max(0, floor(lineRect.minY) - 4)
+        return max(0, floor(lineRect.minY) - Self.dirtyRectSlack)
     }
 }
 

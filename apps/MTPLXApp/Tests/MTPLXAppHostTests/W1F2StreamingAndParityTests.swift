@@ -9,9 +9,10 @@ import XCTest
 /// and what a launch from the app must share with `mtplx start`.
 ///
 /// Streaming: the collapsed reasoning box keeps the whole trace but shows a
-/// bounded tail, repaints at 15 to 20 Hz, never holds the first token for a
-/// frame and repaints nothing while nobody can see it. The answer link runs
-/// at 30 Hz at most. The line being typed in a code block is not lexed.
+/// bounded tail, repaints on every second tick of the answer link (30 Hz,
+/// 15 Hz in Performance mode), never holds the first token for a frame and
+/// repaints nothing while nobody can see it. The answer link runs at exactly
+/// 60 Hz. The line being typed in a code block is not lexed.
 ///
 /// Store: a progress frame wakes the store's observers only while someone
 /// reads the live numbers; the model update check waits for the answer; the
@@ -25,47 +26,59 @@ final class W1F2StreamingAndParityTests: XCTestCase {
 
     // MARK: - Cadence
 
-    func testTheReasoningBoxRepaintsBetween15And20Hz() {
+    /// The box repaints at 30 Hz, or 15 Hz in Performance mode: every
+    /// second tick of the link that feeds it. The interval is that period
+    /// less the tick slack, so the tick a repaint falls due on admits it.
+    func testTheReasoningBoxRepaintsOnEverySecondLinkTick() {
         let key = StreamCadencePolicy.maxFPSEnvironmentKey
+        let slack = StreamCadencePolicy.linkTickSlackSeconds
         XCTAssertEqual(
             StreamCadencePolicy.reasoningDisplayInterval(environment: [:]),
-            1.0 / 20.0,
+            1.0 / 30.0 - slack,
             accuracy: 1e-9
         )
         XCTAssertEqual(
             StreamCadencePolicy.reasoningDisplayInterval(performanceLock: true, environment: [:]),
-            1.0 / 15.0,
+            1.0 / 15.0 - slack,
             accuracy: 1e-9
         )
         // An override made for a 120 Hz comparison never speeds the box up.
         XCTAssertEqual(
             StreamCadencePolicy.reasoningDisplayInterval(environment: [key: "120"]),
-            1.0 / 20.0,
+            1.0 / 30.0 - slack,
             accuracy: 1e-9
         )
         // A lower one slows it, to the 15 Hz floor at most.
         XCTAssertEqual(
             StreamCadencePolicy.reasoningDisplayInterval(environment: [key: "15"]),
-            1.0 / 15.0,
+            1.0 / 15.0 - slack,
             accuracy: 1e-9
         )
-        for interval in [
-            StreamCadencePolicy.reasoningDisplayInterval(environment: [:]),
-            StreamCadencePolicy.reasoningDisplayInterval(performanceLock: true, environment: [:]),
-        ] {
-            XCTAssertGreaterThanOrEqual(interval, 0.050 - 1e-9)
-            XCTAssertLessThanOrEqual(interval, 0.0667)
+        // Two link periods, less the slack, in both modes: the box has no
+        // rate of its own to beat against the link.
+        for performanceLock in [false, true] {
+            let link = StreamCadencePolicy.resolve(
+                screenMaximumFramesPerSecond: 120,
+                performanceLock: performanceLock,
+                environment: [:]
+            ).nominalFrameIntervalSeconds
+            XCTAssertEqual(
+                StreamCadencePolicy.reasoningDisplayInterval(performanceLock: performanceLock, environment: [:]),
+                2 * link - slack,
+                accuracy: 1e-9
+            )
         }
     }
 
-    func testTheAnswerLinkRunsAt30HzAtMostAndAnOverrideStillReachesNative() {
+    func testTheAnswerLinkRunsAtExactly60HzAndAnOverrideStillReachesNative() {
         let calm = StreamCadencePolicy.resolve(
             screenMaximumFramesPerSecond: 120,
             environment: [:]
         )
         XCTAssertEqual(calm.preferredFPS, StreamCadencePolicy.answerMaxFPS)
-        XCTAssertEqual(calm.maximumFPS, 30)
-        XCTAssertEqual(calm.nominalFrameIntervalSeconds * 1000, 33.33, accuracy: 0.01)
+        XCTAssertEqual(calm.minimumFPS, 60)
+        XCTAssertEqual(calm.maximumFPS, 60)
+        XCTAssertEqual(calm.nominalFrameIntervalSeconds * 1000, 16.67, accuracy: 0.01)
 
         // The like-for-like arm of a cadence comparison is still there.
         let native = StreamCadencePolicy.resolve(
@@ -196,6 +209,54 @@ final class W1F2StreamingAndParityTests: XCTestCase {
         XCTAssertEqual(revisions.count, 2)
         XCTAssertEqual(store.displayTail, "first second third fourth")
         XCTAssertEqual(store.tailRevision, revisions.last)
+    }
+
+    /// Reasoning text arrives on the 60 Hz reveal link. The box must repaint
+    /// on exactly every second tick, including ticks that land a little
+    /// early, and the tick itself must carry the repaint: no timer of its
+    /// own is left running to fire between two frames.
+    @MainActor
+    func testAt60HzTheBoxRepaintsOnEverySecondTickAndLeavesNoTimerRunning() {
+        let tick = 1.0 / 60.0
+        for jitter in [0.0, -0.0008, 0.0008] {
+            let store = StreamingDocumentStore(mode: .tailOnly)
+            var clock = 50.0
+            store.uptimeProvider = { clock }
+            store.setTailDisplayInterval(StreamCadencePolicy.reasoningDisplayInterval(environment: [:]))
+            store.setTailDisplayPaused(false)
+            var publishedOnTick: [Int] = []
+            var current = 0
+            let observer = store.tailPublisher.sink { _ in publishedOnTick.append(current) }
+            defer { observer.cancel() }
+
+            for index in 0...8 {
+                current = index
+                // The ticks that should publish land early or late by the jitter.
+                clock = 50.0 + Double(index) * tick + (index > 0 && index.isMultiple(of: 2) ? jitter : 0)
+                store.append("t\(index) ")
+            }
+            XCTAssertEqual(publishedOnTick, [0, 2, 4, 6, 8], "jitter \(jitter)")
+            XCTAssertFalse(store.hasPendingTailFlush, "a timer outlived the tick that published, jitter \(jitter)")
+        }
+    }
+
+    /// A tick that falls due a hair early still publishes; without the
+    /// slack it would wait a whole frame and the box would lurch.
+    @MainActor
+    func testAnEarlyTickIsOnTime() {
+        let store = StreamingDocumentStore(mode: .tailOnly)
+        var clock = 10.0
+        store.uptimeProvider = { clock }
+        store.setTailDisplayInterval(StreamCadencePolicy.reasoningDisplayInterval(environment: [:]))
+        store.setTailDisplayPaused(false)
+        var publishes = 0
+        let observer = store.tailPublisher.sink { _ in publishes += 1 }
+        defer { observer.cancel() }
+
+        store.append("a")
+        clock = 10.0 + 2.0 / 60.0 - 0.0012
+        store.append("b")
+        XCTAssertEqual(publishes, 2)
     }
 
     @MainActor

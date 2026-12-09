@@ -410,7 +410,7 @@ struct PlanStage: View {
                 Text(tr("This setting kills the speed boost"))
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Brand.typeHi)
-                Text(tr("Compressing the speed-prediction weights drops accuracy from ~80% to ~10%. The built model won't actually run faster than the slow baseline."))
+                Text(tr("Compressing the draft head drops its accuracy from about 80% to 10%, so the model would not run faster."))
                     .font(.caption2)
                     .foregroundStyle(Brand.typeSecondary)
                     .fixedSize(horizontal: false, vertical: true)

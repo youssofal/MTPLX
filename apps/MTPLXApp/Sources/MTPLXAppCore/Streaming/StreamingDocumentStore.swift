@@ -87,6 +87,8 @@ public final class StreamingDocumentStore: ObservableObject {
     )
     private var tailNeedsPublish = false
     private var tailFlushTask: Task<Void, Never>?
+    /// True while a trailing publish is waiting on its timer, for the tests.
+    var hasPendingTailFlush: Bool { tailFlushTask != nil }
     /// The uptime clock; a test substitutes its own.
     var uptimeProvider: () -> Double = { ProcessInfo.processInfo.systemUptime }
 
@@ -269,8 +271,9 @@ public final class StreamingDocumentStore: ObservableObject {
     // MARK: - Tail window
 
     /// Fires with `tailRevision` each time a new window is ready to show:
-    /// at once for the first text after a reset, then no faster than the
-    /// reasoning cadence, and not at all while the display is paused.
+    /// at once for the first text after a reset, then on every reveal tick
+    /// the reasoning cadence admits, and not at all while the display is
+    /// paused.
     public var tailPublisher: AnyPublisher<Int, Never> {
         tailSubject.eraseToAnyPublisher()
     }
@@ -336,7 +339,7 @@ public final class StreamingDocumentStore: ObservableObject {
             tailRevision += 1
             tailSubject.send(tailRevision)
         case .deferUntil(let due):
-            scheduleTailFlush(after: due - now)
+            scheduleTailFlush(after: due - now + StreamCadencePolicy.trailingFlushGraceSeconds)
         case .paused:
             break
         }
@@ -344,6 +347,9 @@ public final class StreamingDocumentStore: ObservableObject {
 
     /// One trailing publish for text that arrived inside the interval, so
     /// the last words before a pause in the stream are never left unshown.
+    /// It waits a frame past the due time: while text streams, the reveal
+    /// tick that falls due publishes first and cancels this, so the box
+    /// repaints on the display link's clock and never on a second one.
     private func scheduleTailFlush(after delay: Double) {
         guard tailFlushTask == nil else { return }
         let nanoseconds = UInt64(max(0, delay) * 1_000_000_000)

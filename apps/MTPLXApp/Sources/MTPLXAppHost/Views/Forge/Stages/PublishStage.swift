@@ -39,7 +39,7 @@ struct PublishStage: View {
     var body: some View {
         ForgeStageShell(
             title: tr("Publish to Hugging Face"),
-            subtitle: tr("Share your build with the world. Your token stays in the macOS Keychain, never on disk."),
+            subtitle: tr("Publish your build to Hugging Face. Your token stays in the Keychain."),
             step: .publishing,
             symbol: "arrow.up.right.circle.fill",
             symbolTint: Brand.accentChrome,

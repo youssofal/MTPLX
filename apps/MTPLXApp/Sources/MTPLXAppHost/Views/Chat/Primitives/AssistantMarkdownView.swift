@@ -1651,10 +1651,6 @@ private struct StreamingOpenCodeCardView: View, Equatable {
                     .tracking(1.5)
                     .foregroundStyle(Brand.typeTertiary)
                 Spacer(minLength: 12)
-                Text(tr("STREAMING"))
-                    .font(.system(size: 8, weight: .heavy, design: .monospaced))
-                    .tracking(1.2)
-                    .foregroundStyle(Brand.typeTertiary.opacity(0.7))
                 Button {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(

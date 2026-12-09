@@ -87,7 +87,7 @@ struct ActivityTab: View {
             }
             Button(tr("Cancel"), role: .cancel) {}
         } message: {
-            Text(tr("Clears every saved prompt cache. Anything mid-flight keeps running. Next chats will start from scratch."))
+            Text(tr("Clears every saved prompt cache. Running requests are not affected."))
         }
     }
 
@@ -397,7 +397,7 @@ struct ActivityTab: View {
 
     @ViewBuilder
     private func speedTruthCard(latest: MetricsLatest?) -> some View {
-        Card(tr("Speed Truth"), subtitle: tr("Where the last agent turn spent time.")) {
+        Card(tr("Speed"), subtitle: tr("Where the last agent turn spent time.")) {
             if let latest {
                 PillBadge(
                     text: speedVerdict(latest).label,
@@ -695,7 +695,7 @@ struct ActivityTab: View {
 
     @ViewBuilder
     private func cacheTruthCard(latest: MetricsLatest?, sessionBank: SessionBank?) -> some View {
-        Card(tr("Cache Truth"), subtitle: tr("Why the last agent turn was fast or slow.")) {
+        Card(tr("Cache"), subtitle: tr("Why the last agent turn was fast or slow.")) {
             if let label = frontierBadgeText(latest) {
                 PillBadge(
                     text: label,

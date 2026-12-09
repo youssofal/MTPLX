@@ -165,6 +165,32 @@ struct GaugeView: View {
                 .animation(motionEnabled ? .smooth(duration: 0.55) : nil, value: stickyMax)
         }
         .frame(width: diameter, height: diameter)
+        // S-Mode: a crimson rim outside the arc, swept on like a rev needle,
+        // and a tick at each stop. Overlays, outside the timeline and its
+        // drawing group, so a frame of the needle never redraws them; the
+        // arc and the number stay steel.
+        .sModeOutline(
+            Circle(),
+            isOn: sModeRimOn,
+            lineWidth: Self.sModeRimWidth,
+            sweep: 0.75,
+            startAngle: .degrees(135),
+            delay: SModeIgnition.gaugeRim,
+            duration: SModeIgnition.sweep,
+            motionEnabled: motionEnabled
+        )
+        .overlay {
+            SModeRimTicks(
+                fractions: mode.showsTicks
+                    ? mode.tickStops.indices.map { GaugeMode.tickFraction(index: $0, tickStops: mode.tickStops) }
+                    : [],
+                isOn: sModeRimOn,
+                ringLineWidth: Self.sModeRimWidth,
+                startDegrees: 135,
+                sweepDegrees: 270,
+                motionEnabled: motionEnabled
+            )
+        }
         .background(WindowVisibilityReporter { visible in
             // Reported from AppKit while views move between windows; land
             // the change after this update.
@@ -314,6 +340,14 @@ struct GaugeView: View {
         // off-white) - the gauge looked like a single white arc with
         // no obvious fill level.
         return Brand.wash.opacity(0.10)
+    }
+
+    private static let sModeRimWidth: CGFloat = 2
+
+    /// The S-Mode rim belongs to a reading. A dim gauge is a power button
+    /// and a loading one is a spinner; neither wears it.
+    private var sModeRimOn: Bool {
+        Brand.isSModeActive && !mode.isDim && !mode.isLoading
     }
 
     private func arcShape(lineWidth: CGFloat) -> some View {

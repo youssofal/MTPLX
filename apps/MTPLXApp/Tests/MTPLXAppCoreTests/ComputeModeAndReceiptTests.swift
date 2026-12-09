@@ -45,11 +45,11 @@ final class ComputeModeAndReceiptTests: XCTestCase {
         XCTAssertEqual(MTPLXComputeMode.smodeStandard.title, "S-Mode")
         XCTAssertEqual(
             MTPLXComputeMode.lossless.explanation,
-            "Bit-faithful, lossless verification matching the quantized model weights exactly."
+            "Exact. Every token is verified against the model's weights."
         )
         XCTAssertEqual(
             MTPLXComputeMode.smodeStandard.explanation,
-            "Boosts decode and prefill speed with faster quantized verification. Quality stays on par with or higher than typical local engines, with small numerical differences versus exact Default mode."
+            "Faster decode and prefill. Output can differ slightly from Default."
         )
     }
 

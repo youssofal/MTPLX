@@ -339,7 +339,7 @@ private struct SettingsTabContent: View {
             }
             Button(tr("Cancel"), role: .cancel) {}
         } message: {
-            Text(tr("Clears every saved prompt cache. Anything mid-flight keeps running."))
+            Text(tr("Clears every saved prompt cache. Running requests are not affected."))
         }
     }
 
@@ -650,17 +650,20 @@ private struct SettingsTabContent: View {
                     onUnavailableTap: { sModeUnavailableHighlighted = true }
                 )
             } readout: {
-                ModelControlReadout(
-                    tag: ModelControlWording.computeModeTag(computeMode),
-                    text: unavailableReason ?? computeMode.explanation,
-                    detail: unavailableReason != nil
-                        ? MTPLXComputeMode.lossless.explanation
-                        : (inklingNeedsDrafter
-                            ? tr("Download the faster drafter below to use S-Mode on this model.")
-                            : nil),
-                    flag: supported ? computeMode.cliFlagDisplay : nil,
-                    identifier: ModelControlIdentifier.computeModeExplanation
-                )
+                StableReadoutStack(choices: MTPLXComputeMode.allCases, selection: computeMode) { choice in
+                    ModelControlReadout(
+                        tag: ModelControlWording.computeModeTag(choice),
+                        text: unavailableReason ?? choice.explanation,
+                        detail: unavailableReason != nil
+                            ? MTPLXComputeMode.lossless.explanation
+                            : (inklingNeedsDrafter
+                                ? tr("Download the faster drafter below to use S-Mode on this model.")
+                                : nil),
+                        flag: supported ? choice.cliFlagDisplay : nil,
+                        reservedTags: ModelControlWording.computeModeTags,
+                        identifier: ModelControlIdentifier.computeModeExplanation
+                    )
+                }
                 .padding(.horizontal, sModeUnavailableHighlighted && !supported ? 8 : 0)
                 .padding(.vertical, sModeUnavailableHighlighted && !supported ? 5 : 0)
                 .background {
@@ -673,8 +676,6 @@ private struct SettingsTabContent: View {
                             }
                     }
                 }
-                .id("\(computeMode.rawValue)-\(supported)")
-                .transition(.opacity)
             }
             fasterDrafterRow
             if MTPLXNgramTableMode.isOffered(forFamily: settingsModelFamily) {
@@ -797,9 +798,8 @@ private struct SettingsTabContent: View {
         )
     }
 
-    @ViewBuilder
-    private var ngramTableRow: some View {
-        let mode = MTPLXNgramTableMode.normalized(draftConfig.ngramTableMode)
+    /// What one n-gram placement means for the configured pack on this Mac.
+    private func ngramTableReadout(_ mode: MTPLXNgramTableMode) -> ModelControlReadout {
         let detail = ModelControlWording.ngramTableDetail(
             mode,
             hint: ngramTableHint,
@@ -808,14 +808,26 @@ private struct SettingsTabContent: View {
                 : nil
         )
         let isQwen4MoE = settingsModelFamily == Qwen4Family.moe
-        let readoutText = (mode == .ssd && isQwen4MoE)
-            ? tr("Streams the 12.8 GB n-gram table from SSD to save memory with near-RAM speed.")
-            : ModelControlWording.ngramTableText(mode)
-        let readoutDetail = detail?.text ?? (
-            (mode == .auto && isQwen4MoE)
-                ? tr("Saves about 12.8 GB of RAM when streamed from SSD.")
-                : nil
+        return ModelControlReadout(
+            tag: mode.title,
+            text: (mode == .ssd && isQwen4MoE)
+                ? tr("Streams the 12.8 GB n-gram table from SSD to save memory with near-RAM speed.")
+                : ModelControlWording.ngramTableText(mode),
+            detail: detail?.text ?? (
+                (mode == .auto && isQwen4MoE)
+                    ? tr("Saves about 12.8 GB of RAM when streamed from SSD.")
+                    : nil
+            ),
+            detailIsCaution: detail?.caution ?? false,
+            flag: mode.cliArguments.isEmpty ? nil : mode.cliArguments.joined(separator: " "),
+            reservedTags: MTPLXNgramTableMode.allCases.map(\.title),
+            identifier: ModelControlIdentifier.ngramTableExplanation
         )
+    }
+
+    @ViewBuilder
+    private var ngramTableRow: some View {
+        let mode = MTPLXNgramTableMode.normalized(draftConfig.ngramTableMode)
         SettingsReadoutRow(item: .ngramTable) {
             ChromeSegmentedControl(
                 segments: MTPLXNgramTableMode.allCases.map {
@@ -829,16 +841,11 @@ private struct SettingsTabContent: View {
                 label: SettingsItem.ngramTable.label
             )
         } readout: {
-            ModelControlReadout(
-                tag: mode.title,
-                text: readoutText,
-                detail: readoutDetail,
-                detailIsCaution: detail?.caution ?? false,
-                flag: mode.cliArguments.isEmpty ? nil : mode.cliArguments.joined(separator: " "),
-                identifier: ModelControlIdentifier.ngramTableExplanation
+            StableReadoutStack(
+                choices: MTPLXNgramTableMode.allCases,
+                selection: mode,
+                readout: ngramTableReadout
             )
-            .id(mode)
-            .transition(.opacity)
         }
         .animation(settingsMotionEnabled ? .easeOut(duration: 0.18) : nil, value: mode)
     }
@@ -910,7 +917,7 @@ private struct SettingsTabContent: View {
                     // give way to what is.
                     SettingsRow(
                         item: .draftDepth,
-                        caption: tr("Managed by the S-Mode block drafter. Applies in Default mode.")
+                        caption: tr("S-Mode drafts in blocks. This setting applies in Default.")
                     ) {
                         ChromeTag(text: blockDrafter.label, uppercased: false)
                     }
@@ -1937,9 +1944,9 @@ private struct SettingsTabContent: View {
         }
         switch kvQuantSelectionBinding(policy).wrappedValue {
         case "q8":
-            return tr("Stores KV in int8 with per-token scales. Use it when memory matters more than 20k decode speed.")
+            return tr("8-bit KV cache. Saves memory.")
         case "q4":
-            return tr("Packs KV into 4-bit nibbles with per-token scales; keep as an experiment until measured.")
+            return tr("4-bit KV cache. Experimental.")
         default:
             return tr("Off keeps the model's own KV width, the fastest path.")
         }
@@ -1977,7 +1984,7 @@ private struct SettingsTabContent: View {
         let targetDefaultLabel = targetDefault == "off"
             ? "off"
             : (targetDefault == "write-only" ? "write-only" : "read + write")
-        return tr("Target default is %@ for %@. Explicit choices override every launch target.", targetDefaultLabel, target)
+        return tr("The default is %@ for %@.", targetDefaultLabel, target)
     }
 
     private var daemonRunning: Bool {
@@ -2107,9 +2114,9 @@ private struct SettingsTabContent: View {
             guard draftConfig.automaticDaemonRestart else { return nil }
             switch projection.snapshot.daemonRestartEligibility {
             case .adoptedPriorSession:
-                return tr("This adopted prior-session daemon is not protected. Start a fresh daemon.")
+                return tr("This server started before restart protection was on. Restart it to turn protection on.")
             case .currentSessionUnprotected:
-                return tr("This daemon was launched before restart protection was enabled. Start a fresh daemon.")
+                return tr("This server started before restart protection was on. Restart it to turn protection on.")
             case .noDaemon, .currentSessionProtected:
                 return nil
             }
@@ -2272,7 +2279,7 @@ private struct SettingsTabContent: View {
                 modes: ["off"],
                 restartRequired: true,
                 proofLevel: "not_supported",
-                disabledReason: tr("Flash-Next keeps KV on 12 of 48 layers (~24 KB/token), and its QSA attention has no validated quantized-cache lane yet.")
+                disabledReason: tr("Not available on Flash-Next.")
             )
         default:
             return KVQuantPolicy(

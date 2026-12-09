@@ -19,7 +19,7 @@ struct ComputeModeStrip: View {
         HStack(alignment: .center, spacing: 10) {
             ChromeTag(text: MTPLXComputeMode.smodeStandard.title)
                 .accessibilityHidden(true)
-            Text(tr("S-Mode is on: faster verification, with small numerical differences versus Default."))
+            Text(tr("S-Mode is on. Faster, and output can differ slightly from Default."))
                 .font(.system(size: 11.5))
                 .foregroundStyle(Brand.typeSecondary)
                 .lineLimit(2)

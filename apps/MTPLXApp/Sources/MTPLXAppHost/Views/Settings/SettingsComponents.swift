@@ -443,9 +443,11 @@ struct SettingsSectionChips: View {
                                     .font(.system(size: 11, weight: .semibold))
                                 Text(section.title)
                                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                if unsaved.contains(section) {
-                                    Circle().fill(Brand.warning).frame(width: 5, height: 5)
-                                }
+                                // Always laid out: a dot that came and
+                                // went widened its chip and pushed every
+                                // chip after it sideways on each edit.
+                                Circle().fill(Brand.warning).frame(width: 5, height: 5)
+                                    .opacity(unsaved.contains(section) ? 1 : 0)
                             }
                             .foregroundStyle(selected ? Brand.typeHi : Brand.typeSecondary)
                             .padding(.horizontal, 10)
@@ -525,7 +527,7 @@ struct SettingsSaveBar: View {
                 Text(error == nil ? tr("Unsaved changes") : tr("Last save error"))
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Brand.typeHi)
-                Text(error ?? tr("Your edits are kept while you use other tabs. Save them to apply, or revert to the saved values."))
+                Text(error ?? tr("Save to apply, or revert."))
                     .font(.system(size: 11))
                     .foregroundStyle(error == nil ? Brand.typeSecondary : Brand.danger)
                     .lineLimit(2)

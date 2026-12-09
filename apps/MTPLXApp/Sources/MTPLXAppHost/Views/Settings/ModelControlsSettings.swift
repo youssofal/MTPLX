@@ -48,11 +48,15 @@ struct ModelControlReadout: View {
     var detailIsCaution: Bool = false
     /// The flag this choice puts on `mtplx serve`, or nil at the default.
     var flag: String? = nil
+    /// Every tag this readout's control can show. The tag keeps the width
+    /// of the widest, so the text beside it starts at the same point
+    /// whichever choice is selected.
+    var reservedTags: [String] = []
     let identifier: String
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
-            ChromeTag(text: tag)
+            ChromeTagSlot(text: tag, candidates: reservedTags)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 5) {
                 Text(text)
@@ -162,6 +166,33 @@ struct AdvancedSettingsHeader: View {
     }
 }
 
+// MARK: - Stable readout
+//
+// A readout says what the selected choice does, and the choices do not say
+// it at the same length: one line for Default, three and a command for
+// S-Mode. Swapping one readout for another changed the plate's height and
+// moved every row under it, each time the control was clicked. Here every
+// choice's readout is laid out at once and only the selected one is shown,
+// so the plate takes the size of its largest state once and never moves.
+
+struct StableReadoutStack<Choice: Hashable, Readout: View>: View {
+    let choices: [Choice]
+    let selection: Choice
+    @ViewBuilder let readout: (Choice) -> Readout
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            ForEach(choices, id: \.self) { choice in
+                let shown = choice == selection
+                readout(choice)
+                    .opacity(shown ? 1 : 0)
+                    .allowsHitTesting(shown)
+                    .accessibilityHidden(!shown)
+            }
+        }
+    }
+}
+
 // MARK: - Readout wording
 
 /// The words under each top control, worked out apart from the views so
@@ -174,6 +205,11 @@ enum ModelControlWording {
         case .lossless: return tr("Exact")
         case .smodeStandard: return tr("Faster")
         }
+    }
+
+    /// Every compute mode tag, for the slot that reserves their width.
+    static var computeModeTags: [String] {
+        MTPLXComputeMode.allCases.map(computeModeTag)
     }
 
     /// What the selected n-gram placement means for this pack on this Mac.

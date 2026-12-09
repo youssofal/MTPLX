@@ -557,7 +557,7 @@ private struct ChatConversationEmptyStateView: View {
         case .launching:
             return tr("Starting the local model…")
         case .waitingForOwnedHealth:
-            return tr("Mapping weights and building the draft head. Large Step loads can take a minute or two cold.")
+            return tr("Loading the model. Large models can take a minute or two.")
         case .rampingFans:
             return tr("Waiting for the requested fan profile.")
         case .warming:
@@ -1085,7 +1085,7 @@ private final class ChatConversationScrollDriver {
         }
         // `constrainBoundsRect` clamps both X and Y to valid document bounds in
         // one pass - avoids a redundant second scroll + reflectScrolledClipView.
-        let targetPoint = clipView.constrainBoundsRect(
+        var targetPoint = clipView.constrainBoundsRect(
             NSRect(
                 x: clipView.bounds.origin.x,
                 y: targetY,
@@ -1093,6 +1093,11 @@ private final class ChatConversationScrollDriver {
                 height: clipView.bounds.height
             )
         ).origin
+        // Pin on a whole device pixel: a transcript parked between pixels
+        // is resampled, and every glyph in it softens. Rounded down, so the
+        // pin stays inside the range that was just constrained.
+        let backingScale = clipView.window?.backingScaleFactor ?? 2
+        targetPoint.y = (targetPoint.y * backingScale).rounded(.down) / backingScale
 
         if abs(clipView.bounds.origin.x - targetPoint.x) < 0.5,
            abs(clipView.bounds.origin.y - targetPoint.y) < 0.5 {

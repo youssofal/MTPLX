@@ -31,9 +31,9 @@ public enum MTPLXComputeMode: String, CaseIterable, Codable, Sendable {
     public var explanation: String {
         switch self {
         case .lossless:
-            return tr("Bit-faithful, lossless verification matching the quantized model weights exactly.")
+            return tr("Exact. Every token is verified against the model's weights.")
         case .smodeStandard:
-            return tr("Boosts decode and prefill speed with faster quantized verification. Quality stays on par with or higher than typical local engines, with small numerical differences versus exact Default mode.")
+            return tr("Faster decode and prefill. Output can differ slightly from Default.")
         }
     }
 
@@ -50,10 +50,13 @@ public enum MTPLXComputeMode: String, CaseIterable, Codable, Sendable {
     /// Any stored or wire string as a mode. A missing or unknown value is
     /// Default. The retired Extreme tier reads as S-Mode: a settings file
     /// or a daemon that still names it lands on the tier that replaced it,
-    /// never on a flag the app no longer offers.
+    /// never on a flag the app no longer offers. `shit_mode` is the CLI's
+    /// spoken alias for S-Mode (`mtplx serve --shit-mode`); it reads as
+    /// S-Mode here and still launches with the canonical `--s-mode`.
     public static func normalized(_ value: String?) -> MTPLXComputeMode {
         switch foldedKey(value) {
         case "smode_std", "smode_standard", "standard", "std", "s_mode", "smode",
+             "shit_mode", "shitmode",
              "smode_extreme", "extreme":
             return .smodeStandard
         default:

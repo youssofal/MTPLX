@@ -46,7 +46,7 @@ struct CacheTab: View {
             }
             Button(tr("Cancel"), role: .cancel) {}
         } message: {
-            Text(tr("Clears every saved prompt cache. Anything mid-flight keeps running. Next chats will start from scratch."))
+            Text(tr("Clears every saved prompt cache. Running requests are not affected."))
         }
     }
 

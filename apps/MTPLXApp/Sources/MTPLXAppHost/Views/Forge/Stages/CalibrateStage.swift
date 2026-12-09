@@ -22,7 +22,7 @@ struct CalibrateStage: View {
     var body: some View {
         ForgeStageShell(
             title: tr("Calibrating"),
-            subtitle: tr("Packing the speed-prediction head. We'll measure the real speed up next."),
+            subtitle: tr("Packing the draft head. The speed test is next."),
             step: .calibrate,
             symbol: "slider.horizontal.3",
             symbolTint: Brand.accentChrome

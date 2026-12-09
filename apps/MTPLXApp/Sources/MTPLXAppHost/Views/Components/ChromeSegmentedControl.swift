@@ -96,9 +96,17 @@ private struct ChromeSegment: View {
 
     var body: some View {
         Button(action: action) {
+            // The width is always the semibold one, so picking a segment
+            // changes its weight and nothing's size: the bar never moves.
             Text(title)
-                .font(.system(size: size.fontSize, weight: selected ? .semibold : .medium))
-                .foregroundStyle(selected ? Brand.typeHi : (hovering ? Brand.typeBody : Brand.typeSecondary))
+                .font(.system(size: size.fontSize, weight: .semibold))
+                .hidden()
+                .overlay {
+                    Text(title)
+                        .font(.system(size: size.fontSize, weight: selected ? .semibold : .medium))
+                        .foregroundStyle(selected ? Brand.typeHi : (hovering ? Brand.typeBody : Brand.typeSecondary))
+                        .fixedSize()
+                }
                 .lineLimit(1)
                 .padding(.horizontal, size.horizontalPadding)
                 .frame(minWidth: size.minimumSegmentWidth, minHeight: size.height - 4)
@@ -117,6 +125,15 @@ private struct ChromeSegment: View {
                                 radius: 3,
                                 x: 0,
                                 y: 1
+                            )
+                            // In S-Mode the key in force is edged in
+                            // crimson, inside the track's 2 pt inset.
+                            .sModeOutline(
+                                RoundedRectangle(cornerRadius: keyRadius, style: .continuous),
+                                lineWidth: 1,
+                                gap: 0.5,
+                                delay: SModeIgnition.keys,
+                                duration: SModeIgnition.short
                             )
                             .matchedGeometryEffect(id: "key", in: keyNamespace)
                     } else if hovering {
@@ -138,6 +155,26 @@ private struct ChromeSegment: View {
 // A word on a faint steel plate, in the monospaced capitals the app uses
 // for its smallest labels. It names a state without raising its voice:
 // the mode in force, a flag, a readout's unit.
+
+/// A `ChromeTag` that keeps the width of its widest candidate. A tag that
+/// names one of several states (`EXACT`, `FASTER`) is as wide as its word,
+/// so on its own it moves whatever sits beside it each time the state
+/// changes. Every candidate is laid out here and one is shown.
+struct ChromeTagSlot: View {
+    let text: String
+    /// Every word the slot may show, the current one included.
+    let candidates: [String]
+    var tint: Color = Brand.accentChrome
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            ForEach(candidates, id: \.self) { candidate in
+                ChromeTag(text: candidate).hidden()
+            }
+            ChromeTag(text: text, tint: tint)
+        }
+    }
+}
 
 struct ChromeTag: View {
     let text: String

@@ -242,7 +242,7 @@ struct PerformanceLockToggle: View {
         .help(
             active
                 ? tr("Performance Lock is on: 1 Hz polling, animations paused.")
-                : tr("Performance Lock pauses animations and drops polling to 1 Hz so the dashboard never steals GPU from the model.")
+                : tr("Pauses animations and slows live stats so the model keeps the GPU.")
         )
     }
 
@@ -335,69 +335,6 @@ struct ControlButton: View {
     }
 }
 
-// MARK: - ThermalRuleBanner
-
-/// Universal Thermal Rule banner. Shows when there's at least one in-flight
-/// request and the fan ramp isn't verified (either thermal polling is off or
-/// the fan rpm hasn't reached its expected max).
-struct ThermalRuleBanner: View {
-    let inFlight: [InFlightRequest]
-    let thermal: ThermalSnapshot?
-    let thermalPollingEnabled: Bool
-    let verifiedFanMode: String?
-
-    var body: some View {
-        if !inFlight.isEmpty && !isFanRampVerified {
-            bannerContent
-        }
-    }
-
-    @ViewBuilder
-    private var bannerContent: some View {
-        let title = thermalPollingEnabled
-            ? "Fans haven't ramped to verified max"
-            : tr("Thermal polling is off")
-        let message = thermalPollingEnabled
-            ? "RULES.md requires verified max-fan mode for any real model probe. Headline numbers measured now are diagnostic-only."
-            : tr("Enable thermal polling in Settings to verify fan ramp before benchmarking. Headline numbers without verified fans are diagnostic-only.")
-
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "thermometer.high")
-                .font(.title3)
-                .foregroundStyle(Brand.warning)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(Brand.warning)
-                Text(message)
-                    .font(.caption)
-                    .foregroundStyle(Brand.textHighlight.opacity(0.75))
-            }
-            Spacer()
-        }
-        .padding(12)
-        .background {
-            RoundedRectangle(cornerRadius: Brand.Radii.m, style: .continuous)
-                .fill(Brand.warning.opacity(0.12))
-                .overlay {
-                    RoundedRectangle(cornerRadius: Brand.Radii.m, style: .continuous)
-                        .strokeBorder(Brand.warning.opacity(0.45), lineWidth: Brand.hairlineStrong)
-                }
-        }
-    }
-
-    private var isFanRampVerified: Bool {
-        if verifiedFanMode == "max" {
-            return true
-        }
-        guard let thermal else { return false }
-        guard let max = thermal.maxRpm, max > 0 else { return false }
-        let fanRpms = thermal.fans.compactMap(\.actualRpm)
-        guard !fanRpms.isEmpty else { return false }
-        return fanRpms.allSatisfy { Double($0) >= Double(max) * 0.90 }
-    }
-}
-
 // MARK: - MemoryGuardBanner
 
 /// Memory governor banner (issue #305). The pressure LEVEL alone only says
@@ -465,15 +402,15 @@ struct MemoryGuardBanner: View {
     private func message(critical: Bool) -> String {
         var text: String
         if critical {
-            text = tr("The engine emptied its caches to avoid swapping. Speed is protected, but warm turns will restore from SSD.")
+            text = tr("Caches were cleared to avoid swap. The next turn reloads from SSD.")
         } else if recentShed {
-            text = tr("Warm sessions are being demoted to SSD ahead of any swap. Turns may restore from disk (seconds) instead of RAM.")
+            text = tr("Memory is tight. Saved chats moved to SSD and take a few seconds to resume.")
         } else if externalSource {
-            text = tr("Another process is pushing this Mac into memory pressure. Decode can dip while the spike lasts; the engine's own footprint is steady and nothing has been evicted.")
+            text = tr("Another app is using a lot of memory. Speed may dip until it settles.")
         } else if unknownSource {
-            text = tr("This Mac is under memory pressure. Nothing has been evicted; caches yield to SSD before any swap if it stays here.")
+            text = tr("Memory is tight. Caches move to SSD before the Mac swaps.")
         } else {
-            text = tr("The allocator briefly ran near its ceiling (a prefill spike does this). Nothing has been evicted; caches yield to SSD before any swap if it stays here.")
+            text = tr("Memory peaked briefly while reading the prompt. Nothing was lost.")
         }
         if let plan,
            plan.contextOvercommitted == true,

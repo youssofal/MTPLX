@@ -15,7 +15,7 @@ struct BrandStage: View {
     var body: some View {
         ForgeStageShell(
             title: tr("Review your model"),
-            subtitle: tr("The MTPLX suffix is locked and this build has passed the speed gate."),
+            subtitle: tr("This build passed the speed test. The MTPLX name is set."),
             step: .brand,
             symbol: "checkmark.seal.fill",
             symbolTint: Brand.success,

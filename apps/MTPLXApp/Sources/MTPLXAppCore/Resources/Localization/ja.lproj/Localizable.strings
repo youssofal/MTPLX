@@ -199,7 +199,7 @@
 "another app" = "別のアプリ";
 "Another MTPLX server holds port %@ (pid %@); this app is not connected to it." = "別のMTPLXサーバーがポート%@を使用しています（pid %@）。このアプリはそのサーバーに接続していません。";
 "Another MTPLX server holds port %@; this app is not connected to it." = "別のMTPLXサーバーがポート%@を使用しています。このアプリはそのサーバーに接続していません。";
-"Another process is pushing this Mac into memory pressure. Decode can dip while the spike lasts; the engine's own footprint is steady and nothing has been evicted." = "別のプロセスがこのMacをメモリ負荷状態にしています。スパイクの間はデコード速度が低下することがありますが、エンジン自体の使用量は安定しており、何も退避されていません。";
+"Another app is using a lot of memory. Speed may dip until it settles." = "別のアプリが多くのメモリを使っています。落ち着くまで速度が下がる場合があります。";
 "Another server holds port %@; this app is not connected to it." = "別のサーバーがポート%@を使用しています。このアプリはそのサーバーに接続していません。";
 "ANSWER" = "答え";
 "API key" = "APIキー";
@@ -235,7 +235,7 @@
 "auto bf16" = "自動 bf16";
 "Auto budgets half the RAM left after the model loads. Old prompts are evicted past the cap." = "自動では、モデル読み込み後に残るRAMの半分を割り当てます。上限を超えると古いプロンプトから退避されます。";
 "auto fp16" = "自動 fp16";
-"Auto picks the best mode for what you're using. Pick a mode below to use it everywhere. Saved as soon as you pick it. Benchmark runs keep their own single-stream setup." = "自動は、使用中の用途に最適なモードを選びます。どこでも使うモードは下から選んでください。選んだ時点で保存されます。ベンチマーク実行は独自のシングルストリーム設定を維持します。";
+"Auto picks a mode for each app. Choose one to use it everywhere." = "自動はアプリごとにモードを選びます。どこでも使うモードを1つ選ぶこともできます。";
 "Auto picks the recommended profile for the selected model." = "自動では選択したモデルにおすすめのプロファイルを選びます。";
 "Auto scales with your Mac's RAM tier (16 GB to 100 GB). Old entries are evicted to stay under the cap." = "自動ではMacのRAM容量（16 GB〜100 GB）に応じて調整します。上限内に収めるため、古いエントリから退避されます。";
 "Auto-approve on, tap to require approval" = "自動承認オン。タップすると承認必須に切り替わります";
@@ -292,7 +292,6 @@
 "Cache is empty" = "キャッシュは空です";
 "Cache size" = "キャッシュサイズ";
 "Cache Summary" = "キャッシュ概要";
-"Cache Truth" = "キャッシュの実態";
 "cached" = "キャッシュ済み";
 "Cached" = "キャッシュ済み";
 "cached %@" = "キャッシュ済み %@";
@@ -300,7 +299,7 @@
 "Cached prompts survive an engine restart. Restart required after changes." = "キャッシュされたプロンプトはエンジンの再起動後も保持されます。変更後は再起動が必要です。";
 "Calibrate" = "キャリブレート";
 "Calibrating" = "キャリブレーション中";
-"Calms the UI so it doesn't slow down the model. Turn on for accurate benchmarks." = "UIの動作を抑えてモデルの速度低下を防ぎます。正確なベンチマークにはオンにしてください。";
+"Pauses animations so the model keeps the GPU. Use it for benchmarks." = "アニメーションを止めて、GPUをモデルに残します。ベンチマークで使ってください。";
 "Can't be undone." = "この操作は取り消せません。";
 "Can't reach Hugging Face" = "Hugging Faceに接続できません";
 "Can't reach MTPLX at %@." = "%@のMTPLXに接続できません。";
@@ -355,8 +354,7 @@
 "Clear run" = "実行結果を消去";
 "Clear search" = "検索を消去";
 "Clear session cache" = "セッションキャッシュを消去";
-"Clears every saved prompt cache. Anything mid-flight keeps running." = "保存済みのプロンプトキャッシュをすべて消去します。処理中のものはそのまま実行を続けます。";
-"Clears every saved prompt cache. Anything mid-flight keeps running. Next chats will start from scratch." = "保存済みのプロンプトキャッシュをすべて消去します。処理中のものはそのまま実行を続けます。次回のチャットは最初から開始されます。";
+"Clears every saved prompt cache. Running requests are not affected." = "保存済みのプロンプトキャッシュをすべて消去します。実行中のリクエストには影響しません。";
 "CLI install" = "CLIインストール";
 "CLI latest" = "CLI最新版";
 "CLI path" = "CLIパス";
@@ -379,7 +377,7 @@
 "compressed-tensors AWQ" = "compressed-tensors AWQ";
 "compressed-tensors NVFP4" = "compressed-tensors NVFP4";
 "Compressed-tensors NVFP4 MTP source detected. Forge will convert FP4 weights to MLX-affine and verify." = "compressed-tensors NVFP4形式のMTPソースを検出しました。ForgeがFP4の重みをMLX-affineに変換して検証します。";
-"Compressing the speed-prediction weights drops accuracy from ~80% to ~10%. The built model won't actually run faster than the slow baseline." = "速度予測の重みを圧縮すると、精度が約80%から約10%に低下します。ビルドしたモデルは、低速なベースラインより実際には速くなりません。";
+"Compressing the draft head drops its accuracy from about 80% to 10%, so the model would not run faster." = "ドラフトヘッドを圧縮すると精度が約80%から10%に落ちるため、モデルは速くなりません。";
 "config.json is unavailable (HTTP %@)." = "config.jsonを取得できません（HTTP %@）。";
 "config.json was malformed." = "config.jsonの形式が不正です。";
 "Connect Cursor, Cline, or any compatible app." = "Cursor、Cline、またはその他の互換アプリを接続します。";
@@ -533,7 +531,6 @@
 "Empty serves the largest window this Mac fits." = "空欄にすると、この Mac に収まる最大のウインドウを使います。";
 "Empty uses the engine's own plan, about three quarters of this Mac's memory. Raise it to serve longer contexts on a Mac with headroom." = "空欄ならエンジン自身の計画、つまりこの Mac のメモリの約 4 分の 3 を使います。余裕のある Mac でより長いコンテキストを扱うには引き上げてください。";
 "Enable thermal polling" = "温度ポーリングを有効にする";
-"Enable thermal polling in Settings to verify fan ramp before benchmarking. Headline numbers without verified fans are diagnostic-only." = "ベンチマーク前にファンの立ち上がりを検証するには、設定で温度ポーリングを有効にしてください。ファンが検証されていない場合の主要な数値は診断用のみです。";
 "Enable web search for this conversation" = "この会話でWeb検索を有効にする";
 "Endpoint" = "エンドポイント";
 "Endpoint name" = "エンドポイント名";
@@ -599,11 +596,10 @@
 "Finding the fastest setting for your Mac." = "お使いのMacに最適な最速設定を検出中。";
 "Finished requests will show up here." = "完了したリクエストがここに表示されます。";
 "Flash-Next" = "Flash-Next";
-"Flash-Next keeps KV on 12 of 48 layers (~24 KB/token), and its QSA attention has no validated quantized-cache lane yet." = "Flash-Nextは48レイヤー中12レイヤーにKVを保持し（~24 KB/トークン）、そのQSAアテンションには検証済みの量子化キャッシュレーンがまだありません。";
+"Not available on Flash-Next." = "Flash-Nextでは利用できません。";
 "Flat 4-bit quantization. Quickest Flash-Next speeds for chat and coding." = "フラットな4ビット量子化。チャットとコーディングで最速のFlash-Next速度を実現します。";
 "Folder" = "フォルダ";
 "Folders" = "フォルダ";
-"For accurate benchmarks, your fans need to be at max. Thermal throttling makes numbers meaningless." = "正確なベンチマークを行うには、ファンを最大にする必要があります。サーマルスロットリングが発生すると測定値が無意味になります。";
 "Forge" = "Forge";
 "Forge backend not available" = "Forgeバックエンドを利用できません";
 "Forge backend not available. Install or update MTPLX 1.x to use this tab." = "Forgeバックエンドを利用できません。このタブを使用するにはMTPLX 1.xをインストールまたは更新してください。";
@@ -727,7 +723,7 @@
 "in" = "入力";
 "In Flight" = "処理中";
 "in progress" = "進行中";
-"In-flight requests appear here in real time. Each row carries a Cancel button that flips the worker's cancel_event on a best-effort basis." = "処理中のリクエストがリアルタイムでここに表示されます。各行にはワーカーのcancel_eventをベストエフォートで設定するキャンセルボタンがあります。";
+"Running requests appear here. Cancel stops one." = "実行中のリクエストがここに表示されます。キャンセルで停止できます。";
 "Info" = "情報";
 "Install" = "インストール";
 "Install Homebrew from brew.sh, then press Retry." = "brew.shからHomebrewをインストールし、「再試行」を押してください。";
@@ -795,7 +791,7 @@
 "long turn slow" = "長いターン: 低速";
 "Mac model" = "Macモデル";
 "Manual runtime update required" = "手動でのランタイムアップデートが必要です";
-"Mapping weights and building the draft head. Large Step loads can take a minute or two cold." = "重みをマッピングし、ドラフトヘッドを構築しています。サイズの大きいStepのコールドロードには1〜2分かかる場合があります。";
+"Loading the model. Large models can take a minute or two." = "モデルを読み込んでいます。大きなモデルでは1、2分かかることがあります。";
 "matched %@" = "一致 %@";
 "Max" = "最大";
 "max %@" = "最大 %@";
@@ -898,7 +894,7 @@
 "MTPLX runtime ready" = "MTPLXランタイムの準備完了";
 "MTPLX saved the measured setting for this model." = "MTPLXはこのモデルの測定設定を保存しました。";
 "MTPLX speaks %lld languages. Your pick applies right away, and you can change it anytime in Settings." = "MTPLXは%lldの言語に対応しています。選択はすぐに反映され、いつでも設定で変更できます。";
-"MTPLX startup didn't match what we expected. Expected %@, got %@." = "MTPLXの起動結果が想定と一致しませんでした。期待値: %@、実際: %@。";
+"MTPLX started with the wrong setup. Expected %@, got %@." = "MTPLXが誤った構成で起動しました。想定は %@、実際は %@ です。";
 "MTPLX stopped, tap to start" = "MTPLXは停止しています。タップして開始";
 "MTPLX suffix locked" = "MTPLXサフィックス固定";
 "MTPLX took too long to start up." = "MTPLXの起動に時間がかかりすぎています。";
@@ -1025,13 +1021,13 @@
 "Override" = "上書き";
 "p%lld %lld%%" = "p%lld %lld%%";
 "Pack sidecar" = "サイドカーをパック";
-"Packing the speed-prediction head. We'll measure the real speed up next." = "速度予測ヘッドをパックしています。次に実際の速度を測定します。";
-"Packs KV into 4-bit nibbles with per-token scales; keep as an experiment until measured." = "KVをトークンごとのスケールを持つ4ビットニブルにパックします。測定されるまでは実験的機能として保持してください。";
+"Packing the draft head. The speed test is next." = "ドラフトヘッドをパッキングしています。次は速度テストです。";
+"4-bit KV cache. Experimental." = "4ビットKVキャッシュ。実験的。";
 "Packs: %lld" = "パック: %lld";
 "Paged-attention KV cache precision. Restart required." = "Paged-attention KVキャッシュの精度。再起動が必要です。";
 "parser off" = "パーサーオフ";
 "Paste a complete MTPLX model directory on this Mac." = "このMac上の完全なMTPLXモデルディレクトリを貼り付けてください。";
-"Paste a Hugging Face link. We'll check the model before downloading anything." = "Hugging Faceリンクを貼り付けてください。ダウンロード前にモデルを確認します。";
+"Paste a Hugging Face link. The model is checked before anything downloads." = "Hugging Faceのリンクを貼り付けてください。ダウンロードの前にモデルを確認します。";
 "Paste a Hugging Face org/repo or choose a model folder on this Mac. Added models stay in this list." = "Hugging Faceのorg/repoを貼り付けるか、このMac上のモデルフォルダを選択してください。追加されたモデルはこのリストに残ります。";
 "Paste a Hugging Face repo or link." = "Hugging Faceリポジトリまたはリンクを貼り付けてください。";
 "Paste a local model folder first." = "最初にローカルモデルフォルダを貼り付けてください。";
@@ -1053,7 +1049,7 @@
 "Performance" = "パフォーマンス";
 "Performance Lock cadence" = "パフォーマンスロックの間隔";
 "Performance Lock overrides this to %lld ms." = "パフォーマンスロックにより%lld msに上書きされます。";
-"Performance Lock pauses animations and drops polling to 1 Hz so the dashboard never steals GPU from the model." = "パフォーマンスロックはアニメーションを一時停止し、ポーリングを1 Hzに下げて、ダッシュボードがモデルからGPUリソースを奪わないようにします。";
+"Pauses animations and slows live stats so the model keeps the GPU." = "アニメーションを止め、ライブ統計の更新を遅くして、GPUをモデルに残します。";
 "Performance mode" = "パフォーマンスモード";
 "Persistent Cache (SSD)" = "永続キャッシュ（SSD）";
 "Phase" = "フェーズ";
@@ -1226,6 +1222,7 @@
 "Restart MTPLX with the last target." = "前回のターゲットでMTPLXを再起動します。";
 "Restart required" = "再起動が必要です";
 "Restart this session's MTPLX after a crash" = "クラッシュ後にこのセッションのMTPLXを再起動";
+"restart" = "再起動";
 "restart to apply" = "適用するには再起動してください";
 "Restart-Required Settings" = "再起動が必要な設定";
 "Restarting MTPLX (attempt %lld)." = "MTPLXを再起動中（試行 %lld）。";
@@ -1264,7 +1261,7 @@
 "Running now: %@ (%@ / %@)." = "現在の実行: %@ (%@ / %@)。";
 "Running the first warmup tokens before chat opens." = "チャットが開く前に最初のウォームアップトークンを実行中。";
 "Running tool…" = "ツールを実行中…";
-"Running your new model on this Mac to see how fast it actually is." = "実際の速度を確認するため、このMacで新しいモデルを実行しています。";
+"Measuring your new model's speed on this Mac." = "このMacで新しいモデルの速度を測定しています。";
 "Running · connecting live stats" = "実行中 · ライブ統計に接続中";
 "Running · live stats unavailable" = "実行中 · ライブ統計を利用できません";
 "Running · reconnecting live stats" = "実行中 · ライブ統計に再接続中";
@@ -1328,9 +1325,9 @@
 "SETTINGS POLICY" = "設定ポリシー";
 "Settings · Performance mode on" = "設定 · パフォーマンスモードオン";
 "Settings…" = "設定…";
-"Share your build with the world. Your token stays in the macOS Keychain, never on disk." = "ビルドを世界中に共有しましょう。トークンはmacOSのKeychainに保存され、ディスクに保存されることはありません。";
+"Publish your build to Hugging Face. Your token stays in the Keychain." = "ビルドをHugging Faceに公開します。トークンはキーチェーンに保管されます。";
 "Shared with the mtplx folders command. Nothing is copied or moved." = "mtplx folders コマンドと共有されます。何もコピーや移動はされません。";
-"Shorter prompts aren't worth the write churn." = "短いプロンプトは書き込み負荷に見合いません。";
+"Prompts shorter than this are not saved to SSD." = "これより短いプロンプトはSSDに保存されません。";
 "Show" = "表示";
 "Show %@" = "%@を表示";
 "Show %lld sources" = "%lld件のソースを表示";
@@ -1374,7 +1371,6 @@
 "Source is config-only: no model weights (*.safetensors) are present, so there is nothing to forge." = "ソースは設定ファイルのみです：モデルの重み（*.safetensors）が存在しないため、Forgeでビルドできるものがありません。";
 "Spawning the hidden mtplx serve process." = "非表示のmtplx serveプロセスを生成中。";
 "Speed" = "速度";
-"Speed Truth" = "速度の実態";
 "SSD %@" = "SSD %@";
 "SSD restore %@" = "SSD復元 %@";
 "Stalled for %llds" = "%lld秒間停止";
@@ -1432,7 +1428,7 @@
 "Stopping problem %lld..." = "問題%lldを停止中...";
 "Stopping…" = "停止中…";
 "STOPPING…" = "停止中…";
-"Stores KV in int8 with per-token scales. Use it when memory matters more than 20k decode speed." = "KVをトークンごとのスケールを持つint8で保存します。20kデコード速度よりもメモリを優先する場合に使用してください。";
+"8-bit KV cache. Saves memory." = "8ビットKVキャッシュ。メモリを節約します。";
 "Stream" = "ストリーム";
 "Stream cadence" = "ストリーム間隔";
 "Stream error: %@" = "ストリームエラー: %@";
@@ -1450,7 +1446,7 @@
 "target %@ rpm" = "目標 %@ rpm";
 "Target default" = "ターゲットデフォルト";
 "Target default budgets half the RAM left after the model loads; bounded uses the limits below." = "「ターゲットデフォルト」はモデル読み込み後の残存RAMの半分を割り当てます。「制限あり」は下記の上限を使用します。";
-"Target default is %@ for %@. Explicit choices override every launch target." = "%2$@のターゲットデフォルトは%1$@です。明示的な選択はすべての起動ターゲットを上書きします。";
+"The default is %@ for %@." = "%2$@ のデフォルトは %1$@ です。";
 "Telegram configured with a home channel." = "Telegramがホームチャンネル付きで設定されました。";
 "Telegram configured; no home channel set." = "Telegramが設定されました（ホームチャンネル未設定）。";
 "Temperature" = "温度";
@@ -1459,29 +1455,27 @@
 "texts" = "テキスト";
 "That folder doesn't exist on this Mac." = "そのフォルダはこのMac上に存在しません。";
 "That folder is not a complete MTPLX model yet." = "そのフォルダはまだ完全なMTPLXモデルではありません。";
-"The allocator briefly ran near its ceiling (a prefill spike does this). Nothing has been evicted; caches yield to SSD before any swap if it stays here." = "アロケータが一時的に上限付近で動作しました（プリフィルのスパイクによって発生します）。破棄されたものはありません。この状態が続く場合、スワップ前にキャッシュがSSDへ退避されます。";
+"Memory peaked briefly while reading the prompt. Nothing was lost." = "プロンプトの読み込み中にメモリが一時的にピークに達しました。失われたものはありません。";
 "The app is closing the model server and restoring fans." = "アプリがモデルサーバーを終了し、ファンを元に戻しています。";
 "The build downloads the model and writes a converted copy. Free up disk space or pick a smaller model." = "ビルドはモデルをダウンロードし、変換されたコピーを書き込みます。ディスク領域を解放するか、より小さいモデルを選択してください。";
 "The change could not be applied, so MTPLX is still running the previous settings: %@" = "変更を適用できなかったため、MTPLXは以前の設定のまま動作しています: %@";
 "The download could not reach Hugging Face. Check the network connection and try again." = "ダウンロードでHugging Faceに接続できませんでした。ネットワーク接続を確認して再試行してください。";
 "The download could not reach Hugging Face. Check the network connection and try again. If huggingface.co is blocked on your network, set an HF download mirror in Settings under Model > Downloads, for example https://hf-mirror.com." = "ダウンロードでHugging Faceに接続できませんでした。ネットワーク接続を確認して再試行してください。ネットワークでhuggingface.coがブロックされている場合は、設定の「モデル > ダウンロード」でHFダウンロードミラー（例: https://hf-mirror.com）を設定してください。";
-"The engine emptied its caches to avoid swapping. Speed is protected, but warm turns will restore from SSD." = "エンジンはスワップを回避するためにキャッシュを解放しました。速度は保護されますが、ウォームターンはSSDから復元されます。";
+"Caches were cleared to avoid swap. The next turn reloads from SSD." = "スワップを避けるためキャッシュを消去しました。次のターンはSSDから読み込み直します。";
 "The fastest way to run local AI." = "ローカルAIを実行する最速の方法。";
 "The installed Homebrew runtime is below the compatibility floor." = "インストールされているHomebrewランタイムが互換性要件を下回っています。";
 "The language MTPLX uses across the app. Changes apply immediately." = "MTPLXがアプリ全体で使用する言語。変更はすぐに適用されます。";
 "The model rejected the request. Set an API key in Settings." = "モデルがリクエストを拒否しました。設定でAPIキーを設定してください。";
 "The model server reported an error." = "モデルサーバーがエラーを報告しました。";
-"The MTPLX suffix is locked and this build has passed the speed gate." = "MTPLXサフィックスは固定されており、このビルドはスピードゲートを通過しました。";
+"This build passed the speed test. The MTPLX name is set." = "このビルドは速度テストに合格しました。MTPLXの名前は確定しています。";
 "The reasoning for this problem wasn't saved. Reopen a problem you solved in this session to read its full working." = "この問題の推論は保存されませんでした。詳しい導出過程を確認するには、このセッションで解決した問題を再度開いてください。";
 "There is not enough free disk space to finish this download." = "このダウンロードを完了するのに十分な空きディスク容量がありません。";
 "Thermal" = "温度";
-"Thermal polling is off" = "温度ポーリングはオフです";
 "thinking off" = "思考オフ";
 "thinking on" = "思考オン";
-"This adopted prior-session daemon is not protected. Start a fresh daemon." = "この採用された前セッションのデーモンは保護されていません。新しいデーモンを開始してください。";
-"This daemon was launched before restart protection was enabled. Start a fresh daemon." = "このデーモンは再起動保護が有効になる前に起動されました。新しいデーモンを開始してください。";
+"This server started before restart protection was on. Restart it to turn protection on." = "このサーバは再起動保護がオンになる前に起動しました。保護を有効にするには再起動してください。";
 "This Hugging Face repo is private or gated. Set HF_TOKEN or HUGGING_FACE_HUB_TOKEN, then try again." = "このHugging Faceリポジトリは非公開またはアクセス制限されています。HF_TOKENまたはHUGGING_FACE_HUB_TOKENを設定してから再試行してください。";
-"This Mac is under memory pressure. Nothing has been evicted; caches yield to SSD before any swap if it stays here." = "このMacはメモリ負荷下にあります。破棄されたものはありません。この状態が続く場合、スワップ前にキャッシュがSSDへ退避されます。";
+"Memory is tight. Caches move to SSD before the Mac swaps." = "メモリが不足しています。Macがスワップする前にキャッシュをSSDへ移します。";
 "this model" = "このモデル";
 "This model" = "このモデル";
 "This model can't see images." = "このモデルは画像を認識できません。";
@@ -1538,7 +1532,6 @@
 "Turn it on in Settings → Cooling to see live fan speeds." = "ファンのリアルタイム回転速度を確認するには、「設定」→「冷却」でオンにしてください。";
 "Turn it on in Settings → Thermal to see live fan speeds." = "ファンのリアルタイム回転速度を確認するには、「設定」→「温度」でオンにしてください。";
 "Turn on Thermal Polling above to confirm fan state." = "ファンの状態を確認するには、上記の温度ポーリングをオンにしてください。";
-"Turn on Thermal Polling in Settings to confirm. Performance Lock also calms the UI so it doesn't compete with the model." = "確認するには「設定」で温度ポーリングをオンにしてください。パフォーマンスロックはUIの負荷も抑え、モデルとの競合を防ぎます。";
 "uncapped lease" = "無制限リース";
 "Unified Memory" = "ユニファイドメモリ";
 "Unified total" = "ユニファイド合計";
@@ -1602,8 +1595,7 @@
 "Waiting for problem…" = "問題を待機中…";
 "Waiting for the requested fan profile." = "要求されたファンプロファイルを待機中。";
 "Waiting on Hugging Face" = "Hugging Faceを待機中";
-"Warm prompt restore and bounded SessionBank allocation. Restart required." = "ウォームプロンプトの復元と制限付きSessionBank割り当て。再起動が必要です。";
-"Warm sessions are being demoted to SSD ahead of any swap. Turns may restore from disk (seconds) instead of RAM." = "ウォームセッションはスワップに先立ってSSDへ退避されています。ターンはRAMではなくディスクから復元される（数秒かかる）場合があります。";
+"Memory is tight. Saved chats moved to SSD and take a few seconds to resume." = "メモリが不足しています。保存済みのチャットはSSDに移され、再開に数秒かかります。";
 "Warming" = "ウォームアップ中";
 "Warming model..." = "モデルをウォームアップ中...";
 "Warming up %@" = "%@をウォームアップ中";
@@ -1617,7 +1609,6 @@
 "Weights" = "重み";
 "Welcome to MTPLX" = "MTPLXへようこそ";
 "What MTPLX holds, against the limit its memory guard works to." = "MTPLX が使っているメモリを、メモリガードが基準にする上限と比べて表示します。";
-"What the engine is actually holding vs your Mac's total." = "Mac全体の容量に対してエンジンが実際に保持している容量。";
 "WhatsApp enabled." = "WhatsAppが有効化されました。";
 "When set, clients must send this key." = "設定すると、クライアントはこのキーを送信する必要があります。";
 "Where" = "場所";
@@ -1658,9 +1649,9 @@
 "Your earlier chats could not be opened. They were kept as %@ and a new chat history was started." = "以前のチャットを開けませんでした。%@ として保存し、新しいチャット履歴を開始しました。";
 "Chats cannot be saved right now, so this session's chats will not be kept." = "現在チャットを保存できないため、このセッションのチャットは保持されません。";
 "Unsaved changes" = "未保存の変更";
-"Your edits are kept while you use other tabs. Save them to apply, or revert to the saved values." = "他のタブを使用している間も編集内容は保持されます。適用するには保存し、保存済みの値に戻すには元に戻してください。";
+"Save to apply, or revert." = "保存して適用するか、元に戻します。";
 "Stall watchdog" = "停止監視";
-"Seconds a response may wait on a model that is making no progress before it is cancelled. 0 turns the watchdog off; long prompts and deep reasoning keep reporting progress and are never cut short by this." = "進捗のないモデルを応答が待てる秒数。超えるとキャンセルされます。0 で監視をオフにします。長いプロンプトや深い推論は進捗を報告し続けるため、これで中断されることはありません。";
+"Seconds a stalled response waits before it is cancelled. 0 turns this off." = "止まった応答をキャンセルするまで待つ秒数。0でオフになります。";
 "Adaptive depth" = "適応的な深さ";
 "Stops a draft early when the next token is unlikely to be accepted. Off drafts to the full depth every cycle." = "次のトークンが採用されにくいときはドラフトを早めに打ち切ります。オフにすると毎サイクル最大の深さまでドラフトします。";
 "Appearance" = "外観";
@@ -1893,8 +1884,6 @@
 "Forge is not available in the installed MTPLX. Install or update MTPLX to use it." = "インストールされている MTPLX には Forge がありません。使うには MTPLX をインストールまたはアップデートしてください。";
 "Forge is not available in the installed MTPLX. Install or update MTPLX to publish." = "インストールされている MTPLX には Forge がありません。公開するには MTPLX をインストールまたはアップデートしてください。";
 "A build is in progress. Go back to it." = "ビルドが進行中です。そのビルドに戻ります。";
-"MTP writes several tokens per step, which is where MTPLX's speed comes from. Baseline writes one token at a time: the same quality, slower. Use it to compare." = "MTP は 1 ステップで複数のトークンを書きます。これが MTPLX の速さの源です。Baseline は 1 トークンずつ書きます。品質は同じで、より遅くなります。比較用に使ってください。";
-"Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "オフにするとドラフトヘッドを読み込まず、生成モードの設定に関係なく Baseline で動きます。より遅くなります。オンのままにしてください。";
 "S-Mode" = "Sモード";
 "Runtime Receipt" = "ランタイムレシート";
 "Native Rounds" = "ネイティブラウンド";
@@ -1924,10 +1913,10 @@
 "Overdrive controls the fans while it is active. Fan mode saved; it applies when MTPLX restarts." = "Overdrive が有効な間は Overdrive がファンを制御します。ファンモードは保存され、MTPLX の再起動時に適用されます。";
 
 /* Model controls, runtime receipt and model picker families (3.0) */
-"Bit-faithful, lossless verification matching the quantized model weights exactly." = "量子化されたモデルの重みと厳密に一致する、ビット単位で忠実なロスレス検証。";
-"Boosts decode and prefill speed with faster quantized verification. Quality stays on par with or higher than typical local engines, with small numerical differences versus exact Default mode." = "より高速な量子化検証で、デコードとプリフィルを高速化します。品質は一般的なローカルエンジンと同等以上を保ち、厳密なデフォルトモードとの数値の差はわずかです。";
+"Exact. Every token is verified against the model's weights." = "厳密。すべてのトークンをモデルの重みで検証します。";
+"Faster decode and prefill. Output can differ slightly from Default." = "デコードとプリフィルが高速になります。出力はデフォルトとわずかに異なる場合があります。";
 "Default is exact. S-Mode is faster. Applies when MTPLX restarts." = "デフォルトは厳密です。Sモードはより高速です。MTPLX の再起動後に適用されます。";
-"S-Mode is on: faster verification, with small numerical differences versus Default." = "Sモードがオンです：検証が高速になり、デフォルトとの数値の差はわずかです。";
+"S-Mode is on. Faster, and output can differ slightly from Default." = "Sモードがオンです。高速になり、出力はデフォルトとわずかに異なる場合があります。";
 "Switch to Default" = "デフォルトに切り替え";
 "Exact" = "厳密";
 "Faster" = "高速";
@@ -1937,11 +1926,11 @@
 "Apple's own cooling and power. Nothing is changed." = "Apple標準の冷却と電源管理のまま。何も変更しません。";
 "Starts the fans early, at about 80%, so speed holds steadier on long runs." = "ファンを早めに約80%で回し、長時間の実行でも速度を安定させます。";
 "Runs the fans at full speed and turns on High Power Mode on AC power. Steps back on its own if the Mac runs hot." = "ファンを全速で回し、電源接続時に高出力モードをオンにします。Macが熱くなると自動的に引き下げます。";
-"Starts the fans early and, on Max, turns on High Power Mode on AC and battery, so the Mac stays cooler and holds its speed longer. Works the same on Default and S-Mode. Applies when MTPLX restarts." = "ファンを早めに回し、「最大」では電源接続時とバッテリー駆動時の両方で高出力モードをオンにして、Macを低温に保ち、速度をより長く維持します。デフォルトでもSモードでも同じように働きます。MTPLX の再起動後に適用されます。";
+"Starts the fans early. Max also turns on High Power Mode on AC and battery. Works the same on Default and S-Mode. Applies when MTPLX restarts." = "ファンを早めに回します。最大では、電源接続時もバッテリー駆動時も高出力モードがオンになります。デフォルトでもSモードでも同じように動作します。MTPLXの再起動時に適用されます。";
 "Overdrive is on and manages the fans while MTPLX runs. Change it under Model." = "Overdriveがオンで、MTPLXの実行中はファンを管理します。「モデル」で変更できます。";
 "S-Mode Dial" = "Sモードダイヤル";
 "Compute Mode" = "演算モード";
-"Managed by the S-Mode block drafter. Applies in Default mode." = "Sモードのブロックドラフターが管理します。デフォルトモードで適用されます。";
+"S-Mode drafts in blocks. This setting applies in Default." = "Sモードはブロック単位でドラフトします。この設定はデフォルトで適用されます。";
 "Block drafter acceptance appears after your first response." = "最初の応答の後にブロックドラフターの受理率が表示されます。";
 "High Power paused, fans holding Max" = "高出力は一時停止中、ファンは最大を維持";
 "High Power returns in about %lld s" = "高出力は約%lld秒後に戻ります";

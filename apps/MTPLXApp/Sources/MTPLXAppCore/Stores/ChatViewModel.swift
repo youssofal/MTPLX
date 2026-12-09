@@ -1370,13 +1370,11 @@ public final class ChatViewModel: ObservableObject {
 
     // MARK: - Stream UI coalescing
 
-    /// Native refresh-rate range for the streaming reveal display link.
-    /// Uses the screen's full ProMotion ceiling (120 Hz on ProMotion Macs,
-    /// Native display-link rate range: `30 Hz` when Performance mode is on
-    /// (`performanceLock`) to reduce WindowServer Metal compositing overhead
-    /// alongside MLX decode; otherwise native ProMotion (`60–120 Hz` on
-    /// supported displays, `60 Hz` on standard panels) so high-TPS streams
-    /// paint every vsync.
+    /// Frame-rate range for the streaming reveal display link, from
+    /// `StreamCadencePolicy`: a fixed `60 Hz` (every refresh of a standard
+    /// panel, every second one of a 120 Hz panel), or `30 Hz` in
+    /// Performance mode (`performanceLock`) to leave WindowServer
+    /// compositing time to the decode.
     static func preferredDisplayLinkFrameRateRange(
         maximumFramesPerSecond: Int,
         performanceLock: Bool = false
