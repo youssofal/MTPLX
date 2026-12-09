@@ -1181,3 +1181,22 @@ def test_cli_help_alignment_and_zero_em_dashes_in_start_and_serve_help() -> None
         sub_actions = [a for a in parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict)]
         sub_p = sub_actions[0].choices[sub_name]
         assert "\u2014" not in sub_p.format_help()
+
+
+def test_server_runtime_env_overrides_all_speculation_modes_normalize_cleanly() -> None:
+    from mtplx.profiles import normalize_runtime_env_overrides
+
+    for spec in ("auto", "mtp", "block-drafter", "off"):
+        args = SimpleNamespace(
+            model="Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed",
+            speculation=spec,
+            attention_quant="auto",
+            ngram_table="ssd",
+            _cli_flags=(),
+        )
+        overrides = openai_mod._server_runtime_env_overrides(args, {})
+        normalized = normalize_runtime_env_overrides(overrides)
+        assert set(normalized) == set(overrides)
+        if spec == "mtp":
+            assert normalized.get("MTPLX_INKLING_DFLASH2") == "off"
+            assert normalized.get("MTPLX_BLOCK_DRAFTER") == "0"
