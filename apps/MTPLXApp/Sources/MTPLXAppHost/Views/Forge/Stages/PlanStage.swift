@@ -5,7 +5,7 @@ import MTPLXAppCore
 //
 // Read-only summary of what Forge is about to do, with an Advanced
 // disclosure that exposes the recipe knobs (body bits, group size,
-// MTP policy) for power users. The default-collapsed pattern keeps
+// MTP policy, precision) for power users. The default-collapsed pattern keeps
 // the page calm; users who want to tune don't have to dig.
 //
 // Hard rule baked in: setting `mtpPolicy = .requantize` triggers a
@@ -347,17 +347,13 @@ struct PlanStage: View {
     @ViewBuilder
     private var recipeSummaryRow: some View {
         section(title: tr("Recipe")) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    chip(text: tr("%lld-bit body", localRecipe.bodyBits))
-                    chip(text: "g\(localRecipe.bodyGroupSize)")
-                    chip(text: localRecipe.bodyMode.rawValue)
-                    chip(text: dtypeChipLabel(localRecipe.bodyDtype))
-                    chip(text: mtpPolicyLabel(localRecipe.mtpPolicy), systemImage: "shield.lefthalf.filled")
-                }
-                Text(tr("Picked automatically for your Mac. Open Advanced to override."))
-                    .font(.caption2)
-                    .foregroundStyle(Brand.typeTertiary)
+            // The page subtitle already says these are picked for this Mac.
+            HStack(spacing: 6) {
+                chip(text: tr("%lld-bit body", localRecipe.bodyBits))
+                chip(text: "g\(localRecipe.bodyGroupSize)")
+                chip(text: localRecipe.bodyMode.rawValue)
+                chip(text: dtypeChipLabel(localRecipe.bodyDtype))
+                chip(text: mtpPolicyLabel(localRecipe.mtpPolicy), systemImage: "shield.lefthalf.filled")
             }
         }
     }
@@ -568,10 +564,17 @@ struct PlanStage: View {
 
 // MARK: - RecipeAdvancedEditor
 //
-// Three controls in a small, dense card: body bits picker, body
-// group size picker, MTP policy segmented control. Every change
-// propagates immediately to the orchestrator so the surrounding
-// summary chips + degraded-MTP warning update in sync.
+// The recipe choices as one card in the shape of a Settings group: a row
+// per choice with hairlines between them, the label on the leading edge
+// and MTPLX's segmented control on the trailing edge, so the four controls
+// end on one line. Help text runs the full width under its row. In a
+// language whose choices are too wide for that, every row moves its
+// control under its label together, and the controls start on one line
+// instead.
+//
+// Every change propagates immediately to the orchestrator so the
+// surrounding summary chips + degraded-MTP warning update in sync. The
+// segmented control gives the haptic tick itself.
 
 struct RecipeAdvancedEditor: View {
     @Binding var recipe: ForgeRecipe
@@ -597,92 +600,133 @@ struct RecipeAdvancedEditor: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            row(label: tr("Body bits")) {
-                Picker("", selection: bitsBinding) {
-                    ForEach(bitsOptions, id: \.self) { v in
-                        Text(tr("%lld-bit", v)).tag(v)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 320)
-            }
-            row(label: tr("Group size")) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Picker("", selection: groupBinding) {
-                        ForEach(groupSizeOptions, id: \.self) { v in
-                            Text("g\(v)").tag(v)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(maxWidth: 220)
-                    if isRestricted {
-                        Text(tr("This model runs on the Metal engine at 4-bit g32, 4-bit g64 and 8-bit g64 only, so those are the formats offered."))
-                            .font(.caption2)
-                            .foregroundStyle(Brand.typeTertiary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-            row(label: tr("MTP policy")) {
-                Picker("", selection: policyBinding) {
-                    Text(tr("Keep BF16")).tag(ForgeRecipe.MTPPolicy.keepBf16)
-                    Text(tr("From sidecar")).tag(ForgeRecipe.MTPPolicy.extractFromSidecar)
-                    Text(tr("Requantise")).tag(ForgeRecipe.MTPPolicy.requantize)
-                }
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 320)
-            }
-            row(label: tr("Precision")) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Picker("", selection: dtypeBinding) {
-                        Text(hostPrefersFP16 ? tr("Auto (FP16)") : tr("Auto (BF16)"))
-                            .tag(ForgeRecipe.BodyDtype.auto)
-                        Text("BF16").tag(ForgeRecipe.BodyDtype.bf16)
-                        Text("FP16").tag(ForgeRecipe.BodyDtype.fp16)
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(maxWidth: 320)
-                    Text(tr("Dtype for the non-quantized weights. FP16 prompt-processes faster on M1/M2 Macs, which have no native BF16."))
-                        .font(.caption2)
-                        .foregroundStyle(Brand.typeTertiary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+        // One arrangement for the whole card, so the four controls share
+        // an edge whichever is used.
+        ViewThatFits(in: .horizontal) {
+            rows(.trailing)
+            rows(.stacked)
+        }
+        .background {
+            // The hairline-colored backing shows through the 0.5 pt gaps
+            // between rows.
+            ZStack {
+                Brand.cardSurface
+                Brand.separator
             }
         }
-        .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Brand.bgInner.opacity(0.6))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(Brand.separator, lineWidth: 0.5)
-                )
-        )
+        .clipShape(RoundedRectangle(cornerRadius: Brand.Radii.m, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: Brand.Radii.m, style: .continuous)
+                .strokeBorder(Brand.separator, lineWidth: Brand.hairline)
+        }
     }
 
-    @ViewBuilder
-    private func row<C: View>(label: String, @ViewBuilder content: () -> C) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text(label)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(Brand.typeSecondary)
-                .frame(width: 100, alignment: .leading)
-            content()
-            Spacer(minLength: 0)
+    private func rows(_ layout: SettingsRowLayout) -> some View {
+        let policies: [(ForgeRecipe.MTPPolicy, String)] = [
+            (.keepBf16, tr("Keep BF16")),
+            (.extractFromSidecar, tr("From sidecar")),
+            (.requantize, tr("Requantise")),
+        ]
+        let dtypes: [(ForgeRecipe.BodyDtype, String)] = [
+            (.auto, hostPrefersFP16 ? tr("Auto (FP16)") : tr("Auto (BF16)")),
+            (.bf16, "BF16"),
+            (.fp16, "FP16"),
+        ]
+        return VStack(alignment: .leading, spacing: Brand.hairline) {
+            choiceRow(
+                tr("Body bits"),
+                identifier: "forge.recipe.body-bits",
+                segments: bitsOptions.map { .init(id: String($0), value: $0, title: tr("%lld-bit", $0)) },
+                selection: bitsBinding,
+                layout: layout
+            )
+            choiceRow(
+                tr("Group size"),
+                caption: isRestricted
+                    ? tr("This model runs on the Metal engine at 4-bit g32, 4-bit g64 and 8-bit g64 only, so those are the formats offered.")
+                    : nil,
+                identifier: "forge.recipe.group-size",
+                segments: groupSizeOptions.map { .init(id: "g\($0)", value: $0, title: "g\($0)") },
+                selection: groupBinding,
+                layout: layout
+            )
+            choiceRow(
+                tr("MTP policy"),
+                identifier: "forge.recipe.mtp-policy",
+                segments: policies.map { .init(id: $0.0.rawValue, value: $0.0, title: $0.1) },
+                selection: policyBinding,
+                layout: layout
+            )
+            choiceRow(
+                tr("Precision"),
+                caption: tr("Dtype for the non-quantized weights. FP16 prompt-processes faster on M1/M2 Macs, which have no native BF16."),
+                identifier: "forge.recipe.precision",
+                segments: dtypes.map { .init(id: $0.0.rawValue, value: $0.0, title: $0.1) },
+                selection: dtypeBinding,
+                layout: layout
+            )
         }
+    }
+
+    /// One choice, with the type and metrics of a Settings row.
+    private func choiceRow<Value: Hashable>(
+        _ label: String,
+        caption: String? = nil,
+        identifier: String,
+        segments: [ChromeSegmentedControl<Value>.Segment],
+        selection: Binding<Value>,
+        layout: SettingsRowLayout
+    ) -> some View {
+        let control = ChromeSegmentedControl(
+            segments: segments,
+            selection: selection,
+            identifier: identifier,
+            label: label,
+            size: .compact
+        )
+        return Group {
+            switch layout {
+            case .trailing:
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .center, spacing: 16) {
+                        SettingsRowText(label: label, caption: nil)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        control
+                    }
+                    if let caption {
+                        Text(caption)
+                            .font(.system(size: 11))
+                            .foregroundStyle(Brand.typeTertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            // Help text wraps, so its one-line width must
+                            // not be what says the row does not fit.
+                            .frame(idealWidth: 0, maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            case .stacked:
+                VStack(alignment: .leading, spacing: 10) {
+                    SettingsRowText(label: label, caption: caption)
+                    control
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
+        .background(Brand.cardSurface)
     }
 
     private var bitsBinding: Binding<Int> {
         Binding(
             get: { recipe.bodyBits },
             set: {
-                recipe.bodyBits = $0
+                var next = recipe
+                next.bodyBits = $0
                 // A width that is not offered at the group size in place
                 // takes one that is.
-                recipe = recipe.constrained(to: formats)
-                Haptics.tick(.alignment)
-                onChange(recipe)
+                next = next.constrained(to: formats)
+                recipe = next
+                onChange(next)
             }
         )
     }
@@ -691,9 +735,10 @@ struct RecipeAdvancedEditor: View {
         Binding(
             get: { recipe.bodyGroupSize },
             set: {
-                recipe.bodyGroupSize = $0
-                Haptics.tick(.alignment)
-                onChange(recipe)
+                var next = recipe
+                next.bodyGroupSize = $0
+                recipe = next
+                onChange(next)
             }
         )
     }
@@ -702,9 +747,10 @@ struct RecipeAdvancedEditor: View {
         Binding(
             get: { recipe.mtpPolicy },
             set: {
-                recipe.mtpPolicy = $0
-                Haptics.tick(.levelChange)
-                onChange(recipe)
+                var next = recipe
+                next.mtpPolicy = $0
+                recipe = next
+                onChange(next)
             }
         )
     }
@@ -713,9 +759,10 @@ struct RecipeAdvancedEditor: View {
         Binding(
             get: { recipe.bodyDtype },
             set: {
-                recipe.bodyDtype = $0
-                Haptics.tick(.levelChange)
-                onChange(recipe)
+                var next = recipe
+                next.bodyDtype = $0
+                recipe = next
+                onChange(next)
             }
         )
     }
