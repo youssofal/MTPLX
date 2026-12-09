@@ -250,27 +250,91 @@ def _function_chat_tool(
     return {"type": "function", "function": function}
 
 
+def _normalize_custom_tool_format(custom_format: Any, *, field_name: str) -> str:
+    """Validate and normalize a Responses API custom tool ``format`` object.
+
+    Real clients (such as Codex Desktop's namespaced ``apply_patch`` tool) send
+    ``format: {"type": "grammar", "syntax": "lark", "definition": "..."}`` on
+    every turn.  Local chat tool decoding cannot enforce an arbitrary grammar
+    at decode time, so we accept ``text``, ``grammar``, ``json_schema``, and
+    ``json_object`` cleanly as advisory guidance instead of failing the turn
+    with HTTP 400.
+    """
+
+    if custom_format is None:
+        return ""
+    if not isinstance(custom_format, Mapping):
+        raise unsupported(f"{field_name}.format must be an object")
+    format_type = str(custom_format.get("type") or "").strip().lower()
+    if format_type == "text":
+        return ""
+    if format_type == "grammar":
+        syntax = custom_format.get("syntax")
+        if syntax is not None and (not isinstance(syntax, str) or not syntax.strip()):
+            raise unsupported(f"{field_name}.format.syntax must be a non-empty string")
+        definition = custom_format.get("definition")
+        if definition is not None and not isinstance(definition, str):
+            raise unsupported(f"{field_name}.format.definition must be a string")
+        syntax_label = syntax.strip() if isinstance(syntax, str) and syntax.strip() else ""
+        logging.getLogger("mtplx.server").debug(
+            "Responses API: normalized %s grammar format (syntax=%s) to advisory freeform input",
+            field_name,
+            syntax_label or "unspecified",
+        )
+        if syntax_label:
+            return (
+                "Return the custom tool's freeform input in the input string "
+                f"(matching the tool's {syntax_label} format)."
+            )
+        return "Return the custom tool's freeform input in the input string."
+    if format_type == "json_schema":
+        schema = custom_format.get("schema")
+        if schema is None and isinstance(custom_format.get("json_schema"), Mapping):
+            schema = custom_format["json_schema"].get("schema")
+        if not isinstance(schema, Mapping):
+            raise unsupported(f"{field_name}.format json_schema requires schema")
+        schema_json = json.dumps(
+            dict(schema), separators=(",", ":"), ensure_ascii=False, sort_keys=True
+        )
+        return (
+            "Return the custom tool's JSON input string in the input field "
+            f"matching this schema: {schema_json}"
+        )
+    if format_type == "json_object":
+        return "Return the custom tool's JSON object input as a string in the input field."
+    raise unsupported(
+        f"{field_name}.format.type={format_type or '<missing>'!r} is not supported"
+    )
+
+
 def _custom_chat_tool(
     tool: Mapping[str, Any], *, field_name: str, chat_name: str | None = None
 ) -> dict[str, Any]:
-    unknown = sorted(set(tool) - {"type", "name", "description", "format"})
+    unknown = sorted(
+        set(tool) - {"type", "name", "description", "format", "defer_loading"}
+    )
     if unknown:
         raise unsupported(
             f"{field_name} custom tool has unsupported key(s): " + ", ".join(unknown)
         )
+    if tool.get("defer_loading"):
+        raise unsupported(
+            f"{field_name}.defer_loading=true requires hosted tool_search"
+        )
     name = str(tool.get("name") or "").strip()
     if not name:
         raise unsupported(f"{field_name}.name is required")
-    custom_format = tool.get("format")
-    if custom_format is not None and custom_format != {"type": "text"}:
-        raise unsupported(f"{field_name}.format supports only freeform text")
+    format_instruction = (
+        _normalize_custom_tool_format(tool.get("format"), field_name=field_name)
+        or "Return the custom tool's freeform input in the input string."
+    )
     description = str(tool.get("description") or "").strip()
     return {
         "type": "function",
         "function": {
             "name": chat_name or name,
             "description": (description + "\n\n" if description else "")
-            + "Return the custom tool's freeform input in the input string.",
+            + format_instruction,
             "parameters": {
                 "type": "object",
                 "properties": {"input": {"type": "string"}},
@@ -355,11 +419,17 @@ def _convert_tools_with_ranges(
             ranges.append((start, len(converted)))
             continue
         if tool_type == "namespace":
-            unknown = sorted(set(tool) - {"type", "name", "description", "tools"})
+            unknown = sorted(
+                set(tool) - {"type", "name", "description", "tools", "defer_loading"}
+            )
             if unknown:
                 raise unsupported(
                     f"{field_name} namespace has unsupported key(s): "
                     + ", ".join(unknown)
+                )
+            if tool.get("defer_loading"):
+                raise unsupported(
+                    f"{field_name}.defer_loading=true requires hosted tool_search"
                 )
             namespace = str(tool.get("name") or "").strip()
             if not namespace:
@@ -799,14 +869,20 @@ def _reasoning_to_chat(reasoning: Any) -> tuple[str | None, str | None]:
         "medium",
         "high",
         "xhigh",
+        "max",
     }:
         raise unsupported(
-            "reasoning.effort must be one of: auto, off, none, minimal, low, medium, high, xhigh"
+            "reasoning.effort must be one of: auto, off, none, minimal, low, medium, high, xhigh, max"
         )
     if requested in {"off", "none"}:
         return "off", "off"
     if requested == "minimal":
         return "low", "low"
+    if requested == "max":
+        logging.getLogger("mtplx.server").info(
+            "Responses API: mapped reasoning.effort='max' to 'xhigh'"
+        )
+        return "xhigh", "xhigh"
     # RequestPolicy resolves this vocabulary against the loaded backend. Keep
     # only the client request here so observability cannot claim an effective
     # level before family policy has accepted, clamped, or rejected it.
@@ -1092,8 +1168,12 @@ def _custom_input(arguments: Any) -> str:
         parsed = json.loads(text)
     except json.JSONDecodeError:
         return text
-    if isinstance(parsed, Mapping) and isinstance(parsed.get("input"), str):
-        return parsed["input"]
+    if isinstance(parsed, Mapping) and "input" in parsed:
+        raw_input = parsed.get("input")
+        if isinstance(raw_input, str):
+            return raw_input
+        if raw_input is not None:
+            return json.dumps(raw_input, separators=(",", ":"), ensure_ascii=False)
     return text
 
 

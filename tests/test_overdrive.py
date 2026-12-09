@@ -1439,3 +1439,71 @@ def test_live_apple_silicon_pstates_and_ioreport_unprivileged():
     telemetry = read_thermal_telemetry()
     assert telemetry.die_temp_c is not None
     assert 5.0 <= telemetry.die_temp_c <= 130.0
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Apple Silicon macOS hardware only")
+def test_mode_off_discovers_pstates_and_populates_gpu_freq_without_subprocesses(
+    monkeypatch,
+):
+    """Default cooling (mode='off') must still populate numeric gpu_freq_mhz
+    in both /health and request-receipt snapshots using in-process IOKit +
+    IOReport, with zero subprocesses spawned."""
+    import time
+
+    monkeypatch.setattr(overdrive, "_CACHED_DARWIN_PSTATES", None)
+    monkeypatch.setattr(
+        overdrive.subprocess,
+        "run",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("mode='off' telemetry must not spawn subprocesses")
+        ),
+    )
+
+    table = discover_gpu_pstates(allow_subprocess=False)
+    assert table.available is True
+    assert table.max_freq_mhz is not None and table.max_freq_mhz > 0
+
+    gov = OverdriveGovernor(
+        mode=OVERDRIVE_MODE_OFF,
+        register_lifecycle_hooks=False,
+        platform="darwin",
+    )
+    try:
+        assert gov.pstates.available is True
+        assert gov._gpu_sampler is not None
+        time.sleep(0.05)
+        snap = gov.cached_telemetry_snapshot()
+        assert snap["gpu_freq_mhz"] is not None
+        assert 0 <= snap["gpu_freq_mhz"] <= gov.pstates.max_freq_mhz
+        health = gov.health_payload(refresh_if_stale=True)
+        assert health["gpu_freq_mhz"] is not None
+        assert health["max_freq_mhz"] == gov.pstates.max_freq_mhz
+    finally:
+        gov.stop()
+
+
+def test_passive_fan_controller_availability_finds_mtplx_bin_thermalforge(
+    tmp_path, monkeypatch
+):
+    """Setup installs ~/.mtplx/bin/thermalforge; passive mode='off' must detect
+    it even when GUI PATH omits ~/.mtplx/bin."""
+    fake_home = tmp_path / "home"
+    tf_bin = fake_home / ".mtplx" / "bin" / "thermalforge"
+    tf_bin.parent.mkdir(parents=True)
+    tf_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    tf_bin.chmod(0o755)
+
+    monkeypatch.setattr(overdrive.sys, "platform", "darwin")
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(overdrive.shutil, "which", lambda _name: None)
+    real_isfile = overdrive.os.path.isfile
+    monkeypatch.setattr(
+        overdrive.os.path,
+        "isfile",
+        lambda p: real_isfile(p) if str(p).startswith(str(fake_home)) else False,
+    )
+
+    assert overdrive._default_fan_controller_available(allow_subprocess=False) is True
+
+    tf_bin.unlink()
+    assert overdrive._default_fan_controller_available(allow_subprocess=False) is False

@@ -119,11 +119,123 @@ def test_additional_tools_must_come_from_the_developer_with_a_tool_list():
         _translate({"model": "m", "input": [{**item, "tools": "x"}, _user("hi")]})
 
 
-def test_a_grammar_tool_is_still_refused_because_it_cannot_be_enforced():
+def test_nested_grammar_and_structured_custom_tool_formats_are_accepted(monkeypatch):
+    """Codex Desktop sends a namespaced custom tool (tools[0].tools[0]) carrying
+    a Lark grammar format on every turn; grammar, text, json_schema, and
+    json_object formats must be normalized cleanly instead of returning HTTP 400."""
+    body = _app_turn("medium", [_developer("Be brief."), _user("hi")])
+    body["tools"] = [
+        {
+            "type": "namespace",
+            "name": "functions",
+            "description": "Workspace editing tools",
+            "tools": [
+                {
+                    "type": "custom",
+                    "name": "apply_patch",
+                    "description": "Apply a unified patch.",
+                    "format": {
+                        "type": "grammar",
+                        "syntax": "lark",
+                        "definition": "start: /\\*\\*\\* Begin Patch/",
+                    },
+                },
+                {
+                    "type": "custom",
+                    "name": "emit_json",
+                    "description": "Emit structured output.",
+                    "format": {
+                        "type": "json_schema",
+                        "schema": {
+                            "type": "object",
+                            "properties": {"ok": {"type": "boolean"}},
+                            "required": ["ok"],
+                        },
+                    },
+                },
+                {
+                    "type": "custom",
+                    "name": "plain_text",
+                    "description": "Plain custom tool.",
+                    "format": {"type": "text"},
+                },
+                {
+                    "type": "custom",
+                    "name": "raw_obj",
+                    "description": "JSON object custom tool.",
+                    "format": {"type": "json_object"},
+                },
+            ],
+        }
+    ]
+    conversion = _translate(body)
+    assert len(conversion.chat["tools"]) == 4
+    flat = {identity.name: chat for chat, identity in conversion.namespace_functions.items()}
+    assert set(flat) == {"apply_patch", "emit_json", "plain_text", "raw_obj"}
+    assert set(flat.values()) <= conversion.custom_tool_names
+    descriptions = {
+        tool["function"]["name"]: tool["function"]["description"]
+        for tool in conversion.chat["tools"]
+    }
+    assert "lark format" in descriptions[flat["apply_patch"]]
+    assert '"ok"' in descriptions[flat["emit_json"]]
+    assert "JSON object" in descriptions[flat["raw_obj"]]
+
+    # Also accepted in mid-thread additional_tools and through /v1/responses.
     item = _additional_tools()
-    item["tools"][0]["tools"][0]["format"] = {"type": "grammar", "syntax": "lark", "definition": "start: /x/"}
-    with pytest.raises(R.ResponsesProtocolError, match="only freeform text"):
-        _translate({"model": "m", "input": [item, _user("hi")]})
+    item["tools"][0]["tools"][0]["format"] = {
+        "type": "grammar",
+        "syntax": "lark",
+        "definition": "start: /x/",
+    }
+    additional_conv = _translate({"model": "m", "input": [item, _user("hi")]})
+    assert len(additional_conv.chat["tools"]) == 2
+
+    response, _calls = _post(monkeypatch, body)
+    assert response.status_code == 200, response.text
+    assert "event: response.completed" in response.text
+
+    # Truly invalid / malformed formats still raise a protocol error.
+    bad_item = _additional_tools()
+    bad_item["tools"][0]["tools"][0]["format"] = {"type": "binary"}
+    with pytest.raises(R.ResponsesProtocolError, match="format.type='binary'"):
+        _translate({"model": "m", "input": [bad_item, _user("hi")]})
+    bad_item["tools"][0]["tools"][0]["format"] = "lark"
+    with pytest.raises(R.ResponsesProtocolError, match="format must be an object"):
+        _translate({"model": "m", "input": [bad_item, _user("hi")]})
+
+
+def test_reasoning_effort_max_maps_gracefully_to_xhigh(monkeypatch, caplog):
+    """Codex Terminal inherits model_reasoning_effort='max' from ~/.codex/config.toml;
+    map 'max' -> 'xhigh' with a clean log note instead of HTTP 400."""
+    import logging
+
+    from mtplx.reasoning_effort import normalize_reasoning_effort
+
+    assert normalize_reasoning_effort("max") == "xhigh"
+
+    with caplog.at_level(logging.INFO, logger="mtplx.server"):
+        conversion = _translate(
+            {
+                "model": "m",
+                "input": [_user("hi")],
+                "reasoning": {"effort": "max", "summary": "detailed"},
+            }
+        )
+    assert conversion.chat["reasoning_effort"] == "xhigh"
+    assert conversion.chat["metadata"]["responses_reasoning_effort_requested"] == "xhigh"
+    assert any(
+        "reasoning.effort='max' to 'xhigh'" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    response, calls = _post(
+        monkeypatch, _app_turn("max", [_developer("Be brief."), _user("hi")])
+    )
+    assert response.status_code == 200, response.text
+    assert "event: response.completed" in response.text
+    _messages, kwargs = calls[-1]
+    assert kwargs["reasoning_effort"] == "xhigh"
 
 
 def test_an_original_detail_image_is_accepted():

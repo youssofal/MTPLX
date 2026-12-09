@@ -372,11 +372,42 @@ def _body_dtype(recipe: dict[str, Any]) -> str:
     return normalized
 
 
+def _unwrap_local_source_dir(local: Path) -> Path:
+    """Resolve an HF hub cache repo folder (`models--Org--Repo`) to its snapshot."""
+    if not local.is_dir():
+        return local
+    if (local / "config.json").is_file() or (local / "mtplx_pair.json").is_file():
+        return local
+    if not (local / "snapshots").is_dir():
+        return local
+    try:
+        from mtplx.hf_loader import _resolve_hf_dir_snapshot, hf_repo_id_from_cache_dir
+
+        inferred_repo = hf_repo_id_from_cache_dir(local)
+        snap = _resolve_hf_dir_snapshot(local, inferred_repo, require_complete=True)
+        if snap is not None:
+            return snap
+        snap = _resolve_hf_dir_snapshot(local, inferred_repo, require_complete=False)
+        if snap is not None:
+            return snap
+    except Exception:
+        pass
+    return local
+
+
 def _normalize_source(source: str) -> tuple[Path | None, str | None]:
-    local = Path(source).expanduser()
+    raw = str(source or "").strip()
+    if not raw:
+        return None, None
+    if raw.startswith("file://"):
+        from urllib.parse import unquote, urlsplit
+
+        parsed = urlsplit(raw)
+        raw = unquote(parsed.path)
+    local = Path(raw).expanduser()
     if local.exists():
-        return local, None
-    return None, repo_id_from_model_ref(source)
+        return _unwrap_local_source_dir(local), None
+    return None, repo_id_from_model_ref(raw)
 
 
 def _quantization(config: dict[str, Any]) -> dict[str, Any]:
@@ -708,26 +739,36 @@ def probe_source(source: str) -> dict[str, Any]:
             if not files:
                 files = set(api.list_repo_files(repo_id=repo_id, repo_type="model"))
         except Exception as exc:
-            return {
-                "verdict": "probe_failed",
-                "forgeable": False,
-                "supported": False,
-                "source": source,
-                "hf_repo": repo_id,
-                "source_format": SOURCE_UNKNOWN,
-                "has_mtp_weights": False,
-                "estimated_size_bytes": None,
-                "estimated_peak_gib": None,
-                "message": "Could not inspect Hugging Face source.",
-                "diagnostic": str(exc),
-            }
-    elif local is not None and local.is_dir():
+            already_local = _already_downloaded_source(repo_id)
+            if already_local is not None:
+                local, cached_sha = already_local
+                source_sha = cached_sha or source_sha
+            else:
+                return {
+                    "verdict": "probe_failed",
+                    "forgeable": False,
+                    "supported": False,
+                    "source": source,
+                    "hf_repo": repo_id,
+                    "source_format": SOURCE_UNKNOWN,
+                    "has_mtp_weights": False,
+                    "estimated_size_bytes": None,
+                    "estimated_peak_gib": None,
+                    "message": "Could not inspect Hugging Face source.",
+                    "diagnostic": str(exc),
+                }
+    if local is not None and local.is_dir():
         files = {
             str(path.relative_to(local))
             for path in local.rglob("*")
             if path.is_file() or path.is_symlink()
         }
         estimated_size = directory_size_bytes(local)
+        if not source_sha:
+            marker = read_source_marker(local) or {}
+            source_sha = str(marker.get("resolved_sha") or "") or (
+                local.name if local.parent.name == "snapshots" else None
+            )
     elif local is not None and local.is_file():
         files = {local.name}
         estimated_size = local.stat().st_size
@@ -1482,35 +1523,161 @@ def _cmd_build(args: Any, *, model_root: str | Path | None = None) -> int:
     return 0
 
 
+def _candidate_hf_hub_cache_dirs() -> list[Path]:
+    """Ordered, deduplicated Hugging Face hub cache roots to check for reuse.
+
+    GUI launches (such as MTPLX.app) do not inherit shell ``HF_HOME`` exports
+    from ``~/.zshrc``, so checking ``~/Models/hf/hub`` alongside the standard
+    env vars and ``~/.cache/huggingface/hub`` prevents redundant 100+ GB source
+    re-downloads when the checkpoint is already cached locally.
+    """
+    candidates: list[Path] = []
+    for env_name in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
+        raw = (os.environ.get(env_name) or "").strip()
+        if raw:
+            candidates.append(Path(raw).expanduser())
+    hf_home = (os.environ.get("HF_HOME") or "").strip()
+    if hf_home:
+        candidates.append(Path(hf_home).expanduser() / "hub")
+    try:
+        from mtplx.hf_loader import hf_hub_cache_dir
+
+        candidates.append(hf_hub_cache_dir())
+    except Exception:
+        pass
+    home = Path.home()
+    candidates.append(home / ".cache" / "huggingface" / "hub")
+    candidates.append(home / "Models" / "hf" / "hub")
+
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for root in candidates:
+        try:
+            key = os.path.normcase(str(root.expanduser().resolve(strict=False)))
+        except OSError:
+            key = os.path.normcase(str(root))
+        if key not in seen:
+            seen.add(key)
+            unique.append(root)
+    return unique
+
+
+def _is_complete_forge_source_dir(path: Path) -> bool:
+    """Verify ``path`` has valid ``config.json``, complete shards, and no partials."""
+    try:
+        from mtplx.hf_loader import cached_model_is_complete
+
+        if not cached_model_is_complete(path):
+            return False
+    except Exception:
+        return False
+
+    config_path = path / "config.json"
+    if not config_path.is_file():
+        return False
+    try:
+        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+        if not isinstance(cfg, dict):
+            return False
+    except Exception:
+        return False
+
+    # Reject any in-flight partial marker inside the directory tree.
+    try:
+        if any(path.rglob("*.incomplete")):
+            return False
+    except OSError:
+        return False
+
+    # If indexed, confirm every mapped shard resolves cleanly and has no
+    # sibling `.incomplete` marker on either the link or the blob target.
+    index_path = path / "model.safetensors.index.json"
+    if index_path.is_file():
+        try:
+            index_data = json.loads(index_path.read_text(encoding="utf-8"))
+            weight_map = index_data.get("weight_map") if isinstance(index_data, dict) else None
+            if not isinstance(weight_map, dict) or not weight_map:
+                return False
+            for shard_name in sorted(set(str(v) for v in weight_map.values())):
+                shard_path = path / shard_name
+                if not shard_path.is_file() or shard_path.stat().st_size <= 0:
+                    return False
+                if shard_path.with_name(shard_path.name + ".incomplete").exists():
+                    return False
+                resolved_shard = shard_path.resolve(strict=True)
+                if resolved_shard.with_name(resolved_shard.name + ".incomplete").exists():
+                    return False
+        except Exception:
+            return False
+    return True
+
+
+def _source_sha_for_local_path(path: Path) -> str:
+    marker = read_source_marker(path) or {}
+    sha = str(marker.get("resolved_sha") or "")
+    if not sha and path.parent.name == "snapshots":
+        # Hugging Face cache layout: models--org--name/snapshots/<commit sha>.
+        sha = path.name
+    return sha
+
+
 def _already_downloaded_source(
     repo_id: str, *, model_root: str | Path | None = None
 ) -> tuple[Path, str] | None:
     """A copy of ``repo_id`` already on disk, and the revision it really is.
 
-    Forge went straight to `pull_model` for every repo id, so a source the
-    machine already held - MTPLX's own cache, or the shared Hugging Face cache
-    another MLX tool filled - was downloaded a second time. `resolve_model_path`
-    is the one lookup every other command uses, so forge now asks it first.
-    The returned sha comes from the copy itself (its pull marker, or the
-    commit-named snapshot directory of a Hugging Face cache entry) so the
-    provenance stamped on the built artifact describes what was actually
-    built from, never whatever revision the remote is at now.
+    Checks MTPLX's own library (``model_root`` / ``~/.mtplx/models``) via
+    ``resolve_model_path`` first, then scans all shared Hugging Face hub cache
+    locations (``HF_HUB_CACHE``, ``HF_HOME/hub``, ``~/.cache/huggingface/hub``,
+    ``~/Models/hf/hub``) for a complete, valid snapshot with ``config.json``,
+    complete weight shards matching the index, and no ``.incomplete`` partials.
+    The returned sha comes from the copy itself so provenance reflects what was
+    actually built from.
     """
 
     try:
         from mtplx.hf_loader import resolve_model_path
 
         path = resolve_model_path(repo_id, cache_dir=model_root)
+        if path.is_dir():
+            return path, _source_sha_for_local_path(path)
+    except Exception:
+        pass
+
+    try:
+        from mtplx.hf_loader import (
+            _hf_home_reuse_disabled,
+            resolve_hf_repo_snapshot,
+            safe_model_name,
+        )
+
+        # Also check ~/.mtplx/models when an explicit --model-root (e.g. external SSD)
+        # was passed for build output while the source already lives in ~/.mtplx/models.
+        default_mtplx_root = Path.home() / ".mtplx" / "models"
+        if default_mtplx_root.is_dir():
+            for candidate_name in (
+                safe_model_name(repo_id),
+                repo_id.split("/", 1)[1] if "/" in repo_id else "",
+            ):
+                if not candidate_name:
+                    continue
+                cand = default_mtplx_root / candidate_name
+                if _is_complete_forge_source_dir(cand):
+                    return cand, _source_sha_for_local_path(cand)
+
+        if _hf_home_reuse_disabled():
+            return None
+        for hub_cache in _candidate_hf_hub_cache_dirs():
+            if not hub_cache.is_dir():
+                continue
+            snap = resolve_hf_repo_snapshot(
+                repo_id, hub_cache=hub_cache, require_complete=True
+            )
+            if snap is not None and _is_complete_forge_source_dir(snap):
+                return snap, _source_sha_for_local_path(snap)
     except Exception:
         return None
-    if not path.is_dir():
-        return None
-    marker = read_source_marker(path) or {}
-    sha = str(marker.get("resolved_sha") or "")
-    if not sha and path.parent.name == "snapshots":
-        # Hugging Face cache layout: models--org--name/snapshots/<commit sha>.
-        sha = path.name
-    return path, sha
+    return None
 
 
 def _prepare_source(
@@ -1523,6 +1690,19 @@ def _prepare_source(
     local, repo_id = _normalize_source(source)
     if local is not None:
         size = directory_size_bytes(local) if local.is_dir() else local.stat().st_size
+        inferred_repo: str | None = None
+        inferred_sha: str | None = None
+        if local.is_dir():
+            inferred_sha = _source_sha_for_local_path(local) or None
+            if local.parent.name == "snapshots":
+                try:
+                    from mtplx.hf_loader import hf_repo_id_from_cache_dir
+
+                    inferred_repo = hf_repo_id_from_cache_dir(
+                        local.parent.parent, local
+                    )
+                except Exception:
+                    inferred_repo = None
         _write_download(
             run,
             bytes_on_disk=size,
@@ -1531,7 +1711,7 @@ def _prepare_source(
             label="local source",
             finished=True,
         )
-        return local, None, None
+        return local, inferred_repo, inferred_sha
     if repo_id is None:
         raise ForgeError("build requires a local path or Hugging Face repo id", code=2)
 

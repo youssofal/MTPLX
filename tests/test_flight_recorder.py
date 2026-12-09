@@ -407,3 +407,213 @@ def test_non_stream_token_callback_feeds_the_flight_recorder():
     assert re.search(r"nonstream_progress\.on_tokens\(\s*len\(new_tokens\),", body)
     helper = inspect.getsource(server._DashboardDecodeProgress.on_tokens)
     assert re.search(r"recorder\.on_tokens\(self\._request_id,", helper)
+
+
+def _make_fake_v3_adapter(emitted_tokens=(101, 102)):
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+
+    class _FakeV3Adapter:
+        model_scheduler = SimpleNamespace(submit_foreground=lambda fn: fn())
+
+        def submit_request(self, spec):
+            cb = (spec.metadata or {}).get("token_callback")
+            if callable(cb):
+                cb(list(emitted_tokens))
+            now = time.perf_counter()
+            fut: Future = Future()
+            fut.set_result(
+                SimpleNamespace(
+                    request_id=spec.request_id,
+                    emitted_tokens=list(emitted_tokens),
+                    finish_reason="stop",
+                    submitted_s=now - 0.05,
+                    admitted_s=now - 0.04,
+                    prefill_done_s=now - 0.02,
+                    first_token_s=now - 0.02,
+                    finished_s=now,
+                    accepted_draft_tokens=1,
+                    decode_rounds_run=1,
+                    prefill_chunks_run=1,
+                    metadata={
+                        "cache_hit": False,
+                        "restored_tokens": 0,
+                        "cache_source": "none",
+                        "restore_mode": "cold",
+                        "v3_stats": {},
+                    },
+                )
+            )
+            return fut
+
+        def cancel_request(self, _rid):
+            return None
+
+    return _FakeV3Adapter()
+
+
+def test_v3_scheduler_streaming_turn1_records_receipt_and_closes_flight_cleanly(
+    tmp_path, monkeypatch
+):
+    """Concurrent Turn-1 requests on /v1/chat/completions (OpenCode) and
+    /v1/messages (Claude Code) route through _run_v3_scheduler_generation_dispatched;
+    both must write a completion receipt to request-log and close flight with
+    reason='stop' instead of 'orphaned'."""
+    from mtplx.server import openai as srv
+    from test_server_openai import CaptureTokenizer
+
+    log_path = tmp_path / "request-log-8000.jsonl"
+    flight_path = str(tmp_path / "flight-8000.jsonl")
+    monkeypatch.setenv("MTPLX_REQUEST_LOG_JSONL", str(log_path))
+    monkeypatch.setattr(
+        srv._POWER_TELEMETRY_CACHE,
+        "snapshot",
+        lambda *, trigger=True: {"power_source": "ac", "battery_pct": 100},
+    )
+
+    state = _fake_state()
+    state.args.stats_footer = False
+    state.runtime.tokenizer = CaptureTokenizer()
+    state.runtime.tokenizer.decode = lambda ids, **_k: "hello world"
+    state.flight = FlightRecorder(flight_path, text_mode="off")
+    state.v3_scheduler = _make_fake_v3_adapter()
+    monkeypatch.setattr(srv, "_use_v3_scheduler_adapter", lambda _s, _kw: True)
+
+    client = TestClient(srv.create_app(state))
+
+    # 1. /v1/chat/completions streaming (OpenCode Turn 1)
+    r_chat = client.post(
+        "/v1/chat/completions",
+        headers={"x-mtplx-cache-mode": "bypass"},
+        json={
+            "model": state.model_id,
+            "stream": True,
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert r_chat.status_code == 200, r_chat.text
+    assert "data: [DONE]" in r_chat.text
+
+    # 2. /v1/messages streaming (Claude Code Turn 1)
+    r_msg = client.post(
+        "/v1/messages",
+        headers={"x-mtplx-cache-mode": "bypass"},
+        json={
+            "model": state.model_id,
+            "stream": True,
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert r_msg.status_code == 200, r_msg.text
+    assert "event: message_stop" in r_msg.text
+
+    rows = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 2
+    for row in rows:
+        assert row["request_id"]
+        assert row["completion_tokens"] == 2
+        assert row["finish_reason"] == "stop"
+        assert not row.get("request_cancelled")
+
+    deadline = time.time() + 3.0
+    end_events = []
+    while time.time() < deadline:
+        if os.path.exists(flight_path):
+            end_events = [e for e in _read_events(flight_path) if e.get("ev") == "end"]
+            if len(end_events) >= 2:
+                break
+        time.sleep(0.05)
+    assert len(end_events) == 2
+    for ev in end_events:
+        assert ev["reason"] == "stop", ev
+        assert ev["cancelled"] is False, ev
+        assert ev["completion_tokens"] == 2
+
+
+def test_streaming_early_disconnect_after_final_chunk_still_flushes_receipt(
+    tmp_path, monkeypatch
+):
+    """If a client closes the SSE stream right after reading the final chunk
+    (before [DONE]), OR disconnects mid-stream after a content delta, the
+    request-log receipt must still flush and flight must never end 'orphaned'."""
+    import asyncio
+
+    from mtplx.server import openai as srv
+    from test_server_openai import CaptureTokenizer
+
+    log_path = tmp_path / "request-log-early.jsonl"
+    flight_path = str(tmp_path / "flight-early.jsonl")
+    monkeypatch.setenv("MTPLX_REQUEST_LOG_JSONL", str(log_path))
+    monkeypatch.setattr(
+        srv._POWER_TELEMETRY_CACHE,
+        "snapshot",
+        lambda *, trigger=True: {"power_source": "ac", "battery_pct": 100},
+    )
+
+    state = _fake_state()
+    state.args.stats_footer = False
+    state.runtime.tokenizer = CaptureTokenizer()
+    state.runtime.tokenizer.decode = lambda ids, **_k: "answer text"
+    state.flight = FlightRecorder(flight_path, text_mode="off")
+    state.v3_scheduler = _make_fake_v3_adapter()
+    monkeypatch.setattr(srv, "_use_v3_scheduler_adapter", lambda _s, _kw: True)
+
+    app = srv.create_app(state)
+    chat_route = next(
+        route.endpoint
+        for route in app.routes
+        if getattr(route, "path", None) == "/v1/chat/completions"
+    )
+
+    class _FakeReq:
+        url = type("U", (), {"path": "/v1/chat/completions"})()
+        headers = {"x-mtplx-cache-mode": "bypass"}
+
+        async def is_disconnected(self):
+            return False
+
+    async def _drive_close_on(marker: str):
+        resp = await chat_route(
+            _FakeReq(),
+            srv.ChatCompletionRequest(
+                model=state.model_id,
+                stream=True,
+                messages=[{"role": "user", "content": "hello"}],
+            ),
+        )
+        seen = False
+        async for raw in resp.body_iterator:
+            text = raw.decode() if isinstance(raw, bytes) else str(raw)
+            if marker in text:
+                seen = True
+                await resp.body_iterator.aclose()
+                break
+        assert seen
+
+    # Case 1: client closes immediately upon receiving the final finish_reason chunk (before [DONE]).
+    asyncio.run(_drive_close_on('"finish_reason": "stop"'))
+    # Case 2: client disconnects mid-stream right after seeing a content delta.
+    asyncio.run(_drive_close_on('"answer text"'))
+
+    rows = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 2
+    assert rows[0]["request_id"]
+    assert rows[0]["completion_tokens"] == 2
+    assert rows[0]["finish_reason"] == "stop"
+    assert not rows[0].get("request_cancelled")
+    assert rows[1]["request_id"]
+    assert rows[1]["completion_tokens"] == 2
+
+    deadline = time.time() + 3.0
+    end_events = []
+    while time.time() < deadline:
+        if os.path.exists(flight_path):
+            end_events = [e for e in _read_events(flight_path) if e.get("ev") == "end"]
+            if len(end_events) >= 2:
+                break
+        time.sleep(0.05)
+    assert len(end_events) == 2
+    assert end_events[0]["reason"] == "stop", end_events[0]
+    assert end_events[0]["cancelled"] is False, end_events[0]
+    assert end_events[1]["reason"] != "orphaned", end_events[1]

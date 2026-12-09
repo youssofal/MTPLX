@@ -42147,6 +42147,16 @@ class _StreamRows:
         with self._lock:
             return key in self._finalized
 
+    def has_terminal(self, request_id: Any) -> bool:
+        """Whether a terminal row has already been claimed or finalized for ``request_id``."""
+        if request_id is None:
+            return False
+        key = str(request_id)
+        if not key:
+            return False
+        with self._lock:
+            return key in self._finalized or self._rows.get(key) is not None
+
     def would_drop(self, row: Mapping[str, Any]) -> bool:
         request_id = row.get("request_id")
         if request_id is None:
@@ -42241,6 +42251,77 @@ class _StreamRows:
 
 
 _STREAM_ROWS = _StreamRows()
+
+
+def _record_synthesized_completion_if_unrecorded(
+    state: "ServerState",
+    *,
+    response_id: str,
+    session_id: str | None,
+    generated: Mapping[str, Any],
+    prompt_tokens: int,
+    stream_started_s: float,
+    request_observability: Mapping[str, Any] | None,
+    token_times: Sequence[float] | None = None,
+    mode: str = "stream",
+) -> bool:
+    """Ensure completed turns whose worker bypassed ``_record_request_metrics``
+    (e.g. stop-sequence hits or early tool-call stops) still emit a truthful
+    request-log receipt and close their flight trace cleanly instead of
+    falling through to ``sweep("orphaned")``."""
+    if _STREAM_ROWS.has_terminal(response_id) or _metric_for_request(state, response_id) is not None:
+        return False
+    stats = dict(generated.get("stats") or {})
+    completion_tokens = int(
+        generated.get("completion_tokens")
+        or stats.get("completion_tokens")
+        or stats.get("generated_tokens")
+        or 0
+    )
+    elapsed_s = float(
+        generated.get("elapsed_s")
+        or stats.get("server_elapsed_s")
+        or stats.get("elapsed_s")
+        or max(0.0, time.perf_counter() - stream_started_s)
+    )
+    envelope: dict[str, Any] = {}
+    if request_observability:
+        envelope.update(request_observability)
+    envelope.update(stats)
+    envelope["mode"] = mode
+    envelope["request_id"] = response_id
+    if session_id is not None:
+        envelope.setdefault("session_id", session_id)
+    envelope.setdefault("prompt_tokens", int(prompt_tokens))
+    envelope["completion_tokens"] = completion_tokens
+    envelope.setdefault("generated_tokens", completion_tokens)
+    envelope["finish_reason"] = str(
+        generated.get("finish_reason") or stats.get("finish_reason") or "stop"
+    )
+    envelope["request_cancelled"] = False
+    envelope.setdefault("elapsed_s", elapsed_s)
+    envelope.setdefault("request_elapsed_s", elapsed_s)
+    envelope.setdefault("server_elapsed_s", elapsed_s)
+    envelope.setdefault("server_attempts", int(stats.get("server_attempts") or 1))
+    if token_times:
+        if "ttft_s" not in envelope:
+            envelope["ttft_s"] = max(0.0, float(token_times[0]) - stream_started_s)
+        if "decode_tok_s" not in envelope and len(token_times) >= 2:
+            span_s = float(token_times[-1]) - float(token_times[0])
+            if span_s > 0.0 and completion_tokens > 1:
+                envelope["decode_tok_s"] = (completion_tokens - 1) / span_s
+    if "decode_tok_s" not in envelope:
+        envelope["decode_tok_s"] = (
+            completion_tokens / elapsed_s if elapsed_s > 0.0 else 0.0
+        )
+    recorded = _record_request_metrics(state, envelope)
+    if recorded is not False:
+        if not bool(envelope.get("warmup")):
+            state.last_request_at = time.time()
+            state.requests_completed = int(getattr(state, "requests_completed", 0) or 0) + 1
+        _dashboard_record_completion(state, envelope=envelope, stats=stats)
+        return True
+    return False
 
 
 def _release_stream_row(
@@ -43550,11 +43631,16 @@ def _finalize_inkling_mtp_batch_generation(
     stats["server_tok_s"] = (
         completion_tokens / request_elapsed_s if request_elapsed_s > 0 else 0.0
     )
-    if not bool(envelope.get("warmup")):
-        _append_metrics_row(state, dict(envelope))
-        state.last_request_at = time.time()
-        state.requests_completed += 1
-    _dashboard_record_completion(state, envelope=envelope, stats=stats)
+    envelope.setdefault(
+        "finish_reason", str(generated.get("finish_reason") or stats.get("finish_reason") or "stop")
+    )
+    envelope.setdefault("server_attempts", int(stats.get("server_attempts") or 1))
+    recorded = _record_request_metrics(state, dict(envelope))
+    if recorded is not False:
+        if not bool(envelope.get("warmup")):
+            state.last_request_at = time.time()
+            state.requests_completed += 1
+        _dashboard_record_completion(state, envelope=envelope, stats=stats)
     generated["stats"] = _json_safe(stats)
     generated["completion_tokens"] = completion_tokens
     generated["tok_s"] = stats.get("decode_tok_s") or generated.get("tok_s") or 0.0
@@ -44027,16 +44113,21 @@ def _finalize_batched_ar_generation(
     )
     # Warmup rows stay out of the dashboard ring (see
     # _record_request_metrics); real-request bookkeeping below still runs.
-    if not bool(envelope.get("warmup")):
-        _append_metrics_row(state, dict(envelope))
-        # Warming generations are not user requests (adapting community PR
-        # #300 by @Blakeolson21): stamping the traffic clock from a warm rung
-        # made the ladder defer against its own output and made /health
-        # report user traffic on an untouched daemon. Clock and counter move
-        # together so the two /health fields cannot disagree.
-        state.last_request_at = time.time()
-        state.requests_completed += 1
-    _dashboard_record_completion(state, envelope=envelope, stats=stats)
+    envelope.setdefault(
+        "finish_reason", str(generated.get("finish_reason") or stats.get("finish_reason") or "stop")
+    )
+    envelope.setdefault("server_attempts", int(stats.get("server_attempts") or 1))
+    recorded = _record_request_metrics(state, dict(envelope))
+    if recorded is not False:
+        if not bool(envelope.get("warmup")):
+            # Warming generations are not user requests (adapting community PR
+            # #300 by @Blakeolson21): stamping the traffic clock from a warm rung
+            # made the ladder defer against its own output and made /health
+            # report user traffic on an untouched daemon. Clock and counter move
+            # together so the two /health fields cannot disagree.
+            state.last_request_at = time.time()
+            state.requests_completed += 1
+        _dashboard_record_completion(state, envelope=envelope, stats=stats)
     generated["stats"] = _json_safe(stats)
     generated["completion_tokens"] = completion_tokens
     generated["tok_s"] = stats.get("decode_tok_s") or generated.get("tok_s") or 0.0
@@ -44235,16 +44326,21 @@ def _finalize_mtp_batch_generation(
     )
     # Warmup rows stay out of the dashboard ring (see
     # _record_request_metrics); real-request bookkeeping below still runs.
-    if not bool(envelope.get("warmup")):
-        _append_metrics_row(state, dict(envelope))
-        # Warming generations are not user requests (adapting community PR
-        # #300 by @Blakeolson21): stamping the traffic clock from a warm rung
-        # made the ladder defer against its own output and made /health
-        # report user traffic on an untouched daemon. Clock and counter move
-        # together so the two /health fields cannot disagree.
-        state.last_request_at = time.time()
-        state.requests_completed += 1
-    _dashboard_record_completion(state, envelope=envelope, stats=stats)
+    envelope.setdefault(
+        "finish_reason", str(generated.get("finish_reason") or stats.get("finish_reason") or "stop")
+    )
+    envelope.setdefault("server_attempts", int(stats.get("server_attempts") or 1))
+    recorded = _record_request_metrics(state, dict(envelope))
+    if recorded is not False:
+        if not bool(envelope.get("warmup")):
+            # Warming generations are not user requests (adapting community PR
+            # #300 by @Blakeolson21): stamping the traffic clock from a warm rung
+            # made the ladder defer against its own output and made /health
+            # report user traffic on an untouched daemon. Clock and counter move
+            # together so the two /health fields cannot disagree.
+            state.last_request_at = time.time()
+            state.requests_completed += 1
+        _dashboard_record_completion(state, envelope=envelope, stats=stats)
     generated["stats"] = _json_safe(stats)
     generated["completion_tokens"] = completion_tokens
     generated["tok_s"] = stats.get("decode_tok_s") or generated.get("tok_s") or 0.0
@@ -46356,11 +46452,14 @@ def _run_v3_scheduler_generation_dispatched(
     stats.update(_generation_truth_stats(state, effective_mode))
     stats["server_elapsed_s"] = elapsed_s
     stats["server_tok_s"] = completion_tokens / elapsed_s if elapsed_s > 0 else 0.0
-    if not bool(envelope.get("warmup")):
-        _append_metrics_row(state, dict(envelope))
-        state.last_request_at = time.time()
-        state.requests_completed = int(getattr(state, "requests_completed", 0) or 0) + 1
-    _dashboard_record_completion(state, envelope=envelope, stats=stats)
+    envelope.setdefault("finish_reason", finish_reason)
+    envelope.setdefault("server_attempts", int(stats.get("server_attempts") or 1))
+    recorded = _record_request_metrics(state, dict(envelope))
+    if recorded is not False:
+        if not bool(envelope.get("warmup")):
+            state.last_request_at = time.time()
+            state.requests_completed = int(getattr(state, "requests_completed", 0) or 0) + 1
+        _dashboard_record_completion(state, envelope=envelope, stats=stats)
     result_payload: dict[str, Any] = {
         "text": text,
         "tokens": emitted_tokens,
@@ -60440,6 +60539,17 @@ def create_app(state: ServerState) -> FastAPI:
                                     request_id=response_id,
                                     stats=generated["stats"],
                                 )
+                                _record_synthesized_completion_if_unrecorded(
+                                    state,
+                                    response_id=response_id,
+                                    session_id=session_id,
+                                    generated=generated,
+                                    prompt_tokens=len(prompt_ids),
+                                    stream_started_s=stream_started_s,
+                                    request_observability=request_observability,
+                                    token_times=streamed_token_times,
+                                    mode="stream",
+                                )
                                 _merge_final_bridge_stats_into_latest_metrics(
                                     state, generated["stats"]
                                 )
@@ -60479,6 +60589,17 @@ def create_app(state: ServerState) -> FastAPI:
                                     state,
                                     request_id=response_id,
                                     stats=generated["stats"],
+                                )
+                                _record_synthesized_completion_if_unrecorded(
+                                    state,
+                                    response_id=response_id,
+                                    session_id=session_id,
+                                    generated=generated,
+                                    prompt_tokens=len(prompt_ids),
+                                    stream_started_s=stream_started_s,
+                                    request_observability=request_observability,
+                                    token_times=streamed_token_times,
+                                    mode="stream",
                                 )
                                 _merge_final_bridge_stats_into_latest_metrics(
                                     state, generated["stats"]
@@ -60612,9 +60733,6 @@ def create_app(state: ServerState) -> FastAPI:
                                 token_times=streamed_token_times,
                             )
                             cancelled_metric_recorded = True
-                    state.dashboard.in_flight.deregister(response_id)
-                    _flight(state).sweep(response_id)
-                    state.dashboard.progress_events.forget(response_id)
                     # Every delta but the terminal frame is out: record when
                     # the reader saw the model think and answer on the held
                     # request-log row, and mirror first_visible_kind onto
@@ -60634,6 +60752,9 @@ def create_app(state: ServerState) -> FastAPI:
                         response_id,
                         vis_fields,
                     )
+                    state.dashboard.in_flight.deregister(response_id)
+                    _flight(state).sweep(response_id)
+                    state.dashboard.progress_events.forget(response_id)
 
                 if generated is None:
                     missing_err = RuntimeError("generation ended without a result")
@@ -60775,6 +60896,16 @@ def create_app(state: ServerState) -> FastAPI:
             stop_generated = attach_response_observability(stop_generated)
             # The stop path builds its own result: publish its spans too.
             request_spans.refresh(ttft_clock, stop_generated["stats"])
+            _record_synthesized_completion_if_unrecorded(
+                state,
+                response_id=response_id,
+                session_id=session_id,
+                generated=stop_generated,
+                prompt_tokens=len(prompt_ids),
+                stream_started_s=nonstream_started_s,
+                request_observability=request_observability,
+                mode="nonstream",
+            )
             _merge_final_bridge_stats_into_latest_metrics(
                 state, stop_generated["stats"]
             )
@@ -61908,6 +62039,17 @@ def create_app(state: ServerState) -> FastAPI:
                             request_observability=request_observability,
                             client_disconnected=completion_client_disconnected,
                         )
+                    elif generated is not None:
+                        _record_synthesized_completion_if_unrecorded(
+                            state,
+                            response_id=response_id,
+                            session_id=None,
+                            generated=generated,
+                            prompt_tokens=len(prompt_ids),
+                            stream_started_s=stream_started_s,
+                            request_observability=request_observability,
+                            mode="stream",
+                        )
                     state.dashboard.in_flight.deregister(response_id)
                     state.dashboard.progress_events.forget(response_id)
                     _flight(state).sweep(response_id)
@@ -62077,6 +62219,16 @@ def create_app(state: ServerState) -> FastAPI:
                     "stop_sequence_hit": True,
                     "stop_sequence_matched": (nonstream_stop_monitor.matched_stop),
                 },
+            )
+            _record_synthesized_completion_if_unrecorded(
+                state,
+                response_id=response_id,
+                session_id=None,
+                generated=generated,
+                prompt_tokens=len(prompt_ids),
+                stream_started_s=nonstream_started_s,
+                request_observability=request_observability,
+                mode="nonstream",
             )
         except _StreamCancelled as exc:
             # Cancelled via POST /v1/mtplx/cancel or a client disconnect:

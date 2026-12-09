@@ -596,6 +596,131 @@ def _walk_ioreg_for_pmgr(nodes: Any) -> list[dict[str, Any]]:
     return found
 
 
+_GPU_PSTATE_CANDIDATE_PROPS = ("voltage-states9", "voltage-states31", "voltage-states14")
+_CACHED_DARWIN_PSTATES_LOCK = threading.Lock()
+_CACHED_DARWIN_PSTATES: GPUPStateTable | None = None
+
+
+def _discover_gpu_pstates_iokit() -> GPUPStateTable:
+    """Read Apple Silicon ``pmgr`` GPU voltage-states directly via IOKit ctypes.
+
+    Completely unprivileged, sub-millisecond, and spawns zero subprocesses so
+    default/passive cooling (``mode="off"``) still gets full GPU P-state and
+    live ``IOReport`` clock telemetry without ever invoking ``/usr/sbin/ioreg``.
+    """
+
+    if sys.platform != "darwin":
+        return _EMPTY_PSTATE_TABLE
+    try:
+        iokit = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+        cf = ctypes.CDLL(
+            "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+        )
+
+        iokit.IOServiceMatching.argtypes = [ctypes.c_char_p]
+        iokit.IOServiceMatching.restype = ctypes.c_void_p
+        iokit.IOServiceGetMatchingServices.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        iokit.IOServiceGetMatchingServices.restype = ctypes.c_int32
+        iokit.IOIteratorNext.argtypes = [ctypes.c_uint32]
+        iokit.IOIteratorNext.restype = ctypes.c_uint32
+        iokit.IORegistryEntryGetName.argtypes = [ctypes.c_uint32, ctypes.c_char_p]
+        iokit.IORegistryEntryGetName.restype = ctypes.c_int32
+        iokit.IORegistryEntryCreateCFProperty.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        ]
+        iokit.IORegistryEntryCreateCFProperty.restype = ctypes.c_void_p
+        iokit.IOObjectRelease.argtypes = [ctypes.c_uint32]
+        iokit.IOObjectRelease.restype = ctypes.c_int32
+
+        cf.CFStringCreateWithCString.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_uint32,
+        ]
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFGetTypeID.argtypes = [ctypes.c_void_p]
+        cf.CFGetTypeID.restype = ctypes.c_ulong
+        cf.CFDataGetTypeID.argtypes = []
+        cf.CFDataGetTypeID.restype = ctypes.c_ulong
+        cf.CFDataGetLength.argtypes = [ctypes.c_void_p]
+        cf.CFDataGetLength.restype = ctypes.c_long
+        cf.CFDataGetBytePtr.argtypes = [ctypes.c_void_p]
+        cf.CFDataGetBytePtr.restype = ctypes.c_void_p
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        cf.CFRelease.restype = None
+
+        matching = iokit.IOServiceMatching(b"AppleARMIODevice")
+        if not matching:
+            return _EMPTY_PSTATE_TABLE
+        iterator = ctypes.c_uint32(0)
+        # IOServiceGetMatchingServices consumes one reference to `matching`.
+        rc = iokit.IOServiceGetMatchingServices(0, matching, ctypes.byref(iterator))
+        if rc != 0 or not iterator.value:
+            return _EMPTY_PSTATE_TABLE
+
+        data_tid = cf.CFDataGetTypeID()
+        found_props: dict[str, bytes] = {}
+        try:
+            name_buf = ctypes.create_string_buffer(128)
+            while True:
+                entry = iokit.IOIteratorNext(iterator.value)
+                if not entry:
+                    break
+                try:
+                    if iokit.IORegistryEntryGetName(entry, name_buf) != 0:
+                        continue
+                    name = name_buf.value.decode("utf-8", errors="replace").lower()
+                    if name != "pmgr" and not name.startswith("pmgr@"):
+                        continue
+                    for prop in _GPU_PSTATE_CANDIDATE_PROPS:
+                        if prop in found_props:
+                            continue
+                        key_ref = cf.CFStringCreateWithCString(
+                            None, prop.encode("utf-8"), 0x08000100
+                        )
+                        if not key_ref:
+                            continue
+                        try:
+                            val_ref = iokit.IORegistryEntryCreateCFProperty(
+                                entry, key_ref, None, 0
+                            )
+                            if not val_ref:
+                                continue
+                            try:
+                                if cf.CFGetTypeID(val_ref) == data_tid:
+                                    length = int(cf.CFDataGetLength(val_ref))
+                                    ptr = cf.CFDataGetBytePtr(val_ref)
+                                    if length > 0 and ptr:
+                                        found_props[prop] = ctypes.string_at(ptr, length)
+                            finally:
+                                cf.CFRelease(val_ref)
+                        finally:
+                            cf.CFRelease(key_ref)
+                    if _GPU_PSTATE_CANDIDATE_PROPS[0] in found_props:
+                        break
+                finally:
+                    iokit.IOObjectRelease(entry)
+        finally:
+            iokit.IOObjectRelease(iterator.value)
+
+        for prop in _GPU_PSTATE_CANDIDATE_PROPS:
+            raw = found_props.get(prop)
+            if raw:
+                table = parse_voltage_states_bytes(raw, source_property=prop)
+                if table.available:
+                    return table
+    except Exception:
+        return _EMPTY_PSTATE_TABLE
+    return _EMPTY_PSTATE_TABLE
+
+
 def discover_gpu_pstates(
     *,
     ioreg_bytes: bytes | None = None,
@@ -604,14 +729,28 @@ def discover_gpu_pstates(
 ) -> GPUPStateTable:
     """Discover this Mac's live GPU P-state table from IORegistry ``pmgr``.
 
-    Works completely unprivileged on all Apple Silicon Macs. Returns an empty
-    ``GPUPStateTable`` on non-macOS hosts, when ``allow_subprocess=False`` and
-    no ``ioreg_bytes`` were supplied, or if IORegistry cannot be read.
+    Works completely unprivileged on all Apple Silicon Macs: uses in-process
+    IOKit ctypes first (zero subprocesses, so default/passive ``mode="off"``
+    gets live GPU clock telemetry), with ``/usr/sbin/ioreg`` as a fallback when
+    ``allow_subprocess=True``. Returns an empty ``GPUPStateTable`` on non-macOS
+    hosts or if IORegistry cannot be read.
     """
 
+    global _CACHED_DARWIN_PSTATES
     effective_platform = sys.platform if platform is None else platform
     if ioreg_bytes is None:
-        if effective_platform != "darwin" or not allow_subprocess:
+        if effective_platform != "darwin":
+            return _EMPTY_PSTATE_TABLE
+        if platform is None or sys.platform == "darwin":
+            with _CACHED_DARWIN_PSTATES_LOCK:
+                if _CACHED_DARWIN_PSTATES is not None:
+                    return _CACHED_DARWIN_PSTATES
+            in_proc = _discover_gpu_pstates_iokit()
+            if in_proc.available:
+                with _CACHED_DARWIN_PSTATES_LOCK:
+                    _CACHED_DARWIN_PSTATES = in_proc
+                return in_proc
+        if not allow_subprocess:
             return _EMPTY_PSTATE_TABLE
         try:
             proc = subprocess.run(
@@ -635,8 +774,7 @@ def discover_gpu_pstates(
     pmgr_nodes = _walk_ioreg_for_pmgr(parsed)
     # Canonical GPU DVFS property across M1/M2/M3/M4/M5 is voltage-states9.
     # Keep voltage-states31 / voltage-states14 strictly as secondary fallbacks.
-    candidate_props = ("voltage-states9", "voltage-states31", "voltage-states14")
-    for prop in candidate_props:
+    for prop in _GPU_PSTATE_CANDIDATE_PROPS:
         for node in pmgr_nodes:
             raw = node.get(prop)
             if isinstance(raw, (bytes, bytearray)):
@@ -2445,6 +2583,8 @@ def _default_fan_controller_available(*, allow_subprocess: bool = True) -> bool:
             or any(
                 os.path.isfile(path) and os.access(path, os.X_OK)
                 for path in (
+                    os.path.expanduser("~/.mtplx/bin/thermalforge"),
+                    os.path.expanduser("~/.local/bin/thermalforge"),
                     "/opt/homebrew/bin/thermalforge",
                     "/usr/local/bin/thermalforge",
                 )
@@ -4041,7 +4181,19 @@ class OverdriveGovernor:
             return self._guard_state
 
     def cached_telemetry_snapshot(self) -> dict[str, Any]:
-        """Lock-free cached thermal/clock snapshot for per-request logs (zero OS calls)."""
+        """Cached thermal/clock snapshot for per-request logs (zero subprocesses).
+
+        In active modes the background poll thread keeps ``_gpu_freq_mhz`` warm.
+        In passive default cooling (``mode="off"``, no poll thread), take a
+        sub-millisecond unprivileged in-process ``IOReport`` delta so request
+        receipts still record the real active GPU clock instead of ``null``.
+        """
+        freq_mhz = self._gpu_freq_mhz
+        if self._thread is None and self._gpu_sampler is not None:
+            sampled = self._sample_gpu_freq_nonblocking()
+            if sampled is not None:
+                self._gpu_freq_mhz = int(sampled)
+                freq_mhz = self._gpu_freq_mhz
         gpu_avg = self._gpu_temp_avg_c
         hotspot = self._soc_hotspot_temp_c
         gpu_w = self._gpu_power_w
@@ -4052,7 +4204,7 @@ class OverdriveGovernor:
             "gpu_temp_avg_c": round(gpu_avg, 1) if gpu_avg is not None else None,
             "soc_hotspot_temp_c": round(hotspot, 1) if hotspot is not None else None,
             "soc_hotspot_sensor": self._soc_hotspot_sensor,
-            "gpu_freq_mhz": self._gpu_freq_mhz,
+            "gpu_freq_mhz": freq_mhz,
             "gpu_power_w": round(gpu_w, 2) if gpu_w is not None else None,
             "gpu_cltm_clamped_pct": round(cltm_pct, 1) if cltm_pct is not None else None,
             "powermode": live_pm,

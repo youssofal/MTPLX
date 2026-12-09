@@ -3286,3 +3286,184 @@ def test_run_dir_is_absolute_for_a_relative_out(tmp_path, monkeypatch):
     assert run.is_absolute()
     assert run == (tmp_path / "forge-out" / "q8").resolve()
     assert run.is_dir()
+
+
+def _make_sharded_forge_snapshot(
+    snapshot: Path,
+    *,
+    complete: bool = True,
+    with_incomplete_marker: bool = False,
+) -> Path:
+    snapshot.mkdir(parents=True, exist_ok=True)
+    _write_json(
+        snapshot / "config.json",
+        {
+            "model_type": "qwen3_next",
+            "architectures": ["Qwen3NextForCausalLM"],
+            "num_hidden_layers": 2,
+            "mtp_num_hidden_layers": 1,
+        },
+    )
+    (snapshot / "tokenizer.json").write_text('{"version": "1.0"}\n', encoding="utf-8")
+    _write_json(
+        snapshot / "model.safetensors.index.json",
+        {
+            "weight_map": {
+                "model.layers.0.weight": "model-00001-of-00002.safetensors",
+                "mtp.layers.0.weight": "model-00002-of-00002.safetensors",
+            }
+        },
+    )
+    shard1 = snapshot / "model-00001-of-00002.safetensors"
+    shard2 = snapshot / "model-00002-of-00002.safetensors"
+    shard1.write_bytes(b"\x08\x00\x00\x00\x00\x00\x00\x00{}" + b"\x00" * 16)
+    if complete:
+        shard2.write_bytes(b"\x08\x00\x00\x00\x00\x00\x00\x00{}" + b"\x00" * 16)
+    if with_incomplete_marker:
+        (snapshot / "model-00002-of-00002.safetensors.incomplete").write_bytes(b"part")
+    return snapshot
+
+
+def test_forge_reuses_complete_snapshot_in_home_models_hf_without_env(
+    tmp_path, monkeypatch
+):
+    """GUI launches drop shell HF_HOME; Forge must still reuse ~/Models/hf/hub."""
+    fake_home = tmp_path / "home"
+    model_root = tmp_path / "mtplx-models"
+    model_root.mkdir()
+    for var in ("HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "MTPLX_DISABLE_HF_HOME_REUSE"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    sha = "c06f0c19d9411aba77f8d5948f69ae825c7161cb"
+    repo_dir = fake_home / "Models" / "hf" / "hub" / "models--Acme--ForgeModel"
+    (repo_dir / "refs").mkdir(parents=True)
+    (repo_dir / "refs" / "main").write_text(sha + "\n", encoding="utf-8")
+    snapshot = _make_sharded_forge_snapshot(repo_dir / "snapshots" / sha, complete=True)
+
+    monkeypatch.setattr(
+        forge,
+        "pull_model",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("forge redownloaded a snapshot already cached in ~/Models/hf/hub")
+        ),
+    )
+
+    run = tmp_path / "run"
+    run.mkdir()
+    path, repo_id, resolved_sha = forge._prepare_source(
+        "Acme/ForgeModel", run, {}, model_root=model_root
+    )
+    assert path == snapshot
+    assert repo_id == "Acme/ForgeModel"
+    assert resolved_sha == sha
+    dl = json.loads((run / "download.json").read_text(encoding="utf-8"))
+    assert dl["finished"] is True
+    assert dl["label"] == "already downloaded"
+
+
+def test_forge_skips_incomplete_cached_snapshot_and_downloads(tmp_path, monkeypatch):
+    """Incomplete shards or `.incomplete` files must not be reused as complete."""
+    fake_home = tmp_path / "home"
+    model_root = tmp_path / "mtplx-models"
+    model_root.mkdir()
+    for var in ("HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "MTPLX_DISABLE_HF_HOME_REUSE"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    sha = "deadbeef1234"
+    repo_dir = fake_home / "Models" / "hf" / "hub" / "models--Acme--IncompleteModel"
+    (repo_dir / "refs").mkdir(parents=True)
+    (repo_dir / "refs" / "main").write_text(sha + "\n", encoding="utf-8")
+    _make_sharded_forge_snapshot(
+        repo_dir / "snapshots" / sha, complete=True, with_incomplete_marker=True
+    )
+
+    pulled = tmp_path / "pulled"
+    pulled.mkdir()
+    calls: list[str] = []
+
+    def fake_pull(repo_id, **kwargs):
+        calls.append(repo_id)
+        return {"path": str(pulled), "size_bytes": 16}
+
+    monkeypatch.setattr(forge, "pull_model", fake_pull)
+
+    run = tmp_path / "run"
+    run.mkdir()
+    path, repo_id, _sha = forge._prepare_source(
+        "Acme/IncompleteModel", run, {"source_sha": "tip"}, model_root=model_root
+    )
+    assert calls == ["Acme/IncompleteModel"]
+    assert path == pulled
+    assert repo_id == "Acme/IncompleteModel"
+
+
+def test_forge_accepts_absolute_tilde_and_hf_cache_local_paths(tmp_path, monkeypatch):
+    """Both `forge probe` and `forge build` source resolution accept local paths
+    (absolute, `~/...`, and HF hub `models--Org--Repo` cache directories)."""
+    fake_home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    # 1. Direct local model directory via `~/` path and absolute path.
+    local_dir = _make_sharded_forge_snapshot(fake_home / "local-qwen", complete=True)
+    # 2. HF cache container directory (models--Org--Repo with snapshots/<sha>).
+    sha = "abcdef123456"
+    hf_container = fake_home / "Models" / "hf" / "hub" / "models--Acme--LocalQwen"
+    (hf_container / "refs").mkdir(parents=True)
+    (hf_container / "refs" / "main").write_text(sha + "\n", encoding="utf-8")
+    hf_snapshot = _make_sharded_forge_snapshot(
+        hf_container / "snapshots" / sha, complete=True
+    )
+
+    monkeypatch.setattr(
+        forge,
+        "_make_hf_api",
+        lambda: (_ for _ in ()).throw(AssertionError("local path must not call HF API")),
+    )
+    monkeypatch.setattr(
+        forge,
+        "_probe_runtime_mtp_evidence",
+        lambda ref, runtime_metadata=None: (
+            True,
+            "supported",
+            {
+                "arch_id": "qwen3-next",
+                "recommended_backend": "qwen3_next",
+                "runtime_compatibility": "supported",
+                "support_level": "supported",
+                "recognized": True,
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        forge,
+        "pull_model",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("local path must not call pull_model")
+        ),
+    )
+
+    for ref, expected_dir, expected_repo, expected_sha in (
+        (str(local_dir), local_dir, None, None),
+        ("~/local-qwen", local_dir, None, None),
+        (str(hf_container), hf_snapshot, "Acme/LocalQwen", sha),
+        ("~/Models/hf/hub/models--Acme--LocalQwen", hf_snapshot, "Acme/LocalQwen", sha),
+    ):
+        probe = forge.probe_source(ref)
+        assert probe["verdict"] == "forgeable", (ref, probe)
+        assert probe["forgeable"] is True
+        assert probe["diagnostic"] is None
+
+        run = tmp_path / f"run-{abs(hash(ref))}"
+        run.mkdir()
+        resolved, repo_id, resolved_sha = forge._prepare_source(ref, run, probe)
+        assert resolved == expected_dir
+        assert repo_id == expected_repo
+        assert resolved_sha == expected_sha
+        dl = json.loads((run / "download.json").read_text(encoding="utf-8"))
+        assert dl["finished"] is True
+        assert dl["label"] == "local source"

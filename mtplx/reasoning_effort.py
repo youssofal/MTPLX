@@ -51,8 +51,11 @@ _QWEN4_FAMILIES = frozenset({"qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text
 # a level, so they resolve to the lowest one rather than rejecting the
 # request. Junk values still raise.
 _OPENAI_EFFORT_ALIASES = {
-    alias: REASONING_EFFORT_LEVELS[0]
-    for alias in ("minimal", "none", "off", "disable", "disabled")
+    **{
+        alias: REASONING_EFFORT_LEVELS[0]
+        for alias in ("minimal", "none", "off", "disable", "disabled")
+    },
+    "max": REASONING_EFFORT_LEVELS[-1],
 }
 
 
@@ -74,8 +77,10 @@ class ResolvedQwen4Effort:
 def normalize_reasoning_effort(
     value: Any, *, default: str = REASONING_EFFORT_AUTO
 ) -> str:
-    effort = str(value or default).strip().lower()
-    effort = _OPENAI_EFFORT_ALIASES.get(effort, effort)
+    raw = str(value or default).strip().lower()
+    effort = _OPENAI_EFFORT_ALIASES.get(raw, raw)
+    if raw == "max":
+        _LOG.info("Mapped requested reasoning_effort 'max' to %r.", effort)
     if effort not in REASONING_EFFORT_CHOICES:
         raise ValueError(
             "reasoning_effort must be one of: " + ", ".join(REASONING_EFFORT_CHOICES)
