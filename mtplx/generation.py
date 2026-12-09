@@ -250,7 +250,7 @@ _CURRENT_PREFILL_CONTEXT_TOKENS: contextvars.ContextVar[int | None] = contextvar
 
 
 def current_prefill_context_tokens(default: int = 0) -> int:
-    """Context-local prefill prompt length (zero mutable ``os.environ`` writes; Astra H9).
+    """Context-local prefill prompt length (zero mutable ``os.environ`` writes).
 
     Checks (1) context-local ``_CURRENT_PREFILL_CONTEXT_TOKENS`` bound by
     ``generation.py``, (2) ``v3_scheduler.current_prefill_len()`` when running
@@ -2259,10 +2259,11 @@ def _with_inkling_attention_receipt(fn):
     @wraps(fn)
     def run(rt, *args, **kwargs):
         if getattr(rt, "backend_id", None) == "inkling2_loop":
+            from contextlib import nullcontext
             from .models.inkling.attention import observe_attention_request
             from .models.inkling.expert_fusion import observe_expert_request
             from .models.inkling.fast.decoder import observe_fast_request
-            from .models.inkling.head import observe_projection_routes
+            from .models.inkling.head import _request_projections, observe_projection_routes
 
             def fast(rt, *args, **kwargs):
                 return observe_fast_request(fn, rt, *args, **kwargs)
@@ -2278,12 +2279,19 @@ def _with_inkling_attention_receipt(fn):
             prior_override = current_prefill_chunk_override()
             width = rows(prompt_tokens) if callable(rows) else prior_override
             explicit_width = prior_override is not None and _PREFILL_CHUNK_SIZE_OVERRIDE_EXPLICIT.get()
+            active_projections = _request_projections.get()
+            proj_ctx = (
+                nullcontext(active_projections)
+                if active_projections is not None
+                else observe_projection_routes()
+            )
             with (
                 prefill_chunk_size_override(width, explicit=explicit_width),
-                observe_projection_routes() as projections,
+                proj_ctx as projections,
             ):
                 output = observe_expert_request(attended, rt, *args, **kwargs)
-                output.stats.inkling_projections = dict(projections)
+                if active_projections is None:
+                    output.stats.inkling_projections = dict(projections)
                 return output
         return fn(rt, *args, **kwargs)
 
@@ -21435,7 +21443,7 @@ def generate_mtpk(
                 continue
         # ---- MTPLX v3 4-Gram Prompt & Self-Copy Lookup Chain (ON BY DEFAULT, Law 2) ----
         # Proposes verified prompt/self-copy chains with ZERO GPU draft dispatches,
-        # preserving Astra B5 pre-draw strategy selection on greedy & sampled turns.
+        # preserving pre-draw strategy selection on greedy & sampled turns.
         if (
             _v3_lookup_active
             and _lookup_slot is not None

@@ -1131,7 +1131,7 @@ def test_family_settings_qsa_kv_int8_and_kill_switch_and_guards() -> None:
         "qwen4_moe", compute_mode="lossless", capabilities=(fs.TENSOR_UNIT_GPU,), env={}
     ) is False
 
-    # Fable R1 P1 invariant: sampled (T > 0) fused round keeps exact_verify(False) & row_stable_verify(False).
+    # Sampled-round invariant: T > 0 fused round keeps exact_verify(False) & row_stable_verify(False).
     sampled_src = inspect.getsource(
         sl.BlockDraftTargetAdapter._get_compiled_fused_round_sampled_program
     )

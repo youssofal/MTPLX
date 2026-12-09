@@ -1857,7 +1857,7 @@ def qsa_index_select(
 
 
 # ---------------------------------------------------------------------------
-# FP32 MLX Oracle & Discrete Top-K Block-Set Parity Verifier (Fable P1-3)
+# FP32 MLX Oracle & Discrete Top-K Block-Set Parity Verifier
 # ---------------------------------------------------------------------------
 
 
@@ -1917,7 +1917,7 @@ def qsa_block_set_parity(
     got_scores: mx.array | np.ndarray | None = None,
     ref_scores: mx.array | np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Compute discrete top-k selected block-set equality & Jaccard parity (Fable P1-3)."""
+    """Compute discrete top-k selected block-set equality & Jaccard parity."""
 
     g_ids = np.asarray(got_ids)
     g_val = np.asarray(got_valid, dtype=bool)

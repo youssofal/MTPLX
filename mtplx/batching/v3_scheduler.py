@@ -1,6 +1,6 @@
 """Unified Non-HOL Continuous Batching Scheduler (B = 1..16) for MTPLX v3.
 
-Implements Wave 2-6 deliverables addressing Astra H9 / B8 / A3 and Fable P2-4 / P2-5:
+Implements V3 continuous-batching scheduler with prefix isolation, bounded-scan admission, and device-scaled work budgets:
 - **Planner-priced lane cap (B = 1..16):** Derived from
   ``memory_plan.recommended_max_lanes(ram_gb, model_profile, context_len)`` and
   ``plan_unified_admission(...)`` so constrained Macs stay at ``B = 1`` while
@@ -91,7 +91,7 @@ from .prefix_waiter import (
 )
 from .state import RequestPhase, RequestPriority
 
-#: Hard linear-kernel microbatch row ceiling (M <= 64 class; Astra H9).
+#: Hard linear-kernel microbatch row ceiling (M <= 64 class).
 MAX_MICROBATCH_ROWS: int = 64
 #: Default minimum shared prefix length eligible for leader/follower coalescing.
 DEFAULT_MIN_COALESCE_PREFIX_TOKENS: int = 64
@@ -110,7 +110,7 @@ DEFAULT_ACTIVE_DECODE_PREFILL_CHUNK_TOKENS: int = 512
 
 @dataclass(frozen=True)
 class DeviceWorkProfile:
-    """Device-throughput-scaled command-buffer work budget (Fable P2-5, Astra H8).
+    """Device-throughput-scaled command-buffer work budget.
 
     Scales per-CB work units, prefill chunk width, and decode microbatch row
     limits with actual GPU core count, chip tier, and memory bandwidth so
@@ -407,7 +407,7 @@ class RoundContext:
 
     Replaces mutable process-wide ``MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS`` and
     guarantees S-Mode precision choices depend strictly on ``request_width``
-    (never on concurrent batch ``M = microbatch_rows``; Fable P1-7).
+    (never on concurrent batch ``M = microbatch_rows``).
     """
 
     slot_id: int
@@ -2028,7 +2028,7 @@ class V3ContinuousScheduler:
         return woke
 
     def _admit_waiting(self) -> bool:
-        """Non-HOL bounded-scan admission across the waiting queue (Astra H9)."""
+        """Non-HOL bounded-scan admission across the waiting queue."""
         admitted_any = False
         terminals: list[V3Slot] = []
         now = self.clock()
@@ -2611,7 +2611,7 @@ class V3ContinuousScheduler:
                 self.stats.record_ttft(slot.ttft_s or 0.0)
 
             # Never resurrect or requeue a slot that was cancelled / finalized while
-            # its prefill chunk (or tok0 callback) was executing (Astra C2 R2 P0 #1).
+            # its prefill chunk (or tok0 callback) was executing.
             if slot.is_terminal:
                 self._remove_from_phase_queues_locked(slot)
                 if (
@@ -2680,7 +2680,7 @@ class V3ContinuousScheduler:
                     slot.last_decode_s = ended
                     self._decode_ready.append(slot)
 
-        # Complete/cancel prefix leader strictly OUTSIDE self._lock (Astra H9).
+        # Complete/cancel prefix leader strictly OUTSIDE self._lock.
         if cancel_leader_ticket is not None:
             self.prefix_waiter.cancel_leader(
                 cancel_leader_ticket, reason="leader_cancelled"
@@ -3044,7 +3044,7 @@ class V3ContinuousScheduler:
             del self._finished[oldest]
 
     def _notify_terminals(self, slots: Sequence[V3Slot]) -> None:
-        """Deliver terminal futures & callbacks strictly outside scheduler locks (Astra H9)."""
+        """Deliver terminal futures & callbacks strictly outside scheduler locks."""
         for slot in slots:
             if slot.error is not None:
                 _detach_exception_traceback(slot.error)

@@ -447,7 +447,7 @@ def test_v3_qsa_index_exact_block_set_parity_gpu(
     S: int,
     force_simd: bool,
 ):
-    """Fable P1-3: Prove exact discrete top-k block-set equality (Jaccard == 1.0) vs FP32 MLX oracle."""
+    """Prove exact discrete top-k block-set equality (Jaccard == 1.0) vs FP32 MLX oracle."""
     mx.random.seed(505 + H * 31 + D + K + N)
     v3_qsa_index.reset_route_counters()
 
@@ -576,7 +576,7 @@ def test_v3_qsa_modes_and_heavy_relu_ties_gpu(topk_split_blocks: int):
 
 
 def test_segmented_ple_maxbuffer_revision_budget_and_multi_layer_isolation(tmp_path: Path):
-    """Astra H15: Prove maxBufferLength-safe segmentation, loud revision drift error, budget leases, and (layer_idx, shard_idx) isolation."""
+    """Prove maxBufferLength-safe segmentation, loud revision drift error, budget leases, and (layer_idx, shard_idx) isolation."""
     rng = np.random.default_rng(42)
     dim = 32
     rows_per_shard = 64

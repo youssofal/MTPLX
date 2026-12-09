@@ -144,11 +144,19 @@ def _detect_optional_drafter_family(
     if model_type:
         candidates.append(_normalize(model_type))
     config = _read_json_dict(pack_dir / "config.json") if pack_dir.is_dir() else None
+    num_hidden_layers: int | None = None
     if isinstance(config, dict):
         candidates.append(_normalize(config.get("model_type")))
         text_cfg = config.get("text_config")
         if isinstance(text_cfg, dict):
             candidates.append(_normalize(text_cfg.get("model_type")))
+            raw_layers = text_cfg.get("num_hidden_layers")
+        else:
+            raw_layers = None
+        if raw_layers is None:
+            raw_layers = config.get("num_hidden_layers")
+        if isinstance(raw_layers, int) and not isinstance(raw_layers, bool):
+            num_hidden_layers = raw_layers
     runtime = _read_json_dict(pack_dir / "mtplx_runtime.json") if pack_dir.is_dir() else None
     if isinstance(runtime, dict):
         candidates.append(_normalize(runtime.get("model_family")))
@@ -195,14 +203,17 @@ def _detect_optional_drafter_family(
         return None
 
     for cand in candidates:
-        if cand in {"qwen3_8", "qwen3_8_27b"}:
+        if cand == "qwen3_8_27b" and (num_hidden_layers is None or num_hidden_layers == 64):
+            return "qwen3_8"
+        if cand == "qwen3_8" and num_hidden_layers == 64:
             return "qwen3_8"
     for lower in lower_hints:
         if any(
             marker in lower
             for marker in ("qwen3.8-27b", "qwen3_8_27b", "qwen3.8_27b", "qwen38-27b", "qwen-3.8-27b")
         ):
-            return "qwen3_8"
+            if num_hidden_layers is None or num_hidden_layers == 64:
+                return "qwen3_8"
     return None
 
 

@@ -1,6 +1,6 @@
 """Immutable shared prefix checkpoints and copy-on-write (COW) private tails.
 
-Implements Contract C5 / Astra B8 prefix-sharing isolation for MTPLX v3:
+Implements Contract C5 prefix-sharing isolation for MTPLX v3:
 - Shared prefix pages are sealed read-only upon publication with SHA-256 content
   digests and reference-counted leases so active slots can never lose pages to
   eviction or mutate another slot's prefix state.

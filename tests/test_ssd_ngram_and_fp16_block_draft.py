@@ -1356,7 +1356,7 @@ def test_smode_tiered_rot_kv_adapter_trim_past_tail_and_demote_to_standard_kv_ca
 
 
 # ---------------------------------------------------------------------------
-# Astra Round 1 Regression Tests (Items 4, 7, 9, 10, 11)
+# SSD N-Gram and FP16 Block-Drafter Regression Tests
 # ---------------------------------------------------------------------------
 
 

@@ -1,7 +1,7 @@
 """Pure-CPU & offline Metal 3.1 regression tests for all 12 Round 2B findings (4 P0 + 8 P1).
 
 STRICTLY CPU-only (``MLX_DEFAULT_DEVICE=cpu``) + offline Metal 3.1 compiler
-(``xcrun -sdk macosx metal -std=metal3.1 -Wall -Werror``) — zero GPU execution,
+(``xcrun -sdk macosx metal -std=metal3.1 -Wall -Werror``), zero GPU execution,
 zero model loads.
 """
 

@@ -1228,7 +1228,7 @@ def test_pi_keep_window_strips_kept_mtplx_max_tokens_not_fresh_guess(tmp_path: P
 
 
 # ---------------------------------------------------------------------------
-# 8. Astra C2 Round-1 & Astra C1 Concurrency / Kernel / Pi Regressions
+# 8. Concurrency, Kernel, and Pi Regressions
 # ---------------------------------------------------------------------------
 
 
@@ -1722,7 +1722,7 @@ def test_pi_refresh_updates_managed_extension_and_live_vision_false_drops_image(
 
 
 def test_v3_prefill_windows_128k_qsa_mtp_history_and_alignment_gate(monkeypatch) -> None:
-    """Astra A1 Round-2 #4: 128K QSA V3 prefill forwards only the trailing 8,192
+    """128K QSA V3 prefill forwards only the trailing 8,192
     rows into the MTP draft head, and _mtp_cache_aligned_with_trunk accepts a
     legitimate windowed (131072, 8192) pair while still rejecting stale caches."""
     import mlx.core as mx
@@ -1841,7 +1841,7 @@ def test_v3_prefill_windows_128k_qsa_mtp_history_and_alignment_gate(monkeypatch)
 
 
 def test_cancel_after_prefill_releases_driver_kv_on_owner_thread_zero_leak() -> None:
-    """Astra C2 P0 #1: Cancelling a slot after prefill drains its KV/MTP cache via
+    """Cancelling a slot after prefill drains its KV/MTP cache via
     V3ContinuousScheduler._pending_slot_releases strictly on the GPU owner thread,
     leaving 0 retained slots and live_decoding_count == 0 (both solo and with a
     concurrent surviving slot)."""
@@ -1943,7 +1943,7 @@ def test_cancel_after_prefill_releases_driver_kv_on_owner_thread_zero_leak() -> 
 
 
 # ---------------------------------------------------------------------------
-# 9. Astra A1 R3 & C2 R2 Regression Tests
+# 9. Context-Windowing and Owner-Thread Release Regression Tests
 # ---------------------------------------------------------------------------
 
 
@@ -1951,7 +1951,7 @@ def test_cancel_after_prefill_releases_driver_kv_on_owner_thread_zero_leak() -> 
 def test_gpu_v3_128k_warm_restore_windows_mtp_history_and_preserves_exact_restore_mtp(
     monkeypatch,
 ) -> None:
-    """Astra A1 R3 P1:
+    """128K context-window boundary and MTP history alignment:
     (a) Crossing 128K from a banked 131,071-token prompt + 1 token windows the
         restored draft cache to <= 8,192 rows (never 131,071).
     (b) Starting from a windowed 128K prompt, 3 consecutive +1,024-token warm
@@ -2170,7 +2170,7 @@ def test_gpu_v3_128k_warm_restore_windows_mtp_history_and_preserves_exact_restor
 
 @gpu
 def test_gpu_cancelled_or_failed_tok0_releases_mlx_caches_via_gc_with_finished_populated() -> None:
-    """Astra C2 R2 P0 #2: Cancelling or failing inside the tok0 callback must NOT
+    """Cancelling or failing inside the tok0 callback must NOT
     pin MLX trunk (4) or MTP (1) caches via exc.__traceback__ inside sched._finished."""
     import gc
     import weakref
@@ -2267,7 +2267,7 @@ def test_gpu_cancelled_or_failed_tok0_releases_mlx_caches_via_gc_with_finished_p
 
 @gpu
 def test_gpu_shared_decode_b2_cancel_a_preserves_innocent_peer_b() -> None:
-    """Astra C2 R2 P1 #1: In a B=2 shared decode step, cancelling ONLY slot A
+    """In a B=2 shared decode step, cancelling ONLY slot A
     inside its first shared decode token callback must cancel A while innocent
     peer B completes normally with all expected tokens and cancel_event unset."""
     from mtplx.batching.state import RequestPhase
@@ -2355,7 +2355,7 @@ def test_gpu_shared_decode_b2_cancel_a_preserves_innocent_peer_b() -> None:
 
 
 def test_v3_shutdown_drains_slot_releases_on_model_scheduler_owner_thread() -> None:
-    """Astra C2 R2 P1 #2: Server lifespan shutdown (and adapter.shutdown) must
+    """Server lifespan shutdown (and adapter.shutdown) must
     drain V3 slot release hooks on the dedicated model_scheduler owner thread,
     NOT on the calling ASGI thread."""
     from fastapi.testclient import TestClient
@@ -2454,7 +2454,7 @@ def test_v3_shutdown_drains_slot_releases_on_model_scheduler_owner_thread() -> N
 
 
 def test_v3_shutdown_timeout_keeps_release_on_owner_thread_without_double_release() -> None:
-    """Astra C2 R3 P1 #5: If prefill is still running on the owner thread when
+    """If prefill is still running on the owner thread when
     shutdown(timeout_s=...) times out, shutdown must NOT run release hooks on the
     calling thread or double-release when prefill completes. The queued shutdown
     must drain on the owner thread before parking."""

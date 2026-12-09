@@ -104,6 +104,175 @@ def _flash_next_config() -> dict[str, Any]:
     }
 
 
+# Exact 58-key prequantized MTP sidecar header from local Qwen4-35B-A3B packs.
+_QWEN4_MOE_PREQUANT_MTP_KEYS: tuple[str, ...] = (
+    "mtp.fc_embedding.weight",
+    "mtp.fc_hidden.weight",
+    "mtp.hyper_connection_mixer.hc_norm.weight",
+    "mtp.hyper_connection_mixer.input_mix_weight_down.weight",
+    "mtp.hyper_connection_mixer.input_mix_weight_up.weight",
+    "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight",
+    "mtp.layers.0.attn_hyper_connection.hc_norm.weight",
+    "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight",
+    "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight",
+    "mtp.layers.0.mlp.gate.biases",
+    "mtp.layers.0.mlp.gate.scales",
+    "mtp.layers.0.mlp.gate.weight",
+    "mtp.layers.0.mlp.shared_expert.down_proj.biases",
+    "mtp.layers.0.mlp.shared_expert.down_proj.scales",
+    "mtp.layers.0.mlp.shared_expert.down_proj.weight",
+    "mtp.layers.0.mlp.shared_expert.gate_proj.biases",
+    "mtp.layers.0.mlp.shared_expert.gate_proj.scales",
+    "mtp.layers.0.mlp.shared_expert.gate_proj.weight",
+    "mtp.layers.0.mlp.shared_expert.up_proj.biases",
+    "mtp.layers.0.mlp.shared_expert.up_proj.scales",
+    "mtp.layers.0.mlp.shared_expert.up_proj.weight",
+    "mtp.layers.0.mlp.shared_expert_gate.biases",
+    "mtp.layers.0.mlp.shared_expert_gate.scales",
+    "mtp.layers.0.mlp.shared_expert_gate.weight",
+    "mtp.layers.0.mlp.switch_mlp.down_proj.biases",
+    "mtp.layers.0.mlp.switch_mlp.down_proj.scales",
+    "mtp.layers.0.mlp.switch_mlp.down_proj.weight",
+    "mtp.layers.0.mlp.switch_mlp.gate_proj.biases",
+    "mtp.layers.0.mlp.switch_mlp.gate_proj.scales",
+    "mtp.layers.0.mlp.switch_mlp.gate_proj.weight",
+    "mtp.layers.0.mlp.switch_mlp.up_proj.biases",
+    "mtp.layers.0.mlp.switch_mlp.up_proj.scales",
+    "mtp.layers.0.mlp.switch_mlp.up_proj.weight",
+    "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight",
+    "mtp.layers.0.mlp_hyper_connection.hc_norm.weight",
+    "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight",
+    "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight",
+    "mtp.layers.0.self_attn.indexer.index_qk_proj.biases",
+    "mtp.layers.0.self_attn.indexer.index_qk_proj.scales",
+    "mtp.layers.0.self_attn.indexer.index_qk_proj.weight",
+    "mtp.layers.0.self_attn.indexer.k_layernorm.weight",
+    "mtp.layers.0.self_attn.indexer.q_layernorm.weight",
+    "mtp.layers.0.self_attn.k_norm.weight",
+    "mtp.layers.0.self_attn.k_proj.biases",
+    "mtp.layers.0.self_attn.k_proj.scales",
+    "mtp.layers.0.self_attn.k_proj.weight",
+    "mtp.layers.0.self_attn.o_proj.biases",
+    "mtp.layers.0.self_attn.o_proj.scales",
+    "mtp.layers.0.self_attn.o_proj.weight",
+    "mtp.layers.0.self_attn.q_norm.weight",
+    "mtp.layers.0.self_attn.q_proj.biases",
+    "mtp.layers.0.self_attn.q_proj.scales",
+    "mtp.layers.0.self_attn.q_proj.weight",
+    "mtp.layers.0.self_attn.v_proj.biases",
+    "mtp.layers.0.self_attn.v_proj.scales",
+    "mtp.layers.0.self_attn.v_proj.weight",
+    "mtp.pre_fc_norm_embedding.weight",
+    "mtp.pre_fc_norm_hidden.weight",
+)
+
+
+def _qwen4_moe_config(*, dtype: str = "bfloat16") -> dict[str, Any]:
+    """Config copied from local Qwen4-35B-A3B-MTPLX pack config.json."""
+    return {
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "image_token_id": 248056,
+        "language_model_only": False,
+        "mlx_lm_extra_tensors": {
+            "mtp_file": "mtp.safetensors",
+            "ngram_file": "ngram-table.safetensors",
+        },
+        "model_type": "qwen4_moe",
+        "tie_word_embeddings": False,
+        "vision_config": {
+            "deepstack_visual_indexes": [],
+            "depth": 27,
+            "hidden_act": "gelu_pytorch_tanh",
+            "hidden_size": 1152,
+            "in_channels": 3,
+            "initializer_range": 0.02,
+            "intermediate_size": 4304,
+            "model_type": "qwen4_moe_vision",
+            "num_heads": 16,
+            "num_position_embeddings": 2304,
+            "out_hidden_size": 2048,
+            "patch_size": 16,
+            "spatial_merge_size": 2,
+            "temporal_patch_size": 2,
+        },
+        "text_config": {
+            "attention_bias": False,
+            "attention_dropout": 0.0,
+            "bos_token_id": 248044,
+            "dtype": dtype,
+            "eos_token_id": 248044,
+            "full_attention_interval": 4,
+            "hc_count": 4,
+            "hc_lowrank": 256,
+            "head_dim": 256,
+            "heads_per_ngram": 8,
+            "hidden_act": "silu",
+            "hidden_size": 2048,
+            "indexer_budget": 2048,
+            "indexer_compress_ratio": 4,
+            "indexer_head_dim": 128,
+            "indexer_kv_heads": 1,
+            "indexer_n_heads": 4,
+            "initializer_range": 0.02,
+            "layer_types": [
+                "linear_attention",
+                "linear_attention",
+                "linear_attention",
+                "full_attention",
+            ]
+            * 10,
+            "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 128,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "linear_value_head_dim": 128,
+            "make_ngram_vocab_size_divisible_by": 512,
+            "mamba_ssm_dtype": "float32",
+            "max_position_embeddings": 1048576,
+            "model_type": "qwen4_moe_text",
+            "moe_intermediate_size": 512,
+            "mtp": {
+                "hybrid": True,
+                "layer_types": ["full_attention"],
+                "mtp_use_hidden_state_from_layer": None,
+                "num_hidden_layers": 1,
+                "rope_theta": 10000000,
+            },
+            "mtp_num_hidden_layers": 1,
+            "mtp_use_dedicated_embeddings": False,
+            "ngram_sidecar": True,
+            "ngram_size": 3,
+            "ngram_vocab_size_base": 10000000,
+            "num_attention_heads": 16,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "num_hidden_layers": 40,
+            "num_key_value_heads": 2,
+            "output_gate_type": "sigmoid",
+            "output_router_logits": False,
+            "pad_token_id": None,
+            "partial_rotary_factor": 0.25,
+            "ple_conv_kernel_size": 4,
+            "ple_embed_dim": 2048,
+            "ple_layer_ids": [2],
+            "rms_norm_eps": 1e-06,
+            "rope_parameters": {
+                "mrope_interleaved": True,
+                "mrope_section": [11, 11, 10],
+                "partial_rotary_factor": 0.25,
+                "rope_theta": 10000000,
+                "rope_type": "default",
+            },
+            "router_aux_loss_coef": 0.001,
+            "shared_expert_intermediate_size": 512,
+            "split_ngram_parts": 128,
+            "tie_word_embeddings": False,
+            "use_cache": True,
+            "vocab_size": 248320,
+        },
+    }
+
+
 def _bonsai_config() -> dict[str, Any]:
     return {
         "model_type": "prism_hadamard_qwen35",
@@ -273,6 +442,44 @@ def _standard_spec(
 
 
 def _gemma4_pair_spec() -> _CatalogFixtureSpec:
+    target_cfg: dict[str, Any] = {
+        "architectures": ["Gemma4ForConditionalGeneration"],
+        "model_type": "gemma4",
+        "image_token_id": 258880,
+        "video_token_id": 258884,
+        "boi_token_id": 255999,
+        "eoi_token_id": 258882,
+        "vision_soft_tokens_per_image": 280,
+        "vision_config": {
+            "model_type": "gemma4_vision",
+            "hidden_size": 1152,
+            "intermediate_size": 4304,
+            "num_hidden_layers": 27,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 16,
+            "head_dim": 72,
+            "patch_size": 16,
+            "pooling_kernel_size": 3,
+            "position_embedding_size": 10240,
+            "standardize": True,
+            "use_clipped_linears": False,
+        },
+        "text_config": {
+            "model_type": "gemma4_text",
+            "hidden_size": 5376,
+            "num_hidden_layers": 60,
+            "hidden_size_per_layer_input": 0,
+            "enable_moe_block": False,
+        },
+    }
+    expected_vkeys, _ = artifacts._expected_vision_tower_keys(target_cfg)
+    sorted_vkeys = sorted(expected_vkeys)
+    target_weight_map: dict[str, str] = {
+        "model.layers.0.input_layernorm.weight": "model-00001-of-00002.safetensors",
+        "model.layers.1.input_layernorm.weight": "model-00002-of-00002.safetensors",
+    }
+    for vkey in sorted_vkeys:
+        target_weight_map[vkey] = "model-00001-of-00002.safetensors"
     return _CatalogFixtureSpec(
         remote_files=(
             "README.md",
@@ -286,6 +493,7 @@ def _gemma4_pair_spec() -> _CatalogFixtureSpec:
             "target/model-00001-of-00002.safetensors",
             "target/model-00002-of-00002.safetensors",
             "target/model.safetensors.index.json",
+            "target/processor_config.json",
             "target/tokenizer.json",
         ),
         json_blobs={
@@ -294,23 +502,8 @@ def _gemma4_pair_spec() -> _CatalogFixtureSpec:
                 "layout": {"target": "target", "assistant": "assistant"},
                 "variant": "optimized-speed",
             },
-            "target/config.json": {
-                "architectures": ["Gemma4ForConditionalGeneration"],
-                "model_type": "gemma4",
-                "text_config": {
-                    "model_type": "gemma4_text",
-                    "hidden_size": 5376,
-                    "num_hidden_layers": 60,
-                    "hidden_size_per_layer_input": 0,
-                    "enable_moe_block": False,
-                },
-            },
-            "target/model.safetensors.index.json": {
-                "weight_map": {
-                    "model.layers.0.input_layernorm.weight": "model-00001-of-00002.safetensors",
-                    "model.layers.1.input_layernorm.weight": "model-00002-of-00002.safetensors",
-                }
-            },
+            "target/config.json": target_cfg,
+            "target/model.safetensors.index.json": {"weight_map": target_weight_map},
             "assistant/config.json": {
                 "architectures": ["Gemma4AssistantForCausalLM"],
                 "model_type": "gemma4_assistant",
@@ -335,6 +528,12 @@ def _gemma4_pair_spec() -> _CatalogFixtureSpec:
             },
         },
         mtp_keys_by_file={},
+        vision_tensors_by_file={
+            "target/model-00001-of-00002.safetensors": tuple(
+                artifacts.TensorInfo(key=vkey, dtype="BF16", shape=(1,))
+                for vkey in sorted_vkeys
+            )
+        },
     )
 
 
@@ -414,6 +613,54 @@ def _build_all_catalog_fixtures() -> dict[str, _CatalogFixtureSpec]:
             config=_qwen3_next_config(),
             arch_id="qwen3-next-mtp",
             mtp_keys=qwen_all_prequant,
+            vision_dtype="F16",
+        ),
+        "qwen4-35b-a3b-bare-speed": _standard_spec(
+            config=_qwen4_moe_config(dtype="bfloat16"),
+            arch_id="qwen4-next",
+            mtp_keys=_QWEN4_MOE_PREQUANT_MTP_KEYS,
+            public_model_id="mtplx-qwen4-35b-a3b-bare-speed",
+            extra_files=("ngram-table.safetensors",),
+            vision_dtype="BF16",
+        ),
+        "qwen4-35b-a3b-optimized-speed": _standard_spec(
+            config=_qwen4_moe_config(dtype="bfloat16"),
+            arch_id="qwen4-next",
+            mtp_keys=_QWEN4_MOE_PREQUANT_MTP_KEYS,
+            public_model_id="mtplx-qwen4-35b-a3b-optimized-speed",
+            extra_files=("ngram-table.safetensors",),
+            vision_dtype="BF16",
+        ),
+        "qwen4-35b-a3b-optimized-quality": _standard_spec(
+            config=_qwen4_moe_config(dtype="bfloat16"),
+            arch_id="qwen4-next",
+            mtp_keys=_QWEN4_MOE_PREQUANT_MTP_KEYS,
+            public_model_id="mtplx-qwen4-35b-a3b-optimized-quality",
+            extra_files=("ngram-table.safetensors",),
+            vision_dtype="BF16",
+        ),
+        "qwen4-35b-a3b-bare-speed-fp16": _standard_spec(
+            config=_qwen4_moe_config(dtype="float16"),
+            arch_id="qwen4-next",
+            mtp_keys=_QWEN4_MOE_PREQUANT_MTP_KEYS,
+            public_model_id="mtplx-qwen4-35b-a3b-bare-speed-fp16",
+            extra_files=("ngram-table.safetensors",),
+            vision_dtype="F16",
+        ),
+        "qwen4-35b-a3b-optimized-speed-fp16": _standard_spec(
+            config=_qwen4_moe_config(dtype="float16"),
+            arch_id="qwen4-next",
+            mtp_keys=_QWEN4_MOE_PREQUANT_MTP_KEYS,
+            public_model_id="mtplx-qwen4-35b-a3b-optimized-speed-fp16",
+            extra_files=("ngram-table.safetensors",),
+            vision_dtype="F16",
+        ),
+        "qwen4-35b-a3b-optimized-quality-fp16": _standard_spec(
+            config=_qwen4_moe_config(dtype="float16"),
+            arch_id="qwen4-next",
+            mtp_keys=_QWEN4_MOE_PREQUANT_MTP_KEYS,
+            public_model_id="mtplx-qwen4-35b-a3b-optimized-quality-fp16",
+            extra_files=("ngram-table.safetensors",),
             vision_dtype="F16",
         ),
         "flash-next-bare-speed": _standard_spec(
@@ -740,6 +987,8 @@ def _materialize_local_pack(
     "pack_id",
     [
         "qwen38-27b-optimized-speed",
+        "qwen4-35b-a3b-optimized-speed",
+        "qwen4-35b-a3b-optimized-speed-fp16",
         "optimized-speed-v2",
         "qwen36-35b-a3b-optimized-speed",
         "flash-next-optimized-speed",
@@ -1522,7 +1771,7 @@ def test_r2_4_http_401_403_and_gated_repo_errors_never_pass_as_not_yet_published
 
 @pytest.mark.skipif(
     os.environ.get("MTPLX_LIVE_HF_CATALOG_TEST") != "1",
-    reason="Set MTPLX_LIVE_HF_CATALOG_TEST=1 to verify all 32 live Hugging Face repos",
+    reason=f"Set MTPLX_LIVE_HF_CATALOG_TEST=1 to verify all {len(OFFICIAL_CATALOG)} live Hugging Face repos",
 )
 def test_live_hf_official_catalog_preflight_passes() -> None:
     rows, failures = audit_catalog()

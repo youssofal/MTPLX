@@ -6,11 +6,11 @@ prefix (for example an agent swarm reading the same 32K repository prompt),
 strictly by ``(token_prefix_hash, execution_profile_digest,
 bank_schema_version, compute_mode, kv_layout)``.
 
-Design guarantees (Astra H9, B8, A3):
+Design guarantees (isolation, lock-free delivery, zero-budget refusal):
 - **Cross-mode / cross-schema isolation:** Lossless, S-Mode Standard, S-Mode
   Extreme, distinct KV layouts, legacy bank schemas, and identical tokens with
   different image pixels NEVER coalesce.
-- **Zero-budget clean refusal (Astra A3):** A follower (or leader) arriving
+- **Zero-budget clean refusal:** A follower (or leader) arriving
   with zero or insufficient remaining admission budget fails immediately with a
   structured ``PrefixWaitRefusal`` — it NEVER joins the waiter queue, NEVER
   holds a decode lane or KV reservation, and NEVER hangs. If a waiting
@@ -586,7 +586,7 @@ class MtplxPrefixWaiter:
                 self._leaders_started += 1
                 return leader_ticket
 
-            # Existing active flight: enforce zero/insufficient budget refusal for followers (Astra A3).
+            # Existing active flight: enforce zero/insufficient budget refusal for followers.
             if refusal is not None:
                 if refusal.reason == "zero_admission_budget":
                     self._zero_budget_refusals += 1
@@ -698,7 +698,7 @@ class MtplxPrefixWaiter:
                     )
                     continue
 
-                # Re-verify dynamic budget on wakeup (Astra A3: zero budget refuses cleanly).
+                # Re-verify dynamic budget on wakeup (zero budget refuses cleanly).
                 refusal = self._check_budget(
                     request_id=follower.request_id,
                     remaining_budget_bytes=None,
@@ -772,7 +772,7 @@ class MtplxPrefixWaiter:
                     )
                 )
 
-        # Deliver outcomes strictly outside self._lock (Astra H9).
+        # Deliver outcomes strictly outside self._lock.
         for follower, outcome in deliveries:
             if not follower._deliver(outcome):
                 outcome.release_lease()

@@ -1,6 +1,6 @@
 """MTPLX v3 Exact Tree & Chain Speculative Verifier (C2 -> C4 ABI).
 
-Fixes Astra B5 and implements founder-approved opt-in S-Mode Extreme relaxed
+Enforces unbiased pre-draw proposal selection and implements opt-in S-Mode Extreme relaxed
 speculative acceptance with exact per-round KL accounting:
 
 1. **Explicit Path-Row Commit (C4 ``DecisionCommitABI``):** Commits by per-slot
@@ -9,7 +9,7 @@ speculative acceptance with exact per-round KL accounting:
    ``accepted_draft_count``, ``bonus_token_id``, ``pending_input_token_id``,
    ``rng_draw_advance``, ``rng_position_after``, ``stop_reason``, and atomic
    leaf publication epochs.
-2. **Unbiased Proposal Selection Rule (Astra B5):** Proposal strategy
+2. **Unbiased Proposal Selection Rule:** Proposal strategy
    (``ProposalSource``: ``MTP_CHAIN``, ``MTP_TREE``, ``LOOKUP_COPY``,
    ``BLOCK_DRAFT``) must be selected *before* drawing stochastic proposals
    (``selected_before_draw=True``). Post-hoc selection (e.g. picking the
@@ -95,7 +95,7 @@ def normalize_proposal_source(source: ProposalSource | str | int) -> ProposalSou
 
 @dataclass(frozen=True)
 class ProposalStrategyPlan:
-    """Pre-draw proposal strategy selection (enforces Astra B5 unbiased law)."""
+    """Pre-draw proposal strategy selection (enforces unbiased speculative law)."""
 
     source: ProposalSource
     selected_before_draw: bool = True
@@ -124,7 +124,7 @@ def select_proposal_strategy(
     """Choose the speculative proposal strategy strictly *before* drawing proposals.
 
     Deterministic policy selection without inspecting any stochastic draw output,
-    satisfying the Astra B5 unbiased conditional-law precondition.
+    satisfying the unbiased conditional-law precondition.
     """
     width = min(max(1, int(max_width)), MAX_PATH_ROWS)
     if preferred_source is not None:
@@ -758,11 +758,11 @@ class V3SpeculativeVerifier:
         Returns ``V3VerifyResult`` containing both ``DecisionCommit`` and the exact
         192-byte ``DecisionCommitABI`` C4 struct plus the exact KL receipt.
         """
-        # Hard enforcement of Astra B5 & Founder T4 policy gates.
+        # Hard enforcement of pre-draw proposal law and S-Mode Extreme policy gates.
         self.relaxed_policy.validate(self.compute_mode)
         if not tree.selected_before_draw and self.compute_mode != ComputeMode.SMODE_EXTREME:
             raise ProposalLawViolationError(
-                "Astra B5 violation: proposal strategy must be selected before drawing "
+                "Proposal law violation: proposal strategy must be selected before drawing "
                 "stochastic proposals in LOSSLESS and SMODE_STANDARD"
             )
 
@@ -1332,7 +1332,7 @@ def commit_state_by_path(
     """Gather exact committed rows ``path_row_indices[0..path_len]`` from verify state.
 
     Works identically on both Python ``DecisionCommit`` and binary ``DecisionCommitABI``
-    (never slices ``[:keep]`` using a bare scalar count, preventing Astra B5 sibling
+    (never slices ``[:keep]`` using a bare scalar count, preventing sibling-row
     corruption).
     """
     if isinstance(commit, DecisionCommitABI):

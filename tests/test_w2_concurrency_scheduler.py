@@ -10,10 +10,10 @@ Exercises:
 - Per-slot / context-local ``RoundContext`` eliminating process-wide env-var hazards
   and guaranteeing S-Mode precision depends strictly on request-local ``request_width``.
 - ``mtplx_prefix_waiter`` coalescing, leader-cancel follower promotion (incl. chained
-  cancellations), follower cancellation, and Astra A3 zero-budget clean refusal.
+  cancellations), follower cancellation, and zero-budget clean refusal.
 - Immutable shared prefix checkpoints + COW private tails + refcounted lease pinning
   + cross-mode (lossless vs smode_std vs smode_extreme), cross-schema, and
-  same-token-different-image non-coalescing (Astra B8).
+  same-token-different-image non-coalescing.
 - Self-contained W2-8 ``V3ServerSchedulerAdapter`` + ``StreamHub`` non-HOL regression.
 """
 
@@ -1027,7 +1027,7 @@ def test_zero_budget_follower_clean_refusal_never_hangs():
     profile = _sample_qwen_profile()
     key = PrefixWaitKey.from_execution_profile(profile, list(range(512)))
 
-    # 1. Direct zero-budget follower refusal on acquire() (Astra A3)
+    # 1. Direct zero-budget follower refusal on acquire()
     leader = waiter.acquire(key, request_id="L1", remaining_budget_bytes=4096)
     assert leader.role == PrefixWaitRole.LEADER
 
@@ -1998,7 +1998,7 @@ def test_serialized_dense_smode_profile_to_dict_respects_64k_fence_qwen38_27b(mo
 
 
 def test_cancel_during_final_prefill_callback_never_stalls_subsequent_request():
-    """Astra C2 R2 P0 #1: Cancelling slot A inside its final prefill callback
+    """Cancelling slot A inside its final prefill callback
     must never requeue A onto _decode_ready or stall a subsequent request B past
     max_decode_pause_s."""
 
@@ -2089,7 +2089,7 @@ def test_cancel_during_final_prefill_callback_never_stalls_subsequent_request():
 
 
 def test_decode_microbatch_single_slot_cancel_exception_never_fails_innocent_peer():
-    """Astra C2 R2 P1 #1 (scheduler defense in depth): If decode_microbatch raises
+    """Scheduler defense in depth: If decode_microbatch raises
     a per-slot cancellation error when only slot A is cancelled, slot A ends
     CANCELLED while uncancelled peer B continues and finishes cleanly."""
 

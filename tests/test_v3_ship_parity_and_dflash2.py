@@ -577,10 +577,25 @@ def test_b3_drafter_memory_exclusion_resident_pricing_planner_replay_and_gating(
     }
     assert memory_plan.block_drafter_memory_bytes(q27_cfg, active=True) == int(1.25 * gib)
 
-    # Synthetic BF16 safetensors header representing 3.58 GiB linear weights -> 4-bit ~1.01 GiB + 64 MiB ring.
+    # Synthetic BF16 safetensors header using real DFlash2DraftModel config fields
+    # (all three drafters declare architectures=["DFlash2DraftModel"]; Qwen families
+    # must stay 4-bit while Inkling stays 8-bit).
     bf16_dir = tmp_path / "q27_bf16_drafter"
     bf16_dir.mkdir()
-    (bf16_dir / "config.json").write_text(json.dumps({"hidden_size": 5120}), encoding="utf-8")
+    (bf16_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["DFlash2DraftModel"],
+                "model_type": "qwen3",
+                "hidden_size": 5120,
+                "num_hidden_layers": 5,
+                "block_size": 8,
+                "torch_dtype": "bfloat16",
+                "dtype": "bfloat16",
+            }
+        ),
+        encoding="utf-8",
+    )
     # 5 layers x [5120, 17408] x 3 proj + fc [5120, 25600] ~ 1.47B params = 2.94 GiB BF16
     hdr = {
         "fc.weight": {"dtype": "BF16", "shape": [5120, 25600], "data_offsets": [0, 5120 * 25600 * 2]},
@@ -593,15 +608,24 @@ def test_b3_drafter_memory_exclusion_resident_pricing_planner_replay_and_gating(
     hdr_bytes = json.dumps(hdr).encode("utf-8")
     (bf16_dir / "model.safetensors").write_bytes(struct.pack("<Q", len(hdr_bytes)) + hdr_bytes)
     monkeypatch.delenv("MTPLX_BLOCK_DRAFTER_BITS", raising=False)
+    monkeypatch.delenv("MTPLX_INKLING_DFLASH2_BITS", raising=False)
     est_27b = memory_plan.block_drafter_memory_bytes(q27_cfg, drafter_path=bf16_dir, active=True)
     raw_27b = (5120 * 25600 + 17408 * 5120) * 2
     assert est_27b < raw_27b // 2, f"Expected 4-bit estimate << BF16 raw bytes, got {est_27b} vs {raw_27b}"
+    est_q4 = memory_plan.block_drafter_memory_bytes(
+        {"model_type": "qwen4_moe"}, drafter_path=bf16_dir, active=True
+    )
+    assert est_q4 == est_27b
+    est_inkling = memory_plan.block_drafter_memory_bytes(
+        {"model_type": "inkling2_loop"}, drafter_path=bf16_dir, active=True
+    )
+    assert est_inkling > est_27b and est_inkling > raw_27b // 2
     # Loaded resident bytes override folder estimate directly.
     assert memory_plan.block_drafter_memory_bytes(
         q27_cfg, drafter_path=bf16_dir, loaded_weights_bytes=500_000_000, active=True
     ) == 500_000_000 + memory_plan.BLOCK_DRAFTER_RING_KV_BYTES
 
-    # 3. Planner replay matching Fable YoYo's exact four target windows (local packs if present).
+    # 3. Planner replay matching exact target context windows across 36/48/64 GB Macs (local packs if present).
     home_models = Path.home() / ".mtplx" / "models"
     q_bare = home_models / "Youssofal--Qwen4-35B-A3B-MTPLX-Bare-Speed"
     q_opts = home_models / "Youssofal--Qwen4-35B-A3B-MTPLX-Optimized-Speed"
@@ -824,10 +848,28 @@ def test_p2_qwen38_heuristic_health_hint_simd_tag_and_verify_declines(
         json.dumps({"model_type": "qwen3_5", "text_config": {"model_type": "qwen3_5_text", "num_hidden_layers": 64, "mtp_num_hidden_layers": 1}}),
         encoding="utf-8",
     )
+    q38_9b = tmp_path / "Youssofal--Qwen3.8-9B-MTPLX-Optimized-Speed"
+    q38_9b.mkdir()
+    (q38_9b / "config.json").write_text(
+        json.dumps({"model_type": "qwen3_5", "text_config": {"model_type": "qwen3_5_text", "num_hidden_layers": 32, "mtp_num_hidden_layers": 1}}),
+        encoding="utf-8",
+    )
+    (q38_9b / "mtplx_runtime.json").write_text(json.dumps({"model_family": "qwen3_8"}), encoding="utf-8")
+    flash_labeled = tmp_path / "Youssofal--Qwen3.8-Flash-Next-MTPLX-Bare-Speed"
+    flash_labeled.mkdir()
+    (flash_labeled / "config.json").write_text(
+        json.dumps({"model_type": "qwen4_exp", "text_config": {"model_type": "qwen4_exp_text", "num_hidden_layers": 48}}),
+        encoding="utf-8",
+    )
+    (flash_labeled / "mtplx_runtime.json").write_text(json.dumps({"model_family": "qwen3_8"}), encoding="utf-8")
     assert model_updates._detect_optional_drafter_family(q36) is None
     assert serve_loop._block_drafter_family_for_model_dir(q36) is None
     assert model_updates._detect_optional_drafter_family(bonsai) is None
     assert serve_loop._block_drafter_family_for_model_dir(bonsai) is None
+    assert model_updates._detect_optional_drafter_family(q38_9b) is None
+    assert serve_loop._block_drafter_family_for_model_dir(q38_9b) is None
+    assert model_updates._detect_optional_drafter_family(flash_labeled) is None
+    assert serve_loop._block_drafter_family_for_model_dir(flash_labeled) is None
     assert model_updates._detect_optional_drafter_family(q38) == "qwen3_8"
     assert serve_loop._block_drafter_family_for_model_dir(q38) == "qwen3_8"
 
@@ -909,3 +951,64 @@ def test_p2_qwen38_heuristic_health_hint_simd_tag_and_verify_declines(
     adapter.block_size = 999
     adapter._setup_compiled_verify(reserve_tokens=64)
     assert adapter.verify_decline_reasons["block_draft_verify_qwen4_verify_width_exceeds_route_max"] == 1
+
+
+def test_n3_nested_inkling_projection_receipt_reuses_outer_scope() -> None:
+    """N3: Nested Inkling receipt wrappers (generate_mtpk -> generate_ar) preserve inkling_projections."""
+    from mtplx.models.inkling.head import note_route
+
+    @gen._with_inkling_attention_receipt
+    def inner_ar(rt, prompt_ids):
+        note_route("projection", "selected")
+        note_route("projection", "probe_no_fit")
+        return SimpleNamespace(stats=SimpleNamespace())
+
+    @gen._with_inkling_attention_receipt
+    def outer_mtpk(rt, prompt_ids):
+        return inner_ar(rt, prompt_ids)
+
+    fake_rt = SimpleNamespace(
+        backend_id="inkling2_loop",
+        model_path=Path("/nonexistent"),
+        model=SimpleNamespace(layers=[]),
+    )
+    out = outer_mtpk(fake_rt, [1, 2, 3])
+    assert out.stats.inkling_projections == {"panel": 1, "probe_no_fit": 1}
+
+
+def test_n4_mtp_prewarm_skips_using_default_lossless_block_drafter_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N4: _prewarm_qwen4_draft_for_state skips via _is_default_lossless_block_drafter_state even when family label is 'qwen4'."""
+    from mtplx.server import openai as srv
+
+    pack = tmp_path / "Youssofal--Qwen4-35B-A3B-MTPLX-Optimized-Speed"
+    pack.mkdir()
+    (pack / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}), encoding="utf-8")
+    drafter = pack / "block_drafter"
+    drafter.mkdir()
+    (drafter / "config.json").write_text(json.dumps({"architectures": ["DFlash2DraftModel"]}), encoding="utf-8")
+    (drafter / "model.safetensors").write_bytes(b"placeholder")
+
+    runtime = SimpleNamespace(
+        mtp_enabled=True,
+        model_path=pack,
+        config={"model_type": "qwen4_moe"},
+        block_drafter=None,
+        dflash2=None,
+        dflash2_status=None,
+        _mtplx_block_drafter_cache=None,
+    )
+    state = SimpleNamespace(
+        runtime=runtime,
+        args=SimpleNamespace(generation_mode="mtp", speculation="auto"),
+        model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed",
+        block_drafter_active=False,
+        memory_budget_bytes=64 * memory_plan.GIB,
+    )
+    monkeypatch.setattr(srv, "_model_family_for_state", lambda _s: "qwen4")
+    monkeypatch.setattr(nax_detect, "nax_available", lambda: True)
+    monkeypatch.setattr(serve_loop, "is_block_drafter_disabled_by_env", lambda: False)
+    monkeypatch.setattr(serve_loop, "resolve_block_drafter_path", lambda _p: drafter)
+    result = srv._prewarm_qwen4_draft_for_state(state)
+    assert result == {"ran": False, "reason": "block_drafter_active"}

@@ -225,6 +225,51 @@ final class V3FirstRunTests: XCTestCase {
         XCTAssertTrue(state.sawTerminalEvent)
     }
 
+    /// A resumed pack carries a non-zero `displayBaseBytes` for its own bytes,
+    /// and the optional drafter phase that follows must NEVER add that resume
+    /// base a second time on either `downloaded_bytes` or `size_bytes` lines.
+    func testResumedPackDoesNotDoubleCountDisplayBaseBytesDuringDrafterPhase() throws {
+        let pack = URL(fileURLWithPath: "/models/Youssofal--Qwen4-35B-A3B-MTPLX-Optimized-Speed")
+        let drafter = pack.appendingPathComponent("block_drafter").path
+        let state = DownloadProgressJSONState(displayBaseBytes: 400)
+
+        let packEvents = events([
+            #"{"event":"resume","path":"\#(pack.path)","downloaded_bytes":0,"total_bytes":1000}"#,
+            #"{"event":"progress","path":"\#(pack.path)","downloaded_bytes":600,"total_bytes":1000,"rate_bps":4096}"#,
+            #"{"event":"complete","path":"\#(pack.path)","downloaded_bytes":600,"total_bytes":1000}"#,
+        ], destination: pack, state: state)
+        XCTAssertEqual(completions(packEvents), [])
+        XCTAssertEqual(state.heldCompletion?.bytes, 1000)
+
+        let drafterEvents = events([
+            #"{"event":"start","path":"\#(drafter)","repo_id":"owner/drafter","size_bytes":0,"total_bytes":200}"#,
+            #"{"event":"progress","path":"\#(drafter)","downloaded_bytes":50,"total_bytes":200,"rate_bps":2048}"#,
+            #"{"event":"progress","path":"\#(drafter)","size_bytes":120,"total_bytes":200,"rate_bps":2048}"#,
+            #"{"event":"complete","path":"\#(drafter)","size_bytes":200,"total_bytes":200}"#,
+        ], destination: pack, state: state)
+        XCTAssertEqual(drafterEvents.count, 2)
+        guard case .progress(let bytes1, let total1, _, let eta1) = drafterEvents[0] else {
+            return XCTFail("expected progress, got \(drafterEvents)")
+        }
+        XCTAssertEqual(bytes1, 1050)
+        XCTAssertEqual(total1, 1200)
+        XCTAssertEqual(try XCTUnwrap(eta1), 150.0 / 2048.0, accuracy: 0.001)
+
+        guard case .progress(let bytes2, let total2, _, let eta2) = drafterEvents[1] else {
+            return XCTFail("expected progress, got \(drafterEvents)")
+        }
+        XCTAssertEqual(bytes2, 1120)
+        XCTAssertEqual(total2, 1200)
+        XCTAssertEqual(try XCTUnwrap(eta2), 80.0 / 2048.0, accuracy: 0.001)
+
+        let end = events(
+            [#"{"event":"result","path":"\#(pack.path)","repo_id":"Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed"}"#],
+            destination: pack, state: state
+        )
+        XCTAssertEqual(completions(end), ["1000 \(pack.path)"])
+        XCTAssertTrue(state.sawTerminalEvent)
+    }
+
     /// A pack with no drafter, an update and a drafter install all end the
     /// same way: `complete`, then `result`.
     func testAPackWithoutADrafterCompletesOnItsResult() throws {

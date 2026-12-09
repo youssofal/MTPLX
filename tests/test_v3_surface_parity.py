@@ -777,6 +777,8 @@ def test_qwen4_effort_ladder_client_and_server_parity(monkeypatch: pytest.Monkey
     assert "medium" in str(codex_metrics.get("reasoning_effort_note") or "")
 
     # Policy fingerprint separates efforts AND preserves `;`-delimited qsa_pooled_index=v2.
+    # Trunk KV fingerprint ends with `::effort=<eff>`, while `_policy_fingerprint`
+    # appends `mtp_history_policy=...;draft_head=...` after the trunk component.
     monkeypatch.setattr(srv, "_model_family_for_state", lambda _s: "qwen4_exp")
     fp_high = srv._policy_fingerprint(state, thinking_enabled=True, reasoning_effort="high")
     fp_med = srv._policy_fingerprint(state, thinking_enabled=True, reasoning_effort="medium")
@@ -784,7 +786,11 @@ def test_qwen4_effort_ladder_client_and_server_parity(monkeypatch: pytest.Monkey
     assert fp_high == fp_med
     assert fp_high != fp_low
     assert "qsa_pooled_index=v2" in fp_high.split(";")
-    assert fp_high.endswith("::effort=high")
+    assert "qwen4::effort=high" in fp_high.split(";")
+    assert "qwen4::effort=low" in fp_low.split(";")
+    assert srv._trunk_kv_policy_fingerprint(
+        state, thinking_enabled=True, reasoning_effort="high"
+    ).endswith("::effort=high")
 
 
 def test_flash_next_qwen3_codec_keeps_xhigh_default_distinct_from_qwen4() -> None:

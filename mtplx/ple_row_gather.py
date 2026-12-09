@@ -2199,7 +2199,7 @@ def estimate_kv_reservation_bytes(model_dir, context_tokens: int) -> tuple[int, 
 
 # ---------------------------------------------------------------------------
 # V3 Segmented, maxBufferLength-safe, file-revision-checked PLE storage &
-# per-table memory budget leases (Astra H15)
+# per-table memory budget leases
 # ---------------------------------------------------------------------------
 
 #: Default ceiling per mapped segment (2 GiB). Automatically clamped against

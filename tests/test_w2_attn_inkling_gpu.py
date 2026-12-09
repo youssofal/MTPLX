@@ -13,7 +13,7 @@ Covers:
 2. Dense causal attention integration (``mtplx.kernels.dense_causal_attention``):
    - ``read_v3_paged``, ``read_dense_v3``, ``verify_v3_dense_parity``, ``prepare_v3_paged``,
      trace/read V3 path, Class-C probe, and route counters.
-3. Inkling-2-Mini Strike 2E & toggleable kernel suite (Astra P2-4):
+3. Inkling-2-Mini Strike 2E & toggleable kernel suite:
    - Strike 2E / 21-row relative attention (63 -> 64 packed NAX, W=8 bit-exact vs W8 B1
      oracle, W=21/32 sliding-wrap + global + tree + child-relative positions + 16K-code).
    - ``draft_ring`` split/wrap + ragged multi-slot updates & child-relative ring attention
@@ -301,7 +301,7 @@ def test_dense_causal_attention_v3_integration_parity_and_route_counters(monkeyp
 
 
 # ---------------------------------------------------------------------------
-# 3. Inkling-2-Mini Strike 2E & Toggleable Kernel Suite (Astra P2-4)
+# 3. Inkling-2-Mini Strike 2E & Toggleable Kernel Suite
 # ---------------------------------------------------------------------------
 
 

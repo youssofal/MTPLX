@@ -199,7 +199,7 @@ def _make_minimal_pack(root: Path, name: str = "owner--pack") -> Path:
 
 
 # ---------------------------------------------------------------------------
-# 1. Astra P1-4: Resilient per-shard retry & resume
+# 1. Resilient per-shard retry & resume
 # ---------------------------------------------------------------------------
 
 
@@ -489,7 +489,7 @@ def test_p1_4_cancel_event_aborts_during_backoff_and_cli_emits_diagnostics(
 
 
 # ---------------------------------------------------------------------------
-# 2. Astra P1-5: Atomic sidecar/model updates & transfer marker discipline
+# 2. Atomic sidecar/model updates & transfer marker discipline
 # ---------------------------------------------------------------------------
 
 
@@ -658,7 +658,7 @@ def test_p1_5_same_size_rollback_scrubs_stale_transfer_marker(
 
 
 # ---------------------------------------------------------------------------
-# 3. Astra P1-6: Required-component validation before reporting current
+# 3. Required-component validation before reporting current
 # ---------------------------------------------------------------------------
 
 
@@ -775,7 +775,7 @@ def test_p1_6_models_auto_update_includes_repair_needed(
 
 
 # ---------------------------------------------------------------------------
-# 4. Astra P0-1: Inkling DFlash2 load gate + optional drafter delta install
+# 4. Inkling DFlash2 load gate + optional drafter delta install
 # ---------------------------------------------------------------------------
 
 
@@ -1024,7 +1024,7 @@ def test_p0_1_optional_drafter_status_and_delta_install_cli(
 
 
 # ---------------------------------------------------------------------------
-# 5. Astra P0-2: Wrong-model / wrong-compute-mode occupied-port guard
+# 5. Wrong-model / wrong-compute-mode occupied-port guard
 # ---------------------------------------------------------------------------
 
 
@@ -1180,7 +1180,7 @@ def test_p0_2_terminal_attach_guard_refuses_compute_mode_mismatch(
 
 
 # ---------------------------------------------------------------------------
-# 6. Astra P1-11: CLI plan, JSON output hygiene, help, and default_models
+# 6. CLI plan, JSON output hygiene, help, and default_models
 # ---------------------------------------------------------------------------
 
 

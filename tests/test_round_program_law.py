@@ -7,7 +7,7 @@ draws a rejected draft's residual with ``sample_from_distribution`` and the
 bonus with ``batch.sample``, each from the request's generator. The round
 program draws the same uniforms up front and must reach the same accepted
 count and next anchor from them, for every row: the doubles, not only the
-law. Fable round 1 asked for this beyond two seeds of 96 tokens, with q = 0
+law. Covers cases beyond two seeds of 96 tokens, including q = 0
 against p > 0 and an all-zero residual among the rows.
 """
 

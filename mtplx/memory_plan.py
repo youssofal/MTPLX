@@ -189,7 +189,7 @@ KV_MODE_BYTE_FACTOR: dict[str, float] = {
     "rot_k5v4": COMPUTE_MODE_KV_FACTOR["smode_extreme"],
 }
 
-# Safe OS/driver headroom floors for physical admission (Astra B6):
+# Safe OS/driver headroom floors for physical admission:
 # NEVER compute ceiling as ``total_ram - total_ram / 16`` (which leaves only
 # 1 GiB on a 16 GiB Mac or 0.5 GiB on an 8 GiB Mac).
 OS_HEADROOM_FLOOR_8G_BYTES = 2 * GIB
@@ -200,9 +200,8 @@ OS_HEADROOM_FLOOR_32G_BYTES = 4 * GIB
 DEFAULT_KV_PAGE_SIZE_TOKENS = 256
 MAX_CONCURRENT_LANES = 16
 
-# Per-model_type explicit defaults for Qwen4 / Qwen4-MoE / Flash-Next
-# (Fable P0-7 Trap 15, Astra B1/B6). HF ``save_pretrained`` omits fields equal
-# to class defaults; pricing QSA without these defaults would omit both
+# Per-model_type explicit defaults for Qwen4 / Qwen4-MoE / Flash-Next.
+# HF ``save_pretrained`` omits fields equal to class defaults; pricing QSA without these defaults would omit both
 # indexer aux state and QSA prefill transients on released Qwen4 checkpoints.
 _QWEN4_FAMILY_DEFAULTS: dict[str, dict[str, Any]] = {
     "qwen4_exp": {
@@ -651,7 +650,7 @@ def qsa_aux_bytes_per_token_from_config(
     (idx_dim x fp32 / ratio). In S-Mode (``smode_std`` / ``smode_extreme``),
     the pooled-key mirror compresses to rotated INT8 + per-32 FP16 scale and
     MTP-head KV scales with the S-Mode KV mode (``rot_int8`` / ``rot_k5v4``).
-    Charges MTP-head QSA/KV ONLY when an MTP head is active (Astra B6).
+    Charges MTP-head QSA/KV ONLY when an MTP head is active.
     Zero for non-QSA families.
     """
     geo = _qsa_geometry(config)
@@ -724,7 +723,7 @@ def qsa_prefill_transient_bytes_per_token_from_config(
     by ``indexer_n_heads / ratio`` so Qwen4 Dense's 16-head indexer prices
     its larger score matrix while Flash-Next / Qwen4 MoE (``H=4, ratio=4``)
     reproduce ``QSA_INDEXER_TRANSIENT_BYTES_PER_ELEM = 12.75`` identically.
-    NEVER non-zero for dense or non-QSA models (Astra B6).
+    NEVER non-zero for dense or non-QSA models.
     """
     geo = _qsa_geometry(config)
     if geo is None:
@@ -905,10 +904,7 @@ def _estimate_drafter_dir_resident_bytes(
     if cfg.get("quantization") or cfg.get("quantization_config"):
         return raw_total
 
-    is_inkling = family.startswith("inkling") or (
-        isinstance(cfg.get("architectures"), list)
-        and "DFlash2DraftModel" in cfg["architectures"]
-    )
+    is_inkling = family.startswith("inkling")
     env_bits_raw = (
         os.environ.get("MTPLX_INKLING_DFLASH2_BITS")
         if is_inkling
@@ -1016,7 +1012,7 @@ def block_drafter_memory_bytes(
 def os_headroom_floor_bytes(
     total_ram_bytes: int, *, headless_max: bool = False
 ) -> int:
-    """Minimum OS/driver headroom kept outside the physical admission ceiling (Astra B6).
+    """Minimum OS/driver headroom kept outside the physical admission ceiling.
 
     Guarantees small Macs are never starved (NEVER ``total - total/16`` leaving
     only 1 GiB on 16 GiB):
@@ -1125,7 +1121,7 @@ def family_transient_peak_bytes(
     fused_qsa_sparse_flash: bool = False,
     sparse_crossover_tokens: int | None = None,
 ) -> int:
-    """Actual per-family kernel transient peak (Astra B6).
+    """Actual per-family kernel transient peak.
 
     * Dense / non-QSA models: bounded chunk-width activations + split-attention
       partials + runtime workspace, NEVER charged QSA's per-context coefficient.

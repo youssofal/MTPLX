@@ -1004,7 +1004,7 @@ def test_governor_reasserts_manual_fan_hold_periodically():
 
 
 # ---------------------------------------------------------------------------
-# 7B. Astra C2 Round-1 & Astra C1 Safety / Crash-Recovery / Zero-Subprocess Fixes
+# 7B. Safety, Crash-Recovery, and Zero-Subprocess Fixes
 # ---------------------------------------------------------------------------
 
 
@@ -1198,7 +1198,7 @@ def test_governor_live_set_pin_max_fans_during_balanced_overdrive():
 def test_overdrive_refuses_high_power_mode_when_fan_ack_succeeds_but_tachometer_reads_zero_rpm(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ):
-    """Astra C2 R2 P1 #4a: Daemon fan ACK alone MUST NOT enable High Power Mode
+    """Daemon fan ACK alone MUST NOT enable High Power Mode
     when live tachometer telemetry reports 0 RPM; RPM verification MUST run
     and pmset MUST NEVER be called until tachometer confirms spinning fans."""
     pmset_writes: list[list[str]] = []
@@ -1279,7 +1279,7 @@ def test_overdrive_refuses_high_power_mode_when_fan_ack_succeeds_but_tachometer_
 def test_overdrive_refuses_pmset_write_when_recovery_journal_unwritable(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ):
-    """Astra C2 R2 P1 #4b: Recovery journal persistence is strictly fail-closed.
+    """Recovery journal persistence is strictly fail-closed.
     If persisting/fsyncing the backup fails (unwritable parent or OSError),
     pmset MUST NEVER be called and a clean error MUST be surfaced."""
     pmset_writes: list[list[str]] = []

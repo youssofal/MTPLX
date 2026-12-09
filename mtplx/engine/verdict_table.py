@@ -62,7 +62,7 @@ _KEY_FIELDS = (
     "profile_sig",
 )
 
-# Valid exactness classes (P1-13 / Astra P2-1)
+# Valid exactness classes
 EXACTNESS_CLASS_A = "class_a_bitwise"
 EXACTNESS_CLASS_B = "class_b_ulp_bounded"
 EXACTNESS_CLASS_C = "class_c_lossy"

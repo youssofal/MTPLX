@@ -1182,7 +1182,7 @@ def test_qwen4_35b_a3b_catalog_and_turbo_defaults_parity():
 
 
 # ---------------------------------------------------------------------------
-# 6. Astra C2 Round-1 & Astra C1 Regression Tests
+# 6. Harness and Tooling Regression Tests
 # ---------------------------------------------------------------------------
 
 
@@ -1642,14 +1642,14 @@ def test_cli_ipv6_url_bracketing_and_bare_local_qwen4_pack_row_identity(
 
 
 # ---------------------------------------------------------------------------
-# 7. Astra C2 R2 Regressions: Reasoning Image Keying/Perf & Codex /v1/responses
+# 7. Reasoning Image Keying/Perf & Codex /v1/responses Regressions
 # ---------------------------------------------------------------------------
 
 
 def test_qwen4_stored_reasoning_mutable_url_keys_by_fetched_bytes(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Astra C2 R2 P1 #3(a): Two different PNG payloads fetched from the EXACT same
+    """Two different PNG payloads fetched from the EXACT same
     URL must produce distinct reasoning-context hashes and never leak reasoning."""
     import base64
 
@@ -1723,7 +1723,7 @@ def test_qwen4_stored_reasoning_mutable_url_keys_by_fetched_bytes(
 def test_qwen4_stored_reasoning_64_turns_8_pngs_decodes_once_outside_lock(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Astra C2 R2 P1 #3(b): A 64-turn conversation with 8 valid 1 MiB PNGs must
+    """A 64-turn conversation with 8 valid 1 MiB PNGs must
     perform <= 8 base64 decodes (not 288!) and 0 base64 decodes while holding
     the reasoning store lock."""
     import base64
@@ -1799,7 +1799,7 @@ def test_qwen4_stored_reasoning_64_turns_8_pngs_decodes_once_outside_lock(
 def test_codex_v1_responses_tracks_active_generation_requests_without_double_count(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Astra C2 R2 P1 #5: 8 simultaneous Codex POST /v1/responses requests must
+    """8 simultaneous Codex POST /v1/responses requests must
     increment state._http_active_generation_requests to 8 (not 0 and not 16!)
     and route Request 0 immediately into V3 via _Qwen4ConcurrencyGate."""
     import asyncio

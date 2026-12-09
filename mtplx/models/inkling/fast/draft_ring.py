@@ -153,7 +153,7 @@ def observe_rows(entry, keys, values) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# W2-4 Toggleable Experiment (Astra P2-4):
+# Toggleable Inkling Draft-Ring Experiment:
 # Split/Wrap + Ragged-Slot + Child-Relative-Position Ring Observation & Attention
 # Existing W8 observe_rows above remains the untouched B1 bit-parity oracle.
 # ---------------------------------------------------------------------------

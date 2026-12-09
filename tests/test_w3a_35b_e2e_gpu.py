@@ -2,7 +2,7 @@
 
 Verifies every MTPLX v3 Wave 3A-1 deliverable:
 1. Law 2 default-ON 4-gram prompt & self-copy lookup chain (greedy & sampled,
-   Astra B5 pre-draw selection, ADAPTIVE_DEPTH_DEFAULT == False fixed depth 3).
+   pre-draw selection, ADAPTIVE_DEPTH_DEFAULT == False fixed depth 3).
 2. Coarse-to-fine exact draft vocabulary readout (memory-budget priced, exact top-1 /
    shortlist parity + counted full-head fallback).
 3. Cell-fenced pure-Metal affine panel MoE (Class-A 4-launch for M=1..4 on 35B top_k=8;
@@ -260,7 +260,7 @@ print(json.dumps({
 
 
 # ---------------------------------------------------------------------------
-# 2. Law 2 Default-ON 4-Gram Lookup Chain (Greedy & Sampled + Astra B5)
+# 2. Law 2 Default-ON 4-Gram Lookup Chain (Greedy & Sampled Pre-Draw Selection)
 # ---------------------------------------------------------------------------
 
 

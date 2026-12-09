@@ -66,7 +66,7 @@ def _policy_uses_committed_history(policy: str | None) -> bool:
     return normalized in {"committed", "last_window"}
 
 
-# Session-bank snapshot schema version (v3 / Contract C5 / Fable P2-3):
+# Session-bank snapshot schema version (v3 / Contract C5):
 # v2 = legacy v2.13 snapshots (implicit token-major KV, no compute-mode stamp)
 # v3 = explicit BANK_SCHEMA_VERSION + execution_profile_digest capturing KV
 #      layout (dim_major_v vs token_major vs tiered S-Mode) and immutable
@@ -1629,7 +1629,7 @@ class SessionBankEntry:
     # Split trunk-KV identity (weights, precision, template, vision/QSA, effort,
     # scope) without decode-only or MTP-only knobs (depth, adaptive, draft_head).
     trunk_fingerprint: str | None = None
-    # V3 snapshot header (Contract C5 / Fable P2-3 / Astra B8):
+    # V3 snapshot header (Contract C5):
     # Explicit bank schema version and execution profile digest (capturing KV
     # layout and immutable compute mode) prevent v2.13 or cross-mode state
     # corruption on restore.

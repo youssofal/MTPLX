@@ -1734,7 +1734,7 @@ def _commit_target(st, deltas, kept, rows: int):
 
 
 # ---------------------------------------------------------------------------
-# W2-4 Toggleable Experiment (Astra P2-4): Cached Residual Mix
+# Toggleable Inkling Round-Program Experiment: Cached Residual Mix
 # Single-pass multi-output residual blend + RMSNorm with explicit TG scratch vs
 # occupancy checks and strict padded-row WAW safety. W8 `_mix` stays untouched
 # as the B1 bit-parity oracle.

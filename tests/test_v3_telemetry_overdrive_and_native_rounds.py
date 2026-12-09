@@ -1,4 +1,4 @@
-"""Pure-CPU regression tests reproducing every P0, P1, and P2 finding from Astra Round 1.
+"""Pure-CPU regression tests for V3 telemetry, overdrive fan-lock, and native-round contracts.
 
 Zero 35B GPU model loads, zero live thermalforge/powermetrics calls, zero skipped tests.
 """
@@ -64,7 +64,7 @@ def _cpu_and_forbid_live(monkeypatch: pytest.MonkeyPatch):
 
 def _load_score_table():
     script_path = ROOT / "scripts" / "score_table.py"
-    spec = importlib.util.spec_from_file_location("mtplx_score_table_astra_r1", script_path)
+    spec = importlib.util.spec_from_file_location("mtplx_score_table_v3_r1", script_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod

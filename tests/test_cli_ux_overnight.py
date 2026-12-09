@@ -875,7 +875,7 @@ def test_help_flags_surfaces_overdrive_and_models_subcommands(
 def test_pi_attach_existing_entry_syncs_window_and_live_vision_false(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Astra C2 R2 P1 #6: Attaching an existing Pi entry with input=['text', 'image']
+    """Attaching an existing Pi entry with input=['text', 'image']
     to a live server reporting vision.enabled=false MUST update BOTH contextWindow
     (98304 -> 131072) AND input (['text', 'image'] -> ['text']) rather than
     returning early before syncing live_vision."""
@@ -907,7 +907,7 @@ def test_pi_attach_existing_entry_syncs_window_and_live_vision_false(
         model_id=model_id,
     )
 
-    # 1. Exact Astra probe: existing Pi entry attaches to server with window=131072, vision.enabled=false.
+    # 1. Existing Pi entry attaches to server with window=131072, vision.enabled=false.
     public._quickstart_attach_client(
         "pi",
         attach_args,

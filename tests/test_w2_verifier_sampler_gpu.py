@@ -6,7 +6,7 @@ Covers:
 3. Full GPU sampler controls (greedy, temperature, top-k, top-p, min-p,
    repetition/presence/frequency penalties, logit_bias, per-row C2 grammar
    bitmask, and hard NonFiniteLogitsError fault checks).
-4. Astra B5 two-fork equal-length tree commit proof (exact C4 DecisionCommitABI
+4. Two-fork equal-length tree commit proof (exact C4 DecisionCommitABI
    ``path_row_indices`` vs broken scalar count) and unbiased pre-draw proposal
    selection enforcement.
 5. Class B exact distribution chi-square proofs (20,000-30,000+ live Metal GPU
@@ -488,12 +488,12 @@ def test_gpu_sampler_all_controls_parity_and_faults():
 
 
 # ---------------------------------------------------------------------------
-# 4. Astra B5 Tree Commit Proof & Unbiased Proposal Selection Rule
+# 4. Tree Commit Proof & Unbiased Proposal Selection Rule
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("temperature", [0.0, 1.0])
-def test_astra_b5_two_fork_equal_length_tree_commits_exact_path_row_indices(temperature: float):
+def test_two_fork_equal_length_tree_commits_exact_path_row_indices(temperature: float):
     """2-fork tree with equal-length siblings proves path_row_indices beats scalar count."""
     vocab = 32
     # Tree layout (width=5):
@@ -577,7 +577,7 @@ def test_astra_b5_two_fork_equal_length_tree_commits_exact_path_row_indices(temp
     assert not np.array_equal(np.asarray(naive_scalar_kv), expected_branch_b)
 
 
-def test_astra_b5_unbiased_proposal_selection_and_stop_boundaries():
+def test_unbiased_proposal_selection_and_stop_boundaries():
     # Pre-draw selection sets selected_before_draw=True for every strategy.
     assert select_proposal_strategy(has_lookup_hit=True).source == ProposalSource.LOOKUP_COPY
     assert select_proposal_strategy(has_lookup_hit=True).point_mass_copy is True
@@ -675,7 +675,7 @@ def test_astra_b5_unbiased_proposal_selection_and_stop_boundaries():
 
 
 def test_chi_square_full_support_residual_skewed_and_multimodal_gpu():
-    """30,000 live Metal GPU draws confirm exact p_target marginal + catch Astra B5 bugs."""
+    """30,000 live Metal GPU draws confirm exact p_target marginal + catch proposal-bias bugs."""
     n_trials = 30_000
     positions = mx.arange(n_trials, dtype=mx.uint64)
 
@@ -727,7 +727,7 @@ def test_chi_square_full_support_residual_skewed_and_multimodal_gpu():
     assert pval_b > 0.01
     assert max_err_b < 0.01
 
-    # Negative Control 1 (Astra B5): Truncating residual support to draft top-k {0..3} MUST FAIL!
+    # Negative Control 1 (residual support): Truncating residual support to draft top-k {0..3} MUST FAIL!
     pt_b_truncated = pt_b * mx.array(
         np.array([1, 1, 1, 1] + [0] * 12, dtype=np.float32)[None, :]
     )
@@ -740,7 +740,7 @@ def test_chi_square_full_support_residual_skewed_and_multimodal_gpu():
     print(f"[NegCtrl Truncated Residual] chi2={chi2_bad:.1f} p={pval_bad:.3e}")
     assert pval_bad < 1e-10
 
-    # Negative Control 2 (Astra B5 exact counterexample): draw two fair binary proposals,
+    # Negative Control 2 (post-hoc selection counterexample): draw two fair binary proposals,
     # pick max(x1, x2) post-hoc, and verify as if uniform -> emits 1 with prob 3/4 instead of 1/2!
     p_unif = mx.broadcast_to(mx.array([[0.5, 0.5]], dtype=mx.float32), (n_trials, 2))
     d1 = fs.sample_categorical_counter_gpu(p_unif, 3333, positions, 0, substreams=1)
@@ -751,7 +751,7 @@ def test_chi_square_full_support_residual_skewed_and_multimodal_gpu():
     biased_counts = np.bincount(np.asarray(biased_out, dtype=np.int64), minlength=2)
     p1_emp = float(biased_counts[1]) / n_trials
     chi2_bias, _, pval_bias = pearson_chi_square(biased_counts, np.array([0.5, 0.5]))
-    print(f"[NegCtrl Astra B5 Best-of-Two] P_emp(1)={p1_emp:.4f} (expected 0.50) chi2={chi2_bias:.1f} p={pval_bias:.3e}")
+    print(f"[NegCtrl Proposal-Bias Best-of-Two] P_emp(1)={p1_emp:.4f} (expected 0.50) chi2={chi2_bias:.1f} p={pval_bias:.3e}")
     assert abs(p1_emp - 0.75) < 0.015
     assert pval_bias < 1e-10
 

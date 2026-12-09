@@ -8,7 +8,7 @@ backends:
    (``B = 4``), short-request non-HOL preemption behind a long prefill,
    ``MtplxPrefixWaiter`` coalescing, ``CowPrefixStore`` immutable shared prefix
    + private COW tails, and zero mutable ``MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS``
-   environment-variable writes (Astra H9 fix).
+   environment-variable writes (context-local prefill length).
 2. Clean-room Qwen4 segment-wise token-ID encoder & effort ladder across all 6
    Qwen4 ``model_type`` spellings (``qwen4``, ``qwen4_text``, ``qwen4_moe``,
    ``qwen4_moe_text``, ``qwen4_exp``, ``qwen4_exp_text``) and all 4 server
@@ -1016,7 +1016,7 @@ def test_concurrent_ragged_swarm_b4_non_hol_prefix_coalesce_and_zero_env_mutatio
       leader's immutable CowPrefixStore checkpoint, both write isolated private
       COW tail pages, and all leases release cleanly on completion.
     - os.environ["MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS"] stays completely
-      untouched across every prefill and decode step (Astra H9 fix).
+      untouched across every prefill and decode step.
     """
     sentinel = "SENTINEL_UNTOUCHED_H9"
     monkeypatch.setenv("MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS", sentinel)
@@ -1037,7 +1037,7 @@ def test_concurrent_ragged_swarm_b4_non_hol_prefix_coalesce_and_zero_env_mutatio
             self.tok = tok
 
         def v3_prefill_chunk(self, slot, *, token_budget: int, context):
-            # Astra H9 assertion: env var MUST NEVER be mutated; context-local RoundContext carries prefill_len!
+            # Context-local invariant: env var MUST NEVER be mutated; RoundContext carries prefill_len!
             if os.environ.get("MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS") != sentinel:
                 env_violations.append(
                     f"prefill:{slot.request_id}:{os.environ.get('MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS')}"
@@ -1538,7 +1538,7 @@ def test_qwen4_streaming_pi_turn1_records_reasoning_for_turn2_splice(
 
 
 def test_openai_server_contains_zero_prefill_context_env_var_mutations() -> None:
-    """Astra H9 guard: openai.py MUST NEVER mutate MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS."""
+    """Guard: openai.py MUST NEVER mutate MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS."""
     src = Path(openai.__file__).read_text(encoding="utf-8")
     assert 'os.environ["MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS"]' not in src
     assert "os.environ['MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS']" not in src

@@ -738,7 +738,7 @@ def test_qwen4_omitted_defaults_price_qsa_and_no_ghost_mtp_head() -> None:
     assert moe_aux > fn_aux
 
     # Qwen4 Dense's 16-head indexer prices a substantially larger prefill transient
-    # than Qwen4 MoE's 4-head indexer (Fable P1-14 row 19).
+    # than Qwen4 MoE's 4-head indexer.
     dense_trans = qsa_prefill_transient_bytes_per_token_from_config(q4_dense)
     moe_trans = qsa_prefill_transient_bytes_per_token_from_config(q4_moe)
     assert dense_trans > moe_trans > 0

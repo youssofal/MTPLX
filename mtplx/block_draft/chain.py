@@ -376,7 +376,7 @@ def build_block_draft_tree(
     """Build a C2/C4-compatible ``SpeculativeTree`` from a ``BlockProposal``.
 
     Strategy ``ProposalSource.BLOCK_DRAFT`` is selected *before* drawing
-    (``selected_before_draw=True``, Astra B5). Uses counter-based Philox PRNG
+    (``selected_before_draw=True``). Uses counter-based Philox PRNG
     on a dedicated draft substream so trees are 100% batch-size invariant and
     statistically independent from target verification coins.
 

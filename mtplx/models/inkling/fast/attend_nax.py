@@ -1386,7 +1386,7 @@ def attend_nax_multi_slot(
 
 
 # ---------------------------------------------------------------------------
-# W2-4 Toggleable Experiments (Astra P2-4):
+# Toggleable Inkling NAX Attention Experiments:
 #   1) Strike 2E / 21-row Relative Attention (63 -> 64 packed NAX scheduling)
 #   2) Native bfloat MMA Path (Metal 4.0 MPP / Metal 3.1 simdgroup_bfloat8x8 / M1-M2 FP32 fallback)
 # All experiments are independently toggleable (OFF by default) and counted via routes.count.

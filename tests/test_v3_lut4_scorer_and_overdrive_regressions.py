@@ -1,4 +1,4 @@
-"""Pure-CPU regression tests reproducing every finding fixed from Astra Round 2.
+"""Pure-CPU regression tests for V3 LUT4 kernels, score-table receipts, and overdrive guards.
 
 Covers P0-1, P0-2, P0-3, P0-4, P0-5, P0-6, P1-1, P1-2, P1-3, P1-4, P1-5, and P1-7.
 Zero GPU / Metal execution, zero live thermalforge calls, zero private outputs/ paths,
@@ -58,7 +58,7 @@ def _cpu_and_forbid_live(monkeypatch: pytest.MonkeyPatch):
 
 def _load_score_table():
     script_path = ROOT / "scripts" / "score_table.py"
-    spec = importlib.util.spec_from_file_location("mtplx_score_table_astra_r2", script_path)
+    spec = importlib.util.spec_from_file_location("mtplx_score_table_v3_r2", script_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
@@ -1217,9 +1217,9 @@ def test_r2_p1_7_tracked_tests_are_self_contained_and_portable() -> None:
     bad_user_prefix = "/Users" + "/"
     bad_campaign_prefix = "v3-overnight-" + "plan-"
     for rel in (
-        "tests/test_astra_r1_fixes.py",
+        "tests/test_v3_telemetry_overdrive_and_native_rounds.py",
         "tests/test_w2d_lut4_lm_kernels.py",
-        "tests/test_astra_r2_fixes.py",
+        "tests/test_v3_lut4_scorer_and_overdrive_regressions.py",
     ):
         text = (ROOT / rel).read_text(encoding="utf-8")
         assert bad_user_prefix not in text, f"hardcoded user path found in {rel}"

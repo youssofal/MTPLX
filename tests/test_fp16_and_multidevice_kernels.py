@@ -1195,7 +1195,7 @@ def test_qwen_row_owned_router_fp16_install_and_installed_call(monkeypatch):
 
 
 # ===========================================================================
-# 6. Astra Round 1 Regression Tests: Production FP16 Selfcheck, M1 512-TG
+# 6. Regression Tests: Production FP16 Selfcheck, M1 512-TG
 #    Limits (hc_prefill + qsa_draft_rows), BatchRotatingKVCache left_padding
 # ===========================================================================
 

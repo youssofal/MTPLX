@@ -25,7 +25,7 @@ from mtplx.commands.forge_qwen4_exp import (
 )
 from mtplx.commands.forge_qwen4_audit import checksum
 
-# Shape-derived estimates from R1-quality-pack.astra.md, Q4 table alternative.
+# Shape-derived size estimates for the Q4 table alternative.
 SOURCE_BYTES = 360_000_000_000
 PACK_BYTES = 170_000_000_000
 HEADROOM_BYTES = 40_000_000_000

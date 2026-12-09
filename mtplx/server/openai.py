@@ -48324,7 +48324,7 @@ def _prewarm_qwen4_draft_for_state(
         or getattr(state, "block_drafter_active", False)
     ):
         return {"ran": False, "reason": "block_drafter_active"}
-    if spec_flag == "auto" and _model_family_for_state(state) == "qwen4_moe":
+    if spec_flag == "auto" and _is_default_lossless_block_drafter_state(state, runtime):
         try:
             from mtplx.block_draft.serve_loop import (
                 is_block_drafter_disabled_by_env,
