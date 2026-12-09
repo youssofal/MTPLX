@@ -89,6 +89,9 @@ EXACTNESS_CLASS = "C"
 
 ENV_MOE_STAGED_NAX = "MTPLX_MOE_STAGED_NAX"
 ENV_MOE_STAGED_NAX_MIN_ROWS = "MTPLX_MOE_STAGED_NAX_MIN_ROWS"
+ENV_MOE_STAGED_NAX_DNF_BN = "MTPLX_MOE_STAGED_NAX_DNF_BN"
+ENV_MOE_STAGED_NAX_DNF_SCHED = "MTPLX_MOE_STAGED_NAX_DNF_SCHED"
+ENV_MOE_STAGED_NAX_FUSED_DOWN_MAX_ROWS = "MTPLX_MOE_STAGED_NAX_FUSED_DOWN_MAX_ROWS"
 
 MIN_ROWS = 2
 #: Unified default verify-width threshold shared with ``moe_grouped_verify``.
@@ -116,6 +119,10 @@ _I8_DOWN_THREADS = 64    # 2 simdgroups x 32 lanes for optional inline INT8 down
 MOE_GU_BN = 32           # gate_up: 4 SGs (2x16 gate + 2x16 up) on 32 output cols
 MOE_BN = 64              # indirect down cols/TG (and hidden/inter alignment contract)
 MOE_FUSED_DOWN_BN = 16   # single-launch fused down+combine+residual cols/TG
+MOE_FUSED_DOWN_BN_DUAL_DIE = 8  # dual-die (>=65c) pure col-dot BN=8 (256/320 TGs, zero NAX SRAM)
+SUPPORTED_DNF_BN = (8, 16)
+SUPPORTED_DNF_SCHED = ("auto", "dynamic", "static")
+MIN_CORES_FOR_DNF_BN8 = 65
 MOE_SG_N = 16            # cols per simdgroup in FP16/BF16 c16_u4 NAX kernels
 LM4_PAIR_LUT_BYTES = 256 * 4  # 256 x half2 = 1,024 B threadgroup pair LUT
 DOWN_FUSED_SLOT_MAX_PAIRS = 128  # max M*K for disjoint slot_acc dynamic work-stealing (<= 18 KiB)
@@ -152,6 +159,61 @@ def min_rows() -> int:
     if not raw:
         return DEFAULT_MIN_ROWS
     return int(raw)
+
+
+def fused_down_max_rows() -> int:
+    """Return max rows routed to single-launch ``moe_staged_nax_down_fused`` (env A/B toggle)."""
+
+    raw = os.environ.get(ENV_MOE_STAGED_NAX_FUSED_DOWN_MAX_ROWS, "").strip()
+    if not raw:
+        return DEFAULT_FUSED_DOWN_MAX_ROWS
+    return int(raw)
+
+
+def resolve_down_fused_bn(
+    hidden: int,
+    rows: int,
+    *,
+    bn: Optional[int] = None,
+    gpu_cores: Optional[int] = None,
+    dual_die: Optional[bool] = None,
+) -> int:
+    """Choose ``down_fused`` column tile ``8`` (256/320 TGs, 0 NAX SRAM) or ``16`` (128/160 TGs).
+
+    Defaults to ``8`` on dual-die / ``>= 65``-core GPUs (eliminating the 128-TG wave-tail
+    and 8 KiB NAX SRAM tax on 80-core Ultra) and stays ``16`` on ``<= 64``-core Macs.
+    Override with ``MTPLX_MOE_STAGED_NAX_DNF_BN=8|16|auto`` for strict A/B testing.
+    """
+
+    h = int(hidden)
+    m = int(rows)
+    if bn is not None:
+        v = int(bn)
+        if v not in SUPPORTED_DNF_BN or (h % v) != 0:
+            raise ValueError(f"moe_staged_nax: unsupported down_fused bn={v} for hidden={h}")
+        return v
+    raw = os.environ.get(ENV_MOE_STAGED_NAX_DNF_BN, "").strip().lower()
+    if raw and raw != "auto":
+        v = int(raw)
+        if v not in SUPPORTED_DNF_BN or (h % v) != 0:
+            raise ValueError(f"moe_staged_nax: invalid {ENV_MOE_STAGED_NAX_DNF_BN}={raw!r} for hidden={h}")
+        return v
+    is_dual = nax_detect.dual_die_gpu() if dual_die is None else bool(dual_die)
+    cores = _m27.gpu_core_count() if gpu_cores is None else int(gpu_cores)
+    if (is_dual or cores >= MIN_CORES_FOR_DNF_BN8) and m <= DEFAULT_FUSED_DOWN_MAX_ROWS and (h % MOE_FUSED_DOWN_BN_DUAL_DIE) == 0:
+        return MOE_FUSED_DOWN_BN_DUAL_DIE
+    return MOE_FUSED_DOWN_BN
+
+
+def resolve_down_fused_use_slot(pairs: int, *, sched: Optional[str] = None) -> bool:
+    """Choose intra-TG dynamic atomic work-stealing (``True``) vs static LPT snake (``False``)."""
+
+    mode = (os.environ.get(ENV_MOE_STAGED_NAX_DNF_SCHED, "").strip().lower() if sched is None else str(sched).strip().lower()) or "auto"
+    if mode not in SUPPORTED_DNF_SCHED:
+        raise ValueError(f"moe_staged_nax: unsupported down_fused sched={mode!r} (expected {SUPPORTED_DNF_SCHED})")
+    if mode == "static":
+        return False
+    return int(pairs) <= DOWN_FUSED_SLOT_MAX_PAIRS
 
 
 def gate_up_col_tiles(inter: int) -> int:
@@ -300,6 +362,8 @@ def tg_memory_bytes(
     rows: int = 8,
     mode: Optional[str] = None,
     top_k: Optional[int] = None,
+    bn: int = MOE_FUSED_DOWN_BN,
+    use_slot: Optional[bool] = None,
 ) -> int:
     """Return static threadgroup SRAM footprint in bytes for a kernel variant.
 
@@ -335,17 +399,20 @@ def tg_memory_bytes(
         return 4 * (2 * 16 * 32 * 2) + lut_extra
     if kernel == "down_fused":
         m = int(rows)
+        eff_bn = int(bn)
+        if eff_bn not in SUPPORTED_DNF_BN:
+            raise ValueError(f"moe_staged_nax: down_fused bn must be in {SUPPORTED_DNF_BN}, got {eff_bn}")
         if not (MIN_ROWS <= m <= MAX_ROWS):
             raise ValueError(f"moe_staged_nax: down_fused rows must be in [{MIN_ROWS}, {MAX_ROWS}], got {m}")
         if top_k is not None:
             pairs = m * int(top_k)
-            use_slot = pairs <= DOWN_FUSED_SLOT_MAX_PAIRS
-            acc_bytes = (pairs * MOE_FUSED_DOWN_BN * 4) if use_slot else (4 * m * MOE_FUSED_DOWN_BN * 4)
-            sched_bytes = ((pairs + 15) // 16) * 16 + 8  # aligned work_order[pairs] + valid_nu + cursor
+            slot = (pairs <= DOWN_FUSED_SLOT_MAX_PAIRS) if use_slot is None else (bool(use_slot) and pairs <= DOWN_FUSED_SLOT_MAX_PAIRS)
+            acc_bytes = (pairs * eff_bn * 4) if slot else (4 * m * eff_bn * 4)
+            sched_bytes = ((pairs + 15) // 16) * 16 + (8 if slot else 4)
         else:
-            acc_bytes = 4 * m * MOE_FUSED_DOWN_BN * 4
+            acc_bytes = 4 * m * eff_bn * 4
             sched_bytes = 0
-        if not metal4:
+        if (not metal4) or eff_bn == MOE_FUSED_DOWN_BN_DUAL_DIE:
             return acc_bytes + lut_extra + sched_bytes
         # 4 simdgroups x double-buffered 16x32 16-bit weight tile (8192 B) + accumulator.
         return 4 * (2 * 16 * 32 * 2) + acc_bytes + lut_extra + sched_bytes
@@ -646,27 +713,33 @@ inline void mtplx_unpack_aff8_32_bfloat(
   d8[3] = uint4(as_type<uint2>(v6), as_type<uint2>(v7));
 }
 
-template <typename XT>
-inline float mtplx_dot_aff4_32_1r(uint4 p, const thread vec<XT, 4>* x0) {
+inline float mtplx_dot_aff4_32_1r_pre(
+    uint4 p,
+    const thread float4* xe,
+    const thread float4* xo) {
   const uint32_t ws[4] = {p.x, p.y, p.z, p.w};
   float4 d0 = float4(0.0f);
   #pragma clang loop unroll(full)
   for (uint32_t wi = 0u; wi < 4u; ++wi) {
-    const uint32_t w = ws[wi];
-    const float4 w0 = float4(
-        float((w >> 0u) & 15u),
-        float((w >> 4u) & 15u),
-        float((w >> 8u) & 15u),
-        float((w >> 12u) & 15u));
-    d0 = fma(w0, float4(x0[wi * 2u + 0u]), d0);
-    const float4 w1 = float4(
-        float((w >> 16u) & 15u),
-        float((w >> 20u) & 15u),
-        float((w >> 24u) & 15u),
-        float((w >> 28u) & 15u));
-    d0 = fma(w1, float4(x0[wi * 2u + 1u]), d0);
+    const uchar4 bb = as_type<uchar4>(ws[wi]);
+    d0 = fma(float4(bb & uchar4(0x0fu)), xe[wi], d0);
+    d0 = fma(float4(bb >> 4u), xo[wi], d0);
   }
   return (d0.x + d0.y) + (d0.z + d0.w);
+}
+
+template <typename XT>
+inline float mtplx_dot_aff4_32_1r(uint4 p, const thread vec<XT, 4>* x0) {
+  float4 xe[4];
+  float4 xo[4];
+  #pragma clang loop unroll(full)
+  for (uint32_t wi = 0u; wi < 4u; ++wi) {
+    const float4 a = float4(x0[wi * 2u + 0u]);
+    const float4 b = float4(x0[wi * 2u + 1u]);
+    xe[wi] = float4(a.x, a.z, b.x, b.z);
+    xo[wi] = float4(a.y, a.w, b.y, b.w);
+  }
+  return mtplx_dot_aff4_32_1r_pre(p, xe, xo);
 }
 
 template <typename XT>
@@ -679,21 +752,17 @@ inline float2 mtplx_dot_aff4_32_2r(
   float4 d1 = float4(0.0f);
   #pragma clang loop unroll(full)
   for (uint32_t wi = 0u; wi < 4u; ++wi) {
-    const uint32_t w = ws[wi];
-    const float4 w0 = float4(
-        float((w >> 0u) & 15u),
-        float((w >> 4u) & 15u),
-        float((w >> 8u) & 15u),
-        float((w >> 12u) & 15u));
-    d0 = fma(w0, float4(x0[wi * 2u + 0u]), d0);
-    d1 = fma(w0, float4(x1[wi * 2u + 0u]), d1);
-    const float4 w1 = float4(
-        float((w >> 16u) & 15u),
-        float((w >> 20u) & 15u),
-        float((w >> 24u) & 15u),
-        float((w >> 28u) & 15u));
-    d0 = fma(w1, float4(x0[wi * 2u + 1u]), d0);
-    d1 = fma(w1, float4(x1[wi * 2u + 1u]), d1);
+    const uchar4 bb = as_type<uchar4>(ws[wi]);
+    const float4 we = float4(bb & uchar4(0x0fu));
+    const float4 wo = float4(bb >> 4u);
+    const float4 a0 = float4(x0[wi * 2u + 0u]);
+    const float4 b0 = float4(x0[wi * 2u + 1u]);
+    const float4 a1 = float4(x1[wi * 2u + 0u]);
+    const float4 b1 = float4(x1[wi * 2u + 1u]);
+    d0 = fma(we, float4(a0.x, a0.z, b0.x, b0.z), d0);
+    d0 = fma(wo, float4(a0.y, a0.w, b0.y, b0.w), d0);
+    d1 = fma(we, float4(a1.x, a1.z, b1.x, b1.z), d1);
+    d1 = fma(wo, float4(a1.y, a1.w, b1.y, b1.w), d1);
   }
   return float2((d0.x + d0.y) + (d0.z + d0.w), (d1.x + d1.y) + (d1.z + d1.w));
 }
@@ -823,8 +892,8 @@ def _col_lpc_params(k_dim: int, sg_cols: int) -> tuple[int, int, int, int, int, 
     INT8 fallback) uses 4 lanes/col.
     """
 
-    if sg_cols == 16 and (k_dim % 256) == 0:
-        return (8, 3, 7, 256, 4, 4, "mtplx_reduce8_xor", True)
+    if sg_cols in (8, 16) and (k_dim % 256) == 0:
+        return (8, 3, 7, 256, 4, sg_cols // 4, "mtplx_reduce8_xor", True)
     return (4, 2, 3, 128, 8, sg_cols // 8, "mtplx_reduce4_xor", (k_dim % 128) == 0)
 
 
@@ -884,14 +953,29 @@ def _col_hoisted_p_loops(
     for (uint32_t p = 0u; p < {p_cnt}u; ++p) {{
       {dot_body}
     }}"""
+        pre_x = (
+            ""
+            if two_rows
+            else (
+                "    float4 xe0[4];\n"
+                "    float4 xo0[4];\n"
+                "    #pragma clang loop unroll(full)\n"
+                "    for (uint32_t wi = 0u; wi < 4u; ++wi) {\n"
+                "      const float4 xa = float4(x0[wi * 2u + 0u]);\n"
+                "      const float4 xb = float4(x0[wi * 2u + 1u]);\n"
+                "      xe0[wi] = float4(xa.x, xa.z, xb.x, xb.z);\n"
+                "      xo0[wi] = float4(xa.y, xa.w, xb.y, xb.w);\n"
+                "    }\n"
+            )
+        )
         dot_body = (
             "const float2 dw = mtplx_dot_aff4_32_2r(wps[p], x0, x1);\n"
             "      acc0[p] = fma(scs[p], dw.x, fma(bis[p], xs0, acc0[p]));\n"
             "      acc1[p] = fma(scs[p], dw.y, fma(bis[p], xs1, acc1[p]));"
             if two_rows
-            else "acc[p] = fma(scs[p], mtplx_dot_aff4_32_1r(wps[p], x0), fma(bis[p], xs0, acc[p]));"
+            else "acc[p] = fma(scs[p], mtplx_dot_aff4_32_1r_pre(wps[p], xe0, xo0), fma(bis[p], xs0, acc[p]));"
         )
-        return f"""    uint4 wps[{p_cnt}];
+        return f"""{pre_x}    uint4 wps[{p_cnt}];
     float scs[{p_cnt}];
     float bis[{p_cnt}];
     #pragma clang loop unroll(full)
@@ -2966,6 +3050,8 @@ def _down_fused_sources(
     hc_count: int,
     column_max_rows: int,
     stream_hint: bool,
+    bn: int = MOE_FUSED_DOWN_BN,
+    use_slot: Optional[bool] = None,
 ) -> tuple[str, str]:
     is_lut4 = mode == "lut4_lm"
     has_shared_y = shared_y_dtype is not None
@@ -2980,8 +3066,12 @@ def _down_fused_sources(
     packed_k = (inter * bits) // 32
     num_groups = inter // group_size
     k_steps = inter // 32
+    eff_bn = int(bn)
+    if eff_bn not in SUPPORTED_DNF_BN:
+        raise ValueError(f"moe_staged_nax: unsupported down_fused bn={eff_bn}")
+    use_nax = eff_bn == MOE_FUSED_DOWN_BN
     _lpc, lpc_shift, lpc_mask, k_step_col, c_par, p_cnt, red_fn, k_mult_step = _col_lpc_params(
-        inter, MOE_FUSED_DOWN_BN
+        inter, eff_bn
     )
     acc_zero_init = ", ".join(["0.0f"] * p_cnt)
     g_shift = 5 if group_size == 32 else 6
@@ -2994,7 +3084,8 @@ def _down_fused_sources(
     lut_tg_init = "mtplx_init_lm4_pair_lut(lm4_pair_lut, tid);" if is_lut4 else ""
     lut_static_bytes = LM4_PAIR_LUT_BYTES if is_lut4 else 0
     pairs = m * int(top_k)
-    use_slot = pairs <= DOWN_FUSED_SLOT_MAX_PAIRS
+    eff_slot = (pairs <= DOWN_FUSED_SLOT_MAX_PAIRS) if use_slot is None else (bool(use_slot) and pairs <= DOWN_FUSED_SLOT_MAX_PAIRS)
+    use_slot = eff_slot
     order_aligned = ((pairs + 15) // 16) * 16
     sched_static_bytes = order_aligned + (8 if use_slot else 4)
 
@@ -3042,7 +3133,7 @@ def _down_fused_sources(
         "&tg.w[sg][ls_w][lr_w * 32u]",
         biases_name="dn_biases",
     )
-    acc_bytes = (pairs * MOE_FUSED_DOWN_BN * 4) if use_slot else (4 * m * MOE_FUSED_DOWN_BN * 4)
+    acc_bytes = (pairs * eff_bn * 4) if use_slot else (4 * m * eff_bn * 4)
     tg_bytes_m4 = 4 * (2 * 16 * 32 * 2) + acc_bytes
     tg_bytes_m31 = acc_bytes
     acc_field = "float slot_acc[PAIRS * FUSED_BN];" if use_slot else "float out_acc[4][ROWS * FUSED_BN];"
@@ -3162,9 +3253,10 @@ constant constexpr uint32_t TOP_K = {top_k}u;
 constant constexpr uint32_t PAIRS = {pairs}u;
 constant constexpr uint32_t PACKED_K = {packed_k}u;
 constant constexpr uint32_t NUM_GROUPS = {num_groups}u;
-constant constexpr uint32_t FUSED_BN = {MOE_FUSED_DOWN_BN}u;
+constant constexpr uint32_t FUSED_BN = {eff_bn}u;
 static_assert(PAIRS <= 256u, "PAIRS exceeds uint8_t work_order capacity");
-#if MTPLX_HAS_METAL4_MPP
+#define MTPLX_DNF_USE_NAX (MTPLX_HAS_METAL4_MPP && ({1 if use_nax else 0}))
+#if MTPLX_DNF_USE_NAX
 constant constexpr uint32_t K_STEPS = {k_steps}u;
 constant constexpr uint32_t COLUMN_MAX_ROWS = {column_max_rows}u;
 #endif
@@ -3244,7 +3336,7 @@ inline void mtplx_dnf_col_2r(
 {col_store_2r}
 }}
 
-#if MTPLX_HAS_METAL4_MPP
+#if MTPLX_DNF_USE_NAX
 struct alignas(16) TgDownFusedNax {{
   {dn_stage_t} w[4][2][16 * 32];
   {acc_field}
@@ -3381,7 +3473,7 @@ static_assert(
   const uint32_t col_base = threadgroup_position_in_grid.x * FUSED_BN;
   const uint32_t nu = min(num_unique[0], PAIRS);
 
-#if MTPLX_HAS_METAL4_MPP
+#if MTPLX_DNF_USE_NAX
   threadgroup TgDownFusedNax tg;
 #else
   threadgroup TgDownFusedM31 tg;
@@ -3409,7 +3501,7 @@ static_assert(
     const uint64_t expert_id = uint64_t(unique_experts[g]);
     const uint64_t exp_w_off = expert_id * uint64_t(HIDDEN) * uint64_t(PACKED_K);
     const uint64_t exp_s_off = expert_id * uint64_t(HIDDEN) * uint64_t(NUM_GROUPS);
-#if MTPLX_HAS_METAL4_MPP
+#if MTPLX_DNF_USE_NAX
     if (cnt <= COLUMN_MAX_ROWS) {{
       {col_dispatch}
     }} else if (cnt <= 8u) {{
@@ -3461,6 +3553,8 @@ def standalone_down_fused_metal(
     hc_count: int = 4,
     column_max_rows: int = 2,
     stream_hint: bool = True,
+    bn: int = MOE_FUSED_DOWN_BN,
+    sched: str = "auto",
 ) -> str:
     """Emit a standalone compilable ``.metal`` unit for ``moe_staged_nax_down_fused``."""
 
@@ -3488,6 +3582,8 @@ def standalone_down_fused_metal(
         hc_count=int(hc_count),
         column_max_rows=int(column_max_rows),
         stream_hint=bool(stream_hint),
+        bn=int(bn),
+        use_slot=resolve_down_fused_use_slot(m * int(top_k), sched=sched),
     )
     h_t = _metal_type(h_dtype)
     sc_t = _metal_type(eff_sc)
@@ -3553,8 +3649,11 @@ def _down_fused_kernel(
     hc_count: int,
     column_max_rows: int,
     stream_hint: bool,
+    bn: int = MOE_FUSED_DOWN_BN,
+    use_slot: bool = True,
 ):
     is_lut4 = mode == "lut4_lm"
+    eff_bn = int(bn)
     header, source = _down_fused_sources(
         rows,
         hidden,
@@ -3572,6 +3671,8 @@ def _down_fused_kernel(
         hc_count=hc_count,
         column_max_rows=column_max_rows,
         stream_hint=stream_hint,
+        bn=eff_bn,
+        use_slot=bool(use_slot),
     )
     input_names = ["h_grouped", "dn_w", "dn_scales"]
     if not is_lut4:
@@ -3585,10 +3686,12 @@ def _down_fused_kernel(
     sh_tag = f"_sy{_dtype_tag(shared_y_dtype)}" if shared_y_dtype is not None else "_nosh"
     res_tag = f"_r{hc_count}" if has_residual else "_blk"
     st_tag = "_st" if stream_hint else ""
+    bn_tag = "" if eff_bn == MOE_FUSED_DOWN_BN else f"_bn{eff_bn}"
+    sc_tag = "_stsc" if ((not bool(use_slot)) and int(rows) * int(top_k) <= DOWN_FUSED_SLOT_MAX_PAIRS) else ""
     name = (
         f"mtplx_moe_snax_dnf_{m_tag}_g{group_size}_m{rows}_h{hidden}_i{inter}_k{top_k}"
         f"_{_dtype_tag(h_dtype)}_{_dtype_tag(scale_dtype)}_{_dtype_tag(score_dtype)}_{_dtype_tag(out_dtype)}"
-        f"{sh_tag}{res_tag}_cm{column_max_rows}{st_tag}"
+        f"{sh_tag}{res_tag}_cm{column_max_rows}{bn_tag}{sc_tag}{st_tag}"
     )
     return mx.fast.metal_kernel(
         name=name,
@@ -3623,6 +3726,8 @@ def moe_staged_nax_down_fused(
     out_dtype: Any,
     column_max_rows: int = 2,
     stream_hint: Optional[bool] = None,
+    bn: Optional[int] = None,
+    sched: Optional[str] = None,
 ) -> mx.array:
     """Single-launch deterministic FP32 CSR down projection + combine + optional shared/HC residual.
 
@@ -3750,6 +3855,8 @@ def moe_staged_nax_down_fused(
     _require_gpu(op_name)
 
     use_st = _m27.stream_weight_hint_enabled() if stream_hint is None else bool(stream_hint)
+    eff_bn = resolve_down_fused_bn(h, m, bn=bn)
+    eff_slot = resolve_down_fused_use_slot(pairs, sched=sched)
     sy_dtype = shared_y.dtype if shared_y is not None else None
     kern = _down_fused_kernel(
         m,
@@ -3768,6 +3875,8 @@ def moe_staged_nax_down_fused(
         hc_count,
         cmr,
         use_st,
+        eff_bn,
+        eff_slot,
     )
     inputs: list[mx.array] = [h_grouped, dn_w, dn_scales]
     if not is_lut4:
@@ -3782,7 +3891,7 @@ def moe_staged_nax_down_fused(
         out_shape = (m, hc_count * h)
     else:
         out_shape = (m, h)
-    col_tiles = h // MOE_FUSED_DOWN_BN
+    col_tiles = h // eff_bn
     (out,) = kern(
         inputs=inputs,
         grid=(col_tiles * MOE_THREADS, 1, 1),
@@ -3798,6 +3907,9 @@ __all__ = [
     "DEFAULT_MIN_ROWS",
     "DOWN_FUSED_SLOT_MAX_PAIRS",
     "ENV_MOE_STAGED_NAX",
+    "ENV_MOE_STAGED_NAX_DNF_BN",
+    "ENV_MOE_STAGED_NAX_DNF_SCHED",
+    "ENV_MOE_STAGED_NAX_FUSED_DOWN_MAX_ROWS",
     "ENV_MOE_STAGED_NAX_MIN_ROWS",
     "EXACTNESS_CLASS",
     "FWHT_THREADS",
@@ -3814,11 +3926,15 @@ __all__ = [
     "MIN_ROWS",
     "MIN_TOP_K",
     "MOE_BN",
+    "MIN_CORES_FOR_DNF_BN8",
     "MOE_FUSED_DOWN_BN",
+    "MOE_FUSED_DOWN_BN_DUAL_DIE",
     "MOE_GU_BN",
     "MOE_SG_N",
     "MOE_THREADS",
     "SUPPORTED_ACCUMULATE",
+    "SUPPORTED_DNF_BN",
+    "SUPPORTED_DNF_SCHED",
     "SUPPORTED_DTYPES",
     "SUPPORTED_MODES",
     "SUPPORTED_OUT_DTYPES",
@@ -3827,12 +3943,15 @@ __all__ = [
     "down_col_tiles",
     "enabled",
     "fwht32_prerotate_rows",
+    "fused_down_max_rows",
     "fwht32_prerotate_rows_ref",
     "gate_up_col_tiles",
     "min_rows",
     "moe_staged_nax_down",
     "moe_staged_nax_down_fused",
     "moe_staged_nax_gate_up_glu",
+    "resolve_down_fused_bn",
+    "resolve_down_fused_use_slot",
     "serves",
     "standalone_down_fused_metal",
     "standalone_down_metal",

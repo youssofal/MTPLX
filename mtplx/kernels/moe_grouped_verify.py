@@ -2642,28 +2642,120 @@ def _route_tail_shared_down_snippet(
     shared_bits: int,
     shared_group: int,
 ) -> tuple[str, int]:
-    """Build zero-barrier ``shared_down`` work executed on idle cores alongside TG 0."""
+    """Build coalesced, zero-barrier ``shared_down`` work on idle cores alongside TG 0.
+
+    Uses 32 lanes/col (1 col/SG) when ``shared_inter`` is a multiple of 256
+    (e.g. 35B ``si=512`` -> 256 TGs at 256 threads, filling all 80 M5 Ultra
+    cores with 3.2 TGs/core and coalesced 256B/128B row reads), 16 lanes/col
+    when a multiple of 128 (e.g. Flash-Next ``si=640`` -> 160 TGs), else 8.
+    Hoists weight dequantization outside the row loop and uses ``uint4`` loads
+    for ``shared_h`` so M=6/8 stays low-register with zero local spills.
+    """
 
     sgs_per_tg = total_threads // 32
-    cols_per_tg = sgs_per_tg * 4
+    if shared_inter >= 256 and (shared_inter % 256) == 0 and shared_group >= 8:
+        lpc = 32
+    elif shared_inter >= 128 and (shared_inter % 128) == 0 and shared_group >= 8 and (hidden % 2) == 0:
+        lpc = 16
+    else:
+        lpc = 8
+    cols_per_sg = 32 // lpc
+    cols_per_tg = sgs_per_tg * cols_per_sg
     x_tiles = (hidden + cols_per_tg - 1) // cols_per_tg
     rpy = rows if rows <= 8 else 4
     y_tiles = (rows + rpy - 1) // rpy
     dng = shared_inter // shared_group
-    sub_cnt = shared_group // 8
+    k_step = lpc * 8
     w_stride = shared_inter * shared_bits // 8
-    sh_load = _qmv_wide_load_word(shared_bits, "wrow", "k0", "sww")
-    sh_dot = _qmv_wide_dot8_from_word(shared_bits, "sww", "sc", "bi", "xc", "sh_res[j]")
+    if shared_bits == 8:
+        deq_code = """const uint2 sww = *(const device uint2*)(wrow + k);
+                    const float4 wf0 = fma(float4(as_type<uchar4>(sww.x)), float4(sc), float4(bi));
+                    const float4 wf1 = fma(float4(as_type<uchar4>(sww.y)), float4(sc), float4(bi));"""
+        dot_code = """const uint4 xv = *(const device uint4*)(shared_h + (size_t)(r0 + j) * {si}u + k);
+                        const float4 x0 = float4(as_type<vec<bfloat, 4>>(xv.xy));
+                        const float4 x1 = float4(as_type<vec<bfloat, 4>>(xv.zw));
+                        const float4 dp = fma(x0, wf0, x1 * wf1);
+                        sh_res[j] += (dp.x + dp.y) + (dp.z + dp.w);""".format(si=shared_inter)
+    else:
+        deq_code = """const uint sww = *(const device uint*)(wrow + (k >> 1u));
+                    const uchar4 wbb = as_type<uchar4>(sww);
+                    const float4 wfe = fma(float4(wbb & uchar4(0x0fu)), float4(sc), float4(bi));
+                    const float4 wfo = fma(float4(wbb >> 4u), float4(sc), float4(bi));"""
+        dot_code = """const uint4 xv = *(const device uint4*)(shared_h + (size_t)(r0 + j) * {si}u + k);
+                        const float4 x0 = float4(as_type<vec<bfloat, 4>>(xv.xy));
+                        const float4 x1 = float4(as_type<vec<bfloat, 4>>(xv.zw));
+                        const float4 xe = float4(x0.x, x0.z, x1.x, x1.z);
+                        const float4 xo = float4(x0.y, x0.w, x1.y, x1.w);
+                        const float4 dp = fma(xe, wfe, xo * wfo);
+                        sh_res[j] += (dp.x + dp.y) + (dp.z + dp.w);""".format(si=shared_inter)
+
+    if lpc == 32:
+        lane_addr = f"const uint k_lane = lane;\n            const uint col_sh = sh_tx * {cols_per_tg}u + sg;"
+        reduce_code = "sh_res[j] = simd_sum(sh_res[j]);"
+    elif lpc == 16:
+        lane_addr = (
+            "const uint sg_row = lane >> 4u;\n"
+            "            const uint k_lane = lane & 15u;\n"
+            f"            const uint col_sh = sh_tx * {cols_per_tg}u + sg * 2u + sg_row;"
+        )
+        reduce_code = (
+            "sh_res[j] += simd_shuffle_down(sh_res[j], 8);\n"
+            "                    sh_res[j] += simd_shuffle_down(sh_res[j], 4);\n"
+            "                    sh_res[j] += simd_shuffle_down(sh_res[j], 2);\n"
+            "                    sh_res[j] += simd_shuffle_down(sh_res[j], 1);"
+        )
+    else:
+        lane_addr = (
+            "const uint sg_row = lane >> 3u;\n"
+            "            const uint k_lane = lane & 7u;\n"
+            f"            const uint col_sh = sh_tx * {cols_per_tg}u + sg * 4u + sg_row;"
+        )
+        reduce_code = (
+            "sh_res[j] += simd_shuffle_down(sh_res[j], 4);\n"
+            "                    sh_res[j] += simd_shuffle_down(sh_res[j], 2);\n"
+            "                    sh_res[j] += simd_shuffle_down(sh_res[j], 1);"
+        )
+
+    if y_tiles == 1:
+        tile_addr = "const uint sh_tx = sh_id;\n            const uint r0 = 0u;"
+        row_loop = f"""#pragma clang loop unroll(full)
+                    for (uint j = 0u; j < {rpy}u; ++j) {{
+                        {dot_code}
+                    }}"""
+        store_loop = f"""#pragma clang loop unroll(full)
+                    for (uint j = 0u; j < {rpy}u; ++j) {{
+                        const bfloat gval = gate_table[as_type<ushort>(shared_logits[j])];
+                        shared_y[(size_t)j * {hidden}u + col_sh] = bfloat(float(gval) * float(bfloat(sh_res[j])));
+                    }}"""
+    else:
+        tile_addr = (
+            f"const uint sh_tx = sh_id % {x_tiles}u;\n"
+            f"            const uint sh_ty = sh_id / {x_tiles}u;\n"
+            f"            const uint r0 = sh_ty * {rpy}u;\n"
+            f"            const uint rcnt = min({rpy}u, {rows}u - r0);"
+        )
+        row_loop = f"""#pragma clang loop unroll(full)
+                    for (uint j = 0u; j < {rpy}u; ++j) {{
+                        if (j < rcnt) {{
+                            {dot_code}
+                        }}
+                    }}"""
+        store_loop = f"""#pragma clang loop unroll(full)
+                    for (uint j = 0u; j < {rpy}u; ++j) {{
+                        if (j < rcnt) {{
+                            const uint rr = r0 + j;
+                            const bfloat gval = gate_table[as_type<ushort>(shared_logits[rr])];
+                            shared_y[(size_t)rr * {hidden}u + col_sh] = bfloat(float(gval) * float(bfloat(sh_res[j])));
+                        }}
+                    }}"""
+
+    k_guard_open = "" if (shared_inter % k_step) == 0 else f"if (k < {shared_inter}u) {{"
+    k_guard_close = "" if (shared_inter % k_step) == 0 else "}"
     snippet = f"""
         if (threadgroup_position_in_grid.x > 0u) {{
             const uint sh_id = threadgroup_position_in_grid.x - 1u;
-            const uint sh_tx = sh_id % {x_tiles}u;
-            const uint sh_ty = sh_id / {x_tiles}u;
-            const uint r0 = sh_ty * {rpy}u;
-            const uint rcnt = min({rpy}u, {rows}u - r0);
-            const uint sg_row = lane / 8u;
-            const uint k_lane = lane % 8u;
-            const uint col_sh = sh_tx * {cols_per_tg}u + sg * 4u + sg_row;
+            {tile_addr}
+            {lane_addr}
             if (col_sh < {hidden}u) {{
                 const device uchar* wrow = (const device uchar*)shared_w + (size_t)col_sh * {w_stride}u;
                 const device bfloat* srow = shared_s + (size_t)col_sh * {dng}u;
@@ -2671,43 +2763,27 @@ def _route_tail_shared_down_snippet(
                 float sh_res[{rpy}];
                 #pragma clang loop unroll(full)
                 for (uint j = 0u; j < {rpy}u; ++j) sh_res[j] = 0.0f;
-                for (uint g = k_lane; g < {dng}u; g += 8u) {{
+                for (uint k0 = 0u; k0 < {shared_inter}u; k0 += {k_step}u) {{
+                    const uint k = k0 + k_lane * 8u;
+                    {k_guard_open}
+                    const uint g = k / {shared_group}u;
                     const float sc = float(srow[g]);
                     const float bi = float(brow[g]);
-                    #pragma clang loop unroll(full)
-                    for (uint sub = 0u; sub < {sub_cnt}u; ++sub) {{
-                        const uint k0 = g * {shared_group}u + sub * 8u;
-                        {sh_load}
-                        #pragma clang loop unroll(full)
-                        for (uint j = 0u; j < {rpy}u; ++j) {{
-                            if (j < rcnt) {{
-                                const device bfloat* xc = shared_h + (size_t)(r0 + j) * {shared_inter}u + k0;
-                                {sh_dot}
-                            }}
-                        }}
-                    }}
+                    {deq_code}
+                    {row_loop}
+                    {k_guard_close}
                 }}
                 #pragma clang loop unroll(full)
                 for (uint j = 0u; j < {rpy}u; ++j) {{
-                    sh_res[j] += simd_shuffle_down(sh_res[j], 4);
-                    sh_res[j] += simd_shuffle_down(sh_res[j], 2);
-                    sh_res[j] += simd_shuffle_down(sh_res[j], 1);
+                    {reduce_code}
                 }}
                 if (k_lane == 0u) {{
-                    #pragma clang loop unroll(full)
-                    for (uint j = 0u; j < {rpy}u; ++j) {{
-                        if (j < rcnt) {{
-                            const uint rr = r0 + j;
-                            const bfloat gval = gate_table[as_type<ushort>(shared_logits[rr])];
-                            shared_y[(size_t)rr * {hidden}u + col_sh] = bfloat(float(gval) * float(bfloat(sh_res[j])));
-                        }}
-                    }}
+                    {store_loop}
                 }}
             }}
             return;
         }}"""
     return snippet, x_tiles * y_tiles
-
 
 def _route_tail_grouped_kernel(
     rows: int,
@@ -6913,7 +6989,7 @@ def forward(
             indirect_grid=groups.indirect_grid,
         )
         can_use_precomputed = (not has_shared) or (shared_y is not None)
-        if can_use_precomputed and rows <= _snax.DEFAULT_FUSED_DOWN_MAX_ROWS:
+        if can_use_precomputed and rows <= _snax.fused_down_max_rows():
             # Launch 4 (final, 4L/layer total): single-launch deterministic FP32
             # weighted down projection + optional shared_y + optional HC residual.
             # Eliminates the 5th reduce launch and intermediate BF16 down_buf rounding.
