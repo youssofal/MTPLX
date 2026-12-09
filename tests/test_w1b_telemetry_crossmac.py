@@ -636,7 +636,8 @@ def test_qwen4_35b_catalog_recommendations_and_separated_memory_budgets() -> Non
     assert (bare.ssd_resident_memory_gib, bare.gpu_pinned_memory_gib) == (24.0, 36.0)
     assert (opt_speed.ssd_resident_memory_gib, opt_speed.gpu_pinned_memory_gib) == (26.0, 38.0)
     assert (opt_qual.ssd_resident_memory_gib, opt_qual.gpu_pinned_memory_gib) == (40.0, 52.0)
-    assert bare.peak_memory_gib == 32.0
+    assert bare.peak_memory_gib == 36.0
+    assert opt_speed.peak_memory_gib == 48.0
 
     # Auto n-gram table selection across Mac RAM tiers.
     assert mc.recommended_ngram_table_mode(bare, ram_gib=32) == "ssd"
@@ -667,18 +668,21 @@ def test_qwen4_35b_catalog_recommendations_and_separated_memory_budgets() -> Non
             for mid in mc.recommended_catalog_ids(memory_gib=small_ram, chip_tier=mc.MODERN_TIER)
         )
 
-    # 32 GB tight SSD mode offers Bare Speed only (modern BF16 / legacy FP16).
+    # 32 GB falls under the 24 GiB planner envelope (21.0 + 3.0 + 1.0 GiB), so
+    # neither 35B pack is offered at 32 GB (avoids 4,096-token floor trap).
     ids_32_mod = mc.recommended_catalog_ids(memory_gib=32, chip_tier=mc.MODERN_TIER)
-    assert "qwen4-35b-a3b-bare-speed" in ids_32_mod
+    assert "qwen4-35b-a3b-bare-speed" not in ids_32_mod
     assert "qwen4-35b-a3b-optimized-speed" not in ids_32_mod
-    assert "qwen4-35b-a3b-bare-speed-fp16" in mc.recommended_catalog_ids(
+    assert "qwen4-35b-a3b-bare-speed-fp16" not in mc.recommended_catalog_ids(
         memory_gib=32, chip_tier=mc.LEGACY_TIER
     )
 
-    # 36 GB Mac recommends Bare Speed first among Qwen4-35B-A3B picks.
+    # 36 GB Mac offers Bare Speed (77K ctx); Optimized Speed starts at 48 GB.
     ids_36_mod = mc.recommended_catalog_ids(memory_gib=36, chip_tier=mc.MODERN_TIER)
-    assert ids_36_mod.index("qwen4-35b-a3b-bare-speed") < ids_36_mod.index(
-        "qwen4-35b-a3b-optimized-speed"
+    assert "qwen4-35b-a3b-bare-speed" in ids_36_mod
+    assert "qwen4-35b-a3b-optimized-speed" not in ids_36_mod
+    assert "qwen4-35b-a3b-optimized-speed" in mc.recommended_catalog_ids(
+        memory_gib=48, chip_tier=mc.MODERN_TIER
     )
     assert "qwen4-35b-a3b-bare-speed" in {
         m.id for m in mc.recommended_models(memory_gib=36, chip_tier=mc.MODERN_TIER)

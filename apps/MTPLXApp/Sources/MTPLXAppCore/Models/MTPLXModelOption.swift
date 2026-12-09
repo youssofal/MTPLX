@@ -1944,7 +1944,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Qwen 4 Bare Speed",
             ],
             sizeBytes: 35_761_600_248,
-            peakMemoryGiB: 32.0,
+            peakMemoryGiB: 36.0,
             recommendedFor: [.modernApple]
         ),
         MTPLXModelOption(
@@ -1963,7 +1963,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Qwen 4 Optimized Speed",
             ],
             sizeBytes: 36_835_336_223,
-            peakMemoryGiB: 36.0,
+            peakMemoryGiB: 48.0,
             recommendedFor: [.modernApple]
         ),
         MTPLXModelOption(
@@ -2006,7 +2006,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             ],
             sizeBytes: 35_761_581_389,
             // Same packs and tensor bytes as the parent; floor carried over.
-            peakMemoryGiB: 32.0,
+            peakMemoryGiB: 36.0,
             recommendedFor: [.legacyApple]
         ),
         MTPLXModelOption(
@@ -2026,7 +2026,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             ],
             sizeBytes: 36_835_317_079,
             // Same packs and tensor bytes as the parent; floor carried over.
-            peakMemoryGiB: 36.0,
+            peakMemoryGiB: 48.0,
             recommendedFor: [.legacyApple]
         ),
         MTPLXModelOption(

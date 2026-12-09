@@ -53341,6 +53341,7 @@ def create_app(state: ServerState) -> FastAPI:
             for task in bg_tasks:
                 task.cancel()
             thermal_pressure_sampler.stop()
+            overdrive_governor = getattr(state, "overdrive", None) or overdrive_governor
             if overdrive_governor is not None and callable(
                 getattr(overdrive_governor, "stop", None)
             ):

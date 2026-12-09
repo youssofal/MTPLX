@@ -382,7 +382,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed",
         size_bytes=35_761_600_248,
-        peak_memory_gib=32.0,
+        peak_memory_gib=36.0,
         ssd_resident_memory_gib=24.0,
         gpu_pinned_memory_gib=36.0,
         recommended_tiers=frozenset({MODERN_TIER}),
@@ -403,7 +403,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed",
         size_bytes=36_835_336_223,
-        peak_memory_gib=36.0,
+        peak_memory_gib=48.0,
         ssd_resident_memory_gib=26.0,
         gpu_pinned_memory_gib=38.0,
         recommended_tiers=frozenset({MODERN_TIER}),
@@ -449,7 +449,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed-FP16",
         size_bytes=35_761_581_389,
-        peak_memory_gib=32.0,
+        peak_memory_gib=36.0,
         ssd_resident_memory_gib=24.0,
         gpu_pinned_memory_gib=36.0,
         recommended_tiers=frozenset({LEGACY_TIER}),
@@ -471,7 +471,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16",
         size_bytes=36_835_317_079,
-        peak_memory_gib=36.0,
+        peak_memory_gib=48.0,
         ssd_resident_memory_gib=26.0,
         gpu_pinned_memory_gib=38.0,
         recommended_tiers=frozenset({LEGACY_TIER}),
@@ -1233,10 +1233,10 @@ def recommended_catalog_ids(
         inkling = ["inkling2-mini-bare-speed"] if INKLING_TIGHT_MAC_OFFER and memory_gib >= 24 else []
         return [*leading[:1], *inkling, *leading[1:], *tiny_ids]
     if memory_gib < 48:
-        # Qwen 4 35B-A3B streams its ~11.9 GiB n-gram table from SSD on 32-47 GB Macs:
-        # 32-35 GB tight SSD mode offers Bare Speed (~24 GiB resident); 36-47 GB
-        # leads Qwen 4 with Bare Speed followed by Optimized Speed (~26 GiB resident).
-        qwen4_mid = [trio4_35b[1]] if memory_gib < 36 else [trio4_35b[1], trio4_35b[0]]
+        # Qwen 4 35B-A3B streams its ~11.9 GiB n-gram table from SSD:
+        # 32 GB falls under the 24 GiB planner envelope (21.0 + 3.0 + 1.0 GiB);
+        # 36-47 GB fits Bare Speed (77K ctx) while Optimized Speed starts at 48 GB.
+        qwen4_mid = [] if memory_gib < 36 else [trio4_35b[1]]
         if speed27_v2 is None:
             inkling16 = [f"{model_id}-fp16" for model_id in _INKLING_IDS] if INKLING_LEGACY_OFFER else []
             return [trio38[0], *inkling16, *trio38[1:], *qwen4_mid, *small, speed27, "gemma4-optimized-speed", speed35, quality27]
