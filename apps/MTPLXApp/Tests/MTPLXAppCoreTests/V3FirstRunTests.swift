@@ -193,7 +193,7 @@ final class V3FirstRunTests: XCTestCase {
 
         let packEvents = events([
             #"{"event":"start","path":"\#(pack.path)","size_bytes":0,"total_bytes":1000}"#,
-            #"{"event":"progress","path":"\#(pack.path)","downloaded_bytes":1000,"total_bytes":1000,"rate_bps":4096}"#,
+            #"{"event":"progress","path":"\#(pack.path)","size_bytes":1000,"total_bytes":1000,"rate_bps":4096}"#,
             #"{"event":"complete","path":"\#(pack.path)","size_bytes":1000,"total_bytes":1000}"#,
         ], destination: pack, state: state)
         XCTAssertEqual(completions(packEvents), [])
@@ -203,7 +203,7 @@ final class V3FirstRunTests: XCTestCase {
 
         let drafterEvents = events([
             #"{"event":"start","path":"\#(drafter)","repo_id":"owner/drafter","size_bytes":0,"total_bytes":200}"#,
-            #"{"event":"progress","path":"\#(drafter)","downloaded_bytes":50,"total_bytes":200,"rate_bps":2048}"#,
+            #"{"event":"progress","path":"\#(drafter)","size_bytes":50,"total_bytes":200,"rate_bps":2048}"#,
             #"{"event":"complete","path":"\#(drafter)","size_bytes":200,"total_bytes":200}"#,
         ], destination: pack, state: state)
         // One line of progress, counted on top of the finished pack.

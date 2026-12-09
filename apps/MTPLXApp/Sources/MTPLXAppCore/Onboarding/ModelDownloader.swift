@@ -523,7 +523,12 @@ public struct ModelDownloader: Sendable {
             case "progress":
                 let rate = double(payload["rate_bps"]) ?? 0
                 let drafterTotal = max(0, int64(payload["total_bytes"]) ?? 0)
-                let drafterBytes = min(max(0, int64(payload["downloaded_bytes"]) ?? 0), drafterTotal)
+                let rawDrafterBytes = int64(payload["downloaded_bytes"])
+                    ?? int64(payload["size_bytes"])
+                    ?? int64(payload["bytes_on_disk"])
+                    ?? int64(payload["bytes"])
+                    ?? 0
+                let drafterBytes = min(max(0, rawDrafterBytes), drafterTotal)
                 return [.progress(
                     bytesOnDisk: pack.bytes + drafterBytes,
                     totalBytes: pack.bytes + drafterTotal,
