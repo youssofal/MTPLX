@@ -77,7 +77,6 @@
 "%@ tuned" = "%@ ayarlandı";
 "%@ updated" = "%@ güncellendi";
 "%@ used" = "%@ kullanıldı";
-"%@ uses its backend defaults for this release." = "%@ bu sürümde arka uç varsayılanlarını kullanır.";
 "%@ · %@ active" = "%@ · %@ etkin";
 "%@ · %@ active: %@" = "%@ · %@ etkin: %@";
 "%@ · %@ advertised" = "%@ · %@ bildirildi";
@@ -465,7 +464,6 @@
 "Default uses Apple's curve. Smart boosts during requests. Max pins verified fans." = "Varsayılan, Apple'ın eğrisini kullanır. Akıllı, istekler sırasında hızlandırır. Maks, doğrulanmış fan hızını sabitler.";
 "Default uses Apple's fan curve, Smart boosts during generation, Max pins verified max." = "Varsayılan Apple'ın fan eğrisini kullanır, Akıllı üretim sırasında hızlandırır, Maks doğrulanmış en yükseği sabitler.";
 "Defaults are picked for your Mac. Open Advanced if you want to tweak." = "Varsayılanlar Mac'inize göre seçilir. İnce ayar yapmak isterseniz Gelişmiş bölümünü açın.";
-"Defaults configured" = "Varsayılanlar yapılandırıldı";
 "Defaults to mtplx in PATH if blank." = "Boş bırakılırsa PATH içindeki mtplx kullanılır.";
 "Defaults to ~/.mtplx/session-bank when blank." = "Boş bırakılırsa ~/.mtplx/session-bank kullanılır.";
 "Degraded" = "Düşük performans";
@@ -898,7 +896,6 @@
 "MTPLX stopped, tap to start" = "MTPLX durdu, başlatmak için dokunun";
 "MTPLX suffix locked" = "MTPLX soneki kilitli";
 "MTPLX took too long to start up." = "MTPLX başlatılırken çok uzun sürdü.";
-"MTPLX will use the model's runtime defaults for this release." = "MTPLX bu sürümde modelin çalışma zamanı varsayılanlarını kullanacak.";
 "MTPLX will use this language everywhere. You can change it later in Settings." = "MTPLX bu dili her yerde kullanacak. Daha sonra Ayarlar'dan değiştirebilirsiniz.";
 "MTPLX: %@" = "MTPLX: %@";
 "mtplx_runtime.json missing or unreadable." = "mtplx_runtime.json eksik ya da okunamıyor.";
@@ -1522,7 +1519,6 @@
 "TTFT" = "TTFT";
 "TTFT %@" = "TTFT %@";
 "Tune %@?" = "%@ ayarlansın mı?";
-"Tune skipped" = "Ayarlama atlandı";
 "Tuning %@" = "%@ ayarlanıyor";
 "Tuning didn't finish" = "Ayarlama tamamlanmadı";
 "Tuning failed before MTPLX could write results." = "Ayarlama, MTPLX sonuçları yazamadan başarısız oldu.";
@@ -1666,7 +1662,7 @@
 "Your installed Hermes is too old for MTPLX. Update it, then recheck." = "Kurulu Hermes sürümünüz MTPLX için çok eski. Güncelleyin, sonra yeniden kontrol edin.";
 "Your Hermes agent is chatting in a Terminal window. Switch to it to keep going, or open a fresh one." = "Hermes aracınız bir Terminal penceresinde sohbet ediyor. Devam etmek için o pencereye geçin ya da yeni bir pencere açın.";
 "Hermes runs in a Terminal window with file, web, browser, and messaging tools. Open it to start chatting." = "Hermes, dosya, web, tarayıcı ve mesajlaşma araçlarıyla bir Terminal penceresinde çalışır. Sohbete başlamak için pencereyi açın.";
-"Ready. Open the dashboard to use this model's backend defaults." = "Hazır. Bu modelin arka uç varsayılanlarını kullanmak için panoyu açın.";
+"MTPLX picks the draft settings for this model." = "Bu modelin taslak ayarlarını MTPLX seçer.";
 "Ready. Open the dashboard to save this setup." = "Hazır. Bu kurulumu kaydetmek için panoyu açın.";
 "Retry verify" = "Doğrulamayı yeniden dene";
 "Use it now" = "Şimdi kullan";
@@ -1930,7 +1926,7 @@
 "Overdrive is on and manages the fans while MTPLX runs. Change it under Model." = "Overdrive açık ve MTPLX çalışırken fanları yönetiyor. Model bölümünden değiştirebilirsiniz.";
 "S-Mode Dial" = "S-Modu Kadranı";
 "Compute Mode" = "Hesaplama Modu";
-"S-Mode drafts in blocks. This setting applies in Default." = "S-Modu bloklar hâlinde taslak oluşturur. Bu ayar Varsayılan'da geçerlidir.";
+"The block drafter is drafting, so MTP depth is not in use." = "Taslağı blok taslakçı çıkarıyor, bu yüzden MTP derinliği kullanılmıyor.";
 "Block drafter acceptance appears after your first response." = "Blok taslakçı kabul oranı ilk yanıtınızdan sonra görünür.";
 "High Power paused, fans holding Max" = "Yüksek Güç duraklatıldı, fanlar Maks'ta tutuluyor";
 "High Power returns in about %lld s" = "Yüksek Güç yaklaşık %lld sn içinde geri döner";
@@ -1968,9 +1964,9 @@
 "How the engine drafts tokens ahead of the model." = "Motorun, modelin önünden token taslağı çıkarma biçimi.";
 "Native MTP" = "Yerel MTP";
 "Block Drafter" = "Blok taslakçı";
-"The engine picks. Default mode drafts with the model's own MTP head." = "Motor seçer. Varsayılan mod, modelin kendi MTP başlığıyla taslak çıkarır.";
-"Drafts with the model's own MTP head. Exact." = "Modelin kendi MTP başlığıyla taslak çıkarır. Tam.";
-"Drafts whole blocks with a separate drafter. Approximate: output can differ from Default." = "Ayrı bir taslakçıyla tüm blokların taslağını çıkarır. Yaklaşık: çıktı Varsayılan'dan farklı olabilir.";
+"The engine picks. In Default mode, Qwen 4 35B-A3B and Inkling 2 Mini draft with DFlash2, the block drafter, on an M5 or newer Mac with 48 GB or more. Everything else drafts with the model's own MTP head." = "Motor seçer. Varsayılan modda Qwen 4 35B-A3B ve Inkling 2 Mini, M5 veya daha yeni çipli ve 48 GB veya daha fazla belleği olan bir Mac'te blok taslakçı DFlash2 ile taslak çıkarır. Diğer her şey modelin kendi MTP başlığıyla taslak çıkarır.";
+"Always drafts with the model's own MTP head, even where DFlash2 is the default. Exact." = "DFlash2'nin varsayılan olduğu yerlerde bile her zaman modelin kendi MTP başlığıyla taslak çıkarır. Tam.";
+"Drafts whole blocks with a separate drafter. In Default mode every token is still verified against the model's weights." = "Ayrı bir taslakçıyla tüm blokların taslağını çıkarır. Varsayılan modda her token yine modelin ağırlıklarıyla doğrulanır.";
 "No drafting. One token at a time, the slowest and simplest path." = "Taslak yok. Her seferinde bir token, en yavaş ve en yalın yol.";
 "Draft depth" = "Taslak derinliği";
 "How many tokens are drafted per step. Auto keeps the depth measured for this model." = "Her adımda kaç token taslağı çıkarıldığı. Otomatik, bu model için ölçülen derinliği korur.";
@@ -2006,7 +2002,7 @@
 "Runs on this Mac with little room for long chats. %.0f GB or more is comfortable." = "Bu Mac'te çalışır ama uzun sohbetler için az yer kalır. %.0f GB veya üzeri rahattır.";
 "Needs %.0f GB of memory to load and %.0f GB to run comfortably." = "Yüklenmek için %.0f GB, rahat çalışmak için %.0f GB bellek gerekir.";
 "Faster drafter" = "Daha hızlı taslakçı";
-"An optional add-on that makes S-Mode draft faster on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "S-Modu'nun, bunu sunan modellerde daha hızlı taslak çıkarmasını sağlayan isteğe bağlı bir eklenti. Yalnızca taslakçıyı indirir; modelin kendisi yeniden indirilmez.";
+"An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "Sunan modellerde tüm blokların taslağını çıkaran isteğe bağlı bir eklenti. Yalnızca taslakçıyı indirir; modelin kendisi yeniden indirilmez.";
 "Files missing: %@ (%@)" = "Eksik dosyalar: %@ (%@)";
 "Files missing: %@" = "Eksik dosyalar: %@";
 "Fetches only the missing files. The rest of the model stays as it is." = "Yalnızca eksik dosyaları getirir. Modelin geri kalanı olduğu gibi kalır.";
@@ -2025,6 +2021,9 @@
 "What it fetched is kept, so trying again resumes." = "İndirilenler saklanır, bu yüzden yeniden denemek kaldığı yerden sürdürür.";
 "Installed. S-Mode drafts with it on this model at the next start. Default mode stays exact and does not use it." = "Kuruldu. S-Modu bir sonraki başlatmadan itibaren bu modelde onunla taslak çıkarır. Varsayılan mod tam kalır ve bunu kullanmaz.";
 "An optional add-on that makes S-Mode draft faster is available for this model. Its folder is one the app only reads, so add it from Terminal:" = "Bu model için, S-Modu'nun daha hızlı taslak çıkarmasını sağlayan isteğe bağlı bir eklenti mevcut. Klasörü uygulama tarafından yalnızca okunur, bu yüzden Terminal'den ekleyin:";
+"The block drafter for this model. %@ Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too." = "Bu modelin blok taslakçısı. %@ Varsayılan mod, M5 veya daha yeni çipli ve 48 GB veya daha fazla belleği olan bir Mac'te onunla taslak çıkarır; S-Modu da onu kullanır.";
+"Installed. From the next start, Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too. Default stays exact." = "Kuruldu. Bir sonraki başlatmadan itibaren Varsayılan mod, M5 veya daha yeni çipli ve 48 GB veya daha fazla belleği olan bir Mac'te onunla taslak çıkarır; S-Modu da onu kullanır. Varsayılan tam kalır.";
+"The block drafter for this model is available. Its folder is one the app only reads, so add it from Terminal:" = "Bu modelin blok taslakçısı mevcut. Klasörü uygulama tarafından yalnızca okunur, bu yüzden Terminal'den ekleyin:";
 "This Mac has an Intel processor" = "Bu Mac'te Intel işlemci var";
 "No recommended model fits this Mac" = "Bu Mac'e uyan önerilen bir model yok";
 "MTPLX runs on Apple Silicon (M1 or later), so there is no model to recommend here. A model folder you already have can still be opened below." = "MTPLX Apple Silicon'da (M1 veya sonrası) çalışır, bu yüzden burada önerilecek bir model yok. Elinizdeki bir model klasörü yine de aşağıdan açılabilir.";

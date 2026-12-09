@@ -127,14 +127,14 @@ final class MiMoCatalogTests: XCTestCase {
     }
 
     func testRecommendationOrderPerModernTier() {
-        let expectedSmall = [bonsaiID, mimoID, nineID] + tinyIDs
+        let expectedSmall = [mimoID, nineID, bonsaiID] + tinyIDs
         XCTAssertEqual(MTPLXModelOption.recommendedCatalogIDs(for: mac("m5", gib: 15.9)), tinyIDs)
         XCTAssertEqual(MTPLXModelOption.recommendedCatalogIDs(for: mac("m5", gib: 16)), expectedSmall)
-        // From 24 GiB Inkling 2 Mini Bare Speed rides second (inklingTightMacOffer, on since
-        // 2026-11-21); MiMo stays right ahead of the Qwen 3.5 9B and Bonsai 2 stays first.
+        // From 24 GiB Inkling 2 Mini Bare Speed leads (inklingTightMacOffer, on since
+        // 2026-11-21; first from MTPLX 3); MiMo stays right ahead of the Qwen 3.5 9B.
         XCTAssertEqual(
             MTPLXModelOption.recommendedCatalogIDs(for: mac("m5", gib: 24)),
-            [bonsaiID, "inkling2-mini-bare-speed", mimoID, nineID] + tinyIDs
+            ["inkling2-mini-bare-speed", mimoID, nineID, bonsaiID] + tinyIDs
         )
         // A 16 GB Mac is never recommended, offered or pre-selected an Inkling pack: the offer
         // starts at 24 GiB and Bare Speed's 18.21 GiB peak is over the machine anyway.
@@ -142,7 +142,7 @@ final class MiMoCatalogTests: XCTestCase {
         let offeredAt16 = MTPLXModelOption.hardwareAwareOfficialCatalog(hardware: sixteen, includeInstalledOverrides: false).map(\.id)
         XCTAssertFalse(MTPLXModelOption.recommendedCatalogIDs(for: sixteen).contains { $0.hasPrefix("inkling") })
         XCTAssertFalse(offeredAt16.contains { $0.hasPrefix("inkling") })
-        XCTAssertEqual(offeredAt16.first, bonsaiID)
+        XCTAssertEqual(offeredAt16.first, mimoID)
         for gib in [16.0, 24, 32, 48, 64, 96, 128, 256] {
             let hardware = mac("m5", gib: gib)
             let raw = MTPLXModelOption.recommendedCatalogIDs(for: hardware)
@@ -152,24 +152,15 @@ final class MiMoCatalogTests: XCTestCase {
             ).map(\.id)
             for ids in [raw, visible] {
                 XCTAssertEqual(ids.filter { $0 == mimoID }.count, 1, "\(gib)")
-                // Immediately ahead of the Qwen 3.5 9B, never the first pick.
+                // Immediately ahead of the Qwen 3.5 9B; the first pick only on the
+                // 16 to 23 GiB tier, where the 9B class leads.
                 XCTAssertEqual(ids.firstIndex(of: mimoID).map { $0 + 1 }, ids.firstIndex(of: nineID), "\(gib)")
-                XCTAssertNotEqual(ids.first, mimoID, "\(gib)")
+                XCTAssertEqual(ids.first == mimoID, gib < 24, "\(gib)")
             }
         }
         let unknown = MTPLXModelOption.recommendedCatalogIDs(for: nil)
         XCTAssertEqual(unknown.firstIndex(of: mimoID).map { $0 + 1 }, unknown.firstIndex(of: nineID))
-        XCTAssertEqual(
-            Array(unknown.suffix(6)),
-            [
-                mimoID,
-                nineID,
-                bonsaiID,
-                "inkling2-mini-bare-speed",
-                "inkling2-mini-optimized-speed",
-                "inkling2-mini-optimized-quality",
-            ]
-        )
+        XCTAssertEqual(Array(unknown.suffix(5)), [mimoID, nineID, bonsaiID] + tinyIDs)
     }
 
     func testLegacyTierNeverListsMiMo() {
@@ -186,19 +177,19 @@ final class MiMoCatalogTests: XCTestCase {
         }
     }
 
-    func testNoDefaultModelChanges() {
+    func testMiMoLeadsOnlyTheSixteenToTwentyThreeGiBTier() {
         for (gib, expected) in [
             (12.0, "qwen35-4b-optimized-speed"),
-            (16.0, bonsaiID),
-            (24.0, bonsaiID),
-            (32.0, "qwen38-27b-optimized-speed"),
-            (128.0, "qwen38-27b-optimized-speed"),
-            (256.0, "flash-next-optimized-speed"),
+            (16.0, mimoID),
+            (24.0, "inkling2-mini-bare-speed"),
+            (32.0, "inkling2-mini-bare-speed"),
+            (128.0, "qwen4-35b-a3b-optimized-quality"),
+            (256.0, "qwen4-35b-a3b-optimized-quality"),
         ] {
             let path = MTPLXAppConfiguration.defaultLocalModelPath(for: mac("m5", gib: gib))
             XCTAssertEqual(MTPLXModelOption.option(matching: path)?.id, expected, "\(gib)")
         }
-        XCTAssertEqual(MTPLXModelOption.recommendedCatalogIDs(for: nil).first, "qwen38-27b-optimized-speed")
+        XCTAssertEqual(MTPLXModelOption.recommendedCatalogIDs(for: nil).first, "qwen4-35b-a3b-optimized-quality")
     }
 
     func testOnboardingChoiceResolvesToMiMoOnTheQwen35Contract() throws {

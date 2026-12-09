@@ -778,7 +778,7 @@ final class W1FSModeAndCoolingTests: XCTestCase {
     func testTheNewWordsAreTranslated() {
         let keys = [
             "S-Mode Dial", "Compute Mode", "set by macOS", "GPU power", "Thermal pressure",
-            "S-Mode drafts in blocks. This setting applies in Default.",
+            "The block drafter is drafting, so MTP depth is not in use.",
             "Block drafter acceptance appears after your first response.",
             "High Power paused, fans holding Max",
             "Applies until MTPLX restarts. Turn on Advanced in Settings to keep it.",

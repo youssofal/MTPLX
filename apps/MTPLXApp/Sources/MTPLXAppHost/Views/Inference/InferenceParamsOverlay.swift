@@ -37,7 +37,7 @@ import MTPLXAppCore
 // a reply - generation only stops on EOS or when the context window is
 // exhausted.
 //
-// What the panel says is what runs. While the S-Mode block drafter owns
+// What the panel says is what runs. While the block drafter owns
 // drafting, the MTP depth slider and the Adaptive depth control give way
 // to one read-only line, `Block Drafter · M=4`.
 //
@@ -69,7 +69,7 @@ struct InferenceParamsSnapshot: Equatable, Sendable {
     let activeComputeMode: MTPLXComputeMode
     /// Cached local drafter presence (`block_drafter/` or `drafter/`).
     let hasLocalDrafter: Bool
-    /// Whether update check advertised an optional S-Mode drafter.
+    /// Whether update check advertised an optional block drafter.
     let hasOptionalDrafter: Bool
     /// Daemon-reported S-Mode support flag when running.
     let healthSModeSupported: Bool?
@@ -77,7 +77,7 @@ struct InferenceParamsSnapshot: Equatable, Sendable {
     /// choice then has nothing to restart and applies as it is picked.
     let engineUp: Bool
     let cooling: CoolingTierReadout
-    /// Set while the S-Mode block drafter owns drafting.
+    /// Set while the block drafter owns drafting, in Default mode or S-Mode.
     let blockDrafter: BlockDrafterReadout?
 
     @MainActor
@@ -1240,15 +1240,16 @@ struct InferenceParamsOverlay: View, Equatable {
         }
     }
 
-    /// What drafts while the S-Mode block drafter owns it. Read-only: the
-    /// drafter picks its own block width, and the MTP depth and adaptive
-    /// policy below it would be controls for a lane that is not running.
+    /// What drafts while the block drafter owns it, beside the mode that is
+    /// running. Read-only: the drafter picks its own block width, and the MTP
+    /// depth and adaptive policy below it would be controls for a lane that
+    /// is not running.
     @ViewBuilder
     private func blockDrafterSection(_ blockDrafter: BlockDrafterReadout) -> some View {
         InferenceSection(visible: rowsVisibleCount > 4) {
             sectionHeader(tr("Speculation").uppercased())
             HStack {
-                Text(MTPLXComputeMode.smodeStandard.title)
+                Text(snapshot.activeComputeMode.title)
                     .font(.system(size: 12))
                     .foregroundStyle(Brand.typeBody)
                 Spacer()
@@ -1258,7 +1259,7 @@ struct InferenceParamsOverlay: View, Equatable {
                     .monospacedDigit()
             }
             .accessibilityElement(children: .combine)
-            Text(tr("S-Mode drafts in blocks. This setting applies in Default."))
+            Text(tr("The block drafter is drafting, so MTP depth is not in use."))
                 .font(.caption2)
                 .foregroundStyle(Brand.typeTertiary)
                 .fixedSize(horizontal: false, vertical: true)

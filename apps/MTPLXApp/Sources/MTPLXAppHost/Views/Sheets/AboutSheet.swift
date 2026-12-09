@@ -77,7 +77,7 @@ struct AboutSheet: View {
         sectionHeader(tr("RUNTIME"))
         VStack(alignment: .leading, spacing: 6) {
             row(tr("Model"), value: health?.model ?? "--")
-            // Under the S-Mode block drafter the lane has no MTP depth: it
+            // Under the block drafter the lane has no MTP depth: it
             // is named by its block width.
             if let blockDrafter = BlockDrafterReadout(health: health, settings: backend.settings) {
                 row(tr("Generation"), value: blockDrafter.label)

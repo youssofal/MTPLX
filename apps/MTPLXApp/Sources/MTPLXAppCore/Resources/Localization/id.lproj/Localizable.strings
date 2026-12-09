@@ -77,7 +77,6 @@
 "%@ tuned" = "%@ disetel";
 "%@ updated" = "%@ diperbarui";
 "%@ used" = "%@ terpakai";
-"%@ uses its backend defaults for this release." = "%@ menggunakan default backend-nya untuk rilis ini.";
 "%@ · %@ active" = "%@ · %@ aktif";
 "%@ · %@ active: %@" = "%@ · %@ aktif: %@";
 "%@ · %@ advertised" = "%@ · %@ diumumkan";
@@ -465,7 +464,6 @@
 "Default uses Apple's curve. Smart boosts during requests. Max pins verified fans." = "Default memakai kurva Apple. Smart menaikkan kipas selama permintaan. Maks menyematkan kipas terverifikasi.";
 "Default uses Apple's fan curve, Smart boosts during generation, Max pins verified max." = "Default memakai kurva kipas Apple, Smart menaikkan kipas selama generasi, Maks menyematkan maksimum terverifikasi.";
 "Defaults are picked for your Mac. Open Advanced if you want to tweak." = "Default dipilih untuk Mac Anda. Buka Lanjutan jika ingin menyesuaikan.";
-"Defaults configured" = "Default dikonfigurasi";
 "Defaults to mtplx in PATH if blank." = "Jika kosong, memakai mtplx di PATH.";
 "Defaults to ~/.mtplx/session-bank when blank." = "Jika kosong, memakai ~/.mtplx/session-bank.";
 "Degraded" = "Terdegradasi";
@@ -898,7 +896,6 @@
 "MTPLX stopped, tap to start" = "MTPLX dihentikan, ketuk untuk memulai";
 "MTPLX suffix locked" = "Sufiks MTPLX dikunci";
 "MTPLX took too long to start up." = "MTPLX membutuhkan waktu terlalu lama untuk memulai.";
-"MTPLX will use the model's runtime defaults for this release." = "MTPLX akan menggunakan default runtime model untuk rilis ini.";
 "MTPLX will use this language everywhere. You can change it later in Settings." = "MTPLX akan menggunakan bahasa ini di semua bagian. Anda dapat mengubahnya nanti di Pengaturan.";
 "MTPLX: %@" = "MTPLX: %@";
 "mtplx_runtime.json missing or unreadable." = "mtplx_runtime.json tidak ada atau tidak dapat dibaca.";
@@ -1522,7 +1519,6 @@
 "TTFT" = "TTFT";
 "TTFT %@" = "TTFT %@";
 "Tune %@?" = "Setel %@?";
-"Tune skipped" = "Penyetelan dilewati";
 "Tuning %@" = "Menyetel %@";
 "Tuning didn't finish" = "Penyetelan belum selesai";
 "Tuning failed before MTPLX could write results." = "Penyetelan gagal sebelum MTPLX dapat menulis hasil.";
@@ -1666,7 +1662,7 @@
 "Your installed Hermes is too old for MTPLX. Update it, then recheck." = "Versi Hermes yang terpasang terlalu lama untuk MTPLX. Perbarui, lalu periksa ulang.";
 "Your Hermes agent is chatting in a Terminal window. Switch to it to keep going, or open a fresh one." = "Agen Hermes Anda sedang mengobrol di jendela Terminal. Beralihlah ke sana untuk melanjutkan, atau buka jendela baru.";
 "Hermes runs in a Terminal window with file, web, browser, and messaging tools. Open it to start chatting." = "Hermes berjalan di jendela Terminal dengan alat file, web, browser, dan perpesanan. Buka untuk mulai mengobrol.";
-"Ready. Open the dashboard to use this model's backend defaults." = "Siap. Buka dashboard untuk menggunakan default backend model ini.";
+"MTPLX picks the draft settings for this model." = "MTPLX memilih pengaturan draf untuk model ini.";
 "Ready. Open the dashboard to save this setup." = "Siap. Buka dashboard untuk menyimpan penyiapan ini.";
 "Retry verify" = "Coba verifikasi lagi";
 "Use it now" = "Gunakan sekarang";
@@ -1930,7 +1926,7 @@
 "Overdrive is on and manages the fans while MTPLX runs. Change it under Model." = "Overdrive aktif dan mengatur kipas selama MTPLX berjalan. Ubah di bagian Model.";
 "S-Mode Dial" = "Dial Mode S";
 "Compute Mode" = "Mode Komputasi";
-"S-Mode drafts in blocks. This setting applies in Default." = "Mode S membuat draf per blok. Pengaturan ini berlaku di Default.";
+"The block drafter is drafting, so MTP depth is not in use." = "Drafter blok sedang membuat draf, jadi kedalaman MTP tidak dipakai.";
 "Block drafter acceptance appears after your first response." = "Penerimaan drafter blok muncul setelah respons pertama Anda.";
 "High Power paused, fans holding Max" = "Daya Tinggi dijeda, kipas tetap di Maks";
 "High Power returns in about %lld s" = "Daya Tinggi kembali dalam sekitar %lld dtk";
@@ -1968,9 +1964,9 @@
 "How the engine drafts tokens ahead of the model." = "Cara engine membuat draf token mendahului model.";
 "Native MTP" = "MTP native";
 "Block Drafter" = "Drafter blok";
-"The engine picks. Default mode drafts with the model's own MTP head." = "Engine yang memilih. Mode Default membuat draf dengan head MTP milik model.";
-"Drafts with the model's own MTP head. Exact." = "Membuat draf dengan head MTP milik model. Eksak.";
-"Drafts whole blocks with a separate drafter. Approximate: output can differ from Default." = "Membuat draf blok utuh dengan drafter terpisah. Aproksimasi: keluaran bisa berbeda dari Default.";
+"The engine picks. In Default mode, Qwen 4 35B-A3B and Inkling 2 Mini draft with DFlash2, the block drafter, on an M5 or newer Mac with 48 GB or more. Everything else drafts with the model's own MTP head." = "Engine yang memilih. Dalam mode Default, Qwen 4 35B-A3B dan Inkling 2 Mini membuat draf dengan DFlash2, drafter blok, pada Mac dengan M5 atau lebih baru dan 48 GB atau lebih. Selain itu, draf dibuat dengan head MTP milik model.";
+"Always drafts with the model's own MTP head, even where DFlash2 is the default. Exact." = "Selalu membuat draf dengan head MTP milik model, bahkan saat DFlash2 menjadi default. Eksak.";
+"Drafts whole blocks with a separate drafter. In Default mode every token is still verified against the model's weights." = "Membuat draf blok utuh dengan drafter terpisah. Dalam mode Default, setiap token tetap diverifikasi dengan bobot model.";
 "No drafting. One token at a time, the slowest and simplest path." = "Tanpa draf. Satu token setiap kali, jalur paling lambat dan paling sederhana.";
 "Draft depth" = "Kedalaman draf";
 "How many tokens are drafted per step. Auto keeps the depth measured for this model." = "Berapa token yang didraf per langkah. Otomatis mempertahankan kedalaman yang terukur untuk model ini.";
@@ -2006,7 +2002,7 @@
 "Runs on this Mac with little room for long chats. %.0f GB or more is comfortable." = "Berjalan di Mac ini dengan sedikit ruang untuk obrolan panjang. %.0f GB atau lebih terasa lega.";
 "Needs %.0f GB of memory to load and %.0f GB to run comfortably." = "Membutuhkan %.0f GB memori untuk dimuat dan %.0f GB untuk berjalan dengan lega.";
 "Faster drafter" = "Drafter lebih cepat";
-"An optional add-on that makes S-Mode draft faster on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "Add-on opsional yang membuat Mode S membuat draf lebih cepat pada model yang menyediakannya. Hanya mengunduh drafter; modelnya sendiri tidak diunduh lagi.";
+"An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "Add-on opsional yang membuat draf blok utuh pada model yang menyediakannya. Hanya mengunduh drafter; modelnya sendiri tidak diunduh lagi.";
 "Files missing: %@ (%@)" = "File hilang: %@ (%@)";
 "Files missing: %@" = "File hilang: %@";
 "Fetches only the missing files. The rest of the model stays as it is." = "Hanya mengambil file yang hilang. Sisa model tetap seperti adanya.";
@@ -2025,6 +2021,9 @@
 "What it fetched is kept, so trying again resumes." = "Yang sudah diambil tetap disimpan, jadi mencoba lagi akan melanjutkan.";
 "Installed. S-Mode drafts with it on this model at the next start. Default mode stays exact and does not use it." = "Terpasang. Mode S membuat draf dengannya pada model ini mulai awal berikutnya. Mode Default tetap eksak dan tidak memakainya.";
 "An optional add-on that makes S-Mode draft faster is available for this model. Its folder is one the app only reads, so add it from Terminal:" = "Add-on opsional yang membuat Mode S membuat draf lebih cepat tersedia untuk model ini. Foldernya hanya dibaca aplikasi, jadi tambahkan dari Terminal:";
+"The block drafter for this model. %@ Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too." = "Drafter blok untuk model ini. %@ Mode Default membuat draf dengannya pada Mac dengan M5 atau lebih baru dan 48 GB atau lebih, begitu juga Mode S.";
+"Installed. From the next start, Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too. Default stays exact." = "Terpasang. Mulai awal berikutnya, mode Default membuat draf dengannya pada Mac dengan M5 atau lebih baru dan 48 GB atau lebih, begitu juga Mode S. Default tetap eksak.";
+"The block drafter for this model is available. Its folder is one the app only reads, so add it from Terminal:" = "Drafter blok untuk model ini tersedia. Foldernya hanya dibaca aplikasi, jadi tambahkan dari Terminal:";
 "This Mac has an Intel processor" = "Mac ini memiliki prosesor Intel";
 "No recommended model fits this Mac" = "Tidak ada model rekomendasi yang cocok untuk Mac ini";
 "MTPLX runs on Apple Silicon (M1 or later), so there is no model to recommend here. A model folder you already have can still be opened below." = "MTPLX berjalan di Apple Silicon (M1 atau lebih baru), jadi tidak ada model untuk direkomendasikan di sini. Folder model yang sudah Anda miliki tetap dapat dibuka di bawah.";

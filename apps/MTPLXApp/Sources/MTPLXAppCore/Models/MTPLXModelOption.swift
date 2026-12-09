@@ -106,6 +106,12 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     /// size + typical KV-cache overhead because their runtime jsons
     /// don't carry a `peak_gib` field.
     public var peakMemoryGiB: Double
+    /// Measured peak with the n-gram table streamed from SSD, in GiB, for a
+    /// pack that carries one; nil when the pack has no table to stream. The
+    /// table is paged in on demand, so this is what the pack needs resident,
+    /// while `peakMemoryGiB` stays the figure the pack's card states.
+    /// Mirrors CatalogModel.ssd_resident_memory_gib.
+    public var ssdResidentMemoryGiB: Double?
     /// Which Mac tiers the model is recommended for. Drives the green
     /// "Recommended for your Mac" badge on the model-pick step. M1/M2
     /// Speed → FP16 routing happens in `ModelPickStep`, not here.
@@ -126,6 +132,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         aliases: [String] = [],
         sizeBytes: Int64 = 0,
         peakMemoryGiB: Double = 0,
+        ssdResidentMemoryGiB: Double? = nil,
         recommendedFor: [ChipTier] = [],
         arOnly: Bool = false,
         catalogDenseShape: [Int]? = nil
@@ -140,6 +147,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         self.aliases = aliases
         self.sizeBytes = sizeBytes
         self.peakMemoryGiB = peakMemoryGiB
+        self.ssdResidentMemoryGiB = ssdResidentMemoryGiB
         self.recommendedFor = recommendedFor
         self.arOnly = arOnly
         self.catalogDenseShape = catalogDenseShape
@@ -155,6 +163,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         aliases: [String] = [],
         sizeBytes: Int64 = 0,
         peakMemoryGiB: Double = 0,
+        ssdResidentMemoryGiB: Double? = nil,
         recommendedFor: [ChipTier] = [],
         arOnly: Bool = false,
         catalogDenseShape: [Int]? = nil
@@ -169,6 +178,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             aliases: aliases,
             sizeBytes: sizeBytes,
             peakMemoryGiB: peakMemoryGiB,
+            ssdResidentMemoryGiB: ssdResidentMemoryGiB,
             recommendedFor: recommendedFor,
             arOnly: arOnly,
             catalogDenseShape: catalogDenseShape
@@ -182,6 +192,14 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         detail = text
         detailLocalizationKey = nil
         isOnDisconnectedDrive = true
+    }
+
+    /// The least unified memory the pack loads in: its SSD-streamed peak when
+    /// it has one, else its peak. The recommendation filter and the model
+    /// card's fit both read this one figure, so a card that is offered is a
+    /// card that loads. Mirrors CatalogModel.effective_resident_memory_gib.
+    public var effectiveResidentMemoryGiB: Double {
+        ssdResidentMemoryGiB ?? peakMemoryGiB
     }
 
     /// Resolves only app-authored catalog text. Arbitrary details supplied by
@@ -202,6 +220,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         case aliases
         case sizeBytes
         case peakMemoryGiB
+        case ssdResidentMemoryGiB
         case recommendedFor
         case arOnly
         case catalogDenseShape
@@ -220,6 +239,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         aliases = try container.decodeIfPresent([String].self, forKey: .aliases) ?? []
         sizeBytes = try container.decodeIfPresent(Int64.self, forKey: .sizeBytes) ?? 0
         peakMemoryGiB = try container.decodeIfPresent(Double.self, forKey: .peakMemoryGiB) ?? 0
+        ssdResidentMemoryGiB = try container.decodeIfPresent(Double.self, forKey: .ssdResidentMemoryGiB)
         recommendedFor = try container.decodeIfPresent([ChipTier].self, forKey: .recommendedFor) ?? []
         arOnly = try container.decodeIfPresent(Bool.self, forKey: .arOnly) ?? false
         let decodedID = id
@@ -1922,12 +1942,15 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         // its MTP head, the full BF16 vision tower and an n-gram table that
         // streams from SSD. Sizes are the exact byte sum of each built pack
         // folder (2026-12-04 build, measured 2026-12-05; the cards' download
-        // totals agree). No serving high-water mark is recorded for
-        // these packs yet, so `peakMemoryGiB` is the unified-memory floor each
-        // pack's card states (32 / 36 / 64 GB), which offers a pack exactly
-        // where its card does; a measured peak replaces it when one exists.
-        // The catalog rows only: the recommendation order belongs to
-        // model_catalog.recommended_catalog_ids and follows it.
+        // totals agree). `peakMemoryGiB` is the unified-memory figure shared
+        // with model_catalog.py (36 / 48 / 64). `ssdResidentMemoryGiB` is the
+        // measured serving peak with the n-gram table streamed from SSD, the
+        // app's default: the higher of the Default and S-Mode rows of the
+        // uncapped 26K coding session on an M5 Max, 8 to 9 December 2026
+        // (outputs/v3-release-plan-20261208/MEASUREMENTS.md, section 2). With
+        // the table pinned on the GPU the Bare Speed pack measured 37.99 GiB.
+        // The recommendation order is recommendedCatalogIDs, which mirrors
+        // model_catalog.recommended_catalog_ids.
         MTPLXModelOption(
             id: "qwen4-35b-a3b-bare-speed",
             displayName: "Qwen 4 35B-A3B Bare Speed",
@@ -1945,6 +1968,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             ],
             sizeBytes: 35_761_600_248,
             peakMemoryGiB: 36.0,
+            ssdResidentMemoryGiB: 26.07,
             recommendedFor: [.modernApple]
         ),
         MTPLXModelOption(
@@ -1964,6 +1988,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             ],
             sizeBytes: 36_835_336_223,
             peakMemoryGiB: 48.0,
+            ssdResidentMemoryGiB: 27.07,
             recommendedFor: [.modernApple]
         ),
         MTPLXModelOption(
@@ -1983,12 +2008,14 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             ],
             sizeBytes: 52_224_663_340,
             peakMemoryGiB: 64.0,
+            ssdResidentMemoryGiB: 40.59,
             recommendedFor: [.modernApple]
         ),
         // Qwen 4 35B-A3B FP16 precision siblings: the same quantized packs,
         // every 16-bit tensor cast bf16 -> fp16, so M1 and M2 Macs (no native
         // bf16) run the identical model. The legacy tier's face of the trio,
-        // as the Qwen 3.8 FP16 siblings are.
+        // as the Qwen 3.8 FP16 siblings are. Each carries its own measured
+        // FP16 peak from the same scorecard.
         MTPLXModelOption(
             id: "qwen4-35b-a3b-bare-speed-fp16",
             displayName: "Qwen 4 35B-A3B Bare Speed FP16",
@@ -2005,8 +2032,8 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Qwen 4 Bare Speed FP16",
             ],
             sizeBytes: 35_761_581_389,
-            // Same packs and tensor bytes as the parent; floor carried over.
             peakMemoryGiB: 36.0,
+            ssdResidentMemoryGiB: 26.07,
             recommendedFor: [.legacyApple]
         ),
         MTPLXModelOption(
@@ -2025,8 +2052,8 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Qwen 4 Optimized Speed FP16",
             ],
             sizeBytes: 36_835_317_079,
-            // Same packs and tensor bytes as the parent; floor carried over.
             peakMemoryGiB: 48.0,
+            ssdResidentMemoryGiB: 27.07,
             recommendedFor: [.legacyApple]
         ),
         MTPLXModelOption(
@@ -2045,8 +2072,9 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Qwen 4 Optimized Quality FP16",
             ],
             sizeBytes: 52_224_669_477,
-            // Same packs and tensor bytes as the parent; floor carried over.
             peakMemoryGiB: 64.0,
+            // The FP16 S-Mode row measured higher than its BF16 parent.
+            ssdResidentMemoryGiB: 42.39,
             recommendedFor: [.legacyApple]
         ),
         // Qwen 3.8 Flash-Next (day-0 native, 2026-08-26): the 125B-A6B
@@ -2603,7 +2631,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         includeInstalledOverrides: Bool = true
     ) -> [MTPLXModelOption] {
         var rows = recommendedCatalogIDs(for: hardware).compactMap(optionWithID)
-        if let hardware {
+        if let hardware, hardware.unifiedMemoryGiB > 0 {
             rows = rows.filter { option in
                 shouldShowOfficialOption(option, hardware: hardware)
             }
@@ -2625,119 +2653,128 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         return rows
     }
 
-    /// Ordered fresh-user model matrix shared by the top-left picker
-    /// and first-run onboarding. The rebuilt 4B pair (2026-07-19) leads
-    /// the sub-16GB tiers and trails every larger modern tier: bigger
-    /// Macs should be steered at the 27B/35B class first, but the tiny
-    /// pair stays discoverable as the fast-small pick everywhere. No
-    /// fp16 4B siblings exist yet, so the legacy (M1/M2) matrix keeps
-    /// its fp16-only entries.
+    /// Ordered fresh-user model matrix shared by the top-left picker and
+    /// first-run onboarding: one list per memory tier (13) and chip tier (2).
+    /// The V3 flagships lead wherever they fit. Qwen 4 35B-A3B leads from
+    /// 36 GiB (Bare Speed), 48 GiB (Optimized Speed) and 64 GiB (Optimized
+    /// Quality); Inkling 2 Mini Bare Speed leads from 24 to 35 GiB; the 9B
+    /// class leads from 16 to 23 GiB; below that the 4B pair is the whole
+    /// list. M1 and M2 Macs get the FP16 sibling of every pack that has one,
+    /// and the 4B pair as built (no FP16 4B exists), so an 8 GB M1 or M2 has
+    /// a model it can pick. Mirrors model_catalog.recommended_catalog_ids row
+    /// for row; tests/fixtures/release_2114_recommendations.json pins both.
+    ///
+    /// Bonsai 2 joins at this bound, with the 9B class.
     public static let bonsaiRecommendationMinGiB: Double = 16.0
-    /// Inkling 2 Mini Bare Speed on 24 to 31 GiB Macs, directly after the tier's first pick. On
+    /// Inkling 2 Mini Bare Speed on 24 to 31 GiB Macs, where it leads. On
     /// (21 November). In a simulated 24 GiB envelope the memory plan serves a 24,576-token window,
     /// one in which every conversation can take its next turn (22 November): a 20K prompt, turns of
     /// 532 and 3,729 new tokens, an image, inside the 18 GiB engine budget (peak 17.92 GiB), no swap.
     /// True is the whole switch. Mirrors model_catalog.INKLING_TIGHT_MAC_OFFER.
     public static let inklingTightMacOffer = true
-    /// The Inkling 2 Mini FP16 siblings on M1 and M2 Macs (32 GiB and up), where the modern tier
+    /// The Inkling 2 Mini FP16 siblings on M1 and M2 Macs, where the modern tier
     /// gives the trio. On by the founder's order of 21 November; their FP16 numbers are checked on
     /// an M5 and the M1-M4 rehearsal switch, not yet on an M1 or M2 itself. True is the whole
     /// switch. Mirrors model_catalog.INKLING_LEGACY_OFFER.
     public static let inklingLegacyOffer = true
 
-    public static func recommendedCatalogIDs(
-        for hardware: DetectedHardware?,
-        bonsaiMinimumGiB: Double = bonsaiRecommendationMinGiB
-    ) -> [String] {
+    public static func recommendedCatalogIDs(for hardware: DetectedHardware?) -> [String] {
         guard let hardware else { return modernTopRecommendationIDs }
-        switch hardware.tier {
-        case .intel:
-            return []
-        case .legacyApple:
-            var ids = recommendationIDs(
-                memoryGiB: hardware.unifiedMemoryGiB,
-                small: ["qwen35-9b-optimized-speed-fp16"],
-                speed27: "optimized-speed-fp16",
-                speed27V2: nil,
-                speed35: "qwen36-35b-a3b-optimized-speed-fp16",
-                balance35: "qwen36-35b-a3b-optimized-balance-fp16",
-                quality27: "optimized-quality-fp16",
-                trio38: qwen38TrioIDs.map { "\($0)-fp16" }
-            )
-            if inklingLegacyOffer && hardware.unifiedMemoryGiB >= 48 {
-                ids.append(contentsOf: inklingIDs.map { "\($0)-fp16" })
-            } else if inklingLegacyOffer && hardware.unifiedMemoryGiB >= 32 {
-                ids.insert(contentsOf: inklingIDs.map { "\($0)-fp16" }, at: min(1, ids.count))
-            }
-            return ids
-        case .modernApple, .unknown:
-            let tinyIDs = ["qwen35-4b-optimized-speed", "qwen35-4b-optimized-quality"]
-            if hardware.unifiedMemoryGiB < 16 {
-                return tinyIDs
-            }
-            var ids = recommendationIDs(
-                memoryGiB: hardware.unifiedMemoryGiB,
-                small: modernSmallIDs,
-                speed27: "optimized-speed",
-                speed27V2: "optimized-speed-v2",
-                speed35: "qwen36-35b-a3b-optimized-speed",
-                balance35: "qwen36-35b-a3b-optimized-balance",
-                quality27: "optimized-quality",
-                trio38: qwen38TrioIDs
-            )
-            let bonsai = "bonsai-2-27b-optimized-speed"
-            if hardware.unifiedMemoryGiB < 32 {
-                // Bonsai leads from its bound and follows the 9B-class picks below it.
-                let position = hardware.unifiedMemoryGiB >= bonsaiMinimumGiB ? 0 : modernSmallIDs.count
-                ids.insert(bonsai, at: position)
-            } else {
-                ids.append(bonsai)
-            }
-            if hardware.unifiedMemoryGiB >= 48 {
-                ids.append(contentsOf: inklingIDs)
-            } else if hardware.unifiedMemoryGiB < 32 {
-                if inklingTightMacOffer && hardware.unifiedMemoryGiB >= 24 {
-                    ids.insert("inkling2-mini-bare-speed", at: min(1, ids.count))
-                }
-            } else {
-                // From 32 to 47 GiB the Inkling trio rides directly after the tier's first pick.
-                ids.insert(contentsOf: inklingIDs, at: min(1, ids.count))
-            }
-            // The raw list and the peak-filtered list both mirror Python.
-            if hardware.unifiedMemoryGiB >= 96,
-               let trioEnd = ids.lastIndex(where: { qwen38TrioIDs.contains($0) }) {
-                ids.insert(contentsOf: flashNextIDs, at: ids.index(after: trioEnd))
-            }
-            if hardware.unifiedMemoryGiB < 128 {
-                // Its wired floor (80.3 GiB) is above a 96 GB Mac's stock GPU limit (about 72 GiB).
-                ids.removeAll { $0 == "flash-next-optimized-speed" }
-            }
-            if hardware.unifiedMemoryGiB >= 256 {
-                // Optimized Speed leads and Optimized Quality follows, as the 27B trio does.
-                let leading = ["flash-next-optimized-speed", "flash-next-optimized-quality"]
-                ids.removeAll { leading.contains($0) }
-                ids.insert(contentsOf: leading, at: 0)
-            }
-            ids.append(contentsOf: tinyIDs)
-            return ids
+        if hardware.tier == .intel { return [] }
+        let legacy = hardware.tier == .legacyApple
+        func sibling(_ id: String) -> String { legacy ? "\(id)-fp16" : id }
+
+        let small = legacy ? ["qwen35-9b-optimized-speed-fp16"] : modernSmallIDs
+        let speed27 = sibling("optimized-speed")
+        let quality27 = sibling("optimized-quality")
+        let speed35 = sibling("qwen36-35b-a3b-optimized-speed")
+        let balance35 = sibling("qwen36-35b-a3b-optimized-balance")
+        let gemma = "gemma4-optimized-speed"
+        // Modern chips only: no FP16 build of either exists.
+        let speed27V2 = legacy ? [] : ["optimized-speed-v2"]
+        let bonsai = legacy ? [] : ["bonsai-2-27b-optimized-speed"]
+        let inkling = legacy && !inklingLegacyOffer ? [] : inklingIDs.map(sibling)
+        let trio38 = qwen38TrioIDs.map(sibling)
+        let qwen4Speed = sibling("qwen4-35b-a3b-optimized-speed")
+        let qwen4Bare = sibling("qwen4-35b-a3b-bare-speed")
+        let qwen4Quality = sibling("qwen4-35b-a3b-optimized-quality")
+
+        // From 48 GiB every tier shares one tail behind its Qwen 4 lead.
+        let tail = inkling + trio38 + speed27V2
+            + [speed27, quality27, speed35, balance35, gemma] + small + bonsai + tinyIDs
+        let qwen4Lead = [qwen4Quality, qwen4Speed, qwen4Bare]
+
+        guard hardware.unifiedMemoryGiB > 0 else {
+            // Memory unknown: the chip's full list, unfiltered.
+            return legacy ? qwen4Lead + tail : modernTopRecommendationIDs
         }
+        if hardware.unifiedMemoryGiB < bonsaiRecommendationMinGiB {
+            return tinyIDs
+        }
+        if hardware.unifiedMemoryGiB < 32 {
+            let lead = inklingTightMacOffer && hardware.unifiedMemoryGiB >= 24 ? Array(inkling.prefix(1)) : []
+            return lead + small + bonsai + tinyIDs
+        }
+        if hardware.unifiedMemoryGiB < 48 {
+            // 32 GiB: Inkling 2 Mini Bare Speed leads, then Qwen 3.8 27B Optimized Speed.
+            // 36 GiB: Qwen 4 35B-A3B Bare Speed leads; its n-gram table streams from SSD.
+            let lead = (hardware.unifiedMemoryGiB >= 36 ? [qwen4Bare] : [])
+                + inkling.prefix(1) + trio38.prefix(1) + inkling.dropFirst() + trio38.dropFirst()
+            if legacy {
+                return lead + small + [speed27, gemma, speed35, quality27] + tinyIDs
+            }
+            return lead + speed27V2 + [speed27] + small + [gemma, speed35, quality27] + bonsai + tinyIDs
+        }
+        if hardware.unifiedMemoryGiB < 64 {
+            return [qwen4Speed, qwen4Bare] + tail
+        }
+        // Flash-Next joins on M3 and later from 96 GiB; no FP16 build exists.
+        guard !legacy, hardware.unifiedMemoryGiB >= 96 else {
+            return qwen4Lead + tail
+        }
+        if hardware.unifiedMemoryGiB < 192 {
+            // Optimized Speed's wired floor (80.3 GiB) is above a 96 GB Mac's stock GPU limit (about 72 GiB).
+            let flashNext = hardware.unifiedMemoryGiB >= 128
+                ? ["flash-next-bare-speed", "flash-next-optimized-speed"]
+                : ["flash-next-bare-speed"]
+            return [qwen4Quality, qwen4Speed] + flashNext + [qwen4Bare] + tail
+        }
+        // From 192 GiB Flash-Next Optimized Speed and Optimized Quality sit directly behind the
+        // lead. Through 2.13 they led instead, from `hardware.unifiedMemoryGiB >= 256`.
+        return [
+            qwen4Quality,
+            "flash-next-optimized-speed",
+            "flash-next-optimized-quality",
+            qwen4Speed,
+            qwen4Bare,
+            "flash-next-bare-speed",
+        ] + tail
     }
 
+    /// Never offer a pack whose least resident memory is more than the Mac
+    /// has. Mirrors the filter in model_catalog.recommended_models.
     private static func shouldShowOfficialOption(
         _ option: MTPLXModelOption,
         hardware: DetectedHardware
     ) -> Bool {
-        if hardware.tier == .intel { return false }
-        return hardware.unifiedMemoryGiB >= option.peakMemoryGiB
+        hardware.unifiedMemoryGiB >= option.effectiveResidentMemoryGiB
     }
 
+    /// The list when nothing is known about the Mac. Mirrors
+    /// model_catalog._MODERN_TOP_RECOMMENDATION_IDS.
     private static let modernTopRecommendationIDs = [
+        "qwen4-35b-a3b-optimized-quality",
+        "qwen4-35b-a3b-optimized-speed",
+        "qwen4-35b-a3b-bare-speed",
+        "flash-next-optimized-speed",
+        "flash-next-optimized-quality",
+        "flash-next-bare-speed",
+        "inkling2-mini-bare-speed",
+        "inkling2-mini-optimized-speed",
+        "inkling2-mini-optimized-quality",
         "qwen38-27b-optimized-speed",
         "qwen38-27b-bare-speed",
         "qwen38-27b-optimized-quality",
-        "flash-next-bare-speed",
-        "flash-next-optimized-speed",
-        "flash-next-optimized-quality",
         "optimized-speed-v2",
         "optimized-speed",
         "optimized-quality",
@@ -2747,75 +2784,43 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         "mimo-v26-qwen-9b-optimized-speed",
         "qwen35-9b-optimized-speed",
         "bonsai-2-27b-optimized-speed",
-        "inkling2-mini-bare-speed",
-        "inkling2-mini-optimized-speed",
-        "inkling2-mini-optimized-quality",
+        "qwen35-4b-optimized-speed",
+        "qwen35-4b-optimized-quality",
+    ]
+
+    /// The rebuilt 4B pair (2026-07-19): the whole list below 16 GiB and the
+    /// last two rows of every larger tier, so the fast-small pick stays
+    /// discoverable everywhere. Both chip tiers share it: no FP16 4B exists.
+    private static let tinyIDs = [
+        "qwen35-4b-optimized-speed",
+        "qwen35-4b-optimized-quality",
     ]
 
     /// The 9B-class speed picks on modern chips. MiMo V2.6 Qwen 9B rides
-    /// immediately ahead of the Qwen 3.5 9B wherever the 9B is offered, so
-    /// it is a top onboarding suggestion (founder, 2026-09-23) without
-    /// replacing any tier's first pick. Mirrors model_catalog._MODERN_SMALL_IDS.
+    /// immediately ahead of the Qwen 3.5 9B wherever the 9B is offered
+    /// (founder, 2026-09-23). Mirrors model_catalog._MODERN_SMALL_IDS.
     private static let modernSmallIDs = [
         "mimo-v26-qwen-9b-optimized-speed",
         "qwen35-9b-optimized-speed",
     ]
 
-    /// Qwen 3.8 trio (2026-08-15 release): Optimized Speed is the
-    /// recommended pick and leads every tier with at least 32 GiB, then
-    /// Bare Speed and Optimized Quality (the latter drops out of the
-    /// 32-33 GiB band via the peak-memory filter). The legacy (M1/M2) tier
-    /// gets the same three picks as their FP16 precision siblings, same
-    /// order. Mirrors model_catalog.recommended_catalog_ids.
+    /// Qwen 3.8 27B trio (2026-08-15 release): Optimized Speed, then Bare
+    /// Speed, then Optimized Quality (which the memory filter drops on a
+    /// 32 GiB Mac). M1 and M2 Macs get the FP16 siblings, same order.
     private static let qwen38TrioIDs = [
         "qwen38-27b-optimized-speed",
         "qwen38-27b-bare-speed",
         "qwen38-27b-optimized-quality",
     ]
 
-    /// Inkling 2 Mini trio on modern chips (2.13): Bare Speed is the
-    /// recommended pack. From 32 to 47 GiB the trio rides directly after the
-    /// tier's first pick (founder, 2026-11-21: recommend Bare Speed to 36 GB
-    /// Macs), Bare Speed, then Optimized Speed, then Optimized Quality; the
-    /// peak-memory filter drops a pack where it does not fit. From 48 GiB it
-    /// keeps the family's slot near the end; below 32 GiB only Bare Speed,
-    /// behind inklingTightMacOffer. Mirrors model_catalog._INKLING_IDS.
+    /// Inkling 2 Mini trio (2.13): Bare Speed, then Optimized Speed, then
+    /// Optimized Quality. Below 32 GiB only Bare Speed, behind
+    /// inklingTightMacOffer. Mirrors model_catalog._INKLING_IDS.
     private static let inklingIDs = [
         "inkling2-mini-bare-speed",
         "inkling2-mini-optimized-speed",
         "inkling2-mini-optimized-quality",
     ]
-
-    /// Flash-Next options on modern chips; Optimized Speed and Quality lead
-    /// from 256 GiB. Mirrors model_catalog._FLASH_NEXT_IDS.
-    private static let flashNextIDs = [
-        "flash-next-bare-speed",
-        "flash-next-optimized-speed",
-        "flash-next-optimized-quality",
-    ]
-
-    private static func recommendationIDs(
-        memoryGiB: Double,
-        small: [String],
-        speed27: String,
-        speed27V2: String?,
-        speed35: String,
-        balance35: String,
-        quality27: String,
-        trio38: [String] = []
-    ) -> [String] {
-        if memoryGiB < 32 {
-            return small
-        }
-        if memoryGiB < 48 {
-            guard let speed27V2 else {
-                return trio38 + small + [speed27, "gemma4-optimized-speed", speed35, quality27]
-            }
-            return trio38 + [speed27V2, speed27] + small + ["gemma4-optimized-speed", speed35, quality27]
-        }
-        return trio38 + (speed27V2.map { [$0] } ?? [])
-            + [speed27, quality27, speed35, balance35, "gemma4-optimized-speed"] + small
-    }
 
     private static func optionWithID(_ id: String) -> MTPLXModelOption? {
         officialCatalog.first { $0.id == id }

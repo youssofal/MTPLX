@@ -77,7 +77,6 @@
 "%@ tuned" = "Автонастройка %@ завершена";
 "%@ updated" = "Обновлено: %@";
 "%@ used" = "занято %@";
-"%@ uses its backend defaults for this release." = "%@ использует настройки бэкенда по умолчанию в этом выпуске.";
 "%@ · %@ active" = "%@ · активно: %@";
 "%@ · %@ active: %@" = "%@ · активно %@: %@";
 "%@ · %@ advertised" = "%@ · объявлено: %@";
@@ -463,7 +462,6 @@
 "Default uses Apple's curve. Smart boosts during requests. Max pins verified fans." = "«По умолчанию» использует кривую Apple. «Умный» ускоряет во время запросов. «Макс.» фиксирует проверенный максимум вентиляторов.";
 "Default uses Apple's fan curve, Smart boosts during generation, Max pins verified max." = "«По умолчанию» использует кривую вентиляторов Apple, «Умный» ускоряет во время генерации, «Макс.» фиксирует проверенный максимум.";
 "Defaults are picked for your Mac. Open Advanced if you want to tweak." = "Значения по умолчанию подобраны для вашего Mac. Откройте «Дополнительно», чтобы их изменить.";
-"Defaults configured" = "Значения по умолчанию настроены";
 "Defaults to mtplx in PATH if blank." = "Если пусто, используется mtplx из PATH.";
 "Defaults to ~/.mtplx/session-bank when blank." = "Если пусто, используется ~/.mtplx/session-bank.";
 "Degraded" = "Ограниченный режим";
@@ -898,7 +896,6 @@
 "MTPLX stopped, tap to start" = "MTPLX остановлен, нажмите для запуска";
 "MTPLX suffix locked" = "Суффикс MTPLX зафиксирован";
 "MTPLX took too long to start up." = "MTPLX запускался слишком долго.";
-"MTPLX will use the model's runtime defaults for this release." = "Для этого выпуска MTPLX будет использовать параметры среды выполнения модели по умолчанию.";
 "MTPLX will use this language everywhere. You can change it later in Settings." = "MTPLX будет использовать этот язык везде. Вы сможете изменить его позже в «Настройках».";
 "MTPLX: %@" = "MTPLX: %@";
 "mtplx_runtime.json missing or unreadable." = "mtplx_runtime.json отсутствует или недоступен для чтения.";
@@ -1522,7 +1519,6 @@
 "TTFT" = "TTFT";
 "TTFT %@" = "TTFT %@";
 "Tune %@?" = "Выполнить автонастройку %@?";
-"Tune skipped" = "Автонастройка пропущена";
 "Tuning %@" = "Автонастройка %@";
 "Tuning didn't finish" = "Автонастройка не завершилась";
 "Tuning failed before MTPLX could write results." = "Автонастройка завершилась сбоем до того, как MTPLX смог записать результаты.";
@@ -1666,7 +1662,7 @@
 "Your installed Hermes is too old for MTPLX. Update it, then recheck." = "Установленный у вас Hermes слишком старый для MTPLX. Обновите его, затем повторите проверку.";
 "Your Hermes agent is chatting in a Terminal window. Switch to it to keep going, or open a fresh one." = "Ваш агент Hermes общается в окне Terminal. Переключитесь на него, чтобы продолжить, или откройте новое.";
 "Hermes runs in a Terminal window with file, web, browser, and messaging tools. Open it to start chatting." = "Hermes работает в окне Terminal с инструментами для файлов, веба, браузера и сообщений. Откройте его, чтобы начать общение.";
-"Ready. Open the dashboard to use this model's backend defaults." = "Готово. Откройте панель управления, чтобы использовать настройки бэкенда по умолчанию для этой модели.";
+"MTPLX picks the draft settings for this model." = "MTPLX сам выбирает настройки черновика для этой модели.";
 "Ready. Open the dashboard to save this setup." = "Готово. Откройте панель управления, чтобы сохранить эту конфигурацию.";
 "Retry verify" = "Повторить проверку";
 "Use it now" = "Использовать сейчас";
@@ -1930,7 +1926,7 @@
 "Overdrive is on and manages the fans while MTPLX runs. Change it under Model." = "Overdrive включён и управляет вентиляторами, пока работает MTPLX. Изменить можно в разделе «Модель».";
 "S-Mode Dial" = "Регулятор режима S";
 "Compute Mode" = "Режим вычислений";
-"S-Mode drafts in blocks. This setting applies in Default." = "Режим S создаёт черновик блоками. Эта настройка действует в режиме «По умолчанию».";
+"The block drafter is drafting, so MTP depth is not in use." = "Черновик создаёт блочный драфтер, поэтому глубина MTP не используется.";
 "Block drafter acceptance appears after your first response." = "Показатели принятия блочного драфтера появятся после первого ответа.";
 "High Power paused, fans holding Max" = "Высокая мощность на паузе, вентиляторы держат максимум";
 "High Power returns in about %lld s" = "Высокая мощность вернётся примерно через %lld с";
@@ -1968,9 +1964,9 @@
 "How the engine drafts tokens ahead of the model." = "Как движок заранее набрасывает токены, опережая модель.";
 "Native MTP" = "Нативный MTP";
 "Block Drafter" = "Блочный драфтер";
-"The engine picks. Default mode drafts with the model's own MTP head." = "Выбирает движок. Режим «По умолчанию» использует для черновика собственную голову MTP модели.";
-"Drafts with the model's own MTP head. Exact." = "Использует для черновика собственную голову MTP модели. Точно.";
-"Drafts whole blocks with a separate drafter. Approximate: output can differ from Default." = "Набрасывает целые блоки отдельным драфтером. Приближённо: вывод может отличаться от режима «По умолчанию».";
+"The engine picks. In Default mode, Qwen 4 35B-A3B and Inkling 2 Mini draft with DFlash2, the block drafter, on an M5 or newer Mac with 48 GB or more. Everything else drafts with the model's own MTP head." = "Выбирает движок. В режиме «По умолчанию» Qwen 4 35B-A3B и Inkling 2 Mini создают черновик с помощью DFlash2, блочного драфтера, на Mac с M5 или новее и 48 ГБ памяти или больше. Всё остальное использует собственную голову MTP модели.";
+"Always drafts with the model's own MTP head, even where DFlash2 is the default. Exact." = "Всегда использует для черновика собственную голову MTP модели, даже там, где по умолчанию работает DFlash2. Точно.";
+"Drafts whole blocks with a separate drafter. In Default mode every token is still verified against the model's weights." = "Набрасывает целые блоки отдельным драфтером. В режиме «По умолчанию» каждый токен по-прежнему проверяется по весам модели.";
 "No drafting. One token at a time, the slowest and simplest path." = "Без черновика. По одному токену за раз, самый медленный и простой путь.";
 "Draft depth" = "Глубина черновика";
 "How many tokens are drafted per step. Auto keeps the depth measured for this model." = "Сколько токенов набрасывается за шаг. «Авто» сохраняет глубину, измеренную для этой модели.";
@@ -2006,7 +2002,7 @@
 "Runs on this Mac with little room for long chats. %.0f GB or more is comfortable." = "Работает на этом Mac, но запаса для длинных диалогов мало. Комфортно от %.0f ГБ.";
 "Needs %.0f GB of memory to load and %.0f GB to run comfortably." = "Для загрузки нужно %.0f ГБ памяти, для комфортной работы %.0f ГБ.";
 "Faster drafter" = "Ускоренный драфтер";
-"An optional add-on that makes S-Mode draft faster on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "Необязательное дополнение, с которым режим S быстрее создаёт черновики на моделях, где оно доступно. Загружается только драфтер; сама модель повторно не загружается.";
+"An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "Необязательное дополнение, которое набрасывает целые блоки на моделях, где оно есть. Загружается только драфтер; сама модель повторно не загружается.";
 "Files missing: %@ (%@)" = "Не хватает файлов: %@ (%@)";
 "Files missing: %@" = "Не хватает файлов: %@";
 "Fetches only the missing files. The rest of the model stays as it is." = "Загружаются только недостающие файлы. Остальная часть модели остаётся как есть.";
@@ -2025,6 +2021,9 @@
 "What it fetched is kept, so trying again resumes." = "Уже загруженное сохраняется, поэтому повторная попытка продолжит с того же места.";
 "Installed. S-Mode drafts with it on this model at the next start. Default mode stays exact and does not use it." = "Установлено. Режим S будет использовать его на этой модели со следующего запуска. Режим «По умолчанию» остаётся точным и не использует его.";
 "An optional add-on that makes S-Mode draft faster is available for this model. Its folder is one the app only reads, so add it from Terminal:" = "Для этой модели доступно необязательное дополнение, с которым режим S быстрее создаёт черновики. Его папку приложение только читает, поэтому добавьте его из Терминала:";
+"The block drafter for this model. %@ Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too." = "Блочный драфтер для этой модели. %@ Режим «По умолчанию» использует его на Mac с M5 или новее и 48 ГБ памяти или больше, режим S тоже.";
+"Installed. From the next start, Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too. Default stays exact." = "Установлено. Со следующего запуска режим «По умолчанию» использует его на Mac с M5 или новее и 48 ГБ памяти или больше, режим S тоже. Режим «По умолчанию» остаётся точным.";
+"The block drafter for this model is available. Its folder is one the app only reads, so add it from Terminal:" = "Для этой модели доступен блочный драфтер. Его папку приложение только читает, поэтому добавьте его из Терминала:";
 "This Mac has an Intel processor" = "В этом Mac процессор Intel";
 "No recommended model fits this Mac" = "Ни одна рекомендуемая модель не подходит этому Mac";
 "MTPLX runs on Apple Silicon (M1 or later), so there is no model to recommend here. A model folder you already have can still be opened below." = "MTPLX работает на Apple Silicon (M1 или новее), поэтому рекомендовать здесь нечего. Папку с моделью, которая у вас уже есть, всё равно можно открыть ниже.";

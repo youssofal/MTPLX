@@ -484,7 +484,7 @@ struct ActivityTab: View {
         )
     }
 
-    /// Set while the S-Mode block drafter owns drafting: the lane is then
+    /// Set while the block drafter owns drafting: the lane is then
     /// named by its block width, never by an MTP depth.
     private func blockDrafter(_ latest: MetricsLatest?) -> BlockDrafterReadout? {
         BlockDrafterReadout(health: backend.health, settings: backend.settings, latest: latest)

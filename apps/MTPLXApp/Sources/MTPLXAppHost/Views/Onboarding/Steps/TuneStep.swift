@@ -20,6 +20,10 @@ struct TuneStep: View {
     var saveFailure: String? = nil
     let onFinish: () -> Void
     @State private var hasAutoStarted: Bool = false
+    /// The Metal engine serves the picked model on this Mac: the V3 badge
+    /// beside its name. The hardware is read again once the runtime is
+    /// installed, so on a clean Mac this is the first card that can show it.
+    @State private var servedByNativeEngine = false
 
     var body: some View {
         OnboardingStepContainer(
@@ -39,13 +43,14 @@ struct TuneStep: View {
             }
         )
         .onAppear { onAppearStart() }
+        .task(id: orchestrator.state.hardware) {
+            let state = orchestrator.state
+            servedByNativeEngine = state.resolvedModel.map { state.hardware?.nativeEngineServes($0) ?? false } ?? false
+        }
     }
 
     private var title: String {
-        if !supportsTune {
-            return tr("Defaults configured")
-        }
-        if orchestrator.tuneResult != nil {
+        if !supportsTune || orchestrator.tuneResult != nil {
             return tr("You're set")
         }
         return tr("Tuning for your Mac")
@@ -53,7 +58,7 @@ struct TuneStep: View {
 
     private var subtitle: String? {
         if !supportsTune {
-            return tr("%@ uses its backend defaults for this release.", modelFamilyLabel)
+            return nil
         }
         if let status = orchestrator.tuneStatusMessage {
             return status
@@ -101,14 +106,16 @@ struct TuneStep: View {
             Text(tr("%@ is ready.", modelFamilyLabel))
                 .font(.system(.title3, design: .rounded).weight(.semibold))
                 .foregroundStyle(Brand.typeHi)
-            Text(tr("MTPLX will use the model's runtime defaults for this release."))
+            Text(tr("MTPLX picks the draft settings for this model."))
                 .font(.system(size: 13))
                 .foregroundStyle(Brand.typeSecondary)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 12)
             HStack(spacing: 6) {
                 pillTag(modelTag)
-                pillTag(tr("Tune skipped"))
+                if servedByNativeEngine {
+                    V3Badge()
+                }
                 Spacer()
             }
         }
@@ -231,7 +238,7 @@ struct TuneStep: View {
                 }
             }
             Text(result.bestDepth == 0 && result.allCandidates.isEmpty
-                ? tr("Ready. Open the dashboard to use this model's backend defaults.")
+                ? tr("MTPLX picks the draft settings for this model.")
                 : tr("Ready. Open the dashboard to save this setup."))
                 .font(.system(size: 13))
                 .foregroundStyle(Brand.typeSecondary)
@@ -276,6 +283,9 @@ struct TuneStep: View {
         HStack(spacing: 6) {
             Spacer(minLength: 0)
             pillTag(modelTag)
+            if servedByNativeEngine {
+                V3Badge()
+            }
             pillTag(depthTag(for: result))
             if let chip = orchestrator.state.hardware?.chipName {
                 pillTag(chip)
@@ -353,7 +363,8 @@ struct TuneStep: View {
         case "qwen3_6": return tr("Qwen 3.6")
         case "qwen3_8": return tr("Qwen 3.8")
         case "qwen4_exp": return tr("Flash-Next")
-        default: return tr("This model")
+        // Qwen 4 35B-A3B, Inkling 2 Mini and any other family: the pack's own name.
+        default: return orchestrator.state.resolvedModel?.displayName ?? tr("This model")
         }
     }
 

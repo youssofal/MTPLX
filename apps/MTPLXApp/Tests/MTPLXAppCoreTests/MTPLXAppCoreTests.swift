@@ -3914,9 +3914,9 @@ final class MTPLXAppCoreTests: XCTestCase {
         let hardware = DetectedHardware(chipName: "Apple M5", appleSiliconGeneration: "m5", unifiedMemoryBytes: 128 * 1_073_741_824)
         let model = MTPLXAppConfiguration.defaultLocalModelPath(for: hardware)
 
-        // Qwen 3.8 Optimized Speed is the recommended pick and fresh-install
-        // default (2026-08-15 release); mirrors DEFAULT_HF_MODEL_ID.
-        XCTAssertEqual(model, "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed")
+        // Qwen 4 35B-A3B Optimized Quality leads every tier from 64 GiB (MTPLX 3),
+        // so it is the fresh-install default on a 128 GB Mac.
+        XCTAssertEqual(model, "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality")
         XCTAssertFalse(model.contains("/Users/"))
         XCTAssertFalse(model.contains("Documents/MTPLX"))
     }
@@ -4074,11 +4074,14 @@ final class MTPLXAppCoreTests: XCTestCase {
 
         XCTAssertEqual(speed.recommendedFor, [.modernApple])
         XCTAssertEqual(quality.recommendedFor, [.modernApple])
-        // Unknown hardware keeps the conservative big-model-first list.
-        XCTAssertFalse(MTPLXModelOption.recommendedCatalogIDs(for: nil).contains(speed.id))
+        // Unknown hardware lists the big models first and the pair last.
+        XCTAssertEqual(
+            Array(MTPLXModelOption.recommendedCatalogIDs(for: nil).suffix(2)),
+            [speed.id, quality.id]
+        )
     }
 
-    func testFreshLegacySmallMemoryCatalogUses9BFP16AsMinimum() throws {
+    func testFreshLegacySmallMemoryCatalogLeadsWith9BFP16AndOffersFourBPair() throws {
         let m2 = DetectedHardware(
             chipName: "Apple M2",
             appleSiliconGeneration: "m2",
@@ -4090,8 +4093,13 @@ final class MTPLXAppCoreTests: XCTestCase {
             includeInstalledOverrides: false
         ).map(\.id)
 
-        XCTAssertEqual(ids, ["qwen35-9b-optimized-speed-fp16"])
-        XCTAssertFalse(ids.contains("qwen35-4b-optimized-speed"))
+        // The 9B FP16 leads; the 4B pair follows as built (no FP16 4B exists),
+        // so the small M1 and M2 Macs share the fast-small pick (MTPLX 3).
+        XCTAssertEqual(ids, [
+            "qwen35-9b-optimized-speed-fp16",
+            "qwen35-4b-optimized-speed",
+            "qwen35-4b-optimized-quality",
+        ])
         XCTAssertFalse(ids.contains("qwen35-9b-optimized-speed"))
         XCTAssertFalse(ids.contains { $0.contains("step") })
     }
@@ -4110,10 +4118,15 @@ final class MTPLXAppCoreTests: XCTestCase {
             includeInstalledOverrides: false
         ).map(\.id)
 
-        // The Qwen 3.8 trio leads as its FP16 precision siblings (2026-08-15);
-        // from 48 GiB the Inkling 2 Mini FP16 trio keeps the family's slot at
-        // the end (INKLING_LEGACY_OFFER, on from 2026-11-21).
+        // Qwen 4 35B-A3B leads as its FP16 siblings (MTPLX 3), then the Inkling
+        // 2 Mini and Qwen 3.8 FP16 trios, then the 3.6 lane and the 4B pair.
         XCTAssertEqual(ids, [
+            "qwen4-35b-a3b-optimized-quality-fp16",
+            "qwen4-35b-a3b-optimized-speed-fp16",
+            "qwen4-35b-a3b-bare-speed-fp16",
+            "inkling2-mini-bare-speed-fp16",
+            "inkling2-mini-optimized-speed-fp16",
+            "inkling2-mini-optimized-quality-fp16",
             "qwen38-27b-optimized-speed-fp16",
             "qwen38-27b-bare-speed-fp16",
             "qwen38-27b-optimized-quality-fp16",
@@ -4123,16 +4136,15 @@ final class MTPLXAppCoreTests: XCTestCase {
             "qwen36-35b-a3b-optimized-balance-fp16",
             "gemma4-optimized-speed",
             "qwen35-9b-optimized-speed-fp16",
-            "inkling2-mini-bare-speed-fp16",
-            "inkling2-mini-optimized-speed-fp16",
-            "inkling2-mini-optimized-quality-fp16",
+            "qwen35-4b-optimized-speed",
+            "qwen35-4b-optimized-quality",
         ])
         XCTAssertFalse(ids.contains("inkling2-mini-bare-speed"))
         XCTAssertFalse(ids.contains("optimized-quality"))
         XCTAssertFalse(ids.contains("qwen38-27b-optimized-speed"))
     }
 
-    func testFreshLegacy32GiBCatalogLeadsWithQwen38FP16AndDropsQualityFP16() throws {
+    func testFreshLegacy32GiBCatalogLeadsWithInklingFP16AndDropsQualityFP16() throws {
         // A 32 GiB M1/M2 keeps Optimized Speed FP16 (25 GiB peak) and Bare
         // Speed FP16 (20 GiB) but not Optimized Quality FP16 (33 GiB peak).
         let m1 = DetectedHardware(
@@ -4146,11 +4158,11 @@ final class MTPLXAppCoreTests: XCTestCase {
             includeInstalledOverrides: false
         ).map(\.id)
 
-        // On 32 to 47 GiB the Inkling 2 Mini FP16 trio rides directly after the
-        // tier's first pick (INKLING_LEGACY_OFFER, on from 2026-11-21).
+        // Inkling 2 Mini Bare Speed FP16 leads at 32 GiB (MTPLX 3), Qwen 3.8
+        // Optimized Speed FP16 follows, then the rest of both trios.
         XCTAssertEqual(Array(ids.prefix(5)), [
-            "qwen38-27b-optimized-speed-fp16",
             "inkling2-mini-bare-speed-fp16",
+            "qwen38-27b-optimized-speed-fp16",
             "inkling2-mini-optimized-speed-fp16",
             "inkling2-mini-optimized-quality-fp16",
             "qwen38-27b-bare-speed-fp16",
@@ -4220,9 +4232,9 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertEqual(MTPLXModelOption.modelFamily(for: bare.hfModelID), "qwen3_8")
     }
 
-    func testFreshModernSmallMemoryCatalogLeadsWithBonsaiAndOffersFourBPair() throws {
-        // The rebuilt 4B pair (2026-07-19) is recommendable again: the 16 GB
-        // tier leads with Bonsai, with MiMo, the 9B and both 4B lanes behind it.
+    func testFreshModernSmallMemoryCatalogLeadsWithMiMoAndOffersFourBPair() throws {
+        // The 16 GB tier leads with the 9B class, MiMo first (MTPLX 3), then
+        // Bonsai and both 4B lanes.
         let m5 = DetectedHardware(
             chipName: "Apple M5",
             appleSiliconGeneration: "m5",
@@ -4235,9 +4247,9 @@ final class MTPLXAppCoreTests: XCTestCase {
         ).map(\.id)
 
         XCTAssertEqual(ids, [
-            "bonsai-2-27b-optimized-speed",
             "mimo-v26-qwen-9b-optimized-speed",
             "qwen35-9b-optimized-speed",
+            "bonsai-2-27b-optimized-speed",
             "qwen35-4b-optimized-speed",
             "qwen35-4b-optimized-quality",
         ])
@@ -4257,12 +4269,12 @@ final class MTPLXAppCoreTests: XCTestCase {
             includeInstalledOverrides: false
         ).map(\.id)
 
-        // 32 GiB: the Qwen 3.8 trio leads, minus Optimized Quality (33 GiB
-        // peak) which the peak-memory filter hides on this tier; the Inkling
-        // 2 Mini trio rides directly after the first pick (2026-11-21).
+        // 32 GiB: Inkling 2 Mini Bare Speed leads (MTPLX 3), Qwen 3.8 Optimized
+        // Speed follows; the memory filter hides Qwen 3.8 Optimized Quality
+        // (33 GiB peak) on this tier.
         XCTAssertEqual(ids, [
-            "qwen38-27b-optimized-speed",
             "inkling2-mini-bare-speed",
+            "qwen38-27b-optimized-speed",
             "inkling2-mini-optimized-speed",
             "inkling2-mini-optimized-quality",
             "qwen38-27b-bare-speed",
@@ -4281,7 +4293,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertFalse(ids.contains { $0.contains("step") })
     }
 
-    func testFreshModern36GiBCatalogLeadsWithQwen38Trio() throws {
+    func testFreshModern36GiBCatalogLeadsWithQwen4BareSpeed() throws {
         let m5 = DetectedHardware(
             chipName: "Apple M5 Pro",
             appleSiliconGeneration: "m5",
@@ -4293,19 +4305,18 @@ final class MTPLXAppCoreTests: XCTestCase {
             includeInstalledOverrides: false
         ).map(\.id)
 
-        // 36 GiB clears Optimized Quality's 33 GiB peak, so the whole trio
-        // leads, Optimized Speed (recommended) first, with the Inkling 2 Mini
-        // trio directly after it (founder, 2026-11-21: recommend Bare Speed to
-        // 36 GB Macs), then the 3.6 V2 pair.
+        // 36 GiB: Qwen 4 35B-A3B Bare Speed leads (MTPLX 3; its n-gram table
+        // streams from SSD), then Inkling 2 Mini Bare Speed and the Qwen 3.8
+        // trio, whose Optimized Quality (33 GiB peak) now fits.
         XCTAssertEqual(Array(ids.prefix(8)), [
-            "qwen38-27b-optimized-speed",
+            "qwen4-35b-a3b-bare-speed",
             "inkling2-mini-bare-speed",
+            "qwen38-27b-optimized-speed",
             "inkling2-mini-optimized-speed",
             "inkling2-mini-optimized-quality",
             "qwen38-27b-bare-speed",
             "qwen38-27b-optimized-quality",
             "optimized-speed-v2",
-            "optimized-speed",
         ])
     }
 
@@ -4321,14 +4332,20 @@ final class MTPLXAppCoreTests: XCTestCase {
             includeInstalledOverrides: false
         ).map(\.id)
 
+        // Qwen 4 35B-A3B leads; the Flash-Next pair that fits a 128 GB Mac
+        // (78 and 87 GiB) rides between its Optimized Speed and Bare Speed.
         XCTAssertEqual(ids, [
+            "qwen4-35b-a3b-optimized-quality",
+            "qwen4-35b-a3b-optimized-speed",
+            "flash-next-bare-speed",
+            "flash-next-optimized-speed",
+            "qwen4-35b-a3b-bare-speed",
+            "inkling2-mini-bare-speed",
+            "inkling2-mini-optimized-speed",
+            "inkling2-mini-optimized-quality",
             "qwen38-27b-optimized-speed",
             "qwen38-27b-bare-speed",
             "qwen38-27b-optimized-quality",
-            // Flash-Next pair (2026-08-27): visible only on big Macs -
-            // the 78/87 GiB peaks pass the 128 GiB filter here.
-            "flash-next-bare-speed",
-            "flash-next-optimized-speed",
             "optimized-speed-v2",
             "optimized-speed",
             "optimized-quality",
@@ -4338,10 +4355,6 @@ final class MTPLXAppCoreTests: XCTestCase {
             "mimo-v26-qwen-9b-optimized-speed",
             "qwen35-9b-optimized-speed",
             "bonsai-2-27b-optimized-speed",
-            // From 48 GiB the Inkling 2 Mini trio keeps the family's slot near the end.
-            "inkling2-mini-bare-speed",
-            "inkling2-mini-optimized-speed",
-            "inkling2-mini-optimized-quality",
             "qwen35-4b-optimized-speed",
             "qwen35-4b-optimized-quality",
         ])
@@ -4350,7 +4363,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertFalse(ids.contains { $0.contains("step") })
     }
 
-    func testFreshModernLargeMemoryOnboardingIDsCarryFlashNextPairBehindTrio() throws {
+    func testFreshModernLargeMemoryOnboardingIDsCarryFlashNextPairInsideTheQwen4Lead() throws {
         let m5 = DetectedHardware(
             chipName: "Apple M5 Max",
             appleSiliconGeneration: "m5",
@@ -4361,13 +4374,13 @@ final class MTPLXAppCoreTests: XCTestCase {
 
         // First-run onboarding builds its recommendation rows straight
         // from this id stream (no peak-memory pre-filter), so the
-        // Flash-Next pair must ride right behind the 3.8 trio here too.
+        // Flash-Next pair must ride inside the Qwen 4 lead here too.
         XCTAssertEqual(Array(ids.prefix(5)), [
-            "qwen38-27b-optimized-speed",
-            "qwen38-27b-bare-speed",
-            "qwen38-27b-optimized-quality",
+            "qwen4-35b-a3b-optimized-quality",
+            "qwen4-35b-a3b-optimized-speed",
             "flash-next-bare-speed",
             "flash-next-optimized-speed",
+            "qwen4-35b-a3b-bare-speed",
         ])
     }
 
@@ -5188,8 +5201,11 @@ final class MTPLXAppCoreTests: XCTestCase {
         let settingsStore = MTPLXSettingsStore(
             settingsURL: temporaryDirectory().appendingPathComponent("settings.json")
         )
+        // The model is named: the default one follows the Mac the test runs
+        // on, and persisted settings seed only for a family with a saved or
+        // tunable depth (Qwen 3.x), not for the Qwen 4 default of a big Mac.
         let backend = MTPLXBackendStore(
-            configuration: MTPLXAppConfiguration(port: 9),
+            configuration: MTPLXAppConfiguration(model: "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed", port: 9),
             settingsStore: settingsStore
         )
         let wanted = MutableSettings(

@@ -15,9 +15,12 @@ import Foundation
 // OOM at first prompt.
 //
 // Rules:
-//   1. Memory:  needed = `model.peakMemoryGiB * safetyFactor`. Below
-//      `model.peakMemoryGiB`: insufficientMemory. Between peak and
-//      `peak * 1.5`: tightFit. Above: recommended (modulo disk).
+//   1. Memory:  the model's least resident memory is
+//      `model.effectiveResidentMemoryGiB`: its measured peak with the
+//      n-gram table streamed from SSD when it carries one, else its peak.
+//      Below it: insufficientMemory. Between it and 1.5x: tightFit.
+//      Above: recommended (modulo disk). The recommendation filter reads
+//      the same figure, so no offered card is ever a disabled card.
 //   2. Disk:    needed = bytes still to download + 5 GiB, the rule
 //      `mtplx pull` enforces (`hf_loader._require_download_disk_headroom`).
 //      The app downloads through `mtplx pull`, which writes each file as
@@ -49,8 +52,9 @@ public enum ModelFeasibilityVerdict: Equatable, Sendable {
 }
 
 public struct ModelFeasibility: Sendable {
-    /// `peakMemoryGiB * memorySafetyFactor` is the floor for
-    /// `.recommended`. Above peak but below this floor → `.tightFit`.
+    /// `effectiveResidentMemoryGiB * memorySafetyFactor` is the floor for
+    /// `.recommended`. At or above the resident figure but below this floor
+    /// is `.tightFit`.
     public static let memorySafetyFactor: Double = 1.5
     /// Free space `mtplx pull` keeps beyond the bytes it still has to fetch.
     public static let downloadHeadroomGiB: Double = 5
@@ -72,7 +76,7 @@ public struct ModelFeasibility: Sendable {
     public static func memoryRequirementGiB(
         for model: MTPLXModelOption
     ) -> (minimum: Double, comfortable: Double) {
-        (model.peakMemoryGiB, model.peakMemoryGiB * memorySafetyFactor)
+        (model.effectiveResidentMemoryGiB, model.effectiveResidentMemoryGiB * memorySafetyFactor)
     }
 
     /// The line under a model card for `verdict`, nil when the model simply
@@ -98,7 +102,7 @@ public struct ModelFeasibility: Sendable {
         diskFreeGiB: Double,
         downloadedBytes: Int64 = 0
     ) -> ModelFeasibilityVerdict {
-        let safeMemoryFloor = model.peakMemoryGiB * Self.memorySafetyFactor
+        let memory = Self.memoryRequirementGiB(for: model)
         let diskRequired = Self.requiredFreeDiskGiB(
             sizeBytes: model.sizeBytes,
             downloadedBytes: downloadedBytes
@@ -113,13 +117,13 @@ public struct ModelFeasibility: Sendable {
         // Intel: never recommend any catalog model. The user can
         // proceed via Other with a much smaller bespoke model.
         if chipTier == .intel {
-            return .insufficientMemory(needsGiB: safeMemoryFloor)
+            return .insufficientMemory(needsGiB: memory.comfortable)
         }
 
-        if ramGiB < model.peakMemoryGiB {
-            return .insufficientMemory(needsGiB: safeMemoryFloor)
+        if ramGiB < memory.minimum {
+            return .insufficientMemory(needsGiB: memory.comfortable)
         }
-        if ramGiB < safeMemoryFloor {
+        if ramGiB < memory.comfortable {
             return .tightFit
         }
         return .recommended

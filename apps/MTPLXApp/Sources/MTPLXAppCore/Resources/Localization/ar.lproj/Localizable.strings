@@ -77,7 +77,6 @@
 "%@ tuned" = "%@ تم ضبطه";
 "%@ updated" = "%@ تم تحديثه";
 "%@ used" = "%@ مستخدم";
-"%@ uses its backend defaults for this release." = "%@ يستخدم الإعدادات الافتراضية للواجهة الخلفية لهذا الإصدار.";
 "%@ · %@ active" = "%@ · %@ نشط";
 "%@ · %@ active: %@" = "%@ · %@ نشط: %@";
 "%@ · %@ advertised" = "%@ · %@ معلن";
@@ -465,7 +464,6 @@
 "Default uses Apple's curve. Smart boosts during requests. Max pins verified fans." = "يستخدم الافتراضي منحنى Apple. يقوم الذكي بالتعزيز أثناء الطلبات. يثبت الأقصى المراوح المتحقق منها.";
 "Default uses Apple's fan curve, Smart boosts during generation, Max pins verified max." = "يستخدم الافتراضي منحنى مروحة Apple، ويعزز الذكي أثناء التوليد، ويثبت الأقصى عند الحد الأقصى المتحقق منه.";
 "Defaults are picked for your Mac. Open Advanced if you want to tweak." = "تم اختيار الإعدادات الافتراضية لجهاز الـ Mac الخاص بك. افتح متقدم إذا كنت تريد التعديل.";
-"Defaults configured" = "تم تكوين الإعدادات الافتراضية";
 "Defaults to mtplx in PATH if blank." = "يتم التعيين افتراضياً إلى mtplx في PATH إذا تُرك فارغاً.";
 "Defaults to ~/.mtplx/session-bank when blank." = "يتم التعيين افتراضياً إلى ‎~/.mtplx/session-bank عندما يكون فارغاً.";
 "Degraded" = "متدهور";
@@ -898,7 +896,6 @@
 "MTPLX stopped, tap to start" = "MTPLX متوقف، اضغط للبدء";
 "MTPLX suffix locked" = "تم قفل لاحقة MTPLX";
 "MTPLX took too long to start up." = "استغرق بدء تشغيل MTPLX وقتاً طويلاً جداً.";
-"MTPLX will use the model's runtime defaults for this release." = "سيستخدم MTPLX الإعدادات الافتراضية لبيئة تشغيل النموذج لهذا الإصدار.";
 "MTPLX will use this language everywhere. You can change it later in Settings." = "سيستخدم MTPLX هذه اللغة في كل مكان. يمكنك تغييرها لاحقاً في الإعدادات.";
 "MTPLX: %@" = "MTPLX: %@";
 "mtplx_runtime.json missing or unreadable." = "ملف mtplx_runtime.json مفقود أو غير قابل للقراءة.";
@@ -1522,7 +1519,6 @@
 "TTFT" = "TTFT";
 "TTFT %@" = "TTFT %@";
 "Tune %@?" = "هل تريد ضبط %@؟";
-"Tune skipped" = "تم تخطي الضبط";
 "Tuning %@" = "جارٍ ضبط %@";
 "Tuning didn't finish" = "لم يكتمل الضبط";
 "Tuning failed before MTPLX could write results." = "فشل الضبط قبل أن يتمكن MTPLX من كتابة النتائج.";
@@ -1666,7 +1662,7 @@
 "Your installed Hermes is too old for MTPLX. Update it, then recheck." = "إصدار Hermes المثبت لديك قديم جدًا على MTPLX. حدّثه ثم أعد الفحص.";
 "Your Hermes agent is chatting in a Terminal window. Switch to it to keep going, or open a fresh one." = "وكيل Hermes الخاص بك يجري محادثة في نافذة Terminal. انتقل إليها للمتابعة، أو افتح نافذة جديدة.";
 "Hermes runs in a Terminal window with file, web, browser, and messaging tools. Open it to start chatting." = "يعمل Hermes في نافذة Terminal مع أدوات للملفات والويب والمتصفح والمراسلة. افتحها لبدء المحادثة.";
-"Ready. Open the dashboard to use this model's backend defaults." = "جاهز. افتح لوحة التحكم لاستخدام الإعدادات الافتراضية للواجهة الخلفية لهذا النموذج.";
+"MTPLX picks the draft settings for this model." = "يختار MTPLX إعدادات الصياغة لهذا النموذج.";
 "Ready. Open the dashboard to save this setup." = "جاهز. افتح لوحة التحكم لحفظ هذا الإعداد.";
 "Retry verify" = "إعادة محاولة التحقق";
 "Use it now" = "استخدام الآن";
@@ -1930,7 +1926,7 @@
 "Overdrive is on and manages the fans while MTPLX runs. Change it under Model." = "Overdrive مفعّل ويدير المراوح أثناء تشغيل MTPLX. يمكنك تغييره ضمن «النموذج».";
 "S-Mode Dial" = "قرص وضع S";
 "Compute Mode" = "وضع الحساب";
-"S-Mode drafts in blocks. This setting applies in Default." = "وضع S يصوغ المسودة على شكل كتل. ينطبق هذا الإعداد في الافتراضي.";
+"The block drafter is drafting, so MTP depth is not in use." = "مُصيغ الكتل هو الذي يصوغ الآن، لذا لا يُستخدم عمق MTP.";
 "Block drafter acceptance appears after your first response." = "يظهر قبول مُصيغ الكتل بعد أول استجابة.";
 "High Power paused, fans holding Max" = "الطاقة العالية متوقفة مؤقتاً، والمراوح ثابتة على الأقصى";
 "High Power returns in about %lld s" = "تعود الطاقة العالية خلال نحو %lld ث";
@@ -1968,9 +1964,9 @@
 "How the engine drafts tokens ahead of the model." = "كيف يصوغ المحرك الرموز مسبقاً قبل النموذج.";
 "Native MTP" = "MTP الأصلي";
 "Block Drafter" = "مُصيغ الكتل";
-"The engine picks. Default mode drafts with the model's own MTP head." = "المحرك يختار. الوضع الافتراضي يصوغ برأس MTP الخاص بالنموذج.";
-"Drafts with the model's own MTP head. Exact." = "يصوغ برأس MTP الخاص بالنموذج. دقيق.";
-"Drafts whole blocks with a separate drafter. Approximate: output can differ from Default." = "يصوغ كتلاً كاملة بمُصيغ منفصل. تقريبي: قد يختلف الناتج عن الوضع الافتراضي.";
+"The engine picks. In Default mode, Qwen 4 35B-A3B and Inkling 2 Mini draft with DFlash2, the block drafter, on an M5 or newer Mac with 48 GB or more. Everything else drafts with the model's own MTP head." = "المحرك يختار. في الوضع الافتراضي، يصوغ Qwen 4 35B-A3B و Inkling 2 Mini باستخدام DFlash2، مُصيغ الكتل، على Mac بشريحة M5 أو أحدث وبذاكرة 48 GB أو أكثر. وكل ما عدا ذلك يصوغ برأس MTP الخاص بالنموذج.";
+"Always drafts with the model's own MTP head, even where DFlash2 is the default. Exact." = "يصوغ دائماً برأس MTP الخاص بالنموذج، حتى حيث يكون DFlash2 هو الافتراضي. دقيق.";
+"Drafts whole blocks with a separate drafter. In Default mode every token is still verified against the model's weights." = "يصوغ كتلاً كاملة بمُصيغ منفصل. في الوضع الافتراضي يبقى كل رمز مُتحققاً منه مقابل أوزان النموذج.";
 "No drafting. One token at a time, the slowest and simplest path." = "بلا صياغة مسبقة. رمز واحد في كل مرة، وهو المسار الأبطأ والأبسط.";
 "Draft depth" = "عمق المسودة";
 "How many tokens are drafted per step. Auto keeps the depth measured for this model." = "عدد الرموز المصاغة في كل خطوة. «تلقائي» يُبقي العمق المقاس لهذا النموذج.";
@@ -2006,7 +2002,7 @@
 "Runs on this Mac with little room for long chats. %.0f GB or more is comfortable." = "يعمل على هذا الـ Mac مع هامش قليل للمحادثات الطويلة. %.0f GB أو أكثر يمنح راحة.";
 "Needs %.0f GB of memory to load and %.0f GB to run comfortably." = "يحتاج إلى %.0f GB من الذاكرة للتحميل وإلى %.0f GB للعمل براحة.";
 "Faster drafter" = "مُصيغ أسرع";
-"An optional add-on that makes S-Mode draft faster on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "إضافة اختيارية تجعل وضع S يصوغ أسرع في النماذج التي توفّرها. تنزّل المُصيغ فقط؛ لا يُعاد تنزيل النموذج نفسه.";
+"An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "إضافة اختيارية تصوغ كتلاً كاملة في النماذج التي توفرها. يُنزَّل المُصيغ فقط؛ ولا يُعاد تنزيل النموذج نفسه.";
 "Files missing: %@ (%@)" = "ملفات ناقصة: %@ (%@)";
 "Files missing: %@" = "ملفات ناقصة: %@";
 "Fetches only the missing files. The rest of the model stays as it is." = "يجلب الملفات الناقصة فقط. يبقى باقي النموذج كما هو.";
@@ -2025,6 +2021,9 @@
 "What it fetched is kept, so trying again resumes." = "يُحتفظ بما تم جلبه، لذا تُستأنف العملية عند المحاولة مجدداً.";
 "Installed. S-Mode drafts with it on this model at the next start. Default mode stays exact and does not use it." = "مثبت. يصوغ وضع S به في هذا النموذج ابتداءً من التشغيل التالي. يبقى الوضع الافتراضي دقيقاً ولا يستخدمه.";
 "An optional add-on that makes S-Mode draft faster is available for this model. Its folder is one the app only reads, so add it from Terminal:" = "تتوفر لهذا النموذج إضافة اختيارية تجعل وضع S يصوغ أسرع. مجلده يكتفي التطبيق بقراءته، لذا أضفها من الطرفية:";
+"The block drafter for this model. %@ Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too." = "مُصيغ الكتل لهذا النموذج. %@ يصوغ به الوضع الافتراضي على Mac بشريحة M5 أو أحدث وبذاكرة 48 GB أو أكثر، وكذلك وضع S.";
+"Installed. From the next start, Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too. Default stays exact." = "مثبت. ابتداءً من التشغيل التالي يصوغ به الوضع الافتراضي على Mac بشريحة M5 أو أحدث وبذاكرة 48 GB أو أكثر، وكذلك وضع S. يبقى الوضع الافتراضي دقيقاً.";
+"The block drafter for this model is available. Its folder is one the app only reads, so add it from Terminal:" = "مُصيغ الكتل لهذا النموذج متوفر. مجلده يكتفي التطبيق بقراءته، لذا أضفه من الطرفية:";
 "This Mac has an Intel processor" = "يحتوي هذا الـ Mac على معالج Intel";
 "No recommended model fits this Mac" = "لا يوجد نموذج موصى به يناسب هذا الـ Mac";
 "MTPLX runs on Apple Silicon (M1 or later), so there is no model to recommend here. A model folder you already have can still be opened below." = "يعمل MTPLX على Apple Silicon (M1 أو أحدث)، لذا لا يوجد نموذج يُوصى به هنا. يمكنك مع ذلك فتح مجلد نموذج لديك مسبقاً من الأسفل.";

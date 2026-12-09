@@ -22,8 +22,8 @@ private struct SettingsBackendSnapshot: Equatable {
     /// The cooling tier the control shows, and whether a running engine
     /// still has to restart for Overdrive to match it.
     let cooling: CoolingTierReadout
-    /// Set while the S-Mode block drafter owns drafting, so the MTP depth
-    /// rows say they do not apply.
+    /// Set while the block drafter owns drafting, in Default mode or
+    /// S-Mode, so the MTP depth rows say they do not apply.
     let blockDrafter: BlockDrafterReadout?
     let lastLaunchScheduling: DaemonLaunchScheduling?
     let daemonRestartStatus: DaemonRestartStatus
@@ -765,7 +765,10 @@ private struct SettingsTabContent: View {
            let check = projection.snapshot.configuredModelCheck {
             SettingsRow(
                 item: .fasterDrafter,
-                caption: FasterDrafterSettingsWording.caption(state),
+                caption: FasterDrafterSettingsWording.caption(
+                    state,
+                    servesDefaultMode: check.optionalDrafter?.defaultInLossless ?? false
+                ),
                 layout: Self.fasterDrafterLayout(state)
             ) {
                 FasterDrafterSettingsControl(
@@ -917,7 +920,7 @@ private struct SettingsTabContent: View {
                     // give way to what is.
                     SettingsRow(
                         item: .draftDepth,
-                        caption: tr("S-Mode drafts in blocks. This setting applies in Default.")
+                        caption: tr("The block drafter is drafting, so MTP depth is not in use.")
                     ) {
                         ChromeTag(text: blockDrafter.label, uppercased: false)
                     }

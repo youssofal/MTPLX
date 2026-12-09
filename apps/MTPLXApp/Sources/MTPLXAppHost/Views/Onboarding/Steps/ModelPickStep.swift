@@ -272,14 +272,17 @@ struct ModelPickStep: View {
                 : row.modelID
         } else if row.choice == .curatedSpeed {
             id = hardware?.tier == .legacyApple ? "optimized-speed-fp16" : row.modelID
-        } else if row.choice == .curatedQwen38OptimizedSpeed
+        } else if row.choice == .curatedQwen4BareSpeed
+            || row.choice == .curatedQwen4OptimizedSpeed
+            || row.choice == .curatedQwen4OptimizedQuality
+            || row.choice == .curatedQwen38OptimizedSpeed
             || row.choice == .curatedQwen38BareSpeed
             || row.choice == .curatedQwen38OptimizedQuality
             || row.choice == .curatedInklingBareSpeed
             || row.choice == .curatedInklingOptimizedSpeed
             || row.choice == .curatedInklingOptimizedQuality
         {
-            // Qwen 3.8 and Inkling 2 Mini trios: legacy (M1/M2) Macs get the FP16 precision sibling.
+            // Qwen 4 35B-A3B, Qwen 3.8 and Inkling 2 Mini trios: legacy (M1/M2) Macs get the FP16 precision sibling.
             id = hardware?.tier == .legacyApple ? "\(row.modelID)-fp16" : row.modelID
         } else if row.choice == .curatedQwen35BSpeed {
             id = hardware?.tier == .legacyApple
@@ -834,6 +837,11 @@ private struct ModelPickPreparationSignature: Equatable {
     let memoryBytes: Int64?
     let gpuCoreCount: Int?
     let cpuCoreCount: Int?
+    /// What the Metal engine serves here: the V3 badge on each card. It
+    /// arrives with the scan that follows the runtime install.
+    let nativeEngineActive: Bool?
+    let nativeEngineArchitectures: [String]?
+    let nativeEngineDenseShapes: [[Int]]?
     let library: ModelLibrary
 
     init(hardware: DetectedHardware?, library: ModelLibrary) {
@@ -842,6 +850,9 @@ private struct ModelPickPreparationSignature: Equatable {
         memoryBytes = hardware?.unifiedMemoryBytes
         gpuCoreCount = hardware?.gpuCoreCount
         cpuCoreCount = hardware?.cpuCoreCount
+        nativeEngineActive = hardware?.nativeEngineActive
+        nativeEngineArchitectures = hardware?.nativeEngineArchitectures
+        nativeEngineDenseShapes = hardware?.nativeEngineDenseShapes
         self.library = library
     }
 }
@@ -892,6 +903,12 @@ struct RecommendedModelRow: Identifiable, Sendable {
             return .mimoQwen9BSpeed
         case "qwen35-9b-optimized-speed", "qwen35-9b-optimized-speed-fp16":
             return .qwen9B
+        case "qwen4-35b-a3b-bare-speed", "qwen4-35b-a3b-bare-speed-fp16":
+            return .qwen4BareSpeed
+        case "qwen4-35b-a3b-optimized-speed", "qwen4-35b-a3b-optimized-speed-fp16":
+            return .qwen4OptimizedSpeed
+        case "qwen4-35b-a3b-optimized-quality", "qwen4-35b-a3b-optimized-quality-fp16":
+            return .qwen4OptimizedQuality
         case "qwen38-27b-optimized-speed", "qwen38-27b-optimized-speed-fp16":
             return .qwen38OptimizedSpeed
         case "qwen38-27b-bare-speed", "qwen38-27b-bare-speed-fp16":
@@ -981,6 +998,31 @@ struct RecommendedModelRow: Identifiable, Sendable {
         logo: .qwen,
         title: "Qwen 3.6 27B Optimized Speed",
         detailLocalizationKey: "Smaller 4-bit model. A little faster for short chats."
+    )
+
+    // Qwen 4 35B-A3B (MTPLX 3): the catalog's own detail keys, already in every language table.
+    static let qwen4BareSpeed = RecommendedModelRow(
+        choice: .curatedQwen4BareSpeed,
+        modelID: "qwen4-35b-a3b-bare-speed",
+        logo: .qwen,
+        title: "Qwen 4 35B-A3B Bare Speed",
+        detailLocalizationKey: "Quickest burst chat speeds. Lower quality and slower on long coding tasks."
+    )
+
+    static let qwen4OptimizedSpeed = RecommendedModelRow(
+        choice: .curatedQwen4OptimizedSpeed,
+        modelID: "qwen4-35b-a3b-optimized-speed",
+        logo: .qwen,
+        title: "Qwen 4 35B-A3B Optimized Speed",
+        detailLocalizationKey: "4-bit dynamic quant. Great coding speeds and good quality."
+    )
+
+    static let qwen4OptimizedQuality = RecommendedModelRow(
+        choice: .curatedQwen4OptimizedQuality,
+        modelID: "qwen4-35b-a3b-optimized-quality",
+        logo: .qwen,
+        title: "Qwen 4 35B-A3B Optimized Quality",
+        detailLocalizationKey: "8-bit dynamic quant. Good coding speeds, closest to the original weights."
     )
 
     static let qwen38OptimizedSpeed = RecommendedModelRow(

@@ -137,6 +137,15 @@ public final class OnboardingOrchestrator: ObservableObject {
     public func detectHardware() {
         guard !isDetectingHardware, state.hardware == nil else { return }
         isDetectingHardware = true
+        scanHardware()
+    }
+
+    /// Reads the hardware and replaces what the state holds. The scan step
+    /// runs it once; a finished runtime setup runs it again. On a clean Mac
+    /// the first scan finds no `mtplx` and falls back to sysctl, which knows
+    /// the chip and the memory and nothing of the Metal engine, so without
+    /// the second read the V3 badge never shows in first-run onboarding.
+    private func scanHardware() {
         let inspector = hardwareInspector
         hardwareTask?.cancel()
         hardwareTask = Task { [weak self] in
@@ -354,6 +363,9 @@ public final class OnboardingOrchestrator: ObservableObject {
             runtimeSetupRows = outcome.rows
             runtimeSetupOutcome = outcome
             isRunningRuntimeSetup = false
+            if outcome.engineReady {
+                scanHardware()
+            }
         }
     }
 

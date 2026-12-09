@@ -344,7 +344,7 @@ public struct MutableSettings: Codable, Equatable, Sendable {
     /// False for a family that owns its own draft policy; the app hides
     /// the Adaptive depth toggle then.
     public var adaptiveDepthSupported: Bool?
-    /// Read-only, sent while the S-Mode block drafter owns drafting: the
+    /// Read-only, sent while the block drafter owns drafting: the
     /// block width M in use, and the widths it may pick from.
     public var blockDraftWidth: Int?
     public var blockDraftCandidates: [Int]?
@@ -2107,7 +2107,7 @@ public struct SModeRuntimeHealth: Codable, Equatable, Sendable {
         )
     }
 
-    /// True while the S-Mode block drafter owns drafting. The MTP depth
+    /// True while the block drafter owns drafting. The MTP depth
     /// (D1 to D3) and the adaptive depth policy do not apply then.
     public var blockDrafterActive: Bool {
         Self.namesBlockDrafter(speculationActive)

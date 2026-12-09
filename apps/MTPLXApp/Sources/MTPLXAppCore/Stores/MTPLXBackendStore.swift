@@ -978,7 +978,7 @@ public final class MTPLXBackendStore: ObservableObject {
         return cachedLocalDrafterPresent
     }
 
-    /// True when the configured model advertises an optional S-Mode drafter
+    /// True when the configured model advertises an optional block drafter
     /// in the latest update check rows.
     public var configuredModelHasOptionalDrafter: Bool {
         let model = configuration.model
@@ -2773,15 +2773,17 @@ public final class MTPLXBackendStore: ObservableObject {
         }
         // The running daemon has the old tensors mapped; flag the
         // restart affordance when the pack is the one it serves (matched
-        // on the served model path). A drafter is loaded by S-Mode only,
-        // so a Default server has nothing to restart for.
+        // on the served model path). A drafter is loaded by S-Mode, and by
+        // Default mode where the engine says it drafts with it; any other
+        // Default server has nothing to restart for.
         let daemonIsLive: Bool
         switch daemonState {
         case .running, .warming: daemonIsLive = true
         default: daemonIsLive = false
         }
         if daemonIsLive,
-           kind != .drafter || activeComputeMode.isSMode,
+           kind != .drafter || activeComputeMode.isSMode
+               || update.optionalDrafter?.defaultInLossless == true,
            let servedPath = health?.modelPath,
            let updatedPath = update.path,
            servedPath == updatedPath || servedPath.hasPrefix(updatedPath + "/") {

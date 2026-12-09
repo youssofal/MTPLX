@@ -3,12 +3,14 @@ import MTPLXAppCore
 
 // MARK: - Faster drafter control
 //
-// Some packs can draft faster in S-Mode with an optional drafter that ships
-// apart from the model: a separate download of about a gigabyte, fetched
-// into the pack's own folder. A pack without it is complete and runs
-// exactly as before, so this is an offer and is drawn as one: steel accent,
-// never the warning or danger color, and always beside the reassurance that
-// only the drafter is downloaded.
+// Some packs draft faster with a block drafter that ships apart from the
+// model: a separate download of about a gigabyte, fetched into the pack's
+// own folder. On Qwen 4 35B-A3B and Inkling 2 Mini it is what Default mode
+// drafts with (M5 or newer, 48 GB or more), and `mtplx pull` fetches it
+// with the pack; on other packs it serves S-Mode alone. A pack without it
+// is complete and drafts with its own MTP head, so this is an offer and is
+// drawn as one: steel accent, never the warning or danger color, and always
+// beside the reassurance that only the drafter is downloaded.
 //
 // It is offered in two places, the model menu's row and Settings > Model,
 // from one state (`FasterDrafterState`) and one button, so the two say the
@@ -239,10 +241,16 @@ struct ModelRowDrafterLine: View {
 
 /// The words under "Faster drafter" on Settings > Model: what it is, what
 /// the download costs and what it leaves alone, in each state.
+/// `servesDefaultMode` is the engine's own word (`default_in_lossless`) that
+/// Default mode drafts with this drafter where the Mac qualifies; without it
+/// the drafter serves S-Mode alone.
 enum FasterDrafterSettingsWording {
-    static func caption(_ state: FasterDrafterState) -> String {
+    static func caption(_ state: FasterDrafterState, servesDefaultMode: Bool = false) -> String {
         switch state {
         case .available(let size):
+            if servesDefaultMode {
+                return tr("The block drafter for this model. %@ Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too.", FasterDrafterState.reassurance(size: size))
+            }
             return tr("An optional add-on that makes S-Mode draft faster on this model. %@ Default mode stays exact and does not use it.", FasterDrafterState.reassurance(size: size))
         case .installing:
             return tr("Downloading the drafter. The model keeps running as it is and is not downloaded again.")
@@ -254,8 +262,14 @@ enum FasterDrafterSettingsWording {
             return tr("The drafter download stopped. %@", reason)
                 + "\n" + tr("What it fetched is kept, so trying again resumes.")
         case .installed:
+            if servesDefaultMode {
+                return tr("Installed. From the next start, Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too. Default stays exact.")
+            }
             return tr("Installed. S-Mode drafts with it on this model at the next start. Default mode stays exact and does not use it.")
         case .readOnly:
+            if servesDefaultMode {
+                return tr("The block drafter for this model is available. Its folder is one the app only reads, so add it from Terminal:")
+            }
             return tr("An optional add-on that makes S-Mode draft faster is available for this model. Its folder is one the app only reads, so add it from Terminal:")
         }
     }

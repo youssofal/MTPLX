@@ -232,8 +232,9 @@ public struct MTPLXCommandBuilder: Sendable {
         if resolved.arOnlyModel {
             arguments.append("--no-mtp")
         }
-        // Advanced override. Auto sends nothing: the engine drafts with the
-        // model's own MTP head on Default, as `mtplx serve` does.
+        // Advanced override. Auto sends nothing: the engine picks, as
+        // `mtplx serve` does (DFlash2 on Default where it is the default,
+        // else the model's own MTP head). Native MTP sends `--speculation mtp`.
         if !resolved.arOnlyModel {
             arguments.append(contentsOf: resolved.speculationMode.cliArguments)
         }

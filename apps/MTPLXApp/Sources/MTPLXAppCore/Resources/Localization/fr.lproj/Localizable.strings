@@ -77,7 +77,6 @@
 "%@ tuned" = "%@ optimisé";
 "%@ updated" = "%@ mis à jour";
 "%@ used" = "%@ utilisé";
-"%@ uses its backend defaults for this release." = "%@ utilise les réglages par défaut de son backend pour cette version.";
 "%@ · %@ active" = "%@ · %@ actif";
 "%@ · %@ active: %@" = "%@ · %@ actif : %@";
 "%@ · %@ advertised" = "%@ · %@ annoncé";
@@ -465,7 +464,6 @@
 "Default uses Apple's curve. Smart boosts during requests. Max pins verified fans." = "Par défaut utilise la courbe Apple. Intelligent accélère pendant les requêtes. Max bloque les ventilateurs au maximum vérifié.";
 "Default uses Apple's fan curve, Smart boosts during generation, Max pins verified max." = "Par défaut utilise la courbe Apple, Intelligent accélère pendant la génération, Max bloque au maximum vérifié.";
 "Defaults are picked for your Mac. Open Advanced if you want to tweak." = "Les paramètres par défaut sont choisis pour votre Mac. Ouvrez Avancé pour les ajuster.";
-"Defaults configured" = "Paramètres par défaut configurés";
 "Defaults to mtplx in PATH if blank." = "Par défaut utilise mtplx dans PATH si vide.";
 "Defaults to ~/.mtplx/session-bank when blank." = "Par défaut utilise ~/.mtplx/session-bank si vide.";
 "Degraded" = "Dégradé";
@@ -898,7 +896,6 @@
 "MTPLX stopped, tap to start" = "MTPLX arrêté, touchez pour démarrer";
 "MTPLX suffix locked" = "Suffixe MTPLX verrouillé";
 "MTPLX took too long to start up." = "MTPLX a mis trop de temps à démarrer.";
-"MTPLX will use the model's runtime defaults for this release." = "MTPLX utilisera les valeurs par défaut du runtime du modèle pour cette version.";
 "MTPLX will use this language everywhere. You can change it later in Settings." = "MTPLX utilisera cette langue partout. Vous pourrez la modifier ultérieurement dans les Réglages.";
 "MTPLX: %@" = "MTPLX: %@";
 "mtplx_runtime.json missing or unreadable." = "mtplx_runtime.json manquant ou illisible.";
@@ -1522,7 +1519,6 @@
 "TTFT" = "TTFT";
 "TTFT %@" = "TTFT %@";
 "Tune %@?" = "Optimiser %@ ?";
-"Tune skipped" = "Optimisation ignorée";
 "Tuning %@" = "Optimisation de %@";
 "Tuning didn't finish" = "L'optimisation ne s'est pas terminée";
 "Tuning failed before MTPLX could write results." = "L'optimisation a échoué avant que MTPLX ne puisse écrire les résultats.";
@@ -1666,7 +1662,7 @@
 "Your installed Hermes is too old for MTPLX. Update it, then recheck." = "Votre Hermes installé est trop ancien pour MTPLX. Mettez-le à jour, puis revérifiez.";
 "Your Hermes agent is chatting in a Terminal window. Switch to it to keep going, or open a fresh one." = "Votre agent Hermes dialogue dans une fenêtre Terminal. Passez-y pour continuer, ou ouvrez-en une nouvelle.";
 "Hermes runs in a Terminal window with file, web, browser, and messaging tools. Open it to start chatting." = "Hermes s'exécute dans une fenêtre Terminal avec des outils de fichiers, Web, de navigateur et de messagerie. Ouvrez-la pour commencer à dialoguer.";
-"Ready. Open the dashboard to use this model's backend defaults." = "Prêt. Ouvrez le tableau de bord pour utiliser les réglages par défaut du backend de ce modèle.";
+"MTPLX picks the draft settings for this model." = "MTPLX choisit les réglages d'ébauche pour ce modèle.";
 "Ready. Open the dashboard to save this setup." = "Prêt. Ouvrez le tableau de bord pour enregistrer cette configuration.";
 "Retry verify" = "Réessayer la vérification";
 "Use it now" = "Utiliser maintenant";
@@ -1930,7 +1926,7 @@
 "Overdrive is on and manages the fans while MTPLX runs. Change it under Model." = "Overdrive est activé et gère les ventilateurs pendant que MTPLX tourne. Modifiez-le dans Modèle.";
 "S-Mode Dial" = "Molette du Mode S";
 "Compute Mode" = "Mode de calcul";
-"S-Mode drafts in blocks. This setting applies in Default." = "Le Mode S ébauche par blocs. Ce réglage s'applique en Par défaut.";
+"The block drafter is drafting, so MTP depth is not in use." = "L'ébaucheur par blocs est à l'œuvre : la profondeur MTP n'est pas utilisée.";
 "Block drafter acceptance appears after your first response." = "L'acceptation de l'ébaucheur par blocs apparaîtra après votre première réponse.";
 "High Power paused, fans holding Max" = "Puissance élevée en pause, ventilateurs maintenus au Max";
 "High Power returns in about %lld s" = "La puissance élevée revient dans environ %lld s";
@@ -1968,9 +1964,9 @@
 "How the engine drafts tokens ahead of the model." = "La façon dont le moteur ébauche des tokens en avance sur le modèle.";
 "Native MTP" = "MTP natif";
 "Block Drafter" = "Ébaucheur par blocs";
-"The engine picks. Default mode drafts with the model's own MTP head." = "Le moteur choisit. Le mode Par défaut ébauche avec la tête MTP du modèle.";
-"Drafts with the model's own MTP head. Exact." = "Ébauche avec la tête MTP du modèle. Exact.";
-"Drafts whole blocks with a separate drafter. Approximate: output can differ from Default." = "Ébauche des blocs entiers avec un ébaucheur séparé. Approximatif : la sortie peut différer de Par défaut.";
+"The engine picks. In Default mode, Qwen 4 35B-A3B and Inkling 2 Mini draft with DFlash2, the block drafter, on an M5 or newer Mac with 48 GB or more. Everything else drafts with the model's own MTP head." = "Le moteur choisit. En mode Par défaut, Qwen 4 35B-A3B et Inkling 2 Mini ébauchent avec DFlash2, l'ébaucheur par blocs, sur un Mac M5 ou plus récent doté de 48 Go ou plus. Tout le reste ébauche avec la tête MTP du modèle.";
+"Always drafts with the model's own MTP head, even where DFlash2 is the default. Exact." = "Ébauche toujours avec la tête MTP du modèle, même là où DFlash2 est le choix par défaut. Exact.";
+"Drafts whole blocks with a separate drafter. In Default mode every token is still verified against the model's weights." = "Ébauche des blocs entiers avec un ébaucheur séparé. En mode Par défaut, chaque jeton reste vérifié avec les poids du modèle.";
 "No drafting. One token at a time, the slowest and simplest path." = "Pas d'ébauche. Un token à la fois, le chemin le plus lent et le plus simple.";
 "Draft depth" = "Profondeur d'ébauche";
 "How many tokens are drafted per step. Auto keeps the depth measured for this model." = "Le nombre de tokens ébauchés par étape. Auto garde la profondeur mesurée pour ce modèle.";
@@ -2006,7 +2002,7 @@
 "Runs on this Mac with little room for long chats. %.0f GB or more is comfortable." = "Fonctionne sur ce Mac avec peu de marge pour les longues discussions. %.0f GB ou plus offrent du confort.";
 "Needs %.0f GB of memory to load and %.0f GB to run comfortably." = "Nécessite %.0f GB de mémoire pour se charger et %.0f GB pour fonctionner confortablement.";
 "Faster drafter" = "Ébaucheur plus rapide";
-"An optional add-on that makes S-Mode draft faster on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "Un module optionnel qui accélère l'ébauche du Mode S sur les modèles qui en proposent un. Télécharge uniquement l'ébaucheur ; le modèle lui-même n'est pas téléchargé à nouveau.";
+"An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "Un module optionnel qui ébauche des blocs entiers sur les modèles qui en proposent un. Télécharge uniquement l'ébaucheur ; le modèle lui-même n'est pas téléchargé à nouveau.";
 "Files missing: %@ (%@)" = "Fichiers manquants : %@ (%@)";
 "Files missing: %@" = "Fichiers manquants : %@";
 "Fetches only the missing files. The rest of the model stays as it is." = "Récupère uniquement les fichiers manquants. Le reste du modèle reste tel quel.";
@@ -2025,6 +2021,9 @@
 "What it fetched is kept, so trying again resumes." = "Ce qui a été récupéré est conservé, réessayer reprend donc là où il s'est arrêté.";
 "Installed. S-Mode drafts with it on this model at the next start. Default mode stays exact and does not use it." = "Installé. Le Mode S s'en sert pour ébaucher sur ce modèle dès le prochain démarrage. Le mode Par défaut reste exact et ne l'utilise pas.";
 "An optional add-on that makes S-Mode draft faster is available for this model. Its folder is one the app only reads, so add it from Terminal:" = "Un module optionnel qui accélère l'ébauche du Mode S est disponible pour ce modèle. Son dossier est en lecture seule pour l'app, ajoutez-le donc depuis le Terminal :";
+"The block drafter for this model. %@ Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too." = "L'ébaucheur par blocs de ce modèle. %@ Le mode Par défaut s'en sert sur un Mac M5 ou plus récent doté de 48 Go ou plus, et le Mode S aussi.";
+"Installed. From the next start, Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too. Default stays exact." = "Installé. Dès le prochain démarrage, le mode Par défaut s'en sert sur un Mac M5 ou plus récent doté de 48 Go ou plus, et le Mode S aussi. Par défaut reste exact.";
+"The block drafter for this model is available. Its folder is one the app only reads, so add it from Terminal:" = "L'ébaucheur par blocs de ce modèle est disponible. Son dossier est en lecture seule pour l'app, ajoutez-le donc depuis le Terminal :";
 "This Mac has an Intel processor" = "Ce Mac a un processeur Intel";
 "No recommended model fits this Mac" = "Aucun modèle recommandé ne convient à ce Mac";
 "MTPLX runs on Apple Silicon (M1 or later), so there is no model to recommend here. A model folder you already have can still be opened below." = "MTPLX fonctionne sur Apple Silicon (M1 ou ultérieur), il n'y a donc aucun modèle à recommander ici. Vous pouvez tout de même ouvrir ci-dessous un dossier de modèle que vous possédez déjà.";

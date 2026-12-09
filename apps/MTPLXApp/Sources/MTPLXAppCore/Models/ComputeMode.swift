@@ -79,9 +79,10 @@ public enum MTPLXComputeMode: String, CaseIterable, Codable, Sendable {
 }
 
 public extension MTPLXComputeMode {
-    /// True when the model family ships a bundled or optional S-Mode block
-    /// drafter (`qwen4_moe`, `inkling2`), or when the pack carries a local
-    /// drafter on disk or advertises an optional drafter download.
+    /// True when the model family ships a bundled or optional block drafter
+    /// (`qwen4_moe`, `inkling2`; Default mode drafts with it too), or when
+    /// the pack carries a local drafter on disk or advertises an optional
+    /// drafter download.
     static func isSModeSupported(
         forFamily family: String,
         hasLocalDrafter: Bool = false,

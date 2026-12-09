@@ -77,7 +77,6 @@
 "%@ tuned" = "%@ ajustado";
 "%@ updated" = "%@ actualizado";
 "%@ used" = "%@ usados";
-"%@ uses its backend defaults for this release." = "%@ usa los valores predeterminados de su backend en esta versión.";
 "%@ · %@ active" = "%@ · %@ activas";
 "%@ · %@ active: %@" = "%@ · %@ activas: %@";
 "%@ · %@ advertised" = "%@ · %@ anunciadas";
@@ -463,7 +462,6 @@
 "Default uses Apple's curve. Smart boosts during requests. Max pins verified fans." = "Predeterminado usa la curva de Apple. Inteligente acelera durante las solicitudes. Máximo fija los ventiladores al máximo verificado.";
 "Default uses Apple's fan curve, Smart boosts during generation, Max pins verified max." = "Predeterminado usa la curva de ventiladores de Apple; Inteligente acelera durante la generación; Máximo fija el máximo verificado.";
 "Defaults are picked for your Mac. Open Advanced if you want to tweak." = "Los valores predeterminados se eligen para tu Mac. Abre Avanzado si quieres afinarlos.";
-"Defaults configured" = "Valores predeterminados configurados";
 "Defaults to mtplx in PATH if blank." = "Si se deja vacío, usa mtplx del PATH.";
 "Defaults to ~/.mtplx/session-bank when blank." = "Si se deja vacío, usa ~/.mtplx/session-bank.";
 "Degraded" = "Degradado";
@@ -892,7 +890,6 @@
 "MTPLX stopped, tap to start" = "MTPLX detenido; toca para iniciar";
 "MTPLX suffix locked" = "Sufijo MTPLX bloqueado";
 "MTPLX took too long to start up." = "MTPLX tardó demasiado en iniciarse.";
-"MTPLX will use the model's runtime defaults for this release." = "MTPLX usará los valores predeterminados del runtime del modelo en esta versión.";
 "MTPLX will use this language everywhere. You can change it later in Settings." = "MTPLX usará este idioma en todas partes. Puedes cambiarlo más tarde en Ajustes.";
 "MTPLX: %@" = "MTPLX: %@";
 "mtplx_runtime.json missing or unreadable." = "mtplx_runtime.json falta o no se puede leer.";
@@ -1522,7 +1519,6 @@
 "TTFT" = "TTFT";
 "TTFT %@" = "TTFT %@";
 "Tune %@?" = "¿Ajustar %@?";
-"Tune skipped" = "Ajuste omitido";
 "Tuning %@" = "Ajustando %@";
 "Tuning didn't finish" = "El ajuste automático no finalizó";
 "Tuning failed before MTPLX could write results." = "El ajuste automático falló antes de que MTPLX pudiera escribir los resultados.";
@@ -1666,7 +1662,7 @@
 "Your installed Hermes is too old for MTPLX. Update it, then recheck." = "Tu Hermes instalado es demasiado antiguo para MTPLX. Actualízalo y vuelve a comprobar.";
 "Your Hermes agent is chatting in a Terminal window. Switch to it to keep going, or open a fresh one." = "Tu agente Hermes está chateando en una ventana de Terminal. Cambia a ella para continuar, o abre una nueva.";
 "Hermes runs in a Terminal window with file, web, browser, and messaging tools. Open it to start chatting." = "Hermes se ejecuta en una ventana de Terminal con herramientas de archivos, web, navegador y mensajería. Ábrela para empezar a chatear.";
-"Ready. Open the dashboard to use this model's backend defaults." = "Listo. Abre el panel para usar los valores predeterminados del backend de este modelo.";
+"MTPLX picks the draft settings for this model." = "MTPLX elige los ajustes de borrador para este modelo.";
 "Ready. Open the dashboard to save this setup." = "Listo. Abre el panel para guardar esta configuración.";
 "Retry verify" = "Reintentar verificación";
 "Use it now" = "Usar ahora";
@@ -1930,7 +1926,7 @@
 "Overdrive is on and manages the fans while MTPLX runs. Change it under Model." = "Overdrive está activado y gestiona los ventiladores mientras MTPLX está en marcha. Cámbialo en Modelo.";
 "S-Mode Dial" = "Dial del Modo S";
 "Compute Mode" = "Modo de cómputo";
-"S-Mode drafts in blocks. This setting applies in Default." = "El Modo S genera borradores por bloques. Este ajuste se aplica en Predeterminado.";
+"The block drafter is drafting, so MTP depth is not in use." = "El borrador por bloques está generando los borradores, así que la profundidad MTP no se usa.";
 "Block drafter acceptance appears after your first response." = "La aceptación del borrador por bloques aparece tras tu primera respuesta.";
 "High Power paused, fans holding Max" = "Alto rendimiento en pausa, ventiladores al máximo";
 "High Power returns in about %lld s" = "El alto rendimiento vuelve en unos %lld s";
@@ -1968,9 +1964,9 @@
 "How the engine drafts tokens ahead of the model." = "Cómo el motor adelanta tokens en borrador antes que el modelo.";
 "Native MTP" = "MTP nativo";
 "Block Drafter" = "Borrador por bloques";
-"The engine picks. Default mode drafts with the model's own MTP head." = "El motor elige. El modo Predeterminado usa la cabeza MTP del propio modelo para el borrador.";
-"Drafts with the model's own MTP head. Exact." = "Usa la cabeza MTP del propio modelo para el borrador. Exacto.";
-"Drafts whole blocks with a separate drafter. Approximate: output can differ from Default." = "Adelanta bloques enteros con un borrador aparte. Aproximado: la salida puede diferir de Predeterminado.";
+"The engine picks. In Default mode, Qwen 4 35B-A3B and Inkling 2 Mini draft with DFlash2, the block drafter, on an M5 or newer Mac with 48 GB or more. Everything else drafts with the model's own MTP head." = "El motor elige. En el modo Predeterminado, Qwen 4 35B-A3B e Inkling 2 Mini generan borradores con DFlash2, el borrador por bloques, en un Mac con M5 o posterior y 48 GB o más. Todo lo demás usa la cabeza MTP del propio modelo.";
+"Always drafts with the model's own MTP head, even where DFlash2 is the default. Exact." = "Usa siempre la cabeza MTP del propio modelo para el borrador, incluso donde DFlash2 es la opción predeterminada. Exacto.";
+"Drafts whole blocks with a separate drafter. In Default mode every token is still verified against the model's weights." = "Adelanta bloques enteros con un borrador aparte. En el modo Predeterminado, cada token se sigue verificando con los pesos del modelo.";
 "No drafting. One token at a time, the slowest and simplest path." = "Sin borrador. Un token cada vez, el camino más lento y más simple.";
 "Draft depth" = "Profundidad de borrador";
 "How many tokens are drafted per step. Auto keeps the depth measured for this model." = "Cuántos tokens se adelantan por paso. Automático mantiene la profundidad medida para este modelo.";
@@ -2006,7 +2002,7 @@
 "Runs on this Mac with little room for long chats. %.0f GB or more is comfortable." = "Funciona en este Mac con poco margen para chats largos. Con %.0f GB o más va holgado.";
 "Needs %.0f GB of memory to load and %.0f GB to run comfortably." = "Necesita %.0f GB de memoria para cargarse y %.0f GB para funcionar con holgura.";
 "Faster drafter" = "Borrador más rápido";
-"An optional add-on that makes S-Mode draft faster on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "Un complemento opcional que hace que el Modo S genere borradores más rápido en los modelos que lo ofrecen. Descarga solo el borrador; el modelo en sí no se vuelve a descargar.";
+"An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "Un complemento opcional que adelanta bloques enteros en los modelos que lo ofrecen. Solo descarga el borrador; el modelo no se vuelve a descargar.";
 "Files missing: %@ (%@)" = "Faltan archivos: %@ (%@)";
 "Files missing: %@" = "Faltan archivos: %@";
 "Fetches only the missing files. The rest of the model stays as it is." = "Obtiene solo los archivos que faltan. El resto del modelo se queda como está.";
@@ -2025,6 +2021,9 @@
 "What it fetched is kept, so trying again resumes." = "Lo descargado se conserva, así que al reintentar se reanuda.";
 "Installed. S-Mode drafts with it on this model at the next start. Default mode stays exact and does not use it." = "Instalado. El Modo S lo usa para los borradores de este modelo desde el próximo inicio. El modo Predeterminado sigue siendo exacto y no lo usa.";
 "An optional add-on that makes S-Mode draft faster is available for this model. Its folder is one the app only reads, so add it from Terminal:" = "Hay disponible para este modelo un complemento opcional que hace que el Modo S genere borradores más rápido. La app solo lee su carpeta, así que añádelo desde Terminal:";
+"The block drafter for this model. %@ Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too." = "El borrador por bloques de este modelo. %@ El modo Predeterminado lo usa en un Mac con M5 o posterior y 48 GB o más, y el Modo S también.";
+"Installed. From the next start, Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too. Default stays exact." = "Instalado. Desde el próximo inicio, el modo Predeterminado lo usa en un Mac con M5 o posterior y 48 GB o más, y el Modo S también. Predeterminado sigue siendo exacto.";
+"The block drafter for this model is available. Its folder is one the app only reads, so add it from Terminal:" = "El borrador por bloques de este modelo está disponible. La app solo lee su carpeta, así que añádelo desde Terminal:";
 "This Mac has an Intel processor" = "Este Mac tiene un procesador Intel";
 "No recommended model fits this Mac" = "Ningún modelo recomendado encaja en este Mac";
 "MTPLX runs on Apple Silicon (M1 or later), so there is no model to recommend here. A model folder you already have can still be opened below." = "MTPLX funciona en Apple Silicon (M1 o posterior), así que aquí no hay ningún modelo que recomendar. Abajo puedes abrir igualmente una carpeta de modelo que ya tengas.";

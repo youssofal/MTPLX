@@ -121,11 +121,13 @@ public struct ModelUpdateInfo: Codable, Equatable, Sendable, Identifiable {
 
 // MARK: - OptionalDrafterInfo
 //
-// `optional_drafter` of a check row: a separate, smaller download that makes
-// S-Mode draft faster on this pack. Default mode never loads it, so a pack
-// without one is complete and loses nothing. Installing it fetches the
-// drafter alone into the pack's folder; the model's own weights are never
-// downloaded again.
+// `optional_drafter` of a check row: a separate, smaller download, the
+// pack's block drafter. On Qwen 4 35B-A3B and Inkling 2 Mini, Default mode
+// drafts with it where the Mac qualifies (`defaultInLossless`), and
+// `mtplx pull` fetches it with the pack; on other packs it serves S-Mode
+// alone. A pack without one is complete and drafts with its own MTP head.
+// Installing it fetches the drafter alone into the pack's folder; the
+// model's own weights are never downloaded again.
 
 public struct OptionalDrafterInfo: Codable, Equatable, Sendable {
     /// A drafter is published for this family.
@@ -142,6 +144,10 @@ public struct OptionalDrafterInfo: Codable, Equatable, Sendable {
     /// The drafter folder holds a config and no weights: an interrupted
     /// install. Installing again finishes it.
     public let configOnly: Bool
+    /// The engine drafts with it in Default mode on a Mac that qualifies
+    /// (`default_in_lossless`); false when it serves S-Mode alone, and for
+    /// an engine from before Default mode used a block drafter.
+    public let defaultInLossless: Bool
 
     enum CodingKeys: String, CodingKey {
         case available
@@ -151,6 +157,7 @@ public struct OptionalDrafterInfo: Codable, Equatable, Sendable {
         case approxBytes = "approx_bytes"
         case targetPath = "target_path"
         case configOnly = "config_only"
+        case defaultInLossless = "default_in_lossless"
     }
 
     public init(
@@ -160,7 +167,8 @@ public struct OptionalDrafterInfo: Codable, Equatable, Sendable {
         repoID: String? = nil,
         approxBytes: Int64? = nil,
         targetPath: String? = nil,
-        configOnly: Bool = false
+        configOnly: Bool = false,
+        defaultInLossless: Bool = false
     ) {
         self.available = available
         self.installed = installed
@@ -169,6 +177,7 @@ public struct OptionalDrafterInfo: Codable, Equatable, Sendable {
         self.approxBytes = approxBytes
         self.targetPath = targetPath
         self.configOnly = configOnly
+        self.defaultInLossless = defaultInLossless
     }
 
     public init(from decoder: Decoder) throws {
@@ -180,6 +189,7 @@ public struct OptionalDrafterInfo: Codable, Equatable, Sendable {
         approxBytes = try container.decodeIfPresent(Int64.self, forKey: .approxBytes)
         targetPath = try container.decodeIfPresent(String.self, forKey: .targetPath)
         configOnly = try container.decodeIfPresent(Bool.self, forKey: .configOnly) ?? false
+        defaultInLossless = try container.decodeIfPresent(Bool.self, forKey: .defaultInLossless) ?? false
     }
 }
 
@@ -237,7 +247,7 @@ public enum FasterDrafterState: Equatable, Sendable {
     /// The download stopped after the CLI's own retries. Trying again
     /// resumes from the bytes on disk.
     case failed(reason: String)
-    /// In place. S-Mode uses it at the next start.
+    /// In place. The engine drafts with it from the next start.
     case installed
     /// Published, but the pack sits in a folder the app only reads.
     /// `command` adds it from Terminal.

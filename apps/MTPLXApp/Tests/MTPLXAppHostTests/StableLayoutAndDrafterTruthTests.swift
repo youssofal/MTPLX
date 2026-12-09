@@ -222,17 +222,22 @@ final class StableLayoutAndDrafterTruthTests: XCTestCase {
         XCTAssertNil(BlockDrafterReadout(health: staleHealth, settings: staleSettings, latest: oldRequest))
     }
 
-    /// The block drafter is S-Mode only. A daemon that reports Default and
-    /// a settings read left over from the S-Mode daemon before it: the
-    /// name is the stale one.
-    func testADaemonThatReportsDefaultNeverShowsTheBlockDrafter() throws {
-        let leftover = MutableSettings(generationMode: "block-drafter")
+    /// Default mode drafts with the block drafter too (MTPLX 3), so the
+    /// compute mode is no veto: a daemon that reports Default and names the
+    /// block drafter is believed, as one that reports S-Mode is.
+    func testADaemonThatReportsDefaultCanShowTheBlockDrafter() throws {
+        let named = MutableSettings(generationMode: "block-drafter")
         let reportsDefault = try health(#""compute_mode": "lossless""#)
-        XCTAssertNil(BlockDrafterReadout(health: reportsDefault, settings: leftover))
+        XCTAssertEqual(BlockDrafterReadout(health: reportsDefault, settings: named)?.label, "Block Drafter")
+        // Its own statement of what speculates still comes first.
+        let statesMTP = try health(#""compute_mode": "lossless", "smode_runtime": {"mode": "lossless", "speculation_active": "mtp"}"#)
+        XCTAssertNil(BlockDrafterReadout(health: statesMTP, settings: named))
+        let statesDrafter = try health(#""compute_mode": "lossless", "smode_runtime": {"mode": "lossless", "speculation_active": "block-drafter"}"#)
+        XCTAssertNotNil(BlockDrafterReadout(health: statesDrafter, settings: MutableSettings(generationMode: "mtp")))
         // A daemon that reports S-Mode, or none at all, keeps it.
         let reportsSMode = try health(#""compute_mode": "smode_std""#)
-        XCTAssertNotNil(BlockDrafterReadout(health: reportsSMode, settings: leftover))
-        XCTAssertNotNil(BlockDrafterReadout(health: try health(""), settings: leftover))
+        XCTAssertNotNil(BlockDrafterReadout(health: reportsSMode, settings: named))
+        XCTAssertNotNil(BlockDrafterReadout(health: try health(""), settings: named))
     }
 
     // MARK: CLI parity

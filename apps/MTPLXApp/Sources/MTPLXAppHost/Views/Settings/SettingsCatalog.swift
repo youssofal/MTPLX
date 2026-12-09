@@ -287,7 +287,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .computeMode: return tr("Default is exact. S-Mode is faster. Applies when MTPLX restarts.")
         // The row writes its own help from the drafter's state; this is
         // what search reads for a model that offers one.
-        case .fasterDrafter: return tr("An optional add-on that makes S-Mode draft faster on models that offer one. Downloads only the drafter; the model itself is not downloaded again.")
+        case .fasterDrafter: return tr("An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again.")
         case .overdriveMode: return tr("Starts the fans early. Max also turns on High Power Mode on AC and battery. Works the same on Default and S-Mode. Applies when MTPLX restarts.")
         case .ngramTable: return tr("Where this model keeps its n-gram table. Both are fast: RAM is quickest, Storage streams it from the SSD and saves memory.")
         case .model: return tr("Path or Hugging Face id of the model MTPLX serves. The model menu in the top bar sets it for you.")

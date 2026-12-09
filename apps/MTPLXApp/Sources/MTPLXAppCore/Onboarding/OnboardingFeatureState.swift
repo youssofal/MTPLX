@@ -47,6 +47,9 @@ public enum ModelPickChoice: Equatable, Sendable, Hashable {
     case curatedFlashNextOptimizedQuality
     case curatedMiMoQwen9BOptimizedSpeed
     case curatedQwen35NineBSpeed
+    case curatedQwen4BareSpeed
+    case curatedQwen4OptimizedSpeed
+    case curatedQwen4OptimizedQuality
     case curatedQwen38OptimizedSpeed
     case curatedQwen38BareSpeed
     case curatedQwen38OptimizedQuality
@@ -213,6 +216,20 @@ public struct OnboardingFeatureState: Equatable, Sendable {
             let useFP16 = hardware?.tier == .legacyApple
             let id = useFP16 ? "qwen35-9b-optimized-speed-fp16" : "qwen35-9b-optimized-speed"
             return catalog.first { $0.id == id }
+        case .curatedQwen4BareSpeed:
+            // The Qwen 4 35B-A3B trio (MTPLX 3) has FP16 precision siblings
+            // too, so M1 and M2 Macs get the identical model.
+            let useFP16 = hardware?.tier == .legacyApple
+            let id = useFP16 ? "qwen4-35b-a3b-bare-speed-fp16" : "qwen4-35b-a3b-bare-speed"
+            return catalog.first { $0.id == id }
+        case .curatedQwen4OptimizedSpeed:
+            let useFP16 = hardware?.tier == .legacyApple
+            let id = useFP16 ? "qwen4-35b-a3b-optimized-speed-fp16" : "qwen4-35b-a3b-optimized-speed"
+            return catalog.first { $0.id == id }
+        case .curatedQwen4OptimizedQuality:
+            let useFP16 = hardware?.tier == .legacyApple
+            let id = useFP16 ? "qwen4-35b-a3b-optimized-quality-fp16" : "qwen4-35b-a3b-optimized-quality"
+            return catalog.first { $0.id == id }
         case .curatedQwen38OptimizedSpeed:
             // The 3.8 trio has FP16 precision siblings (2026-08-15): same
             // quantized packs, 16-bit tensors cast to fp16, so M1/M2 Macs
@@ -289,6 +306,9 @@ public struct OnboardingFeatureState: Equatable, Sendable {
                  .curatedFlashNextOptimizedQuality,
                  .curatedMiMoQwen9BOptimizedSpeed,
              .curatedQwen35NineBSpeed,
+             .curatedQwen4BareSpeed,
+             .curatedQwen4OptimizedSpeed,
+             .curatedQwen4OptimizedQuality,
              .curatedQwen38OptimizedSpeed,
              .curatedQwen38BareSpeed,
              .curatedQwen38OptimizedQuality,
@@ -383,6 +403,9 @@ public struct OnboardingFeatureState: Equatable, Sendable {
                  .curatedFlashNextOptimizedQuality,
                  .curatedMiMoQwen9BOptimizedSpeed,
                  .curatedQwen35NineBSpeed,
+                 .curatedQwen4BareSpeed,
+                 .curatedQwen4OptimizedSpeed,
+                 .curatedQwen4OptimizedQuality,
                  .curatedQwen38OptimizedSpeed,
                  .curatedQwen38BareSpeed,
                  .curatedQwen38OptimizedQuality,

@@ -77,7 +77,6 @@
 "%@ tuned" = "%@ 已调优";
 "%@ updated" = "%@ 已更新";
 "%@ used" = "已使用 %@";
-"%@ uses its backend defaults for this release." = "本版本中，%@ 使用其后端默认设置。";
 "%@ · %@ active" = "%@ · %@ 个活跃";
 "%@ · %@ active: %@" = "%@ · %@ 个活跃：%@";
 "%@ · %@ advertised" = "%@ · 已公布 %@ 个";
@@ -465,7 +464,6 @@
 "Default uses Apple's curve. Smart boosts during requests. Max pins verified fans." = "“默认”使用 Apple 的曲线。“智能”在请求期间提升转速。“最大”锁定已验证的风扇转速。";
 "Default uses Apple's fan curve, Smart boosts during generation, Max pins verified max." = "“默认”使用 Apple 的风扇曲线，“智能”在生成期间提升转速，“最大”锁定已验证的最大转速。";
 "Defaults are picked for your Mac. Open Advanced if you want to tweak." = "已为你的 Mac 选取默认设置。若要微调，请打开“高级”。";
-"Defaults configured" = "已配置默认设置";
 "Defaults to mtplx in PATH if blank." = "留空时默认为 PATH 中的 mtplx。";
 "Defaults to ~/.mtplx/session-bank when blank." = "留空时默认为 ~/.mtplx/session-bank。";
 "Degraded" = "已降级";
@@ -898,7 +896,6 @@
 "MTPLX stopped, tap to start" = "MTPLX 已停止，点按以启动";
 "MTPLX suffix locked" = "MTPLX 后缀已锁定";
 "MTPLX took too long to start up." = "MTPLX 启动耗时过长。";
-"MTPLX will use the model's runtime defaults for this release." = "本版本中，MTPLX 将使用模型的运行时默认设置。";
 "MTPLX will use this language everywhere. You can change it later in Settings." = "MTPLX 将在所有界面使用此语言。你可以稍后在“设置”中更改。";
 "MTPLX: %@" = "MTPLX：%@";
 "mtplx_runtime.json missing or unreadable." = "mtplx_runtime.json 缺失或不可读。";
@@ -1522,7 +1519,6 @@
 "TTFT" = "TTFT";
 "TTFT %@" = "TTFT %@";
 "Tune %@?" = "调优 %@？";
-"Tune skipped" = "已跳过调优";
 "Tuning %@" = "正在调优 %@";
 "Tuning didn't finish" = "调优未完成";
 "Tuning failed before MTPLX could write results." = "在 MTPLX 写入结果之前调优失败。";
@@ -1666,7 +1662,7 @@
 "Your installed Hermes is too old for MTPLX. Update it, then recheck." = "你安装的 Hermes 对 MTPLX 来说太旧了。更新后再重新检查。";
 "Your Hermes agent is chatting in a Terminal window. Switch to it to keep going, or open a fresh one." = "你的 Hermes 代理正在 Terminal 窗口中聊天。切换过去继续，或打开一个新窗口。";
 "Hermes runs in a Terminal window with file, web, browser, and messaging tools. Open it to start chatting." = "Hermes 在 Terminal 窗口中运行，带有文件、网页、浏览器和消息传递工具。打开它开始聊天。";
-"Ready. Open the dashboard to use this model's backend defaults." = "已就绪。打开仪表盘以使用此模型的后端默认设置。";
+"MTPLX picks the draft settings for this model." = "MTPLX 会为此模型选择起草设置。";
 "Ready. Open the dashboard to save this setup." = "已就绪。打开仪表盘以保存此设置。";
 "Retry verify" = "重试验证";
 "Use it now" = "立即使用";
@@ -1930,7 +1926,7 @@
 "Overdrive is on and manages the fans while MTPLX runs. Change it under Model." = "Overdrive 已开启，并在 MTPLX 运行期间管理风扇。可在“模型”中更改。";
 "S-Mode Dial" = "S 模式旋钮";
 "Compute Mode" = "计算模式";
-"S-Mode drafts in blocks. This setting applies in Default." = "S 模式按块生成草稿。此设置在默认模式下生效。";
+"The block drafter is drafting, so MTP depth is not in use." = "块起草器正在起草，因此不使用 MTP 深度。";
 "Block drafter acceptance appears after your first response." = "首个响应后将显示块起草器的接受率。";
 "High Power paused, fans holding Max" = "高功率已暂停，风扇保持最大";
 "High Power returns in about %lld s" = "高功率约 %lld 秒后恢复";
@@ -1968,9 +1964,9 @@
 "How the engine drafts tokens ahead of the model." = "引擎如何抢在模型之前起草 token。";
 "Native MTP" = "原生 MTP";
 "Block Drafter" = "块起草器";
-"The engine picks. Default mode drafts with the model's own MTP head." = "由引擎决定。默认模式使用模型自带的 MTP 头起草。";
-"Drafts with the model's own MTP head. Exact." = "使用模型自带的 MTP 头起草。精确。";
-"Drafts whole blocks with a separate drafter. Approximate: output can differ from Default." = "使用独立的起草器成块起草。近似：输出可能与默认模式不同。";
+"The engine picks. In Default mode, Qwen 4 35B-A3B and Inkling 2 Mini draft with DFlash2, the block drafter, on an M5 or newer Mac with 48 GB or more. Everything else drafts with the model's own MTP head." = "由引擎决定。在默认模式下，Qwen 4 35B-A3B 和 Inkling 2 Mini 在配备 M5 或更新芯片且内存不少于 48 GB 的 Mac 上使用块起草器 DFlash2 起草。其他情况均使用模型自带的 MTP 头起草。";
+"Always drafts with the model's own MTP head, even where DFlash2 is the default. Exact." = "始终使用模型自带的 MTP 头起草，即使 DFlash2 是默认选项。精确。";
+"Drafts whole blocks with a separate drafter. In Default mode every token is still verified against the model's weights." = "使用独立的起草器成块起草。在默认模式下，每个词元仍按模型权重验证。";
 "No drafting. One token at a time, the slowest and simplest path." = "不起草。一次一个 token，是最慢也最简单的路径。";
 "Draft depth" = "草稿深度";
 "How many tokens are drafted per step. Auto keeps the depth measured for this model." = "每一步起草多少个 token。“自动”保持为此模型测得的深度。";
@@ -2006,7 +2002,7 @@
 "Runs on this Mac with little room for long chats. %.0f GB or more is comfortable." = "可在这台 Mac 上运行，但长对话的余量很小。%.0f GB 或更多会比较宽裕。";
 "Needs %.0f GB of memory to load and %.0f GB to run comfortably." = "加载需要 %.0f GB 内存，宽裕运行需要 %.0f GB。";
 "Faster drafter" = "更快的起草器";
-"An optional add-on that makes S-Mode draft faster on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "一个可选的附加组件，可让 S 模式在提供它的模型上起草得更快。仅下载起草器；模型本身不会重新下载。";
+"An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "一个可选的附加组件，可在提供它的模型上成块起草。仅下载起草器；模型本身不会重新下载。";
 "Files missing: %@ (%@)" = "文件缺失：%@ (%@)";
 "Files missing: %@" = "文件缺失：%@";
 "Fetches only the missing files. The rest of the model stays as it is." = "仅获取缺失的文件。模型的其余部分保持不变。";
@@ -2025,6 +2021,9 @@
 "What it fetched is kept, so trying again resumes." = "已获取的内容会保留，因此再试一次会继续。";
 "Installed. S-Mode drafts with it on this model at the next start. Default mode stays exact and does not use it." = "已安装。从下次启动起，S 模式会在此模型上使用它起草。默认模式保持精确，不会使用它。";
 "An optional add-on that makes S-Mode draft faster is available for this model. Its folder is one the app only reads, so add it from Terminal:" = "此模型有一个可选的附加组件，可让 S 模式起草得更快。其文件夹对 App 是只读的，请从“终端”添加：";
+"The block drafter for this model. %@ Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too." = "此模型的块起草器。%@在配备 M5 或更新芯片且内存不少于 48 GB 的 Mac 上，默认模式使用它起草，S 模式也使用它。";
+"Installed. From the next start, Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too. Default stays exact." = "已安装。从下次启动起，在配备 M5 或更新芯片且内存不少于 48 GB 的 Mac 上，默认模式使用它起草，S 模式也使用它。默认模式保持精确。";
+"The block drafter for this model is available. Its folder is one the app only reads, so add it from Terminal:" = "此模型的块起草器可用。其文件夹对 App 是只读的，请从“终端”添加：";
 "This Mac has an Intel processor" = "这台 Mac 使用 Intel 处理器";
 "No recommended model fits this Mac" = "没有适合这台 Mac 的推荐模型";
 "MTPLX runs on Apple Silicon (M1 or later), so there is no model to recommend here. A model folder you already have can still be opened below." = "MTPLX 运行于 Apple 芯片（M1 或更新机型），因此这里没有可推荐的模型。你已有的模型文件夹仍可在下方打开。";

@@ -715,9 +715,10 @@ struct CoolingTierReadout: Equatable {
 
 // MARK: - Block drafter readout
 
-/// The truthful name of what drafts tokens while the S-Mode block drafter
-/// owns speculation: `Block Drafter · M=4`, never an MTP depth. Nil on every
-/// other lane, where the MTP depth (D1 to D3) is the truth.
+/// The truthful name of what drafts tokens while the block drafter owns
+/// speculation, in Default mode or S-Mode: `Block Drafter · M=4`, never an
+/// MTP depth. Nil on every other lane, where the MTP depth (D1 to D3) is
+/// the truth.
 ///
 /// M is the block width. A request that verified more than one width reads
 /// as a range (`M=4-8`); before any request the configured width or the
@@ -760,8 +761,8 @@ struct BlockDrafterReadout: Equatable {
     /// 2. The generation mode on `/health` and on the settings endpoint.
     ///    They are polled apart and can disagree for a moment after a mode
     ///    change, so the block drafter named by either one wins over a
-    ///    stale "mtp". The exception is a daemon that reports Default: the
-    ///    block drafter is S-Mode only, so there the name is the stale one.
+    ///    stale "mtp". The compute mode is no veto: Default mode drafts
+    ///    with the block drafter too.
     /// 3. With no mode reported at all, the latest request's own lane.
     static func blockDrafterIsDrafting(
         health: HealthPayload?,
@@ -777,10 +778,7 @@ struct BlockDrafterReadout: Equatable {
         }
         let modes = [health?.generationMode, settings?.generationMode].compactMap(stated)
         if !modes.isEmpty {
-            let reportsDefault = health.map {
-                ($0.runtimeReceipt?.computeMode ?? $0.computeMode) != nil && !$0.effectiveComputeMode.isSMode
-            } ?? false
-            return !reportsDefault && modes.contains(where: SModeRuntimeHealth.namesBlockDrafter)
+            return modes.contains(where: SModeRuntimeHealth.namesBlockDrafter)
         }
         return SModeRuntimeHealth.namesBlockDrafter(latest?.requestGenerationMode)
             || SModeRuntimeHealth.namesBlockDrafter(latest?.values["generation_mode"]?.stringValue)

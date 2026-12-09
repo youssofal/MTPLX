@@ -15,7 +15,7 @@ final class MiMoOnboardingRowTests: XCTestCase {
         XCTAssertEqual(row.title, catalog.displayName)
         XCTAssertEqual(row.detailLocalizationKey, catalog.detail)
 
-        // A 16 GB modern Mac: Bonsai first, then MiMo, then the Qwen 3.5 9B.
+        // A 16 GB modern Mac: MiMo first, then the Qwen 3.5 9B, then Bonsai (MTPLX 3).
         let hardware = DetectedHardware(
             chipName: "Apple M4",
             appleSiliconGeneration: "m4",
@@ -23,9 +23,9 @@ final class MiMoOnboardingRowTests: XCTestCase {
         )
         let choices = RecommendedModelRow.rows(for: MTPLXModelOption.recommendedCatalogIDs(for: hardware)).map(\.choice)
         XCTAssertEqual(Array(choices.prefix(3)), [
-            .curatedBonsaiOptimizedSpeed,
             .curatedMiMoQwen9BOptimizedSpeed,
             .curatedQwen35NineBSpeed,
+            .curatedBonsaiOptimizedSpeed,
         ])
     }
 }

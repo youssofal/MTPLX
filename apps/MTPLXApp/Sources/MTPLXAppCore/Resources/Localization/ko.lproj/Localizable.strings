@@ -77,7 +77,6 @@
 "%@ tuned" = "%@ 튜닝됨";
 "%@ updated" = "%@ 업데이트됨";
 "%@ used" = "%@ 사용됨";
-"%@ uses its backend defaults for this release." = "%@은(는) 이번 릴리스에서 백엔드 기본값을 사용합니다.";
 "%@ · %@ active" = "%@ · %@ 활성";
 "%@ · %@ active: %@" = "%@ · %@ 활성: %@";
 "%@ · %@ advertised" = "%@ · %@ 제공됨";
@@ -465,7 +464,6 @@
 "Default uses Apple's curve. Smart boosts during requests. Max pins verified fans." = "기본값은 Apple 커브를 사용합니다. 스마트 모드는 요청 중에 가속합니다. 최대 모드는 검증된 팬 속도로 고정합니다.";
 "Default uses Apple's fan curve, Smart boosts during generation, Max pins verified max." = "기본값은 Apple 팬 커브를 사용하며, 스마트 모드는 생성 중에 가속하고, 최대 모드는 검증된 최대치로 고정합니다.";
 "Defaults are picked for your Mac. Open Advanced if you want to tweak." = "Mac에 최적화된 기본값이 선택되었습니다. 미세 조정하려면 고급을 여십시오.";
-"Defaults configured" = "기본값 구성됨";
 "Defaults to mtplx in PATH if blank." = "비워 두면 PATH의 mtplx가 기본값으로 사용됩니다.";
 "Defaults to ~/.mtplx/session-bank when blank." = "비워 두면 ~/.mtplx/session-bank가 기본값으로 사용됩니다.";
 "Degraded" = "성능 저하됨";
@@ -898,7 +896,6 @@
 "MTPLX stopped, tap to start" = "MTPLX 중지됨, 탭하여 시작";
 "MTPLX suffix locked" = "MTPLX 접미사 고정됨";
 "MTPLX took too long to start up." = "MTPLX 시작에 시간이 너무 오래 걸렸습니다.";
-"MTPLX will use the model's runtime defaults for this release." = "MTPLX는 이번 릴리스에서 모델의 런타임 기본값을 사용합니다.";
 "MTPLX will use this language everywhere. You can change it later in Settings." = "MTPLX는 모든 곳에서 이 언어를 사용합니다. 나중에 설정에서 변경할 수 있습니다.";
 "MTPLX: %@" = "MTPLX: %@";
 "mtplx_runtime.json missing or unreadable." = "mtplx_runtime.json이 누락되었거나 읽을 수 없습니다.";
@@ -1522,7 +1519,6 @@
 "TTFT" = "TTFT";
 "TTFT %@" = "TTFT %@";
 "Tune %@?" = "%@을(를) 튜닝하시겠습니까?";
-"Tune skipped" = "튜닝 건너뜀";
 "Tuning %@" = "%@ 튜닝 중";
 "Tuning didn't finish" = "튜닝이 완료되지 않음";
 "Tuning failed before MTPLX could write results." = "MTPLX가 결과를 기록하기 전에 튜닝이 실패했습니다.";
@@ -1666,7 +1662,7 @@
 "Your installed Hermes is too old for MTPLX. Update it, then recheck." = "설치된 Hermes가 MTPLX에 비해 너무 오래되었습니다. 업데이트한 다음 다시 확인하세요.";
 "Your Hermes agent is chatting in a Terminal window. Switch to it to keep going, or open a fresh one." = "Hermes 에이전트가 Terminal 창에서 채팅 중입니다. 계속하려면 해당 창으로 전환하거나 새 창을 여세요.";
 "Hermes runs in a Terminal window with file, web, browser, and messaging tools. Open it to start chatting." = "Hermes는 파일, 웹, 브라우저, 메시징 도구를 갖추고 Terminal 창에서 실행됩니다. 창을 열어 채팅을 시작하세요.";
-"Ready. Open the dashboard to use this model's backend defaults." = "준비됨. 대시보드를 열어 이 모델의 백엔드 기본값을 사용하세요.";
+"MTPLX picks the draft settings for this model." = "이 모델의 드래프트 설정은 MTPLX가 선택합니다.";
 "Ready. Open the dashboard to save this setup." = "준비됨. 대시보드를 열어 이 설정을 저장하세요.";
 "Retry verify" = "검증 재시도";
 "Use it now" = "지금 사용";
@@ -1930,7 +1926,7 @@
 "Overdrive is on and manages the fans while MTPLX runs. Change it under Model." = "Overdrive가 켜져 있으며 MTPLX가 실행되는 동안 팬을 관리합니다. ‘모델’에서 변경할 수 있습니다.";
 "S-Mode Dial" = "S-모드 다이얼";
 "Compute Mode" = "연산 모드";
-"S-Mode drafts in blocks. This setting applies in Default." = "S-모드는 블록 단위로 드래프트합니다. 이 설정은 기본값에서 적용됩니다.";
+"The block drafter is drafting, so MTP depth is not in use." = "블록 드래프터가 드래프트하고 있어 MTP 심도는 사용되지 않습니다.";
 "Block drafter acceptance appears after your first response." = "첫 번째 응답 후에 블록 드래프터 수락률이 표시됩니다.";
 "High Power paused, fans holding Max" = "고성능 일시 중지됨, 팬은 최대 유지";
 "High Power returns in about %lld s" = "약 %lld초 후 고성능으로 돌아갑니다";
@@ -1968,9 +1964,9 @@
 "How the engine drafts tokens ahead of the model." = "엔진이 모델보다 앞서 토큰을 드래프트하는 방식.";
 "Native MTP" = "네이티브 MTP";
 "Block Drafter" = "블록 드래프터";
-"The engine picks. Default mode drafts with the model's own MTP head." = "엔진이 선택합니다. 기본값 모드는 모델 자체의 MTP 헤드로 드래프트합니다.";
-"Drafts with the model's own MTP head. Exact." = "모델 자체의 MTP 헤드로 드래프트합니다. 정확합니다.";
-"Drafts whole blocks with a separate drafter. Approximate: output can differ from Default." = "별도의 드래프터로 블록 전체를 드래프트합니다. 근사: 출력이 기본값과 다를 수 있습니다.";
+"The engine picks. In Default mode, Qwen 4 35B-A3B and Inkling 2 Mini draft with DFlash2, the block drafter, on an M5 or newer Mac with 48 GB or more. Everything else drafts with the model's own MTP head." = "엔진이 선택합니다. 기본값 모드에서 Qwen 4 35B-A3B와 Inkling 2 Mini는 M5 이상, 48 GB 이상의 Mac에서 블록 드래프터인 DFlash2로 드래프트합니다. 그 밖에는 모델 자체의 MTP 헤드로 드래프트합니다.";
+"Always drafts with the model's own MTP head, even where DFlash2 is the default. Exact." = "DFlash2가 기본값인 경우에도 항상 모델 자체의 MTP 헤드로 드래프트합니다. 정확합니다.";
+"Drafts whole blocks with a separate drafter. In Default mode every token is still verified against the model's weights." = "별도의 드래프터로 블록 전체를 드래프트합니다. 기본값 모드에서는 모든 토큰을 여전히 모델 가중치로 검증합니다.";
 "No drafting. One token at a time, the slowest and simplest path." = "드래프트 없음. 한 번에 토큰 하나씩, 가장 느리고 단순한 경로입니다.";
 "Draft depth" = "드래프트 심도";
 "How many tokens are drafted per step. Auto keeps the depth measured for this model." = "단계마다 드래프트하는 토큰 수입니다. 자동은 이 모델에서 측정된 심도를 유지합니다.";
@@ -2006,7 +2002,7 @@
 "Runs on this Mac with little room for long chats. %.0f GB or more is comfortable." = "이 Mac에서 실행되지만 긴 대화를 위한 여유가 거의 없습니다. %.0f GB 이상이면 여유롭습니다.";
 "Needs %.0f GB of memory to load and %.0f GB to run comfortably." = "로드에 %.0f GB, 여유롭게 실행하려면 %.0f GB의 메모리가 필요합니다.";
 "Faster drafter" = "더 빠른 드래프터";
-"An optional add-on that makes S-Mode draft faster on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "제공하는 모델에서 S-모드의 드래프트를 더 빠르게 해 주는 선택형 추가 기능입니다. 드래프터만 다운로드하며 모델 자체는 다시 다운로드되지 않습니다.";
+"An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "제공하는 모델에서 블록 전체를 드래프트하는 선택형 추가 기능입니다. 드래프터만 다운로드하며 모델 자체는 다시 다운로드하지 않습니다.";
 "Files missing: %@ (%@)" = "파일 누락: %@ (%@)";
 "Files missing: %@" = "파일 누락: %@";
 "Fetches only the missing files. The rest of the model stays as it is." = "누락된 파일만 가져옵니다. 모델의 나머지는 그대로 유지됩니다.";
@@ -2025,6 +2021,9 @@
 "What it fetched is kept, so trying again resumes." = "받은 내용은 유지되므로 다시 시도하면 이어서 진행됩니다.";
 "Installed. S-Mode drafts with it on this model at the next start. Default mode stays exact and does not use it." = "설치되었습니다. 다음 시작부터 이 모델에서 S-모드가 이를 사용해 드래프트합니다. 기본값 모드는 정확하게 유지되며 이를 사용하지 않습니다.";
 "An optional add-on that makes S-Mode draft faster is available for this model. Its folder is one the app only reads, so add it from Terminal:" = "S-모드의 드래프트를 더 빠르게 해 주는 선택형 추가 기능을 이 모델에서 사용할 수 있습니다. 해당 폴더는 앱이 읽기만 하므로 터미널에서 추가하십시오:";
+"The block drafter for this model. %@ Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too." = "이 모델용 블록 드래프터입니다. %@ 기본값 모드는 M5 이상, 48 GB 이상의 Mac에서 이를 사용해 드래프트하며, S-모드도 이를 사용합니다.";
+"Installed. From the next start, Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too. Default stays exact." = "설치되었습니다. 다음 시작부터 기본값 모드는 M5 이상, 48 GB 이상의 Mac에서 이를 사용해 드래프트하며, S-모드도 이를 사용합니다. 기본값은 정확하게 유지됩니다.";
+"The block drafter for this model is available. Its folder is one the app only reads, so add it from Terminal:" = "이 모델용 블록 드래프터를 사용할 수 있습니다. 해당 폴더는 앱이 읽기만 하므로 터미널에서 추가하십시오:";
 "This Mac has an Intel processor" = "이 Mac에는 Intel 프로세서가 있습니다";
 "No recommended model fits this Mac" = "이 Mac에 맞는 추천 모델이 없습니다";
 "MTPLX runs on Apple Silicon (M1 or later), so there is no model to recommend here. A model folder you already have can still be opened below." = "MTPLX는 Apple Silicon(M1 이상)에서 실행되므로 여기에서 추천할 모델이 없습니다. 이미 가지고 있는 모델 폴더는 아래에서 열 수 있습니다.";

@@ -77,7 +77,6 @@
 "%@ tuned" = "%@ ट्यून किया गया";
 "%@ updated" = "%@ अपडेट किया गया";
 "%@ used" = "%@ उपयोग में";
-"%@ uses its backend defaults for this release." = "इस रिलीज़ में %@ अपने बैकएंड डिफ़ॉल्ट का उपयोग करता है।";
 "%@ · %@ active" = "%@ · %@ सक्रिय";
 "%@ · %@ active: %@" = "%@ · %@ सक्रिय: %@";
 "%@ · %@ advertised" = "%@ · %@ घोषित";
@@ -465,7 +464,6 @@
 "Default uses Apple's curve. Smart boosts during requests. Max pins verified fans." = "डिफ़ॉल्ट Apple के कर्व का उपयोग करता है। स्मार्ट अनुरोधों के दौरान गति बढ़ाता है। मैक्स सत्यापित पंखों को पिन करता है।";
 "Default uses Apple's fan curve, Smart boosts during generation, Max pins verified max." = "डिफ़ॉल्ट Apple के फ़ैन कर्व का उपयोग करता है, स्मार्ट जनरेशन के दौरान गति बढ़ाता है, मैक्स सत्यापित अधिकतम को पिन करता है।";
 "Defaults are picked for your Mac. Open Advanced if you want to tweak." = "आपके Mac के लिए डिफ़ॉल्ट चुने गए हैं। यदि आप बदलाव करना चाहते हैं तो उन्नत खोलें।";
-"Defaults configured" = "डिफ़ॉल्ट कॉन्फ़िगर किए गए";
 "Defaults to mtplx in PATH if blank." = "खाली होने पर PATH में mtplx पर डिफ़ॉल्ट होता है।";
 "Defaults to ~/.mtplx/session-bank when blank." = "खाली होने पर ~/.mtplx/session-bank पर डिफ़ॉल्ट होता है।";
 "Degraded" = "क्षीण";
@@ -898,7 +896,6 @@
 "MTPLX stopped, tap to start" = "MTPLX रुक गया, शुरू करने के लिए टैप करें";
 "MTPLX suffix locked" = "MTPLX प्रत्यय लॉक किया गया";
 "MTPLX took too long to start up." = "MTPLX को शुरू होने में बहुत अधिक समय लगा।";
-"MTPLX will use the model's runtime defaults for this release." = "MTPLX इस रिलीज़ के लिए मॉडल के रनटाइम डिफ़ॉल्ट का उपयोग करेगा।";
 "MTPLX will use this language everywhere. You can change it later in Settings." = "MTPLX हर जगह इस भाषा का उपयोग करेगा। आप इसे बाद में सेटिंग्स में बदल सकते हैं।";
 "MTPLX: %@" = "MTPLX: %@";
 "mtplx_runtime.json missing or unreadable." = "mtplx_runtime.json गायब है या अपठनीय है।";
@@ -1522,7 +1519,6 @@
 "TTFT" = "TTFT";
 "TTFT %@" = "TTFT %@";
 "Tune %@?" = "%@ ट्यून करें?";
-"Tune skipped" = "ट्यूनिंग छोड़ दी गई";
 "Tuning %@" = "%@ ट्यून किया जा रहा है";
 "Tuning didn't finish" = "ट्यूनिंग पूरी नहीं हुई";
 "Tuning failed before MTPLX could write results." = "MTPLX द्वारा परिणाम लिखने से पहले ट्यूनिंग विफल हो गई।";
@@ -1666,7 +1662,7 @@
 "Your installed Hermes is too old for MTPLX. Update it, then recheck." = "आपका स्थापित Hermes MTPLX के लिए बहुत पुराना है। इसे अपडेट करें, फिर पुनः जांचें।";
 "Your Hermes agent is chatting in a Terminal window. Switch to it to keep going, or open a fresh one." = "आपका Hermes एजेंट एक Terminal विंडो में चैट कर रहा है। जारी रखने के लिए उस पर जाएं, या एक नई विंडो खोलें।";
 "Hermes runs in a Terminal window with file, web, browser, and messaging tools. Open it to start chatting." = "Hermes फ़ाइल, वेब, ब्राउज़र और मैसेजिंग टूल के साथ एक Terminal विंडो में चलता है। चैट शुरू करने के लिए इसे खोलें।";
-"Ready. Open the dashboard to use this model's backend defaults." = "तैयार। इस मॉडल के बैकएंड डिफ़ॉल्ट का उपयोग करने के लिए डैशबोर्ड खोलें।";
+"MTPLX picks the draft settings for this model." = "इस मॉडल की ड्राफ़्ट सेटिंग MTPLX चुनता है।";
 "Ready. Open the dashboard to save this setup." = "तैयार। यह सेटअप सहेजने के लिए डैशबोर्ड खोलें।";
 "Retry verify" = "वेरिफ़ाई पुनः प्रयास करें";
 "Use it now" = "अभी उपयोग करें";
@@ -1930,7 +1926,7 @@
 "Overdrive is on and manages the fans while MTPLX runs. Change it under Model." = "Overdrive चालू है और MTPLX के चलते समय पंखों को संभालता है। इसे “मॉडल” में बदलें।";
 "S-Mode Dial" = "S-मोड डायल";
 "Compute Mode" = "कंप्यूट मोड";
-"S-Mode drafts in blocks. This setting applies in Default." = "S-मोड ब्लॉक में ड्राफ़्ट करता है। यह सेटिंग डिफ़ॉल्ट में लागू होती है।";
+"The block drafter is drafting, so MTP depth is not in use." = "ब्लॉक ड्राफ़्टर ड्राफ़्ट कर रहा है, इसलिए MTP गहराई उपयोग में नहीं है।";
 "Block drafter acceptance appears after your first response." = "आपके पहले उत्तर के बाद ब्लॉक ड्राफ़्टर की स्वीकृति दिखाई देगी।";
 "High Power paused, fans holding Max" = "हाई पावर रुका हुआ है, पंखे अधिकतम पर बने हैं";
 "High Power returns in about %lld s" = "हाई पावर लगभग %lld से में लौटेगा";
@@ -1968,9 +1964,9 @@
 "How the engine drafts tokens ahead of the model." = "इंजन मॉडल से आगे टोकन कैसे ड्राफ़्ट करता है।";
 "Native MTP" = "नेटिव MTP";
 "Block Drafter" = "ब्लॉक ड्राफ़्टर";
-"The engine picks. Default mode drafts with the model's own MTP head." = "इंजन चुनता है। डिफ़ॉल्ट मोड मॉडल के अपने MTP हेड से ड्राफ़्ट करता है।";
-"Drafts with the model's own MTP head. Exact." = "मॉडल के अपने MTP हेड से ड्राफ़्ट करता है। सटीक।";
-"Drafts whole blocks with a separate drafter. Approximate: output can differ from Default." = "एक अलग ड्राफ़्टर से पूरे ब्लॉक ड्राफ़्ट करता है। अनुमानित: आउटपुट डिफ़ॉल्ट से अलग हो सकता है।";
+"The engine picks. In Default mode, Qwen 4 35B-A3B and Inkling 2 Mini draft with DFlash2, the block drafter, on an M5 or newer Mac with 48 GB or more. Everything else drafts with the model's own MTP head." = "इंजन चुनता है। डिफ़ॉल्ट मोड में Qwen 4 35B-A3B और Inkling 2 Mini, M5 या नए और 48 GB या अधिक वाले Mac पर DFlash2 यानी ब्लॉक ड्राफ़्टर से ड्राफ़्ट करते हैं। बाक़ी सब मॉडल के अपने MTP हेड से ड्राफ़्ट करते हैं।";
+"Always drafts with the model's own MTP head, even where DFlash2 is the default. Exact." = "हमेशा मॉडल के अपने MTP हेड से ड्राफ़्ट करता है, वहाँ भी जहाँ DFlash2 डिफ़ॉल्ट है। सटीक।";
+"Drafts whole blocks with a separate drafter. In Default mode every token is still verified against the model's weights." = "एक अलग ड्राफ़्टर से पूरे ब्लॉक ड्राफ़्ट करता है। डिफ़ॉल्ट मोड में हर टोकन अब भी मॉडल के वेट्स से सत्यापित होता है।";
 "No drafting. One token at a time, the slowest and simplest path." = "कोई ड्राफ़्टिंग नहीं। एक बार में एक टोकन, सबसे धीमा और सबसे सरल रास्ता।";
 "Draft depth" = "ड्राफ़्ट गहराई";
 "How many tokens are drafted per step. Auto keeps the depth measured for this model." = "हर स्टेप में कितने टोकन ड्राफ़्ट होते हैं। स्वचालित इस मॉडल के लिए मापी गई गहराई रखता है।";
@@ -2006,7 +2002,7 @@
 "Runs on this Mac with little room for long chats. %.0f GB or more is comfortable." = "इस Mac पर चलता है, पर लंबी चैट के लिए जगह कम रहती है। %.0f GB या अधिक आरामदायक है।";
 "Needs %.0f GB of memory to load and %.0f GB to run comfortably." = "लोड होने के लिए %.0f GB और आराम से चलने के लिए %.0f GB मेमोरी चाहिए।";
 "Faster drafter" = "तेज़ ड्राफ़्टर";
-"An optional add-on that makes S-Mode draft faster on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "एक वैकल्पिक ऐड-ऑन जो उन मॉडलों पर S-मोड की ड्राफ़्टिंग तेज़ करता है जो इसे देते हैं। केवल ड्राफ़्टर डाउनलोड होता है; मॉडल खुद दोबारा डाउनलोड नहीं होता।";
+"An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "एक वैकल्पिक ऐड-ऑन जो इसे देने वाले मॉडलों पर पूरे ब्लॉक ड्राफ़्ट करता है। केवल ड्राफ़्टर डाउनलोड होता है; मॉडल दोबारा डाउनलोड नहीं होता।";
 "Files missing: %@ (%@)" = "फ़ाइलें गायब: %@ (%@)";
 "Files missing: %@" = "फ़ाइलें गायब: %@";
 "Fetches only the missing files. The rest of the model stays as it is." = "केवल गायब फ़ाइलें लाता है। मॉडल का बाकी हिस्सा जैसा है वैसा रहता है।";
@@ -2025,6 +2021,9 @@
 "What it fetched is kept, so trying again resumes." = "जो आ चुका है वह सुरक्षित रहता है, इसलिए फिर प्रयास करने पर वहीं से आगे बढ़ता है।";
 "Installed. S-Mode drafts with it on this model at the next start. Default mode stays exact and does not use it." = "स्थापित। अगली शुरुआत से S-मोड इस मॉडल पर इसी से ड्राफ़्ट करता है। डिफ़ॉल्ट मोड सटीक रहता है और इसका उपयोग नहीं करता।";
 "An optional add-on that makes S-Mode draft faster is available for this model. Its folder is one the app only reads, so add it from Terminal:" = "इस मॉडल के लिए एक वैकल्पिक ऐड-ऑन उपलब्ध है जो S-मोड की ड्राफ़्टिंग तेज़ करता है। इसका फ़ोल्डर ऐप केवल पढ़ता है, इसलिए इसे टर्मिनल से जोड़ें:";
+"The block drafter for this model. %@ Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too." = "इस मॉडल का ब्लॉक ड्राफ़्टर। %@ डिफ़ॉल्ट मोड M5 या नए और 48 GB या अधिक वाले Mac पर इसी से ड्राफ़्ट करता है, और S-मोड भी।";
+"Installed. From the next start, Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too. Default stays exact." = "स्थापित। अगली शुरुआत से डिफ़ॉल्ट मोड M5 या नए और 48 GB या अधिक वाले Mac पर इसी से ड्राफ़्ट करता है, और S-मोड भी। डिफ़ॉल्ट सटीक रहता है।";
+"The block drafter for this model is available. Its folder is one the app only reads, so add it from Terminal:" = "इस मॉडल का ब्लॉक ड्राफ़्टर उपलब्ध है। इसका फ़ोल्डर ऐप केवल पढ़ता है, इसलिए इसे टर्मिनल से जोड़ें:";
 "This Mac has an Intel processor" = "इस Mac में Intel प्रोसेसर है";
 "No recommended model fits this Mac" = "इस Mac के लिए कोई अनुशंसित मॉडल उपयुक्त नहीं है";
 "MTPLX runs on Apple Silicon (M1 or later), so there is no model to recommend here. A model folder you already have can still be opened below." = "MTPLX Apple Silicon (M1 या बाद के) पर चलता है, इसलिए यहाँ अनुशंसा करने के लिए कोई मॉडल नहीं है। आपके पास पहले से मौजूद मॉडल फ़ोल्डर नीचे फिर भी खोला जा सकता है।";

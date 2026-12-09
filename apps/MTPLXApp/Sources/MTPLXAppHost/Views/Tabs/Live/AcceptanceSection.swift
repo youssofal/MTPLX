@@ -9,7 +9,7 @@ import MTPLXAppCore
 // (TPS). Reads smoothed acceptance values from the store so the bars
 // glide rather than strobe between integers per progress frame.
 //
-// While the S-Mode block drafter owns drafting there are no MTP heads:
+// While the block drafter owns drafting there are no MTP heads:
 // the header names the drafter and its block width, and the bars are the
 // block's draft positions (B1, B2, …), never D1/D2/D3.
 

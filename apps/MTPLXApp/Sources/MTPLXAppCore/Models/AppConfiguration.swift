@@ -677,8 +677,8 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         ).first {
             return model.hfModelID
         }
-        // No fitting model (e.g. Intel or 8 GB legacy): keep the portable
-        // configuration placeholder. Onboarding still gates the actual choice.
+        // No fitting model (an Intel Mac): keep the portable configuration
+        // placeholder. Onboarding still gates the actual choice.
         return "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed"
     }
 

@@ -421,7 +421,11 @@ public struct ModelDownloader: Sendable {
                     continuation.finish()
                     return
                 }
-                if process.terminationStatus == 0 {
+                if let pack = progressState.heldCompletion {
+                    // The pack is whole; only its optional drafter was cut
+                    // short, and that is never a failed download.
+                    continuation.yield(.complete(bytesOnDisk: pack.bytes, path: pack.path))
+                } else if process.terminationStatus == 0 {
                     continuation.yield(.complete(
                         bytesOnDisk: finalBytes,
                         path: destination.path
@@ -508,6 +512,36 @@ public struct ModelDownloader: Sendable {
         )
         let total = int64(payload["total_bytes"]) ?? fallbackTotalBytes
 
+        // The pack's own `complete` is not the CLI's last word. `mtplx pull`
+        // goes on to fetch the pack's block drafter into a folder inside it
+        // (best effort, never a failure), then prints `result`. Until then
+        // the drafter's lines count on top of the finished pack, so the bar
+        // keeps moving and the caller hears `complete` once, when the pack
+        // and its drafter are both in place.
+        if let pack = state.heldCompletion {
+            switch event {
+            case "progress":
+                let rate = double(payload["rate_bps"]) ?? 0
+                let drafterTotal = max(0, int64(payload["total_bytes"]) ?? 0)
+                let drafterBytes = min(max(0, int64(payload["downloaded_bytes"]) ?? 0), drafterTotal)
+                return [.progress(
+                    bytesOnDisk: pack.bytes + drafterBytes,
+                    totalBytes: pack.bytes + drafterTotal,
+                    smoothedBytesPerSecond: rate,
+                    etaSeconds: rate > 1024 ? Double(drafterTotal - drafterBytes) / rate : nil
+                )]
+            case "result":
+                // A stated failure is still a failure; anything else ends it.
+                if payload["ok"] as? Bool == false { break }
+                state.markTerminal()
+                return [.complete(bytesOnDisk: pack.bytes, path: pack.path)]
+            case "retrying", "failed", "error", "cancelled", "interrupted":
+                break
+            default:
+                return []
+            }
+        }
+
         switch event {
         case "resolving":
             return [.status(message: tr("Resolving files"), bytesOnDisk: bytes, totalBytes: total, path: path)]
@@ -550,8 +584,8 @@ public struct ModelDownloader: Sendable {
         case "verifying":
             return [.status(message: tr("Verifying model files"), bytesOnDisk: bytes, totalBytes: total, path: path)]
         case "complete":
-            state.markTerminal()
-            return [.complete(bytesOnDisk: bytes ?? Self.recursiveSize(of: destination), path: path)]
+            state.holdCompletion(bytes: bytes ?? Self.recursiveSize(of: destination), path: path)
+            return []
         case "result":
             guard let ok = payload["ok"] as? Bool else { return [] }
             state.markTerminal()
@@ -940,6 +974,20 @@ final class DownloadProgressJSONState: @unchecked Sendable {
     private var observedBytes: Int64?
     private var observedTotal: Int64?
     private var retries = 0
+    private var completion: (bytes: Int64, path: String)?
+
+    /// The pack's own `complete`, held until the CLI's `result` or its exit.
+    var heldCompletion: (bytes: Int64, path: String)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return completion
+    }
+
+    func holdCompletion(bytes: Int64, path: String) {
+        lock.lock()
+        completion = (bytes, path)
+        lock.unlock()
+    }
 
     /// The highest automatic retry the CLI announced on this stream.
     var retriesSeen: Int {
