@@ -6755,7 +6755,6 @@ def forward(
     use_one_expert_view: bool = True,
     allow_staged_nax: bool = True,
     force_staged_nax: bool = False,
-    force_persistent_lut4: bool = False,
 ) -> mx.array:
     """Run an MoE block (plus optional hyper-connection residual write).
 
@@ -6825,102 +6824,11 @@ def forward(
         sdown_pack = None
 
     has_residual = hyper is not None and inject is not None
-    # Wait-free continuation-scheduled persistent LUT4 NAX MoE (Class C, active
-    # S-Mode only on Apple10+ >=65c M=2..16 for lut4_lm / mixed lut4_lm+aff8 blocks;
-    # default OFF on <=64c per Law 2c, explicit override MTPLX_MOE_PERSISTENT_LUT4=1;
-    # Lossless stays strictly on the exact 3/4-launch fused path).
-    # Kill switch for A/B: MTPLX_MOE_PERSISTENT_LUT4=0.
-    if (
-        allow_staged_nax
-        and not force_staged_nax
-        and down_mode == "auto"
-        and packing.has_lut4
-        and rows >= _m27.PERSISTENT_LUT4_MIN_ROWS
-        and _m27.persistent_lut4_enabled(smode=force_persistent_lut4)
-    ):
-        _plut_decline: Optional[tuple[str, str]] = None
-        if has_unfused_shared:
-            _plut_decline = (
-                "unfused_shared_expert",
-                f"M={rows} H={geom.hidden} I={geom.inter}",
-            )
-        else:
-            _plut_decline = _m27._persistent_lut4_unsupported_reason(
-                geom.hidden,
-                geom.inter,
-                geom.num_experts,
-                geom.top_k,
-                rows=rows,
-                routed_mode=packing.routed_mode,
-                routed_bits=packing.routed_bits,
-                routed_group=packing.routed_group,
-                down_mode=packing.eff_routed_down_mode,
-                down_bits=packing.eff_routed_down_bits,
-                down_group=packing.eff_routed_down_group,
-                routed_h32=packing.routed_h32,
-                routed_down_h32=packing.routed_down_h32,
-                shared_bits=packing.shared_bits,
-                shared_group=packing.shared_group,
-                shared_inter=geom.shared_inter,
-                router_bits=packing.router_bits,
-                router_group=packing.router_group,
-                shared_gate_bits=packing.eff_shared_gate_bits,
-                shared_gate_group=packing.eff_shared_gate_group,
-                has_shared=has_shared,
-                hc_count=geom.hc_count,
-                dtype=dtype,
-                gu_scale_dtype=rgu_pack[1].dtype,
-                dn_scale_dtype=rdown_pack[1].dtype,
-            )
-        if _plut_decline is None and not (
-            force_persistent_lut4
-            or bool(getattr(block, "_mtplx_moe_persistent_lut4_ok", False))
-        ):
-            _plut_decline = (
-                "install_verdict_not_ok",
-                f"M={rows} verdict={getattr(block, '_mtplx_moe_persistent_lut4_ok', None)!r}",
-            )
-        if _plut_decline is None:
-            out = _m27.forward_lut4_tensors(
-                flat_x,
-                router_pack,
-                rgu_pack,
-                rdown_pack,
-                num_experts=geom.num_experts,
-                top_k=geom.top_k,
-                inter=geom.inter,
-                norm_topk=geom.norm_topk_prob,
-                routed_mode=packing.routed_mode,
-                routed_bits=packing.routed_bits,
-                routed_group=packing.routed_group,
-                down_mode=packing.eff_routed_down_mode,
-                down_bits=packing.eff_routed_down_bits,
-                down_group=packing.eff_routed_down_group,
-                routed_h32=packing.routed_h32,
-                routed_down_h32=packing.routed_down_h32,
-                gu_signs=rgu_signs,
-                dn_signs=rdown_signs,
-                router_bits=packing.router_bits,
-                router_group=packing.router_group,
-                sgate_pack=sgate_pack if has_shared else None,
-                sgu_pack=sgu_pack if has_shared else None,
-                sdn_pack=sdown_pack if has_shared else None,
-                shared_inter=geom.shared_inter if has_shared else 0,
-                shared_bits=packing.shared_bits,
-                shared_group=packing.shared_group,
-                shared_gate_bits=packing.eff_shared_gate_bits,
-                shared_gate_group=packing.eff_shared_gate_group,
-                hyper=hyper if has_residual else None,
-                inject=inject if has_residual else None,
-            )
-            launch_cuts.engaged(CUT)
-            launch_cuts.engaged("moe_persistent_lut4")
-            return out if has_residual else out.reshape(*x.shape)
-        _m27._record_lut4_decline(_plut_decline[0], _plut_decline[1])
-        launch_cuts.declined(CUT, f"moe_persistent_lut4:{_plut_decline[0]}")
-
-    # Optional runtime-gated macOS 27 affine persistent MoE fast path (default OFF;
-    # lut4_lm / mixed blocks are served by wait-free moe_persistent_lut4 above).
+    # Optional runtime-gated macOS 27 single-dispatch persistent MoE fast path.
+    # Strictly OFF by default (MTPLX_MOE_PERSISTENT_M27=0; checked inside
+    # persistent_moe_available). Note: moe_persistent_m27 is affine-only (no
+    # lut4_lm kernel yet), so keep the not-has_lut4 guard here; lut4_lm runs
+    # via indirect staged NAX below.
     if (
         down_mode == "auto"
         and not has_unfused_shared
@@ -7629,16 +7537,7 @@ def install(
             snax_probed = False
             snax_ok = True
             snax_fail_why: Optional[str] = None
-            plut_probed = False
-            plut_ok = True
-            plut_fail_why: Optional[str] = None
             setattr(block, "_mtplx_moe_staged_nax_ok", False)
-            setattr(block, "_mtplx_moe_persistent_lut4_ok", False)
-            has_unfused_shared_blk = (not packing.has_shared) and (
-                getattr(block, "shared_expert", None) is not None
-            )
-            rgu_raw = _routed_gu_tensors(block.switch_mlp)
-            rdn_raw = _routed_down_tensors(block.switch_mlp.down_proj)
             for m in rows:
                 keys = mx.random.split(mx.random.key(6100 + index * 19 + int(m)), 3)
                 x = (mx.random.normal((1, int(m), geom.hidden), key=keys[0]) * 2.0).astype(dtype)
@@ -7720,94 +7619,13 @@ def install(
                     except Exception as exc:  # noqa: BLE001
                         snax_ok = False
                         snax_fail_why = f"staged_nax probe {type(exc).__name__}: {exc}"
-                if (
-                    down_mode == "auto"
-                    and packing.has_lut4
-                    and not has_unfused_shared_blk
-                    and plut_ok
-                ):
-                    try:
-                        if _m27.persistent_lut4_available(
-                            geom.hidden,
-                            geom.inter,
-                            geom.num_experts,
-                            geom.top_k,
-                            rows=int(m),
-                            routed_mode=packing.routed_mode,
-                            routed_bits=packing.routed_bits,
-                            routed_group=packing.routed_group,
-                            down_mode=packing.eff_routed_down_mode,
-                            down_bits=packing.eff_routed_down_bits,
-                            down_group=packing.eff_routed_down_group,
-                            routed_h32=packing.routed_h32,
-                            routed_down_h32=packing.routed_down_h32,
-                            shared_bits=packing.shared_bits,
-                            shared_group=packing.shared_group,
-                            shared_inter=geom.shared_inter,
-                            router_bits=packing.router_bits,
-                            router_group=packing.router_group,
-                            shared_gate_bits=packing.eff_shared_gate_bits,
-                            shared_gate_group=packing.eff_shared_gate_group,
-                            has_shared=bool(packing.has_shared),
-                            hc_count=geom.hc_count,
-                            dtype=dtype,
-                            gu_scale_dtype=rgu_raw[1].dtype,
-                            dn_scale_dtype=rdn_raw[1].dtype,
-                            smode=True,
-                        ):
-                            plut_probed = True
-                            # RMSNorm-scale probe input (std=0.25 vs 2.0) keeps strict
-                            # Class-C tolerances intact without spurious BF16 router
-                            # top-8 tie flips rejecting healthy layers during install().
-                            x_plut = (
-                                mx.random.normal((1, int(m), geom.hidden), key=keys[0]) * 0.25
-                            ).astype(dtype)
-                            want_plut = _lut4_block_reference(block, x_plut, hyper, inject)
-                            mx.eval(want_plut)
-                            with launch_cuts.capture_forward() as _plut_routes:
-                                got_plut = _run_in_context(
-                                    launch_cuts.COMPILED,
-                                    lambda a, b, c: forward(
-                                        block,
-                                        a,
-                                        b,
-                                        c,
-                                        context=launch_cuts.COMPILED,
-                                        down_mode=down_mode,
-                                        allow_staged_nax=True,
-                                        force_staged_nax=False,
-                                        force_persistent_lut4=True,
-                                    ),
-                                    x_plut, hyper, inject,
-                                )
-                            if "moe_persistent_lut4" not in _plut_routes.used:
-                                plut_ok = False
-                                plut_fail_why = f"persistent_lut4 route not taken at M={m}"
-                            else:
-                                plut_err = _lut4_outputs_close(want_plut, got_plut, dtype)
-                                if plut_err is not None:
-                                    plut_ok = False
-                                    plut_fail_why = f"persistent_lut4 mismatch at M={m}: {plut_err}"
-                    except Exception as exc:  # noqa: BLE001
-                        plut_ok = False
-                        plut_fail_why = f"persistent_lut4 probe {type(exc).__name__}: {exc}"
         if why is None:
             setattr(block, _ATTR, tuple(int(m) for m in rows))
             setattr(block, "_mtplx_moe_staged_nax_ok", bool(snax_probed and snax_ok))
-            setattr(
-                block,
-                "_mtplx_moe_persistent_lut4_ok",
-                bool(plut_probed and plut_ok),
-            )
             if snax_fail_why is not None:
                 sdecl = report.setdefault("staged_nax_declined", {})
                 sdecl[snax_fail_why] = sdecl.get(snax_fail_why, 0) + 1
                 launch_cuts.declined(CUT, snax_fail_why, at_install=True)
-            if plut_fail_why is not None:
-                pdecl = report.setdefault("persistent_lut4_declined", {})
-                pdecl[plut_fail_why] = pdecl.get(plut_fail_why, 0) + 1
-                _m27._record_lut4_decline("install_probe_failed", plut_fail_why)
-                launch_cuts.declined(CUT, plut_fail_why, at_install=True)
             setattr(block, _PACKING_ATTR, packing)
             setattr(block, _GEOM_ATTR, geom)
             setattr(block, _DTYPE_ATTR, dtype)
