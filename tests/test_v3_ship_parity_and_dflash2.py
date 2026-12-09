@@ -439,6 +439,9 @@ def test_offline_safe_auto_fetch_falls_back_to_mtp_without_crashing(
     def fail_network(*_a, **_kw):
         raise OSError("offline")
 
+    import mtplx.hf_loader as hf_loader
+
+    monkeypatch.setattr(hf_loader, "_query_repo_snapshot", lambda *_a, **_kw: ("sha", {}))
     monkeypatch.setattr(model_updates, "install_optional_drafter", fail_network)
     res = public_cmd._maybe_auto_fetch_optional_drafter(pack, emit_stderr_note=False)
     assert res is not None
@@ -712,6 +715,9 @@ def test_b3_drafter_memory_exclusion_resident_pricing_planner_replay_and_gating(
             "repo_id": "RadixArk/Qwen4-35B-A3B-Dflash2",
         },
     )
+    import mtplx.hf_loader as hf_loader
+
+    monkeypatch.setattr(hf_loader, "_query_repo_snapshot", lambda *_a, **_kw: ("sha", {}))
     monkeypatch.setattr(
         model_updates,
         "install_optional_drafter",

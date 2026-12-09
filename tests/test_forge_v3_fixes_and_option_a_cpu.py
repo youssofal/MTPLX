@@ -739,6 +739,9 @@ def test_option_a_start_existing_qwen4_and_inkling_default_m5_48gb_and_hw_gates(
         install_calls.append(target)
         return {"drafter_repo_id": "pinned/drafter", "destination": str(Path(target) / "block_drafter"), "size_bytes": 100}
 
+    import mtplx.hf_loader as hf_loader
+
+    monkeypatch.setattr(hf_loader, "_query_repo_snapshot", lambda *_a, **_k: ("sha", {}))
     monkeypatch.setattr(model_updates, "install_optional_drafter", fake_install)
     monkeypatch.setattr(
         model_updates,
@@ -811,6 +814,9 @@ def test_option_a_start_existing_27b_smode_and_offline_fail_open(
         },
     )
 
+    import mtplx.hf_loader as hf_loader
+
+    monkeypatch.setattr(hf_loader, "_query_repo_snapshot", lambda *_a, **_k: ("sha", {}))
     install_calls: list[str] = []
     monkeypatch.setattr(
         model_updates,
@@ -857,7 +863,28 @@ def test_option_a_start_existing_27b_smode_and_offline_fail_open(
         assert "optional_drafter" not in res
     assert len(install_calls) == 3
 
-    # 6. Offline network failure fails open to native MTP without crashing!
+    # 6. Unreachable hub skips immediately without entering the 8-retry download ladder!
+    monkeypatch.setattr(hf_loader, "_query_repo_snapshot", lambda *_a, **_k: (None, None))
+    install_should_not_run: list[str] = []
+    monkeypatch.setattr(
+        model_updates,
+        "install_optional_drafter",
+        lambda target, **_k: install_should_not_run.append(target),
+    )
+    rt, res = public._invoke_quickstart_resolve_model(str(pack_27b), args=args_smode, cache_dir=None, download=False)
+    assert rt == str(pack_27b)
+    assert install_should_not_run == []
+    assert "optional_drafter" not in res
+    direct_res = public._maybe_auto_fetch_optional_drafter(
+        pack_27b, include_smode_only=True, emit_stderr_note=False
+    )
+    assert direct_res is not None
+    assert direct_res["attempted"] is False
+    assert direct_res["skipped_reason"] == "hub_unreachable"
+    assert install_should_not_run == []
+
+    # 7. Mid-transfer failure fails open to native MTP without crashing!
+    monkeypatch.setattr(hf_loader, "_query_repo_snapshot", lambda *_a, **_k: ("sha", {}))
     monkeypatch.setattr(
         model_updates,
         "install_optional_drafter",

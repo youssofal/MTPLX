@@ -7309,6 +7309,32 @@ def _maybe_auto_fetch_optional_drafter(
                 "attempted": False,
                 "skipped_reason": "hardware_ineligible",
             }
+    # One quick hub round trip before the transfer: an offline or firewalled
+    # Mac starts immediately instead of walking the full 8-retry download ladder.
+    try:
+        from mtplx.hf_loader import _query_repo_snapshot, use_system_trust_store
+
+        use_system_trust_store()
+        hub_sha, _ = _query_repo_snapshot(
+            str(status.get("repo_id") or ""), revision=status.get("revision")
+        )
+    except Exception:
+        hub_sha = None
+    if not hub_sha:
+        if emit_stderr_note:
+            print(
+                "[mtplx] block drafter not fetched (model hub unreachable); using native MTP",
+                file=sys.stderr,
+                flush=True,
+            )
+        return {**status, "attempted": False, "skipped_reason": "hub_unreachable"}
+    if emit_stderr_note and progress_callback is None:
+        drafter_label = str(status.get("repo_id") or "block drafter")
+        print(
+            f"[mtplx] fetching block drafter ({drafter_label}, one time; skip with --no-drafter)...",
+            file=sys.stderr,
+            flush=True,
+        )
     try:
         installed = install_optional_drafter(
             str(root),
