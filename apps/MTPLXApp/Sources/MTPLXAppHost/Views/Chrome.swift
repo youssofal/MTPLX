@@ -82,77 +82,146 @@ struct DaemonStatePill: View {
 
 // MARK: - RunningIndicator
 //
-// Single combined daemon + stream pulse that replaces the old "RUNNING"
-// text pill plus the separate "live" dot. Goes green and pulses only
-// when the daemon is fully running AND the SSE metrics stream is open.
-// The words come from `DaemonStatusBadge` (issue #528): a running engine
-// whose live stats dropped reads "Running · reconnecting live stats",
-// never "Offline" or "Degraded".
-struct ConnectionDot: View {
+// The engine's state in the top strip, drawn in the strip's own ink: one
+// small ring and the state's name. No traffic-light colours. The ring's
+// shape carries the state, so it reads the same in Dark, in Light and
+// without colour vision:
+//
+//   stopped                      an empty hairline ring, quiet type
+//   starting, warming, stopping  an arc travelling that ring
+//   running                      the ring with a solid core, bright type
+//   degraded, crashed            a warning triangle in the danger tone
+//
+// The mark keeps one fixed slot, so the name beside it never moves when
+// the mark changes. The words come from `DaemonStatusBadge` (issue #528):
+// a running engine whose live stats dropped keeps the running mark and
+// reads "Running · reconnecting live stats", never "Offline" or
+// "Degraded".
+struct RunningIndicator: View {
     let daemonState: DaemonState
     let connectionState: MetricsConnectionState
 
-    @State private var pulseKey: Int = 0
+    /// The app's motion gate: off under Reduce Motion (the system's or
+    /// the app's) and in Performance mode. The arc then rests and a state
+    /// change cuts.
+    @SModeMotion private var motionAllowed
+
+    /// What the ring draws. The engine's own state decides it: live stats
+    /// that dropped change the words, never the mark.
+    enum Mark: Equatable {
+        case idle, working, live, fault
+
+        init(_ state: DaemonState) {
+            switch state {
+            case .stopped: self = .idle
+            case .starting, .warming, .stopping: self = .working
+            case .running: self = .live
+            case .degraded, .crashed: self = .fault
+            }
+        }
+
+        /// The name's ink: bright while the engine serves or needs the
+        /// user, quiet while it rests or is on its way.
+        var ink: Color {
+            switch self {
+            case .idle, .working: Brand.typeSecondary
+            case .live, .fault: Brand.typeHi
+            }
+        }
+    }
 
     var body: some View {
         let badge = DaemonStatusBadge(
             daemonState: daemonState,
             connectionState: connectionState
         )
-        let tint = tint(badge.tone)
+        let mark = Mark(daemonState)
         HStack(spacing: 6) {
-            ZStack {
-                Circle()
-                    .fill(tint)
-                    .frame(width: 8, height: 8)
-                    .shadow(color: tint.opacity(0.5), radius: 3)
-                if badge.tone == .healthy {
-                    Circle()
-                        .stroke(tint.opacity(0.45), lineWidth: 1.5)
-                        .frame(width: 14, height: 14)
-                        .phaseAnimator(
-                            [1.0, 1.8],
-                            trigger: pulseKey
-                        ) { content, scale in
-                            content
-                                .scaleEffect(scale)
-                                .opacity(2 - scale)
-                        } animation: { _ in .easeOut(duration: 1.2) }
-                }
-            }
-            .frame(width: 14, height: 14)
-            Text(badge.label)
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+            RunningIndicatorMark(mark: mark, spins: motionAllowed)
+                .accessibilityHidden(true)
+            Self.label(badge.label, ink: mark.ink)
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
                 .tracking(0.5)
-                .foregroundStyle(tint.opacity(0.95))
+                .lineLimit(1)
+                .truncationMode(.tail)
         }
-        .onChange(of: stateKey) { _, _ in pulseKey &+= 1 }
+        .animation(motionAllowed ? .smooth(duration: 0.25) : nil, value: mark)
         .help(badge.help)
     }
 
-    /// Equatable proxy so `.onChange` fires only on a meaningful state
-    /// transition, not on the `reconnecting(n)` counter increment.
-    private var stateKey: String {
-        "\(daemonState.kind.rawValue)|\(connectionLabel)"
+    /// The state's name in `ink`. A note after the interpunct ("Running ·
+    /// reconnecting live stats") steps down a tone, so the engine's state
+    /// stays the first thing read. One `Text`, so assistive tools still
+    /// read the whole label.
+    static func label(_ text: String, ink: Color) -> Text {
+        guard let note = text.range(of: " \u{00B7} ") else {
+            return Text(text).foregroundStyle(ink)
+        }
+        return Text(text[..<note.lowerBound]).foregroundStyle(ink)
+            + Text(text[note.lowerBound...]).foregroundStyle(Brand.typeSecondary)
+    }
+}
+
+/// The ring itself, centred in a fixed slot.
+private struct RunningIndicatorMark: View {
+    let mark: RunningIndicator.Mark
+    let spins: Bool
+
+    private static let slot: CGFloat = 12
+    private static let diameter: CGFloat = 9
+    private static let secondsPerTurn = 1.1
+
+    var body: some View {
+        ZStack {
+            switch mark {
+            case .idle:
+                ring(Brand.typeTertiary)
+            case .working:
+                ring(Brand.separatorStrong)
+                if spins {
+                    // The angle comes from the clock, so a re-render
+                    // never restarts the turn.
+                    TimelineView(.animation(minimumInterval: 1.0 / 60)) { context in
+                        arc.rotationEffect(Self.angle(at: context.date))
+                    }
+                } else {
+                    arc.rotationEffect(.degrees(-90))
+                }
+            case .live:
+                ring(Brand.typeHi)
+                Circle()
+                    .fill(Brand.typeHi)
+                    .frame(width: 4, height: 4)
+                    .transition(.scale(scale: 0.2).combined(with: .opacity))
+            case .fault:
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.system(size: 10, weight: .semibold))
+                    .symbolRenderingMode(.monochrome)
+                    .foregroundStyle(Brand.danger)
+            }
+        }
+        .frame(width: Self.slot, height: Self.slot)
     }
 
-    private var connectionLabel: String {
-        switch connectionState {
-        case .open: return "open"
-        case .connecting: return "connecting"
-        case .reconnecting: return "reconnecting"
-        case .failed: return "failed"
-        case .idle: return "idle"
-        }
+    private func ring(_ ink: Color) -> some View {
+        Circle()
+            .strokeBorder(ink, lineWidth: Brand.hairlineHeavy)
+            .frame(width: Self.diameter, height: Self.diameter)
     }
 
-    private func tint(_ tone: DaemonStatusBadge.Tone) -> Color {
-        switch tone {
-        case .healthy: return .mtplxSuccess
-        case .pending: return .mtplxWarning
-        case .failed: return .mtplxDanger
-        case .idle: return Brand.textHighlight.opacity(0.55)
-        }
+    /// Three tenths of the ring, on the ring's own centre line.
+    private var arc: some View {
+        Circle()
+            .inset(by: Brand.hairlineHeavy / 2)
+            .trim(from: 0, to: 0.3)
+            .stroke(Brand.typeSecondary, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+            .frame(width: Self.diameter, height: Self.diameter)
+    }
+
+    private static func angle(at date: Date) -> Angle {
+        let turn = date.timeIntervalSinceReferenceDate
+            .truncatingRemainder(dividingBy: secondsPerTurn) / secondsPerTurn
+        return .degrees(turn * 360 - 90)
     }
 }
 

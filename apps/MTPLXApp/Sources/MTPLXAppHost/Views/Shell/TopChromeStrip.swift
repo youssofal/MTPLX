@@ -6,15 +6,13 @@ import MTPLXAppCore
 // Replaces the macOS toolbar with a custom 48pt strip whose contents
 // are vertically centred. Reading left → right:
 //
-//   [ WordmarkView(20) ]  [ ● Running ]  [ model name ]
+//   [ WordmarkView(24) ]  [ ◉ Running ] | [ model name ]
 //                                                       Spacer
 //   [ Refresh ]  [ Settings ]  [ Model controls ]  [ LaunchButton ]
 //
-// The previous design had two competing status badges (a "RUNNING"
-// text pill and a separate green "live" dot). The pulse + label are
-// now a single indicator that goes green only when the daemon is
-// fully up AND the SSE stream is open, sitting close to the wordmark
-// so the user reads "MTPLX • Running" as one phrase.
+// The engine's state is one monochrome mark and its name
+// (`RunningIndicator`), close to the wordmark so the user reads
+// "MTPLX, Running" as one phrase.
 
 struct TopChromeStrip: View {
     let backend: MTPLXBackendStore
@@ -28,26 +26,28 @@ struct TopChromeStrip: View {
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
             // Left cluster reads as three distinct beats:
-            //   [MTPLX]  ·····  [● Stopped]  ·  [MODEL-NAME ▾]
+            //   [MTPLX]  ·····  [○ Stopped]  |  [MODEL-NAME ▾]
             //
-            // The wordmark gets 18pt of breathing room before the
-            // status group; inside the status group the daemon
-            // status and the model selector are separated by a
-            // middle-dot in tertiary tint with 10pt on each side.
-            // Without that dot they appeared as one continuous
-            // monospace phrase because both labels share the same
-            // size/weight/tracking - the eye had nothing to anchor
-            // on between "Stopped" and the model id.
+            // The wordmark gets 16pt of breathing room before the
+            // status group; inside the status group the engine's
+            // state and the model selector are separated by a
+            // hairline rule with 10pt on each side. Without it they
+            // read as one continuous monospace phrase. It is a rule
+            // and not a middle dot because the state's own words can
+            // carry one ("Running · reconnecting live stats").
             HStack(alignment: .center, spacing: Brand.Spacing.s4) {
                 WordmarkView(height: 24)
                 HStack(alignment: .center, spacing: 10) {
-                    ConnectionDot(
+                    RunningIndicator(
                         daemonState: daemonState,
                         connectionState: connectionState
                     )
-                    Text(verbatim: "\u{00B7}")
-                        .font(.system(size: 11, weight: .regular, design: .monospaced))
-                        .foregroundStyle(Brand.typeTertiary)
+                    // In a narrow window the state stays whole and the
+                    // model's name gives way: its tooltip carries it.
+                    .layoutPriority(1)
+                    Rectangle()
+                        .fill(Brand.separatorStrong)
+                        .frame(width: Brand.hairlineHeavy, height: 12)
                         .accessibilityHidden(true)
                     Button {
                         router.modelPickerPresented.toggle()
