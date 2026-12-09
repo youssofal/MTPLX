@@ -1466,9 +1466,18 @@ def test_dflash2_patch_b_defaults_models_dir_and_80c_tree_budget(
     from mtplx.models.inkling.dflash2.config import DFLASH2_QUANT_BITS_ENV, dflash2_quant_bits
     from mtplx.models.inkling.runtime import _maybe_attach_inkling_dflash2
 
-    # 1. Default DFlash2 projection quantization is Q4; env overrides work cleanly.
+    # 1. Default DFlash2 projection quantization: Q8 on <=64c, Q4 on >=65c; env overrides win.
     monkeypatch.delenv(DFLASH2_QUANT_BITS_ENV, raising=False)
+    monkeypatch.setattr(m27, "gpu_core_count", lambda: 40)
+    assert dflash2_quant_bits() == 8
+    monkeypatch.setattr(m27, "gpu_core_count", lambda: 64)
+    assert dflash2_quant_bits() == 8
+    monkeypatch.setattr(m27, "gpu_core_count", lambda: 80)
     assert dflash2_quant_bits() == 4
+    monkeypatch.setattr(m27, "gpu_core_count", lambda: 40)
+    monkeypatch.setenv(DFLASH2_QUANT_BITS_ENV, "4")
+    assert dflash2_quant_bits() == 4
+    monkeypatch.setattr(m27, "gpu_core_count", lambda: 80)
     monkeypatch.setenv(DFLASH2_QUANT_BITS_ENV, "8")
     assert dflash2_quant_bits() == 8
     monkeypatch.setenv(DFLASH2_QUANT_BITS_ENV, "off")

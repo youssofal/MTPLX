@@ -59,8 +59,12 @@ import numpy as np
 from mtplx import nax_detect
 
 __all__ = [
+    "DSPLIT4_ENV_SWITCH",
+    "DSPLIT4_UNPAIRED_ENV_SWITCH",
     "ENV_SWITCH",
     "PAIR_ENV_SWITCH",
+    "dsplit4_enabled",
+    "dsplit4_unpaired_enabled",
     "available",
     "choose_n_splits",
     "enabled",
@@ -76,7 +80,10 @@ __all__ = [
 
 ENV_SWITCH = "MTPLX_QSA_NAX_HALF2"
 PAIR_ENV_SWITCH = "MTPLX_QSA_NAX_HALF2_PAIR"
+DSPLIT4_ENV_SWITCH = "MTPLX_QSA_NAX_DSPLIT4"
+DSPLIT4_UNPAIRED_ENV_SWITCH = "MTPLX_QSA_NAX_DSPLIT4_UNPAIRED"
 _OFF_VALUES = frozenset({"0", "off", "false", "no"})
+_ON_VALUES = frozenset({"1", "on", "true", "yes"})
 _LOG2E = 1.4426950408889634
 _NAX_DTYPES = (mx.bfloat16, mx.float16)
 _ALL_DTYPES = (mx.bfloat16, mx.float16, mx.float32)
@@ -85,6 +92,8 @@ _LOCK = Lock()
 _STATS: dict[str, int] = {
     "nax_block_calls": 0,
     "nax_paired_calls": 0,
+    "nax_dsplit4_pair_calls": 0,
+    "nax_dsplit4_direct_calls": 0,
     "nax_token_calls": 0,
     "ballot_calls": 0,
     "splitk_calls": 0,
@@ -113,6 +122,22 @@ def pair_enabled() -> bool:
     """Whether paired-query NAX QSA prefill (``GQA <= 8``) is enabled (default ON)."""
     raw = (os.environ.get(PAIR_ENV_SWITCH) or "1").strip().lower()
     return raw not in _OFF_VALUES
+
+
+def dsplit4_enabled() -> bool:
+    """Whether 4-way head-dim-split single-half NAX prefill (D=256) is enabled (default ON)."""
+    raw = (os.environ.get(DSPLIT4_ENV_SWITCH) or "1").strip().lower()
+    return raw not in _OFF_VALUES
+
+
+def dsplit4_unpaired_enabled() -> bool:
+    """Whether the unpaired direct dsplit4 lane (e.g. GQA > 8) is enabled.
+
+    Default OFF (unmeasured live lane; explicit ``MTPLX_QSA_NAX_DSPLIT4_UNPAIRED=1``
+    opt-in for A/B gating).
+    """
+    raw = (os.environ.get(DSPLIT4_UNPAIRED_ENV_SWITCH) or "0").strip().lower()
+    return raw in _ON_VALUES
 
 
 def available() -> bool:
@@ -1427,6 +1452,617 @@ def _ballot_kernel(split_mode: bool):
     )
 
 
+
+
+# ---------------------------------------------------------------------------
+# Kernel 4: 4-Way Head-Dim Split (DH=64) Single-Half NAX QSA Prefill (D=256)
+# ---------------------------------------------------------------------------
+# Splits D=256 across 4 simdgroups (64 dims/SG -> 2 output cooperative tiles =
+# 32 floats/lane, eliminating register pressure) with double-buffered 1-barrier
+# ping-pong score exchange and single-half (FP16, 10-bit mantissa) 32-token PV.
+# Paired mode (GQA <= 8) runs a lightweight 128-thread ascending 2-row merge
+# pre-pass so the attention kernel keeps zero union buffers in threadgroup memory.
+
+_DSPLIT4_MERGE2_HEADER = """
+#include <metal_stdlib>
+#include <metal_simdgroup>
+using namespace metal;
+"""
+
+_DSPLIT4_MERGE2_SOURCE = r"""
+    const uint tid = thread_position_in_threadgroup.x; // 0..127
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5;
+    const uint g = threadgroup_position_in_grid.x;
+    const uint batch = threadgroup_position_in_grid.y;
+
+    const int rows = int(idx_buf_shape[1]);
+    const int k_len = int(idx_buf_shape[2]);
+    const int pos_start = int(params[0]);
+    const int cap = int(params[2]);
+    const int max_out = int(params[3]);
+
+    const int r0 = int(g) * 2;
+    const int r1 = r0 + 1;
+    const bool has_r1 = (r1 < rows);
+    const int comp0 = (pos_start + r0 + 1) / 4;
+    const int comp1 = has_r1 ? ((pos_start + r1 + 1) / 4) : 0;
+
+    threadgroup uint tg_a[514];
+    threadgroup uint tg_b[514];
+    threadgroup ushort tg_dpre[514];
+    threadgroup uint tg_sg_tot[4];
+
+    const size_t id_b = size_t(batch) * size_t(idx_buf_strides[0]);
+    const size_t ok_b = size_t(batch) * size_t(idx_valid_strides[0]);
+    const size_t id_s1 = size_t(idx_buf_strides[1]);
+    const size_t id_s2 = size_t(idx_buf_strides[2]);
+    const size_t ok_s1 = size_t(idx_valid_strides[1]);
+    const size_t ok_s2 = size_t(idx_valid_strides[2]);
+    const size_t id0 = id_b + size_t(r0) * id_s1;
+    const size_t ok0 = ok_b + size_t(r0) * ok_s1;
+    const size_t id1 = id_b + size_t(has_r1 ? r1 : r0) * id_s1;
+    const size_t ok1 = ok_b + size_t(has_r1 ? r1 : r0) * ok_s1;
+
+    const uint run_k = uint((k_len + 127) / 128);
+    const uint ks0 = tid * run_k;
+    const uint ks1 = metal::min(uint(k_len), ks0 + run_k);
+
+    uint av[5];
+    uint ac = 0u;
+    for (uint s = ks0; s < ks1; ++s) {
+        if (bool(idx_valid[ok0 + size_t(s) * ok_s2])) {
+            const int v = int(idx_buf[id0 + size_t(s) * id_s2]);
+            if (v >= 0 && v < comp0 && v * 4 < cap) {
+                av[ac++] = (uint(v) << 8u) | 1u;
+            }
+        }
+    }
+    const uint aex = simd_prefix_exclusive_sum(ac);
+    const uint ass = simd_sum(ac);
+    if (lane == 0u) tg_sg_tot[sg] = ass;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint aoff = aex;
+    uint LA = 0u;
+    for (uint s = 0u; s < 4u; ++s) {
+        if (s < sg) aoff += tg_sg_tot[s];
+        LA += tg_sg_tot[s];
+    }
+    for (uint i = 0u; i < ac; ++i) tg_a[aoff + i] = av[i];
+
+    uint bv[5];
+    uint bc = 0u;
+    if (has_r1) {
+        for (uint s = ks0; s < ks1; ++s) {
+            if (bool(idx_valid[ok1 + size_t(s) * ok_s2])) {
+                const int v = int(idx_buf[id1 + size_t(s) * id_s2]);
+                if (v >= 0 && v < comp1 && v * 4 < cap) {
+                    bv[bc++] = (uint(v) << 8u) | 2u;
+                }
+            }
+        }
+    }
+    const uint bex = simd_prefix_exclusive_sum(bc);
+    const uint bss = simd_sum(bc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) tg_sg_tot[sg] = bss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint boff = bex;
+    uint LB = 0u;
+    for (uint s = 0u; s < 4u; ++s) {
+        if (s < sg) boff += tg_sg_tot[s];
+        LB += tg_sg_tot[s];
+    }
+    for (uint i = 0u; i < bc; ++i) tg_b[boff + i] = bv[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint run_b = (LB + 127u) / 128u;
+    const uint jb0 = tid * run_b;
+    const uint jb1 = metal::min(LB, jb0 + run_b);
+    ushort saved_lo[5];
+    uint dmask = 0u;
+    uint ldups = 0u;
+    for (uint j = jb0; j < jb1; ++j) {
+        const uint bid_b = tg_b[j] >> 8u;
+        uint lo = 0u;
+        uint hi = LA;
+        while (lo < hi) {
+            const uint mid = (lo + hi) >> 1;
+            if ((tg_a[mid] >> 8u) < bid_b) lo = mid + 1u; else hi = mid;
+        }
+        saved_lo[j - jb0] = ushort(lo);
+        if (lo < LA && (tg_a[lo] >> 8u) == bid_b) {
+            dmask |= (1u << (j - jb0));
+            ldups += 1u;
+        }
+    }
+    const uint dex = simd_prefix_exclusive_sum(ldups);
+    const uint dss = simd_sum(ldups);
+    if (lane == 0u) tg_sg_tot[sg] = dss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint dbase = dex;
+    uint tot_dups = 0u;
+    for (uint s = 0u; s < 4u; ++s) {
+        if (s < sg) dbase += tg_sg_tot[s];
+        tot_dups += tg_sg_tot[s];
+    }
+    uint drun = 0u;
+    for (uint j = jb0; j < jb1; ++j) {
+        const uint oj = j - jb0;
+        tg_dpre[j] = ushort(dbase + drun);
+        if (((dmask >> oj) & 1u) != 0u) {
+            tg_a[saved_lo[oj]] |= 2u;
+            drun += 1u;
+        }
+    }
+    const size_t n_groups = size_t((rows + 1) / 2);
+    const size_t g_flat = size_t(batch) * n_groups + size_t(g);
+    if (tid == 0u) {
+        tg_dpre[LB] = ushort(tot_dups);
+        out_counts[g_flat] = metal::min(int(LA + LB - tot_dups), max_out);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const size_t ob = g_flat * size_t(max_out);
+    for (uint i = tid; i < LA; i += 128u) {
+        const uint ai = tg_a[i];
+        const uint bid_a = ai >> 8u;
+        uint lo = 0u;
+        uint hi = LB;
+        while (lo < hi) {
+            const uint mid = (lo + hi) >> 1;
+            if ((tg_b[mid] >> 8u) < bid_a) lo = mid + 1u; else hi = mid;
+        }
+        const uint dst = i + lo - uint(tg_dpre[lo]);
+        if (int(dst) < max_out) out_entries[ob + size_t(dst)] = ai;
+    }
+    for (uint j = jb0; j < jb1; ++j) {
+        if (((dmask >> (j - jb0)) & 1u) == 0u) {
+            const uint dst = j - uint(tg_dpre[j]) + uint(saved_lo[j - jb0]);
+            if (int(dst) < max_out) out_entries[ob + size_t(dst)] = tg_b[j];
+        }
+    }
+"""
+
+
+def _build_dsplit4_header(pair_mode: bool) -> str:
+    pair_flag = 1 if pair_mode else 0
+    return f"""
+#include <metal_stdlib>
+#include <metal_simdgroup>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+
+#define QSA_DSPLIT4_UNROLL _Pragma("clang loop unroll(full)")
+#define QSA_DSPLIT4_PAIR {pair_flag}
+
+inline short2 qsa_dsplit4_coord(ushort lane) {{
+    const short quad = short(lane >> 2);
+    const short row = ((quad & 4) | ((short(lane) >> 1) & 3));
+    const short col = ((quad & 2) | (short(lane) & 1)) * 4;
+    return short2{{col, row}};
+}}
+
+template <typename E>
+struct QSADsplit4Wide8 {{
+    vec<E, 8> e;
+}};
+
+template <typename E>
+inline bool qsa_dsplit4_is_16b_aligned(const device E* p) {{
+    return (reinterpret_cast<size_t>(p) & 15u) == 0u;
+}}
+
+template <typename E>
+inline QSADsplit4Wide8<E> qsa_dsplit4_load8(const device E* base, size_t at, uint stride, bool unit_aligned) {{
+    if (unit_aligned) {{
+        const device E* p = base + at;
+        if (qsa_dsplit4_is_16b_aligned<E>(p)) {{
+            const uint4 raw = *reinterpret_cast<const device uint4*>(p);
+            QSADsplit4Wide8<E> out;
+            const vec<E, 4> lo = as_type<vec<E, 4>>(raw.xy);
+            const vec<E, 4> hi = as_type<vec<E, 4>>(raw.zw);
+            QSA_DSPLIT4_UNROLL for (short i = 0; i < 4; ++i) {{
+                out.e[i] = lo[i];
+                out.e[4 + i] = hi[i];
+            }}
+            return out;
+        }}
+        QSADsplit4Wide8<E> out;
+        const vec<E, 4> lo = *reinterpret_cast<const device vec<E, 4>*>(p);
+        const vec<E, 4> hi = *reinterpret_cast<const device vec<E, 4>*>(p + 4);
+        QSA_DSPLIT4_UNROLL for (short i = 0; i < 4; ++i) {{
+            out.e[i] = lo[i];
+            out.e[4 + i] = hi[i];
+        }}
+        return out;
+    }}
+    QSADsplit4Wide8<E> out;
+    QSA_DSPLIT4_UNROLL for (short i = 0; i < 8; ++i) {{
+        out.e[i] = base[at + size_t(uint(i) * stride)];
+    }}
+    return out;
+}}
+
+#define QSA_DSPLIT4_RESCALE(DEST)                                               \\
+    QSA_DSPLIT4_UNROLL for (short c = 0; c < 4; ++c) {{                         \\
+        DEST[c] *= corr[0];                                                 \\
+        DEST[4 + c] *= corr[1];                                             \\
+        DEST[8 + c] *= corr[0];                                             \\
+        DEST[12 + c] *= corr[1];                                            \\
+    }}
+
+#define QSA_DSPLIT4_PV_GROUP(GRP, DEST)                                         \\
+    {{                                                                      \\
+        const size_t ga = size_t(uint((GRP) * 32) * v_step);                \\
+        const QSADsplit4Wide8<T> v0 = qsa_dsplit4_load8<T>(v_lane, v_at0 + ga, v_step, v_vec); \\
+        const QSADsplit4Wide8<T> v1 = qsa_dsplit4_load8<T>(v_lane, v_at1 + ga, v_step, v_vec); \\
+        const QSADsplit4Wide8<T> v2 = qsa_dsplit4_load8<T>(v_lane, v_at2 + ga, v_step, v_vec); \\
+        const QSADsplit4Wide8<T> v3 = qsa_dsplit4_load8<T>(v_lane, v_at3 + ga, v_step, v_vec); \\
+        QSA_DSPLIT4_UNROLL for (short e = 0; e < 8; ++e) {{                     \\
+            const short at = (e >> 2) * 8 + (e & 3);                        \\
+            pv_b[at] = v0.e[e];                                             \\
+            pv_b[at + 4] = v1.e[e];                                         \\
+            pv_b[16 + at] = v2.e[e];                                        \\
+            pv_b[20 + at] = v3.e[e];                                        \\
+        }}                                                                  \\
+        mm_pv.run(pv_a, pv_b, DEST);                                        \\
+    }}
+"""
+
+
+_DSPLIT4_SOURCE = r"""
+    constexpr int HEAD_DIM = 256;
+    constexpr int DH = 64;
+    constexpr int EXCHANGE = 32 * 16;
+
+    const uint tid = thread_position_in_threadgroup.x;
+    const int sg_d = int(tid >> 5); // 0..3
+    const ushort lane = ushort(tid & 31u);
+    const int dh_base = sg_d * DH;
+
+    const int work = int(threadgroup_position_in_grid.y);
+    const int batch = int(threadgroup_position_in_grid.z);
+    const int q_heads = int(q_shape[1]);
+    const int kv_heads = int(k_shape[1]);
+    const int cap = int(k_shape[2]);
+    const int rows = int(q_shape[2]);
+    const int pos_start = int(params[0]);
+    const int total_tokens = int(params[1]);
+    const short2 sc = qsa_dsplit4_coord(lane);
+    const int lane_dim = dh_base + 2 * int(sc.x);
+
+#if QSA_DSPLIT4_PAIR
+    const int max_u = int(u_entries_shape[2]);
+    const int h_tiles = (GQA + 7) / 8;
+    const int h_tile = work % h_tiles;
+    const int w2 = work / h_tiles;
+    const int kv_head = w2 % kv_heads;
+    const int g = w2 / kv_heads;
+    const int r_base = g * 2;
+    const size_t u_row_base = (size_t(batch) * size_t(u_entries_shape[1]) + size_t(g)) * size_t(max_u);
+    const int u_cnt = metal::min(u_counts[size_t(batch) * size_t(u_counts_shape[1]) + size_t(g)], max_u);
+    const int n_blk_tiles = (u_cnt + 7) / 8;
+    const int base_tail = ((pos_start + r_base) / 4) * 4;
+    const int n_tiles = n_blk_tiles;
+#else
+    const int k_len = int(u_entries_shape[2]);
+    const int h_tiles = (GQA + 15) / 16;
+    const int h_tile = work % h_tiles;
+    const int w2 = work / h_tiles;
+    const int kv_head = w2 % kv_heads;
+    const int row = w2 / kv_heads;
+    const int q_pos = pos_start + row;
+    const int comp_blk = (q_pos + 1) / 4;
+    const int tail_start = comp_blk * 4;
+    const int tail_cnt = metal::max(0, metal::min(q_pos + 1, total_tokens) - tail_start);
+    const int n_sel_tiles = (k_len + 7) / 8;
+    const size_t id_rb = size_t(batch) * size_t(u_entries_strides[0]) + size_t(row) * size_t(u_entries_strides[1]);
+    const size_t ok_rb = size_t(batch) * size_t(u_counts_strides[0]) + size_t(row) * size_t(u_counts_strides[1]);
+    const size_t id_ks = size_t(u_entries_strides[2]);
+    const size_t ok_ks = size_t(u_counts_strides[2]);
+    const int n_tiles = n_sel_tiles;
+#endif
+
+    constexpr auto desc_qk = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 32, false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc_qk, metal::execution_simdgroup> mm_qk;
+    auto qk_a = mm_qk.get_left_input_cooperative_tensor<T, T, float>();
+    auto qk_b = mm_qk.get_right_input_cooperative_tensor<T, T, float>();
+    auto qk_c = mm_qk.get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(qk_a)>,
+        metal::remove_addrspace_t<decltype(qk_b)>, float>();
+
+    constexpr auto desc_pv = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 32, false, false, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc_pv, metal::execution_simdgroup> mm_pv;
+    auto pv_a = mm_pv.get_left_input_cooperative_tensor<half, T, float>();
+    auto pv_b = mm_pv.get_right_input_cooperative_tensor<half, T, float>();
+    auto out_0 = mm_pv.get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(pv_a)>,
+        metal::remove_addrspace_t<decltype(pv_b)>, float>();
+    auto out_1 = mm_pv.get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(pv_a)>,
+        metal::remove_addrspace_t<decltype(pv_b)>, float>();
+    QSA_DSPLIT4_UNROLL for (short e = 0; e < 16; ++e) {
+        out_0[e] = 0.0f;
+        out_1[e] = 0.0f;
+    }
+
+    const uint q_step = uint(q_strides[3]);
+    const uint k_step = uint(k_strides[3]);
+    const uint v_step = uint(v_strides[3]);
+    const size_t k_row = size_t(k_strides[2]);
+    const size_t v_row = size_t(v_strides[2]);
+    const bool q_vec = (q_step == 1u) && ((uint(q_strides[0]) & 3u) == 0u) && ((uint(q_strides[1]) & 3u) == 0u) && ((uint(q_strides[2]) & 3u) == 0u);
+    const bool k_vec = (k_step == 1u) && ((uint(k_strides[0]) & 3u) == 0u) && ((uint(k_strides[1]) & 3u) == 0u) && ((uint(k_strides[2]) & 3u) == 0u);
+    const bool v_vec = (v_step == 1u) && ((uint(v_strides[0]) & 3u) == 0u) && ((uint(v_strides[1]) & 3u) == 0u) && ((uint(v_strides[2]) & 3u) == 0u);
+
+    int my_qh[2], my_qr[2];
+    bool my_live[2];
+    QSA_DSPLIT4_UNROLL for (short rp = 0; rp < 2; ++rp) {
+#if QSA_DSPLIT4_PAIR
+        const int hl = h_tile * 8 + int(sc.y);
+        my_qr[rp] = r_base + int(rp);
+        my_qh[rp] = kv_head * GQA + hl;
+        my_live[rp] = (hl < GQA) && (my_qr[rp] < rows);
+#else
+        const int hl = h_tile * 16 + int(sc.y) + int(rp) * 8;
+        my_qr[rp] = row;
+        my_qh[rp] = kv_head * GQA + hl;
+        my_live[rp] = (hl < GQA);
+#endif
+    }
+
+    T q_frag[2][16];
+    QSA_DSPLIT4_UNROLL for (int step = 0; step < 2; ++step) {
+        QSA_DSPLIT4_UNROLL for (short rp = 0; rp < 2; ++rp) {
+            QSADsplit4Wide8<T> ld;
+            if (my_live[rp]) {
+                const device T* q_lane = q + (size_t(batch) * size_t(q_strides[0])
+                    + size_t(my_qh[rp]) * size_t(q_strides[1])
+                    + size_t(my_qr[rp]) * size_t(q_strides[2])
+                    + size_t(lane_dim) * size_t(q_step));
+                ld = qsa_dsplit4_load8<T>(q_lane, size_t(uint(step * 32) * q_step), q_step, q_vec);
+            } else {
+                QSA_DSPLIT4_UNROLL for (short e = 0; e < 8; ++e) ld.e[e] = T(0);
+            }
+            QSA_DSPLIT4_UNROLL for (short e = 0; e < 8; ++e) {
+                q_frag[step][(e >> 2) * 8 + rp * 4 + (e & 3)] = ld.e[e];
+            }
+        }
+    }
+
+    const device T* k_lane = k + (size_t(batch) * size_t(k_strides[0])
+        + size_t(kv_head) * size_t(k_strides[1])
+        + size_t(lane_dim) * size_t(k_step));
+    const device T* v_lane = v + (size_t(batch) * size_t(v_strides[0])
+        + size_t(kv_head) * size_t(v_strides[1])
+        + size_t(lane_dim) * size_t(v_step));
+
+    float row_max[2] = {-1.0e38f, -1.0e38f};
+    float row_sum[2] = {0.0f, 0.0f};
+    const float score_scale_log2 = as_type<float>(uint(SCALE_LOG2_BITS));
+
+    // Double-buffered ping-pong score exchange (16 KB): 1 barrier per 32-token tile.
+    threadgroup float exchange[2 * 4 * EXCHANGE];
+    int ping = 0;
+
+    for (int tile = 0; tile <= n_tiles; ++tile) {
+#if QSA_DSPLIT4_PAIR
+        int tok = 0;
+        uint rmask = 0u;
+        if (tile < n_blk_tiles) {
+            const int u_i = tile * 8 + int(lane >> 2);
+            const int wi = int(lane & 3u);
+            if (u_i < u_cnt) {
+                const uint entry = u_entries[u_row_base + size_t(u_i)];
+                const int t = int(entry >> 8u) * 4 + wi;
+                if (t >= 0 && t < cap) {
+                    tok = t;
+                    rmask = entry & 3u;
+                }
+            }
+        } else {
+            const int t = base_tail + int(lane);
+            if (int(lane) < 8 && t >= 0 && t < total_tokens && t < cap) {
+                uint m = 0u;
+                for (int qi = 0; qi < 2; ++qi) {
+                    const int qr = r_base + qi;
+                    if (qr < rows) {
+                        const int qp = pos_start + qr;
+                        const int ts = ((qp + 1) / 4) * 4;
+                        if (t >= ts && t <= qp) m |= (1u << uint(qi));
+                    }
+                }
+                if (m != 0u) {
+                    tok = t;
+                    rmask = m;
+                }
+            }
+        }
+        const uint any_m = uint(simd_vote::vote_t(simd_ballot(rmask != 0u)));
+        if (any_m == 0u) continue;
+        const int first_t = simd_shuffle(tok, ushort(metal::ctz(any_m)));
+        const int safe_tok = (rmask != 0u) ? tok : first_t;
+        const uint qm0 = uint(simd_vote::vote_t(simd_ballot((rmask & 1u) != 0u)));
+        const uint qm1 = uint(simd_vote::vote_t(simd_ballot((rmask & 2u) != 0u)));
+#else
+        bool ok = false;
+        int tok = 0;
+        if (tile < n_sel_tiles) {
+            const int bs = tile * 8 + int(lane >> 2);
+            if (bs < k_len && bool(u_counts[ok_rb + size_t(bs) * ok_ks])) {
+                const int bid = int(u_entries[id_rb + size_t(bs) * id_ks]);
+                if (bid >= 0 && bid < comp_blk) {
+                    const int t = bid * 4 + int(lane & 3u);
+                    if (t < cap) {
+                        ok = true;
+                        tok = t;
+                    }
+                }
+            }
+        } else {
+            const int t = tail_start + int(lane);
+            if (int(lane) < tail_cnt && t >= 0 && t < total_tokens && t < cap) {
+                ok = true;
+                tok = t;
+            }
+        }
+        const uint any_m = uint(simd_vote::vote_t(simd_ballot(ok)));
+        if (any_m == 0u) continue;
+        const int first_t = simd_shuffle(tok, ushort(metal::ctz(any_m)));
+        const int safe_tok = ok ? tok : first_t;
+        const uint qm0 = any_m;
+        const uint qm1 = any_m;
+#endif
+        const uint tok0 = uint(simd_shuffle(safe_tok, ushort(sc.y)));
+        const uint tok1 = uint(simd_shuffle(safe_tok, ushort(sc.y + 8)));
+        const uint tok2 = uint(simd_shuffle(safe_tok, ushort(16 + sc.y)));
+        const uint tok3 = uint(simd_shuffle(safe_tok, ushort(24 + sc.y)));
+        const size_t k_at0 = size_t(tok0) * k_row;
+        const size_t k_at1 = size_t(tok1) * k_row;
+        const size_t k_at2 = size_t(tok2) * k_row;
+        const size_t k_at3 = size_t(tok3) * k_row;
+        const size_t v_at0 = size_t(tok0) * v_row;
+        const size_t v_at1 = size_t(tok1) * v_row;
+        const size_t v_at2 = size_t(tok2) * v_row;
+        const size_t v_at3 = size_t(tok3) * v_row;
+
+        QSA_DSPLIT4_UNROLL for (short e = 0; e < 16; ++e) qk_c[e] = 0.0f;
+        QSA_DSPLIT4_UNROLL for (int step = 0; step < 2; ++step) {
+            QSA_DSPLIT4_UNROLL for (short e = 0; e < 16; ++e) qk_a[e] = q_frag[step][e];
+            const size_t d_off = size_t(uint(step * 32) * k_step);
+            const QSADsplit4Wide8<T> l0 = qsa_dsplit4_load8<T>(k_lane, k_at0 + d_off, k_step, k_vec);
+            const QSADsplit4Wide8<T> l1 = qsa_dsplit4_load8<T>(k_lane, k_at1 + d_off, k_step, k_vec);
+            const QSADsplit4Wide8<T> l2 = qsa_dsplit4_load8<T>(k_lane, k_at2 + d_off, k_step, k_vec);
+            const QSADsplit4Wide8<T> l3 = qsa_dsplit4_load8<T>(k_lane, k_at3 + d_off, k_step, k_vec);
+            QSA_DSPLIT4_UNROLL for (short e = 0; e < 8; ++e) {
+                const short db = (e >> 2) * 16 + (e & 3);
+                qk_b[db] = l0.e[e];
+                qk_b[db + 4] = l1.e[e];
+                qk_b[db + 8] = l2.e[e];
+                qk_b[db + 12] = l3.e[e];
+            }
+            mm_qk.run(qk_a, qk_b, qk_c);
+        }
+
+        const int ex_base = ping * 4 * EXCHANGE;
+        threadgroup float* mine = exchange + (ex_base + sg_d * EXCHANGE + int(lane) * 16);
+        QSA_DSPLIT4_UNROLL for (short e = 0; e < 16; ++e) mine[e] = qk_c[e];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const threadgroup float* p0 = exchange + (ex_base + 0 * EXCHANGE + int(lane) * 16);
+        const threadgroup float* p1 = exchange + (ex_base + 1 * EXCHANGE + int(lane) * 16);
+        const threadgroup float* p2 = exchange + (ex_base + 2 * EXCHANGE + int(lane) * 16);
+        const threadgroup float* p3 = exchange + (ex_base + 3 * EXCHANGE + int(lane) * 16);
+        float scores[16];
+        QSA_DSPLIT4_UNROLL for (short e = 0; e < 16; ++e) {
+            scores[e] = (p0[e] + p1[e]) + (p2[e] + p3[e]);
+        }
+        ping ^= 1;
+
+        float probs[16];
+        float corr[2];
+        QSA_DSPLIT4_UNROLL for (short rp = 0; rp < 2; ++rp) {
+            const uint rtm = (rp == 0) ? qm0 : qm1;
+            float tmax = -1.0e38f;
+            QSA_DSPLIT4_UNROLL for (short nh = 0; nh < 2; ++nh) {
+                QSA_DSPLIT4_UNROLL for (short col = 0; col < 4; ++col) {
+                    const short at = nh * 8 + rp * 4 + col;
+                    const uint bit = uint(nh) * 16u + uint(sc.x) + uint(col);
+                    const bool ok_t = my_live[rp] && (((rtm >> bit) & 1u) != 0u);
+                    const float sc_v = ok_t ? (scores[at] * score_scale_log2) : -1.0e38f;
+                    probs[at] = sc_v;
+                    tmax = metal::max(tmax, sc_v);
+                }
+            }
+            tmax = metal::max(tmax, simd_shuffle_xor(tmax, ushort(1)));
+            tmax = metal::max(tmax, simd_shuffle_xor(tmax, ushort(8)));
+            const float nmax = metal::max(row_max[rp], tmax);
+            const float c_v = (row_max[rp] > -1.0e37f) ? metal::exp2(row_max[rp] - nmax) : 0.0f;
+            corr[rp] = (nmax == row_max[rp]) ? 1.0f : c_v;
+            float tsum = 0.0f;
+            QSA_DSPLIT4_UNROLL for (short nh = 0; nh < 2; ++nh) {
+                QSA_DSPLIT4_UNROLL for (short col = 0; col < 4; ++col) {
+                    const short at = nh * 8 + rp * 4 + col;
+                    const float p = (probs[at] > -1.0e37f) ? metal::exp2(probs[at] - nmax) : 0.0f;
+                    probs[at] = p;
+                    tsum += p;
+                }
+            }
+            tsum += simd_shuffle_xor(tsum, ushort(1));
+            tsum += simd_shuffle_xor(tsum, ushort(8));
+            row_max[rp] = nmax;
+            row_sum[rp] = metal::fma(row_sum[rp], corr[rp], tsum);
+        }
+
+        if (simd_any(corr[0] != 1.0f || corr[1] != 1.0f)) {
+            QSA_DSPLIT4_RESCALE(out_0)
+            QSA_DSPLIT4_RESCALE(out_1)
+        }
+        QSA_DSPLIT4_UNROLL for (short e = 0; e < 16; ++e) pv_a[e] = half(probs[e]);
+        QSA_DSPLIT4_PV_GROUP(0, out_0)
+        QSA_DSPLIT4_PV_GROUP(1, out_1)
+    }
+
+    QSA_DSPLIT4_UNROLL for (short rp = 0; rp < 2; ++rp) {
+        if (!my_live[rp]) continue;
+        const float inv_s = (row_sum[rp] > 0.0f) ? (1.0f / row_sum[rp]) : 0.0f;
+        const size_t ob =
+            (((size_t(batch) * size_t(q_heads) + size_t(my_qh[rp])) * size_t(rows) + size_t(my_qr[rp]))
+                * size_t(HEAD_DIM))
+            + size_t(dh_base);
+        {
+            vec<OUT_T, 4> lo_v, hi_v;
+            QSA_DSPLIT4_UNROLL for (short c = 0; c < 4; ++c) {
+                lo_v[c] = OUT_T(out_0[rp * 4 + c] * inv_s);
+                hi_v[c] = OUT_T(out_0[8 + rp * 4 + c] * inv_s);
+            }
+            device OUT_T* dst = out + ob + size_t(2 * int(sc.x));
+            *reinterpret_cast<device vec<OUT_T, 4>*>(dst) = lo_v;
+            *reinterpret_cast<device vec<OUT_T, 4>*>(dst + 4) = hi_v;
+        }
+        {
+            vec<OUT_T, 4> lo_v, hi_v;
+            QSA_DSPLIT4_UNROLL for (short c = 0; c < 4; ++c) {
+                lo_v[c] = OUT_T(out_1[rp * 4 + c] * inv_s);
+                hi_v[c] = OUT_T(out_1[8 + rp * 4 + c] * inv_s);
+            }
+            device OUT_T* dst = out + ob + size_t(32 + 2 * int(sc.x));
+            *reinterpret_cast<device vec<OUT_T, 4>*>(dst) = lo_v;
+            *reinterpret_cast<device vec<OUT_T, 4>*>(dst + 4) = hi_v;
+        }
+    }
+"""
+
+
+@lru_cache(maxsize=2)
+def _dsplit4_merge2_kernel():
+    return mx.fast.metal_kernel(
+        name="mtplx_qsa_dsplit4_merge2",
+        input_names=["idx_buf", "idx_valid", "params"],
+        output_names=["out_entries", "out_counts"],
+        header=_DSPLIT4_MERGE2_HEADER,
+        source=_DSPLIT4_MERGE2_SOURCE,
+        ensure_row_contiguous=False,
+    )
+
+
+@lru_cache(maxsize=4)
+def _dsplit4_nax_kernel(pair_mode: bool):
+    suffix = "pair" if pair_mode else "direct"
+    return mx.fast.metal_kernel(
+        name=f"mtplx_qsa_nax_dsplit4_{suffix}",
+        input_names=["q", "k", "v", "u_entries", "u_counts", "params"],
+        output_names=["out"],
+        header=_build_dsplit4_header(pair_mode),
+        source=_DSPLIT4_SOURCE,
+        ensure_row_contiguous=False,
+    )
+
+
 @lru_cache(maxsize=2)
 def _dummy_i32() -> mx.array:
     return mx.zeros((1, 1, 1), dtype=mx.int32)
@@ -1539,6 +2175,65 @@ def _dispatch_nax_half2(
 
     threads = 64 if hd >= 128 else 32
     scale_log2_bits = _f32_bits(float(scale) * _LOG2E)
+
+    # Prefill 4-way head-dim-split single-half NAX fast path (D=256, ratio=4, rows>=64).
+    # Keeps small decode/verify windows (rows<64) and Split-K paths on existing half2 kernels.
+    # Unpaired direct lane (GQA > 8, e.g. Flash-Next) stays OFF by default until live-gated.
+    if (
+        dsplit4_enabled()
+        and token_mode == 0
+        and hd == 256
+        and compress_ratio == 4
+        and rows >= 64
+        and (n_splits is None or int(n_splits) <= 1)
+    ):
+        cap = int(keys.shape[2])
+        if use_pair and k_len <= 512 and cap <= (1 << 24) * 4:
+            _bump("nax_paired_calls")
+            _bump("nax_dsplit4_pair_calls")
+            max_u = max(1, min(k_len * 2, (cap + 3) // 4))
+            m_params = mx.concatenate(
+                [params.astype(mx.int32).reshape((2,)), mx.array([cap, max_u], dtype=mx.int32)],
+                axis=0,
+            )
+            u_entries, u_counts = _dsplit4_merge2_kernel()(
+                inputs=[idx_3d, valid_3d, m_params],
+                grid=(pair_rows * 128, b, 1),
+                threadgroup=(128, 1, 1),
+                output_shapes=[(b, pair_rows, max_u), (b, pair_rows)],
+                output_dtypes=[mx.uint32, mx.int32],
+            )
+            h_tiles_p = (gqa + 7) // 8
+            (out,) = _dsplit4_nax_kernel(True)(
+                inputs=[queries, keys, values, u_entries, u_counts, params],
+                template=[
+                    ("T", queries.dtype),
+                    ("OUT_T", output_dtype),
+                    ("GQA", gqa),
+                    ("SCALE_LOG2_BITS", scale_log2_bits),
+                ],
+                grid=(128, pair_rows * hkv * h_tiles_p, b),
+                threadgroup=(128, 1, 1),
+                output_shapes=[(b, hq, rows, hd)],
+                output_dtypes=[output_dtype],
+            )
+            return out
+        if dsplit4_unpaired_enabled():
+            _bump("nax_dsplit4_direct_calls")
+            (out,) = _dsplit4_nax_kernel(False)(
+                inputs=[queries, keys, values, idx_3d, valid_3d, params],
+                template=[
+                    ("T", queries.dtype),
+                    ("OUT_T", output_dtype),
+                    ("GQA", gqa),
+                    ("SCALE_LOG2_BITS", scale_log2_bits),
+                ],
+                grid=(128, rows * hkv * gqa_tiles, b),
+                threadgroup=(128, 1, 1),
+                output_shapes=[(b, hq, rows, hd)],
+                output_dtypes=[output_dtype],
+            )
+            return out
 
     if use_pair:
         _bump("nax_paired_calls")

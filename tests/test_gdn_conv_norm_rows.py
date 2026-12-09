@@ -82,10 +82,12 @@ def test_verify_block_parity_and_capture_rows(gdn, monkeypatch, s_rows):
     real = q4.fused_gdn_conv_norm_rows if hasattr(q4, "fused_gdn_conv_norm_rows") else None
     from mtplx.kernels import gdn_conv_norm as gcn
 
-    # Warm the one-shot G14 device probe (issue #400) before counting:
-    # its single dummy dispatch goes through the module-level symbol this
+    # Warm the one-shot G14 device probe (issue #400) for both the default
+    # bfloat16 probe (used by launch_cuts) and this layer's weight dtype before
+    # counting: its dummy dispatch goes through the module-level symbol this
     # test is about to wrap.
     assert gcn.device_supports_gdn_conv_norm_rows()
+    assert gcn.device_supports_gdn_conv_norm_rows(gdn.conv1d.weight.dtype)
 
     orig = gcn.fused_gdn_conv_norm_rows
 
@@ -123,15 +125,16 @@ def test_rows_gate_refusals(gdn, monkeypatch):
     cache = _StubCache()
     assert gdn._fused_conv_norm_rows_applies(1, 2, None, cache)
     assert gdn._fused_conv_norm_rows_applies(1, 6, None, cache)
-    assert gdn._fused_conv_norm_rows_applies(1, 9, None, cache)
+    assert not gdn._fused_conv_norm_rows_applies(1, 1, None, cache)
+    assert not gdn._fused_conv_norm_rows_applies(1, 7, None, cache)
+    assert not gdn._fused_conv_norm_rows_applies(1, 9, None, cache)
+    assert not gdn._fused_conv_norm_rows_applies(1, 13, None, cache)
+    assert not gdn._fused_conv_norm_rows_applies(1, 16, None, cache)
+    monkeypatch.setenv("MTPLX_GDN_CONV_NORM_MAX_S", "16")
+    assert gdn._fused_conv_norm_rows_applies(1, 7, None, cache)
     assert gdn._fused_conv_norm_rows_applies(1, 13, None, cache)
     assert gdn._fused_conv_norm_rows_applies(1, 16, None, cache)
-    assert not gdn._fused_conv_norm_rows_applies(1, 1, None, cache)
     assert not gdn._fused_conv_norm_rows_applies(1, 17, None, cache)
-    monkeypatch.setenv("MTPLX_GDN_CONV_NORM_MAX_S", "6")
-    assert gdn._fused_conv_norm_rows_applies(1, 6, None, cache)
-    assert not gdn._fused_conv_norm_rows_applies(1, 7, None, cache)
-    assert not gdn._fused_conv_norm_rows_applies(1, 13, None, cache)
     monkeypatch.delenv("MTPLX_GDN_CONV_NORM_MAX_S", raising=False)
     assert not gdn._fused_conv_norm_rows_applies(2, 4, None, cache)
     assert not gdn._fused_conv_norm_rows_applies(1, 4, mx.ones((1, 4)), cache)

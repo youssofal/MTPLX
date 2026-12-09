@@ -550,3 +550,72 @@ def test_replay_site_compatibility_decode_and_verify(
     assert len(kinds) == 6
     if engine_runtime.enabled():
         assert "native" in kinds or "record" in kinds
+
+
+def test_dsplit4_env_gates_and_unpaired_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Paired dsplit4 is default ON on NAX Macs; unpaired direct lane stays default OFF."""
+    monkeypatch.delenv(qh2.DSPLIT4_ENV_SWITCH, raising=False)
+    monkeypatch.delenv(qh2.DSPLIT4_UNPAIRED_ENV_SWITCH, raising=False)
+    assert qh2.dsplit4_enabled() is True
+    assert qh2.dsplit4_unpaired_enabled() is False
+
+    monkeypatch.setenv(qh2.DSPLIT4_ENV_SWITCH, "0")
+    assert qh2.dsplit4_enabled() is False
+    monkeypatch.setenv(qh2.DSPLIT4_ENV_SWITCH, "1")
+    assert qh2.dsplit4_enabled() is True
+
+    monkeypatch.setenv(qh2.DSPLIT4_UNPAIRED_ENV_SWITCH, "1")
+    assert qh2.dsplit4_unpaired_enabled() is True
+    monkeypatch.setenv(qh2.DSPLIT4_UNPAIRED_ENV_SWITCH, "0")
+    assert qh2.dsplit4_unpaired_enabled() is False
+
+
+@_NEEDS_NAX
+def test_dsplit4_paired_engages_and_unpaired_stays_off_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Paired GQA=8 prefill engages dsplit4_pair; unpaired GQA=12 stays off unless opted in."""
+    monkeypatch.delenv(qh2.DSPLIT4_ENV_SWITCH, raising=False)
+    monkeypatch.delenv(qh2.DSPLIT4_UNPAIRED_ENV_SWITCH, raising=False)
+
+    # Paired lane (GQA=8, rows=64, D=256) engages nax_dsplit4_pair_calls
+    q, k, v, b_ids, b_val, p0 = _make_block_fixture(
+        hq=16, hkv=2, rows=64, head_dim=256, k_sel=128, total_tokens=512,
+        dtype=mx.bfloat16, hole_prob=0.1, seed=91,
+    )
+    before = qh2.stats()
+    out_ds = qh2.qsa_nax_half2(
+        q, k, v, b_ids, b_val, pos_start=p0, total_tokens=512,
+        scale=256**-0.5, allow_fallback=False,
+    )
+    mx.eval(out_ds)
+    after = qh2.stats()
+    assert after["nax_dsplit4_pair_calls"] == before["nax_dsplit4_pair_calls"] + 1
+    assert after["nax_dsplit4_direct_calls"] == before["nax_dsplit4_direct_calls"]
+
+    # Compare against half2 baseline (DSPLIT4=0)
+    monkeypatch.setenv(qh2.DSPLIT4_ENV_SWITCH, "0")
+    out_h2 = qh2.qsa_nax_half2(
+        q, k, v, b_ids, b_val, pos_start=p0, total_tokens=512,
+        scale=256**-0.5, allow_fallback=False,
+    )
+    mx.eval(out_h2)
+    diff = mx.abs(out_ds.astype(mx.float32) - out_h2.astype(mx.float32))
+    assert float(diff.max().item()) < 0.02
+    assert float(mx.sqrt(mx.mean(diff * diff)).item()) < 0.002
+
+    # Unpaired lane (GQA=12, rows=64, D=256) must NOT engage dsplit4_direct by default
+    monkeypatch.delenv(qh2.DSPLIT4_ENV_SWITCH, raising=False)
+    q12, k12, v12, ids12, val12, p12 = _make_block_fixture(
+        hq=12, hkv=1, rows=64, head_dim=256, k_sel=128, total_tokens=512,
+        dtype=mx.bfloat16, seed=92,
+    )
+    b12 = qh2.stats()
+    out_u = qh2.qsa_nax_half2(
+        q12, k12, v12, ids12, val12, pos_start=p12, total_tokens=512,
+        scale=256**-0.5, allow_fallback=False,
+    )
+    mx.eval(out_u)
+    a12 = qh2.stats()
+    assert a12["nax_dsplit4_direct_calls"] == b12["nax_dsplit4_direct_calls"]
+    assert a12["nax_block_calls"] == b12["nax_block_calls"] + 1

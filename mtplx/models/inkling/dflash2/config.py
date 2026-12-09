@@ -219,17 +219,32 @@ def dflash2_dir_has_weights(directory: str | os.PathLike[str]) -> bool:
     return False
 
 
-def dflash2_quant_bits(default: int | None = 4) -> int | None:
+_AUTO_QUANT_BITS: Any = object()
+
+
+def _default_dflash2_quant_bits() -> int:
+    """Default 4-bit on >=65-core dual-die GPUs, keeping original 8-bit on <=64 cores."""
+    try:
+        from mtplx.kernels.moe_persistent_m27 import gpu_core_count
+
+        if int(gpu_core_count()) >= 65:
+            return 4
+    except Exception:
+        pass
+    return 8
+
+
+def dflash2_quant_bits(default: int | None = _AUTO_QUANT_BITS) -> int | None:
     """Load-time affine quantization bit width for DFlash2 draft projections only.
 
     Controlled by ``MTPLX_INKLING_DFLASH2_BITS`` (``4``, ``6``, ``8``, or ``off``).
-    Defaults to 4-bit group-64 (cutting 5-layer draft projection traffic from ~379 MB
-    to ~201 MB per round; ~410 MB/rd total savings paired with a native 4-bit target
-    unembed head) while keeping target model weights completely untouched.
+    Defaults to 4-bit group-64 on >=65-core GPUs (cutting 5-layer draft projection
+    traffic from ~379 MB to ~201 MB per round) and keeps the original 8-bit group-64
+    default on <=64-core Macs while leaving target model weights completely untouched.
     """
     raw = os.environ.get(DFLASH2_QUANT_BITS_ENV)
     if raw is None:
-        return default
+        return _default_dflash2_quant_bits() if default is _AUTO_QUANT_BITS else default
     norm = raw.strip().lower()
     if norm in _OFF_VALUES:
         return None

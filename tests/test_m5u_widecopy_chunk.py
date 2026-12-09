@@ -11,8 +11,9 @@ Covers:
    <= 40-core and < 192 GiB hosts strictly untouched at 4096/2048.
 3. Wide-copy decode cliffs (``M=9..16``):
    - ``_fused_conv_norm_rows_applies`` obeys ``MTPLX_GDN_CONV_NORM_MAX_S``
-     (default ``16``, override ``6`` for strict A/B ms/rd and KL delta checks;
-     Class B/C rounding-order lowering vs eager conv+silu+l2norm chain).
+     (default ``6`` to preserve exact shipped Lossless behavior, opt-in ``16``
+     for wide-copy A/B ms/rd and KL checks; Class B/C rounding-order lowering
+     vs eager conv+silu+l2norm chain).
    - ``hc_verify_read.down_projection`` non-split path caps ``nv <= 5`` and
      spreads passes across ``grid.z`` when ``rows > 5`` and ``hcd >= 4096``
      without altering ``_effective_nv``.
@@ -285,15 +286,15 @@ def test_fused_conv_norm_rows_max_s_env_gate(monkeypatch: pytest.MonkeyPatch) ->
     from mtplx.models import qwen4_exp as q4e
 
     monkeypatch.delenv("MTPLX_GDN_CONV_NORM_MAX_S", raising=False)
-    assert q4e._fused_conv_norm_rows_max_s() == 16
-    monkeypatch.setenv("MTPLX_GDN_CONV_NORM_MAX_S", "6")
     assert q4e._fused_conv_norm_rows_max_s() == 6
+    monkeypatch.setenv("MTPLX_GDN_CONV_NORM_MAX_S", "16")
+    assert q4e._fused_conv_norm_rows_max_s() == 16
     monkeypatch.setenv("MTPLX_GDN_CONV_NORM_MAX_S", "0")
     assert q4e._fused_conv_norm_rows_max_s() == 1
     monkeypatch.setenv("MTPLX_GDN_CONV_NORM_MAX_S", "99")
     assert q4e._fused_conv_norm_rows_max_s() == 16
     monkeypatch.setenv("MTPLX_GDN_CONV_NORM_MAX_S", "not-an-int")
-    assert q4e._fused_conv_norm_rows_max_s() == 16
+    assert q4e._fused_conv_norm_rows_max_s() == 6
 
     monkeypatch.setenv("MTPLX_FUSED_CONVNORM_VERIFY", "1")
     monkeypatch.delenv("MTPLX_GDN_CONV_NORM_MAX_S", raising=False)
@@ -310,14 +311,14 @@ def test_fused_conv_norm_rows_max_s_env_gate(monkeypatch: pytest.MonkeyPatch) ->
     )
     cache = SimpleNamespace(lengths=None)
     applies = q4e.GatedDeltaNet._fused_conv_norm_rows_applies
+    for s in (2, 4, 6):
+        assert applies(stub, 1, s, None, cache)
+    for s in (1, 7, 9, 13, 16, 17):
+        assert not applies(stub, 1, s, None, cache)
+    monkeypatch.setenv("MTPLX_GDN_CONV_NORM_MAX_S", "16")
     for s in (2, 6, 7, 9, 13, 16):
         assert applies(stub, 1, s, None, cache)
-    assert not applies(stub, 1, 1, None, cache)
     assert not applies(stub, 1, 17, None, cache)
-    monkeypatch.setenv("MTPLX_GDN_CONV_NORM_MAX_S", "6")
-    assert applies(stub, 1, 6, None, cache)
-    for s in (7, 9, 13, 16):
-        assert not applies(stub, 1, s, None, cache)
 
 
 def test_offline_metal_compile_padded_router_and_down_sources(

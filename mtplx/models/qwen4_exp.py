@@ -4317,18 +4317,20 @@ def _fused_conv_norm_rows_enabled() -> bool:
 
 
 def _fused_conv_norm_rows_max_s() -> int:
-    """Upper verify/copy row count for fused conv+silu+l2norm (default 16).
+    """Upper verify/copy row count for fused conv+silu+l2norm (default 6).
 
     Rounding-order lowering (Class B/C vs eager conv+silu+l2norm chain).
-    Set ``MTPLX_GDN_CONV_NORM_MAX_S=6`` for strict A/B ms/rd and KL checks.
+    Default stays at 6 (exact shipped Lossless ceiling) until teacher-anchored
+    BF16/FP16 KL is verified for 7..16 rows; set ``MTPLX_GDN_CONV_NORM_MAX_S=16``
+    for explicit opt-in or strict A/B ms/rd and KL checks.
     """
     raw = (os.environ.get("MTPLX_GDN_CONV_NORM_MAX_S") or "").strip()
     if not raw:
-        return 16
+        return 6
     try:
         return max(1, min(16, int(raw)))
     except ValueError:
-        return 16
+        return 6
 
 
 def _qsa_gather_enabled() -> bool:
