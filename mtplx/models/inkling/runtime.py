@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 from itertools import chain
+import logging
 from pathlib import Path
 import shlex
 import sys
@@ -297,16 +298,25 @@ def _maybe_attach_inkling_dflash2(
             "install_command": install_cmd,
         }
 
+    lossless_auto = trigger == "lossless_default_dflash2"
     if sidecar_dir is None:
-        warning = (
-            f"[mtplx] WARNING: inkling: optional DFlash2 drafter requested ({trigger}) "
-            f"but not installed for {path}; falling back to bundled DSpark. "
-            f"Install with: {install_cmd}"
-        )
-        print(warning, file=sys.stderr, flush=True)
+        if lossless_auto:
+            logging.getLogger(__name__).info(
+                "[mtplx] inkling: optional DFlash2 drafter not installed for %s; "
+                "using bundled DSpark (install with: %s)",
+                path,
+                install_cmd,
+            )
+        else:
+            warning = (
+                f"[mtplx] WARNING: inkling: optional DFlash2 drafter requested ({trigger}) "
+                f"but not installed for {path}; falling back to bundled DSpark. "
+                f"Install with: {install_cmd}"
+            )
+            print(warning, file=sys.stderr, flush=True)
         return None, {
             "enabled": False,
-            "requested": True,
+            "requested": not lossless_auto,
             "selected_drafter": "dspark",
             "reason": "drafter_not_found",
             "trigger": trigger,
@@ -314,15 +324,23 @@ def _maybe_attach_inkling_dflash2(
         }
 
     if not dflash2_dir_has_weights(sidecar_dir):
-        warning = (
-            f"[mtplx] WARNING: inkling: DFlash2 directory {sidecar_dir} is missing "
-            f".safetensors weight files (config-only/incomplete); falling back to "
-            f"bundled DSpark. Install with: {install_cmd}"
-        )
-        print(warning, file=sys.stderr, flush=True)
+        if lossless_auto:
+            logging.getLogger(__name__).info(
+                "[mtplx] inkling: DFlash2 directory %s is missing .safetensors weights; "
+                "using bundled DSpark (install with: %s)",
+                sidecar_dir,
+                install_cmd,
+            )
+        else:
+            warning = (
+                f"[mtplx] WARNING: inkling: DFlash2 directory {sidecar_dir} is missing "
+                f".safetensors weight files (config-only/incomplete); falling back to "
+                f"bundled DSpark. Install with: {install_cmd}"
+            )
+            print(warning, file=sys.stderr, flush=True)
         return None, {
             "enabled": False,
-            "requested": True,
+            "requested": not lossless_auto,
             "selected_drafter": "dspark",
             "reason": "drafter_missing_weights",
             "trigger": trigger,

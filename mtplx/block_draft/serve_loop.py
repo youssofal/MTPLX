@@ -689,13 +689,13 @@ def is_block_drafter_disabled_by_env(env_override: str | None = None) -> bool:
 
 
 def _is_complete_drafter_dir(path: Path) -> bool:
-    """Return True iff ``path`` has ``config.json`` and every required safetensors shard."""
+    """Return True iff ``path`` has ``config.json`` and every required non-zero safetensors shard."""
 
     try:
         if not path.is_dir() or not (path / "config.json").is_file():
             return False
         shards = list(path.glob("*.safetensors"))
-        if any(not entry.is_file() for entry in shards):
+        if any((not entry.is_file() or entry.stat().st_size <= 0) for entry in shards):
             return False
         index_path = path / "model.safetensors.index.json"
         if index_path.exists() or index_path.is_symlink():
@@ -716,12 +716,128 @@ def _is_complete_drafter_dir(path: Path) -> bool:
                 rel = Path(shard_name)
                 if rel.is_absolute() or ".." in rel.parts:
                     return False
-                if not (path / rel).is_file():
+                shard_path = path / rel
+                if not shard_path.is_file() or shard_path.stat().st_size <= 0:
                     return False
             return True
         return bool(shards)
     except (OSError, ValueError, TypeError):
         return False
+
+
+def block_drafter_dir_has_weights(path: str | Path) -> bool:
+    """Return True iff ``path`` is a complete block-drafter directory with non-zero weights."""
+
+    return _is_complete_drafter_dir(Path(path).expanduser())
+
+
+_FAMILY_BLOCK_DRAFTER_REPOS: dict[str, tuple[str, ...]] = {
+    "qwen4_moe": ("RadixArk/Qwen4-35B-A3B-Dflash2",),
+    "qwen3_8": ("incoai/Qwen3.8-27B-DFlash2",),
+}
+
+
+def _block_drafter_hf_cache_roots() -> list[Path]:
+    roots: list[Path] = []
+    hf_hub_cache = os.environ.get("HF_HUB_CACHE", "").strip()
+    if hf_hub_cache:
+        roots.append(Path(hf_hub_cache).expanduser())
+    hf_home = os.environ.get("HF_HOME", "").strip()
+    if hf_home:
+        roots.append(Path(hf_home).expanduser() / "hub")
+    roots.append(Path.home() / "Models" / "hf" / "hub")
+    roots.append(Path.home() / ".cache" / "huggingface" / "hub")
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for root in roots:
+        if root not in seen:
+            seen.add(root)
+            unique.append(root)
+    return unique
+
+
+def resolve_hf_cache_block_drafter_snapshot(
+    repo_id: str,
+    *,
+    cache_roots: Sequence[Path] | None = None,
+) -> Path | None:
+    """Return a weights-complete local HF-cache or ``~/.mtplx/models`` dir for ``repo_id``."""
+
+    if cache_roots is None:
+        flat_name = repo_id.replace("/", "--")
+        mtplx_roots: list[Path] = []
+        env_models = os.environ.get("MTPLX_MODELS_DIR", "").strip()
+        if env_models:
+            mtplx_roots.append(Path(env_models).expanduser())
+        mtplx_roots.append(Path.home() / ".mtplx" / "models")
+        for mroot in mtplx_roots:
+            cand = mroot / flat_name
+            if _is_complete_drafter_dir(cand):
+                return cand.resolve()
+
+    folder = "models--" + repo_id.replace("/", "--")
+    for root in (cache_roots if cache_roots is not None else _block_drafter_hf_cache_roots()):
+        repo_dir = Path(root) / folder
+        snapshots_dir = repo_dir / "snapshots"
+        if not snapshots_dir.is_dir():
+            continue
+        ref_main = repo_dir / "refs" / "main"
+        try:
+            if ref_main.is_file():
+                rev = ref_main.read_text(encoding="utf-8").strip()
+                if rev and "/" not in rev and "\\" not in rev and rev not in (".", ".."):
+                    candidate = snapshots_dir / rev
+                    if _is_complete_drafter_dir(candidate):
+                        return candidate.resolve()
+        except OSError:
+            pass
+        try:
+            snaps = [entry for entry in snapshots_dir.iterdir() if entry.is_dir()]
+            snaps.sort(key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+        except OSError:
+            snaps = []
+        for snap in snaps:
+            if _is_complete_drafter_dir(snap):
+                return snap.resolve()
+    return None
+
+
+def _block_drafter_family_for_model_dir(model_dir: Path) -> str | None:
+    """Return ``qwen4_moe`` or ``qwen3_8`` ONLY when ``model_dir`` clearly identifies that family."""
+
+    cfg_path = model_dir / "config.json"
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cfg = None
+        if isinstance(cfg, dict):
+            text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+            for raw_mt in (text_cfg.get("model_type"), cfg.get("model_type")):
+                mt = str(raw_mt or "").strip().lower().replace("-", "_")
+                if mt in {"qwen4_moe", "qwen4_moe_text"}:
+                    return "qwen4_moe"
+                if mt in {"qwen3_8", "qwen3_8_27b"}:
+                    return "qwen3_8"
+                if mt in {"qwen3_5", "qwen3_5_text"}:
+                    n_layers = text_cfg.get("num_hidden_layers") or cfg.get("num_hidden_layers")
+                    n_mtp = text_cfg.get("mtp_num_hidden_layers") or cfg.get("mtp_num_hidden_layers")
+                    if n_layers == 64 and int(n_mtp or 0) >= 1:
+                        return "qwen3_8"
+    rt_path = model_dir / "mtplx_runtime.json"
+    if rt_path.is_file():
+        try:
+            rt_meta = json.loads(rt_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            rt_meta = None
+        if isinstance(rt_meta, dict):
+            for key in ("model_family", "model_type", "arch_id", "backend_id"):
+                val = str(rt_meta.get(key) or "").strip().lower().replace("-", "_")
+                if val in {"qwen4_moe", "qwen4_moe_text"}:
+                    return "qwen4_moe"
+                if val in {"qwen3_8", "qwen3_8_27b"}:
+                    return "qwen3_8"
+    return None
 
 
 def _hf_cache_bf16_sibling_candidates(base: Path) -> list[Path]:
@@ -780,6 +896,8 @@ def resolve_block_drafter_path(
     model_path: str | Path | None,
     *,
     env_override: str | None = None,
+    allow_hf_cache: bool = True,
+    cache_roots: Sequence[Path] | None = None,
 ) -> Path | None:
     """Resolve a block drafter checkpoint directory for ``model_path``, or ``None``.
 
@@ -790,7 +908,9 @@ def resolve_block_drafter_path(
       if absent/incomplete on a ``-FP16`` pack (case-insensitive) falls back to
       the BF16 sibling ``<model_path_without_-FP16>/block_drafter/`` (and shared
       HF cache ``models--<org>--<name>/snapshots/<rev>/block_drafter/`` when
-      ``model_path`` is a ``-FP16`` HF snapshot, preferring ``refs/main``).
+      ``model_path`` is a ``-FP16`` HF snapshot, preferring ``refs/main``), then
+      checks shared HF cache / ``~/.mtplx/models`` for the registered family
+      drafter repository (requiring complete non-zero ``*.safetensors`` weights).
     Returns ``None`` cleanly whenever disabled, absent, or incomplete.
     """
 
@@ -847,6 +967,20 @@ def resolve_block_drafter_path(
                 resolved = sibling_dir.resolve()
                 _log_sibling_drafter_once(model_dir, resolved)
                 return resolved
+
+    if allow_hf_cache:
+        family = None
+        for base in bases:
+            family = _block_drafter_family_for_model_dir(base)
+            if family is not None:
+                break
+        if family is not None:
+            for repo_id in _FAMILY_BLOCK_DRAFTER_REPOS.get(family, ()):
+                snap = resolve_hf_cache_block_drafter_snapshot(
+                    repo_id, cache_roots=cache_roots
+                )
+                if snap is not None:
+                    return snap
     return None
 
 
@@ -3247,8 +3381,12 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 smode_prof = getattr(self.smode_session, "profile", None)
                 smode_moe_ctx = smode_moe_a8_prefill_scope(bool(smode_moe_a8_enabled()))
                 smode_rot8_ctx = smode_qsa_rot8_scope(True, profile=smode_prof)
+                _smode_recipe = str(
+                    getattr(smode_prof, "family_recipe_id", "") or ""
+                ).strip().lower()
                 if (
                     "MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX" not in os.environ
+                    and _smode_recipe != "qwen3_8"
                     and smode_dense_w4a8_enabled(compute_mode=smode_prof or "smode_std")
                 ):
                     prev_force_nax_env = os.environ.get("MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX")

@@ -1309,7 +1309,11 @@ def model_family_from_inspection(
         if descriptor is not None
         else backend_id_from_inspection(inspection)
     )
-    if backend_id == "inkling2_loop" or re.search(r"inkling[-_ ]?2[-_ ]mini", text, re.IGNORECASE):
+    if (
+        backend_id == "inkling2_loop"
+        or "inkling2_loop" in text
+        or re.search(r"inkling[-_ ]?2[-_ ]mini", text, re.IGNORECASE)
+    ):
         return "inkling2"
     from mtplx.backends import qwen4_defaults as _q4d
 
@@ -1391,8 +1395,18 @@ def tune_policy_for_model(
         return GEMMA4_ASSISTANT_DESCRIPTOR.tune_policy
     if family == "step":
         return STEP3P5_MTP_DESCRIPTOR.tune_policy
-    if family in {"qwen4", "qwen4_moe", "qwen4_exp"}:
-        # Qwen4 / Qwen4 MoE / Qwen 3.8 Flash-Next: backend qwen4_exp,
+    if family in {"qwen4_moe", "inkling2"}:
+        # Adaptive speculation (DFlash2 / expected-value MTP) supersedes static
+        # D1-D3 depth sweeps on Qwen4-35B-A3B and Inkling 2 Mini.
+        return TunePolicy(
+            supported=False,
+            unsupported_reason=(
+                "This model uses adaptive speculation (DFlash2 / expected-value MTP) "
+                "and does not require static D1-D3 depth tuning."
+            ),
+        )
+    if family in {"qwen4", "qwen4_exp"}:
+        # Qwen4 Dense / Qwen 3.8 Flash-Next: backend qwen4_exp,
         # can_run_verified=True.
         return TunePolicy(
             supported=True,

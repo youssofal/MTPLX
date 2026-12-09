@@ -14563,6 +14563,50 @@ def _stamp_early_backend_speculation_route(
 @_with_inkling_attention_receipt
 @_with_inkling_convolution_receipt
 @counted_request
+def _default_lossless_block_drafter_family(rt: Any) -> bool:
+    """True ONLY for ``qwen4_moe`` (Qwen4-35B-A3B), never Flash-Next or Qwen 3.x."""
+    candidates: list[str] = []
+    model = getattr(rt, "model", None)
+    if model is not None:
+        text = getattr(model, "language_model", model)
+        for obj in (getattr(text, "args", None), getattr(model, "args", None)):
+            mt = getattr(obj, "model_type", None)
+            if isinstance(mt, str) and mt.strip():
+                candidates.append(mt)
+    for attr in ("config", "raw_config"):
+        cfg = getattr(rt, attr, None)
+        if isinstance(cfg, Mapping):
+            tcfg = cfg.get("text_config")
+            if isinstance(tcfg, Mapping) and isinstance(tcfg.get("model_type"), str):
+                candidates.append(tcfg["model_type"])
+            if isinstance(cfg.get("model_type"), str):
+                candidates.append(cfg["model_type"])
+        elif cfg is not None:
+            mt = getattr(cfg, "model_type", None)
+            if isinstance(mt, str) and mt.strip():
+                candidates.append(mt)
+    if not candidates:
+        model_path = getattr(rt, "model_path", None)
+        if model_path:
+            cfg_file = Path(model_path) / "config.json"
+            if cfg_file.is_file():
+                try:
+                    data = json.loads(cfg_file.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        tcfg = data.get("text_config")
+                        if isinstance(tcfg, dict) and isinstance(tcfg.get("model_type"), str):
+                            candidates.append(tcfg["model_type"])
+                        if isinstance(data.get("model_type"), str):
+                            candidates.append(data["model_type"])
+                except (OSError, ValueError):
+                    pass
+    for raw in candidates:
+        norm = str(raw).strip().lower().replace("-", "_")
+        if norm in {"qwen4_moe", "qwen4_moe_text"}:
+            return True
+    return False
+
+
 def _maybe_generate_block_draft(
     rt: MTPLXRuntime,
     prompt_ids: list[int],
@@ -14597,14 +14641,24 @@ def _maybe_generate_block_draft(
 ) -> GenerationOutput | None:
     """Dispatch to the clean-room block drafter serving lane when opted in."""
 
-    # Law 2 / INTERFACE.md: block drafter runs ONLY under --s-mode or explicit
-    # --speculation block-drafter (never silently hijacks default lossless!).
+    # Lossless default-ON DFlash2 is allowlisted strictly for qwen4_moe on
+    # tensor-unit Macs with >= 48 GiB RAM (exact target verification; zero
+    # mtplx.smode import). Explicit --speculation mtp/off always bypasses it;
+    # explicit --speculation block-drafter works on any Mac.
     resolved_spec = _resolve_speculation_mode(rt, speculation_mode)
     smode_active = smode_session is not None
     if resolved_spec in ("off", "mtp"):
         return None
+    lossless_auto_bd = False
     if resolved_spec == "auto" and not smode_active:
-        return None
+        from .nax_detect import lossless_default_dflash2_eligible
+
+        if not (
+            _default_lossless_block_drafter_family(rt)
+            and lossless_default_dflash2_eligible("qwen4_moe")
+        ):
+            return None
+        lossless_auto_bd = True
 
     explicit_bd = resolved_spec == "block-drafter"
     _bd_cache = getattr(rt, "_mtplx_block_drafter_cache", None)
@@ -14612,7 +14666,7 @@ def _maybe_generate_block_draft(
         isinstance(_bd_cache, Mapping)
         and any(v is not None for v in _bd_cache.values())
     )
-    auto_bd_loaded = resolved_spec == "auto" and smode_active and _has_loaded_bd
+    auto_bd_loaded = resolved_spec == "auto" and (smode_active or lossless_auto_bd) and _has_loaded_bd
     fallback_mode = (
         "ar"
         if (mode == "ar" or not getattr(rt, "mtp_enabled", True))

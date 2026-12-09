@@ -7183,6 +7183,84 @@ def _pull_failure_hint(exc: BaseException) -> str | None:
     )
 
 
+def _maybe_auto_fetch_optional_drafter(
+    pack_dir: str | Path | None,
+    *,
+    repo_id: str | None = None,
+    include_smode_only: bool = False,
+    no_drafter: bool = False,
+    speculation: str | None = None,
+    progress_callback: Any = None,
+    progress_interval_s: float = 0.4,
+    download_backend: str = "python",
+    emit_stderr_note: bool = True,
+) -> dict[str, Any] | None:
+    """Best-effort offline-safe auto-fetch of the registered optional drafter.
+
+    Never fails or aborts a trunk pull/start: offline or Hub errors log cleanly
+    and leave native MTP active.
+    """
+    if no_drafter or not pack_dir:
+        return None
+    if str(speculation or "").strip().lower().replace("_", "-") in {"mtp", "off"}:
+        return None
+    for env_key in ("HF_HUB_OFFLINE", "MTPLX_OFFLINE"):
+        if str(os.environ.get(env_key) or "").strip().lower() in {"1", "true", "yes", "on"}:
+            return None
+    if str(os.environ.get("MTPLX_AUTO_FETCH_DRAFTER") or "").strip().lower() in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }:
+        return None
+    root = Path(pack_dir).expanduser()
+    if not root.is_dir():
+        return None
+    try:
+        from mtplx.model_updates import install_optional_drafter, optional_drafter_status
+
+        status = optional_drafter_status(root, repo_id=repo_id, check_hf_cache=True)
+    except Exception:
+        return None
+    if not status or not status.get("available"):
+        return status
+    if status.get("installed"):
+        return status
+    if not status.get("default_in_lossless") and not include_smode_only:
+        return status
+    try:
+        installed = install_optional_drafter(
+            str(root),
+            manifest=None,
+            progress_callback=progress_callback,
+            progress_interval_s=progress_interval_s,
+            download_backend=download_backend,
+        )
+        return {
+            "attempted": True,
+            "installed": True,
+            "drafter_repo_id": installed.get("drafter_repo_id"),
+            "destination": installed.get("destination"),
+            "size_bytes": installed.get("size_bytes"),
+        }
+    except KeyboardInterrupt:
+        raise
+    except Exception as exc:
+        if emit_stderr_note:
+            print(
+                f"[mtplx] block drafter unavailable offline ({exc}); falling back to native MTP",
+                file=sys.stderr,
+                flush=True,
+            )
+        return {
+            "attempted": True,
+            "installed": False,
+            "fallback": "mtp",
+            "error": str(exc),
+        }
+
+
 def cmd_pull_public(args: Any) -> int:
     from mtplx.default_models import DefaultModelUnavailable, select_default_model
     from mtplx.hf_loader import pull_model, repo_id_from_model_ref
@@ -7326,6 +7404,17 @@ def cmd_pull_public(args: Any) -> int:
                 print(f"hint: {hint}")
         return 1
     finalize()
+    drafter_fetch = _maybe_auto_fetch_optional_drafter(
+        result.get("path"),
+        repo_id=result.get("repo_id") or repo_id_from_model_ref(model),
+        no_drafter=bool(getattr(args, "no_drafter", False)),
+        progress_callback=callback if progress_json else None,
+        progress_interval_s=progress_interval_s,
+        download_backend=getattr(args, "download_backend", "python"),
+        emit_stderr_note=not (json_mode or progress_json),
+    )
+    if isinstance(drafter_fetch, dict) and drafter_fetch.get("attempted"):
+        result = {**result, "optional_drafter": drafter_fetch}
     if progress_json:
         emit_progress_json({"event": "result", **result})
     elif json_mode:
@@ -8870,6 +8959,23 @@ def _cmd_bench_run(args: Any) -> int:
     if selected_profile.name in {"safe", "exact", "max-diagnostic"}:
         runtime_env.update(exact_paged_env)
     runtime_env = _runtime_env_with_external_overrides(runtime_env)
+    bench_spec = (
+        str(getattr(args, "speculation", "auto") or "auto")
+        .strip()
+        .lower()
+        .replace("_", "-")
+    )
+    if bench_spec == "off":
+        runtime_env["MTPLX_SPECULATION_MODE"] = "off"
+        runtime_env["MTPLX_BLOCK_DRAFTER"] = "0"
+        runtime_env["MTPLX_INKLING_DFLASH2"] = "off"
+    elif bench_spec == "mtp":
+        runtime_env["MTPLX_SPECULATION_MODE"] = "mtp"
+        runtime_env["MTPLX_BLOCK_DRAFTER"] = "0"
+        runtime_env["MTPLX_INKLING_DFLASH2"] = "off"
+    elif bench_spec == "block-drafter":
+        runtime_env["MTPLX_SPECULATION_MODE"] = "block-drafter"
+        runtime_env["MTPLX_SPECULATION_MODE_EXPLICIT"] = "1"
     harness = getattr(args, "harness", "auto")
     if harness == "auto":
         harness = (
@@ -13695,6 +13801,10 @@ def _in_process_runtime_env_overrides(
             generation_mode=generation_mode,
             verify_strategy=getattr(args, "verify_strategy", None),
             scheduler_mode=getattr(args, "scheduler_mode", "serial"),
+            speculation=getattr(args, "speculation", "auto"),
+            attention_quant=getattr(args, "attention_quant", "auto"),
+            ngram_table=getattr(args, "ngram_table", "ssd"),
+            s_mode=getattr(args, "s_mode", None),
         ),
         contract.runtime_env_overrides if contract is not None else {},
     )
@@ -13911,6 +14021,8 @@ def _generate_one_shot_public(
                     mtp_history_policy="committed",
                     verify_strategy=getattr(args, "verify_strategy", None) or "capture_commit",
                     verify_core=getattr(args, "verify_core", None) or "linear-gdn-from-conv-tape",
+                    compute_mode=_effective_requested_compute_mode(args),
+                    speculation_mode=getattr(args, "speculation", None),
                 )
         finally:
             if smart_fans is not None and smart_request_id is not None:
@@ -14596,12 +14708,22 @@ def _quickstart_resolve_model(
             "download_result": result,
             "error": resolve_error,
         }
+    drafter_fetch = _maybe_auto_fetch_optional_drafter(
+        runtime_model,
+        repo_id=download_ref,
+        emit_stderr_note=True,
+    )
     return runtime_model, {
         "model": model,
         "runtime_model": runtime_model,
         "downloaded": True,
         "download_ref": download_ref,
         "download_result": result,
+        **(
+            {"optional_drafter": drafter_fetch}
+            if isinstance(drafter_fetch, dict) and drafter_fetch.get("attempted")
+            else {}
+        ),
     }
 
 

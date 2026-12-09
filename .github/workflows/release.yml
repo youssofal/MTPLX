@@ -108,7 +108,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - name: Download the release's sdist and macOS 14 arm64 wheels
+      - name: Download the release's sdist and macOS 14/15 arm64 wheels
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.ref }}
@@ -123,6 +123,7 @@ jobs:
           mkdir -p dist
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
             --pattern "mtplx-${TAG#v}-cp3*-cp3*-macosx_14_0_arm64.whl" \
+            --pattern "mtplx-${TAG#v}-cp3*-cp3*-macosx_15_0_arm64.whl" \
             --pattern "mtplx-${TAG#v}.tar.gz"
           ls -la dist
           test "$(find dist -name '*.whl' | wc -l)" -ge 1

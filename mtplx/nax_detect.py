@@ -123,3 +123,38 @@ def nax_available() -> bool:
 
 
 nax_available.cache_clear = nax_hardware_available.cache_clear  # type: ignore[attr-defined]
+
+
+LOSSLESS_DFLASH2_MIN_RAM_BYTES = 48 * 1024**3
+LOSSLESS_DFLASH2_FAMILIES = frozenset(
+    {"qwen4_moe", "qwen4_moe_text", "inkling2_loop", "inkling2", "inkling"}
+)
+
+
+def lossless_default_dflash2_eligible(
+    family: str | None = None,
+    *,
+    total_ram_bytes: int | None = None,
+    memory_budget_bytes: int | None = None,
+) -> bool:
+    """True when ``--speculation auto`` in Lossless should default to DFlash2.
+
+    Requires:
+    - an allowlisted MoE flagship family (``qwen4_moe`` or ``inkling2_loop``)
+      when ``family`` is provided,
+    - hardware tensor units (``nax_available()``; M5+ and not rehearsing M1-M4),
+    - effective system RAM >= 48 GiB (host RAM clamped by ``MTPLX_MEMORY_BUDGET``).
+    """
+    if family is not None:
+        norm = str(family).strip().lower().replace("-", "_")
+        if norm not in LOSSLESS_DFLASH2_FAMILIES:
+            return False
+    if not nax_available():
+        return False
+    from mtplx.memory_plan import effective_planning_ram_bytes
+
+    eff_ram = effective_planning_ram_bytes(
+        total_ram_bytes=total_ram_bytes,
+        memory_budget_bytes=memory_budget_bytes,
+    )
+    return eff_ram is not None and eff_ram >= LOSSLESS_DFLASH2_MIN_RAM_BYTES

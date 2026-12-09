@@ -347,12 +347,14 @@ def _stub_generation(captured_prompts: list[list[int]], reply_text: str = "<thin
     ("ram_gb", "expected_hf_model", "expected_family", "expected_profile"),
     [
         (8, QWEN35_4B_OPTIMIZED_SPEED_HF_MODEL_ID, "qwen3_5", "sustained"),
-        (16, BONSAI_OPTIMIZED_SPEED_HF_MODEL_ID, "bonsai", "sustained"),
-        (32, QWEN38_OPTIMIZED_SPEED_HF_MODEL_ID, "qwen3_8", "turbo"),
-        (64, QWEN38_OPTIMIZED_SPEED_HF_MODEL_ID, "qwen3_8", "turbo"),
-        (128, QWEN38_OPTIMIZED_SPEED_HF_MODEL_ID, "qwen3_8", "turbo"),
-        (256, FLASH_NEXT_OPTIMIZED_SPEED_HF_MODEL_ID, "qwen4_exp", "turbo"),
-        (512, FLASH_NEXT_OPTIMIZED_SPEED_HF_MODEL_ID, "qwen4_exp", "turbo"),
+        (16, "Youssofal/MiMo-V2.6-Qwen-9B-MTPLX-Optimized-Speed", "qwen3_5", "sustained"),
+        (32, "Youssofal/Inkling-2-Mini-MTPLX-Bare-Speed", "inkling2", "sustained"),
+        (36, "Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed", "qwen4_moe", "turbo"),
+        (48, "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed", "qwen4_moe", "turbo"),
+        (64, "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality", "qwen4_moe", "turbo"),
+        (128, "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality", "qwen4_moe", "turbo"),
+        (256, "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality", "qwen4_moe", "turbo"),
+        (512, "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality", "qwen4_moe", "turbo"),
     ],
 )
 def test_ram_tier_default_pack_and_three_surface_lane_parity(

@@ -15,6 +15,7 @@ from mtplx.model_catalog import (
     LEGACY_TIER,
     MODERN_TIER,
     CatalogModel,
+    catalog_model_matching,
     catalog_model_with_id,
     pack_identity_problem,
     recommended_models,
@@ -93,12 +94,17 @@ SMALL_DEFAULT_MEMORY_FLOOR_GIB = 32.0
 # first pick if Bonsai's bound ever moves. There is no FP16 4B build, so
 # M1/M2 Macs stop at the 9B.
 _SMALL_SPEED_CATALOG_IDS = (
-    "bonsai-2-27b-optimized-speed",
+    "inkling2-mini-bare-speed",
     "mimo-v26-qwen-9b-optimized-speed",
     "qwen35-9b-optimized-speed",
+    "bonsai-2-27b-optimized-speed",
     "qwen35-4b-optimized-speed",
 )
-_SMALL_FP16_CATALOG_IDS = ("qwen35-9b-optimized-speed-fp16",)
+_SMALL_FP16_CATALOG_IDS = (
+    "inkling2-mini-bare-speed-fp16",
+    "qwen35-9b-optimized-speed-fp16",
+    "qwen35-4b-optimized-speed",
+)
 INTEL_REFUSAL_MESSAGE = (
     "MTPLX runs on Apple Silicon Macs (M1 and later); this Mac has an Intel "
     "processor, so there is no model to download."
@@ -232,16 +238,18 @@ class DefaultModelSelection:
 
     @property
     def display_name(self) -> str:
-        # Catalog names first for packs the substring checks below would
-        # mislabel (the MiMo repo name carries "9B").
-        for model_id in (
-            "bonsai-2-27b-optimized-speed",
-            "flash-next-optimized-speed",
-            "mimo-v26-qwen-9b-optimized-speed",
-        ):
-            pack = catalog_model_with_id(model_id)
-            if pack and self.hf_model == pack.hf_model_id:
-                return pack.display_name
+        # Preserve historical CLI formatting for 4B/9B Qwen3.5 packs.
+        if self.hf_model == "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed":
+            return "Qwen3.5 4B Optimized Speed"
+        if self.hf_model == QWEN35_9B_OPTIMIZED_SPEED_FP16_HF_MODEL_ID:
+            return "Qwen3.5 9B Optimized Speed FP16"
+        if self.hf_model == QWEN35_9B_OPTIMIZED_SPEED_HF_MODEL_ID:
+            return "Qwen3.5 9B Optimized Speed"
+        # Authoritative catalog lookup first so Qwen4-35B, Inkling 2 Mini,
+        # Flash-Next, MiMo, Bonsai, and Qwen 3.8 are never mislabeled.
+        pack = catalog_model_matching(self.hf_model)
+        if pack is not None:
+            return pack.display_name
         if "4B" in self.hf_model:
             return "Qwen3.5 4B Optimized Speed"
         if "9B" in self.hf_model:
@@ -920,10 +928,12 @@ def _small_pack_offered_first(variant: str, memory_gib: float) -> CatalogModel |
 
 
 def _small_pack_precision(pack: CatalogModel, variant: str) -> str:
+    if pack.id == "qwen35-4b-optimized-speed":
+        return QWEN35_4B_SPEED_DESCRIPTION
+    if pack.id.startswith("inkling2-") or pack.id == "bonsai-2-27b-optimized-speed":
+        return pack.detail
     if variant == "fp16":
         return "FP16"
-    if pack.id == "bonsai-2-27b-optimized-speed":
-        return pack.detail
     return QWEN35_4B_SPEED_DESCRIPTION if "4B" in pack.hf_model_id else QWEN35_9B_SPEED_DESCRIPTION
 
 

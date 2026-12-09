@@ -55,6 +55,7 @@ def _site(runtime, phase):
         names=sites.named_model_arrays,
         pin_operands=True,
         split=0,
+        settle_copies=True,
     )
 
 

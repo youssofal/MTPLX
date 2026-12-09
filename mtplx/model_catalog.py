@@ -893,15 +893,18 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
 # Mirrors `modernTopRecommendationIDs` in MTPLXModelOption.swift: the
 # fallback matrix when hardware is unknown.
 _MODERN_TOP_RECOMMENDATION_IDS = (
+    "qwen4-35b-a3b-optimized-quality",
+    "qwen4-35b-a3b-optimized-speed",
+    "qwen4-35b-a3b-bare-speed",
+    "flash-next-optimized-speed",
+    "flash-next-optimized-quality",
+    "flash-next-bare-speed",
+    "inkling2-mini-bare-speed",
+    "inkling2-mini-optimized-speed",
+    "inkling2-mini-optimized-quality",
     "qwen38-27b-optimized-speed",
     "qwen38-27b-bare-speed",
     "qwen38-27b-optimized-quality",
-    "qwen4-35b-a3b-optimized-speed",
-    "qwen4-35b-a3b-bare-speed",
-    "qwen4-35b-a3b-optimized-quality",
-    "flash-next-bare-speed",
-    "flash-next-optimized-speed",
-    "flash-next-optimized-quality",
     "optimized-speed-v2",
     "optimized-speed",
     "optimized-quality",
@@ -911,9 +914,8 @@ _MODERN_TOP_RECOMMENDATION_IDS = (
     "mimo-v26-qwen-9b-optimized-speed",
     "qwen35-9b-optimized-speed",
     "bonsai-2-27b-optimized-speed",
-    "inkling2-mini-bare-speed",
-    "inkling2-mini-optimized-speed",
-    "inkling2-mini-optimized-quality",
+    "qwen35-4b-optimized-speed",
+    "qwen35-4b-optimized-quality",
 )
 
 # The 9B-class speed picks on modern chips. MiMo V2.6 Qwen 9B rides
@@ -1177,7 +1179,7 @@ def recommended_catalog_ids(
     memory_gib: float | None,
     chip_tier: str,
 ) -> list[str]:
-    """RAM-tiered recommendation order, ported from recommendedCatalogIDs."""
+    """RAM-tiered recommendation order with V3 flagships first across all 13x2 tiers."""
 
     if chip_tier == INTEL_TIER:
         return []
@@ -1188,6 +1190,11 @@ def recommended_catalog_ids(
         speed35 = "qwen36-35b-a3b-optimized-speed-fp16"
         balance35 = "qwen36-35b-a3b-optimized-balance-fp16"
         quality27 = "optimized-quality-fp16"
+        inkling_trio = (
+            [f"{model_id}-fp16" for model_id in _INKLING_IDS]
+            if INKLING_LEGACY_OFFER
+            else []
+        )
     else:
         small = list(_MODERN_SMALL_IDS)
         speed27 = "optimized-speed"
@@ -1195,56 +1202,86 @@ def recommended_catalog_ids(
         speed35 = "qwen36-35b-a3b-optimized-speed"
         balance35 = "qwen36-35b-a3b-optimized-balance"
         quality27 = "optimized-quality"
-    # Qwen 3.8 trio (2026-08-15 release): Optimized Speed is the recommended
-    # pick and leads every tier with at least 32 GiB, then Bare Speed and
-    # Optimized Quality (the latter drops out of the 32-47 GiB tier via the
-    # peak-memory filter in recommended_models). The legacy (M1/M2) tier gets
-    # the same three picks as their FP16 precision siblings, same order.
+        inkling_trio = list(_INKLING_IDS)
+
     trio38 = [
         "qwen38-27b-optimized-speed",
         "qwen38-27b-bare-speed",
         "qwen38-27b-optimized-quality",
     ]
-    trio4_35b = list(_QWEN4_35B_IDS)
+    trio4_35b = list(_QWEN4_35B_IDS)  # [opt-speed, bare-speed, opt-quality]
     if chip_tier == LEGACY_TIER:
         trio38 = [f"{model_id}-fp16" for model_id in trio38]
         trio4_35b = [f"{model_id}-fp16" for model_id in trio4_35b]
+    qwen4_opt_s, qwen4_bare, qwen4_opt_q = trio4_35b
+
+    # Safe 8 GB fallback on BOTH modern and M1/M2 legacy Macs (no FP16 4B build
+    # exists; allowing 4B prevents an empty/unpickable catalog on 8 GB M1/M2).
+    tiny_ids = ["qwen35-4b-optimized-speed", "qwen35-4b-optimized-quality"]
+
     if memory_gib is None or memory_gib <= 0:
         if chip_tier == LEGACY_TIER:
-            return [*trio38, *trio4_35b, speed27, quality27, speed35, balance35, "gemma4-optimized-speed", *small]
+            return [
+                qwen4_opt_q,
+                qwen4_opt_s,
+                qwen4_bare,
+                *inkling_trio,
+                *trio38,
+                speed27,
+                quality27,
+                speed35,
+                balance35,
+                "gemma4-optimized-speed",
+                *small,
+                *tiny_ids,
+            ]
         return list(_MODERN_TOP_RECOMMENDATION_IDS)
-    # The rebuilt 4B pair leads the sub-16GB tiers and trails every larger
-    # modern tier so it stays discoverable as the fast-small pick. No fp16 4B
-    # siblings exist, so the legacy (M1/M2) matrix keeps its fp16-only entries.
-    tiny_ids = (
-        ["qwen35-4b-optimized-speed", "qwen35-4b-optimized-quality"]
-        if chip_tier != LEGACY_TIER
-        else []
-    )
+
     if memory_gib < 16:
-        return tiny_ids or small
-    if memory_gib < 32:
+        return list(tiny_ids)
+
+    if memory_gib < 24:
         if chip_tier == LEGACY_TIER:
-            return small
-        bonsai = "bonsai-2-27b-optimized-speed"
-        leading = [bonsai, *small] if memory_gib >= BONSAI_RECOMMENDATION_MIN_GIB else [*small, bonsai]
-        # Inkling Bare Speed behind INKLING_TIGHT_MAC_OFFER (on): its 24,576-token window on a 24 GB Mac
-        # is served in a simulated envelope, every next turn included.
-        inkling = ["inkling2-mini-bare-speed"] if INKLING_TIGHT_MAC_OFFER and memory_gib >= 24 else []
-        return [*leading[:1], *inkling, *leading[1:], *tiny_ids]
+            return [*small, *tiny_ids]
+        return [*small, "bonsai-2-27b-optimized-speed", *tiny_ids]
+
+    if memory_gib < 32:
+        inkling_24 = (
+            [inkling_trio[0]]
+            if (INKLING_TIGHT_MAC_OFFER and inkling_trio)
+            else []
+        )
+        if chip_tier == LEGACY_TIER:
+            return [*inkling_24, *small, *tiny_ids]
+        return [*inkling_24, *small, "bonsai-2-27b-optimized-speed", *tiny_ids]
+
     if memory_gib < 48:
-        # Qwen 4 35B-A3B streams its ~11.9 GiB n-gram table from SSD:
-        # 32 GB falls under the 24 GiB planner envelope (21.0 + 3.0 + 1.0 GiB);
-        # 36-47 GB fits Bare Speed (77K ctx) while Optimized Speed starts at 48 GB.
-        qwen4_mid = [] if memory_gib < 36 else [trio4_35b[1]]
+        # 32 GB: Inkling 2 Mini Bare-Speed #1, then Qwen 3.8 27B Opt-Speed.
+        # 36 GB: Qwen4-35B Bare-Speed #1 (fits 36 GB w/ 77K ctx via SSD n-gram),
+        #        then Inkling 2 Mini Bare-Speed, then Qwen 3.8 27B Opt-Speed.
+        lead_qwen4 = [qwen4_bare] if memory_gib >= 36 else []
+        lead_inkling = [inkling_trio[0]] if inkling_trio else []
+        rest_inkling = inkling_trio[1:] if inkling_trio else []
         if speed27_v2 is None:
-            inkling16 = [f"{model_id}-fp16" for model_id in _INKLING_IDS] if INKLING_LEGACY_OFFER else []
-            return [trio38[0], *inkling16, *trio38[1:], *qwen4_mid, *small, speed27, "gemma4-optimized-speed", speed35, quality27]
+            return [
+                *lead_qwen4,
+                *lead_inkling,
+                trio38[0],
+                *rest_inkling,
+                *trio38[1:],
+                *small,
+                speed27,
+                "gemma4-optimized-speed",
+                speed35,
+                quality27,
+                *tiny_ids,
+            ]
         return [
+            *lead_qwen4,
+            *lead_inkling,
             trio38[0],
-            *_INKLING_IDS,
+            *rest_inkling,
             *trio38[1:],
-            *qwen4_mid,
             speed27_v2,
             speed27,
             *small,
@@ -1254,22 +1291,13 @@ def recommended_catalog_ids(
             "bonsai-2-27b-optimized-speed",
             *tiny_ids,
         ]
-    # Offer Flash-Next from 96 GiB, Optimized Speed from 128 GiB: its wired
-    # floor (80.3 GiB) is above a 96 GB Mac's stock GPU limit (about 72 GiB).
-    # From 256 GiB Optimized Speed leads and Optimized Quality follows, as
-    # the 27B trio does. The normal peak-memory filter still applies.
-    flash_next = list(_FLASH_NEXT_IDS) if chip_tier != LEGACY_TIER and memory_gib >= 96 else []
-    if memory_gib < 128:
-        flash_next = [model_id for model_id in flash_next if model_id != "flash-next-optimized-speed"]
-    leading = []
-    if chip_tier != LEGACY_TIER and memory_gib >= 256:
-        leading = ["flash-next-optimized-speed", "flash-next-optimized-quality"]
-        flash_next = [model_id for model_id in flash_next if model_id not in leading]
-    return [
-        *leading,
+
+    # 48+ GiB: Qwen4-35B leads every tier (Opt-Speed at 48 GB; Opt-Quality at
+    # 64+ GB), with Flash-Next joining on modern M3-M5 Macs from 96 GiB and
+    # pairing right beside Qwen4-35B Opt-Quality from 192 GiB.
+    tail_common = [
+        *inkling_trio,
         *trio38,
-        *trio4_35b,
-        *flash_next,
         *([speed27_v2] if speed27_v2 else []),
         speed27,
         quality27,
@@ -1278,12 +1306,36 @@ def recommended_catalog_ids(
         "gemma4-optimized-speed",
         *small,
         *(["bonsai-2-27b-optimized-speed"] if chip_tier != LEGACY_TIER else []),
-        *(
-            _INKLING_IDS
-            if chip_tier != LEGACY_TIER
-            else tuple(f"{model_id}-fp16" for model_id in _INKLING_IDS) if INKLING_LEGACY_OFFER else ()
-        ),
         *tiny_ids,
+    ]
+
+    if memory_gib < 64:
+        return [qwen4_opt_s, qwen4_bare, *tail_common]
+
+    if memory_gib < 96:
+        return [qwen4_opt_q, qwen4_opt_s, qwen4_bare, *tail_common]
+
+    if memory_gib < 192:
+        if chip_tier == LEGACY_TIER:
+            return [qwen4_opt_q, qwen4_opt_s, qwen4_bare, *tail_common]
+        fn_mid = (
+            ["flash-next-bare-speed", "flash-next-optimized-speed"]
+            if memory_gib >= 128
+            else ["flash-next-bare-speed"]
+        )
+        return [qwen4_opt_q, qwen4_opt_s, *fn_mid, qwen4_bare, *tail_common]
+
+    # 192-512 GiB
+    if chip_tier == LEGACY_TIER:
+        return [qwen4_opt_q, qwen4_opt_s, qwen4_bare, *tail_common]
+    return [
+        qwen4_opt_q,
+        "flash-next-optimized-speed",
+        "flash-next-optimized-quality",
+        qwen4_opt_s,
+        qwen4_bare,
+        "flash-next-bare-speed",
+        *tail_common,
     ]
 
 

@@ -812,8 +812,32 @@ def test_p0_1_inkling_dflash2_gating_absent_present_and_config_only(
         attach_calls.append(Path(explicit_path))
         return SimpleNamespace(source=Path(explicit_path))
 
-    # A. Default lossless NEVER attaches cached HF DFlash2 or in-dir DFlash2!
+    # A. Default lossless on eligible M5 >=48 GB hardware requests DFlash2 automatically,
+    #    attaches when populated, falls back cleanly to DSpark when absent/config-only,
+    #    and skips cleanly on --speculation mtp, <48 GB, or non-NAX hardware.
+    monkeypatch.setattr("mtplx.nax_detect.nax_available", lambda: True)
+    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "64G")
+    assert dflash2_load_requested() == (True, "lossless_default_dflash2")
+    assert dflash2_load_requested(speculation_mode="mtp") == (False, "speculation_mtp")
+    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "36G")
     assert dflash2_load_requested() == (False, "lossless_default")
+    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "64G")
+    monkeypatch.setattr("mtplx.nax_detect.nax_available", lambda: False)
+    assert dflash2_load_requested() == (False, "lossless_default")
+
+    # On eligible M5 >=48 GB, populated HF cache attaches cleanly in Lossless auto.
+    monkeypatch.setattr("mtplx.nax_detect.nax_available", lambda: True)
+    bridge, status = _maybe_attach_inkling_dflash2(
+        pack, text_cfg, target_unembed=None, cache_roots=[populated_hf_cache], attach_fn=fake_attach
+    )
+    assert bridge is not None
+    assert status["selected_drafter"] == "dflash2"
+    assert status["source_dir"] == str(snap)
+    assert attach_calls == [snap]
+    attach_calls.clear()
+
+    # On 36 GB (below 48 GB floor), Lossless auto stays on bundled DSpark.
+    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "36G")
     bridge, status = _maybe_attach_inkling_dflash2(
         pack, text_cfg, target_unembed=None, cache_roots=[populated_hf_cache], attach_fn=fake_attach
     )
@@ -821,8 +845,10 @@ def test_p0_1_inkling_dflash2_gating_absent_present_and_config_only(
     assert status["selected_drafter"] == "dspark"
     assert status["reason"] == "lossless_default"
     assert attach_calls == []
+    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "64G")
 
-    # Even with config-only <model_dir>/drafter/, lossless never crashes and stays on DSpark.
+    # Even with config-only <model_dir>/drafter/ and empty HF cache, lossless never crashes
+    # and falls back silently to DSpark (no loud stderr WARNING under lossless auto).
     drafter_dir = pack / "drafter"
     drafter_dir.mkdir()
     (drafter_dir / "config.json").write_text(json.dumps(_dflash2_config_dict()), encoding="utf-8")
@@ -835,6 +861,8 @@ def test_p0_1_inkling_dflash2_gating_absent_present_and_config_only(
     )
     assert bridge is None
     assert status["selected_drafter"] == "dspark"
+    assert status["requested"] is False
+    assert "WARNING" not in capsys.readouterr().err
     assert attach_calls == []
 
     # B. Under --speculation block-drafter with config-only drafter/: warn loudly with install cmd, NO crash!

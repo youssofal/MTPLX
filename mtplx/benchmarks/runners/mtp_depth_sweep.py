@@ -307,6 +307,7 @@ def run_mtp_depth_sweep(
         "adapter_ensemble_epsilon": adapter_ensemble_epsilon,
         "adapter_ensemble_min_depth": adapter_ensemble_min_depth,
         "mtp_topk_reranker": mtp_topk_reranker,
+        "speculation_mode": "mtp",
     }
 
     depth_results = []

@@ -1279,7 +1279,7 @@ def smode_env_stamp(
                 stamp["MTPLX_QSA_KV_INT8"] = (
                     "1" if kv_norm in _QSA_INT8_KV_VALUES else "auto"
                 )
-        if smode_dense_w4a8_enabled(compute_mode=compute_mode, env=source):
+        if smode_dense_w4a8_enabled(compute_mode=compute_mode, env=source) and fam != "qwen3_8":
             stamp[ENV_SMODE_DENSE_W4A8] = "1"
             stamp["MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX"] = "1"
             if not str(source.get("MTPLX_SMODE_PREFILL_W4A8_MIN_PROMPT_LEN") or "").strip():

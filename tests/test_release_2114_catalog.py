@@ -106,18 +106,20 @@ def test_app_cli_ram_matrix(row, monkeypatch):
     assert [x.replace("Qwen3.5", "Qwen 3.5") for x in offered] == expected
 
 
-def test_bonsai_bound_matches_swift_and_can_move_to_24(monkeypatch):
+def test_bonsai_bound_matches_swift_and_v3_flagship_leads_24(monkeypatch):
     import re
     from mtplx import model_catalog as catalog
     from mtplx.default_models import select_default_model
     swift = Path("apps/MTPLXApp/Sources/MTPLXAppCore/Models/MTPLXModelOption.swift").read_text()
     bound = float(re.search(r"bonsaiRecommendationMinGiB: Double = ([0-9.]+)", swift)[1])
     assert bound == catalog.BONSAI_RECOMMENDATION_MIN_GIB == 16
-    monkeypatch.setattr(catalog, "BONSAI_RECOMMENDATION_MIN_GIB", 24)
-    # Below a moved bound Bonsai follows the 9B-class picks, so MiMo (always
-    # right ahead of the Qwen 3.5 9B) is the app's first pick and the CLI
-    # default alike.
-    for ram, winner in [(16, "mimo-v26-qwen-9b-optimized-speed"), (18, "mimo-v26-qwen-9b-optimized-speed"), (24, "bonsai-2-27b-optimized-speed")]:
+    # In V3, 9B leads 16-18 GB and Inkling 2 Mini Bare Speed leads 24 GB, while
+    # Bonsai remains discoverable on every modern 16-24 GB tier.
+    for ram, winner in [
+        (16, "mimo-v26-qwen-9b-optimized-speed"),
+        (18, "mimo-v26-qwen-9b-optimized-speed"),
+        (24, "inkling2-mini-bare-speed"),
+    ]:
         offered = catalog.recommended_catalog_ids(memory_gib=ram, chip_tier="modern")
         assert offered[0] == winner
         assert "bonsai-2-27b-optimized-speed" in offered
@@ -158,9 +160,8 @@ def test_download_disk_rule_is_the_mtplx_pull_rule_in_python_and_swift(monkeypat
     hf_loader._require_download_disk_headroom(tmp_path, total_bytes=quality.size_bytes, started_size_bytes=0)
 
 @pytest.mark.parametrize("name,ram,catalog_id", [
-    ("Bonsai-3.8-27B-MTPLX-Optimized-Speed", 16, "bonsai-2-27b-optimized-speed"),
-    # 128 GiB Macs run this pack by choice; it must not be swapped for the 27B.
-    ("Qwen3.8-Flash-Next-MTPLX-Optimized-Speed", 256, "flash-next-optimized-speed"),
+    ("MiMo-V2.6-Qwen-9B-MTPLX-Optimized-Speed", 16, "mimo-v26-qwen-9b-optimized-speed"),
+    ("Qwen4-35B-A3B-MTPLX-Optimized-Quality", 256, "qwen4-35b-a3b-optimized-quality"),
 ])
 def test_default_reuses_complete_library_pack(name, ram, catalog_id, monkeypatch, tmp_path):
     from mtplx.default_models import is_verified_default_model_ref, select_default_model

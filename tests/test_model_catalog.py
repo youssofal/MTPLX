@@ -53,16 +53,21 @@ def test_catalog_has_thirty_eight_unique_entries():
 
 def test_inkling_trio_follows_each_tiers_first_pick_where_the_plan_admits_it():
     inkling = ["inkling2-mini-bare-speed", "inkling2-mini-optimized-speed", "inkling2-mini-optimized-quality"]
-    for ram in (32, 36, 40):
+    ids_32 = recommended_catalog_ids(memory_gib=32, chip_tier=MODERN_TIER)
+    assert ids_32[0] == "inkling2-mini-bare-speed"
+    assert ids_32[1] == "qwen38-27b-optimized-speed"
+    assert ids_32[2:4] == inkling[1:]
+    for ram in (36, 40):
         ids = recommended_catalog_ids(memory_gib=ram, chip_tier=MODERN_TIER)
-        assert ids[0] == "qwen38-27b-optimized-speed"
-        assert ids[1:4] == inkling
+        assert ids[0] == "qwen4-35b-a3b-bare-speed"
+        assert ids[1] == "inkling2-mini-bare-speed"
+        assert ids[2] == "qwen38-27b-optimized-speed"
     for ram in (16, 18):
         assert not set(inkling) & set(recommended_catalog_ids(memory_gib=ram, chip_tier=MODERN_TIER))
     assert set(inkling) & set(recommended_catalog_ids(memory_gib=24, chip_tier=MODERN_TIER)) == {inkling[0]}
-    for ram in (64, 128):
+    for ram in (48, 64, 128):
         ids = recommended_catalog_ids(memory_gib=ram, chip_tier=MODERN_TIER)
-        assert ids[ids.index("bonsai-2-27b-optimized-speed") + 1 :][:3] == inkling
+        assert ids[ids.index("qwen4-35b-a3b-bare-speed") + 1 :][:3] == inkling
     for ram in (32, 64):
         assert not set(inkling) & set(recommended_catalog_ids(memory_gib=ram, chip_tier=LEGACY_TIER))
     for model_id in inkling:
@@ -80,14 +85,16 @@ def test_the_24_gib_inkling_offer_is_on(monkeypatch):
     assert catalog.INKLING_TIGHT_MAC_OFFER is True
     for ram in (24, 28):
         ids = recommended_catalog_ids(memory_gib=ram, chip_tier=MODERN_TIER)
-        assert ids[1] == "inkling2-mini-bare-speed"  # directly after the tier's first pick
-        assert ids[0] == "bonsai-2-27b-optimized-speed"  # first pick unchanged
+        assert ids[0] == "inkling2-mini-bare-speed"
         assert "inkling2-mini-optimized-speed" not in ids and "inkling2-mini-optimized-quality" not in ids
+        legacy_ids = recommended_catalog_ids(memory_gib=ram, chip_tier=LEGACY_TIER)
+        assert legacy_ids[0] == "inkling2-mini-bare-speed-fp16"
     assert "inkling2-mini-bare-speed" not in recommended_catalog_ids(memory_gib=18, chip_tier=MODERN_TIER)
     assert "inkling2-mini-bare-speed" not in recommended_catalog_ids(memory_gib=24, chip_tier=LEGACY_TIER)
     monkeypatch.setattr(catalog, "INKLING_TIGHT_MAC_OFFER", False)
     for ram in (24, 28):
         assert "inkling2-mini-bare-speed" not in recommended_catalog_ids(memory_gib=ram, chip_tier=MODERN_TIER)
+        assert "inkling2-mini-bare-speed-fp16" not in recommended_catalog_ids(memory_gib=ram, chip_tier=LEGACY_TIER)
 
 def test_qwen38_fp16_siblings_mirror_their_parents():
     # Same packs, same peak; only the tier, id suffix and HF repo differ.
@@ -160,42 +167,41 @@ def test_chip_tier_for_generation():
 
 
 def test_recommended_ids_mirror_app_ram_tiers():
-    # Low-RAM tiers carry the rebuilt 4B pair (2026-07-19).
+    # Low-RAM tiers carry the rebuilt 4B pair on BOTH modern and M1/M2 legacy Macs.
     assert recommended_catalog_ids(memory_gib=8, chip_tier=MODERN_TIER) == [
         "qwen35-4b-optimized-speed",
         "qwen35-4b-optimized-quality",
     ]
     assert recommended_catalog_ids(memory_gib=8, chip_tier=LEGACY_TIER) == [
-        "qwen35-9b-optimized-speed-fp16"
-    ]
-    assert recommended_catalog_ids(memory_gib=24, chip_tier=MODERN_TIER) == [
-        "bonsai-2-27b-optimized-speed",
-        "inkling2-mini-bare-speed",
-        "mimo-v26-qwen-9b-optimized-speed",
-        "qwen35-9b-optimized-speed",
         "qwen35-4b-optimized-speed",
         "qwen35-4b-optimized-quality",
     ]
-    # Qwen 3.8 trio (2026-08-15): Optimized Speed leads every tier with at
-    # least 32 GiB, then Bare Speed, then Optimized Quality.
+    assert recommended_catalog_ids(memory_gib=24, chip_tier=MODERN_TIER) == [
+        "inkling2-mini-bare-speed",
+        "mimo-v26-qwen-9b-optimized-speed",
+        "qwen35-9b-optimized-speed",
+        "bonsai-2-27b-optimized-speed",
+        "qwen35-4b-optimized-speed",
+        "qwen35-4b-optimized-quality",
+    ]
     trio38 = [
         "qwen38-27b-optimized-speed",
         "qwen38-27b-bare-speed",
         "qwen38-27b-optimized-quality",
     ]
     trio38_fp16 = [f"{model_id}-fp16" for model_id in trio38]
-    inkling_fp16 = [
-        "inkling2-mini-bare-speed-fp16",
-        "inkling2-mini-optimized-speed-fp16",
-        "inkling2-mini-optimized-quality-fp16",
-    ]
-    assert recommended_catalog_ids(memory_gib=36, chip_tier=MODERN_TIER) == [
-        trio38[0],
+    inkling = [
         "inkling2-mini-bare-speed",
         "inkling2-mini-optimized-speed",
         "inkling2-mini-optimized-quality",
-        *trio38[1:],
+    ]
+    inkling_fp16 = [f"{model_id}-fp16" for model_id in inkling]
+    assert recommended_catalog_ids(memory_gib=36, chip_tier=MODERN_TIER) == [
         "qwen4-35b-a3b-bare-speed",
+        inkling[0],
+        trio38[0],
+        *inkling[1:],
+        *trio38[1:],
         "optimized-speed-v2",
         "optimized-speed",
         "mimo-v26-qwen-9b-optimized-speed",
@@ -207,12 +213,16 @@ def test_recommended_ids_mirror_app_ram_tiers():
         "qwen35-4b-optimized-speed",
         "qwen35-4b-optimized-quality",
     ]
-    assert recommended_catalog_ids(memory_gib=32, chip_tier=MODERN_TIER)[0] == trio38[0]
+    assert recommended_catalog_ids(memory_gib=32, chip_tier=MODERN_TIER)[:2] == [
+        inkling[0],
+        trio38[0],
+    ]
     assert recommended_catalog_ids(memory_gib=64, chip_tier=MODERN_TIER) == [
-        *trio38,
+        "qwen4-35b-a3b-optimized-quality",
         "qwen4-35b-a3b-optimized-speed",
         "qwen4-35b-a3b-bare-speed",
-        "qwen4-35b-a3b-optimized-quality",
+        *inkling,
+        *trio38,
         "optimized-speed-v2",
         "optimized-speed",
         "optimized-quality",
@@ -222,98 +232,81 @@ def test_recommended_ids_mirror_app_ram_tiers():
         "mimo-v26-qwen-9b-optimized-speed",
         "qwen35-9b-optimized-speed",
         "bonsai-2-27b-optimized-speed",
-        "inkling2-mini-bare-speed",
-        "inkling2-mini-optimized-speed",
-        "inkling2-mini-optimized-quality",
         "qwen35-4b-optimized-speed",
         "qwen35-4b-optimized-quality",
     ]
-    # Legacy (M1/M2) silicon sees the same trio as its FP16 precision
-    # siblings, same order, ahead of the 3.6 fp16 lane.
     assert recommended_catalog_ids(memory_gib=64, chip_tier=LEGACY_TIER) == [
-        *trio38_fp16,
+        "qwen4-35b-a3b-optimized-quality-fp16",
         "qwen4-35b-a3b-optimized-speed-fp16",
         "qwen4-35b-a3b-bare-speed-fp16",
-        "qwen4-35b-a3b-optimized-quality-fp16",
+        *inkling_fp16,
+        *trio38_fp16,
         "optimized-speed-fp16",
-        # Quality on legacy silicon resolves the FP16 sibling (2.0.1,
-        # 2026-07-07) so an M1/M2 quality pick gets the fp16-activation
-        # artifact the turbo vk q8 kernels were measured on.
         "optimized-quality-fp16",
         "qwen36-35b-a3b-optimized-speed-fp16",
         "qwen36-35b-a3b-optimized-balance-fp16",
         "gemma4-optimized-speed",
         "qwen35-9b-optimized-speed-fp16",
-        # The Inkling 2 Mini FP16 siblings keep the family's slot near the end (INKLING_LEGACY_OFFER).
-        *inkling_fp16,
+        "qwen35-4b-optimized-speed",
+        "qwen35-4b-optimized-quality",
     ]
-    # From 32 to 47 GiB they ride directly after the tier's first pick, as the modern trio does.
     assert recommended_catalog_ids(memory_gib=36, chip_tier=LEGACY_TIER) == [
-        trio38_fp16[0],
-        *inkling_fp16,
-        *trio38_fp16[1:],
         "qwen4-35b-a3b-bare-speed-fp16",
+        inkling_fp16[0],
+        trio38_fp16[0],
+        *inkling_fp16[1:],
+        *trio38_fp16[1:],
         "qwen35-9b-optimized-speed-fp16",
         "optimized-speed-fp16",
         "gemma4-optimized-speed",
         "qwen36-35b-a3b-optimized-speed-fp16",
         "optimized-quality-fp16",
+        "qwen35-4b-optimized-speed",
+        "qwen35-4b-optimized-quality",
     ]
     assert recommended_catalog_ids(memory_gib=64, chip_tier=INTEL_TIER) == []
-    assert recommended_catalog_ids(
-        memory_gib=None, chip_tier=MODERN_TIER
-    ) == [
-        *trio38,
+    assert recommended_catalog_ids(memory_gib=None, chip_tier=MODERN_TIER)[:6] == [
+        "qwen4-35b-a3b-optimized-quality",
         "qwen4-35b-a3b-optimized-speed",
         "qwen4-35b-a3b-bare-speed",
-        "qwen4-35b-a3b-optimized-quality",
-        "flash-next-bare-speed",
         "flash-next-optimized-speed",
         "flash-next-optimized-quality",
-        "optimized-speed-v2",
-        "optimized-speed",
-        "optimized-quality",
-        "qwen36-35b-a3b-optimized-speed",
-        "qwen36-35b-a3b-optimized-balance",
-        "gemma4-optimized-speed",
-        "mimo-v26-qwen-9b-optimized-speed",
-        "qwen35-9b-optimized-speed",
-        "bonsai-2-27b-optimized-speed",
-        "inkling2-mini-bare-speed",
-        "inkling2-mini-optimized-speed",
-        "inkling2-mini-optimized-quality",
+        "flash-next-bare-speed",
     ]
-    assert recommended_catalog_ids(
-        memory_gib=None, chip_tier=LEGACY_TIER
-    )[:3] == trio38_fp16
+    assert recommended_catalog_ids(memory_gib=None, chip_tier=LEGACY_TIER)[:3] == [
+        "qwen4-35b-a3b-optimized-quality-fp16",
+        "qwen4-35b-a3b-optimized-speed-fp16",
+        "qwen4-35b-a3b-bare-speed-fp16",
+    ]
 
 
 def test_recommended_models_filter_by_peak_memory():
-    # An 8 GiB Mac cannot hold the 9B (10 GiB peak) but holds the 4B pair.
+    # An 8 GiB Mac cannot hold the 9B (10 GiB peak) but holds the 4B pair on BOTH modern and legacy.
     assert [model.id for model in recommended_models(memory_gib=8, chip_tier=MODERN_TIER)] == [
+        "qwen35-4b-optimized-speed",
+        "qwen35-4b-optimized-quality",
+    ]
+    assert [model.id for model in recommended_models(memory_gib=8, chip_tier=LEGACY_TIER)] == [
         "qwen35-4b-optimized-speed",
         "qwen35-4b-optimized-quality",
     ]
     models = recommended_models(memory_gib=24, chip_tier=MODERN_TIER)
     assert [model.id for model in models] == [
-        "bonsai-2-27b-optimized-speed",
         "inkling2-mini-bare-speed",
         "mimo-v26-qwen-9b-optimized-speed",
         "qwen35-9b-optimized-speed",
+        "bonsai-2-27b-optimized-speed",
         "qwen35-4b-optimized-speed",
         "qwen35-4b-optimized-quality",
     ]
     default = default_catalog_model(memory_gib=64, chip_tier=MODERN_TIER)
-    assert default is not None and default.id == "qwen38-27b-optimized-speed"
-    # Legacy (M1/M2) silicon defaults to the FP16 precision sibling; a
-    # 32 GiB M1/M2 keeps it (25 GiB peak fits) while Optimized Quality
-    # (33 GiB peak) drops out until 48 GiB.
+    assert default is not None and default.id == "qwen4-35b-a3b-optimized-quality"
     legacy_default = default_catalog_model(memory_gib=32, chip_tier=LEGACY_TIER)
-    assert legacy_default is not None and legacy_default.id == "qwen38-27b-optimized-speed-fp16"
+    assert legacy_default is not None and legacy_default.id == "inkling2-mini-bare-speed-fp16"
     legacy_32 = [model.id for model in recommended_models(memory_gib=32, chip_tier=LEGACY_TIER)]
     assert legacy_32[:3] == [
-        "qwen38-27b-optimized-speed-fp16",
         "inkling2-mini-bare-speed-fp16",
+        "qwen38-27b-optimized-speed-fp16",
         "inkling2-mini-optimized-speed-fp16",
     ]
     assert "qwen38-27b-optimized-quality-fp16" not in legacy_32
@@ -583,7 +576,7 @@ def test_read_app_settings_degrades_to_none(tmp_path):
 def test_select_default_model_routes_small_macs_to_packs_that_fit(monkeypatch):
     monkeypatch.delenv("MTPLX_DEFAULT_MODEL_VARIANT", raising=False)
 
-    # 24 GiB: Bonsai leads the smaller-Mac tier.
+    # 24 GiB: Inkling 2 Mini Bare Speed leads the 24 GiB tier.
     small_modern = select_default_model(
         hardware={
             "chip": "Apple M4",
@@ -591,15 +584,14 @@ def test_select_default_model_routes_small_macs_to_packs_that_fit(monkeypatch):
             "memory_gib": 24.0,
         }
     )
-    assert small_modern.model == "Youssofal/Ternary-Bonsai-2-27B-MTPLX-Optimized-Speed"
-    assert small_modern.hf_model == "Youssofal/Ternary-Bonsai-2-27B-MTPLX-Optimized-Speed"
+    assert small_modern.model == "Youssofal/Inkling-2-Mini-MTPLX-Bare-Speed"
+    assert small_modern.hf_model == "Youssofal/Inkling-2-Mini-MTPLX-Bare-Speed"
     assert small_modern.variant == "speed"
-    assert "Bonsai 2 27B" in small_modern.reason
-    assert small_modern.display_name == "Bonsai 2 27B Optimized Speed"
+    assert "Inkling 2 Mini" in small_modern.reason
+    assert small_modern.display_name == "Inkling 2 Mini Bare Speed"
     assert small_modern.memory_gib == 24.0
 
-    # 16 GiB: the picker's smaller-Mac tier leads with Bonsai, so the CLI
-    # default matches it (the 4B pair leads only below 16 GiB).
+    # 16 GiB: MiMo V2.6 Qwen 9B leads 16-18 GiB modern Macs.
     sixteen_modern = select_default_model(
         hardware={
             "chip": "Apple M4",
@@ -607,14 +599,13 @@ def test_select_default_model_routes_small_macs_to_packs_that_fit(monkeypatch):
             "memory_gib": 16.0,
         }
     )
-    assert sixteen_modern.model == "Youssofal/Ternary-Bonsai-2-27B-MTPLX-Optimized-Speed"
-    assert "Bonsai" in sixteen_modern.reason
+    assert sixteen_modern.model == "Youssofal/MiMo-V2.6-Qwen-9B-MTPLX-Optimized-Speed"
+    assert "MiMo V2.6 Qwen 9B" in sixteen_modern.reason
     assert recommended_models(memory_gib=16.0, chip_tier=MODERN_TIER)[0].hf_model_id == (
         sixteen_modern.model
     )
 
-    # 8 GiB: the 9B's 10 GiB peak does not fit, so the 4B leads, exactly as
-    # in the picker (the 9B used to be handed to every Mac under 32 GiB).
+    # 8 GiB: the 9B's 10 GiB peak does not fit, so the 4B leads on BOTH modern and legacy.
     tiny_modern = select_default_model(
         hardware={
             "chip": "Apple M4",
@@ -641,7 +632,7 @@ def test_select_default_model_routes_small_macs_to_packs_that_fit(monkeypatch):
     assert small_legacy.display_name == "Qwen3.5 9B Optimized Speed FP16"
 
 
-def test_select_default_model_keeps_27b_with_enough_memory(monkeypatch):
+def test_select_default_model_keeps_v3_flagship_with_enough_memory(monkeypatch):
     monkeypatch.delenv("MTPLX_DEFAULT_MODEL_VARIANT", raising=False)
     monkeypatch.setenv("MTPLX_OPTIMIZED_SPEED_MODEL", "off")
 
@@ -652,11 +643,12 @@ def test_select_default_model_keeps_27b_with_enough_memory(monkeypatch):
             "memory_gib": 64.0,
         }
     )
-    assert selection.model == DEFAULT_HF_MODEL_ID
+    assert selection.model == "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality"
+    assert selection.display_name == "Qwen 4 35B-A3B Optimized Quality"
     assert "9B" not in selection.reason
 
 
-def test_select_default_model_uses_public_v2_without_local_qwen38(monkeypatch):
+def test_select_default_model_uses_v3_tiers_at_32_and_36(monkeypatch):
     monkeypatch.delenv("MTPLX_DEFAULT_MODEL_VARIANT", raising=False)
     monkeypatch.setenv("MTPLX_OPTIMIZED_SPEED_MODEL", "off")
 
@@ -667,8 +659,8 @@ def test_select_default_model_uses_public_v2_without_local_qwen38(monkeypatch):
     at_32 = select_default_model(hardware={**base_hardware, "memory_gib": 32.0})
     at_36 = select_default_model(hardware={**base_hardware, "memory_gib": 36.0})
 
-    assert at_32.model == DEFAULT_HF_MODEL_ID
-    assert at_36.model == DEFAULT_HF_MODEL_ID
+    assert at_32.model == "Youssofal/Inkling-2-Mini-MTPLX-Bare-Speed"
+    assert at_36.model == "Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed"
 
 
 def test_select_default_model_without_memory_keeps_generation_policy(monkeypatch):

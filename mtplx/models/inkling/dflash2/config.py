@@ -135,13 +135,14 @@ def dflash2_load_requested(
 ) -> tuple[bool, str]:
     """Return ``(should_discover, reason)`` for Inkling load-time DFlash2 discovery.
 
-    Default lossless launches (``speculation=auto``, lossless compute mode,
-    ``MTPLX_INKLING_DFLASH2`` unset or ``auto``) stay on bundled DSpark
-    (``mtp.safetensors``) without importing, allocating, or warming DFlash2.
-    Ambient/pack-supplied ``MTPLX_SPECULATION_MODE=block-drafter`` is ignored
-    under lossless mode unless S-Mode is active or the operator explicitly
-    opted in (via ``speculation_mode="block-drafter"``, CLI ``--speculation
-    block-drafter``, or ``MTPLX_INKLING_DFLASH2=1``).
+    On M5+ tensor-unit Macs with >= 48 GiB effective RAM, default lossless
+    launches (``speculation=auto``, ``MTPLX_INKLING_DFLASH2`` unset/``auto``)
+    discover DFlash2 automatically and fall back cleanly to bundled DSpark
+    when weights are absent/offline. Smaller (< 48 GiB) and M1-M4 Macs stay
+    on DSpark in default lossless unless explicitly opted in. Explicit
+    ``--speculation mtp``/``off`` or ``MTPLX_INKLING_DFLASH2=off`` always
+    selects DSpark; ambient/pack-supplied ``MTPLX_SPECULATION_MODE=block-drafter``
+    without ``MTPLX_SPECULATION_MODE_EXPLICIT`` remains rejected under lossless.
     """
     env_mode = dflash2_mode(default="auto")
     if env_mode == "off":
@@ -179,6 +180,14 @@ def dflash2_load_requested(
 
     if smode_active:
         return True, "s_mode"
+
+    try:
+        from mtplx.nax_detect import lossless_default_dflash2_eligible
+
+        if lossless_default_dflash2_eligible("inkling2_loop"):
+            return True, "lossless_default_dflash2"
+    except Exception:
+        pass
 
     return False, "lossless_default"
 

@@ -904,8 +904,9 @@ def _add_v3_runtime_knob_args(target: argparse._ActionsContainer) -> None:
         choices=SPECULATION_MODE_CHOICES,
         default="auto",
         help=(
-            "Speculative decoding mode: auto (default: native MTP on lossless; "
-            "block-drafter only with --s-mode), mtp, block-drafter, or off "
+            "Speculative decoding mode: auto (default: exact DFlash2 block-drafter "
+            "on supported MoE flagships on M5 >=48 GB and under --s-mode; native "
+            "MTP elsewhere), mtp, block-drafter, or off "
             "(maps to MTPLX_SPECULATION_MODE)."
         ),
     )
@@ -1601,9 +1602,32 @@ def _build_cli_runtime_receipt_fields(
     attn_norm = normalize_attention_quant(attention_quant)
     ngram_norm = normalize_ngram_table_mode(ngram_table)
     kv_norm = str(paged_kv_quantization or "off")
+    resolved_spec_active = spec_norm
+    if spec_norm == "auto" and mode == ComputeMode.LOSSLESS:
+        resolved_spec_active = "mtp"
+        try:
+            from pathlib import Path as _Path
+            from .model_updates import _detect_optional_drafter_family, optional_drafter_status
+            from .nax_detect import lossless_default_dflash2_eligible
+
+            model_str = str(model or "").strip()
+            model_path = _Path(model_str).expanduser() if model_str else _Path(".")
+            fam = _detect_optional_drafter_family(
+                model_path if model_path.is_dir() else _Path("."),
+                repo_id=model_str if "/" in model_str else None,
+            )
+            if fam in {"qwen4_moe", "inkling2_loop"} and lossless_default_dflash2_eligible(fam):
+                if model_path.is_dir():
+                    d_status = optional_drafter_status(model_path, check_hf_cache=True)
+                    if d_status and d_status.get("installed"):
+                        resolved_spec_active = "block-drafter"
+                else:
+                    resolved_spec_active = "block-drafter"
+        except Exception:
+            resolved_spec_active = "mtp"
     smode_rt = default_smode_runtime(
         mode,
-        speculation_active=("mtp" if spec_norm == "auto" and mode == ComputeMode.LOSSLESS else spec_norm),
+        speculation_active=resolved_spec_active,
         attention_quant_active=("exact" if attn_norm == "auto" and mode == ComputeMode.LOSSLESS else attn_norm),
         kv_quant_active=kv_norm,
         ngram_table_active=ngram_norm,
@@ -3982,6 +4006,7 @@ def build_parser() -> argparse.ArgumentParser:
         ask_p,
         max_help="Compatibility alias for --fan-mode max for this run",
     )
+    _add_v3_runtime_knob_args(ask_p)
     _add_compute_mode_args(ask_p, advanced=False, include_compare=True)
     ask_p.set_defaults(func=cmd_run_public)
 
@@ -5087,6 +5112,11 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     pull_p.add_argument(
+        "--no-drafter",
+        action="store_true",
+        help="Skip automatic best-effort download of the optional block drafter",
+    )
+    pull_p.add_argument(
         "--json", action="store_true", help="Emit machine-readable JSON"
     )
     pull_p.add_argument(
@@ -5246,6 +5276,7 @@ def build_parser() -> argparse.ArgumentParser:
         run_p,
         max_help="Compatibility alias for --fan-mode max for this run",
     )
+    _add_v3_runtime_knob_args(run_p)
     _add_compute_mode_args(run_p, advanced=False, include_compare=True)
     run_p.add_argument(
         "--dry-run",
@@ -5314,6 +5345,7 @@ def build_parser() -> argparse.ArgumentParser:
         chat_p,
         max_help="Compatibility alias for --fan-mode max for this run",
     )
+    _add_v3_runtime_knob_args(chat_p)
     _add_compute_mode_args(chat_p, advanced=False, include_compare=True)
     chat_p.set_defaults(func=cmd_chat_public)
 
@@ -6172,6 +6204,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     bench_p.add_argument("--adaptive", action="store_true")
+    _add_v3_runtime_knob_args(bench_p)
     _add_compute_mode_args(bench_p, advanced=False, include_compare=True)
     bench_p.set_defaults(func=_cmd_bench)
 

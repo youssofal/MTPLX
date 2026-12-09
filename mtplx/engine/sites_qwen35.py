@@ -187,6 +187,7 @@ def verify_site(runtime: Any, *, dense: bool = False) -> ReplaySite:
         names=sites.named_model_arrays,
         output_names=_output_name,
         split=_dense_submission_size(runtime.model) if dense else None,
+        settle_copies=True,
     )
 
 

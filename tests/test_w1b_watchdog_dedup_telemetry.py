@@ -465,6 +465,44 @@ def test_metrics_envelope_and_record_metrics_block_drafter_and_lossless_false(tm
     assert env["smode_runtime"]["active_block_width"] == 4
     assert env["smode_runtime"]["last_verify_width_counts"] == {"4": 140, "8": 60}
 
+    # Companion check: Lossless + block-drafter MUST preserve lossless=True (never False!).
+    state_lossless = _fake_state()
+    state_lossless.compute_mode = ComputeMode.LOSSLESS
+    state_lossless.precision_fields = {"precision": "quality", "lossless": True}
+    state_lossless.block_drafter_active = True
+    partial_lossless = srv._partial_stream_engine_fields(
+        state_lossless, response_id="req-lossless-bd", request_observability={}
+    )
+    assert partial_lossless["compute_mode"] == "lossless"
+    assert partial_lossless["generation_mode"] == "block-drafter"
+    assert partial_lossless["lossless"] is True
+    env_lossless = srv._metrics_envelope(
+        stats=stats,
+        prompt_tokens=40,
+        completion_tokens=500,
+        request_elapsed_s=2.6,
+        token_times=[1.0, 3.5],
+        request_started_s=0.9,
+        lock_wait_time_s=0.0,
+        session_id="s2",
+        session_cache_hit=False,
+        cache_miss_reason=None,
+        session_restore_mode="cold",
+        mtp_depth=2,
+        generation_limits={},
+        state=state_lossless,
+    )
+    assert env_lossless["generation_mode"] == "block-drafter"
+    assert env_lossless.get("lossless", True) is True
+    env_lossless["request_id"] = "chatcmpl-lossless-bd-check"
+    srv._record_request_metrics(state_lossless, dict(env_lossless))
+    rows_after_lossless = [
+        json.loads(line) for line in log_path.read_text(encoding="utf-8").strip().splitlines()
+    ]
+    assert rows_after_lossless[-1]["generation_mode"] == "block-drafter"
+    assert rows_after_lossless[-1]["lossless"] is True
+    log_path.unlink()
+
     env["request_id"] = "chatcmpl-smode-lossless-check"
     srv._record_request_metrics(state, dict(env))
     row = json.loads(log_path.read_text(encoding="utf-8").strip().splitlines()[0])

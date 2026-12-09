@@ -147,10 +147,8 @@ def test_the_checkpoint_inspection_never_yields_the_mimo_family():
 
 @pytest.mark.parametrize("memory_gib,expected", [
     (15.9, TINY),
-    (16, [BONSAI, MIMO, NINE, *TINY]),
-    # From 24 GiB Inkling 2 Mini Bare Speed rides directly after the tier's first pick
-    # (INKLING_TIGHT_MAC_OFFER, on since 1282d177).
-    (24, [BONSAI, "inkling2-mini-bare-speed", MIMO, NINE, *TINY]),
+    (16, [MIMO, NINE, BONSAI, *TINY]),
+    (24, ["inkling2-mini-bare-speed", MIMO, NINE, BONSAI, *TINY]),
 ])
 def test_small_modern_tiers(memory_gib, expected):
     assert recommended_catalog_ids(memory_gib=memory_gib, chip_tier=MODERN_TIER) == expected
@@ -164,8 +162,9 @@ def test_mimo_rides_immediately_ahead_of_the_9b_on_every_modern_tier(memory_gib)
     assert raw.index(MIMO) + 1 == raw.index(NINE)
     visible = [m.id for m in recommended_models(memory_gib=memory_gib, chip_tier=MODERN_TIER)]
     assert visible.index(MIMO) + 1 == visible.index(NINE)
-    # Never the first pick: Bonsai, the Qwen 3.8 trio or Flash-Next leads.
-    assert raw[0] != MIMO
+    # Leads 16-18 GB modern tiers; larger tiers lead with Inkling or Qwen4-35B.
+    if memory_gib is None or memory_gib >= 24:
+        assert raw[0] != MIMO
 
 
 @pytest.mark.parametrize("memory_gib", [8, 15.9, 16, 24, 32, 48, 64, 96, 128, 256, None])
@@ -175,10 +174,13 @@ def test_the_legacy_tier_never_lists_mimo(memory_gib):
 
 @pytest.mark.parametrize("memory_gib,expected", [
     (12.0, "qwen35-4b-optimized-speed"),
-    (16.0, BONSAI),
-    (24.0, BONSAI),
-    (32.0, "qwen38-27b-optimized-speed"),
-    (256.0, "flash-next-optimized-speed"),
+    (16.0, MIMO),
+    (24.0, "inkling2-mini-bare-speed"),
+    (32.0, "inkling2-mini-bare-speed"),
+    (36.0, "qwen4-35b-a3b-bare-speed"),
+    (48.0, "qwen4-35b-a3b-optimized-speed"),
+    (64.0, "qwen4-35b-a3b-optimized-quality"),
+    (256.0, "qwen4-35b-a3b-optimized-quality"),
     (None, "qwen35-4b-optimized-speed"),
 ])
 def test_no_default_model_changes(memory_gib, expected, monkeypatch):

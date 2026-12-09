@@ -34,9 +34,22 @@ import os
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 GIB = 1024**3
+
+# DFlash2 / block drafter resident pricing (weights + ring KV + workspace).
+BLOCK_DRAFTER_RING_KV_BYTES = 64 * 1024 * 1024
+BLOCK_DRAFTER_DEFAULT_BYTES_BY_FAMILY: dict[str, int] = {
+    "qwen4_moe": int(0.85 * GIB),
+    "qwen4_moe_text": int(0.85 * GIB),
+    "inkling2_loop": int(1.0 * GIB),
+    "inkling2": int(1.0 * GIB),
+    "inkling": int(1.0 * GIB),
+    "qwen3_8": int(1.25 * GIB),
+}
+DEFAULT_BLOCK_DRAFTER_BYTES = int(0.85 * GIB)
 
 
 def parse_memory_limit_bytes(raw: str | None) -> int | None:
@@ -817,6 +830,61 @@ def coarse_draft_vocab_bytes_from_config(
     return vocab * (packed_row + meta_row)
 
 
+def effective_planning_ram_bytes(
+    *,
+    total_ram_bytes: int | None = None,
+    memory_budget_bytes: int | None = None,
+) -> int | None:
+    """Host total RAM clamped by ``MTPLX_MEMORY_BUDGET`` (or explicit ``memory_budget_bytes``)."""
+    total = detect_total_ram_bytes() if total_ram_bytes is None else int(total_ram_bytes)
+    budget = (
+        parse_memory_limit_bytes(os.environ.get("MTPLX_MEMORY_BUDGET"))
+        if memory_budget_bytes is None
+        else (int(memory_budget_bytes) if int(memory_budget_bytes) > 0 else None)
+    )
+    if total is None or total <= 0:
+        return budget if (budget is not None and budget > 0) else None
+    if budget is not None and budget > 0:
+        return min(total, budget)
+    return total
+
+
+def block_drafter_memory_bytes(
+    config: dict | None = None,
+    *,
+    drafter_path: str | os.PathLike[str] | None = None,
+    loaded_weights_bytes: int | None = None,
+    active: bool = True,
+    ring_kv_bytes: int = BLOCK_DRAFTER_RING_KV_BYTES,
+) -> int:
+    """Resident bytes for an active DFlash2 / block drafter (weights + ring KV).
+
+    Returns 0 when ``active`` is False. Uses ``loaded_weights_bytes`` when
+    provided, otherwise measures ``*.safetensors`` files under ``drafter_path``,
+    falling back to per-family defaults (~0.85 GiB for Qwen4-35B, ~1.0 GiB for
+    Inkling 2 Mini, ~1.25 GiB for Qwen3.8-27B).
+    """
+    if not active:
+        return 0
+    ring = max(0, int(ring_kv_bytes))
+    if loaded_weights_bytes is not None and int(loaded_weights_bytes) > 0:
+        return int(loaded_weights_bytes) + ring
+    if drafter_path is not None:
+        try:
+            root = Path(drafter_path).expanduser()
+            if root.is_dir():
+                total = 0
+                for shard in root.glob("*.safetensors"):
+                    if shard.is_file():
+                        total += int(shard.stat().st_size)
+                if total > 0:
+                    return total + ring
+        except OSError:
+            pass
+    mt = _model_type_from_config(config)
+    return BLOCK_DRAFTER_DEFAULT_BYTES_BY_FAMILY.get(mt, DEFAULT_BLOCK_DRAFTER_BYTES)
+
+
 def os_headroom_floor_bytes(
     total_ram_bytes: int, *, headless_max: bool = False
 ) -> int:
@@ -1322,6 +1390,7 @@ class MemoryPlan:
     kv_mode: str = field(default="lossless", kw_only=True)
     lanes: int = field(default=1, kw_only=True)
     coarse_draft_vocab_bytes: int = field(default=0, kw_only=True)
+    block_drafter_bytes: int = field(default=0, kw_only=True)
     gdn_undo_snapshot_bytes: int = field(default=0, kw_only=True)
     os_headroom_bytes: int = field(default=0, kw_only=True)
     notes: tuple[str, ...] = field(default_factory=tuple)
@@ -1355,6 +1424,8 @@ class MemoryPlan:
             "mtp_history_bytes_per_token": int(self.mtp_history_bytes_per_token),
             **({"coarse_draft_vocab_bytes": int(self.coarse_draft_vocab_bytes)}
                if self.coarse_draft_vocab_bytes else {}),
+            **({"block_drafter_bytes": int(self.block_drafter_bytes)}
+               if self.block_drafter_bytes else {}),
             **({"gdn_undo_snapshot_bytes": int(self.gdn_undo_snapshot_bytes)}
                if self.gdn_undo_snapshot_bytes else {}),
             "os_headroom_bytes": int(self.os_headroom_bytes),
@@ -1409,6 +1480,7 @@ def plan_memory(
     wired_limit_bytes: int | None = None,
     lanes: int = 1,
     coarse_draft_vocab_bytes: int = 0,
+    block_drafter_bytes: int = 0,
     gdn_undo_snapshot_bytes: int = 0,
     include_mtp_history_in_fit: bool = False,
     enforce_os_headroom_floor: bool = False,
@@ -1474,6 +1546,7 @@ def plan_memory(
     kv_effective = max(1, int(kv_per_token * factor))
     n_lanes = max(1, int(lanes))
     coarse_vocab = max(0, int(coarse_draft_vocab_bytes))
+    block_drafter = max(0, int(block_drafter_bytes))
     gdn_undo = max(0, int(gdn_undo_snapshot_bytes))
 
     total_ram = int(total_ram_bytes)
@@ -1553,7 +1626,7 @@ def plan_memory(
     per_slot_committed_pt = kv_effective + aux_pt + mtp_fit_pt
     per_token = n_lanes * per_slot_committed_pt + transient_pt + kv_copy_pt
     fixed_cache = max(0, int(fixed_cache_bytes))
-    shared_resident = weights + coarse_vocab
+    shared_resident = weights + coarse_vocab + block_drafter
     per_slot_fixed_total = n_lanes * (fixed_cache + gdn_undo)
     kv_budget = (
         usable
@@ -1755,6 +1828,7 @@ def plan_memory(
         kv_mode=resolved_kv_mode,
         lanes=n_lanes,
         coarse_draft_vocab_bytes=coarse_vocab,
+        block_drafter_bytes=block_drafter,
         gdn_undo_snapshot_bytes=gdn_undo,
         os_headroom_bytes=os_headroom,
         model_fits=model_fits,
@@ -1836,6 +1910,7 @@ def bank_dynamic_ceiling(
     ceiling = (
         plan.usable_bytes
         - plan.model_weights_bytes
+        - int(getattr(plan, "block_drafter_bytes", 0))
         - reserve
         - max(0, int(working_set_bytes))
     )
@@ -1943,6 +2018,7 @@ class ModelMemoryProfile:
     sparse_crossover_tokens: int | None = None
     kv_bytes_per_token_override: int | None = None
     fixed_cache_bytes_override: int | None = None
+    block_drafter_bytes: int = 0
 
 
 def _profile_to_config_and_meta(
@@ -1992,6 +2068,7 @@ def _profile_to_config_and_meta(
             "sparse_crossover_tokens": model_profile.sparse_crossover_tokens,
             "kv_bytes_per_token_override": model_profile.kv_bytes_per_token_override,
             "fixed_cache_bytes_override": model_profile.fixed_cache_bytes_override,
+            "block_drafter_bytes": max(0, int(model_profile.block_drafter_bytes)),
         }
         return dict(model_profile.config), weights, meta
 
@@ -2063,6 +2140,7 @@ def _profile_to_config_and_meta(
             "sparse_crossover_tokens": profile_dict.get("sparse_crossover_tokens"),
             "kv_bytes_per_token_override": profile_dict.get("kv_bytes_per_token_override"),
             "fixed_cache_bytes_override": profile_dict.get("fixed_cache_bytes_override"),
+            "block_drafter_bytes": max(0, int(profile_dict.get("block_drafter_bytes") or 0)),
         }
         return profile_dict, weights, meta
 
@@ -2141,6 +2219,7 @@ def _profile_to_config_and_meta(
             "sparse_crossover_tokens": None,
             "kv_bytes_per_token_override": None,
             "fixed_cache_bytes_override": None,
+            "block_drafter_bytes": max(0, int(getattr(model_profile, "block_drafter_bytes", 0) or 0)),
         }
         return cfg, weights, meta
 
@@ -2198,6 +2277,7 @@ class UnifiedAdmissionBudget:
     pre_reserved_pages: int
     cow_tail_pages: int
     is_qsa: bool
+    block_drafter_bytes: int = field(default=0, kw_only=True)
 
     @property
     def committed_aux_bytes(self) -> int:
@@ -2212,6 +2292,7 @@ class UnifiedAdmissionBudget:
         return (
             self.resident_weights_bytes
             + self.coarse_draft_vocab_bytes
+            + self.block_drafter_bytes
             + self.committed_kv_bytes
             + self.committed_aux_bytes
             + self.gdn_undo_snapshot_bytes
@@ -2268,6 +2349,8 @@ class UnifiedAdmissionBudget:
             "profile_digest": self.profile_digest,
             "resident_weights_bytes": self.resident_weights_bytes,
             "coarse_draft_vocab_bytes": self.coarse_draft_vocab_bytes,
+            **({"block_drafter_bytes": self.block_drafter_bytes}
+               if self.block_drafter_bytes else {}),
             "committed_kv_bytes": self.committed_kv_bytes,
             "committed_gdn_bytes": self.committed_gdn_bytes,
             "committed_qsa_aux_bytes": self.committed_qsa_aux_bytes,
@@ -2307,6 +2390,7 @@ def plan_unified_admission(
     include_gdn_undo_snapshot: bool | None = None,
     fused_qsa_sparse_flash: bool | None = None,
     sparse_crossover_tokens: int | None = None,
+    block_drafter_bytes: int | None = None,
 ) -> UnifiedAdmissionBudget:
     """Compute one unified physical byte budget for startup, admission, and lanes."""
     config, weights, meta = _profile_to_config_and_meta(
@@ -2439,9 +2523,19 @@ def plan_unified_admission(
     total_undo = n_lanes * per_slot_gdn_undo
     total_cow = n_lanes * per_slot_cow
 
+    resolved_bd_bytes = max(
+        0,
+        int(
+            meta.get("block_drafter_bytes", 0)
+            if block_drafter_bytes is None
+            else block_drafter_bytes
+        ),
+    )
+
     projected_peak = (
         weights
         + coarse_vocab_bytes
+        + resolved_bd_bytes
         + total_kv
         + total_gdn
         + total_qsa
@@ -2495,6 +2589,7 @@ def plan_unified_admission(
         pre_reserved_pages=pre_reserved_pages,
         cow_tail_pages=cow_pages,
         is_qsa=is_qsa,
+        block_drafter_bytes=resolved_bd_bytes,
     )
 
 

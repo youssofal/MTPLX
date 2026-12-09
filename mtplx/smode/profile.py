@@ -1246,11 +1246,23 @@ def _strip_cpp_comments(source: str) -> str:
     return re.sub(r"//[^\n]*", "", no_block)
 
 
+def _effective_force_simd(force_simd: bool) -> bool:
+    """Force the portable SIMD branch whenever tensor units are unavailable."""
+    if force_simd:
+        return True
+    try:
+        from mtplx import nax_detect
+
+        return not nax_detect.nax_available()
+    except Exception:
+        return True
+
+
 def load_v3_common_header(*, force_simd: bool = False) -> str:
     """Read ``native/kernels/v3/mtplx_v3_common.h`` verbatim (optional SIMD override)."""
     common_path = V3_KERNEL_DIR / "mtplx_v3_common.h"
     text = common_path.read_text(encoding="utf-8")
-    if force_simd:
+    if _effective_force_simd(force_simd):
         text = text.replace(
             "#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400) && defined(__HAVE_TENSOR__)",
             "#if 0",
@@ -1314,7 +1326,9 @@ def extract_v3_metal_kernel(
             depth -= 1
             if depth == 0:
                 body = clean_src[brace_start + 1 : i]
-                common_h = load_v3_common_header(force_simd=force_simd)
+                common_h = load_v3_common_header(
+                    force_simd=_effective_force_simd(force_simd)
+                )
                 return common_h + "\n" + shader_header, body
 
     raise ValueError(f"Unbalanced braces in {shader_name}:{kernel_name}")

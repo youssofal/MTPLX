@@ -60,9 +60,11 @@ from .serve_loop import (
     BlockDraftGenerationResult,
     BlockDraftTargetAdapter,
     VerifyStepResult,
+    block_drafter_dir_has_weights,
     generate_block_draft,
     load_or_cached_block_drafter,
     resolve_block_drafter_path,
+    resolve_hf_cache_block_drafter_snapshot,
 )
 from .spec import (
     SUPPORTED_BACKBONES,
@@ -118,6 +120,8 @@ __all__ = [
     "quantize_block_drafter",
     "reduce_widened_tap",
     "resolve_block_drafter_path",
+    "resolve_hf_cache_block_drafter_snapshot",
+    "block_drafter_dir_has_weights",
     "resolve_quant_bits",
     "save_block_drafter",
     "spec_from_config",

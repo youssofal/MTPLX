@@ -89,6 +89,7 @@ class OptionalDrafterSpec:
     target_subdir: str  # "drafter" | "block_drafter"
     approx_bytes: int | None = None
     revision: str | None = None
+    default_in_lossless: bool = False
 
 
 _OPTIONAL_DRAFTER_REGISTRY: dict[str, OptionalDrafterSpec] = {
@@ -98,13 +99,23 @@ _OPTIONAL_DRAFTER_REGISTRY: dict[str, OptionalDrafterSpec] = {
         repo_id="incoai/Inkling-2-Mini-DFlash2",
         target_subdir="drafter",
         approx_bytes=989_975_616,
+        default_in_lossless=True,
     ),
     "qwen4_moe": OptionalDrafterSpec(
         family="qwen4_moe",
         kind="block_drafter",
-        repo_id=None,
+        repo_id="RadixArk/Qwen4-35B-A3B-Dflash2",
         target_subdir="block_drafter",
-        approx_bytes=None,
+        approx_bytes=790_333_844,
+        default_in_lossless=True,
+    ),
+    "qwen3_8": OptionalDrafterSpec(
+        family="qwen3_8",
+        kind="block_drafter",
+        repo_id="incoai/Qwen3.8-27B-DFlash2",
+        target_subdir="block_drafter",
+        approx_bytes=3_849_113_004,
+        default_in_lossless=False,
     ),
 }
 
@@ -135,14 +146,27 @@ def _detect_optional_drafter_family(
     for cand in candidates:
         if cand in {"inkling2_loop", "inkling2"}:
             return "inkling2_loop"
-        if cand in {"qwen4_moe", "qwen4_35b_a3b"}:
+        if cand in {"qwen4_moe", "qwen4_moe_text", "qwen4_35b_a3b"}:
             return "qwen4_moe"
-    if repo_id:
-        lower = repo_id.lower()
+        if cand in {"qwen3_8", "qwen3_8_27b"}:
+            return "qwen3_8"
+    if isinstance(config, dict):
+        text_cfg = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+        mt_norm = _normalize(text_cfg.get("model_type") or config.get("model_type"))
+        n_layers = text_cfg.get("num_hidden_layers") or config.get("num_hidden_layers")
+        n_mtp = text_cfg.get("mtp_num_hidden_layers") or config.get("mtp_num_hidden_layers")
+        if mt_norm in {"qwen3_5", "qwen3_5_text"} and n_layers == 64 and int(n_mtp or 0) >= 1:
+            return "qwen3_8"
+    for name_hint in (repo_id, pack_dir.name if pack_dir else None):
+        if not name_hint:
+            continue
+        lower = str(name_hint).lower()
         if "inkling-2-mini" in lower or "inkling2" in lower:
             return "inkling2_loop"
         if "qwen4-35b-a3b" in lower:
             return "qwen4_moe"
+        if "qwen3.8-27b" in lower or "qwen38-27b" in lower:
+            return "qwen3_8"
     return None
 
 
@@ -233,18 +257,30 @@ def optional_drafter_status(
     config_only = bool(has_config and not has_weights)
     in_dir_installed = bool(has_config and has_weights)
     hf_cache_path: Path | None = None
-    if not in_dir_installed and check_hf_cache and kind == "dflash2" and drafter_repo:
-        try:
-            from mtplx.models.inkling.dflash2.config import (
-                dflash2_dir_has_weights,
-                resolve_hf_cache_snapshot,
-            )
+    if not in_dir_installed and check_hf_cache and kind in {"dflash2", "block_drafter"} and drafter_repo:
+        if kind == "dflash2":
+            try:
+                from mtplx.models.inkling.dflash2.config import (
+                    dflash2_dir_has_weights,
+                    resolve_hf_cache_snapshot,
+                )
 
-            snap = resolve_hf_cache_snapshot(repo_id=drafter_repo)
-            if snap is not None and dflash2_dir_has_weights(snap):
-                hf_cache_path = snap
-        except Exception:
-            hf_cache_path = None
+                snap = resolve_hf_cache_snapshot(repo_id=drafter_repo)
+                if snap is not None and dflash2_dir_has_weights(snap):
+                    hf_cache_path = snap
+            except Exception:
+                hf_cache_path = None
+        else:
+            try:
+                from mtplx.block_draft.serve_loop import (
+                    resolve_hf_cache_block_drafter_snapshot,
+                )
+
+                snap = resolve_hf_cache_block_drafter_snapshot(repo_id=drafter_repo)
+                if snap is not None and _dir_has_nonzero_safetensors(snap):
+                    hf_cache_path = snap
+            except Exception:
+                hf_cache_path = None
 
     installed = bool(in_dir_installed or hf_cache_path is not None)
     location = (
@@ -261,6 +297,12 @@ def optional_drafter_status(
         "repo_id": drafter_repo,
         "target_subdir": target_subdir,
         "approx_bytes": approx_bytes,
+        "default_in_lossless": bool(
+            override.get(
+                "default_in_lossless",
+                base_spec.default_in_lossless if base_spec else False,
+            )
+        ),
         "install_command": f"mtplx models --install-drafter {quoted_target}",
         "target_path": str(subdir_path),
         "config_only": config_only,

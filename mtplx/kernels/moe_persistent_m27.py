@@ -186,17 +186,18 @@ def agx3_or_newer() -> bool:
 
 
 def stream_weight_hint_enabled() -> bool:
-    """Return whether AGX3 non-polluting streaming weight loads are enabled.
+    """Return whether non-polluting streaming weight loads are enabled.
 
     - ``MTPLX_MOE_STREAM_HINT=0`` disables hints (kill switch for Stage 3A A/B).
     - ``MTPLX_MOE_STREAM_HINT=1`` forces hints on.
-    - Unset defaults to ``True`` on M3+ (Apple9+) and ``False`` on M1/M2.
+    - Unset defaults to ``True`` on NAX GPUs (M5+) and ``False`` on M1-M4
+      until an M3/M4 measurement receipt exists.
     """
 
     raw = os.environ.get(STREAM_HINT_ENV)
     if raw is not None and raw.strip() != "":
         return env_bool(STREAM_HINT_ENV, default=False)
-    return agx3_or_newer()
+    return nax_detect.nax_available()
 
 
 def single_pass_gu_enabled() -> bool:

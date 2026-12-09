@@ -1576,10 +1576,12 @@ def _server_runtime_env_overrides(
     if spec_mode == "off":
         overrides["MTPLX_SPECULATION_MODE"] = "off"
         overrides["MTPLX_BLOCK_DRAFTER"] = "0"
+        overrides["MTPLX_INKLING_DFLASH2"] = "off"
         overrides.pop("MTPLX_SPECULATION_MODE_EXPLICIT", None)
     elif spec_mode == "mtp":
         overrides["MTPLX_SPECULATION_MODE"] = "mtp"
         overrides["MTPLX_BLOCK_DRAFTER"] = "0"
+        overrides["MTPLX_INKLING_DFLASH2"] = "off"
         overrides.pop("MTPLX_SPECULATION_MODE_EXPLICIT", None)
     elif spec_mode == "block-drafter":
         overrides["MTPLX_SPECULATION_MODE"] = "block-drafter"
@@ -5659,6 +5661,67 @@ class ServerState:
             ),
         )
         self.v3_scheduler_hook = _load_optional_v3_scheduler_hook()
+        self.block_drafter_active = False
+        self.block_drafter_path: str | None = None
+        if self.runtime is not None and getattr(self.runtime, "dflash2", None) is not None:
+            self.block_drafter_active = True
+        elif (
+            self.runtime is not None
+            and bool(getattr(self.runtime, "mtp_enabled", False))
+            and getattr(self.runtime, "backend_id", None) != "inkling2_loop"
+            and str(getattr(args, "generation_mode", "mtp") or "mtp").strip().lower() != "ar"
+        ):
+            _spec_flag = (
+                str(getattr(args, "speculation", "auto") or "auto")
+                .strip()
+                .lower()
+                .replace("_", "-")
+            )
+            _want_eager_bd = False
+            if _spec_flag == "block-drafter":
+                _want_eager_bd = True
+            elif _spec_flag == "auto":
+                if self.compute_mode.wire_name != "lossless":
+                    _want_eager_bd = True
+                elif _model_family_for_state(self) == "qwen4_moe":
+                    try:
+                        from mtplx.nax_detect import lossless_default_dflash2_eligible
+
+                        _want_eager_bd = lossless_default_dflash2_eligible(
+                            "qwen4_moe",
+                            memory_budget_bytes=self.memory_budget_bytes,
+                        )
+                    except Exception:
+                        _want_eager_bd = False
+            if _want_eager_bd:
+                try:
+                    from mtplx.block_draft.serve_loop import (
+                        is_block_drafter_disabled_by_env,
+                        load_or_cached_block_drafter,
+                        resolve_block_drafter_path,
+                    )
+
+                    if not is_block_drafter_disabled_by_env():
+                        _bd_path = resolve_block_drafter_path(
+                            getattr(self.runtime, "model_path", None)
+                        )
+                        if _bd_path is not None:
+                            self.model_scheduler.submit_foreground(
+                                load_or_cached_block_drafter,
+                                self.runtime,
+                                _bd_path,
+                                batch_key="startup.block_drafter",
+                            ).result()
+                            self.block_drafter_active = True
+                            self.block_drafter_path = str(_bd_path)
+                            _startup_line(
+                                f"[5/6] Block drafter loaded: {_bd_path}"
+                            )
+                except Exception as _bd_exc:
+                    LOGGER.warning(
+                        "[mtplx] block drafter preload skipped (%s); falling back to native MTP",
+                        _bd_exc,
+                    )
         if self.compute_mode.wire_name != "lossless":
             _startup_line(
                 "========================================================================\n"
@@ -5958,6 +6021,23 @@ class ServerState:
                 getattr(_plan_contract, "raw", None), _plan_weights_bytes
             ),
         }
+        _plan_bd_active = bool(
+            getattr(self, "block_drafter_active", False)
+            or getattr(self.runtime, "dflash2", None) is not None
+            or getattr(self.runtime, "block_drafter", None) is not None
+        )
+        if _plan_bd_active:
+            from mtplx.memory_plan import (
+                block_drafter_memory_bytes as _plan_block_drafter_bytes,
+            )
+
+            _plan_bd_loaded = int(getattr(self.runtime, "dflash2_bytes", 0) or 0) or None
+            _plan_inputs["block_drafter_bytes"] = _plan_block_drafter_bytes(
+                _plan_model_config,
+                drafter_path=getattr(self, "block_drafter_path", None),
+                loaded_weights_bytes=_plan_bd_loaded,
+                active=True,
+            )
         if getattr(self.runtime, "backend_id", None) == "inkling2_loop":
             # Its block drafter keeps one growing KV. Each sliding visit keeps its own ring.
             draft = self.runtime.draft_footprint
@@ -21128,10 +21208,7 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> boo
     row_compute_mode = str(
         record.get("compute_mode") or _state_compute_mode_wire(state) or "lossless"
     ).strip().lower()
-    if (
-        row_compute_mode != "lossless"
-        or str(record.get("generation_mode") or "").strip().lower() == "block-drafter"
-    ):
+    if row_compute_mode != "lossless":
         record["lossless"] = False
     # Why this request re-read part of its prompt, as its prefill events said.
     rereads = getattr(getattr(state, "dashboard", None), "rereads", None)
@@ -22897,7 +22974,6 @@ def _metrics_envelope(
         envelope["request_effective_mtp_depth"] = None
         envelope["block_draft_width"] = dominant_width
         envelope["verify_width_counts"] = width_counts
-        envelope["lossless"] = False
         if int(envelope.get("drafted_tokens") or 0) == 0 and width_counts:
             drafted_total = sum(
                 max(0, int(w) - 1) * int(c) for w, c in width_counts.items()
@@ -22906,7 +22982,7 @@ def _metrics_envelope(
             envelope["rejected_drafts"] = max(
                 0, drafted_total - int(envelope.get("accepted_drafts") or 0)
             )
-    elif str(envelope.get("compute_mode") or _state_compute_mode_wire(state) or "lossless").strip().lower() != "lossless":
+    if str(envelope.get("compute_mode") or _state_compute_mode_wire(state) or "lossless").strip().lower() != "lossless":
         envelope["lossless"] = False
     return envelope
 
@@ -24421,7 +24497,7 @@ def _mtplx_apply_settings_payload(
                 and block_drafter_active
                 and str(raw).strip().lower() == "block-drafter"
             ):
-                # Dashboard echo-back of the active S-Mode block-drafter mode is a no-op.
+                # Dashboard echo-back of the active block-drafter mode is a no-op.
                 continue
             if key == "reasoning":
                 try:
@@ -32696,6 +32772,34 @@ def _build_smode_runtime_payload(
         or last_inkling_mode == "block-drafter"
         or (state is not None and getattr(state, "block_drafter_active", False))
     )
+    if (
+        not bd_loaded
+        and spec_flag == "auto"
+        and mode_wire == "lossless"
+        and runtime is not None
+        and mtp_enabled
+        and gen_mode != "ar"
+        and not dflash2_declined_load
+        and _model_family_for_state(state) == "qwen4_moe"
+    ):
+        try:
+            from mtplx.block_draft.serve_loop import (
+                is_block_drafter_disabled_by_env,
+                resolve_block_drafter_path,
+            )
+            from mtplx.nax_detect import lossless_default_dflash2_eligible
+
+            if (
+                not is_block_drafter_disabled_by_env()
+                and lossless_default_dflash2_eligible(
+                    "qwen4_moe",
+                    memory_budget_bytes=getattr(state, "memory_budget_bytes", None),
+                )
+                and resolve_block_drafter_path(getattr(runtime, "model_path", None)) is not None
+            ):
+                bd_loaded = True
+        except Exception:
+            pass
     if spec_flag == "off" or gen_mode == "ar":
         speculation_active = "off"
     elif spec_flag == "mtp":
@@ -38468,7 +38572,7 @@ def _partial_stream_engine_fields(
     precision_fields = (
         getattr(state, "precision_fields", None) if state is not None else None
     )
-    if compute_mode != "lossless" or generation_mode == "block-drafter":
+    if compute_mode != "lossless":
         lossless = False
     elif isinstance(precision_fields, Mapping) and "lossless" in precision_fields:
         lossless = bool(precision_fields["lossless"])
@@ -47338,6 +47442,7 @@ def _run_generation_steps(
                         ),
                         store_prefix_snapshot=store_prefix_snapshot,
                         compute_mode=getattr(state, "compute_mode", None),
+                        speculation_mode=getattr(state.args, "speculation", None),
                     )
                     if stream_mode:
                         # One stream of the hub: the prompt read here (the decoding
@@ -48087,6 +48192,25 @@ def _prewarm_qwen4_draft_for_state(
         or getattr(state, "block_drafter_active", False)
     ):
         return {"ran": False, "reason": "block_drafter_active"}
+    if spec_flag == "auto" and _model_family_for_state(state) == "qwen4_moe":
+        try:
+            from mtplx.block_draft.serve_loop import (
+                is_block_drafter_disabled_by_env,
+                resolve_block_drafter_path,
+            )
+            from mtplx.nax_detect import lossless_default_dflash2_eligible
+
+            if (
+                not is_block_drafter_disabled_by_env()
+                and lossless_default_dflash2_eligible(
+                    "qwen4_moe",
+                    memory_budget_bytes=getattr(state, "memory_budget_bytes", None),
+                )
+                and resolve_block_drafter_path(getattr(runtime, "model_path", None)) is not None
+            ):
+                return {"ran": False, "reason": "block_drafter_active"}
+        except Exception:
+            pass
     raw_depth = getattr(args, "depth", None)
     depth = max(1, int(2 if raw_depth is None else raw_depth))
     raw_temp = getattr(args, "temperature", None)
@@ -53605,7 +53729,7 @@ def create_app(state: ServerState) -> FastAPI:
         )
         health_lossless = (
             False
-            if (spec_active == "block-drafter" or health_compute_mode != "lossless")
+            if health_compute_mode != "lossless"
             else bool((getattr(state, "precision_fields", None) or {}).get("lossless", True))
         )
         runtime_mode = _health_runtime_mode_label(
@@ -62741,8 +62865,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=["auto", "mtp", "block-drafter", "off"],
         default="auto",
         help=(
-            "Speculative drafting lane: auto (native MTP on default lossless; "
-            "block-drafter only under --s-mode), mtp, block-drafter, or off."
+            "Speculative drafting lane: auto (exact DFlash2 block-drafter on "
+            "supported MoE flagships on M5 >=48 GB and under --s-mode; native "
+            "MTP elsewhere), mtp, block-drafter, or off."
         ),
     )
     parser.add_argument(
