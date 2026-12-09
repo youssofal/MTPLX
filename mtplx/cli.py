@@ -1312,7 +1312,9 @@ def _add_adaptive_args(
 def cmd_bench_public(args: argparse.Namespace) -> int:
     from .commands.public import cmd_bench_public as handler
 
-    return handler(args)
+    if bool(getattr(args, "compare_s_mode", False)):
+        return _run_compare_s_mode(args, handler)
+    return _invoke_with_compute_mode_env(args, handler)
 
 
 def cmd_tune_public(args: argparse.Namespace) -> int:
@@ -1420,7 +1422,9 @@ def cmd_precision_public(args: argparse.Namespace) -> int:
 def cmd_chat_public(args: argparse.Namespace) -> int:
     from .commands.public import cmd_chat_public as handler
 
-    return handler(args)
+    if bool(getattr(args, "compare_s_mode", False)):
+        return _run_compare_s_mode(args, handler)
+    return _invoke_with_compute_mode_env(args, handler)
 
 
 def _s_mode_cli_arg(value: str) -> str:
@@ -1442,6 +1446,10 @@ _S_MODE_VALUE_LITERALS = frozenset(
         "std",
         "smode",
         "s-mode",
+        "s_mode",
+        "shit-mode",
+        "shit_mode",
+        "shitmode",
         "smode_std",
         "smode_standard",
         "extreme",
@@ -1451,18 +1459,25 @@ _S_MODE_VALUE_LITERALS = frozenset(
 
 
 def _normalize_s_mode_argv(raw_args: list[str]) -> list[str]:
-    """Rewrite bare ``--s-mode`` before positional args so argparse never consumes a target/prompt."""
+    """Rewrite bare ``--s-mode`` / ``--shit-mode`` before positional args so argparse never consumes a target/prompt."""
     out: list[str] = []
     idx = 0
     total = len(raw_args)
     while idx < total:
         token = raw_args[idx]
-        if token == "--s-mode":
+        if token == "--":
+            out.extend(raw_args[idx:])
+            break
+        if token in ("--s-mode", "--shit-mode"):
             if idx + 1 < total and raw_args[idx + 1].strip().lower() in _S_MODE_VALUE_LITERALS:
                 out.append(f"--s-mode={raw_args[idx + 1]}")
                 idx += 2
                 continue
             out.append("--s-mode=smode_std")
+            idx += 1
+            continue
+        if token.startswith("--shit-mode="):
+            out.append(f"--s-mode={token[len('--shit-mode='):]}")
             idx += 1
             continue
         out.append(token)
@@ -1478,7 +1493,7 @@ def _add_compute_mode_args(
 ) -> None:
     """Register opt-in immutable S-Mode flags (OFF / lossless by default)."""
     s_mode_help = (
-        "Opt-in lossy compute mode (OFF / lossless by default). "
+        "Opt-in lossy compute mode (OFF / lossless by default; alias: --shit-mode). "
         "Pass --s-mode for S-Mode Standard or --s-mode=extreme for S-Mode Extreme. "
         "Immutable for the server lifetime."
     )
@@ -1489,6 +1504,7 @@ def _add_compute_mode_args(
         _add_advanced_argument(
             target,
             "--s-mode",
+            "--shit-mode",
             dest="s_mode",
             nargs="?",
             const="smode_std",
@@ -1500,6 +1516,7 @@ def _add_compute_mode_args(
     else:
         target.add_argument(
             "--s-mode",
+            "--shit-mode",
             dest="s_mode",
             nargs="?",
             const="smode_std",
@@ -1513,6 +1530,7 @@ def _add_compute_mode_args(
             _add_advanced_argument(
                 target,
                 "--compare-s-mode",
+                "--compare-shit-mode",
                 dest="compare_s_mode",
                 action="store_true",
                 default=False,
@@ -1521,6 +1539,7 @@ def _add_compute_mode_args(
         else:
             target.add_argument(
                 "--compare-s-mode",
+                "--compare-shit-mode",
                 dest="compare_s_mode",
                 action="store_true",
                 default=False,
@@ -2517,7 +2536,9 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     if getattr(args, "bench_action", None):
         return cmd_bench_public(args)
     if args.profile:
-        return _cmd_bench_profile(args)
+        if bool(getattr(args, "compare_s_mode", False)):
+            return _run_compare_s_mode(args, _cmd_bench_profile)
+        return _invoke_with_compute_mode_env(args, _cmd_bench_profile)
     if not (getattr(args, "_cli_flags", None) or set()):
         # A bare `mtplx bench` is someone asking what bench can do, not a
         # request to run the legacy manifest scaffold from wherever they
@@ -3961,6 +3982,7 @@ def build_parser() -> argparse.ArgumentParser:
         ask_p,
         max_help="Compatibility alias for --fan-mode max for this run",
     )
+    _add_compute_mode_args(ask_p, advanced=False, include_compare=True)
     ask_p.set_defaults(func=cmd_run_public)
 
     quickstart_server_p = sub.add_parser(
@@ -5292,6 +5314,7 @@ def build_parser() -> argparse.ArgumentParser:
         chat_p,
         max_help="Compatibility alias for --fan-mode max for this run",
     )
+    _add_compute_mode_args(chat_p, advanced=False, include_compare=True)
     chat_p.set_defaults(func=cmd_chat_public)
 
     serve_p = sub.add_parser(
@@ -6149,6 +6172,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     bench_p.add_argument("--adaptive", action="store_true")
+    _add_compute_mode_args(bench_p, advanced=False, include_compare=True)
     bench_p.set_defaults(func=_cmd_bench)
 
     qa_p = sub.add_parser("qa", help="Run MTPLX correctness gates")

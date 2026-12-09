@@ -33512,12 +33512,12 @@ def _reject_per_request_compute_mode_mutation(
     loaded_mode = parse_compute_mode(getattr(state, "compute_mode", ComputeMode.LOSSLESS))
     raw_candidates: list[tuple[str, Any]] = []
     if isinstance(request_obj, Mapping):
-        for key in ("compute_mode", "s_mode", "smode"):
+        for key in ("compute_mode", "s_mode", "smode", "shit_mode", "shitmode"):
             if key in request_obj and request_obj[key] is not None:
                 raw_candidates.append((key, request_obj[key]))
     else:
         extras = getattr(request_obj, "model_extra", None) or {}
-        for key in ("compute_mode", "s_mode", "smode"):
+        for key in ("compute_mode", "s_mode", "smode", "shit_mode", "shitmode"):
             val = getattr(request_obj, key, None)
             if val is None and isinstance(extras, Mapping):
                 val = extras.get(key)
@@ -62371,7 +62371,7 @@ def _apply_backend_server_defaults(
 
 
 def _normalize_server_s_mode_argv(raw_args: list[str]) -> list[str]:
-    """Normalize bare ``--s-mode`` identically to ``mtplx.cli`` so positional tokens are never swallowed."""
+    """Normalize bare ``--s-mode`` / ``--shit-mode`` identically to ``mtplx.cli`` so positional tokens are never swallowed."""
     accepted = frozenset(
         {
             "off",
@@ -62380,6 +62380,7 @@ def _normalize_server_s_mode_argv(raw_args: list[str]) -> list[str]:
             "no",
             "none",
             "lossless",
+            "exact",
             "on",
             "true",
             "1",
@@ -62387,8 +62388,15 @@ def _normalize_server_s_mode_argv(raw_args: list[str]) -> list[str]:
             "std",
             "standard",
             "smode",
+            "s-mode",
+            "s_mode",
+            "shit-mode",
+            "shit_mode",
+            "shitmode",
             "smode_std",
             "smode-std",
+            "smode_standard",
+            "smode-standard",
             "extreme",
             "max",
             "smode_extreme",
@@ -62400,12 +62408,19 @@ def _normalize_server_s_mode_argv(raw_args: list[str]) -> list[str]:
     total = len(raw_args)
     while idx < total:
         token = raw_args[idx]
-        if token == "--s-mode":
+        if token == "--":
+            out.extend(raw_args[idx:])
+            break
+        if token in ("--s-mode", "--shit-mode"):
             if idx + 1 < total and raw_args[idx + 1].strip().lower() in accepted:
                 out.append(f"--s-mode={raw_args[idx + 1]}")
                 idx += 2
                 continue
             out.append("--s-mode=smode_std")
+            idx += 1
+            continue
+        if token.startswith("--shit-mode="):
+            out.append(f"--s-mode={token[len('--shit-mode='):]}")
             idx += 1
             continue
         out.append(token)
@@ -62680,6 +62695,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     parser.add_argument(
         "--s-mode",
+        "--shit-mode",
         dest="s_mode",
         nargs="?",
         const="smode_std",
@@ -62687,7 +62703,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=_s_mode_cli_arg,
         metavar="{standard,extreme,off}",
         help=(
-            "Opt-in lossy compute mode (OFF / lossless by default). "
+            "Opt-in lossy compute mode (OFF / lossless by default; alias: --shit-mode). "
             "Pass --s-mode for S-Mode Standard (smode_std) or --s-mode=extreme "
             "for S-Mode Extreme (smode_extreme). Immutable for the server lifetime; "
             "changing mode requires restarting the server."

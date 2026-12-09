@@ -96,8 +96,11 @@ _NAME_TO_COMPUTE_MODE: dict[str, ComputeMode] = {
     "smode_std": ComputeMode.SMODE_STANDARD,
     "smode_standard": ComputeMode.SMODE_STANDARD,
     "standard": ComputeMode.SMODE_STANDARD,
-    "s-mode": ComputeMode.SMODE_STANDARD,
+    "std": ComputeMode.SMODE_STANDARD,
+    "s_mode": ComputeMode.SMODE_STANDARD,
     "smode": ComputeMode.SMODE_STANDARD,
+    "shit_mode": ComputeMode.SMODE_STANDARD,
+    "shitmode": ComputeMode.SMODE_STANDARD,
     "smode_extreme": ComputeMode.SMODE_EXTREME,
     "extreme": ComputeMode.SMODE_EXTREME,
 }
