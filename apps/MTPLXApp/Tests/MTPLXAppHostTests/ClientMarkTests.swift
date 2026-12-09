@@ -14,6 +14,7 @@ final class ClientMarkTests: XCTestCase {
         let artwork: [LaunchTarget: String] = [
             .claudeCode: "ClaudeMark", .codex: "ChatGPTMark",
             .openCode: "OpenCodeMark", .hermes: "HermesLogo",
+            .pi: "PiMark", .deepseekHarness: "DeepSeekMark",
         ]
         for (target, name) in artwork {
             let url = try XCTUnwrap(ClientMarkImages.artworkURL(for: target))
@@ -24,7 +25,7 @@ final class ClientMarkTests: XCTestCase {
             for size: CGFloat in [14, 16, 18, 22] {
                 let image = ClientMarkImages.templateImage(for: target, size: size)
                 XCTAssertTrue(image.isTemplate)
-                if artwork[target] != nil || target == .deepseekHarness {
+                if artwork[target] != nil {
                     XCTAssertEqual(image.size, NSSize(width: size, height: size))
                 } else {
                     XCTAssertNotNil(NSImage(systemSymbolName: target.systemImage, accessibilityDescription: nil))
