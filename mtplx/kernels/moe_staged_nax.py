@@ -205,14 +205,32 @@ def resolve_down_fused_bn(
     return MOE_FUSED_DOWN_BN
 
 
-def resolve_down_fused_use_slot(pairs: int, *, sched: Optional[str] = None) -> bool:
-    """Choose intra-TG dynamic atomic work-stealing (``True``) vs static LPT snake (``False``)."""
+def resolve_down_fused_use_slot(
+    pairs: int,
+    *,
+    sched: Optional[str] = None,
+    bn: Optional[int] = None,
+    gpu_cores: Optional[int] = None,
+    dual_die: Optional[bool] = None,
+) -> bool:
+    """Choose intra-TG dynamic atomic work-stealing (``True``) vs static LPT snake (``False``).
+
+    On dual-die / >=65-core GPUs using ``bn=8``, auto selects static LPT snake to keep
+    4K native graph verification at 100% with parity latency.
+    """
 
     mode = (os.environ.get(ENV_MOE_STAGED_NAX_DNF_SCHED, "").strip().lower() if sched is None else str(sched).strip().lower()) or "auto"
     if mode not in SUPPORTED_DNF_SCHED:
         raise ValueError(f"moe_staged_nax: unsupported down_fused sched={mode!r} (expected {SUPPORTED_DNF_SCHED})")
     if mode == "static":
         return False
+    if mode == "dynamic":
+        return int(pairs) <= DOWN_FUSED_SLOT_MAX_PAIRS
+    if bn == MOE_FUSED_DOWN_BN_DUAL_DIE:
+        is_dual = nax_detect.dual_die_gpu() if dual_die is None else bool(dual_die)
+        cores = _m27.gpu_core_count() if gpu_cores is None else int(gpu_cores)
+        if is_dual or cores >= MIN_CORES_FOR_DNF_BN8:
+            return False
     return int(pairs) <= DOWN_FUSED_SLOT_MAX_PAIRS
 
 
@@ -3583,7 +3601,7 @@ def standalone_down_fused_metal(
         column_max_rows=int(column_max_rows),
         stream_hint=bool(stream_hint),
         bn=int(bn),
-        use_slot=resolve_down_fused_use_slot(m * int(top_k), sched=sched),
+        use_slot=resolve_down_fused_use_slot(m * int(top_k), sched=sched, bn=int(bn)),
     )
     h_t = _metal_type(h_dtype)
     sc_t = _metal_type(eff_sc)
@@ -3856,7 +3874,7 @@ def moe_staged_nax_down_fused(
 
     use_st = _m27.stream_weight_hint_enabled() if stream_hint is None else bool(stream_hint)
     eff_bn = resolve_down_fused_bn(h, m, bn=bn)
-    eff_slot = resolve_down_fused_use_slot(pairs, sched=sched)
+    eff_slot = resolve_down_fused_use_slot(pairs, sched=sched, bn=eff_bn)
     sy_dtype = shared_y.dtype if shared_y is not None else None
     kern = _down_fused_kernel(
         m,

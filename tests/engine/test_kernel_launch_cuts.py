@@ -846,8 +846,11 @@ def test_split_down_projection_equals_the_shipped_one(rows, dtype, inject):
 
 
 def test_split_down_projection_keeps_the_shipped_kernel_where_it_was_not_written_for():
-    assert hc_verify_read.down_split_parts(4, 2560, 320, 6) == 0  # two passes over the matrix
-    assert hc_verify_read.down_split_parts(4, 2560, 320, 8) == 0
+    assert hc_verify_read.down_split_parts(4, 2560, 320, 1) == 0  # single-row uses GEMVKernel
+    assert hc_verify_read.down_split_parts(4, 2560, 320, 16) == 0  # width 16 uses _tiled_m16_products
+    assert hc_verify_read.down_split_parts(4, 2560, 320, 6) == 5  # multi-pass copy windows supported
+    assert hc_verify_read.down_split_parts(4, 2560, 320, 8) == 5
+    assert hc_verify_read.down_split_parts(4, 2560, 320, 9) == 5
     assert hc_verify_read.down_split_parts(4, 100, 320, 4) == 0  # a leftover chunk
     assert hc_verify_read.down_split_parts(2, 128, 64, 4) == 0  # one step: nothing to share out
     source, reason = hc_verify_read._gemv_split_template()

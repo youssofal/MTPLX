@@ -2527,6 +2527,28 @@ def _prefill_chunk_cache_cleanup(rt: MTPLXRuntime) -> float:
     if pending < every:
         return 0.0
     rt.diagnostic_counters["_prefill_chunks_since_cache_cleanup"] = 0
+    raw_every = str(
+        os.environ.get("MTPLX_PREFILL_CHUNK_CACHE_CLEANUP_EVERY") or ""
+    ).strip().lower()
+    raw_skip = str(
+        os.environ.get("MTPLX_PREFILL_SKIP_CACHE_CLEAR") or ""
+    ).strip()
+    if raw_skip or raw_every == "auto":
+        from .server.prefill_safety import should_skip_prefill_cache_clear
+
+        try:
+            active_bytes = int(mx.get_active_memory())
+            held_bytes = int(mx.get_cache_memory())
+        except Exception:
+            active_bytes, held_bytes = None, 0
+        limit_bytes = _metal_memory_limit_bytes(rt)
+        if should_skip_prefill_cache_clear(
+            engine_bytes=active_bytes,
+            limit_bytes=(limit_bytes if limit_bytes > 0 else None),
+            cache_bytes=held_bytes,
+        ):
+            _runtime_count(rt, "prefill_chunk_cache_cleanup_skips")
+            return 0.0
     started = time.perf_counter()
     try:
         mx.synchronize()
@@ -2680,6 +2702,8 @@ _DEFAULT_PREFILL_CHUNK_ROWS = 2048
 _WIDE_AUTO_PREFILL_CHUNK_ROWS = 4096
 _WIDE_AUTO_PREFILL_MIN_RAM_BYTES = 48 * 1024**3
 _WIDE_AUTO_PREFILL_MIN_HEADROOM_BYTES = 12 * 1024**3
+_DUAL_DIE_AUTO_PREFILL_CHUNK_ROWS = 8192
+_DUAL_DIE_AUTO_PREFILL_MIN_HEADROOM_BYTES = 32 * 1024**3
 _TAIL_COALESCE_MIN_CHUNK_ROWS = 2048
 _TAIL_COALESCE_MAX_RATIO = 1.25
 _TAIL_COALESCE_MAX_ROWS = 4096
@@ -2745,6 +2769,24 @@ def _auto_default_prefill_chunk_size(context_tokens: int | None = None) -> int:
         headroom -= int(ctx) * int(kv_per_tok)
     if headroom < min_headroom:
         return _DEFAULT_PREFILL_CHUNK_ROWS
+    if (
+        headroom >= _DUAL_DIE_AUTO_PREFILL_MIN_HEADROOM_BYTES
+        and not _env_truthy("MTPLX_FORCE_GPU_FAMILY_FALLBACK")
+    ):
+        from .backends.family_settings import (
+            DUAL_DIE_PREFILL_MIN_RAM_BYTES,
+            is_dual_die_high_ram_host,
+        )
+
+        if effective_ram >= DUAL_DIE_PREFILL_MIN_RAM_BYTES:
+            try:
+                from .kernels.nax_q8_matmul import gpu_core_count
+
+                cores = int(gpu_core_count())
+            except Exception:
+                cores = 0
+            if is_dual_die_high_ram_host(gpu_cores=cores, total_ram_bytes=effective_ram):
+                return _DUAL_DIE_AUTO_PREFILL_CHUNK_ROWS
     return _WIDE_AUTO_PREFILL_CHUNK_ROWS
 
 

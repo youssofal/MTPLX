@@ -644,7 +644,8 @@ def test_offline_metal31_compile_hc_verify_read() -> None:
         "device T* inject_raw [[buffer(7)]],\n"
         "uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],\n"
         "uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],\n"
-        "uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]"
+        "uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],\n"
+        "uint3 threadgroups_per_grid [[threadgroups_per_grid]]"
     )
     sig_up = (
         "const device T* mix [[buffer(0)]],\n"

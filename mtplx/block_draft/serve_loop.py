@@ -3390,7 +3390,28 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                         self.prefill_tap_rows_captured += chunk_rows_captured
                         self.prefill_tokens_completed = int(end)
                         if (chunk_idx % 4) == 0:
-                            mx.clear_cache()
+                            from ..generation import _effective_prefill_ram_bytes
+                            from ..memory_plan import usable_engine_bytes
+                            from ..server.prefill_safety import should_skip_prefill_cache_clear
+
+                            _eff_ram = _effective_prefill_ram_bytes()
+                            _limit = (
+                                min(int(usable_engine_bytes(_eff_ram)), int(_eff_ram))
+                                if _eff_ram
+                                else None
+                            )
+                            try:
+                                _active = int(mx.get_active_memory())
+                                _held = int(mx.get_cache_memory())
+                            except Exception:
+                                _active, _held = None, 0
+                            if not should_skip_prefill_cache_clear(
+                                engine_bytes=_active,
+                                limit_bytes=_limit,
+                                cache_bytes=_held,
+                                total_ram_bytes=_eff_ram,
+                            ):
+                                mx.clear_cache()
             finally:
                 if set_force_nax_env:
                     if prev_force_nax_env is None:

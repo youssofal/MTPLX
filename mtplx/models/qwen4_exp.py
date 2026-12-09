@@ -1570,7 +1570,13 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
         )
 
     def _fused_conv_norm_rows_applies(self, B, S, mask, cache) -> bool:
-        if B != 1 or S < 2 or S > 6 or mask is not None or cache is None:
+        if (
+            B != 1
+            or S < 2
+            or S > _fused_conv_norm_rows_max_s()
+            or mask is not None
+            or cache is None
+        ):
             return False
         if not _fused_conv_norm_rows_enabled() or self.training:
             return False
@@ -3718,15 +3724,20 @@ def _projection(x, weight, scales, biases, *, group_size, bits, mode):
     if current_attention_phase() == "decode_verify":
         if bits == 4:
             from mtplx.kernels.nax_verify_qmm import (
+                nax_q4_lossless_enabled,
                 nax_q4_matmul,
                 nax_q4_supported,
+                resolve_q4_nontemporal,
                 smode_nax_verify_active,
             )
 
-            if smode_nax_verify_active() and nax_q4_supported(
-                x, weight, scales, biases, group_size=group_size, bits=bits, mode=mode
+            _lossless_q4 = (not smode_nax_verify_active()) and nax_q4_lossless_enabled()
+            _q4_min_n = 2048 if (_lossless_q4 and os.environ.get("MTPLX_NAX_VERIFY_MIN_N") is None) else None
+            if (smode_nax_verify_active() or _lossless_q4) and nax_q4_supported(
+                x, weight, scales, biases, group_size=group_size, bits=bits, mode=mode, min_n=_q4_min_n
             ):
-                return nax_q4_matmul(x, weight, scales, biases, group_size=group_size)
+                _nt = resolve_q4_nontemporal(int(weight.shape[0]), int(x.shape[-1]), target_model=True)
+                return nax_q4_matmul(x, weight, scales, biases, group_size=group_size, nontemporal_w=_nt)
         elif (
             bits == 8
             and int(group_size) == 64
@@ -3780,8 +3791,10 @@ def _linear(module, x):
 
     if current_attention_phase() == "decode_verify":
         from mtplx.kernels.nax_verify_qmm import (
+            nax_q4_lossless_enabled,
             nax_q4_matmul,
             nax_q4_supported,
+            resolve_q4_nontemporal,
             smode_nax_verify_active,
             smode_verify_q4_linear,
         )
@@ -3912,7 +3925,38 @@ def _linear(module, x):
                     module.scales,
                     module.biases,
                     group_size=int(getattr(module, "group_size", 64) or 64),
+                    nontemporal_w=resolve_q4_nontemporal(
+                        int(module.weight.shape[0]), int(x.shape[-1]), target_model=True
+                    ),
                 )
+        elif (
+            nax_q4_lossless_enabled()
+            and hasattr(module, "weight")
+            and hasattr(module, "scales")
+            and not hasattr(module, "hadamard_in_signs")
+            and "bias" not in module
+            and int(getattr(module, "bits", 0) or 0) == 4
+            and nax_q4_supported(
+                x,
+                module.weight,
+                module.scales,
+                getattr(module, "biases", None),
+                group_size=int(getattr(module, "group_size", 64) or 64),
+                bits=4,
+                mode=str(getattr(module, "mode", "affine") or "affine"),
+                min_n=2048 if os.environ.get("MTPLX_NAX_VERIFY_MIN_N") is None else None,
+            )
+        ):
+            return nax_q4_matmul(
+                x,
+                module.weight,
+                module.scales,
+                module.biases,
+                group_size=int(getattr(module, "group_size", 64) or 64),
+                nontemporal_w=resolve_q4_nontemporal(
+                    int(module.weight.shape[0]), int(x.shape[-1]), target_model=True
+                ),
+            )
     if (
         isinstance(module, nn.QuantizedLinear)
         and "bias" not in module
@@ -4270,6 +4314,21 @@ def _fused_gdn_step_enabled() -> bool:
 def _fused_conv_norm_rows_enabled() -> bool:
     raw = (os.environ.get("MTPLX_FUSED_CONVNORM_VERIFY") or "0").strip().lower()
     return raw in {"1", "true", "yes", "on"}
+
+
+def _fused_conv_norm_rows_max_s() -> int:
+    """Upper verify/copy row count for fused conv+silu+l2norm (default 16).
+
+    Rounding-order lowering (Class B/C vs eager conv+silu+l2norm chain).
+    Set ``MTPLX_GDN_CONV_NORM_MAX_S=6`` for strict A/B ms/rd and KL checks.
+    """
+    raw = (os.environ.get("MTPLX_GDN_CONV_NORM_MAX_S") or "").strip()
+    if not raw:
+        return 16
+    try:
+        return max(1, min(16, int(raw)))
+    except ValueError:
+        return 16
 
 
 def _qsa_gather_enabled() -> bool:
@@ -13912,7 +13971,7 @@ class Qwen4ExpTextModel(nn.Module):
                     _deferred_combine_enabled()
                     and _is_gpu_metal_context()
                     and h.dtype in (mx.bfloat16, mx.float16)
-                    and 1 <= total_rows <= 4096
+                    and 1 <= total_rows <= 8192
                 )
                 pending = None
                 for index, (layer, c) in enumerate(zip(self.layers, cache)):

@@ -40,6 +40,26 @@ SHARED_DEFAULT = "shared default, conservative"
 # on one GPU class is that class's value: everything else keeps the engine
 # default (plan section 4A, rule 2).
 TENSOR_UNIT_GPU = "tensor_unit_gpu"
+# Dual-die high-RAM Apple Silicon (>= 65 GPU cores and >= 192 GiB effective
+# RAM, clamped by MTPLX_MEMORY_BUDGET). Keeps single-die / <= 128 GiB Macs at
+# the 4,096-row wide prefill chunk.
+DUAL_DIE_HIGH_RAM_GPU = "dual_die_high_ram_gpu"
+DUAL_DIE_PREFILL_MIN_GPU_CORES = 65
+DUAL_DIE_PREFILL_MIN_RAM_BYTES = 192 * 1024**3
+DUAL_DIE_PREFILL_WIDE_CHUNK = 8192
+
+
+def is_dual_die_high_ram_host(
+    *, gpu_cores: int | None, total_ram_bytes: int | None
+) -> bool:
+    """True when host has >= 65 GPU cores and >= 192 GiB effective RAM."""
+
+    if gpu_cores is None or total_ram_bytes is None:
+        return False
+    return (
+        int(gpu_cores) >= DUAL_DIE_PREFILL_MIN_GPU_CORES
+        and int(total_ram_bytes) >= DUAL_DIE_PREFILL_MIN_RAM_BYTES
+    )
 
 # Sources that satisfy "this family has its own receipt or says it has none".
 ACCOUNTED_SOURCES = frozenset({MEASURED, INHERITED, FAMILY_OWN, DERIVED})
@@ -871,6 +891,14 @@ def fast_lane_env_stamp(
         # head-chunked SDPA right past the 2048 dense QSA budget (794 vs 1014
         # launches, -1.34 ms at 4K) with identical sparse semantics.
         stamp["MTPLX_QSA_GATHER_MIN_CONTEXT"] = "2048"
+        if (
+            DUAL_DIE_HIGH_RAM_GPU in have
+            and "MTPLX_QWEN4_PREFILL_WIDE_CHUNK" in stamp
+        ):
+            # Dual-die high-RAM M5 (>= 65 cores, >= 192 GiB): promotes wide
+            # prefill top rung from 4096 to 8192 (+4.6% 35B, +10.3% Flash-Next);
+            # step-down rungs still retain [8192, 4096, 2048] under pressure.
+            stamp["MTPLX_QWEN4_PREFILL_WIDE_CHUNK"] = str(DUAL_DIE_PREFILL_WIDE_CHUNK)
     return stamp
 
 

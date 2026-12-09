@@ -144,6 +144,68 @@ def prefill_width_step(
     return None
 
 
+PREFILL_SKIP_CACHE_CLEAR_ENV = "MTPLX_PREFILL_SKIP_CACHE_CLEAR"
+# Law 5 floor: Macs under 192 GiB effective RAM (every 8-128 GiB tier) always
+# keep legacy per-chunk mx.clear_cache() handbacks untouched.
+PREFILL_SKIP_CACHE_CLEAR_MIN_RAM_BYTES = 192 * 1024**3
+# Require at least 32 GiB free above active + cache (or 2x the current chunk
+# reserve, whichever is larger) before skipping a pool empty.
+PREFILL_SKIP_CACHE_CLEAR_MIN_HEADROOM_BYTES = 32 * 1024**3
+# Hard safety ceiling on retained allocator pool bytes even on 512 GiB hosts
+# (also bounded by limit // 4).
+PREFILL_SKIP_CACHE_CLEAR_MAX_CACHE_BYTES = 64 * 1024**3
+_TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
+_FALSY_ENV = frozenset({"0", "false", "no", "off"})
+
+
+def should_skip_prefill_cache_clear(
+    *,
+    engine_bytes: int | None,
+    limit_bytes: int | None,
+    cache_bytes: int,
+    chunk_reserve_bytes: int = 0,
+    total_ram_bytes: int | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True when a per-chunk ``mx.clear_cache()`` can be safely skipped.
+
+    Formula (when ``MTPLX_PREFILL_SKIP_CACHE_CLEAR`` is unset or ``auto``):
+    1. ``effective_ram >= 192 GiB`` (total host RAM clamped by ``MTPLX_MEMORY_BUDGET``),
+       leaving 8-128 GiB Macs 100% on legacy cache-clearing behavior.
+    2. ``limit_bytes - (engine_bytes + cache_bytes) >= max(32 GiB, 2 * chunk_reserve_bytes)``.
+    3. ``cache_bytes <= min(64 GiB, limit_bytes // 4)`` so the allocator pool stays bounded.
+
+    Explicit ``MTPLX_PREFILL_SKIP_CACHE_CLEAR=1`` / ``0`` forces skip / clear for
+    strict A/B testing while leaving width step-downs and OOM abort guards active.
+    """
+
+    source = os.environ if env is None else env
+    raw = str(source.get(PREFILL_SKIP_CACHE_CLEAR_ENV) or "").strip().lower()
+    if raw in _TRUTHY_ENV:
+        return True
+    if raw in _FALSY_ENV:
+        return False
+    if engine_bytes is None or limit_bytes is None or int(limit_bytes) <= 0:
+        return False
+    ram = total_ram_bytes
+    if ram is None:
+        from mtplx.generation import _effective_prefill_ram_bytes
+
+        ram = _effective_prefill_ram_bytes()
+    if ram is None or int(ram) < PREFILL_SKIP_CACHE_CLEAR_MIN_RAM_BYTES:
+        return False
+    limit_i = int(limit_bytes)
+    held_i = max(0, int(cache_bytes))
+    engine_i = max(0, int(engine_bytes))
+    free_headroom = limit_i - (engine_i + held_i)
+    min_headroom = max(
+        PREFILL_SKIP_CACHE_CLEAR_MIN_HEADROOM_BYTES,
+        2 * max(0, int(chunk_reserve_bytes)),
+    )
+    max_cache = min(PREFILL_SKIP_CACHE_CLEAR_MAX_CACHE_BYTES, limit_i // 4)
+    return free_headroom >= min_headroom and held_i <= max_cache
+
+
 class PrefillWidthSteps:
     """A wide read whose chunk width is chosen again at every chunk boundary.
 
@@ -169,6 +231,7 @@ class PrefillWidthSteps:
         self._price = price
         self._prices: dict[int, int] = {}
         self._reading = reading
+        self._last_reading: tuple[int, int] | None = None
         self.guard = guard
         self.receipt: dict[str, Any] = {
             "granted_chunk_tokens": int(granted),
@@ -176,6 +239,7 @@ class PrefillWidthSteps:
             "chunks_by_width": {},
             "step_downs": [],
             "pool_empties": 0,
+            "pool_empty_skips": 0,
             "pool_emptied_bytes": 0,
             "no_rung_fits": None,
         }
@@ -194,6 +258,8 @@ class PrefillWidthSteps:
         """The width the chunk starting at ``position`` runs at."""
 
         reading = self._reading()
+        if reading is not None:
+            self._last_reading = (int(reading[0]), int(reading[1]))
         if reading is not None and self.receipt["no_rung_fits"] is None:
             engine, limit = int(reading[0]), int(reading[1])
             width = prefill_width_step(self.rungs, self.current, engine, limit, self.price)
@@ -222,7 +288,12 @@ class PrefillWidthSteps:
         return self.current
 
     def empty_pool(self) -> float:
-        """Hand the buffer pool back after a blocking eval; seconds spent."""
+        """Hand the buffer pool back after a blocking eval; seconds spent.
+
+        Uses the reading cached by ``width_before_chunk`` (never consumes an
+        extra reading) to skip redundant ``mx.clear_cache()`` calls on >=192 GiB
+        hosts with abundant headroom while keeping 8-128 GiB Macs unchanged.
+        """
 
         import time
 
@@ -230,6 +301,16 @@ class PrefillWidthSteps:
 
         started = time.perf_counter()
         held = int(mx.get_cache_memory())
+        last = self._last_reading
+        reserve = self.price(self.current) if last is not None else 0
+        if should_skip_prefill_cache_clear(
+            engine_bytes=(last[0] if last is not None else None),
+            limit_bytes=(last[1] if last is not None else None),
+            cache_bytes=held,
+            chunk_reserve_bytes=reserve,
+        ):
+            self.receipt["pool_empty_skips"] += 1
+            return time.perf_counter() - started
         mx.clear_cache()
         self.receipt["pool_empties"] += 1
         self.receipt["pool_emptied_bytes"] += max(0, held - int(mx.get_cache_memory()))

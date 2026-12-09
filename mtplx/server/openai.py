@@ -1735,13 +1735,19 @@ def _served_prefill_chunk_auto(args: argparse.Namespace, runtime: Any = None) ->
 def _served_family_env_stamp(args: argparse.Namespace) -> dict[str, str]:
     try:
         from mtplx.backends.family_settings import (
+            DUAL_DIE_HIGH_RAM_GPU,
             TENSOR_UNIT_GPU,
             fast_lane_env_stamp,
             smode_env_stamp,
         )
 
         family = _served_model_family(args)
-        capabilities = (TENSOR_UNIT_GPU,) if _qwen4_tensor_unit_gpu() else ()
+        caps: list[str] = []
+        if _qwen4_tensor_unit_gpu():
+            caps.append(TENSOR_UNIT_GPU)
+            if _qwen4_dual_die_high_ram_gpu():
+                caps.append(DUAL_DIE_HIGH_RAM_GPU)
+        capabilities = tuple(caps)
         raw_attn_arg = getattr(args, "attention_quant", None)
         resolved_attn_quant = (
             str(raw_attn_arg or "auto").strip().lower().replace("_", "-")
@@ -1871,6 +1877,26 @@ def _qwen4_tensor_unit_gpu() -> bool:
         from mtplx.nax_detect import nax_available
 
         return bool(nax_available())
+    except Exception:
+        return False
+
+
+def _qwen4_dual_die_high_ram_gpu() -> bool:
+    """Whether this host has >= 65 GPU cores and >= 192 GiB effective RAM.
+
+    Respects ``MTPLX_MEMORY_BUDGET`` (clamped via ``_effective_prefill_ram_bytes``)
+    and uses IOKit core detection (zero Metal device creation). Never raises.
+    """
+
+    try:
+        from mtplx.backends.family_settings import is_dual_die_high_ram_host
+        from mtplx.generation import _effective_prefill_ram_bytes
+        from mtplx.kernels.nax_q8_matmul import gpu_core_count
+
+        return is_dual_die_high_ram_host(
+            gpu_cores=int(gpu_core_count()),
+            total_ram_bytes=_effective_prefill_ram_bytes(),
+        )
     except Exception:
         return False
 

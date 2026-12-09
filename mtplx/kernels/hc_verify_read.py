@@ -288,7 +288,7 @@ _SPLIT_EDITS = (
         "      for (int mtplx_step = mtplx_first; mtplx_step < mtplx_last; mtplx_step++) {\n"
         "        const int base = mtplx_step * (k_lanes * unroll);",
     ),
-    ("result[v] += acc;", "mtplx_accs[(mtplx_step * k_lanes + k_lane) * vecs_per_tg + v] = acc;"),
+    ("result[v] += acc;", "mtplx_accs[(mtplx_step * 32 + (int)simd_lid) * vecs_per_tg + v] = acc;"),
     (
         "for (int idx = n_main + k_lane; idx < n_v4; idx += k_lanes) {",
         "threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -298,7 +298,7 @@ _SPLIT_EDITS = (
         "      for (int mtplx_step = 0; mtplx_step < mtplx_steps; mtplx_step++) {\n"
         "        MLX_MTL_PRAGMA_UNROLL\n"
         "        for (int v = 0; v < vecs_per_tg; v++) {\n"
-        "          result[v] += mtplx_accs[(mtplx_step * k_lanes + k_lane) * vecs_per_tg + v];\n"
+        "          result[v] += mtplx_accs[(mtplx_step * 32 + (int)simd_lid) * vecs_per_tg + v];\n"
         "        }\n"
         "      }\n"
         "      for (int idx = n_main + k_lane; idx < n_v4; idx += k_lanes) {",
@@ -328,28 +328,34 @@ _DOWN_SPLIT_SOURCE = r"""
     const uint part = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
     const uint out = threadgroup_position_in_grid.y;
+    const uint chunk = threadgroup_position_in_grid.z;
+    const int r_begin = (int)chunk * NV;
+    const int r_end = min(r_begin + NV, ROWS);
     const device T* no_bias = nullptr;
     threadgroup float accs[SPLIT_ACCS];
-    if (out < (uint)LOWRANK) {
-        GemvWideSplit<T, NV, 32>::run(
+    if (out < DOWN_TGS) {
+        constexpr uint RPS = 32u / (uint)KL_DOWN;
+        constexpr uint NSG_W = (uint)KL_DOWN / 8u;
+        GemvWideSplit<T, NV, KL_DOWN>::run(
             w_down, normed, no_bias, down_raw, HCD, LOWRANK, ROWS, HCD, HCD,
-            1.0f, 0.0f, 0, 0, uint3(0, out / 4u, 0), uint3(1, DOWN_BLOCKS, 1), out % 4u, lane,
-            accs, (int)part, SPLIT_PARTS);
-        if (part == 0u && lane == 0u) {
-            for (int r = 0; r < ROWS; ++r) {
-                const T projected = down_raw[(size_t)r * LOWRANK + out];
+            1.0f, 0.0f, 0, 0, uint3(chunk, out / NSG_W, 0), uint3(PASSES, DOWN_BLOCKS, 1),
+            out % NSG_W, lane, accs, (int)part, SPLIT_PARTS);
+        const int out_row = (int)(out * RPS + lane / (uint)KL_DOWN);
+        if (part == 0u && ((int)lane % KL_DOWN) == 0 && out_row < LOWRANK) {
+            for (int r = r_begin; r < r_end; ++r) {
+                const T projected = down_raw[(size_t)r * LOWRANK + out_row];
                 const T scaled = projected / T(HC);
-                mix[(size_t)r * LOWRANK + out] = scaled * hc_sigmoid(scaled, sigmoid);
+                mix[(size_t)r * LOWRANK + out_row] = scaled * hc_sigmoid(scaled, sigmoid);
             }
         }
     } else if (INJECT) {
-        const uint irow = out - (uint)LOWRANK;
+        const uint irow = out - DOWN_TGS;
         GemvWideSplit<T, NV, 32>::run(
             w_inject, normed, no_bias, inject_raw, HCD, HC, ROWS, HCD, HCD,
-            1.0f, 0.0f, 0, 0, uint3(0, irow / 4u, 0), uint3(1, INJECT_BLOCKS, 1), irow % 4u, lane,
-            accs, (int)part, SPLIT_PARTS);
+            1.0f, 0.0f, 0, 0, uint3(chunk, irow / 4u, 0), uint3(PASSES, INJECT_BLOCKS, 1),
+            irow % 4u, lane, accs, (int)part, SPLIT_PARTS);
         if (part == 0u && lane == 0u) {
-            for (int r = 0; r < ROWS; ++r) {
+            for (int r = r_begin; r < r_end; ++r) {
                 const T logit = inject_raw[(size_t)r * HC + irow];
                 const T scaled = logit / T(HC);
                 inject[(size_t)r * HC + irow] = T(2) * hc_sigmoid(scaled, sigmoid);
@@ -512,15 +518,19 @@ _DOWN_SOURCE = r"""
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
     const uint block = threadgroup_position_in_grid.y;
+    const uint pass = threadgroup_position_in_grid.z;
+    const uint num_passes = threadgroups_per_grid.z;
+    const int r0 = (int)pass * NV;
+    const int r1 = min(ROWS, r0 + NV);
     const device T* no_bias = nullptr;
     if (block < DOWN_BLOCKS) {
         if (sg < (uint)(KL_DOWN / 8)) {
             GemvWide<T, NV, KL_DOWN>::run(
                 w_down, normed, no_bias, down_raw, HCD, LOWRANK, ROWS, HCD, HCD,
-                1.0f, 0.0f, 0, 0, uint3(0, block, 0), uint3(1, DOWN_BLOCKS, 1), sg, lane);
+                1.0f, 0.0f, 0, 0, uint3(pass, block, 0), uint3(num_passes, DOWN_BLOCKS, 1), sg, lane);
             const int out_row = (int)block * 4 + (32 / KL_DOWN) * (int)sg + (int)lane / KL_DOWN;
             if ((int)lane % KL_DOWN == 0 && out_row < LOWRANK) {
-                for (int r = 0; r < ROWS; ++r) {
+                for (int r = r0; r < r1; ++r) {
                     const T projected = down_raw[(size_t)r * LOWRANK + out_row];
                     const T scaled = projected / T(HC);
                     mix[(size_t)r * LOWRANK + out_row] = scaled * hc_sigmoid(scaled, sigmoid);
@@ -532,10 +542,10 @@ _DOWN_SOURCE = r"""
         const uint iblock = block - DOWN_BLOCKS;
         GemvWide<T, NV, 32>::run(
             w_inject, normed, no_bias, inject_raw, HCD, HC, ROWS, HCD, HCD,
-            1.0f, 0.0f, 0, 0, uint3(0, iblock, 0), uint3(1, INJECT_BLOCKS, 1), sg, lane);
+            1.0f, 0.0f, 0, 0, uint3(pass, iblock, 0), uint3(num_passes, INJECT_BLOCKS, 1), sg, lane);
         const int out_row = (int)iblock * 4 + (int)sg;
         if (lane == 0 && out_row < HC) {
-            for (int r = 0; r < ROWS; ++r) {
+            for (int r = r0; r < r1; ++r) {
                 const T logit = inject_raw[(size_t)r * HC + out_row];
                 const T scaled = logit / T(HC);
                 inject[(size_t)r * HC + out_row] = T(2) * hc_sigmoid(scaled, sigmoid);
@@ -821,23 +831,40 @@ def _down_kernel(hc: int, width: int, lowrank: int, eps: float, rows: int, injec
     )
 
 
-def down_split_parts(hc: int, width: int, lowrank: int, rows: int) -> int:
-    """Simdgroups per output row of the split down kernel; 0 when this call keeps the shipped one.
+_DOWN_SPLIT_MAX_ACCS_BYTES = 24 * 1024
 
-    The split form is written for the library's layout at one pass and 32
-    lanes a row (2 to 5 rows), with no leftover chunk and at least two steps
-    to share out; the threadgroup stays under the 256-thread ceiling.
+
+def down_split_parts(hc: int, width: int, lowrank: int, rows: int) -> int:
+    """Simdgroups per output TG of the split down kernel; 0 when this call keeps the shipped one.
+
+    Covers single-pass (``2..5`` rows, ``k_lanes=32``) and multi-pass copy-window
+    widths (``6..15`` rows, ``k_lanes=16`` or ``32``, launched across ``grid.z=passes``
+    with chunk size ``nv <= 5`` to avoid high-NV register spill and underfilled grids).
+    Width 16 remains on ``_tiled_m16_products``. Threadgroups stay ``<= 256`` threads
+    and static partial-sum SRAM stays ``<= 24 KiB`` (Class A bit-exact).
     """
 
-    steps = (hc * width // 4) // (32 * 8)
-    if (
-        _passes(rows)[0] != 1
-        or _k_lanes(rows, lowrank) != 32
-        or (hc * width) % (4 * 32 * 8) != 0
-        or steps < 2
-    ):
+    r = int(rows)
+    hcd = int(hc) * int(width)
+    lr = int(lowrank)
+    if r < 2 or r >= MAX_ROWS:
         return 0
-    return next(parts for parts in (5, 8, 7, 6, 4, 3, 2) if parts <= steps)
+    if hcd % (4 * 32 * 8) != 0:
+        return 0
+    steps_inj = (hcd // 4) // (32 * 8)
+    if steps_inj < 2:
+        return 0
+    _n_passes, nv = _passes(r)
+    kl = _k_lanes(r, lr)
+    if kl not in (16, 32):
+        return 0
+    rps = 32 // kl
+    if lr <= 0 or (lr % rps) != 0:
+        return 0
+    steps_down = (hcd // 4) // (kl * 8)
+    if steps_down * 32 * nv * 4 > _DOWN_SPLIT_MAX_ACCS_BYTES:
+        return 0
+    return next(parts for parts in (5, 8, 7, 6, 4, 3, 2) if parts <= steps_inj)
 
 
 @lru_cache(maxsize=None)
@@ -845,15 +872,22 @@ def _down_split_kernel(hc: int, width: int, lowrank: int, eps: float, rows: int,
     source, reason = _gemv_split_template()
     if source is None:
         raise RuntimeError(reason)
-    steps = (hc * width // 4) // (32 * 8)
+    n_passes, nv = _passes(rows)
+    kl = _k_lanes(rows, lowrank)
+    rps = 32 // kl
+    down_tgs = (lowrank + rps - 1) // rps
+    steps_down = (hc * width // 4) // (kl * 8)
     header = _header(hc, width, lowrank, eps) + _COMMON + source + (
         f"constant constexpr int ROWS = {rows};\n"
-        f"constant constexpr int NV = {_passes(rows)[1]};\n"
+        f"constant constexpr int NV = {nv};\n"
+        f"constant constexpr uint PASSES = {n_passes}u;\n"
+        f"constant constexpr int KL_DOWN = {kl};\n"
+        f"constant constexpr uint DOWN_TGS = {down_tgs}u;\n"
         f"constant constexpr uint DOWN_BLOCKS = {(lowrank + 3) // 4}u;\n"
         f"constant constexpr uint INJECT_BLOCKS = {(hc + 3) // 4}u;\n"
         f"constant constexpr bool INJECT = {'true' if inject else 'false'};\n"
         f"constant constexpr int SPLIT_PARTS = {parts};\n"
-        f"constant constexpr int SPLIT_ACCS = {steps * 32 * _passes(rows)[1]};\n"
+        f"constant constexpr int SPLIT_ACCS = {steps_down * 32 * nv};\n"
     )
     return mx.fast.metal_kernel(
         name=f"mtplx_hc_verify_down_split_h{hc}_d{width}_l{lowrank}_r{rows}_i{int(inject)}_p{parts}",
@@ -881,20 +915,30 @@ def down_projection(normed, w_down, w_inject, sigmoid, *, hc: int, eps: float, s
         )(
             inputs=inputs,
             template=[("T", dtype)],
-            grid=(32 * parts, lowrank + (hc if has_inject else 0), 1),
+            grid=(
+                32 * parts,
+                ((lowrank + (32 // _k_lanes(rows, lowrank)) - 1) // (32 // _k_lanes(rows, lowrank)))
+                + (hc if has_inject else 0),
+                _passes(rows)[0],
+            ),
             threadgroup=(32 * parts, 1, 1),
             output_shapes=shapes,
             output_dtypes=[dtype] * 4,
         )
     else:
         blocks = (lowrank + 3) // 4 + ((hc + 3) // 4 if has_inject else 0)
-        nv = _effective_nv(rows)
+        # Wide K (hcd >= 4096) with NV > 5 explodes GemvWide's unrolled per-thread
+        # accumulator/load footprint (e.g. NV=13 -> 104 unrolled vec4 loads/iter)
+        # and starves GPU occupancy. Chunking to <= 5 vectors/pass and spreading
+        # passes over grid.z is Class-A bit-identical and avoids register spills.
+        nv = _passes(rows)[1] if (rows > 5 and hcd >= 4096) else _effective_nv(rows)
+        passes = (rows + nv - 1) // nv
         mix, inject_out, _down_raw, _inject_raw = _down_kernel(
             hc, width, lowrank, float(eps), rows, has_inject, nv
         )(
             inputs=inputs,
             template=[("T", dtype)],
-            grid=(_GEMV_THREADS, blocks, 1),
+            grid=(_GEMV_THREADS, blocks, passes),
             threadgroup=(_GEMV_THREADS, 1, 1),
             output_shapes=shapes,
             output_dtypes=[dtype] * 4,
@@ -914,7 +958,7 @@ def _down_split_probe() -> Optional[str]:
         sigmoid = sigmoid_table(dtype)
         # Flash-Next's stream (10 steps a lane, 5 simdgroups) and a small one (3 steps, 3 simdgroups).
         for hc, width, lowrank in ((4, 2560, 320), (2, 1536, 64)):
-            for rows in (2, 3, 4, 5):
+            for rows in (2, 3, 4, 5, 6, 8, 9):
                 if not down_split_parts(hc, width, lowrank, rows):
                     return f"the split form does not serve {rows} rows at {hc} x {width}"
                 keys = mx.random.split(mx.random.key(6100 + rows + hc), 3)

@@ -41,6 +41,10 @@ ENV_NAX_MIN_N = "MTPLX_NAX_VERIFY_MIN_N"
 ENV_NAX_INT8 = "MTPLX_NAX_VERIFY_INT8"
 ENV_NAX_NARROW_TILES = "MTPLX_NAX_NARROW_TILES"
 ENV_SMODE_Q4_PACKS = "MTPLX_SMODE_Q4_VERIFY_PACKS"
+ENV_NAX_Q4_DUAL_DIE_TILE = "MTPLX_NAX_Q4_DUAL_DIE_TILE"
+ENV_NAX_Q4_NONTEMPORAL = "MTPLX_NAX_Q4_NONTEMPORAL"
+ENV_NAX_Q4_LOSSLESS = "MTPLX_NAX_Q4_LOSSLESS"
+MIN_CORES_FOR_Q4_SINGLE_SG = 65
 
 MIN_NAX_ROWS = 2
 MAX_NAX_ROWS = 16
@@ -146,6 +150,46 @@ def smode_nax_verify_active() -> bool:
     """True strictly inside an opt-in S-Mode decode_verify scope."""
 
     return bool(_SMODE_NAX_VERIFY_ACTIVE.get())
+
+
+def nax_q4_lossless_enabled() -> bool:
+    """Opt-in A/B toggle (``MTPLX_NAX_Q4_LOSSLESS=1``) for 4-bit verify outside S-Mode.
+
+    Default OFF until measured KL <= 0.002 and speed win are confirmed on target packs
+    (e.g. Flash-Next 125B Lossless MTP 96L ``affine 4b/g64`` at M=4 and M=9).
+    """
+
+    return _env_enabled(ENV_NAX_Q4_LOSSLESS, default=False) and nax_verify_enabled()
+
+
+def _q4_gpu_core_count() -> int:
+    from mtplx.kernels.nax_q8_matmul import gpu_core_count as _nax_gpu_core_count
+
+    return int(_nax_gpu_core_count())
+
+
+def resolve_q4_nontemporal(
+    n: int,
+    k: int,
+    *,
+    target_model: bool = False,
+    nontemporal_w: bool | None = None,
+    gpu_cores: int | None = None,
+) -> bool:
+    """Resolve nontemporal weight-load hint (honoring ``MTPLX_NAX_Q4_NONTEMPORAL``)."""
+
+    raw = os.environ.get(ENV_NAX_Q4_NONTEMPORAL, "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if nontemporal_w is not None:
+        return bool(nontemporal_w)
+    if target_model and int(n) * int(k) >= 12_000_000:
+        cores = _q4_gpu_core_count() if gpu_cores is None else int(gpu_cores)
+        if cores >= MIN_CORES_FOR_Q4_SINGLE_SG:
+            return True
+    return int(n) >= 65536
 
 
 @contextlib.contextmanager
@@ -536,6 +580,8 @@ def _select_q4_tile(
     k: int,
     *,
     narrow_tiles: bool | None = None,
+    gpu_cores: int | None = None,
+    allow_single_sg: bool = True,
 ) -> tuple[int, int, int, int]:
     """Return ``(bm, n_sgs, sg_n, split_k)`` tuned for ``M = 2..16`` on M5/M6 NAX.
 
@@ -551,6 +597,19 @@ def _select_q4_tile(
     bm = 8 if m <= 8 else 16
     use_narrow = nax_narrow_tile_available() if narrow_tiles is None else bool(narrow_tiles)
     narrow_8 = bm == 8 and use_narrow
+    if allow_single_sg and (not narrow_8) and n < 65536:
+        override = os.environ.get(ENV_NAX_Q4_DUAL_DIE_TILE, "").strip().lower()
+        if override == "1x32":
+            return bm, 1, 32, 1
+        if override == "2x32":
+            return bm, 2, 32, 1
+        if override != "4x32":
+            cores = _q4_gpu_core_count() if gpu_cores is None else int(gpu_cores)
+            if cores >= MIN_CORES_FOR_Q4_SINGLE_SG:
+                # 80c dual-die: bn=32 activates double-buffered w_bufs=2 (8 KiB/TG),
+                # sets kAlignedN=true on 12352/16480/13312/2560, and fills all 80 cores
+                # (386/515/416/80 TGs vs 97/129/104/20 with single-buffered 4x32).
+                return bm, 1, 32, 1
     if n >= 131072:
         if narrow_8:
             return 8, 4, 16, 1
@@ -692,7 +751,7 @@ def nax_q4_matmul(
     bm, n_sgs, sg_n, split_k = _select_q4_tile(m, n, k)
     if tile_override is not None:
         n_sgs, sg_n, split_k = (int(tile_override[0]), int(tile_override[1]), int(tile_override[2]))
-    eff_nt = (n >= 65536) if nontemporal_w is None else bool(nontemporal_w)
+    eff_nt = resolve_q4_nontemporal(n, k, nontemporal_w=nontemporal_w)
     eff_spread = (n < 131072) if k_spread is None else bool(k_spread)
     gy = (m + bm - 1) // bm
     single_m_tile = gy == 1
@@ -1180,7 +1239,7 @@ def nax_a8_verify_matmul(
         output_shapes=[(m, k), (m, ng), (m, ng)],
         output_dtypes=[mx.int8, mx.float32, mx.int32],
     )
-    bm, n_sgs, sg_n, _split_k = _select_q4_tile(m, n, k)
+    bm, n_sgs, sg_n, _split_k = _select_q4_tile(m, n, k, allow_single_sg=False)
     kern, bn, threads = _nax_a8_verify_kernel(x2.dtype, b, gs, bm, n_sgs, sg_n)
     gx = ((n + bn - 1) // bn) * threads
     gy = (m + bm - 1) // bm

@@ -655,9 +655,9 @@ def test_nax_verify_qmm_apple10_tiles_and_dead_w8a8_removed() -> None:
     assert "smode_w8a8_supported" not in nvq.__all__
     assert "smode_verify_w8a8_linear" not in nvq.__all__
 
-    # Apple10 (narrow_tiles=False) picks native sg_n=32 (never s8x16) for n >= 12288.
-    assert nvq._select_q4_tile(8, 12288, 2048, narrow_tiles=False) == (8, 4, 32, 1)
-    assert nvq._select_q4_tile(12, 12352, 2048, narrow_tiles=False) == (16, 4, 32, 1)
+    # Apple10 (narrow_tiles=False) picks native sg_n=32 (never s8x16) for n >= 12288 on 40c.
+    assert nvq._select_q4_tile(8, 12288, 2048, narrow_tiles=False, gpu_cores=40) == (8, 4, 32, 1)
+    assert nvq._select_q4_tile(12, 12352, 2048, narrow_tiles=False, gpu_cores=40) == (16, 4, 32, 1)
     assert nvq._select_q4_tile(8, 65536, 2048, narrow_tiles=False) == (8, 4, 32, 1)
     assert nvq._select_q4_tile(8, 248320, 2048, narrow_tiles=False) == (8, 4, 32, 1)
     assert nvq._select_q4_tile(12, 248320, 2048, narrow_tiles=False) == (16, 4, 32, 1)

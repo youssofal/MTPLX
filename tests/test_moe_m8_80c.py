@@ -99,6 +99,9 @@ class TestMoeM880CCPU:
         assert snax.resolve_down_fused_bn(2048, 8, bn=16, gpu_cores=80, dual_die=True) == 16
         # Schedule toggle.
         assert snax.resolve_down_fused_use_slot(64) is True
+        assert snax.resolve_down_fused_use_slot(64, bn=8, gpu_cores=80, dual_die=True) is False
+        assert snax.resolve_down_fused_use_slot(64, bn=8, gpu_cores=40, dual_die=False) is True
+        assert snax.resolve_down_fused_use_slot(64, bn=16, gpu_cores=80, dual_die=True) is True
         monkeypatch.setenv(snax.ENV_MOE_STAGED_NAX_DNF_SCHED, "static")
         assert snax.resolve_down_fused_use_slot(64) is False
         monkeypatch.setenv(snax.ENV_MOE_STAGED_NAX_DNF_SCHED, "dynamic")
