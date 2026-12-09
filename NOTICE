@@ -60,14 +60,14 @@ Copyright 2026 Prism ML, Inc. Created using Bonsai by Prism ML.
 This product includes cross-row quantized matrix-vector Metal kernels in
 mtplx/verify_crossrow.py and mtplx/kernels/vqmm_crossrow.py, adapted from the
 MIT-licensed qwen-3.8-mtp-challenge repository
-(https://github.com/Layr-Labs/qwen-3.8-mtp-challenge, E120 family and
-qmv_fast_crossrow_affine4_g64; chunk-sum table hoist, tight launch geometry,
-and M=2 extension by contributors morganmcg1 (6f1cd66), jungjipdo (8849fad),
-and scarletbright (e8f14c4)), and from MLX (Copyright (c) 2024 Apple Inc.,
-MIT License).
+(https://github.com/Layr-Labs/qwen-3.8-mtp-challenge, Copyright (c) 2026 Layr
+Labs, Inc., E120 family and qmv_fast_crossrow_affine4_g64; chunk-sum table
+hoist, tight launch geometry, and M=2 extension by contributors morganmcg1
+(6f1cd66), jungjipdo (8849fad), and scarletbright (e8f14c4)), and from MLX
+(Copyright (c) 2024 Apple Inc., MIT License).
 
 This product includes OpenAI protocol adaptation, thinking-block recovery, and
 tool-call parsing code under mtplx/server/omlx_bridge/ (adapter.py,
 thinking.py, tool_calling.py), adapted from the Apache-2.0 licensed oMLX
-repository (https://github.com/jundot/omlx, omlx/api/utils.py,
-omlx/api/thinking.py, and omlx/api/tool_calling.py).
+repository (https://github.com/jundot/omlx, Copyright 2025 oMLX contributors,
+omlx/api/utils.py, omlx/api/thinking.py, and omlx/api/tool_calling.py).
