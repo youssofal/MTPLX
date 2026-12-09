@@ -151,7 +151,11 @@ struct ChatComposerView: View {
                 )
         }
         .buttonStyle(.plain)
-        .help(tr("Attach a file (PDF, docx, md, txt)"))
+        .help(
+            visionEnabled
+                ? "Attach a file or image (PDF, docx, md, txt, PNG, JPEG, WebP)"
+                : tr("Attach a file (PDF, docx, md, txt)")
+        )
         .accessibilityLabel(tr("Attach file"))
     }
 

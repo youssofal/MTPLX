@@ -339,8 +339,13 @@ public final class ChatViewModel: ObservableObject {
     }
 
     public func select(_ conversation: ChatConversation) {
+        let didSwitch = current?.id != conversation.id
         current = conversation
         visibleMessages = loadMessages(for: conversation)
+        if didSwitch {
+            pendingAttachments.removeAll()
+            attachmentStates.removeAll()
+        }
         // Deliberately does NOT touch any in-flight turn (issue #324):
         // the previous conversation's stream keeps accumulating in its
         // own `ChatTurnStream` and persists into its own conversation

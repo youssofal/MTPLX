@@ -10,7 +10,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     /// `liveVision` is the running daemon's own answer (`/health`
     /// `vision.enabled`) for this model; when the caller has it, it wins over
     /// anything read from disk.
-    static func supportsVision(model: String, liveVision: Bool? = nil) -> Bool {
+    public static func supportsVision(model: String, liveVision: Bool? = nil) -> Bool {
         if let liveVision { return liveVision }
         let explicitPath = NSString(string: model).expandingTildeInPath
         let path = FileManager.default.fileExists(atPath: explicitPath)

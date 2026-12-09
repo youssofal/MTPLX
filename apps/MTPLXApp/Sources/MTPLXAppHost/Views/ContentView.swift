@@ -42,7 +42,10 @@ private struct ContentViewBackendSnapshot: Equatable {
         activeModelLabel = backend.health?.model
             ?? backend.snapshot?.modelId
             ?? backend.configuration.model
-        visionEnabled = backend.health?.vision?.enabled == true
+        visionEnabled = MTPLXModelOption.supportsVision(
+            model: backend.configuration.model,
+            liveVision: backend.health?.vision?.enabled
+        )
         inFlightCount = backend.inFlight.count
         modelDownloadPresented = backend.pendingModelDownload != nil
         modelDownloadBusy = backend.isModelDownloading || backend.isModelTuning
