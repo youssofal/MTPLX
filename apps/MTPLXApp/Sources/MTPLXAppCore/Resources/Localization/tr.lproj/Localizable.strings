@@ -2065,6 +2065,7 @@
 "Build canceled" = "Derleme iptal edildi";
 "%@ already downloaded stays in %@, so the next build reuses it. Delete it there if you no longer want it." = "Zaten indirilen %1$@, %2$@ içinde kalır; bu yüzden sonraki derleme onu yeniden kullanır. Artık istemiyorsanız oradan silin.";
 "The unfinished model, %@, is in %@. Delete that folder if you no longer want it." = "Tamamlanmamış model (%1$@), %2$@ içinde. Artık istemiyorsanız o klasörü silin.";
+"The unfinished model is in %@. Sizing it once the build stops." = "Tamamlanmamış model %@ içinde. Derleme durduğunda boyutu hesaplanacak.";
 "It left no model files on this Mac." = "Bu Mac'te hiçbir model dosyası bırakmadı.";
 "This folder has no config.json, so it is not a model folder." = "Bu klasörde config.json yok, bu yüzden bir model klasörü değil.";
 "Paste a Hugging Face link, or the path of a model folder on this Mac. It is checked before anything downloads." = "Bir Hugging Face bağlantısı veya bu Mac'teki bir model klasörünün yolunu yapıştırın. Herhangi bir şey inmeden önce denetlenir.";

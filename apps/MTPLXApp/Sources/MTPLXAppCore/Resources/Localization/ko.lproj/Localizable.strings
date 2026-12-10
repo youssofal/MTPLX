@@ -2065,6 +2065,7 @@
 "Build canceled" = "빌드 취소됨";
 "%@ already downloaded stays in %@, so the next build reuses it. Delete it there if you no longer want it." = "이미 다운로드한 %1$@은(는) %2$@에 남아 다음 빌드에서 다시 사용됩니다. 더 이상 필요하지 않으면 그곳에서 삭제하세요.";
 "The unfinished model, %@, is in %@. Delete that folder if you no longer want it." = "완성되지 않은 모델(%1$@)은 %2$@에 있습니다. 더 이상 필요하지 않으면 그 폴더를 삭제하세요.";
+"The unfinished model is in %@. Sizing it once the build stops." = "완성되지 않은 모델은 %@에 있습니다. 빌드가 중지되면 크기를 측정합니다.";
 "It left no model files on this Mac." = "이 Mac에 남은 모델 파일이 없습니다.";
 "This folder has no config.json, so it is not a model folder." = "이 폴더에는 config.json이 없으므로 모델 폴더가 아닙니다.";
 "Paste a Hugging Face link, or the path of a model folder on this Mac. It is checked before anything downloads." = "Hugging Face 링크 또는 이 Mac에 있는 모델 폴더의 경로를 붙여 넣으세요. 다운로드 전에 확인합니다.";

@@ -79,10 +79,12 @@ final class AgentCLIIntegrationTests: XCTestCase {
         struct ClaudeDesktopInputs: Decodable {
             let baseURL: String
             let apiKey: String?
+            let modelDisplayName: String?
 
             enum CodingKeys: String, CodingKey {
                 case baseURL = "base_url"
                 case apiKey = "api_key"
+                case modelDisplayName = "model_display_name"
             }
         }
 
@@ -131,7 +133,8 @@ final class AgentCLIIntegrationTests: XCTestCase {
                 appPath: "/Applications/Claude.app",
                 baseURL: row.inputs.baseURL,
                 apiKey: row.inputs.apiKey,
-                userData: "<user-data>"
+                userData: "<user-data>",
+                modelDisplayName: row.inputs.modelDisplayName
             )
             XCTAssertEqual(plan.argv, row.plan.argv, "row \(index)")
             XCTAssertEqual(plan.folders, row.plan.folders, "row \(index)")
@@ -141,6 +144,26 @@ final class AgentCLIIntegrationTests: XCTestCase {
                 XCTAssertFalse(plan.argv.contains { $0.contains(key) }, "row \(index): key on argv")
             }
         }
+        // Custom model display name flows into labelOverride alongside tier metadata.
+        let named = ClaudeDesktopIntegration.plan(
+            appPath: "/Applications/Claude.app",
+            baseURL: "http://127.0.0.1:8000",
+            apiKey: nil,
+            userData: "<user-data>",
+            modelDisplayName: "Qwen 4 35B-A3B Bare Speed"
+        )
+        let configText = try XCTUnwrap(
+            named.files["<user-data>-3p/configLibrary/\(ClaudeDesktopIntegration.configID).json"]
+        )
+        let parsed = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(configText.utf8)) as? [String: Any]
+        )
+        let models = try XCTUnwrap(parsed["inferenceModels"] as? [[String: Any]])
+        XCTAssertEqual(models.count, 1)
+        XCTAssertEqual(models[0]["name"] as? String, ClaudeDesktopIntegration.modelAlias)
+        XCTAssertEqual(models[0]["labelOverride"] as? String, "Qwen 4 35B-A3B Bare Speed")
+        XCTAssertEqual(models[0]["anthropicFamilyTier"] as? String, "opus")
+        XCTAssertEqual(models[0]["isFamilyDefault"] as? Bool, true)
     }
 
     /// The Codex desktop instance: the same `open -n` line and the same

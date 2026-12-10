@@ -2065,6 +2065,7 @@
 "Build canceled" = "ビルドをキャンセルしました";
 "%@ already downloaded stays in %@, so the next build reuses it. Delete it there if you no longer want it." = "ダウンロード済みの%1$@は%2$@に残り、次のビルドで再利用されます。不要な場合はそこから削除してください。";
 "The unfinished model, %@, is in %@. Delete that folder if you no longer want it." = "未完成のモデル（%1$@）は%2$@にあります。不要な場合はそのフォルダを削除してください。";
+"The unfinished model is in %@. Sizing it once the build stops." = "未完成のモデルは%@にあります。ビルドが停止するとサイズを計測します。";
 "It left no model files on this Mac." = "このMacにモデルファイルは残っていません。";
 "This folder has no config.json, so it is not a model folder." = "このフォルダにはconfig.jsonがないため、モデルフォルダではありません。";
 "Paste a Hugging Face link, or the path of a model folder on this Mac. It is checked before anything downloads." = "Hugging Faceのリンク、またはこのMac上のモデルフォルダのパスを貼り付けてください。ダウンロードの前に確認します。";

@@ -502,6 +502,125 @@ final class LiveQAFixTests: XCTestCase {
         XCTAssertFalse(settled.detail.contains(sizeText(Self.qwen4SourceBytes)))
     }
 
+    /// Replicates `write_ngram_sidecar`: a sparse multi-MB `ngram-table.partial`
+    /// written via `mmap` reports only its 4 KB header block on APFS until the
+    /// worker exits and flushes dirty pages. Cancel must not display a bogus
+    /// "4 KB" while the worker is exiting, and once the worker exits it must
+    /// report the real multi-MB allocated size (not 4 KB, and not the 1 GiB
+    /// logical sparse length).
+    @MainActor
+    func testForgeCancelWithUnflushedSparseMmapPartialReportsRealAllocatedBytesAfterExit() async throws {
+        let bin = scratch.appendingPathComponent("bin-mmap", isDirectory: true)
+        let models = scratch.appendingPathComponent("models-mmap", isDirectory: true)
+        try FileManager.default.createDirectory(at: models, withIntermediateDirectories: true)
+        let worker = bin.appendingPathComponent("mtplx")
+        try write(
+            """
+            #!/usr/bin/env python3
+            import json, mmap, os, pathlib, signal, struct, sys, time
+
+            out = run = root = name = None
+            args = sys.argv[1:]
+            for idx, arg in enumerate(args):
+                if arg == "--out": out = args[idx + 1]
+                elif arg == "--run-id": run = args[idx + 1]
+                elif arg == "--model-root": root = args[idx + 1]
+                elif arg == "--branded-name": name = args[idx + 1]
+
+            run_dir = pathlib.Path(out) / run
+            model_dir = pathlib.Path(root) / name
+            run_dir.mkdir(parents=True, exist_ok=True)
+            model_dir.mkdir(parents=True, exist_ok=True)
+            (run_dir / "download.json").write_text(json.dumps({
+                "bytes_on_disk": \(Self.qwen4SourceBytes),
+                "total_bytes": \(Self.qwen4SourceBytes),
+                "mb_per_s": 0.0,
+                "label": "already downloaded",
+                "finished": True,
+            }))
+            partial = model_dir / "ngram-table.partial"
+            with open(partial, "wb") as fh:
+                fh.write(struct.pack("<Q", 64))
+                fh.write(b" " * 64)
+                fh.truncate(1 << 30)  # 1 GiB logical sparse length
+            fh = open(partial, "r+b")
+            mm = mmap.mmap(fh.fileno(), 0)
+            # Dirty 8 MiB in page cache without flushing; APFS reports 4 KB until exit.
+            mm[4096 : 4096 + (8 << 20)] = b"\\x5A" * (8 << 20)
+            (run_dir / "convert.json").write_text(json.dumps({
+                "progress": 0.11,
+                "label": "ngram_sidecar",
+                "finished": False,
+            }))
+
+            def _stop(_signum, _frame):
+                time.sleep(0.25)
+                mm.flush()
+                mm.close()
+                fh.close()
+                sys.exit(130)
+
+            signal.signal(signal.SIGINT, _stop)
+            while True:
+                time.sleep(0.05)
+            """,
+            to: worker
+        )
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: worker.path)
+
+        var state = ForgeFeatureState()
+        state.recordProbe(ForgeSourceProbe(
+            verdict: .forgeable, hfRepo: Self.qwen4Source, sourceFormat: .bf16Native, hasMtpWeights: true,
+            message: ""
+        ))
+        let orchestrator = ForgeOrchestrator(
+            forgeBuilder: ForgeBuilder(
+                processEnvironment: [
+                    "PATH": bin.path + ":/usr/bin:/bin", "HOME": scratch.path,
+                    "MTPLX_APP_DISABLE_STANDARD_PATHS": "1",
+                ],
+                pollInterval: 0.05
+            ),
+            initialState: state
+        )
+        let library = ModelLibrary(primaryDirectory: models.path)
+        addTeardownBlock { @MainActor in
+            orchestrator.cancelAll()
+            if let runDir = orchestrator.buildRunDir {
+                try? FileManager.default.removeItem(atPath: runDir)
+            }
+        }
+        func wait(for what: String, until done: @MainActor () -> Bool) async throws {
+            let deadline = Date().addingTimeInterval(20)
+            while !done() {
+                guard Date() < deadline else { return XCTFail("timed out waiting for \(what)") }
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+        }
+
+        orchestrator.startBuild(modelLibrary: library)
+        try await wait(for: "ngram_sidecar conversion to start") { orchestrator.convertPhases[.convert] != nil }
+        orchestrator.cancelBuild()
+
+        let atCancel = try XCTUnwrap(orchestrator.canceledBuildLeftover)
+        XCTAssertTrue(atCancel.isFinalizing)
+        XCTAssertFalse(
+            atCancel.detail.contains("4 KB"),
+            "must never display a stale 4 KB header size while the worker is still exiting: \(atCancel.detail)"
+        )
+
+        try await wait(for: "post-exit re-weigh of sparse ngram-table.partial") {
+            guard let leftover = orchestrator.canceledBuildLeftover else { return false }
+            return !leftover.isFinalizing && (leftover.outputBytes ?? 0) >= (8 << 20)
+        }
+        let settled = try XCTUnwrap(orchestrator.canceledBuildLeftover)
+        let bytes = try XCTUnwrap(settled.outputBytes)
+        XCTAssertGreaterThanOrEqual(bytes, 8 << 20)
+        XCTAssertLessThan(bytes, 64 << 20, "must measure allocated blocks, not 1 GiB logical sparse length")
+        XCTAssertFalse(settled.detail.contains("4 KB"), settled.detail)
+        XCTAssertTrue(settled.detail.contains(sizeText(bytes)), settled.detail)
+    }
+
     // MARK: - One name for the active model
 
     /// The top bar names the same pack the same way stopped, starting and

@@ -16327,6 +16327,9 @@ def _live_server_capabilities(
     )
     if live_model:
         live["model_id"] = str(live_model).split("/", 1)[-1]
+    live_model_path = health.get("model_path")
+    if live_model_path:
+        live["model_path"] = str(live_model_path)
     vision = health.get("vision")
     if isinstance(vision, dict) and vision.get("enabled") is not None:
         live["vision"] = bool(vision.get("enabled"))
@@ -17904,10 +17907,17 @@ def _quickstart_agent_client_payload(
                 user_codex_config=agent_clients.read_user_codex_config(),
             )
         else:
+            from mtplx.server.codex_models import resolve_model_catalog_and_display
+
+            claude_display, _, _ = resolve_model_catalog_and_display(
+                model_id=model_id,
+                model_ref=getattr(args, "model", None),
+            )
             desktop_plan = agent_clients.build_claude_desktop_plan(
                 app_path=desktop_app["path"],
                 base_url=server_url,
                 api_key=getattr(args, "api_key", None),
+                model_display_name=claude_display,
             )
         desktop = {
             "app": desktop_app,
@@ -18144,7 +18154,16 @@ def _open_agent_client_on_running_server(
     _print_serve_start_line(f"{name} model: {model_id}")
     desktop_app = _agent_client_desktop_app_for_start(args, client)
     if desktop_app is not None:
+        from mtplx.server.codex_models import resolve_model_catalog_and_display
+
         app_name = {"claude-code": "Claude", "codex": "Codex"}.get(client, f"{name} browser")
+        desktop_display_name = None
+        if client == "claude-code":
+            desktop_display_name, _, _ = resolve_model_catalog_and_display(
+                model_id=model_id,
+                model_path=health.get("model_path"),
+                model_ref=getattr(args, "model", None),
+            )
         opened = agent_clients.open_desktop_copy(
             client,
             desktop_app,
@@ -18155,6 +18174,7 @@ def _open_agent_client_on_running_server(
             vision=vision,
             workspace=workspace,
             tool_search=health.get("anthropic_tool_search") is not False,
+            model_display_name=desktop_display_name,
         )
         if opened.get("ok") and client == "deepseek-harness":
             _print_serve_start_line(
@@ -20215,7 +20235,13 @@ def _connect_codex_desktop(
     return 0 if result.get("ok") else 1
 
 
-def _connect_claude_desktop(args: Any, *, server_url: str, tool_search: bool = True) -> int:
+def _connect_claude_desktop(
+    args: Any,
+    *,
+    server_url: str,
+    tool_search: bool = True,
+    model_display_name: str | None = None,
+) -> int:
     """``mtplx connect claude-code --desktop``: experimental, not yet run on a model.
     ``tool_search``: the server's ``anthropic_tool_search`` (see
     ``agent_clients.build_claude_desktop_plan``).
@@ -20249,6 +20275,7 @@ def _connect_claude_desktop(args: Any, *, server_url: str, tool_search: bool = T
         base_url=server_url,
         api_key=os.environ.get(args.api_key_env) or None,
         tool_search=tool_search,
+        model_display_name=model_display_name,
     )
     for folder in plan["folders"]:
         Path(folder).mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -20274,8 +20301,9 @@ def _connect_claude_desktop(args: Any, *, server_url: str, tool_search: bool = T
     if getattr(args, "json", False):
         _print(payload)
     elif payload.get("opened"):
+        shown_label = str(model_display_name or "").strip() or agent_clients.CLAUDE_DESKTOP_MODEL_ALIAS
         print("Opened a separate Claude window on MTPLX (experimental, not yet verified).")
-        print(f"  gateway {server_url}; model listed as {agent_clients.CLAUDE_DESKTOP_MODEL_ALIAS} (served by MTPLX)")
+        print(f"  gateway {server_url}; model listed as {shown_label} (served by MTPLX)")
         print("  If it shows the claude.ai sign-in instead, quit that window: your own")
         print("  Claude app, its data and ~/.claude were not touched.")
     else:
@@ -20526,10 +20554,19 @@ def cmd_integrate_public(args: Any) -> int:
                 live=live,
             )
         if action == "claude-code" and getattr(args, "desktop", False):
+            claude_display_name = None
+            if live.get("model_id") or "model-id" in cli_flags:
+                from mtplx.server.codex_models import resolve_model_catalog_and_display
+
+                claude_display_name, _, _ = resolve_model_catalog_and_display(
+                    model_id=model_id,
+                    model_path=live.get("model_path"),
+                )
             return _connect_claude_desktop(
                 args,
                 server_url=server_url,
                 tool_search=live.get("anthropic_tool_search", True),
+                model_display_name=claude_display_name,
             )
         # The credential is the server's key from the named variable, else
         # MTPLX's local placeholder: Claude Code must always carry a gateway

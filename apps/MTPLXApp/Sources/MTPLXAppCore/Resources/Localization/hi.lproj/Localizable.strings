@@ -2065,6 +2065,7 @@
 "Build canceled" = "बिल्ड रद्द किया गया";
 "%@ already downloaded stays in %@, so the next build reuses it. Delete it there if you no longer want it." = "पहले से डाउनलोड किया गया %1$@ %2$@ में रहता है, इसलिए अगला बिल्ड इसका दोबारा उपयोग करता है। यदि अब इसकी ज़रूरत नहीं है, तो इसे वहाँ से हटा दें।";
 "The unfinished model, %@, is in %@. Delete that folder if you no longer want it." = "अधूरा मॉडल (%1$@) %2$@ में है। यदि अब इसकी ज़रूरत नहीं है, तो उस फ़ोल्डर को हटा दें।";
+"The unfinished model is in %@. Sizing it once the build stops." = "अधूरा मॉडल %@ में है। बिल्ड रुकते ही इसका आकार मापा जाएगा।";
 "It left no model files on this Mac." = "इसने इस Mac पर कोई मॉडल फ़ाइल नहीं छोड़ी।";
 "This folder has no config.json, so it is not a model folder." = "इस फ़ोल्डर में config.json नहीं है, इसलिए यह मॉडल फ़ोल्डर नहीं है।";
 "Paste a Hugging Face link, or the path of a model folder on this Mac. It is checked before anything downloads." = "Hugging Face लिंक या इस Mac पर किसी मॉडल फ़ोल्डर का पथ पेस्ट करें। कुछ भी डाउनलोड होने से पहले इसे जाँचा जाता है।";

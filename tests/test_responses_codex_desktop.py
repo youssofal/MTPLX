@@ -415,8 +415,13 @@ def test_models_endpoint_stays_standard_openai_for_non_codex_clients():
         body = resp.json()
         assert set(body.keys()) == {"object", "data"}
         assert body["object"] == "list"
-        assert body["data"][0]["id"] == "mtplx-qwen4-35b-a3b-bare-speed"
-        assert body["data"][0]["supports_vision"] is True
+        entry = body["data"][0]
+        assert entry["id"] == "mtplx-qwen4-35b-a3b-bare-speed"
+        assert entry["display_name"] == "Qwen 4 35B-A3B Bare Speed"
+        assert entry["anthropic_family_tier"] == "opus"
+        assert entry["is_family_default"] is True
+        assert entry["max_input_tokens"] == 262144
+        assert entry["supports_vision"] is True
 
 
 @pytest.mark.parametrize(
@@ -505,12 +510,71 @@ def test_models_endpoint_codex_text_only_and_display_name_resolution(tmp_path):
         model_path=target_dir,
         args_model=str(symlink_dir),
     )
-    sym_model = sym_client.get(
+    sym_payload = sym_client.get(
         "/v1/models", headers={"x-mtplx-client": "codex"}
-    ).json()["models"][0]
+    ).json()
+    sym_model = sym_payload["models"][0]
     assert sym_model["slug"] == "mtplx-qwen4-35b-a3b-b4-lm4-g32"
     assert sym_model["display_name"] == "Qwen 4 35B-A3B Bare Speed"
     assert sym_model["default_reasoning_level"] == "xhigh"
+    assert sym_payload["data"][0]["display_name"] == "Qwen 4 35B-A3B Bare Speed"
+    assert sym_payload["data"][0]["anthropic_family_tier"] == "opus"
+    assert sym_payload["data"][0]["is_family_default"] is True
+    assert sym_payload["data"][0]["max_input_tokens"] == 262144
+
+    # Forged pack served directly from realpath (no symlink ref) still resolves
+    # friendly display_name in BOTH Codex `models` and OpenAI `data`.
+    direct_client = _models_client(
+        model_id="mtplx-qwen4-35b-a3b-b4-lm4-g32",
+        context_window=262144,
+        vision=True,
+        reasoning_effort="xhigh",
+        model_path=target_dir,
+        args_model=str(target_dir),
+    )
+    direct_payload = direct_client.get(
+        "/v1/models", headers={"x-mtplx-client": "codex"}
+    ).json()
+    assert direct_payload["models"][0]["display_name"] == "Qwen 4 35B-A3B Bare Speed"
+    assert direct_payload["data"][0]["display_name"] == "Qwen 4 35B-A3B Bare Speed"
+
+    # Forged public_model_id tokens & mtplx_runtime.json recipe mapping across tiers/dtypes
+    from mtplx.server.codex_models import resolve_model_catalog_and_display
+
+    assert resolve_model_catalog_and_display(
+        model_id="mtplx-qwen4-35b-a3b-b4-lm4-g32"
+    )[0] == "Qwen 4 35B-A3B Bare Speed"
+    assert resolve_model_catalog_and_display(
+        model_id="mtplx-qwen4-35b-a3b-b4-lm4-g32-fp16"
+    )[0] == "Qwen 4 35B-A3B Bare Speed FP16"
+    assert resolve_model_catalog_and_display(
+        model_id="mtplx-qwen4-35b-a3b-b4-plus-dn8"
+    )[0] == "Qwen 4 35B-A3B Optimized Speed"
+    assert resolve_model_catalog_and_display(
+        model_id="mtplx-qwen4-35b-a3b-b4-plus-dn8-fp16"
+    )[0] == "Qwen 4 35B-A3B Optimized Speed FP16"
+
+    # Runtime JSON forge_recipe + base_trunk resolves even under an arbitrary folder & id
+    rt_dir = tmp_path / "arbitrary-forged-dir"
+    rt_dir.mkdir()
+    (rt_dir / "mtplx_runtime.json").write_text(
+        '{"base_trunk": "Qwen/Qwen4-35B-A3B", '
+        '"forge_provenance": {"forge_recipe": {"name": "b4_plus_dn8", "body_dtype": "fp16"}}}',
+        encoding="utf-8",
+    )
+    assert resolve_model_catalog_and_display(
+        model_id="mtplx-local-experiment",
+        model_path=rt_dir,
+    )[0] == "Qwen 4 35B-A3B Optimized Speed FP16"
+
+    # HF repo id ref alongside realpath folder resolves before realpath()
+    hf_ref_dir = tmp_path / "opaque-forged-target"
+    hf_ref_dir.mkdir()
+    assert resolve_model_catalog_and_display(
+        model_id="mtplx-custom-id",
+        model_path=hf_ref_dir,
+        model_ref="Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed",
+    )[0] == "Qwen 4 35B-A3B Bare Speed"
 
     # Retrieval filter never exposes embedders in Codex chat models
     emb = sym_client.get(
@@ -618,6 +682,16 @@ def test_jit_router_models_endpoint_codex_and_openai_parity():
         assert status == 200
         assert set(std.keys()) == {"object", "data"}
         assert len(std["data"]) == 2
+        by_id = {row["id"]: row for row in std["data"]}
+        loaded_row = by_id["mtplx-qwen4-35b-a3b-b4-lm4-g32"]
+        unloaded_row = by_id["mtplx-inkling-2-mini-bare-speed"]
+        assert loaded_row["display_name"] == "Qwen 4 35B-A3B Bare Speed"
+        assert loaded_row["anthropic_family_tier"] == "opus"
+        assert loaded_row["is_family_default"] is True
+        assert loaded_row["max_input_tokens"] == 262144
+        assert unloaded_row["display_name"] == "Inkling 2 Mini Bare Speed"
+        assert unloaded_row["anthropic_family_tier"] == "opus"
+        assert unloaded_row["is_family_default"] is False
 
         # Codex client gets ModelsResponse with loaded model prioritized at priority=0
         for path, hdrs in (

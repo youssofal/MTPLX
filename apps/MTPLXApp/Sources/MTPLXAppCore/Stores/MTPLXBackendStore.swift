@@ -6200,11 +6200,21 @@ public final class MTPLXBackendStore: ObservableObject {
         let opensAppCopy = ClientOpenings.currentSurface(client.target) == ClientOpenings.mtplxApp
         if client == .claudeCode, opensAppCopy {
             if let app = ClaudeDesktopIntegration.findApp() {
+                let activeModelRef = MTPLXModelOption.activeModelReference(
+                    configured: configuration.model,
+                    liveModel: health?.model ?? snapshot?.modelId,
+                    liveModelPath: health?.modelPath
+                )
+                let activeModelDisplayName = MTPLXModelOption.displayName(
+                    for: activeModelRef,
+                    customModels: configuration.customModels
+                )
                 let desktop = await agentCLIIntegration.launchClaudeDesktop(
                     app: app,
                     baseURL: baseURL,
                     apiKey: activeAPIKey,
-                    toolSearch: health?.servesAnthropicToolSearch ?? true
+                    toolSearch: health?.servesAnthropicToolSearch ?? true,
+                    modelDisplayName: activeModelDisplayName
                 )
                 await supervisor.logs.append(
                     "Claude desktop handoff \(desktop.action.rawValue): \(desktop.detail); command: \(desktop.command)",

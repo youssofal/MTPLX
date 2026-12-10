@@ -2065,6 +2065,7 @@
 "Build canceled" = "أُلغي البناء";
 "%@ already downloaded stays in %@, so the next build reuses it. Delete it there if you no longer want it." = "يبقى ما تم تنزيله (%1$@) في %2$@، لذا يعيد البناء التالي استخدامه. احذفه من هناك إذا لم تعد تريده.";
 "The unfinished model, %@, is in %@. Delete that folder if you no longer want it." = "النموذج غير المكتمل (%1$@) موجود في %2$@. احذف ذلك المجلد إذا لم تعد تريده.";
+"The unfinished model is in %@. Sizing it once the build stops." = "النموذج غير المكتمل موجود في %@. سيتم قياس حجمه بمجرد توقف البناء.";
 "It left no model files on this Mac." = "لم يترك أي ملفات نموذج على هذا الـ Mac.";
 "This folder has no config.json, so it is not a model folder." = "لا يحتوي هذا المجلد على config.json، لذا فهو ليس مجلد نموذج.";
 "Paste a Hugging Face link, or the path of a model folder on this Mac. It is checked before anything downloads." = "الصق رابط Hugging Face أو مسار مجلد نموذج على هذا الـ Mac. يُفحص قبل تنزيل أي شيء.";

@@ -1546,14 +1546,40 @@ def make_handler(
             now = int(time.time())
             data = []
             installed_models = supervisor.models(refresh=True)
+            has_loaded_in_list = any(
+                _same_model_ref(loaded, model) for model in installed_models
+            )
+            default_assigned = False
+            resolved_meta: dict[str, tuple[str, str, bool | None]] = {}
             for model in installed_models:
                 is_loaded = _same_model_ref(loaded, model)
+                display_name, description, catalog_vision = (
+                    resolve_model_catalog_and_display(
+                        model_id=model.model_id,
+                        model_ref=model.ref,
+                    )
+                )
+                if is_loaded and child_entry.get("display_name"):
+                    display_name = str(child_entry["display_name"])
+                resolved_meta[model.model_id] = (
+                    display_name,
+                    description,
+                    catalog_vision,
+                )
+                is_default = is_loaded or (
+                    not has_loaded_in_list and not default_assigned
+                )
+                if is_default:
+                    default_assigned = True
                 entry: dict[str, Any] = {
                     "id": model.model_id,
                     "object": "model",
                     "created": now,
                     "owned_by": "mtplx",
                     "capability": "chat",
+                    "display_name": display_name,
+                    "anthropic_family_tier": "opus",
+                    "is_family_default": is_default,
                     "loaded": is_loaded,
                 }
                 if is_loaded:
@@ -1563,15 +1589,18 @@ def make_handler(
                         "context_length",
                         "max_context_length",
                         "max_model_len",
+                        "max_input_tokens",
                     ):
                         if field in child_entry:
                             entry[field] = child_entry[field]
+                    if (
+                        "max_input_tokens" not in entry
+                        and "context_length" in child_entry
+                    ):
+                        entry["max_input_tokens"] = child_entry["context_length"]
                 data.append(entry)
             payload: dict[str, Any] = {"object": "list", "data": data}
             if codex_request:
-                has_loaded_in_list = any(
-                    _same_model_ref(loaded, model) for model in installed_models
-                )
                 codex_models: list[dict[str, Any]] = []
                 next_priority = 1 if has_loaded_in_list else 0
                 for model in installed_models:
@@ -1582,12 +1611,9 @@ def make_handler(
                         codex_item["priority"] = 0
                         codex_models.append(codex_item)
                         continue
-                    display_name, description, catalog_vision = (
-                        resolve_model_catalog_and_display(
-                            model_id=model.model_id,
-                            model_ref=model.ref,
-                        )
-                    )
+                    display_name, description, catalog_vision = resolved_meta[
+                        model.model_id
+                    ]
                     if is_loaded and "supports_vision" in child_entry:
                         supports_vision = bool(child_entry["supports_vision"])
                     else:

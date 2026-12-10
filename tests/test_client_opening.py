@@ -312,7 +312,13 @@ def test_claude_code_opens_mtplxs_claude_app_copy_only_when_picked(monkeypatch, 
     )
     server._open_agent_client_later(SimpleNamespace(args=args))
     assert opened == [
-        {"base_url": "http://127.0.0.1:8123", "api_key": None, "app": app, "tool_search": True}
+        {
+            "base_url": "http://127.0.0.1:8123",
+            "api_key": None,
+            "app": app,
+            "tool_search": True,
+            "model_display_name": "m",
+        }
     ]
     out = capsys.readouterr().out
     assert "MTPLX's own copy of the Claude app (experimental)" in out

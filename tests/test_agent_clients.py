@@ -675,9 +675,32 @@ def test_claude_desktop_plan_writes_only_mtplx_owned_files(tmp_path):
         "inferenceProvider": "gateway",
         "inferenceGatewayBaseUrl": BASE,
         "inferenceGatewayApiKey": "sk-secret",
-        "inferenceModels": [{"name": ac.CLAUDE_DESKTOP_MODEL_ALIAS}],
+        "inferenceModels": [
+            {
+                "anthropicFamilyTier": "opus",
+                "isFamilyDefault": True,
+                "name": ac.CLAUDE_DESKTOP_MODEL_ALIAS,
+            }
+        ],
         "toolSearchEnabled": True,
     }
+    named = ac.build_claude_desktop_plan(
+        app_path="/Applications/Claude.app",
+        base_url=BASE,
+        api_key=None,
+        model_display_name="Qwen 4 35B-A3B Bare Speed",
+    )
+    named_entry = json.loads(
+        named["files"][str(library / f"{ac.CLAUDE_DESKTOP_CONFIG_ID}.json")]
+    )
+    assert named_entry["inferenceModels"] == [
+        {
+            "anthropicFamilyTier": "opus",
+            "isFamilyDefault": True,
+            "labelOverride": "Qwen 4 35B-A3B Bare Speed",
+            "name": ac.CLAUDE_DESKTOP_MODEL_ALIAS,
+        }
+    ]
     for path in [*plan["files"], *plan["folders"]]:
         assert Path(path).is_relative_to(ac.clients_dir())
         assert ".claude" not in Path(path).parts and "Claude" not in Path(path).parts
@@ -711,10 +734,14 @@ def test_open_desktop_copy_hands_the_servers_tool_search_to_the_claude_app(monke
     app = {"path": "/Applications/Claude.app", "version": "5.11492.5"}
     for tool_search in (True, False):
         ac.open_desktop_copy(
-            "claude-code", app, base_url=BASE, model_id="m", context_window=None,
-            api_key=None, tool_search=tool_search,
+            "claude-code", app, base_url=BASE, model_id="mtplx-qwen4-35b-a3b-b4-lm4-g32",
+            context_window=None, api_key=None, tool_search=tool_search,
         )
     assert [kw["tool_search"] for kw in seen] == [True, False]
+    assert [kw["model_display_name"] for kw in seen] == [
+        "Qwen 4 35B-A3B Bare Speed",
+        "Qwen 4 35B-A3B Bare Speed",
+    ]
 
 
 def test_connect_claude_desktop_needs_the_app_and_is_labelled_experimental(monkeypatch, capsys):

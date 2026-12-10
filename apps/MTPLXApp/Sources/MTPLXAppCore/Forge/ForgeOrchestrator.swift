@@ -102,6 +102,8 @@ public final class ForgeOrchestrator: ObservableObject {
     private var publishTask: Task<Void, Never>?
     /// Where the current build writes its model (`ForgeBuilder.outputFolder`).
     private var buildOutputFolder: URL?
+    /// True from build launch until `onWorkerExit` confirms the subprocess is gone.
+    private var buildWorkerRunning = false
 
     // MARK: - Step + sub-mode navigation
 
@@ -127,6 +129,7 @@ public final class ForgeOrchestrator: ObservableObject {
         publishProgress = nil
         publishFailure = nil
         canceledBuildLeftover = nil
+        buildWorkerRunning = false
     }
 
     public func selectSubMode(_ mode: ForgeSubMode) {
@@ -289,6 +292,7 @@ public final class ForgeOrchestrator: ObservableObject {
         let builder = forgeBuilder
         let outputFolder = ForgeBuilder.outputFolder(for: request)
         buildOutputFolder = outputFolder
+        buildWorkerRunning = true
         let workerExited: @Sendable () -> Void = { [weak self] in
             Task { @MainActor [weak self] in
                 self?.weighCanceledLeftoverAgain(in: outputFolder)
@@ -306,9 +310,9 @@ public final class ForgeOrchestrator: ObservableObject {
     }
 
     public func cancelBuild() {
-        buildTask?.cancel()
-        buildTask = nil
-        isBuilding = false
+        let workerStillRunning = buildWorkerRunning
+        // Capture the leftover note BEFORE cancelling `buildTask` so a fast
+        // worker exit cannot beat this assignment and drop its post-exit weigh.
         // Cancel used to drop back to the recipe and say nothing, with
         // gigabytes still in the model folder.
         if let buildOutputFolder {
@@ -316,9 +320,13 @@ public final class ForgeOrchestrator: ObservableObject {
                 download: downloadProgress,
                 source: state.sourceProbe?.hfRepo,
                 modelFolder: modelLibrary.primaryDirectory.path,
-                outputFolder: buildOutputFolder
+                outputFolder: buildOutputFolder,
+                isFinalizing: workerStillRunning
             )
         }
+        buildTask?.cancel()
+        buildTask = nil
+        isBuilding = false
         // The unfinished run is listed, with its Discard, without waiting
         // for the tab to be opened again.
         scanForOrphanRuns()
@@ -333,6 +341,9 @@ public final class ForgeOrchestrator: ObservableObject {
     /// The canceled worker wrote until it exited, so the note's size is
     /// read again once it is gone. A later build's note is left alone.
     private func weighCanceledLeftoverAgain(in outputFolder: URL) {
+        if buildOutputFolder?.path == outputFolder.path {
+            buildWorkerRunning = false
+        }
         guard let leftover = canceledBuildLeftover, leftover.outputFolder == outputFolder.path else { return }
         canceledBuildLeftover = leftover.weighedAgain()
     }
@@ -411,6 +422,7 @@ public final class ForgeOrchestrator: ObservableObject {
             }
             isBuilding = false
             buildPhase = nil
+            buildWorkerRunning = false
 
         case .speedGateFailed(let outcome, let stderrTail):
             buildOutcome = outcome
@@ -424,20 +436,24 @@ public final class ForgeOrchestrator: ObservableObject {
                 : outcome.message
             buildPhase = .verify
             isBuilding = false
+            buildWorkerRunning = false
             state.step = .verify
 
         case .failed(_, let phase, let stderrTail):
             buildFailure = stderrTail.isEmpty ? tr("Forge build failed.") : stderrTail
             buildPhase = phase
             isBuilding = false
+            buildWorkerRunning = false
 
         case .cancelled:
             isBuilding = false
+            buildWorkerRunning = false
 
         case .backendNotAvailable:
             backendUnavailable = true
             buildFailure = tr("Forge is not available in the installed MTPLX. Install or update MTPLX to use it.")
             isBuilding = false
+            buildWorkerRunning = false
         }
     }
 
@@ -714,6 +730,7 @@ public final class ForgeOrchestrator: ObservableObject {
         publishTask?.cancel()
         isProbing = false
         isBuilding = false
+        buildWorkerRunning = false
         isPublishing = false
     }
 }
@@ -734,13 +751,31 @@ public struct ForgeCanceledLeftover: Equatable, Sendable {
     public let sourceDownloadedBytes: Int64?
     /// The model folder a downloaded source is kept in.
     public let modelFolder: String
+    /// True while the canceled build worker is still exiting and flushing
+    /// dirty mmap pages (so a header-only 4 KB pre-exit read is not shown as final).
+    public let isFinalizing: Bool
+
+    public init(
+        outputFolder: String,
+        outputBytes: Int64?,
+        sourceDownloadedBytes: Int64?,
+        modelFolder: String,
+        isFinalizing: Bool = false
+    ) {
+        self.outputFolder = outputFolder
+        self.outputBytes = outputBytes
+        self.sourceDownloadedBytes = sourceDownloadedBytes
+        self.modelFolder = modelFolder
+        self.isFinalizing = isFinalizing
+    }
 
     /// What a build canceled at this point left behind.
     static func after(
         download: ForgeDownloadProgress?,
         source: String?,
         modelFolder: String,
-        outputFolder: URL
+        outputFolder: URL,
+        isFinalizing: Bool = false
     ) -> ForgeCanceledLeftover {
         let ownCopy = source.flatMap(MTPLXModelOption.canonicalFolderPath) != nil
             || download?.isCopyAlreadyOnDisk == true
@@ -749,17 +784,20 @@ public struct ForgeCanceledLeftover: Equatable, Sendable {
             outputFolder: outputFolder.path,
             outputBytes: allocatedBytes(in: outputFolder),
             sourceDownloadedBytes: ownCopy || downloaded <= 0 ? nil : downloaded,
-            modelFolder: modelFolder
+            modelFolder: modelFolder,
+            isFinalizing: isFinalizing
         )
     }
 
-    /// The same note with the unfinished model's size read from disk again.
+    /// The same note with the unfinished model's size read from disk again
+    /// after the worker has exited.
     func weighedAgain() -> ForgeCanceledLeftover {
         ForgeCanceledLeftover(
             outputFolder: outputFolder,
             outputBytes: Self.allocatedBytes(in: URL(fileURLWithPath: outputFolder, isDirectory: true)),
             sourceDownloadedBytes: sourceDownloadedBytes,
-            modelFolder: modelFolder
+            modelFolder: modelFolder,
+            isFinalizing: false
         )
     }
 
@@ -773,10 +811,21 @@ public struct ForgeCanceledLeftover: Equatable, Sendable {
         }
         var lines: [String] = []
         if let outputBytes {
-            lines.append(tr(
-                "The unfinished model, %@, is in %@. Delete that folder if you no longer want it.",
-                size(outputBytes), shown(outputFolder)
-            ))
+            // While the worker is still exiting, an unflushed mmap file (such
+            // as ngram-table.partial) can report only its 4 KB header block on
+            // APFS until exit flushes dirty pages; hold off quoting a tiny size
+            // until `weighedAgain()` runs after worker exit.
+            if isFinalizing && outputBytes <= 65_536 {
+                lines.append(tr(
+                    "The unfinished model is in %@. Sizing it once the build stops.",
+                    shown(outputFolder)
+                ))
+            } else {
+                lines.append(tr(
+                    "The unfinished model, %@, is in %@. Delete that folder if you no longer want it.",
+                    size(outputBytes), shown(outputFolder)
+                ))
+            }
         }
         if let sourceDownloadedBytes {
             lines.append(tr(
@@ -795,15 +844,28 @@ public struct ForgeCanceledLeftover: Equatable, Sendable {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory),
               isDirectory.boolValue else { return nil }
-        let keys: Set<URLResourceKey> = [.isRegularFileKey, .totalFileAllocatedSizeKey]
-        guard let files = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: Array(keys)) else {
+        let keys: Set<URLResourceKey> = [
+            .isRegularFileKey,
+            .totalFileAllocatedSizeKey,
+            .fileAllocatedSizeKey,
+            .fileSizeKey,
+        ]
+        guard let files = FileManager.default.enumerator(
+            at: folder,
+            includingPropertiesForKeys: Array(keys),
+            options: []
+        ) else {
             return 0
         }
         var total: Int64 = 0
         for case let file as URL in files {
             let values = try? file.resourceValues(forKeys: keys)
             if values?.isRegularFile == true {
-                total += Int64(values?.totalFileAllocatedSize ?? 0)
+                let bytes = values?.totalFileAllocatedSize
+                    ?? values?.fileAllocatedSize
+                    ?? values?.fileSize
+                    ?? 0
+                total += Int64(bytes)
             }
         }
         return total

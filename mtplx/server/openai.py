@@ -4278,8 +4278,16 @@ def _open_agent_client_later(state: Any, *, delay_s: float = 1.0) -> None:
         import atexit
 
         from mtplx import agent_clients
+        from mtplx.server.codex_models import resolve_model_catalog_and_display
 
         name = agent_clients.DISPLAY_NAMES[client]
+        desktop_display_name = None
+        if client == "claude-code":
+            desktop_display_name, _, _ = resolve_model_catalog_and_display(
+                model_id=str(args.model_id),
+                model_path=getattr(getattr(state, "runtime", None), "model_path", None),
+                model_ref=getattr(args, "model", None),
+            )
         result = agent_clients.open_desktop_copy(
             client,
             app,
@@ -4290,6 +4298,7 @@ def _open_agent_client_later(state: Any, *, delay_s: float = 1.0) -> None:
             vision=vision,
             workspace=workspace,
             tool_search=_served_template_lists_tools_as_json_lines(state),
+            model_display_name=desktop_display_name,
         )
         if not result.get("ok"):
             _startup_line(
@@ -55653,8 +55662,17 @@ def create_app(state: ServerState) -> FastAPI:
         now = int(time.time())
         entries: list[dict[str, Any]] = []
         has_vision = False
+        display_name = state.model_id
+        description = ""
         if wanted in (None, "chat"):
             has_vision = _server_vision_spec(state) is not None
+            model_path = getattr(getattr(state, "runtime", None), "model_path", None)
+            model_ref = getattr(getattr(state, "args", None), "model", None)
+            display_name, description, _ = resolve_model_catalog_and_display(
+                model_id=state.model_id,
+                model_path=model_path,
+                model_ref=model_ref,
+            )
             entries.append(
                 {
                     "id": state.model_id,
@@ -55662,6 +55680,9 @@ def create_app(state: ServerState) -> FastAPI:
                     "created": now,
                     "owned_by": "mtplx",
                     "capability": "chat",
+                    "display_name": display_name,
+                    "anthropic_family_tier": "opus",
+                    "is_family_default": True,
                     "supports_vision": has_vision,
                     "modalities": {
                         "input": ["text", "image"] if has_vision else ["text"],
@@ -55670,6 +55691,7 @@ def create_app(state: ServerState) -> FastAPI:
                     "context_length": state.context_window,
                     "max_context_length": state.context_window,
                     "max_model_len": state.context_window,
+                    "max_input_tokens": state.context_window,
                 }
             )
         retrieval = getattr(state, "retrieval", None)
@@ -55700,13 +55722,6 @@ def create_app(state: ServerState) -> FastAPI:
         ):
             codex_models: list[dict[str, Any]] = []
             if wanted in (None, "chat"):
-                model_path = getattr(getattr(state, "runtime", None), "model_path", None)
-                model_ref = getattr(getattr(state, "args", None), "model", None)
-                display_name, description, _ = resolve_model_catalog_and_display(
-                    model_id=state.model_id,
-                    model_path=model_path,
-                    model_ref=model_ref,
-                )
                 codex_models.append(
                     build_codex_model_info(
                         slug=state.model_id,

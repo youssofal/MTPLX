@@ -1029,6 +1029,7 @@ def build_claude_desktop_plan(
     api_key: str | None,
     user_data: str | Path | None = None,
     tool_search: bool = True,
+    model_display_name: str | None = None,
 ) -> dict[str, Any]:
     """Claude desktop on MTPLX in its own instance. Not yet run on a model.
 
@@ -1038,16 +1039,29 @@ def build_claude_desktop_plan(
     config (14 MCP servers, 3 plugins) the first request then carried 901
     tools, 307,363 prompt tokens on Flash-Next, past the 262,144 window, so no
     session could start; with it, 34 tools and 41,582 tokens (17 Nov,
-    Claude 5.11492.5, bundled Claude Code 2.1.325)."""
+    Claude 5.11492.5, bundled Claude Code 2.1.325).
+
+    ``model_display_name`` sets ``labelOverride`` on the gateway model entry
+    (alongside ``anthropicFamilyTier`` and ``isFamilyDefault``) so the Claude
+    Desktop picker displays MTPLX's real model name while keeping the
+    gateway-accepted Anthropic model alias."""
 
     data_dir = str(user_data or claude_desktop_user_data())
     library = Path(data_dir + "-3p") / "configLibrary"
+    model_entry: dict[str, Any] = {
+        "anthropicFamilyTier": "opus",
+        "isFamilyDefault": True,
+        "name": CLAUDE_DESKTOP_MODEL_ALIAS,
+    }
+    label = str(model_display_name or "").strip()
+    if label:
+        model_entry["labelOverride"] = label
     entry = {
         "deploymentMode": "3p",
         "inferenceProvider": "gateway",
         "inferenceGatewayBaseUrl": base_url.rstrip("/"),
         "inferenceGatewayApiKey": api_key or LOCAL_API_KEY,
-        "inferenceModels": [{"name": CLAUDE_DESKTOP_MODEL_ALIAS}],
+        "inferenceModels": [model_entry],
         "toolSearchEnabled": bool(tool_search),
     }
     return {
@@ -1077,6 +1091,7 @@ def open_claude_desktop(
     api_key: str | None,
     app: dict[str, Any] | None = None,
     tool_search: bool = True,
+    model_display_name: str | None = None,
 ) -> dict[str, Any]:
     """Open the Claude app as MTPLX's own instance. Never the user's own
     Claude app, its data folder or ~/.claude. Experimental, not yet run on a
@@ -1088,7 +1103,11 @@ def open_claude_desktop(
     if not app:
         return {"ok": False, "error": "the Claude desktop app is not installed"}
     plan = build_claude_desktop_plan(
-        app_path=app["path"], base_url=base_url, api_key=api_key, tool_search=tool_search
+        app_path=app["path"],
+        base_url=base_url,
+        api_key=api_key,
+        tool_search=tool_search,
+        model_display_name=model_display_name,
     )
     for folder in plan["folders"]:
         Path(folder).mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1145,6 +1164,7 @@ def open_desktop_copy(
     vision: bool = False,
     workspace: str | None = None,
     tool_search: bool = True,
+    model_display_name: str | None = None,
 ) -> dict[str, Any]:
     """Open the app ``desktop_app_for(client)`` found, on this server.
     ``tool_search``: the server's health ``anthropic_tool_search`` (Claude's
@@ -1160,8 +1180,19 @@ def open_desktop_copy(
             workspace=workspace or os.getcwd(),
         )
     if client == "claude-code":
+        resolved_display = model_display_name
+        if resolved_display is None and str(model_id or "").strip():
+            from mtplx.server.codex_models import resolve_model_catalog_and_display
+
+            resolved_display, _, _ = resolve_model_catalog_and_display(
+                model_id=str(model_id)
+            )
         return open_claude_desktop(
-            base_url=base_url, api_key=api_key, app=app, tool_search=tool_search
+            base_url=base_url,
+            api_key=api_key,
+            app=app,
+            tool_search=tool_search,
+            model_display_name=resolved_display,
         )
     return open_codex_desktop(
         base_url=base_url,
@@ -1318,17 +1349,32 @@ def app_parity_fixture() -> dict[str, Any]:
         )
     claude_desktop_rows = [
         {
-            "inputs": {"base_url": base_url, "api_key": api_key},
+            "inputs": {
+                "base_url": base_url,
+                "api_key": api_key,
+                "model_display_name": model_display_name,
+            },
             "plan": build_claude_desktop_plan(
                 app_path="/Applications/Claude.app",
                 base_url=base_url,
                 api_key=api_key,
                 user_data="<user-data>",
+                model_display_name=model_display_name,
             ),
         }
-        for base_url, api_key in [
-            *((case["base_url"], case["api_key"]) for case in FIXTURE_CASES),
-            ("http://127.0.0.1:8000/", 'sk-"quoted"'),
+        for base_url, api_key, model_display_name in [
+            (FIXTURE_CASES[0]["base_url"], FIXTURE_CASES[0]["api_key"], None),
+            (
+                FIXTURE_CASES[1]["base_url"],
+                FIXTURE_CASES[1]["api_key"],
+                "Qwen 3.8 27B Optimized Speed",
+            ),
+            (
+                FIXTURE_CASES[2]["base_url"],
+                FIXTURE_CASES[2]["api_key"],
+                "Qwen 4 35B-A3B Bare Speed",
+            ),
+            ("http://127.0.0.1:8000/", 'sk-"quoted"', 'Custom "Local" Pack'),
         ]
     ]
     return {

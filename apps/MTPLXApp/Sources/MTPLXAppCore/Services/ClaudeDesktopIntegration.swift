@@ -62,33 +62,49 @@ public enum ClaudeDesktopIntegration {
     /// `anthropic_tool_search`: a server that says it cannot serve tool
     /// search gets `false`, and one that does not say (an older server)
     /// gets `true`, as its clients always did.
+    ///
+    /// `modelDisplayName` sets `labelOverride` on the gateway model entry
+    /// (alongside `anthropicFamilyTier` and `isFamilyDefault`) so the Claude
+    /// app picker shows MTPLX's real model name while keeping the
+    /// gateway-accepted Anthropic model alias.
     public static func plan(
         appPath: String,
         baseURL: String,
         apiKey: String?,
         userData: String,
-        toolSearch: Bool = true
+        toolSearch: Bool = true,
+        modelDisplayName: String? = nil
     ) -> ClaudeDesktopPlan {
         let library = userData + "-3p/configLibrary"
         var base = baseURL
         while base.hasSuffix("/") { base.removeLast() }
         let q = AgentCLIIntegration.jsonString
         let meta = "{\n  \"appliedId\": \(q(configID))\n}\n"
+        var modelLines = [
+            "    {",
+            "      \"anthropicFamilyTier\": \"opus\",",
+            "      \"isFamilyDefault\": true,",
+        ]
+        if let label = modelDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !label.isEmpty
+        {
+            modelLines.append("      \"labelOverride\": \(q(label)),")
+        }
+        modelLines.append("      \"name\": \(q(modelAlias))")
+        modelLines.append("    }")
         // json.dumps(entry, indent=2, sort_keys=True)
-        let entry = [
+        let entry = ([
             "{",
             "  \"deploymentMode\": \"3p\",",
             "  \"inferenceGatewayApiKey\": \(q(apiKey ?? AgentCLIIntegration.localAPIKey)),",
             "  \"inferenceGatewayBaseUrl\": \(q(base)),",
             "  \"inferenceModels\": [",
-            "    {",
-            "      \"name\": \(q(modelAlias))",
-            "    }",
+        ] + modelLines + [
             "  ],",
             "  \"inferenceProvider\": \"gateway\",",
             "  \"toolSearchEnabled\": \(toolSearch ? "true" : "false")",
             "}",
-        ].joined(separator: "\n") + "\n"
+        ]).joined(separator: "\n") + "\n"
         return ClaudeDesktopPlan(
             argv: ["/usr/bin/open", "-n", appPath, "--args", "--user-data-dir=\(userData)"],
             files: [
@@ -114,14 +130,16 @@ extension AgentCLIIntegration {
         app: ClaudeDesktopApp,
         baseURL: URL,
         apiKey: String?,
-        toolSearch: Bool = true
+        toolSearch: Bool = true,
+        modelDisplayName: String? = nil
     ) async -> AgentCLILaunchResult {
         let plan = ClaudeDesktopIntegration.plan(
             appPath: app.path,
             baseURL: baseURL.absoluteString,
             apiKey: apiKey,
             userData: claudeDesktopUserData.path,
-            toolSearch: toolSearch
+            toolSearch: toolSearch,
+            modelDisplayName: modelDisplayName
         )
         let command = plan.argv.map(Self.shellQuote).joined(separator: " ")
         func result(_ action: AgentCLILaunchAction, _ detail: String) -> AgentCLILaunchResult {

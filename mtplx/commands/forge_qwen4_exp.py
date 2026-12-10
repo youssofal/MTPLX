@@ -387,37 +387,44 @@ def write_ngram_sidecar(
                                offset=data_start + info["data_offsets"][0], shape=tuple(info["shape"]))
     row = 0
     started = time.monotonic()
-    for n, ((key, path), count) in enumerate(zip(shards, rows_per)):
-        # Read the shard into RAM first. mx.load hands back a file-backed
-        # (mmap) array, so the quantize kernel would page the shard in from
-        # the source disk *inside* its command buffer; a cold or throttled
-        # external SSD then trips the Metal GPU watchdog (seen at shard 27/128
-        # on a Thunderbolt NVMe after the page cache was churned).
-        header, data_start = read_safetensors_header(path)
-        info = header[key]
-        raw = np.fromfile(
-            path, dtype=np.uint16, count=count * dim,
-            offset=data_start + int(info["data_offsets"][0]),
-        ).reshape(count, dim)
-        table = mx.array(raw).view(mx.bfloat16)
-        if bits == 0:
-            maps["ngram.weight"][row:row + count] = np.asarray(table.astype(mx_float).view(mx.uint16))
-        else:
-            q, s, b = mx.quantize(table, group_size=group, bits=bits)
-            s_out = s.astype(mx_float)
-            b_out = b.astype(mx_float)
-            mx.eval(q, s_out, b_out)
-            maps["ngram.weight"][row:row + count] = np.asarray(q)
-            maps["ngram.scales"][row:row + count] = np.asarray(s_out.view(mx.uint16))
-            maps["ngram.biases"][row:row + count] = np.asarray(b_out.view(mx.uint16))
-            del q, s, b, s_out, b_out
-        del table
-        mx.clear_cache()
-        row += count
-        progress("convert", 0.30 * (n + 1) / len(shards), "ngram_sidecar", False)
-    for m in maps.values():
-        m.flush()
-    del maps
+    try:
+        for n, ((key, path), count) in enumerate(zip(shards, rows_per)):
+            # Read the shard into RAM first. mx.load hands back a file-backed
+            # (mmap) array, so the quantize kernel would page the shard in from
+            # the source disk *inside* its command buffer; a cold or throttled
+            # external SSD then trips the Metal GPU watchdog (seen at shard 27/128
+            # on a Thunderbolt NVMe after the page cache was churned).
+            header, data_start = read_safetensors_header(path)
+            info = header[key]
+            raw = np.fromfile(
+                path, dtype=np.uint16, count=count * dim,
+                offset=data_start + int(info["data_offsets"][0]),
+            ).reshape(count, dim)
+            table = mx.array(raw).view(mx.bfloat16)
+            if bits == 0:
+                maps["ngram.weight"][row:row + count] = np.asarray(table.astype(mx_float).view(mx.uint16))
+            else:
+                q, s, b = mx.quantize(table, group_size=group, bits=bits)
+                s_out = s.astype(mx_float)
+                b_out = b.astype(mx_float)
+                mx.eval(q, s_out, b_out)
+                maps["ngram.weight"][row:row + count] = np.asarray(q)
+                maps["ngram.scales"][row:row + count] = np.asarray(s_out.view(mx.uint16))
+                maps["ngram.biases"][row:row + count] = np.asarray(b_out.view(mx.uint16))
+                del q, s, b, s_out, b_out
+            del table
+            mx.clear_cache()
+            # Flush dirty mmap pages per shard so APFS commits real extents
+            # incrementally (avoiding multi-GB dirty page buildup and stale 4 KB
+            # allocated-size reads if the user cancels mid-conversion).
+            for m in maps.values():
+                m.flush()
+            row += count
+            progress("convert", 0.30 * (n + 1) / len(shards), "ngram_sidecar", False)
+    finally:
+        for m in maps.values():
+            m.flush()
+        del maps
     os.replace(partial, out)
     _log(f"n-gram table written in {time.monotonic() - started:.0f}s")
     return {"rows": rows, "dim": dim, "bits": bits, "group_size": group, "bytes": total, "float_dtype": float_header_dtype}
