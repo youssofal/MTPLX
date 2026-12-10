@@ -1095,8 +1095,23 @@ def test_family_settings_qsa_kv_int8_and_kill_switch_and_guards() -> None:
     )
     assert st_default["MTPLX_QSA_KV_INT8"] == "auto"
     assert "MTPLX_SMODE_KV_QUANT" not in st_default
-    # GATE-UNPIN invariant: depth candidates stays pinned at "4" until GPU gate flips it.
-    assert st_default["MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES"] == "4"
+    # Gate #2 default: tensor-unit qwen4_moe S-Mode uses adaptive (4, 8) depth candidates;
+    # dense qwen3_8 and non-tensor-unit qwen4_moe stay pinned at "4".
+    assert st_default["MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES"] == "4,8"
+    st_non_nax = fs.smode_env_stamp(
+        "qwen4_moe",
+        compute_mode="smode_std",
+        capabilities=(),
+        env={},
+    )
+    assert st_non_nax["MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES"] == "4"
+    st_dense = fs.smode_env_stamp(
+        "qwen3_8",
+        compute_mode="smode_std",
+        capabilities=(fs.TENSOR_UNIT_GPU,),
+        env={},
+    )
+    assert st_dense["MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES"] == "4"
     assert fs.smode_qsa_kv_int8_enabled(
         "qwen4_moe", compute_mode="smode_std", capabilities=(fs.TENSOR_UNIT_GPU,), env={}
     ) is True

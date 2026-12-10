@@ -891,10 +891,17 @@ def test_overdrive_off_mode_skips_thermalforge_subprocesses_and_caches_negative_
         platform="darwin",
     )
     assert not any("thermalforge" in str(cmd).lower() for cmd in spawn_calls)
-    # Subsequent /health calls in mode="off" must spawn ZERO subprocesses of any kind!
+    # First /health call in mode="off" may perform the one-time cached High Power
+    # capability check (`pmset -g cap`), NEVER thermalforge; subsequent /health calls
+    # must spawn ZERO subprocesses of any kind!
     spawn_calls.clear()
     payload = gov.health_payload()
     assert payload["mode"] == "off"
+    assert not any("thermalforge" in str(cmd).lower() for cmd in spawn_calls)
+    assert spawn_calls in ([], [["/usr/bin/pmset", "-g", "cap"]])
+    spawn_calls.clear()
+    payload2 = gov.health_payload()
+    assert payload2["mode"] == "off"
     assert spawn_calls == []
 
     # Verify negative lookup cache (>=60s TTL) prevents repeated subprocess storms.

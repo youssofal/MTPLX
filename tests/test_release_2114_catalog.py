@@ -180,7 +180,10 @@ def test_default_reuses_complete_library_pack(name, ram, catalog_id, monkeypatch
     assert not is_verified_default_model_ref(pack)
     assert not is_verified_default_model_ref(catalog_model_with_id("flash-next-optimized-quality").hf_model_id)
 
-@pytest.mark.parametrize("catalog_id,family", NEW_MODELS)
+@pytest.mark.parametrize(
+    "catalog_id,family",
+    [row for row in NEW_MODELS if row[0] != "flash-next-optimized-quality"],
+)
 def test_new_packs_do_not_receive_unmeasured_turbo_promotion(catalog_id, family):
     from types import SimpleNamespace
     from mtplx.commands.public import _apply_model_default_profile

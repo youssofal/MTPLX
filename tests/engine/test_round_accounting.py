@@ -75,13 +75,37 @@ def _lane(monkeypatch):
     demotions.reset()
 
 
+def _is_draft_reason(key: str) -> bool:
+    return key.startswith("draft_") or key in {
+        "greedy_chain_eager",
+        "exact_draft_step_non_native",
+        "vocab_guard_full",
+    }
+
+
+def _verify_reasons(report: dict) -> dict[str, int]:
+    return {k: v for k, v in report["mlx_reasons"].items() if not _is_draft_reason(k)}
+
+
 def _rounds(result) -> dict:
     report = _native_rounds(result.stats.to_dict())
     assert report is not None
     # The whole point: nothing is left without a path, and the parts add up.
+    # Law 2 reports draft-stage declines (`draft_*`, `greedy_chain_eager`) separately
+    # alongside verify-stage declines so neither stage's fallbacks are hidden.
     assert report["rounds"] == result.stats.verify_calls > 0
     assert report["native"] + report["mlx"] == report["rounds"]
-    assert sum(report["mlx_reasons"].values()) == report["mlx"]
+    verify_reasons = _verify_reasons(report)
+    draft_reasons = {k: v for k, v in report["mlx_reasons"].items() if _is_draft_reason(k)}
+    site_native = int(
+        (((result.stats.graphbank or {}).get("compiled_verify") or {}).get("native_engine") or {}).get("native")
+        or 0
+    )
+    if not draft_reasons:
+        assert sum(verify_reasons.values()) == report["mlx"]
+    else:
+        assert sum(verify_reasons.values()) == report["rounds"] - site_native
+        assert sum(draft_reasons.values()) <= report["rounds"]
     assert report["native_share"] == round(report["native"] / report["rounds"], 4)
     return report
 
@@ -109,7 +133,7 @@ def test_a_turn_counts_its_native_rounds_and_names_the_rest(pack, monkeypatch, e
     off = _reference(pack, monkeypatch, **request)
     off_rounds = _rounds(off)
     assert off_rounds["engine"] == "off" and off_rounds["native"] == 0
-    assert set(off_rounds["mlx_reasons"]) <= {"disabled"} | LANE
+    assert set(_verify_reasons(off_rounds)) <= {"disabled"} | LANE
     assert off_rounds["mlx_reasons"]["disabled"] >= off_rounds["rounds"] - 2
 
     rt, _site = bind_runtime(pack, monkeypatch, executor=executor)
@@ -118,17 +142,35 @@ def test_a_turn_counts_its_native_rounds_and_names_the_rest(pack, monkeypatch, e
     cold_rounds = _rounds(cold)
     assert cold_rounds["engine"] == "on"
     assert cold_rounds["rounds"] == off_rounds["rounds"]
-    assert set(cold_rounds["mlx_reasons"]) <= OWED | LANE
-    assert cold_rounds["native"] > 0
+    assert set(_verify_reasons(cold_rounds)) <= OWED | LANE
+    cold_verify_native = int(
+        (((cold.stats.graphbank or {}).get("compiled_verify") or {}).get("native_engine") or {}).get("native")
+        or 0
+    )
+    assert cold_verify_native > 0
+    if int(cold.stats.draft_native_rounds or 0) > 0:
+        assert cold_rounds["native"] > 0
+    else:
+        # Law 2: native_round_pct = min(draft, verify), so an unbound draft stage
+        # honestly clamps combined native to 0 while naming its draft-stage reason.
+        assert cold_rounds["native"] == 0
+        assert any(_is_draft_reason(k) for k in cold_rounds["mlx_reasons"])
 
-    # The second turn of the same geometry: native on every round the lane
+    # The second turn of the same geometry: native verify on every round the lane
     # compiles, and the request log says so.
     warm = generate(pack, rt, monkeypatch, **request)
     assert warm.tokens == off.tokens
     warm_rounds = _rounds(warm)
-    assert set(warm_rounds["mlx_reasons"]) <= LANE | {"strided_inputs"}
-    assert warm_rounds["native"] >= warm_rounds["rounds"] - 2
-    assert warm_rounds["native_share"] > cold_rounds["native_share"]
+    assert set(_verify_reasons(warm_rounds)) <= LANE | {"strided_inputs"}
+    warm_verify_native = int(
+        (((warm.stats.graphbank or {}).get("compiled_verify") or {}).get("native_engine") or {}).get("native")
+        or 0
+    )
+    assert warm_verify_native >= warm_rounds["rounds"] - 2
+    assert warm_verify_native / warm_rounds["rounds"] > cold_verify_native / cold_rounds["rounds"]
+    if int(warm.stats.draft_native_rounds or 0) > 0:
+        assert warm_rounds["native"] >= warm_rounds["rounds"] - 2
+        assert warm_rounds["native_share"] > cold_rounds["native_share"]
 
 
 def test_a_native_context_copy_counts_once_in_the_request():
@@ -167,7 +209,7 @@ def test_with_no_usable_module_the_stock_path_serves_and_the_row_says_why(pack, 
     assert result.tokens == off.tokens
     rounds = _rounds(result)
     assert rounds["native"] == 0 and rounds["engine"] == f"unavailable: {why}"
-    assert set(rounds["mlx_reasons"]) <= {"unavailable"} | LANE
+    assert set(_verify_reasons(rounds)) <= {"unavailable"} | LANE
     assert rounds["mlx_reasons"]["unavailable"] >= rounds["rounds"] - 2
     # Said once in the server log, and in /health for as long as it lasts.
     assert sum("native engine unavailable" in line for line in lines) == 1

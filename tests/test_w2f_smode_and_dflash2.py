@@ -293,7 +293,15 @@ def test_smode_env_stamp_preserves_lossless_w1a_and_enables_qwen4_moe_levers() -
         assert st["MTPLX_BLOCK_DRAFTER_BATCHED_ACCEPT"] == "1"
         assert "MTPLX_SMODE_KV_QUANT" not in st
         if fam == "qwen4_moe":
-            assert st["MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES"] == "4"
+            assert st["MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES"] == "4,8"
+            st_non_nax = fs.smode_env_stamp(
+                fam, compute_mode="smode_std", capabilities=(), env={}
+            )
+            assert st_non_nax["MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES"] == "4"
+            st_dense = fs.smode_env_stamp(
+                "qwen3_8", compute_mode="smode_std", capabilities=(fs.TENSOR_UNIT_GPU,), env={}
+            )
+            assert st_dense["MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES"] == "4"
         st_q4 = fs.smode_env_stamp(
             fam,
             compute_mode="smode_std",

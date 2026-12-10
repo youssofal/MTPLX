@@ -136,7 +136,16 @@ def test_the_public_calls_serve_behind_their_switches_and_only_in_prefill(monkey
             assert np.array_equal(base._bits(tiles.switch_gate_up(sw, tok, row_map, idx)), base._bits(h_ref))
             assert np.array_equal(base._bits(tiles.switch_down(sw.down_proj, h_ref, idx)), base._bits(y_ref))
     stats = tiles.stats()
-    assert stats == {"down_calls": 2, "gate_up_calls": 2, "fallbacks": 0, "checks": 2, "check_failures": 0}
+    assert stats == {
+        "down_calls": 2,
+        "gate_up_calls": 2,
+        "gate_up_a8_calls": 0,
+        "fused_out_h32_calls": 0,
+        "one_expert_views_bound": 0,
+        "fallbacks": 0,
+        "checks": 2,
+        "check_failures": 0,
+    }
 
 
 def test_the_real_reduction_widths(monkeypatch):
