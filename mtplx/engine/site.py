@@ -1097,6 +1097,36 @@ def copies_only(
     return _copies_only_check(shorter, longer, same_layout=same_layout) is None
 
 
+def _merge_recorded_barriers(target: ProgramIR, other: ProgramIR) -> None:
+    """Union recorded ``barrier_before`` flags from ``other`` onto ``target``.
+
+    MLX's stream-global auto-commit counter can split compute encoders
+    (``endEncoding``) at different launch indices between two recordings of
+    the exact same graph (e.g. when adaptive widths or prefills shift the
+    stream op phase). Replayed programs recompute exact hazard barriers by
+    default (``minimal``/``named``), and taking the union of recorded barriers
+    keeps ``recorded`` mode strictly safer than either recording alone.
+    """
+
+    for step_a, step_b in zip(target.steps, other.steps):
+        if step_b.barrier_before and not step_a.barrier_before:
+            step_a.barrier_before = True
+
+
+def _compare_steps_ignore_barriers_only(
+    first: ProgramIR,
+    second: ProgramIR,
+    *,
+    same_bytes: bool,
+) -> bool:
+    return (
+        compare_structure(
+            first, second, same_bytes=same_bytes, _ignore_barriers=True
+        )
+        is None
+    )
+
+
 def _input_writes(ir: ProgramIR) -> list:
     """Per launch, its writes into declared inputs: (slot, input index, offset from the input)."""
     by_id = {buf.id: buf for buf in ir.buffers}
@@ -1466,11 +1496,14 @@ def compare_structure(
         where = f"launch {position} ({a.kernel_name})"
         if a.kernel_name != b.kernel_name:
             return f"launch {position}: kernel {a.kernel_name} against {b.kernel_name}"
-        if (a.dispatch != b.dispatch
-                or (not _ignore_barriers and a.barrier_before != b.barrier_before)
-                or a.mark != b.mark
-                or getattr(a, "tg_memory", None) != getattr(b, "tg_memory", None)):
-            return f"{where}: grid, barrier or mark differs"
+        if a.dispatch != b.dispatch:
+            return f"{where}: grid differs ({a.dispatch} against {b.dispatch})"
+        if not _ignore_barriers and a.barrier_before != b.barrier_before:
+            return f"{where}: barrier differs ({a.barrier_before} against {b.barrier_before})"
+        if a.mark != b.mark:
+            return f"{where}: mark differs ({a.mark!r} against {b.mark!r})"
+        if getattr(a, "tg_memory", None) != getattr(b, "tg_memory", None):
+            return f"{where}: tg_memory differs"
         inline_a, inline_b = sorted(a.inline), sorted(b.inline)
         if [(i, len(d)) for i, d in inline_a] != [(i, len(d)) for i, d in inline_b]:
             return f"{where}: inline arguments differ in slot or length"
@@ -3219,15 +3252,23 @@ class ReplaySite:
             if difference is None:
                 self.counters["stability_checked"] += 1
                 return "same"
+            if _compare_steps_ignore_barriers_only(
+                first, ir, same_bytes=self._settle_copies
+            ):
+                _merge_recorded_barriers(first, ir)
+                self.counters["stability_checked"] += 1
+                return "same"
             if not same_layout:
                 struct_diff = compare_structure(
                     first,
                     ir,
                     same_bytes=self._settle_copies,
                     _ignore_inline_bytes=True,
+                    _ignore_barriers=True,
                 )
                 if struct_diff is None and _same_observable_input_writes(first, ir):
                     if not self._settle_copies and not _has_packed_struct_non_stride_diff(first, ir):
+                        _merge_recorded_barriers(first, ir)
                         self.counters["stability_not_comparable"] += 1
                         self._say(
                             "layout",
@@ -3238,7 +3279,13 @@ class ReplaySite:
                         return "same"
                     if self._settle_copies:
                         norm_a, norm_b = _normalize_free_stride_pair(first, ir)
-                        if compare_structure(norm_a, norm_b, same_bytes=True) is None:
+                        if (
+                            compare_structure(
+                                norm_a, norm_b, same_bytes=True, _ignore_barriers=True
+                            )
+                            is None
+                        ):
+                            _merge_recorded_barriers(first, ir)
                             self.counters["stability_not_comparable"] += 1
                             self._say(
                                 "layout",

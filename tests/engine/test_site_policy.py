@@ -1620,3 +1620,52 @@ def test_compare_structure_tracks_output_slot_and_partial_writes():
         mk([buf(0, "input", 0, clobbered=True), buf(3, "temp")], [st(0, "in", [(0, 0, 2048, "r"), (1, 3, 0, "w")]), st(1, "ow", [(0, 3, 0, "r"), (1, 0, 0, "w")]), st(2, "rd", [(0, 0, 0, "r"), (1, 3, 0, "w")])], in_off=2048),
         mk([buf(0, "input", 0), buf(1, "temp"), buf(3, "temp")], [st(0, "in", [(0, 0, 0, "r"), (1, 3, 0, "w")]), st(1, "ow", [(0, 3, 0, "r"), (1, 1, 0, "w")]), st(2, "rd", [(0, 1, 0, "r"), (1, 3, 0, "w")])], in_off=0),
     ) is None
+
+
+def test_encoder_split_barrier_shift_settles_with_barrier_union_while_grid_diff_refuses():
+    """Two identical recordings that differ only in MLX encoder-split ``barrier_before``
+    (e.g. adaptive width phase shift) settle as one program and union recorded barriers,
+    while a genuine grid difference still refuses with an explicit grid diagnostic."""
+    from mtplx.engine.ir import ArrayIR, BufferIR, ProgramIR, StepIR
+    from mtplx.engine.site import _Entry, compare_structure
+
+    def make_ir(*, barrier1: bool = False, barrier2: bool = False, grid2=(1, 1, 1)) -> ProgramIR:
+        bufs = [BufferIR(0, "input", 16, index=0), BufferIR(1, "temp", 16)]
+        steps = [
+            StepIR(0, "k0", [(0, 0, 0, "r"), (1, 1, 0, "w")], [], ("threads", (4, 1, 1), (4, 1, 1))),
+            StepIR(1, "compute_dynamic_offset_int32", [(0, 1, 0, "r"), (1, 1, 0, "w")], [], ("threads", (1, 1, 1), (1, 1, 1)), barrier_before=barrier1),
+            StepIR(2, "block_softmax_float32", [(0, 1, 0, "r"), (1, 1, 0, "w")], [], ("threads", grid2, (1, 1, 1)), barrier_before=barrier2),
+        ]
+        return ProgramIR(
+            name="barrier_shift",
+            buffers=bufs,
+            steps=steps,
+            inputs=[ArrayIR(buffer=0, offset=0, shape=(4,), dtype="float32")],
+            outputs=[ArrayIR(buffer=1, offset=0, shape=(4,), dtype="float32")],
+        )
+
+    first = make_ir(barrier1=True, barrier2=False)
+    second = make_ir(barrier1=False, barrier2=True)
+    # Direct compare_structure reports the exact barrier field difference.
+    diff = compare_structure(first, second)
+    assert diff is not None and "barrier differs" in diff
+
+    # _one_program settles barrier-only encoder-split differences and unions barriers.
+    site = _site(FakeEngine(_fn), settle_copies=True)
+    entry = _Entry("abc123")
+    entry.state = "candidate"
+    entry.ir = first
+    verdict = site._one_program(entry, second)
+    assert verdict == "same"
+    assert site.report()["programs_refused"] == {}
+    assert [s.barrier_before for s in entry.ir.steps] == [False, True, True]
+
+    # Genuine dispatch/grid difference still refuses with an explicit grid diagnostic.
+    grid_diff = make_ir(barrier1=True, barrier2=False, grid2=(8, 1, 1))
+    entry2 = _Entry("def456")
+    entry2.state = "candidate"
+    entry2.ir = make_ir(barrier1=True)
+    verdict2 = site._one_program(entry2, grid_diff)
+    assert verdict2 == "refused"
+    assert site.report()["programs_refused"] == {"signature_unstable": 1}
+    assert "grid differs" in site.last_refusal["detail"]
