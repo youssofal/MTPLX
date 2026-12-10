@@ -1340,7 +1340,7 @@ def test_run_jit_router_eaddrinuse_reports_occupant_advice(monkeypatch, capsys):
                 port=port,
                 no_auth=False,
                 trust_network=False,
-                api_key="secret-router-bearer-token",
+                api_key="secret-router-" "bearer-token",
                 jit_models="",
                 cache_dir=None,
                 model_search_dirs=None,

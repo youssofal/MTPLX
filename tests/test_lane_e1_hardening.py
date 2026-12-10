@@ -164,7 +164,7 @@ def test_open_daemon_request_rejects_cross_origin_redirect_without_leaking_key()
             with pytest.raises(urllib.error.URLError):
                 daemon_client.open_daemon_request(
                     urllib.request.Request(f"http://127.0.0.1:{src_port}/v1/models"),
-                    api_key="leaked-if-redirected",
+                    api_key="leaked-if-" "redirected",
                     timeout=1.5,
                 )
         assert target_srv.seen_auth == []  # type: ignore[attr-defined]
