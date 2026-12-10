@@ -1986,9 +1986,9 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Qwen4 35B-A3B Bare Speed",
                 "Qwen 4 Bare Speed",
             ],
-            sizeBytes: 35_716_308_678,
+            sizeBytes: 35_721_233_743,
             peakMemoryGiB: 36.0,
-            ssdResidentMemoryGiB: 26.07,
+            ssdResidentMemoryGiB: 24.0,
             recommendedFor: [.modernApple]
         ),
         MTPLXModelOption(
@@ -2006,9 +2006,9 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Qwen4 35B-A3B Optimized Speed",
                 "Qwen 4 Optimized Speed",
             ],
-            sizeBytes: 37_863_781_266,
+            sizeBytes: 38_316_661_073,
             peakMemoryGiB: 48.0,
-            ssdResidentMemoryGiB: 27.07,
+            ssdResidentMemoryGiB: 26.0,
             recommendedFor: [.modernApple]
         ),
         MTPLXModelOption(
@@ -2028,7 +2028,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             ],
             sizeBytes: 52_224_663_340,
             peakMemoryGiB: 64.0,
-            ssdResidentMemoryGiB: 40.59,
+            ssdResidentMemoryGiB: 40.0,
             recommendedFor: [.modernApple]
         ),
         // Qwen 4 35B-A3B FP16 precision siblings: the same quantized packs,
@@ -2051,9 +2051,9 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Qwen4 35B-A3B Bare Speed FP16",
                 "Qwen 4 Bare Speed FP16",
             ],
-            sizeBytes: 35_716_309_294,
+            sizeBytes: 35_721_232_534,
             peakMemoryGiB: 36.0,
-            ssdResidentMemoryGiB: 26.07,
+            ssdResidentMemoryGiB: 24.0,
             recommendedFor: [.legacyApple]
         ),
         MTPLXModelOption(
@@ -2071,9 +2071,9 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Qwen4 35B-A3B Optimized Speed FP16",
                 "Qwen 4 Optimized Speed FP16",
             ],
-            sizeBytes: 37_863_784_178,
+            sizeBytes: 38_316_660_546,
             peakMemoryGiB: 48.0,
-            ssdResidentMemoryGiB: 27.07,
+            ssdResidentMemoryGiB: 26.0,
             recommendedFor: [.legacyApple]
         ),
         MTPLXModelOption(
@@ -2093,8 +2093,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             ],
             sizeBytes: 52_224_669_477,
             peakMemoryGiB: 64.0,
-            // The FP16 S-Mode row measured higher than its BF16 parent.
-            ssdResidentMemoryGiB: 42.39,
+            ssdResidentMemoryGiB: 40.0,
             recommendedFor: [.legacyApple]
         ),
         // Qwen 3.8 Flash-Next (day-0 native, 2026-08-26): the 125B-A6B
@@ -3153,11 +3152,8 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         if normalized.contains("qwen3.5") || normalized.contains("qwen35") || normalized.contains("qwen3-5") {
             return "qwen3_5"
         }
-        if normalized.contains("step3.7") || normalized.contains("step-3.7")
-            || normalized.contains("step3.5") || normalized.contains("step-3.5")
-            || normalized.contains("step")
-        {
-            return "step"
+        if normalized.contains("inkling-2") || normalized.contains("inkling2") {
+            return "inkling2"
         }
         if normalized.contains("deepseek") {
             return "deepseek"
@@ -3165,11 +3161,11 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         if normalized.contains("laguna") {
             return "laguna"
         }
-        if normalized.contains("inkling-2") || normalized.contains("inkling2") {
-            return "inkling2"
-        }
         if normalized.contains("glm") {
             return "glm"
+        }
+        if isStepFamilyHint(normalized) {
+            return "step"
         }
 
         // Coarse metadata (arch id, model_type): only when no name marker
@@ -3321,9 +3317,9 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         if normalized.contains("gemma4") || normalized.contains("gemma-4") || normalized.contains("gemma_4") {
             return "gemma4"
         }
-        if normalized.contains("step") { return "step" }
         if normalized.contains("deepseek") { return "deepseek" }
         if normalized.contains("glm") { return "glm" }
+        if normalized == "step" || isStepFamilyHint(normalized) { return "step" }
         // The qwen4-next id is shared by Flash-Next and the released Qwen 4
         // packs. It reads as Flash-Next here, and the callers ask the
         // checkpoint's model_type to tell qwen4 and qwen4_moe apart.
@@ -3388,6 +3384,13 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             .compactMap { $0 }.contains { isBonsaiFamilyHint($0.lowercased()) }
     }
 
+    private static func isStepFamilyHint(_ normalized: String) -> Bool {
+        normalized.contains("step3")
+            || normalized.contains("step-3")
+            || normalized.contains("step_3")
+            || normalized.contains("stepfun")
+    }
+
     private static func modelFamilyFromHint(_ raw: String) -> String {
         let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if normalized.contains("inkling2") || normalized.contains("inkling-2") || normalized.contains("inkling_2") {
@@ -3397,7 +3400,6 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         if normalized.contains("gemma4") || normalized.contains("gemma-4") || normalized.contains("gemma_4") {
             return "gemma4"
         }
-        if normalized.contains("step") { return "step" }
         if normalized.contains("deepseek") { return "deepseek" }
         if normalized.contains("glm") { return "glm" }
         // qwen4_exp / Flash-Next, qwen4_moe (`qwen4_moe`, `qwen4_moe_text`,
@@ -3426,6 +3428,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         {
             return "qwen3_6"
         }
+        if normalized == "step" || isStepFamilyHint(normalized) { return "step" }
         return "unknown"
     }
 
@@ -3451,6 +3454,9 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         let currentFamily = current.trimmingCharacters(in: .whitespacesAndNewlines)
         if storedFamily.isEmpty || currentFamily.isEmpty { return false }
         if storedFamily == currentFamily { return true }
+        if Qwen4Family.isReleased(storedFamily) && Qwen4Family.isReleased(currentFamily) {
+            return true
+        }
         return qwenDepthFamily(storedFamily) && qwenDepthFamily(currentFamily)
     }
 

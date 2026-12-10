@@ -25,6 +25,9 @@ final class InklingLaunchContractTests: XCTestCase {
         "--temperature", "--top-p", "--top-k",
         "--draft-temperature", "--draft-top-p", "--draft-top-k",
         "--tool-prompt-mode", "--chat-template-profile",
+        "--adaptive-policy", "--adaptive-min-depth",
+        "--adaptive-ev-base-depth", "--adaptive-ev-warmup-full-depth-cycles",
+        "--adaptive-ev-exploration-interval",
     ]
 
     private func temporaryDirectory() -> URL {

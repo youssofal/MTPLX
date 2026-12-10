@@ -599,6 +599,12 @@ def sampler_defaults_for_model(
         return QWEN3_8_SAMPLER_DEFAULTS
     if family in {"qwen4", "qwen4_moe", "qwen4_exp"}:
         return QWEN4_EXP_SAMPLER_DEFAULTS
+    if family == "inkling2":
+        return INKLING_DESCRIPTOR.sampler_defaults
+    if family == "gemma4":
+        return GEMMA4_ASSISTANT_DESCRIPTOR.sampler_defaults
+    if family == "laguna":
+        return LAGUNA_AR_DESCRIPTOR.sampler_defaults
     return resolved.sampler_defaults
 
 
@@ -1309,6 +1315,14 @@ def _artifact_explicit_family_cached(
                 variant = _q4d.qwen4_variant(cfg)
                 if variant is not None:
                     return variant
+                text_cfg = cfg.get("text_config")
+                text_cfg = text_cfg if isinstance(text_cfg, dict) else {}
+                for raw_mt in (cfg.get("model_type"), text_cfg.get("model_type")):
+                    mt = str(raw_mt or "").strip().lower().replace("-", "_")
+                    if mt in {"inkling2", "inkling2_loop", "inkling2_loop_text"}:
+                        return "inkling2"
+                    if mt in {"gemma4", "gemma4_text", "gemma4_pair"}:
+                        return "gemma4"
     except Exception:
         pass
     return None
@@ -1523,6 +1537,8 @@ def model_family_from_inspection(
         return "qwen4_exp"
     if backend_id == GEMMA4_ASSISTANT_DESCRIPTOR.backend_id or "gemma4" in text or "gemma-4" in text:
         return "gemma4"
+    if backend_id == LAGUNA_AR_DESCRIPTOR.backend_id or "laguna" in text:
+        return "laguna"
     if backend_id == STEP3P5_MTP_DESCRIPTOR.backend_id or "step3p5" in text or "step3p7" in text or "step-3.7" in text:
         return "step"
     if backend_id == DEEPSEEK_MTP_DESCRIPTOR.backend_id or "deepseek" in text:

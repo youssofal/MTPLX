@@ -64,6 +64,7 @@ DEFAULT_ADAPTIVE_POLICY_BY_FAMILY: dict[str, str] = {
     "qwen4_exp": "none",
     "qwen4_moe": "none",
     "qwen4": "none",
+    "inkling2": "none",
 }
 
 # Family-owned default MTP draft depths that supersede legacy client defaults

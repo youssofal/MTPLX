@@ -1179,7 +1179,8 @@ struct ResolvedDaemonArgs {
         // policy 7 to 8 percent slower than a fixed depth 3 (2026-09-06,
         // ABBA pairs at 2k and 19k tokens). The switch under Advanced
         // Settings still names the policy explicitly.
-        let familyKeepsPresetPolicy = !Qwen4Family.isQwen4Generation(modelFamily)
+        let familyKeepsPresetPolicy =
+            !Qwen4Family.isQwen4Generation(modelFamily) && modelFamily != "inkling2"
         let adaptiveDepthSwitch = configuration.effectiveAdaptiveDepth
         adaptiveDepth = adaptiveDepthSwitch
         if isAROnly {
@@ -1801,7 +1802,13 @@ private struct TargetPreset {
     /// engine forwards the descriptor's tool format and template to the daemon as flags, so
     /// the environment's Qwen defaults never reach an Inkling daemon.
     private func applyingInklingDefaults() -> TargetPreset {
-        applyingEngineOwnedDefaults(clearCodingAgentToolAndTemplateEnv: false)
+        var preset = applyingEngineOwnedDefaults(clearCodingAgentToolAndTemplateEnv: false)
+        preset.adaptivePolicy = nil
+        preset.adaptiveMinDepth = nil
+        preset.adaptiveEVBaseDepth = nil
+        preset.adaptiveEVWarmupFullDepthCycles = nil
+        preset.adaptiveEVExplorationInterval = nil
+        return preset
     }
 
     /// Laguna S-2.1 runs target-only AR (`LAGUNA_AR_DESCRIPTOR`): leave sampler, tool prompt

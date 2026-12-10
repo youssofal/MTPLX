@@ -519,5 +519,48 @@ final class Qwen4FamilyTests: XCTestCase {
         XCTAssertFalse(MTPLXModelOption.settingsFamiliesCompatible(stored: "qwen3_6", current: "qwen4_moe"))
         XCTAssertFalse(MTPLXModelOption.settingsFamiliesCompatible(stored: "qwen4_exp", current: "qwen4_moe"))
         XCTAssertTrue(MTPLXModelOption.settingsFamiliesCompatible(stored: "qwen4_moe", current: "qwen4_moe"))
+        XCTAssertTrue(MTPLXModelOption.settingsFamiliesCompatible(stored: "qwen4", current: "qwen4_moe"))
+        XCTAssertTrue(MTPLXModelOption.settingsFamiliesCompatible(stored: "qwen4_moe", current: "qwen4"))
+    }
+
+    func testStepSubstringInUserHomePathDoesNotHijackModelFamily() throws {
+        XCTAssertEqual(
+            MTPLXModelOption.modelFamily(for: "/Users/stephen/.mtplx/models/Inkling-2-Mini-MTPLX-Bare-Speed"),
+            "inkling2"
+        )
+        XCTAssertEqual(
+            MTPLXModelOption.modelFamily(for: "/Users/stephen/.mtplx/models/DeepSeek-V3"),
+            "deepseek"
+        )
+        XCTAssertEqual(
+            MTPLXModelOption.modelFamily(for: "/Users/stephen/.mtplx/models/Laguna-S-2.1"),
+            "laguna"
+        )
+        XCTAssertEqual(
+            MTPLXModelOption.modelFamily(for: "/Users/stephen/.mtplx/models/GLM-4.7"),
+            "glm"
+        )
+        XCTAssertEqual(
+            MTPLXModelOption.modelFamily(for: "/Users/stephen/.mtplx/models/Custom-Local-Model"),
+            "unknown"
+        )
+        XCTAssertEqual(
+            MTPLXModelOption.modelFamily(for: "stepfun-ai/Step-3.5-Flash"),
+            "step"
+        )
+        XCTAssertEqual(
+            MTPLXModelOption.modelFamily(for: "Youssofal/Step-3.7-MTPLX"),
+            "step"
+        )
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mtplx-stephen-\(UUID().uuidString)")
+        let modelDir = root.appendingPathComponent("stephen/my-qwen4-pack", isDirectory: true)
+        try FileManager.default.createDirectory(at: modelDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try JSONSerialization.data(withJSONObject: [
+            "base_trunk": "/Users/stephen/models/Qwen4-35B-A3B",
+        ]).write(to: modelDir.appendingPathComponent("mtplx_runtime.json"))
+        XCTAssertEqual(MTPLXModelOption.modelFamily(for: modelDir.path), "qwen4_moe")
     }
 }

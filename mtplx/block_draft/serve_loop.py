@@ -3854,13 +3854,11 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         promoted_reserve, qsa_plan = self._build_qsa_capacity_plan(
             self.length, reserve_tokens
         )
-        from .. import nax_detect
         from ..backends.family_settings import smode_kv_quant_explicit_off
         from ..kernels.qsa_kv_int8_cache import kv_int8_smode_enabled
 
         use_qsa_kv_int8 = bool(
             self.smode_session is not None
-            and nax_detect.nax_available()
             and not smode_kv_quant_explicit_off()
             and kv_int8_smode_enabled(smode=True)
         )

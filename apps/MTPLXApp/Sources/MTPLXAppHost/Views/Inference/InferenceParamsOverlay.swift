@@ -965,6 +965,7 @@ struct InferenceParamsOverlay: View, Equatable {
     static func fallbackDisplayName(forFamily family: String) -> String {
         switch family {
         case "gemma4": return tr("Gemma assistant MTP")
+        case "inkling2": return tr("Inkling 2 Mini")
         case "step": return tr("Step experimental MTP")
         case "qwen3_5", "qwen3_6", "qwen3_8", "qwen4", "qwen4_moe", "qwen4_exp":
             return tr("Qwen native MTP")
@@ -984,6 +985,13 @@ struct InferenceParamsOverlay: View, Equatable {
                 topP: 0.95,
                 topK: 64,
                 familyDefaultReason: tr("Gemma sampler defaults")
+            )
+        case "inkling2":
+            return SamplingDefaults(
+                temperature: 1.0,
+                topP: 1.0,
+                topK: 0,
+                familyDefaultReason: tr("Inkling native sampler")
             )
         case "step":
             return SamplingDefaults(
@@ -1057,6 +1065,17 @@ struct InferenceParamsOverlay: View, Equatable {
                 unit: "depth",
                 valueLabels: ["D1", "D2", "D3"]
             )
+        case "inkling2":
+            return DraftControl(
+                supported: true,
+                requestField: "depth",
+                displayLabel: "Draft depth",
+                defaultValue: 3,
+                minimum: 1,
+                maximum: 7,
+                unit: "depth",
+                valueLabels: (1...7).map { "D\($0)" }
+            )
         case "qwen4_moe":
             // Engine QWEN4_MOE_DRAFT_SEMANTICS: depth 2 is the family
             // default (each extra verify row wakes more routed experts).
@@ -1099,6 +1118,15 @@ struct InferenceParamsOverlay: View, Equatable {
                 parser: "gemma4",
                 defaultMode: "auto",
                 historyPolicy: "preserve_when_enabled"
+            )
+        case "inkling2":
+            return ReasoningPolicy(
+                supported: true,
+                parser: "qwen3",
+                defaultMode: "auto",
+                historyPolicy: "preserve_when_enabled",
+                effortLevels: ["low", "medium", "high", "xhigh"],
+                defaultEffort: "high"
             )
         case "qwen3_8":
             return ReasoningPolicy(

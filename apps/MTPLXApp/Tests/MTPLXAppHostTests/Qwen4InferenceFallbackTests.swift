@@ -121,4 +121,28 @@ final class Qwen4InferenceFallbackTests: XCTestCase {
             XCTAssertEqual(policy.effortLevels, ["xhigh", "high", "low", "off"], modelPath)
         }
     }
+
+    func testInklingOfflineFallbacksExposeNativeSamplerDepthAndEffort() {
+        let sampler = InferenceParamsOverlay.fallbackSamplingDefaults(forFamily: "inkling2")
+        XCTAssertEqual(sampler.temperature, 1.0)
+        XCTAssertEqual(sampler.topP, 1.0)
+        XCTAssertEqual(sampler.topK, 0)
+
+        let draft = InferenceParamsOverlay.fallbackDraftControl(forFamily: "inkling2")
+        XCTAssertEqual(draft.supported, true)
+        XCTAssertEqual(draft.requestField, "depth")
+        XCTAssertEqual(draft.minimum, 1)
+        XCTAssertEqual(draft.maximum, 7)
+        XCTAssertEqual(draft.defaultValue, 3)
+        XCTAssertEqual(draft.valueLabels, ["D1", "D2", "D3", "D4", "D5", "D6", "D7"])
+
+        let reasoning = InferenceParamsOverlay.fallbackReasoningPolicy(
+            forFamily: "inkling2",
+            model: "Youssofal/Inkling-2-Mini-MTPLX-Bare-Speed"
+        )
+        XCTAssertTrue(reasoning.supported)
+        XCTAssertEqual(reasoning.parser, "qwen3")
+        XCTAssertEqual(reasoning.effortLevels, ["low", "medium", "high", "xhigh"])
+        XCTAssertEqual(reasoning.defaultEffort, "high")
+    }
 }

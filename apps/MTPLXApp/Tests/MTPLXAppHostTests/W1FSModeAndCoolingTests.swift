@@ -420,22 +420,32 @@ final class W1FSModeAndCoolingTests: XCTestCase {
         XCTAssertEqual(ModelPickerOverlay.reasoningEffortKept("xhigh", forFamily: "qwen4_moe", model: "m"), "xhigh")
         XCTAssertEqual(ModelPickerOverlay.reasoningEffortKept("XHigh ", forFamily: "qwen4", model: "m"), "xhigh")
         XCTAssertEqual(ModelPickerOverlay.reasoningEffortKept("xhigh", forFamily: "qwen4_exp", model: "m"), "xhigh")
-        // Flash-Next has no "high"; a model with no levels keeps none.
+        // Flash-Next has no "high"; Inkling offers "xhigh"; a model with no levels keeps none.
         XCTAssertNil(ModelPickerOverlay.reasoningEffortKept("high", forFamily: "qwen4_exp", model: "m"))
-        XCTAssertNil(ModelPickerOverlay.reasoningEffortKept("xhigh", forFamily: "inkling2", model: "m"))
+        XCTAssertEqual(ModelPickerOverlay.reasoningEffortKept("xhigh", forFamily: "inkling2", model: "m"), "xhigh")
+        XCTAssertNil(ModelPickerOverlay.reasoningEffortKept("xhigh", forFamily: "qwen3_6", model: "m"))
         XCTAssertNil(ModelPickerOverlay.reasoningEffortKept(nil, forFamily: "qwen4_moe", model: "m"))
 
-        // Through the model switch itself: saved for dense Qwen 4, moving
-        // to the 35B-A3B. The sampler still resets; the effort stays.
+        // Through a cross-family switch (Flash-Next -> 35B-A3B): sampler resets; effort stays.
         var config = MTPLXAppConfiguration(model: "mtplx-qwen4-35b-a3b-optimized-speed")
         XCTAssertEqual(MTPLXModelOption.modelFamily(for: config.model), "qwen4_moe")
-        config.liveSettingsModelFamily = "qwen4"
+        config.liveSettingsModelFamily = "qwen4_exp"
         config.reasoningEffort = "xhigh"
         config.temperature = 0.3
         ModelPickerOverlay.normalizeModelScopedDefaults(&config, previousModel: nil)
         XCTAssertEqual(config.reasoningEffort, "xhigh")
         XCTAssertNil(config.temperature)
         XCTAssertEqual(config.liveSettingsModelFamily, "qwen4_moe")
+
+        // Between released Qwen 4 scopes ("qwen4" <-> "qwen4_moe"): settings stay compatible.
+        var released = MTPLXAppConfiguration(model: "mtplx-qwen4-35b-a3b-optimized-speed")
+        released.liveSettingsModelFamily = "qwen4"
+        released.reasoningEffort = "xhigh"
+        released.temperature = 0.3
+        ModelPickerOverlay.normalizeModelScopedDefaults(&released, previousModel: nil)
+        XCTAssertEqual(released.reasoningEffort, "xhigh")
+        XCTAssertEqual(released.temperature, 0.3)
+        XCTAssertEqual(released.liveSettingsModelFamily, "qwen4_moe")
     }
 
     func testEffortRestoresAfterHopThroughModelWithoutEffortLevels() {

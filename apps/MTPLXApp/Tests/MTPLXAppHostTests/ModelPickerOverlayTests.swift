@@ -186,7 +186,9 @@ final class ModelPickerOverlayTests: XCTestCase {
 
         XCTAssertEqual(config.liveSettingsModelFamily, "inkling2")
         XCTAssertNil(config.reasoning)
-        XCTAssertNil(config.reasoningEffort)
+        // Inkling offers "high" in its effort ladder, so the user's effort stays;
+        // sampler and prefill overrides still reset to Inkling's native contract.
+        XCTAssertEqual(config.reasoningEffort, "high")
         XCTAssertNil(config.temperature)
         XCTAssertNil(config.topP)
         XCTAssertNil(config.topK)

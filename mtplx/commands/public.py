@@ -82,6 +82,7 @@ from mtplx.backends.registry import (
     architecture_catalog,
 )
 from mtplx.backends.descriptors import (
+    INKLING_DESCRIPTOR,
     QWEN3_8_DRAFT_TEMPERATURE,
     descriptor_for_architecture_id,
     descriptor_for_backend_id,
@@ -711,6 +712,8 @@ def _public_depth_ceiling(args: Any) -> int:
         if not ref:
             continue
         family = model_family_from_inspection(None, model_ref=str(ref))
+        if family == "inkling2":
+            return INKLING_DESCRIPTOR.draft_semantics.maximum
         if family == "qwen3_8":
             descriptor = descriptor_for_architecture_id("qwen3-next-mtp")
             return draft_semantics_for_model(
@@ -1802,7 +1805,9 @@ def _apply_backend_serve_defaults(args: Any, inspection: dict[str, Any]) -> None
     from mtplx.launch_lane import family_owned_sampler_overrides
 
     if family_owned_sampler_overrides(
-        model_family_from_inspection(inspection, descriptor=descriptor)
+        model_family_from_inspection(
+            inspection, model_ref=model_ref_text, descriptor=descriptor
+        )
     ):
         for key in set(getattr(args, "_client_table_sampler_flags", set()) or set()):
             dashed = key.replace("_", "-")

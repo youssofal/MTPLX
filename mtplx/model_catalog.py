@@ -381,9 +381,8 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "coding tasks."
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed",
-        # Promoted v6 Bare-Speed (+3dn8) exact HF repo bytes (2026-12-10):
-        # 22,916,021,582 B ex-ngram + 12,800,287,096 B ngram-table.safetensors.
-        size_bytes=35_716_308_678,
+        # Promoted v6 Bare-Speed (+3dn8) exact staged HF repo bytes (2026-12-10).
+        size_bytes=35_721_233_743,
         peak_memory_gib=36.0,
         ssd_resident_memory_gib=24.0,
         gpu_pinned_memory_gib=36.0,
@@ -404,9 +403,8 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "4-bit dynamic quant. Great coding speeds and good quality."
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed",
-        # Promoted v6 Optimized-Speed exact HF repo bytes (2026-12-10):
-        # 25,063,494,170 B ex-ngram + 12,800,287,096 B ngram-table.safetensors.
-        size_bytes=37_863_781_266,
+        # Promoted v6 Optimized-Speed exact staged HF repo bytes (2026-12-10).
+        size_bytes=38_316_661_073,
         peak_memory_gib=48.0,
         ssd_resident_memory_gib=26.0,
         gpu_pinned_memory_gib=38.0,
@@ -452,9 +450,8 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "coding tasks. FP16 build for M1 and M2 Macs."
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed-FP16",
-        # Promoted v6 Bare-Speed (+3dn8) FP16 exact HF repo bytes (2026-12-10):
-        # 22,916,022,198 B ex-ngram + 12,800,287,096 B ngram-table.safetensors.
-        size_bytes=35_716_309_294,
+        # Promoted v6 Bare-Speed (+3dn8) FP16 exact staged HF repo bytes (2026-12-10).
+        size_bytes=35_721_232_534,
         peak_memory_gib=36.0,
         ssd_resident_memory_gib=24.0,
         gpu_pinned_memory_gib=36.0,
@@ -476,9 +473,8 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "FP16 build for M1 and M2 Macs."
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16",
-        # Promoted v6 Optimized-Speed FP16 exact HF repo bytes (2026-12-10):
-        # 25,063,497,082 B ex-ngram + 12,800,287,096 B ngram-table.safetensors.
-        size_bytes=37_863_784_178,
+        # Promoted v6 Optimized-Speed FP16 exact staged HF repo bytes (2026-12-10).
+        size_bytes=38_316_660_546,
         peak_memory_gib=48.0,
         ssd_resident_memory_gib=26.0,
         gpu_pinned_memory_gib=38.0,

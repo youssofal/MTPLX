@@ -139,12 +139,12 @@ final class Release2114CatalogTests: XCTestCase {
     /// stream has one figure.
     func testQwen4RowsCarryMeasuredStreamedPeaks() throws {
         let expected: [(String, Double, Double)] = [
-            ("qwen4-35b-a3b-bare-speed", 36, 26.07),
-            ("qwen4-35b-a3b-optimized-speed", 48, 27.07),
-            ("qwen4-35b-a3b-optimized-quality", 64, 40.59),
-            ("qwen4-35b-a3b-bare-speed-fp16", 36, 26.07),
-            ("qwen4-35b-a3b-optimized-speed-fp16", 48, 27.07),
-            ("qwen4-35b-a3b-optimized-quality-fp16", 64, 42.39),
+            ("qwen4-35b-a3b-bare-speed", 36, 24.0),
+            ("qwen4-35b-a3b-optimized-speed", 48, 26.0),
+            ("qwen4-35b-a3b-optimized-quality", 64, 40.0),
+            ("qwen4-35b-a3b-bare-speed-fp16", 36, 24.0),
+            ("qwen4-35b-a3b-optimized-speed-fp16", 48, 26.0),
+            ("qwen4-35b-a3b-optimized-quality-fp16", 64, 40.0),
         ]
         for (id, peak, streamed) in expected {
             let model = try XCTUnwrap(MTPLXModelOption.officialCatalog.first { $0.id == id })
@@ -161,10 +161,12 @@ final class Release2114CatalogTests: XCTestCase {
         let dense = try XCTUnwrap(MTPLXModelOption.officialCatalog.first { $0.id == "qwen38-27b-optimized-speed" })
         XCTAssertNil(dense.ssdResidentMemoryGiB)
         XCTAssertEqual(dense.effectiveResidentMemoryGiB, dense.peakMemoryGiB)
-        // On a 36 GB Mac the lead card loads, with little room to spare: the measured 26 GiB is
-        // more than two thirds of the machine.
+        // On a 36 GB Mac Bare-Speed's 24.0 GiB SSD-streamed residency hits 24.0 * 1.5 = 36.0 GiB,
+        // so both BF16 (M3-M5) and FP16 (M1-M2) score green `.recommended`.
         let bare = try XCTUnwrap(MTPLXModelOption.officialCatalog.first { $0.id == "qwen4-35b-a3b-bare-speed" })
-        XCTAssertEqual(ModelFeasibility().evaluate(model: bare, chipTier: .modernApple, ramGiB: 36, diskFreeGiB: 1000), .tightFit)
+        let bareFP16 = try XCTUnwrap(MTPLXModelOption.officialCatalog.first { $0.id == "qwen4-35b-a3b-bare-speed-fp16" })
+        XCTAssertEqual(ModelFeasibility().evaluate(model: bare, chipTier: .modernApple, ramGiB: 36, diskFreeGiB: 1000), .recommended)
+        XCTAssertEqual(ModelFeasibility().evaluate(model: bareFP16, chipTier: .legacyApple, ramGiB: 36, diskFreeGiB: 1000), .recommended)
         XCTAssertEqual(ModelFeasibility().evaluate(model: bare, chipTier: .modernApple, ramGiB: 48, diskFreeGiB: 1000), .recommended)
     }
 

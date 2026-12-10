@@ -31837,13 +31837,11 @@ def _compute_server_profile_digest(
         "precision": str(precision or "quality"),
     }
     try:
-        from mtplx import nax_detect
         from mtplx.engine.contracts import ComputeMode
         from mtplx.kernels.qsa_kv_int8_cache import kv_int8_smode_enabled
 
         if (
             mode != ComputeMode.LOSSLESS
-            and nax_detect.nax_available()
             and kv_int8_smode_enabled(smode=True)
         ):
             payload["qsa_kv_quant"] = "sym-int8"
@@ -39711,14 +39709,12 @@ def _trunk_kv_policy_fingerprint(
         parts.append("qsa_pooled_index=v2")
     if _model_family_for_state(state) in ("qwen4_exp", "qwen4", "qwen4_moe"):
         try:
-            from mtplx import nax_detect
             from mtplx.engine.contracts import ComputeMode, parse_compute_mode
             from mtplx.kernels.qsa_kv_int8_cache import kv_int8_smode_enabled
 
             cm = parse_compute_mode(getattr(state, "compute_mode", ComputeMode.LOSSLESS))
             if (
                 cm != ComputeMode.LOSSLESS
-                and nax_detect.nax_available()
                 and kv_int8_smode_enabled(smode=True)
             ):
                 parts.append("qsa_kv_quant=sym-int8")
@@ -62954,6 +62950,26 @@ def _model_declared_sampler_defaults(
             from mtplx.backends import qwen4_defaults as _q4d
 
             inspection = {"model_type": _q4d.qwen4_variant(config) or "qwen4_exp"}
+        else:
+            text_cfg = config.get("text_config")
+            tmt = (
+                str(text_cfg.get("model_type", "")).strip().lower().replace("-", "_")
+                if isinstance(text_cfg, dict)
+                else ""
+            )
+            mt_norm = mt.strip().replace("-", "_")
+            if mt_norm in {"inkling2", "inkling2_loop", "inkling2_loop_text"} or tmt in {
+                "inkling2",
+                "inkling2_loop",
+                "inkling2_loop_text",
+            }:
+                inspection = {"model_type": "inkling2_loop"}
+            elif mt_norm in {"gemma4", "gemma4_text", "gemma4_pair"} or tmt in {
+                "gemma4",
+                "gemma4_text",
+                "gemma4_pair",
+            }:
+                inspection = {"model_type": "gemma4"}
     except Exception:
         # No readable metadata here (an uncached HF id, a partial folder):
         # the family still resolves from the ref, the way /health resolves

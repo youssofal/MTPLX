@@ -2320,7 +2320,10 @@ private struct SettingsTabContent: View {
     private var compatibleDraftContextWindow: Int? {
         guard let value = draftConfig.contextWindow, value > 0 else { return nil }
         if let family = draftConfig.contextWindowModelFamily {
-            return family == settingsModelFamily ? value : nil
+            return MTPLXModelOption.settingsFamiliesCompatible(
+                stored: family,
+                current: settingsModelFamily
+            ) ? value : nil
         }
         return MTPLXModelOption.supportsTune(family: settingsModelFamily) ? value : nil
     }
@@ -2386,7 +2389,10 @@ private struct SettingsTabContent: View {
     private func compatibleContextWindow(in config: MTPLXAppConfiguration, family: String) -> Int? {
         guard let value = config.contextWindow, value > 0 else { return nil }
         if let storedFamily = config.contextWindowModelFamily {
-            return storedFamily == family ? value : nil
+            return MTPLXModelOption.settingsFamiliesCompatible(
+                stored: storedFamily,
+                current: family
+            ) ? value : nil
         }
         return MTPLXModelOption.supportsTune(family: family) ? value : nil
     }

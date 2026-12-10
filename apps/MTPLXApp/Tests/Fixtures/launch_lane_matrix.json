@@ -3041,7 +3041,7 @@
     "ssd_session_cache_min_prefix_tokens": 512
    },
    "client": "pi",
-   "effective_adaptive_policy": "expected_value",
+   "effective_adaptive_policy": "none",
    "effective_depth": 3,
    "family": "inkling2",
    "prefill_chunk_is_a_launch_flag": false
@@ -3098,7 +3098,7 @@
     "ssd_session_cache_min_prefix_tokens": 512
    },
    "client": "hermes",
-   "effective_adaptive_policy": "expected_value",
+   "effective_adaptive_policy": "none",
    "effective_depth": 3,
    "family": "inkling2",
    "prefill_chunk_is_a_launch_flag": false
