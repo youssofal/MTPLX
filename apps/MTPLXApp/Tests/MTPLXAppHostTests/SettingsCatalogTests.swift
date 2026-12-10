@@ -82,22 +82,24 @@ final class SettingsCatalogTests: XCTestCase {
 
     func testOverdriveHelpSaysWhatItDoesAndClaimsNoGPUClock() throws {
         let caption = try XCTUnwrap(SettingsItem.overdriveMode.caption)
-        XCTAssertTrue(caption.contains("Starts the fans early"), caption)
+        XCTAssertTrue(caption.contains("Pins fans at full speed"), caption)
         XCTAssertTrue(caption.contains("High Power Mode on AC and battery"), caption)
         XCTAssertFalse(caption.contains("on AC power"), caption)
         XCTAssertTrue(caption.contains("Works the same on Default and S-Mode"), caption)
+        XCTAssertTrue(caption.contains("macOS still manages GPU clocks"), caption)
         XCTAssertTrue(caption.contains("Applies when MTPLX restarts"), caption)
-        // Overdrive manages fans and power. It never sets, picks or raises
-        // the GPU clock, and no wording may say it does.
+        // Overdrive manages fans and power. It states honestly that macOS still
+        // manages GPU clocks, and never claims to set, lock, or overclock them.
         let wording = [caption] + MTPLXOverdriveMode.allCases.map(\.help)
         for text in wording {
             let lowered = text.lowercased()
-            for claim in ["clock", "mhz", "tier", "overclock", "gpu"] {
+            for claim in ["mhz", "tier", "overclock", "sets the clock", "holds the clock", "locks the", "locked"] {
                 XCTAssertFalse(lowered.contains(claim), "\(claim) in: \(text)")
             }
         }
         XCTAssertEqual(MTPLXOverdriveMode.off.help, "Apple's own cooling and power. Nothing is changed.")
         XCTAssertTrue(MTPLXOverdriveMode.max.help.contains("High Power Mode on AC and battery"))
+        XCTAssertTrue(MTPLXOverdriveMode.max.help.contains("macOS still manages GPU clocks"))
         XCTAssertFalse(MTPLXOverdriveMode.max.help.contains("Steps back on its own"))
     }
 
@@ -105,7 +107,7 @@ final class SettingsCatalogTests: XCTestCase {
         for query in ["overdrive", "Overdrive", "fan", "fans", "thermal", "heat", "high power", "cooling"] {
             XCTAssertTrue(SettingsSearch(query: query).matches(.overdriveMode), query)
         }
-        for query in ["gpu clock", "mhz", "overclock"] {
+        for query in ["mhz", "overclock"] {
             XCTAssertFalse(SettingsSearch(query: query).matches(.overdriveMode), query)
         }
         let search = SettingsSearch(query: "overdrive")

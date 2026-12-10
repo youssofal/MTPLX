@@ -267,7 +267,7 @@ struct RuntimeReceiptHUD: View {
                         fact(label: setting.label, value: setting.value)
                     }
                     if let energy = readout.energy {
-                        fact(label: tr("GPU Energy"), value: energy)
+                        fact(label: tr("SoC Energy"), value: energy)
                     }
                     if let perToken = readout.energyPerToken {
                         fact(label: tr("Energy per token"), value: perToken)

@@ -54,15 +54,17 @@ final class OverdriveModeTests: XCTestCase {
         )
         XCTAssertEqual(
             MTPLXOverdriveMode.max.help,
-            "Runs the fans at full speed and turns on High Power Mode on AC and battery. macOS manages thermal limits on its own."
+            "Pins fans at full speed and requests High Power Mode on AC and battery. macOS still manages GPU clocks and thermal limits."
         )
-        // Fans and power only: no wording may say Overdrive sets the GPU's clock.
+        // Fans and power only: Overdrive explicitly notes macOS still manages
+        // GPU clocks and never claims to set, lock, or overclock them.
         for mode in MTPLXOverdriveMode.allCases {
             let help = mode.help.lowercased()
-            for claim in ["clock", "mhz", "tier", "gpu"] {
+            for claim in ["mhz", "tier", "overclock", "sets the clock", "holds the clock", "locks the", "locked"] {
                 XCTAssertFalse(help.contains(claim), "\(mode.rawValue): \(claim)")
             }
         }
+        XCTAssertTrue(MTPLXOverdriveMode.max.help.contains("macOS still manages GPU clocks"))
     }
 
     func testAnUnknownOrMissingValueFailsClosedToOff() {
@@ -578,7 +580,9 @@ final class OverdriveModeTests: XCTestCase {
         let keys = [
             "Apple's own cooling and power. Nothing is changed.",
             "Starts the fans early, at about 80%, so speed holds steadier on long runs.",
-            "Runs the fans at full speed and turns on High Power Mode on AC and battery. macOS manages thermal limits on its own.",
+            "Pins fans at full speed and requests High Power Mode on AC and battery. macOS still manages GPU clocks and thermal limits.",
+            "High Power Mode is off: turn it on in System Settings > Battery.",
+            "SoC Energy",
             "Manage models",
             "Drag a row onto another to reorder, or use the arrows. Hidden models stay on disk.",
             "Show hidden models",
@@ -589,7 +593,7 @@ final class OverdriveModeTests: XCTestCase {
             "Move %@ down",
             "Show %@ in the list",
             "Hide %@ from the list",
-            "Starts the fans early. Max also turns on High Power Mode on AC and battery. Works the same on Default and S-Mode. Applies when MTPLX restarts.",
+            "Pins fans at full speed and requests High Power Mode on AC and battery. Works the same on Default and S-Mode. macOS still manages GPU clocks. Applies when MTPLX restarts.",
             "Overdrive is not available on this Mac.",
             "GPU clock",
             "Die temperature",

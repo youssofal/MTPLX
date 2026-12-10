@@ -2069,3 +2069,7 @@
 "It left no model files on this Mac." = "Elle n'a laissé aucun fichier de modèle sur ce Mac.";
 "This folder has no config.json, so it is not a model folder." = "Ce dossier ne contient pas de config.json, ce n'est donc pas un dossier de modèle.";
 "Paste a Hugging Face link, or the path of a model folder on this Mac. It is checked before anything downloads." = "Collez un lien Hugging Face ou le chemin d'un dossier de modèle sur ce Mac. Il est vérifié avant tout téléchargement.";
+"SoC Energy" = "Énergie du SoC";
+"Pins fans at full speed and requests High Power Mode on AC and battery. macOS still manages GPU clocks and thermal limits." = "Maintient les ventilateurs à pleine vitesse et demande le mode Haute puissance sur secteur et sur batterie. macOS continue de gérer les fréquences GPU et les limites thermiques.";
+"Pins fans at full speed and requests High Power Mode on AC and battery. Works the same on Default and S-Mode. macOS still manages GPU clocks. Applies when MTPLX restarts." = "Maintient les ventilateurs à pleine vitesse et demande le mode Haute puissance sur secteur et sur batterie. Fonctionne de la même manière en mode Par défaut et en S-Mode. macOS continue de gérer les fréquences GPU. S'applique au redémarrage de MTPLX.";
+"High Power Mode is off: turn it on in System Settings > Battery." = "Le mode Haute puissance est désactivé : activez-le dans Réglages Système > Batterie.";

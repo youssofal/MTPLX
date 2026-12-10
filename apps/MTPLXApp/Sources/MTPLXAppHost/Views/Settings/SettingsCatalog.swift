@@ -288,7 +288,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         // The row writes its own help from the drafter's state; this is
         // what search reads for a model that offers one.
         case .fasterDrafter: return tr("An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again.")
-        case .overdriveMode: return tr("Starts the fans early. Max also turns on High Power Mode on AC and battery. Works the same on Default and S-Mode. Applies when MTPLX restarts.")
+        case .overdriveMode: return tr("Pins fans at full speed and requests High Power Mode on AC and battery. Works the same on Default and S-Mode. macOS still manages GPU clocks. Applies when MTPLX restarts.")
         case .ngramTable: return tr("Where this model keeps its n-gram table. Both are fast: RAM is quickest, Storage streams it from the SSD and saves memory.")
         case .model: return tr("Path or Hugging Face id of the model MTPLX serves. The model menu in the top bar sets it for you.")
         case .contextWindow: return tr("Empty serves the largest window this Mac fits.")

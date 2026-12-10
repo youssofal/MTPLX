@@ -80,6 +80,9 @@ struct OverdriveReadout: Equatable {
     let recovery: String?
     /// Shown only on battery at 10% or less, where macOS limits power.
     let lowBatteryNotice: String?
+    /// Shown when Overdrive requested High Power Mode but live `pmset`
+    /// telemetry confirms it is still off (e.g. passwordless `pmset` unavailable).
+    let highPowerModeManualHint: String?
     /// The thermal guard's state in plain words: "Nominal", "Stepped down
     /// to Mid". A state the app has no wording for is shown as the daemon
     /// wrote it.
@@ -163,6 +166,9 @@ struct OverdriveReadout: Equatable {
                 "Battery at %lld%%. macOS limits power until it charges.",
                 Int((health.batteryPct ?? 0).rounded())
             )
+            : nil
+        highPowerModeManualHint = health.needsManualHighPowerMode
+            ? tr("High Power Mode is off: turn it on in System Settings > Battery.")
             : nil
         if cltmActive {
             guardLevel = .steppedDown
@@ -356,6 +362,12 @@ struct OverdriveTelemetryCard: View {
                 Label(lowBattery, systemImage: "battery.25percent")
                     .font(.system(size: 11))
                     .foregroundStyle(Brand.typeTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let highPowerHint = readout.highPowerModeManualHint {
+                Label(highPowerHint, systemImage: "bolt.circle")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Brand.warning)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if readout.unsupported {

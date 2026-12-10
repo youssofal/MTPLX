@@ -5,23 +5,22 @@ import QuartzCore
 //
 // Streaming refresh-rate policy. Every streamed repaint (TextKit layout,
 // glyph rasterization, window compositing) runs on the same GPU the model
-// decodes on, so the default is one steady clock rather than native:
+// decodes on, so cadence tracks the panel's native refresh while pausing
+// automatically when idle or hidden:
 //
-//   - visible answer text: exactly 60 Hz (`answerMaxFPS`). A 200 tok/s
-//     answer lands about 13 characters a tick, a step the eye reads as
-//     typing; at 30 Hz the same answer landed five words at a time and
-//     held each jump for four refreshes of a 120 Hz panel. The link's
-//     floor equals its target, so the system never halves it under load
-//     and the step never doubles at random;
+//   - visible answer text: up to 120 Hz (`answerMaxFPS`, clamped to the
+//     screen's ceiling, with a 60 Hz floor on ProMotion panels so it never
+//     halves down to choppy 30 Hz bursts);
 //   - the collapsed reasoning box: every second tick of that same link
-//     (`reasoningDisplayInterval`, 30 Hz, 15 Hz in Performance mode). It
-//     has no clock of its own, so it cannot beat against the answer;
+//     (`reasoningDisplayInterval`, 60 Hz on 120 Hz panels, 15 Hz in
+//     Performance mode). It has no clock of its own, so it cannot beat
+//     against the answer;
 //   - the first visible token of a surface is never held for a frame
 //     (`StreamDisplayGate` publishes it at once), so the throttle costs
 //     nothing on send to first glyph;
 //   - a surface nobody can see repaints nothing (`shouldPauseDisplay`).
 //
-// `MTPLX_UI_STREAM_MAX_FPS=120` (or `60`, `30`) caps the reveal display link
+// `MTPLX_UI_STREAM_MAX_FPS=60` (or `120`, `30`) caps the reveal display link
 // at that rate instead, for like-for-like cadence comparisons; `auto` and
 // `native` mean the default.
 public enum StreamCadencePolicy: Sendable {
@@ -29,10 +28,11 @@ public enum StreamCadencePolicy: Sendable {
     public static let minimumSupportedFPS = 15
     public static let performanceLockMaxFPS = 30
     public static let standardDisplayFPS = 60
-    /// Rate of visible answer text with no override.
-    public static let answerMaxFPS = 60
-    /// Ceiling for the collapsed reasoning box: every second answer tick.
-    public static let reasoningMaxFPS = 30
+    /// Rate ceiling of visible answer text with no override (120 Hz ProMotion,
+    /// clamped to `screenMaximumFramesPerSecond` on 60 Hz displays).
+    public static let answerMaxFPS = 120
+    /// Ceiling for the collapsed reasoning box: every second 120 Hz answer tick.
+    public static let reasoningMaxFPS = 60
     /// How early a reveal tick may arrive and still count as on time. A
     /// display link fires within a fraction of a millisecond of its slot;
     /// without this a tick that lands a hair early is deferred a whole
@@ -134,11 +134,10 @@ public enum StreamCadencePolicy: Sendable {
     }
 
     /// Resolves the effective streaming display-link cadence for a screen and
-    /// environment. With `MTPLX_UI_STREAM_MAX_FPS` unset the link runs at
-    /// exactly the answer rate (`60 Hz`: every refresh of a standard panel,
-    /// every second one of a 120 Hz panel) and `30 Hz` in Performance mode.
-    /// When set (e.g. `120` on a 120 Hz display), it caps the link to
-    /// `min(screenCeiling, override)` instead.
+    /// environment. With `MTPLX_UI_STREAM_MAX_FPS` unset the link runs at up to
+    /// `120 Hz` on ProMotion panels (minimum floor `60 Hz`), `60 Hz` on standard
+    /// displays, and `30 Hz` in Performance mode. When set (e.g. `60` on a
+    /// `120 Hz` display), it caps the link to `min(screenCeiling, override)`.
     public static func resolve(
         screenMaximumFramesPerSecond: Int,
         performanceLock: Bool = false,
@@ -174,9 +173,10 @@ public enum StreamCadencePolicy: Sendable {
         }
 
         let calm = min(screenCeiling, answerMaxFPS)
+        let floor = calm >= standardDisplayFPS ? standardDisplayFPS : min(minimumSupportedFPS, calm)
         return ResolvedCadence(
             mode: .calm(calm),
-            minimumFPS: calm,
+            minimumFPS: floor,
             maximumFPS: calm,
             preferredFPS: calm,
             screenCeilingFPS: screenCeiling,
@@ -184,11 +184,11 @@ public enum StreamCadencePolicy: Sendable {
         )
     }
 
-    /// Shortest gap between repaints of the collapsed reasoning box: 30 Hz,
+    /// Shortest gap between repaints of the collapsed reasoning box: 60 Hz,
     /// or 15 Hz in Performance mode, less the tick slack so the repaint is
     /// admitted on the reveal tick it falls due on (every second one). An
     /// override below that slows it further; one above it never speeds the
-    /// box past 30 Hz.
+    /// box past 60 Hz.
     public static func reasoningDisplayInterval(
         performanceLock: Bool = false,
         environment: [String: String] = ProcessInfo.processInfo.environment

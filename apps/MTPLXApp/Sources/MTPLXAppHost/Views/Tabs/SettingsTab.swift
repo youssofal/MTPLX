@@ -682,8 +682,6 @@ private struct SettingsTabContent: View {
                 ngramTableRow
             }
         }
-        .animation(settingsMotionEnabled ? .easeOut(duration: 0.18) : nil, value: computeMode)
-        .animation(settingsMotionEnabled ? .easeOut(duration: 0.18) : nil, value: sModeUnavailableHighlighted)
         .onChange(of: draftConfig.model) { _, _ in
             sModeUnavailableHighlighted = false
         }
@@ -1508,9 +1506,16 @@ private struct SettingsTabContent: View {
                     ForEach(FanModeToggle.offeredTiers, id: \.self) { mode in
                         let selected = mode == activeFanMode
                         GridRow {
+                            // Reserve semibold width so picking a tier never
+                            // shifts column 2 descriptions horizontally.
                             Text(mode.title)
-                                .font(.system(size: 11, weight: selected ? .semibold : .medium))
-                                .foregroundStyle(selected ? Brand.typeHi : Brand.typeTertiary)
+                                .font(.system(size: 11, weight: .semibold))
+                                .hidden()
+                                .overlay(alignment: .leading) {
+                                    Text(mode.title)
+                                        .font(.system(size: 11, weight: selected ? .semibold : .medium))
+                                        .foregroundStyle(selected ? Brand.typeHi : Brand.typeTertiary)
+                                }
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(mode.help)
                                     .foregroundStyle(selected ? Brand.typeBody : Brand.typeTertiary)
@@ -1530,7 +1535,7 @@ private struct SettingsTabContent: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            if projection.snapshot.cooling.restartPending, !fanModePending {
+            if projection.snapshot.cooling.restartPending {
                 // Overdrive starts and stops with the engine: say that the
                 // saved tier is not the running one, and offer the restart.
                 SettingsInfoRow(item: .fanMode) {

@@ -240,6 +240,14 @@ public final class ChatViewModel: ObservableObject {
     private var streamFlushTask: Task<Void, Never>?
     private var streamDisplayLink: CADisplayLink?
     private let streamDisplayLinkTarget = StreamFlushLinkTarget()
+    /// Uptime of the last non-empty stream activity; keeps the display link warm
+    /// across brief inter-round gaps (`displayLinkIdleGraceSeconds`) before
+    /// pausing to save CPU/GPU watts on longer idle stretches.
+    private var streamDisplayLinkLastActiveUptime: Double = 0
+    /// Grace period before pausing the streaming display link once buffers drain.
+    /// Bridges 25-45 ms speculative verify gaps without 20-40x/s ProMotion VRR
+    /// pause/resume thrash while pausing cleanly during prefill and tool calls.
+    static let displayLinkIdleGraceSeconds: Double = 0.30
     // Fallback cadence for the headless path only (no attached display,
     // e.g. unit tests). The live reveal is display-link driven at native
     // screen refresh rate (up to 120 Hz on ProMotion); see ensureStreamFlushLoop.
@@ -1127,6 +1135,8 @@ public final class ChatViewModel: ObservableObject {
         // The has-flag mirrors emptiness exactly (set with first
         // append, cleared with every reset).
         let wasEmpty = !stream.hasReasoning
+        let now = ProcessInfo.processInfo.systemUptime
+        streamDisplayLinkLastActiveUptime = now
         if stream.reasoningStartedAt == nil {
             stream.reasoningStartedAt = Date()
         }
@@ -1142,7 +1152,7 @@ public final class ChatViewModel: ObservableObject {
             flushStreamingBuffers(of: stream, drainCompletely: false)
         }
         if !stream.reasoningBuffer.isEmpty {
-            resumeStreamFlushLoopIfNeeded(for: stream, now: ProcessInfo.processInfo.systemUptime)
+            resumeStreamFlushLoopIfNeeded(for: stream, now: now)
         }
         if !stream.hasContent, stream.phase != .thinking {
             publishTurnState(stream)
@@ -1154,6 +1164,7 @@ public final class ChatViewModel: ObservableObject {
         guard !fragment.isEmpty else { return }
         let wasEmpty = !stream.hasContent
         let now = ProcessInfo.processInfo.systemUptime
+        streamDisplayLinkLastActiveUptime = now
         stream.contentBuffer.append(fragment)
         stream.typewriterPacer.recordArrival(
             chars: fragment.count,
@@ -1387,10 +1398,9 @@ public final class ChatViewModel: ObservableObject {
     // MARK: - Stream UI coalescing
 
     /// Frame-rate range for the streaming reveal display link, from
-    /// `StreamCadencePolicy`: a fixed `60 Hz` (every refresh of a standard
-    /// panel, every second one of a 120 Hz panel), or `30 Hz` in
-    /// Performance mode (`performanceLock`) to leave WindowServer
-    /// compositing time to the decode.
+    /// `StreamCadencePolicy`: up to `120 Hz` on ProMotion panels (floor
+    /// `60 Hz`), `60 Hz` on standard panels, or `30 Hz` in Performance mode
+    /// (`performanceLock`) to leave WindowServer compositing time to decode.
     static func preferredDisplayLinkFrameRateRange(
         maximumFramesPerSecond: Int,
         performanceLock: Bool = false
@@ -1421,11 +1431,17 @@ public final class ChatViewModel: ObservableObject {
         streamDisplayLink?.isPaused ?? true
     }
 
-    /// Pure policy helper: pause the display link whenever no turn has pending
-    /// buffered bytes so prefill, tool calls, and inter-round idle gaps incur
-    /// zero 120 Hz main-thread wakeups or WindowServer compositing overhead.
-    static func shouldPauseDisplayLink(hasPendingReasoning: Bool, hasPendingContent: Bool) -> Bool {
-        !hasPendingReasoning && !hasPendingContent
+    /// Pure policy helper: pause the display link only after buffers remain
+    /// empty for `displayLinkIdleGraceSeconds` (300 ms), avoiding 0-ms VRR
+    /// pause/resume thrash between verify rounds while burning zero idle CPU
+    /// during prefill, tool calls, and finished turns.
+    static func shouldPauseDisplayLink(
+        hasPendingReasoning: Bool,
+        hasPendingContent: Bool,
+        idleSeconds: Double = displayLinkIdleGraceSeconds
+    ) -> Bool {
+        guard !hasPendingReasoning && !hasPendingContent else { return false }
+        return idleSeconds >= displayLinkIdleGraceSeconds
     }
 
     private var nominalDisplayLinkFrameInterval: Double {
@@ -1437,6 +1453,7 @@ public final class ChatViewModel: ObservableObject {
     }
 
     private func resumeStreamFlushLoopIfNeeded(for stream: ChatTurnStream, now: Double) {
+        streamDisplayLinkLastActiveUptime = now
         guard let link = streamDisplayLink else { return }
         if link.isPaused {
             let interval = nominalDisplayLinkFrameInterval
@@ -1445,9 +1462,22 @@ public final class ChatViewModel: ObservableObject {
         }
     }
 
-    private func pauseStreamFlushLoopIfBuffersEmpty() {
+    private func pauseStreamFlushLoopIfBuffersEmpty(now: Double? = nil, immediate: Bool = false) {
         guard let link = streamDisplayLink, !link.isPaused else { return }
-        if !hasPendingStreamBuffer {
+        let hasPendingReasoning = turnStreams.values.contains { !$0.reasoningBuffer.isEmpty }
+        let hasPendingContent = turnStreams.values.contains { !$0.contentBuffer.isEmpty }
+        let idleSeconds: Double
+        if immediate || turnStreams.isEmpty {
+            idleSeconds = Self.displayLinkIdleGraceSeconds
+        } else {
+            let current = now ?? ProcessInfo.processInfo.systemUptime
+            idleSeconds = max(0, current - streamDisplayLinkLastActiveUptime)
+        }
+        if Self.shouldPauseDisplayLink(
+            hasPendingReasoning: hasPendingReasoning,
+            hasPendingContent: hasPendingContent,
+            idleSeconds: idleSeconds
+        ) {
             link.isPaused = true
         }
     }
@@ -1501,6 +1531,7 @@ public final class ChatViewModel: ObservableObject {
         streamDisplayLink?.invalidate()
         streamDisplayLink = nil
         streamDisplayLinkTarget.onTick = {}
+        streamDisplayLinkLastActiveUptime = 0
         streamFlushTask?.cancel()
         streamFlushTask = nil
     }
@@ -1511,13 +1542,20 @@ public final class ChatViewModel: ObservableObject {
     }
 
     private func flushLiveTurnStreams() {
+        let now = ProcessInfo.processInfo.systemUptime
+        var flushedAny = false
         for stream in turnStreams.values {
-            guard !stream.reasoningBuffer.isEmpty || !stream.contentBuffer.isEmpty else {
-                continue
+            if !stream.reasoningBuffer.isEmpty || !stream.contentBuffer.isEmpty {
+                flushedAny = true
+                flushStreamingBuffers(of: stream, drainCompletely: false)
+            } else {
+                stream.typewriterPacer.noteIdleTick(now: now)
             }
-            flushStreamingBuffers(of: stream, drainCompletely: false)
         }
-        pauseStreamFlushLoopIfBuffersEmpty()
+        if flushedAny {
+            streamDisplayLinkLastActiveUptime = now
+        }
+        pauseStreamFlushLoopIfBuffersEmpty(now: now, immediate: false)
     }
 
     // MARK: Typewriter pacing (2026-07-31 founder: "I like it when I can
@@ -1845,7 +1883,7 @@ public final class ChatViewModel: ObservableObject {
             stream.typewriterPacer.noteIdleTick(now: applyStarted)
         }
         if drainCompletely {
-            pauseStreamFlushLoopIfBuffersEmpty()
+            pauseStreamFlushLoopIfBuffersEmpty(immediate: true)
         }
         if probeEnabled, drainedBytes > 0 {
             let finishedAt = ProcessInfo.processInfo.systemUptime

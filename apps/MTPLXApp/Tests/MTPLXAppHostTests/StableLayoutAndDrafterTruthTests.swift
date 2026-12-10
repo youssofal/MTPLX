@@ -134,6 +134,102 @@ final class StableLayoutAndDrafterTruthTests: XCTestCase {
         XCTAssertEqual(chips([]), chips(Set(SettingsSection.allCases)))
     }
 
+    /// Clicking FanModeToggle never inserts a 22 pt spinner sibling in either
+    /// popover (`fillsWidth: true`) or Settings (`fillsWidth: false`) mode.
+    func testFanModeToggleGeometryIsInvariantAcrossPendingState() {
+        for fillsWidth in [true, false] {
+            let idle = Self.fittingSize(
+                FanModeToggle(
+                    activeMode: .max,
+                    pending: false,
+                    fillsWidth: fillsWidth,
+                    tiers: MTPLXFanMode.allCases,
+                    onSelect: { _ in }
+                )
+            )
+            let busy = Self.fittingSize(
+                FanModeToggle(
+                    activeMode: .max,
+                    pending: true,
+                    fillsWidth: fillsWidth,
+                    tiers: MTPLXFanMode.allCases,
+                    onSelect: { _ in }
+                )
+            )
+            XCTAssertEqual(idle.width, busy.width, accuracy: 0.5, "fillsWidth=\(fillsWidth)")
+            XCTAssertEqual(idle.height, busy.height, accuracy: 0.5, "fillsWidth=\(fillsWidth)")
+        }
+    }
+
+    /// Stopped-daemon edits save immediately and never flash the Apply + Restart bar.
+    func testInferenceOverlayOnlyShowsApplyBarWhileEngineIsRunning() {
+        XCTAssertFalse(InferenceParamsOverlay.showsApplyBar(engineUp: false, restartChoicesDirty: true))
+        XCTAssertFalse(InferenceParamsOverlay.showsApplyBar(engineUp: false, restartChoicesDirty: false))
+        XCTAssertFalse(InferenceParamsOverlay.showsApplyBar(engineUp: true, restartChoicesDirty: false))
+        XCTAssertTrue(InferenceParamsOverlay.showsApplyBar(engineUp: true, restartChoicesDirty: true))
+    }
+
+    /// Mid-stream `**word*` (and `__word_`, `***word**`) must stay plain text
+    /// until the closing delimiter arrives, never flashing as `*` + *italic*.
+    func testPartialBoldDelimiterDoesNotFlashItalicMidStream() {
+        let surface = StreamingProseNSView(frame: NSRect(x: 0, y: 0, width: 548, height: 100))
+        surface.layout()
+        let coordinator = StreamingProseTextSurface.Coordinator()
+
+        func hasItalicTrait(in storage: NSTextStorage) -> Bool {
+            var found = false
+            storage.enumerateAttribute(
+                .font,
+                in: NSRange(location: 0, length: storage.length)
+            ) { value, _, stop in
+                if let font = value as? NSFont,
+                   NSFontManager.shared.traits(of: font).contains(.italicFontMask)
+                {
+                    found = true
+                    stop.pointee = true
+                }
+            }
+            return found
+        }
+
+        func hasBoldTrait(in storage: NSTextStorage) -> Bool {
+            var found = false
+            storage.enumerateAttribute(
+                .font,
+                in: NSRange(location: 0, length: storage.length)
+            ) { value, _, stop in
+                if let font = value as? NSFont,
+                   NSFontManager.shared.traits(of: font).contains(.boldFontMask)
+                {
+                    found = true
+                    stop.pointee = true
+                }
+            }
+            return found
+        }
+
+        for partial in ["Hello **word*", "Hello __word_", "Hello ***word**"] {
+            let block = StreamingDocumentBlock(id: 0, text: partial, kind: .unfinished, finalized: false)
+            StreamingProseTextSurface.apply(blocks: [block], to: surface, coordinator: coordinator)
+            XCTAssertEqual(surface.textStorage.string, partial, partial)
+            XCTAssertFalse(hasItalicTrait(in: surface.textStorage), "italic flash on \(partial)")
+            XCTAssertFalse(hasBoldTrait(in: surface.textStorage), "premature bold on \(partial)")
+        }
+
+        // Completing the closing `*` snaps cleanly to bold with zero italic.
+        let completedBold = StreamingDocumentBlock(id: 0, text: "Hello **word**", kind: .unfinished, finalized: false)
+        StreamingProseTextSurface.apply(blocks: [completedBold], to: surface, coordinator: coordinator)
+        XCTAssertEqual(surface.textStorage.string, "Hello word")
+        XCTAssertTrue(hasBoldTrait(in: surface.textStorage))
+        XCTAssertFalse(hasItalicTrait(in: surface.textStorage))
+
+        // True single-asterisk italic still renders italic.
+        let trueItalic = StreamingDocumentBlock(id: 0, text: "Hello *word*", kind: .unfinished, finalized: false)
+        StreamingProseTextSurface.apply(blocks: [trueItalic], to: surface, coordinator: coordinator)
+        XCTAssertEqual(surface.textStorage.string, "Hello word")
+        XCTAssertTrue(hasItalicTrait(in: surface.textStorage))
+    }
+
     // MARK: Streamed text: whole pixels, small repaints
 
     func testTheDevicePixelSnapCancelsTheSubPixelRemainder() {

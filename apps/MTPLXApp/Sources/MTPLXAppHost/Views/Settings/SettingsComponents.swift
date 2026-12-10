@@ -399,12 +399,14 @@ private struct SettingsSidebarItem: View {
                     .foregroundStyle(isSelected ? Brand.typeHi : Brand.typeBody.opacity(0.8))
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                if hasUnsavedChanges {
-                    Circle()
-                        .fill(Brand.warning)
-                        .frame(width: 6, height: 6)
-                        .accessibilityLabel(tr("Unsaved changes"))
-                }
+                // Always laid out so showing/hiding the unsaved indicator
+                // never shifts sidebar label geometry.
+                Circle()
+                    .fill(Brand.warning)
+                    .frame(width: 6, height: 6)
+                    .opacity(hasUnsavedChanges ? 1 : 0)
+                    .accessibilityHidden(!hasUnsavedChanges)
+                    .accessibilityLabel(tr("Unsaved changes"))
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)

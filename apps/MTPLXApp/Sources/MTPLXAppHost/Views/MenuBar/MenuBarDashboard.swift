@@ -200,9 +200,9 @@ struct MenuBarDashboard: View {
                         label: tr("Native Rounds"),
                         value: health.effectiveNativeRoundPct.map { String(format: "%.0f%%", $0) } ?? "--"
                     )
-                    // Energy shows only where it is measured.
+                    // Whole-chip SoC energy (CPU + GPU + DRAM + ANE) shows only where measured.
                     if let joules = health.effectiveEnergyJoules {
-                        MenuBarTile(label: tr("GPU Energy"), value: String(format: "%.1f J", joules))
+                        MenuBarTile(label: tr("SoC Energy"), value: String(format: "%.1f J", joules))
                     } else {
                         Color.clear.gridCellUnsizedAxes([.horizontal, .vertical])
                     }

@@ -25,6 +25,12 @@ struct FanModeToggle: View {
     var tiers: [MTPLXFanMode] = FanModeToggle.offeredTiers
     let onSelect: (MTPLXFanMode) -> Void
 
+    /// Delay before showing an in-flight spinner so instant stopped-daemon
+    /// saves and fast local HTTP updates never flash.
+    static let spinnerDelayMilliseconds = 150
+
+    @State private var showDelayedSpinner = false
+
     /// The tiers this Mac can run.
     static var offeredTiers: [MTPLXFanMode] {
         MTPLXFanMode.offered(fanless: MTPLXFanHardware.hostIsFanless)
@@ -42,11 +48,13 @@ struct FanModeToggle: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            if !fillsWidth || pending {
-                // Fixed-size slot so toggling `pending` never shifts the
-                // segmented control horizontally.
+            if !fillsWidth {
+                // Always-reserved slot in Settings rows so toggling a delayed
+                // spinner never shifts the segmented control horizontally.
+                // When `fillsWidth` is true (Model Controls popover), the
+                // picker stays 100% full width with zero sibling insertion.
                 ZStack {
-                    if pending {
+                    if showDelayedSpinner {
                         ProgressView()
                             .controlSize(.small)
                             .scaleEffect(0.72)
@@ -69,10 +77,19 @@ struct FanModeToggle: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .fixedSize(horizontal: !fillsWidth, vertical: true)
-            .disabled(pending)
             .accessibilityIdentifier(Self.identifier)
         }
         .help(activeMode.help)
+        .task(id: pending) {
+            guard pending else {
+                showDelayedSpinner = false
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(Self.spinnerDelayMilliseconds))
+            if !Task.isCancelled && pending {
+                showDelayedSpinner = true
+            }
+        }
     }
 
     /// UI automation addresses the control by this name.

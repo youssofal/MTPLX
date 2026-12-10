@@ -2069,3 +2069,7 @@
 "It left no model files on this Mac." = "没有在这台 Mac 上留下任何模型文件。";
 "This folder has no config.json, so it is not a model folder." = "此文件夹没有 config.json，因此不是模型文件夹。";
 "Paste a Hugging Face link, or the path of a model folder on this Mac. It is checked before anything downloads." = "粘贴 Hugging Face 链接，或这台 Mac 上模型文件夹的路径。下载之前会先检查。";
+"SoC Energy" = "SoC 能耗";
+"Pins fans at full speed and requests High Power Mode on AC and battery. macOS still manages GPU clocks and thermal limits." = "将风扇固定在全速，并在外接电源与电池供电下请求高功率模式。GPU 频率与散热限制仍由 macOS 管理。";
+"Pins fans at full speed and requests High Power Mode on AC and battery. Works the same on Default and S-Mode. macOS still manages GPU clocks. Applies when MTPLX restarts." = "将风扇固定在全速，并在外接电源与电池供电下请求高功率模式。在默认模式和 S-Mode 下行为相同。GPU 频率仍由 macOS 管理。重启 MTPLX 后生效。";
+"High Power Mode is off: turn it on in System Settings > Battery." = "高功率模式已关闭：请在“系统设置”>“电池”中开启。";

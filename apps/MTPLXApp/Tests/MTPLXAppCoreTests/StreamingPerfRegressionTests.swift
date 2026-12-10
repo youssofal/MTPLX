@@ -381,32 +381,38 @@ final class StreamingPerfRegressionTests: XCTestCase {
     }
 
     @MainActor
-    func testPacerBudgetIsZeroWithoutBacklogAndColdEstimatorFloorsAtThree() {
+    func testPacerBudgetIsZeroWithoutBacklogAndColdStartDrainsProportionallyWithoutCrawl() {
         var pacer = StreamTypewriterPacer()
         XCTAssertEqual(pacer.tickBudget(backlog: 0, now: 1.0), 0)
         pacer.recordArrival(chars: 110, now: 1.0)
-        // One sample: no rate, no gap estimate; the caller's floor of
-        // three characters keeps the first block typing.
+        // Cold start drains proportionally over `hardLagSeconds` (80 ms): avoids
+        // the old 3-char crawl without pasting the entire 110-char block.
         let budget = pacer.tickBudget(backlog: 110, now: 1.0 + 1.0 / 60.0)
-        XCTAssertEqual(budget, 0)
-        let (reveal, rest) = ChatViewModel.pacedCut(String(repeating: "z", count: 110), budget: budget)
-        XCTAssertEqual(reveal.count, 3)
-        XCTAssertEqual(rest.count, 107)
+        XCTAssertGreaterThan(budget, 3)
+        XCTAssertLessThanOrEqual(budget, 28)
+        let (coldReveal, coldRest) = ChatViewModel.pacedCut(String(repeating: "z", count: 110), budget: budget)
+        XCTAssertEqual(coldReveal.count, budget)
+        XCTAssertEqual(coldRest.count, 110 - budget)
+
+        // Explicit zero budget still honors the caller's 3-character floor.
+        let (floorReveal, floorRest) = ChatViewModel.pacedCut(String(repeating: "z", count: 110), budget: 0)
+        XCTAssertEqual(floorReveal.count, 3)
+        XCTAssertEqual(floorRest.count, 107)
     }
 
-    /// The reveal link no longer follows the panel: 30 Hz at most on a
-    /// ProMotion and a standard display alike (`StreamCadencePolicy`).
+    /// Native 120 Hz on ProMotion panels (with a 60 Hz floor) and 60 Hz on
+    /// standard displays (`StreamCadencePolicy`).
     @MainActor
-    /// Exactly 60 Hz on every panel, with a floor equal to the target: the
-    /// system may not halve the link under load, which would double the
-    /// text landed per tick at random.
-    func testDisplayLinkFrameRateRangeIsExactly60HzOnEveryPanel() {
-        for screen in [120, 60] {
-            let range = ChatViewModel.preferredDisplayLinkFrameRateRange(maximumFramesPerSecond: screen)
-            XCTAssertEqual(range.minimum, 60, "\(screen) Hz panel")
-            XCTAssertEqual(range.maximum, 60, "\(screen) Hz panel")
-            XCTAssertEqual(range.preferred, 60, "\(screen) Hz panel")
-        }
+    func testDisplayLinkFrameRateRangeUsesNative120HzOnProMotionAnd60HzOnStandardPanels() {
+        let proMotion = ChatViewModel.preferredDisplayLinkFrameRateRange(maximumFramesPerSecond: 120)
+        XCTAssertEqual(proMotion.minimum, 60)
+        XCTAssertEqual(proMotion.maximum, 120)
+        XCTAssertEqual(proMotion.preferred, 120)
+
+        let standard = ChatViewModel.preferredDisplayLinkFrameRateRange(maximumFramesPerSecond: 60)
+        XCTAssertEqual(standard.minimum, 60)
+        XCTAssertEqual(standard.maximum, 60)
+        XCTAssertEqual(standard.preferred, 60)
     }
 
     @MainActor
@@ -424,8 +430,8 @@ final class StreamingPerfRegressionTests: XCTestCase {
             performanceLock: false
         )
         XCTAssertEqual(unlocked.minimum, 60)
-        XCTAssertEqual(unlocked.maximum, 60)
-        XCTAssertEqual(unlocked.preferred, 60)
+        XCTAssertEqual(unlocked.maximum, 120)
+        XCTAssertEqual(unlocked.preferred, 120)
     }
 
     @MainActor
@@ -732,8 +738,19 @@ final class StreamingPerfRegressionTests: XCTestCase {
 
     @MainActor
     func testDisplayLinkDemandPauseAndIdleResumeAvoidsSpinAndCatchUpPaste() throws {
-        // Demand-pause policy: idle buffers (prefill, tool call, inter-round gap)
-        // must pause the display link; any pending text wakes it.
+        // Demand-pause policy with 300 ms idle grace: brief inter-round gaps
+        // (< 300 ms) keep the link warm to prevent ProMotion VRR thrash; longer
+        // idle stretches (>= 300 ms, prefill, tool calls) pause cleanly.
+        XCTAssertEqual(ChatViewModel.displayLinkIdleGraceSeconds, 0.30, accuracy: 1e-9)
+        XCTAssertFalse(ChatViewModel.shouldPauseDisplayLink(
+            hasPendingReasoning: false, hasPendingContent: false, idleSeconds: 0.0
+        ))
+        XCTAssertFalse(ChatViewModel.shouldPauseDisplayLink(
+            hasPendingReasoning: false, hasPendingContent: false, idleSeconds: 0.29
+        ))
+        XCTAssertTrue(ChatViewModel.shouldPauseDisplayLink(
+            hasPendingReasoning: false, hasPendingContent: false, idleSeconds: 0.30
+        ))
         XCTAssertTrue(ChatViewModel.shouldPauseDisplayLink(hasPendingReasoning: false, hasPendingContent: false))
         XCTAssertFalse(ChatViewModel.shouldPauseDisplayLink(hasPendingReasoning: true, hasPendingContent: false))
         XCTAssertFalse(ChatViewModel.shouldPauseDisplayLink(hasPendingReasoning: false, hasPendingContent: true))

@@ -2069,3 +2069,7 @@
 "It left no model files on this Mac." = "이 Mac에 남은 모델 파일이 없습니다.";
 "This folder has no config.json, so it is not a model folder." = "이 폴더에는 config.json이 없으므로 모델 폴더가 아닙니다.";
 "Paste a Hugging Face link, or the path of a model folder on this Mac. It is checked before anything downloads." = "Hugging Face 링크 또는 이 Mac에 있는 모델 폴더의 경로를 붙여 넣으세요. 다운로드 전에 확인합니다.";
+"SoC Energy" = "SoC 에너지";
+"Pins fans at full speed and requests High Power Mode on AC and battery. macOS still manages GPU clocks and thermal limits." = "팬을 최대 속도로 고정하고 전원 어댑터와 배터리 모두에서 고성능 모드를 요청합니다. GPU 클럭과 열 한도는 여전히 macOS가 관리합니다.";
+"Pins fans at full speed and requests High Power Mode on AC and battery. Works the same on Default and S-Mode. macOS still manages GPU clocks. Applies when MTPLX restarts." = "팬을 최대 속도로 고정하고 전원 어댑터와 배터리 모두에서 고성능 모드를 요청합니다. 기본값과 S-모드에서 똑같이 작동합니다. GPU 클럭은 여전히 macOS가 관리합니다. MTPLX를 재시작하면 적용됩니다.";
+"High Power Mode is off: turn it on in System Settings > Battery." = "고성능 모드가 꺼져 있습니다: 시스템 설정 > 배터리에서 켜세요.";

@@ -26,7 +26,7 @@ final class W1F2StreamingAndParityTests: XCTestCase {
 
     // MARK: - Cadence
 
-    /// The box repaints at 30 Hz, or 15 Hz in Performance mode: every
+    /// The box repaints at 60 Hz, or 15 Hz in Performance mode: every
     /// second tick of the link that feeds it. The interval is that period
     /// less the tick slack, so the tick a repaint falls due on admits it.
     func testTheReasoningBoxRepaintsOnEverySecondLinkTick() {
@@ -34,7 +34,7 @@ final class W1F2StreamingAndParityTests: XCTestCase {
         let slack = StreamCadencePolicy.linkTickSlackSeconds
         XCTAssertEqual(
             StreamCadencePolicy.reasoningDisplayInterval(environment: [:]),
-            1.0 / 30.0 - slack,
+            1.0 / 60.0 - slack,
             accuracy: 1e-9
         )
         XCTAssertEqual(
@@ -42,10 +42,10 @@ final class W1F2StreamingAndParityTests: XCTestCase {
             1.0 / 15.0 - slack,
             accuracy: 1e-9
         )
-        // An override made for a 120 Hz comparison never speeds the box up.
+        // An override above 60 Hz never speeds the box past 60 Hz.
         XCTAssertEqual(
             StreamCadencePolicy.reasoningDisplayInterval(environment: [key: "120"]),
-            1.0 / 30.0 - slack,
+            1.0 / 60.0 - slack,
             accuracy: 1e-9
         )
         // A lower one slows it, to the 15 Hz floor at most.
@@ -70,22 +70,22 @@ final class W1F2StreamingAndParityTests: XCTestCase {
         }
     }
 
-    func testTheAnswerLinkRunsAtExactly60HzAndAnOverrideStillReachesNative() {
-        let calm = StreamCadencePolicy.resolve(
+    func testTheAnswerLinkRunsAt120HzOnProMotionAndAnOverrideStillCapsTo60Hz() {
+        let proMotion = StreamCadencePolicy.resolve(
             screenMaximumFramesPerSecond: 120,
             environment: [:]
         )
-        XCTAssertEqual(calm.preferredFPS, StreamCadencePolicy.answerMaxFPS)
-        XCTAssertEqual(calm.minimumFPS, 60)
-        XCTAssertEqual(calm.maximumFPS, 60)
-        XCTAssertEqual(calm.nominalFrameIntervalSeconds * 1000, 16.67, accuracy: 0.01)
+        XCTAssertEqual(proMotion.preferredFPS, StreamCadencePolicy.answerMaxFPS)
+        XCTAssertEqual(proMotion.minimumFPS, 60)
+        XCTAssertEqual(proMotion.maximumFPS, 120)
+        XCTAssertEqual(proMotion.nominalFrameIntervalSeconds * 1000, 8.33, accuracy: 0.01)
 
-        // The like-for-like arm of a cadence comparison is still there.
-        let native = StreamCadencePolicy.resolve(
+        // The like-for-like 60 Hz cap override is still there.
+        let capped60 = StreamCadencePolicy.resolve(
             screenMaximumFramesPerSecond: 120,
-            environment: [StreamCadencePolicy.maxFPSEnvironmentKey: "120"]
+            environment: [StreamCadencePolicy.maxFPSEnvironmentKey: "60"]
         )
-        XCTAssertEqual(native.mode, .envCapped(120))
+        XCTAssertEqual(capped60.mode, .envCapped(60))
     }
 
     func testTheFirstPublishIsNeverHeldAndLaterOnesAreSpaced() {
@@ -216,8 +216,8 @@ final class W1F2StreamingAndParityTests: XCTestCase {
     /// early, and the tick itself must carry the repaint: no timer of its
     /// own is left running to fire between two frames.
     @MainActor
-    func testAt60HzTheBoxRepaintsOnEverySecondTickAndLeavesNoTimerRunning() {
-        let tick = 1.0 / 60.0
+    func testAt120HzTheBoxRepaintsOnEverySecondTickAndLeavesNoTimerRunning() {
+        let tick = 1.0 / Double(StreamCadencePolicy.answerMaxFPS)
         for jitter in [0.0, -0.0008, 0.0008] {
             let store = StreamingDocumentStore(mode: .tailOnly)
             var clock = 50.0
@@ -254,7 +254,7 @@ final class W1F2StreamingAndParityTests: XCTestCase {
         defer { observer.cancel() }
 
         store.append("a")
-        clock = 10.0 + 2.0 / 60.0 - 0.0012
+        clock = 10.0 + 2.0 / Double(StreamCadencePolicy.answerMaxFPS) - 0.0012
         store.append("b")
         XCTAssertEqual(publishes, 2)
     }

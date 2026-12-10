@@ -187,6 +187,8 @@ struct InferenceParamsOverlay: View, Equatable {
     @State private var clientControlError: String?
     @State private var coolingTier: MTPLXFanMode = .smart
     @State private var coolingPending = false
+    @State private var coolingSpinnerVisible = false
+    @State private var suppressSelfSeed = false
 
     // Prefill draft - live-mutable per request. Commits on slider
     // release (live settings + persisted config) like temperature, so
@@ -223,6 +225,7 @@ struct InferenceParamsOverlay: View, Equatable {
         let clientControlError: String?
         let coolingTier: MTPLXFanMode
         let coolingPending: Bool
+        let coolingSpinnerVisible: Bool
         let prefillChunk: Int
         let prefillChunkPinned: Bool
         let contextWindow: Int
@@ -267,11 +270,11 @@ struct InferenceParamsOverlay: View, Equatable {
             }
         }
         .onChange(of: snapshot.settings) { _, _ in
-            guard presented else { return }
+            guard presented, !applying, !suppressSelfSeed else { return }
             seedDraftsFromCurrentState()
         }
         .onChange(of: snapshot.startupControls) { _, _ in
-            guard presented else { return }
+            guard presented, !applying, !suppressSelfSeed else { return }
             seedDraftsFromCurrentState()
         }
         .onChange(of: snapshot.cooling) { _, cooling in
@@ -281,6 +284,16 @@ struct InferenceParamsOverlay: View, Equatable {
             // A session-only adaptive pick lived on the engine that just
             // went away.
             if !up { adaptiveSessionChoice = nil }
+        }
+        .task(id: coolingPending) {
+            guard coolingPending, snapshot.engineUp else {
+                coolingSpinnerVisible = false
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(FanModeToggle.spinnerDelayMilliseconds))
+            if !Task.isCancelled && coolingPending && snapshot.engineUp {
+                coolingSpinnerVisible = true
+            }
         }
         // This panel is always mounted and always knows the active mode,
         // so it is where the app's accent is kept in step with it.
@@ -307,6 +320,7 @@ struct InferenceParamsOverlay: View, Equatable {
             clientControlError: clientControlError,
             coolingTier: coolingTier,
             coolingPending: coolingPending,
+            coolingSpinnerVisible: coolingSpinnerVisible,
             prefillChunk: prefillChunk,
             prefillChunkPinned: prefillChunkPinned,
             contextWindow: contextWindow,
@@ -389,7 +403,7 @@ struct InferenceParamsOverlay: View, Equatable {
             // commit silently on release - surfacing a "click Apply"
             // call-to-action for them would be a lie about what's actually
             // pending.
-            if restartChoicesDirty {
+            if Self.showsApplyBar(engineUp: snapshot.engineUp, restartChoicesDirty: restartChoicesDirty) {
                 applyBar
             }
             allSettingsFooter
@@ -484,7 +498,7 @@ struct InferenceParamsOverlay: View, Equatable {
                 sectionHeader(
                     tr("Compute Mode").uppercased(),
                     hint: tr("restart"),
-                    hintShown: computeModeDirty
+                    hintShown: snapshot.engineUp && computeModeDirty
                 )
                 ChromeTagSlot(
                     text: ModelControlWording.computeModeTag(displayedMode),
@@ -519,7 +533,6 @@ struct InferenceParamsOverlay: View, Equatable {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .foregroundStyle(sModeUnavailableTapped ? Brand.typeBody : Brand.typeSecondary)
-                .animation(motionEnabled ? .easeOut(duration: 0.16) : nil, value: sModeUnavailableTapped)
             } else {
                 StableReadoutStack(choices: MTPLXComputeMode.allCases, selection: displayedMode) { choice in
                     Text(choice.explanation)
@@ -527,7 +540,6 @@ struct InferenceParamsOverlay: View, Equatable {
                         .foregroundStyle(Brand.typeTertiary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                .animation(motionEnabled ? .easeOut(duration: 0.18) : nil, value: displayedMode)
             }
         }
     }
@@ -617,6 +629,12 @@ struct InferenceParamsOverlay: View, Equatable {
     /// True while a choice that restarts the engine is staged.
     private var restartChoicesDirty: Bool {
         computeModeDirty || contextWindowDirty
+    }
+
+    /// Only show the Apply + Restart bar while an engine is actually running;
+    /// stopped-daemon changes save immediately without popping the bar in/out.
+    static func showsApplyBar(engineUp: Bool, restartChoicesDirty: Bool) -> Bool {
+        engineUp && restartChoicesDirty
     }
 
     @ViewBuilder
@@ -776,18 +794,29 @@ struct InferenceParamsOverlay: View, Equatable {
     @ViewBuilder
     private var fanModeSection: some View {
         InferenceSection(visible: rowsVisibleCount > 3) {
-            sectionHeader(tr("FAN MODE"))
+            HStack(alignment: .center, spacing: 8) {
+                sectionHeader(tr("FAN MODE"))
+                ZStack {
+                    if coolingSpinnerVisible {
+                        ProgressView()
+                            .controlSize(.small)
+                            .scaleEffect(0.68)
+                    }
+                }
+                .frame(width: 14, height: 14)
+            }
             FanModeToggle(
                 activeMode: coolingTier,
                 pending: coolingPending,
                 fillsWidth: true,
                 onSelect: commitCoolingTier
             )
-            .controlHoverLift(motionEnabled: motionEnabled)
-            Text(coolingTier.help)
-                .font(.caption2)
-                .foregroundStyle(Brand.typeTertiary)
-                .fixedSize(horizontal: false, vertical: true)
+            StableReadoutStack(choices: FanModeToggle.offeredTiers, selection: coolingTier) { tier in
+                Text(tier.help)
+                    .font(.caption2)
+                    .foregroundStyle(Brand.typeTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let note = FanModeToggle.fanlessNote {
                 Text(note)
                     .font(.caption2)
@@ -800,7 +829,7 @@ struct InferenceParamsOverlay: View, Equatable {
                     .font(.caption2)
                     .foregroundStyle(Brand.warning)
                     .fixedSize(horizontal: false, vertical: true)
-            } else if snapshot.cooling.restartPending, !coolingPending {
+            } else if snapshot.cooling.restartPending {
                 HStack(spacing: 8) {
                     Text(tr("restart to apply"))
                         .font(.caption2)
@@ -1442,7 +1471,9 @@ struct InferenceParamsOverlay: View, Equatable {
                         contextWindow = clamped
                         contextWindowDirty = clamped != running
                     },
-                    onCommit: nil
+                    onCommit: {
+                        if !snapshot.engineUp { applyPendingChanges() }
+                    }
                 )
             } else {
                 HStack {
@@ -1480,11 +1511,13 @@ struct InferenceParamsOverlay: View, Equatable {
                 contextChip(label: Self.formatTokensShort(preset), isOn: contextWindow == preset) {
                     contextWindow = preset
                     contextWindowDirty = preset != currentContextWindow
+                    if !snapshot.engineUp { applyPendingChanges() }
                 }
             }
             contextChip(label: tr("Max"), isOn: contextWindow == modelMaxContext) {
                 contextWindow = modelMaxContext
                 contextWindowDirty = modelMaxContext != currentContextWindow
+                if !snapshot.engineUp { applyPendingChanges() }
             }
             Spacer(minLength: 0)
         }
@@ -1812,7 +1845,12 @@ struct InferenceParamsOverlay: View, Equatable {
 
     private func applyPendingChanges() {
         guard restartChoicesDirty else { return }
-        applying = true
+        let restartsRunningEngine = snapshot.engineUp
+        if restartsRunningEngine {
+            applying = true
+        } else {
+            suppressSelfSeed = true
+        }
         var config = backend.configuration
         let pickedMode = computeMode
         let commitMode = computeModeDirty && sModeSupported
@@ -1825,11 +1863,12 @@ struct InferenceParamsOverlay: View, Equatable {
         }
         let drafts = settingsDrafts
         // Both bake into the daemon's launch arguments, so applying them
-        // restarts a running engine.
+        // restarts a running engine. Stopped-daemon saves persist cleanly
+        // without dimming the dial or popping the apply bar.
         Task {
             var success = false
             do {
-                try await backend.applyConfiguration(config, restartIfRunning: true)
+                try await backend.applyConfiguration(config, restartIfRunning: restartsRunningEngine)
                 success = true
             } catch {
                 // Keep the dirty state visible so the user can retry.
@@ -1842,7 +1881,11 @@ struct InferenceParamsOverlay: View, Equatable {
                     }
                     contextWindowDirty = false
                 }
-                applying = false
+                if restartsRunningEngine {
+                    applying = false
+                } else {
+                    suppressSelfSeed = false
+                }
             }
         }
     }

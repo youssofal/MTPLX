@@ -33,6 +33,10 @@ import MTPLXAppCore
 struct TurnActivityStrip<ThoughtWell: View, SearchWell: View>: View {
     let model: TurnActivityModel
     @Binding var expandedDetail: TurnActivityModel.Detail
+    /// Disabled on the live streaming bubble so closing the 72 pt reasoning
+    /// well on the first answer token does not run a 340 ms spring height
+    /// animation fighting the live scroll driver.
+    var animatesTransitions: Bool = true
     @ViewBuilder var thoughtWell: () -> ThoughtWell
     @ViewBuilder var searchWell: () -> SearchWell
 
@@ -46,7 +50,7 @@ struct TurnActivityStrip<ThoughtWell: View, SearchWell: View>: View {
                 HStack(spacing: 8) {
                     ForEach(model.chips) { chip in
                         chipView(chip)
-                            .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                            .transition(animatesTransitions ? .opacity.combined(with: .scale(scale: 0.96)) : .identity)
                     }
                 }
 
@@ -60,11 +64,10 @@ struct TurnActivityStrip<ThoughtWell: View, SearchWell: View>: View {
                 }
             }
             // Value-scoped so these survive the transcript's
-            // streaming-wide `transaction { animation = nil }` guard:
-            // chip arrivals and well swaps animate, token repaints
-            // never do.
-            .animation(disclosureAnimation, value: model)
-            .animation(disclosureAnimation, value: expandedDetail)
+            // streaming-wide `transaction { animation = nil }` guard on
+            // settled bubbles, while staying instant on the live bubble.
+            .animation(animatesTransitions ? disclosureAnimation : nil, value: model)
+            .animation(animatesTransitions ? disclosureAnimation : nil, value: expandedDetail)
         }
     }
 
@@ -79,8 +82,13 @@ struct TurnActivityStrip<ThoughtWell: View, SearchWell: View>: View {
     }
 
     private func toggle(_ chip: TurnActivityModel.Chip) {
-        withAnimation(disclosureAnimation) {
-            expandedDetail = expandedDetail == chip.kind.detail ? .none : chip.kind.detail
+        let next: TurnActivityModel.Detail = expandedDetail == chip.kind.detail ? .none : chip.kind.detail
+        if animatesTransitions {
+            withAnimation(disclosureAnimation) {
+                expandedDetail = next
+            }
+        } else {
+            expandedDetail = next
         }
     }
 
@@ -138,7 +146,7 @@ struct TurnActivityStrip<ThoughtWell: View, SearchWell: View>: View {
                             .stroke(Brand.separator, lineWidth: 1)
                     )
             )
-            .transition(.opacity.combined(with: .offset(y: -4)))
+            .transition(animatesTransitions ? .opacity.combined(with: .offset(y: -4)) : .identity)
     }
 }
 
@@ -487,7 +495,7 @@ struct ThoughtStreamViewport: NSViewRepresentable {
         private(set) var textMutationCount = 0
         private let textAttributes: [NSAttributedString.Key: Any] = {
             let paragraph = NSMutableParagraphStyle()
-            paragraph.lineBreakMode = .byWordWrapping
+            paragraph.lineBreakMode = .byCharWrapping
             paragraph.minimumLineHeight = 24
             paragraph.maximumLineHeight = 24
             return [

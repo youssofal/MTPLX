@@ -307,22 +307,22 @@ struct ChatTurnLatency: Equatable, Sendable {
 //    sub-frame per-token SSE frames (3–7 ms apart) from shrinking the
 //    inter-round gap estimate, so verify/copy rounds type evenly across
 //    their gap rather than pasting whole.
-// 3. Explicit queue-lag bound (`targetLagSeconds = 0.12s`, `hardLagSeconds
-//    = 0.22s`, relaxed naturally to the inter-round spread horizon when
-//    rounds themselves arrive slower than 120 ms): whenever backlog or
+// 3. Explicit queue-lag bound (`targetLagSeconds = 0.035s`, `hardLagSeconds
+//    = 0.080s`, relaxed naturally to the inter-round spread horizon when
+//    rounds themselves arrive slower than 35 ms): whenever backlog or
 //    oldest-unrevealed character age exceeds target lag, a smooth
 //    proportional catch-up rate drains excess over multiple frames so
 //    visible output stays tight to the live TPS gauge without ever
-//    "freezing then pasting two lines".
+//    "freezing then pasting two lines" or crawling at 3 chars on cold start.
 struct StreamTypewriterPacer {
     /// Short wall-clock span the primary arrival-rate window looks back over.
     static let rateWindowSeconds = 0.35
     /// Fast upward-attack sub-window so sudden 80 -> 300+ tok/s bursts ramp
-    /// within ~150 ms without reacting to isolated sub-frame bursts.
-    static let fastRateWindowSeconds = 0.15
+    /// quickly without reacting to isolated sub-frame bursts.
+    static let fastRateWindowSeconds = 0.12
     /// Minimum span required before the fast sub-window can override the
     /// primary window (strictly above intra-round per-token frame spacing).
-    static let fastRateMinSpanSeconds = 0.08
+    static let fastRateMinSpanSeconds = 0.04
     /// Longest gap a drain is planned around; a longer stall drains the
     /// next burst over this span rather than crawling for seconds.
     static let maxPlannedGapSeconds = 1.0
@@ -336,12 +336,12 @@ struct StreamTypewriterPacer {
     /// next expected arrival, so a block's tail overlaps the next block
     /// instead of leaving idle frames when a round runs a little long;
     /// the carried remainder is a few characters, never a paste.
-    static let drainHorizon = 1.25
+    static let drainHorizon = 1.10
     /// Soft queue-lag target for continuous / fast streams (seconds).
-    static let targetLagSeconds = 0.12
+    static let targetLagSeconds = 0.035
     /// Hard queue-lag ceiling where smooth catch-up accelerates so live
     /// output stays tight behind the TPS gauge (seconds).
-    static let hardLagSeconds = 0.22
+    static let hardLagSeconds = 0.080
 
     private struct PendingBatch {
         let uptime: Double
@@ -493,11 +493,11 @@ struct StreamTypewriterPacer {
            let last = arrivalSamples.last,
            last.uptime > first.uptime {
             let span = last.uptime - first.uptime
-            let windowRate = Double(last.chars - first.chars) / max(span, 0.08)
+            let windowRate = Double(last.chars - first.chars) / max(span, Self.targetLagSeconds)
             effectiveRate = windowRate
 
             // Walk back to the anchor ~fastRateWindowSeconds before `last`
-            // so sudden jumps from 80 -> 300+ tok/s attack in <150 ms.
+            // so sudden jumps from 80 -> 300+ tok/s attack rapidly.
             if arrivalSamples.count >= 3, span > Self.fastRateMinSpanSeconds {
                 var idx = arrivalSamples.count - 2
                 while idx > 0,
@@ -527,16 +527,24 @@ struct StreamTypewriterPacer {
         // Explicit lag-bounded queue controller:
         // Relax target lag to the natural inter-round horizon when rounds
         // arrive slower than `targetLagSeconds` (e.g. 250 ms copy-lane gap),
-        // while tightly bounding high-TPS streams to ~120–220 ms.
+        // while tightly bounding high-TPS streams to ~35-80 ms.
         let effectiveTargetLag = max(
             Self.targetLagSeconds,
             expectedGapSeconds * Self.drainHorizon
         )
-        let lagCatchUpBand = Self.hardLagSeconds - Self.targetLagSeconds
+        let lagCatchUpBand = max(
+            Self.hardLagSeconds - Self.targetLagSeconds,
+            effectiveTargetLag * 0.5
+        )
         let effectiveHardLag = max(
             Self.hardLagSeconds,
             effectiveTargetLag + lagCatchUpBand
         )
+
+        // Backlog-proportional drain floor: drains pending text smoothly over
+        // `effectiveHardLag`, avoiding a 3-char cold-start crawl on the first
+        // arrival while spreading large copy blocks across multiple frames.
+        let proportionalBudget = Double(backlog) * dt / max(dt, effectiveHardLag)
 
         var lagBudget = 0.0
         if effectiveRate > 0 {
@@ -573,6 +581,6 @@ struct StreamTypewriterPacer {
             }
         }
 
-        return Int(max(rateBudget, max(deadlineBudget, lagBudget)).rounded(.up))
+        return Int(max(rateBudget, max(deadlineBudget, max(lagBudget, proportionalBudget))).rounded(.up))
     }
 }

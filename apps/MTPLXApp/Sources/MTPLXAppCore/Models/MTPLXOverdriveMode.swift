@@ -42,7 +42,7 @@ public enum MTPLXOverdriveMode: String, CaseIterable, Codable, Equatable, Sendab
         case .balanced:
             return tr("Starts the fans early, at about 80%, so speed holds steadier on long runs.")
         case .max:
-            return tr("Runs the fans at full speed and turns on High Power Mode on AC and battery. macOS manages thermal limits on its own.")
+            return tr("Pins fans at full speed and requests High Power Mode on AC and battery. macOS still manages GPU clocks and thermal limits.")
         }
     }
 
@@ -384,7 +384,9 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
     }
 
     /// True when macOS CLTM (`thermalmonitord`) is clamping clocks while the
-    /// daemon itself has not stepped High Power Mode down.
+    /// daemon itself has not stepped High Power Mode down. Also catches
+    /// passive `Max` fan sessions reporting live `powermode 2` under macOS
+    /// thermal pressure.
     public func isAppleCLTMClamped(thermalPressureLevel: String? = nil) -> Bool {
         if isHighPowerPausedByGuard { return false }
         if emergencyCause?.lowercased() == "sensor_failure" { return false }
@@ -392,7 +394,8 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
         if thermalThrottlingSource?.lowercased() == "apple_cltm" { return true }
         if thermalGuardState?.lowercased() == "cltm_clamped" { return true }
         if let pct = gpuCltmClampedPct, pct > 0 { return true }
-        if effectiveMode.isEnabled, ThermalPressureNotice.isThrottling(thermalPressureLevel) {
+        if (effectiveMode.isEnabled || fansHeldAtMax || livePowermode == 2),
+           ThermalPressureNotice.isThrottling(thermalPressureLevel) {
             return true
         }
         return false
@@ -404,6 +407,23 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
         if let livePowermode { return livePowermode == 2 }
         if let highPowerModeActive { return highPowerModeActive }
         return effectiveMode == .max
+    }
+
+    /// True when Overdrive requested High Power Mode (`mode == "max"`) on a
+    /// supported Mac, the guard has not paused it, and live telemetry confirms
+    /// High Power Mode is still off (for example, when passwordless `pmset`
+    /// cannot switch it automatically).
+    public var needsManualHighPowerMode: Bool {
+        guard effectiveMode == .max,
+              isSupported,
+              !isFanlessChassis,
+              !isHighPowerPausedByGuard,
+              !isOnLowBattery
+        else { return false }
+        if let livePowermode {
+            return livePowermode != 2
+        }
+        return highPowerModeActive == false
     }
 
     /// The reported clock states, lowest first, leaving out the ones the

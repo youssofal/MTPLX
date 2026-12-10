@@ -714,7 +714,7 @@ final class W1FSModeAndCoolingTests: XCTestCase {
         for text in [tr("GPU clock"), tr("set by macOS"), tr("High Power paused, fans holding Max"),
                      tr("High Power returns in about %lld s", 5), MTPLXFanMode.overdrive.help] {
             let lowered = text.lowercased()
-            for claim in ["locked", "locks", "unlock", "overclock", "holds the clock", "sets the clock"] {
+            for claim in ["locked", "locks the", "unlock", "overclock", "holds the clock", "sets the clock"] {
                 XCTAssertFalse(lowered.contains(claim), "\(claim) in: \(text)")
             }
         }

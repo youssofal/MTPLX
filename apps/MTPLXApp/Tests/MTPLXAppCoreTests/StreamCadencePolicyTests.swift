@@ -2,31 +2,41 @@ import XCTest
 @testable import MTPLXAppCore
 
 final class StreamCadencePolicyTests: XCTestCase {
-    /// With no override the reveal link runs at exactly 60 Hz on every
-    /// panel: every refresh of a standard display, every second one of a
-    /// 120 Hz display. At 200 tok/s that is about 13 characters a tick. The
-    /// floor equals the target, so the system can never halve the link under
-    /// load and double the step.
-    func testUnsetEnvRunsTheAnswerLinkAtExactly60HzOnProMotionAndStandardDisplays() {
-        for screen in [120, 60] {
-            let cadence = StreamCadencePolicy.resolve(
-                screenMaximumFramesPerSecond: screen,
-                performanceLock: false,
-                environment: [:]
-            )
-            XCTAssertEqual(cadence.mode, .calm(60), "\(screen) Hz panel")
-            XCTAssertEqual(cadence.frameRateRange.minimum, 60)
-            XCTAssertEqual(cadence.frameRateRange.maximum, 60)
-            XCTAssertEqual(cadence.frameRateRange.preferred, 60)
-            XCTAssertEqual(cadence.nominalFrameIntervalSeconds, 1.0 / 60.0, accuracy: 1e-9)
-            XCTAssertEqual(cadence.screenCeilingFPS, screen)
-            XCTAssertNil(cadence.envOverrideFPS)
-            XCTAssertEqual(cadence.diagnosticFields["cadence_mode"], "calm_60hz")
-        }
-        // About 4 characters a token: 200 tok/s lands 13 characters a tick,
-        // the step 100 tok/s had at the old 30 Hz.
+    /// With no override the reveal link runs at native 120 Hz on ProMotion
+    /// panels (with a 60 Hz floor so it never halves to 30 Hz) and 60 Hz on
+    /// standard displays. At 200 tok/s that is about 6.7 characters a tick.
+    func testUnsetEnvRunsTheAnswerLinkAtNative120HzOnProMotionAnd60HzOnStandardDisplays() {
+        let proMotion = StreamCadencePolicy.resolve(
+            screenMaximumFramesPerSecond: 120,
+            performanceLock: false,
+            environment: [:]
+        )
+        XCTAssertEqual(proMotion.mode, .calm(120))
+        XCTAssertEqual(proMotion.frameRateRange.minimum, 60)
+        XCTAssertEqual(proMotion.frameRateRange.maximum, 120)
+        XCTAssertEqual(proMotion.frameRateRange.preferred, 120)
+        XCTAssertEqual(proMotion.nominalFrameIntervalSeconds, 1.0 / 120.0, accuracy: 1e-9)
+        XCTAssertEqual(proMotion.screenCeilingFPS, 120)
+        XCTAssertNil(proMotion.envOverrideFPS)
+        XCTAssertEqual(proMotion.diagnosticFields["cadence_mode"], "calm_120hz")
+
+        let standard = StreamCadencePolicy.resolve(
+            screenMaximumFramesPerSecond: 60,
+            performanceLock: false,
+            environment: [:]
+        )
+        XCTAssertEqual(standard.mode, .calm(60))
+        XCTAssertEqual(standard.frameRateRange.minimum, 60)
+        XCTAssertEqual(standard.frameRateRange.maximum, 60)
+        XCTAssertEqual(standard.frameRateRange.preferred, 60)
+        XCTAssertEqual(standard.nominalFrameIntervalSeconds, 1.0 / 60.0, accuracy: 1e-9)
+        XCTAssertEqual(standard.screenCeilingFPS, 60)
+        XCTAssertNil(standard.envOverrideFPS)
+        XCTAssertEqual(standard.diagnosticFields["cadence_mode"], "calm_60hz")
+
+        // About 4 characters a token: 200 tok/s lands ~6.7 characters a tick at 120 Hz.
         let charactersPerTick = 200.0 * 4.0 / Double(StreamCadencePolicy.answerMaxFPS)
-        XCTAssertEqual(charactersPerTick, 13.3, accuracy: 0.1)
+        XCTAssertEqual(charactersPerTick, 6.67, accuracy: 0.1)
     }
 
     func testEnvMaxFPSCleanlyCaps120HzDisplayTo60HzForBenchmarks() {

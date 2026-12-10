@@ -614,7 +614,8 @@ enum StreamingProseMarkdownFormatter {
                     continue
                 }
                 plainBuffer.append(ch)
-                i += 1
+                plainBuffer.append(ch)
+                i += 2
                 continue
             }
 
@@ -624,25 +625,38 @@ enum StreamingProseMarkdownFormatter {
                 let prevIsWord = i > 0 && isWordChar(chars[i - 1])
                 if !isUnderscore || !prevIsWord {
                     // ***...*** or ___...___
-                    if i + 2 < n, chars[i + 1] == ch, chars[i + 2] == ch,
-                       let close = findClosingTriple(chars, marker: ch, from: i + 3, requireWordBoundaryAfter: isUnderscore) {
-                        flushPlain()
-                        let inner = String(chars[(i + 3)..<close])
-                        var biAttrs = baseAttrs
-                        biAttrs[.font] = boldItalicFont
-                        output.append(NSAttributedString(string: inner, attributes: biAttrs))
-                        i = close + 3
+                    if i + 2 < n, chars[i + 1] == ch, chars[i + 2] == ch {
+                        if let close = findClosingTriple(chars, marker: ch, from: i + 3, requireWordBoundaryAfter: isUnderscore) {
+                            flushPlain()
+                            let inner = String(chars[(i + 3)..<close])
+                            var biAttrs = baseAttrs
+                            biAttrs[.font] = boldItalicFont
+                            output.append(NSAttributedString(string: inner, attributes: biAttrs))
+                            i = close + 3
+                            continue
+                        }
+                        plainBuffer.append(ch)
+                        plainBuffer.append(ch)
+                        plainBuffer.append(ch)
+                        i += 3
                         continue
                     }
                     // **...** or __...__
-                    if i + 1 < n, chars[i + 1] == ch,
-                       let close = findClosingDouble(chars, marker: ch, from: i + 2, requireWordBoundaryAfter: isUnderscore) {
-                        flushPlain()
-                        let inner = String(chars[(i + 2)..<close])
-                        var boldAttrs = baseAttrs
-                        boldAttrs[.font] = boldFont
-                        output.append(NSAttributedString(string: inner, attributes: boldAttrs))
-                        i = close + 2
+                    if i + 1 < n, chars[i + 1] == ch {
+                        if let close = findClosingDouble(chars, marker: ch, from: i + 2, requireWordBoundaryAfter: isUnderscore) {
+                            flushPlain()
+                            let inner = String(chars[(i + 2)..<close])
+                            var boldAttrs = baseAttrs
+                            boldAttrs[.font] = boldFont
+                            output.append(NSAttributedString(string: inner, attributes: boldAttrs))
+                            i = close + 2
+                            continue
+                        }
+                        // Emit both delimiters literally so an in-flight `**word*`
+                        // never lets the second `*` pair with the trailing `*` as italic.
+                        plainBuffer.append(ch)
+                        plainBuffer.append(ch)
+                        i += 2
                         continue
                     }
                     // *...* or _..._

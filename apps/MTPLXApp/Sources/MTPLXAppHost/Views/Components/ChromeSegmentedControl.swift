@@ -167,12 +167,20 @@ struct ChromeTagSlot: View {
     var tint: Color = Brand.accentChrome
 
     var body: some View {
-        ZStack(alignment: .leading) {
+        ZStack {
             ForEach(candidates, id: \.self) { candidate in
-                ChromeTag(text: candidate).hidden()
+                ChromeTag.labelText(candidate, uppercased: true)
+                    .hidden()
             }
-            ChromeTag(text: text, tint: tint)
+            ChromeTag.labelText(text, uppercased: true)
+                .foregroundStyle(tint)
         }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2.5)
+        .background {
+            ChromeTag.plate(tint: tint)
+        }
+        .fixedSize()
     }
 }
 
@@ -182,22 +190,30 @@ struct ChromeTag: View {
     /// Flags and other literal text keep their own case.
     var uppercased: Bool = true
 
-    var body: some View {
+    static func labelText(_ text: String, uppercased: Bool) -> some View {
         Text(verbatim: uppercased ? text.uppercased() : text)
             .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
             .tracking(uppercased ? 1.1 : 0.2)
-            .foregroundStyle(tint)
             .lineLimit(1)
             .fixedSize()
+    }
+
+    static func plate(tint: Color) -> some View {
+        RoundedRectangle(cornerRadius: 4, style: .continuous)
+            .fill(tint.opacity(0.10))
+            .overlay {
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .strokeBorder(tint.opacity(0.32), lineWidth: Brand.hairline)
+            }
+    }
+
+    var body: some View {
+        Self.labelText(text, uppercased: uppercased)
+            .foregroundStyle(tint)
             .padding(.horizontal, 6)
             .padding(.vertical, 2.5)
             .background {
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(tint.opacity(0.10))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .strokeBorder(tint.opacity(0.32), lineWidth: Brand.hairline)
-                    }
+                Self.plate(tint: tint)
             }
     }
 }

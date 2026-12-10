@@ -1836,7 +1836,8 @@ public struct HealthPayload: Codable, Equatable, Sendable {
         return raw.isEmpty ? "unavailable" : raw
     }
 
-    /// Resolved GPU energy in joules, or `nil` when unavailable.
+    /// Resolved whole-chip SoC energy (CPU + GPU + DRAM + ANE) in joules,
+    /// or `nil` when unavailable.
     public var effectiveEnergyJoules: Double? {
         guard effectiveEnergySource != "unavailable" else { return nil }
         guard let joules = runtimeReceipt?.energyJoules ?? energyJoules, joules.isFinite else {
@@ -1845,8 +1846,8 @@ public struct HealthPayload: Codable, Equatable, Sendable {
         return joules
     }
 
-    /// Resolved GPU energy per generated token (J/tok), from explicit telemetry or
-    /// `energyJoules / completionTokens` when both are available.
+    /// Resolved whole-chip SoC energy per generated token (J/tok), from
+    /// explicit telemetry or `energyJoules / completionTokens` when both are available.
     public func effectiveEnergyJoulesPerToken(completionTokens: Int? = nil) -> Double? {
         guard effectiveEnergySource != "unavailable" else { return nil }
         if let direct = runtimeReceipt?.energyJoulesPerToken ?? energyJoulesPerToken,

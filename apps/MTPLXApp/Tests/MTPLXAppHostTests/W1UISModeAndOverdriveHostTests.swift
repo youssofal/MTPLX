@@ -176,6 +176,50 @@ final class W1UISModeAndOverdriveHostTests: XCTestCase {
             "High Power paused"
         )
 
+        // Passive Max Fans (`mode: "off"`, `fanMode: "max"`, `highPowerModeActive: false`)
+        // reporting `live_powermode == 2` must still report High Power ON cleanly under CLTM.
+        let passiveMaxHighPower = OverdriveHealth(
+            mode: "off",
+            activeTier: "stock",
+            fanRPM: 7826,
+            thermalGuardState: "inactive",
+            livePowermode: 2,
+            powermodePausedByGuard: false,
+            highPowerModeActive: false,
+            controlMode: "telemetry_only",
+            chassisClass: "macbook_pro",
+            supported: true,
+            fanMaxRPM: 7826,
+            fanMode: "max"
+        )
+        XCTAssertEqual(
+            MenuBarDashboard.thermalStatusTag(overdrive: passiveMaxHighPower, thermalPressureLevel: "heavy"),
+            "Apple thermal throttling (High Power still ON)"
+        )
+        XCTAssertNil(
+            MenuBarDashboard.thermalStatusTag(overdrive: passiveMaxHighPower, thermalPressureLevel: "nominal")
+        )
+        var passiveMaxAuto = passiveMaxHighPower
+        passiveMaxAuto.livePowermode = 0
+        XCTAssertEqual(
+            MenuBarDashboard.thermalStatusTag(overdrive: passiveMaxAuto, thermalPressureLevel: "heavy"),
+            "macOS thermal throttling active"
+        )
+
+        // When Overdrive requested High Power Mode but `pmset` could not switch it,
+        // the card surfaces clear manual System Settings guidance (with zero em dash).
+        var pmsetUnavailable = clamped
+        pmsetUnavailable.livePowermode = 0
+        pmsetUnavailable.highPowerModeActive = false
+        let manualHintReadout = try XCTUnwrap(OverdriveReadout(pmsetUnavailable, thermalPressureLevel: "nominal"))
+        XCTAssertEqual(
+            manualHintReadout.highPowerModeManualHint,
+            "High Power Mode is off: turn it on in System Settings > Battery."
+        )
+        XCTAssertNil(readout.highPowerModeManualHint, "High Power is already ON (live_powermode == 2)")
+        XCTAssertNil(OverdriveReadout(paused, thermalPressureLevel: "heavy")?.highPowerModeManualHint)
+        XCTAssertNil(OverdriveReadout(passiveMaxAuto, thermalPressureLevel: "nominal")?.highPowerModeManualHint)
+
         // Card renders cleanly and stays compact at both 700pt and 360pt.
         for width in [CGFloat(700), 360] {
             let renderer = ImageRenderer(

@@ -51,6 +51,7 @@ struct StreamingAssistantView: View {
             TurnActivityStrip(
                 model: activityModel,
                 expandedDetail: $expandedDetail,
+                animatesTransitions: false,
                 thoughtWell: {
                     StreamingThoughtWell(
                         document: viewModel.streamingReasoningDocument

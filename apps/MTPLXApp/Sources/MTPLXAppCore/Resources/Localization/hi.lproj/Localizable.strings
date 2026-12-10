@@ -2069,3 +2069,7 @@
 "It left no model files on this Mac." = "इसने इस Mac पर कोई मॉडल फ़ाइल नहीं छोड़ी।";
 "This folder has no config.json, so it is not a model folder." = "इस फ़ोल्डर में config.json नहीं है, इसलिए यह मॉडल फ़ोल्डर नहीं है।";
 "Paste a Hugging Face link, or the path of a model folder on this Mac. It is checked before anything downloads." = "Hugging Face लिंक या इस Mac पर किसी मॉडल फ़ोल्डर का पथ पेस्ट करें। कुछ भी डाउनलोड होने से पहले इसे जाँचा जाता है।";
+"SoC Energy" = "SoC ऊर्जा";
+"Pins fans at full speed and requests High Power Mode on AC and battery. macOS still manages GPU clocks and thermal limits." = "पंखे पूरी गति पर रखता है और AC तथा बैटरी दोनों पर हाई पावर मोड का अनुरोध करता है। GPU क्लॉक और थर्मल सीमाएँ अभी भी macOS नियंत्रित करता है।";
+"Pins fans at full speed and requests High Power Mode on AC and battery. Works the same on Default and S-Mode. macOS still manages GPU clocks. Applies when MTPLX restarts." = "पंखे पूरी गति पर रखता है और AC तथा बैटरी दोनों पर हाई पावर मोड का अनुरोध करता है। डिफ़ॉल्ट और S-मोड दोनों में समान रूप से काम करता है। GPU क्लॉक अभी भी macOS नियंत्रित करता है। MTPLX के रीस्टार्ट पर लागू होता है।";
+"High Power Mode is off: turn it on in System Settings > Battery." = "हाई पावर मोड बंद है: इसे System Settings > Battery में चालू करें।";
