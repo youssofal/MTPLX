@@ -1763,7 +1763,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             ],
             // Published Hub bytes (2026-09-23). Same geometry and bytes as the
             // 6-bit 9B, so its peak carries over; measured 8.70 GiB at 15K tokens.
-            sizeBytes: 8_695_116_595,
+            sizeBytes: 8_695_113_783,
             peakMemoryGiB: 10.0,
             recommendedFor: [.modernApple],
             catalogDenseShape: [4096, 12288]
@@ -1788,7 +1788,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Qwen 3.5 9B Speed 6-bit",
                 "Qwen 3.5 9B Speed",
             ],
-            sizeBytes: 8_695_118_659,
+            sizeBytes: 8_695_118_965,
             peakMemoryGiB: 10.0,
             recommendedFor: [.modernApple],
             catalogDenseShape: [4096, 12288]
@@ -1853,7 +1853,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Qwen 3.8 Optimized Speed",
             ],
             // Exact byte sum of the published HF repo files (2026-08-15 tree API).
-            sizeBytes: 20_703_486_605,
+            sizeBytes: 20_703_486_926,
             // Measured 2026-08-14: request-log MLX high-water 24.6 GiB during
             // quiet-window 2.4k-context serving (boot + Flappy arms + rung).
             peakMemoryGiB: 25.0,
@@ -1986,7 +1986,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Qwen4 35B-A3B Bare Speed",
                 "Qwen 4 Bare Speed",
             ],
-            sizeBytes: 35_721_233_743,
+            sizeBytes: 35_721_227_723,
             peakMemoryGiB: 36.0,
             ssdResidentMemoryGiB: 24.0,
             recommendedFor: [.modernApple]
@@ -2006,7 +2006,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Qwen4 35B-A3B Optimized Speed",
                 "Qwen 4 Optimized Speed",
             ],
-            sizeBytes: 38_316_661_073,
+            sizeBytes: 38_316_662_660,
             peakMemoryGiB: 48.0,
             ssdResidentMemoryGiB: 26.0,
             recommendedFor: [.modernApple]
@@ -2026,7 +2026,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Qwen4 35B-A3B Optimized Quality",
                 "Qwen 4 Optimized Quality",
             ],
-            sizeBytes: 52_224_663_340,
+            sizeBytes: 52_224_670_307,
             peakMemoryGiB: 64.0,
             ssdResidentMemoryGiB: 40.0,
             recommendedFor: [.modernApple]
@@ -2051,7 +2051,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Qwen4 35B-A3B Bare Speed FP16",
                 "Qwen 4 Bare Speed FP16",
             ],
-            sizeBytes: 35_721_232_534,
+            sizeBytes: 35_721_228_063,
             peakMemoryGiB: 36.0,
             ssdResidentMemoryGiB: 24.0,
             recommendedFor: [.legacyApple]
@@ -2071,7 +2071,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Qwen4 35B-A3B Optimized Speed FP16",
                 "Qwen 4 Optimized Speed FP16",
             ],
-            sizeBytes: 38_316_660_546,
+            sizeBytes: 38_316_662_133,
             peakMemoryGiB: 48.0,
             ssdResidentMemoryGiB: 26.0,
             recommendedFor: [.legacyApple]
@@ -2091,7 +2091,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Qwen4 35B-A3B Optimized Quality FP16",
                 "Qwen 4 Optimized Quality FP16",
             ],
-            sizeBytes: 52_224_669_477,
+            sizeBytes: 52_224_676_786,
             peakMemoryGiB: 64.0,
             ssdResidentMemoryGiB: 40.0,
             recommendedFor: [.legacyApple]
@@ -2120,7 +2120,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             ],
             // Exact byte sum of the local pack (2026-08-27 audit); includes
             // the 32 GB SSD-streamed n-gram table and the vision tower.
-            sizeBytes: 106_336_814_165,
+            sizeBytes: 106_336_815_505,
             // Weights 72.6 GB + MTP 1.7 GB resident (n-gram on SSD) plus
             // KV/working headroom at the default profile.
             peakMemoryGiB: 78.0,
@@ -2144,7 +2144,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             ],
             // Exact byte sum of the local pack (2026-08-27 audit); includes
             // the 32 GB SSD-streamed n-gram table and the vision tower.
-            sizeBytes: 115_061_255_377,
+            sizeBytes: 115_061_256_248,
             // Weights 81.4 GB + MTP 1.7 GB resident (n-gram on SSD) plus
             // KV/working headroom at the default profile.
             peakMemoryGiB: 87.0,
@@ -2168,7 +2168,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             // Recipe: body/MTP 8-bit group 64, BF16 structural tensors, n-gram 4-bit group 32.
             // Planner need at 128K with the n-gram table streamed from SSD (calculated,
             // not yet measured on a 256 GB Mac).
-            sizeBytes: 169_958_537_520, peakMemoryGiB: 136.4,
+            sizeBytes: 169_958_536_896, peakMemoryGiB: 136.4,
             recommendedFor: [.modernApple]
         ),
         MTPLXModelOption(
@@ -2189,7 +2189,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "mtplx-bonsai-38-27b-optimized-speed",
             ],
             // Published Hub bytes (2026-09-22) and the measured 8K context peak.
-            sizeBytes: 8_847_919_618, peakMemoryGiB: 11.80,
+            sizeBytes: 8_847_918_956, peakMemoryGiB: 11.80,
             recommendedFor: [.modernApple]
         ),
         MTPLXModelOption(
@@ -2353,7 +2353,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "mtplx-gemma4-optimized-speed",
                 "mtplx-gemma4-31b-assistant-mtp",
             ],
-            sizeBytes: 17_715_574_397,
+            sizeBytes: 17_715_574_400,
             peakMemoryGiB: 18.0,
             recommendedFor: [.modernApple]
         ),
@@ -2429,7 +2429,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "~/.mtplx/models/Inkling-2-Mini-MTPLX-Bare-Speed",
             ],
             aliases: ["mtplx-inkling-2-mini-bare-speed", "Inkling 2 Mini Bare Speed", "MTPLX-Inkling-2-Mini-Bare-Speed", "Inkling-2-Mini-MTPLX-Bare-Speed"],
-            sizeBytes: 16_023_243_308,
+            sizeBytes: 16_023_201_698,
             peakMemoryGiB: 18.21,
             recommendedFor: [.modernApple]
         ),
@@ -2446,7 +2446,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "~/.mtplx/models/Inkling-2-Mini-MTPLX-Optimized-Speed",
             ],
             aliases: ["mtplx-inkling-2-mini-optimized-speed", "Inkling 2 Mini Optimized Speed", "MTPLX-Inkling-2-Mini-Optimized-Speed", "Inkling-2-Mini-MTPLX-Optimized-Speed"],
-            sizeBytes: 17_242_658_297,
+            sizeBytes: 17_242_616_340,
             peakMemoryGiB: 19.92,
             recommendedFor: [.modernApple]
         ),
@@ -2463,7 +2463,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "~/.mtplx/models/Inkling-2-Mini-MTPLX-Optimized-Quality",
             ],
             aliases: ["mtplx-inkling-2-mini-optimized-quality", "Inkling 2 Mini", "MTPLX-Inkling-2-Mini-Optimized-Quality", "Inkling-2-Mini-MTPLX-Optimized-Quality"],
-            sizeBytes: 20_191_646_421,
+            sizeBytes: 20_191_604_720,
             peakMemoryGiB: 23.52,
             recommendedFor: [.modernApple]
         ),
@@ -2482,7 +2482,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "~/.mtplx/models/Inkling-2-Mini-MTPLX-Bare-Speed-FP16",
             ],
             aliases: ["mtplx-inkling-2-mini-bare-speed-fp16", "Inkling 2 Mini Bare Speed FP16", "MTPLX-Inkling-2-Mini-Bare-Speed-FP16", "Inkling-2-Mini-MTPLX-Bare-Speed-FP16"],
-            sizeBytes: 16_023_246_321,
+            sizeBytes: 16_023_204_065,
             peakMemoryGiB: 18.21,
             recommendedFor: [.legacyApple]
         ),
@@ -2499,7 +2499,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "~/.mtplx/models/Inkling-2-Mini-MTPLX-Optimized-Speed-FP16",
             ],
             aliases: ["mtplx-inkling-2-mini-optimized-speed-fp16", "Inkling 2 Mini Optimized Speed FP16", "MTPLX-Inkling-2-Mini-Optimized-Speed-FP16", "Inkling-2-Mini-MTPLX-Optimized-Speed-FP16"],
-            sizeBytes: 17_242_661_312,
+            sizeBytes: 17_242_619_072,
             peakMemoryGiB: 19.92,
             recommendedFor: [.legacyApple]
         ),
@@ -2516,7 +2516,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "~/.mtplx/models/Inkling-2-Mini-MTPLX-Optimized-Quality-FP16",
             ],
             aliases: ["mtplx-inkling-2-mini-optimized-quality-fp16", "Inkling 2 Mini Optimized Quality FP16", "MTPLX-Inkling-2-Mini-Optimized-Quality-FP16", "Inkling-2-Mini-MTPLX-Optimized-Quality-FP16"],
-            sizeBytes: 20_191_648_443,
+            sizeBytes: 20_191_606_379,
             peakMemoryGiB: 23.52,
             recommendedFor: [.legacyApple]
         ),

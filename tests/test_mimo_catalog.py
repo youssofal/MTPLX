@@ -63,7 +63,7 @@ def test_catalog_entry_mirrors_the_6bit_9b():
     assert pack.hf_model_id == HF_ID == MIMO_V26_QWEN_9B_OPTIMIZED_SPEED_HF_MODEL_ID
     assert PUBLIC_ID == MIMO_V26_QWEN_9B_OPTIMIZED_SPEED_PUBLIC_MODEL_ID
     assert pack.aliases == (PUBLIC_ID, "MiMo-V2.6-Qwen-9B-MTPLX-Optimized-Speed")
-    assert pack.size_bytes == 8_695_116_595
+    assert pack.size_bytes == 8_695_113_783
     assert pack.peak_memory_gib == nine.peak_memory_gib == 10.0
     # No FP16 sibling: M1 and M2 are never offered it.
     assert pack.recommended_tiers == frozenset({MODERN_TIER})

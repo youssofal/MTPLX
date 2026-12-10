@@ -174,7 +174,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         hf_model_id="Youssofal/MiMo-V2.6-Qwen-9B-MTPLX-Optimized-Speed",
         # Published Hub bytes (2026-09-23). Same geometry and bytes as the 6-bit
         # 9B, so its peak carries over; measured 8.70 GiB at 15K tokens.
-        size_bytes=8_695_116_595,
+        size_bytes=8_695_113_783,
         peak_memory_gib=10.0,
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=(
@@ -190,7 +190,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         display_name="Qwen 3.5 9B Optimized Speed",
         detail="6-bit quantization. Strong small-Mac speed pick.",
         hf_model_id="Youssofal/Qwen3.5-9B-MTPLX-Optimized-Speed",
-        size_bytes=8_695_118_659,
+        size_bytes=8_695_118_965,
         peak_memory_gib=10.0,
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=(
@@ -258,7 +258,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         # Exact byte sum of the published HF repo files (2026-08-15 tree API;
         # module_overrides recipe, 5.807 bits/weight, bf16 MTP sidecar,
         # restored bf16 vision tower (#263)).
-        size_bytes=20_703_486_605,
+        size_bytes=20_703_486_926,
         # Measured 2026-08-14: request-log MLX high-water 24.6 GiB during
         # quiet-window 2.4k-context serving (boot + Flappy arms + rung).
         peak_memory_gib=25.0,
@@ -382,7 +382,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed",
         # Promoted v6 Bare-Speed (+3dn8) exact staged HF repo bytes (2026-12-10).
-        size_bytes=35_721_233_743,
+        size_bytes=35_721_227_723,
         peak_memory_gib=36.0,
         ssd_resident_memory_gib=24.0,
         gpu_pinned_memory_gib=36.0,
@@ -404,7 +404,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed",
         # Promoted v6 Optimized-Speed exact staged HF repo bytes (2026-12-10).
-        size_bytes=38_316_661_073,
+        size_bytes=38_316_662_660,
         peak_memory_gib=48.0,
         ssd_resident_memory_gib=26.0,
         gpu_pinned_memory_gib=38.0,
@@ -425,7 +425,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "8-bit dynamic quant. Good coding speeds, closest to the original weights."
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality",
-        size_bytes=52_224_663_340,
+        size_bytes=52_224_670_307,
         peak_memory_gib=64.0,
         ssd_resident_memory_gib=40.0,
         gpu_pinned_memory_gib=52.0,
@@ -451,7 +451,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed-FP16",
         # Promoted v6 Bare-Speed (+3dn8) FP16 exact staged HF repo bytes (2026-12-10).
-        size_bytes=35_721_232_534,
+        size_bytes=35_721_228_063,
         peak_memory_gib=36.0,
         ssd_resident_memory_gib=24.0,
         gpu_pinned_memory_gib=36.0,
@@ -474,7 +474,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16",
         # Promoted v6 Optimized-Speed FP16 exact staged HF repo bytes (2026-12-10).
-        size_bytes=38_316_660_546,
+        size_bytes=38_316_662_133,
         peak_memory_gib=48.0,
         ssd_resident_memory_gib=26.0,
         gpu_pinned_memory_gib=38.0,
@@ -496,7 +496,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "FP16 build for M1 and M2 Macs."
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality-FP16",
-        size_bytes=52_224_669_477,
+        size_bytes=52_224_676_786,
         peak_memory_gib=64.0,
         ssd_resident_memory_gib=40.0,
         gpu_pinned_memory_gib=52.0,
@@ -523,7 +523,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         hf_model_id="Youssofal/Qwen3.8-Flash-Next-MTPLX-Bare-Speed",
         # Exact byte sum of the published HF repo (2026-08-28 audit); includes
         # the 32 GB SSD-streamed n-gram table and the vision tower.
-        size_bytes=106_336_814_165,
+        size_bytes=106_336_815_505,
         # Weights 72.6 GB + MTP 1.7 GB resident (n-gram on SSD) plus
         # KV/working headroom at the default profile.
         peak_memory_gib=78.0,
@@ -550,7 +550,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         hf_model_id="Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Speed",
         # Exact byte sum of the published HF repo (2026-08-28 audit); includes
         # the 32 GB SSD-streamed n-gram table and the vision tower.
-        size_bytes=115_061_255_377,
+        size_bytes=115_061_256_248,
         # Weights 81.4 GB + MTP 1.7 GB resident (n-gram on SSD) plus
         # KV/working headroom at the default profile.
         peak_memory_gib=87.0,
@@ -575,7 +575,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         # Recipe: body/MTP 8-bit group 64, BF16 structural tensors, n-gram 4-bit group 32.
         # Planner need at 128K with the n-gram table streamed from SSD (calculated,
         # not yet measured on a 256 GB Mac).
-        size_bytes=169_958_537_520,
+        size_bytes=169_958_536_896,
         peak_memory_gib=136.4,
         ssd_resident_memory_gib=136.4,
         gpu_pinned_memory_gib=168.4,
@@ -595,7 +595,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         detail="Prism ML ternary 27B model with vision and MTP. Compact weights for smaller Macs.",
         hf_model_id="Youssofal/Ternary-Bonsai-2-27B-MTPLX-Optimized-Speed",
         # Published Hub bytes (2026-09-22) and the measured 8K context peak.
-        size_bytes=8_847_919_618, peak_memory_gib=11.80,
+        size_bytes=8_847_918_956, peak_memory_gib=11.80,
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=(
             "mtplx-bonsai-2-27b-optimized-speed",
@@ -740,7 +740,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         display_name="Gemma 4 31B Optimized Speed",
         detail="High quality. Moderate speeds.",
         hf_model_id="Youssofal/Gemma4-MTPLX-Optimized-Speed",
-        size_bytes=17_715_574_397,
+        size_bytes=17_715_574_400,
         peak_memory_gib=18.0,
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=(
@@ -815,7 +815,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         display_name="Inkling 2 Mini Bare Speed",
         detail="Fastest Inkling 2 Mini: 4-bit attention and output, with vision and speculative decoding.",
         hf_model_id="Youssofal/Inkling-2-Mini-MTPLX-Bare-Speed",
-        size_bytes=16_023_243_308,
+        size_bytes=16_023_201_698,
         peak_memory_gib=18.21,
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=("mtplx-inkling-2-mini-bare-speed", "Inkling 2 Mini Bare Speed", "MTPLX-Inkling-2-Mini-Bare-Speed", "Inkling-2-Mini-MTPLX-Bare-Speed"),
@@ -828,7 +828,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         display_name="Inkling 2 Mini Optimized Speed",
         detail="Closer to the original weights: 8-bit attention, with vision and speculative decoding.",
         hf_model_id="Youssofal/Inkling-2-Mini-MTPLX-Optimized-Speed",
-        size_bytes=17_242_658_297,
+        size_bytes=17_242_616_340,
         peak_memory_gib=19.92,
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=("mtplx-inkling-2-mini-optimized-speed", "Inkling 2 Mini Optimized Speed", "MTPLX-Inkling-2-Mini-Optimized-Speed", "Inkling-2-Mini-MTPLX-Optimized-Speed"),
@@ -841,7 +841,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         display_name="Inkling 2 Mini Optimized Quality",
         detail="Original expert and attention weights, with vision and speculative decoding.",
         hf_model_id="Youssofal/Inkling-2-Mini-MTPLX-Optimized-Quality",
-        size_bytes=20_191_646_421,
+        size_bytes=20_191_604_720,
         peak_memory_gib=23.52,
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=("mtplx-inkling-2-mini-optimized-quality", "Inkling 2 Mini", "MTPLX-Inkling-2-Mini-Optimized-Quality", "Inkling-2-Mini-MTPLX-Optimized-Quality"),
@@ -858,7 +858,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         display_name="Inkling 2 Mini Bare Speed FP16",
         detail="Fastest Inkling 2 Mini: 4-bit attention and output, with vision and speculative decoding. FP16 build for M1 and M2 Macs.",
         hf_model_id="Youssofal/Inkling-2-Mini-MTPLX-Bare-Speed-FP16",
-        size_bytes=16_023_246_321,
+        size_bytes=16_023_204_065,
         peak_memory_gib=18.21,
         recommended_tiers=frozenset({LEGACY_TIER}),
         aliases=("mtplx-inkling-2-mini-bare-speed-fp16", "Inkling 2 Mini Bare Speed FP16", "MTPLX-Inkling-2-Mini-Bare-Speed-FP16", "Inkling-2-Mini-MTPLX-Bare-Speed-FP16"),
@@ -871,7 +871,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         display_name="Inkling 2 Mini Optimized Speed FP16",
         detail="Closer to the original weights: 8-bit attention, with vision and speculative decoding. FP16 build for M1 and M2 Macs.",
         hf_model_id="Youssofal/Inkling-2-Mini-MTPLX-Optimized-Speed-FP16",
-        size_bytes=17_242_661_312,
+        size_bytes=17_242_619_072,
         peak_memory_gib=19.92,
         recommended_tiers=frozenset({LEGACY_TIER}),
         aliases=("mtplx-inkling-2-mini-optimized-speed-fp16", "Inkling 2 Mini Optimized Speed FP16", "MTPLX-Inkling-2-Mini-Optimized-Speed-FP16", "Inkling-2-Mini-MTPLX-Optimized-Speed-FP16"),
@@ -884,7 +884,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         display_name="Inkling 2 Mini Optimized Quality FP16",
         detail="Original expert and attention weights, with vision and speculative decoding. FP16 build for M1 and M2 Macs.",
         hf_model_id="Youssofal/Inkling-2-Mini-MTPLX-Optimized-Quality-FP16",
-        size_bytes=20_191_648_443,
+        size_bytes=20_191_606_379,
         peak_memory_gib=23.52,
         recommended_tiers=frozenset({LEGACY_TIER}),
         aliases=("mtplx-inkling-2-mini-optimized-quality-fp16", "Inkling 2 Mini Optimized Quality FP16", "MTPLX-Inkling-2-Mini-Optimized-Quality-FP16", "Inkling-2-Mini-MTPLX-Optimized-Quality-FP16"),

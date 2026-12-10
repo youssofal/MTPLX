@@ -23,7 +23,7 @@ def _facts(**changes) -> kit.PackFacts:
         hf_owner="Youssofal",
         base_model="Qwen/Qwen3.8-27B",
         license="apache-2.0",
-        size_bytes=20_703_486_605,
+        size_bytes=20_703_486_926,
         peak_memory_gib=25.0,
         vision=True,
         rows=ROWS,

@@ -207,12 +207,12 @@ def test_qwen4_35b_catalog_size_bytes_and_ssd_residency_match_swift() -> None:
         / "MTPLXModelOption.swift"
     ).read_text(encoding="utf-8")
     expected = {
-        "qwen4-35b-a3b-bare-speed": (35_721_233_743, 24.0),
-        "qwen4-35b-a3b-bare-speed-fp16": (35_721_232_534, 24.0),
-        "qwen4-35b-a3b-optimized-speed": (38_316_661_073, 26.0),
-        "qwen4-35b-a3b-optimized-speed-fp16": (38_316_660_546, 26.0),
-        "qwen4-35b-a3b-optimized-quality": (52_224_663_340, 40.0),
-        "qwen4-35b-a3b-optimized-quality-fp16": (52_224_669_477, 40.0),
+        "qwen4-35b-a3b-bare-speed": (35_721_227_723, 24.0),
+        "qwen4-35b-a3b-bare-speed-fp16": (35_721_228_063, 24.0),
+        "qwen4-35b-a3b-optimized-speed": (38_316_662_660, 26.0),
+        "qwen4-35b-a3b-optimized-speed-fp16": (38_316_662_133, 26.0),
+        "qwen4-35b-a3b-optimized-quality": (52_224_670_307, 40.0),
+        "qwen4-35b-a3b-optimized-quality-fp16": (52_224_676_786, 40.0),
     }
     for model_id, (size_bytes, ssd_gib) in expected.items():
         entry = catalog_model_with_id(model_id)

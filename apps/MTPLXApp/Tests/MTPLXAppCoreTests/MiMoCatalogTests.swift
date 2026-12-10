@@ -60,7 +60,7 @@ final class MiMoCatalogTests: XCTestCase {
             "~/Documents/MTPLX/models/MiMo-V2.6-Qwen-9B-MTPLX-Optimized-Speed",
         ])
         XCTAssertEqual(model.aliases, [publicID, "MiMo-V2.6-Qwen-9B-MTPLX-Optimized-Speed"])
-        XCTAssertEqual(model.sizeBytes, 8_695_116_595)
+        XCTAssertEqual(model.sizeBytes, 8_695_113_783)
         XCTAssertEqual(model.peakMemoryGiB, nine.peakMemoryGiB)
         XCTAssertEqual(model.peakMemoryGiB, 10.0)
         // No FP16 sibling: M1 and M2 are never offered it.

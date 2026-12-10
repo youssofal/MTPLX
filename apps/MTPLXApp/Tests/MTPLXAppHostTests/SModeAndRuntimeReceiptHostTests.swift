@@ -166,7 +166,7 @@ final class SModeAndRuntimeReceiptHostTests: XCTestCase {
 
         // Flash-Next 125B (32 GB table) on 128 GB warns and shows running placement.
         let fn128 = try XCTUnwrap(NgramTableMemoryHint(
-            packBytes: 115_061_255_377,
+            packBytes: 115_061_256_248,
             macBytes: 128 * 1_073_741_824,
             tableGigabytes: NgramTableMemoryHint.tableGigabytes(forFamily: Qwen4Family.flashNext)
         ))
@@ -180,7 +180,7 @@ final class SModeAndRuntimeReceiptHostTests: XCTestCase {
 
         // On a 256 GB Mac, Flash-Next pins cleanly with no caution.
         let fn256 = try XCTUnwrap(NgramTableMemoryHint(
-            packBytes: 115_061_255_377,
+            packBytes: 115_061_256_248,
             macBytes: 256 * 1_073_741_824,
             tableGigabytes: NgramTableMemoryHint.tableGigabytes(forFamily: Qwen4Family.flashNext)
         ))

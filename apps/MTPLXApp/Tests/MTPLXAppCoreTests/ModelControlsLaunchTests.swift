@@ -221,7 +221,7 @@ final class ModelControlsLaunchTests: XCTestCase {
         // Flash-Next Opt-Speed: 115.06 GB on disk, of which the table is 32.00 GB.
         XCTAssertEqual(NgramTableMemoryHint.tableGigabytes(forFamily: Qwen4Family.flashNext), 32.00, accuracy: 1e-9)
         let fnHint = try XCTUnwrap(NgramTableMemoryHint(
-            packBytes: 115_061_255_377,
+            packBytes: 115_061_256_248,
             macBytes: 256 * 1_073_741_824,
             tableGigabytes: NgramTableMemoryHint.tableGigabytes(forFamily: Qwen4Family.flashNext)
         ))
@@ -237,14 +237,14 @@ final class ModelControlsLaunchTests: XCTestCase {
         let fake = try makeExecutable()
         let gib: Int64 = 1_073_741_824
         let qwen4Packs: [(String, Int64)] = [
-            ("Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed", 35_721_233_743),
-            ("Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed", 38_316_661_073),
-            ("Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality", 52_224_663_340),
+            ("Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed", 35_721_227_723),
+            ("Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed", 38_316_662_660),
+            ("Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality", 52_224_670_307),
         ]
         let flashNextPacks: [(String, Int64)] = [
-            ("Youssofal/Qwen3.8-Flash-Next-MTPLX-Bare-Speed", 106_336_814_165),
-            ("Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Speed", 115_061_255_377),
-            ("Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Quality", 169_958_537_520),
+            ("Youssofal/Qwen3.8-Flash-Next-MTPLX-Bare-Speed", 106_336_815_505),
+            ("Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Speed", 115_061_256_248),
+            ("Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Quality", 169_958_536_896),
         ]
 
         // Qwen4-35B fits pinned across all 96/128/256/512 GB Macs.
