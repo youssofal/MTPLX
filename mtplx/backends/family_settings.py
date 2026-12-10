@@ -1336,10 +1336,11 @@ def smode_env_stamp(
         fam in {"qwen4_moe", "qwen3_8"}
         and not str(source.get("MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES") or "").strip()
     ):
-        # Keep S-Mode default at static M=4 on qwen4_moe (until interleaved M=4 vs M=8
-        # gate covers coding + prose) and dense qwen3_8 (27B dense M=8 costs ~90 ms/rd
-        # vs ~56 ms/rd at M=4 and misses small_batch_dense_verify_scope, losing -28% decode).
-        stamp["MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES"] = "4"
+        # qwen4_moe on tensor-unit Macs uses Adaptive (4, 8) once gated on M5 Max;
+        # non-NAX Macs and dense qwen3_8 (27B) stay pinned at static M=4.
+        stamp["MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES"] = (
+            "4,8" if (fam == "qwen4_moe" and TENSOR_UNIT_GPU in have) else "4"
+        )
 
     # Qwen4 QSA uses symmetric INT8 KV via MTPLX_QSA_KV_INT8 (Class C, default "auto" on
     # tensor-unit GPUs with kill switch MTPLX_SMODE_KV_QUANT=off). Never stamp dead "q8"
