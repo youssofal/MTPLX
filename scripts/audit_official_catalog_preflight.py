@@ -30,16 +30,7 @@ from mtplx.backends.registry import (
 from mtplx.model_catalog import OFFICIAL_CATALOG, CatalogModel
 
 #: Official packs still awaiting full-load exactness qualification.
-QUALIFICATION_PENDING_OFFICIAL_IDS = frozenset(
-    {
-        "flash-next-optimized-quality",
-        # Both live Qwen 4 35B-A3B Optimized Quality runtime contracts still carry
-        # exactness_baseline status pending_full_load. A verified contract also
-        # passes, so publishing the measured stamp needs no change here.
-        "qwen4-35b-a3b-optimized-quality",
-        "qwen4-35b-a3b-optimized-quality-fp16",
-    }
-)
+QUALIFICATION_PENDING_OFFICIAL_IDS = frozenset({"flash-next-optimized-quality"})
 
 #: May-2026 preview packs explicitly promoted by founder decision (#98).
 #: Verification stays a non-blocking label, while MTP inspection must still pass.

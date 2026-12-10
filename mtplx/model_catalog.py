@@ -425,7 +425,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "8-bit dynamic quant. Good coding speeds, closest to the original weights."
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality",
-        size_bytes=52_224_670_307,
+        size_bytes=52_224_670_754,
         peak_memory_gib=64.0,
         ssd_resident_memory_gib=40.0,
         gpu_pinned_memory_gib=52.0,
@@ -496,7 +496,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "FP16 build for M1 and M2 Macs."
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality-FP16",
-        size_bytes=52_224_676_786,
+        size_bytes=52_224_677_072,
         peak_memory_gib=64.0,
         ssd_resident_memory_gib=40.0,
         gpu_pinned_memory_gib=52.0,

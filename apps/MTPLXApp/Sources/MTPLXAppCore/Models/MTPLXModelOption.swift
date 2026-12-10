@@ -2026,7 +2026,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Qwen4 35B-A3B Optimized Quality",
                 "Qwen 4 Optimized Quality",
             ],
-            sizeBytes: 52_224_670_307,
+            sizeBytes: 52_224_670_754,
             peakMemoryGiB: 64.0,
             ssdResidentMemoryGiB: 40.0,
             recommendedFor: [.modernApple]
@@ -2091,7 +2091,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Qwen4 35B-A3B Optimized Quality FP16",
                 "Qwen 4 Optimized Quality FP16",
             ],
-            sizeBytes: 52_224_676_786,
+            sizeBytes: 52_224_677_072,
             peakMemoryGiB: 64.0,
             ssdResidentMemoryGiB: 40.0,
             recommendedFor: [.legacyApple]

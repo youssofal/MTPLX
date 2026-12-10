@@ -636,7 +636,6 @@ def _build_all_catalog_fixtures() -> dict[str, _CatalogFixtureSpec]:
             arch_id="qwen4-next",
             mtp_keys=_QWEN4_MOE_PREQUANT_MTP_KEYS,
             public_model_id="mtplx-qwen4-35b-a3b-optimized-quality",
-            exactness_status="pending_full_load",
             extra_files=("ngram-table.safetensors",),
             vision_dtype="BF16",
         ),
@@ -661,7 +660,6 @@ def _build_all_catalog_fixtures() -> dict[str, _CatalogFixtureSpec]:
             arch_id="qwen4-next",
             mtp_keys=_QWEN4_MOE_PREQUANT_MTP_KEYS,
             public_model_id="mtplx-qwen4-35b-a3b-optimized-quality-fp16",
-            exactness_status="pending_full_load",
             extra_files=("ngram-table.safetensors",),
             vision_dtype="F16",
         ),
@@ -1239,13 +1237,7 @@ def test_qualification_pending_and_legacy_allow_upgrade_to_verified(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _install_hf_catalog_mocks(monkeypatch)
-    for pack_id in (
-        "flash-next-optimized-quality",
-        "qwen4-35b-a3b-optimized-quality",
-        "qwen4-35b-a3b-optimized-quality-fp16",
-        "optimized-quality",
-        "optimized-quality-fp16",
-    ):
+    for pack_id in ("flash-next-optimized-quality", "optimized-quality", "optimized-quality-fp16"):
         entry = next(e for e in OFFICIAL_CATALOG if e.id == pack_id)
         base_spec = ALL_CATALOG_FIXTURES[pack_id]
         upgraded_contract = {**base_spec.json_blobs["mtplx_runtime.json"], "exactness_baseline": {"status": "passed"}}
