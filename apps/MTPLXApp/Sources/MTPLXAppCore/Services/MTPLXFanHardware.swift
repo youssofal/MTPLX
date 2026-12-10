@@ -4,7 +4,7 @@ import IOKit
 // MARK: - MTPLXFanHardware
 //
 // How many fans this Mac has, asked of the Mac itself. A fanless Mac (every
-// MacBook Air on Apple silicon so far) has nothing for Max or Overdrive to
+// MacBook Air on Apple silicon so far) has nothing for Max to
 // pin, and a launch that requires the pinned fans never starts there. The
 // answer is the SMC's own fan count, the figure the engine reads too, so no
 // list of chips or model names has to be kept current: a fanless Mac that

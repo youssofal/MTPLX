@@ -559,99 +559,82 @@ final class W1FSModeAndCoolingTests: XCTestCase {
 
     // MARK: Cooling tiers (D-21)
 
-    func testOverdriveIsTheFourthTierStrictlyAboveMax() {
-        XCTAssertEqual(MTPLXFanMode.allCases, [.default, .smart, .max, .overdrive])
-        XCTAssertEqual(MTPLXFanMode.allCases.map(\.title), ["Default", "Smart", "Max", "Overdrive"])
-        XCTAssertEqual(MTPLXFanMode.overdrive.rawValue, "overdrive")
-        XCTAssertEqual(MTPLXFanMode.normalized("overdrive"), .overdrive)
-        XCTAssertEqual(MTPLXFanMode.normalized(" Overdrive "), .overdrive)
-        XCTAssertEqual(MTPLXFanMode.normalized("max"), .max, "Max never reads as Overdrive")
+    func testCoolingOffersPlainFanTiersAndMigratesLegacyOverdriveToMax() {
+        XCTAssertEqual(MTPLXFanMode.offered(fanless: false), [.default, .smart, .max])
+        XCTAssertFalse(MTPLXFanMode.offered(fanless: false).contains(.overdrive))
+        XCTAssertFalse(FanModeToggle.offeredTiers.contains(.overdrive))
+        XCTAssertEqual(MTPLXFanMode.offered(fanless: false).map(\.title), ["Default", "Smart", "Max"])
+        XCTAssertEqual(MTPLXFanMode.normalized("overdrive"), .max)
+        XCTAssertEqual(MTPLXFanMode.normalized(" Overdrive "), .max)
+        XCTAssertEqual(MTPLXFanMode.normalized("max"), .max)
 
         XCTAssertEqual(MTPLXFanMode.allCases.map(\.pinsFansAtMax), [false, false, true, true])
-        XCTAssertEqual(MTPLXFanMode.allCases.map(\.overdriveMode), [.off, .off, .off, .max])
-        XCTAssertTrue(MTPLXFanMode.overdrive.help.contains("High Power Mode on AC and battery"))
+        XCTAssertEqual(MTPLXFanMode.allCases.map(\.overdriveMode), [.off, .off, .off, .off])
+        XCTAssertEqual(MTPLXFanMode.overdrive.title, "Max")
+        XCTAssertEqual(MTPLXFanMode.overdrive.help, MTPLXFanMode.max.help)
         XCTAssertFalse(MTPLXFanMode.max.help.contains("High Power"))
 
-        // A settings file from before the four tiers stores them apart.
-        XCTAssertEqual(MTPLXFanMode.tier(fanMode: "max", overdrive: .max), .overdrive)
-        XCTAssertEqual(MTPLXFanMode.tier(fanMode: "smart", overdrive: .balanced), .overdrive)
+        // Legacy settings with Overdrive enabled or fan_mode "overdrive" resolve to Max Fans.
+        XCTAssertEqual(MTPLXFanMode.tier(fanMode: "max", overdrive: .max), .max)
+        XCTAssertEqual(MTPLXFanMode.tier(fanMode: "smart", overdrive: .balanced), .max)
         XCTAssertEqual(MTPLXFanMode.tier(fanMode: "max", overdrive: .off), .max)
         XCTAssertEqual(MTPLXFanMode.tier(fanMode: "smart", overdrive: .off), .smart)
-        XCTAssertEqual(MTPLXFanMode.tier(fanMode: "overdrive", overdrive: .off), .overdrive)
+        XCTAssertEqual(MTPLXFanMode.tier(fanMode: "overdrive", overdrive: .off), .max)
     }
 
-    func testOverdriveLivesUnderCoolingAndTheOneControlFindsIt() {
-        XCTAssertEqual(SettingsItem.overdriveMode.section, .cooling)
-        XCTAssertEqual(SettingsGroupID.fans.items, [.fanMode, .overdriveMode, .thermalPolling])
-        XCTAssertFalse(SettingsGroupID.modelMode.items.contains(.overdriveMode))
+    func testCoolingSettingsExcludeOverdriveAndKeepFanControls() {
+        XCTAssertEqual(SettingsGroupID.fans.items, [.fanMode, .thermalPolling])
         XCTAssertEqual(SettingsGroupID.modelMode.items.first, .computeMode)
-        for query in ["overdrive", "high power", "cooling", "fan"] {
+        for query in ["cooling", "fan"] {
             XCTAssertTrue(SettingsSearch(query: query).matches(.fanMode), query)
         }
+        XCTAssertFalse(SettingsSearch(query: "overdrive").hasMatches(.cooling))
+        XCTAssertFalse(SettingsSearch(query: "overdrive").matches(.fanMode))
         XCTAssertEqual(FanModeToggle.identifier, "cooling.fan-mode")
     }
 
-    func testTheTierShownSaysWhenARunningEngineStillHasToRestart() {
+    func testCoolingTierReadoutNeverRequestsOverdriveRestart() {
         func readout(_ fan: MTPLXFanMode, _ saved: MTPLXOverdriveMode, running: Bool, live: String?) -> CoolingTierReadout {
             CoolingTierReadout(
                 effectiveFanMode: fan, configuredOverdrive: saved, daemonRunning: running, liveOverdriveMode: live
             )
         }
-        // Stopped: the saved choice, nothing pending.
-        XCTAssertEqual(readout(.overdrive, .max, running: false, live: nil).tier, .overdrive)
+        XCTAssertEqual(readout(.overdrive, .max, running: false, live: nil).tier, .max)
         XCTAssertFalse(readout(.overdrive, .max, running: false, live: nil).restartPending)
-        // Overdrive picked while an engine started without it runs.
-        let entering = readout(.max, .max, running: true, live: "off")
-        XCTAssertEqual(entering.tier, .overdrive)
-        XCTAssertTrue(entering.restartPending)
-        // Left Overdrive while the engine still runs it.
-        let leaving = readout(.max, .off, running: true, live: "max")
-        XCTAssertEqual(leaving.tier, .max)
-        XCTAssertTrue(leaving.restartPending)
-        // In step, and an engine that reports nothing is never called pending.
-        XCTAssertFalse(readout(.max, .max, running: true, live: "max").restartPending)
-        XCTAssertFalse(readout(.overdrive, .balanced, running: true, live: "balanced").restartPending)
-        // Concrete Overdrive mode mismatch (saved Max while engine runs Balanced) is pending.
-        XCTAssertTrue(readout(.overdrive, .max, running: true, live: "balanced").restartPending)
+        XCTAssertEqual(readout(.max, .max, running: true, live: "off").tier, .max)
+        XCTAssertFalse(readout(.max, .max, running: true, live: "off").restartPending)
+        XCTAssertEqual(readout(.max, .off, running: true, live: "max").tier, .max)
+        XCTAssertFalse(readout(.max, .off, running: true, live: "max").restartPending)
+        XCTAssertEqual(readout(.smart, .off, running: true, live: "off").tier, .smart)
         XCTAssertFalse(readout(.smart, .off, running: true, live: "off").restartPending)
-        XCTAssertFalse(readout(.max, .max, running: true, live: nil).restartPending)
     }
 
-    /// Picking a tier leaves the saved settings naming exactly that tier:
-    /// Overdrive turns the launch choice on, and every tier below it,
-    /// Max included, turns it off.
-    func testPickingATierSavesThatTierAndOnlyOverdriveTurnsOverdriveOn() async throws {
+    /// Picking any fan tier saves that tier cleanly with Overdrive off;
+    /// legacy `.overdrive` input normalizes to `.max` with `overdriveMode == .off`.
+    func testPickingATierSavesFanModeWithOverdriveAlwaysOff() async throws {
         let context = try stoppedBackend(MTPLXAppConfiguration(fanMode: "smart"))
         defer { context.cleanup() }
         let drafts = SettingsDraftStore(configuration: context.backend.configuration)
 
         try await CoolingTierCommit.apply(.overdrive, backend: context.backend, drafts: drafts)
         var saved = try context.settings.load()
-        XCTAssertEqual(saved.fanMode, "overdrive")
-        XCTAssertEqual(saved.overdriveMode, .max)
-        XCTAssertEqual(CoolingTierReadout(backend: context.backend).tier, .overdrive)
+        XCTAssertEqual(saved.fanMode, "max")
+        XCTAssertEqual(saved.overdriveMode, .off)
+        XCTAssertEqual(CoolingTierReadout(backend: context.backend).tier, .max)
         XCTAssertFalse(CoolingTierReadout(backend: context.backend).restartPending)
-        XCTAssertEqual(drafts.draft.overdriveMode, .max)
+        XCTAssertEqual(drafts.draft.overdriveMode, .off)
         XCTAssertFalse(drafts.hasUnsavedChanges, "an immediate pick is not a pending edit")
 
         try await CoolingTierCommit.apply(.max, backend: context.backend, drafts: drafts)
         saved = try context.settings.load()
         XCTAssertEqual(saved.fanMode, "max")
-        XCTAssertEqual(saved.overdriveMode, .off, "Max is not Overdrive")
+        XCTAssertEqual(saved.overdriveMode, .off)
         XCTAssertEqual(CoolingTierReadout(backend: context.backend).tier, .max)
         XCTAssertFalse(drafts.hasUnsavedChanges)
 
         let shown = await InferenceParamsOverlay.applyFanMode(.default, backend: context.backend)
         XCTAssertEqual(shown, .default)
         XCTAssertEqual(try context.settings.load().overdriveMode, .off)
-
-        // Picking Overdrive upgrades a saved Balanced mode to concrete Max.
-        var balancedConfig = context.backend.configuration
-        balancedConfig.overdriveMode = .balanced
-        try context.backend.saveSettings(balancedConfig)
-        try await CoolingTierCommit.apply(.overdrive, backend: context.backend, drafts: drafts)
-        XCTAssertEqual(try context.settings.load().overdriveMode, .max)
-        XCTAssertEqual(drafts.draft.overdriveMode, .max)
     }
 
     // MARK: Overdrive card truth (D-21)

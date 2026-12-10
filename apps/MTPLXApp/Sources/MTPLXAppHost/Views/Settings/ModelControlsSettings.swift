@@ -4,9 +4,9 @@ import MTPLXAppCore
 // MARK: - Model controls (Settings > Model)
 //
 // The pieces the Model page is built from: the readout under each of the
-// three top controls (Default | S-Mode, Overdrive, N-Gram Table), which
-// says in plain words what the selected choice does, and the header that
-// opens Advanced Settings at the foot of the page.
+// top controls (Default | S-Mode, N-Gram Table), which says in plain words
+// what the selected choice does, and the header that opens Advanced Settings
+// at the foot of the page.
 //
 // The identifiers below are the names UI automation and VoiceOver use for
 // these controls. They are part of the app's testing surface: rename one

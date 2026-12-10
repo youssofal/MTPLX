@@ -15,7 +15,7 @@ import MTPLXAppCore
 //   - Top P                        (live mutable, no restart)
 //   - Top K                        (live mutable, no restart)
 //   - Reasoning Auto|On|Off        (live mutable, no restart)
-//   - Cooling tier                 (fans live; Overdrive at the next start)
+//   - Cooling tier                 (live mutable, no restart)
 //   - MTP heads (depth)            (live mutable, no restart)
 //   - Prefill batch step size      (live mutable, applies to next request)
 //   - Context window               (restart required, applies on next launch)
@@ -788,10 +788,8 @@ struct InferenceParamsOverlay: View, Equatable {
         }
     }
 
-    /// The four cooling tiers, the same control Settings > Cooling draws.
-    /// The fans change live. Overdrive also starts High Power Mode with the
-    /// engine, so a change into or out of it that the running engine has
-    /// not taken says so and offers the restart.
+    /// The cooling tiers (`Default | Smart | Max`), the same control
+    /// Settings > Cooling draws. All tiers change live.
     @ViewBuilder
     private var fanModeSection: some View {
         InferenceSection(visible: rowsVisibleCount > 3) {
@@ -830,17 +828,6 @@ struct InferenceParamsOverlay: View, Equatable {
                     .font(.caption2)
                     .foregroundStyle(Brand.warning)
                     .fixedSize(horizontal: false, vertical: true)
-            } else if snapshot.cooling.restartPending {
-                HStack(spacing: 8) {
-                    Text(tr("restart to apply"))
-                        .font(.caption2)
-                        .foregroundStyle(Brand.warning)
-                    Spacer(minLength: 8)
-                    Button(tr("Restart")) { restartEngine() }
-                        .buttonStyle(.borderless)
-                        .font(.caption)
-                        .disabled(applying)
-                }
             }
         }
     }
@@ -1794,9 +1781,8 @@ struct InferenceParamsOverlay: View, Equatable {
     }
 
     /// Sends the pick and returns the tier the picker should show: what the
-    /// engine verified while it runs, otherwise the saved choice. A refusal
-    /// (Overdrive owns the fans) or a failed call comes back as the tier
-    /// still in force, never the pick.
+    /// engine verified while it runs, otherwise the saved choice. A refused
+    /// or failed call comes back as the tier still in force, never the pick.
     @MainActor
     static func applyFanMode(
         _ mode: MTPLXFanMode,
@@ -1805,15 +1791,6 @@ struct InferenceParamsOverlay: View, Equatable {
     ) async -> MTPLXFanMode {
         try? await CoolingTierCommit.apply(mode, backend: backend, drafts: drafts)
         return CoolingTierReadout(backend: backend).tier
-    }
-
-    /// Restarts the engine on the saved settings.
-    private func restartEngine() {
-        applying = true
-        Task {
-            try? await backend.applyConfiguration(backend.configuration, restartIfRunning: true)
-            await MainActor.run { applying = false }
-        }
     }
 
     /// Prefill is live-mutable: the daemon picks up the new chunk size

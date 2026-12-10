@@ -2,10 +2,9 @@ import Foundation
 
 // MARK: - Model controls
 //
-// The launch choices on Settings > Model. Two of them sit at the top of the
-// page for everyone (`Default | S-Mode`, Overdrive) with the N-Gram Table
-// beside them on the models that have one. The rest are overrides under
-// Advanced Settings: they reach `mtplx serve` only while the page is in
+// The launch choices on Settings > Model: `Default | S-Mode` with the
+// N-Gram Table beside it on the models that have one. The rest are overrides
+// under Advanced Settings: they reach `mtplx serve` only while the page is in
 // Advanced mode, so a Simple launch is the engine's own defaults and
 // nothing else.
 //

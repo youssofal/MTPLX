@@ -3,10 +3,9 @@ import SwiftUI
 // MARK: - ChromeSegmentedControl
 //
 // MTPLX's own segmented control: a recessed track with one raised key that
-// slides to the selection, edged in polished steel. It carries the three
-// choices at the top of Settings > Model (Default | S-Mode, Overdrive,
-// N-Gram Table) and the short choices under Advanced Settings, so every
-// model control reads as one family.
+// slides to the selection, edged in polished steel. It carries the top
+// choices on Settings > Model (Default | S-Mode, N-Gram Table) and the short
+// choices under Advanced Settings, so every model control reads as one family.
 //
 // Each segment is a real button with its own accessibility identifier
 // (`<identifier>.<segment id>`) and a selected trait, so VoiceOver, full

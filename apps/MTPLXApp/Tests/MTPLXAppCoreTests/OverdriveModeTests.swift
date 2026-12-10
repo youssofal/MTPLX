@@ -90,23 +90,71 @@ final class OverdriveModeTests: XCTestCase {
         XCTAssertNil(object["overdriveMode"], "the stored key is snake_case")
     }
 
-    func testEveryModeRoundTrips() throws {
-        for mode in MTPLXOverdriveMode.allCases {
-            var configuration = MTPLXAppConfiguration()
-            configuration.overdriveMode = mode
-            let data = try JSONEncoder().encode(configuration)
-            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
-            XCTAssertEqual(object["overdrive_mode"] as? String, mode.rawValue)
-            let decoded = try JSONDecoder().decode(MTPLXAppConfiguration.self, from: data)
-            XCTAssertEqual(decoded.overdriveMode, mode)
-            // Reading stamps the one-time migrations, so the file is
-            // compared with itself read twice: a second read changes nothing.
-            let again = try JSONDecoder().decode(
-                MTPLXAppConfiguration.self,
-                from: JSONEncoder().encode(decoded)
-            )
-            XCTAssertEqual(again, decoded)
+    func testLegacyOverdriveSettingsMigrateCleanlyToMaxFansAndOverdriveOff() throws {
+        let cases: [(name: String, json: String)] = [
+            ("fan_mode overdrive only", #"{"port": 8123, "fan_mode": "overdrive"}"#),
+            ("fan_mode overdrive + overdrive_mode max", #"{"port": 8123, "fan_mode": "overdrive", "overdrive_mode": "max"}"#),
+            ("fan_mode smart + overdrive_mode max", #"{"port": 8123, "fan_mode": "smart", "overdrive_mode": "max"}"#),
+            ("overdrive_mode balanced", #"{"port": 8123, "overdrive_mode": "balanced"}"#),
+            ("overdrive_mode MAX uppercase", #"{"port": 8123, "overdrive_mode": " MAX "}"#),
+        ]
+        for entry in cases {
+            let issues = SettingsDecodeIssues()
+            let decoder = JSONDecoder()
+            decoder.userInfo[SettingsDecodeIssues.userInfoKey] = issues
+            let decoded = try decoder.decode(MTPLXAppConfiguration.self, from: Data(entry.json.utf8))
+            XCTAssertEqual(decoded.port, 8123, entry.name)
+            XCTAssertEqual(decoded.fanMode, "max", entry.name)
+            XCTAssertTrue(decoded.pinFansAtMaxOnStart, entry.name)
+            XCTAssertEqual(decoded.overdriveMode, .off, entry.name)
+            XCTAssertFalse(issues.allNotes.isEmpty, "migration note triggers disk rewrite: \(entry.name)")
+
+            let reencoded = try JSONEncoder().encode(decoded)
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: reencoded) as? [String: Any])
+            XCTAssertEqual(object["fan_mode"] as? String, "max", entry.name)
+            XCTAssertEqual(object["overdrive_mode"] as? String, "off", entry.name)
+
+            let again = try JSONDecoder().decode(MTPLXAppConfiguration.self, from: reencoded)
+            XCTAssertEqual(again, decoded, entry.name)
+
+            // Launching with the migrated configuration pins Max Fans and never passes --overdrive.
+            var launchConfig = decoded
+            launchConfig.executablePath = "/usr/bin/env"
+            launchConfig.model = "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed"
+            let command = try MTPLXCommandBuilder(environment: ["MTPLX_OVERDRIVE_MODE": "max"])
+                .buildServeCommand(configuration: launchConfig, launchID: "t")
+            XCTAssertFalse(command.arguments.contains("--overdrive"), "\(entry.name): \(command.arguments)")
+            XCTAssertEqual(command.unsetEnvironmentKeys, [MTPLXOverdriveMode.environmentKey], entry.name)
+            let fanIdx = try XCTUnwrap(command.arguments.firstIndex(of: "--fan-mode"), entry.name)
+            XCTAssertEqual(command.arguments[fanIdx + 1], "max", entry.name)
+            XCTAssertTrue(command.arguments.contains("--require-max-fans"), entry.name)
         }
+    }
+
+    @MainActor
+    func testLoadPersistedSettingsRewritesLegacyOverdriveFileOnDiskToMaxFansAndOverdriveOff() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mtplx-overdrive-migrate-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let settingsURL = root.appendingPathComponent("settings.json")
+        let legacyJSON = #"{"port": 8123, "fan_mode": "overdrive", "overdrive_mode": "max"}"#
+        try Data(legacyJSON.utf8).write(to: settingsURL)
+
+        let store = MTPLXSettingsStore(settingsURL: settingsURL)
+        let backend = MTPLXBackendStore(settingsStore: store)
+        backend.loadPersistedSettings()
+
+        XCTAssertEqual(backend.configuration.port, 8123)
+        XCTAssertEqual(backend.configuration.fanMode, "max")
+        XCTAssertTrue(backend.configuration.pinFansAtMaxOnStart)
+        XCTAssertEqual(backend.configuration.overdriveMode, .off)
+
+        let rewrittenData = try Data(contentsOf: settingsURL)
+        let rewritten = try XCTUnwrap(JSONSerialization.jsonObject(with: rewrittenData) as? [String: Any])
+        XCTAssertEqual(rewritten["fan_mode"] as? String, "max")
+        XCTAssertEqual(rewritten["overdrive_mode"] as? String, "off")
     }
 
     func testSettingsWrittenBeforeOverdriveExistedReadAsOff() throws {
@@ -139,9 +187,16 @@ final class OverdriveModeTests: XCTestCase {
         XCTAssertTrue(issues.all.map(\.path).contains("overdrive_mode"), "\(issues.all)")
     }
 
-    func testAStoredModeIsReadWhateverItsCase() throws {
-        XCTAssertEqual(try decodeConfiguration(#"{"overdrive_mode": "balanced"}"#).overdriveMode, .balanced)
-        XCTAssertEqual(try decodeConfiguration(#"{"overdrive_mode": " MAX "}"#).overdriveMode, .max)
+    func testAStoredOverdriveModeMigratesRegardlessOfCase() throws {
+        let balanced = try decodeConfiguration(#"{"overdrive_mode": "balanced"}"#)
+        XCTAssertEqual(balanced.overdriveMode, .off)
+        XCTAssertEqual(balanced.fanMode, "max")
+        XCTAssertTrue(balanced.pinFansAtMaxOnStart)
+
+        let maxUpper = try decodeConfiguration(#"{"overdrive_mode": " MAX "}"#)
+        XCTAssertEqual(maxUpper.overdriveMode, .off)
+        XCTAssertEqual(maxUpper.fanMode, "max")
+        XCTAssertTrue(maxUpper.pinFansAtMaxOnStart)
     }
 
     /// Overdrive is saved with the Settings page (it needs a restart), so a
@@ -238,48 +293,30 @@ final class OverdriveModeTests: XCTestCase {
         }
     }
 
-    /// An opt-in tier rides on argv, which outranks the environment, so the
-    /// launch leaves the inherited variable alone.
-    func testAnOptInTierUnsetsNothing() throws {
+    /// Even if an in-memory configuration holds a legacy Overdrive mode,
+    /// the app never emits `--overdrive`, unsets `MTPLX_OVERDRIVE_MODE`,
+    /// and promotes fans to `--fan-mode max --require-max-fans`.
+    func testAppNeverLaunchesOverdriveAndAlwaysUnsetsInheritedEnv() throws {
         var configuration = MTPLXAppConfiguration(
             executablePath: "/usr/bin/env",
             model: "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed"
         )
-        configuration.overdriveMode = .max
-        let command = try MTPLXCommandBuilder(environment: [:]).buildServeCommand(configuration: configuration)
-        XCTAssertEqual(command.unsetEnvironmentKeys, [])
-        XCTAssertEqual(
-            command.childEnvironment(inheriting: ["MTPLX_OVERDRIVE_MODE": "balanced"])["MTPLX_OVERDRIVE_MODE"],
-            "balanced"
-        )
-    }
-
-    func testAnOptInTierIsForwardedAsOneFlagAndItsValue() throws {
-        XCTAssertEqual(MTPLXOverdriveMode.balanced.cliArguments, ["--overdrive", "balanced"])
-        XCTAssertEqual(MTPLXOverdriveMode.max.cliArguments, ["--overdrive", "max"])
-
-        let builder = MTPLXCommandBuilder()
-        let base = MTPLXAppConfiguration(
-            executablePath: "/usr/bin/env",
-            model: "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed"
-        )
-        let baseline = try builder.buildServeCommand(configuration: base).arguments
-
         for mode in [MTPLXOverdriveMode.balanced, .max] {
-            var configuration = base
             configuration.overdriveMode = mode
-            let arguments = try builder.buildServeCommand(configuration: configuration).arguments
-            let index = try XCTUnwrap(arguments.firstIndex(of: "--overdrive"), "\(arguments)")
-            XCTAssertEqual(arguments[index + 1], mode.rawValue)
-            XCTAssertEqual(arguments.filter { $0 == "--overdrive" }.count, 1)
-            // The flag and its value are the only difference from an Off launch.
-            var asOff = arguments
-            asOff.removeSubrange(index...(index + 1))
-            XCTAssertEqual(asOff, baseline, mode.rawValue)
+            let command = try MTPLXCommandBuilder(environment: [:]).buildServeCommand(configuration: configuration)
+            XCTAssertFalse(command.arguments.contains("--overdrive"), "\(mode): \(command.arguments)")
+            let fanIdx = try XCTUnwrap(command.arguments.firstIndex(of: "--fan-mode"), "\(mode)")
+            XCTAssertEqual(command.arguments[fanIdx + 1], "max", "\(mode)")
+            XCTAssertTrue(command.arguments.contains("--require-max-fans"), "\(mode)")
+            XCTAssertEqual(command.unsetEnvironmentKeys, [MTPLXOverdriveMode.environmentKey], "\(mode)")
+            XCTAssertNil(
+                command.childEnvironment(inheriting: ["MTPLX_OVERDRIVE_MODE": "max"])["MTPLX_OVERDRIVE_MODE"],
+                "\(mode)"
+            )
         }
     }
 
-    func testTheFlagIsForwardedForEveryLaunchTarget() throws {
+    func testOverdriveFlagIsNeverForwardedForAnyLaunchTarget() throws {
         let builder = MTPLXCommandBuilder()
         var configuration = MTPLXAppConfiguration(
             executablePath: "/usr/bin/env",
@@ -289,10 +326,15 @@ final class OverdriveModeTests: XCTestCase {
             configuration.overdriveMode = .off
             let off = try builder.buildServeCommand(configuration: configuration, target: target, launchID: "t")
             XCTAssertFalse(off.arguments.contains("--overdrive"), "\(target)")
+            XCTAssertEqual(off.unsetEnvironmentKeys, [MTPLXOverdriveMode.environmentKey], "\(target)")
+
             configuration.overdriveMode = .max
-            let on = try builder.buildServeCommand(configuration: configuration, target: target, launchID: "t")
-            let index = try XCTUnwrap(on.arguments.firstIndex(of: "--overdrive"), "\(target)")
-            XCTAssertEqual(on.arguments[index + 1], "max", "\(target)")
+            let legacy = try builder.buildServeCommand(configuration: configuration, target: target, launchID: "t")
+            XCTAssertFalse(legacy.arguments.contains("--overdrive"), "\(target)")
+            XCTAssertEqual(legacy.unsetEnvironmentKeys, [MTPLXOverdriveMode.environmentKey], "\(target)")
+            let fanIdx = try XCTUnwrap(legacy.arguments.firstIndex(of: "--fan-mode"), "\(target)")
+            XCTAssertEqual(legacy.arguments[fanIdx + 1], "max", "\(target)")
+            XCTAssertTrue(legacy.arguments.contains("--require-max-fans"), "\(target)")
         }
     }
 

@@ -205,11 +205,9 @@ final class SettingsPersistenceRegressionTests: XCTestCase {
 
         try await backend.setFanMode(MTPLXFanMode.max.rawValue)
         XCTAssertEqual(try settingsStore.load().fanMode, "max")
+        XCTAssertEqual(try settingsStore.load().overdriveMode, .off)
         XCTAssertEqual(backend.currentFanMode, "smart")
-        XCTAssertEqual(
-            backend.fanModeApplyNotice,
-            "Overdrive controls the fans while it is active. Fan mode saved; it applies when MTPLX restarts."
-        )
+        XCTAssertNil(backend.fanModeApplyNotice, "no Overdrive notice is ever surfaced")
 
         // An engine that applies it live leaves nothing to say.
         fenced.withLock { $0 = false }

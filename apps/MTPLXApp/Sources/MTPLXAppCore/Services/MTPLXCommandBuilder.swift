@@ -367,22 +367,19 @@ public struct MTPLXCommandBuilder: Sendable {
         if configuration.enableThermalPolling {
             arguments.append("--enable-thermal-poll")
         }
-        // A saved Max or Overdrive on a Mac without fans starts as Default:
+        // A saved Max (or legacy Overdrive) on a Mac without fans starts as Default:
         // with `--require-max-fans` the serve wrapper would refuse to load
         // the model over a fan ramp that can never be verified.
-        let fanMode = MTPLXFanMode.normalized(configuration.fanMode)
+        let resolvedFanMode = (MTPLXFanMode.namesRetiredOverdriveTier(configuration.fanMode)
+            || configuration.overdriveMode.isEnabled)
+            ? MTPLXFanMode.max
+            : MTPLXFanMode.normalized(configuration.fanMode)
+        let fanMode = resolvedFanMode
             .launchable(fanless: MTPLXFanHardware.isFanless(environment: self.environment))
         arguments.append(contentsOf: ["--fan-mode", fanMode.rawValue])
         if Self.fanModePinsMaxFans(fanMode) {
             arguments.append("--require-max-fans")
         }
-        // Overdrive (early fans, High Power Mode on AC power). An enabled
-        // tier rides on argv, on Default and S-Mode alike. Off sends no
-        // flag, so a runtime that predates `--overdrive` (2.12.0) still
-        // starts ordinary Chat; Off is held instead by removing
-        // MTPLX_OVERDRIVE_MODE from the child's environment below, so an
-        // inherited `max` cannot run under a switch that reads Off.
-        arguments.append(contentsOf: configuration.overdriveMode.cliArguments)
         if let launchID, !launchID.isEmpty {
             arguments.append(contentsOf: ["--app-launch-id", launchID])
         }
@@ -474,14 +471,12 @@ public struct MTPLXCommandBuilder: Sendable {
             environment["MTPLX_APP_PRESET_FLAGS"] = flags.joined(separator: ",")
         }
         environment["MTPLX_MANAGED_CLIENT_CONTROLS"] = configuration.controlClientSettings ? "app" : "client"
-        // Off carries no `--overdrive` flag (see above), so the daemon would
-        // read MTPLX_OVERDRIVE_MODE. Remove it here and from whatever the
-        // app's own process inherited (`unsetEnvironmentKeys`).
+        // The app never launches Overdrive; omit `--overdrive` (so runtimes
+        // predating the flag still start) and always unset MTPLX_OVERDRIVE_MODE
+        // from the child environment so an inherited env value never activates it.
         var unsetEnvironmentKeys: Set<String> = []
-        if !configuration.overdriveMode.isEnabled {
-            environment.removeValue(forKey: MTPLXOverdriveMode.environmentKey)
-            unsetEnvironmentKeys.insert(MTPLXOverdriveMode.environmentKey)
-        }
+        environment.removeValue(forKey: MTPLXOverdriveMode.environmentKey)
+        unsetEnvironmentKeys.insert(MTPLXOverdriveMode.environmentKey)
         // An app started on another settings file (`--mtplx-app-settings`)
         // names it to the daemon, which otherwise reads the default file:
         // with Off sending no flag, that file's Overdrive tier would win.

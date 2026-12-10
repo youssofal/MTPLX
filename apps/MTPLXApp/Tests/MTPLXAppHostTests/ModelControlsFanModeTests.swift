@@ -61,15 +61,14 @@ final class ModelControlsFanModeTests: XCTestCase {
             )
         )
 
-        // Refused: the picker shows Smart again, the choice is still saved.
+        // Refused: the picker shows Smart again, the choice is still saved,
+        // legacy overdrive_mode is normalized to .off, and zero Overdrive copy is shown.
         let refused = await InferenceParamsOverlay.applyFanMode(.max, backend: backend)
         XCTAssertEqual(refused, .smart)
         XCTAssertEqual(try settingsStore.load().fanMode, "max")
+        XCTAssertEqual(try settingsStore.load().overdriveMode, .off)
         let shown = InferenceParamsSnapshot(backend: backend, configuredModelFamily: "inkling2")
-        XCTAssertEqual(
-            shown.fanModeApplyNotice,
-            "Overdrive controls the fans while it is active. Fan mode saved; it applies when MTPLX restarts."
-        )
+        XCTAssertNil(shown.fanModeApplyNotice)
         XCTAssertEqual(shown.currentFanMode, "smart")
 
         // Applied live: the picker keeps the pick and the line goes away.

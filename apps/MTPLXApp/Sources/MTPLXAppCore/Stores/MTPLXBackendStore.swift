@@ -267,8 +267,7 @@ public final class MTPLXBackendStore: ObservableObject {
     /// when no fan_mode endpoint has been called yet this session.
     @Published public private(set) var currentFanMode: String? = nil
     /// Set when the last fan mode choice was saved but the running engine
-    /// did not apply it (an older engine fences fan writes while Overdrive
-    /// is active). Nil once a choice is applied live.
+    /// could not apply it live. Nil once a choice is applied live.
     @Published public private(set) var fanModeApplyNotice: String? = nil
     /// Last `/v1/mtplx/thermal/status` response - includes detection
     /// (whether thermalforge is installed) and the underlying fan
@@ -763,9 +762,12 @@ public final class MTPLXBackendStore: ObservableObject {
         _ source: MTPLXAppConfiguration
     ) -> MTPLXAppConfiguration {
         var next = source
-        let normalized = MTPLXFanMode.normalized(source.fanMode)
+        let normalized = (MTPLXFanMode.namesRetiredOverdriveTier(source.fanMode) || source.overdriveMode.isEnabled)
+            ? MTPLXFanMode.max
+            : MTPLXFanMode.normalized(source.fanMode)
         next.fanMode = normalized.rawValue
         next.pinFansAtMaxOnStart = MTPLXCommandBuilder.fanModePinsMaxFans(normalized)
+        next.overdriveMode = .off
         return next
     }
 
@@ -5257,9 +5259,6 @@ public final class MTPLXBackendStore: ObservableObject {
                 next.pinFansAtMaxOnStart = MTPLXCommandBuilder.fanModePinsMaxFans(modeToPersist)
                 guard isCurrent?() ?? true else { return }
                 try saveSettings(next)
-                if !result.verified, reportedMode != fanMode, configuration.overdriveMode.isEnabled {
-                    fanModeApplyNotice = tr("Overdrive controls the fans while it is active. Fan mode saved; it applies when MTPLX restarts.")
-                }
             }
         } catch {
             guard isCurrent?() ?? true else { return }

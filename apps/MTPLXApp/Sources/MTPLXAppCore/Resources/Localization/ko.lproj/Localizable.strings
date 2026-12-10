@@ -2043,7 +2043,7 @@
 "Low" = "낮음";
 "High Power paused" = "고성능 일시 중지됨";
 "Waiting for the MTPLX runtime install to finish" = "MTPLX 런타임 설치가 끝나기를 기다리는 중";
-"This Mac has no fans, so Max and Overdrive are not available on it." = "이 Mac에는 팬이 없어서 Max와 Overdrive를 사용할 수 없습니다.";
+"This Mac has no fans, so Max is not available on it." = "이 Mac에는 팬이 없어서 Max를 사용할 수 없습니다.";
 "Running without the Metal engine" = "Metal 엔진 없이 실행 중";
 "MTPLX's Metal engine did not load, so this model is running on the slower MLX path. Stop and start MTPLX once to repair the runtime. If this notice stays, the engine does not support this Mac yet." = "MTPLX의 Metal 엔진이 로드되지 않아 이 모델이 더 느린 MLX 경로에서 실행되고 있습니다. 런타임을 복구하려면 MTPLX를 한 번 중지했다가 시작하세요. 이 알림이 계속 보이면 엔진이 아직 이 Mac을 지원하지 않는 것입니다.";
 "Reason: %@" = "이유: %@";

@@ -591,7 +591,8 @@ final class AppUpgradeHardeningTests: XCTestCase {
             for saved in ["max", "overdrive"] {
                 let arguments = try serveArguments(fanMode: saved, environment: environment)
                 XCTAssertTrue(arguments.contains("--require-max-fans"), "\(saved) \(environment)")
-                XCTAssertEqual(fanModeArgument(arguments), saved)
+                XCTAssertEqual(fanModeArgument(arguments), "max", "\(saved) migrates to max fans")
+                XCTAssertFalse(arguments.contains("--overdrive"), "\(saved) never launches --overdrive")
             }
         }
     }
@@ -628,13 +629,15 @@ final class AppUpgradeHardeningTests: XCTestCase {
     }
 
     func testFanTiersOfferedAndLaunchedOnAFanlessMac() {
-        XCTAssertEqual(MTPLXFanMode.offered(fanless: false), MTPLXFanMode.allCases)
+        XCTAssertEqual(MTPLXFanMode.offered(fanless: false), [.default, .smart, .max])
+        XCTAssertFalse(MTPLXFanMode.offered(fanless: false).contains(.overdrive))
         XCTAssertEqual(MTPLXFanMode.offered(fanless: true), [.default, .smart])
         XCTAssertEqual(MTPLXFanMode.max.launchable(fanless: true), .default)
         XCTAssertEqual(MTPLXFanMode.overdrive.launchable(fanless: true), .default)
+        XCTAssertEqual(MTPLXFanMode.overdrive.launchable(fanless: false), .max)
         XCTAssertEqual(MTPLXFanMode.smart.launchable(fanless: true), .smart)
         XCTAssertEqual(MTPLXFanMode.default.launchable(fanless: true), .default)
-        for mode in MTPLXFanMode.allCases {
+        for mode in MTPLXFanMode.offered(fanless: false) {
             XCTAssertEqual(mode.launchable(fanless: false), mode)
         }
     }

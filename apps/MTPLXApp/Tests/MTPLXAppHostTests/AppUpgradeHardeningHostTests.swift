@@ -49,16 +49,19 @@ final class AppUpgradeHardeningHostTests: XCTestCase {
             tiers: MTPLXFanMode.offered(fanless: false),
             onSelect: { _ in }
         )
-        XCTAssertEqual(fans.tiers, [.default, .smart, .max, .overdrive])
-        // The test host's own fan count is never read: the default is all four.
-        XCTAssertEqual(FanModeToggle.offeredTiers, MTPLXFanMode.allCases)
+        XCTAssertEqual(fans.tiers, [.default, .smart, .max])
+        XCTAssertFalse(fans.tiers.contains(.overdrive))
+        // The test host's own fan count is never read: the default is all three offered fan modes.
+        XCTAssertEqual(FanModeToggle.offeredTiers, [.default, .smart, .max])
+        XCTAssertFalse(FanModeToggle.offeredTiers.contains(.overdrive))
         XCTAssertNil(FanModeToggle.fanlessNote)
     }
 
     func testTheFanlessNoteIsPlainAndNamesNoChip() throws {
         XCTAssertNil(FanModeToggle.fanlessNote(fanless: false))
         let note = try XCTUnwrap(FanModeToggle.fanlessNote(fanless: true))
-        XCTAssertEqual(note, "This Mac has no fans, so Max and Overdrive are not available on it.")
+        XCTAssertEqual(note, "This Mac has no fans, so Max is not available on it.")
+        XCTAssertFalse(note.localizedCaseInsensitiveContains("overdrive"))
         // True of a fanless Mac of any generation, including ones not built yet.
         for chip in ["M1", "M2", "M3", "M4", "M5", "M6"] {
             XCTAssertFalse(note.contains(chip), "the note must not name \(chip)")
@@ -76,14 +79,15 @@ final class AppUpgradeHardeningHostTests: XCTestCase {
                 fanless: fanless
             ).tier
         }
-        // Max or Overdrive carried over in a settings file: the control
+        // Max or legacy Overdrive carried over in a settings file: the control
         // shows the tier the launch runs, which is one it still offers.
         XCTAssertEqual(tier(fan: .max, overdrive: .off, fanless: true), .default)
         XCTAssertEqual(tier(fan: .overdrive, overdrive: .max, fanless: true), .default)
         XCTAssertEqual(tier(fan: .smart, overdrive: .off, fanless: true), .smart)
-        // With fans nothing changes.
+        // With fans, Max stays Max and legacy Overdrive normalizes to Max.
         XCTAssertEqual(tier(fan: .max, overdrive: .off, fanless: false), .max)
-        XCTAssertEqual(tier(fan: .max, overdrive: .max, fanless: false), .overdrive)
+        XCTAssertEqual(tier(fan: .max, overdrive: .max, fanless: false), .max)
+        XCTAssertEqual(tier(fan: .overdrive, overdrive: .off, fanless: false), .max)
         for mode in MTPLXFanMode.allCases {
             XCTAssertTrue(
                 MTPLXFanMode.offered(fanless: true).contains(tier(fan: mode, overdrive: .off, fanless: true)),

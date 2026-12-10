@@ -1,4 +1,3 @@
-import Combine
 import SwiftUI
 import MTPLXAppCore
 
@@ -482,75 +481,6 @@ struct OverdriveTelemetryCard: View {
                     .strokeBorder(guardTint.opacity(0.35), lineWidth: Brand.hairline)
             }
             .accessibilityElement(children: .combine)
-        }
-    }
-}
-
-// MARK: - Isolated live row
-//
-// Subscribes to one Equatable slice of the backend, like the other live
-// rows on the Settings page, so a health poll redraws this row only when
-// what it shows changed and never the page around it.
-
-@MainActor
-private final class SettingsOverdriveProjection: ObservableObject {
-    @Published private(set) var readout: OverdriveReadout?
-
-    private weak var backend: MTPLXBackendStore?
-    private var cancellable: AnyCancellable?
-    private var refreshPending = false
-
-    init(backend: MTPLXBackendStore) {
-        self.backend = backend
-        readout = Self.read(backend)
-        cancellable = backend.objectWillChange.sink { [weak self] _ in
-            self?.scheduleRefresh()
-        }
-    }
-
-    private static func read(_ backend: MTPLXBackendStore) -> OverdriveReadout? {
-        OverdriveReadout(
-            backend.health?.overdrive,
-            thermalPressureLevel: backend.health?.thermalPressure?.level,
-            fanMaxRPM: backend.thermal?.maxRpm
-        )
-    }
-
-    private func scheduleRefresh() {
-        guard !refreshPending else { return }
-        refreshPending = true
-        Task { @MainActor [weak self] in
-            await Task.yield()
-            guard let self else { return }
-            refreshPending = false
-            guard let backend else { return }
-            let next = Self.read(backend)
-            if next != readout {
-                readout = next
-            }
-        }
-    }
-}
-
-struct SettingsOverdriveTelemetryRow: View {
-    @StateObject private var projection: SettingsOverdriveProjection
-    @EnvironmentObject private var themeStore: ThemeStore
-
-    @MainActor
-    init(backend: MTPLXBackendStore) {
-        _projection = StateObject(
-            wrappedValue: SettingsOverdriveProjection(backend: backend)
-        )
-    }
-
-    var body: some View {
-        if let readout = projection.readout {
-            SettingsInfoRow(item: .overdriveMode) {
-                OverdriveTelemetryCard(
-                    readout: readout,
-                    motionEnabled: !themeStore.reduceMotionPreference
-                )
-            }
         }
     }
 }

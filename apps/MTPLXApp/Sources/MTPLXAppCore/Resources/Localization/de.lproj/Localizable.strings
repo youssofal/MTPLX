@@ -2043,7 +2043,7 @@
 "Low" = "Niedrig";
 "High Power paused" = "Hohe Leistung pausiert";
 "Waiting for the MTPLX runtime install to finish" = "Warten, bis die Installation der MTPLX-Runtime abgeschlossen ist";
-"This Mac has no fans, so Max and Overdrive are not available on it." = "Dieser Mac hat keine Lüfter, daher sind Max und Overdrive hier nicht verfügbar.";
+"This Mac has no fans, so Max is not available on it." = "Dieser Mac hat keine Lüfter, daher ist Max hier nicht verfügbar.";
 "Running without the Metal engine" = "Läuft ohne die Metal-Engine";
 "MTPLX's Metal engine did not load, so this model is running on the slower MLX path. Stop and start MTPLX once to repair the runtime. If this notice stays, the engine does not support this Mac yet." = "Die Metal-Engine von MTPLX wurde nicht geladen, daher läuft dieses Modell auf dem langsameren MLX-Pfad. Stoppe und starte MTPLX einmal, um die Runtime zu reparieren. Bleibt dieser Hinweis bestehen, unterstützt die Engine diesen Mac noch nicht.";
 "Reason: %@" = "Grund: %@";

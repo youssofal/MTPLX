@@ -3,7 +3,7 @@ import MTPLXAppCore
 
 // MARK: - FanModeToggle
 //
-// The one cooling control: Default | Smart | Max | Overdrive, lowest tier
+// The one cooling control: Default | Smart | Max, lowest tier
 // first. Settings > Cooling and the Model controls popover both draw this
 // view, so the two can never offer different tiers. Works whether the
 // daemon is stopped (the pick is saved for the next launch) or running
@@ -11,8 +11,8 @@ import MTPLXAppCore
 // fixed-width spinner slot so applying a live change never shifts the
 // picker or triggers a parent reflow.
 //
-// A Mac that reports no fans is offered Default and Smart only: Max and
-// Overdrive pin fans it does not have. The count is the Mac's own answer
+// A Mac that reports no fans is offered Default and Smart only: Max
+// pins fans it does not have. The count is the Mac's own answer
 // (`MTPLXFanHardware`), never a list of models.
 
 struct FanModeToggle: View {
@@ -43,7 +43,7 @@ struct FanModeToggle: View {
     }
 
     static func fanlessNote(fanless: Bool) -> String? {
-        fanless ? tr("This Mac has no fans, so Max and Overdrive are not available on it.") : nil
+        fanless ? tr("This Mac has no fans, so Max is not available on it.") : nil
     }
 
     var body: some View {
@@ -98,48 +98,39 @@ struct FanModeToggle: View {
 
 // MARK: - CoolingTierCommit
 //
-// What picking a tier does, in one place for both surfaces. The fan part
-// is live. Overdrive is also a launch choice (High Power Mode and the
-// thermal guard start with the engine), so crossing into or out of the
-// Overdrive tier is saved at once and reaches a running engine at its next
-// start, unless that engine can switch it live and says so.
+// What picking a tier does, in one place for both surfaces. All fan tiers
+// apply live when the daemon is running and save immediately for the next launch.
 
 enum CoolingTierCommit {
     /// Applies `tier` and leaves the saved settings naming exactly that
-    /// tier. Throws only when a fan change the engine should have taken
-    /// failed; the saved choice is kept either way.
+    /// tier (normalizing any legacy `.overdrive` input to `.max` with
+    /// `overdriveMode = .off`). Throws only when a fan change the engine
+    /// should have taken failed; the saved choice is kept either way.
     @MainActor
     static func apply(
         _ tier: MTPLXFanMode,
         backend: MTPLXBackendStore,
         drafts: SettingsDraftStore? = nil
     ) async throws {
+        let normalized: MTPLXFanMode = tier == .overdrive ? .max : tier
         var failure: Error?
         do {
-            // The fans first, while the settings still say who owns them:
-            // an engine with Overdrive running refuses, and the store says
-            // so in its own notice.
-            try await backend.setFanMode(tier.rawValue)
+            try await backend.setFanMode(normalized.rawValue)
         } catch {
             failure = error
         }
-        var config = backend.configuration
-        let overdrive = tier.overdriveMode
-        // An engine that predates the Overdrive tier refuses its name, so
-        // the fan mode is written here; the launch names it.
-        let fanModeUnsaved = failure != nil && tier == .overdrive
-        if config.overdriveMode != overdrive || fanModeUnsaved {
-            config.overdriveMode = overdrive
-            if fanModeUnsaved { config.fanMode = tier.rawValue }
+        if backend.configuration.overdriveMode != .off {
+            var config = backend.configuration
+            config.overdriveMode = .off
             try backend.saveSettings(config)
         }
         if let drafts {
-            // Both halves, so the Settings page shows no unsaved edit and
-            // a later Save cannot bring the old tier back.
+            // Keep both halves aligned so Settings shows no unsaved edit and
+            // a later Save cannot revert the immediate fan selection.
             drafts.commitImmediateFanMode(MTPLXFanMode.normalized(backend.configuration.fanMode))
-            drafts.draft.overdriveMode = backend.configuration.overdriveMode
-            drafts.lastSynced.overdriveMode = backend.configuration.overdriveMode
+            drafts.draft.overdriveMode = .off
+            drafts.lastSynced.overdriveMode = .off
         }
-        if let failure, !fanModeUnsaved { throw failure }
+        if let failure { throw failure }
     }
 }

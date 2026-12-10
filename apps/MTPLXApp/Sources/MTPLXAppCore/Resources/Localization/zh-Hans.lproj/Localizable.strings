@@ -2043,7 +2043,7 @@
 "Low" = "低";
 "High Power paused" = "高功率已暂停";
 "Waiting for the MTPLX runtime install to finish" = "正在等待 MTPLX 运行时安装完成";
-"This Mac has no fans, so Max and Overdrive are not available on it." = "这台 Mac 没有风扇，因此无法使用 Max 和 Overdrive。";
+"This Mac has no fans, so Max is not available on it." = "这台 Mac 没有风扇，因此无法使用 Max。";
 "Running without the Metal engine" = "未使用 Metal 引擎运行";
 "MTPLX's Metal engine did not load, so this model is running on the slower MLX path. Stop and start MTPLX once to repair the runtime. If this notice stays, the engine does not support this Mac yet." = "MTPLX 的 Metal 引擎未能加载，因此此模型正在较慢的 MLX 路径上运行。请停止并重新启动 MTPLX 一次以修复运行时。如果此提示仍然存在，说明引擎尚不支持这台 Mac。";
 "Reason: %@" = "原因：%@";

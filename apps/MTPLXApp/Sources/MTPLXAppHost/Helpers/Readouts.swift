@@ -670,23 +670,19 @@ enum ThermalPressureWording {
 
 // MARK: - Cooling tier readout
 
-/// What the `Default | Smart | Max | Overdrive` control shows: the tier the
-/// saved choice and the live fans add up to, and whether a running engine
-/// still has to restart before Overdrive matches the choice.
+/// What the `Default | Smart | Max` control shows: the resolved fan tier
+/// offered for this Mac. All fan tiers apply live.
 struct CoolingTierReadout: Equatable {
     let tier: MTPLXFanMode
-    /// The Overdrive choice is saved, and the running engine was started
-    /// the other way. High Power Mode and the thermal guard start with the
-    /// engine, so the change lands at its next start.
+    /// Always false now that all cooling tiers are live fan controls.
     let restartPending: Bool
 
     /// - Parameters:
     ///   - effectiveFanMode: the live fan mode while the engine runs,
     ///     otherwise the saved one.
-    ///   - liveOverdriveMode: `/health` `overdrive.mode`; nil from an
-    ///     engine that does not report it, which is never called pending.
-    ///   - fanless: this Mac reports no fans, so a saved Max or Overdrive
-    ///     reads as Default, the tier the launch runs.
+    ///   - configuredOverdrive: legacy saved field; any enabled value maps to Max fans.
+    ///   - fanless: this Mac reports no fans, so a saved Max reads as Default,
+    ///     the tier the launch runs.
     init(
         effectiveFanMode: MTPLXFanMode,
         configuredOverdrive: MTPLXOverdriveMode,
@@ -696,13 +692,7 @@ struct CoolingTierReadout: Equatable {
     ) {
         tier = MTPLXFanMode.tier(fanMode: effectiveFanMode.rawValue, overdrive: configuredOverdrive)
             .launchable(fanless: fanless)
-        if daemonRunning, let liveOverdriveMode {
-            let live = MTPLXOverdriveMode.normalized(liveOverdriveMode)
-            let desired = configuredOverdrive.isEnabled ? configuredOverdrive : tier.overdriveMode
-            restartPending = live != desired
-        } else {
-            restartPending = false
-        }
+        restartPending = false
     }
 
     @MainActor
@@ -712,7 +702,7 @@ struct CoolingTierReadout: Equatable {
             effectiveFanMode: backend.effectiveFanMode,
             configuredOverdrive: backend.configuration.overdriveMode,
             daemonRunning: state == .running || state == .warming,
-            liveOverdriveMode: backend.health?.overdrive?.mode,
+            liveOverdriveMode: nil,
             fanless: MTPLXFanHardware.hostIsFanless
         )
     }

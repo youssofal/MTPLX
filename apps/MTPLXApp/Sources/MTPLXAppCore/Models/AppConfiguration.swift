@@ -1055,6 +1055,9 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         automaticDaemonRestart = field(Bool.self, .automaticDaemonRestart) ?? defaults.automaticDaemonRestart
         hermesAutoApprove = field(Bool.self, .hermesAutoApprove) ?? defaults.hermesAutoApprove
         let decodedFanMode = field(String.self, .fanMode)
+        let decodedOverdrive = MTPLXOverdriveMode.normalized(field(String.self, .overdriveMode))
+        let migratedFromOverdrive =
+            MTPLXFanMode.namesRetiredOverdriveTier(decodedFanMode) || decodedOverdrive.isEnabled
         let legacyPin = field(Bool.self, .pinFansAtMaxOnStart)
         let legacyFallback: String
         if let legacyPin {
@@ -1062,7 +1065,9 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         } else {
             legacyFallback = defaults.fanMode
         }
-        let resolvedFanMode = MTPLXFanMode.normalized(decodedFanMode ?? legacyFallback)
+        let resolvedFanMode: MTPLXFanMode = migratedFromOverdrive
+            ? .max
+            : MTPLXFanMode.normalized(decodedFanMode ?? legacyFallback)
         fanMode = resolvedFanMode.rawValue
         pinFansAtMaxOnStart = resolvedFanMode == .max
         lastLaunchTarget = field(String.self, .lastLaunchTarget) ?? defaults.lastLaunchTarget
@@ -1105,10 +1110,12 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         modelOrder = Self.normalizedModelIDList(
             container.lenientDecodeArrayIfPresent(of: String.self, forKey: .modelOrder, issues: issues) ?? []
         )
-        // Read as a string and normalized, so a value this build does not
-        // know (a tier from a newer build, a typo) fails closed to Off
-        // instead of failing the field or the file.
-        overdriveMode = MTPLXOverdriveMode.normalized(field(String.self, .overdriveMode))
+        // Overdrive was removed from the Mac app UI; any persisted Overdrive
+        // choice migrates cleanly to Max Fans with overdrive_mode = "off".
+        overdriveMode = .off
+        if migratedFromOverdrive {
+            issues?.note("cooling: Overdrive was removed; migrated to Max fans with overdrive_mode = off")
+        }
         // A file from before Advanced Settings states no mode. Overrides it
         // already carries (a picked profile, a KV width, an adaptive depth
         // switch) were in force, so they stay in force: the file opens in
@@ -1546,6 +1553,13 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         // always clear any persisted `true` so users cannot remain trapped
         // emitting `--experimental-mtp-cohorts`.
         experimentalMTPCohorts = false
+        // Overdrive was removed from the Mac app UI: normalize any legacy
+        // Overdrive state to Max Fans with overdriveMode = .off.
+        if MTPLXFanMode.namesRetiredOverdriveTier(fanMode) || overdriveMode.isEnabled {
+            fanMode = MTPLXFanMode.max.rawValue
+            pinFansAtMaxOnStart = true
+        }
+        overdriveMode = .off
     }
 
     public mutating func applySchedulingPreset(_ raw: String) {

@@ -2043,7 +2043,7 @@
 "Low" = "निम्न";
 "High Power paused" = "हाई पावर रुका हुआ है";
 "Waiting for the MTPLX runtime install to finish" = "MTPLX रनटाइम इंस्टॉल पूरा होने की प्रतीक्षा है";
-"This Mac has no fans, so Max and Overdrive are not available on it." = "इस Mac में पंखे नहीं हैं, इसलिए Max और Overdrive यहाँ उपलब्ध नहीं हैं।";
+"This Mac has no fans, so Max is not available on it." = "इस Mac में पंखे नहीं हैं, इसलिए Max यहाँ उपलब्ध नहीं है।";
 "Running without the Metal engine" = "Metal इंजन के बिना चल रहा है";
 "MTPLX's Metal engine did not load, so this model is running on the slower MLX path. Stop and start MTPLX once to repair the runtime. If this notice stays, the engine does not support this Mac yet." = "MTPLX का Metal इंजन लोड नहीं हुआ, इसलिए यह मॉडल धीमे MLX पथ पर चल रहा है। रनटाइम ठीक करने के लिए MTPLX को एक बार रोककर फिर शुरू करें। अगर यह सूचना बनी रहती है, तो इंजन अभी इस Mac को सपोर्ट नहीं करता।";
 "Reason: %@" = "कारण: %@";

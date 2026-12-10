@@ -19,8 +19,7 @@ private struct SettingsBackendSnapshot: Equatable {
     let configuredModelFamily: String
     let configuredModelHasLocalDrafter: Bool
     let daemonRunning: Bool
-    /// The cooling tier the control shows, and whether a running engine
-    /// still has to restart for Overdrive to match it.
+    /// The cooling tier the control shows.
     let cooling: CoolingTierReadout
     /// Set while the block drafter owns drafting, in Default mode or
     /// S-Mode, so the MTP depth rows say they do not apply.
@@ -519,8 +518,7 @@ private struct SettingsTabContent: View {
             || draft.hermesWorkspacePath != saved.hermesWorkspacePath {
             sections.insert(.clients)
         }
-        if draft.enableThermalPolling != saved.enableThermalPolling
-            || draft.overdriveMode != saved.overdriveMode {
+        if draft.enableThermalPolling != saved.enableThermalPolling {
             sections.insert(.cooling)
         }
         if draft.executablePath != saved.executablePath
@@ -621,8 +619,7 @@ private struct SettingsTabContent: View {
     // plain-English readout of what the selected one does. The mode is the
     // same dial that heads the Model controls popover. Then where the
     // model comes from. Advanced Settings closes the page, shut until asked
-    // for, and its overrides ride a launch only in Advanced mode. Overdrive
-    // is a cooling tier and lives under Cooling.
+    // for, and its overrides ride a launch only in Advanced mode.
 
     @ViewBuilder
     private var modelSection: some View {
@@ -1486,10 +1483,7 @@ private struct SettingsTabContent: View {
 
     // MARK: - Cooling
 
-    // One control, four tiers, lowest first: Default | Smart | Max |
-    // Overdrive. Overdrive is the tier above Max and its own choice; Max
-    // never turns it on. The card under the tiers is what the engine
-    // reports back, read-only.
+    // One control, three tiers, lowest first: Default | Smart | Max.
 
     @ViewBuilder
     private var coolingSection: some View {
@@ -1516,14 +1510,9 @@ private struct SettingsTabContent: View {
                                         .font(.system(size: 11, weight: selected ? .semibold : .medium))
                                         .foregroundStyle(selected ? Brand.typeHi : Brand.typeTertiary)
                                 }
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(mode.help)
-                                    .foregroundStyle(selected ? Brand.typeBody : Brand.typeTertiary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                if mode == .overdrive {
-                                    SettingsRowBadge(text: tr("Experimental"))
-                                }
-                            }
+                            Text(mode.help)
+                                .foregroundStyle(selected ? Brand.typeBody : Brand.typeTertiary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
@@ -1535,24 +1524,6 @@ private struct SettingsTabContent: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            if projection.snapshot.cooling.restartPending {
-                // Overdrive starts and stops with the engine: say that the
-                // saved tier is not the running one, and offer the restart.
-                SettingsInfoRow(item: .fanMode) {
-                    HStack(spacing: 10) {
-                        PillBadge(
-                            text: tr("restart to apply"),
-                            systemImage: "arrow.clockwise.circle.fill",
-                            tint: .mtplxWarning,
-                            emphasized: true
-                        )
-                        Button(tr("Restart")) { restartForCoolingTier() }
-                            .buttonStyle(MTPLXGhostButton())
-                            .disabled(isApplying)
-                    }
-                }
-            }
-            SettingsOverdriveTelemetryRow(backend: backend)
             SettingsToggleRow(item: .thermalPolling, isOn: $drafts.draft.enableThermalPolling)
             SettingsCoolingFanStatusRow(
                 backend: backend,
@@ -2458,23 +2429,6 @@ private struct SettingsTabContent: View {
             projection.refreshNow()
             optimisticFanMode = nil
             fanModePending = false
-        }
-    }
-
-    /// Restarts the engine on the saved settings, which is all a change
-    /// into or out of Overdrive is waiting for.
-    private func restartForCoolingTier() {
-        isApplying = true
-        let drafts = self.drafts
-        let projection = self.projection
-        Task { @MainActor in
-            do {
-                try await backend.applyConfiguration(backend.configuration, restartIfRunning: true)
-            } catch {
-                drafts.lastSaveError = tr("Apply failed: %@", String(describing: error))
-            }
-            projection.refreshNow()
-            drafts.isApplying = false
         }
     }
 }

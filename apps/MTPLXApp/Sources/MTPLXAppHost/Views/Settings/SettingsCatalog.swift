@@ -154,9 +154,8 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
     case piOpensIn, openCodeOpensIn, hermesOpensIn, claudeCodeOpensIn, codexOpensIn, deepseekHarnessOpensIn
     case agentWorkspace
     case hermes
-    // Cooling. `overdriveMode` is the live reading of the cooling tiers:
-    // Overdrive itself is the top tier of `fanMode`, not a second control.
-    case fanMode, overdriveMode, thermalPolling
+    // Cooling
+    case fanMode, thermalPolling
     // Advanced
     case executablePath, streamCadence, stallWatchdog
     case embeddingModels, rerankerModels, retrievalIdle, retrievalResident
@@ -198,7 +197,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
             return .openIn
         case .agentWorkspace: return .agents
         case .hermes: return .agents
-        case .fanMode, .overdriveMode, .thermalPolling: return .fans
+        case .fanMode, .thermalPolling: return .fans
         case .executablePath, .streamCadence, .stallWatchdog: return .engine
         case .embeddingModels, .rerankerModels, .retrievalIdle, .retrievalResident: return .retrieval
         case .logs, .settingsFile: return .diagnostics
@@ -218,7 +217,6 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .about: return tr("About MTPLX")
         case .computeMode: return tr("Mode")
         case .fasterDrafter: return tr("Faster drafter")
-        case .overdriveMode: return tr("Overdrive")
         case .ngramTable: return tr("N-Gram Table")
         case .model: return tr("Model")
         case .contextWindow: return tr("Context window")
@@ -288,7 +286,6 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         // The row writes its own help from the drafter's state; this is
         // what search reads for a model that offers one.
         case .fasterDrafter: return tr("An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again.")
-        case .overdriveMode: return tr("Pins fans at full speed and requests High Power Mode on AC and battery. Works the same on Default and S-Mode. macOS still manages GPU clocks. Applies when MTPLX restarts.")
         case .ngramTable: return tr("Where this model keeps its n-gram table. Both are fast: RAM is quickest, Storage streams it from the SSD and saves memory.")
         case .model: return tr("Path or Hugging Face id of the model MTPLX serves. The model menu in the top bar sets it for you.")
         case .contextWindow: return tr("Empty serves the largest window this Mac fits.")
@@ -356,7 +353,6 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .about: return ["version"]
         case .computeMode: return ["s-mode", "smode", "default", "compute", "lossless", "exact", "speed", "quality", "faster"]
         case .fasterDrafter: return ["drafter", "dflash", "block drafter", "s-mode", "smode", "download", "upgrade", "speed", "faster"]
-        case .overdriveMode: return ["overdrive", "fan", "fans", "cooling", "thermal", "high power", "power mode", "heat"]
         case .ngramTable: return ["ngram", "n-gram", "table", "ram", "storage", "ssd", "memory", "35b", "flash-next"]
         case .model: return ["path", "huggingface", "hf"]
         case .contextWindow: return ["context", "tokens", "length"]
@@ -390,7 +386,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
             return ["terminal", "open in", "browser", "web", "dsh", "deepseek", "telemetry"]
         case .agentWorkspace: return ["pi", "hermes", "folder", "project"]
         case .hermes: return ["gateway", "agent", "tools"]
-        case .fanMode: return ["fan", "max", "smart", "thermal", "overdrive", "cooling", "high power", "power mode", "heat"]
+        case .fanMode: return ["fan", "max", "smart", "thermal", "cooling", "heat"]
         case .thermalPolling: return ["fan", "rpm", "thermal", "monitor"]
         case .executablePath: return ["cli", "binary", "path"]
         case .streamCadence: return ["refresh", "interval", "ms", "dashboard"]

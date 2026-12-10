@@ -2043,7 +2043,7 @@
 "Low" = "Rendah";
 "High Power paused" = "Daya Tinggi dijeda";
 "Waiting for the MTPLX runtime install to finish" = "Menunggu pemasangan runtime MTPLX selesai";
-"This Mac has no fans, so Max and Overdrive are not available on it." = "Mac ini tidak memiliki kipas, jadi Max dan Overdrive tidak tersedia di sini.";
+"This Mac has no fans, so Max is not available on it." = "Mac ini tidak memiliki kipas, jadi Max tidak tersedia di sini.";
 "Running without the Metal engine" = "Berjalan tanpa mesin Metal";
 "MTPLX's Metal engine did not load, so this model is running on the slower MLX path. Stop and start MTPLX once to repair the runtime. If this notice stays, the engine does not support this Mac yet." = "Mesin Metal MTPLX tidak termuat, jadi model ini berjalan di jalur MLX yang lebih lambat. Hentikan lalu jalankan MTPLX sekali untuk memperbaiki runtime. Jika pemberitahuan ini tetap ada, mesin belum mendukung Mac ini.";
 "Reason: %@" = "Alasan: %@";
