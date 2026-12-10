@@ -215,6 +215,10 @@ def _patch_config(path: Path) -> bool:
                 if isinstance(entry, dict) and str(entry.get("scale_dtype", "")) == "bfloat16":
                     entry["scale_dtype"] = "float16"
                     touched = True
+        had = section.get("hadamard")
+        if isinstance(had, dict) and str(had.get("scale_dtype", "")) == "bfloat16":
+            had["scale_dtype"] = "float16"
+            touched = True
     if touched:
         path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     return touched

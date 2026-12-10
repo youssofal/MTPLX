@@ -4955,15 +4955,34 @@ def build_parser() -> argparse.ArgumentParser:
     forge_build_p.add_argument(
         "--repo", required=True, help="Source Hugging Face repo, HF URL, or local path"
     )
-    forge_build_p.add_argument("--out", required=True, help="Progress output root")
-    forge_build_p.add_argument("--run-id", required=True, help="Run id under --out")
-    forge_build_p.add_argument("--recipe", required=True, help="Forge recipe JSON or flash-next-optimized-speed / flash-next-optimized-quality")
+    forge_build_p.add_argument("--out", default=None, help="Progress output root (required unless --dry-run)")
+    forge_build_p.add_argument("--run-id", default=None, help="Run id under --out (required unless --dry-run)")
+    forge_build_p.add_argument(
+        "--recipe",
+        default="{}",
+        help=(
+            "Forge recipe JSON or named preset (e.g. qwen4-bare-speed, qwen4-optimized-speed, "
+            "qwen4-optimized-quality, flash-next-optimized-speed, flash-next-optimized-quality). "
+            "Defaults to {} (auto-selects 4-bit g32 Hadamard lut4_lm on BF16/FP16 qwen4_exp; "
+            "affine on 8-bit, pre-quantized, and mlx_lm sources)"
+        ),
+    )
+    forge_build_p.add_argument(
+        "--body-mode",
+        choices=("auto", "hadamard", "affine"),
+        default=None,
+        help=(
+            "Body quantization mode: auto (default: hadamard lut4_lm on 4-bit BF16/FP16 qwen4_exp; "
+            "affine on 8-bit, pre-quantized, and mlx_lm sources), hadamard (explicit opt-in; "
+            "native Metal kernels for rotated mlx_lm modules arrive in 3.0.1), or affine"
+        ),
+    )
     forge_build_p.add_argument(
         "--verification", choices=("full-load", "streaming"), default="full-load",
         help="full-load verifies serving before stamping (default); streaming audits Flash-Next Quality on disk and does not grant a verified stamp",
     )
     forge_build_p.add_argument(
-        "--branded-name", required=True, help="Local MTPLX artifact name"
+        "--branded-name", default=None, help="Local MTPLX artifact name (required unless --dry-run)"
     )
     forge_build_p.add_argument(
         "--model-root",
@@ -4998,7 +5017,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip automatic optional block drafter download after build",
     )
-    forge_build_p.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
+    forge_build_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Probe the source and show the resolved Forge build plan (including active body_mode) without downloading or writing files",
+    )
+    forge_build_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output (works with --dry-run and full builds)",
+    )
     forge_build_p.set_defaults(func=cmd_forge_public)
 
     forge_discover_p = forge_sub.add_parser(

@@ -365,7 +365,7 @@ struct PlanStage: View {
             HStack(spacing: 6) {
                 chip(text: tr("%lld-bit body", localRecipe.bodyBits))
                 chip(text: "g\(localRecipe.bodyGroupSize)")
-                chip(text: localRecipe.bodyMode.rawValue)
+                chip(text: bodyModeChipLabel(localRecipe.bodyMode))
                 chip(text: dtypeChipLabel(localRecipe.bodyDtype))
                 chip(text: mtpPolicyLabel(localRecipe.mtpPolicy), systemImage: "shield.lefthalf.filled")
             }
@@ -402,6 +402,9 @@ struct PlanStage: View {
                         forSource: orchestrator.state.sourceProbe?.hfRepo ?? "",
                         modelType: orchestrator.state.sourceProbe?.modelType
                     ),
+                    sourceFormat: orchestrator.state.sourceProbe?.sourceFormat ?? .unknown,
+                    sourceRepo: orchestrator.state.sourceProbe?.hfRepo ?? "",
+                    modelType: orchestrator.state.sourceProbe?.modelType,
                     onChange: { newRecipe in
                         orchestrator.updateRecipe(newRecipe)
                     }
@@ -507,6 +510,13 @@ struct PlanStage: View {
         }
     }
 
+    private func bodyModeChipLabel(_ mode: ForgeRecipe.QuantMode) -> String {
+        switch mode {
+        case .hadamard: return tr("Hadamard")
+        case .affine: return tr("Affine")
+        }
+    }
+
     private func dtypeChipLabel(_ dtype: ForgeRecipe.BodyDtype) -> String {
         switch dtype {
         case .auto:
@@ -594,6 +604,9 @@ struct RecipeAdvancedEditor: View {
     @Binding var recipe: ForgeRecipe
     /// The body formats this source can be forged to.
     var formats: [ForgeRecipe.BodyFormat] = ForgeRecipe.allBodyFormats
+    var sourceFormat: ForgeSourceFormat = .unknown
+    var sourceRepo: String = ""
+    var modelType: String? = nil
     var onChange: (ForgeRecipe) -> Void
 
     private let hostPrefersFP16 = HardwareInspector.hostPrefersFP16Forge()
@@ -611,6 +624,41 @@ struct RecipeAdvancedEditor: View {
     /// True when the source narrows the formats: the editor says why.
     var isRestricted: Bool {
         formats.count < ForgeRecipe.allBodyFormats.count
+    }
+
+    private var isQwen4Exp: Bool {
+        ForgeRecipe.isQwen4ExpSource(repo: sourceRepo, modelType: modelType)
+    }
+
+    private var isFreshFloat: Bool {
+        ForgeRecipe.isFreshFloatSource(sourceFormat)
+    }
+
+    private var allowsHadamard: Bool {
+        isFreshFloat && recipe.bodyBits < 8 && (!isQwen4Exp || recipe.bodyBits == 4)
+    }
+
+    private var modeOptions: [(ForgeRecipe.QuantMode, String)] {
+        guard allowsHadamard else {
+            return [(.affine, tr("Affine"))]
+        }
+        if isQwen4Exp {
+            return [(.hadamard, tr("Hadamard")), (.affine, tr("Affine"))]
+        }
+        return [(.affine, tr("Affine")), (.hadamard, tr("Hadamard"))]
+    }
+
+    private var modeCaption: String {
+        if !isFreshFloat {
+            return tr("Pre-quantized sources keep standard affine weights.")
+        }
+        if recipe.bodyBits >= 8 {
+            return tr("8-bit builds use standard affine quantization. Hadamard rotation applies to 4-bit builds only.")
+        }
+        if isQwen4Exp {
+            return tr("Hadamard rotation spreads weight outliers before 4-bit quantization for better accuracy at full native Metal speed.")
+        }
+        return tr("Affine is the default for this model. Native Metal kernels for rotated non-Qwen4 models arrive in 3.0.1.")
     }
 
     var body: some View {
@@ -662,6 +710,14 @@ struct RecipeAdvancedEditor: View {
                 identifier: "forge.recipe.group-size",
                 segments: groupSizeOptions.map { .init(id: "g\($0)", value: $0, title: "g\($0)") },
                 selection: groupBinding,
+                layout: layout
+            )
+            choiceRow(
+                tr("Quantization"),
+                caption: modeCaption,
+                identifier: "forge.recipe.body-mode",
+                segments: modeOptions.map { .init(id: $0.0.rawValue, value: $0.0, title: $0.1) },
+                selection: modeBinding,
                 layout: layout
             )
             choiceRow(
@@ -734,11 +790,30 @@ struct RecipeAdvancedEditor: View {
         Binding(
             get: { recipe.bodyBits },
             set: {
+                let wasEightOrMore = recipe.bodyBits >= 8
                 var next = recipe
                 next.bodyBits = $0
+                if wasEightOrMore,
+                   ForgeRecipe.supportsDefaultHadamard(
+                       format: sourceFormat,
+                       sourceRepo: sourceRepo,
+                       modelType: modelType,
+                       bodyBits: $0
+                   )
+                {
+                    next.bodyMode = .hadamard
+                    if formats.contains(ForgeRecipe.BodyFormat(bits: $0, groupSize: 32)) {
+                        next.bodyGroupSize = 32
+                    }
+                }
                 // A width that is not offered at the group size in place
-                // takes one that is.
-                next = next.constrained(to: formats)
+                // takes one that is, and 8-bit / pre-quantized builds stay affine.
+                next = next.constrained(
+                    to: formats,
+                    sourceFormat: sourceFormat,
+                    sourceRepo: sourceRepo,
+                    modelType: modelType
+                )
                 recipe = next
                 onChange(next)
             }
@@ -751,6 +826,24 @@ struct RecipeAdvancedEditor: View {
             set: {
                 var next = recipe
                 next.bodyGroupSize = $0
+                recipe = next
+                onChange(next)
+            }
+        )
+    }
+
+    private var modeBinding: Binding<ForgeRecipe.QuantMode> {
+        Binding(
+            get: { recipe.bodyMode },
+            set: {
+                var next = recipe
+                next.bodyMode = $0
+                next = next.constrained(
+                    to: formats,
+                    sourceFormat: sourceFormat,
+                    sourceRepo: sourceRepo,
+                    modelType: modelType
+                )
                 recipe = next
                 onChange(next)
             }

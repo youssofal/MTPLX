@@ -108,7 +108,7 @@ OFFICIAL_SOURCE_REPO = "Qwen/Qwen3.8-Flash-Next"
 # Quality deliberately retains the production Q4 table, independently of body bits.
 NAMED_RECIPES = {
     SPEED_RECIPE: {
-        "body_bits": 4, "body_group_size": 32, "body_mode": "affine",
+        "body_bits": 4, "body_group_size": 32, "body_mode": "hadamard",
         "ngram": {"bits": 4, "group_size": 32},
         "qwen4_mtp_bits": 4, "qwen4_qsa_8bit": True,
     },
@@ -118,24 +118,24 @@ NAMED_RECIPES = {
         "qwen4_mtp_bits": 8, "qwen4_qsa_8bit": True,
     },
     QWEN4_BARE_SPEED_RECIPE: {
-        "body_bits": 4, "body_group_size": 64, "body_mode": "affine",
+        "body_bits": 4, "body_group_size": 32, "body_mode": "hadamard",
         "ngram": {"bits": 4, "group_size": 32},
         "qwen4_mtp_bits": 4, "qwen4_mtp_group_size": 32, "qwen4_qsa_8bit": False,
         "bare_speed": True,
     },
     QWEN4_SPEED_RECIPE: {
-        "body_bits": 4, "body_group_size": 32, "body_mode": "affine",
+        "body_bits": 4, "body_group_size": 32, "body_mode": "hadamard",
         "ngram": {"bits": 4, "group_size": 32},
         "qwen4_mtp_bits": 4, "qwen4_qsa_8bit": True,
     },
     QWEN4_SPEED_GDN16_RECIPE: {
-        "body_bits": 4, "body_group_size": 32, "body_mode": "affine",
+        "body_bits": 4, "body_group_size": 32, "body_mode": "hadamard",
         "ngram": {"bits": 4, "group_size": 32},
         "qwen4_mtp_bits": 4, "qwen4_qsa_8bit": True,
         "module_overrides": [{"suffix": s, "quantize": False} for s in GDN_PROJ_SUFFIXES],
     },
     QWEN4_SPEED_GDN8_RECIPE: {
-        "body_bits": 4, "body_group_size": 32, "body_mode": "affine",
+        "body_bits": 4, "body_group_size": 32, "body_mode": "hadamard",
         "ngram": {"bits": 4, "group_size": 32},
         "qwen4_mtp_bits": 4, "qwen4_qsa_8bit": True,
         "module_overrides": [{"suffix": s, "bits": 8, "group_size": 64} for s in GDN_PROJ_SUFFIXES],
@@ -210,15 +210,54 @@ def resolve_body_dtype(recipe: dict[str, Any]) -> str:
     return _body_dtype(recipe)
 
 
+def resolve_body_mode(
+    recipe: dict[str, Any],
+    *,
+    body_bits: int | None = None,
+    body_group: int | None = None,
+) -> str:
+    """Resolve ``body_mode`` for a ``qwen4_exp`` recipe (``'hadamard'`` or ``'affine'``).
+
+    Defaults to ``'hadamard'`` (native Metal ``lut4_lm`` + ``H32_in``) for 4-bit
+    builds with group size 32 or 64, and ``'affine'`` for 8-bit builds.
+    """
+    from mtplx.commands.forge_hadamard import LUT4_SUPPORTED_GROUPS
+
+    bits = int(4 if recipe.get("body_bits") is None else recipe.get("body_bits")) if body_bits is None else int(body_bits)
+    group = (
+        int(recipe.get("body_group_size") or (32 if bits < 8 else 64))
+        if body_group is None
+        else int(body_group)
+    )
+    raw = str(recipe.get("body_mode") or "").strip().lower()
+    if raw in ("", "auto"):
+        return "hadamard" if (bits == 4 and group in LUT4_SUPPORTED_GROUPS) else "affine"
+    if raw == "hadamard":
+        if bits != 4:
+            raise Qwen4ForgeError(
+                f"qwen4_exp Hadamard rotation (lut4_lm) supports 4-bit only, got {bits}-bit; "
+                "use body_mode 'affine' for non-4-bit builds"
+            )
+        if group not in LUT4_SUPPORTED_GROUPS:
+            raise Qwen4ForgeError(
+                f"qwen4_exp Hadamard rotation (lut4_lm) supports group_size 32 or 64 only, got {group}"
+            )
+        return "hadamard"
+    if raw == "affine":
+        return "affine"
+    raise Qwen4ForgeError(
+        f"qwen4_exp lane supports body_mode 'hadamard' or 'affine' only, got {raw!r}"
+    )
+
+
 # --------------------------------------------------------------------------- recipe
 def recipe_params(recipe: dict[str, Any]) -> dict[str, int]:
     """Resolved widths for the three quantized payloads of a Flash-Next pack."""
     body_bits = int(4 if recipe.get("body_bits") is None else recipe.get("body_bits"))
-    body_group = int(recipe.get("body_group_size") or 32)
-    if str(recipe.get("body_mode") or "affine") != "affine":
-        raise Qwen4ForgeError("qwen4_exp lane supports body_mode 'affine' only")
+    body_group = int(recipe.get("body_group_size") or (32 if body_bits < 8 else 64))
     if body_bits <= 0:
         raise Qwen4ForgeError("qwen4_exp lane requires body_bits > 0 (a bf16 trunk does not fit any Mac)")
+    resolve_body_mode(recipe, body_bits=body_bits, body_group=body_group)
     ngram = recipe.get("ngram") if isinstance(recipe.get("ngram"), dict) else {}
     ngram_bits = int(NGRAM_PRODUCTION_LAYOUT[0] if ngram.get("bits") is None else ngram.get("bits"))
     ngram_group = int(ngram.get("group_size") or NGRAM_PRODUCTION_LAYOUT[1])
@@ -442,7 +481,8 @@ def body_rule(model: Any, recipe: dict[str, Any]) -> Callable[[str, Any], Any]:
     if recipe.get("module_overrides"):
         from mtplx.commands.forge_mixed_convert import build_predicate
 
-        overrides = build_predicate(recipe)
+        # Dense overrides stay affine (Hadamard lut4_lm applies to routed switch_mlp).
+        overrides = build_predicate({**recipe, "body_mode": "affine"})
 
     def predicate(path: str, module: Any):
         if not hasattr(module, "to_quantized"):
@@ -477,6 +517,140 @@ def _patch_config_fp16(config: dict[str, Any]) -> None:
                 section[key] = "float16"
 
 
+def _collect_lut4_targets(
+    model: Any,
+    rule: Callable[[str, Any], Any],
+    *,
+    body_bits: int,
+    body_group: int,
+) -> dict[str, tuple[int, str, int]]:
+    """Return ``{module_path: (layer_idx, proj_name, group_size)}`` for routed experts."""
+    import re
+
+    from mtplx.commands.forge_hadamard import HADAMARD_BLOCK_SIZE, LUT4_SUPPORTED_GROUPS
+
+    pat = re.compile(r"^.*\.layers\.(\d+)\.mlp\.switch_mlp\.(gate_proj|up_proj|down_proj)$")
+    targets: dict[str, tuple[int, str, int]] = {}
+    per_layer_gu: dict[int, set[str]] = {}
+    for path, module in model.named_modules():
+        match = pat.match(path)
+        if match is None:
+            continue
+        weight = getattr(module, "weight", None)
+        if weight is None or getattr(weight, "ndim", 0) != 3:
+            continue
+        decision = rule(path, module)
+        if decision is False:
+            continue
+        if decision is True:
+            bits, gs, mode = body_bits, body_group, "hadamard"
+        elif isinstance(decision, dict):
+            bits = int(decision.get("bits", body_bits))
+            gs = int(decision.get("group_size", body_group))
+            mode = str(decision.get("mode") or "affine").strip().lower()
+            if bits != 4 or mode not in ("hadamard", "lut4_lm"):
+                continue
+        else:
+            continue
+        if bits != 4 or gs not in LUT4_SUPPORTED_GROUPS:
+            raise Qwen4ForgeError(
+                f"{path}: lut4_lm requires 4-bit and group_size in {LUT4_SUPPORTED_GROUPS}, got {bits}b/g{gs}"
+            )
+        in_d = int(weight.shape[-1])
+        if in_d % HADAMARD_BLOCK_SIZE != 0 or in_d % gs != 0:
+            raise Qwen4ForgeError(
+                f"{path}: input dim {in_d} must be divisible by {HADAMARD_BLOCK_SIZE} and group_size={gs}"
+            )
+        layer_idx, proj_name = int(match.group(1)), match.group(2)
+        targets[path] = (layer_idx, proj_name, gs)
+        if proj_name in ("gate_proj", "up_proj"):
+            per_layer_gu.setdefault(layer_idx, set()).add(proj_name)
+    for layer_idx, projs in sorted(per_layer_gu.items()):
+        if projs != {"gate_proj", "up_proj"}:
+            raise Qwen4ForgeError(
+                f"layer {layer_idx}: switch_mlp gate_proj and up_proj must both use lut4_lm or both use affine"
+            )
+    return targets
+
+
+def _apply_lut4_routed_experts(
+    model: Any,
+    config: dict[str, Any],
+    targets: dict[str, tuple[int, str, int]],
+) -> int:
+    """Quantize selected ``switch_mlp`` projections in place to Seam 4B ``Lut4SwitchLinear``."""
+    import mlx.core as mx
+
+    from mtplx.commands.forge_hadamard import (
+        hadamard_quantize_lut4_lm,
+        lut4_hadamard_config,
+        lut4_module_config_entry,
+        make_lut4_signs,
+    )
+    from mtplx.models.qwen4_exp import Lut4SwitchLinear
+
+    if not targets:
+        return 0
+    quant_cfg = config.setdefault("quantization", {})
+    by_layer: dict[int, list[tuple[str, str, int]]] = {}
+    for path, (layer_idx, proj_name, gs) in targets.items():
+        by_layer.setdefault(layer_idx, []).append((path, proj_name, gs))
+
+    installed = 0
+    for layer_idx in sorted(by_layer):
+        sw = model.layers[layer_idx].mlp.switch_mlp
+        shared_gu_signs = None
+        entries = sorted(
+            by_layer[layer_idx],
+            key=lambda item: ("gate_proj", "up_proj", "down_proj").index(item[1]),
+        )
+        for path, proj_name, gs in entries:
+            mod = getattr(sw, proj_name)
+            w = mod.weight
+            n_exp, out_d, in_d = (int(d) for d in w.shape)
+            if proj_name in ("gate_proj", "up_proj"):
+                if shared_gu_signs is None:
+                    shared_gu_signs = make_lut4_signs(
+                        in_d, seed=f"layer{layer_idx}.mlp.switch_mlp.gate_up"
+                    )
+                signs = shared_gu_signs
+            else:
+                signs = make_lut4_signs(
+                    in_d, seed=f"layer{layer_idx}.mlp.switch_mlp.down_proj"
+                )
+            encoded = hadamard_quantize_lut4_lm(
+                w,
+                group_size=gs,
+                signs=signs,
+                scale_dtype=mx.float16,
+                expert_chunk=32,
+            )
+            setattr(
+                sw,
+                proj_name,
+                Lut4SwitchLinear(
+                    in_d,
+                    out_d,
+                    n_exp,
+                    group_size=gs,
+                    scale_dtype=mx.float16,
+                    hadamard_block=32,
+                    sign_mode="pre",
+                    lut4_weight=encoded["lut4_weight"],
+                    scales=encoded["scales"],
+                    hadamard_in_signs=encoded["hadamard_in_signs"],
+                ),
+            )
+            quant_cfg[path] = lut4_module_config_entry(gs, scale_dtype="float16")
+            installed += 1
+            del mod, w, encoded
+            mx.clear_cache()
+
+    config["quantization_config"] = quant_cfg
+    config["hadamard"] = lut4_hadamard_config(scale_dtype="float16")
+    return installed
+
+
 def convert_body(
     source: Path,
     destination: Path,
@@ -484,6 +658,7 @@ def convert_body(
     recipe: dict[str, Any],
     body_bits: int,
     body_group: int,
+    body_mode: str | None = None,
     shard_bytes: int = 4 * 2**30,
     progress: Progress = _noop_progress,
     target_dtype: str | None = None,
@@ -499,6 +674,11 @@ def convert_body(
         str(target_dtype).strip().lower()
         if target_dtype is not None
         else resolve_body_dtype(recipe)
+    )
+    resolved_mode = (
+        resolve_body_mode({**recipe, "body_mode": body_mode}, body_bits=body_bits, body_group=body_group)
+        if body_mode is not None
+        else resolve_body_mode(recipe, body_bits=body_bits, body_group=body_group)
     )
     is_fp16 = resolved_dtype in ("fp16", "float16", "f16")
 
@@ -533,9 +713,32 @@ def convert_body(
     del weights
 
     progress("convert", 0.35, "quantize_body", False)
-    model, config = quantize_model(
-        model, config, body_group, body_bits, mode="affine", quant_predicate=body_rule(model, recipe)
-    )
+    rule = body_rule(model, recipe)
+    lut4_modules = 0
+    if resolved_mode == "hadamard":
+        lut4_targets = _collect_lut4_targets(
+            model, rule, body_bits=body_bits, body_group=body_group
+        )
+        model, config = quantize_model(
+            model,
+            config,
+            body_group,
+            body_bits,
+            mode="affine",
+            quant_predicate=lambda path, mod: False if path in lut4_targets else rule(path, mod),
+        )
+        lut4_modules = _apply_lut4_routed_experts(model, config, lut4_targets)
+        if lut4_modules:
+            _log(
+                f"body routed experts quantized with Hadamard lut4_lm H32_in "
+                f"({lut4_modules} projections, 4b/g{body_group})"
+            )
+        else:
+            _log("no routed switch_mlp experts in this trunk; dense projections kept affine")
+    else:
+        model, config = quantize_model(
+            model, config, body_group, body_bits, mode="affine", quant_predicate=rule
+        )
     if is_fp16:
         _patch_config_fp16(config)
     params = tree_flatten(model.parameters())
@@ -591,7 +794,13 @@ def convert_body(
             shutil.copy2(item, destination / item.name)
         elif item.is_dir() and item.name in TOKENIZER_ASSET_SUBDIRS:
             shutil.copytree(item, destination / item.name, dirs_exist_ok=True)
-    return {"shards": count, "bytes": total_size, "parameters": total_parameters}
+    return {
+        "shards": count,
+        "bytes": total_size,
+        "parameters": total_parameters,
+        "body_mode": resolved_mode,
+        "lut4_modules": lut4_modules,
+    }
 
 
 # --------------------------------------------------------------------------- MTP sidecar
@@ -792,12 +1001,19 @@ def run_lane(
     stamping are the caller's ordinary steps."""
     params = recipe_params(recipe)
     resolved_dtype = resolve_body_dtype(recipe)
+    resolved_mode = resolve_body_mode(
+        recipe, body_bits=params["body_bits"], body_group=params["body_group"]
+    )
     if recipe.get("name") in QUALITY_RECIPES:
         from mtplx.commands.forge_qwen4_audit import validate_bf16_source
 
         validate_bf16_source(source)
     qsa_8bit = bool(recipe.get("qwen4_qsa_8bit", False))
-    report: dict[str, Any] = {"recipe": params, "body_dtype": resolved_dtype}
+    report: dict[str, Any] = {
+        "recipe": params,
+        "body_mode": resolved_mode,
+        "body_dtype": resolved_dtype,
+    }
     has_ngram = ngram_layer(_load_json(source / "config.json")) is not None
     if has_ngram:
         progress("convert", 0.0, "ngram_sidecar", False)
@@ -836,6 +1052,7 @@ def run_lane(
         recipe=body_recipe,
         body_bits=params["body_bits"],
         body_group=params["body_group"],
+        body_mode=resolved_mode,
         progress=progress,
         target_dtype=resolved_dtype,
     )
@@ -860,10 +1077,21 @@ def run_lane(
     if report["mtp"].get("written"):
         extra["mtp_file"] = MTP_FILE
     config["mlx_lm_extra_tensors"] = extra
+    routed_mode = (
+        "lut4_lm"
+        if resolved_mode == "hadamard" and int(report["body"].get("lut4_modules") or 0) > 0
+        else "affine"
+    )
     config["mtplx_recipe"] = {
         "name": recipe.get("name"),
         "body_dtype": resolved_dtype,
-        "base": {"bits": params["body_bits"], "group_size": params["body_group"]},
+        "body_mode": resolved_mode,
+        "routed_mode": routed_mode,
+        "base": {
+            "bits": params["body_bits"],
+            "group_size": params["body_group"],
+            "mode": resolved_mode,
+        },
         "ngram": {"bits": params["ngram_bits"], "group_size": params["ngram_group"]} if has_ngram else None,
         "mtp": {"bits": params["mtp_bits"], "group_size": params["mtp_group"]},
         "qsa_8bit": qsa_8bit,

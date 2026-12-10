@@ -2073,3 +2073,11 @@
 "Pins fans at full speed and requests High Power Mode on AC and battery. macOS still manages GPU clocks and thermal limits." = "Hält die Lüfter auf voller Drehzahl und fordert den Modus Hohe Leistung am Netzteil und im Batteriebetrieb an. macOS steuert weiterhin GPU-Taktraten und thermische Grenzen.";
 "Pins fans at full speed and requests High Power Mode on AC and battery. Works the same on Default and S-Mode. macOS still manages GPU clocks. Applies when MTPLX restarts." = "Hält die Lüfter auf voller Drehzahl und fordert den Modus Hohe Leistung am Netzteil und im Batteriebetrieb an. Funktioniert in Standard und im S-Modus gleich. macOS steuert weiterhin GPU-Taktraten. Gilt nach einem Neustart von MTPLX.";
 "High Power Mode is off: turn it on in System Settings > Battery." = "Der Modus Hohe Leistung ist aus: Aktiviere ihn unter Systemeinstellungen > Batterie.";
+"Hadamard" = "Hadamard";
+"Affine" = "Affin";
+"Quantization" = "Quantisierung";
+"Pre-quantized sources keep standard affine weights." = "Vorquantisierte Quellen behalten Standard-Affin-Gewichte.";
+"8-bit builds use standard affine quantization. Hadamard rotation applies to 4-bit builds only." = "8-Bit-Builds nutzen Standard-Affin-Quantisierung. Hadamard-Rotation gilt nur für 4-Bit-Builds.";
+"Hadamard rotation spreads weight outliers before 4-bit quantization for better accuracy at full native Metal speed." = "Die Hadamard-Rotation verteilt Ausreißer vor der 4-Bit-Quantisierung für höhere Genauigkeit bei voller nativer Metal-Geschwindigkeit.";
+"Affine is the default for this model. Native Metal kernels for rotated non-Qwen4 models arrive in 3.0.1." = "Affin ist die Standardeinstellung für dieses Modell. Native Metal-Kernel für rotierte Nicht-Qwen4-Modelle kommen in 3.0.1.";
+"%lld-bit %@, group size %lld" = "%lld-Bit %@, Gruppengröße %lld";

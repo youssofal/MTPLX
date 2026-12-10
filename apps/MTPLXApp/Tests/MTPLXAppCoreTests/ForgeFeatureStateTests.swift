@@ -389,4 +389,110 @@ final class ForgeFeatureStateTests: XCTestCase {
     func testForgeRecipeDefaultBodyDtypeIsAuto() {
         XCTAssertEqual(ForgeRecipe().bodyDtype, .auto)
     }
+
+    // MARK: Hadamard default scoped to <8-bit BF16/FP16 qwen4_exp (P0-7)
+
+    func testRecordProbeDefaultsHadamardForFreshQwen4ExpOnly() {
+        for (repo, modelType) in [
+            ("Qwen/Qwen4-35B-A3B", "qwen4_moe_text"),
+            ("Qwen/Qwen3.8-Flash-Next", "qwen4_exp"),
+            ("someone/custom-finetune", "qwen4_moe"),
+        ] {
+            var state = ForgeFeatureState()
+            state.setSourceRepo(repo)
+            state.recordProbe(ForgeSourceProbe(
+                verdict: .forgeable,
+                hfRepo: repo,
+                sourceFormat: .bf16Native,
+                hasMtpWeights: true,
+                modelType: modelType,
+                message: "ok"
+            ))
+            XCTAssertEqual(state.recipe.bodyMode, .hadamard, repo)
+            XCTAssertEqual(state.recipe.bodyBits, 4, repo)
+            XCTAssertEqual(state.recipe.bodyGroupSize, 32, repo)
+            XCTAssertEqual(state.recipe.mtpPolicy, .keepBf16, repo)
+        }
+
+        // Non-qwen4_exp (mlx_lm) fresh BF16 sources stay affine by default.
+        for (repo, modelType) in [
+            ("Qwen/Qwen3.8-27B", "qwen3_5"),
+            ("Qwen/Qwen3.6-35B-A3B", "qwen3_5_moe"),
+            ("Qwen/Qwen3.5-4B", "qwen3_5"),
+        ] {
+            var state = ForgeFeatureState()
+            state.setSourceRepo(repo)
+            state.recordProbe(ForgeSourceProbe(
+                verdict: .forgeable,
+                hfRepo: repo,
+                sourceFormat: .bf16Native,
+                hasMtpWeights: true,
+                modelType: modelType,
+                message: "ok"
+            ))
+            XCTAssertEqual(state.recipe.bodyMode, .affine, repo)
+            XCTAssertEqual(state.recipe.bodyBits, 4, repo)
+            XCTAssertEqual(state.recipe.bodyGroupSize, 64, repo)
+        }
+
+        // Pre-quantized qwen4_exp sources stay affine.
+        for format in [
+            ForgeSourceFormat.mlxAffine,
+            .mlxAffineWithMtp,
+            .compressedTensorsAwq,
+            .compressedTensorsNvfp4,
+        ] {
+            let recipe = ForgeRecipe.defaultFor(
+                format: format,
+                sourceRepo: "Qwen/Qwen4-35B-A3B",
+                modelType: "qwen4_moe_text"
+            )
+            XCTAssertEqual(recipe.bodyMode, .affine, "\(format)")
+        }
+    }
+
+    func testConstrainedCoercesEightBitAndPrequantizedToAffine() {
+        let qwen4Formats = ForgeRecipe.qwen4MoEBodyFormats
+        let eightBit = ForgeRecipe(bodyBits: 8, bodyGroupSize: 32, bodyMode: .hadamard)
+            .constrained(
+                to: qwen4Formats,
+                sourceFormat: .bf16Native,
+                sourceRepo: "Qwen/Qwen4-35B-A3B",
+                modelType: "qwen4_moe_text"
+            )
+        XCTAssertEqual(eightBit.bodyBits, 8)
+        XCTAssertEqual(eightBit.bodyGroupSize, 64)
+        XCTAssertEqual(eightBit.bodyMode, .affine)
+
+        let fourBit = ForgeRecipe(bodyBits: 4, bodyGroupSize: 32, bodyMode: .hadamard)
+            .constrained(
+                to: qwen4Formats,
+                sourceFormat: .bf16Native,
+                sourceRepo: "Qwen/Qwen4-35B-A3B",
+                modelType: "qwen4_moe_text"
+            )
+        XCTAssertEqual(fourBit.bodyMode, .hadamard)
+
+        let prequant = ForgeRecipe(bodyBits: 4, bodyGroupSize: 64, bodyMode: .hadamard)
+            .constrained(
+                to: ForgeRecipe.allBodyFormats,
+                sourceFormat: .compressedTensorsAwq,
+                sourceRepo: "owner/model"
+            )
+        XCTAssertEqual(prequant.bodyMode, .affine)
+    }
+
+    func testForgeRecipeCodableRoundTripsHadamardAndLegacyMissingBodyMode() throws {
+        let hadamard = ForgeRecipe(bodyBits: 4, bodyGroupSize: 32, bodyMode: .hadamard)
+        let data = try JSONEncoder().encode(hadamard)
+        let text = String(data: data, encoding: .utf8) ?? ""
+        XCTAssertTrue(text.contains("\"body_mode\":\"hadamard\""), text)
+        let decoded = try JSONDecoder().decode(ForgeRecipe.self, from: data)
+        XCTAssertEqual(decoded.bodyMode, .hadamard)
+
+        // Legacy payload missing body_mode must still decode as .affine.
+        let legacy = #"{"body_bits":4,"body_group_size":64,"mtp_policy":"keep_bf16"}"#
+        let decodedLegacy = try JSONDecoder().decode(ForgeRecipe.self, from: Data(legacy.utf8))
+        XCTAssertEqual(decodedLegacy.bodyMode, .affine)
+    }
 }

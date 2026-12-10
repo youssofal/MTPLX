@@ -93,7 +93,7 @@ HYPER_TRUNK_RECIPES: Mapping[str, Mapping[str, Any]] = {
     OPTIMIZED_SPEED: {
         "body_bits": 4,
         "body_group_size": 32,
-        "body_mode": "affine",
+        "body_mode": "hadamard",
         "ngram": _NGRAM_TABLE,
         "qwen4_mtp_bits": 4,
         "recommended_profile": "turbo",
@@ -101,7 +101,7 @@ HYPER_TRUNK_RECIPES: Mapping[str, Mapping[str, Any]] = {
     BARE_SPEED: {
         "body_bits": 4,
         "body_group_size": 64,
-        "body_mode": "affine",
+        "body_mode": "hadamard",
         "ngram": _NGRAM_TABLE,
         "qwen4_mtp_bits": 4,
         "qwen4_mtp_group_size": 32,

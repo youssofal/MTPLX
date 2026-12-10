@@ -289,9 +289,10 @@ struct ForgeMineView: View {
             ))
         }
         if let recipe = metadata.forgeProvenance?.forgeRecipe {
+            let modeLabel = recipe.bodyMode == .hadamard ? tr("Hadamard") : tr("Affine")
             facts.append(Fact(
                 label: tr("Weights"),
-                value: tr("%lld-bit, group size %lld", recipe.bodyBits, recipe.bodyGroupSize)
+                value: tr("%lld-bit %@, group size %lld", recipe.bodyBits, modeLabel, recipe.bodyGroupSize)
             ))
         }
         if entry.sizeOnDisk > 0 {

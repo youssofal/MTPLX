@@ -1217,12 +1217,241 @@ def _cmd_verify(args: Any) -> int:
     return 0 if rows else 1
 
 
-def _cmd_build(args: Any, *, model_root: str | Path | None = None) -> int:
-    from mtplx.commands.forge_qwen4_exp import QUALITY_RECIPES, recipe_params
+_VALID_BODY_MODES = frozenset({"auto", "hadamard", "affine"})
 
-    recipe = _read_recipe(args.recipe)
+
+def resolve_forge_recipe(
+    recipe: dict[str, Any],
+    *,
+    probe: dict[str, Any],
+    cli_body_mode: str | None = None,
+    cli_dtype: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Resolve effective recipe parameters and build-plan metadata for ``probe``.
+
+    Default policy (Law 2 zero-fallback):
+    - ``<8``-bit BF16/FP16 ``qwen4_exp`` sources default to ``body_mode="hadamard"``
+      (``lut4_lm`` + ``H32_in``, ``group_size=32``, 100% native Metal NAX & SIMD).
+    - 8-bit recipes, already pre-quantized sources, and ``mlx_lm`` families
+      default to ``body_mode="affine"``.
+    - Explicit ``--body-mode hadamard`` / ``{"body_mode": "hadamard"}`` on
+      ``<8``-bit BF16/FP16 ``mlx_lm`` families stays available as an opt-in with
+      a clear note that native Metal kernels for rotated ``mlx_lm`` modules
+      arrive in 3.0.1.
+    """
+    from mtplx.commands.forge_qwen4_exp import (
+        NAMED_RECIPES,
+        Qwen4ForgeError,
+        resolve_body_mode as resolve_qwen4_body_mode,
+    )
+
+    resolved = dict(recipe)
+    if cli_dtype:
+        resolved["body_dtype"] = str(cli_dtype)
+    resolved_dtype = _body_dtype(resolved)
+
+    raw_cli_mode = (
+        str(cli_body_mode).strip().lower()
+        if cli_body_mode is not None and str(cli_body_mode).strip()
+        else None
+    )
+    if raw_cli_mode is not None and raw_cli_mode not in _VALID_BODY_MODES:
+        raise ForgeError(
+            f"--body-mode must be auto, hadamard, or affine, got {cli_body_mode!r}",
+            code=2,
+        )
+
+    raw_recipe_mode = str(resolved.get("body_mode") or "").strip().lower()
+    if raw_recipe_mode and raw_recipe_mode not in _VALID_BODY_MODES:
+        # Preserve dedicated lane validation errors for unknown modes like mxfp4.
+        requested_mode: str | None = raw_recipe_mode
+    elif raw_cli_mode == "auto":
+        requested_mode = None
+    elif raw_cli_mode is not None:
+        requested_mode = raw_cli_mode
+    elif raw_recipe_mode in ("", "auto"):
+        requested_mode = None
+    else:
+        requested_mode = raw_recipe_mode
+
+    raw_bits = resolved.get("body_bits")
+    body_bits = int(4 if raw_bits is None else raw_bits)
+    resolved["body_bits"] = body_bits
+
+    source_format = str(probe.get("source_format") or SOURCE_UNKNOWN)
+    recommended_backend = str(probe.get("recommended_backend") or "")
+    mirrored_mlx = bool(
+        source_format in {SOURCE_MLX_AFFINE, SOURCE_MLX_AFFINE_WITH_MTP}
+        or probe.get("already_mtplx")
+    )
+    is_prequantized = mirrored_mlx or source_format in {
+        SOURCE_AUTOAWQ,
+        SOURCE_COMPRESSED_TENSORS_AWQ,
+        SOURCE_COMPRESSED_TENSORS_NVFP4,
+    }
+    is_qwen4_exp_fresh = (
+        not is_prequantized
+        and source_format in {SOURCE_BF16_NATIVE, SOURCE_HF_SAFETENSORS}
+        and recommended_backend == "qwen4_exp"
+    )
+
+    if resolved.get("body_group_size") is not None:
+        body_group_size = int(resolved["body_group_size"])
+    elif is_qwen4_exp_fresh:
+        body_group_size = 32 if body_bits < 8 else 64
+    else:
+        body_group_size = 64
+    resolved["body_group_size"] = body_group_size
+
+    preset_name = resolved.get("name")
+    from_named_preset = isinstance(preset_name, str) and preset_name in NAMED_RECIPES
+    if raw_cli_mode in ("hadamard", "affine"):
+        body_mode_source = "explicit"
+    elif requested_mode is None or (
+        from_named_preset
+        and str(NAMED_RECIPES[preset_name].get("body_mode") or "") == requested_mode
+    ):
+        body_mode_source = "default"
+    else:
+        body_mode_source = "explicit"
+
+    native_metal_path = True
+    if mirrored_mlx:
+        lane = "mirror_mlx"
+    elif recommended_backend == "inkling2_loop":
+        lane = "inkling2_loop"
+    elif is_qwen4_exp_fresh:
+        lane = "qwen4_exp"
+    elif source_format in {SOURCE_AUTOAWQ, SOURCE_COMPRESSED_TENSORS_AWQ}:
+        lane = "compressed_tensors_awq"
+    elif source_format == SOURCE_COMPRESSED_TENSORS_NVFP4:
+        lane = "compressed_tensors_nvfp4"
+    else:
+        lane = "mlx_lm"
+
+    if is_qwen4_exp_fresh:
+        probe_recipe = {
+            **resolved,
+            "body_mode": requested_mode if requested_mode is not None else "auto",
+        }
+        try:
+            body_mode = resolve_qwen4_body_mode(
+                probe_recipe, body_bits=body_bits, body_group=body_group_size
+            )
+        except Qwen4ForgeError as exc:
+            raise ForgeError(str(exc), code=2) from exc
+        if body_mode == "hadamard":
+            routed_quant_mode = "lut4_lm"
+            note = (
+                "Hadamard rotation (lut4_lm H32_in) is active with native Metal NAX and SIMD kernels."
+            )
+        else:
+            routed_quant_mode = "affine"
+            note = (
+                "Standard affine quantization is the default for 8-bit recipes."
+                if body_bits >= 8
+                else "Standard affine quantization selected."
+            )
+    elif is_prequantized:
+        if requested_mode == "hadamard":
+            raise ForgeError(
+                "Hadamard rotation (--body-mode hadamard) requires an unquantized BF16/FP16 source; "
+                f"pre-quantized source ({source_format}) uses affine.",
+                code=2,
+            )
+        body_mode = requested_mode or "affine"
+        routed_quant_mode = body_mode
+        note = f"Standard affine quantization is the default for pre-quantized sources ({source_format})."
+    else:
+        if requested_mode is None:
+            body_mode = "affine"
+            routed_quant_mode = "affine"
+            note = (
+                "Standard affine quantization is the default for 8-bit recipes."
+                if body_bits >= 8
+                else (
+                    "Standard affine quantization is the default for mlx_lm families "
+                    "(native Metal kernels for rotated mlx_lm modules arrive in 3.0.1; "
+                    "pass --body-mode hadamard to opt in)."
+                )
+            )
+        elif requested_mode == "hadamard":
+            if body_bits >= 8:
+                raise ForgeError(
+                    f"Hadamard rotation applies to <8-bit builds only, got {body_bits}-bit; "
+                    "use --body-mode affine for 8-bit recipes.",
+                    code=2,
+                )
+            body_mode = "hadamard"
+            routed_quant_mode = "hadamard"
+            lane = "mlx_lm_mixed"
+            native_metal_path = False
+            note = (
+                "Explicit Hadamard opt-in on mlx_lm family; native Metal kernels for rotated "
+                "mlx_lm modules arrive in 3.0.1."
+            )
+        else:
+            body_mode = requested_mode
+            routed_quant_mode = body_mode
+            note = "Standard affine quantization selected."
+
+    if lane == "mlx_lm" and resolved.get("module_overrides"):
+        lane = "mlx_lm_mixed"
+
+    resolved["body_mode"] = body_mode
+    plan_meta = {
+        "source_format": source_format,
+        "recommended_backend": recommended_backend or None,
+        "lane": lane,
+        "body_mode": body_mode,
+        "body_mode_source": body_mode_source,
+        "routed_quant_mode": routed_quant_mode,
+        "native_metal_path": native_metal_path,
+        "body_bits": body_bits,
+        "body_group_size": body_group_size,
+        "body_dtype": resolved_dtype,
+        "note": note,
+    }
+    return resolved, plan_meta
+
+
+def _format_dry_run_plan(plan: dict[str, Any]) -> str:
+    backend = plan.get("recommended_backend") or "mlx_lm"
+    lines = [
+        "Forge build plan (dry run):",
+        f"  Source:       {plan['hf_repo']} ({plan['source_format']}, backend={backend})",
+        f"  Lane:         {plan['lane']}",
+        (
+            f"  Body mode:    {plan['body_mode']} "
+            f"({plan['body_mode_source']}, routed={plan['routed_quant_mode']})"
+        ),
+        (
+            f"  Quantization: {plan['body_bits']}-bit, group size {plan['body_group_size']}, "
+            f"dtype {plan['body_dtype']}"
+        ),
+    ]
+    if plan.get("branded_name"):
+        lines.append(f"  Branded name: {plan['branded_name']}")
+    if plan.get("note"):
+        lines.append(f"  Note:         {plan['note']}")
+    return "\n".join(lines)
+
+
+def _cmd_build(args: Any, *, model_root: str | Path | None = None) -> int:
+    from mtplx.commands.forge_qwen4_exp import QUALITY_RECIPES, Qwen4ForgeError, recipe_params
+
+    dry_run = bool(getattr(args, "dry_run", False))
+    recipe = _read_recipe(getattr(args, "recipe", None) or "{}")
     if getattr(args, "dtype", None):
         recipe["body_dtype"] = str(args.dtype)
+    cli_body_mode = getattr(args, "body_mode", None)
+    if cli_body_mode is not None and str(cli_body_mode).strip().lower() not in _VALID_BODY_MODES:
+        raise ForgeError(
+            f"--body-mode must be auto, hadamard, or affine, got {cli_body_mode!r}",
+            code=2,
+        )
+    if cli_body_mode in ("hadamard", "affine"):
+        recipe["body_mode"] = str(cli_body_mode)
     resolved_body_dtype = _body_dtype(recipe)  # validate early, before any download starts
     _guard_degraded_mtp(recipe, allow=bool(getattr(args, "allow_degraded_mtp", False)))
     quality = recipe.get("name") in QUALITY_RECIPES
@@ -1230,16 +1459,26 @@ def _cmd_build(args: Any, *, model_root: str | Path | None = None) -> int:
     if verification not in ("full-load", "streaming"):
         raise ForgeError(f"Unknown verification mode: {verification}", code=2)
     if quality:
-        recipe_params(recipe)  # fail incompatible named recipes before touching output
+        try:
+            recipe_params(recipe)  # fail incompatible named recipes before touching output
+        except Qwen4ForgeError as exc:
+            raise ForgeError(str(exc), code=2) from exc
     elif verification == "streaming":
         raise ForgeError("--verification streaming currently requires an Optimized Quality recipe", code=2)
-    run = _run_dir(args.out, args.run_id)
-    branded_name = _sanitize_branded_name(args.branded_name)
-    if not branded_name:
-        raise ForgeError("--branded-name cannot be empty", code=2)
-    resolved_model_root = _default_model_root(model_root)
 
-    _write_download(run, bytes_on_disk=0, label="starting", finished=False)
+    raw_branded = getattr(args, "branded_name", None)
+    branded_name = _sanitize_branded_name(raw_branded) if raw_branded else ""
+    if not dry_run:
+        if not getattr(args, "out", None) or not getattr(args, "run_id", None):
+            raise ForgeError("--out and --run-id are required unless --dry-run is set", code=2)
+        if not branded_name:
+            raise ForgeError("--branded-name cannot be empty", code=2)
+        run = _run_dir(args.out, args.run_id)
+        resolved_model_root = _default_model_root(model_root)
+        _write_download(run, bytes_on_disk=0, label="starting", finished=False)
+    else:
+        run = None
+        resolved_model_root = _default_model_root(model_root)
 
     probe = probe_source(args.repo)
     if not probe.get("forgeable"):
@@ -1248,6 +1487,43 @@ def _cmd_build(args: Any, *, model_root: str | Path | None = None) -> int:
         if diagnostic and diagnostic not in message:
             message = f"{message} ({diagnostic})"
         raise ForgeError(message)
+
+    recipe, plan_meta = resolve_forge_recipe(
+        recipe,
+        probe=probe,
+        cli_body_mode=cli_body_mode,
+        cli_dtype=getattr(args, "dtype", None),
+    )
+    resolved_body_dtype = str(plan_meta["body_dtype"])
+    if quality:
+        if (
+            probe.get("source_format") not in {SOURCE_BF16_NATIVE, SOURCE_HF_SAFETENSORS}
+            or probe.get("recommended_backend") != "qwen4_exp"
+        ):
+            raise ForgeError(
+                "The Quality preset requires an original BF16 qwen4_exp source; a quantized pack cannot be upgraded",
+                code=2,
+            )
+        recipe_params(recipe)
+
+    if dry_run:
+        plan_payload = {
+            "dry_run": True,
+            "source": str(args.repo),
+            "hf_repo": str(probe.get("hf_repo") or args.repo),
+            "architecture_id": probe.get("architecture_id"),
+            "verification": verification,
+            "branded_name": branded_name or None,
+            **plan_meta,
+            "recipe": recipe,
+        }
+        if bool(getattr(args, "json", False)):
+            _json_out(plan_payload)
+        else:
+            print(_format_dry_run_plan(plan_payload))
+        return 0
+
+    assert run is not None
     if _cancel_requested(args.run_id):
         raise ForgeError("forge cancelled", code=130)
 
@@ -1278,6 +1554,10 @@ def _cmd_build(args: Any, *, model_root: str | Path | None = None) -> int:
     )
     source_format = str(probe.get("source_format") or SOURCE_UNKNOWN)
     _err(f"[forge] source format: {source_format}")
+    _err(
+        f"[forge] body mode: {plan_meta['body_mode']} ({plan_meta['body_mode_source']}, "
+        f"{plan_meta['body_bits']}-bit g{plan_meta['body_group_size']}, {resolved_body_dtype})"
+    )
     mirrored_mlx = bool(
         source_format in {SOURCE_MLX_AFFINE, SOURCE_MLX_AFFINE_WITH_MTP}
         or probe.get("already_mtplx")
@@ -1300,7 +1580,7 @@ def _cmd_build(args: Any, *, model_root: str | Path | None = None) -> int:
             code=2,
         )
     elif (
-        source_format == SOURCE_BF16_NATIVE
+        source_format in {SOURCE_BF16_NATIVE, SOURCE_HF_SAFETENSORS}
         and str(probe.get("recommended_backend") or "") == "qwen4_exp"
     ):
         # Flash-Next / Qwen4: the pinned mlx-lm has no qwen4_exp, and the family needs
@@ -1308,7 +1588,10 @@ def _cmd_build(args: Any, *, model_root: str | Path | None = None) -> int:
         # as a 95 GiB parameter (#390). MTPLX's own backend does the body.
         from mtplx.commands.forge_qwen4_exp import Qwen4ForgeError, run_lane
 
-        _err("[forge] converting with the MTPLX qwen4_exp lane (n-gram sidecar + streamed body + MTP head)")
+        _err(
+            "[forge] converting with the MTPLX qwen4_exp lane "
+            f"(n-gram sidecar + streamed {plan_meta['body_mode']} body + MTP head)"
+        )
 
         def _lane_progress(name: str, progress: float, label: str, finished: bool) -> None:
             _write_progress(run, name, progress=progress, label=label, finished=finished)
@@ -1801,10 +2084,10 @@ def _convert_with_mlx_lm(
     destination.parent.mkdir(parents=True, exist_ok=True)
     _write_progress(run, "convert", progress=0.05, label="to_mlx", finished=False)
     renamed = _renamed_plain_trunk(source)
-    if recipe.get("module_overrides") or renamed:
-        # Our own driver: the only one that takes per-module precision, and
-        # the only one that can name the module of a trunk published under a
-        # model_type mlx-lm has not heard of.
+    wants_hadamard = str(recipe.get("body_mode") or "affine").strip().lower() == "hadamard"
+    if recipe.get("module_overrides") or renamed or wants_hadamard:
+        # Our own driver handles per-module overrides, renamed trunks, and
+        # explicit opt-in Hadamard rotation on mlx_lm families.
         command = _mixed_convert_command(
             source,
             destination,
@@ -1813,7 +2096,12 @@ def _convert_with_mlx_lm(
         )
         if renamed:
             _err(f"[forge] the source's model_type is new; its contents are a {renamed} trunk, converted as one")
-        if recipe.get("module_overrides"):
+        if wants_hadamard:
+            _err(
+                "[forge] converting with explicit Hadamard rotation opt-in "
+                "(native Metal kernels for rotated mlx_lm modules arrive in 3.0.1)"
+            )
+        elif recipe.get("module_overrides"):
             _err("[forge] converting with mlx-lm (mixed-precision module overrides)")
         else:
             _err("[forge] converting with mlx-lm")
@@ -1887,9 +2175,9 @@ def _mixed_convert_command(
     # module_overrides quantize per-module via a custom predicate, which only
     # the in-process mlx-lm API supports; BF16-native sources only, because
     # packed sources dequantize through dedicated lanes with their own params.
-    if source_format != SOURCE_BF16_NATIVE:
+    if source_format not in {SOURCE_BF16_NATIVE, SOURCE_HF_SAFETENSORS}:
         raise ForgeError(
-            "recipe module_overrides require a BF16/native source, got "
+            "recipe module_overrides / hadamard require a BF16/native source, got "
             f"{source_format}",
             code=2,
         )

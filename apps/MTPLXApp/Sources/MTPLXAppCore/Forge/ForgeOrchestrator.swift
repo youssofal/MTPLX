@@ -237,7 +237,12 @@ public final class ForgeOrchestrator: ObservableObject {
         // source, or restored from an older session, is moved onto a format
         // this source's engine kernels serve.
         let offered = ForgeRecipe.bodyFormats(forSource: probe.hfRepo, modelType: probe.modelType)
-        let recipe = state.recipe.constrained(to: offered)
+        let recipe = state.recipe.constrained(
+            to: offered,
+            sourceFormat: probe.sourceFormat,
+            sourceRepo: probe.hfRepo,
+            modelType: probe.modelType
+        )
         if recipe != state.recipe {
             state.updateRecipe(recipe)
         }

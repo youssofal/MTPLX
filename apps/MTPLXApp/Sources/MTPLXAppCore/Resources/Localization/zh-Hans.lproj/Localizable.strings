@@ -2073,3 +2073,11 @@
 "Pins fans at full speed and requests High Power Mode on AC and battery. macOS still manages GPU clocks and thermal limits." = "将风扇固定在全速，并在外接电源与电池供电下请求高功率模式。GPU 频率与散热限制仍由 macOS 管理。";
 "Pins fans at full speed and requests High Power Mode on AC and battery. Works the same on Default and S-Mode. macOS still manages GPU clocks. Applies when MTPLX restarts." = "将风扇固定在全速，并在外接电源与电池供电下请求高功率模式。在默认模式和 S-Mode 下行为相同。GPU 频率仍由 macOS 管理。重启 MTPLX 后生效。";
 "High Power Mode is off: turn it on in System Settings > Battery." = "高功率模式已关闭：请在“系统设置”>“电池”中开启。";
+"Hadamard" = "Hadamard";
+"Affine" = "仿射";
+"Quantization" = "量化方式";
+"Pre-quantized sources keep standard affine weights." = "预量化源保持标准仿射权重。";
+"8-bit builds use standard affine quantization. Hadamard rotation applies to 4-bit builds only." = "8 位构建使用标准仿射量化。Hadamard 旋转仅适用于 4 位构建。";
+"Hadamard rotation spreads weight outliers before 4-bit quantization for better accuracy at full native Metal speed." = "Hadamard 旋转在 4 位量化前分散权重异常值，在原生 Metal 全速下提供更高精度。";
+"Affine is the default for this model. Native Metal kernels for rotated non-Qwen4 models arrive in 3.0.1." = "此模型默认使用仿射量化。非 Qwen4 旋转模型的原生 Metal 内核将在 3.0.1 中推出。";
+"%lld-bit %@, group size %lld" = "%lld 位 %@，分组大小 %lld";

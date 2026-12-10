@@ -2073,3 +2073,11 @@
 "Pins fans at full speed and requests High Power Mode on AC and battery. macOS still manages GPU clocks and thermal limits." = "पंखे पूरी गति पर रखता है और AC तथा बैटरी दोनों पर हाई पावर मोड का अनुरोध करता है। GPU क्लॉक और थर्मल सीमाएँ अभी भी macOS नियंत्रित करता है।";
 "Pins fans at full speed and requests High Power Mode on AC and battery. Works the same on Default and S-Mode. macOS still manages GPU clocks. Applies when MTPLX restarts." = "पंखे पूरी गति पर रखता है और AC तथा बैटरी दोनों पर हाई पावर मोड का अनुरोध करता है। डिफ़ॉल्ट और S-मोड दोनों में समान रूप से काम करता है। GPU क्लॉक अभी भी macOS नियंत्रित करता है। MTPLX के रीस्टार्ट पर लागू होता है।";
 "High Power Mode is off: turn it on in System Settings > Battery." = "हाई पावर मोड बंद है: इसे System Settings > Battery में चालू करें।";
+"Hadamard" = "हैडामार्ड";
+"Affine" = "अफाइन";
+"Quantization" = "क्वांटाइजेशन";
+"Pre-quantized sources keep standard affine weights." = "पहले से क्वांटाइज्ड स्रोत मानक अफाइन वेट रखते हैं।";
+"8-bit builds use standard affine quantization. Hadamard rotation applies to 4-bit builds only." = "8-बिट बिल्ड मानक अफाइन क्वांटाइजेशन का उपयोग करते हैं। हैडामार्ड रोटेशन केवल 4-बिट बिल्ड पर लागू होता है।";
+"Hadamard rotation spreads weight outliers before 4-bit quantization for better accuracy at full native Metal speed." = "हैडामार्ड रोटेशन 4-बिट क्वांटाइजेशन से पहले वेट आउटलायर को फैलाता है ताकि पूरी नेटिव Metal गति पर बेहतर सटीकता मिले।";
+"Affine is the default for this model. Native Metal kernels for rotated non-Qwen4 models arrive in 3.0.1." = "इस मॉडल के लिए अफाइन डिफ़ॉल्ट है। रोटेटेड गैर-Qwen4 मॉडल के लिए नेटिव Metal कर्नेल 3.0.1 में आएंगे।";
+"%lld-bit %@, group size %lld" = "%lld-बिट %@, ग्रुप आकार %lld";

@@ -92,7 +92,8 @@ public struct ForgeRecipe: Equatable, Sendable, Codable {
         case requantize = "requantize"
     }
 
-    public enum QuantMode: String, Equatable, Sendable, Codable {
+    public enum QuantMode: String, CaseIterable, Equatable, Sendable, Codable {
+        case hadamard
         case affine
     }
 
@@ -213,30 +214,97 @@ public struct ForgeRecipe: Equatable, Sendable, Codable {
         BodyFormat(bits: 8, groupSize: 64),
     ]
 
+    /// True when `repo` / `modelType` identifies a Qwen 4 MoE or Flash-Next
+    /// (`qwen4_exp`) trunk whose routed experts run natively on Metal with
+    /// 4-bit Hadamard `lut4_lm` kernels.
+    public static func isQwen4ExpSource(repo: String, modelType: String? = nil) -> Bool {
+        let family = Qwen4Family.family(forHint: modelType ?? "") ?? Qwen4Family.family(forHint: repo)
+        return family == Qwen4Family.moe || family == Qwen4Family.flashNext
+    }
+
+    /// True when `format` is an unquantized BF16/FP16 source that Forge quantizes fresh.
+    public static func isFreshFloatSource(_ format: ForgeSourceFormat) -> Bool {
+        switch format {
+        case .bf16Native, .hfSafetensors, .unknown:
+            return true
+        case .mlxAffine, .mlxAffineWithMtp, .compressedTensorsAwq, .compressedTensorsNvfp4:
+            return false
+        }
+    }
+
+    /// True when Hadamard rotation is the native zero-fallback default for this source and width.
+    public static func supportsDefaultHadamard(
+        format: ForgeSourceFormat,
+        sourceRepo: String,
+        modelType: String? = nil,
+        bodyBits: Int = 4
+    ) -> Bool {
+        bodyBits < 8 && isFreshFloatSource(format) && isQwen4ExpSource(repo: sourceRepo, modelType: modelType)
+    }
+
+    /// Source-aware default matching the CLI planner (Law 2 3-surface parity):
+    /// 4-bit g32 Hadamard (`lut4_lm`) for fresh BF16/FP16 `qwen4_exp` sources;
+    /// standard affine for 8-bit, pre-quantized, and `mlx_lm` sources.
+    public static func defaultFor(
+        format: ForgeSourceFormat,
+        sourceRepo: String,
+        modelType: String? = nil
+    ) -> ForgeRecipe {
+        if supportsDefaultHadamard(
+            format: format,
+            sourceRepo: sourceRepo,
+            modelType: modelType,
+            bodyBits: 4
+        ) {
+            return ForgeRecipe(
+                bodyBits: 4,
+                bodyGroupSize: 32,
+                bodyMode: .hadamard,
+                mtpPolicy: .keepBf16
+            )
+        }
+        return defaultFor(format: format)
+    }
+
     /// The body formats to offer for a source: the natively served ones for
     /// a Qwen 4 mixture-of-experts model, told from the repo's name or the
     /// `model_type` its config states, and every format otherwise.
     public static func bodyFormats(forSource repo: String, modelType: String? = nil) -> [BodyFormat] {
-        let family = Qwen4Family.family(forHint: modelType ?? "") ?? Qwen4Family.family(forHint: repo)
-        return family == Qwen4Family.moe || family == Qwen4Family.flashNext
+        return isQwen4ExpSource(repo: repo, modelType: modelType)
             ? qwen4MoEBodyFormats
             : allBodyFormats
     }
 
     /// This recipe, moved onto one of `formats` when it is not one: the
     /// same width at an offered group size, else another width, group 64
-    /// first in both cases. A recipe that is already offered is returned
-    /// as is.
-    public func constrained(to formats: [BodyFormat]) -> ForgeRecipe {
-        guard let first = formats.first,
-              !formats.contains(BodyFormat(bits: bodyBits, groupSize: bodyGroupSize))
-        else { return self }
-        let sameWidth = formats.filter { $0.bits == bodyBits }
-        let target = sameWidth.first { $0.groupSize == 64 } ?? sameWidth.first
-            ?? formats.first { $0.groupSize == 64 } ?? first
+    /// first in both cases. Also enforces body-mode validity (8-bit and
+    /// pre-quantized sources always stay `.affine`).
+    public func constrained(
+        to formats: [BodyFormat],
+        sourceFormat: ForgeSourceFormat? = nil,
+        sourceRepo: String? = nil,
+        modelType: String? = nil
+    ) -> ForgeRecipe {
         var moved = self
-        moved.bodyBits = target.bits
-        moved.bodyGroupSize = target.groupSize
+        if let first = formats.first,
+           !formats.contains(BodyFormat(bits: moved.bodyBits, groupSize: moved.bodyGroupSize))
+        {
+            let sameWidth = formats.filter { $0.bits == moved.bodyBits }
+            let target = sameWidth.first { $0.groupSize == 64 } ?? sameWidth.first
+                ?? formats.first { $0.groupSize == 64 } ?? first
+            moved.bodyBits = target.bits
+            moved.bodyGroupSize = target.groupSize
+        }
+        if moved.bodyBits >= 8 {
+            moved.bodyMode = .affine
+        } else if let sourceFormat, !Self.isFreshFloatSource(sourceFormat) {
+            moved.bodyMode = .affine
+        } else if let sourceRepo,
+                  Self.isQwen4ExpSource(repo: sourceRepo, modelType: modelType),
+                  moved.bodyBits != 4
+        {
+            moved.bodyMode = .affine
+        }
         return moved
     }
 }
@@ -657,10 +725,14 @@ public struct ForgeFeatureState: Equatable, Sendable {
 
     public mutating func recordProbe(_ probe: ForgeSourceProbe) {
         sourceProbe = probe
-        // Default the recipe to whatever the source format suggests
-        // and the brand name to the locked MTPLX suffix. Both can be
-        // overridden before build starts in PlanStage.
-        recipe = ForgeRecipe.defaultFor(format: probe.sourceFormat)
+        // Default the recipe to whatever the source format and family suggest
+        // (4-bit g32 Hadamard for fresh BF16/FP16 qwen4_exp, affine otherwise)
+        // and the brand name to the locked MTPLX suffix.
+        recipe = ForgeRecipe.defaultFor(
+            format: probe.sourceFormat,
+            sourceRepo: probe.hfRepo,
+            modelType: probe.modelType
+        )
         brand = ForgeBrandInfo(
             role: .speed,
             customRoleLabel: "",
