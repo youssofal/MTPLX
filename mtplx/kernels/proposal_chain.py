@@ -114,7 +114,9 @@ def run(rt, plan, hidden, token, cache, uniforms, positions, variant):
     entry, head, project, compact, capture, origin = bound
     if compact != (plan.head is not None) or (compact and (not capture or plan.head is not head)):
         return decline("the selected reader uses a separate head")
-    if plan.rows != project.weight.shape[0] or plan.ids_mx.shape != (plan.rows,):
+    desc = draft_step._project_descriptor(project)
+    out_rows = desc[1] if desc is not None else int(project.weight.shape[0])
+    if plan.rows != out_rows or plan.ids_mx.shape != (plan.rows,):
         return decline("the compact projection and reader have different domains")
     if compact and head._prescatter_last is not None:
         return decline("a previous draft still owns its compact row")

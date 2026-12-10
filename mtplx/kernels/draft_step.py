@@ -210,6 +210,29 @@ def cohort_forward(runtime):
     return forward
 
 
+def _project_descriptor(project):
+    """Return ``(quantized_module, out_rows, leaves)`` for supported draft heads."""
+    if type(project) is nn.QuantizedLinear:
+        return (
+            project,
+            int(project.weight.shape[0]),
+            (project.weight, project.scales, getattr(project, "biases", None)),
+        )
+    from .ranked_draft_read import _RankedDraftHead
+
+    if (
+        type(project) is _RankedDraftHead
+        and type(project.projection) in (nn.QuantizedLinear, nn.QuantizedEmbedding)
+    ):
+        src = project.projection
+        return (
+            src,
+            int(project.ids.size),
+            (src.weight, src.scales, getattr(src, "biases", None), project.ids),
+        )
+    return None
+
+
 class Step:
     """The loaded draft layer's exact programs and their first-use results."""
 
@@ -223,7 +246,9 @@ class Step:
         self.table = tables.gate(geometry[0], tables.EAGER)
 
     def qualification(self, cut, head, project, contract):
-        leaves = (head, project.weight, project.scales, project.biases, getattr(head, "_ids", None))
+        desc = _project_descriptor(project)
+        proj_leaves = desc[2] if desc is not None else (project.weight, project.scales, project.biases)
+        leaves = (head, *proj_leaves, getattr(head, "_ids", None))
         key = (cut, tuple(id(leaf) for leaf in leaves), contract, self.component_settings())
         if key not in self.head_checks:
             self.head_checks[key] = (leaves, {})
@@ -305,10 +330,14 @@ class Step:
         if not match:
             return None, why
         project = head.head if compact else head
+        desc = _project_descriptor(project)
+        src = desc[0] if desc is not None else project
+        out_rows = desc[1] if desc is not None else int(src.weight.shape[0])
         shape = [str(inputs[0].dtype), list(self.geometry[1:]), self.text.mtp.layers[0].self_attn.num_attention_heads,
                  category, order, variant, capture, self.component_settings(),
-                 position_offset is not None, list(project.weight.shape),
-                 project.bits, project.group_size, str(project.mode)]
+                 position_offset is not None, type(project).__name__,
+                 [out_rows, *src.weight.shape[1:]],
+                 src.bits, src.group_size, str(src.mode)]
         # exact_draft_step replaces eager Python dispatch with a single-CB
         # ReplaySite execution. Racing two single-CB recordings in gpu_minima
         # with a 5% GPU-only win margin falsely rejects exact native replay as
@@ -394,7 +423,7 @@ class Step:
         head = getattr(self.text, "_mtplx_draft_lm_head", None)
         compact = callable(getattr(head, "expand_logits", None))
         project = head.head if compact else head
-        if type(project) is not nn.QuantizedLinear:
+        if _project_descriptor(project) is None:
             return decline("draft projection uses a separate head implementation")
         capture = bool(compact and head._prescatter_capture)
         return entry, head, project, compact, capture, origin
@@ -423,7 +452,9 @@ class Step:
                                table=self.table, project=project)
             category = dense_attention_class(extent)
             def qualify_class():
-                if not _room_for(4 * (entry.keys.nbytes + entry.values.nbytes) + 4 * project.weight.shape[0] * hidden.dtype.size):
+                desc = _project_descriptor(project)
+                out_rows = desc[1] if desc is not None else int(project.weight.shape[0])
+                if not _room_for(4 * (entry.keys.nbytes + entry.values.nbytes) + 4 * out_rows * hidden.dtype.size):
                     return None, Incomplete("memory admission for the private draft histories")
                 return self._qualify(rt, inputs, entry, head, compact, capture, spec, position_offset, fn, checks, category)
             allowed, reason = check_once(checks, category, qualify_class)

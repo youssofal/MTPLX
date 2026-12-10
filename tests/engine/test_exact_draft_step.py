@@ -145,3 +145,46 @@ def test_sampled_chain_replays_changed_draws_and_preserves_the_committed_prefix(
         right.trim(i % 3)
     site = draft_site(rt)
     assert any(e.native_runs for e in site._entries.values()), (site.counters, [(e.state, e.refused, e.detail) for e in site._entries.values()])
+
+
+def test_draft_site_pins_activation_tables_and_settles_seed_const_and_ranked_head(tmp_path, monkeypatch):
+    """Fix B regression: qwen35.draft pins expert_block activation/gate tables,
+    enables settle_copies (preventing seed-vs-const refusals), and accepts
+    indexed_source _RankedDraftHead (both QuantizedLinear and QuantizedEmbedding)."""
+    from mtplx import draft_program
+    from mtplx.engine import sites
+    from mtplx.kernels import proposal_chain, ranked_draft_read
+    from mtplx.kernels.expert_block import tables
+
+    act_bf16 = tables.activation(mx.bfloat16)
+    assert any(arr is act_bf16 for arr in tables.cached_tables())
+    assert any(arr is act_bf16 for arr in sites.persistent_operands())
+
+    _, rt = make_runtime(tmp_path, mx.bfloat16)
+    pins = draft_program._pins(rt)
+    assert any(arr is act_bf16 for arr in pins)
+    site = draft_site(rt)
+    assert site._settle_copies is True
+
+    # _project_descriptor accepts _RankedDraftHead over both QuantizedLinear and QuantizedEmbedding.
+    emb = nn.Embedding(256, 512)
+    emb.set_dtype(mx.bfloat16)
+    qemb = nn.QuantizedEmbedding.from_embedding(emb, group_size=64, bits=4)
+    mx.eval(qemb.weight, qemb.scales, qemb.biases)
+    ids = mx.arange(0, 128, dtype=mx.int32)
+    monkeypatch.setenv(launch_cuts.ENV, "a,+ranked_draft_read,+exact_draft_step,+exact_proposal_chain")
+    ranked = ranked_draft_read.bind(qemb, ids)
+    assert ranked is not None
+    desc = draft_step._project_descriptor(ranked)
+    assert desc is not None
+    src, out_rows, leaves = desc
+    assert src is qemb
+    assert out_rows == 128
+    assert any(arr is ids for arr in leaves)
+
+    wrapped = _full_vocab_head(ranked, ids, 256)
+    rt.model.language_model._mtplx_draft_lm_head = wrapped
+    pins2 = draft_program._pins(rt)
+    assert any(arr is ids for arr in pins2)
+    assert any(arr is qemb.weight for arr in pins2)
+    assert proposal_chain.CUT == "exact_proposal_chain"

@@ -47,13 +47,27 @@ def _stock_gate(logit: mx.array, value: mx.array) -> mx.array:
     return mx.sigmoid(logit) * value
 
 
+_CACHED: dict[int, mx.array] = {}
+
+
+def _remember(table: mx.array) -> mx.array:
+    _CACHED[id(table)] = table
+    return table
+
+
+def cached_tables() -> list[mx.array]:
+    """Return already-built activation/gate lookup tables without creating new ones."""
+
+    return list(_CACHED.values())
+
+
 @lru_cache(maxsize=None)
 def activation(dtype) -> mx.array:
     """``silu(gate)`` as the expert activation computes it, at every input of ``dtype``."""
 
     table = _stock_activation(_values(dtype), mx.ones((1 << 16,), dtype=dtype))
     mx.eval(table)
-    return table
+    return _remember(table)
 
 
 @lru_cache(maxsize=None)
@@ -61,7 +75,7 @@ def gate(dtype, context: str) -> mx.array:
     """``sigmoid(logit)`` as ``context`` lowers the shared expert's gate, at every input."""
 
     table = run(context, _stock_gate, _values(dtype), mx.ones((1 << 16,), dtype=dtype))
-    return table
+    return _remember(table)
 
 
 def _differs(want: mx.array, got: mx.array) -> bool:
@@ -91,4 +105,4 @@ def check(dtype) -> Optional[str]:
     return None
 
 
-__all__ = ["COMPILED", "CONTEXTS", "EAGER", "activation", "check", "gate", "run"]
+__all__ = ["COMPILED", "CONTEXTS", "EAGER", "activation", "cached_tables", "check", "gate", "run"]

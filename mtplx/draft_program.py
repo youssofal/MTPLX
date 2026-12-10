@@ -276,26 +276,58 @@ def _output_name(index: int) -> str:
 
 
 def _pins(rt: Any) -> list:
-    """What the draft step binds and nothing writes: the model's weights and
+    """What the draft step binds and nothing writes: the model's weights,
     the draft output head's (``text._mtplx_draft_lm_head``, a name the model's
     parameter list skips, so ``sites_qwen4.model_arrays`` alone leaves it out
-    and a recording would hold its bytes as a constant)."""
+    and a recording would hold its bytes as a constant), and shared dense/draft
+    lookup tables so cross-site pinning never turns a const slot into a pinned
+    slot between recordings."""
 
     from mlx.utils import tree_flatten
 
-    from .engine import sites_qwen4
+    from .engine import sites_qwen35, sites_qwen4
+    from .kernels.expert_block import tables as _eb_tables
     from .mtp_patch import _text_model
 
     if rt is None:
         return []
     arrays = list(sites_qwen4.model_arrays(rt))
     seen = {id(array) for array in arrays}
-    head = getattr(_text_model(rt.model), "_mtplx_draft_lm_head", None)
-    if head is not None and hasattr(head, "parameters"):
-        for _name, value in tree_flatten(head.parameters()):
-            if hasattr(value, "nbytes") and id(value) not in seen:
-                seen.add(id(value))
-                arrays.append(value)
+
+    def _add(value: Any) -> None:
+        if hasattr(value, "nbytes") and id(value) not in seen:
+            seen.add(id(value))
+            arrays.append(value)
+
+    text = _text_model(rt.model)
+    head = getattr(text, "_mtplx_draft_lm_head", None)
+    if head is not None:
+        if hasattr(head, "parameters"):
+            for _name, value in tree_flatten(head.parameters()):
+                _add(value)
+        _add(getattr(head, "_ids", None))
+        inner_head = getattr(head, "head", None)
+        if inner_head is not None:
+            _add(getattr(inner_head, "ids", None))
+            proj = getattr(inner_head, "projection", None)
+            if proj is not None and hasattr(proj, "parameters"):
+                for _name, value in tree_flatten(proj.parameters()):
+                    _add(value)
+    for value in _eb_tables.cached_tables():
+        _add(value)
+    try:
+        for value in sites_qwen35.dense_lookup_tables(rt.model):
+            _add(value)
+    except Exception:  # noqa: BLE001
+        pass
+    mtp = getattr(text, "mtp", None)
+    for layer in getattr(mtp, "layers", ()) or ():
+        mlp = getattr(layer, "_mtplx_dense_mlp", None)
+        if mlp is not None and getattr(mlp, "gate", None) is not None:
+            try:
+                _add(_eb_tables.activation(mlp.gate.matrices[0].scales.dtype))
+            except Exception:  # noqa: BLE001
+                pass
     return arrays
 
 
@@ -310,7 +342,7 @@ def draft_site(rt: Any):
     site = getattr(rt, _SITE_ATTRIBUTE, None)
     if site is None:
         ref = weakref.ref(rt)
-        site = ReplaySite(DRAFT_SITE, output_names=_output_name)
+        site = ReplaySite(DRAFT_SITE, output_names=_output_name, settle_copies=True)
         site.pin_from(lambda: _pins(ref()))
         site.pin_before_each_recording(sites_qwen4.persistent_operands)
         setattr(rt, _SITE_ATTRIBUTE, site)

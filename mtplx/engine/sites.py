@@ -159,6 +159,15 @@ def persistent_operands() -> list:
             arrays.append(mixer_val)
     except Exception:  # noqa: BLE001
         pass
+    try:
+        from ..kernels.expert_block import tables as _eb_tables
+
+        for val in _eb_tables.cached_tables():
+            if hasattr(val, "nbytes") and id(val) not in seen:
+                seen.add(id(val))
+                arrays.append(val)
+    except Exception:  # noqa: BLE001
+        pass
     return arrays
 
 
