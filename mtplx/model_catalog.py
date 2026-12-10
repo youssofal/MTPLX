@@ -381,7 +381,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "coding tasks."
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed",
-        size_bytes=35_761_600_248,
+        # Promoted v6 Bare-Speed (+3dn8) exact HF repo bytes (2026-12-10):
+        # 22,916,021,582 B ex-ngram + 12,800,287,096 B ngram-table.safetensors.
+        size_bytes=35_716_308_678,
         peak_memory_gib=36.0,
         ssd_resident_memory_gib=24.0,
         gpu_pinned_memory_gib=36.0,
@@ -402,7 +404,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "4-bit dynamic quant. Great coding speeds and good quality."
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed",
-        size_bytes=36_835_336_223,
+        # Promoted v6 Optimized-Speed exact HF repo bytes (2026-12-10):
+        # 25,063,494,170 B ex-ngram + 12,800,287,096 B ngram-table.safetensors.
+        size_bytes=37_863_781_266,
         peak_memory_gib=48.0,
         ssd_resident_memory_gib=26.0,
         gpu_pinned_memory_gib=38.0,
@@ -448,7 +452,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "coding tasks. FP16 build for M1 and M2 Macs."
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed-FP16",
-        size_bytes=35_761_581_389,
+        # Promoted v6 Bare-Speed (+3dn8) FP16 exact HF repo bytes (2026-12-10):
+        # 22,916,022,198 B ex-ngram + 12,800,287,096 B ngram-table.safetensors.
+        size_bytes=35_716_309_294,
         peak_memory_gib=36.0,
         ssd_resident_memory_gib=24.0,
         gpu_pinned_memory_gib=36.0,
@@ -470,7 +476,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "FP16 build for M1 and M2 Macs."
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16",
-        size_bytes=36_835_317_079,
+        # Promoted v6 Optimized-Speed FP16 exact HF repo bytes (2026-12-10):
+        # 25,063,497,082 B ex-ngram + 12,800,287,096 B ngram-table.safetensors.
+        size_bytes=37_863_784_178,
         peak_memory_gib=48.0,
         ssd_resident_memory_gib=26.0,
         gpu_pinned_memory_gib=38.0,

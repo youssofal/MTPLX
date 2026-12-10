@@ -798,3 +798,22 @@ def test_catalog_model_matching_bare_local_qwen4_pack_and_strict_owner_checks():
         assert catalog_model_matching(third_party) is None, third_party
 
 
+def test_qwen4_35b_v6_promoted_pack_sizes_and_monotone_order():
+    ngram_bytes = 12_800_287_096
+    expected_totals = {
+        "qwen4-35b-a3b-bare-speed": 22_916_021_582 + ngram_bytes,
+        "qwen4-35b-a3b-bare-speed-fp16": 22_916_022_198 + ngram_bytes,
+        "qwen4-35b-a3b-optimized-speed": 25_063_494_170 + ngram_bytes,
+        "qwen4-35b-a3b-optimized-speed-fp16": 25_063_497_082 + ngram_bytes,
+    }
+    for model_id, expected_bytes in expected_totals.items():
+        model = catalog_model_with_id(model_id)
+        assert model is not None, model_id
+        assert model.size_bytes == expected_bytes, model_id
+    for suffix in ("", "-fp16"):
+        bare = catalog_model_with_id(f"qwen4-35b-a3b-bare-speed{suffix}")
+        opt_speed = catalog_model_with_id(f"qwen4-35b-a3b-optimized-speed{suffix}")
+        opt_qual = catalog_model_with_id(f"qwen4-35b-a3b-optimized-quality{suffix}")
+        assert bare is not None and opt_speed is not None and opt_qual is not None
+        assert bare.size_bytes < opt_speed.size_bytes < opt_qual.size_bytes
+

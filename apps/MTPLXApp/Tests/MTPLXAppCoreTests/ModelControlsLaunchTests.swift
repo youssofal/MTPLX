@@ -237,8 +237,8 @@ final class ModelControlsLaunchTests: XCTestCase {
         let fake = try makeExecutable()
         let gib: Int64 = 1_073_741_824
         let qwen4Packs: [(String, Int64)] = [
-            ("Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed", 35_761_600_248),
-            ("Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed", 36_835_336_223),
+            ("Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed", 35_716_308_678),
+            ("Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed", 37_863_781_266),
             ("Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality", 52_224_663_340),
         ]
         let flashNextPacks: [(String, Int64)] = [
