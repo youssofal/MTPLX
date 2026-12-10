@@ -239,3 +239,176 @@ def test_config_model_type_boot_sampler_is_the_family_law(tmp_path) -> None:
     for runtime in ({"sampler": family_law}, {}, {"sampler": stale}):
         (model / "mtplx_runtime.json").write_text(json.dumps(runtime))
         assert _model_declared_sampler_defaults(str(model)) == family_law, runtime
+
+
+# ----------------------------------------- Renamed / symlinked artifact controls
+
+
+def test_symlinked_and_renamed_moe_pack_resolves_controls_and_reasoning(tmp_path) -> None:
+    """Symlinked or renamed packs must never collapse to family 'unknown' or
+    reasoning.supported=False on NATIVE_CONTRACT_DESCRIPTOR."""
+    from mtplx.backends.descriptors import (
+        NATIVE_CONTRACT_DESCRIPTOR,
+        model_controls_for_descriptor,
+        reasoning_policy_for_model,
+    )
+
+    real_dir = tmp_path / "Bare-v6-QAD-3dn8-BF16"
+    real_dir.mkdir()
+    (real_dir / "mtplx_runtime.json").write_text(
+        json.dumps(
+            {
+                "arch_id": "qwen4-next",
+                "model_family": "qwen4_moe",
+                "base_trunk": "Qwen/Qwen4-35B-A3B",
+                "forge_provenance": {"source_repo": "Qwen/Qwen4-35B-A3B"},
+            }
+        )
+    )
+    (real_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen4_moe",
+                "architectures": ["Qwen4MoeForConditionalGeneration"],
+            }
+        )
+    )
+    symlink_dir = tmp_path / "Youssofal--Qwen4-35B-A3B-MTPLX-Bare-Speed"
+    symlink_dir.symlink_to(real_dir)
+
+    renamed_provenance_only = tmp_path / "my-custom-bare-v6"
+    renamed_provenance_only.mkdir()
+    (renamed_provenance_only / "mtplx_runtime.json").write_text(
+        json.dumps({"forge_provenance": {"source_repo": "Qwen/Qwen4-35B-A3B"}})
+    )
+
+    renamed_config_only = tmp_path / "my-config-only-pack"
+    renamed_config_only.mkdir()
+    (renamed_config_only / "config.json").write_text(
+        json.dumps({"text_config": {"model_type": "qwen4_moe_text"}})
+    )
+
+    for candidate in (real_dir, symlink_dir, renamed_provenance_only, renamed_config_only):
+        controls = model_controls_for_descriptor(
+            NATIVE_CONTRACT_DESCRIPTOR,
+            model_ref=str(candidate),
+        )
+        assert controls["model_family"] == "qwen4_moe", candidate
+        assert controls["reasoning"]["supported"] is True, candidate
+        assert controls["reasoning"]["parser"] == "qwen4", candidate
+        assert controls["reasoning"]["effort_levels"] == ["xhigh", "high", "low", "off"], candidate
+        codec = reasoning_policy_for_model(
+            model_ref=str(candidate),
+            descriptor=NATIVE_CONTRACT_DESCRIPTOR,
+        )
+        assert codec.supported is True
+        assert codec.parser == "qwen4"
+        assert codec.effort_levels == ("xhigh", "high", "low", "off")
+
+
+def test_renamed_preview_pack_resolves_preview_reasoning_contract(tmp_path) -> None:
+    """Renamed preview packs keep their own family and parser before MoE/dense."""
+    from mtplx.backends.descriptors import (
+        NATIVE_CONTRACT_DESCRIPTOR,
+        model_controls_for_descriptor,
+    )
+
+    by_config = tmp_path / "custom-preview-config"
+    by_config.mkdir()
+    (by_config / "config.json").write_text(json.dumps({"model_type": "qwen4_exp"}))
+
+    by_provenance = tmp_path / "custom-preview-runtime"
+    by_provenance.mkdir()
+    (by_provenance / "mtplx_runtime.json").write_text(
+        json.dumps(
+            {
+                "arch_id": "qwen4-next",
+                "base_trunk": "Qwen/Qwen3.8-Flash-Next",
+                "forge_provenance": {"source_repo": "Qwen/Qwen3.8-Flash-Next"},
+            }
+        )
+    )
+
+    for candidate in (by_config, by_provenance):
+        controls = model_controls_for_descriptor(
+            NATIVE_CONTRACT_DESCRIPTOR,
+            model_ref=str(candidate),
+        )
+        assert controls["model_family"] == "qwen4_exp", candidate
+        assert controls["reasoning"]["supported"] is True, candidate
+        assert controls["reasoning"]["parser"] == "qwen3", candidate
+        assert controls["reasoning"]["effort_levels"] == ["xhigh", "medium", "low"], candidate
+
+
+def test_server_controls_use_runtime_model_type_when_ref_is_neutral(tmp_path) -> None:
+    """Even if model_ref is an unmapped alias with no directory, the loaded
+    runtime's model_type/model_family anchors /health and /settings controls."""
+    from types import SimpleNamespace
+
+    from mtplx.backends.descriptors import (
+        NATIVE_CONTRACT_DESCRIPTOR,
+        descriptor_from_runtime,
+    )
+    from mtplx.server import openai as srv
+
+    runtime = SimpleNamespace(
+        backend_id="native_mtp",
+        model_path=tmp_path / "neutral-alias",
+        model=SimpleNamespace(args=SimpleNamespace(model_type="qwen4_moe")),
+    )
+    args = SimpleNamespace(
+        model="custom-forged-alias",
+        backend_id="native_mtp",
+        reasoning="auto",
+        enable_thinking=True,
+        tool_prompt_mode="hybrid",
+        generation_mode="mtp",
+        depth=2,
+        adaptive_policy="none",
+    )
+    state = SimpleNamespace(
+        args=args,
+        runtime=runtime,
+        model_id="custom-forged-alias",
+        backend_descriptor=NATIVE_CONTRACT_DESCRIPTOR,
+        model_context_window_max=262_144,
+        warmup_status={"ready": True},
+        chat_template_report={},
+        chat_template_profile="local_qwen36",
+        template_hash=None,
+        started_at_s=0.0,
+    )
+
+    desc = descriptor_from_runtime(runtime, args)
+    assert desc.reasoning_codec.supported is True
+    assert desc.reasoning_codec.parser == "qwen4"
+    assert desc.reasoning_codec.effort_levels == ("xhigh", "high", "low", "off")
+
+    codec = srv._reasoning_codec_for_state(state)
+    assert codec.supported is True
+    assert codec.parser == "qwen4"
+    assert codec.effort_levels == ("xhigh", "high", "low", "off")
+
+    health = srv._startup_health_payload(state)
+    assert health["model_controls"]["model_family"] == "qwen4_moe"
+    assert health["model_controls"]["reasoning"]["supported"] is True
+    assert health["model_controls"]["reasoning"]["parser"] == "qwen4"
+    assert health["model_controls"]["reasoning"]["effort_levels"] == [
+        "xhigh",
+        "high",
+        "low",
+        "off",
+    ]
+
+    settings = srv._mtplx_current_settings(state)
+    assert settings["model_family"] == "qwen4_moe"
+    assert settings["model_controls"]["model_family"] == "qwen4_moe"
+    assert settings["model_controls"]["reasoning"]["supported"] is True
+    assert settings["model_controls"]["reasoning"]["parser"] == "qwen4"
+    assert settings["model_controls"]["reasoning"]["effort_levels"] == [
+        "xhigh",
+        "high",
+        "low",
+        "off",
+    ]
+

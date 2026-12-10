@@ -107,6 +107,7 @@ from mtplx.backends.descriptors import (
     REASONING_FAMILY_OVERRIDE_LANES,
     reasoning_family_override_applies,
     reasoning_policy_for_model,
+    runtime_inspection_hints,
     sampler_defaults_for_model,
     set_draft_control_arg,
     sync_backend_arg_aliases,
@@ -1687,9 +1688,12 @@ def _served_model_family(args: argparse.Namespace) -> str:
     """The served model's family key for the family settings blocks."""
 
     if _served_model_type_is_qwen4_exp(args):
+        from mtplx.backends import qwen4_defaults as _q4d
+
         cfg = _served_model_config(args) or {}
-        if str(cfg.get("model_type") or "").strip().lower() == "qwen4_moe":
-            return "qwen4_moe"
+        variant = _q4d.qwen4_variant(cfg)
+        if variant is not None:
+            return variant
         return "qwen4_exp"
     try:
         from mtplx.backends.descriptors import model_family_from_inspection
@@ -3176,6 +3180,25 @@ def _kernel_selfcheck_health_payload() -> dict[str, Any]:
         return {"ran": False}
 
 
+def _state_inspection_hints(state: Any) -> dict[str, Any] | None:
+    model_context_window_max = getattr(state, "model_context_window_max", None)
+    return runtime_inspection_hints(
+        getattr(state, "runtime", None),
+        model_context_window=(
+            int(model_context_window_max) if model_context_window_max else None
+        ),
+    )
+
+
+def _state_model_ref(state: Any) -> str:
+    return str(
+        getattr(getattr(state, "args", None), "model", None)
+        or getattr(getattr(state, "runtime", None), "model_path", None)
+        or getattr(state, "model_id", None)
+        or ""
+    )
+
+
 def _backend_descriptor(state: "ServerState") -> BackendDescriptor:
     descriptor = getattr(state, "backend_descriptor", None)
     if descriptor is None:
@@ -3183,23 +3206,14 @@ def _backend_descriptor(state: "ServerState") -> BackendDescriptor:
             getattr(state, "runtime", None),
             getattr(state, "args", None),
         )
-    model_ref = str(
-        getattr(getattr(state, "args", None), "model", None)
-        or getattr(state, "model_id", None)
-        or ""
-    )
-    model_context_window_max = getattr(state, "model_context_window_max", None)
+    model_ref = _state_model_ref(state)
     # The family's contract for the model, then the lane's own depth ceiling
     # on top of it (the 35B-A3B lane drafts deeper than its family's 3).
     return with_lane_depth_ceiling(
         descriptor_for_model(
             descriptor,
             model_ref=model_ref,
-            inspection=(
-                {"model_context_window": int(model_context_window_max)}
-                if model_context_window_max
-                else None
-            ),
+            inspection=_state_inspection_hints(state),
         ),
         getattr(state, "args", None),
     )
@@ -3228,13 +3242,9 @@ def _model_family_for_state(state: "ServerState") -> str:
     same way the parent CLI's _apply_backend_serve_defaults does.
     """
     try:
-        model_ref = str(
-            getattr(state.args, "model", None)
-            or getattr(state, "model_id", None)
-            or ""
-        )
         return model_family_from_inspection(
-            model_ref=model_ref,
+            _state_inspection_hints(state),
+            model_ref=_state_model_ref(state),
             descriptor=_backend_descriptor(state),
         )
     except Exception:
@@ -3260,11 +3270,8 @@ def _reasoning_codec_for_state(state: "ServerState") -> "ReasoningCodec":
     descriptor = _backend_descriptor(state)
     try:
         return reasoning_policy_for_model(
-            model_ref=str(
-                getattr(state.args, "model", None)
-                or getattr(state, "model_id", None)
-                or ""
-            ),
+            model_ref=_state_model_ref(state),
+            inspection=_state_inspection_hints(state),
             descriptor=descriptor,
         )
     except Exception:
@@ -23997,16 +24004,11 @@ def _startup_health_payload(state: "ServerState") -> dict[str, Any]:
     chat_template_report = getattr(state, "chat_template_report", {}) or {}
     tool_prompt_mode = _tool_prompt_mode_from_args(state.args)
     backend = _backend_descriptor(state)
-    model_ref = str(getattr(state.args, "model", None) or state.model_id)
-    model_context_window_max = getattr(state, "model_context_window_max", None)
+    model_ref = _state_model_ref(state)
     model_controls = model_controls_for_descriptor(
         backend,
         model_ref=model_ref,
-        inspection=(
-            {"model_context_window": int(model_context_window_max)}
-            if model_context_window_max
-            else None
-        ),
+        inspection=_state_inspection_hints(state),
     )
     return {
         "launch_id": getattr(state.args, "app_launch_id", None)
@@ -24893,18 +24895,11 @@ def _mtplx_current_settings(state: "ServerState") -> dict[str, Any]:
 
     args = state.args
     backend = _backend_descriptor(state)
-    model_ref = str(
-        getattr(args, "model", None) or getattr(state, "model_id", None) or ""
-    )
-    model_context_window_max = getattr(state, "model_context_window_max", None)
+    model_ref = _state_model_ref(state)
     model_controls = model_controls_for_descriptor(
         backend,
         model_ref=model_ref,
-        inspection=(
-            {"model_context_window": int(model_context_window_max)}
-            if model_context_window_max
-            else None
-        ),
+        inspection=_state_inspection_hints(state),
     )
     reasoning = getattr(args, "reasoning", None)
     if reasoning not in {"auto", "on", "off"}:
@@ -62931,7 +62926,9 @@ def _model_declared_sampler_defaults(
         from mtplx.backends import signature as _signature
 
         if _signature.is_qwen4(config):
-            inspection = {"model_type": "qwen4_exp"}
+            from mtplx.backends import qwen4_defaults as _q4d
+
+            inspection = {"model_type": _q4d.qwen4_variant(config) or "qwen4_exp"}
     except Exception:
         # No readable metadata here (an uncached HF id, a partial folder):
         # the family still resolves from the ref, the way /health resolves

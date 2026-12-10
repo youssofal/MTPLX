@@ -2026,10 +2026,14 @@ struct InferenceParamsOverlay: View, Equatable {
     }
 
     private var contextWindowModelLabel: String {
-        switch selectedModelFamily {
+        Self.contextWindowModelLabel(forFamily: selectedModelFamily)
+    }
+
+    static func contextWindowModelLabel(forFamily family: String) -> String {
+        switch family {
         case "gemma4": return tr("Gemma")
         case "step": return tr("Step")
-        case "qwen3_5", "qwen3_6", "qwen3_8": return tr("Qwen")
+        case "qwen3_5", "qwen3_6", "qwen3_8", "qwen4", "qwen4_moe", "qwen4_exp": return tr("Qwen")
         case "glm": return tr("GLM")
         case "deepseek": return tr("DeepSeek")
         default: return tr("this model")

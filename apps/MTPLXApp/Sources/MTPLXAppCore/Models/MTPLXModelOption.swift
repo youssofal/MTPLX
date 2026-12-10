@@ -3226,6 +3226,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 // public id / family must still expose the Qwen 3.8
                 // reasoning contract without a curated catalog row.
                 let declaredControls = runtime.rawJSON["model_controls"] as? [String: Any]
+                let provenance = runtime.rawJSON["forge_provenance"] as? [String: Any]
                 for hint in [
                     runtime.modelFamily,
                     stringValue(declaredControls?["model_family"]),
@@ -3233,11 +3234,17 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                     stringValue(runtime.rawJSON["served_model_id"]),
                     stringValue(runtime.rawJSON["model_id"]),
                     runtime.forgeProvenance?.sourceRepo,
+                    stringValue(provenance?["published_to_hf"]),
                     stringValue(runtime.rawJSON["base_trunk"]),
                 ].compactMap({ $0 }) {
                     let family = modelFamilyFromHint(hint)
                     if family != "unknown" { return family }
                 }
+            }
+            if let qwen4 = checkpointQwen4Family(
+                in: readJSONObject(at: url.appendingPathComponent("config.json").path)
+            ) {
+                return qwen4
             }
             return nil
         }
@@ -3246,7 +3253,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         // The qwen4-next architecture id is shared by Flash-Next and the
         // released Qwen 4 packs; the checkpoint's own model_type tells them
         // apart, so it is asked before the architecture id answers.
-        let checkpointQwen4 = stringValue(config?["model_type"]).flatMap(Qwen4Family.family(forHint:))
+        let checkpointQwen4 = checkpointQwen4Family(in: config)
         if let runtime = MTPLXRuntimeMetadata.read(at: url.appendingPathComponent("mtplx_runtime.json").path) {
             if let archFamily = modelFamily(forArchitectureID: runtime.archId) {
                 return archFamily == Qwen4Family.flashNext ? (checkpointQwen4 ?? archFamily) : archFamily
@@ -3255,6 +3262,9 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
 
         guard let config else {
             return nil
+        }
+        if let checkpointQwen4 {
+            return checkpointQwen4
         }
         if let archFamily = modelFamily(forArchitectureID: stringValue(config["arch_id"]) ?? stringValue(config["architecture_id"])) {
             return archFamily == Qwen4Family.flashNext ? (checkpointQwen4 ?? archFamily) : archFamily
@@ -3272,6 +3282,29 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             for architecture in architectures {
                 let family = modelFamilyFromHint(architecture)
                 if family != "unknown" { return family }
+            }
+        }
+        return nil
+    }
+
+    private static func checkpointQwen4Family(in config: [String: Any]?) -> String? {
+        guard let config else { return nil }
+        let textConfig = config["text_config"] as? [String: Any]
+        for raw in [
+            stringValue(config["model_type"]),
+            stringValue(textConfig?["model_type"]),
+        ].compactMap({ $0 }) {
+            if let family = Qwen4Family.family(forHint: raw) {
+                return family
+            }
+        }
+        for section in [config, textConfig].compactMap({ $0 }) {
+            if let architectures = section["architectures"] as? [String] {
+                for arch in architectures {
+                    if let family = Qwen4Family.family(forHint: arch) {
+                        return family
+                    }
+                }
             }
         }
         return nil

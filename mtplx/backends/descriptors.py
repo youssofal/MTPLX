@@ -1184,6 +1184,7 @@ def _text_markers(model_ref: str | None, inspection: dict[str, Any] | None) -> s
     compatibility = _compatibility_dict(inspection)
     parts = [
         model_ref,
+        data.get("model_family"),
         data.get("model_dir"),
         data.get("runtime_model"),
         data.get("architecture"),
@@ -1219,7 +1220,7 @@ _QWEN3_8_MARKER = re.compile(r"qwen3[._-]?8(?!\d*b)")
 # descriptor until a dedicated qwen4 contract exists.
 _QWEN4_PREVIEW_MARKER = re.compile(r"flash[._-]?next|qwen[._-]?4")
 _QWEN4_EXP_ONLY_MARKER = re.compile(r"flash[._-]?next|qwen[._-]?4[._-]?exp")
-_QWEN4_MOE_MARKER = re.compile(r"qwen[._-]?4[._-]?moe")
+_QWEN4_MOE_MARKER = re.compile(r"qwen[._-]?4[._-]?moe|qwen[._-]?4[._-]?35b")
 _QWEN4_RELEASED_MARKER = re.compile(r"qwen[._-]?4(?![._-]?exp)")
 _BONSAI2_MARKERS = ("bonsai-2-27b", "bonsai-3.8-27b", "bonsai-38-27b")
 # The MiMo V2.6 Qwen 9B catalog pack (repo and folder names, catalog and served
@@ -1229,11 +1230,33 @@ _BONSAI2_MARKERS = ("bonsai-2-27b", "bonsai-3.8-27b", "bonsai-38-27b")
 # publisher, not the architecture: these return qwen3_5, never the mimo family,
 # which stays keyed on the checkpoint's own architecture fields below.
 _MIMO_QWEN35_MARKERS = ("mimo-v2.6-qwen-9b", "mimo-v26-qwen-9b")
+_KNOWN_DECLARED_FAMILIES = frozenset(
+    {
+        "qwen4_exp",
+        "qwen4_moe",
+        "qwen4",
+        "qwen3_8",
+        "qwen3_6",
+        "qwen3_5",
+        "inkling2",
+        "gemma4",
+        "step",
+        "glm",
+        "deepseek",
+        "mimo",
+        "laguna",
+        "lfm2",
+    }
+)
 
 
 def _explicit_qwen_family_marker(text: str) -> str | None:
-    if _QWEN4_PREVIEW_MARKER.search(text):
-        return None
+    if _QWEN4_EXP_ONLY_MARKER.search(text):
+        return "qwen4_exp"
+    if _QWEN4_MOE_MARKER.search(text):
+        return "qwen4_moe"
+    if _QWEN4_RELEASED_MARKER.search(text):
+        return "qwen4"
     if any(marker in text for marker in _BONSAI2_MARKERS):
         return "qwen3_8"
     if any(marker in text for marker in _MIMO_QWEN35_MARKERS):
@@ -1245,6 +1268,74 @@ def _explicit_qwen_family_marker(text: str) -> str | None:
     if "qwen3.5" in text or "qwen3_5" in text or "qwen3-5" in text:
         return "qwen3_5"
     return None
+
+
+def _normalize_declared_family(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    raw = value.strip().lower().replace("-", "_")
+    if not raw or raw == "unknown":
+        return None
+    if raw in _KNOWN_DECLARED_FAMILIES:
+        return raw
+    return _explicit_qwen_family_marker(raw)
+
+
+@lru_cache(maxsize=64)
+def _artifact_explicit_family_cached(
+    resolved_dir: str,
+    runtime_mtime_ns: int,
+    config_mtime_ns: int,
+) -> str | None:
+    del runtime_mtime_ns, config_mtime_ns
+    path = Path(resolved_dir)
+    try:
+        runtime_json = path / "mtplx_runtime.json"
+        if runtime_json.is_file():
+            data = json.loads(runtime_json.read_text())
+            if isinstance(data, dict):
+                controls = data.get("model_controls")
+                controls = controls if isinstance(controls, dict) else {}
+                for candidate in (data.get("model_family"), controls.get("model_family")):
+                    declared = _normalize_declared_family(candidate)
+                    if declared is not None:
+                        return declared
+        config_json = path / "config.json"
+        if config_json.is_file():
+            cfg = json.loads(config_json.read_text())
+            if isinstance(cfg, dict):
+                from mtplx.backends import qwen4_defaults as _q4d
+
+                variant = _q4d.qwen4_variant(cfg)
+                if variant is not None:
+                    return variant
+    except Exception:
+        pass
+    return None
+
+
+def _artifact_explicit_family(model_ref: str) -> str | None:
+    """Authoritative family declared by a local checkpoint directory.
+
+    Checks explicit ``model_family`` in ``mtplx_runtime.json`` first, then
+    structured Qwen 4 ``model_type`` / ``architectures`` in ``config.json``.
+    Never maps Qwen 3.x ``config.json`` ``model_type`` because 3.5, 3.6, and
+    3.8 all declare ``qwen3_5`` there.
+    """
+    try:
+        path = Path(model_ref).expanduser()
+        if not path.is_dir():
+            return None
+        resolved = str(path.resolve())
+        r_path = path / "mtplx_runtime.json"
+        c_path = path / "config.json"
+        r_mtime = r_path.stat().st_mtime_ns if r_path.is_file() else 0
+        c_mtime = c_path.stat().st_mtime_ns if c_path.is_file() else 0
+        if r_mtime == 0 and c_mtime == 0:
+            return None
+        return _artifact_explicit_family_cached(resolved, r_mtime, c_mtime)
+    except Exception:
+        return None
 
 
 @lru_cache(maxsize=64)
@@ -1288,6 +1379,8 @@ def _artifact_family_texts(model_ref: str) -> tuple[str, str]:
                         data.get("served_model_id"),
                         data.get("model_id"),
                         data.get("published_to_hf"),
+                        provenance.get("source_repo"),
+                        provenance.get("published_to_hf"),
                         data.get("base_trunk"),
                         data.get("artifact_role"),
                         inputs.get("trunk_path"),
@@ -1299,6 +1392,70 @@ def _artifact_family_texts(model_ref: str) -> tuple[str, str]:
     return " ".join(part for part in parts if part).lower(), resolved.lower()
 
 
+def runtime_inspection_hints(
+    runtime: Any,
+    *,
+    model_context_window: int | None = None,
+) -> dict[str, Any] | None:
+    """Extract structured model_type / model_family / architectures from a live runtime.
+
+    Anchors served-model family and reasoning resolution to the loaded
+    checkpoint even when the folder is renamed, symlinked, or stubbed in memory.
+    """
+    hints: dict[str, Any] = {}
+    if isinstance(model_context_window, int) and model_context_window > 0:
+        hints["model_context_window"] = int(model_context_window)
+    if runtime is not None:
+        family = _normalize_declared_family(getattr(runtime, "model_family", None))
+        if family is not None:
+            hints["model_family"] = family
+
+        model = getattr(runtime, "model", None)
+        lang_model = getattr(model, "language_model", None)
+        sources = (
+            runtime,
+            getattr(runtime, "config", None),
+            getattr(model, "config", None),
+            getattr(model, "args", None),
+            getattr(lang_model, "args", None),
+        )
+        model_type: str | None = None
+        text_model_type: str | None = None
+        architectures: list[str] = []
+        for src in sources:
+            if src is None:
+                continue
+            if isinstance(src, dict):
+                raw_mt = src.get("model_type")
+                text_cfg = src.get("text_config")
+                raw_tmt = text_cfg.get("model_type") if isinstance(text_cfg, dict) else None
+                raw_arch = src.get("architectures")
+            else:
+                raw_mt = getattr(src, "model_type", None)
+                text_cfg = getattr(src, "text_config", None)
+                if isinstance(text_cfg, dict):
+                    raw_tmt = text_cfg.get("model_type")
+                else:
+                    raw_tmt = getattr(text_cfg, "model_type", None)
+                raw_arch = getattr(src, "architectures", None)
+            if not model_type and isinstance(raw_mt, str) and raw_mt.strip():
+                model_type = raw_mt.strip()
+            if not text_model_type and isinstance(raw_tmt, str) and raw_tmt.strip():
+                text_model_type = raw_tmt.strip()
+            if not architectures and isinstance(raw_arch, (list, tuple)):
+                architectures = [str(a) for a in raw_arch if isinstance(a, str) and a.strip()]
+        if model_type:
+            hints["model_type"] = model_type
+        if text_model_type:
+            hints["text_config"] = {"model_type": text_model_type}
+        if architectures:
+            hints["architectures"] = architectures
+        model_path = getattr(runtime, "model_path", None)
+        if isinstance(model_path, (str, Path)) and str(model_path).strip():
+            hints["runtime_model"] = str(model_path)
+    return hints or None
+
+
 def model_family_from_inspection(
     inspection: dict[str, Any] | None = None,
     *,
@@ -1306,9 +1463,24 @@ def model_family_from_inspection(
     descriptor: BackendDescriptor | None = None,
 ) -> str:
     text = _text_markers(model_ref, inspection)
+    inspection_data = _inspection_dict(inspection)
+    declared_inspection_family = _normalize_declared_family(
+        inspection_data.get("model_family")
+    )
+    if declared_inspection_family is not None:
+        return declared_inspection_family
+    from mtplx.backends import qwen4_defaults as _q4d
+
+    structured_qwen4 = _q4d.qwen4_variant(inspection_data)
+    if structured_qwen4 is not None:
+        return structured_qwen4
     if model_ref:
-        # The artifact outranks its folder name: forge provenance first,
-        # then the symlink-resolved location, then the ref as spelled.
+        # The artifact outranks its folder name: explicit declared family /
+        # Qwen 4 config.json model_type first, then forge provenance, then
+        # the symlink-resolved location, then the ref as spelled.
+        explicit_artifact = _artifact_explicit_family(str(model_ref))
+        if explicit_artifact is not None:
+            return explicit_artifact
         provenance_text, resolved_path = _artifact_family_texts(str(model_ref))
         artifact_family = _explicit_qwen_family_marker(
             provenance_text
@@ -1316,7 +1488,9 @@ def model_family_from_inspection(
         if artifact_family is not None:
             return artifact_family
     ref_family = _explicit_qwen_family_marker(str(model_ref or "").lower())
-    if ref_family is not None:
+    if ref_family is not None and not (
+        ref_family == "qwen4" and _inspection_states_backend(inspection, "qwen4_exp")
+    ):
         return ref_family
     backend_id = (
         str(getattr(descriptor, "backend_id", "") or "")
@@ -1329,11 +1503,6 @@ def model_family_from_inspection(
         or re.search(r"inkling[-_ ]?2[-_ ]mini", text, re.IGNORECASE)
     ):
         return "inkling2"
-    from mtplx.backends import qwen4_defaults as _q4d
-
-    structured_qwen4 = _q4d.qwen4_variant(_inspection_dict(inspection))
-    if structured_qwen4 is not None:
-        return structured_qwen4
     if _QWEN4_EXP_ONLY_MARKER.search(text):
         return "qwen4_exp"
     if _QWEN4_MOE_MARKER.search(text):
@@ -1788,14 +1957,15 @@ def descriptor_from_runtime(runtime: Any, args: Any | None = None) -> BackendDes
     if model_ref is None:
         model_ref = getattr(runtime, "model_path", None)
     ref_text = str(model_ref or "")
-    family_semantics = draft_semantics_for_model(ref_text, None, descriptor)
-    family_sampler = sampler_defaults_for_model(ref_text, None, descriptor)
+    rt_hints = runtime_inspection_hints(runtime)
+    family_semantics = draft_semantics_for_model(ref_text, rt_hints, descriptor)
+    family_sampler = sampler_defaults_for_model(ref_text, rt_hints, descriptor)
     # Reasoning follows the same rebind, but only when family AND lane
     # agree (see REASONING_FAMILY_OVERRIDE_LANES): the family sniff's
     # default-fallback must never strip or replace a lane's own codec
     # (Laguna, custom models).
     ref_family = model_family_from_inspection(
-        model_ref=ref_text, descriptor=descriptor
+        rt_hints, model_ref=ref_text, descriptor=descriptor
     )
     if (ref_family != "qwen3_8" and getattr(runtime, "dense_verify_default", False)
             and getattr(runtime, "mtp_enabled", False) and family_semantics.request_field == "depth"):
@@ -1805,7 +1975,7 @@ def descriptor_from_runtime(runtime: Any, args: Any | None = None) -> BackendDes
 
             family_semantics = replace(family_semantics, maximum=max(DECODE_WIDTHS) - 1)
     family_reasoning = (
-        reasoning_policy_for_model(ref_text, None, descriptor)
+        reasoning_policy_for_model(ref_text, rt_hints, descriptor)
         if reasoning_family_override_applies(ref_family, descriptor.backend_id)
         else descriptor.reasoning_codec
     )

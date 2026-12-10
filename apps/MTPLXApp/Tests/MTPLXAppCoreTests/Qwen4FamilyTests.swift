@@ -176,6 +176,55 @@ final class Qwen4FamilyTests: XCTestCase {
         XCTAssertEqual(MTPLXModelOption.modelFamily(for: archOnly), "qwen4_exp")
     }
 
+    func testSymlinkedAndResolvedBareOptSpeedAndRenamedFoldersResolveToQwen4Moe() throws {
+        let bareTarget = try pack(
+            named: "Bare-v6-QAD-3dn8-BF16",
+            runtime: [
+                "arch_id": "qwen4-next",
+                "model_family": "qwen4_moe",
+                "base_trunk": "Qwen/Qwen4-35B-A3B",
+                "forge_provenance": ["source_repo": "Qwen/Qwen4-35B-A3B"],
+            ],
+            config: ["model_type": "qwen4_moe"]
+        )
+        let bareSymlink = scratch.appendingPathComponent("Youssofal--Qwen4-35B-A3B-MTPLX-Bare-Speed")
+        try FileManager.default.createSymbolicLink(atPath: bareSymlink.path, withDestinationPath: bareTarget)
+
+        let optTarget = try pack(
+            named: "Opt-Speed-v6-GPTQ-BF16",
+            runtime: [
+                "arch_id": "qwen4-next",
+                "model_family": "qwen4_moe",
+                "base_trunk": "Qwen/Qwen4-35B-A3B",
+            ],
+            config: ["model_type": "qwen4_moe"]
+        )
+        let optSymlink = scratch.appendingPathComponent("Youssofal--Qwen4-35B-A3B-MTPLX-Optimized-Speed")
+        try FileManager.default.createSymbolicLink(atPath: optSymlink.path, withDestinationPath: optTarget)
+
+        let qualityTarget = try pack(
+            named: "Optimized-Quality",
+            runtime: [
+                "arch_id": "qwen4-next",
+                "model_family": "qwen4_moe",
+            ],
+            config: ["model_type": "qwen4_moe"]
+        )
+        let nestedConfigOnly = try pack(
+            named: "my-custom-bare-v6",
+            config: ["text_config": ["model_type": "qwen4_moe_text"]]
+        )
+        let renamedFlashNext = try pack(
+            named: "my-custom-preview",
+            config: ["model_type": "qwen4_exp"]
+        )
+
+        for path in [bareTarget, bareSymlink.path, optTarget, optSymlink.path, qualityTarget, nestedConfigOnly] {
+            XCTAssertEqual(MTPLXModelOption.modelFamily(for: path), "qwen4_moe", path)
+        }
+        XCTAssertEqual(MTPLXModelOption.modelFamily(for: renamedFlashNext), "qwen4_exp")
+    }
+
     // MARK: - Catalog
 
     func testTheCatalogCarriesTheTrioAndItsFP16Siblings() throws {

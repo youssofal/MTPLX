@@ -73,4 +73,52 @@ final class Qwen4InferenceFallbackTests: XCTestCase {
         }
         XCTAssertNotEqual(InferenceParamsOverlay.fallbackDisplayName(forFamily: "unknown"), native)
     }
+
+    func testContextWindowLabelCallsAllQwen4FamiliesQwen() {
+        for family in ["qwen4", "qwen4_moe", "qwen4_exp"] {
+            XCTAssertEqual(
+                InferenceParamsOverlay.contextWindowModelLabel(forFamily: family),
+                "Qwen",
+                family
+            )
+        }
+        XCTAssertEqual(
+            InferenceParamsOverlay.contextWindowModelLabel(forFamily: "unknown"),
+            "this model"
+        )
+    }
+
+    func testResolvedBareSymlinkAndRenamedFolderExposeQwen4ReasoningControls() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("overlay-q4-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let resolved = root.appendingPathComponent("Bare-v6-QAD-3dn8-BF16", isDirectory: true)
+        try FileManager.default.createDirectory(at: resolved, withIntermediateDirectories: true)
+        try JSONSerialization.data(
+            withJSONObject: [
+                "arch_id": "qwen4-next",
+                "model_family": "qwen4_moe",
+                "base_trunk": "Qwen/Qwen4-35B-A3B",
+            ]
+        ).write(to: resolved.appendingPathComponent("mtplx_runtime.json"))
+        try JSONSerialization.data(withJSONObject: ["model_type": "qwen4_moe"])
+            .write(to: resolved.appendingPathComponent("config.json"))
+
+        let symlink = root.appendingPathComponent("Youssofal--Qwen4-35B-A3B-MTPLX-Bare-Speed")
+        try FileManager.default.createSymbolicLink(atPath: symlink.path, withDestinationPath: resolved.path)
+
+        for modelPath in [resolved.path, symlink.path] {
+            let family = MTPLXModelOption.modelFamily(for: modelPath)
+            XCTAssertEqual(family, "qwen4_moe", modelPath)
+            let policy = InferenceParamsOverlay.fallbackReasoningPolicy(
+                forFamily: family,
+                model: modelPath
+            )
+            XCTAssertTrue(policy.supported, modelPath)
+            XCTAssertEqual(policy.parser, "qwen4", modelPath)
+            XCTAssertEqual(policy.effortLevels, ["xhigh", "high", "low", "off"], modelPath)
+        }
+    }
 }
