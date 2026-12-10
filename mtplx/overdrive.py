@@ -2112,6 +2112,108 @@ def parse_pmset_battery_powermode(pmset_custom_output: str) -> int | None:
     return _parse_pmset_section_powermode(pmset_custom_output, "battery power")
 
 
+def _decode_iokit_pm_section_powermode(
+    low_pm: int | None, high_pm: int | None
+) -> int | None:
+    """Map macOS IOKit ``LowPowerMode`` / ``HighPowerMode`` values to ``powermode`` (0/1/2)."""
+    if low_pm in (0, 1, 2):
+        if low_pm == 0 and high_pm == 1:
+            return 2
+        return int(low_pm)
+    if high_pm == 1:
+        return 2
+    return None
+
+
+def _read_powermodes_iokit() -> tuple[int | None, int | None]:
+    """Read ``(ac_powermode, battery_powermode)`` unprivileged via IOKit (zero subprocesses)."""
+    if sys.platform != "darwin":
+        return (None, None)
+    try:
+        iokit = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+        cf = ctypes.CDLL(
+            "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+        )
+        copy_active = getattr(iokit, "IOPMCopyActivePMPreferences", None) or getattr(
+            iokit, "IOPMCopyPMPreferences", None
+        )
+        if copy_active is None:
+            return (None, None)
+        copy_active.argtypes = []
+        copy_active.restype = ctypes.c_void_p
+
+        cf.CFStringCreateWithCString.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_uint32,
+        ]
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+        cf.CFGetTypeID.argtypes = [ctypes.c_void_p]
+        cf.CFGetTypeID.restype = ctypes.c_ulong
+        cf.CFDictionaryGetTypeID.argtypes = []
+        cf.CFDictionaryGetTypeID.restype = ctypes.c_ulong
+        cf.CFNumberGetTypeID.argtypes = []
+        cf.CFNumberGetTypeID.restype = ctypes.c_ulong
+        cf.CFNumberGetValue.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_long,
+            ctypes.c_void_p,
+        ]
+        cf.CFNumberGetValue.restype = ctypes.c_bool
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        cf.CFRelease.restype = None
+
+        prefs = copy_active()
+        if not prefs:
+            return (None, None)
+
+        dict_tid = cf.CFDictionaryGetTypeID()
+        num_tid = cf.CFNumberGetTypeID()
+        k_utf8 = 0x08000100
+        k_sint64 = 4
+
+        def _cf_dict_int(cf_dict: Any, key_name: str) -> int | None:
+            kref = cf.CFStringCreateWithCString(None, key_name.encode("utf-8"), k_utf8)
+            if not kref:
+                return None
+            try:
+                vref = cf.CFDictionaryGetValue(cf_dict, kref)
+                if not vref or cf.CFGetTypeID(vref) != num_tid:
+                    return None
+                out = ctypes.c_int64(0)
+                if cf.CFNumberGetValue(vref, k_sint64, ctypes.byref(out)):
+                    return int(out.value)
+                return None
+            finally:
+                cf.CFRelease(kref)
+
+        def _read_section(section_name: str) -> int | None:
+            sref = cf.CFStringCreateWithCString(None, section_name.encode("utf-8"), k_utf8)
+            if not sref:
+                return None
+            try:
+                sec = cf.CFDictionaryGetValue(prefs, sref)
+                if not sec or cf.CFGetTypeID(sec) != dict_tid:
+                    return None
+                return _decode_iokit_pm_section_powermode(
+                    _cf_dict_int(sec, "LowPowerMode"),
+                    _cf_dict_int(sec, "HighPowerMode"),
+                )
+            finally:
+                cf.CFRelease(sref)
+
+        try:
+            if cf.CFGetTypeID(prefs) != dict_tid:
+                return (None, None)
+            return (_read_section("AC Power"), _read_section("Battery Power"))
+        finally:
+            cf.CFRelease(prefs)
+    except Exception:
+        return (None, None)
+
+
 OVERDRIVE_POWER_BACKUP_PATH = Path.home() / ".mtplx" / "overdrive-power-backup.json"
 
 
@@ -2410,10 +2512,14 @@ class PowerModeController:
                 self._supported = False
             return self._supported
 
-    def read_powermodes(self) -> tuple[int | None, int | None]:
-        """Read ``(ac_powermode, battery_powermode)`` via a single ``pmset -g custom`` call."""
+    def read_powermodes(
+        self, *, allow_subprocess: bool = True
+    ) -> tuple[int | None, int | None]:
+        """Read ``(ac_powermode, battery_powermode)`` via ``pmset`` or in-process IOKit."""
         if sys.platform != "darwin":
             return (None, None)
+        if not allow_subprocess:
+            return _read_powermodes_iokit()
         try:
             proc = subprocess.run(
                 ["/usr/bin/pmset", "-g", "custom"],
@@ -2431,6 +2537,24 @@ class PowerModeController:
             )
         except Exception:
             return (None, None)
+
+    def refresh_live_powermodes(
+        self, *, allow_subprocess: bool = False
+    ) -> tuple[int | None, int | None]:
+        """Passive read-only probe populating live AC/battery powermode without writing pmset."""
+        try:
+            ac_mode, batt_mode = self.read_powermodes(allow_subprocess=allow_subprocess)
+        except TypeError:
+            # Support 0-arg test overrides on custom PowerModeController stubs.
+            ac_mode, batt_mode = self.read_powermodes()
+        with self._lock:
+            if ac_mode is not None:
+                self._live_powermode = ac_mode
+            if batt_mode is not None:
+                self._live_battery_powermode = batt_mode
+            if not self._mutated and not self._mutated_battery and ac_mode is not None:
+                self._high_power_active = ac_mode == 2
+        return (ac_mode, batt_mode)
 
     def read_ac_powermode(self) -> int | None:
         ac_mode, _batt_mode = self.read_powermodes()
@@ -2802,6 +2926,7 @@ class OverdriveGovernor:
             log=self._emit,
             manage_battery=self._manage_battery_powermode,
         )
+        self._refresh_passive_powermode_locked()
 
         initial_telemetry = self._safe_read_telemetry()
         self._die_temp_c: float | None = initial_telemetry.die_temp_c
@@ -3834,6 +3959,20 @@ class OverdriveGovernor:
             except Exception as exc:
                 LOGGER.debug("Overdrive poll tick error: %s", exc)
 
+    def _refresh_passive_powermode_locked(self) -> None:
+        """Populate live macOS powermode in passive ``mode="off"`` (zero subprocesses)."""
+        if self.mode != OVERDRIVE_MODE_OFF or self._platform != "darwin":
+            return
+        pm_ctrl = self._power_mode
+        if pm_ctrl is None:
+            return
+        refresh = getattr(pm_ctrl, "refresh_live_powermodes", None)
+        if callable(refresh):
+            try:
+                refresh(allow_subprocess=False)
+            except Exception:
+                pass
+
     def _refresh_passive_locked(self) -> None:
         telemetry = self._safe_read_telemetry()
         self._die_temp_c = telemetry.die_temp_c
@@ -3855,6 +3994,7 @@ class OverdriveGovernor:
         if pkg_w is not None:
             self._package_w = pkg_w
         self._thermal_pressure = self._safe_read_thermal_pressure()
+        self._refresh_passive_powermode_locked()
         freq = self._freq_reader()
         if freq is not None:
             self._gpu_freq_mhz = int(freq)
