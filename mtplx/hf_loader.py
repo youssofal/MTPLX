@@ -1615,7 +1615,7 @@ def _cached_model_ready_for_repo(
             _validate_pinned_laguna_files(path, repo_id)
         except RuntimeError:
             return False
-    elif revision is not None:
+    else:
         if not _source_marker_matches(path, repo_id=repo_id, revision=revision):
             return False
     if _repo_requires_qwen_mtplx_payload(repo_id) and not validate_mtplx_model_files(path).get("ok"):

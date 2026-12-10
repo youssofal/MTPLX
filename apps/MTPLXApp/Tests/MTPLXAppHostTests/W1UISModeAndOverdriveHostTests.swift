@@ -206,9 +206,10 @@ final class W1UISModeAndOverdriveHostTests: XCTestCase {
             "macOS thermal throttling active"
         )
 
-        // When Overdrive requested High Power Mode but `pmset` could not switch it,
-        // the card surfaces clear manual System Settings guidance (with zero em dash).
+        // When Overdrive requested High Power Mode on a Mac confirmed to support it,
+        // and `pmset` could not switch it, the card surfaces clear manual guidance.
         var pmsetUnavailable = clamped
+        pmsetUnavailable.highPowerModeSupported = true
         pmsetUnavailable.livePowermode = 0
         pmsetUnavailable.highPowerModeActive = false
         let manualHintReadout = try XCTUnwrap(OverdriveReadout(pmsetUnavailable, thermalPressureLevel: "nominal"))
@@ -216,6 +217,13 @@ final class W1UISModeAndOverdriveHostTests: XCTestCase {
             manualHintReadout.highPowerModeManualHint,
             "High Power Mode is off: turn it on in System Settings > Battery."
         )
+        // Macs without High Power Mode (or unconfirmed capability) must NOT show the hint.
+        var hpUnsupported = pmsetUnavailable
+        hpUnsupported.highPowerModeSupported = false
+        XCTAssertNil(OverdriveReadout(hpUnsupported, thermalPressureLevel: "nominal")?.highPowerModeManualHint)
+        var hpUnknown = pmsetUnavailable
+        hpUnknown.highPowerModeSupported = nil
+        XCTAssertNil(OverdriveReadout(hpUnknown, thermalPressureLevel: "nominal")?.highPowerModeManualHint)
         XCTAssertNil(readout.highPowerModeManualHint, "High Power is already ON (live_powermode == 2)")
         XCTAssertNil(OverdriveReadout(paused, thermalPressureLevel: "heavy")?.highPowerModeManualHint)
         XCTAssertNil(OverdriveReadout(passiveMaxAuto, thermalPressureLevel: "nominal")?.highPowerModeManualHint)

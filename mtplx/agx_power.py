@@ -39,6 +39,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol
@@ -478,8 +479,13 @@ def assert_uncapped(
         if expected_mw is not None
         else state.ppm_gpu_power_max_mw
     )
+    if target_mw is None or target_mw <= 0:
+        raise AGXPowerCapError(
+            "Unable to verify uncapped AGX power state without a known positive baseline ceiling "
+            "(PPMGPUPowerMax unavailable and expected_mw not provided)."
+        )
     tol = max(0, int(tolerance_mw))
-    if target_mw is not None and state.max_gpu_abs_power_mw < (target_mw - tol):
+    if state.max_gpu_abs_power_mw < (target_mw - tol):
         raise AGXPowerCapError(
             f"AGX MaxGPUAbsolutePower={state.max_gpu_abs_power_mw} mW is below "
             f"expected uncapped ceiling {target_mw} mW (tol={tol} mW, "
@@ -519,11 +525,21 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
         raise
 
 
+def _read_lock_marker(path: Path) -> dict[str, Any] | None:
+    try:
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
 def _spawn_detached_watchdog(
     *,
     parent_pid: int,
     lock_path: Path,
     poll_interval_s: float,
+    owner_token: str | None = None,
     test_sink_file: Path | None = None,
 ) -> subprocess.Popen[Any]:
     # Invoke this exact module file with -P so CWD shadowing cannot prevent
@@ -540,6 +556,8 @@ def _spawn_detached_watchdog(
         "--poll-interval",
         f"{max(0.05, float(poll_interval_s)):.3f}",
     ]
+    if owner_token:
+        cmd += ["--owner-token", str(owner_token)]
     if test_sink_file is not None:
         cmd += ["--test-sink-file", str(test_sink_file)]
     return subprocess.Popen(
@@ -593,6 +611,7 @@ class AGXPowerCap:
         self._lock = threading.RLock()
         self._active_cap_mw: int | None = None
         self._baseline_mw: int | None = None
+        self._owner_token: str | None = None
         self._watchdog_proc: Any = None
         self._atexit_registered = False
         self._prev_sig_handlers: dict[int, Any] = {}
@@ -674,18 +693,34 @@ class AGXPowerCap:
 
         return _handler
 
+    def _owns_lock_marker_locked(self) -> bool:
+        if not self._owner_token or not self._lock_path.exists():
+            return False
+        marker = _read_lock_marker(self._lock_path)
+        if not isinstance(marker, dict):
+            return False
+        return marker.get("owner_token") == self._owner_token
+
     def _ensure_watchdog_locked(self) -> int | None:
         proc = self._watchdog_proc
         if proc is not None:
             poll = getattr(proc, "poll", None)
             if not callable(poll) or poll() is None:
                 return getattr(proc, "pid", None)
-        self._watchdog_proc = self._watchdog_spawner(
-            parent_pid=os.getpid(),
-            lock_path=self._lock_path,
-            poll_interval_s=self._watchdog_poll_s,
-            test_sink_file=self._test_sink_file,
-        )
+        spawn_kwargs: dict[str, Any] = {
+            "parent_pid": os.getpid(),
+            "lock_path": self._lock_path,
+            "poll_interval_s": self._watchdog_poll_s,
+            "test_sink_file": self._test_sink_file,
+        }
+        if self._owner_token:
+            spawn_kwargs["owner_token"] = self._owner_token
+        try:
+            self._watchdog_proc = self._watchdog_spawner(**spawn_kwargs)
+        except TypeError:
+            # Support custom test spawner stubs that do not accept owner_token.
+            spawn_kwargs.pop("owner_token", None)
+            self._watchdog_proc = self._watchdog_spawner(**spawn_kwargs)
         return getattr(self._watchdog_proc, "pid", None)
 
     def _stop_watchdog_locked(self) -> None:
@@ -735,9 +770,26 @@ class AGXPowerCap:
                     or probe_res.state.max_gpu_abs_power_mw
                 )
 
+            existing = _read_lock_marker(self._lock_path) if self._lock_path.exists() else None
+            if isinstance(existing, dict):
+                existing_tok = existing.get("owner_token")
+                existing_pid = existing.get("pid")
+                if (
+                    existing_tok
+                    and existing_tok != self._owner_token
+                    and isinstance(existing_pid, int)
+                    and _pid_is_alive(existing_pid)
+                ):
+                    raise AGXPowerCapError(
+                        f"Another live AGXPowerCap owner (pid={existing_pid}) holds {self._lock_path}."
+                    )
+            if self._owner_token is None:
+                self._owner_token = f"{os.getpid()}:{time.time_ns()}:{uuid.uuid4().hex[:12]}"
+
             # Persist lock marker BEFORE spawning watchdog or mutating IOKit.
             marker_payload: dict[str, Any] = {
                 "pid": os.getpid(),
+                "owner_token": self._owner_token,
                 "cap_mw": effective_mw,
                 "requested_mw": int(round(float(target_mw))),
                 "clamped_to_floor": clamped,
@@ -756,20 +808,30 @@ class AGXPowerCap:
             except Exception:
                 # Roll back lock marker & watchdog if the write itself failed and no prior cap was active.
                 if self._active_cap_mw is None:
-                    try:
-                        self._lock_path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                    if self._owns_lock_marker_locked():
+                        try:
+                            self._lock_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    self._owner_token = None
                     self._stop_watchdog_locked()
                     self._uninstall_hooks_locked()
                 raise
 
             self._active_cap_mw = effective_mw
             after = self._backend.read_properties()
+            readback_mw = after.max_gpu_abs_power_mw
+            cap_verified = bool(
+                readback_mw is not None and abs(int(readback_mw) - int(effective_mw)) <= 500
+            )
             return {
-                "applied_mw": effective_mw,
+                "applied_mw": int(readback_mw) if cap_verified and readback_mw is not None else None,
+                "effective_requested_mw": effective_mw,
                 "requested_mw": int(round(float(target_mw))),
+                "cap_verified": cap_verified,
+                "readback_mw": readback_mw,
                 "clamped_to_floor": clamped,
+                "owner_token": self._owner_token,
                 "watchdog_pid": wd_pid,
                 "lock_path": str(self._lock_path),
                 "readback": after.as_dict(),
@@ -785,14 +847,30 @@ class AGXPowerCap:
         return self.set_cap_mw(int(round(val_f * 1000.0)), clamp_floor=clamp_floor)
 
     def uncap(self) -> dict[str, Any]:
-        """Remove any active GPU power cap using ``-1000`` mW and clean up marker + watchdog."""
+        """Remove any active GPU power cap using ``-1000`` mW and clean up owned marker + watchdog."""
         with self._lock:
+            existing = _read_lock_marker(self._lock_path) if self._lock_path.exists() else None
+            if isinstance(existing, dict):
+                existing_tok = existing.get("owner_token")
+                if existing_tok and existing_tok != self._owner_token:
+                    raise AGXPowerCapError(
+                        f"Refused to uncap AGX lock marker {self._lock_path} owned by another probe."
+                    )
             self._backend.set_max_gpu_absolute_power_mw(UNCAP_SENTINEL_MW)
             self._active_cap_mw = None
-            try:
-                self._lock_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            can_unlink = (
+                self._owns_lock_marker_locked()
+                or (
+                    self._lock_path.exists()
+                    and not (isinstance(existing, dict) and existing.get("owner_token"))
+                )
+            )
+            if can_unlink:
+                try:
+                    self._lock_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self._owner_token = None
             self._stop_watchdog_locked()
             self._uninstall_hooks_locked()
             after = self._backend.read_properties()
@@ -807,7 +885,9 @@ class AGXPowerCap:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if self._active_cap_mw is not None or self._lock_path.exists():
+        # Never call uncap() from a read-only AGXPowerCap that never acquired a cap
+        # or does not own the lock marker on disk.
+        if self._active_cap_mw is not None or self._owns_lock_marker_locked():
             self.uncap()
 
 
@@ -816,50 +896,114 @@ def _run_detached_watchdog(
     parent_pid: int,
     lock_path: Path,
     poll_interval_s: float = DEFAULT_WATCHDOG_POLL_S,
+    owner_token: str | None = None,
     backend: AGXIOKitBackend | None = None,
     test_sink_file: Path | None = None,
+    max_reset_attempts: int = 8,
+    retry_backoff_s: float = 0.1,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> int:
-    """Detached safety loop: if ``parent_pid`` dies while ``lock_path`` exists, uncap immediately."""
+    """Detached safety loop: if ``parent_pid`` dies while its owned ``lock_path`` exists, uncap with retry."""
     stop_flag = False
 
     def _on_term(_sig: int, _frame: Any) -> None:
         nonlocal stop_flag
         stop_flag = True
 
-    signal.signal(signal.SIGTERM, _on_term)
-    signal.signal(signal.SIGINT, _on_term)
+    try:
+        signal.signal(signal.SIGTERM, _on_term)
+        signal.signal(signal.SIGINT, _on_term)
+    except ValueError:
+        # Allowed when exercised from a worker thread in unit tests.
+        pass
 
     poll = max(0.05, float(poll_interval_s))
     initial_ppid = os.getppid()
     is_direct_child = initial_ppid == parent_pid
 
-    while not stop_flag:
+    def _marker_still_owned() -> tuple[bool, dict[str, Any] | None]:
         if not lock_path.exists():
+            return False, None
+        marker = _read_lock_marker(lock_path)
+        if owner_token:
+            if not isinstance(marker, dict) or marker.get("owner_token") != owner_token:
+                return False, marker
+            return True, marker
+        if isinstance(marker, dict) and isinstance(marker.get("pid"), int):
+            if int(marker["pid"]) != int(parent_pid):
+                return False, marker
+        return True, marker
+
+    while not stop_flag:
+        owned, marker = _marker_still_owned()
+        if not owned:
             return 0
         parent_dead = (is_direct_child and os.getppid() != parent_pid) or (
             not _pid_is_alive(parent_pid)
         )
         if parent_dead:
-            # Parent died (e.g. SIGKILL / OOM) with cap marker still on disk!
-            if test_sink_file is not None:
-                _atomic_write_json(
-                    test_sink_file,
-                    {
-                        "event": "watchdog_uncap",
-                        "parent_pid": parent_pid,
-                        "sentinel_mw": UNCAP_SENTINEL_MW,
-                        "ts": time.time(),
-                    },
-                )
-            else:
-                io_backend = backend if backend is not None else DarwinAGXIOKitBackend()
-                io_backend.set_max_gpu_absolute_power_mw(UNCAP_SENTINEL_MW)
-            try:
-                lock_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            # Parent died (e.g. SIGKILL / OOM) with our owned cap marker still on disk!
+            attempts = max(1, int(max_reset_attempts))
+            base_backoff = max(0.0, float(retry_backoff_s))
+            last_exc: Exception | None = None
+            io_backend = backend if backend is not None else (
+                None if test_sink_file is not None else DarwinAGXIOKitBackend()
+            )
+            for attempt in range(attempts):
+                still_owned, marker = _marker_still_owned()
+                if not still_owned:
+                    return 0
+                try:
+                    if test_sink_file is not None:
+                        _atomic_write_json(
+                            test_sink_file,
+                            {
+                                "event": "watchdog_uncap",
+                                "parent_pid": parent_pid,
+                                "owner_token": owner_token,
+                                "sentinel_mw": UNCAP_SENTINEL_MW,
+                                "ts": time.time(),
+                            },
+                        )
+                    else:
+                        assert io_backend is not None
+                        io_backend.set_max_gpu_absolute_power_mw(UNCAP_SENTINEL_MW)
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt + 1 < attempts and not stop_flag:
+                        delay = min(2.0, base_backoff * (2 ** attempt))
+                        if delay > 0:
+                            sleep_fn(delay)
+            if last_exc is not None:
+                still_owned, latest = _marker_still_owned()
+                if still_owned:
+                    updated = dict(latest or {})
+                    updated["watchdog_recovery_error"] = f"{type(last_exc).__name__}: {last_exc}"
+                    updated["watchdog_failed_attempts"] = attempts
+                    updated["watchdog_last_attempt_at"] = time.time()
+                    try:
+                        _atomic_write_json(lock_path, updated)
+                    except OSError:
+                        pass
+                try:
+                    sys.stderr.write(
+                        f"[agx_power watchdog] failed to reset GPU power cap after {attempts} attempts: "
+                        f"{type(last_exc).__name__}: {last_exc}\n"
+                    )
+                    sys.stderr.flush()
+                except Exception:
+                    pass
+                return 1
+            still_owned, _ = _marker_still_owned()
+            if still_owned:
+                try:
+                    lock_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             return 0
-        time.sleep(poll)
+        sleep_fn(poll)
     return 0
 
 
@@ -883,6 +1027,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--parent-pid", type=int, default=0)
     p.add_argument("--lock-file", type=str, default=str(DEFAULT_LOCK_PATH))
     p.add_argument("--poll-interval", type=float, default=DEFAULT_WATCHDOG_POLL_S)
+    p.add_argument("--owner-token", type=str, default=None, help=argparse.SUPPRESS)
     p.add_argument("--test-sink-file", type=str, default=None, help=argparse.SUPPRESS)
     return p
 
@@ -897,6 +1042,7 @@ def main(argv: list[str] | None = None) -> int:
             parent_pid=args.parent_pid,
             lock_path=Path(args.lock_file).expanduser(),
             poll_interval_s=args.poll_interval,
+            owner_token=args.owner_token,
             test_sink_file=(
                 Path(args.test_sink_file).expanduser() if args.test_sink_file else None
             ),

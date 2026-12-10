@@ -399,11 +399,7 @@ def test_chat_stop_endpoints_emit_neutral_bridge_label_and_redacted_durable_stop
     assert len(rows) == 1
     assert rows[0]["stop_sequence_matched"].startswith("sha256:")
     assert rows[0]["openai_bridge_mode"] == "structured_tool_bridge"
-
-    # Legacy bridge module remains importable without breaking callers.
-    import mtplx.server.omlx_bridge as legacy_bridge
-
-    assert hasattr(legacy_bridge, "extract_tool_calls_with_thinking")
+    assert rows[0]["openai_bridge_policy_version"].startswith("structured_tool_bridge:")
 
 
 def test_chat_stream_stop_endpoint_redacts_durable_receipt_and_uses_neutral_bridge_label(

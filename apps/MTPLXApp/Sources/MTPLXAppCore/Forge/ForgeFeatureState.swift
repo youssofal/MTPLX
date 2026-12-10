@@ -239,7 +239,7 @@ public struct ForgeRecipe: Equatable, Sendable, Codable {
         modelType: String? = nil,
         bodyBits: Int = 4
     ) -> Bool {
-        bodyBits < 8 && isFreshFloatSource(format) && isQwen4ExpSource(repo: sourceRepo, modelType: modelType)
+        bodyBits == 4 && isFreshFloatSource(format) && isQwen4ExpSource(repo: sourceRepo, modelType: modelType)
     }
 
     /// Source-aware default matching the CLI planner (Law 2 3-surface parity):
@@ -299,9 +299,13 @@ public struct ForgeRecipe: Equatable, Sendable, Codable {
             moved.bodyMode = .affine
         } else if let sourceFormat, !Self.isFreshFloatSource(sourceFormat) {
             moved.bodyMode = .affine
-        } else if let sourceRepo,
-                  Self.isQwen4ExpSource(repo: sourceRepo, modelType: modelType),
-                  moved.bodyBits != 4
+        } else if (sourceRepo != nil || modelType != nil),
+                  !Self.supportsDefaultHadamard(
+                      format: sourceFormat ?? .bf16Native,
+                      sourceRepo: sourceRepo ?? "",
+                      modelType: modelType,
+                      bodyBits: moved.bodyBits
+                  )
         {
             moved.bodyMode = .affine
         }

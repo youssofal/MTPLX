@@ -635,17 +635,19 @@ struct RecipeAdvancedEditor: View {
     }
 
     private var allowsHadamard: Bool {
-        isFreshFloat && recipe.bodyBits < 8 && (!isQwen4Exp || recipe.bodyBits == 4)
+        ForgeRecipe.supportsDefaultHadamard(
+            format: sourceFormat,
+            sourceRepo: sourceRepo,
+            modelType: modelType,
+            bodyBits: recipe.bodyBits
+        )
     }
 
     private var modeOptions: [(ForgeRecipe.QuantMode, String)] {
         guard allowsHadamard else {
             return [(.affine, tr("Affine"))]
         }
-        if isQwen4Exp {
-            return [(.hadamard, tr("Hadamard")), (.affine, tr("Affine"))]
-        }
-        return [(.affine, tr("Affine")), (.hadamard, tr("Hadamard"))]
+        return [(.hadamard, tr("Hadamard")), (.affine, tr("Affine"))]
     }
 
     private var modeCaption: String {

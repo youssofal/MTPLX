@@ -1305,6 +1305,13 @@ def resolve_forge_recipe(
 
     preset_name = resolved.get("name")
     from_named_preset = isinstance(preset_name, str) and preset_name in NAMED_RECIPES
+    if from_named_preset and recommended_backend != "qwen4_exp":
+        raise ForgeError(
+            f"Recipe '{preset_name}' applies to Qwen 4 / Flash-Next (qwen4_exp) sources only; "
+            f"detected backend '{recommended_backend or 'generic'}' ({source_format}). "
+            "Omit --recipe or pass explicit --body-bits / --body-mode flags.",
+            code=2,
+        )
     if raw_cli_mode in ("hadamard", "affine"):
         body_mode_source = "explicit"
     elif requested_mode is None or (
@@ -1370,25 +1377,17 @@ def resolve_forge_recipe(
                 "Standard affine quantization is the default for 8-bit recipes."
                 if body_bits >= 8
                 else (
-                    "Standard affine quantization is the default for mlx_lm families "
-                    "(native Metal kernels for rotated mlx_lm modules arrive in 3.0.1; "
-                    "pass --body-mode hadamard to opt in)."
+                    "Standard affine quantization is used for mlx_lm families "
+                    "(Hadamard rotation for mlx_lm models arrives in 3.0.1)."
                 )
             )
         elif requested_mode == "hadamard":
-            if body_bits >= 8:
-                raise ForgeError(
-                    f"Hadamard rotation applies to <8-bit builds only, got {body_bits}-bit; "
-                    "use --body-mode affine for 8-bit recipes.",
-                    code=2,
-                )
-            body_mode = "hadamard"
-            routed_quant_mode = "hadamard"
-            lane = "mlx_lm_mixed"
-            native_metal_path = False
-            note = (
-                "Explicit Hadamard opt-in on mlx_lm family; native Metal kernels for rotated "
-                "mlx_lm modules arrive in 3.0.1."
+            raise ForgeError(
+                "Hadamard rotation (--body-mode hadamard) is supported for fresh 4-bit "
+                "Qwen 4 / Flash-Next (qwen4_exp) sources only; generic mlx_lm sources use "
+                "standard affine quantization (--body-mode affine) so the built pack loads "
+                "cleanly (rotated mlx_lm loader support arrives in 3.0.1).",
+                code=2,
             )
         else:
             body_mode = requested_mode
@@ -1919,10 +1918,10 @@ def _already_downloaded_source(
     """
 
     try:
-        from mtplx.hf_loader import resolve_model_path
+        from mtplx.hf_loader import _source_marker_matches, resolve_model_path
 
         path = resolve_model_path(repo_id, cache_dir=model_root)
-        if path.is_dir():
+        if path.is_dir() and _source_marker_matches(path, repo_id=repo_id, revision=None):
             return path, _source_sha_for_local_path(path)
     except Exception:
         pass
@@ -1931,15 +1930,16 @@ def _already_downloaded_source(
         from mtplx.hf_loader import (
             _cached_model_ready_for_repo,
             _hf_home_reuse_disabled,
+            _source_marker_matches,
             resolve_hf_repo_snapshot,
             safe_model_name,
         )
 
         # Also check ~/.mtplx/models when an explicit --model-root (e.g. external SSD)
         # was passed for build output while the source already lives in ~/.mtplx/models.
-        # Every fallback candidate must pass the same repository-aware identity check
-        # as resolve_model_path so a mismatched build under an official folder name
-        # is never reused.
+        # Every fallback candidate must pass both the repository-aware identity check
+        # and the source-marker comparator (even with revision=None) so a different
+        # publisher's same-named model is never reused.
         default_mtplx_root = Path.home() / ".mtplx" / "models"
         if default_mtplx_root.is_dir():
             for candidate_name in (
@@ -1949,8 +1949,10 @@ def _already_downloaded_source(
                 if not candidate_name:
                     continue
                 cand = default_mtplx_root / candidate_name
-                if _is_complete_forge_source_dir(cand) and _cached_model_ready_for_repo(
-                    cand, repo_id
+                if (
+                    _is_complete_forge_source_dir(cand)
+                    and _cached_model_ready_for_repo(cand, repo_id)
+                    and _source_marker_matches(cand, repo_id=repo_id, revision=None)
                 ):
                     return cand, _source_sha_for_local_path(cand)
 
@@ -1966,6 +1968,7 @@ def _already_downloaded_source(
                 snap is not None
                 and _is_complete_forge_source_dir(snap)
                 and _cached_model_ready_for_repo(snap, repo_id)
+                and _source_marker_matches(snap, repo_id=repo_id, revision=None)
             ):
                 return snap, _source_sha_for_local_path(snap)
     except Exception:

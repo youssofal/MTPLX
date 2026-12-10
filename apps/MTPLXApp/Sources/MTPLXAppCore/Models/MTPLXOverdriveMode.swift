@@ -118,6 +118,8 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
     public var appleCltm: Bool?
     /// Who is throttling clocks when active (e.g. `"apple_cltm"`).
     public var thermalThrottlingSource: String?
+    /// True when the host Mac advertises macOS High Power Mode (`pmset -g cap`).
+    public var highPowerModeSupported: Bool?
     /// Live High Power Mode active flag reported by the daemon.
     public var highPowerModeActive: Bool?
     /// Share of the sample window clamped by Apple CLTM (`0...100`).
@@ -170,6 +172,7 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
         powermodePausedByGuard: Bool? = nil,
         appleCltm: Bool? = nil,
         thermalThrottlingSource: String? = nil,
+        highPowerModeSupported: Bool? = nil,
         highPowerModeActive: Bool? = nil,
         gpuCltmClampedPct: Double? = nil,
         gpuCltmPState: String? = nil,
@@ -204,6 +207,7 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
         self.powermodePausedByGuard = powermodePausedByGuard
         self.appleCltm = appleCltm
         self.thermalThrottlingSource = thermalThrottlingSource
+        self.highPowerModeSupported = highPowerModeSupported
         self.highPowerModeActive = highPowerModeActive
         self.gpuCltmClampedPct = gpuCltmClampedPct
         self.gpuCltmPState = gpuCltmPState
@@ -240,6 +244,7 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
         case powermodePausedByGuard = "powermode_paused_by_guard"
         case appleCltm = "apple_cltm"
         case thermalThrottlingSource = "thermal_throttling_source"
+        case highPowerModeSupported = "high_power_mode_supported"
         case highPowerModeActive = "high_power_mode_active"
         case gpuCltmClampedPct = "gpu_cltm_clamped_pct"
         case gpuCltmPState = "gpu_cltm_pstate"
@@ -304,6 +309,7 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
         powermodePausedByGuard = try? container.decodeIfPresent(Bool.self, forKey: .powermodePausedByGuard)
         appleCltm = try? container.decodeIfPresent(Bool.self, forKey: .appleCltm)
         thermalThrottlingSource = text(.thermalThrottlingSource)
+        highPowerModeSupported = try? container.decodeIfPresent(Bool.self, forKey: .highPowerModeSupported)
         highPowerModeActive = try? container.decodeIfPresent(Bool.self, forKey: .highPowerModeActive)
         gpuCltmClampedPct = number(.gpuCltmClampedPct)
         gpuCltmPState = text(.gpuCltmPState)
@@ -410,12 +416,13 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
     }
 
     /// True when Overdrive requested High Power Mode (`mode == "max"`) on a
-    /// supported Mac, the guard has not paused it, and live telemetry confirms
-    /// High Power Mode is still off (for example, when passwordless `pmset`
-    /// cannot switch it automatically).
+    /// Mac confirmed to support High Power Mode (`high_power_mode_supported == true`),
+    /// the guard has not paused it, and live telemetry for the active power source
+    /// confirms High Power Mode is still off.
     public var needsManualHighPowerMode: Bool {
         guard effectiveMode == .max,
               isSupported,
+              highPowerModeSupported == true,
               !isFanlessChassis,
               !isHighPowerPausedByGuard,
               !isOnLowBattery

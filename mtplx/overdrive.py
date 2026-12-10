@@ -2214,6 +2214,56 @@ def _read_powermodes_iokit() -> tuple[int | None, int | None]:
         return (None, None)
 
 
+def _read_active_power_source_iokit() -> str | None:
+    """Read active macOS power source (``'ac'`` or ``'battery'``) passively via IOKit."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        iokit = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+        cf = ctypes.CDLL(
+            "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+        )
+        copy_info = getattr(iokit, "IOPSCopyPowerSourcesInfo", None)
+        get_type = getattr(iokit, "IOPSGetProvidingPowerSourceType", None)
+        if copy_info is None or get_type is None:
+            return None
+        copy_info.argtypes = []
+        copy_info.restype = ctypes.c_void_p
+        get_type.argtypes = [ctypes.c_void_p]
+        get_type.restype = ctypes.c_void_p
+        cf.CFStringGetCString.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_long,
+            ctypes.c_uint32,
+        ]
+        cf.CFStringGetCString.restype = ctypes.c_bool
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        cf.CFRelease.restype = None
+
+        blob = copy_info()
+        if not blob:
+            return None
+        try:
+            src_ref = get_type(blob)
+            if not src_ref:
+                return None
+            buf = ctypes.create_string_buffer(128)
+            k_utf8 = 0x08000100
+            if not cf.CFStringGetCString(src_ref, buf, len(buf), k_utf8):
+                return None
+            raw = buf.value.decode("utf-8", errors="ignore").strip().lower()
+            if "battery" in raw:
+                return "battery"
+            if "ac" in raw or "ups" in raw:
+                return "ac"
+            return None
+        finally:
+            cf.CFRelease(blob)
+    except Exception:
+        return None
+
+
 OVERDRIVE_POWER_BACKUP_PATH = Path.home() / ".mtplx" / "overdrive-power-backup.json"
 
 
@@ -2261,6 +2311,7 @@ class PowerModeController:
         self._mutated_battery = False
         self._live_powermode: int | None = None
         self._live_battery_powermode: int | None = None
+        self._live_power_source: str | None = None
         self._paused_by_guard = False
         self._high_power_active = False
         self._last_error: str | None = None
@@ -2296,6 +2347,21 @@ class PowerModeController:
     def live_battery_powermode(self) -> int | None:
         with self._lock:
             return self._live_battery_powermode
+
+    @property
+    def live_power_source(self) -> str | None:
+        with self._lock:
+            return self._live_power_source
+
+    @property
+    def active_live_powermode(self) -> int | None:
+        with self._lock:
+            if self._live_power_source == "battery" and self._live_battery_powermode is not None:
+                return self._live_battery_powermode
+            return self._live_powermode
+
+    def read_power_source(self) -> str | None:
+        return _read_active_power_source_iokit()
 
     @property
     def paused_by_guard(self) -> bool:
@@ -2541,19 +2607,30 @@ class PowerModeController:
     def refresh_live_powermodes(
         self, *, allow_subprocess: bool = False
     ) -> tuple[int | None, int | None]:
-        """Passive read-only probe populating live AC/battery powermode without writing pmset."""
+        """Passive read-only probe populating live AC/battery powermode and active source without writing pmset."""
         try:
             ac_mode, batt_mode = self.read_powermodes(allow_subprocess=allow_subprocess)
         except TypeError:
             # Support 0-arg test overrides on custom PowerModeController stubs.
             ac_mode, batt_mode = self.read_powermodes()
+        try:
+            source = self.read_power_source()
+        except Exception:
+            source = None
         with self._lock:
+            if source is not None:
+                self._live_power_source = source
             if ac_mode is not None:
                 self._live_powermode = ac_mode
             if batt_mode is not None:
                 self._live_battery_powermode = batt_mode
-            if not self._mutated and not self._mutated_battery and ac_mode is not None:
-                self._high_power_active = ac_mode == 2
+            active_mode = (
+                self._live_battery_powermode
+                if self._live_power_source == "battery" and self._live_battery_powermode is not None
+                else self._live_powermode
+            )
+            if not self._mutated and not self._mutated_battery and active_mode is not None:
+                self._high_power_active = active_mode == 2
         return (ac_mode, batt_mode)
 
     def read_ac_powermode(self) -> int | None:
@@ -4412,7 +4489,21 @@ class OverdriveGovernor:
             pkg_w_rounded = (
                 round(self._package_w, 2) if self._package_w is not None else None
             )
-            live_pm = getattr(self._power_mode, "live_powermode", None)
+            active_pm = getattr(self._power_mode, "active_live_powermode", None)
+            live_ac_pm = getattr(self._power_mode, "live_powermode", None)
+            live_batt_pm = getattr(self._power_mode, "live_battery_powermode", None)
+            live_source = getattr(self._power_mode, "live_power_source", None)
+            live_pm = active_pm if active_pm is not None else live_ac_pm
+            hp_support_fn = getattr(self._power_mode, "supports_high_power_mode", None)
+            hp_supported: bool | None = None
+            if callable(hp_support_fn):
+                if self._platform != "darwin" or self.chassis_class == CHASSIS_MACBOOK_AIR or self._fan_count == 0:
+                    hp_supported = False
+                else:
+                    try:
+                        hp_supported = bool(hp_support_fn())
+                    except Exception:
+                        hp_supported = None
             high_power_live = bool(
                 (
                     self._high_power_active
@@ -4467,6 +4558,10 @@ class OverdriveGovernor:
                 "recovery_countdown_s": self._recovery_countdown_locked(now),
                 "thermal_pressure": self._thermal_pressure,
                 "live_powermode": live_pm,
+                "live_ac_powermode": live_ac_pm,
+                "live_battery_powermode": live_batt_pm,
+                "power_source": live_source,
+                "high_power_mode_supported": hp_supported,
                 "powermode_paused_by_guard": bool(self._powermode_paused_by_guard),
                 "thermal_throttling_source": self._thermal_throttling_source_locked(),
                 "high_power_mode_active": high_power_live,

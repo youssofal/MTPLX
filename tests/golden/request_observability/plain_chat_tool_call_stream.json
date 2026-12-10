@@ -161,8 +161,8 @@
  "mtp_history_window_tokens": 0,
  "mtplx_control_owner": "client",
  "new_prefill_tokens": 3,
- "openai_bridge_mode": "omlx_style",
- "openai_bridge_policy_version": "omlx_style:preserve_history:parse_at_completion:tool_digest:v4",
+ "openai_bridge_mode": "structured_tool_bridge",
+ "openai_bridge_policy_version": "structured_tool_bridge:preserve_history:parse_at_completion:tool_digest:v4",
  "opencode_prompt_contract_profile": "none",
  "opencode_short_context_depth_policy": {
   "active": false,

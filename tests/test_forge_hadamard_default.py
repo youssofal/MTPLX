@@ -361,15 +361,14 @@ def test_forge_build_dry_run_json_matrix(
     assert plan["native_metal_path"] is True
     assert "3.0.1" in plan["note"]
 
-    # 6. mlx_lm explicit opt-in --body-mode hadamard -> accepted in planner with 3.0.1 note
+    # 6. mlx_lm explicit --body-mode hadamard & qwen4-* named presets are rejected BEFORE conversion
     rc = main(["forge", "build", "--repo", "Qwen/Qwen3.8-27B", "--body-mode", "hadamard", "--dry-run", "--json"])
-    assert rc == 0
-    plan = json.loads(capsys.readouterr().out)
-    assert plan["body_mode"] == "hadamard"
-    assert plan["body_mode_source"] == "explicit"
-    assert plan["lane"] == "mlx_lm_mixed"
-    assert plan["native_metal_path"] is False
-    assert "3.0.1" in plan["note"]
+    assert rc == 2
+    assert "qwen4_exp" in capsys.readouterr().err
+
+    rc = main(["forge", "build", "--repo", "Qwen/Qwen3.8-27B", "--recipe", "qwen4-optimized-speed", "--dry-run", "--json"])
+    assert rc == 2
+    assert "qwen4_exp" in capsys.readouterr().err
 
     # 7. Human-readable --dry-run (no --json) displays active body mode cleanly without em dashes
     rc = main(["forge", "build", "--repo", "Qwen/Qwen3.8-27B", "--dry-run"])

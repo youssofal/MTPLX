@@ -717,6 +717,7 @@ class StaticContextRing:
         self.start = 0
         self.end = 0
         self.initialized = False
+        self._producer_identity: str | None = None
         self.allocations = 0
         self.keys: list[mx.array] = []
         self.values: list[mx.array] = []
@@ -755,6 +756,7 @@ class StaticContextRing:
         self.start = 0
         self.end = 0
         self.initialized = False
+        self._producer_identity: str | None = None
 
     def clone(self) -> "StaticContextRing":
         """Return an isolated private-buffer clone safe for in-place Metal replay."""
@@ -773,6 +775,7 @@ class StaticContextRing:
         out.end = self.end
         out.initialized = self.initialized
         out.allocations = self.allocations
+        out._producer_identity = getattr(self, "_producer_identity", None)
         out.keys = [private_copy(k) for k in self.keys]
         out.values = [private_copy(v) for v in self.values]
         if out.keys or out.values:
@@ -1080,7 +1083,7 @@ class FastBlockDrafterRuntime:
             req = int(initial_capacity or _DEFAULT_UNBOUNDED_MIN_CAP)
             cap = _next_pow2(max(req, _DEFAULT_UNBOUNDED_MIN_CAP))
         ring_dtype = self._default_ring_dtype() if dtype is None else dtype
-        return StaticContextRing(
+        ring = StaticContextRing(
             num_layers=self.spec.num_layers,
             num_kv_heads=self.spec.num_kv_heads,
             head_dim=self.spec.head_dim,
@@ -1089,6 +1092,8 @@ class FastBlockDrafterRuntime:
             dtype=ring_dtype,
             window=win,
         )
+        ring._producer_identity = getattr(self, "producer_identity", None)
+        return ring
 
     def _infer_kv_dtype(self, taps_dtype: mx.Dtype) -> mx.Dtype:
         """Keep ring KV in the drafter's native stream dtype (never promote fp16+bf16 to fp32)."""

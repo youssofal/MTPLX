@@ -10581,6 +10581,11 @@ _OPENAI_BRIDGE_MODE = "structured_tool_bridge"
 _OPENAI_BRIDGE_POLICY_VERSION = (
     "omlx_style:preserve_history:parse_at_completion:tool_digest:v4"
 )
+# Public receipt label without rival prefix; _OPENAI_BRIDGE_POLICY_VERSION stays
+# pinned inside _trunk_kv_policy_fingerprint so existing RAM/SSD cache entries remain valid.
+_OPENAI_BRIDGE_PUBLIC_POLICY_VERSION = (
+    "structured_tool_bridge:preserve_history:parse_at_completion:tool_digest:v4"
+)
 _MTPLX_TOOL_CONTRACT_POLICY_VERSION = "soft_schema_contract:native_xml:whole_file_reads:no_content_echo:edit_oldstring:post_tool_continue:agent_tail:dated:v13"
 _MTPLX_NO_TOOL_CONTRACT_POLICY_VERSION = "no_tool_direct_reply:v1"
 _MTPLX_POST_TOOL_ANSWER_POLICY_VERSION = "post_tool_full_answer:dated:v2"
@@ -23921,7 +23926,7 @@ def _mtplx_app_capabilities() -> dict[str, Any]:
             "startup_ownership": True,
             "strict_max_fan_startup": True,
             "thermal_actual_ramp_verification": True,
-            "omlx_style_tool_parser": True,
+            "structured_tool_parser": True,
             "parse_tools_at_completion": True,
             "early_tool_cancel_default": False,
             "hidden_generation_repair_default": False,
@@ -34165,6 +34170,8 @@ class _Qwen4ConcurrencyGate:
             or kwargs.get("client_controls")
             or kwargs.get("first_token_logprobs_top_k") is not None
             or kwargs.get("vision_splice") is not None
+            or kwargs.get("thinking_guard") is not None
+            or _request_has_active_thinking_budget(state, obs)
         ):
             return False
 
@@ -40089,7 +40096,7 @@ def _bridge_policy_observability(
 ) -> dict[str, Any]:
     effective_tool_prompt_mode = _normalize_tool_prompt_mode(tool_prompt_mode)
     return {
-        "openai_bridge_policy_version": _OPENAI_BRIDGE_POLICY_VERSION,
+        "openai_bridge_policy_version": _OPENAI_BRIDGE_PUBLIC_POLICY_VERSION,
         "tool_prompt_mode": effective_tool_prompt_mode,
         "tool_contract_policy_version": _tool_prompt_policy_version_for_request(
             tools_active=tools_active,
@@ -53287,6 +53294,34 @@ def _agent_thinking_budget(
     except ValueError:
         return False, 3072
     return budget > 0, budget
+
+
+def _request_has_active_thinking_budget(
+    state: Any,
+    request_observability: Mapping[str, Any] | None,
+) -> bool:
+    """True when this request has an effective ThinkingGuard budget that the
+    unguarded V3 concurrent batch driver does not enforce."""
+    obs = request_observability or {}
+    if not bool(obs.get("request_enable_thinking")):
+        return False
+    raw_env = (os.environ.get("MTPLX_THINKING_BUDGET") or "").strip().lower()
+    if raw_env in {"off", "0", "false", "no", "none"}:
+        return False
+    if int(obs.get("request_thinking_budget") or 0) > 0:
+        return True
+    try:
+        operator = _agent_thinking_budget(state, obs)
+    except Exception:
+        return False
+    if operator is None:
+        return False
+    if operator[0] and int(operator[1]) > 0:
+        return True
+    try:
+        return int(raw_env) > 0
+    except ValueError:
+        return False
 
 
 def _thinking_guard_config_for_request(

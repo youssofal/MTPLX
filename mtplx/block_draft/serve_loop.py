@@ -1132,6 +1132,22 @@ def load_or_cached_block_drafter(
         compact_head=compact_head,
         compact_ids=compact_ids,
     )
+    import hashlib as _hashlib
+
+    _prod_payload = "|".join(
+        [
+            str(resolved),
+            str(effective_bits),
+            str(int(effective_group_size)),
+            str(int(bool(quantize_selector))),
+            str(int(bool(effective_h32))),
+            str(int(drafter.spec.num_layers)),
+            str(int(drafter.spec.num_kv_heads)),
+            str(int(drafter.spec.head_dim)),
+            ",".join(str(int(l)) for l in drafter.spec.tap_layers),
+        ]
+    )
+    drafter_rt.producer_identity = _hashlib.sha256(_prod_payload.encode("utf-8")).hexdigest()[:24]
     try:
         resident_bytes = int(drafter_parameter_bytes(drafter))
     except Exception:
@@ -6785,7 +6801,18 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             _smode_scope(self.smode_session, "small_batch_dense_verify_scope"),
             _smode_scope(self.smode_session, "tiered_rot_kv_attention_scope"),
         ):
-            logits = self.text_model(input_ids, cache=self.cache, taps=taps_dict)
+            if self.is_widened:
+                logits = self.text_model(input_ids, cache=self.cache, taps=taps_dict)
+            else:
+                logits = _forward_prefill_chunk(
+                    self.text_model,
+                    input_ids,
+                    self.cache,
+                    input_embeddings=None,
+                    emit_logits=True,
+                    logits_keep=1,
+                    taps=taps_dict,
+                )
         logits_1d = logits[0, -1, :] if logits.ndim == 3 else logits[-1, :]
         tap_2d: mx.array | None = None
         if taps_dict is not None:
@@ -7000,6 +7027,7 @@ def pack_block_draft_ring_snapshot(
     *,
     max_rows: int = BLOCK_DRAFT_RING_MAX_PERSIST_ROWS,
     max_bytes: int = BLOCK_DRAFT_RING_MAX_PERSIST_BYTES,
+    producer_identity: str | None = None,
 ) -> dict[str, Any] | None:
     """Pack a bounded, detached snapshot of a DFlash2 context ring for RAM/SSD persistence.
 
@@ -7061,7 +7089,12 @@ def pack_block_draft_ring_snapshot(
     )
     if actual_bytes > int(max_bytes):
         return None
-    return {
+    prod_id = str(
+        producer_identity
+        if producer_identity is not None
+        else (getattr(ring, "_producer_identity", None) or "")
+    )
+    snap: dict[str, Any] = {
         "version": 1,
         "start": int(keep_start),
         "end": int(end),
@@ -7073,6 +7106,9 @@ def pack_block_draft_ring_snapshot(
         "keys": packed_keys,
         "values": packed_values,
     }
+    if prod_id:
+        snap["producer_identity"] = prod_id
+    return snap
 
 
 def _packed_ring_covers_length(payload: Any, target_end: int) -> bool:
@@ -7142,6 +7178,10 @@ def restore_block_draft_ring_snapshot(
         return None
     spec = getattr(drafter_rt, "spec", None)
     if spec is None or not callable(getattr(drafter_rt, "new_ring", None)):
+        return None
+    expected_producer = str(getattr(drafter_rt, "producer_identity", None) or "")
+    saved_producer = str(payload.get("producer_identity") or "")
+    if (expected_producer or saved_producer) and expected_producer != saved_producer:
         return None
     keys = payload.get("keys")
     values = payload.get("values")
@@ -8149,6 +8189,7 @@ def generate_block_draft(
             and int(restored_length) > 0
             and prompt_taps_start == int(restored_length)
         ):
+            expected_prod = str(getattr(drafter_rt, "producer_identity", None) or "")
             if isinstance(restored_ring, Mapping):
                 ring = restore_block_draft_ring_snapshot(
                     restored_ring,
@@ -8157,30 +8198,35 @@ def generate_block_draft(
                     headroom=want_ring_headroom,
                     initial_capacity=unbounded_init_cap,
                 )
-            elif (
-                int(getattr(restored_ring, "end", -1)) == int(restored_length)
-                and (
-                    want_ring_cap is None
-                    or int(getattr(restored_ring, "capacity", -1)) == want_ring_cap
-                )
-                and callable(getattr(restored_ring, "clone", None))
-            ):
-                ring = restored_ring.clone()
-                ring.ensure_dtype(drafter_rt._default_ring_dtype())
-            elif (
-                int(getattr(restored_ring, "start", 0))
-                < int(restored_length)
-                <= int(getattr(restored_ring, "end", -1))
-            ):
-                repacked = pack_block_draft_ring_snapshot(restored_ring)
-                if repacked is not None:
-                    ring = restore_block_draft_ring_snapshot(
-                        repacked,
-                        drafter_rt,
-                        expected_end=int(restored_length),
-                        headroom=want_ring_headroom,
-                        initial_capacity=unbounded_init_cap,
+            else:
+                live_prod = str(getattr(restored_ring, "_producer_identity", None) or "")
+                prod_ok = not (expected_prod or live_prod) or expected_prod == live_prod
+                if (
+                    prod_ok
+                    and int(getattr(restored_ring, "end", -1)) == int(restored_length)
+                    and (
+                        want_ring_cap is None
+                        or int(getattr(restored_ring, "capacity", -1)) == want_ring_cap
                     )
+                    and callable(getattr(restored_ring, "clone", None))
+                ):
+                    ring = restored_ring.clone()
+                    ring.ensure_dtype(drafter_rt._default_ring_dtype())
+                elif (
+                    prod_ok
+                    and int(getattr(restored_ring, "start", 0))
+                    < int(restored_length)
+                    <= int(getattr(restored_ring, "end", -1))
+                ):
+                    repacked = pack_block_draft_ring_snapshot(restored_ring)
+                    if repacked is not None:
+                        ring = restore_block_draft_ring_snapshot(
+                            repacked,
+                            drafter_rt,
+                            expected_end=int(restored_length),
+                            headroom=want_ring_headroom,
+                            initial_capacity=unbounded_init_cap,
+                        )
         if ring is None:
             ring = drafter_rt.new_ring(
                 initial_capacity=unbounded_init_cap,

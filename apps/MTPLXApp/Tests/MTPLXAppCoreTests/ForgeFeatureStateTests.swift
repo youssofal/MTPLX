@@ -480,6 +480,16 @@ final class ForgeFeatureStateTests: XCTestCase {
                 sourceRepo: "owner/model"
             )
         XCTAssertEqual(prequant.bodyMode, .affine)
+
+        // Generic non-qwen4_exp fresh BF16 sources (e.g. Qwen3.8-27B) also coerce Hadamard -> Affine.
+        let genericDense = ForgeRecipe(bodyBits: 4, bodyGroupSize: 64, bodyMode: .hadamard)
+            .constrained(
+                to: ForgeRecipe.allBodyFormats,
+                sourceFormat: .bf16Native,
+                sourceRepo: "Qwen/Qwen3.8-27B",
+                modelType: "qwen3_5"
+            )
+        XCTAssertEqual(genericDense.bodyMode, .affine)
     }
 
     func testForgeRecipeCodableRoundTripsHadamardAndLegacyMissingBodyMode() throws {

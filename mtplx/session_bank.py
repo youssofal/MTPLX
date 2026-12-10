@@ -6621,6 +6621,8 @@ class SessionBank:
                         )
             entry_aux = getattr(entry, "boundary_aux_state", None)
             if isinstance(entry_aux, dict):
+                donor_freed = 0 if entry.live_ref_only else int(entry.nbytes)
+                max_bytes = self.effective_max_bytes()
                 for raw_pos, aux_val in entry_aux.items():
                     pos = int(raw_pos)
                     if (
@@ -6628,7 +6630,18 @@ class SessionBank:
                         and pos not in container.boundary_aux_state
                         and aux_val
                     ):
-                        container.boundary_aux_state[pos] = _clone_tree(aux_val)
+                        cloned_aux = _clone_tree(aux_val)
+                        delta = _tree_nbytes(cloned_aux)
+                        projected_total = self.total_nbytes + delta - donor_freed
+                        if delta > 0 and projected_total > max_bytes:
+                            continue
+                        container.boundary_aux_state[pos] = cloned_aux
+                        if container.live_ref_only:
+                            container.lease_aux_nbytes = max(
+                                0, int(container.lease_aux_nbytes) + delta
+                            )
+                        else:
+                            container.nbytes = max(0, int(container.nbytes) + delta)
             if entry.session_id == container.session_id:
                 self._inherit_entry_hits(container, entry)
             self._evict_entry(entry, reason="superseded_by_longer_prefix")
