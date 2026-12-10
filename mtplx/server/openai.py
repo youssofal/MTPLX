@@ -55601,15 +55601,46 @@ def create_app(state: ServerState) -> FastAPI:
         archived["ram_cache_unchanged"] = True
         return archived
 
+    def _codex_default_reasoning_level() -> str:
+        from mtplx.reasoning_effort import QWEN4_DEFAULT_EFFORT
+        from mtplx.server.codex_models import normalize_codex_reasoning_level
+
+        raw = getattr(getattr(state, "args", None), "reasoning_effort", None)
+        raw_norm = str(raw or "").strip().lower()
+        if raw_norm in {"low", "medium", "high", "xhigh", "max"}:
+            return normalize_codex_reasoning_level(raw_norm)
+        try:
+            if _uses_qwen4_effort_ladder(state):
+                return normalize_codex_reasoning_level(QWEN4_DEFAULT_EFFORT)
+        except Exception:
+            pass
+        try:
+            codec = _reasoning_codec_for_state(state)
+            if getattr(codec, "default_effort", None):
+                return normalize_codex_reasoning_level(codec.default_effort)
+        except Exception:
+            pass
+        return normalize_codex_reasoning_level(raw)
+
     @app.get("/v1/models")
-    def list_models(capability: str | None = None) -> dict[str, Any]:
+    def list_models(
+        request: Request,
+        capability: str | None = None,
+        client_version: str | None = None,
+    ) -> dict[str, Any]:
         # The default listing is chat-only. Every OpenAI-compatible client
         # (OpenCode, Cline, Continue, ...) enumerates /v1/models to offer a
         # chat model picker; mixing embedders and rerankers into that list
         # gets them selected as chat targets, which can only end in a 400 or
-        # — worse — a silent answer from the wrong model. Retrieval models
+        # worse, a silent answer from the wrong model. Retrieval models
         # are listed on request via ?capability=embedding|rerank, and every
         # entry carries its `capability` so callers never have to guess.
+        from mtplx.server.codex_models import (
+            build_codex_model_info,
+            is_codex_models_request,
+            resolve_model_catalog_and_display,
+        )
+
         wanted = str(capability).strip().lower() if capability is not None else None
         if wanted is not None and wanted not in {"chat", "embedding", "rerank"}:
             raise HTTPException(
@@ -55621,7 +55652,9 @@ def create_app(state: ServerState) -> FastAPI:
             )
         now = int(time.time())
         entries: list[dict[str, Any]] = []
+        has_vision = False
         if wanted in (None, "chat"):
+            has_vision = _server_vision_spec(state) is not None
             entries.append(
                 {
                     "id": state.model_id,
@@ -55629,9 +55662,9 @@ def create_app(state: ServerState) -> FastAPI:
                     "created": now,
                     "owned_by": "mtplx",
                     "capability": "chat",
-                    "supports_vision": _server_vision_spec(state) is not None,
+                    "supports_vision": has_vision,
                     "modalities": {
-                        "input": ["text", "image"] if _server_vision_spec(state) is not None else ["text"],
+                        "input": ["text", "image"] if has_vision else ["text"],
                         "output": ["text"],
                     },
                     "context_length": state.context_window,
@@ -55660,7 +55693,33 @@ def create_app(state: ServerState) -> FastAPI:
                         "max_model_len": descriptor["max_tokens"],
                     }
                 )
-        return {"object": "list", "data": entries}
+        payload: dict[str, Any] = {"object": "list", "data": entries}
+        if is_codex_models_request(
+            client_header=request.headers.get("x-mtplx-client"),
+            client_version=client_version,
+        ):
+            codex_models: list[dict[str, Any]] = []
+            if wanted in (None, "chat"):
+                model_path = getattr(getattr(state, "runtime", None), "model_path", None)
+                model_ref = getattr(getattr(state, "args", None), "model", None)
+                display_name, description, _ = resolve_model_catalog_and_display(
+                    model_id=state.model_id,
+                    model_path=model_path,
+                    model_ref=model_ref,
+                )
+                codex_models.append(
+                    build_codex_model_info(
+                        slug=state.model_id,
+                        display_name=display_name,
+                        description=description,
+                        context_window=state.context_window,
+                        supports_vision=has_vision,
+                        default_reasoning_level=_codex_default_reasoning_level(),
+                        priority=0,
+                    )
+                )
+            payload["models"] = codex_models
+        return payload
 
     @app.post("/v1/embeddings")
     async def embeddings(request: EmbeddingsRequest) -> Response:

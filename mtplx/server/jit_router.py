@@ -1489,9 +1489,22 @@ def make_handler(
                 self.close_connection = True
 
         def _models(self) -> None:
+            from mtplx.server.codex_models import (
+                build_codex_model_info,
+                is_codex_models_request,
+                resolve_model_catalog_and_display,
+            )
+
             query = self.path.partition("?")[2]
             qs = parse_qs(query, keep_blank_values=True)
             raw_capability = qs["capability"][-1] if "capability" in qs else None
+            client_version = (
+                qs["client_version"][-1] if "client_version" in qs else None
+            )
+            codex_request = is_codex_models_request(
+                client_header=self.headers.get("x-mtplx-client"),
+                client_version=client_version,
+            )
             capability = (
                 raw_capability.strip().lower() if raw_capability is not None else None
             )
@@ -1515,18 +1528,25 @@ def make_handler(
                     except JitError as err:
                         if err.code not in {"no_model_loaded", "model_swapping"}:
                             raise
-                self._send_json(
-                    200,
-                    {"object": "list", "data": supervisor.retrieval_models(capability)},
-                )
+                retrieval_payload: dict[str, Any] = {
+                    "object": "list",
+                    "data": supervisor.retrieval_models(capability),
+                }
+                if codex_request:
+                    retrieval_payload["models"] = []
+                self._send_json(200, retrieval_payload)
                 return
             loaded, port = supervisor.snapshot()
             child_entry: dict[str, Any] = {}
+            child_codex_entry: dict[str, Any] = {}
             if port is not None:
                 child_entry = _child_chat_entry(port)
+                if codex_request:
+                    child_codex_entry = _child_codex_model_entry(port)
             now = int(time.time())
             data = []
-            for model in supervisor.models(refresh=True):
+            installed_models = supervisor.models(refresh=True)
+            for model in installed_models:
                 is_loaded = _same_model_ref(loaded, model)
                 entry: dict[str, Any] = {
                     "id": model.model_id,
@@ -1547,7 +1567,50 @@ def make_handler(
                         if field in child_entry:
                             entry[field] = child_entry[field]
                 data.append(entry)
-            self._send_json(200, {"object": "list", "data": data})
+            payload: dict[str, Any] = {"object": "list", "data": data}
+            if codex_request:
+                has_loaded_in_list = any(
+                    _same_model_ref(loaded, model) for model in installed_models
+                )
+                codex_models: list[dict[str, Any]] = []
+                next_priority = 1 if has_loaded_in_list else 0
+                for model in installed_models:
+                    is_loaded = _same_model_ref(loaded, model)
+                    if is_loaded and child_codex_entry:
+                        codex_item = dict(child_codex_entry)
+                        codex_item["slug"] = model.model_id
+                        codex_item["priority"] = 0
+                        codex_models.append(codex_item)
+                        continue
+                    display_name, description, catalog_vision = (
+                        resolve_model_catalog_and_display(
+                            model_id=model.model_id,
+                            model_ref=model.ref,
+                        )
+                    )
+                    if is_loaded and "supports_vision" in child_entry:
+                        supports_vision = bool(child_entry["supports_vision"])
+                    else:
+                        supports_vision = bool(catalog_vision)
+                    context_window = (
+                        child_entry.get("context_length") if is_loaded else None
+                    )
+                    priority = 0 if is_loaded else next_priority
+                    if not is_loaded:
+                        next_priority += 1
+                    codex_models.append(
+                        build_codex_model_info(
+                            slug=model.model_id,
+                            display_name=display_name,
+                            description=description,
+                            context_window=context_window,
+                            supports_vision=supports_vision,
+                            priority=priority,
+                        )
+                    )
+                codex_models.sort(key=lambda item: int(item.get("priority", 0)))
+                payload["models"] = codex_models
+            self._send_json(200, payload)
 
         def _health(self) -> None:
             loaded, port = supervisor.snapshot()
@@ -1760,6 +1823,14 @@ def _child_chat_entry(port: int) -> dict[str, Any]:
     for entry in listing.get("data") or []:
         if isinstance(entry, dict) and entry.get("capability") == "chat":
             return entry
+    return {}
+
+
+def _child_codex_model_entry(port: int) -> dict[str, Any]:
+    listing = _child_json(port, "/v1/models?client_version=1") or {}
+    for entry in listing.get("models") or []:
+        if isinstance(entry, dict) and entry.get("slug"):
+            return dict(entry)
     return {}
 
 

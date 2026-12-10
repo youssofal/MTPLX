@@ -357,3 +357,292 @@ def test_an_app_image_turn_reaches_the_vision_path(monkeypatch):
     response, _calls = _post(monkeypatch, _app_turn("medium", [_developer("Be brief."), image_turn]))
     assert response.status_code == 400
     assert "no vision tower" in response.json()["error"]["message"]
+
+
+# --- GET /v1/models: Codex ModelsResponse vs standard OpenAI list -------------
+
+
+_CODEX_REQUIRED_MODEL_KEYS = {
+    "slug",
+    "display_name",
+    "description",
+    "default_reasoning_level",
+    "supported_reasoning_levels",
+    "shell_type",
+    "visibility",
+    "supported_in_api",
+    "priority",
+    "model_messages",
+    "support_verbosity",
+    "truncation_policy",
+    "experimental_supported_tools",
+    "input_modalities",
+    "effective_context_window_percent",
+    "supports_reasoning_effort_updates",
+}
+
+
+def _models_client(
+    *,
+    model_id: str = "mtplx-qwen4-35b-a3b-bare-speed",
+    context_window: int = 262144,
+    vision: bool = True,
+    reasoning_effort: str = "xhigh",
+    model_path=None,
+    args_model: str | None = None,
+):
+    from fastapi.testclient import TestClient
+
+    from tests.test_server_openai import _fake_state
+
+    state = _fake_state()
+    state.model_id = model_id
+    state.context_window = context_window
+    state.args.reasoning_effort = reasoning_effort
+    if model_path is not None:
+        state.runtime.model_path = model_path
+    if args_model is not None:
+        state.args.model = args_model
+    state._vision_spec_cache = object() if vision else None
+    return TestClient(openai.create_app(state))
+
+
+def test_models_endpoint_stays_standard_openai_for_non_codex_clients():
+    client = _models_client()
+    for headers in ({}, {"x-mtplx-client": "opencode"}, {"x-mtplx-client": "pi"}):
+        resp = client.get("/v1/models", headers=headers)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert set(body.keys()) == {"object", "data"}
+        assert body["object"] == "list"
+        assert body["data"][0]["id"] == "mtplx-qwen4-35b-a3b-bare-speed"
+        assert body["data"][0]["supports_vision"] is True
+
+
+@pytest.mark.parametrize(
+    ("headers", "params"),
+    [
+        ({"x-mtplx-client": "codex"}, {}),
+        ({"X-MTPLX-Client": "Codex"}, {}),
+        ({}, {"client_version": "0.175.0"}),
+        ({"x-mtplx-client": "codex"}, {"client_version": "0.175.0"}),
+    ],
+)
+def test_models_endpoint_returns_codex_models_response_with_vision_and_catalog_name(
+    headers, params
+):
+    client = _models_client(
+        model_id="mtplx-qwen4-35b-a3b-bare-speed",
+        context_window=262144,
+        vision=True,
+        reasoning_effort="xhigh",
+    )
+    resp = client.get("/v1/models", headers=headers, params=params)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["object"] == "list"
+    assert len(body["data"]) == 1
+    assert "models" in body and len(body["models"]) == 1
+
+    model = body["models"][0]
+    assert _CODEX_REQUIRED_MODEL_KEYS <= set(model.keys())
+    assert model["slug"] == "mtplx-qwen4-35b-a3b-bare-speed"
+    assert model["display_name"] == "Qwen 4 35B-A3B Bare Speed"
+    assert model["context_window"] == 262144
+    assert model["effective_context_window_percent"] == 95
+    assert model["visibility"] == "list"
+    assert model["supported_in_api"] is True
+    assert model["priority"] == 0
+    assert model["shell_type"] == "unified_exec"
+    assert model["apply_patch_tool_type"] == "freeform"
+    assert model["truncation_policy"] == {"mode": "tokens", "limit": 10000}
+    assert model["input_modalities"] == ["text", "image"]
+    assert model["supports_image_detail_original"] is True
+    assert model["supports_reasoning_effort_updates"] is True
+    assert model["default_reasoning_level"] == "xhigh"
+    assert [lvl["effort"] for lvl in model["supported_reasoning_levels"]] == [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+    ]
+    assert isinstance(model["model_messages"]["instructions_template"], str)
+    assert model["model_messages"]["instructions_template"].strip()
+
+
+def test_models_endpoint_codex_text_only_and_display_name_resolution(tmp_path):
+    # Text-only custom checkpoint with mtplx-pack.json stamp
+    stamped_dir = tmp_path / "custom-pack"
+    stamped_dir.mkdir()
+    (stamped_dir / "mtplx-pack.json").write_text(
+        '{"display_name": "Custom Local Pack"}', encoding="utf-8"
+    )
+    client = _models_client(
+        model_id="mtplx-custom-local",
+        context_window=65536,
+        vision=False,
+        reasoning_effort="low",
+        model_path=stamped_dir,
+    )
+    model = client.get("/v1/models", params={"client_version": "0.175.0"}).json()["models"][0]
+    assert model["slug"] == "mtplx-custom-local"
+    assert model["display_name"] == "Custom Local Pack"
+    assert model["input_modalities"] == ["text"]
+    assert model["supports_image_detail_original"] is False
+    assert model["default_reasoning_level"] == "low"
+    assert model["context_window"] == 65536
+
+    # Symlinked pack under catalog folder name with non-catalog served model_id
+    target_dir = tmp_path / "Qwen4-35B-A3B-MTPLX-Bare-Speed-v5-LM4-GPTQ"
+    target_dir.mkdir()
+    symlink_dir = tmp_path / "Youssofal--Qwen4-35B-A3B-MTPLX-Bare-Speed"
+    symlink_dir.symlink_to(target_dir)
+    sym_client = _models_client(
+        model_id="mtplx-qwen4-35b-a3b-b4-lm4-g32",
+        context_window=262144,
+        vision=True,
+        reasoning_effort="max",
+        model_path=target_dir,
+        args_model=str(symlink_dir),
+    )
+    sym_model = sym_client.get(
+        "/v1/models", headers={"x-mtplx-client": "codex"}
+    ).json()["models"][0]
+    assert sym_model["slug"] == "mtplx-qwen4-35b-a3b-b4-lm4-g32"
+    assert sym_model["display_name"] == "Qwen 4 35B-A3B Bare Speed"
+    assert sym_model["default_reasoning_level"] == "xhigh"
+
+    # Retrieval filter never exposes embedders in Codex chat models
+    emb = sym_client.get(
+        "/v1/models",
+        params={"capability": "embedding", "client_version": "0.175.0"},
+    ).json()
+    assert emb["data"] == []
+    assert emb["models"] == []
+
+
+def test_jit_router_models_endpoint_codex_and_openai_parity():
+    import http.client
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from mtplx.server import jit_router
+
+    # Stub child serving /v1/models with Codex ModelsResponse support
+    class _StubChild(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            payload = {
+                "object": "list",
+                "data": [
+                    {
+                        "id": "mtplx-qwen4-35b-a3b-b4-lm4-g32",
+                        "object": "model",
+                        "created": 1700000000,
+                        "owned_by": "mtplx",
+                        "capability": "chat",
+                        "supports_vision": True,
+                        "context_length": 262144,
+                    }
+                ],
+            }
+            if "client_version=" in self.path:
+                from mtplx.server.codex_models import build_codex_model_info
+
+                payload["models"] = [
+                    build_codex_model_info(
+                        slug="mtplx-qwen4-35b-a3b-b4-lm4-g32",
+                        display_name="Qwen 4 35B-A3B Bare Speed",
+                        context_window=262144,
+                        supports_vision=True,
+                        default_reasoning_level="xhigh",
+                        priority=0,
+                    )
+                ]
+            raw = json.dumps(payload).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    child_srv = ThreadingHTTPServer(("127.0.0.1", 0), _StubChild)
+    child_port = child_srv.server_address[1]
+    threading.Thread(target=child_srv.serve_forever, daemon=True).start()
+    router_srv = None
+
+    try:
+        loaded_model = jit_router.JitModel(
+            model_id="mtplx-qwen4-35b-a3b-b4-lm4-g32",
+            ref="/models/qwen4-bare",
+            peak_memory_gib=24.0,
+            names=frozenset({"mtplx-qwen4-35b-a3b-b4-lm4-g32"}),
+        )
+        unloaded_model = jit_router.JitModel(
+            model_id="mtplx-inkling-2-mini-bare-speed",
+            ref="Youssofal/Inkling-2-Mini-MTPLX-Bare-Speed",
+            peak_memory_gib=15.0,
+            names=frozenset({"mtplx-inkling-2-mini-bare-speed"}),
+        )
+
+        class _StubSupervisor:
+            def snapshot(self):
+                return loaded_model, child_port
+
+            def models(self, *, refresh: bool = False):
+                return [unloaded_model, loaded_model]
+
+            def retrieval_models(self, capability: str):
+                return []
+
+        router_srv = ThreadingHTTPServer(
+            ("127.0.0.1", 0), jit_router.make_handler(_StubSupervisor(), api_key=None)
+        )
+        router_port = router_srv.server_address[1]
+        threading.Thread(target=router_srv.serve_forever, daemon=True).start()
+
+        def _get(path: str, headers: dict[str, str] | None = None):
+            conn = http.client.HTTPConnection("127.0.0.1", router_port, timeout=5.0)
+            try:
+                conn.request("GET", path, headers=headers or {})
+                res = conn.getresponse()
+                return res.status, json.loads(res.read())
+            finally:
+                conn.close()
+
+        # Standard OpenAI client stays {"object": "list", "data": [...]}
+        status, std = _get("/v1/models")
+        assert status == 200
+        assert set(std.keys()) == {"object", "data"}
+        assert len(std["data"]) == 2
+
+        # Codex client gets ModelsResponse with loaded model prioritized at priority=0
+        for path, hdrs in (
+            ("/v1/models?client_version=0.175.0", {}),
+            ("/v1/models", {"x-mtplx-client": "codex"}),
+        ):
+            status, body = _get(path, hdrs)
+            assert status == 200
+            assert body["object"] == "list"
+            assert "models" in body and len(body["models"]) == 2
+            first, second = body["models"]
+            assert first["slug"] == "mtplx-qwen4-35b-a3b-b4-lm4-g32"
+            assert first["display_name"] == "Qwen 4 35B-A3B Bare Speed"
+            assert first["priority"] == 0
+            assert first["default_reasoning_level"] == "xhigh"
+            assert first["input_modalities"] == ["text", "image"]
+            assert first["context_window"] == 262144
+            assert second["slug"] == "mtplx-inkling-2-mini-bare-speed"
+            assert second["display_name"] == "Inkling 2 Mini Bare Speed"
+            assert second["priority"] == 1
+            assert second["visibility"] == "list"
+            assert second["supported_in_api"] is True
+    finally:
+        if router_srv is not None:
+            router_srv.shutdown()
+            router_srv.server_close()
+        child_srv.shutdown()
+        child_srv.server_close()
