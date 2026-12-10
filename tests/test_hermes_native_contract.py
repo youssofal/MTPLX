@@ -45,3 +45,93 @@ def test_hermes_dotenv_leaves_the_working_directory_to_config_yaml():
     )
     terminal = config_text.split("terminal:\n", 1)[1].split("\ncompression:", 1)[0]
     assert "cwd: '/tmp/work space'" in terminal
+
+
+def test_hermes_profile_sync_reconciles_stale_mtplx_session_models(
+    tmp_path, monkeypatch
+):
+    import json
+    import sqlite3
+
+    hermes_home = tmp_path / "hermes-home"
+    profile_dir = hermes_home / "profiles" / public.HERMES_PROFILE_NAME
+    profile_dir.mkdir(parents=True)
+    db_path = profile_dir / "state.db"
+
+    stale_id = "mtplx-qwen4-35b-a3b-b4-lm4-g32"
+    served_id = "mtplx-qwen4-35b-a3b-bare-speed"
+
+    con = sqlite3.connect(str(db_path))
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute(
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, model TEXT, "
+        "billing_provider TEXT, model_config TEXT)"
+    )
+    con.execute(
+        "INSERT INTO sessions VALUES (?, ?, ?, ?)",
+        (
+            "20261209_215118_a11781",
+            stale_id,
+            "custom",
+            json.dumps({"reasoning_config": {"enabled": True, "effort": "xhigh"}}),
+        ),
+    )
+    con.execute(
+        "INSERT INTO sessions VALUES (?, ?, ?, ?)",
+        (
+            "20261117_gpt55",
+            "gpt-5.5",
+            None,
+            json.dumps({"model": "gpt-5.5", "provider": "openai-api"}),
+        ),
+    )
+    con.execute(
+        "INSERT INTO sessions VALUES (?, ?, ?, ?)",
+        (
+            "20261015_o3",
+            "o3",
+            "openai-api",
+            json.dumps({"model": "o3", "provider": "openai-api"}),
+        ),
+    )
+    con.commit()
+    con.close()
+
+    monkeypatch.setattr(public, "_hermes_home", lambda: hermes_home)
+    result = public._sync_hermes_profile(
+        model_id=served_id,
+        base_url="http://127.0.0.1:8000/v1",
+        api_key="mtplx-local",
+        workspace_path=str(tmp_path),
+    )
+    assert result["reconciled_sessions"] == 1
+    assert result["did_change"] is True
+
+    con = sqlite3.connect(str(db_path))
+    assert (
+        con.execute(
+            "SELECT model FROM sessions WHERE id='20261209_215118_a11781'"
+        ).fetchone()[0]
+        == served_id
+    )
+    assert (
+        con.execute("SELECT model FROM sessions WHERE id='20261117_gpt55'").fetchone()[
+            0
+        ]
+        == "gpt-5.5"
+    )
+    assert (
+        con.execute("SELECT model FROM sessions WHERE id='20261015_o3'").fetchone()[0]
+        == "o3"
+    )
+    con.close()
+
+    # Second sync is idempotent
+    second = public._sync_hermes_profile(
+        model_id=served_id,
+        base_url="http://127.0.0.1:8000/v1",
+        api_key="mtplx-local",
+        workspace_path=str(tmp_path),
+    )
+    assert second["reconciled_sessions"] == 0
+    assert second["did_change"] is False

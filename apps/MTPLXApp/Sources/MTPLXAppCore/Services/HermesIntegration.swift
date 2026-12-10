@@ -3,6 +3,9 @@ import Foundation
 #if os(macOS)
 import AppKit
 #endif
+#if canImport(SQLite3)
+import SQLite3
+#endif
 
 /// Ownership receipt for one Terminal client handoff. The UUID travels in the
 /// terminal process environment, so a later reap can fail closed unless the
@@ -887,6 +890,10 @@ public struct HermesIntegration: Sendable {
             backupReason: "mtplx"
         )
         let didMirrorChannels = try mirrorRootChannelDirectory(into: profileURL)
+        let reconciledSessions = Self.reconcileProfileSessionModels(
+            profileURL: profileURL,
+            servedModelID: modelID
+        )
 
         return HermesConfigResult(
             profileName: Self.profileName,
@@ -897,11 +904,172 @@ public struct HermesIntegration: Sendable {
             modelReference: modelID,
             workspacePath: workspacePath,
             launchCommand: Self.launchCommand(for: configuration.model),
-            didChange: configWrite.didChange || envWrite.didChange || didMirrorChannels,
+            didChange: configWrite.didChange
+                || envWrite.didChange
+                || didMirrorChannels
+                || reconciledSessions > 0,
             configBackupPath: configWrite.backupPath,
             envBackupPath: envWrite.backupPath
         )
     }
+
+    public static func isMTPLXModelID(_ modelID: String) -> Bool {
+        let lower = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        return lower == "mtplx"
+            || lower.hasPrefix("mtplx-")
+            || lower.contains("-mtplx-")
+            || lower.hasSuffix("-mtplx")
+    }
+
+    /// Reconcile stale MTPLX-managed session model IDs in the profile's
+    /// `state.db` (`sessions` table) to the currently served model ID so
+    /// resuming a prior MTPLX conversation in Hermes Desktop shows and uses
+    /// the active pack instead of a retired model label. Sessions belonging
+    /// to non-MTPLX models or non-custom providers (e.g. `openai-api`,
+    /// `gpt-*`, `o3`) are left untouched.
+    @discardableResult
+    public static func reconcileProfileSessionModels(
+        profileURL: URL,
+        servedModelID: String,
+        fileManager: FileManager = .default
+    ) -> Int {
+        #if canImport(SQLite3)
+        let targetID = servedModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !targetID.isEmpty else { return 0 }
+        let dbURL = profileURL.appendingPathComponent("state.db")
+        guard fileManager.fileExists(atPath: dbURL.path) else { return 0 }
+
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
+              let db
+        else {
+            if let db { sqlite3_close_v2(db) }
+            return 0
+        }
+        defer { sqlite3_close_v2(db) }
+        sqlite3_busy_timeout(db, 3000)
+
+        let columns = sqliteTableColumns(db, table: "sessions")
+        guard columns.contains("id"), columns.contains("model") else { return 0 }
+        let hasBillingProvider = columns.contains("billing_provider")
+        let hasModelConfig = columns.contains("model_config")
+
+        let selectCols = [
+            "id",
+            "model",
+            hasBillingProvider ? "billing_provider" : "NULL",
+            hasModelConfig ? "model_config" : "NULL",
+        ].joined(separator: ", ")
+        let query = "SELECT \(selectCols) FROM sessions WHERE model IS NOT NULL"
+
+        var updates: [(id: String, model: String, modelConfig: String?)] = []
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, query, -1, &stmt, nil) == SQLITE_OK, let stmt {
+            defer { sqlite3_finalize(stmt) }
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let id = sqliteColumnString(stmt, index: 0),
+                      let currentModel = sqliteColumnString(stmt, index: 1)
+                else { continue }
+                guard isMTPLXModelID(currentModel), currentModel != targetID else { continue }
+
+                if let billingProvider = sqliteColumnString(stmt, index: 2)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased(),
+                   !billingProvider.isEmpty,
+                   billingProvider != "custom" {
+                    continue
+                }
+
+                let rawModelConfig = hasModelConfig ? sqliteColumnString(stmt, index: 3) : nil
+                var nextModelConfig: String? = nil
+                if let rawModelConfig, !rawModelConfig.isEmpty,
+                   let data = rawModelConfig.data(using: .utf8),
+                   var configObj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                    if let cfgProvider = (configObj["provider"] as? String)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .lowercased(),
+                       !cfgProvider.isEmpty,
+                       cfgProvider != "custom" {
+                        continue
+                    }
+                    if let cfgModel = configObj["model"] as? String,
+                       isMTPLXModelID(cfgModel),
+                       cfgModel != targetID {
+                        configObj["model"] = targetID
+                        if let encoded = try? JSONSerialization.data(withJSONObject: configObj),
+                           let text = String(data: encoded, encoding: .utf8) {
+                            nextModelConfig = text
+                        }
+                    }
+                }
+
+                updates.append((id: id, model: targetID, modelConfig: nextModelConfig))
+            }
+        }
+
+        guard !updates.isEmpty else { return 0 }
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { return 0 }
+
+        var succeeded = true
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        for row in updates {
+            let sql = row.modelConfig != nil
+                ? "UPDATE sessions SET model = ?, model_config = ? WHERE id = ?"
+                : "UPDATE sessions SET model = ? WHERE id = ?"
+            var updateStmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &updateStmt, nil) == SQLITE_OK,
+                  let updateStmt
+            else {
+                succeeded = false
+                break
+            }
+            defer { sqlite3_finalize(updateStmt) }
+            sqlite3_bind_text(updateStmt, 1, row.model, -1, transient)
+            if let modelConfig = row.modelConfig {
+                sqlite3_bind_text(updateStmt, 2, modelConfig, -1, transient)
+                sqlite3_bind_text(updateStmt, 3, row.id, -1, transient)
+            } else {
+                sqlite3_bind_text(updateStmt, 2, row.id, -1, transient)
+            }
+            if sqlite3_step(updateStmt) != SQLITE_DONE {
+                succeeded = false
+                break
+            }
+        }
+
+        if succeeded, sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK {
+            return updates.count
+        }
+        sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+        return 0
+        #else
+        _ = (profileURL, servedModelID, fileManager)
+        return 0
+        #endif
+    }
+
+    #if canImport(SQLite3)
+    private static func sqliteTableColumns(_ db: OpaquePointer, table: String) -> Set<String> {
+        var columns = Set<String>()
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "PRAGMA table_info(\"\(table)\")", -1, &stmt, nil) == SQLITE_OK,
+              let stmt
+        else { return columns }
+        defer { sqlite3_finalize(stmt) }
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let name = sqliteColumnString(stmt, index: 1) {
+                columns.insert(name)
+            }
+        }
+        return columns
+    }
+
+    private static func sqliteColumnString(_ stmt: OpaquePointer, index: Int32) -> String? {
+        guard let cString = sqlite3_column_text(stmt, index) else { return nil }
+        return String(cString: cString)
+    }
+    #endif
 
     public static func launchCommand(for model: String) -> String {
         terminalLaunchCommand(

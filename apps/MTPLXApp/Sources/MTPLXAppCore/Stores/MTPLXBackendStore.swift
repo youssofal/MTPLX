@@ -5682,7 +5682,10 @@ public final class MTPLXBackendStore: ObservableObject {
             let inTerminal = ClientOpenings.currentSurface(.openCode) == ClientOpenings.terminalChoice
             let desktop = inTerminal
                 ? await openCodeIntegration.launchInTerminal(configuration: configuration)
-                : await openCodeIntegration.reloadDesktopAfterDaemonReady(isCurrent: isCurrent)
+                : await openCodeIntegration.reloadDesktopAfterDaemonReady(
+                    servedModelID: OpenCodeIntegration.modelID(for: configuration.model),
+                    isCurrent: isCurrent
+                )
             guard continueOpenCodeHandoff(desktop, handoffID: handoffID, isCurrent: isCurrent) else {
                 return false
             }

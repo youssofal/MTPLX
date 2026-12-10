@@ -2,6 +2,9 @@ import Foundation
 #if canImport(AppKit)
 import AppKit
 #endif
+#if canImport(SQLite3)
+import SQLite3
+#endif
 
 public enum OpenCodeIntegrationError: Error, Equatable {
     case invalidTopLevelConfig(String)
@@ -28,6 +31,28 @@ public struct OpenCodeDesktopStateRepairResult: Equatable, Sendable {
     public let removedEntries: Int
     public let missingPaths: [String]
     public let status: String
+}
+
+public struct OpenCodeDesktopModelReconcileResult: Equatable, Sendable {
+    public let servedModelID: String
+    public let didChange: Bool
+    public let updatedEntries: Int
+    public let touchedStores: [String]
+    public let status: String
+
+    public init(
+        servedModelID: String,
+        didChange: Bool,
+        updatedEntries: Int,
+        touchedStores: [String],
+        status: String
+    ) {
+        self.servedModelID = servedModelID
+        self.didChange = didChange
+        self.updatedEntries = updatedEntries
+        self.touchedStores = touchedStores
+        self.status = status
+    }
 }
 
 public enum OpenCodeDesktopAction: String, Equatable, Sendable {
@@ -214,17 +239,23 @@ public struct OpenCodeIntegration: Sendable {
 
     public let configURL: URL
     public let desktopSettingsStoreURL: URL
+    public let desktopDataDirectoryURL: URL
+    public let cliStateDirectoryURL: URL
     public let desktopBundleIdentifier: String
     public let desktopApplicationURL: URL
 
     public init(
         configURL: URL = OpenCodeIntegration.defaultConfigURL(),
         desktopSettingsStoreURL: URL = OpenCodeIntegration.defaultDesktopSettingsStoreURL(),
+        desktopDataDirectoryURL: URL = OpenCodeIntegration.defaultDesktopDataDirectoryURL(),
+        cliStateDirectoryURL: URL = OpenCodeIntegration.defaultCLIStateDirectoryURL(),
         desktopBundleIdentifier: String = "ai.opencode.desktop",
         desktopApplicationURL: URL = URL(fileURLWithPath: "/Applications/OpenCode.app")
     ) {
         self.configURL = configURL
         self.desktopSettingsStoreURL = desktopSettingsStoreURL
+        self.desktopDataDirectoryURL = desktopDataDirectoryURL
+        self.cliStateDirectoryURL = cliStateDirectoryURL
         self.desktopBundleIdentifier = desktopBundleIdentifier
         self.desktopApplicationURL = desktopApplicationURL
     }
@@ -242,6 +273,20 @@ public struct OpenCodeIntegration: Sendable {
             .appendingPathComponent("Application Support")
             .appendingPathComponent("ai.opencode.desktop")
             .appendingPathComponent("default.dat")
+    }
+
+    public static func defaultDesktopDataDirectoryURL() -> URL {
+        URL(fileURLWithPath: NSHomeDirectory())
+            .appendingPathComponent(".local")
+            .appendingPathComponent("share")
+            .appendingPathComponent("opencode")
+    }
+
+    public static func defaultCLIStateDirectoryURL() -> URL {
+        URL(fileURLWithPath: NSHomeDirectory())
+            .appendingPathComponent(".local")
+            .appendingPathComponent("state")
+            .appendingPathComponent("opencode")
     }
 
     /// `servedWindow` is the window the running daemon published
@@ -359,6 +404,7 @@ public struct OpenCodeIntegration: Sendable {
     /// Desktop so users do not have to discover the "restart OpenCode" fix.
     @MainActor
     public func reloadDesktopAfterDaemonReady(
+        servedModelID: String? = nil,
         isCurrent: (() -> Bool)? = nil
     ) async -> OpenCodeDesktopResult {
         #if canImport(AppKit)
@@ -379,8 +425,6 @@ public struct OpenCodeIntegration: Sendable {
                 .filter { !$0.isTerminated }
                 .map { Int($0.processIdentifier) }
         )
-        let stateRepair = repairDesktopStateBeforeLaunch()
-        guard isCurrent?() ?? true else { return staleDesktopHandoffResult() }
 
         let running = NSRunningApplication
             .runningApplications(withBundleIdentifier: desktopBundleIdentifier)
@@ -405,7 +449,18 @@ public struct OpenCodeIntegration: Sendable {
             }
         }
 
+        // Only mutate OpenCode Desktop's SQLite/state files after any running
+        // Electron instance has flushed and exited so we never race its
+        // write-behind buffer or corrupt an open WAL database.
+        let desktopExited = !wasRunning || terminatedExisting
+        let stateRepair: OpenCodeDesktopStateRepairResult? = desktopExited
+            ? repairDesktopStateBeforeLaunch()
+            : nil
+        let resolvedModelID = servedModelID ?? configuredMTPLXModelID()
+        let modelRepair: OpenCodeDesktopModelReconcileResult? = (desktopExited ? resolvedModelID : nil)
+            .map { reconcileDesktopModelSelection(servedModelID: $0) }
         guard isCurrent?() ?? true else { return staleDesktopHandoffResult() }
+
         let opened = await openDesktopApplication()
         let launchedDesktopIdentity: MTPLXDesktopHandoffIdentity?
         if opened.didOpen,
@@ -429,17 +484,28 @@ public struct OpenCodeIntegration: Sendable {
             action = opened.didOpen ? .opened : .unavailable
         }
 
+        var detailParts = [
+            wasRunning
+                ? "reloaded OpenCode Desktop so its sidecar re-reads MTPLX provider config"
+                : "opened OpenCode Desktop",
+        ]
+        if let stateRepair, stateRepair.didChange {
+            detailParts.append(
+                "repaired \(stateRepair.removedEntries) stale OpenCode workspace state entr\(stateRepair.removedEntries == 1 ? "y" : "ies")"
+            )
+        }
+        if let modelRepair, modelRepair.didChange {
+            detailParts.append(
+                "reconciled \(modelRepair.updatedEntries) stale OpenCode model selection\(modelRepair.updatedEntries == 1 ? "" : "s") to \(modelRepair.servedModelID)"
+            )
+        }
+
         return OpenCodeDesktopResult(
             action: action,
             wasRunning: wasRunning,
             didTerminateExistingInstance: wasRunning ? terminatedExisting : false,
             didOpen: opened.didOpen,
-            detail: (wasRunning
-                ? "reloaded OpenCode Desktop so its sidecar re-reads MTPLX provider config"
-                : "opened OpenCode Desktop")
-                + (stateRepair.didChange
-                   ? "; repaired \(stateRepair.removedEntries) stale OpenCode workspace state entr\(stateRepair.removedEntries == 1 ? "y" : "ies")"
-                   : ""),
+            detail: detailParts.joined(separator: "; "),
             launchedProcessID: launchedDesktopIdentity?.processID,
             launchedDesktopIdentity: launchedDesktopIdentity
         )
@@ -801,6 +867,725 @@ public struct OpenCodeIntegration: Sendable {
             .appendingPathComponent(Self.desktopGlobalStoreName)
         return Self.repairDeadWorkspaceState(globalStoreURL: globalStoreURL)
     }
+
+    /// Reconcile remembered stale `mtplx/*` model selections across OpenCode
+    /// Desktop 2.5.1 (`drafts.sqlite`), OpenCode durable sessions
+    /// (`~/.local/share/opencode/opencode.db`), CLI model preferences
+    /// (`~/.local/state/opencode/model.json`), and legacy 1.x `.dat` stores so
+    /// OpenCode never opens stuck on a retired MTPLX model ID (`(unavailable)`).
+    /// All non-MTPLX providers, models, sessions, presets, and favorites are
+    /// preserved untouched.
+    @discardableResult
+    public func reconcileDesktopModelSelection(
+        servedModelID: String,
+        includeDraftsSQLite: Bool = true
+    ) -> OpenCodeDesktopModelReconcileResult {
+        Self.reconcileModelSelection(
+            servedModelID: servedModelID,
+            appSupportDirectory: desktopSettingsStoreURL.deletingLastPathComponent(),
+            dataDirectory: desktopDataDirectoryURL,
+            cliStateDirectory: cliStateDirectoryURL,
+            includeDraftsSQLite: includeDraftsSQLite
+        )
+    }
+
+    private func configuredMTPLXModelID() -> String? {
+        guard let root = try? loadRoot(),
+              let ref = root["model"]?.stringValue,
+              ref.hasPrefix("mtplx/")
+        else { return nil }
+        let modelID = String(ref.dropFirst("mtplx/".count))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return modelID.isEmpty ? nil : modelID
+    }
+
+    public static func reconcileModelSelection(
+        servedModelID: String,
+        appSupportDirectory: URL,
+        dataDirectory: URL? = nil,
+        cliStateDirectory: URL? = nil,
+        includeDraftsSQLite: Bool = true,
+        fileManager: FileManager = .default
+    ) -> OpenCodeDesktopModelReconcileResult {
+        let targetID = servedModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !targetID.isEmpty else {
+            return OpenCodeDesktopModelReconcileResult(
+                servedModelID: targetID,
+                didChange: false,
+                updatedEntries: 0,
+                touchedStores: [],
+                status: "empty_model_id"
+            )
+        }
+
+        var updatedEntries = 0
+        var touchedStores: [String] = []
+
+        if includeDraftsSQLite {
+            let draftsSQLiteURL = appSupportDirectory.appendingPathComponent("drafts.sqlite")
+            let draftsUpdates = reconcileDraftsSQLite(
+                at: draftsSQLiteURL,
+                servedModelID: targetID,
+                fileManager: fileManager
+            )
+            if draftsUpdates > 0 {
+                updatedEntries += draftsUpdates
+                touchedStores.append(draftsSQLiteURL.path)
+            }
+
+            let legacyUpdates = reconcileLegacyDatStores(
+                in: appSupportDirectory,
+                servedModelID: targetID,
+                fileManager: fileManager
+            )
+            if legacyUpdates.count > 0 {
+                updatedEntries += legacyUpdates.count
+                touchedStores.append(contentsOf: legacyUpdates.paths)
+            }
+        }
+
+        if let dataDirectory {
+            let openCodeDBURL = dataDirectory.appendingPathComponent("opencode.db")
+            let dbUpdates = reconcileOpenCodeSessionDB(
+                at: openCodeDBURL,
+                servedModelID: targetID,
+                fileManager: fileManager
+            )
+            if dbUpdates > 0 {
+                updatedEntries += dbUpdates
+                touchedStores.append(openCodeDBURL.path)
+            }
+        }
+
+        if let cliStateDirectory {
+            let modelJSONURL = cliStateDirectory.appendingPathComponent("model.json")
+            let cliUpdates = reconcileCLIModelJSON(
+                at: modelJSONURL,
+                servedModelID: targetID,
+                fileManager: fileManager
+            )
+            if cliUpdates > 0 {
+                updatedEntries += cliUpdates
+                touchedStores.append(modelJSONURL.path)
+            }
+        }
+
+        return OpenCodeDesktopModelReconcileResult(
+            servedModelID: targetID,
+            didChange: updatedEntries > 0,
+            updatedEntries: updatedEntries,
+            touchedStores: touchedStores,
+            status: updatedEntries > 0 ? "reconciled" : "clean"
+        )
+    }
+
+    private static func reconcileDraftsSQLite(
+        at url: URL,
+        servedModelID: String,
+        fileManager: FileManager
+    ) -> Int {
+        #if canImport(SQLite3)
+        guard fileManager.fileExists(atPath: url.path) else { return 0 }
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
+              let db
+        else {
+            if let db { sqlite3_close_v2(db) }
+            return 0
+        }
+        defer { sqlite3_close_v2(db) }
+        sqlite3_busy_timeout(db, 3000)
+
+        var stateUpdates: [(name: String, key: String, value: String)] = []
+        var documentUpdates: [(key: String, value: String)] = []
+        var totalChanges = 0
+
+        if sqliteTableExists(db, name: "state") {
+            let query = """
+                SELECT name, key, value FROM state
+                WHERE key = 'workspace:model-selection'
+                   OR key LIKE '%:prompt'
+                   OR (name = 'opencode.global.dat' AND key IN ('model', 'model.presets'))
+                """
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, query, -1, &stmt, nil) == SQLITE_OK, let stmt {
+                defer { sqlite3_finalize(stmt) }
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    guard let name = sqliteColumnString(stmt, index: 0),
+                          let key = sqliteColumnString(stmt, index: 1),
+                          let value = sqliteColumnString(stmt, index: 2)
+                    else { continue }
+                    let reconciled: (String, Int)?
+                    if key == "workspace:model-selection" {
+                        reconciled = reconcileWorkspaceModelSelectionJSON(
+                            value,
+                            servedModelID: servedModelID
+                        )
+                    } else if key.hasSuffix(":prompt") {
+                        reconciled = reconcilePromptDocumentJSON(
+                            value,
+                            servedModelID: servedModelID
+                        )
+                    } else if name == desktopGlobalStoreName && key == "model" {
+                        reconciled = reconcileGlobalModelPrefsJSON(
+                            value,
+                            servedModelID: servedModelID,
+                            pretty: false
+                        )
+                    } else if name == desktopGlobalStoreName && key == "model.presets" {
+                        reconciled = reconcileModelPresetsJSON(
+                            value,
+                            servedModelID: servedModelID
+                        )
+                    } else {
+                        reconciled = nil
+                    }
+                    if let (nextValue, count) = reconciled, count > 0 {
+                        stateUpdates.append((name: name, key: key, value: nextValue))
+                        totalChanges += count
+                    }
+                }
+            }
+        }
+
+        if sqliteTableExists(db, name: "document") {
+            let query = "SELECT key, value FROM document WHERE key LIKE '%:prompt'"
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, query, -1, &stmt, nil) == SQLITE_OK, let stmt {
+                defer { sqlite3_finalize(stmt) }
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    guard let key = sqliteColumnString(stmt, index: 0),
+                          let value = sqliteColumnString(stmt, index: 1)
+                    else { continue }
+                    if let (nextValue, count) = reconcilePromptDocumentJSON(
+                        value,
+                        servedModelID: servedModelID
+                    ), count > 0 {
+                        documentUpdates.append((key: key, value: nextValue))
+                        totalChanges += count
+                    }
+                }
+            }
+        }
+
+        guard !stateUpdates.isEmpty || !documentUpdates.isEmpty else { return 0 }
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { return 0 }
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        var succeeded = true
+
+        if !stateUpdates.isEmpty {
+            let sql = "UPDATE state SET value = ?, updated_at = ? WHERE name = ? AND key = ?"
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
+                defer { sqlite3_finalize(stmt) }
+                for row in stateUpdates {
+                    sqlite3_reset(stmt)
+                    sqlite3_clear_bindings(stmt)
+                    sqliteBindText(stmt, index: 1, value: row.value)
+                    sqlite3_bind_int64(stmt, 2, nowMs)
+                    sqliteBindText(stmt, index: 3, value: row.name)
+                    sqliteBindText(stmt, index: 4, value: row.key)
+                    if sqlite3_step(stmt) != SQLITE_DONE {
+                        succeeded = false
+                        break
+                    }
+                }
+            } else {
+                succeeded = false
+            }
+        }
+
+        if succeeded, !documentUpdates.isEmpty {
+            let sql = "UPDATE document SET value = ? WHERE key = ?"
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
+                defer { sqlite3_finalize(stmt) }
+                for row in documentUpdates {
+                    sqlite3_reset(stmt)
+                    sqlite3_clear_bindings(stmt)
+                    sqliteBindText(stmt, index: 1, value: row.value)
+                    sqliteBindText(stmt, index: 2, value: row.key)
+                    if sqlite3_step(stmt) != SQLITE_DONE {
+                        succeeded = false
+                        break
+                    }
+                }
+            } else {
+                succeeded = false
+            }
+        }
+
+        if succeeded, sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK {
+            return totalChanges
+        }
+        sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+        return 0
+        #else
+        _ = (url, servedModelID, fileManager)
+        return 0
+        #endif
+    }
+
+    private static func reconcileOpenCodeSessionDB(
+        at url: URL,
+        servedModelID: String,
+        fileManager: FileManager
+    ) -> Int {
+        #if canImport(SQLite3)
+        guard fileManager.fileExists(atPath: url.path) else { return 0 }
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
+              let db
+        else {
+            if let db { sqlite3_close_v2(db) }
+            return 0
+        }
+        defer { sqlite3_close_v2(db) }
+        sqlite3_busy_timeout(db, 3000)
+
+        var tableUpdates: [(table: String, rows: [(id: String, model: String)])] = []
+        var totalChanges = 0
+
+        for table in ["session_v2", "session"] {
+            guard sqliteTableHasColumn(db, table: table, column: "model") else { continue }
+            var rows: [(id: String, model: String)] = []
+            let query = "SELECT id, model FROM \"\(table)\" WHERE model IS NOT NULL AND model LIKE '%\"mtplx\"%'"
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, query, -1, &stmt, nil) == SQLITE_OK, let stmt {
+                defer { sqlite3_finalize(stmt) }
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    guard let id = sqliteColumnString(stmt, index: 0),
+                          let modelJSON = sqliteColumnString(stmt, index: 1)
+                    else { continue }
+                    if let (nextJSON, count) = reconcileSessionModelJSON(
+                        modelJSON,
+                        servedModelID: servedModelID
+                    ), count > 0 {
+                        rows.append((id: id, model: nextJSON))
+                        totalChanges += count
+                    }
+                }
+            }
+            if !rows.isEmpty {
+                tableUpdates.append((table: table, rows: rows))
+            }
+        }
+
+        guard !tableUpdates.isEmpty else { return 0 }
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { return 0 }
+
+        var succeeded = true
+        for update in tableUpdates {
+            let sql = "UPDATE \"\(update.table)\" SET model = ? WHERE id = ?"
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
+                defer { sqlite3_finalize(stmt) }
+                for row in update.rows {
+                    sqlite3_reset(stmt)
+                    sqlite3_clear_bindings(stmt)
+                    sqliteBindText(stmt, index: 1, value: row.model)
+                    sqliteBindText(stmt, index: 2, value: row.id)
+                    if sqlite3_step(stmt) != SQLITE_DONE {
+                        succeeded = false
+                        break
+                    }
+                }
+            } else {
+                succeeded = false
+            }
+            if !succeeded { break }
+        }
+
+        if succeeded, sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK {
+            return totalChanges
+        }
+        sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+        return 0
+        #else
+        _ = (url, servedModelID, fileManager)
+        return 0
+        #endif
+    }
+
+    private static func reconcileCLIModelJSON(
+        at url: URL,
+        servedModelID: String,
+        fileManager: FileManager
+    ) -> Int {
+        guard fileManager.fileExists(atPath: url.path),
+              let raw = try? String(contentsOf: url, encoding: .utf8),
+              let (nextText, count) = reconcileGlobalModelPrefsJSON(
+                  raw,
+                  servedModelID: servedModelID,
+                  pretty: true
+              ),
+              count > 0
+        else { return 0 }
+        do {
+            try Data((nextText + "\n").utf8).write(to: url, options: [.atomic])
+            try? fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            return count
+        } catch {
+            return 0
+        }
+    }
+
+    private static func reconcileLegacyDatStores(
+        in directory: URL,
+        servedModelID: String,
+        fileManager: FileManager
+    ) -> (count: Int, paths: [String]) {
+        guard let children = try? fileManager.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return (0, []) }
+
+        var totalCount = 0
+        var touched: [String] = []
+
+        for fileURL in children.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            let name = fileURL.lastPathComponent
+            guard name == desktopGlobalStoreName
+                    || (name.hasPrefix("opencode.workspace.") && name.hasSuffix(".dat"))
+                    || (name.hasPrefix("opencode.draft.") && name.hasSuffix(".dat"))
+            else { continue }
+            guard let data = try? Data(contentsOf: fileURL),
+                  var root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            else { continue }
+
+            var fileChanges = 0
+            for (key, rawValue) in root {
+                guard let text = rawValue as? String else { continue }
+                let reconciled: (String, Int)?
+                if key == "workspace:model-selection" {
+                    reconciled = reconcileWorkspaceModelSelectionJSON(
+                        text,
+                        servedModelID: servedModelID
+                    )
+                } else if key.hasSuffix(":prompt") {
+                    reconciled = reconcilePromptDocumentJSON(
+                        text,
+                        servedModelID: servedModelID
+                    )
+                } else if name == desktopGlobalStoreName && key == "model" {
+                    reconciled = reconcileGlobalModelPrefsJSON(
+                        text,
+                        servedModelID: servedModelID,
+                        pretty: false
+                    )
+                } else if name == desktopGlobalStoreName && key == "model.presets" {
+                    reconciled = reconcileModelPresetsJSON(
+                        text,
+                        servedModelID: servedModelID
+                    )
+                } else {
+                    reconciled = nil
+                }
+                if let (nextValue, count) = reconciled, count > 0 {
+                    root[key] = nextValue
+                    fileChanges += count
+                }
+            }
+
+            guard fileChanges > 0,
+                  let nextData = try? JSONSerialization.data(
+                      withJSONObject: root,
+                      options: [.prettyPrinted, .sortedKeys]
+                  )
+            else { continue }
+            do {
+                try nextData.write(to: fileURL, options: [.atomic])
+                try? fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+                totalCount += fileChanges
+                touched.append(fileURL.path)
+            } catch {
+                continue
+            }
+        }
+        return (totalCount, touched)
+    }
+
+    private static func reconcileWorkspaceModelSelectionJSON(
+        _ text: String,
+        servedModelID: String
+    ) -> (String, Int)? {
+        guard var root = jsonObject(from: text),
+              var sessions = root["session"] as? [String: Any]
+        else { return nil }
+
+        var changes = 0
+        for (sessionID, rawEntry) in sessions {
+            guard var entry = rawEntry as? [String: Any] else { continue }
+            var entryChanged = false
+
+            if var choice = entry["choice"] as? [String: Any],
+               choice["providerID"] as? String == "mtplx",
+               let currentModelID = choice["modelID"] as? String,
+               currentModelID != servedModelID {
+                choice["modelID"] = servedModelID
+                if let variant = choice["variant"] as? [String: Any],
+                   variant["type"] as? String == "named" {
+                    choice["variant"] = ["type": "inherit"]
+                }
+                entry["choice"] = choice
+                changes += 1
+                entryChanged = true
+            }
+
+            if var legacyModel = entry["model"] as? [String: Any],
+               legacyModel["providerID"] as? String == "mtplx",
+               let currentModelID = legacyModel["modelID"] as? String,
+               currentModelID != servedModelID {
+                legacyModel["modelID"] = servedModelID
+                entry["model"] = legacyModel
+                if entry["variant"] is String {
+                    entry.removeValue(forKey: "variant")
+                }
+                changes += 1
+                entryChanged = true
+            }
+
+            if var choices = entry["choices"] as? [String: Any] {
+                var choicesChanged = false
+                for (agentName, rawAgentChoice) in choices {
+                    guard var agentChoice = rawAgentChoice as? [String: Any],
+                          agentChoice["providerID"] as? String == "mtplx",
+                          let currentModelID = agentChoice["modelID"] as? String,
+                          currentModelID != servedModelID
+                    else { continue }
+                    agentChoice["modelID"] = servedModelID
+                    if let variant = agentChoice["variant"] as? [String: Any],
+                       variant["type"] as? String == "named" {
+                        agentChoice["variant"] = ["type": "inherit"]
+                    }
+                    choices[agentName] = agentChoice
+                    changes += 1
+                    choicesChanged = true
+                }
+                if choicesChanged {
+                    entry["choices"] = choices
+                    entryChanged = true
+                }
+            }
+
+            if entryChanged {
+                sessions[sessionID] = entry
+            }
+        }
+
+        guard changes > 0 else { return nil }
+        root["session"] = sessions
+        return (jsonString(from: root), changes)
+    }
+
+    private static func reconcilePromptDocumentJSON(
+        _ text: String,
+        servedModelID: String
+    ) -> (String, Int)? {
+        guard var root = jsonObject(from: text),
+              var model = root["model"] as? [String: Any],
+              model["providerID"] as? String == "mtplx",
+              let currentModelID = model["modelID"] as? String,
+              currentModelID != servedModelID
+        else { return nil }
+        model["modelID"] = servedModelID
+        if model["variant"] is String {
+            model.removeValue(forKey: "variant")
+        }
+        root["model"] = model
+        return (jsonString(from: root), 1)
+    }
+
+    private static func reconcileGlobalModelPrefsJSON(
+        _ text: String,
+        servedModelID: String,
+        pretty: Bool
+    ) -> (String, Int)? {
+        guard var root = jsonObject(from: text) else { return nil }
+        var changes = 0
+
+        for listKey in ["recent", "favorite"] {
+            guard let items = root[listKey] as? [Any] else { continue }
+            var next: [Any] = []
+            var seenMTPLX = false
+            var listChanges = 0
+            for item in items {
+                guard var row = item as? [String: Any],
+                      row["providerID"] as? String == "mtplx",
+                      let currentModelID = row["modelID"] as? String
+                else {
+                    next.append(item)
+                    continue
+                }
+                if seenMTPLX {
+                    listChanges += 1
+                    continue
+                }
+                seenMTPLX = true
+                if currentModelID != servedModelID {
+                    row["modelID"] = servedModelID
+                    listChanges += 1
+                }
+                next.append(row)
+            }
+            if listChanges > 0 {
+                root[listKey] = next
+                changes += listChanges
+            }
+        }
+
+        if let users = root["user"] as? [Any] {
+            var next: [Any] = []
+            var seenMTPLXShow = false
+            var userChanges = 0
+            for item in users {
+                guard var row = item as? [String: Any],
+                      row["providerID"] as? String == "mtplx",
+                      row["visibility"] as? String == "show",
+                      let currentModelID = row["modelID"] as? String
+                else {
+                    next.append(item)
+                    continue
+                }
+                if seenMTPLXShow {
+                    userChanges += 1
+                    continue
+                }
+                seenMTPLXShow = true
+                if currentModelID != servedModelID {
+                    row["modelID"] = servedModelID
+                    userChanges += 1
+                }
+                next.append(row)
+            }
+            if userChanges > 0 {
+                root["user"] = next
+                changes += userChanges
+            }
+        }
+
+        if var variants = root["variant"] as? [String: Any] {
+            let keepKey = "mtplx/\(servedModelID)"
+            let staleKeys = variants.keys.filter { $0.hasPrefix("mtplx/") && $0 != keepKey }
+            if !staleKeys.isEmpty {
+                for key in staleKeys {
+                    variants.removeValue(forKey: key)
+                }
+                root["variant"] = variants
+                changes += staleKeys.count
+            }
+        }
+
+        guard changes > 0 else { return nil }
+        let options: JSONSerialization.WritingOptions = pretty ? [.prettyPrinted, .sortedKeys] : []
+        guard let data = try? JSONSerialization.data(withJSONObject: root, options: options),
+              let encoded = String(data: data, encoding: .utf8)
+        else { return nil }
+        return (encoded, changes)
+    }
+
+    private static func reconcileModelPresetsJSON(
+        _ text: String,
+        servedModelID: String
+    ) -> (String, Int)? {
+        guard var root = jsonObject(from: text),
+              let items = root["items"] as? [Any]
+        else { return nil }
+        var next: [Any] = []
+        var seenMTPLXKeys = Set<String>()
+        var changes = 0
+        for item in items {
+            guard var row = item as? [String: Any],
+                  row["providerID"] as? String == "mtplx",
+                  let currentModelID = row["modelID"] as? String
+            else {
+                next.append(item)
+                continue
+            }
+            if currentModelID != servedModelID {
+                row["modelID"] = servedModelID
+                row.removeValue(forKey: "variant")
+                changes += 1
+            }
+            let dedupKey = "\(servedModelID)|\(row["variant"] as? String ?? "")|\(row["speed"] as? String ?? "")"
+            if seenMTPLXKeys.contains(dedupKey) {
+                changes += 1
+                continue
+            }
+            seenMTPLXKeys.insert(dedupKey)
+            next.append(row)
+        }
+        guard changes > 0 else { return nil }
+        root["items"] = next
+        return (jsonString(from: root), changes)
+    }
+
+    private static func reconcileSessionModelJSON(
+        _ text: String,
+        servedModelID: String
+    ) -> (String, Int)? {
+        guard var obj = jsonObject(from: text),
+              obj["providerID"] as? String == "mtplx"
+        else { return nil }
+        if let currentID = obj["id"] as? String {
+            guard currentID != servedModelID else { return nil }
+            obj["id"] = servedModelID
+            obj.removeValue(forKey: "variant")
+            return (jsonString(from: obj), 1)
+        }
+        if let currentModelID = obj["modelID"] as? String {
+            guard currentModelID != servedModelID else { return nil }
+            obj["modelID"] = servedModelID
+            obj.removeValue(forKey: "variant")
+            return (jsonString(from: obj), 1)
+        }
+        return nil
+    }
+
+    #if canImport(SQLite3)
+    private static func sqliteTableExists(_ db: OpaquePointer, name: String) -> Bool {
+        let sql = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return false
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqliteBindText(stmt, index: 1, value: name)
+        return sqlite3_step(stmt) == SQLITE_ROW
+    }
+
+    private static func sqliteTableHasColumn(
+        _ db: OpaquePointer,
+        table: String,
+        column: String
+    ) -> Bool {
+        guard sqliteTableExists(db, name: table) else { return false }
+        let sql = "PRAGMA table_info(\"\(table)\")"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return false
+        }
+        defer { sqlite3_finalize(stmt) }
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if sqliteColumnString(stmt, index: 1) == column {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func sqliteColumnString(_ stmt: OpaquePointer, index: Int32) -> String? {
+        guard let cString = sqlite3_column_text(stmt, index) else { return nil }
+        return String(cString: cString)
+    }
+
+    private static func sqliteBindText(_ stmt: OpaquePointer, index: Int32, value: String) {
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(stmt, index, value, -1, transient)
+    }
+    #endif
 
     /// The current `opencode.json`, read as OpenCode reads it (JSON with
     /// comments and trailing commas), or nil when there is none. A file that
@@ -1373,7 +2158,12 @@ public struct OpenCodeIntegration: Sendable {
         }
         let quote = AgentCLIIntegration.shellQuote
         // The provider `sync` writes (`providers["mtplx"]`).
-        let reference = "mtplx/\(Self.modelID(for: configuration.model))"
+        let servedModelID = Self.modelID(for: configuration.model)
+        _ = reconcileDesktopModelSelection(
+            servedModelID: servedModelID,
+            includeDraftsSQLite: false
+        )
+        let reference = "mtplx/\(servedModelID)"
         let script = [
             "#!/bin/zsh",
             "cd \(quote(PiIntegration.resolvedWorkspacePath(configuration: configuration))) || exit 1",

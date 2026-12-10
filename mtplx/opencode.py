@@ -14,8 +14,11 @@ import json
 import os
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
+import time
+import urllib.parse
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -261,6 +264,34 @@ def opencode_desktop_app_support_path(path: str | Path | None = None) -> Path:
     )
 
 
+def opencode_data_dir_path(path: str | Path | None = None) -> Path:
+    """Return OpenCode's durable data directory (~/.local/share/opencode)."""
+
+    if path is not None:
+        return Path(path).expanduser()
+    env = os.environ.get("MTPLX_OPENCODE_DATA_DIR")
+    if env:
+        return Path(env).expanduser()
+    xdg = os.environ.get("XDG_DATA_HOME")
+    if xdg:
+        return Path(xdg).expanduser() / "opencode"
+    return Path.home() / ".local" / "share" / "opencode"
+
+
+def opencode_cli_state_dir_path(path: str | Path | None = None) -> Path:
+    """Return OpenCode CLI's state directory (~/.local/state/opencode)."""
+
+    if path is not None:
+        return Path(path).expanduser()
+    env = os.environ.get("MTPLX_OPENCODE_CLI_STATE_DIR")
+    if env:
+        return Path(env).expanduser()
+    xdg = os.environ.get("XDG_STATE_HOME")
+    if xdg:
+        return Path(xdg).expanduser() / "opencode"
+    return Path.home() / ".local" / "state" / "opencode"
+
+
 def opencode_model_ref(model_id: str, *, provider_id: str = OPENCODE_PROVIDER_ID) -> str:
     return f"{provider_id}/{model_id}"
 
@@ -289,7 +320,23 @@ def detect_opencode_desktop() -> dict[str, Any]:
     return {"available": False, "kind": "not_found"}
 
 
-def launch_opencode_app() -> dict[str, Any]:
+def _configured_mtplx_model_id(config_path: str | Path | None = None) -> str | None:
+    path = opencode_config_path(config_path)
+    if not path.exists():
+        return None
+    try:
+        root, _ = load_config_file(path)
+    except Exception:
+        return None
+    ref = root.get("model") if isinstance(root, dict) else None
+    prefix = f"{OPENCODE_PROVIDER_ID}/"
+    if isinstance(ref, str) and ref.startswith(prefix):
+        model_id = ref[len(prefix) :].strip()
+        return model_id or None
+    return None
+
+
+def launch_opencode_app(*, model_id: str | None = None) -> dict[str, Any]:
     """Open OpenCode Desktop without blocking the MTPLX server."""
 
     if sys.platform != "darwin":
@@ -299,6 +346,19 @@ def launch_opencode_app() -> dict[str, Any]:
             "error": "automatic OpenCode launch currently requires macOS",
         }
     state_repair = repair_opencode_desktop_state()
+    resolved_model_id = (model_id or "").strip() or _configured_mtplx_model_id()
+    model_reconcile = (
+        reconcile_opencode_desktop_model(resolved_model_id)
+        if resolved_model_id
+        else {
+            "status": "skipped_no_model",
+            "served_model_id": "",
+            "did_change": False,
+            "updated_entries": 0,
+            "touched_stores": [],
+        }
+    )
+    last_error = "OpenCode app not found"
     for app_name in ("OpenCode", "OpenCode Desktop"):
         try:
             subprocess.Popen(
@@ -311,6 +371,7 @@ def launch_opencode_app() -> dict[str, Any]:
                 "status": "launched",
                 "app": app_name,
                 "desktop_state_repair": state_repair,
+                "desktop_model_reconcile": model_reconcile,
             }
         except OSError as exc:
             last_error = str(exc)
@@ -319,6 +380,7 @@ def launch_opencode_app() -> dict[str, Any]:
         "status": "launch_failed",
         "error": last_error,
         "desktop_state_repair": state_repair,
+        "desktop_model_reconcile": model_reconcile,
     }
 
 
@@ -342,7 +404,8 @@ def open_opencode(
     else:
         opening = client_opening.resolve("opencode", saved)
     if opening.surface == client_opening.OWN_APP:
-        return {**launch_opencode_app(), "opened": "OpenCode Desktop"}
+        return {**launch_opencode_app(model_id=model_id), "opened": "OpenCode Desktop"}
+    reconcile_opencode_desktop_model(model_id, include_drafts_sqlite=False)
     command = (
         "command -v opencode >/dev/null 2>&1 || { print -r -- "
         + shlex.quote(f"OpenCode for the terminal is not installed: {OPENCODE_CLI_INSTALL_HINT}")
@@ -747,6 +810,598 @@ def repair_opencode_desktop_state(
         "backup_path": str(backup),
         "removed_entries": removed_entries,
         "missing_paths": sorted(missing_paths),
+    }
+
+
+def _opencode_desktop_singleton_running(app_support_dir: Path) -> bool:
+    """Return True when Electron's SingletonLock points to a live OpenCode PID."""
+
+    lock_path = app_support_dir / "SingletonLock"
+    if not lock_path.is_symlink():
+        return False
+    try:
+        target = os.readlink(lock_path)
+    except OSError:
+        return False
+    _, _, pid_text = target.rpartition("-")
+    try:
+        pid = int(pid_text)
+    except ValueError:
+        return False
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    except OSError:
+        return False
+    try:
+        proc = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "comm="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        return "opencode" in proc.stdout.lower()
+    except Exception:
+        # Fail safe: if liveness was confirmed but ps failed, treat as running.
+        return True
+
+
+def _reconcile_workspace_model_selection_json(
+    text: str, served_model_id: str
+) -> tuple[str, int] | None:
+    try:
+        root = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(root, dict):
+        return None
+    sessions = root.get("session")
+    if not isinstance(sessions, dict):
+        return None
+    changes = 0
+    for session_id, entry in list(sessions.items()):
+        if not isinstance(entry, dict):
+            continue
+        choice = entry.get("choice")
+        if (
+            isinstance(choice, dict)
+            and choice.get("providerID") == OPENCODE_PROVIDER_ID
+            and isinstance(choice.get("modelID"), str)
+            and choice["modelID"] != served_model_id
+        ):
+            choice["modelID"] = served_model_id
+            variant = choice.get("variant")
+            if isinstance(variant, dict) and variant.get("type") == "named":
+                choice["variant"] = {"type": "inherit"}
+            changes += 1
+
+        legacy_model = entry.get("model")
+        if (
+            isinstance(legacy_model, dict)
+            and legacy_model.get("providerID") == OPENCODE_PROVIDER_ID
+            and isinstance(legacy_model.get("modelID"), str)
+            and legacy_model["modelID"] != served_model_id
+        ):
+            legacy_model["modelID"] = served_model_id
+            if isinstance(entry.get("variant"), str):
+                entry.pop("variant", None)
+            changes += 1
+
+        choices = entry.get("choices")
+        if isinstance(choices, dict):
+            for agent_choice in choices.values():
+                if (
+                    isinstance(agent_choice, dict)
+                    and agent_choice.get("providerID") == OPENCODE_PROVIDER_ID
+                    and isinstance(agent_choice.get("modelID"), str)
+                    and agent_choice["modelID"] != served_model_id
+                ):
+                    agent_choice["modelID"] = served_model_id
+                    variant = agent_choice.get("variant")
+                    if isinstance(variant, dict) and variant.get("type") == "named":
+                        agent_choice["variant"] = {"type": "inherit"}
+                    changes += 1
+        sessions[session_id] = entry
+
+    if changes <= 0:
+        return None
+    return json.dumps(root, separators=(",", ":")), changes
+
+
+def _reconcile_prompt_document_json(
+    text: str, served_model_id: str
+) -> tuple[str, int] | None:
+    try:
+        root = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(root, dict):
+        return None
+    model = root.get("model")
+    if not (
+        isinstance(model, dict)
+        and model.get("providerID") == OPENCODE_PROVIDER_ID
+        and isinstance(model.get("modelID"), str)
+        and model["modelID"] != served_model_id
+    ):
+        return None
+    model["modelID"] = served_model_id
+    if isinstance(model.get("variant"), str):
+        model.pop("variant", None)
+    return json.dumps(root, separators=(",", ":")), 1
+
+
+def _reconcile_global_model_prefs_json(
+    text: str, served_model_id: str, *, pretty: bool = False
+) -> tuple[str, int] | None:
+    try:
+        root = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(root, dict):
+        return None
+    changes = 0
+
+    for list_key in ("recent", "favorite"):
+        items = root.get(list_key)
+        if not isinstance(items, list):
+            continue
+        next_items: list[Any] = []
+        seen_mtplx = False
+        list_changes = 0
+        for item in items:
+            if not (
+                isinstance(item, dict)
+                and item.get("providerID") == OPENCODE_PROVIDER_ID
+                and isinstance(item.get("modelID"), str)
+            ):
+                next_items.append(item)
+                continue
+            if seen_mtplx:
+                list_changes += 1
+                continue
+            seen_mtplx = True
+            row = dict(item)
+            if row["modelID"] != served_model_id:
+                row["modelID"] = served_model_id
+                list_changes += 1
+            next_items.append(row)
+        if list_changes:
+            root[list_key] = next_items
+            changes += list_changes
+
+    users = root.get("user")
+    if isinstance(users, list):
+        next_users: list[Any] = []
+        seen_mtplx_show = False
+        user_changes = 0
+        for item in users:
+            if not (
+                isinstance(item, dict)
+                and item.get("providerID") == OPENCODE_PROVIDER_ID
+                and item.get("visibility") == "show"
+                and isinstance(item.get("modelID"), str)
+            ):
+                next_users.append(item)
+                continue
+            if seen_mtplx_show:
+                user_changes += 1
+                continue
+            seen_mtplx_show = True
+            row = dict(item)
+            if row["modelID"] != served_model_id:
+                row["modelID"] = served_model_id
+                user_changes += 1
+            next_users.append(row)
+        if user_changes:
+            root["user"] = next_users
+            changes += user_changes
+
+    variants = root.get("variant")
+    if isinstance(variants, dict):
+        keep_key = f"{OPENCODE_PROVIDER_ID}/{served_model_id}"
+        prefix = f"{OPENCODE_PROVIDER_ID}/"
+        stale_keys = [
+            key
+            for key in variants
+            if isinstance(key, str) and key.startswith(prefix) and key != keep_key
+        ]
+        if stale_keys:
+            for key in stale_keys:
+                variants.pop(key, None)
+            changes += len(stale_keys)
+
+    if changes <= 0:
+        return None
+    if pretty:
+        return json.dumps(root, indent=2, sort_keys=True), changes
+    return json.dumps(root, separators=(",", ":")), changes
+
+
+def _reconcile_model_presets_json(
+    text: str, served_model_id: str
+) -> tuple[str, int] | None:
+    try:
+        root = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(root, dict) or not isinstance(root.get("items"), list):
+        return None
+    next_items: list[Any] = []
+    seen_mtplx: set[tuple[str, str, str]] = set()
+    changes = 0
+    for item in root["items"]:
+        if not (
+            isinstance(item, dict)
+            and item.get("providerID") == OPENCODE_PROVIDER_ID
+            and isinstance(item.get("modelID"), str)
+        ):
+            next_items.append(item)
+            continue
+        row = dict(item)
+        if row["modelID"] != served_model_id:
+            row["modelID"] = served_model_id
+            row.pop("variant", None)
+            changes += 1
+        dedup_key = (
+            served_model_id,
+            str(row.get("variant") or ""),
+            str(row.get("speed") or ""),
+        )
+        if dedup_key in seen_mtplx:
+            changes += 1
+            continue
+        seen_mtplx.add(dedup_key)
+        next_items.append(row)
+    if changes <= 0:
+        return None
+    root["items"] = next_items
+    return json.dumps(root, separators=(",", ":")), changes
+
+
+def _reconcile_session_model_json(
+    text: str, served_model_id: str
+) -> tuple[str, int] | None:
+    try:
+        obj = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(obj, dict) or obj.get("providerID") != OPENCODE_PROVIDER_ID:
+        return None
+    if isinstance(obj.get("id"), str):
+        if obj["id"] == served_model_id:
+            return None
+        obj["id"] = served_model_id
+        obj.pop("variant", None)
+        return json.dumps(obj, separators=(",", ":")), 1
+    if isinstance(obj.get("modelID"), str):
+        if obj["modelID"] == served_model_id:
+            return None
+        obj["modelID"] = served_model_id
+        obj.pop("variant", None)
+        return json.dumps(obj, separators=(",", ":")), 1
+    return None
+
+
+def _open_existing_sqlite_rw(db_path: Path) -> sqlite3.Connection | None:
+    if not db_path.is_file():
+        return None
+    try:
+        uri = f"file:{urllib.parse.quote(str(db_path), safe='/')}?mode=rw"
+        con = sqlite3.connect(
+            uri, uri=True, timeout=3.0, isolation_level=None
+        )
+        con.execute("PRAGMA busy_timeout = 3000")
+        return con
+    except sqlite3.Error:
+        return None
+
+
+def _reconcile_drafts_sqlite(db_path: Path, served_model_id: str) -> int:
+    con = _open_existing_sqlite_rw(db_path)
+    if con is None:
+        return 0
+    try:
+        tables = {
+            row[0]
+            for row in con.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        state_updates: list[tuple[str, int, str, str]] = []
+        document_updates: list[tuple[str, str]] = []
+        total_changes = 0
+        now_ms = int(time.time() * 1000)
+
+        if "state" in tables:
+            rows = con.execute(
+                """
+                SELECT name, key, value FROM state
+                WHERE key = 'workspace:model-selection'
+                   OR key LIKE '%:prompt'
+                   OR (name = ? AND key IN ('model', 'model.presets'))
+                """,
+                (OPENCODE_DESKTOP_GLOBAL_STORE_NAME,),
+            ).fetchall()
+            for name, key, value in rows:
+                if not isinstance(value, str):
+                    continue
+                res: tuple[str, int] | None = None
+                if key == "workspace:model-selection":
+                    res = _reconcile_workspace_model_selection_json(
+                        value, served_model_id
+                    )
+                elif isinstance(key, str) and key.endswith(":prompt"):
+                    res = _reconcile_prompt_document_json(value, served_model_id)
+                elif name == OPENCODE_DESKTOP_GLOBAL_STORE_NAME and key == "model":
+                    res = _reconcile_global_model_prefs_json(
+                        value, served_model_id, pretty=False
+                    )
+                elif (
+                    name == OPENCODE_DESKTOP_GLOBAL_STORE_NAME
+                    and key == "model.presets"
+                ):
+                    res = _reconcile_model_presets_json(value, served_model_id)
+                if res is not None and res[1] > 0:
+                    state_updates.append((res[0], now_ms, name, key))
+                    total_changes += res[1]
+
+        if "document" in tables:
+            rows = con.execute(
+                "SELECT key, value FROM document WHERE key LIKE '%:prompt'"
+            ).fetchall()
+            for key, value in rows:
+                if not isinstance(value, str):
+                    continue
+                res = _reconcile_prompt_document_json(value, served_model_id)
+                if res is not None and res[1] > 0:
+                    document_updates.append((res[0], key))
+                    total_changes += res[1]
+
+        if not state_updates and not document_updates:
+            return 0
+
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            if state_updates:
+                con.executemany(
+                    "UPDATE state SET value = ?, updated_at = ? WHERE name = ? AND key = ?",
+                    state_updates,
+                )
+            if document_updates:
+                con.executemany(
+                    "UPDATE document SET value = ? WHERE key = ?",
+                    document_updates,
+                )
+            con.execute("COMMIT")
+        except sqlite3.Error:
+            con.execute("ROLLBACK")
+            return 0
+        return total_changes
+    except sqlite3.Error:
+        return 0
+    finally:
+        con.close()
+
+
+def _reconcile_opencode_session_db(db_path: Path, served_model_id: str) -> int:
+    con = _open_existing_sqlite_rw(db_path)
+    if con is None:
+        return 0
+    try:
+        tables = {
+            row[0]
+            for row in con.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        table_updates: list[tuple[str, list[tuple[str, str]]]] = []
+        total_changes = 0
+        for table in ("session_v2", "session"):
+            if table not in tables:
+                continue
+            cols = {
+                row[1]
+                for row in con.execute(f'PRAGMA table_info("{table}")').fetchall()
+            }
+            if "id" not in cols or "model" not in cols:
+                continue
+            rows = con.execute(
+                f'SELECT id, model FROM "{table}" WHERE model IS NOT NULL AND model LIKE ?',
+                (f'%"{OPENCODE_PROVIDER_ID}"%',),
+            ).fetchall()
+            updates: list[tuple[str, str]] = []
+            for sid, model_json in rows:
+                if not isinstance(model_json, str):
+                    continue
+                res = _reconcile_session_model_json(model_json, served_model_id)
+                if res is not None and res[1] > 0:
+                    updates.append((res[0], sid))
+                    total_changes += res[1]
+            if updates:
+                table_updates.append((table, updates))
+
+        if not table_updates:
+            return 0
+
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            for table, updates in table_updates:
+                con.executemany(
+                    f'UPDATE "{table}" SET model = ? WHERE id = ?',
+                    updates,
+                )
+            con.execute("COMMIT")
+        except sqlite3.Error:
+            con.execute("ROLLBACK")
+            return 0
+        return total_changes
+    except sqlite3.Error:
+        return 0
+    finally:
+        con.close()
+
+
+def _reconcile_legacy_dat_stores(
+    app_support_dir: Path, served_model_id: str
+) -> tuple[int, list[str]]:
+    if not app_support_dir.is_dir():
+        return 0, []
+    total_changes = 0
+    touched: list[str] = []
+    for path in sorted(app_support_dir.iterdir()):
+        if not path.is_file():
+            continue
+        name = path.name
+        if not (
+            name == OPENCODE_DESKTOP_GLOBAL_STORE_NAME
+            or (name.startswith("opencode.workspace.") and name.endswith(".dat"))
+            or (name.startswith("opencode.draft.") and name.endswith(".dat"))
+        ):
+            continue
+        try:
+            root = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(root, dict):
+            continue
+        file_changes = 0
+        for key, value in list(root.items()):
+            if not isinstance(value, str):
+                continue
+            res: tuple[str, int] | None = None
+            if key == "workspace:model-selection":
+                res = _reconcile_workspace_model_selection_json(value, served_model_id)
+            elif isinstance(key, str) and key.endswith(":prompt"):
+                res = _reconcile_prompt_document_json(value, served_model_id)
+            elif name == OPENCODE_DESKTOP_GLOBAL_STORE_NAME and key == "model":
+                res = _reconcile_global_model_prefs_json(
+                    value, served_model_id, pretty=False
+                )
+            elif (
+                name == OPENCODE_DESKTOP_GLOBAL_STORE_NAME and key == "model.presets"
+            ):
+                res = _reconcile_model_presets_json(value, served_model_id)
+            if res is not None and res[1] > 0:
+                root[key] = res[0]
+                file_changes += res[1]
+        if file_changes <= 0:
+            continue
+        try:
+            path.write_text(
+                json.dumps(root, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            try:
+                path.chmod(0o600)
+            except OSError:
+                pass
+            total_changes += file_changes
+            touched.append(str(path))
+        except OSError:
+            continue
+    return total_changes, touched
+
+
+def reconcile_opencode_desktop_model(
+    model_id: str,
+    *,
+    app_support_dir: str | Path | None = None,
+    data_dir: str | Path | None = None,
+    cli_state_dir: str | Path | None = None,
+    include_drafts_sqlite: bool | None = None,
+) -> dict[str, Any]:
+    """Reconcile stale ``mtplx/*`` remembered model IDs to ``model_id``.
+
+    Updates OpenCode Desktop 2.5.1 (``drafts.sqlite``), durable OpenCode
+    sessions (``~/.local/share/opencode/opencode.db``), CLI state
+    (``~/.local/state/opencode/model.json``), and legacy 1.x ``.dat`` files
+    while preserving all non-MTPLX providers, models, sessions, presets, and
+    favorites untouched. When ``include_drafts_sqlite`` is None, skips
+    ``drafts.sqlite`` if OpenCode Desktop's ``SingletonLock`` shows a live
+    Electron instance so we never race its write-behind buffer.
+    """
+
+    served_model_id = str(model_id or "").strip()
+    if not served_model_id:
+        return {
+            "status": "empty_model_id",
+            "served_model_id": "",
+            "did_change": False,
+            "updated_entries": 0,
+            "touched_stores": [],
+        }
+
+    support = opencode_desktop_app_support_path(app_support_dir)
+    data = opencode_data_dir_path(data_dir)
+    cli_state = opencode_cli_state_dir_path(cli_state_dir)
+
+    allow_drafts = include_drafts_sqlite
+    skipped_running = False
+    if allow_drafts is None:
+        if _opencode_desktop_singleton_running(support):
+            allow_drafts = False
+            skipped_running = True
+        else:
+            allow_drafts = True
+
+    updated_entries = 0
+    touched_stores: list[str] = []
+
+    if allow_drafts:
+        drafts_db = support / "drafts.sqlite"
+        drafts_updates = _reconcile_drafts_sqlite(drafts_db, served_model_id)
+        if drafts_updates > 0:
+            updated_entries += drafts_updates
+            touched_stores.append(str(drafts_db))
+
+        legacy_updates, legacy_paths = _reconcile_legacy_dat_stores(
+            support, served_model_id
+        )
+        if legacy_updates > 0:
+            updated_entries += legacy_updates
+            touched_stores.extend(legacy_paths)
+
+    opencode_db = data / "opencode.db"
+    db_updates = _reconcile_opencode_session_db(opencode_db, served_model_id)
+    if db_updates > 0:
+        updated_entries += db_updates
+        touched_stores.append(str(opencode_db))
+
+    model_json = cli_state / "model.json"
+    if model_json.is_file():
+        try:
+            raw = model_json.read_text(encoding="utf-8")
+            res = _reconcile_global_model_prefs_json(
+                raw, served_model_id, pretty=True
+            )
+            if res is not None and res[1] > 0:
+                model_json.write_text(res[0] + "\n", encoding="utf-8")
+                try:
+                    model_json.chmod(0o600)
+                except OSError:
+                    pass
+                updated_entries += res[1]
+                touched_stores.append(str(model_json))
+        except OSError:
+            pass
+
+    status = (
+        "reconciled"
+        if updated_entries > 0
+        else ("skipped_running" if skipped_running else "clean")
+    )
+    return {
+        "status": status,
+        "served_model_id": served_model_id,
+        "did_change": updated_entries > 0,
+        "updated_entries": updated_entries,
+        "touched_stores": touched_stores,
     }
 
 

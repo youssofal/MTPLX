@@ -15958,14 +15958,135 @@ def _sync_hermes_profile(
             did_mirror_channels = True
         except OSError:
             did_mirror_channels = False
+    reconciled_sessions = _reconcile_hermes_profile_session_models(
+        profile_dir, model_id=model_id
+    )
     return {
         "profile_name": HERMES_PROFILE_NAME,
         "profile_path": str(profile_dir),
         "config_path": str(config_path),
         "env_path": str(env_path),
-        "did_change": config_changed or env_changed or did_mirror_channels,
+        "did_change": config_changed
+        or env_changed
+        or did_mirror_channels
+        or reconciled_sessions > 0,
         "did_mirror_channels": did_mirror_channels,
+        "reconciled_sessions": reconciled_sessions,
     }
+
+
+def _is_mtplx_hermes_model_id(model_id: str) -> bool:
+    lower = str(model_id or "").strip().lower()
+    if not lower:
+        return False
+    return (
+        lower == "mtplx"
+        or lower.startswith("mtplx-")
+        or "-mtplx-" in lower
+        or lower.endswith("-mtplx")
+    )
+
+
+def _reconcile_hermes_profile_session_models(
+    profile_dir: Path, *, model_id: str
+) -> int:
+    """Reconcile stale MTPLX session model IDs in Hermes profile state.db.
+
+    Preserves non-MTPLX models and foreign providers (e.g. openai-api, gpt-*)
+    untouched.
+    """
+
+    import sqlite3
+    import urllib.parse
+
+    target_id = str(model_id or "").strip()
+    db_path = profile_dir / "state.db"
+    if not target_id or not db_path.is_file():
+        return 0
+    try:
+        uri = f"file:{urllib.parse.quote(str(db_path), safe='/')}?mode=rw"
+        con = sqlite3.connect(
+            uri, uri=True, timeout=3.0, isolation_level=None
+        )
+    except sqlite3.Error:
+        return 0
+    try:
+        con.execute("PRAGMA busy_timeout = 3000")
+        cols = {
+            row[1]
+            for row in con.execute('PRAGMA table_info("sessions")').fetchall()
+        }
+        if "id" not in cols or "model" not in cols:
+            return 0
+        has_billing = "billing_provider" in cols
+        has_config = "model_config" in cols
+        select_cols = ", ".join(
+            [
+                "id",
+                "model",
+                "billing_provider" if has_billing else "NULL",
+                "model_config" if has_config else "NULL",
+            ]
+        )
+        rows = con.execute(
+            f"SELECT {select_cols} FROM sessions WHERE model IS NOT NULL"
+        ).fetchall()
+        updates_with_cfg: list[tuple[str, str, str]] = []
+        updates_model_only: list[tuple[str, str]] = []
+        for sid, current_model, billing_provider, raw_config in rows:
+            if not isinstance(current_model, str):
+                continue
+            if not _is_mtplx_hermes_model_id(current_model) or current_model == target_id:
+                continue
+            prov = str(billing_provider or "").strip().lower()
+            if prov and prov != "custom":
+                continue
+            next_config: str | None = None
+            if isinstance(raw_config, str) and raw_config.strip():
+                try:
+                    cfg_obj = json.loads(raw_config)
+                except json.JSONDecodeError:
+                    cfg_obj = None
+                if isinstance(cfg_obj, dict):
+                    cfg_prov = str(cfg_obj.get("provider") or "").strip().lower()
+                    if cfg_prov and cfg_prov != "custom":
+                        continue
+                    cfg_model = cfg_obj.get("model")
+                    if (
+                        isinstance(cfg_model, str)
+                        and _is_mtplx_hermes_model_id(cfg_model)
+                        and cfg_model != target_id
+                    ):
+                        cfg_obj["model"] = target_id
+                        next_config = json.dumps(cfg_obj, separators=(",", ":"))
+            if next_config is not None:
+                updates_with_cfg.append((target_id, next_config, sid))
+            else:
+                updates_model_only.append((target_id, sid))
+
+        if not updates_with_cfg and not updates_model_only:
+            return 0
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            if updates_with_cfg:
+                con.executemany(
+                    "UPDATE sessions SET model = ?, model_config = ? WHERE id = ?",
+                    updates_with_cfg,
+                )
+            if updates_model_only:
+                con.executemany(
+                    "UPDATE sessions SET model = ? WHERE id = ?",
+                    updates_model_only,
+                )
+            con.execute("COMMIT")
+        except sqlite3.Error:
+            con.execute("ROLLBACK")
+            return 0
+        return len(updates_with_cfg) + len(updates_model_only)
+    except sqlite3.Error:
+        return 0
+    finally:
+        con.close()
 
 
 def _apply_ram_session_cache_env(env: dict[str, str], args: Any) -> None:

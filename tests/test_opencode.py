@@ -884,3 +884,393 @@ def test_written_config_reserves_half_of_a_small_window(tmp_path):
     written = json.loads(config_path.read_text())
     model = written["provider"]["mtplx"]["models"]["mtplx-qwen38-27b-optimized-speed-fp16"]
     assert model["limit"] == {"context": 8192, "output": 4096}
+
+
+def test_reconcile_opencode_desktop_251_stale_model_preserves_foreign_state(
+    tmp_path, monkeypatch
+):
+    import sqlite3
+
+    from mtplx.opencode import reconcile_opencode_desktop_model
+
+    stale_id = "mtplx-qwen4-35b-a3b-b4-lm4-g32"
+    served_id = "mtplx-qwen4-35b-a3b-bare-speed"
+
+    app_support = tmp_path / "ai.opencode.desktop"
+    data_dir = tmp_path / "share-opencode"
+    cli_state = tmp_path / "state-opencode"
+    app_support.mkdir()
+    data_dir.mkdir()
+    cli_state.mkdir()
+
+    # 1. OpenCode Desktop 2.5.1 drafts.sqlite (state + document)
+    drafts_db = app_support / "drafts.sqlite"
+    con = sqlite3.connect(str(drafts_db))
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("CREATE TABLE document (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    con.execute(
+        "CREATE TABLE state (name TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, "
+        "updated_at INTEGER NOT NULL, PRIMARY KEY(name, key))"
+    )
+    ws_selection = {
+        "session": {
+            "ses_active": {
+                "agent": "build",
+                "choice": {
+                    "providerID": "mtplx",
+                    "modelID": stale_id,
+                    "variant": {"type": "default"},
+                },
+                "choices": {
+                    "plan": {
+                        "providerID": "mtplx",
+                        "modelID": "mtplx-qwen38-27b-bare-speed",
+                        "variant": {"type": "named", "value": "medium"},
+                    },
+                    "review": {
+                        "providerID": "anthropic",
+                        "modelID": "claude-sonnet-4",
+                        "variant": {"type": "named", "value": "high"},
+                    },
+                },
+            },
+            "ses_legacy": {
+                "agent": "build",
+                "model": {"providerID": "mtplx", "modelID": stale_id},
+                "variant": "xhigh",
+            },
+            "ses_foreign": {
+                "agent": "build",
+                "choice": {
+                    "providerID": "openai",
+                    "modelID": "gpt-5.4",
+                    "variant": {"type": "default"},
+                },
+                "choices": {},
+            },
+        }
+    }
+    global_model = {
+        "user": [
+            {"providerID": "mtplx", "modelID": stale_id, "visibility": "show"},
+            {
+                "providerID": "mtplx",
+                "modelID": "mtplx-qwen38-27b-bare-speed",
+                "visibility": "show",
+            },
+            {
+                "providerID": "qa",
+                "modelID": "mtplx-flash-next-optimized-speed",
+                "visibility": "show",
+            },
+        ],
+        "recent": [
+            {"providerID": "mtplx", "modelID": stale_id},
+            {"providerID": "anthropic", "modelID": "claude-sonnet-4"},
+            {"providerID": "mtplx", "modelID": "mtplx-qwen36-27b-optimized-speed"},
+        ],
+        "favorite": [
+            {"providerID": "anthropic", "modelID": "claude-opus-4"},
+            {"providerID": "mtplx", "modelID": stale_id},
+        ],
+        "variant": {
+            f"mtplx/{stale_id}": "xhigh",
+            "anthropic/claude-opus-4": "high",
+        },
+    }
+    presets = {
+        "items": [
+            {"providerID": "mtplx", "modelID": stale_id, "variant": "xhigh"},
+            {"providerID": "openai", "modelID": "gpt-5.4", "variant": "medium"},
+        ]
+    }
+    con.execute(
+        "INSERT INTO state VALUES (?, ?, ?, ?)",
+        (
+            "opencode.workspace.demo.dat",
+            "workspace:model-selection",
+            json.dumps(ws_selection),
+            1000,
+        ),
+    )
+    con.execute(
+        "INSERT INTO state VALUES (?, ?, ?, ?)",
+        ("opencode.global.dat", "model", json.dumps(global_model), 1000),
+    )
+    con.execute(
+        "INSERT INTO state VALUES (?, ?, ?, ?)",
+        ("opencode.global.dat", "model.presets", json.dumps(presets), 1000),
+    )
+    con.execute(
+        "INSERT INTO document VALUES (?, ?)",
+        (
+            "opencode.workspace.demo.dat:session:ses_active:prompt",
+            json.dumps(
+                {
+                    "prompt": [
+                        {
+                            "type": "text",
+                            "content": "Write first_even(xs)",
+                            "start": 0,
+                            "end": 20,
+                        }
+                    ],
+                    "cursor": 20,
+                    "model": {"providerID": "mtplx", "modelID": stale_id},
+                    "context": {"items": []},
+                }
+            ),
+        ),
+    )
+    con.execute(
+        "INSERT INTO document VALUES (?, ?)",
+        (
+            "opencode.draft.foreign.dat:draft:prompt",
+            json.dumps(
+                {
+                    "prompt": [],
+                    "cursor": 0,
+                    "model": {"providerID": "anthropic", "modelID": "claude-opus-4"},
+                }
+            ),
+        ),
+    )
+    con.commit()
+    con.close()
+
+    # 2. Durable opencode.db (session_v2 + session + session_message)
+    oc_db = data_dir / "opencode.db"
+    con = sqlite3.connect(str(oc_db))
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("CREATE TABLE session_v2 (id TEXT PRIMARY KEY, agent TEXT, model TEXT)")
+    con.execute("CREATE TABLE session (id TEXT PRIMARY KEY, agent TEXT, model TEXT)")
+    con.execute(
+        "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT)"
+    )
+    con.execute(
+        "INSERT INTO session_v2 VALUES (?, ?, ?)",
+        ("ses_active", "build", json.dumps({"id": stale_id, "providerID": "mtplx"})),
+    )
+    con.execute(
+        "INSERT INTO session_v2 VALUES (?, ?, ?)",
+        (
+            "ses_qa",
+            "build",
+            json.dumps(
+                {"id": "mtplx-flash-next-optimized-speed", "providerID": "qa"}
+            ),
+        ),
+    )
+    con.execute(
+        "INSERT INTO session VALUES (?, ?, ?)",
+        (
+            "ses_v1",
+            "build",
+            json.dumps({"id": stale_id, "providerID": "mtplx", "variant": "xhigh"}),
+        ),
+    )
+    con.execute(
+        "INSERT INTO session_message VALUES (?, ?, ?)",
+        (
+            "msg_1",
+            "ses_active",
+            json.dumps({"model": {"id": stale_id, "providerID": "mtplx"}}),
+        ),
+    )
+    con.commit()
+    con.close()
+
+    # 3. CLI model.json
+    model_json = cli_state / "model.json"
+    model_json.write_text(
+        json.dumps(
+            {
+                "recent": [
+                    {"providerID": "mtplx", "modelID": stale_id},
+                    {"providerID": "openai", "modelID": "gpt-5.4"},
+                ],
+                "favorite": [
+                    {"providerID": "anthropic", "modelID": "claude-opus-4"}
+                ],
+                "variant": {
+                    f"mtplx/{stale_id}": "default",
+                    "openai/gpt-5.4": "high",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 4. Legacy 1.x opencode.global.dat
+    legacy_global = app_support / "opencode.global.dat"
+    legacy_global.write_text(
+        json.dumps(
+            {
+                "model": json.dumps(
+                    {
+                        "recent": [
+                            {"providerID": "mtplx", "modelID": stale_id},
+                            {"providerID": "openai", "modelID": "gpt-5.4"},
+                        ],
+                        "favorite": [],
+                    }
+                )
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("MTPLX_OPENCODE_DESKTOP_APP_SUPPORT", str(app_support))
+    monkeypatch.setenv("MTPLX_OPENCODE_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("MTPLX_OPENCODE_CLI_STATE_DIR", str(cli_state))
+
+    result = reconcile_opencode_desktop_model(served_id)
+    assert result["status"] == "reconciled"
+    assert result["did_change"] is True
+    assert result["updated_entries"] >= 10
+    assert len(result["touched_stores"]) == 4
+
+    con = sqlite3.connect(str(drafts_db))
+    next_ws = json.loads(
+        con.execute(
+            "SELECT value FROM state WHERE name='opencode.workspace.demo.dat' "
+            "AND key='workspace:model-selection'"
+        ).fetchone()[0]
+    )
+    assert next_ws["session"]["ses_active"]["choice"]["modelID"] == served_id
+    assert next_ws["session"]["ses_active"]["choice"]["variant"] == {"type": "default"}
+    assert next_ws["session"]["ses_active"]["choices"]["plan"]["modelID"] == served_id
+    assert next_ws["session"]["ses_active"]["choices"]["plan"]["variant"] == {
+        "type": "inherit"
+    }
+    assert (
+        next_ws["session"]["ses_active"]["choices"]["review"]["modelID"]
+        == "claude-sonnet-4"
+    )
+    assert next_ws["session"]["ses_legacy"]["model"]["modelID"] == served_id
+    assert "variant" not in next_ws["session"]["ses_legacy"]
+    assert next_ws["session"]["ses_foreign"]["choice"]["modelID"] == "gpt-5.4"
+
+    next_doc = json.loads(
+        con.execute(
+            "SELECT value FROM document WHERE key="
+            "'opencode.workspace.demo.dat:session:ses_active:prompt'"
+        ).fetchone()[0]
+    )
+    assert next_doc["model"]["modelID"] == served_id
+    assert next_doc["cursor"] == 20
+    assert next_doc["prompt"][0]["content"] == "Write first_even(xs)"
+
+    foreign_doc = json.loads(
+        con.execute(
+            "SELECT value FROM document WHERE key="
+            "'opencode.draft.foreign.dat:draft:prompt'"
+        ).fetchone()[0]
+    )
+    assert foreign_doc["model"]["modelID"] == "claude-opus-4"
+
+    next_global = json.loads(
+        con.execute(
+            "SELECT value FROM state WHERE name='opencode.global.dat' AND key='model'"
+        ).fetchone()[0]
+    )
+    assert [m["modelID"] for m in next_global["recent"]] == [
+        served_id,
+        "claude-sonnet-4",
+    ]
+    assert [m["modelID"] for m in next_global["favorite"]] == [
+        "claude-opus-4",
+        served_id,
+    ]
+    assert f"mtplx/{stale_id}" not in next_global["variant"]
+    assert next_global["variant"]["anthropic/claude-opus-4"] == "high"
+    con.close()
+
+    con = sqlite3.connect(str(oc_db))
+    assert json.loads(
+        con.execute("SELECT model FROM session_v2 WHERE id='ses_active'").fetchone()[0]
+    ) == {"id": served_id, "providerID": "mtplx"}
+    assert (
+        json.loads(
+            con.execute("SELECT model FROM session_v2 WHERE id='ses_qa'").fetchone()[0]
+        )["id"]
+        == "mtplx-flash-next-optimized-speed"
+    )
+    assert json.loads(
+        con.execute("SELECT model FROM session WHERE id='ses_v1'").fetchone()[0]
+    ) == {"id": served_id, "providerID": "mtplx"}
+    # Message history untouched
+    assert stale_id in con.execute(
+        "SELECT data FROM session_message WHERE id='msg_1'"
+    ).fetchone()[0]
+    con.close()
+
+    cli_after = json.loads(model_json.read_text(encoding="utf-8"))
+    assert [m["modelID"] for m in cli_after["recent"]] == [served_id, "gpt-5.4"]
+    assert cli_after["favorite"] == [
+        {"providerID": "anthropic", "modelID": "claude-opus-4"}
+    ]
+    assert cli_after["variant"] == {"openai/gpt-5.4": "high"}
+
+    legacy_after = json.loads(legacy_global.read_text(encoding="utf-8"))
+    assert served_id in legacy_after["model"]
+    assert stale_id not in legacy_after["model"]
+    assert "gpt-5.4" in legacy_after["model"]
+
+    # Idempotent on repeat run
+    second = reconcile_opencode_desktop_model(served_id)
+    assert second["status"] == "clean"
+    assert second["did_change"] is False
+    assert second["updated_entries"] == 0
+
+
+def test_reconcile_skips_drafts_sqlite_when_opencode_desktop_is_running(
+    tmp_path, monkeypatch
+):
+    import sqlite3
+
+    import mtplx.opencode as opencode_module
+
+    app_support = tmp_path / "ai.opencode.desktop"
+    data_dir = tmp_path / "share-opencode"
+    cli_state = tmp_path / "state-opencode"
+    app_support.mkdir()
+    data_dir.mkdir()
+    cli_state.mkdir()
+
+    drafts_db = app_support / "drafts.sqlite"
+    con = sqlite3.connect(str(drafts_db))
+    con.execute("CREATE TABLE document (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    con.execute(
+        "INSERT INTO document VALUES (?, ?)",
+        (
+            "opencode.workspace.demo.dat:session:ses_1:prompt",
+            json.dumps(
+                {
+                    "prompt": [],
+                    "model": {
+                        "providerID": "mtplx",
+                        "modelID": "mtplx-qwen4-35b-a3b-b4-lm4-g32",
+                    },
+                }
+            ),
+        ),
+    )
+    con.commit()
+    con.close()
+
+    monkeypatch.setattr(
+        opencode_module, "_opencode_desktop_singleton_running", lambda _p: True
+    )
+    res = opencode_module.reconcile_opencode_desktop_model(
+        "mtplx-qwen4-35b-a3b-bare-speed",
+        app_support_dir=app_support,
+        data_dir=data_dir,
+        cli_state_dir=cli_state,
+    )
+    assert res["status"] == "skipped_running"
+    assert res["did_change"] is False
+    con = sqlite3.connect(str(drafts_db))
+    val = con.execute("SELECT value FROM document").fetchone()[0]
+    con.close()
+    assert "mtplx-qwen4-35b-a3b-b4-lm4-g32" in val
