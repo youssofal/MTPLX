@@ -30,7 +30,16 @@ from mtplx.backends.registry import (
 from mtplx.model_catalog import OFFICIAL_CATALOG, CatalogModel
 
 #: Official packs still awaiting full-load exactness qualification.
-QUALIFICATION_PENDING_OFFICIAL_IDS = frozenset({"flash-next-optimized-quality"})
+QUALIFICATION_PENDING_OFFICIAL_IDS = frozenset(
+    {
+        "flash-next-optimized-quality",
+        # Both live Qwen 4 35B-A3B Optimized Quality runtime contracts still carry
+        # exactness_baseline status pending_full_load. A verified contract also
+        # passes, so publishing the measured stamp needs no change here.
+        "qwen4-35b-a3b-optimized-quality",
+        "qwen4-35b-a3b-optimized-quality-fp16",
+    }
+)
 
 #: May-2026 preview packs explicitly promoted by founder decision (#98).
 #: Verification stays a non-blocking label, while MTP inspection must still pass.
@@ -64,6 +73,11 @@ KNOWN_LIVE_HF_VISION_DEBT: dict[str, dict[str, str]] = {
         "repo_id": "Youssofal/Qwen3.6-27B-MTPLX-Optimized-Speed-V2",
         "kind": "missing_vision_tower",
         "reason": "live HF repo currently lacks vision_config and 333 BF16 vision tensors (requires re-upload)",
+    },
+    "gemma4-optimized-speed": {
+        "repo_id": "Youssofal/Gemma4-MTPLX-Optimized-Speed",
+        "kind": "missing_vision_tower",
+        "reason": "live HF repo currently lacks the target vision_config and 356 BF16 vision tensors (requires re-upload)",
     },
     "qwen38-27b-bare-speed-fp16": {
         "repo_id": "Youssofal/Qwen3.8-27B-MTPLX-Bare-Speed-FP16",
