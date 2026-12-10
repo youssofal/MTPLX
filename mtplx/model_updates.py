@@ -31,8 +31,12 @@ from typing import Any, Iterable
 
 from mtplx.hf_loader import (
     RepoFile,
+    STALE_SUFFIX,
+    _diff_against_remote,
     _query_repo_snapshot,
+    _restore_stale_copies,
     _safe_destination_for_repo_file,
+    _stage_republished_same_size_files,
     cached_model_is_complete,
     cached_model_path,
     model_library_roots,
@@ -48,13 +52,6 @@ DEFAULT_MANIFEST_URL = "https://mtplx.com/releases/models.json"
 MANIFEST_URL_ENV = "MTPLX_MODELS_MANIFEST_URL"
 MANIFEST_TIMEOUT_S = 5.0
 MANIFEST_SCHEMA = 1
-
-# A size-identical file whose blob changed is set aside under this suffix
-# (same directory, one atomic rename) while the pull fetches its replacement,
-# and removed only once the pull has finished and the pack is complete. An
-# interrupted update renames it back, so the installed pack never loses a
-# file it had.
-STALE_SUFFIX = ".stale"
 
 STATE_CURRENT = "current"
 STATE_UPDATE_AVAILABLE = "update-available"
@@ -151,39 +148,6 @@ def _manifest_entry(manifest: dict[str, Any] | None, repo_id: str) -> dict[str, 
         if isinstance(key, str) and key.casefold() == repo_id.casefold():
             return value if isinstance(value, dict) else None
     return None
-
-
-def _diff_against_remote(
-    marker: dict[str, Any] | None,
-    remote_files: dict[str, dict[str, Any]] | None,
-) -> tuple[int | None, tuple[str, ...]]:
-    """Estimate the delta a sync would download (changed/new remote files)."""
-
-    if not remote_files:
-        return None, ()
-    local_files = (marker or {}).get("files")
-    if not isinstance(local_files, dict):
-        return None, ()
-    changed: list[str] = []
-    total = 0
-    sized = True
-    for path, entry in remote_files.items():
-        local = local_files.get(path)
-        remote_blob = entry.get("blob_id")
-        remote_size = entry.get("size")
-        if isinstance(local, dict):
-            local_blob = local.get("blob_id")
-            local_size = local.get("size")
-            if remote_blob and local_blob and remote_blob == local_blob:
-                continue
-            if not remote_blob and isinstance(remote_size, int) and remote_size == local_size:
-                continue
-        changed.append(path)
-        if isinstance(remote_size, int):
-            total += remote_size
-        else:
-            sized = False
-    return (total if sized and changed else None), tuple(sorted(changed))
 
 
 def _diff_against_local_dir(
@@ -435,23 +399,7 @@ def update_cached_model(
                 _safe_destination_for_repo_file(
                     destination, RepoFile(path=name, size_bytes=None)
                 )
-            _, changed = _diff_against_remote(marker, remote_files)
-            for name in changed:
-                stale = _safe_destination_for_repo_file(
-                    destination, RepoFile(path=name, size_bytes=None)
-                )
-                local_entry = (marker or {}).get("files", {}).get(name)
-                remote_entry = remote_files.get(name) or {}
-                # The pull path already re-fetches size-mismatched files;
-                # only a size-identical content change needs the nudge.
-                if (
-                    stale.is_file()
-                    and isinstance(local_entry, dict)
-                    and local_entry.get("size") == remote_entry.get("size")
-                ):
-                    aside = stale.with_name(stale.name + STALE_SUFFIX)
-                    os.replace(stale, aside)
-                    staged.append((stale, aside))
+            staged = _stage_republished_same_size_files(destination, marker, remote_files)
 
     try:
         result = pull_model(
@@ -482,12 +430,6 @@ def update_cached_model(
         for _original, aside in staged:
             aside.unlink(missing_ok=True)
     return result
-
-
-def _restore_stale_copies(staged: list[tuple[Path, Path]]) -> None:
-    for original, aside in staged:
-        if aside.exists():
-            os.replace(aside, original)
 
 
 def _recover_stale_copies(destination: Path) -> None:

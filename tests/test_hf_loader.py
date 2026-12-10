@@ -1857,7 +1857,9 @@ def test_resolve_model_path_survives_a_hub_lookup_that_raises(
     assert resolve_model_path("mtplx/example", cache_dir=tmp_path) == private
 
 
-def test_pull_replaces_a_republished_same_size_file(tmp_path, monkeypatch):
+def _republished_pack(tmp_path, monkeypatch):
+    """A marked pack whose mtp head was re-published upstream at the same size."""
+
     from mtplx import hf_loader, model_updates
 
     mtp, old, new = "mtp.safetensors", b"old-head-0123", b"new-head-4567"
@@ -1880,6 +1882,13 @@ def test_pull_replaces_a_republished_same_size_file(tmp_path, monkeypatch):
     snapshot = ("commit-new", {n: {"size": len(d), "blob_id": blob_ids[n]} for n, d in remote.items()})
     monkeypatch.setattr(hf_loader, "_query_repo_snapshot", lambda *_a, **_k: snapshot)
     monkeypatch.setattr(model_updates, "_query_repo_snapshot", lambda *_a, **_k: snapshot)
+    return pack, mtp, old, new
+
+
+def test_pull_replaces_a_republished_same_size_file(tmp_path, monkeypatch):
+    from mtplx import hf_loader
+
+    pack, mtp, _old, new = _republished_pack(tmp_path, monkeypatch)
 
     hf_loader.pull_model("mtplx/example", cache_dir=tmp_path, progress_callback=lambda _e: None, progress_interval_s=0)
 
@@ -1887,3 +1896,34 @@ def test_pull_replaces_a_republished_same_size_file(tmp_path, monkeypatch):
     assert marker["files"][mtp]["blob_id"] == "blob-mtp-new"
     assert (pack / mtp).read_bytes() == new
     assert not list(pack.glob("*.stale"))
+
+
+def test_pull_restores_a_republished_file_when_the_download_fails(tmp_path, monkeypatch):
+    from mtplx import hf_loader
+
+    pack, mtp, old, _new = _republished_pack(tmp_path, monkeypatch)
+
+    def failing_download(**_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(hf_loader, "_download_snapshot_with_structured_progress", failing_download)
+
+    with pytest.raises(KeyboardInterrupt):
+        hf_loader.pull_model("mtplx/example", cache_dir=tmp_path, progress_callback=lambda _e: None, progress_interval_s=0)
+
+    assert (pack / mtp).read_bytes() == old
+    assert not list(pack.glob("*.stale"))
+
+
+def test_pull_keeps_a_same_size_file_when_the_remote_lists_no_size(tmp_path, monkeypatch):
+    from mtplx import hf_loader
+
+    pack, mtp, old, _new = _republished_pack(tmp_path, monkeypatch)
+    marker = json.loads((pack / hf_loader.SOURCE_MARKER_FILE).read_text())
+
+    staged = hf_loader._stage_republished_same_size_files(
+        pack, marker, {mtp: {"size": None, "blob_id": "blob-mtp-new"}}
+    )
+
+    assert staged == []
+    assert (pack / mtp).read_bytes() == old

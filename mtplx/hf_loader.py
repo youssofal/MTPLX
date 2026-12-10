@@ -1950,39 +1950,103 @@ def _local_matches_remote_index(
         return True
 
 
+# A size-identical file whose blob changed is set aside under this suffix
+# (same directory, one atomic rename) while the pull fetches its replacement,
+# and removed only once the pull has finished and the pack is complete. An
+# interrupted update renames it back, so the installed pack never loses a
+# file it had.
+STALE_SUFFIX = ".stale"
+
+def _diff_against_remote(
+    marker: dict[str, Any] | None,
+    remote_files: dict[str, dict[str, Any]] | None,
+) -> tuple[int | None, tuple[str, ...]]:
+    """Estimate the delta a sync would download (changed/new remote files)."""
+
+    if not remote_files:
+        return None, ()
+    local_files = (marker or {}).get("files")
+    if not isinstance(local_files, dict):
+        return None, ()
+    changed: list[str] = []
+    total = 0
+    sized = True
+    for path, entry in remote_files.items():
+        local = local_files.get(path)
+        remote_blob = entry.get("blob_id")
+        remote_size = entry.get("size")
+        if isinstance(local, dict):
+            local_blob = local.get("blob_id")
+            local_size = local.get("size")
+            if remote_blob and local_blob and remote_blob == local_blob:
+                continue
+            if not remote_blob and isinstance(remote_size, int) and remote_size == local_size:
+                continue
+        changed.append(path)
+        if isinstance(remote_size, int):
+            total += remote_size
+        else:
+            sized = False
+    return (total if sized and changed else None), tuple(sorted(changed))
+
+
+def _restore_stale_copies(staged: list[tuple[Path, Path]]) -> None:
+    for original, aside in staged:
+        if aside.exists():
+            os.replace(aside, original)
+
+
+def _stage_republished_same_size_files(
+    destination: Path,
+    marker: dict[str, Any] | None,
+    remote_files: dict[str, dict[str, Any]] | None,
+) -> list[tuple[Path, Path]]:
+    """Set aside size-identical files whose blob changed on the remote.
+
+    The download skips an existing file whose size equals the remote size, so a
+    re-published file of the same size would keep its old bytes while the marker
+    records the new commit. Moving it aside makes the download fetch it again.
+    Returns the (original, aside) pairs; callers restore or drop them.
+    """
+
+    staged: list[tuple[Path, Path]] = []
+    local_files = (marker or {}).get("files")
+    if not remote_files or not isinstance(local_files, dict) or not destination.exists():
+        return staged
+    _, changed = _diff_against_remote(marker, remote_files)
+    for name in changed:
+        target = _safe_destination_for_repo_file(destination, RepoFile(path=name, size_bytes=None))
+        local_entry = local_files.get(name)
+        remote_size = remote_files[name].get("size")
+        if (
+            target.is_file()
+            and isinstance(local_entry, dict)
+            and isinstance(remote_size, int)
+            and local_entry.get("size") == remote_size
+        ):
+            aside = target.with_name(target.name + STALE_SUFFIX)
+            os.replace(target, aside)
+            staged.append((target, aside))
+    return staged
+
+
 @contextlib.contextmanager
-def _set_aside_republished_same_size_files(
+def _republished_files_replaced_or_restored(
     destination: Path,
     marker: dict[str, Any] | None,
     remote_files: dict[str, dict[str, Any]] | None,
 ) -> Iterator[None]:
-    """Move size-identical files the remote re-published out of the download's way.
+    """Run a download with re-published same-size files set aside.
 
-    The download skips an existing file whose size equals the remote size, so a
-    changed file of the same size would keep its old bytes while the marker
-    records the new commit. The set-aside copies are put back if the download
-    fails and dropped once it succeeded.
+    On any failure (including Ctrl-C) or when the download did not leave a file
+    at a set-aside path, the old copy is put back; otherwise it is dropped.
     """
 
-    from mtplx.model_updates import STALE_SUFFIX, _diff_against_remote, _restore_stale_copies
-
-    staged: list[tuple[Path, Path]] = []
-    local_files = (marker or {}).get("files")
-    if remote_files and isinstance(local_files, dict) and destination.exists():
-        _, changed = _diff_against_remote(marker, remote_files)
-        for name in changed:
-            target = _safe_destination_for_repo_file(destination, RepoFile(path=name, size_bytes=None))
-            local_entry = local_files.get(name)
-            if (
-                target.is_file()
-                and isinstance(local_entry, dict)
-                and local_entry.get("size") == remote_files[name].get("size")
-            ):
-                aside = target.with_name(target.name + STALE_SUFFIX)
-                os.replace(target, aside)
-                staged.append((target, aside))
+    staged = _stage_republished_same_size_files(destination, marker, remote_files)
     try:
         yield
+        if any(not original.is_file() for original, _aside in staged):
+            raise RuntimeError("download did not replace a re-published file; restoring the previous copy")
     except BaseException:
         _restore_stale_copies(staged)
         raise
@@ -2205,7 +2269,7 @@ def pull_model(
             if progress_callback is not None
             else contextlib.nullcontext()
         )
-        with progress_suppression, _set_aside_republished_same_size_files(
+        with progress_suppression, _republished_files_replaced_or_restored(
             destination, marker, remote_files
         ):
             if progress_callback is not None or selected_backend == "aria2":
