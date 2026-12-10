@@ -510,6 +510,7 @@ struct InferenceParamsOverlay: View, Equatable {
                 mode: Binding(
                     get: { displayedMode },
                     set: { next in
+                        guard !applying else { return }
                         guard supported || !next.isSMode else { return }
                         computeMode = next
                         if !snapshot.engineUp { applyPendingChanges() }
@@ -518,10 +519,10 @@ struct InferenceParamsOverlay: View, Equatable {
                 identifier: Self.computeModeIdentifier,
                 motionEnabled: motionEnabled,
                 sModeUnavailableReason: unavailableReason,
-                onUnavailableTap: { sModeUnavailableTapped = true }
+                onUnavailableTap: { sModeUnavailableTapped = true },
+                isInteractive: !applying
             )
             .frame(maxWidth: .infinity)
-            .disabled(applying)
             if let unavailableReason {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
                     if sModeUnavailableTapped {

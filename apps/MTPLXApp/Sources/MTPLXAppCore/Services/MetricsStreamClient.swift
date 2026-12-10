@@ -143,7 +143,11 @@ public final class MetricsStreamClient: Sendable {
         while !Task.isCancelled {
             do {
                 let request = makeRequest(snapshotIntervalMs: snapshotIntervalMs)
-                let (bytes, response) = try await apiClient.session.bytes(for: request)
+                let delegate = URLSessionChunkStreamDelegate()
+                let (response, chunks) = try await delegate.start(
+                    session: apiClient.session,
+                    request: request
+                )
                 guard let http = response as? HTTPURLResponse else {
                     throw MTPLXAPIClientError.invalidResponse
                 }
@@ -157,10 +161,18 @@ public final class MetricsStreamClient: Sendable {
                 attempt = 0
                 await onState(.open)
                 var accumulator = SSELineAccumulator()
-                for try await byte in bytes {
-                    guard let message = accumulator.consume(byte) else { continue }
+                for try await chunk in chunks {
                     if Task.isCancelled { return }
-                    await onEvent(try decode(message: message))
+                    var decoded: [MetricsStreamEvent] = []
+                    for byte in chunk {
+                        if let message = accumulator.consume(byte) {
+                            decoded.append(try decode(message: message))
+                        }
+                    }
+                    for event in decoded {
+                        if Task.isCancelled { return }
+                        await onEvent(event)
+                    }
                 }
                 // The server ended the stream. The daemon keeps it open for
                 // as long as it runs, so this is a drop like any other and
@@ -203,5 +215,129 @@ extension Data {
                 && self[count - 3] == 0x0A
                 && self[count - 2] == 0x0D
                 && self[count - 1] == 0x0A)
+    }
+}
+
+/// Chunked `URLSessionDataDelegate` stream that delivers whole OS socket `Data`
+/// chunks instead of per-byte `URLSession.AsyncBytes` iteration, avoiding
+/// ~100k async `.next()` suspensions/sec at 400+ tok/s while remaining 100%
+/// compatible with `URLProtocol` test configurations on `session`.
+final class URLSessionChunkStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var responseContinuation: CheckedContinuation<URLResponse, Error>?
+    private var receivedResponse: URLResponse?
+    private var finishedError: Error?
+    private var didComplete = false
+    private var chunkContinuation: AsyncThrowingStream<Data, Error>.Continuation?
+    private var bufferedChunks: [Data] = []
+    private var task: URLSessionDataTask?
+
+    func start(
+        session: URLSession,
+        request: URLRequest
+    ) async throws -> (URLResponse, AsyncThrowingStream<Data, Error>) {
+        let dataTask = session.dataTask(with: request)
+        dataTask.delegate = self
+        lock.withLock {
+            task = dataTask
+        }
+
+        let stream = AsyncThrowingStream<Data, Error> { continuation in
+            let (pending, done, err) = self.lock.withLock { () -> ([Data], Bool, Error?) in
+                self.chunkContinuation = continuation
+                let buffered = self.bufferedChunks
+                self.bufferedChunks.removeAll(keepingCapacity: false)
+                return (buffered, self.didComplete, self.finishedError)
+            }
+            for chunk in pending {
+                continuation.yield(chunk)
+            }
+            if done {
+                if let err { continuation.finish(throwing: err) }
+                else { continuation.finish() }
+            }
+            continuation.onTermination = { [weak self] _ in
+                self?.cancelTask()
+            }
+        }
+
+        let response = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URLResponse, Error>) in
+                let immediateResult: Result<URLResponse, Error>? = lock.withLock {
+                    if let existing = receivedResponse {
+                        return .success(existing)
+                    }
+                    if didComplete {
+                        return .failure(finishedError ?? URLError(.cancelled))
+                    }
+                    responseContinuation = cont
+                    return nil
+                }
+                if let immediateResult {
+                    cont.resume(with: immediateResult)
+                } else {
+                    dataTask.resume()
+                }
+            }
+        } onCancel: {
+            self.cancelTask()
+        }
+        return (response, stream)
+    }
+
+    private func cancelTask() {
+        lock.lock()
+        let active = task
+        task = nil
+        lock.unlock()
+        active?.cancel()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        lock.lock()
+        receivedResponse = response
+        let cont = responseContinuation
+        responseContinuation = nil
+        lock.unlock()
+        cont?.resume(returning: response)
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard !data.isEmpty else { return }
+        lock.lock()
+        let cont = chunkContinuation
+        if cont == nil {
+            bufferedChunks.append(data)
+        }
+        lock.unlock()
+        cont?.yield(data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        didComplete = true
+        finishedError = error
+        let respCont = responseContinuation
+        responseContinuation = nil
+        let chunkCont = chunkContinuation
+        chunkContinuation = nil
+        self.task = nil
+        lock.unlock()
+        if let respCont {
+            respCont.resume(throwing: error ?? URLError(.unknown))
+        }
+        if let chunkCont {
+            if let error {
+                chunkCont.finish(throwing: error)
+            } else {
+                chunkCont.finish()
+            }
+        }
     }
 }

@@ -43,6 +43,10 @@ public final class StreamingDocumentStore: ObservableObject {
     /// requirement) and correlate stalls with merge events.
     public private(set) var liveFinalizedCount: Int = 0
     public private(set) var liveSegmentMergeCount: Int = 0
+    /// Lowest block index mutated by `coalesceFinalizedLineBlocksIfNeeded()`
+    /// since the last reset. Lets `StreamingRichRenderModel` keep its frozen
+    /// chunk prefix valid across tail merges without re-deriving blocks 0..<N.
+    public private(set) var lastMergedBlockIndex: Int = .max
 
     #if DEBUG
     public private(set) var diagnostics = StreamingDocumentDiagnostics()
@@ -159,6 +163,7 @@ public final class StreamingDocumentStore: ObservableObject {
         wordCount = 0
         liveFinalizedCount = 0
         liveSegmentMergeCount = 0
+        lastMergedBlockIndex = .max
         nextBlockID = 0
         tailBlockID = nextBlockID
         nextBlockID += 1
@@ -570,6 +575,7 @@ public final class StreamingDocumentStore: ObservableObject {
         lineCandidateCount -= segmentSize
         lastCoalesceAttemptCandidateCount = -1
         liveSegmentMergeCount += 1
+        lastMergedBlockIndex = first
         #if DEBUG
         diagnostics.segmentMergeCount += 1
         diagnostics.visibleBlockCount = blocks.count

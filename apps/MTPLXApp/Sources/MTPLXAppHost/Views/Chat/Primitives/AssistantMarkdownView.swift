@@ -1332,12 +1332,17 @@ final class StreamingRichRenderModel: ObservableObject {
     private func refresh(force: Bool = false) {
         let blocks = document.blocks
         let mergeCount = document.liveSegmentMergeCount
+        let mergeUntouchedFrozen = cachedMergeCount == mergeCount
+            || document.lastMergedBlockIndex >= frozenBlockCount
         let prefixValid = frozenBlockCount > 0
-            && cachedMergeCount == mergeCount
+            && mergeUntouchedFrozen
             && blocks.count >= frozenBlockCount
             && blocks[0].id == frozenFirstBlockID
             && blocks[frozenBlockCount - 1].id == frozenLastBlockID
             && blocks[frozenBlockCount - 1].text.utf8.count == frozenLastBlockUTF8Count
+        if prefixValid && cachedMergeCount != mergeCount {
+            cachedMergeCount = mergeCount
+        }
 
         let next: [StreamingRenderItem]
         var proseUpdates: [(Int, [StreamingDocumentBlock])] = []
@@ -1387,11 +1392,21 @@ final class StreamingRichRenderModel: ObservableObject {
             next = derivedAll.map(\.item)
         }
 
+        let hadOpenCode = latestItems.contains {
+            if case .openCode = $0 { return true }
+            return false
+        }
         latestItems = next
         for (id, entryBlocks) in proseUpdates {
             deliverProse(id: id, blocks: entryBlocks)
         }
-        perRevision.send(next)
+        let hasOpenCode = next.contains {
+            if case .openCode = $0 { return true }
+            return false
+        }
+        if hasOpenCode || hadOpenCode {
+            perRevision.send(next)
+        }
         if !next.isEmpty {
             // The surfaces took this revision in the pass that is now being
             // committed: that commit is the answer's first glyph.

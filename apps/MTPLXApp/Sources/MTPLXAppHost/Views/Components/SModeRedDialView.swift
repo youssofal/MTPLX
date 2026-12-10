@@ -41,6 +41,9 @@ struct SModeRedDialView: View {
     var sModeUnavailableReason: String? = nil
     /// Invoked whenever the user tries to select S-Mode while unavailable.
     var onUnavailableTap: (() -> Void)? = nil
+    /// False while a restart is in progress: ignores duplicate clicks and
+    /// keyboard toggles without applying disabled dimming to the dial.
+    var isInteractive: Bool = true
 
     @Environment(\.isEnabled) private var isEnabled
     @FocusState private var knobFocused: Bool
@@ -79,6 +82,7 @@ struct SModeRedDialView: View {
             detentLabel(.smodeStandard)
         }
         .opacity(isEnabled ? 1 : 0.5)
+        .allowsHitTesting(isInteractive)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(tr("Compute Mode"))
     }
@@ -248,7 +252,7 @@ struct SModeRedDialView: View {
     }
 
     private func select(_ next: MTPLXComputeMode) {
-        guard isEnabled else { return }
+        guard isEnabled, isInteractive else { return }
         let resolution = Self.resolveSelection(
             current: mode,
             target: next,

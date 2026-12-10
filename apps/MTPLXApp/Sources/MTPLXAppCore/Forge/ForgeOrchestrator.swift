@@ -226,13 +226,17 @@ public final class ForgeOrchestrator: ObservableObject {
 
     // MARK: - Build (drives convert + calibrate + verify + brand)
 
-    public func startBuild(modelLibrary: ModelLibrary? = nil) {
+    public func startBuild(
+        modelLibrary: ModelLibrary? = nil,
+        existingConvertedPath: String? = nil
+    ) {
         guard !isBuilding else { return }
         guard let probe = state.sourceProbe, probe.verdict == .forgeable else { return }
         guard !(state.recipe.degradesMtp && !state.hasAcknowledgedDegradedMTP) else { return }
         if let modelLibrary {
             self.modelLibrary = modelLibrary
         }
+        let reusingExisting = existingConvertedPath.map { !$0.isEmpty } ?? false
         // The one place every build passes: a recipe kept from another
         // source, or restored from an older session, is moved onto a format
         // this source's engine kernels serve.
@@ -256,14 +260,16 @@ public final class ForgeOrchestrator: ObservableObject {
         buildOutcome = nil
         buildRunDir = nil
         buildFailure = nil
-        buildPhase = nil
+        buildPhase = reusingExisting ? .verify : nil
         backendUnavailable = false
         canceledBuildLeftover = nil
         isBuilding = true
 
-        // Auto-advance the wizard to the convert step so the
-        // Convert stage shows live progress immediately.
-        if state.step == .plan {
+        // Auto-advance the wizard to the convert step for fresh builds, or stay
+        // on verify when retrying verification of an existing converted folder.
+        if reusingExisting {
+            state.step = .verify
+        } else if state.step == .plan {
             state.goNext()
         }
 
@@ -291,7 +297,8 @@ public final class ForgeOrchestrator: ObservableObject {
             // engine refuse the model after the whole conversion had run.
             maxFans: ForgeBuilder.canPinFans(),
             allowDegradedMtp: state.recipe.degradesMtp,
-            modelDirectory: self.modelLibrary.primaryDirectory.path
+            modelDirectory: self.modelLibrary.primaryDirectory.path,
+            existingConvertedPath: reusingExisting ? existingConvertedPath : nil
         )
 
         let builder = forgeBuilder
@@ -312,6 +319,54 @@ public final class ForgeOrchestrator: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Re-verifies the already-converted model directory from the failed
+    /// verification outcome without reconverting weights or creating a sibling
+    /// directory. Falls back to a fresh build only if no converted directory
+    /// exists on disk.
+    public func retryVerify(modelLibrary: ModelLibrary? = nil) {
+        if let converted = buildOutcome?.convertedPath,
+           !converted.isEmpty,
+           FileManager.default.fileExists(atPath: converted)
+        {
+            startBuild(modelLibrary: modelLibrary, existingConvertedPath: converted)
+        } else {
+            startBuild(modelLibrary: modelLibrary)
+        }
+    }
+
+    /// Actual allocated size on disk for a single local model directory (regular
+    /// files inside `path` only, never summing unrelated sibling or cache folders).
+    public nonisolated static func directoryAllocatedBytes(
+        at path: String,
+        fileManager: FileManager = .default
+    ) -> Int64 {
+        let expanded = (path as NSString).expandingTildeInPath
+        let url = URL(fileURLWithPath: expanded, isDirectory: true)
+        var isDir: ObjCBool = false
+        guard fileManager.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
+            return 0
+        }
+        guard let enumerator = fileManager.enumerator(
+            at: url,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .fileSizeKey],
+            options: []
+        ) else {
+            return 0
+        }
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            guard let values = try? fileURL.resourceValues(
+                forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .fileSizeKey]
+            ) else { continue }
+            if values.isSymbolicLink == true { continue }
+            if values.isRegularFile == true {
+                let bytes = values.totalFileAllocatedSize ?? values.fileAllocatedSize ?? values.fileSize ?? 0
+                total += Int64(max(0, bytes))
+            }
+        }
+        return total
     }
 
     public func cancelBuild() {

@@ -395,6 +395,12 @@ public struct ForgeVerification: Equatable, Sendable {
     public var multiplierVsAr: Double
     public var verifiedOnHardware: String
     public var sampler: ForgeSampler
+    /// Active speculative serving mode for the winning row (e.g. "block-drafter" vs "mtp").
+    public var generationMode: String?
+    /// Aggregate acceptance rate (0...1) when positional arrays are absent (e.g. block drafting).
+    public var acceptanceRate: Double?
+    public var acceptedDrafts: Int?
+    public var draftedTokens: Int?
 
     public init(
         arTokS: Double,
@@ -403,7 +409,11 @@ public struct ForgeVerification: Equatable, Sendable {
         bestDepth: Int,
         multiplierVsAr: Double,
         verifiedOnHardware: String,
-        sampler: ForgeSampler
+        sampler: ForgeSampler,
+        generationMode: String? = nil,
+        acceptanceRate: Double? = nil,
+        acceptedDrafts: Int? = nil,
+        draftedTokens: Int? = nil
     ) {
         self.arTokS = arTokS
         self.tokSByDepth = tokSByDepth
@@ -412,6 +422,31 @@ public struct ForgeVerification: Equatable, Sendable {
         self.multiplierVsAr = multiplierVsAr
         self.verifiedOnHardware = verifiedOnHardware
         self.sampler = sampler
+        self.generationMode = generationMode
+        self.acceptanceRate = acceptanceRate
+        self.acceptedDrafts = acceptedDrafts
+        self.draftedTokens = draftedTokens
+    }
+
+    public var isBlockDrafter: Bool {
+        generationMode?.lowercased().contains("block") == true
+    }
+
+    /// Measured mean acceptance fraction (0...1) for `depth`, or nil when
+    /// neither positional acceptance nor aggregate draft counts are present.
+    public func meanAcceptance(for depth: Int) -> Double? {
+        if let row = acceptanceByDepth[depth], !row.isEmpty {
+            return row.reduce(0, +) / Double(row.count)
+        }
+        if depth == bestDepth {
+            if let acceptanceRate {
+                return acceptanceRate
+            }
+            if let acceptedDrafts, let draftedTokens, draftedTokens > 0 {
+                return Double(acceptedDrafts) / Double(draftedTokens)
+            }
+        }
+        return nil
     }
 
     /// Extracts the product-facing verification winner from the
@@ -428,6 +463,7 @@ public struct ForgeVerification: Equatable, Sendable {
         }.first ?? ((evidence["greedy_diagnostic"] as? [String: Any])?["tok_s"] as? Double) ?? 0
         var tokSByDepth: [Int: Double] = [:]
         var acceptanceByDepth: [Int: [Double]] = [:]
+        var winningRow: [String: Any]?
         for row in rows {
             guard let depth = row["depth"] as? Int, depth > 0 else { continue }
             if let tokS = row["tok_s"] as? Double {
@@ -447,6 +483,18 @@ public struct ForgeVerification: Equatable, Sendable {
         let bestDepth = (evidence["depth"] as? Int)
             ?? tokSByDepth.max(by: { $0.value < $1.value })?.key
             ?? 0
+        winningRow = rows.first(where: { ($0["depth"] as? Int) == bestDepth })
+        let generationMode = (winningRow?["generation_mode"] as? String)
+            ?? (evidence["generation_mode"] as? String)
+        let acceptedDrafts = (winningRow?["accepted_drafts"] as? Int)
+            ?? (evidence["accepted_drafts"] as? Int)
+        let draftedTokens = (winningRow?["drafted_tokens"] as? Int)
+            ?? (evidence["drafted_tokens"] as? Int)
+        var acceptanceRate = (winningRow?["acceptance_rate"] as? Double)
+            ?? (evidence["acceptance_rate"] as? Double)
+        if acceptanceRate == nil, let acceptedDrafts, let draftedTokens, draftedTokens > 0 {
+            acceptanceRate = Double(acceptedDrafts) / Double(draftedTokens)
+        }
         let bestTokS = tokSByDepth[bestDepth] ?? tokSByDepth.values.max() ?? 0
         let multiplier = arTokS > 0 ? bestTokS / arTokS : 1.0
         let sampler = MTPLXForgeProvenance.parseSampler(runtimeMeta["sampler"])
@@ -458,7 +506,11 @@ public struct ForgeVerification: Equatable, Sendable {
             bestDepth: bestDepth,
             multiplierVsAr: multiplier,
             verifiedOnHardware: hardware,
-            sampler: sampler
+            sampler: sampler,
+            generationMode: generationMode,
+            acceptanceRate: acceptanceRate,
+            acceptedDrafts: acceptedDrafts,
+            draftedTokens: draftedTokens
         )
     }
 }

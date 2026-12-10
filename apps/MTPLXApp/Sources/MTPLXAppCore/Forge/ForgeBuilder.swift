@@ -100,19 +100,48 @@ public struct ForgeVerifyRow: Equatable, Sendable {
     public var multiplierVsAr: Double
     public var acceptanceByPosition: [Double]
     public var verifyTimeSeconds: Double
+    public var generationMode: String?
+    public var acceptanceRate: Double?
+    public var acceptedDrafts: Int?
+    public var draftedTokens: Int?
 
     public init(
         depth: Int,
         tokS: Double,
         multiplierVsAr: Double,
         acceptanceByPosition: [Double],
-        verifyTimeSeconds: Double
+        verifyTimeSeconds: Double,
+        generationMode: String? = nil,
+        acceptanceRate: Double? = nil,
+        acceptedDrafts: Int? = nil,
+        draftedTokens: Int? = nil
     ) {
         self.depth = depth
         self.tokS = tokS
         self.multiplierVsAr = multiplierVsAr
         self.acceptanceByPosition = acceptanceByPosition
         self.verifyTimeSeconds = verifyTimeSeconds
+        self.generationMode = generationMode
+        self.acceptanceRate = acceptanceRate
+        self.acceptedDrafts = acceptedDrafts
+        self.draftedTokens = draftedTokens
+    }
+
+    public var isBlockDrafter: Bool {
+        generationMode?.lowercased().contains("block") == true
+    }
+
+    public var effectiveMeanAcceptance: Double? {
+        if !acceptanceByPosition.isEmpty {
+            return acceptanceByPosition.reduce(0, +) / Double(acceptanceByPosition.count)
+        }
+        if let acceptanceRate {
+            return acceptanceRate
+        }
+        if let acceptedDrafts, let draftedTokens, draftedTokens > 0 {
+            return Double(acceptedDrafts) / Double(draftedTokens)
+        }
+        return nil
     }
 }
 
@@ -181,7 +210,11 @@ public struct ForgeBuildOutcome: Equatable, Sendable {
                 tokS: Self.doubleLike(row["tok_s"]) ?? 0,
                 multiplierVsAr: Self.doubleLike(row["multiplier_vs_ar"]) ?? 0,
                 acceptanceByPosition: Self.doubleArray(row["acceptance_by_position"]),
-                verifyTimeSeconds: Self.doubleLike(row["verify_time_s"]) ?? 0
+                verifyTimeSeconds: Self.doubleLike(row["verify_time_s"]) ?? 0,
+                generationMode: row["generation_mode"] as? String,
+                acceptanceRate: Self.doubleLike(row["acceptance_rate"]),
+                acceptedDrafts: Self.intLike(row["accepted_drafts"]),
+                draftedTokens: Self.intLike(row["drafted_tokens"])
             )
         }
         return ForgeBuildOutcome(
@@ -304,6 +337,10 @@ public struct ForgeBuilder: Sendable {
         /// MTP warning in PlanStage and the backend is asked to
         /// honour `mtpPolicy == .requantize`.
         public var allowDegradedMtp: Bool
+        /// Optional path to an already-converted local model directory. When
+        /// set, passes `--verify-existing` so Retry verify re-verifies the
+        /// existing artifact in place instead of reconverting weights.
+        public var existingConvertedPath: String?
 
         public init(
             sourceRepo: String,
@@ -313,7 +350,8 @@ public struct ForgeBuilder: Sendable {
             runID: String,
             maxFans: Bool = false,
             allowDegradedMtp: Bool = false,
-            modelDirectory: String = ModelLibrary.defaultPrimaryDirectory().path
+            modelDirectory: String = ModelLibrary.defaultPrimaryDirectory().path,
+            existingConvertedPath: String? = nil
         ) {
             self.sourceRepo = sourceRepo
             self.recipe = recipe
@@ -323,6 +361,7 @@ public struct ForgeBuilder: Sendable {
             self.maxFans = maxFans
             self.allowDegradedMtp = allowDegradedMtp
             self.modelDirectory = ModelLibrary.canonicalURL(for: modelDirectory).path
+            self.existingConvertedPath = existingConvertedPath
         }
     }
 
@@ -385,6 +424,9 @@ public struct ForgeBuilder: Sendable {
     /// the build starts: once the engine has made the folder, the answer
     /// moves on to the next name.
     static func outputFolder(for request: BuildRequest) -> URL {
+        if let existing = request.existingConvertedPath, !existing.isEmpty {
+            return URL(fileURLWithPath: existing, isDirectory: true)
+        }
         let root = URL(fileURLWithPath: request.modelDirectory, isDirectory: true)
         let named = root.appendingPathComponent(request.brandedName, isDirectory: true)
         guard FileManager.default.fileExists(atPath: named.path) else { return named }
@@ -409,6 +451,9 @@ public struct ForgeBuilder: Sendable {
         }
         if request.allowDegradedMtp {
             arguments.append("--allow-degraded-mtp")
+        }
+        if let existing = request.existingConvertedPath, !existing.isEmpty {
+            arguments.append(contentsOf: ["--verify-existing", existing])
         }
         return arguments
     }
@@ -669,13 +714,21 @@ public struct ForgeBuilder: Sendable {
                 let multiplier = (row["multiplier_vs_ar"] as? Double) ?? 1.0
                 let accept = (row["acceptance_by_position"] as? [Double]) ?? []
                 let verifyTime = (row["verify_time_s"] as? Double) ?? 0
+                let genMode = row["generation_mode"] as? String
+                let accRate = (row["acceptance_rate"] as? Double)
+                let accDrafts = Self.intLike(row["accepted_drafts"]).map(Int.init)
+                let draftedToks = Self.intLike(row["drafted_tokens"]).map(Int.init)
                 seenVerifyDepths.insert(depth)
                 yield(.verifyRowLanded(ForgeVerifyRow(
                     depth: depth,
                     tokS: tokS,
                     multiplierVsAr: multiplier,
                     acceptanceByPosition: accept,
-                    verifyTimeSeconds: verifyTime
+                    verifyTimeSeconds: verifyTime,
+                    generationMode: genMode,
+                    acceptanceRate: accRate,
+                    acceptedDrafts: accDrafts,
+                    draftedTokens: draftedToks
                 )))
             }
         }

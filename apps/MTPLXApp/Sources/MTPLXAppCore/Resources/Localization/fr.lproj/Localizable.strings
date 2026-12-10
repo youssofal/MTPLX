@@ -2081,3 +2081,10 @@
 "Hadamard rotation spreads weight outliers before 4-bit quantization for better accuracy at full native Metal speed." = "La rotation de Hadamard répartit les valeurs extrêmes avant la quantification 4 bits pour une meilleure précision à pleine vitesse Metal native.";
 "Affine is the default for this model. Native Metal kernels for rotated non-Qwen4 models arrive in 3.0.1." = "Affine est le mode par défaut pour ce modèle. Les noyaux Metal natifs pour les modèles rotatifs hors Qwen4 arrivent en 3.0.1.";
 "%lld-bit %@, group size %lld" = "%lld bits %@, taille de groupe %lld";
+"%.1f tok/s · %.0f%% accept · Block Drafter · verified on %@" = "%.1f tok/s · acceptation de %.0f%% · Block Drafter · vérifié sur %@";
+"%.1f tok/s · Block Drafter · verified on %@" = "%.1f tok/s · Block Drafter · vérifié sur %@";
+"%.1f tok/s · D%d · verified on %@" = "%.1f tok/s · D%d · vérifié sur %@";
+"Block" = "Bloc";
+"Block Drafter is fastest on this Mac." = "Block Drafter est le plus rapide sur ce Mac.";
+"accept %lld%%" = "acceptation %lld%%";
+"n/a" = "n/d";

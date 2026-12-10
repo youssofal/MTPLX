@@ -56,7 +56,10 @@ struct RegisteredStage: View {
         let brandedName = orchestrator.state.brand.brandedName
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !brandedName.isEmpty else { return }
-        let sizeBytes = orchestrator.state.sourceProbe?.estimatedSizeBytes ?? 0
+        let measuredBytes = ForgeOrchestrator.directoryAllocatedBytes(at: path)
+        let sizeBytes = measuredBytes > 0
+            ? measuredBytes
+            : (orchestrator.state.sourceProbe?.estimatedSizeBytes ?? 0)
         let peakGiB = orchestrator.state.sourceProbe?.estimatedPeakGiB ?? 0
         var config = backend.configuration
         config.rememberForgedModel(
@@ -121,18 +124,34 @@ struct RegisteredStage: View {
     }
 
     private func verificationLine(_ v: ForgeVerification) -> String {
-        let best = v.tokSByDepth[v.bestDepth] ?? 0
-        return tr("%.1f tok/s · %.0f%% mean accept at D%d · verified on %@",
-                      best,
-                      avgAcceptance(v) * 100,
-                      v.bestDepth,
-                      v.verifiedOnHardware)
+        Self.formattedVerificationLine(v)
     }
 
-    private func avgAcceptance(_ v: ForgeVerification) -> Double {
-        let row = v.acceptanceByDepth[v.bestDepth] ?? []
-        guard !row.isEmpty else { return 0 }
-        return row.reduce(0, +) / Double(row.count)
+    static func formattedVerificationLine(_ v: ForgeVerification) -> String {
+        let best = v.tokSByDepth[v.bestDepth] ?? v.tokSByDepth.values.max() ?? 0
+        let acceptance = v.meanAcceptance(for: v.bestDepth)
+        if v.isBlockDrafter {
+            if let acceptance {
+                return tr("%.1f tok/s · %.0f%% accept · Block Drafter · verified on %@",
+                          best,
+                          acceptance * 100,
+                          v.verifiedOnHardware)
+            }
+            return tr("%.1f tok/s · Block Drafter · verified on %@",
+                      best,
+                      v.verifiedOnHardware)
+        }
+        if let acceptance {
+            return tr("%.1f tok/s · %.0f%% mean accept at D%d · verified on %@",
+                      best,
+                      acceptance * 100,
+                      v.bestDepth,
+                      v.verifiedOnHardware)
+        }
+        return tr("%.1f tok/s · D%d · verified on %@",
+                  best,
+                  v.bestDepth,
+                  v.verifiedOnHardware)
     }
 
     // MARK: - CTA row (three peers)

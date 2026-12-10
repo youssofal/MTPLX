@@ -372,10 +372,11 @@ public struct MTPLXChatClient: Sendable {
             throw MTPLXChatClientError.bodyEncodingFailed
         }
 
-        let bytes: URLSession.AsyncBytes
+        let delegate = URLSessionChunkStreamDelegate()
         let response: URLResponse
+        let chunks: AsyncThrowingStream<Data, Error>
         do {
-            (bytes, response) = try await session.bytes(for: httpRequest)
+            (response, chunks) = try await delegate.start(session: session, request: httpRequest)
         } catch {
             if let urlError = error as? URLError,
                 [URLError.Code.cannotConnectToHost,
@@ -396,63 +397,72 @@ public struct MTPLXChatClient: Sendable {
             // Drain a small body window for the error message; do not
             // hang on a giant non-streaming error body.
             var body = Data()
-            var byteCount = 0
-            for try await byte in bytes {
-                body.append(byte)
-                byteCount += 1
-                if byteCount >= 4096 { break }
+            for try await chunk in chunks {
+                let remaining = 4096 - body.count
+                if remaining <= 0 { break }
+                body.append(chunk.prefix(remaining))
+                if body.count >= 4096 { break }
             }
             let text = String(data: body, encoding: .utf8) ?? ""
             throw MTPLXChatClientError.httpStatus(http.statusCode, text)
         }
 
-        // Byte-buffer SSE parser. Reads bytes from the URLSession byte
-        // stream and only checks the TRAILING 4 bytes for the SSE
-        // block delimiter (\n\n or \r\n\r\n) - O(1) per byte instead
-        // of the O(N) full-buffer rescan the first cut did. We do
-        // this instead of `bytes.lines` because the latter has a
-        // long-standing macOS buffering issue where it can hold
-        // bytes until the stream closes, which masquerades as
-        // "streaming is broken".
-        var buffer = Data()
-        buffer.reserveCapacity(8192)
+        // Chunked SSE parser: scans whole OS socket chunks synchronously
+        // off the main actor (eliminating per-byte async suspensions and
+        // O(N) Data.removeFirst shifts) and coalesces consecutive text
+        // deltas within each chunk so a burst of 400+ tok/s tokens crosses
+        // to @MainActor once per network read instead of once per token.
+        var accumulator = SSELineAccumulator()
         var emittedRequestId = false
 
-        for try await byte in bytes {
-            // Throw on cancel (rather than returning silently) so the
-            // caller can distinguish a user Stop from a normal finish and
-            // not persist a stale assistant turn.
-            try Task.checkCancellation()
-            buffer.append(byte)
-            guard let blockLength = Self.trailingDelimiterBlockLength(in: buffer) else {
-                continue
-            }
-            let block = buffer.prefix(blockLength.payloadCount)
-            buffer.removeFirst(blockLength.payloadCount + blockLength.delimiterCount)
-            let blockText = String(decoding: block, as: UTF8.self)
-            let dataPayload = Self.dataPayload(from: blockText)
-            guard let payload = dataPayload else { continue }
-            if payload == "[DONE]" { return }
-            guard let chunk = decodeChunk(payload) else { continue }
-            if !emittedRequestId, let id = chunk.id {
-                emittedRequestId = true
-                await onEvent(.requestId(id))
-            }
-            await emitEvents(from: chunk, onEvent: onEvent)
-        }
-        // Server closed without a trailing delimiter; flush whatever
-        // payload we have buffered so we don't drop the closing chunk
-        // if an intermediary strips the terminator.
-        if !buffer.isEmpty {
-            let blockText = String(decoding: buffer, as: UTF8.self)
-            if let payload = Self.dataPayload(from: blockText),
-                payload != "[DONE]",
-                let chunk = decodeChunk(payload)
-            {
-                if !emittedRequestId, let id = chunk.id {
-                    await onEvent(.requestId(id))
+        func coalescedEvents(from payloads: [String]) -> (events: [ChatStreamEvent], hitDone: Bool) {
+            var batch: [ChatStreamEvent] = []
+            batch.reserveCapacity(payloads.count)
+            for payload in payloads {
+                if payload == "[DONE]" {
+                    return (batch, true)
                 }
-                await emitEvents(from: chunk, onEvent: onEvent)
+                guard let chunk = decodeChunk(payload) else { continue }
+                if !emittedRequestId, let id = chunk.id {
+                    emittedRequestId = true
+                    batch.append(.requestId(id))
+                }
+                for event in events(from: chunk) {
+                    switch (batch.last, event) {
+                    case (.contentDelta(let prev), .contentDelta(let next)):
+                        batch[batch.count - 1] = .contentDelta(prev + next)
+                    case (.reasoningDelta(let prev), .reasoningDelta(let next)):
+                        batch[batch.count - 1] = .reasoningDelta(prev + next)
+                    default:
+                        batch.append(event)
+                    }
+                }
+            }
+            return (batch, false)
+        }
+
+        for try await chunk in chunks {
+            try Task.checkCancellation()
+            var payloads: [String] = []
+            for byte in chunk {
+                if let message = accumulator.consume(byte) {
+                    payloads.append(message.data)
+                }
+            }
+            guard !payloads.isEmpty else { continue }
+            let (batch, hitDone) = coalescedEvents(from: payloads)
+            for event in batch {
+                try Task.checkCancellation()
+                await onEvent(event)
+            }
+            if hitDone { return }
+        }
+        // Server closed without a trailing blank line; flush any trailing
+        // data line buffered inside the accumulator.
+        if let trailing = accumulator.consume(0x0A) ?? accumulator.consume(0x0A) {
+            let (batch, _) = coalescedEvents(from: [trailing.data])
+            for event in batch {
+                await onEvent(event)
             }
         }
     }

@@ -469,7 +469,10 @@ struct ModelPickerOverlay: View, Equatable {
                     repoID: removalReference,
                     displayName: row.displayName,
                     installedPath: installedPath,
-                    approximateSizeBytes: row.option.sizeBytes
+                    approximateSizeBytes: Self.removalSizeBytes(
+                        installedPath: installedPath,
+                        fallbackSizeBytes: row.option.sizeBytes
+                    )
                 )
             }
         }
@@ -730,7 +733,10 @@ struct ModelPickerOverlay: View, Equatable {
                     repoID: removalReference,
                     displayName: row.displayName,
                     installedPath: installedPath,
-                    approximateSizeBytes: row.option.sizeBytes
+                    approximateSizeBytes: Self.removalSizeBytes(
+                        installedPath: installedPath,
+                        fallbackSizeBytes: row.option.sizeBytes
+                    )
                 )
             } : nil,
             drafter: drafterState(for: row).map { state in
@@ -743,6 +749,18 @@ struct ModelPickerOverlay: View, Equatable {
                 )
             }
         )
+    }
+
+    static func removalSizeBytes(
+        installedPath: String,
+        fallbackSizeBytes: Int64,
+        fileManager: FileManager = .default
+    ) -> Int64 {
+        let measured = ForgeOrchestrator.directoryAllocatedBytes(
+            at: installedPath,
+            fileManager: fileManager
+        )
+        return measured > 0 ? measured : fallbackSizeBytes
     }
 
     private func removalConfirmationMessage(_ candidate: ModelRemovalCandidate) -> String {

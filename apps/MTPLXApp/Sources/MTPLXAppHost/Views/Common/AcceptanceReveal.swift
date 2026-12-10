@@ -27,10 +27,10 @@ public struct AcceptanceRevealData: Equatable, Sendable {
         public let id: String
         public var label: String          // "Base", "D1", "D2", "D3"
         public var tokS: Double
-        public var meanAcceptance: Double // 0...1
+        public var meanAcceptance: Double? // 0...1, nil when unavailable
         public var isWinner: Bool
 
-        public init(id: String, label: String, tokS: Double, meanAcceptance: Double, isWinner: Bool = false) {
+        public init(id: String, label: String, tokS: Double, meanAcceptance: Double?, isWinner: Bool = false) {
             self.id = id
             self.label = label
             self.tokS = tokS
@@ -73,21 +73,24 @@ public struct AcceptanceRevealData: Equatable, Sendable {
         let depths = verification.tokSByDepth.keys.sorted()
         for depth in depths {
             let tokS = verification.tokSByDepth[depth] ?? 0
-            let acceptances = verification.acceptanceByDepth[depth] ?? []
-            let mean = acceptances.isEmpty
-                ? 0
-                : acceptances.reduce(0, +) / Double(acceptances.count)
+            let mean = verification.meanAcceptance(for: depth)
+            let isWinner = depth == verification.bestDepth
+            let label = (isWinner && verification.isBlockDrafter)
+                ? tr("Block")
+                : tr("D%lld", depth)
             rows.append(Row(
                 id: "d\(depth)",
-                label: tr("D%lld", depth),
+                label: label,
                 tokS: tokS,
                 meanAcceptance: mean,
-                isWinner: depth == verification.bestDepth
+                isWinner: isWinner
             ))
         }
         let headline: String
         if verification.bestDepth == 0 {
             headline = tr("Baseline is fastest on this Mac.")
+        } else if verification.isBlockDrafter {
+            headline = tr("Block Drafter is fastest on this Mac.")
         } else {
             headline = tr("Depth %lld is fastest on this Mac.", verification.bestDepth)
         }
@@ -279,18 +282,20 @@ private struct AcceptanceBarRow: View {
             Text(row.label)
                 .font(.system(size: 10, weight: .heavy, design: .monospaced))
                 .foregroundStyle(row.isWinner ? Brand.typeHi : Brand.typeSecondary)
-                .frame(width: 24, alignment: .leading)
+                .frame(width: row.label.count > 2 ? 42 : 24, alignment: .leading)
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Capsule()
                         .fill(Brand.separator.opacity(0.35))
-                    Capsule()
-                        .fill(acceptanceColor(row.meanAcceptance))
-                        .frame(width: max(4, geo.size.width * max(0, min(1, row.meanAcceptance))))
+                    if let rate = row.meanAcceptance {
+                        Capsule()
+                            .fill(acceptanceColor(rate))
+                            .frame(width: max(4, geo.size.width * max(0, min(1, rate))))
+                    }
                 }
             }
             .frame(height: 6)
-            Text(String(format: "%.0f%%", row.meanAcceptance * 100))
+            Text(row.meanAcceptance.map { String(format: "%.0f%%", $0 * 100) } ?? tr("n/a"))
                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                 .foregroundStyle(Brand.typeTertiary)
                 .monospacedDigit()

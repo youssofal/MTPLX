@@ -236,8 +236,13 @@ struct ChatConversationView: View {
     private func handleStreamingRevisionScroll() {
         guard scroll.policy.shouldAutoScrollForStreamingUpdate else { return }
         let currentHeight = scrollDriver.documentHeight
-        if currentHeight > scroll.lastObservedDocumentHeight + 0.5 {
+        let heightGrew = currentHeight > scroll.lastObservedDocumentHeight + 0.5
+        if heightGrew {
             scroll.lastObservedDocumentHeight = currentHeight
+        } else if scroll.lastObservedDocumentHeight > 0, scroll.lastSynchronousPinAt != nil {
+            // Mid-line character appends do not change document height; avoid
+            // querying `constrainBoundsRect` 120 times/sec while height is flat.
+            return
         }
         guard scrollDriver.needsBottomScroll else { return }
         scrollToBottom()
@@ -787,8 +792,10 @@ private struct ChatConversationScrollObserverView: NSViewRepresentable {
         context.coordinator.onScroll = onScroll
         context.coordinator.onDocumentFrameChanged = onDocumentFrameChanged
         nsView.coordinator = context.coordinator
-        DispatchQueue.main.async {
-            context.coordinator.attachIfNeeded(from: nsView)
+        if context.coordinator.scrollView == nil {
+            DispatchQueue.main.async {
+                context.coordinator.attachIfNeeded(from: nsView)
+            }
         }
     }
 

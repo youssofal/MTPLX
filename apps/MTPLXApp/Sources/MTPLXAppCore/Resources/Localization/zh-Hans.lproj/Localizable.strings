@@ -2081,3 +2081,10 @@
 "Hadamard rotation spreads weight outliers before 4-bit quantization for better accuracy at full native Metal speed." = "Hadamard 旋转在 4 位量化前分散权重异常值，在原生 Metal 全速下提供更高精度。";
 "Affine is the default for this model. Native Metal kernels for rotated non-Qwen4 models arrive in 3.0.1." = "此模型默认使用仿射量化。非 Qwen4 旋转模型的原生 Metal 内核将在 3.0.1 中推出。";
 "%lld-bit %@, group size %lld" = "%lld 位 %@，分组大小 %lld";
+"%.1f tok/s · %.0f%% accept · Block Drafter · verified on %@" = "%.1f tok/s · 接受率 %.0f%% · Block Drafter · 已在 %@ 上验证";
+"%.1f tok/s · Block Drafter · verified on %@" = "%.1f tok/s · Block Drafter · 已在 %@ 上验证";
+"%.1f tok/s · D%d · verified on %@" = "%.1f tok/s · D%d · 已在 %@ 上验证";
+"Block" = "块";
+"Block Drafter is fastest on this Mac." = "Block Drafter 在这台 Mac 上最快。";
+"accept %lld%%" = "接受率 %lld%%";
+"n/a" = "不可用";

@@ -2081,3 +2081,10 @@
 "Hadamard rotation spreads weight outliers before 4-bit quantization for better accuracy at full native Metal speed." = "아다마르 회전은 4비트 양자화 전에 가중치 이상치를 분산해 기본 Metal 최고 속도에서 더 높은 정확도를 제공합니다.";
 "Affine is the default for this model. Native Metal kernels for rotated non-Qwen4 models arrive in 3.0.1." = "이 모델의 기본값은 아핀입니다. 회전된 비-Qwen4 모델용 기본 Metal 커널은 3.0.1에 추가됩니다.";
 "%lld-bit %@, group size %lld" = "%lld비트 %@, 그룹 크기 %lld";
+"%.1f tok/s · %.0f%% accept · Block Drafter · verified on %@" = "%.1f tok/s · 수락률 %.0f%% · Block Drafter · %@에서 검증됨";
+"%.1f tok/s · Block Drafter · verified on %@" = "%.1f tok/s · Block Drafter · %@에서 검증됨";
+"%.1f tok/s · D%d · verified on %@" = "%.1f tok/s · D%d · %@에서 검증됨";
+"Block" = "블록";
+"Block Drafter is fastest on this Mac." = "이 Mac에서는 Block Drafter가 가장 빠릅니다.";
+"accept %lld%%" = "수락률 %lld%%";
+"n/a" = "해당 없음";

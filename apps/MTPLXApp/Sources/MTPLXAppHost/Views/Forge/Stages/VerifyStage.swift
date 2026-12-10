@@ -102,12 +102,15 @@ struct VerifyStage: View {
 
     private func detail(for depth: Int) -> String? {
         guard let row = orchestrator.verifyRows[depth] else { return nil }
-        let acceptance = row.acceptanceByPosition.isEmpty
-            ? 0
-            : row.acceptanceByPosition.reduce(0, +) / Double(row.acceptanceByPosition.count)
+        if let acceptance = row.effectiveMeanAcceptance {
+            return String(
+                format: "%.1f tok/s · mean accept %.0f%% · verify %.1fs",
+                row.tokS, acceptance * 100, row.verifyTimeSeconds
+            )
+        }
         return String(
-            format: "%.1f tok/s · mean accept %.0f%% · verify %.1fs",
-            row.tokS, acceptance * 100, row.verifyTimeSeconds
+            format: "%.1f tok/s · verify %.1fs",
+            row.tokS, row.verifyTimeSeconds
         )
     }
 
@@ -152,7 +155,11 @@ struct VerifyStage: View {
             bestDepth: winningDepth,
             multiplierVsAr: winningDepth == 0 ? 1.0 : multiplierVsAr,
             verifiedOnHardware: orchestrator.state.hardware?.chipName ?? tr("Apple Silicon"),
-            sampler: ForgeSampler()
+            sampler: ForgeSampler(),
+            generationMode: bestRow.generationMode,
+            acceptanceRate: bestRow.acceptanceRate,
+            acceptedDrafts: bestRow.acceptedDrafts,
+            draftedTokens: bestRow.draftedTokens
         )
         return AcceptanceRevealData.from(synthVerification)
     }
@@ -162,7 +169,7 @@ struct VerifyStage: View {
         if failedSpeedOutcome != nil, !orchestrator.isBuilding {
             HStack(spacing: 10) {
                 ForgePrimaryButton(tr("Retry verify"), icon: "arrow.clockwise", isEnabled: true) {
-                    orchestrator.startBuild()
+                    orchestrator.retryVerify()
                 }
                 Button {
                     openDiagnostics()
@@ -262,10 +269,10 @@ struct VerifyStage: View {
         VStack(spacing: 0) {
             ForEach(outcome.verifyRows.sorted(by: { $0.depth < $1.depth }), id: \.depth) { row in
                 HStack(spacing: 10) {
-                    Text(row.depth == 0 ? tr("Base") : tr("D%lld", row.depth))
+                    Text(row.depth == 0 ? tr("Base") : (row.isBlockDrafter ? tr("Block") : tr("D%lld", row.depth)))
                         .font(.system(size: 12, weight: .bold, design: .monospaced))
                         .foregroundStyle(row.depth == 0 ? Brand.typeHi : Brand.warning)
-                        .frame(width: 34, alignment: .leading)
+                        .frame(width: row.isBlockDrafter ? 46 : 34, alignment: .leading)
                     Text(tr("%.2f tok/s", row.tokS))
                         .font(.system(size: 12, weight: .semibold, design: .monospaced))
                         .foregroundStyle(Brand.typeBody)
@@ -300,11 +307,16 @@ struct VerifyStage: View {
 
     private func acceptanceText(_ row: ForgeVerifyRow) -> String {
         guard row.depth > 0 else { return tr("baseline") }
-        guard !row.acceptanceByPosition.isEmpty else { return tr("accept n/a") }
-        let parts = row.acceptanceByPosition.enumerated().map { index, value in
-            tr("p%lld %lld%%", index + 1, Int((value * 100).rounded()))
+        if !row.acceptanceByPosition.isEmpty {
+            let parts = row.acceptanceByPosition.enumerated().map { index, value in
+                tr("p%lld %lld%%", index + 1, Int((value * 100).rounded()))
+            }
+            return parts.joined(separator: " · ")
         }
-        return parts.joined(separator: " · ")
+        if let rate = row.effectiveMeanAcceptance {
+            return tr("accept %lld%%", Int((rate * 100).rounded()))
+        }
+        return tr("accept n/a")
     }
 
     /// Reveal card is a 3-act composition: headline → BIG hero

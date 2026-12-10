@@ -232,6 +232,136 @@ enum StreamingProseMarkdownFormatter {
     /// (single line, no block-level Markdown prefix, no inline Markdown/math
     /// delimiters). Enables true tail-only `NSTextStorage` delta appends on
     /// mid-line 120 Hz ticks without re-formatting or replacing the line.
+    /// True when appending `delta` onto `existingLine` can safely inherit the
+    /// final attribute run of `existingLine` in `NSTextStorage` without
+    /// re-parsing or replacing the whole line. Covers plain paragraphs AND
+    /// already-opened Markdown lines (headings, bullets, numbered lists,
+    /// blockquotes, lines with already-closed `**bold**` / `` `code` ``) while
+    /// falling back to full line re-format whenever `delta` carries any inline
+    /// syntax delimiter or `existingLine` has an unclosed inline marker.
+    static func canAppendPlainDelta(to existingLine: String, delta: String) -> Bool {
+        guard !existingLine.isEmpty, !delta.isEmpty else { return false }
+        for byte in delta.utf8 {
+            if byte == 0x0A || byte == 0x0D
+                || byte == 0x2A || byte == 0x5F || byte == 0x60 || byte == 0x7E
+                || byte == 0x5B || byte == 0x5D || byte == 0x28 || byte == 0x29
+                || byte == 0x5C || byte == 0x24 || byte == 0x3C
+            {
+                return false
+            }
+        }
+        if isSimplePlainBodyLine(existingLine) {
+            return true
+        }
+        // Reject lines with newlines or trailing whitespace-only / rule / marker-only prefixes.
+        guard !existingLine.contains("\n"), !existingLine.contains("\r") else { return false }
+        let trimmed = existingLine.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, !isHorizontalRule(trimmed) else { return false }
+        let leadingTrimmed = String(existingLine.drop(while: { $0 == " " || $0 == "\t" }))
+        // Ensure a block prefix already has body text (so tail attributes are body/heading text, not a marker or space).
+        let bodySlice: String
+        if let heading = parseHeading(leadingTrimmed) {
+            guard !heading.text.isEmpty else { return false }
+            bodySlice = heading.text
+        } else if let quote = parseBlockquote(trimmed) {
+            guard !quote.text.isEmpty else { return false }
+            bodySlice = quote.text
+        } else if let bullet = parseBullet(leadingTrimmed) {
+            guard !bullet.isEmpty else { return false }
+            bodySlice = bullet
+        } else if let ordered = parseOrdered(leadingTrimmed) {
+            guard !ordered.text.isEmpty else { return false }
+            bodySlice = ordered.text
+        } else {
+            // Avoid mistaking a partial prefix ("#", "-", "1.") before space arrives.
+            if let first = leadingTrimmed.first,
+               (first == "#" || first == ">" || first == "-" || first == "*" || first == "+" || first == "_" || first.isNumber),
+               !leadingTrimmed.contains(" ")
+            {
+                return false
+            }
+            bodySlice = existingLine
+        }
+        // Bail out if bodySlice has any unclosed inline delimiter, active math/escape,
+        // or trailing whitespace (CommonMark strips trailing spaces when formatting a line,
+        // so appending a non-space delta onto a markdown-formatted trailing-space line would
+        // drop that space).
+        var inBacktick = false
+        var inSingleStar = false
+        var inDoubleStar = false
+        var inSingleUnderscore = false
+        var inDoubleUnderscore = false
+        var inStrike = false
+        var openBrackets = 0
+        var dollarCount = 0
+        var escaped = false
+        let bytes = Array(bodySlice.utf8)
+        guard let existingLast = existingLine.utf8.last,
+              let lastByte = bytes.last else { return false }
+        if existingLast == 0x20 || existingLast == 0x09 || lastByte == 0x20 || lastByte == 0x09 {
+            return false
+        }
+        // Don't inherit inline code / bold / italic / link styling if the
+        // previous character literally closed a delimiter (``, **, *, _, ~, ), ]),
+        // because the next plain character needs base body/heading attributes.
+        if lastByte == 0x60 || lastByte == 0x2A || lastByte == 0x5F || lastByte == 0x7E || lastByte == 0x29 || lastByte == 0x5D {
+            return false
+        }
+        var idx = 0
+        while idx < bytes.count {
+            let byte = bytes[idx]
+            if escaped {
+                escaped = false
+                idx += 1
+                continue
+            }
+            if byte == 0x5C { // '\'
+                escaped = true
+                idx += 1
+                continue
+            }
+            if byte == 0x60 { // '`'
+                inBacktick.toggle()
+                idx += 1
+                continue
+            }
+            if inBacktick {
+                idx += 1
+                continue
+            }
+            if byte == 0x2A { // '*'
+                var run = 0
+                while idx < bytes.count && bytes[idx] == 0x2A { run += 1; idx += 1 }
+                if run >= 3 { inDoubleStar.toggle(); inSingleStar.toggle() }
+                else if run == 2 { inDoubleStar.toggle() }
+                else { inSingleStar.toggle() }
+                continue
+            }
+            if byte == 0x5F { // '_'
+                var run = 0
+                while idx < bytes.count && bytes[idx] == 0x5F { run += 1; idx += 1 }
+                if run >= 3 { inDoubleUnderscore.toggle(); inSingleUnderscore.toggle() }
+                else if run == 2 { inDoubleUnderscore.toggle() }
+                else { inSingleUnderscore.toggle() }
+                continue
+            }
+            if byte == 0x7E { // '~'
+                var run = 0
+                while idx < bytes.count && bytes[idx] == 0x7E { run += 1; idx += 1 }
+                if run >= 2 { inStrike.toggle() }
+                continue
+            }
+            if byte == 0x5B { openBrackets += 1 }
+            else if byte == 0x5D { openBrackets = max(0, openBrackets - 1) }
+            else if byte == 0x24 { dollarCount += 1 }
+            idx += 1
+        }
+        if escaped || inBacktick || inSingleStar || inDoubleStar || inSingleUnderscore || inDoubleUnderscore || inStrike || openBrackets > 0 || (dollarCount & 1) != 0 {
+            return false
+        }
+        return true
+    }
+
     static func isSimplePlainBodyLine(_ rawLine: String) -> Bool {
         guard !rawLine.isEmpty else { return false }
         var sawNonSpace = false
@@ -1000,7 +1130,15 @@ final class StreamingProseNSView: NSView {
         if forceAll {
             dirtyTopY = 0
         } else {
-            let newLineTopY = dirtyTopYForCharacterLocation(editedCharacterLocation)
+            let newLineTopY: CGFloat
+            if editedCharacterLocation >= max(0, textStorage.length - 64), let tailTopY = lastTailLineTopY {
+                // `computeLaidOutHeight()` just measured the tail line fragment;
+                // reuse its top Y for single-line tail appends instead of
+                // running a second `ensureLayout` + `glyphRange` query.
+                newLineTopY = tailTopY
+            } else {
+                newLineTopY = dirtyTopYForCharacterLocation(editedCharacterLocation)
+            }
             if let oldLineTopY {
                 dirtyTopY = min(oldLineTopY, newLineTopY)
             } else {
@@ -1510,8 +1648,9 @@ struct StreamingProseTextSurface: NSViewRepresentable {
         let storage = surface.textStorage
 
         // Fast path: mid-line tail-only character append on a simple plain body
-        // line (or any non-empty single line in plainTextOnly mode). Appends
-        // ONLY the newly arrived UTF-16 delta at `storage.length` without
+        // line OR an already-styled Markdown line (heading, list, quote, closed
+        // bold/code) when the incoming delta contains no syntax delimiters.
+        // Appends ONLY the newly arrived UTF-16 delta at `storage.length` without
         // re-formatting or invalidating existing glyphs of the active line.
         if blocks.count == coordinator.applied.count,
            common == blocks.count - 1
@@ -1523,39 +1662,43 @@ struct StreamingProseTextSurface: NSViewRepresentable {
                newTail.text.count > oldTail.text.count,
                newTail.text.hasPrefix(oldTail.text),
                oldTail.endUTF16 == storage.length,
+               storage.length > 0,
                !oldTail.text.contains("\n"),
-               !newTail.text.contains("\n"),
-               (plainTextOnly || (
-                   StreamingProseMarkdownFormatter.isSimplePlainBodyLine(oldTail.text)
-                       && StreamingProseMarkdownFormatter.isSimplePlainBodyLine(newTail.text)
-               ))
+               !newTail.text.contains("\n")
             {
                 let delta = String(newTail.text.dropFirst(oldTail.text.count))
-                let attrDelta = NSAttributedString(
-                    string: delta,
-                    attributes: StreamingProseMarkdownFormatter.bodyBaseAttributes
-                )
-                let editLocation = storage.length
-                let oldLineTopY = surface.capturePreEditTopY(forEditAt: editLocation)
-                storage.beginEditing()
-                storage.replaceCharacters(
-                    in: NSRange(location: editLocation, length: 0),
-                    with: attrDelta
-                )
-                storage.endEditing()
-                coordinator.applied[common] = Coordinator.AppliedBlock(
-                    id: newTail.id,
-                    text: newTail.text,
-                    finalized: newTail.finalized,
-                    renderedUTF16Length: oldTail.renderedUTF16Length + attrDelta.length,
-                    endUTF16: oldTail.endUTF16 + attrDelta.length
-                )
-                coordinator.tailDeltaAppendCount += 1
-                surface.textDidChange(
-                    editedCharacterLocation: editLocation,
-                    previousLineTopY: oldLineTopY
-                )
-                return
+                let canTailAppend = plainTextOnly
+                    || StreamingProseMarkdownFormatter.canAppendPlainDelta(to: oldTail.text, delta: delta)
+                if canTailAppend {
+                    let editLocation = storage.length
+                    let tailAttributes: [NSAttributedString.Key: Any] = plainTextOnly
+                        ? StreamingProseMarkdownFormatter.bodyBaseAttributes
+                        : storage.attributes(at: editLocation - 1, effectiveRange: nil)
+                    let attrDelta = NSAttributedString(
+                        string: delta,
+                        attributes: tailAttributes
+                    )
+                    let oldLineTopY = surface.capturePreEditTopY(forEditAt: editLocation)
+                    storage.beginEditing()
+                    storage.replaceCharacters(
+                        in: NSRange(location: editLocation, length: 0),
+                        with: attrDelta
+                    )
+                    storage.endEditing()
+                    coordinator.applied[common] = Coordinator.AppliedBlock(
+                        id: newTail.id,
+                        text: newTail.text,
+                        finalized: newTail.finalized,
+                        renderedUTF16Length: oldTail.renderedUTF16Length + attrDelta.length,
+                        endUTF16: oldTail.endUTF16 + attrDelta.length
+                    )
+                    coordinator.tailDeltaAppendCount += 1
+                    surface.textDidChange(
+                        editedCharacterLocation: editLocation,
+                        previousLineTopY: oldLineTopY
+                    )
+                    return
+                }
             }
         }
 
