@@ -14,6 +14,25 @@
 
 MTPLX is a native Mac app and a command line that runs local language models on Apple Silicon with the model's own multi-token prediction (MTP) heads. It runs Inkling 2 Mini on MTPLX's own Metal kernels, Qwen 3.8 Flash Next, the 125B mixture of experts, Qwen 3.8 27B and Prism ML's Ternary Bonsai 2 27B, plus Qwen 3.6, Qwen 3.5 and Gemma 4. The model drafts several tokens ahead of itself, one batched forward pass verifies the draft, and tokens are committed through exact rejection sampling with residual correction. The sampler works at the model's native temperature, and decode runs at around twice the speed of plain decoding: measured 1.6x on a 16 GB M4 Mac mini and 2.24x on an M5 Max.
 
+## New in 3.0.0
+
+MTPLX 3.0.0 runs decode and prefill on a pure-Metal V3 inference engine on every Apple Silicon Mac from M1 through M5 Ultra, and it launches Qwen 4 35B-A3B in six official vision packs: Bare Speed, Optimized Speed and Optimized Quality, in BF16 for M3 to M5 and FP16 for M1 and M2.
+
+| Model, pack and workload (MacBook Pro M5 Max, 128 GB, native sampling, Lossless) | 2.13.3 | 3.0.0 |
+|---|---|---|
+| Qwen 3.6 35B-A3B, Optimized Speed BF16, 4K prompt | 142.2 tok/s | 204.2 tok/s |
+| Qwen 3.8 Flash Next 125B, Bare Speed BF16, 4K prompt | 61.1 tok/s | 84.0 tok/s |
+| Inkling 2 Mini, Bare Speed BF16, 4K prompt | 65.3 tok/s | 82.4 tok/s |
+| Qwen 4 35B-A3B, Bare Speed BF16, uncapped coding | new in 3.0.0 | 203.4 tok/s |
+
+Lossless DFlash2 block drafting is on by default for Qwen 4 35B-A3B (36 GB and up) and Inkling 2 Mini (32 GB and up) on M1 through M5 Macs, and every token is still verified against the full target weights. Claude Code, Codex and the DeepSeek Harness join Pi, Hermes and OpenCode in the app's Start menu and in `mtplx start`. S-Mode is a lossy mode for extra speed that stays off unless you turn it on. Existing 2.13 model packs keep working without a new download.
+
+```bash
+mtplx serve --model Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed
+```
+
+The full 3.0.0 notes, with every measured row and its conditions: [github.com/youssofal/MTPLX/releases/tag/v3.0.0](https://github.com/youssofal/MTPLX/releases/tag/v3.0.0).
+
 ## Measured speeds
 
 Every number below was measured on a MacBook Pro M5 Max with 128 GB, fans verified at maximum, sampled at the model's own settings. Conditions and sources for every row, with the raw logs where they exist, are at [mtplx.com/benchmarks](https://mtplx.com/benchmarks/).
