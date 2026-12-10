@@ -3483,7 +3483,47 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     }
 
     public static func maxContextWindow(for model: String) -> Int {
-        maxContextWindow(forFamily: modelFamily(for: model))
+        if let declared = declaredContextWindow(for: model) {
+            return declared
+        }
+        return maxContextWindow(forFamily: modelFamily(for: model))
+    }
+
+    /// The context window the checkpoint itself declares (tokens), or nil
+    /// when no readable config.json states one. The server resolves its
+    /// model maximum from the same keys (mtplx/server/openai.py's
+    /// `_resolve_context_window`), so a family table can only ever go
+    /// stale against a checkpoint - the Qwen4 packs, for instance, ship
+    /// 1M natively while the table said 256k. Declared values replace the
+    /// table; they never raise a model past what its own config states.
+    public static func declaredContextWindow(for model: String) -> Int? {
+        let url = URL(fileURLWithPath: expand(model), isDirectory: true)
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
+              isDirectory.boolValue
+        else {
+            return nil
+        }
+        guard let config = readJSONObject(
+            at: url.appendingPathComponent("config.json").path
+        ) else {
+            return nil
+        }
+        var candidates: [Int] = []
+        for section in [config, config["text_config"] as? [String: Any] ?? [:]] {
+            for key in [
+                "max_position_embeddings",
+                "model_max_length",
+                "max_sequence_length",
+                "seq_length",
+                "context_length",
+            ] {
+                if let value = section[key] as? Int, value > 0, value <= 1_048_576 {
+                    candidates.append(value)
+                }
+            }
+        }
+        return candidates.max()
     }
 
     public static func maxContextWindow(forFamily family: String) -> Int {

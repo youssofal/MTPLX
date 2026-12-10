@@ -1607,7 +1607,11 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         } else if !MTPLXModelOption.supportsTune(family: family) {
             return nil
         }
-        let maximum = MTPLXModelOption.maxContextWindow(forFamily: family)
+        // The checkpoint's own declared window wins over the family table:
+        // a Qwen4 pack that ships 1M must not be clamped to the table's
+        // 256k default on the way to the server.
+        let maximum = MTPLXModelOption.declaredContextWindow(for: model)
+            ?? MTPLXModelOption.maxContextWindow(forFamily: family)
         let snapped = Int((Double(raw) / 1024.0).rounded()) * 1024
         return max(4_096, min(maximum, snapped))
     }

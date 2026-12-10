@@ -2322,7 +2322,10 @@ private struct SettingsTabContent: View {
     }
 
     private var settingsModelMaxContext: Int {
-        MTPLXModelOption.maxContextWindow(forFamily: settingsModelFamily)
+        // The selected checkpoint's declared window when it can be read,
+        // the family table otherwise — same resolution the launch path uses.
+        MTPLXModelOption.declaredContextWindow(for: draftConfig.model)
+            ?? MTPLXModelOption.maxContextWindow(forFamily: settingsModelFamily)
     }
 
     private var compatibleDraftContextWindow: Int? {
@@ -2371,7 +2374,8 @@ private struct SettingsTabContent: View {
         if let value = compatibleContextWindow(in: source, family: family) {
             config.contextWindow = Self.clampContextWindow(
                 value,
-                maximum: MTPLXModelOption.maxContextWindow(forFamily: family)
+                maximum: MTPLXModelOption.declaredContextWindow(for: source.model)
+                    ?? MTPLXModelOption.maxContextWindow(forFamily: family)
             )
             config.contextWindowModelFamily = family
         } else if config.contextWindow != nil {

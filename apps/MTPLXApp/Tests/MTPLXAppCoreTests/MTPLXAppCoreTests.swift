@@ -2060,6 +2060,42 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertNil(gemma.compatibleContextWindowOverride())
     }
 
+    func testQwen4DeclaredCheckpointWindowBeatsFamilyCatalog() throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let moeDir = root.appendingPathComponent("qwen4-35b", isDirectory: true)
+        try FileManager.default.createDirectory(at: moeDir, withIntermediateDirectories: true)
+        try #"{"model_type": "qwen4_moe_text", "text_config": {"max_position_embeddings": 1048576}}"#
+            .write(to: moeDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+
+        // The engine serves the window the Qwen4 checkpoint declares (this
+        // pack's config.json says 1M, and the server resolves its model max
+        // from it); the app's family catalog must not silently clamp the
+        // Qwen4 family back to the 256k default.
+        XCTAssertEqual(MTPLXModelOption.modelFamily(for: moeDir.path), "qwen4_moe")
+        XCTAssertEqual(MTPLXModelOption.maxContextWindow(for: moeDir.path), 1_048_576)
+
+        let configuration = MTPLXAppConfiguration(
+            model: moeDir.path,
+            contextWindow: 1_048_576,
+            contextWindowModelFamily: "qwen4_moe"
+        )
+        XCTAssertEqual(configuration.compatibleContextWindowOverride(), 1_048_576)
+
+        // A checkpoint that declares 262k stays at 262k: the declared value
+        // REPLACES the catalog, it does not lift every model to 1M.
+        let flashDir = root.appendingPathComponent("flash-next", isDirectory: true)
+        try FileManager.default.createDirectory(at: flashDir, withIntermediateDirectories: true)
+        try #"{"model_type": "qwen4_exp_text", "text_config": {"max_position_embeddings": 262144}}"#
+            .write(to: flashDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(MTPLXModelOption.maxContextWindow(for: flashDir.path), 262_144)
+
+        // The catalog stays the fallback for models with no readable folder
+        // (hub refs, partial downloads).
+        XCTAssertEqual(MTPLXModelOption.maxContextWindow(forFamily: "qwen4_moe"), 262_144)
+    }
+
     func testCommandBuilderOpenCodeReasoningOnStillUsesMeasuredSampler() throws {
         let fake = try makeExecutable(named: "mtplx")
         let builder = MTPLXCommandBuilder(environment: ["PATH": fake.deletingLastPathComponent().path])

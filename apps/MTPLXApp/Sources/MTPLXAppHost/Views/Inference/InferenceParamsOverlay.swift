@@ -1220,11 +1220,17 @@ struct InferenceParamsOverlay: View, Equatable {
         }
     }
     private var fallbackContextWindowPolicy: ContextWindowPolicy {
-        ContextWindowPolicy(
+        // The selected checkpoint's declared window when readable, the
+        // family catalog otherwise — the same resolution the launch path
+        // and Settings use, so a stopped-state slider never disagrees
+        // with what the server will actually serve.
+        let maximum = MTPLXModelOption.declaredContextWindow(for: snapshot.configuration.model)
+            ?? MTPLXModelOption.maxContextWindow(forFamily: selectedModelFamily)
+        return ContextWindowPolicy(
             supported: true,
             minimum: Self.contextWindowMin,
-            maximum: MTPLXModelOption.maxContextWindow(forFamily: selectedModelFamily),
-            defaultValue: MTPLXModelOption.maxContextWindow(forFamily: selectedModelFamily),
+            maximum: maximum,
+            defaultValue: maximum,
             step: 1024,
             source: "app_catalog",
             unit: "tokens"
@@ -2062,7 +2068,8 @@ struct InferenceParamsOverlay: View, Equatable {
     /// model switches.
     private var modelMaxContext: Int {
         let reported = contextWindowPolicy?.maximum
-            ?? MTPLXModelOption.maxContextWindow(forFamily: selectedModelFamily)
+            ?? (MTPLXModelOption.declaredContextWindow(for: snapshot.configuration.model)
+                ?? MTPLXModelOption.maxContextWindow(forFamily: selectedModelFamily))
         return max(Self.contextWindowMin, reported)
     }
 
