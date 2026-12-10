@@ -2064,6 +2064,7 @@
 "Starting…" = "正在启动…";
 "Build canceled" = "构建已取消";
 "%@ already downloaded stays in %@, so the next build reuses it. Delete it there if you no longer want it." = "已下载的 %1$@ 保留在 %2$@ 中，下次构建会继续使用。如果不再需要，请在那里删除。";
-"Files the build already wrote stay in %@. Delete them there if you no longer want them." = "构建已写入的文件保留在 %@ 中。如果不再需要，请在那里删除。";
+"The unfinished model, %@, is in %@. Delete that folder if you no longer want it." = "未完成的模型（%1$@）位于 %2$@ 中。如果不再需要，请删除该文件夹。";
+"It left no model files on this Mac." = "没有在这台 Mac 上留下任何模型文件。";
 "This folder has no config.json, so it is not a model folder." = "此文件夹没有 config.json，因此不是模型文件夹。";
 "Paste a Hugging Face link, or the path of a model folder on this Mac. It is checked before anything downloads." = "粘贴 Hugging Face 链接，或这台 Mac 上模型文件夹的路径。下载之前会先检查。";

@@ -2526,6 +2526,27 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         officialCatalog.first { $0.matches(model) }
     }
 
+    /// The catalog pack whose install location is `folder`, links followed.
+    /// A catalog pack kept as a link to a build stored elsewhere installs
+    /// as the build's own folder (`installedLocalPath`), and that folder
+    /// carries neither the pack's name nor a catalog id: the top bar named
+    /// "Qwen 4 35B-A3B Bare Speed" by the id its build is served under.
+    /// A snapshot in a Hugging Face cache is named by its repo already
+    /// (`nameMatches`), so only the pack's own folders are compared.
+    static func catalogOption(
+        installedAt folder: String,
+        in library: ModelLibrary = .default
+    ) -> MTPLXModelOption? {
+        let target = ModelLibrary.canonicalURL(for: folder).path
+        return officialCatalog.first { option in
+            let named = option.hfModelID.replacingOccurrences(of: "/", with: "--")
+            let locations = library.directories.map { $0.appendingPathComponent(named, isDirectory: true).path }
+                + option.localCandidates
+            return locations.contains { ModelLibrary.canonicalURL(for: expand($0)).path == target }
+                && option.packIdentityProblem(at: target) == nil
+        }
+    }
+
     public static func pickerCatalog(
         customModels: [MTPLXModelOption],
         currentModel: String? = nil,

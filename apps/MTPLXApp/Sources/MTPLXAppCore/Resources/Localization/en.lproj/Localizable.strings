@@ -2064,6 +2064,7 @@
 "Starting…" = "Starting…";
 "Build canceled" = "Build canceled";
 "%@ already downloaded stays in %@, so the next build reuses it. Delete it there if you no longer want it." = "%@ already downloaded stays in %@, so the next build reuses it. Delete it there if you no longer want it.";
-"Files the build already wrote stay in %@. Delete them there if you no longer want them." = "Files the build already wrote stay in %@. Delete them there if you no longer want them.";
+"The unfinished model, %@, is in %@. Delete that folder if you no longer want it." = "The unfinished model, %@, is in %@. Delete that folder if you no longer want it.";
+"It left no model files on this Mac." = "It left no model files on this Mac.";
 "This folder has no config.json, so it is not a model folder." = "This folder has no config.json, so it is not a model folder.";
 "Paste a Hugging Face link, or the path of a model folder on this Mac. It is checked before anything downloads." = "Paste a Hugging Face link, or the path of a model folder on this Mac. It is checked before anything downloads.";

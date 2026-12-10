@@ -289,36 +289,215 @@ final class LiveQAFixTests: XCTestCase {
         XCTAssertEqual(plain.verdict, .noMtpHeads)
     }
 
-    /// Cancel says what the build left in the model folder. It used to
-    /// return to the recipe with 9.5 GB kept and not a word about it.
-    func testForgeCancelSaysWhatStaysOnDisk() {
-        XCTAssertNil(
-            ForgeCanceledLeftover.after(
-                downloadedBytes: 0, phasesStarted: false, source: "Qwen/Qwen4-35B-A3B", modelFolder: "/models"
-            ),
-            "nothing was written, nothing to say"
+    private static let qwen4Source = "Qwen/Qwen4-35B-A3B"
+    private static let qwen4SourceBytes: Int64 = 113_675_787_173
+
+    private func sizeText(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    private func shownFolder(_ url: URL) -> String {
+        (url.path as NSString).abbreviatingWithTildeInPath
+    }
+
+    /// Cancel says what the build left on disk and where. With the source
+    /// reused from a shared Hugging Face cache it said that copy's 113.68 GB
+    /// "stays in" the model folder, and never named the 6.9 GB n-gram table
+    /// the build had started in the new model's own folder.
+    func testForgeCancelNamesTheUnfinishedModelAndNeverAReusedSource() throws {
+        let models = scratch.appendingPathComponent("models", isDirectory: true)
+        let output = models.appendingPathComponent("Qwen-Qwen4-35B-A3B-MTPLX", isDirectory: true)
+        let reused = ForgeDownloadProgress(
+            bytesOnDisk: Self.qwen4SourceBytes, totalBytes: Self.qwen4SourceBytes,
+            bytesPerSecond: 0, etaSeconds: nil, label: "already downloaded"
         )
+        func leftover(_ download: ForgeDownloadProgress?, source: String = Self.qwen4Source) -> ForgeCanceledLeftover {
+            ForgeCanceledLeftover.after(
+                download: download, source: source, modelFolder: models.path, outputFolder: output
+            )
+        }
+
+        // Canceled before the build made the new model's folder.
+        let early = leftover(reused)
+        XCTAssertNil(early.outputBytes)
+        XCTAssertNil(early.sourceDownloadedBytes, "a copy that was on disk already is not a download")
+        XCTAssertEqual(early.detail, tr("It left no model files on this Mac."))
+
+        // The n-gram table: made at its full length, a part of it filled in.
+        let table = output.appendingPathComponent("ngram-table.partial")
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        try Data(repeating: 0xAB, count: 3 << 20).write(to: table)
+        let handle = try FileHandle(forWritingTo: table)
+        try handle.truncate(atOffset: 1 << 30)
+        try handle.close()
+
+        let midConvert = leftover(reused)
+        let onDisk = try XCTUnwrap(midConvert.outputBytes)
+        XCTAssertGreaterThanOrEqual(onDisk, 3 << 20)
+        XCTAssertLessThan(onDisk, 64 << 20, "the space the table takes, not its 1 GiB length")
+        XCTAssertEqual(midConvert.outputFolder, output.path)
+        XCTAssertNil(midConvert.sourceDownloadedBytes)
         XCTAssertEqual(
-            ForgeCanceledLeftover.after(
-                downloadedBytes: 9_490_000_000, phasesStarted: false,
-                source: "Qwen/Qwen4-35B-A3B", modelFolder: "/models"
-            ),
-            ForgeCanceledLeftover(downloadedBytes: 9_490_000_000, modelFolder: "/models")
+            midConvert.detail,
+            tr(
+                "The unfinished model, %@, is in %@. Delete that folder if you no longer want it.",
+                sizeText(onDisk), shownFolder(output)
+            )
         )
-        // A local source: the count is the user's own folder, never "downloaded".
+        XCTAssertFalse(midConvert.detail.contains(sizeText(Self.qwen4SourceBytes)))
+
+        // A local source: its size is the user's own folder, never "downloaded".
+        let local = ForgeDownloadProgress(
+            bytesOnDisk: Self.qwen4SourceBytes, totalBytes: Self.qwen4SourceBytes,
+            bytesPerSecond: 0, etaSeconds: nil, label: "local source"
+        )
+        XCTAssertNil(leftover(local, source: "/Volumes/SSD/Qwen4-35B-A3B").sourceDownloadedBytes)
+        XCTAssertNil(leftover(nil, source: "/Volumes/SSD/Qwen4-35B-A3B").sourceDownloadedBytes)
+        // Both labels are the engine's own words in download.json.
+        let engine = try String(
+            contentsOf: URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+                .deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("mtplx/commands/forge.py"),
+            encoding: .utf8
+        )
+        for label in ["already downloaded", "local source"] {
+            XCTAssertTrue(engine.contains("label=\"\(label)\""), "the engine no longer writes \(label)")
+        }
+
+        // A source this build did download stays in the model folder, and
+        // the note says so beside the unfinished model.
+        let downloaded = ForgeDownloadProgress(
+            bytesOnDisk: 9_490_000_000, totalBytes: 113_700_000_000,
+            bytesPerSecond: 90_000_000, etaSeconds: 1_158, label: "downloading"
+        )
+        let both = leftover(downloaded)
+        XCTAssertEqual(both.sourceDownloadedBytes, 9_490_000_000)
         XCTAssertEqual(
-            ForgeCanceledLeftover.after(
-                downloadedBytes: 113_700_000_000, phasesStarted: true,
-                source: "/Volumes/SSD/Qwen4-35B-A3B", modelFolder: "/models"
-            ),
-            ForgeCanceledLeftover(downloadedBytes: nil, modelFolder: "/models")
+            both.detail.split(separator: "\n").map(String.init),
+            [
+                midConvert.detail,
+                tr(
+                    "%@ already downloaded stays in %@, so the next build reuses it. Delete it there if you no longer want it.",
+                    sizeText(9_490_000_000), shownFolder(models)
+                ),
+            ]
         )
+    }
+
+    /// The app looks for the unfinished model where the engine writes it:
+    /// under the build's name, or the next free numbered name.
+    func testForgeKnowsTheFolderABuildWritesTo() throws {
+        let models = scratch.appendingPathComponent("models", isDirectory: true)
+        let request = ForgeBuilder.BuildRequest(
+            sourceRepo: Self.qwen4Source,
+            recipe: ForgeRecipe.defaultFor(format: .bf16Native),
+            brandedName: "Qwen-Qwen4-35B-A3B-MTPLX",
+            outputDir: scratch.appendingPathComponent("runs").path,
+            runID: "run",
+            modelDirectory: models.path
+        )
+        let root = URL(fileURLWithPath: request.modelDirectory, isDirectory: true)
         XCTAssertEqual(
-            ForgeCanceledLeftover.after(
-                downloadedBytes: 0, phasesStarted: true, source: "Qwen/Qwen4-35B-A3B", modelFolder: "/models"
-            ),
-            ForgeCanceledLeftover(downloadedBytes: nil, modelFolder: "/models")
+            ForgeBuilder.outputFolder(for: request).path,
+            root.appendingPathComponent("Qwen-Qwen4-35B-A3B-MTPLX").path
         )
+        for taken in ["Qwen-Qwen4-35B-A3B-MTPLX", "Qwen-Qwen4-35B-A3B-MTPLX-1"] {
+            try FileManager.default.createDirectory(
+                at: models.appendingPathComponent(taken, isDirectory: true), withIntermediateDirectories: true
+            )
+        }
+        XCTAssertEqual(ForgeBuilder.outputFolder(for: request).lastPathComponent, "Qwen-Qwen4-35B-A3B-MTPLX-2")
+    }
+
+    /// The whole cancel, against a stand-in for `mtplx forge build` that
+    /// reuses a source already on disk, starts the n-gram table in the new
+    /// model's folder, and writes once more before it exits. The note names
+    /// that folder and the space taken there, counted again when the worker
+    /// is gone, and says nothing of the reused 113.68 GB.
+    @MainActor
+    func testCancelingABuildReportsTheFolderItWroteTo() async throws {
+        let bin = scratch.appendingPathComponent("bin", isDirectory: true)
+        let models = scratch.appendingPathComponent("models", isDirectory: true)
+        try FileManager.default.createDirectory(at: models, withIntermediateDirectories: true)
+        let worker = bin.appendingPathComponent("mtplx")
+        try write(
+            """
+            #!/bin/sh
+            while [ $# -gt 0 ]; do
+              case "$1" in
+                --out) out="$2"; shift ;;
+                --run-id) run="$2"; shift ;;
+                --model-root) root="$2"; shift ;;
+                --branded-name) name="$2"; shift ;;
+              esac
+              shift
+            done
+            table="$root/$name/ngram-table.partial"
+            /bin/mkdir -p "$out/$run" "$root/$name"
+            printf '%s' '{"bytes_on_disk":\(Self.qwen4SourceBytes),"total_bytes":\(Self.qwen4SourceBytes),"mb_per_s":0.0,"label":"already downloaded","finished":true}' > "$out/$run/download.json"
+            /bin/dd if=/dev/urandom of="$table" bs=1048576 count=2 2>/dev/null
+            trap '/bin/dd if=/dev/urandom of="$table" bs=1048576 count=2 seek=2 conv=notrunc 2>/dev/null; exit 130' INT
+            printf '%s' '{"progress":0.14,"label":"ngram_sidecar","finished":false}' > "$out/$run/convert.json"
+            while :; do /bin/sleep 0.05; done
+            """,
+            to: worker
+        )
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: worker.path)
+
+        var state = ForgeFeatureState()
+        state.recordProbe(ForgeSourceProbe(
+            verdict: .forgeable, hfRepo: Self.qwen4Source, sourceFormat: .bf16Native, hasMtpWeights: true,
+            message: ""
+        ))
+        let orchestrator = ForgeOrchestrator(
+            forgeBuilder: ForgeBuilder(
+                processEnvironment: [
+                    "PATH": bin.path, "HOME": scratch.path, "MTPLX_APP_DISABLE_STANDARD_PATHS": "1",
+                ],
+                pollInterval: 0.05
+            ),
+            initialState: state
+        )
+        let library = ModelLibrary(primaryDirectory: models.path)
+        addTeardownBlock { @MainActor in
+            orchestrator.cancelAll()
+            if let runDir = orchestrator.buildRunDir {
+                try? FileManager.default.removeItem(atPath: runDir)
+            }
+        }
+        func wait(for what: String, until done: @MainActor () -> Bool) async throws {
+            let deadline = Date().addingTimeInterval(20)
+            while !done() {
+                guard Date() < deadline else { return XCTFail("timed out waiting for \(what)") }
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+        }
+
+        orchestrator.startBuild(modelLibrary: library)
+        XCTAssertTrue(orchestrator.isBuilding)
+        try await wait(for: "the conversion to start") { orchestrator.convertPhases[.convert] != nil }
+        orchestrator.cancelBuild()
+
+        let output = library.primaryDirectory.appendingPathComponent("Qwen-Qwen4-35B-A3B-MTPLX", isDirectory: true)
+        let atCancel = try XCTUnwrap(orchestrator.canceledBuildLeftover)
+        XCTAssertEqual(orchestrator.state.step, .plan)
+        XCTAssertEqual(atCancel.outputFolder, output.path)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(atCancel.outputBytes), 2 << 20)
+        XCTAssertNil(atCancel.sourceDownloadedBytes, "the source was on disk before the build")
+
+        try await wait(for: "the worker's last write to be counted") {
+            (orchestrator.canceledBuildLeftover?.outputBytes ?? 0) >= 4 << 20
+        }
+        let settled = try XCTUnwrap(orchestrator.canceledBuildLeftover)
+        XCTAssertEqual(
+            settled.detail,
+            tr(
+                "The unfinished model, %@, is in %@. Delete that folder if you no longer want it.",
+                sizeText(try XCTUnwrap(settled.outputBytes)), shownFolder(output)
+            )
+        )
+        XCTAssertFalse(settled.detail.contains(sizeText(Self.qwen4SourceBytes)))
     }
 
     // MARK: - One name for the active model
@@ -361,5 +540,61 @@ final class LiveQAFixTests: XCTestCase {
         let bare = scratch.appendingPathComponent("my-experiment", isDirectory: true)
         try FileManager.default.createDirectory(at: bare, withIntermediateDirectories: true)
         XCTAssertEqual(MTPLXModelOption.displayName(for: bare.path), "my-experiment")
+    }
+
+    /// A catalog pack kept in the model folder as a link to a build stored
+    /// elsewhere keeps its catalog name. Picking "Qwen 4 35B-A3B Bare Speed"
+    /// resolved through the link to the build's own folder, which declares
+    /// only the id it is served under, and the top bar showed
+    /// "MTPLX-QWEN4-35B-A3B-B4-LM4-G32" stopped, starting and running.
+    func testACatalogPackLinkedToABuildElsewhereKeepsItsCatalogName() throws {
+        let previousHome = getenv("HOME").map { String(cString: $0) }
+        setenv("HOME", scratch.path, 1)
+        defer {
+            if let previousHome {
+                setenv("HOME", previousHome, 1)
+            } else {
+                unsetenv("HOME")
+            }
+        }
+        let servedID = "mtplx-qwen4-35b-a3b-b4-lm4-g32"
+        let runtime = #"{"public_model_id":"\#(servedID)","served_model_id":"\#(servedID)"}"#
+        let build = scratch.appendingPathComponent(
+            "forged-packs/Qwen4-35B-A3B-MTPLX-Bare-Speed-v5-LM4-GPTQ", isDirectory: true
+        )
+        try write(runtime, to: build.appendingPathComponent("mtplx_runtime.json"))
+        let link = scratch.appendingPathComponent(
+            ".mtplx/models/Youssofal--Qwen4-35B-A3B-MTPLX-Bare-Speed", isDirectory: true
+        )
+        try FileManager.default.createDirectory(
+            at: link.deletingLastPathComponent(), withIntermediateDirectories: true
+        )
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: build)
+
+        // What picking the catalog row stores: its install location with
+        // the link followed (`installedLocalPath`).
+        let configured = ModelLibrary.canonicalURL(for: link.path).path
+        XCTAssertEqual(
+            URL(fileURLWithPath: configured).lastPathComponent, "Qwen4-35B-A3B-MTPLX-Bare-Speed-v5-LM4-GPTQ"
+        )
+        func name(liveModel: String?, liveModelPath: String?) -> String {
+            MTPLXModelOption.displayName(
+                for: MTPLXModelOption.activeModelReference(
+                    configured: configured, liveModel: liveModel, liveModelPath: liveModelPath
+                ),
+                customModels: []
+            )
+        }
+        let catalogName = "Qwen 4 35B-A3B Bare Speed"
+        XCTAssertEqual(name(liveModel: nil, liveModelPath: nil), catalogName, "stopped")
+        XCTAssertEqual(name(liveModel: servedID, liveModelPath: nil), catalogName, "starting")
+        XCTAssertEqual(name(liveModel: servedID, liveModelPath: configured), catalogName, "running")
+        XCTAssertEqual(name(liveModel: servedID, liveModelPath: link.path), catalogName, "running, by the link")
+
+        // The same build in a folder no catalog pack links to is no catalog
+        // pack: it keeps the name it declares.
+        let stray = scratch.appendingPathComponent("elsewhere/Bare-Speed-copy", isDirectory: true)
+        try write(runtime, to: stray.appendingPathComponent("mtplx_runtime.json"))
+        XCTAssertEqual(MTPLXModelOption.displayName(for: stray.path), servedID)
     }
 }

@@ -296,11 +296,15 @@ public struct ModelLibrary: Equatable, Sendable {
     }
 
     /// The name the picker lists the pack in `folder` under, for the places
-    /// that name a model from its path alone: the catalog's when the pack
-    /// declares a catalog model, else the pack's own display name, else the
-    /// name it declares. Nil when the folder holds no pack to read, and the
-    /// caller keeps the folder's name.
+    /// that name a model from its path alone: the catalog's when the folder
+    /// is a catalog pack's install location or the pack declares a catalog
+    /// model, else the pack's own display name, else the name it declares.
+    /// Nil when the folder holds no pack to read, and the caller keeps the
+    /// folder's name.
     static func listedPackName(atFolder folder: String) -> String? {
+        if let installed = MTPLXModelOption.catalogOption(installedAt: folder) {
+            return installed.displayName
+        }
         let directory = URL(fileURLWithPath: folder, isDirectory: true)
         let metadata = MTPLXRuntimeMetadata.read(at: directory.appendingPathComponent("mtplx_runtime.json").path)
         let declared = [metadata?.publicModelID, metadata?.rawJSON["served_model_id"] as? String]

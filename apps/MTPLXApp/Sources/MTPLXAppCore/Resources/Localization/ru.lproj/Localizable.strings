@@ -2064,6 +2064,7 @@
 "Starting…" = "Запуск…";
 "Build canceled" = "Сборка отменена";
 "%@ already downloaded stays in %@, so the next build reuses it. Delete it there if you no longer want it." = "Уже загруженные %1$@ остаются в %2$@, поэтому следующая сборка использует их повторно. Удалите их там, если они больше не нужны.";
-"Files the build already wrote stay in %@. Delete them there if you no longer want them." = "Файлы, которые сборка уже записала, остаются в %@. Удалите их там, если они больше не нужны.";
+"The unfinished model, %@, is in %@. Delete that folder if you no longer want it." = "Незавершённая модель (%1$@) находится в %2$@. Удалите эту папку, если она больше не нужна.";
+"It left no model files on this Mac." = "Она не оставила файлов модели на этом Mac.";
 "This folder has no config.json, so it is not a model folder." = "В этой папке нет config.json, поэтому это не папка с моделью.";
 "Paste a Hugging Face link, or the path of a model folder on this Mac. It is checked before anything downloads." = "Вставьте ссылку Hugging Face или путь к папке с моделью на этом Mac. Проверка выполняется до начала загрузки.";

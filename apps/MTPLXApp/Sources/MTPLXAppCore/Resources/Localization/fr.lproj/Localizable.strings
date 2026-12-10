@@ -2064,6 +2064,7 @@
 "Starting…" = "Démarrage…";
 "Build canceled" = "Construction annulée";
 "%@ already downloaded stays in %@, so the next build reuses it. Delete it there if you no longer want it." = "Les %1$@ déjà téléchargés restent dans %2$@, la prochaine construction les réutilise donc. Supprimez-les à cet endroit si vous n'en voulez plus.";
-"Files the build already wrote stay in %@. Delete them there if you no longer want them." = "Les fichiers déjà écrits par la construction restent dans %@. Supprimez-les à cet endroit si vous n'en voulez plus.";
+"The unfinished model, %@, is in %@. Delete that folder if you no longer want it." = "Le modèle inachevé (%1$@) se trouve dans %2$@. Supprimez ce dossier si vous n'en voulez plus.";
+"It left no model files on this Mac." = "Elle n'a laissé aucun fichier de modèle sur ce Mac.";
 "This folder has no config.json, so it is not a model folder." = "Ce dossier ne contient pas de config.json, ce n'est donc pas un dossier de modèle.";
 "Paste a Hugging Face link, or the path of a model folder on this Mac. It is checked before anything downloads." = "Collez un lien Hugging Face ou le chemin d'un dossier de modèle sur ce Mac. Il est vérifié avant tout téléchargement.";

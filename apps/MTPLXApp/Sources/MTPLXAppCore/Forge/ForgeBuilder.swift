@@ -71,6 +71,14 @@ public struct ForgeDownloadProgress: Equatable, Sendable {
         bytesOnDisk > 0 && bytesPerSecond > Self.flowingBytesPerSecond
     }
 
+    /// The engine found the source on this Mac and downloaded nothing: the
+    /// user's own folder, or a copy an earlier download left. `bytesOnDisk`
+    /// is then that copy's size, and the copy may sit in a shared Hugging
+    /// Face cache, outside the model folder.
+    public var isCopyAlreadyOnDisk: Bool {
+        label == "local source" || label == "already downloaded"
+    }
+
     /// The time left, once bytes are landing at a real rate. Nil before
     /// that: an estimate from the first trickle read "1,571 hours".
     public var trustedETASeconds: Double? {
@@ -371,6 +379,20 @@ public struct ForgeBuilder: Sendable {
             .helperPresent(requireMaxHold: true)
     }
 
+    /// The folder `mtplx forge build` writes the new model to: the model
+    /// folder's `<name>`, or the first unused `<name>-1`, `<name>-2`, ...
+    /// when that is taken (the engine's `_unique_model_dir`). Asked before
+    /// the build starts: once the engine has made the folder, the answer
+    /// moves on to the next name.
+    static func outputFolder(for request: BuildRequest) -> URL {
+        let root = URL(fileURLWithPath: request.modelDirectory, isDirectory: true)
+        let named = root.appendingPathComponent(request.brandedName, isDirectory: true)
+        guard FileManager.default.fileExists(atPath: named.path) else { return named }
+        return (1..<10_000).lazy
+            .map { root.appendingPathComponent("\(request.brandedName)-\($0)", isDirectory: true) }
+            .first { !FileManager.default.fileExists(atPath: $0.path) } ?? named
+    }
+
     /// The `mtplx forge build` argument list for `request`.
     static func buildArguments(for request: BuildRequest, recipeJSON: String, outputDir: String) -> [String] {
         var arguments: [String] = [
@@ -408,7 +430,13 @@ public struct ForgeBuilder: Sendable {
         return MTPLXCommandBuilder.pythonBytecodeSafeEnvironment(environment: environment)
     }
 
-    public func stream(_ request: BuildRequest) -> AsyncStream<ForgeEvent> {
+    /// `onWorkerExit` runs once the build process is gone. After a cancel
+    /// nobody reads the stream any more, and the worker keeps writing
+    /// until it exits: what it left on disk is final only then.
+    public func stream(
+        _ request: BuildRequest,
+        onWorkerExit: (@Sendable () -> Void)? = nil
+    ) -> AsyncStream<ForgeEvent> {
         AsyncStream<ForgeEvent>(ForgeEvent.self, bufferingPolicy: .unbounded) { continuation in
             let outputDir = URL(fileURLWithPath: request.outputDir, isDirectory: true)
             let runDir = outputDir.appendingPathComponent(request.runID, isDirectory: true)
@@ -563,6 +591,7 @@ public struct ForgeBuilder: Sendable {
                     }
                 }
                 continuation.finish()
+                onWorkerExit?()
             }
 
             continuation.onTermination = { @Sendable _ in

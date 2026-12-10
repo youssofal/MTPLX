@@ -52,8 +52,8 @@ public final class ForgeOrchestrator: ObservableObject {
     /// shows a Resume / Discard banner when this is non-empty.
     @Published public private(set) var orphanRuns: [ForgeOrphanRun] = []
 
-    /// What the last canceled build left in the model folder, for the note
-    /// on the Plan stage. Nil when it wrote nothing, and once a build starts.
+    /// What the last canceled build left on disk, for the note on the Plan
+    /// stage. Nil until a build is canceled, and once the next one starts.
     @Published public private(set) var canceledBuildLeftover: ForgeCanceledLeftover?
 
     // MARK: Init
@@ -100,6 +100,8 @@ public final class ForgeOrchestrator: ObservableObject {
     private var probeTask: Task<Void, Never>?
     private var buildTask: Task<Void, Never>?
     private var publishTask: Task<Void, Never>?
+    /// Where the current build writes its model (`ForgeBuilder.outputFolder`).
+    private var buildOutputFolder: URL?
 
     // MARK: - Step + sub-mode navigation
 
@@ -285,9 +287,16 @@ public final class ForgeOrchestrator: ObservableObject {
         )
 
         let builder = forgeBuilder
+        let outputFolder = ForgeBuilder.outputFolder(for: request)
+        buildOutputFolder = outputFolder
+        let workerExited: @Sendable () -> Void = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.weighCanceledLeftoverAgain(in: outputFolder)
+            }
+        }
         buildTask?.cancel()
         buildTask = Task { [weak self] in
-            for await event in builder.stream(request) {
+            for await event in builder.stream(request, onWorkerExit: workerExited) {
                 if Task.isCancelled { break }
                 await MainActor.run {
                     self?.handleBuildEvent(event)
@@ -301,13 +310,15 @@ public final class ForgeOrchestrator: ObservableObject {
         buildTask = nil
         isBuilding = false
         // Cancel used to drop back to the recipe and say nothing, with
-        // gigabytes of the source still in the model folder.
-        canceledBuildLeftover = ForgeCanceledLeftover.after(
-            downloadedBytes: downloadProgress?.bytesOnDisk ?? 0,
-            phasesStarted: !convertPhases.isEmpty,
-            source: state.sourceProbe?.hfRepo,
-            modelFolder: modelLibrary.primaryDirectory.path
-        )
+        // gigabytes still in the model folder.
+        if let buildOutputFolder {
+            canceledBuildLeftover = ForgeCanceledLeftover.after(
+                download: downloadProgress,
+                source: state.sourceProbe?.hfRepo,
+                modelFolder: modelLibrary.primaryDirectory.path,
+                outputFolder: buildOutputFolder
+            )
+        }
         // The unfinished run is listed, with its Discard, without waiting
         // for the tab to be opened again.
         scanForOrphanRuns()
@@ -317,6 +328,13 @@ public final class ForgeOrchestrator: ObservableObject {
         if [ForgeStep.convert, .calibrate, .verify].contains(state.step) {
             state.step = .plan
         }
+    }
+
+    /// The canceled worker wrote until it exited, so the note's size is
+    /// read again once it is gone. A later build's note is left alone.
+    private func weighCanceledLeftoverAgain(in outputFolder: URL) {
+        guard let leftover = canceledBuildLeftover, leftover.outputFolder == outputFolder.path else { return }
+        canceledBuildLeftover = leftover.weighedAgain()
     }
 
     private func handleBuildEvent(_ event: ForgeEvent) {
@@ -703,27 +721,92 @@ public final class ForgeOrchestrator: ObservableObject {
 // MARK: - ForgeCanceledLeftover
 
 public struct ForgeCanceledLeftover: Equatable, Sendable {
-    /// Bytes of the source already downloaded, as the engine counted them.
-    /// Nil for a local source, or when the size is not known.
-    public let downloadedBytes: Int64?
-    /// The model folder the files are in.
+    /// The folder the build was writing the new model to.
+    public let outputFolder: String
+    /// Disk space the unfinished model takes there. Nil when the build had
+    /// not made the folder yet.
+    public let outputBytes: Int64?
+    /// Bytes of the source this build downloaded into `modelFolder`. Nil
+    /// when it downloaded none: the source is the user's own folder, or a
+    /// copy that was on this Mac already, which a shared Hugging Face cache
+    /// may hold. The note said 113.68 GB of such a copy "stays in" the
+    /// model folder and never named the 6.9 GB the build did write.
+    public let sourceDownloadedBytes: Int64?
+    /// The model folder a downloaded source is kept in.
     public let modelFolder: String
 
-    /// What a build canceled at this point left behind; nil when it had
-    /// written nothing. A local source downloads nothing: the engine's
-    /// byte count for it is the size of the user's own folder.
+    /// What a build canceled at this point left behind.
     static func after(
-        downloadedBytes: Int64,
-        phasesStarted: Bool,
+        download: ForgeDownloadProgress?,
         source: String?,
-        modelFolder: String
-    ) -> ForgeCanceledLeftover? {
-        guard downloadedBytes > 0 || phasesStarted else { return nil }
-        let localSource = source.flatMap(MTPLXModelOption.canonicalFolderPath) != nil
+        modelFolder: String,
+        outputFolder: URL
+    ) -> ForgeCanceledLeftover {
+        let ownCopy = source.flatMap(MTPLXModelOption.canonicalFolderPath) != nil
+            || download?.isCopyAlreadyOnDisk == true
+        let downloaded = download?.bytesOnDisk ?? 0
         return ForgeCanceledLeftover(
-            downloadedBytes: localSource || downloadedBytes <= 0 ? nil : downloadedBytes,
+            outputFolder: outputFolder.path,
+            outputBytes: allocatedBytes(in: outputFolder),
+            sourceDownloadedBytes: ownCopy || downloaded <= 0 ? nil : downloaded,
             modelFolder: modelFolder
         )
+    }
+
+    /// The same note with the unfinished model's size read from disk again.
+    func weighedAgain() -> ForgeCanceledLeftover {
+        ForgeCanceledLeftover(
+            outputFolder: outputFolder,
+            outputBytes: Self.allocatedBytes(in: URL(fileURLWithPath: outputFolder, isDirectory: true)),
+            sourceDownloadedBytes: sourceDownloadedBytes,
+            modelFolder: modelFolder
+        )
+    }
+
+    /// What the build left and where, for the note on the Plan stage.
+    public var detail: String {
+        func size(_ bytes: Int64) -> String {
+            ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        }
+        func shown(_ folder: String) -> String {
+            (folder as NSString).abbreviatingWithTildeInPath
+        }
+        var lines: [String] = []
+        if let outputBytes {
+            lines.append(tr(
+                "The unfinished model, %@, is in %@. Delete that folder if you no longer want it.",
+                size(outputBytes), shown(outputFolder)
+            ))
+        }
+        if let sourceDownloadedBytes {
+            lines.append(tr(
+                "%@ already downloaded stays in %@, so the next build reuses it. Delete it there if you no longer want it.",
+                size(sourceDownloadedBytes), shown(modelFolder)
+            ))
+        }
+        return lines.isEmpty ? tr("It left no model files on this Mac.") : lines.joined(separator: "\n")
+    }
+
+    /// Disk space the files under `folder` take; nil when there is no such
+    /// folder. Allocated space, not length: the n-gram table is created at
+    /// its full length and filled in, so a canceled one reads tens of GB
+    /// long with a few GB on disk.
+    static func allocatedBytes(in folder: URL) -> Int64? {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else { return nil }
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .totalFileAllocatedSizeKey]
+        guard let files = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: Array(keys)) else {
+            return 0
+        }
+        var total: Int64 = 0
+        for case let file as URL in files {
+            let values = try? file.resourceValues(forKeys: keys)
+            if values?.isRegularFile == true {
+                total += Int64(values?.totalFileAllocatedSize ?? 0)
+            }
+        }
+        return total
     }
 }
 

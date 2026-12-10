@@ -2064,6 +2064,7 @@
 "Starting…" = "Memulai…";
 "Build canceled" = "Build dibatalkan";
 "%@ already downloaded stays in %@, so the next build reuses it. Delete it there if you no longer want it." = "%1$@ yang sudah diunduh tetap berada di %2$@, sehingga build berikutnya memakainya lagi. Hapus di sana jika Anda tidak lagi memerlukannya.";
-"Files the build already wrote stay in %@. Delete them there if you no longer want them." = "File yang sudah ditulis build tetap berada di %@. Hapus di sana jika Anda tidak lagi memerlukannya.";
+"The unfinished model, %@, is in %@. Delete that folder if you no longer want it." = "Model yang belum selesai (%1$@) berada di %2$@. Hapus folder itu jika Anda tidak lagi memerlukannya.";
+"It left no model files on this Mac." = "Build tidak meninggalkan file model di Mac ini.";
 "This folder has no config.json, so it is not a model folder." = "Folder ini tidak memiliki config.json, jadi bukan folder model.";
 "Paste a Hugging Face link, or the path of a model folder on this Mac. It is checked before anything downloads." = "Tempel tautan Hugging Face atau path folder model di Mac ini. Diperiksa sebelum ada yang diunduh.";

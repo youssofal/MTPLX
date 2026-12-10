@@ -296,18 +296,11 @@ struct PlanStage: View {
     @ViewBuilder
     private var canceledBuildRow: some View {
         if let leftover = orchestrator.canceledBuildLeftover {
-            let folder = (leftover.modelFolder as NSString).abbreviatingWithTildeInPath
             bannerCard(
                 icon: "internaldrive",
                 tint: Brand.typeSecondary,
                 headline: tr("Build canceled"),
-                detail: leftover.downloadedBytes.map {
-                    tr(
-                        "%@ already downloaded stays in %@, so the next build reuses it. Delete it there if you no longer want it.",
-                        ByteCountFormatter.string(fromByteCount: $0, countStyle: .file),
-                        folder
-                    )
-                } ?? tr("Files the build already wrote stay in %@. Delete them there if you no longer want them.", folder)
+                detail: leftover.detail
             )
         }
     }
