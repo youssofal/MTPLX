@@ -1950,6 +1950,46 @@ def _local_matches_remote_index(
         return True
 
 
+@contextlib.contextmanager
+def _set_aside_republished_same_size_files(
+    destination: Path,
+    marker: dict[str, Any] | None,
+    remote_files: dict[str, dict[str, Any]] | None,
+) -> Iterator[None]:
+    """Move size-identical files the remote re-published out of the download's way.
+
+    The download skips an existing file whose size equals the remote size, so a
+    changed file of the same size would keep its old bytes while the marker
+    records the new commit. The set-aside copies are put back if the download
+    fails and dropped once it succeeded.
+    """
+
+    from mtplx.model_updates import STALE_SUFFIX, _diff_against_remote, _restore_stale_copies
+
+    staged: list[tuple[Path, Path]] = []
+    local_files = (marker or {}).get("files")
+    if remote_files and isinstance(local_files, dict) and destination.exists():
+        _, changed = _diff_against_remote(marker, remote_files)
+        for name in changed:
+            target = _safe_destination_for_repo_file(destination, RepoFile(path=name, size_bytes=None))
+            local_entry = local_files.get(name)
+            if (
+                target.is_file()
+                and isinstance(local_entry, dict)
+                and local_entry.get("size") == remote_files[name].get("size")
+            ):
+                aside = target.with_name(target.name + STALE_SUFFIX)
+                os.replace(target, aside)
+                staged.append((target, aside))
+    try:
+        yield
+    except BaseException:
+        _restore_stale_copies(staged)
+        raise
+    for _original, aside in staged:
+        aside.unlink(missing_ok=True)
+
+
 def pull_model(
     model_ref: str,
     *,
@@ -2165,7 +2205,9 @@ def pull_model(
             if progress_callback is not None
             else contextlib.nullcontext()
         )
-        with progress_suppression:
+        with progress_suppression, _set_aside_republished_same_size_files(
+            destination, marker, remote_files
+        ):
             if progress_callback is not None or selected_backend == "aria2":
                 resolved, total_bytes_from_download = _download_snapshot_with_structured_progress(
                     repo_id=repo_id,

@@ -1855,3 +1855,35 @@ def test_resolve_model_path_survives_a_hub_lookup_that_raises(
 
     monkeypatch.setattr(huggingface_hub, "snapshot_download", explode)
     assert resolve_model_path("mtplx/example", cache_dir=tmp_path) == private
+
+
+def test_pull_replaces_a_republished_same_size_file(tmp_path, monkeypatch):
+    from mtplx import hf_loader, model_updates
+
+    mtp, old, new = "mtp.safetensors", b"old-head-0123", b"new-head-4567"
+    base = _remote_pack(b"trunk-weights")
+    pack = tmp_path / "mtplx--example"
+    pack.mkdir()
+    for name, data in base.items():
+        (pack / name).write_bytes(data)
+    (pack / mtp).write_bytes(old)
+    files = {name: {"size": len(data), "blob_id": f"blob-{name}"} for name, data in base.items()}
+    files[mtp] = {"size": len(old), "blob_id": "blob-mtp-old"}
+    (pack / hf_loader.SOURCE_MARKER_FILE).write_text(
+        json.dumps({"repo_id": "mtplx/example", "revision": None, "resolved_sha": "commit-old", "files": files}),
+        encoding="utf-8",
+    )
+    remote = {**base, mtp: new}
+    blob_ids = {name: f"blob-{name}" for name in remote}
+    blob_ids[mtp] = "blob-mtp-new"
+    _install_fake_hub(monkeypatch, remote, blob_ids=blob_ids)
+    snapshot = ("commit-new", {n: {"size": len(d), "blob_id": blob_ids[n]} for n, d in remote.items()})
+    monkeypatch.setattr(hf_loader, "_query_repo_snapshot", lambda *_a, **_k: snapshot)
+    monkeypatch.setattr(model_updates, "_query_repo_snapshot", lambda *_a, **_k: snapshot)
+
+    hf_loader.pull_model("mtplx/example", cache_dir=tmp_path, progress_callback=lambda _e: None, progress_interval_s=0)
+
+    marker = json.loads((pack / hf_loader.SOURCE_MARKER_FILE).read_text())
+    assert marker["files"][mtp]["blob_id"] == "blob-mtp-new"
+    assert (pack / mtp).read_bytes() == new
+    assert not list(pack.glob("*.stale"))
