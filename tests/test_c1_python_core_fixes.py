@@ -897,3 +897,68 @@ def test_c1_5_concurrency_gate_protects_main_dflash2_from_background_aux(
     assert gate.active_v3 == 1
     gate.leave_v3()
     assert gate.active_v3 == 0
+
+
+def test_c1_2_verify_kernels_and_nax_verify_omit_explicit_contiguous() -> None:
+    """verify_kernels.py and nax_verify.py must not emit explicit mx.contiguous()
+    calls before custom Metal kernels (causes ReplaySite signature_unstable on
+    recycled Metal buffers with >16 KiB trailing slack)."""
+    for rel in ("mtplx/verify_kernels.py", "mtplx/nax_verify.py"):
+        src = (Path(__file__).resolve().parents[1] / rel).read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        contiguous_calls: list[int] = []
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "contiguous"
+            ):
+                contiguous_calls.append(node.lineno)
+        assert contiguous_calls == [], f"{rel} still has mx.contiguous at lines {contiguous_calls}"
+
+
+def test_c1_3_dense_verify_cut_admits_exact_draft_and_post_head_bind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dense QWEN3_5 verify_cut admission must include exact_draft_step &
+    exact_proposal_chain, and bind_after_head_install must bind after the MTP
+    head attaches on hybrid runtimes."""
+    from mtplx.kernels import verify_cut
+
+    src = inspect.getsource(verify_cut.install_hybrid)
+    assert '"exact_draft_step"' in src
+    assert '"exact_proposal_chain"' in src
+
+    prog_src = inspect.getsource(draft_step.program)
+    assert "_mtplx_dense_mlp" in prog_src
+
+    # bind() before text.mtp attaches must not prematurely decline;
+    # bind_after_head_install() binds once text.mtp is attached.
+    installed_calls: list[Any] = []
+    monkeypatch.setattr(draft_step, "install", lambda rt, proofs: (
+        installed_calls.append((rt, proofs)),
+        setattr(rt, "_mtplx_exact_draft", "bound_step"),
+    ))
+    monkeypatch.setattr(launch_cuts, "serves", lambda name: name == draft_step.CUT)
+
+    text_without_mtp = SimpleNamespace()
+    rt = SimpleNamespace(
+        mtp_enabled=True,
+        dense_verify_default=True,
+        routed_moe_lane=False,
+        model=SimpleNamespace(language_model=text_without_mtp),
+        kernel_proofs=SimpleNamespace(),
+    )
+    hybrid = SimpleNamespace(runtime=rt, text=text_without_mtp, proofs=rt.kernel_proofs)
+    draft_step.bind(hybrid)
+    assert installed_calls == []
+    assert getattr(rt, "_mtplx_exact_draft", None) is None
+
+    # Now attach MTP head and run post-head binding.
+    text_without_mtp.mtp = SimpleNamespace(layers=[SimpleNamespace()])
+    assert draft_step.bind_after_head_install(rt) is True
+    assert len(installed_calls) == 1
+    assert getattr(rt, "_mtplx_exact_draft", None) == "bound_step"
+    # Idempotent once bound.
+    assert draft_step.bind_after_head_install(rt) is True
+    assert len(installed_calls) == 1

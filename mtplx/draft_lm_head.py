@@ -477,13 +477,17 @@ def _install_draft_lm_head(rt: Any, *, bits: int, group_size: int, mode: str) ->
                 text, default_vocab=vocabulary, source_head=source, packing=(bits, group_size, mode)
             )
             if compact["installed"]:
-                return {
+                report = {
                     "source": "tied_embedding" if tied else "lm_head",
                     "original": _embedding_report(target),
                     "draft_only": _embedding_report(text._mtplx_frspec_draft_head.head),
                     "reused_existing_quantization": False,
                     "frspec": compact,
                 }
+                from .kernels import draft_step as _draft_step
+
+                _draft_step.bind_after_head_install(rt)
+                return report
             from .backends import fences
 
             fences.count_decline(fences.DRAFT_VOCABULARY.name, str(compact["reason"]))
@@ -613,6 +617,9 @@ def _install_draft_lm_head(rt: Any, *, bits: int, group_size: int, mode: str) ->
             file=sys.stderr,
             flush=True,
         )
+    from .kernels import draft_step as _draft_step
+
+    _draft_step.bind_after_head_install(rt)
     return report
 
 

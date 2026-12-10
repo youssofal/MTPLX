@@ -874,9 +874,9 @@ def nax_qmm_m6(
     N = int(w_q.shape[0])
     if M < 6:
         pad = mx.zeros((6 - M, K), dtype=x2.dtype)
-        x6 = mx.contiguous(mx.concatenate([x2, pad], axis=0))
+        x6 = mx.concatenate([x2, pad], axis=0)
     else:
-        x6 = mx.contiguous(x2)
+        x6 = x2
     kernel = _build_kernel_m6_ksplit_np(group_size, x2.dtype, k_parts=2)
     (y,) = kernel(
         inputs=[x6, w_q, scales, biases, K, N],
@@ -962,9 +962,9 @@ def nax_qmm_m16(
     N = int(w_q.shape[0])
     if M < 16:
         pad = mx.zeros((16 - M, K), dtype=x2.dtype)
-        x16 = mx.contiguous(mx.concatenate([x2, pad], axis=0))
+        x16 = mx.concatenate([x2, pad], axis=0)
     else:
-        x16 = mx.contiguous(x2)
+        x16 = x2
     if m16_pipelined_enabled() and m16_pipelined_eligible(
         16, K, N, 4, group_size, x2.dtype
     ):
@@ -998,9 +998,9 @@ def nax_qmm_m32(
     N = int(w_q.shape[0])
     if M < 32:
         pad = mx.zeros((32 - M, K), dtype=x2.dtype)
-        x32 = mx.contiguous(mx.concatenate([x2, pad], axis=0))
+        x32 = mx.concatenate([x2, pad], axis=0)
     else:
-        x32 = mx.contiguous(x2)
+        x32 = x2
     kernel = _build_kernel_m16_nax_pipelined(K, group_size, x2.dtype, row_tiles=2)
     (y,) = kernel(
         inputs=[x32, w_q, scales, biases, N],
@@ -1444,7 +1444,7 @@ def nax_qmm_m4(
         grid = (32, N // 4, 1)
         tg = (32, 1, 1)
     (y,) = kernel(
-        inputs=[mx.contiguous(x2), w_q, scales, biases, K, N],
+        inputs=[x2, w_q, scales, biases, K, N],
         template=[("T", x2.dtype)],
         grid=grid,
         threadgroup=tg,

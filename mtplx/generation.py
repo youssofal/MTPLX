@@ -23646,9 +23646,19 @@ def generate_mtpk(
             # writes_wait). Same arrays; otherwise one evaluation, as before.
             _chain_wait_in_place = _qwen4_sampled_chain.writes_wait(mtp_cache)
             _chain_prev: tuple[mx.array, ...] = ()
+            _greedy_exact_step_native_calls = 0
+
+            def _greedy_draft_site_native_calls() -> int:
+                _ds = getattr(rt, "_mtplx_native_draft_site", None)
+                if _ds is None:
+                    return 0
+                _cnt = getattr(_ds, "counters", None)
+                return int(_cnt.get("native_calls", 0)) if isinstance(_cnt, Mapping) else 0
+
             for _chain_depth in range(cycle_depth):
                 _chain_offset = mtp_position_offset_for_cache(mtp_cache)
                 _chain_offsets.append(_chain_offset)
+                _gstep_native_before = _greedy_draft_site_native_calls()
                 _chain_logits, _chain_hidden_next = rt.draft_mtp(
                     _chain_hidden,
                     _chain_tok,
@@ -23658,6 +23668,8 @@ def generate_mtpk(
                     mtp_depth=_chain_depth + 1,
                     position_offset=_chain_offset,
                 )
+                if _greedy_draft_site_native_calls() > _gstep_native_before:
+                    _greedy_exact_step_native_calls += 1
                 if _draft_k20_prescatter_plan is not None:
                     # MTPLX_QWEN4_DRAFT_K20_PRESCATTER on the greedy chain:
                     # the same argmax (and the same traced confidence) taken
@@ -23746,9 +23758,14 @@ def generate_mtpk(
             next_token = _chain_tokens[-1]
             _greedy_chain_used = True
             _draft_total_rounds += 1
-            _request_decline_counters[
-                "vocab_guard_full" if _vocab_guard_applied_full else "greedy_chain_eager"
-            ] += 1
+            if cycle_depth > 0 and _greedy_exact_step_native_calls >= cycle_depth:
+                _draft_native_rounds += 1
+            elif _greedy_exact_step_native_calls > 0:
+                _request_decline_counters["exact_draft_step_non_native"] += 1
+            else:
+                _request_decline_counters[
+                    "vocab_guard_full" if _vocab_guard_applied_full else "greedy_chain_eager"
+                ] += 1
         if (
             not used_device_core
             and not _greedy_chain_used

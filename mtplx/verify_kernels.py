@@ -234,9 +234,15 @@ def _run(m: int, x2: mx.array, w_q: mx.array, scales: mx.array, biases: mx.array
     N = int(w_q.shape[0])
     if M < m:
         pad = mx.zeros((m - M, K), dtype=x2.dtype)
-        xm = mx.contiguous(mx.concatenate([x2, pad], axis=0))
+        xm = mx.concatenate([x2, pad], axis=0)
     else:
-        xm = mx.contiguous(x2)
+        # Avoid explicit mx.contiguous(): MLX emits a spurious g1_copy on
+        # already row-contiguous arrays when a recycled Metal buffer has
+        # >16 KiB trailing slack, causing ReplaySite signature_unstable.
+        # Both _build_msg_kernel and _build_ksplit_kernel use metal_kernel's
+        # default ensure_row_contiguous=True, which handles strided BF16/FP16
+        # views safely.
+        xm = x2
     kernel = _build_msg_kernel(m, bits, group_size, x2.dtype, nsg)
     cols = 4 * nsg
     (y,) = kernel(
@@ -545,9 +551,15 @@ def _run_ksplit(
     N = int(w_q.shape[0])
     if M < m:
         pad = mx.zeros((m - M, K), dtype=x2.dtype)
-        xm = mx.contiguous(mx.concatenate([x2, pad], axis=0))
+        xm = mx.concatenate([x2, pad], axis=0)
     else:
-        xm = mx.contiguous(x2)
+        # Avoid explicit mx.contiguous(): MLX emits a spurious g1_copy on
+        # already row-contiguous arrays when a recycled Metal buffer has
+        # >16 KiB trailing slack, causing ReplaySite signature_unstable.
+        # Both _build_msg_kernel and _build_ksplit_kernel use metal_kernel's
+        # default ensure_row_contiguous=True, which handles strided BF16/FP16
+        # views safely.
+        xm = x2
     k_parts = 2 if N >= 4096 else 4
     kernel = _build_ksplit_kernel(
         m, bits, group_size, x2.dtype, k_parts=k_parts, dual=dual,

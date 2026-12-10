@@ -39,7 +39,12 @@ def install_hybrid(runtime, config, path, *, proofs=None):
         if getattr(runtime, "dense_verify_default", False):
             # Only the dense stream's verified defaults apply. Other hybrid cuts
             # can be qualified explicitly without changing the served defaults.
-            admitted = {"recurrent_projections", "dense_recurrent_rows"}
+            admitted = {
+                "recurrent_projections",
+                "dense_recurrent_rows",
+                "exact_draft_step",
+                "exact_proposal_chain",
+            }
             installers = {name: fn for name, fn in installers.items()
                           if name != "recurrent_rows" and (name in admitted or launch_cuts.named(name))}
         else:

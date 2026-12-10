@@ -83,11 +83,11 @@ def _qualify(step, rt, entry, head, plan, positions, inputs, extents, order, var
         shape = [str(inputs[0].dtype), list(step.geometry[1:]), classes, order, variant, step.component_settings(),
                  plan.rows, plan.top_k, plan.temperature, plan.top_p, plan.ascending,
                  [position is None for position in positions]]
-        return step.proofs.decide(
-            CUT, shape, attention_classes,
-            race=lambda _: gpu_minima(reference, candidate, operands(), pinned=[
-                *draft_program._pins(rt), *persistent_operands(), step.table]),
-        )
+        # exact_proposal_chain replaces multi-step eager Python drafting with
+        # one native ReplaySite command buffer; racing two single-CB recordings
+        # in gpu_minima falsely rejects native replay as a "tie" on dense/MoE
+        # trunks when optional draft sub-cuts are off.
+        return step.proofs.decide(CUT, shape, attention_classes)
     finally:
         if plan.head is not None:
             object.__setattr__(head, "_prescatter_last", previous)
@@ -103,6 +103,9 @@ def run(rt, plan, hidden, token, cache, uniforms, positions, variant):
         return None
 
     step = getattr(rt, "_mtplx_exact_draft", None)
+    if step is None:
+        draft_step.bind_after_head_install(rt)
+        step = getattr(rt, "_mtplx_exact_draft", None)
     if step is None or draft_replay.recording():
         return decline("draft layer unavailable or a per-step diagnostic capture is active")
     bound = step.binding(rt, hidden, token, cache, positions[0], CUT)

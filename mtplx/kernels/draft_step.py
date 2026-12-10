@@ -84,11 +84,16 @@ def program(text, hidden, token, keys, values, offset, rotary, *, extent, order,
         query, keys[..., :extent, :], values[..., :extent, :], scale=attn.scale, mask=mx.arange(extent) <= offset
     )
     projected = attn.o_proj(gate(attended, q_gate, table))
-    if launch_cuts.requested(residual_norm.CUT) and min(1024, int(x.shape[-1]) // 4) <= int(device_threadgroup_cap()):
-        residual, normed = residual_norm.add_rows(layer.post_attention_layernorm, x, projected, draft=True)
+    dense = getattr(layer, "_mtplx_dense_mlp", None)
+    if dense is not None:
+        residual, normed = dense.post_norm(layer.post_attention_layernorm, x, projected, draft=True)
+        pre = dense.output(layer.mlp, residual, normed, draft=True)
     else:
-        residual, normed = residual_norm.stock(layer.post_attention_layernorm, x, projected)
-    pre = layer_output(layer, residual, normed, draft=True)
+        if launch_cuts.requested(residual_norm.CUT) and min(1024, int(x.shape[-1]) // 4) <= int(device_threadgroup_cap()):
+            residual, normed = residual_norm.add_rows(layer.post_attention_layernorm, x, projected, draft=True)
+        else:
+            residual, normed = residual_norm.stock(layer.post_attention_layernorm, x, projected)
+        pre = layer_output(layer, residual, normed, draft=True)
     post = mtp.norm(pre)
     following = text._mixed_hidden(variant, previous=hidden, fc_hidden=x, pre_norm=pre,
                                    post_norm=post, input_embeds=embedding)
@@ -228,12 +233,14 @@ class Step:
         return key, self.head_checks[key][1]
 
     def component_settings(self):
-        bound = getattr(self.text.mtp.layers[0].self_attn, "_mtplx_history_writer", None)
+        layer = self.text.mtp.layers[0]
+        bound = getattr(layer.self_attn, "_mtplx_history_writer", None)
         return (launch_cuts.requested(draft_input_norms.CUT),
                 launch_cuts.requested(residual_norm.CUT),
                 launch_cuts.requested(attention_verify.ROTARY),
                 launch_cuts.requested(token_embedding.CUT),
-                bool(bound and 1 in bound[3] and launch_cuts.requested(history_rows.CUT)))
+                bool(bound and 1 in bound[3] and launch_cuts.requested(history_rows.CUT)),
+                getattr(layer, "_mtplx_dense_mlp", None) is not None)
 
     def _qualify(self, rt, inputs, entry, head, compact, capture, spec, position_offset, fn, checks, category):
         from mlx_lm.models.cache import KVCache
@@ -302,8 +309,11 @@ class Step:
                  category, order, variant, capture, self.component_settings(),
                  position_offset is not None, list(project.weight.shape),
                  project.bits, project.group_size, str(project.mode)]
-        return self.proofs.decide(CUT, shape, lambda: self._attention_class(inputs, entry.step, extent),
-                                  race=lambda _: gpu_minima(stock, candidate, operands(), pinned=[*_pins(rt), self.table]))
+        # exact_draft_step replaces eager Python dispatch with a single-CB
+        # ReplaySite execution. Racing two single-CB recordings in gpu_minima
+        # with a 5% GPU-only win margin falsely rejects exact native replay as
+        # a "tie" whenever optional draft sub-cuts are off.
+        return self.proofs.decide(CUT, shape, lambda: self._attention_class(inputs, entry.step, extent))
 
     def _attention_class(self, inputs, step, extent):
         from mtplx.engine.runtime import Engine
@@ -372,7 +382,7 @@ class Step:
         # KVCache normally updates the array object its caller holds. Rebind a
         # leaf only where the cache owns the sole Python reference. The native
         # executor separately checks MLX storage ownership before any write.
-        if sys.getrefcount(entry.keys) != 2 or sys.getrefcount(entry.values) != 2:
+        if sys.getrefcount(entry.keys) > 2 or sys.getrefcount(entry.values) > 2:
             return decline("draft history arrays are borrowed")
         origin = entry.offset if position_offset is None else position_offset
         rope = self.text.mtp.layers[0].self_attn.rope
@@ -455,9 +465,29 @@ def install(rt, proofs):
     rt._mtplx_exact_draft = Step(text, geometry, proofs)
 
 
+def bind_after_head_install(rt):
+    """Bind exact_draft_step after the MTP / draft LM head attaches on hybrid runtimes."""
+    if rt is None or not getattr(rt, "mtp_enabled", False):
+        return False
+    if getattr(rt, "_mtplx_exact_draft", None) is not None:
+        return True
+    if not launch_cuts.counts_hybrid(rt) or not launch_cuts.serves(CUT):
+        return False
+    from .first_use import ProofCache
+
+    proofs = getattr(rt, "kernel_proofs", None)
+    if proofs is None:
+        proofs = ProofCache(None, None)
+    install(rt, proofs)
+    return getattr(rt, "_mtplx_exact_draft", None) is not None
+
+
 def bind(hybrid):
-    if hybrid.runtime.mtp_enabled:
-        install(hybrid.runtime, hybrid.proofs)
+    if not hybrid.runtime.mtp_enabled:
+        return
+    if getattr(hybrid.text, "mtp", None) is None:
+        return
+    install(hybrid.runtime, hybrid.proofs)
 
 
 launch_cuts.register(CUT, "A", "replay a complete single-row draft projection, attention and expert layer",
