@@ -3238,14 +3238,15 @@ def test_tune_default_dry_run_is_not_legacy_models_path(monkeypatch, tmp_path, c
     code = main(["tune", "--dry-run", "--json", "--cache-dir", str(tmp_path / "cache")])
 
     payload = json.loads(capsys.readouterr().out)
-    assert code == 0
-    assert payload["model"] == "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality"
-    first_command = payload["candidates"][0]["command"]
-    assert "--model" in first_command
-    assert first_command[first_command.index("--model") + 1] == payload["model"]
-    assert first_command[first_command.index("--model") + 1] != (
-        "models/Qwen3.6-27B-MTPLX-Optimized-Speed"
-    )
+    # The big-Mac default is Qwen 4, which drafts adaptively and has no static depth to tune: the
+    # default run names that pack and says so, and never falls back to sweeping a legacy models/ path.
+    assert code == 2
+    assert payload["error"] == "unsupported_tune_model"
+    assert payload["model_family"] == "qwen4_moe"
+    assert str(payload["model"]).endswith("Qwen4-35B-A3B-MTPLX-Optimized-Quality")
+    assert not str(payload["model"]).startswith("models/")
+    assert "adaptive speculation" in payload["detail"]
+    assert "candidates" not in payload
 
 
 def test_quickstart_short_reply_reports_decode_tps():

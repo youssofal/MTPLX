@@ -316,7 +316,12 @@ def test_init_dry_run_without_mlx_does_not_write_config(tmp_path: Path) -> None:
     assert payload["status"] == "ready_for_init"
     assert payload["dry_run"] is True
     assert payload["wrote_config"] is False
-    assert payload["model"] == "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed"
+    # init picks the default for the Mac it runs on (a 7 GB runner gets the 4B, a 64 GB M5 gets Qwen 4),
+    # so the expected model is asked of the same resolver rather than pinned to one machine's answer.
+    from mtplx.cli import _selected_default_model_ref_for_config
+    from mtplx.default_models import select_default_model
+
+    assert payload["model"] == _selected_default_model_ref_for_config(select_default_model())
     assert payload["model_dir"] == str(model_dir)
     assert payload["profile"]["name"] == "auto"
     assert payload["hardware"]["system"]

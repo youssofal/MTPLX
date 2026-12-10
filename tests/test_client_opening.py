@@ -257,10 +257,24 @@ def test_opencode_opens_its_app_or_its_terminal_ui(monkeypatch, tmp_path):
 
     monkeypatch.setattr(co.sys, "platform", "darwin")
     monkeypatch.setattr(co, "installed_terminals", lambda search_dirs=None: list(co.FIXTURE_TERMINALS))
-    monkeypatch.setattr(opencode, "launch_opencode_app", lambda: {"ok": True, "app": "OpenCode"})
+    launched = []
+    monkeypatch.setattr(
+        opencode,
+        "launch_opencode_app",
+        lambda *, model_id=None: launched.append(model_id) or {"ok": True, "app": "OpenCode"},
+    )
     choice = {"opencode": None}
     monkeypatch.setattr(co, "saved_choice", lambda client, config=None: choice.get(client))
     assert opencode.open_opencode("m")["opened"] == "OpenCode Desktop"
+    assert launched == ["m"]
+    # The terminal path first points OpenCode's remembered MTPLX model at the served one. That rewrites
+    # OpenCode's own stores, so the test records the request and never touches the ones on this Mac.
+    reconciled = []
+    monkeypatch.setattr(
+        opencode,
+        "reconcile_opencode_desktop_model",
+        lambda model_id, **kwargs: reconciled.append((model_id, kwargs)) or {"status": "ok"},
+    )
     calls = []
     monkeypatch.setattr(
         co.subprocess,
@@ -275,6 +289,7 @@ def test_opencode_opens_its_app_or_its_terminal_ui(monkeypatch, tmp_path):
     script = Path(calls[-1][3]).read_text()
     assert script.endswith("exec opencode --model mtplx/mtplx-qwen38-27b-optimized-speed\n")
     assert "command -v opencode" in script
+    assert reconciled == [("mtplx-qwen38-27b-optimized-speed", {"include_drafts_sqlite": False})]
 
 
 def test_claude_code_opens_mtplxs_claude_app_copy_only_when_picked(monkeypatch, capsys):

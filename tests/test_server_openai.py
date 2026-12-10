@@ -7570,6 +7570,9 @@ def test_streaming_unclosed_tool_call_errors_instead_of_hidden_runaway(monkeypat
 def test_streaming_long_content_first_write_survives_hidden_tool_guard(monkeypatch):
     # Armed, so the known-parameter stand-down is what this exercises.
     monkeypatch.setenv("MTPLX_STREAM_HIDDEN_TOOL_GUARD", "on")
+    # The fake hands over its ~1,030 tokens in one burst, faster than any reader drains them. The stream
+    # queue's 1,024-item cap is a different guard with its own tests, so it is lifted here.
+    monkeypatch.setenv("MTPLX_SSE_QUEUE_MAXSIZE", "0")
     state = _fake_state()
     state.runtime.tokenizer = CaptureTokenizer()
     state.args.stream_interval = 1
