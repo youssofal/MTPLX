@@ -44,9 +44,12 @@ TENSOR_UNIT_GPU = "tensor_unit_gpu"
 # RAM, clamped by MTPLX_MEMORY_BUDGET). Keeps single-die / <= 128 GiB Macs at
 # the 4,096-row wide prefill chunk.
 DUAL_DIE_HIGH_RAM_GPU = "dual_die_high_ram_gpu"
+DUAL_DIE_ULTRA_512G_GPU = "dual_die_ultra_512g_gpu"
 DUAL_DIE_PREFILL_MIN_GPU_CORES = 65
 DUAL_DIE_PREFILL_MIN_RAM_BYTES = 192 * 1024**3
+DUAL_DIE_ULTRA_512G_MIN_RAM_BYTES = 384 * 1024**3
 DUAL_DIE_PREFILL_WIDE_CHUNK = 8192
+DUAL_DIE_ULTRA_512G_PREFILL_WIDE_CHUNK = 16384
 
 
 def is_dual_die_high_ram_host(
@@ -59,6 +62,19 @@ def is_dual_die_high_ram_host(
     return (
         int(gpu_cores) >= DUAL_DIE_PREFILL_MIN_GPU_CORES
         and int(total_ram_bytes) >= DUAL_DIE_PREFILL_MIN_RAM_BYTES
+    )
+
+
+def is_dual_die_ultra_512g_host(
+    *, gpu_cores: int | None, total_ram_bytes: int | None
+) -> bool:
+    """True when host has >= 65 GPU cores and >= 384 GiB effective RAM."""
+
+    if gpu_cores is None or total_ram_bytes is None:
+        return False
+    return (
+        int(gpu_cores) >= DUAL_DIE_PREFILL_MIN_GPU_CORES
+        and int(total_ram_bytes) >= DUAL_DIE_ULTRA_512G_MIN_RAM_BYTES
     )
 
 # Sources that satisfy "this family has its own receipt or says it has none".
@@ -892,6 +908,13 @@ def fast_lane_env_stamp(
         # launches, -1.34 ms at 4K) with identical sparse semantics.
         stamp["MTPLX_QSA_GATHER_MIN_CONTEXT"] = "2048"
         if (
+            DUAL_DIE_ULTRA_512G_GPU in have
+            and "MTPLX_QWEN4_PREFILL_WIDE_CHUNK" in stamp
+        ):
+            # Dual-die 512 GB M5 Ultra (>= 65 cores, >= 384 GiB): promotes wide
+            # prefill top rung to 16384; step-down rungs retain [16384, 8192, 4096, 2048].
+            stamp["MTPLX_QWEN4_PREFILL_WIDE_CHUNK"] = str(DUAL_DIE_ULTRA_512G_PREFILL_WIDE_CHUNK)
+        elif (
             DUAL_DIE_HIGH_RAM_GPU in have
             and "MTPLX_QWEN4_PREFILL_WIDE_CHUNK" in stamp
         ):

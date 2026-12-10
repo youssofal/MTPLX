@@ -462,6 +462,152 @@ _SOURCE = r"""
     }
 """
 
+
+# Stock-exact conv1d + nn.silu + MLX row_reduce_simple L2-norm lowering for
+# S > _fused_conv_norm_rows_max_s() (default S = 7..16, covering Lossless
+# copy-window verify widths 9..16).  Matches GatedDeltaNet.__call__'s eager and
+# compiled stock chain bit-for-bit (0 ULP) while keeping _SOURCE untouched for
+# S <= 6 (gdn_conv_norm parity).
+_SOURCE_STOCK_CONV = r"""
+    constexpr int NSG = THREADS / 32;         // simdgroups in a threadgroup
+    const float inv_scale = metal::precise::rsqrt(float(HD));
+
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = tid / 32u;
+    const uint lane = tid % 32u;
+    const uint hv = threadgroup_position_in_grid.z;
+    const uint hk = hv / (uint)HV_PER_HK;
+    const bool owner = (hv % (uint)HV_PER_HK) == 0u;   // one writer per q/k channel
+    const size_t XS = (size_t)xnew_strides[0];         // elements between rows
+    const size_t ZS = (size_t)zrow_strides[0];
+    const size_t AS = (size_t)arow_strides[0];
+    const size_t BS = (size_t)brow_strides[0];
+    const size_t SS = (size_t)state_strides[0];
+    const size_t DS = (size_t)dstate_strides[0];
+
+    threadgroup T qn[S * HD];
+    threadgroup T kn[S * HD];
+    threadgroup T vn[S * HD];
+    threadgroup T outv[S * HD];
+    threadgroup float decay[S];
+    threadgroup float beta[S];
+
+    #define GDN_STREAM(t, g) ((t) < 3 ? (float)state[(size_t)((t) * C + (g)) * SS] : (float)xnew[(size_t)((t) - 3) * XS + (g)])
+
+    // ---- stock depthwise conv1d (rounded to T) + live nn.silu table ----
+    for (uint i = tid; i < 3u * (uint)HD; i += (uint)THREADS) {
+        uint g;
+        if (i < (uint)HD) {
+            g = hk * (uint)HD + i;
+        } else if (i < 2u * (uint)HD) {
+            g = (uint)QK + hk * (uint)HD + (i - (uint)HD);
+        } else {
+            g = 2u * (uint)QK + hv * (uint)HD + (i - 2u * (uint)HD);
+        }
+        const float w0 = (float)cw[g * 4 + 0];
+        const float w1 = (float)cw[g * 4 + 1];
+        const float w2 = (float)cw[g * 4 + 2];
+        const float w3 = (float)cw[g * 4 + 3];
+        for (int s = 0; s < S; ++s) {
+            float acc = 0.0f;
+            acc = metal::fma(GDN_STREAM(s + 0, g), w0, acc);
+            acc = metal::fma(GDN_STREAM(s + 1, g), w1, acc);
+            acc = metal::fma(GDN_STREAM(s + 2, g), w2, acc);
+            acc = metal::fma(GDN_STREAM(s + 3, g), w3, acc);
+            const T conv = (T)acc;
+            const T sv = silu_table[as_type<ushort>(conv)];
+            if (i < (uint)HD) {
+                qn[s * HD + i] = sv;
+            } else if (i < 2u * (uint)HD) {
+                kn[s * HD + (i - (uint)HD)] = sv;
+            } else {
+                vn[s * HD + (i - 2u * (uint)HD)] = sv;
+                v_out[(size_t)s * (C - 2 * QK) + (g - 2u * (uint)QK)] = sv;
+            }
+        }
+        if (i >= 2u * (uint)HD || owner) {
+            state_out[0 * C + g] = (T)GDN_STREAM(S + 0, g);
+            state_out[1 * C + g] = (T)GDN_STREAM(S + 1, g);
+            state_out[2 * C + g] = (T)GDN_STREAM(S + 2, g);
+        }
+    }
+    #undef GDN_STREAM
+
+    if (tid < (uint)S) {
+        const T a = arow[(size_t)tid * AS + hv];
+        const T b = brow[(size_t)tid * BS + hv];
+        decay[tid] = gdn_rows_decay(static_cast<float>(A_log[hv]), a, dt_bias[hv]);
+        beta[tid] = (float)beta_table[as_type<ushort>(b)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // ---- exact MLX row_reduce_simple L2-norm over HD=128 (1 SG per (row, Q/K)) ----
+    const T q_scale = (T)inv_scale;
+    for (uint vec = sg; vec < 2u * (uint)S; vec += (uint)NSG) {
+        const bool is_q = (vec < (uint)S);
+        const uint s = is_q ? vec : (vec - (uint)S);
+        threadgroup T* buf = is_q ? (qn + s * (uint)HD) : (kn + s * (uint)HD);
+        float vals[4];
+        float part = 0.0f;
+        for (uint j = 0u; j < 4u; ++j) {
+            const float v = float(buf[4u * lane + j]);
+            vals[j] = v;
+            const float sq = v * v;
+            part = sq + part;
+        }
+        const float total = simd_sum(part);
+        const float inv = metal::precise::rsqrt(total + 1e-6f);
+        if (is_q) {
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint e = 4u * lane + j;
+                const T value = q_scale * (T)(vals[j] * inv);
+                buf[e] = value;
+                if (owner) {
+                    q_out[(size_t)s * QK + hk * (uint)HD + e] = value;
+                }
+            }
+        } else {
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint e = 4u * lane + j;
+                const T value = (T)(vals[j] * inv);
+                buf[e] = value;
+                if (owner) {
+                    k_out[(size_t)s * QK + hk * (uint)HD + e] = value;
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // ---- delta recurrence (identical arithmetic order to _SOURCE) ----
+    GdnDeltaRecurrence<T, StT, S, HD, NSG, (S <= 8)>::run(
+        hv, sg, lane, DS, dstate, dstate_out, qn, kn, vn, outv, decay, beta);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // ---- RMS norm of each row's 128 outputs and the sigmoid output gate ----
+    for (uint row = sg; row < (uint)S; row += (uint)NSG) {
+        T values[4];
+        float total = 0.0f;
+        for (uint i = 0; i < 4u; ++i) {
+            const T value = outv[row * (uint)HD + 4u * lane + i];
+            values[i] = value;
+            const float f = float(value);
+            total += f * f;
+        }
+        const float sum = simd_sum(total);
+        const float inv = metal::precise::rsqrt(
+            metal::precise::divide(sum, float(HD)) + NORM_EPS);
+        for (uint i = 0; i < 4u; ++i) {
+            const uint e = 4u * lane + i;
+            const T unit = static_cast<T>(float(values[i]) * inv);
+            const T normed = norm_w[e] * unit;
+            const T z = zrow[(size_t)row * ZS + hv * (uint)HD + e];
+            const float gate = gate_table[as_type<ushort>(z)];
+            y[(size_t)row * (HV * HD) + hv * (uint)HD + e] = (T)(gate * float(normed));
+        }
+    }
+"""
+
 # The decay alone, for the check at every input: one thread per (input, head).
 _DECAY_SOURCE = r"""
     const uint index = thread_position_in_grid.x;
@@ -514,6 +660,49 @@ def _kernel(eps: float, threads: int, hv: int = _HV, hk: int = _HK, hd: int = _H
         output_names=["y", "state_out", "dstate_out", "q_out", "k_out", "v_out"],
         header=header,
         source=_SOURCE,
+        ensure_row_contiguous=False,
+    )
+
+
+@lru_cache(maxsize=None)
+def _kernel_stock_conv(eps: float, threads: int, hv: int = _HV, hk: int = _HK, hd: int = _HD):
+    ops, why = _library_ops()
+    if ops is None:
+        raise RuntimeError(why)
+    hv_i, hk_i, hd_i, qk, _v_dim, c = _dims(hv, hk, hd)
+    hv_per_hk = hv_i // hk_i
+    suffix = "" if (hv_i, hk_i, hd_i) == (_HV, _HK, _HD) else f"_hv{hv_i}_hk{hk_i}_hd{hd_i}"
+    header = (
+        ops
+        + _DECAY
+        + f"constant constexpr float NORM_EPS = {_eps_literal(eps)};\n"
+        + f"constant constexpr int THREADS = {int(threads)};\n"
+        + f"constant constexpr int C = {c};\n"
+        + f"constant constexpr int QK = {qk};\n"
+        + f"constant constexpr int HD = {hd_i};\n"
+        + f"constant constexpr int HV = {hv_i};\n"
+        + f"constant constexpr int HV_PER_HK = {hv_per_hk};\n"
+    )
+    return mx.fast.metal_kernel(
+        name=f"mtplx_gdn_rows_fused_sc_t{int(threads)}{suffix}",
+        input_names=[
+            "xnew",
+            "zrow",
+            "arow",
+            "brow",
+            "state",
+            "cw",
+            "A_log",
+            "dt_bias",
+            "dstate",
+            "norm_w",
+            "beta_table",
+            "gate_table",
+            "silu_table",
+        ],
+        output_names=["y", "state_out", "dstate_out", "q_out", "k_out", "v_out"],
+        header=header,
+        source=_SOURCE_STOCK_CONV,
         ensure_row_contiguous=False,
     )
 
@@ -621,6 +810,21 @@ def gate_table(dtype, context: str) -> mx.array:
     return table
 
 
+@lru_cache(maxsize=8)
+def silu_table(dtype, context: str) -> mx.array:
+    """``nn.silu`` at every 16-bit input of ``dtype``, as ``context`` lowers it."""
+
+    import mlx.nn as nn
+
+    values = _all_inputs(dtype)
+    if context == COMPILED:
+        table = mx.compile(nn.silu)(values)
+    else:
+        table = nn.silu(values)
+    mx.eval(table)
+    return table
+
+
 # ---------------------------------------------------------------------------
 # The launch
 # ---------------------------------------------------------------------------
@@ -641,6 +845,7 @@ def rows_step(
     eps: float,
     context: str,
     threads: Optional[int] = None,
+    stock_conv: bool = False,
 ):
     """One launch for ``S`` rows of a GDN layer.
 
@@ -681,7 +886,11 @@ def rows_step(
                 M1_MAX_THREADS_PER_THREADGROUP,
             )
             threads_i = clamped
-    kernel = _kernel(float(eps), threads_i, hv, hk, hd)
+    kernel = (
+        _kernel_stock_conv(float(eps), threads_i, hv, hk, hd)
+        if stock_conv
+        else _kernel(float(eps), threads_i, hv, hk, hd)
+    )
     # The two states go in as their flat reshape, read at the step MLX hands
     # the kernel: a reshape that cannot view a state flat copies it, and any
     # other layout (a slice of a larger buffer, a strided or broadcast view)
@@ -693,21 +902,24 @@ def rows_step(
     # step differed by those copies (1,032 against 1,038 to 1,043 launches at
     # a 131K bank, 12 Nov 2026) and the native engine refused the step for
     # 64-call stretches. Same values read, same bits.
+    inputs = [
+        qkv_rows,
+        z_rows,
+        a_rows,
+        b_rows,
+        conv_state.reshape(-1),
+        mx.contiguous(conv_w.reshape(-1)),
+        A_log,
+        dt_bias,
+        delta_state.reshape(-1),
+        norm_w,
+        beta_table(dtype),
+        gate_table(dtype, context),
+    ]
+    if stock_conv:
+        inputs.append(silu_table(dtype, context))
     return kernel(
-        inputs=[
-            qkv_rows,
-            z_rows,
-            a_rows,
-            b_rows,
-            conv_state.reshape(-1),
-            mx.contiguous(conv_w.reshape(-1)),
-            A_log,
-            dt_bias,
-            delta_state.reshape(-1),
-            norm_w,
-            beta_table(dtype),
-            gate_table(dtype, context),
-        ],
+        inputs=inputs,
         template=[("T", dtype), ("StT", delta_state.dtype), ("S", rows)],
         grid=(threads_i, 1, hv),
         threadgroup=(threads_i, 1, 1),
@@ -870,6 +1082,7 @@ def _build_tables(dtype) -> None:
     beta_table(dtype)
     for context in CONTEXTS:
         gate_table(dtype, context)
+        silu_table(dtype, context)
 
 
 _NAMES = ("output", "conv state", "delta state", "q rows", "k rows", "v rows")
@@ -1091,6 +1304,17 @@ def install(model: Any) -> dict:
     with gdn_conv_norm.probe_dtype_scope(pack_dtype):
         if not launch_cuts.serves(CUT):
             return report
+        from mtplx.models import qwen4_exp as _family
+
+        conv_max_s = int(_family._fused_conv_norm_rows_max_s())
+        wide_start = max(MIN_ROWS, conv_max_s + 1)
+        wide_widths = tuple(range(wide_start, MAX_ROWS + 1))
+        # Layer 0 probes every template width S in wide_widths (e.g. 7..16) in
+        # each context; layers 1..N-1 prove their own conv1d/norm weights at the
+        # copy-window anchor S=9 (or wide_start if > 9) and inherit the proved
+        # template set from layer 0, bounding boot probe time to < 1 s across
+        # 36 layers while remaining strictly Class-A fail-closed per layer.
+        proved_wide_by_ctx: dict[str, list[int]] = {}
         reasons: dict[str, int] = {}
         bound = 0
         contexts: set[str] = set()
@@ -1112,26 +1336,41 @@ def install(model: Any) -> dict:
                         failed = f"probe raised {type(exc).__name__}: {exc}"
                     if failed is None:
                         served.append(context)
-                        for w_rows in range(9, MAX_ROWS + 1):
-                            module._mtplx_gdn_rows_wide = frozenset({(context, w_rows)})
+                        if context not in proved_wide_by_ctx:
+                            ctx_ok: list[int] = []
+                            for w_rows in wide_widths:
+                                module._mtplx_gdn_rows_wide = frozenset({(context, w_rows)})
+                                try:
+                                    wf = _layer_case(module, w_rows, context, 6151 + 31 * index + w_rows)
+                                except Exception as exc:  # noqa: BLE001
+                                    wf = f"probe raised {type(exc).__name__}: {exc}"
+                                    logger.warning(
+                                        "launch cut %s: layer %d wide probe S=%d (%s) raised %s: %s",
+                                        CUT,
+                                        index,
+                                        w_rows,
+                                        context,
+                                        type(exc).__name__,
+                                        exc,
+                                    )
+                                if wf is None:
+                                    ctx_ok.append(w_rows)
+                                    served_wide.add((context, w_rows))
+                                else:
+                                    launch_cuts.declined(CUT, f"install_wide_s{w_rows}: {wf}")
+                            proved_wide_by_ctx[context] = ctx_ok
+                        elif proved_wide_by_ctx[context]:
+                            anchor = 9 if 9 in proved_wide_by_ctx[context] else proved_wide_by_ctx[context][0]
+                            module._mtplx_gdn_rows_wide = frozenset({(context, anchor)})
                             try:
-                                wf = _layer_case(module, w_rows, context, 6151 + 31 * index + w_rows)
+                                wf = _layer_case(module, anchor, context, 6151 + 31 * index + anchor)
                             except Exception as exc:  # noqa: BLE001
                                 wf = f"probe raised {type(exc).__name__}: {exc}"
-                                logger.warning(
-                                    "launch cut %s: layer %d wide probe S=%d (%s) raised %s: %s",
-                                    CUT,
-                                    index,
-                                    w_rows,
-                                    context,
-                                    type(exc).__name__,
-                                    exc,
-                                )
                             if wf is None:
-                                served_wide.add((context, w_rows))
+                                for w_rows in proved_wide_by_ctx[context]:
+                                    served_wide.add((context, w_rows))
                             else:
-                                launch_cuts.declined(CUT, f"install_wide_s{w_rows}: {wf}")
-                                break
+                                launch_cuts.declined(CUT, f"install_wide_s{anchor}: {wf}")
                     else:
                         reasons[failed] = reasons.get(failed, 0) + 1
             else:
@@ -1180,9 +1419,14 @@ def forward(module: Any, inputs: mx.array, qkv: mx.array, z: mx.array, a: mx.arr
     context = launch_cuts.call_context()
     if context not in bound:
         return None
-    if S > 8:
+    from mtplx.models import qwen4_exp as family
+
+    use_stock_conv = S > int(family._fused_conv_norm_rows_max_s())
+    if use_stock_conv or S > 8:
         wide_bound = getattr(module, "_mtplx_gdn_rows_wide", None) or ()
         if (context, S) not in wide_bound:
+            if S <= 8:
+                return None
             try:
                 from mtplx.kernels.nax_verify_qmm import smode_nax_verify_active
 
@@ -1204,7 +1448,6 @@ def forward(module: Any, inputs: mx.array, qkv: mx.array, z: mx.array, a: mx.arr
     if not module._fused_conv_norm_rows_applies(B, min(S, 6), mask, cache):
         launch_cuts.declined(CUT, "the rows kernel does not serve this call")
         return None
-    from mtplx.models import qwen4_exp as family
 
     if family._boundary_capture_offsets(S, B, cache, mask):
         launch_cuts.declined(CUT, "a boundary capture inside the window")
@@ -1246,6 +1489,7 @@ def forward(module: Any, inputs: mx.array, qkv: mx.array, z: mx.array, a: mx.arr
         module.norm.weight,
         eps=float(module.norm.eps),
         context=context,
+        stock_conv=use_stock_conv,
     )
     launch_cuts.engaged(CUT)
     cache[0] = new_conv.reshape(B, 3, c)

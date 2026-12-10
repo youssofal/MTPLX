@@ -28,8 +28,10 @@ import atexit
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
+import json
 import os
 from pathlib import Path
+import struct
 import threading
 from typing import Any, Callable, Optional, Sequence, Union
 
@@ -50,6 +52,7 @@ __all__ = [
     "GpuResidentPLETable",
     "OverlappedPLEStageHandle",
     "PLE_GPU_ENV",
+    "PLE_GPU_MMAP_ENV",
     "PLE_LAYER0_OVERLAP_ENV",
     "PLE_REMAINDER_FIRST_ENV",
     "WIDE_AUTO_PREFILL_HEADROOM_FRACTION",
@@ -60,6 +63,7 @@ __all__ = [
     "gpu_ple_admission_decision",
     "gpu_ple_hash_gather_dequant",
     "join_overlapped_ple_stage",
+    "parse_ple_gpu_mmap_mode",
     "parse_ple_gpu_mode",
     "ple_layer0_overlap_enabled",
     "ple_remainder_first_enabled",
@@ -71,6 +75,7 @@ __all__ = [
 ]
 
 PLE_GPU_ENV = "MTPLX_PLE_GPU"
+PLE_GPU_MMAP_ENV = "MTPLX_PLE_GPU_MMAP"
 PLE_LAYER0_OVERLAP_ENV = "MTPLX_QWEN4_PLE_LAYER0_OVERLAP"
 PLE_REMAINDER_FIRST_ENV = "MTPLX_QWEN4_PLE_REMAINDER_FIRST"
 
@@ -105,6 +110,73 @@ def parse_ple_gpu_mode(raw: Optional[str] = None) -> str:
     raise ValueError(
         f"{PLE_GPU_ENV} must be one of '0', '1', or 'auto' (got {val!r})"
     )
+
+
+def parse_ple_gpu_mmap_mode(raw: Optional[str] = None) -> str:
+    """Parse ``MTPLX_PLE_GPU_MMAP`` into ``'auto'``, ``'on'``, or ``'off'``.
+
+    Defaults to ``'off'`` (explicit opt-in via ``MTPLX_PLE_GPU_MMAP=1``) so
+    file-backed ``MAP_PRIVATE`` page-table wiring never introduces boot or
+    warm-prefill page-fault stalls.
+    """
+
+    val = os.environ.get(PLE_GPU_MMAP_ENV, "off") if raw is None else raw
+    norm = str(val).strip().lower()
+    if norm in _AUTO_VALUES:
+        return "auto"
+    if norm in _TRUE_VALUES:
+        return "on"
+    if norm in _FALSE_VALUES:
+        return "off"
+    raise ValueError(
+        f"{PLE_GPU_MMAP_ENV} must be one of '0', '1', or 'auto' (got {val!r})"
+    )
+
+
+_MAX_SAFETENSORS_HEADER_BYTES = 64 * 1024 * 1024
+
+
+def _safetensors_header_info(path: Path) -> Optional[tuple[int, dict[str, Any]]]:
+    """Read ``(data_base_offset, header_dict)`` from a safetensors file without loading tensors."""
+
+    try:
+        with path.open("rb") as fh:
+            prefix = fh.read(8)
+            if len(prefix) != 8:
+                return None
+            (hdr_len,) = struct.unpack("<Q", prefix)
+            if hdr_len == 0 or hdr_len > _MAX_SAFETENSORS_HEADER_BYTES:
+                return None
+            raw = fh.read(hdr_len)
+            if len(raw) != hdr_len:
+                return None
+        header = json.loads(raw.decode("utf-8"))
+        if not isinstance(header, dict):
+            return None
+        return 8 + int(hdr_len), header
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+
+
+def _safetensors_tensor_sizes(path: Path) -> Optional[dict[str, int]]:
+    """Return ``{tensor_name: nbytes}`` from a safetensors header, or ``None``."""
+
+    info = _safetensors_header_info(path)
+    if info is None:
+        return None
+    _base, header = info
+    sizes: dict[str, int] = {}
+    for name, entry in header.items():
+        if name == "__metadata__" or not isinstance(entry, dict):
+            continue
+        offsets = entry.get("data_offsets")
+        if not isinstance(offsets, (list, tuple)) or len(offsets) != 2:
+            return None
+        start, end = int(offsets[0]), int(offsets[1])
+        if start < 0 or end < start:
+            return None
+        sizes[str(name)] = end - start
+    return sizes if sizes else None
 
 
 def recommended_working_set_bytes(total_ram_bytes: int) -> int:
@@ -183,6 +255,9 @@ def estimate_sidecar_table_bytes(sidecar: Any) -> tuple[int, int]:
 
     if isinstance(sidecar, (str, Path)):
         p = Path(sidecar)
+        tensor_sizes = _safetensors_tensor_sizes(p)
+        if tensor_sizes:
+            return sum(tensor_sizes.values()), max(tensor_sizes.values())
         try:
             sz = int(p.stat().st_size)
             return sz, sz
@@ -192,6 +267,17 @@ def estimate_sidecar_table_bytes(sidecar: Any) -> tuple[int, int]:
     if isinstance(sidecar, (list, tuple)) and sidecar and all(
         isinstance(item, (str, Path)) for item in sidecar
     ):
+        per_tensor: dict[str, int] = {}
+        header_ok = True
+        for item in sidecar:
+            shard_sizes = _safetensors_tensor_sizes(Path(item))
+            if not shard_sizes:
+                header_ok = False
+                break
+            for name, nbytes in shard_sizes.items():
+                per_tensor[name] = per_tensor.get(name, 0) + int(nbytes)
+        if header_ok and per_tensor:
+            return sum(per_tensor.values()), max(per_tensor.values())
         total = 0
         for item in sidecar:
             try:
@@ -508,6 +594,10 @@ def _gpu_ple_quant_kernel(
     param_dtype: mx.Dtype,
     src_dtype: mx.Dtype,
     out_dtype: mx.Dtype,
+    raw_byte_buffers: bool = False,
+    w_byte_offset: int = 0,
+    s_byte_offset: int = 0,
+    b_byte_offset: int = 0,
 ):
     ctx_len = ngram_size - 1
     total_heads = ctx_len * heads_per_ngram
@@ -531,8 +621,28 @@ def _gpu_ple_quant_kernel(
         + f"constant constexpr uint VALS_PER_WORD = {vals_per_word}u;\n"
         + f"constant constexpr uint Q_MASK = {q_mask}u;\n"
     )
+    if raw_byte_buffers:
+        header += (
+            f"constant constexpr size_t W_BYTE_OFF = {int(w_byte_offset)}ul;\n"
+            + f"constant constexpr size_t S_BYTE_OFF = {int(s_byte_offset)}ul;\n"
+            + f"constant constexpr size_t B_BYTE_OFF = {int(b_byte_offset)}ul;\n"
+        )
+        ptr_setup = """
+        const device uint* w_ptr = reinterpret_cast<const device uint*>(weight + W_BYTE_OFF);
+        const device SrcT* s_ptr = reinterpret_cast<const device SrcT*>(scales + S_BYTE_OFF);
+        const device SrcT* b_ptr = reinterpret_cast<const device SrcT*>(biases + B_BYTE_OFF);
+        """
+        suffix = f"_mm_w{int(w_byte_offset)}_s{int(s_byte_offset)}_b{int(b_byte_offset)}"
+    else:
+        ptr_setup = """
+        const device uint* w_ptr = weight;
+        const device SrcT* s_ptr = scales;
+        const device SrcT* b_ptr = biases;
+        """
+        suffix = ""
     source = (
         _HASH_AND_BROADCAST_BODY
+        + ptr_setup
         + """
         const size_t w_row_off = static_cast<size_t>(row_idx) * static_cast<size_t>(W_COLS);
         const size_t g_row_off = static_cast<size_t>(row_idx) * static_cast<size_t>(G_COLS);
@@ -540,11 +650,11 @@ def _gpu_ple_quant_kernel(
         for (uint col = lane; col < HEAD_DIM; col += 32u) {
             const uint word_idx = col / VALS_PER_WORD;
             const uint shift = (col - word_idx * VALS_PER_WORD) * BITS;
-            const uint word = weight[w_row_off + static_cast<size_t>(word_idx)];
+            const uint word = w_ptr[w_row_off + static_cast<size_t>(word_idx)];
             const uint q = (word >> shift) & Q_MASK;
             const uint g = col / GROUP_SIZE;
-            const SrcT sc = scales[g_row_off + static_cast<size_t>(g)];
-            const SrcT bi = biases[g_row_off + static_cast<size_t>(g)];
+            const SrcT sc = s_ptr[g_row_off + static_cast<size_t>(g)];
+            const SrcT bi = b_ptr[g_row_off + static_cast<size_t>(g)];
             const SrcT deq = static_cast<SrcT>(float(q) * float(sc) + float(bi));
             out[out_row_off + static_cast<size_t>(col)] = static_cast<OutT>(deq);
         }
@@ -555,7 +665,7 @@ def _gpu_ple_quant_kernel(
             f"mtplx_gpu_ple_q_n{ngram_size}_hp{heads_per_ngram}_d{head_dim}_"
             f"e{_eos_tag(eos_id)}_b{bits}_g{group_size}_"
             f"{_dtype_tag(tok_dtype)}_{_dtype_tag(param_dtype)}_"
-            f"{_dtype_tag(src_dtype)}_{_dtype_tag(out_dtype)}"
+            f"{_dtype_tag(src_dtype)}_{_dtype_tag(out_dtype)}{suffix}"
         ),
         input_names=[
             "token_window",
@@ -582,6 +692,8 @@ def _gpu_ple_raw_kernel(
     param_dtype: mx.Dtype,
     src_dtype: mx.Dtype,
     out_dtype: mx.Dtype,
+    raw_byte_buffers: bool = False,
+    w_byte_offset: int = 0,
 ):
     ctx_len = ngram_size - 1
     total_heads = ctx_len * heads_per_ngram
@@ -595,13 +707,25 @@ def _gpu_ple_raw_kernel(
         + f"constant constexpr uint HEAD_DIM = {head_dim}u;\n"
         + f"constant constexpr int64_t EOS_ID = {int(eos_id)}ll;\n"
     )
+    if raw_byte_buffers:
+        header += f"constant constexpr size_t W_BYTE_OFF = {int(w_byte_offset)}ul;\n"
+        ptr_setup = """
+        const device SrcT* w_ptr = reinterpret_cast<const device SrcT*>(weight + W_BYTE_OFF);
+        """
+        suffix = f"_mm_w{int(w_byte_offset)}"
+    else:
+        ptr_setup = """
+        const device SrcT* w_ptr = weight;
+        """
+        suffix = ""
     source = (
         _HASH_AND_BROADCAST_BODY
+        + ptr_setup
         + """
         const size_t w_row_off = static_cast<size_t>(row_idx) * static_cast<size_t>(HEAD_DIM);
 
         for (uint col = lane; col < HEAD_DIM; col += 32u) {
-            const SrcT val = weight[w_row_off + static_cast<size_t>(col)];
+            const SrcT val = w_ptr[w_row_off + static_cast<size_t>(col)];
             out[out_row_off + static_cast<size_t>(col)] = static_cast<OutT>(val);
         }
     """
@@ -611,7 +735,7 @@ def _gpu_ple_raw_kernel(
             f"mtplx_gpu_ple_raw_n{ngram_size}_hp{heads_per_ngram}_d{head_dim}_"
             f"e{_eos_tag(eos_id)}_"
             f"{_dtype_tag(tok_dtype)}_{_dtype_tag(param_dtype)}_"
-            f"{_dtype_tag(src_dtype)}_{_dtype_tag(out_dtype)}"
+            f"{_dtype_tag(src_dtype)}_{_dtype_tag(out_dtype)}{suffix}"
         ),
         input_names=["token_window", "mult", "sizes", "offs", "weight"],
         output_names=["out"],
@@ -660,6 +784,11 @@ def gpu_ple_hash_gather_dequant(
     src_dtype: Optional[mx.Dtype] = None,
     out_dtype: Optional[mx.Dtype] = None,
     flatten_heads: bool = False,
+    raw_byte_buffers: bool = False,
+    w_byte_offset: int = 0,
+    s_byte_offset: int = 0,
+    b_byte_offset: int = 0,
+    explicit_head_dim: Optional[int] = None,
 ) -> mx.array:
     """Single-launch GPU PLE hash + gather + dequantize kernel.
 
@@ -736,7 +865,32 @@ def gpu_ple_hash_gather_dequant(
     if weight.ndim != 2:
         raise ValueError(f"weight must be 2-D, got {tuple(weight.shape)}")
 
-    if bits_i == 0:
+    if raw_byte_buffers:
+        if weight.dtype != mx.uint8:
+            raise TypeError(f"raw_byte_buffers weight must be uint8, got {weight.dtype}")
+        if explicit_head_dim is None or int(explicit_head_dim) <= 0:
+            raise ValueError("raw_byte_buffers requires positive explicit_head_dim")
+        if src_dtype not in _SUPPORTED_FLOAT_DTYPES:
+            raise TypeError(f"raw_byte_buffers requires bf16/fp16 src_dtype, got {src_dtype}")
+        head_dim = int(explicit_head_dim)
+        eff_src_dt = src_dtype
+        w_in = weight
+        if bits_i == 0:
+            if int(w_byte_offset) % 2 != 0:
+                raise ValueError(f"w_byte_offset={w_byte_offset} must be 2-byte aligned")
+            s_in = None
+            b_in = None
+        else:
+            if scales is None or biases is None:
+                raise ValueError("scales and biases are required when bits > 0")
+            if scales.dtype != mx.uint8 or biases.dtype != mx.uint8:
+                raise TypeError("raw_byte_buffers scales/biases must be uint8")
+            if int(w_byte_offset) % 4 != 0 or int(s_byte_offset) % 2 != 0 or int(b_byte_offset) % 2 != 0:
+                raise ValueError("raw_byte_buffers offsets must respect element alignment")
+            if gs <= 0 or head_dim % gs != 0:
+                raise ValueError(f"head_dim={head_dim} is not divisible by group_size={gs}")
+            s_in, b_in = scales, biases
+    elif bits_i == 0:
         head_dim = int(weight.shape[1])
         if weight.dtype in _SUPPORTED_FLOAT_DTYPES:
             eff_src_dt = weight.dtype
@@ -836,6 +990,8 @@ def gpu_ple_hash_gather_dequant(
             param_dt,
             eff_src_dt,
             tgt_dt,
+            bool(raw_byte_buffers),
+            int(w_byte_offset) if raw_byte_buffers else 0,
         )
         (out,) = kernel(
             inputs=[tw, m_in, sz_in, of_in, w_in],
@@ -863,6 +1019,10 @@ def gpu_ple_hash_gather_dequant(
         param_dt,
         eff_src_dt,
         tgt_dt,
+        bool(raw_byte_buffers),
+        int(w_byte_offset) if raw_byte_buffers else 0,
+        int(s_byte_offset) if raw_byte_buffers else 0,
+        int(b_byte_offset) if raw_byte_buffers else 0,
     )
     (out,) = kernel(
         inputs=[tw, m_in, sz_in, of_in, w_in, s_in, b_in],
@@ -969,6 +1129,144 @@ def _load_safetensors_table_arrays(
     return w, s, b, int(eff_bits), int(eff_gs)
 
 
+def _try_mmap_safetensors_table_arrays(
+    path: Path,
+    *,
+    bits: Optional[int] = None,
+    group_size: Optional[int] = None,
+) -> Optional[tuple[mx.array, Optional[mx.array], Optional[mx.array], int, int, dict[str, Any]]]:
+    """Attempt zero-copy page-aligned ``mmap`` GPU wrapping via ``mtplx._engine``.
+
+    Returns ``None`` whenever ``MTPLX_PLE_GPU_MMAP=0``, the native engine lacks
+    ``mmap_safetensors_buffer``, tensor alignment is unsuitable, or MLX declines
+    no-copy buffer adoption (caller falls back cleanly to ``mx.load``).
+    """
+
+    if parse_ple_gpu_mmap_mode() == "off":
+        return None
+    try:
+        from mtplx import _engine as native_engine  # type: ignore[attr-defined]
+    except Exception:
+        return None
+    mmap_fn = getattr(native_engine, "mmap_safetensors_buffer", None)
+    if not callable(mmap_fn):
+        return None
+    info = _safetensors_header_info(path)
+    if info is None:
+        return None
+    data_base, header = info
+    meta = header.get("__metadata__") if isinstance(header.get("__metadata__"), dict) else {}
+    eff_bits = int(meta.get("ngram_bits", 4)) if bits is None else int(bits)
+    eff_gs = int(meta.get("ngram_group_size", 32)) if group_size is None else int(group_size)
+    if eff_bits not in _SUPPORTED_BITS:
+        return None
+    w_entry = header.get("ngram.weight")
+    if not isinstance(w_entry, dict):
+        return None
+    w_shape = w_entry.get("shape")
+    w_offsets = w_entry.get("data_offsets")
+    if not isinstance(w_shape, list) or len(w_shape) != 2 or not isinstance(w_offsets, list) or len(w_offsets) != 2:
+        return None
+    rows = int(w_shape[0])
+    w_cols = int(w_shape[1])
+    w_start, w_end = int(w_offsets[0]), int(w_offsets[1])
+    w_nbytes = w_end - w_start
+    if rows <= 0 or w_cols <= 0 or w_nbytes <= 0:
+        return None
+    try:
+        w_res = mmap_fn(str(path), data_base + w_start, w_nbytes)
+    except Exception:
+        return None
+    if w_res is None:
+        return None
+    w_arr, w_pad = w_res
+    w_pad_i = int(w_pad)
+    if eff_bits == 0:
+        if w_pad_i % 2 != 0:
+            return None
+        try:
+            src_dt = _dtype_tag_to_mlx(str(w_entry.get("dtype", "")))
+        except ValueError:
+            return None
+        if src_dt not in _SUPPORTED_FLOAT_DTYPES:
+            return None
+        return (
+            w_arr,
+            None,
+            None,
+            0,
+            eff_gs,
+            {
+                "raw_byte_buffers": True,
+                "w_byte_offset": w_pad_i,
+                "s_byte_offset": 0,
+                "b_byte_offset": 0,
+                "src_dtype": src_dt,
+                "head_dim": w_cols,
+                "rows": rows,
+                "table_bytes": w_nbytes,
+            },
+        )
+    if w_pad_i % 4 != 0 or (w_cols * 32) % eff_bits != 0:
+        return None
+    head_dim = (w_cols * 32) // eff_bits
+    s_entry = header.get("ngram.scales")
+    b_entry = header.get("ngram.biases")
+    if not isinstance(s_entry, dict) or not isinstance(b_entry, dict):
+        return None
+    s_offsets = s_entry.get("data_offsets")
+    b_offsets = b_entry.get("data_offsets")
+    if (
+        not isinstance(s_offsets, list)
+        or len(s_offsets) != 2
+        or not isinstance(b_offsets, list)
+        or len(b_offsets) != 2
+    ):
+        return None
+    s_start, s_end = int(s_offsets[0]), int(s_offsets[1])
+    b_start, b_end = int(b_offsets[0]), int(b_offsets[1])
+    s_nbytes = s_end - s_start
+    b_nbytes = b_end - b_start
+    if s_nbytes <= 0 or b_nbytes <= 0:
+        return None
+    try:
+        src_dt = _dtype_tag_to_mlx(str(s_entry.get("dtype", "")))
+        b_dt = _dtype_tag_to_mlx(str(b_entry.get("dtype", "")))
+    except ValueError:
+        return None
+    if src_dt not in _SUPPORTED_FLOAT_DTYPES or b_dt != src_dt:
+        return None
+    try:
+        s_res = mmap_fn(str(path), data_base + s_start, s_nbytes)
+        b_res = mmap_fn(str(path), data_base + b_start, b_nbytes)
+    except Exception:
+        return None
+    if s_res is None or b_res is None:
+        return None
+    s_arr, s_pad = s_res
+    b_arr, b_pad = b_res
+    s_pad_i, b_pad_i = int(s_pad), int(b_pad)
+    if s_pad_i % 2 != 0 or b_pad_i % 2 != 0:
+        return None
+    return (
+        w_arr,
+        s_arr,
+        b_arr,
+        eff_bits,
+        eff_gs,
+        {
+            "raw_byte_buffers": True,
+            "w_byte_offset": w_pad_i,
+            "s_byte_offset": s_pad_i,
+            "b_byte_offset": b_pad_i,
+            "src_dtype": src_dt,
+            "head_dim": head_dim,
+            "rows": rows,
+            "table_bytes": w_nbytes + s_nbytes + b_nbytes,
+        },
+    )
+
+
 def _sidecar_safetensors_paths(sidecar: Any) -> Optional[list[Path]]:
     """Return ordered safetensors file path(s) backing ``sidecar``, or ``None``."""
 
@@ -1056,6 +1354,14 @@ class GpuResidentPLETable:
         source_path: Optional[str] = None,
         load_kind: str = "arrays",
         eval_now: bool = True,
+        raw_byte_buffers: bool = False,
+        w_byte_offset: int = 0,
+        s_byte_offset: int = 0,
+        b_byte_offset: int = 0,
+        src_dtype: Optional[mx.Dtype] = None,
+        explicit_head_dim: Optional[int] = None,
+        explicit_rows: Optional[int] = None,
+        explicit_table_bytes: Optional[int] = None,
     ) -> None:
         self.bits = int(bits)
         self.group_size = int(group_size)
@@ -1066,6 +1372,10 @@ class GpuResidentPLETable:
         self.total_heads = self.context_len * self.heads_per_ngram
         self.source_path = source_path
         self.load_kind = str(load_kind)
+        self.raw_byte_buffers = bool(raw_byte_buffers)
+        self.w_byte_offset = int(w_byte_offset)
+        self.s_byte_offset = int(s_byte_offset)
+        self.b_byte_offset = int(b_byte_offset)
 
         if self.bits not in _SUPPORTED_BITS:
             raise ValueError(
@@ -1077,33 +1387,48 @@ class GpuResidentPLETable:
         self.sizes = mx.contiguous(sz_in)
         self.offs = mx.contiguous(of_in)
 
-        self.weight = mx.contiguous(weight)
-        if self.bits == 0:
-            self.scales = None
-            self.biases = None
-            if self.weight.dtype not in _SUPPORTED_FLOAT_DTYPES:
-                raise TypeError(
-                    f"Raw GPU PLE weight must be bf16/fp16, got {self.weight.dtype}"
-                )
-            self.src_dtype = self.weight.dtype
-            self.head_dim = int(self.weight.shape[1])
-        else:
-            if scales is None or biases is None:
+        if self.raw_byte_buffers:
+            # Preserve zero-copy mmap MTLBuffers untouched (never mx.contiguous).
+            self.weight = weight
+            self.scales = None if self.bits == 0 else scales
+            self.biases = None if self.bits == 0 else biases
+            if self.bits > 0 and (self.scales is None or self.biases is None):
                 raise ValueError("scales and biases are required when bits > 0")
-            self.scales = mx.contiguous(scales)
-            self.biases = mx.contiguous(biases)
-            if self.scales.dtype not in _SUPPORTED_FLOAT_DTYPES:
-                raise TypeError(
-                    f"scales must be bf16/fp16, got {self.scales.dtype}"
-                )
-            if self.biases.dtype != self.scales.dtype:
-                raise TypeError(
-                    f"biases dtype {self.biases.dtype} != scales dtype {self.scales.dtype}"
-                )
-            self.src_dtype = self.scales.dtype
-            self.head_dim = (int(self.weight.shape[1]) * 32) // self.bits
+            if src_dtype not in _SUPPORTED_FLOAT_DTYPES:
+                raise TypeError(f"raw_byte_buffers requires bf16/fp16 src_dtype, got {src_dtype}")
+            if explicit_head_dim is None or explicit_rows is None:
+                raise ValueError("raw_byte_buffers requires explicit_head_dim and explicit_rows")
+            self.src_dtype = src_dtype
+            self.head_dim = int(explicit_head_dim)
+            self.rows = int(explicit_rows)
+        else:
+            self.weight = mx.contiguous(weight)
+            if self.bits == 0:
+                self.scales = None
+                self.biases = None
+                if self.weight.dtype not in _SUPPORTED_FLOAT_DTYPES:
+                    raise TypeError(
+                        f"Raw GPU PLE weight must be bf16/fp16, got {self.weight.dtype}"
+                    )
+                self.src_dtype = self.weight.dtype
+                self.head_dim = int(self.weight.shape[1])
+            else:
+                if scales is None or biases is None:
+                    raise ValueError("scales and biases are required when bits > 0")
+                self.scales = mx.contiguous(scales)
+                self.biases = mx.contiguous(biases)
+                if self.scales.dtype not in _SUPPORTED_FLOAT_DTYPES:
+                    raise TypeError(
+                        f"scales must be bf16/fp16, got {self.scales.dtype}"
+                    )
+                if self.biases.dtype != self.scales.dtype:
+                    raise TypeError(
+                        f"biases dtype {self.biases.dtype} != scales dtype {self.scales.dtype}"
+                    )
+                self.src_dtype = self.scales.dtype
+                self.head_dim = (int(self.weight.shape[1]) * 32) // self.bits
+            self.rows = int(self.weight.shape[0])
 
-        self.rows = int(self.weight.shape[0])
         self.ple_embed_dim = self.total_heads * self.head_dim
 
         # Materialize every buffer up front so ReplaySite can pin stable Metal
@@ -1112,11 +1437,14 @@ class GpuResidentPLETable:
             for _arr in self.pin_arrays():
                 mx.eval(_arr)
 
-        self.table_bytes = int(self.weight.nbytes) + (
-            int(self.scales.nbytes) + int(self.biases.nbytes)
-            if self.scales is not None and self.biases is not None
-            else 0
-        )
+        if explicit_table_bytes is not None:
+            self.table_bytes = int(explicit_table_bytes)
+        else:
+            self.table_bytes = int(self.weight.nbytes) + (
+                int(self.scales.nbytes) + int(self.biases.nbytes)
+                if self.scales is not None and self.biases is not None
+                else 0
+            )
 
     def with_embedding(self, embedding: Any, *, eval_now: bool = True) -> "GpuResidentPLETable":
         """Create a view sharing this table's GPU ``weight``/``scales``/``biases`` buffers
@@ -1139,6 +1467,10 @@ class GpuResidentPLETable:
         view.mult = mx.contiguous(m_in)
         view.sizes = mx.contiguous(sz_in)
         view.offs = mx.contiguous(of_in)
+        view.raw_byte_buffers = self.raw_byte_buffers
+        view.w_byte_offset = self.w_byte_offset
+        view.s_byte_offset = self.s_byte_offset
+        view.b_byte_offset = self.b_byte_offset
         view.weight = self.weight
         view.scales = self.scales
         view.biases = self.biases
@@ -1163,12 +1495,21 @@ class GpuResidentPLETable:
 
         if isinstance(path, (str, Path)):
             paths = [Path(path)]
-            load_kind = "mx_load_safetensors"
         else:
             paths = [Path(p) for p in path]
-            load_kind = "mx_load_safetensors" if len(paths) == 1 else "mx_load_sharded"
 
-        w, s, b, bits, gs = _load_safetensors_table_arrays(paths)
+        mmap_meta: dict[str, Any] = {}
+        mmap_loaded = (
+            _try_mmap_safetensors_table_arrays(paths[0])
+            if len(paths) == 1
+            else None
+        )
+        if mmap_loaded is not None:
+            w, s, b, bits, gs, mmap_meta = mmap_loaded
+            load_kind = "mmap_zero_copy"
+        else:
+            load_kind = "mx_load_safetensors" if len(paths) == 1 else "mx_load_sharded"
+            w, s, b, bits, gs = _load_safetensors_table_arrays(paths)
         mult, sizes, offs, eos_id, ngram_size, heads_per_ngram = (
             _extract_embedding_params(embedding)
         )
@@ -1187,6 +1528,14 @@ class GpuResidentPLETable:
             source_path=str(paths[0]),
             load_kind=load_kind,
             eval_now=eval_now,
+            raw_byte_buffers=bool(mmap_meta.get("raw_byte_buffers", False)),
+            w_byte_offset=int(mmap_meta.get("w_byte_offset", 0)),
+            s_byte_offset=int(mmap_meta.get("s_byte_offset", 0)),
+            b_byte_offset=int(mmap_meta.get("b_byte_offset", 0)),
+            src_dtype=mmap_meta.get("src_dtype"),
+            explicit_head_dim=mmap_meta.get("head_dim"),
+            explicit_rows=mmap_meta.get("rows"),
+            explicit_table_bytes=mmap_meta.get("table_bytes"),
         )
 
     @classmethod
@@ -1214,15 +1563,27 @@ class GpuResidentPLETable:
         bits = int(sidecar.bits)
         group_size = int(sidecar.group_size)
 
+        mmap_meta: dict[str, Any] = {}
         st_paths = _sidecar_safetensors_paths(sidecar)
         if st_paths is not None:
-            w, s, b, bits, group_size = _load_safetensors_table_arrays(
-                st_paths, bits=bits, group_size=group_size
+            mmap_loaded = (
+                _try_mmap_safetensors_table_arrays(
+                    st_paths[0], bits=bits, group_size=group_size
+                )
+                if len(st_paths) == 1
+                else None
             )
+            if mmap_loaded is not None:
+                w, s, b, bits, group_size, mmap_meta = mmap_loaded
+                load_kind = "mmap_zero_copy"
+            else:
+                w, s, b, bits, group_size = _load_safetensors_table_arrays(
+                    st_paths, bits=bits, group_size=group_size
+                )
+                load_kind = (
+                    "mx_load_safetensors" if len(st_paths) == 1 else "mx_load_sharded"
+                )
             source_path = str(st_paths[0])
-            load_kind = (
-                "mx_load_safetensors" if len(st_paths) == 1 else "mx_load_sharded"
-            )
         else:
             w, s, b = _sidecar_numpy_to_mlx(sidecar)
             source_path = None
@@ -1243,6 +1604,14 @@ class GpuResidentPLETable:
             source_path=source_path,
             load_kind=load_kind,
             eval_now=eval_now,
+            raw_byte_buffers=bool(mmap_meta.get("raw_byte_buffers", False)),
+            w_byte_offset=int(mmap_meta.get("w_byte_offset", 0)),
+            s_byte_offset=int(mmap_meta.get("s_byte_offset", 0)),
+            b_byte_offset=int(mmap_meta.get("b_byte_offset", 0)),
+            src_dtype=mmap_meta.get("src_dtype"),
+            explicit_head_dim=mmap_meta.get("head_dim"),
+            explicit_rows=mmap_meta.get("rows"),
+            explicit_table_bytes=mmap_meta.get("table_bytes"),
         )
 
     def pin_arrays(self) -> tuple[mx.array, ...]:
@@ -1289,8 +1658,14 @@ class GpuResidentPLETable:
             heads_per_ngram=self.heads_per_ngram,
             bits=self.bits,
             group_size=self.group_size,
+            src_dtype=self.src_dtype if self.raw_byte_buffers else None,
             out_dtype=out_dtype,
             flatten_heads=flatten_heads,
+            raw_byte_buffers=self.raw_byte_buffers,
+            w_byte_offset=self.w_byte_offset,
+            s_byte_offset=self.s_byte_offset,
+            b_byte_offset=self.b_byte_offset,
+            explicit_head_dim=self.head_dim if self.raw_byte_buffers else None,
         )
 
     __call__ = gather_window

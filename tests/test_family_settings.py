@@ -250,6 +250,7 @@ def test_server_stamps_the_prefill_width_on_a_tensor_unit_mac(monkeypatch, tmp_p
     from mtplx.server import openai
 
     monkeypatch.setattr(openai, "_qwen4_tensor_unit_gpu", lambda: True)
+    monkeypatch.setattr(openai, "_qwen4_dual_die_high_ram_gpu", lambda: False)
     for key in (
         "MTPLX_QWEN4_PREFILL_WIDE_CHUNK",
         "MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT",

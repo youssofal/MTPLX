@@ -826,7 +826,10 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
     # first verify trace. A failed probe leaves the stock chain serving.
     from mtplx.kernels import hc_verify_read
 
-    runtime._mtplx_hc_verify_read = hc_verify_read.install(inner, rows=(4,))
+    mtp_owner = getattr(_text_model(runtime), "mtp", None)
+    runtime._mtplx_hc_verify_read = hc_verify_read.install(
+        inner, rows=(4,), extra_models=(mtp_owner,) if mtp_owner is not None else ()
+    )
 
     # Optional 4-bit / 8-bit packed multi-row HC verify read.
     # - Q4 (opt-in S-Mode via MTPLX_QWEN4_HC_VERIFY_Q4=1): cuts HC verify DRAM
@@ -839,7 +842,7 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
     #   lossless with zero re-quantization).
     from mtplx.runtime_options import env_bool as _hc_q8_env_bool
 
-    hc_modules = _iter_hc_modules(layers, inner)
+    hc_modules = _iter_hc_modules(layers, inner, mtp=mtp_owner)
     q4_enabled = _hc_q8_env_bool("MTPLX_QWEN4_HC_VERIFY_Q4", default=False)
     q8_env_enabled = _hc_q8_env_bool("MTPLX_QWEN4_HC_VERIFY_Q8", default=False)
 
@@ -1056,7 +1059,7 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
         copy_rows = tuple(
             sorted(
                 set(ladder_widths((context_copy_block_k(), context_copy_probation_k())))
-                | {10, 12, 14, 16}
+                | {9, 10, 11, 12, 13, 14, 15, 16}
             )
         )
         if _launch_cuts.serves("hc_read_widths"):
@@ -1123,7 +1126,7 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
     return {"installed": True, "linear_layers": len(linear), "rows": 4}
 
 
-def _iter_hc_modules(layers: Any, inner: Any) -> list[Any]:
+def _iter_hc_modules(layers: Any, inner: Any, *, mtp: Any = None) -> list[Any]:
     hc_modules: list[Any] = []
     for layer in layers:
         for attr in ("attn_hyper_connection", "mlp_hyper_connection"):
@@ -1133,6 +1136,15 @@ def _iter_hc_modules(layers: Any, inner: Any) -> list[Any]:
     final_mixer = getattr(inner, "hyper_connection_mixer", None)
     if final_mixer is not None:
         hc_modules.append(final_mixer)
+    if mtp is not None:
+        for layer in getattr(mtp, "layers", ()) or ():
+            for attr in ("attn_hyper_connection", "mlp_hyper_connection"):
+                mod = getattr(layer, attr, None)
+                if mod is not None:
+                    hc_modules.append(mod)
+        mtp_mixer = getattr(mtp, "hyper_connection_mixer", None)
+        if mtp_mixer is not None:
+            hc_modules.append(mtp_mixer)
     return hc_modules
 
 

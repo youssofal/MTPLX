@@ -15091,7 +15091,11 @@ class Qwen4ExpMTP(nn.Module):
     def fuse_and_run(self, widened: mx.array, tok_emb: mx.array, cache) -> mx.array:
         """Fuse (widened, token embedding) and run the head's layers; returns
         the PRE-mixer widened output — the recursion state for deeper drafts."""
-        if int(widened.shape[0]) == 1 and int(widened.shape[1]) == 1:
+        if (
+            int(widened.shape[0]) == 1
+            and int(widened.shape[1]) == 1
+            and not in_compiled_step_body()
+        ):
             h = self._mtp_prepare_inputs_impl(widened, tok_emb)
         else:
             h = self._prepare_inputs_eager(widened, tok_emb)

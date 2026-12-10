@@ -175,16 +175,24 @@ class PleIoPool {
     job.helper_limit = std::min(workers - 1, kMaxThreads);
 
     bool queued = false;
+    size_t wake_count = 0;
+    bool wake_all = false;
     {
       std::lock_guard<std::mutex> lk(mu_);
       ensure_threads_locked(job.helper_limit);
       if (!threads_.empty()) {
         queue_.push_back(&job);
         queued = true;
-        if (job.helper_limit == 1) {
+        wake_count = std::min(job.helper_limit, threads_.size());
+        wake_all = (wake_count >= threads_.size() && wake_count > 1);
+      }
+    }
+    if (queued) {
+      if (wake_all) {
+        wake_cv_.notify_all();
+      } else {
+        for (size_t i = 0; i < wake_count; ++i) {
           wake_cv_.notify_one();
-        } else {
-          wake_cv_.notify_all();
         }
       }
     }
@@ -3040,6 +3048,129 @@ void PleSsdTable::reset_stats() noexcept {
   stat_dequant_calls_.store(0, std::memory_order_relaxed);
   stat_total_gather_ns_.store(0, std::memory_order_relaxed);
   stat_last_gather_ns_.store(0, std::memory_order_relaxed);
+}
+
+std::optional<MmapZeroCopyBuffer> mmap_file_region_zero_copy(
+    const std::string& path,
+    uint64_t byte_offset,
+    uint64_t byte_len) {
+  if (byte_len == 0) {
+    return std::nullopt;
+  }
+  const long raw_page = ::sysconf(_SC_PAGESIZE);
+  if (raw_page <= 0) {
+    return std::nullopt;
+  }
+  const uint64_t page_size = static_cast<uint64_t>(raw_page);
+  if ((page_size & (page_size - 1)) != 0 || page_size > static_cast<uint64_t>(INT32_MAX)) {
+    return std::nullopt;
+  }
+
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) {
+    return std::nullopt;
+  }
+  struct stat st {};
+  if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
+    ::close(fd);
+    return std::nullopt;
+  }
+  const uint64_t file_size = static_cast<uint64_t>(st.st_size);
+  if (byte_offset > file_size || byte_len > file_size - byte_offset) {
+    ::close(fd);
+    return std::nullopt;
+  }
+
+  const uint64_t page_off = byte_offset & ~(page_size - 1);
+  const uint64_t head_pad = byte_offset - page_off;
+  if (head_pad > UINT64_MAX - byte_len) {
+    ::close(fd);
+    return std::nullopt;
+  }
+  const uint64_t span = head_pad + byte_len;
+  const uint64_t pages = (span + page_size - 1) / page_size;
+  if (pages == 0 || pages > static_cast<uint64_t>(INT32_MAX)) {
+    ::close(fd);
+    return std::nullopt;
+  }
+  const size_t map_len = static_cast<size_t>(pages * page_size);
+
+  void* base = ::mmap(
+      nullptr,
+      map_len,
+      PROT_READ | PROT_WRITE,
+      MAP_PRIVATE,
+      fd,
+      static_cast<off_t>(page_off));
+  if (base == MAP_FAILED) {
+    ::close(fd);
+    return std::nullopt;
+  }
+  // Sequentially populate clean file-backed OS page cache for large tables
+  // (>= 64 MiB) before marking MADV_RANDOM, preventing synchronous random
+  // 16 KiB SSD page faults inside Metal prefill/decode command buffers while
+  // adding zero anonymous RAM.
+  const char* warm_env = std::getenv("MTPLX_PLE_GPU_MMAP_WARM");
+  const bool do_warm = !(warm_env && warm_env[0] == '0' && warm_env[1] == '\0');
+  if (do_warm && map_len >= (64ull << 20)) {
+    struct radvisory ra { static_cast<off_t>(page_off), static_cast<int>(std::min<uint64_t>(map_len, 1ull << 30)) };
+    ::fcntl(fd, F_RDADVISE, &ra);
+    constexpr size_t kWarmThreads = 4;
+    constexpr size_t kChunk = 2ull << 20;
+    const uint64_t slice = (map_len + kWarmThreads - 1) / kWarmThreads;
+    std::vector<std::thread> workers;
+    workers.reserve(kWarmThreads);
+    for (size_t t = 0; t < kWarmThreads; ++t) {
+      const uint64_t start = t * slice;
+      if (start >= map_len) break;
+      const uint64_t end = std::min<uint64_t>(map_len, start + slice);
+      workers.emplace_back([fd, page_off, start, end]() {
+        std::vector<uint8_t> scratch(kChunk);
+        uint64_t pos = start;
+        while (pos < end) {
+          const size_t want = static_cast<size_t>(std::min<uint64_t>(kChunk, end - pos));
+          const ssize_t got = ::pread(fd, scratch.data(), want, static_cast<off_t>(page_off + pos));
+          if (got <= 0) break;
+          pos += static_cast<uint64_t>(got);
+        }
+      });
+    }
+    for (auto& w : workers) {
+      w.join();
+    }
+  }
+  ::close(fd);
+  ::madvise(base, map_len, MADV_RANDOM);
+
+  struct MmapReleaseState {
+    void* base = nullptr;
+    size_t len = 0;
+    std::atomic<bool> released{false};
+  };
+  auto state = std::make_shared<MmapReleaseState>();
+  state->base = base;
+  state->len = map_len;
+
+  mlx::core::Shape shape{
+      static_cast<mlx::core::ShapeElem>(pages),
+      static_cast<mlx::core::ShapeElem>(page_size)};
+  mlx::core::array arr(
+      base,
+      std::move(shape),
+      mlx::core::uint8,
+      [state](void*) noexcept {
+        if (!state->released.exchange(true, std::memory_order_acq_rel)) {
+          ::munmap(state->base, state->len);
+        }
+      });
+
+  // If MLX invoked the deleter synchronously during construction, it copied
+  // the buffer instead of zero-copy wrapping it.  Decline so Python falls back
+  // cleanly to mx.load without double-allocating.
+  if (state->released.load(std::memory_order_acquire)) {
+    return std::nullopt;
+  }
+  return MmapZeroCopyBuffer{std::move(arr), head_pad};
 }
 
 } // namespace mtplx_engine

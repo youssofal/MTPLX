@@ -157,6 +157,8 @@ __all__ = [
 ENV_DOWN = "MTPLX_QWEN4_PREFILL_MOE_DOWN_TILES"
 ENV_GATE_UP = "MTPLX_QWEN4_PREFILL_MOE_GATEUP_TILES"
 ENV_PLAN = "MTPLX_QWEN4_PREFILL_MOE_TILE_PLAN"
+ENV_PLAN_GATEUP = "MTPLX_QWEN4_PREFILL_MOE_TILE_PLAN_GATEUP"
+ENV_PLAN_DOWN = "MTPLX_QWEN4_PREFILL_MOE_TILE_PLAN_DOWN"
 #: A diagnostic of its own (mtplx.kernels.prefill_moe_route_stats), read here
 #: because this is the one place the model hands over the sorted routing.
 ENV_ROUTE_STATS = "MTPLX_QWEN4_PREFILL_MOE_ROUTE_STATS"
@@ -447,11 +449,11 @@ def min_rows(*, mode: str = "affine") -> int:
     return moe_sorted_gather_nax.min_rows()
 
 
-def _forced_plan() -> Plan | None:
-    raw = (os.environ.get(ENV_PLAN) or "").strip().lower()
+def _parse_plan_env(env_name: str) -> Plan | None:
+    raw = (os.environ.get(env_name) or "").strip().lower()
     if not raw:
         return None
-    fields = {"tm": 2, "tn": 2, "rg": None, "db": 1, "tx": 0}
+    fields: dict[str, int | None] = {"tm": 2, "tn": 2, "rg": None, "db": 1, "tx": 0}
     try:
         for part in raw.split(","):
             key, _, value = part.partition("=")
@@ -462,29 +464,96 @@ def _forced_plan() -> Plan | None:
         return None
     if fields["rg"] is None:
         return None
-    forced = Plan(int(fields["tm"]), int(fields["tn"]), int(fields["rg"]), bool(fields["db"]), int(fields["tx"]))
+    forced = Plan(
+        int(fields["tm"] or 2),
+        int(fields["tn"] or 2),
+        int(fields["rg"]),
+        bool(fields["db"]),
+        int(fields["tx"] or 0),
+    )
     return forced if forced.valid() else None
 
 
-def plan(rows: int, experts: int, *, paired: bool) -> Plan:
+def _forced_plan(*, paired: bool | None = None) -> Plan | None:
+    if paired is True:
+        specific = _parse_plan_env(ENV_PLAN_GATEUP)
+        if specific is not None:
+            return specific
+    elif paired is False:
+        specific = _parse_plan_env(ENV_PLAN_DOWN)
+        if specific is not None:
+            return specific
+    return _parse_plan_env(ENV_PLAN)
+
+
+def _gpu_core_count() -> int:
+    try:
+        from mtplx.kernels.moe_persistent_m27 import gpu_core_count
+
+        return int(gpu_core_count())
+    except Exception:
+        return 0
+
+
+def _is_dual_die_80c(gpu_cores: int | None = None) -> bool:
+    """True on high-core dual-die Apple Silicon (e.g. 80-core M5 Ultra)."""
+    if gpu_cores is not None:
+        return int(gpu_cores) >= 65
+    return _gpu_core_count() >= 65 or nax_detect.dual_die_gpu()
+
+
+def plan(
+    rows: int,
+    experts: int,
+    *,
+    paired: bool,
+    bits: int = 4,
+    gpu_cores: int | None = None,
+) -> Plan:
     """The tiling for a call of ``rows`` routed rows over ``experts`` experts.
 
     Tile height follows mean rows per expert: a taller tile shares one
     dequantized weight tile between more rows, and leaves row groups waiting
     when an expert holds few.  The host cannot see the real spread without
     waiting for the router, so the mean decides.
+
+    On 80-core dual-die Apple Silicon (``gpu_cores >= 65``), both 4-bit and
+    8-bit routed MoE prefill tiles scale up to 256-thread (``LT=256``) plans
+    so every thread participates in weight dequantization (halving 8-bit
+    dequantize bytes per loader thread from 32 B to 16 B and eliminating the
+    64 idle loader threads of ``rg=3``) and amortizing weight reads across
+    wider tiles on 4K/8K prefill chunks.  M5 Max (40 cores) and M1-M4 keep
+    their exact measured plans unchanged.
     """
 
-    forced = _forced_plan()
+    forced = _forced_plan(paired=paired)
     if forced is not None:
         return forced
     per_expert = rows // max(1, experts)
+    if not _is_dual_die_80c(gpu_cores):
+        if per_expert < 48:
+            return Plan(2, 2, 2, True, 32)
+        if paired:
+            return Plan(2, 2, 3, True, 0)
+        # The down product is ten K blocks deep and 2,560 columns wide: a simdgroup
+        # that holds 64 columns loads each row fragment once for two products.
+        return Plan(2, 4, 4, True, 32)
+
+    b = int(bits)
     if per_expert < 48:
         return Plan(2, 2, 2, True, 32)
     if paired:
-        return Plan(2, 2, 3, True, 0)
-    # The down product is ten K blocks deep and 2,560 columns wide: a simdgroup
-    # that holds 64 columns loads each row fragment once for two products.
+        # Measured 80c dual-die gate/up winners (Class A bit-exact, tx=32 L2 swizzle):
+        # - 8b 8K/16K chunks (per_expert >= 128): BM=256, LT=256, tx=32 (+3.5% 16K PP).
+        # - 4b (4K-16K) and 8b 4K: BM=128, LT=256, tx=32 (beats rg=8 on skewed real 4b 16K routing).
+        if b >= 8 and per_expert >= 128:
+            return Plan(2, 4, 8, True, 32)
+        return Plan(2, 2, 4, True, 32)
+    # Measured 80c dual-die down winners (Class A bit-exact, tx=32 L2 swizzle):
+    # - 8b 8K/16K (per_expert >= 128): rg=8 (BM=256, LT=256); 8b 4K: wn=2 (rg=4, LT=256).
+    # - 4b (4K-16K): wn=4 (tn=4, rg=4, tx=32) beats rg=6 on real 4b 16K prefill.
+    if b >= 8:
+        return Plan(2, 4, 8, True, 32) if per_expert >= 128 else Plan(2, 2, 4, True, 32)
     return Plan(2, 4, 4, True, 32)
 
 
@@ -2133,8 +2202,8 @@ def warmup_lut4_canary(
             tg = ("simd", _simd_row_groups(r_cnt, experts, lut4=True))
             td = ("simd", _simd_row_groups(r_cnt, experts, lut4=True))
         else:
-            tg = plan(r_cnt, experts, paired=True)
-            td = plan(r_cnt, experts, paired=False)
+            tg = plan(r_cnt, experts, paired=True, bits=b)
+            td = plan(r_cnt, experts, paired=False, bits=b)
         for use_h32, osdt in norm_specs:
             os_arr = out_sign_bufs[str(osdt)] if (use_h32 and osdt is not None) else None
             if mode_path == "simd":
@@ -2174,6 +2243,147 @@ def warmup_lut4_canary(
             if _CHECKED.get(kd_key) is None:
                 _checked_lut4(kd_key, fn_d, x_rot=x_i, row_map=None, w=w_dn, scales=s_dn, idx=idx_s, group_size=gs, paired=False)
                 verified += 1
+    return verified
+
+
+def warmup_affine_canary(
+    *,
+    dtype: mx.Dtype = mx.bfloat16,
+    group_size: int = 64,
+    bits: int = 4,
+    experts: int = 512,
+    hidden_size: int = 2560,
+    inter_size: int = 640,
+    rows_samples: tuple[int, ...] = (256 * 10, 4096 * 10, 8192 * 10),
+    warm_down: bool = True,
+) -> int:
+    """Pre-compile and bit-exact verify affine prefill tile kernels outside cold TTFT.
+
+    Runs tiny 1-expert synthetic canaries (32 rows for MLX's ``narrow`` sorted
+    regime and 64 rows for MLX's ``wide`` sorted regime, <= 4 MB temp RAM) for
+    each distinct tiling plan reached by ``rows_samples`` across ``gate_up``
+    and ``down``, latching the exact production ``_CHECKED`` keys so the first
+    real 4K+ prefill pays zero verification overhead.
+    """
+    if not (mx.metal.is_available() and mx.default_device() == mx.gpu):
+        return 0
+    gs = int(group_size)
+    b = int(bits)
+    if b not in _BITS or gs not in _GROUPS or dtype not in _DTYPES:
+        return 0
+    if (2 * inter_size) % BN != 0 or hidden_size % BN != 0:
+        return 0
+    if hidden_size % BK != 0 or inter_size % BK != 0:
+        return 0
+    mode_path = _path()
+    if mode_path is None:
+        return 0
+    if not (gate_up_enabled(mode="affine") or (warm_down and down_enabled(mode="affine"))):
+        return 0
+
+    from mtplx import moe_sorted_gather
+
+    pack_factor = 32 // b
+    if hidden_size % pack_factor != 0 or inter_size % pack_factor != 0:
+        return 0
+    rng = mx.random.key(29)
+    # 64 rows on 1 expert genuinely exercises MLX's wide (BM=64) gather_qmm
+    # kernel; 32 rows on 1 expert exercises MLX's narrow (BM=32) kernel.
+    max_canary_rows = 64
+    x_h_full = (mx.random.normal((max_canary_rows, 1, hidden_size), key=rng) * 0.1).astype(dtype)
+    x_i_full = (mx.random.normal((max_canary_rows, 1, inter_size), key=rng) * 0.1).astype(dtype)
+    w_gu = mx.random.randint(
+        0, 0x7FFFFFFF, (1, 2 * inter_size, hidden_size // pack_factor), key=rng
+    ).astype(mx.uint32)
+    s_gu = (mx.abs(mx.random.normal((1, 2 * inter_size, hidden_size // gs), key=rng)) * 0.05).astype(dtype)
+    b_gu = (mx.random.normal((1, 2 * inter_size, hidden_size // gs), key=rng) * 0.02).astype(dtype)
+    w_dn = mx.random.randint(
+        0, 0x7FFFFFFF, (1, hidden_size, inter_size // pack_factor), key=rng
+    ).astype(mx.uint32)
+    s_dn = (mx.abs(mx.random.normal((1, hidden_size, inter_size // gs), key=rng)) * 0.05).astype(dtype)
+    b_dn = (mx.random.normal((1, hidden_size, inter_size // gs), key=rng) * 0.02).astype(dtype)
+    mx.eval(x_h_full, x_i_full, w_gu, s_gu, b_gu, w_dn, s_dn, b_dn)
+
+    def _plan_for(r_cnt: int, *, paired: bool) -> Any:
+        if mode_path == "simd":
+            return ("simd", _simd_row_groups(r_cnt, experts, lut4=False))
+        try:
+            return plan(r_cnt, experts, paired=paired, bits=b)
+        except TypeError:
+            return plan(r_cnt, experts, paired=paired)
+
+    verified = 0
+    for r_cnt in rows_samples:
+        reg = _regime(int(r_cnt), experts)
+        c_rows = 64 if reg == "wide" else 32
+        rm = mx.arange(c_rows, dtype=mx.uint32)
+        idx_s = mx.zeros((c_rows,), dtype=mx.uint32)
+        x_h = x_h_full[:c_rows]
+        x_i = x_i_full[:c_rows]
+
+        if gate_up_enabled(mode="affine"):
+            tg = _plan_for(int(r_cnt), paired=True)
+            kg = (
+                "gate_up",
+                dtype,
+                gs,
+                b,
+                (experts, 2 * inter_size, hidden_size // pack_factor),
+                tg,
+                reg,
+            )
+            if _CHECKED.get(kg) is None:
+                if mode_path == "simd":
+                    ours_g = lambda tg=tg, x_h=x_h, rm=rm, idx_s=idx_s: _launch_simd(
+                        x_h, rm, w_gu, s_gu, b_gu, idx_s,
+                        group_size=gs, bits=b, rg=tg[1], paired=True, lut4=False,
+                        _experts_override=experts,
+                    )
+                else:
+                    ours_g = lambda tg=tg, x_h=x_h, rm=rm, idx_s=idx_s: _launch(
+                        x_h, rm, w_gu, s_gu, b_gu, idx_s,
+                        group_size=gs, bits=b, paired=True, tiling=tg, lut4=False,
+                        _experts_override=experts,
+                    )
+                shipped_g = lambda x_h=x_h, rm=rm, idx_s=idx_s: moe_sorted_gather.swiglu_rows(
+                    x_h, rm, w_gu, s_gu, b_gu, idx_s, group_size=gs, bits=b, mode="affine"
+                )
+                passed, _ = _checked(kg, ours_g, shipped_g)
+                if passed:
+                    verified += 1
+
+        if warm_down and down_enabled(mode="affine"):
+            td = _plan_for(int(r_cnt), paired=False)
+            kd = (
+                "down",
+                dtype,
+                gs,
+                b,
+                (experts, hidden_size, inter_size // pack_factor),
+                td,
+                reg,
+            )
+            if _CHECKED.get(kd) is None:
+                if mode_path == "simd":
+                    ours_d = lambda td=td, x_i=x_i, idx_s=idx_s: _launch_simd(
+                        x_i, None, w_dn, s_dn, b_dn, idx_s,
+                        group_size=gs, bits=b, rg=td[1], lut4=False,
+                        _experts_override=experts,
+                    )
+                else:
+                    ours_d = lambda td=td, x_i=x_i, idx_s=idx_s: _launch(
+                        x_i, None, w_dn, s_dn, b_dn, idx_s,
+                        group_size=gs, bits=b, paired=False, tiling=td, lut4=False,
+                        _experts_override=experts,
+                    )
+                shipped_d = lambda x_i=x_i, idx_s=idx_s: moe_sorted_gather.gather_qmm(
+                    x_i, w_dn, s_dn, b_dn, rhs_indices=idx_s, transpose=True,
+                    group_size=gs, bits=b, mode="affine", sorted_indices=True,
+                )
+                passed, _ = _checked(kd, ours_d, shipped_d)
+                if passed:
+                    verified += 1
+
     return verified
 
 
@@ -2353,7 +2563,7 @@ def gate_up(
                 out_h32=use_out_h32, out_signs=valid_out_signs,
             )
     else:
-        tiling = plan(rows, experts, paired=True)
+        tiling = plan(rows, experts, paired=True, bits=int(bits))
         kw = dict(
             group_size=int(group_size), bits=int(bits), paired=True, tiling=tiling,
             lut4=is_lut4, up=up, out_h32=use_out_h32, out_signs=valid_out_signs,
@@ -2455,7 +2665,7 @@ def down(
                 group_size=int(group_size), bits=int(bits), rg=tiling[1], lut4=is_lut4,
             )
     else:
-        tiling = plan(rows, experts, paired=False)
+        tiling = plan(rows, experts, paired=False, bits=int(bits))
         kw = dict(group_size=int(group_size), bits=int(bits), paired=False, tiling=tiling, lut4=is_lut4)
 
         def ours():

@@ -223,7 +223,10 @@ def test_ple_ssd_config_defaults_and_ram_tier_nocache_policy(
     assert rt_mod._apply_small_mac_ple_nocache_default(48 * GIB) is False
     assert ple_row_gather.NOCACHE_ENV not in os.environ
 
-    assert ple_row_gather.hot_cache_mb_default() == 64
+    assert ple_row_gather.hot_cache_mb_default(16 * GIB) == 64
+    assert ple_row_gather.hot_cache_mb_default(64 * GIB) == 64
+    assert ple_row_gather.hot_cache_mb_default(128 * GIB) == 256
+    assert ple_row_gather.hot_cache_mb_default(256 * GIB) == 512
     monkeypatch.setenv(ple_row_gather.HOT_CACHE_MB_ENV, "0")
     assert ple_row_gather.hot_cache_mb_default() == 0
     monkeypatch.setenv(ple_row_gather.HOT_CACHE_MB_ENV, "-4")
@@ -240,7 +243,7 @@ def test_ple_ssd_config_defaults_and_ram_tier_nocache_policy(
         assert tbl.disable_readahead is True
         assert tbl.nocache is False
         assert tbl.small_mincore_limit == 512
-        assert tbl.hot_cache_mb == 64
+        assert tbl.hot_cache_mb == ple_row_gather.hot_cache_mb_default()
         assert tbl.hot_cache_slots == 128
         assert tbl.hot_cache_bytes == 128 * (8 + 64)
         st = tbl.stats()

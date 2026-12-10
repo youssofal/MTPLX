@@ -644,6 +644,20 @@ def draft_semantics_for_model(
     if family == "qwen4_moe":
         return QWEN4_MOE_DRAFT_SEMANTICS
     if family in {"qwen4", "qwen4_exp"}:
+        import os
+        from dataclasses import replace as _dc_replace
+        raw_d = (
+            os.environ.get("MTPLX_QWEN4_EXP_DEFAULT_DEPTH")
+            or os.environ.get("MTPLX_QWEN4_MTP_DEPTH")
+            or ""
+        ).strip()
+        if raw_d:
+            try:
+                d_val = int(raw_d)
+                if 1 <= d_val <= 5:
+                    return _dc_replace(QWEN4_EXP_DRAFT_SEMANTICS, default=d_val)
+            except (TypeError, ValueError):
+                pass
         return QWEN4_EXP_DRAFT_SEMANTICS
     return resolved.draft_semantics
 

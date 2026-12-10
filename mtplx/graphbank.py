@@ -6623,6 +6623,30 @@ class CompiledVerifyBank:
                     "elapsed_s": 0.0,
                     "complete": False,
                 }
+            if fixed_m4_copy_windows_enabled() and (
+                (os.environ.get("MTPLX_CCOPY_BANK_PREWARM") or "").strip().lower()
+                not in {"0", "false", "no", "off"}
+            ):
+                try:
+                    from .context_copy import (
+                        context_copy_block_k,
+                        context_copy_probation_k,
+                        ladder_widths,
+                    )
+
+                    copy_widths = sorted(
+                        w
+                        for w in ladder_widths(
+                            (context_copy_block_k(), context_copy_probation_k())
+                        )
+                        if self.max_verify_len < int(w) <= 16
+                    )
+                    if copy_widths:
+                        report["copy_windows"] = self.prewarm_extended_lengths(
+                            cache, copy_widths, hidden_variant=hidden_variant
+                        )
+                except Exception as exc:
+                    report["copy_windows"] = {"skipped": [f"error:{type(exc).__name__}"]}
             self.stats["prewarm"] = report
             _PREWARM_DONE = bool(report.get("complete"))
             _PREWARM_DONE_TOKEN = _runtime_token(self.runtime) if _PREWARM_DONE else None

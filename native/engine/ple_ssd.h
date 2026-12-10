@@ -23,6 +23,8 @@
 #pragma once
 
 #include <atomic>
+#include <optional>
+#include "mlx/array.h"
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -484,5 +486,19 @@ bool ple_collect_overlapping_stages(
     std::vector<std::shared_ptr<PleAsyncTask>>* out);
 void ple_wait_async_task(const std::shared_ptr<PleAsyncTask>& task, uint64_t spin_us) noexcept;
 void ple_unregister_active_stage(const PleAsyncTask* raw) noexcept;
+
+struct MmapZeroCopyBuffer {
+  mlx::core::array array;
+  uint64_t head_pad = 0;
+};
+
+// Map ``[byte_offset, byte_offset + byte_len)`` of ``path`` page-aligned via
+// ``mmap`` and wrap it into a zero-copy 2D ``uint8`` MLX array (``[pages,
+// page_size]``).  Returns ``std::nullopt`` if alignment/size checks fail or if
+// MLX falls back to copying instead of adopting the mapping zero-copy.
+std::optional<MmapZeroCopyBuffer> mmap_file_region_zero_copy(
+    const std::string& path,
+    uint64_t byte_offset,
+    uint64_t byte_len);
 
 } // namespace mtplx_engine

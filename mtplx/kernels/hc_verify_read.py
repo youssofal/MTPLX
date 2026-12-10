@@ -1785,20 +1785,32 @@ def _probe_case_q8(
     return None
 
 
-def _collect_hc_modules(model: Any) -> list[Any]:
+def _collect_hc_modules(model: Any, extra_models: Iterable[Any] = ()) -> list[Any]:
     modules: list[Any] = []
-    for layer in list(getattr(model, "layers", ()) or ()):
-        for attr in ("attn_hyper_connection", "mlp_hyper_connection"):
-            mod = getattr(layer, attr, None)
-            if mod is not None:
-                modules.append(mod)
-    mixer = getattr(model, "hyper_connection_mixer", None)
-    if mixer is not None:
-        modules.append(mixer)
+    seen: set[int] = set()
+    for owner in (model, *tuple(extra_models or ())):
+        if owner is None:
+            continue
+        for layer in list(getattr(owner, "layers", ()) or ()):
+            for attr in ("attn_hyper_connection", "mlp_hyper_connection"):
+                mod = getattr(layer, attr, None)
+                if mod is not None and id(mod) not in seen:
+                    seen.add(id(mod))
+                    modules.append(mod)
+        mixer = getattr(owner, "hyper_connection_mixer", None)
+        if mixer is not None and id(mixer) not in seen:
+            seen.add(id(mixer))
+            modules.append(mixer)
     return modules
 
 
-def install(model: Any, *, rows: Iterable[int] = (4,), architecture: Optional[str] = None) -> dict:
+def install(
+    model: Any,
+    *,
+    rows: Iterable[int] = (4,),
+    architecture: Optional[str] = None,
+    extra_models: Iterable[Any] = (),
+) -> dict:
     """Prove the read on this GPU for each width in ``rows``, then enable it.
 
     ``model`` is the text model (its ``layers`` and ``hyper_connection_mixer``
@@ -1884,7 +1896,7 @@ def install(model: Any, *, rows: Iterable[int] = (4,), architecture: Optional[st
                 if reason is not None:
                     return _off(reason, failure=True)
         packed_count = 0
-        for mod in _collect_hc_modules(model):
+        for mod in _collect_hc_modules(model, extra_models):
             if _prequant_q8_geometry(mod) == q8_geometry and _prequant_q8_dtypes_match(mod, dtype):
                 if getattr(mod, "_q8_verify_pack", None) is None:
                     if mod is reader:

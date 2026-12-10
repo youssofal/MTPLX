@@ -121,7 +121,7 @@ _MOE_COALESCED_DOWN_MODES = ("auto", "grouped", "hybrid")
 #: Default verified widths for ``moe_grouped_verify``: covers MTP depths 1..7
 #: (M=2..8), copy probation (M=9), tuned copy_lane block_k=12 (M=13),
 #: hc_verify_read_q8 max (M=15), and moe_grouped_verify max (M=16).
-MOE_GROUPED_VERIFY_ROWS: tuple[int, ...] = (2, 3, 4, 5, 6, 7, 8, 9, 13, 15, 16)
+MOE_GROUPED_VERIFY_ROWS: tuple[int, ...] = tuple(range(1, 17))
 
 
 def qwen4_moe_coalesced_enabled() -> bool:
@@ -921,6 +921,25 @@ class _DraftRowDecoderLayer(DecoderLayer):
         from .kernels import launch_cuts, moe_rows
 
         rows = int(hidden.size // hidden.shape[-1])
+        if (
+            1 <= rows <= 16
+            and not self.is_linear
+            and "ple" not in self
+            and getattr(self.mlp, "_mtplx_moe_grouped_verify", None)
+        ):
+            from .kernels import moe_grouped_verify
+
+            if moe_grouped_verify.serves(self.mlp, rows, hidden.dtype):
+                return _moe_grouped_verify_layer_forward(
+                    self,
+                    hidden,
+                    input_ids=input_ids,
+                    ssm_mask=ssm_mask,
+                    cache=cache,
+                    tap_prev_out=tap_prev_out,
+                    pending=pending,
+                    defer_combine=defer_combine,
+                )
         form = moe_rows.draft_form(self, rows, hidden.dtype)
         if form is not None and not defer_combine and not self.is_linear and "ple" not in self:
             moe_rows.note_draft_engaged()
@@ -935,8 +954,9 @@ class _DraftRowDecoderLayer(DecoderLayer):
             mixed, hyper, inject = self.mlp_hyper_connection(
                 hyper, pending=(block_out, inject)
             )
+            call_ctx = launch_cuts.call_context() or launch_cuts.EAGER_PLAIN
             return moe_rows.forward(
-                self.mlp, mixed, hyper, inject, launch_cuts.EAGER_PLAIN, form
+                self.mlp, mixed, hyper, inject, call_ctx, form
             )
         return super().__call__(
             hidden,
@@ -960,8 +980,17 @@ def install_draft_row_layer(text: Any) -> dict[str, Any]:
     if layer is not None and type(layer) not in (DecoderLayer, _DraftRowDecoderLayer):
         layer = None
     report = moe_rows.install_draft_layer(layer)
+    grouped_bound = bool(
+        layer is not None
+        and getattr(getattr(layer, "mlp", None), "_mtplx_moe_grouped_verify", None)
+    )
     if layer is not None:
-        layer.__class__ = _DraftRowDecoderLayer if report["bound"] else DecoderLayer
+        layer.__class__ = (
+            _DraftRowDecoderLayer if (report["bound"] or grouped_bound) else DecoderLayer
+        )
+    if grouped_bound and not report.get("bound"):
+        report = dict(report)
+        report["moe_grouped_verify_bound"] = True
     return report
 
 

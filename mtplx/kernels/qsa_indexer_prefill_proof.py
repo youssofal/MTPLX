@@ -26,7 +26,7 @@ import mlx.core as mx
 
 from mtplx.kernels import qsa_indexer_prefill as backend
 
-__all__ = ["blocks_metal"]
+__all__ = ["blocks_metal", "warmup_proofs"]
 
 
 def _traced() -> bool:
@@ -95,3 +95,63 @@ def _proven(select, q, pooled, kwargs, blocks, *, kernel, proven, note, stats, u
         f"{int(q.shape[1])} rows and {blocks} blocks",
     )
     return ours
+
+
+def warmup_proofs(
+    *,
+    num_heads: int = 8,
+    head_dim: int = 128,
+    ratio: int = 4,
+    topk: int = 512,
+    dtype=None,
+    include_kept: bool = True,
+) -> dict[str, bool | None]:
+    """Run tiny eager proofs for the ``simd`` and ``kept`` prefill selectors at load.
+
+    Allocates <= 4 MB of synthetic inputs and compares each fast selector
+    element-for-element against the network selector before any live request,
+    eliminating the first-4K/32K-prefill verification dip.
+    """
+
+    if not (mx.metal.is_available() and mx.default_device() == mx.gpu):
+        return {"simd": backend.simd_topk_proven(), "kept": backend.kept_topk_proven()}
+    dt = mx.bfloat16 if dtype is None else dtype
+    h = max(1, int(num_heads))
+    d = max(1, int(head_dim))
+    r = max(1, int(ratio))
+    k = max(1, int(topk))
+    rng = mx.random.key(41)
+
+    if backend.simd_topk_proven() is None and backend._simd_topk_applies("blocks", 640):
+        q_s = (mx.random.normal((1, 8, h, d), key=rng) * 0.25).astype(dt)
+        p_s = (mx.random.normal((1, 640, d), key=rng) * 0.25).astype(dt)
+        mx.eval(q_s, p_s)
+        blocks_metal(
+            q_s,
+            p_s,
+            pos_start=640 * r - 8,
+            total_tokens=640 * r,
+            logical_blocks=640,
+            block_topk=k,
+            compress_ratio=r,
+        )
+
+    if (
+        include_kept
+        and backend.kept_topk_proven() is None
+        and backend._kept_topk_applies("blocks", 8192)
+    ):
+        q_k = (mx.random.normal((1, 2, h, d), key=rng) * 0.25).astype(dt)
+        p_k = (mx.random.normal((1, 8192, d), key=rng) * 0.25).astype(dt)
+        mx.eval(q_k, p_k)
+        blocks_metal(
+            q_k,
+            p_k,
+            pos_start=8192 * r - 2,
+            total_tokens=8192 * r,
+            logical_blocks=8192,
+            block_topk=k,
+            compress_ratio=r,
+        )
+
+    return {"simd": backend.simd_topk_proven(), "kept": backend.kept_topk_proven()}

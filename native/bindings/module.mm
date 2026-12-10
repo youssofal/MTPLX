@@ -1294,6 +1294,22 @@ NB_MODULE(_engine, m) {
   m.def("abi_probe", [](const mx::array& a) { return (int64_t)a.size(); }, "a"_a);
   m.def("write_history_rows", &write_history_rows, "history"_a, "rows"_a, "offset"_a);
   m.def(
+      "mmap_safetensors_buffer",
+      [](const std::string& path, uint64_t byte_offset, uint64_t byte_len) -> nb::object {
+        std::optional<MmapZeroCopyBuffer> res;
+        {
+          nb::gil_scoped_release release;
+          res = mmap_file_region_zero_copy(path, byte_offset, byte_len);
+        }
+        if (!res.has_value()) {
+          return nb::none();
+        }
+        return nb::make_tuple(nb::cast(std::move(res->array)), nb::int_(res->head_pad));
+      },
+      "path"_a,
+      "byte_offset"_a,
+      "byte_len"_a);
+  m.def(
       "commit_kv_pair",
       [](const mx::array& keys,
          const mx::array& values,

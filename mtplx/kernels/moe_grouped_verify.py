@@ -5292,6 +5292,52 @@ def folded_route_glu_shared(
 # ---------------------------------------------------------------------------
 
 
+def _is_dual_die_80c(gpu_cores: Optional[int] = None) -> bool:
+    """True on high-core dual-die Apple Silicon (e.g. 80-core M5 Ultra)."""
+    if gpu_cores is not None:
+        return int(gpu_cores) >= 65
+    try:
+        from mtplx import nax_detect
+
+        if _m27.gpu_core_count() >= 65 or nax_detect.dual_die_gpu():
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _fused_down_routed_sgs(
+    top_k: int,
+    *,
+    has_shared: bool = True,
+    gpu_cores: Optional[int] = None,
+) -> int:
+    """Select routed simdgroup count per TG for ``fused_routed_down_shared``.
+
+    Class A bit-exact for any ``1 <= routed_sgs <= top_k`` because each slot
+    writes its independent ``dots[slot][0..3]`` before the barrier and SG 0
+    combines slots ``0..TOP_K-1`` in identical sequential order.
+
+    Default keeps ``5`` routed simdgroups for ``top_k == 10`` across all
+    Apple Silicon tiers (measured faster than 10 SGs on 80-core hardware
+    due to higher threadgroup occupancy) while exposing
+    ``MTPLX_MOE_FUSED_DOWN_ROUTED_SGS`` for diagnostic sweeps.
+    """
+    from mtplx.backends.fences import M1_MAX_THREADS_PER_THREADGROUP
+
+    tk = max(1, int(top_k))
+    max_sgs = min(tk, (M1_MAX_THREADS_PER_THREADGROUP // 32) - (1 if has_shared else 0))
+    raw = (os.environ.get("MTPLX_MOE_FUSED_DOWN_ROUTED_SGS") or "").strip()
+    if raw:
+        try:
+            forced = int(raw)
+            if 1 <= forced <= max_sgs:
+                return forced
+        except ValueError:
+            pass
+    return 5 if tk == 10 else min(tk, 4)
+
+
 def _fused_routed_down_shared_sources(
     rows: int,
     hidden: int,
@@ -5311,6 +5357,7 @@ def _fused_routed_down_shared_sources(
     routed_mode: str = "affine",
     routed_h32: bool = False,
     has_signs: bool = False,
+    routed_sgs: Optional[int] = None,
 ) -> tuple[str, str, int]:
     m, h, ni, tk = int(rows), int(hidden), int(inter), int(top_k)
     rb, rg = int(routed_bits), int(routed_group)
@@ -5331,8 +5378,12 @@ def _fused_routed_down_shared_sources(
     scale_div = rg // vpt
     wtype = "uint2" if fast else "uint"
 
-    routed_sgs = 5 if tk == 10 else min(tk, 4)
-    total_sgs = routed_sgs + (1 if has_shared else 0)
+    eff_routed_sgs = (
+        int(routed_sgs)
+        if routed_sgs is not None
+        else _fused_down_routed_sgs(tk, has_shared=has_shared)
+    )
+    total_sgs = eff_routed_sgs + (1 if has_shared else 0)
     threads = total_sgs * 32
 
     use_q4_load = (not is_lut4) and (rb == 4 and fast)
@@ -5356,7 +5407,7 @@ def _fused_routed_down_shared_sources(
     constant constexpr uint WBYTES = {wbytes}u;
     constant constexpr uint GPROW = {gprow}u;
     constant constexpr uint BPT = {bpt}u;
-    constant constexpr uint ROUTED_SGS = {routed_sgs}u;
+    constant constexpr uint ROUTED_SGS = {eff_routed_sgs}u;
     """
     if is_lut4:
         header += _stream_lut4_helpers(fast, h32=use_h32, has_signs=use_signs, prefix="r_")
@@ -5683,6 +5734,7 @@ def fused_routed_down_shared_standalone_metal(
     routed_h32: bool = False,
     has_signs: bool = False,
     scale_dtype: Optional[Any] = None,
+    routed_sgs: Optional[int] = None,
 ) -> str:
     """Emit a standalone compilable ``.metal`` unit for ``fused_routed_down_shared``."""
 
@@ -5696,6 +5748,7 @@ def fused_routed_down_shared_standalone_metal(
         hc_count, has_residual, use_gate_table,
         stream_hint=stream_hint, routed_mode=routed_mode,
         routed_h32=routed_h32, has_signs=use_signs,
+        routed_sgs=routed_sgs,
     )
     sc_t = "__R_SCALE_T__" if is_lut4 else "bfloat"
     params = [
@@ -5772,6 +5825,7 @@ def _fused_routed_down_shared_kernel(
     routed_h32: bool = False,
     has_signs: bool = False,
     scale_dtype: Optional[Any] = None,
+    routed_sgs: Optional[int] = None,
 ):
     """Single-launch fused routed down + parallel shared down SG + exact combine + residual."""
 
@@ -5784,10 +5838,16 @@ def _fused_routed_down_shared_kernel(
     use_h32 = bool(is_lut4 and routed_h32)
     use_signs = bool(use_h32 and has_signs)
     eff_sd = dtype if scale_dtype is None else scale_dtype
+    eff_sgs = (
+        int(routed_sgs)
+        if routed_sgs is not None
+        else _fused_down_routed_sgs(tk, has_shared=has_shared)
+    )
 
     header, source, threads = _fused_routed_down_shared_sources(
         m, h, ni, tk, rb, rg, has_shared, si, sb, sg, hc, has_residual, use_gate_table,
         stream_hint=bool(stream_hint), routed_mode=rm, routed_h32=use_h32, has_signs=use_signs,
+        routed_sgs=eff_sgs,
     )
     input_names = ["routed_h", "weights", "scales"]
     if not is_lut4:
@@ -5806,8 +5866,9 @@ def _fused_routed_down_shared_kernel(
     m_tag = "m1" if m == 1 else "mw"
     mode_tag = f"_lm4{'_h32' if use_h32 else ''}{'_sg' if use_signs else ''}{_scale_tag(eff_sd, dtype)}" if is_lut4 else ""
     st_tag = "_st" if bool(stream_hint) else ""
+    sg_tag = f"_rsg{eff_sgs}" if eff_sgs != (5 if tk == 10 else min(tk, 4)) else ""
     kernel = mx.fast.metal_kernel(
-        name=f"mtplx_moe_fused_down_{tag}_{m_tag}_h{h}_i{ni}_k{tk}_b{rb}g{rg}{mode_tag}{sh_tag}{st_tag}" + kernel_suffix(dtype),
+        name=f"mtplx_moe_fused_down_{tag}_{m_tag}_h{h}_i{ni}_k{tk}_b{rb}g{rg}{mode_tag}{sh_tag}{st_tag}{sg_tag}" + kernel_suffix(dtype),
         input_names=input_names,
         output_names=["output"],
         header=_specialize_with_rscale(header, dtype, eff_sd if is_lut4 else None),
@@ -5859,6 +5920,7 @@ def fused_routed_down_shared(
     use_gate_table = has_shared and gate_tbl is not None
     w_in, s_in, b_in = _maybe_view1(w, s, b, use_one_expert_view=use_one_expert_view)
 
+    eff_sgs = _fused_down_routed_sgs(top_k, has_shared=has_shared)
     kernel, threads = _fused_routed_down_shared_kernel(
         rows, hidden, inter, top_k,
         int(routed_bits), int(routed_group),
@@ -5866,6 +5928,7 @@ def fused_routed_down_shared(
         hc_count, has_residual, use_gate_table, dtype,
         _m27.stream_weight_hint_enabled(),
         rm, use_h32, use_signs, s.dtype if is_lut4 else None,
+        eff_sgs,
     )
     inputs: list[mx.array] = [routed_h, w_in, s_in]
     if not is_lut4:
@@ -6694,6 +6757,43 @@ def reduce_precomputed_shared_residual(
 # ---------------------------------------------------------------------------
 
 
+def _fused_down_max_m(
+    packing: GroupedMoePacking,
+    *,
+    gpu_cores: Optional[int] = None,
+) -> int:
+    """Upper row width ``M`` that prefers single-launch ``fused_routed_down_shared``.
+
+    On 80-core dual-die hardware, single-launch ``fused_routed_down_shared``
+    stays faster through ``M <= 16`` on 4-bit packs and ``M <= 12`` on 8-bit
+    packs (switching to 2-launch coalesced ``grouped_routed_down`` at
+    ``M >= 13`` on 8-bit); M5 Max and M1-M4 keep the exact ``M <= 10``
+    crossover unchanged.  Both thresholds are
+    env-tunable via ``MTPLX_MOE_GROUPED_FUSED_MAX_M`` and
+    ``MTPLX_MOE_GROUPED_FUSED_MAX_M_Q8``.
+    """
+    is_q8 = int(packing.eff_routed_down_bits) >= 8
+    if is_q8:
+        raw_q8 = (os.environ.get("MTPLX_MOE_GROUPED_FUSED_MAX_M_Q8") or "").strip()
+        if raw_q8:
+            try:
+                return max(0, int(raw_q8))
+            except ValueError:
+                pass
+    raw = (os.environ.get("MTPLX_MOE_GROUPED_FUSED_MAX_M") or "").strip()
+    if raw:
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            pass
+    if _is_dual_die_80c(gpu_cores):
+        # Measured on 80-core dual-die Apple Silicon (1.2 TB/s):
+        # - 4-bit: 1-launch fused_routed_down_shared beats 2-launch grouped through M=16 (-1.3 to -1.5 ms/48L).
+        # - 8-bit: 1-launch fused beats 2-launch grouped through M=12 (-0.47 ms at M=9); grouped wins at M>=13.
+        return 12 if is_q8 else 16
+    return 10
+
+
 def _resolve_down_mode(
     down_mode: str,
     rows: int,
@@ -6701,6 +6801,8 @@ def _resolve_down_mode(
     geom: GroupedMoeGeometry,
     dtype: Any,
     has_residual: bool,
+    *,
+    gpu_cores: Optional[int] = None,
 ) -> str:
     """Select ``"fused"`` (1-launch) or ``"grouped"`` (2-launch coalesced) for down + combine."""
 
@@ -6711,16 +6813,7 @@ def _resolve_down_mode(
         return "grouped"
     if mode in ("fused", "hybrid"):
         return "fused"
-    # "auto": measured winners on Apple Silicon across all packings & geometries:
-    # - M <= 10 (all decode and typical speculative verify widths): generalized
-    #   single-launch ``fused_routed_down_shared`` (works for Q4/Q8, g32/g64,
-    #   fast/plain, BF16/FP16, with or without residual or shared expert),
-    #   saving 1 full Metal launch/layer (-40 to -48 launches/rd) and avoiding
-    #   the down_buf DRAM round-trip.
-    # - M >= 11 (wide copy-window widths M = 12, 13, 16): coalesced 2-launch
-    #   ``grouped_routed_down`` + ``reduce_shared_residual`` saves >60% down
-    #   weight reads.
-    if int(rows) <= 10:
+    if int(rows) <= _fused_down_max_m(packing, gpu_cores=gpu_cores):
         return "fused"
     return "grouped"
 

@@ -461,6 +461,110 @@ def _pick_kernel(k: int, with_ids: bool):
         ensure_row_contiguous=True,
     )
 
+_PICK_LOGPROBS_SOURCE_TEMPLATE = """
+    uint ident[TOP];
+    uint by_value[TOP];
+    float probs_local[TOP];
+    float mass[TOP];
+    uint place[TOP];
+    for (uint i = 0u; i < TOP; ++i) {{
+        ident[i] = {ident_expr};
+        const float p_val = metal::precise::exp(cand_logprobs[i]);
+        probs_local[i] = p_val;
+        cand_probs_out[i] = p_val;
+        by_value[i] = i;
+        mass[i] = 0.0f;
+        place[i] = ident[i];
+    }}
+    for (uint i = 0u; i < TOP; ++i) {{
+        const float value = cand_vals[i];
+        uint rank = 0u;
+        for (uint j = 0u; j < TOP; ++j) {{
+            const float other = cand_vals[j];
+            rank += (other > value || (other == value && ident[j] < ident[i])) ? 1u : 0u;
+        }}
+        by_value[min(rank, TOP - 1u)] = i;
+    }}
+    float kept[TOP];
+    float before = 0.0f;
+    const float cut = top_p[0];
+    for (uint r = 0u; r < TOP; ++r) {{
+        const uint i = by_value[r];
+        const float p = probs_local[i];
+        kept[i] = (before < cut) ? p : 0.0f;
+        before += p;
+    }}
+    float total = 0.0f;
+    for (uint i = 0u; i < TOP; ++i) {{
+        uint rank = 0u;
+        for (uint j = 0u; j < TOP; ++j) {{
+            rank += (ident[j] < ident[i]) ? 1u : 0u;
+        }}
+        rank = min(rank, TOP - 1u);
+        place[rank] = ident[i];
+        mass[rank] = kept[i];
+        total += kept[i];
+    }}
+    if (!(total > 0.0f)) {{
+        token[0] = (int)ident[by_value[0]];
+        return;
+    }}
+    uint pos_place[TOP];
+    float pos_mass[TOP];
+    uint n_pos = 0u;
+    for (uint i = 0u; i < TOP; ++i) {{
+        if (mass[i] > 0.0f) {{
+            pos_place[n_pos] = place[i];
+            pos_mass[n_pos] = mass[i];
+            n_pos += 1u;
+        }}
+    }}
+    if (n_pos == 0u) {{
+        token[0] = (int)ident[by_value[0]];
+        return;
+    }}
+    const float u = uniform[0];
+    float running = 0.0f;
+    uint pick = 0u;
+    for (uint i = 0u; i < n_pos; ++i) {{
+        running += pos_mass[i];
+        if (running / total <= u) {{
+            pick = i + 1u;
+        }}
+    }}
+    pick = min(pick, n_pos - 1u);
+    token[0] = (int)pos_place[pick];
+"""
+
+_PICK_LOGPROBS_SOURCE_WITH_IDS = _PICK_LOGPROBS_SOURCE_TEMPLATE.format(
+    ident_expr="(uint)ids[(uint)cand_local[i]]"
+)
+_PICK_LOGPROBS_SOURCE_DIRECT = _PICK_LOGPROBS_SOURCE_TEMPLATE.format(
+    ident_expr="(uint)cand_local[i]"
+)
+
+
+@lru_cache(maxsize=64)
+def _pick_logprobs_kernel(k: int, with_ids: bool):
+    if with_ids:
+        return mx.fast.metal_kernel(
+            name=f"mtplx_qwen4_draft_pick_lp_ids_k{k}",
+            input_names=["cand_local", "cand_vals", "cand_logprobs", "ids", "uniform", "top_p"],
+            output_names=["token", "cand_probs_out"],
+            header=_PICK_HEADER_TEMPLATE.format(k=int(k)),
+            source=_PICK_LOGPROBS_SOURCE_WITH_IDS,
+            ensure_row_contiguous=True,
+        )
+    return mx.fast.metal_kernel(
+        name=f"mtplx_qwen4_draft_pick_lp_direct_k{k}",
+        input_names=["cand_local", "cand_vals", "cand_logprobs", "uniform", "top_p"],
+        output_names=["token", "cand_probs_out"],
+        header=_PICK_HEADER_TEMPLATE.format(k=int(k)),
+        source=_PICK_LOGPROBS_SOURCE_DIRECT,
+        ensure_row_contiguous=True,
+    )
+
+
 
 _ARGMAX_IDS_HEADER_TEMPLATE = """
 #include <metal_stdlib>
@@ -1341,21 +1445,53 @@ class Qwen4DraftProgram:
                     )
 
                 assert uniform_1d is not None
-                cand_local, cand_vals, cand_probs = _device_topk_support(
-                    row,
-                    top_k=top_k,
-                    temperature=temperature,
-                )
-                next_tok = _device_inverse_cdf_pick(
-                    cand_local,
-                    cand_vals,
-                    cand_probs,
-                    uniform_1d,
-                    top_k=top_k,
-                    top_p=top_p,
-                    ids_mx=ids_mx,
-                    ascending=ascending,
-                )
+                if (
+                    mx.metal.is_available()
+                    and mx.default_device() == mx.gpu
+                    and 1 <= int(top_k) <= 64
+                    and metal_topk_logprobs.supported(row, int(top_k))
+                ):
+                    cand_local, cand_logprobs, cand_vals = (
+                        metal_topk_logprobs.fused_topk_logprobs_with_logits(
+                            row,
+                            int(top_k),
+                            temperature=float(temperature),
+                        )
+                    )
+                    top_p_arr = _top_p_array(top_p)
+                    u_arr = uniform_1d.astype(mx.float32).reshape(1)
+                    if ids_mx is not None:
+                        next_tok, cand_probs = _pick_logprobs_kernel(int(top_k), True)(
+                            inputs=[cand_local, cand_vals, cand_logprobs, ids_mx, u_arr, top_p_arr],
+                            grid=(1, 1, 1),
+                            threadgroup=(1, 1, 1),
+                            output_shapes=[(1,), (int(top_k),)],
+                            output_dtypes=[mx.int32, mx.float32],
+                        )
+                    else:
+                        next_tok, cand_probs = _pick_logprobs_kernel(int(top_k), False)(
+                            inputs=[cand_local, cand_vals, cand_logprobs, u_arr, top_p_arr],
+                            grid=(1, 1, 1),
+                            threadgroup=(1, 1, 1),
+                            output_shapes=[(1,), (int(top_k),)],
+                            output_dtypes=[mx.int32, mx.float32],
+                        )
+                else:
+                    cand_local, cand_vals, cand_probs = _device_topk_support(
+                        row,
+                        top_k=top_k,
+                        temperature=temperature,
+                    )
+                    next_tok = _device_inverse_cdf_pick(
+                        cand_local,
+                        cand_vals,
+                        cand_probs,
+                        uniform_1d,
+                        top_k=top_k,
+                        top_p=top_p,
+                        ids_mx=ids_mx,
+                        ascending=ascending,
+                    )
                 return (
                     next_tok,
                     cand_local,

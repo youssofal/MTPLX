@@ -2712,6 +2712,9 @@ _WIDE_AUTO_PREFILL_MIN_RAM_BYTES = 48 * 1024**3
 _WIDE_AUTO_PREFILL_MIN_HEADROOM_BYTES = 12 * 1024**3
 _DUAL_DIE_AUTO_PREFILL_CHUNK_ROWS = 8192
 _DUAL_DIE_AUTO_PREFILL_MIN_HEADROOM_BYTES = 32 * 1024**3
+_DUAL_DIE_ULTRA_512G_MIN_RAM_BYTES = 384 * 1024**3
+_DUAL_DIE_ULTRA_512G_PREFILL_CHUNK_ROWS = 16384
+_DUAL_DIE_ULTRA_512G_MIN_HEADROOM_BYTES = 24 * 1024**3
 _TAIL_COALESCE_MIN_CHUNK_ROWS = 2048
 _TAIL_COALESCE_MAX_RATIO = 1.25
 _TAIL_COALESCE_MAX_ROWS = 4096
@@ -2794,6 +2797,12 @@ def _auto_default_prefill_chunk_size(context_tokens: int | None = None) -> int:
             except Exception:
                 cores = 0
             if is_dual_die_high_ram_host(gpu_cores=cores, total_ram_bytes=effective_ram):
+                if (
+                    effective_ram >= _DUAL_DIE_ULTRA_512G_MIN_RAM_BYTES
+                    and cores >= 65
+                    and headroom >= _DUAL_DIE_ULTRA_512G_MIN_HEADROOM_BYTES
+                ):
+                    return _DUAL_DIE_ULTRA_512G_PREFILL_CHUNK_ROWS
                 return _DUAL_DIE_AUTO_PREFILL_CHUNK_ROWS
     return _WIDE_AUTO_PREFILL_CHUNK_ROWS
 

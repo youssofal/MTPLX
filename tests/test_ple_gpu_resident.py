@@ -681,11 +681,16 @@ def test_gpu_resident_ple_table_from_sidecar_and_stateful_parity(
     try:
         sidecar = emb_gpu.ngram_embedding._sidecar
         if mode == "sharded":
-            assert estimate_sidecar_table_bytes([p0, p1])[0] == p0.stat().st_size + p1.stat().st_size
+            est_total, est_max = estimate_sidecar_table_bytes([p0, p1])
+            assert est_total == estimate_sidecar_table_bytes(sidecar)[0]
+            assert est_total <= p0.stat().st_size + p1.stat().st_size
+            assert (est_max < est_total) if bits > 0 else (est_max == est_total)
             assert should_use_gpu_ple([p0, p1], 1 * GIB, 64 * GIB) is True
         table = GpuResidentPLETable.from_sidecar(sidecar, emb_gpu)
-        expected_load_kind = "mx_load_sharded" if mode == "sharded" else "mx_load_safetensors"
-        assert table.load_kind == expected_load_kind
+        if mode == "sharded":
+            assert table.load_kind == "mx_load_sharded"
+        else:
+            assert table.load_kind in ("mx_load_safetensors", "mmap_zero_copy")
 
         pins = table.pin_arrays()
         assert len(pins) == (4 if bits == 0 else 6)

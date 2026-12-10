@@ -134,8 +134,12 @@ PIN_META_ENV = "MTPLX_PLE_PIN_META"
 NOCACHE_ENV = "MTPLX_PLE_NOCACHE"
 HOT_CACHE_MB_ENV = "MTPLX_PLE_HOT_CACHE_MB"
 PLE_NOCACHE_AUTO_ON_RAM_BYTES = 36 * (1024**3)
+PLE_HOT_CACHE_96G_RAM_BYTES = 96 * (1024**3)
+PLE_HOT_CACHE_192G_RAM_BYTES = 192 * (1024**3)
 DEFAULT_SMALL_MINCORE_LIMIT = 512
 DEFAULT_HOT_CACHE_MB = 64
+DEFAULT_HOT_CACHE_MB_96G = 256
+DEFAULT_HOT_CACHE_MB_192G = 512
 
 _TRUE = frozenset({"1", "true", "yes", "on"})
 _FALSE = frozenset({"", "0", "false", "no", "off"})
@@ -375,16 +379,33 @@ def nocache_enabled(total_memory_bytes: int | None = None) -> bool:
     return False
 
 
-def hot_cache_mb_default() -> int:
-    """Default C++ direct-mapped hot-row cache budget in MiB (0 disables)."""
+def hot_cache_mb_default(total_memory_bytes: int | None = None) -> int:
+    """Default C++ direct-mapped hot-row cache budget in MiB (0 disables).
+
+    Scales with unified memory headroom when ``MTPLX_PLE_HOT_CACHE_MB`` is unset:
+    - ``<= 64 GiB`` (or unknown): ``64 MiB`` (zero RAM regression on tight Macs)
+    - ``96..191 GiB`` (e.g. 128 GB M5 Max): ``256 MiB`` (4x hot-row cache)
+    - ``>= 192 GiB``: ``512 MiB``
+    """
 
     raw = os.environ.get(HOT_CACHE_MB_ENV)
-    if raw is None or raw.strip() == "":
-        return DEFAULT_HOT_CACHE_MB
-    val = int(raw.strip())
-    if val < 0:
-        raise ValueError(f"{HOT_CACHE_MB_ENV} must be non-negative, got {raw!r}")
-    return val
+    if raw is not None and raw.strip() != "":
+        val = int(raw.strip())
+        if val < 0:
+            raise ValueError(f"{HOT_CACHE_MB_ENV} must be non-negative, got {raw!r}")
+        return val
+    if total_memory_bytes is not None:
+        mem_bytes = int(total_memory_bytes)
+    else:
+        try:
+            mem_bytes = int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_PHYS_PAGES"))
+        except (AttributeError, OSError, TypeError, ValueError):
+            mem_bytes = 0
+    if mem_bytes >= PLE_HOT_CACHE_192G_RAM_BYTES:
+        return DEFAULT_HOT_CACHE_MB_192G
+    if mem_bytes >= PLE_HOT_CACHE_96G_RAM_BYTES:
+        return DEFAULT_HOT_CACHE_MB_96G
+    return DEFAULT_HOT_CACHE_MB
 
 
 def _record_native_decline(reason: str, detail: str = "") -> None:

@@ -214,10 +214,17 @@ def test_auto_default_prefill_chunk_size_dual_die_gate(monkeypatch: pytest.Monke
     monkeypatch.delenv("MTPLX_MEMORY_BUDGET", raising=False)
     monkeypatch.setattr(mx, "get_active_memory", lambda: 100 * GIB)
 
-    # 80c / 512 GiB -> 8192
-    monkeypatch.setattr(gen, "_effective_prefill_ram_bytes", lambda: 512 * GIB)
+    # 80c / 192 GiB -> 8192; 80c / 512 GiB -> 16384
     monkeypatch.setattr(nax_q8, "gpu_core_count", lambda: 80)
+    monkeypatch.setattr(gen, "_effective_prefill_ram_bytes", lambda: 192 * GIB)
     assert gen._auto_default_prefill_chunk_size(context_tokens=26_000) == 8192
+    monkeypatch.setattr(gen, "_effective_prefill_ram_bytes", lambda: 512 * GIB)
+    assert gen._auto_default_prefill_chunk_size(context_tokens=26_000) == 16384
+    ultra_stamp = fs.fast_lane_env_stamp(
+        "qwen4_exp",
+        capabilities=(fs.TENSOR_UNIT_GPU, fs.DUAL_DIE_HIGH_RAM_GPU, fs.DUAL_DIE_ULTRA_512G_GPU),
+    )
+    assert ultra_stamp["MTPLX_QWEN4_PREFILL_WIDE_CHUNK"] == "16384"
 
     # Force fallback keeps 4096.
     monkeypatch.setenv("MTPLX_FORCE_GPU_FAMILY_FALLBACK", "1")

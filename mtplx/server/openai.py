@@ -1749,6 +1749,7 @@ def _served_family_env_stamp(args: argparse.Namespace) -> dict[str, str]:
     try:
         from mtplx.backends.family_settings import (
             DUAL_DIE_HIGH_RAM_GPU,
+            DUAL_DIE_ULTRA_512G_GPU,
             TENSOR_UNIT_GPU,
             fast_lane_env_stamp,
             smode_env_stamp,
@@ -1760,6 +1761,8 @@ def _served_family_env_stamp(args: argparse.Namespace) -> dict[str, str]:
             caps.append(TENSOR_UNIT_GPU)
             if _qwen4_dual_die_high_ram_gpu():
                 caps.append(DUAL_DIE_HIGH_RAM_GPU)
+                if _qwen4_dual_die_ultra_512g_gpu():
+                    caps.append(DUAL_DIE_ULTRA_512G_GPU)
         capabilities = tuple(caps)
         raw_attn_arg = getattr(args, "attention_quant", None)
         resolved_attn_quant = (
@@ -1907,6 +1910,22 @@ def _qwen4_dual_die_high_ram_gpu() -> bool:
         from mtplx.kernels.nax_q8_matmul import gpu_core_count
 
         return is_dual_die_high_ram_host(
+            gpu_cores=int(gpu_core_count()),
+            total_ram_bytes=_effective_prefill_ram_bytes(),
+        )
+    except Exception:
+        return False
+
+
+def _qwen4_dual_die_ultra_512g_gpu() -> bool:
+    """Whether this host has >= 65 GPU cores and >= 384 GiB effective RAM."""
+
+    try:
+        from mtplx.backends.family_settings import is_dual_die_ultra_512g_host
+        from mtplx.generation import _effective_prefill_ram_bytes
+        from mtplx.kernels.nax_q8_matmul import gpu_core_count
+
+        return is_dual_die_ultra_512g_host(
             gpu_cores=int(gpu_core_count()),
             total_ram_bytes=_effective_prefill_ram_bytes(),
         )
@@ -29316,10 +29335,23 @@ def _run_prefill_admission(
     if _engine_idle_temporaries_bytes(state) > 0:
         early_temps_reclaimed = _release_engine_idle_temporaries(state)
         if early_temps_reclaimed > 0:
+            skip_early_pool_clear = False
             try:
-                _release_allocator_pool()
+                from mtplx.server.prefill_safety import should_skip_prefill_cache_clear
+
+                pre_snap = measure()
+                skip_early_pool_clear = should_skip_prefill_cache_clear(
+                    engine_bytes=pre_snap["engine"],
+                    limit_bytes=limit,
+                    cache_bytes=pre_snap["cache"],
+                )
             except Exception:
-                pass
+                skip_early_pool_clear = False
+            if not skip_early_pool_clear:
+                try:
+                    _release_allocator_pool()
+                except Exception:
+                    pass
     now = measure()
     if now["active"] <= 0:
         return None
@@ -48389,20 +48421,38 @@ def _background_warmup_enabled() -> bool:
     return raw not in ("0", "false", "no", "off")
 
 
+def _state_is_qwen4_exp(state: Any) -> bool:
+    """True when ``state`` is serving a ``qwen4_exp`` (Flash-Next) model."""
+    rt = getattr(state, "runtime", None)
+    model = getattr(rt, "model", None) if rt is not None else None
+    mtype = str(
+        getattr(model, "model_type", "")
+        or getattr(getattr(model, "args", None), "model_type", "")
+        or getattr(rt, "model_type", "")
+        or ""
+    ).strip().lower()
+    if mtype == "qwen4_exp":
+        return True
+    cfg = getattr(rt, "config", None)
+    if isinstance(cfg, Mapping) and str(cfg.get("model_type") or "").strip().lower() == "qwen4_exp":
+        return True
+    return False
+
+
 def _warmup_ladder_contexts(state: Any) -> list[int]:
     """Prompt-token classes the background ladder warms, smallest first.
 
-    Default 512 + 2560: 512 covers the short-prompt decode-verify shape
+    Default 512 + 2560 (extended to 512 + 2560 + 4096 for ``qwen4_exp`` so
+    the 4K prefill shape and ``cap=8192`` KV bucket warm outside the first
+    live 4K prompt): 512 covers the short-prompt decode-verify shape
     classes (compiled traces, masks, attention pipelines at shallow KV);
     2560 crosses the 2048-token prefill chunk class + tail and runs a
     short decode at real depth (the original Lane E extended pass).
-    Deeper classes are not worth their idle GPU time by default (first
-    touch at 8k measured only ~2 tok/s of tax) but the ladder is
-    env-tunable for machines/models where they are.
+    Deeper classes remain env-tunable via ``MTPLX_WARMUP_LADDER``.
     """
     raw = os.environ.get("MTPLX_WARMUP_LADDER")
     if raw is None:
-        raw = "512,2560"
+        raw = "512,2560,4096" if _state_is_qwen4_exp(state) else "512,2560"
     raw = raw.strip()
     contexts: list[int] = []
     for part in raw.split(","):
@@ -62962,6 +63012,24 @@ def _apply_backend_server_defaults(
             q4_moe_depth = 2
         if 1 <= q4_moe_depth <= 5:
             args.depth = q4_moe_depth
+    if (
+        _served_model_family(args) == "qwen4_exp"
+        and not _server_flag_present(
+            explicit_flags, "depth", "mtp-depth", "speculative-depth"
+        )
+    ):
+        raw_exp_depth = (
+            os.environ.get("MTPLX_QWEN4_EXP_DEFAULT_DEPTH")
+            or os.environ.get("MTPLX_QWEN4_MTP_DEPTH")
+            or ""
+        ).strip()
+        if raw_exp_depth:
+            try:
+                q4_exp_depth = int(raw_exp_depth)
+            except (TypeError, ValueError):
+                q4_exp_depth = 0
+            if 1 <= q4_exp_depth <= 5:
+                args.depth = q4_exp_depth
     if backend.backend_id != GEMMA4_BACKEND:
         return
 

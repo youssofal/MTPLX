@@ -223,8 +223,43 @@ def _install_qwen4_moe_grouped_verify(runtime: Any) -> dict[str, Any] | None:
                 )
                 logger.warning(warn_msg)
                 print(warn_msg, file=sys.stderr, flush=True)
+    mtp_m = getattr(text_m, "mtp", None)
+    mtp_layers_m = getattr(mtp_m, "layers", ()) if mtp_m is not None else ()
+    mtp_moe_layers_m = tuple(
+        layer
+        for layer in mtp_layers_m
+        if getattr(getattr(layer, "mlp", None), "switch_mlp", None) is not None
+    )
+    if mtp_moe_layers_m:
+        mtp_down_mode = (
+            os.environ.get("MTPLX_QWEN4_MOE_COALESCED_DOWN", "auto")
+            .strip()
+            .lower()
+            or "auto"
+        )
+        mtp_coalesced_report = moe_grouped_verify.install(
+            mtp_moe_layers_m,
+            rows=(1, 2, 3, 4, 5, 6),
+            down_mode=mtp_down_mode,
+        )
+        runtime.qwen4_mtp_moe_coalesced_report = mtp_coalesced_report
+        mtp_bound = int(mtp_coalesced_report.get("bound") or 0)
+        mtp_total = int(mtp_coalesced_report.get("layers") or len(mtp_moe_layers_m))
+        print(
+            "[mtplx] moe_grouped_verify (mtp draft) installed: "
+            f"bound={mtp_bound}/{mtp_total} rows=(1..6) down_mode={mtp_down_mode}",
+            flush=True,
+        )
+        if mtp_bound < mtp_total:
+            declined = mtp_coalesced_report.get("declined") or {}
+            warn_msg = (
+                f"[mtplx] WARNING: moe_grouped_verify (mtp draft) declined binding on "
+                f"{mtp_total - mtp_bound}/{mtp_total} layer(s) (declined={declined})"
+            )
+            logger.warning(warn_msg)
+            print(warn_msg, file=sys.stderr, flush=True)
     _s3_rep = getattr(runtime, "qwen4_m4_stage3_report", None)
-    if moe_layers_m and not (
+    if (moe_layers_m or mtp_moe_layers_m) and not (
         isinstance(_s3_rep, dict) and (_s3_rep.get("moe_draft_row") or {}).get("bound")
     ):
         from .qwen4_m4_stage3 import install_draft_row_layer
@@ -1644,17 +1679,43 @@ def _warmup_qwen4_prefill_kernels(model: Any, config: dict[str, Any] | None) -> 
 
     top_k = max(1, int(tc.get("num_experts_per_tok") or 8))
     act_dtype = _resolve_qwen4_activation_dtype(inner, tc)
-    rows_samples = (4096 * top_k, 256 * top_k)
+    rows_samples = (256 * top_k, 4096 * top_k, 8192 * top_k)
 
-    # Group distinct lut4_lm MoE geometries from module metadata only.
-    from .kernels import gdn_chunked_wy_nax, prefill_moe_tiles
+    # Group distinct lut4_lm and affine MoE geometries from module metadata only.
+    from .kernels import gdn_chunked_wy_nax, prefill_moe_tiles, qsa_indexer_prefill_proof
 
     fused_h32_on = prefill_moe_tiles.fused_out_h32_enabled()
     lut4_groups: dict[tuple, dict[str, Any]] = {}
+    affine_groups: dict[tuple, dict[str, Any]] = {}
+    qsa_geoms: set[tuple[int, int, int, int]] = set()
     gdn_geoms: set[tuple[int, int, int, int]] = set()
     for layer in layers:
         mlp = getattr(layer, "mlp", None)
         sw = getattr(mlp, "switch_mlp", None)
+        if sw is not None and str(getattr(sw, "mode", "affine")) == "affine":
+            gu_w = getattr(sw, "gu_weight", None)
+            if isinstance(gu_w, mx.array) and gu_w.ndim == 3:
+                gs = int(getattr(sw, "group_size", 64) or 64)
+                bits = int(getattr(sw, "bits", 4) or 4)
+                if bits in (4, 8) and gs in (32, 64):
+                    pack_factor = 32 // bits
+                    experts = int(gu_w.shape[0])
+                    inter = int(gu_w.shape[1]) // 2
+                    hidden = int(gu_w.shape[2]) * pack_factor
+                    if hidden >= 256 and inter >= 64:
+                        akey = (str(act_dtype), gs, bits, experts, hidden, inter)
+                        aslot = affine_groups.setdefault(
+                            akey,
+                            {"dtype": act_dtype, "warm_down": False},
+                        )
+                        dp = getattr(sw, "down_proj", None)
+                        if (
+                            dp is not None
+                            and str(getattr(dp, "mode", "affine")) == "affine"
+                            and int(getattr(dp, "bits", 0) or 0) == bits
+                            and int(getattr(dp, "group_size", 0) or 0) == gs
+                        ):
+                            aslot["warm_down"] = True
         if sw is not None and str(getattr(sw, "mode", "affine")) == "lut4_lm":
             gu_w = getattr(sw, "gu_lut4_weight", None)
             gu_s = getattr(sw, "gu_scales", None)
@@ -1704,9 +1765,20 @@ def _warmup_qwen4_prefill_kernels(model: Any, config: dict[str, Any] | None) -> 
             dv = int(getattr(lin, "head_v_dim", 0) or 0)
             if hk > 0 and hv > 0 and dk > 0 and dv > 0:
                 gdn_geoms.add((hk, dk, hv, dv))
+        attn = getattr(layer, "self_attn", None)
+        indexer = getattr(attn, "indexer", None)
+        if indexer is not None:
+            nh = int(getattr(indexer, "n_heads", 0) or 0)
+            hd = int(getattr(indexer, "head_dim", 0) or 0)
+            ratio = int(getattr(attn, "compress_ratio", 4) or 4)
+            topk_b = int(getattr(attn, "indexer_topk", 512) or 512)
+            if nh > 0 and hd > 0 and ratio > 0 and topk_b > 0:
+                qsa_geoms.add((nh, hd, ratio, topk_b))
 
     t0 = time.perf_counter()
     lut4_verified = 0
+    affine_verified = 0
+    qsa_proofs_warmed = 0
     gdn_wy_verified = 0
     errors: list[str] = []
     for (_dt_s, _sdt_s, gs, bits, experts, hidden, inter), slot in lut4_groups.items():
@@ -1738,6 +1810,39 @@ def _warmup_qwen4_prefill_kernels(model: Any, config: dict[str, Any] | None) -> 
             errors.append(f"lut4:{type(exc).__name__}:{exc}")
             logger.warning("[prefill-warmup] lut4_lm warmup skipped after error: %s", exc)
 
+    for (_dt_s, gs, bits, experts, hidden, inter), slot in affine_groups.items():
+        try:
+            affine_verified += int(
+                prefill_moe_tiles.warmup_affine_canary(
+                    dtype=slot["dtype"],
+                    group_size=gs,
+                    bits=bits,
+                    experts=experts,
+                    hidden_size=hidden,
+                    inter_size=inter,
+                    rows_samples=rows_samples,
+                    warm_down=bool(slot["warm_down"]),
+                )
+            )
+        except Exception as exc:
+            errors.append(f"affine:{type(exc).__name__}:{exc}")
+            logger.warning("[prefill-warmup] affine prefill_moe_tiles warmup skipped after error: %s", exc)
+
+    for nh, hd, ratio, topk_b in sorted(qsa_geoms):
+        try:
+            res = qsa_indexer_prefill_proof.warmup_proofs(
+                num_heads=nh,
+                head_dim=hd,
+                ratio=ratio,
+                topk=topk_b,
+                dtype=act_dtype,
+            )
+            if any(v is True for v in res.values()):
+                qsa_proofs_warmed += 1
+        except Exception as exc:
+            errors.append(f"qsa_proof:{type(exc).__name__}:{exc}")
+            logger.warning("[prefill-warmup] qsa_indexer_prefill_proof warmup skipped: %s", exc)
+
     if gdn_chunked_wy_nax.enabled():
         for hk, dk, hv, dv in sorted(gdn_geoms):
             try:
@@ -1762,6 +1867,9 @@ def _warmup_qwen4_prefill_kernels(model: Any, config: dict[str, Any] | None) -> 
         "dtype": str(act_dtype),
         "lut4_verified": lut4_verified,
         "lut4_geoms": len(lut4_groups),
+        "affine_verified": affine_verified,
+        "affine_geoms": len(affine_groups),
+        "qsa_proofs_warmed": qsa_proofs_warmed,
         "gdn_wy_verified": gdn_wy_verified,
         "gdn_geoms": len(gdn_geoms),
         "elapsed_ms": elapsed_ms,
