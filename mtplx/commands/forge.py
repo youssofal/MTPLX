@@ -4019,6 +4019,7 @@ _BENIGN_COLD_START_LIFECYCLE_DECLINES = frozenset(
     {
         "key_new",
         "recording",
+        "request_start",
         "verifying",
         "warming",
     }
