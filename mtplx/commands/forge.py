@@ -1917,11 +1917,22 @@ def _already_downloaded_source(
     actually built from.
     """
 
+    effective_revision: str | None = None
     try:
-        from mtplx.hf_loader import _source_marker_matches, resolve_model_path
+        from mtplx.hf_loader import (
+            _effective_model_revision,
+            _source_marker_matches,
+            resolve_model_path,
+        )
 
+        effective_revision = _effective_model_revision(repo_id, None)
         path = resolve_model_path(repo_id, cache_dir=model_root)
-        if path.is_dir() and _source_marker_matches(path, repo_id=repo_id, revision=None):
+        if path.is_dir() and _source_marker_matches(
+            path,
+            repo_id=repo_id,
+            revision=effective_revision,
+            require_publisher_evidence=True,
+        ):
             return path, _source_sha_for_local_path(path)
     except Exception:
         pass
@@ -1929,30 +1940,48 @@ def _already_downloaded_source(
     try:
         from mtplx.hf_loader import (
             _cached_model_ready_for_repo,
+            _effective_model_revision,
             _hf_home_reuse_disabled,
             _source_marker_matches,
             resolve_hf_repo_snapshot,
             safe_model_name,
         )
 
+        if effective_revision is None:
+            effective_revision = _effective_model_revision(repo_id, None)
+
         # Also check ~/.mtplx/models when an explicit --model-root (e.g. external SSD)
         # was passed for build output while the source already lives in ~/.mtplx/models.
-        # Every fallback candidate must pass both the repository-aware identity check
-        # and the source-marker comparator (even with revision=None) so a different
-        # publisher's same-named model is never reused.
+        # Every fallback candidate must pass repository-aware identity checks and
+        # revision-aware source-marker validation, and bare-basename directories must
+        # carry explicit publisher evidence so another publisher's unmarked folder is
+        # never silently reused.
         default_mtplx_root = Path.home() / ".mtplx" / "models"
         if default_mtplx_root.is_dir():
-            for candidate_name in (
-                safe_model_name(repo_id),
-                repo_id.split("/", 1)[1] if "/" in repo_id else "",
-            ):
+            safe_name = safe_model_name(repo_id)
+            candidates: list[tuple[str, bool]] = [(safe_name, False)]
+            if "/" in repo_id:
+                bare_name = repo_id.split("/", 1)[1]
+                if bare_name and bare_name != safe_name:
+                    candidates.append((bare_name, True))
+            for candidate_name, require_pub in candidates:
                 if not candidate_name:
                     continue
                 cand = default_mtplx_root / candidate_name
                 if (
                     _is_complete_forge_source_dir(cand)
-                    and _cached_model_ready_for_repo(cand, repo_id)
-                    and _source_marker_matches(cand, repo_id=repo_id, revision=None)
+                    and _cached_model_ready_for_repo(
+                        cand,
+                        repo_id,
+                        revision=effective_revision,
+                        require_publisher_evidence=require_pub,
+                    )
+                    and _source_marker_matches(
+                        cand,
+                        repo_id=repo_id,
+                        revision=effective_revision,
+                        require_publisher_evidence=require_pub,
+                    )
                 ):
                     return cand, _source_sha_for_local_path(cand)
 
@@ -1967,8 +1996,12 @@ def _already_downloaded_source(
             if (
                 snap is not None
                 and _is_complete_forge_source_dir(snap)
-                and _cached_model_ready_for_repo(snap, repo_id)
-                and _source_marker_matches(snap, repo_id=repo_id, revision=None)
+                and _cached_model_ready_for_repo(
+                    snap, repo_id, revision=effective_revision
+                )
+                and _source_marker_matches(
+                    snap, repo_id=repo_id, revision=effective_revision
+                )
             ):
                 return snap, _source_sha_for_local_path(snap)
     except Exception:

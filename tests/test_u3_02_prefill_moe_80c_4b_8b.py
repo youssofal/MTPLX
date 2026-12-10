@@ -45,3 +45,17 @@ def test_per_op_plan_env_overrides(monkeypatch):
     monkeypatch.setenv(pmt.ENV_PLAN_DOWN, "tm=2,tn=4,rg=4,db=1,tx=32")
     assert pmt.plan(4096 * 10, 512, paired=True, bits=8, gpu_cores=80) == pmt.Plan(4, 2, 2, True, 0)
     assert pmt.plan(4096 * 10, 512, paired=False, bits=8, gpu_cores=80) == pmt.Plan(2, 4, 4, True, 32)
+
+
+def test_is_dual_die_80c_rejects_lower_core_dual_die_and_non_nax(monkeypatch):
+    # Simulated 48c/64c dual-die M1/M2 Ultra must return False even if dual_die_gpu() is True.
+    monkeypatch.setattr(pmt.nax_detect, "dual_die_gpu", lambda: True)
+    monkeypatch.setattr(pmt.nax_detect, "nax_available", lambda: True)
+    for cores in (48, 64):
+        monkeypatch.setattr(pmt, "_gpu_core_count", lambda c=cores: c)
+        assert pmt._is_dual_die_80c() is False
+    # Confirmed >= 65 cores with NAX returns True; non-NAX returns False.
+    monkeypatch.setattr(pmt, "_gpu_core_count", lambda: 80)
+    assert pmt._is_dual_die_80c() is True
+    monkeypatch.setattr(pmt.nax_detect, "nax_available", lambda: False)
+    assert pmt._is_dual_die_80c() is False

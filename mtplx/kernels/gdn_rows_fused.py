@@ -1392,12 +1392,17 @@ def install(model: Any) -> dict:
         launch_cuts.declined(CUT, f"install: {why}")
         print(f"[mtplx] launch cut {CUT}: {count} GDN layer(s) keep six launches: {why}", flush=True)
     if bound:
-        has_wide = any(bool(getattr(m, "_mtplx_gdn_rows_wide", None)) for m in modules)
-        hi_label = MAX_ROWS if has_wide else min(8, MAX_ROWS)
+        max_wide = max(
+            (
+                int(width)
+                for m in modules
+                for _ctx, width in (getattr(m, "_mtplx_gdn_rows_wide", None) or ())
+            ),
+            default=min(int(_family._fused_conv_norm_rows_max_s()), 8),
+        )
         print(
             f"[mtplx] launch cut {CUT}: {bound} of {len(modules)} GDN layers bound "
-            f"({', '.join(sorted(contexts))}), rows {MIN_ROWS} to {hi_label}"
-            + (f" (9 to {MAX_ROWS} in S-Mode)" if not has_wide and MAX_ROWS > 8 else ""),
+            f"({', '.join(sorted(contexts))}), rows {MIN_ROWS} to {max_wide}",
             flush=True,
         )
     return report
@@ -1425,24 +1430,7 @@ def forward(module: Any, inputs: mx.array, qkv: mx.array, z: mx.array, a: mx.arr
     if use_stock_conv or S > 8:
         wide_bound = getattr(module, "_mtplx_gdn_rows_wide", None) or ()
         if (context, S) not in wide_bound:
-            if S <= 8:
-                return None
-            try:
-                from mtplx.kernels.nax_verify_qmm import smode_nax_verify_active
-
-                if not smode_nax_verify_active():
-                    return None
-            except Exception as exc:
-                reason = f"wide_smode_gate_error:{type(exc).__name__}"
-                launch_cuts.declined(CUT, reason)
-                logger.warning(
-                    "launch cut %s: wide-row S=%d S-Mode gate failed (%s: %s); falling back to six-launch chain",
-                    CUT,
-                    S,
-                    type(exc).__name__,
-                    exc,
-                )
-                return None
+            return None
     if not launch_cuts.serves(CUT):
         return None
     if not module._fused_conv_norm_rows_applies(B, min(S, 6), mask, cache):

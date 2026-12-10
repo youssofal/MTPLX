@@ -1120,7 +1120,8 @@ def _compare_steps_ignore_barriers_only(
     same_bytes: bool,
 ) -> bool:
     return (
-        compare_structure(
+        _same_observable_input_writes(first, second)
+        and compare_structure(
             first, second, same_bytes=same_bytes, _ignore_barriers=True
         )
         is None
@@ -3267,7 +3268,20 @@ class ReplaySite:
                     _ignore_barriers=True,
                 )
                 if struct_diff is None and _same_observable_input_writes(first, ir):
-                    if not self._settle_copies and not _has_packed_struct_non_stride_diff(first, ir):
+                    norm_a, norm_b = _normalize_free_stride_pair(first, ir)
+                    if (
+                        (
+                            self._settle_copies
+                            or not _has_packed_struct_non_stride_diff(first, ir)
+                        )
+                        and compare_structure(
+                            norm_a,
+                            norm_b,
+                            same_bytes=self._settle_copies,
+                            _ignore_barriers=True,
+                        )
+                        is None
+                    ):
                         _merge_recorded_barriers(first, ir)
                         self.counters["stability_not_comparable"] += 1
                         self._say(
@@ -3277,23 +3291,6 @@ class ReplaySite:
                             limit=2,
                         )
                         return "same"
-                    if self._settle_copies:
-                        norm_a, norm_b = _normalize_free_stride_pair(first, ir)
-                        if (
-                            compare_structure(
-                                norm_a, norm_b, same_bytes=True, _ignore_barriers=True
-                            )
-                            is None
-                        ):
-                            _merge_recorded_barriers(first, ir)
-                            self.counters["stability_not_comparable"] += 1
-                            self._say(
-                                "layout",
-                                f"second recording of {entry.digest} made at another "
-                                f"input layout, not compared: {difference}",
-                                limit=2,
-                            )
-                            return "same"
                 elif struct_diff is not None:
                     difference = struct_diff
             # Equal-length recordings that each carry transient MLX copies in

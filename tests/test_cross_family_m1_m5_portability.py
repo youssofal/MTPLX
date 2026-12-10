@@ -783,26 +783,82 @@ def test_gdn_rows_fused_wide_gate_and_layout_probe_warn_and_count_decline(monkey
     launch_cuts.reset_for_tests()
     gdn_rows_fused.reset_for_tests()
 
-    # 1. forward() wide S>8 gate import/call raises -> loud warning + decline counter.
-    broken_mod = types.ModuleType("mtplx.kernels.nax_verify_qmm")
+    # 1. forward() wide S>8 requires explicit qualification in BOTH Lossless and S-Mode
+    # (never dispatches an unqualified wide kernel in S-Mode), while a qualified wide
+    # width passes the wide gate and dispatches rows_step(..., stock_conv=True).
+    from mtplx.kernels import nax_verify_qmm
 
-    def _boom_active() -> bool:
-        raise RuntimeError("gate exploded")
-
-    broken_mod.smode_nax_verify_active = _boom_active  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "mtplx.kernels.nax_verify_qmm", broken_mod)
     monkeypatch.setattr(launch_cuts, "call_context", lambda: launch_cuts.EAGER_VERIFY)
-    fake_layer = SimpleNamespace(
-        _mtplx_gdn_rows=frozenset({launch_cuts.EAGER_VERIFY}),
-        _mtplx_gdn_rows_wide=frozenset(),
-    )
+    monkeypatch.setattr(launch_cuts, "serves", lambda _cut: True)
+    dispatched: list[tuple[int, bool]] = []
+
+    def _fake_rows_step(*args, **kwargs):
+        qkv_arg = args[0]
+        dispatched.append((int(qkv_arg.shape[0]), bool(kwargs.get("stock_conv"))))
+        with mx.stream(mx.cpu):
+            s = int(qkv_arg.shape[0])
+            return (
+                mx.zeros((s, 64), dtype=mx.float16),
+                mx.zeros((1, 3, 64), dtype=mx.float16),
+                mx.zeros((1, 4, 16, 16), dtype=mx.float32),
+                mx.zeros((s, 2, 16), dtype=mx.float16),
+                mx.zeros((s, 2, 16), dtype=mx.float16),
+                mx.zeros((s, 4, 16), dtype=mx.float16),
+            )
+
+    monkeypatch.setattr(gdn_rows_fused, "rows_step", _fake_rows_step)
     with mx.stream(mx.cpu):
-        dummy_in = mx.zeros((1, 10, 64), dtype=mx.float16)
-    with caplog.at_level(logging.WARNING, logger=gdn_rows_fused.logger.name):
-        out = gdn_rows_fused.forward(fake_layer, dummy_in, dummy_in, dummy_in, dummy_in, dummy_in, None, [None, None])
-    assert out is None
-    assert "wide-row S=10 S-Mode gate failed" in caplog.text
-    assert launch_cuts.report()[gdn_rows_fused.CUT]["declined"]["wide_smode_gate_error:RuntimeError"] == 1
+        fake_layer = SimpleNamespace(
+            _mtplx_gdn_rows=frozenset({launch_cuts.EAGER_VERIFY}),
+            _mtplx_gdn_rows_wide=frozenset({(launch_cuts.EAGER_VERIFY, 7)}),
+            _fused_conv_norm_rows_applies=lambda *_a, **_kw: True,
+            conv1d=SimpleNamespace(weight=mx.zeros((64, 4, 1), dtype=mx.float16)),
+            norm=SimpleNamespace(weight=mx.ones((16,), dtype=mx.float16), eps=1e-6),
+            A_log=mx.zeros((4,), dtype=mx.float32),
+            dt_bias=mx.zeros((4,), dtype=mx.float32),
+            num_v_heads=4,
+            num_k_heads=2,
+            head_v_dim=16,
+            conv_dim=64,
+            out_proj=lambda x: x,
+        )
+
+        class _FakeCache:
+            def __init__(self):
+                self._items = [None, None]
+                self.offset = 0
+
+            def __getitem__(self, idx):
+                return self._items[idx]
+
+            def __setitem__(self, idx, val):
+                self._items[idx] = val
+
+            def advance(self, n):
+                self.offset += n
+
+        # Unqualified widths 9 and 16 MUST decline in BOTH Lossless and S-Mode!
+        for width in (9, 16):
+            dummy_in = mx.zeros((1, width, 64), dtype=mx.float16)
+            assert gdn_rows_fused.forward(
+                fake_layer, dummy_in, dummy_in, dummy_in, dummy_in, dummy_in, None, _FakeCache()
+            ) is None
+            with nax_verify_qmm.smode_nax_verify_scope(True):
+                assert gdn_rows_fused.forward(
+                    fake_layer, dummy_in, dummy_in, dummy_in, dummy_in, dummy_in, None, _FakeCache()
+                ) is None
+        assert dispatched == []
+
+        # Qualified wide width (S=7, and after qualifying S=9) succeeds cleanly.
+        fake_layer._mtplx_gdn_rows_wide = frozenset(
+            {(launch_cuts.EAGER_VERIFY, 7), (launch_cuts.EAGER_VERIFY, 9)}
+        )
+        dummy_9 = mx.zeros((1, 9, 64), dtype=mx.float16)
+        out_9 = gdn_rows_fused.forward(
+            fake_layer, dummy_9, dummy_9, dummy_9, dummy_9, dummy_9, None, _FakeCache()
+        )
+        assert out_9 is not None
+        assert dispatched == [(9, True)]
 
     # 2. _serving_threads_for() layout failure -> warning + decline counter for each layout, returns 0.
     caplog.clear()

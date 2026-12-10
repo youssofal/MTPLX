@@ -496,10 +496,10 @@ def _gpu_core_count() -> int:
 
 
 def _is_dual_die_80c(gpu_cores: int | None = None) -> bool:
-    """True on high-core dual-die Apple Silicon (e.g. 80-core M5 Ultra)."""
+    """True on high-core tensor-unit Apple Silicon (e.g. 80-core M5 Ultra)."""
     if gpu_cores is not None:
         return int(gpu_cores) >= 65
-    return _gpu_core_count() >= 65 or nax_detect.dual_die_gpu()
+    return nax_detect.nax_available() and _gpu_core_count() >= 65
 
 
 def plan(

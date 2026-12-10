@@ -5297,13 +5297,9 @@ def _is_dual_die_80c(gpu_cores: Optional[int] = None) -> bool:
     if gpu_cores is not None:
         return int(gpu_cores) >= 65
     try:
-        from mtplx import nax_detect
-
-        if _m27.gpu_core_count() >= 65 or nax_detect.dual_die_gpu():
-            return True
+        return int(_m27.gpu_core_count()) >= 65
     except Exception:
-        pass
-    return False
+        return False
 
 
 def _fused_down_routed_sgs(

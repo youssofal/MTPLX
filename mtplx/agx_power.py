@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import contextlib
 import ctypes
 import errno
 import json
@@ -42,7 +43,12 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping, Protocol
+from typing import Any, Callable, Iterator, Mapping, Protocol
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 LOGGER = logging.getLogger("mtplx.agx_power")
 
@@ -502,6 +508,87 @@ def assert_uncapped(
     }
 
 
+_PROCESS_LOCKS_GUARD = threading.Lock()
+_PROCESS_LOCKS: dict[str, threading.RLock] = {}
+_PROCESS_LOCK_LOCAL = threading.local()
+
+
+def _flock_mutex_path(lock_path: Path) -> Path:
+    return lock_path.with_name(f"{lock_path.name}.flock")
+
+
+@contextlib.contextmanager
+def _agx_process_lock(lock_path: Path) -> Iterator[None]:
+    """Cross-process + intra-process re-entrant exclusion around marker & IOKit transitions."""
+    mutex_path = _flock_mutex_path(lock_path)
+    mutex_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        key = str(mutex_path.parent.resolve() / mutex_path.name)
+    except OSError:
+        key = str(mutex_path)
+    with _PROCESS_LOCKS_GUARD:
+        tlock = _PROCESS_LOCKS.get(key)
+        if tlock is None:
+            tlock = threading.RLock()
+            _PROCESS_LOCKS[key] = tlock
+    with tlock:
+        depths = getattr(_PROCESS_LOCK_LOCAL, "depths", None)
+        if depths is None:
+            depths = {}
+            _PROCESS_LOCK_LOCAL.depths = depths
+        depth = depths.get(key, 0)
+        fd: int | None = None
+        if depth == 0 and fcntl is not None:
+            fd = os.open(str(mutex_path), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except Exception:
+                os.close(fd)
+                raise
+        depths[key] = depth + 1
+        try:
+            yield
+        finally:
+            depths[key] = depth
+            if depth == 0:
+                depths.pop(key, None)
+                if fd is not None:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    finally:
+                        os.close(fd)
+
+
+def _verify_uncap_readback(
+    state: AGXPowerState,
+    *,
+    baseline_mw: int | None,
+    tolerance_mw: int = 500,
+) -> tuple[bool, str | None]:
+    """True only when hardware ceiling readback matches the uncapped baseline."""
+    if state.max_gpu_abs_power_mw is None:
+        return False, "AGX MaxGPUAbsolutePower unreadable after uncap reset."
+    target_mw = (
+        int(baseline_mw)
+        if baseline_mw is not None and int(baseline_mw) > 0
+        else state.ppm_gpu_power_max_mw
+    )
+    if target_mw is None or int(target_mw) <= 0:
+        return (
+            False,
+            "Unable to verify AGX uncap without a known positive baseline ceiling "
+            "(baseline_mw and PPMGPUPowerMax unavailable).",
+        )
+    tol = max(0, int(tolerance_mw))
+    if int(state.max_gpu_abs_power_mw) < (int(target_mw) - tol):
+        return (
+            False,
+            f"AGX MaxGPUAbsolutePower={state.max_gpu_abs_power_mw} mW remains below "
+            f"expected uncapped baseline {int(target_mw)} mW (tol={tol} mW).",
+        )
+    return True, None
+
+
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
@@ -758,7 +845,7 @@ class AGXPowerCap:
         effective_mw, clamped = validate_power_cap_mw(
             target_mw, clamp_floor=clamp_floor
         )
-        with self._lock:
+        with self._lock, _agx_process_lock(self._lock_path):
             probe_res = self.probe()
             if not probe_res.supported:
                 raise AGXPowerCapError(
@@ -846,40 +933,91 @@ class AGXPowerCap:
             raise ValueError(f"GPU power cap watts must be finite, got {target_watts!r}.")
         return self.set_cap_mw(int(round(val_f * 1000.0)), clamp_floor=clamp_floor)
 
-    def uncap(self) -> dict[str, Any]:
-        """Remove any active GPU power cap using ``-1000`` mW and clean up owned marker + watchdog."""
+    def uncap(
+        self,
+        *,
+        max_attempts: int = 4,
+        retry_backoff_s: float = 0.05,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> dict[str, Any]:
+        """Remove any active GPU power cap using ``-1000`` mW and verify ceiling recovery.
+
+        Retains the owner marker, owner token, and watchdog until ceiling readback
+        actually matches the baseline; retries with bounded backoff on transient
+        write errors or stuck readbacks.
+        """
+        attempts = max(1, int(max_attempts))
+        base_backoff = max(0.0, float(retry_backoff_s))
+        last_error: str | None = None
         with self._lock:
-            existing = _read_lock_marker(self._lock_path) if self._lock_path.exists() else None
-            if isinstance(existing, dict):
-                existing_tok = existing.get("owner_token")
-                if existing_tok and existing_tok != self._owner_token:
-                    raise AGXPowerCapError(
-                        f"Refused to uncap AGX lock marker {self._lock_path} owned by another probe."
+            for attempt in range(attempts):
+                with _agx_process_lock(self._lock_path):
+                    existing = (
+                        _read_lock_marker(self._lock_path)
+                        if self._lock_path.exists()
+                        else None
                     )
-            self._backend.set_max_gpu_absolute_power_mw(UNCAP_SENTINEL_MW)
-            self._active_cap_mw = None
-            can_unlink = (
-                self._owns_lock_marker_locked()
-                or (
-                    self._lock_path.exists()
-                    and not (isinstance(existing, dict) and existing.get("owner_token"))
-                )
+                    if isinstance(existing, dict):
+                        existing_tok = existing.get("owner_token")
+                        if existing_tok and existing_tok != self._owner_token:
+                            raise AGXPowerCapError(
+                                f"Refused to uncap AGX lock marker {self._lock_path} owned by another probe."
+                            )
+                    baseline_mw = self._baseline_mw
+                    if baseline_mw is None and isinstance(existing, dict):
+                        raw_base = existing.get("baseline_mw")
+                        if isinstance(raw_base, int) and raw_base > 0:
+                            baseline_mw = raw_base
+                    try:
+                        self._backend.set_max_gpu_absolute_power_mw(UNCAP_SENTINEL_MW)
+                        after = self._backend.read_properties()
+                        verified, why = _verify_uncap_readback(
+                            after, baseline_mw=baseline_mw
+                        )
+                    except Exception as exc:
+                        verified = False
+                        why = f"{type(exc).__name__}: {exc}"
+                        after = None
+                    if verified and after is not None:
+                        self._active_cap_mw = None
+                        can_unlink = self._owns_lock_marker_locked() or (
+                            self._lock_path.exists()
+                            and not (
+                                isinstance(existing, dict) and existing.get("owner_token")
+                            )
+                        )
+                        if can_unlink:
+                            try:
+                                self._lock_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                        self._owner_token = None
+                        self._stop_watchdog_locked()
+                        self._uninstall_hooks_locked()
+                        return {
+                            "uncapped": True,
+                            "verified": True,
+                            "sentinel_mw": UNCAP_SENTINEL_MW,
+                            "lock_marker_present": self._lock_path.exists(),
+                            "readback": after.as_dict(),
+                        }
+                    last_error = why or "AGX uncap readback verification failed."
+                    if self._owns_lock_marker_locked() and isinstance(existing, dict):
+                        updated = dict(existing)
+                        updated["uncap_recovery_error"] = last_error
+                        updated["uncap_failed_attempts"] = attempt + 1
+                        updated["uncap_last_attempt_at"] = time.time()
+                        try:
+                            _atomic_write_json(self._lock_path, updated)
+                        except OSError:
+                            pass
+                if attempt + 1 < attempts:
+                    delay = min(1.0, base_backoff * (2**attempt))
+                    if delay > 0:
+                        sleep_fn(delay)
+            raise AGXPowerCapError(
+                f"Failed to verify AGX GPU power uncap after {attempts} attempt(s): {last_error}"
             )
-            if can_unlink:
-                try:
-                    self._lock_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            self._owner_token = None
-            self._stop_watchdog_locked()
-            self._uninstall_hooks_locked()
-            after = self._backend.read_properties()
-            return {
-                "uncapped": True,
-                "sentinel_mw": UNCAP_SENTINEL_MW,
-                "lock_marker_present": self._lock_path.exists(),
-                "readback": after.as_dict(),
-            }
 
     def __enter__(self) -> "AGXPowerCap":
         return self
@@ -899,11 +1037,14 @@ def _run_detached_watchdog(
     owner_token: str | None = None,
     backend: AGXIOKitBackend | None = None,
     test_sink_file: Path | None = None,
-    max_reset_attempts: int = 8,
+    max_reset_attempts: int | None = None,
     retry_backoff_s: float = 0.1,
+    max_backoff_s: float = 5.0,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> int:
-    """Detached safety loop: if ``parent_pid`` dies while its owned ``lock_path`` exists, uncap with retry."""
+    """Detached safety loop: if ``parent_pid`` dies while its owned ``lock_path`` exists,
+    uncap under the cross-process lock and retry with bounded backoff until ceiling readback
+    matches baseline (or ownership changes)."""
     stop_flag = False
 
     def _on_term(_sig: int, _frame: Any) -> None:
@@ -935,7 +1076,8 @@ def _run_detached_watchdog(
         return True, marker
 
     while not stop_flag:
-        owned, marker = _marker_still_owned()
+        with _agx_process_lock(lock_path):
+            owned, _marker = _marker_still_owned()
         if not owned:
             return 0
         parent_dead = (is_direct_child and os.getppid() != parent_pid) or (
@@ -943,65 +1085,88 @@ def _run_detached_watchdog(
         )
         if parent_dead:
             # Parent died (e.g. SIGKILL / OOM) with our owned cap marker still on disk!
-            attempts = max(1, int(max_reset_attempts))
+            attempt_limit = (
+                None if max_reset_attempts is None else max(1, int(max_reset_attempts))
+            )
             base_backoff = max(0.0, float(retry_backoff_s))
+            cap_backoff = max(base_backoff, float(max_backoff_s))
             last_exc: Exception | None = None
             io_backend = backend if backend is not None else (
                 None if test_sink_file is not None else DarwinAGXIOKitBackend()
             )
-            for attempt in range(attempts):
-                still_owned, marker = _marker_still_owned()
-                if not still_owned:
-                    return 0
-                try:
-                    if test_sink_file is not None:
-                        _atomic_write_json(
-                            test_sink_file,
-                            {
-                                "event": "watchdog_uncap",
-                                "parent_pid": parent_pid,
-                                "owner_token": owner_token,
-                                "sentinel_mw": UNCAP_SENTINEL_MW,
-                                "ts": time.time(),
-                            },
-                        )
-                    else:
-                        assert io_backend is not None
-                        io_backend.set_max_gpu_absolute_power_mw(UNCAP_SENTINEL_MW)
-                    last_exc = None
-                    break
-                except Exception as exc:
-                    last_exc = exc
-                    if attempt + 1 < attempts and not stop_flag:
-                        delay = min(2.0, base_backoff * (2 ** attempt))
-                        if delay > 0:
-                            sleep_fn(delay)
-            if last_exc is not None:
-                still_owned, latest = _marker_still_owned()
-                if still_owned:
-                    updated = dict(latest or {})
-                    updated["watchdog_recovery_error"] = f"{type(last_exc).__name__}: {last_exc}"
-                    updated["watchdog_failed_attempts"] = attempts
-                    updated["watchdog_last_attempt_at"] = time.time()
+            attempt = 0
+            while not stop_flag and (attempt_limit is None or attempt < attempt_limit):
+                attempt += 1
+                with _agx_process_lock(lock_path):
+                    still_owned, marker = _marker_still_owned()
+                    if not still_owned:
+                        return 0
                     try:
-                        _atomic_write_json(lock_path, updated)
-                    except OSError:
-                        pass
+                        if test_sink_file is not None:
+                            _atomic_write_json(
+                                test_sink_file,
+                                {
+                                    "event": "watchdog_uncap",
+                                    "parent_pid": parent_pid,
+                                    "owner_token": owner_token,
+                                    "sentinel_mw": UNCAP_SENTINEL_MW,
+                                    "ts": time.time(),
+                                },
+                            )
+                        else:
+                            assert io_backend is not None
+                            io_backend.set_max_gpu_absolute_power_mw(UNCAP_SENTINEL_MW)
+                            after = io_backend.read_properties()
+                            raw_base = (
+                                marker.get("baseline_mw")
+                                if isinstance(marker, dict)
+                                else None
+                            )
+                            baseline_mw = (
+                                int(raw_base)
+                                if isinstance(raw_base, int) and raw_base > 0
+                                else None
+                            )
+                            verified, why = _verify_uncap_readback(
+                                after, baseline_mw=baseline_mw
+                            )
+                            if not verified:
+                                raise AGXPowerCapError(
+                                    why or "AGX uncap ceiling readback verification failed."
+                                )
+                        try:
+                            lock_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        return 0
+                    except Exception as exc:
+                        last_exc = exc
+                        still_owned_err, latest = _marker_still_owned()
+                        if still_owned_err:
+                            updated = dict(latest or {})
+                            updated["watchdog_recovery_error"] = (
+                                f"{type(last_exc).__name__}: {last_exc}"
+                            )
+                            updated["watchdog_failed_attempts"] = attempt
+                            updated["watchdog_last_attempt_at"] = time.time()
+                            try:
+                                _atomic_write_json(lock_path, updated)
+                            except OSError:
+                                pass
+                if (attempt_limit is None or attempt < attempt_limit) and not stop_flag:
+                    delay = min(cap_backoff, base_backoff * (2 ** min(attempt - 1, 6)))
+                    if delay > 0:
+                        sleep_fn(delay)
+            if last_exc is not None:
                 try:
                     sys.stderr.write(
-                        f"[agx_power watchdog] failed to reset GPU power cap after {attempts} attempts: "
+                        f"[agx_power watchdog] failed to verify GPU power uncap after {attempt} attempt(s): "
                         f"{type(last_exc).__name__}: {last_exc}\n"
                     )
                     sys.stderr.flush()
                 except Exception:
                     pass
                 return 1
-            still_owned, _ = _marker_still_owned()
-            if still_owned:
-                try:
-                    lock_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
             return 0
         sleep_fn(poll)
     return 0

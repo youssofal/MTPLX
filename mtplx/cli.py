@@ -4973,8 +4973,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Body quantization mode: auto (default: hadamard lut4_lm on 4-bit BF16/FP16 qwen4_exp; "
-            "affine on 8-bit, pre-quantized, and mlx_lm sources), hadamard (explicit opt-in; "
-            "native Metal kernels for rotated mlx_lm modules arrive in 3.0.1), or affine"
+            "affine on 8-bit, pre-quantized, and mlx_lm sources), hadamard (explicit opt-in for "
+            "4-bit BF16/FP16 qwen4_exp only; rejected on generic mlx_lm sources in 3.0.0), or affine"
         ),
     )
     forge_build_p.add_argument(

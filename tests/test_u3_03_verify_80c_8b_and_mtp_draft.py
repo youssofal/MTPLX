@@ -47,6 +47,16 @@ def test_moe_grouped_verify_80c_routed_sgs_and_q8_crossover(monkeypatch):
     monkeypatch.setenv("MTPLX_MOE_GROUPED_FUSED_MAX_M_Q8", "6")
     assert mgv._resolve_down_mode("auto", 7, p8, geom, None, True, gpu_cores=80) == "grouped"
 
+    # Simulated 48c/64c dual-die M1/M2 Ultra must NOT match the >= 65c 80c predicate.
+    from mtplx import nax_detect
+
+    monkeypatch.setattr(nax_detect, "dual_die_gpu", lambda: True)
+    for cores in (48, 64):
+        monkeypatch.setattr(mgv._m27, "gpu_core_count", lambda c=cores: c)
+        assert mgv._is_dual_die_80c() is False
+    monkeypatch.setattr(mgv._m27, "gpu_core_count", lambda: 80)
+    assert mgv._is_dual_die_80c() is True
+
 
 def test_hc_collect_includes_mtp_modules():
     a0, m0, mix = object(), object(), object()

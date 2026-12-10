@@ -151,6 +151,75 @@ def test_w1_5_forge_blocks_different_publisher_same_basename_without_revision(
     assert local_path == branded
 
 
+def test_freeze_forge_rejects_unmarked_wrong_publisher_and_reuses_pinned_laguna(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mtplx import cli as cli_mod
+    from mtplx.models.laguna_config import LAGUNA_S_2_1_REPO_ID, LAGUNA_S_2_1_REVISION
+
+    models_root = tmp_path / ".mtplx" / "models"
+    unmarked_bare = models_root / "Qwen3.8-Flash-Next-MTPLX-Bare-Speed"
+    unmarked_bare.mkdir(parents=True)
+    (unmarked_bare / "config.json").write_text(json.dumps({"model_type": "qwen4_exp"}), encoding="utf-8")
+    (unmarked_bare / "model.safetensors").write_bytes(b"fake-weights")
+
+    # Publisher-qualified cache for OrgA stays reusable without a marker.
+    qualified_dir = models_root / "OrgA--Example-Pack"
+    qualified_dir.mkdir(parents=True)
+    (qualified_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_5"}), encoding="utf-8")
+    (qualified_dir / "model.safetensors").write_bytes(b"fake-weights")
+
+    # Pinned Laguna cache with valid revision marker.
+    laguna_dir = models_root / hf_loader.safe_model_name(LAGUNA_S_2_1_REPO_ID)
+    laguna_dir.mkdir(parents=True)
+    (laguna_dir / "config.json").write_text(json.dumps({"model_type": "gemma4"}), encoding="utf-8")
+    (laguna_dir / "model.safetensors").write_bytes(b"fake-weights")
+    hf_loader._write_source_marker(
+        laguna_dir,
+        repo_id=LAGUNA_S_2_1_REPO_ID,
+        revision=LAGUNA_S_2_1_REVISION,
+        resolved_sha=LAGUNA_S_2_1_REVISION,
+    )
+
+    valid_dirs = {unmarked_bare, qualified_dir, laguna_dir}
+    monkeypatch.setattr(hf_loader, "cached_model_is_complete", lambda p: Path(p) in valid_dirs)
+    monkeypatch.setattr(forge, "_is_complete_forge_source_dir", lambda p: Path(p) in valid_dirs)
+    monkeypatch.setattr(hf_loader, "_validate_pinned_laguna_files", lambda *_a, **_kw: None)
+    monkeypatch.setattr(hf_loader, "model_library_roots", lambda *a, **kw: [models_root])
+    monkeypatch.setattr(hf_loader, "huggingface_cache_path", lambda _r: None)
+    monkeypatch.setenv("MTPLX_DISABLE_HF_HOME_REUSE", "1")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+
+    # 1. WrongPublisher/Qwen3.8-Flash-Next-MTPLX-Bare-Speed MUST NOT reuse unmarked bare folder!
+    wrong_repo = "WrongPublisher/Qwen3.8-Flash-Next-MTPLX-Bare-Speed"
+    with pytest.raises(FileNotFoundError):
+        hf_loader.resolve_model_path(wrong_repo, cache_dir=models_root)
+    assert forge._already_downloaded_source(wrong_repo, model_root=models_root) is None
+
+    # 2. Explicit local filesystem path and publisher-qualified directory stay accepted.
+    assert hf_loader.resolve_model_path(str(unmarked_bare), cache_dir=models_root) == unmarked_bare
+    assert hf_loader.resolve_model_path("OrgA/Example-Pack", cache_dir=models_root) == qualified_dir
+    found_q = forge._already_downloaded_source("OrgA/Example-Pack", model_root=models_root)
+    assert found_q is not None and found_q[0] == qualified_dir
+
+    # 3. Offline pinned Laguna cache IS reused by Forge with its pinned revision SHA!
+    found_laguna = forge._already_downloaded_source(LAGUNA_S_2_1_REPO_ID, model_root=models_root)
+    assert found_laguna == (laguna_dir, LAGUNA_S_2_1_REVISION)
+
+    # 4. CLI --body-mode help text reflects that generic mlx_lm Hadamard is rejected in 3.0.0.
+    parser = cli_mod.build_parser()
+    forge_cmd = next(
+        a for a in parser._actions if isinstance(a, cli_mod.argparse._SubParsersAction)
+    ).choices["forge"]
+    forge_build = next(
+        a for a in forge_cmd._actions if isinstance(a, cli_mod.argparse._SubParsersAction)
+    ).choices["build"]
+    body_action = next(a for a in forge_build._actions if "--body-mode" in a.option_strings)
+    help_text = body_action.help or ""
+    assert "rejected on generic mlx_lm sources in 3.0.0" in help_text
+    assert "arrive in 3.0.1" not in help_text
+
+
 # ---------------------------------------------------------------------------
 # #6, #7, #12 (P1/P2): AGX power cap watchdog retry, single-owner, honest readback
 # ---------------------------------------------------------------------------
@@ -313,6 +382,195 @@ def test_w1_12_agx_honest_applied_mw_readback_and_known_baseline_required(
     no_baseline_backend.current_mw = 15_000
     with pytest.raises(agx_power.AGXPowerCapError, match="known positive baseline"):
         agx_power.assert_uncapped(expected_mw=None, lock_path=lock_path, backend=no_baseline_backend)
+
+
+def test_freeze_agx_cross_process_lock_and_verified_uncap_readback(
+    tmp_path: Path,
+) -> None:
+    import threading
+
+    # 1. Cross-process / cross-thread lock prevents two probes both acquiring an empty marker.
+    lock_race = tmp_path / "agx-race.lock"
+    entered_write = threading.Event()
+    release_write = threading.Event()
+
+    class _SlowFirstWriteBackend(_FlakyAGXBackend):
+        def set_max_gpu_absolute_power_mw(self, value_mw: int) -> None:
+            if not entered_write.is_set() and int(value_mw) > 0:
+                entered_write.set()
+                release_write.wait(timeout=5.0)
+            super().set_max_gpu_absolute_power_mw(value_mw)
+
+    race_backend = _SlowFirstWriteBackend()
+    wd_stub = lambda **_kw: SimpleNamespace(pid=4244, poll=lambda: None, terminate=lambda: None, wait=lambda **_k: 0)
+    owner1 = agx_power.AGXPowerCap(
+        backend=race_backend,
+        fan_count_reader=lambda: 2,
+        lock_path=lock_race,
+        watchdog_spawner=wd_stub,
+        register_lifecycle_hooks=False,
+        platform="darwin",
+    )
+    owner2 = agx_power.AGXPowerCap(
+        backend=race_backend,
+        fan_count_reader=lambda: 2,
+        lock_path=lock_race,
+        watchdog_spawner=wd_stub,
+        register_lifecycle_hooks=False,
+        platform="darwin",
+    )
+    results: list[tuple[str, Any]] = []
+
+    def _run1() -> None:
+        try:
+            results.append(("ok1", owner1.set_cap_mw(22_000)))
+        except Exception as exc:
+            results.append(("err1", exc))
+
+    def _run2() -> None:
+        entered_write.wait(timeout=5.0)
+        try:
+            results.append(("ok2", owner2.set_cap_mw(28_000)))
+        except Exception as exc:
+            results.append(("err2", exc))
+
+    t1 = threading.Thread(target=_run1)
+    t2 = threading.Thread(target=_run2)
+    t1.start()
+    t2.start()
+    assert entered_write.wait(timeout=5.0)
+    # Release owner1 after owner2 is queued on the cross-process lock.
+    release_write.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    by_tag = dict(results)
+    assert "ok1" in by_tag
+    assert "err2" in by_tag and isinstance(by_tag["err2"], agx_power.AGXPowerCapError)
+    assert race_backend.writes == [22_000]
+    owner1.uncap()
+    assert not lock_race.exists()
+
+    # 2. Old watchdog reset serialized against replacement probe after previous parent died:
+    # hardware ceiling and marker NEVER diverge.
+    lock_handoff = tmp_path / "agx-handoff.lock"
+    handoff_backend = _FlakyAGXBackend()
+    handoff_backend.current_mw = 22_000
+    agx_power._atomic_write_json(
+        lock_handoff,
+        {"pid": 999_999, "owner_token": "old-dead-owner", "cap_mw": 22_000, "baseline_mw": 181_795},
+    )
+    repl_owner = agx_power.AGXPowerCap(
+        backend=handoff_backend,
+        fan_count_reader=lambda: 2,
+        lock_path=lock_handoff,
+        watchdog_spawner=wd_stub,
+        register_lifecycle_hooks=False,
+        platform="darwin",
+    )
+    # Hold the cross-process lock inside replacement acquisition -> old watchdog MUST wait,
+    # then observe the new owner_token and exit 0 without clobbering 28,000 mW!
+    repl_res = repl_owner.set_cap_mw(28_000)
+    assert repl_res["applied_mw"] == 28_000
+    rc_old_wd = agx_power._run_detached_watchdog(
+        parent_pid=999_999,
+        lock_path=lock_handoff,
+        poll_interval_s=0.05,
+        owner_token="old-dead-owner",
+        backend=handoff_backend,
+        max_reset_attempts=3,
+        retry_backoff_s=0.0,
+        sleep_fn=lambda _s: None,
+    )
+    assert rc_old_wd == 0
+    assert handoff_backend.current_mw == 28_000
+    assert json.loads(lock_handoff.read_text(encoding="utf-8"))["cap_mw"] == 28_000
+    repl_owner.uncap()
+    assert handoff_backend.current_mw == 181_795
+    assert not lock_handoff.exists()
+
+    # 3. Stuck readback (driver accepts -1000 yet keeps reporting 22,000 mW vs 181,795 mW):
+    # uncap() retries, retains marker & watchdog, and raises AGXPowerCapError!
+    class _StuckUncapBackend(_FlakyAGXBackend):
+        def __init__(self, *, stuck_uncaps: int) -> None:
+            super().__init__()
+            self.stuck_uncaps = stuck_uncaps
+
+        def set_max_gpu_absolute_power_mw(self, value_mw: int) -> None:
+            self.writes.append(int(value_mw))
+            if int(value_mw) == agx_power.UNCAP_SENTINEL_MW:
+                if self.stuck_uncaps > 0:
+                    self.stuck_uncaps -= 1
+                    return  # silently leaves current_mw capped at 22,000 mW!
+                self.current_mw = 181_795
+            else:
+                self.current_mw = int(value_mw)
+
+    lock_stuck = tmp_path / "agx-stuck.lock"
+    stuck_wd_stopped = {"stopped": False}
+    stuck_backend = _StuckUncapBackend(stuck_uncaps=10)
+    stuck_cap = agx_power.AGXPowerCap(
+        backend=stuck_backend,
+        fan_count_reader=lambda: 2,
+        lock_path=lock_stuck,
+        watchdog_spawner=lambda **_kw: SimpleNamespace(
+            pid=4245,
+            poll=lambda: None,
+            terminate=lambda: stuck_wd_stopped.__setitem__("stopped", True),
+            wait=lambda **_k: 0,
+        ),
+        register_lifecycle_hooks=False,
+        platform="darwin",
+    )
+    stuck_cap.set_cap_mw(22_000)
+    with pytest.raises(agx_power.AGXPowerCapError, match="remains below"):
+        stuck_cap.uncap(max_attempts=3, retry_backoff_s=0.0, sleep_fn=lambda _s: None)
+    assert lock_stuck.is_file()
+    assert stuck_wd_stopped["stopped"] is False
+    assert stuck_cap.active_cap_mw == 22_000
+    assert stuck_backend.writes.count(agx_power.UNCAP_SENTINEL_MW) == 3
+
+    # 4. Watchdog keeps marker when readback stays stuck (bounded attempts), and retries
+    # with bounded backoff until readback matches baseline before removing marker!
+    lock_wd_stuck = tmp_path / "agx-wd-stuck.lock"
+    agx_power._atomic_write_json(
+        lock_wd_stuck,
+        {"pid": 999_999, "owner_token": "tok-stuck", "cap_mw": 22_000, "baseline_mw": 181_795},
+    )
+    wd_always_stuck = _StuckUncapBackend(stuck_uncaps=10)
+    wd_always_stuck.current_mw = 22_000
+    rc_stuck = agx_power._run_detached_watchdog(
+        parent_pid=999_999,
+        lock_path=lock_wd_stuck,
+        poll_interval_s=0.05,
+        owner_token="tok-stuck",
+        backend=wd_always_stuck,
+        max_reset_attempts=3,
+        retry_backoff_s=0.0,
+        sleep_fn=lambda _s: None,
+    )
+    assert rc_stuck == 1
+    assert lock_wd_stuck.is_file()
+    assert "remains below" in json.loads(lock_wd_stuck.read_text(encoding="utf-8"))["watchdog_recovery_error"]
+
+    # Transient stuck readback (2 stuck resets, 3rd succeeds) with unbounded retries recovers & unlinks!
+    wd_recovers = _StuckUncapBackend(stuck_uncaps=2)
+    wd_recovers.current_mw = 22_000
+    sleeps: list[float] = []
+    rc_rec = agx_power._run_detached_watchdog(
+        parent_pid=999_999,
+        lock_path=lock_wd_stuck,
+        poll_interval_s=0.05,
+        owner_token="tok-stuck",
+        backend=wd_recovers,
+        max_reset_attempts=None,
+        retry_backoff_s=0.05,
+        max_backoff_s=0.2,
+        sleep_fn=sleeps.append,
+    )
+    assert rc_rec == 0
+    assert not lock_wd_stuck.exists()
+    assert wd_recovers.writes == [agx_power.UNCAP_SENTINEL_MW] * 3
+    assert sleeps == [0.05, 0.1]
 
 
 # ---------------------------------------------------------------------------
@@ -584,3 +842,33 @@ def test_w1_14_public_bridge_fields_neutral_and_cache_fingerprint_preserved() ->
     cap_src = inspect.getsource(openai_mod._mtplx_app_capabilities)
     assert '"structured_tool_parser": True' in cap_src
     assert "_style_tool_parser" not in cap_src
+
+    # Public /health session_bank.prefixes boundary replaces internal bridge token
+    # with neutral structured_tool_bridge label while leaving internal bank identity intact.
+    rt = SimpleNamespace(model_path="/fake/m", mtp_enabled=True)
+    bank = SessionBank(max_bytes=4096, max_entries=8)
+    entry = bank.put(
+        runtime=rt,  # type: ignore[arg-type]
+        token_ids=[1, 2, 3, 4],
+        cache=[],
+        logits=mx.zeros((1, 1), dtype=mx.float32),
+        hidden=None,
+        session_id="s-health",
+        policy_fingerprint=fp,
+        trunk_fingerprint=fp,
+        nbytes_override=128,
+    )
+    assert entry is not None
+    # Internal entry preserves on-disk/RAM cache compatibility key.
+    assert f"openai_bridge={openai_mod._OPENAI_BRIDGE_POLICY_VERSION}" in (entry.policy_fingerprint or "")
+    assert f"openai_bridge={openai_mod._OPENAI_BRIDGE_POLICY_VERSION}" in (entry.trunk_fingerprint or "")
+
+    public_bank = openai_mod._sanitize_public_session_bank_health(bank.to_dict())
+    assert len(public_bank["prefixes"]) == 1
+    pref = public_bank["prefixes"][0]
+    internal_prefix_tok = openai_mod._OPENAI_BRIDGE_POLICY_VERSION.split(":", 1)[0]
+    for field in ("policy_fingerprint", "trunk_fingerprint"):
+        rendered = pref[field]
+        assert f"structured_tool_bridge={openai_mod._OPENAI_BRIDGE_PUBLIC_POLICY_VERSION}" in rendered
+        assert openai_mod._OPENAI_BRIDGE_POLICY_VERSION not in rendered
+        assert internal_prefix_tok not in rendered

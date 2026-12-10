@@ -40117,6 +40117,61 @@ def _online_hidden_config(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _sanitize_public_fingerprint(value: Any) -> Any:
+    """Render internal bridge cache fingerprint labels neutrally at public boundaries."""
+    if not isinstance(value, str):
+        return value
+    return value.replace(
+        f"openai_bridge={_OPENAI_BRIDGE_POLICY_VERSION}",
+        f"structured_tool_bridge={_OPENAI_BRIDGE_PUBLIC_POLICY_VERSION}",
+    ).replace(
+        _OPENAI_BRIDGE_POLICY_VERSION,
+        _OPENAI_BRIDGE_PUBLIC_POLICY_VERSION,
+    )
+
+
+def _sanitize_public_session_bank_health(payload: Any) -> Any:
+    """Return a copy of ``SessionBank.to_dict()`` with neutral public fingerprint labels."""
+    if not isinstance(payload, dict):
+        return payload
+    out = dict(payload)
+    prefixes = out.get("prefixes")
+    if isinstance(prefixes, list):
+        clean_prefixes = []
+        for item in prefixes:
+            if isinstance(item, dict):
+                row = dict(item)
+                for key in ("policy_fingerprint", "trunk_fingerprint"):
+                    if key in row:
+                        row[key] = _sanitize_public_fingerprint(row[key])
+                clean_prefixes.append(row)
+            else:
+                clean_prefixes.append(item)
+        out["prefixes"] = clean_prefixes
+    diag = out.get("last_prefix_diagnostic")
+    if isinstance(diag, dict):
+        clean_diag = dict(diag)
+        for key, val in list(clean_diag.items()):
+            if isinstance(val, str):
+                clean_diag[key] = _sanitize_public_fingerprint(val)
+        out["last_prefix_diagnostic"] = clean_diag
+    for list_key in ("recent_evictions", "eviction_log"):
+        items = out.get(list_key)
+        if isinstance(items, list):
+            clean_items = []
+            for item in items:
+                if isinstance(item, dict):
+                    row = dict(item)
+                    for key in ("policy_fingerprint", "trunk_fingerprint"):
+                        if key in row:
+                            row[key] = _sanitize_public_fingerprint(row[key])
+                    clean_items.append(row)
+                else:
+                    clean_items.append(item)
+            out[list_key] = clean_items
+    return out
+
+
 def _bridge_policy_observability(
     *,
     tools_active: bool,
@@ -54300,7 +54355,7 @@ def create_app(state: ServerState) -> FastAPI:
             # span, retried requests, discarded attempt wall).
             "ttft_spans": request_spans.health_summary(),
             "session_bank": (
-                state.sessions.bank.to_dict()
+                _sanitize_public_session_bank_health(state.sessions.bank.to_dict())
                 if hasattr(getattr(state, "sessions", None), "bank")
                 and hasattr(state.sessions.bank, "to_dict")
                 else {}

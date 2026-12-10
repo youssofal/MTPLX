@@ -279,19 +279,62 @@ def _marker_commit_sha_consistent(
     return True, (recorded_sha or dir_sha)
 
 
+def _path_has_publisher_evidence(
+    path: Path,
+    repo_id: str,
+    payload: dict[str, Any] | None = None,
+) -> bool:
+    """True when ``path`` carries explicit evidence it belongs to ``repo_id``'s publisher.
+
+    Required before bare-basename fallback reuses a local directory for a
+    ``Publisher/Repo`` ID so an unmarked folder cannot be silently attributed
+    to an unrelated publisher.
+    """
+    marker = read_source_marker(path) if payload is None else payload
+    if isinstance(marker, dict):
+        recorded_repo = marker.get("repo_id")
+        if (
+            isinstance(recorded_repo, str)
+            and recorded_repo.strip()
+            and recorded_repo.strip().casefold() == repo_id.casefold()
+        ):
+            return True
+    expected_safe = safe_model_name(repo_id).casefold()
+    candidates = [path]
+    try:
+        resolved = path.resolve()
+        if resolved != path:
+            candidates.append(resolved)
+    except OSError:
+        pass
+    for candidate in candidates:
+        if candidate.name.casefold() == expected_safe:
+            return True
+        if candidate.parent.name == "snapshots":
+            hub_repo = hf_repo_id_from_cache_dir(candidate.parent.parent, candidate)
+            if hub_repo is not None and hub_repo.casefold() == repo_id.casefold():
+                return True
+    return False
+
+
 def _source_marker_matches(
     destination: Path,
     *,
     repo_id: str,
     revision: str | None,
+    require_publisher_evidence: bool = False,
 ) -> bool:
     payload = read_source_marker(destination)
     if repo_id.casefold() == LAGUNA_S_2_1_REPO_ID.casefold():
         if payload is None:
             return False
+        try:
+            expected_rev = _effective_model_revision(repo_id, revision)
+        except ValueError:
+            return False
         # Subset compare: 2.9.0 markers carry provenance fields (resolved_sha,
         # pulled_at, files) on top of the original two-key pin payload.
-        if payload.get("repo_id") != repo_id or payload.get("revision") != revision:
+        if payload.get("repo_id") != repo_id or payload.get("revision") != expected_rev:
             return False
         recorded_sha = payload.get("resolved_sha")
         if recorded_sha is not None and (
@@ -307,6 +350,9 @@ def _source_marker_matches(
             and recorded_repo.strip()
             and recorded_repo.casefold() != repo_id.casefold()
         ):
+            return False
+    if require_publisher_evidence and "/" in repo_id:
+        if not _path_has_publisher_evidence(destination, repo_id, payload):
             return False
     consistent, local_sha = _marker_commit_sha_consistent(destination, payload)
     if not consistent:
@@ -1594,6 +1640,7 @@ def _cached_model_ready_for_repo(
     repo_id: str,
     *,
     revision: str | None = None,
+    require_publisher_evidence: bool = False,
 ) -> bool:
     if not cached_model_is_complete(path):
         return False
@@ -1609,6 +1656,7 @@ def _cached_model_ready_for_repo(
             path,
             repo_id=repo_id,
             revision=LAGUNA_S_2_1_REVISION,
+            require_publisher_evidence=require_publisher_evidence,
         ):
             return False
         try:
@@ -1616,7 +1664,12 @@ def _cached_model_ready_for_repo(
         except RuntimeError:
             return False
     else:
-        if not _source_marker_matches(path, repo_id=repo_id, revision=revision):
+        if not _source_marker_matches(
+            path,
+            repo_id=repo_id,
+            revision=revision,
+            require_publisher_evidence=require_publisher_evidence,
+        ):
             return False
     if _repo_requires_qwen_mtplx_payload(repo_id) and not validate_mtplx_model_files(path).get("ok"):
         return False
@@ -1936,11 +1989,15 @@ def resolve_model_path(
         if _cached_model_ready_for_repo(cached, repo_id):
             return cached
         # Branded local builds (forge output, `mtplx models` rows) live under
-        # the bare repo basename. Root precedence wins over layout preference:
-        # return the first complete copy from the ordered library list.
+        # the bare repo basename. Require explicit publisher evidence (pull
+        # marker, publisher-qualified target, or resolved Hub snapshot) so a
+        # Publisher/Repo lookup never reuses an unmarked folder from another
+        # publisher.
         if "/" in repo_id:
             branded = root / repo_id.split("/", 1)[1]
-            if branded != cached and _cached_model_ready_for_repo(branded, repo_id):
+            if branded != cached and _cached_model_ready_for_repo(
+                branded, repo_id, require_publisher_evidence=True
+            ):
                 return branded
         hf_in_root = resolve_hf_repo_snapshot(repo_id, hub_cache=root)
         if hf_in_root is not None:

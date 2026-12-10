@@ -656,15 +656,19 @@ def test_a_check_the_executor_cannot_run_now_is_tried_again_then_refused():
 def test_two_recordings_at_different_input_layouts_are_not_held_to_one_signature():
     """MLX hands some kernels the stride of an extent-1 dimension, and it
     follows the array's history. The bit check is then the proof."""
+    import struct
 
     engine = FakeEngine(_fn)
-    engine.unstable_inline = True  # the second recording has other argument bytes
     built = engine.build
 
     def build(trace, **kwargs):
         ir = built(trace, **kwargs)
-        # The second recording's first input carries another extent-1 stride.
-        ir.inputs[0].strides = (4 * engine.builds, 1)
+        # The second recording's first input carries another extent-1 stride,
+        # and the kernel inline arg carries that exact extent-1 stride word.
+        stride0 = 4 * engine.builds
+        ir.inputs[0].strides = (stride0, 1)
+        for step in ir.steps:
+            step.inline = [(3, struct.pack("<i", stride0))]
         return ir
 
     engine.build = build
@@ -1669,3 +1673,89 @@ def test_encoder_split_barrier_shift_settles_with_barrier_union_while_grid_diff_
     assert verdict2 == "refused"
     assert site.report()["programs_refused"] == {"signature_unstable": 1}
     assert "grid differs" in site.last_refusal["detail"]
+
+
+def test_barrier_shift_guards_observable_input_writes_and_non_stride_inline_scalars():
+    """Final freeze replay safety guards:
+    (a) different observable input-write destination + barrier shift -> REFUSED;
+    (b) changed 4-byte inline float (1.0 -> 2.0) + unused singleton stride + barrier shift
+        on a non-settling site -> REFUSED;
+    (c) genuine barrier-only shift -> settled as 'same' with both barriers retained.
+    """
+    import struct
+    from mtplx.engine.ir import ArrayIR, BufferIR, ProgramIR, StepIR
+    from mtplx.engine.site import _Entry
+
+    def make_write_ir(*, write_input_buf: int, barrier1: bool, barrier2: bool) -> ProgramIR:
+        bufs = [
+            BufferIR(0, "input", 16, index=0),
+            BufferIR(1, "input", 16, index=1),
+            BufferIR(2, "output", 16, index=0),
+        ]
+        steps = [
+            StepIR(0, "k_read", [(0, 0, 0, "r"), (1, 1, 0, "r"), (2, 2, 0, "w")], [], ("threads", (4, 1, 1), (4, 1, 1))),
+            StepIR(1, "k_mid", [(0, 2, 0, "r"), (1, 2, 0, "w")], [], ("threads", (4, 1, 1), (4, 1, 1)), barrier_before=barrier1),
+            StepIR(2, "k_side", [(0, 2, 0, "r"), (1, write_input_buf, 4, "w")], [], ("threads", (1, 1, 1), (1, 1, 1)), barrier_before=barrier2),
+        ]
+        return ProgramIR(
+            name="obs_write_guard",
+            buffers=bufs,
+            steps=steps,
+            inputs=[
+                ArrayIR(buffer=0, offset=0, shape=(1, 4), strides=(4, 1), dtype="float32"),
+                ArrayIR(buffer=1, offset=0, shape=(1, 4), strides=(4, 1), dtype="float32"),
+            ],
+            outputs=[ArrayIR(buffer=2, offset=0, shape=(1, 4), strides=(4, 1), dtype="float32")],
+        )
+
+    # (a) Different observable input-write destination (buf 0 vs buf 1 at offset 4) + barrier shift -> REFUSED.
+    for settle in (True, False):
+        site_a = _site(FakeEngine(_fn), settle_copies=settle)
+        entry_a = _Entry(f"obs_{settle}")
+        entry_a.state = "candidate"
+        entry_a.ir = make_write_ir(write_input_buf=0, barrier1=True, barrier2=False)
+        verdict_a = site_a._one_program(
+            entry_a, make_write_ir(write_input_buf=1, barrier1=False, barrier2=True)
+        )
+        assert verdict_a == "refused", f"settle={settle} unexpectedly accepted mismatched input write"
+
+    # (b) Changed 4-byte float inline scalar (1.0 -> 2.0) + unused singleton stride + barrier shift
+    # on a non-settling site -> REFUSED.
+    def make_float_ir(*, scalar: float, stride0: int, barrier1: bool, barrier2: bool) -> ProgramIR:
+        bufs = [
+            BufferIR(0, "input", 16, index=0),
+            BufferIR(1, "output", 16, index=0),
+        ]
+        steps = [
+            StepIR(0, "k_scale", [(0, 0, 0, "r"), (1, 1, 0, "w")], [(2, struct.pack("<f", scalar))], ("threads", (4, 1, 1), (4, 1, 1))),
+            StepIR(1, "k_mid", [(0, 1, 0, "r"), (1, 1, 0, "w")], [], ("threads", (4, 1, 1), (4, 1, 1)), barrier_before=barrier1),
+            StepIR(2, "k_end", [(0, 1, 0, "r"), (1, 1, 0, "w")], [], ("threads", (4, 1, 1), (4, 1, 1)), barrier_before=barrier2),
+        ]
+        return ProgramIR(
+            name="float_scalar_guard",
+            buffers=bufs,
+            steps=steps,
+            inputs=[ArrayIR(buffer=0, offset=0, shape=(1, 4), strides=(stride0, 1), dtype="float32")],
+            outputs=[ArrayIR(buffer=1, offset=0, shape=(1, 4), strides=(4, 1), dtype="float32")],
+        )
+
+    site_b = _site(FakeEngine(_fn), settle_copies=False)
+    entry_b = _Entry("float_guard")
+    entry_b.state = "candidate"
+    entry_b.ir = make_float_ir(scalar=1.0, stride0=4, barrier1=True, barrier2=False)
+    verdict_b = site_b._one_program(
+        entry_b, make_float_ir(scalar=2.0, stride0=8, barrier1=False, barrier2=True)
+    )
+    assert verdict_b == "refused"
+    assert site_b.report()["programs_refused"] == {"signature_unstable": 1}
+
+    # (c) Genuine barrier-only shift (same input write & same float scalar) -> 'same', both barriers retained.
+    site_c = _site(FakeEngine(_fn), settle_copies=False)
+    entry_c = _Entry("genuine_barrier")
+    entry_c.state = "candidate"
+    entry_c.ir = make_write_ir(write_input_buf=0, barrier1=True, barrier2=False)
+    verdict_c = site_c._one_program(
+        entry_c, make_write_ir(write_input_buf=0, barrier1=False, barrier2=True)
+    )
+    assert verdict_c == "same"
+    assert [s.barrier_before for s in entry_c.ir.steps] == [False, True, True]
