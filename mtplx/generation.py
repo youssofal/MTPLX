@@ -6694,6 +6694,7 @@ class GenerationFinalState:
     # admission skips the prompt-prefix commit, no other entry carries them.
     prompt_gdn_boundaries: tuple = ()
     reply_fold_snapshot: Any | None = None
+    final_block_draft_ring: dict[str, Any] | None = None
 
 
 def _finish_reason_from_tokens(
@@ -14330,6 +14331,7 @@ def _restore_block_draft_near_prefix(
     inside_image: Callable[[Sequence[int], int], bool] | None,
     cache_factory: Callable[[], Any] | None,
     abort_check: Callable[[], bool] | None = None,
+    entry_out: dict[str, Any] | None = None,
 ) -> tuple[Any, int, str, bool, float] | None:
     """Restore a strictly longer near-prefix / GDN-boundary trunk cache for block drafting.
 
@@ -14530,6 +14532,8 @@ def _restore_block_draft_near_prefix(
                 if is_ssd and "ssd" not in storage_mode
                 else f"near_prefix_{storage_mode}"
             )
+            if entry_out is not None:
+                entry_out["entry"] = entry
             return (
                 near_cache,
                 restore_point,
@@ -14728,7 +14732,9 @@ def _maybe_generate_block_draft(
             )
 
     # Never hijack explicit AR / --no-mtp, constrained/logprob/penalty requests,
-    # or safety-guarded decode loops (repetition_stop, loop_guard, thinking_guard).
+    # or safety-guarded decode loops that do not run inside block_draft
+    # (repetition_stop, loop_guard). ThinkingGuard runs natively inside
+    # generate_block_draft with zero overhead below budget and exact cutoff at budget.
     if mode == "ar":
         _note_bypass("ar_mode", include_auto_loaded=False)
         return None
@@ -14750,9 +14756,6 @@ def _maybe_generate_block_draft(
     if bool(repetition_stop):
         _note_bypass("repetition_stop")
         return None
-    if thinking_guard is not None and bool(getattr(thinking_guard, "enabled", False)):
-        _note_bypass("thinking_guard")
-        return None
     if loop_guard_config_from_env(
         bool(loop_guard), tokenizer=getattr(rt, "tokenizer", None)
     ).enabled:
@@ -14763,7 +14766,21 @@ def _maybe_generate_block_draft(
         load_or_cached_block_drafter,
         resolve_block_drafter_path,
     )
-    from .block_draft.serve_loop import is_block_drafter_disabled_by_env
+    from .block_draft.serve_loop import (
+        BLOCK_DRAFT_RING_AUX_KEY,
+        extract_ring_snapshot_from_entry,
+        is_block_drafter_disabled_by_env,
+        pack_block_draft_ring_snapshot,
+    )
+
+    _thinking_guard_enabled = bool(
+        thinking_guard is not None and getattr(thinking_guard, "enabled", False)
+    )
+    if _thinking_guard_enabled and not _accepts_keyword(
+        generate_block_draft, "thinking_guard"
+    ):
+        _note_bypass("thinking_guard")
+        return None
 
     if is_block_drafter_disabled_by_env():
         _note_bypass(
@@ -14872,6 +14889,10 @@ def _maybe_generate_block_draft(
             )
             if cand_ring is not None and ring_store is not None and ring_key is not None:
                 ring_store.move_to_end(ring_key)
+            if cand_ring is None and cand_len > 0:
+                cand_ring = extract_ring_snapshot_from_entry(
+                    getattr(restored, "entry", None), cand_len
+                )
             if (
                 safe_vision
                 and 0 < cand_len <= len(prompt_ids)
@@ -14898,6 +14919,7 @@ def _maybe_generate_block_draft(
         # blocks), also probe near-prefix / GDN-boundary snapshots so S-Mode
         # block drafting preserves high prefix-cache hit rates.
         if restored_length < len(prompt_ids):
+            _near_entry_out: dict[str, Any] = {}
             near_hit = _restore_block_draft_near_prefix(
                 rt,
                 prompt_ids,
@@ -14914,6 +14936,7 @@ def _maybe_generate_block_draft(
                 inside_image=inside_image,
                 cache_factory=restore_cache_factory,
                 abort_check=abort_check,
+                entry_out=_near_entry_out,
             )
             if near_hit is not None:
                 near_cache, near_len, near_source, near_is_ssd, near_s = near_hit
@@ -14930,6 +14953,10 @@ def _maybe_generate_block_draft(
                 )
                 if restored_ring is not None and ring_store is not None:
                     ring_store.move_to_end(near_ring_key)
+                if restored_ring is None and near_len > 0:
+                    restored_ring = extract_ring_snapshot_from_entry(
+                        _near_entry_out.get("entry"), near_len
+                    )
                 cache_source = near_source
                 if near_is_ssd:
                     ssd_cache_hit = True
@@ -15049,6 +15076,7 @@ def _maybe_generate_block_draft(
         )
 
     prompt_snapshot_stored = False
+    prompt_put_entry: Any | None = None
 
     def _record_prompt_end_boundary(record: tuple[Any, ...]) -> None:
         if any(int(r[0]) == len(prompt_ids) for r in prompt_gdn_boundaries):
@@ -15079,7 +15107,7 @@ def _maybe_generate_block_draft(
         return snap
 
     def _on_prompt_prefilled(prompt_cache: list[Any], prompt_last_logits: mx.array) -> None:
-        nonlocal prompt_snapshot_stored
+        nonlocal prompt_snapshot_stored, prompt_put_entry
         if not want_prompt_prefill_hook:
             return
         try:
@@ -15149,8 +15177,10 @@ def _maybe_generate_block_draft(
                         snapshot_epoch=len(prompt_ids),
                         **bank_fields,
                     )
+                    prompt_put_entry = put_entry
                     prompt_snapshot_stored = put_entry is not None
             except Exception:
+                prompt_put_entry = None
                 prompt_snapshot_stored = False
         if has_recurrent:
             try:
@@ -15174,6 +15204,20 @@ def _maybe_generate_block_draft(
             _put_block_draft_ring_cache(rt, prompt_key, ring.clone())
         except Exception:
             pass
+        if prompt_put_entry is not None and session_bank is not None:
+            attach_fn = getattr(session_bank, "attach_boundary_aux", None)
+            if callable(attach_fn):
+                try:
+                    ring_snap = pack_block_draft_ring_snapshot(ring)
+                    if ring_snap is not None:
+                        attach_fn(
+                            prompt_put_entry,
+                            len(bank_key_ids),
+                            BLOCK_DRAFT_RING_AUX_KEY,
+                            ring_snap,
+                        )
+                except Exception:
+                    pass
 
     final_state_sink: dict[str, Any] = {}
     want_final_state = bool(
@@ -15183,6 +15227,8 @@ def _maybe_generate_block_draft(
     if _bd_boundary_edges and _accepts_keyword(generate_block_draft, "gdn_boundary_sink"):
         _bd_boundary_kwargs["gdn_boundary_sink"] = prompt_gdn_boundaries
         _bd_boundary_kwargs["gdn_boundary_edges"] = _bd_boundary_edges
+    if _thinking_guard_enabled and _accepts_keyword(generate_block_draft, "thinking_guard"):
+        _bd_boundary_kwargs["thinking_guard"] = thinking_guard
     _bd_gdn_wide_before = _snapshot_gdn_wide_recurrence()
     _bd_pf_custom_before = _snapshot_prefill_custom_kernels()
     try:
@@ -15264,6 +15310,12 @@ def _maybe_generate_block_draft(
                         rt,
                         (len(full_ids), hash(full_ids)),
                         final_ring,
+                    )
+                except Exception:
+                    pass
+                try:
+                    final_state.final_block_draft_ring = pack_block_draft_ring_snapshot(
+                        final_ring
                     )
                 except Exception:
                     pass
@@ -15510,6 +15562,7 @@ def _maybe_generate_block_draft(
             }
         },
         v3_smode=dict(bd.smode_receipt) if bd.smode_receipt else _lossless_smode_receipt(),
+        thinking_guard=dict(_bd_extra.get("thinking_guard") or {}),
         v3_runtime_receipt={
             "compute_mode": str(bd.exactness_class),
             "requested_speculation_mode": resolved_spec,
@@ -22774,7 +22827,17 @@ def generate_mtpk(
             _sc_depth = 0
             _sc_used_native_prog = False
             _sc_native_all = False
+            _sc_used_exact_chain = False
+            _sc_exact_chain_native = False
+            _sc_exact_step_native_calls = 0
             _dp_stopped_by_policy = False
+
+            def _qwen35_draft_site_native_calls() -> int:
+                _ds = getattr(rt, "_mtplx_native_draft_site", None)
+                if _ds is None:
+                    return 0
+                _cnt = getattr(_ds, "counters", None)
+                return int(_cnt.get("native_calls", 0)) if isinstance(_cnt, Mapping) else 0
             if (
                 _qwen4_draft_prog_enabled
                 and _sc_issue_to == cycle_depth
@@ -23020,9 +23083,14 @@ def generate_mtpk(
                 from .kernels import proposal_chain
                 positions = [mtp_position_offset_for_cache(mtp_cache, j) for j in range(cycle_depth)]
                 start = _mtp_cache_offset(mtp_cache)
+                _pc_native_before = _qwen35_draft_site_native_calls()
                 proposals = proposal_chain.run(rt, _sc_plan, _sc_hidden, _sc_tok, mtp_cache,
                                                _sc_uniforms, positions, mtp_hidden_variant)
                 if proposals is not None:
+                    _sc_used_exact_chain = True
+                    _sc_exact_chain_native = (
+                        _qwen35_draft_site_native_calls() > _pc_native_before
+                    )
                     _sc_supports = [tuple(row[:3]) for row in proposals]
                     _sc_predicted = [row[3] for row in proposals]
                     _sc_hiddens = [row[4] for row in proposals]
@@ -23035,6 +23103,7 @@ def generate_mtpk(
                     _sc_cache_offsets.append(_mtp_cache_offset(mtp_cache))
                     _sc_offset = mtp_position_offset_for_cache(mtp_cache)
                     _sc_offsets.append(_sc_offset)
+                    _step_native_before = _qwen35_draft_site_native_calls()
                     _sc_logits, _sc_hidden_next = rt.draft_mtp(
                         _sc_hidden,
                         _sc_tok,
@@ -23044,6 +23113,8 @@ def generate_mtpk(
                         mtp_depth=_sc_issued + 1,
                         position_offset=_sc_offset,
                     )
+                    if _qwen35_draft_site_native_calls() > _step_native_before:
+                        _sc_exact_step_native_calls += 1
                     _sc_support = _qwen4_sampled_chain.device_support(
                         _sc_plan, _sc_logits
                     )
@@ -23303,6 +23374,22 @@ def generate_mtpk(
                     _request_decline_counters["qwen4_draft_cut_serial_tail"] += 1
                 elif _sc_used_native_prog:
                     _request_decline_counters["qwen4_draft_non_native"] += 1
+                elif _sc_used_exact_chain and _sc_exact_chain_native and not _sc_cut:
+                    _draft_native_rounds += 1
+                elif _sc_used_exact_chain and _sc_cut:
+                    _request_decline_counters["exact_proposal_chain_cut_serial_tail"] += 1
+                elif _sc_used_exact_chain:
+                    _request_decline_counters["exact_proposal_chain_non_native"] += 1
+                elif (
+                    _sc_issued > 0
+                    and _sc_exact_step_native_calls >= _sc_issued
+                    and not _sc_cut
+                ):
+                    _draft_native_rounds += 1
+                elif _sc_exact_step_native_calls > 0 and _sc_cut:
+                    _request_decline_counters["exact_draft_step_cut_serial_tail"] += 1
+                elif _sc_exact_step_native_calls > 0:
+                    _request_decline_counters["exact_draft_step_non_native"] += 1
                 elif _vocab_guard_applied_full:
                     _request_decline_counters["vocab_guard_full"] += 1
                 elif _draft_shortlist_state is not None:

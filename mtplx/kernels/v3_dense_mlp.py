@@ -1100,7 +1100,13 @@ def dense_gate_up_swiglu(
     m_rows = int(x.size // k_dim)
     _validate_dense_args(dtype, bits, group_size, k_dim)
 
-    x_2d = mx.contiguous(x.reshape(m_rows, k_dim))
+    # Avoid explicit mx.contiguous(): MLX emits a spurious g1_copy even on
+    # already row-contiguous arrays whenever a recycled Metal buffer has >16 KiB
+    # trailing slack (e.g. 61,440 B GDN conv_state recycled for (4, 5120) BF16
+    # = 40,960 B), causing ReplaySite signature_unstable refusals. All dense
+    # Metal kernels below use mx.fast.metal_kernel's default
+    # ensure_row_contiguous=True, which copies genuinely strided views safely.
+    x_2d = x.reshape(m_rows, k_dim)
     prof = profile if profile is not None else detect_device_profile(use_mpp_override=use_mpp)
     eff_mpp = prof.nax_mpp if use_mpp is None else bool(use_mpp)
     num_groups = k_dim // int(group_size)
@@ -1208,11 +1214,12 @@ def dense_down_residual(
     m_rows = int(x.size // k_dim)
     _validate_dense_args(dtype, bits, group_size, k_dim)
 
-    x_2d = mx.contiguous(x.reshape(m_rows, k_dim))
+    # Same as dense_gate_up_swiglu: avoid explicit mx.contiguous() buffer-slack copies.
+    x_2d = x.reshape(m_rows, k_dim)
     has_res = residual is not None
     if has_res:
         res_cast = residual if residual.dtype == dtype else residual.astype(dtype)
-        res_buf = mx.contiguous(res_cast.reshape(m_rows, n_dim))
+        res_buf = res_cast.reshape(m_rows, n_dim)
     else:
         res_buf = _dummy_res_buf(dtype)
     flags = 1 if has_res else 0

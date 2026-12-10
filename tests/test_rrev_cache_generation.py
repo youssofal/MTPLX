@@ -850,7 +850,8 @@ def test_p1_block_draft_bypass_records_reason_executed_mode_and_warns(
             "mtp",
         ),
         ({"repetition_stop": True}, "block_draft_bypass_repetition_stop", "mtp"),
-        ({"thinking_guard": SimpleNamespace(enabled=True)}, "block_draft_bypass_thinking_guard", "mtp"),
+        # ThinkingGuard runs natively inside generate_block_draft (no thinking_guard bypass).
+        ({"thinking_guard": SimpleNamespace(enabled=True)}, "block_draft_bypass_no_drafter", "mtp"),
         ({"loop_guard": True}, "block_draft_bypass_loop_guard", "mtp"),
         ({"mode": "ar"}, "block_draft_bypass_ar_mode", "ar"),
         ({}, "block_draft_bypass_no_drafter", "mtp"),

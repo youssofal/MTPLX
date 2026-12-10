@@ -34106,6 +34106,7 @@ class _Qwen4ConcurrencyGate:
         self.waiting: int = 0
         self.active_v3: int = 0
         self.active_solo: int = 0
+        self.active_background: int = 0
         self.serial_yield_steps: int = 0
 
     def enter_solo(self) -> None:
@@ -34116,6 +34117,15 @@ class _Qwen4ConcurrencyGate:
     def leave_solo(self) -> None:
         with self._cond:
             self.active_solo = max(0, self.active_solo - 1)
+
+    def enter_background(self) -> None:
+        """Track an auxiliary/background call without waking or demoting foreground DFlash2."""
+        with self._cond:
+            self.active_background += 1
+
+    def leave_background(self) -> None:
+        with self._cond:
+            self.active_background = max(0, self.active_background - 1)
 
     def record_serial_yield(self, steps: int = 1) -> None:
         with self._cond:
@@ -34145,12 +34155,8 @@ class _Qwen4ConcurrencyGate:
         wait_s = _qwen4_cohort_wait_seconds()
         scheduler = getattr(adapter, "scheduler", None)
 
-        def _has_peer() -> bool:
+        def _has_confirmed_peer() -> bool:
             if self.waiting > 1 or self.active_v3 > 0 or self.active_solo > 0:
-                return True
-            if int(getattr(state, "_http_active_generation_requests", 0) or 0) > 1:
-                return True
-            if _dashboard_in_flight_count(state) > 1:
                 return True
             if scheduler is not None and callable(getattr(scheduler, "has_pending_work", None)):
                 try:
@@ -34160,8 +34166,25 @@ class _Qwen4ConcurrencyGate:
                     pass
             return False
 
+        def _has_peer() -> bool:
+            if _has_confirmed_peer():
+                return True
+            bg = max(0, int(self.active_background))
+            fg_http = max(0, int(getattr(state, "_http_active_generation_requests", 0) or 0) - bg)
+            if fg_http > 1:
+                return True
+            fg_dash = max(0, _dashboard_in_flight_count(state) - bg)
+            if fg_dash > 1:
+                return True
+            return False
+
         with self._cond:
-            if self.waiting > 0 or self.active_v3 > 0 or _has_peer():
+            # Fast-enter V3 only on confirmed foreground concurrency (another waiter,
+            # active V3 batch, active solo foreground turn, or queued V3 work). When
+            # only HTTP/dashboard counts exceed 1 (e.g. an overlapping CPU-fast-path
+            # title call or a background aux call entering enter_background()), wait
+            # up to wait_s so transient aux calls finish without demoting DFlash2.
+            if self.waiting > 0 or _has_confirmed_peer():
                 self.active_v3 += 1
                 self._cond.notify_all()
                 return True
@@ -41394,11 +41417,11 @@ def _generation_final_bank_values(
         final_state, prompt_ids=prompt_ids, final_token_ids=values["token_ids"]
     )
     rf_snap = getattr(final_state, "reply_fold_snapshot", None)
+    aux_map: dict[int, dict[Any, Any]] = {}
     if rf_snap is not None and len(values["token_ids"]) == int(rf_snap.token_count):
         from mtplx.cache_state import snapshot_untrimmable_cache
         from mtplx.checkpoint_anchors import register_reply_end_boundary
 
-        aux_map: dict[int, dict[Any, Any]] = {}
         register_reply_end_boundary(
             boundaries,
             int(rf_snap.token_count),
@@ -41407,9 +41430,24 @@ def _generation_final_bank_values(
             reply_fold=rf_snap,
             boundary_aux_state=aux_map,
         )
-        if aux_map:
-            values["boundary_aux_state"] = aux_map
         values["pinned_boundaries"] = (int(rf_snap.token_count),)
+    packed_bd_ring = getattr(final_state, "final_block_draft_ring", None)
+    if isinstance(packed_bd_ring, Mapping):
+        try:
+            from mtplx.block_draft.serve_loop import (
+                BLOCK_DRAFT_RING_AUX_KEY,
+                _packed_ring_covers_length,
+            )
+
+            tok_len = len(values["token_ids"])
+            if _packed_ring_covers_length(packed_bd_ring, tok_len):
+                aux_map.setdefault(tok_len, {})[BLOCK_DRAFT_RING_AUX_KEY] = dict(
+                    packed_bd_ring
+                )
+        except Exception:
+            pass
+    if aux_map:
+        values["boundary_aux_state"] = aux_map
     if boundaries:
         values["gdn_boundaries"] = boundaries
     boundary_logits = _generation_final_prompt_boundary_logits(
@@ -45046,7 +45084,11 @@ class _SmartFanArrivalMiddleware:
             or scope.get("path") not in _SMART_FAN_ARRIVAL_PATHS
             or any(
                 name == b"x-openwebui-task"
-                for name, _value in (scope.get("headers") or [])
+                or (
+                    name == b"x-mtplx-request-kind"
+                    and value.strip().lower() in {b"title", b"background"}
+                )
+                for name, value in (scope.get("headers") or [])
             )
         ):
             await self.app(scope, receive, send)
@@ -46807,10 +46849,21 @@ def _run_generation_dispatched(
         "qwen4_concurrency_gate",
         None,
     )
-    _entered_solo_gate = isinstance(_solo_gate, _Qwen4ConcurrencyGate) and not bool(
-        request_observability_for_lane.get("warmup")
+    _is_bg_gate = bool(kwargs.get("background_request"))
+    _is_warmup_gate = bool(request_observability_for_lane.get("warmup"))
+    _entered_bg_gate = (
+        isinstance(_solo_gate, _Qwen4ConcurrencyGate)
+        and not _is_warmup_gate
+        and _is_bg_gate
     )
-    if _entered_solo_gate:
+    _entered_solo_gate = (
+        isinstance(_solo_gate, _Qwen4ConcurrencyGate)
+        and not _is_warmup_gate
+        and not _is_bg_gate
+    )
+    if _entered_bg_gate:
+        _solo_gate.enter_background()
+    elif _entered_solo_gate:
         _solo_gate.enter_solo()
     try:
         if (
@@ -46826,7 +46879,9 @@ def _run_generation_dispatched(
             priority=int(request_observability_for_lane.get("request_priority", 0) or 0),
         ).result()
     finally:
-        if _entered_solo_gate:
+        if _entered_bg_gate:
+            _solo_gate.leave_background()
+        elif _entered_solo_gate:
             _solo_gate.leave_solo()
         # Settles hyper tickets whose work item never started (cancelled
         # futures / submit failures); a no-op for started tickets and for

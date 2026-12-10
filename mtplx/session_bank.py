@@ -3452,6 +3452,46 @@ class SessionBank:
         self._evict_if_needed(protected_tokens=tokens)
         return entry
 
+    def attach_boundary_aux(
+        self,
+        entry: SessionBankEntry | None,
+        pos: int,
+        key: str,
+        payload: Any,
+    ) -> bool:
+        """Attach a bounded auxiliary payload (e.g. packed DFlash2 ring) onto a live entry.
+
+        Enforces the bank's effective memory ceiling and updates ``nbytes`` or
+        ``lease_aux_nbytes`` honestly so memory budgets and eviction stay exact.
+        """
+        if (
+            entry is None
+            or not isinstance(entry, SessionBankEntry)
+            or payload is None
+            or not key
+        ):
+            return False
+        pos_i = int(pos)
+        if pos_i <= 0 or pos_i > entry.prefix_len:
+            return False
+        if self._entries.get(entry.token_ids) is not entry:
+            return False
+        cloned = _clone_tree(payload)
+        existing_pos = entry.boundary_aux_state.get(pos_i)
+        prev_val = existing_pos.get(key) if isinstance(existing_pos, dict) else None
+        delta = _tree_nbytes(cloned) - _tree_nbytes(prev_val)
+        if delta > 0 and (self.total_nbytes + delta) > self.effective_max_bytes():
+            return False
+        if not isinstance(existing_pos, dict):
+            existing_pos = {}
+            entry.boundary_aux_state[pos_i] = existing_pos
+        existing_pos[str(key)] = cloned
+        if entry.live_ref_only:
+            entry.lease_aux_nbytes = max(0, int(entry.lease_aux_nbytes) + delta)
+        else:
+            entry.nbytes = max(0, int(entry.nbytes) + delta)
+        return True
+
     def pin_system_tools_boundary(
         self,
         *,

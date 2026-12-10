@@ -10,6 +10,7 @@ import mlx.nn as nn
 from . import attention_verify, draft_input_norms, history_rows, launch_cuts, residual_norm, token_embedding
 from .expert_block import layer_output, tables
 from .first_use import Incomplete, gpu_minima
+from .hc_prefill import device_threadgroup_cap
 
 CUT = "exact_draft_step"
 
@@ -83,7 +84,7 @@ def program(text, hidden, token, keys, values, offset, rotary, *, extent, order,
         query, keys[..., :extent, :], values[..., :extent, :], scale=attn.scale, mask=mx.arange(extent) <= offset
     )
     projected = attn.o_proj(gate(attended, q_gate, table))
-    if launch_cuts.requested(residual_norm.CUT):
+    if launch_cuts.requested(residual_norm.CUT) and min(1024, int(x.shape[-1]) // 4) <= int(device_threadgroup_cap()):
         residual, normed = residual_norm.add_rows(layer.post_attention_layernorm, x, projected, draft=True)
     else:
         residual, normed = residual_norm.stock(layer.post_attention_layernorm, x, projected)
@@ -107,7 +108,9 @@ def _geometry(text):
     e, h, q, k = norms
     dtype = e.weight.dtype
     if (dtype not in (mx.bfloat16, mx.float16) or any(norm.weight.dtype != dtype for norm in norms)
-            or any(norm.weight.ndim != 1 or norm.weight.size % 128 or not 128 <= norm.weight.size <= 4096 for norm in norms)
+            or any(norm.weight.ndim != 1 or norm.weight.size % 128 for norm in norms)
+            or not 128 <= e.weight.size <= draft_input_norms.MAX_WIDTH
+            or not 128 <= q.weight.size <= 4096
             or e.weight.shape != h.weight.shape or q.weight.shape != k.weight.shape or e.eps != h.eps or q.eps != k.eps):
         return None
     from mtplx.attention_split import _attention_has_gated_q_proj
@@ -226,7 +229,9 @@ class Step:
 
     def component_settings(self):
         bound = getattr(self.text.mtp.layers[0].self_attn, "_mtplx_history_writer", None)
-        return (launch_cuts.requested(attention_verify.ROTARY),
+        return (launch_cuts.requested(draft_input_norms.CUT),
+                launch_cuts.requested(residual_norm.CUT),
+                launch_cuts.requested(attention_verify.ROTARY),
                 launch_cuts.requested(token_embedding.CUT),
                 bool(bound and 1 in bound[3] and launch_cuts.requested(history_rows.CUT)))
 
@@ -352,7 +357,7 @@ class Step:
             return decline("draft cache or depth adapter needs its original forward")
         if draft_program.capacity_views(cache)[0] is not cache[0] or launch_cuts.call_context() == launch_cuts.COMPILED:
             return decline("another draft program owns this call")
-        if any(not launch_cuts.requested(name) for name in (draft_input_norms.CUT, attention_verify.CUT, residual_norm.CUT, "expert_block")):
+        if not launch_cuts.requested("expert_block"):
             return decline("a component cut is switched off")
         entry = cache[0]
         dtype, width, heads, d = self.geometry

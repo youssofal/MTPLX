@@ -67,6 +67,7 @@ from ..sampling import (
     distribution_from_logits,
     non_finite_logits_error,
 )
+from ..thinking_guard import ThinkingGuard, ThinkingGuardConfig
 from .chain import (
     ChainOutcome,
     Sampler,
@@ -156,6 +157,10 @@ _GDN_ROW_NAMES = ("qkv", "q", "k", "v", "a", "b")
 _PLE_ROW_NAMES = ("ple_hidden", "ple_ids")
 _MAX_PACING_DELAY_MS = 250.0
 _PACING_SLEEP_SLICE_S = 0.025
+
+BLOCK_DRAFT_RING_AUX_KEY = "block_draft_ring"
+BLOCK_DRAFT_RING_MAX_PERSIST_ROWS = 2048
+BLOCK_DRAFT_RING_MAX_PERSIST_BYTES = 32 * 1024 * 1024
 
 
 def _resolve_pacing_delay_fn() -> Callable[[], float] | None:
@@ -6747,6 +6752,71 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             read_plan=read_plan,
         )
 
+    def step_single_steered(
+        self,
+        anchor: int,
+        *,
+        greedy: bool = False,
+    ) -> tuple[mx.array, mx.array | None]:
+        """Advance target state by one permanently-committed token for active guard steering.
+
+        Used only while a request-level guard (e.g. ``ThinkingGuard``) is actively
+        emitting a forced-close bridge or re-entry ban overlay. Does not pollute
+        block-verify replay sites or non-native verify counters.
+        """
+        self.finalize_pending_verify()
+        self.flush_deferred_gdn()
+        if self._pending_ple_aux_job is not None or self._pending_ple_anchor:
+            self.cancel_pending_ple_aux()
+        self._ensure_verify_capacity(1)
+        input_ids = mx.array([[int(anchor)]], dtype=mx.int32)
+        taps_dict: dict[Any, Any] | None = (
+            dict.fromkeys(self.tap_layers) if self.tap_layers else None
+        )
+        if taps_dict is not None and self.is_widened:
+            taps_dict["_reduced"] = True
+        exact_flag = bool(greedy and self.smode_session is None)
+        with (
+            attention_phase("decode_verify"),
+            model_forward_kind("target_verify"),
+            exact_verify(exact_flag),
+            row_stable_verify(exact_flag),
+            self._vision_scope_factory(),
+            _smode_scope(self.smode_session, "small_batch_dense_verify_scope"),
+            _smode_scope(self.smode_session, "tiered_rot_kv_attention_scope"),
+        ):
+            logits = self.text_model(input_ids, cache=self.cache, taps=taps_dict)
+        logits_1d = logits[0, -1, :] if logits.ndim == 3 else logits[-1, :]
+        tap_2d: mx.array | None = None
+        if taps_dict is not None:
+            if self.is_widened:
+                tap_parts = [self._tap_rows(taps_dict[l], l)[0] for l in self.tap_layers]
+            else:
+                tap_parts = [taps_dict[l][0] for l in self.tap_layers]
+            tap_2d = mx.concatenate(tap_parts, axis=-1)
+        cache_leaves: list[mx.array] = []
+        for entry in self.cache:
+            leaves_fn = getattr(entry, "state_leaves", None)
+            if callable(leaves_fn):
+                cache_leaves.extend(x for x in leaves_fn() if isinstance(x, mx.array))
+            elif hasattr(entry, "state"):
+                st = entry.state
+                if isinstance(st, mx.array):
+                    cache_leaves.append(st)
+                elif isinstance(st, (list, tuple)):
+                    cache_leaves.extend(x for x in st if isinstance(x, mx.array))
+            elif hasattr(entry, "cache") and isinstance(entry.cache, list):
+                cache_leaves.extend(x for x in entry.cache if isinstance(x, mx.array))
+        mx.eval(logits_1d, *([tap_2d] if tap_2d is not None else []), *cache_leaves)
+        self._advance_ple_host_hist([int(anchor)])
+        self.length += 1
+        self._verify_layout_trusted = False
+        self._verify_layout_gen += 1
+        self._round_layout_trusted = False
+        self._round_layout_gen += 1
+        progress_heartbeat.tick()
+        return logits_1d, tap_2d
+
     def commit(self, keep: int, *, committed_tokens: int) -> None:
         """Commit the first ``keep`` verified rows without redundant blocking syncs."""
 
@@ -6900,12 +6970,284 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
 # ---------------------------------------------------------------------------
 
 
+def _ring_slice_logical(
+    arr: mx.array,
+    start: int,
+    end: int,
+    *,
+    circular: bool,
+) -> mx.array:
+    """Extract contiguous logical positions ``[start, end)`` from a ring buffer tensor."""
+    rows = end - start
+    cap = int(arr.shape[2])
+    if not circular:
+        return private_copy(arr[:, :, -rows:, :]) if rows < cap else private_copy(arr)
+    s_mod = start % cap
+    e_mod = end % cap
+    if rows == cap and s_mod == 0:
+        return private_copy(arr)
+    if s_mod < e_mod:
+        return private_copy(arr[:, :, s_mod:e_mod, :])
+    if e_mod == 0:
+        return private_copy(arr[:, :, s_mod:, :])
+    return private_copy(
+        mx.concatenate([arr[:, :, s_mod:, :], arr[:, :, :e_mod, :]], axis=2)
+    )
+
+
+def pack_block_draft_ring_snapshot(
+    ring: Any,
+    *,
+    max_rows: int = BLOCK_DRAFT_RING_MAX_PERSIST_ROWS,
+    max_bytes: int = BLOCK_DRAFT_RING_MAX_PERSIST_BYTES,
+) -> dict[str, Any] | None:
+    """Pack a bounded, detached snapshot of a DFlash2 context ring for RAM/SSD persistence.
+
+    Extracts only the valid logical tail ``[keep_start, end)`` (clamped to
+    ``min(window, max_rows)``) into private evaluated tensors so persisted
+    entries never alias live ring buffers and stay strictly bounded in memory
+    and on disk (<= ``max_bytes``).
+    """
+    if ring is None:
+        return None
+    keys = getattr(ring, "keys", None)
+    values = getattr(ring, "values", None)
+    if not isinstance(keys, (list, tuple)) or not isinstance(values, (list, tuple)):
+        return None
+    if not keys or len(keys) != len(values):
+        return None
+    if any(not isinstance(k, mx.array) or k.ndim != 4 for k in keys):
+        return None
+    if any(not isinstance(v, mx.array) or v.ndim != 4 for v in values):
+        return None
+    try:
+        start = int(getattr(ring, "start", 0))
+        end = int(getattr(ring, "end", 0))
+    except (TypeError, ValueError):
+        return None
+    held = end - start
+    if held <= 0 or end <= 0:
+        return None
+    raw_win = getattr(ring, "window", None)
+    bounded = bool(getattr(ring, "bounded", raw_win is not None))
+    cap = int(keys[0].shape[2])
+    if cap <= 0:
+        return None
+    win = int(raw_win) if raw_win is not None and int(raw_win) > 0 else int(max_rows)
+    keep_rows = min(held, cap, max(1, min(win, int(max_rows))))
+    keep_start = end - keep_rows
+    num_kv_heads = int(keys[0].shape[1])
+    head_dim = int(keys[0].shape[3])
+    est_bytes = (
+        len(keys)
+        * 2
+        * num_kv_heads
+        * keep_rows
+        * head_dim
+        * int(keys[0].dtype.size)
+    )
+    if est_bytes <= 0 or est_bytes > int(max_bytes):
+        return None
+    circular = bool(hasattr(ring, "capacity") and int(getattr(ring, "capacity", 0) or 0) == cap)
+    packed_keys = [
+        _ring_slice_logical(k, keep_start, end, circular=circular) for k in keys
+    ]
+    packed_values = [
+        _ring_slice_logical(v, keep_start, end, circular=circular) for v in values
+    ]
+    mx.eval(*packed_keys, *packed_values)
+    actual_bytes = sum(int(a.nbytes) for a in packed_keys) + sum(
+        int(a.nbytes) for a in packed_values
+    )
+    if actual_bytes > int(max_bytes):
+        return None
+    return {
+        "version": 1,
+        "start": int(keep_start),
+        "end": int(end),
+        "num_layers": len(packed_keys),
+        "num_kv_heads": num_kv_heads,
+        "head_dim": head_dim,
+        "window": int(raw_win) if raw_win is not None and int(raw_win) > 0 else 0,
+        "bounded": bounded,
+        "keys": packed_keys,
+        "values": packed_values,
+    }
+
+
+def _packed_ring_covers_length(payload: Any, target_end: int) -> bool:
+    """Return True when a packed ring snapshot covers ``target_end`` (> 0)."""
+    if not isinstance(payload, Mapping) or int(payload.get("version") or 0) != 1:
+        return False
+    try:
+        start = int(payload.get("start", -1))
+        end = int(payload.get("end", -1))
+    except (TypeError, ValueError):
+        return False
+    keys = payload.get("keys")
+    values = payload.get("values")
+    if (
+        not isinstance(keys, (list, tuple))
+        or not isinstance(values, (list, tuple))
+        or not keys
+        or len(keys) != len(values)
+    ):
+        return False
+    return target_end > 0 and start < target_end <= end
+
+
+def extract_ring_snapshot_from_entry(entry: Any, target_pos: int) -> dict[str, Any] | None:
+    """Read a persisted DFlash2 ring snapshot covering ``target_pos`` from a SessionBankEntry."""
+    if entry is None or int(target_pos) <= 0:
+        return None
+    aux_map = getattr(entry, "boundary_aux_state", None)
+    if not isinstance(aux_map, Mapping) or not aux_map:
+        return None
+    pos_i = int(target_pos)
+    exact_aux = aux_map.get(pos_i)
+    if isinstance(exact_aux, Mapping):
+        cand = exact_aux.get(BLOCK_DRAFT_RING_AUX_KEY)
+        if _packed_ring_covers_length(cand, pos_i):
+            return dict(cand)
+    best_cand: dict[str, Any] | None = None
+    best_rows = 0
+    for raw_pos, aux in aux_map.items():
+        if not isinstance(aux, Mapping):
+            continue
+        try:
+            bpos = int(raw_pos)
+        except (TypeError, ValueError):
+            continue
+        if bpos < pos_i:
+            continue
+        cand = aux.get(BLOCK_DRAFT_RING_AUX_KEY)
+        if _packed_ring_covers_length(cand, pos_i):
+            covered = pos_i - int(cand["start"])
+            if covered > best_rows:
+                best_rows = covered
+                best_cand = dict(cand)
+    return best_cand
+
+
+def restore_block_draft_ring_snapshot(
+    payload: Any,
+    drafter_rt: Any,
+    *,
+    expected_end: int | None = None,
+    headroom: int = 0,
+    initial_capacity: int | None = None,
+) -> Any | None:
+    """Rehydrate a packed DFlash2 ring snapshot into a fresh ``drafter_rt`` ring."""
+    if not isinstance(payload, Mapping) or int(payload.get("version") or 0) != 1:
+        return None
+    spec = getattr(drafter_rt, "spec", None)
+    if spec is None or not callable(getattr(drafter_rt, "new_ring", None)):
+        return None
+    keys = payload.get("keys")
+    values = payload.get("values")
+    if (
+        not isinstance(keys, (list, tuple))
+        or not isinstance(values, (list, tuple))
+        or len(keys) != int(spec.num_layers)
+        or len(values) != int(spec.num_layers)
+    ):
+        return None
+    try:
+        orig_start = int(payload["start"])
+        orig_end = int(payload["end"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    orig_rows = orig_end - orig_start
+    if orig_rows <= 0:
+        return None
+    for k, v in zip(keys, values):
+        if (
+            not isinstance(k, mx.array)
+            or not isinstance(v, mx.array)
+            or tuple(k.shape) != (1, int(spec.num_kv_heads), orig_rows, int(spec.head_dim))
+            or tuple(v.shape) != (1, int(spec.num_kv_heads), orig_rows, int(spec.head_dim))
+        ):
+            return None
+    eff_end = orig_end if expected_end is None else int(expected_end)
+    if not (orig_start < eff_end <= orig_end):
+        return None
+    keep_rows = eff_end - orig_start
+    default_dtype_fn = getattr(drafter_rt, "_default_ring_dtype", None)
+    target_dtype = default_dtype_fn() if callable(default_dtype_fn) else keys[0].dtype
+    ring_init_cap = (
+        max(int(initial_capacity or 0), keep_rows + int(headroom))
+        if spec.context_window is None
+        else None
+    )
+    ring = drafter_rt.new_ring(
+        initial_capacity=ring_init_cap,
+        dtype=target_dtype,
+        headroom=int(headroom),
+    )
+    cap = int(getattr(ring, "capacity", 0) or 0)
+    if cap <= 0:
+        return None
+    raw_win = getattr(ring, "window", None)
+    max_fit = min(cap, int(raw_win)) if raw_win is not None and int(raw_win) > 0 else cap
+    if keep_rows > max_fit:
+        drop = keep_rows - max_fit
+        eff_start = orig_start + drop
+        slice_start = drop
+        slice_end = keep_rows
+    else:
+        eff_start = orig_start
+        slice_start = 0
+        slice_end = keep_rows
+    n_rows = eff_end - eff_start
+    s_mod = eff_start % cap
+    first_n = min(n_rows, cap - s_mod)
+    second_n = n_rows - first_n
+    for layer_idx in range(int(spec.num_layers)):
+        k_src = keys[layer_idx][:, :, slice_start:slice_end, :]
+        v_src = values[layer_idx][:, :, slice_start:slice_end, :]
+        if k_src.dtype != ring.dtype:
+            k_src = k_src.astype(ring.dtype)
+        if v_src.dtype != ring.dtype:
+            v_src = v_src.astype(ring.dtype)
+        k_buf = ring.keys[layer_idx]
+        v_buf = ring.values[layer_idx]
+        k_buf[:, :, s_mod : s_mod + first_n, :] = k_src[:, :, :first_n, :]
+        v_buf[:, :, s_mod : s_mod + first_n, :] = v_src[:, :, :first_n, :]
+        if second_n > 0:
+            k_buf[:, :, :second_n, :] = k_src[:, :, first_n:, :]
+            v_buf[:, :, :second_n, :] = v_src[:, :, first_n:, :]
+        ring.keys[layer_idx] = k_buf
+        ring.values[layer_idx] = v_buf
+    ring.start = int(eff_start)
+    ring.end = int(eff_end)
+    if hasattr(ring, "initialized"):
+        ring.initialized = True
+    if "held" in getattr(ring, "__dict__", {}):
+        ring.held = int(eff_end - eff_start)
+    mx.eval(*ring.keys, *ring.values)
+    return ring
+
+
 def _sample_single_row(
     logits_1d: mx.array,
     sampler: Sampler,
     rng: np.random.Generator,
+    *,
+    penalty_overlay: Mapping[int, float] | None = None,
 ) -> int:
     vocab = int(logits_1d.shape[-1])
+    if penalty_overlay:
+        logits_np = np.asarray(logits_1d.astype(mx.float32), dtype=np.float32).copy()
+        if not np.all(np.isfinite(logits_np)):
+            raise non_finite_logits_error(logits_np, "block_draft.steered")
+        for tid, val in penalty_overlay.items():
+            idx = int(tid)
+            if 0 <= idx < vocab:
+                logits_np[idx] -= float(val)
+        if sampler.greedy:
+            return int(np.argmax(logits_np))
+        probs = distribution_from_logits(logits_np, _to_sampler_config(sampler))
+        return int(rng.choice(vocab, p=probs))
     if sampler.greedy:
         row_2d = logits_1d.reshape(1, vocab)
         chosen, bad = step_read(row_2d, GREEDY_STEP_READ_PLAN)
@@ -7173,6 +7515,7 @@ def generate_block_draft(
     on_prompt_ring_ready: Callable[[Any], None] | None = None,
     gdn_boundary_sink: list[Any] | None = None,
     gdn_boundary_edges: tuple[int, ...] = (),
+    thinking_guard: ThinkingGuardConfig | None = None,
 ) -> BlockDraftGenerationResult:
     """Generate tokens using a compiled/native block drafter serving lane."""
 
@@ -7180,6 +7523,11 @@ def generate_block_draft(
     spec = drafter_rt.spec
     draft_sampler = _to_sampler(sampler)
     rng = np.random.default_rng(int(seed))
+    guard: ThinkingGuard | None = (
+        ThinkingGuard(thinking_guard)
+        if thinking_guard is not None and bool(getattr(thinking_guard, "enabled", False))
+        else None
+    )
     stop_ids = (
         _default_stop_ids(getattr(rt, "tokenizer", None))
         if stop_token_ids is None
@@ -7388,13 +7736,16 @@ def generate_block_draft(
                 if smode_session is not None and callable(getattr(smode_session, "receipt", None))
                 else None
             ),
-            extra=_base_draft_telemetry(
-                counts={},
-                avg_acc=0.0,
-                draft_ms_rd=0.0,
-                verify_ms_rd=0.0,
-                timing_fused=False,
-            ),
+            extra={
+                **_base_draft_telemetry(
+                    counts={},
+                    avg_acc=0.0,
+                    draft_ms_rd=0.0,
+                    verify_ms_rd=0.0,
+                    timing_fused=False,
+                ),
+                "thinking_guard": guard.summary() if guard is not None else {},
+            },
         )
 
     adapter = BlockDraftTargetAdapter(
@@ -7509,6 +7860,7 @@ def generate_block_draft(
                     verify_ms_rd=0.0,
                     timing_fused=False,
                 ),
+                "thinking_guard": guard.summary() if guard is not None else {},
             },
         )
     first_token = _sample_single_row(last_logits, draft_sampler, rng)
@@ -7546,6 +7898,8 @@ def generate_block_draft(
 
     tokens: list[int] = [int(first_token)]
     stopped = int(first_token) in stop_ids
+    if guard is not None:
+        guard.observe(tokens)
     if token_callback is not None and not stopped:
         try:
             token_callback([int(first_token)])
@@ -7601,8 +7955,14 @@ def generate_block_draft(
     )
     has_ring_context = int(prompt_taps.shape[0]) > 0 or (
         restored_ring is not None
-        and int(getattr(restored_ring, "end", 0)) == int(restored_length)
-        and int(getattr(restored_ring, "held", 0)) > 0
+        and (
+            _packed_ring_covers_length(restored_ring, int(restored_length))
+            or (
+                int(getattr(restored_ring, "start", 0)) < int(restored_length)
+                <= int(getattr(restored_ring, "end", 0))
+                and int(getattr(restored_ring, "held", 0)) > 0
+            )
+        )
     )
     # Monolithic block_draft.round cannot trace an SSD sidecar gather inside mx.compile
     # because draft block_ids are symbolic until after propose while sidecar lookup calls
@@ -7776,26 +8136,54 @@ def generate_block_draft(
     ):
         prompt_taps_n = int(prompt_taps.shape[0])
         prompt_taps_start = adapter.length - prompt_taps_n
+        unbounded_init_cap = (
+            min(
+                len(prompt_ids) + max_tokens + spec.block_size,
+                max(4096, len(prompt_ids) + 2048),
+            )
+            if spec.context_window is None
+            else None
+        )
         if (
             restored_ring is not None
             and int(restored_length) > 0
-            and int(getattr(restored_ring, "end", -1)) == int(restored_length)
             and prompt_taps_start == int(restored_length)
-            and (want_ring_cap is None or int(getattr(restored_ring, "capacity", -1)) == want_ring_cap)
-            and callable(getattr(restored_ring, "clone", None))
         ):
-            ring = restored_ring.clone()
-            ring.ensure_dtype(drafter_rt._default_ring_dtype())
-        else:
-            ring = drafter_rt.new_ring(
-                initial_capacity=(
-                    min(
-                        len(prompt_ids) + max_tokens + spec.block_size,
-                        max(4096, len(prompt_ids) + 2048),
+            if isinstance(restored_ring, Mapping):
+                ring = restore_block_draft_ring_snapshot(
+                    restored_ring,
+                    drafter_rt,
+                    expected_end=int(restored_length),
+                    headroom=want_ring_headroom,
+                    initial_capacity=unbounded_init_cap,
+                )
+            elif (
+                int(getattr(restored_ring, "end", -1)) == int(restored_length)
+                and (
+                    want_ring_cap is None
+                    or int(getattr(restored_ring, "capacity", -1)) == want_ring_cap
+                )
+                and callable(getattr(restored_ring, "clone", None))
+            ):
+                ring = restored_ring.clone()
+                ring.ensure_dtype(drafter_rt._default_ring_dtype())
+            elif (
+                int(getattr(restored_ring, "start", 0))
+                < int(restored_length)
+                <= int(getattr(restored_ring, "end", -1))
+            ):
+                repacked = pack_block_draft_ring_snapshot(restored_ring)
+                if repacked is not None:
+                    ring = restore_block_draft_ring_snapshot(
+                        repacked,
+                        drafter_rt,
+                        expected_end=int(restored_length),
+                        headroom=want_ring_headroom,
+                        initial_capacity=unbounded_init_cap,
                     )
-                    if spec.context_window is None
-                    else None
-                ),
+        if ring is None:
+            ring = drafter_rt.new_ring(
+                initial_capacity=unbounded_init_cap,
                 dtype=None,
                 headroom=want_ring_headroom,
             )
@@ -7832,6 +8220,47 @@ def generate_block_draft(
             except BaseException as exc:
                 if not cb_error:
                     cb_error.append(exc)
+
+        def _run_steered_step(pos_now: int, cur_anchor: int) -> tuple[int, bool]:
+            nonlocal verify_s
+            t_steer = time.perf_counter()
+            step_fn = getattr(adapter, "step_single_steered", None)
+            if callable(step_fn):
+                row_logits, row_tap = step_fn(cur_anchor, greedy=draft_sampler.greedy)
+            else:
+                _s_step = adapter.verify(
+                    [cur_anchor],
+                    sampler=draft_sampler,
+                    committed_tokens=len(tokens),
+                    should_stop=abort_check,
+                )
+                adapter.commit(1, committed_tokens=len(tokens))
+                row_logits = (
+                    _s_step.logits[0] if _s_step.logits.ndim >= 2 else _s_step.logits
+                )
+                row_tap = _s_step.taps[:1] if _s_step.taps is not None else None
+            verify_s += time.perf_counter() - t_steer
+            if ring is not None and row_tap is not None:
+                drafter_rt.observe(ring, row_tap, position=pos_now, sync=False)
+            overlay = guard.overlay_for(tokens) if guard is not None else None
+            tok_int = _sample_single_row(
+                row_logits,
+                draft_sampler,
+                rng,
+                penalty_overlay=overlay,
+            )
+            tokens.append(tok_int)
+            if tree_active:
+                history_tail.append(tok_int)
+                if len(history_tail) > 16384:
+                    history_tail[:] = history_tail[-8192:]
+            is_stop = tok_int in stop_ids
+            if not is_stop and token_callback is not None:
+                token_callback([tok_int])
+            if guard is not None:
+                guard.observe(tokens)
+            progress_heartbeat.tick()
+            return tok_int, is_stop
 
         _demote_on_cb_exc = False
         try:
@@ -7968,6 +8397,31 @@ def generate_block_draft(
                     if abort_check is not None and abort_check():
                         aborted = True
                         break
+                    if guard is not None and guard.steering_active:
+                        if pending_post is not None:
+                            _flush_pending_post()
+                            if cb_error:
+                                raise cb_error[0]
+                        if last_taps_3d is not None and last_committed_keep > 0:
+                            ring.end = int(last_pos)
+                            if ring.start > ring.end:
+                                ring.start = max(
+                                    0, ring.end - int(ring.window or ring.capacity)
+                                )
+                            drafter_rt.observe(
+                                ring,
+                                last_taps_3d[0, :last_committed_keep],
+                                position=last_pos,
+                                sync=False,
+                            )
+                            last_committed_keep = 0
+                        prefetched_rng = None
+                        anchor, stopped = _run_steered_step(int(adapter.length), anchor)
+                        last_pos = int(ring.end)
+                        last_committed_keep = 0
+                        if tap_unpad_on:
+                            last_taps_3d = None
+                        continue
                     position = int(adapter.length)
                     remaining = max_tokens - len(tokens)
                     verify_width = (
@@ -8298,6 +8752,10 @@ def generate_block_draft(
                             stopped = True
                             break
                         emitted_chunk.append(tok_int)
+                        if guard is not None:
+                            guard.observe(tokens)
+                            if guard.steering_active:
+                                break
 
                     rounds += 1
                     if depth_ctrl is not None and not pinned_depth_ctrl:
@@ -8318,8 +8776,9 @@ def generate_block_draft(
                             round_ms=(dt_rd * 1000.0) if _route == "native" else None,
                         )
 
+                    guard_steering_now = guard is not None and guard.steering_active
                     has_next_round = not stopped and len(tokens) < max_tokens
-                    commit_keep = added if ((not has_next_round) and 0 < added < keep) else keep
+                    commit_keep = added if (0 < added < keep) else keep
                     t2 = time.perf_counter()
                     adapter.commit(commit_keep, committed_tokens=len(tokens))
                     last_taps_3d = new_taps
@@ -8333,14 +8792,19 @@ def generate_block_draft(
                     ):
                         ring.start = ring.end - ring.window
                     commit_s += time.perf_counter() - t2
-                    anchor = next_token
+                    anchor = int(tokens[-1])
 
                     _delay_ms = (
                         pacing_delay_fn()
                         if (pacing_delay_fn is not None and has_next_round)
                         else 0.0
                     )
-                    if overlap_submit_on and has_next_round and _delay_ms <= 0.0:
+                    if (
+                        overlap_submit_on
+                        and has_next_round
+                        and not guard_steering_now
+                        and _delay_ms <= 0.0
+                    ):
                         _r_num = rounds
                         _vw = verify_width
                         _acc = accepted
@@ -8472,6 +8936,25 @@ def generate_block_draft(
                             _flush_pending_commit()
                             aborted = True
                             break
+                        if guard is not None and guard.steering_active:
+                            _flush_pending_commit()
+                            if pending_post is not None:
+                                _flush_pending_post()
+                                if cb_error:
+                                    raise cb_error[0]
+                            if pending_obs is not None:
+                                p_taps, p_pos, p_keep = pending_obs
+                                pending_obs = None
+                                if int(ring.end) > int(p_pos):
+                                    ring.end = int(p_pos)
+                                drafter_rt.observe(
+                                    ring, p_taps[:p_keep], position=p_pos, sync=False
+                                )
+                            nf_prefetched_rng = None
+                            anchor, stopped = _run_steered_step(
+                                int(adapter.length), anchor
+                            )
+                            continue
                         cur_ctx_len = (
                             pending_next_length
                             if pending_next_length is not None
@@ -9025,7 +9508,12 @@ def generate_block_draft(
                                 stopped = True
                                 break
                             emitted_chunk.append(tok_int)
+                            if guard is not None:
+                                guard.observe(tokens)
+                                if guard.steering_active:
+                                    break
 
+                        guard_steering_now = guard is not None and guard.steering_active
                         need_next_round = len(tokens) < max_tokens and not stopped
                         _nf_delay_ms = (
                             pacing_delay_fn()
@@ -9033,7 +9521,12 @@ def generate_block_draft(
                             else 0.0
                         )
                         if token_callback is not None and emitted_chunk:
-                            if overlap_submit_on and need_next_round and _nf_delay_ms <= 0.0:
+                            if (
+                                overlap_submit_on
+                                and need_next_round
+                                and not guard_steering_now
+                                and _nf_delay_ms <= 0.0
+                            ):
                                 _nf_chunk = emitted_chunk
                                 pending_post = lambda _c=_nf_chunk: token_callback(_c)
                             else:
@@ -9074,10 +9567,11 @@ def generate_block_draft(
                         else:
                             consec_full_short = 0
 
-                        commit_keep = added if (not need_next_round and 0 < added < keep) else keep
+                        commit_keep = added if (0 < added < keep) else keep
                         can_defer_commit = bool(
                             overlap_submit_on
                             and need_next_round
+                            and not guard_steering_now
                             and _nf_delay_ms <= 0.0
                             and is_real_drafter
                             and is_real_adapter
@@ -9159,7 +9653,7 @@ def generate_block_draft(
                                     width_ema["p8"] = (
                                         0.85 * float(width_ema.get("p8", 2.20)) + 0.15 * fixed_ms
                                     )
-                        anchor = int(outcome.next_token)
+                        anchor = int(tokens[-1])
                         if _nf_delay_ms > 0.0 and _sleep_pacing_delay(_nf_delay_ms, abort_check):
                             aborted = True
                             break
@@ -9446,12 +9940,16 @@ def generate_block_draft(
             "ema_width_selector": (
                 ema_width_sel.summary() if ema_width_sel is not None else None
             ),
+            "thinking_guard": guard.summary() if guard is not None else {},
         },
     )
 
 
 __all__ = [
     "BLOCK_DRAFTER_ENV",
+    "BLOCK_DRAFT_RING_AUX_KEY",
+    "BLOCK_DRAFT_RING_MAX_PERSIST_BYTES",
+    "BLOCK_DRAFT_RING_MAX_PERSIST_ROWS",
     "BlockDraftGenerationResult",
     "BlockDraftTargetAdapter",
     "DEFAULT_BLOCK_DRAFTER_SUBDIR",
@@ -9460,7 +9958,10 @@ __all__ = [
     "VERIFY_NATIVE_SWITCH",
     "VERIFY_SITE",
     "VerifyStepResult",
+    "extract_ring_snapshot_from_entry",
     "generate_block_draft",
     "load_or_cached_block_drafter",
+    "pack_block_draft_ring_snapshot",
     "resolve_block_drafter_path",
+    "restore_block_draft_ring_snapshot",
 ]
