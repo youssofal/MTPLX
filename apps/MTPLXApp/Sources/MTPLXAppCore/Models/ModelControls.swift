@@ -26,8 +26,8 @@ public enum MTPLXModelControlsMode: String, CaseIterable, Codable, Sendable {
 /// How the engine drafts ahead of the model (`mtplx serve --speculation`).
 public enum MTPLXSpeculationMode: String, CaseIterable, Codable, Sendable {
     /// The engine's choice. In Default mode that is DFlash2, the block
-    /// drafter, on Qwen 4 35B-A3B and Inkling 2 Mini (M5 or newer, 48 GB or
-    /// more, drafter installed), and native MTP everywhere else.
+    /// drafter, on Qwen 4 35B-A3B and Inkling 2 Mini (Apple Silicon Macs with
+    /// enough memory, drafter installed), and native MTP everywhere else.
     case auto
     /// The model's own multi-token head, wherever the engine would pick
     /// the block drafter (`--speculation mtp`).
@@ -49,7 +49,7 @@ public enum MTPLXSpeculationMode: String, CaseIterable, Codable, Sendable {
 
     public var help: String {
         switch self {
-        case .auto: return tr("The engine picks. In Default mode, Qwen 4 35B-A3B and Inkling 2 Mini draft with DFlash2, the block drafter, on an M5 or newer Mac with 48 GB or more. Everything else drafts with the model's own MTP head.")
+        case .auto: return tr("The engine picks. In Default mode, Qwen 4 35B-A3B and Inkling 2 Mini draft with DFlash2, the block drafter, on Apple Silicon Macs with enough memory, and stay exact. Everything else drafts with the model's own MTP head.")
         case .mtp: return tr("Always drafts with the model's own MTP head, even where DFlash2 is the default. Exact.")
         case .blockDrafter: return tr("Drafts whole blocks with a separate drafter. In Default mode every token is still verified against the model's weights.")
         case .off: return tr("No drafting. One token at a time, the slowest and simplest path.")

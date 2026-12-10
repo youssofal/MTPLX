@@ -314,9 +314,11 @@ final class V3FirstRunTests: XCTestCase {
 
         L10n.activate(.english)
         let auto = MTPLXSpeculationMode.auto.help
-        for phrase in ["DFlash2, the block drafter", "Default mode", "Qwen 4 35B-A3B", "Inkling 2 Mini", "M5 or newer", "48 GB", "MTP head"] {
+        for phrase in ["DFlash2, the block drafter", "Default mode", "Qwen 4 35B-A3B", "Inkling 2 Mini", "Apple Silicon", "enough memory", "stay exact", "MTP head"] {
             XCTAssertTrue(auto.contains(phrase), "\(phrase) missing from: \(auto)")
         }
+        XCTAssertFalse(auto.contains("M5 or newer"), auto)
+        XCTAssertFalse(auto.contains("48 GB"), auto)
         XCTAssertTrue(MTPLXSpeculationMode.mtp.help.contains("even where DFlash2 is the default"))
         XCTAssertTrue(MTPLXSpeculationMode.mtp.help.hasSuffix("Exact."))
         let block = MTPLXSpeculationMode.blockDrafter.help

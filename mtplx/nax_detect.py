@@ -125,10 +125,31 @@ def nax_available() -> bool:
 nax_available.cache_clear = nax_hardware_available.cache_clear  # type: ignore[attr-defined]
 
 
-LOSSLESS_DFLASH2_MIN_RAM_BYTES = 48 * 1024**3
-LOSSLESS_DFLASH2_FAMILIES = frozenset(
-    {"qwen4_moe", "qwen4_moe_text", "inkling2_loop", "inkling2", "inkling"}
-)
+LOSSLESS_DFLASH2_MIN_RAM_BYTES = 36 * 1024**3
+LOSSLESS_DFLASH2_MIN_RAM_BY_FAMILY: dict[str, int] = {
+    "qwen4_moe": 36 * 1024**3,
+    "qwen4_moe_text": 36 * 1024**3,
+    "inkling2_loop": 32 * 1024**3,
+    "inkling2": 32 * 1024**3,
+    "inkling": 32 * 1024**3,
+}
+LOSSLESS_DFLASH2_FAMILIES = frozenset(LOSSLESS_DFLASH2_MIN_RAM_BY_FAMILY)
+
+
+def lossless_default_dflash2_min_ram_bytes(family: str | None = None) -> int:
+    """Minimum effective RAM required for Lossless default-ON DFlash2.
+
+    Per-family floors:
+    - ``qwen4_moe`` / ``qwen4_moe_text``: 36 GiB (Bare 22.9 GB + 0.85 GB
+      drafter fits cleanly in 36 GB with SSD n-gram).
+    - ``inkling2_loop`` / ``inkling2`` / ``inkling``: 32 GiB (Bare 14.9 GB +
+      1.0 GB drafter fits cleanly in 32 GB, while 24 GB stays on bundled DSpark).
+    - Fallback when ``family`` is ``None`` or unrecognized: 36 GiB.
+    """
+    if family is None:
+        return LOSSLESS_DFLASH2_MIN_RAM_BYTES
+    norm = str(family).strip().lower().replace("-", "_")
+    return LOSSLESS_DFLASH2_MIN_RAM_BY_FAMILY.get(norm, LOSSLESS_DFLASH2_MIN_RAM_BYTES)
 
 
 def lossless_default_dflash2_eligible(
@@ -139,22 +160,23 @@ def lossless_default_dflash2_eligible(
 ) -> bool:
     """True when ``--speculation auto`` in Lossless should default to DFlash2.
 
-    Requires:
-    - an allowlisted MoE flagship family (``qwen4_moe`` or ``inkling2_loop``)
-      when ``family`` is provided,
-    - hardware tensor units (``nax_available()``; M5+ and not rehearsing M1-M4),
-    - effective system RAM >= 48 GiB (host RAM clamped by ``MTPLX_MEMORY_BUDGET``).
+    Eligible on all Apple Silicon Macs (M1-M5+) meeting the per-family
+    effective RAM floor (host RAM clamped by ``MTPLX_MEMORY_BUDGET``):
+    - ``qwen4_moe`` / ``qwen4_moe_text``: >= 36 GiB (static M=4 on M1-M4,
+      Adaptive (4, 8) on M5+),
+    - ``inkling2_loop`` / ``inkling2`` / ``inkling``: >= 32 GiB (adaptive tree
+      budget capped at hw_cap=8 on M1-M4 and 16 on M5+),
+    - fallback when ``family`` is ``None``: >= 36 GiB.
     """
     if family is not None:
         norm = str(family).strip().lower().replace("-", "_")
         if norm not in LOSSLESS_DFLASH2_FAMILIES:
             return False
-    if not nax_available():
-        return False
+    min_ram = lossless_default_dflash2_min_ram_bytes(family)
     from mtplx.memory_plan import effective_planning_ram_bytes
 
     eff_ram = effective_planning_ram_bytes(
         total_ram_bytes=total_ram_bytes,
         memory_budget_bytes=memory_budget_bytes,
     )
-    return eff_ram is not None and eff_ram >= LOSSLESS_DFLASH2_MIN_RAM_BYTES
+    return eff_ram is not None and eff_ram >= min_ram

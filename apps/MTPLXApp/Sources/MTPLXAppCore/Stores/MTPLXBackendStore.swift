@@ -2287,10 +2287,10 @@ public final class MTPLXBackendStore: ObservableObject {
 
     /// Fetches the pack's block drafter before a launch that would draft
     /// with it and finds none on disk (`DrafterAutoFetch`): Default mode on
-    /// an M5 or newer Mac with 48 GB or more, or S-Mode on any Mac. It
-    /// never fails the launch: offline, an error or a Stop leave the engine
-    /// on the model's own MTP head, exactly as before. Nil when this launch
-    /// has nothing to fetch.
+    /// Apple Silicon Macs meeting the family's memory floor, or S-Mode on any
+    /// Mac. It never fails the launch: offline, an error or a Stop leave the
+    /// engine on the model's own MTP head, exactly as before. Nil when this
+    /// launch has nothing to fetch.
     @discardableResult
     func installDrafterIfLaunchUsesIt(
         configuration: MTPLXAppConfiguration,

@@ -112,28 +112,34 @@ final class DrafterAutoFetchTests: XCTestCase {
 
     // MARK: (a) Default mode on an eligible Mac
 
-    func testDefaultModeOnAnM5With48GBFetchesTheMissingDrafter() async throws {
-        // The upgrader this exists for: a 2.13.3 pack on disk, an M5 Mac
-        // with 48 GB or more, nothing changed in Settings.
+    func testDefaultModeOnAllAppleSiliconMacsFetchesTheMissingDrafter() async throws {
+        // The upgrader this exists for: a 2.13.3 pack on disk, any Apple
+        // Silicon Mac meeting the family's memory floor (36 GB for Qwen 4,
+        // 32 GB for Inkling), nothing changed in Settings.
         let root = temporaryDirectory()
         let inkling = try makePack(Self.inkling, in: root)
         let qwen4 = try makePack(Self.qwen4, in: root)
         XCTAssertEqual(MTPLXModelOption.modelFamily(for: qwen4.path), Qwen4Family.moe)
+        XCTAssertEqual(DrafterAutoFetch.defaultModeMinimumGeneration, 1)
+        XCTAssertEqual(DrafterAutoFetch.defaultModeMinimumMemoryBytes, 36 << 30)
+        XCTAssertEqual(DrafterAutoFetch.minimumMemoryBytes(forFamily: Qwen4Family.moe), 36 << 30)
+        XCTAssertEqual(DrafterAutoFetch.minimumMemoryBytes(forFamily: "inkling2"), 32 << 30)
+        XCTAssertEqual(DrafterAutoFetch.minimumMemoryBytes(forFamily: "inkling2_loop"), 32 << 30)
+        XCTAssertEqual(DrafterAutoFetch.minimumMemoryBytes(forFamily: "unknown"), 36 << 30)
 
-        // Each family's drafter lands in the folder the engine reads it from.
-        XCTAssertEqual(
-            decision(configuration(inkling), generation: 5, gib: 48),
-            .fetch(pack: inkling, drafterFolder: inkling.appendingPathComponent("drafter", isDirectory: true))
-        )
-        XCTAssertEqual(
-            decision(configuration(qwen4), generation: 5, gib: 128),
-            .fetch(pack: qwen4, drafterFolder: qwen4.appendingPathComponent("block_drafter", isDirectory: true))
-        )
-        // A chip newer than this build qualifies without a code change.
-        XCTAssertEqual(
-            decision(configuration(qwen4), generation: 7, gib: 64),
-            .fetch(pack: qwen4, drafterFolder: qwen4.appendingPathComponent("block_drafter", isDirectory: true))
-        )
+        // M1 through M5+ all qualify at their family's memory floor.
+        for generation in [1, 2, 3, 4, 5, 7] {
+            XCTAssertEqual(
+                decision(configuration(inkling), generation: generation, gib: 32),
+                .fetch(pack: inkling, drafterFolder: inkling.appendingPathComponent("drafter", isDirectory: true)),
+                "Inkling M\(generation) 32 GB"
+            )
+            XCTAssertEqual(
+                decision(configuration(qwen4), generation: generation, gib: 36),
+                .fetch(pack: qwen4, drafterFolder: qwen4.appendingPathComponent("block_drafter", isDirectory: true)),
+                "Qwen 4 M\(generation) 36 GB"
+            )
+        }
 
         // The fetch runs the delta command and nothing else, then proceeds.
         let drafterFolder = inkling.appendingPathComponent("drafter", isDirectory: true)
@@ -149,7 +155,7 @@ final class DrafterAutoFetchTests: XCTestCase {
 
         // With the drafter in place the next Play checks one folder and
         // starts: no subprocess, no network.
-        XCTAssertEqual(decision(configuration(inkling), generation: 5, gib: 48), .skip(.drafterInstalled))
+        XCTAssertEqual(decision(configuration(inkling), generation: 1, gib: 32), .skip(.drafterInstalled))
     }
 
     // MARK: (b) Offline or an error fails open
@@ -243,29 +249,34 @@ final class DrafterAutoFetchTests: XCTestCase {
 
     // MARK: (c) Macs and choices that never fetch in Default mode
 
-    func testOlderChipsSmallerMacsAndPinnedSpeculationNeverFetch() throws {
+    func testSmallerMacsUnknownChipsAndPinnedSpeculationNeverFetch() throws {
         let root = temporaryDirectory()
         let qwen4 = try makePack(Self.qwen4, in: root)
         let inkling = try makePack(Self.inkling, in: root)
 
-        // M1 to M4, whatever the memory.
-        for generation in 1...4 {
-            XCTAssertEqual(
-                decision(configuration(qwen4), generation: generation, gib: 128),
-                .skip(.macBelowDefaultModeFloor),
-                "M\(generation)"
-            )
+        // Qwen 4 below 36 GB skips on any generation (including M1..M5).
+        for generation in 1...5 {
+            for memory: UInt64 in [16, 24, 32] {
+                XCTAssertEqual(
+                    decision(configuration(qwen4), generation: generation, gib: memory),
+                    .skip(.macBelowDefaultModeFloor),
+                    "Qwen 4 M\(generation) \(memory) GB"
+                )
+            }
         }
-        // An M5 below 48 GB.
-        for memory: UInt64 in [16, 24, 36] {
-            XCTAssertEqual(
-                decision(configuration(inkling), generation: 5, gib: memory),
-                .skip(.macBelowDefaultModeFloor),
-                "\(memory) GB"
-            )
+        // Inkling below 32 GB skips on any generation (24 GB stays safe on DSpark).
+        for generation in 1...5 {
+            for memory: UInt64 in [16, 24] {
+                XCTAssertEqual(
+                    decision(configuration(inkling), generation: generation, gib: memory),
+                    .skip(.macBelowDefaultModeFloor),
+                    "Inkling M\(generation) \(memory) GB"
+                )
+            }
         }
-        // A chip the app could not name is not assumed to qualify.
+        // A chip the app could not name (or generation < 1) is not assumed to qualify.
         XCTAssertEqual(decision(configuration(qwen4), generation: nil, gib: 128), .skip(.macBelowDefaultModeFloor))
+        XCTAssertEqual(decision(configuration(qwen4), generation: 0, gib: 128), .skip(.macBelowDefaultModeFloor))
 
         // Native MTP and Off: the user chose not to draft with it, on any
         // Mac and in either mode.
@@ -460,17 +471,17 @@ final class DrafterAutoFetchTests: XCTestCase {
         )
         let store = makeStore(pack: pack, cli: cli, root: root)
 
-        // An M4 with 128 GB, an M5 with 36 GB, and Native MTP picked.
-        let m4 = await store.installDrafterIfLaunchUsesIt(
-            configuration: store.configuration, chipGeneration: 4, memoryBytes: 128 * Self.gib
+        // Unknown chip, Qwen 4 on 32 GB (below 36 GB floor), and Native MTP picked.
+        let unknownChip = await store.installDrafterIfLaunchUsesIt(
+            configuration: store.configuration, chipGeneration: nil, memoryBytes: 128 * Self.gib
         )
         let small = await store.installDrafterIfLaunchUsesIt(
-            configuration: store.configuration, chipGeneration: 5, memoryBytes: 36 * Self.gib
+            configuration: store.configuration, chipGeneration: 4, memoryBytes: 32 * Self.gib
         )
         let pinned = await store.installDrafterIfLaunchUsesIt(
             configuration: configuration(pack, speculation: .mtp), chipGeneration: 5, memoryBytes: 128 * Self.gib
         )
-        XCTAssertNil(m4)
+        XCTAssertNil(unknownChip)
         XCTAssertNil(small)
         XCTAssertNil(pinned)
         XCTAssertFalse(FileManager.default.fileExists(atPath: argvLog.path), "no CLI may run")

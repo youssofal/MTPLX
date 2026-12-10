@@ -7616,6 +7616,16 @@ def generate_block_draft(
                     _pol.get("candidates"),
                 )
     adaptive_width_on = (explicit_draft_width is None) and adaptive_width_enabled()
+    parsed_env_cands, _ = _parse_depth_candidates_env(int(spec.block_size))
+    from .. import nax_detect as _nax_detect
+
+    non_nax_default_m4 = bool(
+        explicit_draft_width is None
+        and not adaptive_width_on
+        and parsed_env_cands is None
+        and not _nax_detect.nax_available()
+        and int(spec.block_size) >= 4
+    )
     tree_active = tree_mode_enabled(default=False)
     tree_budget_req: int | None = resolve_tree_budget() if tree_active else None
     tree_max_depth: int | None = resolve_tree_max_depth() if tree_active else None
@@ -7636,9 +7646,13 @@ def generate_block_draft(
         [int(explicit_draft_width)]
         if explicit_draft_width is not None
         else (
-            [int(c) for c in default_depth_candidates(int(spec.block_size))]
-            if int(spec.block_size) >= 2
-            else [int(spec.block_size)]
+            [4]
+            if non_nax_default_m4
+            else (
+                [int(c) for c in default_depth_candidates(int(spec.block_size))]
+                if int(spec.block_size) >= 2
+                else [int(spec.block_size)]
+            )
         )
     )
 
@@ -7651,6 +7665,8 @@ def generate_block_draft(
                 return round(sum(int(k) * int(v) for k, v in counts.items()) / float(total_r), 2)
         if explicit_draft_width is not None:
             return int(explicit_draft_width)
+        if non_nax_default_m4:
+            return 4
         return int(spec.block_size)
 
     def _dominant_block_width(counts: Mapping[int, int]) -> int | None:
@@ -8045,11 +8061,13 @@ def generate_block_draft(
         else None
     )
     # Lossless greedy stays fixed M=block_size (Class A bit-identical to M=1 AR)
-    # unless MTPLX_BLOCK_DRAFT_WIDTH, MTPLX_BLOCK_DRAFT_ADAPTIVE_WIDTH, or
-    # MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES overrides.
+    # on M5+ NAX Macs unless MTPLX_BLOCK_DRAFT_WIDTH, MTPLX_BLOCK_DRAFT_ADAPTIVE_WIDTH,
+    # or MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES overrides.
+    # On M1-M4 (non-NAX) Macs, M=4 stays strictly memory-BW bound while M=8
+    # crosses the SIMD ALU knee, so non-NAX defaults cleanly to static M=4 in
+    # both Lossless and S-Mode and for both greedy (T=0) and sampled (T>0).
     # Dense (non-widened) S-Mode defaults to M=4 when depth candidates are unset
     # so 27B-class models avoid ~90 ms/rd fixed M=8 and engage small_batch_dense_verify_scope.
-    parsed_env_cands, _ = _parse_depth_candidates_env(int(spec.block_size))
     env_depth_cands_on = parsed_env_cands is not None and int(spec.block_size) >= 4
     dense_smode_default_m4 = bool(
         explicit_draft_width is None
@@ -8060,12 +8078,13 @@ def generate_block_draft(
         and int(spec.block_size) >= 6
         and _env_flag(_DYNAMIC_WIDTH_ENV, default=True)
     )
+    default_pin_m4 = dense_smode_default_m4 or non_nax_default_m4
     dynamic_width_on = (
         explicit_draft_width is None
         and (
             (adaptive_width_on and int(spec.block_size) >= 4)
             or env_depth_cands_on
-            or dense_smode_default_m4
+            or default_pin_m4
             or (
                 int(spec.block_size) >= 6
                 and adapter.is_widened
@@ -8098,7 +8117,7 @@ def generate_block_draft(
         depth_ctrl = CausalDepthController(
             shared_stats,
             block_size=int(spec.block_size),
-            candidates=(4,) if dense_smode_default_m4 else None,
+            candidates=(4,) if default_pin_m4 else None,
             fused_round=can_fused_round,
         )
         if (
@@ -8114,11 +8133,11 @@ def generate_block_draft(
                 0, int(depth_ctrl._min_dwell_rounds) - 4
             )
     elif dynamic_width_on and (
-        adaptive_width_on or env_depth_cands_on or dense_smode_default_m4
+        adaptive_width_on or env_depth_cands_on or default_pin_m4
     ):
         ema_width_sel = AcceptanceEmaWidthSelector(
             block_size=int(spec.block_size),
-            candidates=(4,) if dense_smode_default_m4 else None,
+            candidates=(4,) if default_pin_m4 else None,
             base_m4_ms=prior_base_m4_ms,
             per_row_ms=prior_per_row_ms,
         )
@@ -8337,6 +8356,8 @@ def generate_block_draft(
                     const_fused_width = int(explicit_draft_width)
                 elif depth_ctrl is not None and len(depth_ctrl.candidates) == 1:
                     const_fused_width = int(depth_ctrl.candidates[0])
+                elif ema_width_sel is not None and len(ema_width_sel.candidates) == 1:
+                    const_fused_width = int(ema_width_sel.candidates[0])
                 elif not dynamic_width_on:
                     const_fused_width = int(block_size)
                 pinned_depth_ctrl = depth_ctrl is not None and len(depth_ctrl.candidates) == 1
@@ -8509,6 +8530,10 @@ def generate_block_draft(
                                     is_depth_probe = False
                                     seal_attempts[_sw] = _att + 1
                                     break
+                    elif ema_width_sel is not None:
+                        verify_width = ema_width_sel.choose_width(
+                            remaining_tokens=remaining
+                        )
                     elif (
                         dynamic_width_on
                         and causal_drafter
@@ -8548,10 +8573,6 @@ def generate_block_draft(
                         ):
                             verify_width = block_size
                             m8_seal_attempts += 1
-                    elif ema_width_sel is not None:
-                        verify_width = ema_width_sel.choose_width(
-                            remaining_tokens=remaining
-                        )
                     propose_width = (
                         verify_width
                         if explicit_draft_width is not None

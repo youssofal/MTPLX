@@ -755,7 +755,7 @@ def test_option_a_start_existing_qwen4_and_inkling_default_m5_48gb_and_hw_gates(
         },
     )
 
-    # 1. M5 >= 48 GiB fetches for BOTH existing forged Qwen4-35B and existing Inkling 2 Mini!
+    # 1. Eligible Apple Silicon fetches for BOTH existing forged Qwen4-35B (>=36 GiB) and Inkling 2 Mini (>=32 GiB)!
     monkeypatch.setattr(nax_detect, "nax_available", lambda: True)
     monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "64G")
 
@@ -769,23 +769,39 @@ def test_option_a_start_existing_qwen4_and_inkling_default_m5_48gb_and_hw_gates(
 
     assert install_calls == [str(qwen4_forged), str(inkling_existing)]
 
-    # 2. 36 GB Mac skips Lossless auto-fetch.
+    # 2. 32 GB Mac skips Lossless auto-fetch for Qwen4-35B (below 36 GB floor),
+    #    while Inkling 2 Mini (32 GB floor) fetches on M1-M4 and skips at 24 GB.
     install_calls.clear()
-    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "36G")
+    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "32G")
+    monkeypatch.setattr(nax_detect, "nax_available", lambda: False)
     monkeypatch.setattr(public, "_resolve_runtime_model_path", lambda _m, **_k: (str(qwen4_forged), None))
-    args_36 = cli.build_parser().parse_args(["start", "--model", str(qwen4_forged)])
-    rt, res = public._invoke_quickstart_resolve_model(str(qwen4_forged), args=args_36, cache_dir=None, download=False)
+    args_q4 = cli.build_parser().parse_args(["start", "--model", str(qwen4_forged)])
+    rt, res = public._invoke_quickstart_resolve_model(str(qwen4_forged), args=args_q4, cache_dir=None, download=False)
     assert rt == str(qwen4_forged)
     assert "optional_drafter" not in res
     assert install_calls == []
 
-    # 3. M1-M4 (nax_available=False) on 64 GB skips Lossless auto-fetch.
-    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "64G")
-    monkeypatch.setattr(nax_detect, "nax_available", lambda: False)
-    rt, res = public._invoke_quickstart_resolve_model(str(qwen4_forged), args=args_36, cache_dir=None, download=False)
-    assert rt == str(qwen4_forged)
+    monkeypatch.setattr(public, "_resolve_runtime_model_path", lambda _m, **_k: (str(inkling_existing), None))
+    args_ink = cli.build_parser().parse_args(["start", "--model", str(inkling_existing)])
+    rt, res = public._invoke_quickstart_resolve_model(str(inkling_existing), args=args_ink, cache_dir=None, download=False)
+    assert rt == str(inkling_existing)
+    assert res["optional_drafter"]["installed"] is True
+    assert install_calls == [str(inkling_existing)]
+
+    install_calls.clear()
+    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "24G")
+    rt, res = public._invoke_quickstart_resolve_model(str(inkling_existing), args=args_ink, cache_dir=None, download=False)
+    assert rt == str(inkling_existing)
     assert "optional_drafter" not in res
     assert install_calls == []
+
+    # 3. M1-M4 (nax_available=False) at 36 GB fetches Lossless auto-fetch for Qwen4-35B.
+    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "36G")
+    monkeypatch.setattr(public, "_resolve_runtime_model_path", lambda _m, **_k: (str(qwen4_forged), None))
+    rt, res = public._invoke_quickstart_resolve_model(str(qwen4_forged), args=args_q4, cache_dir=None, download=False)
+    assert rt == str(qwen4_forged)
+    assert res["optional_drafter"]["installed"] is True
+    assert install_calls == [str(qwen4_forged)]
 
 
 def test_option_a_start_existing_27b_smode_and_offline_fail_open(

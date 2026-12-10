@@ -1333,13 +1333,15 @@ def smode_env_stamp(
     if not _env_explicit_off(source, "MTPLX_BLOCK_DRAFTER_BATCHED_ACCEPT"):
         stamp["MTPLX_BLOCK_DRAFTER_BATCHED_ACCEPT"] = "1"
     if (
-        fam in {"qwen4_moe", "qwen3_8"}
+        fam in {"qwen4_moe", "qwen4_moe_text", "qwen3_8"}
         and not str(source.get("MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES") or "").strip()
     ):
         # qwen4_moe on tensor-unit Macs uses Adaptive (4, 8) once gated on M5 Max;
         # non-NAX Macs and dense qwen3_8 (27B) stay pinned at static M=4.
         stamp["MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES"] = (
-            "4,8" if (fam == "qwen4_moe" and TENSOR_UNIT_GPU in have) else "4"
+            "4,8"
+            if (fam in {"qwen4_moe", "qwen4_moe_text"} and TENSOR_UNIT_GPU in have)
+            else "4"
         )
 
     # Qwen4 QSA uses symmetric INT8 KV via MTPLX_QSA_KV_INT8 (Class C, default "auto" on

@@ -1962,7 +1962,7 @@
 "How the engine drafts tokens ahead of the model." = "How the engine drafts tokens ahead of the model.";
 "Native MTP" = "Native MTP";
 "Block Drafter" = "Block Drafter";
-"The engine picks. In Default mode, Qwen 4 35B-A3B and Inkling 2 Mini draft with DFlash2, the block drafter, on an M5 or newer Mac with 48 GB or more. Everything else drafts with the model's own MTP head." = "The engine picks. In Default mode, Qwen 4 35B-A3B and Inkling 2 Mini draft with DFlash2, the block drafter, on an M5 or newer Mac with 48 GB or more. Everything else drafts with the model's own MTP head.";
+"The engine picks. In Default mode, Qwen 4 35B-A3B and Inkling 2 Mini draft with DFlash2, the block drafter, on Apple Silicon Macs with enough memory, and stay exact. Everything else drafts with the model's own MTP head." = "The engine picks. In Default mode, Qwen 4 35B-A3B and Inkling 2 Mini draft with DFlash2, the block drafter, on Apple Silicon Macs with enough memory, and stay exact. Everything else drafts with the model's own MTP head.";
 "Always drafts with the model's own MTP head, even where DFlash2 is the default. Exact." = "Always drafts with the model's own MTP head, even where DFlash2 is the default. Exact.";
 "Drafts whole blocks with a separate drafter. In Default mode every token is still verified against the model's weights." = "Drafts whole blocks with a separate drafter. In Default mode every token is still verified against the model's weights.";
 "No drafting. One token at a time, the slowest and simplest path." = "No drafting. One token at a time, the slowest and simplest path.";
@@ -2019,8 +2019,8 @@
 "What it fetched is kept, so trying again resumes." = "What it fetched is kept, so trying again resumes.";
 "Installed. S-Mode drafts with it on this model at the next start. Default mode stays exact and does not use it." = "Installed. S-Mode drafts with it on this model at the next start. Default mode stays exact and does not use it.";
 "An optional add-on that makes S-Mode draft faster is available for this model. Its folder is one the app only reads, so add it from Terminal:" = "An optional add-on that makes S-Mode draft faster is available for this model. Its folder is one the app only reads, so add it from Terminal:";
-"The block drafter for this model. %@ Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too." = "The block drafter for this model. %@ Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too.";
-"Installed. From the next start, Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too. Default stays exact." = "Installed. From the next start, Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too. Default stays exact.";
+"The block drafter for this model. %@ Default mode drafts with it on Apple Silicon Macs with enough memory and stays exact, and S-Mode drafts with it too." = "The block drafter for this model. %@ Default mode drafts with it on Apple Silicon Macs with enough memory and stays exact, and S-Mode drafts with it too.";
+"Installed. From the next start, Default mode drafts with it on Apple Silicon Macs with enough memory, and S-Mode drafts with it too. Default stays exact." = "Installed. From the next start, Default mode drafts with it on Apple Silicon Macs with enough memory, and S-Mode drafts with it too. Default stays exact.";
 "The block drafter for this model is available. Its folder is one the app only reads, so add it from Terminal:" = "The block drafter for this model is available. Its folder is one the app only reads, so add it from Terminal:";
 "This Mac has an Intel processor" = "This Mac has an Intel processor";
 "No recommended model fits this Mac" = "No recommended model fits this Mac";

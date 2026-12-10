@@ -32758,32 +32758,57 @@ def _resolve_block_drafter_runtime_fields(
         if parsed_cands:
             depth_candidates = sorted(set(parsed_cands))
     if not depth_candidates and block_size is not None and block_size >= 2:
-        depth_mod = sys.modules.get("mtplx.block_draft.depth")
-        default_fn = getattr(depth_mod, "default_depth_candidates", None) if depth_mod is not None else None
-        if callable(default_fn):
+        is_inkling_rt = bool(
+            (runtime is not None and getattr(runtime, "backend_id", None) == "inkling2_loop")
+            or (runtime is not None and getattr(runtime, "dflash2", None) is not None)
+            or (isinstance(dflash2_status, Mapping) and dflash2_status.get("enabled") is True)
+        )
+        raw_w = str(os.environ.get("MTPLX_BLOCK_DRAFT_WIDTH") or "").strip()
+        raw_env_cands = str(os.environ.get("MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES") or "").strip()
+        parsed_env_cands = sorted(
+            {
+                min(int(part.strip()), block_size)
+                for part in raw_env_cands.split(",")
+                if part.strip().isdigit() and int(part.strip()) >= 2
+            }
+        )
+        explicit_env_override = bool(
+            (raw_w.isdigit() and int(raw_w) >= 2)
+            or _env_flag_truthy("MTPLX_BLOCK_DRAFT_ADAPTIVE_WIDTH")
+            or parsed_env_cands
+        )
+        non_nax_m4_default = False
+        if not explicit_env_override and not is_inkling_rt and block_size >= 4:
             try:
-                depth_candidates = [
-                    int(w) for w in default_fn(block_size, fused_round=True)
-                ]
+                from mtplx.nax_detect import nax_available
+
+                non_nax_m4_default = not nax_available()
             except Exception:
-                depth_candidates = []
+                non_nax_m4_default = False
+        if non_nax_m4_default:
+            depth_candidates = [4]
+        else:
+            depth_mod = sys.modules.get("mtplx.block_draft.depth")
+            default_fn = (
+                getattr(depth_mod, "default_depth_candidates", None)
+                if depth_mod is not None
+                else None
+            )
+            if callable(default_fn):
+                try:
+                    depth_candidates = [
+                        int(w) for w in default_fn(block_size, fused_round=True)
+                    ]
+                except Exception:
+                    depth_candidates = []
         if not depth_candidates:
-            raw_w = str(os.environ.get("MTPLX_BLOCK_DRAFT_WIDTH") or "").strip()
             if raw_w.isdigit() and int(raw_w) >= 2:
                 depth_candidates = [min(int(raw_w), block_size)]
             elif _env_flag_truthy("MTPLX_BLOCK_DRAFT_ADAPTIVE_WIDTH"):
                 sweep = [w for w in (4, 6, 8, 12, 16) if 2 <= w <= block_size]
                 depth_candidates = sweep if sweep else [block_size]
-            else:
-                raw_env = str(os.environ.get("MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES") or "").strip()
-                if raw_env:
-                    depth_candidates = sorted(
-                        {
-                            int(part.strip())
-                            for part in raw_env.split(",")
-                            if part.strip().isdigit() and 2 <= int(part.strip()) <= block_size
-                        }
-                    )
+            elif parsed_env_cands:
+                depth_candidates = parsed_env_cands
             if not depth_candidates:
                 if block_size <= 4:
                     depth_candidates = [block_size]
@@ -63512,8 +63537,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="auto",
         help=(
             "Speculative drafting lane: auto (exact DFlash2 block-drafter on "
-            "supported MoE flagships on M5 >=48 GB and under --s-mode; native "
-            "MTP elsewhere), mtp, block-drafter, or off."
+            "supported MoE flagships on Apple Silicon Macs with enough RAM and "
+            "under --s-mode; native MTP elsewhere), mtp, block-drafter, or off."
         ),
     )
     parser.add_argument(

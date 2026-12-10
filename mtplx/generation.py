@@ -14680,10 +14680,11 @@ def _maybe_generate_block_draft(
 ) -> GenerationOutput | None:
     """Dispatch to the clean-room block drafter serving lane when opted in."""
 
-    # Lossless default-ON DFlash2 is allowlisted strictly for qwen4_moe on
-    # tensor-unit Macs with >= 48 GiB RAM (exact target verification; zero
-    # mtplx.smode import). Explicit --speculation mtp/off always bypasses it;
-    # explicit --speculation block-drafter works on any Mac.
+    # Lossless default-ON DFlash2 is allowlisted for qwen4_moe on all Apple
+    # Silicon Macs with >= 36 GiB effective RAM (static M=4 on M1-M4, Adaptive
+    # (4, 8) on M5+; exact target verification; zero mtplx.smode import).
+    # Explicit --speculation mtp/off always bypasses it; explicit --speculation
+    # block-drafter works on any Mac.
     resolved_spec = _resolve_speculation_mode(rt, speculation_mode)
     smode_active = smode_session is not None
     if resolved_spec in ("off", "mtp"):

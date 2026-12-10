@@ -1962,7 +1962,7 @@
 "How the engine drafts tokens ahead of the model." = "इंजन मॉडल से आगे टोकन कैसे ड्राफ़्ट करता है।";
 "Native MTP" = "नेटिव MTP";
 "Block Drafter" = "ब्लॉक ड्राफ़्टर";
-"The engine picks. In Default mode, Qwen 4 35B-A3B and Inkling 2 Mini draft with DFlash2, the block drafter, on an M5 or newer Mac with 48 GB or more. Everything else drafts with the model's own MTP head." = "इंजन चुनता है। डिफ़ॉल्ट मोड में Qwen 4 35B-A3B और Inkling 2 Mini, M5 या नए और 48 GB या अधिक वाले Mac पर DFlash2 यानी ब्लॉक ड्राफ़्टर से ड्राफ़्ट करते हैं। बाक़ी सब मॉडल के अपने MTP हेड से ड्राफ़्ट करते हैं।";
+"The engine picks. In Default mode, Qwen 4 35B-A3B and Inkling 2 Mini draft with DFlash2, the block drafter, on Apple Silicon Macs with enough memory, and stay exact. Everything else drafts with the model's own MTP head." = "इंजन चुनता है। डिफ़ॉल्ट मोड में Qwen 4 35B-A3B और Inkling 2 Mini, पर्याप्त मेमोरी वाले Apple Silicon Mac पर DFlash2 यानी ब्लॉक ड्राफ़्टर से ड्राफ़्ट करते हैं और सटीक रहते हैं। बाक़ी सब मॉडल के अपने MTP हेड से ड्राफ़्ट करते हैं।";
 "Always drafts with the model's own MTP head, even where DFlash2 is the default. Exact." = "हमेशा मॉडल के अपने MTP हेड से ड्राफ़्ट करता है, वहाँ भी जहाँ DFlash2 डिफ़ॉल्ट है। सटीक।";
 "Drafts whole blocks with a separate drafter. In Default mode every token is still verified against the model's weights." = "एक अलग ड्राफ़्टर से पूरे ब्लॉक ड्राफ़्ट करता है। डिफ़ॉल्ट मोड में हर टोकन अब भी मॉडल के वेट्स से सत्यापित होता है।";
 "No drafting. One token at a time, the slowest and simplest path." = "कोई ड्राफ़्टिंग नहीं। एक बार में एक टोकन, सबसे धीमा और सबसे सरल रास्ता।";
@@ -2019,8 +2019,8 @@
 "What it fetched is kept, so trying again resumes." = "जो आ चुका है वह सुरक्षित रहता है, इसलिए फिर प्रयास करने पर वहीं से आगे बढ़ता है।";
 "Installed. S-Mode drafts with it on this model at the next start. Default mode stays exact and does not use it." = "स्थापित। अगली शुरुआत से S-मोड इस मॉडल पर इसी से ड्राफ़्ट करता है। डिफ़ॉल्ट मोड सटीक रहता है और इसका उपयोग नहीं करता।";
 "An optional add-on that makes S-Mode draft faster is available for this model. Its folder is one the app only reads, so add it from Terminal:" = "इस मॉडल के लिए एक वैकल्पिक ऐड-ऑन उपलब्ध है जो S-मोड की ड्राफ़्टिंग तेज़ करता है। इसका फ़ोल्डर ऐप केवल पढ़ता है, इसलिए इसे टर्मिनल से जोड़ें:";
-"The block drafter for this model. %@ Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too." = "इस मॉडल का ब्लॉक ड्राफ़्टर। %@ डिफ़ॉल्ट मोड M5 या नए और 48 GB या अधिक वाले Mac पर इसी से ड्राफ़्ट करता है, और S-मोड भी।";
-"Installed. From the next start, Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too. Default stays exact." = "स्थापित। अगली शुरुआत से डिफ़ॉल्ट मोड M5 या नए और 48 GB या अधिक वाले Mac पर इसी से ड्राफ़्ट करता है, और S-मोड भी। डिफ़ॉल्ट सटीक रहता है।";
+"The block drafter for this model. %@ Default mode drafts with it on Apple Silicon Macs with enough memory and stays exact, and S-Mode drafts with it too." = "इस मॉडल का ब्लॉक ड्राफ़्टर। %@ डिफ़ॉल्ट मोड पर्याप्त मेमोरी वाले Apple Silicon Mac पर इसी से ड्राफ़्ट करता है और सटीक रहता है, और S-मोड भी इसी से ड्राफ़्ट करता है।";
+"Installed. From the next start, Default mode drafts with it on Apple Silicon Macs with enough memory, and S-Mode drafts with it too. Default stays exact." = "स्थापित। अगली शुरुआत से डिफ़ॉल्ट मोड पर्याप्त मेमोरी वाले Apple Silicon Mac पर इसी से ड्राफ़्ट करता है, और S-मोड भी। डिफ़ॉल्ट सटीक रहता है।";
 "The block drafter for this model is available. Its folder is one the app only reads, so add it from Terminal:" = "इस मॉडल का ब्लॉक ड्राफ़्टर उपलब्ध है। इसका फ़ोल्डर ऐप केवल पढ़ता है, इसलिए इसे टर्मिनल से जोड़ें:";
 "This Mac has an Intel processor" = "इस Mac में Intel प्रोसेसर है";
 "No recommended model fits this Mac" = "इस Mac के लिए कोई अनुशंसित मॉडल उपयुक्त नहीं है";

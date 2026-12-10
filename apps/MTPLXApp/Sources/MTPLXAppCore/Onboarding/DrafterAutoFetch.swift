@@ -11,8 +11,9 @@ import Foundation
 // fetches it first.
 //
 // Two launches fetch:
-//   - Default mode with speculation on Auto, on an M5 or newer Mac with
-//     48 GB or more, for the packs Default mode drafts with it on.
+//   - Default mode with speculation on Auto, on any Apple Silicon Mac that
+//     meets the model family's memory floor (36 GB for Qwen 4 35B-A3B, 32 GB
+//     for Inkling 2 Mini), for the packs Default mode drafts with it on.
 //   - S-Mode switched on, or the block drafter picked by name, for any pack
 //     that publishes one, on any Mac.
 // Native MTP and Off never fetch: the user chose not to draft with it.
@@ -28,7 +29,7 @@ public enum DrafterAutoFetch {
         case noDrafterForModel
         /// The drafter serves S-Mode only and this launch is Default mode.
         case sModeOnlyDrafter
-        /// Default mode drafts with it from M5 and 48 GB up; this Mac is below.
+        /// Default mode drafts with it on Apple Silicon Macs meeting the family's memory floor; this Mac is below.
         case macBelowDefaultModeFloor
         /// The model is not a pack folder on this Mac.
         case packNotOnDisk
@@ -46,10 +47,27 @@ public enum DrafterAutoFetch {
         case failedOpen(String)
     }
 
-    /// Default mode drafts with the block drafter from this chip generation
-    /// and this much memory up. The engine applies the same floor itself.
-    public static let defaultModeMinimumGeneration = 5
-    public static let defaultModeMinimumMemoryBytes: UInt64 = 48 << 30
+    /// Default mode drafts with the block drafter on all Apple Silicon Macs
+    /// (M1 and newer) meeting the model family's memory floor. The engine
+    /// applies the same floors itself.
+    public static let defaultModeMinimumGeneration = 1
+    public static let defaultModeMinimumMemoryBytes: UInt64 = 36 << 30
+
+    /// Minimum unified memory required for Default mode to draft with the
+    /// block drafter for `family` (matches Python
+    /// `lossless_default_dflash2_min_ram_bytes`).
+    public static func minimumMemoryBytes(forFamily family: String) -> UInt64 {
+        switch family.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+        {
+        case Qwen4Family.moe, "qwen4_moe_text":
+            return 36 << 30
+        case "inkling2", "inkling2_loop", "inkling":
+            return 32 << 30
+        default:
+            return defaultModeMinimumMemoryBytes
+        }
+    }
 
     /// What the engine publishes for a model family: the folder inside the
     /// pack the drafter lands in, and whether Default mode drafts with it.
@@ -60,8 +78,8 @@ public enum DrafterAutoFetch {
         switch family.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             .replacingOccurrences(of: "-", with: "_")
         {
-        case Qwen4Family.moe: return ("block_drafter", true)
-        case "inkling2", "inkling2_loop": return ("drafter", true)
+        case Qwen4Family.moe, "qwen4_moe_text": return ("block_drafter", true)
+        case "inkling2", "inkling2_loop", "inkling": return ("drafter", true)
         case "qwen3_8": return ("block_drafter", false)
         default: return nil
         }
@@ -94,9 +112,10 @@ public enum DrafterAutoFetch {
             guard checkRow?.defaultInLossless ?? table?.defaultMode ?? false else {
                 return .skip(.sModeOnlyDrafter)
             }
+            let minMemoryBytes = minimumMemoryBytes(forFamily: family)
             guard let chipGeneration,
                   chipGeneration >= defaultModeMinimumGeneration,
-                  memoryBytes >= defaultModeMinimumMemoryBytes
+                  memoryBytes >= minMemoryBytes
             else { return .skip(.macBelowDefaultModeFloor) }
         }
 

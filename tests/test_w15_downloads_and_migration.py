@@ -812,21 +812,20 @@ def test_p0_1_inkling_dflash2_gating_absent_present_and_config_only(
         attach_calls.append(Path(explicit_path))
         return SimpleNamespace(source=Path(explicit_path))
 
-    # A. Default lossless on eligible M5 >=48 GB hardware requests DFlash2 automatically,
-    #    attaches when populated, falls back cleanly to DSpark when absent/config-only,
-    #    and skips cleanly on --speculation mtp, <48 GB, or non-NAX hardware.
+    # A. Default lossless on any Apple Silicon Mac >=32 GB requests DFlash2 automatically
+    #    for Inkling, attaches when populated, falls back cleanly to DSpark when
+    #    absent/config-only, and skips cleanly on --speculation mtp or <32 GB (24 GB).
     monkeypatch.setattr("mtplx.nax_detect.nax_available", lambda: True)
     monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "64G")
     assert dflash2_load_requested() == (True, "lossless_default_dflash2")
     assert dflash2_load_requested(speculation_mode="mtp") == (False, "speculation_mtp")
-    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "36G")
+    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "24G")
     assert dflash2_load_requested() == (False, "lossless_default")
-    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "64G")
+    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "32G")
     monkeypatch.setattr("mtplx.nax_detect.nax_available", lambda: False)
-    assert dflash2_load_requested() == (False, "lossless_default")
+    assert dflash2_load_requested() == (True, "lossless_default_dflash2")
 
-    # On eligible M5 >=48 GB, populated HF cache attaches cleanly in Lossless auto.
-    monkeypatch.setattr("mtplx.nax_detect.nax_available", lambda: True)
+    # On eligible M1-M4 32 GB, populated HF cache attaches cleanly in Lossless auto.
     bridge, status = _maybe_attach_inkling_dflash2(
         pack, text_cfg, target_unembed=None, cache_roots=[populated_hf_cache], attach_fn=fake_attach
     )
@@ -836,8 +835,8 @@ def test_p0_1_inkling_dflash2_gating_absent_present_and_config_only(
     assert attach_calls == [snap]
     attach_calls.clear()
 
-    # On 36 GB (below 48 GB floor), Lossless auto stays on bundled DSpark.
-    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "36G")
+    # On 24 GB (below 32 GB Inkling floor), Lossless auto stays on bundled DSpark.
+    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "24G")
     bridge, status = _maybe_attach_inkling_dflash2(
         pack, text_cfg, target_unembed=None, cache_roots=[populated_hf_cache], attach_fn=fake_attach
     )
@@ -845,6 +844,7 @@ def test_p0_1_inkling_dflash2_gating_absent_present_and_config_only(
     assert status["selected_drafter"] == "dspark"
     assert status["reason"] == "lossless_default"
     assert attach_calls == []
+    monkeypatch.setattr("mtplx.nax_detect.nax_available", lambda: True)
     monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "64G")
 
     # Even with config-only <model_dir>/drafter/ and empty HF cache, lossless never crashes

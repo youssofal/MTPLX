@@ -1962,7 +1962,7 @@
 "How the engine drafts tokens ahead of the model." = "엔진이 모델보다 앞서 토큰을 드래프트하는 방식.";
 "Native MTP" = "네이티브 MTP";
 "Block Drafter" = "블록 드래프터";
-"The engine picks. In Default mode, Qwen 4 35B-A3B and Inkling 2 Mini draft with DFlash2, the block drafter, on an M5 or newer Mac with 48 GB or more. Everything else drafts with the model's own MTP head." = "엔진이 선택합니다. 기본값 모드에서 Qwen 4 35B-A3B와 Inkling 2 Mini는 M5 이상, 48 GB 이상의 Mac에서 블록 드래프터인 DFlash2로 드래프트합니다. 그 밖에는 모델 자체의 MTP 헤드로 드래프트합니다.";
+"The engine picks. In Default mode, Qwen 4 35B-A3B and Inkling 2 Mini draft with DFlash2, the block drafter, on Apple Silicon Macs with enough memory, and stay exact. Everything else drafts with the model's own MTP head." = "엔진이 선택합니다. 기본값 모드에서 Qwen 4 35B-A3B와 Inkling 2 Mini는 메모리가 충분한 Apple Silicon Mac에서 블록 드래프터인 DFlash2로 드래프트하며 정확하게 유지됩니다. 그 밖에는 모델 자체의 MTP 헤드로 드래프트합니다.";
 "Always drafts with the model's own MTP head, even where DFlash2 is the default. Exact." = "DFlash2가 기본값인 경우에도 항상 모델 자체의 MTP 헤드로 드래프트합니다. 정확합니다.";
 "Drafts whole blocks with a separate drafter. In Default mode every token is still verified against the model's weights." = "별도의 드래프터로 블록 전체를 드래프트합니다. 기본값 모드에서는 모든 토큰을 여전히 모델 가중치로 검증합니다.";
 "No drafting. One token at a time, the slowest and simplest path." = "드래프트 없음. 한 번에 토큰 하나씩, 가장 느리고 단순한 경로입니다.";
@@ -2019,8 +2019,8 @@
 "What it fetched is kept, so trying again resumes." = "받은 내용은 유지되므로 다시 시도하면 이어서 진행됩니다.";
 "Installed. S-Mode drafts with it on this model at the next start. Default mode stays exact and does not use it." = "설치되었습니다. 다음 시작부터 이 모델에서 S-모드가 이를 사용해 드래프트합니다. 기본값 모드는 정확하게 유지되며 이를 사용하지 않습니다.";
 "An optional add-on that makes S-Mode draft faster is available for this model. Its folder is one the app only reads, so add it from Terminal:" = "S-모드의 드래프트를 더 빠르게 해 주는 선택형 추가 기능을 이 모델에서 사용할 수 있습니다. 해당 폴더는 앱이 읽기만 하므로 터미널에서 추가하십시오:";
-"The block drafter for this model. %@ Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too." = "이 모델용 블록 드래프터입니다. %@ 기본값 모드는 M5 이상, 48 GB 이상의 Mac에서 이를 사용해 드래프트하며, S-모드도 이를 사용합니다.";
-"Installed. From the next start, Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too. Default stays exact." = "설치되었습니다. 다음 시작부터 기본값 모드는 M5 이상, 48 GB 이상의 Mac에서 이를 사용해 드래프트하며, S-모드도 이를 사용합니다. 기본값은 정확하게 유지됩니다.";
+"The block drafter for this model. %@ Default mode drafts with it on Apple Silicon Macs with enough memory and stays exact, and S-Mode drafts with it too." = "이 모델용 블록 드래프터입니다. %@ 기본값 모드는 메모리가 충분한 Apple Silicon Mac에서 이를 사용해 드래프트하며 정확하게 유지되고, S-모드도 이를 사용합니다.";
+"Installed. From the next start, Default mode drafts with it on Apple Silicon Macs with enough memory, and S-Mode drafts with it too. Default stays exact." = "설치되었습니다. 다음 시작부터 기본값 모드는 메모리가 충분한 Apple Silicon Mac에서 이를 사용해 드래프트하며, S-모드도 이를 사용합니다. 기본값은 정확하게 유지됩니다.";
 "The block drafter for this model is available. Its folder is one the app only reads, so add it from Terminal:" = "이 모델용 블록 드래프터를 사용할 수 있습니다. 해당 폴더는 앱이 읽기만 하므로 터미널에서 추가하십시오:";
 "This Mac has an Intel processor" = "이 Mac에는 Intel 프로세서가 있습니다";
 "No recommended model fits this Mac" = "이 Mac에 맞는 추천 모델이 없습니다";

@@ -1962,7 +1962,7 @@
 "How the engine drafts tokens ahead of the model." = "كيف يصوغ المحرك الرموز مسبقاً قبل النموذج.";
 "Native MTP" = "MTP الأصلي";
 "Block Drafter" = "مُصيغ الكتل";
-"The engine picks. In Default mode, Qwen 4 35B-A3B and Inkling 2 Mini draft with DFlash2, the block drafter, on an M5 or newer Mac with 48 GB or more. Everything else drafts with the model's own MTP head." = "المحرك يختار. في الوضع الافتراضي، يصوغ Qwen 4 35B-A3B و Inkling 2 Mini باستخدام DFlash2، مُصيغ الكتل، على Mac بشريحة M5 أو أحدث وبذاكرة 48 GB أو أكثر. وكل ما عدا ذلك يصوغ برأس MTP الخاص بالنموذج.";
+"The engine picks. In Default mode, Qwen 4 35B-A3B and Inkling 2 Mini draft with DFlash2, the block drafter, on Apple Silicon Macs with enough memory, and stay exact. Everything else drafts with the model's own MTP head." = "المحرك يختار. في الوضع الافتراضي، يصوغ Qwen 4 35B-A3B و Inkling 2 Mini باستخدام DFlash2، مُصيغ الكتل، على أجهزة Mac بشريحة Apple Silicon وذاكرة كافية، مع بقاء النتائج دقيقة. وكل ما عدا ذلك يصوغ برأس MTP الخاص بالنموذج.";
 "Always drafts with the model's own MTP head, even where DFlash2 is the default. Exact." = "يصوغ دائماً برأس MTP الخاص بالنموذج، حتى حيث يكون DFlash2 هو الافتراضي. دقيق.";
 "Drafts whole blocks with a separate drafter. In Default mode every token is still verified against the model's weights." = "يصوغ كتلاً كاملة بمُصيغ منفصل. في الوضع الافتراضي يبقى كل رمز مُتحققاً منه مقابل أوزان النموذج.";
 "No drafting. One token at a time, the slowest and simplest path." = "بلا صياغة مسبقة. رمز واحد في كل مرة، وهو المسار الأبطأ والأبسط.";
@@ -2019,8 +2019,8 @@
 "What it fetched is kept, so trying again resumes." = "يُحتفظ بما تم جلبه، لذا تُستأنف العملية عند المحاولة مجدداً.";
 "Installed. S-Mode drafts with it on this model at the next start. Default mode stays exact and does not use it." = "مثبت. يصوغ وضع S به في هذا النموذج ابتداءً من التشغيل التالي. يبقى الوضع الافتراضي دقيقاً ولا يستخدمه.";
 "An optional add-on that makes S-Mode draft faster is available for this model. Its folder is one the app only reads, so add it from Terminal:" = "تتوفر لهذا النموذج إضافة اختيارية تجعل وضع S يصوغ أسرع. مجلده يكتفي التطبيق بقراءته، لذا أضفها من الطرفية:";
-"The block drafter for this model. %@ Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too." = "مُصيغ الكتل لهذا النموذج. %@ يصوغ به الوضع الافتراضي على Mac بشريحة M5 أو أحدث وبذاكرة 48 GB أو أكثر، وكذلك وضع S.";
-"Installed. From the next start, Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too. Default stays exact." = "مثبت. ابتداءً من التشغيل التالي يصوغ به الوضع الافتراضي على Mac بشريحة M5 أو أحدث وبذاكرة 48 GB أو أكثر، وكذلك وضع S. يبقى الوضع الافتراضي دقيقاً.";
+"The block drafter for this model. %@ Default mode drafts with it on Apple Silicon Macs with enough memory and stays exact, and S-Mode drafts with it too." = "مُصيغ الكتل لهذا النموذج. %@ يصوغ به الوضع الافتراضي على أجهزة Mac بشريحة Apple Silicon وذاكرة كافية ويبقى دقيقاً، وكذلك وضع S.";
+"Installed. From the next start, Default mode drafts with it on Apple Silicon Macs with enough memory, and S-Mode drafts with it too. Default stays exact." = "مثبت. ابتداءً من التشغيل التالي يصوغ به الوضع الافتراضي على أجهزة Mac بشريحة Apple Silicon وذاكرة كافية، وكذلك وضع S. يبقى الوضع الافتراضي دقيقاً.";
 "The block drafter for this model is available. Its folder is one the app only reads, so add it from Terminal:" = "مُصيغ الكتل لهذا النموذج متوفر. مجلده يكتفي التطبيق بقراءته، لذا أضفه من الطرفية:";
 "This Mac has an Intel processor" = "يحتوي هذا الـ Mac على معالج Intel";
 "No recommended model fits this Mac" = "لا يوجد نموذج موصى به يناسب هذا الـ Mac";

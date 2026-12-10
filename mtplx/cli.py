@@ -905,8 +905,8 @@ def _add_v3_runtime_knob_args(target: argparse._ActionsContainer) -> None:
         default="auto",
         help=(
             "Speculative decoding mode: auto (default: exact DFlash2 block-drafter "
-            "on supported MoE flagships on M5 >=48 GB and under --s-mode; native "
-            "MTP elsewhere), mtp, block-drafter, or off "
+            "on supported MoE flagships on Apple Silicon Macs with enough RAM and "
+            "under --s-mode; native MTP elsewhere), mtp, block-drafter, or off "
             "(maps to MTPLX_SPECULATION_MODE)."
         ),
     )

@@ -127,12 +127,16 @@ final class V3OnboardingAndDrafterCopyTests: XCTestCase {
         XCTAssertTrue(offer.hasPrefix("The block drafter for this model."), offer)
         XCTAssertTrue(offer.contains("only the drafter (790 MB)"), offer)
         XCTAssertTrue(offer.contains("not downloaded again"), offer)
-        XCTAssertTrue(offer.contains("Default mode drafts with it on an M5 or newer Mac with 48 GB or more"), offer)
+        XCTAssertTrue(offer.contains("Default mode drafts with it on Apple Silicon Macs with enough memory and stays exact"), offer)
+        XCTAssertFalse(offer.contains("M5 or newer"), offer)
+        XCTAssertFalse(offer.contains("48 GB"), offer)
         XCTAssertTrue(offer.contains("S-Mode drafts with it too"), offer)
         XCTAssertFalse(offer.contains("does not use it"), offer)
 
         let installed = FasterDrafterSettingsWording.caption(.installed, servesDefaultMode: true)
-        XCTAssertTrue(installed.hasPrefix("Installed. From the next start, Default mode drafts with it"), installed)
+        XCTAssertTrue(installed.hasPrefix("Installed. From the next start, Default mode drafts with it on Apple Silicon Macs with enough memory"), installed)
+        XCTAssertFalse(installed.contains("M5 or newer"), installed)
+        XCTAssertFalse(installed.contains("48 GB"), installed)
         XCTAssertTrue(installed.hasSuffix("Default stays exact."), installed)
 
         let readOnly = FasterDrafterSettingsWording.caption(.readOnly(command: "mtplx models --install-drafter /p"), servesDefaultMode: true)

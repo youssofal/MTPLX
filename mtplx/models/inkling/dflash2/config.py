@@ -135,11 +135,11 @@ def dflash2_load_requested(
 ) -> tuple[bool, str]:
     """Return ``(should_discover, reason)`` for Inkling load-time DFlash2 discovery.
 
-    On M5+ tensor-unit Macs with >= 48 GiB effective RAM, default lossless
-    launches (``speculation=auto``, ``MTPLX_INKLING_DFLASH2`` unset/``auto``)
-    discover DFlash2 automatically and fall back cleanly to bundled DSpark
-    when weights are absent/offline. Smaller (< 48 GiB) and M1-M4 Macs stay
-    on DSpark in default lossless unless explicitly opted in. Explicit
+    On all Apple Silicon Macs (M1-M5+) with >= 32 GiB effective RAM, default
+    lossless launches (``speculation=auto``, ``MTPLX_INKLING_DFLASH2``
+    unset/``auto``) discover DFlash2 automatically and fall back cleanly to
+    bundled DSpark when weights are absent/offline. Smaller (< 32 GiB) Macs
+    stay on DSpark in default lossless unless explicitly opted in. Explicit
     ``--speculation mtp``/``off`` or ``MTPLX_INKLING_DFLASH2=off`` always
     selects DSpark; ambient/pack-supplied ``MTPLX_SPECULATION_MODE=block-drafter``
     without ``MTPLX_SPECULATION_MODE_EXPLICIT`` remains rejected under lossless.

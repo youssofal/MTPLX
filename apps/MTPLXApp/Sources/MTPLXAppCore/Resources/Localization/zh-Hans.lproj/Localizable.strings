@@ -1962,7 +1962,7 @@
 "How the engine drafts tokens ahead of the model." = "引擎如何抢在模型之前起草 token。";
 "Native MTP" = "原生 MTP";
 "Block Drafter" = "块起草器";
-"The engine picks. In Default mode, Qwen 4 35B-A3B and Inkling 2 Mini draft with DFlash2, the block drafter, on an M5 or newer Mac with 48 GB or more. Everything else drafts with the model's own MTP head." = "由引擎决定。在默认模式下，Qwen 4 35B-A3B 和 Inkling 2 Mini 在配备 M5 或更新芯片且内存不少于 48 GB 的 Mac 上使用块起草器 DFlash2 起草。其他情况均使用模型自带的 MTP 头起草。";
+"The engine picks. In Default mode, Qwen 4 35B-A3B and Inkling 2 Mini draft with DFlash2, the block drafter, on Apple Silicon Macs with enough memory, and stay exact. Everything else drafts with the model's own MTP head." = "由引擎决定。在默认模式下，Qwen 4 35B-A3B 和 Inkling 2 Mini 在内存充足的 Apple Silicon Mac 上使用块起草器 DFlash2 起草，并保持精确。其他情况均使用模型自带的 MTP 头起草。";
 "Always drafts with the model's own MTP head, even where DFlash2 is the default. Exact." = "始终使用模型自带的 MTP 头起草，即使 DFlash2 是默认选项。精确。";
 "Drafts whole blocks with a separate drafter. In Default mode every token is still verified against the model's weights." = "使用独立的起草器成块起草。在默认模式下，每个词元仍按模型权重验证。";
 "No drafting. One token at a time, the slowest and simplest path." = "不起草。一次一个 token，是最慢也最简单的路径。";
@@ -2019,8 +2019,8 @@
 "What it fetched is kept, so trying again resumes." = "已获取的内容会保留，因此再试一次会继续。";
 "Installed. S-Mode drafts with it on this model at the next start. Default mode stays exact and does not use it." = "已安装。从下次启动起，S 模式会在此模型上使用它起草。默认模式保持精确，不会使用它。";
 "An optional add-on that makes S-Mode draft faster is available for this model. Its folder is one the app only reads, so add it from Terminal:" = "此模型有一个可选的附加组件，可让 S 模式起草得更快。其文件夹对 App 是只读的，请从“终端”添加：";
-"The block drafter for this model. %@ Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too." = "此模型的块起草器。%@在配备 M5 或更新芯片且内存不少于 48 GB 的 Mac 上，默认模式使用它起草，S 模式也使用它。";
-"Installed. From the next start, Default mode drafts with it on an M5 or newer Mac with 48 GB or more, and S-Mode drafts with it too. Default stays exact." = "已安装。从下次启动起，在配备 M5 或更新芯片且内存不少于 48 GB 的 Mac 上，默认模式使用它起草，S 模式也使用它。默认模式保持精确。";
+"The block drafter for this model. %@ Default mode drafts with it on Apple Silicon Macs with enough memory and stays exact, and S-Mode drafts with it too." = "此模型的块起草器。%@在内存充足的 Apple Silicon Mac 上，默认模式使用它起草并保持精确，S 模式也使用它。";
+"Installed. From the next start, Default mode drafts with it on Apple Silicon Macs with enough memory, and S-Mode drafts with it too. Default stays exact." = "已安装。从下次启动起，在内存充足的 Apple Silicon Mac 上，默认模式使用它起草，S 模式也使用它。默认模式保持精确。";
 "The block drafter for this model is available. Its folder is one the app only reads, so add it from Terminal:" = "此模型的块起草器可用。其文件夹对 App 是只读的，请从“终端”添加：";
 "This Mac has an Intel processor" = "这台 Mac 使用 Intel 处理器";
 "No recommended model fits this Mac" = "没有适合这台 Mac 的推荐模型";
