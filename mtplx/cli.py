@@ -4989,6 +4989,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Primary model directory for source downloads and final Forge output",
     )
     forge_build_p.add_argument(
+        "--verify-existing",
+        default=None,
+        help="Re-verify and stamp an already-converted local model directory without reconverting weights",
+    )
+    forge_build_p.add_argument(
         "--max", action="store_true", help="Opt into max-fan verification"
     )
     forge_build_p.add_argument(

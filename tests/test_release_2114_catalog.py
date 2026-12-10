@@ -180,17 +180,19 @@ def test_default_reuses_complete_library_pack(name, ram, catalog_id, monkeypatch
     assert not is_verified_default_model_ref(pack)
     assert not is_verified_default_model_ref(catalog_model_with_id("flash-next-optimized-quality").hf_model_id)
 
-@pytest.mark.parametrize(
-    "catalog_id,family",
-    [row for row in NEW_MODELS if row[0] != "flash-next-optimized-quality"],
-)
-def test_new_packs_do_not_receive_unmeasured_turbo_promotion(catalog_id, family):
+@pytest.mark.parametrize("catalog_id,family", NEW_MODELS)
+def test_new_packs_match_measured_turbo_promotion_policy(catalog_id, family):
     from types import SimpleNamespace
     from mtplx.commands.public import _apply_model_default_profile
     model = catalog_model_with_id(catalog_id)
     args = SimpleNamespace(model=model.hf_model_id, profile="sustained", _cli_flags=set())
-    assert not _apply_model_default_profile(args, f"mtplx-{catalog_id}")
-    assert args.profile == "sustained"
+    promoted = _apply_model_default_profile(args, f"mtplx-{catalog_id}")
+    if catalog_id == "flash-next-optimized-quality":
+        assert promoted is True
+        assert args.profile == "turbo"
+    else:
+        assert not promoted
+        assert args.profile == "sustained"
 
 
 def test_bonsai_builder_stamps_catalog_identity_family_and_engine_floor():

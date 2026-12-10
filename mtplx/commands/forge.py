@@ -1526,126 +1526,157 @@ def _cmd_build(args: Any, *, model_root: str | Path | None = None) -> int:
     if _cancel_requested(args.run_id):
         raise ForgeError("forge cancelled", code=130)
 
-    source_path, source_repo, source_sha = _prepare_source(
-        args.repo,
-        run,
-        probe,
-        model_root=resolved_model_root,
-    )
-    if _cancel_requested(args.run_id):
-        raise ForgeError("forge cancelled", code=130)
-
-    quality_source = None
-    if quality:
-        from mtplx.commands.forge_qwen4_audit import source_identity, validate_bf16_source
-
-        if probe.get("source_format") != SOURCE_BF16_NATIVE or probe.get("recommended_backend") != "qwen4_exp":
-            raise ForgeError("The Quality preset requires an original BF16 qwen4_exp source; a quantized pack cannot be upgraded", code=2)
-        validate_bf16_source(source_path)
-        quality_source = source_identity(source_path)
-        source_sha = quality_source["revision"]
-        source_repo = quality_source["repo"] or source_repo
-        atomic_write_json(run / "source_manifest.json", quality_source)
-
-    destination = _unique_model_dir(
-        branded_name,
-        model_root=resolved_model_root,
-    )
-    source_format = str(probe.get("source_format") or SOURCE_UNKNOWN)
-    _err(f"[forge] source format: {source_format}")
-    _err(
-        f"[forge] body mode: {plan_meta['body_mode']} ({plan_meta['body_mode_source']}, "
-        f"{plan_meta['body_bits']}-bit g{plan_meta['body_group_size']}, {resolved_body_dtype})"
-    )
-    mirrored_mlx = bool(
-        source_format in {SOURCE_MLX_AFFINE, SOURCE_MLX_AFFINE_WITH_MTP}
-        or probe.get("already_mtplx")
-    )
-    if mirrored_mlx:
-        if resolved_body_dtype == "fp16":
-            _err(
-                "[forge] source is already MLX; body dtype follows the source "
-                "weights (fp16 request applies only to fresh conversions)"
+    verify_existing_raw = getattr(args, "verify_existing", None)
+    verify_existing_path: Path | None = None
+    if verify_existing_raw is not None and str(verify_existing_raw).strip():
+        verify_existing_path = Path(str(verify_existing_raw).strip()).expanduser().resolve()
+        if not verify_existing_path.is_dir() or not (verify_existing_path / "config.json").is_file():
+            raise ForgeError(
+                f"--verify-existing requires an existing converted model directory containing config.json: {verify_existing_path}",
+                code=2,
             )
-        _mirror_model_tree(source_path, destination)
-        _write_progress(run, "convert", progress=1.0, label="to_mlx", finished=True)
-    elif str(probe.get("recommended_backend") or "") == "inkling2_loop":
-        raise ForgeError(
-            _inkling_prequantized_probe_message(
-                None,
-                {"recommended_backend": "inkling2_loop"},
-            )
-            or "Inkling 2 Mini ships pre-quantized upstream (NVFP4) and cannot be standard-forged.",
-            code=2,
-        )
-    elif (
-        source_format in {SOURCE_BF16_NATIVE, SOURCE_HF_SAFETENSORS}
-        and str(probe.get("recommended_backend") or "") == "qwen4_exp"
-    ):
-        # Flash-Next / Qwen4: the pinned mlx-lm has no qwen4_exp, and the family needs
-        # the n-gram table streamed into its SSD sidecar rather than converted
-        # as a 95 GiB parameter (#390). MTPLX's own backend does the body.
-        from mtplx.commands.forge_qwen4_exp import Qwen4ForgeError, run_lane
 
-        _err(
-            "[forge] converting with the MTPLX qwen4_exp lane "
-            f"(n-gram sidecar + streamed {plan_meta['body_mode']} body + MTP head)"
+    if verify_existing_path is not None:
+        destination = verify_existing_path
+        existing_size = directory_size_bytes(destination)
+        _write_download(
+            run,
+            bytes_on_disk=existing_size,
+            total_bytes=existing_size,
+            mb_per_s=0.0,
+            label="local source",
+            finished=True,
         )
-
-        def _lane_progress(name: str, progress: float, label: str, finished: bool) -> None:
-            _write_progress(run, name, progress=progress, label=label, finished=finished)
-
-        try:
-            run_lane(source_path, destination, recipe=recipe, progress=_lane_progress)
-        except Qwen4ForgeError as exc:
-            raise ForgeError(f"qwen4_exp lane failed: {exc}", code=2) from exc
-    elif source_format in {SOURCE_AUTOAWQ, SOURCE_COMPRESSED_TENSORS_AWQ}:
-        _convert_compressed_tensors_awq(
-            source_path,
-            destination,
-            run=run,
-            source_repo=source_repo or args.repo,
-            source_sha=source_sha or str(probe.get("source_sha") or ""),
-        )
-    elif source_format == SOURCE_COMPRESSED_TENSORS_NVFP4:
-        _convert_compressed_tensors_nvfp4(
-            source_path,
-            destination,
-            run=run,
-            source_repo=source_repo or args.repo,
-            source_sha=source_sha or str(probe.get("source_sha") or ""),
-            recipe=recipe,
-        )
+        _write_progress(run, "convert", progress=1.0, label="reusing_converted", finished=True)
+        local_src, repo_src = _normalize_source(args.repo)
+        source_path = local_src if local_src is not None and local_src.exists() else destination
+        source_repo = repo_src or str(probe.get("hf_repo") or args.repo)
+        source_sha = _source_sha_for_local_path(source_path) or str(probe.get("source_sha") or "")
+        source_format = str(probe.get("source_format") or SOURCE_UNKNOWN)
+        quality_source = None
+        mirrored_mlx = True
+        _err(f"[forge] reusing existing converted directory for verification: {destination}")
     else:
-        _convert_with_mlx_lm(
-            source_path,
-            destination,
-            recipe=recipe,
-            source_format=source_format,
-            run=run,
+        source_path, source_repo, source_sha = _prepare_source(
+            args.repo,
+            run,
+            probe,
+            model_root=resolved_model_root,
         )
-    if _cancel_requested(args.run_id):
-        raise ForgeError("forge cancelled", code=130)
+        if _cancel_requested(args.run_id):
+            raise ForgeError("forge cancelled", code=130)
 
-    _ensure_vision_tower(source_path, destination)
-    if not mirrored_mlx and resolved_body_dtype == "fp16":
-        _cast_vision_tower_fp16_if_present(destination)
-    _validate_vision_payload(source_path, destination)
+        quality_source = None
+        if quality:
+            from mtplx.commands.forge_qwen4_audit import source_identity, validate_bf16_source
 
-    if not quality:
-        sidecar_recipe = (
-            {**recipe, "body_dtype": "bf16"}
-            if mirrored_mlx and resolved_body_dtype == "fp16"
-            else recipe
+            if probe.get("source_format") != SOURCE_BF16_NATIVE or probe.get("recommended_backend") != "qwen4_exp":
+                raise ForgeError("The Quality preset requires an original BF16 qwen4_exp source; a quantized pack cannot be upgraded", code=2)
+            validate_bf16_source(source_path)
+            quality_source = source_identity(source_path)
+            source_sha = quality_source["revision"]
+            source_repo = quality_source["repo"] or source_repo
+            atomic_write_json(run / "source_manifest.json", quality_source)
+
+        destination = _unique_model_dir(
+            branded_name,
+            model_root=resolved_model_root,
         )
-        _calibrate_sidecar(
-            source_path,
-            destination,
-            recipe=sidecar_recipe,
-            run=run,
+        source_format = str(probe.get("source_format") or SOURCE_UNKNOWN)
+        _err(f"[forge] source format: {source_format}")
+        _err(
+            f"[forge] body mode: {plan_meta['body_mode']} ({plan_meta['body_mode_source']}, "
+            f"{plan_meta['body_bits']}-bit g{plan_meta['body_group_size']}, {resolved_body_dtype})"
         )
+        mirrored_mlx = bool(
+            source_format in {SOURCE_MLX_AFFINE, SOURCE_MLX_AFFINE_WITH_MTP}
+            or probe.get("already_mtplx")
+        )
+        if mirrored_mlx:
+            if resolved_body_dtype == "fp16":
+                _err(
+                    "[forge] source is already MLX; body dtype follows the source "
+                    "weights (fp16 request applies only to fresh conversions)"
+                )
+            _mirror_model_tree(source_path, destination)
+            _write_progress(run, "convert", progress=1.0, label="to_mlx", finished=True)
+        elif str(probe.get("recommended_backend") or "") == "inkling2_loop":
+            raise ForgeError(
+                _inkling_prequantized_probe_message(
+                    None,
+                    {"recommended_backend": "inkling2_loop"},
+                )
+                or "Inkling 2 Mini ships pre-quantized upstream (NVFP4) and cannot be standard-forged.",
+                code=2,
+            )
+        elif (
+            source_format in {SOURCE_BF16_NATIVE, SOURCE_HF_SAFETENSORS}
+            and str(probe.get("recommended_backend") or "") == "qwen4_exp"
+        ):
+            # Flash-Next / Qwen4: the pinned mlx-lm has no qwen4_exp, and the family needs
+            # the n-gram table streamed into its SSD sidecar rather than converted
+            # as a 95 GiB parameter (#390). MTPLX's own backend does the body.
+            from mtplx.commands.forge_qwen4_exp import Qwen4ForgeError, run_lane
 
-    if quality:
+            _err(
+                "[forge] converting with the MTPLX qwen4_exp lane "
+                f"(n-gram sidecar + streamed {plan_meta['body_mode']} body + MTP head)"
+            )
+
+            def _lane_progress(name: str, progress: float, label: str, finished: bool) -> None:
+                _write_progress(run, name, progress=progress, label=label, finished=finished)
+
+            try:
+                run_lane(source_path, destination, recipe=recipe, progress=_lane_progress)
+            except Qwen4ForgeError as exc:
+                raise ForgeError(f"qwen4_exp lane failed: {exc}", code=2) from exc
+        elif source_format in {SOURCE_AUTOAWQ, SOURCE_COMPRESSED_TENSORS_AWQ}:
+            _convert_compressed_tensors_awq(
+                source_path,
+                destination,
+                run=run,
+                source_repo=source_repo or args.repo,
+                source_sha=source_sha or str(probe.get("source_sha") or ""),
+            )
+        elif source_format == SOURCE_COMPRESSED_TENSORS_NVFP4:
+            _convert_compressed_tensors_nvfp4(
+                source_path,
+                destination,
+                run=run,
+                source_repo=source_repo or args.repo,
+                source_sha=source_sha or str(probe.get("source_sha") or ""),
+                recipe=recipe,
+            )
+        else:
+            _convert_with_mlx_lm(
+                source_path,
+                destination,
+                recipe=recipe,
+                source_format=source_format,
+                run=run,
+            )
+        if _cancel_requested(args.run_id):
+            raise ForgeError("forge cancelled", code=130)
+
+        _ensure_vision_tower(source_path, destination)
+        if not mirrored_mlx and resolved_body_dtype == "fp16":
+            _cast_vision_tower_fp16_if_present(destination)
+        _validate_vision_payload(source_path, destination)
+
+        if not quality:
+            sidecar_recipe = (
+                {**recipe, "body_dtype": "bf16"}
+                if mirrored_mlx and resolved_body_dtype == "fp16"
+                else recipe
+            )
+            _calibrate_sidecar(
+                source_path,
+                destination,
+                recipe=sidecar_recipe,
+                run=run,
+            )
+
+    if quality and verify_existing_path is None:
         from mtplx.commands.forge_qwen4_audit import audit_pack, checksum, quality_metadata
 
         checksums = {p.name: checksum(p) for p in sorted(destination.glob("*.safetensors"))}
@@ -4315,6 +4346,21 @@ def _run_verify_family_serve(
                         or 3
                     )
                 acceptance = best.get("acceptance_by_position") or []
+                total_accepted_drafts = sum(
+                    int(s.get("accepted_drafts") or 0)
+                    for s in samples
+                    if isinstance(s, dict)
+                )
+                total_drafted_tokens = sum(
+                    int(s.get("drafted_tokens") or 0)
+                    for s in samples
+                    if isinstance(s, dict)
+                )
+                agg_acceptance_rate: float | None = None
+                if total_drafted_tokens > 0:
+                    agg_acceptance_rate = total_accepted_drafts / total_drafted_tokens
+                elif best.get("acceptance_rate") is not None and not isinstance(best.get("acceptance_rate"), bool):
+                    agg_acceptance_rate = float(best["acceptance_rate"])
                 row_payload: dict[str, Any] = {
                     "depth": int(row_depth),
                     "tok_s": max(tok_s),
@@ -4326,6 +4372,15 @@ def _run_verify_family_serve(
                     "lane": "family-serve",
                     "generation_mode": str(best.get("generation_mode") or mode),
                 }
+                if total_drafted_tokens > 0:
+                    row_payload["accepted_drafts"] = total_accepted_drafts
+                    row_payload["drafted_tokens"] = total_drafted_tokens
+                if agg_acceptance_rate is not None:
+                    row_payload["acceptance_rate"] = round(agg_acceptance_rate, 4)
+                if isinstance(best.get("verify_width_counts"), dict) and best["verify_width_counts"]:
+                    row_payload["verify_width_counts"] = {
+                        str(k): int(v) for k, v in best["verify_width_counts"].items()
+                    }
                 for pct_key in ("native_round_pct", "prefill_native_pct", "draft_native_pct", "verify_native_pct"):
                     if best.get(pct_key) is not None and not isinstance(best.get(pct_key), bool):
                         row_payload[pct_key] = float(best[pct_key])
@@ -5225,7 +5280,7 @@ def _speed_evidence(rows: list[dict[str, Any]]) -> dict[str, Any]:
         verdict = "mtp_acceptance_collapsed"
     else:
         verdict = "no_mtp_depth_beat_ar"
-    return {
+    result = {
         "depth": depth,
         "tok_s": [float(winner.get("tok_s") or 0.0)] if winner else [],
         "acceptance_by_depth": list(winner.get("acceptance_by_position") or []) if winner else [],
@@ -5243,6 +5298,16 @@ def _speed_evidence(rows: list[dict[str, Any]]) -> dict[str, Any]:
         ),
         "verdict": verdict,
     }
+    if winner:
+        if winner.get("generation_mode"):
+            result["generation_mode"] = str(winner["generation_mode"])
+        if winner.get("acceptance_rate") is not None:
+            result["acceptance_rate"] = float(winner["acceptance_rate"])
+        if winner.get("accepted_drafts") is not None:
+            result["accepted_drafts"] = int(winner["accepted_drafts"])
+        if winner.get("drafted_tokens") is not None:
+            result["drafted_tokens"] = int(winner["drafted_tokens"])
+    return result
 
 
 def _runtime_evidence_has_launch_blocker(value: Any) -> bool:

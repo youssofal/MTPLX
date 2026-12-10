@@ -1759,3 +1759,116 @@ def test_barrier_shift_guards_observable_input_writes_and_non_stride_inline_scal
     )
     assert verdict_c == "same"
     assert [s.barrier_before for s in entry_c.ir.steps] == [False, True, True]
+
+
+def test_barrier_shift_permits_dual_dead_input_recycling_and_refuses_unconsumed_or_arange():
+    """Real block_draft.verify barrier-shift pairs recycle dead clobbered inputs
+    into consumed outputs/intermediates on BOTH sides (e.g. input 0 in recording A,
+    input 1 in recording B). That must settle as 'same' with barrier union, while:
+    - an unconsumed write into dead input 0 vs input 1 at offset 0 is still REFUSED;
+    - an arange start change (4 -> 8) paired with an unused singleton stride (4 -> 8)
+      is still REFUSED.
+    """
+    import struct
+    from mtplx.engine.ir import ArrayIR, BufferIR, ProgramIR, StepIR
+    from mtplx.engine.site import _Entry
+
+    def make_dual_recycle_ir(
+        *,
+        recycled_input: int,
+        barrier1: bool,
+        barrier2: bool,
+        consumed: bool,
+    ) -> ProgramIR:
+        bufs = [
+            BufferIR(0, "input", 16, index=0, clobbered=(recycled_input == 0)),
+            BufferIR(1, "input", 16, index=1, clobbered=(recycled_input == 1)),
+            BufferIR(2, "temp", 16, index=-1),
+            BufferIR(3, "output", 16, index=0),
+        ]
+        if consumed:
+            steps = [
+                StepIR(0, "k_use_in0", [(0, 0, 0, "r"), (1, 2, 0, "w")], [], ("threads", (4, 1, 1), (4, 1, 1))),
+                StepIR(1, "k_use_in1", [(0, 1, 0, "r"), (1, 2, 0, "r"), (2, 3, 0, "w")], [], ("threads", (4, 1, 1), (4, 1, 1)), barrier_before=barrier1),
+                # Both inputs 0 and 1 are now dead; allocator recycles one of them to hold output 1.
+                StepIR(2, "k_gdn_verify", [(0, 3, 0, "r"), (1, recycled_input, 0, "w")], [], ("threads", (4, 1, 1), (4, 1, 1)), barrier_before=barrier2),
+            ]
+            outputs = [
+                ArrayIR(buffer=3, offset=0, shape=(1, 4), strides=(4, 1), dtype="float32"),
+                ArrayIR(buffer=recycled_input, offset=0, shape=(1, 4), strides=(4, 1), dtype="float32"),
+            ]
+        else:
+            steps = [
+                StepIR(0, "k_use_in0", [(0, 0, 0, "r"), (1, 2, 0, "w")], [], ("threads", (4, 1, 1), (4, 1, 1))),
+                StepIR(1, "k_use_in1", [(0, 1, 0, "r"), (1, 2, 0, "r"), (2, 3, 0, "w")], [], ("threads", (4, 1, 1), (4, 1, 1)), barrier_before=barrier1),
+                # Unconsumed side-effect into dead input 0 vs input 1 (not in outputs, not read later).
+                StepIR(2, "k_side_zero", [(0, 3, 0, "r"), (1, recycled_input, 0, "w")], [], ("threads", (4, 1, 1), (4, 1, 1)), barrier_before=barrier2),
+            ]
+            outputs = [
+                ArrayIR(buffer=3, offset=0, shape=(1, 4), strides=(4, 1), dtype="float32"),
+            ]
+        return ProgramIR(
+            name="dual_recycle",
+            buffers=bufs,
+            steps=steps,
+            inputs=[
+                ArrayIR(buffer=0, offset=0, shape=(1, 4), strides=(4, 1), dtype="float32"),
+                ArrayIR(buffer=1, offset=0, shape=(1, 4), strides=(4, 1), dtype="float32"),
+            ],
+            outputs=outputs,
+        )
+
+    # (a) Dual dead-input recycling into consumed output + barrier shift -> 'same' with barrier union.
+    for settle in (True, False):
+        site_ok = _site(FakeEngine(_fn), settle_copies=settle)
+        entry_ok = _Entry(f"dual_ok_{settle}")
+        entry_ok.state = "candidate"
+        entry_ok.ir = make_dual_recycle_ir(recycled_input=0, barrier1=True, barrier2=False, consumed=True)
+        verdict = site_ok._one_program(
+            entry_ok,
+            make_dual_recycle_ir(recycled_input=1, barrier1=False, barrier2=True, consumed=True),
+        )
+        assert verdict == "same", f"settle={settle} refused valid dual dead-input recycling"
+        assert [s.barrier_before for s in entry_ok.ir.steps] == [False, True, True]
+
+    # (b) Unconsumed dead-input side-effect at offset 0 -> REFUSED.
+    for settle in (True, False):
+        site_bad = _site(FakeEngine(_fn), settle_copies=settle)
+        entry_bad = _Entry(f"unconsumed_{settle}")
+        entry_bad.state = "candidate"
+        entry_bad.ir = make_dual_recycle_ir(recycled_input=0, barrier1=True, barrier2=False, consumed=False)
+        verdict = site_bad._one_program(
+            entry_bad,
+            make_dual_recycle_ir(recycled_input=1, barrier1=False, barrier2=True, consumed=False),
+        )
+        assert verdict == "refused", f"settle={settle} accepted unconsumed input side-effect"
+
+    # (c) arange start change (4 -> 8) matching an unused singleton stride change -> REFUSED.
+    def make_arange_ir(*, start_val: int, stride0: int) -> ProgramIR:
+        bufs = [
+            BufferIR(0, "input", 16, index=0),
+            BufferIR(1, "output", 16, index=0),
+        ]
+        steps = [
+            StepIR(
+                0,
+                "arangeint32",
+                [(0, 1, 0, "w")],
+                [(1, struct.pack("<i", start_val)), (2, struct.pack("<i", 1))],
+                ("threads", (4, 1, 1), (4, 1, 1)),
+            ),
+        ]
+        return ProgramIR(
+            name="arange_guard",
+            buffers=bufs,
+            steps=steps,
+            inputs=[ArrayIR(buffer=0, offset=0, shape=(1, 4), strides=(stride0, 1), dtype="int32")],
+            outputs=[ArrayIR(buffer=1, offset=0, shape=(1, 4), strides=(stride0, 1), dtype="int32")],
+        )
+
+    site_ar = _site(FakeEngine(_fn), settle_copies=False)
+    entry_ar = _Entry("arange_guard")
+    entry_ar.state = "candidate"
+    entry_ar.ir = make_arange_ir(start_val=4, stride0=4)
+    verdict_ar = site_ar._one_program(entry_ar, make_arange_ir(start_val=8, stride0=8))
+    assert verdict_ar == "refused"

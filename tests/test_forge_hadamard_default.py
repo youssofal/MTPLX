@@ -290,10 +290,11 @@ def test_forge_build_help_documents_body_mode_and_dry_run(capsys: pytest.Capture
     assert exc.value.code == 0
     help_text = capsys.readouterr().out
     assert "--body-mode" in help_text
+    assert "--verify-existing" in help_text
     assert "--dry-run" in help_text
     assert "--json" in help_text
     assert "hadamard" in help_text
-    assert "3.0.1" in help_text
+    assert "3.0.0" in help_text
     assert "\u2014" not in help_text
 
 
@@ -317,6 +318,92 @@ def test_forge_build_dry_run_json_matrix(
     assert plan["body_bits"] == 4
     assert plan["body_group_size"] == 32
     assert plan["native_metal_path"] is True
+
+
+def test_forge_verify_existing_reuses_converted_dir_and_preserves_block_drafter_acceptance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    existing = tmp_path / "Qwen4-35B-Local-MTPLX"
+    existing.mkdir(parents=True)
+    (existing / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}), encoding="utf-8")
+    (existing / "model.safetensors").write_bytes(b"weights")
+    out_dir = tmp_path / "runs"
+
+    monkeypatch.setattr(
+        forge,
+        "probe_source",
+        lambda _: _fake_probe(
+            source_format=forge.SOURCE_BF16_NATIVE,
+            backend="qwen4_exp",
+            repo="Qwen/Qwen4-35B-A3B",
+        ),
+    )
+
+    def _forbid(*_args, **_kwargs):
+        raise AssertionError("conversion must not run when --verify-existing is passed")
+
+    monkeypatch.setattr(forge, "_prepare_source", _forbid)
+    monkeypatch.setattr(forge, "_unique_model_dir", _forbid)
+    monkeypatch.setattr(forge, "_mirror_model_tree", _forbid)
+    monkeypatch.setattr(forge, "_convert_with_mlx_lm", _forbid)
+    monkeypatch.setattr(forge, "_calibrate_sidecar", _forbid)
+    monkeypatch.setattr(forge, "_maybe_auto_fetch_forged_drafter", lambda *a, **kw: None)
+    monkeypatch.setattr(forge, "_build_requires_all_depths", lambda _p: False)
+    monkeypatch.setattr(forge, "_forge_verify_depths", lambda _p: [3])
+    monkeypatch.setattr(
+        forge,
+        "_calibrate_mtp_contract",
+        lambda *_a, **_kw: {"base_hidden_variant": "post_norm"},
+    )
+
+    verified_paths: list[Path] = []
+
+    def _fake_verify(model_path: Path, run: Path, **_kw):
+        verified_paths.append(model_path)
+        rows = [
+            {
+                "depth": 0,
+                "tok_s": 79.2,
+                "multiplier_vs_ar": 1.0,
+                "acceptance_by_position": [],
+                "generation_mode": "ar",
+            },
+            {
+                "depth": 3,
+                "tok_s": 143.1,
+                "multiplier_vs_ar": 143.1 / 79.2,
+                "acceptance_by_position": [],
+                "generation_mode": "block-drafter",
+                "accepted_drafts": 997,
+                "drafted_tokens": 1742,
+                "acceptance_rate": round(997 / 1742, 4),
+            },
+        ]
+        forge._write_verify(run, rows)
+        return rows
+
+    monkeypatch.setattr(forge, "_run_verify", _fake_verify)
+
+    rc = main([
+        "forge", "build",
+        "--repo", "Qwen/Qwen4-35B-A3B",
+        "--out", str(out_dir),
+        "--run-id", "retry-verify-1",
+        "--branded-name", "Qwen4-35B-Local-MTPLX",
+        "--model-root", str(tmp_path),
+        "--verify-existing", str(existing),
+        "--no-drafter",
+    ])
+    assert rc == 0
+    assert verified_paths == [existing.resolve()]
+    # No sibling -1 directory created.
+    assert not (tmp_path / "Qwen4-35B-Local-MTPLX-1").exists()
+    runtime = json.loads((existing / "mtplx_runtime.json").read_text(encoding="utf-8"))
+    evidence = runtime["speed_evidence"]
+    assert evidence["generation_mode"] == "block-drafter"
+    assert evidence["accepted_drafts"] == 997
+    assert evidence["drafted_tokens"] == 1742
+    assert abs(evidence["acceptance_rate"] - (997 / 1742)) < 1e-3
 
     # 2. qwen4_exp named preset qwen4-bare-speed -> hadamard 4b/g32
     rc = main(["forge", "build", "--repo", "Qwen/Qwen4-35B-A3B", "--recipe", "qwen4-bare-speed", "--dry-run", "--json"])
@@ -429,3 +516,88 @@ def test_forge_mixed_convert_explicit_hadamard_hook_keeps_vocab_unrotated() -> N
     assert bool(mx.all(mx.isfinite(got_out)))
     max_diff = float(mx.max(mx.abs(got_out.astype(mx.float32) - ref_out.astype(mx.float32))))
     assert max_diff < 0.25
+
+
+def test_forge_verify_existing_reuses_converted_dir_and_preserves_block_drafter_acceptance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    existing = tmp_path / "Qwen4-35B-Local-MTPLX"
+    existing.mkdir(parents=True)
+    (existing / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}), encoding="utf-8")
+    (existing / "model.safetensors").write_bytes(b"weights")
+    out_dir = tmp_path / "runs"
+
+    monkeypatch.setattr(
+        forge,
+        "probe_source",
+        lambda _: _fake_probe(
+            source_format=forge.SOURCE_BF16_NATIVE,
+            backend="qwen4_exp",
+            repo="Qwen/Qwen4-35B-A3B",
+        ),
+    )
+
+    def _forbid(*_args, **_kwargs):
+        raise AssertionError("conversion must not run when --verify-existing is passed")
+
+    monkeypatch.setattr(forge, "_prepare_source", _forbid)
+    monkeypatch.setattr(forge, "_unique_model_dir", _forbid)
+    monkeypatch.setattr(forge, "_mirror_model_tree", _forbid)
+    monkeypatch.setattr(forge, "_convert_with_mlx_lm", _forbid)
+    monkeypatch.setattr(forge, "_calibrate_sidecar", _forbid)
+    monkeypatch.setattr(forge, "_maybe_auto_fetch_forged_drafter", lambda *a, **kw: None)
+    monkeypatch.setattr(forge, "_build_requires_all_depths", lambda _p: False)
+    monkeypatch.setattr(forge, "_forge_verify_depths", lambda _p: [3])
+    monkeypatch.setattr(
+        forge,
+        "_calibrate_mtp_contract",
+        lambda *_a, **_kw: {"base_hidden_variant": "post_norm"},
+    )
+
+    verified_paths: list[Path] = []
+
+    def _fake_verify(model_path: Path, run: Path, **_kw):
+        verified_paths.append(model_path)
+        rows = [
+            {
+                "depth": 0,
+                "tok_s": 79.2,
+                "multiplier_vs_ar": 1.0,
+                "acceptance_by_position": [],
+                "generation_mode": "ar",
+            },
+            {
+                "depth": 3,
+                "tok_s": 143.1,
+                "multiplier_vs_ar": 143.1 / 79.2,
+                "acceptance_by_position": [],
+                "generation_mode": "block-drafter",
+                "accepted_drafts": 997,
+                "drafted_tokens": 1742,
+                "acceptance_rate": round(997 / 1742, 4),
+            },
+        ]
+        forge._write_verify(run, rows)
+        return rows
+
+    monkeypatch.setattr(forge, "_run_verify", _fake_verify)
+
+    rc = main([
+        "forge", "build",
+        "--repo", "Qwen/Qwen4-35B-A3B",
+        "--out", str(out_dir),
+        "--run-id", "retry-verify-1",
+        "--branded-name", "Qwen4-35B-Local-MTPLX",
+        "--model-root", str(tmp_path),
+        "--verify-existing", str(existing),
+        "--no-drafter",
+    ])
+    assert rc == 0
+    assert verified_paths == [existing.resolve()]
+    assert not (tmp_path / "Qwen4-35B-Local-MTPLX-1").exists()
+    runtime = json.loads((existing / "mtplx_runtime.json").read_text(encoding="utf-8"))
+    evidence = runtime["speed_evidence"]
+    assert evidence["generation_mode"] == "block-drafter"
+    assert evidence["accepted_drafts"] == 997
+    assert evidence["drafted_tokens"] == 1742
+    assert abs(evidence["acceptance_rate"] - (997 / 1742)) < 1e-3

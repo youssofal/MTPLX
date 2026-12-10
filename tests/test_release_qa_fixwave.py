@@ -256,23 +256,27 @@ def test_resolve_model_path_falls_back_to_branded_dir(tmp_path, monkeypatch):
     branded = cache / "My-Pack"
     branded.mkdir(parents=True)
     (branded / "config.json").write_text("{}")
+    (branded / "model.safetensors").write_bytes(b"weights")
+    hf_loader._write_source_marker(branded, repo_id="SomeOrg/My-Pack", revision="main")
 
     def fake_cached_model_path(repo_id, cache_dir=None):
         return cache / repo_id.replace("/", "--")
 
+    real_ready = hf_loader._cached_model_ready_for_repo
     ready = {"calls": []}
 
-    def fake_ready(path, repo_id):
-        ready["calls"].append(str(path))
-        return path == branded
+    def spy_ready(path, repo_id, **kwargs):
+        ready["calls"].append((str(path), kwargs.get("require_publisher_evidence", False)))
+        return real_ready(path, repo_id, **kwargs)
 
     monkeypatch.setattr(hf_loader, "cached_model_path", fake_cached_model_path)
-    monkeypatch.setattr(hf_loader, "_cached_model_ready_for_repo", fake_ready)
+    monkeypatch.setattr(hf_loader, "_cached_model_ready_for_repo", spy_ready)
     resolved = hf_loader.resolve_model_path(
         "SomeOrg/My-Pack", cache_dir=str(cache)
     )
     assert resolved == branded
     assert len(ready["calls"]) == 2  # snapshot layout first, branded second
+    assert ready["calls"][1][1] is True
 
 
 def test_resolve_model_path_still_errors_when_nothing_matches(monkeypatch, tmp_path):
@@ -280,7 +284,7 @@ def test_resolve_model_path_still_errors_when_nothing_matches(monkeypatch, tmp_p
         hf_loader, "cached_model_path", lambda repo_id, cache_dir=None: tmp_path / "x"
     )
     monkeypatch.setattr(
-        hf_loader, "_cached_model_ready_for_repo", lambda path, repo_id: False
+        hf_loader, "_cached_model_ready_for_repo", lambda path, repo_id, **kwargs: False
     )
     try:
         hf_loader.resolve_model_path("SomeOrg/Absent")

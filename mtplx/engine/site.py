@@ -890,6 +890,8 @@ def _normalize_inline_stride_words(
         return None
     if _packed_struct_stride_offsets(kernel_name, n) is not None:
         return None
+    if kernel_name.startswith("arange"):
+        return None
     if n in (4, 8):
         s_a = int.from_bytes(bytes_a, "little", signed=True)
         s_b = int.from_bytes(bytes_b, "little", signed=True)
@@ -1145,9 +1147,12 @@ def _input_writes(ir: ProgramIR) -> list:
 def _same_observable_input_writes(first: ProgramIR, second: ProgramIR) -> bool:
     """True when aligned recordings perform identical observable declared-input writes.
 
-    Permits allocator recycling of a dead ``clobbered`` declared-input buffer
-    for a full-buffer write (``access == "w"``, ``offset == 0``) on a non-copy
-    launch where the peer writes a scratch buffer (matching ``compare_structure``).
+    Permits allocator recycling of dead ``clobbered`` declared-input buffers
+    for full-buffer writes (``access == "w"``, ``offset == 0``) that are
+    actually consumed downstream (read by a later launch or returned in
+    ``outputs``), whether paired against a scratch buffer or another dead
+    ``clobbered`` input buffer recycled by the peer recording. Any unconsumed
+    or partial-offset/live input side-effect remains observable and must match.
     """
 
     if len(first.steps) != len(second.steps):
@@ -1160,7 +1165,9 @@ def _same_observable_input_writes(first: ProgramIR, second: ProgramIR) -> bool:
     bases_a = _input_bases(first)
     bases_b = _input_bases(second)
 
-    def _liveness(ir: ProgramIR, by_id: dict[int, Any]) -> tuple[dict[int, int], set[int], dict[int, set[int]]]:
+    def _liveness(
+        ir: ProgramIR, by_id: dict[int, Any]
+    ) -> tuple[dict[int, int], set[int], dict[int, set[int]], set[tuple[int, int]]]:
         last_read: dict[int, int] = {}
         written_ever: set[int] = set()
         for pos, step in enumerate(ir.steps):
@@ -1179,14 +1186,60 @@ def _same_observable_input_writes(first: ProgramIR, second: ProgramIR) -> bool:
         for buf in ir.buffers:
             if buf.role == "input" and buf.index >= 0:
                 idx_map.setdefault(buf.index, set()).add(buf.id)
-        return last_read, passthrough, idx_map
+        # Backward liveness: a write at (pos, bid) is consumed iff bid is live
+        # after pos (returned as an output or read by a subsequent launch before
+        # any full overwrite). Pure side-effect writes into inputs are never
+        # marked consumed and therefore always treated as observable.
+        live_after: set[int] = {arr.buffer for arr in ir.outputs}
+        consumed: set[tuple[int, int]] = set()
+        for pos in range(len(ir.steps) - 1, -1, -1):
+            step = ir.steps[pos]
+            full_overwrites: set[int] = set()
+            for _slot, bid, off, acc in step.bindings:
+                if acc != "r":
+                    if bid in live_after:
+                        consumed.add((pos, bid))
+                    if acc == "w" and off == 0:
+                        full_overwrites.add(bid)
+            live_after.difference_update(full_overwrites)
+            for _slot, bid, _off, acc in step.accesses():
+                if acc in ("r", "rw"):
+                    live_after.add(bid)
+        return last_read, passthrough, idx_map, consumed
 
-    last_a, pass_a, idx_a = _liveness(first, by_id_a)
-    last_b, pass_b, idx_b = _liveness(second, by_id_b)
+    last_a, pass_a, idx_a, consumed_a = _liveness(first, by_id_a)
+    last_b, pass_b, idx_b, consumed_b = _liveness(second, by_id_b)
     written_a: set[int] = set()
     written_b: set[int] = set()
     recycled_a: set[int] = set()
     recycled_b: set[int] = set()
+
+    def _dead_clobbered_input(
+        pos: int,
+        bid: int,
+        off: int,
+        acc: str,
+        by_id: dict[int, Any],
+        last_self: dict[int, int],
+        pass_self: set[int],
+        last_peer: dict[int, int],
+        pass_peer: set[int],
+        peer_idx_map: dict[int, set[int]],
+        consumed_self: set[tuple[int, int]],
+    ) -> bool:
+        buf = by_id.get(bid)
+        if buf is None or buf.role != "input":
+            return False
+        if acc != "w" or off != 0 or not bool(getattr(buf, "clobbered", False)):
+            return False
+        if (pos, bid) not in consumed_self:
+            return False
+        if last_self.get(bid, -1) > pos or bid in pass_self:
+            return False
+        peer_ids = peer_idx_map.get(buf.index, ())
+        if any(last_peer.get(pid, -1) > pos or pid in pass_peer for pid in peer_ids):
+            return False
+        return True
 
     def _obs_side(
         pos: int,
@@ -1196,15 +1249,20 @@ def _same_observable_input_writes(first: ProgramIR, second: ProgramIR) -> bool:
         slot_self: dict[int, tuple[int, tuple[int, int, str]]],
         slot_peer: dict[int, tuple[int, tuple[int, int, str]]],
         peer_by_id: dict[int, Any],
+        peer_bases: dict[int, int],
         last_self: dict[int, int],
         pass_self: set[int],
+        self_idx_map: dict[int, set[int]],
+        consumed_self: set[tuple[int, int]],
         last_peer: dict[int, int],
         pass_peer: set[int],
         peer_idx_map: dict[int, set[int]],
+        consumed_peer: set[tuple[int, int]],
         written_self: set[int],
         written_peer: set[int],
         recycled_self: set[int],
         recycled_peer: set[int],
+        newly_recycled_self: set[int],
     ) -> list[tuple[int, int, int]]:
         obs: list[tuple[int, int, int]] = []
         for slot, bid, off, acc in step.bindings:
@@ -1217,26 +1275,35 @@ def _same_observable_input_writes(first: ProgramIR, second: ProgramIR) -> bool:
             if (
                 self_entry is not None
                 and self_entry[0] == bid
-                and acc == "w"
-                and off == 0
-                and bool(getattr(buf, "clobbered", False))
                 and peer_entry is not None
+                and _dead_clobbered_input(
+                    pos, bid, off, acc, by_id,
+                    last_self, pass_self, last_peer, pass_peer, peer_idx_map, consumed_self,
+                )
             ):
                 pbid, (_ps, poff, pacc) = peer_entry
                 pbuf = peer_by_id.get(pbid)
-                peer_ids = peer_idx_map.get(buf.index, ())
-                live_self = last_self.get(bid, -1) > pos or bid in pass_self
-                live_peer = any(last_peer.get(pid, -1) > pos or pid in pass_peer for pid in peer_ids)
+                pbase = peer_bases.get(pbid, 0)
                 scratch_peer = pbuf is not None and pbuf.role in ("temp", "output")
-                temp_peer = scratch_peer or pbid in recycled_peer
+                dead_input_peer = (
+                    pbuf is not None
+                    and pbuf.role == "input"
+                    and pbase == 0
+                    and (pbid in recycled_peer or pbid not in written_peer)
+                    and _dead_clobbered_input(
+                        pos, pbid, poff, pacc, peer_by_id,
+                        last_peer, pass_peer, last_self, pass_self, self_idx_map, consumed_peer,
+                    )
+                )
+                temp_peer = scratch_peer or pbid in recycled_peer or dead_input_peer
                 fresh_peer = scratch_peer and pbid not in written_peer
-                # Base-0 recycled dead inputs match any scratch buffer in compare_structure;
-                # shifted input views require a fresh never-written scratch buffer.
+                # Base-0 recycled dead inputs match any scratch or peer-recycled
+                # dead input buffer; shifted input views require a fresh scratch buffer.
                 pair_ok = (bid in recycled_self and temp_peer) or (
                     bid not in written_self and (temp_peer if base == 0 else fresh_peer)
                 )
-                if pacc == "w" and poff == 0 and not live_self and not live_peer and pair_ok:
-                    recycled_self.add(bid)
+                if pacc == "w" and poff == 0 and pair_ok:
+                    newly_recycled_self.add(bid)
                     continue
             obs.append((slot, buf.index, off - base))
         return sorted(obs)
@@ -1261,22 +1328,24 @@ def _same_observable_input_writes(first: ProgramIR, second: ProgramIR) -> bool:
             if acc != "r" and bid in by_id_b and by_id_b[bid].role == "input"
         )
         if in_a != in_b:
-            if _is_copy_step(step_a) or _is_copy_step(step_b):
-                return False
             slot_a = {items[0][0]: (bid, items[0]) for bid, items in grp_a.items() if len(items) == 1}
             slot_b = {items[0][0]: (bid, items[0]) for bid, items in grp_b.items() if len(items) == 1}
+            new_rec_a: set[int] = set()
+            new_rec_b: set[int] = set()
             obs_a = _obs_side(
-                pos, step_a, by_id_a, bases_a, slot_a, slot_b, by_id_b,
-                last_a, pass_a, last_b, pass_b, idx_b,
-                written_a, written_b, recycled_a, recycled_b,
+                pos, step_a, by_id_a, bases_a, slot_a, slot_b, by_id_b, bases_b,
+                last_a, pass_a, idx_a, consumed_a, last_b, pass_b, idx_b, consumed_b,
+                written_a, written_b, recycled_a, recycled_b, new_rec_a,
             )
             obs_b = _obs_side(
-                pos, step_b, by_id_b, bases_b, slot_b, slot_a, by_id_a,
-                last_b, pass_b, last_a, pass_a, idx_a,
-                written_b, written_a, recycled_b, recycled_a,
+                pos, step_b, by_id_b, bases_b, slot_b, slot_a, by_id_a, bases_a,
+                last_b, pass_b, idx_b, consumed_b, last_a, pass_a, idx_a, consumed_a,
+                written_b, written_a, recycled_b, recycled_a, new_rec_b,
             )
             if obs_a != obs_b:
                 return False
+            recycled_a.update(new_rec_a)
+            recycled_b.update(new_rec_b)
         written_a.update(grp_a.keys())
         written_b.update(grp_b.keys())
     return True
@@ -1465,6 +1534,13 @@ def compare_structure(
                 (temp_like_a and temp_like_b)
                 or (fresh_a and buf_b.role == "input" and bool(getattr(buf_b, "clobbered", False)))
                 or (fresh_b and buf_a.role == "input" and bool(getattr(buf_a, "clobbered", False)))
+                or (
+                    buf_a.role == "input"
+                    and bool(getattr(buf_a, "clobbered", False))
+                    and buf_b.role == "input"
+                    and bool(getattr(buf_b, "clobbered", False))
+                    and buf_a.index != buf_b.index
+                )
             )
             if recycled_pair:
                 if buf_a.role == "input":

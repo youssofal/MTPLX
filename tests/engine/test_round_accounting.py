@@ -101,11 +101,13 @@ def _rounds(result) -> dict:
         (((result.stats.graphbank or {}).get("compiled_verify") or {}).get("native_engine") or {}).get("native")
         or 0
     )
+    draft_native = int(result.stats.draft_native_rounds or 0)
+    draft_misses = report["rounds"] - draft_native
     if not draft_reasons:
         assert sum(verify_reasons.values()) == report["mlx"]
     else:
         assert sum(verify_reasons.values()) == report["rounds"] - site_native
-        assert sum(draft_reasons.values()) <= report["rounds"]
+        assert sum(draft_reasons.values()) == draft_misses
     assert report["native_share"] == round(report["native"] / report["rounds"], 4)
     return report
 
@@ -171,6 +173,10 @@ def test_a_turn_counts_its_native_rounds_and_names_the_rest(pack, monkeypatch, e
     if int(warm.stats.draft_native_rounds or 0) > 0:
         assert warm_rounds["native"] >= warm_rounds["rounds"] - 2
         assert warm_rounds["native_share"] > cold_rounds["native_share"]
+    else:
+        assert warm_rounds["native"] == 0
+        assert warm_rounds["native_share"] == 0.0
+        assert any(_is_draft_reason(k) for k in warm_rounds["mlx_reasons"])
 
 
 def test_a_native_context_copy_counts_once_in_the_request():
