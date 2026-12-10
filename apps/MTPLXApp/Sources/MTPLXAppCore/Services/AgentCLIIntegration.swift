@@ -242,11 +242,15 @@ public struct AgentCLIIntegration: Sendable {
         contextWindow: Int?,
         reasoningEffort: String? = nil
     ) -> [String] {
+        var root = baseURL
+        while root.hasSuffix("/") { root.removeLast() }
+        let apiBase = root + "/v1"
         let provider = "model_providers.\(codexProviderID)"
         var overrides = [
             "model_provider=\"\(codexProviderID)\"",
             "\(provider).name=\"MTPLX\"",
-            "\(provider).base_url=\(jsonString(baseURL + "/v1"))",
+            "\(provider).base_url=\(jsonString(apiBase))",
+            "\(provider).model_catalog_url=\(jsonString(apiBase + "/models"))",
             "\(provider).wire_api=\"responses\"",
             "\(provider).env_key=\"\(codexAPIKeyEnv)\"",
             "\(provider).requires_openai_auth=false",

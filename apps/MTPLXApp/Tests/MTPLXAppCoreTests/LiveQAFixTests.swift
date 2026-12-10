@@ -149,6 +149,8 @@ final class LiveQAFixTests: XCTestCase {
         XCTAssertFalse(stale.contains("max"))
         XCTAssertFalse(stale.contains("gpt-hosted"), "the model is always the one MTPLX serves")
         XCTAssertTrue(stale.contains(#"model = "mtplx-qwen4-35b-a3b-b4-lm4-g32""#))
+        XCTAssertTrue(stale.contains(#"model_catalog_url = "http://127.0.0.1:8000/v1/models""#))
+        XCTAssertTrue(stale.contains(#"approvals_reviewer = "user""#))
 
         let kept = config("model_reasoning_effort = \"xhigh\"  # mine\n")
         XCTAssertTrue(kept.contains(#"model_reasoning_effort = "xhigh"  # mine"#))

@@ -71,6 +71,10 @@ public enum CodexDesktopIntegration {
     /// MTPLX's measured coding-agent default. The user's own line wins while
     /// it names a level the local server takes (`codexLocalEfforts`).
     static let defaultEffort = "medium"
+    /// Codex Desktop defaults to its cloud guardian reviewer ("Approve for me")
+    /// when `approvals_reviewer` is unset, which does not belong on a local model.
+    static let defaultApprovalsReviewer = "user"
+    static let guardianReviewers: Set<String> = ["guardian_subagent", "auto_review"]
     static let configHeader =
         "# MTPLX sets model, model_provider, web_search, model_context_window and "
         + "[model_providers.mtplx] on each launch; everything else here is kept."
@@ -216,14 +220,42 @@ public enum CodexDesktopIntegration {
         table == providerTable || table.hasPrefix(providerTable + ".")
     }
 
+    /// Reads the user's own `~/.codex/config.toml` (read-only), or `nil`.
+    public static func readUserCodexConfig(
+        url: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+            .appendingPathComponent(".codex/config.toml")
+    ) -> String? {
+        try? String(contentsOf: url, encoding: .utf8)
+    }
+
+    static func topLevelString(_ text: String?, key: String) -> String? {
+        guard let text, !text.isEmpty else { return nil }
+        guard case .some(.some(.string(let value))) = TOMLLines.topLevelValue(text, key: key) else {
+            return nil
+        }
+        return TOMLLines.pyStrip(value).isEmpty ? nil : value
+    }
+
+    static func inheritedApprovalsReviewer(from userConfigText: String?) -> String {
+        guard let value = topLevelString(userConfigText, key: "approvals_reviewer"),
+              !guardianReviewers.contains(TOMLLines.pyStrip(value).lowercased())
+        else {
+            return defaultApprovalsReviewer
+        }
+        return value
+    }
+
     public static func configText(
         existing: String?,
         baseURL: String,
         modelID: String,
         contextWindow: Int?,
-        apiKey: String?
+        apiKey: String?,
+        userConfigText: String? = nil
     ) -> String {
-        let root = baseURL.hasSuffix("/") ? String(baseURL.dropLast()) : baseURL
+        var root = baseURL
+        while root.hasSuffix("/") { root.removeLast() }
+        let apiBase = root + "/v1"
         var owned = [
             "model = \(AgentCLIIntegration.jsonString(modelID))",
             "model_provider = \"\(AgentCLIIntegration.codexProviderID)\"",
@@ -235,7 +267,8 @@ public enum CodexDesktopIntegration {
         var provider = [
             "[\(providerTable)]",
             "name = \"MTPLX\"",
-            "base_url = \(AgentCLIIntegration.jsonString(root + "/v1"))",
+            "base_url = \(AgentCLIIntegration.jsonString(apiBase))",
+            "model_catalog_url = \(AgentCLIIntegration.jsonString(apiBase + "/models"))",
             "wire_api = \"responses\"",
             "requires_openai_auth = false",
             "http_headers = { \"x-mtplx-client\" = \"codex\" }",
@@ -246,6 +279,9 @@ public enum CodexDesktopIntegration {
         var top: [String] = []
         var tables: [String] = []
         var hasEffort = false
+        var hasApprovalsReviewer = false
+        var hasApprovalPolicy = false
+        var hasSandboxMode = false
         for statement in TOMLLines.statements(existing ?? "") {
             if statement.table.isEmpty {
                 if let key = statement.key, ownedKeys.contains(key) { continue }
@@ -256,13 +292,30 @@ public enum CodexDesktopIntegration {
                     guard Self.isLocalEffortLine(statement.lines) else { continue }
                     hasEffort = true
                 }
+                if statement.key == "approvals_reviewer" { hasApprovalsReviewer = true }
+                if statement.key == "approval_policy" { hasApprovalPolicy = true }
+                if statement.key == "sandbox_mode" { hasSandboxMode = true }
                 top.append(contentsOf: statement.lines)
             } else if !isOwnedTable(statement.table) {
+                if statement.table == "approval_policy"
+                    || statement.table.hasPrefix("approval_policy.") {
+                    hasApprovalPolicy = true
+                }
                 tables.append(contentsOf: statement.lines)
             }
         }
         if !hasEffort {
             owned.append("model_reasoning_effort = \"\(defaultEffort)\"")
+        }
+        if !hasApprovalsReviewer {
+            let reviewer = inheritedApprovalsReviewer(from: userConfigText)
+            owned.append("approvals_reviewer = \(AgentCLIIntegration.jsonString(reviewer))")
+        }
+        if !hasApprovalPolicy, let policy = topLevelString(userConfigText, key: "approval_policy") {
+            owned.append("approval_policy = \(AgentCLIIntegration.jsonString(policy))")
+        }
+        if !hasSandboxMode, let sandbox = topLevelString(userConfigText, key: "sandbox_mode") {
+            owned.append("sandbox_mode = \(AgentCLIIntegration.jsonString(sandbox))")
         }
         while let first = top.first, TOMLLines.pyStrip(first).isEmpty { top.removeFirst() }
         while let last = top.last, TOMLLines.pyStrip(last).isEmpty { top.removeLast() }
@@ -291,7 +344,8 @@ public enum CodexDesktopIntegration {
         apiKey: String?,
         existingConfig: String?,
         home: String,
-        userData: String
+        userData: String,
+        userConfigText: String? = nil
     ) -> CodexDesktopPlan {
         let configPath = (home as NSString).appendingPathComponent("config.toml")
         return CodexDesktopPlan(
@@ -312,7 +366,8 @@ public enum CodexDesktopIntegration {
                     baseURL: baseURL,
                     modelID: modelID,
                     contextWindow: contextWindow,
-                    apiKey: apiKey
+                    apiKey: apiKey,
+                    userConfigText: userConfigText
                 ),
             ],
             folders: [home, userData]
@@ -371,7 +426,8 @@ extension AgentCLIIntegration {
             apiKey: apiKey,
             existingConfig: existing,
             home: codexDesktopHome.path,
-            userData: userData
+            userData: userData,
+            userConfigText: CodexDesktopIntegration.readUserCodexConfig()
         )
         let command = plan.argv.map(Self.shellQuote).joined(separator: " ")
         do {

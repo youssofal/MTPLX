@@ -17901,6 +17901,7 @@ def _quickstart_agent_client_payload(
                 model_id=model_id,
                 context_window=window,
                 api_key=getattr(args, "api_key", None),
+                user_codex_config=agent_clients.read_user_codex_config(),
             )
         else:
             desktop_plan = agent_clients.build_claude_desktop_plan(

@@ -151,6 +151,7 @@ def test_codex_gets_the_provider_from_command_line_overrides_only():
     assert parsed["model_provider"] == "mtplx"
     provider = parsed["model_providers"]["mtplx"]
     assert provider["base_url"] == BASE + "/v1"
+    assert provider["model_catalog_url"] == BASE + "/v1/models"
     assert provider["wire_api"] == "responses"
     assert provider["env_key"] == ac.CODEX_API_KEY_ENV
     assert provider["requires_openai_auth"] is False
@@ -293,22 +294,127 @@ def test_codex_desktop_config_sets_mtplx_and_keeps_every_other_setting(existing)
     assert parsed["web_search"] == "disabled" and parsed["model_context_window"] == 65536
     provider = parsed["model_providers"]["mtplx"]
     assert provider["base_url"] == BASE + "/v1" and provider["wire_api"] == "responses"
+    assert provider["model_catalog_url"] == BASE + "/v1/models"
     assert provider["requires_openai_auth"] is False
     assert "experimental_bearer_token" not in provider and "env_key" not in provider
-    # A new copy starts at MTPLX's coding effort; a line the user (or the
-    # app) already wrote is theirs and is kept.
+    # A new copy starts at MTPLX's coding effort and disables the cloud
+    # guardian reviewer; a line the user (or the app) already wrote is theirs
+    # and is kept.
     before = tomllib.loads(existing or "")
     assert parsed["model_reasoning_effort"] == before.get(
         "model_reasoning_effort", ac.CODEX_DESKTOP_DEFAULT_EFFORT
     )
+    assert parsed["approvals_reviewer"] == before.get(
+        "approvals_reviewer", ac.CODEX_DESKTOP_DEFAULT_APPROVALS_REVIEWER
+    )
     parsed.pop("model_reasoning_effort")
     before.pop("model_reasoning_effort", None)
+    parsed.pop("approvals_reviewer")
+    before.pop("approvals_reviewer", None)
     # The app's plugins and MCP servers, the user's own provider and settings:
     # every value outside MTPLX's keys survives, and a second launch is a no-op.
     assert _without_owned(parsed) == _without_owned(before)
     assert ac.codex_desktop_config_text(
         text, base_url=BASE, model_id=MODEL, context_window=65536, api_key=None
     ) == text
+
+
+def test_codex_desktop_disables_guardian_and_inherits_user_permissions(tmp_path):
+    # Pure default: never reads ~/.codex/config.toml; turns off guardian reviewer.
+    fresh = ac.codex_desktop_config_text(
+        None, base_url=BASE, model_id=MODEL, context_window=65536, api_key=None
+    )
+    parsed_fresh = tomllib.loads(fresh)
+    assert parsed_fresh["approvals_reviewer"] == "user"
+    assert "approval_policy" not in parsed_fresh
+    assert "sandbox_mode" not in parsed_fresh
+    assert parsed_fresh["model_providers"]["mtplx"]["model_catalog_url"] == BASE + "/v1/models"
+
+    # Inherit user's approval_policy + sandbox_mode, but never inherit guardian/auto_review.
+    for blocked in ("guardian_subagent", "auto_review", "GUARDIAN_SUBAGENT"):
+        user_cfg = (
+            f'approvals_reviewer = "{blocked}"\n'
+            'approval_policy = "never" # user default\n'
+            "sandbox_mode = 'danger-full-access'\n"
+        )
+        inherited = ac.codex_desktop_config_text(
+            None,
+            base_url=BASE,
+            model_id=MODEL,
+            context_window=65536,
+            api_key=None,
+            user_codex_config=user_cfg,
+        )
+        parsed = tomllib.loads(inherited)
+        assert parsed["approvals_reviewer"] == "user"
+        assert parsed["approval_policy"] == "never"
+        assert parsed["sandbox_mode"] == "danger-full-access"
+        # Stable across subsequent launches with or without user_codex_config.
+        assert ac.codex_desktop_config_text(
+            inherited,
+            base_url=BASE,
+            model_id=MODEL,
+            context_window=65536,
+            api_key=None,
+            user_codex_config=user_cfg,
+        ) == inherited
+
+    # Existing edits in the isolated config win over ~/.codex/config.toml.
+    existing = (
+        'approvals_reviewer = "guardian_subagent"\n'
+        'approval_policy = "on-request"\n'
+        'sandbox_mode = "read-only"\n'
+    )
+    kept = ac.codex_desktop_config_text(
+        existing,
+        base_url=BASE,
+        model_id=MODEL,
+        context_window=65536,
+        api_key=None,
+        user_codex_config='approval_policy = "never"\nsandbox_mode = "danger-full-access"\n',
+    )
+    parsed_kept = tomllib.loads(kept)
+    assert parsed_kept["approvals_reviewer"] == "guardian_subagent"
+    assert parsed_kept["approval_policy"] == "on-request"
+    assert parsed_kept["sandbox_mode"] == "read-only"
+
+    # A table-form [approval_policy.granular] in existing never triggers a duplicate key.
+    granular = ac.codex_desktop_config_text(
+        "[approval_policy.granular]\nrules = true\n",
+        base_url=BASE,
+        model_id=MODEL,
+        context_window=65536,
+        api_key=None,
+        user_codex_config='approval_policy = "never"\nsandbox_mode = "workspace-write"\n',
+    )
+    parsed_granular = tomllib.loads(granular)
+    assert parsed_granular["approval_policy"] == {"granular": {"rules": True}}
+    assert parsed_granular["sandbox_mode"] == "workspace-write"
+    assert parsed_granular["approvals_reviewer"] == "user"
+
+    # Scoped table keys or inline tables in user_codex_config are ignored safely.
+    scoped = ac.codex_desktop_config_text(
+        None,
+        base_url=BASE,
+        model_id=MODEL,
+        context_window=65536,
+        api_key=None,
+        user_codex_config=(
+            "approval_policy = { granular = { rules = true } }\n"
+            '[profiles.fast]\nsandbox_mode = "danger-full-access"\n'
+        ),
+    )
+    parsed_scoped = tomllib.loads(scoped)
+    assert parsed_scoped["approvals_reviewer"] == "user"
+    assert "approval_policy" not in parsed_scoped
+    assert "sandbox_mode" not in parsed_scoped
+
+    # File reader returns None on missing file and text on present file.
+    missing = tmp_path / "missing.toml"
+    assert ac.read_user_codex_config(missing) is None
+    sample = tmp_path / "config.toml"
+    sample.write_text('approval_policy = "never"\n', encoding="utf-8")
+    assert ac.read_user_codex_config(sample) == 'approval_policy = "never"\n'
 
 
 def test_codex_desktop_key_lives_in_the_owner_only_file_never_on_argv():
@@ -371,6 +477,15 @@ def test_open_codex_desktop_keeps_the_previous_config_and_writes_owner_only(monk
 
     monkeypatch.setattr(ac.sys, "platform", "darwin")
     monkeypatch.setattr(ac.subprocess, "run", lambda argv, **kw: calls.append(argv) or Done())
+    monkeypatch.setattr(
+        ac,
+        "read_user_codex_config",
+        lambda path=None: (
+            'approvals_reviewer = "guardian_subagent"\n'
+            'approval_policy = "never"\n'
+            'sandbox_mode = "danger-full-access"\n'
+        ),
+    )
     home = ac.codex_desktop_home()
     home.mkdir(parents=True)
     previous = '[mcp_servers.mine]\ncommand = "x"\n'
@@ -385,7 +500,12 @@ def test_open_codex_desktop_keeps_the_previous_config_and_writes_owner_only(monk
     assert (home / "config.toml.mtplx-previous").read_text(encoding="utf-8") == previous
     written = home / "config.toml"
     assert stat.S_IMODE(written.stat().st_mode) == 0o600
-    assert tomllib.loads(written.read_text(encoding="utf-8"))["mcp_servers"]["mine"]["command"] == "x"
+    parsed_written = tomllib.loads(written.read_text(encoding="utf-8"))
+    assert parsed_written["mcp_servers"]["mine"]["command"] == "x"
+    assert parsed_written["approvals_reviewer"] == "user"
+    assert parsed_written["approval_policy"] == "never"
+    assert parsed_written["sandbox_mode"] == "danger-full-access"
+    assert parsed_written["model_providers"]["mtplx"]["model_catalog_url"] == BASE + "/v1/models"
     unsupported = ac.open_codex_desktop(
         base_url=BASE, model_id=MODEL, context_window=None, api_key=None,
         app={**app, "supported": False},

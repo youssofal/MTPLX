@@ -45,6 +45,7 @@ import signal
 import subprocess
 import sys
 import time
+import tomllib
 import uuid
 from pathlib import Path
 from typing import Any
@@ -185,6 +186,7 @@ def codex_config_overrides(
         f'model_provider="{CODEX_PROVIDER_ID}"',
         f'{provider}.name="MTPLX"',
         f"{provider}.base_url={json.dumps(api_base)}",
+        f"{provider}.model_catalog_url={json.dumps(api_base + '/models')}",
         f'{provider}.wire_api="responses"',
         f'{provider}.env_key="{CODEX_API_KEY_ENV}"',
         f"{provider}.requires_openai_auth=false",
@@ -434,10 +436,17 @@ CODEX_DESKTOP_PROVIDER_TABLE = f"model_providers.{CODEX_PROVIDER_ID}"
 # xhigh), so a new copy starts there; once the line exists it is the user's
 # and is never rewritten.
 CODEX_DESKTOP_DEFAULT_EFFORT = "medium"
+# Codex Desktop defaults to its cloud guardian reviewer ("Approve for me") when
+# approvals_reviewer is unset, which does not belong on a local model.
+CODEX_DESKTOP_DEFAULT_APPROVALS_REVIEWER = "user"
+CODEX_DESKTOP_GUARDIAN_REVIEWERS: frozenset[str] = frozenset(
+    {"guardian_subagent", "auto_review"}
+)
 CODEX_DESKTOP_CONFIG_HEADER = (
     "# MTPLX sets model, model_provider, web_search, model_context_window and "
     "[model_providers.mtplx] on each launch; everything else here is kept."
 )
+_UNSET_USER_CONFIG = object()
 
 
 def _version_tuple(text: str | None) -> tuple[int, ...]:
@@ -506,6 +515,42 @@ def _is_owned_table(table: str | None) -> bool:
     )
 
 
+def read_user_codex_config(path: Path | None = None) -> str | None:
+    """Read the user's own ``~/.codex/config.toml`` (read-only), or None."""
+
+    target = path if path is not None else (Path.home() / ".codex" / "config.toml")
+    try:
+        return target.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _top_level_string(text: str | None, key: str) -> str | None:
+    """First top-level string value for ``key`` in TOML ``text``, or None."""
+
+    if not text:
+        return None
+    for table, stmt_key, block in toml_lines.statements(text):
+        if table != "" or stmt_key != key:
+            continue
+        try:
+            parsed = tomllib.loads("\n".join(block))
+        except tomllib.TOMLDecodeError:
+            return None
+        value = parsed.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+        return None
+    return None
+
+
+def _inherited_approvals_reviewer(user_codex_config: str | None) -> str:
+    value = _top_level_string(user_codex_config, "approvals_reviewer")
+    if value is None or value.strip().lower() in CODEX_DESKTOP_GUARDIAN_REVIEWERS:
+        return CODEX_DESKTOP_DEFAULT_APPROVALS_REVIEWER
+    return value
+
+
 def codex_desktop_config_text(
     existing: str | None,
     *,
@@ -513,6 +558,7 @@ def codex_desktop_config_text(
     model_id: str,
     context_window: int | None,
     api_key: str | None,
+    user_codex_config: str | None = None,
 ) -> str:
     """The instance's config.toml with MTPLX's keys set and the rest kept.
 
@@ -521,6 +567,12 @@ def codex_desktop_config_text(
     open localhost server needs no credential; a server with a key gets it as
     the provider's bearer token inside this 0600 file, never on a command
     line.
+
+    Pure: runtime launchers pass ``user_codex_config`` from
+    ``read_user_codex_config()`` so tests never read ``~/.codex/config.toml``.
+    When absent from ``existing``, ``approvals_reviewer`` defaults to
+    ``"user"`` (never inheriting guardian/auto-review) and ``approval_policy``
+    plus ``sandbox_mode`` carry over from ``user_codex_config`` when present.
     """
 
     owned = [
@@ -530,10 +582,12 @@ def codex_desktop_config_text(
     ]
     if context_window and int(context_window) > 0:
         owned.append(f"model_context_window = {int(context_window)}")
+    api_base = base_url.rstrip("/") + "/v1"
     provider = [
         f"[{CODEX_DESKTOP_PROVIDER_TABLE}]",
         'name = "MTPLX"',
-        f"base_url = {json.dumps(base_url.rstrip('/') + '/v1')}",
+        f"base_url = {json.dumps(api_base)}",
+        f"model_catalog_url = {json.dumps(api_base + '/models')}",
         'wire_api = "responses"',
         "requires_openai_auth = false",
         'http_headers = { "x-mtplx-client" = "codex" }',
@@ -544,16 +598,35 @@ def codex_desktop_config_text(
     top: list[str] = []
     tables: list[str] = []
     has_effort = False
+    has_approvals_reviewer = False
+    has_approval_policy = False
+    has_sandbox_mode = False
     for table, key, block in toml_lines.statements(existing or ""):
         if table == "":
             if key in CODEX_DESKTOP_OWNED_KEYS or block == [CODEX_DESKTOP_CONFIG_HEADER]:
                 continue
             has_effort = has_effort or key == "model_reasoning_effort"
+            has_approvals_reviewer = has_approvals_reviewer or key == "approvals_reviewer"
+            has_approval_policy = has_approval_policy or key == "approval_policy"
+            has_sandbox_mode = has_sandbox_mode or key == "sandbox_mode"
             top.extend(block)
         elif not _is_owned_table(table):
+            if table == "approval_policy" or table.startswith("approval_policy."):
+                has_approval_policy = True
             tables.extend(block)
     if not has_effort:
         owned.append(f'model_reasoning_effort = "{CODEX_DESKTOP_DEFAULT_EFFORT}"')
+    if not has_approvals_reviewer:
+        reviewer = _inherited_approvals_reviewer(user_codex_config)
+        owned.append(f"approvals_reviewer = {json.dumps(reviewer)}")
+    if not has_approval_policy:
+        policy = _top_level_string(user_codex_config, "approval_policy")
+        if policy is not None:
+            owned.append(f"approval_policy = {json.dumps(policy)}")
+    if not has_sandbox_mode:
+        sandbox = _top_level_string(user_codex_config, "sandbox_mode")
+        if sandbox is not None:
+            owned.append(f"sandbox_mode = {json.dumps(sandbox)}")
     while top and not top[0].strip():
         top.pop(0)
     while top and not top[-1].strip():
@@ -577,6 +650,7 @@ def build_codex_desktop_plan(
     existing_config: str | None = None,
     home: str | Path | None = None,
     user_data: str | Path | None = None,
+    user_codex_config: str | None = None,
 ) -> dict[str, Any]:
     """The isolated-instance launch: one ``open -n`` and one config file."""
 
@@ -606,6 +680,7 @@ def build_codex_desktop_plan(
                 model_id=model_id,
                 context_window=context_window,
                 api_key=api_key,
+                user_codex_config=user_codex_config,
             )
         },
         "folders": [home_dir, data_dir],
@@ -759,6 +834,7 @@ def open_codex_desktop(
     api_key: str | None,
     app: dict[str, Any] | None = None,
     instance_timeout_s: float = 15.0,
+    user_codex_config: str | None = _UNSET_USER_CONFIG,  # type: ignore[assignment]
 ) -> dict[str, Any]:
     """Open the Codex desktop app as MTPLX's own instance. Never ~/.codex.
 
@@ -783,6 +859,11 @@ def open_codex_desktop(
         existing = None
     except (OSError, UnicodeDecodeError) as exc:
         return {"ok": False, "error": f"could not read {config_path}: {exc}"}
+    resolved_user_config = (
+        read_user_codex_config()
+        if user_codex_config is _UNSET_USER_CONFIG
+        else user_codex_config
+    )
     plan = build_codex_desktop_plan(
         app_path=app["path"],
         base_url=base_url,
@@ -790,6 +871,7 @@ def open_codex_desktop(
         context_window=context_window,
         api_key=api_key,
         existing_config=existing,
+        user_codex_config=resolved_user_config,
     )
     for folder in plan["folders"]:
         Path(folder).mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1168,6 +1250,27 @@ FIXTURE_CODEX_DESKTOP_CONFIGS: tuple[str | None, ...] = (
 )
 
 
+FIXTURE_CODEX_USER_CONFIG_CASES: tuple[tuple[str | None, str], ...] = (
+    (
+        None,
+        'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n'
+        'approvals_reviewer = "guardian_subagent"\n',
+    ),
+    (
+        'approval_policy = "on-request"\n',
+        'approval_policy = "never" # user setting\n'
+        "sandbox_mode = 'workspace-write'\n"
+        'approvals_reviewer = "auto_review"\n',
+    ),
+    (
+        'approvals_reviewer = "guardian_subagent"\nsandbox_mode = "read-only"\n'
+        "[approval_policy.granular]\nrules = true\n",
+        'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n'
+        'approvals_reviewer = "user"\n',
+    ),
+)
+
+
 def app_parity_fixture() -> dict[str, Any]:
     rows = []
     for case in FIXTURE_CASES:
@@ -1188,8 +1291,31 @@ def app_parity_fixture() -> dict[str, Any]:
                 **case,
             )
             desktop_rows.append(
-                {"inputs": {**case, "existing_config": existing}, "plan": plan}
+                {
+                    "inputs": {**case, "existing_config": existing, "user_codex_config": None},
+                    "plan": plan,
+                }
             )
+    first_case = FIXTURE_CASES[0]
+    for existing, user_cfg in FIXTURE_CODEX_USER_CONFIG_CASES:
+        plan = build_codex_desktop_plan(
+            app_path="/Applications/ChatGPT.app",
+            existing_config=existing,
+            home="<home>",
+            user_data="<user-data>",
+            user_codex_config=user_cfg,
+            **first_case,
+        )
+        desktop_rows.append(
+            {
+                "inputs": {
+                    **first_case,
+                    "existing_config": existing,
+                    "user_codex_config": user_cfg,
+                },
+                "plan": plan,
+            }
+        )
     claude_desktop_rows = [
         {
             "inputs": {"base_url": base_url, "api_key": api_key},

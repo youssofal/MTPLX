@@ -53,6 +53,7 @@ final class AgentCLIIntegrationTests: XCTestCase {
             let contextWindow: Int?
             let apiKey: String?
             let existingConfig: String?
+            let userCodexConfig: String?
 
             enum CodingKeys: String, CodingKey {
                 case baseURL = "base_url"
@@ -60,6 +61,7 @@ final class AgentCLIIntegrationTests: XCTestCase {
                 case contextWindow = "context_window"
                 case apiKey = "api_key"
                 case existingConfig = "existing_config"
+                case userCodexConfig = "user_codex_config"
             }
         }
 
@@ -159,7 +161,8 @@ final class AgentCLIIntegrationTests: XCTestCase {
                 apiKey: row.inputs.apiKey,
                 existingConfig: row.inputs.existingConfig,
                 home: "<home>",
-                userData: "<user-data>"
+                userData: "<user-data>",
+                userConfigText: row.inputs.userCodexConfig
             )
             XCTAssertEqual(plan.argv, row.plan.argv, "row \(index)")
             XCTAssertEqual(plan.folders, row.plan.folders, "row \(index)")
@@ -172,7 +175,8 @@ final class AgentCLIIntegrationTests: XCTestCase {
                     baseURL: row.inputs.baseURL,
                     modelID: row.inputs.modelID,
                     contextWindow: row.inputs.contextWindow,
-                    apiKey: row.inputs.apiKey
+                    apiKey: row.inputs.apiKey,
+                    userConfigText: row.inputs.userCodexConfig
                 ),
                 written,
                 "row \(index) is not stable across launches"
@@ -181,6 +185,57 @@ final class AgentCLIIntegrationTests: XCTestCase {
                 XCTAssertFalse(plan.argv.contains { $0.contains(key) }, "row \(index): key on argv")
             }
         }
+    }
+
+    func testCodexDesktopDisablesGuardianAndInheritsUserPermissions() throws {
+        let userConfig = """
+        approvals_reviewer = "guardian_subagent"
+        approval_policy = "never" # full access
+        sandbox_mode = 'danger-full-access'
+        """
+        let generated = CodexDesktopIntegration.configText(
+            existing: nil,
+            baseURL: "http://127.0.0.1:8000",
+            modelID: "mtplx-qwen4-35b-a3b-bare-speed",
+            contextWindow: 262_144,
+            apiKey: nil,
+            userConfigText: userConfig
+        )
+        XCTAssertTrue(generated.contains(#"model_catalog_url = "http://127.0.0.1:8000/v1/models""#), generated)
+        XCTAssertTrue(generated.contains(#"approvals_reviewer = "user""#), generated)
+        XCTAssertTrue(generated.contains(#"approval_policy = "never""#), generated)
+        XCTAssertTrue(generated.contains(#"sandbox_mode = "danger-full-access""#), generated)
+        XCTAssertFalse(generated.contains("guardian_subagent"), generated)
+
+        // User edits inside the isolated config are preserved on subsequent launches.
+        let edited = """
+        approvals_reviewer = "guardian_subagent"
+        approval_policy = "on-request"
+        sandbox_mode = "read-only"
+        """
+        let kept = CodexDesktopIntegration.configText(
+            existing: edited,
+            baseURL: "http://127.0.0.1:8000",
+            modelID: "mtplx-qwen4-35b-a3b-bare-speed",
+            contextWindow: 262_144,
+            apiKey: nil,
+            userConfigText: userConfig
+        )
+        XCTAssertTrue(kept.contains(#"approvals_reviewer = "guardian_subagent""#), kept)
+        XCTAssertTrue(kept.contains(#"approval_policy = "on-request""#), kept)
+        XCTAssertTrue(kept.contains(#"sandbox_mode = "read-only""#), kept)
+        XCTAssertFalse(kept.contains(#"approval_policy = "never""#), kept)
+
+        // Reading user config helper returns nil when absent and text when present.
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mtplx-codex-user-cfg-\(UUID().uuidString.lowercased())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let missing = root.appendingPathComponent("missing.toml")
+        XCTAssertNil(CodexDesktopIntegration.readUserCodexConfig(url: missing))
+        let sample = root.appendingPathComponent("config.toml")
+        try Data("approval_policy = \"never\"\n".utf8).write(to: sample)
+        XCTAssertEqual(CodexDesktopIntegration.readUserCodexConfig(url: sample), "approval_policy = \"never\"\n")
     }
 
     func testCodexDesktopIsFoundByBundleIDAndFencedToTheProvenVersion() throws {
@@ -466,6 +521,7 @@ final class AgentCLIIntegrationTests: XCTestCase {
         let exec = script.split(separator: "\n").map(String.init).last ?? ""
         XCTAssertTrue(exec.contains("-c 'model_provider=\"mtplx\"'"), exec)
         XCTAssertTrue(exec.contains("-c 'model_providers.mtplx.base_url=\"http://127.0.0.1:8000/v1\"'"), exec)
+        XCTAssertTrue(exec.contains("-c 'model_providers.mtplx.model_catalog_url=\"http://127.0.0.1:8000/v1/models\"'"), exec)
         XCTAssertTrue(exec.contains("-c 'web_search=\"disabled\"'"), exec)
         XCTAssertTrue(exec.contains("-c model_context_window=262144"), exec)
         XCTAssertTrue(exec.hasSuffix("-m mtplx-qwen38-flash-next-optimized-speed"), exec)
