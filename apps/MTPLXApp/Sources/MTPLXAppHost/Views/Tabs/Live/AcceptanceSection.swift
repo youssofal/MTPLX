@@ -29,13 +29,21 @@ struct AcceptanceSection: View {
         let settingsGenerationMode: String?
         let smoothedMetrics: SmoothedMetrics
         let blockDrafter: BlockDrafterReadout?
+        let blockDrafterSupported: Bool
     }
 
     @MainActor
     init(backend: MTPLXBackendStore) {
         self.backend = backend
         _changes = StateObject(wrappedValue: BackendProjection(backend: backend) { backend in
-            Shown(
+            let activeModel = MTPLXModelOption.activeModelReference(
+                configured: backend.configuration.model,
+                liveModel: backend.health?.model,
+                liveModelPath: backend.health?.modelPath
+            )
+            let activeFamily = MTPLXModelOption.modelFamily(for: activeModel)
+            let matchesConfigured = MTPLXModelOption.modelsMatch(activeModel, backend.configuration.model)
+            return Shown(
                 performanceLock: backend.configuration.performanceLock,
                 daemonState: backend.daemonState,
                 healthGenerationMode: backend.health?.generationMode,
@@ -47,6 +55,13 @@ struct AcceptanceSection: View {
                     health: backend.health,
                     settings: backend.settings,
                     latest: backend.latest
+                ),
+                blockDrafterSupported: MTPLXComputeMode.isBlockDrafterSupported(
+                    forFamily: activeFamily,
+                    hasLocalDrafter: matchesConfigured
+                        ? backend.configuredModelHasLocalDrafter
+                        : MTPLXComputeMode.hasLocalBlockDrafter(atModelPath: activeModel),
+                    hasOptionalDrafter: matchesConfigured && backend.configuredModelHasOptionalDrafter
                 )
             )
         })
@@ -103,7 +118,8 @@ struct AcceptanceSection: View {
                     }
                 }
             } else if let hint = Self.emptyStateText(
-                blockDrafter: changes.value.blockDrafter != nil || Brand.isSModeActive,
+                blockDrafter: changes.value.blockDrafter != nil
+                    || (Brand.isSModeActive && changes.value.blockDrafterSupported),
                 arMode: isARMode,
                 awaitingFirstResponse: backend.observedCompletionCount == 0
             ) {

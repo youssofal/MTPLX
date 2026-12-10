@@ -106,11 +106,22 @@ final class ComputeModeAndReceiptTests: XCTestCase {
         let migratedInvocation = try builder.buildServeCommand(configuration: migrated)
         XCTAssertEqual(migratedInvocation.arguments.filter { $0.hasPrefix("--s-mode") }, ["--s-mode"])
 
+        // Flash-Next (`qwen4_exp`) supports native S-Mode kernels without a block drafter.
+        var flashNext = base
+        flashNext.model = "Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Speed"
+        let flashNextDefault = try builder.buildServeCommand(configuration: flashNext)
+        XCTAssertFalse(
+            flashNextDefault.arguments.contains(where: { $0.hasPrefix("--s-mode") }),
+            "Default on Flash-Next must never pass --s-mode"
+        )
+        flashNext.computeMode = MTPLXComputeMode.smodeStandard.rawValue
+        let flashNextSMode = try builder.buildServeCommand(configuration: flashNext)
+        XCTAssertEqual(flashNextSMode.arguments.filter { $0.hasPrefix("--s-mode") }, ["--s-mode"])
+
         // Unsupported models never receive --s-mode even when compute_mode is smode_std.
         for unsupported in [
             "Youssofal/Qwen3.6-35B-A3B-MTPLX-Optimized-Speed",
             "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed",
-            "Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Speed",
             "Youssofal/Gemma4-MTPLX-Optimized-Speed",
         ] {
             var cfg = base

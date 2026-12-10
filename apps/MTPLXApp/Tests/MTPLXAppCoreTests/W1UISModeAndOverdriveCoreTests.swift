@@ -4,7 +4,7 @@ import XCTest
 @testable import MTPLXAppCore
 
 /// W1-UI core contract tests:
-/// - S-Mode gating across all 38 official catalog packs (12 supported, 26 unsupported)
+/// - S-Mode gating across all 38 official catalog packs (15 supported, 23 unsupported)
 /// - Local drafter auto-detection (`block_drafter/` and `drafter/`)
 /// - `SModeRuntimeHealth.namesBlockDrafter` matching `dflash2*` wire strings
 /// - Additive `OverdriveHealth` fields, `636 MHz` P3 bar floor, and CLTM vs paused states
@@ -24,23 +24,35 @@ final class W1UISModeAndOverdriveCoreTests: XCTestCase {
 
     // MARK: - S-Mode eligibility across all 38 official catalog models
 
-    func testOfficialCatalogHas12SupportedAnd26UnsupportedSModeModels() {
+    func testOfficialCatalogHas15SupportedAnd23UnsupportedSModeModels() {
         let catalog = MTPLXModelOption.officialCatalog
         XCTAssertEqual(catalog.count, 38, "expected 38 official catalog packs")
 
         let supported = catalog.filter { MTPLXComputeMode.isSModeSupported(forFamily: $0.modelFamily) }
         let unsupported = catalog.filter { !MTPLXComputeMode.isSModeSupported(forFamily: $0.modelFamily) }
 
-        XCTAssertEqual(supported.count, 12, "6 qwen4_moe + 6 inkling2")
-        XCTAssertEqual(unsupported.count, 26, "26 non-drafter official packs")
-        XCTAssertEqual(Set(supported.map(\.modelFamily)), [Qwen4Family.moe, "inkling2"])
+        XCTAssertEqual(supported.count, 15, "6 qwen4_moe + 3 qwen4_exp + 6 inkling2")
+        XCTAssertEqual(unsupported.count, 23, "23 unsupported official packs")
+        XCTAssertEqual(
+            Set(supported.map(\.modelFamily)),
+            [Qwen4Family.moe, Qwen4Family.flashNext, "inkling2"]
+        )
 
         for option in catalog {
-            let expected = option.modelFamily == Qwen4Family.moe || option.modelFamily == "inkling2"
+            let expected = option.modelFamily == Qwen4Family.moe
+                || option.modelFamily == Qwen4Family.flashNext
+                || option.modelFamily == "inkling2"
             XCTAssertEqual(
                 MTPLXComputeMode.isSModeSupported(forFamily: option.modelFamily),
                 expected,
                 "\(option.id) (\(option.modelFamily))"
+            )
+            let expectedBlockDrafter = option.modelFamily == Qwen4Family.moe
+                || option.modelFamily == "inkling2"
+            XCTAssertEqual(
+                MTPLXComputeMode.isBlockDrafterSupported(forFamily: option.modelFamily),
+                expectedBlockDrafter,
+                "\(option.id) block drafter (\(option.modelFamily))"
             )
         }
 
@@ -50,7 +62,6 @@ final class W1UISModeAndOverdriveCoreTests: XCTestCase {
             "qwen36-35b-a3b-optimized-speed-fp16",
             "qwen36-35b-a3b-optimized-balance",
             "qwen36-35b-a3b-optimized-balance-fp16",
-            "flash-next-bare-speed",
             "qwen38-27b-optimized-speed",
             "bonsai-2-27b-optimized-speed",
             "qwen35-9b-optimized-speed",
@@ -72,6 +83,9 @@ final class W1UISModeAndOverdriveCoreTests: XCTestCase {
             "qwen4-35b-a3b-bare-speed-fp16",
             "qwen4-35b-a3b-optimized-speed-fp16",
             "qwen4-35b-a3b-optimized-quality-fp16",
+            "flash-next-bare-speed",
+            "flash-next-optimized-speed",
+            "flash-next-optimized-quality",
             "inkling2-mini-bare-speed",
             "inkling2-mini-optimized-speed-fp16",
         ] {
@@ -156,6 +170,117 @@ final class W1UISModeAndOverdriveCoreTests: XCTestCase {
         try await backend.setComputeMode(.smodeStandard)
         XCTAssertEqual(backend.configuration.computeMode, MTPLXComputeMode.lossless.rawValue)
         XCTAssertEqual(backend.activeComputeMode, .lossless)
+    }
+
+    @MainActor
+    func testFlashNextSModeEmitsFlagSkipsDrafterAutoFetchAndStaysActiveWithoutBlockDrafter() async throws {
+        let flashNextModels = [
+            "Youssofal/Qwen3.8-Flash-Next-MTPLX-Bare-Speed",
+            "Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Speed",
+            "Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Quality",
+        ]
+        let builder = MTPLXCommandBuilder(environment: [:])
+
+        for model in flashNextModels {
+            XCTAssertEqual(MTPLXModelOption.modelFamily(for: model), Qwen4Family.flashNext, model)
+            XCTAssertTrue(MTPLXComputeMode.isSModeSupported(forFamily: Qwen4Family.flashNext))
+            XCTAssertFalse(MTPLXComputeMode.isBlockDrafterSupported(forFamily: Qwen4Family.flashNext))
+
+            let config = MTPLXAppConfiguration(
+                executablePath: "/usr/bin/env",
+                model: model,
+                computeMode: MTPLXComputeMode.smodeStandard.rawValue,
+                modelControlsMode: "advanced",
+                speculationMode: "block-drafter"
+            )
+            XCTAssertEqual(config.effectiveComputeMode(modelFamily: Qwen4Family.flashNext), .smodeStandard)
+            XCTAssertEqual(
+                config.effectiveSpeculationMode(modelFamily: Qwen4Family.flashNext),
+                .auto,
+                "Flash-Next has no block drafter and must drop saved block-drafter override to auto"
+            )
+
+            for target in [LaunchTarget.chat, .pi, .openCode, .hermes, .claudeCode, .codex] {
+                let cmd = try builder.buildServeCommand(configuration: config, target: target)
+                XCTAssertTrue(cmd.arguments.contains("--s-mode"), "\(model) \(target)")
+                XCTAssertFalse(cmd.arguments.contains("block-drafter"), "\(model) \(target)")
+            }
+
+            XCTAssertEqual(
+                DrafterAutoFetch.decision(
+                    configuration: config,
+                    chipGeneration: 5,
+                    memoryBytes: 512 << 30
+                ),
+                .skip(.noDrafterForModel),
+                "\(model) must never trigger DrafterAutoFetch in S-Mode"
+            )
+        }
+
+        // Local Flash-Next pack on disk also skips DrafterAutoFetch in S-Mode.
+        let localPack = scratch.appendingPathComponent("Qwen3.8-Flash-Next-MTPLX-Bare-Speed", isDirectory: true)
+        try FileManager.default.createDirectory(at: localPack, withIntermediateDirectories: true)
+        try Data(#"{"model_type":"qwen4_exp"}"#.utf8)
+            .write(to: localPack.appendingPathComponent("config.json"))
+        let localConfig = MTPLXAppConfiguration(
+            executablePath: "/usr/bin/env",
+            model: localPack.path,
+            computeMode: MTPLXComputeMode.smodeStandard.rawValue
+        )
+        XCTAssertEqual(
+            DrafterAutoFetch.decision(
+                configuration: localConfig,
+                chipGeneration: 5,
+                memoryBytes: 512 << 30
+            ),
+            .skip(.noDrafterForModel)
+        )
+
+        // Store persistence and live /health activeComputeMode with MTP (blockDrafterActive == false).
+        let settingsURL = scratch.appendingPathComponent("flash-next-settings.json")
+        let initial = MTPLXAppConfiguration(
+            model: flashNextModels[0],
+            computeMode: MTPLXComputeMode.lossless.rawValue
+        )
+        let store = MTPLXSettingsStore(settingsURL: settingsURL)
+        try store.save(initial)
+        let backend = MTPLXBackendStore(configuration: initial, settingsStore: store)
+
+        XCTAssertTrue(backend.isSModeSupportedForConfiguredModel)
+        XCTAssertEqual(backend.activeComputeMode, .lossless)
+
+        try await backend.setComputeMode(.smodeStandard)
+        XCTAssertEqual(backend.configuration.computeMode, MTPLXComputeMode.smodeStandard.rawValue)
+        XCTAssertEqual(backend.activeComputeMode, .smodeStandard)
+
+        let liveHealthJSON = Data("""
+        {
+          "ok": true,
+          "model": "mtplx-flash-next-bare-speed",
+          "model_path": "\(localPack.path)",
+          "generation_mode": "mtp",
+          "load_mtp": true,
+          "mtp_enabled": true,
+          "depth": 3,
+          "profile": {},
+          "context_window": 262144,
+          "active_requests": 0,
+          "reasoning_parser": "qwen3",
+          "compute_mode": "smode_std",
+          "smode_runtime": {
+            "mode": "smode_std",
+            "speculation_active": "mtp",
+            "attention_quant_active": "hc-q8",
+            "kv_quant_active": "qsa_int8",
+            "ngram_table_active": "ssd"
+          }
+        }
+        """.utf8)
+        let liveHealth = try JSONDecoder().decode(HealthPayload.self, from: liveHealthJSON)
+        XCTAssertEqual(liveHealth.effectiveSModeRuntime?.blockDrafterActive, false)
+        backend.setDaemonStateForTesting(.running)
+        backend.setHealthForTesting(liveHealth)
+        XCTAssertEqual(backend.activeComputeMode, .smodeStandard)
     }
 
     // MARK: - Block drafter HUD name matching (`dflash2*`)

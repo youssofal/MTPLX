@@ -83,6 +83,83 @@ final class W1UISModeAndOverdriveHostTests: XCTestCase {
         }
     }
 
+    func testFlashNextSModeDialStaysRedAndNeverClaimsBlockDrafter() throws {
+        // Flash-Next (`qwen4_exp`) supports S-Mode both stopped and running with MTP (`blockDrafterActive == false`).
+        XCTAssertTrue(
+            InferenceParamsOverlay.resolveSModeSupported(
+                engineUp: false,
+                healthSModeSupported: nil,
+                reportedFamily: Qwen4Family.flashNext,
+                configuredFamily: Qwen4Family.flashNext,
+                activeComputeMode: .smodeStandard,
+                blockDrafterActive: false
+            )
+        )
+        XCTAssertTrue(
+            InferenceParamsOverlay.resolveSModeSupported(
+                engineUp: true,
+                healthSModeSupported: nil,
+                reportedFamily: Qwen4Family.flashNext,
+                configuredFamily: Qwen4Family.flashNext,
+                activeComputeMode: .smodeStandard,
+                blockDrafterActive: false
+            )
+        )
+        XCTAssertEqual(
+            InferenceParamsOverlay.effectiveSModeFamily(
+                reportedFamily: "qwen4",
+                configuredFamily: Qwen4Family.flashNext,
+                liveModelRef: "/models/custom-local-pack"
+            ),
+            Qwen4Family.flashNext
+        )
+
+        // Popover header subtitle never calls Flash-Next "Block Drafter" when stopped in S-Mode.
+        XCTAssertEqual(
+            InferenceParamsOverlay.resolvedHeaderSubtitle(
+                blockDrafter: nil,
+                engineUp: false,
+                computeMode: .smodeStandard,
+                sModeSupported: true,
+                supportsBlockDrafter: MTPLXComputeMode.isBlockDrafterSupported(forFamily: Qwen4Family.flashNext),
+                displayName: "Qwen 3.8 Flash-Next Bare Speed"
+            ),
+            "Qwen 3.8 Flash-Next Bare Speed"
+        )
+        XCTAssertEqual(
+            InferenceParamsOverlay.resolvedHeaderSubtitle(
+                blockDrafter: nil,
+                engineUp: false,
+                computeMode: .smodeStandard,
+                sModeSupported: true,
+                supportsBlockDrafter: MTPLXComputeMode.isBlockDrafterSupported(forFamily: Qwen4Family.moe),
+                displayName: "Qwen 4 35B-A3B Bare Speed"
+            ),
+            "Block Drafter"
+        )
+
+        // Dial stays red in both appearances when S-Mode is active on Flash-Next.
+        for appearance in [NSAppearance.Name.darkAqua, .aqua] {
+            var selection: MTPLXComputeMode = .smodeStandard
+            let dial = SModeRedDialView(
+                mode: Binding(get: { selection }, set: { selection = $0 }),
+                identifier: "test.dial.flash-next-smode",
+                motionEnabled: false,
+                sModeUnavailableReason: nil
+            )
+            .frame(width: 312, height: 52)
+            .background(Brand.raisedSurface)
+
+            let host = NSHostingView(rootView: dial)
+            host.appearance = NSAppearance(named: appearance)
+            host.frame = CGRect(x: 0, y: 0, width: 312, height: 52)
+            host.layoutSubtreeIfNeeded()
+            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            XCTAssertTrue(Self.hasCrimson(bitmap), appearance.rawValue)
+        }
+    }
+
     func testBlockDrafterReadoutHandlesDFlash2WithoutLeakingD2() throws {
         for wireName in ["dflash2", "dflash2-block-draft", "dflash2_block_draft", "dflash2_tree_verify"] {
             let json = """

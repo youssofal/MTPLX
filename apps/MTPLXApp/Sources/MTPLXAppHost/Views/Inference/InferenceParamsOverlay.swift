@@ -456,14 +456,32 @@ struct InferenceParamsOverlay: View, Equatable {
         .accessibilityLabel(tr("All settings…"))
     }
 
-    private var headerSubtitle: String {
-        if let bd = snapshot.blockDrafter {
+    static func resolvedHeaderSubtitle(
+        blockDrafter: BlockDrafterReadout?,
+        engineUp: Bool,
+        computeMode: MTPLXComputeMode,
+        sModeSupported: Bool,
+        supportsBlockDrafter: Bool,
+        displayName: String
+    ) -> String {
+        if let bd = blockDrafter {
             return bd.label
         }
-        if !snapshot.engineUp && computeMode.isSMode && sModeSupported {
+        if !engineUp && computeMode.isSMode && sModeSupported && supportsBlockDrafter {
             return tr("Block Drafter")
         }
-        return modelControls?.displayName ?? fallbackDisplayName
+        return displayName
+    }
+
+    private var headerSubtitle: String {
+        Self.resolvedHeaderSubtitle(
+            blockDrafter: snapshot.blockDrafter,
+            engineUp: snapshot.engineUp,
+            computeMode: computeMode,
+            sModeSupported: sModeSupported,
+            supportsBlockDrafter: supportsBlockDrafter,
+            displayName: modelControls?.displayName ?? fallbackDisplayName
+        )
     }
 
     @ViewBuilder
@@ -569,8 +587,8 @@ struct InferenceParamsOverlay: View, Equatable {
         {
             return hinted
         }
-        if configuredFamily == Qwen4Family.moe {
-            return Qwen4Family.moe
+        if configuredFamily == Qwen4Family.moe || configuredFamily == Qwen4Family.flashNext {
+            return configuredFamily
         }
         return reportedFamily
     }
@@ -613,6 +631,19 @@ struct InferenceParamsOverlay: View, Equatable {
             liveModelRef: modelControls?.modelRef,
             activeComputeMode: snapshot.activeComputeMode,
             blockDrafterActive: snapshot.blockDrafter != nil,
+            hasLocalDrafter: snapshot.hasLocalDrafter,
+            hasOptionalDrafter: snapshot.hasOptionalDrafter
+        )
+    }
+
+    private var supportsBlockDrafter: Bool {
+        let family = Self.effectiveSModeFamily(
+            reportedFamily: selectedModelFamily,
+            configuredFamily: configuredModelFamily,
+            liveModelRef: modelControls?.modelRef
+        )
+        return MTPLXComputeMode.isBlockDrafterSupported(
+            forFamily: family,
             hasLocalDrafter: snapshot.hasLocalDrafter,
             hasOptionalDrafter: snapshot.hasOptionalDrafter
         )

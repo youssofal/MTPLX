@@ -939,7 +939,7 @@ private struct SettingsTabContent: View {
     @ViewBuilder
     private func advancedSpeculationRow(family: String) -> some View {
         let offered = MTPLXDraftDepth.range(forFamily: family) != nil
-        let blockDrafterOffered = settingsModelSupportsSMode
+        let blockDrafterOffered = settingsModelSupportsBlockDrafter
         let choices = MTPLXSpeculationMode.allCases.filter { blockDrafterOffered || $0 != .blockDrafter }
         let selection: MTPLXSpeculationMode = (!blockDrafterOffered && draftConfig.speculationSelection == .blockDrafter)
             ? .auto
@@ -2188,6 +2188,14 @@ private struct SettingsTabContent: View {
 
     private var settingsModelSupportsSMode: Bool {
         MTPLXComputeMode.isSModeSupported(
+            forFamily: settingsModelFamily,
+            hasLocalDrafter: settingsModelHasLocalDrafter,
+            hasOptionalDrafter: settingsModelHasOptionalDrafter
+        )
+    }
+
+    private var settingsModelSupportsBlockDrafter: Bool {
+        MTPLXComputeMode.isBlockDrafterSupported(
             forFamily: settingsModelFamily,
             hasLocalDrafter: settingsModelHasLocalDrafter,
             hasOptionalDrafter: settingsModelHasOptionalDrafter

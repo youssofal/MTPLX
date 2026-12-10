@@ -83,7 +83,7 @@ public extension MTPLXComputeMode {
     /// (`qwen4_moe`, `inkling2`; Default mode drafts with it too), or when
     /// the pack carries a local drafter on disk or advertises an optional
     /// drafter download.
-    static func isSModeSupported(
+    static func isBlockDrafterSupported(
         forFamily family: String,
         hasLocalDrafter: Bool = false,
         hasOptionalDrafter: Bool = false
@@ -96,6 +96,29 @@ public extension MTPLXComputeMode {
         return normalized == Qwen4Family.moe
             || normalized == "inkling2"
             || normalized == "inkling2_loop"
+    }
+
+    /// True when the model supports S-Mode: either a block-drafter family
+    /// (`qwen4_moe`, `inkling2`, or a pack with a local/optional drafter) or
+    /// Flash-Next (`qwen4_exp`), which runs native S-Mode kernels directly
+    /// without a block drafter.
+    static func isSModeSupported(
+        forFamily family: String,
+        hasLocalDrafter: Bool = false,
+        hasOptionalDrafter: Bool = false
+    ) -> Bool {
+        if isBlockDrafterSupported(
+            forFamily: family,
+            hasLocalDrafter: hasLocalDrafter,
+            hasOptionalDrafter: hasOptionalDrafter
+        ) {
+            return true
+        }
+        let normalized = family
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+        return normalized == Qwen4Family.flashNext
     }
 
     /// True when a local pack directory on disk holds a non-empty

@@ -1254,7 +1254,7 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
     }
 
     /// The speculation override scoped to a model family: drops
-    /// `block-drafter` back to `.auto` on models without S-Mode drafter support.
+    /// `block-drafter` back to `.auto` on models without block-drafter support.
     public func effectiveSpeculationMode(
         modelFamily: String,
         hasLocalDrafter: Bool = false,
@@ -1262,7 +1262,7 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
     ) -> MTPLXSpeculationMode {
         let mode = effectiveSpeculationMode
         if mode == .blockDrafter,
-           !MTPLXComputeMode.isSModeSupported(
+           !MTPLXComputeMode.isBlockDrafterSupported(
                forFamily: modelFamily,
                hasLocalDrafter: hasLocalDrafter,
                hasOptionalDrafter: hasOptionalDrafter

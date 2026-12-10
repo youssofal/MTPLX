@@ -4163,6 +4163,12 @@ public final class MTPLXBackendStore: ObservableObject {
         daemonState = state
     }
 
+    /// Package tests can inspect live-health compute mode resolution without
+    /// spawning a daemon.
+    func setHealthForTesting(_ payload: HealthPayload?) {
+        health = payload
+    }
+
     private func recoverAfterAutomaticRestart(attempt: Int) async {
         let snapshot = supervisor.supervisionSnapshot()
         guard case .runningAfterRestart(let activeAttempt) = snapshot.restartStatus,
