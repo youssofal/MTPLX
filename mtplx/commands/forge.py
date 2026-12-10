@@ -1929,6 +1929,7 @@ def _already_downloaded_source(
 
     try:
         from mtplx.hf_loader import (
+            _cached_model_ready_for_repo,
             _hf_home_reuse_disabled,
             resolve_hf_repo_snapshot,
             safe_model_name,
@@ -1936,6 +1937,9 @@ def _already_downloaded_source(
 
         # Also check ~/.mtplx/models when an explicit --model-root (e.g. external SSD)
         # was passed for build output while the source already lives in ~/.mtplx/models.
+        # Every fallback candidate must pass the same repository-aware identity check
+        # as resolve_model_path so a mismatched build under an official folder name
+        # is never reused.
         default_mtplx_root = Path.home() / ".mtplx" / "models"
         if default_mtplx_root.is_dir():
             for candidate_name in (
@@ -1945,7 +1949,9 @@ def _already_downloaded_source(
                 if not candidate_name:
                     continue
                 cand = default_mtplx_root / candidate_name
-                if _is_complete_forge_source_dir(cand):
+                if _is_complete_forge_source_dir(cand) and _cached_model_ready_for_repo(
+                    cand, repo_id
+                ):
                     return cand, _source_sha_for_local_path(cand)
 
         if _hf_home_reuse_disabled():
@@ -1956,7 +1962,11 @@ def _already_downloaded_source(
             snap = resolve_hf_repo_snapshot(
                 repo_id, hub_cache=hub_cache, require_complete=True
             )
-            if snap is not None and _is_complete_forge_source_dir(snap):
+            if (
+                snap is not None
+                and _is_complete_forge_source_dir(snap)
+                and _cached_model_ready_for_repo(snap, repo_id)
+            ):
                 return snap, _source_sha_for_local_path(snap)
     except Exception:
         return None
@@ -3938,6 +3948,15 @@ def _verify_rows_lane(model_path: Path) -> str:
     return "tune"
 
 
+_BENIGN_COLD_START_LIFECYCLE_DECLINES = frozenset(
+    {
+        "key_new",
+        "recording",
+        "verifying",
+        "warming",
+    }
+)
+
 _BENIGN_FAMILY_VERIFY_DECLINES = frozenset(
     {
         "block_draft_bypass_ar_mode",
@@ -3949,18 +3968,28 @@ _BENIGN_FAMILY_VERIFY_DECLINES = frozenset(
         "block_draft_disabled_by_env",
         # Normal cold-start ReplaySite capture/compile lifecycle states on first
         # boot before the compiled native Metal program locks in (never real fallbacks).
-        "key_new",
-        "recording",
-        "verifying",
-        "warming",
-        "native_site:key_new",
-        "native_site:recording",
-        "native_site:verifying",
-        "native_site:warming",
+        *_BENIGN_COLD_START_LIFECYCLE_DECLINES,
+        *(f"native_site:{name}" for name in _BENIGN_COLD_START_LIFECYCLE_DECLINES),
+        *(f"dflash2_draft_{name}" for name in _BENIGN_COLD_START_LIFECYCLE_DECLINES),
+        *(f"dflash2_verify_{name}" for name in _BENIGN_COLD_START_LIFECYCLE_DECLINES),
         "block_draft_propose_compiled",
         "block_draft_verify_compiled",
     }
 )
+
+
+def _is_benign_family_verify_decline(key: str) -> bool:
+    """Return True only for allowlisted benign counters or cold-start lifecycle states."""
+    if key in _BENIGN_FAMILY_VERIFY_DECLINES:
+        return True
+    normalized = str(key).strip()
+    if normalized.startswith("native_site:"):
+        normalized = normalized[len("native_site:") :]
+    for prefix in ("dflash2_draft_", "dflash2_verify_"):
+        if normalized.startswith(prefix):
+            normalized = normalized[len(prefix) :]
+            break
+    return normalized in _BENIGN_COLD_START_LIFECYCLE_DECLINES
 
 
 def _extract_health_decline_counters(health: dict[str, Any] | None) -> dict[str, int]:
@@ -4046,7 +4075,7 @@ def _validate_family_serve_native_health(
     unexpected_declines = {
         key: count
         for key, count in all_declines.items()
-        if count > 0 and key not in _BENIGN_FAMILY_VERIFY_DECLINES
+        if count > 0 and not _is_benign_family_verify_decline(key)
     }
 
     stage_pcts: dict[str, float] = {}

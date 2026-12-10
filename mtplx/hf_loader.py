@@ -351,7 +351,10 @@ def _write_source_marker(
 
 
 def _query_repo_snapshot(
-    repo_id: str, *, revision: str | None = None
+    repo_id: str,
+    *,
+    revision: str | None = None,
+    timeout: float | None = None,
 ) -> tuple[str | None, dict[str, dict[str, Any]] | None]:
     """Resolve the remote commit sha and per-file metadata for a repo.
 
@@ -366,7 +369,7 @@ def _query_repo_snapshot(
         from huggingface_hub import HfApi
 
         info, _token = _model_info_with_anonymous_fallback(
-            HfApi(), repo_id=repo_id, revision=revision
+            HfApi(), repo_id=repo_id, revision=revision, timeout=timeout
         )
     except Exception:
         return None, None
@@ -1013,12 +1016,21 @@ def _call_hub_with_anonymous_fallback(
 
 
 def _model_info_with_anonymous_fallback(
-    api: Any, *, repo_id: str, revision: str | None
+    api: Any,
+    *,
+    repo_id: str,
+    revision: str | None,
+    timeout: float | None = None,
 ) -> tuple[Any, str | bool]:
+    info_kwargs: dict[str, Any] = {
+        "repo_id": repo_id,
+        "revision": revision,
+        "files_metadata": True,
+    }
+    if timeout is not None:
+        info_kwargs["timeout"] = float(timeout)
     return _call_hub_with_anonymous_fallback(
-        lambda token: api.model_info(
-            repo_id=repo_id, revision=revision, files_metadata=True, token=token
-        ),
+        lambda token: api.model_info(**info_kwargs, token=token),
         hf_token_for_download(),
     )
 

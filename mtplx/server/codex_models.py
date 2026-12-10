@@ -159,6 +159,17 @@ def _catalog_from_forged_public_id(public_id: str | None):
     return None
 
 
+def _accept_catalog_for_dir(candidate, folder: Path | None):
+    """Reject a catalog match whose required pack identity disagrees with ``folder``."""
+    if candidate is None or folder is None or not folder.is_dir():
+        return candidate
+    from mtplx.model_catalog import PACK_IDENTITIES, pack_identity_problem
+
+    if candidate.id in PACK_IDENTITIES and pack_identity_problem(folder, candidate):
+        return None
+    return candidate
+
+
 def _catalog_from_folder_basename(path: str | Path | None):
     """Match versioned forged folder basenames (e.g. Qwen4-35B-A3B-MTPLX-Bare-Speed-v5-LM4-GPTQ).
 
@@ -168,6 +179,7 @@ def _catalog_from_folder_basename(path: str | Path | None):
         return None
     from mtplx.model_catalog import OFFICIAL_CATALOG
 
+    folder = Path(str(path)).expanduser()
     name = Path(str(path)).name.strip().lower()
     if not name:
         return None
@@ -183,6 +195,8 @@ def _catalog_from_folder_basename(path: str | Path | None):
         repo_base = model.hf_model_id.rsplit("/", 1)[-1].lower()
         match_base = repo_base[: -len("-fp16")] if model_is_fp16 and repo_base.endswith("-fp16") else repo_base
         if name == repo_base or name.startswith(match_base + "-"):
+            if _accept_catalog_for_dir(model, folder) is None:
+                continue
             if len(match_base) > best_len:
                 best = model
                 best_len = len(match_base)
@@ -288,22 +302,41 @@ def resolve_model_catalog_and_display(
     ``catalog_vision`` is ``True``/``False`` when matched against the official
     catalog, or ``None`` for non-catalog local checkpoints.
     """
-    from mtplx.model_catalog import PACK_IDENTITIES, catalog_model_matching, pack_identity_problem
+    from mtplx.model_catalog import catalog_model_matching
 
-    catalog = catalog_model_matching(model_id) or _catalog_from_forged_public_id(model_id)
+    path_dir: Path | None = None
+    for raw_path in (model_path, model_ref):
+        if raw_path is None:
+            continue
+        candidate_dir = Path(str(raw_path)).expanduser()
+        if candidate_dir.is_dir():
+            path_dir = candidate_dir
+            break
+
+    catalog = _accept_catalog_for_dir(
+        catalog_model_matching(model_id) or _catalog_from_forged_public_id(model_id),
+        path_dir,
+    )
     if catalog is None and model_path is not None:
         # Check model_path BEFORE realpath() so symlink basenames match directly.
-        catalog = catalog_model_matching(model_path) or _catalog_from_folder_basename(model_path)
+        catalog = _accept_catalog_for_dir(
+            catalog_model_matching(model_path) or _catalog_from_folder_basename(model_path),
+            path_dir,
+        )
     if catalog is None and model_ref is not None:
         if model_path is None or _paths_point_to_same_target(model_ref, model_path):
             # Symlinked model_ref pointing to model_path (e.g. ~/.mtplx/models/Youssofal--...)
             # preserves the symlink basename before realpath().
-            catalog = catalog_model_matching(model_ref) or _catalog_from_folder_basename(model_ref)
+            catalog = _accept_catalog_for_dir(
+                catalog_model_matching(model_ref) or _catalog_from_folder_basename(model_ref),
+                path_dir,
+            )
 
     runtime_display: str | None = None
     if catalog is None:
         meta_path = model_path if model_path is not None else model_ref
-        catalog, runtime_display = _catalog_from_runtime_json(meta_path)
+        rt_catalog, runtime_display = _catalog_from_runtime_json(meta_path)
+        catalog = _accept_catalog_for_dir(rt_catalog, path_dir)
 
     if catalog is not None:
         return (
@@ -323,20 +356,13 @@ def resolve_model_catalog_and_display(
     # Last resort: non-path repo/catalog reference (e.g. HF repo id passed via --model)
     # when the on-disk folder carried neither a catalog name nor an explicit stamp.
     if model_ref is not None and _model_ref_matches_target(model_ref, model_path):
-        candidate = catalog_model_matching(model_ref)
+        candidate = _accept_catalog_for_dir(catalog_model_matching(model_ref), path_dir)
         if candidate is not None:
-            path_dir = Path(str(model_path)).expanduser() if model_path is not None else None
-            if not (
-                path_dir is not None
-                and path_dir.is_dir()
-                and candidate.id in PACK_IDENTITIES
-                and pack_identity_problem(path_dir, candidate)
-            ):
-                return (
-                    candidate.display_name,
-                    candidate.detail or DEFAULT_CODEX_MODEL_DESCRIPTION,
-                    bool(candidate.vision_required),
-                )
+            return (
+                candidate.display_name,
+                candidate.detail or DEFAULT_CODEX_MODEL_DESCRIPTION,
+                bool(candidate.vision_required),
+            )
 
     return model_id, DEFAULT_CODEX_MODEL_DESCRIPTION, None
 

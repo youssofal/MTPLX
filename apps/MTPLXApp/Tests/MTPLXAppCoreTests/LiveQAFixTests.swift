@@ -132,31 +132,103 @@ final class LiveQAFixTests: XCTestCase {
         )
     }
 
-    /// MTPLX's own copy of the Codex app: a level the local server takes is
-    /// the user's and stays; one it refuses is replaced by the default.
+    /// MTPLX's own copy of the Codex app: supported levels stay, `"max"`
+    /// canonicalizes to `"xhigh"` (matching the Responses API translator), and
+    /// truly unsupported levels (`"ultra"`) fall back to the default.
     func testTheCodexAppCopyNeverKeepsAReasoningLevelTheServerRefuses() {
-        func config(_ existing: String?) -> String {
+        func config(_ existing: String?, userConfig: String? = nil) -> String {
             CodexDesktopIntegration.configText(
                 existing: existing,
                 baseURL: "http://127.0.0.1:8000",
                 modelID: "mtplx-qwen4-35b-a3b-b4-lm4-g32",
                 contextWindow: nil,
-                apiKey: nil
+                apiKey: nil,
+                userConfigText: userConfig
             )
         }
-        let stale = config("model_reasoning_effort = \"max\"\nmodel = \"gpt-hosted\"\n")
-        XCTAssertTrue(stale.contains(#"model_reasoning_effort = "medium""#))
-        XCTAssertFalse(stale.contains("max"))
-        XCTAssertFalse(stale.contains("gpt-hosted"), "the model is always the one MTPLX serves")
-        XCTAssertTrue(stale.contains(#"model = "mtplx-qwen4-35b-a3b-b4-lm4-g32""#))
-        XCTAssertTrue(stale.contains(#"model_catalog_url = "http://127.0.0.1:8000/v1/models""#))
-        XCTAssertTrue(stale.contains(#"approvals_reviewer = "user""#))
+        let maxAlias = config("model_reasoning_effort = \"max\"\nmodel = \"gpt-hosted\"\n")
+        XCTAssertTrue(maxAlias.contains(#"model_reasoning_effort = "xhigh""#))
+        XCTAssertFalse(maxAlias.contains(#"model_reasoning_effort = "medium""#))
+        XCTAssertFalse(maxAlias.contains(#"model_reasoning_effort = "max""#))
+        XCTAssertFalse(maxAlias.contains("gpt-hosted"), "the model is always the one MTPLX serves")
+        XCTAssertTrue(maxAlias.contains(#"model = "mtplx-qwen4-35b-a3b-b4-lm4-g32""#))
+        XCTAssertTrue(maxAlias.contains(#"model_catalog_url = "http://127.0.0.1:8000/v1/models""#))
+        XCTAssertTrue(maxAlias.contains(#"approvals_reviewer = "user""#))
+        XCTAssertEqual(config(maxAlias), maxAlias, "stable across launches")
+
+        let unsupported = config("model_reasoning_effort = \"ultra\"\nmodel = \"gpt-hosted\"\n")
+        XCTAssertTrue(unsupported.contains(#"model_reasoning_effort = "medium""#))
+        XCTAssertFalse(unsupported.contains("ultra"))
+        XCTAssertEqual(config(unsupported), unsupported, "stable across launches")
 
         let kept = config("model_reasoning_effort = \"xhigh\"  # mine\n")
         XCTAssertTrue(kept.contains(#"model_reasoning_effort = "xhigh"  # mine"#))
         XCTAssertFalse(kept.contains(#"model_reasoning_effort = "medium""#))
         XCTAssertEqual(config(kept), kept, "stable across launches")
-        XCTAssertEqual(config(stale), stale, "stable across launches")
+    }
+
+    func testCodexDesktopPreservesGranularApprovalPolicyAlongsideSandboxMode() {
+        let inlineUserConfig = """
+        approval_policy = { granular = { rules = true } }
+        sandbox_mode = "workspace-write"
+        [profiles.fast]
+        sandbox_mode = "danger-full-access"
+        """
+        let fromInline = CodexDesktopIntegration.configText(
+            existing: nil,
+            baseURL: "http://127.0.0.1:8000",
+            modelID: "mtplx-qwen4-35b-a3b-b4-lm4-g32",
+            contextWindow: 65536,
+            apiKey: nil,
+            userConfigText: inlineUserConfig
+        )
+        XCTAssertTrue(fromInline.contains("approval_policy = { granular = { rules = true } }"))
+        XCTAssertTrue(fromInline.contains(#"sandbox_mode = "workspace-write""#))
+        XCTAssertFalse(fromInline.contains("danger-full-access"))
+        XCTAssertEqual(
+            CodexDesktopIntegration.configText(
+                existing: fromInline,
+                baseURL: "http://127.0.0.1:8000",
+                modelID: "mtplx-qwen4-35b-a3b-b4-lm4-g32",
+                contextWindow: 65536,
+                apiKey: nil,
+                userConfigText: inlineUserConfig
+            ),
+            fromInline
+        )
+
+        let tableUserConfig = """
+        sandbox_mode = "workspace-write"
+
+        [approval_policy.granular]
+        rules = true
+        sandbox_approval = false
+
+        [profiles.fast]
+        sandbox_mode = "danger-full-access"
+        """
+        let fromTable = CodexDesktopIntegration.configText(
+            existing: nil,
+            baseURL: "http://127.0.0.1:8000",
+            modelID: "mtplx-qwen4-35b-a3b-b4-lm4-g32",
+            contextWindow: 65536,
+            apiKey: nil,
+            userConfigText: tableUserConfig
+        )
+        XCTAssertTrue(fromTable.contains(#"sandbox_mode = "workspace-write""#))
+        XCTAssertTrue(fromTable.contains("[approval_policy.granular]\nrules = true\nsandbox_approval = false"))
+        XCTAssertFalse(fromTable.contains("danger-full-access"))
+        XCTAssertEqual(
+            CodexDesktopIntegration.configText(
+                existing: fromTable,
+                baseURL: "http://127.0.0.1:8000",
+                modelID: "mtplx-qwen4-35b-a3b-b4-lm4-g32",
+                contextWindow: 65536,
+                apiKey: nil,
+                userConfigText: tableUserConfig
+            ),
+            fromTable
+        )
     }
 
     // MARK: - DeepSeek Harness
@@ -717,5 +789,25 @@ final class LiveQAFixTests: XCTestCase {
         let stray = scratch.appendingPathComponent("elsewhere/Bare-Speed-copy", isDirectory: true)
         try write(runtime, to: stray.appendingPathComponent("mtplx_runtime.json"))
         XCTAssertEqual(MTPLXModelOption.displayName(for: stray.path), servedID)
+    }
+
+    func testHomebrewUpgradeFailureKeepsDiagnosticTailOutOfPublicSummary() {
+        let secretTail = "Error: private-org/internal-tap at /Users/alice/secret failed"
+        let cmdErr = MTPLXRuntimeBootstrapperError.commandFailed(
+            command: "brew upgrade youssofal/mtplx/mtplx",
+            exitCode: 1,
+            output: "\n\(secretTail)\n"
+        )
+        let cmdParts = RuntimeSetupService.homebrewUpgradeFailureLogParts(cmdErr)
+        XCTAssertEqual(cmdParts.publicSummary, "brew upgrade youssofal/mtplx/mtplx exited 1")
+        XCTAssertFalse(cmdParts.publicSummary.contains("alice"))
+        XCTAssertFalse(cmdParts.publicSummary.contains("internal-tap"))
+        XCTAssertEqual(cmdParts.privateDetail, secretTail)
+
+        let missingParts = RuntimeSetupService.homebrewUpgradeFailureLogParts(
+            MTPLXRuntimeBootstrapperError.runtimeStillMissing(output: secretTail)
+        )
+        XCTAssertEqual(missingParts.publicSummary, "runtimeStillMissing")
+        XCTAssertEqual(missingParts.privateDetail, secretTail)
     }
 }

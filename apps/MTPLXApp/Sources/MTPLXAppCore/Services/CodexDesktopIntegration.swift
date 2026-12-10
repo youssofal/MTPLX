@@ -236,6 +236,94 @@ public enum CodexDesktopIntegration {
         return TOMLLines.pyStrip(value).isEmpty ? nil : value
     }
 
+    static func isApprovalPolicyKey(_ key: String?) -> Bool {
+        guard let key else { return false }
+        return key == "approval_policy" || key.hasPrefix("approval_policy.")
+    }
+
+    static func isApprovalPolicyTable(_ table: String) -> Bool {
+        table == "approval_policy" || table.hasPrefix("approval_policy.")
+    }
+
+    /// True when an `approval_policy = { ... }` statement holds a balanced,
+    /// non-empty TOML inline table.
+    private static func isValidInlineTableStatement(_ lines: [String]) -> Bool {
+        let joined = lines.joined(separator: "\n")
+        guard let equals = joined.firstIndex(of: "=") else { return false }
+        let rhs = String(joined[joined.index(after: equals)...])
+        let trimmed = TOMLLines.pyStrip(rhs)
+        guard trimmed.hasPrefix("{") else { return false }
+        let (depth, quote) = TOMLLines.valueDepth(rhs, depth: 0, quote: nil)
+        guard depth == 0, quote == nil else { return false }
+        var code = ""
+        var inDouble = false
+        var inSingle = false
+        var escaped = false
+        for ch in trimmed {
+            if escaped {
+                code.append(ch)
+                escaped = false
+                continue
+            }
+            if inDouble {
+                code.append(ch)
+                if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inDouble = false
+                }
+                continue
+            }
+            if inSingle {
+                code.append(ch)
+                if ch == "'" { inSingle = false }
+                continue
+            }
+            if ch == "#" { break }
+            if ch == "\"" {
+                inDouble = true
+            } else if ch == "'" {
+                inSingle = true
+            }
+            code.append(ch)
+        }
+        let clean = TOMLLines.pyStrip(code)
+        guard clean.hasPrefix("{"), clean.hasSuffix("}") else { return false }
+        let inner = TOMLLines.pyStrip(String(clean.dropFirst().dropLast()))
+        return !inner.isEmpty
+    }
+
+    /// Extracts top-level `approval_policy` from `userConfigText`, preserving
+    /// string scalars, inline tables, dotted keys, and `[approval_policy]`
+    /// table sections so granular user controls are never dropped.
+    static func inheritedApprovalPolicy(
+        from userConfigText: String?
+    ) -> (topLevel: [String], tables: [String]) {
+        guard let userConfigText, !userConfigText.isEmpty else { return ([], []) }
+        var dotted: [String] = []
+        var tables: [String] = []
+        for statement in TOMLLines.statements(userConfigText) {
+            if statement.table.isEmpty && statement.key == "approval_policy" {
+                let blockText = statement.lines.joined(separator: "\n")
+                if let value = topLevelString(blockText, key: "approval_policy") {
+                    return (["approval_policy = \(AgentCLIIntegration.jsonString(value))"], [])
+                }
+                if isValidInlineTableStatement(statement.lines) {
+                    return (statement.lines, [])
+                }
+                return ([], [])
+            }
+            if statement.table.isEmpty, let key = statement.key, key.hasPrefix("approval_policy.") {
+                dotted.append(contentsOf: statement.lines)
+            } else if isApprovalPolicyTable(statement.table) {
+                tables.append(contentsOf: statement.lines)
+            }
+        }
+        while let first = tables.first, TOMLLines.pyStrip(first).isEmpty { tables.removeFirst() }
+        while let last = tables.last, TOMLLines.pyStrip(last).isEmpty { tables.removeLast() }
+        return (dotted, tables)
+    }
+
     static func inheritedApprovalsReviewer(from userConfigText: String?) -> String {
         guard let value = topLevelString(userConfigText, key: "approvals_reviewer"),
               !guardianReviewers.contains(TOMLLines.pyStrip(value).lowercased())
@@ -287,18 +375,22 @@ public enum CodexDesktopIntegration {
                 if let key = statement.key, ownedKeys.contains(key) { continue }
                 if statement.lines == [configHeader] { continue }
                 if statement.key == "model_reasoning_effort" {
-                    // A level the local server refuses ("max") fails every
-                    // request: it is dropped, and the default written below.
-                    guard Self.isLocalEffortLine(statement.lines) else { continue }
+                    // Canonicalize "max" -> "xhigh" to match the Responses API
+                    // translator; drop unsupported levels (e.g. "ultra") so the
+                    // default is written below.
+                    guard let normalized = Self.normalizedLocalEffortLines(statement.lines) else {
+                        continue
+                    }
                     hasEffort = true
+                    top.append(contentsOf: normalized)
+                    continue
                 }
                 if statement.key == "approvals_reviewer" { hasApprovalsReviewer = true }
-                if statement.key == "approval_policy" { hasApprovalPolicy = true }
+                if isApprovalPolicyKey(statement.key) { hasApprovalPolicy = true }
                 if statement.key == "sandbox_mode" { hasSandboxMode = true }
                 top.append(contentsOf: statement.lines)
             } else if !isOwnedTable(statement.table) {
-                if statement.table == "approval_policy"
-                    || statement.table.hasPrefix("approval_policy.") {
+                if isApprovalPolicyTable(statement.table) {
                     hasApprovalPolicy = true
                 }
                 tables.append(contentsOf: statement.lines)
@@ -311,8 +403,16 @@ public enum CodexDesktopIntegration {
             let reviewer = inheritedApprovalsReviewer(from: userConfigText)
             owned.append("approvals_reviewer = \(AgentCLIIntegration.jsonString(reviewer))")
         }
-        if !hasApprovalPolicy, let policy = topLevelString(userConfigText, key: "approval_policy") {
-            owned.append("approval_policy = \(AgentCLIIntegration.jsonString(policy))")
+        if !hasApprovalPolicy {
+            let inherited = inheritedApprovalPolicy(from: userConfigText)
+            if !inherited.topLevel.isEmpty {
+                owned.append(contentsOf: inherited.topLevel)
+            }
+            if !inherited.tables.isEmpty {
+                while let last = tables.last, TOMLLines.pyStrip(last).isEmpty { tables.removeLast() }
+                if !tables.isEmpty { tables.append("") }
+                tables.append(contentsOf: inherited.tables)
+            }
         }
         if !hasSandboxMode, let sandbox = topLevelString(userConfigText, key: "sandbox_mode") {
             owned.append("sandbox_mode = \(AgentCLIIntegration.jsonString(sandbox))")
@@ -326,14 +426,25 @@ public enum CodexDesktopIntegration {
         return out.joined(separator: "\n") + "\n"
     }
 
-    /// True when a `model_reasoning_effort = "..."` statement names a level
-    /// the local server takes.
-    static func isLocalEffortLine(_ lines: [String]) -> Bool {
+    /// Canonicalized local `model_reasoning_effort` statement lines: preserves
+    /// supported levels verbatim, maps `"max"` to `"xhigh"` to match the
+    /// Responses translator, and returns `nil` for unsupported levels.
+    static func normalizedLocalEffortLines(_ lines: [String]) -> [String]? {
         guard case .some(.some(.string(let level))) = TOMLLines.topLevelValue(
             lines.joined(separator: "\n"),
             key: "model_reasoning_effort"
-        ) else { return false }
-        return AgentCLIIntegration.codexLocalEfforts.contains(level.lowercased())
+        ) else { return nil }
+        let folded = TOMLLines.pyStrip(level).lowercased()
+        if folded == "max" {
+            return ["model_reasoning_effort = \"xhigh\""]
+        }
+        return AgentCLIIntegration.codexLocalEfforts.contains(folded) ? lines : nil
+    }
+
+    /// True when a `model_reasoning_effort = "..."` statement names a level
+    /// the local server takes (including the `"max"` -> `"xhigh"` alias).
+    static func isLocalEffortLine(_ lines: [String]) -> Bool {
+        normalizedLocalEffortLines(lines) != nil
     }
 
     public static func plan(

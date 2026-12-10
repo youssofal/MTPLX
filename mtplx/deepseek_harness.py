@@ -353,6 +353,7 @@ def _plan(
     return {
         "client": CLIENT_ID,
         "surface": surface,
+        "model_id": model_id,
         "argv": [*launcher, "--patch", overlay_file, *app_args],
         "env": launch_env(api_key=api_key, home=home),
         "unset_env": list(UNSET_ENV),
@@ -594,12 +595,105 @@ def prepare_home(home: str | Path) -> Path:
     return profile
 
 
+def settings_dropping_stale_model(text: str, *, served_model_id: str) -> str | None:
+    """Drop a remembered ``agent-default-model`` block unless it names ``served_model_id``.
+
+    The harness's ``settings.yaml`` outranks MTPLX's overlay default; removing a
+    stale selection from another pack lets the composer start on the served
+    model instead of failing with ``UNKNOWN_MODEL``. Mirrors
+    ``DeepSeekHarnessIntegration.settingsDroppingStaleModel`` in MTPLXAppCore.
+    """
+    if not served_model_id:
+        return None
+    lines = text.split("\n")
+    start = next(
+        (idx for idx, line in enumerate(lines) if line.startswith("agent-default-model:")),
+        None,
+    )
+    if start is None:
+        return None
+    end = start + 1
+    while end < len(lines) and lines[end] and lines[end][0] in (" ", "\t"):
+        end += 1
+    remembered: str | None = None
+    for line in lines[start + 1 : end]:
+        stripped = line.strip()
+        if stripped.startswith("model:"):
+            remembered = stripped[len("model:") :].strip(" \t\"'")
+            break
+    if remembered == served_model_id:
+        return None
+    del lines[start:end]
+    return "\n".join(lines)
+
+
+def drop_stale_model_pick(home: str | Path, *, served_model_id: str | None) -> bool:
+    """Reconcile ``<home>/settings.yaml`` in the plan's actual harness home."""
+    if not served_model_id:
+        return False
+    settings_path = Path(home) / "settings.yaml"
+    try:
+        text = settings_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    updated = settings_dropping_stale_model(text, served_model_id=str(served_model_id))
+    if updated is None:
+        return False
+    tmp_path = settings_path.with_name(f".{settings_path.name}.{os.getpid()}.tmp")
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(updated)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        os.replace(tmp_path, settings_path)
+        os.chmod(settings_path, 0o600)
+        return True
+    except OSError:
+        tmp_path.unlink(missing_ok=True)
+        return False
+
+
+def _plan_served_model_id(plan: Mapping[str, Any]) -> str | None:
+    direct = plan.get("model_id")
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    files = plan.get("files")
+    if isinstance(files, Mapping):
+        for content in files.values():
+            if not isinstance(content, str):
+                continue
+            body = "\n".join(
+                line for line in content.splitlines() if not line.lstrip().startswith("#")
+            )
+            try:
+                rows = json.loads(body)
+            except ValueError:
+                continue
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if (
+                    isinstance(row, Mapping)
+                    and row.get("id") == "agent-default-model"
+                    and isinstance(row.get("config"), Mapping)
+                ):
+                    model = row["config"].get("model")
+                    if isinstance(model, str) and model.strip():
+                        return model.strip()
+    return None
+
+
 def write_files(plan: Mapping[str, Any]) -> None:
     from mtplx.agent_clients import write_plan_files
 
     for folder in plan.get("folders") or ():
         Path(folder).mkdir(parents=True, exist_ok=True, mode=0o700)
-    prepare_home(plan["env"]["DSH_HOME"])
+    home = plan["env"]["DSH_HOME"]
+    prepare_home(home)
+    drop_stale_model_pick(home, served_model_id=_plan_served_model_id(plan))
     write_plan_files(dict(plan))
 
 

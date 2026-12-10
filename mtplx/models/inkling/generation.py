@@ -84,6 +84,65 @@ def _snapshot_dflash2_counter_dict(src: Mapping[str, object] | None) -> dict[str
     return out
 
 
+_DFLASH2_DRAFT_COUNTER_KEYS: tuple[str, ...] = (
+    "native_rounds",
+    "mlx_rounds",
+    "eager_rounds",
+)
+_DFLASH2_VERIFY_COUNTER_KEYS: tuple[str, ...] = (
+    "native_rounds",
+    "w1_native_rounds",
+    "mlx_replay_rounds",
+    "fast_rounds",
+    "reference_rounds",
+)
+
+
+def _empty_dflash2_counter_acc() -> dict[str, object]:
+    return {
+        "native_rounds": 0,
+        "mlx_rounds": 0,
+        "eager_rounds": 0,
+        "w1_native_rounds": 0,
+        "mlx_replay_rounds": 0,
+        "fast_rounds": 0,
+        "reference_rounds": 0,
+        "last_route": "",
+        "last_decline": None,
+        "decline_counts": {},
+    }
+
+
+def _accumulate_dflash2_counter_delta(
+    acc: dict[str, object],
+    before: Mapping[str, object] | None,
+    after: Mapping[str, object] | None,
+    *,
+    counter_keys: tuple[str, ...],
+) -> None:
+    b = before if isinstance(before, Mapping) else {}
+    a = after if isinstance(after, Mapping) else {}
+    step_total = 0
+    for key in counter_keys:
+        diff = max(0, int(a.get(key) or 0) - int(b.get(key) or 0))
+        if diff > 0:
+            acc[key] = int(acc.get(key) or 0) + diff
+            step_total += diff
+    b_dec = b.get("decline_counts") if isinstance(b.get("decline_counts"), Mapping) else {}
+    a_dec = a.get("decline_counts") if isinstance(a.get("decline_counts"), Mapping) else {}
+    acc_dec = acc.setdefault("decline_counts", {})
+    if isinstance(acc_dec, dict):
+        for rk, rv in a_dec.items():
+            diff = max(0, int(rv or 0) - int(b_dec.get(rk, 0) or 0))
+            if diff > 0:
+                k = str(rk)
+                acc_dec[k] = int(acc_dec.get(k, 0) or 0) + diff
+                step_total += diff
+    if step_total > 0:
+        acc["last_route"] = str(a.get("last_route") or "")
+        acc["last_decline"] = a.get("last_decline")
+
+
 def _dflash2_stage_metrics_from_delta(
     draft_before: Mapping[str, object] | None,
     draft_after: Mapping[str, object] | None,
@@ -1207,16 +1266,8 @@ def _stream_body(
     pending = bool(tokens)
     boundary = Boundary(tokens, cache, len(prompt_ids))
     dflash2_drafter = getattr(dflash2, "drafter", None) if use_dflash2 else None
-    dflash2_draft_before = (
-        _snapshot_dflash2_counter_dict(dflash2_drafter.draft_replay_stats())
-        if dflash2_drafter is not None and callable(getattr(dflash2_drafter, "draft_replay_stats", None))
-        else {}
-    )
-    dflash2_verify_before = (
-        _snapshot_dflash2_counter_dict(dflash2_verifier.stats())
-        if use_dflash2 and dflash2_verifier is not None and callable(getattr(dflash2_verifier, "stats", None))
-        else {}
-    )
+    dflash2_draft_acc = _empty_dflash2_counter_acc()
+    dflash2_verify_acc = _empty_dflash2_counter_acc()
     with attention_phase("decode_verify"):
         if use_dflash2:
             while (
@@ -1258,25 +1309,63 @@ def _stream_body(
                     continue
 
                 copied = copy.propose(tokens, remaining, None)
-                out = dflash2.step(
-                    target_verify_fn=lambda tree: dflash2_verifier.verify(
-                        tree, cache, capture_ids=dflash2.capture_ids
-                    ),
-                    embed_fn=rt.model.embed_tokens,
-                    target_unembed=rt.model.unembed,
-                    anchor_id=anchor,
-                    ctx=dflash_ctx,
-                    context_len=len(prompt_ids) + len(tokens),
-                    temperature=target_temperature,
-                    top_p=float(sampler.top_p),
-                    top_k=int(sampler.top_k or 0),
-                    min_p=float(sampler.min_p or 0.0),
-                    copy_ids=copied,
-                    stop_token_ids=stop,
-                    remaining=remaining,
-                    rng=rng,
-                    use_metal=dflash2_metal,
+                step_draft_before = (
+                    _snapshot_dflash2_counter_dict(dflash2_drafter.draft_replay_stats())
+                    if dflash2_drafter is not None
+                    and callable(getattr(dflash2_drafter, "draft_replay_stats", None))
+                    else {}
                 )
+                step_verify_before = (
+                    _snapshot_dflash2_counter_dict(dflash2_verifier.stats())
+                    if dflash2_verifier is not None
+                    and callable(getattr(dflash2_verifier, "stats", None))
+                    else {}
+                )
+                try:
+                    out = dflash2.step(
+                        target_verify_fn=lambda tree: dflash2_verifier.verify(
+                            tree, cache, capture_ids=dflash2.capture_ids
+                        ),
+                        embed_fn=rt.model.embed_tokens,
+                        target_unembed=rt.model.unembed,
+                        anchor_id=anchor,
+                        ctx=dflash_ctx,
+                        context_len=len(prompt_ids) + len(tokens),
+                        temperature=target_temperature,
+                        top_p=float(sampler.top_p),
+                        top_k=int(sampler.top_k or 0),
+                        min_p=float(sampler.min_p or 0.0),
+                        copy_ids=copied,
+                        stop_token_ids=stop,
+                        remaining=remaining,
+                        rng=rng,
+                        use_metal=dflash2_metal,
+                    )
+                finally:
+                    step_draft_after = (
+                        _snapshot_dflash2_counter_dict(dflash2_drafter.draft_replay_stats())
+                        if dflash2_drafter is not None
+                        and callable(getattr(dflash2_drafter, "draft_replay_stats", None))
+                        else {}
+                    )
+                    step_verify_after = (
+                        _snapshot_dflash2_counter_dict(dflash2_verifier.stats())
+                        if dflash2_verifier is not None
+                        and callable(getattr(dflash2_verifier, "stats", None))
+                        else {}
+                    )
+                    _accumulate_dflash2_counter_delta(
+                        dflash2_draft_acc,
+                        step_draft_before,
+                        step_draft_after,
+                        counter_keys=_DFLASH2_DRAFT_COUNTER_KEYS,
+                    )
+                    _accumulate_dflash2_counter_delta(
+                        dflash2_verify_acc,
+                        step_verify_before,
+                        step_verify_after,
+                        counter_keys=_DFLASH2_VERIFY_COUNTER_KEYS,
+                    )
                 if capture_final_state and rt.drafter is not None and out.kept_captures:
                     rt.drafter.observe(out.kept_captures, cache[rt.trunk_entries :])
                 emitted = out.emitted_tokens
@@ -1757,25 +1846,15 @@ def _stream_body(
     dflash2_draft_replay_delta: dict[str, object] = {}
     dflash2_fast_verify_delta: dict[str, object] = {}
     if use_dflash2:
-        dflash2_draft_after = (
-            _snapshot_dflash2_counter_dict(dflash2_drafter.draft_replay_stats())
-            if dflash2_drafter is not None and callable(getattr(dflash2_drafter, "draft_replay_stats", None))
-            else {}
-        )
-        dflash2_verify_after = (
-            _snapshot_dflash2_counter_dict(dflash2_verifier.stats())
-            if dflash2_verifier is not None and callable(getattr(dflash2_verifier, "stats", None))
-            else {}
-        )
         (
             dflash2_stage_kwargs,
             dflash2_draft_replay_delta,
             dflash2_fast_verify_delta,
         ) = _dflash2_stage_metrics_from_delta(
-            dflash2_draft_before,
-            dflash2_draft_after,
-            dflash2_verify_before,
-            dflash2_verify_after,
+            {},
+            dflash2_draft_acc,
+            {},
+            dflash2_verify_acc,
             fallback_rounds=rounds,
         )
     stats = GenerationStats(

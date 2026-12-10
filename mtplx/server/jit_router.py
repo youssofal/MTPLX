@@ -314,6 +314,28 @@ def _allow_swap_enabled(raw_argv: Iterable[str]) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _local_model_supports_vision(model_ref: str | None) -> bool:
+    """True when a cold local model folder carries a servable vision tower.
+
+    Uses the same ``vision_spec_for_model_dir`` probe as ``mtplx/commands/public.py``
+    so cold custom folders outside the official catalog advertise image input
+    consistently before their child server starts.
+    """
+    if not model_ref:
+        return False
+    try:
+        from mtplx.vision import vision_spec_for_model_dir
+
+        candidate = Path(str(model_ref)).expanduser()
+        if candidate.is_dir():
+            return vision_spec_for_model_dir(str(candidate)) is not None
+        from mtplx.hf_loader import resolve_model_path
+
+        return vision_spec_for_model_dir(str(resolve_model_path(str(model_ref)))) is not None
+    except Exception:
+        return False
+
+
 def discover_models(
     *,
     cache_dir: str | None = None,
@@ -1550,21 +1572,29 @@ def make_handler(
                 _same_model_ref(loaded, model) for model in installed_models
             )
             default_assigned = False
-            resolved_meta: dict[str, tuple[str, str, bool | None]] = {}
+            resolved_meta: dict[str, tuple[str, str, bool]] = {}
             for model in installed_models:
                 is_loaded = _same_model_ref(loaded, model)
+                ref_path = Path(str(model.ref)).expanduser()
                 display_name, description, catalog_vision = (
                     resolve_model_catalog_and_display(
                         model_id=model.model_id,
+                        model_path=ref_path if ref_path.is_dir() else None,
                         model_ref=model.ref,
                     )
                 )
                 if is_loaded and child_entry.get("display_name"):
                     display_name = str(child_entry["display_name"])
+                if is_loaded and "supports_vision" in child_entry:
+                    supports_vision = bool(child_entry["supports_vision"])
+                elif catalog_vision is not None:
+                    supports_vision = bool(catalog_vision)
+                else:
+                    supports_vision = _local_model_supports_vision(model.ref)
                 resolved_meta[model.model_id] = (
                     display_name,
                     description,
-                    catalog_vision,
+                    supports_vision,
                 )
                 is_default = is_loaded or (
                     not has_loaded_in_list and not default_assigned
@@ -1581,6 +1611,8 @@ def make_handler(
                     "anthropic_family_tier": "opus",
                     "is_family_default": is_default,
                     "loaded": is_loaded,
+                    "supports_vision": supports_vision,
+                    "modalities": ["text", "image"] if supports_vision else ["text"],
                 }
                 if is_loaded:
                     for field in (
@@ -1611,13 +1643,9 @@ def make_handler(
                         codex_item["priority"] = 0
                         codex_models.append(codex_item)
                         continue
-                    display_name, description, catalog_vision = resolved_meta[
+                    display_name, description, supports_vision = resolved_meta[
                         model.model_id
                     ]
-                    if is_loaded and "supports_vision" in child_entry:
-                        supports_vision = bool(child_entry["supports_vision"])
-                    else:
-                        supports_vision = bool(catalog_vision)
                     context_window = (
                         child_entry.get("context_length") if is_loaded else None
                     )

@@ -465,11 +465,10 @@ public struct RuntimeSetupService: Sendable {
                 )
             } catch {
                 // Homebrew's own output (every outdated package, its repair
-                // advice) goes to the log. The row says what the user now
-                // has: the terminal runs the app's CLI.
-                let message = (error as? LocalizedError)?.errorDescription
-                    ?? error.localizedDescription
-                Self.logger.error("Homebrew CLI upgrade failed: \(message, privacy: .public)")
+                // advice) goes to the log with raw subprocess text marked
+                // private. The row says what the user now has: the terminal
+                // runs the app's CLI.
+                Self.logHomebrewUpgradeFailure(error)
                 shimOverStaleCLI(
                     engineExecutable: engineExecutable,
                     rows: rows,
@@ -690,6 +689,46 @@ public struct RuntimeSetupService: Sendable {
         let environment = processEnvironment
         return {
             try MTPLXRuntimeBootstrapper(environment: environment).upgradeHomebrewRuntime()
+        }
+    }
+
+    static func homebrewUpgradeFailureLogParts(
+        _ error: Error
+    ) -> (publicSummary: String, privateDetail: String?) {
+        switch error {
+        case let bootstrapError as MTPLXRuntimeBootstrapperError:
+            switch bootstrapError {
+            case .commandFailed(let command, let exitCode, let output):
+                let detail = output.trimmingCharacters(in: .whitespacesAndNewlines)
+                return ("\(command) exited \(exitCode)", detail.isEmpty ? nil : detail)
+            case .runtimeStillMissing(let output):
+                let detail = output.trimmingCharacters(in: .whitespacesAndNewlines)
+                return ("runtimeStillMissing", detail.isEmpty ? nil : detail)
+            case .homebrewNotFound:
+                return ("homebrewNotFound", nil)
+            case .pythonNotFound:
+                return ("pythonNotFound", nil)
+            case .bundledRuntimeUnusable(let detail):
+                let trimmed = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+                return ("bundledRuntimeUnusable", trimmed.isEmpty ? nil : trimmed)
+            }
+        default:
+            let message = ((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return ("unexpectedError", message.isEmpty ? nil : message)
+        }
+    }
+
+    static func logHomebrewUpgradeFailure(_ error: Error) {
+        let parts = homebrewUpgradeFailureLogParts(error)
+        if let detail = parts.privateDetail {
+            Self.logger.error(
+                "Homebrew CLI upgrade failed: \(parts.publicSummary, privacy: .public): \(detail, privacy: .private)"
+            )
+        } else {
+            Self.logger.error(
+                "Homebrew CLI upgrade failed: \(parts.publicSummary, privacy: .public)"
+            )
         }
     }
 

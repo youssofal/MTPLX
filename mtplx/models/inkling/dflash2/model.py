@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+import logging
 import os
 from pathlib import Path
 import time
 from typing import Any, Callable
 import weakref
+
+_LOG = logging.getLogger(__name__)
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -2079,6 +2082,23 @@ class DFlash2Drafter(nn.Module):
         cap = int(ctxs[0].capacity)
         if any(int(c.capacity) != cap for c in ctxs):
             raise ValueError("All batched ContextKv instances must share the same ring capacity")
+
+        object.__setattr__(
+            self,
+            "_draft_replay_eager_rounds",
+            int(getattr(self, "_draft_replay_eager_rounds", 0)) + 1,
+        )
+        object.__setattr__(self, "_draft_replay_last_route", f"draft_batch_eager_b{bsz}")
+        object.__setattr__(self, "_draft_replay_last_decline", "batch_multi_slot_eager")
+        self._record_draft_decline("batch_multi_slot_eager")
+        if not bool(getattr(self, "_warned_batch_multi_slot_eager", False)):
+            object.__setattr__(self, "_warned_batch_multi_slot_eager", True)
+            _LOG.warning(
+                "Inkling DFlash2 multi-slot batch drafting (bsz=%d) running eager MLX path "
+                "(decline=%s); native replay serves singleton bsz=1 rounds only.",
+                bsz,
+                "dflash2_draft_batch_multi_slot_eager",
+            )
 
         block_ids = mx.array(
             [[aid] + [self.mask_token_id] * (bs - 1) for aid in anc_list], dtype=mx.int32

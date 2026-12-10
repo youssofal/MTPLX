@@ -392,19 +392,74 @@ def test_codex_desktop_disables_guardian_and_inherits_user_permissions(tmp_path)
     assert parsed_granular["sandbox_mode"] == "workspace-write"
     assert parsed_granular["approvals_reviewer"] == "user"
 
-    # Scoped table keys or inline tables in user_codex_config are ignored safely.
-    scoped = ac.codex_desktop_config_text(
+    # Top-level granular inline-table and [approval_policy.*] policies are preserved
+    # alongside sandbox_mode, while scoped [profiles.*] keys stay ignored.
+    inline_granular_cfg = (
+        "approval_policy = { granular = { rules = true } }\n"
+        'sandbox_mode = "workspace-write"\n'
+        '[profiles.fast]\nsandbox_mode = "danger-full-access"\n'
+    )
+    inline_inherited = ac.codex_desktop_config_text(
         None,
         base_url=BASE,
         model_id=MODEL,
         context_window=65536,
         api_key=None,
-        user_codex_config=(
-            "approval_policy = { granular = { rules = true } }\n"
-            '[profiles.fast]\nsandbox_mode = "danger-full-access"\n'
-        ),
+        user_codex_config=inline_granular_cfg,
     )
-    parsed_scoped = tomllib.loads(scoped)
+    parsed_inline = tomllib.loads(inline_inherited)
+    assert parsed_inline["approvals_reviewer"] == "user"
+    assert parsed_inline["approval_policy"] == {"granular": {"rules": True}}
+    assert parsed_inline["sandbox_mode"] == "workspace-write"
+    assert ac.codex_desktop_config_text(
+        inline_inherited,
+        base_url=BASE,
+        model_id=MODEL,
+        context_window=65536,
+        api_key=None,
+        user_codex_config=inline_granular_cfg,
+    ) == inline_inherited
+
+    table_granular_cfg = (
+        'sandbox_mode = "workspace-write"\n\n'
+        "[approval_policy.granular]\n"
+        "rules = true\n"
+        "sandbox_approval = false\n\n"
+        '[profiles.fast]\napproval_policy = "never"\nsandbox_mode = "danger-full-access"\n'
+    )
+    table_inherited = ac.codex_desktop_config_text(
+        None,
+        base_url=BASE,
+        model_id=MODEL,
+        context_window=65536,
+        api_key=None,
+        user_codex_config=table_granular_cfg,
+    )
+    parsed_table = tomllib.loads(table_inherited)
+    assert parsed_table["approvals_reviewer"] == "user"
+    assert parsed_table["sandbox_mode"] == "workspace-write"
+    assert parsed_table["approval_policy"] == {
+        "granular": {"rules": True, "sandbox_approval": False}
+    }
+    assert ac.codex_desktop_config_text(
+        table_inherited,
+        base_url=BASE,
+        model_id=MODEL,
+        context_window=65536,
+        api_key=None,
+        user_codex_config=table_granular_cfg,
+    ) == table_inherited
+
+    # Scoped [profiles.*] keys without a top-level setting are still ignored.
+    scoped_only = ac.codex_desktop_config_text(
+        None,
+        base_url=BASE,
+        model_id=MODEL,
+        context_window=65536,
+        api_key=None,
+        user_codex_config='[profiles.fast]\napproval_policy = "never"\nsandbox_mode = "danger-full-access"\n',
+    )
+    parsed_scoped = tomllib.loads(scoped_only)
     assert parsed_scoped["approvals_reviewer"] == "user"
     assert "approval_policy" not in parsed_scoped
     assert "sandbox_mode" not in parsed_scoped

@@ -7309,14 +7309,17 @@ def _maybe_auto_fetch_optional_drafter(
                 "attempted": False,
                 "skipped_reason": "hardware_ineligible",
             }
-    # One quick hub round trip before the transfer: an offline or firewalled
-    # Mac starts immediately instead of walking the full 8-retry download ladder.
+    # One quick, bounded hub round trip before the transfer: an offline,
+    # firewalled, or hung-proxy Mac falls back to native MTP within <=5s
+    # instead of stalling boot or walking the 8-retry download ladder.
     try:
         from mtplx.hf_loader import _query_repo_snapshot, use_system_trust_store
 
         use_system_trust_store()
         hub_sha, _ = _query_repo_snapshot(
-            str(status.get("repo_id") or ""), revision=status.get("revision")
+            str(status.get("repo_id") or ""),
+            revision=status.get("revision"),
+            timeout=5.0,
         )
     except Exception:
         hub_sha = None

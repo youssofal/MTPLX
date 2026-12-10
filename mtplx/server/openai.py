@@ -10577,6 +10577,7 @@ _MTPLX_TOOL_RESULT_CONTINUATION_TAG_RE = re.compile(
     r"</?\s*mtplx_tool_result_continuation\s*>\s*",
     re.IGNORECASE,
 )
+_OPENAI_BRIDGE_MODE = "structured_tool_bridge"
 _OPENAI_BRIDGE_POLICY_VERSION = (
     "omlx_style:preserve_history:parse_at_completion:tool_digest:v4"
 )
@@ -20653,7 +20654,11 @@ def _request_log_path(state: "ServerState") -> str | None:
         return None
 
 
-_REQUEST_LOG_CONTENT_KEYS = ("request_last_user_preview",)
+_REQUEST_LOG_CONTENT_KEYS = (
+    "request_last_user_preview",
+    "stop_sequence_matched",
+    "matched_stop",
+)
 
 
 def _request_log_content_opt_in() -> bool:
@@ -20664,10 +20669,11 @@ def _request_log_content_opt_in() -> bool:
 def _redact_request_log_record(record: dict[str, Any]) -> dict[str, Any]:
     """Keep the durable JSONL's "no prompt or completion content" promise (#326).
 
-    Literal prompt text stays on the in-RAM surfaces (dashboard ring, trace
-    labels); the durable line carries a short non-reversible digest under the
-    same key so forensics can still correlate turns. MTPLX_REQUEST_LOG_CONTENT=1
-    opts back into literal previews for local debugging.
+    Literal prompt text and matched stop strings stay on the in-RAM surfaces
+    (dashboard ring, trace labels, HTTP responses); the durable line carries a
+    short non-reversible digest under the same key so forensics can still
+    correlate turns. MTPLX_REQUEST_LOG_CONTENT=1 opts back into literal values
+    for local debugging.
     """
     if _request_log_content_opt_in():
         return record
@@ -23924,7 +23930,7 @@ def _mtplx_app_capabilities() -> dict[str, Any]:
             "runtime_receipt_c6": True,
         },
         "openai_bridge": {
-            "mode": "omlx_style",
+            "mode": _OPENAI_BRIDGE_MODE,
             "preserve_reasoning_content": True,
             "preserve_tool_results": True,
             "parse_order": ["native", "qwen_xml", "namespaced", "bracket"],
@@ -31492,6 +31498,16 @@ class _DashboardDecodeProgress:
             payload=self._frame,
             completion_tokens=self.completion_tokens,
         )
+
+    def token_span_times(self) -> tuple[float, ...]:
+        """First and latest observed token timestamps (perf_counter) for decode timing."""
+        started = self.decode_started_s
+        latest = self._frame_s
+        if started is None:
+            return ()
+        if latest > started:
+            return (started, latest)
+        return (started,)
 
     def _frame(self) -> dict[str, Any]:
         payload = _stream_progress_payload(
@@ -42350,17 +42366,27 @@ def _record_synthesized_completion_if_unrecorded(
     envelope.setdefault("request_elapsed_s", elapsed_s)
     envelope.setdefault("server_elapsed_s", elapsed_s)
     envelope.setdefault("server_attempts", int(stats.get("server_attempts") or 1))
+    end_to_end_tok_s = completion_tokens / elapsed_s if elapsed_s > 0.0 else 0.0
+    envelope.setdefault("request_tok_s", end_to_end_tok_s)
+    envelope.setdefault("tok_s", end_to_end_tok_s)
     if token_times:
         if "ttft_s" not in envelope:
             envelope["ttft_s"] = max(0.0, float(token_times[0]) - stream_started_s)
-        if "decode_tok_s" not in envelope and len(token_times) >= 2:
+        if envelope.get("decode_tok_s") is None and len(token_times) >= 2:
             span_s = float(token_times[-1]) - float(token_times[0])
             if span_s > 0.0 and completion_tokens > 1:
                 envelope["decode_tok_s"] = (completion_tokens - 1) / span_s
-    if "decode_tok_s" not in envelope:
-        envelope["decode_tok_s"] = (
-            completion_tokens / elapsed_s if elapsed_s > 0.0 else 0.0
-        )
+                envelope.setdefault("decode_elapsed_s", span_s)
+    if envelope.get("decode_tok_s") is None:
+        measured_decode_s = stats.get("decode_elapsed_s")
+        if (
+            isinstance(measured_decode_s, (int, float))
+            and not isinstance(measured_decode_s, bool)
+            and float(measured_decode_s) > 0.0
+            and completion_tokens > 0
+        ):
+            envelope["decode_tok_s"] = completion_tokens / float(measured_decode_s)
+    envelope.setdefault("decode_tok_s", None)
     recorded = _record_request_metrics(state, envelope)
     if recorded is not False:
         if not bool(envelope.get("warmup")):
@@ -60034,7 +60060,7 @@ def create_app(state: ServerState) -> FastAPI:
                                     remember_stream_delta(delta)
                                     yield mark_sse_sent(delta_payload_chunk(delta))
                             stats = generated.setdefault("stats", {})
-                            stats["openai_bridge_mode"] = "omlx_style"
+                            stats["openai_bridge_mode"] = _OPENAI_BRIDGE_MODE
                             stats["legacy_bridge_used"] = False
                             stats["hidden_generation_repair_used"] = False
                             stats["early_tool_cancel_used"] = bool(
@@ -60656,7 +60682,7 @@ def create_app(state: ServerState) -> FastAPI:
                                         "stop_sequence_matched": (
                                             stop_monitor.matched_stop
                                         ),
-                                        "openai_bridge_mode": "omlx_style",
+                                        "openai_bridge_mode": _OPENAI_BRIDGE_MODE,
                                         "legacy_bridge_used": False,
                                         "hidden_generation_repair_used": False,
                                         "early_tool_cancel_used": False,
@@ -60708,7 +60734,7 @@ def create_app(state: ServerState) -> FastAPI:
                                         ),
                                         "raw_tool_markup_suppressed": True,
                                         "early_tool_cancel_used": True,
-                                        "openai_bridge_mode": "omlx_style",
+                                        "openai_bridge_mode": _OPENAI_BRIDGE_MODE,
                                         "legacy_bridge_used": False,
                                         "hidden_generation_repair_used": False,
                                     },
@@ -61016,7 +61042,7 @@ def create_app(state: ServerState) -> FastAPI:
                     "first_visible_kind": (
                         "text" if nonstream_stop_monitor.emitted_text else None
                     ),
-                    "openai_bridge_mode": "omlx_style",
+                    "openai_bridge_mode": _OPENAI_BRIDGE_MODE,
                     "legacy_bridge_used": False,
                     "hidden_generation_repair_used": False,
                     "early_tool_cancel_used": False,
@@ -61033,6 +61059,7 @@ def create_app(state: ServerState) -> FastAPI:
                 prompt_tokens=len(prompt_ids),
                 stream_started_s=nonstream_started_s,
                 request_observability=request_observability,
+                token_times=nonstream_progress.token_span_times(),
                 mode="nonstream",
             )
             _merge_final_bridge_stats_into_latest_metrics(
@@ -61115,7 +61142,7 @@ def create_app(state: ServerState) -> FastAPI:
             _flight(state).sweep(response_id)
             state.dashboard.progress_events.forget(response_id)
         generated.setdefault("stats", {})
-        generated["stats"]["openai_bridge_mode"] = "omlx_style"
+        generated["stats"]["openai_bridge_mode"] = _OPENAI_BRIDGE_MODE
         generated["stats"]["legacy_bridge_used"] = False
         generated["stats"]["hidden_generation_repair_used"] = False
         generated["stats"]["early_tool_cancel_used"] = False
@@ -62177,6 +62204,7 @@ def create_app(state: ServerState) -> FastAPI:
                             prompt_tokens=len(prompt_ids),
                             stream_started_s=stream_started_s,
                             request_observability=request_observability,
+                            token_times=stream_progress.token_span_times(),
                             mode="stream",
                         )
                     state.dashboard.in_flight.deregister(response_id)
@@ -62357,6 +62385,7 @@ def create_app(state: ServerState) -> FastAPI:
                 prompt_tokens=len(prompt_ids),
                 stream_started_s=nonstream_started_s,
                 request_observability=request_observability,
+                token_times=nonstream_progress.token_span_times(),
                 mode="nonstream",
             )
         except _StreamCancelled as exc:

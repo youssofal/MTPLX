@@ -14,10 +14,13 @@ from collections import Counter
 from concurrent.futures import Future
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+import logging
 import os
 from threading import Condition, Event
 import time
 from typing import Any, Callable, Sequence
+
+_LOG = logging.getLogger(__name__)
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -272,6 +275,7 @@ class _BatchSlot:
         self.dflash2_draft_total: int = 0
         self.dflash2_verify_native: int = 0
         self.dflash2_verify_total: int = 0
+        self.dflash2_decline_counters: dict[str, int] = {}
 
     @property
     def remaining(self) -> int:
@@ -495,17 +499,37 @@ class _BatchSlot:
                 verify_total_rounds=vt,
                 require_draft=True,
             )
+            declines = dict(sorted(self.dflash2_decline_counters.items()))
+            top_decline = max(declines, key=lambda k: declines[k]) if declines else None
+            draft_pct = round(dp, 4) if dp is not None else None
+            verify_pct = round(vp, 4) if vp is not None else None
+            overall_pct = round(op, 4) if op is not None else None
             dflash2_batch_stage = {
                 "executed_speculation_mode": "block-drafter",
                 "total_rounds": vt,
                 "native_rounds": min(dn, vn) if (dt > 0 and vt > 0) else 0,
-                "native_round_pct": round(op, 4) if op is not None else None,
+                "native_round_pct": overall_pct,
                 "draft_native_rounds": dn,
                 "draft_total_rounds": dt,
-                "draft_native_pct": round(dp, 4) if dp is not None else None,
+                "draft_native_pct": draft_pct,
                 "verify_native_rounds": vn,
                 "verify_total_rounds": vt,
-                "verify_native_pct": round(vp, 4) if vp is not None else None,
+                "verify_native_pct": verify_pct,
+                "decline_counters": declines,
+                "round_decline_counters": dict(declines),
+                "top_decline_reason": top_decline,
+                "v3_runtime_receipt": {
+                    "executed_speculation_mode": "block-drafter",
+                    "draft_native_rounds": dn,
+                    "draft_total_rounds": dt,
+                    "draft_native_pct": draft_pct,
+                    "verify_native_rounds": vn,
+                    "verify_total_rounds": vt,
+                    "verify_native_pct": verify_pct,
+                    "native_round_pct": overall_pct,
+                    "decline_counters": dict(declines),
+                    "top_decline_reason": top_decline,
+                },
                 "inkling_draft_sampling": {"drafter": "dflash2"},
             }
         stats = GenerationStats(
@@ -1608,6 +1632,32 @@ def _draft_lattices_batch(
         except (TypeError, NotImplementedError):
             pass
 
+    if B >= 2:
+        try:
+            object.__setattr__(
+                drafter,
+                "_draft_replay_eager_rounds",
+                int(getattr(drafter, "_draft_replay_eager_rounds", 0)) + 1,
+            )
+            object.__setattr__(drafter, "_draft_replay_last_route", f"draft_batch_eager_b{B}")
+            object.__setattr__(drafter, "_draft_replay_last_decline", "batch_multi_slot_eager")
+        except (AttributeError, TypeError):
+            pass
+        record_decline = getattr(drafter, "_record_draft_decline", None)
+        if callable(record_decline):
+            record_decline("batch_multi_slot_eager")
+        if not bool(getattr(drafter, "_warned_batch_multi_slot_eager", False)):
+            try:
+                object.__setattr__(drafter, "_warned_batch_multi_slot_eager", True)
+            except (AttributeError, TypeError):
+                pass
+            _LOG.warning(
+                "Inkling DFlash2 multi-slot batch drafting (bsz=%d) running eager MLX path "
+                "(decline=%s); native replay serves singleton bsz=1 rounds only.",
+                B,
+                "dflash2_draft_batch_multi_slot_eager",
+            )
+
     bs = int(drafter.cfg.block_size)
     m_full = max(1, bs - 1)
     m_used = m_full if max_positions is None else max(1, min(m_full, int(max_positions)))
@@ -1896,13 +1946,19 @@ def _step_batch_dflash2_round(
     trees: list[DraftTree] = []
     copy_spliced: list[bool] = [False] * B
     drafter_obj = getattr(dflash2, "drafter", None)
-    draft_native_before = (
-        int(drafter_obj.draft_replay_stats().get("native_rounds", 0))
+    draft_stats_before = (
+        drafter_obj.draft_replay_stats()
         if drafter_obj is not None and callable(getattr(drafter_obj, "draft_replay_stats", None))
-        else 0
+        else {}
+    )
+    draft_native_before = int(draft_stats_before.get("native_rounds", 0) or 0)
+    raw_declines_before = draft_stats_before.get("decline_counts")
+    draft_declines_before = (
+        dict(raw_declines_before) if isinstance(raw_declines_before, dict) else {}
     )
     round_draft_ran = False
     round_draft_native = False
+    round_draft_declines: dict[str, int] = {}
     if w_round <= 1:
         trees = [_make_root_only_tree(a) for a in anchors]
     else:
@@ -1917,8 +1973,41 @@ def _step_batch_dflash2_round(
             use_metal=use_metal,
         )
         if drafter_obj is not None and callable(getattr(drafter_obj, "draft_replay_stats", None)):
+            draft_stats_after = drafter_obj.draft_replay_stats()
             round_draft_native = (
-                int(drafter_obj.draft_replay_stats().get("native_rounds", 0)) > draft_native_before
+                int(draft_stats_after.get("native_rounds", 0) or 0) > draft_native_before
+            )
+            raw_declines_after = draft_stats_after.get("decline_counts")
+            if isinstance(raw_declines_after, dict):
+                for rk, rv in raw_declines_after.items():
+                    diff = max(0, int(rv or 0) - int(draft_declines_before.get(rk, 0) or 0))
+                    if diff > 0:
+                        k = str(rk)
+                        round_draft_declines[k] = round_draft_declines.get(k, 0) + diff
+        if not round_draft_native and not round_draft_declines:
+            fallback_reason = "batch_multi_slot_eager" if B >= 2 else "non_native"
+            fallback_key = f"dflash2_draft_{fallback_reason}"
+            round_draft_declines[fallback_key] = round_draft_declines.get(fallback_key, 0) + 1
+            record_decline = getattr(drafter_obj, "_record_draft_decline", None)
+            if callable(record_decline):
+                record_decline(fallback_reason)
+        if (
+            B >= 2
+            and not round_draft_native
+            and not bool(getattr(drafter_obj, "_warned_batch_multi_slot_eager", False))
+            and not bool(getattr(rt, "_warned_batch_multi_slot_eager", False))
+        ):
+            for target_obj in (drafter_obj, rt):
+                if target_obj is not None:
+                    try:
+                        object.__setattr__(target_obj, "_warned_batch_multi_slot_eager", True)
+                    except (AttributeError, TypeError):
+                        pass
+            _LOG.warning(
+                "Inkling DFlash2 multi-slot batch drafting (bsz=%d) running eager MLX path "
+                "(decline=%s); native replay serves singleton bsz=1 rounds only.",
+                B,
+                "dflash2_draft_batch_multi_slot_eager",
             )
         max_children = int(getattr(dflash2, "max_children", 4))
         for b, slot in enumerate(active):
@@ -1968,7 +2057,12 @@ def _step_batch_dflash2_round(
         getattr(dflash2, "capture_ids", ()) or getattr(rt.model, "capture_ids", ())
     )
     btv_site = getattr(rt.model, "_mtplx_inkling_batch_tree_verify_site", None)
-    verify_native_before = int((getattr(btv_site, "counters", None) or {}).get("native", 0))
+    btv_counters_before = getattr(btv_site, "counters", None) or {}
+    verify_native_before = int(btv_counters_before.get("native", 0) or 0)
+    raw_btv_fb_before = btv_counters_before.get("fallback")
+    verify_fallback_before = (
+        dict(raw_btv_fb_before) if isinstance(raw_btv_fb_before, dict) else {}
+    )
     logits, features, pending = batch_tree_verify_step(
         rt.model,
         trees,
@@ -1976,9 +2070,30 @@ def _step_batch_dflash2_round(
         capture_ids=capture_ids,
     )
     btv_site_after = getattr(rt.model, "_mtplx_inkling_batch_tree_verify_site", None)
+    btv_counters_after = getattr(btv_site_after, "counters", None) or {}
     round_verify_native = (
-        int((getattr(btv_site_after, "counters", None) or {}).get("native", 0)) > verify_native_before
+        int(btv_counters_after.get("native", 0) or 0) > verify_native_before
     )
+    round_verify_declines: dict[str, int] = {}
+    if not round_verify_native:
+        raw_btv_fb_after = btv_counters_after.get("fallback")
+        if isinstance(raw_btv_fb_after, dict):
+            for rk, rv in raw_btv_fb_after.items():
+                diff = max(0, int(rv or 0) - int(verify_fallback_before.get(rk, 0) or 0))
+                if diff > 0:
+                    norm_k = str(rk).strip().lower().replace(" ", "_")
+                    if not norm_k.startswith("dflash2_verify_"):
+                        norm_k = f"dflash2_verify_{norm_k}"
+                    round_verify_declines[norm_k] = round_verify_declines.get(norm_k, 0) + diff
+        if not round_verify_declines:
+            raw_reason = getattr(btv_site_after, "last_decline", None)
+            if raw_reason:
+                norm_k = str(raw_reason).strip().lower().replace(" ", "_")
+                if not norm_k.startswith("dflash2_verify_"):
+                    norm_k = f"dflash2_verify_{norm_k}"
+                round_verify_declines[norm_k] = 1
+            else:
+                round_verify_declines["dflash2_verify_non_native"] = 1
     V = int(logits.shape[-1])
 
     # 3. 100% mathematically lossless per-slot tree verification.
@@ -2135,9 +2250,18 @@ def _step_batch_dflash2_round(
             slot.dflash2_draft_total += 1
             if round_draft_native:
                 slot.dflash2_draft_native += 1
+            for dk, dv in round_draft_declines.items():
+                slot.dflash2_decline_counters[dk] = (
+                    slot.dflash2_decline_counters.get(dk, 0) + dv
+                )
         slot.dflash2_verify_total += 1
         if round_verify_native:
             slot.dflash2_verify_native += 1
+        else:
+            for vk, vv in round_verify_declines.items():
+                slot.dflash2_decline_counters[vk] = (
+                    slot.dflash2_decline_counters.get(vk, 0) + vv
+                )
         proposed_b = max(0, trees[b].width - 1)
         slot.drafted += proposed_b
         slot.accepted += accepted_by_row[b]

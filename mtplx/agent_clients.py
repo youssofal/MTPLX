@@ -386,7 +386,11 @@ def open_in_terminal(
     for folder in plan.get("folders") or ():
         Path(folder).mkdir(parents=True, exist_ok=True, mode=0o700)
     if plan["client"] == deepseek_harness.CLIENT_ID:
-        deepseek_harness.prepare_home(plan["env"]["DSH_HOME"])
+        home = plan["env"]["DSH_HOME"]
+        deepseek_harness.prepare_home(home)
+        deepseek_harness.drop_stale_model_pick(
+            home, served_model_id=deepseek_harness._plan_served_model_id(plan)
+        )
     write_plan_files(plan)
     directory = handoff_dir_override or handoff_dir()
     directory.mkdir(parents=True, exist_ok=True)
@@ -544,6 +548,66 @@ def _top_level_string(text: str | None, key: str) -> str | None:
     return None
 
 
+def _is_approval_policy_key(key: str | None) -> bool:
+    return key == "approval_policy" or (
+        key is not None and key.startswith("approval_policy.")
+    )
+
+
+def _is_approval_policy_table(table: str | None) -> bool:
+    return table == "approval_policy" or str(table or "").startswith("approval_policy.")
+
+
+def _inherited_approval_policy(
+    user_codex_config: str | None,
+) -> tuple[list[str], list[str]]:
+    """Extract top-level ``approval_policy`` from ``user_codex_config``.
+
+    Returns ``(top_level_lines, table_lines)``. Preserves string scalars
+    (``approval_policy = "never"``), top-level inline tables
+    (``approval_policy = { granular = { rules = true } }``), top-level dotted
+    keys (``approval_policy.granular.rules = true``), and table sections
+    (``[approval_policy]`` / ``[approval_policy.granular]``).
+    """
+
+    if not user_codex_config:
+        return [], []
+    dotted_blocks: list[str] = []
+    table_blocks: list[str] = []
+    for table, key, block in toml_lines.statements(user_codex_config):
+        if table == "" and key == "approval_policy":
+            try:
+                parsed = tomllib.loads("\n".join(block))
+            except tomllib.TOMLDecodeError:
+                return [], []
+            value = parsed.get("approval_policy")
+            if isinstance(value, str) and value.strip():
+                return [f"approval_policy = {json.dumps(value)}"], []
+            if isinstance(value, dict) and value:
+                return list(block), []
+            return [], []
+        if table == "" and key is not None and key.startswith("approval_policy."):
+            dotted_blocks.extend(block)
+        elif _is_approval_policy_table(table):
+            table_blocks.extend(block)
+    while table_blocks and not table_blocks[0].strip():
+        table_blocks.pop(0)
+    while table_blocks and not table_blocks[-1].strip():
+        table_blocks.pop()
+    if dotted_blocks or table_blocks:
+        combined = [*dotted_blocks, *([""] if dotted_blocks and table_blocks else []), *table_blocks]
+        try:
+            parsed = tomllib.loads("\n".join(combined))
+        except tomllib.TOMLDecodeError:
+            return [], []
+        value = parsed.get("approval_policy")
+        if not isinstance(value, dict):
+            return [], []
+        if dotted_blocks and not table_blocks and not value:
+            return [], []
+    return dotted_blocks, table_blocks
+
+
 def _inherited_approvals_reviewer(user_codex_config: str | None) -> str:
     value = _top_level_string(user_codex_config, "approvals_reviewer")
     if value is None or value.strip().lower() in CODEX_DESKTOP_GUARDIAN_REVIEWERS:
@@ -607,11 +671,11 @@ def codex_desktop_config_text(
                 continue
             has_effort = has_effort or key == "model_reasoning_effort"
             has_approvals_reviewer = has_approvals_reviewer or key == "approvals_reviewer"
-            has_approval_policy = has_approval_policy or key == "approval_policy"
+            has_approval_policy = has_approval_policy or _is_approval_policy_key(key)
             has_sandbox_mode = has_sandbox_mode or key == "sandbox_mode"
             top.extend(block)
         elif not _is_owned_table(table):
-            if table == "approval_policy" or table.startswith("approval_policy."):
+            if _is_approval_policy_table(table):
                 has_approval_policy = True
             tables.extend(block)
     if not has_effort:
@@ -620,9 +684,15 @@ def codex_desktop_config_text(
         reviewer = _inherited_approvals_reviewer(user_codex_config)
         owned.append(f"approvals_reviewer = {json.dumps(reviewer)}")
     if not has_approval_policy:
-        policy = _top_level_string(user_codex_config, "approval_policy")
-        if policy is not None:
-            owned.append(f"approval_policy = {json.dumps(policy)}")
+        policy_top, policy_tables = _inherited_approval_policy(user_codex_config)
+        if policy_top:
+            owned.extend(policy_top)
+        if policy_tables:
+            while tables and not tables[-1].strip():
+                tables.pop()
+            if tables:
+                tables.append("")
+            tables.extend(policy_tables)
     if not has_sandbox_mode:
         sandbox = _top_level_string(user_codex_config, "sandbox_mode")
         if sandbox is not None:
