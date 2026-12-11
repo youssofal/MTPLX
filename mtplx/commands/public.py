@@ -11876,9 +11876,50 @@ def _serve_should_onboard(args: Any) -> bool:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         return False
     cli_flags = getattr(args, "_cli_flags", set()) or set()
-    if {"model", "model-id", "profile", "max", "fan-mode", "overdrive"} & set(cli_flags):
+    if {
+        "model",
+        "model-id",
+        "profile",
+        "max",
+        "fan-mode",
+        "overdrive",
+        "embedding-model",
+        "reranker-model",
+        "no-chat-model",
+    } & set(cli_flags):
         return False
     return True
+
+
+def _serve_is_retrieval_only(args: Any) -> bool:
+    """Whether ``mtplx serve`` should start with retrieval models only (no chat model).
+
+    Issue #735: passing ``--embedding-model`` or ``--reranker-model`` to
+    ``mtplx serve`` without ``--model`` / ``--model-id`` (or passing
+    ``--no-chat-model`` explicitly) starts the server without loading a chat
+    model. Normal ``mtplx serve`` / ``mtplx serve --model ...`` and
+    ``mtplx start`` remain unchanged.
+    """
+    if bool(getattr(args, "no_chat_model", False)):
+        return True
+    if getattr(args, "command", None) != "serve":
+        return False
+    has_retrieval = bool(
+        getattr(args, "embedding_model", None) or getattr(args, "reranker_model", None)
+    )
+    if not has_retrieval:
+        return False
+    cli_flags = set(getattr(args, "_cli_flags", ()) or ())
+    has_explicit_chat = bool(
+        {"model", "model-id"} & cli_flags
+        or getattr(args, "_model_explicit", False)
+    )
+    if has_explicit_chat:
+        return False
+    has_cli_retrieval = bool({"embedding-model", "reranker-model"} & cli_flags)
+    if has_cli_retrieval:
+        return True
+    return not str(getattr(args, "model", "") or "").strip()
 
 
 def _model_ref_from_public_model_id(model_id: str | None) -> str | None:
@@ -12591,6 +12632,183 @@ def _cmd_serve_public_impl(args: Any) -> int:
 
         return run_jit_router(args, list(getattr(args, "_raw_argv", None) or []))
     cli_flags = getattr(args, "_cli_flags", set()) or set()
+    if _serve_is_retrieval_only(args):
+        has_explicit_chat = bool(
+            {"model", "model-id"} & cli_flags
+            or getattr(args, "_model_explicit", False)
+        )
+        if bool(getattr(args, "no_chat_model", False)) and has_explicit_chat:
+            _emit_serve_error(
+                "invalid_options",
+                "--no-chat-model cannot be combined with --model or --model-id",
+            )
+            return 2
+        embed_refs = [
+            str(ref)
+            for ref in (getattr(args, "embedding_model", None) or [])
+            if str(ref).strip()
+        ]
+        rerank_refs = [
+            str(ref)
+            for ref in (getattr(args, "reranker_model", None) or [])
+            if str(ref).strip()
+        ]
+        if not embed_refs and not rerank_refs:
+            _emit_serve_error(
+                "invalid_options",
+                "--no-chat-model requires at least one --embedding-model or --reranker-model",
+                hints=(
+                    "try: mtplx serve --embedding-model <repo-or-path>",
+                    "try: mtplx serve --reranker-model <repo-or-path>",
+                ),
+            )
+            return 2
+        if not dry_run and _port_is_busy(
+            str(getattr(args, "host", "127.0.0.1")), int(getattr(args, "port", 8000))
+        ):
+            busy_host = str(getattr(args, "host", "127.0.0.1"))
+            busy_port = int(getattr(args, "port", 8000))
+            _emit_serve_error(
+                "port_in_use",
+                f"port {busy_port} is already in use",
+                extra={"host": busy_host, "port": busy_port},
+                hints=(f"try: mtplx serve --port {busy_port + 1}",),
+            )
+            return 2
+        retrieval_exit = _validate_retrieval_models(args)
+        if retrieval_exit is not None:
+            return retrieval_exit
+        cmd = [
+            sys.executable,
+            "-P",
+            "-m",
+            "mtplx.server.openai",
+            "--no-chat-model",
+            "--host",
+            args.host,
+            "--port",
+            str(args.port),
+            "--rate-limit",
+            str(getattr(args, "rate_limit", 0)),
+            "--fan-mode",
+            fan_mode,
+        ]
+        for ref in embed_refs:
+            cmd.extend(["--embedding-model", ref])
+        for ref in rerank_refs:
+            cmd.extend(["--reranker-model", ref])
+        cfg_obj = getattr(args, "mtplx_config", None)
+        for flag, attr, cli_flag in (
+            ("--retrieval-max-resident", "retrieval_max_resident", "retrieval-max-resident"),
+            ("--retrieval-max-tokens", "retrieval_max_tokens", "retrieval-max-tokens"),
+            ("--retrieval-idle-timeout", "retrieval_idle_timeout", "retrieval-idle-timeout"),
+        ):
+            value = getattr(args, attr, None)
+            if value is None:
+                continue
+            cfg_explicit = (
+                getattr(cfg_obj, attr, None) is not None if cfg_obj is not None else False
+            )
+            if value or cli_flag in cli_flags or cfg_explicit:
+                cmd.extend([flag, str(value)])
+        if bool(getattr(args, "retrieval_trust_remote_code", False)):
+            cmd.append("--retrieval-trust-remote-code")
+        retrieval_cache_dir = getattr(args, "cache_dir", None)
+        if retrieval_cache_dir:
+            cmd.extend(["--retrieval-cache-dir", str(retrieval_cache_dir)])
+        for root in getattr(args, "model_search_dirs", None) or ():
+            if str(root).strip():
+                cmd.extend(["--retrieval-model-root", str(root)])
+        if bool(getattr(args, "no_auth", False)):
+            cmd.append("--no-auth")
+        if bool(getattr(args, "trust_network", False)):
+            cmd.append("--trust-network")
+        api_key_source = str(getattr(args, "api_key_source", "none") or "none")
+        api_key_file = getattr(args, "api_key_file", None)
+        if api_key and api_key_source == "flag":
+            cmd.extend(["--api-key", str(api_key)])
+        elif api_key and api_key_source == "file" and api_key_file:
+            cmd.extend(["--api-key-file", str(api_key_file)])
+        memory_limit = getattr(args, "memory_limit", None)
+        if memory_limit is not None and str(memory_limit).strip():
+            cmd.extend(["--memory-limit", str(memory_limit).strip()])
+        memory_budget = getattr(args, "memory_budget", None)
+        if memory_budget is not None and str(memory_budget).strip():
+            cmd.extend(["--memory-budget", str(memory_budget).strip()])
+        mlx_cache_limit = getattr(args, "mlx_cache_limit", None)
+        if mlx_cache_limit is not None and str(mlx_cache_limit).strip():
+            cmd.extend(["--mlx-cache-limit", str(mlx_cache_limit).strip()])
+        if bool(getattr(args, "open_dashboard", False)):
+            cmd.append("--open-dashboard")
+        if bool(getattr(args, "enable_thermal_poll", False)):
+            cmd.append("--enable-thermal-poll")
+        app_launch_id = str(getattr(args, "app_launch_id", "") or "").strip()
+        if app_launch_id:
+            cmd.extend(["--app-launch-id", app_launch_id])
+        if overdrive_mode != "off":
+            cmd.extend(["--overdrive", overdrive_mode])
+        child_env_base = os.environ.copy()
+        if overdrive_mode != "off":
+            child_env_base["MTPLX_OVERDRIVE_MODE"] = overdrive_mode
+        elif explicit_overdrive_off:
+            child_env_base.pop("MTPLX_OVERDRIVE_MODE", None)
+        if memory_budget is not None and str(memory_budget).strip():
+            child_env_base["MTPLX_MEMORY_BUDGET"] = str(memory_budget).strip()
+        if mlx_cache_limit is not None and str(mlx_cache_limit).strip():
+            child_env_base["MTPLX_MLX_CACHE_LIMIT"] = str(mlx_cache_limit).strip()
+        if app_launch_id:
+            child_env_base["MTPLX_APP_LAUNCH_ID"] = app_launch_id
+        if dry_run:
+            host = str(getattr(args, "host", "127.0.0.1"))
+            port = int(getattr(args, "port", 8000))
+            argv = _redact_command_tokens(cmd)
+            payload: dict[str, Any] = {
+                "dry_run": True,
+                "target": "server",
+                "command": _server_command_name(args),
+                "mode": "retrieval_only",
+                "chat_enabled": False,
+                "model": None,
+                "model_id": None,
+                "embedding_models": embed_refs,
+                "reranker_models": rerank_refs,
+                "host": host,
+                "port": port,
+                "api_base_url": f"{_server_url(host, port)}/v1",
+                "argv": argv,
+                "server_command": shlex.join(argv),
+                "env": _serve_dry_run_env_delta(child_env_base),
+            }
+            if json_output:
+                _print(payload)
+            else:
+                _print_serve_start_line("MTPLX serve dry run (retrieval-only)")
+                if embed_refs:
+                    _print_serve_start_line("Embeddings: " + ", ".join(embed_refs))
+                if rerank_refs:
+                    _print_serve_start_line("Rerankers: " + ", ".join(rerank_refs))
+                _print_serve_start_line(f"OpenAI API Base URL: {payload['api_base_url']}")
+                _print_serve_start_line("Server command:")
+                _print_serve_start_line(f"  {payload['server_command']}")
+            return 0
+        if not quiet_json:
+            _print_serve_start_line(
+                f"Starting retrieval-only server on {_server_url(args.host, int(args.port))}/v1 (no chat model)"
+            )
+            if embed_refs:
+                _print_serve_start_line("  Embeddings: " + ", ".join(embed_refs))
+            if rerank_refs:
+                _print_serve_start_line("  Rerankers: " + ", ".join(rerank_refs))
+        app_parent_pid = _app_parent_pid_from_env(child_env_base)
+        if app_parent_pid is not None:
+            return _run_server_child_with_app_parent_watchdog(
+                cmd,
+                env=child_env_base,
+                cwd=repo_root(),
+                app_parent_pid=app_parent_pid,
+            )
+        os.execvpe(sys.executable, cmd, child_env_base)
+        return 0
     _apply_model_id_as_model_default(
         args,
         has_explicit_model="model" in cli_flags,

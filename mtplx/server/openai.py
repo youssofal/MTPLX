@@ -5375,6 +5375,14 @@ class ServerState:
         # listed the model on /v1/models, and then raised FileNotFoundError
         # out of the loader on the first request (HTTP 500 with a traceback).
         _refuse_unresolvable_retrieval_models(self.retrieval)
+        if bool(getattr(args, "no_chat_model", False)):
+            if not self.retrieval.enabled:
+                raise RetrievalError(
+                    "--no-chat-model requires at least one --embedding-model or --reranker-model"
+                )
+            self._init_retrieval_only(args)
+            return
+        self.chat_enabled = True
         self.started_at_s = time.time()
         _POWER_TELEMETRY_CACHE.trigger_refresh()
         self.lock = Lock()
@@ -6491,6 +6499,113 @@ class ServerState:
             self, scheduler_config
         )
         self.warmup_status = _run_startup_warmup(self)
+
+    def _init_retrieval_only(self, args: argparse.Namespace) -> None:
+        """Initialize a retrieval-only server (embeddings/rerank) with no chat model (#735)."""
+        self.chat_enabled = False
+        self.model_id = None
+        self.runtime = None
+        self.backend_descriptor = None
+        self.context_window = 0
+        self.template_hash = None
+        self.started_at_s = time.time()
+        _POWER_TELEMETRY_CACHE.trigger_refresh()
+        self.lock = Lock()
+        self.foreground_lock = Lock()
+        self.foreground_active = 0
+        self.model_scheduler = None
+        self.generation_executor = None
+        self.postcommit_executor = None
+        self.hyper_gate = None
+        self.rate_limiter = _RateLimiter(args.rate_limit)
+        self.profile = get_profile(args.profile)
+        self.profile_env_status = {}
+        self.fast_path_env_status = {}
+        self.runtime_env_overrides = {}
+        self.mlx_runtime_status = _mlx_runtime_status()
+        self.memory_budget_bytes = _memory_budget_bytes(args)
+        if self.memory_budget_bytes is not None:
+            os.environ["MTPLX_MEMORY_BUDGET"] = str(int(self.memory_budget_bytes))
+        self.mlx_cache_limit_status = _configure_mlx_cache_limit(args)
+        self.metal_memory_caps = _apply_metal_memory_caps(minimum_resident_bytes=None)
+        self.memory_plan = None
+        self.allow_swap = bool(getattr(args, "allow_swap", False))
+        self._model_weights_bytes_cache = 0
+        self.load_time_s = 0.0
+        self.draft_lm_head = {"installed": False, "reason": "retrieval_only"}
+        self.draft_sampler = None
+        self.draft_head_identity = None
+        self.draft_head_norm_repairs = []
+        self.draft_head_formats = {}
+        self.native_engine_status = _native_engine_status_fields()
+        self.compute_mode = _resolve_server_compute_mode(args)
+        self.execution_profile_digest = ""
+        self.smode_runtime_context = None
+        self.v3_scheduler_hook = None
+        self.v3_scheduler = None
+        self.v3_prefix_waiter = None
+        self.v3_cow_prefix_store = None
+        self.block_drafter_active = False
+        self.block_drafter_path = None
+        self.block_drafter_loaded_bytes = 0
+        self.block_drafter_unavailable_reason = None
+        self.block_drafter_install_command = None
+        self.gpu_keepalive = {"enabled": False, "reason": "retrieval_only"}
+        self.session_bank_cold_tier = None
+        self.sessions = None
+        self.last_metrics = []
+        self.metrics_revision = 0
+        self.flight = resolve_flight_recorder(self.args)
+        self.tool_parse_counters = {key: 0 for key in _TOOL_PARSE_COUNTER_KEYS}
+        self.last_request_started_at = 0.0
+        self.last_request_at = 0.0
+        self.requests_completed = 0
+        self.requests_cancelled = 0
+        self.main_system_prompt_hash = None
+        self.fan_mode = _normalize_server_fan_mode(
+            getattr(args, "fan_mode", None)
+            or os.environ.get("MTPLX_FAN_MODE")
+            or FAN_MODE_DEFAULT
+        )
+        self.args.fan_mode = self.fan_mode
+        self.overdrive_mode = _overdrive.resolve_overdrive_mode(
+            getattr(args, "overdrive", None),
+            strict_cli=False,
+            fan_mode=self.fan_mode,
+        )
+        self.args.overdrive = self.overdrive_mode
+        self._overdrive_power_reader = _IOReportLivePowerReader()
+        self.overdrive = _overdrive.OverdriveGovernor(
+            mode=self.overdrive_mode,
+            pin_max_fans=(
+                self.fan_mode in (FAN_MODE_MAX, FAN_MODE_OVERDRIVE)
+                or bool(getattr(args, "require_max_fans", False))
+            ),
+            gpu_power_reader=self._overdrive_power_reader.read_gpu_w,
+            package_power_reader=self._overdrive_power_reader.read_package_w,
+            manage_battery_powermode=True,
+            log=lambda line: LOGGER.info("%s", line),
+        )
+        from mtplx.thermal import SmartFanController
+
+        self._fan_stall_probe = _OwnerStallProbe(
+            deadline_s=FOREGROUND_STALL_DEADLINE_S
+        )
+        self._fan_mode_lock = threading.RLock()
+        self._fan_transition_lock = threading.Lock()
+        self._smart_fan_fenced = _overdrive_owns_fans(self)
+        self.smart_fans = SmartFanController(
+            log=lambda line: LOGGER.info("%s", line),
+            activity_probe=self._smart_fan_activity_probe,
+        )
+        self.dashboard = DashboardState()
+        self.ar_batch_service = None
+        self.ar_batch_unavailable_reason = "retrieval_only"
+        self.mtp_batch_service = None
+        self.inkling_mtp_batch_service = None
+        self.inkling_streams = None
+        self.inkling_streams_off_reason = "retrieval_only"
+        self.warmup_status = {"ran": False, "reason": "retrieval_only"}
 
     def _smart_fan_activity_probe(self) -> bool:
         """True while any model work is executing, queued, or recently active.
@@ -25488,9 +25603,13 @@ def _mtplx_dashboard_snapshot(
     bank_dict: dict[str, Any]
     sessions_dict: dict[str, Any]
     try:
-        sessions_dict = state.sessions.list_sessions()
-        bank_dict = sessions_dict.get("session_bank") or {}
-        sessions_dict = _enrich_sessions_bytes_from_bank(sessions_dict, bank_dict)
+        if state.sessions is None:
+            sessions_dict = {"sessions": [], "count": 0, "session_bank": {}}
+            bank_dict = {}
+        else:
+            sessions_dict = state.sessions.list_sessions()
+            bank_dict = sessions_dict.get("session_bank") or {}
+            sessions_dict = _enrich_sessions_bytes_from_bank(sessions_dict, bank_dict)
     except Exception as exc:
         sessions_dict = {
             "sessions": [],
@@ -30917,7 +31036,10 @@ async def _retrieval_idle_loop(
                 )
                 # Only once nothing is resident: archiving while a retrieval
                 # model is still serving would trade one cost for another.
-                if not retrieval.status()["resident"]:
+                if (
+                    not retrieval.status()["resident"]
+                    and getattr(state, "sessions", None) is not None
+                ):
                     try:
                         await asyncio.to_thread(state.sessions.archive_cold_tier)
                     except Exception as exc:
@@ -54068,6 +54190,27 @@ def _as_text_list(value: Any, *, field: str) -> list[str]:
     )
 
 
+def _has_chat_model(state: Any) -> bool:
+    """Whether this server loaded a chat/generation model (False in retrieval-only mode)."""
+    if not bool(getattr(state, "chat_enabled", True)):
+        return False
+    if bool(getattr(getattr(state, "args", None), "no_chat_model", False)):
+        return False
+    return True
+
+
+def _require_chat_model(state: Any) -> None:
+    """Reject chat/completion requests cleanly when running retrieval-only (#735)."""
+    if not _has_chat_model(state):
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                "no chat model is loaded; this server is running in retrieval-only mode "
+                "(start MTPLX with --model to serve chat requests)"
+            ),
+        )
+
+
 def create_app(state: ServerState) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -54296,7 +54439,7 @@ def create_app(state: ServerState) -> FastAPI:
         server_url = str(request.base_url).rstrip("/")
         return HTMLResponse(
             _chat_ui_html(
-                model_id=state.model_id,
+                model_id=str(state.model_id or "retrieval-only"),
                 server_url=server_url,
                 api_key_required=bool(state.args.api_key),
                 default_settings={
@@ -54408,18 +54551,28 @@ def create_app(state: ServerState) -> FastAPI:
             profile_payload["sampler"] = active_sampler
         return {
             "ok": True,
-            "model": state.model_id,
-            "model_path": str(
-                getattr(runtime, "model_path", None) or getattr(state.args, "model", "")
+            "chat_enabled": _has_chat_model(state),
+            "retrieval": (
+                state.retrieval.status()
+                if getattr(state, "retrieval", None) is not None
+                else {"enabled": False, "models": []}
+            ),
+            "model": state.model_id if _has_chat_model(state) else None,
+            "model_path": (
+                str(getattr(runtime, "model_path", None) or getattr(state.args, "model", ""))
+                if _has_chat_model(state)
+                else None
             ),
             "vision": {
-                "enabled": _server_vision_spec(state) is not None,
+                "enabled": _has_chat_model(state) and _server_vision_spec(state) is not None,
                 "formats": ["png", "jpeg", "webp"],
             },
             # Requests the A3B compiled target-prefix route (the batch
             # service's) did not take, by reason: an image turn among them.
             "a3b_route_declines": _a3b_route_decline_counts(),
-            "generation_mode": health_generation_mode,
+            "generation_mode": (
+                health_generation_mode if _has_chat_model(state) else "retrieval_only"
+            ),
             "default_generation_mode": state.args.generation_mode,
             "lossless": health_lossless,
             "runtime_mode": runtime_mode,
@@ -55915,6 +56068,8 @@ def create_app(state: ServerState) -> FastAPI:
 
     @app.get("/admin/sessions")
     def admin_sessions() -> dict[str, Any]:
+        if state.sessions is None:
+            return {"sessions": [], "count": 0, "session_bank": {}}
         sessions_dict = state.sessions.list_sessions()
         return _enrich_sessions_bytes_from_bank(
             sessions_dict, sessions_dict.get("session_bank") or {}
@@ -55922,6 +56077,8 @@ def create_app(state: ServerState) -> FastAPI:
 
     @app.post("/admin/sessions/{session_id}/clear")
     def admin_clear_session(session_id: str) -> dict[str, Any]:
+        if state.sessions is None:
+            return {"session_id": session_id, "existed": False, "bank_entries_cleared": 0}
         return state.sessions.clear_session(session_id)
 
     @app.post("/admin/cache/clear")
@@ -55930,14 +56087,18 @@ def create_app(state: ServerState) -> FastAPI:
         # and drain the SSD deferred-encode queue so no background work from
         # earlier traffic keeps running (and pinning snapshots in memory)
         # after the operator asked for a clean slate.
-        quiesce = getattr(state.sessions, "quiesce", None)
+        quiesce = getattr(state.sessions, "quiesce", None) if state.sessions is not None else None
         quiesced: dict[str, Any] | None = None
         if callable(quiesce):
             try:
                 quiesced = quiesce(reason="admin_cache_clear")
             except Exception as exc:
                 quiesced = {"error": repr(exc)}
-        cleared = state.sessions.clear_all()
+        cleared = (
+            state.sessions.clear_all()
+            if state.sessions is not None
+            else {"sessions_cleared": 0, "bank_entries_cleared": 0}
+        )
         if not isinstance(cleared, dict):
             cleared = {"cleared": cleared}
         if quiesced is not None:
@@ -55972,6 +56133,12 @@ def create_app(state: ServerState) -> FastAPI:
 
     @app.post("/admin/cache/ssd/archive")
     def admin_archive_ssd_cache() -> dict[str, Any]:
+        if state.sessions is None:
+            return {
+                "archived": False,
+                "reason": "retrieval_only",
+                "ram_cache_unchanged": True,
+            }
         archived = state.sessions.archive_cold_tier()
         archived["ram_cache_unchanged"] = True
         return archived
@@ -56027,10 +56194,11 @@ def create_app(state: ServerState) -> FastAPI:
             )
         now = int(time.time())
         entries: list[dict[str, Any]] = []
+        has_chat = _has_chat_model(state)
         has_vision = False
-        display_name = state.model_id
+        display_name = str(state.model_id or "")
         description = ""
-        if wanted in (None, "chat"):
+        if wanted in (None, "chat") and has_chat:
             has_vision = _server_vision_spec(state) is not None
             model_path = getattr(getattr(state, "runtime", None), "model_path", None)
             model_ref = getattr(getattr(state, "args", None), "model", None)
@@ -56087,7 +56255,7 @@ def create_app(state: ServerState) -> FastAPI:
             client_version=client_version,
         ):
             codex_models: list[dict[str, Any]] = []
-            if wanted in (None, "chat"):
+            if wanted in (None, "chat") and has_chat:
                 codex_models.append(
                     build_codex_model_info(
                         slug=state.model_id,
@@ -56228,6 +56396,7 @@ def create_app(state: ServerState) -> FastAPI:
     async def chat_completions(
         raw_request: Request, request: ChatCompletionRequest
     ) -> Any:
+        _require_chat_model(state)
         _handler_start_s = time.perf_counter()
         request_received_monotonic_s = _handler_start_s
         # The server-side TTFT starts at HTTP arrival (body read and parse
@@ -61681,6 +61850,7 @@ def create_app(state: ServerState) -> FastAPI:
     async def responses(
         raw_request: Request, request: responses_api.ResponsesRequest
     ) -> Any:
+        _require_chat_model(state)
         """Translate the local, stateless client-tool Responses subset.
 
         The chat endpoint remains the sole owner of prompt rendering, sampling,
@@ -61803,6 +61973,7 @@ def create_app(state: ServerState) -> FastAPI:
     async def anthropic_messages(
         raw_request: Request, request: AnthropicMessagesRequest
     ) -> Any:
+        _require_chat_model(state)
         if not request.messages:
             raise HTTPException(status_code=400, detail="messages must not be empty")
         _reject_per_request_compute_mode_mutation(state, request)
@@ -61851,6 +62022,7 @@ def create_app(state: ServerState) -> FastAPI:
     async def anthropic_count_tokens(
         raw_request: Request, request: AnthropicMessagesRequest
     ) -> Any:
+        _require_chat_model(state)
         if not request.messages:
             raise HTTPException(status_code=400, detail="messages must not be empty")
         _reject_per_request_compute_mode_mutation(state, request)
@@ -61918,6 +62090,7 @@ def create_app(state: ServerState) -> FastAPI:
 
     @app.post("/v1/completions")
     async def completions(raw_request: Request, request: CompletionRequest) -> Any:
+        _require_chat_model(state)
         # The same span clock as chat (request_spans): arrival, the prologue,
         # the engine's marks, and the first text written to the stream.
         _handler_start_s = time.perf_counter()
@@ -63418,6 +63591,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Serve REF on /v1/rerank (repeatable); the same REF in both roles loads once",
     )
     parser.add_argument(
+        "--no-chat-model",
+        action="store_true",
+        default=False,
+        help="Serve only --embedding-model / --reranker-model without loading a chat model",
+    )
+    parser.add_argument(
         "--retrieval-max-resident",
         type=int,
         default=2,
@@ -64304,6 +64483,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args._cli_flags = canonicalize_flag_tokens(
         _explicit_server_flags(raw_args), parser, args
     )
+    has_retrieval_flags = bool(
+        {"embedding-model", "reranker-model"} & set(args._cli_flags)
+    ) and bool(args.embedding_model or args.reranker_model)
+    has_explicit_chat_flags = bool({"model", "model-id"} & set(args._cli_flags))
+    if not args.no_chat_model and has_retrieval_flags and not has_explicit_chat_flags:
+        args.no_chat_model = True
+    if args.no_chat_model:
+        if has_explicit_chat_flags:
+            parser.error("--no-chat-model cannot be combined with --model or --model-id")
+        if not (args.embedding_model or args.reranker_model):
+            parser.error(
+                "--no-chat-model requires at least one --embedding-model or --reranker-model"
+            )
+        args.model = ""
+        args.model_id = ""
     try:
         resolved_key = resolve_api_key(
             explicit_api_key=getattr(args, "api_key", None),
@@ -64343,7 +64537,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         )
     except ValueError as exc:
         parser.error(str(exc))
-    _apply_backend_server_defaults(args, explicit_flags=args._cli_flags)
+    if not getattr(args, "no_chat_model", False):
+        _apply_backend_server_defaults(args, explicit_flags=args._cli_flags)
     sync_backend_arg_aliases(args)
     if args.stock_ar:
         args.generation_mode = "ar"
@@ -64484,16 +64679,29 @@ def main(argv: list[str] | None = None) -> None:
     else:
         _startup_line("Chat UI: " + chat_url)
         _startup_line("OpenAI API Base URL: " + _startup_openai_base_url(args))
-    _startup_line("Model: " + str(args.model_id))
-    _startup_line(
-        "Reasoning history: "
-        + {
-            _REASONING_HISTORY_PRESERVE: "preserve",
-            _REASONING_HISTORY_SCOPED: "scoped (active round only)",
-            _REASONING_HISTORY_STRIP: "strip",
-        }[_reasoning_history_mode(state)]
-        + f" (policy {getattr(args, 'preserve_thinking', 'auto')})"
-    )
+    if _has_chat_model(state):
+        _startup_line("Model: " + str(args.model_id))
+        _startup_line(
+            "Reasoning history: "
+            + {
+                _REASONING_HISTORY_PRESERVE: "preserve",
+                _REASONING_HISTORY_SCOPED: "scoped (active round only)",
+                _REASONING_HISTORY_STRIP: "strip",
+            }[_reasoning_history_mode(state)]
+            + f" (policy {getattr(args, 'preserve_thinking', 'auto')})"
+        )
+    else:
+        _startup_line("Mode: retrieval-only (no chat model loaded)")
+        embed_ids = [
+            spec.served_id for spec in state.retrieval.specs_for_role("embedding")
+        ]
+        rerank_ids = [
+            spec.served_id for spec in state.retrieval.specs_for_role("rerank")
+        ]
+        if embed_ids:
+            _startup_line("Embeddings (/v1/embeddings): " + ", ".join(embed_ids))
+        if rerank_ids:
+            _startup_line("Rerankers (/v1/rerank): " + ", ".join(rerank_ids))
     _startup_line(_startup_api_key_line(args))
     _startup_line("Health check: " + _startup_server_url(args) + "/health")
     _startup_line("Keep this terminal open. Press Ctrl-C to stop MTPLX.")

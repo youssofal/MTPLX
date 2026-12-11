@@ -5837,6 +5837,12 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="REF[=SERVED_ID]",
         help="Serve REF on /v1/rerank (repeatable).",
     )
+    serve_clients_group.add_argument(
+        "--no-chat-model",
+        action="store_true",
+        default=False,
+        help="Run with only --embedding-model / --reranker-model (skip loading a chat model).",
+    )
     _add_advanced_argument(
         serve_clients_group,
         "--retrieval-max-resident",

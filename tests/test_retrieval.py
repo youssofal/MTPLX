@@ -1738,3 +1738,258 @@ def test_rerank_supports_nested_language_model_wrapper(monkeypatch):
             assert scores[1] == pytest.approx(1.0 / (1.0 + math.exp(-6)), rel=1e-4)
     finally:
         mx.set_default_device(prev)
+
+
+# ---- #735: retrieval-only serve mode (embeddings/rerank without chat) -----
+
+
+def test_serve_cli_retrieval_only_skips_chat_model_resolution_and_onboarding(
+    monkeypatch, tmp_path, capsys
+):
+    """mtplx serve --embedding-model ... --reranker-model ... without --model
+    starts in retrieval-only mode without requiring the default chat model."""
+    import json
+    from mtplx.cli import _explicit_cli_flags, build_parser
+    from mtplx.commands import public
+
+    monkeypatch.setenv("MTPLX_CONFIG", str(tmp_path / "missing-config.toml"))
+    embed_dir = tmp_path / "embed"
+    rerank_dir = tmp_path / "rerank"
+    embed_dir.mkdir()
+    rerank_dir.mkdir()
+
+    def resolve_retrieval(ref, cache_dir=None, search_dirs=None):
+        if ref == "org/embed":
+            return embed_dir
+        if ref == "org/rerank":
+            return rerank_dir
+        raise FileNotFoundError(f"unexpected model lookup: {ref}")
+
+    monkeypatch.setattr("mtplx.hf_loader.resolve_model_path", resolve_retrieval)
+    monkeypatch.setattr(public, "_port_is_busy", lambda *_a, **_k: False)
+    monkeypatch.setattr(
+        public,
+        "_resolve_runtime_model_path",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            AssertionError("retrieval-only serve must never resolve a chat model")
+        ),
+    )
+
+    argv = [
+        "serve",
+        "--embedding-model",
+        "org/embed=e1",
+        "--reranker-model",
+        "org/rerank=r1",
+        "--dry-run",
+        "--json",
+    ]
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    args._cli_flags = _explicit_cli_flags(argv, parser)
+    assert public._serve_should_onboard(args) is False
+    assert public._serve_is_retrieval_only(args) is True
+
+    rc = public.cmd_serve_public(args)
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["mode"] == "retrieval_only"
+    assert payload["chat_enabled"] is False
+    assert payload["model"] is None
+    assert payload["model_id"] is None
+    assert payload["embedding_models"] == ["org/embed=e1"]
+    assert payload["reranker_models"] == ["org/rerank=r1"]
+    assert "--no-chat-model" in payload["argv"]
+    assert "--model" not in payload["argv"]
+    assert "--embedding-model org/embed=e1" in payload["server_command"]
+    assert "--reranker-model org/rerank=r1" in payload["server_command"]
+
+
+def test_serve_cli_no_chat_model_validation_errors(monkeypatch, tmp_path, capsys):
+    from mtplx.cli import _explicit_cli_flags, build_parser
+    from mtplx.commands import public
+
+    monkeypatch.setenv("MTPLX_CONFIG", str(tmp_path / "missing-config.toml"))
+    parser = build_parser()
+
+    argv_empty = ["serve", "--no-chat-model", "--dry-run", "--json"]
+    args_empty = parser.parse_args(argv_empty)
+    args_empty._cli_flags = _explicit_cli_flags(argv_empty, parser)
+    assert public.cmd_serve_public(args_empty) == 2
+    assert "--embedding-model" in capsys.readouterr().out
+
+    argv_conflict = [
+        "serve",
+        "--no-chat-model",
+        "--model",
+        str(tmp_path),
+        "--embedding-model",
+        "org/embed",
+        "--dry-run",
+        "--json",
+    ]
+    args_conflict = parser.parse_args(argv_conflict)
+    args_conflict._cli_flags = _explicit_cli_flags(argv_conflict, parser)
+    assert public.cmd_serve_public(args_conflict) == 2
+    assert "cannot be combined" in capsys.readouterr().out
+
+
+def test_serve_cli_retrieval_only_still_refuses_missing_retrieval_model(
+    monkeypatch, tmp_path, capsys
+):
+    from mtplx.cli import _explicit_cli_flags, build_parser
+    from mtplx.commands import public
+
+    monkeypatch.setenv("MTPLX_CONFIG", str(tmp_path / "missing-config.toml"))
+    monkeypatch.setattr(
+        "mtplx.hf_loader.resolve_model_path",
+        lambda ref, cache_dir=None, search_dirs=None: (_ for _ in ()).throw(
+            FileNotFoundError(f"Model {ref} is not cached. Run: mtplx pull {ref}")
+        ),
+    )
+    monkeypatch.setattr(public, "_port_is_busy", lambda *_a, **_k: False)
+
+    argv = ["serve", "--embedding-model", "org/missing-embed", "--dry-run"]
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    args._cli_flags = _explicit_cli_flags(argv, parser)
+    assert public.cmd_serve_public(args) == 1
+    out = capsys.readouterr().out
+    assert "mtplx pull org/missing-embed" in out
+
+
+def test_openai_server_retrieval_only_state_and_http_contract(monkeypatch, tmp_path):
+    """ServerState + create_app boot with zero chat weights and serve
+    /v1/embeddings, /v1/rerank, /v1/models, and /health while rejecting chat
+    endpoints cleanly with 404."""
+    from mtplx.server import openai as srv
+
+    embed_dir = tmp_path / "embed"
+    rerank_dir = tmp_path / "rerank"
+    embed_dir.mkdir()
+    rerank_dir.mkdir()
+
+    monkeypatch.setattr(
+        "mtplx.hf_loader.resolve_model_path",
+        lambda ref, cache_dir=None, search_dirs=None: (
+            embed_dir if "embed" in str(ref) else rerank_dir
+        ),
+    )
+    monkeypatch.setattr(
+        srv,
+        "load",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            AssertionError("retrieval-only ServerState must not call load()")
+        ),
+    )
+
+    args = srv.parse_args(
+        ["--embedding-model", "org/embed=e1", "--reranker-model", "org/rerank=r1"]
+    )
+    assert args.no_chat_model is True
+    assert args.model == ""
+
+    state = srv.ServerState(args)
+    assert state.chat_enabled is False
+    assert state.runtime is None
+    assert state.sessions is None
+    assert state.model_id is None
+    assert state.retrieval.enabled is True
+
+    # Swap retrieval execution with the stub so no MLX weights are loaded.
+    state.retrieval = _StubRegistry()
+    client = TestClient(create_app(state))
+
+    health = client.get("/health")
+    assert health.status_code == 200
+    health_body = health.json()
+    assert health_body["ok"] is True
+    assert health_body["chat_enabled"] is False
+    assert health_body["model"] is None
+    assert health_body["generation_mode"] == "retrieval_only"
+    assert health_body["retrieval"]["enabled"] is True
+
+    # /v1/models stays clean: empty for default/chat, populated for retrieval capabilities.
+    assert client.get("/v1/models").json()["data"] == []
+    assert client.get("/v1/models", params={"capability": "chat"}).json()["data"] == []
+    assert [
+        m["id"]
+        for m in client.get("/v1/models", params={"capability": "embedding"}).json()["data"]
+    ] == ["e1"]
+    assert [
+        m["id"]
+        for m in client.get("/v1/models", params={"capability": "rerank"}).json()["data"]
+    ] == ["r1"]
+    # Codex listing does not crash when model_id is None.
+    codex_models = client.get(
+        "/v1/models", headers={"x-mtplx-client": "codex"}
+    )
+    assert codex_models.status_code == 200
+    assert codex_models.json()["data"] == []
+
+    # Retrieval endpoints work cleanly.
+    emb = client.post("/v1/embeddings", json={"model": "e1", "input": ["hello"]})
+    assert emb.status_code == 200
+    assert emb.json()["data"][0]["embedding"] == [0.5, 0.5]
+
+    rr = client.post("/v1/rerank", json={"model": "r1", "query": "q", "documents": ["a", "bb"]})
+    assert rr.status_code == 200
+    assert [r["index"] for r in rr.json()["results"]] == [1, 0]
+
+    # Every chat / generation route returns a clear 404.
+    for path, body in (
+        ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}),
+        ("/v1/completions", {"prompt": "hi"}),
+        ("/v1/responses", {"input": "hi"}),
+        (
+            "/v1/messages",
+            {"model": "any", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]},
+        ),
+        (
+            "/v1/messages/count_tokens",
+            {"model": "any", "messages": [{"role": "user", "content": "hi"}]},
+        ),
+    ):
+        resp = client.post(path, json=body)
+        assert resp.status_code == 404, f"{path} returned {resp.status_code}: {resp.text}"
+        assert "no chat model is loaded" in resp.json()["error"]["message"]
+
+    # Auxiliary operational/dashboard routes stay healthy with sessions=None.
+    assert client.get("/v1").status_code == 200
+    assert client.get("/").status_code == 200
+    assert client.get("/v1/mtplx/snapshot").status_code == 200
+    assert client.get("/admin/sessions").json()["count"] == 0
+    assert client.post("/admin/cache/clear").status_code == 200
+    assert client.post("/admin/cache/ssd/archive").json()["archived"] is False
+
+
+def test_retrieval_idle_loop_handles_retrieval_only_state_without_sessions(caplog):
+    import asyncio
+    from mtplx.server import openai as openai_module
+
+    class _ReleasingRegistry:
+        idle_timeout_s = 60.0
+
+        def unload_idle(self):
+            return {"unloaded": ["/models/a"], "freed_bytes": 1024**3}
+
+        def status(self):
+            return {"resident": []}
+
+    state = SimpleNamespace(retrieval=_ReleasingRegistry(), sessions=None)
+
+    async def run_once():
+        task = asyncio.create_task(
+            openai_module._retrieval_idle_loop(state, interval_s=0.01)
+        )
+        await asyncio.sleep(0.05)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    with caplog.at_level("WARNING", logger="mtplx.server.openai"):
+        asyncio.run(run_once())
+
+    assert not any("session bank archive failed" in r.message for r in caplog.records)
