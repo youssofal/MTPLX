@@ -1229,3 +1229,115 @@ def test_dashboard_stream_snapshot_is_strict_json_with_the_idle_sweep_off(monkey
     # the strict-JSON check a browser applies.
     wire = json.dumps(openai._json_safe(snapshot), allow_nan=False)
     assert json.loads(wire)["session_bank"]["idle_ttl_s"] is None
+
+
+# ---- V3 prefill_callback contract -----------------------------------------
+
+
+@pytest.mark.parametrize("lane", ["runtime_v3", "qwen4_coordinator"])
+def test_v3_prefill_chunk_emits_prefill_state_contract_and_clears_on_completion(lane):
+    """V3 prefill callbacks must carry the `phase` and `tokens_total` fields
+    required by MTPLXApp's `PrefillState` decoder, and must emit
+    `phase="completed"` so decode-phase snapshots clear `prefill_state`."""
+    from mtplx.batching.v3_scheduler import V3PrefillStepResult
+
+    state = _fake_state()
+    req_id = f"chatcmpl-v3-{lane}"
+    cancel_ev = Event()
+    state.dashboard.in_flight.register(
+        InFlightHandle(
+            request_id=req_id,
+            cancel_event=cancel_ev,
+            started_s=time.time(),
+            model="mtplx-test-model",
+            prompt_tokens=1024,
+        )
+    )
+
+    events = []
+
+    def on_prefill(payload):
+        events.append(dict(payload))
+        openai._dashboard_publish_prefill(
+            state, request_id=req_id, payload=payload, session_id="s-v3"
+        )
+
+    steps = iter(
+        [
+            V3PrefillStepResult(tokens_consumed=512, done_prefill=False),
+            V3PrefillStepResult(tokens_consumed=512, done_prefill=True),
+        ]
+    )
+
+    def fake_prefill_chunk(slot, *, token_budget, context):
+        assert token_budget == 512
+        return next(steps)
+
+    hooks = openai._ServerV3SchedulerHooks(state)
+    hooks.qwen4_coordinator = None
+    if lane == "runtime_v3":
+        state.runtime.v3_prefill_chunk = fake_prefill_chunk
+    else:
+        hooks.qwen4_coordinator = SimpleNamespace(prefill_chunk=fake_prefill_chunk)
+
+    slot = SimpleNamespace(
+        prompt_len=1024,
+        prompt_tokens_done=0,
+        cancel_event=cancel_ev,
+        metadata={"prefill_callback": on_prefill},
+    )
+
+    client = TestClient(create_app(state))
+
+    hooks.prefill_chunk(slot, token_budget=512, context=None)
+    snap_mid = client.get("/v1/mtplx/snapshot").json()
+    wire_mid = json.dumps(openai._json_safe(snap_mid), allow_nan=False)
+    ps = json.loads(wire_mid)["in_flight"][0]["prefill_state"]
+    assert ps is not None
+    assert ps["phase"] == "chunk"
+    assert ps["tokens_total"] == 1024
+    assert ps["tokens_done"] == 512
+    assert ps["chunk_size"] == 512
+    assert ps["prompt_tokens"] == 1024
+    assert ps["processed_tokens"] == 512
+    assert ps["chunk_tokens"] == 512
+
+    slot.prompt_tokens_done = 512
+    hooks.prefill_chunk(slot, token_budget=512, context=None)
+    assert events[-1]["phase"] == "completed"
+    assert events[-1]["tokens_total"] == 1024
+    assert events[-1]["tokens_done"] == 1024
+    snap_done = client.get("/v1/mtplx/snapshot").json()
+    assert snap_done["in_flight"][0]["prefill_state"] is None
+
+
+@pytest.mark.parametrize("lane", ["runtime_v3", "qwen4_coordinator"])
+def test_v3_prefill_chunk_sets_cancel_event_on_stream_cancelled(lane):
+    from mtplx.batching.v3_scheduler import V3PrefillStepResult
+
+    state = _fake_state()
+    cancel_ev = Event()
+
+    def raise_cancelled(_payload):
+        raise openai._StreamCancelled("client disconnected")
+
+    def fake_prefill_chunk(slot, *, token_budget, context):
+        return V3PrefillStepResult(tokens_consumed=256, done_prefill=False)
+
+    hooks = openai._ServerV3SchedulerHooks(state)
+    hooks.qwen4_coordinator = None
+    if lane == "runtime_v3":
+        state.runtime.v3_prefill_chunk = fake_prefill_chunk
+    else:
+        hooks.qwen4_coordinator = SimpleNamespace(prefill_chunk=fake_prefill_chunk)
+
+    slot = SimpleNamespace(
+        prompt_len=1024,
+        prompt_tokens_done=0,
+        cancel_event=cancel_ev,
+        metadata={"prefill_callback": raise_cancelled},
+    )
+
+    res = hooks.prefill_chunk(slot, token_budget=256, context=None)
+    assert res.tokens_consumed == 256
+    assert cancel_ev.is_set() is True
