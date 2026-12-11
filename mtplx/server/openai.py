@@ -8430,6 +8430,14 @@ def _vision_embed_cache_evict_locked(pinned: frozenset[tuple[str, int]]) -> None
         cached_rows -= evicted[1]
 
 
+def _clear_vision_embed_cache() -> int:
+    """Drop all cached vision-tower output tensors; returns entry count cleared."""
+    with _VISION_EMBED_CACHE_LOCK:
+        count = len(_VISION_EMBED_CACHE)
+        _VISION_EMBED_CACHE.clear()
+        return count
+
+
 def _vision_embed_cache_enabled() -> bool:
     return os.environ.get("MTPLX_VISION_EMBED_CACHE", "1").strip().lower() not in {
         "0",
@@ -25748,6 +25756,10 @@ def _shed_after_allocation_failure(state: "ServerState") -> dict[str, Any]:
         receipt["guard_degraded"] = True
         _note_guard_health(state, where="allocation_failure_shed", error=exc)
     try:
+        receipt["gc_collected"] = int(gc.collect())
+    except Exception:
+        receipt["gc_collected"] = 0
+    try:
         import mlx.core as _mx
 
         _mx.clear_cache()
@@ -25769,8 +25781,11 @@ def _shed_after_resource_count_failure(state: ServerState) -> dict[str, Any]:
     took nothing from a bank under that half, and MLX empties its own cache
     of free buffers before it raises (#640). So every conversation that is
     not generating gives up its saved state (``release_idle_sessions``: the
-    ones the SSD already holds first; they restore from there). A session in
-    flight, the failing request's included, keeps everything.
+    ones the SSD already holds first; they restore from there), unreferenced
+    V3 CoW prefix checkpoints, cached vision embeddings, idle native scratch,
+    and idle retrieval models are released, then ``gc.collect()`` breaks cyclic
+    references before ``mx.clear_cache()`` returns the freed Metal buffers. A
+    session in flight, the failing request's included, keeps everything.
     """
 
     receipt: dict[str, Any] = {
@@ -25778,6 +25793,12 @@ def _shed_after_resource_count_failure(state: ServerState) -> dict[str, Any]:
         "released_sessions": [],
         "released_entries": 0,
         "released_bytes": 0,
+        "cow_prefix_evicted": 0,
+        "cow_prefix_released_bytes": 0,
+        "vision_cache_evicted": 0,
+        "idle_temporaries_released_bytes": 0,
+        "retrieval_unloaded": 0,
+        "retrieval_freed_bytes": 0,
     }
     sessions = getattr(state, "sessions", None)
     bank = getattr(sessions, "bank", None)
@@ -25796,16 +25817,29 @@ def _shed_after_resource_count_failure(state: ServerState) -> dict[str, Any]:
                 receipt["release_error"] = repr(exc)
                 _note_guard_health(state, where="resource_count_shed", error=exc)
             receipt["released_sessions"] = sorted(
-                str(row.get("session_id"))
+                str(row["session_id"])
                 for row in released.get("sessions") or []
-                if isinstance(row, dict)
+                if isinstance(row, dict) and row.get("session_id")
             )
             receipt["released_entries"] = int(released.get("entries") or 0)
             receipt["released_bytes"] = int(released.get("held_bytes") or 0)
         elif bank is not None:
-            receipt["released_entries"] = bank.shrink_to_bytes(
-                0, reason="resource_count_failure", protect_session_ids=keep
-            )
+            bank_release = getattr(bank, "release_sessions", None)
+            if callable(bank_release):
+                released = bank_release(
+                    None, keep_session_ids=keep, reason="resource_count_failure"
+                )
+                receipt["released_sessions"] = sorted(
+                    str(row["session_id"])
+                    for row in released.get("sessions") or []
+                    if isinstance(row, dict) and row.get("session_id")
+                )
+                receipt["released_entries"] = int(released.get("entries") or 0)
+                receipt["released_bytes"] = int(released.get("held_bytes") or 0)
+            else:
+                receipt["released_entries"] = bank.shrink_to_bytes(
+                    0, reason="resource_count_failure", protect_session_ids=keep
+                )
         if bank is not None:
             receipt["bank_entries_after"] = len(bank)
             receipt["bank_bytes_after"] = int(bank.total_nbytes)
@@ -25815,6 +25849,43 @@ def _shed_after_resource_count_failure(state: ServerState) -> dict[str, Any]:
         receipt["release_error"] = repr(exc)
         receipt["guard_degraded"] = True
         _note_guard_health(state, where="resource_count_shed", error=exc)
+    cow_store = getattr(state, "v3_cow_prefix_store", None)
+    if cow_store is not None and callable(getattr(cow_store, "evict_unreferenced", None)):
+        try:
+            before_evictions = int((cow_store.stats() or {}).get("evictions") or 0)
+            freed_cow = int(cow_store.evict_unreferenced(target_bytes=0) or 0)
+            after_evictions = int((cow_store.stats() or {}).get("evictions") or 0)
+            receipt["cow_prefix_evicted"] = max(0, after_evictions - before_evictions)
+            receipt["cow_prefix_released_bytes"] = max(0, freed_cow)
+        except Exception as exc:
+            receipt["cow_prefix_error"] = repr(exc)
+    try:
+        receipt["vision_cache_evicted"] = int(_clear_vision_embed_cache())
+    except Exception as exc:
+        receipt["vision_cache_error"] = repr(exc)
+    try:
+        receipt["idle_temporaries_released_bytes"] = int(
+            _release_engine_idle_temporaries(state) or 0
+        )
+    except Exception as exc:
+        receipt["idle_temporaries_error"] = repr(exc)
+    retrieval = getattr(state, "retrieval", None)
+    if retrieval is not None and getattr(retrieval, "enabled", False):
+        unload_idle = getattr(retrieval, "unload_idle", None)
+        if callable(unload_idle):
+            try:
+                rel = unload_idle(0) or {}
+                receipt["retrieval_unloaded"] = len(rel.get("unloaded") or ())
+                receipt["retrieval_freed_bytes"] = int(rel.get("freed_bytes") or 0)
+            except Exception as exc:
+                receipt["retrieval_error"] = repr(exc)
+    # Collect Python reference cycles (evicted caches, tracebacks, closures)
+    # BEFORE mx.clear_cache() so dropped mx.array handles actually release
+    # their underlying Metal buffer descriptors back to the allocator pool.
+    try:
+        receipt["gc_collected"] = int(gc.collect())
+    except Exception:
+        receipt["gc_collected"] = 0
     try:
         import mlx.core as _mx
 
@@ -25838,12 +25909,23 @@ def _resource_count_failure_http_exception(
     receipt = _shed_after_resource_count_failure(state)
     released = int(receipt.get("released_entries") or 0)
     conversations = len(receipt.get("released_sessions") or ()) or released
+    aux_released = (
+        int(receipt.get("cow_prefix_evicted") or 0) > 0
+        or int(receipt.get("vision_cache_evicted") or 0) > 0
+        or int(receipt.get("retrieval_unloaded") or 0) > 0
+        or int(receipt.get("idle_temporaries_released_bytes") or 0) > 0
+    )
     if released > 0:
         outcome = (
             f"The engine released the saved state of {conversations} idle "
             f"{'conversation' if conversations == 1 else 'conversations'} "
             "(those on the SSD cache restore from it) and stays up; this "
             "request failed and a retry can succeed."
+        )
+    elif aux_released:
+        outcome = (
+            "The engine released idle GPU caches and stays up; this request "
+            "failed and a retry can succeed."
         )
     else:
         outcome = (

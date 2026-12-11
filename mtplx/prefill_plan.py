@@ -60,6 +60,7 @@ _MEMORY_EVICTIONS = frozenset(
     {
         "dynamic_ceiling",
         "allocation_failure",
+        "resource_count_failure",
         "idle_session_release",
         "queued_persistence_release",
         "owner_idle",

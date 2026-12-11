@@ -201,3 +201,195 @@ def test_a_memory_failure_keeps_its_byte_target():
     assert refused.status_code == 507
     assert all(key in manager.bank._entries for key in idle_keys + [live_key])
     assert state.dashboard.memory_guard_events[-1]["action"] == "allocation_failure_shed"
+
+
+def test_resource_count_shed_runs_gc_collect_before_clear_cache_to_free_cycles(monkeypatch):
+    """Cyclic evicted payloads must be broken by gc.collect() BEFORE mx.clear_cache()
+    runs, otherwise Metal buffer refs stay alive across cache clearing."""
+    import mlx.core as mx
+
+    class _CyclicBufferHolder:
+        def __init__(self) -> None:
+            self.self_ref = self
+
+    state, manager, _metal, generating, live_key, idle_keys = _engine(idle_sessions=1)
+    idle_entry = manager.bank._entries[idle_keys[0]]
+    cyclic = _CyclicBufferHolder()
+    idle_entry.cache_ref = cyclic
+    cyclic_ref = weakref.ref(cyclic)
+    del cyclic
+
+    events: list[str] = []
+    alive_at_clear_cache: list[bool] = []
+    real_gc_collect = gc.collect
+
+    def tracked_gc_collect(*args, **kwargs):
+        events.append("gc.collect")
+        return real_gc_collect(*args, **kwargs)
+
+    def tracked_clear_cache():
+        events.append("mx.clear_cache")
+        alive_at_clear_cache.append(cyclic_ref() is not None)
+
+    monkeypatch.setattr(srv.gc, "collect", tracked_gc_collect)
+    monkeypatch.setattr(mx, "clear_cache", tracked_clear_cache)
+
+    try:
+        refused = srv._allocation_failure_http_exception(state, RuntimeError(COUNT_ERROR))
+    finally:
+        generating.end_generation()
+
+    assert refused.status_code == 507
+    assert events == ["gc.collect", "mx.clear_cache"]
+    assert alive_at_clear_cache == [False]
+    assert live_key in manager.bank._entries
+    assert idle_keys[0] not in manager.bank._entries
+
+
+def test_resource_count_shed_evicts_unreferenced_v3_cow_prefixes_and_keeps_active_leases():
+    """Idle V3 CoW prefix checkpoints hold Metal KV/SSM buffers outside SessionBank;
+    evict unreferenced ones while never touching an active lease (refcount > 0)."""
+    from mtplx.batching.cow_prefix import CowPrefixStore, PrefixIdentityKey
+
+    class _BufferPayload:
+        pass
+
+    store = CowPrefixStore(max_bytes=1 << 30)
+    idle_payload = _BufferPayload()
+    leased_payload = _BufferPayload()
+
+    idle_id = PrefixIdentityKey(
+        token_prefix_hash="idle-hash",
+        prefix_tokens=256,
+        execution_profile_digest="prof-1",
+    )
+    leased_id = PrefixIdentityKey(
+        token_prefix_hash="leased-hash",
+        prefix_tokens=256,
+        execution_profile_digest="prof-1",
+    )
+    idle_ckpt = store.publish(idle_id, [idle_payload], bytes_per_page_override=1024)
+    leased_ckpt = store.publish(leased_id, [leased_payload], bytes_per_page_override=1024)
+    idle_ref = weakref.ref(idle_ckpt.pages[0].read())
+    leased_ref = weakref.ref(leased_ckpt.pages[0].read())
+    lease = store.acquire_lease(leased_id, slot_id=1)
+    assert lease is not None
+    del idle_payload, leased_payload, idle_ckpt, leased_ckpt
+
+    state, _manager, _metal, generating, _live_key, _idle_keys = _engine(idle_sessions=0)
+    state.v3_cow_prefix_store = store
+    try:
+        refused = srv._allocation_failure_http_exception(state, RuntimeError(COUNT_ERROR))
+    finally:
+        generating.end_generation()
+        lease.release()
+
+    assert refused.status_code == 507
+    shed = state.dashboard.memory_guard_events[-1]
+    assert shed["cow_prefix_evicted"] == 1
+    assert shed["cow_prefix_released_bytes"] == 1024
+    assert idle_ref() is None
+    assert leased_ref() is not None
+    assert store.lookup(idle_id) is None
+    assert store.lookup(leased_id) is not None
+    assert "idle GPU caches" in refused.detail
+    assert "Restart the engine" not in refused.detail
+
+
+def test_resource_count_shed_releases_vision_embed_cache_and_idle_retrieval_models(monkeypatch):
+    """Cached vision embeddings and idle retrieval weights hold Metal buffers too;
+    shed idle entries while sparing any retrieval model pinned by an active request."""
+    from pathlib import Path
+    from mtplx.retrieval import RetrievalRegistry, RetrievalSpec
+
+    monkeypatch.setattr(
+        "mtplx.hf_loader.resolve_model_path",
+        lambda ref, cache_dir=None: Path("/models") / str(ref).rsplit("/", 1)[-1],
+    )
+    registry = RetrievalRegistry()
+    idle_spec = RetrievalSpec("idle-embed", "org/idle-embed", "embedding")
+    busy_spec = RetrievalSpec("busy-embed", "org/busy-embed", "embedding")
+    registry.register(idle_spec)
+    registry.register(busy_spec)
+
+    with registry._acquire(idle_spec) as idle_backend:
+        idle_backend._model = object()
+        idle_backend.weight_bytes = 512_000_000
+
+    class _VisionTensor:
+        pass
+
+    vision_obj = _VisionTensor()
+    vision_ref = weakref.ref(vision_obj)
+    with srv._VISION_EMBED_CACHE_LOCK:
+        srv._VISION_EMBED_CACHE[("img-sha", 1)] = (vision_obj, 64, (1, 8, 8))
+    del vision_obj
+
+    state, _manager, _metal, generating, _live_key, _idle_keys = _engine(idle_sessions=0)
+    state.retrieval = registry
+    try:
+        with registry._acquire(busy_spec) as busy_backend:
+            busy_backend._model = object()
+            busy_backend.weight_bytes = 256_000_000
+            refused = srv._allocation_failure_http_exception(state, RuntimeError(COUNT_ERROR))
+            assert busy_backend.loaded is True
+    finally:
+        generating.end_generation()
+
+    assert refused.status_code == 507
+    shed = state.dashboard.memory_guard_events[-1]
+    assert shed["vision_cache_evicted"] == 1
+    assert shed["retrieval_unloaded"] == 1
+    assert shed["retrieval_freed_bytes"] == 512_000_000
+    assert idle_backend.loaded is False
+    assert vision_ref() is None
+
+
+def test_anonymous_bank_entries_evict_cleanly_and_prefill_plan_classifies_count_shed():
+    """Anonymous (session_id=None) entries must not put 'None' in released_sessions,
+    and resource_count_failure evictions classify as CAUSE_FREED_FOR_MEMORY."""
+    from mtplx.prefill_plan import CAUSE_FREED_FOR_MEMORY, explain_reread, reread_facts
+
+    state, manager, metal, generating, live_key, idle_keys = _engine(idle_sessions=1)
+    anon_key = _put(manager.bank, metal, range(90_000, 91_000), session_id=None, nbytes=1 * GIB)
+    try:
+        srv._allocation_failure_http_exception(state, RuntimeError(COUNT_ERROR))
+    finally:
+        generating.end_generation()
+
+    shed = state.dashboard.memory_guard_events[-1]
+    assert "None" not in shed["released_sessions"]
+    assert shed["released_sessions"] == ["anon-0"]
+    assert shed["released_entries"] == 2
+    assert anon_key not in manager.bank._entries
+    assert live_key in manager.bank._entries
+
+    facts = reread_facts(
+        session_bank=manager.bank,
+        session_id="anon-0",
+        bank_ids=list(range(10_000, 11_000)),
+        restore_point=0,
+        source="none",
+    )
+    assert explain_reread(facts, session_served_before=True)["cause"] == CAUSE_FREED_FOR_MEMORY
+
+
+def test_allocation_failure_shed_also_runs_gc_collect_before_clear_cache(monkeypatch):
+    import mlx.core as mx
+
+    state, _manager, _metal, generating, _live_key, _idle_keys = _engine(idle_sessions=1)
+    events: list[str] = []
+    real_gc_collect = gc.collect
+
+    monkeypatch.setattr(
+        srv.gc, "collect", lambda *a, **kw: (events.append("gc.collect"), real_gc_collect(*a, **kw))[1]
+    )
+    monkeypatch.setattr(mx, "clear_cache", lambda: events.append("mx.clear_cache"))
+    try:
+        receipt = srv._shed_after_allocation_failure(state)
+    finally:
+        generating.end_generation()
+
+    assert events == ["gc.collect", "mx.clear_cache"]
+    assert receipt["cache_cleared"] is True
+    assert "gc_collected" in receipt
