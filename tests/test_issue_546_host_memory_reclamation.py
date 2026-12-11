@@ -336,3 +336,181 @@ def test_admin_cache_clear_skips_host_reclaim_when_model_lock_busy(monkeypatch):
         }
     finally:
         state.lock.release()
+
+
+def test_admin_cache_clear_serializes_through_model_scheduler_without_racing_step(
+    monkeypatch,
+):
+    pytest.importorskip("fastapi")
+    from pathlib import Path
+    import sys
+    import threading
+    from fastapi.testclient import TestClient
+
+    tests_dir = str(Path(__file__).resolve().parent)
+    if tests_dir not in sys.path:
+        sys.path.insert(0, tests_dir)
+    from test_server_openai import _fake_state
+    from mtplx.model_scheduler import ModelWorkScheduler
+    import mtplx.server.openai as openai_mod
+
+    class _FakeQwen4Model:
+        def __init__(self):
+            self._last_widened = None
+            self.clear_calls = 0
+
+        def clear_host_caches(self) -> dict[str, int]:
+            self.clear_calls += 1
+            self._last_widened = None
+            return {"decode_run_fns": 0, "staged_ple": 0, "ple_hot_rows": 0}
+
+    state = _fake_state()
+    model = _FakeQwen4Model()
+    state.runtime.model = model
+    scheduler = ModelWorkScheduler(name="test-admin-clear-race", idle_grace_s=0.01)
+    state.model_scheduler = scheduler
+
+    reclaim_queued = threading.Event()
+    real_submit_fg = scheduler.submit_foreground
+
+    def spy_submit_fg(*args, **kwargs):
+        fut = real_submit_fg(*args, **kwargs)
+        if kwargs.get("batch_key") == "admin.cache_clear":
+            reclaim_queued.set()
+        return fut
+
+    monkeypatch.setattr(scheduler, "submit_foreground", spy_submit_fg)
+
+    monkeypatch.setattr(
+        openai_mod,
+        "_clear_mlx_cache_after_request",
+        lambda *_a, **_kw: {"cleared": True, "reason": "admin_cache_clear"},
+    )
+
+    events: list[str] = []
+    reclaim_meta: dict[str, object] = {}
+    real_reclaim = gen.reclaim_host_caches
+
+    def spy_reclaim(runtime=None):
+        reclaim_meta["thread_id"] = threading.get_ident()
+        reclaim_meta["lock_held"] = bool(state.lock.locked())
+        events.append("reclaim_start")
+        out = real_reclaim(runtime)
+        events.append("reclaim_end")
+        return out
+
+    monkeypatch.setattr(gen, "reclaim_host_caches", spy_reclaim)
+
+    sentinel = object()
+    step_mid_forward = threading.Event()
+    allow_step_resume = threading.Event()
+    step_widened_after: list[object] = []
+
+    def synthetic_v3_step():
+        # Mirrors V3ServerSchedulerAdapter._owner_pump: executes on the
+        # ModelWorkScheduler owner thread WITHOUT holding state.lock.
+        assert not state.lock.locked()
+        events.append("step_start")
+        model._last_widened = sentinel
+        step_mid_forward.set()
+        assert allow_step_resume.wait(timeout=5.0)
+        widened_after = model._last_widened
+        step_widened_after.append(widened_after)
+        events.append("step_end")
+        return widened_after
+
+    try:
+        step_fut = scheduler.submit_foreground(
+            synthetic_v3_step, batch_key="v3.scheduler"
+        )
+        assert step_mid_forward.wait(timeout=5.0)
+
+        client = TestClient(openai_mod.create_app(state))
+        http_result: dict[str, object] = {}
+
+        def call_admin_clear():
+            resp = client.post("/admin/cache/clear")
+            http_result["status_code"] = resp.status_code
+            http_result["payload"] = resp.json()
+
+        http_thread = threading.Thread(target=call_admin_clear, daemon=True)
+        http_thread.start()
+
+        # Wait until /admin/cache/clear has queued its owner job behind the
+        # active V3 step (without mutating _last_widened while mid-step).
+        assert reclaim_queued.wait(timeout=5.0)
+        assert scheduler.foreground_pending() >= 1
+        assert model._last_widened is sentinel
+        assert model.clear_calls == 0
+
+        allow_step_resume.set()
+        assert step_fut.result(timeout=5.0) is sentinel
+        http_thread.join(timeout=5.0)
+        assert not http_thread.is_alive()
+
+        assert http_result["status_code"] == 200
+        assert step_widened_after == [sentinel]
+        assert model._last_widened is None
+        assert model.clear_calls == 1
+        assert reclaim_meta["thread_id"] == scheduler.owner_thread_id
+        assert reclaim_meta["lock_held"] is True
+        assert events == ["step_start", "step_end", "reclaim_start", "reclaim_end"]
+    finally:
+        allow_step_resume.set()
+        scheduler.shutdown(wait=True, cancel_futures=True)
+
+
+def test_admin_cache_clear_times_out_cleanly_when_model_scheduler_busy(monkeypatch):
+    from pathlib import Path
+    import sys
+    import threading
+
+    tests_dir = str(Path(__file__).resolve().parent)
+    if tests_dir not in sys.path:
+        sys.path.insert(0, tests_dir)
+    from test_server_openai import _fake_state
+    from mtplx.model_scheduler import ModelWorkScheduler
+    import mtplx.server.openai as openai_mod
+
+    state = _fake_state()
+    scheduler = ModelWorkScheduler(name="test-admin-clear-timeout", idle_grace_s=0.01)
+    state.model_scheduler = scheduler
+
+    reclaim_called = threading.Event()
+    monkeypatch.setattr(
+        gen,
+        "reclaim_host_caches",
+        lambda *_a, **_kw: (reclaim_called.set(), {})[1],
+    )
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_owner_step():
+        started.set()
+        release.wait(timeout=5.0)
+
+    try:
+        step_fut = scheduler.submit_foreground(slow_owner_step, batch_key="v3.scheduler")
+        assert started.wait(timeout=5.0)
+
+        result = openai_mod._reclaim_host_caches_for_admin(
+            state,
+            mlx_cleanup={"cleared": True, "reason": "admin_cache_clear"},
+            wait_s=0.1,
+        )
+        assert result == {
+            "skipped": True,
+            "reason": "model_scheduler_busy",
+        }
+        # State lock must never be left held on timeout.
+        assert not state.lock.locked()
+
+        release.set()
+        step_fut.result(timeout=5.0)
+        # Cancelled queued job must not run after the step completes.
+        assert not reclaim_called.is_set()
+    finally:
+        release.set()
+        scheduler.shutdown(wait=True, cancel_futures=True)
+

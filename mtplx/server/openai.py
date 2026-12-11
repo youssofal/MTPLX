@@ -38352,6 +38352,103 @@ def _clear_mlx_cache_after_request(
             lock.release()
 
 
+def _active_model_scheduler(state: Any) -> Any | None:
+    """Return the live model-owner scheduler for ``state`` (or its V3 adapter)."""
+    scheduler = getattr(state, "model_scheduler", None)
+    if scheduler is None:
+        v3_scheduler = getattr(state, "v3_scheduler", None)
+        if v3_scheduler is not None:
+            scheduler = getattr(v3_scheduler, "model_scheduler", None)
+    if scheduler is None or not callable(getattr(scheduler, "submit_foreground", None)):
+        return None
+    if bool(getattr(scheduler, "_shutdown", False)):
+        return None
+    thread = getattr(scheduler, "_thread", None)
+    if thread is not None and not bool(thread.is_alive()):
+        return None
+    return scheduler
+
+
+def _reclaim_host_caches_for_admin(
+    state: Any,
+    *,
+    mlx_cleanup: Any = None,
+    wait_s: float = 5.0,
+) -> dict[str, Any]:
+    """Reclaim host caches serialized behind the model owner when active.
+
+    V3 batched steps run on ``ModelWorkScheduler`` without holding
+    ``state.lock`` and read model-owned temporaries (such as
+    ``_last_widened``) across a single forward/verify step. Queuing host
+    cache reclamation as a foreground owner job ensures an in-flight batch
+    step completes before ``reclaim_host_caches`` clears model-owned state,
+    while taking ``state.lock`` inside the owner job preserves serialization
+    with lock-guarded paths. Waiting for the owner stays outside
+    ``state.lock`` with a bounded timeout so admin calls never deadlock.
+    """
+    mlx_lock_busy = (
+        isinstance(mlx_cleanup, dict) and mlx_cleanup.get("reason") == "model_lock_busy"
+    )
+    bounded_wait_s = max(0.0, float(wait_s))
+
+    def _run_under_lock(*, lock_wait_s: float) -> dict[str, Any]:
+        lock = getattr(state, "lock", None)
+        lock_acquired = False
+        if lock is not None and hasattr(lock, "acquire"):
+            if lock_wait_s <= 0.0:
+                lock_acquired = bool(lock.acquire(blocking=False))
+            else:
+                lock_acquired = bool(lock.acquire(timeout=lock_wait_s))
+            if not lock_acquired:
+                return {
+                    "skipped": True,
+                    "reason": "model_lock_busy",
+                }
+        try:
+            from mtplx.generation import reclaim_host_caches
+
+            return reclaim_host_caches(getattr(state, "runtime", None))
+        except Exception as exc:
+            return {"error": repr(exc)}
+        finally:
+            if lock_acquired:
+                lock.release()
+
+    scheduler = _active_model_scheduler(state)
+    if scheduler is not None:
+        is_owner_fn = getattr(scheduler, "is_owner_thread", None)
+        on_owner = bool(is_owner_fn()) if callable(is_owner_fn) else False
+        if not on_owner:
+            owner_lock_wait_s = 0.0 if mlx_lock_busy else min(1.0, bounded_wait_s)
+            try:
+                fut = scheduler.submit_foreground(
+                    lambda: _run_under_lock(lock_wait_s=owner_lock_wait_s),
+                    batch_key="admin.cache_clear",
+                )
+            except Exception as exc:
+                return {
+                    "skipped": True,
+                    "reason": "model_scheduler_unavailable",
+                    "error": repr(exc),
+                }
+            try:
+                if hasattr(fut, "result"):
+                    return fut.result(timeout=max(0.1, bounded_wait_s))
+                return fut
+            except TimeoutError:
+                cancel = getattr(fut, "cancel", None)
+                if callable(cancel):
+                    cancel()
+                return {
+                    "skipped": True,
+                    "reason": "model_scheduler_busy",
+                }
+            except Exception as exc:
+                return {"error": repr(exc)}
+
+    return _run_under_lock(lock_wait_s=0.0 if mlx_lock_busy else bounded_wait_s)
+
+
 def _return_mlx_pool_when_owner_idle(state: Any) -> dict[str, Any]:
     """The model owner has had no work for its idle grace (a second): hand
     the MLX buffer pool back to macOS.
@@ -56163,32 +56260,11 @@ def create_app(state: ServerState) -> FastAPI:
             lock_wait_s=5.0,
         )
         cleared["mlx_cache_cleanup"] = mlx_cleanup
-        lock = getattr(state, "lock", None)
-        lock_acquired = False
-        lock_busy = False
-        if lock is not None and hasattr(lock, "acquire"):
-            if isinstance(mlx_cleanup, dict) and mlx_cleanup.get("reason") == "model_lock_busy":
-                lock_acquired = bool(lock.acquire(blocking=False))
-            else:
-                lock_acquired = bool(lock.acquire(timeout=5.0))
-            lock_busy = not lock_acquired
-        if lock_busy:
-            cleared["host_caches_cleared"] = {
-                "skipped": True,
-                "reason": "model_lock_busy",
-            }
-        else:
-            try:
-                from mtplx.generation import reclaim_host_caches
-
-                cleared["host_caches_cleared"] = reclaim_host_caches(
-                    getattr(state, "runtime", None)
-                )
-            except Exception as exc:
-                cleared["host_caches_cleared"] = {"error": repr(exc)}
-            finally:
-                if lock_acquired:
-                    lock.release()
+        cleared["host_caches_cleared"] = _reclaim_host_caches_for_admin(
+            state,
+            mlx_cleanup=mlx_cleanup,
+            wait_s=5.0,
+        )
         # The MLX peak-memory counter is process-monotonic. After the bank and
         # the MLX buffer cache are dropped, the old high-water mark describes
         # freed allocations, so per-request ``peak_memory_bytes`` would keep
