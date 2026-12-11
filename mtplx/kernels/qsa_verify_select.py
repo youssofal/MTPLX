@@ -121,7 +121,7 @@ _SCORES_SOURCE = r"""
     const size_t raw_base = row_idx * HEADS * nb;
     const size_t out_base = row_idx * nb;
     for (uint b = thread_position_in_grid.x; b < nb; b += stride) {
-        const device float* column = raw + raw_base + b;
+        auto column = raw + raw_base + b;
         // MLX's small column reduce: +0, then the heads in order.
         float total = 0.0f;
         for (uint h = 0; h < HEADS; ++h) {
@@ -495,7 +495,7 @@ _MASK_SOURCE = r"""
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const int qpos = pos[0] + int(s);
     const int visible = (qpos + 1) / RATIO;
-    const device uint32_t* top = part + size_t(s) * nb + (nb - k);
+    auto top = part + size_t(s) * nb + (nb - k);
     for (uint j = tid; j < k; j += lanes) {
         uint block = top[j];
         if (int(block) < visible) {
@@ -538,7 +538,7 @@ _MASK_CHUNKED_SOURCE = r"""
     const size_t width = size_t(total_blocks) * size_t(RATIO);
     const uint n_chunks = uint((width + size_t(CHUNK) - 1u) / size_t(CHUNK));
     const uint stride_tgs = threadgroups_per_grid.x;
-    const device uint32_t* top = part + size_t(s) * cols + (cols - k);
+    auto top = part + size_t(s) * cols + (cols - k);
     device bool* row = mask + size_t(s) * width;
 
     for (uint chunk_idx = threadgroup_position_in_grid.x; chunk_idx < n_chunks; chunk_idx += stride_tgs) {
@@ -953,7 +953,7 @@ _RADIX_TOPK_SOURCE = r"""
     const uint row = threadgroup_position_in_grid.y;
     const uint nb = masked_shape[1];
     const uint k_eff = metal::min(uint(TOPK), nb);
-    const device float* row_ptr = masked + size_t(row) * size_t(nb);
+    auto row_ptr = masked + size_t(row) * size_t(nb);
 
     uint keys[PER];
     for (uint j = 0u; j < PER; ++j) {

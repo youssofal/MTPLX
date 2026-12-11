@@ -1106,7 +1106,7 @@ inline U qsv_exact_sigmoid(U v) {
 _MERGE_PLAIN_SOURCE = r"""
     const uint d = thread_position_in_threadgroup.x;
     const size_t slot = size_t(threadgroup_position_in_grid.y);
-    const device float* ml_base = pml + slot * size_t(NSPLIT) * 2u;
+    auto ml_base = pml + slot * size_t(NSPLIT) * 2u;
     const device float* o_base = pacc + slot * size_t(NSPLIT) * 256u + size_t(d);
 
     float m_max = -INFINITY;
@@ -1138,7 +1138,7 @@ _MERGE_GATED_SOURCE = r"""
     const uint qh = slot / uint(ROWS);
     const uint row = slot - qh * uint(ROWS);
 
-    const device float* ml_base = pml + size_t(slot) * size_t(NSPLIT) * 2u;
+    auto ml_base = pml + size_t(slot) * size_t(NSPLIT) * 2u;
     const device float* o_base = pacc + size_t(slot) * size_t(NSPLIT) * 256u + size_t(d);
 
     float m_max = -INFINITY;

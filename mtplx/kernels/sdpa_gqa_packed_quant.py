@@ -163,9 +163,9 @@ def _quant_partials_kernel():
             + (size_t)kv_head_idx * v_head_seq * KROW
             + (size_t)block_idx * KROW
             + simd_lid * k_bytes_per_thread;
-        const device float* ks_ptr = k_scale
+        auto ks_ptr = k_scale
             + (size_t)kv_head_idx * k_head_seq + block_idx;
-        const device float* vs_ptr = v_scale
+        auto vs_ptr = v_scale
             + (size_t)kv_head_idx * v_head_seq + block_idx;
 
         const int n_full = n_kv - QL;
@@ -380,9 +380,9 @@ def _quant_partials_kernel():
             const device uint8_t* v_tail = v_q
                 + (size_t)kv_head_idx * v_head_seq * KROW
                 + (size_t)n0 * KROW + simd_lid * k_bytes_per_thread;
-            const device float* ks_tail = k_scale
+            auto ks_tail = k_scale
                 + (size_t)kv_head_idx * k_head_seq + n0;
-            const device float* vs_tail = v_scale
+            auto vs_tail = v_scale
                 + (size_t)kv_head_idx * v_head_seq + n0;
             for (int n = n0; n < n_kv; n += blocks) {
                 const U ks = static_cast<U>(*ks_tail);

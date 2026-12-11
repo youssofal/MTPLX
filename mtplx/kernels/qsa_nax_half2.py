@@ -1194,7 +1194,7 @@ _MERGE_SOURCE = r"""
         return;
     }
 
-    const device float* ml_base = ml_part + work * size_t(N_SPLITS) * 2u;
+    auto ml_base = ml_part + work * size_t(N_SPLITS) * 2u;
     const device float* o_base = o_part + work * size_t(N_SPLITS) * size_t(HEAD_DIM) + size_t(d0);
 
     float max_m = -1.0e38f;

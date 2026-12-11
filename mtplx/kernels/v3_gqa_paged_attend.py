@@ -1170,9 +1170,8 @@ _MERGE_SOURCE = r"""
 
         float local_l = 0.0f;
         for (int s = d; s < n_splits; s += D) {
-            const float2 ms = *reinterpret_cast<const device float2*>(
-                part_ml + (base_bh + size_t(s) * stride_s) * 2u
-            );
+            const size_t ml_off = (base_bh + size_t(s) * stride_s) * 2u;
+            const float2 ms(part_ml[ml_off], part_ml[ml_off + 1u]);
             const float w = (ms.x == -INFINITY || big == -INFINITY)
                 ? 0.0f
                 : metal::fast::exp2(ms.x - big);
@@ -1198,9 +1197,8 @@ _MERGE_SOURCE = r"""
             big = metal::max(big, part_ml[(base_bh + size_t(s) * stride_s) * 2u]);
         }
         for (int s = 0; s < n_splits; ++s) {
-            const float2 ms = *reinterpret_cast<const device float2*>(
-                part_ml + (base_bh + size_t(s) * stride_s) * 2u
-            );
+            const size_t ml_off = (base_bh + size_t(s) * stride_s) * 2u;
+            const float2 ms(part_ml[ml_off], part_ml[ml_off + 1u]);
             const float w = (ms.x == -INFINITY || big == -INFINITY)
                 ? 0.0f
                 : metal::fast::exp2(ms.x - big);

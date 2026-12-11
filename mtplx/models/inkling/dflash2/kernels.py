@@ -957,8 +957,8 @@ _SELECTOR_EDGE_SOURCE = r"""
     const float cap = params[0];
     const float edge_w = params[1];
     const int total_rows = 1 + metal::max(0, M - 1) * K;
-    const device int* cands_b = cands + size_t(b_lane) * size_t(M * K);
-    const device float* unary_b = unary + size_t(b_lane) * size_t(M * K);
+    auto cands_b = cands + size_t(b_lane) * size_t(M * K);
+    auto unary_b = unary + size_t(b_lane) * size_t(M * K);
     const device T* hp_b = h_proj + size_t(b_lane) * size_t(M * R);
 
     const int pos = (row == 0u) ? 0 : (1 + int(row - 1u) / K);
@@ -1271,11 +1271,12 @@ inline float df2_sigmoid(float x) {
     return z / (1.0f + z);
 }
 
+template <typename InterceptPtr>
 inline float df2_calib_predict(
     float q_prob,
     int depth,
     float slope,
-    const device float* intercepts,
+    InterceptPtr intercepts,
     int max_d
 ) {
     float p = metal::clamp(q_prob, 1e-6f, 1.0f - 1e-6f);
@@ -1303,8 +1304,8 @@ _TREE_BUILDER_SOURCE = r"""
     const uint b_lane = threadgroup_position_in_grid.y;
     if (b_lane >= uint(B)) return;
 
-    const device int* pi = params_i + size_t(b_lane) * 9u;
-    const device float* pf = params_f + size_t(b_lane) * 6u;
+    auto pi = params_i + size_t(b_lane) * 9u;
+    auto pf = params_f + size_t(b_lane) * 6u;
     const int max_w = metal::clamp(pi[0], 1, MAX_W);
     const int max_children = metal::clamp(pi[1], 1, K);
     const int anchor_id = pi[2];
@@ -1321,10 +1322,10 @@ _TREE_BUILDER_SOURCE = r"""
     const float prop_top_p = pf[4];
     const float prop_min_p = pf[5];
 
-    const device int* cands_b = cands + size_t(b_lane) * size_t(M * K);
-    const device float* s0_b = scores0 + size_t(b_lane) * size_t(K);
-    const device float* se_b = scores_edges + size_t(b_lane) * size_t(metal::max(1, M - 1) * K * K);
-    const device int* copy_b = copy_ids + size_t(b_lane) * size_t(MAX_COPY);
+    auto cands_b = cands + size_t(b_lane) * size_t(M * K);
+    auto s0_b = scores0 + size_t(b_lane) * size_t(K);
+    auto se_b = scores_edges + size_t(b_lane) * size_t(metal::max(1, M - 1) * K * K);
+    auto copy_b = copy_ids + size_t(b_lane) * size_t(MAX_COPY);
     const int copy_len = metal::clamp(copy_lens[b_lane], 0, MAX_COPY);
 
     threadgroup int raw_tok[MAX_W];

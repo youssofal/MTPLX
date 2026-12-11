@@ -447,7 +447,8 @@ CONTROLLER_DOWN_NAX = """
         const int gr = own_row + (ok ? lr : 0);
         x_feed.ptr[q] = x + (size_t(gr) * uint(NS) + uint(SRC)) * uint(D) + size_t(place.x);
         m_feed.ptr[q] = msg + (size_t(gr) * uint(NM) + uint(MSG)) * uint(D) + size_t(place.x);
-        const float2 iv = ok ? *reinterpret_cast<const device float2*>(inv + size_t(gr) * 2u) : float2(0.0f);
+        const size_t inv_off = size_t(gr) * 2u;
+        const float2 iv = ok ? float2(inv[inv_off], inv[inv_off + 1u]) : float2(0.0f);
         x_feed.inv[q] = iv.x;
         m_feed.inv[q] = iv.y;
     }
@@ -503,9 +504,8 @@ CONTROLLER_DOWN_NAX_3 = """
         const int gr = own_row + (ok ? lr : 0);
         x_feed.ptr[q] = x + (size_t(gr) * uint(NS) + src) * uint(D) + size_t(place.x);
         m_feed.ptr[q] = msg + (size_t(gr) * uint(NM) + ctrl) * uint(D) + size_t(place.x);
-        const float2 iv = ok
-            ? *reinterpret_cast<const device float2*>(inv + size_t(gr) * 6u + size_t(ctrl) * 2u)
-            : float2(0.0f);
+        const size_t inv_off = size_t(gr) * 6u + size_t(ctrl) * 2u;
+        const float2 iv = ok ? float2(inv[inv_off], inv[inv_off + 1u]) : float2(0.0f);
         x_feed.inv[q] = iv.x;
         m_feed.inv[q] = iv.y;
     }

@@ -2018,7 +2018,7 @@ _SPLITK_SOURCE = r"""
 _SPLITK_MERGE_SOURCE = r"""
     const uint d = thread_position_in_threadgroup.x;
     const size_t slot = size_t(threadgroup_position_in_grid.y);
-    const device float* ml_base = pml + slot * size_t(NSPLIT) * 2u;
+    auto ml_base = pml + slot * size_t(NSPLIT) * 2u;
     const device float* o_base = pacc + slot * size_t(NSPLIT) * 256u + size_t(d);
 
     float m_max = -INFINITY;
