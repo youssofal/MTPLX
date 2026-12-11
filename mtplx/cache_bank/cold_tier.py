@@ -1455,6 +1455,7 @@ class SessionBankColdTier:
         draft_head_identity: str | None = None,
         policy_fingerprint: str | None = None,
         trunk_fingerprint: str | None = None,
+        require_mtp_history: bool | None = None,
     ) -> int:
         """Length of the longest stored entry that is a whole prefix of
         ``token_ids``, read from the manifest alone (no tensor is read).
@@ -1490,13 +1491,15 @@ class SessionBankColdTier:
                 epoch = row["mtp_snapshot_epoch"]
                 if epoch is not None and int(epoch) != int(row["snapshot_epoch"]):
                     continue
-                if hidden_variant is not None and not _row_carries_generation_state(row):
-                    continue
                 prefix = tuple(
                     int(token) for token in json.loads(str(row["token_ids_json"]))
                 )
-                if prefix and tokens[: len(prefix)] == prefix:
-                    return len(prefix)
+                if not (prefix and tokens[: len(prefix)] == prefix):
+                    continue
+                if hidden_variant is not None and not _row_carries_generation_state(row):
+                    if require_mtp_history is not False or len(tokens) <= len(prefix):
+                        continue
+                return len(prefix)
         except Exception as exc:
             logger.warning(
                 "SessionBank SSD exact-prefix probe failed: %s: %s",

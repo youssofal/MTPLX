@@ -241,6 +241,12 @@ export const useDashboardStore = create<DashboardStore>((set, get) => ({
               lastCompletedPrefill: { ...baseState, when_s: event.when_s },
             };
           });
+        } else if (event.phase === "cancelled") {
+          set((state) => {
+            const next = { ...state.activePrefillByRequest };
+            delete next[key];
+            return { activePrefillByRequest: next };
+          });
         } else {
           set((state) => ({
             activePrefillByRequest: {

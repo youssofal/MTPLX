@@ -2665,12 +2665,12 @@ def route_logits_shared_prerotate(
 
 
 def _route_tail_max_tg_threads() -> int:
-    """Cap threadgroup size: 256 on M1/M2 (Apple7/Apple8), 512 on M3/M4 or fallback, 1024 on NAX."""
+    """Cap threadgroup size: 256 on M1/M2/unknown/fallback, 512 on M3/M4, 1024 on NAX."""
     if nax_detect.nax_available():
         return 1024
-    from mtplx.kernels.hc_prefill import is_m1_m2_gpu
+    from mtplx.kernels.hc_prefill import device_high_register_threadgroup_cap
 
-    if not nax_detect.gpu_family_fallback_forced() and is_m1_m2_gpu():
+    if device_high_register_threadgroup_cap() < 1024:
         return 256
     return 512
 

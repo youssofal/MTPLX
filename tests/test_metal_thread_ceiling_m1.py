@@ -358,14 +358,15 @@ def test_device_threadgroup_cap_and_gdn_tgy_clamp(monkeypatch) -> None:
         hc_prefill.device_threadgroup_cap.cache_clear()
         assert hc_prefill.device_threadgroup_cap() == expected, arch
 
-    # Rehearsal switch forces 512 even on M5 and clamps GDN env override to <= 16.
+    # Rehearsal switch forces M1/M2 safety ceiling even on M5 and clamps GDN env override to <= 8 (256 threads).
     monkeypatch.setattr(nax_detect, "gpu_architecture", lambda: "applegpu_g17s")
     hc_prefill.device_threadgroup_cap.cache_clear()
     monkeypatch.setenv(nax_detect.FORCE_FALLBACK_ENV, "1")
     assert hc_prefill.device_threadgroup_cap() == 512
-    assert gdn_capture._safe_gdn_tgy(128, 32) == 16
+    assert hc_prefill.device_high_register_threadgroup_cap() == 256
+    assert gdn_capture._safe_gdn_tgy(128, 32) == 8
     monkeypatch.setenv("MTPLX_LINEAR_GDN_FROM_CONV_TGY", "32")
-    assert gdn_capture._safe_gdn_tgy(128, 8) == 16
+    assert gdn_capture._safe_gdn_tgy(128, 8) == 8
     monkeypatch.delenv(nax_detect.FORCE_FALLBACK_ENV, raising=False)
     assert gdn_capture._safe_gdn_tgy(128, 32) == 32
 

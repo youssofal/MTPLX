@@ -240,18 +240,18 @@ def _default_stream_dtype():
 
 
 def _max_norm_tg_threads() -> int:
-    """Device threadgroup cap: 256 on M1/M2 (Apple7/Apple8), 512 on M3/M4 or fallback, 1024 on NAX."""
+    """Device threadgroup cap: 256 on M1/M2/unknown/fallback, 512 on M3/M4, 1024 on NAX."""
 
     try:
         from mtplx import nax_detect
 
         if nax_detect.nax_available():
             return 1024
-        if not nax_detect.gpu_family_fallback_forced() and is_m1_m2_gpu():
+        if device_high_register_threadgroup_cap() < 1024:
             return 256
         return 512
     except Exception:
-        return 512
+        return 256
 
 
 def _norm_tg_threads(hidden_size: int, *, max_tg_threads: int | None = None) -> int:

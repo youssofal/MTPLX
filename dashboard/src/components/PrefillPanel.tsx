@@ -120,9 +120,10 @@ function ActiveCard({
   view: Extract<ReturnType<typeof usePrimaryActivePrefill>, { active: true }>;
   liveElapsed: number;
 }) {
+  const newDone = Math.max(0, view.tokens_done - (view.cached_tokens ?? 0));
   const liveTokS =
-    view.tokens_done > 0 && liveElapsed > 0
-      ? view.tokens_done / liveElapsed
+    newDone > 0 && liveElapsed > 0
+      ? newDone / liveElapsed
       : view.prefill_tok_s;
   const remaining = Math.max(0, view.tokens_total - view.tokens_done);
   const etaS =

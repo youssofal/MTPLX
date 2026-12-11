@@ -1541,10 +1541,15 @@ def _ple_norm_gate_norm_kernel(
     max_tg_threads: int = 512,
 ):
     inv_sqrt_h = 1.0 / math.sqrt(float(hidden_size))
-    # Match MLX rms_single_row threadgroup geometry (N_READS=4 contiguous elements/thread),
-    # clamped to <= 256 threads on M1/M2 (Apple7/Apple8 register pressure) and <= 512 on M3+.
+    # Match MLX rms_single_row logical reduction geometry (up to 512 logical
+    # lanes, N_READS=4 contiguous elements/lane), while clamping physical launch
+    # width to <= 256 threads on M1/M2 (Apple7/Apple8 register pressure) and
+    # <= 512 on M3+. Virtual simdgroup passes keep FP32/FP16 sums bit-identical
+    # between 256-thread and 512-thread launches.
+    logical_tg = min(512, max(32, ((hidden_size + 127) // 128) * 32))
+    logical_sg = logical_tg // 32
     cap = max(32, min(512, (int(max_tg_threads) // 32) * 32))
-    tg_threads = min(cap, max(32, ((hidden_size + 127) // 128) * 32))
+    tg_threads = min(cap, logical_tg)
     num_sg = tg_threads // 32
     header = (
         _METAL_HEADER
@@ -1553,6 +1558,8 @@ def _ple_norm_gate_norm_kernel(
         + f"constant constexpr uint H = {hidden_size}u;\n"
         + f"constant constexpr float RMS_EPS = {float(eps)!r}f;\n"
         + f"constant constexpr float INV_SQRT_H = {float(inv_sqrt_h)!r}f;\n"
+        + f"constant constexpr uint LOGICAL_TG = {logical_tg}u;\n"
+        + f"constant constexpr uint LOGICAL_SG = {logical_sg}u;\n"
         + f"constant constexpr uint TG_THREADS = {tg_threads}u;\n"
         + f"constant constexpr uint NUM_SG = {num_sg}u;\n"
         + "constant constexpr uint N_READS = 4u;\n"
@@ -1576,32 +1583,39 @@ def _ple_norm_gate_norm_kernel(
         threadgroup float tg_q[32];
         threadgroup float tg_scalars[4];
 
-        // Pass 1: exact rms_single_row statistics (N_READS=4 contiguous/thread) for key & hidden.
-        float sum_k = 0.0f;
-        float sum_q = 0.0f;
-        for (uint r = 0u; r < H; r += TG_THREADS * N_READS) {
-            const uint base = r + tid * N_READS;
-            #pragma unroll
-            for (uint i = 0u; i < N_READS; ++i) {
-                const uint d = base + i;
-                if (d < H) {
-                    const float kv = float(key_in[group_off + d]);
-                    const float qv = float(hidden_in[group_off + d]);
-                    sum_k += kv * kv;
-                    sum_q += qv * qv;
-                }
-            }
-        }
-        sum_k = simd_sum(sum_k);
-        sum_q = simd_sum(sum_q);
+        // Pass 1: exact rms_single_row statistics (N_READS=4 contiguous/logical lane)
+        // for key & hidden, preserving the 512-lane reduction tree at 256 threads.
         if (sg == 0u) {
             tg_k[lane] = 0.0f;
             tg_q[lane] = 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane == 0u) {
-            tg_k[sg] = sum_k;
-            tg_q[sg] = sum_q;
+        for (uint pass = 0u; pass * NUM_SG < LOGICAL_SG; ++pass) {
+            const uint lsg = pass * NUM_SG + sg;
+            float sum_k = 0.0f;
+            float sum_q = 0.0f;
+            if (lsg < LOGICAL_SG) {
+                const uint lt = lsg * 32u + lane;
+                for (uint r = 0u; r < H; r += LOGICAL_TG * N_READS) {
+                    const uint base = r + lt * N_READS;
+                    #pragma unroll
+                    for (uint i = 0u; i < N_READS; ++i) {
+                        const uint d = base + i;
+                        if (d < H) {
+                            const float kv = float(key_in[group_off + d]);
+                            const float qv = float(hidden_in[group_off + d]);
+                            sum_k += kv * kv;
+                            sum_q += qv * qv;
+                        }
+                    }
+                }
+            }
+            sum_k = simd_sum(sum_k);
+            sum_q = simd_sum(sum_q);
+            if (lane == 0u && lsg < LOGICAL_SG) {
+                tg_k[lsg] = sum_k;
+                tg_q[lsg] = sum_q;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1618,28 +1632,35 @@ def _ple_norm_gate_norm_kernel(
         const float inv_k = tg_scalars[0];
         const float inv_q = tg_scalars[1];
 
-        // Pass 2: GroupedRMSNorm(key) * GroupedRMSNorm(hidden) dot product.
-        float dot = 0.0f;
-        for (uint r = 0u; r < H; r += TG_THREADS * N_READS) {
-            const uint base = r + tid * N_READS;
-            #pragma unroll
-            for (uint i = 0u; i < N_READS; ++i) {
-                const uint d = base + i;
-                if (d < H) {
-                    const T nk = static_cast<T>(float(key_in[group_off + d]) * inv_k) * norm_key_w[w_off + d];
-                    const T nq = static_cast<T>(float(hidden_in[group_off + d]) * inv_q) * norm_query_w[w_off + d];
-                    const T prod = nk * nq;
-                    dot += float(prod);
-                }
-            }
-        }
-        dot = simd_sum(dot);
+        // Pass 2: GroupedRMSNorm(key) * GroupedRMSNorm(hidden) dot product,
+        // preserving the logical 512-lane reduction tree.
         if (sg == 0u) {
             tg_k[lane] = 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane == 0u) {
-            tg_k[sg] = dot;
+        for (uint pass = 0u; pass * NUM_SG < LOGICAL_SG; ++pass) {
+            const uint lsg = pass * NUM_SG + sg;
+            float dot = 0.0f;
+            if (lsg < LOGICAL_SG) {
+                const uint lt = lsg * 32u + lane;
+                for (uint r = 0u; r < H; r += LOGICAL_TG * N_READS) {
+                    const uint base = r + lt * N_READS;
+                    #pragma unroll
+                    for (uint i = 0u; i < N_READS; ++i) {
+                        const uint d = base + i;
+                        if (d < H) {
+                            const T nk = static_cast<T>(float(key_in[group_off + d]) * inv_k) * norm_key_w[w_off + d];
+                            const T nq = static_cast<T>(float(hidden_in[group_off + d]) * inv_q) * norm_query_w[w_off + d];
+                            const T prod = nk * nq;
+                            dot += float(prod);
+                        }
+                    }
+                }
+            }
+            dot = simd_sum(dot);
+            if (lane == 0u && lsg < LOGICAL_SG) {
+                tg_k[lsg] = dot;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1663,28 +1684,34 @@ def _ple_norm_gate_norm_kernel(
             gate_sig_out[seq_idx * HC + g] = sig_t;
         }
 
-        // Pass 3: exact rms_single_row sum for norm_conv(value * sig_t) without
-        // writing an intermediate [B, S, HC * H] gated tensor to DRAM!
-        float sum_c = 0.0f;
-        for (uint r = 0u; r < H; r += TG_THREADS * N_READS) {
-            const uint base = r + tid * N_READS;
-            #pragma unroll
-            for (uint i = 0u; i < N_READS; ++i) {
-                const uint d = base + i;
-                if (d < H) {
-                    const T gv = value_in[val_off + d] * sig_t;
-                    const float gf = float(gv);
-                    sum_c += gf * gf;
-                }
-            }
-        }
-        sum_c = simd_sum(sum_c);
+        // Pass 3: exact rms_single_row sum for norm_conv(value * sig_t),
+        // preserving the logical 512-lane reduction tree without DRAM spill.
         if (sg == 0u) {
             tg_k[lane] = 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane == 0u) {
-            tg_k[sg] = sum_c;
+        for (uint pass = 0u; pass * NUM_SG < LOGICAL_SG; ++pass) {
+            const uint lsg = pass * NUM_SG + sg;
+            float sum_c = 0.0f;
+            if (lsg < LOGICAL_SG) {
+                const uint lt = lsg * 32u + lane;
+                for (uint r = 0u; r < H; r += LOGICAL_TG * N_READS) {
+                    const uint base = r + lt * N_READS;
+                    #pragma unroll
+                    for (uint i = 0u; i < N_READS; ++i) {
+                        const uint d = base + i;
+                        if (d < H) {
+                            const T gv = value_in[val_off + d] * sig_t;
+                            const float gf = float(gv);
+                            sum_c += gf * gf;
+                        }
+                    }
+                }
+            }
+            sum_c = simd_sum(sum_c);
+            if (lane == 0u && lsg < LOGICAL_SG) {
+                tg_k[lsg] = sum_c;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1715,7 +1742,10 @@ def _ple_norm_gate_norm_kernel(
     """
     return (
         mx.fast.metal_kernel(
-            name=f"mtplx_ple_norm_gate_norm_hc{hc_count}_h{hidden_size}_{_dtype_tag(dtype)}",
+            name=(
+                f"mtplx_ple_norm_gate_norm_hc{hc_count}_h{hidden_size}_"
+                f"tg{tg_threads}_{_dtype_tag(dtype)}"
+            ),
             input_names=[
                 "key_in",
                 "value_in",

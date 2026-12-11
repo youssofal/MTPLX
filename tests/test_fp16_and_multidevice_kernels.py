@@ -271,15 +271,15 @@ def test_v3_panel_real_probes_succeed_and_expert_block_has_no_noop_probe():
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 def test_moe_grouped_verify_caps_tg_to_512_on_non_nax_and_matches_stock(monkeypatch, dtype):
     monkeypatch.setenv("MTPLX_FORCE_GPU_FAMILY_FALLBACK", "1")
-    assert mgv._route_tail_max_tg_threads() == 512
+    assert mgv._route_tail_max_tg_threads() == 256
 
     e, k, m = 512, 10, 8
     _kern, total_threads = mgv._route_tail_grouped_kernel(m, e, k, True, True, dtype)
-    assert total_threads == 512  # capped from 1024 -> 512 (rows_per_pass=4, passes=2)
+    assert total_threads == 256  # capped to M1/M2 safe fallback ceiling
 
-    # Also verify E=256, M=16 stays <= 512 threads/TG.
+    # Also verify E=256, M=16 stays <= 256 threads/TG.
     _kern2, total_threads2 = mgv._route_tail_grouped_kernel(16, 256, 8, True, False, dtype)
-    assert total_threads2 <= 512
+    assert total_threads2 <= 256
 
     # Bit-exact dispatch at E=512, M=8, K=10 under the 512-thread cap.
     keys = mx.random.split(mx.random.key(3301), 2)
@@ -1256,10 +1256,10 @@ def test_hc_prefill_caps_tg_to_512_on_non_nax_and_matches_stock(monkeypatch, hid
     """Flash-Next (H=2560) and wide trunks (H=4096, H=5120) must respect M1's 512-thread
     TG limit on non-NAX / fallback and remain 100% bit-exact with stock rms_norm."""
     monkeypatch.setenv("MTPLX_FORCE_GPU_FAMILY_FALLBACK", "1")
-    assert hc_prefill._max_norm_tg_threads() == 512
-    assert hc_prefill._norm_tg_threads(2560) == 512
-    assert hc_prefill._norm_tg_threads(4096) == 512
-    assert hc_prefill._norm_tg_threads(5120) == 512
+    assert hc_prefill._max_norm_tg_threads() == 256
+    assert hc_prefill._norm_tg_threads(2560) == 256
+    assert hc_prefill._norm_tg_threads(4096) == 256
+    assert hc_prefill._norm_tg_threads(5120) == 256
     assert hc_prefill._norm_tg_threads(1024) == 256
 
     mx.random.seed(4801 + hidden)

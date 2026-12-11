@@ -132,7 +132,7 @@ export type LifetimeSnapshot = {
 };
 
 export type PrefillState = {
-  phase: "started" | "chunk" | "completed";
+  phase: "started" | "chunk" | "completed" | "cancelled";
   tokens_done?: number;
   tokens_total: number;
   cached_tokens?: number;
@@ -357,7 +357,7 @@ export type PrefillEvent = {
   when_s: number;
   request_id: string;
   session_id: string | null;
-  phase: "started" | "chunk" | "completed";
+  phase: "started" | "chunk" | "completed" | "cancelled";
   tokens_done?: number;
   tokens_total: number;
   cached_tokens?: number;

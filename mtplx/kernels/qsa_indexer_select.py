@@ -1204,26 +1204,119 @@ def qsa_indexer_select_metal(
     if width > int(device_high_register_threadgroup_cap()):
         from mtplx.kernels.v3_qsa_index import qsa_index_select
 
-        v3_out = qsa_index_select(
+        effective_logical = blocks if logical_blocks is None else logical_blocks
+        if mode == "dense_mask":
+            v3_out = qsa_index_select(
+                q,
+                pooled,
+                pos_start=pos_start,
+                total_tokens=total_tokens,
+                block_topk=topk,
+                compress_ratio=ratio,
+                logical_blocks=effective_logical,
+                mode="dense_mask",
+                output_total_tokens=(
+                    kernel_output_tokens if kernel_output_tokens > 0 else None
+                ),
+            )
+            if kernel_output_tokens > 0:
+                cur_w = int(v3_out.shape[-1])
+                if cur_w < kernel_output_tokens:
+                    pad = mx.zeros(
+                        (1, 1, rows, kernel_output_tokens - cur_w), dtype=mx.bool_
+                    )
+                    v3_out = mx.concatenate([v3_out, pad], axis=-1)
+                elif cur_w > kernel_output_tokens:
+                    v3_out = v3_out[..., :kernel_output_tokens]
+                token_positions = mx.arange(kernel_output_tokens, dtype=mx.int32)[
+                    None, None, None, :
+                ]
+                v3_out = mx.logical_and(v3_out, token_positions < total_scalar)
+            return v3_out
+
+        if mode == "row_tokens":
+            block_ids, block_valid, block_scores = qsa_index_select(
+                q,
+                pooled,
+                pos_start=pos_start,
+                total_tokens=total_tokens,
+                block_topk=topk,
+                compress_ratio=ratio,
+                logical_blocks=effective_logical,
+                mode="blocks",
+            )
+            # Preserve the legacy row_tokens slot contract: masked fillers before
+            # winners within min(K, logical), winners sorted by ascending adjusted
+            # score (tie-broken by ascending block_id), trailing padding after
+            # min(K, logical), and causal incomplete tail in the final `ratio` slots.
+            sort_key = mx.where(
+                block_valid,
+                block_scores.astype(mx.float32),
+                mx.array(-mx.inf, dtype=mx.float32),
+            )
+            order = mx.argsort(sort_key, axis=-1)
+            sorted_ids = mx.take_along_axis(block_ids.astype(mx.int32), order, axis=-1)
+            sorted_valid = mx.take_along_axis(block_valid, order, axis=-1)
+
+            logical_clamped = mx.maximum(mx.array(0, dtype=mx.int32), logical_scalar)
+            selected_slots = mx.minimum(mx.array(topk, dtype=mx.int32), logical_clamped)
+            shift = mx.array(topk, dtype=mx.int32) - selected_slots
+            slot_idx = mx.arange(topk, dtype=mx.int32)
+            src_idx = mx.minimum(slot_idx + shift, mx.array(topk - 1, dtype=mx.int32))
+            in_selected = slot_idx < selected_slots
+
+            ordered_ids = mx.take(sorted_ids, src_idx, axis=-1)
+            ordered_valid = mx.logical_and(
+                mx.take(sorted_valid, src_idx, axis=-1), in_selected[None, :]
+            )
+            ordered_ids = mx.where(ordered_valid, ordered_ids, mx.array(0, dtype=mx.int32))
+
+            qpos = pos_scalar + mx.arange(rows, dtype=mx.int32)
+            in_block = mx.arange(ratio, dtype=mx.int32)
+            block_tok_ids = (
+                ordered_ids[:, :, None] * ratio + in_block[None, None, :]
+            ).reshape(rows, topk * ratio)
+            block_tok_valid = mx.broadcast_to(
+                ordered_valid[:, :, None], (rows, topk, ratio)
+            ).reshape(rows, topk * ratio)
+            block_tok_valid = mx.logical_and(
+                block_tok_valid,
+                mx.logical_and(
+                    block_tok_ids <= qpos[:, None],
+                    block_tok_ids < total_scalar,
+                ),
+            )
+            block_tok_ids = mx.where(
+                block_tok_valid, block_tok_ids, mx.array(0, dtype=mx.int32)
+            )
+
+            complete = mx.minimum(
+                logical_clamped,
+                mx.maximum(mx.array(0, dtype=mx.int32), (qpos + 1) // ratio),
+            )
+            tail_tok_ids = complete[:, None] * ratio + in_block[None, :]
+            tail_tok_valid = mx.logical_and(
+                tail_tok_ids <= qpos[:, None],
+                tail_tok_ids < total_scalar,
+            )
+            tail_tok_ids = mx.where(
+                tail_tok_valid, tail_tok_ids, mx.array(0, dtype=mx.int32)
+            )
+            return (
+                mx.concatenate([block_tok_ids, tail_tok_ids], axis=-1),
+                mx.concatenate([block_tok_valid, tail_tok_valid], axis=-1),
+            )
+
+        return qsa_index_select(
             q,
             pooled,
             pos_start=pos_start,
             total_tokens=total_tokens,
             block_topk=topk,
             compress_ratio=ratio,
-            logical_blocks=blocks if logical_blocks is None else logical_blocks,
+            logical_blocks=effective_logical,
             mode=mode,
         )
-        if mode == "dense_mask" and kernel_output_tokens > 0:
-            cur_w = int(v3_out.shape[-1])
-            if cur_w < kernel_output_tokens:
-                pad = mx.zeros(
-                    (1, 1, rows, kernel_output_tokens - cur_w), dtype=mx.bool_
-                )
-                v3_out = mx.concatenate([v3_out, pad], axis=-1)
-            elif cur_w > kernel_output_tokens:
-                v3_out = v3_out[..., :kernel_output_tokens]
-        return v3_out
 
     kernel = _selector_kernel(
         mode,

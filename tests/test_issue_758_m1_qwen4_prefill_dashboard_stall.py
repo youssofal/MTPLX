@@ -907,6 +907,7 @@ def test_block_drafter_default_lane_active_and_near_prefix_one_copy_lease_retent
     monkeypatch.setattr(nax_detect, "lossless_default_dflash2_eligible", lambda family: True)
     monkeypatch.delenv("MTPLX_BLOCK_DRAFTER", raising=False)
     monkeypatch.delenv("MTPLX_SPECULATION_MODE", raising=False)
+    monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL", "1")
 
     assert block_drafter_default_lane_active(rt, speculation_mode=None, mode="mtp") is True
     assert block_drafter_default_lane_active(rt, speculation_mode="mtp", mode="mtp") is False
@@ -1055,6 +1056,7 @@ def test_store_retokenized_history_snapshot_passes_trunk_only_for_block_drafter(
     monkeypatch.setattr(nax_detect, "lossless_default_dflash2_eligible", lambda family: True)
     monkeypatch.delenv("MTPLX_BLOCK_DRAFTER", raising=False)
     monkeypatch.delenv("MTPLX_SPECULATION_MODE", raising=False)
+    monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL", "1")
 
     seen_require: list[Any] = []
 
@@ -1112,3 +1114,960 @@ def test_store_retokenized_history_snapshot_passes_trunk_only_for_block_drafter(
         )
         assert res["stored"] is True
         assert seen_require == [expected], f"spec={spec_mode}: got {seen_require}"
+
+
+# ===========================================================================
+# Part 4: Review Round 1 Fixes (P1 #1-#6 + P2a/P2b)
+# ===========================================================================
+
+
+def test_p1_1_trunk_only_suffix_advance_clears_stale_committed_mtp_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """P1 #1: Extending an entry that already holds committed MTP history with
+    require_mtp_history=False (cycle forward policy) MUST clear committed_mtp_cache
+    instead of publishing a stale 31-row cache stamped with a 36-token epoch."""
+    from mtplx.cache_state import snapshot_cache
+
+    drafter_dir = tmp_path / "block_drafter"
+    drafter_dir.mkdir()
+    (drafter_dir / "config.json").write_text('{"block_size": 8}', encoding="utf-8")
+    (drafter_dir / "model.safetensors").write_bytes(b"fake")
+
+    rt = _make_bank_runtime(one_copy=False)
+    rt.model_path = str(tmp_path)
+    rt.make_mtp_cache = lambda: [_DummyKVCache(0)]
+    monkeypatch.setattr(nax_detect, "lossless_default_dflash2_eligible", lambda family: True)
+    monkeypatch.delenv("MTPLX_BLOCK_DRAFTER", raising=False)
+    monkeypatch.delenv("MTPLX_SPECULATION_MODE", raising=False)
+    monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL", "1")
+
+    # Exact-prefix path: 32-token entry with real 31-row committed MTP history -> +4 = 36 tokens.
+    bank = SessionBank(max_bytes=128 * 1024 * 1024, per_session_max_bytes=128 * 1024 * 1024)
+    prefix32 = list(range(10, 42))
+    trunk32 = [_DummyRecurrentCache(2.0), _DummyKVCache(32)]
+    mtp31 = [_DummyKVCache(31)]
+    entry32 = bank.put(
+        runtime=rt,
+        token_ids=prefix32,
+        cache=trunk32,
+        logits=mx.zeros((1, 32), dtype=mx.float32),
+        hidden=mx.zeros((1, 1, 16), dtype=mx.float16),
+        hidden_variant="post_norm",
+        keep_live_ref=False,
+        session_id="sess-p1-1",
+        template_hash="tmpl-1",
+        mtp_history_policy="committed",
+        draft_head_identity="draft-1",
+        policy_fingerprint="fp-1",
+        gdn_boundaries=[(32, snapshot_untrimmable_cache(trunk32), None)],
+        mtp_history_snapshot=snapshot_cache(mtp31),
+        snapshot_epoch=32,
+        mtp_snapshot_epoch=32,
+    )
+    assert entry32 is not None and entry32.mtp_history_snapshot is not None
+
+    def fake_prefill_suffix(rt_arg, restored_arg, suffix_arg, **kwargs):
+        assert kwargs["mtp_history_policy"] == "cycle"
+        assert restored_arg.mtp_history_cache is None
+        restored_arg.cache[1].offset += len(suffix_arg)
+        return mx.zeros((1, 32), dtype=mx.float32), mx.zeros((1, 1, 16), dtype=mx.float16), 0.01, 0.0
+
+    monkeypatch.setattr("mtplx.generation._prefill_restored_prompt_suffix", fake_prefill_suffix)
+
+    prompt36 = prefix32 + [901, 902, 903, 904]
+    ps_exact = restore_or_prefill_prompt_state(
+        rt,
+        prompt36,
+        base_hidden_variant="post_norm",
+        mtp_history_policy="committed",
+        session_bank=bank,
+        restore_mode="clone",
+        session_id="sess-p1-1",
+        template_hash="tmpl-1",
+        draft_head_identity="draft-1",
+        policy_fingerprint="fp-1",
+        store_prefix_snapshot=False,
+        require_mtp_history=False,
+    )
+    assert ps_exact.cache_hit is True
+    assert ps_exact.cached_tokens == 32
+    assert ps_exact.suffix_tokens == 4
+    assert ps_exact.committed_mtp_cache is None
+
+    # Production postcommit writing prompt36 MUST bank mtp_history_snapshot=None and mtp_snapshot_epoch=None.
+    monkeypatch.setattr(
+        openai_server,
+        "_history_ids_for_postcommit",
+        lambda *a, **kw: (list(prompt36), None),
+    )
+    fake_state = SimpleNamespace(
+        runtime=rt,
+        args=SimpleNamespace(generation_mode="mtp", speculation="auto"),
+        compute_mode="lossless",
+        backend_descriptor=SimpleNamespace(mtp_history_policy="committed"),
+        template_hash="tmpl-1",
+        draft_head_identity="draft-1",
+        sessions=SimpleNamespace(bank=bank),
+        lock=threading.Lock(),
+        begin_foreground=lambda: None,
+        end_foreground=lambda: None,
+    )
+    post_res = openai_server._store_retokenized_history_snapshot(
+        fake_state,
+        session_id="sess-p1-1",
+        messages=[],
+        assistant_content="done",
+        assistant_tool_calls=None,
+        thinking_enabled=True,
+        policy_fingerprint="fp-1",
+    )
+    assert post_res["stored"] is True
+    stored36 = bank._entries.get(tuple(prompt36))
+    assert stored36 is not None
+    assert stored36.mtp_history_snapshot is None
+    assert stored36.mtp_history_cache_ref is None
+    assert stored36.mtp_snapshot_epoch is None
+
+    # Subsequent ordinary committed-MTP request for prompt36 must NOT receive a stale 31-row cache.
+    cold_ran: list[int] = []
+
+    def fake_cold_mtp(rt_arg, pids, **kwargs):
+        cold_ran.append(len(pids))
+        return (
+            [_DummyRecurrentCache(2.0), _DummyKVCache(len(pids))],
+            mx.zeros((1, 32), dtype=mx.float32),
+            mx.zeros((1, 1, 16), dtype=mx.float16),
+            [_DummyKVCache(len(pids) - 1)],
+            0.01,
+            0.01,
+            0,
+        )
+
+    monkeypatch.setattr(
+        "mtplx.generation._prefill_committed_mtp_history_streaming", fake_cold_mtp
+    )
+    ps_ord = restore_or_prefill_prompt_state(
+        rt,
+        prompt36,
+        base_hidden_variant="post_norm",
+        mtp_history_policy="committed",
+        session_bank=bank,
+        restore_mode="clone",
+        session_id="sess-p1-1",
+        template_hash="tmpl-1",
+        draft_head_identity="draft-1",
+        policy_fingerprint="fp-1",
+        store_prefix_snapshot=False,
+    )
+    assert ps_ord.committed_mtp_cache is not None
+    assert int(ps_ord.committed_mtp_cache[0].offset) == 35
+    assert cold_ran == [36]
+
+    # Near-prefix path: 600-token entry with 599-row committed MTP history + boundary at 512 -> 512+4 = 516.
+    bank_near = SessionBank(max_bytes=128 * 1024 * 1024, per_session_max_bytes=128 * 1024 * 1024)
+    shared512 = list(range(100, 100 + 512))
+    full600 = shared512 + list(range(3000, 3088))
+    trunk600 = [_DummyRecurrentCache(3.0), _DummyKVCache(600)]
+    b512 = (512, snapshot_untrimmable_cache(trunk600), mx.zeros((1, 1, 16), dtype=mx.float16))
+    entry600 = bank_near.put(
+        runtime=rt,
+        token_ids=full600,
+        cache=trunk600,
+        logits=mx.zeros((1, 32), dtype=mx.float32),
+        hidden=mx.zeros((1, 1, 16), dtype=mx.float16),
+        hidden_variant="post_norm",
+        keep_live_ref=False,
+        session_id="sess-p1-1-near",
+        template_hash="tmpl-1",
+        mtp_history_policy="committed",
+        draft_head_identity="draft-1",
+        policy_fingerprint="fp-1",
+        gdn_boundaries=[b512],
+        mtp_history_snapshot=snapshot_cache([_DummyKVCache(599)]),
+        snapshot_epoch=600,
+        mtp_snapshot_epoch=600,
+    )
+    assert entry600 is not None
+    ps_near = restore_or_prefill_prompt_state(
+        rt,
+        shared512 + [8001, 8002, 8003, 8004],
+        base_hidden_variant="post_norm",
+        mtp_history_policy="committed",
+        session_bank=bank_near,
+        restore_mode="clone",
+        session_id="sess-p1-1-near",
+        template_hash="tmpl-1",
+        draft_head_identity="draft-1",
+        policy_fingerprint="fp-1",
+        store_prefix_snapshot=False,
+        require_mtp_history=False,
+    )
+    assert ps_near.cache_hit is True
+    assert ps_near.cached_tokens == 512
+    assert ps_near.suffix_tokens == 4
+    assert ps_near.committed_mtp_cache is None
+
+
+def test_p1_2_block_draft_admission_credits_60k_trunk_lease_and_admits(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """P1 #2: On a 64 GiB Mac (45.5 GiB baseline / 48 GiB limit), a block-draft
+    request with a 60,050-token trunk-only lease (checkpoint at 60,000) must
+    credit 60,000 cached tokens and ADMIT a 60,020-token request instead of
+    releasing the lease and raising HTTP 507, while bypass-block-drafter MTP
+    requests still require committed MTP history."""
+    from mtplx.generation import block_drafter_request_lane_active
+
+    drafter_dir = tmp_path / "block_drafter"
+    drafter_dir.mkdir()
+    (drafter_dir / "config.json").write_text('{"block_size": 8}', encoding="utf-8")
+    (drafter_dir / "model.safetensors").write_bytes(b"fake")
+
+    rt = _make_bank_runtime(one_copy=True)
+    rt.model_path = str(tmp_path)
+    monkeypatch.setattr(nax_detect, "lossless_default_dflash2_eligible", lambda family: True)
+    monkeypatch.delenv("MTPLX_BLOCK_DRAFTER", raising=False)
+    monkeypatch.delenv("MTPLX_SPECULATION_MODE", raising=False)
+    monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL", "1")
+    monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL", "1")
+    monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE", "auto")
+
+    # Verify per-request lane eligibility mirrors _maybe_generate_block_draft bypasses.
+    assert block_drafter_request_lane_active(
+        rt, speculation_mode="auto", mode="mtp", sampler=SamplerConfig(temperature=0.0)
+    ) is True
+    assert block_drafter_request_lane_active(
+        rt, speculation_mode="auto", mode="mtp", constraint=object()
+    ) is False
+    assert block_drafter_request_lane_active(
+        rt, speculation_mode="auto", mode="mtp", first_token_logprobs_top_k=5
+    ) is False
+    assert block_drafter_request_lane_active(
+        rt, speculation_mode="mtp", mode="mtp"
+    ) is False
+    assert block_drafter_request_lane_active(
+        rt, speculation_mode="auto", mode="mtp", repetition_stop=True
+    ) is False
+    assert block_drafter_request_lane_active(
+        rt, speculation_mode="auto", mode="mtp", stream_mode=True
+    ) is False
+
+    gib = 1024**3
+    bank = SessionBank(max_bytes=4 * gib, per_session_max_bytes=4 * gib)
+    shared_60k = list(range(1, 60_001))
+    lease_tokens = shared_60k + list(range(200_000, 200_050))
+    req_tokens = shared_60k + list(range(300_000, 300_020))
+
+    live_cache = [_DummyRecurrentCache(4.0), _DummyKVCache(60_050, one_copy=True)]
+    b60k = (60_000, snapshot_untrimmable_cache(live_cache), None)
+    entry = bank.put(
+        runtime=rt,
+        token_ids=lease_tokens,
+        cache=live_cache,
+        logits=mx.zeros((1, 32), dtype=mx.float32),
+        hidden=None,
+        hidden_variant="post_norm",
+        keep_live_ref=True,
+        session_id="pi-64gb",
+        template_hash="tmpl-1",
+        mtp_history_policy="committed",
+        draft_head_identity="draft-1",
+        policy_fingerprint="fp-1",
+        gdn_boundaries=[b60k],
+        mtp_history_snapshot=None,
+        snapshot_epoch=len(lease_tokens),
+        nbytes_override=int(2.2 * gib),
+    )
+    assert entry is not None
+
+    base_identity = {
+        "model_path": str(rt.model_path),
+        "mtp_enabled": True,
+        "template_hash": "tmpl-1",
+        "mtp_history_policy": "committed",
+        "draft_head_identity": "draft-1",
+        "policy_fingerprint": "fp-1",
+    }
+    # Ordinary committed MTP still sees 0 reuse (must not credit trunk-only lease).
+    plan_mtp = bank.restore_plan(req_tokens, near_prefix=True, **base_identity)
+    assert plan_mtp["reuse_tokens"] == 0
+    assert plan_mtp["keys"] == set()
+
+    # Block-draft trunk-only lane credits all 60,000 tokens and protects the lease.
+    bd_identity = {**base_identity, "require_mtp_history": False}
+    plan_bd = bank.restore_plan(req_tokens, near_prefix=True, **bd_identity)
+    assert plan_bd["reuse_tokens"] == 60_000
+    assert plan_bd["mode"] == "near_prefix"
+    assert entry.token_ids in plan_bd["keys"]
+
+    # Production _prefill_admission_shed with synthetic 45.5 GiB baseline / 48 GiB limit.
+    # Qwen4-35B-A3B geometry (~48 KiB KV + aux per token -> 60K cold > 2.8 GiB, > 2.5 GiB room).
+    monkeypatch.setattr(
+        openai_server,
+        "_mlx_memory_stats_live",
+        lambda: {
+            "ok": True,
+            "active_memory_bytes": int(45.5 * gib),
+            "cache_memory_bytes": 0,
+        },
+    )
+    monkeypatch.setattr(openai_server, "_read_system_memory", lambda: None)
+
+    state = SimpleNamespace(
+        runtime=rt,
+        args=SimpleNamespace(generation_mode="mtp", speculation="auto"),
+        compute_mode="lossless",
+        metal_memory_caps={"memory_limit_bytes": int(48 * gib)},
+        memory_plan=SimpleNamespace(
+            kv_bytes_per_token_effective=40 * 1024,
+            aux_bytes_per_token=12 * 1024,
+            prefill_transient_bytes_per_token=0,
+        ),
+        sessions=SimpleNamespace(bank=bank),
+        dashboard=SimpleNamespace(),
+    )
+
+    pricing_bd: dict[str, Any] = {}
+    receipt_bd = openai_server._prefill_admission_shed(
+        state,
+        prompt_ids=req_tokens,
+        session_bank=bank,
+        session_id="pi-64gb",
+        max_new_tokens=256,
+        mtp_depth=3,
+        restore_mode="reference",
+        commit_prompt_prefix=False,
+        restore_identity=bd_identity,
+        pricing=pricing_bd,
+    )
+    assert receipt_bd is None or not receipt_bd.get("refused"), f"unexpected 507: {receipt_bd}"
+    assert entry.token_ids in bank._entries, "usable 60K trunk lease must NOT be released!"
+
+    # Control: bypass-block-drafter MTP request without require_mtp_history=False refuses on 0 reuse.
+    pricing_mtp: dict[str, Any] = {}
+    receipt_mtp = openai_server._prefill_admission_shed(
+        state,
+        prompt_ids=req_tokens,
+        session_bank=bank,
+        session_id="pi-64gb",
+        max_new_tokens=256,
+        mtp_depth=3,
+        restore_mode="reference",
+        commit_prompt_prefix=False,
+        restore_identity=base_identity,
+        pricing=pricing_mtp,
+    )
+    assert receipt_mtp is not None and receipt_mtp.get("refused") is True
+    assert receipt_mtp.get("reusable_prefix_tokens") == 0
+
+
+def test_p1_3_exact_ssd_trunk_only_prefix_restores_without_cold_prefill(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """P1 #3: An SSD-only 512-token exact trunk prefix + 4-token suffix must
+    restore 512 tokens from SSD and prefill ONLY 4 tokens when require_mtp_history=False
+    (both hidden-free and hidden-present-no-MTP), while ordinary MTP still rejects
+    them with ssd_missing_mtp_generation_state / ssd_missing_mtp_history."""
+    from mtplx.cache_bank.cold_tier import SessionBankColdTier
+
+    rt = _make_bank_runtime(one_copy=False)
+    rt.model_path = str(tmp_path / "model")
+
+    prefix512 = list(range(500, 500 + 512))
+    prompt516 = prefix512 + [9901, 9902, 9903, 9904]
+
+    for case_name, stored_hidden, expected_mtp_miss in (
+        ("hidden_free", None, "ssd_missing_mtp_generation_state"),
+        (
+            "hidden_present_no_mtp",
+            mx.zeros((1, 1, 16), dtype=mx.float16),
+            "ssd_missing_mtp_history",
+        ),
+    ):
+        cold_dir = tmp_path / f"ssd_{case_name}"
+        cold_tier = SessionBankColdTier(
+            base_dir=cold_dir,
+            mode="on",
+            max_bytes=256 * 1024 * 1024,
+            min_prefix_tokens=64,
+        )
+        bank = SessionBank(
+            max_bytes=128 * 1024 * 1024,
+            per_session_max_bytes=128 * 1024 * 1024,
+            cold_tier=cold_tier,
+        )
+        trunk512 = [_DummyRecurrentCache(2.5), _DummyKVCache(512)]
+        entry = bank.put(
+            runtime=rt,
+            token_ids=prefix512,
+            cache=trunk512,
+            logits=mx.zeros((1, 32), dtype=mx.float32),
+            hidden=stored_hidden,
+            hidden_variant="post_norm",
+            keep_live_ref=False,
+            session_id=f"ssd-{case_name}",
+            template_hash="tmpl-1",
+            mtp_history_policy="committed",
+            draft_head_identity="draft-1",
+            policy_fingerprint="fp-1",
+            gdn_boundaries=[(512, snapshot_untrimmable_cache(trunk512), None)],
+            mtp_history_snapshot=None,
+            snapshot_epoch=512,
+        )
+        assert entry is not None
+        assert cold_tier.flush(timeout_s=10.0) is True
+        # Clear RAM so the 512-token prefix exists ONLY on SSD.
+        bank._entries.clear()
+
+        # cold_exact_prefix_len honors require_mtp_history=False for suffix extension.
+        assert (
+            bank.cold_exact_prefix_len(
+                prompt516,
+                model_path=str(rt.model_path),
+                mtp_enabled=True,
+                hidden_variant="post_norm",
+                template_hash="tmpl-1",
+                mtp_history_policy="committed",
+                draft_head_identity="draft-1",
+                policy_fingerprint="fp-1",
+                require_mtp_history=False,
+            )
+            == 512
+        )
+
+        # Strict ordinary MTP (require_mtp_history=True / default) still rejects cleanly.
+        strict_hit = bank.restore(
+            rt,
+            prompt516,
+            mode="clone",
+            session_id=f"ssd-{case_name}",
+            hidden_variant="post_norm",
+            template_hash="tmpl-1",
+            mtp_history_policy="committed",
+            draft_head_identity="draft-1",
+            policy_fingerprint="fp-1",
+        )
+        assert strict_hit is None
+        assert bank.last_miss_reason == expected_mtp_miss
+
+        # Trunk-only restore_or_prefill_prompt_state must restore all 512 tokens from SSD
+        # and forward ONLY the 4-token suffix!
+        forwarded: list[list[int]] = []
+
+        def fake_suffix(rt_arg, restored_arg, suffix_arg, **kwargs):
+            forwarded.append(list(suffix_arg))
+            assert kwargs["mtp_history_policy"] == "cycle"
+            restored_arg.cache[1].offset += len(suffix_arg)
+            return mx.zeros((1, 32), dtype=mx.float32), None, 0.01, 0.0
+
+        def fail_cold(*args, **kwargs):
+            raise AssertionError(f"{case_name}: cold prefill must NOT run for exact SSD prefix!")
+
+        monkeypatch.setattr("mtplx.generation._prefill_restored_prompt_suffix", fake_suffix)
+        monkeypatch.setattr("mtplx.generation._prefill_committed_mtp_history_streaming", fail_cold)
+        monkeypatch.setattr("mtplx.generation._prefill", fail_cold)
+
+        ps = restore_or_prefill_prompt_state(
+            rt,
+            prompt516,
+            base_hidden_variant="post_norm",
+            mtp_history_policy="committed",
+            session_bank=bank,
+            restore_mode="clone",
+            session_id=f"ssd-{case_name}",
+            template_hash="tmpl-1",
+            draft_head_identity="draft-1",
+            policy_fingerprint="fp-1",
+            store_prefix_snapshot=False,
+            require_mtp_history=False,
+        )
+        assert ps.cache_hit is True, case_name
+        assert ps.ssd_cache_hit is True, case_name
+        assert ps.cached_tokens == 512, case_name
+        assert ps.suffix_tokens == 4, case_name
+        assert forwarded == [[9901, 9902, 9903, 9904]], case_name
+        cold_tier.close()
+
+    # Preserve exact-length seed check: if logits is None and lookup_len <= record_len,
+    # even require_mtp_history=False must reject with ssd_missing_mtp_generation_state.
+    cold_seed_dir = tmp_path / "ssd_no_logits"
+    cold_seed = SessionBankColdTier(
+        base_dir=cold_seed_dir,
+        mode="on",
+        max_bytes=256 * 1024 * 1024,
+        min_prefix_tokens=64,
+    )
+    bank_seed = SessionBank(
+        max_bytes=128 * 1024 * 1024,
+        per_session_max_bytes=128 * 1024 * 1024,
+        cold_tier=cold_seed,
+    )
+    trunk512 = [_DummyRecurrentCache(2.5), _DummyKVCache(512)]
+    bank_seed.put(
+        runtime=rt,
+        token_ids=prefix512,
+        cache=trunk512,
+        logits=None,
+        hidden=None,
+        hidden_variant="post_norm",
+        keep_live_ref=False,
+        session_id="ssd-no-logits",
+        template_hash="tmpl-1",
+        mtp_history_policy="committed",
+        draft_head_identity="draft-1",
+        policy_fingerprint="fp-1",
+        gdn_boundaries=[(512, snapshot_untrimmable_cache(trunk512), None)],
+        mtp_history_snapshot=None,
+        snapshot_epoch=512,
+    )
+    assert cold_seed.flush(timeout_s=10.0) is True
+    bank_seed._entries.clear()
+    exact_no_logits = bank_seed.restore(
+        rt,
+        prefix512,
+        mode="clone",
+        session_id="ssd-no-logits",
+        hidden_variant="post_norm",
+        template_hash="tmpl-1",
+        mtp_history_policy="committed",
+        draft_head_identity="draft-1",
+        policy_fingerprint="fp-1",
+        require_mtp_history=False,
+    )
+    assert exact_no_logits is None
+    assert bank_seed.last_miss_reason == "ssd_missing_mtp_generation_state"
+    cold_seed.close()
+
+
+def test_p1_4_ple_256_thread_bit_exact_fp16_witness_gpu() -> None:
+    """P1 #4: 256-thread PLE norm/gate/conv kernel must preserve the logical
+    512-lane reduction tree and emit BIT-IDENTICAL FP16 words (0xcb97 == 0xcb97,
+    0 ULP diff) on the exact adversarial witness as well as random BF16/FP16."""
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        pytest.fail("Metal GPU required for PLE 256-thread bit-exact witness test")
+
+    hc, h, eps = 4, 2048, 1e-6
+    val_np = np.zeros((1, 1, h), dtype=np.float16)
+    val_np[0, 0, 0:4] = np.array(
+        [0.55224609375, -0.418212890625, -0.912109375, 0.33984375],
+        dtype=np.float16,
+    )
+    val_np[0, 0, 1024:1028] = np.array(
+        [1.8466796875, -1.35546875, 0.83984375, -0.046356201171875],
+        dtype=np.float16,
+    )
+    key = mx.zeros((1, 1, hc * h), dtype=mx.float16)
+    hidden = mx.zeros((1, 1, hc * h), dtype=mx.float16)
+    value = mx.array(val_np)
+    ones = mx.ones((hc * h,), dtype=mx.float16)
+
+    k512, tg512 = ple_fast_decode._ple_norm_gate_norm_kernel(
+        hc, h, eps, mx.float16, max_tg_threads=512
+    )
+    k256, tg256 = ple_fast_decode._ple_norm_gate_norm_kernel(
+        hc, h, eps, mx.float16, max_tg_threads=256
+    )
+    assert tg512 == 512
+    assert tg256 == 256
+
+    inputs = [key, value, hidden, ones, ones, ones]
+    sig512, out512 = k512(
+        inputs=inputs,
+        template=[("T", mx.float16)],
+        grid=(1 * hc * tg512, 1, 1),
+        threadgroup=(tg512, 1, 1),
+        output_shapes=[(1, 1, hc), (1, 1, hc * h)],
+        output_dtypes=[mx.float16, mx.float16],
+    )
+    sig256, out256 = k256(
+        inputs=inputs,
+        template=[("T", mx.float16)],
+        grid=(1 * hc * tg256, 1, 1),
+        threadgroup=(tg256, 1, 1),
+        output_shapes=[(1, 1, hc), (1, 1, hc * h)],
+        output_dtypes=[mx.float16, mx.float16],
+    )
+    mx.eval(sig512, out512, sig256, out256)
+
+    bits512 = np.array(out512.view(mx.uint16))
+    bits256 = np.array(out256.view(mx.uint16))
+    assert int(bits512[0, 0, 2]) == 0xCB97
+    assert int(bits256[0, 0, 2]) == 0xCB97
+    np.testing.assert_array_equal(bits256, bits512)
+    np.testing.assert_array_equal(
+        np.array(sig256.view(mx.uint16)), np.array(sig512.view(mx.uint16))
+    )
+
+    # Also verify full fused_ple_post_gather (norm/gate/conv + recurrent conv_state)
+    # on random FP16 and BF16 inputs across H=2048 and H=2560.
+    for dtype in (mx.float16, mx.bfloat16):
+        for width in (2048, 2560):
+            mx.random.seed(7580 + width + (1 if dtype == mx.float16 else 0))
+            c = hc * width
+            k_r = (mx.random.normal((1, 2, c)) * 0.7).astype(dtype)
+            v_r = (mx.random.normal((1, 2, width)) * 0.7).astype(dtype)
+            h_r = (mx.random.normal((1, 2, c)) * 0.7).astype(dtype)
+            w_k = (1.0 + 0.1 * mx.random.normal((c,))).astype(dtype)
+            w_q = (1.0 + 0.1 * mx.random.normal((c,))).astype(dtype)
+            w_c = (1.0 + 0.1 * mx.random.normal((c,))).astype(dtype)
+            conv_w = (mx.random.normal((c, 4)) * 0.2).astype(dtype)
+            conv_st = (mx.random.normal((1, 9, c)) * 0.3).astype(dtype)
+
+            # Run 512-thread M5 vs 256-thread M1 path via device cap override.
+            orig_cap = hc_prefill.device_high_register_threadgroup_cap
+            try:
+                hc_prefill.device_high_register_threadgroup_cap = lambda: 1024  # type: ignore[assignment]
+                o512, s512 = ple_fast_decode.fused_ple_post_gather(
+                    k_r, v_r, h_r,
+                    norm_key_weight=w_k, norm_query_weight=w_q, norm_conv_weight=w_c,
+                    conv_weight=conv_w, conv_state=conv_st,
+                    hc_count=hc, hidden_size=width, eps=eps,
+                )
+                hc_prefill.device_high_register_threadgroup_cap = lambda: 256  # type: ignore[assignment]
+                o256, s256 = ple_fast_decode.fused_ple_post_gather(
+                    k_r, v_r, h_r,
+                    norm_key_weight=w_k, norm_query_weight=w_q, norm_conv_weight=w_c,
+                    conv_weight=conv_w, conv_state=conv_st,
+                    hc_count=hc, hidden_size=width, eps=eps,
+                )
+            finally:
+                hc_prefill.device_high_register_threadgroup_cap = orig_cap  # type: ignore[assignment]
+            mx.eval(o512, s512, o256, s256)
+            np.testing.assert_array_equal(
+                np.array(o256.view(mx.uint16)), np.array(o512.view(mx.uint16))
+            )
+            np.testing.assert_array_equal(
+                np.array(s256.view(mx.uint16)), np.array(s512.view(mx.uint16))
+            )
+
+
+def test_p1_5_qsa_compiled_dense_mask_and_row_tokens_m1_delegation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1 #5 + P2 row_tokens: Delegating qsa_indexer_select to v3_qsa_index on
+    M1/M2 (>16,384 blocks) must forward output_total_tokens for tensor
+    total_tokens (67,114 / capacity 67,120) without ValueError, preserve
+    frontier masking past total_tokens, and match legacy row_tokens slot order."""
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        pytest.fail("Metal GPU required for QSA selector delegation parity test")
+
+    from mtplx.kernels.qsa_indexer_compile import QSACompiledIndexerCore
+
+    # 1. Exact compiled-selector call at 67,114 tokens, 16,778 blocks, 4 query rows,
+    #    topk=512, static capacity=67,120 on simulated M1 (high-reg cap = 256).
+    _mock_arch(monkeypatch, "applegpu_g13g", nax=False)
+    monkeypatch.setattr(qsa_indexer_select, "_nax_route_available", lambda: False)
+    core = QSACompiledIndexerCore(
+        n_heads=4,
+        kv_heads=1,
+        head_dim=32,
+        block_topk=512,
+        compress_ratio=4,
+        q_norm_weight=mx.ones((32,), dtype=mx.float16),
+        k_norm_weight=mx.ones((32,), dtype=mx.float16),
+        inv_freq=mx.ones((8,), dtype=mx.float32),
+        rms_norm_eps=1e-6,
+    )
+    selector = core._selector(
+        mode="dense_mask",
+        dense_output_tokens=67120,
+        rows=4,
+        chunk_rows=4,
+    )
+    mx.random.seed(7585)
+    q = mx.random.normal((1, 4, 4, 32)).astype(mx.float16)
+    pooled = mx.random.normal((1, 16778, 32)).astype(mx.float16)
+    (mask,) = selector(
+        q,
+        pooled,
+        mx.array([67110], dtype=mx.int32),
+        mx.array([67114], dtype=mx.int32),
+        mx.array([16778], dtype=mx.int32),
+    )
+    mx.eval(mask)
+    assert tuple(int(d) for d in mask.shape) == (1, 1, 4, 67120)
+    assert mask.dtype == mx.bool_
+    mask_np = np.array(mask)[0, 0]
+    # Frontier masking: positions >= 67,114 MUST all be False!
+    assert not bool(mask_np[:, 67114:].any())
+    # Each query row sees its full incomplete tail (if any), exactly 512 complete
+    # blocks (2048 tokens) + tail tokens total, and nothing past qpos.
+    for row_i in range(4):
+        qpos = 67110 + row_i
+        complete_blocks = min(16778, (qpos + 1) // 4)
+        tail_start = complete_blocks * 4
+        tail_len = (qpos + 1) - tail_start
+        if tail_len > 0:
+            assert bool(mask_np[row_i, tail_start : qpos + 1].all()) is True
+        assert int(mask_np[row_i].sum()) == 512 * 4 + tail_len
+        assert not bool(mask_np[row_i, qpos + 1 :].any())
+
+    # Also test frontier masking when a padded query row has qpos >= total_tokens!
+    mask_padded = qsa_indexer_select.qsa_indexer_select_dense_mask_metal(
+        q,
+        pooled,
+        pos_start=mx.array([67112], dtype=mx.int32),
+        total_tokens=mx.array([67114], dtype=mx.int32),
+        block_topk=512,
+        compress_ratio=4,
+        logical_blocks=mx.array([16778], dtype=mx.int32),
+        output_total_tokens=67120,
+    )
+    mx.eval(mask_padded)
+    assert not bool(np.array(mask_padded)[0, 0, :, 67114:].any())
+
+    # 2. P2 row_tokens slot-order parity: compare legacy 512-thread kernel (M5)
+    #    against M1 delegated v3 path for BOTH logical < K and logical > K.
+    for n_blocks, pos_start_val, total_val, topk_val in (
+        (120, 40, 480, 512),   # logical < K AND k_eff < logical (masked fillers + trailing pad!)
+        (600, 120, 2400, 512), # logical > K AND k_eff < K (masked fillers before winners!)
+        (600, 2390, 2400, 512), # logical > K AND k_eff == K (full topk winners!)
+    ):
+        mx.random.seed(7590 + n_blocks + pos_start_val)
+        q_r = mx.random.normal((1, 4, 4, 32)).astype(mx.float16)
+        p_r = mx.random.normal((1, n_blocks, 32)).astype(mx.float16)
+        monkeypatch.setattr(qsa_indexer_select, "_single_pass_reg_enabled", lambda: False)
+
+        # Legacy 512-thread kernel (M5 cap = 1024 -> does NOT delegate).
+        _mock_arch(monkeypatch, "applegpu_g17s", nax=True)
+        monkeypatch.setattr(qsa_indexer_select, "_nax_route_available", lambda: True)
+        ref_ids, ref_valid = qsa_indexer_select.qsa_indexer_select_row_tokens_metal(
+            q_r,
+            p_r,
+            pos_start=pos_start_val,
+            total_tokens=total_val,
+            block_topk=topk_val,
+            compress_ratio=4,
+            logical_blocks=n_blocks,
+        )
+
+        # M1 delegated path (high-reg cap = 256 < width=512 -> delegates to v3 + legacy ordering).
+        _mock_arch(monkeypatch, "applegpu_g13g", nax=False)
+        monkeypatch.setattr(qsa_indexer_select, "_nax_route_available", lambda: False)
+        got_ids, got_valid = qsa_indexer_select.qsa_indexer_select_row_tokens_metal(
+            q_r,
+            p_r,
+            pos_start=pos_start_val,
+            total_tokens=total_val,
+            block_topk=topk_val,
+            compress_ratio=4,
+            logical_blocks=n_blocks,
+        )
+        mx.eval(ref_ids, ref_valid, got_ids, got_valid)
+        np.testing.assert_array_equal(np.array(got_valid), np.array(ref_valid))
+        np.testing.assert_array_equal(np.array(got_ids), np.array(ref_ids))
+
+
+def test_p1_6_postcommit_smode_enum_and_generation_mode_32gb_bare_speed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """P1 #6: ComputeMode.SMODE_STANDARD (1) and ComputeMode.SMODE_EXTREME (2)
+    on a simulated 32 GiB Bare-Speed Mac (below 36 GiB Lossless floor) must set
+    _postcommit_trunk_only=True and reuse a 512-token RAM prefix, while
+    args.generation_mode='ar' disables trunk-only postcommit even if args.mode='mtp'."""
+    from mtplx.engine.contracts import ComputeMode
+
+    drafter_dir = tmp_path / "block_drafter"
+    drafter_dir.mkdir()
+    (drafter_dir / "config.json").write_text('{"block_size": 8}', encoding="utf-8")
+    (drafter_dir / "model.safetensors").write_bytes(b"fake")
+
+    rt = _make_bank_runtime(one_copy=False)
+    rt.model_path = str(tmp_path)
+    # Simulate 32 GiB Mac: Lossless default DFlash2 is INELIGIBLE (<36 GiB floor).
+    monkeypatch.setattr(nax_detect, "lossless_default_dflash2_eligible", lambda family: False)
+    monkeypatch.delenv("MTPLX_BLOCK_DRAFTER", raising=False)
+    monkeypatch.delenv("MTPLX_SPECULATION_MODE", raising=False)
+
+    prefix512 = list(range(100, 100 + 512))
+    history516 = prefix512 + [7001, 7002, 7003, 7004]
+    monkeypatch.setattr(
+        openai_server,
+        "_history_ids_for_postcommit",
+        lambda *a, **kw: (list(history516), None),
+    )
+
+    for cmode in (ComputeMode.SMODE_STANDARD, ComputeMode.SMODE_EXTREME):
+        bank = SessionBank(max_bytes=128 * 1024 * 1024, per_session_max_bytes=128 * 1024 * 1024)
+        trunk512 = [_DummyRecurrentCache(1.5), _DummyKVCache(512)]
+        bank.put(
+            runtime=rt,
+            token_ids=prefix512,
+            cache=trunk512,
+            logits=mx.zeros((1, 32), dtype=mx.float32),
+            hidden=None,
+            hidden_variant="post_norm",
+            keep_live_ref=False,
+            session_id="sess-32gb-smode",
+            template_hash="tmpl-1",
+            mtp_history_policy="committed",
+            draft_head_identity="draft-1",
+            policy_fingerprint="fp-1",
+            gdn_boundaries=[(512, snapshot_untrimmable_cache(trunk512), None)],
+            mtp_history_snapshot=None,
+            snapshot_epoch=512,
+        )
+        forwarded: list[list[int]] = []
+
+        def fake_suffix(rt_arg, restored_arg, suffix_arg, **kwargs):
+            forwarded.append(list(suffix_arg))
+            assert kwargs["mtp_history_policy"] == "cycle"
+            restored_arg.cache[1].offset += len(suffix_arg)
+            return mx.zeros((1, 32), dtype=mx.float32), None, 0.01, 0.0
+
+        def fail_cold(*args, **kwargs):
+            raise AssertionError(f"{cmode.name}: S-Mode postcommit must reuse 512-token prefix!")
+
+        monkeypatch.setattr("mtplx.generation._prefill_restored_prompt_suffix", fake_suffix)
+        monkeypatch.setattr("mtplx.generation._prefill_committed_mtp_history_streaming", fail_cold)
+        monkeypatch.setattr("mtplx.generation._prefill", fail_cold)
+
+        # Real server args expose generation_mode (not mode), and ComputeMode IntEnum!
+        fake_state = SimpleNamespace(
+            runtime=rt,
+            args=SimpleNamespace(generation_mode="mtp", speculation="auto"),
+            compute_mode=cmode,
+            backend_descriptor=SimpleNamespace(mtp_history_policy="committed"),
+            template_hash="tmpl-1",
+            draft_head_identity="draft-1",
+            sessions=SimpleNamespace(bank=bank),
+            lock=threading.Lock(),
+            begin_foreground=lambda: None,
+            end_foreground=lambda: None,
+        )
+        res = openai_server._store_retokenized_history_snapshot(
+            fake_state,
+            session_id="sess-32gb-smode",
+            messages=[],
+            assistant_content="done",
+            assistant_tool_calls=None,
+            thinking_enabled=True,
+            policy_fingerprint="fp-1",
+        )
+        assert res["stored"] is True, cmode.name
+        assert forwarded == [[7001, 7002, 7003, 7004]], cmode.name
+
+    # Verify generation_mode='ar' takes precedence over a stale args.mode='mtp'.
+    seen_req: list[Any] = []
+
+    def spy_restore(runtime, pids, *, require_mtp_history=None, **kwargs):
+        seen_req.append(require_mtp_history)
+        return SimpleNamespace(
+            trunk_cache=[_DummyRecurrentCache(1.0), _DummyKVCache(len(pids))],
+            logits=mx.zeros((1, 32), dtype=mx.float32),
+            hidden=None,
+            committed_mtp_cache=None,
+            gdn_boundaries=[],
+            restore_mode="clone",
+            cache_hit=False,
+            cached_tokens=0,
+            suffix_tokens=len(pids),
+            cache_source="none",
+        )
+
+    monkeypatch.setattr(openai_server, "restore_or_prefill_prompt_state", spy_restore)
+    ar_state = SimpleNamespace(
+        runtime=rt,
+        args=SimpleNamespace(generation_mode="ar", mode="mtp", speculation="auto"),
+        compute_mode=ComputeMode.SMODE_STANDARD,
+        backend_descriptor=SimpleNamespace(mtp_history_policy="committed"),
+        template_hash="tmpl-1",
+        draft_head_identity="draft-1",
+        sessions=SimpleNamespace(
+            bank=SessionBank(max_bytes=64 * 1024 * 1024, per_session_max_bytes=64 * 1024 * 1024)
+        ),
+        lock=threading.Lock(),
+        begin_foreground=lambda: None,
+        end_foreground=lambda: None,
+    )
+    openai_server._store_retokenized_history_snapshot(
+        ar_state,
+        session_id="sess-ar-mode",
+        messages=[],
+        assistant_content="done",
+        assistant_tool_calls=None,
+        thinking_enabled=True,
+        policy_fingerprint="fp-1",
+    )
+    assert seen_req == [None]
+
+
+def test_p2a_fallback_and_unknown_arch_use_safe_256_ceiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2a: MTPLX_FORCE_GPU_FAMILY_FALLBACK=1 and unknown GPU architecture must
+    consistently enforce the safe 256-thread M1/M2 ceiling across hc_prefill,
+    gdn_capture, and moe_grouped_verify."""
+    for arch in ("applegpu_g13g", "applegpu_g14s", "applegpu_g17s"):
+        monkeypatch.setattr(nax_detect, "gpu_architecture", lambda a=arch: a)
+        monkeypatch.setattr(nax_detect, "nax_available", lambda: False)
+        monkeypatch.setenv(nax_detect.FORCE_FALLBACK_ENV, "1")
+        hc_prefill.device_threadgroup_cap.cache_clear()
+        assert hc_prefill.device_high_register_threadgroup_cap() == 256
+        assert hc_prefill._max_norm_tg_threads() == 256
+        assert hc_prefill._norm_tg_threads(2048) == 256
+        assert gdn_capture._safe_gdn_tgy(128, 32) == 8
+        assert moe_grouped_verify._route_tail_max_tg_threads() == 256
+
+    monkeypatch.delenv(nax_detect.FORCE_FALLBACK_ENV, raising=False)
+    for unknown_arch in ("", None, "unknown_gpu"):
+        monkeypatch.setattr(nax_detect, "gpu_architecture", lambda a=unknown_arch: a)
+        monkeypatch.setattr(nax_detect, "nax_available", lambda: False)
+        hc_prefill.device_threadgroup_cap.cache_clear()
+        assert hc_prefill.device_high_register_threadgroup_cap() == 256
+        assert hc_prefill._max_norm_tg_threads() == 256
+        assert hc_prefill._norm_tg_threads(2048) == 256
+        assert gdn_capture._safe_gdn_tgy(128, 32) == 8
+        assert moe_grouped_verify._route_tail_max_tg_threads() == 256
+
+
+def test_p2b_prefill_exception_emits_terminal_cancelled_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2b: An unexpected exception inside adapter.prefill after emitting
+    'started' must emit a terminal 'cancelled' event so neither Swift nor the
+    web dashboard hangs with a stuck active prefill bar."""
+    rt, drafter_rt, _, _ = _make_fake_block_draft_env(monkeypatch, chunk_size=8)
+
+    def exploding_prefill(self, *args, **kwargs):
+        self.prefill_tokens_completed = 8
+        raise RuntimeError("simulated forward boom")
+
+    monkeypatch.setattr(BlockDraftTargetAdapter, "prefill", exploding_prefill)
+
+    state = _fake_state()
+    req_id = "req-issue758-boom"
+    state.dashboard.in_flight.register(
+        InFlightHandle(
+            request_id=req_id,
+            cancel_event=threading.Event(),
+            started_s=0.0,
+            session_id="sess-boom",
+            model="qwen4-35b",
+        )
+    )
+    events: list[dict[str, Any]] = []
+
+    def on_prefill(payload: dict[str, Any]) -> None:
+        events.append(dict(payload))
+        openai_server._publish_dashboard_prefill(state, req_id, "sess-boom", payload)
+
+    with pytest.raises(RuntimeError, match="simulated forward boom"):
+        generate_block_draft(
+            rt,
+            list(range(1, 21)),
+            drafter_rt=drafter_rt,
+            sampler=SamplerConfig(temperature=0.0),
+            max_tokens=4,
+            prefill_callback=on_prefill,
+        )
+
+    assert [ev["phase"] for ev in events] == ["started", "cancelled"]
+    assert events[-1]["tokens_done"] == 8
+    _assert_swift_prefill_state_contract(events[-1])
+    assert state.dashboard.in_flight.get(req_id).prefill_state is None

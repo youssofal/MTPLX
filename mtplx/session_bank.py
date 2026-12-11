@@ -9,6 +9,7 @@ the warm result against a cold full prefill before any generation path uses it.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import operator
 import os
 import sys
@@ -1037,6 +1038,7 @@ def _near_candidate_serves(
     floor: int,
     identity: dict[str, Any],
     prompt_len: int | None = None,
+    require_mtp_history: bool | None = None,
 ) -> bool:
     """Mirror the restore's gates for one near-prefix candidate
     (generation._restore_near_prefix_prompt_state), reading only RAM."""
@@ -1052,13 +1054,28 @@ def _near_candidate_serves(
         return False  # a lease whose cache was trimmed behind it
     if _live_entry_missing_mtp_state(entry):
         return False
-    if not _restore_identity_compatible(entry, **identity):
+    effective_require_mtp = (
+        require_mtp_history
+        if require_mtp_history is not None
+        else identity.get("require_mtp_history")
+    )
+    compat_identity = (
+        {k: v for k, v in identity.items() if k != "require_mtp_history"}
+        if "require_mtp_history" in identity
+        else identity
+    )
+    if not _restore_identity_compatible(entry, **compat_identity):
         return False
     has_mtp = (
         entry.mtp_history_snapshot is not None
         or getattr(entry, "mtp_history_cache_ref", None) is not None
     )
-    if _policy_uses_committed_history(identity.get("mtp_history_policy")) and not has_mtp:
+    committed_required = (
+        _policy_uses_committed_history(compat_identity.get("mtp_history_policy"))
+        if effective_require_mtp is None
+        else bool(effective_require_mtp)
+    )
+    if committed_required and not has_mtp:
         return False
     if (
         entry.mtp_snapshot_epoch is not None
@@ -3875,6 +3892,7 @@ class SessionBank:
         draft_head_identity: str | None = None,
         policy_fingerprint: str | None = None,
         trunk_fingerprint: str | None = None,
+        require_mtp_history: bool | None = None,
     ) -> int:
         """Longest SSD entry that is a whole prefix of ``token_ids`` (0 when
         none, or without a cold tier). Manifest only: nothing is hydrated."""
@@ -3886,6 +3904,16 @@ class SessionBank:
             self.cold_tier, "SUPPORTS_TRUNK_FINGERPRINT", False
         ):
             extra_kwargs["trunk_fingerprint"] = trunk_fingerprint
+        if require_mtp_history is not None:
+            try:
+                sig = inspect.signature(probe)
+                if "require_mtp_history" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                ):
+                    extra_kwargs["require_mtp_history"] = bool(require_mtp_history)
+            except (TypeError, ValueError):
+                pass
         return int(
             probe(
                 token_ids,
@@ -4671,6 +4699,7 @@ class SessionBank:
         compute_mode: str | None = None,
         cache_factory: Callable[[], list[Any]] | None = None,
         mtp_cache_factory: Callable[[], list[Any]] | None = None,
+        require_mtp_history: bool | None = None,
     ) -> SessionBankRestore | None:
         (
             eff_schema_ver,
@@ -4736,6 +4765,7 @@ class SessionBank:
                 ram_refusal=ram_refusal,
                 cache_factory=cache_factory,
                 mtp_cache_factory=mtp_cache_factory,
+                require_mtp_history=require_mtp_history,
             )
 
         tokens = as_token_tuple(token_ids)
@@ -6003,6 +6033,7 @@ class SessionBank:
         ram_refusal: dict[str, Any] | None = None,
         cache_factory: Callable[[], list[Any]] | None = None,
         mtp_cache_factory: Callable[[], list[Any]] | None = None,
+        require_mtp_history: bool | None = None,
     ) -> SessionBankRestore | None:
         # cache_factory / mtp_cache_factory: the request's cache layout, the same
         # factories restore() hands to its RAM restore.
@@ -6069,9 +6100,13 @@ class SessionBank:
                     self.last_prefix_diagnostic["miss_reason"] = self.last_miss_reason
             self._note_oversized_miss(session_id, token_ids)
             return None
+        lookup_len = len(as_token_tuple(token_ids))
+        record_len = len(as_token_tuple(record.token_ids))
+        need_mtp_hidden = require_mtp_history is not False
+        need_seed_logits = need_mtp_hidden or lookup_len <= record_len
         if hidden_variant is not None and (
-            getattr(record, "logits", None) is None
-            or getattr(record, "hidden", None) is None
+            (need_seed_logits and getattr(record, "logits", None) is None)
+            or (need_mtp_hidden and getattr(record, "hidden", None) is None)
         ):
             self.last_miss_reason = "ssd_missing_mtp_generation_state"
             return None
@@ -6096,9 +6131,14 @@ class SessionBank:
                 == _mtp_state_fingerprint(policy_fingerprint)
             )
             cold_mtp_ok = bool(cold_mtp_policy_ok and cold_draft_ok and cold_fp_ok)
+        committed_history_required = (
+            mtp_history_policy in _COMMITTED_CACHE_POLICIES
+            if require_mtp_history is None
+            else bool(require_mtp_history)
+        )
         if (
             cold_mtp_ok
-            and mtp_history_policy in _COMMITTED_CACHE_POLICIES
+            and committed_history_required
             and getattr(record, "mtp_history_snapshot", None) is None
         ):
             self.last_miss_reason = "ssd_missing_mtp_history"
@@ -6976,6 +7016,7 @@ class SessionBank:
         kv_layout: str | None = None,
         compute_mode: str | None = None,
         near_prefix: bool = True,
+        require_mtp_history: bool | None = None,
     ) -> dict[str, Any]:
         """What the prompt's restore would read from RAM, by its own rules.
 
@@ -7111,6 +7152,7 @@ class SessionBank:
                     floor=floor,
                     identity=identity,
                     prompt_len=len(tokens),
+                    require_mtp_history=require_mtp_history,
                 ):
                     reach = (
                         _recurrent_restore_point(entry, candidate)

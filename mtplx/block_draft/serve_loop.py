@@ -8051,6 +8051,39 @@ def generate_block_draft(
         except Exception:
             pass
     aborted = False
+
+    def _emit_prefill_cancelled() -> None:
+        if prefill_callback is None:
+            return
+        abort_prefill_s = max(0.0, time.perf_counter() - prefill_started)
+        abort_wall_s = max(0.0, time.perf_counter() - eff_prefill_started_s)
+        abort_done = max(
+            int(eff_restored_len),
+            min(int(len(prompt_ids)), int(adapter.prefill_tokens_completed)),
+        )
+        try:
+            prefill_callback(
+                {
+                    "phase": "cancelled",
+                    "prefill_time_s": float(abort_prefill_s),
+                    "prompt_eval_time_s": float(abort_prefill_s),
+                    "prompt_tokens": int(len(prompt_ids)),
+                    "tokens_done": int(abort_done),
+                    "tokens_total": int(len(prompt_ids)),
+                    "cached_tokens": int(eff_restored_len),
+                    "new_prefill_tokens": max(0, int(abort_done) - int(eff_restored_len)),
+                    "elapsed_s": float(abort_wall_s),
+                    "started_s": float(eff_prefill_started_s),
+                    "cache_hit": bool(eff_restored_len > 0),
+                    "cache_source": eff_cache_source,
+                    "ssd_cache_hit": bool(ssd_cache_hit),
+                    "ssd_cached_tokens": int(ssd_cached_tokens),
+                    "ssd_restore_s": float(ssd_restore_s),
+                }
+            )
+        except Exception:
+            pass
+
     try:
         last_logits, prompt_taps = adapter.prefill(
             prompt_ids,
@@ -8068,35 +8101,7 @@ def generate_block_draft(
         )
     except _BlockDraftAborted:
         total_s = time.perf_counter() - started_all
-        abort_prefill_s = max(0.0, time.perf_counter() - prefill_started)
-        abort_wall_s = max(0.0, time.perf_counter() - eff_prefill_started_s)
-        abort_done = max(
-            int(eff_restored_len),
-            min(int(len(prompt_ids)), int(adapter.prefill_tokens_completed)),
-        )
-        if prefill_callback is not None:
-            try:
-                prefill_callback(
-                    {
-                        "phase": "cancelled",
-                        "prefill_time_s": float(abort_prefill_s),
-                        "prompt_eval_time_s": float(abort_prefill_s),
-                        "prompt_tokens": int(len(prompt_ids)),
-                        "tokens_done": int(abort_done),
-                        "tokens_total": int(len(prompt_ids)),
-                        "cached_tokens": int(eff_restored_len),
-                        "new_prefill_tokens": max(0, int(abort_done) - int(eff_restored_len)),
-                        "elapsed_s": float(abort_wall_s),
-                        "started_s": float(eff_prefill_started_s),
-                        "cache_hit": bool(eff_restored_len > 0),
-                        "cache_source": eff_cache_source,
-                        "ssd_cache_hit": bool(ssd_cache_hit),
-                        "ssd_cached_tokens": int(ssd_cached_tokens),
-                        "ssd_restore_s": float(ssd_restore_s),
-                    }
-                )
-            except Exception:
-                pass
+        _emit_prefill_cancelled()
         return BlockDraftGenerationResult(
             tokens=[],
             text="",
@@ -8160,6 +8165,9 @@ def generate_block_draft(
                 "thinking_guard": guard.summary() if guard is not None else {},
             },
         )
+    except BaseException:
+        _emit_prefill_cancelled()
+        raise
     first_token = _sample_single_row(last_logits, draft_sampler, rng)
     prefill_s = time.perf_counter() - prefill_started
     ttft_s = time.perf_counter() - started_all

@@ -2063,16 +2063,10 @@ def _linear_gated_delta_final(
 
 
 def _safe_gdn_tgy(dv: int, default_tgy: int) -> int:
-    """Clamp GDN conv-capture threadgroup.y: <= 8 (256) on M1/M2, <= 16 (512) on fallback, <= 32 on M3+."""
-    from . import nax_detect
-    from .kernels.hc_prefill import device_threadgroup_cap, is_m1_m2_gpu
+    """Clamp GDN conv-capture threadgroup.y: <= 8 (256) on M1/M2/unknown/fallback, <= 32 on M3+."""
+    from .kernels.hc_prefill import device_high_register_threadgroup_cap
 
-    if device_threadgroup_cap() >= 1024:
-        max_tgy = 32
-    elif not nax_detect.gpu_family_fallback_forced() and is_m1_m2_gpu():
-        max_tgy = 8
-    else:
-        max_tgy = 16
+    max_tgy = 32 if device_high_register_threadgroup_cap() >= 1024 else 8
     capped_default = min(int(default_tgy), max_tgy)
     try:
         tgy = int(os.environ.get("MTPLX_LINEAR_GDN_FROM_CONV_TGY", str(capped_default)))

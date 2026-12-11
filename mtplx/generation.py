@@ -8676,10 +8676,25 @@ def _restore_near_prefix_prompt_state(
             # its hits.
             banked = None if ssd_cache_hit else entry
             entry = None
-            active_mtp_cache = mtp_history_cache
+            active_mtp_cache = (
+                mtp_history_cache
+                if _mtp_history_uses_committed_cache(forward_mtp_policy)
+                else None
+            )
             mtp_history_position_base = 1 if mtp_position_mode == "absolute" else 0
             window_for_suffix: int | None = None
-            restored_for_suffix = restored
+            restored_for_suffix = (
+                restored
+                if active_mtp_cache is mtp_history_cache
+                else SimpleNamespace(
+                    entry=restored.entry,
+                    cache=restored.cache,
+                    logits=restored.logits,
+                    hidden=restored.hidden,
+                    mtp_history_cache=None,
+                    restore_mode=restored.restore_mode,
+                )
+            )
             if (
                 mtp_history_policy == "last_window"
                 and int(mtp_history_window_tokens or 0) > 0
@@ -10412,6 +10427,13 @@ def restore_or_prefill_prompt_state(
                     session_bank, "cold_exact_prefix_len", None
                 )
                 if callable(cold_exact_prefix_len):
+                    _cold_exact_kwargs: dict[str, Any] = {}
+                    if require_mtp_history is not None and _accepts_keyword(
+                        cold_exact_prefix_len, "require_mtp_history"
+                    ):
+                        _cold_exact_kwargs["require_mtp_history"] = bool(
+                            require_mtp_history
+                        )
                     near_restore_floor = int(
                         cold_exact_prefix_len(
                             bank_match_ids,
@@ -10422,6 +10444,7 @@ def restore_or_prefill_prompt_state(
                             mtp_history_policy=mtp_history_policy,
                             draft_head_identity=draft_head_identity,
                             policy_fingerprint=policy_fingerprint,
+                            **_cold_exact_kwargs,
                         )
                         or 0
                     )
@@ -10504,6 +10527,11 @@ def restore_or_prefill_prompt_state(
                 return _emit_prefill_complete(near_prompt_state)
 
         restore_started = time.perf_counter()
+        _exact_restore_kwargs: dict[str, Any] = {}
+        if require_mtp_history is not None and _accepts_keyword(
+            session_bank.restore, "require_mtp_history"
+        ):
+            _exact_restore_kwargs["require_mtp_history"] = bool(require_mtp_history)
         restored = session_bank.restore(
             rt,
             bank_match_ids,
@@ -10515,6 +10543,7 @@ def restore_or_prefill_prompt_state(
             draft_head_identity=draft_head_identity,
             policy_fingerprint=policy_fingerprint,
             cache_factory=restore_cache_factory,
+            **_exact_restore_kwargs,
         )
         restore_elapsed_s = time.perf_counter() - restore_started
         if (
@@ -10687,10 +10716,25 @@ def restore_or_prefill_prompt_state(
                         for token in prompt_ids[: restored.entry.prefix_len]
                         if token == pad_id
                     )
-                active_mtp_cache = restored.mtp_history_cache
+                active_mtp_cache = (
+                    restored.mtp_history_cache
+                    if _mtp_history_uses_committed_cache(forward_mtp_policy)
+                    else None
+                )
                 mtp_history_position_base = 1 if mtp_position_mode == "absolute" else 0
                 window_for_suffix: int | None = None
-                restored_for_suffix = restored
+                restored_for_suffix = (
+                    restored
+                    if active_mtp_cache is restored.mtp_history_cache
+                    else SimpleNamespace(
+                        entry=restored.entry,
+                        cache=restored.cache,
+                        logits=restored.logits,
+                        hidden=restored.hidden,
+                        mtp_history_cache=None,
+                        restore_mode=restored.restore_mode,
+                    )
+                )
                 if (
                     mtp_history_policy == "last_window"
                     and int(mtp_history_window_tokens or 0) > 0
@@ -14855,6 +14899,8 @@ def block_drafter_default_lane_active(
     """
     if rt is None or mode == "ar" or not getattr(rt, "mtp_enabled", True):
         return False
+    if getattr(rt, "backend_id", None) in {"inkling2_loop", "gemma4_assistant"}:
+        return False
     resolved_spec = _resolve_speculation_mode(rt, speculation_mode)
     if resolved_spec in ("off", "mtp"):
         return False
@@ -14875,6 +14921,63 @@ def block_drafter_default_lane_active(
         return resolve_block_drafter_path(getattr(rt, "model_path", None)) is not None
     except Exception:
         return False
+
+
+def block_drafter_request_lane_active(
+    rt: Any,
+    *,
+    speculation_mode: str | None = None,
+    mode: str = "mtp",
+    smode_active: bool = False,
+    constraint: Any | None = None,
+    first_token_logprobs_top_k: int | None = None,
+    sampler: Any | None = None,
+    repetition_stop: bool = False,
+    loop_guard: bool = False,
+    thinking_guard: Any | None = None,
+    stream_mode: bool = False,
+) -> bool:
+    """True when a foreground request will execute on the block-drafter lane.
+
+    Mirrors ``_maybe_generate_block_draft`` eligibility and bypass checks so
+    prefill admission and SessionBank restore-source protection match the
+    request's actual trunk-only vs committed-MTP history requirement.
+    """
+    if stream_mode:
+        return False
+    if not block_drafter_default_lane_active(
+        rt,
+        speculation_mode=speculation_mode,
+        mode=mode,
+        smode_active=smode_active,
+    ):
+        return False
+    if constraint is not None:
+        return False
+    if first_token_logprobs_top_k is not None:
+        return False
+    if sampler is not None and (
+        client_controls(sampler) or _has_sampler_penalties(sampler)
+    ):
+        return False
+    if bool(repetition_stop):
+        return False
+    if loop_guard_config_from_env(
+        bool(loop_guard), tokenizer=getattr(rt, "tokenizer", None)
+    ).enabled:
+        return False
+    _thinking_guard_enabled = bool(
+        thinking_guard is not None and getattr(thinking_guard, "enabled", False)
+    )
+    if _thinking_guard_enabled:
+        try:
+            from .block_draft import generate_block_draft
+
+            if not _accepts_keyword(generate_block_draft, "thinking_guard"):
+                return False
+        except Exception:
+            return False
+    return True
 
 
 def _maybe_generate_block_draft(
@@ -15116,6 +15219,9 @@ def _maybe_generate_block_draft(
         if "cycle" not in policies_to_try:
             policies_to_try.append("cycle")
         restored = None
+        _bd_exact_restore_kwargs: dict[str, Any] = {}
+        if _accepts_keyword(session_bank.restore, "require_mtp_history"):
+            _bd_exact_restore_kwargs["require_mtp_history"] = False
         for pol in policies_to_try:
             try:
                 cand = session_bank.restore(
@@ -15129,6 +15235,7 @@ def _maybe_generate_block_draft(
                     draft_head_identity=session_draft_head_identity,
                     policy_fingerprint=session_policy_fingerprint,
                     cache_factory=restore_cache_factory,
+                    **_bd_exact_restore_kwargs,
                 )
             except Exception:
                 cand = None
@@ -15557,6 +15664,31 @@ def _maybe_generate_block_draft(
             **_bd_boundary_kwargs,
         )
     except BaseException:
+        if (
+            _bd_prefill_cb is not None
+            and len(prompt_ids) > 0
+            and not _bd_prefill_terminal_emitted
+        ):
+            try:
+                _bd_prefill_cb(
+                    {
+                        "phase": "cancelled",
+                        "prompt_tokens": int(len(prompt_ids)),
+                        "tokens_done": int(restored_length),
+                        "tokens_total": int(len(prompt_ids)),
+                        "cached_tokens": int(restored_length),
+                        "new_prefill_tokens": 0,
+                        "elapsed_s": max(0.0, time.perf_counter() - prefill_started_s),
+                        "started_s": float(prefill_started_s),
+                        "cache_hit": bool(restored_length > 0),
+                        "cache_source": cache_source or ("ram" if restored_length > 0 else "none"),
+                        "ssd_cache_hit": bool(ssd_cache_hit),
+                        "ssd_cached_tokens": int(ssd_cached_tokens),
+                        "ssd_restore_s": float(ssd_restore_s),
+                    }
+                )
+            except Exception:
+                pass
         if lease_back is not None and not prompt_snapshot_stored:
             try:
                 lease_back.give_back()

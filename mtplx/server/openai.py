@@ -21016,6 +21016,17 @@ def _state_compute_mode_wire(state: Any | None) -> str:
     return text or "lossless"
 
 
+def _state_smode_active(state: Any | None) -> bool:
+    """True when ``state`` runs in any S-Mode compute mode (standard or extreme)."""
+    from mtplx.engine.contracts import ComputeMode, parse_compute_mode
+
+    wire = _state_compute_mode_wire(state)
+    try:
+        return parse_compute_mode(wire) != ComputeMode.LOSSLESS
+    except Exception:
+        return wire.startswith("smode")
+
+
 def _is_block_drafter_stats(stats: Mapping[str, Any] | None) -> bool:
     if not isinstance(stats, Mapping):
         return False
@@ -29883,7 +29894,13 @@ def _run_prefill_admission(
             # protects. An image prompt asks in its content-keyed view,
             # partial matches included, as its restore does.
             try:
-                plan = plan_fn(probe_ids, near_prefix=True, **identity)
+                plan_identity = dict(identity)
+                if (
+                    "require_mtp_history" in plan_identity
+                    and not _callable_accepts_keyword(plan_fn, "require_mtp_history")
+                ):
+                    plan_identity.pop("require_mtp_history", None)
+                plan = plan_fn(probe_ids, near_prefix=True, **plan_identity)
             except Exception:
                 plan = None
             if plan:
@@ -41051,9 +41068,14 @@ def _store_retokenized_history_snapshot(
     history_mtp_policy = _bank_history_policy(state)
     from mtplx.generation import block_drafter_default_lane_active
 
-    _postcommit_mode = str(getattr(getattr(state, "args", None), "mode", "mtp") or "mtp")
-    _postcommit_spec = getattr(getattr(state, "args", None), "speculation", None)
-    _postcommit_smode = str(getattr(state, "compute_mode", "") or "").lower().startswith("smode")
+    _state_args = getattr(state, "args", None)
+    _postcommit_mode = str(
+        getattr(_state_args, "generation_mode", None)
+        or getattr(_state_args, "mode", None)
+        or "mtp"
+    ).strip().lower()
+    _postcommit_spec = getattr(_state_args, "speculation", None)
+    _postcommit_smode = _state_smode_active(state)
     _postcommit_trunk_only = block_drafter_default_lane_active(
         state.runtime,
         speculation_mode=_postcommit_spec,
@@ -41116,10 +41138,17 @@ def _store_retokenized_history_snapshot(
             # the bank's lease restore trims and returns together). The
             # one-copy store hands it as a ref too.
             mtp_by_ref = oversized_nbytes_override is not None or one_copy
+            published_mtp_cache = (
+                None
+                if (
+                    _postcommit_trunk_only
+                    and int(getattr(prompt_state, "suffix_tokens", 0) or 0) > 0
+                )
+                else prompt_state.committed_mtp_cache
+            )
             mtp_snapshot = (
-                snapshot_cache(prompt_state.committed_mtp_cache)
-                if prompt_state.committed_mtp_cache is not None
-                and not mtp_by_ref
+                snapshot_cache(published_mtp_cache)
+                if published_mtp_cache is not None and not mtp_by_ref
                 else None
             )
             if _abort_requested() and not holds_lease:
@@ -41142,12 +41171,12 @@ def _store_retokenized_history_snapshot(
                 ),
                 mtp_history_snapshot=mtp_snapshot,
                 mtp_history_cache_ref=(
-                    prompt_state.committed_mtp_cache if mtp_by_ref else None
+                    published_mtp_cache if mtp_by_ref else None
                 ),
                 snapshot_epoch=len(history_ids),
                 mtp_snapshot_epoch=len(history_ids)
                 if mtp_snapshot is not None
-                or (mtp_by_ref and prompt_state.committed_mtp_cache is not None)
+                or (mtp_by_ref and published_mtp_cache is not None)
                 else None,
                 nbytes_override=oversized_nbytes_override,
             )
@@ -47966,6 +47995,21 @@ def _run_generation_steps(
                 )
             admission_pricing: dict[str, Any] = {}
             answer_room: dict[str, Any] | None = None
+            from mtplx.generation import block_drafter_request_lane_active
+
+            _admission_block_draft_active = block_drafter_request_lane_active(
+                state.runtime,
+                speculation_mode=getattr(state.args, "speculation", None),
+                mode=effective_mode,
+                smode_active=_state_smode_active(state),
+                constraint=constraint_spec,
+                first_token_logprobs_top_k=first_token_logprobs_top_k,
+                sampler=sampler,
+                repetition_stop=uncapped_repetition_stop,
+                loop_guard=_loop_guard_enabled(),
+                thinking_guard=thinking_guard_config,
+                stream_mode=stream_mode,
+            )
             admission_restore_identity = {
                 "model_path": (
                     str(getattr(state.runtime, "model_path", "") or "") or None
@@ -47978,6 +48022,8 @@ def _run_generation_steps(
                 "draft_head_identity": session_draft_head_identity,
                 "policy_fingerprint": session_policy_fingerprint,
             }
+            if _admission_block_draft_active:
+                admission_restore_identity["require_mtp_history"] = False
             admission_shed = _prefill_admission_shed(
                 state,
                 prompt_ids=prompt_ids,
