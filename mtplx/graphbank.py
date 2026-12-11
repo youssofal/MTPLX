@@ -1078,6 +1078,7 @@ class TensorOffsetQSACache:
         indexer_budget: int = 0,
         kv_i8: Any = None,
         kv_dtype: Any = None,
+        dense_window_widths: tuple[int, ...] | None = None,
     ) -> None:
         self.kv = kv
         self.kv_i8 = kv_i8
@@ -1104,6 +1105,15 @@ class TensorOffsetQSACache:
             self.capacity if dense_capacity is None else int(dense_capacity)
         )
         self.indexer_budget = int(indexer_budget)
+        # Verify widths that may read the bucketed dense capacity instead of the
+        # unbucketed parent width (all 1..8 query rows share the same small-query
+        # attention reduction classes in _dense_lane_rows).
+        widths = (
+            tuple(sorted({int(w) for w in dense_window_widths if int(w) > 0}))
+            if dense_window_widths is not None
+            else ()
+        )
+        self.dense_window_widths = widths or (_FIXED_M4_WINDOW_ROWS,)
         # "adopted" when from_qsa_cache took the stock buffers as they were,
         # "copied" when it padded or cut them into new arrays; None for a bank
         # built directly (a shadow twin, a test).
@@ -1380,6 +1390,11 @@ class TensorOffsetQSACache:
             indexer_budget=int(indexer_budget or 0),
             kv_i8=kv_i8_bank,
             kv_dtype=kv_dtype,
+            dense_window_widths=(
+                capacity_plan.dense_window_widths
+                if capacity_plan is not None
+                else (_FIXED_M4_WINDOW_ROWS,)
+            ),
         )
         bank.promotion = (
             "quantized_int8"
@@ -1459,9 +1474,9 @@ class TensorOffsetQSACache:
         if not rows_gather or int(bucket) <= 0:
             return None
         quantum = math.lcm(max(1, int(ratio)), max(1, int(kv_step)))
-        if rows % quantum:
-            return None
         bucket_rows = quantum * ((int(bucket) + quantum - 1) // quantum)
+        if rows % bucket_rows:
+            return None
         if rows - planned > bucket_rows:
             return None
         return rows
@@ -1490,7 +1505,7 @@ class TensorOffsetQSACache:
             # through the matrix path, whose rounding follows the key length
             # row by row, and a narrow one (a block cut short, a last round)
             # simply keeps the parent's arithmetic.
-            return self.capacity if rows == _FIXED_M4_WINDOW_ROWS else self.dense_capacity
+            return self.capacity if rows in self.dense_window_widths else self.dense_capacity
         return self.capacity
 
     def selector_pooled(self, pooled: mx.array, rows: int) -> mx.array:
@@ -2846,6 +2861,8 @@ class FixedM4CapacityPlan:
     # (_fixed_m4_dense_bucket); it goes with ``bucket``: an admission that
     # removes the bucket gets the exact bank on both lanes.
     dense_bucket: int = 0
+    # Verify widths admitted to read the dense-lane bucketed capacity.
+    dense_window_widths: tuple[int, ...] = (_FIXED_M4_WINDOW_ROWS,)
     # Requested coarse bucket saved when short-prompt early-gather sizing
     # (offset < indexer_budget) temporarily suppresses active bucketing.
     _early_gather_bucket: int = field(default=0, init=False, repr=False, compare=False)

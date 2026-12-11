@@ -362,15 +362,23 @@ _GATED_CONV_BODY = r"""
             acc += (b_val + d_val) * xv;
         }
     }
-    const T conv_out = T(acc);
 """
 
 _GATED_CONV_TAIL_PLAIN = r"""
-    out[r * uint(WIDTH) + w] = conv_out;
+    out[r * uint(WIDTH) + w] = T(acc);
 """
 
 _GATED_CONV_TAIL_RES = r"""
+    const T conv_out = T(acc);
     out[r * uint(WIDTH) + w] = T(float(residual[r * uint(WIDTH) + w]) + float(conv_out));
+"""
+
+_GATED_CONV_TAIL_PLAIN_F32 = r"""
+    out[r * uint(WIDTH) + w] = acc;
+"""
+
+_GATED_CONV_TAIL_RES_F32 = r"""
+    out[r * uint(WIDTH) + w] = float(residual[r * uint(WIDTH) + w]) + acc;
 """
 
 _KV_SPLIT_NORM_ROPE_SRC = r"""
@@ -613,15 +621,24 @@ def _qkv_split_norm_rope_kernel(rms_eps_lit: str, rope_base_lit: str):
 
 
 @lru_cache(maxsize=8)
-def _gated_conv_kernel(with_residual: bool):
+def _gated_conv_kernel(with_residual: bool, f32_out: bool = False):
     inputs = ["x", "base", "kernels", "residual"] if with_residual else ["x", "base", "kernels"]
-    src = _GATED_CONV_BODY + (_GATED_CONV_TAIL_RES if with_residual else _GATED_CONV_TAIL_PLAIN)
+    if f32_out:
+        tail = _GATED_CONV_TAIL_RES_F32 if with_residual else _GATED_CONV_TAIL_PLAIN_F32
+        name = (
+            "mtplx_block_draft_gated_conv_res_f32"
+            if with_residual
+            else "mtplx_block_draft_gated_conv_f32"
+        )
+    else:
+        tail = _GATED_CONV_TAIL_RES if with_residual else _GATED_CONV_TAIL_PLAIN
+        name = "mtplx_block_draft_gated_conv_res" if with_residual else "mtplx_block_draft_gated_conv"
     return mx.fast.metal_kernel(
-        name="mtplx_block_draft_gated_conv_res" if with_residual else "mtplx_block_draft_gated_conv",
+        name=name,
         input_names=inputs,
         output_names=["out"],
         header=_METAL_HEADER,
-        source=src,
+        source=_GATED_CONV_BODY + tail,
     )
 
 
@@ -2385,23 +2402,26 @@ def gated_conv_causal(
     kernel_size: int,
     group_size: int,
     residual: mx.array | None = None,
+    out_dtype: mx.Dtype | None = None,
 ) -> mx.array:
     """Single-launch causal gated convolution over block rows (optional residual add)."""
 
     rows = int(x.shape[1])
     width = int(x.shape[2])
     dtype = x.dtype
+    f32_out = out_dtype is not None and out_dtype == mx.float32
     b_in = base if base.dtype == dtype else base.astype(dtype)
     k_in = kernels if kernels.dtype == dtype else kernels.astype(dtype)
     with_res = residual is not None
     inputs = [x, b_in, k_in]
     if with_res:
         assert residual is not None
-        r_in = residual if residual.dtype == dtype else residual.astype(dtype)
+        res_dtype = mx.float32 if f32_out else dtype
+        r_in = residual if residual.dtype == res_dtype else residual.astype(res_dtype)
         inputs.append(r_in)
 
     tg_x = min(256, max(32, width))
-    return _gated_conv_kernel(with_res)(
+    return _gated_conv_kernel(with_res, f32_out)(
         inputs=inputs,
         template=[
             ("T", dtype),
@@ -2414,7 +2434,7 @@ def gated_conv_causal(
         grid=(width, rows, 1),
         threadgroup=(tg_x, 1, 1),
         output_shapes=[tuple(x.shape)],
-        output_dtypes=[dtype],
+        output_dtypes=[mx.float32 if f32_out else dtype],
     )[0]
 
 

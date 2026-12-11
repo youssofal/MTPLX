@@ -963,6 +963,43 @@ def resolve_block_drafter_path(
     return None
 
 
+_DRAFTER_FP16_ENV = "MTPLX_BLOCK_DRAFTER_FP16"
+
+
+def _resolve_block_drafter_target_dtype(
+    target_dtype: mx.Dtype | None,
+) -> mx.Dtype | None:
+    """Resolve optional weight cast dtype for a loaded block drafter.
+
+    On M1/M2 GPUs (``Apple7``/``Apple8``, no hardware ``bfloat16`` ALU),
+    keeping a BF16 drafter forces FP32 software emulation across every linear,
+    Q4, attention, and selector op. When serving an FP16 pack on non-BF16
+    hardware, cast drafter weights/ring to native ``float16`` (safe because
+    ``FastBlockDrafterRuntime`` and ``BlockDrafter`` keep the residual stream
+    and post-sublayer ``gated_conv(side=1)`` in ``float32`` so >65,504
+    residuals never overflow). M3-M5+ GPUs with native BF16 keep BF16 unless
+    ``MTPLX_BLOCK_DRAFTER_FP16=1`` is explicitly set.
+    """
+
+    raw = (os.environ.get(_DRAFTER_FP16_ENV) or "").strip().lower()
+    if raw in _DISABLED_VALUES:
+        return None
+    if raw in {"1", "true", "on", "yes"}:
+        return mx.float16
+    if target_dtype is None or target_dtype != mx.float16:
+        return None
+    try:
+        from .. import nax_detect
+        from ..backends import fences
+
+        spec = fences.classify_apple_chip_tier(gpu_arch=nax_detect.gpu_architecture())
+        if spec is not None and not bool(spec.supports_bfloat):
+            return mx.float16
+    except Exception:
+        pass
+    return None
+
+
 def load_or_cached_block_drafter(
     rt: Any,
     path: str | Path,
@@ -1018,6 +1055,7 @@ def load_or_cached_block_drafter(
     forbid_q4_draft_head = draft_head_bits_raw in _DISABLED_VALUES
     explicit_q4_draft_head = draft_head_bits_raw in {"4", "q4", "1", "on", "true", "yes"}
     target_dtype = _detect_target_stream_dtype(text_model)
+    drafter_target_dtype = _resolve_block_drafter_target_dtype(target_dtype)
     cache_key = (
         str(resolved),
         effective_bits,
@@ -1029,6 +1067,7 @@ def load_or_cached_block_drafter(
         bool(forbid_q4_draft_head),
         bool(explicit_q4_draft_head),
         str(target_dtype),
+        str(drafter_target_dtype),
     )
     cache: dict[tuple[Any, ...], FastBlockDrafterRuntime] | None = getattr(rt, _CACHE_ATTR, None)
     if isinstance(cache, dict) and cache_key in cache:
@@ -1044,17 +1083,17 @@ def load_or_cached_block_drafter(
                     pass
         return cached_rt
 
-    # Keep BF16-trained block drafters in their native checkpoint dtype (BF16):
-    # real block-drafter SwiGLU MLP activations exceed float16's 65,504 ceiling and
-    # overflow to inf/NaN when downcast to FP16, whereas casting only the tiny
-    # taps/embed/LM-head boundary tensors keeps StaticContextRing in BF16 (never
-    # FP32), preserves 100% fused Metal / NAX Q4 speed, and keeps full acceptance.
+    # Keep BF16-trained block drafters in BF16 on native-BF16 Macs (M3-M5+),
+    # and run native FP16 weights + FP32 residual stream on non-BF16 Macs
+    # (M1/M2) serving FP16 packs so DFlash2 avoids software BF16 emulation
+    # without overflowing >65,504 post-conv residuals.
     if hadamard_h32 is None:
         drafter = load_block_drafter(
             resolved,
             quant_bits=0 if effective_bits is None else effective_bits,
             quant_group_size=effective_group_size,
             quantize_selector=quantize_selector,
+            target_dtype=drafter_target_dtype,
         )
     else:
         drafter = load_block_drafter(
@@ -1062,6 +1101,7 @@ def load_or_cached_block_drafter(
             quant_bits=0,
             quant_group_size=effective_group_size,
             quantize_selector=quantize_selector,
+            target_dtype=drafter_target_dtype,
         )
         if effective_bits is not None and drafter_quantization_info(drafter) is None:
             quantize_block_drafter(
@@ -1308,11 +1348,14 @@ def _verify_site(rt: Any, *, is_widened: bool) -> ReplaySite:
             return "taps"
         return f"block_draft_verify_out[{index}]"
 
+    prog_limit, prog_bytes = _resolve_block_draft_site_budget()
     site = ReplaySite(
         VERIFY_SITE,
         output_names=output_name,
         split=_resolve_round_split(),
         settle_copies=True,
+        program_limit=prog_limit,
+        program_bytes=prog_bytes,
     )
     site.pin_from(lambda: _verify_pins(get_rt(), is_widened) if get_rt() is not None else [])
     site.pin_before_each_recording(lambda: _verify_live_pins_for(get_rt()))
@@ -1323,6 +1366,73 @@ def _verify_site(rt: Any, *, is_widened: bool) -> ReplaySite:
         setattr(rt, _VERIFY_SITE_ATTR, site)
     _engine_sites.SITES.add(site)
     return site
+
+
+def _resolve_block_draft_site_budget() -> tuple[int, int]:
+    """Scale ReplaySite program cache by host RAM to prevent multi-turn LRU thrash."""
+
+    try:
+        from ..system_memory import read_system_memory
+
+        reading = read_system_memory()
+        total_gib = (
+            int(reading.total_bytes) / float(1 << 30)
+            if reading is not None and int(reading.total_bytes) > 0
+            else 0.0
+        )
+    except Exception:
+        total_gib = 0.0
+    if total_gib >= 48.0:
+        return 192, 512 << 20
+    if total_gib >= 32.0:
+        return 144, 384 << 20
+    return 96, 256 << 20
+
+
+def _normalize_fused_prev_taps(
+    last_taps_3d: mx.array,
+    verify_width: int,
+    *,
+    last_committed_keep: int,
+    tap_unpad_on: bool,
+) -> mx.array:
+    """Normalize transitional ``prev_taps_3d`` row count to ``verify_width``.
+
+    Eliminates one-shot transition geometries like ``(w=8, obs=4)`` on 4->8
+    promotions and ``(w=4, obs=8)`` on 8->4 step-downs while keeping committed
+    rows ``[0, last_committed_keep)`` bit-identical and offset-0 contiguous.
+    """
+
+    if not tap_unpad_on:
+        return last_taps_3d
+    prev_tap_rows = int(last_taps_3d.shape[1])
+    if prev_tap_rows == int(verify_width):
+        return last_taps_3d
+    if prev_tap_rows < int(verify_width):
+        padded = mx.pad(
+            last_taps_3d,
+            [(0, 0), (0, int(verify_width) - prev_tap_rows), (0, 0)],
+        )
+        mx.eval(padded)
+        return padded
+    if int(last_committed_keep) <= int(verify_width):
+        sliced = private_copy(last_taps_3d[:, : int(verify_width), :])
+        mx.eval(sliced)
+        return sliced
+    return last_taps_3d
+
+
+def _resolve_dense_capacity_step(context_len: int) -> int:
+    """Choose a coarse dense KV capacity step aligned to MLX attention classes."""
+
+    ctx = max(0, int(context_len))
+    if ctx > 32768:
+        return 16384
+    if ctx > 16384:
+        return 8192
+    if ctx > 4096:
+        return 4096
+    return _QSA_CAPACITY_BUCKET
 
 
 def _resolve_round_split() -> int:
@@ -1429,11 +1539,14 @@ def _round_site(
                     out.append(arr)
         return out
 
+    prog_limit, prog_bytes = _resolve_block_draft_site_budget()
     site = ReplaySite(
         ROUND_SITE,
         output_names=output_name,
         split=_resolve_round_split(),
         settle_copies=True,
+        program_limit=prog_limit,
+        program_bytes=prog_bytes,
     )
     site.pin_from(pins)
     site.pin_before_each_recording(live_pins)
@@ -2220,6 +2333,7 @@ def _make_shadow_cache(cache: list[Any], plan: list[tuple[int, str, int]]) -> li
                 indexer_budget=entry.indexer_budget,
                 kv_i8=twin_kv_i8,
                 kv_dtype=getattr(entry, "_kv_dtype", None),
+                dense_window_widths=getattr(entry, "dense_window_widths", (4,)),
             )
         elif kind == "full_attn":
             twin = TensorOffsetKVCache(
@@ -3788,6 +3902,23 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     runtime=rt,
                 )
                 if qsa_plan is not None:
+                    # MLX small-query attention classes in _dense_lane_rows are
+                    # bit-identical across 1..8 query rows, so block-draft
+                    # verify widths (e.g. 4, 6, 8) share the dense-lane bucket.
+                    if 1 <= block_size <= 8:
+                        widths = {4, block_size}
+                        if block_size >= 6:
+                            widths.add(6)
+                        qsa_plan.dense_window_widths = tuple(sorted(widths))
+                    # Above 32K (rows-gather lane), coarsen default 8K buckets to
+                    # 16K (matching _next_power_of_two_bucket) so multi-turn 66K+
+                    # agent traffic hits half as many bucket geometries.
+                    if (
+                        ctx >= 32768
+                        and int(qsa_plan.bucket) > 0
+                        and not os.environ.get("MTPLX_QWEN4_FIXED_M4_CAPACITY_BUCKET", "").strip()
+                    ):
+                        qsa_plan.bucket = max(int(qsa_plan.bucket), 16384)
                     min_dense = min(_QSA_CAPACITY_BUCKET, int(qsa_plan.indexer_budget))
                     if int(qsa_plan.dense_bucket) < min_dense:
                         qsa_plan.dense_bucket = min_dense
@@ -3869,7 +4000,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             qsa_capacity_bucket=_QSA_CAPACITY_BUCKET,
             qsa_capacity_plan=qsa_plan,
             qsa_kv_int8=use_qsa_kv_int8,
-            dense_capacity_step=_QSA_CAPACITY_BUCKET,
+            dense_capacity_step=_resolve_dense_capacity_step(self.length),
         )
         i8_layers = sum(
             1
@@ -8584,6 +8715,13 @@ def generate_block_draft(
                     if last_taps_3d is None:
                         last_taps_3d = mx.zeros((1, verify_width, tap_dim), dtype=tap_dtype)
                         mx.eval(last_taps_3d)
+                    else:
+                        last_taps_3d = _normalize_fused_prev_taps(
+                            last_taps_3d,
+                            verify_width,
+                            last_committed_keep=last_committed_keep,
+                            tap_unpad_on=tap_unpad_on,
+                        )
                     width_counts[verify_width] = width_counts.get(verify_width, 0) + 1
                     extra_draft_token: int | None = None
                     if not overlap_submit_on and pending_post is not None:

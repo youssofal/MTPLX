@@ -1406,6 +1406,35 @@ class FastBlockDrafterRuntime:
         )
         fused_qkv = tuple(self._fused_qkv)
         fused_gu = tuple(self._fused_gu)
+        # Keep residual stream + post-sublayer gated_conv(side=1) in float32
+        # whenever the drafter runs in float16 (e.g. M1/M2 non-BF16 hardware),
+        # preventing >65,504 residual overflow while keeping all linear/Q4/attn
+        # ops in native hardware float16.
+        f32_res = ring_dtype == mx.float16
+        post_norm_w_f32 = (
+            tuple(
+                self._get_or_pin(
+                    ("post_norm_w_f32", index, id(layer.post_attention_layernorm.weight)),
+                    lambda w=layer.post_attention_layernorm.weight: w.astype(mx.float32),
+                )
+                for index, layer in enumerate(drafter.layers)
+            )
+            if f32_res
+            else ()
+        )
+        next_norm_w_f32 = (
+            tuple(
+                self._get_or_pin(
+                    ("next_norm_w_f32", index, id(nn_mod.weight)),
+                    lambda w=nn_mod.weight: w.astype(mx.float32),
+                )
+                for index, nn_mod in enumerate(
+                    [*(layer.input_layernorm for layer in drafter.layers[1:]), drafter.norm]
+                )
+            )
+            if f32_res
+            else ()
+        )
 
         def _run_layer_fast(
             index: int,
@@ -1481,11 +1510,19 @@ class FastBlockDrafterRuntime:
                     kernel_size=attn_conv.kernel,
                     group_size=attn_conv.group,
                     residual=residual,
+                    out_dtype=(mx.float32 if f32_res else None),
                 )
             else:
-                h_mid = residual + attn_out
+                h_mid = residual + (attn_out.astype(mx.float32) if f32_res else attn_out)
 
-            mlp_normed = layer.post_attention_layernorm(h_mid)
+            if f32_res:
+                mlp_normed = mx.fast.rms_norm(
+                    h_mid,
+                    post_norm_w_f32[index],
+                    layer.post_attention_layernorm.eps,
+                ).astype(mx.float16)
+            else:
+                mlp_normed = layer.post_attention_layernorm(h_mid)
             mlp_conv = getattr(layer, "mlp_conv", None)
             if mlp_conv is not None:
                 m_kerns = mlp_conv.kernels(mlp_normed)
@@ -1519,8 +1556,9 @@ class FastBlockDrafterRuntime:
                     kernel_size=mlp_conv.kernel,
                     group_size=mlp_conv.group,
                     residual=h_mid,
+                    out_dtype=(mx.float32 if f32_res else None),
                 )
-            return h_mid + mlp_out
+            return h_mid + (mlp_out.astype(mx.float32) if f32_res else mlp_out)
 
         def propose_step(
             anchor_id_arr: mx.array,
@@ -1533,7 +1571,8 @@ class FastBlockDrafterRuntime:
             h = target.embed(block)
             if ring_dtype in (mx.bfloat16, mx.float16) and h.dtype != ring_dtype:
                 h = h.astype(ring_dtype)
-            x, residual = drafter.layers[0].input_layernorm(h), h
+            x = drafter.layers[0].input_layernorm(h)
+            residual = h.astype(mx.float32) if f32_res else h
             anchor_id = anchor_id_arr[0, 0]
 
             stash = None
@@ -1559,6 +1598,11 @@ class FastBlockDrafterRuntime:
                     )
                     if spec.head is ProposalHead.CODE_BRIDGE:
                         x, residual, stash = drafter.bridge(out, index, anchor_id, next_norm)
+                    elif f32_res:
+                        x = mx.fast.rms_norm(
+                            out, next_norm_w_f32[index], next_norm.eps
+                        ).astype(mx.float16)
+                        residual = out
                     else:
                         x, residual = next_norm(out), out
             else:
@@ -1588,6 +1632,11 @@ class FastBlockDrafterRuntime:
                     )
                     if spec.head is ProposalHead.CODE_BRIDGE:
                         x, residual, stash = drafter.bridge(out, index, anchor_id, next_norm)
+                    elif f32_res:
+                        x = mx.fast.rms_norm(
+                            out, next_norm_w_f32[index], next_norm.eps
+                        ).astype(mx.float16)
+                        residual = out
                     else:
                         x, residual = next_norm(out), out
 

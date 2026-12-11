@@ -12294,6 +12294,69 @@ def _resolve_speculation_mode(
     )
 
 
+_BENIGN_BLOCK_DRAFT_COLD_START_REASONS = frozenset(
+    {"request_start", "warming", "key_new", "recording", "verifying"}
+)
+_BLOCK_DRAFT_COLD_START_WARMUP_ROUNDS = 8
+
+
+def _is_benign_block_draft_cold_start_only(
+    decline_counters: Mapping[str, int],
+    *,
+    propose_lifecycle: Any,
+    verify_lifecycle: Any,
+    native_rounds: int,
+    total_rounds: int,
+) -> bool:
+    """True when 100% of block_draft declines are proven benign cold-start lifecycle.
+
+    Keeps Law 2 strict: any real fallback (eager, state_shared, strided_inputs,
+    unavailable, refused:*, unbacked compiled counts, or sustained non-native
+    execution beyond the cold-start warmup window with 0 native rounds) returns
+    False so the loud WARNING still fires.
+    """
+
+    nonzero = {
+        str(k): int(v) for k, v in decline_counters.items() if int(v or 0) > 0
+    }
+    if not nonzero:
+        return True
+    if int(native_rounds) <= 0 and int(total_rounds) > _BLOCK_DRAFT_COLD_START_WARMUP_ROUNDS:
+        return False
+
+    def _lifecycle_covers(lifecycle: Any, expected: int) -> bool:
+        if not isinstance(lifecycle, Mapping) or not lifecycle:
+            return False
+        total = 0
+        for rk, rv in lifecycle.items():
+            cnt = int(rv or 0)
+            if cnt <= 0:
+                continue
+            if str(rk).strip().lower() not in _BENIGN_BLOCK_DRAFT_COLD_START_REASONS:
+                return False
+            total += cnt
+        return total >= expected
+
+    for key, count in nonzero.items():
+        clean = key.strip().lower()
+        if clean == "block_draft_propose_compiled":
+            if not _lifecycle_covers(propose_lifecycle, count):
+                return False
+            continue
+        if clean == "block_draft_verify_compiled":
+            if not _lifecycle_covers(verify_lifecycle, count):
+                return False
+            continue
+        reason = clean
+        for prefix in ("block_draft_propose_", "block_draft_verify_", "native_site:"):
+            if clean.startswith(prefix):
+                reason = clean[len(prefix) :]
+                break
+        if reason not in _BENIGN_BLOCK_DRAFT_COLD_START_REASONS:
+            return False
+    return True
+
+
 def _emit_request_fallback_warning(
     decline_counters: Mapping[str, int],
     *,
@@ -15456,13 +15519,41 @@ def _maybe_generate_block_draft(
     _bd_top_decline = (
         max(_bd_declines, key=lambda k: _bd_declines[k]) if _bd_declines else None
     )
-    _emit_request_fallback_warning(
-        _bd_declines,
-        draft_native_pct=_bd_dr_pct,
-        verify_native_pct=_bd_vf_pct,
-        native_round_pct=_bd_overall_pct,
-        lane="block_draft",
+    _bd_native_rounds = (
+        int(min(_bd_draft_native, _bd_verify_native))
+        if _bd_draft_total > 0 and _bd_verify_total > 0
+        else int(_bd_verify_native)
     )
+    _bd_total_rounds = max(int(_bd_draft_total), int(_bd_verify_total))
+    if _bd_declines and _is_benign_block_draft_cold_start_only(
+        _bd_declines,
+        propose_lifecycle=_bd_p_lifecycle,
+        verify_lifecycle=_bd_v_lifecycle,
+        native_rounds=_bd_native_rounds,
+        total_rounds=_bd_total_rounds,
+    ):
+        _FALLBACK_LOGGER.debug(
+            "[mtplx] cold-start lifecycle warmup on block_draft "
+            "(draft_native_pct=%s, verify_native_pct=%s, native_round_pct=%s): %s",
+            "n/a" if _bd_dr_pct is None else f"{_bd_dr_pct:.2f}%",
+            "n/a" if _bd_vf_pct is None else f"{_bd_vf_pct:.2f}%",
+            "n/a" if _bd_overall_pct is None else f"{_bd_overall_pct:.2f}%",
+            ", ".join(
+                f"{k}={v}"
+                for k, v in sorted(
+                    ((str(k), int(v)) for k, v in _bd_declines.items() if int(v) > 0),
+                    key=lambda item: (-item[1], item[0]),
+                )
+            ),
+        )
+    else:
+        _emit_request_fallback_warning(
+            _bd_declines,
+            draft_native_pct=_bd_dr_pct,
+            verify_native_pct=_bd_vf_pct,
+            native_round_pct=_bd_overall_pct,
+            lane="block_draft",
+        )
     stats = GenerationStats(
         mode="block-drafter",
         generated_tokens=int(bd.generated_tokens),

@@ -1824,8 +1824,16 @@ class ReplaySite:
         dispatch: tuple[str, str] | None = None,
         split: int | None = None,
         settle_copies: bool = False,
+        program_limit: int | None = None,
+        program_bytes: int | None = None,
     ) -> None:
         self.name = str(name)
+        self._program_limit_override = (
+            max(1, int(program_limit)) if program_limit is not None else None
+        )
+        self._program_bytes_override = (
+            max(1, int(program_bytes)) if program_bytes is not None else None
+        )
         # ``copies_only`` settling (two recordings that differ only by MLX
         # copies are one program, the shorter): for a site that opts in (the
         # round program's). Every other site keeps the stricter rule, two
@@ -3698,17 +3706,27 @@ class ReplaySite:
 
     def _program_limit(self) -> int:
         raw = os.environ.get(PROGRAMS_ENV, "").strip()
+        default = (
+            self._program_limit_override
+            if self._program_limit_override is not None
+            else _DEFAULT_PROGRAMS
+        )
         try:
-            return max(1, int(raw)) if raw else _DEFAULT_PROGRAMS
+            return max(1, int(raw)) if raw else default
         except ValueError:
-            return _DEFAULT_PROGRAMS
+            return default
 
     def _program_budget(self) -> int:
         raw = os.environ.get(PROGRAM_BYTES_ENV, "").strip()
+        default = (
+            self._program_bytes_override
+            if self._program_bytes_override is not None
+            else _DEFAULT_PROGRAM_BYTES
+        )
         try:
-            return max(1, int(raw)) << 20 if raw else _DEFAULT_PROGRAM_BYTES
+            return max(1, int(raw)) << 20 if raw else default
         except ValueError:
-            return _DEFAULT_PROGRAM_BYTES
+            return default
 
     def _evict_programs(self) -> None:
         """Keep the most recently used programs inside the byte budget (and

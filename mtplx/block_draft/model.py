@@ -327,14 +327,31 @@ class _GatedConv(nn.Module):
         rows, width = x.shape[1], x.shape[2]
         return self.dynamic(x).reshape(rows, 2, self.kernel, width // self.group)
 
-    def convolve(self, x: mx.array, kernels: mx.array, side: int) -> mx.array:
+    def convolve(
+        self,
+        x: mx.array,
+        kernels: mx.array,
+        side: int,
+        *,
+        out_dtype: mx.Dtype | None = None,
+    ) -> mx.array:
         rows = x.shape[1]
         out = mx.zeros(x.shape, dtype=mx.float32)
         for offset in range(self.kernel):
             shifted = x if offset == 0 else mx.pad(x[:, : rows - offset], [(0, 0), (offset, 0), (0, 0)])
             per_channel = mx.repeat(kernels[:, side, offset], self.group, axis=-1)
             out = out + (self.base[side, offset] + per_channel) * shifted
-        return out.astype(x.dtype)
+        target_dt = x.dtype if out_dtype is None else out_dtype
+        return out if out.dtype == target_dt else out.astype(target_dt)
+
+
+def _rms_norm_to_dtype(norm: nn.RMSNorm, x: mx.array, out_dtype: mx.Dtype) -> mx.array:
+    """Apply ``norm`` keeping ``float32`` inputs unnarrowed and casting output to ``out_dtype``."""
+
+    if x.dtype == out_dtype:
+        return norm(x)
+    w = norm.weight if norm.weight.dtype == x.dtype else norm.weight.astype(x.dtype)
+    return mx.fast.rms_norm(x, w, norm.eps).astype(out_dtype)
 
 
 class _DrafterLayer(nn.Module):
@@ -358,15 +375,41 @@ class _DrafterLayer(nn.Module):
     ) -> mx.array:
         """``x`` is this layer's normalized input, ``residual`` the stream it adds to."""
 
-        h = residual + self._sublayer("attention_conv", x, lambda y: self.self_attn(y, *context, position, mask))
-        return h + self._sublayer("mlp_conv", self.post_attention_layernorm(h), self.mlp)
+        f32_res = x.dtype == mx.float16 or residual.dtype == mx.float32
+        res_in = residual if (not f32_res or residual.dtype == mx.float32) else residual.astype(mx.float32)
+        attn_delta = self._sublayer(
+            "attention_conv",
+            x,
+            lambda y: self.self_attn(y, *context, position, mask),
+            out_dtype=(mx.float32 if f32_res else None),
+        )
+        if f32_res and attn_delta.dtype != mx.float32:
+            attn_delta = attn_delta.astype(mx.float32)
+        h = res_in + attn_delta
+        mlp_in = _rms_norm_to_dtype(self.post_attention_layernorm, h, x.dtype)
+        mlp_delta = self._sublayer(
+            "mlp_conv",
+            mlp_in,
+            self.mlp,
+            out_dtype=(mx.float32 if f32_res else None),
+        )
+        if f32_res and mlp_delta.dtype != mx.float32:
+            mlp_delta = mlp_delta.astype(mx.float32)
+        return h + mlp_delta
 
-    def _sublayer(self, conv_name: str, x: mx.array, body) -> mx.array:
+    def _sublayer(
+        self,
+        conv_name: str,
+        x: mx.array,
+        body,
+        *,
+        out_dtype: mx.Dtype | None = None,
+    ) -> mx.array:
         conv = getattr(self, conv_name, None)
         if conv is None:
             return body(x)
         kernels = conv.kernels(x)
-        return conv.convolve(body(conv.convolve(x, kernels, 0)), kernels, 1)
+        return conv.convolve(body(conv.convolve(x, kernels, 0)), kernels, 1, out_dtype=out_dtype)
 
 
 class _PairwiseSelector(nn.Module):
@@ -416,9 +459,16 @@ class _CodeBridge(nn.Module):
     def __call__(self, out: mx.array, layer: int, anchor: mx.array, next_norm: nn.RMSNorm):
         """One write after ``layer``: returns ``(next layer's input, new stream, stash)``."""
 
-        stream_dtype = out.dtype if out.dtype in (mx.bfloat16, mx.float16) else mx.bfloat16
-        raw = out if out.dtype == stream_dtype else out.astype(stream_dtype)
-        f = raw.astype(mx.float32)
+        keep_f32 = out.dtype == mx.float32
+        if next_norm.weight.dtype in (mx.bfloat16, mx.float16):
+            stream_dtype = next_norm.weight.dtype
+        else:
+            stream_dtype = out.dtype if out.dtype in (mx.bfloat16, mx.float16) else mx.bfloat16
+        f = (
+            out
+            if keep_f32
+            else (out if out.dtype == stream_dtype else out.astype(stream_dtype)).astype(mx.float32)
+        )
         rms = mx.sqrt(mx.maximum(mx.mean(f * f, axis=-1), _F32_TINY))  # [1, T]
         normalized = (f / (rms[..., None] + self.eps)).astype(stream_dtype)
         read_w = self.read[layer]
@@ -449,9 +499,10 @@ class _CodeBridge(nn.Module):
         if write_w.dtype != stream_dtype:
             write_w = write_w.astype(stream_dtype)
         delta = (message @ write_w.T).astype(mx.float32)
-        written = (f + rms[..., None] * delta).astype(stream_dtype)  # the anchor row's message is zero
+        written_f32 = f + rms[..., None] * delta  # the anchor row's message is zero
+        written = written_f32 if keep_f32 else written_f32.astype(stream_dtype)
 
-        x = written.astype(mx.float32)
+        x = written_f32 if keep_f32 else written.astype(mx.float32)
         unit = (x * mx.rsqrt(mx.mean(x * x, axis=-1, keepdims=True) + next_norm.eps)).astype(stream_dtype)
         normed = (unit.astype(mx.float32) * next_norm.weight.astype(mx.float32)).astype(stream_dtype)
         stash = (f[0], rms[0], own_gate[0].astype(mx.float32))
@@ -533,7 +584,9 @@ class BlockDrafter(nn.Module):
         drafter_dt = self.hidden_norm.weight.dtype
         if drafter_dt in (mx.bfloat16, mx.float16) and h.dtype != drafter_dt:
             h = h.astype(drafter_dt)
-        x, residual = self.layers[0].input_layernorm(h), h
+        f32_res = h.dtype == mx.float16
+        x = self.layers[0].input_layernorm(h)
+        residual = h.astype(mx.float32) if f32_res else h
         stash = None
         anchor_id = block[0, 0]
         for index, layer in enumerate(self.layers):
@@ -553,7 +606,7 @@ class BlockDrafter(nn.Module):
             if spec.head is ProposalHead.CODE_BRIDGE:
                 x, residual, stash = self.bridge(out, index, anchor_id, next_norm)
             else:
-                x, residual = next_norm(out), out
+                x, residual = _rms_norm_to_dtype(next_norm, out, h.dtype), out
 
         rows = x[0, 1:]  # the proposal rows; row 0 is the anchor
         logits = target.logits(rows)
