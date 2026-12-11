@@ -247,6 +247,15 @@ def test_c2_filtered_walk_hits_second_longest_on_effort_mismatch():
     long_tokens = list(range(1, 41))
     prompt = list(range(1, 61))
 
+    short_mtp_snap = CacheSnapshot(
+        states=(mx.full((1, 1, len(short_tokens) - 1, 2), 1.0, dtype=mx.float32),),
+        meta_states=({"offset": len(short_tokens) - 1},),
+    )
+    long_mtp_snap = CacheSnapshot(
+        states=(mx.full((1, 1, len(long_tokens) - 1, 2), 2.0, dtype=mx.float32),),
+        meta_states=({"offset": len(long_tokens) - 1},),
+    )
+
     e_short = bank.put(
         runtime=rt,
         token_ids=short_tokens,
@@ -258,6 +267,8 @@ def test_c2_filtered_walk_hits_second_longest_on_effort_mismatch():
         mtp_history_policy="committed",
         draft_head_identity="dh-1",
         policy_fingerprint="template=tmpl-1;effort=low;depth=3",
+        mtp_history_snapshot=short_mtp_snap,
+        snapshot_epoch=len(short_tokens),
         session_id="sess-low",
     )
     e_long = bank.put(
@@ -271,6 +282,8 @@ def test_c2_filtered_walk_hits_second_longest_on_effort_mismatch():
         mtp_history_policy="committed",
         draft_head_identity="dh-1",
         policy_fingerprint="template=tmpl-1;effort=high;depth=3",
+        mtp_history_snapshot=long_mtp_snap,
+        snapshot_epoch=len(long_tokens),
         session_id="sess-high",
     )
     assert e_short is not None and e_long is not None

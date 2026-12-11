@@ -10400,13 +10400,28 @@ def restore_or_prefill_prompt_state(
         )
         exact_prefix_len = 0
         try:
-            longest_prefix = getattr(session_bank, "longest_prefix", None)
-            if callable(longest_prefix):
-                exact_entry = longest_prefix(bank_match_ids)
-                if exact_entry is not None:
-                    exact_prefix_len = int(
-                        getattr(exact_entry, "prefix_len", 0) or 0
-                    )
+            if isinstance(session_bank, _SessionBankClass):
+                _exact_plan = session_bank.restore_plan(
+                    bank_match_ids,
+                    model_path=str(rt.model_path),
+                    mtp_enabled=bool(rt.mtp_enabled),
+                    hidden_variant=base_hidden_variant,
+                    template_hash=template_hash,
+                    mtp_history_policy=mtp_history_policy,
+                    draft_head_identity=draft_head_identity,
+                    policy_fingerprint=policy_fingerprint,
+                    near_prefix=False,
+                    require_mtp_history=require_mtp_history,
+                )
+                exact_prefix_len = int(_exact_plan.get("reuse_tokens") or 0)
+            else:
+                longest_prefix = getattr(session_bank, "longest_prefix", None)
+                if callable(longest_prefix):
+                    exact_entry = longest_prefix(bank_match_ids)
+                    if exact_entry is not None:
+                        exact_prefix_len = int(
+                            getattr(exact_entry, "prefix_len", 0) or 0
+                        )
         except Exception:
             exact_prefix_len = 0
         # With no exact prefix in RAM, an SSD entry that is a whole prefix of
@@ -10833,7 +10848,7 @@ def restore_or_prefill_prompt_state(
             template_hash=template_hash,
             draft_head_identity=draft_head_identity,
             policy_fingerprint=policy_fingerprint,
-            min_restore_tokens=0 if tried_larger_near_prefix else exact_prefix_len,
+            min_restore_tokens=0,
             abort_check=abort_check,
             chunk_callback=prefill_callback,
             chunk_started_s=prefill_started_s,
@@ -14620,6 +14635,8 @@ def _restore_block_draft_near_prefix(
         cand_kwargs["min_restore_tokens"] = int(min_restore_tokens)
     if _accepts_keyword(candidates_fn, "require_mtp_history"):
         cand_kwargs["require_mtp_history"] = False
+    if _accepts_keyword(candidates_fn, "require_suffix_token"):
+        cand_kwargs["require_suffix_token"] = True
     match_tuple = as_token_tuple(bank_key_ids)
     floor = int(min_restore_tokens)
     started = time.perf_counter()
@@ -14660,7 +14677,19 @@ def _restore_block_draft_near_prefix(
                     )
                 )
             entry_len = int(getattr(entry, "prefix_len", 0) or 0)
-            if matched <= floor or matched < 2 or matched >= entry_len or matched >= len(prompt_ids):
+            # Block drafting needs restore_point < len(prompt_ids) so at least
+            # one suffix token runs through adapter.prefill to produce fresh
+            # logits and context-ring taps. Allow both strict-prefix retries
+            # (matched == len(prompt_ids) < entry_len) and equal-length retries
+            # lacking a saved drafter ring (matched == len(prompt_ids) == entry_len)
+            # to probe an earlier checkpoint below len(prompt_ids).
+            if (
+                matched <= floor
+                or matched < 2
+                or matched > entry_len
+                or matched > len(prompt_ids)
+                or (matched == entry_len and matched < len(prompt_ids))
+            ):
                 continue
             if not _entry_matches_restore_lookup(
                 entry,
@@ -14674,19 +14703,29 @@ def _restore_block_draft_near_prefix(
             ):
                 continue
             has_recurrent = bool(getattr(entry, "has_recurrent", False))
+            restore_target = matched
             if has_recurrent:
+                # Cap probe strictly below len(prompt_ids) so a checkpoint at
+                # len(prompt_ids) never shadows an earlier usable checkpoint.
+                restore_target = min(matched, len(prompt_ids) - 1)
                 probe = getattr(entry, "recurrent_boundary_at_or_below", None)
                 achievable = 0
                 if callable(probe):
-                    boundary_probe = probe(matched)
+                    boundary_probe = probe(restore_target)
                     if boundary_probe is not None:
                         achievable = int(boundary_probe[0])
-                if achievable <= floor:
+                if achievable <= floor or achievable >= len(prompt_ids):
+                    continue
+                if (
+                    image_keyed
+                    and inside_image is not None
+                    and inside_image(bank_key_ids, achievable)
+                ):
                     continue
             elif (
                 isinstance(session_bank, _SessionBankClass)
                 or not callable(prefix_restore_fn)
-            ) and (matched - 1) <= floor:
+            ) and (min(matched, len(prompt_ids)) - 1) <= floor:
                 # Non-recurrent restores leave 1 slot trimmed for seed re-forward;
                 # skip before consuming a reference lease when it cannot beat floor.
                 continue
@@ -14712,7 +14751,7 @@ def _restore_block_draft_near_prefix(
                         prefix_restore = prefix_restore_fn(
                             rt,
                             entry,
-                            matched,
+                            restore_target,
                             mode=rmode,
                             cache_factory=cache_factory,
                             **rkwargs,
@@ -14730,8 +14769,8 @@ def _restore_block_draft_near_prefix(
                         entry.cache_snapshot,
                         restore_meta_state=cache_factory is None,
                     )
-                    if _trim_cache_to_offset(cand_cache, matched - 1):
-                        prefix_restore = (cand_cache, None, "clone", matched - 1)
+                    if _trim_cache_to_offset(cand_cache, restore_target - 1):
+                        prefix_restore = (cand_cache, None, "clone", restore_target - 1)
                 except Exception:
                     prefix_restore = None
             if prefix_restore is None:
@@ -15222,6 +15261,8 @@ def _maybe_generate_block_draft(
         _bd_exact_restore_kwargs: dict[str, Any] = {}
         if _accepts_keyword(session_bank.restore, "require_mtp_history"):
             _bd_exact_restore_kwargs["require_mtp_history"] = False
+        if _accepts_keyword(session_bank.restore, "require_block_draft_ring"):
+            _bd_exact_restore_kwargs["require_block_draft_ring"] = True
         for pol in policies_to_try:
             try:
                 cand = session_bank.restore(
@@ -15289,6 +15330,36 @@ def _maybe_generate_block_draft(
                     ssd_cache_hit = True
                     ssd_cached_tokens = cand_len
                     ssd_restore_s = cache_restore_time_s
+            elif (
+                "reference_lease" in str(getattr(restored, "restore_mode", "") or "")
+                and getattr(restored, "entry", None) is not None
+            ):
+                # Defensive guard if a custom bank returned an unusable equal-length
+                # lease without seed logits or drafter ring: return the lease right
+                # away so the bank keeps its live cache and near-prefix can probe an
+                # earlier checkpoint.
+                try:
+                    _unusable_entry = restored.entry
+                    _unusable_bounds = _inherited_gdn_boundaries(
+                        _unusable_entry,
+                        cand_len,
+                        budget_bytes=getattr(session_bank, "checkpoint_budget_bytes", None),
+                    )
+                    _ret = one_copy_lease_return(
+                        session_bank,
+                        rt,
+                        restore_mode="reference_lease",
+                        cache=restored.cache,
+                        mtp_history_cache=getattr(restored, "mtp_history_cache", None),
+                        token_ids=getattr(_unusable_entry, "token_ids", None),
+                        hidden=getattr(restored, "hidden", None),
+                        source=_unusable_entry,
+                        boundaries=_unusable_bounds,
+                    )
+                    if _ret is not None:
+                        _ret.give_back()
+                except Exception:
+                    pass
         # C1 fix: when exact strict-prefix restore misses or finds only a short
         # prefix (e.g. compaction, mid-transcript edits, or stripped thinking
         # blocks), also probe near-prefix / GDN-boundary snapshots so S-Mode
@@ -15315,6 +15386,35 @@ def _maybe_generate_block_draft(
             )
             if near_hit is not None:
                 near_cache, near_len, near_source, near_is_ssd, near_s = near_hit
+                if (
+                    restored_cache is not None
+                    and restored_entry is not None
+                    and near_cache is not restored_cache
+                    and "reference_lease" in str(cache_source or "")
+                ):
+                    try:
+                        _superseded_bounds = _inherited_gdn_boundaries(
+                            restored_entry,
+                            restored_length,
+                            budget_bytes=getattr(
+                                session_bank, "checkpoint_budget_bytes", None
+                            ),
+                        )
+                        _sup_ret = one_copy_lease_return(
+                            session_bank,
+                            rt,
+                            restore_mode="reference_lease",
+                            cache=restored_cache,
+                            mtp_history_cache=None,
+                            token_ids=getattr(restored_entry, "token_ids", None),
+                            hidden=None,
+                            source=restored_entry,
+                            boundaries=_superseded_bounds,
+                        )
+                        if _sup_ret is not None:
+                            _sup_ret.give_back()
+                    except Exception:
+                        pass
                 cache_restore_time_s += near_s
                 restored_cache = near_cache
                 restored_entry = _near_entry_out.get("entry")

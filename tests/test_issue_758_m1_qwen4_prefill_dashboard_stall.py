@@ -979,8 +979,21 @@ def test_block_drafter_default_lane_active_and_near_prefix_one_copy_lease_retent
             commit_prompt_state_to_bank=False,
         )
 
-    # Because lease_back armed on near_prefix_reference_lease and gave back on exception,
-    # the 600-token prefix MUST still be restorable in SessionBank (NOT permanently lost!).
+    # Strict committed-MTP exact restore must refuse a trunk-only lease without
+    # consuming it, while trunk-only block-draft restore (require_mtp_history=False)
+    # recovers the 600-token prefix cleanly.
+    strict_miss = bank.restore(
+        rt,
+        tuple(turn2_prompt),
+        mode="reference",
+        session_id="pi-onecopy",
+        hidden_variant="post_norm",
+        template_hash="tmpl-1",
+        mtp_history_policy="committed",
+        draft_head_identity="draft-1",
+        policy_fingerprint="fp-1",
+    )
+    assert strict_miss is None
     re_hit = bank.restore(
         rt,
         tuple(turn2_prompt),
@@ -991,6 +1004,7 @@ def test_block_drafter_default_lane_active_and_near_prefix_one_copy_lease_retent
         mtp_history_policy="committed",
         draft_head_identity="draft-1",
         policy_fingerprint="fp-1",
+        require_mtp_history=False,
     )
     assert re_hit is not None, "One-copy lease was permanently lost after near-prefix abort!"
     assert int(re_hit.entry.prefix_len) == 600
@@ -2071,3 +2085,894 @@ def test_p2b_prefill_exception_emits_terminal_cancelled_event(
     assert events[-1]["tokens_done"] == 8
     _assert_swift_prefill_state_contract(events[-1])
     assert state.dashboard.in_flight.get(req_id).prefill_state is None
+
+
+# ===========================================================================
+# Part 5: Review Round 2 Fixes (Exact Trunk-Only MTP Rejection, Live-Session
+#         Credit Parity, Block-Draft Retry Checkpoint Reuse, Packaged Bundle)
+# ===========================================================================
+
+
+def _make_64gb_qwen4_admission_env(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    active_gib: float = 45.5,
+    limit_gib: float = 48.0,
+):
+    """Build a synthetic 64 GiB Qwen4-35B-A3B FP16 Lossless admission environment."""
+    drafter_dir = tmp_path / "block_drafter"
+    drafter_dir.mkdir(exist_ok=True)
+    (drafter_dir / "config.json").write_text('{"block_size": 8}', encoding="utf-8")
+    (drafter_dir / "model.safetensors").write_bytes(b"fake")
+
+    rt = _make_bank_runtime(one_copy=True)
+    rt.model_path = str(tmp_path)
+    rt.make_mtp_cache = lambda: [_DummyKVCache(0)]
+    monkeypatch.setattr(nax_detect, "lossless_default_dflash2_eligible", lambda family: True)
+    monkeypatch.delenv("MTPLX_BLOCK_DRAFTER", raising=False)
+    monkeypatch.delenv("MTPLX_SPECULATION_MODE", raising=False)
+    monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL", "1")
+    monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE", "auto")
+
+    gib = 1024**3
+    monkeypatch.setattr(
+        openai_server,
+        "_mlx_memory_stats_live",
+        lambda: {
+            "ok": True,
+            "active_memory_bytes": int(active_gib * gib),
+            "cache_memory_bytes": 0,
+        },
+    )
+    monkeypatch.setattr(openai_server, "_read_system_memory", lambda: None)
+
+    bank = SessionBank(max_bytes=4 * gib, per_session_max_bytes=4 * gib)
+    base_identity = {
+        "model_path": str(rt.model_path),
+        "mtp_enabled": True,
+        "template_hash": "tmpl-1",
+        "mtp_history_policy": "committed",
+        "draft_head_identity": "draft-1",
+        "policy_fingerprint": "fp-1",
+    }
+    return rt, bank, base_identity, gib, int(limit_gib * gib)
+
+
+def _fake_bd_result(prompt_tokens: int) -> BlockDraftGenerationResult:
+    return BlockDraftGenerationResult(
+        tokens=[42],
+        text="ok",
+        finish_reason="stop",
+        prompt_tokens=prompt_tokens,
+        generated_tokens=1,
+        ttft_s=0.01,
+        prefill_s=0.01,
+        decode_s=0.01,
+        total_s=0.02,
+        tokens_per_second=100.0,
+        rounds=1,
+        accepted_drafts=0,
+        accepted_per_round=0.0,
+        tokens_per_round=1.0,
+        accepted_histogram=[1],
+        propose_ms_per_round=2.0,
+        verify_ms_per_round=8.0,
+        commit_ms_per_round=0.1,
+        propose_s=0.002,
+        verify_s=0.008,
+        commit_s=0.0001,
+        native_propose_rounds=1,
+        compiled_propose_rounds=0,
+        eager_propose_rounds=0,
+        native_verify_rounds=1,
+        compiled_verify_rounds=0,
+        eager_verify_rounds=0,
+        exactness_class="B",
+        block_size=4,
+        head="dflash2",
+    )
+
+
+def test_r2_p1_1_exact_trunk_lease_rejected_for_committed_mtp_bypasses_and_preserved(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """R2 P1 #1a: On a 64 GiB Mac (45.5 GiB active / 48 GiB limit), an exact
+    60,000-token trunk-only lease (no committed MTP history) must credit 0 tokens
+    for structured-output and first-token-logprob bypasses, refuse admission
+    honestly, NEVER consume or destroy the owner's live cache in SessionBank.restore,
+    and fall back cleanly to any shorter compatible committed-MTP entry."""
+    from mtplx.cache_state import snapshot_cache
+    from mtplx.generation import block_drafter_request_lane_active
+
+    rt, bank, base_identity, gib, limit_bytes = _make_64gb_qwen4_admission_env(
+        monkeypatch, tmp_path, active_gib=45.5, limit_gib=48.0
+    )
+    prefix_60k = list(range(1, 60_001))
+    req_60020 = prefix_60k + list(range(300_000, 300_020))
+
+    live_cache = [_DummyRecurrentCache(4.0), _DummyKVCache(60_000, one_copy=True)]
+    b60k = (60_000, snapshot_untrimmable_cache(live_cache), None)
+    entry_60k = bank.put(
+        runtime=rt,
+        token_ids=prefix_60k,
+        cache=live_cache,
+        logits=mx.zeros((1, 32), dtype=mx.float32),
+        hidden=None,
+        hidden_variant="post_norm",
+        keep_live_ref=True,
+        session_id="pi-64gb-exact",
+        template_hash="tmpl-1",
+        mtp_history_policy="committed",
+        draft_head_identity="draft-1",
+        policy_fingerprint="fp-1",
+        gdn_boundaries=[b60k],
+        mtp_history_snapshot=None,
+        snapshot_epoch=60_000,
+        nbytes_override=int(2.2 * gib),
+    )
+    assert entry_60k is not None and entry_60k.cache_ref is live_cache
+    assert entry_60k.mtp_snapshot_epoch is None
+
+    state = SimpleNamespace(
+        runtime=rt,
+        args=SimpleNamespace(generation_mode="mtp", speculation="auto"),
+        compute_mode="lossless",
+        metal_memory_caps={"memory_limit_bytes": limit_bytes},
+        memory_plan=SimpleNamespace(
+            kv_bytes_per_token_effective=40 * 1024,
+            aux_bytes_per_token=12 * 1024,
+            prefill_transient_bytes_per_token=0,
+        ),
+        sessions=SimpleNamespace(bank=bank),
+        dashboard=SimpleNamespace(),
+    )
+
+    # 1. Production restore_or_prefill_prompt_state for committed MTP must NOT
+    #    consume or destroy entry_60k's live cache when entering cold prefill.
+    cold_calls: list[int] = []
+
+    def fake_cold_mtp(rt_arg, pids, **kwargs):
+        cold_calls.append(len(pids))
+        return (
+            [_DummyRecurrentCache(1.0), _DummyKVCache(len(pids))],
+            mx.zeros((1, 32), dtype=mx.float32),
+            mx.zeros((1, 1, 16), dtype=mx.float16),
+            [_DummyKVCache(len(pids) - 1)],
+            0.01,
+            0.01,
+            0,
+        )
+
+    monkeypatch.setattr(
+        "mtplx.generation._prefill_committed_mtp_history_streaming", fake_cold_mtp
+    )
+    ps_cold = restore_or_prefill_prompt_state(
+        rt,
+        req_60020,
+        base_hidden_variant="post_norm",
+        mtp_history_policy="committed",
+        session_bank=bank,
+        restore_mode="reference",
+        session_id="pi-64gb-exact",
+        template_hash="tmpl-1",
+        draft_head_identity="draft-1",
+        policy_fingerprint="fp-1",
+        store_prefix_snapshot=False,
+    )
+    assert ps_cold.cache_hit is False
+    assert cold_calls == [60_020]
+    assert entry_60k.cache_ref is live_cache, "Owner live cache was consumed and lost!"
+
+    # 2. Both structured-output and first-token-logprob requests bypass block
+    #    drafting, credit 0 tokens against the 60,000 trunk-only lease, and refuse
+    #    honestly on a 64 GiB Mac (45.5 GiB active / 48 GiB limit).
+    for bypass_name, bypass_kwargs in (
+        ("structured_output", {"constraint": object()}),
+        ("first_token_logprobs", {"first_token_logprobs_top_k": 5}),
+    ):
+        assert (
+            block_drafter_request_lane_active(
+                rt, speculation_mode="auto", mode="mtp", **bypass_kwargs
+            )
+            is False
+        ), bypass_name
+        case_bank = SessionBank(max_bytes=4 * gib, per_session_max_bytes=4 * gib)
+        case_cache = [_DummyRecurrentCache(4.0), _DummyKVCache(60_000, one_copy=True)]
+        case_bank.put(
+            runtime=rt,
+            token_ids=prefix_60k,
+            cache=case_cache,
+            logits=mx.zeros((1, 32), dtype=mx.float32),
+            hidden=None,
+            hidden_variant="post_norm",
+            keep_live_ref=True,
+            session_id="pi-64gb-exact",
+            template_hash="tmpl-1",
+            mtp_history_policy="committed",
+            draft_head_identity="draft-1",
+            policy_fingerprint="fp-1",
+            gdn_boundaries=[(60_000, snapshot_untrimmable_cache(case_cache), None)],
+            mtp_history_snapshot=None,
+            snapshot_epoch=60_000,
+            nbytes_override=int(2.2 * gib),
+        )
+        plan = case_bank.restore_plan(req_60020, near_prefix=True, **base_identity)
+        assert plan["reuse_tokens"] == 0, bypass_name
+        assert plan["keys"] == set(), bypass_name
+
+        case_state = SimpleNamespace(
+            runtime=rt,
+            args=SimpleNamespace(generation_mode="mtp", speculation="auto"),
+            compute_mode="lossless",
+            metal_memory_caps={"memory_limit_bytes": limit_bytes},
+            memory_plan=SimpleNamespace(
+                kv_bytes_per_token_effective=40 * 1024,
+                aux_bytes_per_token=12 * 1024,
+                prefill_transient_bytes_per_token=0,
+            ),
+            sessions=SimpleNamespace(bank=case_bank),
+            dashboard=SimpleNamespace(),
+        )
+        receipt = openai_server._prefill_admission_shed(
+            case_state,
+            prompt_ids=req_60020,
+            session_bank=case_bank,
+            session_id="pi-64gb-exact",
+            max_new_tokens=256,
+            mtp_depth=3,
+            restore_mode="reference",
+            commit_prompt_prefix=False,
+            restore_identity=dict(base_identity),
+        )
+        assert receipt is not None and receipt.get("refused") is True, bypass_name
+        assert receipt.get("reusable_prefix_tokens") == 0, bypass_name
+
+    # 3. When a shorter compatible committed-MTP entry exists (30,000 tokens), exact
+    #    planning and exact RAM restore skip the 60,000 trunk-only lease (preserving
+    #    its live cache!) and select the 30,000 committed entry instead.
+    prefix_30k = prefix_60k[:30_000]
+    trunk_30k = [_DummyRecurrentCache(2.0), _DummyKVCache(30_000, one_copy=False)]
+    entry_30k = bank.put(
+        runtime=rt,
+        token_ids=prefix_30k,
+        cache=trunk_30k,
+        logits=mx.zeros((1, 32), dtype=mx.float32),
+        hidden=mx.zeros((1, 1, 16), dtype=mx.float16),
+        hidden_variant="post_norm",
+        keep_live_ref=False,
+        session_id="pi-64gb-committed-30k",
+        template_hash="tmpl-1",
+        mtp_history_policy="committed",
+        draft_head_identity="draft-1",
+        policy_fingerprint="fp-1",
+        gdn_boundaries=[(30_000, snapshot_untrimmable_cache(trunk_30k), None)],
+        mtp_history_snapshot=snapshot_cache([_DummyKVCache(29_999)]),
+        snapshot_epoch=30_000,
+        mtp_snapshot_epoch=30_000,
+    )
+    assert entry_30k is not None
+    plan_fallback = bank.restore_plan(req_60020, near_prefix=True, **base_identity)
+    assert plan_fallback["reuse_tokens"] == 30_000
+    assert plan_fallback["source"] is entry_30k
+
+    restored_30k = bank.restore(
+        rt,
+        req_60020,
+        mode="reference",
+        session_id="pi-64gb-exact",
+        hidden_variant="post_norm",
+        template_hash="tmpl-1",
+        mtp_history_policy="committed",
+        draft_head_identity="draft-1",
+        policy_fingerprint="fp-1",
+    )
+    assert restored_30k is not None
+    assert restored_30k.entry is entry_30k
+    assert restored_30k.mtp_history_cache is not None
+    assert entry_60k.cache_ref is live_cache
+
+    # Normal block-draft request (require_mtp_history=False) still credits 60,000
+    # and admits cleanly on the exact 60,000 trunk-only lease.
+    bd_identity = {
+        **base_identity,
+        "require_mtp_history": False,
+        "require_block_draft_ring": True,
+    }
+    plan_bd = bank.restore_plan(req_60020, near_prefix=True, **bd_identity)
+    assert plan_bd["reuse_tokens"] == 60_000
+    assert plan_bd["source"] is entry_60k
+    receipt_bd = openai_server._prefill_admission_shed(
+        state,
+        prompt_ids=req_60020,
+        session_bank=bank,
+        session_id="pi-64gb-exact",
+        max_new_tokens=256,
+        mtp_depth=3,
+        restore_mode="reference",
+        commit_prompt_prefix=False,
+        restore_identity=bd_identity,
+    )
+    assert receipt_bd is None or not receipt_bd.get("refused")
+
+
+def test_r2_p1_1_live_session_trunk_only_does_not_override_committed_mtp_admission(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """R2 P1 #1b: With a divergent 60,050-token trunk-only lease (checkpoint at
+    60,000), 43 GiB active / 48 GiB limit, and the previous turn registered in
+    the production EngineSessionManager, live-session credit must honor the
+    request's committed-MTP history requirement and return 0 (never 59,904),
+    keeping the committed-MTP refusal intact (both settled and with a pending
+    trunk-only postcommit)."""
+    from mtplx.engine_session import EngineSessionManager
+    from mtplx.token_ids import as_token_tuple
+
+    rt, bank, base_identity, gib, limit_bytes = _make_64gb_qwen4_admission_env(
+        monkeypatch, tmp_path, active_gib=43.0, limit_gib=48.0
+    )
+    shared_60k = list(range(1, 60_001))
+    lease_tokens = shared_60k + list(range(200_000, 200_050))
+    req_60020 = shared_60k + list(range(300_000, 300_020))
+
+    def _make_live_case(*, pending_postcommit: bool = False):
+        case_bank = SessionBank(max_bytes=4 * gib, per_session_max_bytes=4 * gib)
+        live_cache = [_DummyRecurrentCache(4.0), _DummyKVCache(60_050, one_copy=True)]
+        b60k = (60_000, snapshot_untrimmable_cache(live_cache), None)
+        entry = case_bank.put(
+            runtime=rt,
+            token_ids=lease_tokens,
+            cache=live_cache,
+            logits=mx.zeros((1, 32), dtype=mx.float32),
+            hidden=None,
+            hidden_variant="post_norm",
+            keep_live_ref=True,
+            session_id="pi-live-sess",
+            template_hash="tmpl-1",
+            mtp_history_policy="committed",
+            draft_head_identity="draft-1",
+            policy_fingerprint="fp-1",
+            gdn_boundaries=[b60k],
+            mtp_history_snapshot=None,
+            snapshot_epoch=60_050,
+            nbytes_override=int(2.2 * gib),
+        )
+        assert entry is not None
+        case_sessions = EngineSessionManager(bank=case_bank)
+        case_sess = case_sessions.get_or_create("pi-live-sess")
+        case_sess.committed_token_ids = as_token_tuple(lease_tokens)
+        if pending_postcommit:
+            monkeypatch.setattr(case_sess, "has_pending_postcommit", lambda: True)
+        case_state = SimpleNamespace(
+            runtime=rt,
+            args=SimpleNamespace(generation_mode="mtp", speculation="auto"),
+            compute_mode="lossless",
+            metal_memory_caps={"memory_limit_bytes": limit_bytes},
+            memory_plan=SimpleNamespace(
+                kv_bytes_per_token_effective=75 * 1024,
+                aux_bytes_per_token=15 * 1024,
+                prefill_transient_bytes_per_token=0,
+            ),
+            sessions=case_sessions,
+            dashboard=SimpleNamespace(),
+        )
+        return case_bank, case_state
+
+    # 1. Settled previous turn (has_pending_postcommit() == False):
+    bank_settled, state_settled = _make_live_case(pending_postcommit=False)
+    assert bank_settled.restore_plan(req_60020, near_prefix=True, **base_identity)["reuse_tokens"] == 0
+    assert (
+        bank_settled.session_coverage_tokens(
+            "pi-live-sess", req_60020, mtp_history_policy="committed"
+        )
+        == 0
+    )
+    assert (
+        openai_server._live_session_prefix_tokens(
+            state_settled, req_60020, bank_settled, restore_identity=base_identity
+        )
+        == 0
+    )
+    receipt_mtp = openai_server._prefill_admission_shed(
+        state_settled,
+        prompt_ids=req_60020,
+        session_bank=bank_settled,
+        session_id="pi-live-sess",
+        max_new_tokens=256,
+        mtp_depth=3,
+        restore_mode="reference",
+        commit_prompt_prefix=False,
+        restore_identity=dict(base_identity),
+    )
+    assert receipt_mtp is not None and receipt_mtp.get("refused") is True
+    assert receipt_mtp.get("reusable_prefix_tokens") == 0
+
+    # 2. Even while a trunk-only postcommit is still pending on a block-draft server,
+    #    a committed-MTP bypass request must NOT get live-session credit for it.
+    bank_pending, state_pending = _make_live_case(pending_postcommit=True)
+    assert (
+        openai_server._live_session_prefix_tokens(
+            state_pending, req_60020, bank_pending, restore_identity=base_identity
+        )
+        == 0
+    )
+    receipt_pending = openai_server._prefill_admission_shed(
+        state_pending,
+        prompt_ids=req_60020,
+        session_bank=bank_pending,
+        session_id="pi-live-sess",
+        max_new_tokens=256,
+        mtp_depth=3,
+        restore_mode="reference",
+        commit_prompt_prefix=False,
+        restore_identity=dict(base_identity),
+    )
+    assert receipt_pending is not None and receipt_pending.get("refused") is True
+    assert receipt_pending.get("reusable_prefix_tokens") == 0
+
+    # 3. Control: normal block-draft turn (require_mtp_history=False) still gets
+    #    60,000 tokens of credit and admits cleanly.
+    bank_bd, state_bd = _make_live_case(pending_postcommit=False)
+    bd_identity = {
+        **base_identity,
+        "require_mtp_history": False,
+        "require_block_draft_ring": True,
+    }
+    assert (
+        bank_bd.session_coverage_tokens(
+            "pi-live-sess",
+            req_60020,
+            mtp_history_policy="committed",
+            require_mtp_history=False,
+            require_block_draft_ring=True,
+        )
+        == 60_000
+    )
+    receipt_bd = openai_server._prefill_admission_shed(
+        state_bd,
+        prompt_ids=req_60020,
+        session_bank=bank_bd,
+        session_id="pi-live-sess",
+        max_new_tokens=256,
+        mtp_depth=3,
+        restore_mode="reference",
+        commit_prompt_prefix=False,
+        restore_identity=bd_identity,
+    )
+    assert receipt_bd is None or not receipt_bd.get("refused")
+
+
+def test_r2_p1_2_block_draft_strict_prefix_retry_restores_60k_checkpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """R2 P1 #2 Sub-case A: Retrying the exact first 60,020 tokens of a 60,050-token
+    lease (with a checkpoint at 60,000, and even when an extra checkpoint exists at
+    60,020) must credit 60,000 in admission AND restore 60,000 in
+    _maybe_generate_block_draft, prefilling only the 20-token suffix."""
+    rt, bank, base_identity, gib, limit_bytes = _make_64gb_qwen4_admission_env(
+        monkeypatch, tmp_path, active_gib=45.5, limit_gib=48.0
+    )
+    lease_tokens = list(range(1, 60_051))
+    retry_prompt = lease_tokens[:60_020]
+    bd_identity = {
+        **base_identity,
+        "require_mtp_history": False,
+        "require_block_draft_ring": True,
+    }
+
+    for case_name, include_prompt_end_ckpt in (
+        ("single_60k_ckpt", False),
+        ("60k_and_60020_ckpts", True),
+    ):
+        case_bank = SessionBank(max_bytes=4 * gib, per_session_max_bytes=4 * gib)
+        live_cache = [_DummyRecurrentCache(6.0), _DummyKVCache(60_050, one_copy=True)]
+        boundaries = [(60_000, snapshot_untrimmable_cache(live_cache), None)]
+        if include_prompt_end_ckpt:
+            boundaries.append((60_020, snapshot_untrimmable_cache(live_cache), None))
+        entry = case_bank.put(
+            runtime=rt,
+            token_ids=lease_tokens,
+            cache=live_cache,
+            logits=mx.zeros((1, 32), dtype=mx.float32),
+            hidden=None,
+            hidden_variant="post_norm",
+            keep_live_ref=True,
+            session_id=f"pi-retry-{case_name}",
+            template_hash="tmpl-1",
+            mtp_history_policy="committed",
+            draft_head_identity="draft-1",
+            policy_fingerprint="fp-1",
+            gdn_boundaries=boundaries,
+            mtp_history_snapshot=None,
+            snapshot_epoch=60_050,
+            nbytes_override=int(2.2 * gib),
+        )
+        assert entry is not None and entry.cache_ref is live_cache
+
+        plan = case_bank.restore_plan(retry_prompt, near_prefix=True, **bd_identity)
+        assert plan["reuse_tokens"] == 60_000, case_name
+        assert plan["mode"] == "near_prefix", case_name
+        assert entry.token_ids in plan["keys"], case_name
+
+        state = SimpleNamespace(
+            runtime=rt,
+            args=SimpleNamespace(generation_mode="mtp", speculation="auto"),
+            compute_mode="lossless",
+            metal_memory_caps={"memory_limit_bytes": limit_bytes},
+            memory_plan=SimpleNamespace(
+                kv_bytes_per_token_effective=40 * 1024,
+                aux_bytes_per_token=12 * 1024,
+                prefill_transient_bytes_per_token=0,
+            ),
+            sessions=SimpleNamespace(bank=case_bank),
+            dashboard=SimpleNamespace(),
+        )
+        receipt = openai_server._prefill_admission_shed(
+            state,
+            prompt_ids=retry_prompt,
+            session_bank=case_bank,
+            session_id=f"pi-retry-{case_name}",
+            max_new_tokens=256,
+            mtp_depth=3,
+            restore_mode="reference",
+            commit_prompt_prefix=False,
+            restore_identity=dict(bd_identity),
+        )
+        assert receipt is None or not receipt.get("refused"), f"{case_name}: {receipt}"
+
+        seen_call: dict[str, Any] = {}
+        monkeypatch.setattr(
+            "mtplx.block_draft.load_or_cached_block_drafter",
+            lambda r, p: SimpleNamespace(),
+        )
+
+        def fake_generate_block_draft(rt_arg, pids, **kwargs):
+            seen_call["prompt_len"] = len(pids)
+            seen_call["restored_length"] = kwargs["restored_length"]
+            seen_call["restored_cache"] = kwargs["restored_cache"]
+            seen_call["cache_offset"] = kwargs["restored_cache"][1].offset
+            return _fake_bd_result(len(pids))
+
+        monkeypatch.setattr("mtplx.block_draft.generate_block_draft", fake_generate_block_draft)
+        out = _maybe_generate_block_draft(
+            rt,
+            retry_prompt,
+            sampler=SamplerConfig(temperature=0.0),
+            max_tokens=16,
+            seed=0,
+            stop_token_ids=None,
+            token_callback=None,
+            prefill_callback=None,
+            vision_splice=None,
+            smode_session=None,
+            mode="mtp",
+            constraint=None,
+            first_token_logprobs_top_k=None,
+            session_bank=case_bank,
+            session_id=f"pi-retry-{case_name}",
+            session_restore_mode="reference",
+            session_template_hash="tmpl-1",
+            session_draft_head_identity="draft-1",
+            session_policy_fingerprint="fp-1",
+            mtp_history_policy="committed",
+            capture_final_state=False,
+            commit_prompt_state_to_bank=False,
+        )
+        assert out is not None, case_name
+        assert seen_call["restored_length"] == 60_000, case_name
+        assert seen_call["restored_cache"] is live_cache, case_name
+        assert seen_call["cache_offset"] == 60_000, case_name
+        assert seen_call["prompt_len"] - seen_call["restored_length"] == 20, case_name
+
+
+def test_r2_p1_2_block_draft_equal_length_retry_without_ring_reuses_60k_checkpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """R2 P1 #2 Sub-case B: Equal-length 60,020-token retry with seed logits and
+    a 60,000-token checkpoint, but NO saved block-drafter context ring, must NOT
+    consume and destroy the lease: admission credits 60,000 (not 60,020), and
+    _maybe_generate_block_draft restores the 60,000-token checkpoint (20 suffix
+    tokens). With a saved ring, all 60,020 tokens resume at zero suffix; without
+    a ring or earlier checkpoint, admission credits 0 and the lease stays intact."""
+    from mtplx.engine_session import EngineSessionManager
+    from mtplx.generation import _put_block_draft_ring_cache
+    from mtplx.token_ids import as_token_tuple
+
+    rt, bank, base_identity, gib, limit_bytes = _make_64gb_qwen4_admission_env(
+        monkeypatch, tmp_path, active_gib=45.5, limit_gib=48.0
+    )
+    prompt_60020 = list(range(1, 60_021))
+    live_cache = [_DummyRecurrentCache(7.0), _DummyKVCache(60_020, one_copy=True)]
+    b60k = (60_000, snapshot_untrimmable_cache(live_cache), None)
+    entry = bank.put(
+        runtime=rt,
+        token_ids=prompt_60020,
+        cache=live_cache,
+        logits=mx.zeros((1, 32), dtype=mx.float32),
+        hidden=None,
+        hidden_variant="post_norm",
+        keep_live_ref=True,
+        session_id="pi-eq-noring",
+        template_hash="tmpl-1",
+        mtp_history_policy="committed",
+        draft_head_identity="draft-1",
+        policy_fingerprint="fp-1",
+        gdn_boundaries=[b60k],
+        mtp_history_snapshot=None,
+        snapshot_epoch=60_020,
+        nbytes_override=int(2.2 * gib),
+    )
+    assert entry is not None and entry.cache_ref is live_cache
+
+    sessions = EngineSessionManager(bank=bank)
+    sess = sessions.get_or_create("pi-eq-noring")
+    sess.committed_token_ids = as_token_tuple(prompt_60020)
+
+    bd_identity = {
+        **base_identity,
+        "require_mtp_history": False,
+        "require_block_draft_ring": True,
+    }
+    state = SimpleNamespace(
+        runtime=rt,
+        args=SimpleNamespace(generation_mode="mtp", speculation="auto"),
+        compute_mode="lossless",
+        metal_memory_caps={"memory_limit_bytes": limit_bytes},
+        memory_plan=SimpleNamespace(
+            kv_bytes_per_token_effective=40 * 1024,
+            aux_bytes_per_token=12 * 1024,
+            prefill_transient_bytes_per_token=0,
+        ),
+        sessions=sessions,
+        dashboard=SimpleNamespace(),
+    )
+
+    # 1. Admission and live-session coverage BOTH credit 60,000 (not 60,020!),
+    #    protect the lease, and admit cleanly.
+    plan = bank.restore_plan(prompt_60020, near_prefix=True, runtime=rt, **bd_identity)
+    assert plan["reuse_tokens"] == 60_000
+    assert plan["mode"] == "near_prefix"
+    assert entry.token_ids in plan["keys"]
+    assert (
+        bank.session_coverage_tokens(
+            "pi-eq-noring",
+            prompt_60020,
+            mtp_history_policy="committed",
+            require_mtp_history=False,
+            require_block_draft_ring=True,
+            runtime=rt,
+        )
+        == 60_000
+    )
+    pricing: dict[str, Any] = {}
+    receipt = openai_server._prefill_admission_shed(
+        state,
+        prompt_ids=prompt_60020,
+        session_bank=bank,
+        session_id="pi-eq-noring",
+        max_new_tokens=256,
+        mtp_depth=3,
+        restore_mode="reference",
+        commit_prompt_prefix=False,
+        restore_identity=dict(bd_identity),
+        pricing=pricing,
+    )
+    assert receipt is None or not receipt.get("refused"), f"unexpected refusal: {receipt}"
+    assert entry.cache_ref is live_cache
+
+    # 2. Exact restore with require_block_draft_ring=True refuses WITHOUT consuming
+    #    entry.cache_ref!
+    eq_miss = bank.restore(
+        rt,
+        prompt_60020,
+        mode="reference",
+        session_id="pi-eq-noring",
+        hidden_variant="post_norm",
+        template_hash="tmpl-1",
+        mtp_history_policy="committed",
+        draft_head_identity="draft-1",
+        policy_fingerprint="fp-1",
+        require_mtp_history=False,
+        require_block_draft_ring=True,
+    )
+    assert eq_miss is None
+    assert entry.cache_ref is live_cache
+
+    # 3. _maybe_generate_block_draft restores the 60,000 checkpoint (20 suffix tokens)
+    #    using the intact live cache instead of losing the lease and prefilling 60,020.
+    seen_call: dict[str, Any] = {}
+    monkeypatch.setattr(
+        "mtplx.block_draft.load_or_cached_block_drafter",
+        lambda r, p: SimpleNamespace(),
+    )
+
+    def fake_generate_block_draft(rt_arg, pids, **kwargs):
+        seen_call["prompt_len"] = len(pids)
+        seen_call["restored_length"] = kwargs["restored_length"]
+        seen_call["restored_cache"] = kwargs["restored_cache"]
+        seen_call["restored_logits"] = kwargs["restored_logits"]
+        seen_call["restored_ring"] = kwargs["restored_ring"]
+        seen_call["cache_offset"] = (
+            kwargs["restored_cache"][1].offset if kwargs["restored_cache"] is not None else None
+        )
+        return _fake_bd_result(len(pids))
+
+    monkeypatch.setattr("mtplx.block_draft.generate_block_draft", fake_generate_block_draft)
+    out = _maybe_generate_block_draft(
+        rt,
+        prompt_60020,
+        sampler=SamplerConfig(temperature=0.0),
+        max_tokens=16,
+        seed=0,
+        stop_token_ids=None,
+        token_callback=None,
+        prefill_callback=None,
+        vision_splice=None,
+        smode_session=None,
+        mode="mtp",
+        constraint=None,
+        first_token_logprobs_top_k=None,
+        session_bank=bank,
+        session_id="pi-eq-noring",
+        session_restore_mode="reference",
+        session_template_hash="tmpl-1",
+        session_draft_head_identity="draft-1",
+        session_policy_fingerprint="fp-1",
+        mtp_history_policy="committed",
+        capture_final_state=False,
+        commit_prompt_state_to_bank=False,
+    )
+    assert out is not None
+    assert seen_call["restored_length"] == 60_000
+    assert seen_call["restored_cache"] is live_cache
+    assert seen_call["cache_offset"] == 60_000
+    assert seen_call["prompt_len"] - seen_call["restored_length"] == 20
+
+    # 4. Control A: when a saved drafter ring IS present, admission credits all
+    #    60,020 tokens and _maybe_generate_block_draft resumes at 60,020 (0 suffix).
+    bank_with_ring = SessionBank(max_bytes=4 * gib, per_session_max_bytes=4 * gib)
+    live_cache_ring = [_DummyRecurrentCache(8.0), _DummyKVCache(60_020, one_copy=True)]
+    bank_with_ring.put(
+        runtime=rt,
+        token_ids=prompt_60020,
+        cache=live_cache_ring,
+        logits=mx.zeros((1, 32), dtype=mx.float32),
+        hidden=None,
+        hidden_variant="post_norm",
+        keep_live_ref=True,
+        session_id="pi-eq-ring",
+        template_hash="tmpl-1",
+        mtp_history_policy="committed",
+        draft_head_identity="draft-1",
+        policy_fingerprint="fp-1",
+        gdn_boundaries=[(60_000, snapshot_untrimmable_cache(live_cache_ring), None)],
+        mtp_history_snapshot=None,
+        snapshot_epoch=60_020,
+        nbytes_override=int(2.2 * gib),
+    )
+    fake_ring = SimpleNamespace(end=60_020)
+    _put_block_draft_ring_cache(rt, (60_020, hash(tuple(prompt_60020))), fake_ring)
+    plan_ring = bank_with_ring.restore_plan(
+        prompt_60020, near_prefix=True, runtime=rt, **bd_identity
+    )
+    assert plan_ring["reuse_tokens"] == 60_020
+    assert plan_ring["mode"] == "exact"
+
+    seen_call.clear()
+    out_ring = _maybe_generate_block_draft(
+        rt,
+        prompt_60020,
+        sampler=SamplerConfig(temperature=0.0),
+        max_tokens=16,
+        seed=0,
+        stop_token_ids=None,
+        token_callback=None,
+        prefill_callback=None,
+        vision_splice=None,
+        smode_session=None,
+        mode="mtp",
+        constraint=None,
+        first_token_logprobs_top_k=None,
+        session_bank=bank_with_ring,
+        session_id="pi-eq-ring",
+        session_restore_mode="reference",
+        session_template_hash="tmpl-1",
+        session_draft_head_identity="draft-1",
+        session_policy_fingerprint="fp-1",
+        mtp_history_policy="committed",
+        capture_final_state=False,
+        commit_prompt_state_to_bank=False,
+    )
+    assert out_ring is not None
+    assert seen_call["restored_length"] == 60_020
+    assert seen_call["restored_ring"] is fake_ring
+    assert seen_call["restored_logits"] is not None
+
+    # 5. Control B: NO ring AND NO earlier checkpoint < 60,020 -> admission credits
+    #    0, and _maybe_generate_block_draft preserves the untouched live cache.
+    rt._mtplx_block_draft_ring_cache.clear()
+    bank_no_ckpt = SessionBank(max_bytes=4 * gib, per_session_max_bytes=4 * gib)
+    live_cache_no_ckpt = [_DummyRecurrentCache(9.0), _DummyKVCache(60_020, one_copy=True)]
+    entry_no_ckpt = bank_no_ckpt.put(
+        runtime=rt,
+        token_ids=prompt_60020,
+        cache=live_cache_no_ckpt,
+        logits=mx.zeros((1, 32), dtype=mx.float32),
+        hidden=None,
+        hidden_variant="post_norm",
+        keep_live_ref=True,
+        session_id="pi-eq-nockpt",
+        template_hash="tmpl-1",
+        mtp_history_policy="committed",
+        draft_head_identity="draft-1",
+        policy_fingerprint="fp-1",
+        gdn_boundaries=[(60_020, snapshot_untrimmable_cache(live_cache_no_ckpt), None)],
+        mtp_history_snapshot=None,
+        snapshot_epoch=60_020,
+        nbytes_override=int(2.2 * gib),
+    )
+    assert entry_no_ckpt is not None
+    plan_none = bank_no_ckpt.restore_plan(
+        prompt_60020, near_prefix=True, runtime=rt, **bd_identity
+    )
+    assert plan_none["reuse_tokens"] == 0
+    assert (
+        bank_no_ckpt.session_coverage_tokens(
+            "pi-eq-nockpt",
+            prompt_60020,
+            mtp_history_policy="committed",
+            require_mtp_history=False,
+            require_block_draft_ring=True,
+            runtime=rt,
+        )
+        == 0
+    )
+    seen_call.clear()
+    out_cold = _maybe_generate_block_draft(
+        rt,
+        prompt_60020,
+        sampler=SamplerConfig(temperature=0.0),
+        max_tokens=16,
+        seed=0,
+        stop_token_ids=None,
+        token_callback=None,
+        prefill_callback=None,
+        vision_splice=None,
+        smode_session=None,
+        mode="mtp",
+        constraint=None,
+        first_token_logprobs_top_k=None,
+        session_bank=bank_no_ckpt,
+        session_id="pi-eq-nockpt",
+        session_restore_mode="reference",
+        session_template_hash="tmpl-1",
+        session_draft_head_identity="draft-1",
+        session_policy_fingerprint="fp-1",
+        mtp_history_policy="committed",
+        capture_final_state=False,
+        commit_prompt_state_to_bank=False,
+    )
+    assert out_cold is not None
+    assert seen_call["restored_length"] == 0
+    assert entry_no_ckpt.cache_ref is live_cache_no_ckpt
+
+
+def test_r2_p2_packaged_dashboard_bundle_has_cancelled_and_cached_rate_fix() -> None:
+    """R2 P2: The packaged mtplx/dashboard/_static Vite bundle must match the
+    TypeScript source: it must delete activePrefillByRequest on phase==='cancelled'
+    and subtract cached_tokens from tokens_done in live prefill throughput."""
+    import re
+
+    static_dir = Path(__file__).resolve().parents[1] / "mtplx" / "dashboard" / "_static"
+    index_html = (static_dir / "index.html").read_text(encoding="utf-8")
+    match = re.search(r'src="\./(assets/index-[^"]+\.js)"', index_html)
+    assert match is not None, f"Could not locate bundled JS in {static_dir / 'index.html'}"
+    bundle_path = static_dir / match.group(1)
+    assert bundle_path.is_file(), f"Missing packaged dashboard bundle: {bundle_path}"
+    js = bundle_path.read_text(encoding="utf-8")
+    assert 'phase==="cancelled"' in js and "delete " in js and "activePrefillByRequest" in js
+    assert re.search(r"tokens_done-\([^)]*cached_tokens\?\?0\)", js) is not None

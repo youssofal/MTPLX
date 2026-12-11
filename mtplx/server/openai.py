@@ -28958,8 +28958,39 @@ def _admission_growth(
     }
 
 
+def _postcommit_publishes_trunk_only(state: Any) -> bool:
+    """Whether idle retokenized-history postcommit publishes trunk-only entries
+    (no committed MTP history) on ``state``."""
+    runtime = getattr(state, "runtime", None)
+    if runtime is None:
+        return False
+    try:
+        from mtplx.generation import block_drafter_default_lane_active
+
+        args = getattr(state, "args", None)
+        mode = str(
+            getattr(args, "generation_mode", None)
+            or getattr(args, "mode", None)
+            or "mtp"
+        ).strip().lower()
+        return bool(
+            block_drafter_default_lane_active(
+                runtime,
+                speculation_mode=getattr(args, "speculation", None),
+                mode=mode,
+                smode_active=_state_smode_active(state),
+            )
+        )
+    except Exception:
+        return False
+
+
 def _live_session_prefix_tokens(
-    state: Any, prompt_ids: list[int], bank: Any
+    state: Any,
+    prompt_ids: list[int],
+    bank: Any,
+    *,
+    restore_identity: Mapping[str, Any] | None = None,
 ) -> int:
     """Reusable tokens the engine's live sessions serve for this prompt.
 
@@ -28978,12 +29009,38 @@ def _live_session_prefix_tokens(
     (``vision.splice.image_safe_restore_len``, the rule every restore obeys).
     """
 
+    from mtplx.session_bank import _committed_mtp_history_required
     from mtplx.vision.splice import image_safe_restore_len
 
     sessions = getattr(state, "sessions", None)
     if sessions is None:
         return 0
     coverage_fn = getattr(bank, "session_coverage_tokens", None)
+    identity = dict(restore_identity or {})
+    req_mtp_policy = identity.get("mtp_history_policy")
+    req_require_mtp = identity.get("require_mtp_history")
+    req_require_bd_ring = bool(identity.get("require_block_draft_ring", False))
+    req_has_rt_ring = bool(identity.get("has_runtime_block_draft_ring", False))
+    committed_required = (
+        _committed_mtp_history_required(req_mtp_policy, req_require_mtp)
+        if restore_identity is not None
+        else False
+    )
+    pending_postcommit_trunk_only = (
+        committed_required and _postcommit_publishes_trunk_only(state)
+    )
+    coverage_kwargs: dict[str, Any] = {}
+    if callable(coverage_fn) and restore_identity is not None:
+        if _callable_accepts_keyword(coverage_fn, "mtp_history_policy"):
+            coverage_kwargs["mtp_history_policy"] = req_mtp_policy
+        if _callable_accepts_keyword(coverage_fn, "require_mtp_history"):
+            coverage_kwargs["require_mtp_history"] = req_require_mtp
+        if _callable_accepts_keyword(coverage_fn, "require_block_draft_ring"):
+            coverage_kwargs["require_block_draft_ring"] = req_require_bd_ring
+        if _callable_accepts_keyword(coverage_fn, "has_runtime_block_draft_ring"):
+            coverage_kwargs["has_runtime_block_draft_ring"] = req_has_rt_ring
+        if _callable_accepts_keyword(coverage_fn, "runtime"):
+            coverage_kwargs["runtime"] = getattr(state, "runtime", None)
 
     def credit(session: Any, matched_tokens: int) -> int:
         matched_tokens = image_safe_restore_len(
@@ -28991,11 +29048,21 @@ def _live_session_prefix_tokens(
         )
         session_id = getattr(session, "session_id", None)
         if not callable(coverage_fn) or not session_id:
+            if pending_postcommit_trunk_only:
+                return 0
             return int(matched_tokens)
         pending = getattr(session, "has_pending_postcommit", None)
         if callable(pending) and pending():
-            return int(matched_tokens)
-        return min(int(matched_tokens), int(coverage_fn(session_id, prompt_ids)))
+            if not pending_postcommit_trunk_only and not (
+                req_require_bd_ring
+                and int(matched_tokens) >= len(prompt_ids)
+                and not req_has_rt_ring
+            ):
+                return int(matched_tokens)
+        return min(
+            int(matched_tokens),
+            int(coverage_fn(session_id, prompt_ids, **coverage_kwargs)),
+        )
 
     live_tokens = 0
     try:
@@ -29874,6 +29941,15 @@ def _run_prefill_admission(
         return None
 
     identity = dict(restore_identity or {})
+    if (
+        identity.get("require_block_draft_ring")
+        and "has_runtime_block_draft_ring" not in identity
+    ):
+        _ring_store = getattr(runtime, "_mtplx_block_draft_ring_cache", None)
+        identity["has_runtime_block_draft_ring"] = bool(
+            isinstance(_ring_store, Mapping)
+            and _ring_store.get((len(probe_ids), hash(probe_ids))) is not None
+        )
     plan_fn = getattr(session_bank, "restore_plan", None)
 
     def plan_restore() -> dict[str, Any]:
@@ -29895,11 +29971,15 @@ def _run_prefill_admission(
             # partial matches included, as its restore does.
             try:
                 plan_identity = dict(identity)
-                if (
-                    "require_mtp_history" in plan_identity
-                    and not _callable_accepts_keyword(plan_fn, "require_mtp_history")
+                for _opt_kw in (
+                    "require_mtp_history",
+                    "require_block_draft_ring",
+                    "has_runtime_block_draft_ring",
                 ):
-                    plan_identity.pop("require_mtp_history", None)
+                    if _opt_kw in plan_identity and not _callable_accepts_keyword(
+                        plan_fn, _opt_kw
+                    ):
+                        plan_identity.pop(_opt_kw, None)
                 plan = plan_fn(probe_ids, near_prefix=True, **plan_identity)
             except Exception:
                 plan = None
@@ -29944,7 +30024,9 @@ def _run_prefill_admission(
             # session read as a full miss, was cleared as "superseded", and
             # every retry was a cold 211,807-token miss until a restart).
             if _prefill_admission_live_prefix_enabled():
-                live_tokens = _live_session_prefix_tokens(state, probe_ids, session_bank)
+                live_tokens = _live_session_prefix_tokens(
+                    state, probe_ids, session_bank, restore_identity=identity
+                )
                 if live_tokens > reused_tokens:
                     reused_tokens = live_tokens
                     reused_mode = "live_session"
@@ -48024,6 +48106,7 @@ def _run_generation_steps(
             }
             if _admission_block_draft_active:
                 admission_restore_identity["require_mtp_history"] = False
+                admission_restore_identity["require_block_draft_ring"] = True
             admission_shed = _prefill_admission_shed(
                 state,
                 prompt_ids=prompt_ids,

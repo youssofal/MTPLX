@@ -20,7 +20,7 @@ from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 import mlx.core as mx
 import numpy as np
@@ -65,6 +65,54 @@ def _policy_uses_committed_history(policy: str | None) -> bool:
         "window": "last_window",
     }.get(normalized, normalized)
     return normalized in {"committed", "last_window"}
+
+
+def _entry_has_committed_mtp_history(entry: Any) -> bool:
+    """Whether ``entry`` holds committed MTP history state in RAM (snapshot or live ref)."""
+    return (
+        getattr(entry, "mtp_history_snapshot", None) is not None
+        or getattr(entry, "mtp_history_cache_ref", None) is not None
+    )
+
+
+def _committed_mtp_history_required(
+    mtp_history_policy: str | None,
+    require_mtp_history: bool | None = None,
+) -> bool:
+    """Whether a lookup requires committed MTP history on the restored entry."""
+    if require_mtp_history is not None:
+        return bool(require_mtp_history)
+    return _policy_uses_committed_history(mtp_history_policy)
+
+
+def _entry_has_block_draft_ring(
+    entry: Any,
+    tokens: tuple[int, ...],
+    runtime: Any | None = None,
+) -> bool:
+    """Whether an equal-length block-draft resume has a saved context ring for ``tokens``."""
+    target_len = len(tokens)
+    if target_len <= 0:
+        return False
+    if runtime is not None:
+        store = getattr(runtime, "_mtplx_block_draft_ring_cache", None)
+        if isinstance(store, Mapping) and store.get((target_len, hash(tokens))) is not None:
+            return True
+    try:
+        from .block_draft.serve_loop import extract_ring_snapshot_from_entry
+
+        return extract_ring_snapshot_from_entry(entry, target_len) is not None
+    except Exception:
+        return False
+
+
+_RESTORE_IDENTITY_EXTRA_KEYS = frozenset(
+    {
+        "require_mtp_history",
+        "require_block_draft_ring",
+        "has_runtime_block_draft_ring",
+    }
+)
 
 
 # Session-bank snapshot schema version (v3 / Contract C5):
@@ -881,6 +929,7 @@ def _near_prefix_candidate_len(
     block: int,
     block_min_match: int,
     allow_block_prefix: bool,
+    allow_equal_length_retry: bool = False,
     diag: dict[str, Any] | None = None,
 ) -> int | None:
     """The restore point one RAM entry offers a prompt on the near-prefix
@@ -955,7 +1004,10 @@ def _near_prefix_candidate_len(
     # again: a 76-token prompt was, at 0.23 s to first text every time (12
     # November). A prompt that merely lies inside what the entry holds is not
     # served by this: the rest of the entry may be text the model wrote.
-    asked_again = matched == len(tokens) and _a_prefill_ended_at(entry, matched)
+    asked_again = matched == len(tokens) and (
+        _a_prefill_ended_at(entry, matched)
+        or (allow_equal_length_retry and matched == len(prefix))
+    )
     if candidate_len < block_min_match and not asked_again:
         if diag is not None:
             diag["ram_miss_reason"] = block_prefix_skip_reason(
@@ -1039,6 +1091,7 @@ def _near_candidate_serves(
     identity: dict[str, Any],
     prompt_len: int | None = None,
     require_mtp_history: bool | None = None,
+    require_suffix_token: bool = False,
 ) -> bool:
     """Mirror the restore's gates for one near-prefix candidate
     (generation._restore_near_prefix_prompt_state), reading only RAM."""
@@ -1046,7 +1099,17 @@ def _near_candidate_serves(
     matched = int(matched)
     if matched <= int(floor):
         return False
-    if matched < 2 or matched >= int(entry.prefix_len):
+    equal_len_fallback = (
+        require_suffix_token
+        and prompt_len is not None
+        and matched == int(prompt_len)
+        and matched == int(entry.prefix_len)
+    )
+    if (
+        matched < 2
+        or matched > int(entry.prefix_len)
+        or (matched == int(entry.prefix_len) and not equal_len_fallback)
+    ):
         return False
     if entry.live_ref_only and entry.cache_ref is None:
         return False  # a lease a restore already consumed
@@ -1060,20 +1123,19 @@ def _near_candidate_serves(
         else identity.get("require_mtp_history")
     )
     compat_identity = (
-        {k: v for k, v in identity.items() if k != "require_mtp_history"}
-        if "require_mtp_history" in identity
+        {
+            k: v
+            for k, v in identity.items()
+            if k not in _RESTORE_IDENTITY_EXTRA_KEYS
+        }
+        if any(k in identity for k in _RESTORE_IDENTITY_EXTRA_KEYS)
         else identity
     )
     if not _restore_identity_compatible(entry, **compat_identity):
         return False
-    has_mtp = (
-        entry.mtp_history_snapshot is not None
-        or getattr(entry, "mtp_history_cache_ref", None) is not None
-    )
-    committed_required = (
-        _policy_uses_committed_history(compat_identity.get("mtp_history_policy"))
-        if effective_require_mtp is None
-        else bool(effective_require_mtp)
+    has_mtp = _entry_has_committed_mtp_history(entry)
+    committed_required = _committed_mtp_history_required(
+        compat_identity.get("mtp_history_policy"), effective_require_mtp
     )
     if committed_required and not has_mtp:
         return False
@@ -1083,8 +1145,19 @@ def _near_candidate_serves(
     ):
         return False
     if entry.has_recurrent:
-        restore_point = _recurrent_restore_point(entry, matched)
+        probe_cap = (
+            min(matched, int(prompt_len) - 1)
+            if require_suffix_token and prompt_len is not None
+            else matched
+        )
+        restore_point = _recurrent_restore_point(entry, probe_cap)
         if restore_point <= int(floor):
+            return False
+        if (
+            require_suffix_token
+            and prompt_len is not None
+            and restore_point >= int(prompt_len)
+        ):
             return False
         if (
             prompt_len is not None
@@ -1092,13 +1165,19 @@ def _near_candidate_serves(
             and not _has_valid_boundary_logits(entry, restore_point)
         ):
             return False
-    # The restore trims the cache to one slot short of the match (the seed
-    # slot); a cache that cannot reach that far fails the trim and the
-    # request runs cold, so the plan must not price it warm.
-    if not entry.has_recurrent and matched - 1 < int(
-        getattr(entry, "restore_floor_tokens", 0) or 0
-    ):
-        return False
+    else:
+        # The restore trims the cache to one slot short of the match (the seed
+        # slot); a cache that cannot reach that far fails the trim and the
+        # request runs cold, so the plan must not price it warm.
+        effective_point = (
+            min(matched, int(prompt_len)) - 1
+            if require_suffix_token and prompt_len is not None
+            else matched - 1
+        )
+        if require_suffix_token and effective_point <= int(floor):
+            return False
+        if effective_point < int(getattr(entry, "restore_floor_tokens", 0) or 0):
+            return False
     return True
 
 
@@ -1445,21 +1524,43 @@ def _cache_ref_trimmable_by(cache: list[Any] | None, tokens: int) -> bool:
     return True
 
 
-def _exact_restore_serves(entry: Any, identity: dict[str, Any]) -> bool:
+def _exact_restore_serves(
+    entry: Any,
+    identity: dict[str, Any],
+    *,
+    require_mtp_history: bool | None = None,
+) -> bool:
     """Mirror restore()'s gates for an exact-prefix candidate entry."""
 
     if entry.live_ref_only and entry.cache_ref is None:
         return False
     if entry.live_ref_only and _lease_rewind_anchor(entry) is None:
         return False
-    if not _restore_identity_compatible(entry, **identity):
+    effective_require_mtp = (
+        require_mtp_history
+        if require_mtp_history is not None
+        else identity.get("require_mtp_history")
+    )
+    compat_identity = (
+        {
+            k: v
+            for k, v in identity.items()
+            if k not in _RESTORE_IDENTITY_EXTRA_KEYS
+        }
+        if any(k in identity for k in _RESTORE_IDENTITY_EXTRA_KEYS)
+        else identity
+    )
+    if not _restore_identity_compatible(entry, **compat_identity):
         return False
     _trunk_ok, mtp_ok = _evaluate_fingerprint_match(
         entry,
-        policy_fingerprint=identity.get("policy_fingerprint"),
-        trunk_fingerprint=identity.get("trunk_fingerprint"),
-        mtp_history_policy=identity.get("mtp_history_policy"),
-        draft_head_identity=identity.get("draft_head_identity"),
+        policy_fingerprint=compat_identity.get("policy_fingerprint"),
+        trunk_fingerprint=compat_identity.get("trunk_fingerprint"),
+        mtp_history_policy=compat_identity.get("mtp_history_policy"),
+        draft_head_identity=compat_identity.get("draft_head_identity"),
+    )
+    committed_required = _committed_mtp_history_required(
+        compat_identity.get("mtp_history_policy"), effective_require_mtp
     )
     if mtp_ok:
         if _live_entry_missing_mtp_state(entry):
@@ -1469,6 +1570,10 @@ def _exact_restore_serves(entry: Any, identity: dict[str, Any]) -> bool:
             and int(entry.mtp_snapshot_epoch) != int(entry.snapshot_epoch)
         ):
             return False
+        if committed_required and not _entry_has_committed_mtp_history(entry):
+            return False
+    elif effective_require_mtp is True:
+        return False
     return True
 
 
@@ -3953,6 +4058,7 @@ class SessionBank:
         min_restore_tokens: int = 0,
         runtime: Any | None = None,
         require_mtp_history: bool | None = None,
+        require_suffix_token: bool = False,
     ) -> list[tuple[SessionBankEntry, int]]:
         """Return entries whose divergence can be restored from a safe boundary.
 
@@ -4042,6 +4148,7 @@ class SessionBank:
                 block=block,
                 block_min_match=block_min_match,
                 allow_block_prefix=allow_block_prefix,
+                allow_equal_length_retry=require_suffix_token,
                 diag=diag,
             )
             if candidate_len is not None:
@@ -4095,7 +4202,17 @@ class SessionBank:
             # and epoch-sync rejection gates BEFORE invoking any lazy
             # boundary-tensor loader (recurrent_boundary_at_or_below /
             # _lease_rewind_anchor).
-            if _cand <= floor or _cand < 2 or _cand >= int(_entry.prefix_len):
+            _equal_len_fallback = (
+                require_suffix_token
+                and _cand == len(tokens)
+                and _cand == int(_entry.prefix_len)
+            )
+            if (
+                _cand <= floor
+                or _cand < 2
+                or _cand > int(_entry.prefix_len)
+                or (_cand == int(_entry.prefix_len) and not _equal_len_fallback)
+            ):
                 return False, _effective, _has_mtp, False
             if _entry.live_ref_only:
                 if (
@@ -4147,12 +4264,17 @@ class SessionBank:
             if _entry.has_recurrent:
                 _gap = int(_entry.prefix_len) - _cand
                 _probe = getattr(_entry, "recurrent_boundary_at_or_below", None)
-                _boundary = _probe(_cand) if callable(_probe) else None
+                _probe_cap = (
+                    min(_cand, len(tokens) - 1) if require_suffix_token else _cand
+                )
+                _boundary = _probe(_probe_cap) if callable(_probe) else None
                 if _boundary is not None:
                     _boundary_checked = True
                     _achievable = int(_boundary[0])
                     _effective = _achievable
                     _boundary_snapshot = _boundary[1]
+                    if require_suffix_token and _achievable >= len(tokens):
+                        return False, _effective, _has_mtp, False
                     if _achievable == len(tokens) and not _has_valid_boundary_logits(
                         _entry, _achievable
                     ):
@@ -4246,6 +4368,12 @@ class SessionBank:
                         ):
                             return False, _effective, _has_mtp, False
             else:
+                if require_suffix_token:
+                    _effective = min(_cand, len(tokens)) - 1
+                    if _effective <= floor or _effective < int(
+                        getattr(_entry, "restore_floor_tokens", 0) or 0
+                    ):
+                        return False, _effective, _has_mtp, False
                 _mtp_trim = _mtp_trim_tokens_for_entry(_entry, _cand)
                 if _has_mtp and _mtp_trim is None:
                     return False, _effective, _has_mtp, False
@@ -4331,10 +4459,17 @@ class SessionBank:
             if cold_entry.has_recurrent:
                 cold_probe = getattr(cold_entry, "recurrent_boundary_at_or_below", None)
                 if callable(cold_probe):
-                    cold_b = cold_probe(cold_matched)
+                    cold_probe_cap = (
+                        min(cold_matched, len(tokens) - 1)
+                        if require_suffix_token
+                        else cold_matched
+                    )
+                    cold_b = cold_probe(cold_probe_cap)
                     if cold_b is not None:
                         cold_effective = int(cold_b[0])
-                        if cold_effective == len(tokens) and not _has_valid_boundary_logits(
+                        if require_suffix_token and cold_effective >= len(tokens):
+                            cold_usable = False
+                        elif cold_effective == len(tokens) and not _has_valid_boundary_logits(
                             cold_entry, cold_effective
                         ):
                             cold_usable = False
@@ -4700,6 +4835,7 @@ class SessionBank:
         cache_factory: Callable[[], list[Any]] | None = None,
         mtp_cache_factory: Callable[[], list[Any]] | None = None,
         require_mtp_history: bool | None = None,
+        require_block_draft_ring: bool = False,
     ) -> SessionBankRestore | None:
         (
             eff_schema_ver,
@@ -4766,6 +4902,7 @@ class SessionBank:
                 cache_factory=cache_factory,
                 mtp_cache_factory=mtp_cache_factory,
                 require_mtp_history=require_mtp_history,
+                require_block_draft_ring=require_block_draft_ring,
             )
 
         tokens = as_token_tuple(token_ids)
@@ -4833,6 +4970,9 @@ class SessionBank:
                 # image span of the incoming keyed prompt.
                 _note_refusal(entry, CacheMissReason.NO_SNAPSHOT_COVERAGE.value)
                 continue
+            committed_required = _committed_mtp_history_required(
+                mtp_history_policy, require_mtp_history
+            )
             if mtp_ok:
                 if (
                     entry.mtp_snapshot_epoch is not None
@@ -4843,9 +4983,28 @@ class SessionBank:
                 if _live_entry_missing_mtp_state(entry):
                     _note_refusal(entry, CacheMissReason.NO_SNAPSHOT_COVERAGE.value)
                     continue
+                if committed_required and not _entry_has_committed_mtp_history(entry):
+                    _note_refusal(entry, CacheMissReason.NO_SNAPSHOT_COVERAGE.value)
+                    continue
+            elif require_mtp_history is True:
+                _note_refusal(entry, CacheMissReason.NO_SNAPSHOT_COVERAGE.value)
+                continue
             if lookup_len <= entry.prefix_len and entry.extension_only:
                 # A returned lease (return_lease) has no logits for its last
                 # position: it serves prompts that extend it, never its own.
+                _note_refusal(entry, CacheMissReason.NO_SNAPSHOT_COVERAGE.value)
+                continue
+            if (
+                require_block_draft_ring
+                and lookup_len <= entry.prefix_len
+                and (
+                    getattr(entry, "logits", None) is None
+                    or not _entry_has_block_draft_ring(entry, tokens, runtime=runtime)
+                )
+            ):
+                # Equal-length block-draft resume needs both seed logits and a
+                # saved context ring; refuse before taking the owner's lease so
+                # near-prefix fallback can restore an earlier checkpoint.
                 _note_refusal(entry, CacheMissReason.NO_SNAPSHOT_COVERAGE.value)
                 continue
             if not _session_snapshot_matches_prefix(
@@ -6034,6 +6193,7 @@ class SessionBank:
         cache_factory: Callable[[], list[Any]] | None = None,
         mtp_cache_factory: Callable[[], list[Any]] | None = None,
         require_mtp_history: bool | None = None,
+        require_block_draft_ring: bool = False,
     ) -> SessionBankRestore | None:
         # cache_factory / mtp_cache_factory: the request's cache layout, the same
         # factories restore() hands to its RAM restore.
@@ -6131,10 +6291,8 @@ class SessionBank:
                 == _mtp_state_fingerprint(policy_fingerprint)
             )
             cold_mtp_ok = bool(cold_mtp_policy_ok and cold_draft_ok and cold_fp_ok)
-        committed_history_required = (
-            mtp_history_policy in _COMMITTED_CACHE_POLICIES
-            if require_mtp_history is None
-            else bool(require_mtp_history)
+        committed_history_required = _committed_mtp_history_required(
+            mtp_history_policy, require_mtp_history
         )
         if (
             cold_mtp_ok
@@ -6253,6 +6411,18 @@ class SessionBank:
             return None
         if not _session_snapshot_matches_prefix(runtime, entry.cache_snapshot, entry.prefix_len):
             self.last_miss_reason = CacheMissReason.SNAPSHOT_DESYNC.value
+            return None
+        if (
+            require_block_draft_ring
+            and lookup_len <= entry.prefix_len
+            and (
+                getattr(entry, "logits", None) is None
+                or not _entry_has_block_draft_ring(
+                    entry, as_token_tuple(token_ids), runtime=runtime
+                )
+            )
+        ):
+            self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
             return None
         # The request's cache layout, exactly as a RAM restore builds it (restore() above).
         # runtime.make_cache() is the default layout, which for a long context is the paged
@@ -7017,6 +7187,9 @@ class SessionBank:
         compute_mode: str | None = None,
         near_prefix: bool = True,
         require_mtp_history: bool | None = None,
+        require_block_draft_ring: bool = False,
+        has_runtime_block_draft_ring: bool = False,
+        runtime: Any | None = None,
     ) -> dict[str, Any]:
         """What the prompt's restore would read from RAM, by its own rules.
 
@@ -7111,8 +7284,25 @@ class SessionBank:
         exact: SessionBankEntry | None = None
         for cand in exact_candidates:
             if (
-                _exact_restore_serves(cand, identity)
+                _exact_restore_serves(
+                    cand,
+                    identity,
+                    require_mtp_history=require_mtp_history,
+                )
                 and (cand.prefix_len < len(tokens) or not cand.extension_only)
+                and (
+                    not require_block_draft_ring
+                    or cand.prefix_len < len(tokens)
+                    or (
+                        getattr(cand, "logits", None) is not None
+                        and (
+                            has_runtime_block_draft_ring
+                            or _entry_has_block_draft_ring(
+                                cand, tokens, runtime=runtime
+                            )
+                        )
+                    )
+                )
                 and (
                     cand.prefix_len >= len(tokens)
                     or _restorable_boundary(tokens, cand.prefix_len)
@@ -7131,7 +7321,11 @@ class SessionBank:
         matches: list[tuple[SessionBankEntry, int]] = []
         for entry in live:
             candidate = _near_prefix_candidate_len(
-                entry, tokens, allow_block_prefix=True, **knobs
+                entry,
+                tokens,
+                allow_block_prefix=True,
+                allow_equal_length_retry=bool(require_block_draft_ring),
+                **knobs,
             )
             if candidate is not None:
                 matches.append((entry, candidate))
@@ -7153,12 +7347,21 @@ class SessionBank:
                     identity=identity,
                     prompt_len=len(tokens),
                     require_mtp_history=require_mtp_history,
+                    require_suffix_token=bool(require_block_draft_ring),
                 ):
-                    reach = (
-                        _recurrent_restore_point(entry, candidate)
-                        if entry.has_recurrent
-                        else int(candidate)
-                    )
+                    if entry.has_recurrent:
+                        probe_cap = (
+                            min(int(candidate), len(tokens) - 1)
+                            if require_block_draft_ring
+                            else int(candidate)
+                        )
+                        reach = _recurrent_restore_point(entry, probe_cap)
+                    else:
+                        reach = (
+                            min(int(candidate), len(tokens) - 1)
+                            if require_block_draft_ring and int(candidate) >= len(tokens)
+                            else int(candidate)
+                        )
                     take(entry, reach, "near_prefix")
                     break
         return plan
@@ -7223,7 +7426,15 @@ class SessionBank:
         ]
 
     def session_coverage_tokens(
-        self, session_id: str | None, prompt_tokens: list[int] | tuple[int, ...]
+        self,
+        session_id: str | None,
+        prompt_tokens: list[int] | tuple[int, ...],
+        *,
+        mtp_history_policy: str | None = None,
+        require_mtp_history: bool | None = None,
+        require_block_draft_ring: bool = False,
+        has_runtime_block_draft_ring: bool = False,
+        runtime: Any | None = None,
     ) -> int:
         """How much of the prompt this session's RAM entries still cover:
         the longest exact prefix, or the furthest near-prefix restore point.
@@ -7234,25 +7445,71 @@ class SessionBank:
             return 0
         tokens = as_token_tuple(prompt_tokens)
         knobs = _near_prefix_knobs()
+        committed_required = _committed_mtp_history_required(
+            mtp_history_policy, require_mtp_history
+        )
         best = 0
         for key, entry in list(self._entries.items()):
             if entry.session_id != session_id:
                 continue
             if entry.live_ref_only and entry.cache_ref is None:
                 continue
+            if _live_entry_missing_mtp_state(entry):
+                continue
+            if (
+                entry.mtp_snapshot_epoch is not None
+                and int(entry.mtp_snapshot_epoch) != int(entry.snapshot_epoch)
+            ):
+                continue
+            if committed_required and not _entry_has_committed_mtp_history(entry):
+                continue
             if len(key) <= len(tokens) and tokens[: len(key)] == key:
-                best = max(best, len(key))
+                equal_usable = len(key) < len(tokens) or (
+                    not entry.extension_only
+                    and (
+                        not require_block_draft_ring
+                        or (
+                            getattr(entry, "logits", None) is not None
+                            and (
+                                has_runtime_block_draft_ring
+                                or _entry_has_block_draft_ring(
+                                    entry, tokens, runtime=runtime
+                                )
+                            )
+                        )
+                    )
+                )
+                if equal_usable:
+                    best = max(best, len(key))
+                    continue
+                if len(key) == len(tokens) and require_block_draft_ring and len(tokens) >= 2:
+                    if entry.has_recurrent:
+                        best = max(
+                            best, _recurrent_restore_point(entry, len(tokens) - 1)
+                        )
+                    elif len(tokens) - 1 >= int(
+                        getattr(entry, "restore_floor_tokens", 0) or 0
+                    ):
+                        best = max(best, len(tokens) - 1)
                 continue
             candidate = _near_prefix_candidate_len(
                 entry, tokens, allow_block_prefix=True, **knobs
             )
             if candidate is None:
                 continue
-            reach = (
-                _recurrent_restore_point(entry, candidate)
-                if entry.has_recurrent
-                else int(candidate)
-            )
+            if entry.has_recurrent:
+                probe_cap = (
+                    min(int(candidate), len(tokens) - 1)
+                    if require_block_draft_ring
+                    else int(candidate)
+                )
+                reach = _recurrent_restore_point(entry, probe_cap)
+            else:
+                reach = (
+                    min(int(candidate), len(tokens) - 1)
+                    if require_block_draft_ring and int(candidate) >= len(tokens)
+                    else int(candidate)
+                )
             best = max(best, reach)
         return int(best)
 
