@@ -56157,11 +56157,38 @@ def create_app(state: ServerState) -> FastAPI:
             cleared = {"cleared": cleared}
         if quiesced is not None:
             cleared["quiesced"] = quiesced
-        cleared["mlx_cache_cleanup"] = _clear_mlx_cache_after_request(
+        mlx_cleanup = _clear_mlx_cache_after_request(
             state,
             reason="admin_cache_clear",
             lock_wait_s=5.0,
         )
+        cleared["mlx_cache_cleanup"] = mlx_cleanup
+        lock = getattr(state, "lock", None)
+        lock_acquired = False
+        lock_busy = False
+        if lock is not None and hasattr(lock, "acquire"):
+            if isinstance(mlx_cleanup, dict) and mlx_cleanup.get("reason") == "model_lock_busy":
+                lock_acquired = bool(lock.acquire(blocking=False))
+            else:
+                lock_acquired = bool(lock.acquire(timeout=5.0))
+            lock_busy = not lock_acquired
+        if lock_busy:
+            cleared["host_caches_cleared"] = {
+                "skipped": True,
+                "reason": "model_lock_busy",
+            }
+        else:
+            try:
+                from mtplx.generation import reclaim_host_caches
+
+                cleared["host_caches_cleared"] = reclaim_host_caches(
+                    getattr(state, "runtime", None)
+                )
+            except Exception as exc:
+                cleared["host_caches_cleared"] = {"error": repr(exc)}
+            finally:
+                if lock_acquired:
+                    lock.release()
         # The MLX peak-memory counter is process-monotonic. After the bank and
         # the MLX buffer cache are dropped, the old high-water mark describes
         # freed allocations, so per-request ``peak_memory_bytes`` would keep

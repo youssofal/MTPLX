@@ -227,3 +227,112 @@ def test_reclaim_host_caches_clears_all_process_and_runtime_caches():
         a3b_tp._SHARED_M2_STEPS.update(saved_a3b)
         gen._ROT_K5V4_UNPACK_CACHE.clear()
         gen._ROT_K5V4_UNPACK_CACHE.update(saved_rot)
+
+
+def test_admin_cache_clear_invokes_reclaim_host_caches_and_returns_report(monkeypatch):
+    fastapi = pytest.importorskip("fastapi")
+    assert fastapi is not None
+    from pathlib import Path
+    import sys
+    from fastapi.testclient import TestClient
+
+    tests_dir = str(Path(__file__).resolve().parent)
+    if tests_dir not in sys.path:
+        sys.path.insert(0, tests_dir)
+    from test_server_openai import _fake_state
+    from mtplx.server.openai import create_app
+
+    state = _fake_state()
+    seen_runtimes: list[object] = []
+
+    def spy_reclaim(runtime=None):
+        seen_runtimes.append(runtime)
+        return {"shared_verify_steps": 3, "gc_collected": 7}
+
+    monkeypatch.setattr(gen, "reclaim_host_caches", spy_reclaim)
+
+    client = TestClient(create_app(state))
+    resp = client.post("/admin/cache/clear")
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert seen_runtimes == [state.runtime]
+    assert payload["host_caches_cleared"] == {
+        "shared_verify_steps": 3,
+        "gc_collected": 7,
+    }
+
+
+def test_admin_cache_clear_reclaims_safely_for_non_runtime_mock_state(monkeypatch):
+    pytest.importorskip("fastapi")
+    from pathlib import Path
+    import sys
+    from fastapi.testclient import TestClient
+
+    tests_dir = str(Path(__file__).resolve().parent)
+    if tests_dir not in sys.path:
+        sys.path.insert(0, tests_dir)
+    from test_server_openai import _fake_state
+    from mtplx.server.openai import create_app
+
+    state = _fake_state()
+    delattr(state, "runtime")
+    delattr(state, "lock")
+    seen_runtimes: list[object] = []
+
+    def spy_reclaim(runtime=None):
+        seen_runtimes.append(runtime)
+        return {"shared_verify_steps": 0, "gc_collected": 1}
+
+    monkeypatch.setattr(gen, "reclaim_host_caches", spy_reclaim)
+
+    client = TestClient(create_app(state))
+    resp = client.post("/admin/cache/clear")
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert seen_runtimes == [None]
+    assert payload["host_caches_cleared"] == {
+        "shared_verify_steps": 0,
+        "gc_collected": 1,
+    }
+
+
+def test_admin_cache_clear_skips_host_reclaim_when_model_lock_busy(monkeypatch):
+    pytest.importorskip("fastapi")
+    from pathlib import Path
+    import sys
+    from fastapi.testclient import TestClient
+
+    tests_dir = str(Path(__file__).resolve().parent)
+    if tests_dir not in sys.path:
+        sys.path.insert(0, tests_dir)
+    from test_server_openai import _fake_state
+    import mtplx.server.openai as openai_mod
+
+    state = _fake_state()
+    called = False
+
+    def spy_reclaim(runtime=None):
+        nonlocal called
+        called = True
+        return {}
+
+    monkeypatch.setattr(gen, "reclaim_host_caches", spy_reclaim)
+    monkeypatch.setattr(
+        openai_mod,
+        "_clear_mlx_cache_after_request",
+        lambda *_a, **_kw: {"cleared": False, "reason": "model_lock_busy"},
+    )
+
+    state.lock.acquire()
+    try:
+        client = TestClient(openai_mod.create_app(state))
+        resp = client.post("/admin/cache/clear")
+        assert resp.status_code == 200
+        payload = resp.json()
+        assert called is False
+        assert payload["host_caches_cleared"] == {
+            "skipped": True,
+            "reason": "model_lock_busy",
+        }
+    finally:
+        state.lock.release()
