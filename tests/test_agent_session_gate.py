@@ -271,3 +271,126 @@ def test_final_snapshot_rejects_after_response_if_followup_missed_bank_or_wrong_
         )
     }
     assert [f["gate"] for f in gate.judge(direct_async, _default_args())] == ["final_snapshot"]
+
+
+def test_final_snapshot_rejects_generation_final_when_not_stored_or_skipped():
+    gate = _load_gate_module()
+
+    # Direct generation_final_exact with stored=False and sessionbank_snapshot_skipped MUST fail.
+    direct_skipped = {
+        "turns": _base_turns(
+            tool_snapshot={
+                "final_snapshot_mode": "generation_final_exact",
+                "final_snapshot_stored": False,
+                "final_snapshot_reason": "sessionbank_snapshot_skipped",
+            }
+        )
+    }
+    failures = gate.judge(direct_skipped, _default_args())
+    assert [f["gate"] for f in failures] == ["final_snapshot"]
+    assert failures[0]["stored"] is False
+    assert failures[0]["reason"] == "sessionbank_snapshot_skipped"
+
+    # Committed receipt with generation_final_exact + stored=False MUST fail.
+    committed_skipped = {
+        "turns": _base_turns(
+            tool_snapshot={
+                "final_snapshot_mode": "after_response",
+                "final_snapshot_stored": None,
+                "final_snapshot_reason": "terminal_frame_before_commit",
+                "final_snapshot_committed_mode": "generation_final_exact",
+                "final_snapshot_committed_stored": False,
+                "final_snapshot_committed_reason": "sessionbank_snapshot_skipped",
+            }
+        )
+    }
+    failures = gate.judge(committed_skipped, _default_args())
+    assert [f["gate"] for f in failures] == ["final_snapshot"]
+    assert failures[0]["stored"] is False
+
+    # Followup response_tail_wait receipt with stored=False MUST fail.
+    tail_skipped = {
+        "turns": _base_turns(
+            tool_snapshot={
+                "final_snapshot_mode": "after_response",
+                "final_snapshot_stored": None,
+                "final_snapshot_reason": "terminal_frame_before_commit",
+            },
+            followup_overrides={
+                "previous_turn_snapshot_mode": "generation_final_exact",
+                "previous_turn_snapshot_stored": False,
+                "previous_turn_snapshot_reason": "skipped",
+            },
+        )
+    }
+    assert [f["gate"] for f in gate.judge(tail_skipped, _default_args())] == ["final_snapshot"]
+
+    # Even if stored=True, explicit skipped/failed reason MUST fail.
+    reason_failed = {
+        "turns": _base_turns(
+            tool_snapshot={
+                "final_snapshot_mode": "generation_final_exact",
+                "final_snapshot_stored": True,
+                "final_snapshot_reason": "failed",
+            }
+        )
+    }
+    assert [f["gate"] for f in gate.judge(reason_failed, _default_args())] == ["final_snapshot"]
+
+
+def test_final_snapshot_rejects_equal_cached_length_without_receipt_and_live_missing_receipt():
+    gate = _load_gate_module()
+
+    # Follow-up cached_tokens == tool_call_auto prompt_tokens covers NONE of the
+    # generated tool call and MUST fail without a stored receipt.
+    equal_prefix = {
+        "turns": _base_turns(
+            tool_snapshot={
+                "final_snapshot_mode": "after_response",
+                "final_snapshot_stored": None,
+                "final_snapshot_reason": "terminal_frame_before_commit",
+            },
+            followup_overrides={
+                "prompt_tokens": 41103,
+                "cached_tokens": 40996,  # equals tool_call_auto prompt_tokens
+                "new_prefill_tokens": 107,
+            },
+        )
+    }
+    failures = gate.judge(equal_prefix, _default_args())
+    assert [f["gate"] for f in failures] == ["final_snapshot"]
+
+    # On a live gate run (where /metrics is queried), a missing committed receipt
+    # MUST fail even when follow_cached > tool_prompt.
+    live_unverified = {
+        "live_gate": True,
+        "turns": _base_turns(
+            tool_snapshot={
+                "final_snapshot_mode": "after_response",
+                "final_snapshot_stored": None,
+                "final_snapshot_reason": "terminal_frame_before_commit",
+                "final_snapshot_receipt_queried": True,
+            }
+        ),
+    }
+    failures = gate.judge(live_unverified, _default_args())
+    assert [f["gate"] for f in failures] == ["final_snapshot"]
+    assert failures[0]["reason"] == "missing_committed_snapshot_receipt"
+
+    # A live gate WITH a resolved stored=True generation_final receipt PASSES.
+    live_verified = {
+        "live_gate": True,
+        "turns": _base_turns(
+            tool_snapshot={
+                "final_snapshot_mode": "after_response",
+                "final_snapshot_stored": None,
+                "final_snapshot_reason": "terminal_frame_before_commit",
+                "final_snapshot_receipt_queried": True,
+                "final_snapshot_committed_mode": "generation_final_exact",
+                "final_snapshot_committed_stored": True,
+                "final_snapshot_committed_reason": None,
+            }
+        ),
+    }
+    assert gate.judge(live_verified, _default_args()) == []
+

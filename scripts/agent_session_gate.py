@@ -378,6 +378,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 and tool_row.get("final_snapshot_mode") == "after_response"
                 and tool_row.get("final_snapshot_reason") == "terminal_frame_before_commit"
             ):
+                tool_row["final_snapshot_receipt_queried"] = True
                 committed: dict[str, Any] | None = None
                 if followup_row.get("previous_turn_snapshot_mode"):
                     committed = {
@@ -394,7 +395,29 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         else:
             tool_row["tool_call_emitted"] = False
 
-    return {"session_id": session_id, "model": client.model, "turns": turns}
+    return {
+        "session_id": session_id,
+        "model": client.model,
+        "live_gate": True,
+        "turns": turns,
+    }
+
+
+_UNSAVED_SNAPSHOT_REASONS = frozenset(
+    {"sessionbank_snapshot_skipped", "skipped", "failed"}
+)
+
+
+def _snapshot_receipt_stored(mode: str, stored: Any, reason: Any) -> bool:
+    """Return True only when a generation_final_* receipt confirms storage."""
+    if not mode.startswith("generation_final"):
+        return False
+    if stored is not True:
+        return False
+    norm_reason = str(reason or "").strip().lower()
+    if norm_reason in _UNSAVED_SNAPSHOT_REASONS:
+        return False
+    return True
 
 
 def judge(report: dict[str, Any], args: argparse.Namespace) -> list[dict[str, Any]]:
@@ -423,54 +446,89 @@ def judge(report: dict[str, Any], args: argparse.Namespace) -> list[dict[str, An
             failures.append({"gate": "warm_ttft", "turn": turn["kind"], "ttft_s": ttft, "new_prefill_tokens": new})
     tool_turn = next((t for t in turns if t["kind"] == "tool_call_auto"), None)
     if tool_turn is not None and tool_turn.get("tool_call_emitted"):
+        live_gate = bool(
+            report.get("live_gate")
+            or tool_turn.get("final_snapshot_receipt_queried")
+        )
         mode = str(tool_turn.get("final_snapshot_mode") or "")
+        stored = tool_turn.get("final_snapshot_stored")
         reason = tool_turn.get("final_snapshot_reason")
-        committed_mode = str(tool_turn.get("final_snapshot_committed_mode") or "")
         followup = next((t for t in turns if t["kind"] == "tool_result_auto"), None)
-        if not committed_mode and followup is not None:
-            committed_mode = str(followup.get("previous_turn_snapshot_mode") or "")
+
+        committed_mode = str(tool_turn.get("final_snapshot_committed_mode") or "")
+        committed_stored: Any = None
+        committed_reason: Any = None
         if committed_mode:
-            if not committed_mode.startswith("generation_final"):
+            committed_stored = tool_turn.get("final_snapshot_committed_stored")
+            committed_reason = tool_turn.get("final_snapshot_committed_reason") or reason
+        elif followup is not None and followup.get("previous_turn_snapshot_mode"):
+            committed_mode = str(followup.get("previous_turn_snapshot_mode") or "")
+            committed_stored = followup.get("previous_turn_snapshot_stored")
+            committed_reason = followup.get("previous_turn_snapshot_reason") or reason
+
+        if committed_mode:
+            if not _snapshot_receipt_stored(committed_mode, committed_stored, committed_reason):
                 failures.append({
                     "gate": "final_snapshot",
                     "turn": "tool_call_auto",
                     "mode": committed_mode,
-                    "reason": (
-                        tool_turn.get("final_snapshot_committed_reason")
-                        or (followup.get("previous_turn_snapshot_reason") if followup else None)
-                        or reason
-                    ),
+                    "stored": committed_stored,
+                    "reason": committed_reason,
                 })
         elif mode.startswith("generation_final"):
-            pass
-        elif mode == "after_response" and reason == "terminal_frame_before_commit":
-            # Early terminal frame shipped default-on: without a resolved
-            # /metrics or response_tail_wait receipt (e.g. re-judging a
-            # recorded SSE-only JSON), verify the measured follow-up turn
-            # actually restored the banked tool-call turn without stalling.
-            tool_prompt = int(tool_turn.get("prompt_tokens") or 0)
-            follow_prompt = int(followup.get("prompt_tokens") or 0) if followup else 0
-            follow_cached = int(followup.get("cached_tokens") or 0) if followup else 0
-            follow_wait = float(followup.get("postcommit_wait_s") or 0.0) if followup else 0.0
-            followup_banked = bool(
-                followup is not None
-                and follow_prompt > 0
-                and follow_cached >= args.min_cached_fraction * follow_prompt
-                and (tool_prompt <= 0 or follow_cached >= tool_prompt)
-                and follow_wait <= args.max_postcommit_wait_s
-            )
-            if not followup_banked:
+            if not _snapshot_receipt_stored(mode, stored, reason):
                 failures.append({
                     "gate": "final_snapshot",
                     "turn": "tool_call_auto",
                     "mode": mode,
+                    "stored": stored,
                     "reason": reason,
-                    "followup_cached_tokens": follow_cached if followup else None,
-                    "tool_prompt_tokens": tool_prompt,
                 })
+        elif mode == "after_response" and reason == "terminal_frame_before_commit":
+            if live_gate:
+                # Live runs query response_tail_wait and GET /metrics, so an
+                # unresolved early terminal frame is unverified and must fail.
+                failures.append({
+                    "gate": "final_snapshot",
+                    "turn": "tool_call_auto",
+                    "mode": mode,
+                    "stored": stored,
+                    "reason": "missing_committed_snapshot_receipt",
+                })
+            else:
+                # Re-judging a legacy recorded SSE-only JSON without a live
+                # receipt: require strictly more cached tokens on follow-up
+                # than the pre-tool prompt, proving generated tool-call tokens
+                # were banked rather than only the earlier prompt prefix.
+                tool_prompt = int(tool_turn.get("prompt_tokens") or 0)
+                follow_prompt = int(followup.get("prompt_tokens") or 0) if followup else 0
+                follow_cached = int(followup.get("cached_tokens") or 0) if followup else 0
+                follow_wait = float(followup.get("postcommit_wait_s") or 0.0) if followup else 0.0
+                followup_banked = bool(
+                    followup is not None
+                    and follow_prompt > 0
+                    and tool_prompt > 0
+                    and follow_cached >= args.min_cached_fraction * follow_prompt
+                    and follow_cached > tool_prompt
+                    and follow_wait <= args.max_postcommit_wait_s
+                )
+                if not followup_banked:
+                    failures.append({
+                        "gate": "final_snapshot",
+                        "turn": "tool_call_auto",
+                        "mode": mode,
+                        "reason": reason,
+                        "followup_cached_tokens": follow_cached if followup else None,
+                        "tool_prompt_tokens": tool_prompt,
+                    })
         else:
-            failures.append({"gate": "final_snapshot", "turn": "tool_call_auto", "mode": mode,
-                             "reason": reason})
+            failures.append({
+                "gate": "final_snapshot",
+                "turn": "tool_call_auto",
+                "mode": mode,
+                "stored": stored,
+                "reason": reason,
+            })
     if cold is not None:
         cold_decode = float(cold.get("decode_tok_s") or 0.0)
         for turn in warm:
