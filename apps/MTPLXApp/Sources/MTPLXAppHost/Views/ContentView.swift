@@ -30,6 +30,7 @@ private struct ContentViewBackendSnapshot: Equatable {
     let modelPackUpdateStatus: String?
     let modelPackUpdateNeedsRestart: ModelUpdateInfo?
     let modelPackTransfer: ModelPackTransfer?
+    let packIntegrityReports: [String: ModelPackIntegrityReport]
     let settingsRecoveryNotice: SettingsRecoveryNotice?
     let configurationChangeFailure: String?
 
@@ -60,6 +61,7 @@ private struct ContentViewBackendSnapshot: Equatable {
         modelPackUpdateStatus = backend.modelPackUpdateStatus
         modelPackUpdateNeedsRestart = backend.modelPackUpdateNeedsRestart
         modelPackTransfer = backend.modelPackTransfer
+        packIntegrityReports = backend.packIntegrityReports
         settingsRecoveryNotice = backend.settingsRecoveryNotice
         configurationChangeFailure = backend.configurationChangeFailure
     }
@@ -354,7 +356,8 @@ struct ContentView: View {
                     modelPackUpdatingRepoID: snapshot.modelPackUpdatingRepoID,
                     modelPackUpdateStatus: snapshot.modelPackUpdateStatus,
                     modelPackUpdateNeedsRestart: snapshot.modelPackUpdateNeedsRestart,
-                    modelPackTransfer: snapshot.modelPackTransfer
+                    modelPackTransfer: snapshot.modelPackTransfer,
+                    packIntegrityReports: snapshot.packIntegrityReports
                 )
                     .equatable()
             }

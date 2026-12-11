@@ -867,7 +867,8 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             return false
         }
 
-        // Incomplete pull markers left in the pack root (`*.incomplete` or
+        // Active incomplete transfer markers in the pack root (`*.incomplete`
+        // whose final file has not landed as a non-empty regular file, or
         // `.mtplx-transfer.json`) mean a download or update did not finish
         // cleanly. Legacy `.cache/huggingface/download/*.incomplete` lives in
         // a hidden directory and is intentionally ignored here.
@@ -1147,10 +1148,24 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         ) else {
             return []
         }
+        let suffixCount = ".incomplete".count
         return entries
             .map(\.lastPathComponent)
             .filter { name in
-                !name.hasPrefix("._") && name.lowercased().hasSuffix(".incomplete")
+                guard !name.hasPrefix("._"), name.lowercased().hasSuffix(".incomplete") else {
+                    return false
+                }
+                // Match mtplx/hf_loader.py: a leftover `*.incomplete` next to a
+                // landed non-empty final file is stale from an earlier attempt,
+                // not an active incomplete transfer. Truncated/corrupt final
+                // files are still caught by size and safetensors header checks.
+                let finalName = String(name.dropLast(suffixCount))
+                if !finalName.isEmpty,
+                   Self.isNonEmptyRegularFile(at: url.appendingPathComponent(finalName))
+                {
+                    return false
+                }
+                return true
             }
             .sorted()
     }
@@ -1411,7 +1426,12 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         return nil
     }
 
-    private static func hasCompleteModelDirectory(at url: URL) -> Bool {
+    static func hasCompleteModelDirectory(at url: URL) -> Bool {
+        if !Self.incompleteTopLevelFiles(at: url).isEmpty
+            || FileManager.default.fileExists(atPath: url.appendingPathComponent(".mtplx-transfer.json").path)
+        {
+            return false
+        }
         if !Self.isNonEmptyRegularFile(at: url.appendingPathComponent("config.json")) {
             return false
         }

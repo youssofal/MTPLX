@@ -48,6 +48,39 @@ public struct ModelPackIntegrityReport: Equatable, Sendable {
 
     public var isValid: Bool { issues.isEmpty }
 
+    /// Deduplicated, sorted repo-relative file paths from structural or corrupt
+    /// issues that can be atomically re-fetched via `--repair-file <RELPATH>`.
+    /// Excludes local transfer/source metadata markers and optional drafter
+    /// files (which belong to a separate drafter repo).
+    public var repairableRelativeFiles: [String] {
+        var result = Set<String>()
+        for issue in issues {
+            switch issue.kind {
+            case .corruptSafetensors, .corruptJSON, .sizeMismatch, .emptyFile, .missingFile:
+                break
+            case .missingDirectory, .repoMismatch, .identityMismatch, .incompleteTransfer, .corruptDrafter:
+                continue
+            }
+            guard let raw = issue.file?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty
+            else { continue }
+            var normalized = raw
+            while normalized.hasPrefix("./") {
+                normalized.removeFirst(2)
+            }
+            guard !normalized.isEmpty, !normalized.hasPrefix("/") else { continue }
+            let parts = normalized.split(separator: "/", omittingEmptySubsequences: false)
+            guard !parts.contains(".."), !parts.contains("") else { continue }
+            guard let last = parts.last else { continue }
+            let lowerLast = last.lowercased()
+            if lowerLast.hasPrefix(".mtplx-") || lowerLast.hasSuffix(".incomplete") {
+                continue
+            }
+            result.insert(normalized)
+        }
+        return result.sorted()
+    }
+
     public var summary: String {
         guard let first = issues.first else {
             return tr("All required model files verified.")
@@ -103,6 +136,144 @@ public struct ModelPackIntegrityReport: Equatable, Sendable {
 }
 
 extension MTPLXModelOption {
+    /// Canonical relative subdirectory names where MTPLX installs optional
+    /// block/DFlash2 drafters inside a model pack (`mtplx/model_updates.py`).
+    static let defaultOptionalDrafterSubdirs: [String] = ["block_drafter", "drafter"]
+
+    private static func sanitizedRelativeSubdir(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "/"))
+        let trimmed = raw.trimmingCharacters(in: trimSet)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("/") else { return nil }
+        let parts = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+        guard !parts.contains(".."), !parts.contains("") else { return nil }
+        return trimmed
+    }
+
+    /// Reads an explicit `optional_drafter.target_subdir` override from a pack's
+    /// `config.json` or `mtplx_runtime.json`, mirroring `mtplx/model_updates.py`.
+    private static func configuredOptionalDrafterSubdir(at packURL: URL) -> String? {
+        var resolved: String?
+        for filename in ["config.json", "mtplx_runtime.json"] {
+            guard let doc = Self.readJSONObject(at: packURL.appendingPathComponent(filename).path),
+                  let override = doc["optional_drafter"] as? [String: Any],
+                  let subdir = Self.sanitizedRelativeSubdir(override["target_subdir"] as? String)
+            else { continue }
+            resolved = subdir
+        }
+        return resolved
+    }
+
+    /// Resolves the target directory URL where an optional drafter lives for the
+    /// pack at `packDirectory`. Shared by drafter install progress tracking,
+    /// post-install verification, and offline pack integrity scans.
+    public static func resolveOptionalDrafterTargetURL(
+        forPackAt packDirectory: String,
+        optionalDrafter: OptionalDrafterInfo? = nil,
+        repoID: String? = nil
+    ) -> URL {
+        let expandedPack = Self.expand(packDirectory)
+        let packURL = URL(fileURLWithPath: expandedPack, isDirectory: true)
+
+        if let rawTargetPath = optionalDrafter?.targetPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawTargetPath.isEmpty
+        {
+            return URL(fileURLWithPath: Self.expand(rawTargetPath), isDirectory: true)
+        }
+
+        if let explicitSubdir = Self.sanitizedRelativeSubdir(optionalDrafter?.targetSubdir) {
+            return packURL.appendingPathComponent(explicitSubdir, isDirectory: true)
+        }
+
+        if let configuredSubdir = Self.configuredOptionalDrafterSubdir(at: packURL) {
+            return packURL.appendingPathComponent(configuredSubdir, isDirectory: true)
+        }
+
+        if let kind = optionalDrafter?.kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            if kind == "dflash2" {
+                return packURL.appendingPathComponent("drafter", isDirectory: true)
+            }
+            if kind == "block_drafter" {
+                return packURL.appendingPathComponent("block_drafter", isDirectory: true)
+            }
+        }
+
+        let familyFromPack = Self.modelFamily(for: expandedPack)
+        if let published = DrafterAutoFetch.published(forFamily: familyFromPack) {
+            return packURL.appendingPathComponent(published.folder, isDirectory: true)
+        }
+        if let repoID, !repoID.isEmpty {
+            let familyFromRepo = Self.modelFamily(for: repoID)
+            if let published = DrafterAutoFetch.published(forFamily: familyFromRepo) {
+                return packURL.appendingPathComponent(published.folder, isDirectory: true)
+            }
+        }
+
+        let fm = FileManager.default
+        for subdir in Self.defaultOptionalDrafterSubdirs {
+            let candidate = packURL.appendingPathComponent(subdir, isDirectory: true)
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: candidate.path, isDirectory: &isDir), isDir.boolValue {
+                return candidate
+            }
+        }
+        return packURL.appendingPathComponent("block_drafter", isDirectory: true)
+    }
+
+    /// Returns every optional drafter directory currently present on disk for
+    /// `packDirectory`, prioritizing the pack's resolved target directory and
+    /// inspecting both `block_drafter/` and `drafter/`.
+    static func existingOptionalDrafterDirectories(
+        forPackAt packDirectory: String,
+        optionalDrafter: OptionalDrafterInfo? = nil,
+        repoID: String? = nil
+    ) -> [(label: String, url: URL)] {
+        let fm = FileManager.default
+        let expandedPack = Self.expand(packDirectory)
+        let packURL = URL(fileURLWithPath: expandedPack, isDirectory: true)
+        let standardizedPackPath = packURL.standardizedFileURL.path
+        let standardizedPackPrefix = standardizedPackPath.hasSuffix("/")
+            ? standardizedPackPath
+            : standardizedPackPath + "/"
+        let canonicalPackPath = ModelLibrary.canonicalURL(for: expandedPack).path
+        let canonicalPackPrefix = canonicalPackPath.hasSuffix("/")
+            ? canonicalPackPath
+            : canonicalPackPath + "/"
+
+        var orderedCandidates: [URL] = [
+            Self.resolveOptionalDrafterTargetURL(
+                forPackAt: expandedPack,
+                optionalDrafter: optionalDrafter,
+                repoID: repoID
+            ),
+        ]
+        for subdir in Self.defaultOptionalDrafterSubdirs {
+            orderedCandidates.append(packURL.appendingPathComponent(subdir, isDirectory: true))
+        }
+
+        var seen = Set<String>()
+        var found: [(label: String, url: URL)] = []
+        for candidate in orderedCandidates {
+            let canonical = ModelLibrary.canonicalURL(for: candidate.path).path
+            guard seen.insert(canonical).inserted else { continue }
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: candidate.path, isDirectory: &isDir), isDir.boolValue else {
+                continue
+            }
+            let standardizedCandidate = candidate.standardizedFileURL.path
+            let label: String
+            if standardizedCandidate.hasPrefix(standardizedPackPrefix) {
+                label = String(standardizedCandidate.dropFirst(standardizedPackPrefix.count))
+            } else if canonical.hasPrefix(canonicalPackPrefix) {
+                label = String(canonical.dropFirst(canonicalPackPrefix.count))
+            } else {
+                label = candidate.lastPathComponent
+            }
+            found.append((label: label, url: candidate))
+        }
+        return found
+    }
+
     /// Ceiling from the safetensors format specification (100 MiB) so malformed
     /// or non-safetensors files (e.g. HTML error pages, Git LFS pointers) fail
     /// closed immediately without allocating unbounded memory.
@@ -112,10 +283,10 @@ extension MTPLXModelOption {
     ///
     /// Checks required config/tokenizer/index/sidecar files, `.mtplx-source.json`
     /// byte sizes, dangling `.incomplete` / `.mtplx-transfer.json` markers,
-    /// pinned Laguna hashes, optional `drafter/` integrity, and (when
-    /// `verifySafetensorsHeaders` is true) O(1) safetensors binary headers,
-    /// tensor `data_offsets` payload bounds, and `weight_map` tensor coverage.
-    /// Never hashes multi-GB weight payloads on disk.
+    /// pinned Laguna hashes, optional drafter (`block_drafter/` / `drafter/`)
+    /// integrity, and (when `verifySafetensorsHeaders` is true) O(1) safetensors
+    /// binary headers, tensor `data_offsets` payload bounds, and `weight_map`
+    /// tensor coverage. Never hashes multi-GB weight payloads on disk.
     public static func verifyPackIntegrity(
         at directory: String,
         expectedRepoID: String? = nil,
@@ -490,18 +661,21 @@ extension MTPLXModelOption {
             }
         }
 
-        // 10. Optional block drafter folder (`drafter/`), when present on disk.
-        let drafterURL = url.appendingPathComponent("drafter", isDirectory: true)
-        var drafterIsDir: ObjCBool = false
-        if fm.fileExists(atPath: drafterURL.path, isDirectory: &drafterIsDir), drafterIsDir.boolValue {
+        // 10. Optional block/DFlash2 drafter folder(s) (`block_drafter/`,
+        // `drafter/`, or a pack-configured `optional_drafter.target_subdir`),
+        // when present on disk.
+        for drafter in Self.existingOptionalDrafterDirectories(
+            forPackAt: expanded,
+            repoID: effectiveRepoID
+        ) {
             checkedDrafter = true
             let drafterReport = Self.verifyOptionalDrafter(
-                at: drafterURL.path,
+                at: drafter.url.path,
                 verifySafetensorsHeaders: verifySafetensorsHeaders
             )
             checkedShards += drafterReport.checkedWeightShards
             for drafterIssue in drafterReport.issues {
-                let prefixed = drafterIssue.file.map { "drafter/\($0)" } ?? "drafter"
+                let prefixed = drafterIssue.file.map { "\(drafter.label)/\($0)" } ?? drafter.label
                 issues.append(
                     ModelPackIntegrityIssue(
                         kind: .corruptDrafter,
@@ -521,7 +695,9 @@ extension MTPLXModelOption {
         )
     }
 
-    /// Verifies an optional block-drafter directory (`<pack>/drafter/`).
+    /// Verifies an optional block/DFlash2 drafter directory (`<pack>/block_drafter/`
+    /// or `<pack>/drafter/`). Requires both valid non-empty JSON `config.json`
+    /// and valid weight shard(s), matching `serve_loop.py` and `model_updates.py`.
     public static func verifyOptionalDrafter(
         at directory: String,
         verifySafetensorsHeaders: Bool = true
@@ -567,19 +743,38 @@ extension MTPLXModelOption {
         }
 
         let configURL = url.appendingPathComponent("config.json")
-        if fm.fileExists(atPath: configURL.path),
-           (!Self.isNonEmptyRegularFile(at: configURL) || Self.readJSONObject(at: configURL.path) == nil)
-        {
+        if let size = Self.regularFileSize(at: configURL) {
+            if size <= 0 || Self.readJSONObject(at: configURL.path) == nil {
+                issues.append(
+                    ModelPackIntegrityIssue(
+                        kind: .corruptDrafter,
+                        file: "config.json",
+                        detail: "drafter config.json is empty or invalid JSON"
+                    )
+                )
+            }
+        } else {
             issues.append(
                 ModelPackIntegrityIssue(
                     kind: .corruptDrafter,
                     file: "config.json",
-                    detail: "drafter config.json is empty or invalid JSON"
+                    detail: "drafter config.json is missing"
                 )
             )
         }
 
-        let sourceMarker = Self.readJSONObject(at: url.appendingPathComponent(".mtplx-source.json").path)
+        let sourceMarkerPath = url.appendingPathComponent(".mtplx-source.json").path
+        let sourceMarkerExists = fm.fileExists(atPath: sourceMarkerPath)
+        let sourceMarker = Self.readJSONObject(at: sourceMarkerPath)
+        if sourceMarkerExists && sourceMarker == nil {
+            issues.append(
+                ModelPackIntegrityIssue(
+                    kind: .corruptDrafter,
+                    file: ".mtplx-source.json",
+                    detail: "drafter source marker is not valid JSON"
+                )
+            )
+        }
         let expectedSizes = Self.sourceMarkerExpectedSizes(from: sourceMarker)
         for name in Self.sourceMarkerFileList(from: sourceMarker) {
             let fileURL = url.appendingPathComponent(name)
@@ -609,18 +804,22 @@ extension MTPLXModelOption {
                     else { continue }
                     expectedTensorsByShard[shardName, default: []].append(tensorKey)
                 }
-                for shardName in expectedTensorsByShard.keys.sorted() {
-                    let shardURL = url.appendingPathComponent(shardName)
-                    guard let size = Self.regularFileSize(at: shardURL) else {
-                        issues.append(ModelPackIntegrityIssue(kind: .corruptDrafter, file: shardName, detail: "drafter shard listed in index is missing"))
-                        continue
-                    }
-                    if size <= 0 {
-                        issues.append(ModelPackIntegrityIssue(kind: .corruptDrafter, file: shardName, detail: "drafter shard is 0 bytes"))
-                        continue
-                    }
-                    if shardName.lowercased().hasSuffix(".safetensors") {
-                        shardsToCheck.insert(shardName)
+                if expectedTensorsByShard.isEmpty {
+                    issues.append(ModelPackIntegrityIssue(kind: .corruptDrafter, file: "model.safetensors.index.json", detail: "drafter index weight_map has no valid shard entries"))
+                } else {
+                    for shardName in expectedTensorsByShard.keys.sorted() {
+                        let shardURL = url.appendingPathComponent(shardName)
+                        guard let size = Self.regularFileSize(at: shardURL) else {
+                            issues.append(ModelPackIntegrityIssue(kind: .corruptDrafter, file: shardName, detail: "drafter shard listed in index is missing"))
+                            continue
+                        }
+                        if size <= 0 {
+                            issues.append(ModelPackIntegrityIssue(kind: .corruptDrafter, file: shardName, detail: "drafter shard is 0 bytes"))
+                            continue
+                        }
+                        if shardName.lowercased().hasSuffix(".safetensors") {
+                            shardsToCheck.insert(shardName)
+                        }
                     }
                 }
             } else {

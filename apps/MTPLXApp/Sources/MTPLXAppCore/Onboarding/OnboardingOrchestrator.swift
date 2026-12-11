@@ -25,6 +25,7 @@ public final class OnboardingOrchestrator: ObservableObject {
     @Published public private(set) var downloadProgress: DownloadProgressSnapshot?
     @Published public private(set) var downloadFailure: String?
     @Published public private(set) var lastIntegrityReport: ModelPackIntegrityReport?
+    private(set) var pendingRepairFiles: [String] = []
     @Published public private(set) var tuneCandidatesLanded: [TuneCandidate: TuneCandidateResult]
     @Published public private(set) var tuneResult: TuneResult?
     @Published public private(set) var tuneFailure: String?
@@ -111,6 +112,8 @@ public final class OnboardingOrchestrator: ObservableObject {
         cancelTune()
         downloadProgress = nil
         downloadFailure = nil
+        lastIntegrityReport = nil
+        pendingRepairFiles = []
         tuneResult = nil
         tuneFailure = nil
         tuneCandidatesLanded = [:]
@@ -128,6 +131,8 @@ public final class OnboardingOrchestrator: ObservableObject {
         state.select(choice)
         downloadProgress = nil
         downloadFailure = nil
+        lastIntegrityReport = nil
+        pendingRepairFiles = []
         tuneResult = nil
         tuneFailure = nil
         tuneCandidatesLanded = [:]
@@ -254,6 +259,10 @@ public final class OnboardingOrchestrator: ObservableObject {
 
     public func configureModelLibrary(_ library: ModelLibrary) {
         guard !isDownloading else { return }
+        if modelLibrary != library {
+            lastIntegrityReport = nil
+            pendingRepairFiles = []
+        }
         modelLibrary = library
     }
 
@@ -399,13 +408,15 @@ public final class OnboardingOrchestrator: ObservableObject {
         let downloader = modelDownloader
         let cacheRoot = modelLibrary.primaryDirectory
         let extraEnvironment = MTPLXAppConfiguration.hfMirrorEnvironment(hfMirrorEndpoint) ?? [:]
+        let repairFiles = pendingRepairFiles
         downloadTask?.cancel()
-        downloadTask = Task.detached(priority: .userInitiated) { [weak self, downloader, repo, totalBytes, extraEnvironment, cacheRoot] in
+        downloadTask = Task.detached(priority: .userInitiated) { [weak self, downloader, repo, totalBytes, extraEnvironment, cacheRoot, repairFiles] in
             for await event in downloader.stream(
                 repo: repo,
                 totalBytes: totalBytes,
                 extraEnvironment: extraEnvironment,
-                cacheRoot: cacheRoot
+                cacheRoot: cacheRoot,
+                repairFiles: repairFiles
             ) {
                 if Task.isCancelled { break }
                 await MainActor.run {
@@ -518,6 +529,7 @@ public final class OnboardingOrchestrator: ObservableObject {
             )
             guard report.isValid else {
                 lastIntegrityReport = report
+                pendingRepairFiles = report.repairableRelativeFiles
                 downloadProgress = DownloadProgressSnapshot(
                     destinationPath: path,
                     bytesOnDisk: bytes,
@@ -533,6 +545,7 @@ public final class OnboardingOrchestrator: ObservableObject {
                 return
             }
             lastIntegrityReport = nil
+            pendingRepairFiles = []
             downloadFailure = nil
             downloadProgress = DownloadProgressSnapshot(
                 destinationPath: path,

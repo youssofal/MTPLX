@@ -2654,10 +2654,41 @@ public final class MTPLXBackendStore: ObservableObject {
         modelUpdates.filter { $0.isUpdateAvailable && $0.canUpdateInPlace }
     }
 
-    /// Packs with a required file missing or the wrong size, in the folder
-    /// the app may write to. Each is fixed by fetching those files alone.
+    /// Records or clears a locally computed pack integrity report keyed by its
+    /// canonical folder path so the store and picker share one repair truth.
+    public func setPackIntegrityReport(_ report: ModelPackIntegrityReport?, forPath path: String) {
+        let canonical = ModelLibrary.canonicalURL(for: path).path
+        if let report, !report.isValid {
+            if packIntegrityReports[canonical] != report {
+                packIntegrityReports[canonical] = report
+            }
+        } else if packIntegrityReports[canonical] != nil {
+            packIntegrityReports.removeValue(forKey: canonical)
+        }
+    }
+
+    /// Active local structural integrity failure for `update`'s folder, if any.
+    /// Excludes drafter-only failures, which are repaired by re-installing the
+    /// optional drafter rather than running `models --update` on the trunk repo.
+    public func localPackIntegrityReport(for update: ModelUpdateInfo) -> ModelPackIntegrityReport? {
+        guard let path = update.path else { return nil }
+        let canonical = ModelLibrary.canonicalURL(for: path).path
+        guard let report = packIntegrityReports[canonical], !report.isValid else {
+            return nil
+        }
+        return report.issues.contains { $0.kind != .corruptDrafter } ? report : nil
+    }
+
+    /// True when `update` needs repair either from the remote manifest check
+    /// (`state == "repair-needed"`) or from a local structural integrity failure.
+    public func isPackRepairNeeded(_ update: ModelUpdateInfo) -> Bool {
+        update.isRepairNeeded || localPackIntegrityReport(for: update) != nil
+    }
+
+    /// Packs with a required file missing, wrong-sized, or structurally corrupt,
+    /// in the folder the app may write to. Each is fixed by fetching those files alone.
     public var repairableModelPacks: [ModelUpdateInfo] {
-        modelUpdates.filter { $0.isRepairNeeded && $0.canUpdateInPlace }
+        modelUpdates.filter { isPackRepairNeeded($0) && $0.canUpdateInPlace }
     }
 
     /// A progress frame this recent means a decode is running, whatever the
@@ -2727,13 +2758,16 @@ public final class MTPLXBackendStore: ObservableObject {
     /// MTP head costs the head, not the trunk, and a repair costs the
     /// missing files alone. Serving is untouched until the user restarts.
     public func updateModelPack(_ update: ModelUpdateInfo) {
-        guard update.isUpdateAvailable || update.isRepairNeeded else { return }
+        let localReport = localPackIntegrityReport(for: update)
+        let isRepair = update.isRepairNeeded || localReport != nil
+        guard update.isUpdateAvailable || isRepair else { return }
+        let repairFiles = localReport?.repairableRelativeFiles ?? []
         let cacheRoot = update.path
             .map { URL(fileURLWithPath: $0).deletingLastPathComponent() }
             ?? configuration.modelLibrary.primaryDirectory
         startModelPackTransfer(
             update,
-            kind: update.isRepairNeeded ? .repair : .update,
+            kind: isRepair ? .repair : .update,
             expectedBytes: update.updateBytes,
             progressFolder: update.path.map { URL(fileURLWithPath: $0) }
         ) { downloader, environment, exit in
@@ -2744,6 +2778,7 @@ public final class MTPLXBackendStore: ObservableObject {
                 update: true,
                 sizeProbePath: update.path,
                 cacheRoot: cacheRoot,
+                repairFiles: repairFiles,
                 exit: exit
             )
         }
@@ -2757,8 +2792,11 @@ public final class MTPLXBackendStore: ObservableObject {
     public func installFasterDrafter(for update: ModelUpdateInfo) {
         guard update.isDrafterInstallable, let packPath = update.path else { return }
         let pack = URL(fileURLWithPath: packPath)
-        let drafterFolder = update.optionalDrafter?.targetPath.map { URL(fileURLWithPath: $0) }
-            ?? pack.appendingPathComponent("drafter", isDirectory: true)
+        let drafterFolder = MTPLXModelOption.resolveOptionalDrafterTargetURL(
+            forPackAt: packPath,
+            optionalDrafter: update.optionalDrafter,
+            repoID: update.repoID
+        )
         let expectedBytes = update.optionalDrafter?.approxBytes
         startModelPackTransfer(
             update,
@@ -2916,44 +2954,64 @@ public final class MTPLXBackendStore: ObservableObject {
             modelPackTransfer = nil
             return
         case .completed:
-            if let path = update.path {
+            if kind == .drafter {
+                guard let path = update.path else {
+                    let report = ModelPackIntegrityReport(
+                        directory: "",
+                        checkedOptionalDrafter: true,
+                        issues: [
+                            ModelPackIntegrityIssue(
+                                kind: .corruptDrafter,
+                                detail: "drafter pack path is missing"
+                            ),
+                        ]
+                    )
+                    modelPackTransfer?.failure = report.recoveryMessage
+                    return
+                }
                 let canonicalPath = ModelLibrary.canonicalURL(for: path).path
-                if kind == .drafter {
-                    let drafterDir = URL(fileURLWithPath: path, isDirectory: true)
-                        .appendingPathComponent("drafter", isDirectory: true)
-                    if FileManager.default.fileExists(atPath: drafterDir.path) {
-                        let report = await Task.detached(priority: .userInitiated) {
-                            MTPLXModelOption.verifyOptionalDrafter(
-                                at: drafterDir.path,
-                                verifySafetensorsHeaders: true
-                            )
-                        }.value
-                        if !report.isValid {
-                            packIntegrityReports[canonicalPath] = report
-                            modelPackTransfer?.failure = report.recoveryMessage
-                            return
-                        }
-                    }
-                    packIntegrityReports.removeValue(forKey: canonicalPath)
-                } else if MTPLXModelOption.directoryLooksLikeModelPack(
-                    at: URL(fileURLWithPath: path, isDirectory: true)
-                ) {
-                    let downloader = modelDownloader
-                    let expectedRepo = update.repoID
-                    let report = await Task.detached(priority: .userInitiated) {
-                        downloader.verifyDownloadedPack(
-                            at: path,
-                            expectedRepoID: expectedRepo,
-                            verifySafetensorsHeaders: true
-                        )
-                    }.value
-                    if !report.isValid {
-                        packIntegrityReports[canonicalPath] = report
-                        modelPackTransfer?.failure = report.recoveryMessage
-                        return
-                    }
+                let drafterDir = MTPLXModelOption.resolveOptionalDrafterTargetURL(
+                    forPackAt: path,
+                    optionalDrafter: update.optionalDrafter,
+                    repoID: update.repoID
+                )
+                let report = await Task.detached(priority: .userInitiated) {
+                    MTPLXModelOption.verifyOptionalDrafter(
+                        at: drafterDir.path,
+                        verifySafetensorsHeaders: true
+                    )
+                }.value
+                if !report.isValid {
+                    packIntegrityReports[canonicalPath] = report
+                    modelPackTransfer?.failure = report.recoveryMessage
+                    return
+                }
+                if let existing = packIntegrityReports[canonicalPath],
+                   existing.issues.allSatisfy({ $0.kind == .corruptDrafter })
+                {
                     packIntegrityReports.removeValue(forKey: canonicalPath)
                 }
+            } else if let path = update.path,
+                      MTPLXModelOption.directoryLooksLikeModelPack(
+                          at: URL(fileURLWithPath: path, isDirectory: true)
+                      )
+            {
+                let canonicalPath = ModelLibrary.canonicalURL(for: path).path
+                let downloader = modelDownloader
+                let expectedRepo = update.repoID
+                let report = await Task.detached(priority: .userInitiated) {
+                    downloader.verifyDownloadedPack(
+                        at: path,
+                        expectedRepoID: expectedRepo,
+                        verifySafetensorsHeaders: true
+                    )
+                }.value
+                if !report.isValid {
+                    packIntegrityReports[canonicalPath] = report
+                    modelPackTransfer?.failure = report.recoveryMessage
+                    return
+                }
+                packIntegrityReports.removeValue(forKey: canonicalPath)
             }
             modelPackTransfer = nil
         }
@@ -3182,17 +3240,23 @@ public final class MTPLXBackendStore: ObservableObject {
             }
             return
         }
+        let targetDestination = modelDownloadProgress?.destinationPath ?? request.destinationPath
+        let repairFiles =
+            packIntegrityReports[ModelLibrary.canonicalURL(for: targetDestination).path]?.repairableRelativeFiles
+            ?? packIntegrityReports[ModelLibrary.canonicalURL(for: request.destinationPath).path]?.repairableRelativeFiles
+            ?? []
         modelDownloadProgress = nil
         isModelDownloading = true
         let downloader = modelDownloader
         let extraEnvironment =
             MTPLXAppConfiguration.hfMirrorEnvironment(configuration.hfEndpoint) ?? [:]
-        modelDownloadTask = Task.detached(priority: .userInitiated) { [weak self, downloader, request, extraEnvironment] in
+        modelDownloadTask = Task.detached(priority: .userInitiated) { [weak self, downloader, request, extraEnvironment, repairFiles] in
             for await event in downloader.stream(
                 repo: request.repoID,
                 totalBytes: request.totalBytes,
                 extraEnvironment: extraEnvironment,
-                cacheRoot: URL(fileURLWithPath: request.cacheRoot, isDirectory: true)
+                cacheRoot: URL(fileURLWithPath: request.cacheRoot, isDirectory: true),
+                repairFiles: repairFiles
             ) {
                 if Task.isCancelled { break }
                 await self?.handleModelDownloadEvent(event, request: request)

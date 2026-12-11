@@ -190,9 +190,11 @@ final class ModelPackIntegrityTests: XCTestCase {
         XCTAssertFalse(sizeReport.isValid)
         XCTAssertTrue(sizeReport.issues.contains { $0.kind == .sizeMismatch && $0.file == "model-00001-of-00002.safetensors" })
 
-        // Now test dangling `.incomplete` file and `.mtplx-transfer.json` on a healthy pack.
+        // Now test dangling `.incomplete` file (missing final shard) and
+        // `.mtplx-transfer.json` on a pack.
         let pack2 = temporaryDirectory().appendingPathComponent("Example--IncompleteMarker", isDirectory: true)
-        _ = try makeHealthyShardedPack(at: pack2)
+        let (_, pack2Shard2) = try makeHealthyShardedPack(at: pack2)
+        try FileManager.default.removeItem(at: pack2Shard2)
         try Data(count: 64).write(to: pack2.appendingPathComponent("model-00002-of-00002.safetensors.incomplete"))
         try Data("{}".utf8).write(to: pack2.appendingPathComponent(".mtplx-transfer.json"))
 
@@ -201,6 +203,66 @@ final class ModelPackIntegrityTests: XCTestCase {
         XCTAssertFalse(partialReport.isValid)
         XCTAssertTrue(partialReport.issues.contains { $0.kind == .incompleteTransfer && $0.file == ".mtplx-transfer.json" })
         XCTAssertTrue(partialReport.issues.contains { $0.kind == .incompleteTransfer && $0.file == "model-00002-of-00002.safetensors.incomplete" })
+    }
+
+    func testStaleIncompleteSiblingNextToCompleteFinalFileIsValid() throws {
+        // (a) Valid complete `model.safetensors` + leftover `model.safetensors.incomplete` -> VALID.
+        let singlePack = temporaryDirectory().appendingPathComponent("Example--StalePartial", isDirectory: true)
+        try FileManager.default.createDirectory(at: singlePack, withIntermediateDirectories: true)
+        try Data(#"{"model_type":"qwen3_5"}"#.utf8).write(to: singlePack.appendingPathComponent("config.json"))
+        try Data(#"{"version":"1.0"}"#.utf8).write(to: singlePack.appendingPathComponent("tokenizer.json"))
+        let validWeights = try makeSafetensorsData(tensors: [
+            ("model.embed_tokens.weight", "BF16", [2, 2], 8),
+        ])
+        let finalWeightsURL = singlePack.appendingPathComponent("model.safetensors")
+        let partialWeightsURL = singlePack.appendingPathComponent("model.safetensors.incomplete")
+        try validWeights.write(to: finalWeightsURL)
+        try Data(repeating: 0x01, count: 16).write(to: partialWeightsURL)
+
+        XCTAssertTrue(MTPLXModelOption.incompleteTopLevelFiles(at: singlePack).isEmpty)
+        XCTAssertTrue(MTPLXModelOption.hasCompleteModelDirectory(at: singlePack))
+        XCTAssertTrue(MTPLXModelOption.hasCompleteInstall(at: singlePack.path))
+        let validReport = MTPLXModelOption.verifyPackIntegrity(at: singlePack.path)
+        XCTAssertTrue(validReport.isValid, "Expected stale .incomplete sibling to pass, got: \(validReport.issues)")
+
+        // Truncated/corrupt final shard with stale `.incomplete` sibling must still fail integrity.
+        let truncatedPack = temporaryDirectory().appendingPathComponent("Example--CorruptFinalWithPartial", isDirectory: true)
+        try FileManager.default.createDirectory(at: truncatedPack, withIntermediateDirectories: true)
+        try Data(#"{"model_type":"qwen3_5"}"#.utf8).write(to: truncatedPack.appendingPathComponent("config.json"))
+        try Data(#"{"version":"1.0"}"#.utf8).write(to: truncatedPack.appendingPathComponent("tokenizer.json"))
+        let truncatedWeights = try makeSafetensorsData(
+            tensors: [("model.embed_tokens.weight", "BF16", [4, 8], 64)],
+            truncatePayloadBy: 48
+        )
+        try truncatedWeights.write(to: truncatedPack.appendingPathComponent("model.safetensors"))
+        try Data(repeating: 0x01, count: 16).write(to: truncatedPack.appendingPathComponent("model.safetensors.incomplete"))
+        let truncatedReport = MTPLXModelOption.verifyPackIntegrity(at: truncatedPack.path)
+        XCTAssertFalse(truncatedReport.isValid)
+        XCTAssertTrue(truncatedReport.issues.contains { $0.kind == .corruptSafetensors && $0.file == "model.safetensors" })
+
+        // (b) Missing `model.safetensors` (or 0-byte final) + `model.safetensors.incomplete` -> INVALID.
+        try FileManager.default.removeItem(at: finalWeightsURL)
+        XCTAssertEqual(MTPLXModelOption.incompleteTopLevelFiles(at: singlePack), ["model.safetensors.incomplete"])
+        XCTAssertFalse(MTPLXModelOption.hasCompleteModelDirectory(at: singlePack))
+        XCTAssertFalse(MTPLXModelOption.hasCompleteInstall(at: singlePack.path))
+        let missingFinalReport = MTPLXModelOption.verifyPackIntegrity(at: singlePack.path)
+        XCTAssertFalse(missingFinalReport.isValid)
+        XCTAssertTrue(missingFinalReport.issues.contains { $0.kind == .incompleteTransfer && $0.file == "model.safetensors.incomplete" })
+
+        try Data().write(to: finalWeightsURL)
+        XCTAssertEqual(MTPLXModelOption.incompleteTopLevelFiles(at: singlePack), ["model.safetensors.incomplete"])
+        XCTAssertFalse(MTPLXModelOption.hasCompleteModelDirectory(at: singlePack))
+        XCTAssertFalse(MTPLXModelOption.hasCompleteInstall(at: singlePack.path))
+        XCTAssertFalse(MTPLXModelOption.verifyPackIntegrity(at: singlePack.path).isValid)
+
+        // (c) `.mtplx-transfer.json` present alongside valid final weights -> INVALID.
+        try validWeights.write(to: finalWeightsURL)
+        try Data("{}".utf8).write(to: singlePack.appendingPathComponent(".mtplx-transfer.json"))
+        XCTAssertFalse(MTPLXModelOption.hasCompleteModelDirectory(at: singlePack))
+        XCTAssertFalse(MTPLXModelOption.hasCompleteInstall(at: singlePack.path))
+        let transferReport = MTPLXModelOption.verifyPackIntegrity(at: singlePack.path)
+        XCTAssertFalse(transferReport.isValid)
+        XCTAssertTrue(transferReport.issues.contains { $0.kind == .incompleteTransfer && $0.file == ".mtplx-transfer.json" })
     }
 
     func testDetectsCorruptConfigAndRuntimeJSON() throws {
@@ -360,5 +422,384 @@ final class ModelPackIntegrityTests: XCTestCase {
         let failure = try XCTUnwrap(store.modelPackTransfer?.failure)
         XCTAssertTrue(failure.contains("integrity verification"), failure)
         XCTAssertNil(store.modelPackUpdateNeedsRestart)
+    }
+
+    func testRepairableRelativeFilesDeduplicatesSortsAndExcludesMetaMarkers() {
+        let report = ModelPackIntegrityReport(
+            directory: "/tmp/pack",
+            issues: [
+                ModelPackIntegrityIssue(kind: .incompleteTransfer, file: ".mtplx-transfer.json", detail: "active"),
+                ModelPackIntegrityIssue(kind: .incompleteTransfer, file: "model-00002-of-00005.safetensors.incomplete", detail: "partial"),
+                ModelPackIntegrityIssue(kind: .corruptJSON, file: ".mtplx-source.json", detail: "bad marker"),
+                ModelPackIntegrityIssue(kind: .corruptSafetensors, file: "model-00002-of-00005.safetensors", detail: "bad header"),
+                ModelPackIntegrityIssue(kind: .sizeMismatch, file: "./model-00002-of-00005.safetensors", detail: "duplicate"),
+                ModelPackIntegrityIssue(kind: .corruptJSON, file: "config.json", detail: "bad json"),
+                ModelPackIntegrityIssue(kind: .missingFile, file: "mtp.safetensors", detail: "missing"),
+                ModelPackIntegrityIssue(kind: .emptyFile, file: "model-00001-of-00005.safetensors", detail: "empty"),
+                ModelPackIntegrityIssue(kind: .corruptDrafter, file: "block_drafter/model.safetensors", detail: "drafter"),
+                ModelPackIntegrityIssue(kind: .repoMismatch, file: ".mtplx-source.json", detail: "mismatch"),
+                ModelPackIntegrityIssue(kind: .identityMismatch, file: "mtplx-pack.json", detail: "wrong pack"),
+                ModelPackIntegrityIssue(kind: .missingFile, file: "../escape.safetensors", detail: "invalid"),
+            ]
+        )
+        XCTAssertEqual(
+            report.repairableRelativeFiles,
+            [
+                "config.json",
+                "model-00001-of-00005.safetensors",
+                "model-00002-of-00005.safetensors",
+                "mtp.safetensors",
+            ]
+        )
+    }
+
+    func testStreamArgumentsEmitsRepairFileFlagsOnPullAndUpdate() {
+        let pullArgs = ModelDownloader.streamArguments(
+            repo: "owner/pack",
+            update: false,
+            cacheRoot: URL(fileURLWithPath: "/models"),
+            repairFiles: ["model-00002.safetensors", "config.json", "model-00002.safetensors", ".mtplx-transfer.json"]
+        )
+        XCTAssertEqual(
+            pullArgs,
+            [
+                "pull", "owner/pack", "--progress-json",
+                "--cache-dir", "/models",
+                "--repair-file", "config.json",
+                "--repair-file", "model-00002.safetensors",
+            ]
+        )
+
+        let updateArgs = ModelDownloader.streamArguments(
+            repo: "owner/pack",
+            update: true,
+            destinationPath: "/models/owner--pack",
+            cacheRoot: URL(fileURLWithPath: "/models"),
+            repairFiles: ["model-00001-of-00005.safetensors"]
+        )
+        XCTAssertEqual(
+            updateArgs,
+            [
+                "models", "--update", "owner/pack", "--progress-json",
+                "--installed-path", "/models/owner--pack",
+                "--cache-dir", "/models",
+                "--repair-file", "model-00001-of-00005.safetensors",
+            ]
+        )
+    }
+
+    @MainActor
+    func testOnboardingRetryForwardsRepairableRelativeFilesAndClearsOnSuccessOrSwitch() async throws {
+        let root = temporaryDirectory()
+        let modelsRoot = root.appendingPathComponent("models", isDirectory: true)
+        let pack = modelsRoot.appendingPathComponent("Example--OnboardingRepair", isDirectory: true)
+        let (_, shard2) = try makeHealthyShardedPack(at: pack, repoID: "Example/OnboardingRepair")
+        let validShard2Data = try Data(contentsOf: shard2)
+        // Corrupt shard 2 with the exact same byte count so naive size/revision reuse would miss it.
+        let sameSizeCorrupt = Data(repeating: 0x58, count: validShard2Data.count)
+        try sameSizeCorrupt.write(to: shard2)
+
+        let validCopy = root.appendingPathComponent("valid-shard2.safetensors")
+        try validShard2Data.write(to: validCopy)
+        let argvLog = root.appendingPathComponent("argv.log")
+        let cli = root.appendingPathComponent("fake-mtplx")
+        try """
+        #!/bin/sh
+        printf '%s\\n' "$*" >> '\(argvLog.path)'
+        /bin/cp '\(validCopy.path)' '\(shard2.path)'
+        echo '{"event":"complete","size_bytes":100,"total_bytes":100}'
+        exit 0
+        """.write(to: cli, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+
+        let downloader = ModelDownloader(
+            processEnvironment: ["HOME": root.path, "PATH": "/usr/bin:/bin"],
+            modelCacheRoot: modelsRoot,
+            executableOverride: cli
+        )
+        let orchestrator = OnboardingOrchestrator(
+            modelDownloader: downloader,
+            modelLibrary: ModelLibrary(primaryDirectory: modelsRoot.path),
+            initialState: OnboardingFeatureState(
+                step: .download,
+                pick: .other(hfRepo: "Example/OnboardingRepair")
+            )
+        )
+
+        // First completion fails verification and retains the failed relative file path.
+        orchestrator.handleDownloadEvent(.complete(bytesOnDisk: 100, path: pack.path))
+        XCTAssertEqual(orchestrator.state.step, .download)
+        XCTAssertEqual(orchestrator.pendingRepairFiles, ["model-00002-of-00002.safetensors"])
+
+        // Retry forwards `--repair-file model-00002-of-00002.safetensors` to `mtplx pull`.
+        orchestrator.startDownload()
+        let deadline = Date().addingTimeInterval(5)
+        while orchestrator.isDownloading && Date() < deadline {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        let logged = try String(contentsOf: argvLog, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertTrue(logged.contains("pull Example/OnboardingRepair"), logged)
+        XCTAssertTrue(logged.contains("--repair-file model-00002-of-00002.safetensors"), logged)
+        XCTAssertEqual(orchestrator.state.step, .tune)
+        XCTAssertNil(orchestrator.lastIntegrityReport)
+        XCTAssertTrue(orchestrator.pendingRepairFiles.isEmpty)
+
+        // Switching models clears any pending repair list.
+        try sameSizeCorrupt.write(to: shard2)
+        orchestrator.handleDownloadEvent(.complete(bytesOnDisk: 100, path: pack.path))
+        XCTAssertEqual(orchestrator.pendingRepairFiles, ["model-00002-of-00002.safetensors"])
+        orchestrator.select(.other(hfRepo: "Example/OtherModel"))
+        XCTAssertNil(orchestrator.lastIntegrityReport)
+        XCTAssertTrue(orchestrator.pendingRepairFiles.isEmpty)
+    }
+
+    @MainActor
+    func testStoreRepairInvokesTargetedRepairWhenLocalIntegrityFailedDespiteCurrentRevision() async throws {
+        let root = temporaryDirectory()
+        let pack = root.appendingPathComponent("Example--CurrentCorrupt", isDirectory: true)
+        let (_, shard2) = try makeHealthyShardedPack(at: pack, repoID: "Example/CurrentCorrupt")
+        let validShard2Data = try Data(contentsOf: shard2)
+        try Data(repeating: 0x59, count: validShard2Data.count).write(to: shard2)
+
+        let localReport = MTPLXModelOption.verifyPackIntegrity(
+            at: pack.path,
+            expectedRepoID: "Example/CurrentCorrupt",
+            verifySafetensorsHeaders: true
+        )
+        XCTAssertFalse(localReport.isValid)
+        XCTAssertEqual(localReport.repairableRelativeFiles, ["model-00002-of-00002.safetensors"])
+
+        let validCopy = root.appendingPathComponent("valid-shard2.safetensors")
+        try validShard2Data.write(to: validCopy)
+        let argvLog = root.appendingPathComponent("argv.log")
+        let cli = root.appendingPathComponent("fake-mtplx")
+        try """
+        #!/bin/sh
+        printf '%s\\n' "$*" >> '\(argvLog.path)'
+        /bin/cp '\(validCopy.path)' '\(shard2.path)'
+        echo '{"event":"complete","size_bytes":100,"total_bytes":100}'
+        exit 0
+        """.write(to: cli, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+
+        let row = ModelUpdateInfo(
+            repoID: "Example/CurrentCorrupt",
+            path: pack.path,
+            state: "current",
+            localRevision: "abc123",
+            remoteRevision: "abc123",
+            isPrimary: true
+        )
+        let downloader = ModelDownloader(
+            processEnvironment: ["HOME": root.path, "PATH": "/usr/bin:/bin"],
+            modelCacheRoot: root,
+            executableOverride: cli
+        )
+        let store = MTPLXBackendStore(
+            configuration: MTPLXAppConfiguration(model: pack.path),
+            settingsStore: MTPLXSettingsStore(settingsURL: root.appendingPathComponent("settings.json")),
+            modelDownloader: downloader,
+            modelUpdateChecker: { [row] }
+        )
+        await store.refreshModelUpdates(force: true)
+        store.setPackIntegrityReport(localReport, forPath: pack.path)
+
+        XCTAssertTrue(store.isPackRepairNeeded(row))
+        XCTAssertEqual(store.repairableModelPacks, [row])
+
+        store.updateModelPack(row)
+        XCTAssertEqual(store.modelPackTransfer, ModelPackTransfer(packID: row.id, kind: .repair))
+        let deadline = Date().addingTimeInterval(5)
+        while store.modelPackUpdatingRepoID != nil && Date() < deadline {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        let logged = try String(contentsOf: argvLog, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(
+            logged,
+            "models --update Example/CurrentCorrupt --progress-json --installed-path \(pack.path) --cache-dir \(root.path) --repair-file model-00002-of-00002.safetensors"
+        )
+        XCTAssertNil(store.modelPackTransfer)
+        let canonical = ModelLibrary.canonicalURL(for: pack.path).path
+        XCTAssertNil(store.packIntegrityReports[canonical])
+    }
+
+    func testBlockDrafterVerificationValidMissingConfigAndCorruptHeader() throws {
+        // (a) Valid `block_drafter/` passes both verifyOptionalDrafter and verifyPackIntegrity.
+        let pack = temporaryDirectory().appendingPathComponent("Youssofal--Qwen4-35B-A3B-MTPLX-Optimized-Speed", isDirectory: true)
+        _ = try makeHealthyShardedPack(at: pack, repoID: "Example/Qwen4-BlockDrafter", includeDrafter: false)
+        let blockDrafterDir = pack.appendingPathComponent("block_drafter", isDirectory: true)
+        try FileManager.default.createDirectory(at: blockDrafterDir, withIntermediateDirectories: true)
+        let configURL = blockDrafterDir.appendingPathComponent("config.json")
+        let weightsURL = blockDrafterDir.appendingPathComponent("model.safetensors")
+        let validWeights = try makeSafetensorsData(tensors: [("draft.weight", "BF16", [2, 2], 8)])
+        try Data(#"{"model_type":"dflash2"}"#.utf8).write(to: configURL)
+        try validWeights.write(to: weightsURL)
+
+        let directValid = MTPLXModelOption.verifyOptionalDrafter(at: blockDrafterDir.path)
+        XCTAssertTrue(directValid.isValid, "Expected valid block_drafter, got: \(directValid.issues)")
+        let packValid = MTPLXModelOption.verifyPackIntegrity(at: pack.path, expectedRepoID: "Example/Qwen4-BlockDrafter")
+        XCTAssertTrue(packValid.isValid, "Expected pack with valid block_drafter to pass, got: \(packValid.issues)")
+        XCTAssertTrue(packValid.checkedOptionalDrafter)
+        XCTAssertEqual(packValid.checkedWeightShards, 3)
+
+        // (b) `block_drafter/` missing `config.json` fails even with valid weights.
+        try FileManager.default.removeItem(at: configURL)
+        let directMissingConfig = MTPLXModelOption.verifyOptionalDrafter(at: blockDrafterDir.path)
+        XCTAssertFalse(directMissingConfig.isValid)
+        XCTAssertTrue(directMissingConfig.issues.contains { $0.kind == .corruptDrafter && $0.file == "config.json" })
+        let packMissingConfig = MTPLXModelOption.verifyPackIntegrity(at: pack.path, expectedRepoID: "Example/Qwen4-BlockDrafter")
+        XCTAssertFalse(packMissingConfig.isValid)
+        XCTAssertTrue(packMissingConfig.issues.contains { $0.kind == .corruptDrafter && $0.file == "block_drafter/config.json" })
+
+        // (d) Corrupt weight header in `block_drafter/` fails offline pack verification and localBrokenInstallReport.
+        try Data(#"{"model_type":"dflash2"}"#.utf8).write(to: configURL)
+        try Data("<html>corrupt-block-drafter</html>".utf8).write(to: weightsURL)
+        let packCorrupt = MTPLXModelOption.verifyPackIntegrity(at: pack.path, expectedRepoID: "Example/Qwen4-BlockDrafter")
+        XCTAssertFalse(packCorrupt.isValid)
+        XCTAssertTrue(packCorrupt.issues.contains { $0.kind == .corruptDrafter && $0.file == "block_drafter/model.safetensors" })
+
+        let option = MTPLXModelOption(
+            id: "test-qwen4-block-drafter",
+            displayName: "Test Qwen4",
+            shortName: "Qwen4",
+            detail: "Test pack",
+            hfModelID: "Example/Qwen4-BlockDrafter",
+            localCandidates: [pack.path],
+            sizeBytes: 1_000,
+            peakMemoryGiB: 1
+        )
+        let brokenReport = option.localBrokenInstallReport(in: ModelLibrary(primaryDirectory: pack.deletingLastPathComponent().path))
+        XCTAssertNotNil(brokenReport)
+        XCTAssertTrue(brokenReport?.issues.contains { $0.kind == .corruptDrafter && $0.file == "block_drafter/model.safetensors" } ?? false)
+    }
+
+    @MainActor
+    func testBackendStoreDrafterInstallVerifiesResolvedBlockDrafterTargetAndRejectsMissingOrCorrupt() async throws {
+        let root = temporaryDirectory()
+        let pack = root.appendingPathComponent("Youssofal--Qwen4-35B-A3B-MTPLX-Optimized-Speed", isDirectory: true)
+        _ = try makeHealthyShardedPack(at: pack, repoID: "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed")
+        let blockDrafterDir = pack.appendingPathComponent("block_drafter", isDirectory: true)
+
+        let makeRow: @Sendable (Bool) -> ModelUpdateInfo = { installed in
+            ModelUpdateInfo(
+                repoID: "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed",
+                path: pack.path,
+                state: "current",
+                isPrimary: true,
+                optionalDrafter: OptionalDrafterInfo(
+                    available: true,
+                    installed: installed,
+                    kind: "block_drafter",
+                    repoID: "RadixArk/Qwen4-35B-A3B-Dflash2",
+                    approxBytes: 790_333_844,
+                    targetSubdir: "block_drafter",
+                    targetPath: blockDrafterDir.path,
+                    defaultInLossless: true
+                )
+            )
+        }
+
+        func runInstall(cliBody: String, name: String) async throws -> MTPLXBackendStore {
+            let script = root.appendingPathComponent("fake-mtplx-\(name)")
+            try """
+            #!/bin/sh
+            \(cliBody)
+            echo '{"event":"complete","size_bytes":20,"total_bytes":20}'
+            exit 0
+            """.write(to: script, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+            let row = makeRow(false)
+            let downloader = ModelDownloader(
+                processEnvironment: ["HOME": root.path, "PATH": "/usr/bin:/bin"],
+                modelCacheRoot: root,
+                executableOverride: script
+            )
+            let store = MTPLXBackendStore(
+                configuration: MTPLXAppConfiguration(model: pack.path),
+                settingsStore: MTPLXSettingsStore(settingsURL: root.appendingPathComponent("settings-\(name).json")),
+                modelDownloader: downloader,
+                modelUpdateChecker: { [row] }
+            )
+            await store.refreshModelUpdates(force: true)
+            store.installFasterDrafter(for: row)
+            let deadline = Date().addingTimeInterval(5)
+            while store.modelPackUpdatingRepoID != nil && Date() < deadline {
+                try await Task.sleep(nanoseconds: 25_000_000)
+            }
+            return store
+        }
+
+        // (c) Missing `block_drafter/` after `.completed` must FAIL and leave `installed == false`.
+        let missingStore = try await runInstall(cliBody: "", name: "missing")
+        XCTAssertEqual(missingStore.modelUpdates.first?.optionalDrafter?.installed, false)
+        let missingFailure = try XCTUnwrap(missingStore.modelPackTransfer?.failure)
+        XCTAssertTrue(missingFailure.contains("drafter folder is missing"), missingFailure)
+
+        // (d) Corrupt weight header in `block_drafter/` (with no `drafter/` dir) must FAIL.
+        let corruptStore = try await runInstall(
+            cliBody: """
+            /bin/mkdir -p '\(blockDrafterDir.path)'
+            printf '{"model_type":"dflash2"}' > '\(blockDrafterDir.path)/config.json'
+            printf '<html>corrupt</html>' > '\(blockDrafterDir.path)/model.safetensors'
+            """,
+            name: "corrupt"
+        )
+        XCTAssertEqual(corruptStore.modelUpdates.first?.optionalDrafter?.installed, false)
+        let corruptFailure = try XCTUnwrap(corruptStore.modelPackTransfer?.failure)
+        XCTAssertTrue(corruptFailure.contains("model.safetensors"), corruptFailure)
+
+        // (b) Missing `config.json` in `block_drafter/` must FAIL.
+        try? FileManager.default.removeItem(at: blockDrafterDir)
+        let validWeights = try makeSafetensorsData(tensors: [("draft.weight", "BF16", [2, 2], 8)])
+        let validWeightsCopy = root.appendingPathComponent("valid-drafter.safetensors")
+        try validWeights.write(to: validWeightsCopy)
+        let missingConfigStore = try await runInstall(
+            cliBody: """
+            /bin/mkdir -p '\(blockDrafterDir.path)'
+            /bin/cp '\(validWeightsCopy.path)' '\(blockDrafterDir.path)/model.safetensors'
+            """,
+            name: "no-config"
+        )
+        XCTAssertEqual(missingConfigStore.modelUpdates.first?.optionalDrafter?.installed, false)
+        let noConfigFailure = try XCTUnwrap(missingConfigStore.modelPackTransfer?.failure)
+        XCTAssertTrue(noConfigFailure.contains("config.json"), noConfigFailure)
+
+        // (a) Valid `block_drafter/` with config.json + valid safetensors succeeds and sets installed == true.
+        try? FileManager.default.removeItem(at: blockDrafterDir)
+        let validScript = root.appendingPathComponent("fake-mtplx-valid")
+        try """
+        #!/bin/sh
+        /bin/mkdir -p '\(blockDrafterDir.path)'
+        printf '{"model_type":"dflash2"}' > '\(blockDrafterDir.path)/config.json'
+        /bin/cp '\(validWeightsCopy.path)' '\(blockDrafterDir.path)/model.safetensors'
+        echo '{"event":"complete","size_bytes":20,"total_bytes":20}'
+        exit 0
+        """.write(to: validScript, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: validScript.path)
+        let validSeed = makeRow(false)
+        let validDownloader = ModelDownloader(
+            processEnvironment: ["HOME": root.path, "PATH": "/usr/bin:/bin"],
+            modelCacheRoot: root,
+            executableOverride: validScript
+        )
+        let validStore = MTPLXBackendStore(
+            configuration: MTPLXAppConfiguration(model: pack.path),
+            settingsStore: MTPLXSettingsStore(settingsURL: root.appendingPathComponent("settings-valid.json")),
+            modelDownloader: validDownloader,
+            modelUpdateChecker: {
+                let exists = FileManager.default.fileExists(atPath: blockDrafterDir.appendingPathComponent("config.json").path)
+                return [makeRow(exists)]
+            }
+        )
+        await validStore.refreshModelUpdates(force: true)
+        validStore.installFasterDrafter(for: validSeed)
+        let deadline = Date().addingTimeInterval(5)
+        while validStore.modelPackUpdatingRepoID != nil && Date() < deadline {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertNil(validStore.modelPackTransfer)
+        XCTAssertEqual(validStore.modelUpdates.first?.optionalDrafter?.installed, true)
     }
 }

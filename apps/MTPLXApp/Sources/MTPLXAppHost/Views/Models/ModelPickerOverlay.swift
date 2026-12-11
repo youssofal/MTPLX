@@ -26,6 +26,7 @@ struct ModelPickerOverlay: View, Equatable {
     /// The delta transfer last started into a pack (an update, a repair or
     /// a drafter install): running, or stopped with the reason.
     let modelPackTransfer: ModelPackTransfer?
+    let packIntegrityReports: [String: ModelPackIntegrityReport]
 
     @EnvironmentObject private var themeStore: ThemeStore
 
@@ -41,7 +42,8 @@ struct ModelPickerOverlay: View, Equatable {
         modelPackUpdatingRepoID: String? = nil,
         modelPackUpdateStatus: String? = nil,
         modelPackUpdateNeedsRestart: ModelUpdateInfo? = nil,
-        modelPackTransfer: ModelPackTransfer? = nil
+        modelPackTransfer: ModelPackTransfer? = nil,
+        packIntegrityReports: [String: ModelPackIntegrityReport] = [:]
     ) {
         self.backend = backend
         self.configuration = configuration
@@ -51,6 +53,7 @@ struct ModelPickerOverlay: View, Equatable {
         self.modelPackUpdateStatus = modelPackUpdateStatus
         self.modelPackUpdateNeedsRestart = modelPackUpdateNeedsRestart
         self.modelPackTransfer = modelPackTransfer
+        self.packIntegrityReports = packIntegrityReports
         _presented = presented
         presentedValue = presented.wrappedValue
     }
@@ -64,6 +67,7 @@ struct ModelPickerOverlay: View, Equatable {
             && lhs.modelPackUpdateStatus == rhs.modelPackUpdateStatus
             && lhs.modelPackUpdateNeedsRestart == rhs.modelPackUpdateNeedsRestart
             && lhs.modelPackTransfer == rhs.modelPackTransfer
+            && lhs.packIntegrityReports == rhs.packIntegrityReports
     }
 
     @State private var borderProgress: CGFloat = 0
@@ -145,6 +149,10 @@ struct ModelPickerOverlay: View, Equatable {
             // A closed menu rescans when it next opens.
             guard presented else { return }
             preparePickerRows()
+        }
+        .onChange(of: modelPackUpdatingRepoID) { previous, current in
+            guard presented, previous != nil, current == nil else { return }
+            preparePickerRows(force: true)
         }
         .onChange(of: presented) { _, isOn in
             if isOn {
@@ -540,11 +548,25 @@ struct ModelPickerOverlay: View, Equatable {
         }
     }
 
-    /// Packs in the writable folder with something to fetch: a repair (a
-    /// required file is missing) ahead of an update (a newer revision).
+    private func localPackReport(for check: ModelUpdateInfo) -> ModelPackIntegrityReport? {
+        guard let path = check.path else { return nil }
+        let canonical = ModelLibrary.canonicalURL(for: path).path
+        guard let report = packIntegrityReports[canonical], !report.isValid else { return nil }
+        return report.issues.contains { $0.kind != .corruptDrafter } ? report : nil
+    }
+
+    private func isRepairNeeded(_ check: ModelUpdateInfo) -> Bool {
+        check.isRepairNeeded || localPackReport(for: check) != nil
+    }
+
+    /// Packs in the writable folder with something to fetch: a repair (missing
+    /// or structurally corrupt files) ahead of an update (a newer revision).
     private var actionablePackChecks: [ModelUpdateInfo] {
-        let actionable = modelUpdates.filter { ($0.isUpdateAvailable || $0.isRepairNeeded) && $0.canUpdateInPlace }
-        return actionable.filter(\.isRepairNeeded) + actionable.filter(\.isUpdateAvailable)
+        let actionable = modelUpdates.filter {
+            ($0.isUpdateAvailable || isRepairNeeded($0)) && $0.canUpdateInPlace
+        }
+        return actionable.filter { isRepairNeeded($0) }
+            + actionable.filter { !isRepairNeeded($0) && $0.isUpdateAvailable }
     }
 
     private func updateSizeText(_ update: ModelUpdateInfo) -> String? {
@@ -561,6 +583,9 @@ struct ModelPickerOverlay: View, Equatable {
             return size.map { tr("Files missing: %@ (%@)", check.shortName, $0) }
                 ?? tr("Files missing: %@", check.shortName)
         }
+        if localPackReport(for: check) != nil {
+            return "\(tr("Needs repair")): \(check.shortName)"
+        }
         return size.map { tr("Update available: %@ (%@)", check.shortName, $0) }
             ?? tr("Update available: %@", check.shortName)
     }
@@ -570,6 +595,9 @@ struct ModelPickerOverlay: View, Equatable {
     private func packCheckDetail(_ check: ModelUpdateInfo) -> String? {
         if check.isRepairNeeded {
             return tr("Fetches only the missing files. The rest of the model stays as it is.")
+        }
+        if let report = localPackReport(for: check) {
+            return report.summary
         }
         guard let note = check.note, !note.isEmpty else { return nil }
         return note
@@ -619,8 +647,9 @@ struct ModelPickerOverlay: View, Equatable {
         let running = transfer?.isRunning == true
         // Stop was pressed; the transfer is the running one until it ends.
         let stopping = transfer?.isStopping == true
+        let repairNeeded = isRepairNeeded(check)
         HStack(spacing: 8) {
-            Image(systemName: check.isRepairNeeded ? "wrench.and.screwdriver" : "arrow.down.circle")
+            Image(systemName: repairNeeded ? "wrench.and.screwdriver" : "arrow.down.circle")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(Brand.typeBody)
             VStack(alignment: .leading, spacing: 1) {
@@ -666,7 +695,7 @@ struct ModelPickerOverlay: View, Equatable {
                 .controlSize(.small)
                 .disabled(modelPackUpdatingRepoID != nil)
                 .accessibilityIdentifier(
-                    check.isRepairNeeded
+                    repairNeeded
                         ? "model-picker.repair.\(check.shortName)"
                         : "model-picker.update.\(check.shortName)"
                 )
@@ -676,7 +705,7 @@ struct ModelPickerOverlay: View, Equatable {
 
     private func packCheckActionTitle(_ check: ModelUpdateInfo, failed: Bool) -> String {
         if failed { return tr("Try again") }
-        return check.isRepairNeeded ? tr("Repair files") : tr("Update")
+        return isRepairNeeded(check) ? tr("Repair files") : tr("Update")
     }
 
     // MARK: - Faster drafter
@@ -1430,6 +1459,13 @@ struct ModelPickerOverlay: View, Equatable {
             guard !Task.isCancelled else { return }
             preparedRows = rows
             preparedRowsSignature = signature
+            for row in rows {
+                if let report = row.localIntegrityReport {
+                    backend.setPackIntegrityReport(report, forPath: report.directory)
+                } else if let path = row.installedPath {
+                    backend.setPackIntegrityReport(nil, forPath: path)
+                }
+            }
             guard presented else { return }
             if headerVisible {
                 rowsVisibleCount = rows.count + 1
