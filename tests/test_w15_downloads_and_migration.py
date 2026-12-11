@@ -9,6 +9,7 @@ import errno
 import hashlib
 import json
 import ssl
+import struct
 import sys
 import threading
 from pathlib import Path
@@ -991,7 +992,11 @@ def test_p0_1_optional_drafter_status_and_delta_install_cli(
 
     # Live delta install with transient 503 retry downloads ONLY drafter files!
     d_cfg = json.dumps(_dflash2_config_dict()).encode("utf-8")
-    d_wt = b"dflash2-shard-payload"
+    _d_payload = b"dflash2-shard-payload"
+    _d_hdr = json.dumps(
+        {"w": {"dtype": "U8", "shape": [len(_d_payload)], "data_offsets": [0, len(_d_payload)]}}
+    ).encode("utf-8")
+    d_wt = struct.pack("<Q", len(_d_hdr)) + _d_hdr + _d_payload
     d_meta = {
         "config.json": {"size": len(d_cfg), "blob_id": "dc", "sha256": hashlib.sha256(d_cfg).hexdigest()},
         "model.safetensors": {"size": len(d_wt), "blob_id": "dw", "sha256": hashlib.sha256(d_wt).hexdigest()},

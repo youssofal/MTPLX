@@ -34,17 +34,22 @@ from typing import Any, Iterable, Sequence
 from mtplx.hf_loader import (
     SOURCE_MARKER_FILE,
     TRANSFER_MARKER_FILE,
+    PullTransferError,
     RepoFile,
     _acquire_staging_dir,
     _atomic_swap_directory,
     _directory_has_resumable_partials,
     _directory_update_lock,
     _hardlink_or_copy_file,
+    _optional_drafter_dir_has_unfinished_transfer,
+    _optional_drafter_dir_has_valid_weights,
+    _optional_drafter_dir_is_valid,
     _query_repo_snapshot,
     _read_json_dict,
     _recover_interrupted_directory_swap,
     _repo_files_from_snapshot,
     _safe_destination_for_repo_file,
+    _validate_repair_files_published,
     _verify_staged_manifest_files,
     _write_source_marker,
     cached_model_is_complete,
@@ -219,34 +224,7 @@ def _detect_optional_drafter_family(
 
 
 def _dir_has_nonzero_safetensors(directory: Path) -> bool:
-    if not directory.is_dir():
-        return False
-    index_path = directory / "model.safetensors.index.json"
-    if index_path.is_file():
-        data = _read_json_dict(index_path)
-        weight_map = data.get("weight_map") if isinstance(data, dict) else None
-        if not isinstance(weight_map, dict) or not weight_map:
-            return False
-        shards = {
-            name for name in weight_map.values() if isinstance(name, str) and name.strip()
-        }
-        if not shards:
-            return False
-        for name in shards:
-            shard = directory / name
-            try:
-                if not (shard.is_file() and shard.stat().st_size > 0):
-                    return False
-            except OSError:
-                return False
-        return True
-    try:
-        for candidate in directory.glob("*.safetensors"):
-            if candidate.is_file() and candidate.stat().st_size > 0:
-                return True
-    except OSError:
-        return False
-    return False
+    return _optional_drafter_dir_has_valid_weights(directory)
 
 
 def optional_drafter_status(
@@ -300,21 +278,69 @@ def optional_drafter_status(
     )
 
     subdir_path = root / target_subdir
-    has_config = (subdir_path / "config.json").is_file()
-    has_weights = _dir_has_nonzero_safetensors(subdir_path)
-    config_only = bool(has_config and not has_weights)
-    in_dir_installed = bool(has_config and has_weights)
+    has_valid_config = _read_json_dict(subdir_path / "config.json") is not None
+    has_valid_weights = _optional_drafter_dir_has_valid_weights(subdir_path)
+    has_unfinished_transfer = _optional_drafter_dir_has_unfinished_transfer(subdir_path)
+    source_marker_path = subdir_path / SOURCE_MARKER_FILE
+    source_marker_corrupt = bool(
+        (source_marker_path.exists() or source_marker_path.is_symlink())
+        and _read_json_dict(source_marker_path) is None
+    )
+    in_dir_installed = bool(
+        has_valid_config
+        and has_valid_weights
+        and not has_unfinished_transfer
+        and not source_marker_corrupt
+    )
+    has_any_weight_entry = False
+    if subdir_path.is_dir():
+        try:
+            index_entry = subdir_path / "model.safetensors.index.json"
+            has_any_weight_entry = (
+                index_entry.exists()
+                or index_entry.is_symlink()
+                or any(
+                    not p.name.startswith("._")
+                    for p in subdir_path.glob("*.safetensors")
+                )
+            )
+        except OSError:
+            has_any_weight_entry = True
+    config_only = bool(
+        has_valid_config
+        and not has_any_weight_entry
+        and not has_unfinished_transfer
+        and not source_marker_corrupt
+    )
+    config_entry = subdir_path / "config.json"
+    in_dir_corrupt = bool(
+        subdir_path.is_dir()
+        and not in_dir_installed
+        and not config_only
+        and (
+            config_entry.exists()
+            or config_entry.is_symlink()
+            or has_any_weight_entry
+            or has_unfinished_transfer
+            or source_marker_corrupt
+        )
+    )
     hf_cache_path: Path | None = None
-    if not in_dir_installed and check_hf_cache and kind in {"dflash2", "block_drafter"} and drafter_repo:
+    if (
+        not in_dir_installed
+        and not in_dir_corrupt
+        and check_hf_cache
+        and kind in {"dflash2", "block_drafter"}
+        and drafter_repo
+    ):
         if kind == "dflash2":
             try:
                 from mtplx.models.inkling.dflash2.config import (
-                    dflash2_dir_has_weights,
                     resolve_hf_cache_snapshot,
                 )
 
                 snap = resolve_hf_cache_snapshot(repo_id=drafter_repo)
-                if snap is not None and dflash2_dir_has_weights(snap):
+                if snap is not None and _optional_drafter_dir_is_valid(snap):
                     hf_cache_path = snap
             except Exception:
                 hf_cache_path = None
@@ -325,7 +351,7 @@ def optional_drafter_status(
                 )
 
                 snap = resolve_hf_cache_block_drafter_snapshot(repo_id=drafter_repo)
-                if snap is not None and _dir_has_nonzero_safetensors(snap):
+                if snap is not None and _optional_drafter_dir_is_valid(snap):
                     hf_cache_path = snap
             except Exception:
                 hf_cache_path = None
@@ -953,6 +979,20 @@ def update_cached_model(
         else {}
     )
     remote_sha, remote_files = _query_repo_snapshot(repo_id, revision=target_revision)
+    if normalized_repairs:
+        if not remote_files:
+            raise PullTransferError(
+                f"{repo_id}: cannot verify --repair-file target(s) "
+                f"({', '.join(normalized_repairs)}): remote revision file listing is unavailable",
+                phase="metadata",
+                file=normalized_repairs[0],
+            )
+        _validate_repair_files_published(
+            normalized_repairs,
+            remote_files.keys(),
+            repo_id=repo_id,
+            revision=target_revision or remote_sha,
+        )
     changed_set: set[str] = set(repair_set)
     if remote_files:
         for name in remote_files:

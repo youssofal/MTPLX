@@ -34,6 +34,9 @@ on the receipts that predicted every one of those symptoms:
                       generation when judging a recorded SSE-only report; a
                       forced-choice round must stay warm across the tool_choice
                       flip
+  tool_call_emitted   both tool_call_auto and tool_call_forced must emit a
+                      tool call and complete their matching tool_result_*
+                      follow-up turn (no prose-only pass)
   decode_floor        decode tok/s on warm turns with >= 64 output tokens
                       must stay >= --min-decode-fraction (0.8) of the cold
                       first turn's decode, and >= --min-decode-tok-s if given
@@ -444,8 +447,36 @@ def judge(report: dict[str, Any], args: argparse.Namespace) -> list[dict[str, An
         ttft = float(turn.get("ttft_s") or 0.0)
         if new <= args.small_suffix_tokens and ttft > args.max_warm_ttft_s:
             failures.append({"gate": "warm_ttft", "turn": turn["kind"], "ttft_s": ttft, "new_prefill_tokens": new})
+    report_is_live = bool(report.get("live_gate"))
+    for label in ("auto", "forced"):
+        call_kind = f"tool_call_{label}"
+        result_kind = f"tool_result_{label}"
+        call_turn = next((t for t in turns if t.get("kind") == call_kind), None)
+        result_turn = next((t for t in turns if t.get("kind") == result_kind), None)
+        if call_turn is None:
+            if report_is_live:
+                failures.append({
+                    "gate": "tool_call_emitted",
+                    "turn": call_kind,
+                    "reason": "missing_tool_call_turn",
+                })
+            continue
+        if call_turn.get("tool_call_emitted") is not True:
+            failures.append({
+                "gate": "tool_call_emitted",
+                "turn": call_kind,
+                "tool_call_emitted": bool(call_turn.get("tool_call_emitted")),
+                "reason": "no_tool_call_emitted",
+            })
+        elif result_turn is None:
+            failures.append({
+                "gate": "tool_call_emitted",
+                "turn": call_kind,
+                "expected_followup": result_kind,
+                "reason": "missing_tool_result_turn",
+            })
     tool_turn = next((t for t in turns if t["kind"] == "tool_call_auto"), None)
-    if tool_turn is not None and tool_turn.get("tool_call_emitted"):
+    if tool_turn is not None and tool_turn.get("tool_call_emitted") is True:
         live_gate = bool(
             report.get("live_gate")
             or tool_turn.get("final_snapshot_receipt_queried")

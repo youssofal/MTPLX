@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import struct
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -861,16 +862,24 @@ def test_b4_all_three_drafters_pinned_to_apache_revisions_and_plumbed(
     seen_hf: dict[str, Any] = {}
     dest = pack / "block_drafter"
 
+    _fake_hdr = json.dumps(
+        {"w": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]}}
+    ).encode("utf-8")
+    _fake_wt = struct.pack("<Q", len(_fake_hdr)) + _fake_hdr + b"1234"
+
     def fake_query(repo_id, *, revision=None):
         seen_hf["query_revision"] = revision
-        return revision, {"config.json": {"size": 2, "blob_id": "b1"}, "model.safetensors": {"size": 4, "blob_id": "b2"}}
+        return revision, {
+            "config.json": {"size": 2, "blob_id": "b1"},
+            "model.safetensors": {"size": len(_fake_wt), "blob_id": "b2"},
+        }
 
     def fake_dl_snapshot(*, repo_id, revision, destination, **_kw):
         seen_hf["dl_revision"] = revision
         destination.mkdir(parents=True, exist_ok=True)
         (destination / "config.json").write_text("{}", encoding="utf-8")
-        (destination / "model.safetensors").write_bytes(b"1234")
-        return destination, 6
+        (destination / "model.safetensors").write_bytes(_fake_wt)
+        return destination, 2 + len(_fake_wt)
 
     monkeypatch.setattr(hf_loader_mod, "_query_repo_snapshot", fake_query)
     monkeypatch.setattr(hf_loader_mod, "_download_snapshot_with_structured_progress", fake_dl_snapshot)

@@ -888,3 +888,240 @@ def test_cmd_models_update_threads_normalized_repair_files(monkeypatch, capsys):
     payload = json.loads(capsys.readouterr().out)
     assert payload["updated"][0]["repo_id"] == "owner/pack"
 
+
+def test_update_cached_model_rejects_unpublished_repair_file_and_preserves_local_copy(
+    tmp_path, monkeypatch
+):
+    pack = _write_same_size_pack(tmp_path)
+    template = pack / "chat_template.jinja"
+    template_text = "{{ bos_token }}{{ content }}\n"
+    template.write_text(template_text, encoding="utf-8")
+    template_inode = template.stat().st_ino
+    _same_size_remote(monkeypatch)
+    monkeypatch.setattr(
+        model_updates,
+        "pull_model",
+        lambda *_args, **_kwargs: pytest.fail("must not pull unpublished repair file"),
+    )
+
+    with pytest.raises(RuntimeError, match="chat_template.jinja"):
+        update_cached_model(
+            "owner/pack",
+            cache_dir=tmp_path,
+            manifest=_MANIFEST,
+            repair_files=["chat_template.jinja"],
+        )
+
+    assert template.read_text(encoding="utf-8") == template_text
+    assert template.stat().st_ino == template_inode
+
+
+def _valid_minimal_safetensors_bytes(tensor_name: str = "w", payload: bytes = b"ABCD") -> bytes:
+    import struct
+
+    header = json.dumps(
+        {
+            tensor_name: {
+                "dtype": "U8",
+                "shape": [len(payload)],
+                "data_offsets": [0, len(payload)],
+            }
+        }
+    ).encode("utf-8")
+    return struct.pack("<Q", len(header)) + header + payload
+
+
+def _install_fake_drafter_hub(
+    monkeypatch: pytest.MonkeyPatch,
+    files: dict[str, bytes],
+    *,
+    sha: str = "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
+) -> list[str]:
+    import hashlib
+    from types import SimpleNamespace
+
+    import mtplx.hf_loader as hf_loader
+
+    remote_files: dict[str, dict[str, object]] = {}
+    siblings: list[SimpleNamespace] = []
+    for rel, data in files.items():
+        digest = hashlib.sha256(data).hexdigest()
+        blob_id = f"blob-{rel}"
+        remote_files[rel] = {"size": len(data), "blob_id": blob_id, "sha256": digest}
+        siblings.append(
+            SimpleNamespace(
+                rfilename=rel,
+                size=len(data),
+                blob_id=blob_id,
+                lfs={"sha256": digest},
+            )
+        )
+    fetched: list[str] = []
+
+    class _Resp:
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+            self.status_code = 200
+            self.headers = {"Content-Length": str(len(payload))}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def iter_content(self, chunk_size: int = 65536):
+            yield self._payload
+
+    class _Session:
+        def get(self, url: str, *, headers=None, stream=True, timeout=None):
+            for rel, data in files.items():
+                if url.endswith("/" + rel):
+                    fetched.append(rel)
+                    return _Resp(data)
+            raise RuntimeError(f"unexpected URL: {url}")
+
+    class _HfApi:
+        def model_info(self, repo_id, revision=None, files_metadata=False, token=None):
+            return SimpleNamespace(sha=sha, siblings=siblings)
+
+    monkeypatch.setattr(hf_loader, "_query_repo_snapshot", lambda *_a, **_kw: (sha, remote_files))
+    monkeypatch.setattr(
+        hf_loader,
+        "_hub_runtime",
+        lambda: (
+            _HfApi,
+            lambda repo_id, filename, revision=None: f"https://fake.hub/{repo_id}/{revision or sha}/{filename}",
+            lambda: _Session(),
+            lambda token=None: {},
+            lambda _resp: None,
+        ),
+    )
+    monkeypatch.setattr(hf_loader, "_require_download_disk_headroom", lambda *a, **k: None)
+    monkeypatch.setattr(hf_loader, "use_system_trust_store", lambda: None)
+    return fetched
+
+
+def test_corrupt_optional_drafter_reports_not_installed_and_repairs_without_touching_trunk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import hashlib
+    import struct
+
+    from mtplx.commands import public
+    from mtplx.model_updates import install_optional_drafter, optional_drafter_status
+
+    pack = tmp_path / "Youssofal--Qwen4-35B-A3B-MTPLX-Optimized-Quality"
+    pack.mkdir()
+    (pack / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}), encoding="utf-8")
+    trunk_weights = pack / "model.safetensors"
+    trunk_bytes = _valid_minimal_safetensors_bytes("trunk", b"TRUNK-WEIGHTS-KEEP")
+    trunk_weights.write_bytes(trunk_bytes)
+    trunk_inode = trunk_weights.stat().st_ino
+
+    valid_cfg = json.dumps({"architectures": ["DFlash2DraftModel"], "block_size": 16}).encode("utf-8")
+    valid_wt = _valid_minimal_safetensors_bytes("draft.w", b"GOOD-DRAFTER-WEIGHTS")
+    # Also place a healthy HF cache snapshot to confirm a corrupt pack subdir is NOT masked.
+    hf_snap = tmp_path / "hf_snap"
+    hf_snap.mkdir()
+    (hf_snap / "config.json").write_bytes(valid_cfg)
+    (hf_snap / "model.safetensors").write_bytes(valid_wt)
+    monkeypatch.setattr(
+        "mtplx.block_draft.serve_loop.resolve_hf_cache_block_drafter_snapshot",
+        lambda **_kw: hf_snap,
+    )
+
+    drafter_dir = pack / "block_drafter"
+    drafter_dir.mkdir()
+    # Case 1: Malformed block_drafter/config.json with the EXACT same byte length as remote.
+    malformed_cfg = b"{" + (b"!" * (len(valid_cfg) - 1))
+    assert len(malformed_cfg) == len(valid_cfg)
+    (drafter_dir / "config.json").write_bytes(malformed_cfg)
+    (drafter_dir / "model.safetensors").write_bytes(valid_wt)
+    (drafter_dir / SOURCE_MARKER_FILE).write_text(
+        json.dumps(
+            {
+                "repo_id": "RadixArk/Qwen4-35B-A3B-Dflash2",
+                "resolved_sha": "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
+                "files": {
+                    "config.json": {
+                        "size": len(valid_cfg),
+                        "blob_id": "blob-config.json",
+                        "sha256": hashlib.sha256(valid_cfg).hexdigest(),
+                    },
+                    "model.safetensors": {
+                        "size": len(valid_wt),
+                        "blob_id": "blob-model.safetensors",
+                        "sha256": hashlib.sha256(valid_wt).hexdigest(),
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    st_bad_cfg = optional_drafter_status(pack, check_hf_cache=True)
+    assert st_bad_cfg is not None
+    assert st_bad_cfg["installed"] is False
+    assert st_bad_cfg["location"] is None
+
+    dry_bad_cfg = install_optional_drafter(str(pack), manifest=None, dry_run=True)
+    assert dry_bad_cfg["already_installed"] is False
+
+    fetched = _install_fake_drafter_hub(
+        monkeypatch, {"config.json": valid_cfg, "model.safetensors": valid_wt}
+    )
+    res_cfg = install_optional_drafter(str(pack), manifest=None)
+    assert res_cfg["trunk_redownload"] is False
+    assert res_cfg["optional_drafter"]["installed"] is True
+    assert res_cfg["optional_drafter"]["location"] == "pack_subdir"
+    assert (drafter_dir / "config.json").read_bytes() == valid_cfg
+    assert (drafter_dir / "model.safetensors").read_bytes() == valid_wt
+    assert "config.json" in fetched
+    # Healthy drafter weights were reused and trunk weights stayed completely untouched.
+    assert "model.safetensors" not in fetched
+    assert trunk_weights.read_bytes() == trunk_bytes
+    assert trunk_weights.stat().st_ino == trunk_inode
+
+    # Case 2: Corrupt safetensors header (same byte length as remote) with valid config.json.
+    corrupt_wt = struct.pack("<Q", len(valid_wt) * 99) + (b"\x00" * (len(valid_wt) - 8))
+    assert len(corrupt_wt) == len(valid_wt)
+    (drafter_dir / "model.safetensors").write_bytes(corrupt_wt)
+
+    st_bad_wt = optional_drafter_status(pack, check_hf_cache=True)
+    assert st_bad_wt is not None
+    assert st_bad_wt["installed"] is False
+    assert st_bad_wt["location"] is None
+
+    # Auto-fetch helper MUST NOT skip a corrupt drafter as installed=True.
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    monkeypatch.delenv("MTPLX_OFFLINE", raising=False)
+    monkeypatch.delenv("MTPLX_AUTO_FETCH_DRAFTER", raising=False)
+    monkeypatch.setattr("mtplx.nax_detect.lossless_default_dflash2_eligible", lambda _f: True)
+    fetched2 = _install_fake_drafter_hub(
+        monkeypatch, {"config.json": valid_cfg, "model.safetensors": valid_wt}
+    )
+    auto_res = public._maybe_auto_fetch_optional_drafter(pack, emit_stderr_note=False)
+    assert auto_res is not None
+    assert auto_res["attempted"] is True
+    assert auto_res["installed"] is True
+    assert "model.safetensors" in fetched2
+    assert (drafter_dir / "model.safetensors").read_bytes() == valid_wt
+    assert trunk_weights.read_bytes() == trunk_bytes
+    assert trunk_weights.stat().st_ino == trunk_inode
+    st_repaired = optional_drafter_status(pack, check_hf_cache=True)
+    assert st_repaired is not None and st_repaired["installed"] is True
+
+    # Case 3: Index referencing missing tensor key -> installed=False.
+    (drafter_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"missing.tensor": "model.safetensors"}}),
+        encoding="utf-8",
+    )
+    st_bad_idx = optional_drafter_status(pack, check_hf_cache=True)
+    assert st_bad_idx is not None and st_bad_idx["installed"] is False
+    (drafter_dir / "model.safetensors.index.json").unlink()
+    assert optional_drafter_status(pack, check_hf_cache=True)["installed"] is True
+
+    # Case 4: Unfinished transfer marker -> installed=False.
+    (drafter_dir / ".mtplx-transfer.json").write_text("{}", encoding="utf-8")
+    assert optional_drafter_status(pack, check_hf_cache=True)["installed"] is False

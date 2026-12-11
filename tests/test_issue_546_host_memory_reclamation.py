@@ -513,4 +513,3 @@ def test_admin_cache_clear_times_out_cleanly_when_model_scheduler_busy(monkeypat
     finally:
         release.set()
         scheduler.shutdown(wait=True, cancel_futures=True)
-

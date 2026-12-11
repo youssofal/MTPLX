@@ -442,3 +442,85 @@ def test_update_cached_model_rejects_traversal_repair_file(tmp_path: Path):
             manifest={"schema": 1, "models": {}},
             repair_files=["../foo"],
         )
+
+
+def test_repair_file_absent_from_remote_fails_closed_and_preserves_local_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    pack_dir, remote_bytes, _ = _seed_installed_pack_with_corrupt_shard2(tmp_path)
+    # Local-only user-managed template not present in the remote revision.
+    local_template = pack_dir / "chat_template.jinja"
+    template_bytes = b"{% for m in messages %}{{ m.content }}{% endfor %}\n"
+    local_template.write_bytes(template_bytes)
+    template_inode = local_template.stat().st_ino
+
+    session, _ = _install_fake_hub_repo(monkeypatch, remote_bytes, sha=_COMMIT_SHA)
+    manifest = {"schema": 1, "models": {"mtplx/example": {"revision": _COMMIT_SHA}}}
+    monkeypatch.setattr(model_updates, "fetch_models_manifest", lambda: manifest)
+
+    # 1. Plain pull_model fails closed before any GET and preserves local template.
+    with pytest.raises(hf_loader.PullTransferError, match="chat_template.jinja"):
+        pull_model(
+            "mtplx/example",
+            cache_dir=tmp_path,
+            repair_files=["chat_template.jinja"],
+        )
+    assert session.requests == []
+    assert local_template.read_bytes() == template_bytes
+    assert local_template.stat().st_ino == template_inode
+
+    # 2. CLI `pull --repair-file chat_template.jinja` returns non-zero with 0 GETs.
+    pull_args = SimpleNamespace(
+        model="mtplx/example",
+        cache_dir=str(tmp_path),
+        revision=None,
+        json=True,
+        progress_json=False,
+        no_drafter=True,
+        repair_files=["./chat_template.jinja"],
+    )
+    assert public_cmd.cmd_pull_public(pull_args) == 1
+    pull_err = json.loads(capsys.readouterr().out)
+    assert "chat_template.jinja" in pull_err["detail"]
+    assert session.requests == []
+    assert local_template.read_bytes() == template_bytes
+
+    # 3. Staged update_cached_model fails closed BEFORE staging/swapping, 0 GETs, preserves file.
+    with pytest.raises(hf_loader.PullTransferError, match="chat_template.jinja"):
+        update_cached_model(
+            "mtplx/example",
+            cache_dir=tmp_path,
+            manifest=manifest,
+            repair_files=["chat_template.jinja"],
+        )
+    assert session.requests == []
+    assert local_template.read_bytes() == template_bytes
+    assert local_template.stat().st_ino == template_inode
+
+    # 4. Mixed published + local-only repair targets also fail closed with 0 GETs.
+    with pytest.raises(hf_loader.PullTransferError, match="chat_template.jinja"):
+        update_cached_model(
+            "mtplx/example",
+            cache_dir=tmp_path,
+            manifest=manifest,
+            repair_files=[_SHARD_2, "chat_template.jinja"],
+        )
+    assert session.requests == []
+    assert local_template.read_bytes() == template_bytes
+
+    # 5. CLI `models --update --repair-file chat_template.jinja` exits non-zero and keeps file.
+    update_args = SimpleNamespace(
+        cache_dir=str(tmp_path),
+        json=True,
+        progress_json=False,
+        installed_path=None,
+        repair_files=["chat_template.jinja"],
+    )
+    assert public_cmd._cmd_models_update(update_args, ["mtplx/example"]) == 1
+    update_err = json.loads(capsys.readouterr().out)
+    assert "chat_template.jinja" in update_err["updated"][0]["error"]
+    assert session.requests == []
+    assert local_template.read_bytes() == template_bytes
+    assert local_template.stat().st_ino == template_inode

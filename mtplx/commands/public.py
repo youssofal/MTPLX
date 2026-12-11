@@ -7351,9 +7351,15 @@ def _maybe_auto_fetch_optional_drafter(
             progress_interval_s=progress_interval_s,
             download_backend=download_backend,
         )
+        post_status = installed.get("optional_drafter")
+        post_installed = (
+            bool(post_status.get("installed"))
+            if isinstance(post_status, dict)
+            else True
+        )
         return {
             "attempted": True,
-            "installed": True,
+            "installed": post_installed,
             "drafter_repo_id": installed.get("drafter_repo_id"),
             "destination": installed.get("destination"),
             "size_bytes": installed.get("size_bytes"),

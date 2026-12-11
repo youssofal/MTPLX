@@ -34,6 +34,9 @@ def _base_turns(
     tool_snapshot: dict[str, Any],
     followup_overrides: dict[str, Any] | None = None,
     include_followup: bool = True,
+    include_forced: bool = True,
+    forced_emitted: bool = True,
+    include_forced_followup: bool = True,
 ) -> list[dict[str, Any]]:
     turns: list[dict[str, Any]] = [
         {
@@ -84,6 +87,41 @@ def _base_turns(
         if followup_overrides:
             followup.update(followup_overrides)
         turns.append(followup)
+    if include_forced:
+        turns.append(
+            {
+                "kind": "tool_call_forced",
+                "response_id": "chatcmpl-tool-forced",
+                "error": None,
+                "stream_finish_reason": "tool_calls" if forced_emitted else "stop",
+                "prompt_tokens": 41147,
+                "cached_tokens": 41107,
+                "new_prefill_tokens": 40,
+                "completion_tokens": 123,
+                "ttft_s": 0.41,
+                "prompt_state_unattributed_time_s": 0.0,
+                "decode_tok_s": 122.20,
+                "postcommit_wait_s": 0.0,
+                "tool_call_emitted": forced_emitted,
+            }
+        )
+        if forced_emitted and include_forced_followup:
+            turns.append(
+                {
+                    "kind": "tool_result_forced",
+                    "response_id": "chatcmpl-tool-result-forced",
+                    "error": None,
+                    "stream_finish_reason": "stop",
+                    "prompt_tokens": 41292,
+                    "cached_tokens": 41270,
+                    "new_prefill_tokens": 22,
+                    "completion_tokens": 6,
+                    "ttft_s": 0.38,
+                    "prompt_state_unattributed_time_s": 0.0,
+                    "decode_tok_s": 84.22,
+                    "postcommit_wait_s": 0.0,
+                }
+            )
     return turns
 
 
@@ -236,7 +274,7 @@ def test_final_snapshot_rejects_after_response_if_followup_missed_bank_or_wrong_
     assert "final_snapshot" in gates
     assert "bank_hit" in gates
 
-    # Missing follow-up turn cannot prove the early frame's commit landed.
+    # Missing follow-up turn fails both tool_call_emitted and final_snapshot.
     no_followup = {
         "turns": _base_turns(
             tool_snapshot={
@@ -247,7 +285,9 @@ def test_final_snapshot_rejects_after_response_if_followup_missed_bank_or_wrong_
             include_followup=False,
         )
     }
-    assert [f["gate"] for f in gate.judge(no_followup, _default_args())] == ["final_snapshot"]
+    no_followup_gates = [f["gate"] for f in gate.judge(no_followup, _default_args())]
+    assert "tool_call_emitted" in no_followup_gates
+    assert "final_snapshot" in no_followup_gates
 
     # Unrecognized reason or direct async_pending still fails loudly.
     wrong_reason = {
@@ -394,3 +434,107 @@ def test_final_snapshot_rejects_equal_cached_length_without_receipt_and_live_mis
     }
     assert gate.judge(live_verified, _default_args()) == []
 
+
+def test_prose_only_zero_tool_call_run_fails_gate(monkeypatch):
+    """Reproduce a live run where both auto and forced tool prompts reply in prose."""
+    gate = _load_gate_module()
+
+    class _ProseClient:
+        def __init__(self, base_url, model, session_id, timeout_s):
+            self.model = model or "test-model"
+            self._n = 0
+
+        def turn(self, messages, *, reasoning_effort, tool_choice="auto"):
+            self._n += 1
+            is_cold = self._n == 1
+            prompt_tokens = 40500 + self._n * 40
+            cached_tokens = 0 if is_cold else prompt_tokens - 20
+            return {
+                "request_id": f"req-{self._n}",
+                "response_id": f"chatcmpl-{self._n}",
+                "wall_s": 0.5,
+                "wall_ttft_s": 0.2,
+                "content": "Here is the HTML in prose instead of calling write.",
+                "reasoning": "",
+                "tool_calls": [],
+                "finish_reason": "stop",
+                "error": None,
+                "stats": {
+                    "prompt_tokens": prompt_tokens,
+                    "cached_tokens": cached_tokens,
+                    "new_prefill_tokens": prompt_tokens - cached_tokens,
+                    "completion_tokens": 80,
+                    "ttft_s": 0.2,
+                    "prompt_state_unattributed_time_s": 0.0,
+                    "decode_tok_s": 100.0,
+                    "postcommit_wait": {"elapsed_s": 0.0},
+                    "session_postcommit_snapshot": {
+                        "mode": "generation_final_exact",
+                        "stored": True,
+                        "reason": None,
+                    },
+                },
+            }
+
+    monkeypatch.setattr(gate, "Client", _ProseClient)
+    monkeypatch.setattr(gate, "_corpus", lambda *_a, **_kw: "def foo(): return 1\n")
+    run_args = argparse.Namespace(
+        base_url="http://127.0.0.1:8000",
+        model="test-model",
+        context_tokens=100,
+        chars_per_token=3.9,
+        corpus_root=None,
+        warm_turns=1,
+        reasoning_effort="low",
+        timeout_s=30.0,
+    )
+    report = gate.run(run_args)
+    by_kind = {t["kind"]: t for t in report["turns"]}
+    assert by_kind["tool_call_auto"]["tool_call_emitted"] is False
+    assert by_kind["tool_call_forced"]["tool_call_emitted"] is False
+    assert "tool_result_auto" not in by_kind
+    assert "tool_result_forced" not in by_kind
+
+    failures = gate.judge(report, _default_args())
+    emitted_failures = [f for f in failures if f["gate"] == "tool_call_emitted"]
+    assert {f["turn"] for f in emitted_failures} == {"tool_call_auto", "tool_call_forced"}
+    assert all(f["reason"] == "no_tool_call_emitted" for f in emitted_failures)
+
+
+def test_tool_call_emitted_gate_rejects_missing_forced_or_missing_followup():
+    gate = _load_gate_module()
+    good_snapshot = {
+        "final_snapshot_mode": "generation_final_exact",
+        "final_snapshot_stored": True,
+        "final_snapshot_reason": None,
+    }
+
+    # Forced round emitted prose -> MUST fail.
+    forced_prose = {
+        "live_gate": True,
+        "turns": _base_turns(tool_snapshot=good_snapshot, forced_emitted=False),
+    }
+    failures = gate.judge(forced_prose, _default_args())
+    assert [(f["gate"], f["turn"], f["reason"]) for f in failures] == [
+        ("tool_call_emitted", "tool_call_forced", "no_tool_call_emitted")
+    ]
+
+    # Forced round emitted a call but lacks tool_result_forced -> MUST fail.
+    missing_forced_result = {
+        "live_gate": True,
+        "turns": _base_turns(tool_snapshot=good_snapshot, include_forced_followup=False),
+    }
+    failures = gate.judge(missing_forced_result, _default_args())
+    assert [(f["gate"], f["turn"], f["reason"]) for f in failures] == [
+        ("tool_call_emitted", "tool_call_forced", "missing_tool_result_turn")
+    ]
+
+    # Live gate missing tool_call_forced completely -> MUST fail.
+    missing_forced_turn = {
+        "live_gate": True,
+        "turns": _base_turns(tool_snapshot=good_snapshot, include_forced=False),
+    }
+    failures = gate.judge(missing_forced_turn, _default_args())
+    assert [(f["gate"], f["turn"], f["reason"]) for f in failures] == [
+        ("tool_call_emitted", "tool_call_forced", "missing_tool_call_turn")
+    ]

@@ -1172,7 +1172,17 @@ def test_f10_atomic_drafter_and_trunk_updates_never_mix_revisions(
     (drafter / "model.safetensors").write_bytes(old_wt)
 
     new_cfg = b'{"ver": 2, "resized": true}'
-    new_wt = b"new-weights-version-2-much-longer"
+    _wt_payload = b"new-weights-version-2-much-longer"
+    _wt_hdr = json.dumps(
+        {
+            "w": {
+                "dtype": "U8",
+                "shape": [len(_wt_payload)],
+                "data_offsets": [0, len(_wt_payload)],
+            }
+        }
+    ).encode("utf-8")
+    new_wt = struct.pack("<Q", len(_wt_hdr)) + _wt_hdr + _wt_payload
     d_meta = {
         "config.json": {"size": len(new_cfg), "sha256": hashlib.sha256(new_cfg).hexdigest()},
         "model.safetensors": {"size": len(new_wt), "sha256": hashlib.sha256(new_wt).hexdigest()},

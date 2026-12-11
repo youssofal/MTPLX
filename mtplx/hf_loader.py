@@ -149,6 +149,174 @@ def _read_json_dict(path: Path) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
+_SAFETENSORS_MAX_HEADER_BYTES = 100 * 1024 * 1024
+
+
+def _safetensors_file_has_valid_header(
+    path: Path,
+    *,
+    required_keys: Iterable[str] = (),
+) -> bool:
+    """Fast O(1) validation of a ``.safetensors`` 8-byte prefix + JSON header."""
+    try:
+        if not path.is_file():
+            return False
+        file_size = path.stat().st_size
+        if file_size < 8:
+            return False
+        with path.open("rb") as handle:
+            prefix = handle.read(8)
+            if len(prefix) != 8:
+                return False
+            header_len = int.from_bytes(prefix, "little")
+            if header_len <= 0 or header_len > _SAFETENSORS_MAX_HEADER_BYTES:
+                return False
+            header_end = 8 + header_len
+            if header_end > file_size:
+                return False
+            raw_header = handle.read(header_len)
+            if len(raw_header) != header_len:
+                return False
+        header = json.loads(raw_header.decode("utf-8"))
+        if not isinstance(header, dict):
+            return False
+        payload_size = file_size - header_end
+        for tensor_name, meta in header.items():
+            if tensor_name == "__metadata__":
+                continue
+            if not isinstance(meta, dict):
+                return False
+            dtype = meta.get("dtype")
+            shape = meta.get("shape")
+            offsets = meta.get("data_offsets")
+            if (
+                not isinstance(dtype, str)
+                or not dtype
+                or not isinstance(shape, list)
+                or not isinstance(offsets, list)
+                or len(offsets) != 2
+            ):
+                return False
+            start, end = offsets
+            if (
+                isinstance(start, bool)
+                or isinstance(end, bool)
+                or not isinstance(start, int)
+                or not isinstance(end, int)
+                or start < 0
+                or end < start
+                or end > payload_size
+            ):
+                return False
+        for key in required_keys:
+            if key == "__metadata__" or key not in header:
+                return False
+        return True
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError):
+        return False
+
+
+def _optional_drafter_dir_has_valid_weights(directory: Path) -> bool:
+    """Return True iff every required ``.safetensors`` weight file has a valid header."""
+    if not directory.is_dir():
+        return False
+    index_path = directory / "model.safetensors.index.json"
+    if index_path.exists() or index_path.is_symlink():
+        data = _read_json_dict(index_path)
+        weight_map = data.get("weight_map") if isinstance(data, dict) else None
+        if not isinstance(weight_map, dict) or not weight_map:
+            return False
+        tensors_by_shard: dict[str, list[str]] = {}
+        for tensor_key, raw_name in weight_map.items():
+            if (
+                not isinstance(tensor_key, str)
+                or not tensor_key.strip()
+                or not isinstance(raw_name, str)
+                or not raw_name.strip()
+            ):
+                return False
+            shard_name = raw_name.strip()
+            rel = Path(shard_name)
+            if rel.is_absolute() or ".." in rel.parts:
+                return False
+            tensors_by_shard.setdefault(shard_name, []).append(tensor_key)
+        if not tensors_by_shard:
+            return False
+        for shard_name, req_keys in tensors_by_shard.items():
+            if not _safetensors_file_has_valid_header(
+                directory / shard_name, required_keys=req_keys
+            ):
+                return False
+        return True
+    try:
+        candidates = [
+            p for p in directory.glob("*.safetensors") if not p.name.startswith("._")
+        ]
+    except OSError:
+        return False
+    if not candidates:
+        return False
+    return all(_safetensors_file_has_valid_header(p) for p in candidates)
+
+
+def _optional_drafter_dir_has_unfinished_transfer(directory: Path) -> bool:
+    if not directory.is_dir():
+        return False
+    if (directory / TRANSFER_MARKER_FILE).exists():
+        return True
+    try:
+        for entry in directory.iterdir():
+            if entry.name.startswith("._"):
+                continue
+            if entry.name.endswith(".incomplete"):
+                return True
+    except OSError:
+        return True
+    return False
+
+
+def _optional_drafter_dir_is_valid(directory: Path) -> bool:
+    if not directory.is_dir():
+        return False
+    if _optional_drafter_dir_has_unfinished_transfer(directory):
+        return False
+    if _read_json_dict(directory / "config.json") is None:
+        return False
+    source_marker = directory / SOURCE_MARKER_FILE
+    if source_marker.exists() and _read_json_dict(source_marker) is None:
+        return False
+    return _optional_drafter_dir_has_valid_weights(directory)
+
+
+def _optional_component_file_healthy_for_seed(
+    src_file: Path,
+    repo_file: RepoFile,
+    *,
+    required_keys: Iterable[str] = (),
+) -> bool:
+    """Confirm an existing optional-component file is structurally valid before seeding."""
+    if repo_file.path in {"config.json", "model.safetensors.index.json"}:
+        doc = _read_json_dict(src_file)
+        if doc is None:
+            return False
+        if repo_file.path == "model.safetensors.index.json":
+            weight_map = doc.get("weight_map")
+            if not isinstance(weight_map, dict) or not weight_map:
+                return False
+        if repo_file.sha256:
+            actual_sha = _file_sha256(src_file)
+            if actual_sha is None or actual_sha != repo_file.sha256.strip().lower():
+                return False
+        elif repo_file.blob_id and _is_commit_sha(repo_file.blob_id):
+            actual_git_sha = _file_git_blob_sha1(src_file)
+            if actual_git_sha is None or actual_git_sha != repo_file.blob_id.strip().lower():
+                return False
+        return True
+    if repo_file.path.lower().endswith(".safetensors"):
+        return _safetensors_file_has_valid_header(src_file, required_keys=required_keys)
+    return True
+
+
 def _snapshot_commit_sha(
     path: Path, path_marker: dict[str, Any] | None = None
 ) -> str | None:
@@ -2413,6 +2581,30 @@ def normalize_repair_files(
     return tuple(normalized)
 
 
+def _validate_repair_files_published(
+    repair_files: Sequence[str],
+    published_names: Iterable[str],
+    *,
+    repo_id: str,
+    revision: str | None = None,
+) -> None:
+    """Fail closed if any requested ``--repair-file`` is absent from the remote revision."""
+    if not repair_files:
+        return
+    available = set(published_names)
+    missing = [rel for rel in repair_files if rel not in available]
+    if not missing:
+        return
+    rev_note = f" (revision {revision})" if revision else ""
+    joined = ", ".join(missing)
+    raise PullTransferError(
+        f"{repo_id}{rev_note}: requested --repair-file target(s) are not published "
+        f"in the remote revision: {joined}",
+        phase="metadata",
+        file=missing[0],
+    )
+
+
 def _landed_file_matches_repo_file(
     target: Path,
     repo_file: RepoFile,
@@ -3766,7 +3958,8 @@ def _download_snapshot_with_structured_progress(
     sleep_fn: Callable[[float], None] | None = None,
     repair_files: Sequence[str] = (),
 ) -> tuple[Path, int | None]:
-    repair_set = set(normalize_repair_files(repair_files))
+    normalized_repairs = normalize_repair_files(repair_files)
+    repair_set = set(normalized_repairs)
     HfApi, hf_hub_url, get_session, build_hf_headers, hf_raise_for_status = _hub_runtime()
     # The metadata call settles which credential this pull uses (the
     # resolved token, or anonymous after a rejected stored token); every
@@ -3804,6 +3997,13 @@ def _download_snapshot_with_structured_progress(
         )
     for repo_file in repo_files:
         _safe_destination_for_repo_file(destination, repo_file)
+    if normalized_repairs:
+        _validate_repair_files_published(
+            normalized_repairs,
+            (rf.path for rf in repo_files),
+            repo_id=repo_id,
+            revision=revision,
+        )
     total_bytes = sum(
         repo_file.size_bytes
         for repo_file in repo_files
@@ -4205,15 +4405,37 @@ def pull_optional_component(
             dest_marker_files = (
                 dest_marker.get("files") if isinstance(dest_marker.get("files"), dict) else {}
             )
+            dest_index_tensors: dict[str, list[str]] = {}
+            dest_index_doc = _read_json_dict(dest / "model.safetensors.index.json")
+            if isinstance(dest_index_doc, dict) and isinstance(
+                dest_index_doc.get("weight_map"), dict
+            ):
+                for tkey, raw_shard in dest_index_doc["weight_map"].items():
+                    if (
+                        isinstance(tkey, str)
+                        and tkey.strip()
+                        and isinstance(raw_shard, str)
+                        and raw_shard.strip()
+                    ):
+                        dest_index_tensors.setdefault(raw_shard.strip(), []).append(tkey)
             seeded_marker_files: dict[str, Any] = {}
             for repo_file in manifest:
                 src_file = _safe_destination_for_repo_file(dest, repo_file)
                 dst_file = _safe_destination_for_repo_file(staging_dir, repo_file)
-                if not dst_file.exists() and src_file.is_file() and _landed_file_matches_repo_file(
-                    src_file,
-                    repo_file,
-                    recorded=dest_identities.get(repo_file.path),
-                    allow_unvouched_without_digest=False,
+                if (
+                    not dst_file.exists()
+                    and src_file.is_file()
+                    and _landed_file_matches_repo_file(
+                        src_file,
+                        repo_file,
+                        recorded=dest_identities.get(repo_file.path),
+                        allow_unvouched_without_digest=False,
+                    )
+                    and _optional_component_file_healthy_for_seed(
+                        src_file,
+                        repo_file,
+                        required_keys=dest_index_tensors.get(repo_file.path, ()),
+                    )
                 ):
                     _hardlink_or_copy_file(src_file, dst_file)
                     if isinstance(dest_marker_files.get(repo_file.path), dict):
@@ -4275,17 +4497,13 @@ def pull_optional_component(
                 _recover_interrupted_directory_swap(dest, backup_dir)
                 if manifest:
                     _verify_staged_manifest_files(resolved_stage, manifest)
-                indexed = _indexed_weight_files(resolved_stage)
-                if indexed is not None:
-                    has_weights = bool(indexed) and all(
-                        _is_nonzero_file(resolved_stage / rel) for rel in indexed
-                    )
-                else:
-                    has_weights = any(_is_nonzero_file(p) for p in resolved_stage.glob("*.safetensors"))
-                if not _is_nonzero_file(resolved_stage / "config.json") or not has_weights:
+                if (
+                    _read_json_dict(resolved_stage / "config.json") is None
+                    or not _optional_drafter_dir_has_valid_weights(resolved_stage)
+                ):
                     raise PullTransferError(
-                        f"downloaded optional drafter {canonical_repo} is incomplete: "
-                        "missing config.json or .safetensors weight file",
+                        f"downloaded optional drafter {canonical_repo} is incomplete or corrupt: "
+                        "invalid config.json or .safetensors weight file",
                         phase="verify",
                     )
                 _write_source_marker(
@@ -4741,6 +4959,13 @@ def pull_model(
             _safe_destination_for_repo_file(
                 destination,
                 RepoFile(path=name, size_bytes=entry.get("size")),
+            )
+        if normalized_repairs and remote_files is not None:
+            _validate_repair_files_published(
+                normalized_repairs,
+                remote_files.keys(),
+                repo_id=repo_id,
+                revision=download_revision,
             )
         # Check disk space BEFORE discarding any superseded revision's files so
         # a low-disk update never destroys an existing working cache on disk.
