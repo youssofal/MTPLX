@@ -114,6 +114,12 @@ DESKTOP_HEADROOM_MIN_RAM_BYTES = 128 * GIB
 # Sustained-mode receipt (27.5 GB peak at 32k on the 128 GB M5 Max:
 # ~15.9 GiB weights + ~2.1 GiB KV + a few GiB bank leaves ~3 GiB residual).
 RUNTIME_TRANSIENTS_BYTES = 3 * GIB
+# AR-only (no MTP draft head, no block drafter, no QSA indexer) non-Laguna
+# packs carry neither draft-head activations nor compiled multi-token verify
+# buffers (~1 GiB of the 3 GiB MTP reserve). Charging the full 3 GiB MTP
+# reserve plus the 1 GiB bank floor falsely refused 14.1 GiB 3-bit MoE packs
+# on 24 GB Macs (issue #611: 14.14 + 3.0 + 1.0 + 0.08 = 18.22 > 18.0 GiB).
+AR_ONLY_RUNTIME_TRANSIENTS_BYTES = 2 * GIB
 # Cap on the observed-spike reserve (transient_reserve_bytes): one
 # pathological turn must not shrink the bank to its floor forever.
 TRANSIENT_RESERVE_CAP_BYTES = 16 * GIB
@@ -739,6 +745,25 @@ def qsa_prefill_transient_bytes_per_token_from_config(
         * max(1, int(chunk_size))
         * QSA_TRANSIENT_LIVE_LAYERS
     )
+
+
+def ar_only_runtime_transients_bytes(config: dict | None) -> int | None:
+    """Working-memory reserve for non-QSA, non-Laguna autoregressive packs.
+
+    Packs running without an MTP draft head, block drafter, or QSA indexer do
+    not allocate draft-head activations or compiled multi-token verify buffers.
+    Returns ``AR_ONLY_RUNTIME_TRANSIENTS_BYTES`` (2 GiB) for eligible configs
+    and ``None`` when the caller should keep ``RUNTIME_TRANSIENTS_BYTES``
+    (3 GiB).
+    """
+    if not isinstance(config, dict):
+        return None
+    if _qsa_geometry(config) is not None:
+        return None
+    model_type = str(config.get("model_type") or "").strip().lower()
+    if model_type == "laguna":
+        return None
+    return AR_ONLY_RUNTIME_TRANSIENTS_BYTES
 
 
 def gdn_state_bytes_from_config(

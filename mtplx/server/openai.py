@@ -6191,6 +6191,19 @@ class ServerState:
             # those measurements stand as its tight-machine peaks: the warm cache yields fully
             # on a Mac that cannot fund the 1 GiB bank floor.
             _family_reserve_inputs(self.runtime, _plan_inputs, _plan_memory)
+        if (
+            "runtime_transients_bytes" not in _plan_inputs
+            and not bool(getattr(self.runtime, "mtp_enabled", False))
+            and not _plan_bd_active
+            and _plan_inputs["aux_bytes_per_token"] == 0
+        ):
+            from mtplx.memory_plan import (
+                ar_only_runtime_transients_bytes as _plan_ar_only_transients,
+            )
+
+            _ar_transients = _plan_ar_only_transients(_plan_model_config)
+            if _ar_transients is not None:
+                _plan_inputs["runtime_transients_bytes"] = _ar_transients
         _fit_plan = _plan_memory(**_plan_inputs)
         _machine_fit = _machine_fit_for_default_window(_fit_plan)
         if _fit_plan.available and not _fit_plan.model_fits and not self.allow_swap:
@@ -28058,6 +28071,44 @@ def _dense_prefill_bill(args: Any, rows: int) -> int | None:
     )
 
 
+def _moe_prefill_bill(args: Any, rows: int) -> int | None:
+    """Geometry-scaled prefill scratch bill for non-QSA routed MoE models.
+
+    Uses ``_forward_row_bytes(args)`` (which already prices routed experts,
+    shared experts, router scores, and GDN linear attention) on the same
+    two-line piecewise curve measured for dense prefill. Without this, compact
+    MoE models (such as 35B-A3B with hidden_size=2048 and 98 KiB/row) fell into
+    ``fixed = max(1 GiB, 3 GiB - per_row * 2048) = 2.25 GiB`` and were billed
+    2.27-2.63 GiB even for short prompts and narrowed 1,024-row chunks,
+    triggering false 507 refusals on 24 GB Macs (issue #611).
+    """
+
+    def value(name: str) -> int:
+        try:
+            return int(getattr(args, name, 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    if value("indexer_n_heads") > 0:
+        return None
+    experts_per_token = (
+        value("num_experts_per_tok") or value("top_k_experts") or value("moe_topk")
+    )
+    expert_intermediate = value("moe_intermediate_size") or value(
+        "expert_intermediate_size"
+    )
+    if experts_per_token <= 0 or expert_intermediate <= 0:
+        return None
+    row_bytes = _forward_row_bytes(args)
+    if not row_bytes:
+        return None
+    rows = max(1, int(rows))
+    return min(
+        _DENSE_PREFILL_SHORT_FIXED_BYTES + _DENSE_PREFILL_SHORT_MLP_ROWS * row_bytes * rows,
+        _DENSE_PREFILL_FIXED_BYTES + _DENSE_PREFILL_MLP_ROWS * row_bytes * rows,
+    )
+
+
 def _forward_row_bytes(args: Any) -> int | None:
     """Bytes one row holds at the peak of one layer's forward, for the
     largest of the layer kinds the geometry has (bf16 activations, float32
@@ -28235,6 +28286,9 @@ def _admission_scratch_bytes(
     if dense:
         # Measured on this family (``_DENSE_PREFILL_FIXED_BYTES``).
         return dense + attention, "geometry_measured" + suffix
+    moe = _moe_prefill_bill(_runtime_text_args(runtime), rows)
+    if moe:
+        return moe + attention, "geometry_moe" + suffix
     return max(fixed + per_row * rows, flat_share) + attention, "geometry" + suffix
 
 

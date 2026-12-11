@@ -188,6 +188,44 @@ def _read_json_dict(path: Path) -> dict[str, Any] | None:
         return None
 
 
+def _local_pack_uses_speculation(
+    model_dir: Path,
+    config: dict[str, Any],
+    contract: dict[str, Any] | None,
+    raw_argv: Iterable[str],
+) -> bool:
+    """Return True unless ``model_dir`` is positively confirmed AR-only.
+
+    Conservative by design: any block drafter, MTP sidecar, MTP contract flag,
+    embedded MTP key, or unindexed MTP-declaring config keeps the full 3 GiB
+    ``RUNTIME_TRANSIENTS_BYTES`` reserve.
+    """
+    if _argv_flag_value(raw_argv, "--block-drafter"):
+        return True
+    if (model_dir / "drafter").is_dir():
+        return True
+    if isinstance(contract, dict) and (
+        contract.get("mtp_enabled") is True
+        or contract.get("has_mtp") is True
+        or bool(contract.get("block_drafter"))
+    ):
+        return True
+    try:
+        from mtplx.artifacts import (
+            _num_mtp_layers,
+            expected_mtp_file,
+            mtp_weights_present_on_disk,
+        )
+
+        if expected_mtp_file(model_dir, config).exists():
+            return True
+        if (model_dir / "model.safetensors.index.json").is_file():
+            return bool(mtp_weights_present_on_disk(model_dir, config))
+        return int(_num_mtp_layers(config) or 0) > 0
+    except Exception:
+        return True
+
+
 def _parse_byte_size(raw: str | None) -> int | None:
     if raw is None:
         return None
@@ -1055,6 +1093,7 @@ class ModelSupervisor:
             CONTEXT_FLOOR_TOKENS,
             DEFAULT_DENSE_KV_BYTES_PER_TOKEN,
             RUNTIME_TRANSIENTS_BYTES,
+            ar_only_runtime_transients_bytes,
             dense_kv_bytes_per_token_from_config,
             measured_on_tight_machine,
             plan_memory,
@@ -1089,6 +1128,7 @@ class ModelSupervisor:
             aux_bpt = qsa_aux_bytes_per_token_from_config(config)
             tight_measured = measured_on_tight_machine(contract, weights_bytes)
             tight_transients: int | None = None
+            runtime_transients: int | None = None
             resident_floor_bytes: int | None = None
             if isinstance(config, dict):
                 text_cfg = (
@@ -1105,6 +1145,12 @@ class ModelSupervisor:
                     and int(text_cfg["indexer_n_heads"]) > 0
                 ):
                     resident_floor_bytes = weights_bytes + RUNTIME_TRANSIENTS_BYTES
+                elif aux_bpt == 0 and model_dir.is_dir():
+                    ar_transients = ar_only_runtime_transients_bytes(config)
+                    if ar_transients is not None and not _local_pack_uses_speculation(
+                        model_dir, config, contract, self._raw_argv
+                    ):
+                        runtime_transients = ar_transients
             plan = plan_memory(
                 total_ram_bytes=total_ram_bytes,
                 model_weights_bytes=weights_bytes,
@@ -1114,6 +1160,7 @@ class ModelSupervisor:
                 usable_bytes_override=limit_override,
                 usable_bytes_explicit=limit_explicit,
                 resident_floor_bytes=resident_floor_bytes,
+                runtime_transients_bytes=runtime_transients,
                 tight_machine_measured=tight_measured,
                 tight_runtime_transients_bytes=tight_transients,
             )
