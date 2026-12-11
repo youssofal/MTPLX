@@ -23536,6 +23536,26 @@ def _dashboard_publish_prefill(
         return
     try:
         enriched = dict(payload)
+        raw_phase = enriched.get("phase")
+        if not isinstance(raw_phase, str) or not raw_phase.strip():
+            enriched["phase"] = "chunk"
+        if not isinstance(enriched.get("tokens_total"), int) or isinstance(
+            enriched.get("tokens_total"), bool
+        ):
+            fallback_total = enriched.get("prompt_tokens")
+            if not isinstance(fallback_total, int) or isinstance(fallback_total, bool):
+                handle = dashboard.in_flight.get(request_id)
+                fallback_total = (
+                    handle.prompt_tokens
+                    if handle is not None and isinstance(handle.prompt_tokens, int)
+                    else None
+                )
+            if not isinstance(fallback_total, int) or isinstance(fallback_total, bool):
+                fallback_total = enriched.get("tokens_done")
+            try:
+                enriched["tokens_total"] = max(0, int(fallback_total or 0))
+            except (TypeError, ValueError):
+                enriched["tokens_total"] = 0
         enriched["request_id"] = request_id
         enriched["session_id"] = session_id
         # Why part of the prompt is read again (mtplx/prefill_plan.py): the
@@ -36894,54 +36914,81 @@ class _ServerV3SchedulerHooks:
         from mtplx.batching.v3_scheduler import V3PrefillStepResult
         from mtplx.engine.contracts import StopReason
 
+        def _emit_v3_prefill_progress(res_obj: Any, chunk_start_s: float) -> None:
+            cb = slot.metadata.get("prefill_callback")
+            if not callable(cb):
+                return
+            now_s = time.perf_counter()
+            started_s = float(
+                slot.metadata.setdefault("_v3_prefill_started_s", chunk_start_s)
+            )
+            prompt_tokens = max(0, int(slot.prompt_len))
+            consumed = max(0, int(res_obj.tokens_consumed))
+            processed = min(prompt_tokens, max(0, int(slot.prompt_tokens_done)) + consumed)
+            cached_tokens = min(
+                prompt_tokens,
+                max(0, int(getattr(slot, "prefix_restored_tokens", 0) or 0)),
+            )
+            new_prefill_tokens = max(0, prompt_tokens - cached_tokens)
+            computed_tokens = max(0, processed - cached_tokens)
+            chunk_elapsed_s = max(0.0, now_s - chunk_start_s)
+            elapsed_s = max(0.0, now_s - started_s)
+            done_prefill = bool(getattr(res_obj, "done_prefill", False)) or (
+                prompt_tokens > 0 and processed >= prompt_tokens
+            )
+            payload: dict[str, Any] = {
+                "phase": "completed" if done_prefill else "chunk",
+                "tokens_total": prompt_tokens,
+                "tokens_done": processed,
+                "cached_tokens": cached_tokens,
+                "new_prefill_tokens": new_prefill_tokens,
+                "chunk_size": consumed,
+                "elapsed_s": elapsed_s,
+                "started_s": started_s,
+                # Keep legacy V3 field names for backwards compatibility.
+                "prompt_tokens": prompt_tokens,
+                "processed_tokens": processed,
+                "chunk_tokens": consumed,
+            }
+            if not done_prefill:
+                payload["chunk_elapsed_s"] = chunk_elapsed_s
+                if consumed > 0 and chunk_elapsed_s > 0.0:
+                    payload["chunk_prefill_tok_s"] = consumed / chunk_elapsed_s
+            else:
+                cache_hit = bool(slot.metadata.get("session_cache_hit", False)) or cached_tokens > 0
+                cache_source = str(
+                    slot.metadata.get("session_cache_source")
+                    or ("ram" if cache_hit else "none")
+                )
+                payload["cache_hit"] = cache_hit
+                payload["cache_source"] = cache_source
+                if computed_tokens > 0 and elapsed_s > 0.0:
+                    rate = computed_tokens / elapsed_s
+                    payload["prefill_tok_s"] = rate
+                    payload["prefill_wall_tok_s"] = rate
+            try:
+                cb(payload)
+            except _StreamCancelled:
+                ev = getattr(slot, "cancel_event", None)
+                if ev is not None and callable(getattr(ev, "set", None)):
+                    ev.set()
+            except Exception:
+                pass
+
         runtime = getattr(self.state, "runtime", None)
         step_fn = getattr(runtime, "v3_prefill_chunk", None)
         if callable(step_fn):
+            chunk_start_s = time.perf_counter()
             res = step_fn(slot, token_budget=token_budget, context=context)
-            cb = slot.metadata.get("prefill_callback")
-            if callable(cb):
-                try:
-                    cb(
-                        {
-                            "prompt_tokens": int(slot.prompt_len),
-                            "processed_tokens": min(
-                                int(slot.prompt_len),
-                                int(slot.prompt_tokens_done) + int(res.tokens_consumed),
-                            ),
-                            "chunk_tokens": int(res.tokens_consumed),
-                        }
-                    )
-                except _StreamCancelled:
-                    ev = getattr(slot, "cancel_event", None)
-                    if ev is not None and callable(getattr(ev, "set", None)):
-                        ev.set()
-                except Exception:
-                    pass
+            _emit_v3_prefill_progress(res, chunk_start_s)
             return res
 
         if self.qwen4_coordinator is not None:
+            chunk_start_s = time.perf_counter()
             res = self.qwen4_coordinator.prefill_chunk(
                 slot, token_budget=token_budget, context=context
             )
-            cb = slot.metadata.get("prefill_callback")
-            if callable(cb):
-                try:
-                    cb(
-                        {
-                            "prompt_tokens": int(slot.prompt_len),
-                            "processed_tokens": min(
-                                int(slot.prompt_len),
-                                int(slot.prompt_tokens_done) + int(res.tokens_consumed),
-                            ),
-                            "chunk_tokens": int(res.tokens_consumed),
-                        }
-                    )
-                except _StreamCancelled:
-                    ev = getattr(slot, "cancel_event", None)
-                    if ev is not None and callable(getattr(ev, "set", None)):
-                        ev.set()
-                except Exception:
-                    pass
+            _emit_v3_prefill_progress(res, chunk_start_s)
             return res
 
         gen_kwargs = dict(slot.metadata.get("generation_kwargs") or {})

@@ -1161,7 +1161,7 @@ def test_a_producer_supplied_wall_clock_is_kept():
     state = _fake_state()
     state.last_metrics = []
     openai._record_request_metrics(
-        state, {"request_id": "r1", "completed_at_s": 1234.5}
+        state, {"request_id": "r-wall-clock-kept", "completed_at_s": 1234.5}
     )
     assert state.last_metrics[-1]["completed_at_s"] == 1234.5
 
@@ -1229,3 +1229,261 @@ def test_dashboard_stream_snapshot_is_strict_json_with_the_idle_sweep_off(monkey
     # the strict-JSON check a browser applies.
     wire = json.dumps(openai._json_safe(snapshot), allow_nan=False)
     assert json.loads(wire)["session_bank"]["idle_ttl_s"] is None
+
+
+# ---- V3 prefill_callback contract (#753 / PR #754) ------------------------
+
+
+def _assert_swift_prefill_state_contract(payload: dict) -> None:
+    """Strict mirror of MTPLXApp's Swift `PrefillState` Codable schema."""
+    import math
+
+    # Required non-optional properties in DashboardModels.swift:450-453.
+    assert isinstance(payload.get("phase"), str) and payload["phase"]
+    assert isinstance(payload.get("tokens_total"), int) and not isinstance(
+        payload.get("tokens_total"), bool
+    )
+    int_fields = (
+        "tokens_done",
+        "cached_tokens",
+        "new_prefill_tokens",
+        "chunk_size",
+        "ssd_cached_tokens",
+        "ssd_suffix_tokens",
+    )
+    float_fields = (
+        "elapsed_s",
+        "prompt_eval_time_s",
+        "prefill_tok_s",
+        "prefill_compute_tok_s",
+        "prefill_wall_tok_s",
+        "cumulative_prefill_tok_s",
+        "live_prefill_tok_s",
+        "chunk_elapsed_s",
+        "chunk_prefill_tok_s",
+        "ssd_restore_s",
+        "started_s",
+    )
+    bool_fields = ("cache_hit", "ssd_cache_hit")
+    str_fields = ("cache_source",)
+    for key in int_fields:
+        val = payload.get(key)
+        if val is not None:
+            assert isinstance(val, int) and not isinstance(val, bool), f"{key}={val!r}"
+    for key in float_fields:
+        val = payload.get(key)
+        if val is not None:
+            assert (
+                isinstance(val, (int, float))
+                and not isinstance(val, bool)
+                and math.isfinite(float(val))
+            ), f"{key}={val!r}"
+    for key in bool_fields:
+        val = payload.get(key)
+        if val is not None:
+            assert isinstance(val, bool), f"{key}={val!r}"
+    for key in str_fields:
+        val = payload.get(key)
+        if val is not None:
+            assert isinstance(val, str), f"{key}={val!r}"
+
+
+@pytest.mark.parametrize("lane", ["runtime_v3", "qwen4_coordinator"])
+def test_v3_prefill_chunk_emits_prefill_state_contract_and_clears_on_completion(lane):
+    """V3 prefill callbacks must carry the `phase` and `tokens_total` fields
+    required by MTPLXApp's `PrefillState` decoder, and must emit
+    `phase="completed"` so decode-phase snapshots clear `prefill_state`."""
+    from mtplx.batching.v3_scheduler import V3PrefillStepResult
+
+    state = _fake_state()
+    req_id = f"chatcmpl-v3-{lane}"
+    cancel_ev = Event()
+    state.dashboard.in_flight.register(
+        InFlightHandle(
+            request_id=req_id,
+            cancel_event=cancel_ev,
+            started_s=time.time(),
+            model="mtplx-test-model",
+            prompt_tokens=1024,
+        )
+    )
+
+    events = []
+
+    def on_prefill(payload):
+        events.append(dict(payload))
+        openai._dashboard_publish_prefill(
+            state, request_id=req_id, payload=payload, session_id="s-v3"
+        )
+
+    steps = iter(
+        [
+            V3PrefillStepResult(tokens_consumed=512, done_prefill=False),
+            V3PrefillStepResult(tokens_consumed=512, done_prefill=True),
+        ]
+    )
+
+    def fake_prefill_chunk(slot, *, token_budget, context):
+        assert token_budget == 512
+        return next(steps)
+
+    hooks = openai._ServerV3SchedulerHooks(state)
+    hooks.qwen4_coordinator = None
+    if lane == "runtime_v3":
+        state.runtime.v3_prefill_chunk = fake_prefill_chunk
+    else:
+        hooks.qwen4_coordinator = SimpleNamespace(prefill_chunk=fake_prefill_chunk)
+
+    slot = SimpleNamespace(
+        prompt_len=1024,
+        prompt_tokens_done=0,
+        cancel_event=cancel_ev,
+        metadata={"prefill_callback": on_prefill},
+    )
+
+    client = TestClient(create_app(state))
+
+    hooks.prefill_chunk(slot, token_budget=512, context=None)
+    snap_mid = client.get("/v1/mtplx/snapshot").json()
+    wire_mid = json.dumps(openai._json_safe(snap_mid), allow_nan=False)
+    ps = json.loads(wire_mid)["in_flight"][0]["prefill_state"]
+    assert ps is not None
+    _assert_swift_prefill_state_contract(ps)
+    assert ps["phase"] == "chunk"
+    assert ps["tokens_total"] == 1024
+    assert ps["tokens_done"] == 512
+    assert ps["cached_tokens"] == 0
+    assert ps["new_prefill_tokens"] == 1024
+    assert ps["chunk_size"] == 512
+    assert ps["prompt_tokens"] == 1024
+    assert ps["processed_tokens"] == 512
+    assert ps["chunk_tokens"] == 512
+
+    # The SSE snapshot serializer must carry the exact same strict-JSON contract.
+    sse_wire = json.dumps(
+        openai._json_safe(openai._mtplx_dashboard_snapshot(state)), allow_nan=False
+    )
+    _assert_swift_prefill_state_contract(
+        json.loads(sse_wire)["in_flight"][0]["prefill_state"]
+    )
+
+    slot.prompt_tokens_done = 512
+    hooks.prefill_chunk(slot, token_budget=512, context=None)
+    _assert_swift_prefill_state_contract(events[-1])
+    assert events[-1]["phase"] == "completed"
+    assert events[-1]["tokens_total"] == 1024
+    assert events[-1]["tokens_done"] == 1024
+    assert events[-1]["cache_hit"] is False
+    assert events[-1]["cache_source"] == "none"
+    snap_done = client.get("/v1/mtplx/snapshot").json()
+    assert snap_done["in_flight"][0]["prefill_state"] is None
+
+
+def test_v3_prefill_cached_prefix_completion_reports_cache_hit_and_new_tokens():
+    from mtplx.batching.v3_scheduler import V3PrefillStepResult
+
+    state = _fake_state()
+    req_id = "chatcmpl-v3-cached"
+    cancel_ev = Event()
+    state.dashboard.in_flight.register(
+        InFlightHandle(
+            request_id=req_id,
+            cancel_event=cancel_ev,
+            started_s=time.time(),
+            model="mtplx-test-model",
+            prompt_tokens=1000,
+        )
+    )
+    events = []
+
+    def on_prefill(payload):
+        events.append(dict(payload))
+        openai._dashboard_publish_prefill(
+            state, request_id=req_id, payload=payload, session_id="s-cached"
+        )
+
+    hooks = openai._ServerV3SchedulerHooks(state)
+    hooks.qwen4_coordinator = None
+    state.runtime.v3_prefill_chunk = lambda slot, *, token_budget, context: (
+        V3PrefillStepResult(tokens_consumed=200, done_prefill=True)
+    )
+    slot = SimpleNamespace(
+        prompt_len=1000,
+        prompt_tokens_done=800,
+        prefix_restored_tokens=800,
+        cancel_event=cancel_ev,
+        metadata={
+            "prefill_callback": on_prefill,
+            "session_cache_hit": True,
+            "session_cache_source": "ram",
+        },
+    )
+
+    hooks.prefill_chunk(slot, token_budget=512, context=None)
+    assert len(events) == 1
+    _assert_swift_prefill_state_contract(events[0])
+    assert events[0]["phase"] == "completed"
+    assert events[0]["tokens_total"] == 1000
+    assert events[0]["tokens_done"] == 1000
+    assert events[0]["cached_tokens"] == 800
+    assert events[0]["new_prefill_tokens"] == 200
+    assert events[0]["cache_hit"] is True
+    assert events[0]["cache_source"] == "ram"
+    assert state.dashboard.in_flight.get(req_id).prefill_state is None
+
+
+def test_dashboard_publish_prefill_normalizes_missing_required_keys():
+    """Defensive guarantee: even a partial callback cannot emit a PrefillState
+    that breaks MTPLXApp's strict Codable decoder."""
+    state = _fake_state()
+    state.dashboard.in_flight.register(
+        InFlightHandle(
+            request_id="req-partial",
+            cancel_event=Event(),
+            started_s=time.time(),
+            prompt_tokens=256,
+        )
+    )
+    openai._dashboard_publish_prefill(
+        state,
+        request_id="req-partial",
+        session_id="s-partial",
+        payload={"processed_tokens": 128},
+    )
+    ps = state.dashboard.in_flight.get("req-partial").prefill_state
+    assert ps is not None
+    _assert_swift_prefill_state_contract(ps)
+    assert ps["phase"] == "chunk"
+    assert ps["tokens_total"] == 256
+
+
+@pytest.mark.parametrize("lane", ["runtime_v3", "qwen4_coordinator"])
+def test_v3_prefill_chunk_sets_cancel_event_on_stream_cancelled(lane):
+    from mtplx.batching.v3_scheduler import V3PrefillStepResult
+
+    state = _fake_state()
+    cancel_ev = Event()
+
+    def raise_cancelled(_payload):
+        raise openai._StreamCancelled("client disconnected")
+
+    def fake_prefill_chunk(slot, *, token_budget, context):
+        return V3PrefillStepResult(tokens_consumed=256, done_prefill=False)
+
+    hooks = openai._ServerV3SchedulerHooks(state)
+    hooks.qwen4_coordinator = None
+    if lane == "runtime_v3":
+        state.runtime.v3_prefill_chunk = fake_prefill_chunk
+    else:
+        hooks.qwen4_coordinator = SimpleNamespace(prefill_chunk=fake_prefill_chunk)
+
+    slot = SimpleNamespace(
+        prompt_len=1024,
+        prompt_tokens_done=0,
+        cancel_event=cancel_ev,
+        metadata={"prefill_callback": raise_cancelled},
+    )
+
+    res = hooks.prefill_chunk(slot, token_budget=256, context=None)
+    assert res.tokens_consumed == 256
+    assert cancel_ev.is_set() is True
