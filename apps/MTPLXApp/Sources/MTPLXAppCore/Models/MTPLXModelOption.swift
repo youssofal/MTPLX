@@ -2028,7 +2028,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             ],
             sizeBytes: 52_224_670_754,
             peakMemoryGiB: 64.0,
-            ssdResidentMemoryGiB: 40.0,
+            ssdResidentMemoryGiB: 43.0,
             recommendedFor: [.modernApple]
         ),
         // Qwen 4 35B-A3B FP16 precision siblings: the same quantized packs,
@@ -2093,7 +2093,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             ],
             sizeBytes: 52_224_677_072,
             peakMemoryGiB: 64.0,
-            ssdResidentMemoryGiB: 40.0,
+            ssdResidentMemoryGiB: 43.0,
             recommendedFor: [.legacyApple]
         ),
         // Qwen 3.8 Flash-Next (day-0 native, 2026-08-26): the 125B-A6B
@@ -2696,13 +2696,15 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     /// Ordered fresh-user model matrix shared by the top-left picker and
     /// first-run onboarding: one list per memory tier (13) and chip tier (2).
     /// The V3 flagships lead wherever they fit. Qwen 4 35B-A3B leads from
-    /// 36 GiB (Bare Speed), 48 GiB (Optimized Speed) and 64 GiB (Optimized
-    /// Quality); Inkling 2 Mini Bare Speed leads from 24 to 35 GiB; the 9B
-    /// class leads from 16 to 23 GiB; below that the 4B pair is the whole
-    /// list. M1 and M2 Macs get the FP16 sibling of every pack that has one,
-    /// and the 4B pair as built (no FP16 4B exists), so an 8 GB M1 or M2 has
-    /// a model it can pick. Mirrors model_catalog.recommended_catalog_ids row
-    /// for row; tests/fixtures/release_2114_recommendations.json pins both.
+    /// 36 GiB (Bare Speed), 48 to 64 GiB (Optimized Speed) and 96 GiB
+    /// (Optimized Quality); on 32 GiB Macs Inkling 2 Mini Bare Speed leads
+    /// and Qwen 4 35B-A3B Bare Speed sits below Inkling/27B as a tight fit;
+    /// Inkling 2 Mini Bare Speed leads from 24 to 35 GiB; the 9B class leads
+    /// from 16 to 23 GiB; below that the 4B pair is the whole list. M1 and
+    /// M2 Macs get the FP16 sibling of every pack that has one, and the 4B
+    /// pair as built (no FP16 4B exists), so an 8 GB M1 or M2 has a model it
+    /// can pick. Mirrors model_catalog.recommended_catalog_ids row for row;
+    /// tests/fixtures/release_2114_recommendations.json pins both.
     ///
     /// Bonsai 2 joins at this bound, with the 9B class.
     public static let bonsaiRecommendationMinGiB: Double = 16.0
@@ -2756,10 +2758,12 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             return lead + small + bonsai + tinyIDs
         }
         if hardware.unifiedMemoryGiB < 48 {
-            // 32 GiB: Inkling 2 Mini Bare Speed leads, then Qwen 3.8 27B Optimized Speed.
+            // 32 GiB: Inkling 2 Mini Bare Speed leads, then Qwen 3.8 27B Optimized Speed,
+            //         with Qwen 4 35B-A3B Bare Speed right below Inkling/27B as a tight fit.
             // 36 GiB: Qwen 4 35B-A3B Bare Speed leads; its n-gram table streams from SSD.
             let lead = (hardware.unifiedMemoryGiB >= 36 ? [qwen4Bare] : [])
                 + inkling.prefix(1) + trio38.prefix(1) + inkling.dropFirst() + trio38.dropFirst()
+                + (hardware.unifiedMemoryGiB < 36 ? [qwen4Bare] : [])
             if legacy {
                 return lead + small + [speed27, gemma, speed35, quality27] + tinyIDs
             }
@@ -2768,8 +2772,11 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         if hardware.unifiedMemoryGiB < 64 {
             return [qwen4Speed, qwen4Bare] + tail
         }
+        if hardware.unifiedMemoryGiB < 96 {
+            return [qwen4Speed, qwen4Bare, qwen4Quality] + tail
+        }
         // Flash-Next joins on M3 and later from 96 GiB; no FP16 build exists.
-        guard !legacy, hardware.unifiedMemoryGiB >= 96 else {
+        guard !legacy else {
             return qwen4Lead + tail
         }
         if hardware.unifiedMemoryGiB < 192 {

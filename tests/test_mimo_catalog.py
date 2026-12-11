@@ -179,7 +179,8 @@ def test_the_legacy_tier_never_lists_mimo(memory_gib):
     (32.0, "inkling2-mini-bare-speed"),
     (36.0, "qwen4-35b-a3b-bare-speed"),
     (48.0, "qwen4-35b-a3b-optimized-speed"),
-    (64.0, "qwen4-35b-a3b-optimized-quality"),
+    (64.0, "qwen4-35b-a3b-optimized-speed"),
+    (96.0, "qwen4-35b-a3b-optimized-quality"),
     (256.0, "qwen4-35b-a3b-optimized-quality"),
     (None, "qwen35-4b-optimized-speed"),
 ])

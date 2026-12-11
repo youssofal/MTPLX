@@ -635,7 +635,7 @@ def test_qwen4_35b_catalog_recommendations_and_separated_memory_budgets() -> Non
     # Separated SSD vs GPU-pinned budgets while keeping peak_memory_gib synced.
     assert (bare.ssd_resident_memory_gib, bare.gpu_pinned_memory_gib) == (24.0, 36.0)
     assert (opt_speed.ssd_resident_memory_gib, opt_speed.gpu_pinned_memory_gib) == (26.0, 38.0)
-    assert (opt_qual.ssd_resident_memory_gib, opt_qual.gpu_pinned_memory_gib) == (40.0, 52.0)
+    assert (opt_qual.ssd_resident_memory_gib, opt_qual.gpu_pinned_memory_gib) == (43.0, 55.0)
     assert bare.peak_memory_gib == 36.0
     assert opt_speed.peak_memory_gib == 48.0
 
@@ -649,7 +649,9 @@ def test_qwen4_35b_catalog_recommendations_and_separated_memory_budgets() -> Non
     assert mc.recommended_ngram_table_mode(opt_qual, ram_gib=64) == "ssd"
     assert mc.recommended_ngram_table_mode(opt_qual, ram_gib=96) == "gpu"
 
-    # Feasibility uses SSD resident (~24 GiB) on 36 GB in auto mode -> recommended.
+    # Feasibility uses SSD resident (~24 GiB) on 36 GB in auto mode -> recommended;
+    # Optimized Quality (43.0 GiB measured SSD peak -> 64.5 GiB comfortable) is tight_fit on 64 GB
+    # and recommended from 96 GB+.
     assert mc.evaluate_feasibility(bare, chip_tier=mc.MODERN_TIER, ram_gib=36).verdict == "recommended"
     assert (
         mc.evaluate_feasibility(bare, chip_tier=mc.MODERN_TIER, ram_gib=36, ngram_table="gpu").verdict
@@ -660,6 +662,9 @@ def test_qwen4_35b_catalog_recommendations_and_separated_memory_budgets() -> Non
         mc.evaluate_feasibility(bare, chip_tier=mc.MODERN_TIER, ram_gib=32, ngram_table="gpu").verdict
         == "insufficient_memory"
     )
+    assert mc.evaluate_feasibility(opt_speed, chip_tier=mc.MODERN_TIER, ram_gib=64).verdict == "recommended"
+    assert mc.evaluate_feasibility(opt_qual, chip_tier=mc.MODERN_TIER, ram_gib=64).verdict == "tight_fit"
+    assert mc.evaluate_feasibility(opt_qual, chip_tier=mc.MODERN_TIER, ram_gib=96).verdict == "recommended"
 
     # Sub-32 GB Macs never get Qwen4-35B-A3B.
     for small_ram in (8, 16, 24):
@@ -668,14 +673,17 @@ def test_qwen4_35b_catalog_recommendations_and_separated_memory_budgets() -> Non
             for mid in mc.recommended_catalog_ids(memory_gib=small_ram, chip_tier=mc.MODERN_TIER)
         )
 
-    # 32 GB falls under the 24 GiB planner envelope (21.0 + 3.0 + 1.0 GiB), so
-    # neither 35B pack is offered at 32 GB (avoids 4,096-token floor trap).
+    # 32 GB leads with Inkling 2 Mini Bare Speed and offers Qwen4-35B Bare Speed
+    # below Inkling/27B as an honest tight fit (24 GiB <= 32 GiB < 36 GiB);
+    # Optimized Speed still starts at 48 GB.
     ids_32_mod = mc.recommended_catalog_ids(memory_gib=32, chip_tier=mc.MODERN_TIER)
-    assert "qwen4-35b-a3b-bare-speed" not in ids_32_mod
+    assert ids_32_mod[0] == "inkling2-mini-bare-speed"
+    assert "qwen4-35b-a3b-bare-speed" in ids_32_mod
     assert "qwen4-35b-a3b-optimized-speed" not in ids_32_mod
-    assert "qwen4-35b-a3b-bare-speed-fp16" not in mc.recommended_catalog_ids(
-        memory_gib=32, chip_tier=mc.LEGACY_TIER
-    )
+    ids_32_leg = mc.recommended_catalog_ids(memory_gib=32, chip_tier=mc.LEGACY_TIER)
+    assert ids_32_leg[0] == "inkling2-mini-bare-speed-fp16"
+    assert "qwen4-35b-a3b-bare-speed-fp16" in ids_32_leg
+    assert "qwen4-35b-a3b-bare-speed" not in ids_32_leg
 
     # 36 GB Mac offers Bare Speed (77K ctx); Optimized Speed starts at 48 GB.
     ids_36_mod = mc.recommended_catalog_ids(memory_gib=36, chip_tier=mc.MODERN_TIER)
@@ -691,7 +699,8 @@ def test_qwen4_35b_catalog_recommendations_and_separated_memory_budgets() -> Non
     assert "qwen4-35b-a3b-bare-speed-fp16" in ids_36_leg
     assert "qwen4-35b-a3b-bare-speed" not in ids_36_leg
 
-    # 64+ GB Macs include the full trio for both tiers.
+    # 64+ GB Macs include the full trio for both tiers: Optimized Speed leads
+    # at 64 GB (Optimized Quality is tight fit), and Optimized Quality leads from 96 GB+.
     for ram in (64, 96, 128):
         mod_ids = mc.recommended_catalog_ids(memory_gib=ram, chip_tier=mc.MODERN_TIER)
         assert {
@@ -699,12 +708,17 @@ def test_qwen4_35b_catalog_recommendations_and_separated_memory_budgets() -> Non
             "qwen4-35b-a3b-optimized-speed",
             "qwen4-35b-a3b-optimized-quality",
         }.issubset(mod_ids)
+        expected_mod_lead = (
+            "qwen4-35b-a3b-optimized-speed" if ram == 64 else "qwen4-35b-a3b-optimized-quality"
+        )
+        assert mod_ids[0] == expected_mod_lead
         leg_ids = mc.recommended_catalog_ids(memory_gib=ram, chip_tier=mc.LEGACY_TIER)
         assert {
             "qwen4-35b-a3b-bare-speed-fp16",
             "qwen4-35b-a3b-optimized-speed-fp16",
             "qwen4-35b-a3b-optimized-quality-fp16",
         }.issubset(leg_ids)
+        assert leg_ids[0] == f"{expected_mod_lead}-fp16"
 
 
 def test_ple_gpu_admission_honors_memory_limit_bytes_and_simulated_tiers(

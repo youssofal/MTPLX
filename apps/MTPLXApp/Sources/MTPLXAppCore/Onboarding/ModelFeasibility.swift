@@ -83,13 +83,16 @@ public struct ModelFeasibility: Sendable {
     /// fits.
     public static func note(for verdict: ModelFeasibilityVerdict, model: MTPLXModelOption) -> String? {
         let memory = memoryRequirementGiB(for: model)
+        // Round comfortable headroom up so a fractional floor (e.g. 43 * 1.5 = 64.5)
+        // never prints "64 GB or more is comfortable" on a 64 GB tight-fit Mac.
+        let comfortableGiB = ceil(memory.comfortable)
         switch verdict {
         case .recommended:
             return nil
         case .tightFit:
-            return tr("Runs on this Mac with little room for long chats. %.0f GB or more is comfortable.", memory.comfortable)
+            return tr("Runs on this Mac with little room for long chats. %.0f GB or more is comfortable.", comfortableGiB)
         case .insufficientMemory:
-            return tr("Needs %.0f GB of memory to load and %.0f GB to run comfortably.", memory.minimum, memory.comfortable)
+            return tr("Needs %.0f GB of memory to load and %.0f GB to run comfortably.", memory.minimum, comfortableGiB)
         case .insufficientDisk(let needs):
             return tr("Needs at least %.0f GB of free disk space.", needs)
         }

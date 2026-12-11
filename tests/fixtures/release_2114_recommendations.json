@@ -141,6 +141,7 @@
       "inkling2-mini-optimized-quality",
       "qwen38-27b-bare-speed",
       "qwen38-27b-optimized-quality",
+      "qwen4-35b-a3b-bare-speed",
       "optimized-speed-v2",
       "optimized-speed",
       "mimo-v26-qwen-9b-optimized-speed",
@@ -158,6 +159,7 @@
       "inkling2-mini-optimized-speed",
       "inkling2-mini-optimized-quality",
       "qwen38-27b-bare-speed",
+      "qwen4-35b-a3b-bare-speed",
       "optimized-speed-v2",
       "optimized-speed",
       "mimo-v26-qwen-9b-optimized-speed",
@@ -181,6 +183,7 @@
       "inkling2-mini-optimized-quality-fp16",
       "qwen38-27b-bare-speed-fp16",
       "qwen38-27b-optimized-quality-fp16",
+      "qwen4-35b-a3b-bare-speed-fp16",
       "qwen35-9b-optimized-speed-fp16",
       "optimized-speed-fp16",
       "gemma4-optimized-speed",
@@ -195,6 +198,7 @@
       "inkling2-mini-optimized-speed-fp16",
       "inkling2-mini-optimized-quality-fp16",
       "qwen38-27b-bare-speed-fp16",
+      "qwen4-35b-a3b-bare-speed-fp16",
       "qwen35-9b-optimized-speed-fp16",
       "optimized-speed-fp16",
       "gemma4-optimized-speed",
@@ -377,9 +381,9 @@
     "ram_gib": 64,
     "tier": "modern",
     "raw": [
-      "qwen4-35b-a3b-optimized-quality",
       "qwen4-35b-a3b-optimized-speed",
       "qwen4-35b-a3b-bare-speed",
+      "qwen4-35b-a3b-optimized-quality",
       "inkling2-mini-bare-speed",
       "inkling2-mini-optimized-speed",
       "inkling2-mini-optimized-quality",
@@ -399,9 +403,9 @@
       "qwen35-4b-optimized-quality"
     ],
     "visible": [
-      "qwen4-35b-a3b-optimized-quality",
       "qwen4-35b-a3b-optimized-speed",
       "qwen4-35b-a3b-bare-speed",
+      "qwen4-35b-a3b-optimized-quality",
       "inkling2-mini-bare-speed",
       "inkling2-mini-optimized-speed",
       "inkling2-mini-optimized-quality",
@@ -420,15 +424,15 @@
       "qwen35-4b-optimized-speed",
       "qwen35-4b-optimized-quality"
     ],
-    "default": "qwen4-35b-a3b-optimized-quality"
+    "default": "qwen4-35b-a3b-optimized-speed"
   },
   {
     "ram_gib": 64,
     "tier": "legacy",
     "raw": [
-      "qwen4-35b-a3b-optimized-quality-fp16",
       "qwen4-35b-a3b-optimized-speed-fp16",
       "qwen4-35b-a3b-bare-speed-fp16",
+      "qwen4-35b-a3b-optimized-quality-fp16",
       "inkling2-mini-bare-speed-fp16",
       "inkling2-mini-optimized-speed-fp16",
       "inkling2-mini-optimized-quality-fp16",
@@ -445,9 +449,9 @@
       "qwen35-4b-optimized-quality"
     ],
     "visible": [
-      "qwen4-35b-a3b-optimized-quality-fp16",
       "qwen4-35b-a3b-optimized-speed-fp16",
       "qwen4-35b-a3b-bare-speed-fp16",
+      "qwen4-35b-a3b-optimized-quality-fp16",
       "inkling2-mini-bare-speed-fp16",
       "inkling2-mini-optimized-speed-fp16",
       "inkling2-mini-optimized-quality-fp16",
@@ -463,7 +467,7 @@
       "qwen35-4b-optimized-speed",
       "qwen35-4b-optimized-quality"
     ],
-    "default": "qwen4-35b-a3b-optimized-quality-fp16"
+    "default": "qwen4-35b-a3b-optimized-speed-fp16"
   },
   {
     "ram_gib": 96,

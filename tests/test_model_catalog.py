@@ -65,9 +65,11 @@ def test_inkling_trio_follows_each_tiers_first_pick_where_the_plan_admits_it():
     for ram in (16, 18):
         assert not set(inkling) & set(recommended_catalog_ids(memory_gib=ram, chip_tier=MODERN_TIER))
     assert set(inkling) & set(recommended_catalog_ids(memory_gib=24, chip_tier=MODERN_TIER)) == {inkling[0]}
-    for ram in (48, 64, 128):
+    for ram in (48, 128):
         ids = recommended_catalog_ids(memory_gib=ram, chip_tier=MODERN_TIER)
         assert ids[ids.index("qwen4-35b-a3b-bare-speed") + 1 :][:3] == inkling
+    ids_64 = recommended_catalog_ids(memory_gib=64, chip_tier=MODERN_TIER)
+    assert ids_64[ids_64.index("qwen4-35b-a3b-optimized-quality") + 1 :][:3] == inkling
     for ram in (32, 64):
         assert not set(inkling) & set(recommended_catalog_ids(memory_gib=ram, chip_tier=LEGACY_TIER))
     for model_id in inkling:
@@ -213,14 +215,18 @@ def test_recommended_ids_mirror_app_ram_tiers():
         "qwen35-4b-optimized-speed",
         "qwen35-4b-optimized-quality",
     ]
-    assert recommended_catalog_ids(memory_gib=32, chip_tier=MODERN_TIER)[:2] == [
+    ids_32_mod = recommended_catalog_ids(memory_gib=32, chip_tier=MODERN_TIER)
+    assert ids_32_mod[:7] == [
         inkling[0],
         trio38[0],
+        *inkling[1:],
+        *trio38[1:],
+        "qwen4-35b-a3b-bare-speed",
     ]
     assert recommended_catalog_ids(memory_gib=64, chip_tier=MODERN_TIER) == [
-        "qwen4-35b-a3b-optimized-quality",
         "qwen4-35b-a3b-optimized-speed",
         "qwen4-35b-a3b-bare-speed",
+        "qwen4-35b-a3b-optimized-quality",
         *inkling,
         *trio38,
         "optimized-speed-v2",
@@ -236,9 +242,9 @@ def test_recommended_ids_mirror_app_ram_tiers():
         "qwen35-4b-optimized-quality",
     ]
     assert recommended_catalog_ids(memory_gib=64, chip_tier=LEGACY_TIER) == [
-        "qwen4-35b-a3b-optimized-quality-fp16",
         "qwen4-35b-a3b-optimized-speed-fp16",
         "qwen4-35b-a3b-bare-speed-fp16",
+        "qwen4-35b-a3b-optimized-quality-fp16",
         *inkling_fp16,
         *trio38_fp16,
         "optimized-speed-fp16",
@@ -249,6 +255,15 @@ def test_recommended_ids_mirror_app_ram_tiers():
         "qwen35-9b-optimized-speed-fp16",
         "qwen35-4b-optimized-speed",
         "qwen35-4b-optimized-quality",
+    ]
+    assert recommended_catalog_ids(memory_gib=96, chip_tier=MODERN_TIER)[:2] == [
+        "qwen4-35b-a3b-optimized-quality",
+        "qwen4-35b-a3b-optimized-speed",
+    ]
+    assert recommended_catalog_ids(memory_gib=96, chip_tier=LEGACY_TIER)[:3] == [
+        "qwen4-35b-a3b-optimized-quality-fp16",
+        "qwen4-35b-a3b-optimized-speed-fp16",
+        "qwen4-35b-a3b-bare-speed-fp16",
     ]
     assert recommended_catalog_ids(memory_gib=36, chip_tier=LEGACY_TIER) == [
         "qwen4-35b-a3b-bare-speed-fp16",
@@ -300,7 +315,9 @@ def test_recommended_models_filter_by_peak_memory():
         "qwen35-4b-optimized-quality",
     ]
     default = default_catalog_model(memory_gib=64, chip_tier=MODERN_TIER)
-    assert default is not None and default.id == "qwen4-35b-a3b-optimized-quality"
+    assert default is not None and default.id == "qwen4-35b-a3b-optimized-speed"
+    default_96 = default_catalog_model(memory_gib=96, chip_tier=MODERN_TIER)
+    assert default_96 is not None and default_96.id == "qwen4-35b-a3b-optimized-quality"
     legacy_default = default_catalog_model(memory_gib=32, chip_tier=LEGACY_TIER)
     assert legacy_default is not None and legacy_default.id == "inkling2-mini-bare-speed-fp16"
     legacy_32 = [model.id for model in recommended_models(memory_gib=32, chip_tier=LEGACY_TIER)]
@@ -643,9 +660,19 @@ def test_select_default_model_keeps_v3_flagship_with_enough_memory(monkeypatch):
             "memory_gib": 64.0,
         }
     )
-    assert selection.model == "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality"
-    assert selection.display_name == "Qwen 4 35B-A3B Optimized Quality"
+    assert selection.model == "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed"
+    assert selection.display_name == "Qwen 4 35B-A3B Optimized Speed"
     assert "9B" not in selection.reason
+
+    selection_96 = select_default_model(
+        hardware={
+            "chip": "Apple M4 Max",
+            "apple_silicon_generation": "m4",
+            "memory_gib": 96.0,
+        }
+    )
+    assert selection_96.model == "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality"
+    assert selection_96.display_name == "Qwen 4 35B-A3B Optimized Quality"
 
 
 def test_select_default_model_uses_v3_tiers_at_32_and_36(monkeypatch):

@@ -48,7 +48,8 @@ final class V3OnboardingAndDrafterCopyTests: XCTestCase {
         let expected: [(Int64, ModelPickChoice, String, String)] = [
             (36, .curatedQwen4BareSpeed, "Qwen 4 35B-A3B Bare Speed", "qwen4-35b-a3b-bare-speed"),
             (48, .curatedQwen4OptimizedSpeed, "Qwen 4 35B-A3B Optimized Speed", "qwen4-35b-a3b-optimized-speed"),
-            (64, .curatedQwen4OptimizedQuality, "Qwen 4 35B-A3B Optimized Quality", "qwen4-35b-a3b-optimized-quality"),
+            (64, .curatedQwen4OptimizedSpeed, "Qwen 4 35B-A3B Optimized Speed", "qwen4-35b-a3b-optimized-speed"),
+            (96, .curatedQwen4OptimizedQuality, "Qwen 4 35B-A3B Optimized Quality", "qwen4-35b-a3b-optimized-quality"),
             (128, .curatedQwen4OptimizedQuality, "Qwen 4 35B-A3B Optimized Quality", "qwen4-35b-a3b-optimized-quality"),
         ]
         for (generation, suffix) in [("m5", ""), ("m2", "-fp16")] {
@@ -65,9 +66,15 @@ final class V3OnboardingAndDrafterCopyTests: XCTestCase {
                     if case .insufficientMemory = row.verdict { XCTFail("\(generation) \(gib): \(row.id) is offered and cannot load") }
                 }
             }
-            // Below 36 GiB the family is not offered.
-            let small = ModelPickStep.makePreparedRows(for: mac(generation, gib: 32), library: library)
-            XCTAssertFalse(small.contains { $0.id.hasPrefix("qwen4-35b") }, generation)
+            // At 32 GiB Inkling leads and Qwen 4 Bare Speed is offered below as a tight fit;
+            // below 32 GiB the family is not offered.
+            let small32 = ModelPickStep.makePreparedRows(for: mac(generation, gib: 32), library: library)
+            XCTAssertEqual(small32.first?.id, "inkling2-mini-bare-speed" + suffix, generation)
+            let bare32 = try XCTUnwrap(small32.first { $0.id == "qwen4-35b-a3b-bare-speed" + suffix }, generation)
+            XCTAssertEqual(bare32.verdict, .tightFit, generation)
+            XCTAssertFalse(small32.contains { $0.id.hasPrefix("qwen4-35b-a3b-optimized") }, generation)
+            let small24 = ModelPickStep.makePreparedRows(for: mac(generation, gib: 24), library: library)
+            XCTAssertFalse(small24.contains { $0.id.hasPrefix("qwen4-35b") }, generation)
         }
         // Each catalog row has its card, and the card names the catalog's own text.
         for id in ["qwen4-35b-a3b-bare-speed", "qwen4-35b-a3b-optimized-speed", "qwen4-35b-a3b-optimized-quality"] {
@@ -111,10 +118,14 @@ final class V3OnboardingAndDrafterCopyTests: XCTestCase {
         )
         let badged = afterInstall.filter(\.servedByNativeEngine).map(\.id)
         XCTAssertEqual(badged, [
-            "qwen4-35b-a3b-optimized-quality",
             "qwen4-35b-a3b-optimized-speed",
             "qwen4-35b-a3b-bare-speed",
+            "qwen4-35b-a3b-optimized-quality",
         ])
+        XCTAssertEqual(
+            afterInstall.first { $0.id == "qwen4-35b-a3b-optimized-quality" }?.verdict,
+            .tightFit
+        )
         XCTAssertEqual(beforeInstall.map(\.id), afterInstall.map(\.id))
     }
 

@@ -4191,12 +4191,13 @@ final class MTPLXAppCoreTests: XCTestCase {
             includeInstalledOverrides: false
         ).map(\.id)
 
-        // Qwen 4 35B-A3B leads as its FP16 siblings (MTPLX 3), then the Inkling
-        // 2 Mini and Qwen 3.8 FP16 trios, then the 3.6 lane and the 4B pair.
+        // Qwen 4 35B-A3B leads as its FP16 siblings (Optimized Speed #1 on 64 GiB,
+        // with Bare Speed next and Optimized Quality listed below as a tight fit),
+        // then the Inkling 2 Mini and Qwen 3.8 FP16 trios, then the 3.6 lane and 4B pair.
         XCTAssertEqual(ids, [
-            "qwen4-35b-a3b-optimized-quality-fp16",
             "qwen4-35b-a3b-optimized-speed-fp16",
             "qwen4-35b-a3b-bare-speed-fp16",
+            "qwen4-35b-a3b-optimized-quality-fp16",
             "inkling2-mini-bare-speed-fp16",
             "inkling2-mini-optimized-speed-fp16",
             "inkling2-mini-optimized-quality-fp16",
@@ -4232,13 +4233,15 @@ final class MTPLXAppCoreTests: XCTestCase {
         ).map(\.id)
 
         // Inkling 2 Mini Bare Speed FP16 leads at 32 GiB (MTPLX 3), Qwen 3.8
-        // Optimized Speed FP16 follows, then the rest of both trios.
-        XCTAssertEqual(Array(ids.prefix(5)), [
+        // Optimized Speed FP16 follows, then the rest of both trios and Qwen 4
+        // 35B-A3B Bare Speed FP16 as a tight fit.
+        XCTAssertEqual(Array(ids.prefix(6)), [
             "inkling2-mini-bare-speed-fp16",
             "qwen38-27b-optimized-speed-fp16",
             "inkling2-mini-optimized-speed-fp16",
             "inkling2-mini-optimized-quality-fp16",
             "qwen38-27b-bare-speed-fp16",
+            "qwen4-35b-a3b-bare-speed-fp16",
         ])
         XCTAssertFalse(ids.contains("qwen38-27b-optimized-quality-fp16"))
         XCTAssertFalse(ids.contains("qwen38-27b-optimized-speed"))
@@ -4343,14 +4346,16 @@ final class MTPLXAppCoreTests: XCTestCase {
         ).map(\.id)
 
         // 32 GiB: Inkling 2 Mini Bare Speed leads (MTPLX 3), Qwen 3.8 Optimized
-        // Speed follows; the memory filter hides Qwen 3.8 Optimized Quality
-        // (33 GiB peak) on this tier.
+        // Speed follows, and Qwen 4 35B-A3B Bare Speed sits right below Inkling/27B
+        // as a tight fit; the memory filter hides Qwen 3.8 Optimized Quality
+        // (33 GiB peak) and the heavier Qwen 4 tiers on this tier.
         XCTAssertEqual(ids, [
             "inkling2-mini-bare-speed",
             "qwen38-27b-optimized-speed",
             "inkling2-mini-optimized-speed",
             "inkling2-mini-optimized-quality",
             "qwen38-27b-bare-speed",
+            "qwen4-35b-a3b-bare-speed",
             "optimized-speed-v2",
             "optimized-speed",
             "mimo-v26-qwen-9b-optimized-speed",

@@ -229,6 +229,6 @@ def test_swift_catalog_matches_python_on_the_quality_pack():
     assert f"sizeBytes: {pack.size_bytes:_}" in swift
     assert f"peakMemoryGiB: {pack.peak_memory_gib}" in swift
     assert 'hfModelID: "Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Quality"' in swift
-    assert "hardware.unifiedMemoryGiB < 192" in swift and "hardware.unifiedMemoryGiB >= 96" in swift
+    assert "hardware.unifiedMemoryGiB < 192" in swift and "hardware.unifiedMemoryGiB < 96" in swift
     feasibility = Path("apps/MTPLXApp/Sources/MTPLXAppCore/Onboarding/ModelFeasibility.swift").read_text()
     assert "memorySafetyFactor: Double = 1.5" in feasibility

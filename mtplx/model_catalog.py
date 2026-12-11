@@ -427,8 +427,9 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality",
         size_bytes=52_224_670_754,
         peak_memory_gib=64.0,
-        ssd_resident_memory_gib=40.0,
-        gpu_pinned_memory_gib=52.0,
+        # Measured M5 Max serving peak with SSD n-gram streaming + Lossless DFlash2: 43.0 GiB.
+        ssd_resident_memory_gib=43.0,
+        gpu_pinned_memory_gib=55.0,
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=(
             "mtplx-qwen4-35b-a3b-optimized-quality",
@@ -498,8 +499,8 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality-FP16",
         size_bytes=52_224_677_072,
         peak_memory_gib=64.0,
-        ssd_resident_memory_gib=40.0,
-        gpu_pinned_memory_gib=52.0,
+        ssd_resident_memory_gib=43.0,
+        gpu_pinned_memory_gib=55.0,
         recommended_tiers=frozenset({LEGACY_TIER}),
         aliases=(
             "mtplx-qwen4-35b-a3b-optimized-quality-fp16",
@@ -1260,10 +1261,13 @@ def recommended_catalog_ids(
         return [*inkling_24, *small, "bonsai-2-27b-optimized-speed", *tiny_ids]
 
     if memory_gib < 48:
-        # 32 GB: Inkling 2 Mini Bare-Speed #1, then Qwen 3.8 27B Opt-Speed.
+        # 32 GB: Inkling 2 Mini Bare-Speed #1, then Qwen 3.8 27B Opt-Speed, with
+        #        Qwen4-35B Bare-Speed right below Inkling/27B as an honest tight fit
+        #        (24 GiB SSD resident <= 32 GiB < 36 GiB comfortable floor).
         # 36 GB: Qwen4-35B Bare-Speed #1 (fits 36 GB w/ 77K ctx via SSD n-gram),
         #        then Inkling 2 Mini Bare-Speed, then Qwen 3.8 27B Opt-Speed.
         lead_qwen4 = [qwen4_bare] if memory_gib >= 36 else []
+        tight_qwen4 = [qwen4_bare] if memory_gib < 36 else []
         lead_inkling = [inkling_trio[0]] if inkling_trio else []
         rest_inkling = inkling_trio[1:] if inkling_trio else []
         if speed27_v2 is None:
@@ -1273,6 +1277,7 @@ def recommended_catalog_ids(
                 trio38[0],
                 *rest_inkling,
                 *trio38[1:],
+                *tight_qwen4,
                 *small,
                 speed27,
                 "gemma4-optimized-speed",
@@ -1286,6 +1291,7 @@ def recommended_catalog_ids(
             trio38[0],
             *rest_inkling,
             *trio38[1:],
+            *tight_qwen4,
             speed27_v2,
             speed27,
             *small,
@@ -1296,9 +1302,10 @@ def recommended_catalog_ids(
             *tiny_ids,
         ]
 
-    # 48+ GiB: Qwen4-35B leads every tier (Opt-Speed at 48 GB; Opt-Quality at
-    # 64+ GB), with Flash-Next joining on modern M3-M5 Macs from 96 GiB and
-    # pairing right beside Qwen4-35B Opt-Quality from 192 GiB.
+    # 48+ GiB: Qwen4-35B leads every tier (Opt-Speed at 48-64 GB, where 64 GB
+    # keeps 48 GiB usable GPU RAM so 43 GiB Opt-Quality is a tight fit;
+    # Opt-Quality leads from 96+ GB), with Flash-Next joining on modern M3-M5
+    # Macs from 96 GiB and pairing right beside Qwen4-35B Opt-Quality from 192 GiB.
     tail_common = [
         *inkling_trio,
         *trio38,
@@ -1317,7 +1324,7 @@ def recommended_catalog_ids(
         return [qwen4_opt_s, qwen4_bare, *tail_common]
 
     if memory_gib < 96:
-        return [qwen4_opt_q, qwen4_opt_s, qwen4_bare, *tail_common]
+        return [qwen4_opt_s, qwen4_bare, qwen4_opt_q, *tail_common]
 
     if memory_gib < 192:
         if chip_tier == LEGACY_TIER:

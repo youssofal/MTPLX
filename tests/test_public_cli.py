@@ -1291,7 +1291,7 @@ def test_start_auto_default_can_route_to_fp16(monkeypatch, tmp_path, capsys):
 
     payload = json.loads(capsys.readouterr().out)
     assert code == 0
-    assert payload["model"] == "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality-FP16"
+    assert payload["model"] == "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16"
     assert payload["default_model_selection"]["variant"] == "fp16"
     assert "FP16 build for M1 and M2 Macs" in payload["default_model_selection"]["precision"]
 
@@ -1306,8 +1306,8 @@ def test_start_default_openwebui_dry_run_uses_resolved_model(
 
     payload = json.loads(capsys.readouterr().out)
     assert code == 0
-    assert payload["model"] == "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality"
-    assert payload["openwebui"]["model_id"] == "mtplx-qwen4-35b-a3b-optimized-quality"
+    assert payload["model"] == "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed"
+    assert payload["openwebui"]["model_id"] == "mtplx-qwen4-35b-a3b-optimized-speed"
     assert payload["openwebui"]["model_id"] != "none"
     assert f"--model {payload['model']}" in payload["openwebui"]["server_command"]
     assert "--model None" not in payload["openwebui"]["server_command"]
@@ -3243,7 +3243,7 @@ def test_tune_default_dry_run_is_not_legacy_models_path(monkeypatch, tmp_path, c
     assert code == 2
     assert payload["error"] == "unsupported_tune_model"
     assert payload["model_family"] == "qwen4_moe"
-    assert str(payload["model"]).endswith("Qwen4-35B-A3B-MTPLX-Optimized-Quality")
+    assert str(payload["model"]).endswith("Qwen4-35B-A3B-MTPLX-Optimized-Speed")
     assert not str(payload["model"]).startswith("models/")
     assert "adaptive speculation" in payload["detail"]
     assert "candidates" not in payload
