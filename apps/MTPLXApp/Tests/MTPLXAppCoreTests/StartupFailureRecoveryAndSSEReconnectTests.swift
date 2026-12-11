@@ -773,4 +773,32 @@ final class StartupFailureRecoveryAndSSEReconnectTests: XCTestCase {
         XCTAssertEqual(prefill.tokensTotal, 0)
         XCTAssertEqual(prefill.tokensDone, 2048)
     }
+
+    func testHumanizedStartFailurePrefersSpecificCompatibilityReasonOverGenericHeading() {
+        let customCodeDetail = """
+        daemon exited before /health became ready: error: model cannot run with MTPLX | \
+        reason: This model requires custom model code (auto_map) that MTPLX cannot load safely. | \
+        try: mtplx inspect MODEL | daemon exited with status 1
+        """
+        XCTAssertEqual(
+            MTPLXBackendStore.humanizedStartFailure(
+                DaemonSupervisorError.launchFailed(customCodeDetail),
+                port: 8399
+            ),
+            "This model requires custom model code (auto_map) that MTPLX cannot load safely."
+        )
+
+        let missingMTPDetail = """
+        daemon exited before /health became ready: error: model cannot run with MTPLX | \
+        reason: This model's config advertises MTP, but MTPLX did not find runnable MTP weights in the folder. | \
+        mtp: exists=false, tensors=0, gate=false | daemon exited with status 1
+        """
+        XCTAssertEqual(
+            MTPLXBackendStore.humanizedStartFailure(
+                DaemonSupervisorError.launchFailed(missingMTPDetail),
+                port: 8399
+            ),
+            "This model's config advertises MTP, but MTPLX did not find runnable MTP weights in the folder."
+        )
+    }
 }

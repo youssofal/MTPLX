@@ -270,18 +270,25 @@ def split_qwen4_reasoning_text(
     *,
     thinking_enabled: bool,
     prefilled_open: bool = False,
+    allow_tool_implicit_close: bool = True,
 ) -> ReasoningTextParts:
     """Split compact Qwen4 ``<think>...</think>content`` text cleanly.
 
     Qwen4 uses compact tags with no mandatory newlines around ``<think>`` or
     ``</think>``, and treats ``<tool_call>`` as an implicit close of an active
-    thought span (keeping the ``<tool_call>`` markup in visible/tool content).
+    thought span (keeping the ``<tool_call>`` markup in visible/tool content)
+    when tools are active on the request.
     """
 
     raw = str(text or "")
     if not thinking_enabled:
         return ReasoningTextParts("", strip_qwen_style_reasoning_from_content(raw))
 
+    close_re = (
+        QWEN4_CLOSE_OR_TOOL_RE
+        if allow_tool_implicit_close
+        else QWEN_STYLE_REASONING_CLOSE_RE
+    )
     reasoning_parts: list[str] = []
     content_parts: list[str] = []
     pos = 0
@@ -289,17 +296,17 @@ def split_qwen4_reasoning_text(
     if not inside_thinking:
         # Also detect an unclosed prefilled close marker (model emitted
         # "thoughts</think>answer" after template prefill).
-        first_close = QWEN4_CLOSE_OR_TOOL_RE.search(raw)
+        first_close = close_re.search(raw)
         first_open = QWEN_STYLE_REASONING_OPEN_RE.search(raw)
         if first_close is not None and (
             first_open is None or first_close.start() < first_open.start()
         ):
-            if first_close.group("close") is not None:
+            if not allow_tool_implicit_close or first_close.group("close") is not None:
                 inside_thinking = True
 
     while pos < len(raw):
         if inside_thinking:
-            match = QWEN4_CLOSE_OR_TOOL_RE.search(raw, pos)
+            match = close_re.search(raw, pos)
             if match is None:
                 seg = strip_qwen_style_reasoning_control_markup(raw[pos:])
                 if seg:
@@ -308,7 +315,7 @@ def split_qwen4_reasoning_text(
             seg = strip_qwen_style_reasoning_control_markup(raw[pos : match.start()])
             if seg:
                 reasoning_parts.append(seg)
-            if match.group("tool") is not None:
+            if allow_tool_implicit_close and match.group("tool") is not None:
                 # Implicit close on <tool_call>: preserve <tool_call> in content.
                 pos = match.start()
             else:
@@ -397,6 +404,7 @@ def split_reasoning_text(
     parser: str,
     thinking_enabled: bool,
     prefilled_open: bool = False,
+    allow_tool_implicit_close: bool = True,
 ) -> ReasoningTextParts:
     parser_id = str(parser or "none").lower()
     if parser_id == "gemma4":
@@ -406,6 +414,7 @@ def split_reasoning_text(
             text,
             thinking_enabled=thinking_enabled,
             prefilled_open=prefilled_open,
+            allow_tool_implicit_close=allow_tool_implicit_close,
         )
     if parser_id == "lfm2":
         return split_qwen_reasoning_text(text, thinking_enabled=thinking_enabled)

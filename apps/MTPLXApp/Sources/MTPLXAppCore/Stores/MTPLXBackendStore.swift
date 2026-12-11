@@ -2452,6 +2452,7 @@ public final class MTPLXBackendStore: ObservableObject {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
 
+        var compatibilityReason: String?
         for line in segments.reversed() {
             let lowered = line.lowercased()
             if lowered.hasPrefix("daemon exited with status ")
@@ -2462,15 +2463,33 @@ public final class MTPLXBackendStore: ObservableObject {
             {
                 continue
             }
+            if lowered.hasPrefix("reason:") {
+                let stripped = line.dropFirst("reason:".count)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !stripped.isEmpty && compatibilityReason == nil {
+                    compatibilityReason = stripped
+                }
+                continue
+            }
             if lowered.hasPrefix("error:") {
                 let stripped = line.dropFirst("error:".count)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                return stripped.isEmpty ? line : stripped
+                if let compatibilityReason,
+                   stripped.lowercased() == "model cannot run with mtplx"
+                {
+                    return compatibilityReason
+                }
+                return stripped.isEmpty ? (compatibilityReason ?? line) : stripped
             }
             if let range = line.range(of: ": error:", options: .caseInsensitive) {
                 let stripped = line[range.upperBound...]
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                return stripped.isEmpty ? line : stripped
+                if let compatibilityReason,
+                   stripped.lowercased() == "model cannot run with mtplx"
+                {
+                    return compatibilityReason
+                }
+                return stripped.isEmpty ? (compatibilityReason ?? line) : stripped
             }
             if lowered.hasPrefix("dyld[")
                 || lowered.hasPrefix("dyld:")
@@ -2489,7 +2508,7 @@ public final class MTPLXBackendStore: ObservableObject {
                 return message.isEmpty ? shortType : "\(shortType): \(message)"
             }
         }
-        return nil
+        return compatibilityReason
     }
 
     /// Explicit refresh of the runtime card (About sheet's Check button).

@@ -708,3 +708,55 @@ def test_reclaim_host_caches_clears_block_draft_host_caches_and_preserves_weight
     assert round_site.calls == 1
     assert propose_site.calls == 1
     assert rt._mtplx_block_drafter_cache[("path", 4)] is drafter_rt
+
+
+def test_qwen4_quoted_tool_tag_inside_think_without_tools_stays_in_reasoning() -> None:
+    from mtplx.reasoning_codecs import split_reasoning_text
+
+    # Without tools declared, quoting <tool_call> inside prefilled <think> must
+    # NOT prematurely close thinking or leak subsequent reasoning into content.
+    raw = "The log says <tool_call></tool_call>. I still need to think."
+    parts = split_reasoning_text(
+        raw,
+        parser="qwen4",
+        thinking_enabled=True,
+        prefilled_open=True,
+        allow_tool_implicit_close=False,
+    )
+    assert parts.content == ""
+    assert "<tool_call></tool_call>" in parts.reasoning
+    assert "I still need to think." in parts.reasoning
+
+    # With an explicit </think> afterwards, only text after </think> enters content.
+    raw_closed = "Check <tool_call></tool_call> in logs.</think>Actual answer."
+    parts_closed = split_reasoning_text(
+        raw_closed,
+        parser="qwen4",
+        thinking_enabled=True,
+        prefilled_open=True,
+        allow_tool_implicit_close=False,
+    )
+    assert parts_closed.content == "Actual answer."
+    assert "<tool_call></tool_call>" in parts_closed.reasoning
+
+
+def test_qwen4_stream_splitter_does_not_repeat_prefilled_thinking_before_tool_call() -> None:
+    from mtplx.server.openai import _ThinkingContentStreamSplitter
+
+    splitter = _ThinkingContentStreamSplitter(
+        thinking_enabled=True,
+        start_inside_thinking=True,
+        recover_unclosed_reasoning_as_content=False,
+        allow_midline_tool_call_exit=True,
+        tool_names=("lookup",),
+    )
+    pieces = [
+        *splitter.feed(
+            'I need to check the schedule.<tool_call><function=lookup><parameter=day>fri</parameter></function></tool_call>'
+        ),
+        *splitter.finish(),
+    ]
+    reasoning = "".join(t for ch, t in pieces if ch == "reasoning_content")
+    assert "I need to check the schedule." in reasoning
+    # Must NOT promote the Qwen 4 prompt-open thinking trace into visible content.
+    assert splitter.tool_preamble_recovered_content is None

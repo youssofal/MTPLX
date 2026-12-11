@@ -50160,6 +50160,7 @@ def _split_backend_reasoning_for_state(
     *,
     thinking_enabled: bool,
     prefilled_open: bool = False,
+    allow_tool_implicit_close: bool = True,
 ) -> tuple[str, str]:
     parser = _reasoning_parser_for_state(state)
     already_normalized = False
@@ -50174,6 +50175,7 @@ def _split_backend_reasoning_for_state(
         parser=parser,
         thinking_enabled=thinking_enabled,
         prefilled_open=False if already_normalized else prefilled_open,
+        allow_tool_implicit_close=allow_tool_implicit_close,
     )
     return parts.reasoning, parts.content
 
@@ -50453,6 +50455,7 @@ class _ThinkingContentStreamSplitter:
         # through unfiltered, mirroring _strip_orphan_tool_markup.
         self._orphan_fence_open = False
         self._inside_thinking = thinking_enabled and start_inside_thinking
+        self._started_inside_thinking = bool(self._inside_thinking)
         # Tool names the request declared, as the stream lane knows them.
         # None means the caller did not say (older construction sites and
         # tests): a bare "<function=NAME>" is then judged by its shape alone.
@@ -50676,6 +50679,10 @@ class _ThinkingContentStreamSplitter:
             self._thinking_enabled
             and not recovered_as_content
             and self._tool_call_interrupted_thinking
+            and not (
+                self._allow_midline_tool_call_exit
+                and self._started_inside_thinking
+            )
             and not self._visible_content_emitted
             and not self._saw_explicit_reasoning_marker
             and self._reasoning_accumulated
@@ -51818,6 +51825,7 @@ def _nonstream_chat_message_parts(
     footer_allowed: bool | None = None,
     recover_unclosed_reasoning: bool = False,
     suppress_stats_footer: bool = False,
+    allow_tool_implicit_close: bool = True,
 ) -> tuple[str, str]:
     raw_text = _strip_generated_chat_template_sentinels(
         str(generated.get("text") or "")
@@ -51864,6 +51872,7 @@ def _nonstream_chat_message_parts(
                 raw_text,
                 thinking_enabled=True,
                 prefilled_open=starts_in_think,
+                allow_tool_implicit_close=allow_tool_implicit_close,
             )
         elif not thinking_enabled:
             reasoning_text = ""
@@ -62137,6 +62146,7 @@ def create_app(state: ServerState) -> FastAPI:
                         )
                     ),
                     suppress_stats_footer=request.suppress_stats_footer,
+                    allow_tool_implicit_close=tools_active,
                 )
                 if extraction is None:
                     # No tools were declared on this request, so any tool-call
