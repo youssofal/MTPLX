@@ -760,6 +760,21 @@ public struct ModelDownloader: Sendable {
         return total
     }
 
+    /// Runs fast post-download integrity verification (required files, recorded
+    /// manifest sizes, dangling partials, JSON syntax, optional drafter health,
+    /// and O(1) safetensors header + tensor-offset validation).
+    public nonisolated func verifyDownloadedPack(
+        at directory: String,
+        expectedRepoID: String? = nil,
+        verifySafetensorsHeaders: Bool = true
+    ) -> ModelPackIntegrityReport {
+        MTPLXModelOption.verifyPackIntegrity(
+            at: directory,
+            expectedRepoID: expectedRepoID,
+            verifySafetensorsHeaders: verifySafetensorsHeaders
+        )
+    }
+
     // MARK: - Executable resolution
 
     /// Runs `mtplx models --check --json` and decodes the per-pack update

@@ -11980,8 +11980,9 @@ final class MTPLXAppCoreTests: XCTestCase {
         try config.write(to: model.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
         try "{}".write(to: model.appendingPathComponent("tokenizer.json"), atomically: true, encoding: .utf8)
         try "{}".write(to: model.appendingPathComponent("mtplx_runtime.json"), atomically: true, encoding: .utf8)
-        try Data([0]).write(to: model.appendingPathComponent("mtp.safetensors"))
-        try Data([0]).write(to: model.appendingPathComponent("model.safetensors"))
+        let minimalSafetensors = Data([2, 0, 0, 0, 0, 0, 0, 0, 0x7b, 0x7d])
+        try minimalSafetensors.write(to: model.appendingPathComponent("mtp.safetensors"))
+        try minimalSafetensors.write(to: model.appendingPathComponent("model.safetensors"))
         return model
     }
 

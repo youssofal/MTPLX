@@ -2090,3 +2090,9 @@
 "n/a" = "लागू नहीं";
 "Inkling 2 Mini" = "Inkling 2 Mini";
 "Inkling native sampler" = "Inkling नेटिव सैंपलर";
+"Model files need repair" = "मॉडल फ़ाइलों की मरम्मत आवश्यक है";
+"All required model files verified." = "सभी आवश्यक मॉडल फ़ाइलें सत्यापित हो गईं।";
+"The faster drafter download finished, but its files failed integrity verification (%@). Retry installing the drafter." = "तेज़ ड्राफ़्टर डाउनलोड पूरा हुआ, लेकिन इसकी फ़ाइलें अखंडता सत्यापन में विफल रहीं (%@)। ड्राफ़्टर को फिर से इंस्टॉल करें।";
+"Download finished, but the model folder does not match the expected pack (%@). Press Retry or remove the folder to download again." = "डाउनलोड पूरा हुआ, लेकिन मॉडल फ़ोल्डर अपेक्षित पैक से मेल नहीं खाता (%@)। पुनः प्रयास दबाएं या फिर से डाउनलोड करने के लिए फ़ोल्डर हटाएं।";
+"Download finished, but the downloaded model failed integrity verification (%@). Press Retry to repair the corrupted files." = "डाउनलोड पूरा हुआ, लेकिन डाउनलोड किया गया मॉडल अखंडता सत्यापन में विफल रहा (%@)। दूषित फ़ाइलों की मरम्मत के लिए पुनः प्रयास दबाएं।";
+"Download finished, but files the source repo ships are still missing from the model folder (%@). Press Retry to resume the Hugging Face download." = "डाउनलोड पूरा हुआ, लेकिन स्रोत रेपो द्वारा प्रदान की गई फ़ाइलें अभी भी मॉडल फ़ोल्डर से गायब हैं (%@)। Hugging Face डाउनलोड को फिर से शुरू करने के लिए पुनः प्रयास दबाएं।";

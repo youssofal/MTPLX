@@ -141,10 +141,12 @@ final class ModelUpdateServiceTests: XCTestCase {
         try FileManager.default.createDirectory(at: pack, withIntermediateDirectories: true)
         for (name, contents) in [
             ("config.json", #"{"arch_id":"qwen3_next"}"#), ("tokenizer.json", "{}"), ("mtplx_runtime.json", "{}"),
-            ("mtp.safetensors", "0"), ("model.safetensors", "0"),
         ] {
             try contents.write(to: pack.appendingPathComponent(name), atomically: true, encoding: .utf8)
         }
+        let minimalSafetensors = Data([2, 0, 0, 0, 0, 0, 0, 0, 0x7b, 0x7d])
+        try minimalSafetensors.write(to: pack.appendingPathComponent("mtp.safetensors"))
+        try minimalSafetensors.write(to: pack.appendingPathComponent("model.safetensors"))
         XCTAssertTrue(MTPLXModelOption.hasCompleteInstall(at: pack.path))
 
         let calls = Counter()

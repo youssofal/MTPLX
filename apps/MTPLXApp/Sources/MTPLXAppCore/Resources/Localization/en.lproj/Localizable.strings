@@ -2090,3 +2090,9 @@
 "n/a" = "n/a";
 "Inkling 2 Mini" = "Inkling 2 Mini";
 "Inkling native sampler" = "Inkling native sampler";
+"Model files need repair" = "Model files need repair";
+"All required model files verified." = "All required model files verified.";
+"The faster drafter download finished, but its files failed integrity verification (%@). Retry installing the drafter." = "The faster drafter download finished, but its files failed integrity verification (%@). Retry installing the drafter.";
+"Download finished, but the model folder does not match the expected pack (%@). Press Retry or remove the folder to download again." = "Download finished, but the model folder does not match the expected pack (%@). Press Retry or remove the folder to download again.";
+"Download finished, but the downloaded model failed integrity verification (%@). Press Retry to repair the corrupted files." = "Download finished, but the downloaded model failed integrity verification (%@). Press Retry to repair the corrupted files.";
+"Download finished, but files the source repo ships are still missing from the model folder (%@). Press Retry to resume the Hugging Face download." = "Download finished, but files the source repo ships are still missing from the model folder (%@). Press Retry to resume the Hugging Face download.";

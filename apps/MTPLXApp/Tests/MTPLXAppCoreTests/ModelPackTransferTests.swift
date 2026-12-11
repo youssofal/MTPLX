@@ -264,7 +264,7 @@ final class ModelPackTransferTests: XCTestCase {
         echo '{"event":"retrying","attempt":1,"max_attempts":8,"next_delay_s":0.1,"reason":"ReadTimeout","phase":"download","file":"model.safetensors","byte_offset":300,"http_status":null}'
         echo '{"event":"progress","downloaded_bytes":600,"total_bytes":1000,"rate_bps":250000}'
         /bin/mkdir -p '\(drafterFolder.path)'
-        printf 'weights' > '\(drafterFolder.path)/model.safetensors'
+        printf '\\002\\000\\000\\000\\000\\000\\000\\000{}' > '\(drafterFolder.path)/model.safetensors'
         echo '{"event":"complete","size_bytes":1000,"total_bytes":1000}'
         echo '{"event":"result","action":"install_drafter","dry_run":false,"trunk_redownload":false}'
         exit 0

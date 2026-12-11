@@ -2090,3 +2090,9 @@
 "n/a" = "n. v.";
 "Inkling 2 Mini" = "Inkling 2 Mini";
 "Inkling native sampler" = "Nativer Inkling-Sampler";
+"Model files need repair" = "Modelldateien müssen repariert werden";
+"All required model files verified." = "Alle erforderlichen Modelldateien wurden überprüft.";
+"The faster drafter download finished, but its files failed integrity verification (%@). Retry installing the drafter." = "Der Download des schnelleren Drafters ist abgeschlossen, aber die Integritätsprüfung seiner Dateien ist fehlgeschlagen (%@). Versuche die Installation des Drafters erneut.";
+"Download finished, but the model folder does not match the expected pack (%@). Press Retry or remove the folder to download again." = "Der Download ist abgeschlossen, aber der Modellordner stimmt nicht mit dem erwarteten Paket überein (%@). Klicke auf „Erneut versuchen“ oder entferne den Ordner für einen neuen Download.";
+"Download finished, but the downloaded model failed integrity verification (%@). Press Retry to repair the corrupted files." = "Der Download ist abgeschlossen, aber die Integritätsprüfung des geladenen Modells ist fehlgeschlagen (%@). Klicke auf „Erneut versuchen“, um beschädigte Dateien zu reparieren.";
+"Download finished, but files the source repo ships are still missing from the model folder (%@). Press Retry to resume the Hugging Face download." = "Der Download ist abgeschlossen, aber Dateien aus dem Quell-Repo fehlen noch im Modellordner (%@). Klicke auf „Erneut versuchen“, um den Hugging-Face-Download fortzusetzen.";

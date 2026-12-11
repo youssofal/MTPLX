@@ -2090,3 +2090,9 @@
 "n/a" = "n/a";
 "Inkling 2 Mini" = "Inkling 2 Mini";
 "Inkling native sampler" = "Sampler native Inkling";
+"Model files need repair" = "File model perlu diperbaiki";
+"All required model files verified." = "Semua file model yang diperlukan telah diverifikasi.";
+"The faster drafter download finished, but its files failed integrity verification (%@). Retry installing the drafter." = "Unduhan drafter lebih cepat selesai, tetapi filenya gagal verifikasi integritas (%@). Coba pasang ulang drafter.";
+"Download finished, but the model folder does not match the expected pack (%@). Press Retry or remove the folder to download again." = "Unduhan selesai, tetapi folder model tidak cocok dengan paket yang diharapkan (%@). Tekan Coba Lagi atau hapus folder untuk mengunduh ulang.";
+"Download finished, but the downloaded model failed integrity verification (%@). Press Retry to repair the corrupted files." = "Unduhan selesai, tetapi model yang diunduh gagal verifikasi integritas (%@). Tekan Coba Lagi untuk memperbaiki file yang rusak.";
+"Download finished, but files the source repo ships are still missing from the model folder (%@). Press Retry to resume the Hugging Face download." = "Unduhan selesai, tetapi file bawaan repo sumber masih belum ada di folder model (%@). Tekan Coba Lagi untuk melanjutkan unduhan Hugging Face.";

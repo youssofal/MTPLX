@@ -2090,3 +2090,9 @@
 "n/a" = "不可用";
 "Inkling 2 Mini" = "Inkling 2 Mini";
 "Inkling native sampler" = "Inkling 原生采样器";
+"Model files need repair" = "模型文件需要修复";
+"All required model files verified." = "所有必需的模型文件均已通过验证。";
+"The faster drafter download finished, but its files failed integrity verification (%@). Retry installing the drafter." = "快速草稿模型下载已完成，但其文件未通过完整性校验（%@）。请重试安装草稿模型。";
+"Download finished, but the model folder does not match the expected pack (%@). Press Retry or remove the folder to download again." = "下载完成，但模型文件夹与预期模型包不匹配（%@）。按“重试”或删除该文件夹后重新下载。";
+"Download finished, but the downloaded model failed integrity verification (%@). Press Retry to repair the corrupted files." = "下载完成，但已下载的模型未通过完整性校验（%@）。按“重试”以修复损坏的文件。";
+"Download finished, but files the source repo ships are still missing from the model folder (%@). Press Retry to resume the Hugging Face download." = "下载完成，但源仓库提供的文件在模型文件夹中仍有缺失（%@）。按“重试”以恢复 Hugging Face 下载。";

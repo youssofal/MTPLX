@@ -506,7 +506,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         return nil
     }
 
-    private static var localModelScanEnabled: Bool {
+    static var localModelScanEnabled: Bool {
         !environmentFlag("MTPLX_APP_DISABLE_LOCAL_MODEL_SCAN")
     }
 
@@ -584,11 +584,11 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         "tokenizer-compat/tokenizer.json",
     ]
 
-    private static func hasTokenizerJSON(at url: URL) -> Bool {
+    static func hasTokenizerJSON(at url: URL) -> Bool {
         tokenizerJSONRelativePaths.contains { isNonEmptyRegularFile(at: url.appendingPathComponent($0)) }
     }
 
-    private static let tokenizerFileNames = [
+    static let tokenizerFileNames = [
         "tokenizer.json",
         "tokenizer-compat/tokenizer.json",
         "tokenizer_config.json",
@@ -605,7 +605,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         "REFERENCES:TOOLS",
     ]
 
-    private static func repoRequiresQwenMTPLXPayload(_ repoID: String) -> Bool {
+    static func repoRequiresQwenMTPLXPayload(_ repoID: String) -> Bool {
         let lower = repoID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return (lower.hasPrefix("youssofal/qwen3.") || lower.hasPrefix("youssofal/qwen4"))
             && lower.contains("mtplx")
@@ -727,7 +727,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         return Self.inferredRepoID(at: url, directory: expanded, sourceMarker: sourceMarker)
     }
 
-    private static func inferredRepoID(
+    static func inferredRepoID(
         at url: URL,
         directory: String,
         sourceMarker: [String: Any]?
@@ -867,12 +867,31 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             return false
         }
 
-        // Core completeness: a runnable checkpoint needs its config, a
+        // Incomplete pull markers left in the pack root (`*.incomplete` or
+        // `.mtplx-transfer.json`) mean a download or update did not finish
+        // cleanly. Legacy `.cache/huggingface/download/*.incomplete` lives in
+        // a hidden directory and is intentionally ignored here.
+        if !Self.incompleteTopLevelFiles(at: url).isEmpty
+            || fm.fileExists(atPath: url.appendingPathComponent(".mtplx-transfer.json").path)
+        {
+            return false
+        }
+
+        // Core completeness: a runnable checkpoint needs valid JSON config, a
         // tokenizer in any standard form, and every trunk shard.
         // mtplx_runtime.json and the MTP sidecar are MTPLX branding, not
         // load requirements for unbranded third-party checkpoints (issue #359),
         // unless the pack itself or official catalog contract declares MTP.
-        if !Self.isNonEmptyRegularFile(at: url.appendingPathComponent("config.json")) {
+        let configURL = url.appendingPathComponent("config.json")
+        if !Self.isNonEmptyRegularFile(at: configURL)
+            || Self.readJSONObject(at: configURL.path) == nil
+        {
+            return false
+        }
+        let runtimeURL = url.appendingPathComponent("mtplx_runtime.json")
+        if fm.fileExists(atPath: runtimeURL.path),
+           (!Self.isNonEmptyRegularFile(at: runtimeURL) || Self.readJSONObject(at: runtimeURL.path) == nil)
+        {
             return false
         }
         let hasTokenizer = Self.tokenizerFileNames.contains { name in
@@ -884,11 +903,17 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
 
         // True download completeness: every file the source repo is known
         // to ship (recorded in .mtplx-source.json at pull time) must
-        // exist. Weight files must be non-empty regular files.
+        // exist and match its recorded byte size when present. Weight files
+        // must be non-empty regular files.
+        let expectedSizes = Self.sourceMarkerExpectedSizes(from: sourceMarker)
         for name in Self.sourceMarkerFileList(from: sourceMarker) {
             let fileURL = url.appendingPathComponent(name)
             let lower = name.lowercased()
-            if lower.hasSuffix(".safetensors") || lower.hasSuffix(".bin") || lower.hasSuffix(".gguf") {
+            if let expectedSize = expectedSizes[name] {
+                guard Self.regularFileSize(at: fileURL) == expectedSize else {
+                    return false
+                }
+            } else if lower.hasSuffix(".safetensors") || lower.hasSuffix(".bin") || lower.hasSuffix(".gguf") {
                 if !Self.isNonEmptyRegularFile(at: fileURL) {
                     return false
                 }
@@ -1032,7 +1057,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         fileSHA256Cache.withLock { $0.computeCount }
     }
 
-    private static func regularFileSize(at url: URL) -> Int64? {
+    static func regularFileSize(at url: URL) -> Int64? {
         let resolved = url.resolvingSymlinksInPath()
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: resolved.path),
               let fileType = attrs[.type] as? FileAttributeType,
@@ -1044,12 +1069,12 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         return size.int64Value
     }
 
-    private static func isNonEmptyRegularFile(at url: URL) -> Bool {
+    static func isNonEmptyRegularFile(at url: URL) -> Bool {
         guard let size = Self.regularFileSize(at: url) else { return false }
         return size > 0
     }
 
-    private static func sha256Hex(of url: URL) -> String? {
+    static func sha256Hex(of url: URL) -> String? {
         let resolved = url.resolvingSymlinksInPath().standardizedFileURL
         var st = stat()
         guard Darwin.lstat(resolved.path, &st) == 0,
@@ -1090,14 +1115,47 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         return hex
     }
 
-    private static func sourceMarkerFileList(from marker: [String: Any]?) -> [String] {
+    static func sourceMarkerFileList(from marker: [String: Any]?) -> [String] {
         guard let files = marker?["files"] as? [String: Any] else {
             return []
         }
-        return Array(files.keys)
+        return Array(files.keys).sorted()
     }
 
-    private static func indexContainsEmbeddedMTP(at url: URL) -> Bool {
+    static func sourceMarkerExpectedSizes(from marker: [String: Any]?) -> [String: Int64] {
+        guard let files = marker?["files"] as? [String: Any] else {
+            return [:]
+        }
+        var sizes: [String: Int64] = [:]
+        for (name, rawEntry) in files {
+            if let dict = rawEntry as? [String: Any] {
+                if let num = (dict["size"] ?? dict["size_bytes"]) as? NSNumber, num.int64Value >= 0 {
+                    sizes[name] = num.int64Value
+                }
+            } else if let num = rawEntry as? NSNumber, num.int64Value >= 0 {
+                sizes[name] = num.int64Value
+            }
+        }
+        return sizes
+    }
+
+    static func incompleteTopLevelFiles(at url: URL) -> [String] {
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: url,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+        return entries
+            .map(\.lastPathComponent)
+            .filter { name in
+                !name.hasPrefix("._") && name.lowercased().hasSuffix(".incomplete")
+            }
+            .sorted()
+    }
+
+    static func indexContainsEmbeddedMTP(at url: URL) -> Bool {
         guard let parsed = Self.readJSONObject(at: url.appendingPathComponent("model.safetensors.index.json").path),
               let weightMap = parsed["weight_map"] as? [String: Any]
         else {
@@ -1110,7 +1168,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         }
     }
 
-    private static func hasRequiredMTPSidecar(
+    static func hasRequiredMTPSidecar(
         at url: URL,
         expectedOfficial: MTPLXModelOption?
     ) -> Bool {
@@ -1196,7 +1254,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     /// `mlx_lm_extra_tensors.ngram_file` names (`ngram-table.safetensors`
     /// when `text_config.ngram_sidecar` is set without a name) or the
     /// `ngram-table-*` shard and per-layer forms.
-    private static func hasDeclaredNgramSidecar(at url: URL) -> Bool {
+    static func hasDeclaredNgramSidecar(at url: URL) -> Bool {
         var declared: String?
         var required = false
         for fileName in ["config.json", "mtplx_runtime.json"] {
@@ -1301,7 +1359,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         return Set(ids.map { $0.intValue - 1 })
     }
 
-    private static func hasMTPSidecar(at url: URL) -> Bool {
+    static func hasMTPSidecar(at url: URL) -> Bool {
         for rel in Self.mtpSidecarCandidates(at: url) {
             if Self.isNonEmptyRegularFile(at: url.appendingPathComponent(rel)) {
                 return true
@@ -1310,7 +1368,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         return false
     }
 
-    private static func mtpSidecarCandidates(at url: URL) -> [String] {
+    static func mtpSidecarCandidates(at url: URL) -> [String] {
         var result: [String] = []
         if let configured = Self.configuredMTPSidecar(at: url) {
             result.append(configured)
@@ -1320,7 +1378,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         return result.filter { seen.insert($0).inserted }
     }
 
-    private static func configuredMTPSidecar(at url: URL) -> String? {
+    static func configuredMTPSidecar(at url: URL) -> String? {
         for fileName in ["config.json", "mtplx_runtime.json"] {
             guard let json = Self.readJSONObject(at: url.appendingPathComponent(fileName).path) else {
                 continue
@@ -1363,7 +1421,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         return Self.hasCompleteWeightSet(at: url)
     }
 
-    private static func hasCompleteIndexedWeights(at url: URL, indexName: String) -> Bool {
+    static func hasCompleteIndexedWeights(at url: URL, indexName: String) -> Bool {
         let indexURL = url.appendingPathComponent(indexName)
         guard Self.isNonEmptyRegularFile(at: indexURL),
               let parsed = Self.readJSONObject(at: indexURL.path),
@@ -1388,7 +1446,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         return true
     }
 
-    private static func hasCompleteWeightSet(at url: URL) -> Bool {
+    static func hasCompleteWeightSet(at url: URL) -> Bool {
         let fm = FileManager.default
         // When a weight index exists, every shard listed in its `weight_map`
         // must be present and non-empty (matching `mtplx/hf_loader.py:727-731`).
@@ -1407,7 +1465,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         return Self.isNonEmptyRegularFile(at: singleWeights)
     }
 
-    private static func containsShardNamedWeightFile(at url: URL) -> Bool {
+    static func containsShardNamedWeightFile(at url: URL) -> Bool {
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: url,
             includingPropertiesForKeys: nil,
@@ -1604,7 +1662,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         return false
     }
 
-    private func nameMatches(_ model: String) -> Bool {
+    func nameMatches(_ model: String) -> Bool {
         let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
 
@@ -3439,7 +3497,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         return "unknown"
     }
 
-    private static func readJSONObject(at path: String) -> [String: Any]? {
+    static func readJSONObject(at path: String) -> [String: Any]? {
         guard let data = FileManager.default.contents(atPath: path),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else {
@@ -3448,7 +3506,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         return json
     }
 
-    private static func stringValue(_ value: Any?) -> String? {
+    static func stringValue(_ value: Any?) -> String? {
         value as? String
     }
 
@@ -3562,7 +3620,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         }
     }
 
-    private static func expand(_ path: String) -> String {
+    static func expand(_ path: String) -> String {
         if path == "~" || path.hasPrefix("~/") {
             let fallback = NSHomeDirectory()
             let home = getenv("HOME").map { String(cString: $0) } ?? fallback

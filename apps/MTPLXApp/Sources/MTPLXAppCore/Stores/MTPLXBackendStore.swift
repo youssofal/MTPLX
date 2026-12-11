@@ -401,6 +401,7 @@ public final class MTPLXBackendStore: ObservableObject {
     @Published public private(set) var pendingModelDownload: PendingModelDownload?
     @Published public private(set) var modelDownloadProgress: DownloadProgressSnapshot?
     @Published public private(set) var modelDownloadFailure: String?
+    @Published public private(set) var packIntegrityReports: [String: ModelPackIntegrityReport] = [:]
     @Published public private(set) var isModelDownloading: Bool = false
     @Published public private(set) var pendingModelTune: PendingModelTune?
     @Published public private(set) var modelTuneCandidatesLanded: [TuneCandidate: TuneCandidateResult] = [:]
@@ -2915,6 +2916,45 @@ public final class MTPLXBackendStore: ObservableObject {
             modelPackTransfer = nil
             return
         case .completed:
+            if let path = update.path {
+                let canonicalPath = ModelLibrary.canonicalURL(for: path).path
+                if kind == .drafter {
+                    let drafterDir = URL(fileURLWithPath: path, isDirectory: true)
+                        .appendingPathComponent("drafter", isDirectory: true)
+                    if FileManager.default.fileExists(atPath: drafterDir.path) {
+                        let report = await Task.detached(priority: .userInitiated) {
+                            MTPLXModelOption.verifyOptionalDrafter(
+                                at: drafterDir.path,
+                                verifySafetensorsHeaders: true
+                            )
+                        }.value
+                        if !report.isValid {
+                            packIntegrityReports[canonicalPath] = report
+                            modelPackTransfer?.failure = report.recoveryMessage
+                            return
+                        }
+                    }
+                    packIntegrityReports.removeValue(forKey: canonicalPath)
+                } else if MTPLXModelOption.directoryLooksLikeModelPack(
+                    at: URL(fileURLWithPath: path, isDirectory: true)
+                ) {
+                    let downloader = modelDownloader
+                    let expectedRepo = update.repoID
+                    let report = await Task.detached(priority: .userInitiated) {
+                        downloader.verifyDownloadedPack(
+                            at: path,
+                            expectedRepoID: expectedRepo,
+                            verifySafetensorsHeaders: true
+                        )
+                    }.value
+                    if !report.isValid {
+                        packIntegrityReports[canonicalPath] = report
+                        modelPackTransfer?.failure = report.recoveryMessage
+                        return
+                    }
+                    packIntegrityReports.removeValue(forKey: canonicalPath)
+                }
+            }
             modelPackTransfer = nil
         }
         if kind == .drafter {
@@ -3114,7 +3154,11 @@ public final class MTPLXBackendStore: ObservableObject {
         modelTuneFailure = nil
         if let progress = modelDownloadProgress,
            progress.isComplete,
-           MTPLXModelOption.hasCompleteInstall(at: progress.destinationPath)
+           modelDownloader.verifyDownloadedPack(
+               at: progress.destinationPath,
+               expectedRepoID: request.repoID,
+               verifySafetensorsHeaders: true
+           ).isValid
         {
             Task { @MainActor [weak self] in
                 do {
@@ -4883,7 +4927,18 @@ public final class MTPLXBackendStore: ObservableObject {
                 modelDownloadProgress = snapshot
             }
         case .complete(let bytes, let path):
-            guard MTPLXModelOption.hasCompleteInstall(at: path) else {
+            let downloader = modelDownloader
+            let expectedRepo = request.repoID
+            let report = await Task.detached(priority: .userInitiated) {
+                downloader.verifyDownloadedPack(
+                    at: path,
+                    expectedRepoID: expectedRepo,
+                    verifySafetensorsHeaders: true
+                )
+            }.value
+            let canonicalPath = ModelLibrary.canonicalURL(for: path).path
+            guard report.isValid else {
+                packIntegrityReports[canonicalPath] = report
                 modelDownloadProgress = DownloadProgressSnapshot(
                     destinationPath: path,
                     bytesOnDisk: bytes,
@@ -4894,11 +4949,12 @@ public final class MTPLXBackendStore: ObservableObject {
                     isComplete: false,
                     statusMessage: "Incomplete"
                 )
-                modelDownloadFailure = tr("Download finished, but files the source repo ships are still missing from the model folder. Press Retry to resume the Hugging Face download.")
+                modelDownloadFailure = report.recoveryMessage
                 isModelDownloading = false
                 modelDownloadTask = nil
                 return
             }
+            packIntegrityReports.removeValue(forKey: canonicalPath)
             modelDownloadFailure = nil
             modelDownloadProgress = DownloadProgressSnapshot(
                 destinationPath: path,

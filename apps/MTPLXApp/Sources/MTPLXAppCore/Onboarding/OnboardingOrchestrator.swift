@@ -24,6 +24,7 @@ public final class OnboardingOrchestrator: ObservableObject {
     @Published public private(set) var isRunningRuntimeSetup: Bool
     @Published public private(set) var downloadProgress: DownloadProgressSnapshot?
     @Published public private(set) var downloadFailure: String?
+    @Published public private(set) var lastIntegrityReport: ModelPackIntegrityReport?
     @Published public private(set) var tuneCandidatesLanded: [TuneCandidate: TuneCandidateResult]
     @Published public private(set) var tuneResult: TuneResult?
     @Published public private(set) var tuneFailure: String?
@@ -443,7 +444,7 @@ public final class OnboardingOrchestrator: ObservableObject {
             + "\nIf huggingface.co is blocked on your network, set a download mirror below and retry."
     }
 
-    private func handleDownloadEvent(_ event: DownloadEvent) {
+    func handleDownloadEvent(_ event: DownloadEvent) {
         switch event {
         case .started(let path):
             downloadFailure = nil
@@ -510,7 +511,13 @@ public final class OnboardingOrchestrator: ObservableObject {
                 downloadProgress = snapshot
             }
         case .complete(let bytes, let path):
-            guard MTPLXModelOption.hasCompleteInstall(at: path) else {
+            let report = modelDownloader.verifyDownloadedPack(
+                at: path,
+                expectedRepoID: state.resolvedRepoID,
+                verifySafetensorsHeaders: true
+            )
+            guard report.isValid else {
+                lastIntegrityReport = report
                 downloadProgress = DownloadProgressSnapshot(
                     destinationPath: path,
                     bytesOnDisk: bytes,
@@ -521,10 +528,11 @@ public final class OnboardingOrchestrator: ObservableObject {
                     isComplete: false,
                     statusMessage: "Incomplete"
                 )
-                downloadFailure = tr("Download finished, but files the source repo ships are still missing from the model folder. Press Retry to resume the Hugging Face download.")
+                downloadFailure = report.recoveryMessage
                 isDownloading = false
                 return
             }
+            lastIntegrityReport = nil
             downloadFailure = nil
             downloadProgress = DownloadProgressSnapshot(
                 destinationPath: path,

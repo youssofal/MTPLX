@@ -709,7 +709,8 @@ struct ModelPickerOverlay: View, Equatable {
             detail: row.option.localizedDetail,
             isInstalled: row.isInstalled,
             isOnDisconnectedDrive: row.option.isOnDisconnectedDrive,
-            needsRepair: check?.isRepairNeeded == true,
+            needsRepair: check?.isRepairNeeded == true || row.needsLocalRepair,
+            repairDetail: row.localIntegrityReport?.summary,
             servedByNativeEngine: liveEngineActive && (detectedHardware?.nativeEngineServes(row.option) ?? false),
             selected: row.selected,
             applying: applyingModelID == row.id,
@@ -1420,7 +1421,8 @@ struct ModelPickerOverlay: View, Equatable {
                     ModelPickerPreparedOption(
                         option: option,
                         currentModel: signature.currentModel,
-                        customModels: signature.customModels
+                        customModels: signature.customModels,
+                        modelLibrary: signature.modelLibrary
                     )
                 }
             }.value
@@ -1505,16 +1507,26 @@ struct ModelPickerPreparedOption: Equatable, Identifiable, Sendable {
     let resolvedReference: String
     let canRemoveFromPicker: Bool
     let installedPath: String?
+    /// Non-nil when a local folder for this model failed integrity verification
+    /// (missing/truncated/corrupt shards, bad JSON, dangling partials, or broken
+    /// optional drafter). Surfaces `Needs repair` even offline.
+    let localIntegrityReport: ModelPackIntegrityReport?
+    var needsLocalRepair: Bool { localIntegrityReport != nil }
     /// The section the row is listed under.
     let familyGroup: ModelPickerFamilyGroup
 
-    init(option: MTPLXModelOption, currentModel: String, customModels: [MTPLXModelOption]) {
+    init(
+        option: MTPLXModelOption,
+        currentModel: String,
+        customModels: [MTPLXModelOption],
+        modelLibrary: ModelLibrary = .default
+    ) {
         let trimmedCurrent = currentModel.trimmingCharacters(in: .whitespacesAndNewlines)
         let currentIsLocalPath =
             trimmedCurrent.hasPrefix("/")
             || trimmedCurrent.hasPrefix("~")
             || trimmedCurrent.hasPrefix("file://")
-        let installedLocalPath = option.installedLocalPath
+        let installedLocalPath = option.installedLocalPath(in: modelLibrary)
         let rawSelected = Self.matches(
             option: option,
             model: currentModel,
@@ -1532,12 +1544,28 @@ struct ModelPickerPreparedOption: Equatable, Identifiable, Sendable {
         let selected = rawSelected
         let isOfficial = MTPLXModelOption.officialCatalog.contains { $0.id == option.id }
         let isPersistedCustom = !isOfficial && customModels.contains { $0.id == option.id }
+        let expectedRepoID = MTPLXModelOption.normalizedHuggingFaceRepoID(option.hfModelID)
+        let brokenReport: ModelPackIntegrityReport?
+        if let effectiveInstalledPath {
+            let report = MTPLXModelOption.verifyPackIntegrity(
+                at: effectiveInstalledPath,
+                expectedRepoID: expectedRepoID,
+                verifySafetensorsHeaders: true
+            )
+            brokenReport = report.isValid ? nil : report
+        } else {
+            brokenReport = option.localBrokenInstallReport(
+                in: modelLibrary,
+                verifySafetensorsHeaders: true
+            )
+        }
 
         self.option = option
         self.id = option.id
         self.displayName = option.displayName
         self.isInstalled = effectiveInstalledPath != nil
         self.installedPath = effectiveInstalledPath
+        self.localIntegrityReport = brokenReport
         self.resolvedReference = effectiveInstalledPath ?? option.hfModelID
         self.selected = selected
         self.canRemoveFromPicker = isPersistedCustom && installedLocalPath == nil && !selected
@@ -1774,6 +1802,8 @@ struct ModelRowView: View {
     /// The engine found a required file missing or the wrong size. The
     /// chip says so; the strip at the top of the menu repairs it.
     var needsRepair = false
+    /// Optional human-readable reason shown on hover over the repair chip.
+    var repairDetail: String? = nil
     /// The V3 badge: the Metal engine serves this model on this Mac.
     var servedByNativeEngine = false
     let selected: Bool
@@ -1950,6 +1980,7 @@ struct ModelRowView: View {
                 Capsule(style: .continuous)
                     .strokeBorder(tint.opacity(0.35), lineWidth: 0.5)
             )
+            .help(needsRepair ? (repairDetail ?? tr("Model files need repair")) : "")
     }
 }
 
