@@ -2099,3 +2099,7 @@
 "System prompt" = "Prompt sistem";
 "Prepended to built-in Chat turns. Leave empty to send no system message." = "Disertakan di awal giliran Obrolan bawaan. Biarkan kosong agar tidak mengirim pesan sistem.";
 "Optional instructions for built-in Chat…" = "Instruksi opsional untuk Obrolan bawaan…";
+"View Logs" = "Lihat Log";
+"Model failed to start: %@" = "Model gagal dimulai: %@";
+"MTPLX couldn't load this model. Open Logs for details or pick another model." = "MTPLX tidak dapat memuat model ini. Buka Log untuk detailnya atau pilih model lain.";
+"Model integrity verification failed on a local-only file (%@). Fix or remove the local file manually, or re-download the model pack." = "Verifikasi integritas model gagal pada file khusus lokal (%@). Perbaiki atau hapus file lokal secara manual, atau unduh ulang paket model.";

@@ -2099,3 +2099,7 @@
 "System prompt" = "Системный промпт";
 "Prepended to built-in Chat turns. Leave empty to send no system message." = "Добавляется в начало сообщений встроенного Чата. Оставьте пустым, чтобы не отправлять системное сообщение.";
 "Optional instructions for built-in Chat…" = "Необязательные инструкции для встроенного Чата…";
+"View Logs" = "Открыть журналы";
+"Model failed to start: %@" = "Не удалось запустить модель: %@";
+"MTPLX couldn't load this model. Open Logs for details or pick another model." = "MTPLX не смог загрузить эту модель. Откройте журналы для подробностей или выберите другую модель.";
+"Model integrity verification failed on a local-only file (%@). Fix or remove the local file manually, or re-download the model pack." = "Проверка целостности модели не пройдена для локального файла (%@). Исправьте или удалите локальный файл вручную либо загрузите пакет модели заново.";

@@ -1038,9 +1038,17 @@ struct ModelPickerOverlay: View, Equatable {
         Text(message)
             .font(.caption2)
             .foregroundStyle(Brand.danger)
-            .lineLimit(2)
+            .lineLimit(4)
+            .fixedSize(horizontal: false, vertical: true)
+            .help(message)
             .padding(.horizontal, 14)
             .padding(.vertical, 9)
+    }
+
+    static func userFacingSwitchError(_ error: Error, port: Int) -> String {
+        let message = MTPLXBackendStore.humanizedStartFailure(error, port: port)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return message.isEmpty ? tr("Couldn't switch models. Try again.") : message
     }
 
     @ViewBuilder
@@ -1084,9 +1092,10 @@ struct ModelPickerOverlay: View, Equatable {
                 }
             } catch {
                 print("MTPLX: model switch failed: \(error)")
+                let message = Self.userFacingSwitchError(error, port: backend.configuration.port)
                 await MainActor.run {
                     applyingModelID = nil
-                    errorMessage = tr("Couldn't switch models. Try again.")
+                    errorMessage = message
                 }
             }
         }
@@ -1192,9 +1201,10 @@ struct ModelPickerOverlay: View, Equatable {
                 }
             } catch {
                 print("MTPLX: add custom model failed: \(error)")
+                let message = Self.userFacingSwitchError(error, port: backend.configuration.port)
                 await MainActor.run {
                     applyingModelID = nil
-                    errorMessage = tr("Couldn't add that model. Check the repo and try again.")
+                    errorMessage = message
                 }
             }
         }
@@ -1241,9 +1251,10 @@ struct ModelPickerOverlay: View, Equatable {
                 }
             } catch {
                 print("MTPLX: add local model folder failed: \(error)")
+                let message = Self.userFacingSwitchError(error, port: backend.configuration.port)
                 await MainActor.run {
                     applyingModelID = nil
-                    errorMessage = tr("Couldn't switch models. Try again.")
+                    errorMessage = message
                 }
             }
         }
@@ -1375,7 +1386,7 @@ struct ModelPickerOverlay: View, Equatable {
 
     private var restartRequired: Bool {
         switch daemonState.kind {
-        case .running: return true
+        case .running, .degraded, .crashed: return true
         default: return false
         }
     }

@@ -508,7 +508,7 @@ struct ChatErrorNotice: View {
     }
 }
 
-private struct ChatConversationEmptyStateView: View {
+struct ChatConversationEmptyStateView: View {
     let daemonState: DaemonState
     let startupPhase: DaemonStartupPhase
     let selectedModel: String
@@ -522,46 +522,88 @@ private struct ChatConversationEmptyStateView: View {
     }
 
     private var startupState: ChatStartupStatusView.State? {
-        switch daemonState.kind {
+        Self.resolveStartupState(
+            daemonState: daemonState,
+            startupPhase: startupPhase,
+            selectedModel: selectedModel
+        )
+    }
+
+    static func resolveStartupState(
+        daemonState: DaemonState,
+        startupPhase: DaemonStartupPhase,
+        selectedModel: String
+    ) -> ChatStartupStatusView.State? {
+        let modelName = displayModelName(for: selectedModel)
+        switch daemonState {
         case .starting, .warming:
             return ChatStartupStatusView.State(
-                title: startupTitle,
-                detail: startupDetail
+                title: startupTitle(for: startupPhase, modelName: modelName),
+                detail: startupDetail(for: startupPhase)
             )
         case .stopping:
             return ChatStartupStatusView.State(
                 title: tr("Stopping MTPLX"),
                 detail: tr("The app is closing the model server and restoring fans.")
             )
-        default:
+        case .degraded(let reason):
+            let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+            let detail: String
+            if !trimmed.isEmpty {
+                detail = trimmed
+            } else if case .failed(let phaseMessage) = startupPhase, !phaseMessage.isEmpty {
+                detail = phaseMessage
+            } else {
+                detail = tr("MTPLX couldn't load this model. Open Logs for details or pick another model.")
+            }
+            return ChatStartupStatusView.State(
+                title: tr("Startup failed"),
+                detail: detail,
+                isFailure: true
+            )
+        case .crashed(let status):
+            let detail: String
+            if case .failed(let phaseMessage) = startupPhase, !phaseMessage.isEmpty {
+                detail = phaseMessage
+            } else if let status {
+                detail = tr("Crashed (exit code %@).", String(status))
+            } else {
+                detail = tr("Crashed.")
+            }
+            return ChatStartupStatusView.State(
+                title: tr("Startup failed"),
+                detail: detail,
+                isFailure: true
+            )
+        case .running, .stopped:
             return nil
         }
     }
 
-    private var startupTitle: String {
+    private static func startupTitle(for startupPhase: DaemonStartupPhase, modelName: String) -> String {
         switch startupPhase {
         case .updatingRuntime:
             return tr("Updating runtime")
         case .installingDrafter:
             return tr("Installing faster drafter")
         case .launching:
-            return tr("Starting %@", selectedModelName)
+            return tr("Starting %@", modelName)
         case .waitingForOwnedHealth:
-            return tr("Loading %@", selectedModelName)
+            return tr("Loading %@", modelName)
         case .rampingFans:
             return tr("Preparing cooling")
         case .warming:
-            return tr("Warming up %@", selectedModelName)
+            return tr("Warming up %@", modelName)
         case .ready:
-            return tr("%@ is ready", selectedModelName)
+            return tr("%@ is ready", modelName)
         case .failed:
             return tr("Startup failed")
         case .idle:
-            return tr("Starting %@", selectedModelName)
+            return tr("Starting %@", modelName)
         }
     }
 
-    private var startupDetail: String {
+    private static func startupDetail(for startupPhase: DaemonStartupPhase) -> String {
         switch startupPhase {
         case .updatingRuntime:
             return tr("Installing this version's engine. This happens once after an update and can take a few minutes.")
@@ -584,7 +626,7 @@ private struct ChatConversationEmptyStateView: View {
         }
     }
 
-    private var selectedModelName: String {
+    private static func displayModelName(for selectedModel: String) -> String {
         if let option = MTPLXModelOption.option(matching: selectedModel) {
             return option.shortName
         }
@@ -1176,29 +1218,38 @@ private final class ChatConversationScrollDriver {
     }
 }
 
-private struct ChatStartupStatusView: View {
+struct ChatStartupStatusView: View {
     struct State: Equatable {
         var title: String
         var detail: String
+        var isFailure: Bool = false
     }
 
     let state: State
 
     var body: some View {
         VStack(spacing: 12) {
-            ProgressView()
-                .controlSize(.regular)
-                .tint(Brand.warning)
-                .accessibilityHidden(true)
+            if state.isFailure {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 24, weight: .semibold))
+                    .foregroundStyle(Brand.danger)
+                    .accessibilityHidden(true)
+            } else {
+                ProgressView()
+                    .controlSize(.regular)
+                    .tint(Brand.warning)
+                    .accessibilityHidden(true)
+            }
             Text(state.title)
                 .font(BrandFont.subtitle())
                 .foregroundStyle(Brand.typeHi)
                 .multilineTextAlignment(.center)
             Text(state.detail)
                 .font(.system(size: 11))
-                .foregroundStyle(Brand.typeSecondary)
+                .foregroundStyle(state.isFailure ? Brand.danger : Brand.typeSecondary)
                 .multilineTextAlignment(.center)
-                .frame(maxWidth: 380)
+                .textSelection(.enabled)
+                .frame(maxWidth: 420)
         }
         .frame(maxWidth: .infinity, alignment: .center)
         .padding(.vertical, 40)

@@ -2099,3 +2099,7 @@
 "System prompt" = "System prompt";
 "Prepended to built-in Chat turns. Leave empty to send no system message." = "Prepended to built-in Chat turns. Leave empty to send no system message.";
 "Optional instructions for built-in Chat…" = "Optional instructions for built-in Chat…";
+"View Logs" = "View Logs";
+"Model failed to start: %@" = "Model failed to start: %@";
+"MTPLX couldn't load this model. Open Logs for details or pick another model." = "MTPLX couldn't load this model. Open Logs for details or pick another model.";
+"Model integrity verification failed on a local-only file (%@). Fix or remove the local file manually, or re-download the model pack." = "Model integrity verification failed on a local-only file (%@). Fix or remove the local file manually, or re-download the model pack.";

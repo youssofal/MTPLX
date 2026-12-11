@@ -2099,3 +2099,7 @@
 "System prompt" = "موجه النظام";
 "Prepended to built-in Chat turns. Leave empty to send no system message." = "يُضاف في بداية رسائل الدردشة المدمجة. اتركه فارغًا لعدم إرسال رسالة نظام.";
 "Optional instructions for built-in Chat…" = "تعليمات اختيارية للدردشة المدمجة…";
+"View Logs" = "عرض السجلات";
+"Model failed to start: %@" = "فشل تشغيل النموذج: %@";
+"MTPLX couldn't load this model. Open Logs for details or pick another model." = "تعذر على MTPLX تحميل هذا النموذج. افتح السجلات للتفاصيل أو اختر نموذجاً آخر.";
+"Model integrity verification failed on a local-only file (%@). Fix or remove the local file manually, or re-download the model pack." = "فشل التحقق من سلامة النموذج بسبب ملف محلي فقط (%@). أصلح الملف المحلي أو احذفه يدوياً، أو أعد تنزيل حزمة النموذج.";

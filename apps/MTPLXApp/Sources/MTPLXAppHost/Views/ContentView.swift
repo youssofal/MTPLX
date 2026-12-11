@@ -33,6 +33,7 @@ private struct ContentViewBackendSnapshot: Equatable {
     let packIntegrityReports: [String: ModelPackIntegrityReport]
     let settingsRecoveryNotice: SettingsRecoveryNotice?
     let configurationChangeFailure: String?
+    let startupFailureMessage: String?
 
     @MainActor
     init(backend: MTPLXBackendStore, configuredModelFamily: String) {
@@ -64,6 +65,7 @@ private struct ContentViewBackendSnapshot: Equatable {
         packIntegrityReports = backend.packIntegrityReports
         settingsRecoveryNotice = backend.settingsRecoveryNotice
         configurationChangeFailure = backend.configurationChangeFailure
+        startupFailureMessage = backend.visibleStartupFailureMessage
     }
 }
 
@@ -248,8 +250,17 @@ struct ContentView: View {
                         configuration: snapshot.configuration
                     )
                         .layoutPriority(2)
-                    ConnectionIssueBanner(state: snapshot.connectionState)
+                    if let failure = snapshot.startupFailureMessage {
+                        StartupFailureBanner(
+                            reason: failure,
+                            onViewLogs: { router.presentLogs() },
+                            onDismiss: { backend.dismissStartupFailureBanner() }
+                        )
                         .layoutPriority(2)
+                    } else {
+                        ConnectionIssueBanner(state: snapshot.connectionState)
+                            .layoutPriority(2)
+                    }
                     if let notice = snapshot.settingsRecoveryNotice {
                         SettingsRecoveryBanner(notice: notice) {
                             backend.dismissSettingsRecoveryNotice()
@@ -575,6 +586,49 @@ private struct ConfigurationChangeFailureBanner: View {
 
     private var message: String {
         tr("The change could not be applied, so MTPLX is still running the previous settings: %@", reason)
+    }
+}
+
+/// Persistent, dismissable top-of-window banner shown when model startup or
+/// switching fails (or the daemon crashes). Shows the concise cause with
+/// one-click access to Logs and clears automatically once a model starts.
+private struct StartupFailureBanner: View {
+    let reason: String
+    let onViewLogs: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.callout)
+                .foregroundStyle(Brand.danger)
+            Text(message)
+                .font(.system(.callout, design: .monospaced))
+                .foregroundStyle(Brand.textHighlight)
+                .lineLimit(2)
+                .truncationMode(.tail)
+                .help(message)
+            Spacer(minLength: 8)
+            Button(tr("View Logs"), action: onViewLogs)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            Button(tr("Dismiss"), action: onDismiss)
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Brand.danger.opacity(0.14))
+        .overlay(
+            Rectangle()
+                .fill(Brand.danger.opacity(0.35))
+                .frame(height: 0.5),
+            alignment: .bottom
+        )
+    }
+
+    private var message: String {
+        tr("Model failed to start: %@", reason)
     }
 }
 

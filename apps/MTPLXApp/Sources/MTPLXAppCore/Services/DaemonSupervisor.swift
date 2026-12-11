@@ -826,12 +826,21 @@ public final class DaemonSupervisor: @unchecked Sendable {
                     onPhase: onPhase
                 )
             } catch {
+                let isCancellation: Bool
+                if error is CancellationError {
+                    isCancellation = true
+                } else if case DaemonSupervisorError.launchFailed("daemon launch was cancelled") = error {
+                    isCancellation = true
+                } else {
+                    isCancellation = false
+                }
                 await stopInternal(
                     graceSeconds: 2,
                     additionalProcessIDs: [],
                     clearSupervision: resetSupervision,
                     expectedProcess: next,
-                    expectedLifecycleEpoch: launchLifecycleEpoch
+                    expectedLifecycleEpoch: launchLifecycleEpoch,
+                    preserveCrashedState: !isCancellation
                 )
                 throw error
             }
@@ -1337,7 +1346,8 @@ public final class DaemonSupervisor: @unchecked Sendable {
         additionalProcessIDs: [pid_t],
         clearSupervision: Bool,
         expectedProcess: Process? = nil,
-        expectedLifecycleEpoch: Int? = nil
+        expectedLifecycleEpoch: Int? = nil,
+        preserveCrashedState: Bool = false
     ) async {
         let stopContext = lock.withLock { () -> (
             waitsForLaunch: Bool,
@@ -1345,7 +1355,9 @@ public final class DaemonSupervisor: @unchecked Sendable {
             adoptedPID: pid_t?,
             adoptedLaunchID: String?,
             lifecycleEpoch: Int,
-            launchID: String?
+            launchID: String?,
+            preservedCrashState: DaemonState?,
+            shouldNotifyStopping: Bool
         )? in
             // Start A can fail its health wait after Stop A has returned and
             // Start B has already claimed this supervisor. Its cleanup must
@@ -1359,6 +1371,7 @@ public final class DaemonSupervisor: @unchecked Sendable {
             {
                 return nil
             }
+            let supervisionHadState = clearSupervision && (restartStatus != .idle || restartCount != 0)
             if clearSupervision {
                 restartGeneration &+= 1
                 cancelRestartTaskLocked()
@@ -1378,18 +1391,50 @@ public final class DaemonSupervisor: @unchecked Sendable {
             let currentAdoptedLaunchID = adoptedLaunchID
             let currentLaunchID = ownedLaunchID
             let currentLifecycleEpoch = lifecycleEpoch
-            state = .stopping
+            let preservedCrashState: DaemonState?
+            if preserveCrashedState {
+                switch state {
+                case .crashed:
+                    preservedCrashState = state
+                case .starting, .warming, .running:
+                    if let expectedProcess,
+                       !expectedProcess.isRunning,
+                       expectedProcess.terminationStatus != 0
+                    {
+                        preservedCrashState = .crashed(expectedProcess.terminationStatus)
+                    } else {
+                        preservedCrashState = nil
+                    }
+                case .stopping, .stopped, .degraded:
+                    preservedCrashState = nil
+                }
+            } else {
+                preservedCrashState = nil
+            }
+            let shouldNotifyStopping: Bool
+            if let preservedCrashState {
+                let changed = state != preservedCrashState
+                state = preservedCrashState
+                shouldNotifyStopping = changed || supervisionHadState
+            } else {
+                state = .stopping
+                shouldNotifyStopping = true
+            }
             return (
                 launchInProgress,
                 currentProcess,
                 currentAdoptedPID,
                 currentAdoptedLaunchID,
                 currentLifecycleEpoch,
-                currentLaunchID
+                currentLaunchID,
+                preservedCrashState,
+                shouldNotifyStopping
             )
         }
         guard let stopContext else { return }
-        notifyStatusObserver()
+        if stopContext.shouldNotifyStopping {
+            notifyStatusObserver()
+        }
         // Process.run() assigns its PID synchronously. If Stop raced with the
         // published-but-not-yet-run Process, wait for that hand-off before
         // resolving the process family so Stop cannot return and leak it.
@@ -1469,7 +1514,7 @@ public final class DaemonSupervisor: @unchecked Sendable {
             }
         }
 
-        let finalized = lock.withLock { () -> Bool in
+        let shouldNotifyFinal = lock.withLock { () -> Bool in
             guard lifecycleEpoch == stopContext.lifecycleEpoch else { return false }
             if let capturedProcess = stopContext.process,
                let currentProcess = process,
@@ -1487,17 +1532,24 @@ public final class DaemonSupervisor: @unchecked Sendable {
             if ownedLaunchID == stopContext.launchID {
                 ownedLaunchID = nil
             }
+            if let preservedCrashState = stopContext.preservedCrashState, state != .stopping {
+                let changed = state != preservedCrashState
+                state = preservedCrashState
+                return changed
+            }
             state = .stopped
             return true
         }
-        if finalized {
+        if shouldNotifyFinal {
             notifyStatusObserver()
         }
         let pidList = family.map(String.init).joined(separator: ",")
-        await logStore.append(
-            pidList.isEmpty ? "daemon stopped" : "daemon process family stopped: \(pidList)",
-            stream: .system
-        )
+        if stopContext.preservedCrashState == nil || !pidList.isEmpty {
+            await logStore.append(
+                pidList.isEmpty ? "daemon stopped" : "daemon process family stopped: \(pidList)",
+                stream: .system
+            )
+        }
     }
 
     /// Terminate an MTPLX daemon this supervisor does not own (e.g. a

@@ -1159,6 +1159,33 @@ final class ModelPackIntegrityTests: XCTestCase {
         let runtimeIssue = try XCTUnwrap(localOnlyReport.issues.first { $0.file == "mtplx_runtime.json" })
         XCTAssertFalse(runtimeIssue.isRemoteRepairable)
         XCTAssertTrue(runtimeIssue.detail.contains("local-only"), runtimeIssue.detail)
+        XCTAssertFalse(
+            localOnlyReport.recoveryMessage.contains("Retry"),
+            "Local-only corrupt JSON must not prompt Retry: \(localOnlyReport.recoveryMessage)"
+        )
+        XCTAssertTrue(
+            localOnlyReport.recoveryMessage.contains("Fix or remove the local file manually"),
+            localOnlyReport.recoveryMessage
+        )
+
+        // Local-only 0-byte `mtplx_runtime.json` also must not prompt Retry.
+        try Data().write(to: nonQwenPack.appendingPathComponent("mtplx_runtime.json"))
+        let localOnlyEmptyReport = MTPLXModelOption.verifyPackIntegrity(
+            at: nonQwenPack.path,
+            expectedRepoID: "Example/LocalOnlyRuntime"
+        )
+        XCTAssertFalse(localOnlyEmptyReport.isValid)
+        XCTAssertTrue(localOnlyEmptyReport.repairableRelativeFiles.isEmpty)
+        XCTAssertFalse(
+            localOnlyEmptyReport.recoveryMessage.contains("Retry"),
+            "Local-only empty file must not prompt Retry: \(localOnlyEmptyReport.recoveryMessage)"
+        )
+
+        // Contrast: remote-repairable markerless official Qwen4 runtime JSON still offers Retry.
+        XCTAssertTrue(
+            markerlessReport.recoveryMessage.contains("Press Retry to repair the corrupted files."),
+            markerlessReport.recoveryMessage
+        )
     }
 
     func testStaleIndexNamingUnpublishedShardRepairsOnlyIndex() throws {

@@ -145,6 +145,19 @@ public enum CachedModelRemovalError: Error, Equatable, LocalizedError {
     }
 }
 
+public enum ModelSwitchError: Error, Equatable, LocalizedError, CustomStringConvertible, Sendable {
+    case startupFailed(String)
+
+    public var description: String {
+        switch self {
+        case .startupFailed(let message):
+            return message
+        }
+    }
+
+    public var errorDescription: String? { description }
+}
+
 public struct ClientHandoffNotice: Equatable, Sendable {
     public let target: LaunchTarget
     public let status: String
@@ -398,6 +411,14 @@ public final class MTPLXBackendStore: ObservableObject {
     /// about the engine. Cleared by the next change, a start request or
     /// Dismiss.
     @Published public private(set) var configurationChangeFailure: String?
+    /// Last startup or model-load failure message captured by this store.
+    /// Kept across transient state transitions so subsequent model picks still
+    /// route through `startDaemon` instead of silently no-oping, and cleared
+    /// once a new launch begins, the daemon becomes ready, or the user stops it.
+    @Published public private(set) var lastStartupFailureMessage: String?
+    /// True after the user dismisses the top-of-window startup failure banner;
+    /// reset whenever a new failure occurs or the daemon starts/stops cleanly.
+    @Published public private(set) var startupFailureBannerDismissed: Bool = false
     @Published public private(set) var pendingModelDownload: PendingModelDownload?
     @Published public private(set) var modelDownloadProgress: DownloadProgressSnapshot?
     @Published public private(set) var modelDownloadFailure: String?
@@ -721,6 +742,71 @@ public final class MTPLXBackendStore: ObservableObject {
 
     public func dismissConfigurationChangeFailure() {
         configurationChangeFailure = nil
+    }
+
+    public func dismissStartupFailureBanner() {
+        startupFailureBannerDismissed = true
+    }
+
+    /// Startup/crash failure currently eligible for the persistent top banner.
+    /// Automatically clears when the daemon starts, runs, or stops cleanly.
+    public var visibleStartupFailureMessage: String? {
+        guard !startupFailureBannerDismissed else { return nil }
+        switch daemonState {
+        case .degraded(let reason):
+            let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+            return lastStartupFailureMessage
+        case .crashed(let status):
+            if let message = lastStartupFailureMessage, !message.isEmpty {
+                return message
+            }
+            if case .failed(let phaseMessage) = startupPhase, !phaseMessage.isEmpty {
+                return phaseMessage
+            }
+            return status.map { tr("Crashed (exit code %@).", String($0)) } ?? tr("Crashed.")
+        default:
+            return nil
+        }
+    }
+
+    private func clearStartupFailureTracking() {
+        lastStartupFailureMessage = nil
+        startupFailureBannerDismissed = false
+    }
+
+    private func recordStartupFailure(_ message: String) {
+        lastStartupFailureMessage = message
+        startupFailureBannerDismissed = false
+    }
+
+    private func claimCurrentLifecycleEpochForFailure() {
+        let epoch = supervisor.supervisionSnapshot().lifecycleEpoch
+        if epoch > 0 {
+            lastTerminalCleanupLifecycleEpoch = max(
+                lastTerminalCleanupLifecycleEpoch,
+                epoch
+            )
+        }
+    }
+
+    private func startupFailureErrorAfterRecovery() -> ModelSwitchError? {
+        switch daemonState {
+        case .degraded(let message):
+            let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .startupFailed(trimmed.isEmpty ? (lastStartupFailureMessage ?? tr("Startup failed")) : trimmed)
+        case .crashed(let status):
+            if let message = lastStartupFailureMessage, !message.isEmpty {
+                return .startupFailed(message)
+            }
+            if case .failed(let phaseMessage) = startupPhase, !phaseMessage.isEmpty {
+                return .startupFailed(phaseMessage)
+            }
+            let detail = status.map { tr("Crashed (exit code %@).", String($0)) } ?? tr("Crashed.")
+            return .startupFailed(detail)
+        default:
+            return nil
+        }
     }
 
     public func saveSettings(_ next: MTPLXAppConfiguration) throws {
@@ -1071,8 +1157,13 @@ public final class MTPLXBackendStore: ObservableObject {
     ) async throws {
         let next = normalizedFanModeConfiguration(keepingStarPromptRecord(next))
         let previousModel = configuration.model
-        let wasDegraded: Bool
-        if case .degraded = daemonState { wasDegraded = true } else { wasDegraded = false }
+        let shouldRecoverFromFailure: Bool
+        switch daemonState {
+        case .degraded, .crashed:
+            shouldRecoverFromFailure = true
+        default:
+            shouldRecoverFromFailure = lastStartupFailureMessage != nil
+        }
         let shouldRestart = restartIfRunning && supervisor.isRunning()
         let target = LaunchTarget(rawValue: next.lastLaunchTarget)
         configuration = next
@@ -1081,14 +1172,18 @@ public final class MTPLXBackendStore: ObservableObject {
         if !shouldRestart {
             seedLiveSettingsFromConfiguration(next)
         }
-        if !shouldRestart, restartIfRunning, wasDegraded {
-            // Degraded chrome means the user believes MTPLX is (or should
-            // be) running, but the supervisor no longer tracks a process -
-            // silently persisting the new selection and returning left the
-            // app wedged on "Degraded" until a manual Restart. Route the
-            // swap through the full start path: its port preflight adopts
-            // or replaces an orphaned app-owned daemon in place.
+        if !shouldRestart, restartIfRunning, shouldRecoverFromFailure {
+            // Degraded, crashed, or prior startup failure means the user
+            // expects MTPLX to load the newly picked model even though the
+            // supervisor no longer tracks a running process. Route through the
+            // full start path instead of silently no-oping, and propagate any
+            // startup failure back to callers like ModelPickerOverlay.
             await startDaemon(target: target)
+            if pendingModelDownload == nil,
+               let failure = startupFailureErrorAfterRecovery()
+            {
+                throw failure
+            }
             return
         }
         guard shouldRestart else { return }
@@ -1133,6 +1228,7 @@ public final class MTPLXBackendStore: ObservableObject {
         let presentationBeforeChange = (state: daemonState, phase: startupPhase)
         let terminalCleanupEpochBeforeChange = lastTerminalCleanupLifecycleEpoch
         configurationChangeFailure = nil
+        clearStartupFailureTracking()
         do {
             supervisor.setAutomaticRestartEnabled(next.automaticDaemonRestart)
             lastDaemonTarget = target
@@ -1223,7 +1319,8 @@ public final class MTPLXBackendStore: ObservableObject {
                 requireActualFanRamp: requiresStartupFanRamp(next),
                 onPhase: { phase in
                     Task { @MainActor [weak self] in
-                        self?.startupPhase = phase
+                        guard let self, self.activeLaunchID == launchID else { return }
+                        self.startupPhase = phase
                     }
                 }
             )
@@ -1292,6 +1389,10 @@ public final class MTPLXBackendStore: ObservableObject {
                 throw error
             }
             let failedPhase = startupPhase
+            // Claim the failed launch's lifecycle epoch before any await so
+            // queued termination/stop snapshots from this launch cannot race
+            // in and clobber `.degraded(failureDescription)` to `.stopped`.
+            claimCurrentLifecycleEpochForFailure()
             // A failed swap must not leave fans pinned at max with no
             // daemon running (mirrors the fresh-start failure path).
             if shouldRestoreFansAfterFailedStartup(phase: failedPhase) {
@@ -1317,10 +1418,22 @@ public final class MTPLXBackendStore: ObservableObject {
                     environment: commandBuilder.environment
                 )
             }
+            claimCurrentLifecycleEpochForFailure()
+            recordStartupFailure(failureDescription)
+            connectionState = .idle
             daemonState = .degraded(failureDescription)
             startupPhase = .failed(failureDescription)
             await refreshLogs()
-            scheduleLateHealthRecovery(launchID: launchID, target: recoveryTarget)
+            if Self.shouldScheduleLateHealthRecovery(
+                for: error,
+                isProcessRunning: supervisor.isRunning()
+            ) {
+                scheduleLateHealthRecovery(
+                    launchID: launchID,
+                    target: recoveryTarget,
+                    failureDescription: failureDescription
+                )
+            }
             throw error
         }
     }
@@ -1361,6 +1474,7 @@ public final class MTPLXBackendStore: ObservableObject {
             currentFanMode = adoptedFanMode ?? fanMode(for: configuration).rawValue
             fanRestoreRequiredOnStop = fanRestoreRequiredOnStop
                 || modeRequiresFanRestore(currentFanMode)
+            clearStartupFailureTracking()
             daemonState = .running
             startupPhase = .ready
             try await refreshStaticState()
@@ -1461,6 +1575,7 @@ public final class MTPLXBackendStore: ObservableObject {
         }
         portLoss = nil
         configurationChangeFailure = nil
+        clearStartupFailureTracking()
         switch supervisor.currentHold() {
         case .held(let held):
             // This app already runs a daemon: reconnect to it. Asking the
@@ -1519,6 +1634,7 @@ public final class MTPLXBackendStore: ObservableObject {
                 "Serving on \(bindHost) exposes MTPLX beyond this Mac, so an "
                 + "API key is required. Set one under Settings → API key, or "
                 + "change the host back to 127.0.0.1."
+            recordStartupFailure(message)
             daemonState = .degraded(message)
             startupPhase = .failed(message)
             await supervisor.logs.append(
@@ -1535,6 +1651,7 @@ public final class MTPLXBackendStore: ObservableObject {
             try? persistConfiguration(next)
         }
         if let message = modelDriveNotConnectedMessage(for: configuration) {
+            recordStartupFailure(message)
             daemonState = .degraded(message)
             startupPhase = .failed(message)
             await supervisor.logs.append("launch blocked: \(message)", stream: .system)
@@ -1700,7 +1817,8 @@ public final class MTPLXBackendStore: ObservableObject {
                     adoptExistingAppOwnedDaemon: true,
                     onPhase: { phase in
                         Task { @MainActor [weak self] in
-                            self?.startupPhase = phase
+                            guard let self, self.activeLaunchID == launchID else { return }
+                            self.startupPhase = phase
                         }
                     }
                 )
@@ -1773,10 +1891,12 @@ public final class MTPLXBackendStore: ObservableObject {
                     activeLaunchID = nil
                 }
                 if cancelledLaunchIDs.remove(launchID) != nil {
+                    clearStartupFailureTracking()
                     daemonState = .stopped
                     startupPhase = .idle
                     connectionState = .idle
                 } else {
+                    recordStartupFailure(failureDescription)
                     daemonState = .degraded(failureDescription)
                     startupPhase = .failed(failureDescription)
                     await supervisor.logs.append(
@@ -1813,6 +1933,7 @@ public final class MTPLXBackendStore: ObservableObject {
             }
 
             if startupWasCancelled {
+                claimCurrentLifecycleEpochForFailure()
                 if requiresStartupFanRamp(configuration) {
                     let restored = await restoreFansLocally(
                         successLog: "fan profile restored after canceled startup"
@@ -1824,6 +1945,7 @@ public final class MTPLXBackendStore: ObservableObject {
                         )
                     }
                 }
+                clearStartupFailureTracking()
                 daemonState = .stopped
                 startupPhase = .idle
                 connectionState = .idle
@@ -1831,6 +1953,9 @@ public final class MTPLXBackendStore: ObservableObject {
                 return
             }
 
+            // Claim the failed launch's lifecycle epoch before any await so
+            // queued termination/stop snapshots cannot clobber `.degraded(...)`.
+            claimCurrentLifecycleEpochForFailure()
             if shouldRestoreFansAfterFailedStartup(phase: failedPhase) {
                 let restored = await restoreFansLocally(
                     successLog: "fan profile restored after failed startup"
@@ -1850,10 +1975,21 @@ public final class MTPLXBackendStore: ObservableObject {
                     environment: commandBuilder.environment
                 )
             }
+            claimCurrentLifecycleEpochForFailure()
+            recordStartupFailure(failureDescription)
             daemonState = .degraded(failureDescription)
             startupPhase = .failed(failureDescription)
             await refreshLogs()
-            scheduleLateHealthRecovery(launchID: launchID, target: target)
+            if Self.shouldScheduleLateHealthRecovery(
+                for: error,
+                isProcessRunning: supervisor.isRunning()
+            ) {
+                scheduleLateHealthRecovery(
+                    launchID: launchID,
+                    target: target,
+                    failureDescription: failureDescription
+                )
+            }
         }
     }
 
@@ -2185,18 +2321,54 @@ public final class MTPLXBackendStore: ObservableObject {
         return false
     }
 
-    /// True when the daemon process itself died before /health became
-    /// ready - the signature of a broken runtime venv (torn mlx upgrade,
-    /// foreign pip session) - as opposed to cancellations, port
-    /// conflicts, or slow model loads. Matches the supervisor's
-    /// "daemon exited before /health became ready" and "daemon exited
-    /// during launch with status N" details.
+    /// True when a launch failure points to a broken Python/MLX/dyld runtime
+    /// venv (torn mlx upgrade, missing module, dynamic linker mismatch), as
+    /// opposed to cancellations, port conflicts, timeouts, or incompatible
+    /// model checkpoints / weight-load errors.
     nonisolated static func failureIndicatesRuntimeDeathBeforeReady(_ error: Error) -> Bool {
         guard !failureIndicatesPortConflict(error) else { return false }
-        if case DaemonSupervisorError.launchFailed(let detail) = error {
-            return detail.lowercased().contains("daemon exited")
+        guard case DaemonSupervisorError.launchFailed(let detail) = error else {
+            return false
         }
-        return false
+        let lowered = detail.lowercased()
+        guard lowered.contains("daemon exited") else { return false }
+        let runtimeIndicators = [
+            "modulenotfounderror",
+            "importerror",
+            "no module named",
+            "cannot import name",
+            "library not loaded",
+            "dyld",
+            "symbol not found",
+            "dlopen(",
+            "image not found",
+            "bad cpu type",
+            "incompatible architecture",
+            "bad interpreter",
+            "cannot execute binary",
+        ]
+        if runtimeIndicators.contains(where: { lowered.contains($0) }) {
+            return true
+        }
+        // Immediate death during Process.run() carries no stderr tail; treat
+        // a bare exit-during-launch status without detail as a broken binary.
+        return lowered.hasPrefix("daemon exited during launch with status ") && !lowered.contains(":")
+    }
+
+    /// True when late health recovery makes sense after a startup failure:
+    /// only on readiness/fan-ramp timeouts where the child process is still
+    /// running, never after the process already exited.
+    nonisolated static func shouldScheduleLateHealthRecovery(
+        for error: Error,
+        isProcessRunning: Bool
+    ) -> Bool {
+        guard isProcessRunning else { return false }
+        switch error {
+        case DaemonSupervisorError.healthTimeout, DaemonSupervisorError.fanRampTimeout:
+            return true
+        default:
+            return false
+        }
     }
 
     /// Adds the attached server's MTPLX version to its notice when it is
@@ -2223,16 +2395,101 @@ public final class MTPLXBackendStore: ObservableObject {
         }
     }
 
-    /// Occupant-aware copy for startup failures. Port collisions get a
-    /// sentence a user can act on instead of the raw error description.
-    nonisolated static func humanizedStartFailure(_ error: Error, port: Int) -> String {
+    /// Occupant-aware and stderr-aware copy for startup failures. Port
+    /// collisions get a sentence a user can act on, and daemon launch exits
+    /// surface the concise `error:` or Python exception line instead of raw
+    /// traceback frames.
+    public nonisolated static func humanizedStartFailure(_ error: Error, port: Int) -> String {
         if case DaemonSupervisorError.portOccupied(_, let launchID) = error {
             if launchID != nil {
                 return tr("Port %@ is running another MTPLX server. Stop it where it was started, or run `mtplx stop --port %@` in Terminal, then press Play.", String(port), String(port))
             }
             return tr("Port %@ is held by an MTPLX server started outside the app. Press Ctrl-C in its terminal or run `mtplx stop --port %@`, then press Play.", String(port), String(port))
         }
+        if case ModelSwitchError.startupFailed(let message) = error {
+            return message
+        }
+        if case DaemonSupervisorError.launchFailed(let detail) = error,
+           let concise = extractConciseLaunchFailure(from: detail)
+        {
+            return concise
+        }
+        if let localized = error as? LocalizedError,
+           let description = localized.errorDescription?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !description.isEmpty
+        {
+            return description
+        }
         return String(describing: error)
+    }
+
+    private nonisolated static let pythonExceptionPattern = try! NSRegularExpression(
+        pattern: #"^([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)):\s*(.+)$"#
+    )
+
+    /// Extracts the last concise `error:` / Python exception / dynamic-linker
+    /// line from a supervisor launch-failure detail, stripping the supervisor
+    /// prefix and Python traceback frames. Returns `nil` when no explicit error
+    /// line is present so callers keep the raw supervisor detail.
+    private nonisolated static func extractConciseLaunchFailure(from detail: String) -> String? {
+        let prefixes = [
+            "daemon exited before /health became ready:",
+            "daemon exited during launch with status ",
+        ]
+        var body = detail
+        if let prefix = prefixes.first(where: { detail.lowercased().hasPrefix($0) }),
+           let colonIndex = detail.firstIndex(of: ":"),
+           detail.distance(from: detail.startIndex, to: colonIndex) >= prefix.count - 1
+        {
+            body = String(detail[detail.index(after: colonIndex)...])
+        } else {
+            return nil
+        }
+
+        let segments = body
+            .components(separatedBy: " | ")
+            .flatMap { $0.split(whereSeparator: \.isNewline).map(String.init) }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        for line in segments.reversed() {
+            let lowered = line.lowercased()
+            if lowered.hasPrefix("daemon exited with status ")
+                || lowered == "daemon stopped"
+                || lowered.hasPrefix("launched ")
+                || lowered.hasPrefix("traceback (most recent call last):")
+                || lowered.hasPrefix("file \"")
+            {
+                continue
+            }
+            if lowered.hasPrefix("error:") {
+                let stripped = line.dropFirst("error:".count)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                return stripped.isEmpty ? line : stripped
+            }
+            if let range = line.range(of: ": error:", options: .caseInsensitive) {
+                let stripped = line[range.upperBound...]
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                return stripped.isEmpty ? line : stripped
+            }
+            if lowered.hasPrefix("dyld[")
+                || lowered.hasPrefix("dyld:")
+                || lowered.hasPrefix("library not loaded:")
+                || lowered.hasPrefix("symbol not found:")
+            {
+                return line
+            }
+            let nsLine = line as NSString
+            let fullRange = NSRange(location: 0, length: nsLine.length)
+            if let match = pythonExceptionPattern.firstMatch(in: line, range: fullRange) {
+                let rawType = nsLine.substring(with: match.range(at: 1))
+                let shortType = rawType.split(separator: ".").last.map(String.init) ?? rawType
+                let message = nsLine.substring(with: match.range(at: 2))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                return message.isEmpty ? shortType : "\(shortType): \(message)"
+            }
+        }
+        return nil
     }
 
     /// Explicit refresh of the runtime card (About sheet's Check button).
@@ -2528,6 +2785,7 @@ public final class MTPLXBackendStore: ObservableObject {
         piTerminalLaunchDetail = nil
         clientHandoffNotice = nil
         activeClientHandoffID = nil
+        clearStartupFailureTracking()
         daemonState = .stopping
         startupPhase = .idle
         connectionState = .idle
@@ -4080,6 +4338,7 @@ public final class MTPLXBackendStore: ObservableObject {
             startupPhase = .launching
             connectionState = .connecting
         case .runningAfterRestart(let attempt):
+            clearStartupFailureTracking()
             daemonState = .running
             startupPhase = .ready
             guard snapshot.recoveryGeneration > recoveredAutomaticRestartGeneration else { return }
@@ -4187,6 +4446,14 @@ public final class MTPLXBackendStore: ObservableObject {
         piTerminalLaunchDetail = nil
         clientHandoffNotice = nil
         activeClientHandoffID = nil
+        switch terminalState {
+        case .crashed, .degraded:
+            startupFailureBannerDismissed = false
+        case .stopped:
+            clearStartupFailureTracking()
+        default:
+            break
+        }
         connectionState = terminalConnectionState
         startupPhase = terminalStartupPhase
         daemonState = terminalState
@@ -4624,6 +4891,7 @@ public final class MTPLXBackendStore: ObservableObject {
         lateHealthRecoveryTask?.cancel()
         lateHealthRecoveryTask = nil
         if daemonState != .running {
+            clearStartupFailureTracking()
             daemonState = .running
             startupPhase = .ready
         }
@@ -4897,6 +5165,7 @@ public final class MTPLXBackendStore: ObservableObject {
         lateHealthRecoveryTask?.cancel()
         lateHealthRecoveryTask = nil
         connectionState = .failed(reason)
+        startupFailureBannerDismissed = false
         daemonState = .degraded(reason)
         startupPhase = .failed(reason)
         daemonUnresponsiveFor = nil
@@ -5001,6 +5270,7 @@ public final class MTPLXBackendStore: ObservableObject {
         )
         modelDownloadProgress = nil
         modelDownloadFailure = nil
+        clearStartupFailureTracking()
         daemonState = .stopped
         startupPhase = .idle
         return true
@@ -5839,6 +6109,7 @@ public final class MTPLXBackendStore: ObservableObject {
             launchID: launchID,
             recoveryGeneration: nil
         ) else { return }
+        clearStartupFailureTracking()
         daemonState = .running
         startupPhase = .ready
         recordSuccessfulModelLoad()
@@ -6680,19 +6951,28 @@ public final class MTPLXBackendStore: ObservableObject {
         )
     }
 
-    private func scheduleLateHealthRecovery(launchID: String, target: LaunchTarget?) {
-        // Never guard this on supervisor.isRunning(): the failed-start path
-        // reaps the wrapper (nulling the supervisor's process handles)
-        // BEFORE the error reaches the caller that schedules this recovery,
-        // so that guard was false on every scheduling and the whole recovery
-        // was dead code - "Degraded" became terminal. The daemon (or its
-        // orphaned model-server child, which inherits --app-launch-id) can
-        // still come up healthy on the configured port; the wait below is
-        // identity-checked against this launch, so adopting is safe and
-        // probing an empty port is cheap.
+    var hasActiveLateHealthRecoveryForTesting: Bool {
+        lateHealthRecoveryTask != nil
+    }
+
+    private func scheduleLateHealthRecovery(
+        launchID: String,
+        target: LaunchTarget?,
+        failureDescription: String
+    ) {
+        // Only poll for late health when the supervised process is still alive
+        // (e.g. slow model load / fan-ramp timeout). Scheduling recovery after
+        // the child already exited overwrote `.failed(...)` with
+        // `.waitingForOwnedHealth` and immediately failed again.
+        guard supervisor.isRunning() else { return }
         lateHealthRecoveryTask?.cancel()
         lateHealthRecoveryTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer {
+                if !Task.isCancelled {
+                    self.lateHealthRecoveryTask = nil
+                }
+            }
             do {
                 self.startupPhase = .waitingForOwnedHealth
                 let recoveredHealth = try await self.supervisor.waitForExistingHealth(
@@ -6703,7 +6983,8 @@ public final class MTPLXBackendStore: ObservableObject {
                     requireActualFanRamp: self.requiresStartupFanRamp(self.configuration),
                     onPhase: { phase in
                         Task { @MainActor [weak self] in
-                            self?.startupPhase = phase
+                            guard let self, self.lateHealthRecoveryTask != nil else { return }
+                            self.startupPhase = phase
                         }
                     }
                 )
@@ -6723,6 +7004,7 @@ public final class MTPLXBackendStore: ObservableObject {
                 )
             } catch {
                 guard !Task.isCancelled else { return }
+                self.startupPhase = .failed(failureDescription)
                 await self.refreshLogs()
             }
         }

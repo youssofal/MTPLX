@@ -525,6 +525,36 @@ public struct PrefillState: Codable, Equatable, Sendable {
         self.reread = reread
     }
 
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        // Older daemons or partial prefill frames can omit `phase` or
+        // `tokens_total` (#753). Default gracefully so a snapshot frame never
+        // fails decoding and forces an SSE reconnect loop.
+        self.phase = try container.decodeIfPresent(String.self, forKey: .phase) ?? "running"
+        self.tokensDone = try container.decodeIfPresent(Int.self, forKey: .tokensDone)
+        self.tokensTotal = try container.decodeIfPresent(Int.self, forKey: .tokensTotal) ?? 0
+        self.cachedTokens = try container.decodeIfPresent(Int.self, forKey: .cachedTokens)
+        self.newPrefillTokens = try container.decodeIfPresent(Int.self, forKey: .newPrefillTokens)
+        self.elapsedS = try container.decodeIfPresent(Double.self, forKey: .elapsedS)
+        self.promptEvalTimeS = try container.decodeIfPresent(Double.self, forKey: .promptEvalTimeS)
+        self.prefillTokS = try container.decodeIfPresent(Double.self, forKey: .prefillTokS)
+        self.prefillComputeTokS = try container.decodeIfPresent(Double.self, forKey: .prefillComputeTokS)
+        self.prefillWallTokS = try container.decodeIfPresent(Double.self, forKey: .prefillWallTokS)
+        self.cumulativePrefillTokS = try container.decodeIfPresent(Double.self, forKey: .cumulativePrefillTokS)
+        self.livePrefillTokS = try container.decodeIfPresent(Double.self, forKey: .livePrefillTokS)
+        self.chunkSize = try container.decodeIfPresent(Int.self, forKey: .chunkSize)
+        self.chunkElapsedS = try container.decodeIfPresent(Double.self, forKey: .chunkElapsedS)
+        self.chunkPrefillTokS = try container.decodeIfPresent(Double.self, forKey: .chunkPrefillTokS)
+        self.cacheHit = try container.decodeIfPresent(Bool.self, forKey: .cacheHit)
+        self.cacheSource = try container.decodeIfPresent(String.self, forKey: .cacheSource)
+        self.ssdCacheHit = try container.decodeIfPresent(Bool.self, forKey: .ssdCacheHit)
+        self.ssdCachedTokens = try container.decodeIfPresent(Int.self, forKey: .ssdCachedTokens)
+        self.ssdRestoreS = try container.decodeIfPresent(Double.self, forKey: .ssdRestoreS)
+        self.ssdSuffixTokens = try container.decodeIfPresent(Int.self, forKey: .ssdSuffixTokens)
+        self.startedS = try container.decodeIfPresent(Double.self, forKey: .startedS)
+        self.reread = try container.decodeIfPresent(PrefillReread.self, forKey: .reread)
+    }
+
     enum CodingKeys: String, CodingKey {
         case phase
         case tokensDone = "tokens_done"

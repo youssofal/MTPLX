@@ -150,6 +150,17 @@ public struct ModelPackIntegrityReport: Equatable, Sendable {
                 summary
             )
         }
+        if !issues.contains(where: \.isRemoteRepairable),
+           repairableRelativeFiles.isEmpty,
+           !hasCorruptOptionalDrafter,
+           !kinds.contains(.incompleteTransfer),
+           !kinds.contains(.missingDirectory)
+        {
+            return tr(
+                "Model integrity verification failed on a local-only file (%@). Fix or remove the local file manually, or re-download the model pack.",
+                summary
+            )
+        }
         if kinds.contains(.sizeMismatch)
             || kinds.contains(.corruptSafetensors)
             || kinds.contains(.corruptJSON)

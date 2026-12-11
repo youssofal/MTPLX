@@ -2099,3 +2099,7 @@
 "System prompt" = "सिस्टम प्रॉम्प्ट";
 "Prepended to built-in Chat turns. Leave empty to send no system message." = "बिल्ट-इन चैट के संदेशों से पहले जोड़ा जाता है। कोई सिस्टम संदेश न भेजने के लिए खाली छोड़ें।";
 "Optional instructions for built-in Chat…" = "बिल्ट-इन चैट के लिए वैकल्पिक निर्देश…";
+"View Logs" = "लॉग देखें";
+"Model failed to start: %@" = "मॉडल शुरू नहीं हो सका: %@";
+"MTPLX couldn't load this model. Open Logs for details or pick another model." = "MTPLX इस मॉडल को लोड नहीं कर सका। विवरण के लिए लॉग खोलें या कोई अन्य मॉडल चुनें।";
+"Model integrity verification failed on a local-only file (%@). Fix or remove the local file manually, or re-download the model pack." = "केवल-स्थानीय फ़ाइल (%@) पर मॉडल अखंडता सत्यापन विफल रहा। स्थानीय फ़ाइल को मैन्युअल रूप से सुधारें या हटाएँ, या मॉडल पैक को फिर से डाउनलोड करें।";

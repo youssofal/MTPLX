@@ -2099,3 +2099,7 @@
 "System prompt" = "System-Prompt";
 "Prepended to built-in Chat turns. Leave empty to send no system message." = "Wird Nachrichten im integrierten Chat vorangestellt. Leer lassen, um keine Systemnachricht zu senden.";
 "Optional instructions for built-in Chat…" = "Optionale Anweisungen für den integrierten Chat…";
+"View Logs" = "Protokolle anzeigen";
+"Model failed to start: %@" = "Modell konnte nicht gestartet werden: %@";
+"MTPLX couldn't load this model. Open Logs for details or pick another model." = "MTPLX konnte dieses Modell nicht laden. Öffne die Protokolle für Details oder wähle ein anderes Modell.";
+"Model integrity verification failed on a local-only file (%@). Fix or remove the local file manually, or re-download the model pack." = "Die Integritätsprüfung des Modells ist bei einer rein lokalen Datei fehlgeschlagen (%@). Korrigiere oder entferne die lokale Datei manuell oder lade das Modellpaket erneut herunter.";

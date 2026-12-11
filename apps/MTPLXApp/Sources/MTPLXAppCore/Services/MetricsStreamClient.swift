@@ -106,9 +106,28 @@ public final class MetricsStreamClient: Sendable {
     private let apiClient: MTPLXAPIClient
     private let decoder = JSONDecoder()
     private let parser = SSEParser()
+    private let reconnectDelayNanoseconds: @Sendable (Int) -> UInt64
 
-    public init(apiClient: MTPLXAPIClient) {
+    public convenience init(apiClient: MTPLXAPIClient) {
+        self.init(
+            apiClient: apiClient,
+            reconnectDelayNanoseconds: { attempt in
+                UInt64(Self.reconnectDelaySeconds(forAttempt: attempt) * 1_000_000_000)
+            }
+        )
+    }
+
+    init(
+        apiClient: MTPLXAPIClient,
+        reconnectDelayNanoseconds: @escaping @Sendable (Int) -> UInt64
+    ) {
         self.apiClient = apiClient
+        self.reconnectDelayNanoseconds = reconnectDelayNanoseconds
+    }
+
+    static func reconnectDelaySeconds(forAttempt attempt: Int) -> TimeInterval {
+        let clampedAttempt = max(1, min(attempt, 5))
+        return min(30, Double(1 << clampedAttempt))
     }
 
     public func decode(message: SSEMessage) throws -> MetricsStreamEvent {
@@ -158,8 +177,7 @@ public final class MetricsStreamClient: Sendable {
                     }
                     throw MTPLXAPIClientError.httpStatus(http.statusCode, "")
                 }
-                attempt = 0
-                await onState(.open)
+                var openedStream = false
                 var accumulator = SSELineAccumulator()
                 for try await chunk in chunks {
                     if Task.isCancelled { return }
@@ -169,23 +187,38 @@ public final class MetricsStreamClient: Sendable {
                             decoded.append(try decode(message: message))
                         }
                     }
+                    if !decoded.isEmpty && !openedStream {
+                        // Only promote the stream to .open and reset backoff
+                        // after the first SSE frame decodes cleanly; a 200
+                        // followed by an undecodable payload must keep
+                        // exponential backoff instead of spinning a reconnect
+                        // storm (#753).
+                        openedStream = true
+                        attempt = 0
+                        await onState(.open)
+                    }
                     for event in decoded {
                         if Task.isCancelled { return }
                         await onEvent(event)
                     }
                 }
-                // The server ended the stream. The daemon keeps it open for
-                // as long as it runs, so this is a drop like any other and
-                // is reported as one: the reopen can reach another server
-                // that took the port, and the app checks who answers when
-                // the stream comes back (#528). Reconnect at once.
+                // The server ended the stream. If at least one event decoded,
+                // report the drop and reconnect promptly so the app can verify
+                // who answers when the stream returns (#528). If the server
+                // closed HTTP 200 without a single decoded event, back off.
                 if Task.isCancelled { return }
-                await onState(.reconnecting(attempt + 1))
+                if openedStream {
+                    await onState(.reconnecting(attempt + 1))
+                } else {
+                    attempt += 1
+                    await onState(.reconnecting(attempt))
+                    try? await Task.sleep(nanoseconds: reconnectDelayNanoseconds(attempt))
+                }
             } catch {
                 if Task.isCancelled { return }
                 attempt += 1
                 await onState(.reconnecting(attempt))
-                try? await Task.sleep(nanoseconds: UInt64(min(30, attempt * 2)) * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: reconnectDelayNanoseconds(attempt))
             }
         }
     }

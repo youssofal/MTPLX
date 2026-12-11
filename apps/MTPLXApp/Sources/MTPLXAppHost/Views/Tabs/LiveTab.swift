@@ -24,6 +24,19 @@ struct LiveTab: View {
     var body: some View {
         LiveTabBridge(backend: backend).equatable()
     }
+
+    static func nonRunningGaugeMode(
+        for kind: DaemonStateKind,
+        loadingPhase: () -> LoadingPhase
+    ) -> GaugeMode? {
+        switch kind {
+        case .stopped: return .dim
+        case .degraded, .crashed: return .degraded
+        case .starting, .warming: return .loading(phase: loadingPhase())
+        case .stopping: return .loading(phase: .stopping)
+        case .running: return nil
+        }
+    }
 }
 
 /// Stops the store's writes at the door: the same store is the same page.
@@ -346,13 +359,11 @@ private struct LiveHero: View {
     // MARK: - Mode computation
 
     private func currentMode(decodePeak: Double) -> GaugeMode {
-        switch backend.daemonState.kind {
-        case .stopped, .crashed: return .dim
-        case .degraded: return .degraded
-        case .starting: return .loading(phase: loadingPhase())
-        case .warming: return .loading(phase: loadingPhase())
-        case .stopping: return .loading(phase: .stopping)
-        case .running: break
+        if let nonRunning = LiveTab.nonRunningGaugeMode(
+            for: backend.daemonState.kind,
+            loadingPhase: { loadingPhase() }
+        ) {
+            return nonRunning
         }
 
         if let prefill = currentPrefill(), prefill.isActive,

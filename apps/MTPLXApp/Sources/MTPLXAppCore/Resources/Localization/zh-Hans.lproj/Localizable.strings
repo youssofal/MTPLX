@@ -2099,3 +2099,7 @@
 "System prompt" = "系统提示词";
 "Prepended to built-in Chat turns. Leave empty to send no system message." = "添加到内置聊天每轮对话开头。留空则不发送系统消息。";
 "Optional instructions for built-in Chat…" = "内置聊天的可选指令…";
+"View Logs" = "查看日志";
+"Model failed to start: %@" = "模型启动失败：%@";
+"MTPLX couldn't load this model. Open Logs for details or pick another model." = "MTPLX 无法加载此模型。请打开日志查看详情，或选择其他模型。";
+"Model integrity verification failed on a local-only file (%@). Fix or remove the local file manually, or re-download the model pack." = "仅本地文件（%@）的模型完整性校验失败。请手动修复或删除该本地文件，或重新下载模型包。";
