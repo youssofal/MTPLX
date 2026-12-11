@@ -298,7 +298,7 @@ MATRIX: list[tuple[str, str, dict[str, str], dict]] = [
 ]
 
 
-def _fake_generation_output(*_args, **_kwargs):
+def _fake_generation_output(_runtime, prompt_ids, **_kwargs):
     """Stand-in for generate_mtpk/generate_ar built on the REAL stats
     dataclass, so _run_generation's envelope assembly (and its
     request_observability merge — the whole point of these goldens) runs
@@ -313,7 +313,8 @@ def _fake_generation_output(*_args, **_kwargs):
         decode_elapsed_s=0.005,
         decode_tok_s=400.0,
         prompt_eval_time_s=0.005,
-        prompt_tps=600.0,
+        new_prefill_tokens=len(prompt_ids),
+        prompt_tps=len(prompt_ids) / 0.005,
         verify_calls=1,
         accepted_by_depth=[1],
     )
@@ -417,7 +418,7 @@ def _fake_streaming_generation_output(text: str):
 
     tokens = [ord(char) for char in text]
 
-    def fake(*_args, **kwargs):
+    def fake(_runtime, prompt_ids, **kwargs):
         token_callback = kwargs.get("token_callback")
         if token_callback is not None:
             for token in tokens:
@@ -430,7 +431,8 @@ def _fake_streaming_generation_output(text: str):
             decode_elapsed_s=0.005,
             decode_tok_s=400.0,
             prompt_eval_time_s=0.005,
-            prompt_tps=600.0,
+            new_prefill_tokens=len(prompt_ids),
+            prompt_tps=len(prompt_ids) / 0.005,
             verify_calls=1,
             accepted_by_depth=[1],
         )
