@@ -31,7 +31,6 @@ import mtplx.server.openai as srv
 from mtplx.cache_bank import SessionBankColdTier
 from mtplx.cache_state import CacheSnapshot
 from mtplx.models.qwen4_exp import Attention, QSACache, TextArgs
-from mtplx.server.omlx_bridge.adapter import normalize_messages_for_template
 from mtplx.session_bank import SessionBank
 
 RATIO = 4
@@ -96,29 +95,58 @@ def _boundary(value: float) -> CacheSnapshot:
 
 
 def test_kilo_compaction_message_normalization_preserves_in_flight_tasks():
+    class _CaptureTokenizer:
+        chat_template = "{% for m in messages %}{{ m.role }}:{{ m.content }}\n{% endfor %}"
+
+        def __init__(self) -> None:
+            self.captured_messages: list[dict[str, object]] = []
+
+        def apply_chat_template(
+            self,
+            messages: list[dict[str, object]],
+            *,
+            tokenize: bool = False,
+            **_kwargs,
+        ):
+            self.captured_messages = [dict(m) for m in messages]
+            rendered = "\n".join(
+                f"{m.get('role')}: {m.get('content') or ''}" for m in messages
+            )
+            return self.encode(rendered) if tokenize else rendered
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return [ord(ch) for ch in text]
+
     messages = [
-        {"role": "system", "content": "You are Kilo Code."},
-        {
-            "role": "user",
-            "content": (
+        srv.ChatMessage(role="system", content="You are Kilo Code."),
+        srv.ChatMessage(
+            role="user",
+            content=(
                 "Conversation summary:\n"
                 "Completed: read config.py and tests.\n"
                 "Tasks in flight:\n"
                 "- [in_progress] Patch auth middleware in src/auth.ts\n"
                 "- [pending] Run unit tests"
             ),
-        },
-        {
-            "role": "developer",
-            "content": "Resume the active tasks directly without re-reading unchanged files.",
-        },
-        {
-            "role": "user",
-            "content": "Continue with src/auth.ts now.",
-        },
+        ),
+        srv.ChatMessage(
+            role="developer",
+            content="Resume the active tasks directly without re-reading unchanged files.",
+        ),
+        srv.ChatMessage(
+            role="user",
+            content="Continue with src/auth.ts now.",
+        ),
     ]
 
-    normalized = normalize_messages_for_template(messages)
+    tokenizer = _CaptureTokenizer()
+    token_ids = srv._encode_messages_uncached(
+        tokenizer,
+        messages,
+        enable_thinking=False,
+    )
+    assert token_ids
+    normalized = tokenizer.captured_messages
     combined = "\n".join(str(m.get("content") or "") for m in normalized)
     assert normalized[0]["role"] == "system"
     assert "Patch auth middleware in src/auth.ts" in combined

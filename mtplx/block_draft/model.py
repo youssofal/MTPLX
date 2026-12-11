@@ -336,12 +336,24 @@ class _GatedConv(nn.Module):
         out_dtype: mx.Dtype | None = None,
     ) -> mx.array:
         rows = x.shape[1]
+        target_dt = x.dtype if out_dtype is None else out_dtype
+        widen_f32 = target_dt == mx.float32 or x.dtype == mx.float16
+        x_in = x.astype(mx.float32) if (widen_f32 and x.dtype != mx.float32) else x
         out = mx.zeros(x.shape, dtype=mx.float32)
         for offset in range(self.kernel):
-            shifted = x if offset == 0 else mx.pad(x[:, : rows - offset], [(0, 0), (offset, 0), (0, 0)])
+            shifted = (
+                x_in
+                if offset == 0
+                else mx.pad(x_in[:, : rows - offset], [(0, 0), (offset, 0), (0, 0)])
+            )
+            base_w = self.base[side, offset]
             per_channel = mx.repeat(kernels[:, side, offset], self.group, axis=-1)
-            out = out + (self.base[side, offset] + per_channel) * shifted
-        target_dt = x.dtype if out_dtype is None else out_dtype
+            if widen_f32:
+                if base_w.dtype != mx.float32:
+                    base_w = base_w.astype(mx.float32)
+                if per_channel.dtype != mx.float32:
+                    per_channel = per_channel.astype(mx.float32)
+            out = out + (base_w + per_channel) * shifted
         return out if out.dtype == target_dt else out.astype(target_dt)
 
 

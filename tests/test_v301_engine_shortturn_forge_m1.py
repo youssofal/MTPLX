@@ -404,6 +404,53 @@ def test_block_draft_cold_start_lifecycle_warning_gate(
     assert len(caplog.records) == 1
     assert "state_shared" in caplog.records[0].getMessage()
 
+    # 5) 1 native round + 99 recording rounds MUST NOT silence the Law 2 WARNING!
+    assert (
+        gen._is_benign_block_draft_cold_start_only(
+            {"block_draft_verify_compiled": 99},
+            propose_lifecycle={},
+            verify_lifecycle={"recording": 99},
+            native_rounds=1,
+            total_rounds=100,
+        )
+        is False
+    )
+    # Split across keys in one stage exceeding the warmup cap (>8) MUST also return False.
+    assert (
+        gen._is_benign_block_draft_cold_start_only(
+            {
+                "block_draft_verify_compiled": 6,
+                "block_draft_verify_request_start": 4,
+            },
+            propose_lifecycle={},
+            verify_lifecycle={"recording": 6},
+            native_rounds=10,
+            total_rounds=20,
+        )
+        is False
+    )
+    monkeypatch.setattr(
+        bd_pkg,
+        "generate_block_draft",
+        lambda *_a, **_kw: _make_bd(
+            native_propose=99,
+            compiled_propose=1,
+            native_verify=1,
+            compiled_verify=99,
+            extra={
+                "propose_decline_reasons": {"block_draft_propose_compiled": 1},
+                "verify_decline_reasons": {"block_draft_verify_compiled": 99},
+                "propose_site_lifecycle": {"recording": 1},
+                "verify_site_lifecycle": {"recording": 99},
+            },
+        ),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=gen._FALLBACK_LOGGER.name):
+        gen._maybe_generate_block_draft(rt, list(range(64)), **call_kwargs)
+    assert len(caplog.records) == 1
+    assert "block_draft_verify_compiled=99" in caplog.records[0].getMessage()
+
 
 # ---------------------------------------------------------------------------
 # Task 3: M1/M2 non-BF16 FP16 DFlash2 with overflow-free FP32 residual stream
@@ -581,3 +628,27 @@ def test_gated_conv_causal_f32_out_no_fp16_overflow() -> None:
     vals = np.asarray(out)
     assert np.all(np.isfinite(vals))
     np.testing.assert_allclose(vals, 170000.0, rtol=1e-4)
+
+
+def test_portable_gated_conv_f32_out_widens_fp16_before_multiply_on_cpu() -> None:
+    """Reference _GatedConv.convolve(..., out_dtype=float32) must not overflow FP16 before add."""
+    from mtplx.block_draft.model import _GatedConv
+
+    prev_device = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        conv = _GatedConv(width=16, kernel=2, group=4)
+        base = mx.zeros((2, 2, 16), dtype=mx.float16)
+        base = base.at[1, 0].add(mx.array(32.0, dtype=mx.float16))
+        conv.base = base
+        x = mx.full((1, 4, 16), 4096.0, dtype=mx.float16)
+        kernels = mx.zeros((4, 2, 2, 4), dtype=mx.float16)
+
+        out = conv.convolve(x, kernels, side=1, out_dtype=mx.float32)
+        mx.eval(out)
+        assert out.dtype == mx.float32
+        vals = np.asarray(out)
+        assert np.all(np.isfinite(vals))
+        np.testing.assert_allclose(vals, 131072.0, rtol=0.0, atol=0.0)
+    finally:
+        mx.set_default_device(prev_device)

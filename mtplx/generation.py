@@ -12395,12 +12395,13 @@ def _is_benign_block_draft_cold_start_only(
     native_rounds: int,
     total_rounds: int,
 ) -> bool:
-    """True when 100% of block_draft declines are proven benign cold-start lifecycle.
+    """True when 100% of block_draft declines are bounded benign cold-start lifecycle.
 
     Keeps Law 2 strict: any real fallback (eager, state_shared, strided_inputs,
-    unavailable, refused:*, unbacked compiled counts, or sustained non-native
-    execution beyond the cold-start warmup window with 0 native rounds) returns
-    False so the loud WARNING still fires.
+    unavailable, refused:*, unbacked compiled counts, sustained non-native
+    execution beyond the cold-start warmup window with 0 native rounds, or any
+    stage exceeding the cold-start warmup bound even when native_rounds > 0)
+    returns False so the loud WARNING still fires.
     """
 
     nonzero = {
@@ -12412,6 +12413,8 @@ def _is_benign_block_draft_cold_start_only(
         return False
 
     def _lifecycle_covers(lifecycle: Any, expected: int) -> bool:
+        if expected > _BLOCK_DRAFT_COLD_START_WARMUP_ROUNDS:
+            return False
         if not isinstance(lifecycle, Mapping) or not lifecycle:
             return False
         total = 0
@@ -12422,26 +12425,41 @@ def _is_benign_block_draft_cold_start_only(
             if str(rk).strip().lower() not in _BENIGN_BLOCK_DRAFT_COLD_START_REASONS:
                 return False
             total += cnt
-        return total >= expected
+        return expected <= total <= _BLOCK_DRAFT_COLD_START_WARMUP_ROUNDS
 
+    stage_totals = {"propose": 0, "verify": 0, "other": 0}
     for key, count in nonzero.items():
+        if count > _BLOCK_DRAFT_COLD_START_WARMUP_ROUNDS:
+            return False
         clean = key.strip().lower()
         if clean == "block_draft_propose_compiled":
             if not _lifecycle_covers(propose_lifecycle, count):
                 return False
+            stage_totals["propose"] += count
             continue
         if clean == "block_draft_verify_compiled":
             if not _lifecycle_covers(verify_lifecycle, count):
                 return False
+            stage_totals["verify"] += count
             continue
+        stage = "other"
         reason = clean
-        for prefix in ("block_draft_propose_", "block_draft_verify_", "native_site:"):
-            if clean.startswith(prefix):
-                reason = clean[len(prefix) :]
-                break
+        if clean.startswith("block_draft_propose_"):
+            stage = "propose"
+            reason = clean[len("block_draft_propose_") :]
+        elif clean.startswith("block_draft_verify_"):
+            stage = "verify"
+            reason = clean[len("block_draft_verify_") :]
+        elif clean.startswith("native_site:"):
+            reason = clean[len("native_site:") :]
         if reason not in _BENIGN_BLOCK_DRAFT_COLD_START_REASONS:
             return False
-    return True
+        stage_totals[stage] += count
+
+    return all(
+        total <= _BLOCK_DRAFT_COLD_START_WARMUP_ROUNDS
+        for total in stage_totals.values()
+    )
 
 
 def _emit_request_fallback_warning(
