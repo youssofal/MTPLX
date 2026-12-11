@@ -4304,7 +4304,7 @@ def _run_verify_family_serve(
                     )
                 time.sleep(2.0)
 
-            def _measure(mode: str, salt: str) -> dict[str, Any]:
+            def _measure(mode: str, salt: str, *, max_tokens: int | None = None) -> dict[str, Any]:
                 body: dict[str, Any] = {
                     "model": model_path.name,
                     "messages": [
@@ -4317,7 +4317,7 @@ def _run_verify_family_serve(
                             ),
                         }
                     ],
-                    "max_tokens": tokens_per_row,
+                    "max_tokens": tokens_per_row if max_tokens is None else int(max_tokens),
                     "stream": False,
                 }
                 headers = {"Content-Type": "application/json"}
@@ -4339,7 +4339,11 @@ def _run_verify_family_serve(
                     )
                 return stats
 
-            _measure("mtp", "warmup")  # first-load warm; discarded
+            # Warm through at least 256 tokens with a single-digit salt matching
+            # "mtp-0"/"mtp-1" length so every block_draft ReplaySite context
+            # bucket touched by measured samples finishes capture+verify+live
+            # during the discarded warmup rather than burning sample 0.
+            _measure("mtp", "mtp-9", max_tokens=max(tokens_per_row, 256))  # first-load warm; discarded
             for depth, mode in ((0, "ar"), (None, "mtp")):
                 samples = [_measure(mode, f"{mode}-{index}") for index in range(reps)]
                 if mode != "ar":
