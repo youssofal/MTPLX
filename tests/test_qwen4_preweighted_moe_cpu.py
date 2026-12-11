@@ -20,15 +20,27 @@ from mtplx import nax_detect
 from mtplx.attention_context import attention_phase
 from mtplx.kernels import gdn_gated_norm
 from mtplx.kernels import moe_sorted_gather_nax as nax_gather
+from mtplx.kernels import prefill_moe_tiles
 from mtplx.kernels import qwen4_moe_prefill_combine as prefill_combine
 from mtplx.models import qwen4_exp
 
 
 @pytest.fixture(autouse=True)
 def _force_cpu_stream():
-    """Guarantee zero GPU dispatches across this entire test module."""
+    """Guarantee zero GPU dispatches across this entire test module and never
+    leak stubbed-header Metal kernel caches into subsequent GPU tests."""
     with mx.stream(mx.cpu):
-        yield
+        try:
+            yield
+        finally:
+            for fn in (
+                prefill_moe_tiles._kernel,
+                prefill_moe_tiles._simd_kernel,
+                nax_gather._kernel,
+            ):
+                clear = getattr(fn, "cache_clear", None)
+                if callable(clear):
+                    clear()
 
 
 def _build_moe_block(
@@ -210,8 +222,9 @@ def test_sparse_moe_prefill_call_wires_scores_none_and_rollback(monkeypatch):
     monkeypatch.setattr(nax_detect, "nax_hardware_available", lambda: True)
     monkeypatch.setattr(nax_gather, "_mlx_headers", lambda: "// stub")
     monkeypatch.setattr(nax_gather, "min_rows", lambda version=None: 128)
-    # Keep swiglu_rows on CPU fallback while testing the full block wiring.
+    # Keep swiglu_rows and prefill_moe_tiles on CPU fallback while testing the full block wiring.
     monkeypatch.setattr(nax_gather, "applies", lambda *a, **kw: False)
+    monkeypatch.setattr(prefill_moe_tiles, "_kernel", lambda: None)
 
     seen_combine_scores: list[object] = []
     seen_sorted_scores: list[object] = []
@@ -271,6 +284,7 @@ def test_preweighted_vs_postweighted_numerical_equivalence_and_no_overflow(
     monkeypatch.setattr(nax_gather, "_mlx_headers", lambda: "// stub")
     monkeypatch.setattr(nax_gather, "min_rows", lambda version=None: 128)
     monkeypatch.setattr(nax_gather, "applies", lambda *a, **kw: False)
+    monkeypatch.setattr(prefill_moe_tiles, "_kernel", lambda: None)
 
     monkeypatch.delenv("MTPLX_QWEN4_PREWEIGHTED_MOE", raising=False)
     with attention_phase("prefill"):

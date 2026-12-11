@@ -1147,17 +1147,19 @@ def test_request_envelope_draft_counters_default_to_zero():
 
 def test_every_recorded_request_carries_a_wall_clock(monkeypatch, tmp_path):
     """The request log's `when` column needs an absolute time on every row."""
+    monkeypatch.setattr(openai, "_STREAM_ROWS", openai._StreamRows())
     state = _fake_state()
     state.last_metrics = []
     before = time.time()
-    openai._record_request_metrics(state, {"request_id": "r1", "prompt_tokens": 1})
+    openai._record_request_metrics(state, {"request_id": "r-wall-clock-stamped", "prompt_tokens": 1})
     after = time.time()
 
     row = state.last_metrics[-1]
     assert before <= row["completed_at_s"] <= after
 
 
-def test_a_producer_supplied_wall_clock_is_kept():
+def test_a_producer_supplied_wall_clock_is_kept(monkeypatch):
+    monkeypatch.setattr(openai, "_STREAM_ROWS", openai._StreamRows())
     state = _fake_state()
     state.last_metrics = []
     openai._record_request_metrics(
@@ -1166,10 +1168,11 @@ def test_a_producer_supplied_wall_clock_is_kept():
     assert state.last_metrics[-1]["completed_at_s"] == 1234.5
 
 
-def test_metrics_endpoint_rows_carry_the_wall_clock_and_the_draft_totals():
+def test_metrics_endpoint_rows_carry_the_wall_clock_and_the_draft_totals(monkeypatch):
     """Wire contract for the request log (issue #401): the dashboard reads
     `recent` rows from GET /metrics, so the row served there, not only the
     envelope helper, has to carry `completed_at_s` and the draft totals."""
+    monkeypatch.setattr(openai, "_STREAM_ROWS", openai._StreamRows())
     state = _fake_state()
     state.last_metrics = []
     before = time.time()

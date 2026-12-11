@@ -629,17 +629,18 @@ def test_prefill_routes_gdn_wide_recurrence_is_per_request_delta(tmp_path, monke
     counter = {"calls": 360, "checks": 10, "check_failures": 0, "fallbacks": 0, "unchecked_calls": 350}
     monkeypatch.setattr(wide_mod, "stats", lambda: dict(counter))
     monkeypatch.setenv("MTPLX_REQUEST_LOG_JSONL", str(tmp_path / "req.jsonl"))
+    monkeypatch.setattr(srv, "_STREAM_ROWS", srv._StreamRows())
     monkeypatch.setattr(
         srv._POWER_TELEMETRY_CACHE,
         "snapshot",
         lambda *, trigger=True: {"power_source": "ac", "battery_pct": 100},
     )
     state = _fake_state()
-    srv._record_request_metrics(state, {"request_id": "r1"})
+    srv._record_request_metrics(state, {"request_id": "gdn-wide-delta-r1"})
     counter["calls"] = 360  # no wide recurrence on short 40-tok turn 2
-    srv._record_request_metrics(state, {"request_id": "r2"})
+    srv._record_request_metrics(state, {"request_id": "gdn-wide-delta-r2"})
     counter["calls"] = 480  # +120 on turn 3
-    srv._record_request_metrics(state, {"request_id": "r3"})
+    srv._record_request_metrics(state, {"request_id": "gdn-wide-delta-r3"})
 
     rows = [json.loads(line) for line in (tmp_path / "req.jsonl").read_text().splitlines()]
     assert [r["prefill_routes"]["gdn_wide_recurrence"]["calls"] for r in rows] == [360, 0, 120]

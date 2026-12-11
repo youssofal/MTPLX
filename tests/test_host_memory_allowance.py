@@ -73,6 +73,10 @@ def _pin(monkeypatch, *, allocator_gib: float, footprint_gib: float | None):
         "phys_footprint_bytes",
         lambda *a, **k: None if footprint_gib is None else int(footprint_gib * GIB),
     )
+    # Isolate admission tests from leftover native-engine Metal pool bytes
+    # allocated by earlier tests in the same pytest process.
+    monkeypatch.setattr(srv, "_engine_idle_temporaries_bytes", lambda _state: 0)
+    monkeypatch.setattr(srv, "_release_engine_idle_temporaries", lambda _state: 0)
 
 
 @pytest.fixture(autouse=True)
@@ -248,6 +252,21 @@ def test_admission_does_not_refuse_a_request_the_plan_sized_to_fit(monkeypatch):
         state, prompt_ids=list(range(8192)), session_bank=_EmptyBank(), session_id="pi"
     )
     assert receipt is None
+
+
+def test_admission_reports_reclaimed_engine_idle_temporaries_when_present(monkeypatch):
+    state = _state(total_gib=48, limit_gib=36)
+    _pin(monkeypatch, allocator_gib=28, footprint_gib=31)
+    monkeypatch.setattr(srv, "_engine_idle_temporaries_bytes", lambda _state: 4_795_084)
+    monkeypatch.setattr(srv, "_release_engine_idle_temporaries", lambda _state: 4_795_084)
+
+    receipt = srv._prefill_admission_shed(
+        state, prompt_ids=list(range(8192)), session_bank=_EmptyBank(), session_id="pi"
+    )
+    assert receipt is not None
+    assert receipt["action"] == "prefill_admission_idle_temporaries"
+    assert receipt["idle_temporaries_released_bytes"] == 4_795_084
+    assert receipt.get("refused") is not True
 
 
 def test_a_leak_on_a_48gb_seat_is_charged_not_forgiven(monkeypatch):

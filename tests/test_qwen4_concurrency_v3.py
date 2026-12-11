@@ -1432,8 +1432,9 @@ def test_gpu_gdn_batched_commit_matches_production_gated_delta_update(
 
 @gpu
 def test_gpu_mixed_ar_tick_keeps_mtp_ready_slot_aligned_with_trunk() -> None:
-    """Item 6: When an MTP-ready slot shares a cohort with a trunk-only slot on
-    an AR tick, its MTP cache stays aligned with trunk (never stale 5/3), and
+    """Item 6: When an MTP-ready slot shares a mixed AR cohort (minority MTP
+    alongside majority trunk-only slots so cohort partitioning does not peel it
+    off), its private MTP cache stays aligned with trunk (never stale 5/3), and
     _commit_slot_cache_to_bank drops any misaligned MTP cache."""
     from mtplx.batching.v3_scheduler import Qwen4SlotExecutionState
 
@@ -1465,7 +1466,7 @@ def test_gpu_mixed_ar_tick_keeps_mtp_ready_slot_aligned_with_trunk() -> None:
     slot_trunk_only = _make_test_v3_slot(
         state,
         slot_id=11,
-        request_id="trunk-only-restore",
+        request_id="trunk-only-restore-1",
         prompt_ids=(5, 6, 7, 8),
         max_tokens=16,
         verify_width=3,
@@ -1473,30 +1474,53 @@ def test_gpu_mixed_ar_tick_keeps_mtp_ready_slot_aligned_with_trunk() -> None:
     )
     st_trunk_only = Qwen4SlotExecutionState(
         slot_id=11,
-        request_id="trunk-only-restore",
+        request_id="trunk-only-restore-1",
         prompt_len=4,
         pos_start=0,
         kv_len=0,
         prompt_tokens_done=0,
     )
 
-    # Prefill both slots: trunk offset=4, MTP offset=3.
+    slot_trunk_only_2 = _make_test_v3_slot(
+        state,
+        slot_id=12,
+        request_id="trunk-only-restore-2",
+        prompt_ids=(9, 10, 11, 12),
+        max_tokens=16,
+        verify_width=3,
+        seed=12,
+    )
+    st_trunk_only_2 = Qwen4SlotExecutionState(
+        slot_id=12,
+        request_id="trunk-only-restore-2",
+        prompt_len=4,
+        pos_start=0,
+        kv_len=0,
+        prompt_tokens_done=0,
+    )
+
+    # Prefill all three slots: trunk offset=4, MTP offset=3.
     driver.prefill_fn(st_mtp, slot_mtp, token_budget=4, context=None)
     driver.prefill_fn(st_trunk_only, slot_trunk_only, token_budget=4, context=None)
-    # Simulate slot_trunk_only having restored trunk-only (no MTP cache).
+    driver.prefill_fn(st_trunk_only_2, slot_trunk_only_2, token_budget=4, context=None)
+    # Simulate both trunk-only slots having restored trunk-only (no MTP cache),
+    # so len(mtp_idx)=1 < len(ar_idx)=2 and batched_decode_fn runs the mixed AR tick.
     driver._slot_single_mtp_caches.pop(11, None)
+    driver._slot_single_mtp_caches.pop(12, None)
 
     assert driver._cache_offset(driver._slot_single_caches[10]) == 4
     assert driver._cache_offset(driver._slot_single_mtp_caches[10]) == 3
 
-    # Run a mixed AR decode tick with both slots together.
+    # Run a mixed AR decode tick with all three slots together.
     driver.batched_decode_fn(
-        (st_mtp, st_trunk_only),
-        SimpleNamespace(slots=(slot_mtp, slot_trunk_only)),
+        (st_mtp, st_trunk_only, st_trunk_only_2),
+        SimpleNamespace(slots=(slot_mtp, slot_trunk_only, slot_trunk_only_2)),
         contexts=(),
     )
 
-    # Trunk advanced to offset 5; slot 10's private MTP cache MUST advance to offset 4!
+    # Trunk advanced to offset 5 across the merged cohort; slot 10's private
+    # MTP cache MUST advance to offset 4!
+    assert driver._active_slot_ids == (10, 11, 12)
     assert driver._cache_offset(driver._active_cache) == 5
     mtp_after = driver._slot_single_mtp_caches.get(10)
     assert mtp_after is not None
@@ -1526,6 +1550,82 @@ def test_gpu_mixed_ar_tick_keeps_mtp_ready_slot_aligned_with_trunk() -> None:
 
     driver.release_slot(10)
     driver.release_slot(11)
+    driver.release_slot(12)
+    assert driver.live_decoding_count == 0
+
+
+@gpu
+def test_gpu_partitioned_mixed_cohort_keeps_active_mtp_aligned_with_trunk() -> None:
+    """When len(mtp_idx) >= len(ar_idx) (e.g. 1 MTP-ready + 1 trunk-only),
+    batched_decode_fn partitions the MTP slot into its own MTP cohort rather
+    than demoting it to AR, and keeps its active MTP cache aligned with trunk."""
+    from mtplx.batching.v3_scheduler import Qwen4SlotExecutionState
+
+    model = _tiny_qwen4_model(with_mtp=True, with_ple=False, seed=613)
+    bank = SessionBank(max_bytes=64 * 1024 * 1024, max_entries=8)
+    state = _make_fake_qwen4_state(
+        model, max_lanes=4, session_bank=bank, v3_dispatch_enabled=True
+    )
+    driver = state.v3_scheduler.scheduler.hooks.qwen4_driver
+
+    slot_mtp = _make_test_v3_slot(
+        state,
+        slot_id=20,
+        request_id="mtp-partition",
+        prompt_ids=(1, 2, 3, 4),
+        max_tokens=16,
+        verify_width=3,
+        seed=20,
+    )
+    st_mtp = Qwen4SlotExecutionState(
+        slot_id=20,
+        request_id="mtp-partition",
+        prompt_len=4,
+        pos_start=0,
+        kv_len=0,
+        prompt_tokens_done=0,
+    )
+    slot_trunk_only = _make_test_v3_slot(
+        state,
+        slot_id=21,
+        request_id="trunk-only-partition",
+        prompt_ids=(5, 6, 7, 8),
+        max_tokens=16,
+        verify_width=3,
+        seed=21,
+    )
+    st_trunk_only = Qwen4SlotExecutionState(
+        slot_id=21,
+        request_id="trunk-only-partition",
+        prompt_len=4,
+        pos_start=0,
+        kv_len=0,
+        prompt_tokens_done=0,
+    )
+
+    driver.prefill_fn(st_mtp, slot_mtp, token_budget=4, context=None)
+    driver.prefill_fn(st_trunk_only, slot_trunk_only, token_budget=4, context=None)
+    driver._slot_single_mtp_caches.pop(21, None)
+
+    driver.batched_decode_fn(
+        (st_mtp, st_trunk_only),
+        SimpleNamespace(slots=(slot_mtp, slot_trunk_only)),
+        contexts=(),
+    )
+
+    assert driver._active_slot_ids == (20,)
+    committed_len = driver._cache_offset(driver._active_cache)
+    assert committed_len >= 5
+    assert driver._active_mtp_cache is not None
+    assert driver._cache_offset(driver._active_mtp_cache) == committed_len - 1
+    assert driver._mtp_cache_aligned_with_trunk(
+        driver._active_cache, driver._active_mtp_cache, committed_len=committed_len
+    )
+    assert driver._cache_offset(driver._slot_single_caches[21]) == 5
+    assert 21 not in driver._slot_single_mtp_caches
+
+    driver.release_slot(20)
+    driver.release_slot(21)
     assert driver.live_decoding_count == 0
 
 

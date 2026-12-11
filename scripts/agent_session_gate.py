@@ -25,8 +25,15 @@ on the receipts that predicted every one of those symptoms:
                       (2.0 s) on the previous turn's postcommit
   final_snapshot      the auto tool-call turn's generation-final snapshot must
                       be banked in O(1) (mode generation_final_*), never routed
-                      to the retokenizing GPU re-prefill; a forced-choice
-                      round must stay warm across the tool_choice flip
+                      to the retokenizing GPU re-prefill. Under the default
+                      early-terminal-frame contract (mode after_response,
+                      reason terminal_frame_before_commit), the gate resolves
+                      the committed snapshot from response_tail_wait or
+                      GET /metrics (requiring generation_final_*), or confirms
+                      the follow-up tool_result_auto turn hit the banked
+                      generation when judging a recorded SSE-only report; a
+                      forced-choice round must stay warm across the tool_choice
+                      flip
   decode_floor        decode tok/s on warm turns with >= 64 output tokens
                       must stay >= --min-decode-fraction (0.8) of the cold
                       first turn's decode, and >= --min-decode-tok-s if given
@@ -160,6 +167,7 @@ class Client:
         reasoning: list[str] = []
         tool_calls: dict[int, dict[str, Any]] = {}
         stats: dict[str, Any] = {}
+        response_id: str | None = None
         finish_reason: str | None = None
         error: Any = None
         with urllib.request.urlopen(req, timeout=self.timeout_s) as response:
@@ -174,6 +182,8 @@ class Client:
                     event = json.loads(payload)
                 except ValueError:
                     continue
+                if response_id is None and isinstance(event.get("id"), str) and event["id"]:
+                    response_id = event["id"]
                 if event.get("error"):
                     error = event["error"]
                 if event.get("mtplx_stats"):
@@ -204,6 +214,7 @@ class Client:
                             slot["function"]["arguments"] += function["arguments"]
         return {
             "request_id": request_id,
+            "response_id": response_id,
             "wall_s": time.perf_counter() - started,
             "wall_ttft_s": first_token_at,
             "content": "".join(content),
@@ -213,6 +224,27 @@ class Client:
             "error": error,
             "stats": stats,
         }
+
+    def committed_snapshot_for(self, response_id: str | None) -> dict[str, Any] | None:
+        """Read the post-response commit outcome recorded in GET /metrics."""
+        if not response_id:
+            return None
+        try:
+            with urllib.request.urlopen(f"{self.base_url}/metrics", timeout=15) as response:
+                data = json.load(response)
+        except Exception:
+            return None
+        recent = data.get("recent") if isinstance(data, dict) else None
+        if not isinstance(recent, list):
+            return None
+        for row in reversed(recent):
+            if not isinstance(row, dict) or row.get("request_id") != response_id:
+                continue
+            snapshot = row.get("session_postcommit_snapshot")
+            if isinstance(snapshot, dict):
+                return snapshot
+            return None
+        return None
 
 
 def _pick(stats: dict[str, Any]) -> dict[str, Any]:
@@ -233,6 +265,14 @@ def _pick(stats: dict[str, Any]) -> dict[str, Any]:
         out["final_snapshot_mode"] = snapshot.get("mode")
         out["final_snapshot_stored"] = snapshot.get("stored")
         out["final_snapshot_reason"] = snapshot.get("reason")
+    tail_wait = stats.get("response_tail_wait")
+    if isinstance(tail_wait, dict):
+        tail = tail_wait.get("tail")
+        tail_snap = tail.get("session_postcommit_snapshot") if isinstance(tail, dict) else None
+        if isinstance(tail_snap, dict):
+            out["previous_turn_snapshot_mode"] = tail_snap.get("mode")
+            out["previous_turn_snapshot_stored"] = tail_snap.get("stored")
+            out["previous_turn_snapshot_reason"] = tail_snap.get("reason")
     return out
 
 
@@ -265,7 +305,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     turns: list[dict[str, Any]] = []
 
     def record(kind: str, result: dict[str, Any]) -> dict[str, Any]:
-        row = {"kind": kind, "wall_s": round(result["wall_s"], 3),
+        row = {"kind": kind, "response_id": result.get("response_id"),
+               "wall_s": round(result["wall_s"], 3),
                "wall_ttft_s": result["wall_ttft_s"], "error": result["error"],
                "stream_finish_reason": result["finish_reason"], **_pick(result["stats"])}
         turns.append(row)
@@ -330,8 +371,26 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             })
             tool_row["tool_call_emitted"] = True
             result = client.turn(messages, reasoning_effort=args.reasoning_effort)
-            record(f"tool_result_{label}", result)
+            followup_row = record(f"tool_result_{label}", result)
             append_assistant(result)
+            if (
+                label == "auto"
+                and tool_row.get("final_snapshot_mode") == "after_response"
+                and tool_row.get("final_snapshot_reason") == "terminal_frame_before_commit"
+            ):
+                committed: dict[str, Any] | None = None
+                if followup_row.get("previous_turn_snapshot_mode"):
+                    committed = {
+                        "mode": followup_row.get("previous_turn_snapshot_mode"),
+                        "stored": followup_row.get("previous_turn_snapshot_stored"),
+                        "reason": followup_row.get("previous_turn_snapshot_reason"),
+                    }
+                else:
+                    committed = client.committed_snapshot_for(tool_row.get("response_id"))
+                if isinstance(committed, dict) and committed.get("mode") not in (None, "after_response"):
+                    tool_row["final_snapshot_committed_mode"] = committed.get("mode")
+                    tool_row["final_snapshot_committed_stored"] = committed.get("stored")
+                    tool_row["final_snapshot_committed_reason"] = committed.get("reason")
         else:
             tool_row["tool_call_emitted"] = False
 
@@ -365,9 +424,53 @@ def judge(report: dict[str, Any], args: argparse.Namespace) -> list[dict[str, An
     tool_turn = next((t for t in turns if t["kind"] == "tool_call_auto"), None)
     if tool_turn is not None and tool_turn.get("tool_call_emitted"):
         mode = str(tool_turn.get("final_snapshot_mode") or "")
-        if not mode.startswith("generation_final"):
+        reason = tool_turn.get("final_snapshot_reason")
+        committed_mode = str(tool_turn.get("final_snapshot_committed_mode") or "")
+        followup = next((t for t in turns if t["kind"] == "tool_result_auto"), None)
+        if not committed_mode and followup is not None:
+            committed_mode = str(followup.get("previous_turn_snapshot_mode") or "")
+        if committed_mode:
+            if not committed_mode.startswith("generation_final"):
+                failures.append({
+                    "gate": "final_snapshot",
+                    "turn": "tool_call_auto",
+                    "mode": committed_mode,
+                    "reason": (
+                        tool_turn.get("final_snapshot_committed_reason")
+                        or (followup.get("previous_turn_snapshot_reason") if followup else None)
+                        or reason
+                    ),
+                })
+        elif mode.startswith("generation_final"):
+            pass
+        elif mode == "after_response" and reason == "terminal_frame_before_commit":
+            # Early terminal frame shipped default-on: without a resolved
+            # /metrics or response_tail_wait receipt (e.g. re-judging a
+            # recorded SSE-only JSON), verify the measured follow-up turn
+            # actually restored the banked tool-call turn without stalling.
+            tool_prompt = int(tool_turn.get("prompt_tokens") or 0)
+            follow_prompt = int(followup.get("prompt_tokens") or 0) if followup else 0
+            follow_cached = int(followup.get("cached_tokens") or 0) if followup else 0
+            follow_wait = float(followup.get("postcommit_wait_s") or 0.0) if followup else 0.0
+            followup_banked = bool(
+                followup is not None
+                and follow_prompt > 0
+                and follow_cached >= args.min_cached_fraction * follow_prompt
+                and (tool_prompt <= 0 or follow_cached >= tool_prompt)
+                and follow_wait <= args.max_postcommit_wait_s
+            )
+            if not followup_banked:
+                failures.append({
+                    "gate": "final_snapshot",
+                    "turn": "tool_call_auto",
+                    "mode": mode,
+                    "reason": reason,
+                    "followup_cached_tokens": follow_cached if followup else None,
+                    "tool_prompt_tokens": tool_prompt,
+                })
+        else:
             failures.append({"gate": "final_snapshot", "turn": "tool_call_auto", "mode": mode,
-                             "reason": tool_turn.get("final_snapshot_reason")})
+                             "reason": reason})
     if cold is not None:
         cold_decode = float(cold.get("decode_tok_s") or 0.0)
         for turn in warm:
