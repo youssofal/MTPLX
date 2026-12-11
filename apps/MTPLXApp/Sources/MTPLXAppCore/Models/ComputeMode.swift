@@ -145,6 +145,13 @@ public extension MTPLXComputeMode {
         let fm = FileManager.default
         for subdir in ["block_drafter", "drafter"] {
             let dir = folderURL.appendingPathComponent(subdir, isDirectory: true).resolvingSymlinksInPath()
+            let configURL = dir.appendingPathComponent("config.json")
+            if fm.fileExists(atPath: configURL.path),
+               (!MTPLXModelOption.isNonEmptyRegularFile(at: configURL)
+                   || MTPLXModelOption.readJSONObject(at: configURL.path) == nil)
+            {
+                continue
+            }
             guard let entries = try? fm.contentsOfDirectory(
                 at: dir,
                 includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],

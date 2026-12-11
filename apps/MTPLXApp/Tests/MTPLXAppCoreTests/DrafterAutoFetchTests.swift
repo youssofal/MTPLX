@@ -52,6 +52,7 @@ final class DrafterAutoFetchTests: XCTestCase {
         try makeCLI(in: root, body: """
         echo '{"event":"start","total_bytes":1000}'
         /bin/mkdir -p '\(drafterFolder.path)'
+        printf '{"model_type":"dflash2"}' > '\(drafterFolder.path)/config.json'
         printf 'weights' > '\(drafterFolder.path)/model.safetensors'
         echo '{"event":"complete","size_bytes":1000,"total_bytes":1000}'
         exit 0
@@ -486,5 +487,61 @@ final class DrafterAutoFetchTests: XCTestCase {
         XCTAssertNil(pinned)
         XCTAssertFalse(FileManager.default.fileExists(atPath: argvLog.path), "no CLI may run")
         XCTAssertFalse(store.configuredModelHasLocalDrafter)
+    }
+
+    func testCorruptDrafterConfigIsNotTreatedAsInstalledByDecisionOrFetch() async throws {
+        let root = temporaryDirectory()
+        let pack = try makePack(Self.qwen4, in: root)
+        let drafterDir = pack.appendingPathComponent("block_drafter", isDirectory: true)
+        try FileManager.default.createDirectory(at: drafterDir, withIntermediateDirectories: true)
+        try Data("{malformed".utf8).write(to: drafterDir.appendingPathComponent("config.json"))
+        try Data("weights".utf8).write(to: drafterDir.appendingPathComponent("model.safetensors"))
+
+        // Malformed config.json must not look installed, even with stale check metadata.
+        let staleInstalledRow = OptionalDrafterInfo(
+            available: true,
+            installed: true,
+            kind: "block_drafter",
+            targetSubdir: "block_drafter",
+            targetPath: drafterDir.path,
+            defaultInLossless: true
+        )
+        XCTAssertEqual(
+            decision(configuration(pack), generation: 5, gib: 64),
+            .fetch(pack: pack, drafterFolder: drafterDir)
+        )
+        XCTAssertEqual(
+            decision(configuration(pack), generation: 5, gib: 64, row: staleInstalledRow),
+            .fetch(pack: pack, drafterFolder: drafterDir)
+        )
+        XCTAssertFalse(MTPLXComputeMode.hasLocalBlockDrafter(atModelPath: pack.path))
+
+        // A CLI that exits 0 while leaving a malformed config.json must fail open, not report installed.
+        let (badCLI, _) = try makeCLI(in: root, body: """
+        echo '{"event":"complete","size_bytes":20,"total_bytes":20}'
+        exit 0
+        """)
+        let badOutcome = await DrafterAutoFetch.fetch(
+            pack: pack,
+            drafterFolder: drafterDir,
+            downloader: downloader(cli: badCLI, home: root)
+        )
+        guard case .failedOpen(let reason) = badOutcome else {
+            return XCTFail("malformed drafter config.json must not report installed, got \(badOutcome)")
+        }
+        XCTAssertTrue(reason.contains("config.json"), reason)
+
+        // Repairing config.json + weights via --install-drafter succeeds and is then skipped as installed.
+        let (goodCLI, _) = try installingCLI(in: root, drafterFolder: drafterDir)
+        let goodOutcome = await DrafterAutoFetch.fetch(
+            pack: pack,
+            drafterFolder: drafterDir,
+            downloader: downloader(cli: goodCLI, home: root)
+        )
+        XCTAssertEqual(goodOutcome, .installed)
+        XCTAssertEqual(
+            decision(configuration(pack), generation: 5, gib: 64, row: staleInstalledRow),
+            .skip(.drafterInstalled)
+        )
     }
 }

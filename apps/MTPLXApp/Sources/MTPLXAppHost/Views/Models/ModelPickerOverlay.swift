@@ -552,7 +552,10 @@ struct ModelPickerOverlay: View, Equatable {
         guard let path = check.path else { return nil }
         let canonical = ModelLibrary.canonicalURL(for: path).path
         guard let report = packIntegrityReports[canonical], !report.isValid else { return nil }
-        return report.issues.contains { $0.kind != .corruptDrafter } ? report : nil
+        if report.isOptionalDrafterOnlyFailure, check.optionalDrafter?.available == false {
+            return nil
+        }
+        return report
     }
 
     private func isRepairNeeded(_ check: ModelUpdateInfo) -> Bool {
@@ -643,7 +646,14 @@ struct ModelPickerOverlay: View, Equatable {
     @ViewBuilder
     private func packCheckRow(_ check: ModelUpdateInfo) -> some View {
         // This pack's own transfer, when the last one started was for it.
-        let transfer = modelPackTransfer.flatMap { $0.packID == check.id && $0.kind != .drafter ? $0 : nil }
+        let isDrafterOnlyRepair = !check.isRepairNeeded
+            && (localPackReport(for: check)?.isOptionalDrafterOnlyFailure == true)
+        let transfer = modelPackTransfer.flatMap {
+            $0.packID == check.id
+                && (isDrafterOnlyRepair ? $0.kind == .drafter : $0.kind != .drafter)
+                ? $0
+                : nil
+        }
         let running = transfer?.isRunning == true
         // Stop was pressed; the transfer is the running one until it ends.
         let stopping = transfer?.isStopping == true
@@ -719,10 +729,16 @@ struct ModelPickerOverlay: View, Equatable {
     /// many packs that have none. Only an installed pack can take one.
     private func drafterState(for row: ModelPickerPreparedOption) -> FasterDrafterState? {
         guard row.isInstalled, let check = checkRow(for: row) else { return nil }
+        let storeHasCorruptDrafter = check.path.map { path in
+            let canonical = ModelLibrary.canonicalURL(for: path).path
+            return packIntegrityReports[canonical]?.hasCorruptOptionalDrafter == true
+        } ?? false
         return FasterDrafterState.resolve(
             check: check,
             transfer: modelPackTransfer,
-            status: modelPackUpdateStatus
+            status: modelPackUpdateStatus,
+            drafterCorrupt: row.localIntegrityReport?.hasCorruptOptionalDrafter == true
+                || storeHasCorruptDrafter
         )
     }
 

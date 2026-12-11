@@ -17,11 +17,28 @@ public struct ModelPackIntegrityIssue: Equatable, Sendable {
     public let kind: ModelPackIntegrityIssueKind
     public let file: String?
     public let detail: String
+    /// Whether `file` is known to be published by the model repository and
+    /// eligible for `--repair-file` re-download. Local-only optional files
+    /// absent from `.mtplx-source.json` set this to false so repairs never ask
+    /// the publisher for files it does not ship.
+    public let isRemoteRepairable: Bool
+    /// Additional repo-relative files to re-fetch alongside `file` during
+    /// targeted repair (for example `model.safetensors.index.json` when a shard
+    /// fails an index-driven tensor-coverage check).
+    public let additionalRepairFiles: [String]
 
-    public init(kind: ModelPackIntegrityIssueKind, file: String? = nil, detail: String) {
+    public init(
+        kind: ModelPackIntegrityIssueKind,
+        file: String? = nil,
+        detail: String,
+        isRemoteRepairable: Bool = true,
+        additionalRepairFiles: [String] = []
+    ) {
         self.kind = kind
         self.file = file
         self.detail = detail
+        self.isRemoteRepairable = isRemoteRepairable
+        self.additionalRepairFiles = additionalRepairFiles
     }
 }
 
@@ -48,12 +65,43 @@ public struct ModelPackIntegrityReport: Equatable, Sendable {
 
     public var isValid: Bool { issues.isEmpty }
 
+    /// True when any issue in this report flags a corrupt or incomplete
+    /// optional block/DFlash2 drafter directory.
+    public var hasCorruptOptionalDrafter: Bool {
+        issues.contains { $0.kind == .corruptDrafter }
+    }
+
+    /// True when the main model pack passed verification and ONLY an optional
+    /// block/DFlash2 drafter failed integrity checks.
+    public var isOptionalDrafterOnlyFailure: Bool {
+        !issues.isEmpty && issues.allSatisfy { $0.kind == .corruptDrafter }
+    }
+
     /// Deduplicated, sorted repo-relative file paths from structural or corrupt
     /// issues that can be atomically re-fetched via `--repair-file <RELPATH>`.
-    /// Excludes local transfer/source metadata markers and optional drafter
-    /// files (which belong to a separate drafter repo).
+    /// Excludes local transfer/source metadata markers, local-only optional
+    /// files not recorded in `.mtplx-source.json`, and optional drafter files
+    /// (which belong to a separate drafter repo).
     public var repairableRelativeFiles: [String] {
         var result = Set<String>()
+        func addIfValid(_ rawPath: String?) {
+            guard let raw = rawPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty
+            else { return }
+            var normalized = raw
+            while normalized.hasPrefix("./") {
+                normalized.removeFirst(2)
+            }
+            guard !normalized.isEmpty, !normalized.hasPrefix("/") else { return }
+            let parts = normalized.split(separator: "/", omittingEmptySubsequences: false)
+            guard !parts.contains(".."), !parts.contains("") else { return }
+            guard let last = parts.last else { return }
+            let lowerLast = last.lowercased()
+            if lowerLast.hasPrefix(".mtplx-") || lowerLast.hasSuffix(".incomplete") {
+                return
+            }
+            result.insert(normalized)
+        }
         for issue in issues {
             switch issue.kind {
             case .corruptSafetensors, .corruptJSON, .sizeMismatch, .emptyFile, .missingFile:
@@ -61,22 +109,12 @@ public struct ModelPackIntegrityReport: Equatable, Sendable {
             case .missingDirectory, .repoMismatch, .identityMismatch, .incompleteTransfer, .corruptDrafter:
                 continue
             }
-            guard let raw = issue.file?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !raw.isEmpty
-            else { continue }
-            var normalized = raw
-            while normalized.hasPrefix("./") {
-                normalized.removeFirst(2)
+            if issue.isRemoteRepairable {
+                addIfValid(issue.file)
             }
-            guard !normalized.isEmpty, !normalized.hasPrefix("/") else { continue }
-            let parts = normalized.split(separator: "/", omittingEmptySubsequences: false)
-            guard !parts.contains(".."), !parts.contains("") else { continue }
-            guard let last = parts.last else { continue }
-            let lowerLast = last.lowercased()
-            if lowerLast.hasPrefix(".mtplx-") || lowerLast.hasSuffix(".incomplete") {
-                continue
+            for extra in issue.additionalRepairFiles {
+                addIfValid(extra)
             }
-            result.insert(normalized)
         }
         return result.sorted()
     }
@@ -415,7 +453,9 @@ extension MTPLXModelOption {
                         ModelPackIntegrityIssue(
                             kind: subIssue.kind,
                             file: prefixed,
-                            detail: subIssue.detail
+                            detail: subIssue.detail,
+                            isRemoteRepairable: subIssue.isRemoteRepairable,
+                            additionalRepairFiles: subIssue.additionalRepairFiles.map { "\(subName)/\($0)" }
                         )
                     )
                 }
@@ -451,14 +491,26 @@ extension MTPLXModelOption {
             issues.append(ModelPackIntegrityIssue(kind: .missingFile, file: "config.json", detail: "required config is missing"))
         }
 
+        let sourceMarkerFiles = Set(Self.sourceMarkerFileList(from: sourceMarker))
+        let runtimePublished = sourceMarkerFiles.contains("mtplx_runtime.json")
         let runtimeURL = url.appendingPathComponent("mtplx_runtime.json")
         if fm.fileExists(atPath: runtimeURL.path) {
             if let size = Self.regularFileSize(at: runtimeURL), size > 0 {
                 if Self.readJSONObject(at: runtimeURL.path) == nil {
-                    issues.append(ModelPackIntegrityIssue(kind: .corruptJSON, file: "mtplx_runtime.json", detail: "not valid JSON"))
+                    issues.append(ModelPackIntegrityIssue(
+                        kind: .corruptJSON,
+                        file: "mtplx_runtime.json",
+                        detail: "not valid JSON",
+                        isRemoteRepairable: runtimePublished
+                    ))
                 }
             } else {
-                issues.append(ModelPackIntegrityIssue(kind: .emptyFile, file: "mtplx_runtime.json", detail: "file is 0 bytes"))
+                issues.append(ModelPackIntegrityIssue(
+                    kind: .emptyFile,
+                    file: "mtplx_runtime.json",
+                    detail: "file is 0 bytes",
+                    isRemoteRepairable: runtimePublished
+                ))
             }
         }
 
@@ -466,7 +518,12 @@ extension MTPLXModelOption {
             Self.isNonEmptyRegularFile(at: url.appendingPathComponent(name))
         }
         if !hasTokenizer {
-            issues.append(ModelPackIntegrityIssue(kind: .missingFile, file: "tokenizer.json", detail: "tokenizer file is missing"))
+            issues.append(ModelPackIntegrityIssue(
+                kind: .missingFile,
+                file: "tokenizer.json",
+                detail: "tokenizer file is missing",
+                isRemoteRepairable: sourceMarkerFiles.isEmpty || sourceMarkerFiles.contains("tokenizer.json")
+            ))
         }
 
         // 5. Source manifest file presence and byte-size checks.
@@ -646,7 +703,7 @@ extension MTPLXModelOption {
         if verifySafetensorsHeaders {
             for relPath in safetensorsToCheck.sorted() {
                 checkedShards += 1
-                if let problem = Self.verifySafetensorsFile(
+                if let failure = Self.verifySafetensorsFile(
                     at: url.appendingPathComponent(relPath),
                     requiredTensorKeys: expectedTensorsByShard[relPath]
                 ) {
@@ -654,7 +711,10 @@ extension MTPLXModelOption {
                         ModelPackIntegrityIssue(
                             kind: .corruptSafetensors,
                             file: relPath,
-                            detail: problem
+                            detail: failure.detail,
+                            additionalRepairFiles: failure.isIndexCoverageMismatch
+                                ? ["model.safetensors.index.json"]
+                                : []
                         )
                     )
                 }
@@ -853,7 +913,7 @@ extension MTPLXModelOption {
         if verifySafetensorsHeaders {
             for relPath in shardsToCheck.sorted() {
                 checkedShards += 1
-                if let problem = Self.verifySafetensorsFile(
+                if let failure = Self.verifySafetensorsFile(
                     at: url.appendingPathComponent(relPath),
                     requiredTensorKeys: expectedTensorsByShard[relPath]
                 ) {
@@ -861,7 +921,7 @@ extension MTPLXModelOption {
                         ModelPackIntegrityIssue(
                             kind: .corruptDrafter,
                             file: relPath,
-                            detail: problem
+                            detail: failure.detail
                         )
                     )
                 }
@@ -876,48 +936,53 @@ extension MTPLXModelOption {
         )
     }
 
+    struct SafetensorsCheckFailure: Equatable, Sendable {
+        let detail: String
+        let isIndexCoverageMismatch: Bool
+    }
+
     /// Reads only the 8-byte header length and JSON header of a `.safetensors`
     /// file, checking JSON syntax, per-tensor `data_offsets` bounds against
     /// file size, and optional required tensor keys from an index `weight_map`.
-    /// Returns nil when valid, or a short error description when corrupt.
+    /// Returns nil when valid, or a short failure description when corrupt.
     static func verifySafetensorsFile(
         at url: URL,
         requiredTensorKeys: [String]? = nil
-    ) -> String? {
+    ) -> SafetensorsCheckFailure? {
         let resolved = url.resolvingSymlinksInPath()
         guard let fileSize = Self.regularFileSize(at: resolved) else {
-            return "file is missing or not a regular file"
+            return SafetensorsCheckFailure(detail: "file is missing or not a regular file", isIndexCoverageMismatch: false)
         }
         guard fileSize >= 8 else {
-            return "truncated safetensors header (\(fileSize) B)"
+            return SafetensorsCheckFailure(detail: "truncated safetensors header (\(fileSize) B)", isIndexCoverageMismatch: false)
         }
         guard let handle = try? FileHandle(forReadingFrom: resolved) else {
-            return "could not open file for reading"
+            return SafetensorsCheckFailure(detail: "could not open file for reading", isIndexCoverageMismatch: false)
         }
         defer { try? handle.close() }
 
         guard let prefix = try? handle.read(upToCount: 8), prefix.count == 8 else {
-            return "could not read safetensors header length"
+            return SafetensorsCheckFailure(detail: "could not read safetensors header length", isIndexCoverageMismatch: false)
         }
         let headerLength = prefix.enumerated().reduce(UInt64(0)) {
             $0 | (UInt64($1.element) << (8 * UInt64($1.offset)))
         }
         guard headerLength > 0, headerLength <= Self.safetensorsMaxHeaderBytes else {
-            return "invalid safetensors header length (\(headerLength) B)"
+            return SafetensorsCheckFailure(detail: "invalid safetensors header length (\(headerLength) B)", isIndexCoverageMismatch: false)
         }
         let headerEnd = Int64(8) + Int64(headerLength)
         guard headerEnd <= fileSize else {
-            return "safetensors header (\(headerLength) B) exceeds file size (\(fileSize) B)"
+            return SafetensorsCheckFailure(detail: "safetensors header (\(headerLength) B) exceeds file size (\(fileSize) B)", isIndexCoverageMismatch: false)
         }
         guard let headerData = try? handle.read(upToCount: Int(headerLength)),
               headerData.count == Int(headerLength)
         else {
-            return "truncated safetensors header bytes"
+            return SafetensorsCheckFailure(detail: "truncated safetensors header bytes", isIndexCoverageMismatch: false)
         }
         guard let parsed = try? JSONSerialization.jsonObject(with: headerData),
               let header = parsed as? [String: Any]
         else {
-            return "safetensors header is not valid JSON"
+            return SafetensorsCheckFailure(detail: "safetensors header is not valid JSON", isIndexCoverageMismatch: false)
         }
 
         let payloadSize = fileSize - headerEnd
@@ -929,18 +994,18 @@ extension MTPLXModelOption {
                   let offsets = meta["data_offsets"] as? [NSNumber],
                   offsets.count == 2
             else {
-                return "malformed tensor metadata for \(tensorName)"
+                return SafetensorsCheckFailure(detail: "malformed tensor metadata for \(tensorName)", isIndexCoverageMismatch: false)
             }
             let start = offsets[0].int64Value
             let end = offsets[1].int64Value
             if start < 0 || end < start || end > payloadSize {
-                return "truncated tensor \(tensorName) (offsets [\(start), \(end)] exceed payload \(payloadSize) B)"
+                return SafetensorsCheckFailure(detail: "truncated tensor \(tensorName) (offsets [\(start), \(end)] exceed payload \(payloadSize) B)", isIndexCoverageMismatch: false)
             }
         }
 
         if let requiredTensorKeys, !requiredTensorKeys.isEmpty {
-            for key in requiredTensorKeys where header[key] == nil {
-                return "missing tensor \(key) listed in index"
+            for key in requiredTensorKeys.sorted() where header[key] == nil {
+                return SafetensorsCheckFailure(detail: "missing tensor \(key) listed in index", isIndexCoverageMismatch: true)
             }
         }
         return nil
@@ -1018,11 +1083,25 @@ extension MTPLXModelOption {
     private static func deduplicatedIntegrityIssues(
         _ issues: [ModelPackIntegrityIssue]
     ) -> [ModelPackIntegrityIssue] {
-        var seen = Set<String>()
+        var indexByKey: [String: Int] = [:]
         var result: [ModelPackIntegrityIssue] = []
         for issue in issues {
             let key = "\(issue.kind.rawValue)|\(issue.file ?? "")|\(issue.detail)"
-            if seen.insert(key).inserted {
+            if let existingIndex = indexByKey[key] {
+                let existing = result[existingIndex]
+                let mergedExtras = Array(Set(existing.additionalRepairFiles + issue.additionalRepairFiles)).sorted()
+                let mergedRepairable = existing.isRemoteRepairable || issue.isRemoteRepairable
+                if mergedExtras != existing.additionalRepairFiles || mergedRepairable != existing.isRemoteRepairable {
+                    result[existingIndex] = ModelPackIntegrityIssue(
+                        kind: existing.kind,
+                        file: existing.file,
+                        detail: existing.detail,
+                        isRemoteRepairable: mergedRepairable,
+                        additionalRepairFiles: mergedExtras
+                    )
+                }
+            } else {
+                indexByKey[key] = result.count
                 result.append(issue)
             }
         }

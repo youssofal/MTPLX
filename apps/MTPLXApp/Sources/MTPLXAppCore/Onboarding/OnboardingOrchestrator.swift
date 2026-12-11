@@ -26,6 +26,7 @@ public final class OnboardingOrchestrator: ObservableObject {
     @Published public private(set) var downloadFailure: String?
     @Published public private(set) var lastIntegrityReport: ModelPackIntegrityReport?
     private(set) var pendingRepairFiles: [String] = []
+    private(set) var pendingDrafterRepairPackPath: String?
     @Published public private(set) var tuneCandidatesLanded: [TuneCandidate: TuneCandidateResult]
     @Published public private(set) var tuneResult: TuneResult?
     @Published public private(set) var tuneFailure: String?
@@ -114,6 +115,7 @@ public final class OnboardingOrchestrator: ObservableObject {
         downloadFailure = nil
         lastIntegrityReport = nil
         pendingRepairFiles = []
+        pendingDrafterRepairPackPath = nil
         tuneResult = nil
         tuneFailure = nil
         tuneCandidatesLanded = [:]
@@ -133,6 +135,7 @@ public final class OnboardingOrchestrator: ObservableObject {
         downloadFailure = nil
         lastIntegrityReport = nil
         pendingRepairFiles = []
+        pendingDrafterRepairPackPath = nil
         tuneResult = nil
         tuneFailure = nil
         tuneCandidatesLanded = [:]
@@ -262,6 +265,7 @@ public final class OnboardingOrchestrator: ObservableObject {
         if modelLibrary != library {
             lastIntegrityReport = nil
             pendingRepairFiles = []
+            pendingDrafterRepairPackPath = nil
         }
         modelLibrary = library
     }
@@ -383,12 +387,14 @@ public final class OnboardingOrchestrator: ObservableObject {
 
     public func startDownload() {
         guard !isDownloading, let repo = state.resolvedRepoID else { return }
+        let drafterRepairPackPath = pendingDrafterRepairPackPath
         let totalBytes = state.resolvedModel?.sizeBytes
         // Disk pre-flight before spawning the subprocess, with the rule
         // `mtplx pull` itself enforces: the bytes still to fetch + 5 GiB.
         // For `Other`, we don't know the size yet, so we skip this gate
         // - the user accepted the risk by pasting a custom repo.
-        if let bytes = totalBytes, bytes > 0 {
+        // For drafter-only repair, the main pack is already on disk.
+        if drafterRepairPackPath == nil, let bytes = totalBytes, bytes > 0 {
             let freeGiB = freeDiskGiB()
             let neededGiB = ModelFeasibility.requiredFreeDiskGiB(
                 sizeBytes: bytes,
@@ -410,14 +416,30 @@ public final class OnboardingOrchestrator: ObservableObject {
         let extraEnvironment = MTPLXAppConfiguration.hfMirrorEnvironment(hfMirrorEndpoint) ?? [:]
         let repairFiles = pendingRepairFiles
         downloadTask?.cancel()
-        downloadTask = Task.detached(priority: .userInitiated) { [weak self, downloader, repo, totalBytes, extraEnvironment, cacheRoot, repairFiles] in
-            for await event in downloader.stream(
-                repo: repo,
-                totalBytes: totalBytes,
-                extraEnvironment: extraEnvironment,
-                cacheRoot: cacheRoot,
-                repairFiles: repairFiles
-            ) {
+        downloadTask = Task.detached(priority: .userInitiated) { [weak self, downloader, repo, totalBytes, extraEnvironment, cacheRoot, repairFiles, drafterRepairPackPath] in
+            let eventStream: AsyncStream<DownloadEvent>
+            if let drafterRepairPackPath {
+                let drafterDir = MTPLXModelOption.resolveOptionalDrafterTargetURL(
+                    forPackAt: drafterRepairPackPath,
+                    repoID: repo
+                )
+                eventStream = downloader.installDrafterStream(
+                    target: drafterRepairPackPath,
+                    drafterDirectory: drafterDir,
+                    totalBytes: nil,
+                    extraEnvironment: extraEnvironment,
+                    cacheRoot: cacheRoot
+                )
+            } else {
+                eventStream = downloader.stream(
+                    repo: repo,
+                    totalBytes: totalBytes,
+                    extraEnvironment: extraEnvironment,
+                    cacheRoot: cacheRoot,
+                    repairFiles: repairFiles
+                )
+            }
+            for await event in eventStream {
                 if Task.isCancelled { break }
                 await MainActor.run {
                     self?.handleDownloadEvent(event)
@@ -522,18 +544,33 @@ public final class OnboardingOrchestrator: ObservableObject {
                 downloadProgress = snapshot
             }
         case .complete(let bytes, let path):
+            let verificationPath = pendingDrafterRepairPackPath ?? path
+            let displayBytes = pendingDrafterRepairPackPath != nil
+                ? max(
+                    bytes,
+                    ModelDownloader.recursiveSize(
+                        of: URL(fileURLWithPath: verificationPath, isDirectory: true)
+                    )
+                )
+                : bytes
             let report = modelDownloader.verifyDownloadedPack(
-                at: path,
+                at: verificationPath,
                 expectedRepoID: state.resolvedRepoID,
                 verifySafetensorsHeaders: true
             )
             guard report.isValid else {
                 lastIntegrityReport = report
-                pendingRepairFiles = report.repairableRelativeFiles
+                if report.isOptionalDrafterOnlyFailure {
+                    pendingRepairFiles = []
+                    pendingDrafterRepairPackPath = verificationPath
+                } else {
+                    pendingRepairFiles = report.repairableRelativeFiles
+                    pendingDrafterRepairPackPath = nil
+                }
                 downloadProgress = DownloadProgressSnapshot(
-                    destinationPath: path,
-                    bytesOnDisk: bytes,
-                    totalBytes: state.resolvedModel?.sizeBytes ?? bytes,
+                    destinationPath: verificationPath,
+                    bytesOnDisk: displayBytes,
+                    totalBytes: state.resolvedModel?.sizeBytes ?? displayBytes,
                     bytesPerSecond: 0,
                     etaSeconds: nil,
                     stalledSeconds: 0,
@@ -546,11 +583,12 @@ public final class OnboardingOrchestrator: ObservableObject {
             }
             lastIntegrityReport = nil
             pendingRepairFiles = []
+            pendingDrafterRepairPackPath = nil
             downloadFailure = nil
             downloadProgress = DownloadProgressSnapshot(
-                destinationPath: path,
-                bytesOnDisk: bytes,
-                totalBytes: state.resolvedModel?.sizeBytes ?? bytes,
+                destinationPath: verificationPath,
+                bytesOnDisk: displayBytes,
+                totalBytes: state.resolvedModel?.sizeBytes ?? displayBytes,
                 bytesPerSecond: 0,
                 etaSeconds: 0,
                 stalledSeconds: 0,

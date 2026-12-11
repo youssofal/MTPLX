@@ -265,10 +265,13 @@ public enum FasterDrafterState: Equatable, Sendable {
     case readOnly(command: String)
 
     /// Nil for a pack whose family has no optional drafter: nothing to say.
+    /// When `drafterCorrupt` is true, a locally failing drafter is never shown
+    /// as installed even if cached update metadata still carries `installed = true`.
     public static func resolve(
         check: ModelUpdateInfo,
         transfer: ModelPackTransfer?,
-        status: String?
+        status: String?,
+        drafterCorrupt: Bool = false
     ) -> FasterDrafterState? {
         guard let drafter = check.optionalDrafter, drafter.available else { return nil }
         if let transfer, transfer.packID == check.id, transfer.kind == .drafter {
@@ -276,7 +279,7 @@ public enum FasterDrafterState: Equatable, Sendable {
             if transfer.isStopping { return .stopping }
             return .installing(status: status ?? tr("Preparing…"))
         }
-        if drafter.installed { return .installed }
+        if drafter.installed && !drafterCorrupt { return .installed }
         guard let path = check.path else { return nil }
         guard check.canUpdateInPlace else {
             return .readOnly(command: "mtplx models --install-drafter " + shellQuoted(path))

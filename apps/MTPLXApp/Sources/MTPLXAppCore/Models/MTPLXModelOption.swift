@@ -857,24 +857,30 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             return false
         }
 
-        if fm.fileExists(atPath: url.appendingPathComponent("mtplx_pair.json").path) {
+        // Active incomplete transfer markers in the pack root (`*.incomplete`
+        // whose final file is expected and has not landed as a non-empty regular
+        // file, or `.mtplx-transfer.json`) mean a download or update did not
+        // finish cleanly. Checked before pair-bundle early return so an
+        // interrupted pair bundle with a root `.mtplx-transfer.json` is never
+        // reported complete. Legacy `.cache/huggingface/download/*.incomplete`
+        // lives in a hidden directory and is intentionally ignored here.
+        if !Self.incompleteTopLevelFiles(at: url).isEmpty
+            || fm.fileExists(atPath: url.appendingPathComponent(".mtplx-transfer.json").path)
+        {
+            return false
+        }
+
+        let pairURL = url.appendingPathComponent("mtplx_pair.json")
+        if fm.fileExists(atPath: pairURL.path) {
+            guard Self.readJSONObject(at: pairURL.path) != nil else {
+                return false
+            }
             let target = url.appendingPathComponent("target", isDirectory: true)
             let assistant = url.appendingPathComponent("assistant", isDirectory: true)
             return Self.hasCompleteModelDirectory(at: target)
                 && Self.hasCompleteModelDirectory(at: assistant)
         }
         if expectedOfficial?.id == "gemma4-optimized-speed" {
-            return false
-        }
-
-        // Active incomplete transfer markers in the pack root (`*.incomplete`
-        // whose final file has not landed as a non-empty regular file, or
-        // `.mtplx-transfer.json`) mean a download or update did not finish
-        // cleanly. Legacy `.cache/huggingface/download/*.incomplete` lives in
-        // a hidden directory and is intentionally ignored here.
-        if !Self.incompleteTopLevelFiles(at: url).isEmpty
-            || fm.fileExists(atPath: url.appendingPathComponent(".mtplx-transfer.json").path)
-        {
             return false
         }
 
@@ -1140,6 +1146,79 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         return sizes
     }
 
+    /// Returns the expected file set from `model.safetensors.index.json` /
+    /// `pytorch_model.bin.index.json` and/or `.mtplx-source.json` when at least
+    /// one manifest defines expected files, neither manifest is corrupt on disk,
+    /// and every expected file is present as a valid regular file on disk.
+    /// Used to distinguish obsolete `*.incomplete` partials from a superseded
+    /// shard layout from active incomplete transfers (`mtplx/hf_loader.py`).
+    private static func completeExpectedFileSet(at url: URL) -> Set<String>? {
+        let fm = FileManager.default
+        var expected = Set<String>()
+
+        for indexName in ["model.safetensors.index.json", "pytorch_model.bin.index.json"] {
+            let indexURL = url.appendingPathComponent(indexName)
+            guard fm.fileExists(atPath: indexURL.path) else { continue }
+            guard Self.isNonEmptyRegularFile(at: indexURL),
+                  let parsed = Self.readJSONObject(at: indexURL.path),
+                  let weightMap = parsed["weight_map"] as? [String: Any]
+            else {
+                return nil
+            }
+            var shardCount = 0
+            for value in weightMap.values {
+                guard let shard = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !shard.isEmpty
+                else { continue }
+                expected.insert(shard)
+                shardCount += 1
+            }
+            guard shardCount > 0 else { return nil }
+            expected.insert(indexName)
+        }
+
+        let sourceURL = url.appendingPathComponent(".mtplx-source.json")
+        var hasSourceManifest = false
+        var sourceExpectedSizes: [String: Int64] = [:]
+        if fm.fileExists(atPath: sourceURL.path) {
+            guard let sourceMarker = Self.readJSONObject(at: sourceURL.path) else {
+                return nil
+            }
+            let manifestFiles = Self.sourceMarkerFileList(from: sourceMarker)
+            if !manifestFiles.isEmpty {
+                hasSourceManifest = true
+                sourceExpectedSizes = Self.sourceMarkerExpectedSizes(from: sourceMarker)
+                for name in manifestFiles {
+                    expected.insert(name)
+                }
+            }
+        }
+
+        guard !expected.isEmpty else { return nil }
+
+        // When no full `.mtplx-source.json` manifest is present, require
+        // `config.json` to be landed so an incomplete `config.json.incomplete`
+        // is never ignored solely because weight shards exist.
+        if !hasSourceManifest {
+            expected.insert("config.json")
+        }
+
+        for relPath in expected {
+            let fileURL = url.appendingPathComponent(relPath)
+            if let expectedSize = sourceExpectedSizes[relPath] {
+                guard Self.regularFileSize(at: fileURL) == expectedSize else {
+                    return nil
+                }
+            } else {
+                guard Self.isNonEmptyRegularFile(at: fileURL) else {
+                    return nil
+                }
+            }
+        }
+
+        return expected
+    }
+
     static func incompleteTopLevelFiles(at url: URL) -> [String] {
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: url,
@@ -1149,6 +1228,8 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             return []
         }
         let suffixCount = ".incomplete".count
+        var resolvedExpectedFiles = false
+        var completeExpected: Set<String>?
         return entries
             .map(\.lastPathComponent)
             .filter { name in
@@ -1164,6 +1245,19 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                    Self.isNonEmptyRegularFile(at: url.appendingPathComponent(finalName))
                 {
                     return false
+                }
+                // Also match hf_loader.py: if the current weight index and/or
+                // `.mtplx-source.json` defines expected files and every expected
+                // file has landed on disk, ignore obsolete `*.incomplete` files
+                // from a previous shard layout that are not in the expected set.
+                if !finalName.isEmpty {
+                    if !resolvedExpectedFiles {
+                        resolvedExpectedFiles = true
+                        completeExpected = Self.completeExpectedFileSet(at: url)
+                    }
+                    if let completeExpected, !completeExpected.contains(finalName) {
+                        return false
+                    }
                 }
                 return true
             }

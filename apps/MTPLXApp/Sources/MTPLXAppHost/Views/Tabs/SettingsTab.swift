@@ -66,7 +66,8 @@ private struct SettingsBackendSnapshot: Equatable {
             FasterDrafterState.resolve(
                 check: $0,
                 transfer: backend.modelPackTransfer,
-                status: backend.modelPackUpdateStatus
+                status: backend.modelPackUpdateStatus,
+                drafterCorrupt: backend.hasCorruptOptionalDrafter(for: $0)
             )
         }
         modelPackTransferBusy = backend.modelPackUpdatingRepoID != nil

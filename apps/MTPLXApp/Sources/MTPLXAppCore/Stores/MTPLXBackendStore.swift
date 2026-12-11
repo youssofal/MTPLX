@@ -2340,6 +2340,7 @@ public final class MTPLXBackendStore: ObservableObject {
         switch outcome {
         case .installed:
             cachedLocalDrafterModel = nil
+            clearCorruptOptionalDrafterIssues(forPath: pack.path)
             if let row, let index = modelUpdates.firstIndex(where: { $0.id == row.id }) {
                 modelUpdates[index].optionalDrafter?.installed = true
             }
@@ -2662,21 +2663,75 @@ public final class MTPLXBackendStore: ObservableObject {
             if packIntegrityReports[canonical] != report {
                 packIntegrityReports[canonical] = report
             }
+            if report.hasCorruptOptionalDrafter {
+                cachedLocalDrafterModel = nil
+                markOptionalDrafterNotInstalled(forCanonicalPath: canonical)
+            }
         } else if packIntegrityReports[canonical] != nil {
             packIntegrityReports.removeValue(forKey: canonical)
         }
     }
 
-    /// Active local structural integrity failure for `update`'s folder, if any.
-    /// Excludes drafter-only failures, which are repaired by re-installing the
-    /// optional drafter rather than running `models --update` on the trunk repo.
+    private func markOptionalDrafterNotInstalled(forCanonicalPath canonicalPath: String) {
+        for index in modelUpdates.indices {
+            guard let updatePath = modelUpdates[index].path,
+                  ModelLibrary.canonicalURL(for: updatePath).path == canonicalPath
+            else { continue }
+            if modelUpdates[index].optionalDrafter?.installed == true {
+                modelUpdates[index].optionalDrafter?.installed = false
+            }
+        }
+    }
+
+    private func clearCorruptOptionalDrafterIssues(forPath path: String) {
+        let canonicalPath = ModelLibrary.canonicalURL(for: path).path
+        guard let existing = packIntegrityReports[canonicalPath] else { return }
+        let remaining = existing.issues.filter { $0.kind != .corruptDrafter }
+        if remaining.isEmpty {
+            packIntegrityReports.removeValue(forKey: canonicalPath)
+        } else {
+            packIntegrityReports[canonicalPath] = ModelPackIntegrityReport(
+                directory: existing.directory,
+                expectedRepoID: existing.expectedRepoID,
+                checkedWeightShards: existing.checkedWeightShards,
+                checkedOptionalDrafter: true,
+                issues: remaining
+            )
+        }
+    }
+
+    /// True when local integrity verification recorded a corrupt optional
+    /// drafter inside `update`'s folder.
+    public func hasCorruptOptionalDrafter(for update: ModelUpdateInfo) -> Bool {
+        guard let path = update.path else { return false }
+        let canonical = ModelLibrary.canonicalURL(for: path).path
+        return packIntegrityReports[canonical]?.hasCorruptOptionalDrafter == true
+    }
+
+    /// True when `update`'s optional faster drafter can be installed or repaired
+    /// via `models --install-drafter`, even if stale check metadata previously
+    /// reported `installed = true`.
+    public func isDrafterInstallableOrRepairable(for update: ModelUpdateInfo) -> Bool {
+        let corruptDrafter = hasCorruptOptionalDrafter(for: update)
+        if let drafter = update.optionalDrafter {
+            return drafter.available && (!drafter.installed || corruptDrafter)
+        }
+        return corruptDrafter
+    }
+
+    /// Active local integrity failure for `update`'s folder, if any. Includes
+    /// drafter-only failures whenever the optional drafter is repairable so the
+    /// picker and store route Repair straight to `models --install-drafter`.
     public func localPackIntegrityReport(for update: ModelUpdateInfo) -> ModelPackIntegrityReport? {
         guard let path = update.path else { return nil }
         let canonical = ModelLibrary.canonicalURL(for: path).path
         guard let report = packIntegrityReports[canonical], !report.isValid else {
             return nil
         }
-        return report.issues.contains { $0.kind != .corruptDrafter } ? report : nil
+        if report.isOptionalDrafterOnlyFailure, update.optionalDrafter?.available == false {
+            return nil
+        }
+        return report
     }
 
     /// True when `update` needs repair either from the remote manifest check
@@ -2741,7 +2796,13 @@ public final class MTPLXBackendStore: ObservableObject {
                     searchRoots: library.additionalDirectories
                 )
             }
-            modelUpdates = rows
+            modelUpdates = rows.map { row in
+                var adjusted = row
+                if hasCorruptOptionalDrafter(for: row) {
+                    adjusted.optionalDrafter?.installed = false
+                }
+                return adjusted
+            }
         } catch {
             // Offline or CLI hiccup: keep whatever we knew, never surface
             // an error for a background freshness check.
@@ -2759,6 +2820,13 @@ public final class MTPLXBackendStore: ObservableObject {
     /// missing files alone. Serving is untouched until the user restarts.
     public func updateModelPack(_ update: ModelUpdateInfo) {
         let localReport = localPackIntegrityReport(for: update)
+        if let localReport,
+           localReport.isOptionalDrafterOnlyFailure,
+           !update.isRepairNeeded
+        {
+            installFasterDrafter(for: update)
+            return
+        }
         let isRepair = update.isRepairNeeded || localReport != nil
         guard update.isUpdateAvailable || isRepair else { return }
         let repairFiles = localReport?.repairableRelativeFiles ?? []
@@ -2784,13 +2852,13 @@ public final class MTPLXBackendStore: ObservableObject {
         }
     }
 
-    /// One-click install of a pack's optional faster drafter: rides `mtplx
-    /// models --install-drafter --progress-json`, which fetches the drafter
-    /// into the pack's own folder and never touches the model's weights.
+    /// One-click install or repair of a pack's optional faster drafter: rides
+    /// `mtplx models --install-drafter --progress-json`, which fetches the
+    /// drafter into the pack's own folder and never touches the model's weights.
     /// The pack keeps serving as it is; S-Mode picks the drafter up at the
     /// next start.
     public func installFasterDrafter(for update: ModelUpdateInfo) {
-        guard update.isDrafterInstallable, let packPath = update.path else { return }
+        guard isDrafterInstallableOrRepairable(for: update), let packPath = update.path else { return }
         let pack = URL(fileURLWithPath: packPath)
         let drafterFolder = MTPLXModelOption.resolveOptionalDrafterTargetURL(
             forPackAt: packPath,
@@ -2983,14 +3051,12 @@ public final class MTPLXBackendStore: ObservableObject {
                 }.value
                 if !report.isValid {
                     packIntegrityReports[canonicalPath] = report
+                    cachedLocalDrafterModel = nil
+                    markOptionalDrafterNotInstalled(forCanonicalPath: canonicalPath)
                     modelPackTransfer?.failure = report.recoveryMessage
                     return
                 }
-                if let existing = packIntegrityReports[canonicalPath],
-                   existing.issues.allSatisfy({ $0.kind == .corruptDrafter })
-                {
-                    packIntegrityReports.removeValue(forKey: canonicalPath)
-                }
+                clearCorruptOptionalDrafterIssues(forPath: path)
             } else if let path = update.path,
                       MTPLXModelOption.directoryLooksLikeModelPack(
                           at: URL(fileURLWithPath: path, isDirectory: true)
@@ -3241,25 +3307,56 @@ public final class MTPLXBackendStore: ObservableObject {
             return
         }
         let targetDestination = modelDownloadProgress?.destinationPath ?? request.destinationPath
-        let repairFiles =
-            packIntegrityReports[ModelLibrary.canonicalURL(for: targetDestination).path]?.repairableRelativeFiles
-            ?? packIntegrityReports[ModelLibrary.canonicalURL(for: request.destinationPath).path]?.repairableRelativeFiles
-            ?? []
+        let targetReport =
+            packIntegrityReports[ModelLibrary.canonicalURL(for: targetDestination).path]
+            ?? packIntegrityReports[ModelLibrary.canonicalURL(for: request.destinationPath).path]
+        let drafterRepairPackPath = targetReport?.isOptionalDrafterOnlyFailure == true
+            ? (targetReport?.directory ?? targetDestination)
+            : nil
+        let repairFiles = targetReport?.repairableRelativeFiles ?? []
         modelDownloadProgress = nil
         isModelDownloading = true
         let downloader = modelDownloader
         let extraEnvironment =
             MTPLXAppConfiguration.hfMirrorEnvironment(configuration.hfEndpoint) ?? [:]
-        modelDownloadTask = Task.detached(priority: .userInitiated) { [weak self, downloader, request, extraEnvironment, repairFiles] in
-            for await event in downloader.stream(
-                repo: request.repoID,
-                totalBytes: request.totalBytes,
-                extraEnvironment: extraEnvironment,
-                cacheRoot: URL(fileURLWithPath: request.cacheRoot, isDirectory: true),
-                repairFiles: repairFiles
-            ) {
+        modelDownloadTask = Task.detached(priority: .userInitiated) { [weak self, downloader, request, extraEnvironment, repairFiles, drafterRepairPackPath] in
+            let eventStream: AsyncStream<DownloadEvent>
+            if let drafterRepairPackPath {
+                let drafterDir = MTPLXModelOption.resolveOptionalDrafterTargetURL(
+                    forPackAt: drafterRepairPackPath,
+                    repoID: request.repoID
+                )
+                eventStream = downloader.installDrafterStream(
+                    target: drafterRepairPackPath,
+                    drafterDirectory: drafterDir,
+                    totalBytes: nil,
+                    extraEnvironment: extraEnvironment,
+                    cacheRoot: URL(fileURLWithPath: request.cacheRoot, isDirectory: true)
+                )
+            } else {
+                eventStream = downloader.stream(
+                    repo: request.repoID,
+                    totalBytes: request.totalBytes,
+                    extraEnvironment: extraEnvironment,
+                    cacheRoot: URL(fileURLWithPath: request.cacheRoot, isDirectory: true),
+                    repairFiles: repairFiles
+                )
+            }
+            for await event in eventStream {
                 if Task.isCancelled { break }
-                await self?.handleModelDownloadEvent(event, request: request)
+                let forwarded: DownloadEvent
+                if let drafterRepairPackPath, case .complete(let bytes, _) = event {
+                    let packBytes = max(
+                        bytes,
+                        ModelDownloader.recursiveSize(
+                            of: URL(fileURLWithPath: drafterRepairPackPath, isDirectory: true)
+                        )
+                    )
+                    forwarded = .complete(bytesOnDisk: packBytes, path: drafterRepairPackPath)
+                } else {
+                    forwarded = event
+                }
+                await self?.handleModelDownloadEvent(forwarded, request: request)
             }
         }
     }

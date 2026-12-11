@@ -104,7 +104,19 @@ public enum DrafterAutoFetch {
         let table = published(forFamily: family)
         if let checkRow, !checkRow.available { return .skip(.noDrafterForModel) }
         guard table != nil || checkRow != nil else { return .skip(.noDrafterForModel) }
-        if checkRow?.installed == true { return .skip(.drafterInstalled) }
+        let existingPack = packFolder(for: configuration.model)
+        if checkRow?.installed == true {
+            let corruptLocalDrafter = existingPack.map {
+                hasCorruptLocalDrafter(
+                    atPack: $0,
+                    optionalDrafter: checkRow,
+                    repoID: configuration.model
+                )
+            } ?? false
+            if !corruptLocalDrafter {
+                return .skip(.drafterInstalled)
+            }
+        }
 
         let sModeAsked = MTPLXComputeMode.normalized(configuration.computeMode).isSMode
             || speculation == .blockDrafter
@@ -119,13 +131,59 @@ public enum DrafterAutoFetch {
             else { return .skip(.macBelowDefaultModeFloor) }
         }
 
-        guard let pack = packFolder(for: configuration.model) else { return .skip(.packNotOnDisk) }
-        if MTPLXComputeMode.hasLocalBlockDrafter(atModelPath: pack.path) {
+        guard let pack = existingPack else { return .skip(.packNotOnDisk) }
+        if hasValidLocalDrafter(
+            atPack: pack,
+            optionalDrafter: checkRow,
+            repoID: configuration.model
+        ) {
             return .skip(.drafterInstalled)
         }
         let drafterFolder = checkRow?.targetPath.map { URL(fileURLWithPath: $0, isDirectory: true) }
             ?? pack.appendingPathComponent(table?.folder ?? "block_drafter", isDirectory: true)
         return .fetch(pack: pack, drafterFolder: drafterFolder)
+    }
+
+    /// True when at least one local optional drafter directory exists inside
+    /// `pack` and every present drafter directory passes structural verification
+    /// (valid JSON `config.json`, non-empty weights, no dangling transfer markers).
+    static func hasValidLocalDrafter(
+        atPack pack: URL,
+        optionalDrafter: OptionalDrafterInfo? = nil,
+        repoID: String? = nil
+    ) -> Bool {
+        let dirs = MTPLXModelOption.existingOptionalDrafterDirectories(
+            forPackAt: pack.path,
+            optionalDrafter: optionalDrafter,
+            repoID: repoID
+        )
+        guard !dirs.isEmpty else { return false }
+        return dirs.allSatisfy {
+            MTPLXModelOption.verifyOptionalDrafter(
+                at: $0.url.path,
+                verifySafetensorsHeaders: false
+            ).isValid
+        }
+    }
+
+    /// True when a local optional drafter directory exists on disk inside `pack`
+    /// and fails structural verification (for example malformed `config.json`).
+    static func hasCorruptLocalDrafter(
+        atPack pack: URL,
+        optionalDrafter: OptionalDrafterInfo? = nil,
+        repoID: String? = nil
+    ) -> Bool {
+        let dirs = MTPLXModelOption.existingOptionalDrafterDirectories(
+            forPackAt: pack.path,
+            optionalDrafter: optionalDrafter,
+            repoID: repoID
+        )
+        return dirs.contains {
+            !MTPLXModelOption.verifyOptionalDrafter(
+                at: $0.url.path,
+                verifySafetensorsHeaders: false
+            ).isValid
+        }
     }
 
     /// The folder of a pack that is on this Mac: a path, or a catalog pack's
@@ -182,9 +240,13 @@ public enum DrafterAutoFetch {
             case .retrying, .stalled:
                 if !bytesLanded { return .failedOpen("no connection to the model hub") }
             case .complete:
-                return MTPLXComputeMode.hasLocalBlockDrafter(atModelPath: pack.path)
+                let report = MTPLXModelOption.verifyOptionalDrafter(
+                    at: drafterFolder.path,
+                    verifySafetensorsHeaders: false
+                )
+                return report.isValid
                     ? .installed
-                    : .failedOpen("the install finished without a drafter in the pack")
+                    : .failedOpen("the install finished with an invalid drafter (\(report.summary))")
             case .failed(_, let stderrTail):
                 let reason = stderrTail.trimmingCharacters(in: .whitespacesAndNewlines)
                 return .failedOpen(reason.isEmpty ? "the install failed" : reason)
