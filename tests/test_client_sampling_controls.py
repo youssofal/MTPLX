@@ -37,6 +37,7 @@ def _cpu():
 def _capture(captured):
     def fake_run_generation(_state, prompt_ids, **kwargs):
         captured["client_controls"] = kwargs.get("client_controls")
+        captured["observability"] = kwargs["request_observability"]
         return {"text": "ok", "tokens": [4], "stats": {"completion_tokens": 1},
                 "prompt_tokens": len(prompt_ids), "completion_tokens": 1, "finish_reason": "stop"}
 
@@ -67,6 +68,32 @@ def test_completion_controls_reach_the_generation_call(monkeypatch):
                                {"prompt": "x", "max_tokens": 4, "repetition_penalty": 1.3})
     assert response.status_code == 200, response.text
     assert captured["client_controls"] == {"repetition_penalty": 1.3}
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}),
+    ("/v1/completions", {"prompt": "hi"}),
+])
+def test_neutral_controls_preserve_batch_eligibility(monkeypatch, path, body):
+    response, captured = _post(monkeypatch, path, {
+        **body, "max_tokens": 4, "logit_bias": {"7": 0}, "min_p": 0, "repetition_penalty": 1,
+    })
+    assert response.status_code == 200, response.text
+    assert captured["client_controls"] == {}
+    assert captured["observability"]["request_client_controls"] == {
+        "logit_bias": 0, "min_p": 0, "repetition_penalty": 1}
+
+
+def test_mixed_and_ignored_controls(monkeypatch):
+    body = {"prompt": "hi", "max_tokens": 4, "logit_bias": {}, "min_p": 0.1,
+            "repetition_penalty": 1}
+    response, captured = _post(monkeypatch, "/v1/completions", body)
+    assert response.status_code == 200, response.text
+    assert captured["client_controls"] == {"min_p": 0.1}
+    response, captured = _post(monkeypatch, "/v1/completions", body, {"x-mtplx-client": "chat"})
+    assert response.status_code == 200, response.text
+    assert captured["client_controls"] == {}
+    assert "min_p" in captured["observability"]["client_sampler_fields_ignored"]
 
 
 @pytest.mark.parametrize("field,value", [

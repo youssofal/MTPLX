@@ -30,7 +30,7 @@ from typing import Any
 
 from mtplx.constants import DEFAULT_TEMPERATURE, DEFAULT_TOP_K, DEFAULT_TOP_P
 from mtplx.reasoning_effort import REASONING_EFFORT_LEVELS
-from mtplx.sampling import SamplerConfig
+from mtplx.sampling import SamplerConfig, client_controls, parse_client_controls
 
 
 class BackgroundBusyBypass(Exception):
@@ -230,8 +230,6 @@ def _resolve_client_controls(
     """
     from fastapi import HTTPException
 
-    from mtplx.sampling import parse_client_controls
-
     sent = {
         name: getattr(request, name, None)
         for name in ("logit_bias", "min_p", "repetition_penalty")
@@ -250,7 +248,8 @@ def _resolve_client_controls(
     observability["request_client_controls"] = {
         name: (len(value) if name == "logit_bias" else value) for name, value in controls.items()
     }
-    return controls
+    # Only active controls require a solo sampler. Keep explicit defaults in telemetry.
+    return {name: controls[name] for name in client_controls(SamplerConfig(**controls))}
 
 
 def _resolve_sampler(
