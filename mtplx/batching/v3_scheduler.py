@@ -238,6 +238,17 @@ _KNOWN_CHIP_PROFILES: dict[str, DeviceWorkProfile] = {
         max_decode_rows_per_cb=32,
         min_target_threadgroups=64,
     ),
+    "m1_ultra": DeviceWorkProfile(
+        chip_name="Apple M1 Ultra",
+        chip_tier=ChipTier.M1_M2,
+        gpu_cores=64,
+        memory_bandwidth_gbps=800.0,
+        die_count=2,
+        max_prefill_chunk_tokens=2048,
+        min_prefill_chunk_tokens=128,
+        max_decode_rows_per_cb=64,
+        min_target_threadgroups=128,
+    ),
     "m2": DeviceWorkProfile(
         chip_name="Apple M2",
         chip_tier=ChipTier.M1_M2,
@@ -248,6 +259,17 @@ _KNOWN_CHIP_PROFILES: dict[str, DeviceWorkProfile] = {
         min_prefill_chunk_tokens=128,
         max_decode_rows_per_cb=16,
         min_target_threadgroups=20,
+    ),
+    "m2_pro": DeviceWorkProfile(
+        chip_name="Apple M2 Pro",
+        chip_tier=ChipTier.M1_M2,
+        gpu_cores=19,
+        memory_bandwidth_gbps=200.0,
+        die_count=1,
+        max_prefill_chunk_tokens=1024,
+        min_prefill_chunk_tokens=128,
+        max_decode_rows_per_cb=24,
+        min_target_threadgroups=38,
     ),
     "m2_max": DeviceWorkProfile(
         chip_name="Apple M2 Max",
@@ -260,6 +282,39 @@ _KNOWN_CHIP_PROFILES: dict[str, DeviceWorkProfile] = {
         max_decode_rows_per_cb=40,
         min_target_threadgroups=76,
     ),
+    "m2_ultra": DeviceWorkProfile(
+        chip_name="Apple M2 Ultra",
+        chip_tier=ChipTier.M1_M2,
+        gpu_cores=76,
+        memory_bandwidth_gbps=800.0,
+        die_count=2,
+        max_prefill_chunk_tokens=3072,
+        min_prefill_chunk_tokens=128,
+        max_decode_rows_per_cb=64,
+        min_target_threadgroups=152,
+    ),
+    "m3": DeviceWorkProfile(
+        chip_name="Apple M3",
+        chip_tier=ChipTier.M3_M4,
+        gpu_cores=10,
+        memory_bandwidth_gbps=100.0,
+        die_count=1,
+        max_prefill_chunk_tokens=1024,
+        min_prefill_chunk_tokens=128,
+        max_decode_rows_per_cb=32,
+        min_target_threadgroups=20,
+    ),
+    "m3_pro": DeviceWorkProfile(
+        chip_name="Apple M3 Pro",
+        chip_tier=ChipTier.M3_M4,
+        gpu_cores=18,
+        memory_bandwidth_gbps=150.0,
+        die_count=1,
+        max_prefill_chunk_tokens=1536,
+        min_prefill_chunk_tokens=128,
+        max_decode_rows_per_cb=40,
+        min_target_threadgroups=36,
+    ),
     "m3_max": DeviceWorkProfile(
         chip_name="Apple M3 Max",
         chip_tier=ChipTier.M3_M4,
@@ -270,6 +325,17 @@ _KNOWN_CHIP_PROFILES: dict[str, DeviceWorkProfile] = {
         min_prefill_chunk_tokens=128,
         max_decode_rows_per_cb=48,
         min_target_threadgroups=80,
+    ),
+    "m3_ultra": DeviceWorkProfile(
+        chip_name="Apple M3 Ultra",
+        chip_tier=ChipTier.M3_M4,
+        gpu_cores=80,
+        memory_bandwidth_gbps=800.0,
+        die_count=2,
+        max_prefill_chunk_tokens=4096,
+        min_prefill_chunk_tokens=128,
+        max_decode_rows_per_cb=64,
+        min_target_threadgroups=160,
     ),
     "m4": DeviceWorkProfile(
         chip_name="Apple M4",
@@ -346,7 +412,9 @@ def device_work_profile_for_chip(
     target_cb_ms: float = DEFAULT_TARGET_CB_MS,
 ) -> DeviceWorkProfile:
     """Resolve a calibrated ``DeviceWorkProfile`` for an Apple Silicon chip name."""
-    norm = str(chip or "").strip().lower().replace("apple ", "").replace("-", "_").replace(" ", "_")
+    norm = "_".join(str(chip or "").strip().lower().replace("-", " ").split()).removeprefix(
+        "apple_"
+    )
     base = _KNOWN_CHIP_PROFILES.get(norm)
     if base is None:
         # Substring matching for full brand strings like "Apple M5 Max".
