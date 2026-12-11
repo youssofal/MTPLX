@@ -73,7 +73,7 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable, Sendable {
 
 /// The titled groups inside each section, in page order.
 enum SettingsGroupID: String, CaseIterable, Hashable, Sendable {
-    case appearance, startup, info
+    case appearance, chat, startup, info
     case modelMode, modelIdentity, modelFolders, downloads, advancedModel
     case requests, batching
     case memoryLimits
@@ -84,7 +84,7 @@ enum SettingsGroupID: String, CaseIterable, Hashable, Sendable {
 
     var section: SettingsSection {
         switch self {
-        case .appearance, .startup, .info: return .general
+        case .appearance, .chat, .startup, .info: return .general
         case .modelMode, .modelIdentity, .modelFolders, .downloads, .advancedModel: return .model
         case .requests, .batching: return .performance
         case .memoryLimits: return .memory
@@ -98,6 +98,7 @@ enum SettingsGroupID: String, CaseIterable, Hashable, Sendable {
     var title: String {
         switch self {
         case .appearance: return tr("Interface")
+        case .chat: return tr("Chat")
         case .startup: return tr("Startup")
         case .info: return tr("Info")
         case .modelMode: return tr("How it runs")
@@ -130,6 +131,7 @@ enum SettingsGroupID: String, CaseIterable, Hashable, Sendable {
 enum SettingsItem: String, CaseIterable, Hashable, Sendable {
     // General
     case appearance, language, speedRecordSound, menuBarItem
+    case chatSystemPrompt
     case launchOnOpen, autoRestart
     case about
     // Model
@@ -176,6 +178,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
     var group: SettingsGroupID {
         switch self {
         case .appearance, .language, .speedRecordSound, .menuBarItem: return .appearance
+        case .chatSystemPrompt: return .chat
         case .launchOnOpen, .autoRestart: return .startup
         case .about: return .info
         case .computeMode, .fasterDrafter, .ngramTable: return .modelMode
@@ -212,6 +215,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .language: return tr("Language")
         case .speedRecordSound: return tr("Sound on new speed record")
         case .menuBarItem: return tr("Speed in the menu bar")
+        case .chatSystemPrompt: return tr("System prompt")
         case .launchOnOpen: return tr("Start MTPLX when the app opens")
         case .autoRestart: return tr("Restart this session's MTPLX after a crash")
         case .about: return tr("About MTPLX")
@@ -279,6 +283,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .language: return tr("The language MTPLX uses across the app. Changes apply immediately.")
         case .speedRecordSound: return tr("Plays a soft chime when your Mac hits a new top speed.")
         case .menuBarItem: return tr("Shows whether MTPLX is running and, while it answers, how fast. Click it for quick controls.")
+        case .chatSystemPrompt: return tr("Prepended to built-in Chat turns. Leave empty to send no system message.")
         case .launchOnOpen: return tr("Otherwise you start MTPLX from the toolbar manually.")
         case .autoRestart: return tr("Applies to daemons launched after enabling this setting. Retries up to three times with backoff; Stop cancels pending retries.")
         case .about: return tr("Version, build and licenses.")
@@ -348,6 +353,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .language: return ["locale"]
         case .speedRecordSound: return ["chime", "audio"]
         case .menuBarItem: return ["menu bar", "status", "tok/s", "tray", "menubar"]
+        case .chatSystemPrompt: return ["system", "prompt", "chat", "instructions", "persona"]
         case .launchOnOpen: return ["auto", "launch", "open"]
         case .autoRestart: return ["crash", "recover"]
         case .about: return ["version"]

@@ -2096,3 +2096,6 @@
 "Download finished, but the model folder does not match the expected pack (%@). Press Retry or remove the folder to download again." = "下载完成，但模型文件夹与预期模型包不匹配（%@）。按“重试”或删除该文件夹后重新下载。";
 "Download finished, but the downloaded model failed integrity verification (%@). Press Retry to repair the corrupted files." = "下载完成，但已下载的模型未通过完整性校验（%@）。按“重试”以修复损坏的文件。";
 "Download finished, but files the source repo ships are still missing from the model folder (%@). Press Retry to resume the Hugging Face download." = "下载完成，但源仓库提供的文件在模型文件夹中仍有缺失（%@）。按“重试”以恢复 Hugging Face 下载。";
+"System prompt" = "系统提示词";
+"Prepended to built-in Chat turns. Leave empty to send no system message." = "添加到内置聊天每轮对话开头。留空则不发送系统消息。";
+"Optional instructions for built-in Chat…" = "内置聊天的可选指令…";

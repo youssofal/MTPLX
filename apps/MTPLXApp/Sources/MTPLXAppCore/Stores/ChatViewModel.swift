@@ -201,6 +201,7 @@ public final class ChatViewModel: ObservableObject {
     private let toolFactory: MTPLXChatToolFactory
     private let modelName: () -> String?
     private let reasoningEnabledProvider: @MainActor () -> Bool?
+    private let systemPromptProvider: @MainActor () -> String?
     private let onDaemonUnreachable: @MainActor () -> Void
     private let maxToolRounds: Int
     /// Turns a dropped file into attachment data, off the main actor.
@@ -276,13 +277,15 @@ public final class ChatViewModel: ObservableObject {
         maxToolRounds: Int = 1,
         attachmentExtractor: @escaping AttachmentExtractor = ChatViewModel.extractAttachment,
         performanceLock: Bool = false,
-        performanceLockPublisher: AnyPublisher<Bool, Never>? = nil
+        performanceLockPublisher: AnyPublisher<Bool, Never>? = nil,
+        systemPromptProvider: @escaping @MainActor () -> String? = { nil }
     ) {
         self.container = container
         self.chatClientProvider = chatClientProvider
         self.toolFactory = toolFactory
         self.modelName = modelName
         self.reasoningEnabledProvider = reasoningEnabledProvider
+        self.systemPromptProvider = systemPromptProvider
         self.onDaemonUnreachable = onDaemonUnreachable
         self.maxToolRounds = maxToolRounds
         self.attachmentExtractor = attachmentExtractor
@@ -661,7 +664,8 @@ public final class ChatViewModel: ObservableObject {
         let retryMessages = Self.buildRetryRequestMessages(
             from: messages,
             retrying: userMessage,
-            fullUserContent: fullUserContent
+            fullUserContent: fullUserContent,
+            systemPrompt: systemPromptProvider()
         )
         guard !retryMessages.isEmpty else { return }
         startStream(
@@ -743,7 +747,8 @@ public final class ChatViewModel: ObservableObject {
         // Take a snapshot of the request shape so the loop is reentrant.
         let initialMessages = requestMessages ?? Self.buildRequestMessages(
             from: visibleMessages,
-            overrideLastUserContent: fullUserContent
+            overrideLastUserContent: fullUserContent,
+            systemPrompt: systemPromptProvider()
         )
         // One conversation is one daemon session for its whole life,
         // across Stop and across app restarts (see cancelTurn).
@@ -2367,9 +2372,13 @@ public final class ChatViewModel: ObservableObject {
 
     static func buildRequestMessages(
         from persisted: [ChatMessage],
-        overrideLastUserContent: String?
+        overrideLastUserContent: String?,
+        systemPrompt: String? = nil
     ) -> [ChatRequestMessage] {
         var output: [ChatRequestMessage] = []
+        if let prompt = MTPLXAppConfiguration.normalizedChatSystemPrompt(systemPrompt) {
+            output.append(ChatRequestMessage(role: "system", content: prompt))
+        }
         for (index, message) in persisted.enumerated() {
             switch message.role {
             case .user:
@@ -2405,7 +2414,8 @@ public final class ChatViewModel: ObservableObject {
     static func buildRetryRequestMessages(
         from persisted: [ChatMessage],
         retrying userMessage: ChatMessage,
-        fullUserContent: String
+        fullUserContent: String,
+        systemPrompt: String? = nil
     ) -> [ChatRequestMessage] {
         guard let retryIndex = persisted.lastIndex(where: { $0.id == userMessage.id }) else {
             return []
@@ -2413,7 +2423,8 @@ public final class ChatViewModel: ObservableObject {
         let retryWindow = Array(persisted.prefix(through: retryIndex))
         return buildRequestMessages(
             from: retryWindow,
-            overrideLastUserContent: fullUserContent
+            overrideLastUserContent: fullUserContent,
+            systemPrompt: systemPrompt
         )
     }
 
@@ -2443,12 +2454,13 @@ public final class ChatViewModel: ObservableObject {
         }
 
         if omittedCount > 0 {
+            let insertIndex = compacted.firstIndex(where: { $0.role != "system" }) ?? compacted.endIndex
             compacted.insert(
                 ChatRequestMessage(
                     role: "system",
                     content: "Earlier conversation turns were omitted from this request to keep local chat responsive. The full transcript remains visible in the app."
                 ),
-                at: 0
+                at: insertIndex
             )
         }
         return compacted
@@ -2457,6 +2469,9 @@ public final class ChatViewModel: ObservableObject {
     private static func compactHistoricalRequestMessage(
         _ message: ChatRequestMessage
     ) -> ChatRequestMessage {
+        if message.role == "system" {
+            return message
+        }
         var copy = message
         guard let content = message.content, !content.isEmpty else {
             return copy

@@ -2096,3 +2096,6 @@
 "Download finished, but the model folder does not match the expected pack (%@). Press Retry or remove the folder to download again." = "Загрузка завершена, но папка модели не соответствует ожидаемому пакету (%@). Нажмите «Повторить» или удалите папку, чтобы загрузить снова.";
 "Download finished, but the downloaded model failed integrity verification (%@). Press Retry to repair the corrupted files." = "Загрузка завершена, но загруженная модель не прошла проверку целостности (%@). Нажмите «Повторить», чтобы восстановить повреждённые файлы.";
 "Download finished, but files the source repo ships are still missing from the model folder (%@). Press Retry to resume the Hugging Face download." = "Загрузка завершена, но в папке модели всё ещё нет файлов, которые есть в исходном репозитории (%@). Нажмите «Повторить», чтобы возобновить загрузку с Hugging Face.";
+"System prompt" = "Системный промпт";
+"Prepended to built-in Chat turns. Leave empty to send no system message." = "Добавляется в начало сообщений встроенного Чата. Оставьте пустым, чтобы не отправлять системное сообщение.";
+"Optional instructions for built-in Chat…" = "Необязательные инструкции для встроенного Чата…";

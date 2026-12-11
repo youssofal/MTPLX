@@ -180,7 +180,10 @@ struct MTPLXApp: App {
             performanceLockPublisher: backend.$configuration
                 .map(\.performanceLock)
                 .removeDuplicates()
-                .eraseToAnyPublisher()
+                .eraseToAnyPublisher(),
+            systemPromptProvider: { [backend] in
+                backend.configuration.chatSystemPrompt
+            }
         )
         _backend = State(initialValue: backend)
         _languageStore = StateObject(wrappedValue: languageStore)

@@ -394,11 +394,12 @@ private struct SettingsTabContent: View {
         .overlay(alignment: .bottom) {
             Group {
                 if showSaveBar {
+                    let restartNeeded = daemonRunning && pendingEditsRequireDaemonRestart
                     SettingsSaveBar(
-                        running: daemonRunning,
+                        running: restartNeeded,
                         applying: isApplying,
                         error: lastSaveError,
-                        onSave: { saveAndMaybeRestart(restart: daemonRunning) },
+                        onSave: { saveAndMaybeRestart(restart: restartNeeded) },
                         onRevert: {
                             lastSaveError = nil
                             revertDraft()
@@ -469,7 +470,8 @@ private struct SettingsTabContent: View {
         guard draft != saved else { return [] }
         var sections: Set<SettingsSection> = []
         if draft.launchDaemonOnOpen != saved.launchDaemonOnOpen
-            || draft.automaticDaemonRestart != saved.automaticDaemonRestart {
+            || draft.automaticDaemonRestart != saved.automaticDaemonRestart
+            || draft.chatSystemPrompt != saved.chatSystemPrompt {
             sections.insert(.general)
         }
         if draft.model != saved.model
@@ -553,6 +555,37 @@ private struct SettingsTabContent: View {
             }
             SettingsToggleRow(item: .speedRecordSound, isOn: $themeStore.soundEnabled)
             SettingsToggleRow(item: .menuBarItem, isOn: $themeStore.showMenuBarItem)
+        }
+
+        SettingsGroup(group: .chat) {
+            SettingsRow(item: .chatSystemPrompt, layout: .stacked) {
+                ZStack(alignment: .topLeading) {
+                    if draftConfig.chatSystemPrompt.isEmpty {
+                        Text(tr("Optional instructions for built-in Chat…"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(Brand.typeTertiary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .allowsHitTesting(false)
+                    }
+                    TextEditor(text: $drafts.draft.chatSystemPrompt)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Brand.typeBody)
+                        .scrollContentBackground(.hidden)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 4)
+                        .frame(minHeight: 76, maxHeight: 160)
+                }
+                .background {
+                    RoundedRectangle(cornerRadius: Brand.Radii.s, style: .continuous)
+                        .fill(Brand.wash.opacity(0.05))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: Brand.Radii.s, style: .continuous)
+                                .strokeBorder(Brand.separator, lineWidth: Brand.hairline)
+                        }
+                }
+                .accessibilityLabel(SettingsItem.chatSystemPrompt.label)
+            }
         }
 
         SettingsGroup(group: .startup) {
@@ -2167,6 +2200,17 @@ private struct SettingsTabContent: View {
             != normalizedConfigurationForSave(persistedConfiguration)
     }
 
+    /// True when the pending Settings edits touch any daemon-facing field.
+    /// Editing only client-side preferences like `chatSystemPrompt` saves live
+    /// without restarting the running model server.
+    private var pendingEditsRequireDaemonRestart: Bool {
+        var draftDaemonFields = normalizedDraftConfigurationForSave(against: persistedConfiguration)
+        var savedDaemonFields = normalizedConfigurationForSave(persistedConfiguration)
+        draftDaemonFields.chatSystemPrompt = ""
+        savedDaemonFields.chatSystemPrompt = ""
+        return draftDaemonFields != savedDaemonFields
+    }
+
     private var settingsModelFamily: String {
         if draftConfig.model == persistedConfiguration.model {
             return projection.snapshot.configuredModelFamily
@@ -2392,6 +2436,8 @@ private struct SettingsTabContent: View {
         } else {
             config.pagedKVQuantization = kvValue
         }
+        config.chatSystemPrompt = config.chatSystemPrompt
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         config.normalizeModelDirectories()
         return config
     }

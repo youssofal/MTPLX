@@ -104,6 +104,19 @@ final class SettingsCatalogTests: XCTestCase {
         L10n.activate(.english)
     }
 
+    func testChatSystemPromptLivesUnderGeneralChatAndIsSearchable() {
+        XCTAssertTrue(SettingsItem.chatSystemPrompt.isOffered)
+        XCTAssertEqual(SettingsItem.chatSystemPrompt.group, .chat)
+        XCTAssertEqual(SettingsItem.chatSystemPrompt.section, .general)
+        XCTAssertTrue(SettingsSearch(query: "system prompt").matches(.chatSystemPrompt))
+        XCTAssertTrue(SettingsSearch(query: "instructions").matches(.chatSystemPrompt))
+        XCTAssertTrue(SettingsSearch(query: "system prompt").matches(SettingsGroupID.chat))
+        L10n.activate(.german)
+        XCTAssertEqual(SettingsItem.chatSystemPrompt.label, "System-Prompt")
+        XCTAssertTrue(SettingsSearch(query: "System-Prompt").matches(.chatSystemPrompt))
+        L10n.activate(.english)
+    }
+
     func testEmptySearchShowsEverything() {
         let search = SettingsSearch(query: "   ")
         XCTAssertFalse(search.isActive)

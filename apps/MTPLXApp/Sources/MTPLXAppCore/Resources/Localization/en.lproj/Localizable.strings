@@ -2096,3 +2096,6 @@
 "Download finished, but the model folder does not match the expected pack (%@). Press Retry or remove the folder to download again." = "Download finished, but the model folder does not match the expected pack (%@). Press Retry or remove the folder to download again.";
 "Download finished, but the downloaded model failed integrity verification (%@). Press Retry to repair the corrupted files." = "Download finished, but the downloaded model failed integrity verification (%@). Press Retry to repair the corrupted files.";
 "Download finished, but files the source repo ships are still missing from the model folder (%@). Press Retry to resume the Hugging Face download." = "Download finished, but files the source repo ships are still missing from the model folder (%@). Press Retry to resume the Hugging Face download.";
+"System prompt" = "System prompt";
+"Prepended to built-in Chat turns. Leave empty to send no system message." = "Prepended to built-in Chat turns. Leave empty to send no system message.";
+"Optional instructions for built-in Chat…" = "Optional instructions for built-in Chat…";

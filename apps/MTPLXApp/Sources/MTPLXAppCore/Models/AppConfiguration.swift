@@ -451,6 +451,10 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
     /// unsets MTPLX_OVERDRIVE_MODE instead, so an inherited tier never
     /// outranks the switch.
     public var overdriveMode: MTPLXOverdriveMode
+    /// Optional system prompt prepended to built-in macOS Chat turns
+    /// (issue #621). Empty (or whitespace-only) sends no system message
+    /// and leaves existing Chat behavior and external API clients untouched.
+    public var chatSystemPrompt: String
 
     public init(
         executablePath: String? = nil,
@@ -538,7 +542,8 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         allowSwap: Bool = false,
         hiddenModels: [String] = [],
         modelOrder: [String] = [],
-        overdriveMode: MTPLXOverdriveMode = .off
+        overdriveMode: MTPLXOverdriveMode = .off,
+        chatSystemPrompt: String = ""
     ) {
         self.executablePath = executablePath
         self.model = model
@@ -637,6 +642,19 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         self.hiddenModels = Self.normalizedModelIDList(hiddenModels)
         self.modelOrder = Self.normalizedModelIDList(modelOrder)
         self.overdriveMode = overdriveMode
+        self.chatSystemPrompt = chatSystemPrompt
+    }
+
+    /// Trimmed system prompt for built-in Chat, or `nil` when empty or whitespace-only.
+    public static func normalizedChatSystemPrompt(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Effective built-in Chat system prompt ready to prepend, or `nil` when unset.
+    public var effectiveChatSystemPrompt: String? {
+        Self.normalizedChatSystemPrompt(chatSystemPrompt)
     }
 
     /// Whether this launch owes the user the one-time language prompt:
@@ -940,6 +958,7 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         case hiddenModels = "hidden_models"
         case modelOrder = "model_order"
         case overdriveMode = "overdrive_mode"
+        case chatSystemPrompt = "chat_system_prompt"
     }
 
     /// Keys older builds wrote that this build reads once and never writes.
@@ -1113,6 +1132,7 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         // Overdrive was removed from the Mac app UI; any persisted Overdrive
         // choice migrates cleanly to Max Fans with overdrive_mode = "off".
         overdriveMode = .off
+        chatSystemPrompt = field(String.self, .chatSystemPrompt) ?? defaults.chatSystemPrompt
         if migratedFromOverdrive {
             issues?.note("cooling: Overdrive was removed; migrated to Max fans with overdrive_mode = off")
         }

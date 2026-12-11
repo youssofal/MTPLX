@@ -2096,3 +2096,6 @@
 "Download finished, but the model folder does not match the expected pack (%@). Press Retry or remove the folder to download again." = "다운로드가 완료되었으나 모델 폴더가 예상된 팩과 일치하지 않습니다(%@). 재시도를 누르거나 폴더를 삭제한 후 다시 다운로드하십시오.";
 "Download finished, but the downloaded model failed integrity verification (%@). Press Retry to repair the corrupted files." = "다운로드가 완료되었으나 다운로드된 모델의 무결성 검증에 실패했습니다(%@). 재시도를 눌러 손상된 파일을 복구하십시오.";
 "Download finished, but files the source repo ships are still missing from the model folder (%@). Press Retry to resume the Hugging Face download." = "다운로드가 완료되었으나 소스 저장소에서 제공하는 파일이 여전히 모델 폴더에 누락되어 있습니다(%@). 재시도를 눌러 Hugging Face 다운로드를 재개하십시오.";
+"System prompt" = "시스템 프롬프트";
+"Prepended to built-in Chat turns. Leave empty to send no system message." = "내장 채팅 대화의 맨 앞에 추가됩니다. 비워 두면 시스템 메시지를 보내지 않습니다.";
+"Optional instructions for built-in Chat…" = "내장 채팅용 선택 지침…";

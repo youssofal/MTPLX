@@ -2096,3 +2096,6 @@
 "Download finished, but the model folder does not match the expected pack (%@). Press Retry or remove the folder to download again." = "डाउनलोड पूरा हुआ, लेकिन मॉडल फ़ोल्डर अपेक्षित पैक से मेल नहीं खाता (%@)। पुनः प्रयास दबाएं या फिर से डाउनलोड करने के लिए फ़ोल्डर हटाएं।";
 "Download finished, but the downloaded model failed integrity verification (%@). Press Retry to repair the corrupted files." = "डाउनलोड पूरा हुआ, लेकिन डाउनलोड किया गया मॉडल अखंडता सत्यापन में विफल रहा (%@)। दूषित फ़ाइलों की मरम्मत के लिए पुनः प्रयास दबाएं।";
 "Download finished, but files the source repo ships are still missing from the model folder (%@). Press Retry to resume the Hugging Face download." = "डाउनलोड पूरा हुआ, लेकिन स्रोत रेपो द्वारा प्रदान की गई फ़ाइलें अभी भी मॉडल फ़ोल्डर से गायब हैं (%@)। Hugging Face डाउनलोड को फिर से शुरू करने के लिए पुनः प्रयास दबाएं।";
+"System prompt" = "सिस्टम प्रॉम्प्ट";
+"Prepended to built-in Chat turns. Leave empty to send no system message." = "बिल्ट-इन चैट के संदेशों से पहले जोड़ा जाता है। कोई सिस्टम संदेश न भेजने के लिए खाली छोड़ें।";
+"Optional instructions for built-in Chat…" = "बिल्ट-इन चैट के लिए वैकल्पिक निर्देश…";

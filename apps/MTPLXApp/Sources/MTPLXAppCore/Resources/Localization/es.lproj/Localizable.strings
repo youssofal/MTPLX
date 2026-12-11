@@ -2096,3 +2096,6 @@
 "Download finished, but the model folder does not match the expected pack (%@). Press Retry or remove the folder to download again." = "La descarga terminó, pero la carpeta del modelo no coincide con el paquete esperado (%@). Pulsa Reintentar o elimina la carpeta para descargar de nuevo.";
 "Download finished, but the downloaded model failed integrity verification (%@). Press Retry to repair the corrupted files." = "La descarga terminó, pero el modelo descargado no pasó la verificación de integridad (%@). Pulsa Reintentar para reparar los archivos dañados.";
 "Download finished, but files the source repo ships are still missing from the model folder (%@). Press Retry to resume the Hugging Face download." = "La descarga terminó, pero en la carpeta del modelo aún faltan archivos que incluye el repositorio de origen (%@). Pulsa Reintentar para reanudar la descarga de Hugging Face.";
+"System prompt" = "Prompt del sistema";
+"Prepended to built-in Chat turns. Leave empty to send no system message." = "Se antepone a los turnos del Chat integrado. Déjalo vacío para no enviar ningún mensaje del sistema.";
+"Optional instructions for built-in Chat…" = "Instrucciones opcionales para el Chat integrado…";

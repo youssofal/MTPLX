@@ -2096,3 +2096,6 @@
 "Download finished, but the model folder does not match the expected pack (%@). Press Retry or remove the folder to download again." = "İndirme bitti ancak model klasörü beklenen paketle eşleşmiyor (%@). Yeniden dene düğmesine basın veya yeniden indirmek için klasörü kaldırın.";
 "Download finished, but the downloaded model failed integrity verification (%@). Press Retry to repair the corrupted files." = "İndirme bitti ancak indirilen model bütünlük doğrulamasından geçemedi (%@). Bozuk dosyaları onarmak için Yeniden dene düğmesine basın.";
 "Download finished, but files the source repo ships are still missing from the model folder (%@). Press Retry to resume the Hugging Face download." = "İndirme bitti ama kaynak deponun sunduğu bazı dosyalar model klasöründe hâlâ eksik (%@). Hugging Face indirmesini sürdürmek için Yeniden dene düğmesine basın.";
+"System prompt" = "Sistem istemi";
+"Prepended to built-in Chat turns. Leave empty to send no system message." = "Yerleşik Sohbet turlarının başına eklenir. Sistem mesajı göndermemek için boş bırakın.";
+"Optional instructions for built-in Chat…" = "Yerleşik Sohbet için isteğe bağlı talimatlar…";
