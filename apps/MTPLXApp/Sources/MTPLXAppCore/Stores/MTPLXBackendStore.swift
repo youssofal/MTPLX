@@ -479,6 +479,16 @@ public final class MTPLXBackendStore: ObservableObject {
         observedUserMetricEventCount > 0 || observedCompletionCount > 0
     }
 
+    public var inFlightSubtitle: String {
+        guard !inFlight.isEmpty else { return tr("No active requests.") }
+        guard daemonState == .running, connectionState == .open, let snapshot,
+              snapshot.inFlight == inFlight,
+              let waiting = snapshot.waitingRequestCount(
+                now: Date().timeIntervalSince1970, maxAge: 2 * Double(metricsSnapshotIntervalMs) / 1000
+              ) else { return tr("%lld active", inFlight.count) }
+        return tr("%lld active", inFlight.count - waiting) + " · " + String(waiting) + " " + tr("waiting")
+    }
+
     public var settingsURL: URL {
         settingsStore.settingsURL
     }
@@ -7623,6 +7633,24 @@ private extension MutableSettings {
             || reasoningEffort != nil
             || managedClientControls != nil
             || prefillChunkTokens != nil
+    }
+}
+
+extension DashboardSnapshot {
+    /// HTTP tracks all unfinished requests. Only count queued slots when
+    /// the scheduler accounts for this same set in the same live frame.
+    func waitingRequestCount(now: TimeInterval, maxAge: TimeInterval) -> Int? {
+        guard (0...maxAge).contains(now - ts), activeRequests == inFlight.count,
+              let fields = scheduler?.values, fields["active_requests"]?.intValue == activeRequests,
+              let v3 = fields["v3_scheduler"]?.objectValue,
+              let queued = v3["waiting"]?.intValue, queued >= 0,
+              let prefix = v3["prefix_waiting"]?.intValue, prefix >= 0,
+              queued + prefix > 0, case .array(let slots) = v3["active_slots"],
+              v3["active"]?.intValue == slots.count, slots.count + queued + prefix == activeRequests,
+              Qwen4Family.family(forHint: modelId) == Qwen4Family.moe else { return nil }
+        let activeIDs = Set(slots.compactMap { $0.objectValue?["request_id"]?.stringValue })
+        guard activeIDs.count == slots.count, activeIDs.isSubset(of: inFlight.map(\.requestId)) else { return nil }
+        return queued + prefix
     }
 }
 

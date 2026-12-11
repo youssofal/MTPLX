@@ -7542,6 +7542,28 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertEqual(lean.keepingRows(of: nil), lean)
     }
 
+    func testWaitingCountRequiresMatchingLiveQwen4Slots() throws {
+        var frame = try JSONDecoder().decode(DashboardSnapshot.self, from: Data(Self.snapshotJSON.utf8))
+        frame.modelId = "mtplx-qwen4-35b-a3b-b4-plus-dn8"
+        frame.inFlight = ["a", "b", "c", "d"].map {
+            InFlightRequest(requestId: $0, startedS: 0, ageS: 1, promptPreview: "",
+                            lastProgress: DynamicObject(), cancelled: false)
+        }
+        frame.activeRequests = 4
+        frame.scheduler = DynamicObject(values: [
+            "active_requests": .number(4), "v3_scheduler": .object([
+                "active": .number(2), "waiting": .number(1), "prefix_waiting": .number(1),
+                "active_slots": .array([.object(["request_id": .string("b")]), .object(["request_id": .string("a")])])
+            ])
+        ])
+        XCTAssertEqual(frame.waitingRequestCount(now: 1.1, maxAge: 1), 2)
+        XCTAssertNil(frame.waitingRequestCount(now: 3, maxAge: 1))
+        frame.inFlight[0].requestId = "replacement"
+        XCTAssertNil(frame.waitingRequestCount(now: 1.1, maxAge: 1))
+        frame.scheduler = nil
+        XCTAssertNil(frame.waitingRequestCount(now: 1.1, maxAge: 1))
+    }
+
     func testSSEDecoderHandlesFlatPrefillEvents() throws {
         let client = MetricsStreamClient(
             apiClient: MTPLXAPIClient(baseURL: URL(string: "http://127.0.0.1:8000")!)

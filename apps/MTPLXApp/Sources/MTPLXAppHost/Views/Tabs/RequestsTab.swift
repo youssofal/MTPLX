@@ -34,7 +34,7 @@ struct RequestsTab: View {
 
     @ViewBuilder
     private func inFlightCard(requests: [InFlightRequest]) -> some View {
-        Card(tr("In Flight"), subtitle: requests.isEmpty ? tr("No active requests.") : tr("%lld active", requests.count)) {
+        Card(tr("In Flight"), subtitle: backend.inFlightSubtitle) {
             if requests.isEmpty {
                 PillBadge(text: tr("idle"), systemImage: "moon.stars", tint: .secondary)
             }
