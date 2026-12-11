@@ -173,26 +173,6 @@ def _clear_device_threadgroup_cap_cache() -> None:
     _TG_CAP_CACHE = None
 
 
-def _gpu_gen_number() -> int:
-    """Return parsed Apple Silicon GPU generation (13=M1, 14=M2, 15=M3, 16=M4, 17=M5), or 0."""
-
-    try:
-        from mtplx import nax_detect
-
-        arch = (nax_detect.gpu_architecture() or "").strip().lower()
-        match = re.search(r"g(\d+)", arch) or re.search(r"(\d{2})[pgsd]?$", arch)
-        return int(match.group(1)) if match is not None else 0
-    except Exception:
-        return 0
-
-
-def is_m1_m2_gpu() -> bool:
-    """True when the reported GPU architecture is Apple7/Apple8 (M1/M2, gpu_gen < 15)."""
-
-    gen = _gpu_gen_number()
-    return 0 < gen < 15
-
-
 def device_threadgroup_cap() -> int:
     """Safe default threadgroup ceiling: 512 on M1/M2 (gpu_gen < 15), unknown, or fallback; 1024 on M3+."""
 

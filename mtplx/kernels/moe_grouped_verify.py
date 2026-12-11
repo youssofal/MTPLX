@@ -7601,13 +7601,14 @@ def install(
     """
 
     layers_t = tuple(layers)
+    rows_t = tuple(int(r) for r in rows)
     report: dict[str, Any] = {
         "cut": CUT,
         "layers": len(layers_t),
         "bound": 0,
         "shared_fused": 0,
         "shared_fallback": 0,
-        "rows": tuple(int(r) for r in rows),
+        "rows": rows_t,
         "down_mode": str(down_mode),
         "declined": {},
     }
@@ -7617,28 +7618,38 @@ def install(
         report["declined"]["Metal GPU unavailable"] = len(layers_t)
         return report
 
+    common_bound_rows: set[int] | None = None
     for index, layer in enumerate(layers_t):
         block = getattr(layer, "mlp", layer)
         has_hc = getattr(layer, "mlp_hyper_connection", None) is not None
-        why: Optional[str] = None
-        for m in rows:
-            why = _block_contract_reason(block, layer=layer, rows=int(m))
-            if why is not None:
-                break
-        if why is None:
+        contract_ok_rows: list[int] = []
+        row_failures: dict[int, str] = {}
+        for m in rows_t:
+            contract_why = _block_contract_reason(block, layer=layer, rows=m)
+            if contract_why is not None:
+                row_failures[m] = contract_why
+            else:
+                contract_ok_rows.append(m)
+
+        passing_rows: list[int] = []
+        packing = None
+        geom = None
+        dtype = None
+        snax_probed = False
+        snax_ok = True
+        snax_fail_why: Optional[str] = None
+        setattr(block, "_mtplx_moe_staged_nax_ok", False)
+
+        if contract_ok_rows:
             packing = packing_of(block)
             geom = geometry_of(block, layer=layer)
             dtype = _stream_dtype_of(block)
-            snax_probed = False
-            snax_ok = True
-            snax_fail_why: Optional[str] = None
-            setattr(block, "_mtplx_moe_staged_nax_ok", False)
-            for m in rows:
-                keys = mx.random.split(mx.random.key(6100 + index * 19 + int(m)), 3)
-                x = (mx.random.normal((1, int(m), geom.hidden), key=keys[0]) * 2.0).astype(dtype)
+            for m in contract_ok_rows:
+                keys = mx.random.split(mx.random.key(6100 + index * 19 + m), 3)
+                x = (mx.random.normal((1, m, geom.hidden), key=keys[0]) * 2.0).astype(dtype)
                 if has_hc:
-                    hyper = mx.random.normal((1, int(m), geom.hc_count * geom.hidden), key=keys[1]).astype(dtype)
-                    inject = mx.random.normal((1, int(m), geom.hc_count), key=keys[2]).astype(dtype)
+                    hyper = mx.random.normal((1, m, geom.hc_count * geom.hidden), key=keys[1]).astype(dtype)
+                    inject = mx.random.normal((1, m, geom.hc_count), key=keys[2]).astype(dtype)
                 else:
                     hyper, inject = None, None
                 try:
@@ -7667,20 +7678,21 @@ def install(
                     if packing.has_lut4:
                         tol_err = _lut4_outputs_close(want, got, dtype)
                         if tol_err is not None:
-                            why = f"lut4_lm mismatch at M={m} ({down_mode}): {tol_err}"
-                            break
+                            row_failures[m] = f"lut4_lm mismatch at M={m} ({down_mode}): {tol_err}"
+                            continue
                     elif not launch_cuts.bits_equal(want, got):
-                        why = f"bit mismatch at M={m} ({down_mode})"
-                        break
+                        row_failures[m] = f"bit mismatch at M={m} ({down_mode})"
+                        continue
                 except Exception as exc:  # noqa: BLE001
-                    why = f"{type(exc).__name__}: {exc}"
-                    break
+                    row_failures[m] = f"{type(exc).__name__}: {exc}"
+                    continue
+                passing_rows.append(m)
                 if down_mode == "auto" and snax_ok:
                     try:
                         _snax = _staged_nax()
                         _snax_min = _snax.min_rows()
-                        if int(m) >= _snax_min and _snax.enabled(smode=True) and _snax.serves(
-                            int(m),
+                        if m >= _snax_min and _snax.enabled(smode=True) and _snax.serves(
+                            m,
                             geom.hidden,
                             geom.inter,
                             geom.top_k,
@@ -7714,28 +7726,43 @@ def install(
                     except Exception as exc:  # noqa: BLE001
                         snax_ok = False
                         snax_fail_why = f"staged_nax probe {type(exc).__name__}: {exc}"
-        if why is None:
-            setattr(block, _ATTR, tuple(int(m) for m in rows))
+
+        if passing_rows:
+            bound_rows = tuple(passing_rows)
+            setattr(block, _ATTR, bound_rows)
             setattr(block, "_mtplx_moe_staged_nax_ok", bool(snax_probed and snax_ok))
             if snax_fail_why is not None:
                 sdecl = report.setdefault("staged_nax_declined", {})
                 sdecl[snax_fail_why] = sdecl.get(snax_fail_why, 0) + 1
                 launch_cuts.declined(CUT, snax_fail_why, at_install=True)
+            if row_failures:
+                pdecl = report.setdefault("partial_rows_declined", {})
+                for fail_why in row_failures.values():
+                    pdecl[fail_why] = pdecl.get(fail_why, 0) + 1
+                    launch_cuts.declined(CUT, fail_why, at_install=True)
             setattr(block, _PACKING_ATTR, packing)
             setattr(block, _GEOM_ATTR, geom)
             setattr(block, _DTYPE_ATTR, dtype)
             setattr(block, _DOWN_MODE_ATTR, str(down_mode))
             _prime_routed_views(block)
             report["bound"] += 1
+            common_bound_rows = (
+                set(bound_rows)
+                if common_bound_rows is None
+                else (common_bound_rows & set(bound_rows))
+            )
             if packing.has_shared:
                 report["shared_fused"] += 1
             else:
                 report["shared_fallback"] += 1
         else:
             setattr(block, _ATTR, None)
+            why = next(iter(row_failures.values()), "no supported rows")
             report["declined"][why] = report["declined"].get(why, 0) + 1
             launch_cuts.declined(CUT, why, at_install=True)
 
+    if common_bound_rows is not None:
+        report["bound_rows"] = tuple(sorted(common_bound_rows))
     _REPORT.clear()
     _REPORT.update(report)
     return report

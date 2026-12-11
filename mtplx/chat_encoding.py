@@ -295,6 +295,22 @@ def encode_gemma4_messages(
     return encode_without_added_special_tokens(tokenizer, "".join(parts))
 
 
+def qwen4_tokenizer_model_type(tokenizer: Any) -> str | None:
+    """Return the released Qwen4 model_type stamped on a tokenizer, or None."""
+
+    from mtplx.backends.qwen4_defaults import QWEN4_RELEASED_MODEL_TYPES
+
+    for candidate in (tokenizer, getattr(tokenizer, "_tokenizer", None)):
+        if candidate is None:
+            continue
+        raw = getattr(candidate, "qwen4_model_type", None)
+        if isinstance(raw, str):
+            norm = raw.strip().lower()
+            if norm in QWEN4_RELEASED_MODEL_TYPES:
+                return norm
+    return None
+
+
 def encode_chat_messages(
     tokenizer: Any,
     messages: list[dict[str, Any]],
@@ -307,6 +323,22 @@ def encode_chat_messages(
 ) -> list[int]:
     if not messages:
         messages = [{"role": "user", "content": ""}]
+    qwen4_mt = qwen4_tokenizer_model_type(tokenizer)
+    if qwen4_mt is not None:
+        from mtplx.tokenizers.qwen4_encoder import encode_qwen4_chat
+
+        encoded = encode_qwen4_chat(
+            messages,
+            tokenizer,
+            tools=tools,
+            reasoning_effort=reasoning_effort,
+            enable_thinking=enable_thinking,
+            preserve_thinking=preserve_thinking,
+            add_generation_prompt=add_generation_prompt,
+            family=qwen4_mt,
+            strict_effort=False,
+        )
+        return list(encoded.token_ids)
     thinking = bool(enable_thinking)
     if is_gemma4_tokenizer(tokenizer):
         return encode_gemma4_messages(

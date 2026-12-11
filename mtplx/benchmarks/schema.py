@@ -9,7 +9,11 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from mtplx.chat_encoding import encode_chat_messages, is_gemma4_tokenizer
+from mtplx.chat_encoding import (
+    encode_chat_messages,
+    is_gemma4_tokenizer,
+    qwen4_tokenizer_model_type,
+)
 from mtplx.constants import DEFAULT_TEMPERATURE, DEFAULT_TOP_K, DEFAULT_TOP_P
 
 
@@ -88,11 +92,12 @@ def encode_prompt_case(
 ) -> list[int]:
     if chat_template:
         messages = case.messages or [{"role": "user", "content": case.prompt}]
-        if is_gemma4_tokenizer(tokenizer):
+        if is_gemma4_tokenizer(tokenizer) or qwen4_tokenizer_model_type(tokenizer) is not None:
             return encode_chat_messages(
                 tokenizer,
                 messages,
                 enable_thinking=enable_thinking,
+                reasoning_effort=reasoning_effort,
                 add_generation_prompt=True,
             )
         if not hasattr(tokenizer, "apply_chat_template"):
@@ -120,6 +125,7 @@ def encode_prompt_case(
                 tokenizer,
                 messages,
                 enable_thinking=enable_thinking,
+                reasoning_effort=reasoning_effort,
                 add_generation_prompt=True,
             )
     return list(tokenizer.encode(case.prompt))

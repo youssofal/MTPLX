@@ -396,15 +396,24 @@ def split_reasoning_text(
     *,
     parser: str,
     thinking_enabled: bool,
+    prefilled_open: bool = False,
 ) -> ReasoningTextParts:
     parser_id = str(parser or "none").lower()
     if parser_id == "gemma4":
         return split_gemma4_reasoning_text(text, thinking_enabled=thinking_enabled)
     if parser_id == "qwen4":
-        return split_qwen4_reasoning_text(text, thinking_enabled=thinking_enabled)
+        return split_qwen4_reasoning_text(
+            text,
+            thinking_enabled=thinking_enabled,
+            prefilled_open=prefilled_open,
+        )
     if parser_id == "lfm2":
         return split_qwen_reasoning_text(text, thinking_enabled=thinking_enabled)
     if parser_id in QWEN_STYLE_REASONING_PARSERS:
+        if prefilled_open:
+            return _split_qwen_prefilled_thinking_text(
+                text, thinking_enabled=thinking_enabled
+            )
         return split_qwen_reasoning_text(text, thinking_enabled=thinking_enabled)
     return ReasoningTextParts("", str(text or "").strip())
 

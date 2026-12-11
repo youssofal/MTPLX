@@ -27837,12 +27837,24 @@ def reclaim_host_caches(runtime: Any | None = None) -> dict[str, int]:
                 cleared[key_name] = int(mod.clear_runtime_caches(runtime))
             except Exception:
                 pass
+        for attr, key_name in (
+            ("_mtplx_block_draft_ring_cache", "block_draft_ring_entries"),
+            ("_mtplx_block_draft_compiled_programs", "block_draft_compiled_programs"),
+            ("_mtplx_block_draft_round_programs", "block_draft_round_programs"),
+        ):
+            cache = getattr(runtime, attr, None)
+            if isinstance(cache, dict):
+                cleared[key_name] = len(cache)
+                cache.clear()
+            else:
+                cleared[key_name] = 0
         for site_attr in (
             "_mtplx_qwen4_native_draft_site",
             "_mtplx_qwen4_native_mtp_advance_site",
             "_mtplx_qwen4_native_round_site",
             "_mtplx_native_draft_site",
             "_mtplx_native_verify_site",
+            "_mtplx_block_draft_verify_site",
         ):
             site = getattr(runtime, site_attr, None)
             release = getattr(site, "release_idle_temporaries", None)
@@ -27851,6 +27863,25 @@ def reclaim_host_caches(runtime: Any | None = None) -> dict[str, int]:
                     released_temp_bytes += max(0, int(release() or 0))
                 except Exception:
                     pass
+        round_sites = getattr(runtime, "_mtplx_block_draft_round_sites", None)
+        if isinstance(round_sites, dict):
+            for site in round_sites.values():
+                release = getattr(site, "release_idle_temporaries", None)
+                if callable(release):
+                    try:
+                        released_temp_bytes += max(0, int(release() or 0))
+                    except Exception:
+                        pass
+        drafter_cache = getattr(runtime, "_mtplx_block_drafter_cache", None)
+        if isinstance(drafter_cache, dict):
+            for drafter_rt in drafter_cache.values():
+                site = getattr(drafter_rt, "_site", None)
+                release = getattr(site, "release_idle_temporaries", None)
+                if callable(release):
+                    try:
+                        released_temp_bytes += max(0, int(release() or 0))
+                    except Exception:
+                        pass
     try:
         from .engine import runtime as _engine_rt
 

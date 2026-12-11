@@ -114,7 +114,7 @@ from mtplx.backends.descriptors import (
     target_distribution_mode_from_args,
     with_lane_depth_ceiling,
 )
-from mtplx.backends.registry import load_runtime_contract
+from mtplx.backends.registry import ModelCompatibilityError, load_runtime_contract
 from mtplx.batching import BatchSchedulerConfig, SchedulerMode, SchedulerPreset
 from mtplx.chat_encode_cache import (
     GLOBAL_CHAT_ENCODE_CACHE,
@@ -11070,6 +11070,7 @@ def _tool_fed_retry_is_parsed_call(
     retry_reason: str,
     thinking_enabled: bool,
     tool_specs: Any,
+    prefilled_open: bool = False,
 ) -> bool:
     """True when an "orphan markup" verdict is really a well-formed call.
 
@@ -11093,7 +11094,10 @@ def _tool_fed_retry_is_parsed_call(
     if not _tool_fed_retry_parsed_call_guard_enabled():
         return False
     reasoning_text, content_text = _tool_extraction_text_parts(
-        state, text, thinking_enabled=thinking_enabled
+        state,
+        text,
+        thinking_enabled=thinking_enabled,
+        prefilled_open=prefilled_open,
     )
     extraction = omlx_extract_tool_calls_with_thinking(
         reasoning_text, content_text, state.runtime.tokenizer, tool_specs
@@ -50155,17 +50159,21 @@ def _split_backend_reasoning_for_state(
     text: str,
     *,
     thinking_enabled: bool,
+    prefilled_open: bool = False,
 ) -> tuple[str, str]:
     parser = _reasoning_parser_for_state(state)
+    already_normalized = False
     if parser in {"qwen3", "step3p5", "poolside_v1"}:
         text = normalize_qwen_thinking_tags(
             text,
             thinking_enabled=thinking_enabled,
         )
+        already_normalized = True
     parts = split_reasoning_text(
         text,
         parser=parser,
         thinking_enabled=thinking_enabled,
+        prefilled_open=False if already_normalized else prefilled_open,
     )
     return parts.reasoning, parts.content
 
@@ -50175,6 +50183,7 @@ def _tool_extraction_text_parts(
     text: str,
     *,
     thinking_enabled: bool,
+    prefilled_open: bool = False,
 ) -> tuple[str, str]:
     parser = _reasoning_parser_for_state(state)
     if parser == "gemma4":
@@ -50192,13 +50201,17 @@ def _tool_extraction_text_parts(
         raw = str(text or "")
         first_close = QWEN_STYLE_REASONING_CLOSE_RE.search(raw)
         first_open = QWEN_STYLE_REASONING_OPEN_RE.search(raw)
-        prefilled_open = bool(
-            first_close is not None
-            and (first_open is None or first_close.start() < first_open.start())
+        inferred_prefilled_open = bool(
+            prefilled_open
+            or (
+                first_close is not None
+                and (first_open is None or first_close.start() < first_open.start())
+            )
         )
         splitter = _ThinkingContentStreamSplitter(
             thinking_enabled=True,
-            start_inside_thinking=prefilled_open,
+            start_inside_thinking=inferred_prefilled_open,
+            recover_unclosed_reasoning_as_content=False,
             allow_midline_tool_call_exit=True,
         )
         pieces = [*splitter.feed(raw), *splitter.finish()]
@@ -51634,7 +51647,10 @@ def _split_reasoning_for_completion_repair(
     """Split ``first_text`` into ``(reasoning, answer)`` with zero false positives on Inkling."""
     if not is_inkling:
         return _split_backend_reasoning_for_state(
-            state, first_text, thinking_enabled=thinking_enabled
+            state,
+            first_text,
+            thinking_enabled=thinking_enabled,
+            prefilled_open=_prompt_opens_thinking(state, prompt_ids),
         )
     if "<|content_text|>" in first_text:
         head, tail = first_text.split("<|content_text|>", 1)
@@ -51847,6 +51863,7 @@ def _nonstream_chat_message_parts(
                 state,
                 raw_text,
                 thinking_enabled=True,
+                prefilled_open=starts_in_think,
             )
         elif not thinking_enabled:
             reasoning_text = ""
@@ -57853,6 +57870,9 @@ def create_app(state: ServerState) -> FastAPI:
             )
             if not first_text.strip():
                 return generated
+            attempt_prompt_ids = (
+                generated.get(_ATTEMPT_PROMPT_IDS_KEY)
+            ) or prompt_ids
             if tools_active:
                 # An attempted tool call, even an unclosed one, belongs to the
                 # established tool-parse fallback machinery, not this repair.
@@ -57870,6 +57890,7 @@ def create_app(state: ServerState) -> FastAPI:
                     state,
                     first_text,
                     thinking_enabled=thinking_enabled,
+                    prefilled_open=_prompt_opens_thinking(state, attempt_prompt_ids),
                 )
                 extraction = omlx_extract_tool_calls_with_thinking(
                     raw_reasoning_text,
@@ -57879,9 +57900,6 @@ def create_app(state: ServerState) -> FastAPI:
                 )
                 if extraction.tool_calls:
                     return generated
-            attempt_prompt_ids = (
-                generated.get(_ATTEMPT_PROMPT_IDS_KEY)
-            ) or prompt_ids
             reasoning_text, answer_text = _split_reasoning_for_completion_repair(
                 state,
                 first_text,
@@ -57997,6 +58015,7 @@ def create_app(state: ServerState) -> FastAPI:
                     state,
                     retry_text,
                     thinking_enabled=thinking_enabled,
+                    prefilled_open=_prompt_opens_thinking(state, repair_prompt_ids),
                 )
                 retry_extraction = omlx_extract_tool_calls_with_thinking(
                     retry_reasoning,
@@ -58890,6 +58909,10 @@ def create_app(state: ServerState) -> FastAPI:
                         retry_reason=retry_reason,
                         thinking_enabled=thinking_enabled,
                         tool_specs=tool_specs,
+                        prefilled_open=_prompt_opens_thinking(
+                            state,
+                            generated.get(_ATTEMPT_PROMPT_IDS_KEY) or prompt_ids,
+                        ),
                     ):
                         return generated
                     first_stats = dict(generated.get("stats") or {})
@@ -59031,6 +59054,10 @@ def create_app(state: ServerState) -> FastAPI:
                         state,
                         raw_text,
                         thinking_enabled=thinking_enabled,
+                        prefilled_open=_prompt_opens_thinking(
+                            state,
+                            generated.get(_ATTEMPT_PROMPT_IDS_KEY) or prompt_ids,
+                        ),
                     )
                     visible_candidate = (
                         "\n\n".join(
@@ -60762,6 +60789,11 @@ def create_app(state: ServerState) -> FastAPI:
                                     state,
                                     raw_generated_text,
                                     thinking_enabled=thinking_enabled,
+                                    prefilled_open=_prompt_opens_thinking(
+                                        state,
+                                        generated.get(_ATTEMPT_PROMPT_IDS_KEY)
+                                        or prompt_ids,
+                                    ),
                                 )
                             )
                             extraction = (
@@ -61960,6 +61992,10 @@ def create_app(state: ServerState) -> FastAPI:
                 state,
                 raw_text,
                 thinking_enabled=thinking_enabled,
+                prefilled_open=_prompt_opens_thinking(
+                    state,
+                    generated.get(_ATTEMPT_PROMPT_IDS_KEY) or prompt_ids,
+                ),
             )
             extraction = omlx_extract_tool_calls_with_thinking(
                 raw_reasoning_text,
@@ -62083,7 +62119,10 @@ def create_app(state: ServerState) -> FastAPI:
                     state,
                     generated,
                     thinking_enabled=thinking_enabled,
-                    starts_in_think=_prompt_opens_thinking(state, prompt_ids),
+                    starts_in_think=_prompt_opens_thinking(
+                        state,
+                        generated.get(_ATTEMPT_PROMPT_IDS_KEY) or prompt_ids,
+                    ),
                     suppress_visible_reasoning=suppress_visible_reasoning,
                     footer_allowed=_stats_footer_allowed(state, headers, metadata),
                     # Same gate as the streaming twin (#F3): recover only on a
@@ -65003,6 +65042,10 @@ def main(argv: list[str] | None = None) -> None:
     except (A3BMTPBatchInstallError, RetrievalError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         raise SystemExit(2) from None
+    except ModelCompatibilityError as exc:
+        msg = " ".join(str(exc).split())
+        print(f"error: {msg}", file=sys.stderr)
+        raise SystemExit(int(getattr(exc, "exit_code", 2) or 2)) from None
     app = create_app(state)
     import uvicorn
 

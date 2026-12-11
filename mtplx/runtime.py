@@ -208,12 +208,28 @@ def _install_qwen4_moe_grouped_verify(runtime: Any) -> dict[str, Any] | None:
             runtime.qwen4_moe_coalesced_report = coalesced_report
             bound = int(coalesced_report.get("bound") or 0)
             total = int(coalesced_report.get("layers") or len(moe_layers_m))
+            partial_rows = coalesced_report.get("partial_rows_declined") or {}
+            bound_rows = coalesced_report.get("bound_rows")
+            partial_suffix = (
+                f" bound_rows={bound_rows} skipped_rows={sorted(partial_rows.keys())}"
+                if partial_rows
+                else ""
+            )
             print(
                 "[mtplx] moe_grouped_verify installed: "
                 f"bound={bound}/{total} "
-                f"down_mode={down_mode}",
+                f"down_mode={down_mode}{partial_suffix}",
                 flush=True,
             )
+            if partial_rows:
+                logger.info(
+                    "[mtplx] moe_grouped_verify bound partial row subset on Qwen4 MoE layers "
+                    "(bound=%d/%d, bound_rows=%s, partial_rows_declined=%s)",
+                    bound,
+                    total,
+                    bound_rows,
+                    partial_rows,
+                )
             if bound < total:
                 declined = coalesced_report.get("declined") or {}
                 warn_msg = (
@@ -230,6 +246,7 @@ def _install_qwen4_moe_grouped_verify(runtime: Any) -> dict[str, Any] | None:
         for layer in mtp_layers_m
         if getattr(getattr(layer, "mlp", None), "switch_mlp", None) is not None
     )
+    mtp_coalesced_report: dict[str, Any] | None = None
     if mtp_moe_layers_m:
         mtp_down_mode = (
             os.environ.get("MTPLX_QWEN4_MOE_COALESCED_DOWN", "auto")
@@ -245,9 +262,16 @@ def _install_qwen4_moe_grouped_verify(runtime: Any) -> dict[str, Any] | None:
         runtime.qwen4_mtp_moe_coalesced_report = mtp_coalesced_report
         mtp_bound = int(mtp_coalesced_report.get("bound") or 0)
         mtp_total = int(mtp_coalesced_report.get("layers") or len(mtp_moe_layers_m))
+        mtp_partial = mtp_coalesced_report.get("partial_rows_declined") or {}
+        mtp_bound_rows = mtp_coalesced_report.get("bound_rows")
+        mtp_partial_suffix = (
+            f" bound_rows={mtp_bound_rows} skipped_rows={sorted(mtp_partial.keys())}"
+            if mtp_partial
+            else ""
+        )
         print(
             "[mtplx] moe_grouped_verify (mtp draft) installed: "
-            f"bound={mtp_bound}/{mtp_total} rows=(1..6) down_mode={mtp_down_mode}",
+            f"bound={mtp_bound}/{mtp_total} rows=(1..6) down_mode={mtp_down_mode}{mtp_partial_suffix}",
             flush=True,
         )
         if mtp_bound < mtp_total:
@@ -262,10 +286,70 @@ def _install_qwen4_moe_grouped_verify(runtime: Any) -> dict[str, Any] | None:
     if (moe_layers_m or mtp_moe_layers_m) and not (
         isinstance(_s3_rep, dict) and (_s3_rep.get("moe_draft_row") or {}).get("bound")
     ):
-        from .qwen4_m4_stage3 import install_draft_row_layer
+        skip_reason = _legacy_draft_row_skip_reason(mtp_moe_layers_m, mtp_coalesced_report)
+        if skip_reason is not None:
+            runtime.qwen4_draft_row_report = {
+                "cut": "moe_draft_row",
+                "bound": False,
+                "skipped": True,
+                "reason": skip_reason,
+            }
+        else:
+            from .qwen4_m4_stage3 import install_draft_row_layer
 
-        runtime.qwen4_draft_row_report = install_draft_row_layer(text_m)
+            runtime.qwen4_draft_row_report = install_draft_row_layer(text_m)
     return coalesced_report
+
+
+def _legacy_draft_row_skip_reason(
+    mtp_moe_layers: tuple[Any, ...],
+    mtp_coalesced_report: dict[str, Any] | None,
+) -> str | None:
+    """Return a skip reason when legacy 4-bit-only ``moe_draft_row`` is unneeded.
+
+    ``moe_draft_row`` is a legacy 4-bit 1-row MTP cut. Skip it (avoiding noisy
+    fallback warnings) when ``moe_grouped_verify (mtp draft)`` already bound
+    every MTP MoE layer for row 1, or when any MTP MoE layer uses non-4-bit
+    routed weights (for example 8-bit Optimized-Quality packs).
+    """
+
+    if not mtp_moe_layers:
+        return None
+    if isinstance(mtp_coalesced_report, dict):
+        mtp_bound = int(mtp_coalesced_report.get("bound") or 0)
+        mtp_total = int(mtp_coalesced_report.get("layers") or len(mtp_moe_layers))
+        if mtp_total > 0 and mtp_bound >= mtp_total:
+            row1_covered = True
+            for layer in mtp_moe_layers:
+                bound_rows = getattr(
+                    getattr(layer, "mlp", None), "_mtplx_moe_grouped_verify", None
+                )
+                if bound_rows is not None and 1 not in bound_rows:
+                    row1_covered = False
+                    break
+            if row1_covered:
+                return "covered by moe_grouped_verify (mtp draft)"
+    for layer in mtp_moe_layers:
+        mlp = getattr(layer, "mlp", None)
+        packing = getattr(mlp, "_mtplx_moe_grouped_packing", None)
+        if packing is not None:
+            routed_bits = getattr(packing, "routed_bits", None)
+            down_bits = getattr(packing, "eff_routed_down_bits", None)
+            if (isinstance(routed_bits, int) and routed_bits != 4) or (
+                isinstance(down_bits, int) and down_bits != 4
+            ):
+                return f"non-4-bit MTP draft layer ({routed_bits}/{down_bits}-bit)"
+        switch_mlp = getattr(mlp, "switch_mlp", None)
+        for proj in (
+            switch_mlp,
+            getattr(switch_mlp, "gate_proj", None),
+            getattr(switch_mlp, "up_proj", None),
+            getattr(switch_mlp, "down_proj", None),
+        ):
+            bits = getattr(proj, "bits", None)
+            if isinstance(bits, int) and not isinstance(bits, bool) and bits != 4:
+                return f"non-4-bit MTP draft layer ({bits}-bit)"
+    return None
 
 
 def _preflight_laguna_system_memory(config: dict[str, Any]) -> None:
@@ -2065,36 +2149,93 @@ def _is_jinja_include_chat_template(chat_template: Any) -> bool:
 def _pinned_chat_template_text(model_path: Path) -> str | None:
     """Contents of the sidecar chat_template.jinja pinned next to the model.
 
-    Returns None when the file is absent or empty. The file is only read, never
-    mutated — its sha256 is load-bearing for artifact-integrity checks.
+    Checks root ``chat_template.jinja`` first, then
+    ``tokenizer-compat/chat_template.jinja`` (used by released Qwen4 packs).
+    Returns None when absent or empty. The file is only read, never mutated
+    so its sha256 stays intact for artifact-integrity checks.
     """
 
-    jinja = model_path / "chat_template.jinja"
-    if not jinja.exists():
-        return None
-    text = jinja.read_text(encoding="utf-8")
-    return text if text.strip() else None
+    for jinja in (
+        model_path / "chat_template.jinja",
+        model_path / "tokenizer-compat" / "chat_template.jinja",
+    ):
+        if not jinja.is_file():
+            continue
+        text = jinja.read_text(encoding="utf-8")
+        if text.strip():
+            return text
+    return None
 
 
 def _repair_included_chat_template(tokenizer: Any, model_path: Path) -> None:
-    """Swap an include-stub chat_template for the pinned sidecar contents.
+    """Swap an include-stub or missing chat_template for the pinned sidecar contents.
 
     The oQ4e tokenizer_config.json redirects its chat_template to a sidecar via
     ``{% include 'chat_template.jinja' %}``. transformers cannot resolve the
     include (no Jinja loader), so apply_chat_template raises the moment it runs.
-    The real template — self-contained, no include/import/extends — lives in
+    The real template (self-contained, no include/import/extends) lives in
     chat_template.jinja beside the weights; substitute its contents in memory.
     Setting ``tokenizer.chat_template`` on the mlx-lm TokenizerWrapper forwards
     to the underlying HF tokenizer, which is what apply_chat_template renders.
     """
 
     current = getattr(tokenizer, "chat_template", None)
-    if not _is_jinja_include_chat_template(current):
+    if current is not None and not _is_jinja_include_chat_template(current):
         return
     replacement = _pinned_chat_template_text(model_path)
     if replacement is None:
         return
     tokenizer.chat_template = replacement
+
+
+def _released_qwen4_model_type_for_tokenizer(
+    model_path: Path, config: dict[str, Any] | None
+) -> str | None:
+    """Return the released Qwen4 model_type for clean-room chat encoding, or None.
+
+    Matches ``openai._qwen4_model_type_for_state``: stamps released Qwen4
+    checkpoints (``qwen4``, ``qwen4_text``, ``qwen4_moe``, ``qwen4_moe_text``)
+    that do not ship their own root ``chat_template.jinja``, while leaving
+    Flash-Next (``qwen4_exp`` / ``qwen4_exp_text``) and non-Qwen4 models
+    untouched.
+    """
+
+    from .backends.qwen4_defaults import QWEN4_RELEASED_MODEL_TYPES
+
+    root_jinja = model_path / "chat_template.jinja"
+    try:
+        if root_jinja.is_file() and root_jinja.stat().st_size > 0:
+            return None
+    except OSError:
+        pass
+    cfg = config if isinstance(config, dict) else {}
+    if not cfg:
+        cfg_path = model_path / "config.json"
+        if cfg_path.is_file():
+            try:
+                loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cfg = loaded
+            except Exception:  # noqa: BLE001
+                cfg = {}
+    text_cfg = cfg.get("text_config")
+    for raw in (
+        cfg.get("model_type"),
+        text_cfg.get("model_type") if isinstance(text_cfg, dict) else None,
+    ):
+        if isinstance(raw, str):
+            norm = raw.strip().lower()
+            if norm in QWEN4_RELEASED_MODEL_TYPES:
+                return norm
+    return None
+
+
+def _stamp_qwen4_model_type(
+    tokenizer: Any, model_path: Path, config: dict[str, Any] | None
+) -> None:
+    qwen4_mt = _released_qwen4_model_type_for_tokenizer(model_path, config)
+    if qwen4_mt is not None:
+        tokenizer.qwen4_model_type = qwen4_mt
 
 
 # The pre-tokenizer regex every Qwen3-generation tokenizer.json ships (Qwen3.5,
@@ -2284,6 +2425,7 @@ def _load_tokenizer_resilient(model_path: Path, config: dict[str, Any]) -> Any:
             _repair_included_chat_template(tokenizer, model_path)
             restore_qwen3_pretokenizer(tokenizer, model_path, config)
             assert_ignore_merges_preserved(tokenizer, model_path, config)
+            _stamp_qwen4_model_type(tokenizer, model_path, config)
             return tokenizer
 
     from mlx_lm.tokenizer_utils import TokenizerWrapper
@@ -2332,6 +2474,7 @@ def _load_tokenizer_resilient(model_path: Path, config: dict[str, Any]) -> Any:
     )
     restore_qwen3_pretokenizer(wrapped, model_path, config)
     assert_ignore_merges_preserved(wrapped, model_path, config)
+    _stamp_qwen4_model_type(wrapped, model_path, config)
     return wrapped
 
 
