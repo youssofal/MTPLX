@@ -4386,6 +4386,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--installed-path",
         help="With one --update REPO: update this exact installed pack directory",
     )
+    models_p.add_argument(
+        "--repair-file",
+        dest="repair_files",
+        action="append",
+        default=[],
+        metavar="REL_PATH",
+        help=(
+            "With one --update REPO: force fresh re-download and atomic replacement "
+            "of a pack-relative file even when revisions match (repeatable)"
+        ),
+    )
     models_sub = models_p.add_subparsers(
         dest="models_action",
         metavar="{list,hide,unhide,reorder,delete}",
@@ -5179,6 +5190,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-drafter",
         action="store_true",
         help="Skip automatic best-effort download of the optional block drafter",
+    )
+    pull_p.add_argument(
+        "--repair-file",
+        dest="repair_files",
+        action="append",
+        default=[],
+        metavar="REL_PATH",
+        help=(
+            "Force fresh re-download and atomic replacement of a pack-relative "
+            "file while reusing untouched valid shards (repeatable)"
+        ),
     )
     pull_p.add_argument(
         "--json", action="store_true", help="Emit machine-readable JSON"

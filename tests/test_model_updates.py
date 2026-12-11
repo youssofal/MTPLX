@@ -851,3 +851,40 @@ def test_status_to_dict_roundtrip():
     assert payload["repo_id"] == "a/b"
     assert payload["state"] == STATE_CURRENT
     assert payload["changed_files"] == []
+
+
+def test_cmd_models_update_threads_normalized_repair_files(monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from mtplx.commands import public
+
+    monkeypatch.setattr(model_updates, "fetch_models_manifest", lambda: {"schema": 1, "models": {}})
+    captured: dict = {}
+
+    def fake_update(repo, **kwargs):
+        captured["repo"] = repo
+        captured.update(kwargs)
+        return {
+            "repo_id": repo,
+            "path": "/primary/owner--pack",
+            "resolved_sha": "sha-same",
+            "size_bytes": 100,
+            "started_size_bytes": 50,
+        }
+
+    monkeypatch.setattr(model_updates, "update_cached_model", fake_update)
+    args = SimpleNamespace(
+        cache_dir="/primary",
+        json=True,
+        progress_json=False,
+        installed_path=None,
+        repair_files=["./model-00002-of-00002.safetensors"],
+    )
+
+    rc = public._cmd_models_update(args, ["owner/pack"])
+    assert rc == 0
+    assert captured["repo"] == "owner/pack"
+    assert captured["repair_files"] == ("model-00002-of-00002.safetensors",)
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["updated"][0]["repo_id"] == "owner/pack"
+

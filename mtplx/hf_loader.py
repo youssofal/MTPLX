@@ -17,7 +17,7 @@ import socket
 import ssl
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable, Iterable, Iterator
@@ -2368,12 +2368,58 @@ def _identity_matches_repo_file(
     return False
 
 
+def normalize_repair_files(
+    repair_files: Iterable[str] | None,
+) -> tuple[str, ...]:
+    """Validate and normalize pack-relative POSIX paths for ``--repair-file``.
+
+    Strips redundant leading ``./`` segments and rejects empty paths,
+    absolute paths, backslashes, trailing slashes, and ``..`` traversal.
+    """
+
+    if not repair_files:
+        return ()
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in repair_files:
+        if not isinstance(raw, str):
+            raise ValueError(f"invalid --repair-file path: {raw!r}")
+        text = raw.strip()
+        if not text or "\x00" in text or "\\" in text:
+            raise ValueError(f"invalid --repair-file path: {raw!r}")
+        if (
+            text.startswith("/")
+            or text.startswith("~")
+            or text.endswith("/")
+            or bool(PureWindowsPath(text).drive)
+        ):
+            raise ValueError(
+                f"--repair-file must be a relative path inside the pack root: {raw!r}"
+            )
+        raw_parts = text.split("/")
+        if any(part == ".." for part in raw_parts):
+            raise ValueError(
+                f"--repair-file must not contain '..' path traversal: {raw!r}"
+            )
+        parts = [part for part in raw_parts if part not in ("", ".")]
+        if not parts:
+            raise ValueError(
+                f"--repair-file must name a file inside the pack root: {raw!r}"
+            )
+        clean = "/".join(parts)
+        if clean not in seen:
+            seen.add(clean)
+            normalized.append(clean)
+    return tuple(normalized)
+
+
 def _landed_file_matches_repo_file(
     target: Path,
     repo_file: RepoFile,
     *,
     recorded: tuple[str | None, str | None] | None,
     allow_unvouched_without_digest: bool = True,
+    force_repair: bool = False,
 ) -> bool:
     """Confirm whether an already-landed file matches ``repo_file``'s identity.
 
@@ -2381,6 +2427,8 @@ def _landed_file_matches_repo_file(
     previous completed pull removed ``.mtplx-transfer.json``.
     """
 
+    if force_repair:
+        return False
     try:
         actual_size = target.stat().st_size
     except OSError:
@@ -2413,6 +2461,7 @@ def _predict_kept_manifest_bytes(
     repo_id: str,
     repo_files: Iterable[RepoFile],
     discard_unvouched: bool = False,
+    repair_files: Iterable[str] = (),
 ) -> int:
     """Compute bytes already on disk that will survive ``_discard_superseded_transfers``.
 
@@ -2422,10 +2471,13 @@ def _predict_kept_manifest_bytes(
 
     if not destination.is_dir():
         return 0
+    repair_set = set(repair_files)
     landed_recorded = _recorded_file_identities(destination, repo_id, for_partial=False)
     partial_recorded = _recorded_file_identities(destination, repo_id, for_partial=True)
     total = 0
     for repo_file in repo_files:
+        if repo_file.path in repair_set:
+            continue
         try:
             target = _safe_destination_for_repo_file(destination, repo_file)
         except RuntimeError:
@@ -2547,6 +2599,7 @@ def _discard_superseded_transfers(
     repo_files: Iterable[RepoFile],
     discard_unvouched: bool = False,
     keep_landed: bool = True,
+    repair_files: Iterable[str] = (),
 ) -> None:
     """Drop stale ``*.incomplete`` partials that do not belong to this snapshot.
 
@@ -2557,6 +2610,7 @@ def _discard_superseded_transfers(
 
     if not destination.is_dir():
         return
+    repair_set = set(repair_files)
     partial_recorded = _recorded_file_identities(destination, repo_id, for_partial=True)
     landed_recorded = (
         None
@@ -2568,12 +2622,15 @@ def _discard_superseded_transfers(
             target = _safe_destination_for_repo_file(destination, repo_file)
         except RuntimeError:
             continue
+        force_repair = repo_file.path in repair_set
         partial = target.with_name(target.name + ".incomplete")
         same_partial_identity = _identity_matches_repo_file(
             partial_recorded.get(repo_file.path), repo_file
         )
-        if partial.is_file() and not same_partial_identity:
+        if partial.is_file() and (force_repair or not same_partial_identity):
             partial.unlink()
+        if force_repair:
+            partial.with_name(partial.name + ".aria2").unlink(missing_ok=True)
         if (
             not keep_landed
             and landed_recorded is not None
@@ -2583,6 +2640,7 @@ def _discard_superseded_transfers(
                 repo_file,
                 recorded=landed_recorded.get(repo_file.path),
                 allow_unvouched_without_digest=not discard_unvouched,
+                force_repair=force_repair,
             )
         ):
             target.unlink()
@@ -2594,6 +2652,7 @@ def _record_transfer(
     repo_id: str,
     revision: str | None,
     repo_files: Iterable[RepoFile],
+    repair_files: Iterable[str] = (),
 ) -> None:
     """Write the transfer marker: which blob/sha256 every file of this pull comes from.
 
@@ -2603,6 +2662,7 @@ def _record_transfer(
     or rolled-back final file.
     """
 
+    repair_set = set(repair_files)
     files: dict[str, dict[str, str]] = {}
     for repo_file in repo_files:
         entry: dict[str, str] = {}
@@ -2624,7 +2684,12 @@ def _record_transfer(
     ):
         old_files = existing["files"]
         for rel in existing["landed"]:
-            if isinstance(rel, str) and rel in files and old_files.get(rel) == files[rel]:
+            if (
+                isinstance(rel, str)
+                and rel not in repair_set
+                and rel in files
+                and old_files.get(rel) == files[rel]
+            ):
                 preserved_landed.append(rel)
     _write_json_atomic(
         transfer_path,
@@ -3065,6 +3130,7 @@ def _download_repo_file(
     measure: Callable[[], int] | None = None,
     token: str | bool | None = None,
     recorded_identities: dict[str, tuple[str | None, str | None]] | None = None,
+    repair_files: Iterable[str] = (),
     max_retries: int = DEFAULT_DOWNLOAD_MAX_RETRIES,
     cancel_event: threading.Event | None = None,
     sleep_fn: Callable[[float], None] | None = None,
@@ -3074,11 +3140,13 @@ def _download_repo_file(
     target = _safe_destination_for_repo_file(destination, repo_file)
     target.parent.mkdir(parents=True, exist_ok=True)
     expected_size = repo_file.size_bytes
+    force_repair = repo_file.path in repair_files
     if target.exists() and _landed_file_matches_repo_file(
         target,
         repo_file,
         recorded=(recorded_identities or {}).get(repo_file.path),
         allow_unvouched_without_digest=(recorded_identities is None),
+        force_repair=force_repair,
     ):
         return last_emit_at, last_emit_size
 
@@ -3086,6 +3154,8 @@ def _download_repo_file(
     # replacement into its sibling ``*.incomplete`` path; only atomic replace
     # once size + digest verify.
     partial = target.with_name(target.name + ".incomplete")
+    if force_repair and partial.exists():
+        partial.unlink(missing_ok=True)
     existing = partial.stat().st_size if partial.exists() else 0
     if expected_size is not None and existing > expected_size:
         partial.unlink()
@@ -3475,9 +3545,11 @@ def _download_repo_files_with_aria2(
     last_emit_at: float,
     last_emit_size: int,
     recorded_identities: dict[str, tuple[str | None, str | None]] | None = None,
+    repair_files: Iterable[str] = (),
 ) -> tuple[float, int]:
     from mtplx.aria2_downloader import Aria2Download, run_aria2_downloads
 
+    repair_set = set(repair_files)
     headers = tuple(
         f"{name}: {value}" for name, value in build_hf_headers(token=token).items()
     )
@@ -3488,11 +3560,13 @@ def _download_repo_files_with_aria2(
         target = _safe_destination_for_repo_file(destination, repo_file)
         target.parent.mkdir(parents=True, exist_ok=True)
         expected_size = repo_file.size_bytes
+        force_repair = repo_file.path in repair_set
         if target.exists() and _landed_file_matches_repo_file(
             target,
             repo_file,
             recorded=(recorded_identities or {}).get(repo_file.path),
             allow_unvouched_without_digest=(recorded_identities is None),
+            force_repair=force_repair,
         ):
             settled_bytes += (
                 expected_size if expected_size is not None else target.stat().st_size
@@ -3500,7 +3574,10 @@ def _download_repo_files_with_aria2(
             continue
 
         partial = target.with_name(target.name + ".incomplete")
-        if (
+        if force_repair:
+            partial.unlink(missing_ok=True)
+            partial.with_name(partial.name + ".aria2").unlink(missing_ok=True)
+        elif (
             expected_size is not None
             and partial.exists()
             and partial.stat().st_size > expected_size
@@ -3687,7 +3764,9 @@ def _download_snapshot_with_structured_progress(
     max_retries: int = DEFAULT_DOWNLOAD_MAX_RETRIES,
     cancel_event: threading.Event | None = None,
     sleep_fn: Callable[[float], None] | None = None,
+    repair_files: Sequence[str] = (),
 ) -> tuple[Path, int | None]:
+    repair_set = set(normalize_repair_files(repair_files))
     HfApi, hf_hub_url, get_session, build_hf_headers, hf_raise_for_status = _hub_runtime()
     # The metadata call settles which credential this pull uses (the
     # resolved token, or anonymous after a rejected stored token); every
@@ -3735,6 +3814,7 @@ def _download_snapshot_with_structured_progress(
         repo_id=repo_id,
         repo_files=repo_files,
         discard_unvouched=True,
+        repair_files=repair_set,
     )
     disk_root = destination.parent if destination.parent.exists() else destination
     _require_download_disk_headroom(
@@ -3750,9 +3830,16 @@ def _download_snapshot_with_structured_progress(
         repo_files=repo_files,
         discard_unvouched=True,
         keep_landed=True,
+        repair_files=repair_set,
     )
     destination.mkdir(parents=True, exist_ok=True)
-    _record_transfer(destination, repo_id=repo_id, revision=revision, repo_files=repo_files)
+    _record_transfer(
+        destination,
+        repo_id=repo_id,
+        revision=revision,
+        repo_files=repo_files,
+        repair_files=repair_set,
+    )
 
     session = get_session()
 
@@ -3782,6 +3869,7 @@ def _download_snapshot_with_structured_progress(
                 last_emit_at=last_emit_at,
                 last_emit_size=last_emit_size,
                 recorded_identities=pre_identities,
+                repair_files=repair_set,
             )
         except PullTransferError:
             raise
@@ -3813,6 +3901,7 @@ def _download_snapshot_with_structured_progress(
                 last_emit_size=last_emit_size,
                 measure=measure,
                 recorded_identities=pre_identities,
+                repair_files=repair_set,
                 max_retries=max_retries,
                 cancel_event=cancel_event,
                 sleep_fn=sleep_fn,
@@ -4401,7 +4490,10 @@ def pull_model(
     max_retries: int = DEFAULT_DOWNLOAD_MAX_RETRIES,
     cancel_event: threading.Event | None = None,
     sleep_fn: Callable[[float], None] | None = None,
+    repair_files: Sequence[str] = (),
 ) -> dict[str, Any]:
+    normalized_repairs = normalize_repair_files(repair_files)
+    repair_set = set(normalized_repairs)
     repo_id = repo_id_from_model_ref(model_ref)
     if repo_id is None:
         raise ValueError(f"pull requires a Hugging Face repo id or URL, got: {model_ref}")
@@ -4571,7 +4663,7 @@ def pull_model(
         }
 
     reused_info: dict[str, Any] | None = None
-    if not force_sync:
+    if not force_sync and not repair_set:
         reused_info = _try_reuse(destination, marker, writable=True)
         if (
             reused_info is None
@@ -4626,7 +4718,9 @@ def pull_model(
             revision if _is_commit_sha(revision) else (remote_sha or revision)
         )
         use_structured_pull = (
-            progress_callback is not None or selected_backend == "aria2"
+            progress_callback is not None
+            or selected_backend == "aria2"
+            or bool(repair_set)
         )
         if repo_id.casefold() == LAGUNA_S_2_1_REPO_ID.casefold():
             total_bytes: int | None = LAGUNA_S_2_1_REPO_BYTES
@@ -4656,6 +4750,7 @@ def pull_model(
                 repo_id=repo_id,
                 repo_files=manifest,
                 discard_unvouched=use_structured_pull,
+                repair_files=repair_set,
             )
             if manifest
             else started_size
@@ -4675,12 +4770,14 @@ def pull_model(
                 repo_files=manifest,
                 discard_unvouched=use_structured_pull,
                 keep_landed=True,
+                repair_files=repair_set,
             )
             started_size = _predict_kept_manifest_bytes(
                 destination,
                 repo_id=repo_id,
                 repo_files=manifest,
                 discard_unvouched=use_structured_pull,
+                repair_files=repair_set,
             )
             started_disk_bytes = directory_size_bytes(destination)
         resumed_existing = destination.exists() and started_size > 0
@@ -4711,7 +4808,7 @@ def pull_model(
             else contextlib.nullcontext()
         )
         with progress_suppression:
-            if progress_callback is not None or selected_backend == "aria2":
+            if use_structured_pull:
                 resolved, total_bytes_from_download = _download_snapshot_with_structured_progress(
                     repo_id=repo_id,
                     revision=download_revision,
@@ -4723,6 +4820,7 @@ def pull_model(
                     max_retries=max_retries,
                     cancel_event=cancel_event,
                     sleep_fn=sleep_fn,
+                    repair_files=normalized_repairs,
                 )
                 if total_bytes_from_download:
                     total_bytes = total_bytes_from_download

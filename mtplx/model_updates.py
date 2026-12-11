@@ -29,7 +29,7 @@ import shutil
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 from mtplx.hf_loader import (
     SOURCE_MARKER_FILE,
@@ -52,6 +52,7 @@ from mtplx.hf_loader import (
     inspect_required_pack_files,
     model_cache_dir,
     model_library_roots,
+    normalize_repair_files,
     pull_model,
     pull_optional_component,
     read_source_marker,
@@ -837,6 +838,7 @@ def update_cached_model(
     manifest: dict[str, Any] | None | str = "auto",
     progress_callback: Any = None,
     progress_interval_s: float = 10.0,
+    repair_files: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Sync one cached pack to its published revision via the pull path.
 
@@ -846,8 +848,13 @@ def update_cached_model(
     byte length; the copies are removed only after the pull returned and the
     pack verifies complete, and renamed back if anything goes wrong, so the
     working install never loses a file before its replacement has landed.
+    When ``repair_files`` is non-empty, those relative paths are always
+    re-downloaded into staging and atomically swapped in even if local and
+    remote revisions match.
     """
 
+    normalized_repairs = normalize_repair_files(repair_files)
+    repair_set = set(normalized_repairs)
     repo_id = repo_id_from_model_ref(model_ref) or model_ref
     if manifest == "auto":
         manifest = fetch_models_manifest()
@@ -926,15 +933,17 @@ def update_cached_model(
             f"refusing to stage model update through symlink: {primary_staging}"
         )
     if not destination.exists():
-        return pull_model(
-            repo_id,
-            cache_dir=cache_dir,
-            revision=target_revision,
-            progress_callback=progress_callback,
-            progress_interval_s=progress_interval_s,
-            force_sync=True,
-            destination=None,
-        )
+        pull_kwargs: dict[str, Any] = {
+            "cache_dir": cache_dir,
+            "revision": target_revision,
+            "progress_callback": progress_callback,
+            "progress_interval_s": progress_interval_s,
+            "force_sync": True,
+            "destination": None,
+        }
+        if normalized_repairs:
+            pull_kwargs["repair_files"] = normalized_repairs
+        return pull_model(repo_id, **pull_kwargs)
 
     _recover_stale_copies(destination)
     marker = read_source_marker(destination)
@@ -944,7 +953,7 @@ def update_cached_model(
         else {}
     )
     remote_sha, remote_files = _query_repo_snapshot(repo_id, revision=target_revision)
-    changed_set: set[str] = set()
+    changed_set: set[str] = set(repair_set)
     if remote_files:
         for name in remote_files:
             _safe_destination_for_repo_file(
@@ -952,7 +961,7 @@ def update_cached_model(
             )
         if marker_files:
             _, changed = _diff_against_remote(marker, remote_files)
-            changed_set = set(changed)
+            changed_set.update(changed)
 
     expected_stage_rev = target_revision or remote_sha
     deferred_complete: list[dict[str, Any]] = []
@@ -973,6 +982,14 @@ def update_cached_model(
             if not same_stage or not _directory_has_resumable_partials(staging_dir):
                 shutil.rmtree(staging_dir, ignore_errors=True)
         staging_dir.mkdir(parents=True, exist_ok=True)
+        for rel in repair_set:
+            staged_target = _safe_destination_for_repo_file(
+                staging_dir, RepoFile(path=rel, size_bytes=None)
+            )
+            staged_target.unlink(missing_ok=True)
+            staged_partial = staged_target.with_name(staged_target.name + ".incomplete")
+            staged_partial.unlink(missing_ok=True)
+            staged_partial.with_name(staged_partial.name + ".aria2").unlink(missing_ok=True)
 
         # Seed unchanged files and local-only sidecars (e.g. optional drafter/)
         # via hardlinks so unchanged shards are neither re-downloaded nor copied,
@@ -1026,15 +1043,17 @@ def update_cached_model(
             progress_callback(event)
 
         try:
-            result = pull_model(
-                repo_id,
-                cache_dir=cache_dir,
-                revision=target_revision,
-                progress_callback=_rewritten_progress if progress_callback is not None else None,
-                progress_interval_s=progress_interval_s,
-                force_sync=True,
-                destination=staging_dir,
-            )
+            stage_pull_kwargs: dict[str, Any] = {
+                "cache_dir": cache_dir,
+                "revision": target_revision,
+                "progress_callback": _rewritten_progress if progress_callback is not None else None,
+                "progress_interval_s": progress_interval_s,
+                "force_sync": True,
+                "destination": staging_dir,
+            }
+            if normalized_repairs:
+                stage_pull_kwargs["repair_files"] = normalized_repairs
+            result = pull_model(repo_id, **stage_pull_kwargs)
             with _directory_update_lock(swap_lock):
                 _recover_interrupted_directory_swap(destination, backup_dir)
                 # Refresh any local-only optional drafter subdirs (e.g. installed concurrently

@@ -7377,10 +7377,32 @@ def _maybe_auto_fetch_optional_drafter(
 
 def cmd_pull_public(args: Any) -> int:
     from mtplx.default_models import DefaultModelUnavailable, select_default_model
-    from mtplx.hf_loader import pull_model, repo_id_from_model_ref
+    from mtplx.hf_loader import normalize_repair_files, pull_model, repo_id_from_model_ref
 
     json_mode = bool(getattr(args, "json", False))
     progress_json = bool(getattr(args, "progress_json", False))
+    try:
+        repair_files = normalize_repair_files(getattr(args, "repair_files", None) or ())
+    except ValueError as exc:
+        message = str(exc)
+        if progress_json:
+            print(
+                json.dumps(
+                    {
+                        "event": "failed",
+                        "error": "invalid_request",
+                        "message": message,
+                        "detail": message,
+                    },
+                    sort_keys=True,
+                ),
+                flush=True,
+            )
+        elif json_mode:
+            _print({"error": "invalid_request", "detail": message})
+        else:
+            print(f"error: {message}", file=sys.stderr)
+        return 2
     raw_model = getattr(args, "model", None)
     if raw_model and str(raw_model).strip():
         model = str(raw_model).strip()
@@ -7443,6 +7465,8 @@ def cmd_pull_public(args: Any) -> int:
         }
         if hasattr(args, "download_backend"):
             pull_kwargs["download_backend"] = args.download_backend
+        if repair_files:
+            pull_kwargs["repair_files"] = repair_files
         result = pull_model(model, **pull_kwargs)
     except KeyboardInterrupt as exc:
         finalize()
@@ -7747,7 +7771,11 @@ def _cmd_models_install_drafter(args: Any, target: str) -> int:
 
 
 def _cmd_models_update(args: Any, targets: list[str]) -> int:
-    from mtplx.hf_loader import pull_error_metadata, sanitize_download_text
+    from mtplx.hf_loader import (
+        normalize_repair_files,
+        pull_error_metadata,
+        sanitize_download_text,
+    )
     from mtplx.model_updates import (
         STATE_REPAIR_NEEDED,
         STATE_UPDATE_AVAILABLE,
@@ -7771,6 +7799,27 @@ def _cmd_models_update(args: Any, targets: list[str]) -> int:
                 downloaded_by_repo[event_repo] = downloaded
             payload["downloaded_bytes"] = downloaded
         print(json.dumps(payload, sort_keys=True), flush=True)
+
+    try:
+        repair_files = normalize_repair_files(getattr(args, "repair_files", None) or ())
+    except ValueError as exc:
+        message = str(exc)
+        if progress_json:
+            emit_progress_json({"event": "failed", "error": "invalid_request", "message": message})
+        elif json_mode:
+            _print({"error": "invalid_request", "detail": message})
+        else:
+            print(f"error: {message}", file=sys.stderr)
+        return 2
+    if repair_files and len(dict.fromkeys(targets)) != 1:
+        message = "--repair-file requires exactly one --update REPO"
+        if progress_json:
+            emit_progress_json({"event": "failed", "error": "invalid_request", "message": message})
+        elif json_mode:
+            _print({"error": "invalid_request", "detail": message})
+        else:
+            print(f"error: {message}", file=sys.stderr)
+        return 2
 
     manifest = fetch_models_manifest()
     if targets:
@@ -7826,14 +7875,16 @@ def _cmd_models_update(args: Any, targets: list[str]) -> int:
             print(f"updating {clean_repo}")
             callback, finalize = _rich_download_progress_callback(repo_id=clean_repo)
         try:
-            result = update_cached_model(
-                repo,
-                cache_dir=args.cache_dir,
-                destination_path=destination_path,
-                manifest=manifest,
-                progress_callback=callback,
-                progress_interval_s=0.4 if callback else 10.0,
-            )
+            update_kwargs: dict[str, Any] = {
+                "cache_dir": args.cache_dir,
+                "destination_path": destination_path,
+                "manifest": manifest,
+                "progress_callback": callback,
+                "progress_interval_s": 0.4 if callback else 10.0,
+            }
+            if repair_files:
+                update_kwargs["repair_files"] = repair_files
+            result = update_cached_model(repo, **update_kwargs)
         except KeyboardInterrupt as exc:
             finalize()
             meta = pull_error_metadata(exc, default_phase="download")
@@ -8474,6 +8525,21 @@ def cmd_list_public(args: Any) -> int:
     update_targets = getattr(args, "update", None)
     if update_targets is not None:
         return _cmd_models_update(args, update_targets)
+    if getattr(args, "repair_files", None):
+        message = "--repair-file requires --update REPO"
+        if getattr(args, "progress_json", False):
+            print(
+                json.dumps(
+                    {"event": "failed", "error": "invalid_request", "message": message},
+                    sort_keys=True,
+                ),
+                flush=True,
+            )
+        elif getattr(args, "json", False):
+            _print({"error": "invalid_request", "detail": message})
+        else:
+            print(f"error: {message}", file=sys.stderr)
+        return 2
     if getattr(args, "check", False):
         return _cmd_models_check(args)
 
