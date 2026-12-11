@@ -4019,6 +4019,7 @@ _BENIGN_COLD_START_LIFECYCLE_DECLINES = frozenset(
     {
         "key_new",
         "recording",
+        "request_start",
         "verifying",
         "warming",
     }
@@ -4039,6 +4040,8 @@ _BENIGN_FAMILY_VERIFY_DECLINES = frozenset(
         *(f"native_site:{name}" for name in _BENIGN_COLD_START_LIFECYCLE_DECLINES),
         *(f"dflash2_draft_{name}" for name in _BENIGN_COLD_START_LIFECYCLE_DECLINES),
         *(f"dflash2_verify_{name}" for name in _BENIGN_COLD_START_LIFECYCLE_DECLINES),
+        *(f"block_draft_propose_{name}" for name in _BENIGN_COLD_START_LIFECYCLE_DECLINES),
+        *(f"block_draft_verify_{name}" for name in _BENIGN_COLD_START_LIFECYCLE_DECLINES),
         "block_draft_propose_compiled",
         "block_draft_verify_compiled",
     }
@@ -4052,7 +4055,12 @@ def _is_benign_family_verify_decline(key: str) -> bool:
     normalized = str(key).strip()
     if normalized.startswith("native_site:"):
         normalized = normalized[len("native_site:") :]
-    for prefix in ("dflash2_draft_", "dflash2_verify_"):
+    for prefix in (
+        "dflash2_draft_",
+        "dflash2_verify_",
+        "block_draft_propose_",
+        "block_draft_verify_",
+    ):
         if normalized.startswith(prefix):
             normalized = normalized[len(prefix) :]
             break

@@ -296,6 +296,71 @@ def test_forge_family_verify_keeps_95_percent_floor_enforced_with_benign_lifecyc
         )
 
 
+def test_forge_family_verify_accepts_cold_start_request_start_and_still_rejects_fallbacks() -> None:
+    """Issue #750: cold-start request_start passes while real fallbacks & <95% native fail closed."""
+    summary = forge._validate_family_serve_native_health(
+        health={
+            "native_engine_active": True,
+            "decline_counters": {
+                "request_start": 1,
+                "native_site:request_start": 1,
+                "dflash2_draft_request_start": 1,
+                "dflash2_verify_request_start": 1,
+                "block_draft_propose_request_start": 1,
+                "block_draft_verify_request_start": 1,
+            },
+        },
+        spec_samples=[
+            {
+                "native_round_pct": 98.5,
+                "draft_native_pct": 99.0,
+                "verify_native_pct": 98.5,
+                "verify_total_rounds": 200,
+                "decline_counters": {
+                    "request_start": 1,
+                    "warming": 1,
+                    "recording": 1,
+                    "verifying": 1,
+                },
+            }
+        ],
+    )
+    assert summary["native_engine_active"] is True
+    assert summary["unexpected_decline_counters"] == {}
+    assert summary["native_round_pct"] == pytest.approx(98.5)
+
+    for bad_key in (
+        "other_site:request_start",
+        "block_draft_verify_eager",
+        "block_draft_propose_eager",
+        "block_draft_verify_state_shared",
+        "state_shared",
+    ):
+        with pytest.raises(forge.ForgeError, match=bad_key):
+            forge._validate_family_serve_native_health(
+                health={"native_engine_active": True},
+                spec_samples=[
+                    {
+                        "native_round_pct": 99.5,
+                        "verify_total_rounds": 200,
+                        "decline_counters": {"request_start": 1, bad_key: 1},
+                    }
+                ],
+            )
+
+    with pytest.raises(forge.ForgeError, match=r"native_round_pct=80\.0% < 95\.0%"):
+        forge._validate_family_serve_native_health(
+            health={"native_engine_active": True},
+            spec_samples=[
+                {
+                    "native_round_pct": 80.0,
+                    "verify_total_rounds": 10,
+                    "decline_counters": {"request_start": 2},
+                }
+            ],
+        )
+
+
 # ---------------------------------------------------------------------------
 # Finding #14: Redact stop text in durable JSONL & neutral bridge label
 # ---------------------------------------------------------------------------
