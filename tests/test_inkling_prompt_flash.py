@@ -94,6 +94,46 @@ def test_the_plain_form_for_m1_to_m4_matches_the_definition(rows, keys, window, 
     assert _rel_rms(got, ref) <= BOUND[dtype]
 
 
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("rows,keys,gated", [(74, 9000, False), (74, 11114, True)])
+def test_the_plain_form_for_m1_to_m4_outer_passes_past_8192_keys(rows, keys, gated, dtype, monkeypatch):
+    """Regression for #755: M1-M4 non-NAX simd_tg_pass must compile and match exact attention past 8,192 keys.
+
+    Pass 0 of _flash_attention_passes previously passed 1-element dummy carry buffers, which MLX binds
+    in Metal's constant address space (< 8 elements), breaking const device float* in simd_tg_pass.
+    """
+    monkeypatch.setenv("MTPLX_FORCE_GPU_FAMILY_FALLBACK", "1")
+    monkeypatch.setenv(F.SIMD_ENV, "1")
+    monkeypatch.delenv(F.PASS_KEYS_ENV, raising=False)
+    monkeypatch.delenv(F.KEY_SPLIT_ENV, raising=False)
+    assert F.form() == "simd"
+    assert F._use_tg_kv("simd", 3, True, None, None)
+    assert len(F.key_split_plan(rows, keys, 0, launch_form="simd")) == 1
+    assert len(F.outer_pass_plan(keys, 0)) > 1
+
+    ops = _call(rows, keys, rows * 13 + keys + int(gated), dtype)
+    gate = (
+        (mx.random.normal((1, rows, 24 * 128), key=mx.random.key(rows + keys)) * 1.5).astype(dtype)
+        if gated
+        else None
+    )
+    assert F.decline(*ops, 0) is None
+    got = F.flash_attention(*ops, 0, gate=gate)
+    monkeypatch.setenv(F.PASS_KEYS_ENV, "0")
+    single = F.flash_attention(*ops, 0, gate=gate)
+    mx.eval(got, single)
+
+    assert bool(mx.all(mx.isfinite(got)).item())
+    assert _same_bits(got, single)
+    ref = F.reference(*ops, 0)
+    if gated:
+        ref = ref.transpose(0, 2, 1, 3).reshape(1, rows, -1) * mx.sigmoid(gate.astype(mx.float32))
+        assert got.shape == (1, rows, 24 * 128) and got.dtype == dtype
+    else:
+        assert got.shape == (1, 24, rows, 128) and got.dtype == dtype
+    assert _rel_rms(got, ref) <= BOUND[dtype]
+
+
 def test_the_plain_form_gates_like_the_tensor_form(monkeypatch):
     monkeypatch.setenv("MTPLX_FORCE_GPU_FAMILY_FALLBACK", "1")
     monkeypatch.setenv(F.SIMD_ENV, "1")
