@@ -42,8 +42,10 @@ import contextlib
 import contextvars
 import ctypes
 import ctypes.util
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import lru_cache
 import math
+import re
 import sys
 import threading
 import time
@@ -129,6 +131,7 @@ class DeviceWorkProfile:
     min_prefill_chunk_tokens: int = 128
     max_decode_rows_per_cb: int = MAX_MICROBATCH_ROWS
     min_target_threadgroups: int = 32
+    budget_profile: str = ""
 
     def __post_init__(self) -> None:
         cores = max(1, int(self.gpu_cores))
@@ -179,6 +182,10 @@ class DeviceWorkProfile:
         hard_row_limit: int = MAX_MICROBATCH_ROWS,
     ) -> int:
         """Compute bounded verify/decode rows per CB, never exceeding ``hard_row_limit``."""
+        if self.budget_profile:
+            return _KNOWN_CHIP_PROFILES[self.budget_profile].effective_decode_row_cap(
+                max_context_tokens=max_context_tokens, hard_row_limit=hard_row_limit
+            )
         cap = min(max(1, int(hard_row_limit)), max(1, int(self.max_decode_rows_per_cb)))
         # At very long context (>= 32K) on low-core M1/M2 devices, tighten decode
         # CB row cap further so a single CB never stalls interactive responsiveness.
@@ -191,6 +198,7 @@ class DeviceWorkProfile:
     def to_dict(self) -> dict[str, Any]:
         return {
             "chip_name": self.chip_name,
+            **({"budget_profile": self.budget_profile} if self.budget_profile else {}),
             "chip_tier": self.chip_tier.wire_name,
             "gpu_cores": self.gpu_cores,
             "memory_bandwidth_gbps": self.memory_bandwidth_gbps,
@@ -340,38 +348,57 @@ _KNOWN_CHIP_PROFILES: dict[str, DeviceWorkProfile] = {
 }
 
 
+# These chips previously used a base M1 or M2 work budget. Keep that budget,
+# including the long-context row limits, until the hardware is qualified.
+# The tuple gives the existing budget, GPU core options and bandwidth in GB/s.
+_UNTUNED_CHIPS = {
+    "m1_ultra": ("m1", (48, 64), 800.0),
+    "m2_pro": ("m2", (16, 19), 200.0),
+    "m2_ultra": ("m2", (60, 76), 800.0),
+    "m3": ("m1", (8, 10), 100.0),
+    "m3_pro": ("m1", (14, 18), 150.0),
+    "m3_ultra": ("m1", (60, 80), 819.0),
+}
+
+
 def device_work_profile_for_chip(
     chip: str,
     *,
     target_cb_ms: float = DEFAULT_TARGET_CB_MS,
+    gpu_cores: int | None = None,
 ) -> DeviceWorkProfile:
-    """Resolve a calibrated ``DeviceWorkProfile`` for an Apple Silicon chip name."""
-    norm = str(chip or "").strip().lower().replace("apple ", "").replace("-", "_").replace(" ", "_")
-    base = _KNOWN_CHIP_PROFILES.get(norm)
-    if base is None:
-        # Substring matching for full brand strings like "Apple M5 Max".
-        for key in sorted(_KNOWN_CHIP_PROFILES.keys(), key=len, reverse=True):
-            if key in norm:
-                base = _KNOWN_CHIP_PROFILES[key]
-                break
-    if base is None:
-        # Conservative safe fallback for unrecognized hardware.
-        base = _KNOWN_CHIP_PROFILES["m1"]
+    """Resolve the chip identity separately from its tested work budget."""
+    name = re.sub(r"[\s_-]+", " ", str(chip or "").lower())
+    match = re.search(r"\bm[1-5](?: (?:max|pro|ultra))?\b", name)
+    key = match[0].replace(" ", "_") if match else "m1"
+    if key in _UNTUNED_CHIPS:
+        budget, options, bandwidth = _UNTUNED_CHIPS[key]
+        if gpu_cores is None and (cores := re.search(r"\((\d{1,2}) core(?: gpu)?\)", name)):
+            gpu_cores = int(cores[1])
+        base = device_work_profile_for_chip(budget, target_cb_ms=target_cb_ms)
+        return replace(
+            base,
+            chip_name="Apple " + key.replace("_", " ").title(),
+            chip_tier=ChipTier.M3_M4 if key.startswith("m3") else ChipTier.M1_M2,
+            gpu_cores=gpu_cores if gpu_cores in options else options[-1],
+            memory_bandwidth_gbps=bandwidth,
+            die_count=2 if key.endswith("_ultra") else 1,
+            budget_profile=budget,
+        )
+    base = _KNOWN_CHIP_PROFILES.get(key) or _KNOWN_CHIP_PROFILES[key.split("_")[0]]
     if abs(float(target_cb_ms) - base.target_cb_ms) < 1e-9:
         return base
-    return DeviceWorkProfile(
-        chip_name=base.chip_name,
-        chip_tier=base.chip_tier,
-        gpu_cores=base.gpu_cores,
-        memory_bandwidth_gbps=base.memory_bandwidth_gbps,
-        die_count=base.die_count,
-        target_cb_ms=float(target_cb_ms),
-        max_work_units_per_cb=0,  # Recompute scaled by target_cb_ms
-        max_prefill_chunk_tokens=base.max_prefill_chunk_tokens,
-        min_prefill_chunk_tokens=base.min_prefill_chunk_tokens,
-        max_decode_rows_per_cb=base.max_decode_rows_per_cb,
-        min_target_threadgroups=base.min_target_threadgroups,
-    )
+    return replace(base, target_cb_ms=float(target_cb_ms), max_work_units_per_cb=0)
+
+
+@lru_cache(maxsize=1)
+def _host_gpu_cores() -> int | None:
+    """Distinguish binned GPUs without loading MLX or creating a Metal device."""
+    from ..hardware import _run_text
+
+    registry = _run_text("/usr/sbin/ioreg", "-rc", "AGXAccelerator", "-d", "1", timeout=1.0)
+    match = re.search(r'"gpu-core-count"\s*=\s*(\d+)', registry)
+    return int(match[1]) if match else None
 
 
 def _sysctl_string(name: bytes) -> str:
@@ -393,9 +420,12 @@ def _sysctl_string(name: bytes) -> str:
 def detect_device_work_profile(*, target_cb_ms: float = DEFAULT_TARGET_CB_MS) -> DeviceWorkProfile:
     """Detect the host Apple Silicon chip via PATH-immune ``sysctlbyname``."""
     brand = _sysctl_string(b"machdep.cpu.brand_string")
-    if brand:
-        return device_work_profile_for_chip(brand, target_cb_ms=target_cb_ms)
-    return device_work_profile_for_chip("m1", target_cb_ms=target_cb_ms)
+    profile = device_work_profile_for_chip(brand, target_cb_ms=target_cb_ms)
+    if profile.budget_profile and sys.platform == "darwin":
+        return device_work_profile_for_chip(
+            brand, target_cb_ms=target_cb_ms, gpu_cores=_host_gpu_cores()
+        )
+    return profile
 
 
 # ----------------------------------------- Per-slot RoundContext (Zero env var)

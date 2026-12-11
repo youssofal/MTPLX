@@ -545,6 +545,49 @@ def test_device_scaled_cb_work_caps_monotonic_across_m1_m4_m5_ultra():
     assert m5_max.effective_decode_row_cap(max_context_tokens=65_536) == 64
 
 
+@pytest.mark.parametrize(
+    "chip, cores, bandwidth, prior",
+    [
+        ("Apple M1 Ultra", 64, 800, "m1"),
+        ("Apple M2 Pro", 19, 200, "m2"),
+        ("Apple M2 Ultra", 76, 800, "m2"),
+        ("Apple M3", 10, 100, "m1"),
+        ("Apple M3 Pro", 18, 150, "m1"),
+        ("Apple M3 Ultra", 80, 819, "m1"),
+    ],
+)
+def test_unqualified_device_identity_keeps_prior_work_limits(chip, cores, bandwidth, prior):
+    for ms in (8, 16):
+        p = device_work_profile_for_chip(chip, target_cb_ms=ms)
+        old = device_work_profile_for_chip(prior, target_cb_ms=ms)
+        assert p.chip_name == chip
+        assert p.chip_tier == (ChipTier.M3_M4 if "M3" in chip else ChipTier.M1_M2)
+        assert (p.gpu_cores, p.memory_bandwidth_gbps) == (cores, bandwidth)
+        assert p.die_count == (2 if "Ultra" in chip else 1)
+        assert p.to_dict()["budget_profile"] == prior
+        assert p.max_work_units_per_cb == old.max_work_units_per_cb
+        assert p.max_prefill_chunk_tokens == old.max_prefill_chunk_tokens
+        for ctx in (0, 32_768, 65_536):
+            assert p.effective_decode_row_cap(max_context_tokens=ctx) == old.effective_decode_row_cap(
+                max_context_tokens=ctx
+            )
+
+
+def test_detect_m2_ultra_reports_physical_variant(monkeypatch):
+    from mtplx.batching import v3_scheduler
+
+    expected = device_work_profile_for_chip("Apple M2 Ultra")
+    for variant in ("m2_ultra", "M2-Ultra", "Apple  M2  Ultra", "Apple M2 Ultra (76-core)"):
+        assert device_work_profile_for_chip(variant) == expected
+    assert device_work_profile_for_chip("Apple M2 Ultra (60-core)").gpu_cores == 60
+    assert device_work_profile_for_chip("Apple M30 Ultra") == device_work_profile_for_chip("m1")
+    monkeypatch.setattr(v3_scheduler, "_sysctl_string", lambda _: "Apple M2 Ultra")
+    monkeypatch.setattr(v3_scheduler.sys, "platform", "darwin")
+    monkeypatch.setattr(v3_scheduler, "_host_gpu_cores", lambda: 60)
+    actual = v3_scheduler.detect_device_work_profile().to_dict()
+    assert (actual["chip_name"], actual["gpu_cores"]) == ("Apple M2 Ultra", 60)
+
+
 # ------------------------------------------- 5. Non-HOL Preemption & Sub-Second TTFT
 
 
