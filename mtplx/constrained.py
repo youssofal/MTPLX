@@ -8,10 +8,12 @@ each step's row; an MTP verify window masks each of its rows at that row's own
 grammar position (``mask_window_logits``), so both lanes commit every token
 from the same masked law.
 
-llguidance is an optional dependency: requests that do not use
-``response_format`` never touch it, and requests that do get a clear 400 when
-it is missing instead of silent non-enforcement (which is what shipped before
-this module existed).
+llguidance is installed as a core dependency so structured output works out of
+the box across pip, Homebrew, and the Mac app. If an environment installs
+without dependencies or carries an incompatible build, requests that do not use
+``response_format`` never touch it, and requests that do get a clear 400
+instead of silent non-enforcement (which is what shipped before this module
+existed).
 
 The mask must hit the logits row before any shaping (temperature, top-p/k,
 penalties) so that both the greedy argmax branch and the sampled branch of
@@ -37,7 +39,7 @@ from typing import Any
 
 _log = logging.getLogger(__name__)
 
-# The floor the [server] extra declares in pyproject.toml (raised for #547).
+# The floor declared in pyproject.toml (raised for #547).
 LLGUIDANCE_REQUIREMENT = "llguidance>=1.8"
 _LLGUIDANCE_MIN_RELEASE = (1, 8)
 
@@ -95,8 +97,8 @@ try:  # pragma: no cover - exercised via LLGUIDANCE_AVAILABLE branches
     LLGUIDANCE_AVAILABLE = True
     LLGUIDANCE_UNAVAILABLE_REASON: str | None = None
 except Exception as _llg_import_error:  # pragma: no cover
-    # llguidance is optional: no failure to load it may stop the server from
-    # starting. Every failure is kept as the reason the refusals and
+    # Keep startup resilient: no failure to load llguidance may stop the server
+    # from starting. Every failure is kept as the reason the refusals and
     # `mtplx doctor` report.
     _llg = None
     _llg_hf = None
@@ -111,7 +113,7 @@ except Exception as _llg_import_error:  # pragma: no cover
 def llguidance_unavailable_message(feature: str) -> str:
     """The refusal text for a feature that needs llguidance when it cannot load."""
     return (
-        f"{feature} cannot be enforced without the optional llguidance "
+        f"{feature} cannot be enforced without the llguidance "
         f"dependency ({LLGUIDANCE_REQUIREMENT}): {LLGUIDANCE_UNAVAILABLE_REASON}. "
         f"Install it with: {llguidance_install_command()}"
     )

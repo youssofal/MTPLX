@@ -628,11 +628,12 @@ wheels = [
 
 [[package]]
 name = "mtplx"
-version = "2.13.3"
+version = "3.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
     { name = "huggingface-hub" },
+    { name = "llguidance" },
     { name = "mlx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'" },
     { name = "mlx-lm", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'" },
     { name = "nanobind", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'" },
@@ -665,10 +666,11 @@ requires-dist = [
     { name = "fastapi", specifier = ">=0.136" },
     { name = "fastapi", marker = "extra == 'server'", specifier = ">=0.136" },
     { name = "huggingface-hub", specifier = ">=0.36" },
+    { name = "llguidance", specifier = ">=1.8" },
     { name = "llguidance", marker = "extra == 'server'", specifier = ">=1.8" },
     { name = "mlx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = "==0.32.2" },
     { name = "mlx-lm", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = ">=0.31,<0.32" },
-    { name = "nanobind", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = ">=2" },
+    { name = "nanobind", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = ">=2,<3" },
     { name = "numpy", specifier = ">=2" },
     { name = "pillow", specifier = ">=13,<14" },
     { name = "pydantic", specifier = ">=2" },

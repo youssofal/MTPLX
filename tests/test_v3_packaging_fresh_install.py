@@ -61,10 +61,28 @@ def test_pyproject_v3_metadata_and_package_data():
     assert any(r.startswith("nanobind>=2,<3") for r in deps), (
         "nanobind must be capped below 3.x so fresh installs do not resolve ABI-breaking nanobind 3.x"
     )
+    assert any(r.startswith("llguidance>=1.8") for r in deps), (
+        "llguidance>=1.8 must be a core dependency so Homebrew upgrades and plain pip installs "
+        "do not drop structured output (json_schema) support"
+    )
 
     # Law 4: no competitor optional-dependency groups remain in pyproject.toml.
     opt_deps = data["project"].get("optional-dependencies", {})
     assert "competitors" not in opt_deps
+    assert any(r.startswith("llguidance>=1.8") for r in opt_deps.get("server", []))
+
+    lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
+    (editable,) = [
+        pkg
+        for pkg in lock["package"]
+        if pkg["name"] == "mtplx" and pkg.get("source") == {"editable": "."}
+    ]
+    core_llg = [
+        req
+        for req in editable["metadata"]["requires-dist"]
+        if req["name"] == "llguidance" and "marker" not in req
+    ]
+    assert core_llg == [{"name": "llguidance", "specifier": ">=1.8"}]
 
     find_inc = data["tool"]["setuptools"]["packages"]["find"]["include"]
     assert "mtplx*" in find_inc

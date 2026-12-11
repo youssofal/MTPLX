@@ -19,6 +19,13 @@ authors = [{name = "Youssof Altoukhi", email = "business@youssofal.com"}]
 dependencies = [
   "fastapi>=0.136",
   "huggingface-hub>=0.36",
+  # Structured output (json_schema, json_object, strict tool calls) is a core
+  # serving feature across the Mac app, Homebrew, and pip installs. Keeping
+  # llguidance only in [server] caused `brew upgrade mtplx` and plain
+  # `pip install mtplx` to drop it and fail json_schema requests with 400.
+  # PyPI publishes prebuilt cp39-abi3-macosx_11_0_arm64 (and cp314t) wheels
+  # covering Python 3.11 through 3.14, so installs never compile Rust.
+  "llguidance>=1.8",
   # Vision is advertised on the base install (app attachments, image_url on
   # the server) and mtplx.vision.processing imports PIL at module load, so
   # Pillow must be a base dependency, not a [server] extra (#103).
