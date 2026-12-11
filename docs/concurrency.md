@@ -14,7 +14,7 @@ random-number state, stop state, and logical KV ownership.
 
 | Value | Behavior |
 |---|---|
-| `serial` | The default. Run each request on the backend's normal generation route; one at a time, except on a backend with a stream route (Inkling 2 Mini), where requests that arrive together share rounds and a lone request runs exactly the solo route |
+| `serial` | The default. Requests normally run one at a time. Qwen4 can batch compatible requests automatically and Inkling 2 Mini can share rounds across streams. |
 | `cooperative` | Interleave independently owned request work where the backend supports it |
 | `ar_batch` | Batch target-only autoregressive decode on a compatible backend |
 | `mtp_batch` | Batch native-MTP decode using a model-specific installed MTP lane |
@@ -82,6 +82,32 @@ Scheduler and kernel routes are construction-time settings. Stop and restart
 the server after changing them. A CLI value overrides the saved value for that
 launch. Other required flags depend on the selected backend; use its linked
 implementation guide instead of copying geometry from another model.
+
+## Qwen4-35B-A3B
+
+Send requests from separate conversations to the same server. A lone request
+can use the block drafter. When compatible text requests overlap, the V3
+scheduler can share decode work using the model's own MTP head. A request
+that began alone can continue on its original route as others join.
+
+An image, constrained output, an active thinking budget or a sampling
+adjustment such as a nonzero `min_p` can require the solo route. Explicit
+defaults such as `min_p: 0`, `repetition_penalty: 1` and an empty
+`logit_bias` leave the sampler unchanged.
+
+The request limit is a ceiling. Memory also limits how many requests can
+run together. With no output limit, each request reserves space for the
+remaining context window. If short requests queue, choose a smaller
+**Context window** in the app or set `--context-window` at launch when the
+workload permits. Keep the larger window if you need long conversations.
+Setting a request's `max_tokens` instead can cut an answer short.
+
+During generation, check `scheduler.v3_scheduler.active` and `waiting`
+on `/health`. Compare `stats.batch_histogram` under the same object before
+and after a test. An increase at width four means four requests shared
+decode work. For end-to-end aggregate throughput, divide the sum of
+completion tokens by the time from the first submission to the last
+completion, including any time in the queue.
 
 ## Backend implementations
 

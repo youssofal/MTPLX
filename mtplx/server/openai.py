@@ -25379,6 +25379,8 @@ def _mtplx_scheduler_state(state: "ServerState") -> dict[str, Any]:
     streams_payload: dict[str, Any] | None = None
     stream_hub = getattr(state, "inkling_streams", None)
     policy_label = "serial_b1_exact" if b1_exact_serial else _scheduler_policy_label(config)
+    v3 = _v3_scheduler_health_snapshot(state)
+    v3_scheduler = getattr(getattr(state, "v3_scheduler", None), "scheduler", None)
     if stream_hub is not None:
         # The stream route: every request a stream, one round for all the open ones.
         try:
@@ -25401,12 +25403,22 @@ def _mtplx_scheduler_state(state: "ServerState") -> dict[str, Any]:
             "on": False,
             "reason": getattr(state, "inkling_streams_off_reason", None),
         }
+    elif (
+        config.mode != SchedulerMode.HYPER
+        and v3
+        and (v3.get("decode_ready") or 0) > 1
+        and getattr(getattr(v3_scheduler, "hooks", None), "qwen4_coordinator", None) is not None
+    ):
+        # The Qwen4 gate runs before the configured scheduler. Count live decode
+        # slots here: HTTP requests can be queued and peak widths are historical.
+        active_lane = policy_label = "v3_continuous_batch"
+        mtp_disabled_reason = None if mtp_available else "generation_mode_ar"
     return {
         "config": config.to_dict(),
         "mode": config.mode.value,
         "preset": config.preset.value,
         "streams": streams_payload,
-        "v3_scheduler": _v3_scheduler_health_snapshot(state),
+        "v3_scheduler": v3,
         "scheduler_policy": (
             "native_ragged_cohort"
             if stream_hub is None and getattr(mtp_batch_lane, "native_programs", ())
@@ -35998,6 +36010,8 @@ class _Qwen4BatchedExecutionDriver:
 
         del context
         sid = int(slot.slot_id)
+        # A zero count distinguishes a target-only Qwen4 turn from other V3 drivers.
+        slot.metadata.setdefault("qwen4_drafted_tokens", 0)
         if "_mtp_window_tokens" not in slot_state.extra:
             slot_state.extra["_mtp_window_tokens"] = self._resolve_mtp_window_tokens(
                 int(slot.prompt_len)
@@ -36733,6 +36747,8 @@ class _Qwen4BatchedExecutionDriver:
         keeps: list[int] = []
         eff_accepts: list[int] = []
         for b, (st, slot) in enumerate(zip(slot_states, microbatch.slots)):
+            # K is the verified proposal count for this slot, including unused suffixes.
+            slot.metadata["qwen4_drafted_tokens"] = slot.metadata.get("qwen4_drafted_tokens", 0) + K
             stop_ids = st.extra.get("stop_token_ids") or set()
             remaining = max(1, int(slot.max_tokens) - int(slot.tokens_generated))
             n_acc = n_acc_raw[b]
@@ -47186,6 +47202,11 @@ def _run_v3_scheduler_generation_dispatched(
         "server_seed": int(generation_seed),
         **v3_slot_stats,
     }
+    if "qwen4_drafted_tokens" in slot.metadata:
+        drafted = slot.metadata["qwen4_drafted_tokens"]
+        raw_stats["drafted_tokens"] = drafted
+        raw_stats["rejected_drafts"] = drafted - raw_stats["accepted_drafts"]
+        raw_stats["executed_speculation_mode"] = "mtp" if drafted else "off"
     if energy_delta_j is not None:
         raw_stats["energy_joules"] = energy_delta_j
     stats = _repair_streamed_generation_stats(
@@ -47251,6 +47272,9 @@ def _enter_v3_scheduler_adapter(
 ) -> tuple[bool, _Qwen4ConcurrencyGate | None]:
     """Decide V3 scheduler routing for a live request, protecting solo ``B=1`` Qwen4 fast path."""
 
+    # Hyper admission happens in the serial dispatch tail, after this decision.
+    if getattr(state, "hyper_gate", None) is not None:
+        return False, None
     if _use_v3_scheduler_adapter(state, kwargs):
         return True, None
     adapter = getattr(state, "v3_scheduler", None)

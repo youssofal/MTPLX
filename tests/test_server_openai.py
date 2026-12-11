@@ -596,6 +596,82 @@ def test_native_preflight_failure_keeps_startup_on_the_serial_path(monkeypatch):
     assert state.native_cohort_install_fallback.endswith("native cache check failed")
 
 
+@pytest.mark.parametrize("mode", ["serial", "ar_batch"])
+def test_qwen4_health_follows_live_decode_slots(mode):
+    state = _fake_state()
+    state.args.scheduler_mode = mode
+    state.foreground_count = lambda: 4
+    snapshot = {"active": 4, "decode_ready": 4, "stats": {"peak_active_lanes": 4}}
+    hooks = SimpleNamespace(qwen4_coordinator=object())
+    state.v3_scheduler = SimpleNamespace(
+        scheduler=SimpleNamespace(hooks=hooks), health_snapshot=lambda: snapshot
+    )
+    live = openai._mtplx_scheduler_state(state)
+    assert live["mode"] == mode
+    assert live["active_lane"] == live["scheduler_policy"] == "v3_continuous_batch"
+    assert live["mtp_disabled_reason"] is None
+
+    # Leave the foreground count and historical peak at four.
+    for ready in (1, 0):
+        snapshot.update(active=ready, decode_ready=ready, waiting=4 - ready)
+        assert openai._mtplx_scheduler_state(state)["active_lane"] != "v3_continuous_batch"
+    snapshot.update(active=4, decode_ready=4, waiting=0)
+    hooks.qwen4_coordinator = None
+    assert openai._mtplx_scheduler_state(state)["active_lane"] != "v3_continuous_batch"
+
+
+def test_hyper_singleton_precedes_qwen4_peer_detection():
+    from mtplx.batching.v3_scheduler import V3SchedulerConfig, V3ServerSchedulerAdapter
+    from mtplx.server.hyper import HyperAdmissionGate
+
+    state = _fake_state()
+    state.args.scheduler_mode = "hyper"
+    state.hyper_gate = HyperAdmissionGate()
+    hooks = openai._ServerV3SchedulerHooks(state)
+    gate = hooks.qwen4_concurrency_gate = openai._Qwen4ConcurrencyGate()
+    state.v3_scheduler = V3ServerSchedulerAdapter(
+        config=V3SchedulerConfig(max_lanes=4), hooks=hooks
+    )
+    gate.enter_solo()
+    try:
+        assert openai._enter_v3_scheduler_adapter(state, {}) == (False, None)
+        assert gate.active_v3 == 0
+    finally:
+        gate.leave_solo()
+        state.v3_scheduler.shutdown()
+
+
+@pytest.mark.parametrize("drafted,accepted,executed", [(0, 0, "off"), (5, 3, "mtp")])
+def test_qwen4_slot_receipt_does_not_reuse_prior_solo_drafter(
+    monkeypatch, drafted, accepted, executed
+):
+    from mtplx.engine.contracts import EnergySource
+
+    state = _fake_state()
+    state.args.speculation = "block-drafter"
+    state._last_block_draft_width_counts = {"8": 129, "4": 321}
+    done = Future()
+    done.set_result(SimpleNamespace(
+        emitted_tokens=[65, 66, 67, 68, 69], decode_rounds_run=2, accepted_draft_tokens=accepted,
+        metadata={"qwen4_drafted_tokens": drafted},
+    ))
+    state.v3_scheduler = SimpleNamespace(
+        model_scheduler=SimpleNamespace(submit_foreground=lambda: None),
+        submit_request=lambda spec: done,
+    )
+    monkeypatch.setattr(openai, "detect_energy_telemetry", lambda: (EnergySource.UNAVAILABLE, None))
+    monkeypatch.setattr(openai, "_capture_request_telemetry_baseline", lambda *a, **kw: None)
+    monkeypatch.setattr(openai, "_record_request_metrics", lambda *_: False)
+    stats = openai._run_v3_scheduler_generation_dispatched(
+        state, [1, 2], response_id="v3", kwargs={"generation_mode": "mtp"}
+    )["stats"]
+    assert stats["drafted_tokens"] == drafted
+    assert stats["accepted_drafts"] == accepted
+    assert stats["rejected_drafts"] == drafted - accepted
+    assert stats["smode_runtime"]["speculation_active"] == executed
+    assert "last_verify_width_counts" not in stats["runtime_receipt"]["smode_runtime"]
+
+
 def test_mtp_batch_scheduler_health_reports_real_width_and_acceptance():
     state = _mtp_batch_dispatch_state()
     state.mtp_batch_lane.numerics_profile = "balanced"
