@@ -649,3 +649,11 @@ def give_back_prompt_ngram_index(index: "NgramIndex", prompt: tuple) -> None:
     with _PROMPT_INDEX_LOCK:
         _PROMPT_INDEXES.append(((index.ng_min, index.ng_max), prompt, index))
         del _PROMPT_INDEXES[:-_PROMPT_INDEX_KEEP]
+
+
+def clear_prompt_ngram_indexes() -> int:
+    """Drop retained prompt n-gram indexes to reclaim host RAM (#546)."""
+    with _PROMPT_INDEX_LOCK:
+        cleared = len(_PROMPT_INDEXES)
+        _PROMPT_INDEXES.clear()
+        return cleared

@@ -2481,6 +2481,13 @@ def qsa_indexer_prefill_topk_metal(
         )
     if mode == "blocks" and topk_kernel is None and _SIMD_TOPK_STATE["passed"] is False:
         _SIMD_TOPK_STATS["simd_fallbacks"] += 1
+    from mtplx.kernels.hc_prefill import device_threadgroup_cap
+
+    tg_cap = int(device_threadgroup_cap())
+    if width > tg_cap:
+        raise ValueError(
+            f"selector width {width} exceeds device threadgroup cap {tg_cap}"
+        )
     kernel = _prefill_topk_kernel(
         mode,
         topk,

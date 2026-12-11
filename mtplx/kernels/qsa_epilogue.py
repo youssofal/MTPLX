@@ -68,6 +68,7 @@ def _source(chunk_heads: Sequence[int]) -> str:
         start = end
     return (
         """
+    const uint ROWS = uint(gate_shape[1]);
     const uint element = thread_position_in_grid.x;
     if (element >= ROWS * HEADS * DIM) return;
     const uint row = element / (HEADS * DIM);
@@ -91,16 +92,15 @@ def _source(chunk_heads: Sequence[int]) -> str:
 
 
 @lru_cache(maxsize=64)
-def _kernel(chunk_heads: tuple[int, ...], rows: int, heads: int, dim: int, dtype):
+def _kernel(chunk_heads: tuple[int, ...], heads: int, dim: int, dtype):
     tag = "bf16" if dtype == mx.bfloat16 else "f16"
     plan = "_".join(str(h) for h in chunk_heads)
     header = _HEADER + (
-        f"constant constexpr uint ROWS = {rows}u;\n"
         f"constant constexpr uint HEADS = {heads}u;\n"
         f"constant constexpr uint DIM = {dim}u;\n"
     )
     return mx.fast.metal_kernel(
-        name=f"mtplx_qsa_epilogue_r{rows}_h{heads}_d{dim}_c{plan}_{tag}",
+        name=f"mtplx_qsa_epilogue_h{heads}_d{dim}_c{plan}_{tag}",
         input_names=["gate", "table"] + [f"c{i}" for i in range(len(chunk_heads))],
         output_names=["out"],
         header=header,
@@ -160,7 +160,7 @@ def gated_output(chunks: Sequence[mx.array], gate: mx.array, table: Optional[mx.
     rows, heads, dim = int(gate.shape[1]), int(gate.shape[2]), int(gate.shape[3])
     dtype = gate.dtype
     plan = tuple(int(chunk.shape[1]) for chunk in chunks)
-    kernel = _kernel(plan, rows, heads, dim, dtype)
+    kernel = _kernel(plan, heads, dim, dtype)
     total = rows * heads * dim
     (out,) = kernel(
         inputs=[gate, gate_table(dtype) if table is None else table, *[mx.contiguous(chunk) for chunk in chunks]],

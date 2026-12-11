@@ -1,0 +1,229 @@
+"""Regression tests for Issue #546 (host memory growth and cache reclamation)."""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from types import SimpleNamespace
+import weakref
+
+import mlx.core as mx
+import pytest
+
+import mtplx.a3b_compiled_target_prefix as a3b_tp
+import mtplx.chat_encode_cache as chat_cache
+import mtplx.context_copy as context_copy
+import mtplx.generation as gen
+import mtplx.graphbank as graphbank
+import mtplx.qwen4_draft_program as q4_draft
+import mtplx.qwen4_mtp_advance as q4_adv
+import mtplx.qwen4_round_program as q4_round
+from mtplx.kernels import launch_cuts, qsa_epilogue, qsa_indexer_select
+
+
+def test_qsa_epilogue_compiles_once_across_many_row_counts(monkeypatch):
+    qsa_epilogue._kernel.cache_clear()
+    compiled_names: list[str] = []
+    real_mk = mx.fast.metal_kernel
+
+    def spy_mk(*args, **kwargs):
+        compiled_names.append(str(kwargs.get("name") or (args[0] if args else "")))
+        return real_mk(*args, **kwargs)
+
+    monkeypatch.setattr(mx.fast, "metal_kernel", spy_mk)
+    heads, dim = 4, 64
+    table = qsa_epilogue.plain_table(mx.bfloat16)
+
+    for rows in (1, 2, 3, 4, 7, 13, 17, 31):
+        mx.random.seed(100 + rows)
+        chunk = mx.random.normal((1, heads, rows, dim)).astype(mx.bfloat16)
+        gate = mx.random.normal((1, rows, heads, dim)).astype(mx.bfloat16)
+        got = qsa_epilogue.gated_output([chunk], gate, table=table)
+        want = chunk.transpose(0, 2, 1, 3).reshape(1, rows, -1) * mx.sigmoid(
+            gate.reshape(1, rows, -1)
+        )
+        mx.eval(got, want)
+        assert launch_cuts.bits_equal(want, got)
+
+    assert len(compiled_names) == 1
+    assert "_r" not in compiled_names[0]
+
+
+@pytest.mark.parametrize("single_pass_reg", ["1", "0"])
+@pytest.mark.parametrize("mode", ["blocks", "dense_mask"])
+def test_qsa_indexer_select_compiles_once_across_varying_lengths(
+    monkeypatch, single_pass_reg, mode
+):
+    monkeypatch.setenv(qsa_indexer_select.ENV_SINGLE_PASS, single_pass_reg)
+    qsa_indexer_select._selector_kernel.cache_clear()
+    qsa_indexer_select._reg_selector_kernel.cache_clear()
+
+    compiled_names: list[str] = []
+    real_mk = mx.fast.metal_kernel
+
+    def spy_mk(*args, **kwargs):
+        compiled_names.append(str(kwargs.get("name") or (args[0] if args else "")))
+        return real_mk(*args, **kwargs)
+
+    monkeypatch.setattr(mx.fast, "metal_kernel", spy_mk)
+    heads, head_dim, ratio, topk = 4, 64, 4, 8
+
+    for blocks in (16, 32, 48, 64, 96, 128):
+        total = blocks * ratio
+        mx.random.seed(200 + blocks)
+        q = mx.random.normal((1, 2, heads, head_dim)).astype(mx.float32)
+        pooled = mx.random.normal((1, blocks, head_dim)).astype(mx.float32)
+        out = qsa_indexer_select.qsa_indexer_select_metal(
+            q,
+            pooled,
+            pos_start=total - 2,
+            total_tokens=total,
+            block_topk=topk,
+            compress_ratio=ratio,
+            logical_blocks=blocks,
+            output_total_tokens=total if mode == "dense_mask" else None,
+            mode=mode,
+        )
+        if mode == "dense_mask":
+            mx.eval(out)
+            assert out.shape == (1, 1, 2, total)
+        else:
+            ids, valid, scores = out
+            mx.eval(ids, valid, scores)
+            assert ids.shape == (2, topk)
+            assert bool(mx.all(valid).item())
+
+    assert len(compiled_names) == 1
+    assert "_nrt_" in compiled_names[0]
+    if mode == "dense_mask":
+        assert "_trt_" in compiled_names[0]
+
+
+def test_shared_verify_steps_lru_cap_and_clear(monkeypatch):
+    saved = OrderedDict(graphbank._SHARED_VERIFY_STEPS)
+    try:
+        graphbank._SHARED_VERIFY_STEPS.clear()
+        monkeypatch.setenv("MTPLX_COMPILED_VERIFY_MAX_PROGRAMS", "2")
+
+        class _DummyRuntime:
+            pass
+
+        rt = _DummyRuntime()
+        bank = graphbank.CompiledVerifyBank(rt, max_verify_len=4)
+        monkeypatch.setattr(
+            bank,
+            "_make_verify_step",
+            lambda length, *a, **kw: (lambda x: x + length),
+        )
+        monkeypatch.setattr(
+            bank,
+            "_traced_graph_identity",
+            lambda key: key,
+        )
+
+        # Populate 3 distinct keys -> LRU cap of 2 evicts the first.
+        k1 = (1, "v1", 0, False, None, (), None, False)
+        k2 = (2, "v1", 0, False, None, (), None, False)
+        k3 = (3, "v1", 0, False, None, (), None, False)
+        bank._shared_or_new_verify_step(k1, 1, "v1")
+        bank._shared_or_new_verify_step(k2, 2, "v1")
+        assert len(graphbank._SHARED_VERIFY_STEPS) == 2
+        # Touch k1 so k2 becomes least-recently-used.
+        bank._shared_or_new_verify_step(k1, 1, "v1")
+        bank._shared_or_new_verify_step(k3, 3, "v1")
+        assert len(graphbank._SHARED_VERIFY_STEPS) == 2
+        keys = [k[1] for k in graphbank._SHARED_VERIFY_STEPS.keys()]
+        assert keys == [1, 3]
+        assert bank.stats["shared_programs_retired"] >= 1
+
+        dropped = graphbank.clear_shared_verify_steps(rt)
+        assert dropped == 2
+        assert len(graphbank._SHARED_VERIFY_STEPS) == 0
+    finally:
+        graphbank._SHARED_VERIFY_STEPS.clear()
+        graphbank._SHARED_VERIFY_STEPS.update(saved)
+
+
+def test_reclaim_host_caches_clears_all_process_and_runtime_caches():
+    saved_verify = OrderedDict(graphbank._SHARED_VERIFY_STEPS)
+    saved_a3b = dict(a3b_tp._SHARED_M2_STEPS)
+    saved_rot = dict(gen._ROT_K5V4_UNPACK_CACHE)
+    try:
+        class _FakeSidecar:
+            def __init__(self):
+                self._hot = {1: b"row1", 2: b"row2"}
+
+            def clear_hot_cache(self) -> int:
+                n = len(self._hot)
+                self._hot.clear()
+                return n
+
+        class _FakeModel:
+            def __init__(self):
+                self.sidecar = _FakeSidecar()
+                self._decode_run_fns = {("k",): lambda x: x}
+                self._staged_cleared = False
+
+            def clear_host_caches(self) -> dict[str, int]:
+                n_fns = len(self._decode_run_fns)
+                self._decode_run_fns.clear()
+                self._staged_cleared = True
+                return {
+                    "decode_run_fns": n_fns,
+                    "staged_ple": 1,
+                    "ple_hot_rows": self.sidecar.clear_hot_cache(),
+                }
+
+        class _FakeSite:
+            def release_idle_temporaries(self) -> int:
+                return 4096
+
+        class _FakeRuntime:
+            def __init__(self):
+                self.model = _FakeModel()
+                self._mtplx_qwen4_draft_programs = {("d",): object()}
+                self._mtplx_qwen4_mtp_advance_program = object()
+                self._mtplx_qwen4_round_programs = {("r",): object()}
+                self._mtplx_qwen4_round_ple_aux_compiled = OrderedDict({(1, 4): object()})
+                self._mtplx_qwen4_native_draft_site = _FakeSite()
+
+        rt = _FakeRuntime()
+        graphbank._SHARED_VERIFY_STEPS[(id(rt), "test")] = (object(), {}, weakref.ref(rt))
+        a3b_tp._SHARED_M2_STEPS[(id(rt), "test")] = (object(), {}, weakref.ref(rt))
+        chat_cache.GLOBAL_CHAT_ENCODE_CACHE.put("k_test", [1, 2, 3], {})
+        chat_cache.GLOBAL_CHAT_SEGMENT_MEMO.put("s_test", [4, 5])
+        idx = context_copy.NgramIndex(3, 4)
+        idx.sync((1, 2, 3, 4, 5))
+        context_copy.give_back_prompt_ngram_index(idx, (1, 2, 3, 4, 5))
+        gen._ROT_K5V4_UNPACK_CACHE[128] = (mx.zeros((1,)),) * 6
+
+        report = gen.reclaim_host_caches(rt)
+
+        assert report["shared_verify_steps"] >= 1
+        assert report["a3b_shared_steps"] >= 1
+        assert report["chat_encode_entries"] >= 1
+        assert report["chat_segment_entries"] >= 1
+        assert report["prompt_ngram_indexes"] >= 1
+        assert report["rot_k5v4_unpack_entries"] >= 1
+        assert report["model_decode_run_fns"] == 1
+        assert report["model_ple_hot_rows"] == 2
+        assert report["qwen4_draft_programs"] == 1
+        assert report["qwen4_mtp_advance_programs"] == 1
+        assert report["qwen4_round_caches"] == 2
+        assert report["released_temporary_bytes"] >= 4096
+
+        assert len(rt.model._decode_run_fns) == 0
+        assert len(rt.model.sidecar._hot) == 0
+        assert len(rt._mtplx_qwen4_draft_programs) == 0
+        assert rt._mtplx_qwen4_mtp_advance_program is None
+        assert len(rt._mtplx_qwen4_round_programs) == 0
+        assert len(rt._mtplx_qwen4_round_ple_aux_compiled) == 0
+        assert chat_cache.GLOBAL_CHAT_ENCODE_CACHE.stats()["entries"] == 0
+        assert chat_cache.GLOBAL_CHAT_SEGMENT_MEMO.stats()["entries"] == 0
+        assert len(gen._ROT_K5V4_UNPACK_CACHE) == 0
+    finally:
+        graphbank._SHARED_VERIFY_STEPS.clear()
+        graphbank._SHARED_VERIFY_STEPS.update(saved_verify)
+        a3b_tp._SHARED_M2_STEPS.clear()
+        a3b_tp._SHARED_M2_STEPS.update(saved_a3b)
+        gen._ROT_K5V4_UNPACK_CACHE.clear()
+        gen._ROT_K5V4_UNPACK_CACHE.update(saved_rot)

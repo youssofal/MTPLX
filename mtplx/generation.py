@@ -2747,6 +2747,61 @@ def _auto_prefill_available_headroom_bytes(effective_ram_bytes: int) -> int:
     return max(0, usable - active)
 
 
+def _prefill_watchdog_gpu_gen() -> int:
+    from .attention_split import _gpu_generation
+
+    return _gpu_generation()
+
+
+def _watchdog_prefill_enabled() -> bool:
+    raw = os.environ.get("MTPLX_PREFILL_SDPA_WATCHDOG_SPLIT")
+    if raw is not None and raw.strip().lower() in {"0", "false", "no", "off"}:
+        return False
+    return True
+
+
+def _watchdog_restored_suffix_limits(cached_tokens: int) -> tuple[int | None, int | None]:
+    """Return ``(fused_max_cap, chunk_width_cap)`` for restored-prefix suffix prefill on M1-M3 (#422).
+
+    On M4/M5+ (or when disabled via ``MTPLX_PREFILL_SDPA_WATCHDOG_SPLIT=0``),
+    returns ``(None, None)`` so the shipping fast path is untouched.
+    """
+    if not _watchdog_prefill_enabled():
+        return (None, None)
+    gen = _prefill_watchdog_gpu_gen()
+    cached = max(0, int(cached_tokens))
+    if 0 < gen <= 14:
+        if cached >= 98304:
+            return (32, 128)
+        if cached >= 65536:
+            return (32, 256)
+        if cached >= 32768:
+            return (64, 512)
+        return (None, None)
+    if gen == 15:
+        if cached >= 98304:
+            return (64, 512)
+        if cached >= 65536:
+            return (128, 1024)
+        return (None, None)
+    return (None, None)
+
+
+def _subdivide_prefill_spans(
+    spans: list[tuple[int, int]], max_width: int
+) -> list[tuple[int, int]]:
+    limit = max(1, int(max_width))
+    out: list[tuple[int, int]] = []
+    for start, end in spans:
+        pos = int(start)
+        stop = int(end)
+        while pos < stop:
+            nxt = min(stop, pos + limit)
+            out.append((pos, nxt))
+            pos = nxt
+    return out
+
+
 def _auto_default_prefill_chunk_size(context_tokens: int | None = None) -> int:
     """RAM-aware default prefill chunk width when ``MTPLX_PREFILL_CHUNK_SIZE`` is unset.
 
@@ -2754,7 +2809,21 @@ def _auto_default_prefill_chunk_size(context_tokens: int | None = None) -> int:
     and estimated KV (capped at 12 GiB, strict 4 GiB OOM floor) and no tight
     ``--memory-budget`` use 4,096 rows to halve MoE weight passes on long prompts;
     <= 36 GiB Macs strictly keep 2,048 rows to protect KV headroom and avoid swap.
+    On M1/M2 (and M3 at >= 64K context), caps auto-widening and steps chunk
+    widths down at long contexts so individual Metal command buffers stay below
+    macOS's interactive GPU watchdog timeout (#422).
     """
+    ctx = context_tokens
+    if ctx is None:
+        ctx = current_prefill_context_tokens(0)
+    ctx_int = max(0, int(ctx or 0))
+    gen = _prefill_watchdog_gpu_gen() if _watchdog_prefill_enabled() else 0
+    if 0 < gen <= 14:
+        if ctx_int >= 98304:
+            return 512
+        if ctx_int >= 65536:
+            return 1024
+        return _DEFAULT_PREFILL_CHUNK_ROWS
     effective_ram = _effective_prefill_ram_bytes()
     if effective_ram is None or effective_ram < _WIDE_AUTO_PREFILL_MIN_RAM_BYTES:
         return _DEFAULT_PREFILL_CHUNK_ROWS
@@ -2768,19 +2837,16 @@ def _auto_default_prefill_chunk_size(context_tokens: int | None = None) -> int:
         active = 0
     headroom = max(0, usable - active)
     min_headroom = int(wide_auto_prefill_min_headroom_bytes(usable, active))
-    ctx = context_tokens
-    if ctx is None:
-        ctx = current_prefill_context_tokens(0)
-    if ctx is not None and int(ctx) > 0:
+    if ctx_int > 0:
         kv_per_tok = (
             _env_int("MTPLX_DENSE_KV_BYTES_PER_TOKEN", 0)
             or _env_int("MTPLX_DENSE_KV_BYTES_PER_TOKEN_DERIVED", 0)
             or 40960
         )
-        headroom -= int(ctx) * int(kv_per_tok)
+        headroom -= ctx_int * int(kv_per_tok)
     if headroom < min_headroom:
-        return _DEFAULT_PREFILL_CHUNK_ROWS
-    if (
+        chunk_rows = _DEFAULT_PREFILL_CHUNK_ROWS
+    elif (
         headroom >= _DUAL_DIE_AUTO_PREFILL_MIN_HEADROOM_BYTES
         and not _env_truthy("MTPLX_FORCE_GPU_FAMILY_FALLBACK")
     ):
@@ -2789,6 +2855,7 @@ def _auto_default_prefill_chunk_size(context_tokens: int | None = None) -> int:
             is_dual_die_high_ram_host,
         )
 
+        chunk_rows = _WIDE_AUTO_PREFILL_CHUNK_ROWS
         if effective_ram >= DUAL_DIE_PREFILL_MIN_RAM_BYTES:
             try:
                 from .kernels.nax_q8_matmul import gpu_core_count
@@ -2802,9 +2869,17 @@ def _auto_default_prefill_chunk_size(context_tokens: int | None = None) -> int:
                     and cores >= 65
                     and headroom >= _DUAL_DIE_ULTRA_512G_MIN_HEADROOM_BYTES
                 ):
-                    return _DUAL_DIE_ULTRA_512G_PREFILL_CHUNK_ROWS
-                return _DUAL_DIE_AUTO_PREFILL_CHUNK_ROWS
-    return _WIDE_AUTO_PREFILL_CHUNK_ROWS
+                    chunk_rows = _DUAL_DIE_ULTRA_512G_PREFILL_CHUNK_ROWS
+                else:
+                    chunk_rows = _DUAL_DIE_AUTO_PREFILL_CHUNK_ROWS
+    else:
+        chunk_rows = _WIDE_AUTO_PREFILL_CHUNK_ROWS
+    if gen == 15:
+        if ctx_int >= 98304:
+            chunk_rows = min(chunk_rows, 1024)
+        elif ctx_int >= 65536:
+            chunk_rows = min(chunk_rows, _DEFAULT_PREFILL_CHUNK_ROWS)
+    return chunk_rows
 
 
 def _prefill_tail_coalesce_enabled() -> bool:
@@ -7574,7 +7649,17 @@ def _prefill_restored_prompt_suffix(
         cached_tokens=int(cached_tokens),
         length=max(0, len(suffix) - 1),
     )
+    watchdog_fused_cap, watchdog_chunk_cap = _watchdog_restored_suffix_limits(
+        int(cached_tokens)
+    )
+    if watchdog_fused_cap is not None and restored.cache:
+        # Settle lazy COW/slice copies on the restored prefix in their own Metal
+        # command buffer before running multi-layer suffix attention on M1-M3
+        # so the combined graph cannot trip macOS's interactive GPU watchdog (#422).
+        _eval_cache_roots(restored.cache)
     fused_max = _small_suffix_fused_max()
+    if watchdog_fused_cap is not None:
+        fused_max = min(fused_max, watchdog_fused_cap)
     if 0 < len(suffix) <= fused_max and not _suffix_edges:
         fused_array = mx.array([suffix])
         fused_embeddings = _suffix_chunk_embeddings(fused_array)
@@ -7676,6 +7761,8 @@ def _prefill_restored_prompt_suffix(
             tail_interval=_gdn_boundary_tail_interval(),
             mandatory_edges=_suffix_edges,
         )
+        if watchdog_chunk_cap is not None and spans:
+            spans = _subdivide_prefill_spans(spans, watchdog_chunk_cap)
     # PLE n-gram prefill lookahead (MTPLX_QWEN4_PLE_PREFILL_LOOKAHEAD, off by
     # default), wired to the warm loop exactly as to the cold one: chunk k+1's
     # 32,768 sidecar rows are hashed and page-warmed on a worker thread while
@@ -27196,4 +27283,104 @@ def generate_mtpk(
         finish_reason=finish_reason,
         first_token_logprobs=first_logprobs,
     )
+
+
+def reclaim_host_caches(runtime: Any | None = None) -> dict[str, int]:
+    """Reclaim process-wide and runtime-scoped host-side caches (#546).
+
+    Safe to call from ``/admin/cache/clear`` or between idle requests so
+    compiled verify/draft traces, prompt n-gram indexes, chat encode memos,
+    and PLE hot caches are dropped and allocator pages returned to macOS.
+    """
+    import gc
+
+    cleared: dict[str, int] = {}
+    from .graphbank import clear_shared_verify_steps
+
+    cleared["shared_verify_steps"] = int(clear_shared_verify_steps(runtime))
+    try:
+        from .a3b_compiled_target_prefix import clear_shared_steps as _clear_a3b_steps
+
+        cleared["a3b_shared_steps"] = int(_clear_a3b_steps(runtime))
+    except Exception:
+        cleared["a3b_shared_steps"] = 0
+    try:
+        from .chat_encode_cache import (
+            GLOBAL_CHAT_ENCODE_CACHE,
+            GLOBAL_CHAT_SEGMENT_MEMO,
+        )
+
+        cleared["chat_encode_entries"] = int(GLOBAL_CHAT_ENCODE_CACHE.clear())
+        cleared["chat_segment_entries"] = int(GLOBAL_CHAT_SEGMENT_MEMO.clear())
+    except Exception:
+        pass
+    try:
+        from .context_copy import clear_prompt_ngram_indexes
+
+        cleared["prompt_ngram_indexes"] = int(clear_prompt_ngram_indexes())
+    except Exception:
+        pass
+    cleared["rot_k5v4_unpack_entries"] = len(_ROT_K5V4_UNPACK_CACHE)
+    _ROT_K5V4_UNPACK_CACHE.clear()
+    released_temp_bytes = 0
+    if runtime is not None:
+        model = getattr(runtime, "model", None)
+        clear_model = getattr(model, "clear_host_caches", None)
+        if not callable(clear_model):
+            lm = getattr(model, "language_model", None)
+            inner = getattr(lm, "model", lm) if lm is not None else None
+            clear_model = getattr(inner, "clear_host_caches", None)
+        if callable(clear_model):
+            model_cleared = clear_model() or {}
+            for k, v in model_cleared.items():
+                cleared[f"model_{k}"] = int(v)
+        for mod_name, key_name in (
+            ("qwen4_draft_program", "qwen4_draft_programs"),
+            ("qwen4_mtp_advance", "qwen4_mtp_advance_programs"),
+            ("qwen4_round_program", "qwen4_round_caches"),
+        ):
+            try:
+                mod = __import__(f"mtplx.{mod_name}", fromlist=["clear_runtime_caches"])
+                cleared[key_name] = int(mod.clear_runtime_caches(runtime))
+            except Exception:
+                pass
+        for site_attr in (
+            "_mtplx_qwen4_native_draft_site",
+            "_mtplx_qwen4_native_mtp_advance_site",
+            "_mtplx_qwen4_native_round_site",
+            "_mtplx_native_draft_site",
+            "_mtplx_native_verify_site",
+        ):
+            site = getattr(runtime, site_attr, None)
+            release = getattr(site, "release_idle_temporaries", None)
+            if callable(release):
+                try:
+                    released_temp_bytes += max(0, int(release() or 0))
+                except Exception:
+                    pass
+    try:
+        from .engine import runtime as _engine_rt
+
+        released_temp_bytes += max(0, int(_engine_rt.release_idle_temporaries() or 0))
+    except Exception:
+        pass
+    cleared["released_temporary_bytes"] = int(released_temp_bytes)
+    try:
+        mx.clear_cache()
+    except Exception:
+        pass
+    cleared["gc_collected"] = int(gc.collect())
+    if sys.platform == "darwin":
+        try:
+            import ctypes
+
+            libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            fn = getattr(libc, "malloc_zone_pressure_relief", None)
+            if fn is not None:
+                fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+                fn.restype = ctypes.c_size_t
+                fn(None, 0)
+        except Exception:
+            pass
+    return cleared
 

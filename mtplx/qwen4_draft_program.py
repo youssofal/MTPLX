@@ -2320,7 +2320,7 @@ def for_request(
         return refuse("invalid_depth")
     cached = getattr(rt, "_mtplx_qwen4_draft_programs", None)
     if cached is None:
-        cached = {}
+        cached = OrderedDict()
         object.__setattr__(rt, "_mtplx_qwen4_draft_programs", cached)
     temp = 0.0 if draft_sampler is None else float(draft_sampler.temperature)
     top_k = 0 if draft_sampler is None else int(draft_sampler.top_k)
@@ -2337,9 +2337,29 @@ def for_request(
         if program._ineligible_reason:
             return refuse(program._ineligible_reason)
         cached[key] = program
+        if isinstance(cached, OrderedDict):
+            cached.move_to_end(key)
+            while len(cached) > 16:
+                cached.popitem(last=False)
+        elif len(cached) > 16:
+            cached.pop(next(iter(cached)), None)
+    elif isinstance(cached, OrderedDict):
+        cached.move_to_end(key)
     if why_not is not None:
         why_not["reason"] = "admitted"
     return program
+
+
+def clear_runtime_caches(rt: Any | None) -> int:
+    """Drop cached ``Qwen4DraftProgram`` instances attached to ``rt`` (#546)."""
+    if rt is None:
+        return 0
+    cached = getattr(rt, "_mtplx_qwen4_draft_programs", None)
+    if isinstance(cached, dict):
+        cleared = len(cached)
+        cached.clear()
+        return cleared
+    return 0
 
 
 __all__ = [

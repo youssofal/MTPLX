@@ -68,6 +68,26 @@ _SHARED_M3_STEPS: dict[
 ] = {}
 
 
+def clear_shared_steps(runtime: Any | None = None) -> int:
+    """Drop cached A3B compiled target-prefix programs to reclaim host RAM (#546)."""
+    cleared = 0
+    for table in (_SHARED_M1_STEPS, _SHARED_M2_STEPS, _SHARED_M3_STEPS):
+        if runtime is None:
+            cleared += len(table)
+            table.clear()
+            continue
+        target_id = id(runtime)
+        to_drop = [
+            key
+            for key, (_fn, _host, rt_ref) in list(table.items())
+            if (key and key[0] == target_id) or (rt_ref() is None) or (rt_ref() is runtime)
+        ]
+        for key in to_drop:
+            table.pop(key, None)
+        cleared += len(to_drop)
+    return cleared
+
+
 class A3BCompiledTargetPrefixConfigError(RuntimeError):
     """The exact A3B K1 compiled target-prefix lane cannot be installed."""
 

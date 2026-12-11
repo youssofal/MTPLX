@@ -783,20 +783,41 @@ def _prepared_rows(gdn, sizes, context, form, qkv, z, a, b, conv_state, dstate, 
     return (*outputs, last) if final_conv else outputs
 
 
+def _layout_threadgroup_size(layout: str) -> int:
+    if layout == "head1024":
+        return 1024
+    if layout == "head768":
+        return 768
+    if layout in ("head512", "wide512"):
+        return 512
+    return 256
+
+
+def _filter_layouts_for_device(candidates: tuple[str, ...]) -> tuple[str, ...]:
+    from mtplx.kernels.hc_prefill import device_threadgroup_cap
+
+    tg_cap = int(device_threadgroup_cap())
+    kept = tuple(layout for layout in candidates if _layout_threadgroup_size(layout) <= tg_cap)
+    return kept or candidates
+
+
 def layouts(rows: int = 4, *, dense: bool = False) -> tuple[str, ...]:
     """Order the bit checks. With a proof cache, the fastest qualifying layout wins."""
     if dense:
         # Only the partitions qualified on dense trunks enter their default race.
         available = ("wide512", "head512") if rows >= 7 else ("head512", "head256", "head1024")
+        available = _filter_layouts_for_device(available)
         choice = (os.environ.get(LAYOUT_ENV) or "").strip().lower()
         return tuple(layout for layout in available if layout.startswith(choice)) or available
     # A whole head removes the gate launch at narrow widths. Wide rows amortize
     # a separate convolution across all the state-row groups of a head.
     if rows <= 2:
-        return ("head512", "head768", "prepare", "rows8", "head256")
-    if rows <= 6:
-        return ("head768", "head512", "prepare", "rows8", "head256")
-    return ("prepare", "head768", "head512", "rows8", "head256")
+        raw = ("head512", "head768", "prepare", "rows8", "head256")
+    elif rows <= 6:
+        raw = ("head768", "head512", "prepare", "rows8", "head256")
+    else:
+        raw = ("prepare", "head768", "head512", "rows8", "head256")
+    return _filter_layouts_for_device(raw)
 
 
 def launches(layout: str) -> int:

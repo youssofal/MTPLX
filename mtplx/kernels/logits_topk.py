@@ -32,21 +32,30 @@ def fused_logits_topk_enabled() -> bool:
     return _env_truthy("MTPLX_FUSED_LOGITS_TOPK")
 
 
+def _max_tile_size() -> int:
+    from mtplx.kernels.hc_prefill import device_threadgroup_cap
+
+    return 1024 if int(device_threadgroup_cap()) >= 1024 else 512
+
+
 def _tile_size_from_env(default: int = 256) -> int:
     try:
         tile_size = int(os.environ.get("MTPLX_FUSED_LOGITS_TOPK_TILE") or default)
     except ValueError:
         tile_size = default
+    max_tile = _max_tile_size()
     if tile_size < 64:
         return 64
-    if tile_size > 1024:
-        return 1024
+    if tile_size > max_tile:
+        return max_tile
     # The kernels use one thread per tile element and are cached per tile size.
     # Keep this to common Metal-friendly powers of two.
     for candidate in (64, 128, 256, 512, 1024):
+        if candidate > max_tile:
+            break
         if tile_size <= candidate:
             return candidate
-    return 256
+    return min(256, max_tile)
 
 
 @lru_cache(maxsize=16)
@@ -218,6 +227,7 @@ def dense_logits_topk_logsumexp(
     resolved_tile = _tile_size_from_env() if tile_size is None else int(tile_size)
     if resolved_tile not in {64, 128, 256, 512, 1024}:
         return None
+    resolved_tile = min(resolved_tile, _max_tile_size())
     tile_count = (vocab_size + resolved_tile - 1) // resolved_tile
 
     topk_kernel = _tile_topk_kernel(k, resolved_tile, rows.dtype)

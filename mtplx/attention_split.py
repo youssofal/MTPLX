@@ -31,6 +31,65 @@ from .rope_origin import (
 #: 256-wide heads (kernels/prefill_attention_nax.py); narrower ones keep MLX's.
 _PREFILL_ATTENTION_NAX_MIN_ROWS = 256
 
+# macOS interactive GPU watchdog budgets (query_rows * kv_len) for eager
+# full-attention prefill on non-NAX Apple Silicon (#422). M1/M2 matches the
+# proven 4M budget used in the Inkling watchdog split; M3 gets 16M so only
+# long-context prefills/restored suffixes split. M4/M5+ stay single-launch (0).
+_PREFILL_WATCHDOG_BUDGET_M1_M2 = 4 * 1024 * 1024
+_PREFILL_WATCHDOG_BUDGET_M3 = 16 * 1024 * 1024
+
+
+def _gpu_generation() -> int:
+    """Return Apple Silicon GPU generation (13=M1, 14=M2, 15=M3, 16=M4, 17=M5), or 0."""
+    try:
+        from .nax_detect import gpu_architecture
+
+        arch = gpu_architecture() or ""
+    except Exception:
+        return 0
+    match = re.search(r"g(\d+)", str(arch).lower())
+    return int(match.group(1)) if match else 0
+
+
+def _prefill_watchdog_work_budget() -> int:
+    """Max ``q_len * kv_len`` per synchronous SDPA Metal command buffer during eager prefill.
+
+    Returns 0 when disabled (M4/M5+ or explicit ``MTPLX_PREFILL_SDPA_WATCHDOG_SPLIT=0``).
+    """
+    raw = os.environ.get("MTPLX_PREFILL_SDPA_WATCHDOG_SPLIT")
+    if raw is not None and raw.strip():
+        low = raw.strip().lower()
+        if low in {"0", "false", "no", "off"}:
+            return 0
+        if low in {"1", "true", "yes", "on"}:
+            return _PREFILL_WATCHDOG_BUDGET_M1_M2
+        try:
+            return max(0, int(low))
+        except ValueError:
+            pass
+    gen = _gpu_generation()
+    if 0 < gen <= 14:
+        return _PREFILL_WATCHDOG_BUDGET_M1_M2
+    if gen == 15:
+        return _PREFILL_WATCHDOG_BUDGET_M3
+    return 0
+
+
+def _kv_seq_len(kv: Any) -> int:
+    if isinstance(kv, mx.array) and kv.ndim >= 3:
+        return int(kv.shape[2])
+    if isinstance(kv, tuple) and kv and all(isinstance(t, mx.array) and t.ndim >= 3 for t in kv):
+        return int(kv[0].shape[2])
+    return 0
+
+
+def _slice_kv_prefix(kv: Any, key_end: int) -> Any | None:
+    if isinstance(kv, mx.array) and kv.ndim >= 3:
+        return kv[:, :, :key_end, :]
+    if isinstance(kv, tuple) and kv and all(isinstance(t, mx.array) and t.ndim >= 3 for t in kv):
+        return tuple(t[:, :, :key_end, :] for t in kv)
+    return None
+
 
 def _env_enabled(name: str, *, default: bool = False) -> bool:
     raw = os.environ.get(name)
@@ -744,19 +803,24 @@ def split_sdpa_output(
     cache: Any | None,
     chunk_size: int,
     cached_prefix_len: int,
+    sync_eval_chunks: bool = False,
 ) -> mx.array:
     """Run full-precision SDPA in query chunks.
 
     Each query row is independent mathematically, but MLX's fused SDPA kernels
     can use shape-dependent reduction paths. Treat this as a diagnostic or a
     candidate that still needs the normal acceptance-decision parity gates.
+    When ``sync_eval_chunks`` is True, each query slice is synchronously
+    evaluated so Metal commits and retires separate command buffers under the
+    macOS interactive GPU watchdog (#422).
     """
 
     from mlx_lm.models.base import scaled_dot_product_attention
 
     q_len = int(queries.shape[2])
     chunk = max(1, int(chunk_size))
-    if q_len <= chunk:
+    kv_total = _kv_seq_len(keys)
+    if q_len <= chunk or kv_total <= 0:
         return scaled_dot_product_attention(
             queries,
             keys,
@@ -769,23 +833,35 @@ def split_sdpa_output(
     outputs: list[mx.array] = []
     for start in range(0, q_len, chunk):
         end = min(start + chunk, q_len)
-        key_end = min(int(keys.shape[2]), int(cached_prefix_len) + end)
+        key_end = min(kv_total, int(cached_prefix_len) + end)
+        sliced_keys = _slice_kv_prefix(keys, key_end)
+        sliced_values = _slice_kv_prefix(values, key_end)
+        if sliced_keys is None or sliced_values is None:
+            return scaled_dot_product_attention(
+                queries,
+                keys,
+                values,
+                cache=cache,
+                scale=scale,
+                mask=mask,
+            )
         chunk_mask = split_sdpa_mask(
             mask,
             query_start=start,
             query_end=end,
             key_end=key_end,
         )
-        outputs.append(
-            scaled_dot_product_attention(
-                queries[:, :, start:end, :],
-                keys[:, :, :key_end, :],
-                values[:, :, :key_end, :],
-                cache=cache,
-                scale=scale,
-                mask=chunk_mask,
-            )
+        chunk_out = scaled_dot_product_attention(
+            queries[:, :, start:end, :],
+            sliced_keys,
+            sliced_values,
+            cache=cache,
+            scale=scale,
+            mask=chunk_mask,
         )
+        if sync_eval_chunks:
+            mx.eval(chunk_out)
+        outputs.append(chunk_out)
     return mx.concatenate(outputs, axis=2)
 
 
@@ -1433,6 +1509,38 @@ def _install_split_attention_hook(attn: Any) -> bool:
                 output = dense_causal_attention.read(queries, cache.keys, cache.values, self.scale, mask)
                 if output is not None:
                     route = dense_causal_attention.CUT
+            if output is None:
+                watchdog_budget = (
+                    _prefill_watchdog_work_budget()
+                    if (
+                        current_attention_phase() == "prefill"
+                        and not in_compiled_step_body()
+                        and can_slice_mask
+                    )
+                    else 0
+                )
+                kv_total = _kv_seq_len(keys) if watchdog_budget > 0 else 0
+                q_rows = int(queries.shape[2])
+                if (
+                    watchdog_budget > 0
+                    and q_rows > 1
+                    and kv_total >= q_rows
+                    and q_rows * kv_total > watchdog_budget
+                ):
+                    watchdog_chunk = max(1, watchdog_budget // kv_total)
+                    if watchdog_chunk < q_rows:
+                        route = "watchdog_split_sdpa"
+                        output = split_sdpa_output(
+                            queries=queries,
+                            keys=keys,
+                            values=values,
+                            scale=self.scale,
+                            mask=mask,
+                            cache=cache,
+                            chunk_size=watchdog_chunk,
+                            cached_prefix_len=kv_total - q_rows,
+                            sync_eval_chunks=True,
+                        )
             if output is None:
                 output = scaled_dot_product_attention(
                     queries,

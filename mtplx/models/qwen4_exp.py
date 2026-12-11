@@ -6022,21 +6022,77 @@ def _record_boundary_capture(cache: Any, offset: int, kind: str, arrays: tuple) 
 # still building the last ones.
 _PREFILL_MIDLOOP_MIN_ROWS = 1024
 _PREFILL_MIDLOOP_DEFAULT_LAYERS = 4
+_PREFILL_MIDLOOP_WATCHDOG_MIN_ROWS = 128
 
 
-def _prefill_midloop_eval_layers(rows: int) -> int:
+def _qwen4_gpu_generation() -> int:
+    """Return Apple Silicon GPU generation (13=M1, 14=M2, 15=M3, 16=M4, 17=M5), or 0."""
+    try:
+        from mtplx.attention_split import _gpu_generation
+
+        return _gpu_generation()
+    except Exception:
+        return 0
+
+
+def _cache_kv_offset_int(cache: Any) -> int:
+    for entry in cache or ():
+        if entry is None:
+            continue
+        off = getattr(entry, "offset", None)
+        if isinstance(off, int):
+            return max(0, int(off))
+    return 0
+
+
+def _prefill_midloop_sync_required(*, kv_offset: int = 0) -> bool:
+    """Whether mid-loop prefill flushes must synchronously retire Metal CBs (#422).
+
+    ``mx.async_eval`` queues work onto the same Metal command stream without
+    yielding to WindowServer, which still triggers ``Impacting Interactivity``
+    watchdog kills on M1/M2 (and M3 at >= 64K context). Synchronous ``mx.eval``
+    retires each layer group cleanly on M1-M3 while leaving M4/M5+ async.
+    """
+    raw = (os.environ.get("MTPLX_QWEN4_PREFILL_MIDLOOP_SYNC") or "").strip().lower()
+    if raw:
+        return raw not in {"0", "false", "no", "off"}
+    gen = _qwen4_gpu_generation()
+    if 0 < gen <= 14:
+        return True
+    if gen == 15 and int(kv_offset) >= 65536:
+        return True
+    return False
+
+
+def _prefill_midloop_eval_layers(rows: int, *, kv_offset: int = 0) -> int:
     """Layers between mid-loop evals of a prefill forward; 0 means none.
 
     ``MTPLX_QWEN4_PREFILL_MIDLOOP_EVAL`` is that number of layers (default 4,
     one attention group of this family); ``0`` restores the single eval at
-    the end. Decode, verify and narrow forwards never take it.
+    the end. Decode, verify and narrow forwards never take it (except long-KV
+    prefill chunks on M1/M2 and M3 >= 64K where smaller chunks can still
+    exceed the macOS interactive GPU watchdog).
     """
 
-    if int(rows) < _PREFILL_MIDLOOP_MIN_ROWS:
-        return 0
     if current_attention_phase() != "prefill":
         return 0
-    return prefill_midloop_eval_setting()
+    setting = prefill_midloop_eval_setting()
+    if setting <= 0:
+        return 0
+    gen = _qwen4_gpu_generation()
+    kv_off = max(0, int(kv_offset))
+    min_rows = _PREFILL_MIDLOOP_MIN_ROWS
+    if (0 < gen <= 14 and kv_off >= 32768) or (gen == 15 and kv_off >= 65536):
+        min_rows = min(min_rows, _PREFILL_MIDLOOP_WATCHDOG_MIN_ROWS)
+    if int(rows) < min_rows:
+        return 0
+    if (
+        0 < gen <= 14
+        and kv_off >= 65536
+        and not (os.environ.get("MTPLX_QWEN4_PREFILL_MIDLOOP_EVAL") or "").strip()
+    ):
+        return min(setting, 2)
+    return setting
 
 
 def prefill_midloop_eval_setting() -> int:
@@ -13966,7 +14022,13 @@ class Qwen4ExpTextModel(nn.Module):
                 )
             else:
                 capture = _VERIFY_CAPTURE.get()
-                midloop = _prefill_midloop_eval_layers(int(h.shape[1]))
+                prefill_kv_offset = _cache_kv_offset_int(cache)
+                midloop = _prefill_midloop_eval_layers(
+                    int(h.shape[1]), kv_offset=prefill_kv_offset
+                )
+                midloop_sync = bool(
+                    midloop and _prefill_midloop_sync_required(kv_offset=prefill_kv_offset)
+                )
                 last = len(self.layers) - 1
                 total_rows = int(h.shape[0]) * int(h.shape[1])
                 defer_active = (
@@ -14083,7 +14145,8 @@ class Qwen4ExpTextModel(nn.Module):
                         if not next_can_reuse:
                             taps[index] = h
                     if midloop_flush:
-                        mx.async_eval(
+                        flush_fn = mx.eval if midloop_sync else mx.async_eval
+                        flush_fn(
                             h, *_midloop_state_arrays(cache[index + 1 - midloop : index + 1])
                         )
                 if pending is not None:
@@ -14382,6 +14445,39 @@ class Qwen4ExpTextModel(nn.Module):
             for attr in ("_mtplx_verify_rows", "_mtplx_verify_ple"):
                 if getattr(entry, attr, None) is not None:
                     setattr(entry, attr, None)
+
+    def clear_host_caches(self) -> dict[str, int]:
+        """Release host-side decode graphs, staged PLE handles, and sidecar hot rows (#546)."""
+        decode_fns = getattr(self, "_decode_run_fns", None)
+        cleared_decode_fns = len(decode_fns) if isinstance(decode_fns, dict) else 0
+        if isinstance(decode_fns, dict):
+            decode_fns.clear()
+        self._last_widened = None
+        cleared_staged = 0
+        cleared_hot_rows = 0
+        seen_sidecars: set[int] = set()
+        for layer in getattr(self, "layers", ()):
+            ple = getattr(layer, "ple", None)
+            if ple is None:
+                continue
+            ple_emb = getattr(ple, "ple_embedding", None)
+            if ple_emb is None:
+                continue
+            if getattr(ple_emb, "_staged", None) is not None:
+                ple_emb._staged = None
+                cleared_staged += 1
+            ngram_emb = getattr(ple_emb, "ngram_embedding", None)
+            sidecar = getattr(ngram_emb, "_sidecar", None) if ngram_emb is not None else None
+            if sidecar is not None and id(sidecar) not in seen_sidecars:
+                seen_sidecars.add(id(sidecar))
+                clear_hot = getattr(sidecar, "clear_hot_cache", None)
+                if callable(clear_hot):
+                    cleared_hot_rows += int(clear_hot() or 0)
+        return {
+            "decode_run_fns": cleared_decode_fns,
+            "staged_ple": cleared_staged,
+            "ple_hot_rows": cleared_hot_rows,
+        }
 
     def _refuse_commit(self, layer_index: int, reason: str) -> bool:
         """A refused capture-commit silently falls back to the rollback +
@@ -15130,12 +15226,20 @@ class Qwen4ExpMTP(nn.Module):
             h = layer(h, input_ids=None, ssm_mask=None, cache=cache[index] if cache is not None else None)
         layer = self.layers[-1]
         layer_cache = cache[len(self.layers) - 1] if cache is not None else None
+        in_draft_history = False
+        if current_attention_phase() != "prefill":
+            try:
+                from mtplx.prefill_rungs import _DRAFT_HISTORY
+
+                in_draft_history = bool(_DRAFT_HISTORY.get())
+            except Exception:
+                in_draft_history = False
         if (
             isinstance(layer_cache, QSACache)
             and not getattr(layer_cache, "fixed_capacity", False)
             and not layer.is_linear
             and "ple" not in layer
-            and current_attention_phase() == "prefill"
+            and (current_attention_phase() == "prefill" or in_draft_history)
             and _mtp_history_cache_only_enabled()
         ):
             mixed, _hyper, _inject = layer.attn_hyper_connection(h)
@@ -15622,6 +15726,10 @@ class Model(nn.Module):
 
     def clear_verify_capture(self, cache) -> None:
         self.language_model.model.clear_verify_capture(cache)
+
+    def clear_host_caches(self) -> dict[str, int]:
+        """Release host-side decode graphs, staged PLE handles, and sidecar hot rows (#546)."""
+        return self.language_model.model.clear_host_caches()
 
     def commit_verified_window(
         self,

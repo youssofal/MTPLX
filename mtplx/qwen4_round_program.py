@@ -53,6 +53,7 @@ import contextlib
 import os
 import time
 import weakref
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
@@ -85,6 +86,21 @@ ROUND_SITE = "qwen4.round"
 _SITE_ATTRIBUTE = "_mtplx_qwen4_native_round_site"
 _PROGRAMS_ATTRIBUTE = "_mtplx_qwen4_round_programs"
 _PLE_AUX_COMPILED_ATTRIBUTE = "_mtplx_qwen4_round_ple_aux_compiled"
+_PROGRAMS_MAX = 16
+_PLE_AUX_COMPILED_MAX = 64
+
+
+def clear_runtime_caches(rt: Any | None) -> int:
+    """Clear cached round programs and compiled PLE-aux entries on ``rt`` (#546)."""
+    if rt is None:
+        return 0
+    cleared = 0
+    for attr in (_PROGRAMS_ATTRIBUTE, _PLE_AUX_COMPILED_ATTRIBUTE):
+        cache = getattr(rt, attr, None)
+        if isinstance(cache, dict):
+            cleared += len(cache)
+            cache.clear()
+    return cleared
 
 _TRUTHY = frozenset({"1", "on", "true", "yes"})
 _FALSY = frozenset({"0", "off", "false", "no"})
@@ -460,7 +476,7 @@ class Qwen4RoundProgram:
         self._broken = ""
         ple_cache = getattr(rt, _PLE_AUX_COMPILED_ATTRIBUTE, None)
         if ple_cache is None:
-            ple_cache = {}
+            ple_cache = OrderedDict()
             object.__setattr__(rt, _PLE_AUX_COMPILED_ATTRIBUTE, ple_cache)
         self._compiled_ple_aux: dict[tuple[Any, ...], Callable[..., mx.array]] = ple_cache
         if not self._ineligible_reason and native_enabled():
@@ -489,6 +505,14 @@ class Qwen4RoundProgram:
 
             fn = mx.compile(_ple_aux_body)
             self._compiled_ple_aux[key] = fn
+            if isinstance(self._compiled_ple_aux, OrderedDict):
+                self._compiled_ple_aux.move_to_end(key)
+                while len(self._compiled_ple_aux) > _PLE_AUX_COMPILED_MAX:
+                    self._compiled_ple_aux.popitem(last=False)
+            elif len(self._compiled_ple_aux) > _PLE_AUX_COMPILED_MAX:
+                self._compiled_ple_aux.pop(next(iter(self._compiled_ple_aux)), None)
+        elif isinstance(self._compiled_ple_aux, OrderedDict):
+            self._compiled_ple_aux.move_to_end(key)
         return fn
 
     def run_round(
@@ -1287,7 +1311,7 @@ def for_request(
         return refuse("invalid_depth")
     cached = getattr(rt, _PROGRAMS_ATTRIBUTE, None)
     if cached is None:
-        cached = {}
+        cached = OrderedDict()
         object.__setattr__(rt, _PROGRAMS_ATTRIBUTE, cached)
     temp = 0.0 if draft_sampler is None else float(draft_sampler.temperature)
     top_k = 0 if draft_sampler is None else int(draft_sampler.top_k)
@@ -1310,6 +1334,14 @@ def for_request(
         if program._ineligible_reason:
             return refuse(program._ineligible_reason)
         cached[key] = program
+        if isinstance(cached, OrderedDict):
+            cached.move_to_end(key)
+            while len(cached) > _PROGRAMS_MAX:
+                cached.popitem(last=False)
+        elif len(cached) > _PROGRAMS_MAX:
+            cached.pop(next(iter(cached)), None)
+    elif isinstance(cached, OrderedDict):
+        cached.move_to_end(key)
     if why_not is not None:
         why_not["reason"] = "admitted"
     return program

@@ -68,7 +68,10 @@ def add_rows(norm, x, residual, *, draft=False):
             or x.shape != residual.shape or x.dtype != weight.dtype or residual.dtype != x.dtype
             or x.dtype not in (mx.bfloat16, mx.float16)):
         raise ValueError("residual rows require matching 16-bit inputs and complete SIMD groups")
-    threads = min(1024, width // 4)
+    from mtplx.kernels.hc_prefill import device_threadgroup_cap
+
+    tg_cap = max(32, (int(device_threadgroup_cap()) // 32) * 32)
+    threads = min(tg_cap, 1024, width // 4)
     strips = (width + 4 * threads - 1) // (4 * threads)
     return tuple(_kernel(name)(
         inputs=[x, residual, weight, float(eps)],

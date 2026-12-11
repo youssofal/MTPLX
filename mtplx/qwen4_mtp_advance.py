@@ -1399,6 +1399,17 @@ def for_runtime(
     return cached
 
 
+def clear_runtime_caches(rt: Any | None) -> int:
+    """Drop cached ``Qwen4MtpAdvanceProgram`` attached to ``rt`` (#546)."""
+    if rt is None:
+        return 0
+    cached = getattr(rt, "_mtplx_qwen4_mtp_advance_program", None)
+    if cached is None:
+        return 0
+    object.__setattr__(rt, "_mtplx_qwen4_mtp_advance_program", None)
+    return 1
+
+
 __all__ = [
     "ADVANCE_SITE",
     "HISTORY_STEP",

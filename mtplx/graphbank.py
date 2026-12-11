@@ -15,6 +15,7 @@ import os
 import sys
 import time
 import weakref
+from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from functools import lru_cache, partial
 from typing import Any, Callable
@@ -2218,7 +2219,40 @@ def _record_permanent_eager(
 # (mx.compile re-traces on leaf-shape changes) always use live scratch
 # containers, and the host counts the traces the program holds. See
 # CompiledVerifyBank._shared_or_new_verify_step.
-_SHARED_VERIFY_STEPS: dict[tuple, tuple[Any, dict[str, Any], Any]] = {}
+_SHARED_VERIFY_STEPS: OrderedDict[tuple, tuple[Any, dict[str, Any], Any]] = OrderedDict()
+
+# Cap total distinct shared compiled verify programs held process-wide (#546).
+# Workloads cycling through multiple widths, temperatures, json_schema read
+# plans, or rope_delta modes create distinct global keys; bounding the table as
+# an LRU prevents unbounded host-memory accumulation across long sessions.
+_SHARED_VERIFY_MAX_PROGRAMS = 16
+
+
+def _shared_verify_max_programs() -> int:
+    raw = str(os.environ.get("MTPLX_COMPILED_VERIFY_MAX_PROGRAMS", "")).strip()
+    if not raw:
+        return _SHARED_VERIFY_MAX_PROGRAMS
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return _SHARED_VERIFY_MAX_PROGRAMS
+
+
+def clear_shared_verify_steps(runtime: Any | None = None) -> int:
+    """Drop cached shared verify programs (all or for one runtime) to reclaim host RAM (#546)."""
+    if runtime is None:
+        cleared = len(_SHARED_VERIFY_STEPS)
+        _SHARED_VERIFY_STEPS.clear()
+        return cleared
+    target_id = id(runtime)
+    to_drop = [
+        key
+        for key, (_fn, _host, rt_ref) in list(_SHARED_VERIFY_STEPS.items())
+        if (key and key[0] == target_id) or (rt_ref() is None) or (rt_ref() is runtime)
+    ]
+    for key in to_drop:
+        _SHARED_VERIFY_STEPS.pop(key, None)
+    return len(to_drop)
 
 # How many traces one shared program may hold before the next lookup replaces
 # it. MLX keeps every trace of a compiled function (its inputs, outputs and
@@ -7414,7 +7448,7 @@ class CompiledVerifyBank:
                 count += 1
         if count:
             self.stats["demotions"] += count
-        if self._native_site is not None and getattr(self.runtime, "dense_verify_default", False):
+        if self._native_site is not None:
             self.stats["returned_temporary_bytes"] = self._native_site.release_idle_temporaries()
         return count
 
@@ -7939,6 +7973,9 @@ class CompiledVerifyBank:
                 _SHARED_VERIFY_STEPS.pop(global_key, None)
                 self.stats["shared_programs_retired"] += 1
             else:
+                # Re-insert to maintain LRU order on both dict and OrderedDict
+                # (tests may monkeypatch _SHARED_VERIFY_STEPS to a plain dict).
+                _SHARED_VERIFY_STEPS[global_key] = _SHARED_VERIFY_STEPS.pop(global_key)
                 host["bank_ref"] = weakref.ref(self)
                 self._program_hosts[key] = host
                 return fn
@@ -7965,9 +8002,17 @@ class CompiledVerifyBank:
             if entry is not None and entry[2] is reference:
                 _SHARED_VERIFY_STEPS.pop(key, None)
 
+        _SHARED_VERIFY_STEPS.pop(global_key, None)
         _SHARED_VERIFY_STEPS[global_key] = (
             fn, host, weakref.ref(self.runtime, release_program)
         )
+        max_programs = _shared_verify_max_programs()
+        while len(_SHARED_VERIFY_STEPS) > max_programs:
+            oldest_key = next(iter(_SHARED_VERIFY_STEPS))
+            if oldest_key == global_key:
+                break
+            _SHARED_VERIFY_STEPS.pop(oldest_key, None)
+            self.stats["shared_programs_retired"] += 1
         self._program_hosts[key] = host
         return fn
 

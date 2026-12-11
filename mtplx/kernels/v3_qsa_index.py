@@ -1689,12 +1689,15 @@ def qsa_topk_v3(
     log_arr = _as_i32_scalar(N if logical_blocks is None else logical_blocks, "logical_blocks")
     eff_splits = select_qsa_split_blocks(S, N, K, for_topk=True, split_blocks=split_blocks)
 
-    if K <= 1024:
+    from mtplx.kernels.hc_prefill import device_threadgroup_cap
+
+    tg_cap = max(256, int(device_threadgroup_cap()))
+    if K <= min(1024, tg_cap):
         sort_width = _next_power_of_two(max(256, K))
         threads = sort_width
     else:
         sort_width = 0
-        threads = 512
+        threads = min(512, tg_cap)
         _ROUTE_COUNTERS["topk_large_k"] += 1
 
     desc = _make_qsa_desc(

@@ -85,6 +85,12 @@ class ChatEncodeCache:
             while len(self._entries) > self.max_entries:
                 self._entries.popitem(last=False)
 
+    def clear(self) -> int:
+        with self._lock:
+            cleared = len(self._entries)
+            self._entries.clear()
+            return cleared
+
     def stats(self) -> dict[str, int]:
         with self._lock:
             return {
@@ -171,6 +177,13 @@ class ChatSegmentEncodeMemo:
                 "hits": self.hits,
                 "misses": self.misses,
             }
+
+    def clear(self) -> int:
+        with self._lock:
+            cleared = len(self._entries)
+            self._entries.clear()
+            self._stored_tokens = 0
+            return cleared
 
     def _forget(self, key: str) -> None:
         previous = self._entries.pop(key, None)
