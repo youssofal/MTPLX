@@ -1127,4 +1127,80 @@ final class ModelPackIntegrityTests: XCTestCase {
         XCTAssertFalse(report.isValid)
         XCTAssertTrue(report.issues.contains { $0.kind == .incompleteTransfer && $0.file == ".mtplx-transfer.json" })
     }
+
+    func testMarkerlessOfficialQwen4CorruptRuntimeJSONIsRepairableWhileManifestOmissionExcludesIt() throws {
+        let repoID = "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality"
+        let pack = temporaryDirectory().appendingPathComponent(
+            "Youssofal--Qwen4-35B-A3B-MTPLX-Optimized-Quality",
+            isDirectory: true
+        )
+        _ = try makeHealthyShardedPack(at: pack, repoID: repoID)
+        let mtpData = try makeSafetensorsData(tensors: [("mtp.fc.weight", "BF16", [2, 2], 8)])
+        try mtpData.write(to: pack.appendingPathComponent("mtp.safetensors"))
+        // Remove `.mtplx-source.json` to match markerless official Qwen4 installs.
+        try FileManager.default.removeItem(at: pack.appendingPathComponent(".mtplx-source.json"))
+        try Data("{corrupt-runtime".utf8).write(to: pack.appendingPathComponent("mtplx_runtime.json"))
+
+        let markerlessReport = MTPLXModelOption.verifyPackIntegrity(at: pack.path, expectedRepoID: repoID)
+        XCTAssertFalse(markerlessReport.isValid)
+        XCTAssertEqual(markerlessReport.repairableRelativeFiles, ["mtplx_runtime.json"])
+
+        // When `.mtplx-source.json` explicitly lists published files and omits `mtplx_runtime.json`,
+        // treat it as local-only and exclude it from remote repair targets.
+        let nonQwenPack = temporaryDirectory().appendingPathComponent("Example--LocalOnlyRuntime", isDirectory: true)
+        _ = try makeHealthyShardedPack(at: nonQwenPack, repoID: "Example/LocalOnlyRuntime")
+        try Data("{corrupt-local-runtime".utf8).write(to: nonQwenPack.appendingPathComponent("mtplx_runtime.json"))
+        let localOnlyReport = MTPLXModelOption.verifyPackIntegrity(
+            at: nonQwenPack.path,
+            expectedRepoID: "Example/LocalOnlyRuntime"
+        )
+        XCTAssertFalse(localOnlyReport.isValid)
+        XCTAssertTrue(localOnlyReport.repairableRelativeFiles.isEmpty)
+        let runtimeIssue = try XCTUnwrap(localOnlyReport.issues.first { $0.file == "mtplx_runtime.json" })
+        XCTAssertFalse(runtimeIssue.isRemoteRepairable)
+        XCTAssertTrue(runtimeIssue.detail.contains("local-only"), runtimeIssue.detail)
+    }
+
+    func testStaleIndexNamingUnpublishedShardRepairsOnlyIndex() throws {
+        let pack = temporaryDirectory().appendingPathComponent("Example--StaleIndexShard", isDirectory: true)
+        _ = try makeHealthyShardedPack(at: pack, repoID: "Example/StaleIndexShard")
+
+        // Overwrite `model.safetensors.index.json` with a same-length stale index naming
+        // an unpublished `model-00003-of-00003.safetensors` while both published 2-shard files stay intact.
+        let origIndexData = try Data(contentsOf: pack.appendingPathComponent("model.safetensors.index.json"))
+        let origIndexText = try XCTUnwrap(String(data: origIndexData, encoding: .utf8))
+        let staleIndexText = origIndexText.replacingOccurrences(
+            of: "model-00002-of-00002.safetensors",
+            with: "model-00003-of-00003.safetensors"
+        )
+        XCTAssertEqual(staleIndexText.utf8.count, origIndexData.count)
+        try Data(staleIndexText.utf8).write(to: pack.appendingPathComponent("model.safetensors.index.json"))
+
+        // 1. With `.mtplx-source.json` publishing the 2-shard layout + index: repair ONLY the index.
+        let withMarker = MTPLXModelOption.verifyPackIntegrity(
+            at: pack.path,
+            expectedRepoID: "Example/StaleIndexShard"
+        )
+        XCTAssertFalse(withMarker.isValid)
+        XCTAssertEqual(withMarker.repairableRelativeFiles, ["model.safetensors.index.json"])
+
+        // 2. Without `.mtplx-source.json`, the complete on-disk 2-shard layout still points repair at the index.
+        try FileManager.default.removeItem(at: pack.appendingPathComponent(".mtplx-source.json"))
+        let markerless = MTPLXModelOption.verifyPackIntegrity(
+            at: pack.path,
+            expectedRepoID: "Example/StaleIndexShard"
+        )
+        XCTAssertFalse(markerless.isValid)
+        XCTAssertEqual(markerless.repairableRelativeFiles, ["model.safetensors.index.json"])
+
+        // 3. Contrast: when the index is valid and a published shard is genuinely missing, repair that shard.
+        try origIndexData.write(to: pack.appendingPathComponent("model.safetensors.index.json"))
+        try FileManager.default.removeItem(at: pack.appendingPathComponent("model-00002-of-00002.safetensors"))
+        let genuineMissing = MTPLXModelOption.verifyPackIntegrity(
+            at: pack.path,
+            expectedRepoID: "Example/StaleIndexShard"
+        )
+        XCTAssertFalse(genuineMissing.isValid)
+        XCTAssertEqual(genuineMissing.repairableRelativeFiles, ["model-00002-of-00002.safetensors"])
+    }
 }

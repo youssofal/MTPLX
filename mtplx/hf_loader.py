@@ -4449,6 +4449,12 @@ def pull_optional_component(
                     files=seeded_marker_files,
                 )
 
+        pre_existing_stage_paths: set[str] = {
+            repo_file.path
+            for repo_file in manifest
+            if _safe_destination_for_repo_file(staging_dir, repo_file).is_file()
+        }
+
         def _rewritten_progress(event: dict[str, Any]) -> None:
             if progress_callback is None:
                 return
@@ -4490,13 +4496,51 @@ def pull_optional_component(
                     cancel_event=cancel_event,
                     sleep_fn=sleep_fn,
                 )
+                verified_stage_paths: set[str] = set()
+                if manifest and pre_existing_stage_paths:
+                    refetch_paths: list[str] = []
+                    for repo_file in manifest:
+                        if repo_file.path not in pre_existing_stage_paths:
+                            continue
+                        try:
+                            _verify_staged_manifest_files(resolved_stage, (repo_file,))
+                        except PullTransferError as exc:
+                            if exc.phase == "verify" and exc.file == repo_file.path:
+                                refetch_paths.append(repo_file.path)
+                            else:
+                                raise
+                        else:
+                            verified_stage_paths.add(repo_file.path)
+                    if refetch_paths:
+                        resolved_stage, dl_total_retry = (
+                            _download_snapshot_with_structured_progress(
+                                repo_id=canonical_repo,
+                                revision=download_revision,
+                                destination=resolved_stage,
+                                progress_callback=cb_for_stage,
+                                progress_interval_s=progress_interval_s,
+                                download_backend=selected_backend,
+                                aria2c_path=aria2c_path,
+                                headroom_bytes=headroom_bytes,
+                                max_retries=max_retries,
+                                cancel_event=cancel_event,
+                                sleep_fn=sleep_fn,
+                                repair_files=refetch_paths,
+                            )
+                        )
+                        if dl_total_retry:
+                            dl_total = dl_total_retry
             if dl_total:
                 total_bytes = dl_total
             trunk_lock = dest.parent.parent / f".{dest.parent.name}.update.lock"
             with _directory_update_lock(trunk_lock), _directory_update_lock(swap_lock):
                 _recover_interrupted_directory_swap(dest, backup_dir)
                 if manifest:
-                    _verify_staged_manifest_files(resolved_stage, manifest)
+                    remaining_manifest = [
+                        rf for rf in manifest if rf.path not in verified_stage_paths
+                    ]
+                    if remaining_manifest:
+                        _verify_staged_manifest_files(resolved_stage, remaining_manifest)
                 if (
                     _read_json_dict(resolved_stage / "config.json") is None
                     or not _optional_drafter_dir_has_valid_weights(resolved_stage)

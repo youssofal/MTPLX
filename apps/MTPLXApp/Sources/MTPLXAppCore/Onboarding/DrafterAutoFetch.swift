@@ -146,7 +146,8 @@ public enum DrafterAutoFetch {
 
     /// True when at least one local optional drafter directory exists inside
     /// `pack` and every present drafter directory passes structural verification
-    /// (valid JSON `config.json`, non-empty weights, no dangling transfer markers).
+    /// (valid JSON `config.json`, non-empty weights with valid safetensors
+    /// headers, no dangling transfer markers).
     static func hasValidLocalDrafter(
         atPack pack: URL,
         optionalDrafter: OptionalDrafterInfo? = nil,
@@ -161,13 +162,14 @@ public enum DrafterAutoFetch {
         return dirs.allSatisfy {
             MTPLXModelOption.verifyOptionalDrafter(
                 at: $0.url.path,
-                verifySafetensorsHeaders: false
+                verifySafetensorsHeaders: true
             ).isValid
         }
     }
 
     /// True when a local optional drafter directory exists on disk inside `pack`
-    /// and fails structural verification (for example malformed `config.json`).
+    /// and fails structural verification (for example malformed `config.json` or
+    /// corrupt safetensors weight headers).
     static func hasCorruptLocalDrafter(
         atPack pack: URL,
         optionalDrafter: OptionalDrafterInfo? = nil,
@@ -181,7 +183,7 @@ public enum DrafterAutoFetch {
         return dirs.contains {
             !MTPLXModelOption.verifyOptionalDrafter(
                 at: $0.url.path,
-                verifySafetensorsHeaders: false
+                verifySafetensorsHeaders: true
             ).isValid
         }
     }
@@ -242,7 +244,7 @@ public enum DrafterAutoFetch {
             case .complete:
                 let report = MTPLXModelOption.verifyOptionalDrafter(
                     at: drafterFolder.path,
-                    verifySafetensorsHeaders: false
+                    verifySafetensorsHeaders: true
                 )
                 return report.isValid
                     ? .installed

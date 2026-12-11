@@ -492,7 +492,9 @@ extension MTPLXModelOption {
         }
 
         let sourceMarkerFiles = Set(Self.sourceMarkerFileList(from: sourceMarker))
-        let runtimePublished = sourceMarkerFiles.contains("mtplx_runtime.json")
+        let runtimePublished = sourceMarkerFiles.isEmpty
+            ? (effectiveRepoID.map(Self.repoRequiresQwenMTPLXPayload) ?? false)
+            : sourceMarkerFiles.contains("mtplx_runtime.json")
         let runtimeURL = url.appendingPathComponent("mtplx_runtime.json")
         if fm.fileExists(atPath: runtimeURL.path) {
             if let size = Self.regularFileSize(at: runtimeURL), size > 0 {
@@ -500,7 +502,9 @@ extension MTPLXModelOption {
                     issues.append(ModelPackIntegrityIssue(
                         kind: .corruptJSON,
                         file: "mtplx_runtime.json",
-                        detail: "not valid JSON",
+                        detail: runtimePublished
+                            ? "not valid JSON"
+                            : "local-only file is not valid JSON; fix or remove it manually",
                         isRemoteRepairable: runtimePublished
                     ))
                 }
@@ -508,7 +512,9 @@ extension MTPLXModelOption {
                 issues.append(ModelPackIntegrityIssue(
                     kind: .emptyFile,
                     file: "mtplx_runtime.json",
-                    detail: "file is 0 bytes",
+                    detail: runtimePublished
+                        ? "file is 0 bytes"
+                        : "local-only file is 0 bytes; fix or remove it manually",
                     isRemoteRepairable: runtimePublished
                 ))
             }
@@ -634,7 +640,24 @@ extension MTPLXModelOption {
                     for shardName in expectedTensorsByShard.keys.sorted() {
                         let shardURL = url.appendingPathComponent(shardName)
                         guard let size = Self.regularFileSize(at: shardURL) else {
-                            issues.append(ModelPackIntegrityIssue(kind: .missingFile, file: shardName, detail: "shard listed in index is missing"))
+                            let shardUnpublished = !sourceMarkerFiles.isEmpty
+                                ? !sourceMarkerFiles.contains(shardName)
+                                : Self.hasCompleteOnDiskShardLayoutMismatching(shardName, at: url)
+                            let indexRepairable = sourceMarkerFiles.isEmpty
+                                || sourceMarkerFiles.contains("model.safetensors.index.json")
+                            issues.append(
+                                ModelPackIntegrityIssue(
+                                    kind: .missingFile,
+                                    file: shardName,
+                                    detail: shardUnpublished
+                                        ? "index references unpublished shard"
+                                        : "shard listed in index is missing",
+                                    isRemoteRepairable: !shardUnpublished,
+                                    additionalRepairFiles: (shardUnpublished && indexRepairable)
+                                        ? ["model.safetensors.index.json"]
+                                        : []
+                                )
+                            )
                             continue
                         }
                         if size <= 0 {
@@ -1077,6 +1100,61 @@ extension MTPLXModelOption {
                 || lower.hasSuffix(".incomplete")
                 || lower.hasSuffix(".bin")
                 || lower.hasSuffix(".gguf")
+        }
+    }
+
+    /// Parses `<prefix>-XXXXX-of-YYYYY.<ext>` shard names (5-digit index/total).
+    private static func parsedShardFilename(
+        _ name: String
+    ) -> (prefix: String, index: Int, total: Int, ext: String)? {
+        let lower = name.lowercased()
+        let ext: String
+        if lower.hasSuffix(".safetensors") {
+            ext = ".safetensors"
+        } else if lower.hasSuffix(".bin") {
+            ext = ".bin"
+        } else {
+            return nil
+        }
+        let stem = String(lower.dropLast(ext.count))
+        guard stem.count > 15 else { return nil }
+        let suffixStart = stem.index(stem.endIndex, offsetBy: -15)
+        let parts = stem[suffixStart...].split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 4,
+              parts[0].isEmpty,
+              parts[2] == "of",
+              parts[1].count == 5,
+              parts[3].count == 5,
+              let index = Int(parts[1]),
+              let total = Int(parts[3]),
+              index >= 1,
+              total >= 1
+        else { return nil }
+        return (prefix: String(stem[..<suffixStart]), index: index, total: total, ext: ext)
+    }
+
+    /// True when `url` already has a complete numbered shard set on disk whose
+    /// total count differs from `shardName` (indicating a stale shard index).
+    private static func hasCompleteOnDiskShardLayoutMismatching(
+        _ shardName: String,
+        at url: URL
+    ) -> Bool {
+        guard let target = Self.parsedShardFilename(shardName),
+              let entries = try? FileManager.default.contentsOfDirectory(atPath: url.path)
+        else { return false }
+        var indicesByTotal: [Int: Set<Int>] = [:]
+        for entry in entries where !entry.hasPrefix("._") {
+            guard let parsed = Self.parsedShardFilename(entry),
+                  parsed.prefix == target.prefix,
+                  parsed.ext == target.ext,
+                  parsed.index <= parsed.total,
+                  target.index > target.total || parsed.total != target.total,
+                  Self.isNonEmptyRegularFile(at: url.appendingPathComponent(entry))
+            else { continue }
+            indicesByTotal[parsed.total, default: []].insert(parsed.index)
+        }
+        return indicesByTotal.contains { total, indices in
+            indices.count == total
         }
     }
 

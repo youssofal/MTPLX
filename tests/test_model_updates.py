@@ -1125,3 +1125,99 @@ def test_corrupt_optional_drafter_reports_not_installed_and_repairs_without_touc
     # Case 4: Unfinished transfer marker -> installed=False.
     (drafter_dir / ".mtplx-transfer.json").write_text("{}", encoding="utf-8")
     assert optional_drafter_status(pack, check_hf_cache=True)["installed"] is False
+
+
+@pytest.mark.parametrize("force_copy_fallback", [False, True])
+def test_install_drafter_refetches_seeded_weight_with_payload_digest_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, force_copy_fallback: bool
+):
+    import hashlib
+    import os
+
+    from mtplx import hf_loader
+    from mtplx.hf_loader import PullTransferError
+    from mtplx.model_updates import install_optional_drafter, optional_drafter_status
+
+    pack = tmp_path / "Youssofal--Qwen4-35B-A3B-MTPLX-Optimized-Quality"
+    pack.mkdir()
+    (pack / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}), encoding="utf-8")
+    trunk_weights = pack / "model.safetensors"
+    trunk_bytes = _valid_minimal_safetensors_bytes("trunk", b"TRUNK-WEIGHTS-KEEP")
+    trunk_weights.write_bytes(trunk_bytes)
+    trunk_inode = trunk_weights.stat().st_ino
+
+    valid_cfg = json.dumps({"architectures": ["DFlash2DraftModel"], "block_size": 16}).encode("utf-8")
+    valid_wt = _valid_minimal_safetensors_bytes("draft.w", b"GOOD-DRAFTER-WEIGHTS")
+
+    # Initial clean component install so `.mtplx-source.json` records valid digests.
+    _install_fake_drafter_hub(
+        monkeypatch, {"config.json": valid_cfg, "model.safetensors": valid_wt}
+    )
+    first_res = install_optional_drafter(str(pack), manifest=None)
+    assert first_res["optional_drafter"]["installed"] is True
+
+    drafter_dir = pack / "block_drafter"
+    assert (drafter_dir / "model.safetensors").read_bytes() == valid_wt
+    assert (drafter_dir / SOURCE_MARKER_FILE).is_file()
+
+    # Flip 1 byte in the tensor payload while keeping header, file size, and source marker intact.
+    flipped = bytearray(valid_wt)
+    flipped[-1] ^= 0x01
+    assert len(flipped) == len(valid_wt)
+    assert bytes(flipped) != valid_wt
+    (drafter_dir / "model.safetensors").write_bytes(bytes(flipped))
+
+    # Healthy launch check keeps O(1) header check (does not hash full payload).
+    assert optional_drafter_status(pack, check_hf_cache=False)["installed"] is True
+
+    if force_copy_fallback:
+        def _fail_link(_src, _dst):
+            raise OSError("EXDEV simulated")
+
+        monkeypatch.setattr(os, "link", _fail_link)
+
+    fetched = _install_fake_drafter_hub(
+        monkeypatch, {"config.json": valid_cfg, "model.safetensors": valid_wt}
+    )
+    repair_res = install_optional_drafter(str(pack), manifest=None)
+    assert repair_res["trunk_redownload"] is False
+    assert repair_res["optional_drafter"]["installed"] is True
+    # Only the digest-mismatched weight file was refetched; healthy config.json was reused.
+    assert fetched == ["model.safetensors"]
+    assert (drafter_dir / "model.safetensors").read_bytes() == valid_wt
+    assert (drafter_dir / "config.json").read_bytes() == valid_cfg
+    assert trunk_weights.read_bytes() == trunk_bytes
+    assert trunk_weights.stat().st_ino == trunk_inode
+
+    # Fail closed if the remote still serves wrong bytes during refetch (no infinite loop, dest preserved).
+    (drafter_dir / "model.safetensors").write_bytes(bytes(flipped))
+    bad_remote_wt = bytearray(valid_wt)
+    bad_remote_wt[-2] ^= 0xFF
+    remote_sha_good = hashlib.sha256(valid_wt).hexdigest()
+    # Install hub where manifest advertises valid_wt sha256 but HTTP serves bad_remote_wt.
+    _install_fake_drafter_hub(
+        monkeypatch, {"config.json": valid_cfg, "model.safetensors": valid_wt}
+    )
+    orig_hub_runtime = hf_loader._hub_runtime
+
+    def _corrupt_download_runtime():
+        HfApi, hf_hub_url, get_session, build_hf_headers, hf_raise_for_status = orig_hub_runtime()
+        orig_session = get_session()
+
+        class _CorruptSession:
+            def get(self, url, **kwargs):
+                resp = orig_session.get(url, **kwargs)
+                if url.endswith("/model.safetensors"):
+                    resp.iter_content = lambda chunk_size=65536: iter([bytes(bad_remote_wt)])
+                return resp
+
+        return HfApi, hf_hub_url, lambda: _CorruptSession(), build_hf_headers, hf_raise_for_status
+
+    monkeypatch.setattr(hf_loader, "_hub_runtime", _corrupt_download_runtime)
+    with pytest.raises(PullTransferError) as exc_info:
+        install_optional_drafter(str(pack), manifest=None)
+    assert exc_info.value.phase == "verify"
+    assert hashlib.sha256((drafter_dir / "model.safetensors").read_bytes()).hexdigest() != remote_sha_good
+    assert (drafter_dir / "model.safetensors").read_bytes() == bytes(flipped)
+    assert trunk_weights.read_bytes() == trunk_bytes
+    assert trunk_weights.stat().st_ino == trunk_inode

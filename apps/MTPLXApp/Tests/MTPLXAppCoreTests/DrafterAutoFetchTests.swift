@@ -46,14 +46,32 @@ final class DrafterAutoFetchTests: XCTestCase {
         return (cli, argvLog)
     }
 
+    private func validMinimalSafetensors() throws -> Data {
+        let header: [String: Any] = [
+            "draft.weight": [
+                "dtype": "BF16",
+                "shape": [2, 2],
+                "data_offsets": [0, 8],
+            ],
+        ]
+        let headerBytes = try JSONSerialization.data(withJSONObject: header, options: [.sortedKeys])
+        var lengthLE = UInt64(headerBytes.count).littleEndian
+        var out = Data(bytes: &lengthLE, count: MemoryLayout<UInt64>.size)
+        out.append(headerBytes)
+        out.append(Data(repeating: 0x2a, count: 8))
+        return out
+    }
+
     /// A CLI that does what `--install-drafter` does: the drafter lands in
     /// the pack's own folder.
     private func installingCLI(in root: URL, drafterFolder: URL) throws -> (cli: URL, argvLog: URL) {
-        try makeCLI(in: root, body: """
+        let validWeights = root.appendingPathComponent("valid-drafter-\(UUID().uuidString).safetensors")
+        try validMinimalSafetensors().write(to: validWeights)
+        return try makeCLI(in: root, body: """
         echo '{"event":"start","total_bytes":1000}'
         /bin/mkdir -p '\(drafterFolder.path)'
         printf '{"model_type":"dflash2"}' > '\(drafterFolder.path)/config.json'
-        printf 'weights' > '\(drafterFolder.path)/model.safetensors'
+        /bin/cp '\(validWeights.path)' '\(drafterFolder.path)/model.safetensors'
         echo '{"event":"complete","size_bytes":1000,"total_bytes":1000}'
         exit 0
         """)
@@ -495,7 +513,7 @@ final class DrafterAutoFetchTests: XCTestCase {
         let drafterDir = pack.appendingPathComponent("block_drafter", isDirectory: true)
         try FileManager.default.createDirectory(at: drafterDir, withIntermediateDirectories: true)
         try Data("{malformed".utf8).write(to: drafterDir.appendingPathComponent("config.json"))
-        try Data("weights".utf8).write(to: drafterDir.appendingPathComponent("model.safetensors"))
+        try validMinimalSafetensors().write(to: drafterDir.appendingPathComponent("model.safetensors"))
 
         // Malformed config.json must not look installed, even with stale check metadata.
         let staleInstalledRow = OptionalDrafterInfo(
@@ -541,6 +559,88 @@ final class DrafterAutoFetchTests: XCTestCase {
         XCTAssertEqual(goodOutcome, .installed)
         XCTAssertEqual(
             decision(configuration(pack), generation: 5, gib: 64, row: staleInstalledRow),
+            .skip(.drafterInstalled)
+        )
+    }
+
+    func testCorruptDrafterWeightHeaderIsNotTreatedAsInstalledByDecisionOrFetch() async throws {
+        let root = temporaryDirectory()
+        let qwen4 = try makePack(Self.qwen4, in: root)
+        let qwen38 = try makePack(Self.qwen38, in: root)
+        let validWeights = try validMinimalSafetensors()
+        var corruptHeader = Data(repeating: 0x00, count: validWeights.count)
+        // Declare an impossible 8-byte little-endian header length larger than the file.
+        var badLength = UInt64(validWeights.count * 99).littleEndian
+        withUnsafeBytes(of: &badLength) { corruptHeader.replaceSubrange(0..<8, with: $0) }
+        XCTAssertEqual(corruptHeader.count, validWeights.count)
+
+        let qwen4Drafter = qwen4.appendingPathComponent("block_drafter", isDirectory: true)
+        try FileManager.default.createDirectory(at: qwen4Drafter, withIntermediateDirectories: true)
+        try Data(#"{"model_type":"dflash2"}"#.utf8).write(to: qwen4Drafter.appendingPathComponent("config.json"))
+        try corruptHeader.write(to: qwen4Drafter.appendingPathComponent("model.safetensors"))
+
+        // Same-size corrupt safetensors header must be flagged as corrupt, never valid.
+        XCTAssertFalse(DrafterAutoFetch.hasValidLocalDrafter(atPack: qwen4, repoID: qwen4.path))
+        XCTAssertTrue(DrafterAutoFetch.hasCorruptLocalDrafter(atPack: qwen4, repoID: qwen4.path))
+
+        let negativeRow = OptionalDrafterInfo(
+            available: true,
+            installed: false,
+            kind: "block_drafter",
+            targetSubdir: "block_drafter",
+            targetPath: qwen4Drafter.path,
+            defaultInLossless: true
+        )
+        let stalePositiveRow = OptionalDrafterInfo(
+            available: true,
+            installed: true,
+            kind: "block_drafter",
+            targetSubdir: "block_drafter",
+            targetPath: qwen4Drafter.path,
+            defaultInLossless: true
+        )
+        // Play decision must fetch ahead of daemon startup with negative row, stale positive row, or no row.
+        XCTAssertEqual(decision(configuration(qwen4), generation: 5, gib: 64), .fetch(pack: qwen4, drafterFolder: qwen4Drafter))
+        XCTAssertEqual(decision(configuration(qwen4), generation: 5, gib: 64, row: negativeRow), .fetch(pack: qwen4, drafterFolder: qwen4Drafter))
+        XCTAssertEqual(decision(configuration(qwen4), generation: 5, gib: 64, row: stalePositiveRow), .fetch(pack: qwen4, drafterFolder: qwen4Drafter))
+
+        // Qwen3.8 27B S-Mode also fetches when the local drafter header is corrupt.
+        let qwen38Drafter = qwen38.appendingPathComponent("block_drafter", isDirectory: true)
+        try FileManager.default.createDirectory(at: qwen38Drafter, withIntermediateDirectories: true)
+        try Data(#"{"model_type":"dflash2"}"#.utf8).write(to: qwen38Drafter.appendingPathComponent("config.json"))
+        try corruptHeader.write(to: qwen38Drafter.appendingPathComponent("model.safetensors"))
+        XCTAssertEqual(
+            decision(configuration(qwen38, computeMode: .smodeStandard), generation: 5, gib: 64),
+            .fetch(pack: qwen38, drafterFolder: qwen38Drafter)
+        )
+
+        // Auto-fetch completion rejects weights whose safetensors header is still corrupt.
+        let (badCLI, _) = try makeCLI(in: root, body: """
+        echo '{"event":"complete","size_bytes":20,"total_bytes":20}'
+        exit 0
+        """)
+        let badOutcome = await DrafterAutoFetch.fetch(
+            pack: qwen4,
+            drafterFolder: qwen4Drafter,
+            downloader: downloader(cli: badCLI, home: root)
+        )
+        guard case .failedOpen(let reason) = badOutcome else {
+            return XCTFail("corrupt drafter safetensors header must not report installed, got \(badOutcome)")
+        }
+        XCTAssertTrue(reason.contains("model.safetensors"), reason)
+
+        // Installing valid safetensors weights succeeds and subsequent Play skips cleanly.
+        let (goodCLI, _) = try installingCLI(in: root, drafterFolder: qwen4Drafter)
+        let goodOutcome = await DrafterAutoFetch.fetch(
+            pack: qwen4,
+            drafterFolder: qwen4Drafter,
+            downloader: downloader(cli: goodCLI, home: root)
+        )
+        XCTAssertEqual(goodOutcome, .installed)
+        XCTAssertTrue(DrafterAutoFetch.hasValidLocalDrafter(atPack: qwen4, repoID: qwen4.path))
+        XCTAssertFalse(DrafterAutoFetch.hasCorruptLocalDrafter(atPack: qwen4, repoID: qwen4.path))
+        XCTAssertEqual(
+            decision(configuration(qwen4), generation: 5, gib: 64, row: stalePositiveRow),
             .skip(.drafterInstalled)
         )
     }
