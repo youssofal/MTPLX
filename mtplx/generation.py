@@ -14586,6 +14586,7 @@ def _restore_block_draft_near_prefix(
     draft_head_identity: str | None,
     policy_fingerprint: str | None,
     min_restore_tokens: int,
+    floor_on_ssd: bool = False,
     vision_splice: Any | None,
     inside_image: Callable[[Sequence[int], int], bool] | None,
     cache_factory: Callable[[], Any] | None,
@@ -14676,6 +14677,10 @@ def _restore_block_draft_near_prefix(
                         reforwards_last_token=not bool(getattr(entry, "has_recurrent", False)),
                     )
                 )
+            entry_is_ssd = bool(getattr(entry, "ssd_cache_hit", False)) or "ssd" in str(
+                getattr(entry, "cache_source", "ram") or "ram"
+            )
+            entry_floor = floor - 1 if (floor_on_ssd and not entry_is_ssd) else floor
             entry_len = int(getattr(entry, "prefix_len", 0) or 0)
             # Block drafting needs restore_point < len(prompt_ids) so at least
             # one suffix token runs through adapter.prefill to produce fresh
@@ -14684,7 +14689,7 @@ def _restore_block_draft_near_prefix(
             # lacking a saved drafter ring (matched == len(prompt_ids) == entry_len)
             # to probe an earlier checkpoint below len(prompt_ids).
             if (
-                matched <= floor
+                matched <= entry_floor
                 or matched < 2
                 or matched > entry_len
                 or matched > len(prompt_ids)
@@ -14714,7 +14719,7 @@ def _restore_block_draft_near_prefix(
                     boundary_probe = probe(restore_target)
                     if boundary_probe is not None:
                         achievable = int(boundary_probe[0])
-                if achievable <= floor or achievable >= len(prompt_ids):
+                if achievable <= entry_floor or achievable >= len(prompt_ids):
                     continue
                 if (
                     image_keyed
@@ -14725,7 +14730,7 @@ def _restore_block_draft_near_prefix(
             elif (
                 isinstance(session_bank, _SessionBankClass)
                 or not callable(prefix_restore_fn)
-            ) and (min(matched, len(prompt_ids)) - 1) <= floor:
+            ) and (min(matched, len(prompt_ids)) - 1) <= entry_floor:
                 # Non-recurrent restores leave 1 slot trimmed for seed re-forward;
                 # skip before consuming a reference lease when it cannot beat floor.
                 continue
@@ -14806,7 +14811,7 @@ def _restore_block_draft_near_prefix(
                     if boundary_used and phys_offset != restore_point:
                         continue
                     restore_point = phys_offset
-            if near_cache is None or not (floor < restore_point < len(prompt_ids)):
+            if near_cache is None or not (entry_floor < restore_point < len(prompt_ids)):
                 continue
             if image_keyed and inside_image is not None and inside_image(bank_key_ids, restore_point):
                 continue
@@ -15257,114 +15262,267 @@ def _maybe_generate_block_draft(
         policies_to_try = [effective_history_policy]
         if "cycle" not in policies_to_try:
             policies_to_try.append("cycle")
-        restored = None
-        _bd_exact_restore_kwargs: dict[str, Any] = {}
-        if _accepts_keyword(session_bank.restore, "require_mtp_history"):
-            _bd_exact_restore_kwargs["require_mtp_history"] = False
-        if _accepts_keyword(session_bank.restore, "require_block_draft_ring"):
-            _bd_exact_restore_kwargs["require_block_draft_ring"] = True
-        for pol in policies_to_try:
-            try:
-                cand = session_bank.restore(
-                    rt,
-                    bank_match_ids,
-                    mode=session_restore_mode,
-                    session_id=session_id,
-                    hidden_variant=base_hidden_variant,
-                    template_hash=session_template_hash,
-                    mtp_history_policy=pol,
-                    draft_head_identity=session_draft_head_identity,
-                    policy_fingerprint=session_policy_fingerprint,
-                    cache_factory=restore_cache_factory,
-                    **_bd_exact_restore_kwargs,
-                )
-            except Exception:
-                cand = None
-            if cand is not None and getattr(cand, "cache", None) is not None:
-                restored = cand
-                break
-        cache_restore_time_s = time.perf_counter() - restore_started
-        if restored is not None:
-            cand_len = int(getattr(getattr(restored, "entry", None), "prefix_len", 0) or 0)
-            cand_logits = getattr(restored, "logits", None)
-            safe_vision = (
-                vision_splice is None
-                or inside_image is None
-                or not inside_image(bank_key_ids, cand_len)
-            )
-            ring_store = _get_block_draft_ring_cache(rt)
-            ring_key = (
-                (cand_len, hash(tuple(bank_key_ids[:cand_len])))
-                if cand_len > 0
-                else None
-            )
-            cand_ring = (
-                ring_store.get(ring_key)
-                if ring_store is not None and ring_key is not None
-                else None
-            )
-            if cand_ring is not None and ring_store is not None and ring_key is not None:
-                ring_store.move_to_end(ring_key)
-            if cand_ring is None and cand_len > 0:
-                cand_ring = extract_ring_snapshot_from_entry(
-                    getattr(restored, "entry", None), cand_len
-                )
+
+        def _apply_bd_near_hit(
+            near_hit_tuple: tuple[Any, int, str, bool, float],
+            near_entry_map: dict[str, Any],
+        ) -> None:
+            nonlocal cache_restore_time_s, restored_cache, restored_entry
+            nonlocal used_near_hit, restored_length, restored_logits, restored_ring
+            nonlocal cache_source, ssd_cache_hit, ssd_cached_tokens, ssd_restore_s
+            near_cache, near_len, near_source, near_is_ssd, near_s = near_hit_tuple
             if (
-                safe_vision
-                and 0 < cand_len <= len(prompt_ids)
-                and (
-                    cand_len < len(prompt_ids)
-                    or (cand_logits is not None and cand_ring is not None)
-                )
+                restored_cache is not None
+                and restored_entry is not None
+                and near_cache is not restored_cache
+                and "reference_lease" in str(cache_source or "")
             ):
-                restored_cache = restored.cache
-                restored_entry = getattr(restored, "entry", None)
-                restored_length = cand_len
-                restored_logits = cand_logits
-                restored_ring = cand_ring
-                cache_source = str(
-                    getattr(restored, "restore_mode", session_restore_mode)
-                    or session_restore_mode
-                )
-                if "ssd" in cache_source:
-                    ssd_cache_hit = True
-                    ssd_cached_tokens = cand_len
-                    ssd_restore_s = cache_restore_time_s
-            elif (
-                "reference_lease" in str(getattr(restored, "restore_mode", "") or "")
-                and getattr(restored, "entry", None) is not None
-            ):
-                # Defensive guard if a custom bank returned an unusable equal-length
-                # lease without seed logits or drafter ring: return the lease right
-                # away so the bank keeps its live cache and near-prefix can probe an
-                # earlier checkpoint.
                 try:
-                    _unusable_entry = restored.entry
-                    _unusable_bounds = _inherited_gdn_boundaries(
-                        _unusable_entry,
-                        cand_len,
-                        budget_bytes=getattr(session_bank, "checkpoint_budget_bytes", None),
+                    _superseded_bounds = _inherited_gdn_boundaries(
+                        restored_entry,
+                        restored_length,
+                        budget_bytes=getattr(
+                            session_bank, "checkpoint_budget_bytes", None
+                        ),
                     )
-                    _ret = one_copy_lease_return(
+                    _sup_ret = one_copy_lease_return(
                         session_bank,
                         rt,
                         restore_mode="reference_lease",
-                        cache=restored.cache,
-                        mtp_history_cache=getattr(restored, "mtp_history_cache", None),
-                        token_ids=getattr(_unusable_entry, "token_ids", None),
-                        hidden=getattr(restored, "hidden", None),
-                        source=_unusable_entry,
-                        boundaries=_unusable_bounds,
+                        cache=restored_cache,
+                        mtp_history_cache=None,
+                        token_ids=getattr(restored_entry, "token_ids", None),
+                        hidden=None,
+                        source=restored_entry,
+                        boundaries=_superseded_bounds,
                     )
-                    if _ret is not None:
-                        _ret.give_back()
+                    if _sup_ret is not None:
+                        _sup_ret.give_back()
                 except Exception:
                     pass
+            cache_restore_time_s += near_s
+            restored_cache = near_cache
+            restored_entry = near_entry_map.get("entry")
+            used_near_hit = True
+            restored_length = near_len
+            restored_logits = None
+            ring_store = _get_block_draft_ring_cache(rt)
+            near_ring_key = (near_len, hash(tuple(bank_key_ids[:near_len])))
+            restored_ring = (
+                ring_store.get(near_ring_key) if ring_store is not None else None
+            )
+            if restored_ring is not None and ring_store is not None:
+                ring_store.move_to_end(near_ring_key)
+            if restored_ring is None and near_len > 0:
+                restored_ring = extract_ring_snapshot_from_entry(
+                    near_entry_map.get("entry"), near_len
+                )
+            cache_source = near_source
+            if near_is_ssd:
+                ssd_cache_hit = True
+                ssd_cached_tokens = near_len
+                ssd_restore_s = near_s
+            else:
+                ssd_cache_hit = False
+                ssd_cached_tokens = 0
+                ssd_restore_s = 0.0
+
+        # Probe usable RAM near-prefix checkpoints BEFORE cold SSD exact restore
+        # can retire a longer live RAM lease via _release_stale_session_leases
+        # (mirrors restore_or_prefill_prompt_state's floor_on_ssd ordering).
+        pre_near_tried = False
+        pre_near_floor = 0
+        if isinstance(session_bank, _SessionBankClass):
+            ram_exact_len = 0
+            for pol in policies_to_try:
+                try:
+                    _ram_plan = session_bank.restore_plan(
+                        bank_match_ids,
+                        model_path=str(getattr(rt, "model_path", "")),
+                        mtp_enabled=bool(getattr(rt, "mtp_enabled", True)),
+                        hidden_variant=base_hidden_variant,
+                        template_hash=session_template_hash,
+                        mtp_history_policy=pol,
+                        draft_head_identity=session_draft_head_identity,
+                        policy_fingerprint=session_policy_fingerprint,
+                        near_prefix=False,
+                        require_mtp_history=False,
+                        require_block_draft_ring=True,
+                        runtime=rt,
+                    )
+                    ram_exact_len = max(
+                        ram_exact_len, int(_ram_plan.get("reuse_tokens") or 0)
+                    )
+                except Exception:
+                    pass
+            cold_exact_len = 0
+            if ram_exact_len == 0:
+                _cold_probe = getattr(session_bank, "cold_exact_prefix_len", None)
+                if callable(_cold_probe):
+                    for pol in policies_to_try:
+                        try:
+                            _cand_cold = int(
+                                _cold_probe(
+                                    bank_match_ids,
+                                    model_path=str(getattr(rt, "model_path", "")),
+                                    mtp_enabled=bool(getattr(rt, "mtp_enabled", True)),
+                                    hidden_variant=base_hidden_variant,
+                                    template_hash=session_template_hash,
+                                    mtp_history_policy=pol,
+                                    draft_head_identity=session_draft_head_identity,
+                                    policy_fingerprint=session_policy_fingerprint,
+                                    require_mtp_history=False,
+                                )
+                                or 0
+                            )
+                            if (
+                                _cand_cold > 0
+                                and (
+                                    vision_splice is None
+                                    or inside_image is None
+                                    or not inside_image(bank_key_ids, _cand_cold)
+                                )
+                            ):
+                                cold_exact_len = max(cold_exact_len, _cand_cold)
+                        except Exception:
+                            pass
+            if ram_exact_len < len(prompt_ids):
+                pre_near_tried = True
+                pre_near_floor = ram_exact_len if ram_exact_len > 0 else cold_exact_len
+                _pre_near_entry_out: dict[str, Any] = {}
+                _pre_near_hit = _restore_block_draft_near_prefix(
+                    rt,
+                    prompt_ids,
+                    bank_key_ids,
+                    session_bank=session_bank,
+                    session_id=session_id,
+                    base_hidden_variant=base_hidden_variant,
+                    template_hash=session_template_hash,
+                    policies_to_try=policies_to_try,
+                    draft_head_identity=session_draft_head_identity,
+                    policy_fingerprint=session_policy_fingerprint,
+                    min_restore_tokens=pre_near_floor,
+                    floor_on_ssd=(ram_exact_len == 0 and cold_exact_len > 0),
+                    vision_splice=vision_splice,
+                    inside_image=inside_image,
+                    cache_factory=restore_cache_factory,
+                    abort_check=abort_check,
+                    entry_out=_pre_near_entry_out,
+                )
+                if _pre_near_hit is not None:
+                    _apply_bd_near_hit(_pre_near_hit, _pre_near_entry_out)
+
+        if restored_cache is None:
+            restored = None
+            _bd_exact_restore_kwargs: dict[str, Any] = {}
+            if _accepts_keyword(session_bank.restore, "require_mtp_history"):
+                _bd_exact_restore_kwargs["require_mtp_history"] = False
+            if _accepts_keyword(session_bank.restore, "require_block_draft_ring"):
+                _bd_exact_restore_kwargs["require_block_draft_ring"] = True
+            for pol in policies_to_try:
+                try:
+                    cand = session_bank.restore(
+                        rt,
+                        bank_match_ids,
+                        mode=session_restore_mode,
+                        session_id=session_id,
+                        hidden_variant=base_hidden_variant,
+                        template_hash=session_template_hash,
+                        mtp_history_policy=pol,
+                        draft_head_identity=session_draft_head_identity,
+                        policy_fingerprint=session_policy_fingerprint,
+                        cache_factory=restore_cache_factory,
+                        **_bd_exact_restore_kwargs,
+                    )
+                except Exception:
+                    cand = None
+                if cand is not None and getattr(cand, "cache", None) is not None:
+                    restored = cand
+                    break
+            cache_restore_time_s = time.perf_counter() - restore_started
+            if restored is not None:
+                cand_len = int(getattr(getattr(restored, "entry", None), "prefix_len", 0) or 0)
+                cand_logits = getattr(restored, "logits", None)
+                safe_vision = (
+                    vision_splice is None
+                    or inside_image is None
+                    or not inside_image(bank_key_ids, cand_len)
+                )
+                ring_store = _get_block_draft_ring_cache(rt)
+                ring_key = (
+                    (cand_len, hash(tuple(bank_key_ids[:cand_len])))
+                    if cand_len > 0
+                    else None
+                )
+                cand_ring = (
+                    ring_store.get(ring_key)
+                    if ring_store is not None and ring_key is not None
+                    else None
+                )
+                if cand_ring is not None and ring_store is not None and ring_key is not None:
+                    ring_store.move_to_end(ring_key)
+                if cand_ring is None and cand_len > 0:
+                    cand_ring = extract_ring_snapshot_from_entry(
+                        getattr(restored, "entry", None), cand_len
+                    )
+                if (
+                    safe_vision
+                    and 0 < cand_len <= len(prompt_ids)
+                    and (
+                        cand_len < len(prompt_ids)
+                        or (cand_logits is not None and cand_ring is not None)
+                    )
+                ):
+                    restored_cache = restored.cache
+                    restored_entry = getattr(restored, "entry", None)
+                    restored_length = cand_len
+                    restored_logits = cand_logits
+                    restored_ring = cand_ring
+                    cache_source = str(
+                        getattr(restored, "restore_mode", session_restore_mode)
+                        or session_restore_mode
+                    )
+                    if "ssd" in cache_source:
+                        ssd_cache_hit = True
+                        ssd_cached_tokens = cand_len
+                        ssd_restore_s = cache_restore_time_s
+                elif (
+                    "reference_lease" in str(getattr(restored, "restore_mode", "") or "")
+                    and getattr(restored, "entry", None) is not None
+                ):
+                    # Defensive guard if a custom bank returned an unusable equal-length
+                    # lease without seed logits or drafter ring: return the lease right
+                    # away so the bank keeps its live cache and near-prefix can probe an
+                    # earlier checkpoint.
+                    try:
+                        _unusable_entry = restored.entry
+                        _unusable_bounds = _inherited_gdn_boundaries(
+                            _unusable_entry,
+                            cand_len,
+                            budget_bytes=getattr(session_bank, "checkpoint_budget_bytes", None),
+                        )
+                        _ret = one_copy_lease_return(
+                            session_bank,
+                            rt,
+                            restore_mode="reference_lease",
+                            cache=restored.cache,
+                            mtp_history_cache=getattr(restored, "mtp_history_cache", None),
+                            token_ids=getattr(_unusable_entry, "token_ids", None),
+                            hidden=getattr(restored, "hidden", None),
+                            source=_unusable_entry,
+                            boundaries=_unusable_bounds,
+                        )
+                        if _ret is not None:
+                            _ret.give_back()
+                    except Exception:
+                        pass
         # C1 fix: when exact strict-prefix restore misses or finds only a short
         # prefix (e.g. compaction, mid-transcript edits, or stripped thinking
         # blocks), also probe near-prefix / GDN-boundary snapshots so S-Mode
         # block drafting preserves high prefix-cache hit rates.
-        if restored_length < len(prompt_ids):
+        if restored_length < len(prompt_ids) and (
+            not pre_near_tried or restored_length < pre_near_floor
+        ):
             _near_entry_out: dict[str, Any] = {}
             near_hit = _restore_block_draft_near_prefix(
                 rt,
@@ -15385,62 +15543,7 @@ def _maybe_generate_block_draft(
                 entry_out=_near_entry_out,
             )
             if near_hit is not None:
-                near_cache, near_len, near_source, near_is_ssd, near_s = near_hit
-                if (
-                    restored_cache is not None
-                    and restored_entry is not None
-                    and near_cache is not restored_cache
-                    and "reference_lease" in str(cache_source or "")
-                ):
-                    try:
-                        _superseded_bounds = _inherited_gdn_boundaries(
-                            restored_entry,
-                            restored_length,
-                            budget_bytes=getattr(
-                                session_bank, "checkpoint_budget_bytes", None
-                            ),
-                        )
-                        _sup_ret = one_copy_lease_return(
-                            session_bank,
-                            rt,
-                            restore_mode="reference_lease",
-                            cache=restored_cache,
-                            mtp_history_cache=None,
-                            token_ids=getattr(restored_entry, "token_ids", None),
-                            hidden=None,
-                            source=restored_entry,
-                            boundaries=_superseded_bounds,
-                        )
-                        if _sup_ret is not None:
-                            _sup_ret.give_back()
-                    except Exception:
-                        pass
-                cache_restore_time_s += near_s
-                restored_cache = near_cache
-                restored_entry = _near_entry_out.get("entry")
-                used_near_hit = True
-                restored_length = near_len
-                restored_logits = None
-                ring_store = _get_block_draft_ring_cache(rt)
-                near_ring_key = (near_len, hash(tuple(bank_key_ids[:near_len])))
-                restored_ring = (
-                    ring_store.get(near_ring_key) if ring_store is not None else None
-                )
-                if restored_ring is not None and ring_store is not None:
-                    ring_store.move_to_end(near_ring_key)
-                if restored_ring is None and near_len > 0:
-                    restored_ring = extract_ring_snapshot_from_entry(
-                        _near_entry_out.get("entry"), near_len
-                    )
-                cache_source = near_source
-                if near_is_ssd:
-                    ssd_cache_hit = True
-                    ssd_cached_tokens = near_len
-                    ssd_restore_s = near_s
-                else:
-                    ssd_cache_hit = False
-                    ssd_cached_tokens = 0
-                    ssd_restore_s = 0.0
+                _apply_bd_near_hit(near_hit, _near_entry_out)
 
     if prefill_callback is not None and restored_length > 0 and len(prompt_ids) > 0:
         _emit_prefill_restore_progress(

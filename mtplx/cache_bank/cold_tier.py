@@ -1405,6 +1405,7 @@ class SessionBankColdTier:
         draft_head_identity: str | None = None,
         policy_fingerprint: str | None = None,
         trunk_fingerprint: str | None = None,
+        require_mtp_history: bool | None = None,
     ) -> ColdRestoreRecord | None:
         if self.mode == "off":
             self._set_last_miss("ssd_cache_off")
@@ -1418,6 +1419,7 @@ class SessionBankColdTier:
             self._set_last_miss("ssd_empty_lookup")
             return None
         started = time.perf_counter()
+        first_ineligible_miss: str | None = None
         try:
             rows = self._candidate_rows(
                 tokens,
@@ -1430,17 +1432,60 @@ class SessionBankColdTier:
                 policy_fingerprint=policy_fingerprint,
                 trunk_fingerprint=trunk_fingerprint,
             )
+            need_mtp_hidden = require_mtp_history is not False
             for row in rows:
+                if int(row["format_version"]) == COLD_TIER_FORMAT_VERSION:
+                    epoch = row["mtp_snapshot_epoch"]
+                    if epoch is None or int(epoch) == int(row["snapshot_epoch"]):
+                        row_tokens = self._row_token_ids(row)
+                        if _starts_with(tokens, row_tokens):
+                            row_miss = _exact_row_mtp_miss_reason(
+                                row,
+                                lookup_len=len(tokens),
+                                prefix_len=len(row_tokens),
+                                hidden_variant=hidden_variant,
+                                mtp_history_policy=mtp_history_policy,
+                                require_mtp_history=require_mtp_history,
+                                trunk_fingerprint=trunk_fingerprint,
+                                draft_head_identity=draft_head_identity,
+                            )
+                            if row_miss is not None:
+                                first_ineligible_miss = first_ineligible_miss or row_miss
+                                continue
                 record = self._restore_row(row, tokens, started_s=started)
-                if record is not None:
-                    return record
+                if record is None:
+                    continue
+                need_seed_logits = need_mtp_hidden or len(tokens) <= len(record.token_ids)
+                if hidden_variant is not None and (
+                    (need_seed_logits and getattr(record, "logits", None) is None)
+                    or (need_mtp_hidden and getattr(record, "hidden", None) is None)
+                ):
+                    first_ineligible_miss = (
+                        first_ineligible_miss or "ssd_missing_mtp_generation_state"
+                    )
+                    continue
+                if (
+                    getattr(record, "mtp_history_snapshot", None) is None
+                    and _row_requires_committed_mtp(
+                        row,
+                        mtp_history_policy=mtp_history_policy,
+                        require_mtp_history=require_mtp_history,
+                        trunk_fingerprint=trunk_fingerprint,
+                        draft_head_identity=draft_head_identity,
+                    )
+                ):
+                    first_ineligible_miss = (
+                        first_ineligible_miss or "ssd_missing_mtp_history"
+                    )
+                    continue
+                return record
         except Exception as exc:
             self._inc("restore_failures")
             self._set_last_miss(f"ssd_restore_error:{type(exc).__name__}")
             logger.warning("SessionBank SSD restore failed: %s: %s", type(exc).__name__, exc)
             return None
         self._inc("restore_misses")
-        self._set_last_miss("ssd_prefix_miss")
+        self._set_last_miss(first_ineligible_miss or "ssd_prefix_miss")
         return None
 
     def exact_prefix_len(
@@ -1496,9 +1541,20 @@ class SessionBankColdTier:
                 )
                 if not (prefix and tokens[: len(prefix)] == prefix):
                     continue
-                if hidden_variant is not None and not _row_carries_generation_state(row):
-                    if require_mtp_history is not False or len(tokens) <= len(prefix):
-                        continue
+                if (
+                    _exact_row_mtp_miss_reason(
+                        row,
+                        lookup_len=len(tokens),
+                        prefix_len=len(prefix),
+                        hidden_variant=hidden_variant,
+                        mtp_history_policy=mtp_history_policy,
+                        require_mtp_history=require_mtp_history,
+                        trunk_fingerprint=trunk_fingerprint,
+                        draft_head_identity=draft_head_identity,
+                    )
+                    is not None
+                ):
+                    continue
                 return len(prefix)
         except Exception as exc:
             logger.warning(
@@ -4744,6 +4800,73 @@ def _policy_compatible(entry_policy: str | None, lookup_policy: str | None) -> b
     if entry_policy is None or lookup_policy is None:
         return False
     return entry_policy in _COMMITTED_CACHE_POLICIES and lookup_policy in _COMMITTED_CACHE_POLICIES
+
+
+def _committed_history_required(
+    mtp_history_policy: str | None,
+    require_mtp_history: bool | None = None,
+) -> bool:
+    if require_mtp_history is not None:
+        return bool(require_mtp_history)
+    normalized = (mtp_history_policy or "cycle").strip().lower().replace("-", "_")
+    normalized = {
+        "full": "committed",
+        "lastwindow": "last_window",
+        "window": "last_window",
+    }.get(normalized, normalized)
+    return normalized in _COMMITTED_CACHE_POLICIES
+
+
+def _row_requires_committed_mtp(
+    row: sqlite3.Row,
+    *,
+    mtp_history_policy: str | None,
+    require_mtp_history: bool | None,
+    trunk_fingerprint: str | None = None,
+    draft_head_identity: str | None = None,
+) -> bool:
+    if not _committed_history_required(mtp_history_policy, require_mtp_history):
+        return False
+    if trunk_fingerprint is None or require_mtp_history is True:
+        return True
+    return (
+        mtp_history_policy is None
+        or _policy_compatible(row["mtp_history_policy"], mtp_history_policy)
+    ) and (
+        draft_head_identity is None
+        or row["draft_head_identity"] == draft_head_identity
+    )
+
+
+def _exact_row_mtp_miss_reason(
+    row: sqlite3.Row,
+    *,
+    lookup_len: int,
+    prefix_len: int,
+    hidden_variant: str | None,
+    mtp_history_policy: str | None,
+    require_mtp_history: bool | None,
+    trunk_fingerprint: str | None = None,
+    draft_head_identity: str | None = None,
+) -> str | None:
+    """Return the miss reason if a manifest row cannot serve this lookup's MTP needs."""
+
+    need_mtp_hidden = require_mtp_history is not False
+    if hidden_variant is not None and not _row_carries_generation_state(row):
+        if need_mtp_hidden or lookup_len <= prefix_len:
+            return "ssd_missing_mtp_generation_state"
+    if (
+        row["mtp_snapshot_epoch"] is None
+        and _row_requires_committed_mtp(
+            row,
+            mtp_history_policy=mtp_history_policy,
+            require_mtp_history=require_mtp_history,
+            trunk_fingerprint=trunk_fingerprint,
+            draft_head_identity=draft_head_identity,
+        )
+    ):
+        return "ssd_missing_mtp_history"
+    return None
 
 
 def _row_carries_generation_state(row: sqlite3.Row) -> bool:

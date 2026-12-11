@@ -1043,6 +1043,60 @@ def _a_prefill_ended_at(entry: Any, length: int) -> bool:
     )
 
 
+def _recurrent_boundary_record(entry: Any, matched: int) -> tuple[Any, ...] | None:
+    """Newest in-RAM restorable recurrent boundary record at or below ``matched``."""
+
+    best: tuple[Any, ...] | None = None
+    best_pos = 0
+    for record in getattr(entry, "gdn_boundaries", None) or ():
+        boundary = int(record[0])
+        if (
+            boundary <= int(matched)
+            and boundary > best_pos
+            and _restorable_boundary(entry.token_ids, boundary)
+        ):
+            best = record
+            best_pos = boundary
+    return best
+
+
+def _mtp_history_rewindable_to(entry: Any, restore_point: int) -> bool:
+    """Whether ``entry``'s retained MTP history rows can rewind to ``restore_point``."""
+
+    mtp_trim = _mtp_trim_tokens_for_entry(entry, restore_point)
+    if mtp_trim is None:
+        return False
+    mtp_ref = getattr(entry, "mtp_history_cache_ref", None)
+    if mtp_ref is not None:
+        mtp_rewind = (
+            _mtp_lease_advance(entry) if getattr(entry, "live_ref_only", False) else 0
+        )
+        return _cache_ref_trimmable_by(mtp_ref, mtp_rewind + int(mtp_trim))
+    mtp_snap = getattr(entry, "mtp_history_snapshot", None)
+    if mtp_snap is not None and int(mtp_trim) > 0:
+        for layer_state in getattr(mtp_snap, "states", ()) or ():
+            if isinstance(layer_state, (tuple, list)) and len(layer_state) >= 2:
+                k = layer_state[0]
+                if isinstance(k, (tuple, list)) and len(k) > 0:
+                    k = k[0]
+                shape = getattr(k, "shape", None)
+                if shape is not None and len(shape) == 4 and int(shape[2]) < int(mtp_trim):
+                    return False
+    return True
+
+
+def _committed_mtp_checkpoint_serves(
+    entry: Any,
+    restore_point: int,
+    record: tuple[Any, ...] | None = None,
+) -> bool:
+    """Whether a recurrent checkpoint at ``restore_point`` serves a committed-MTP restore."""
+
+    if record is not None and (len(record) <= 2 or record[2] is None):
+        return False
+    return _mtp_history_rewindable_to(entry, restore_point)
+
+
 def _recurrent_restore_point(entry: Any, matched: int) -> int:
     """Where a partial restore of a recurrent entry lands: the newest stored
     recurrent boundary at or below ``matched``. Boundaries still behind the
@@ -1052,12 +1106,8 @@ def _recurrent_restore_point(entry: Any, matched: int) -> int:
     records = list(getattr(entry, "gdn_boundaries", None) or ())
     if not records:
         return int(matched) if getattr(entry, "gdn_boundary_loader", None) else 0
-    best = 0
-    for record in records:
-        boundary = int(record[0])
-        if boundary <= int(matched) and _restorable_boundary(entry.token_ids, boundary):
-            best = max(best, boundary)
-    return best
+    record = _recurrent_boundary_record(entry, matched)
+    return int(record[0]) if record is not None else 0
 
 
 def _restorable_boundary(token_ids: Any, boundary: int) -> bool:
@@ -1150,7 +1200,12 @@ def _near_candidate_serves(
             if require_suffix_token and prompt_len is not None
             else matched
         )
-        restore_point = _recurrent_restore_point(entry, probe_cap)
+        record = _recurrent_boundary_record(entry, probe_cap)
+        restore_point = (
+            int(record[0])
+            if record is not None
+            else _recurrent_restore_point(entry, probe_cap)
+        )
         if restore_point <= int(floor):
             return False
         if (
@@ -1165,6 +1220,10 @@ def _near_candidate_serves(
             and not _has_valid_boundary_logits(entry, restore_point)
         ):
             return False
+        if committed_required and not _committed_mtp_checkpoint_serves(
+            entry, restore_point, record
+        ):
+            return False
     else:
         # The restore trims the cache to one slot short of the match (the seed
         # slot); a cache that cannot reach that far fails the trim and the
@@ -1177,6 +1236,8 @@ def _near_candidate_serves(
         if require_suffix_token and effective_point <= int(floor):
             return False
         if effective_point < int(getattr(entry, "restore_floor_tokens", 0) or 0):
+            return False
+        if committed_required and not _mtp_history_rewindable_to(entry, matched):
             return False
     return True
 
@@ -4357,6 +4418,10 @@ class SessionBank:
                 _mtp_trim = _mtp_trim_tokens_for_entry(_entry, _effective)
                 if _has_mtp and _mtp_trim is None:
                     return False, _effective, _has_mtp, False
+                if committed_required and not _mtp_history_rewindable_to(
+                    _entry, _effective
+                ):
+                    return False, _effective, _has_mtp, False
                 if _entry.live_ref_only:
                     if not _cache_ref_trimmable_to(_entry.cache_ref, _effective):
                         return False, _effective, _has_mtp, False
@@ -4376,6 +4441,8 @@ class SessionBank:
                         return False, _effective, _has_mtp, False
                 _mtp_trim = _mtp_trim_tokens_for_entry(_entry, _cand)
                 if _has_mtp and _mtp_trim is None:
+                    return False, _effective, _has_mtp, False
+                if committed_required and not _mtp_history_rewindable_to(_entry, _cand):
                     return False, _effective, _has_mtp, False
 
             return True, _effective, _has_mtp, False
@@ -6222,6 +6289,18 @@ class SessionBank:
             self.cold_tier, "SUPPORTS_TRUNK_FINGERPRINT", False
         ):
             cold_lookup_kwargs["trunk_fingerprint"] = trunk_fingerprint
+        if require_mtp_history is not None:
+            try:
+                sig = inspect.signature(lookup)
+                if "require_mtp_history" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                ):
+                    cold_lookup_kwargs["require_mtp_history"] = bool(
+                        require_mtp_history
+                    )
+            except (TypeError, ValueError):
+                pass
         record = lookup(
             token_ids,
             model_path=str(runtime.model_path),
@@ -7484,13 +7563,24 @@ class SessionBank:
                     continue
                 if len(key) == len(tokens) and require_block_draft_ring and len(tokens) >= 2:
                     if entry.has_recurrent:
-                        best = max(
-                            best, _recurrent_restore_point(entry, len(tokens) - 1)
+                        record = _recurrent_boundary_record(entry, len(tokens) - 1)
+                        reach = (
+                            int(record[0])
+                            if record is not None
+                            else _recurrent_restore_point(entry, len(tokens) - 1)
                         )
+                        if not committed_required or (
+                            reach > 0
+                            and _committed_mtp_checkpoint_serves(entry, reach, record)
+                        ):
+                            best = max(best, reach)
                     elif len(tokens) - 1 >= int(
                         getattr(entry, "restore_floor_tokens", 0) or 0
                     ):
-                        best = max(best, len(tokens) - 1)
+                        if not committed_required or _mtp_history_rewindable_to(
+                            entry, len(tokens)
+                        ):
+                            best = max(best, len(tokens) - 1)
                 continue
             candidate = _near_prefix_candidate_len(
                 entry, tokens, allow_block_prefix=True, **knobs
@@ -7503,13 +7593,27 @@ class SessionBank:
                     if require_block_draft_ring
                     else int(candidate)
                 )
-                reach = _recurrent_restore_point(entry, probe_cap)
+                record = _recurrent_boundary_record(entry, probe_cap)
+                reach = (
+                    int(record[0])
+                    if record is not None
+                    else _recurrent_restore_point(entry, probe_cap)
+                )
+                if committed_required and (
+                    reach <= 0
+                    or not _committed_mtp_checkpoint_serves(entry, reach, record)
+                ):
+                    continue
             else:
                 reach = (
                     min(int(candidate), len(tokens) - 1)
                     if require_block_draft_ring and int(candidate) >= len(tokens)
                     else int(candidate)
                 )
+                if committed_required and not _mtp_history_rewindable_to(
+                    entry, int(candidate)
+                ):
+                    continue
             best = max(best, reach)
         return int(best)
 
@@ -7747,6 +7851,21 @@ class SessionBank:
             self._evict_entry(entry, reason=reason, cancel_queued_persistence=False)
             moved += 1
         return {"entries": moved, "held_bytes": held, "longest_prefix_tokens": longest}
+
+    def entries_no_disk_can_take_bytes(self, keys: Any) -> int:
+        """RAM bytes held by ``keys`` that ``release_entries_no_disk_can_take`` would free."""
+
+        total = 0
+        seen: set[int] = set()
+        for key in keys or ():
+            entry = self._entries.get(tuple(key))
+            if entry is None or id(entry) in seen or self.entry_is_durable(entry):
+                continue
+            if self._persistence_pending_for(entry):
+                continue
+            seen.add(id(entry))
+            total += int(entry.held_nbytes)
+        return total
 
     def release_entries_no_disk_can_take(
         self, keys: Any, *, reason: str = "released_no_ssd"

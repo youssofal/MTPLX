@@ -30777,13 +30777,58 @@ def _run_prefill_admission(
         and refusal_deficit(now, current) > 0
     ):
         try:
-            released = release_fn(kept_keys, reason="prefill_admission_released_no_ssd")
-            receipt["kept_session_entries_released_no_ssd"] = released
-            if int((released or {}).get("entries") or 0) > 0:
-                clear_pool()
-                now = measure()
-                steps.append("same_conversation_released_no_ssd")
-                replan("same_conversation_released_no_ssd", released.get("entries"))
+            # Price reclaimable kept bytes (plus any idle vision tower Step 10
+            # can free) before discarding the conversation's only warm copy:
+            # if even full reclamation leaves this request over the hard cap,
+            # releasing it still ends in 507 and breaks the next compatible turn.
+            price_no_disk_fn = getattr(
+                session_bank, "entries_no_disk_can_take_bytes", None
+            )
+            if callable(price_no_disk_fn):
+                reclaimable_kept_bytes = int(price_no_disk_fn(kept_keys) or 0)
+            else:
+                reclaimable_kept_bytes = sum(
+                    int(row.get("held_bytes") or 0)
+                    for row in kept_rows
+                    if row.get("resident")
+                    and not row.get("durable")
+                    and not row.get("ssd_write_pending")
+                )
+            extra_reclaimable_bytes = 0
+            idle_vision_fn = getattr(runtime, "idle_vision_bytes", None)
+            if callable(idle_vision_fn) and callable(
+                getattr(runtime, "release_idle_vision", None)
+            ):
+                extra_reclaimable_bytes += max(0, int(idle_vision_fn() or 0))
+            reclaimable_total = reclaimable_kept_bytes + extra_reclaimable_bytes
+            projected_system = now["system"]
+            if projected_system is not None and reclaimable_total > 0:
+                projected_wired = (
+                    max(0, int(projected_system.wired_bytes) - reclaimable_total)
+                    if projected_system.wired_bytes is not None
+                    else None
+                )
+                projected_system = replace(
+                    projected_system,
+                    available_bytes=int(projected_system.available_bytes)
+                    + reclaimable_total,
+                    wired_bytes=projected_wired,
+                )
+            projected_now = {
+                **now,
+                "engine": max(0, int(now["engine"]) - reclaimable_total),
+                "system": projected_system,
+            }
+            if reclaimable_kept_bytes > 0 and refusal_deficit(projected_now, current) <= 0:
+                released = release_fn(
+                    kept_keys, reason="prefill_admission_released_no_ssd"
+                )
+                receipt["kept_session_entries_released_no_ssd"] = released
+                if int((released or {}).get("entries") or 0) > 0:
+                    clear_pool()
+                    now = measure()
+                    steps.append("same_conversation_released_no_ssd")
+                    replan("same_conversation_released_no_ssd", released.get("entries"))
         except Exception as exc:
             receipt["kept_session_entries_release_error"] = repr(exc)
             step_errors.append(exc)

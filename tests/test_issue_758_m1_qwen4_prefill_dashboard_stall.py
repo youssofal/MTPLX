@@ -2976,3 +2976,740 @@ def test_r2_p2_packaged_dashboard_bundle_has_cancelled_and_cached_rate_fix() -> 
     js = bundle_path.read_text(encoding="utf-8")
     assert 'phase==="cancelled"' in js and "delete " in js and "activePrefillByRequest" in js
     assert re.search(r"tokens_done-\([^)]*cached_tokens\?\?0\)", js) is not None
+
+
+# ===========================================================================
+# Part 6: Review Round 3 Fixes (P1 #1 - #4)
+# ===========================================================================
+
+
+def test_r3_p1_1_older_ssd_exact_prefix_does_not_evict_longer_ram_checkpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """R3 P1 #1: On default SSD-enabled servers, retrying a 60,020-token prompt
+    against a 60,050-token lease or an equal-length 60,020-token no-ring lease
+    (each with a 60,000 checkpoint) PLUS an older 1,024-token exact prefix on
+    SSD must restore 60,000 from RAM and forward ONLY 20 tokens instead of
+    letting the 1,024-token SSD restore retire the live lease. When SSD holds
+    a genuinely longer exact prefix than RAM, SSD wins and retires the stale
+    RAM lease normally."""
+    from mtplx.cache_bank.cold_tier import SessionBankColdTier
+
+    rt, _unused_bank, base_identity, gib, limit_bytes = _make_64gb_qwen4_admission_env(
+        monkeypatch, tmp_path, active_gib=45.5, limit_gib=48.0
+    )
+    prompt_60020 = list(range(1, 60_021))
+    ssd_prefix_1024 = prompt_60020[:1_024]
+    bd_identity = {
+        **base_identity,
+        "require_mtp_history": False,
+        "require_block_draft_ring": True,
+    }
+    monkeypatch.setattr(
+        "mtplx.block_draft.load_or_cached_block_drafter",
+        lambda r, p: SimpleNamespace(),
+    )
+
+    seen_call: dict[str, Any] = {}
+
+    def fake_generate_block_draft(rt_arg, pids, **kwargs):
+        seen_call["prompt_len"] = len(pids)
+        seen_call["restored_length"] = kwargs["restored_length"]
+        seen_call["restored_cache"] = kwargs["restored_cache"]
+        seen_call["cache_offset"] = (
+            kwargs["restored_cache"][1].offset if kwargs["restored_cache"] is not None else None
+        )
+        return _fake_bd_result(len(pids))
+
+    monkeypatch.setattr("mtplx.block_draft.generate_block_draft", fake_generate_block_draft)
+
+    for case_name, lease_tokens in (
+        ("strict_prefix_60050_lease", prompt_60020 + list(range(200_000, 200_030))),
+        ("equal_len_60020_noring_lease", list(prompt_60020)),
+    ):
+        cold_tier = SessionBankColdTier(
+            base_dir=tmp_path / f"r3_p1_1_{case_name}",
+            mode="on",
+            max_bytes=256 * 1024 * 1024,
+            min_prefix_tokens=64,
+        )
+        try:
+            bank = SessionBank(
+                max_bytes=4 * gib,
+                per_session_max_bytes=4 * gib,
+                cold_tier=cold_tier,
+            )
+            sess_id = f"pi-r3-1-{case_name}"
+            # Seed older 1,024-token exact prefix onto SSD for the same session.
+            old_trunk = [_DummyRecurrentCache(1.0), _DummyKVCache(1_024)]
+            old_entry = bank.put(
+                runtime=rt,
+                token_ids=ssd_prefix_1024,
+                cache=old_trunk,
+                logits=mx.zeros((1, 32), dtype=mx.float32),
+                hidden=None,
+                hidden_variant="post_norm",
+                keep_live_ref=False,
+                session_id=sess_id,
+                template_hash="tmpl-1",
+                mtp_history_policy="committed",
+                draft_head_identity="draft-1",
+                policy_fingerprint="fp-1",
+                gdn_boundaries=[(1_024, snapshot_untrimmable_cache(old_trunk), None)],
+                mtp_history_snapshot=None,
+                snapshot_epoch=1_024,
+            )
+            assert old_entry is not None
+            assert cold_tier.flush(timeout_s=10.0) is True
+            bank._entries.clear()
+
+            # Now install the live 60K one-copy RAM lease with checkpoint at 60,000.
+            live_cache = [
+                _DummyRecurrentCache(6.0),
+                _DummyKVCache(len(lease_tokens), one_copy=True),
+            ]
+            entry = bank.put(
+                runtime=rt,
+                token_ids=lease_tokens,
+                cache=live_cache,
+                logits=mx.zeros((1, 32), dtype=mx.float32),
+                hidden=None,
+                hidden_variant="post_norm",
+                keep_live_ref=True,
+                session_id=sess_id,
+                template_hash="tmpl-1",
+                mtp_history_policy="committed",
+                draft_head_identity="draft-1",
+                policy_fingerprint="fp-1",
+                gdn_boundaries=[(60_000, snapshot_untrimmable_cache(live_cache), None)],
+                mtp_history_snapshot=None,
+                snapshot_epoch=len(lease_tokens),
+                nbytes_override=int(2.2 * gib),
+            )
+            assert entry is not None and entry.cache_ref is live_cache
+            assert (
+                bank.cold_exact_prefix_len(
+                    prompt_60020,
+                    model_path=str(rt.model_path),
+                    mtp_enabled=True,
+                    hidden_variant="post_norm",
+                    template_hash="tmpl-1",
+                    mtp_history_policy="committed",
+                    draft_head_identity="draft-1",
+                    policy_fingerprint="fp-1",
+                    require_mtp_history=False,
+                )
+                == 1_024
+            )
+
+            # Admission credits 60,000 and admits cleanly.
+            plan = bank.restore_plan(prompt_60020, near_prefix=True, runtime=rt, **bd_identity)
+            assert plan["reuse_tokens"] == 60_000, case_name
+
+            seen_call.clear()
+            out = _maybe_generate_block_draft(
+                rt,
+                prompt_60020,
+                sampler=SamplerConfig(temperature=0.0),
+                max_tokens=16,
+                seed=0,
+                stop_token_ids=None,
+                token_callback=None,
+                prefill_callback=None,
+                vision_splice=None,
+                smode_session=None,
+                mode="mtp",
+                constraint=None,
+                first_token_logprobs_top_k=None,
+                session_bank=bank,
+                session_id=sess_id,
+                session_restore_mode="reference",
+                session_template_hash="tmpl-1",
+                session_draft_head_identity="draft-1",
+                session_policy_fingerprint="fp-1",
+                mtp_history_policy="committed",
+                capture_final_state=False,
+                commit_prompt_state_to_bank=False,
+            )
+            assert out is not None, case_name
+            assert seen_call["restored_length"] == 60_000, case_name
+            assert seen_call["restored_cache"] is live_cache, case_name
+            assert seen_call["cache_offset"] == 60_000, case_name
+            assert seen_call["prompt_len"] - seen_call["restored_length"] == 20, case_name
+            assert out.stats.ssd_cache_hit is False, case_name
+            assert not any(
+                ev.get("reason") == "superseded_session_lease" for ev in bank.eviction_log
+            ), case_name
+        finally:
+            cold_tier.close()
+
+    # Control: when SSD holds a LONGER exact prefix (2,048) than RAM's stale
+    # checkpoint (1,000), SSD wins and retires the stale RAM lease normally.
+    cold_longer = SessionBankColdTier(
+        base_dir=tmp_path / "r3_p1_1_longer_ssd_wins",
+        mode="on",
+        max_bytes=256 * 1024 * 1024,
+        min_prefix_tokens=64,
+    )
+    try:
+        bank_ctrl = SessionBank(
+            max_bytes=4 * gib,
+            per_session_max_bytes=4 * gib,
+            cold_tier=cold_longer,
+        )
+        ctrl_prompt = list(range(1, 2_069))
+        ssd_2048 = ctrl_prompt[:2_048]
+        ssd_trunk = [_DummyRecurrentCache(2.0), _DummyKVCache(2_048)]
+        assert (
+            bank_ctrl.put(
+                runtime=rt,
+                token_ids=ssd_2048,
+                cache=ssd_trunk,
+                logits=mx.zeros((1, 32), dtype=mx.float32),
+                hidden=None,
+                hidden_variant="post_norm",
+                keep_live_ref=False,
+                session_id="pi-ctrl-ssd",
+                template_hash="tmpl-1",
+                mtp_history_policy="committed",
+                draft_head_identity="draft-1",
+                policy_fingerprint="fp-1",
+                gdn_boundaries=[(2_048, snapshot_untrimmable_cache(ssd_trunk), None)],
+                mtp_history_snapshot=None,
+                snapshot_epoch=2_048,
+            )
+            is not None
+        )
+        assert cold_longer.flush(timeout_s=10.0) is True
+        bank_ctrl._entries.clear()
+
+        stale_tokens = ctrl_prompt[:1_024] + list(range(900_000, 900_026))
+        stale_cache = [_DummyRecurrentCache(1.0), _DummyKVCache(len(stale_tokens), one_copy=True)]
+        stale_entry = bank_ctrl.put(
+            runtime=rt,
+            token_ids=stale_tokens,
+            cache=stale_cache,
+            logits=mx.zeros((1, 32), dtype=mx.float32),
+            hidden=None,
+            hidden_variant="post_norm",
+            keep_live_ref=True,
+            session_id="pi-ctrl-ssd",
+            template_hash="tmpl-1",
+            mtp_history_policy="committed",
+            draft_head_identity="draft-1",
+            policy_fingerprint="fp-1",
+            gdn_boundaries=[(1_000, snapshot_untrimmable_cache(stale_cache), None)],
+            mtp_history_snapshot=None,
+            snapshot_epoch=len(stale_tokens),
+            nbytes_override=int(512 * 1024 * 1024),
+        )
+        assert stale_entry is not None
+        seen_call.clear()
+        out_ctrl = _maybe_generate_block_draft(
+            rt,
+            ctrl_prompt,
+            sampler=SamplerConfig(temperature=0.0),
+            max_tokens=16,
+            seed=0,
+            stop_token_ids=None,
+            token_callback=None,
+            prefill_callback=None,
+            vision_splice=None,
+            smode_session=None,
+            mode="mtp",
+            constraint=None,
+            first_token_logprobs_top_k=None,
+            session_bank=bank_ctrl,
+            session_id="pi-ctrl-ssd",
+            session_restore_mode="reference",
+            session_template_hash="tmpl-1",
+            session_draft_head_identity="draft-1",
+            session_policy_fingerprint="fp-1",
+            mtp_history_policy="committed",
+            capture_final_state=False,
+            commit_prompt_state_to_bank=False,
+        )
+        assert out_ctrl is not None
+        assert seen_call["restored_length"] == 2_048
+        assert seen_call["prompt_len"] - seen_call["restored_length"] == 20
+        assert out_ctrl.stats.ssd_cache_hit is True
+        assert any(
+            ev.get("reason") == "superseded_session_lease" for ev in bank_ctrl.eviction_log
+        )
+        assert stale_entry.cache_ref is None
+    finally:
+        cold_longer.close()
+
+
+def test_r3_p1_2_committed_mtp_rejects_checkpoint_outside_mtp_window_and_without_hidden(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """R3 P1 #2: On a 131,100-token prompt whose automatic last_window policy
+    retained only the last 8,192 MTP history rows, a recurrent checkpoint at
+    60,000 (no boundary hidden state AND/OR outside the 8,192 MTP window) must
+    credit 0 for committed-MTP restore_plan, session_coverage_tokens, and
+    _live_session_prefix_tokens, while block drafting (require_mtp_history=False)
+    still credits 60,000. A checkpoint inside the 8,192 window WITH boundary
+    hidden state still credits normally."""
+    from mtplx.cache_state import snapshot_cache
+    from mtplx.engine_session import EngineSessionManager
+    from mtplx.token_ids import as_token_tuple
+
+    rt, _unused_bank, base_identity, gib, limit_bytes = _make_64gb_qwen4_admission_env(
+        monkeypatch, tmp_path, active_gib=45.5, limit_gib=48.0
+    )
+    prompt_131k = list(range(1, 131_101))
+    retry_60020 = prompt_131k[:60_020]
+    retry_125020 = prompt_131k[:125_020]
+    hidden_vec = mx.zeros((1, 1, 16), dtype=mx.float16)
+
+    for storage_mode in ("live_lease", "clone_snapshot"):
+        for case_name, retry_prompt, ckpt_pos, ckpt_hidden, expected_mtp, expected_bd in (
+            ("60k_no_hidden_outside_window", retry_60020, 60_000, None, 0, 60_000),
+            ("60k_with_hidden_outside_window", retry_60020, 60_000, hidden_vec, 0, 60_000),
+            ("125k_no_hidden_inside_window", retry_125020, 125_000, None, 0, 125_000),
+            ("125k_with_hidden_inside_window", retry_125020, 125_000, hidden_vec, 125_000, 125_000),
+        ):
+            bank = SessionBank(max_bytes=4 * gib, per_session_max_bytes=4 * gib)
+            trunk_cache = [
+                _DummyRecurrentCache(5.0),
+                _DummyKVCache(131_100, one_copy=(storage_mode == "live_lease")),
+            ]
+            mtp_cache_8k = _DummyKVCache(8_192, one_copy=(storage_mode == "live_lease"))
+            boundary_rec = (ckpt_pos, snapshot_untrimmable_cache(trunk_cache), ckpt_hidden)
+            sess_id = f"pi-131k-{storage_mode}-{case_name}"
+            put_kwargs: dict[str, Any] = {
+                "runtime": rt,
+                "token_ids": prompt_131k,
+                "cache": trunk_cache,
+                "logits": mx.zeros((1, 32), dtype=mx.float32),
+                "hidden": hidden_vec,
+                "hidden_variant": "post_norm",
+                "keep_live_ref": (storage_mode == "live_lease"),
+                "session_id": sess_id,
+                "template_hash": "tmpl-1",
+                "mtp_history_policy": "last_window",
+                "draft_head_identity": "draft-1",
+                "policy_fingerprint": "fp-1",
+                "gdn_boundaries": [boundary_rec],
+                "snapshot_epoch": 131_100,
+                "mtp_snapshot_epoch": 131_100,
+                "nbytes_override": int(2.2 * gib),
+            }
+            if storage_mode == "live_lease":
+                put_kwargs["mtp_history_cache_ref"] = [mtp_cache_8k]
+            else:
+                put_kwargs["mtp_history_snapshot"] = snapshot_cache([mtp_cache_8k])
+            entry = bank.put(**put_kwargs)
+            assert entry is not None, (storage_mode, case_name)
+
+            sessions = EngineSessionManager(bank=bank)
+            sess = sessions.get_or_create(sess_id)
+            sess.committed_token_ids = as_token_tuple(prompt_131k)
+            state = SimpleNamespace(
+                runtime=rt,
+                args=SimpleNamespace(generation_mode="mtp", speculation="auto"),
+                compute_mode="lossless",
+                metal_memory_caps={"memory_limit_bytes": limit_bytes},
+                memory_plan=SimpleNamespace(
+                    kv_bytes_per_token_effective=40 * 1024,
+                    aux_bytes_per_token=12 * 1024,
+                    prefill_transient_bytes_per_token=0,
+                ),
+                sessions=sessions,
+                dashboard=SimpleNamespace(),
+            )
+
+            # Committed-MTP planning & coverage checks.
+            mtp_plan = bank.restore_plan(retry_prompt, near_prefix=True, **base_identity)
+            assert mtp_plan["reuse_tokens"] == expected_mtp, (storage_mode, case_name, mtp_plan)
+            mtp_cov = bank.session_coverage_tokens(
+                sess_id,
+                retry_prompt,
+                mtp_history_policy="committed",
+            )
+            assert mtp_cov == expected_mtp, (storage_mode, case_name, mtp_cov)
+            live_cov = openai_server._live_session_prefix_tokens(
+                state,
+                retry_prompt,
+                bank,
+                restore_identity=base_identity,
+            )
+            if expected_mtp == 0:
+                assert live_cov == 0, (storage_mode, case_name, live_cov)
+            else:
+                assert live_cov > 0, (storage_mode, case_name, live_cov)
+
+            # Block-drafter (require_mtp_history=False) still credits the trunk checkpoint.
+            bd_id = {**base_identity, "require_mtp_history": False, "require_block_draft_ring": True}
+            bd_plan = bank.restore_plan(retry_prompt, near_prefix=True, **bd_id)
+            assert bd_plan["reuse_tokens"] == expected_bd, (storage_mode, case_name, bd_plan)
+            bd_cov = bank.session_coverage_tokens(
+                sess_id,
+                retry_prompt,
+                mtp_history_policy="committed",
+                require_mtp_history=False,
+                require_block_draft_ring=True,
+            )
+            assert bd_cov == expected_bd, (storage_mode, case_name, bd_cov)
+
+            # On the primary 60K live-lease case, admission refuses cleanly at 0 credit.
+            if storage_mode == "live_lease" and case_name == "60k_no_hidden_outside_window":
+                receipt = openai_server._prefill_admission_shed(
+                    state,
+                    prompt_ids=retry_prompt,
+                    session_bank=bank,
+                    session_id=sess_id,
+                    max_new_tokens=256,
+                    mtp_depth=3,
+                    restore_mode="reference",
+                    commit_prompt_prefix=False,
+                    restore_identity=dict(base_identity),
+                )
+                assert receipt is not None and receipt.get("refused") is True
+                assert receipt.get("reusable_prefix_tokens") == 0
+
+
+def test_r3_p1_3_refused_bypass_preserves_only_warm_lease_for_next_block_draft_turn(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """R3 P1 #3: On a 64 GiB Mac (45.5 GiB active, 48 GiB cap, SSD off) with a
+    2.36 GB warm 60K trunk-only lease, a structured-output / logprob bypass that
+    still exceeds the 48 GiB hard cap even if the lease were freed MUST refuse
+    WITHOUT discarding the owner's only warm lease, so the next block-draft turn
+    still succeeds. When freeing the lease WOULD let the bypass fit, Step 9
+    still releases it and admits the request."""
+    rt, _unused_bank, base_identity, gib, limit_bytes = _make_64gb_qwen4_admission_env(
+        monkeypatch, tmp_path, active_gib=45.5, limit_gib=48.0
+    )
+    shared_60k = list(range(1, 60_001))
+    lease_tokens = shared_60k + list(range(200_000, 200_050))
+    req_tokens = shared_60k + list(range(300_000, 300_020))
+    lease_bytes = 2_362_232_172
+    bd_identity = {
+        **base_identity,
+        "require_mtp_history": False,
+        "require_block_draft_ring": True,
+    }
+
+    def _run_sequence(*, base_without_bank_bytes: int, expect_bypass_refused: bool):
+        bank = SessionBank(max_bytes=4 * gib, per_session_max_bytes=4 * gib, cold_tier=None)
+        live_cache = [_DummyRecurrentCache(4.0), _DummyKVCache(len(lease_tokens), one_copy=True)]
+        entry = bank.put(
+            runtime=rt,
+            token_ids=lease_tokens,
+            cache=live_cache,
+            logits=mx.zeros((1, 32), dtype=mx.float32),
+            hidden=None,
+            hidden_variant="post_norm",
+            keep_live_ref=True,
+            session_id="pi-64gb-r3",
+            template_hash="tmpl-1",
+            mtp_history_policy="committed",
+            draft_head_identity="draft-1",
+            policy_fingerprint="fp-1",
+            gdn_boundaries=[(60_000, snapshot_untrimmable_cache(live_cache), None)],
+            mtp_history_snapshot=None,
+            snapshot_epoch=len(lease_tokens),
+            nbytes_override=lease_bytes,
+        )
+        assert entry is not None
+        # Model a 2.36 GB live lease without allocating 2.36 GB of dummy tensors.
+        entry.lease_pinned_nbytes = lease_bytes
+        entry.oversized_nbytes = lease_bytes
+        assert entry.held_nbytes >= lease_bytes
+
+        # Dynamic allocator mock: credits every released bank byte immediately.
+        monkeypatch.setattr(
+            openai_server,
+            "_mlx_memory_stats_live",
+            lambda: {
+                "ok": True,
+                "active_memory_bytes": int(base_without_bank_bytes + bank.total_nbytes),
+                "cache_memory_bytes": 0,
+            },
+        )
+        monkeypatch.setattr(openai_server, "_read_system_memory", lambda: None)
+
+        state = SimpleNamespace(
+            runtime=rt,
+            args=SimpleNamespace(generation_mode="mtp", speculation="auto"),
+            compute_mode="lossless",
+            metal_memory_caps={"memory_limit_bytes": limit_bytes},
+            memory_plan=SimpleNamespace(
+                kv_bytes_per_token_effective=40 * 1024,
+                aux_bytes_per_token=12 * 1024,
+                prefill_transient_bytes_per_token=0,
+            ),
+            sessions=SimpleNamespace(bank=bank),
+            dashboard=SimpleNamespace(),
+        )
+
+        # 1. Initial block-draft turn fits with 60,000-token credit.
+        rec_bd1 = openai_server._prefill_admission_shed(
+            state,
+            prompt_ids=req_tokens,
+            session_bank=bank,
+            session_id="pi-64gb-r3",
+            max_new_tokens=256,
+            mtp_depth=3,
+            restore_mode="reference",
+            commit_prompt_prefix=False,
+            restore_identity=dict(bd_identity),
+        )
+        assert rec_bd1 is None or not rec_bd1.get("refused")
+
+        # 2. Structured-output / logprob bypass (committed-MTP identity, 0 credit).
+        rec_bypass = openai_server._prefill_admission_shed(
+            state,
+            prompt_ids=req_tokens,
+            session_bank=bank,
+            session_id="pi-64gb-r3",
+            max_new_tokens=256,
+            mtp_depth=3,
+            restore_mode="reference",
+            commit_prompt_prefix=False,
+            restore_identity=dict(base_identity),
+        )
+        assert rec_bypass is not None
+        if expect_bypass_refused:
+            assert rec_bypass.get("refused") is True
+            assert rec_bypass.get("reusable_prefix_tokens") == 0
+            assert "same_conversation_released_no_ssd" not in (
+                rec_bypass.get("reclamation_steps") or []
+            )
+            assert entry.token_ids in bank._entries
+            assert entry.cache_ref is live_cache
+
+            # 3. Subsequent compatible block-draft retry STILL gets 60,000 credit and succeeds!
+            rec_bd2 = openai_server._prefill_admission_shed(
+                state,
+                prompt_ids=req_tokens,
+                session_bank=bank,
+                session_id="pi-64gb-r3",
+                max_new_tokens=256,
+                mtp_depth=3,
+                restore_mode="reference",
+                commit_prompt_prefix=False,
+                restore_identity=dict(bd_identity),
+            )
+            assert rec_bd2 is None or not rec_bd2.get("refused"), f"retry failed: {rec_bd2}"
+            assert entry.token_ids in bank._entries
+        else:
+            assert not rec_bypass.get("refused"), f"should have fit after releasing lease: {rec_bypass}"
+            assert "same_conversation_released_no_ssd" in (
+                rec_bypass.get("reclamation_steps") or []
+            )
+            assert entry.token_ids not in bank._entries
+
+    # Case A (45.5 GiB active -> ~43.3 GiB base + 2.36 GB lease):
+    # Even freeing the 2.36 GB lease leaves projected usage > 48.0 GiB cap -> preserve lease!
+    _run_sequence(
+        base_without_bank_bytes=int(45.5 * gib) - lease_bytes,
+        expect_bypass_refused=True,
+    )
+    # Case B (Control: 41.0 GiB base + 2.36 GB lease = ~43.2 GiB active):
+    # Over 48.0 GiB with the lease held, but freeing 2.36 GB drops under 48.0 GiB -> release and admit!
+    _run_sequence(
+        base_without_bank_bytes=int(41.0 * gib),
+        expect_bypass_refused=False,
+    )
+
+
+def test_r3_p1_4_committed_mtp_ssd_lookup_continues_past_longer_trunk_only_row(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """R3 P1 #4: When SSD stores both a 59,904-token committed-MTP row and a
+    longer 60,000-token trunk-only row (with hidden absent, with seed hidden
+    present, or with stale manifest mtp_snapshot_epoch and missing decoded MTP
+    payload), committed-MTP exact_prefix_len and lookup MUST continue
+    longest-first past the ineligible 60,000 row, restore 59,904, and forward
+    only 116 suffix tokens, while require_mtp_history=False still uses 60,000."""
+    from mtplx.cache_bank.cold_tier import SessionBankColdTier
+    from mtplx.cache_state import snapshot_cache
+
+    rt = _make_bank_runtime(one_copy=False)
+    rt.model_path = str(tmp_path / "model-r3-4")
+    rt.make_mtp_cache = lambda: [_DummyKVCache(0)]
+
+    prompt_60020 = list(range(1, 60_021))
+    prefix_59904 = prompt_60020[:59_904]
+    prefix_60000 = prompt_60020[:60_000]
+    hidden_vec = mx.zeros((1, 1, 16), dtype=mx.float16)
+
+    for case_name, trunk_hidden, force_manifest_epoch in (
+        ("60k_trunk_hidden_absent", None, False),
+        ("60k_trunk_seed_hidden_present", hidden_vec, False),
+        ("60k_trunk_decoded_missing_mtp_payload", hidden_vec, True),
+    ):
+        cold_tier = SessionBankColdTier(
+            base_dir=tmp_path / f"r3_p1_4_{case_name}",
+            mode="on",
+            max_bytes=512 * 1024 * 1024,
+            min_prefix_tokens=64,
+        )
+        try:
+            bank = SessionBank(
+                max_bytes=512 * 1024 * 1024,
+                per_session_max_bytes=512 * 1024 * 1024,
+                cold_tier=cold_tier,
+            )
+            # Store compatible 59,904-token committed-MTP row first.
+            trunk_59k = [_DummyRecurrentCache(1.5), _DummyKVCache(59_904)]
+            mtp_59k = [_DummyKVCache(59_903)]
+            e59 = bank.put(
+                runtime=rt,
+                token_ids=prefix_59904,
+                cache=trunk_59k,
+                logits=mx.zeros((1, 32), dtype=mx.float32),
+                hidden=hidden_vec,
+                hidden_variant="post_norm",
+                keep_live_ref=False,
+                session_id="sess-r3-4",
+                template_hash="tmpl-1",
+                mtp_history_policy="committed",
+                draft_head_identity="draft-1",
+                policy_fingerprint="fp-1",
+                gdn_boundaries=[(59_904, snapshot_untrimmable_cache(trunk_59k), hidden_vec)],
+                mtp_history_snapshot=snapshot_cache(mtp_59k),
+                snapshot_epoch=59_904,
+                mtp_snapshot_epoch=59_904,
+            )
+            assert e59 is not None
+            assert cold_tier.flush(timeout_s=10.0) is True
+
+            # Store longer 60,000-token trunk-only row with matching identities.
+            trunk_60k = [_DummyRecurrentCache(2.5), _DummyKVCache(60_000)]
+            e60 = bank.put(
+                runtime=rt,
+                token_ids=prefix_60000,
+                cache=trunk_60k,
+                logits=mx.zeros((1, 32), dtype=mx.float32),
+                hidden=trunk_hidden,
+                hidden_variant="post_norm",
+                keep_live_ref=False,
+                session_id="sess-r3-4",
+                template_hash="tmpl-1",
+                mtp_history_policy="committed",
+                draft_head_identity="draft-1",
+                policy_fingerprint="fp-1",
+                gdn_boundaries=[(60_000, snapshot_untrimmable_cache(trunk_60k), None)],
+                mtp_history_snapshot=None,
+                snapshot_epoch=60_000,
+            )
+            assert e60 is not None
+            assert cold_tier.flush(timeout_s=10.0) is True
+            bank._entries.clear()
+
+            if force_manifest_epoch:
+                # Simulate a row whose manifest claims mtp_snapshot_epoch=60000
+                # even though its decoded payload carries no mtp_history_snapshot.
+                with cold_tier._connect() as conn:
+                    conn.execute(
+                        "UPDATE entries SET mtp_snapshot_epoch = snapshot_epoch WHERE prefix_len = 60000"
+                    )
+                    conn.commit()
+            else:
+                # Manifest probe must report 59,904 for committed MTP.
+                assert (
+                    bank.cold_exact_prefix_len(
+                        prompt_60020,
+                        model_path=str(rt.model_path),
+                        mtp_enabled=True,
+                        hidden_variant="post_norm",
+                        template_hash="tmpl-1",
+                        mtp_history_policy="committed",
+                        draft_head_identity="draft-1",
+                        policy_fingerprint="fp-1",
+                    )
+                    == 59_904
+                ), case_name
+
+            # Committed-MTP direct restore must skip 60,000 and restore 59,904.
+            restored = bank.restore(
+                rt,
+                prompt_60020,
+                mode="clone",
+                session_id="sess-r3-4",
+                hidden_variant="post_norm",
+                template_hash="tmpl-1",
+                mtp_history_policy="committed",
+                draft_head_identity="draft-1",
+                policy_fingerprint="fp-1",
+            )
+            assert restored is not None, case_name
+            assert restored.ssd_cache_hit is True, case_name
+            assert restored.entry.prefix_len == 59_904, case_name
+            assert restored.mtp_history_cache is not None, case_name
+            bank._entries.clear()
+
+            # Production restore_or_prefill_prompt_state must restore 59,904 and
+            # forward ONLY the 116-token suffix (never cold prefill 60,020).
+            forwarded: list[list[int]] = []
+
+            def fake_suffix(rt_arg, restored_arg, suffix_arg, **kwargs):
+                forwarded.append(list(suffix_arg))
+                restored_arg.cache[1].offset += len(suffix_arg)
+                return mx.zeros((1, 32), dtype=mx.float32), hidden_vec, 0.01, 0.0
+
+            def fail_cold(*args, **kwargs):
+                raise AssertionError(f"{case_name}: cold prefill must NOT run!")
+
+            monkeypatch.setattr("mtplx.generation._prefill_restored_prompt_suffix", fake_suffix)
+            monkeypatch.setattr("mtplx.generation._prefill_committed_mtp_history_streaming", fail_cold)
+            monkeypatch.setattr("mtplx.generation._prefill", fail_cold)
+
+            ps = restore_or_prefill_prompt_state(
+                rt,
+                prompt_60020,
+                base_hidden_variant="post_norm",
+                mtp_history_policy="committed",
+                session_bank=bank,
+                restore_mode="clone",
+                session_id="sess-r3-4",
+                template_hash="tmpl-1",
+                draft_head_identity="draft-1",
+                policy_fingerprint="fp-1",
+                store_prefix_snapshot=False,
+            )
+            assert ps.cache_hit is True, case_name
+            assert ps.ssd_cache_hit is True, case_name
+            assert ps.cached_tokens == 59_904, case_name
+            assert ps.suffix_tokens == 116, case_name
+            assert len(forwarded) == 1 and len(forwarded[0]) == 116, case_name
+
+            # Control: block-drafter (require_mtp_history=False) still gets 60,000!
+            bank._entries.clear()
+            assert (
+                bank.cold_exact_prefix_len(
+                    prompt_60020,
+                    model_path=str(rt.model_path),
+                    mtp_enabled=True,
+                    hidden_variant="post_norm",
+                    template_hash="tmpl-1",
+                    mtp_history_policy="committed",
+                    draft_head_identity="draft-1",
+                    policy_fingerprint="fp-1",
+                    require_mtp_history=False,
+                )
+                == 60_000
+            ), case_name
+            bd_restored = bank.restore(
+                rt,
+                prompt_60020,
+                mode="clone",
+                session_id="sess-r3-4",
+                hidden_variant="post_norm",
+                template_hash="tmpl-1",
+                mtp_history_policy="committed",
+                draft_head_identity="draft-1",
+                policy_fingerprint="fp-1",
+                require_mtp_history=False,
+            )
+            assert bd_restored is not None and bd_restored.entry.prefix_len == 60_000, case_name
+        finally:
+            cold_tier.close()
