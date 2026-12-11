@@ -2060,6 +2060,79 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertNil(gemma.compatibleContextWindowOverride())
     }
 
+    func testQwen4DeclaredCheckpointWindowBeatsFamilyCatalog() throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let moeDir = root.appendingPathComponent("qwen4-35b", isDirectory: true)
+        try FileManager.default.createDirectory(at: moeDir, withIntermediateDirectories: true)
+        try #"{"model_type": "qwen4_moe_text", "text_config": {"max_position_embeddings": 1048576}}"#
+            .write(to: moeDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+
+        // The engine serves the window the Qwen4 checkpoint declares (this
+        // pack's config.json says 1M, and the server resolves its model max
+        // from it); the app must not silently clamp Qwen4-35B-A3B back to 256k.
+        XCTAssertEqual(MTPLXModelOption.modelFamily(for: moeDir.path), "qwen4_moe")
+        XCTAssertEqual(MTPLXModelOption.maxContextWindow(for: moeDir.path), 1_048_576)
+
+        let configuration = MTPLXAppConfiguration(
+            model: moeDir.path,
+            contextWindow: 1_048_576,
+            contextWindowModelFamily: "qwen4_moe"
+        )
+        XCTAssertEqual(configuration.compatibleContextWindowOverride(), 1_048_576)
+
+        // A checkpoint that declares 262k stays at 262k: the declared value
+        // REPLACES the catalog, even for a 1M family (qwen4_moe) or Flash-Next.
+        let flashDir = root.appendingPathComponent("flash-next", isDirectory: true)
+        try FileManager.default.createDirectory(at: flashDir, withIntermediateDirectories: true)
+        try #"{"model_type": "qwen4_exp_text", "text_config": {"max_position_embeddings": 262144}}"#
+            .write(to: flashDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(MTPLXModelOption.maxContextWindow(for: flashDir.path), 262_144)
+
+        let cappedMoeDir = root.appendingPathComponent("qwen4-35b-262k", isDirectory: true)
+        try FileManager.default.createDirectory(at: cappedMoeDir, withIntermediateDirectories: true)
+        try #"{"model_type": "qwen4_moe_text", "text_config": {"max_position_embeddings": 262144}}"#
+            .write(to: cappedMoeDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(MTPLXModelOption.maxContextWindow(for: cappedMoeDir.path), 262_144)
+
+        // Matches server _resolve_context_window: a larger sane
+        // tokenizer_config.json model_max_length beats a smaller config.json
+        // value, while huge sentinel values (> 1M) and booleans are ignored.
+        let tokExtendedDir = root.appendingPathComponent("qwen38-tok-131k", isDirectory: true)
+        try FileManager.default.createDirectory(at: tokExtendedDir, withIntermediateDirectories: true)
+        try #"{"model_type": "qwen3_5", "max_position_embeddings": 32768}"#
+            .write(to: tokExtendedDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        try #"{"model_max_length": 131072}"#
+            .write(to: tokExtendedDir.appendingPathComponent("tokenizer_config.json"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(MTPLXModelOption.maxContextWindow(for: tokExtendedDir.path), 131_072)
+        let tokExtendedCfg = MTPLXAppConfiguration(
+            model: tokExtendedDir.path,
+            contextWindow: 131_072,
+            contextWindowModelFamily: "qwen3_8"
+        )
+        XCTAssertEqual(tokExtendedCfg.compatibleContextWindowOverride(), 131_072)
+
+        let sentinelDir = root.appendingPathComponent("sentinel-tok", isDirectory: true)
+        try FileManager.default.createDirectory(at: sentinelDir, withIntermediateDirectories: true)
+        try #"{"model_type": "qwen4_exp_text", "text_config": {"max_position_embeddings": 262144}}"#
+            .write(to: sentinelDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        try #"{"model_max_length": 1000000000000000019884624838656}"#
+            .write(to: sentinelDir.appendingPathComponent("tokenizer_config.json"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(MTPLXModelOption.maxContextWindow(for: sentinelDir.path), 262_144)
+
+        // The family catalog stays the fallback for hub refs and unreadable
+        // folders: qwen4_moe is 1M, qwen4_exp and qwen4 dense stay 262k.
+        XCTAssertNil(MTPLXModelOption.declaredContextWindow(for: "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed"))
+        XCTAssertEqual(MTPLXModelOption.maxContextWindow(forFamily: "qwen4_moe"), 1_048_576)
+        XCTAssertEqual(MTPLXModelOption.maxContextWindow(forFamily: "qwen4_exp"), 262_144)
+        XCTAssertEqual(MTPLXModelOption.maxContextWindow(forFamily: "qwen4"), 262_144)
+        XCTAssertEqual(
+            MTPLXModelOption.maxContextWindow(for: "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed"),
+            1_048_576
+        )
+    }
+
     func testCommandBuilderOpenCodeReasoningOnStillUsesMeasuredSampler() throws {
         let fake = try makeExecutable(named: "mtplx")
         let builder = MTPLXCommandBuilder(environment: ["PATH": fake.deletingLastPathComponent().path])

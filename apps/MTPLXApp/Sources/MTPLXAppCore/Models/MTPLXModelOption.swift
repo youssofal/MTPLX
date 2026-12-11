@@ -3483,14 +3483,72 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     }
 
     public static func maxContextWindow(for model: String) -> Int {
-        maxContextWindow(forFamily: modelFamily(for: model))
+        maxContextWindow(for: model, family: modelFamily(for: model))
+    }
+
+    public static func maxContextWindow(for model: String, family: String) -> Int {
+        declaredContextWindow(for: model) ?? maxContextWindow(forFamily: family)
+    }
+
+    /// The context window the checkpoint itself declares (tokens), or nil
+    /// when no readable checkpoint config states one. Mirrors the server's
+    /// `_resolve_context_window` (mtplx/server/openai.py): scans both
+    /// `config.json` (top level and `text_config`) and `tokenizer_config.json`
+    /// (`model_max_length`) with the same sanity bound (`0 < v <= 1_048_576`).
+    /// Declared values replace the family table; they never raise a checkpoint
+    /// past what its own files state.
+    public static func declaredContextWindow(for model: String) -> Int? {
+        let url = URL(fileURLWithPath: expand(model), isDirectory: true)
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
+              isDirectory.boolValue
+        else {
+            return nil
+        }
+        var candidates: [Int] = []
+        if let tokenizerConfig = readJSONObject(
+            at: url.appendingPathComponent("tokenizer_config.json").path
+        ), let value = declaredContextInt(tokenizerConfig["model_max_length"]) {
+            candidates.append(value)
+        }
+        if let config = readJSONObject(
+            at: url.appendingPathComponent("config.json").path
+        ) {
+            for section in [config, config["text_config"] as? [String: Any] ?? [:]] {
+                for key in [
+                    "max_position_embeddings",
+                    "model_max_length",
+                    "max_sequence_length",
+                    "seq_length",
+                    "context_length",
+                ] {
+                    if let value = declaredContextInt(section[key]) {
+                        candidates.append(value)
+                    }
+                }
+            }
+        }
+        return candidates.max()
+    }
+
+    private static func declaredContextInt(_ raw: Any?) -> Int? {
+        guard let number = raw as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let value = raw as? Int,
+              value > 0,
+              value <= 1_048_576
+        else {
+            return nil
+        }
+        return value
     }
 
     public static func maxContextWindow(forFamily family: String) -> Int {
         switch family {
-        case "inkling2", "laguna":
+        case "inkling2", "laguna", Qwen4Family.moe:
             return 1_048_576
-        case "qwen3_5", "qwen3_6", "qwen3_8", "gemma4", "step", "glm", "deepseek":
+        case Qwen4Family.dense, Qwen4Family.flashNext,
+             "qwen3_5", "qwen3_6", "qwen3_8", "gemma4", "step", "glm", "deepseek":
             return 262_144
         default:
             return 262_144
