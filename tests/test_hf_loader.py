@@ -2215,3 +2215,182 @@ def test_r2_3_interrupted_transfer_marker_blocks_blind_reuse_of_pin_a(tmp_path: 
     )
     assert reused["reused_existing"] is True
     assert not (cached / ".mtplx-transfer.json").exists()
+
+
+def _republished_same_size_mtp_pack(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    remote_size_missing: bool = False,
+) -> tuple[Path, Path, str, bytes, bytes]:
+    """Finished pull of commit-old followed by remote republish of same-size mtp.safetensors (#746)."""
+    from mtplx import hf_loader, model_updates
+
+    mtp = "mtp.safetensors"
+    old_bytes = b"old-head-0123"
+    new_bytes = b"new-head-4567"
+    assert len(old_bytes) == len(new_bytes)
+
+    base = _remote_pack(b"trunk-weights")
+    pack = tmp_path / "mtplx--example"
+    pack.mkdir(parents=True)
+    for name, data in base.items():
+        (pack / name).write_bytes(data)
+    (pack / mtp).write_bytes(old_bytes)
+    files = {
+        name: {"size": len(data), "blob_id": f"blob-{name}"}
+        for name, data in base.items()
+    }
+    files[mtp] = {"size": len(old_bytes), "blob_id": "blob-mtp-old"}
+    (pack / hf_loader.SOURCE_MARKER_FILE).write_text(
+        json.dumps(
+            {
+                "repo_id": "mtplx/example",
+                "revision": None,
+                "resolved_sha": "commit-old",
+                "files": files,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    remote = {**base, mtp: new_bytes}
+    blob_ids = {name: f"blob-{name}" for name in remote}
+    blob_ids[mtp] = "blob-mtp-new"
+    _install_fake_hub(monkeypatch, remote, blob_ids=blob_ids, sha="commit-new")
+    if remote_size_missing:
+        hub = sys.modules["huggingface_hub"]
+        orig_cls = hub.HfApi
+
+        class SizeMissingHfApi(orig_cls):
+            def model_info(self, **kwargs):
+                info = super().model_info(**kwargs)
+                for sib in info.siblings:
+                    if sib.rfilename == mtp:
+                        sib.size = None
+                return info
+
+        hub.HfApi = SizeMissingHfApi
+
+    snapshot_files = {
+        name: {
+            "size": None if (remote_size_missing and name == mtp) else len(data),
+            "blob_id": blob_ids[name],
+        }
+        for name, data in remote.items()
+    }
+    snapshot = ("commit-new", snapshot_files)
+    monkeypatch.setattr(hf_loader, "_query_repo_snapshot", lambda *_a, **_k: snapshot)
+    monkeypatch.setattr(model_updates, "_query_repo_snapshot", lambda *_a, **_k: snapshot)
+    return tmp_path, pack, mtp, old_bytes, new_bytes
+
+
+def test_pull_replaces_republished_same_size_sidecar_with_blob_id_only(
+    tmp_path: Path, monkeypatch
+):
+    """Issue #746 / PR #749: pull replaces same-size republished sidecar with blob_id only (no sha256)."""
+    from mtplx import aria2_downloader, hf_loader, model_updates
+
+    # 1) Python structured pull (mtplx pull / mtplx serve --download)
+    py_root, pack, mtp, _old, new = _republished_same_size_mtp_pack(
+        tmp_path / "py", monkeypatch
+    )
+    pull_model(
+        "mtplx/example",
+        cache_dir=py_root,
+        progress_callback=lambda _e: None,
+        progress_interval_s=0,
+    )
+    marker = json.loads((pack / hf_loader.SOURCE_MARKER_FILE).read_text(encoding="utf-8"))
+    assert marker["resolved_sha"] == "commit-new"
+    assert marker["files"][mtp]["blob_id"] == "blob-mtp-new"
+    assert (pack / mtp).read_bytes() == new
+    assert not list(pack.glob("*.stale"))
+    assert not (pack / hf_loader.TRANSFER_MARKER_FILE).exists()
+
+    rows = model_updates.check_model_updates(cache_dir=py_root, manifest=None)
+    row = next(r for r in rows if r.repo_id == "mtplx/example")
+    assert row.state == model_updates.STATE_CURRENT
+
+    # 2) aria2 structured pull on the same blob-id-only same-size republish
+    a2_root, a2_pack, mtp, _old, new = _republished_same_size_mtp_pack(
+        tmp_path / "aria2", monkeypatch
+    )
+    a2_downloaded: list[str] = []
+
+    def fake_run_aria2(downloads, **_kwargs):
+        for dl in downloads:
+            a2_downloaded.append(dl.display_name)
+            dl.output.parent.mkdir(parents=True, exist_ok=True)
+            dl.output.write_bytes(new if dl.display_name == mtp else b"x")
+
+    monkeypatch.setattr(hf_loader, "_resolve_download_backend", lambda _b: ("aria2", "/usr/bin/aria2c"))
+    monkeypatch.setattr(aria2_downloader, "run_aria2_downloads", fake_run_aria2)
+    pull_model(
+        "mtplx/example",
+        cache_dir=a2_root,
+        download_backend="aria2",
+        progress_callback=lambda _e: None,
+        progress_interval_s=0,
+    )
+    assert a2_downloaded == [mtp]
+    assert (a2_pack / mtp).read_bytes() == new
+
+
+def test_pull_preserves_old_same_size_sidecar_on_interrupt_and_replaces_on_retry(
+    tmp_path: Path, monkeypatch
+):
+    """Issue #746 / PR #749: KeyboardInterrupt preserves the old working file; retry finishes replacing it."""
+    from mtplx import hf_loader
+
+    root, pack, mtp, old, new = _republished_same_size_mtp_pack(tmp_path, monkeypatch)
+    orig_download = hf_loader._download_snapshot_with_structured_progress
+
+    def failing_download(**_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(
+        hf_loader, "_download_snapshot_with_structured_progress", failing_download
+    )
+    with pytest.raises(KeyboardInterrupt):
+        pull_model(
+            "mtplx/example",
+            cache_dir=root,
+            progress_callback=lambda _e: None,
+            progress_interval_s=0,
+        )
+
+    assert (pack / mtp).read_bytes() == old
+    marker_after_abort = json.loads(
+        (pack / hf_loader.SOURCE_MARKER_FILE).read_text(encoding="utf-8")
+    )
+    assert marker_after_abort["resolved_sha"] == "commit-old"
+    assert not list(pack.glob("*.stale"))
+
+    monkeypatch.setattr(
+        hf_loader, "_download_snapshot_with_structured_progress", orig_download
+    )
+    pull_model(
+        "mtplx/example",
+        cache_dir=root,
+        progress_callback=lambda _e: None,
+        progress_interval_s=0,
+    )
+    assert (pack / mtp).read_bytes() == new
+    assert not (pack / hf_loader.TRANSFER_MARKER_FILE).exists()
+
+
+def test_pull_replaces_republished_same_size_sidecar_when_remote_size_is_none(
+    tmp_path: Path, monkeypatch
+):
+    """Remote metadata missing size still replaces a file whose blob_id changed."""
+    root, pack, mtp, _old, new = _republished_same_size_mtp_pack(
+        tmp_path, monkeypatch, remote_size_missing=True
+    )
+    pull_model(
+        "mtplx/example",
+        cache_dir=root,
+        progress_callback=lambda _e: None,
+        progress_interval_s=0,
+    )
+    assert (pack / mtp).read_bytes() == new
