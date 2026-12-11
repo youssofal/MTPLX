@@ -2359,8 +2359,10 @@ def _flash_attention_passes(
     kern = _kernel_simd_tg_pass(gated) if use_tg_pass else _kernel_pass(launch_form, gated)
     grid = (-(-rows // tg_rows) * tg_m * 32, kv_heads, 1)
     threadgroup = (tg_m * 32, 1, 1)
-    dummy_acc = mx.zeros((1,), mx.float32)
-    dummy_stat = mx.zeros((1,), mx.float32)
+    # >= 8 elements: MLX's metal_kernel binds smaller inputs to the `constant` address space,
+    # and the pass kernels read in_acc through a `const device float*` (fails to compile).
+    dummy_acc = mx.zeros((64,), mx.float32)
+    dummy_stat = mx.zeros((64,), mx.float32)
     acc, rmax, rsum = dummy_acc, dummy_stat, dummy_stat
     out = None
     last_idx = len(passes) - 1
