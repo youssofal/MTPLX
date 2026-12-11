@@ -23743,6 +23743,8 @@ def _dashboard_publish_prefill(
                 dashboard.prefill_outcomes.put(request_id, outcome)
             # Kept for the receipt only; the live view has no use for it.
             enriched.pop("session_restore_served", None)
+        elif enriched.get("phase") == "cancelled":
+            dashboard.in_flight.update_prefill(request_id, None)
         else:
             dashboard.in_flight.update_prefill(request_id, enriched)
         dashboard.bus.publish({"kind": "prefill", "when_s": time.time(), **enriched})
@@ -41047,6 +41049,22 @@ def _store_retokenized_history_snapshot(
     # the committed policy unchanged. The lookups and the prefill store derive
     # the same answer from _bank_history_policy (#465).
     history_mtp_policy = _bank_history_policy(state)
+    from mtplx.generation import block_drafter_default_lane_active
+
+    _postcommit_mode = str(getattr(getattr(state, "args", None), "mode", "mtp") or "mtp")
+    _postcommit_spec = getattr(getattr(state, "args", None), "speculation", None)
+    _postcommit_smode = str(getattr(state, "compute_mode", "") or "").lower().startswith("smode")
+    _postcommit_trunk_only = block_drafter_default_lane_active(
+        state.runtime,
+        speculation_mode=_postcommit_spec,
+        mode=_postcommit_mode,
+        smode_active=_postcommit_smode,
+    )
+    _restore_extra_kwargs: dict[str, Any] = {}
+    if _postcommit_trunk_only and _callable_accepts_keyword(
+        restore_or_prefill_prompt_state, "require_mtp_history"
+    ):
+        _restore_extra_kwargs["require_mtp_history"] = False
     # One-copy store: the postcommit takes its own conversation's lease and
     # extends it in place (a clone restore copied the whole conversation
     # beside it). A lease it took and could not finish goes back to the bank
@@ -41080,6 +41098,7 @@ def _store_retokenized_history_snapshot(
                     store_prefix_snapshot=(
                         False if oversized_nbytes_override is not None else None
                     ),
+                    **_restore_extra_kwargs,
                 )
             # A one-copy prompt state holds the conversation's only copy: it
             # is banked before the yield is honoured (a lease put copies

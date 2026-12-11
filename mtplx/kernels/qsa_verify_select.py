@@ -1106,17 +1106,36 @@ _RADIX_TOPK_SOURCE = r"""
 """
 
 
-def _radix_tg_and_per(nb: int) -> tuple[int, int]:
-    """Choose ``(tg_size, per_thread)`` strictly respecting Apple M1 ``<= 512`` cap."""
+def _radix_max_tg_for_device() -> int:
+    """Return max radix TG size: 256 on M1/M2 (Apple7/Apple8), 512 on M3/M4, 1024 on M5 NAX."""
+    from mtplx.kernels.hc_prefill import device_high_register_threadgroup_cap
     from mtplx.nax_detect import nax_available
 
+    hi_cap = int(device_high_register_threadgroup_cap())
+    if hi_cap < 1024:
+        return 256
+    return 1024 if nax_available() else 512
+
+
+def _single_pass_max_blocks_for_device() -> int:
+    """Max blocks fitting ``per <= 64`` within the device's safe radix TG cap."""
+    return min(SINGLE_PASS_MAX_BLOCKS, _radix_max_tg_for_device() * 64)
+
+
+def _radix_tg_and_per(nb: int) -> tuple[int, int]:
+    """Choose ``(tg_size, per_thread)`` respecting M1/M2 ``<= 256``, M3/M4 ``<= 512``, M5 ``<= 1024``."""
     n = max(1, int(nb))
-    tg = 1024 if (n > 16384 and nax_available()) else 512
-    if not nax_available():
-        tg = min(tg, 512)
+    max_tg = _radix_max_tg_for_device()
+    if max_tg <= 256:
+        tg = 256
+    else:
+        tg = 1024 if (n > 16384 and max_tg >= 1024) else 512
     per = max(1, (n + tg - 1) // tg)
     if per > 64:
-        raise ValueError(f"nb={nb} exceeds single-pass register budget (max {SINGLE_PASS_MAX_BLOCKS})")
+        raise ValueError(
+            f"nb={nb} exceeds single-pass register budget for tg={tg} "
+            f"(max {_single_pass_max_blocks_for_device()})"
+        )
     return tg, per
 
 
@@ -1153,7 +1172,7 @@ def single_pass_supported(
         return False
     cap = int(pooled.shape[1])
     active_nb = cap if nb is None else int(nb)
-    if not (1 <= active_nb <= cap and active_nb <= SINGLE_PASS_MAX_BLOCKS):
+    if not (1 <= active_nb <= cap and active_nb <= _single_pass_max_blocks_for_device()):
         return False
     return 1 <= int(topk) <= SINGLE_PASS_MAX_TOPK
 
@@ -1791,7 +1810,7 @@ def block_topk_select(
         and masked.dtype == mx.float32
         and 1 <= int(masked.shape[0]) <= SINGLE_PASS_MAX_ROWS
         and k <= SINGLE_PASS_MAX_TOPK
-        and nb <= SINGLE_PASS_MAX_BLOCKS
+        and nb <= _single_pass_max_blocks_for_device()
         and mx.metal.is_available()
         and mx.default_device() == mx.gpu
     ):

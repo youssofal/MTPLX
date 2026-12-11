@@ -3924,6 +3924,7 @@ class SessionBank:
         compute_mode: str | None = None,
         min_restore_tokens: int = 0,
         runtime: Any | None = None,
+        require_mtp_history: bool | None = None,
     ) -> list[tuple[SessionBankEntry, int]]:
         """Return entries whose divergence can be restored from a safe boundary.
 
@@ -4027,7 +4028,11 @@ class SessionBank:
         # NOT a floor: an entry generation would reject must never suppress
         # a valid cold candidate or cold-only recovery. When no eligible
         # twin exists the cold lookup runs exactly as before.
-        committed_required = _policy_uses_committed_history(mtp_history_policy)
+        committed_required = (
+            _policy_uses_committed_history(mtp_history_policy)
+            if require_mtp_history is None
+            else bool(require_mtp_history)
+        )
         floor = int(min_restore_tokens)
         boundary_runtime = self._resolve_boundary_runtime(runtime, model_path)
         resident_duplicates: dict[str, dict[str, Any]] | None = None
@@ -6403,6 +6408,12 @@ class SessionBank:
             record for record in (boundaries or ())
             if int(record[0]) < position
         ]
+        _has_v3_stamp = (
+            source.execution_profile_digest is not None
+            or source.kv_layout is not None
+            or source.compute_mode is not None
+            or f"{_FINGERPRINT_KEY_SCHEMA}=" in str(source.policy_fingerprint or "")
+        )
         entry = self.put(
             runtime=runtime,
             token_ids=list(token_ids),
@@ -6417,7 +6428,9 @@ class SessionBank:
             draft_head_identity=source.draft_head_identity,
             policy_fingerprint=source.policy_fingerprint,
             trunk_fingerprint=source.trunk_fingerprint,
-            bank_schema_version=source.bank_schema_version,
+            bank_schema_version=(
+                source.bank_schema_version if _has_v3_stamp else None
+            ),
             execution_profile_digest=source.execution_profile_digest,
             kv_layout=source.kv_layout,
             compute_mode=source.compute_mode,

@@ -1520,7 +1520,7 @@ _SIMD_TOPK_CANDIDATES = 32
 #: reads) and is level with the network selector at this limit (3.74 against
 #: 3.60), behind it above.
 _SIMD_TOPK_MAX_BLOCKS = 36_864
-_TOPK_KERNEL_VARIANTS = ("auto", "network", "simd", "kept")
+_TOPK_KERNEL_VARIANTS = ("auto", "network", "simd", "kept", "verify_select")
 
 #: The kept-keys selector (``_KEPT_TOPK_SOURCE``): threads a row, composite keys
 #: each thread keeps in registers on its one read of the row, and the row lengths
@@ -2437,7 +2437,7 @@ def qsa_indexer_prefill_topk_metal(
     )
     static_blocks = blocks if _topk_static_blocks() else 0
     variant = topk_kernel if topk_kernel in _TOPK_KERNEL_VARIANTS else _prefill_topk_variant()
-    if blocks > _KEPT_TOPK_MAX_BLOCKS and variant == "auto":
+    if variant == "verify_select" or (blocks > _KEPT_TOPK_MAX_BLOCKS and variant == "auto"):
         return _large_context_topk_via_verify_select(
             scores,
             pos_scalar=pos_scalar,
@@ -2481,10 +2481,23 @@ def qsa_indexer_prefill_topk_metal(
         )
     if mode == "blocks" and topk_kernel is None and _SIMD_TOPK_STATE["passed"] is False:
         _SIMD_TOPK_STATS["simd_fallbacks"] += 1
-    from mtplx.kernels.hc_prefill import device_threadgroup_cap
+    from mtplx.kernels.hc_prefill import device_high_register_threadgroup_cap
 
-    tg_cap = int(device_threadgroup_cap())
+    tg_cap = int(device_high_register_threadgroup_cap())
     if width > tg_cap:
+        if variant == "auto":
+            return _large_context_topk_via_verify_select(
+                scores,
+                pos_scalar=pos_scalar,
+                total_scalar=total_scalar,
+                logical_scalar=logical_scalar,
+                rows=rows,
+                blocks=blocks,
+                topk=topk,
+                ratio=ratio,
+                mode=mode,
+                kernel_output_tokens=kernel_output_tokens,
+            )
         raise ValueError(
             f"selector width {width} exceeds device threadgroup cap {tg_cap}"
         )

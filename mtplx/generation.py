@@ -8143,6 +8143,7 @@ def _restore_near_prefix_prompt_state(
     vision_splice: Any | None = None,
     session_id: str | None = None,
     reread: Callable[[int, str], dict[str, Any]] | None = None,
+    require_mtp_history: bool | None = None,
 ) -> PromptState | None:
     """min_restore_tokens: the floor a candidate must beat, what the exact
     lane would restore. floor_on_ssd: that floor is a spilled entry's length,
@@ -8208,6 +8209,8 @@ def _restore_near_prefix_prompt_state(
     _candidates_kwargs: dict[str, Any] = {}
     if getattr(session_bank, "SUPPORTS_NEAR_PREFIX_MIN_RESTORE", False):
         _candidates_kwargs["min_restore_tokens"] = int(min_restore_tokens)
+    if require_mtp_history is not None and _accepts_keyword(candidates, "require_mtp_history"):
+        _candidates_kwargs["require_mtp_history"] = bool(require_mtp_history)
     # Taken off the list as each one is tried, so a refused candidate is not
     # held while a later one's suffix prefill runs: the cold tier decodes its
     # best row into a candidate before this lane can refuse it (5.4 GB on
@@ -8290,8 +8293,15 @@ def _restore_near_prefix_prompt_state(
         ):
             _near_reject("identity_mismatch")
             continue
-        committed_history_required = _mtp_history_uses_committed_cache(
-            mtp_history_policy
+        committed_history_required = (
+            _mtp_history_uses_committed_cache(mtp_history_policy)
+            if require_mtp_history is None
+            else bool(require_mtp_history)
+        )
+        forward_mtp_policy = (
+            "cycle"
+            if (require_mtp_history is False and _mtp_history_uses_committed_cache(mtp_history_policy))
+            else mtp_history_policy
         )
         has_committed_history = (
             entry.mtp_history_snapshot is not None
@@ -8700,7 +8710,7 @@ def _restore_near_prefix_prompt_state(
                     suffix,
                     base_hidden_variant=base_hidden_variant,
                     mtp_hidden_variant=mtp_hidden_variant,
-                    mtp_history_policy=mtp_history_policy,
+                    mtp_history_policy=forward_mtp_policy,
                     mtp_position_mode=mtp_position_mode,
                     history_window_tokens=window_for_suffix,
                     abort_check=abort_check,
@@ -10004,6 +10014,7 @@ def restore_or_prefill_prompt_state(
     store_prefix_snapshot: bool | None = None,
     stable_prefix_len: int | None = None,
     capture_hidden: bool | None = None,
+    require_mtp_history: bool | None = None,
 ) -> PromptState:
     """Build the initial prompt state used by MTP-k decode.
 
@@ -10089,6 +10100,16 @@ def restore_or_prefill_prompt_state(
         mtp_history_policy = "cycle"
     mtp_history_window_tokens = (
         _mtp_history_last_window_tokens() if mtp_history_policy == "last_window" else 0
+    )
+    committed_history_required = (
+        _mtp_history_uses_committed_cache(mtp_history_policy)
+        if require_mtp_history is None
+        else bool(require_mtp_history)
+    )
+    forward_mtp_policy = (
+        "cycle"
+        if (require_mtp_history is False and _mtp_history_uses_committed_cache(mtp_history_policy))
+        else mtp_history_policy
     )
     _dense_mrope = _dense_mrope_state_of(vision_splice)
     if _dense_mrope is not None:
@@ -10477,6 +10498,7 @@ def restore_or_prefill_prompt_state(
                 # block-rounding down ~one 256-token block per round.
                 stable_prefix_len=stable_prefix_len,
                 reread=_reread,
+                require_mtp_history=require_mtp_history,
             )
             if near_prompt_state is not None:
                 return _emit_prefill_complete(near_prompt_state)
@@ -10498,7 +10520,7 @@ def restore_or_prefill_prompt_state(
         if (
             restored is not None
             and restored.mtp_history_cache is None
-            and _mtp_history_uses_committed_cache(mtp_history_policy)
+            and committed_history_required
         ):
             # The entry matched but holds no draft history to resume from, so
             # this turn prefills cold: report that, not the server's default
@@ -10509,7 +10531,7 @@ def restore_or_prefill_prompt_state(
                     "missing_committed_mtp_history"
                 )
         if restored is not None and (
-            not _mtp_history_uses_committed_cache(mtp_history_policy)
+            not committed_history_required
             or restored.mtp_history_cache is not None
         ):
             suffix = list(prompt_ids[restored.entry.prefix_len :])
@@ -10701,7 +10723,7 @@ def restore_or_prefill_prompt_state(
                         suffix,
                         base_hidden_variant=base_hidden_variant,
                         mtp_hidden_variant=mtp_hidden_variant,
-                        mtp_history_policy=mtp_history_policy,
+                        mtp_history_policy=forward_mtp_policy,
                         mtp_position_mode=mtp_position_mode,
                         history_window_tokens=window_for_suffix,
                         abort_check=abort_check,
@@ -10778,6 +10800,7 @@ def restore_or_prefill_prompt_state(
             vision_splice=vision_splice,
             session_id=session_id,
             reread=_reread,
+            require_mtp_history=require_mtp_history,
         )
         if near_prompt_state is not None:
             return _emit_prefill_complete(near_prompt_state)
@@ -10817,7 +10840,7 @@ def restore_or_prefill_prompt_state(
         if keep_checkpoints
         else None
     )
-    if _mtp_history_uses_committed_cache(mtp_history_policy):
+    if committed_history_required:
         if _sustained_prefill_enabled():
             (
                 cache,
@@ -14551,6 +14574,8 @@ def _restore_block_draft_near_prefix(
     cand_kwargs: dict[str, Any] = {}
     if getattr(session_bank, "SUPPORTS_NEAR_PREFIX_MIN_RESTORE", False):
         cand_kwargs["min_restore_tokens"] = int(min_restore_tokens)
+    if _accepts_keyword(candidates_fn, "require_mtp_history"):
+        cand_kwargs["require_mtp_history"] = False
     match_tuple = as_token_tuple(bank_key_ids)
     floor = int(min_restore_tokens)
     started = time.perf_counter()
@@ -14814,6 +14839,44 @@ def _default_lossless_block_drafter_family(rt: Any) -> bool:
     return False
 
 
+def block_drafter_default_lane_active(
+    rt: Any,
+    *,
+    speculation_mode: str | None = None,
+    mode: str = "mtp",
+    smode_active: bool = False,
+) -> bool:
+    """True when the runtime's default serving lane is the bundled block drafter.
+
+    Used by idle retokenized-history postcommit so block-drafted sessions reuse
+    their banked trunk KV (which intentionally has no committed MTP cache)
+    instead of rejecting the prefix with ``missing_committed_mtp_history`` and
+    cold-prefilling the entire conversation from scratch (issue #758).
+    """
+    if rt is None or mode == "ar" or not getattr(rt, "mtp_enabled", True):
+        return False
+    resolved_spec = _resolve_speculation_mode(rt, speculation_mode)
+    if resolved_spec in ("off", "mtp"):
+        return False
+    if resolved_spec == "auto" and not smode_active:
+        from .nax_detect import lossless_default_dflash2_eligible
+
+        if not (
+            _default_lossless_block_drafter_family(rt)
+            and lossless_default_dflash2_eligible("qwen4_moe")
+        ):
+            return False
+    try:
+        from .block_draft import resolve_block_drafter_path
+        from .block_draft.serve_loop import is_block_drafter_disabled_by_env
+
+        if is_block_drafter_disabled_by_env():
+            return False
+        return resolve_block_drafter_path(getattr(rt, "model_path", None)) is not None
+    except Exception:
+        return False
+
+
 def _maybe_generate_block_draft(
     rt: MTPLXRuntime,
     prompt_ids: list[int],
@@ -15001,6 +15064,33 @@ def _maybe_generate_block_draft(
     else:
         inside_image = None  # type: ignore[assignment]
 
+    prefill_started_s = time.perf_counter()
+    _bd_prefill_terminal_emitted = False
+    _bd_prefill_cb: Callable[[dict[str, Any]], None] | None = None
+    if prefill_callback is not None:
+        if len(prompt_ids) > 0:
+            try:
+                prefill_callback(
+                    {
+                        "phase": "started",
+                        "prompt_tokens": int(len(prompt_ids)),
+                        "tokens_done": 0,
+                        "tokens_total": int(len(prompt_ids)),
+                        "cached_tokens": 0,
+                        "new_prefill_tokens": int(len(prompt_ids)),
+                        "elapsed_s": 0.0,
+                        "started_s": prefill_started_s,
+                    }
+                )
+            except Exception:
+                pass
+
+        def _bd_prefill_cb(payload: dict[str, Any]) -> None:
+            nonlocal _bd_prefill_terminal_emitted
+            if payload.get("phase") in ("completed", "cancelled"):
+                _bd_prefill_terminal_emitted = True
+            prefill_callback(payload)
+
     restored_cache = None
     restored_entry = None
     restored_length = 0
@@ -15120,7 +15210,7 @@ def _maybe_generate_block_draft(
                 near_cache, near_len, near_source, near_is_ssd, near_s = near_hit
                 cache_restore_time_s += near_s
                 restored_cache = near_cache
-                restored_entry = None
+                restored_entry = _near_entry_out.get("entry")
                 used_near_hit = True
                 restored_length = near_len
                 restored_logits = None
@@ -15145,13 +15235,25 @@ def _maybe_generate_block_draft(
                     ssd_cached_tokens = 0
                     ssd_restore_s = 0.0
 
+    if prefill_callback is not None and restored_length > 0 and len(prompt_ids) > 0:
+        _emit_prefill_restore_progress(
+            prefill_callback,
+            tokens_total=len(prompt_ids),
+            cached_tokens=int(restored_length),
+            new_prefill_tokens=max(0, len(prompt_ids) - int(restored_length)),
+            started_s=prefill_started_s,
+            cache_source=cache_source,
+            ssd_cache_hit=bool(ssd_cache_hit),
+            ssd_cached_tokens=int(ssd_cached_tokens),
+            ssd_restore_s=float(ssd_restore_s),
+        )
+
     lease_back = None
     if (
-        not used_near_hit
-        and session_bank is not None
+        session_bank is not None
         and restored_cache is not None
         and restored_entry is not None
-        and cache_source == "reference_lease"
+        and "reference_lease" in str(cache_source or "")
         and 0 < restored_length <= len(prompt_ids)
     ):
         try:
@@ -15160,13 +15262,19 @@ def _maybe_generate_block_draft(
                 restored_length,
                 budget_bytes=getattr(session_bank, "checkpoint_budget_bytes", None),
             )
+            _raw_entry_ids = getattr(restored_entry, "token_ids", None)
+            _lease_token_ids = (
+                tuple(_raw_entry_ids[:restored_length])
+                if _raw_entry_ids is not None and used_near_hit
+                else _raw_entry_ids
+            )
             lease_back = one_copy_lease_return(
                 session_bank,
                 rt,
-                restore_mode=cache_source,
+                restore_mode="reference_lease",
                 cache=restored_cache,
                 mtp_history_cache=None,
-                token_ids=getattr(restored_entry, "token_ids", None),
+                token_ids=_lease_token_ids,
                 hidden=None,
                 source=restored_entry,
                 boundaries=_inherited_bd_bounds,
@@ -15407,6 +15515,18 @@ def _maybe_generate_block_draft(
         _bd_boundary_kwargs["gdn_boundary_edges"] = _bd_boundary_edges
     if _thinking_guard_enabled and _accepts_keyword(generate_block_draft, "thinking_guard"):
         _bd_boundary_kwargs["thinking_guard"] = thinking_guard
+    if _bd_prefill_cb is not None and _accepts_keyword(generate_block_draft, "prefill_callback"):
+        _bd_boundary_kwargs["prefill_callback"] = _bd_prefill_cb
+        if _accepts_keyword(generate_block_draft, "prefill_started_s"):
+            _bd_boundary_kwargs["prefill_started_s"] = prefill_started_s
+        if _accepts_keyword(generate_block_draft, "cache_source"):
+            _bd_boundary_kwargs["cache_source"] = cache_source
+        if _accepts_keyword(generate_block_draft, "ssd_cache_hit"):
+            _bd_boundary_kwargs["ssd_cache_hit"] = bool(ssd_cache_hit)
+        if _accepts_keyword(generate_block_draft, "ssd_cached_tokens"):
+            _bd_boundary_kwargs["ssd_cached_tokens"] = int(ssd_cached_tokens)
+        if _accepts_keyword(generate_block_draft, "ssd_restore_s"):
+            _bd_boundary_kwargs["ssd_restore_s"] = float(ssd_restore_s)
     _bd_gdn_wide_before = _snapshot_gdn_wide_recurrence()
     _bd_pf_custom_before = _snapshot_prefill_custom_kernels()
     try:
@@ -15514,19 +15634,39 @@ def _maybe_generate_block_draft(
     else:
         _tokens_done = int(bd.prompt_tokens)
         new_prefill_tokens = max(0, int(bd.prompt_tokens) - int(restored_length))
-    if prefill_callback is not None:
+    if prefill_callback is not None and not _bd_prefill_terminal_emitted:
         try:
+            _fallback_wall_s = max(0.0, time.perf_counter() - prefill_started_s)
+            _fallback_compute_s = max(0.0, float(bd.prefill_s))
+            _fallback_tok_s = (
+                float(new_prefill_tokens) / _fallback_compute_s
+                if _fallback_compute_s > 0.0 and new_prefill_tokens > 0
+                else (
+                    float(new_prefill_tokens) / _fallback_wall_s
+                    if _fallback_wall_s > 0.0 and new_prefill_tokens > 0
+                    else None
+                )
+            )
             prefill_callback(
                 {
                     "phase": "cancelled" if _bd_prefill_cancelled else "completed",
-                    "prefill_time_s": float(bd.prefill_s),
+                    "prefill_time_s": float(_fallback_compute_s),
+                    "prompt_eval_time_s": float(_fallback_compute_s),
                     "prompt_tokens": int(bd.prompt_tokens),
                     "tokens_done": int(_tokens_done),
                     "tokens_total": int(bd.prompt_tokens),
                     "cached_tokens": int(restored_length),
                     "new_prefill_tokens": int(new_prefill_tokens),
+                    "elapsed_s": float(_fallback_wall_s),
+                    "started_s": float(prefill_started_s),
+                    "prefill_tok_s": _fallback_tok_s,
+                    "prefill_wall_tok_s": (
+                        float(new_prefill_tokens) / _fallback_wall_s
+                        if _fallback_wall_s > 0.0 and new_prefill_tokens > 0
+                        else None
+                    ),
                     "cache_hit": bool(restored_length > 0),
-                    "cache_source": cache_source,
+                    "cache_source": cache_source or ("ram" if restored_length > 0 else "none"),
                     "ssd_cache_hit": bool(ssd_cache_hit),
                     "ssd_cached_tokens": int(ssd_cached_tokens),
                     "ssd_restore_s": float(ssd_restore_s),

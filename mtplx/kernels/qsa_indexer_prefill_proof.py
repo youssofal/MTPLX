@@ -66,18 +66,30 @@ def blocks_metal(q: mx.array, pooled: mx.array, **kwargs):
     return select(q, pooled, **kwargs)  # the network selector serves anyway
 
 
+def _network_selector_fits_device(block_topk: int) -> bool:
+    from mtplx.kernels.hc_prefill import device_high_register_threadgroup_cap
+
+    width = backend._next_power_of_two(max(backend._MIN_SELECTOR_WIDTH, int(block_topk)))
+    return width <= int(device_high_register_threadgroup_cap())
+
+
 def _proven(select, q, pooled, kwargs, blocks, *, kernel, proven, note, stats, unchecked):
     """Serve the call, proving ``kernel`` against the network selector first if
     no eager call has yet."""
 
     if proven() is not None:
         return select(q, pooled, **kwargs)
+    ref_kernel = (
+        "network"
+        if _network_selector_fits_device(int(kwargs.get("block_topk", 512)))
+        else "verify_select"
+    )
     if _traced():
         stats[unchecked] += 1
-        return select(q, pooled, topk_kernel="network", **kwargs)
+        return select(q, pooled, topk_kernel=ref_kernel, **kwargs)
     try:
         ours = select(q, pooled, topk_kernel=kernel, **kwargs)
-        reference = select(q, pooled, topk_kernel="network", **kwargs)
+        reference = select(q, pooled, topk_kernel=ref_kernel, **kwargs)
         same = mx.all(
             mx.stack([mx.array_equal(a, b, equal_nan=True) for a, b in zip(ours, reference)])
         )
@@ -87,11 +99,11 @@ def _proven(select, q, pooled, kwargs, blocks, *, kernel, proven, note, stats, u
         note(False, f"{type(exc).__name__}: {exc}")
         return select(q, pooled, **kwargs)
     if not equal:
-        note(False, "its first call does not equal the network selector's")
+        note(False, "its first call does not equal the reference selector's")
         return reference
     note(
         True,
-        "first call equals the network selector element for element over "
+        "first call equals the reference selector element for element over "
         f"{int(q.shape[1])} rows and {blocks} blocks",
     )
     return ours

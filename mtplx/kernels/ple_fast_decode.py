@@ -1538,12 +1538,13 @@ def _ple_norm_gate_norm_kernel(
     hidden_size: int,
     eps: float,
     dtype: mx.Dtype,
+    max_tg_threads: int = 512,
 ):
     inv_sqrt_h = 1.0 / math.sqrt(float(hidden_size))
     # Match MLX rms_single_row threadgroup geometry (N_READS=4 contiguous elements/thread),
-    # clamped to <= 512 threads (16 simdgroups) so Apple M1 GPUs (704-thread ceiling under
-    # high register pressure) never fail pipeline threadgroup validation.
-    tg_threads = min(512, max(32, ((hidden_size + 127) // 128) * 32))
+    # clamped to <= 256 threads on M1/M2 (Apple7/Apple8 register pressure) and <= 512 on M3+.
+    cap = max(32, min(512, (int(max_tg_threads) // 32) * 32))
+    tg_threads = min(cap, max(32, ((hidden_size + 127) // 128) * 32))
     num_sg = tg_threads // 32
     header = (
         _METAL_HEADER
@@ -1876,7 +1877,10 @@ def fused_ple_post_gather(
     ncw = norm_conv_weight.astype(dtype) if norm_conv_weight.dtype != dtype else norm_conv_weight
     cw = conv_weight.astype(dtype) if conv_weight.dtype != dtype else conv_weight
 
-    k1, k1_tg = _ple_norm_gate_norm_kernel(hc, H, float(eps), dtype)
+    from .hc_prefill import device_high_register_threadgroup_cap
+
+    max_tg = min(512, int(device_high_register_threadgroup_cap()))
+    k1, k1_tg = _ple_norm_gate_norm_kernel(hc, H, float(eps), dtype, max_tg_threads=max_tg)
     if S * hc > MAX_METAL_GRID_TGS or B > MAX_METAL_GRID_TGS:
         raise ValueError(
             f"fused_ple_post_gather grid {(S * hc, B, 1)} exceeds Metal 65,535 threadgroup limit"

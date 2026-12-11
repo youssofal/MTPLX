@@ -711,12 +711,23 @@ def _single_pass_reg_enabled() -> bool:
     return raw not in {"0", "false", "no", "off"}
 
 
+def _reg_max_tg_for_device() -> int:
+    """Return max register-selector TG: 256 on M1/M2, 512 on M3/M4, 1024 on M5 NAX."""
+    from mtplx.kernels.hc_prefill import device_high_register_threadgroup_cap
+
+    if int(device_high_register_threadgroup_cap()) < 1024:
+        return 256
+    return 1024 if _nax_route_available() else 512
+
+
 def _reg_tg_and_per(blocks: int) -> tuple[int, int]:
-    """Select ``(tg, per)`` with non-NAX / Apple7 strictly clamped to ``<= 512``."""
+    """Select ``(tg, per)`` respecting M1/M2 ``<= 256``, M3/M4 ``<= 512``, M5 ``<= 1024``."""
     n = max(1, int(blocks))
-    tg = 1024 if (n > 16384 and _nax_route_available()) else 512
-    if not _nax_route_available():
-        tg = min(tg, 512)
+    max_tg = _reg_max_tg_for_device()
+    if max_tg <= 256:
+        tg = 256
+    else:
+        tg = 1024 if (n > 16384 and max_tg >= 1024) else 512
     return tg, max(1, (n + tg - 1) // tg)
 
 
@@ -1156,12 +1167,13 @@ def qsa_indexer_select_metal(
     if mode == "dense_mask":
         kernel_inputs.append(_as_i32_scalar(kernel_output_tokens, "output_tokens"))
 
+    reg_max_blocks = min(_REG_MAX_BLOCKS, _reg_max_tg_for_device() * 64)
     if (
         _single_pass_reg_enabled()
         and mode in ("blocks", "dense_mask")
         and 1 <= rows <= _REG_MAX_ROWS
         and 1 <= heads <= 32
-        and 1 <= blocks <= _REG_MAX_BLOCKS
+        and 1 <= blocks <= reg_max_blocks
     ):
         tg, per = _reg_tg_and_per(blocks)
         reg_kernel = _reg_selector_kernel(
@@ -1186,6 +1198,32 @@ def qsa_indexer_select_metal(
             output_dtypes=output_dtypes,
         )
         return reg_outputs[0] if mode == "dense_mask" else tuple(reg_outputs)
+
+    from mtplx.kernels.hc_prefill import device_high_register_threadgroup_cap
+
+    if width > int(device_high_register_threadgroup_cap()):
+        from mtplx.kernels.v3_qsa_index import qsa_index_select
+
+        v3_out = qsa_index_select(
+            q,
+            pooled,
+            pos_start=pos_start,
+            total_tokens=total_tokens,
+            block_topk=topk,
+            compress_ratio=ratio,
+            logical_blocks=blocks if logical_blocks is None else logical_blocks,
+            mode=mode,
+        )
+        if mode == "dense_mask" and kernel_output_tokens > 0:
+            cur_w = int(v3_out.shape[-1])
+            if cur_w < kernel_output_tokens:
+                pad = mx.zeros(
+                    (1, 1, rows, kernel_output_tokens - cur_w), dtype=mx.bool_
+                )
+                v3_out = mx.concatenate([v3_out, pad], axis=-1)
+            elif cur_w > kernel_output_tokens:
+                v3_out = v3_out[..., :kernel_output_tokens]
+        return v3_out
 
     kernel = _selector_kernel(
         mode,

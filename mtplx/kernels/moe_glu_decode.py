@@ -331,7 +331,7 @@ def moe_glu_decode(
             f"group sizes must divide the dot lengths (gu {gu_group_size} over "
             f"K {k_dim}, dn {dn_group_size} over n_inter {n_inter})"
         )
-    tg = 1024 if device_threadgroup_cap() >= 1024 else 512
+    tg = 1024 if device_threadgroup_cap() >= 1024 else 256
     num_sg = tg // 32
     ka = _kernel_a()
     rows = topk * n_inter
@@ -394,7 +394,7 @@ def moe_glu_verify(
             f"group sizes must divide the dot lengths (gu {gu_group_size} over "
             f"K {k_dim}, dn {dn_group_size} over n_inter {n_inter})"
         )
-    tg = 1024 if device_threadgroup_cap() >= 1024 else 512
+    tg = 1024 if device_threadgroup_cap() >= 1024 else 256
     num_sg = tg // 32
     ka = _kernel_a_m()
     rows = m_rows * topk * n_inter

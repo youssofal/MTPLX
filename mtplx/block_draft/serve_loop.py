@@ -3469,6 +3469,8 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         on_prompt_prefilled: Callable[[list[Any], mx.array], None] | None = None,
         gdn_boundary_sink: list[Any] | None = None,
         gdn_boundary_edges: tuple[int, ...] = (),
+        prefill_callback: Callable[[dict[str, Any]], None] | None = None,
+        prefill_started_s: float | None = None,
     ) -> tuple[mx.array, mx.array]:
         """Prefill ``prompt_ids`` capturing ``tail`` tap rows and promoting verify caches.
 
@@ -3594,9 +3596,16 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                             _gen_mod = None
                             _inforward_hooks = None
                     want_reduced_flag = self.tap_capture_mode == "next_attn_hc"
+                    phase_start = (
+                        time.perf_counter()
+                        if prefill_started_s is None
+                        else float(prefill_started_s)
+                    )
+                    suffix_total = max(0, int(total) - int(start_pos))
                     for chunk_idx, (start, end) in enumerate(spans, start=1):
                         if abort_check is not None and abort_check():
                             raise _BlockDraftAborted()
+                        chunk_started_s = time.perf_counter()
                         last = end == total
                         chunk_len = end - start
                         capture_this_chunk = bool(self.tap_layers and eff_tail > 0 and end > tap_from)
@@ -3694,6 +3703,47 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                         self.prefill_tap_rows_skipped += chunk_rows_skipped
                         self.prefill_tap_rows_captured += chunk_rows_captured
                         self.prefill_tokens_completed = int(end)
+                        if prefill_callback is not None:
+                            try:
+                                now_s = time.perf_counter()
+                                chunk_elapsed = max(0.0, now_s - chunk_started_s)
+                                elapsed = max(0.0, now_s - phase_start)
+                                new_done = max(0, int(end) - int(start_pos))
+                                chunk_tok_s = (
+                                    float(chunk_len) / chunk_elapsed
+                                    if chunk_elapsed > 0.0 and chunk_len > 0
+                                    else None
+                                )
+                                cumulative_tok_s = (
+                                    float(new_done) / elapsed
+                                    if elapsed > 0.0 and new_done > 0
+                                    else None
+                                )
+                                prefill_callback(
+                                    {
+                                        "phase": "chunk",
+                                        "prompt_tokens": int(total),
+                                        "tokens_done": int(end),
+                                        "tokens_total": int(total),
+                                        "cached_tokens": int(start_pos),
+                                        "new_prefill_tokens": int(suffix_total),
+                                        "elapsed_s": elapsed,
+                                        "started_s": phase_start,
+                                        "prefill_tok_s": cumulative_tok_s,
+                                        "cumulative_prefill_tok_s": cumulative_tok_s,
+                                        "prefill_wall_tok_s": cumulative_tok_s,
+                                        "live_prefill_tok_s": (
+                                            chunk_tok_s
+                                            if chunk_tok_s is not None
+                                            else cumulative_tok_s
+                                        ),
+                                        "chunk_size": int(chunk_len),
+                                        "chunk_elapsed_s": chunk_elapsed,
+                                        "chunk_prefill_tok_s": chunk_tok_s,
+                                    }
+                                )
+                            except Exception:
+                                pass
                         if (chunk_idx % 4) == 0:
                             from ..generation import _effective_prefill_ram_bytes
                             from ..memory_plan import usable_engine_bytes
@@ -7685,6 +7735,12 @@ def generate_block_draft(
     gdn_boundary_sink: list[Any] | None = None,
     gdn_boundary_edges: tuple[int, ...] = (),
     thinking_guard: ThinkingGuardConfig | None = None,
+    prefill_callback: Callable[[dict[str, Any]], None] | None = None,
+    prefill_started_s: float | None = None,
+    cache_source: str | None = None,
+    ssd_cache_hit: bool = False,
+    ssd_cached_tokens: int = 0,
+    ssd_restore_s: float = 0.0,
 ) -> BlockDraftGenerationResult:
     """Generate tokens using a compiled/native block drafter serving lane."""
 
@@ -7969,6 +8025,31 @@ def generate_block_draft(
     else:
         tap_tail = min(len(prompt_ids), int(eff_window))
     prefill_started = time.perf_counter()
+    eff_prefill_started_s = (
+        prefill_started if prefill_started_s is None else float(prefill_started_s)
+    )
+    eff_restored_len = (
+        max(0, min(int(restored_length), len(prompt_ids)))
+        if restored_cache is not None and int(restored_length) > 0
+        else 0
+    )
+    eff_cache_source = cache_source or ("ram" if eff_restored_len > 0 else "none")
+    if prefill_callback is not None and prefill_started_s is None and len(prompt_ids) > 0:
+        try:
+            prefill_callback(
+                {
+                    "phase": "started",
+                    "prompt_tokens": int(len(prompt_ids)),
+                    "tokens_done": int(eff_restored_len),
+                    "tokens_total": int(len(prompt_ids)),
+                    "cached_tokens": int(eff_restored_len),
+                    "new_prefill_tokens": max(0, int(len(prompt_ids)) - int(eff_restored_len)),
+                    "elapsed_s": 0.0,
+                    "started_s": eff_prefill_started_s,
+                }
+            )
+        except Exception:
+            pass
     aborted = False
     try:
         last_logits, prompt_taps = adapter.prefill(
@@ -7982,9 +8063,40 @@ def generate_block_draft(
             on_prompt_prefilled=on_prompt_prefilled,
             gdn_boundary_sink=gdn_boundary_sink,
             gdn_boundary_edges=gdn_boundary_edges,
+            prefill_callback=prefill_callback,
+            prefill_started_s=eff_prefill_started_s,
         )
     except _BlockDraftAborted:
         total_s = time.perf_counter() - started_all
+        abort_prefill_s = max(0.0, time.perf_counter() - prefill_started)
+        abort_wall_s = max(0.0, time.perf_counter() - eff_prefill_started_s)
+        abort_done = max(
+            int(eff_restored_len),
+            min(int(len(prompt_ids)), int(adapter.prefill_tokens_completed)),
+        )
+        if prefill_callback is not None:
+            try:
+                prefill_callback(
+                    {
+                        "phase": "cancelled",
+                        "prefill_time_s": float(abort_prefill_s),
+                        "prompt_eval_time_s": float(abort_prefill_s),
+                        "prompt_tokens": int(len(prompt_ids)),
+                        "tokens_done": int(abort_done),
+                        "tokens_total": int(len(prompt_ids)),
+                        "cached_tokens": int(eff_restored_len),
+                        "new_prefill_tokens": max(0, int(abort_done) - int(eff_restored_len)),
+                        "elapsed_s": float(abort_wall_s),
+                        "started_s": float(eff_prefill_started_s),
+                        "cache_hit": bool(eff_restored_len > 0),
+                        "cache_source": eff_cache_source,
+                        "ssd_cache_hit": bool(ssd_cache_hit),
+                        "ssd_cached_tokens": int(ssd_cached_tokens),
+                        "ssd_restore_s": float(ssd_restore_s),
+                    }
+                )
+            except Exception:
+                pass
         return BlockDraftGenerationResult(
             tokens=[],
             text="",
@@ -8051,6 +8163,48 @@ def generate_block_draft(
     first_token = _sample_single_row(last_logits, draft_sampler, rng)
     prefill_s = time.perf_counter() - prefill_started
     ttft_s = time.perf_counter() - started_all
+    if prefill_callback is not None:
+        try:
+            wall_elapsed_s = max(0.0, time.perf_counter() - eff_prefill_started_s)
+            new_tokens = max(0, int(len(prompt_ids)) - int(eff_restored_len))
+            wall_tok_s = (
+                float(new_tokens) / wall_elapsed_s
+                if wall_elapsed_s > 0.0 and new_tokens > 0
+                else None
+            )
+            compute_elapsed = max(0.0, float(prefill_s))
+            compute_tok_s = (
+                float(new_tokens) / compute_elapsed
+                if compute_elapsed > 0.0 and new_tokens > 0
+                else None
+            )
+            prefill_callback(
+                {
+                    "phase": "completed",
+                    "prefill_time_s": float(compute_elapsed),
+                    "prompt_eval_time_s": float(compute_elapsed),
+                    "prompt_tokens": int(len(prompt_ids)),
+                    "tokens_done": int(len(prompt_ids)),
+                    "tokens_total": int(len(prompt_ids)),
+                    "cached_tokens": int(eff_restored_len),
+                    "new_prefill_tokens": int(new_tokens),
+                    "elapsed_s": float(wall_elapsed_s),
+                    "started_s": float(eff_prefill_started_s),
+                    "prefill_tok_s": (
+                        compute_tok_s if compute_tok_s is not None else wall_tok_s
+                    ),
+                    "prefill_compute_tok_s": compute_tok_s,
+                    "prefill_wall_tok_s": wall_tok_s,
+                    "cache_hit": bool(eff_restored_len > 0),
+                    "cache_source": eff_cache_source,
+                    "ssd_cache_hit": bool(ssd_cache_hit),
+                    "ssd_cached_tokens": int(ssd_cached_tokens),
+                    "ssd_restore_s": float(ssd_restore_s),
+                    "ssd_suffix_tokens": int(new_tokens) if ssd_cache_hit else 0,
+                }
+            )
+        except Exception:
+            pass
 
     _cb_raised_excs: list[BaseException] = []
     _raw_token_callback = token_callback

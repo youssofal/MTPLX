@@ -173,6 +173,26 @@ def _clear_device_threadgroup_cap_cache() -> None:
     _TG_CAP_CACHE = None
 
 
+def _gpu_gen_number() -> int:
+    """Return parsed Apple Silicon GPU generation (13=M1, 14=M2, 15=M3, 16=M4, 17=M5), or 0."""
+
+    try:
+        from mtplx import nax_detect
+
+        arch = (nax_detect.gpu_architecture() or "").strip().lower()
+        match = re.search(r"g(\d+)", arch) or re.search(r"(\d{2})[pgsd]?$", arch)
+        return int(match.group(1)) if match is not None else 0
+    except Exception:
+        return 0
+
+
+def is_m1_m2_gpu() -> bool:
+    """True when the reported GPU architecture is Apple7/Apple8 (M1/M2, gpu_gen < 15)."""
+
+    gen = _gpu_gen_number()
+    return 0 < gen < 15
+
+
 def device_threadgroup_cap() -> int:
     """Safe default threadgroup ceiling: 512 on M1/M2 (gpu_gen < 15), unknown, or fallback; 1024 on M3+."""
 
@@ -199,6 +219,20 @@ def device_threadgroup_cap() -> int:
 device_threadgroup_cap.cache_clear = _clear_device_threadgroup_cap_cache  # type: ignore[attr-defined]
 
 
+def device_high_register_threadgroup_cap() -> int:
+    """Conservative threadgroup ceiling for high-register or high-TG-SRAM kernels.
+
+    Apple7/Apple8 GPUs (M1/M2, ``gpu_gen < 15``) partition registers statically and
+    can compile radix, sort, or fused Metal kernels with
+    ``maxTotalThreadsPerThreadgroup == 448`` (or lower), rejecting 512-thread launches
+    at ``eval_gpu`` (issue #758). Capping high-register kernels to 256 threads
+    (8 simdgroups) on M1/M2 keeps every launch safely under the PSO ceiling while
+    leaving M3+ (``gpu_gen >= 15``, Dynamic Caching) untouched at 1024.
+    """
+
+    return 1024 if device_threadgroup_cap() >= 1024 else 256
+
+
 def _default_stream_dtype():
     import mlx.core as mx
 
@@ -206,12 +240,16 @@ def _default_stream_dtype():
 
 
 def _max_norm_tg_threads() -> int:
-    """Device threadgroup cap: 512 on non-NAX / fallback (M1-M4 safety), 1024 on NAX."""
+    """Device threadgroup cap: 256 on M1/M2 (Apple7/Apple8), 512 on M3/M4 or fallback, 1024 on NAX."""
 
     try:
         from mtplx import nax_detect
 
-        return 1024 if nax_detect.nax_available() else 512
+        if nax_detect.nax_available():
+            return 1024
+        if not nax_detect.gpu_family_fallback_forced() and is_m1_m2_gpu():
+            return 256
+        return 512
     except Exception:
         return 512
 

@@ -263,8 +263,15 @@ def qsa_v3_dispatch_geometry(
     topk_splits = select_qsa_split_blocks(
         s, n_blocks, k, for_topk=True, split_blocks=topk_split_blocks, is_dual_die=is_dual_die
     )
-    sort_width = _next_power_of_two(max(256, k)) if k <= 1024 else 0
-    final_threads = sort_width if sort_width > 0 else 512
+    from mtplx.kernels.hc_prefill import device_high_register_threadgroup_cap
+
+    tg_cap = max(256, int(device_high_register_threadgroup_cap()))
+    if k <= min(1024, tg_cap):
+        sort_width = _next_power_of_two(max(256, k))
+        final_threads = sort_width
+    else:
+        sort_width = 0
+        final_threads = min(512, tg_cap)
     topk_split_tgs = (topk_splits, s, 1) if topk_splits > 1 else None
     topk_final_tgs = (1, s, 1)
 
@@ -1689,9 +1696,9 @@ def qsa_topk_v3(
     log_arr = _as_i32_scalar(N if logical_blocks is None else logical_blocks, "logical_blocks")
     eff_splits = select_qsa_split_blocks(S, N, K, for_topk=True, split_blocks=split_blocks)
 
-    from mtplx.kernels.hc_prefill import device_threadgroup_cap
+    from mtplx.kernels.hc_prefill import device_high_register_threadgroup_cap
 
-    tg_cap = max(256, int(device_threadgroup_cap()))
+    tg_cap = max(256, int(device_high_register_threadgroup_cap()))
     if K <= min(1024, tg_cap):
         sort_width = _next_power_of_two(max(256, K))
         threads = sort_width

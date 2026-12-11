@@ -42,8 +42,8 @@ _SRC = """
     constexpr int GS = GS_C;                  // quant group size
     constexpr int NGROUPS = K / GS;
     constexpr int WPG = GS / 8;               // u32 words per group
-    constexpr int NSG = 16;                   // simdgroups per threadgroup
-    constexpr int TG = NSG * 32;              // 512 threads
+    constexpr int NSG = NSG_C;                // simdgroups per threadgroup (8 on M1/M2, 16 on M3+)
+    constexpr int TG = NSG * 32;              // 256 on M1/M2, 512 on M3+
 
     const uint tid = thread_position_in_threadgroup.x;
     const uint sg = tid / 32;
@@ -188,8 +188,12 @@ def fused_gdn_out(
             f"unsupported gdn_out_fused geometry: nh={num_v_heads}, hd={head_dim}, "
             f"dmodel={dmodel}, group_size={group_size}, gate={output_gate_type!r}"
         )
+    from .hc_prefill import device_high_register_threadgroup_cap
+
+    nsg = TG_SIMDGROUPS if int(device_high_register_threadgroup_cap()) >= 1024 else 8
+    tg_threads = nsg * 32
     k = _kernel()
-    tgs = (dmodel + TG_SIMDGROUPS - 1) // TG_SIMDGROUPS
+    tgs = (dmodel + nsg - 1) // nsg
     (y,) = k(
         inputs=[x_row, z_row, norm_w, qw, qs, qb],
         template=[
@@ -199,9 +203,10 @@ def fused_gdn_out(
             ("HD", head_dim),
             ("DMODEL", dmodel),
             ("GATE_SILU", 1 if output_gate_type == "silu" else 0),
+            ("NSG_C", nsg),
         ],
-        grid=(tgs * TG_THREADS, 1, 1),
-        threadgroup=(TG_THREADS, 1, 1),
+        grid=(tgs * tg_threads, 1, 1),
+        threadgroup=(tg_threads, 1, 1),
         output_shapes=[(dmodel,)],
         output_dtypes=[x_row.dtype],
     )

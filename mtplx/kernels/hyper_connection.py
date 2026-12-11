@@ -211,7 +211,7 @@ def fused_hyper_read(x2d, gamma, wd, wu, wi=None, *, hc=None, hidden=None, lowra
         raise ValueError(
             f"hyper_read exceeds TG capability: hc={hc}, hidden={hidden}, lowrank={lowrank_i}"
         )
-    tg = 1024 if device_threadgroup_cap() >= 1024 else 512
+    tg = 1024 if device_threadgroup_cap() >= 1024 else 256
     k = _kernel(has_inject)
     outs = k(
         inputs=[x2d, gamma, wd, wu, wi if has_inject else gamma],

@@ -277,7 +277,7 @@ def fused_hyper_read_v3(x_row, wn, pack, *, hc=None, hidden=None, lowrank=None):
     w1_q, w1_s, w1_b, w2_q, w2_s, w2_b = pack
     qgs = 64
     hc_i, hidden_i, lowrank_i = _resolve_v3_geometry(x_row, pack, hc, hidden, lowrank, qgs=qgs)
-    tg = 1024 if device_threadgroup_cap() >= 1024 else 512
+    tg = 1024 if device_threadgroup_cap() >= 1024 else 256
     num_sg = tg // 32
     r1 = _kernel_r1()
     n_total = lowrank_i + hc_i
@@ -400,7 +400,7 @@ def fused_hyper_read_v3_pending(
     dtype = x_row.dtype
     qgs = 64
     hc_i, hidden_i, lowrank_i = _resolve_v3_geometry(x_row, pack, hc, hidden, lowrank, qgs=qgs)
-    tg = 1024 if device_threadgroup_cap() >= 1024 else 512
+    tg = 1024 if device_threadgroup_cap() >= 1024 else 256
     num_sg = tg // 32
     total_width = hc_i * hidden_i
     n_tgs = (lowrank_i + hc_i + num_sg - 1) // num_sg
