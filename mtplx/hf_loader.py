@@ -171,7 +171,7 @@ def _hf_snapshot_matches_ref(snapshot: Path, ref_name: str) -> bool:
         return False
     try:
         target = ref_file.read_text(encoding="utf-8").strip()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return False
     return bool(target) and target.lower() == snapshot.name.lower()
 
@@ -1776,7 +1776,7 @@ def _resolve_hf_dir_snapshot(
         if ref_file.is_file():
             try:
                 rev = ref_file.read_text(encoding="utf-8").strip()
-            except OSError:
+            except (OSError, UnicodeDecodeError):
                 rev = ""
             if rev and "/" not in rev and "\\" not in rev and rev not in {".", ".."}:
                 snap = snapshots_dir / rev
@@ -1796,12 +1796,17 @@ def _resolve_hf_dir_snapshot(
             if main_ref.is_file():
                 ref_files.append(main_ref)
             ref_files.extend(
-                p for p in sorted(refs_dir.iterdir()) if p.is_file() and p.name != "main"
+                p
+                for p in sorted(refs_dir.iterdir())
+                # macOS leaves binary AppleDouble sidecars beside real files on
+                # exFAT/FAT volumes (refs/._main next to refs/main); they are
+                # not refs and are not UTF-8.
+                if p.is_file() and p.name != "main" and not p.name.startswith(".")
             )
         for ref_file in ref_files:
             try:
                 rev = ref_file.read_text(encoding="utf-8").strip()
-            except OSError:
+            except (OSError, UnicodeDecodeError):
                 continue
             if not rev or "/" in rev or "\\" in rev or rev in {".", ".."}:
                 continue
@@ -4458,7 +4463,13 @@ def pull_model(
             refs_dir = path.parent.parent / "refs"
             if refs_dir.is_dir():
                 try:
-                    has_any_ref = any(p.is_file() for p in refs_dir.rglob("*"))
+                    has_any_ref = any(
+                        p.is_file()
+                        and not any(
+                            part.startswith(".") for part in p.relative_to(refs_dir).parts
+                        )
+                        for p in refs_dir.rglob("*")
+                    )
                 except OSError:
                     has_any_ref = True
                 if has_any_ref:
@@ -4467,7 +4478,11 @@ def pull_model(
             # allow offline reuse when there is a single unambiguous snapshot
             # and no conflicting non-main revision recorded in .mtplx-source.json.
             try:
-                snapshot_dirs = [p for p in path.parent.iterdir() if p.is_dir()]
+                snapshot_dirs = [
+                    p
+                    for p in path.parent.iterdir()
+                    if p.is_dir() and not p.name.startswith(".")
+                ]
             except OSError:
                 return False
             if len(snapshot_dirs) != 1:

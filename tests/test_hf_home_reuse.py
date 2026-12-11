@@ -496,3 +496,54 @@ def test_pull_model_offline_rejects_contradictory_source_marker_revision_vs_reso
     with pytest.raises(RuntimeError, match="offline"):
         hf_loader.pull_model(repo, cache_dir=mtplx_cache, revision=sha_b)
     assert attempted_download == [sha_b]
+
+
+def test_hf_refs_apple_double_sidecar_does_not_break_snapshot_resolution(
+    tmp_path, monkeypatch
+):
+    """macOS writes a binary ._<name> sidecar next to files on exFAT/FAT volumes.
+
+    A ._main sitting beside refs/main is not a ref, but it was read as UTF-8
+    text, so every resolution against that cache died with UnicodeDecodeError
+    before any snapshot was considered (PR #748).
+    """
+    hf_home = tmp_path / "hf_home"
+    hub = hf_home / "hub"
+    repo = "someone/exfat-sidecar-model"
+    snap = _write_hf_snapshot(hub, repo)
+    refs = hub / "models--someone--exfat-sidecar-model" / "refs"
+    # AppleDouble header (00 05 16 07) whose byte 37 is 0xb0, as macOS writes it.
+    (refs / "._main").write_bytes(b"\x00\x05\x16\x07" + b"\x00" * 33 + b"\xb0\x00\x00\x00")
+    (refs / ".DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1\xff\xfe")
+    monkeypatch.setenv("HF_HOME", str(hf_home))
+    monkeypatch.delenv("HF_HUB_CACHE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_HUB_CACHE", raising=False)
+
+    assert hf_loader.resolve_hf_repo_snapshot(repo).resolve() == snap.resolve()
+    found = hf_loader.iter_hf_cache_models(hub, require_complete=True)
+    assert [row[1].resolve() for row in found] == [snap.resolve()]
+
+
+def test_pull_model_offline_ignores_dotfile_metadata_in_exfat_refs(
+    tmp_path, monkeypatch
+):
+    """Dot-prefixed macOS metadata in refs/ or snapshots/ must not block offline reuse."""
+    hf_home = tmp_path / "hf_home"
+    hub = hf_home / "hub"
+    mtplx_cache = tmp_path / "mtplx_models"
+    mtplx_cache.mkdir()
+    repo = "someone/exfat-copied-snapshot"
+    snap = _write_hf_snapshot(hub, repo, sha="e" * 40, write_ref=False)
+    refs = hub / "models--someone--exfat-copied-snapshot" / "refs"
+    refs.mkdir(parents=True, exist_ok=True)
+    (refs / "._main").write_bytes(b"\x00\x05\x16\x07" + b"\x00" * 33 + b"\xb0\x00\x00\x00")
+    (refs / ".DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1\xff\xfe")
+    (snap.parent / ".Trashes").mkdir()
+    monkeypatch.setenv("HF_HOME", str(hf_home))
+    monkeypatch.delenv("HF_HUB_CACHE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_HUB_CACHE", raising=False)
+    monkeypatch.setattr(hf_loader, "_query_repo_snapshot", lambda _r, revision=None: (None, None))
+
+    reused = hf_loader.pull_model(repo, cache_dir=mtplx_cache)
+    assert reused["reused_existing"] is True
+    assert Path(reused["path"]).resolve() == snap.resolve()
