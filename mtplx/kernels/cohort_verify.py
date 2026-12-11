@@ -120,7 +120,9 @@ def _recurrent_members(members, backend):
     caches = [member[3] for member in members]
     streams, width = len(inputs), inputs[0].shape[1]
     bound = getattr(gdn, recurrent_rows._ATTR, None)
-    layout = bound.plans.get((width, expert_block.COMPILED)) if bound is not None else None
+    recurrent_cut = getattr(bound, "cut", recurrent_rows.CUT)
+    recurrent_ctx = launch_cuts.call_context() or expert_block.COMPILED
+    layout = bound.plans.get((width, recurrent_ctx)) if bound is not None else None
     projected = None
     binding = getattr(gdn, "_mtplx_recurrent_inputs", None)
     if binding is not None:
@@ -132,7 +134,7 @@ def _recurrent_members(members, backend):
     if (
         backend == "linear_gdn_from_conv_tape"
         and layout
-        and launch_cuts.requested(recurrent_rows.CUT)
+        and launch_cuts.requested(recurrent_cut)
         and all(
             mask is None and cache is not None and cache[0] is not None and cache[1] is not None
             for _, _, mask, cache in members
@@ -298,39 +300,53 @@ def verify_rows(model, ids, row_caches, *, grouped, backend):
         for tokens, cache, embedding in zip(ids, row_caches, embeddings, strict=True)
     ]
     widths = tuple(int(tokens.shape[1]) for tokens in ids)
-    awaiting = [next(job) for job in jobs]
     results = []
+
+    def _advance(values=None):
+        next_awaiting = []
+        if values is None:
+            for job in jobs:
+                try:
+                    next_awaiting.append(next(job))
+                except StopIteration as end:
+                    results.append(end.value)
+        else:
+            for job, value in zip(jobs, values, strict=True):
+                try:
+                    next_awaiting.append(job.send(value))
+                except StopIteration as end:
+                    results.append(end.value)
+        if next_awaiting and len(next_awaiting) != len(jobs):
+            raise RuntimeError("verify streams diverged across cohort members")
+        return next_awaiting
+
+    awaiting = _advance()
     for decoder_layer in text.model.layers:
+        if not awaiting:
+            break
         if len(awaiting[0]) == 4:
             fn = (lambda group: _recurrent_members(group, backend)) if decoder_layer.is_linear else _attention_members
             values = _width_groups(awaiting, fn)
-            awaiting = [job.send(value) for job, value in zip(jobs, values, strict=True)]
+            awaiting = _advance(values)
         if grouped:
             residuals = _width_groups(awaiting, _residual_members)
-            awaiting = [job.send(value) for job, value in zip(jobs, residuals, strict=True)]
-        layer = awaiting[0][0]
-        if any(item[0] is not layer for item in awaiting):
+            awaiting = _advance(residuals)
+        if not awaiting:
+            break
+        if any(len(item) != len(awaiting[0]) or item[0] is not awaiting[0][0] for item in awaiting):
             raise RuntimeError("verify streams disagree on the next layer")
-        route = group_plan(layer, widths) if group_experts else None
-        if route:
-            hidden = cohort.block_output(
-                *route, [item[1] for item in awaiting], [item[2] for item in awaiting], paired=grouped == "paired"
-            )
-        else:
-            hidden = [expert_block.layer_output(*item) for item in awaiting]
-        awaiting = []
-        for job, value in zip(jobs, hidden, strict=True):
-            try:
-                awaiting.append(job.send(value))
-            except StopIteration as end:
-                results.append(end.value)
-    if grouped:
+        if len(awaiting[0]) == 3 and awaiting[0][0] is decoder_layer:
+            route = group_plan(decoder_layer, widths) if group_experts else None
+            if route:
+                hidden = cohort.block_output(
+                    *route, [item[1] for item in awaiting], [item[2] for item in awaiting], paired=grouped == "paired"
+                )
+            else:
+                hidden = [expert_block.layer_output(*item) for item in awaiting]
+            awaiting = _advance(hidden)
+    if grouped and awaiting:
         outputs = _width_groups(awaiting, _head_members)
-        for job, output in zip(jobs, outputs, strict=True):
-            try:
-                job.send(output)
-            except StopIteration as end:
-                results.append(end.value)
+        _advance(outputs)
     if len(results) != len(jobs):
         raise RuntimeError("incomplete cohort verify")
     return results

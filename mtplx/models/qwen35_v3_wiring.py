@@ -508,10 +508,63 @@ def verify_gdn_tree_layer(
     return out, payload
 
 
+def _is_nested_accepted(accepted_row_ids: Any) -> bool:
+    if isinstance(accepted_row_ids, mx.array):
+        return accepted_row_ids.ndim == 2
+    return (
+        len(accepted_row_ids) > 0
+        and isinstance(accepted_row_ids[0], (list, tuple, mx.array))
+    )
+
+
+def _normalize_per_slot_accepted(
+    accepted_row_ids: Sequence[int] | Sequence[Sequence[int]] | mx.array,
+    batch_size: int,
+    width: int,
+) -> list[list[int]]:
+    """Normalize shared 1D or per-slot 2D ``accepted_row_ids`` to ``list[list[int]]`` of length ``B``."""
+
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be positive, got {batch_size}")
+    if isinstance(accepted_row_ids, mx.array):
+        if accepted_row_ids.ndim == 1:
+            valid = [int(x) for x in accepted_row_ids.tolist() if int(x) >= 0]
+            per_slot = [list(valid) for _ in range(batch_size)]
+        elif accepted_row_ids.ndim == 2:
+            if int(accepted_row_ids.shape[0]) != batch_size:
+                raise ValueError(
+                    f"accepted_row_ids batch dim {int(accepted_row_ids.shape[0])} != B={batch_size}"
+                )
+            per_slot = [
+                [int(x) for x in row if int(x) >= 0]
+                for row in accepted_row_ids.tolist()
+            ]
+        else:
+            raise ValueError(f"Expected 1D or 2D accepted_row_ids array, got ndim={accepted_row_ids.ndim}")
+    elif _is_nested_accepted(accepted_row_ids):
+        if len(accepted_row_ids) != batch_size:
+            raise ValueError(
+                f"accepted_row_ids batch length {len(accepted_row_ids)} != B={batch_size}"
+            )
+        per_slot = []
+        for row in accepted_row_ids:
+            items = row.reshape(-1).tolist() if isinstance(row, mx.array) else row
+            per_slot.append([int(x) for x in items if int(x) >= 0])
+    else:
+        valid = [int(x) for x in accepted_row_ids if int(x) >= 0]
+        per_slot = [list(valid) for _ in range(batch_size)]
+
+    for slot_ids in per_slot:
+        for idx in slot_ids:
+            if idx >= width:
+                raise IndexError(f"accepted_row_id {idx} out of bounds for tree width W={width}")
+    return per_slot
+
+
 def commit_gdn_tree_layer(
     gdn: Any,
     commit_payload: Mapping[str, Any],
-    accepted_row_ids: Sequence[int] | mx.array,
+    accepted_row_ids: Sequence[int] | Sequence[Sequence[int]] | mx.array,
     *,
     cache: Any | None = None,
     smode_ctx: V3SModeDenseContext | None = None,
@@ -519,8 +572,10 @@ def commit_gdn_tree_layer(
 ) -> tuple[mx.array, Any]:
     """Advance ``(conv_state, delta_state)`` strictly along ``accepted_row_ids``.
 
-    Zero writes from rejected branches; when no rows are accepted, returns the
-    pre-verify ``(conv_state, delta_state)`` bit-identically.
+    Accepts either a shared 1D accepted-row list or per-slot ragged 2D lists
+    of length ``B``. Zero writes from rejected branches; for any slot with zero
+    accepted rows, returns that slot's pre-verify ``(conv_state, delta_state)``
+    bit-identically.
     """
 
     from mtplx.kernels.v3_gdn_tree import gdn_commit_path, gdn_tree_supported
@@ -534,24 +589,36 @@ def commit_gdn_tree_layer(
     s_base = commit_payload["delta_state"]
     B, W = int(qkv.shape[0]), int(qkv.shape[1])
 
-    if isinstance(accepted_row_ids, mx.array):
-        raw_ids = [int(x) for x in accepted_row_ids.reshape(-1).tolist()]
-    else:
-        raw_ids = [int(x) for x in accepted_row_ids]
-    valid_ids = [idx for idx in raw_ids if idx >= 0]
-    n_acc = len(valid_ids)
-    for idx in valid_ids:
-        if idx >= W:
-            raise IndexError(f"accepted_row_id {idx} out of bounds for tree width W={W}")
+    per_slot_ids = _normalize_per_slot_accepted(accepted_row_ids, B, W)
+    n_acc_per_slot = [len(ids) for ids in per_slot_ids]
+    max_acc = max(n_acc_per_slot) if n_acc_per_slot else 0
+    uniform_ids = (
+        per_slot_ids[0]
+        if B > 0 and all(ids == per_slot_ids[0] for ids in per_slot_ids)
+        else None
+    )
 
-    if n_acc == 0:
+    if max_acc == 0:
         conv_tail = conv_pre
         s_out: Any = s_base
     else:
-        idx_arr = mx.array(valid_ids, dtype=mx.int32)
-        sel_qkv = mx.take(qkv, idx_arr, axis=1)
-        conv_stream = mx.concatenate([conv_pre, sel_qkv], axis=1)
-        conv_tail = mx.contiguous(conv_stream[:, -(gdn.conv_kernel_size - 1) :, :])
+        keep_taps = gdn.conv_kernel_size - 1
+        if uniform_ids is not None:
+            idx_arr = mx.array(uniform_ids, dtype=mx.int32)
+            sel_qkv = mx.take(qkv, idx_arr, axis=1)
+            conv_stream = mx.concatenate([conv_pre, sel_qkv], axis=1)
+            conv_tail = mx.contiguous(conv_stream[:, -keep_taps:, :])
+        else:
+            conv_parts: list[mx.array] = []
+            for bi, slot_ids in enumerate(per_slot_ids):
+                if not slot_ids:
+                    conv_parts.append(conv_pre[bi : bi + 1])
+                else:
+                    idx_arr = mx.array(slot_ids, dtype=mx.int32)
+                    sel_qkv = mx.take(qkv[bi : bi + 1], idx_arr, axis=1)
+                    conv_stream = mx.concatenate([conv_pre[bi : bi + 1], sel_qkv], axis=1)
+                    conv_parts.append(conv_stream[:, -keep_taps:, :])
+            conv_tail = mx.contiguous(mx.concatenate(conv_parts, axis=0))
 
         commit_decline_reason: str | None = None
         if getattr(gdn, "training", False):
@@ -571,7 +638,10 @@ def commit_gdn_tree_layer(
             )
         if commit_decline_reason is None:
             _count("gdn.v3_commit_path")
-            acc_batch = [valid_ids for _ in range(B)]
+            acc_batch = [
+                slot_ids + [-1] * (max_acc - len(slot_ids))
+                for slot_ids in per_slot_ids
+            ]
             s_out = gdn_commit_path(
                 s_base,
                 k,
@@ -579,7 +649,7 @@ def commit_gdn_tree_layer(
                 decay,
                 beta,
                 acc_batch,
-                n_acc,
+                n_acc_per_slot,
             )
         else:
             _count("gdn.v3_fallback")
@@ -592,14 +662,27 @@ def commit_gdn_tree_layer(
             repeat = gdn.num_v_heads // gdn.num_k_heads
             k_exp = mx.repeat(k.astype(mx.float32), repeat, axis=2) if repeat > 1 else k.astype(mx.float32)
             v_f32 = v.astype(mx.float32)
-            s_cur = s_base.astype(mx.float32)
-            for row_id in valid_ids:
-                s_dec = s_cur * decay[:, row_id, :, None, None]
-                k_w = k_exp[:, row_id, :, None, :]
-                kv_mem = (s_dec * k_w).sum(axis=-1)
-                delta_w = (v_f32[:, row_id] - kv_mem) * beta[:, row_id, :, None]
-                s_cur = s_dec + delta_w[..., None] * k_w
-            s_out = s_cur
+            if uniform_ids is not None:
+                s_cur = s_base.astype(mx.float32)
+                for row_id in uniform_ids:
+                    s_dec = s_cur * decay[:, row_id, :, None, None]
+                    k_w = k_exp[:, row_id, :, None, :]
+                    kv_mem = (s_dec * k_w).sum(axis=-1)
+                    delta_w = (v_f32[:, row_id] - kv_mem) * beta[:, row_id, :, None]
+                    s_cur = s_dec + delta_w[..., None] * k_w
+                s_out = s_cur
+            else:
+                s_parts: list[mx.array] = []
+                for bi, slot_ids in enumerate(per_slot_ids):
+                    s_cur = s_base[bi : bi + 1].astype(mx.float32)
+                    for row_id in slot_ids:
+                        s_dec = s_cur * decay[bi : bi + 1, row_id, :, None, None]
+                        k_w = k_exp[bi : bi + 1, row_id, :, None, :]
+                        kv_mem = (s_dec * k_w).sum(axis=-1)
+                        delta_w = (v_f32[bi : bi + 1, row_id] - kv_mem) * beta[bi : bi + 1, row_id, :, None]
+                        s_cur = s_dec + delta_w[..., None] * k_w
+                    s_parts.append(s_cur)
+                s_out = mx.concatenate(s_parts, axis=0)
 
     stored_state: Any = s_out
     if compress_committed_state and smode_ctx is not None and smode_ctx.active and smode_ctx.profile.gdn_state_bits > 0:
@@ -608,8 +691,8 @@ def commit_gdn_tree_layer(
     if cache is not None:
         cache[0] = conv_tail
         cache[1] = stored_state
-        if n_acc > 0 and hasattr(cache, "advance"):
-            cache.advance(n_acc)
+        if max_acc > 0 and hasattr(cache, "advance") and len(set(n_acc_per_slot)) == 1:
+            cache.advance(n_acc_per_slot[0])
     return conv_tail, stored_state
 
 
@@ -702,7 +785,16 @@ class V3PagedKvLayerState:
     ) -> int:
         """Compact strictly ``accepted_row_ids`` from ``[1, Hkv, W, D]`` onto ``base_offset``."""
 
+        if int(k_verify.shape[0]) != 1 or int(v_verify.shape[0]) != 1:
+            raise ValueError(
+                f"commit_tree_rows expects B=1 tensors, got k={tuple(k_verify.shape)} "
+                f"v={tuple(v_verify.shape)}; use commit_batched_tree_rows for B>1"
+            )
+        w = int(k_verify.shape[2])
         valid_ids = [int(i) for i in accepted_row_ids if int(i) >= 0]
+        for idx_i in valid_ids:
+            if idx_i >= w:
+                raise IndexError(f"accepted_row_id {idx_i} out of bounds for tree width W={w}")
         self.trim_to(base_offset, slot_id=slot_id)
         if not valid_ids:
             return self.offset_for(slot_id)
@@ -710,6 +802,36 @@ class V3PagedKvLayerState:
         k_acc = mx.take(k_verify, idx, axis=2)
         v_acc = mx.take(v_verify, idx, axis=2)
         return self.append_committed(k_acc, v_acc, slot_id=slot_id)
+
+    def commit_batched_tree_rows(
+        self,
+        base_offsets: Sequence[int],
+        k_verify: mx.array,
+        v_verify: mx.array,
+        accepted_row_ids: Sequence[int] | Sequence[Sequence[int]] | mx.array,
+        *,
+        slot_ids: Sequence[int] | None = None,
+    ) -> list[int]:
+        """Compact per-slot ``accepted_row_ids`` from ``[B, Hkv, W, D]`` onto each slot's base offset."""
+
+        bsz = int(k_verify.shape[0])
+        width = int(k_verify.shape[2])
+        slots = [int(s) for s in slot_ids] if slot_ids is not None else list(range(bsz))
+        if len(slots) != bsz:
+            raise ValueError(f"slot_ids length {len(slots)} != batch size B={bsz}")
+        if len(base_offsets) != bsz:
+            raise ValueError(f"base_offsets length {len(base_offsets)} != batch size B={bsz}")
+        per_slot_ids = _normalize_per_slot_accepted(accepted_row_ids, bsz, width)
+        return [
+            self.commit_tree_rows(
+                int(base_offsets[bi]),
+                k_verify[bi : bi + 1],
+                v_verify[bi : bi + 1],
+                per_slot_ids[bi],
+                slot_id=sid,
+            )
+            for bi, sid in enumerate(slots)
+        ]
 
 
 def _rope_with_depths(
@@ -737,7 +859,7 @@ def v3_paged_attention_layer(
     *,
     tree_mask: mx.array | None = None,
     node_depths: Sequence[int] | None = None,
-    rope_delta: int = 0,
+    rope_delta: int | Sequence[int] = 0,
     split_kv: int | None = None,
     backend: str = "auto",
     model_family: str | None = "qwen3_5",
@@ -781,23 +903,39 @@ def v3_paged_attention_layer(
 
     base_offsets = [layer_state.offset_for(sid) for sid in slots]
     base_offset = base_offsets[0]
-    if rope_delta != 0:
+    if isinstance(rope_delta, int):
+        rope_deltas = [int(rope_delta)] * B
+    else:
+        rope_deltas = [int(d) for d in rope_delta]
+        if len(rope_deltas) != B:
+            raise ValueError(f"rope_delta length {len(rope_deltas)} != batch size B={B}")
+    eff_rope_offsets = [base_offsets[bi] + rope_deltas[bi] for bi in range(B)]
+    if any(d != 0 for d in rope_deltas):
         _count("vision.mrope_delta_applied")
-    if B == 1 or len(set(base_offsets)) == 1:
-        rope_offset = base_offset + int(rope_delta)
+    if B == 1 or len(set(eff_rope_offsets)) == 1:
+        rope_offset = eff_rope_offsets[0]
         queries = _rope_with_depths(attn.rope, queries, rope_offset, node_depths)
         keys = _rope_with_depths(attn.rope, keys, rope_offset, node_depths)
     else:
         q_parts = [
-            _rope_with_depths(attn.rope, queries[bi : bi + 1], base_offsets[bi] + int(rope_delta), node_depths)
+            _rope_with_depths(attn.rope, queries[bi : bi + 1], eff_rope_offsets[bi], node_depths)
             for bi in range(B)
         ]
         k_parts = [
-            _rope_with_depths(attn.rope, keys[bi : bi + 1], base_offsets[bi] + int(rope_delta), node_depths)
+            _rope_with_depths(attn.rope, keys[bi : bi + 1], eff_rope_offsets[bi], node_depths)
             for bi in range(B)
         ]
         queries = mx.concatenate(q_parts, axis=0)
         keys = mx.concatenate(k_parts, axis=0)
+
+    if (
+        tree_mask is not None
+        and B > 1
+        and tree_mask.dtype != mx.bool_
+        and tree_mask.ndim == 2
+        and tuple(tree_mask.shape) == (1, W)
+    ):
+        tree_mask = mx.contiguous(mx.broadcast_to(tree_mask, (B, W)))
 
     # Temporarily stage the W verify rows into the pre-reserved paged pool, run
     # pure-Metal paged attention, then restore offsets unless commit_immediately=True.
@@ -1373,9 +1511,14 @@ def v3_wiring_receipt(model_or_runtime: Any) -> dict[str, Any]:
     return data
 
 
-def _build_ancestor_tree_mask_and_depths(parent_idx: Sequence[int]) -> tuple[mx.array, list[int]]:
-    """Convert ``parent_idx[W]`` (``-1`` for root) into ``(uint32[1, W] mask, depths[W])``."""
+def _build_ancestor_tree_mask_and_depths(
+    parent_idx: Sequence[int],
+    *,
+    batch_size: int = 1,
+) -> tuple[mx.array, list[int]]:
+    """Convert ``parent_idx[W]`` (``-1`` for root) into ``(uint32[B, W] mask, depths[W])``."""
 
+    bsz = max(1, int(batch_size))
     w = len(parent_idx)
     masks: list[int] = []
     depths: list[int] = []
@@ -1391,7 +1534,7 @@ def _build_ancestor_tree_mask_and_depths(parent_idx: Sequence[int]) -> tuple[mx.
             cur = parent
         masks.append(bits)
         depths.append(depth)
-    return mx.array([masks], dtype=mx.uint32), depths
+    return mx.array([masks for _ in range(bsz)], dtype=mx.uint32), depths
 
 
 def v3_tree_verify_and_commit(
@@ -1400,23 +1543,26 @@ def v3_tree_verify_and_commit(
     layer_caches: Sequence[Any],
     *,
     parent_idx: Sequence[int] | None = None,
-    accepted_row_ids: Sequence[int] | None = None,
-    rope_delta: int = 0,
+    accepted_row_ids: Sequence[int] | Sequence[Sequence[int]] | mx.array | None = None,
+    rope_delta: int | Sequence[int] = 0,
     split_kv: int | None = None,
     split_k_gdn: int | None = None,
     force_simd: bool | None = None,
     paged_backend: str = "auto",
+    slot_ids: Sequence[int] | None = None,
 ) -> tuple[mx.array, dict[str, Any]]:
     """Run a full pure-Metal V3 tree/chain verify + exact zero-bleed commit across all layers.
 
-    Uses:
+    Supports both single-slot (``B=1``) and batched multi-slot (``B >= 2``)
+    verify and ragged per-slot commit using:
       - ``v3_gdn_tree`` on every linear-attention layer
       - ``v3_gqa_paged_attend`` (``DIM_MAJOR_V``) on every full-attention layer
         holding a :class:`V3PagedKvLayerState`
       - cell-fenced ``v3_dense_mlp`` (``4 <= M <= 8``) on every dense MLP layer
 
-    When ``accepted_row_ids`` is provided, commits strictly those row indices
-    across both GDN states and paged KV banks with zero rejected-branch bleed.
+    When ``accepted_row_ids`` is provided (shared 1D or per-slot 2D), commits
+    strictly those row indices across both GDN states and every slot's paged KV
+    bank with zero rejected-branch or cross-slot bleed.
     """
 
     model, text_model, layers = _unwrap_text_inner(model_or_runtime)
@@ -1430,13 +1576,16 @@ def v3_tree_verify_and_commit(
     )
 
     ids = input_ids if input_ids.ndim == 2 else input_ids.reshape(1, -1)
-    W = int(ids.shape[1])
+    B, W = int(ids.shape[0]), int(ids.shape[1])
+    resolved_slots = [int(s) for s in slot_ids] if slot_ids is not None else list(range(B))
+    if len(resolved_slots) != B:
+        raise ValueError(f"slot_ids length {len(resolved_slots)} != batch size B={B}")
     parents = [w - 1 for w in range(W)] if parent_idx is None else [int(x) for x in parent_idx]
     is_chain = all(parents[i] == i - 1 for i in range(W))
     if is_chain:
         tree_mask, node_depths = None, None
     else:
-        tree_mask, node_depths = _build_ancestor_tree_mask_and_depths(parents)
+        tree_mask, node_depths = _build_ancestor_tree_mask_and_depths(parents, batch_size=B)
 
     hidden = inner.embed_tokens(ids)
     gdn_payloads: list[tuple[int, Any, dict[str, Any]]] = []
@@ -1467,6 +1616,7 @@ def v3_tree_verify_and_commit(
                 backend=paged_backend,
                 model_family=model_family,
                 commit_immediately=False,
+                slot_ids=resolved_slots,
             )
             attn_payloads.append((idx, lcache, payload))
         else:
@@ -1481,29 +1631,39 @@ def v3_tree_verify_and_commit(
     else:
         logits = text_model.lm_head(post_norm)
 
+    accepted_out: Any = None
     if accepted_row_ids is not None:
+        per_slot_accepted = _normalize_per_slot_accepted(accepted_row_ids, B, W)
         for idx, lcache, payload in gdn_payloads:
             commit_gdn_tree_layer(
                 layers[idx].linear_attn,
                 payload,
-                accepted_row_ids,
+                per_slot_accepted,
                 cache=lcache,
                 smode_ctx=smode_ctx,
             )
         for _idx, lstate, payload in attn_payloads:
-            lstate.commit_tree_rows(
-                payload["base_offset"],
+            lstate.commit_batched_tree_rows(
+                payload["base_offsets"],
                 payload["k_verify"],
                 payload["v_verify"],
-                accepted_row_ids,
+                per_slot_accepted,
+                slot_ids=payload["slot_ids"],
             )
+        accepted_out = (
+            list(per_slot_accepted[0])
+            if B == 1 and not _is_nested_accepted(accepted_row_ids)
+            else per_slot_accepted
+        )
 
     return logits, {
+        "batch_size": B,
+        "slot_ids": resolved_slots,
         "width": W,
         "is_chain": is_chain,
         "gdn_layers_verified": len(gdn_payloads),
         "paged_attn_layers_verified": len(attn_payloads),
         "committed": accepted_row_ids is not None,
-        "accepted_rows": list(accepted_row_ids) if accepted_row_ids is not None else None,
+        "accepted_rows": accepted_out,
         "route_counts": v3_dense_route_counts(),
     }
