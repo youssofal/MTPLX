@@ -545,6 +545,71 @@ def test_device_scaled_cb_work_caps_monotonic_across_m1_m4_m5_ultra():
     assert m5_max.effective_decode_row_cap(max_context_tokens=65_536) == 64
 
 
+def test_device_work_profile_resolves_m2_ultra_and_other_ultra_pro_chips(monkeypatch):
+    from mtplx.batching import v3_scheduler
+
+    # M2 Ultra must not silently downgrade to the 10-core base M2 profile.
+    m2_max = device_work_profile_for_chip("Apple M2 Max")
+    m2_ultra = device_work_profile_for_chip("Apple M2 Ultra")
+    assert m2_ultra.chip_name == "Apple M2 Ultra"
+    assert m2_ultra.chip_tier == ChipTier.M1_M2
+    assert m2_ultra.gpu_cores == 76
+    assert m2_ultra.memory_bandwidth_gbps == 800.0
+    assert m2_ultra.die_count == 2
+    assert m2_ultra.max_prefill_chunk_tokens == 3072
+    assert m2_ultra.max_decode_rows_per_cb == 64
+    assert m2_ultra.min_target_threadgroups == 152
+    assert m2_ultra.max_work_units_per_cb == 2 * m2_max.max_work_units_per_cb
+
+    # Variants in spacing/punctuation normalize to the same profile.
+    for variant in ("m2_ultra", "M2-Ultra", "Apple  M2  Ultra", "Apple M2 Ultra (76-core)"):
+        assert device_work_profile_for_chip(variant) == m2_ultra
+
+    # detect_device_work_profile routes machdep.cpu.brand_string directly to M2 Ultra.
+    monkeypatch.setattr(v3_scheduler, "_sysctl_string", lambda _name: "Apple M2 Ultra")
+    detected = v3_scheduler.detect_device_work_profile()
+    assert detected == m2_ultra
+    assert detected.to_dict()["chip_name"] == "Apple M2 Ultra"
+    assert detected.to_dict()["gpu_cores"] == 76
+    assert detected.to_dict()["memory_bandwidth_gbps"] == 800.0
+    assert detected.to_dict()["die_count"] == 2
+
+    # target_cb_ms scaling preserves chip metadata while rescaling work units.
+    scaled = device_work_profile_for_chip("Apple M2 Ultra", target_cb_ms=16.0)
+    assert scaled.chip_name == "Apple M2 Ultra"
+    assert scaled.die_count == 2
+    assert scaled.max_work_units_per_cb == 2 * m2_ultra.max_work_units_per_cb
+
+    # Other dual-die Ultra and M2/M3 profiles also resolve instead of falling back to M1/M2.
+    m1_max = device_work_profile_for_chip("Apple M1 Max")
+    m1_ultra = device_work_profile_for_chip("Apple M1 Ultra")
+    assert m1_ultra.chip_name == "Apple M1 Ultra"
+    assert m1_ultra.chip_tier == ChipTier.M1_M2
+    assert m1_ultra.gpu_cores == 64
+    assert m1_ultra.memory_bandwidth_gbps == 800.0
+    assert m1_ultra.die_count == 2
+    assert m1_ultra.max_work_units_per_cb == 2 * m1_max.max_work_units_per_cb
+
+    m2_pro = device_work_profile_for_chip("Apple M2 Pro")
+    assert m2_pro.chip_name == "Apple M2 Pro"
+    assert m2_pro.gpu_cores == 19
+    assert m2_pro.memory_bandwidth_gbps == 200.0
+
+    m3 = device_work_profile_for_chip("Apple M3")
+    m3_pro = device_work_profile_for_chip("Apple M3 Pro")
+    m3_max = device_work_profile_for_chip("Apple M3 Max")
+    m3_ultra = device_work_profile_for_chip("Apple M3 Ultra")
+    assert m3.chip_name == "Apple M3" and m3.chip_tier == ChipTier.M3_M4
+    assert m3_pro.chip_name == "Apple M3 Pro" and m3_pro.chip_tier == ChipTier.M3_M4
+    assert m3_ultra.chip_name == "Apple M3 Ultra"
+    assert m3_ultra.chip_tier == ChipTier.M3_M4
+    assert m3_ultra.gpu_cores == 80
+    assert m3_ultra.memory_bandwidth_gbps == 800.0
+    assert m3_ultra.die_count == 2
+    assert m3_ultra.max_work_units_per_cb == 2 * m3_max.max_work_units_per_cb
+    assert m3.max_work_units_per_cb < m3_pro.max_work_units_per_cb < m3_max.max_work_units_per_cb < m3_ultra.max_work_units_per_cb
+
+
 # ------------------------------------------- 5. Non-HOL Preemption & Sub-Second TTFT
 
 
