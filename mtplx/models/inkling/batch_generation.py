@@ -3665,6 +3665,7 @@ class InklingMTPBatchService:
                             _release_owned(waiting)
                         break
                     if job.request.cancel_requested() or job.future.cancelled():
+                        job.resumed = None
                         _fail_job(job, self._cancel_exc(job.request))
                         continue
                     if job.resumed is not None:
@@ -3747,14 +3748,14 @@ class InklingMTPBatchService:
                 self._batched_runs += 1
             batch_cache = merge_inkling_caches([slot.cache for _, slot in active_pairs])
             defer_active_commit = len(active_pairs) >= 2
-            for _, merged_slot in active_pairs:
+            for merged_job, merged_slot in active_pairs:
                 merged_slot.cache = None
                 if not defer_active_commit:
                     try:
                         merged_slot.flush_prompt_commit(rt)
                     finally:
                         merged_slot._pending_prompt_commit = None
-            merged_slot = None
+            merged_job = merged_slot = None
 
             base_next_step = (
                 1 + effective_depth
