@@ -7002,9 +7002,11 @@ class BatchedQSACache:
         return mx.array(self.offsets, dtype=mx.int32)
 
     def _aligned_cap(self, needed: int, current: int, align: int) -> int:
+        from mtplx.batching.admission import qwen4_capacity_rows
+
         step = max(int(align), self.ratio)
         cap = ((max(1, int(needed)) + step - 1) // step) * step
-        return max(cap, 2 * int(current))
+        return max(cap, min(2 * int(current), qwen4_capacity_rows(needed)))
 
     def _ensure_kv_capacity(self, needed: int, keys: mx.array, values: mx.array) -> None:
         cur = 0 if self.keys is None else int(self.keys.shape[2])
@@ -7039,8 +7041,7 @@ class BatchedQSACache:
         if self.pooled is not None and needed_blocks <= cur:
             return
         b_step = max(64, self.step // self.ratio)
-        cap = ((max(1, int(needed_blocks)) + b_step - 1) // b_step) * b_step
-        cap = max(cap, 2 * cur)
+        cap = self._aligned_cap(needed_blocks * self.ratio, cur * self.ratio, b_step * self.ratio) // self.ratio
         b, _, d_idx = (int(d) for d in blocks.shape)
         grown = mx.zeros((b, cap, d_idx), dtype=blocks.dtype)
         if self.pooled is not None and cur > 0:
@@ -7206,9 +7207,10 @@ class BatchedQSACache:
             out.kv.values = mx.contiguous(self.values[idx : idx + 1, :, :off, :])
             out.kv.offset = off
         if self.raw_keys is not None and off > 0:
-            out.raw_keys = mx.contiguous(self.raw_keys[idx : idx + 1, :off, :])
+            # A contiguous one-row view can still pin the entire old cohort.
+            out.raw_keys = mx.take(self.raw_keys[:, :off, :], mx.array([idx]), axis=0)
         if self.pooled is not None and nb > 0:
-            out.pooled = mx.contiguous(self.pooled[idx : idx + 1, :nb, :])
+            out.pooled = mx.take(self.pooled[:, :nb, :], mx.array([idx]), axis=0)
             out.pooled_len = nb
             out.pooled_f32_t = None
         out.indexer_budget = self.indexer_budget
@@ -7227,13 +7229,18 @@ class BatchedQSACache:
         out.pooled_lens = [self.pooled_lens[i] for i in keep]
         out.indexer_budget = self.indexer_budget
         idx_arr = mx.array(keep, dtype=mx.int32)
+        # Release padding owned by a departing long row before the scheduler
+        # credits its reservation back to a waiting request.
+        from mtplx.batching.admission import qwen4_capacity_rows
+
+        cap = qwen4_capacity_rows(max(out.offsets) + 1)
         if self.keys is not None:
-            out.keys = mx.take(self.keys, idx_arr, axis=0)
-            out.values = mx.take(self.values, idx_arr, axis=0)
+            out.keys = mx.take(self.keys[:, :, :cap], idx_arr, axis=0)
+            out.values = mx.take(self.values[:, :, :cap], idx_arr, axis=0)
         if self.raw_keys is not None:
-            out.raw_keys = mx.take(self.raw_keys, idx_arr, axis=0)
+            out.raw_keys = mx.take(self.raw_keys[:, :cap], idx_arr, axis=0)
         if self.pooled is not None:
-            out.pooled = mx.take(self.pooled, idx_arr, axis=0)
+            out.pooled = mx.take(self.pooled[:, :cap // self.ratio], idx_arr, axis=0)
         return out
 
     def append_single_caches(self, new_caches: Sequence[QSACache]) -> "BatchedQSACache":

@@ -39,7 +39,7 @@ def test_late_image_joins_an_active_solo_and_solo_recovers(monkeypatch):
     gate = _Qwen4ConcurrencyGate()
     adapter = SimpleNamespace(max_lanes=4)
     state = SimpleNamespace()
-    kwargs = {"vision_splice": _images([1, 99, 99, 99, 99], (10,))}
+    kwargs = {"vision_splice": _images([1, 99, 99, 99, 99] * 10, tuple(range(10)))}
     assert not gate.enter_if_concurrent(state, adapter, kwargs)
     gate.enter_solo()
     assert gate.enter_if_concurrent(state, adapter, kwargs)

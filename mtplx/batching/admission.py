@@ -122,3 +122,64 @@ class AdmissionPolicy:
             effective_prefill_chunk_tokens=chunk,
             memory_pressure=pressure,
         )
+
+
+# Qwen4's batched cache has rectangular storage and ragged logical offsets.
+# This is an allocation quantum, never an answer limit.
+QWEN4_GROWTH_ROWS = 4096
+
+
+def qwen4_capacity_rows(needed: int) -> int:
+    step = QWEN4_GROWTH_ROWS
+    return ((needed + step - 1) // step) * step
+
+
+@dataclass(frozen=True)
+class Qwen4BatchCapacity:
+    bytes_per_row: int
+    fixed_bytes: int
+    budget_bytes: int
+    context_rows: int
+
+    @classmethod
+    def from_plan(cls, config: Any, model_config: dict, context: int) -> "Qwen4BatchCapacity | None":
+        from ..memory_plan import (
+            _qsa_geometry, _qsa_mtp_head_layers, dense_kv_bytes_per_token_from_config,
+            qsa_aux_bytes_per_token_from_config,
+        )
+
+        geometry = _qsa_geometry(model_config)
+        if not geometry or config.enable_cow_prefix or not config.total_kv_budget_bytes:
+            return None
+        # The live merged cache stores full-width keys, values and indexer
+        # buffers even in S-Mode. Include three int32 image coordinates.
+        layers = geometry[0] + _qsa_mtp_head_layers(model_config, has_mtp=True)
+        rate = max(
+            config.kv_bytes_per_token,
+            (dense_kv_bytes_per_token_from_config(model_config) or 0)
+            + qsa_aux_bytes_per_token_from_config(model_config, has_mtp=True) + 12 * layers,
+        )
+        rows = qwen4_capacity_rows(context + 16)
+        if context <= 0 or 2 * rows * rate + config.fixed_slot_bytes > config.total_kv_budget_bytes:
+            # No room to guarantee a full-width grow. Keep full reservations.
+            return None
+        return cls(rate, config.fixed_slot_bytes, config.total_kv_budget_bytes, rows)
+
+    def peak(self, slots: list[Any], *, serial: bool = False) -> int:
+        """Price the larger of batch replacement and completing a single row.
+
+        A merge/grow can hold both old and new rectangular arrays. Under
+        pressure the largest row can finish alone: all peers are retained
+        as compact private caches at a committed boundary. The owner may
+        also be servicing these rows between rounds of a suspended solo.
+        """
+        if not slots:
+            return 0
+        rows = [s.reserved_tokens for s in slots]
+        longest = max(rows)
+        batch = 2 * len(slots) * longest
+        full = max(qwen4_capacity_rows(s.prompt_len + s.max_tokens + s.verify_width) for s in slots)
+        drain = 2 * full + sum(rows) - longest
+        if serial:
+            return (2 * self.context_rows + batch) * self.bytes_per_row + (len(slots) + 1) * self.fixed_bytes
+        return max(batch, drain) * self.bytes_per_row + len(slots) * self.fixed_bytes

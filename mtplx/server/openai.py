@@ -36298,12 +36298,20 @@ class _Qwen4BatchedExecutionDriver:
             )
 
         x = mx.array([chunk], dtype=mx.int32)
+        # The planner has already reserved this prompt. Size the single-row
+        # cache once instead of doubling its indexer past the reservation.
+        rows_scope = nullcontext()
+        if getattr(slot, "reserved_tokens", 0):
+            from mtplx.models.qwen4_exp import qsa_rows_target
+
+            rows_scope = qsa_rows_target(((slot.prompt_len + 255) // 256) * 256)
         with attention_phase("prefill"), (vision.scope() if vision is not None else nullcontext()):
             embedded = vision.embeddings(self.lm.model.embed_tokens, x, chunk) if vision is not None else None
-            if embedded is None:
-                logits = self.model(x, cache=cache)
-            else:
-                logits = self.model(x, cache=cache, input_embeddings=embedded)
+            with rows_scope:
+                if embedded is None:
+                    logits = self.model(x, cache=cache)
+                else:
+                    logits = self.model(x, cache=cache, input_embeddings=embedded)
             widened = getattr(self.lm.model, "_last_widened", None)
             if mtp_cache is not None and widened is not None:
                 _win_start_tok = int(slot_state.extra.get("_mtp_window_start_tok", 1) or 1)
@@ -37388,6 +37396,10 @@ class _ServerV3SchedulerHooks:
             _Qwen4ConcurrencyGate() if coord is not None else None
         )
 
+    @property
+    def suspended_solo(self) -> bool:
+        return bool(getattr(_SERIAL_V3_YIELD_TLS, "in_yield", False))
+
     def prefill_chunk(
         self,
         slot: Any,
@@ -37727,7 +37739,7 @@ def _init_v3_scheduler_adapter(
             adapter_kwargs.setdefault("release_slot_fn", rel_fn)
         if "on_slot_released" in factory_params and callable(on_rel_fn):
             adapter_kwargs.setdefault("on_slot_released", on_rel_fn)
-        return V3ServerSchedulerAdapter.from_memory_plan(
+        adapter = V3ServerSchedulerAdapter.from_memory_plan(
             ram_gb=ram_gb,
             model_profile=mem_profile,
             context_len=lane_sizing_ctx,
@@ -37748,6 +37760,13 @@ def _init_v3_scheduler_adapter(
             enable_prefix_coalescing=True,
             **adapter_kwargs,
         )
+        if _is_qwen4_driver and getattr(resolved_hooks, "qwen4_driver", None) is not None:
+            from mtplx.batching.admission import Qwen4BatchCapacity
+
+            adapter.scheduler.qwen4_capacity = Qwen4BatchCapacity.from_plan(
+                adapter.config, cfg, resolved_ctx,
+            )
+        return adapter
     except Exception:
         return None
 
@@ -47187,6 +47206,9 @@ def _run_v3_scheduler_generation_dispatched(
         "v3_cow_copies": int(slot.metadata.get("v3_cow_copies") or 0),
         "v3_decode_rounds": int(getattr(slot, "decode_rounds_run", 0) or 0),
         "v3_prefill_chunks": int(getattr(slot, "prefill_chunks_run", 0) or 0),
+        "v3_admission_waits": int(getattr(slot, "admission_waits", 0)),
+        "v3_reserved_tokens": int(getattr(slot, "reserved_tokens", 0)),
+        "v3_capacity_drain": bool(slot.metadata.get("v3_capacity_drain")),
     }
     if "qwen4_mtp_receipt" in slot.metadata:
         from mtplx.batching.qwen4_mtp import request_stats

@@ -76,6 +76,7 @@ from ..memory_plan import (
     plan_unified_admission,
     recommended_max_lanes,
 )
+from .admission import Qwen4BatchCapacity, qwen4_capacity_rows
 from .buckets import V3CohortKey
 from .cow_prefix import (
     CowPrefixStore,
@@ -689,6 +690,7 @@ class V3Slot:
     accepted_draft_tokens: int = 0
     emitted_tokens: list[int] = field(default_factory=list)
     reserved_bytes: int = 0
+    reserved_tokens: int = 0
     rope_delta: int = 0
     committed_base_offset: int = 0
 
@@ -815,6 +817,8 @@ class V3Slot:
             "kv_layout": self.kv_layout.wire_name,
             "bank_schema_version": self.bank_schema_version,
             "reserved_bytes": self.reserved_bytes,
+            "reserved_tokens": self.reserved_tokens,
+            "admission_waits": self.admission_waits,
             "prefix_matched_tokens": self.prefix_matched_tokens,
             "prefix_restored_tokens": self.prefix_restored_tokens,
             "ttft_s": None if self.ttft_s is None else round(self.ttft_s, 6),
@@ -1528,6 +1532,9 @@ class V3ContinuousScheduler:
         self._release_epoch = 0
         self._visibility_epoch = 1
         self._reserved_bytes = 0
+        self.qwen4_capacity: Qwen4BatchCapacity | None = None
+        self._serial_peer = False
+        self._draining: V3Slot | None = None
         self._last_prefill_slot_id: int | None = None
         self._phase_prefill_time_s = 0.0
         self._phase_decode_time_s = 0.0
@@ -2068,6 +2075,15 @@ class V3ContinuousScheduler:
         now = self.clock()
 
         with self._lock:
+            if self._draining is not None:
+                return False
+            capacity = self.qwen4_capacity
+            if capacity is not None:
+                serial = bool(getattr(self.hooks, "suspended_solo", False))
+                if self._serial_peer != serial:
+                    self._serial_peer = serial
+                    self._release_epoch += 1
+                    self._reserved_bytes = capacity.peak(list(self._active.values()), serial=serial)
             while len(self._active) < self.config.max_lanes and self._waiting:
                 scanned = 0
                 admitted_this_pass = False
@@ -2102,7 +2118,7 @@ class V3ContinuousScheduler:
                     if (
                         slot.held_at_release_epoch is not None
                         and slot.held_at_release_epoch == self._release_epoch
-                        and bool(self._active)
+                        and (self._active or self._serial_peer)
                     ):
                         # Already evaluated at this release epoch; scan past it (NO HOL stall!).
                         skipped_earlier_held = True
@@ -2223,10 +2239,18 @@ class V3ContinuousScheduler:
                         kv_bytes_per_token=slot_kv_bpt,
                         fixed_slot_bytes=self.config.fixed_slot_bytes,
                     )
+                    alone_bytes = req_bytes
+                    if capacity is not None:
+                        slot.reserved_tokens = qwen4_capacity_rows(slot.prompt_len + slot.verify_width + 1)
+                        alone_bytes = max(alone_bytes, capacity.peak([slot]))
+                        peak = capacity.peak([*self._active.values(), slot], serial=self._serial_peer)
+                        req_bytes = peak - self._reserved_bytes
                     rem_budget = self.remaining_budget_bytes()
                     if ceiling is not None:
                         rem_budget = ceiling if rem_budget is None else min(ceiling, rem_budget)
-                    if rem_budget is not None and (req_bytes > rem_budget or rem_budget <= 0):
+                    impossible = ceiling is not None and (alone_bytes > ceiling or ceiling <= 0)
+                    if impossible or (rem_budget is not None and req_bytes > rem_budget):
+                        slot.reserved_tokens = 0
                         if tentative_lease_attached:
                             if slot.cow_view is not None:
                                 slot.cow_view.close()
@@ -2235,7 +2259,7 @@ class V3ContinuousScheduler:
                             slot.prefix_restored_tokens = 0
                             slot.prompt_tokens_done = 0
                             slot.committed_base_offset = 0
-                        if not self._active or (ceiling is not None and req_bytes > ceiling):
+                        if impossible or (not self._active and not self._serial_peer):
                             # Cannot fit even alone on an empty machine -> structured refusal!
                             del self._waiting[idx]
                             leader_tkt = slot.prefix_ticket if slot.is_prefix_leader else None
@@ -2249,7 +2273,7 @@ class V3ContinuousScheduler:
                                 reason=reason,
                                 request_id=slot.request_id,
                                 remaining_budget_bytes=rem_budget,
-                                required_bytes=req_bytes,
+                                required_bytes=alone_bytes,
                             )
                             slot.error = V3AdmissionRefusalError(reason, slot.refusal.to_dict())
                             slot.finished_s = now
@@ -2347,6 +2371,8 @@ class V3ContinuousScheduler:
                     self._generation_counter += 1
                     slot.reserved_bytes = req_bytes
                     self._reserved_bytes += req_bytes
+                    if capacity is not None:
+                        slot.reserved_bytes = capacity.fixed_bytes + capacity.bytes_per_row * slot.reserved_tokens
                     slot.admitted_s = now
                     slot.held_at_release_epoch = None
                     if slot.cow_view is None and self.config.enable_cow_prefix:
@@ -2391,6 +2417,8 @@ class V3ContinuousScheduler:
     def _choose_next_action(self) -> str:
         """Choose between prefill chunk, decode microbatch, or postcommit (non-HOL)."""
         with self._lock:
+            if self._draining is not None:
+                return "prefill" if self._draining.phase == RequestPhase.PREFILLING else "decode"
             self._prefill = [s for s in self._prefill if not s.is_terminal]
             self._decode_ready = [s for s in self._decode_ready if not s.is_terminal]
             self._postcommit = deque(s for s in self._postcommit if not s.is_terminal)
@@ -2471,7 +2499,7 @@ class V3ContinuousScheduler:
             # 5. FIFO tie-breaker
             return (starving, prio, leader_boost, rem, slot.submitted_s)
 
-        chosen = min(self._prefill, key=_score)
+        chosen = self._draining or min(self._prefill, key=_score)
         if self._last_prefill_slot_id is not None and chosen.slot_id != self._last_prefill_slot_id:
             # Record preemption if the previous prefill slot is still incomplete.
             prev_still_prefilling = any(
@@ -2715,12 +2743,49 @@ class V3ContinuousScheduler:
             self._notify_terminals(terminals)
         return True
 
+    def _reserve_decode_locked(self, ready: list[V3Slot]) -> list[V3Slot]:
+        """Extend before verification writes. Peers pause only between committed rounds."""
+        if self._draining is not None:
+            return [self._draining] if self._draining.phase == RequestPhase.DECODE_READY else []
+        growing = [
+            s for s in ready if s.total_context_tokens + s.verify_width > s.reserved_tokens
+        ]
+        if not growing:
+            return ready
+        capacity = self.qwen4_capacity
+        assert capacity is not None
+        slots = list(self._active.values())
+        previous = [s.reserved_tokens for s in growing]
+        for s in growing:
+            s.reserved_tokens = qwen4_capacity_rows(s.total_context_tokens + s.verify_width)
+        peak = capacity.peak(slots, serial=self._serial_peer)
+        if peak <= capacity.budget_bytes:
+            self._reserved_bytes = peak
+            for s in growing:
+                s.reserved_bytes = capacity.fixed_bytes + capacity.bytes_per_row * s.reserved_tokens
+            return ready
+        for s, old in zip(growing, previous):
+            s.reserved_tokens = old
+        if self._serial_peer:
+            return []  # Yield to the suspended owner. Its return frees the reserve.
+        # The entry price guarantees a complete answer for the largest
+        # row plus compact private tails for every paused peer.
+        owner = self._draining = max(slots, key=lambda s: s.reserved_tokens)
+        owner.reserved_tokens = qwen4_capacity_rows(owner.prompt_len + owner.max_tokens + owner.verify_width)
+        owner.reserved_bytes = capacity.fixed_bytes + capacity.bytes_per_row * owner.reserved_tokens
+        owner.metadata["v3_capacity_drain"] = True
+        return [owner] if owner.phase == RequestPhase.DECODE_READY else []
+
     def _run_decode_round(self) -> bool:
         with self._lock:
             self._decode_ready = [s for s in self._decode_ready if not s.is_terminal]
             ready = [s for s in self._decode_ready if not s.cancel_event.is_set() and not s.is_terminal]
             if not ready:
                 return self._drain_cancelled()
+            if self.qwen4_capacity is not None:
+                ready = self._reserve_decode_locked(ready)
+                if not ready:
+                    return self._draining is not None
             # Cap total cohort to planner max_lanes; exact runtime width (ZERO padding!).
             cohort = ready[: self.config.max_lanes]
             microbatches = partition_row_microbatches(
@@ -2968,6 +3033,12 @@ class V3ContinuousScheduler:
         self._active.pop(slot.request_id, None)
         self._remove_from_phase_queues_locked(slot)
         self._reserved_bytes = max(0, self._reserved_bytes - slot.reserved_bytes)
+        if self._draining is slot:
+            self._draining = None
+        if self.qwen4_capacity is not None and self._draining is None:
+            self._reserved_bytes = self.qwen4_capacity.peak(
+                list(self._active.values()), serial=self._serial_peer,
+            )
         slot.reserved_bytes = 0
         if slot.cow_view is not None:
             slot.cow_view.close()
@@ -3169,6 +3240,10 @@ class V3ContinuousScheduler:
                 "finished": self._finished_total,
                 "finished_retained": len(self._finished),
                 "reserved_bytes": self._reserved_bytes,
+                "qwen4_capacity_bytes_per_row": (
+                    self.qwen4_capacity.bytes_per_row if self.qwen4_capacity is not None else None
+                ),
+                "qwen4_draining_slot": self._draining.slot_id if self._draining is not None else None,
                 "remaining_budget_bytes": self.remaining_budget_bytes(),
                 "release_epoch": self._release_epoch,
                 "prefix_waiter": self.prefix_waiter.stats(),
