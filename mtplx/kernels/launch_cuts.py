@@ -362,6 +362,11 @@ def capture_forward():
         _FORWARD_CUTS.reset(token)
 
 
+def engagement_count(name: str) -> int:
+    """Published engagements without building the full diagnostic report."""
+    return _ENGAGED.get(name, 0)
+
+
 def engaged(name: str, count: int = 1) -> None:
     """Count completed forwards served, once per cut even if many layers use it."""
     pending = _FORWARD_CUTS.get()

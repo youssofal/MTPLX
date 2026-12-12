@@ -3479,6 +3479,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         session bank, prefills only the uncovered suffix ``prompt_ids[restored_length:]``
         while preserving identical target KV/GDN/PLE state.
         """
+        from ..generation import _PrefillCoverage
 
         total = len(prompt_ids)
         if total <= 0:
@@ -3502,6 +3503,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         tap_from = max(start_pos, total - eff_tail) if eff_tail > 0 else total
         self.prefill_chunks_total = 0
         self.prefill_native_steps = 0
+        self.prefill_coverage = _PrefillCoverage()
         self.prefill_chunks_tap_skipped = 0
         self.prefill_chunks_logits_dropped = 0
         self.prefill_tap_rows_captured = 0
@@ -3611,7 +3613,6 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     )
                     suffix_total = max(0, int(total) - int(start_pos))
                     from ..batching.v3_scheduler import owner_prefill_spans
-                    from ..generation import _snapshot_prefill_custom_kernels
 
                     reads = owner_prefill_spans(spans, prompt_ids, self.vision_splice, lookahead)
                     for chunk_idx, (start, end) in enumerate(reads, start=1):
@@ -3650,8 +3651,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                         )
                         # A boundary can run a peer's entire prefill. Only the
                         # actual trunk forward belongs to this request.
-                        before, failed = _snapshot_prefill_custom_kernels()
-                        with _cap_ctx:
+                        with _cap_ctx, self.prefill_coverage.forward():
                             chunk_logits = _forward_prefill_chunk(
                                 self.text_model,
                                 chunk_ids,
@@ -3661,8 +3661,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                                 logits_keep=1,
                                 taps=taps,
                             )
-                        calls, fallbacks = _snapshot_prefill_custom_kernels()
-                        self.prefill_native_steps += int(calls > before and fallbacks == failed)
+                        self.prefill_native_steps = self.prefill_coverage.native_steps
                         _captured = (
                             _inforward_hooks[1](self.cache)
                             if _inforward_hooks is not None and _capture_rows
@@ -8006,7 +8005,6 @@ def generate_block_draft(
         t_last_mask: int | None = None,
     ) -> dict[str, Any]:
         return {
-            "prefill_native_steps": None,
             "fused_round_time_s": round(float(fused_round_time_s), 6),
             "drafted_tokens": int(drafted_tokens),
             "rejected_drafts": int(rejected_drafts),
@@ -8091,6 +8089,7 @@ def generate_block_draft(
                 else None
             ),
             extra={
+                "prefill_native_steps": None,
                 **_base_draft_telemetry(
                     counts={},
                     avg_acc=0.0,
@@ -8259,6 +8258,7 @@ def generate_block_draft(
                 "prefill_tokens_completed": int(adapter.prefill_tokens_completed),
                 "prefill_total_steps": int(adapter.prefill_chunks_total),
                 "prefill_native_steps": getattr(adapter, "prefill_native_steps", None),
+                "prefill_routes": getattr(getattr(adapter, "prefill_coverage", None), "routes", None),
                 "prefill_capture_skip": {
                     "enabled": bool(capture_skip_flag or bounded_window is not None),
                     "bounded_ring_tail": bounded_window,
@@ -10450,6 +10450,7 @@ def generate_block_draft(
             ),
             "prefill_tokens_completed": int(adapter.prefill_tokens_completed),
             "prefill_native_steps": getattr(adapter, "prefill_native_steps", None),
+            "prefill_routes": getattr(getattr(adapter, "prefill_coverage", None), "routes", None),
             "prefill_capture_skip": {
                 "enabled": bool(capture_skip_flag or bounded_window is not None),
                 "bounded_ring_tail": bounded_window,

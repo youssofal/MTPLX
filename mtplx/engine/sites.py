@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import threading
 import weakref
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterable, Mapping
 
 from . import buffer_limits as _buffer_limits
@@ -30,35 +31,51 @@ from .switches import set_now
 #: Every site of the process, for /health.
 SITES: "weakref.WeakSet[ReplaySite]" = weakref.WeakSet()
 
+
+@dataclass
+class _PrefillSteps:
+    native: int = 0
+    total: int = 0
+    qwen4_total: int = 0
+    qwen4_missed: int = 0
+
+    def declines(self) -> dict[str, int]:
+        return {"qwen4_prefill_incomplete": self.qwen4_missed} if self.qwen4_missed else {}
+
+
 _PREFILL_STEPS_LOCK = threading.Lock()
-_PREFILL_NATIVE_STEPS = 0
-_PREFILL_TOTAL_STEPS = 0
+_PREFILL_STEPS = _PrefillSteps()
+_WARMUP_STEPS = _PrefillSteps()
 
 
-def record_prefill_steps(native_steps: int, total_steps: int) -> None:
-    """Accumulate process-level custom-kernel prefill chunk coverage for ``/health``."""
+def record_prefill_steps(
+    native_steps: int, total_steps: int, *, warmup: bool = False, qwen4: bool = False,
+) -> None:
+    """Accumulate user and internal prompt forwards separately for /health."""
     tot = max(0, int(total_steps))
     if tot == 0:
         return
     nat = max(0, min(tot, int(native_steps)))
-    global _PREFILL_NATIVE_STEPS, _PREFILL_TOTAL_STEPS
     with _PREFILL_STEPS_LOCK:
-        _PREFILL_NATIVE_STEPS += nat
-        _PREFILL_TOTAL_STEPS += tot
+        scope = _WARMUP_STEPS if warmup else _PREFILL_STEPS
+        scope.native += nat
+        scope.total += tot
+        if qwen4:
+            scope.qwen4_total += tot
+            scope.qwen4_missed += tot - nat
 
 
 def prefill_step_totals() -> tuple[int, int]:
-    """Return process-level ``(prefill_native_steps, prefill_total_steps)``."""
+    """Return user (native, total) prefill steps since load."""
     with _PREFILL_STEPS_LOCK:
-        return _PREFILL_NATIVE_STEPS, _PREFILL_TOTAL_STEPS
+        return _PREFILL_STEPS.native, _PREFILL_STEPS.total
 
 
 def reset_prefill_steps() -> None:
-    """Zero process-level prefill step counters (diagnostics/tests)."""
-    global _PREFILL_NATIVE_STEPS, _PREFILL_TOTAL_STEPS
+    """Zero both prefill scopes (diagnostics/tests)."""
+    global _PREFILL_STEPS, _WARMUP_STEPS
     with _PREFILL_STEPS_LOCK:
-        _PREFILL_NATIVE_STEPS = 0
-        _PREFILL_TOTAL_STEPS = 0
+        _PREFILL_STEPS, _WARMUP_STEPS = _PrefillSteps(), _PrefillSteps()
 
 
 def module_weights(module: Any) -> list:
@@ -609,10 +626,10 @@ def aggregate_stage_counts(
                 0, min(ext_total, int(prefill_native_steps))
             )
     elif live_lookup and prefill_total == 0:
-        rec_native, rec_total = prefill_step_totals()
-        if rec_total > 0:
-            out_prefill_native = rec_native
-            prefill_total = rec_total
+        with _PREFILL_STEPS_LOCK:
+            out_prefill_native = _PREFILL_STEPS.native
+            prefill_total = _PREFILL_STEPS.total
+            declines.update(_PREFILL_STEPS.declines())
 
     prefill_pct = (
         compute_stage_native_pct(out_prefill_native, prefill_total)
@@ -649,12 +666,23 @@ def process_report() -> dict[str, Any]:
 
     live_sites = list(SITES)
     site_reports = _collect_site_reports(live_sites)
-    rec_native, rec_total = prefill_step_totals()
+    with _PREFILL_STEPS_LOCK:
+        user, warmup = replace(_PREFILL_STEPS), replace(_WARMUP_STEPS)
     stage_summary = aggregate_stage_counts(
         site_reports,
-        prefill_native_steps=rec_native if rec_total > 0 else None,
-        prefill_total_steps=rec_total if rec_total > 0 else None,
+        prefill_native_steps=user.native,
+        prefill_total_steps=user.total,
     )
+    stage_summary["decline_counters"].update(user.declines())
+    if user.qwen4_total or warmup.qwen4_total:
+        stage_summary["prefill_coverage_basis"] = "custom_kernel_chunks"
+    if warmup.total:
+        stage_summary["prefill_warmup"] = {
+            "prefill_native_steps": warmup.native,
+            "prefill_total_steps": warmup.total,
+            "prefill_native_pct": round(100 * warmup.native / warmup.total, 4),
+            "decline_counters": warmup.declines(),
+        }
     report: dict[str, Any] = {
         "mode": _runtime.mode(),
         "replay": replay_allowed(),

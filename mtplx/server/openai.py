@@ -21486,7 +21486,8 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> boo
             and isinstance(existing_routes.get("gdn_wide_recurrence"), Mapping)
         ):
             merged_routes = dict(existing_routes)
-            merged_routes.setdefault("moe_prefill_combine", _moe_combine_stats())
+            if "custom_kernel_chunks" not in existing_routes:
+                merged_routes.setdefault("moe_prefill_combine", _moe_combine_stats())
             record["prefill_routes"] = merged_routes
             if not bool(
                 record.get("opencode_title_fast_path")
@@ -22873,6 +22874,8 @@ def _native_rounds(stats: dict[str, Any]) -> dict[str, Any] | None:
     reasons: dict[str, int] = {}
 
     def add(reason: Any, count: Any) -> None:
+        if reason == "qwen4_prefill_incomplete":
+            return  # A prompt miss is not a failed verify round.
         count = int(count or 0)
         if count > 0:
             reasons[str(reason)] = reasons.get(str(reason), 0) + count
@@ -33829,6 +33832,10 @@ def _compute_stage_native_metrics(
                 else:
                     verify_native += n_cnt
                     verify_total += s_total
+        # Trunk chunks are recorded outside replay sites. Do not lose their
+        # declines here or recount the decode sites already summed above.
+        process_declines = native_health.get("decline_counters") or {}
+        _add_decline("qwen4_prefill_incomplete", process_declines.get("qwen4_prefill_incomplete"))
         if prefill_total == 0:
             raw_nh_pf_total = native_health.get("prefill_total_steps")
             raw_nh_pf_native = native_health.get("prefill_native_steps")
@@ -34324,6 +34331,7 @@ def _runtime_receipt_health_fields(state: Any) -> dict[str, Any]:
         "native_engine_active": bool(payload["engine_active"]),
         "native_engine_version": payload["engine_version"] if payload["engine_active"] else None,
         "active_v3_routes": active_routes,
+        **{k: native_health[k] for k in ("prefill_warmup", "prefill_coverage_basis") if k in native_health},
         "served_backends": payload["served_backends"],
         "compute_mode": payload["compute_mode"],
         "profile_digest": payload["profile_digest"],
@@ -34378,6 +34386,8 @@ def _request_runtime_receipt_fields(
     )
     smode_rt = payload["smode_runtime"]
     extra_spec_fields: dict[str, Any] = {}
+    if "custom_kernel_chunks" in (stats.get("prefill_routes") or {}):
+        payload["prefill_coverage_basis"] = extra_spec_fields["prefill_coverage_basis"] = "custom_kernel_chunks"
     if "speculation_executed" in smode_rt:
         extra_spec_fields["executed_speculation_mode"] = smode_rt["speculation_executed"]
     if "speculation_decline_reason" in smode_rt:
@@ -36215,6 +36225,12 @@ class _Qwen4BatchedExecutionDriver:
         # A zero count distinguishes a target-only Qwen4 turn from other V3 drivers.
         slot.metadata.setdefault("qwen4_drafted_tokens", 0)
         pf = slot.metadata.setdefault("qwen4_prefill", {"prefill_total_steps": 0, "prefill_native_steps": 0})
+        coverage = slot_state.extra.get("prefill_coverage")
+        if coverage is None:
+            from mtplx.generation import _PrefillCoverage
+
+            coverage = slot_state.extra["prefill_coverage"] = _PrefillCoverage()
+            slot.metadata["qwen4_prefill_routes"] = coverage.routes
         if "_mtp_window_tokens" not in slot_state.extra:
             slot_state.extra["_mtp_window_tokens"] = self._resolve_mtp_window_tokens(
                 int(slot.prompt_len)
@@ -36495,27 +36511,23 @@ class _Qwen4BatchedExecutionDriver:
             rows_scope = qsa_rows_target(((slot.prompt_len + 255) // 256) * 256)
         with attention_phase("prefill"):
             embedded = vision.embeddings(self.lm.model.embed_tokens, x, chunk) if vision is not None else None
-            from mtplx.generation import _record_process_prefill_steps, _snapshot_prefill_custom_kernels
+            from mtplx.generation import _record_process_prefill_steps
 
-            before, failed = _snapshot_prefill_custom_kernels()
             # Only the trunk uses image coordinates. Draft history and decode
             # share the draft head's cache-relative positions.
-            with rows_scope, (vision.scope() if vision is not None else nullcontext()):
+            with rows_scope, (vision.scope() if vision is not None else nullcontext()), coverage.forward():
                 if embedded is None:
                     logits = self.model(x, cache=cache)
                 else:
                     logits = self.model(x, cache=cache, input_embeddings=embedded)
             # Only count trunk chunks that used custom Metal without a decline.
             # Tower work, restored prefixes and draft-history reads do not qualify.
-            calls, fallbacks = _snapshot_prefill_custom_kernels()
-            native = int(calls > before and fallbacks == failed)
-            if not native and pf["prefill_total_steps"] == pf["prefill_native_steps"]:
-                logging.getLogger(__name__).warning(
-                    "Qwen4 prefill slot %s: %s custom calls, %s declines", sid, calls - before, fallbacks - failed
-                )
-            pf["prefill_total_steps"] += 1
-            pf["prefill_native_steps"] += native
-            _record_process_prefill_steps(native, 1)
+            warmup = bool((slot.metadata.get("request_observability") or {}).get("warmup"))
+            if not coverage.last_native and pf["prefill_total_steps"] == pf["prefill_native_steps"]:
+                LOGGER.warning("Qwen4 prefill incomplete on slot %s (warmup=%s): %s", sid, warmup, coverage.routes)
+            pf["prefill_total_steps"] = coverage.total_steps
+            pf["prefill_native_steps"] = coverage.native_steps
+            _record_process_prefill_steps(int(coverage.last_native), 1, qwen4=True, warmup=warmup)
             widened = getattr(self.lm.model, "_last_widened", None)
             if mtp_cache is not None and widened is not None:
                 _win_start_tok = int(slot_state.extra.get("_mtp_window_start_tok", 1) or 1)
@@ -39636,6 +39648,21 @@ def _merge_final_bridge_stats_into_latest_metrics(
             latest[key] = stats[key]
 
 
+def _add_qwen4_prefill_fields(fields: dict[str, Any], metadata: Mapping[str, Any]) -> None:
+    pf = metadata["qwen4_prefill"]
+    fields.update(pf)
+    if "qwen4_prefill_routes" in metadata:
+        fields["prefill_coverage_basis"] = "custom_kernel_chunks"
+        fields["prefill_routes"] = {
+            name: dict(counts) for name, counts in metadata["qwen4_prefill_routes"].items()
+        }
+    missed = pf["prefill_total_steps"] - pf["prefill_native_steps"]
+    if missed:
+        fields["decline_counters"] = {
+            **(fields.get("decline_counters") or {}), "qwen4_prefill_incomplete": missed
+        }
+
+
 def _partial_stream_engine_fields(
     state: Any,
     *,
@@ -39852,7 +39879,10 @@ def _partial_stream_engine_fields(
                         int(stage_now.get("prefill_total_steps") or 0)
                         - int(stage_start.get("prefill_total_steps") or 0),
                     )
-                    if pf_n_now is not None and pf_n_start is not None and pf_t_delta > 0:
+                    if (
+                        not nh_now.get("prefill_coverage_basis")
+                        and pf_n_now is not None and pf_n_start is not None and pf_t_delta > 0
+                    ):
                         pf_n_delta = max(0, int(pf_n_now) - int(pf_n_start))
                         pf_t_delta = max(pf_n_delta, pf_t_delta)
                         fields["prefill_native_steps"] = pf_n_delta
@@ -39877,6 +39907,8 @@ def _partial_stream_engine_fields(
                     now_dec = stage_now.get("decline_counters") or {}
                     delta_dec: dict[str, int] = {}
                     for dk, dv in now_dec.items():
+                        if dk == "qwen4_prefill_incomplete":
+                            continue  # The process delta can include another slot.
                         diff = int(dv or 0) - int(start_dec.get(dk, 0) or 0)
                         if diff > 0:
                             delta_dec[str(dk)] = diff
@@ -39884,6 +39916,14 @@ def _partial_stream_engine_fields(
             except Exception:
                 pass
     fields.setdefault("decline_counters", {})
+    scheduler = getattr(getattr(state, "v3_scheduler", None), "scheduler", None)
+    if response_id and hasattr(scheduler, "get_slot"):
+        slot = scheduler.get_slot(response_id)
+        if "qwen4_prefill" in (getattr(slot, "metadata", None) or {}):
+            _add_qwen4_prefill_fields(fields, slot.metadata)
+            fields["prefill_native_pct"] = _stage_native_pct(
+                fields["prefill_native_steps"], fields["prefill_total_steps"]
+            )
     return fields
 
 
@@ -47454,11 +47494,7 @@ def _run_v3_scheduler_generation_dispatched(
 
         v3_slot_stats.update(request_stats(slot))
     if "qwen4_prefill" in slot.metadata:
-        pf = slot.metadata["qwen4_prefill"]
-        v3_slot_stats.update(pf)
-        missed = pf["prefill_total_steps"] - pf["prefill_native_steps"]
-        if missed:
-            v3_slot_stats.setdefault("decline_counters", {})["qwen4_prefill_incomplete"] = missed
+        _add_qwen4_prefill_fields(v3_slot_stats, slot.metadata)
     if "v3_vision_rows" in slot.metadata:
         v3_slot_stats["v3_vision_rows"] = slot.metadata["v3_vision_rows"]
         v3_slot_stats["v3_rope_delta"] = slot.rope_delta
