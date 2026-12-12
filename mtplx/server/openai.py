@@ -35125,7 +35125,6 @@ def _gpu_batched_speculative_verify(
 
     B = int(target_logits.shape[0])
     K = int(draft_tokens.shape[1])
-    vocab = int(target_logits.shape[-1])
     groups: dict[tuple[bool, float, int, float, float], list[int]] = {}
     for b in range(B):
         groups.setdefault(_qwen4_sampler_key(samplers[b]), []).append(b)
@@ -35203,21 +35202,27 @@ def _gpu_batched_speculative_verify(
             top_p=top_p,
             min_p=min_p,
         )  # [bg, 1 + K, V]
-        q_dense = mx.stack([step_d[key][2] for step_d in draft_step_dists], axis=1)
         p_d = mx.take_along_axis(t_dense[:, :K, :], sub_draft[:, :, None], axis=-1)[..., 0]
-        q_d = mx.take_along_axis(q_dense, sub_draft[:, :, None], axis=-1)[..., 0]
-        acc_p = mx.where(
-            q_d > 0.0,
-            mx.minimum(1.0, p_d / mx.maximum(q_d, 1e-30)),
-            mx.where(p_d > 0.0, 1.0, 0.0),
-        )
+        if kind == "point":
+            acc_p = p_d  # the copied token has proposal probability one
+        else:
+            q_dense = mx.stack([step_d[key][2] for step_d in draft_step_dists], axis=1)
+            q_d = mx.take_along_axis(q_dense, sub_draft[:, :, None], axis=-1)[..., 0]
+            acc_p = mx.where(
+                q_d > 0.0,
+                mx.minimum(1.0, p_d / mx.maximum(q_d, 1e-30)),
+                mx.where(p_d > 0.0, 1.0, 0.0),
+            )
         acc_mask = ((p_d > 0.0) & (sub_u_acc < acc_p)).astype(mx.int32)
         n_acc = mx.sum(mx.cumprod(acc_mask, axis=-1), axis=-1).astype(mx.int32)
 
         r_safe = mx.minimum(n_acc, K - 1)
         t_p_r = t_dense[row_idx, n_acc]  # [bg, V]
-        q_p_r = q_dense[row_idx, r_safe]  # [bg, V]
-        res_raw = mx.maximum(t_p_r - q_p_r, 0.0)
+        if kind == "point":
+            proposed = sub_draft[row_idx, r_safe]
+            res_raw = mx.put_along_axis(t_p_r, proposed[:, None], mx.array(0.0), axis=-1)
+        else:
+            res_raw = mx.maximum(t_p_r - q_dense[row_idx, r_safe], 0.0)
         res_sum = mx.sum(res_raw, axis=-1, keepdims=True)
         res_p = mx.where(res_sum > 1e-12, res_raw / mx.maximum(res_sum, 1e-30), t_p_r)
         is_bonus = (n_acc == K)[:, None]

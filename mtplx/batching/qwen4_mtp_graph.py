@@ -168,16 +168,15 @@ class RoundGraph:
             q4._QSA_HISTORY_ONLY.reset(token)
 
     def _copy_supports(self, ids):
-        # A point mass has q(x)=1. Reuse the exact same accept/reject and
-        # residual sampler. The common sparse route needs one entry per row.
+        # Dense verification already has the proposed ids. A point mass
+        # needs no [batch, depth, vocabulary] probability array.
         for key, n in self.groups:
+            if n == 1:
+                yield key, ("point",)
+                continue
             rows = [i for i, k in enumerate(self.keys) if k == key]
             tok = ids if len(rows) == len(self.keys) else ids[mx.array(rows)]
-            if n == 2:
-                yield key, ("sparse", None, tok, mx.ones(tok.shape, dtype=mx.float32))
-            else:
-                law = (tok == mx.arange(self.lm.args.vocab_size)[None, :]).astype(mx.float32)
-                yield key, ("dense", None, law)
+            yield key, ("sparse", None, tok, mx.ones(tok.shape, dtype=mx.float32))
 
     def verify(self, cursor, meta, draws, ids, *rest, aux=None, prior=None):
         from ..server.openai import _gpu_batched_speculative_verify

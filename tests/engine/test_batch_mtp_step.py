@@ -80,3 +80,26 @@ def test_step_requires_a_live_program_and_never_retries_lost_replay(monkeypatch)
     with pytest.raises(ReplayLost, match="timeout"):
         site.live_step(key).finish({}, "failed:timeout: test")
     assert site.live_step(key) is None
+
+
+def test_dense_copy_matches_explicit_point_mass_at_every_rejection_position():
+    from mtplx.batching.qwen4_mtp_graph import RoundGraph
+    from mtplx.sampling import SamplerConfig
+    from mtplx.server.openai import _gpu_batched_speculative_verify
+
+    samplers = (SamplerConfig(temperature=1.0, top_k=0, top_p=1.0),) * 4
+    lm = SimpleNamespace(model=SimpleNamespace(args=SimpleNamespace(indexer_compress_ratio=4)),
+                         args=SimpleNamespace(vocab_size=5))
+    graph = RoundGraph(lm, 3, samplers, 0, 0)
+    ids = mx.array([[0, 1, 2], [1, 2, 3], [2, 3, 4], [4, 3, 2]])
+    logits = mx.zeros((4, 4, 5))
+    accept = mx.array([[0.5 if j == i else 0.0 for j in range(3)] for i in range(4)])
+    final = mx.array([[0.0, 0.25, 0.5, 0.75]] * 4)
+    point = [dict(graph._copy_supports(ids[:, j:j + 1])) for j in range(3)]
+    assert all(step[graph.keys[0]] == ("point",) for step in point)
+    dense = [{graph.keys[0]: ("dense", None, (ids[:, j:j + 1] == mx.arange(5)).astype(mx.float32))}
+             for j in range(3)]
+    got = _gpu_batched_speculative_verify(logits, ids, point, samplers, accept, final)
+    expected = _gpu_batched_speculative_verify(logits, ids, dense, samplers, accept, final)
+    assert got[0].tolist() == [0, 1, 2, 3]
+    assert got[1].tolist() == expected[1].tolist()
