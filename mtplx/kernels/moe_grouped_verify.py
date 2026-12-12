@@ -7662,10 +7662,14 @@ def _run_in_context(context: str, fn, *args):
 def _lut4_check(block, x, hyper, inject, proofs, key):
     """Run every candidate. Reuse only a successful comparison of these exact bytes."""
     from hashlib import sha256
-    from mtplx.engine.selftest import bits
 
     reference = None
     inputs = None
+
+    def digest(array):
+        # The probe already evaluated these tensors. Only strided views need a copy.
+        view = memoryview(array)
+        return sha256(view if view.c_contiguous else view.tobytes()).hexdigest()
 
     def check(lane, got):
         nonlocal inputs
@@ -7681,8 +7685,8 @@ def _lut4_check(block, x, hyper, inject, proofs, key):
         if proofs is None or proofs.directory is None:
             return compare()[1]
         if inputs is None:
-            inputs = tuple(sha256(bits(a)).hexdigest() for a in (x, hyper, inject) if a is not None)
-        shape = (key, lane, inputs, got.shape, str(got.dtype), sha256(bits(got)).hexdigest())
+            inputs = tuple(digest(a) for a in (x, hyper, inject) if a is not None)
+        shape = (key, lane, inputs, got.shape, str(got.dtype), digest(got))
         return proofs.decide("moe_lut4", shape, compare)[1]
 
     return check

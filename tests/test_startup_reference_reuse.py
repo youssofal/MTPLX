@@ -42,6 +42,10 @@ def test_lut4_reference_reuse_requires_identical_live_outputs(monkeypatch, tmp_p
 
         assert trial()("grouped", x) is None
         assert trial()("grouped", x) is None
+        # Only the selected elements belong to the proof, even for a strided view.
+        strided = mx.stack([x, -x], axis=-1)[..., 0]
+        assert not memoryview(strided).c_contiguous
+        assert trial()("grouped", strided) is None
         assert len(calls) == 1
         assert trial()("staged_nax", x) is None
         assert len(calls) == 2
