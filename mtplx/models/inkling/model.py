@@ -865,11 +865,7 @@ class Layer(nn.Module):
         profiles = None
         heads_first = None
         gated = None
-        # A recorded prompt reads the caller's cache and produces new state out of place.
-        prompt_attention = getattr(kv, "prompt_attention", None)
-        if prompt_attention is not None:
-            heads_first, gated = prompt_attention(self, query, k_rows, v_rows, rel, sink, gate_lin)
-        elif (
+        if (
             tape is None
             and tree is None
             and q_input.shape[1] > 32

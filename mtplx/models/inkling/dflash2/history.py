@@ -31,12 +31,9 @@ def measure_prefill(ctx, callback):
     seen = 0
 
     def record(width):
-        if width == 1:
-            replay = calls.get("engine.native.w1") == calls.get("decode.w1") == 1
-        else:
-            # A nested peer can run before a cold boundary is observed.
-            replay = width is not None and calls.get("prefill.multi") == calls.get(f"prefill.native.w{width}") == 1
-        steps.append((width, replay))
+        # Only FastDecoder.forward_one can currently replay a whole Inkling prompt forward.
+        replay = calls.get("engine.native.w1") == calls.get("decode.w1") == 1
+        steps.append((width, replay and width == 1))
 
     def cold_boundary():
         nonlocal seen
