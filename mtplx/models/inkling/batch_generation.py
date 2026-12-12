@@ -1971,29 +1971,45 @@ def _step_batch_dflash2_round(
         except (TypeError, NotImplementedError):
             used_batch_ver_hook = False
 
-    decision_route = "custom" if used_batch_ver_hook else None
-    if (B > 1 and not used_batch_ver_hook and os.getenv(GPU_VERIFY_ENV, "").lower() == "force"
-            and all(float(s.sampler.temperature) == 1.0 and float(s.sampler.top_p) == 1.0
-                    and not s.sampler.top_k and not s.sampler.min_p
-                    and not s.request.cancel_requested() for s in active)):
-        decisions = verify_unfiltered_batch(
-            trees, logits, rngs=[s.rng for s in active], stop_token_ids=[s.stop for s in active],
-            remainings=[s.remaining for s in active],
-        )
-        if decisions is not None:
-            ver_by_row = decisions
-            used_batch_ver_hook = True
-            decision_route = "shared_unfiltered"
-
     greedy_mask = [bool(slot.is_greedy and not slot.steer_active) for slot in active]
-    greedy_argmax_grid: list[list[int]] | None = None
-    greedy_finite_list: list[bool] | None = None
-    if not used_batch_ver_hook and any(greedy_mask):
-        finite_b = mx.all(mx.isfinite(logits), axis=(1, 2))
-        argmax_bxw = mx.argmax(logits, axis=-1)
-        settle_owner_work(finite_b, argmax_bxw)
-        greedy_finite_list = [bool(x) for x in finite_b.tolist()]
-        greedy_argmax_grid = [[int(t) for t in row] for row in argmax_bxw.tolist()]
+    decision_routes = ["custom"] * B if used_batch_ver_hook else [
+        "greedy_grid" if greedy else "per_slot" for greedy in greedy_mask
+    ]
+    greedy_argmax_grid = greedy_finite_list = None
+    if not used_batch_ver_hook:
+        greedy_reads = ()
+        if any(greedy_mask):
+            greedy_reads = mx.all(mx.isfinite(logits), axis=(1, 2)), mx.argmax(logits, axis=-1)
+        sampled = []
+        if os.getenv(GPU_VERIFY_ENV, "").strip().lower() == "force":
+            sampled = [
+                b for b, s in enumerate(active)
+                if float(s.sampler.temperature or 0.0) == 1.0 and float(s.sampler.top_p) == 1.0
+                and not s.sampler.top_k and not getattr(s.sampler, "min_p", 0.0)
+                and not s.request.cancel_requested()
+            ]
+        decisions = None
+        if sampled:
+            decisions = verify_unfiltered_batch(
+                [trees[b] for b in sampled], logits, slots=sampled, also_eval=greedy_reads,
+                rngs=[active[b].rng for b in sampled], stop_token_ids=[active[b].stop for b in sampled],
+                remainings=[active[b].remaining for b in sampled],
+            )
+            if decisions is None:
+                _LOG.warning("Inkling shared sampling declined for %d slots, verifying separately", len(sampled))
+                for b in sampled:
+                    declines = active[b].dflash2_decline_counters
+                    key = "dflash2_decision_declined"
+                    declines[key] = declines.get(key, 0) + 1
+            else:
+                for b, decision in zip(sampled, decisions, strict=True):
+                    ver_by_row[b] = decision
+                    decision_routes[b] = "shared_unfiltered"
+        if greedy_reads:
+            if decisions is None:
+                settle_owner_work(*greedy_reads)
+            greedy_finite_list = greedy_reads[0].tolist()
+            greedy_argmax_grid = greedy_reads[1].tolist()
 
     verify_forward_s = max(0.0, time.perf_counter() - verify_started)
 
@@ -2139,7 +2155,7 @@ def _step_batch_dflash2_round(
             slot.tokens.extend(emitted)
             slot.drafted += max(0, trees[b].width - 1)
             slot.accepted += accepted_by_row[b]
-            decision = decision_route or ("greedy_grid" if greedy_mask[b] else "per_slot")
+            decision = decision_routes[b]
             slot.dflash_decisions[decision] += 1
             # The last kept parent can reject siblings before accepting the pending token.
             cal = slot.dflash_calib if slot.dflash_calib is not None else dflash2.calib
