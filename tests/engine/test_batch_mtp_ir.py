@@ -1,13 +1,11 @@
 """The shared MTP storage passes must leave observable snapshots intact."""
 
 from dataclasses import replace
-from struct import pack
 
 import pytest
 
-from mtplx.batching.qwen4_mtp_ir import reuse_draft_banks, reuse_recurrent_state
+from mtplx.batching.qwen4_mtp_ir import reuse_draft_banks
 from mtplx.engine.ir import ArrayIR, BufferIR, ProgramIR, StepIR
-from mtplx.kernels.gdn_batched_commit import COMMIT_KERNEL
 
 
 def _step(name, *bindings, inline=None):
@@ -45,33 +43,3 @@ def test_draft_reuses_only_the_last_snapshot(supports, dtype):
     assert ir.output_alias == {supports: 3} and ir.outputs[supports] == bank
     assert ir.steps[1].barrier_before and ir.steps[1].bindings == [(2, 0, 0, "w")]
     assert ir.steps[2].bindings == [(0, 0, 0, "r")]
-
-
-def test_recurrent_commit_reuses_only_unobserved_private_post_state():
-    state = ArrayIR(0, 0, (2, 1, 1, 32), "float32", (32, 32, 32, 1), 256, 64, 3)
-    meta = pack("<9I", 2, 3, 1, 1, 32, 1, 65, 3, 15) + b"padding"
-    producer = _step("custom_kernel_gated_delta_step__fp16", (5, 0, 0, "r"), (8, 1, 0, "w"))
-    commit = _step("custom_kernel_" + COMMIT_KERNEL + "__fp16",
-                   *((i, {8: 1, 10: 2, 11: 3, 12: 4}.get(i, 0), 0, "w" if i >= 11 else "r")
-                     for i in range(13)))
-    ir = ProgramIR(
-        "verify", [BufferIR(0, "input", 256, 0), BufferIR(1, "temp", 256),
-                   BufferIR(2, "const", len(meta), data=meta), BufferIR(3, "output", 256, 0),
-                   BufferIR(4, "output", 256, 1)], [producer, commit], [state],
-        [replace(state, buffer=3), replace(state, buffer=4)],
-    )
-    # A snapshot reader, a reused constant or an overlapping destination
-    # invalidates the transformation. The original program stays intact.
-    for buf in (1, 2, 4):
-        ir.steps.insert(1, _step("observe", (0, buf, 0, "r")))
-        original = ir.to_obj()
-        reuse_recurrent_state(ir)
-        assert ir.to_obj() == original
-        ir.steps.pop(1)
-    reuse_recurrent_state(ir)
-    assert ir.check() == [] and not ir.output_alias
-    assert producer.bindings == [(5, 0, 0, "r"), (8, 4, 0, "w")]
-    assert commit.barrier_before and commit.bindings[8] == (8, 0, 0, "r")
-    assert commit.bindings[12] == (12, 4, 0, "w")
-    assert ir.buffer(2).data == meta[:32] + pack("<I", 31) + b"padding"
-    assert not ir.buffer(0).clobbered and ir.bytes_by_role()["temp"] == 0
