@@ -196,8 +196,12 @@ class Qwen4BatchCapacity:
             longest = max(rows)
             live = len(slots) * longest
             replacement = 2 * live
-            full = max(qwen4_capacity_rows(s.prompt_len + s.max_tokens + s.verify_width) for s in slots)
-            completion = 2 * full + sum(rows) - longest
+            # The largest prompt can still be prefilling. A runnable owner
+            # must be able to finish beside every other slot's private row.
+            completion = sum(rows) + max(
+                2 * qwen4_capacity_rows(s.prompt_len + s.max_tokens + s.verify_width) - s.reserved_tokens
+                for s in slots
+            )
         # Only one owner thread can replace a bank at a time. A new drain
         # waits for the solo to return. Unknown callers keep the full fence.
         if serial and not serial_rows:

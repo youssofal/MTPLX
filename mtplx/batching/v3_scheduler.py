@@ -2864,14 +2864,14 @@ class V3ContinuousScheduler:
                 s.held_at_release_epoch = self._release_epoch
                 s.metadata["v3_capacity_waits"] = s.metadata.get("v3_capacity_waits", 0) + 1
             return [s for s in ready if s.held_at_release_epoch != self._release_epoch]
-        # The entry price guarantees a complete answer for the largest
-        # row plus compact private tails for every paused peer.
-        owner = self._draining = max(slots, key=lambda s: s.reserved_tokens)
+        # Only a decoder can detach the old rectangle on this turn. A
+        # larger unfinished prompt still owns its private prefill cache.
+        owner = self._draining = max(ready, key=lambda s: s.reserved_tokens)
         owner.reserved_tokens = qwen4_capacity_rows(owner.prompt_len + owner.max_tokens + owner.verify_width)
         owner.reserved_bytes = capacity.fixed_bytes + capacity.bytes_per_row * owner.reserved_tokens
         owner.metadata["v3_capacity_drain"] = True
         self._refresh_qwen4_reservation_locked()
-        return [owner] if owner.phase == RequestPhase.DECODE_READY else []
+        return [owner]
 
     def _run_decode_round(self) -> bool:
         with self._lock:
