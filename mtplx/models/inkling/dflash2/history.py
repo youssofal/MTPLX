@@ -123,7 +123,7 @@ def _snapshot(ctx, producer):
     }
 
 
-def _restore(ctx, producer, entry, pos: int) -> str:
+def _restore(ctx, producer, entry, pos: int, *, through: int | None = None) -> str:
     """The target bank has already checked the request, including image keys and scope."""
     if entry.snapshot_epoch != entry.prefix_len:
         return "epoch_mismatch"
@@ -138,6 +138,8 @@ def _restore(ctx, producer, entry, pos: int) -> str:
     if (payload.get("window") != ctx.window or payload.get("end") != pos
             or type(start) is not int or not max(0, pos - ctx.window) <= start < pos):
         return "position_mismatch"
+    if through is not None and not start < through < pos:
+        return "missing_snapshot"
     write_idx = payload.get("write_idx")
     if (type(write_idx) is not int or not 0 <= write_idx < ctx.window
             or (pos - start < ctx.window and write_idx != pos - start)):
@@ -153,13 +155,21 @@ def _restore(ctx, producer, entry, pos: int) -> str:
         if any(not isinstance(a, mx.array) or a.shape != shape or a.dtype != ctx.dtype for a in arrays):
             return "layout_mismatch"
     ctx.advance_empty(start)
-    # A partial append writes into the private empty buffers. A full append replaces
-    # their still-lazy zeros, so only that case needs an explicit private copy.
     pairs = list(zip(keys, values))
-    if pos - start == ctx.window:
-        pairs = [(private_copy(k), private_copy(v)) for k, v in pairs]
-    ctx.append(pairs, record_undo=False)
-    ctx.write_idx = write_idx
+    if through is not None:
+        # A shorter prefix must start at slot zero. Read the saved ring in
+        # chronological order, stopping before any unshared reply rows.
+        first = write_idx if pos - start == ctx.window else 0
+        stop = first + (through - start)
+        for lo, hi in ((first, min(stop, ctx.window)), (0, stop - ctx.window)):
+            if hi > lo:
+                ctx.append([(k[:, :, lo:hi], v[:, :, lo:hi]) for k, v in pairs], record_undo=False)
+    else:
+        # A full append replaces the private buffers. Keep its original physical order.
+        if pos - start == ctx.window:
+            pairs = [(private_copy(k), private_copy(v)) for k, v in pairs]
+        ctx.append(pairs, record_undo=False)
+        ctx.write_idx = write_idx
     mx.async_eval(*ctx._keys, *ctx._values)
     return "restored"
 
@@ -190,7 +200,11 @@ class DraftPromptBank:
             reason = "suffix_covers_window"
         else:
             reason = _restore(self.ctx, self.producer, entry, pos)
-            if reason == "restored" and pos == self.length:
+            if reason == "missing_snapshot" and pos < entry.prefix_len:
+                # Short chats can bank just the reply. Its causal rows belong
+                # to this same validated entry, up to the actual target cursor.
+                reason = _restore(self.ctx, self.producer, entry, entry.prefix_len, through=pos)
+            elif reason == "restored" and pos == self.length:
                 self.frozen = dict(entry.boundary_aux_state[pos][_RING_KEY])
         self.receipt.update(restore=reason, restored_rows=self.ctx.stored, restored_at=pos,
                             restored_bytes=self.ctx.nbytes * self.ctx.stored // self.ctx.window)
