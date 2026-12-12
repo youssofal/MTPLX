@@ -594,7 +594,14 @@ public final class MTPLXBackendStore: ObservableObject {
     /// for a user the same quit undid another copy's cooling. Internal so
     /// the tests can stand for a server that ran.
     var ownServerRanSinceFanRestore = false
-    private var activeLaunchID: String?
+    // Only edits made after the launch arguments were fixed. The carried
+    // settings can include defaults from a previous daemon or target.
+    private var launchEdits: (model: String, patch: MutableSettings)?
+    private var activeLaunchID: String? {
+        didSet {
+            if activeLaunchID != oldValue { launchEdits = nil }
+        }
+    }
     private var cancelledLaunchIDs: Set<String> = []
     private var lastDaemonTarget: LaunchTarget?
     private var recoveredAutomaticRestartGeneration = 0
@@ -3755,14 +3762,27 @@ public final class MTPLXBackendStore: ObservableObject {
         }
     }
 
+    private var defersLiveSettingsUntilReady: Bool {
+        activeLaunchID != nil && daemonState != .running && !attachedToOutsideServer
+    }
+
     public func updateLiveSettings(_ next: MutableSettings) async throws {
-        let merged = mergedLiveSettingsPatch(next)
         let livePatch = Self.liveSettingsUpdatePatch(from: next)
         // Only the caller's own patch counts as a depth choice; the
         // merged snapshot always carries the daemon's current depth.
         let depthIsExplicitSelection = next.depth != nil
         let daemonIsRunning = daemonState == .running || supervisor.isRunning()
-        if !daemonIsRunning {
+        // A spawned process can still be loading, with no settings endpoint.
+        // Keep edits separate from the full snapshot until health is ready.
+        if !daemonIsRunning || defersLiveSettingsUntilReady {
+            let merged = mergedLiveSettingsPatch(next, onto: carryableLiveSettingsForCurrentModel())
+            if defersLiveSettingsUntilReady {
+                let prior = launchEdits?.model == configuration.model ? launchEdits?.patch : nil
+                var patch = mergedLiveSettingsPatch(livePatch, onto: prior)
+                // Adaptive depth applies to this session only.
+                patch.adaptivePolicy = livePatch.adaptivePolicy ?? prior?.adaptivePolicy
+                launchEdits = (configuration.model, patch)
+            }
             settings = merged
             liveSettingsModel = configuration.model
             pendingLiveSettings = merged
@@ -3788,8 +3808,16 @@ public final class MTPLXBackendStore: ObservableObject {
     }
 
     public func refreshLiveSettingsFromDaemon(persist: Bool = false) async throws {
+        guard !defersLiveSettingsUntilReady else { return }
         guard daemonState == .running || supervisor.isRunning() else { return }
         adoptDaemonSettings(try await apiClient.settings(), persist: persist)
+    }
+
+    func takeLaunchEdits(id: String, target: LaunchTarget?) -> MutableSettings? {
+        guard activeLaunchID == id, let edits = launchEdits else { return nil }
+        launchEdits = nil
+        guard !attachedToOutsideServer, edits.model == configuration.model else { return nil }
+        return Self.liveSettingsCarriedIntoTarget(edits.patch, target: target, configuration: configuration)
     }
 
     private func adoptDaemonSettings(_ daemonSettings: MutableSettings, persist: Bool) {
@@ -4197,8 +4225,8 @@ public final class MTPLXBackendStore: ObservableObject {
         return ["1", "2", "3"]
     }
 
-    private func mergedLiveSettingsPatch(_ patch: MutableSettings) -> MutableSettings {
-        var merged = carryableLiveSettingsForCurrentModel() ?? MutableSettings()
+    private func mergedLiveSettingsPatch(_ patch: MutableSettings, onto base: MutableSettings?) -> MutableSettings {
+        var merged = base ?? MutableSettings()
         if let generationMode = patch.generationMode { merged.generationMode = generationMode }
         if let depth = patch.depth { merged.depth = depth }
         if let temperature = patch.temperature { merged.temperature = temperature }
@@ -4660,8 +4688,9 @@ public final class MTPLXBackendStore: ObservableObject {
 
     /// Package tests can exercise transport-failure policy without starting a
     /// real server just to drive the visible running state.
-    func setDaemonStateForTesting(_ state: DaemonState) {
+    func setDaemonStateForTesting(_ state: DaemonState, launchID: String? = nil) {
         daemonState = state
+        activeLaunchID = launchID
     }
 
     /// Package tests can inspect live-health compute mode resolution without
@@ -6133,11 +6162,25 @@ public final class MTPLXBackendStore: ObservableObject {
         launchID: String?,
         lifecycleEpoch: Int
     ) async {
-        guard daemonSessionIsCurrent(
-            lifecycleEpoch: lifecycleEpoch,
-            launchID: launchID,
-            recoveryGeneration: nil
-        ) else { return }
+        func isCurrent() -> Bool {
+            daemonSessionIsCurrent(lifecycleEpoch: lifecycleEpoch, launchID: launchID, recoveryGeneration: nil)
+        }
+        guard isCurrent() else { return }
+        // Running enables Send. Apply only this launch's explicit changes
+        // first, including any newer edit made during the settings request.
+        while let launchID, let patch = takeLaunchEdits(id: launchID, target: target) {
+            do {
+                let updated = try await apiClient.updateSettings(patch)
+                guard isCurrent() else { return }
+                if launchEdits == nil, configuration.model == self.configuration.model {
+                    settings = updated
+                }
+            } catch {
+                await supervisor.logs.append("could not apply startup edits: \(error)", stream: .system)
+                guard isCurrent() else { return }
+                configurationChangeFailure = error.localizedDescription
+            }
+        }
         clearStartupFailureTracking()
         daemonState = .running
         startupPhase = .ready
@@ -6151,11 +6194,7 @@ public final class MTPLXBackendStore: ObservableObject {
         )
         guard handoffCompleted else { return }
         await beforePostStartRefresh()
-        guard daemonSessionIsCurrent(
-            lifecycleEpoch: lifecycleEpoch,
-            launchID: launchID,
-            recoveryGeneration: nil
-        ) else { return }
+        guard isCurrent() else { return }
         _ = await refreshPostStartState(
             target: target,
             configuration: configuration,
@@ -7632,6 +7671,7 @@ private extension MutableSettings {
             || reasoning != nil
             || reasoningEffort != nil
             || managedClientControls != nil
+            || adaptivePolicy != nil
             || prefillChunkTokens != nil
     }
 }

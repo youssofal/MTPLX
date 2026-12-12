@@ -487,6 +487,57 @@ final class DaemonSupervisorTests: XCTestCase {
         XCTAssertEqual(snapshot.restartCount, 0)
     }
 
+    @MainActor
+    func testTemperatureEditedWhileStartingReachesChatOnceWithoutReplayingDefaults() async throws {
+        let saved = isolatedSettingsStore()
+        defer { try? FileManager.default.removeItem(at: saved.settingsURL.deletingLastPathComponent()) }
+        let health = try adoptedHealth()
+        let supervisor = DaemonSupervisor(initialHealthProbe: { _, _ in health })
+        let store = MTPLXBackendStore(
+            configuration: MTPLXAppConfiguration(
+                model: "Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed",
+                computeMode: MTPLXComputeMode.smodeStandard.rawValue,
+                temperature: 1, topK: 20, liveSettingsModelFamily: Qwen4Family.moe
+            ),
+            settingsStore: saved,
+            supervisor: supervisor
+        )
+        store.clearLiveMetricsState(target: .chat)
+        XCTAssertEqual(store.settings?.topK, 20)
+        store.setDaemonStateForTesting(.starting, launchID: "chat")
+        XCTAssertNil(store.takeLaunchEdits(id: "chat", target: .chat))
+        try await store.updateLiveSettings(MutableSettings(temperature: 0.5))
+
+        // Simulate a PID before the app is ready. There is no settings server.
+        _ = try await supervisor.attachRunningServer(healthBaseURL: URL(string: "http://127.0.0.1:9")!)
+        XCTAssertTrue(supervisor.isRunning())
+        try await store.updateLiveSettings(MutableSettings(temperature: 0))
+        XCTAssertEqual(store.settings?.temperature, 0)
+        XCTAssertEqual(try saved.load().temperature, 0)
+        XCTAssertNil(store.takeLaunchEdits(id: "older", target: .chat))
+        XCTAssertEqual(store.takeLaunchEdits(id: "chat", target: .chat), MutableSettings(temperature: 0))
+        XCTAssertNil(store.takeLaunchEdits(id: "chat", target: .chat))
+    }
+
+    @MainActor
+    func testStartupEditsRespectClientPresetAndModelSwitch() async throws {
+        let saved = isolatedSettingsStore()
+        defer { try? FileManager.default.removeItem(at: saved.settingsURL.deletingLastPathComponent()) }
+        let store = MTPLXBackendStore(settingsStore: saved)
+        store.setDaemonStateForTesting(.starting, launchID: "agent")
+        try await store.updateLiveSettings(MutableSettings(temperature: 0))
+        try await store.updateLiveSettings(MutableSettings(managedClientControls: "client"))
+        XCTAssertEqual(
+            store.takeLaunchEdits(id: "agent", target: .pi),
+            MutableSettings(managedClientControls: "client")
+        )
+
+        store.setDaemonStateForTesting(.starting, launchID: "chat")
+        try await store.updateLiveSettings(MutableSettings(temperature: 0))
+        try store.saveSettings(MTPLXAppConfiguration(model: "other-model"))
+        XCTAssertNil(store.takeLaunchEdits(id: "chat", target: .chat))
+    }
+
     func testAdoptedPriorSessionDaemonIsExplicitlyExcludedFromAutomaticRestart() async throws {
         let health = try adoptedHealth()
         let supervisor = DaemonSupervisor(initialHealthProbe: { _, _ in health })
