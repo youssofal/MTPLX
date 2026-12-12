@@ -1727,7 +1727,8 @@ def _observe_bundled_tree(rt, cache, features, paths):
         commit_fast_batch_kv(kv, k, v, kept, scatter_cache=scatter)
         updates.extend((kv.keys, kv.values))
     cache[-1][0] = drafter.mix([h[:, -1:] for h in taps], -1, drafter.markov["dflare_norm.weight"])
-    mx.async_eval(*updates, cache[-1][0])
+    updates.append(cache[-1][0])
+    return updates
 
 
 def _movable_bank(entry, capacity):
@@ -2138,6 +2139,10 @@ def _step_batch_dflash2_round(
             outcomes_by_row[b] = []
 
     # 4. Batched tree commit: KV + 4 short-conv tails + shared batched ContextKv update.
+    bundled = ()
+    if (rt.drafter is not None and len(batch_cache) > rt.trunk_entries
+            and any(s.reply_bank is not None for s in active)):
+        bundled = _observe_bundled_tree(rt, batch_cache[rt.trunk_entries:], features, path_rows_by_row)
     batch_tree_commit_step(
         batch_cache,
         features,
@@ -2145,10 +2150,8 @@ def _step_batch_dflash2_round(
         path_rows_by_row,
         dflash2=dflash2,
         dflash_ctxs=[slot.dflash_ctx for slot in active],
+        extra_async_arrays=bundled,
     )
-    if (rt.drafter is not None and len(batch_cache) > rt.trunk_entries
-            and any(s.reply_bank is not None for s in active)):
-        _observe_bundled_tree(rt, batch_cache[rt.trunk_entries:], features, path_rows_by_row)
 
     round_s = max(0.0, time.perf_counter() - round_started)
     verify_s = max(0.0, time.perf_counter() - verify_started)

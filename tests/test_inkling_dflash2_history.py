@@ -758,3 +758,38 @@ def test_cancellation_at_reply_admission_avoids_the_private_tail(monkeypatch):
     monkeypatch.setattr(batch, "_reply_cache", lambda *a, **kw: pytest.fail("cancelled row detached"))
     batch._step_batch_round(rt, [slot], cache, effective_depth=2)
     assert slot.finalize(rt, effective_depth=2).final_state is None
+
+
+def test_bundled_history_joins_the_tree_commit_before_a_mixed_round(tmp_path, monkeypatch):
+    from tests.test_inkling_mtp_batch import _tiny_drafter
+
+    rt, bank = _tiny(), _bank()
+    rt.drafter = _tiny_drafter(tmp_path, rt.model)
+    rt.verify_batch = InklingRuntime.verify_batch.__get__(rt)
+    rt.commit_batch = InklingRuntime.commit_batch.__get__(rt)
+    active = []
+    for i in range(2):
+        req = batch.InklingBatchRequest(str(i), tuple(range(26 + i)), 12, SamplerConfig(temperature=0),
+                                        session_id=str(i), session_bank=bank)
+        slot = batch._BatchSlot(req, stop_tokens=frozenset(), verify_rows=4, prompt_indexes=None)
+        batch._prefill_slot(rt, slot)
+        active.append(slot)
+    cache = batch.merge_inkling_caches([slot.cache for slot in active])
+    commit = batch.batch_tree_commit_step
+
+    def observe(*args, **kwargs):
+        submitted = set(map(id, kwargs.get("extra_async_arrays", ())))
+        for kv in cache[rt.trunk_entries:-1]:
+            assert {id(kv.keys), id(kv.values)} <= submitted
+        assert id(cache[-1][0]) in submitted
+        commit(*args, **kwargs)
+
+    monkeypatch.setattr(batch, "batch_tree_commit_step", observe)
+    active, finished = batch._step_batch_round(rt, active, cache, effective_depth=1)
+    assert not finished
+    active[1].dflash_ctx = None
+    active, finished = batch._step_batch_round(rt, active, cache, effective_depth=1)
+    assert not finished
+    ends = [len(s.prompt_ids) + len(s.tokens) - 1 for s in active]
+    assert active[0].dflash_ctx.logical_len == ends[0]
+    assert all(kv.offset.tolist() == ends for kv in cache[rt.trunk_entries:-1])

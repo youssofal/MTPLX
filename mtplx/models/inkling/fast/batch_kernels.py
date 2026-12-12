@@ -7001,6 +7001,7 @@ def batch_tree_commit_step(
     dflash2=None,
     dflash_ctxs: Sequence[Any] | None = None,
     use_metal: bool | None = None,
+    extra_async_arrays: Sequence[mx.array] = (),
 ) -> None:
     """Commit per-slot arbitrary accepted tree ``path_rows`` from ``batch_tree_verify_step``.
 
@@ -7119,7 +7120,10 @@ def batch_tree_commit_step(
         if want_async and ctx_bufs:
             async_arrays.extend(ctx_bufs)
 
-    if want_async and async_arrays:
+    if extra_async_arrays:
+        # Bundled history is submitted even when the target uses a synchronous commit.
+        async_arrays.extend(extra_async_arrays)
+    if async_arrays:
         mx.async_eval(*async_arrays)
 
 
