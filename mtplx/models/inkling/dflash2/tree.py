@@ -1687,17 +1687,22 @@ def _sample_categorical(probs: np.ndarray, rng: np.random.Generator) -> int:
     return min(idx, probs.size - 1)
 
 
+def _device_draw(log_weights: mx.array, rng: np.random.Generator) -> tuple[mx.array, mx.array]:
+    """Build the terminal draw lazily so independent rows can be submitted together."""
+    draw_seed = int(rng.integers(0, (1 << 31) - 1))
+    has_valid = mx.any(mx.isfinite(log_weights))
+    safe_log = mx.where(has_valid, log_weights, mx.zeros_like(log_weights))
+    return mx.random.categorical(safe_log, key=mx.random.key(draw_seed)), has_valid
+
+
 def _sample_device_categorical(
     log_weights: mx.array,
     rng: np.random.Generator,
 ) -> tuple[int, bool]:
-    """Draw one categorical token on device via ``mx.random.categorical`` (4-byte transfer)."""
-    draw_seed = int(rng.integers(0, (1 << 31) - 1))
-    has_valid = mx.any(mx.isfinite(log_weights))
-    safe_log = mx.where(has_valid, log_weights, mx.zeros_like(log_weights))
-    tok = mx.random.categorical(safe_log, key=mx.random.key(draw_seed))
-    mx.eval(has_valid, tok)
-    return int(tok.item()), bool(has_valid.item())
+    """Draw one categorical token on device via an explicit per-stream seed."""
+    tok_mx, has_valid = _device_draw(log_weights, rng)
+    mx.eval(has_valid, tok_mx)
+    return int(tok_mx.item()), bool(has_valid.item())
 
 
 def _build_node_support(

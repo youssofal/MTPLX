@@ -73,6 +73,8 @@ from .copy_draft import PromptCopy, SessionPromptIndexes
 from .customer_controls import RepetitionOutput
 from .dflash2.config import configured_tree_width_cap, dflash2_mode
 from .dflash2.history import DraftPromptBank, finish_prefill, prompt_bank
+from .dflash2.batch_decision import verify_unfiltered_batch
+from .dflash2.bridge import GPU_VERIFY_ENV
 from .dflash2.batch_replay import batch_draft_candidate, replay_draft_batch
 from .dflash2.model import DFlash2Drafter
 from .dflash2.tree import (
@@ -274,6 +276,7 @@ class _BatchSlot:
         self.dflash_history: dict[str, Any] = {}
         self.dflash_calib: TreeCalib | None = None
         self.dflash2_rounds_run: int = 0
+        self.dflash_decisions = Counter()
         self.dflash_widths = Counter()
         self.dflash_native_widths = Counter()
         self.dflash2_draft_native: int = 0
@@ -537,6 +540,7 @@ class _BatchSlot:
                 },
                 "inkling_draft_sampling": {
                     "drafter": "dflash2", "history": self.dflash_history, "copy": self.copy.tree_sources,
+                    "decisions": dict(self.dflash_decisions),
                     "widths": dict(self.dflash_widths), "native_draft_widths": dict(self.dflash_native_widths),
                 },
             }
@@ -1791,6 +1795,20 @@ def _step_batch_dflash2_round(
         except (TypeError, NotImplementedError):
             used_batch_ver_hook = False
 
+    decision_route = "custom" if used_batch_ver_hook else None
+    if (B > 1 and not used_batch_ver_hook and os.getenv(GPU_VERIFY_ENV, "").lower() == "force"
+            and all(float(s.sampler.temperature) == 1.0 and float(s.sampler.top_p) == 1.0
+                    and not s.sampler.top_k and not s.sampler.min_p
+                    and not s.request.cancel_requested() for s in active)):
+        decisions = verify_unfiltered_batch(
+            trees, logits, rngs=[s.rng for s in active], stop_token_ids=[s.stop for s in active],
+            remainings=[s.remaining for s in active],
+        )
+        if decisions is not None:
+            ver_by_row = decisions
+            used_batch_ver_hook = True
+            decision_route = "shared_unfiltered"
+
     greedy_mask = [bool(slot.is_greedy and not slot.steer_active) for slot in active]
     greedy_argmax_grid: list[list[int]] | None = None
     greedy_finite_list: list[bool] | None = None
@@ -1918,6 +1936,8 @@ def _step_batch_dflash2_round(
         slot.tokens.extend(emitted)
         slot.rounds += 1
         slot.dflash2_rounds_run += 1
+        decision = decision_route or ("greedy_grid" if greedy_mask[b] else "per_slot")
+        slot.dflash_decisions[decision] += 1
         if round_draft_ran:
             slot.dflash2_draft_total += 1
             slot.dflash_widths[B] += 1
