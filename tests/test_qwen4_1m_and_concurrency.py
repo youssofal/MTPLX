@@ -522,6 +522,19 @@ def test_gpu_block_topk_select_exact_and_chunked_dense_mask(nb: int) -> None:
             assert np.array_equal(np.array(ok_b[b]), np.array(ok_1))
 
 
+@pytest.mark.skipif(not _gpu_available(), reason="Metal GPU required")
+@pytest.mark.parametrize("blocks", [2048, 8192])
+def test_wide_batch_radix_preserves_attention_order_and_ties(monkeypatch, blocks):
+    # Many scores tie at the selection boundary. Identical sets in a
+    # different order would still change the subsequent attention sum.
+    scores = mx.random.randint(0, 8, (8, 4, blocks), key=mx.random.key(7)).astype(mx.float32)
+    monkeypatch.setenv(qsa_verify_select.ENV_RADIX_TOPK, "0")
+    reference = qsa_verify_select.block_topk_select(scores, 512)
+    monkeypatch.setenv(qsa_verify_select.ENV_RADIX_TOPK, "1")
+    selected = qsa_verify_select.block_topk_select(scores, 512)
+    assert mx.array_equal(selected, reference).item()
+
+
 # ---------------------------------------------------------------------------
 # 4. Tiny Synthetic GPU Parity: QSA Rows-Attend (GQA=6/8/12 + Batched B=1..8)
 # ---------------------------------------------------------------------------

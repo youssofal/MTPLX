@@ -1808,9 +1808,11 @@ def block_topk_select(
     rows = int(masked.size) // nb
     if (
         _radix_topk_enabled()
-        and (masked.ndim == 2 or (masked.ndim == 3 and nb > eff_chunk))
+        # Batched rows are independent threadgroups. Include up to eight
+        # eight-row panels, keeping small score vectors on the direct path.
+        and ((masked.ndim == 2 and 1 <= rows <= SINGLE_PASS_MAX_ROWS)
+             or (masked.ndim == 3 and 1 <= rows <= 64 and nb >= 2048))
         and masked.dtype == mx.float32
-        and 1 <= rows <= SINGLE_PASS_MAX_ROWS
         and k <= SINGLE_PASS_MAX_TOPK
         and nb <= _single_pass_max_blocks_for_device()
         and mx.metal.is_available()
