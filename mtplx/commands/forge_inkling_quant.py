@@ -1,20 +1,10 @@
 """Inkling 2 Mini consumer packs: affine projections and vocabulary, native experts, whole vision tower and drafter.
 
-Recipes (``matrix_layout`` is the single source of which matrix gets which bits):
-
-- ``quality``: the published checkpoint, byte for byte (``stage_native_pack``).
-- ``bare-speed``: every large 16-bit matrix a token reads (the six attention projections of all
-  24 layers and the vocabulary head) as 4-bit affine codes in groups of 64, and the four trained
-  MXFP8 expert layers (20 to 23) re-coded to the same 4-bit codes (measured: KL against native
-  0.0287 against 0.0283 with them kept, for 1.91 GB less); the NVFP4 experts of layers 0 to 19
-  keep their trained format; routers, norms, clip scales, convolutions, controllers and the
-  relative basis keep their source values. ``bare-speed-mxfp8`` keeps layers 20 to 23 trained
-  (the comparator it was measured against).
-- ``speed`` (Optimized Speed): the attention projections at 8 bits in groups of 64 (the matrices this
-  looped model notices: short-prompt KL against native 0.0067 at 8 bits against 0.0134 at 4), the
-  vocabulary head at 4 bits in groups of 64 (it does not notice: 0.0067 with it at 4 bits against
-  0.0067 at 8), the four MXFP8 expert layers re-coded as in Bare Speed.
-- ``native-quality``: the vocabulary head at 8 bits, everything else published (a research control).
+V1 Bare stores all six attention projections, the vocabulary head and embedding at 4 bits in
+groups of 64. Speed stores the projections and head at 8 bits in groups of 64 and keeps BF16
+embeddings. Both recode the final four MXFP8 expert layers to NVFP4. V2 folds the signed
+relative-head basis offline. Speed V2 funds a retained MXFP8 layer with 8-bit groups of 128
+including the embedding. Quality is the unmodified publisher checkpoint.
 
 The writer streams: unchanged tensors are copied byte ranges of the source file, and one matrix at a
 time is converted, so no recipe ever holds the checkpoint in memory. Every pack is audited against
@@ -33,6 +23,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
+from mtplx.models.inkling.hadamard import KEY, PROJECTIONS, V2_LAYOUTS, descriptor
 from .forge_inkling import (
     SIDECARS,
     WEIGHTS,
@@ -45,13 +36,12 @@ from .forge_inkling import (
 
 HEAD = "model.llm.unembed.weight"
 EMBED = "model.llm.embed.weight"
-PROJECTIONS = ("wq_du", "wk_dv", "wv_dv", "wr_du", "gate_attn", "wo_ud")
 _PROJECTION = re.compile(
     r"model\.llm\.layers\.(\d+)\.attn\.(" + "|".join(PROJECTIONS) + r")\.weight"
 )
 _EXPERTS = re.compile(r"model\.llm\.layers\.(\d+)\.mlp\.experts\.(w13_weight|w2_weight)")
 RECIPES = ("bare-speed", "bare-speed-affine", "bare-speed-mxfp8", "bare-speed-nvfp4", "bare-speed-nvfp4w", "speed",
-           "speed-affine", "speed-nvfp4w", "quality", "native-quality")
+           "speed-affine", "speed-nvfp4w", "quality", "native-quality", *V2_LAYOUTS)
 # Layers 20-23 stored in the NVFP4 format of layers 0-19. A ``-nvfp4`` recipe also rounds their
 # activations as NVFP4 (the layers become NVFP4 layers in every respect: the pack's quant config says
 # so and every path serves them natively); a ``-nvfp4w`` recipe keeps their trained MXFP8 activation
@@ -63,8 +53,15 @@ SHARD_BYTES = 5 * 1000**3
 _FP8_EXPERT_LAYERS = range(20, 24)
 
 
-def matrix_layout(name: str, recipe: str) -> tuple[int, int] | None:
-    """(bits, group size) of the affine codes a recipe stores for ``name``; None keeps the source tensor."""
+def matrix_layout(name: str, recipe: str) -> tuple[int, int] | str | None:
+    """Affine (bits, group size), NVFP4 recode, or None to keep the source tensor."""
+    if recipe in V2_LAYOUTS:
+        if name in (HEAD, EMBED) or _PROJECTION.fullmatch(name):
+            return V2_LAYOUTS[recipe]
+        expert = _EXPERTS.fullmatch(name)
+        if expert and int(expert.group(1)) in _FP8_EXPERT_LAYERS:
+            return None if recipe == "speed-v2" and expert.group(1) == "20" else NVFP4
+        return None
     if recipe == "native-quality":
         return (8, 32) if name == HEAD else None
     if recipe in {"speed", "speed-affine", "speed-nvfp4w"}:
@@ -306,7 +303,7 @@ def _read_tensor(source: Path, data_start: int, entry: dict) -> bytes:
     return raw
 
 
-def _write_shard(path: Path, entries: list, metadata: dict) -> None:
+def _write_shard(path: Path, entries: list, metadata: dict, *, checkpoint=None) -> None:
     """``entries``: (name, dtype, shape, producer) where producer() yields bytes; streamed in order."""
     header, offset = {"__metadata__": metadata}, 0
     for name, dtype, shape, _ in entries:
@@ -321,6 +318,8 @@ def _write_shard(path: Path, entries: list, metadata: dict) -> None:
         for name, dtype, shape, producer in entries:
             expected, written = _nbytes(dtype, shape), 0
             for chunk in producer():
+                if checkpoint:
+                    checkpoint()
                 out.write(chunk)
                 written += len(chunk)
             if written != expected:
@@ -456,7 +455,8 @@ def _order(key: str):
     return (0, 0, key)
 
 
-def build_pack(source: Path, destination: Path, recipe: str, *, rounding: str = "mse", receipt: Path | None = None) -> dict:
+def build_pack(source: Path, destination: Path, recipe: str, *, rounding: str = "mse",
+               receipt: Path | None = None, checkpoint=None) -> dict:
     if recipe == "quality":
         return stage_native_pack(source, destination, recipe=recipe)
     if recipe not in RECIPES:
@@ -464,10 +464,20 @@ def build_pack(source: Path, destination: Path, recipe: str, *, rounding: str = 
     source, destination = source.resolve(), destination.absolute()
     if os.path.lexists(destination):
         raise FileExistsError(destination)
-    config, header_size, header = verify_source(source)
+    if recipe in V2_LAYOUTS and receipt is not None and os.path.lexists(receipt):
+        raise FileExistsError(receipt)
+    config, header_size, header = verify_source(source, checkpoint=checkpoint)
     target_name, draft_name = WEIGHTS
     source_target = source / target_name
     data_start = 8 + header_size
+    v2 = None
+    if recipe in V2_LAYOUTS:
+        from .forge_inkling_v2 import Conversion
+
+        if rounding != "mse":
+            raise ValueError("Inkling V2 requires fitted rounding")
+        v2 = Conversion(source_target, data_start, header, checkpoint, recipe)
+        config[KEY] = descriptor(recipe)
     layouts = {key: matrix_layout(key, recipe) for key in header}
     layouts = {key: layout for key, layout in layouts.items() if layout is not None}
     fp4_layouts = {key for key, layout in layouts.items() if layout == NVFP4}
@@ -489,12 +499,13 @@ def build_pack(source: Path, destination: Path, recipe: str, *, rounding: str = 
         def compute():
             if "codes" not in state:
                 entry = header[key]
-                if entry["dtype"] == "F8_E4M3":
-                    matrix = _decoded_fp8_experts(source_target, data_start, header, key)
+                if v2:
+                    codes, scales, biases, info = v2.affine(key, bits, group)
                 else:
-                    matrix = _source_matrix(source_target, data_start, entry, key)
-                codes, scales, biases, info = affine_quantize(matrix, bits, group, rounding)
-                if rounding == "mse":
+                    matrix = (_decoded_fp8_experts(source_target, data_start, header, key)
+                              if entry["dtype"] == "F8_E4M3" else _source_matrix(source_target, data_start, entry, key))
+                    codes, scales, biases, info = affine_quantize(matrix, bits, group, rounding)
+                if not v2 and rounding == "mse":
                     sample = matrix.reshape(-1, matrix.shape[-1])[:: max(1, matrix.size // matrix.shape[-1] // 2048)]
                     info["mlx_relative_rms_error_sample"] = affine_quantize(sample, bits, group, "mlx")[3]["relative_rms_error"]
                 stats[key] = {"bits": bits, "group_size": group, "source_dtype": entry["dtype"],
@@ -505,7 +516,7 @@ def build_pack(source: Path, destination: Path, recipe: str, *, rounding: str = 
         def part(field):
             def produce():
                 data = compute()[field]
-                yield data.tobytes()
+                yield memoryview(data).cast("B")
                 if field == "biases":
                     state.clear()
             return produce
@@ -526,7 +537,10 @@ def build_pack(source: Path, destination: Path, recipe: str, *, rounding: str = 
                 entry = header[key]
                 if entry["dtype"] != "F8_E4M3":
                     raise ValueError(f"{key}: NVFP4 re-code expects the trained MXFP8 experts")
-                codes, scales, amax, info = nvfp4_quantize(_decoded_fp8_experts(source_target, data_start, header, key))
+                if v2:
+                    codes, scales, amax, info = v2.experts(key)
+                else:
+                    codes, scales, amax, info = nvfp4_quantize(_decoded_fp8_experts(source_target, data_start, header, key))
                 stats[key] = {"format": NVFP4, "source_dtype": entry["dtype"], "shape": entry["shape"], **info}
                 state.update(codes=codes, scales=scales, amax=amax,
                              denominator=np.array([NVFP4_DENOMINATOR], np.float32))
@@ -535,7 +549,7 @@ def build_pack(source: Path, destination: Path, recipe: str, *, rounding: str = 
         def part(field):
             def produce():
                 data = compute()[field]
-                yield data.tobytes()
+                yield memoryview(data).cast("B")
                 if field == "denominator":
                     state.clear()
             return produce
@@ -556,6 +570,9 @@ def build_pack(source: Path, destination: Path, recipe: str, *, rounding: str = 
             entries.extend(nvfp4_producers(key))
         elif key in layouts:
             entries.extend(quantized_producers(key))
+        elif v2 and key in v2.folded:
+            data = f32_to_bf16(v2.folded[key])
+            entries.append((key, "BF16", data.shape, lambda a=data: iter([a.tobytes()])))
         else:
             entry = header[key]
             entries.append((key, entry["dtype"], entry["shape"], _copier(source_target, data_start, entry)))
@@ -577,7 +594,7 @@ def build_pack(source: Path, destination: Path, recipe: str, *, rounding: str = 
         index = {}
         for number, shard in enumerate(shards, 1):
             name = f"model-{number:05d}-of-{len(shards):05d}.safetensors"
-            _write_shard(staged / name, shard, {"format": "mlx"})
+            _write_shard(staged / name, shard, {"format": "mlx"}, checkpoint=checkpoint)
             index.update(dict.fromkeys((item[0] for item in shard), name))
         config["mtplx_inkling_precision"] = {
             key: {"bits": bits, "group_size": group} for key, (bits, group) in sorted(layouts.items())
@@ -590,14 +607,17 @@ def build_pack(source: Path, destination: Path, recipe: str, *, rounding: str = 
             json.dumps({"metadata": {"total_size": sum(_nbytes(i[1], i[2]) for i in entries)}, "weight_map": index},
                        indent=2) + "\n"
         )
-        _copy_weight(source / draft_name, staged / draft_name)
+        if v2:
+            shutil.copyfile(source / draft_name, staged / draft_name)
+        else:
+            _copy_weight(source / draft_name, staged / draft_name)
         for name in SIDECARS:
             if name in {"config.json", "model.safetensors.index.json"}:
                 continue
             dst = staged / ("UPSTREAM.md" if name == "README.md" else name)
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source / name, dst)
-        if (recipe in {"bare-speed", "speed"} or recipe.endswith("-nvfp4")) and fp4_layers:
+        if (v2 or recipe in {"bare-speed", "speed"} or recipe.endswith("-nvfp4")) and fp4_layers:
             # Those layers' experts are NVFP4 layers now, weights and activation rounding alike.
             quant = json.loads((staged / "hf_quant_config.json").read_text())
             groups = quant["model"]["parameter_groups"]
@@ -614,7 +634,13 @@ def build_pack(source: Path, destination: Path, recipe: str, *, rounding: str = 
         manifest["vision_audit"] = audit
         if receipt is not None:
             receipt.parent.mkdir(parents=True, exist_ok=True)
-            receipt.write_text(json.dumps({"recipe": recipe, "rounding": rounding, "manifest": manifest,
-                                           "matrices": stats, "dropped": sorted(dropped)}, indent=2) + "\n")
+            with receipt.open("x" if v2 else "w") as out:
+                json.dump({"recipe": recipe, "rounding": rounding, "manifest": manifest,
+                           "matrices": stats, "dropped": sorted(dropped)}, out, indent=2)
+                out.write("\n")
+        if checkpoint:
+            checkpoint()
+        if os.path.lexists(destination):
+            raise FileExistsError(destination)
         os.rename(staged, destination)
     return manifest

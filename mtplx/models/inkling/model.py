@@ -1239,6 +1239,10 @@ def load_target(directory):
     config = json.loads((path / "config.json").read_text())
     if config.get("model_type") != "inkling2_loop":
         raise ValueError("Expected an Inkling 2 Mini checkpoint")
+    from .hadamard import validate
+
+    modes = source_modes(path, config["text_config"]["num_hidden_layers"])
+    validate(path, config, modes)
     index = json.loads((path / "model.safetensors.index.json").read_text())[
         "weight_map"
     ]
@@ -1268,7 +1272,6 @@ def load_target(directory):
     }
     if not vision or len(vision) + len(target) != len(tensors):
         raise ValueError("Missing vision tower or unknown Inkling weight namespace")
-    modes = source_modes(path, config["text_config"]["num_hidden_layers"])
     model = Model(config, target, modes)
     model.proof_pack = pack_proofs(path)
     bind_projection_proofs(model.proof_pack)

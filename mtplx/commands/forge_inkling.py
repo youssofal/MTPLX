@@ -58,6 +58,8 @@ PACK_NAMES = {
     "speed-affine": "Optimized Speed Affine Experts",
     "speed-nvfp4w": "Optimized Speed NVFP4 Expert Weights",
     "native-quality": "Native Experts Quality",
+    "bare-speed-v2": "Bare Speed V2",
+    "speed-v2": "Optimized Speed V2",
 }
 
 
@@ -81,7 +83,7 @@ def vision_config_problem(config: dict, where: str) -> str | None:
     return None
 
 
-def verify_source(source: Path):
+def verify_source(source: Path, *, checkpoint=None):
     config = json.loads((source / "config.json").read_text())
     if (
         config.get("model_type") != "inkling2_loop"
@@ -112,7 +114,12 @@ def verify_source(source: Path):
         raise ValueError("Incomplete DSpark sidecar")
     for name, expected in WEIGHTS.items():
         with (source / name).open("rb") as handle:
-            if hashlib.file_digest(handle, "sha256").hexdigest() != expected:
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: handle.read(16 * 1024**2), b""):
+                if checkpoint:
+                    checkpoint()
+                digest.update(chunk)
+            if digest.hexdigest() != expected:
                 raise ValueError(
                     f"Unexpected SHA-256 for {name} at revision {REVISION}"
                 )
@@ -121,6 +128,15 @@ def verify_source(source: Path):
 
 def _precision_sentences(manifest: dict) -> list[str]:
     recipe = manifest["recipe"]
+    if recipe in {"bare-speed-v2", "speed-v2"}:
+        bare = recipe == "bare-speed-v2"
+        layout = "4-bit groups of 64" if bare else "8-bit groups of 128"
+        return [
+            f"Attention, embedding and vocabulary matrices use {layout}.",
+            "A signed Hadamard basis is folded into the relative attention projections and tables.",
+            "Experts use NVFP4 throughout." if bare else
+            "Expert layer 20 retains its trained MXFP8 weights and activations. The other layers use NVFP4.",
+        ]
     if recipe in {"bare-speed", "bare-speed-affine", "bare-speed-mxfp8"}:
         experts = {
             "bare-speed": "The first 20 expert layers keep their published NVFP4 weights and the last four are "
@@ -223,6 +239,8 @@ def write_pack_metadata(staged: Path, recipe: str) -> dict:
             for bits in sorted({layout["bits"] for layout in precision.values()})
         },
     }
+    if "mtplx_inkling_rotation" in config:
+        manifest["mtplx_inkling_rotation"] = config["mtplx_inkling_rotation"]
     _write_model_card(staged, manifest)
     (staged / "mtplx-pack.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest
