@@ -1981,12 +1981,13 @@ def _step_batch_dflash2_round(
     if not used_batch_ver_hook:
         greedy_reads = ()
         if any(greedy_mask):
-            greedy_reads = mx.all(mx.isfinite(logits), axis=(1, 2)), mx.argmax(logits, axis=-1)
+            greedy_reads = mx.all(mx.isfinite(logits), axis=-1), mx.argmax(logits, axis=-1)
         sampled = []
         if os.getenv(GPU_VERIFY_ENV, "").strip().lower() == "force":
             sampled = [
                 b for b, s in enumerate(active)
-                if float(s.sampler.temperature or 0.0) == 1.0 and float(s.sampler.top_p) == 1.0
+                if float(s.sampler.temperature or 0.0) == 1.0 and s.is_standard_sampled
+                and float(s.sampler.top_p) == 1.0
                 and not s.sampler.top_k and not getattr(s.sampler, "min_p", 0.0)
                 and not s.request.cancel_requested()
             ]
@@ -2029,7 +2030,7 @@ def _step_batch_dflash2_round(
             ver = ver_by_row[b]
             if ver is None:
                 if greedy_mask[b] and greedy_argmax_grid is not None and greedy_finite_list is not None:
-                    if not greedy_finite_list[b]:
+                    if not all(greedy_finite_list[b][:tree_b.width]):
                         raise NonFiniteLogitsError(
                             "Target logits contain non-finite values",
                             vocab_size=V,

@@ -64,3 +64,41 @@ def test_memory_refusal_and_wrong_exit_restore_every_stream(monkeypatch):
         monkeypatch.setattr(decision, "_predict_exits", lambda *_: mx.array([0, 1]))
         assert decision.verify_unfiltered_batch(trees, logits, **options) is None
         assert [g.bit_generator.state for g in gens] == before
+
+
+def test_mixed_sampler_ignores_only_padded_greedy_logits(monkeypatch):
+    from mtplx.models.inkling import batch_generation as batch
+    from mtplx.models.inkling.dflash2.bridge import GPU_VERIFY_ENV
+    from mtplx.sampling import NonFiniteLogitsError, SamplerConfig
+    from tests.test_inkling_dflash2_batch_replay import _tiny
+
+    with mx.stream(mx.cpu):
+        rt = _tiny()
+        requests = [
+            batch.InklingBatchRequest(
+                str(i), (1, 2, 3+i), n, SamplerConfig(temperature=temp, top_p=1., top_k=0),
+                seed=57+i, stop_token_ids=frozenset(),
+            )
+            for i, (temp, n) in enumerate(((0., 2), (1., 8)))
+        ]
+        monkeypatch.setenv(GPU_VERIFY_ENV, "force")
+        expected = batch.generate_batch(rt, requests)
+        original = batch.batch_tree_verify_step
+        poisoned = []
+
+        def inject(model, trees, *args, **kwargs):
+            logits, features, pending = original(model, trees, *args, **kwargs)
+            if len(trees) == 2:
+                assert trees[0].width == 1 < logits.shape[1]
+                logits[0, bad_row, 0] = mx.nan
+                poisoned.append(bad_row)
+            return logits, features, pending
+
+        monkeypatch.setattr(batch, "batch_tree_verify_step", inject)
+        bad_row = 1
+        actual = batch.generate_batch(rt, requests)
+        assert poisoned == [1] and [r.tokens for r in actual] == [r.tokens for r in expected]
+        assert actual[1].stats.inkling_draft_sampling["decisions"]["shared_unfiltered"]
+        bad_row = 0
+        with pytest.raises(NonFiniteLogitsError):
+            batch.generate_batch(rt, requests)

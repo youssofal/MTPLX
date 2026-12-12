@@ -80,7 +80,9 @@ def _normalizers(rows, peaks):
 
 def _parent_totals(rows, peaks, nodes):
     """Leaves need no probability calculation. Bound each FP32 mass tile to 8 MiB."""
-    if rows.size <= 2 * 1024**2:
+    # On CPU the small reference panel is cheaper than a gather and scatter.
+    # Even a single Metal slot should only expand the parents it will test.
+    if rows.size <= 2 * 1024**2 and mx.default_device() == mx.cpu:
         return mx.sum(mx.exp(rows.astype(mx.float32) - peaks), axis=-1)
     parents = [i for i, node in enumerate(nodes) if node]
     step = max(1, (2 * 1024**2) // rows.shape[-1])
