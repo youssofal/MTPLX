@@ -9,7 +9,7 @@ from mtplx.models.inkling.fast import attend_nax, batch_kernels as bk
 from tests.test_inkling_w8_batch_dflash2_cpu import _make_tiny_inkling_model, _make_tree
 
 
-@pytest.mark.parametrize("lengths", [(2, 7), (123, 125, 122), (18, 1211, 1210, 1)])
+@pytest.mark.parametrize("lengths", [(2, 7), (123, 125, 122), (18, 1211, 1210, 1), tuple(range(1, 9))])
 def test_merged_global_bank_reads_only_real_history(monkeypatch, lengths):
     with mx.stream(mx.cpu):
         batch = len(lengths)
@@ -37,6 +37,13 @@ def test_merged_global_bank_reads_only_real_history(monkeypatch, lengths):
 
         monkeypatch.setattr(attend_nax, "available", lambda: True)
         monkeypatch.setattr(attend_nax, "_attend_nax_direct_kernel", lambda: launch)
+        if batch == 8:
+            monkeypatch.delenv(attend_nax.ENV_SWITCH, raising=False)
+            assert not bk._attend_nax_multi_slot_ready(8, 4, gpu=True)
+            monkeypatch.setenv(attend_nax.ENV_SWITCH, "force")
+            assert bk._attend_nax_multi_slot_ready(8, 4, gpu=True)
+            assert not bk._attend_nax_multi_slot_ready(8, 5, gpu=True)
+            assert not bk._attend_nax_multi_slot_ready(8, 1, gpu=True)
         for packed in (False, True):
             starts, counts, _ = ensure_fast_batch_kv(bank, batch, 1, 128, q.dtype)
             params = mx.array([[n, n, 0, 0] for n in counts], mx.uint32) if packed else None

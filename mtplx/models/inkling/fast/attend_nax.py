@@ -102,6 +102,13 @@ def available() -> bool:
     return bool(nax_available())
 
 
+def tree_slot_limit(rows: int) -> int:
+    """Opt in to extra slots only within the existing 32-row scratch envelope."""
+    if 2 <= rows <= 6 and os.environ.get(ENV_SWITCH, "").strip().lower() == "force":
+        return min(8, 32 // rows)
+    return MAX_SLOTS
+
+
 def window_n_splits(valid_count: int) -> int:
     """Fixed-band NAX split-K schedule for sliding-window attention (1 for <=256, 8 for >256)."""
     return 1 if int(valid_count) <= 256 else 8
@@ -1341,10 +1348,10 @@ def attend_nax_multi_slot(
     log_floor: float = _DEFAULT_LOG_FLOOR,
     log_alpha: float = _DEFAULT_LOG_ALPHA,
 ) -> mx.array:
-    """Multi-slot (``grid.z = B``, up to 4 concurrent slots) Metal 4.0 NAX attention.
+    """Multi-slot (``grid.z = B``) Metal 4.0 NAX attention.
 
     Args:
-        q: ``(B, W, QH, 128)`` queries (``1 <= B <= 4``, ``1 <= W <= 16``).
+        q: ``(B, W, QH, 128)`` queries (up to four slots, or eight for forced small trees).
         kc, vc: ``(B, KH, CAP, 128)`` committed KV rings/banks.
         kr, vr: ``(B, KH, W, 128)`` own/tree KV rows.
         sink: ``(B, W, QH)`` per-head sink logits.
@@ -1354,8 +1361,9 @@ def attend_nax_multi_slot(
         depths_mx: optional ``(B, W)`` ``int32`` node depths when ``tree=True``.
     """
     bsz = int(q.shape[0])
-    if not (1 <= bsz <= MAX_SLOTS):
-        raise ValueError(f"attend_nax_multi_slot supports 1..{MAX_SLOTS} slots, got B={bsz}")
+    limit = tree_slot_limit(q.shape[1]) if tree and bsz > MAX_SLOTS else MAX_SLOTS
+    if not (1 <= bsz <= limit):
+        raise ValueError(f"attend_nax_multi_slot supports 1..{limit} slots, got B={bsz}")
     if params_mx.ndim != 2 or int(params_mx.shape[0]) != bsz or int(params_mx.shape[1]) < 4:
         raise ValueError(f"params_mx must have shape (B, >=4), got {tuple(params_mx.shape)}")
     if bank_start_mx is not None:

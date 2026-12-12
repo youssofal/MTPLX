@@ -1825,12 +1825,15 @@ def _batch_tree_rel_attend_kernel(single_pass: bool):
     )
 
 
-def _attend_nax_multi_slot_ready(batch_size: int, *, gpu: bool) -> bool:
-    """Whether W8-2's ``attend_nax.attend_nax_multi_slot`` is present and available."""
+def _attend_nax_multi_slot_ready(batch_size: int, rows: int, *, gpu: bool) -> bool:
+    """Check the same slot/row envelope before packing, profiling and dispatch."""
     return bool(
         gpu
-        and 1 <= int(batch_size) <= 4
         and _attend_nax is not None
+        and (1 <= batch_size <= 4 or (
+            batch_size > 4 and hasattr(_attend_nax, "tree_slot_limit")
+            and batch_size <= _attend_nax.tree_slot_limit(rows)
+        ))
         and hasattr(_attend_nax, "attend_nax_multi_slot")
         and callable(getattr(_attend_nax, "available", None))
         and _attend_nax.available()
@@ -1859,9 +1862,9 @@ def _try_attend_nax_multi_slot(
     gpu: bool,
     nax_params: mx.array | None = None,
 ) -> mx.array | None:
-    """Try W8-2 multi-slot NAX tree attention when available for ``B <= 4``."""
+    """Try multi-slot NAX tree attention when available for this shape."""
     B = int(q.shape[0])
-    if not _attend_nax_multi_slot_ready(B, gpu=gpu):
+    if not _attend_nax_multi_slot_ready(B, q.shape[1], gpu=gpu):
         return None
     elig = getattr(_attend_nax, "eligible", None)
     if callable(elig) and not elig(
@@ -1875,7 +1878,7 @@ def _try_attend_nax_multi_slot(
         profiles=prof,
         min_rows=2,
         max_rows=16,
-        max_slots=4,
+        max_slots=8,
     ):
         return None
     win = int(window)
@@ -1946,7 +1949,7 @@ def batch_tree_rel_attend(
     """Zero-copy batched tree relative attention + sink + inline ``sigmoid(gate)``.
 
     Dispatches ``attend_nax.attend_nax_multi_slot(..., tree=True)`` when available
-    for ``B <= 4`` (computing relative bias on-the-fly from ``rel + rel_basis`` when supplied),
+    for supported tree shapes (computing relative bias from ``rel + rel_basis`` when supplied),
     otherwise runs the compiled-Metal single-pass / split-K batched tree kernel on GPU
     or exact per-slot ``tree_relative_bias`` attention on CPU.
     """
@@ -6542,7 +6545,7 @@ def _batch_tree_verify_flat_forward(
             sink_bxw = sink_lin.reshape(B, W, -1)
             gate_bxw = gate_lin.reshape(B, W, -1)
 
-        # Stage B1+B2: When Metal 4.0 NAX multi-slot is active (B <= 4), pass rel_bxw +
+        # Stage B1+B2: When Metal 4.0 NAX multi-slot is active, pass rel_bxw +
         # cached transposed rel_basis_t directly to skip all 48 profile matmuls per round!
         rb_nax = getattr(layer, "_rel_basis_t", None)
         if (
@@ -6553,7 +6556,7 @@ def _batch_tree_verify_flat_forward(
             rb_nax = mx.contiguous(layer.rel_basis.astype(rel_bxw.dtype).T)
             object.__setattr__(layer, "_rel_basis_t", rb_nax)
         use_nax_onfly = (
-            _attend_nax_multi_slot_ready(B, gpu=gpu)
+            _attend_nax_multi_slot_ready(B, W, gpu=gpu)
             and callable(getattr(_attend_nax, "eligible", None))
             and _attend_nax.eligible(
                 q_heads_bxw,
@@ -6565,7 +6568,7 @@ def _batch_tree_verify_flat_forward(
                 rel_basis=rb_nax,
                 min_rows=2,
                 max_rows=16,
-                max_slots=4,
+                max_slots=8,
             )
         )
         if use_nax_onfly:
@@ -6709,7 +6712,9 @@ def batch_tree_verify_step(
     gpu = _metal_gpu_active() if use_metal is None else bool(use_metal)
     prepared = prepare_batch_tree_verify_inputs(
         model, trees, batch_cache, capture_ids=capture_ids,
-        pack_nax=_attend_nax_multi_slot_ready(len(trees), gpu=gpu),
+        pack_nax=_attend_nax_multi_slot_ready(
+            len(trees), max((t.width for t in trees), default=0), gpu=gpu,
+        ),
     )
     B = prepared.batch_size
     W = prepared.total_width
