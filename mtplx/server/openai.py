@@ -35354,6 +35354,13 @@ class _Qwen4BatchedExecutionDriver:
     at prefill end, and ``SessionBank`` multi-turn prefix cache restore/commit.
     """
 
+    @dataclass
+    class _RetryCost:
+        bank: Any
+        checkpoint_bytes: int
+        entry_bytes: int
+        shared_bytes: int = 0
+
     def __init__(self, state: Any, model: Any, lm: Any) -> None:
         from mtplx.batching.mtp_group_planner import MtpGroupPlanner
 
@@ -35363,6 +35370,7 @@ class _Qwen4BatchedExecutionDriver:
         self._materialize_module_constants(model)
         self._lock = threading.RLock()
         self._live_slots: dict[int, Any] = {}
+        self._pending_retries: dict[int, _Qwen4BatchedExecutionDriver._RetryCost] = {}
         self._slot_single_caches: dict[int, list[Any]] = {}
         self._slot_single_mtp_caches: dict[int, list[Any]] = {}
         self._slot_mtp_position_bases: dict[int, int] = {}
@@ -35397,6 +35405,12 @@ class _Qwen4BatchedExecutionDriver:
         )
         held = sum(int(getattr(entry, "nbytes", 0)) for bank in banks if bank for entry in bank)
         need = max(0, peak_bytes - held) + checkpoint_bytes
+        # MLX already counts private copies. Only the matrix views still
+        # shared with a prefilled slot need extra space on its first decode.
+        need += sum(
+            cost.shared_bytes for sid, cost in self._pending_retries.items()
+            if not self._live_slots[sid].decode_rounds_run
+        )
         limit = int(state.metal_memory_caps["memory_limit_bytes"])
         line = int(limit * _PREFILL_ADMISSION_PRESSURE_FRACTION)
 
@@ -35588,25 +35602,29 @@ class _Qwen4BatchedExecutionDriver:
             "policy_fingerprint": gen_kw.get("session_policy_fingerprint"),
         }
 
-    def _retry_fits(self, slot: Any, bank: Any, size: int) -> bool:
+    def _retry_cost(self, slot: Any, bank: Any, size: int) -> _RetryCost | None:
         from mtplx.session_bank import _live_cache_nbytes
 
         budget = bank.checkpoint_budget_bytes
         if budget is not None and size > budget:
-            return False
+            return None
         # The final entry also has to hold the target and the shifted draft.
         held = _live_cache_nbytes(self._slot_single_caches[slot.slot_id])
         held += _live_cache_nbytes(self._slot_single_mtp_caches[slot.slot_id])
-        if held + size > min(bank.per_session_max_bytes, bank.effective_max_bytes() - bank.total_nbytes):
-            return False
+        pending = self._pending_retries.values()
+        room = bank.effective_max_bytes() - bank.total_nbytes
+        room -= sum(cost.entry_bytes for cost in pending if cost.bank is bank)
+        if held + size > min(bank.per_session_max_bytes, room):
+            return None
         scheduler = getattr(getattr(self.state, "v3_scheduler", None), "scheduler", None)
         remaining = scheduler.remaining_budget_bytes() if scheduler is not None else None
-        if remaining is not None and size > remaining:
-            return False
-        if not (getattr(self.state, "metal_memory_caps", None) or {}).get("memory_limit_bytes"):
-            return True
-        peak = scheduler.config.total_kv_budget_bytes - remaining if remaining is not None else 0
-        return self.growth_fits(peak, slot, checkpoint_bytes=size)
+        if remaining is not None and size + sum(cost.checkpoint_bytes for cost in pending) > remaining:
+            return None
+        if (getattr(self.state, "metal_memory_caps", None) or {}).get("memory_limit_bytes"):
+            peak = scheduler.config.total_kv_budget_bytes - remaining if remaining is not None else 0
+            if not self.growth_fits(peak, slot, checkpoint_bytes=size):
+                return None
+        return self._RetryCost(bank, size, held + size)
 
     def _restore_prompt_retry(
         self, st: Any, keys: Sequence[int], bank: Any, *, session_id: str, **identity: Any,
@@ -35717,6 +35735,7 @@ class _Qwen4BatchedExecutionDriver:
                 removed = True
             if self._slot_single_mtp_caches.pop(sid, None) is not None:
                 removed = True
+            self._pending_retries.pop(sid, None)
             self._slot_mtp_position_bases.pop(sid, None)
             if self._active_cache is not None and sid in self._active_slot_ids:
                 removed = True
@@ -36241,6 +36260,7 @@ class _Qwen4BatchedExecutionDriver:
             slot_state.extra.get("keep_short_prompt") and commit_prompt_boundary
             and pw is not None and first_emitted
             and self._mtp_cache_aligned_with_trunk(cache, mtp_cache, committed_len=slot.prompt_len)
+            and self._cache_offset(mtp_cache) == int(slot.prompt_len) - 1
         ):
             from mtplx.cache_state import snapshot_untrimmable_cache_lazy
             from mtplx.checkpoint_anchors import record_nbytes
@@ -36250,19 +36270,22 @@ class _Qwen4BatchedExecutionDriver:
             # views of those whole matrices, but detach slices of prefill buffers.
             anchor = snapshot_untrimmable_cache_lazy(cache)
             size = record_nbytes((slot.prompt_len, anchor, pw)) + logits_contig.nbytes
-            if self._retry_fits(slot, bank, size):
+            if cost := self._retry_cost(slot, bank, size):
                 for row in anchor.states:
                     for i, leaf in enumerate(row or ()):
                         if leaf is None:
                             continue
                         if leaf.ndim < 4:
                             row[i] = private_copy(leaf)
+                        else:
+                            cost.shared_bytes += leaf.nbytes
                         extra_leaves.append(row[i])
                 seed = private_copy(logits_contig.reshape(1, -1))
                 hidden = private_copy(pw)
                 extra_leaves.extend((seed, hidden))
                 slot_state.extra["prompt_gdn_boundaries"] = ((slot.prompt_len, anchor, hidden),)
                 slot_state.extra["prompt_boundary_logits"] = seed
+                self._pending_retries[slot.slot_id] = cost
         self._materialize_cache_leaves(cache, mtp_cache, extra_leaves)
 
         if finished and logits_contig is not None:
@@ -37621,6 +37644,7 @@ class _Qwen4BatchedExecutionDriver:
                     except Exception:
                         pass
             self._live_slots.pop(sid, None)
+            self._pending_retries.pop(sid, None)
             self._slot_mtp_position_bases.pop(sid, None)
             slot_state.extra.clear()
             if not self._live_slots and not self._active_slot_ids:
