@@ -124,6 +124,15 @@ struct Step {
   std::vector<mx::array> outputs;
 };
 
+inline bool same_view(const mx::array& a, const mx::array& b) {
+  if (a.buffer().ptr() != b.buffer().ptr() || a.offset() != b.offset() ||
+      a.dtype() != b.dtype() || a.shape() != b.shape()) return false;
+  // As in the executor, a survivor's singleton strides address no elements.
+  for (size_t d = 0; d < a.ndim(); ++d)
+    if (a.shape(d) > 1 && a.strides(d) != b.strides(d)) return false;
+  return true;
+}
+
 // One indivisible scheduler step. The executor checks actual layout, alias,
 // ownership, queue and buffer bounds at BOTH launches, including relocated
 // draft banks. Only an unsubmitted verifier can resume at the SSD boundary.
@@ -151,9 +160,7 @@ Step replay(Executor& engine, Tape& draft, Tape& verify, RunOptions first, RunOp
     const int i = draft.outputs[j].alias_input;
     // A returned view would make its source look shared. Drop that view
     // only for exact aliases and keep passing the original sole owner.
-    if (i >= 3 && out.buffer().ptr() == inputs[i]->buffer().ptr() &&
-        out.offset() == inputs[i]->offset() && out.dtype() == inputs[i]->dtype() &&
-        out.shape() == inputs[i]->shape() && out.strides() == inputs[i]->strides()) {
+    if (i >= 3 && same_view(out, *inputs[i])) {
       args.push_back(inputs[i]);
       auto release = std::move(out);
     } else {
