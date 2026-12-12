@@ -34658,13 +34658,18 @@ class _Qwen4ConcurrencyGate:
         if int(getattr(adapter, "max_lanes", 1) or 1) <= 1:
             return False
         obs = kwargs.get("request_observability") or {}
+        splice = kwargs.get("vision_splice")
+        if splice is not None:
+            from mtplx.vision.splice import VisionSplice
+
+            if not isinstance(splice, VisionSplice) or splice.deepstack or splice.dense_mrope is not None:
+                return False
         if (
             bool(obs.get("warmup"))
             or bool(kwargs.get("background_request"))
             or kwargs.get("constraint_spec") is not None
             or kwargs.get("client_controls")
             or kwargs.get("first_token_logprobs_top_k") is not None
-            or kwargs.get("vision_splice") is not None
             or kwargs.get("thinking_guard") is not None
             or _request_has_active_thinking_budget(state, obs)
         ):
@@ -35906,6 +35911,9 @@ class _Qwen4BatchedExecutionDriver:
 
         stop_ids = self._resolve_stop_ids(slot)
         slot_state.extra["stop_token_ids"] = stop_ids
+        vision = slot_state.extra.get("vision")
+        if vision is not None:
+            vision.finish(slot)
         tok0 = int(self._sample_from_row(logits_row, slot, slot_state))
         slot_state.extra["pending_token"] = tok0
         slot_state.extra["pending_token_emitted"] = True
@@ -35986,7 +35994,7 @@ class _Qwen4BatchedExecutionDriver:
             self._commit_slot_cache_to_bank(
                 bank=bank,
                 identity=slot_state.extra.get("session_bank_identity") or {},
-                token_ids=slot.prompt_ids,
+                token_ids=vision.keys if vision is not None else slot.prompt_ids,
                 cache=cache,
                 mtp_cache=mtp_cache,
                 logits=logits_contig,
@@ -36015,6 +36023,8 @@ class _Qwen4BatchedExecutionDriver:
 
         del context
         sid = int(slot.slot_id)
+        vision = slot_state.extra.get("vision")
+        first_prefill = not slot_state.extra.get("_session_restore_attempted")
         # A zero count distinguishes a target-only Qwen4 turn from other V3 drivers.
         slot.metadata.setdefault("qwen4_drafted_tokens", 0)
         if "_mtp_window_tokens" not in slot_state.extra:
@@ -36032,14 +36042,21 @@ class _Qwen4BatchedExecutionDriver:
             if (
                 cache is None
                 and int(slot.prompt_tokens_done) == 0
-                and not slot_state.extra.get("_session_restore_attempted")
+                and first_prefill
             ):
                 slot_state.extra["_session_restore_attempted"] = True
                 bank = self._resolve_session_bank(slot)
+                gen_kw = slot.metadata.get("generation_kwargs") or {}
+                if gen_kw.get("vision_splice") is not None:
+                    from mtplx.batching.qwen4_vision import VisionPrompt
+
+                    vision = VisionPrompt(slot, gen_kw["vision_splice"])
+                    slot_state.extra["vision"] = vision
+                    if vision.keys is None:
+                        bank = None
                 slot_state.extra["session_bank"] = bank
                 identity = self._session_bank_identity(slot)
                 slot_state.extra["session_bank_identity"] = identity
-                gen_kw = slot.metadata.get("generation_kwargs") or {}
                 slot_state.extra["commit_prompt_prefix"] = bool(
                     gen_kw.get("commit_prompt_prefix_to_bank", True)
                 )
@@ -36059,7 +36076,7 @@ class _Qwen4BatchedExecutionDriver:
                     try:
                         restored = bank.restore(
                             runtime,
-                            list(slot.prompt_ids),
+                            vision.keys if vision is not None else list(slot.prompt_ids),
                             mode="clone",
                             session_id=identity["session_id"],
                             hidden_variant=identity["hidden_variant"],
@@ -36071,6 +36088,9 @@ class _Qwen4BatchedExecutionDriver:
                             mtp_cache_factory=(
                                 self.model.make_mtp_cache if self._has_mtp() else None
                             ),
+                            # A block-drafted turn banks the complete target
+                            # without a committed multi-token head history.
+                            require_mtp_history=False,
                         )
                     except Exception:
                         restored = None
@@ -36189,12 +36209,20 @@ class _Qwen4BatchedExecutionDriver:
                                                 sid, mtp_cache, restored_base
                                             )
                                         slot_state.extra["_mtp_window_start_tok"] = 1
+                                elif not exact_full:
+                                    # Seed the head with the new suffix. The first
+                                    # new target row supplies the missing hidden
+                                    # state. Never claim the earlier draft rows.
+                                    start_tok = max(prefix_len + 1, int(slot.prompt_len) - _win_tokens if _win_tokens else 1)
+                                    mtp_cache = self.model.make_mtp_cache()
+                                    self._slot_single_mtp_caches[sid] = mtp_cache
+                                    slot_state.extra["_mtp_window_start_tok"] = start_tok
+                                    self._set_slot_mtp_position_base(sid, mtp_cache, start_tok - 1)
+                                    slot.metadata["v3_mtp_history_start"] = start_tok
                                 else:
-                                    # Trunk KV prefix hit without MTP history: keep the KV hit
-                                    # and disable MTP on this slot cleanly.
-                                    mtp_cache = None
-                                    self._slot_single_mtp_caches.pop(sid, None)
-                                    self._slot_mtp_position_bases.pop(sid, None)
+                                    # Exact hit without a widened row. The first
+                                    # pending token must pass the target once.
+                                    slot_state.extra["seed_mtp_at"] = prefix_len
                             slot.prefix_restored_tokens = prefix_len
                             slot.prefix_matched_tokens = prefix_len
                             slot.prompt_tokens_done = prefix_len
@@ -36226,6 +36254,8 @@ class _Qwen4BatchedExecutionDriver:
                 if self._has_mtp():
                     mtp_cache = self.model.make_mtp_cache()
                     self._slot_single_mtp_caches[sid] = mtp_cache
+        if vision is not None and first_prefill:
+            vision.bind(slot, cache)
 
         if restored_exact_payload is not None:
             r_logits, r_hidden, r_cache, r_mtp = restored_exact_payload
@@ -36268,8 +36298,12 @@ class _Qwen4BatchedExecutionDriver:
             )
 
         x = mx.array([chunk], dtype=mx.int32)
-        with attention_phase("prefill"):
-            logits = self.model(x, cache=cache)
+        with attention_phase("prefill"), (vision.scope() if vision is not None else nullcontext()):
+            embedded = vision.embeddings(self.lm.model.embed_tokens, x, chunk) if vision is not None else None
+            if embedded is None:
+                logits = self.model(x, cache=cache)
+            else:
+                logits = self.model(x, cache=cache, input_embeddings=embedded)
             widened = getattr(self.lm.model, "_last_widened", None)
             if mtp_cache is not None and widened is not None:
                 _win_start_tok = int(slot_state.extra.get("_mtp_window_start_tok", 1) or 1)
@@ -36309,7 +36343,10 @@ class _Qwen4BatchedExecutionDriver:
                         cur_base = self._slot_mtp_position_bases.get(sid, 0)
                         if cur_base > 0:
                             self._tag_mtp_position_base(mtp_cache, cur_base)
-                        tok_emb = self.lm.model.embed_tokens(tok_seq)
+                        tok_emb = (
+                            self.lm.model.embed_tokens(tok_seq)
+                            if embedded is None else embedded[:, tok_abs_start - start:, :]
+                        )
                         self.lm.mtp.fuse_and_run_history(w_seq, tok_emb, mtp_cache)
                     slot_state.extra["_prefill_prev_widened"] = mx.contiguous(
                         widened[:, -1:, :]
@@ -36362,7 +36399,7 @@ class _Qwen4BatchedExecutionDriver:
             self._commit_slot_cache_to_bank(
                 bank=slot_state.extra.get("session_bank"),
                 identity=slot_state.extra.get("session_bank_identity") or {},
-                token_ids=slot.prompt_ids[:end],
+                token_ids=(vision.keys if vision is not None else slot.prompt_ids)[:end],
                 cache=cache,
                 mtp_cache=mtp_cache,
                 logits=leader_logits,
@@ -36397,6 +36434,14 @@ class _Qwen4BatchedExecutionDriver:
             slot_mtp,
             position_base=self._slot_mtp_position_bases.get(sid),
         )
+
+    def _seed_mtp_after_exact_restore(self, st: Any, slot: Any) -> None:
+        base = st.extra.pop("seed_mtp_at")
+        sid = int(st.slot_id)
+        cache = self.model.make_mtp_cache()
+        self._slot_single_mtp_caches[sid] = cache
+        self._set_slot_mtp_position_base(sid, cache, base)
+        slot.metadata["v3_mtp_history_start"] = base + 1
 
     def _slot_mtp_eligible_depth_locked(
         self,
@@ -36601,7 +36646,9 @@ class _Qwen4BatchedExecutionDriver:
         x = mx.array([[prev_tok]], dtype=mx.int32)
         prev_widened = st.extra.get("pending_widened")
         with attention_phase("decode"):
-            logits = self.model(x, cache=single_cache)
+            vision = st.extra.get("vision")
+            with vision.scope() if vision is not None else nullcontext():
+                logits = self.model(x, cache=single_cache)
             widened = getattr(self.lm.model, "_last_widened", None)
             slot_mtp = self._slot_single_mtp_caches.get(sid)
             if slot_mtp is not None:
@@ -36611,6 +36658,8 @@ class _Qwen4BatchedExecutionDriver:
                 else:
                     self._slot_single_mtp_caches.pop(sid, None)
         nxt = int(self._sample_from_row(logits[0, 0, :], slot, st))
+        if "seed_mtp_at" in st.extra and widened is not None:
+            self._seed_mtp_after_exact_restore(st, slot)
         committed = st.extra.get("committed_tokens")
         if isinstance(committed, list):
             committed.append(prev_tok)
@@ -37077,6 +37126,8 @@ class _Qwen4BatchedExecutionDriver:
                 st.extra["pending_token_emitted"] = True
                 if widened is not None:
                     st.extra["pending_widened"] = mx.contiguous(widened[b : b + 1, -1:, :])
+                    if "seed_mtp_at" in st.extra:
+                        self._seed_mtp_after_exact_restore(st, slot)
                 if done_now and st.extra.get("session_bank") is not None:
                     st.extra["last_logits"] = mx.contiguous(logits[b : b + 1, -1:, :])
                 results.append(
@@ -37143,6 +37194,7 @@ class _Qwen4BatchedExecutionDriver:
                     self._active_slot_ids = ()
 
             slot_ref = slot_state.extra.pop("slot_ref", None)
+            vision = slot_state.extra.pop("vision", None)
             bank = slot_state.extra.pop("session_bank", None)
             identity = slot_state.extra.pop("session_bank_identity", None) or {}
             committed_tokens = list(slot_state.extra.pop("committed_tokens", None) or [])
@@ -37196,7 +37248,8 @@ class _Qwen4BatchedExecutionDriver:
                             slot_mtp_cache = None
                         tail_x = mx.array([missing_tail], dtype=mx.int32)
                         with attention_phase("decode"):
-                            tail_logits = self.model(tail_x, cache=slot_cache)
+                            with vision.scope() if vision is not None else nullcontext():
+                                tail_logits = self.model(tail_x, cache=slot_cache)
                             tail_widened = getattr(self.lm.model, "_last_widened", None)
                             if slot_mtp_cache is not None:
                                 if self._has_mtp() and last_hidden is not None:
@@ -37232,6 +37285,8 @@ class _Qwen4BatchedExecutionDriver:
                     slot_mtp_cache = None
 
                 if commit_ok and bank is not None and committed_tokens:
+                    if vision is not None:
+                        committed_tokens[:len(vision.keys)] = vision.keys
                     entry = self._commit_slot_cache_to_bank(
                         bank=bank,
                         identity=identity,
@@ -46808,13 +46863,15 @@ def _v3_request_priority_for_kwargs(kwargs: Mapping[str, Any]) -> Any:
 def _v3_media_fingerprints_for_request(
     kwargs: Mapping[str, Any],
     request_observability: Mapping[str, Any],
+    *,
+    text_only_prefix: bool = False,
 ) -> tuple[str, ...]:
     fps: list[str] = []
     anchor = request_observability.get("prefix_anchor_key")
     if anchor:
         fps.append(f"anchor:{anchor}")
     vision_splice = kwargs.get("vision_splice")
-    if vision_splice is not None:
+    if vision_splice is not None and not text_only_prefix:
         for attr in ("image_digests", "digests", "media_fingerprints"):
             vals = getattr(vision_splice, attr, None)
             if vals:
@@ -46911,6 +46968,18 @@ def _run_v3_scheduler_generation_dispatched(
         energy_start_j=energy_start_j,
     )
 
+    shared_prefix = _v3_shared_prefix_tokens_for_request(adapter, prompt_ids, request_observability)
+    splice = kwargs.get("vision_splice")
+    text_only_prefix = False
+    if splice is not None and shared_prefix:
+        # A system prefix can be common to text and vision rows. A client
+        # hint inside an image may never publish a partial image checkpoint.
+        pad = int(splice.image_pad_token_id)
+        if prompt_ids[shared_prefix] == pad:
+            while shared_prefix and prompt_ids[shared_prefix - 1] == pad:
+                shared_prefix -= 1
+        text_only_prefix = pad not in prompt_ids[:shared_prefix]
+
     spec = V3RequestSpec(
         request_id=req_id,
         prompt_ids=tuple(int(t) for t in prompt_ids),
@@ -46922,11 +46991,9 @@ def _run_v3_scheduler_generation_dispatched(
         has_grammar=kwargs.get("constraint_spec") is not None,
         has_image_history=kwargs.get("vision_splice") is not None,
         media_fingerprints=_v3_media_fingerprints_for_request(
-            kwargs, request_observability
+            kwargs, request_observability, text_only_prefix=text_only_prefix
         ),
-        shared_prefix_tokens=_v3_shared_prefix_tokens_for_request(
-            adapter, prompt_ids, request_observability
-        ),
+        shared_prefix_tokens=shared_prefix,
         cancel_event=cancel_event,
         metadata={
             "token_callback": kwargs.get("token_callback"),
@@ -47121,6 +47188,15 @@ def _run_v3_scheduler_generation_dispatched(
         "v3_decode_rounds": int(getattr(slot, "decode_rounds_run", 0) or 0),
         "v3_prefill_chunks": int(getattr(slot, "prefill_chunks_run", 0) or 0),
     }
+    if "qwen4_mtp_receipt" in slot.metadata:
+        from mtplx.batching.qwen4_mtp import request_stats
+
+        v3_slot_stats.update(request_stats(slot))
+    if "v3_vision_rows" in slot.metadata:
+        v3_slot_stats["v3_vision_rows"] = slot.metadata["v3_vision_rows"]
+        v3_slot_stats["v3_rope_delta"] = slot.rope_delta
+    if "v3_mtp_history_start" in slot.metadata:
+        v3_slot_stats["v3_mtp_history_start"] = slot.metadata["v3_mtp_history_start"]
 
     monolithic_generated = slot.metadata.get("generated")
     if isinstance(monolithic_generated, dict):

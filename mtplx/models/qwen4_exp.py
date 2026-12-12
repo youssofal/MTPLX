@@ -6974,6 +6974,17 @@ class BatchedQSACache:
         self.raw_keys: Optional[mx.array] = None  # [B, cap, D_idx]
         self.pooled: Optional[mx.array] = None  # [B, cap_blocks, D_idx]
         self.indexer_budget: int = 0
+        self.rope_delta: Optional[mx.array] = None
+        self._vision_rows = None
+
+    def _bind_vision_rows(self, rows) -> None:
+        # Prompt tables are immutable. Keep only references across joins,
+        # permutations and extraction. Never shift logical cache offsets.
+        if any(row is not None for row in rows):
+            self._vision_rows = rows
+            self.rope_delta = mx.array(
+                [0 if row is None else row[1] for row in rows], dtype=mx.int32
+            )
 
     @property
     def offset(self) -> int:
@@ -7100,6 +7111,7 @@ class BatchedQSACache:
             raise ValueError("from_single_caches requires at least one QSACache")
         ratio = int(caches[0].ratio)
         batch = cls(len(caches), compress_ratio=ratio)
+        batch._bind_vision_rows([getattr(c, "_mtplx_vision_rope", None) for c in caches])
         batch.offsets = [int(c.offset) for c in caches]
         batch.pooled_lens = [min(int(c.pooled_len), int(c.offset) // ratio) for c in caches]
         batch.indexer_budget = max(int(getattr(c, "indexer_budget", 0)) for c in caches)
@@ -7185,6 +7197,8 @@ class BatchedQSACache:
         if not (0 <= idx < self.batch_size):
             raise IndexError(f"slot_idx {idx} out of range [0, {self.batch_size})")
         out = QSACache(compress_ratio=self.ratio)
+        if self._vision_rows is not None:
+            out._mtplx_vision_rope = self._vision_rows[idx]
         off = self.offsets[idx]
         nb = min(self.pooled_lens[idx], off // self.ratio)
         if self.keys is not None and off > 0:
@@ -7207,6 +7221,8 @@ class BatchedQSACache:
         if not keep:
             raise ValueError("keep_indices must be non-empty")
         out = BatchedQSACache(len(keep), compress_ratio=self.ratio)
+        if self._vision_rows is not None:
+            out._bind_vision_rows([self._vision_rows[i] for i in keep])
         out.offsets = [self.offsets[i] for i in keep]
         out.pooled_lens = [self.pooled_lens[i] for i in keep]
         out.indexer_budget = self.indexer_budget
@@ -9442,17 +9458,35 @@ class QSAIndexer(nn.Module):
             raw_blocks = cache.raw_keys[b_idx_3d, tok_ids, :]  # [B, max_delta, ratio, D]
             pooled_new = raw_blocks.astype(mx.float32).mean(axis=2).astype(raw_blocks.dtype)
             pooled_new = self.k_layernorm(pooled_new)
-            pooled_new = _apply_partial_rope_batched(
+            starts = blk_ids * ratio
+            shifted = cache.rope_delta is not None and self._mrope_axes is not None and vision_qsa_enabled()
+            if shifted:
+                starts = starts + cache.rope_delta[:, None]
+            rotated = _apply_partial_rope_batched(
                 pooled_new,
-                blk_ids * ratio,
+                starts,
                 self._inv_freq,
                 self._rope_attention_scaling,
             )
+            # The first block completed by decode may START inside an image.
+            # That one key uses the exact three prompt coordinates even after
+            # rollback. All subsequent blocks use the scalar per-row delta.
+            if shifted:
+                for b, row in enumerate(cache._vision_rows):
+                    start = old_nbs[b] * ratio
+                    if not deltas[b] or row is None or start >= _vision_rope_table_len(row):
+                        continue
+                    cos, sin = _mrope_cos_sin(row[0][:, start:start+1], self._inv_freq, self._mrope_axes)
+                    rotated[b, :1] = _apply_partial_rope(
+                        pooled_new[b, :1, None, :],
+                        _yarn_amplitude(cos, self._rope_attention_scaling),
+                        _yarn_amplitude(sin, self._rope_attention_scaling),
+                    )[:, 0, :]
             cache._ensure_pooled_capacity(max_new_nb, pooled_new)
             b_idx_2d = mx.arange(B, dtype=mx.int32)[:, None]
             existing = cache.pooled[b_idx_2d, blk_ids, :]
             cache.pooled[b_idx_2d, blk_ids, :] = mx.where(
-                blk_valid[:, :, None], pooled_new, existing
+                blk_valid[:, :, None], rotated, existing
             )
         cache.pooled_lens = new_nbs
         return cache.pooled[:, :max_new_nb, :]
@@ -9467,10 +9501,14 @@ class QSAIndexer(nn.Module):
 
         B, S, _ = hidden.shape
         cache.indexer_budget = self.block_topk * self.ratio
-        pos_starts = list(cache.offsets)
-        pos_arr = mx.array(pos_starts, dtype=mx.int32)  # [B]
-        end_offsets = [p + int(S) for p in pos_starts]
-        max_nb = max(end_offsets) // self.ratio
+        pos_arr = getattr(cache, "compiled_offsets", None)
+        if pos_arr is None:
+            pos_arr = mx.array(cache.offsets, dtype=mx.int32)
+            end_offsets = [p + int(S) for p in cache.offsets]
+            max_nb = max(end_offsets) // self.ratio
+        else:
+            end_offsets = None
+            max_nb = cache.compiled_blocks
 
         qk = self.index_qk_proj(hidden) if qk_rows is None else qk_rows
         q, k = mx.split(qk, [self.n_heads * self.head_dim], axis=-1)
@@ -9478,7 +9516,10 @@ class QSAIndexer(nn.Module):
         k = k.reshape(B, S, self.head_dim)
 
         cache.write_raw_batched(k)
-        pooled = self._extend_pooled_batched(cache, end_offsets)
+        pooled = (
+            cache.compiled_pool(self, int(S)) if end_offsets is None
+            else self._extend_pooled_batched(cache, end_offsets)
+        )
         if _QSA_HISTORY_ONLY.get():
             return None
         if max_nb <= self.block_topk or pooled is None:
@@ -9486,8 +9527,11 @@ class QSAIndexer(nn.Module):
 
         q = self.q_layernorm(q)
         positions = pos_arr[:, None] + mx.arange(S, dtype=mx.int32)[None, :]
+        rope_positions = positions
+        if cache.rope_delta is not None and self._mrope_axes is not None and vision_qsa_enabled():
+            rope_positions = positions + cache.rope_delta[:, None]
         q = _apply_partial_rope_batched(
-            q, positions, self._inv_freq, self._rope_attention_scaling
+            q, rope_positions, self._inv_freq, self._rope_attention_scaling
         )
 
         from mtplx.kernels import qsa_verify_select
@@ -9879,10 +9923,17 @@ class Attention(nn.Module):
         """Concurrent ragged-offset batched QSA attention (``B = 1..16``, AR and MTP verify)."""
 
         B, S, _ = x.shape
-        pos_starts = list(cache.offsets)
-        pos_arr = mx.array(pos_starts, dtype=mx.int32)
-        kv_lens = [p + int(S) for p in pos_starts]
-        kv_len_arr = mx.array(kv_lens, dtype=mx.int32)
+        pos_arr = getattr(cache, "compiled_offsets", None)
+        if pos_arr is None:
+            pos_arr = mx.array(cache.offsets, dtype=mx.int32)
+            kv_lens = [p + int(S) for p in cache.offsets]
+            kv_len_arr = mx.array(kv_lens, dtype=mx.int32)
+        else:
+            kv_lens = [int(cache.keys.shape[2])]
+            kv_len_arr = pos_arr + int(S)
+        rope_starts = pos_arr
+        if cache.rope_delta is not None and self._mrope_axes is not None:
+            rope_starts = pos_arr + cache.rope_delta
 
         fused = getattr(self, "qkv_fused", None)
         if fused is not None:
@@ -9931,7 +9982,7 @@ class Attention(nn.Module):
                 self.q_norm.weight,
                 self.k_norm.weight,
                 self._inv_freq,
-                pos_start=pos_arr,
+                pos_start=rope_starts,
                 eps=float(self.q_norm.eps),
                 attention_scaling=float(self._rope_attention_scaling),
                 head_major=True,
@@ -9940,7 +9991,7 @@ class Attention(nn.Module):
         else:
             q = self.q_norm(q)
             k = self.k_norm(k)
-            positions = pos_arr[:, None] + mx.arange(S, dtype=mx.int32)[None, :]
+            positions = rope_starts[:, None] + mx.arange(S, dtype=mx.int32)[None, :]
             q = _apply_partial_rope_batched(
                 q, positions, self._inv_freq, self._rope_attention_scaling
             )
