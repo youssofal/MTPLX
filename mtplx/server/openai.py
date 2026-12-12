@@ -36713,6 +36713,14 @@ class _Qwen4BatchedExecutionDriver:
         microbatch: Any,
         draft_k: int,
     ) -> list[Any]:
+        from mtplx.batching.qwen4_mtp import decode
+
+        completed = decode(self, slot_states, microbatch.slots, draft_k)
+        if completed is not None:
+            return completed
+
+        # CPU, unsupported layouts and missing native builds retain the
+        # reference route. The dispatcher records the reason before returning.
         import mlx.core as mx
         from mtplx.attention_context import attention_phase
         from mtplx.batching.v3_scheduler import V3DecodeStepResult
@@ -36848,7 +36856,7 @@ class _Qwen4BatchedExecutionDriver:
                 eff_n_acc = min(n_acc, len(emitted))
                 accepted_reported = eff_n_acc
             else:
-                eff_n_acc = n_acc
+                eff_n_acc = max(0, len(emitted) - 1)
                 accepted_reported = max(0, len(emitted) - 1)
             keep_b = 1 + eff_n_acc
             keeps.append(keep_b)
@@ -36866,7 +36874,7 @@ class _Qwen4BatchedExecutionDriver:
                     counts[tok] = counts.get(tok, 0) + 1
 
             st.extra["pending_token"] = bonus_tok
-            st.extra["pending_token_emitted"] = True
+            st.extra["pending_token_emitted"] = already_emitted
             st.extra["pending_widened"] = mx.contiguous(
                 widened_all[b : b + 1, keep_b - 1 : keep_b, :]
             )
@@ -36885,12 +36893,13 @@ class _Qwen4BatchedExecutionDriver:
                 )
             )
 
-        self.lm.model.commit_verified_window_batched(
+        if not self.lm.model.commit_verified_window_batched(
             self._active_cache,
             snaps,
             keep_tokens_per_slot=keeps,
             verified_tokens=1 + K,
-        )
+        ):
+            raise RuntimeError("Qwen4 batched MTP could not commit the verified prefix")
         # Reconcile batched MTP cache: draft step 0 wrote valid (w_{L-1}, base_tok);
         # trim steps 1..K-1, then advance by eff_accepts using trunk's exact widened states.
         if K > 1:
@@ -36898,16 +36907,7 @@ class _Qwen4BatchedExecutionDriver:
         max_acc = max(eff_accepts)
         if max_acc > 0:
             w_adv = widened_all[:, :max_acc, :]
-            tok_adv = mx.array(
-                [
-                    [
-                        int(draft_lists[b][j]) if j < eff_accepts[b] else 0
-                        for j in range(max_acc)
-                    ]
-                    for b in range(B)
-                ],
-                dtype=mx.int32,
-            )
+            tok_adv = draft_mat[:, :max_acc]
             tok_emb_adv = self.lm.model.embed_tokens(tok_adv)
             with attention_phase("decode"):
                 self.lm.mtp.fuse_and_run_history(w_adv, tok_emb_adv, self._active_mtp_cache)
