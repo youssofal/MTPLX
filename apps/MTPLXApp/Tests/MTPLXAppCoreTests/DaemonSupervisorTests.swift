@@ -502,10 +502,11 @@ final class DaemonSupervisorTests: XCTestCase {
             settingsStore: saved,
             supervisor: supervisor
         )
+        let model = store.configuration.model
         store.clearLiveMetricsState(target: .chat)
         XCTAssertEqual(store.settings?.topK, 20)
         store.setDaemonStateForTesting(.starting, launchID: "chat")
-        XCTAssertNil(store.takeLaunchEdits(id: "chat", target: .chat))
+        XCTAssertNil(store.takeLaunchEdits(id: "chat", model: model, target: .chat))
         try await store.updateLiveSettings(MutableSettings(temperature: 0.5))
 
         // Simulate a PID before the app is ready. There is no settings server.
@@ -514,9 +515,9 @@ final class DaemonSupervisorTests: XCTestCase {
         try await store.updateLiveSettings(MutableSettings(temperature: 0))
         XCTAssertEqual(store.settings?.temperature, 0)
         XCTAssertEqual(try saved.load().temperature, 0)
-        XCTAssertNil(store.takeLaunchEdits(id: "older", target: .chat))
-        XCTAssertEqual(store.takeLaunchEdits(id: "chat", target: .chat), MutableSettings(temperature: 0))
-        XCTAssertNil(store.takeLaunchEdits(id: "chat", target: .chat))
+        XCTAssertNil(store.takeLaunchEdits(id: "older", model: model, target: .chat))
+        XCTAssertEqual(store.takeLaunchEdits(id: "chat", model: model, target: .chat), MutableSettings(temperature: 0))
+        XCTAssertNil(store.takeLaunchEdits(id: "chat", model: model, target: .chat))
     }
 
     @MainActor
@@ -524,18 +525,118 @@ final class DaemonSupervisorTests: XCTestCase {
         let saved = isolatedSettingsStore()
         defer { try? FileManager.default.removeItem(at: saved.settingsURL.deletingLastPathComponent()) }
         let store = MTPLXBackendStore(settingsStore: saved)
+        let model = store.configuration.model
         store.setDaemonStateForTesting(.starting, launchID: "agent")
         try await store.updateLiveSettings(MutableSettings(temperature: 0))
         try await store.updateLiveSettings(MutableSettings(managedClientControls: "client"))
         XCTAssertEqual(
-            store.takeLaunchEdits(id: "agent", target: .pi),
+            store.takeLaunchEdits(id: "agent", model: model, target: .pi),
             MutableSettings(managedClientControls: "client")
         )
 
         store.setDaemonStateForTesting(.starting, launchID: "chat")
         try await store.updateLiveSettings(MutableSettings(temperature: 0))
         try store.saveSettings(MTPLXAppConfiguration(model: "other-model"))
-        XCTAssertNil(store.takeLaunchEdits(id: "chat", target: .chat))
+        XCTAssertNil(store.takeLaunchEdits(id: "chat", model: model, target: .chat))
+        try await store.updateLiveSettings(MutableSettings(temperature: 0.8))
+        XCTAssertNil(store.takeLaunchEdits(id: "chat", model: model, target: .chat))
+        XCTAssertEqual(try saved.load().temperature, 0.8)
+    }
+
+    @MainActor
+    private func readyForStartupEdits(_ saved: MTPLXSettingsStore) async throws -> (MTPLXBackendStore, Int) {
+        let health = try adoptedHealth()
+        let supervisor = DaemonSupervisor(initialHealthProbe: { _, _ in health })
+        let store = MTPLXBackendStore(
+            settingsStore: saved,
+            supervisor: supervisor,
+            localFanRestorer: { true },
+            localFanAutoVerifier: { true },
+            beforePostStartRefresh: { await supervisor.stop(graceSeconds: 0) },
+            beforeClientHandoffLaunch: { _ in
+                XCTFail("A cancelled startup must not launch a client")
+                await supervisor.stop(graceSeconds: 0)
+            }
+        )
+        _ = try await supervisor.attachRunningServer(healthBaseURL: URL(string: "http://127.0.0.1:9")!)
+        return (store, supervisor.supervisionSnapshot().lifecycleEpoch)
+    }
+
+    @MainActor
+    func testStartupEditsDrainBeforeReadyDespiteRefreshAndSnapshot() async throws {
+        let saved = isolatedSettingsStore()
+        defer { try? FileManager.default.removeItem(at: saved.settingsURL.deletingLastPathComponent()) }
+        let (store, epoch) = try await readyForStartupEdits(saved)
+        let launch = store.configuration
+        store.setDaemonStateForTesting(.starting, launchID: "chat")
+        try await store.updateLiveSettings(MutableSettings(temperature: 0.5))
+
+        let defaults = """
+        {
+          "ts":1,"model_id":"fixture","profile":{},"context_window":1024,"active_requests":0,"in_flight":[],"recent":[],
+          "rolling":{"window_s":1,"count":0,"history":[],"live_history":[],"sticky_all_time_max":0},
+          "lifetime":{"started_at_s":0,"uptime_s":1,"prompt_tokens_total":0,"completion_tokens_total":0,
+                      "cached_tokens_total":0,"tokens_total":0,"requests_total":0,"cancelled_total":0},
+          "sessions":{"sessions":[],"count":0},"session_bank":{},"mem":{"ok":true},"machine":{},"uptime_s":1,
+          "settings":{"temperature":1}
+        }
+        """
+        let snapshot = try JSONDecoder().decode(DashboardSnapshot.self, from: Data(defaults.utf8))
+        var posts: [MutableSettings] = []
+        var readyAfterPosts: Int?
+        store.onDaemonReady = { target in
+            XCTAssertEqual(target, .chat)
+            readyAfterPosts = posts.count
+        }
+        await store.finishReadyDaemon(
+            target: .chat, configuration: launch, replaceExistingClient: false,
+            launchID: "chat", lifecycleEpoch: epoch
+        ) { _, patch in
+            XCTAssertEqual(store.daemonState, .starting)
+            posts.append(patch)
+            if posts.count == 1 {
+                // Another MainActor turn while the first settings response is outstanding.
+                try await Task { @MainActor in
+                    await store.refresh()
+                    try await store.updateLiveSettings(MutableSettings(temperature: 0))
+                    store.applyMetricsEventForTesting(.snapshot(snapshot))
+                    XCTAssertEqual(store.settings?.temperature, 0)
+                }.value
+            }
+            return patch
+        }
+        XCTAssertEqual(posts, [MutableSettings(temperature: 0.5), MutableSettings(temperature: 0)])
+        XCTAssertEqual(readyAfterPosts, 2)
+        XCTAssertEqual(try saved.load().temperature, 0)
+    }
+
+    @MainActor
+    func testStopDuringRestartEditCannotOpenClientOrReplaySampler() async throws {
+        let saved = isolatedSettingsStore()
+        defer { try? FileManager.default.removeItem(at: saved.settingsURL.deletingLastPathComponent()) }
+        let (store, epoch) = try await readyForStartupEdits(saved)
+        var launch = store.configuration
+        launch.lastLaunchTarget = LaunchTarget.pi.rawValue
+        launch.topK = 27
+        try store.saveSettings(launch)
+        store.setDaemonStateForTesting(.stopping, launchID: "restart")
+        try await store.updateLiveSettings(MutableSettings(temperature: 0, managedClientControls: "client"))
+        store.onDaemonReady = { _ in XCTFail("Stop superseded this restart") }
+        var posted: MutableSettings?
+        await store.finishReadyDaemon(
+            target: .pi, configuration: launch, replaceExistingClient: true,
+            launchID: "restart", lifecycleEpoch: epoch
+        ) { _, patch in
+            posted = patch
+            await store.stopDaemon()
+            return patch
+        }
+        XCTAssertEqual(posted, MutableSettings(managedClientControls: "client"))
+        XCTAssertEqual(store.daemonState, .stopped)
+        let persisted = try saved.load()
+        XCTAssertEqual(persisted.lastLaunchTarget, LaunchTarget.pi.rawValue)
+        XCTAssertEqual(persisted.topK, 27)
+        XCTAssertEqual(persisted.temperature, 0)
     }
 
     func testAdoptedPriorSessionDaemonIsExplicitlyExcludedFromAutomaticRestart() async throws {

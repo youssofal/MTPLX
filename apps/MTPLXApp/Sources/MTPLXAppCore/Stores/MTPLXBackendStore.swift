@@ -1755,15 +1755,17 @@ public final class MTPLXBackendStore: ObservableObject {
                     stream: .system
                 )
             }
+            // A selection saved while the server loads belongs to the next launch.
+            let launchConfiguration = configuration
             let command = try commandBuilder.buildServeCommand(
-                configuration: configuration,
+                configuration: launchConfiguration,
                 target: target,
                 launchID: launchID,
-                hasOptionalDrafter: hasOptionalDrafter(forModel: configuration.model)
+                hasOptionalDrafter: hasOptionalDrafter(forModel: launchConfiguration.model)
             )
             await recordLaunchScheduling(
                 command: command,
-                configuration: configuration,
+                configuration: launchConfiguration,
                 target: target,
                 launchID: launchID
             )
@@ -1859,7 +1861,7 @@ public final class MTPLXBackendStore: ObservableObject {
             let lifecycleEpoch = supervisor.supervisionSnapshot().lifecycleEpoch
             await finishReadyDaemon(
                 target: target,
-                configuration: configuration,
+                configuration: launchConfiguration,
                 replaceExistingClient: true,
                 launchID: launchID,
                 lifecycleEpoch: lifecycleEpoch
@@ -3813,14 +3815,16 @@ public final class MTPLXBackendStore: ObservableObject {
         adoptDaemonSettings(try await apiClient.settings(), persist: persist)
     }
 
-    func takeLaunchEdits(id: String, target: LaunchTarget?) -> MutableSettings? {
+    func takeLaunchEdits(id: String, model: String, target: LaunchTarget?) -> MutableSettings? {
         guard activeLaunchID == id, let edits = launchEdits else { return nil }
         launchEdits = nil
-        guard !attachedToOutsideServer, edits.model == configuration.model else { return nil }
+        guard !attachedToOutsideServer, edits.model == model, model == configuration.model else { return nil }
         return Self.liveSettingsCarriedIntoTarget(edits.patch, target: target, configuration: configuration)
     }
 
     private func adoptDaemonSettings(_ daemonSettings: MutableSettings, persist: Bool) {
+        // A snapshot or an earlier settings read may still carry the launch defaults.
+        guard !defersLiveSettingsUntilReady else { return }
         _ = persist
         // Passive reads from SSE snapshots or `/v1/mtplx/settings` update the
         // in-memory live view only. They must never write daemon defaults,
@@ -4907,8 +4911,8 @@ public final class MTPLXBackendStore: ObservableObject {
         // daemon was verified at, which is `baseURL` while it is held.
         guard case .held(let held) = supervisor.currentHold() else { return }
         let stateBefore = daemonState
-        // A model swap replaces the daemon; its own outcome is the one to show.
-        guard stateBefore != .stopping else { return }
+        // The supervisor can be healthy before startup edits have reached it.
+        guard stateBefore != .stopping, !defersLiveSettingsUntilReady else { return }
         let probeClient = MTPLXAPIClient.livenessProbe(
             baseURL: held.baseURL,
             apiKey: activeAPIKey
@@ -5216,6 +5220,7 @@ public final class MTPLXBackendStore: ObservableObject {
         // The reap stops the supervisor like Stop does; a start request
         // after it must launch rather than join a start the reap ended.
         stopGeneration &+= 1
+        activeLaunchID = nil
         healthWatchTask?.cancel()
         healthWatchTask = nil
         streamTask?.cancel()
@@ -6160,7 +6165,10 @@ public final class MTPLXBackendStore: ObservableObject {
         configuration: MTPLXAppConfiguration,
         replaceExistingClient: Bool,
         launchID: String?,
-        lifecycleEpoch: Int
+        lifecycleEpoch: Int,
+        postSettings: @MainActor (MTPLXAPIClient, MutableSettings) async throws -> MutableSettings = {
+            try await $0.updateSettings($1)
+        }
     ) async {
         func isCurrent() -> Bool {
             daemonSessionIsCurrent(lifecycleEpoch: lifecycleEpoch, launchID: launchID, recoveryGeneration: nil)
@@ -6168,9 +6176,9 @@ public final class MTPLXBackendStore: ObservableObject {
         guard isCurrent() else { return }
         // Running enables Send. Apply only this launch's explicit changes
         // first, including any newer edit made during the settings request.
-        while let launchID, let patch = takeLaunchEdits(id: launchID, target: target) {
+        while let launchID, let patch = takeLaunchEdits(id: launchID, model: configuration.model, target: target) {
             do {
-                let updated = try await apiClient.updateSettings(patch)
+                let updated = try await postSettings(apiClient, patch)
                 guard isCurrent() else { return }
                 if launchEdits == nil, configuration.model == self.configuration.model {
                     settings = updated
@@ -6458,10 +6466,9 @@ public final class MTPLXBackendStore: ObservableObject {
             launchID: nil,
             recoveryGeneration: recoveryGeneration
         ) else { return false }
-        // A server the app attached to keeps the settings and fans whoever
-        // started it gave it: the app pushes no launch settings into it and
-        // checks no fan pin it never set.
-        if !attachedToOutsideServer {
+        // Never push the next model's pending settings into this one or
+        // overwrite the settings of a server started outside the app.
+        if !attachedToOutsideServer, configuration.model == self.configuration.model {
             do {
                 try await flushFreshLaunchLiveOnlySettingsIfNeeded(isCurrent: {
                     self.daemonSessionIsCurrent(
@@ -7028,11 +7035,9 @@ public final class MTPLXBackendStore: ObservableObject {
         target: LaunchTarget?,
         failureDescription: String
     ) {
-        // Only poll for late health when the supervised process is still alive
-        // (e.g. slow model load / fan-ramp timeout). Scheduling recovery after
-        // the child already exited overwrote `.failed(...)` with
-        // `.waitingForOwnedHealth` and immediately failed again.
-        guard supervisor.isRunning() else { return }
+        // The supervisor tears down a timed-out child before throwing.
+        // A process running after failure cleanup can be its replacement.
+        guard supervisor.isRunning(), supervisor.activeLaunchID() == launchID else { return }
         lateHealthRecoveryTask?.cancel()
         lateHealthRecoveryTask = Task { @MainActor [weak self] in
             guard let self else { return }
