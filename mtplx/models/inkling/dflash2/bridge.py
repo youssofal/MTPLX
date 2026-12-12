@@ -712,11 +712,13 @@ class DFlash2Bridge:
         # Cancellation can arrive during verification, and a guard can engage partway
         # through a branch. Keep the anchor exactly once even if no new token survives.
         if commit_limit is not None:
-            limit = commit_limit(ver.emitted_tokens)
+            limit = max(0, commit_limit(ver.emitted_tokens))
             if limit < len(ver.emitted_tokens):
                 path = ver.path_rows[:max(1, limit)]
+                # Any original stop was the last token, now discarded. A positive
+                # guard cut continues from its pending token, zero means cancelled.
                 ver = TreeVerificationResult(
-                    len(path) - 1, path, ver.emitted_tokens[:limit], True, len(path), ver.node_outcomes,
+                    len(path) - 1, path, ver.emitted_tokens[:limit], limit == 0, len(path), ver.node_outcomes,
                 )
 
         # 6. Commit ONLY the accepted path rows into target KV/conv AND DFlash2 ContextKv.
@@ -742,11 +744,13 @@ class DFlash2Bridge:
             mx.async_eval(*ctx_bufs)
         last_logits = target_logits[ver.path_rows[-1]][None, None] if ver.path_rows else None
 
-        # 7. Update online TreeCalib from verified node outcomes.
-        for node, depth, q_prob, accepted, is_copy in ver.node_outcomes:
-            if accepted and node not in ver.path_rows:
-                break
-            self.calib.observe(q_prob, depth, accepted, is_copy=is_copy)
+        # Each retained parent produced one token. Include its entire sibling
+        # decision even when the winning child is still pending at the cut.
+        if ver.emitted_tokens:
+            parents = set(ver.path_rows)
+            for node, depth, q_prob, accepted, is_copy in ver.node_outcomes:
+                if int(active_tree.parents[node]) in parents:
+                    self.calib.observe(q_prob, depth, accepted, is_copy=is_copy)
         t_verify_end = perf_counter()
 
         return DFlash2RoundOutput(
@@ -763,7 +767,7 @@ class DFlash2Bridge:
             verify_s=max(0.0, t_verify_end - t_verify_start),
             last_logits=last_logits,
             kept_captures=kept_captures,
-            copy_credit=active_tree.copy_credit(copy_ids, ver.path_rows),
+            copy_credit=active_tree.copy_credit(copy_ids, ver.path_rows) if ver.emitted_tokens else None,
         )
 
 
