@@ -9,16 +9,44 @@ from time import perf_counter
 import mlx.core as mx
 import numpy as np
 
+from mtplx.engine import runtime as engine_runtime
+from mtplx.engine.site import replay_allowed
 from mtplx.kernels.skinny_nax_qmm import MAX_ROWS, MIN_ROWS, resolved_min_rows
 
 from ..launch_limits import GroupRefused
 from .kernels import _selector_edges_packed, selector_edge_scores_batch, topk_logits_sharded
-from .model import DRAFT_REPLAY_ENV, _build_ring_block_mask, _extract_weight_arrays, draft_site
+from .model import (
+    DRAFT_REPLAY_ENV,
+    _build_ring_block_mask,
+    _extract_weight_arrays,
+    draft_replay_enabled,
+    draft_site,
+)
 from .tree import CandidateLattice
 
 
-def batch_draft_candidate() -> bool:
-    # Keep the existing single-stream default. Qualify the new shapes separately.
+def qualified_batch_default(rt, slots: int, *, use_metal: bool) -> bool:
+    """The measured Quality launch and its drain. Reuse the loaded pack's device proof."""
+    if not use_metal or not 1 <= slots <= 3:
+        return False
+    device = getattr(getattr(rt, "kernel_proofs", None), "identity", None) or {}
+    status = getattr(rt, "dflash2_status", {})
+    return (
+        device.get("device") == "Apple M5 Max" and device.get("architecture") == "applegpu_g17s"
+        and device.get("mlx") == "0.32.2"
+        and not device.get("rehearsal") and not device.get("architecture_override")
+        and status.get("reason") == "lossless_default_dflash2"
+        and status.get("quant_bits") == status.get("head_bits") == 8
+        and rt.dflash2.budget.nax and rt.dflash2.drafter.hidden_norm.dtype == mx.bfloat16
+        and rt.model.embed_tokens.weight.dtype == mx.bfloat16
+        and isinstance(rt.model.unembed, mx.array) and rt.model.unembed.dtype == mx.bfloat16
+        and engine_runtime.mode() == "auto" and replay_allowed()
+    )
+
+
+def batch_draft_candidate(default: bool = False) -> bool:
+    if default:
+        return draft_replay_enabled()
     return os.getenv(DRAFT_REPLAY_ENV, "").strip().lower() in {"1", "on", "true", "force"}
 
 

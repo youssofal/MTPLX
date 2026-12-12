@@ -7,6 +7,7 @@ import pytest
 from mtplx.models.inkling import batch_generation as batch
 from mtplx.models.inkling.dflash2.batch_decision import verify_unfiltered_batch
 from mtplx.models.inkling.dflash2.bridge import GPU_VERIFY_ENV
+from mtplx.models.inkling.dflash2.model import DRAFT_REPLAY_ENV
 from mtplx.models.inkling.dflash2.tree import CandidateLattice, build_draft_tree, splice_copy_chain, verify_tree
 from mtplx.sampling import SamplerConfig
 from tests.test_inkling_dflash2_batch_replay import _tiny
@@ -83,3 +84,29 @@ def test_live_native_sampler_with_staggered_drain(monkeypatch):
         assert result.stats.inkling_output_ids_sha256
         assert result.stats.inkling_output_ids_sha256 == prior.stats.inkling_output_ids_sha256
         assert result.stats.inkling_draft_sampling["decisions"]["shared_unfiltered"] > 0
+
+
+def test_qualified_dispatch_keeps_per_slot_filters_and_independent_opt_outs(monkeypatch):
+    rt = _tiny()
+    reqs = [
+        batch.InklingBatchRequest(
+            str(i), (1, 2, 3 + i), n, SamplerConfig(temperature=1., top_p=p, top_k=0),
+            seed=53 + i, stop_token_ids=frozenset(),
+        )
+        for i, (n, p) in enumerate(((4, .95), (9, 1.)))
+    ]
+    # Keep the real CPU forwards and decline accounting. Substitute only launch qualification.
+    ref = batch.generate_batch(rt, reqs)
+    monkeypatch.setattr(batch, "qualified_batch_default", lambda *a, **kw: True)
+    for switch in (None, DRAFT_REPLAY_ENV, GPU_VERIFY_ENV, "MTPLX_INKLING_BATCH_NATIVE_REPLAY"):
+        with monkeypatch.context() as patch:
+            if switch:
+                patch.setenv(switch, "off")
+            filtered, plain = batch.generate_batch(rt, reqs)
+        assert [filtered.tokens, plain.tokens] == [r.tokens for r in ref]
+        assert set(filtered.stats.inkling_draft_sampling["decisions"]) == {"per_slot"}
+        route = "shared_unfiltered" if switch in (None, DRAFT_REPLAY_ENV) else "per_slot"
+        assert set(plain.stats.inkling_draft_sampling["decisions"]) == {route}
+        declines = filtered.stats.decline_counters
+        assert bool(declines.get("dflash2_draft_cpu_or_metal_off")) == (switch in (None, GPU_VERIFY_ENV))
+        assert filtered.stats.draft_native_rounds == 0

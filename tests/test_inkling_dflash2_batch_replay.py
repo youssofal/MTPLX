@@ -1,5 +1,7 @@
 """Exercise the production draft dispatch and all dynamic operands without Metal."""
 
+from types import SimpleNamespace
+
 import mlx.core as mx
 import numpy as np
 import pytest
@@ -23,6 +25,39 @@ def _tiny():
     model, cfg = _make_tiny_inkling_model()
     drafter = _make_tiny_dflash2_drafter(cfg["text_config"], block_size=8, sliding_window=10)
     return _TinyInklingRuntime(model, DFlash2Bridge(drafter, max_tree_width=8, nax=False))
+
+
+def test_shared_default_uses_the_loaded_pack_proof(monkeypatch):
+    bf16 = mx.zeros((2, 2), dtype=mx.bfloat16)
+    identity = dict(device="Apple M5 Max", architecture="applegpu_g17s", mlx="0.32.2")
+    rt = SimpleNamespace(
+        kernel_proofs=SimpleNamespace(identity=identity),
+        dflash2_status=dict(reason="lossless_default_dflash2", quant_bits=8, head_bits=8),
+        dflash2=SimpleNamespace(budget=SimpleNamespace(nax=True), drafter=SimpleNamespace(hidden_norm=bf16)),
+        model=SimpleNamespace(embed_tokens=SimpleNamespace(weight=bf16), unembed=bf16),
+    )
+    eligible = batch.qualified_batch_default
+    assert all(eligible(rt, n, use_metal=True) for n in (1, 2, 3))
+    assert not eligible(rt, 4, use_metal=True)
+    assert not eligible(rt, 3, use_metal=False)
+    for changed in (None, {"device": "Apple M4 Max"}, {"device": "Apple M5 Pro"},
+                    {"architecture_override": "applegpu_g17s"}, {"rehearsal": True}, {"mlx": "other"}):
+        rt.kernel_proofs.identity = identity | changed if changed else None
+        assert not eligible(rt, 3, use_metal=True)
+    rt.kernel_proofs.identity = identity
+    for obj, key, value in (
+        (rt.model.embed_tokens, "weight", SimpleNamespace(dtype=mx.float16)),
+        (rt.dflash2.drafter, "hidden_norm", SimpleNamespace(dtype=mx.float16)),
+        (rt.model, "unembed", SimpleNamespace(bits=8, group_size=128)),
+        (rt.dflash2.budget, "nax", False),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(obj, key, value)
+            assert not eligible(rt, 3, use_metal=True)
+    for name, value in (("MTPLX_NATIVE_ENGINE", "shadow"), ("MTPLX_NATIVE_ENGINE_REPLAY", "off")):
+        with monkeypatch.context() as patch:
+            patch.setenv(name, value)
+            assert not eligible(rt, 3, use_metal=True)
 
 
 def test_live_batch_draft_preserves_lattices_on_wrap_join_and_reorder(monkeypatch):

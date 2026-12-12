@@ -2095,7 +2095,7 @@ class DFlash2Drafter(nn.Module):
             object.__setattr__(self, "_warned_batch_multi_slot_eager", True)
             _LOG.warning(
                 "Inkling DFlash2 multi-slot batch drafting (bsz=%d) running eager MLX path "
-                "(decline=%s); native replay serves singleton bsz=1 rounds only.",
+                "(decline=%s).",
                 bsz,
                 "dflash2_draft_batch_multi_slot_eager",
             )
