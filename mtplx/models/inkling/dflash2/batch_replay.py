@@ -27,7 +27,7 @@ from .tree import CandidateLattice
 
 def qualified_batch_default(rt, slots: int, *, use_metal: bool) -> bool:
     """The measured Quality launch and its drain. Reuse the loaded pack's device proof."""
-    if not use_metal or not 1 <= slots <= 4:
+    if not use_metal or not 1 <= slots <= 8:
         return False
     device = getattr(getattr(rt, "kernel_proofs", None), "identity", None) or {}
     status = getattr(rt, "dflash2_status", {})
