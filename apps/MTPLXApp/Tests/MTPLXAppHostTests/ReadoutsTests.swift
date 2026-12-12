@@ -6,6 +6,13 @@ import XCTest
 /// The three readouts that misled on 12 November, pinned on the numbers
 /// from that session's request log and snapshot.
 final class ReadoutsTests: XCTestCase {
+    func testActivityShowsDistinctChatCompletionIDs() {
+        XCTAssertEqual(Format.shortId("chatcmpl-87ad91c23e"), "#87ad91c2")
+        XCTAssertEqual(Format.shortId("chatcmpl-40fb312a68"), "#40fb312a")
+        XCTAssertEqual(Format.shortId("req_abcd"), "#abcd")
+        XCTAssertEqual(Format.shortId("demo"), "#demo")
+    }
+
     private func row(_ values: [String: JSONValue]) -> MetricsLatest {
         MetricsLatest(values: values)
     }

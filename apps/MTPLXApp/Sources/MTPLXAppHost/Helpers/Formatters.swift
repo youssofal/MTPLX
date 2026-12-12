@@ -111,8 +111,9 @@ enum Format {
     /// Short request-id rendering: first six characters with leading "#".
     static func shortId(_ id: String?) -> String {
         guard let id, !id.isEmpty else { return "--" }
-        let cleaned = id.hasPrefix("req_") ? String(id.dropFirst(4)) : id
-        return "#" + cleaned.prefix(8)
+        let prefix = id.hasPrefix("chatcmpl-") ? "chatcmpl-" : "req_"
+        let start = id.hasPrefix(prefix) ? prefix.count : 0
+        return "#" + id.dropFirst(start).prefix(8)
     }
 
     /// "now", "3s ago", "12m ago". Used for last-access / age timestamps.
