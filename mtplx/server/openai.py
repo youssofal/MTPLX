@@ -18490,6 +18490,7 @@ def _maybe_canonicalize_committed_reasoning(
     session_id: str | None = None,
     prompt_view: Callable[[Sequence[int]], list[int] | None] | None = None,
     compared_stream: list[tuple[int, ...]] | None = None,
+    shared_checkpoint: bool = False,
 ) -> tuple[list[ChatMessage], list[int]] | None:
     """Session-owned committed-think canonicalization (2.8 headline, defect B).
 
@@ -18657,7 +18658,7 @@ def _maybe_canonicalize_committed_reasoning(
         # began the same way, so its turns are strict: served only when they
         # say exactly what the client sent, reasoning included, and nothing
         # is put back.
-        strict = committed_source == "bank_prefix"
+        strict = shared_checkpoint or committed_source == "bank_prefix"
 
         def splice_onto(
             stream: Sequence[int], cp_before: int, record: dict[str, Any]
@@ -18727,7 +18728,7 @@ def _maybe_canonicalize_committed_reasoning(
         _record(template_observability)
         _record(request_observability)
         return spliced
-    if committed_source == "bank_prefix":
+    if shared_checkpoint or committed_source == "bank_prefix":
         # Shared-prefix recovery without a matching session id: only perform
         # strict text-identical BPE token splicing (never inject dropped
         # reasoning across potentially distinct conversations).
@@ -27564,20 +27565,30 @@ def _prefill_system_abort_exception(
     )
 
 
-def _vision_bank_session_id(bank: Any, prompt_ids: list[int], splice: Any) -> str | None:
-    """Recover anonymous lineage from a pixel-keyed snapshot, never raw KV.
-
-    Vision deliberately has no raw-token session frontier. Its bank entry
-    still owns a session id; reusing that id keeps consecutive image turns
-    in one cache budget instead of creating a protected terminal per turn.
-    Require an exact prefix containing pixels, not a shared text preamble.
-    """
+def _vision_bank_session_id(
+    bank: Any,
+    prompt_ids: list[int],
+    splice: Any,
+    *,
+    keys: list[int] | None = None,
+    sessions: EngineSessionManager | None = None,
+) -> str | None:
+    """Recover anonymous lineage from matching pixels, never a shared text preamble."""
+    from mtplx.engine_session import unmatched_image_history
     from mtplx.vision.splice import vision_bank_key_ids
 
-    keys = vision_bank_key_ids(prompt_ids, splice)
+    if keys is None:
+        keys = vision_bank_key_ids(prompt_ids, splice)
     entry = bank.longest_prefix(keys) if keys is not None else None
     if entry is None or tuple(prompt_ids[:len(entry.token_ids)]) == entry.token_ids:
         return None
+    # An older checkpoint can precede a later, changed screenshot. It is
+    # still readable by clone, but the new branch needs its own writer.
+    if sessions is not None:
+        owner = sessions.peek(entry.session_id)
+        committed = owner.committed_token_ids if owner is not None else ()
+        if committed and unmatched_image_history(committed, common_prefix_len(committed, keys)):
+            return None
     return entry.session_id
 
 
@@ -57263,6 +57274,21 @@ def create_app(state: ServerState) -> FastAPI:
                     raw_keyed, int(vision_splice.image_pad_token_id)
                 ) != list(map(int, raw_expanded_ids)):
                     prompt_view = None
+                elif resolved_session_source in _VISION_LINEAGE_OVERRIDE_SOURCES:
+                    # Resolve the writer before any owner-specific reasoning repair.
+                    # The preliminary text prompt contains only placeholder pads.
+                    owner_id = _vision_bank_session_id(
+                        state.sessions.bank, raw_expanded_ids, vision_splice,
+                        keys=raw_keyed, sessions=state.sessions,
+                    )
+                    if owner_id:
+                        resolved_session_id, resolved_session_source = owner_id, "vision_bank_prefix"
+                        resolved_session_diagnostic.clear()
+                    elif resolved_session_source != "longest_prefix":
+                        # An idle registry can outlive its evicted bank entry.
+                        resolved_session_id, resolved_session_source = state.sessions.resolve_session_id(
+                            prompt_ids=raw_keyed, diagnostic_out=resolved_session_diagnostic
+                        )
             _canonicalized = None
             _compared_stream: list[tuple[int, ...]] = []
             if vision_session_restore is None or prompt_view is not None:
@@ -57287,6 +57313,9 @@ def create_app(state: ServerState) -> FastAPI:
                     session_id=resolved_session_id,
                     prompt_view=prompt_view,
                     compared_stream=_compared_stream,
+                    # A pixel match may fork under contention. Only restore
+                    # identical visible bytes, never another writer's reasoning.
+                    shared_checkpoint=resolved_session_source == "vision_bank_prefix",
                 )
             if vision_session_restore is not None:
                 _served = (
@@ -57619,9 +57648,10 @@ def create_app(state: ServerState) -> FastAPI:
             if (
                 vision_cache_keying
                 and session_source in _VISION_LINEAGE_OVERRIDE_SOURCES
+                and not (vision_session_restore and vision_session_restore["enabled"])
             ):
                 bank_session_id = _vision_bank_session_id(
-                    state.sessions.bank, prompt_ids, vision_splice
+                    state.sessions.bank, prompt_ids, vision_splice, sessions=state.sessions
                 )
                 if bank_session_id:
                     session_id, session_source = bank_session_id, "vision_bank_prefix"

@@ -509,7 +509,7 @@ def hash_text(text: str) -> str:
 
 
 IMPLICIT_SESSION_SOURCES = frozenset(
-    {"longest_prefix", "pending_postcommit_near_prefix", "common_prefix_reuse"}
+    {"longest_prefix", "pending_postcommit_near_prefix", "common_prefix_reuse", "vision_bank_prefix"}
 )
 
 # Claude Code stamps its parent session id on every request, including the
@@ -593,6 +593,18 @@ def _common_prefix_reuse_threshold(prompt_len: int) -> int:
 
 def _new_anon_session_id() -> str:
     return f"anon-{secrets.token_hex(8)}"
+
+
+def unmatched_image_history(committed: tuple[int, ...], matched: int) -> bool:
+    """A shared text preamble permits a bank read, never a write over other pixels."""
+    # Surrogates sort above all vocabulary ids. Keep ordinary text resolution
+    # independent of MLX and avoid a Python call for every token of a long turn.
+    largest = max(committed[matched:], default=0)
+    if largest < 1 << 32:
+        return False
+    from .vision.splice import is_image_key
+
+    return is_image_key(largest)
 
 
 def _message_role(message: Any) -> str:
@@ -2740,6 +2752,8 @@ class EngineSessionManager:
             if prefix[: len(probe)] != probe[: len(prefix)]:
                 continue
             common = common_prefix_len(prefix, tokens)
+            if unmatched_image_history(prefix, common):
+                continue
             if common > best_common:
                 best_common = common
                 best = session
@@ -2807,6 +2821,8 @@ class EngineSessionManager:
                 and safe_block >= 2
             )
             if not near_match and not block_match:
+                continue
+            if unmatched_image_history(prefix, matched):
                 continue
             candidate_matched = int(matched if near_match else safe_block)
             if best is None or candidate_matched > best_matched or (
