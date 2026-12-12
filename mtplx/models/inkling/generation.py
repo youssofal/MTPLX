@@ -1028,11 +1028,12 @@ def _stream_body(
         counts[token] += 1
         return token
 
-    solo = _SOLO_BATCH.get() if dflash2_eligible and batch_dflash2_enabled() else None
+    service, request, owner = _SOLO_BATCH.get() or (None, None, None)
+    can_join = service is not None and dflash2_eligible and batch_dflash2_enabled()
     solo_times = []
 
     def stream(batch):
-        if solo is not None:
+        if can_join:
             solo_times.extend([perf_counter()] * len(batch))
         if repetition is not None:
             repetition.stream(tokens)
@@ -1261,13 +1262,12 @@ def _stream_body(
                 yield boundary
                 if abort_check and abort_check():
                     break
-                if solo is not None:
-                    service, request, owner = solo
+                if service is not None:
                     _yield_inkling_owner(owner)
                     if request.cancel_requested():
                         capture_final_state = False
                         break
-                    peer = service._late_peer(len(prompt_ids) + len(tokens))
+                    peer = service._late_peer(len(prompt_ids) + len(tokens)) if can_join else None
                     if peer is not None:
                         # The last emitted token is the pending anchor in both
                         # decoders. Move all other state without replaying it.
@@ -1456,6 +1456,12 @@ def _stream_body(
             yield boundary
             if abort_check and abort_check():
                 break
+            # A declined block draft still owns the pump until this request ends.
+            if service is not None:
+                _yield_inkling_owner(owner)
+                if request.cancel_requested():
+                    capture_final_state = False
+                    break
             anchor = tokens[-1]
             round_started = perf_counter()
             # This round's routes only: a copy, host or program round must not carry the last call's.
