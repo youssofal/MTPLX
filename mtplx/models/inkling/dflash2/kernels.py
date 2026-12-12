@@ -3108,6 +3108,70 @@ def verify_tree_sampled_gpu(
         return None
 
 
+# Only route the expensive vocabulary draw. The FP64 walk owns the decision and
+# verifies the predicted exit before consuming its token. Each packed tree has
+# exactly one thread and at most 32 rows, even after a cohort drains.
+_BATCH_EXIT_SOURCE = r"""
+    const int b = int(thread_position_in_grid.x);
+    int row = roots[b];
+    int coin = row;
+    const int stride = weights_shape[1];
+    float p[64], q[64];
+    for (int depth = 0; depth < 32; ++depth) {
+        const int first = nodes[3 * row];
+        const int count = nodes[3 * row + 1];
+        const int n = nodes[3 * row + 2];
+        if (count == 0) break;
+        float outside = 1.0f;
+        for (int j = 0; j < n; ++j) {
+            p[j] = weights[row * stride + j] / totals[row];
+            q[j] = proposals[row * stride + j];
+            outside -= p[j];
+        }
+        outside = metal::max(0.0f, outside);
+        int next = -1;
+        for (int i = first; i < first + count; ++i) {
+            const int slot = edges[3 * i + 1];
+            const bool sampled = edges[3 * i + 2] != 0;
+            float sum = 0.0f;
+            if (sampled) {
+                for (int j = 0; j < n; ++j) sum += q[j];
+            }
+            const bool point = sum <= 1e-15f;
+            const float qt = point ? 1.0f : q[slot] / sum;
+            if (coins[coin++] * qt < p[slot]) {
+                next = edges[3 * i];
+                break;
+            }
+            float z = outside;
+            for (int j = 0; j < n; ++j) {
+                const float qj = point ? float(j == slot) : q[j] / sum;
+                p[j] = metal::max(0.0f, p[j] - qj);
+                z += p[j];
+            }
+            if (sampled) q[slot] = 0.0f;
+            if (z > 1e-15f) {
+                for (int j = 0; j < n; ++j) p[j] /= z;
+                outside /= z;
+            }
+        }
+        if (next < 0) break;
+        row = next;
+    }
+    exits[b] = row;
+"""
+
+
+@lru_cache(maxsize=1)
+def _batch_exit_kernel():
+    return launch_limits.kernel(
+        name="mtplx_inkling_dflash2_batch_exit",
+        input_names=["weights", "totals", "proposals", "nodes", "edges", "roots", "coins"],
+        output_names=["exits"],
+        source=_BATCH_EXIT_SOURCE,
+    )
+
+
 # Legacy single-pass verify_tree_gpu wrapper (kept for backwards compatibility)
 _TREE_VERIFY_HEADER = _GPU_VERIFY_HEADER
 
