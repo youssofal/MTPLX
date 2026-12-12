@@ -187,7 +187,7 @@ inline void add(nb::dict counts, const char* key, int delta) {
 
 inline nb::tuple publish(nb::tuple states, nb::tuple slots, nb::list target, nb::list draft,
                          const mx::array& packet, const mx::array& hidden, const mx::array& logits,
-                         nb::handle result_type, nb::tuple reasons, nb::dict stages) {
+                         nb::handle result_type, nb::tuple reasons, nb::dict stages, int mixed_mask) {
   int n = int(slots.size());
   if (n < 1 || n > 16 || states.size() != slots.size() || packet.dtype() != mx::int32 ||
       packet.ndim() != 2 || packet.shape(0) != n || packet.shape(1) < 7 || packet.shape(1) > 9 ||
@@ -226,7 +226,9 @@ inline nb::tuple publish(nb::tuple states, nb::tuple slots, nb::list target, nb:
     int kept = cancelled ? 0 : p[1] - 1;
     accepted += kept;
     add(receipt, "accepted_tokens", kept);
-    if (stages.contains("copy_rounds")) {
+    bool substituted = mixed_mask & (1 << i);
+    if (substituted) add(receipt, "copy_substitutions", 1);
+    if (substituted || stages.contains("copy_rounds")) {
       add(receipt, "copy_drafted", k);
       add(receipt, "copy_accepted", kept);
       add(receipt, "copy_full", int(kept == k));

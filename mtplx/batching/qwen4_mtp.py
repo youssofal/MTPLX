@@ -130,7 +130,7 @@ class _Runner:
         self.shadow = os.getenv("MTPLX_CONTEXT_COPY_BATCHED", "").lower() == "shadow"
         if mx.default_device() != mx.gpu:
             self.disabled = "cpu"
-        elif not runtime.enabled() or not hasattr(runtime.native_module(), "batch_mtp_copy"):
+        elif not runtime.enabled() or not hasattr(runtime.native_module(), "batch_mtp_overlay"):
             self.disabled = "engine_unavailable"
         elif (len(lm.mtp.layers) != 1 or lm.model.args.indexer_compress_ratio < 4
               or lm.model._gdn_compile_explicit_off):
@@ -254,7 +254,7 @@ class _Runner:
         end, d_end = lead.max_offset + width, head.max_offset + width
         binding = getattr(lead, "_batch_mtp", None)
         if binding is None or binding.head() is not head:
-            binding = lead._batch_mtp = _Cohort(slots, head)
+            binding = lead._batch_mtp = _Cohort(slots, head, self.lm.args.vocab_size)
         carried = binding.carried if driver.ar_batched_steps == binding.ar_step else None
         binding.carried = None
         if binding.image_tail and binding.in_image_block(lead):
@@ -277,8 +277,12 @@ class _Runner:
         (cursor, hidden), meta, draws, samplers, rounds = self.native.batch_mtp_prepare(
             states, slots, depth, lead.offsets, head.offsets, carried,
         )
-        candidates = self.native.batch_mtp_copy(states, slots, depth, self.copy_limit, self.shadow)
-        copying = candidates is not None
+        candidates = self.native.batch_mtp_copy(
+            states, slots, depth, self.copy_limit, self.shadow,
+            self.aux is not None and binding.sparse_rows is not None,
+        )
+        mixed = isinstance(candidates, tuple)
+        copying = candidates is not None and not mixed
         blocks, draft_blocks = _blocks(lead, end), _blocks(head, d_end)
         geometry = (binding.keys, depth, blocks, draft_blocks, binding.cap, binding.draft_cap, copying)
         if geometry in self.seen:
@@ -312,7 +316,13 @@ class _Runner:
             proposed = self._execute(
                 "draft", geometry, first, [cursor, hidden, draws], draft, None, stages,
             )
-            inputs.extend((self._gather(proposed[0], target), *proposed[:-4]))
+            # The anchor was written by the neural draft. Repair will
+            # overwrite all later draft rows with the selected target history.
+            proposed = (
+                self.native.batch_mtp_overlay(proposed, *candidates, binding.sparse_rows, self.copy_limit)
+                if mixed else proposed[:-4]
+            )
+            inputs.extend((self._gather(proposed[0], target), *proposed))
             del proposed
         else:
             inputs.append(hidden)
@@ -322,12 +332,13 @@ class _Runner:
         packet, positions, wide, logits = outputs[:4]
         results, accepted = self.native.batch_mtp_publish(
             states, slots, target, draft, packet, wide, logits, V3DecodeStepResult, _STOP, stages,
+            candidates[0] if mixed else 0,
         )
         binding.carried = (positions, wide)
         binding.ar_step = driver.ar_batched_steps
         # Price sustained neural rounds only. Recording, bit checks and
         # prompt substitutions otherwise poison the prior for later cohorts.
-        if stages.get("draft_replay") and stages["verify_replay"]:
+        if not mixed and stages.get("draft_replay") and stages["verify_replay"]:
             driver._observe_mtp_planner_locked(
                 depth, batch_size=len(states), all_greedy=binding.greedy, drafted=len(states) * depth,
                 accepted=accepted, wall_ms=(time.perf_counter() - started) * 1000,
@@ -354,12 +365,17 @@ def _capacity(entry):
 class _Cohort:
     """Attached to one merged bank. Removal, reordering and append all replace it."""
 
-    def __init__(self, slots, head):
+    def __init__(self, slots, head, vocab):
         from ..server.openai import _qwen4_sampler_key
 
         self.head = weakref.ref(head)
         self.keys = tuple(_qwen4_sampler_key(slot.metadata.get("sampler")) for slot in slots)
         self.greedy = all(key[0] for key in self.keys)
+        # Same group/row order as RoundGraph.draft. Dense laws stay on-device.
+        sampled = [key for key in dict.fromkeys(self.keys) if not key[0]]
+        self.sparse_rows = tuple(
+            tuple(i for i, k in enumerate(self.keys) if k == key) for key in sampled
+        ) if all(0 < key[2] <= 256 and key[2] < vocab for key in sampled) else None
         self.image_tail = tuple(
             (i, len(s.prompt_ids)) for i, s in enumerate(slots)
             if s.metadata.get("vision_tail_block_in_image")
