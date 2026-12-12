@@ -3683,12 +3683,13 @@ def _kernel_mpp_pass(gated: bool = False):
     )
 
 
-def flash_attention_mpp(query, key, value, rel_h, rel_basis_t, sink, window, *, gate=None):
+def flash_attention_mpp(query, key, value, rel_h, rel_basis_t, sink, window, *, gate=None, sizes=None):
     """Metal 4.0 ``matmul2d`` flash attention with on-the-fly relative bias (zero ``profiles`` buffer).
 
     Inputs: ``query (1, HQ, L, 128)``, ``key/value (1, HKV, S, 128)``, ``rel_h (1, L, HQ, DREL)``,
     ``rel_basis_t (R, DREL)``, ``sink (1, L, HQ)``, optional ``gate (1, L, HQ * 128)``.
     Returns ``(1, L, HQ * 128)`` when ``gate`` is provided, else ``(1, HQ, L, 128)``.
+    A single-pass prompt tape binds its validated [L, live keys] instead of the bank capacity.
     """
     _, heads, rows, _ = query.shape
     kv_heads, keys = key.shape[1], key.shape[2]
@@ -3705,6 +3706,8 @@ def flash_attention_mpp(query, key, value, rel_h, rel_basis_t, sink, window, *, 
     threadgroup = (MPP_THREADS, 1, 1)
 
     passes = outer_pass_plan_mpp(keys, window)
+    if sizes is not None and (len(passes) != 1 or sizes.shape != (2,) or sizes.dtype != mx.int32):
+        raise ValueError("Bound prompt sizes require a single pass and two int32 values")
     if len(passes) > 1:
         kern = _kernel_mpp_pass(gated)
         dummy_acc = mx.zeros((64,), mx.float32)
@@ -3751,7 +3754,7 @@ def flash_attention_mpp(query, key, value, rel_h, rel_basis_t, sink, window, *, 
         (out,) = _kernel_mpp(gated)(
             inputs=[
                 query, key, value, rel_h, rel_basis_t, sink,
-                mx.array([rows, keys], mx.int32),
+                mx.array([rows, keys], mx.int32) if sizes is None else sizes,
                 *([gate] if gated else []),
             ],
             template=[
