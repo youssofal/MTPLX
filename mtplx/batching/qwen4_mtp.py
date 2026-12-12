@@ -1,0 +1,293 @@
+"""Dispatch one compiled Qwen4 MTP round at a scheduler cancellation boundary."""
+
+from __future__ import annotations
+
+import logging
+import time
+import weakref
+from collections import OrderedDict
+
+import mlx.core as mx
+
+from ..compile_state import compiled_dispatch_scope
+from ..engine import runtime, sites
+from ..engine.contracts import StopReason
+from ..engine.site import room_for_check_copies
+from ..models.qwen4_exp import BatchedQSACache
+from .qwen4_mtp_graph import RoundGraph
+from .v3_scheduler import V3DecodeStepResult
+
+_LOG = logging.getLogger(__name__)
+_STOP = (StopReason.NONE, StopReason.EOS, StopReason.MAX_TOKENS, StopReason.CANCELLED)
+
+
+def request_stats(slot):
+    """Only sealed Metal replays count as native. AR and compiled MLX stay visible."""
+    receipt = slot.metadata["qwen4_mtp_receipt"]
+    total = int(slot.decode_rounds_run)
+    declines = {key: v for key, v in receipt.items() if key.startswith("decline.")}
+    if total > receipt["rounds"]:
+        declines["qwen4_batch_ar"] = total - receipt["rounds"]
+    return {
+        "qwen4_mtp_receipt": dict(receipt),
+        "draft_total_rounds": receipt["rounds"],
+        "draft_native_rounds": receipt.get("draft_replay", 0),
+        "verify_total_rounds": total,
+        "verify_native_rounds": receipt.get("verify_replay", 0),
+        "decline_counters": declines,
+    }
+
+
+def _reserve(cache, layers, end):
+    """At cohort changes and capacity edges only. Never reserve the context ceiling."""
+    for entry, layer in zip(cache, layers, strict=True):
+        if not isinstance(entry, BatchedQSACache):
+            continue
+        idx = layer.self_attn.indexer
+        if idx is None or entry.keys is None or entry.raw_keys is None:
+            return False
+        entry.indexer_budget = idx.ratio * idx.block_topk
+        entry._ensure_kv_capacity(end, entry.keys, entry.values)
+        entry._ensure_raw_capacity(end, entry.raw_keys)
+        entry._ensure_pooled_capacity((end + idx.ratio - 1) // idx.ratio, entry.raw_keys)
+        if any(p != o // idx.ratio for o, p in zip(entry.offsets, entry.pooled_lens)):
+            idx._extend_pooled_batched(entry, entry.offsets)
+    return True
+
+
+def _blocks(entry, end):
+    # Capacity, not a growing prefix slice, determines the score graph shape.
+    # Invalid blocks are masked by the live per-row offsets in pooled_block_scores.
+    if end // entry.ratio <= entry.indexer_budget // entry.ratio:
+        return 0
+    return int(entry.pooled.shape[1])
+
+
+def _sidecar(lm):
+    """A CPU sidecar needs one bridge between two otherwise independent tapes."""
+    idxs = lm.model._ple_stage_idxs
+    if not idxs:
+        return None
+    if len(idxs) != 1:
+        raise ValueError("multi_ple")
+    i = idxs[0]
+    ple = lm.model.layers[i].ple
+    if ple.conv_state_len < 4:
+        raise ValueError("short_ple_history")
+    embed = ple.ple_embedding
+    table = getattr(embed.ngram_embedding, "_sidecar", None)
+    if getattr(embed, "_gpu_ple_table", None) is not None or table is None:
+        return None
+    native = getattr(table, "_native_ssd", None)
+    if native is None or native.closed or embed.ngram_size != 3:
+        raise ValueError("ssd_layout")
+    params = tuple(tuple(map(int, arr)) for arr in embed._np_consts())
+    return i, table, native, (*params, int(embed.eos_id))
+
+
+class _Runner:
+    def __init__(self, lm):
+        self.lm = lm
+        self.seen = set()
+        self.programs = OrderedDict()
+        self.sites = {}
+        self.disabled = None
+        self.aux = None
+        if mx.default_device() != mx.gpu:
+            self.disabled = "cpu"
+        elif not runtime.enabled() or not hasattr(runtime.native_module(), "batch_mtp_prepare"):
+            self.disabled = "engine_unavailable"
+        elif (len(lm.mtp.layers) != 1 or lm.model.args.indexer_compress_ratio < 4
+              or lm.model._gdn_compile_explicit_off):
+            self.disabled = "geometry"
+        else:
+            self.native = runtime.native_module()
+            try:
+                self.aux = _sidecar(lm)
+            except ValueError as exc:
+                self.disabled = str(exc)
+
+    def _site(self, stage):
+        if stage not in self.sites:
+            self.sites[stage] = sites.site_for(
+                self.lm, "_mtplx_batch_" + stage, "qwen4.batch." + stage,
+                weights=sites.module_weights, pin_operands=True, settle_copies=True,
+            )
+        return self.sites[stage]
+
+    def _decline(self, slots, reason):
+        if reason not in self.seen:
+            self.seen.add(reason)
+            _LOG.warning("Qwen4 MTP batch using uncompiled path B=%d reason=%s", len(slots), reason)
+        self._site("round").refuse(reason)
+        for slot in slots:
+            receipt = slot.metadata.setdefault("qwen4_mtp_receipt", {})
+            for key in ("rounds", "decline." + reason):
+                receipt[key] = receipt.get(key, 0) + 1
+
+    def _execute(self, stage, geometry, fn, inputs, draft, target, stages):
+        site = self._site(stage)
+        ticket = None
+        self.native.batch_mtp_feed(inputs, draft)
+        if target is not None:
+            self.native.batch_mtp_feed(inputs, target)
+        if site.plan(geometry):
+            ticket = site.begin(geometry, inputs, planned=True, admit=room_for_check_copies)
+        replay = ticket is not None and ticket.native
+        if replay:
+            outputs = ticket.outputs
+        else:
+            try:
+                with compiled_dispatch_scope(geometry):
+                    outputs = fn(*inputs)
+            except (ValueError, TypeError, RuntimeError, AttributeError) as exc:
+                if ticket is not None:
+                    ticket.abandon("batch_trace", str(exc))
+                # No target state was installed. An SSD draft, if present,
+                # has written only past its logical end. Never retry a failed
+                # native launch or an evaluation that may have mutated state.
+                raise _TraceDeclined(stage, geometry) from exc
+        try:
+            # State always starts after the four result arrays, except a draft
+            # where its four QSA leaves follow the sampled supports.
+            pos = len(outputs) - 4 if target is None else 4
+            end = self.native.batch_mtp_install(outputs, pos, draft)
+            if target is not None:
+                end = self.native.batch_mtp_install(outputs, end, target)
+            if end != len(outputs):
+                raise RuntimeError("Qwen4 MTP output layout mismatch")
+            inputs.clear()
+            if not replay:
+                mx.eval(*outputs)
+        except Exception as exc:
+            if ticket is not None:
+                ticket.abandon("batch_mtp", str(exc))
+            raise
+        if ticket is not None:
+            ticket.finish(outputs)
+        if not replay:
+            reason = ticket.reason if ticket else site.last_decline
+            stages[f"decline.{stage}.{reason}"] = 1
+            if (stage, reason) not in self.seen:
+                self.seen.add((stage, reason))
+                _LOG.warning("Qwen4 MTP batch %s used compiled MLX B=%d reason=%s",
+                             stage, len(geometry[0]), reason)
+        if stage != "verify":
+            stages["draft_replay"] = int(replay)
+        if stage != "draft":
+            stages["verify_replay"] = int(replay)
+            stages["commit_replay"] = int(replay)
+        return outputs
+
+    def run(self, driver, states, slots, depth):
+        if self.disabled:
+            return self._decline(slots, self.disabled)
+        started = time.perf_counter()
+        target, draft = driver._active_cache, driver._active_mtp_cache
+        lead, head = target[self.lm.model.fa_idx], draft[0]
+        width = 1 + depth
+        end, d_end = lead.max_offset + width, head.max_offset + width
+        binding = getattr(lead, "_batch_mtp", None)
+        if binding is None or binding.head() is not head:
+            binding = lead._batch_mtp = _Cohort(slots, head)
+        carried = binding.carried if driver.ar_batched_steps == binding.ar_step else None
+        binding.carried = None
+        if binding.image_tail and binding.in_image_block(lead):
+            return self._decline(slots, "image_tail")
+        if end > binding.cap or d_end > binding.draft_cap:
+            if not (_reserve(target, self.lm.model.layers, end)
+                    and _reserve(draft, self.lm.mtp.layers, d_end)):
+                return self._decline(slots, "unbound_cache")
+            binding.cap, binding.draft_cap = _capacity(lead), _capacity(head)
+        (cursor, hidden), meta, draws, samplers, rounds = self.native.batch_mtp_prepare(
+            states, slots, depth, lead.offsets, head.offsets, carried,
+        )
+        blocks, draft_blocks = _blocks(lead, end), _blocks(head, d_end)
+        geometry = (binding.keys, depth, blocks, draft_blocks, binding.cap, binding.draft_cap)
+        if geometry in self.seen:
+            return self._decline(slots, "graph_trace")
+        program = self.programs.get(geometry)
+        if program is None:
+            driver._maybe_extend_hc_verify_width(len(states) * width)
+            graph = RoundGraph(self.lm, depth, samplers, blocks, draft_blocks)
+            program = (graph.compile("draft"), graph.compile("verify")) if self.aux else (
+                None, graph.compile("round")
+            )
+            if len(self.programs) >= 8:
+                self.programs.popitem(last=False)
+            self.programs[geometry] = program
+        self.programs.move_to_end(geometry)
+        stages = {f"batch_{len(states)}": 1, f"depth_{depth}": 1}
+        first, last = program
+        inputs = [cursor, meta, draws]
+        if first is not None:
+            proposed = self._execute(
+                "draft", geometry, first, [cursor, hidden, draws], draft, None, stages,
+            )
+            i, table, native, params = self.aux
+            if table._verify_revision_on_gather:
+                table.verify_revisions()
+            aux = self.native.batch_mtp_gather(native, proposed[0], target[i][3], *params)
+            inputs.extend((aux, *proposed[:-4]))
+            del proposed
+            stages["ssd_gathers"] = 1
+        else:
+            inputs.append(hidden)
+        outputs = self._execute(
+            "verify" if first is not None else "round", geometry, last, inputs, draft, target, stages,
+        )
+        packet, positions, wide, logits = outputs[:4]
+        results, accepted = self.native.batch_mtp_publish(
+            states, slots, target, draft, packet, wide, logits, V3DecodeStepResult, _STOP, stages,
+        )
+        binding.carried = (positions, wide)
+        binding.ar_step = driver.ar_batched_steps
+        driver._observe_mtp_planner_locked(
+            depth, batch_size=len(states), all_greedy=binding.greedy, drafted=len(states) * depth,
+            accepted=accepted, wall_ms=(time.perf_counter() - started) * 1000,
+            min_decode_rounds=rounds,
+        )
+        driver.mtp_batched_steps += 1
+        return results
+
+
+class _TraceDeclined(Exception):
+    pass
+
+
+def _capacity(entry):
+    return min(entry.keys.shape[2], entry.raw_keys.shape[1], entry.pooled.shape[1] * entry.ratio)
+
+
+class _Cohort:
+    """Attached to one merged bank. Removal, reordering and append all replace it."""
+
+    def __init__(self, slots, head):
+        from ..server.openai import _qwen4_sampler_key
+
+        self.head = weakref.ref(head)
+        self.keys = tuple(_qwen4_sampler_key(slot.metadata.get("sampler")) for slot in slots)
+        self.greedy = all(key[0] for key in self.keys)
+        self.image_tail = tuple(
+            (i, len(s.prompt_ids)) for i, s in enumerate(slots)
+            if s.metadata.get("vision_tail_block_in_image")
+        )
+        self.cap = self.draft_cap = 0
+        self.ar_step = -1
+        self.carried = None
+
+    def in_image_block(self, lead):
+        return any(lead.offsets[i] // lead.ratio == n // lead.ratio for i, n in self.image_tail)
+
+
+def decode(driver, states, slots, depth):
+    runner = getattr(driver, "_batch_mtp_runner", None)
+    if runner is None:
+        runner = driver._batch_mtp_runner = _Runner(driver.lm)
+    try:
+        return runner.run(driver, states, slots, depth)
+    except _TraceDeclined as exc:
+        stage, geometry = exc.args
+        _LOG.exception("Qwen4 MTP %s graph trace failed B=%d depth=%d", stage, len(slots), depth)
+        runner.seen.add(geometry)
+        return runner._decline(slots, "graph_trace")

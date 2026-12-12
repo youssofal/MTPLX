@@ -1,0 +1,225 @@
+"""Fixed-shape Qwen4 MTP graphs. Python runs here only when tracing a new shape."""
+
+from __future__ import annotations
+
+import mlx.core as mx
+from mlx_lm.models.cache import ArraysCache
+
+from ..attention_context import attention_phase
+from ..compile_state import compile_trace, compiled_step_body
+from ..kernels import gdn_batched_commit as gdn_commit
+from ..kernels.launch_cuts import traced_body
+from ..models import qwen4_exp as q4
+
+
+class _GraphCache(q4.BatchedQSACache):
+    """Bank capacities are static. Positions and image shifts are graph inputs."""
+
+    def __init__(self, arrays, offsets, delta, blocks, ratio):
+        self.keys, self.values, self.raw_keys, self.pooled = arrays
+        self.batch_size = offsets.size
+        self.ratio = ratio
+        self.compiled_offsets = mx.contiguous(offsets)
+        self.rope_delta = delta
+        self.compiled_blocks = blocks
+        self.rows = mx.arange(offsets.size, dtype=mx.int32)
+
+    def write_raw_batched(self, raw):
+        col = self.compiled_offsets[:, None] + mx.arange(raw.shape[1])
+        self.raw_keys[self.rows[:, None], col] = raw
+
+    def compiled_pool(self, indexer, width):
+        # width <= ratio: at most one block per row is completed, including
+        # when a rejected suffix has left invalid bytes beyond the frontier.
+        r = self.ratio
+        block = self.compiled_offsets // r
+        start = block * r
+        raw = self.raw_keys[self.rows[:, None], start[:, None] + mx.arange(r)]
+        avg = raw.astype(mx.float32).mean(axis=1, keepdims=True).astype(raw.dtype)
+        shifted = self.rope_delta is not None and indexer._mrope_axes is not None and q4.vision_qsa_enabled()
+        pos = start + self.rope_delta if shifted else start
+        pooled = q4._apply_partial_rope_batched(
+            indexer.k_layernorm(avg), pos[:, None], indexer._inv_freq,
+            indexer._rope_attention_scaling,
+        )
+        # The destination is always just past the valid prefix. An incomplete
+        # block is masked by logical length and overwritten before its first read.
+        self.pooled[self.rows, block] = pooled[:, 0, :]
+        return self.pooled
+
+    def update_kv_batched(self, k, v):
+        width = k.shape[2]
+        col = self.compiled_offsets[:, None, None] + mx.arange(width)
+        idx = self.rows[:, None, None], mx.arange(k.shape[1])[None, :, None], col
+        self.keys[idx] = k
+        self.values[idx] = v
+        self.compiled_offsets = self.compiled_offsets + width
+        return self.keys, self.values
+
+    def leaves(self):
+        return self.keys, self.values, self.raw_keys, self.pooled
+
+
+def _tail(before, rows, keeps):
+    """Last history-length rows through the per-slot kept prefix."""
+    idx = keeps[:, None] + mx.arange(before.shape[1])
+    stream = mx.concatenate([before, rows], axis=1)
+    return mx.contiguous(stream[mx.arange(keeps.size)[:, None], idx])
+
+
+def _commit_recurrent(layer, pre, cache, keeps, ids):
+    qkv, q, k, v, a, b = cache._mtplx_verify_rows
+    gdn = layer.linear_attn
+    n = gdn.conv_kernel_size - 1
+    if q4._gdn_batched_commit_enabled() and gdn_commit.gdn_batched_commit_supported(
+        k, v, a, b, qkv, ssm_dtype=cache[1].dtype, n_keep=n
+    ):
+        conv, state = gdn_commit.gdn_batched_commit(
+            k, v, a, b, gdn.A_log, gdn.dt_bias, qkv, pre[0], pre[1], keeps,
+            conv_post=cache[0], ssm_post=cache[1], n_keep=n,
+        )
+    else:
+        # Portable masked recurrence, with the same pre-state and captured rows.
+        from mlx_lm.models.gated_delta import gated_delta_update
+
+        conv = _tail(pre[0], qkv, keeps)
+        mask = mx.arange(ids.shape[1])[None, :] < keeps[:, None]
+        _, state = gated_delta_update(q, k, v, a, b, gdn.A_log, gdn.dt_bias, pre[1], mask)
+        state = mx.where((keeps == ids.shape[1])[:, None, None, None], cache[1], state)
+    if len(pre) == 2:
+        return conv, state
+    # PLE's convolution stores the last nine inputs, so the entire verified
+    # window is available without recomputing an embedding or reading the SSD.
+    ple = _tail(pre[2], cache[2][:, -ids.shape[1]:], keeps)
+    history = _tail(pre[3], ids.astype(pre[3].dtype), keeps)
+    return conv, state, ple, history
+
+
+def _decide(ids, raw, final, meta):
+    """Apply each slot's stop and budget in emission order, before cache commit."""
+    width = ids.shape[1]
+    col = mx.arange(width, dtype=mx.int32)
+    prior = meta[:, 1]
+    shifted = mx.where(col[None, :] < raw[:, None],
+                       mx.concatenate([ids[:, 1:], final[:, None]], axis=1), final[:, None])
+    tokens = mx.where(prior[:, None] != 0, shifted, ids)
+    eos = mx.any(tokens[:, :, None] == meta[:, None, 2:], axis=-1)
+    limit = mx.minimum(meta[:, 0], raw + 1)
+    active = (col[None, :] < limit[:, None]) & ~eos
+    count = mx.sum(mx.cumprod(active.astype(mx.int32), axis=1), axis=1).astype(mx.int32)
+    keep = 1 + mx.minimum(raw, mx.maximum(count + prior - 1, 0))
+    reason = mx.where(count < limit, 1, mx.where(count == meta[:, 0], 2, 0))
+    header = mx.stack([raw, keep, count, reason, final], axis=1)
+    emitted = mx.where(col[None, :] < count[:, None], tokens, -1)
+    return keep, mx.contiguous(mx.concatenate([header, emitted], axis=1))
+
+
+class RoundGraph:
+    """One model, width, sampler grouping and attention bucket. No live slots captured."""
+
+    def __init__(self, lm, depth, samplers, target_blocks, draft_blocks):
+        from ..server.openai import _qwen4_sampler_key
+
+        self.lm = lm
+        self.depth = depth
+        self.samplers = samplers
+        self.blocks = target_blocks
+        self.draft_blocks = draft_blocks
+        self.ratio = lm.model.args.indexer_compress_ratio
+        # Split graphs hand only the sampled support, never full draft logits,
+        # through the SSD boundary. The target reuses the server's exact laws.
+        keys = dict.fromkeys(_qwen4_sampler_key(s) for s in samplers)
+        self.groups = tuple(
+            (key, 2 if 0 < key[2] <= 256 and key[2] < lm.args.vocab_size else 1)
+            for key in keys if not key[0]
+        )
+
+    def draft(self, cursor, hidden, draws, *banks):
+        from ..server.openai import _gpu_batched_sample_tokens
+
+        cache = _GraphCache(banks, cursor[:, 2], None, self.draft_blocks, self.ratio)
+        ids, supports = [cursor[:, 0]], []
+        with attention_phase("decode"):
+            for i in range(self.depth):
+                embed = self.lm.model.embed_tokens(ids[-1][:, None])
+                hidden = self.lm.mtp.fuse_and_run(hidden, embed, [cache])
+                logits = self.lm._head_logits(self.lm.mtp.hyper_connection_mixer(hidden))[:, 0, :]
+                token, _, distributions = _gpu_batched_sample_tokens(
+                    logits, self.samplers, draws[:, 0, i], return_dists=True,
+                )
+                ids.append(token)
+                for key, _ in self.groups:
+                    supports.extend(distributions[key][2:])
+        return mx.stack(ids, axis=1), *supports, *cache.leaves()
+
+    def _history(self, cache, hidden, ids):
+        # The one-layer MTP head only needs the KV/index writes for history.
+        # The first draft step already entered the anchor. Redo every other
+        # proposed row with target hidden states, hiding unused rows by length.
+        mtp = self.lm.mtp
+        layer = mtp.layers[0]
+        h = mtp._prepare_inputs_eager(hidden, self.lm.model.embed_tokens(ids))
+        mixed, _, _ = layer.attn_hyper_connection(h)
+        token = q4._QSA_HISTORY_ONLY.set(True)
+        try:
+            with attention_phase("decode"):
+                layer.self_attn(mixed, cache)
+        finally:
+            q4._QSA_HISTORY_ONLY.reset(token)
+
+    def verify(self, cursor, meta, draws, ids, *rest, aux=None):
+        from ..server.openai import _gpu_batched_speculative_verify
+
+        flat = iter(rest)
+        proposals = []
+        for _ in range(self.depth):
+            step = {}
+            for key, n in self.groups:
+                step[key] = ("sparse" if n == 2 else "dense", None, *(next(flat) for _ in range(n)))
+            proposals.append(step)
+        draft = _GraphCache(tuple(next(flat) for _ in range(4)), cursor[:, 2] + 1,
+                            None, self.draft_blocks, self.ratio)
+        target, before = [], []
+        for layer in self.lm.model.layers:
+            if layer.is_linear:
+                state = tuple(next(flat) for _ in range(4 if "ple" in layer else 2))
+                entry = ArraysCache(size=len(state))
+                entry.cache = list(state)
+                before.append(state)
+            else:
+                entry = _GraphCache(tuple(next(flat) for _ in range(4)), cursor[:, 1],
+                                    cursor[:, 3], self.blocks, self.ratio)
+                before.append(None)
+            target.append(entry)
+        with attention_phase("decode_verify"), q4.verify_capture_scope(), q4.compiled_verify_ple_scope(aux):
+            try:
+                logits, wide = self.lm(ids, cache=target, return_hidden=True)
+            finally:
+                self.lm.model._last_widened = None
+
+        raw, final = _gpu_batched_speculative_verify(
+            logits, ids[:, 1:], proposals, self.samplers, draws[:, 1, :-1], draws[:, 2, :],
+        )
+        keep, packet = _decide(ids, raw, final, meta)
+        rows = mx.arange(ids.shape[0], dtype=mx.int32)
+        nxt = mx.contiguous(wide[rows, keep - 1][:, None, :])
+        positions = mx.concatenate([final[:, None], cursor[:, 1:3] + keep[:, None], cursor[:, 3:]], axis=1)
+        self._history(draft, wide[:, :-1, :], ids[:, 1:])
+        out = [packet, positions, nxt, logits, *draft.leaves()]
+        for layer, pre, cache in zip(self.lm.model.layers, before, target):
+            out.extend(cache.leaves() if pre is None else _commit_recurrent(layer, pre, cache, keep, ids))
+        return tuple(out)
+
+    def compile(self, stage):
+        # The SSD variant splits at the existing n-gram gather. A resident
+        # table needs no CPU lookup and runs draft through commit in one graph.
+        def trace(cursor, x, draws, *args):
+            with compile_trace(), compiled_step_body(), traced_body():
+                if stage == "draft":
+                    return self.draft(cursor, x, draws, *args)
+                if stage == "verify":
+                    return self.verify(cursor, x, draws, *args[1:], aux=args[0])
+                proposals = self.draft(cursor, args[0], draws, *args[1:5])
+                return self.verify(cursor, x, draws, *proposals, *args[5:])
+
+        return mx.compile(trace)

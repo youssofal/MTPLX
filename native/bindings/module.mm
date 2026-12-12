@@ -10,6 +10,7 @@
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
+#include "../engine/batch_mtp.h"
 #import "../engine/dense_replay.h"
 #import "../engine/executor.h"
 #include "../engine/history_rows.h"
@@ -1303,6 +1304,17 @@ NB_MODULE(_engine, m) {
       "mb"_a = 0);
   // Fails with a TypeError when this module and mlx.core do not share types.
   m.def("abi_probe", [](const mx::array& a) { return (int64_t)a.size(); }, "a"_a);
+  m.def("batch_mtp_prepare", &batch_mtp::prepare, "states"_a, "slots"_a, "depth"_a,
+        "target"_a, "draft"_a, "carried"_a.none());
+  m.def("batch_mtp_feed", &batch_mtp::feed);
+  m.def("batch_mtp_install", &batch_mtp::install);
+  m.def("batch_mtp_publish", &batch_mtp::publish);
+  m.def("batch_mtp_gather", [](PyPleSsdTable& table, const mx::array& ids,
+                                const mx::array& prev, const std::vector<int64_t>& mult,
+                                const std::vector<int64_t>& sizes,
+                                const std::vector<int64_t>& offsets, int eos) {
+    return batch_mtp::gather(*table.table, ids, prev, mult, sizes, offsets, eos);
+  });
   m.def("write_history_rows", &write_history_rows, "history"_a, "rows"_a, "offset"_a);
   m.def(
       "mmap_safetensors_buffer",
