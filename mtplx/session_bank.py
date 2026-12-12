@@ -816,12 +816,17 @@ class SavedDraftRows(tuple):
         return cls(a[...] for a in rows)
 
 
+def _inkling_ring(aux):
+    ring = aux.get("block_draft_ring") if isinstance(aux, dict) else None
+    return ring if isinstance(ring, dict) and ring.get("family") == "inkling_dflash2" else None
+
+
 def _ssd_boundary_aux(record):
     """The codec returns tuples. Mark the SSD-owned ring immutable before any donor can inherit it."""
     result = dict(getattr(record, "boundary_aux_state", None) or {})
     for pos, aux in result.items():
-        ring = aux.get("block_draft_ring") if isinstance(aux, dict) else None
-        if isinstance(ring, dict) and ring.get("family") == "inkling_dflash2" and all(
+        ring = _inkling_ring(aux)
+        if ring and all(
             isinstance(ring.get(k), (tuple, list)) and all(isinstance(a, mx.array) for a in ring[k])
             for k in ("keys", "values")
         ):
@@ -832,8 +837,8 @@ def _ssd_boundary_aux(record):
 
 def _clone_boundary_aux(aux):
     """Share only frozen ring storage. Keep distinct array handles and clone everything else."""
-    ring = aux.get("block_draft_ring") if isinstance(aux, dict) else None
-    if not isinstance(ring, dict) or ring.get("family") != "inkling_dflash2" or not all(
+    ring = _inkling_ring(aux)
+    if not ring or not all(
         isinstance(ring.get(k), SavedDraftRows) for k in ("keys", "values")
     ):
         return _clone_tree(aux)
@@ -2954,6 +2959,12 @@ class SessionBank:
                 turn_start=user_turn_start(tokens),
             )
             all_boundaries = list(normalized_boundaries)
+            # Charge projected rows together with the target checkpoint that
+            # makes them usable. Keep the original byte budget and payloads.
+            rings = {p: ring for p, aux in merged_aux.items() if (ring := _inkling_ring(aux))}
+            if rings:
+                anchor_plan = replace(anchor_plan, budget_bytes=budget_bytes_for(all_boundaries, anchor_plan))
+                all_boundaries = [(p, snap, (h, rings.get(p))) for p, snap, h in all_boundaries]
             retained_boundaries = retain_checkpoints(all_boundaries, anchor_plan)
             normalized_boundaries = _preserve_pinned_checkpoints(
                 all_boundaries,
@@ -2961,6 +2972,9 @@ class SessionBank:
                 pinned_positions=pinned_set,
                 plan=anchor_plan,
             )
+            if rings:
+                normalized_boundaries = [(p, snap, h) for p, snap, (h, _) in normalized_boundaries]
+
         def _valid_boundary_logits(
             boundaries: list[Any],
         ) -> tuple[int, Any] | None:
@@ -6965,12 +6979,23 @@ class SessionBank:
                         and pos not in container.boundary_aux_state
                         and aux_val
                     ):
-                        cloned_aux = _clone_boundary_aux(aux_val)
-                        delta = _tree_nbytes(cloned_aux)
-                        projected_total = self.total_nbytes + delta - donor_freed
+                        delta = _tree_nbytes(aux_val)
+                        released = donor_freed
+                        if _inkling_ring(aux_val):
+                            released = entry.held_nbytes
+                            freed = released if entry.session_id == container.session_id else 0
+                            projected = self._session_nbytes(container.session_id) + delta - freed
+                            if projected > self.per_session_max_bytes:
+                                continue
+                            if self.checkpoint_budget_bytes is not None:
+                                used = sum(record_nbytes(r) for r in container.gdn_boundaries)
+                                used += _tree_nbytes(container.boundary_aux_state)
+                                if used + delta > self.checkpoint_budget_bytes:
+                                    continue
+                        projected_total = self.total_nbytes + delta - released
                         if delta > 0 and projected_total > max_bytes:
                             continue
-                        container.boundary_aux_state[pos] = cloned_aux
+                        container.boundary_aux_state[pos] = _clone_boundary_aux(aux_val)
                         if container.live_ref_only:
                             container.lease_aux_nbytes = max(
                                 0, int(container.lease_aux_nbytes) + delta

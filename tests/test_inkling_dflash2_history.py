@@ -830,3 +830,24 @@ def test_departure_does_not_pin_an_initial_or_promoted_result_until_drain(late):
     assert service.pump_once()
     assert len(peer[0].result(timeout=1)["tokens"]) == 18
     assert seen == [True]
+
+
+def test_projected_rows_cost_checkpoint_bytes_without_changing_the_hidden_payload():
+    from mtplx.cache_state import snapshot_untrimmable_cache
+    from mtplx.checkpoint_anchors import record_nbytes
+    from mtplx.session_bank import SavedDraftRows
+
+    bank = _bank()
+    hidden = mx.zeros((1, 8))
+    records = [(p, snapshot_untrimmable_cache(_conversation(p)), hidden) for p in (12, 20, 28)]
+    rows = SavedDraftRows([mx.ones((1, 1, 12, 16))])
+    ring = {"family": "inkling_dflash2", "keys": rows, "values": rows}
+    aux = {p: {"block_draft_ring": ring} for p, _, _ in records}
+    bank.checkpoint_budget_bytes = sum(map(record_nbytes, records))
+    entry = bank.put(runtime=RUNTIME, token_ids=list(range(36)), cache=_conversation(36),
+                     logits=mx.ones((1, 16)), hidden=hidden, gdn_boundaries=records,
+                     boundary_aux_state=aux, session_id="a", snapshot_epoch=36, keep_live_ref=True)
+    assert entry.gdn_boundaries and all(h.shape == hidden.shape for _, _, h in entry.gdn_boundaries)
+    assert set(entry.boundary_aux_state) == {p for p, _, _ in entry.gdn_boundaries}
+    used = sum(record_nbytes(r) + 2 * rows[0].nbytes for r in entry.gdn_boundaries)
+    assert used <= bank.checkpoint_budget_bytes
