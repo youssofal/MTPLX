@@ -816,6 +816,20 @@ class SavedDraftRows(tuple):
         return cls(a[...] for a in rows)
 
 
+def _ssd_boundary_aux(record):
+    """The codec returns tuples. Mark the SSD-owned ring immutable before any donor can inherit it."""
+    result = dict(getattr(record, "boundary_aux_state", None) or {})
+    for pos, aux in result.items():
+        ring = aux.get("block_draft_ring") if isinstance(aux, dict) else None
+        if isinstance(ring, dict) and ring.get("family") == "inkling_dflash2" and all(
+            isinstance(ring.get(k), (tuple, list)) and all(isinstance(a, mx.array) for a in ring[k])
+            for k in ("keys", "values")
+        ):
+            rows = {k: SavedDraftRows.view(ring[k]) for k in ("keys", "values")}
+            result[pos] = {**aux, "block_draft_ring": {**ring, **rows}}
+    return result
+
+
 def _clone_boundary_aux(aux):
     """Share only frozen ring storage. Keep distinct array handles and clone everything else."""
     ring = aux.get("block_draft_ring") if isinstance(aux, dict) else None
@@ -4753,9 +4767,7 @@ class SessionBank:
             gdn_boundaries=record_boundaries,
             pinned_boundary_positions=cold_pinned,
             pinned_preamble=bool(getattr(record, "pinned_preamble", False)),
-            boundary_aux_state=dict(
-                getattr(record, "boundary_aux_state", None) or {}
-            ),
+            boundary_aux_state=_ssd_boundary_aux(record),
             _pinned_prefix_digests=_pinned_digest_map(cold_tokens, cold_pinned),
             gdn_boundary_loader=getattr(record, "gdn_boundary_loader", None),
             model_path=str(metadata.get("model_path") or model_path),
@@ -6467,9 +6479,7 @@ class SessionBank:
             gdn_boundaries=record_boundaries,
             pinned_boundary_positions=cold_pinned,
             pinned_preamble=bool(getattr(record, "pinned_preamble", False)),
-            boundary_aux_state=dict(
-                getattr(record, "boundary_aux_state", None) or {}
-            ),
+            boundary_aux_state=_ssd_boundary_aux(record),
             _pinned_prefix_digests=_pinned_digest_map(cold_tokens, cold_pinned),
             gdn_boundary_loader=getattr(record, "gdn_boundary_loader", None),
             model_path=str(metadata.get("model_path") or runtime.model_path),

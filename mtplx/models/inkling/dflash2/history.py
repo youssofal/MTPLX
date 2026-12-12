@@ -33,7 +33,7 @@ def measure_prefill(ctx, callback):
     def record(width):
         # Only FastDecoder.forward_one can currently replay a whole Inkling prompt forward.
         replay = calls.get("engine.native.w1") == calls.get("decode.w1") == 1
-        steps.append((width, replay and width in (None, 1)))
+        steps.append((width, replay and width == 1))
 
     def cold_boundary():
         nonlocal seen
@@ -191,11 +191,7 @@ class DraftPromptBank:
         else:
             reason = _restore(self.ctx, self.producer, entry, pos)
             if reason == "restored" and pos == self.length:
-                # The disk codec returns ordinary tuples. After validation, keep
-                # private handles to the bank's immutable bytes for an exact re-put.
                 self.frozen = dict(entry.boundary_aux_state[pos][_RING_KEY])
-                for name in ("keys", "values"):
-                    self.frozen[name] = SavedDraftRows.view(self.frozen[name])
         self.receipt.update(restore=reason, restored_rows=self.ctx.stored, restored_at=pos,
                             restored_bytes=self.ctx.nbytes * self.ctx.stored // self.ctx.window)
 
@@ -266,7 +262,8 @@ def finish_prefill(rt, ctx, hidden, length, restored, suffix, receipt):
     if ctx is None:
         return None
     total = max(length, restored + suffix)
-    if not ctx.stored and hidden is not None and hidden.ndim >= 2:
+    projected = bool(ctx.stored)
+    if not projected and hidden is not None and hidden.ndim >= 2:
         n_taps = len(rt.dflash2.capture_ids)
         width = int(rt.model.config["hidden_size"])
         if int(hidden.shape[-1]) == n_taps * width:
@@ -278,8 +275,10 @@ def finish_prefill(rt, ctx, hidden, length, restored, suffix, receipt):
                                              first_pos=start, record_undo=False)
     minimum = min(total, ctx.window, MIN_DFLASH2_RESTORED_CTX)
     missing = int(getattr(ctx, "missing_window_rows", 0))
-    check_minimum = (restored > 0 or missing > 0) and (
-        total >= MIN_DFLASH2_RESTORED_CTX or suffix > 0 or missing > 0
+    # A cached final hidden row can seed a short legacy hit. A projected
+    # snapshot must cover the required rows even on a short exact restore.
+    check_minimum = missing > 0 or (
+        restored > 0 and (projected or suffix > 0 or total >= MIN_DFLASH2_RESTORED_CTX)
     )
     decline = None
     if not ctx.stored:

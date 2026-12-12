@@ -151,6 +151,16 @@ def test_long_restore_on_media_keys_and_ssd(tmp_path):
                           boundary_aux_state=entry.boundary_aux_state)
         assert cold.flush(timeout_s=5)
         disk.clear()
+        # A longer tool prompt restores the SSD entry as a donor. Its frozen
+        # storage should already be shareable before an exact re-publication.
+        from mtplx.session_bank import _clone_boundary_aux
+        partial = prompt_bank(rt, disk, ring(), n + 1, {}).restore(rt, keyed(12) + [4])
+        assert partial.ssd_cache_hit
+        donor = partial.entry.boundary_aux_state[n]
+        copied = _clone_boundary_aux(donor)
+        old, new = (a["block_draft_ring"]["keys"][0] for a in (donor, copied))
+        assert old is not new and np.shares_memory(old, new)
+        disk.clear()
         restored = ring()
         view = prompt_bank(rt, disk, restored, n, {})
         hit = view.restore(rt, keyed(12))
@@ -659,3 +669,35 @@ def test_lone_decoder_adopts_late_peer_without_rereading_either_prompt(image_fir
         assert seen[i] == answer["tokens"] == solo.tokens
         np.testing.assert_allclose(answer["_final_state"].final_logits, solo.final_state.final_logits, atol=2e-5)
     assert openai._use_live_inkling_mtp_batch(state, effective_mode="mtp", kwargs={}) == (True, True)
+
+
+def test_short_exact_restore_requires_every_available_projected_row():
+    from mtplx.models.inkling.dflash2.history import finish_prefill
+
+    rt = _tiny()
+    for count in (10, 50):
+        receipt = {}
+        ctx = ContextKv(1, 1, 1, 80, dtype=mx.float32)
+        ctx.advance_empty(50 - count)
+        ones = mx.ones((1, 1, count, 1))
+        ctx.append([(ones, ones)], record_undo=False)
+        served = finish_prefill(rt, ctx, None, 50, 50, 0, receipt)
+        if count == 50:
+            assert served is ctx
+        else:
+            assert served is None and receipt["decline"] == "insufficient_rows"
+
+
+def test_unknown_prompt_width_cannot_claim_a_one_row_replay():
+    from mtplx.generation import _prefill_boundary
+    from mtplx.models.inkling.dflash2.history import measure_prefill
+    from mtplx.models.inkling.fast.routes import count
+
+    with measure_prefill(None, None) as (progress, steps):
+        count("engine.native.w1")
+        count("decode.w1")
+        _prefill_boundary()
+        count("engine.native.w1")
+        count("decode.w1")
+        progress({"phase": "completed", "new_prefill_tokens": 513})
+    assert steps == [(None, False), (1, True)]
