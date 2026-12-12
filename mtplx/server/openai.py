@@ -35384,7 +35384,7 @@ class _Qwen4BatchedExecutionDriver:
         with self._lock:
             return max(len(self._live_slots), len(self._active_slot_ids))
 
-    def growth_fits(self, peak_bytes: int, slot: Any) -> bool:
+    def growth_fits(self, peak_bytes: int, slot: Any, *, checkpoint_bytes: int = 0) -> bool:
         """Owner only, at admission and page boundaries. Never charge held KV twice."""
         state = self.state
         if getattr(state, "allow_swap", False):
@@ -35396,7 +35396,7 @@ class _Qwen4BatchedExecutionDriver:
             *self._slot_single_caches.values(), *self._slot_single_mtp_caches.values(),
         )
         held = sum(int(getattr(entry, "nbytes", 0)) for bank in banks if bank for entry in bank)
-        need = max(0, peak_bytes - held)
+        need = max(0, peak_bytes - held) + checkpoint_bytes
         limit = int(state.metal_memory_caps["memory_limit_bytes"])
         line = int(limit * _PREFILL_ADMISSION_PRESSURE_FRACTION)
 
@@ -35415,6 +35415,9 @@ class _Qwen4BatchedExecutionDriver:
 
         try:
             deficit = shortfall()
+            if checkpoint_bytes:
+                # A retry checkpoint never evicts another session or stalls a live answer.
+                return deficit <= 0
             if deficit > 0:
                 _release_allocator_pool()
                 deficit = shortfall()
@@ -35584,6 +35587,68 @@ class _Qwen4BatchedExecutionDriver:
             "draft_head_identity": gen_kw.get("session_draft_head_identity"),
             "policy_fingerprint": gen_kw.get("session_policy_fingerprint"),
         }
+
+    def _retry_fits(self, slot: Any, bank: Any, size: int) -> bool:
+        from mtplx.session_bank import _live_cache_nbytes
+
+        budget = bank.checkpoint_budget_bytes
+        if budget is not None and size > budget:
+            return False
+        # The final entry also has to hold the target and the shifted draft.
+        held = _live_cache_nbytes(self._slot_single_caches[slot.slot_id])
+        held += _live_cache_nbytes(self._slot_single_mtp_caches[slot.slot_id])
+        if held + size > min(bank.per_session_max_bytes, bank.effective_max_bytes() - bank.total_nbytes):
+            return False
+        scheduler = getattr(getattr(self.state, "v3_scheduler", None), "scheduler", None)
+        remaining = scheduler.remaining_budget_bytes() if scheduler is not None else None
+        if remaining is not None and size > remaining:
+            return False
+        if not (getattr(self.state, "metal_memory_caps", None) or {}).get("memory_limit_bytes"):
+            return True
+        peak = scheduler.config.total_kv_budget_bytes - remaining if remaining is not None else 0
+        return self.growth_fits(peak, slot, checkpoint_bytes=size)
+
+    def _restore_prompt_retry(
+        self, st: Any, keys: Sequence[int], bank: Any, *, session_id: str, **identity: Any,
+    ) -> Any | None:
+        """Only retry a prompt this conversation actually finished. Never take a live lease."""
+        from mtplx.session_bank import SessionBankRestore, _has_valid_boundary_logits
+
+        session = self.state.sessions.peek(session_id)
+        n = len(keys)
+        if session is None or n not in session.turn_generated_ends:
+            return None
+        # Two owners may have produced identical answers. The bank keeps one
+        # row per token tuple. Match the entire accepted stream before cloning.
+        accepted = session.committed_token_ids
+        if len(accepted) <= n or accepted[:n] != as_token_tuple(keys):
+            return None
+        rt = self.state.runtime
+        entry = bank.restore_plan(
+            accepted, near_prefix=False, model_path=str(rt.model_path), mtp_enabled=rt.mtp_enabled,
+            require_mtp_history=True, **identity,
+        )["source"]
+        if entry is None or entry.token_ids != accepted or not _has_valid_boundary_logits(entry, n):
+            return None
+        anchor = entry.recurrent_boundary_at_or_below(n)
+        if anchor is None or anchor[0] != n or anchor[2] is None:
+            return None
+        result = bank.restore_entry_prefix_cache(
+            rt, entry, n, mode="clone", session_id=session_id,
+            cache_factory=self.model.make_cache, mtp_cache_factory=self.model.make_mtp_cache,
+        )
+        if result is None:
+            return None
+        cache, draft, mode, point, hidden = result
+        if point != n or self._cache_offset(cache) != n or self._cache_offset(draft) != n - 1:
+            return None
+        bank.mark_prefix_hit(entry)
+        st.extra["prompt_gdn_boundaries"] = (anchor,)
+        st.extra["prompt_boundary_logits"] = entry.boundary_logits[1]
+        return SessionBankRestore(
+            entry, cache, entry.boundary_logits[1], hidden, entry.held_nbytes,
+            mtp_history_cache=draft, restore_mode=mode, cache_source="near_prefix_clone",
+        )
 
     @staticmethod
     def _cache_offset(cache: Sequence[Any] | None) -> int | None:
@@ -36172,6 +36237,32 @@ class _Qwen4BatchedExecutionDriver:
         if bank is not None and (commit_prompt_boundary or finished):
             logits_contig = mx.contiguous(logits_last.reshape(1, 1, -1))
             extra_leaves.append(logits_contig)
+        if (
+            slot_state.extra.get("keep_short_prompt") and commit_prompt_boundary
+            and pw is not None and first_emitted
+            and self._mtp_cache_aligned_with_trunk(cache, mtp_cache, committed_len=slot.prompt_len)
+        ):
+            from mtplx.cache_state import snapshot_untrimmable_cache_lazy
+            from mtplx.checkpoint_anchors import record_nbytes
+            from mtplx.engine.site import private_copy
+
+            # The batch joins the recurrent matrices as read-only inputs. Keep
+            # views of those whole matrices, but detach slices of prefill buffers.
+            anchor = snapshot_untrimmable_cache_lazy(cache)
+            size = record_nbytes((slot.prompt_len, anchor, pw)) + logits_contig.nbytes
+            if self._retry_fits(slot, bank, size):
+                for row in anchor.states:
+                    for i, leaf in enumerate(row or ()):
+                        if leaf is None:
+                            continue
+                        if leaf.ndim < 4:
+                            row[i] = private_copy(leaf)
+                        extra_leaves.append(row[i])
+                seed = private_copy(logits_contig.reshape(1, -1))
+                hidden = private_copy(pw)
+                extra_leaves.extend((seed, hidden))
+                slot_state.extra["prompt_gdn_boundaries"] = ((slot.prompt_len, anchor, hidden),)
+                slot_state.extra["prompt_boundary_logits"] = seed
         self._materialize_cache_leaves(cache, mtp_cache, extra_leaves)
 
         if finished and logits_contig is not None:
@@ -36277,29 +36368,41 @@ class _Qwen4BatchedExecutionDriver:
                     and callable(getattr(bank, "restore", None))
                     and len(slot.prompt_ids) >= 1
                 ):
+                    keys = vision.keys if vision is not None else list(slot.prompt_ids)
+                    # Short streams skip the standalone prompt write. A retry can
+                    # instead use the prompt checkpoint in its accepted answer.
+                    request = slot.metadata.get("request_observability") or {}
+                    keep_short = (
+                        len(keys) < 512 and bool(identity["session_id"]) and self._has_mtp()
+                        and not slot_state.extra["commit_prompt_prefix"]
+                        and not slot_state.extra["commit_final_state"]
+                        and slot_state.extra["capture_final_state"]
+                        and not request.get("read_only_force_answer_contract_active")
+                        and callable(getattr(getattr(self.state, "sessions", None), "peek", None))
+                    )
+                    slot_state.extra["keep_short_prompt"] = keep_short
+                    restored = None
+                    if keep_short:
+                        try:
+                            restored = self._restore_prompt_retry(slot_state, keys, bank, **identity)
+                        except Exception as exc:
+                            LOGGER.warning("Qwen4 prompt checkpoint rejected: %s", exc)
                     try:
-                        restored = bank.restore(
-                            runtime,
-                            vision.keys if vision is not None else list(slot.prompt_ids),
-                            mode="clone",
-                            session_id=identity["session_id"],
-                            hidden_variant=identity["hidden_variant"],
-                            template_hash=identity["template_hash"],
-                            mtp_history_policy=identity["mtp_history_policy"],
-                            draft_head_identity=identity["draft_head_identity"],
-                            policy_fingerprint=identity["policy_fingerprint"],
-                            cache_factory=self.model.make_cache,
-                            mtp_cache_factory=(
-                                self.model.make_mtp_cache if self._has_mtp() else None
-                            ),
-                            # A block-drafted turn banks the complete target
-                            # without a committed multi-token head history.
-                            require_mtp_history=False,
-                        )
+                        if restored is None:
+                            restored = bank.restore(
+                                runtime, keys, mode="clone", **identity,
+                                cache_factory=self.model.make_cache,
+                                mtp_cache_factory=self.model.make_mtp_cache if self._has_mtp() else None,
+                                # A block-drafted turn banks the complete target
+                                # without a committed multi-token head history.
+                                require_mtp_history=False,
+                            )
+                            prefix_len = int(restored.entry.prefix_len) if restored is not None else 0
+                        else:
+                            prefix_len = len(keys)
                     except Exception:
                         restored = None
                     if restored is not None:
-                        prefix_len = int(restored.entry.prefix_len)
                         exact_full = prefix_len >= int(slot.prompt_len)
                         can_use = (
                             (not exact_full and prefix_len > 0)
@@ -37506,6 +37609,8 @@ class _Qwen4BatchedExecutionDriver:
                             final_logits=final_logits_out,
                             final_hidden=last_hidden,
                             final_committed_mtp_cache=slot_mtp_cache,
+                            prompt_gdn_boundaries=slot_state.extra.get("prompt_gdn_boundaries", ()),
+                            prompt_boundary_logits=slot_state.extra.get("prompt_boundary_logits"),
                             generated_token_ids=emitted_tuple,
                             safe_to_commit=(committed_tokens == expected_full),
                             finish_reason=finish_str,
