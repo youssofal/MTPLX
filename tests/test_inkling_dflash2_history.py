@@ -1,6 +1,7 @@
 """CPU proofs for paired target and projected draft cache checkpoints."""
 
 from contextlib import nullcontext
+from threading import Event
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -62,12 +63,15 @@ def test_prompt_reply_fork_and_final_pending_token():
     assert cold.stats.session_prompt_prefix_bank_commit["stored"]
     final = cold.final_state
     answer = ids + cold.tokens
+    saved = bank.longest_prefix(ids).boundary_aux_state[len(ids)]["block_draft_ring"]["keys"][0]
     assert final.final_block_draft_ring["end"] == final.final_trunk_cache[0].offset == len(answer)
     state = SimpleNamespace(runtime=rt)
     values = _generation_final_bank_values(state, final, prompt_ids=ids, final_token_ids=answer)
     entry = bank.put(runtime=rt, keep_live_ref=True, session_id="a", hidden_variant="post_norm",
                      mtp_history_policy="cycle", snapshot_epoch=len(answer), **values)
     assert set(entry.boundary_aux_state) == {len(ids), len(answer)}
+    inherited = entry.boundary_aux_state[len(ids)]["block_draft_ring"]["keys"][0]
+    assert saved is not inherited and np.shares_memory(saved, inherited)
     repeat = _generate(rt, ids, bank, session="child")
     assert repeat.stats.cached_tokens == len(ids)
     assert repeat.stats.inkling_draft_sampling["history"]["restored_rows"] == 80
@@ -334,3 +338,95 @@ def test_retokenized_image_tool_history_advances_once_and_restores(monkeypatch):
     assert result.stats.cached_tokens == len(history)
     assert result.stats.inkling_draft_sampling["history"]["restored_rows"] == 80
     assert result.tokens == _generate(rt, history + [12], splice=image()).tokens
+
+
+def test_service_replies_keep_ragged_target_and_draft_state_after_filter(tmp_path, monkeypatch):
+    from mtplx.models.inkling.model import temporal_order_kv
+    from mtplx.server import openai
+    from tests.test_inkling_mtp_batch import _tiny_drafter
+    from tests.test_one_copy_postcommit import _state
+
+    rt, bank = _tiny(), _bank()
+    rt.drafter = _tiny_drafter(tmp_path, rt.model)
+    state = _state(bank, one_copy=True)
+    state.runtime = rt
+    state.backend_descriptor = SimpleNamespace(backend_id=rt.backend_id, mtp_history_policy="cycle")
+    state.template_hash = state.draft_head_identity = None
+    service = batch.InklingMTPBatchService(state, batch_wait_s=0, auto_schedule=False)
+    prompts = [[1, 2, 92, 92, *range(79)], [4, *range(89)]]
+    def image(i):
+        if i == 0:
+            return VisionSplice(92, mx.ones((2, 64)), image_digests=(8,), pad_counts=(2,))
+
+    def rows(cache):
+        return temporal_order_kv(cache) if hasattr(cache, "max_size") else cache.state
+
+    futures = [service.submit(batch.InklingBatchRequest(
+        str(i), tuple(ids), n, SamplerConfig(temperature=0), session_bank=bank, session_id=str(i),
+        session_policy_fingerprint="fp", vision_splice=image(i), stop_token_ids=frozenset(),
+    )) for i, (ids, n) in enumerate(zip(prompts, (4, 8)))]
+    assert service.pump_once()
+    for i, (future, ids) in enumerate(zip(futures, prompts)):
+        generated = future.result(timeout=1)
+        final = generated["_final_state"]
+        answer = ids + generated["tokens"]
+        assert final and final.safe_to_commit
+        assert generated["stats"]["inkling_draft_sampling"]["history"]["reply_rows"] == 80
+        assert final.final_block_draft_ring["end"] == len(answer)
+        assert all(getattr(c, "offset", len(answer)) == len(answer) for c in final.final_trunk_cache)
+        cold = _generate(rt, ids, _bank(), splice=image(i), max_tokens=len(generated["tokens"]))
+        assert cold.tokens == generated["tokens"]
+        np.testing.assert_allclose(final.final_logits, cold.final_state.final_logits, atol=2e-5)
+        for got, want in zip(final.final_trunk_cache[rt.trunk_entries:],
+                             cold.final_state.final_trunk_cache[rt.trunk_entries:], strict=True):
+            for a, b in zip(rows(got), rows(want), strict=True):
+                np.testing.assert_allclose(a, b, atol=2e-5)
+        monkeypatch.setattr(openai, "_history_ids_for_postcommit", lambda *a, **kw: (answer, image(i)))
+        stored = openai._store_generation_final_history_snapshot(
+            state, session_id=str(i), prompt_ids=ids, generated=generated, messages=[],
+            assistant_content="tool", thinking_enabled=True, policy_fingerprint="fp", prompt_vision_splice=image(i),
+        )
+        assert stored["stored"] and stored["mode"] == "generation_final_exact"
+        warm = _generate(rt, answer + [17], bank, session=str(i), splice=image(i), session_policy_fingerprint="fp")
+        assert warm.stats.cached_tokens == len(answer) and warm.stats.new_prefill_tokens == 1
+        assert warm.stats.inkling_draft_sampling["history"]["restored_rows"] == 80
+        assert warm.tokens == _generate(rt, answer + [17], splice=image(i)).tokens
+
+
+def test_cancelled_batch_returns_consumed_lease_without_reply():
+    rt, bank, stop = _tiny(), _bank(), Event()
+    ids = list(range(82))
+    cold = _generate(rt, ids, bank)
+    seen = []
+    def cancel(tokens):
+        seen.extend(tokens)
+        if len(seen) > 1:
+            stop.set()
+    requests = [
+        batch.InklingBatchRequest("a", tuple(ids), 5, SamplerConfig(temperature=0), cancel_event=stop,
+                                  session_bank=bank, session_id="a", session_restore_mode="reference",
+                                  token_callback=cancel, stop_token_ids=frozenset()),
+        batch.InklingBatchRequest("b", (4, 5, 6), 6, SamplerConfig(temperature=0),
+                                  session_bank=bank, session_id="b", stop_token_ids=frozenset()),
+    ]
+    cancelled, peer = batch.generate_batch(rt, requests)
+    assert cancelled.finish_reason == "cancelled" and cancelled.final_state is None
+    assert peer.final_state and peer.final_state.safe_to_commit
+    retry = _generate(rt, ids, bank)
+    assert retry.tokens == cold.tokens and retry.stats.cached_tokens == len(ids)
+    assert retry.stats.inkling_draft_sampling["history"]["restored_rows"] == 80
+
+
+def test_finished_row_memory_refusal_keeps_prompt_and_exposes_decline():
+    rt, bank = _tiny(), _bank()
+    req = batch.InklingBatchRequest("a", (1, 2, 3), 2, SamplerConfig(temperature=0),
+                                    session_bank=bank, session_id="a", stop_token_ids=frozenset())
+    slot = batch._BatchSlot(req, stop_tokens=frozenset(), verify_rows=4, prompt_indexes=None)
+    slot.reply_growth_check = lambda n: n == 0
+    batch._prefill_slot(rt, slot)
+    cache = batch.merge_inkling_caches([slot.cache])
+    slot.cache = None
+    batch._step_batch_round(rt, [slot], cache, effective_depth=2)
+    result = slot.finalize(rt, effective_depth=2)
+    assert result.final_state is None and result.stats.session_prompt_prefix_bank_commit["stored"]
+    assert result.stats.decline_counters["dflash2_reply_memory_limit"] == 1

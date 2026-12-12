@@ -25,10 +25,13 @@ _LOG = logging.getLogger(__name__)
 
 import mlx.core as mx
 import numpy as np
+from mlx_lm.models.cache import KVCache
 
+from mtplx.attention_context import attention_phase
 from mtplx.context_copy import JoinedTokens
 from mtplx.generation import (
     ClientControlledDraw,
+    GenerationFinalState,
     GenerationStats,
     PostcommitAbort,
     _commit_ar_prompt_state,
@@ -56,9 +59,14 @@ from mtplx.thinking_guard import ThinkingGuard
 
 from . import default_draft_depth
 from .cache import (
+    _inkling_global_kv_bytes_per_token,
+    _inkling_slot_fixed_bytes,
+    commit_fast_batch_kv,
+    ensure_fast_batch_kv,
     estimate_batch_kv_growth_bytes,
     estimate_inkling_batch_kv_bytes,
     extend_inkling_batch_cache,
+    extract_inkling_batch_cache,
     filter_inkling_batch_cache,
     materialize_inkling_batch_cache,
     merge_inkling_caches,
@@ -102,6 +110,7 @@ from .fast.batch_kernels import (
     batch_verify_step,
     pregrow_fast_batch_kv,
 )
+from .fast.state import BANK_STEP, round_up
 from .protocol import completion_text
 from .runtime import observe_dflash2_prefill
 
@@ -185,6 +194,7 @@ class InklingBatchResult:
     decode_elapsed_s: float
     prompt_eval_time_s: float
     max_batch_size_observed: int = 1
+    final_state: GenerationFinalState | None = None
 
 
 class _BatchSlot:
@@ -275,6 +285,11 @@ class _BatchSlot:
         self.defer_prompt_commit: bool = False
         self.prefill_chunk_size: int | None = None
         self._pending_prompt_commit: Any = None
+        self.reply_bank: DraftPromptBank | None = None
+        self.prompt_boundary_logits = None
+        self.prompt_boundaries = ()
+        self.reply_growth_check = None
+        self.final_state: GenerationFinalState | None = None
         self.dflash_ctx: Any = None
         self.dflash_history: dict[str, Any] = {}
         self.dflash_calib: TreeCalib | None = None
@@ -432,6 +447,12 @@ class _BatchSlot:
         prompt, bank = self._pending_prompt_commit
         self._pending_prompt_commit = None
         req = self.request
+        # Cancellation must return a consumed lease. Its frozen prompt is safe,
+        # but an unowned cancelled request has nothing to publish.
+        if (self.cancelled or req.cancel_requested() or self.callback_error or self.slot_error) and not (
+            one_copy_store(rt) and self.restore_mode.endswith("reference_lease")
+        ):
+            return
         self.prompt_commit = _commit_ar_prompt_state(
             rt,
             self.prompt_ids,
@@ -443,6 +464,44 @@ class _BatchSlot:
             policy_fingerprint=req.session_policy_fingerprint,
             vision_splice=req.vision_splice,
         )
+
+    def capture_reply(self, rt, cache, *, logits=None, hidden=None):
+        """Finish the pending token exactly once, as in the single-stream decoder."""
+        ctx = self.dflash_ctx
+        end = len(self.prompt_ids) + len(self.tokens)
+        offset = end - int(logits is None)
+        if ctx.logical_len != offset or any(getattr(c, "offset", offset) != offset for c in cache):
+            self.decline_reply("offset_mismatch")
+            return
+        if logits is None:
+            with attention_phase("decode_verify"), observe_dflash2_prefill(ctx):
+                logits, hidden = rt.forward_ar(
+                    mx.array([[self.tokens[-1]]]), cache=cache, logits_keep=1, return_hidden=True
+                )
+        if logits is None or hidden is None:
+            self.decline_reply("missing_final_row")
+            return
+        settle_owner_work(logits, hidden)
+        if self.request.cancel_requested():
+            self.cancelled = True
+            return
+        ring = self.reply_bank.final_snapshot(self.prompt_ids, self.request.vision_splice, self.tokens)
+        if ring is None or any(getattr(c, "offset", end) != end for c in cache):
+            self.decline_reply("unpaired_state")
+            return
+        self.dflash_history["reply_rows"] = end - ring["start"]
+        self.final_state = GenerationFinalState(
+            cache, logits, hidden, None, tuple(self.tokens), True,
+            _finish_reason_from_tokens(self.tokens, stop_token_ids=self.stop, max_tokens=self.request.max_tokens),
+            prompt_boundary_logits=self.prompt_boundary_logits,
+            prompt_gdn_boundaries=self.prompt_boundaries,
+            final_block_draft_ring=ring,
+        )
+
+    def decline_reply(self, reason):
+        self.dflash_history["reply_decline"] = reason
+        self.dflash2_decline_counters["dflash2_reply_" + reason] = 1
+        _LOG.warning("Inkling batch reply checkpoint declined: %s", reason)
 
     def finalize(self, rt: Any, *, effective_depth: int) -> InklingBatchResult:
         if (
@@ -469,7 +528,9 @@ class _BatchSlot:
             and self.tokens[-1] not in self.stop
         ):
             control_stats["finish_stop_origin"] = "grammar_terminal"
-        if self.cancelled:
+        if self.cache is not None and self.can_capture_reply():
+            self.capture_reply(rt, self.cache)
+        if self.cancelled or self.request.cancel_requested():
             finish = "cancelled"
         elif repeated or (
             self.request.constraint is not None and self.request.constraint.stopped
@@ -481,6 +542,8 @@ class _BatchSlot:
                 stop_token_ids=self.stop,
                 max_tokens=self.request.max_tokens,
             )
+        final_state = self.final_state if self.can_capture_reply() else None
+        self.reply_bank = self.final_state = None
         completed_s = time.perf_counter()
         elapsed_s = max(0.0, completed_s - self.created_s)
         decode_start = self.decode_started_s or completed_s
@@ -557,9 +620,14 @@ class _BatchSlot:
             }
         elif self.dflash_history:
             dflash2_batch_stage["inkling_draft_sampling"] = {"history": self.dflash_history}
+            declines = dict(self.dflash2_decline_counters)
             if self.dflash_history.get("decline"):
-                reason = "dflash2_" + self.dflash_history["decline"]
-                dflash2_batch_stage.update(decline_counters={reason: 1}, top_decline_reason=reason)
+                declines.setdefault("dflash2_" + self.dflash_history["decline"], 1)
+            if declines:
+                dflash2_batch_stage.update(
+                    decline_counters=declines, round_decline_counters=dict(declines),
+                    top_decline_reason=max(declines, key=declines.get),
+                )
         stats = GenerationStats(
             mode="mtp" if has_spec else "ar",
             generated_tokens=len(self.tokens),
@@ -628,6 +696,15 @@ class _BatchSlot:
             decode_elapsed_s=decode_s,
             prompt_eval_time_s=self.prompt_eval_time_s,
             max_batch_size_observed=self.max_batch_size_observed,
+            final_state=final_state,
+        )
+
+    def can_capture_reply(self) -> bool:
+        return (
+            self.reply_bank is not None and self.dflash_ctx is not None and bool(self.tokens)
+            and not self.cancelled and not self.request.cancel_requested()
+            and self.callback_error is None and self.slot_error is None
+            and (self.repetition is None or self.repetition.result is None)
         )
 
 
@@ -833,6 +910,11 @@ def _prefill_slot(
         rt, slot.dflash_ctx, hidden, len(slot.prompt_ids), slot.cached_tokens,
         slot.suffix_tokens, slot.dflash_history,
     )
+    if (prompt is not None and slot.dflash_ctx is not None and req.session_id
+            and isinstance(bank, DraftPromptBank)):
+        slot.reply_bank = bank
+        slot.prompt_boundary_logits = prompt.logits
+        slot.prompt_boundaries = tuple(prompt.gdn_boundaries or ())
     if (
         prompt is not None
         and req.commit_prompt_state_to_bank
@@ -1608,6 +1690,81 @@ def _walk_greedy_tree_from_argmax(
     )
 
 
+def _observe_bundled_tree(rt, cache, features, paths):
+    """Keep the bundled draft layers in the same lease without shifting whole KV banks."""
+    kept = [len(p) for p in paths]
+    width = max(kept)
+    # Repeat the last kept row for the Markov state. Only real rows reach KV.
+    rows = mx.array([p + [p[-1]] * (width - len(p)) for p in paths], dtype=mx.int32)
+    taps = [mx.take_along_axis(f, rows[..., None], axis=1) for f in features]
+    drafter = rt.drafter
+    updates, scatter = [], {}
+    for i, block in enumerate(drafter.blocks):
+        kv = cache[i]
+        mixed = drafter.mix(taps, i, block.w["dflare_norm.weight"])
+        k, v = block.project_kv_ctx(mixed)
+        ensure_fast_batch_kv(kv, len(paths), k.shape[1], k.shape[-1], k.dtype)
+        k = block.rotate(block.normalize(k, "self_attn.k_norm_ctx"), kv.offset)
+        commit_fast_batch_kv(kv, k, v, kept, scatter_cache=scatter)
+        updates.extend((kv.keys, kv.values))
+    cache[-1][0] = drafter.mix([h[:, -1:] for h in taps], -1, drafter.markov["dflare_norm.weight"])
+    mx.async_eval(*updates, cache[-1][0])
+
+
+def _reply_cache(cache, i, capacity):
+    """Unpad the global rows directly into private solo banks with room for the last token."""
+    solo = []
+    for entry in cache:
+        if not hasattr(entry, "_mtplx_bank_start"):
+            solo.extend(extract_inkling_batch_cache([entry], i))
+            continue
+        start, end = entry._mtplx_bank_start[i], entry._mtplx_bank_end[i]
+        kv = KVCache()
+        kv.offset = entry._mtplx_offset_list[i]
+        if end - start != kv.offset or kv.offset > capacity:
+            return None
+        pad = [(0, 0), (0, 0), (0, capacity - kv.offset), (0, 0)]
+        kv.keys = mx.pad(entry.keys[i : i + 1, :, start:end], pad)
+        kv.values = mx.pad(entry.values[i : i + 1, :, start:end], pad)
+        solo.append(kv)
+    return solo
+
+
+def _retire_rows(rt, active, cache, keep, *, logits=None, features=None, kept=None):
+    """Take only finished rows, before filtering renumbers or releases their caches."""
+    if len(keep) == len(active):
+        return
+    for i, slot in enumerate(active):
+        if not slot.finished or not slot.can_capture_reply():
+            continue
+        end = len(slot.prompt_ids) + len(slot.tokens)
+        capacity = round_up(end, BANK_STEP)
+        if slot.reply_growth_check is not None:
+            size = (_inkling_slot_fixed_bytes(rt) + capacity * _inkling_global_kv_bytes_per_token(rt)
+                    + slot.dflash_ctx.nbytes)
+            verdict = slot.reply_growth_check(size)
+            if not (verdict[0] if isinstance(verdict, tuple) else verdict):
+                slot.decline_reply("memory_limit")
+                continue
+        try:
+            solo = _reply_cache(cache, i, capacity)
+            if solo is None:
+                slot.decline_reply("offset_mismatch")
+            elif kept is not None and slot.dflash_ctx.logical_len == end:
+                # A bundled proposal accepted at the stop already committed the last token.
+                last = kept[i] - 1
+                hidden = mx.concatenate([f[i : i + 1, last : last + 1] for f in features], axis=-1)
+                slot.capture_reply(rt, solo, logits=mx.array(logits[i : i + 1, last : last + 1]), hidden=hidden)
+            else:
+                slot.capture_reply(rt, solo)
+        except Exception as exc:
+            # The answer is already complete. Isolate a failed optional checkpoint to this slot.
+            slot.decline_reply(type(exc).__name__)
+            _LOG.exception("Failed to capture Inkling batch reply")
+    if keep:
+        filter_inkling_batch_cache(cache, keep)
+
+
 def _step_batch_dflash2_round(
     rt: Any,
     active: list[_BatchSlot],
@@ -1932,6 +2089,9 @@ def _step_batch_dflash2_round(
         dflash2=dflash2,
         dflash_ctxs=[slot.dflash_ctx for slot in active],
     )
+    if (rt.drafter is not None and len(batch_cache) > rt.trunk_entries
+            and any(s.reply_bank is not None for s in active)):
+        _observe_bundled_tree(rt, batch_cache[rt.trunk_entries:], features, path_rows_by_row)
 
     round_s = max(0.0, time.perf_counter() - round_started)
     verify_s = max(0.0, time.perf_counter() - verify_started)
@@ -2001,8 +2161,7 @@ def _step_batch_dflash2_round(
             still_active.append(slot)
             keep_indices.append(b)
 
-    if still_active and len(still_active) < B:
-        filter_inkling_batch_cache(batch_cache, keep_indices)
+    _retire_rows(rt, active, batch_cache, keep_indices)
     return still_active, finished
 
 
@@ -2016,7 +2175,7 @@ def _observe_mixed_round(rt, active, features, kept):
         for slot in active:
             if slot.dflash_ctx is not None:
                 slot.dflash_ctx = None
-                slot.dflash_history.update(actual="dspark", decline="missing_batch_taps")
+                slot.dflash_history.update(actual="ar", decline="missing_batch_taps")
                 slot.dflash2_decline_counters["dflash2_missing_batch_taps"] = 1
         return
     paths = [list(range(count)) if ctx is not None else [] for count, ctx in zip(kept, ctxs)]
@@ -2068,6 +2227,8 @@ def _step_batch_round(
         if use_fast:
             # Keep new peers' bundled history current as well. They may outlive the tree slots.
             need_history = rt.drafter is not None or any(slot.dflash_ctx is not None for slot in active)
+            if rt.drafter is not None:
+                materialize_inkling_batch_cache(batch_cache[rt.trunk_entries:])
             logits, features, pending = batch_verify_step(
                 rt.model, blocks, batch_cache, capture_ids=rt.model.capture_ids if need_history else ()
             )
@@ -2209,8 +2370,7 @@ def _step_batch_round(
             else:
                 still_active.append(slot)
                 keep_indices.append(idx)
-        if still_active and len(still_active) < B:
-            filter_inkling_batch_cache(batch_cache, keep_indices)
+        _retire_rows(rt, active, batch_cache, keep_indices)
         return still_active, finished
 
     # Speculative round: probe each slot's copy lane (prompt + intra-turn),
@@ -2828,8 +2988,7 @@ def _step_batch_round(
             still_active.append(slot)
             keep_indices.append(b)
 
-    if still_active and len(still_active) < B:
-        filter_inkling_batch_cache(batch_cache, keep_indices)
+    _retire_rows(rt, active, batch_cache, keep_indices, logits=logits, features=features, kept=kept_by_row)
     return still_active, finished
 
 
@@ -2994,19 +3153,17 @@ def generate_batch(
     try:
         for idx, slot in enumerate(slots):
             slot.defer_prompt_commit = True
+            slot.reply_growth_check = decode_growth_check
             _prefill_slot(
                 rt,
                 slot,
                 abort_check=pressure_abort_check,
             )
             if slot.finished:
-                if not slot.cancelled and slot.callback_error is None:
-                    slot.flush_prompt_commit(rt)
-                else:
-                    slot._pending_prompt_commit = None
+                slot.flush_prompt_commit(rt)
+                results[idx] = slot.finalize(rt, effective_depth=effective_depth)
                 slot.cache = None
                 slot.dflash_ctx = None
-                results[idx] = slot.finalize(rt, effective_depth=effective_depth)
             else:
                 active.append(slot)
 
@@ -3042,18 +3199,11 @@ def generate_batch(
                     rt, active, batch_cache, effective_depth=effective_depth
                 )
                 for done_slot in newly_finished:
-                    if (
-                        not done_slot.cancelled
-                        and done_slot.callback_error is None
-                        and done_slot.slot_error is None
-                    ):
-                        done_slot.flush_prompt_commit(rt)
-                    else:
-                        done_slot._pending_prompt_commit = None
-                    done_slot.dflash_ctx = None
+                    done_slot.flush_prompt_commit(rt)
                     results[slot_index[id(done_slot)]] = done_slot.finalize(
                         rt, effective_depth=effective_depth
                     )
+                    done_slot.dflash_ctx = None
     finally:
         for slot in slots:
             slot._pending_prompt_commit = None
@@ -3247,7 +3397,7 @@ class InklingMTPBatchService:
                 "request_elapsed_s": res.elapsed_s,
                 "tok_s": float(res.stats.decode_tok_s),
                 "end_to_end_tok_s": float(res.stats.end_to_end_tok_s),
-                "_final_state": None,
+                "_final_state": res.final_state,
                 "_token_times": list(res.token_times),
                 "_generation_limits": dict(job.request.generation_limits),
                 "finish_reason": res.finish_reason,
@@ -3408,6 +3558,7 @@ class InklingMTPBatchService:
                     )
                     slot.isolate_errors = True
                     slot.defer_prompt_commit = True
+                    slot.reply_growth_check = self._decode_growth_check
                     try:
                         _prefill_slot(
                             rt,
@@ -3436,6 +3587,7 @@ class InklingMTPBatchService:
                         or job.request.cancel_requested()
                     ):
                         try:
+                            slot.flush_prompt_commit(rt)
                             if slot.slot_error is not None:
                                 _fail_job(job, slot.slot_error)
                             elif slot.callback_error is not None:
@@ -3443,7 +3595,6 @@ class InklingMTPBatchService:
                             elif slot.cancelled or job.request.cancel_requested():
                                 _fail_job(job, self._cancel_exc(job.request))
                             else:
-                                slot.flush_prompt_commit(rt)
                                 res = slot.finalize(rt, effective_depth=effective_depth)
                                 if slot.callback_error is not None:
                                     _fail_job(job, slot.callback_error)
@@ -3583,21 +3734,13 @@ class InklingMTPBatchService:
                 for done_slot in newly_finished:
                     done_job = job_by_slot[id(done_slot)]
                     try:
+                        done_slot.flush_prompt_commit(rt)
                         if done_slot.slot_error is not None:
-                            done_slot._pending_prompt_commit = None
-                            done_slot.dflash_ctx = None
                             _fail_job(done_job, done_slot.slot_error)
                             continue
                         if done_slot.callback_error is not None:
-                            done_slot._pending_prompt_commit = None
-                            done_slot.dflash_ctx = None
                             _fail_job(done_job, done_slot.callback_error)
                             continue
-                        if not done_slot.cancelled and not done_job.request.cancel_requested():
-                            done_slot.flush_prompt_commit(rt)
-                        else:
-                            done_slot._pending_prompt_commit = None
-                        done_slot.dflash_ctx = None
                         res = done_slot.finalize(rt, effective_depth=effective_depth)
                         with self._condition:
                             self._accepted_drafts += int(done_slot.accepted)
@@ -3608,9 +3751,10 @@ class InklingMTPBatchService:
                             self._publish_result(done_job, res)
                             _release_owned(done_job)
                     except BaseException as done_exc:
-                        done_slot._pending_prompt_commit = None
-                        done_slot.dflash_ctx = None
                         _fail_job(done_job, done_exc)
+                    finally:
+                        res = None
+                        done_slot.dflash_ctx = None
                 active_pairs = [(job_by_slot[id(s)], s) for s in still_active]
                 done_slot = None
                 done_job = None
