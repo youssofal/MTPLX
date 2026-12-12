@@ -103,3 +103,24 @@ def test_dense_copy_matches_explicit_point_mass_at_every_rejection_position():
     expected = _gpu_batched_speculative_verify(logits, ids, dense, samplers, accept, final)
     assert got[0].tolist() == [0, 1, 2, 3]
     assert got[1].tolist() == expected[1].tolist()
+
+
+@pytest.mark.parametrize("width", [2, 3, 4])
+def test_compiled_packet_matches_reference_for_mixed_stop_budget_and_image_rows(width):
+    from mtplx.batching.qwen4_mtp_graph import _commit_packet, _decide
+
+    rows = [(accepted, prior, remaining, stop) for accepted in range(width)
+            for prior in (0, 1) for remaining in range(1, width + 2)
+            for stop in range(-1, width + 1)]
+    ids = mx.array([list(range(width))] * len(rows))
+    raw = mx.array([a for a, _, _, _ in rows])
+    final = mx.full((len(rows),), width, dtype=mx.int32)
+    meta = mx.array([[remaining, prior, -1, stop] for _, prior, remaining, stop in rows])
+    cursor = mx.array([[0, 17 + i, 9 + i, -i] for i in range(len(rows))])
+    expected, tokens = _decide(ids, raw, final, meta)
+    keep, packet, next_cursor = mx.compile(_commit_packet)(cursor, ids, raw, final, meta)
+    assert mx.array_equal(keep, expected).item()
+    assert mx.array_equal(packet, tokens).item()
+    assert next_cursor.tolist() == [
+        [width, 17 + i + k, 9 + i + k, -i] for i, k in enumerate(expected.tolist())
+    ]

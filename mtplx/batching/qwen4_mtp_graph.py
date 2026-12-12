@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import mlx.core as mx
 from mlx_lm.models.cache import ArraysCache
 
@@ -115,6 +117,59 @@ def _decide(ids, raw, final, meta):
     return keep, mx.contiguous(mx.concatenate([header, emitted], axis=1))
 
 
+@lru_cache(maxsize=1)
+def _packet_kernel():
+    # One lane per stream. The speculative window is at most four tokens.
+    return mx.fast.metal_kernel(
+        name="mtplx_qwen4_batch_packet",
+        input_names=["cursor", "ids", "accepted", "sampled", "meta"],
+        output_names=["keeps", "packet", "positions"],
+        source=r"""
+            const int b = thread_position_in_grid.x;
+            const int p = b * (W + 5);
+            const int budget = meta[b * COLS], prior = meta[b * COLS + 1];
+            const int raw = accepted[b], limit = min(budget, raw + 1);
+            int count = 0;
+            for (int j = 0; j < W; ++j) {
+                int token = -1;
+                if (j == count && j < limit) {
+                    token = prior && j == raw ? sampled[b] : ids[b * W + j + prior];
+                    for (int i = 2; i < COLS; ++i)
+                        if (token == meta[b * COLS + i]) token = -1;
+                    if (token >= 0) ++count;
+                }
+                packet[p + 5 + j] = token;
+            }
+            const int keep = 1 + min(raw, max(0, count + prior - 1));
+            keeps[b] = keep;
+            packet[p] = raw;
+            packet[p + 1] = keep;
+            packet[p + 2] = count;
+            packet[p + 3] = count < limit ? 1 : (count == budget ? 2 : 0);
+            packet[p + 4] = sampled[b];
+            positions[4 * b] = sampled[b];
+            positions[4 * b + 1] = cursor[4 * b + 1] + keep;
+            positions[4 * b + 2] = cursor[4 * b + 2] + keep;
+            positions[4 * b + 3] = cursor[4 * b + 3];
+        """,
+    )
+
+
+def _commit_packet(cursor, ids, raw, final, meta):
+    if mx.default_device() == mx.gpu and mx.metal.is_available():
+        n, width = ids.shape
+        return _packet_kernel()(
+            inputs=[cursor, ids, raw, final, meta],
+            template=[("W", width), ("COLS", meta.shape[1])],
+            grid=(n, 1, 1), threadgroup=(min(n, 32), 1, 1),
+            output_shapes=[(n,), (n, width + 5), (n, 4)],
+            output_dtypes=[mx.int32] * 3,
+        )
+    keep, packet = _decide(ids, raw, final, meta)
+    positions = mx.concatenate([final[:, None], cursor[:, 1:3] + keep[:, None], cursor[:, 3:]], axis=1)
+    return keep, packet, positions
+
+
 class RoundGraph:
     """One model, width, sampler grouping and attention bucket. No live slots captured."""
 
@@ -214,10 +269,9 @@ class RoundGraph:
         raw, final = _gpu_batched_speculative_verify(
             logits, ids[:, 1:], proposals, self.samplers, draws[:, 1, :-1], draws[:, 2, :],
         )
-        keep, packet = _decide(ids, raw, final, meta)
+        keep, packet, positions = _commit_packet(cursor, ids, raw, final, meta)
         rows = mx.arange(ids.shape[0], dtype=mx.int32)
         nxt = mx.contiguous(wide[rows, keep - 1][:, None, :])
-        positions = mx.concatenate([final[:, None], cursor[:, 1:3] + keep[:, None], cursor[:, 3:]], axis=1)
         # A copy skips the entire drafter, including its first cache write.
         if prior is None:
             self._history(draft, wide[:, :-1, :], ids[:, 1:])
