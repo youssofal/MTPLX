@@ -86,7 +86,7 @@ def _live_step(engine, program, inputs, extra_refs):
 
 
 def _draft_key(geometry):
-    keys, depth, _, draft_blocks, _, draft_cap, _ = geometry
+    keys, depth, _, draft_blocks, _, draft_cap, _, _ = geometry
     return keys, depth, draft_blocks, draft_cap
 
 
@@ -205,7 +205,7 @@ class _Runner:
         self.native.batch_mtp_feed(inputs, draft)
         if target is not None:
             self.native.batch_mtp_feed(inputs, target)
-        keys, depth, blocks, draft_blocks, _, _, copying = geometry
+        keys, depth, blocks, draft_blocks, _, _, copying, _ = geometry
         if stage == "draft":
             site_key = _draft_key(geometry)
             family = keys, depth, bool(draft_blocks)
@@ -303,7 +303,10 @@ class _Runner:
         mixed = isinstance(candidates, tuple)
         copying = candidates is not None and not mixed
         blocks, draft_blocks = _blocks(lead, end), _blocks(head, d_end)
-        geometry = (binding.keys, depth, blocks, draft_blocks, binding.cap, binding.draft_cap, copying)
+        # Only verification reads the stop list. Different widths need
+        # distinct live programs but share the same draft and trace wrapper.
+        geometry = (binding.keys, depth, blocks, draft_blocks, binding.cap, binding.draft_cap,
+                    copying, meta.shape[1])
         if geometry in self.seen:
             return self._decline(slots, "graph_trace")
         stages = {f"batch_{len(states)}": 1, f"depth_{depth}": 1}
@@ -366,7 +369,7 @@ class _Runner:
 
     def _separate(self, driver, geometry, context, draft, target, samplers, candidates,
                   overlay, publish, resume):
-        keys, depth, blocks, draft_blocks, _, _, copying = geometry
+        keys, depth, blocks, draft_blocks, _, _, copying, _ = geometry
         cursor, hidden, meta, draws = context
         states, slots, _, _, stages = publish
         # MLX specializes the trace on actual input shapes. The wrapper does

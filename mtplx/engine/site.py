@@ -2407,9 +2407,14 @@ class ReplaySite:
         Recording, checks, shadowing and fault injection stay on that path.
         """
         known = self._geometries.get(geometry)
-        if known is None or self._open is not None or len(known.entries) != 1:
+        if known is None or self._open is not None:
             return None
-        key, entry = next(iter(known.entries.items()))
+        # Match plan(): a fenced handoff and an evicted layout are not
+        # competing programs. A second active layout still requires begin().
+        active = [(k, e) for k, e in known.entries.items() if e.state not in ("fenced", "evicted")]
+        if len(active) != 1:
+            return None
+        key, entry = active[0]
         if (entry.state != "live" or entry.program is None or _runtime.mode() != "auto"
                 or not replay_allowed() or os.environ.get(MIXED_ENV, "").strip()):
             return None

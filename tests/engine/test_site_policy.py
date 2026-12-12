@@ -1134,6 +1134,7 @@ def test_a_fenced_first_round_does_not_close_its_geometry_to_the_plan():
     for step in range(2, 7):
         lane.call("g", _inputs(step))
     assert lane.kinds[2:] == ["record", "record", "verify", "native", "native"]
+    assert lane.site.live_step("g") is not None
     # A later request's first round: the live program's geometry is taken,
     # the fenced layout is MLX's, and the round after is native again.
     views["on"] = True
