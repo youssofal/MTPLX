@@ -1589,6 +1589,7 @@ class V3ContinuousScheduler:
         self._serial_rows = 0
         self._deferred_peak_bytes = 0
         self._draining: V3Slot | None = None
+        self._drain_resume = False
         self._last_prefill_slot_id: int | None = None
         self._last_decode_time_s = 0.0
         self._decode_due_s = 0.0
@@ -2875,15 +2876,17 @@ class V3ContinuousScheduler:
             self._notify_terminals(terminals)
         return True
 
-    def _try_grow_locked(self, growing: list[V3Slot]) -> bool:
+    def _try_grow_locked(
+        self, growing: list[V3Slot], *, owner: V3Slot | None = None, detach: int = 0,
+    ) -> bool:
         capacity = self.qwen4_capacity
         assert capacity is not None
         slots = list(self._active.values())
         previous = [s.reserved_tokens for s in growing]
         for s in growing:
-            s.reserved_tokens = qwen4_capacity_rows(s.total_context_tokens + s.verify_width)
-        peak = self._qwen4_peak_locked(slots)
-        if self._qwen4_growth_fits(slots, peak, growing[0]):
+            s.reserved_tokens = max(s.reserved_tokens, qwen4_capacity_rows(s.total_context_tokens + s.verify_width))
+        peak = capacity.peak(slots, draining=owner) if owner is not None else self._qwen4_peak_locked(slots)
+        if self._qwen4_growth_fits(slots, max(detach, peak), owner or growing[0]):
             self._reserved_bytes = peak
             for s in growing:
                 s.reserved_bytes = capacity.fixed_bytes + capacity.bytes_per_row * s.reserved_tokens
@@ -2892,19 +2895,41 @@ class V3ContinuousScheduler:
             s.reserved_tokens = old
         return False
 
+    def _stop_for_memory_locked(self, slot: V3Slot) -> None:
+        slot.metadata["memory_stop"] = {
+            "reason": "qwen4_cache_growth_refused",
+            "requested_tokens": slot.max_tokens,
+            "completion_tokens": slot.tokens_generated,
+        }
+        self._remove_from_phase_queues_locked(slot)
+        slot.stop_reason = StopReason.MAX_TOKENS
+        slot.phase = RequestPhase.POSTCOMMIT
+        self._postcommit.append(slot)
+        self._draining = slot
+
     def _reserve_decode_locked(self, ready: list[V3Slot]) -> list[V3Slot]:
         """Extend before verification writes. Peers pause only between committed rounds."""
         candidates = ready
-        if self._draining is not None:
-            ready = [s for s in ready if s is self._draining]
         if self._serial_peer:
             ready = [s for s in ready if s.held_at_release_epoch != self._release_epoch]
-        growing = [s for s in ready if s.needs_growth]
-        if not growing or self._try_grow_locked(growing):
+        if self._draining is not None:
+            ready = [s for s in ready if s is self._draining]
+            # Promoting a private row also builds a width-one batch.
+            growing = ready if self._drain_resume or self._draining.needs_growth else []
+        else:
+            growing = [s for s in ready if s.needs_growth]
+        if not growing:
+            return ready
+        if self._try_grow_locked(growing):
+            self._drain_resume = False
             return ready
         if self._serial_peer:
             # Only these rows need new storage. Keep serving their peers
-            # and retry the reservation once an owner or slot releases it.
+            # if shrinking the batch and parking those rows still fits.
+            if len(growing) < len(ready) and self.qwen4_capacity.growth_guard is not None:
+                slots = list(self._active.values())
+                if not self._qwen4_growth_fits(slots, self._qwen4_peak_locked(slots), growing[0]):
+                    growing = ready
             for s in growing:
                 s.held_at_release_epoch = self._release_epoch
                 s.metadata["v3_capacity_waits"] = s.metadata.get("v3_capacity_waits", 0) + 1
@@ -2917,22 +2942,34 @@ class V3ContinuousScheduler:
             # A parked peer may finish when even the compact owner can't
             # grow. A prefill can take over only *after* a decoder has
             # detached the old rectangle. Prefer already funded rows.
+            slots = list(self._active.values())
+            merged = ready
             if self._draining is not None:
                 candidates = candidates + [s for s in self._prefill if not s.cancel_event.is_set()]
+            else:
+                # A reader may have just joined without entering the physical batch.
+                ids = getattr(self.hooks, "merged_slot_ids", None)
+                if ids is not None:
+                    merged = [s for s in ready if s.slot_id in ids]
             owner = min(candidates, key=lambda s: (s.needs_growth, s.reserved_tokens))
             retry = self._draining is not owner and len(self._active) > 1
-            self._draining = owner
-            if owner.needs_growth and not (retry and self._try_grow_locked([owner])):
-                owner.metadata["memory_stop"] = {
-                    "reason": "qwen4_cache_growth_refused",
-                    "requested_tokens": owner.max_tokens,
-                    "completion_tokens": owner.tokens_generated,
-                }
-                self._remove_from_phase_queues_locked(owner)
-                owner.stop_reason = StopReason.MAX_TOKENS
-                owner.phase = RequestPhase.POSTCOMMIT
-                self._postcommit.append(owner)
+            detach = capacity.detach_peak(slots, merged)
+            if not retry or not self._try_grow_locked(
+                [owner] if owner.needs_growth else [], owner=owner, detach=detach,
+            ):
+                # Recover the most space first. A stopped row must not
+                # allocate a replacement for survivors that cannot fit.
+                victims = merged if len(merged) > 1 else self._decode_ready
+                for victim in sorted(victims, key=lambda s: s.reserved_tokens, reverse=True):
+                    self._stop_for_memory_locked(victim)
+                    if len(merged) <= 1:
+                        break
+                    detach -= victim.reserved_bytes
+                    if self._qwen4_growth_fits(slots, detach, victim):
+                        break
                 return []
+            self._draining = owner
+            self._drain_resume = False
         else:
             owner = self._draining = max(ready, key=lambda s: s.reserved_tokens)
             owner.reserved_tokens = qwen4_capacity_rows(owner.prompt_len + owner.max_tokens + owner.verify_width)
@@ -3199,12 +3236,20 @@ class V3ContinuousScheduler:
         self._remove_from_phase_queues_locked(slot)
         if self._draining is slot:
             self._draining = None
+            self._drain_resume = False
             # A smaller peer may have finished while the original large
             # decoder was parked. Rejoin only if its rectangle still fits.
             peers = list(self._active.values())
-            if peers and self.qwen4_capacity.peak(peers) > self.qwen4_capacity.budget_bytes:
+            guarded = self.qwen4_capacity.growth_guard is not None
+            if peers and (
+                # Cancellation can run off-owner. Only the owner reads
+                # the live allocator, after the driver's pending releases.
+                (guarded and phase != RequestPhase.FINISHED)
+                or not self._qwen4_growth_fits(peers, self._qwen4_peak_locked(peers), peers[0])
+            ):
                 self._draining = min(peers, key=lambda s: s.reserved_tokens)
                 self._draining.metadata["v3_capacity_drain"] = True
+                self._drain_resume = guarded
         if self.qwen4_capacity is not None:
             self._refresh_qwen4_reservation_locked()
         else:

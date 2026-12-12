@@ -182,6 +182,11 @@ class Qwen4BatchCapacity:
         rows = qwen4_capacity_rows(prompt + answer + 16 + QWEN4_SOLO_GROWTH_ROWS)
         return max(held, min(rows, self.context_rows))
 
+    def detach_peak(self, slots: list[Any], merged: list[Any]) -> int:
+        """The old rectangle survives until every private gather is evaluated."""
+        old = len(merged) * max((s.reserved_tokens for s in merged), default=0)
+        return (old + sum(s.reserved_tokens for s in slots)) * self.bytes_per_row + len(slots) * self.fixed_bytes
+
     def peak(
         self, slots: list[Any], *, serial: bool = False, serial_rows: int = 0,
         draining: Any = None,

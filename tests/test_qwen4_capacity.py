@@ -6,7 +6,7 @@ from mtplx.batching.admission import Qwen4BatchCapacity
 from mtplx.batching.v3_scheduler import (
     RequestPhase, V3ContinuousScheduler, V3RequestSpec, V3SchedulerConfig,
 )
-from test_w2_concurrency_scheduler import DeterministicV3Hooks
+from test_w2_concurrency_scheduler import DeterministicV3Hooks, VirtualClock
 
 
 def test_pi_1m_prefix_pressure_preserves_window_and_overlaps_eight_rows():
@@ -94,8 +94,11 @@ def test_bounded_turns_overlap_on_a_small_budget_without_cutting_an_answer():
 def test_draining_reservation_tracks_compact_peers_cancel_and_late_serial_owner():
     cfg = V3SchedulerConfig(max_lanes=3, total_kv_budget_bytes=50_000, kv_bytes_per_token=1,
                             enable_cow_prefix=False, enable_prefix_coalescing=False)
-    hooks = DeterministicV3Hooks(tokens_per_decode_step=4)
-    sched = V3ContinuousScheduler(config=cfg, hooks=hooks)
+    # Wall-clock descheduling during a read can retire both short peers
+    # before the page boundary, bypassing the drain this test exercises.
+    clock = VirtualClock()
+    hooks = DeterministicV3Hooks(clock=clock, tokens_per_decode_step=4)
+    sched = V3ContinuousScheduler(config=cfg, hooks=hooks, clock=clock)
     sched.qwen4_capacity = Qwen4BatchCapacity(1, 0, 50_000, 16_384)
     slots = [sched.submit(V3RequestSpec(
         request_id=str(i), prompt_ids=[i] * n, max_tokens=64, verify_width=4,
@@ -220,8 +223,6 @@ def test_grow_before_verify_or_pause_at_a_committed_boundary(budget, cancel):
 
 
 def test_overdue_cold_prompts_with_the_same_read_cost_keep_arrival_order():
-    from test_w2_concurrency_scheduler import VirtualClock
-
     clock = VirtualClock()
     hooks = DeterministicV3Hooks(clock=clock, emit_first_on_prefill_done=True)
     cfg = V3SchedulerConfig(max_lanes=8, enable_cow_prefix=False, total_kv_budget_bytes=1_000_000)
@@ -303,3 +304,68 @@ def test_memory_stop_releases_private_state_without_tail_forward_or_snapshot(mon
     ))
     assert not calls and not driver._live_slots and not driver._slot_single_caches
     assert slot.emitted_tokens == [2] and slot.metadata["memory_stop"]["completion_tokens"] == 1
+
+
+def _start_merged_decode(sched):
+    assert sched._admit_waiting()
+    for _ in range(128):
+        if not sched._prefill:
+            break
+        assert sched._run_one_prefill_chunk()
+    assert not sched._prefill and sched._run_decode_round()
+    assert all(slot.tokens_generated == 4 for slot in sched._active.values())
+
+
+@pytest.mark.parametrize("short", [128, 4089])
+def test_pressure_prices_detach_and_keeps_small_answers_when_only_one_row_must_stop(short):
+    held = 2 * 32_768
+    quotes = []
+    limit = 1_000_000
+
+    def fits(peak, slot):
+        quotes.append(peak)
+        return peak <= limit
+
+    cfg = V3SchedulerConfig(max_lanes=2, total_kv_budget_bytes=limit, kv_bytes_per_token=1,
+                            enable_cow_prefix=False, enable_prefix_coalescing=False)
+    hooks = DeterministicV3Hooks(tokens_per_decode_step=4)
+    sched = V3ContinuousScheduler(config=cfg, hooks=hooks)
+    sched.qwen4_capacity = Qwen4BatchCapacity(1, 0, limit, 1_048_576, fits)
+    large, small = [sched.submit(V3RequestSpec(
+        request_id=str(n), prompt_ids=[n] * n, max_tokens=12, verify_width=4,
+    )) for n in (32_761, short)]
+    _start_merged_decode(sched)
+    # Enough scratch for the small survivor alone. It may already have
+    # room to decode, or both rows may need a page on the same round.
+    limit = held + 4096
+    sched.run_until_idle()
+    assert held + 32_768 + 4096 in quotes
+    assert large.metadata["memory_stop"]["completion_tokens"] == large.tokens_generated == 4
+    assert "memory_stop" not in small.metadata and small.tokens_generated == small.max_tokens
+    assert sched.remaining_budget_bytes() == cfg.total_kv_budget_bytes
+
+
+def test_parked_decoders_cannot_remerge_on_static_budget_alone():
+    hooks = DeterministicV3Hooks(tokens_per_decode_step=4)
+    cfg = V3SchedulerConfig(max_lanes=3, total_kv_budget_bytes=100_000, kv_bytes_per_token=1,
+                            enable_cow_prefix=False, enable_prefix_coalescing=False)
+    sched = V3ContinuousScheduler(config=cfg, hooks=hooks)
+    limit = 100_000
+    sched.qwen4_capacity = Qwen4BatchCapacity(1, 0, limit, 1_048_576, lambda n, slot: n <= limit)
+    a, b, c = [sched.submit(V3RequestSpec(
+        request_id=str(i), prompt_ids=[i] * n, max_tokens=length, verify_width=4,
+    )) for i, (n, length) in enumerate(((8185, 12), (128, 8), (128, 12)))]
+    _start_merged_decode(sched)
+    limit = 41_000  # fit the detach, not the wider rectangle
+
+    def pressure_on_departure(mb, contexts):
+        nonlocal limit
+        limit = 22_000  # fit the next private row, not the rejoin
+
+    hooks.on_decode_hook = pressure_on_departure
+    assert sched.step() and b.phase == RequestPhase.FINISHED
+    assert sched.step() and (a.tokens_generated, c.tokens_generated) == (4, 8)
+    hooks.on_decode_hook = None
+    limit = 100_000
+    sched.run_until_idle()
+    assert a.tokens_generated == c.tokens_generated == 12

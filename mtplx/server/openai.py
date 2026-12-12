@@ -35918,6 +35918,8 @@ class _Qwen4BatchedExecutionDriver:
             for idx, sid in enumerate(old_ids):
                 if sid in ids or sid not in self._live_slots:
                     continue
+                if getattr(self._live_slots[sid], "metadata", {}).get("memory_stop"):
+                    continue
                 row = extract_qwen4_slot_cache(self._active_cache, idx)
                 self._slot_single_caches[sid] = row
                 detached.extend(row)
@@ -37354,17 +37356,22 @@ class _Qwen4BatchedExecutionDriver:
             capture_final_state = bool(
                 slot_state.extra.get("capture_final_state", bank is not None)
             )
+            memory_stop = getattr(slot_ref, "metadata", {}).get("memory_stop")
             publish = (
                 getattr(slot_ref, "error", None) is None
                 and getattr(slot_ref, "stop_reason", None) not in (StopReason.CANCELLED, StopReason.ERROR)
                 # A memory stop cannot fund a final tail forward or bank copy.
-                and not getattr(slot_ref, "metadata", {}).get("memory_stop")
+                and not memory_stop
                 and (bank is not None if commit_ok else capture_final_state)
             )
             if self._active_cache is not None and sid in self._active_slot_ids:
                 # Settle the outgoing row with the survivors before forwarding
                 # its tail. A cancelled row never needs a private copy.
-                self._retain_cohort(tuple(i for i in self._active_slot_ids if i != sid), park=publish)
+                if memory_stop:
+                    # The pressure path funded compact survivors only.
+                    self._retain_cohort((), park=True)
+                else:
+                    self._retain_cohort(tuple(i for i in self._active_slot_ids if i != sid), park=publish)
             slot_cache = self._slot_single_caches.pop(sid, None)
             slot_mtp_cache = self._slot_single_mtp_caches.pop(sid, None)
             if publish and slot_cache is not None:
@@ -37546,6 +37553,10 @@ class _ServerV3SchedulerHooks:
     @property
     def suspended_solo_unread(self) -> int:
         return getattr(_SERIAL_V3_YIELD_TLS, "solo_unread", 0)
+
+    @property
+    def merged_slot_ids(self) -> tuple[int, ...]:
+        return self.qwen4_driver._active_slot_ids if self.qwen4_driver is not None else ()
 
     def prefill_chunk(
         self,
