@@ -171,6 +171,7 @@ class InklingBatchRequest:
     generation_limits: dict[str, Any] = field(default_factory=dict)
     solo_runner: Callable[[], dict[str, Any]] | None = None
     cancel_error: Callable[["InklingBatchRequest"], BaseException] | None = None
+    defer_reply: bool = False
 
     def __post_init__(self) -> None:
         self.prompt_ids = tuple(int(t) for t in self.prompt_ids)
@@ -197,7 +198,55 @@ class InklingBatchResult:
     decode_elapsed_s: float
     prompt_eval_time_s: float
     max_batch_size_observed: int = 1
-    final_state: GenerationFinalState | None = None
+    final_state: GenerationFinalState | _InklingReply | None = None
+
+
+@dataclass(slots=True)
+class _InklingReply:
+    """One detached row. Only the stream writer can consume a deferred reply."""
+
+    cache: list[Any] | None
+    bank: DraftPromptBank
+    prompt_ids: list[int]
+    vision_splice: Any
+    generated_token_ids: tuple[int, ...]
+    finish_reason: str
+    prompt_boundary_logits: Any
+    prompt_gdn_boundaries: tuple
+
+    @property
+    def safe_to_commit(self):
+        # The history gate checks the written ids before the owner runs the
+        # pending anchor. Only the completed GenerationFinalState can be banked.
+        return self.cache is not None
+
+    def finish_inkling_reply(self, rt, *, logits=None, hidden=None, peers=True, cancel=None):
+        cache, self.cache = self.cache, None
+        if cache is None:
+            return None, "already_consumed"
+        if logits is None:
+            with attention_phase("decode_verify"), observe_dflash2_prefill(self.bank.ctx):
+                logits, hidden = rt.forward_ar(
+                    mx.array([[self.generated_token_ids[-1]]]), cache=cache, logits_keep=1, return_hidden=True
+                )
+        if logits is None or hidden is None:
+            return None, "missing_final_row"
+        if peers:
+            mx.async_eval(logits, hidden, [layer.state for layer in cache])
+        else:
+            settle_owner_work(logits, hidden)
+        if cancel is not None and cancel.is_set():
+            return None, "cancelled"
+        end = len(self.prompt_ids) + len(self.generated_token_ids)
+        ring = self.bank.final_snapshot(self.prompt_ids, self.vision_splice, self.generated_token_ids)
+        if ring is None or any(getattr(c, "offset", end) != end for c in cache):
+            return None, "unpaired_state"
+        return GenerationFinalState(
+            cache, logits, hidden, None, self.generated_token_ids, True, self.finish_reason,
+            prompt_boundary_logits=self.prompt_boundary_logits,
+            prompt_gdn_boundaries=self.prompt_gdn_boundaries,
+            final_block_draft_ring=ring,
+        ), None
 
 
 class _BatchSlot:
@@ -294,7 +343,7 @@ class _BatchSlot:
         self.prompt_boundary_logits = None
         self.prompt_boundaries = ()
         self.reply_growth_check = None
-        self.final_state: GenerationFinalState | None = None
+        self.final_state: GenerationFinalState | _InklingReply | None = None
         self.dflash_ctx: Any = None
         self.dflash_history: dict[str, Any] = {}
         self.dflash_calib: TreeCalib | None = None
@@ -495,34 +544,25 @@ class _BatchSlot:
         if ctx.logical_len != offset or any(getattr(c, "offset", offset) != offset for c in cache):
             self.decline_reply("offset_mismatch")
             return
-        if logits is None:
-            with attention_phase("decode_verify"), observe_dflash2_prefill(ctx):
-                logits, hidden = rt.forward_ar(
-                    mx.array([[self.tokens[-1]]]), cache=cache, logits_keep=1, return_hidden=True
-                )
-        if logits is None or hidden is None:
-            self.decline_reply("missing_final_row")
-            return
-        if peers:
-            # Submit every detached row now. The writer and surviving streams
-            # run on this owner, so neither needs a blocking host read here.
-            mx.async_eval(logits, hidden, [layer.state for layer in cache])
-        else:
-            settle_owner_work(logits, hidden)
-        if self.request.cancel_requested():
-            self.cancelled = True
-            return
-        ring = self.reply_bank.final_snapshot(self.prompt_ids, self.request.vision_splice, self.tokens)
-        if ring is None or any(getattr(c, "offset", end) != end for c in cache):
-            self.decline_reply("unpaired_state")
-            return
-        self.final_state = GenerationFinalState(
-            cache, logits, hidden, None, tuple(self.tokens), True,
+        reply = _InklingReply(
+            cache, self.reply_bank, self.prompt_ids, self.request.vision_splice, tuple(self.tokens),
             _finish_reason_from_tokens(self.tokens, stop_token_ids=self.stop, max_tokens=self.request.max_tokens),
-            prompt_boundary_logits=self.prompt_boundary_logits,
-            prompt_gdn_boundaries=self.prompt_boundaries,
-            final_block_draft_ring=ring,
+            self.prompt_boundary_logits, self.prompt_boundaries,
         )
+        if peers and logits is None and self.request.defer_reply:
+            # Enqueue the private copy before filtering. Native replay waits
+            # for its inputs, so leave the anchor to the existing final writer.
+            mx.async_eval([layer.state for layer in cache])
+            self.final_state = reply
+            self.dflash_history["reply_pending"] = True
+            return
+        self.final_state, reason = reply.finish_inkling_reply(
+            rt, logits=logits, hidden=hidden, peers=peers, cancel=self.request.cancel_event
+        )
+        if reason == "cancelled":
+            self.cancelled = True
+        elif reason:
+            self.decline_reply(reason)
 
     def decline_reply(self, reason):
         self.dflash_history["reply_decline"] = reason

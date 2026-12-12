@@ -42896,9 +42896,11 @@ def _store_generation_final_history_snapshot(
         _flight(state).pc(session_id, {"action": "generation_final", **outcome})
         return outcome
     bank_token_ids = compatibility.get("token_ids") or prompt_ids
-    bank_values = _generation_final_bank_values(
-        state,
-        final_state,
+    finish_reply = (
+        getattr(final_state, "finish_inkling_reply", None)
+        if _bank_backend_id(state) == "inkling2_loop" else None
+    )
+    bank_args = dict(
         # Both sides in the bank's view. For an image prompt the compatibility
         # check returns content-keyed ids for prompt plus answer, the same
         # length as the raw ids; compared with the raw prompt they parted at
@@ -42907,7 +42909,8 @@ def _store_generation_final_history_snapshot(
         final_token_ids=bank_token_ids,
         prefer_prompt_boundary=bool(compatibility.get("use_prompt_boundary")),
     )
-    token_ids = bank_values.pop("token_ids")
+    if finish_reply is None:
+        bank_values = _generation_final_bank_values(state, final_state, **bank_args)
     lock_started = time.perf_counter()
     acquired = state.lock.acquire(blocking=False)
     _record_phase(timing, "lock_wait_s", lock_started)
@@ -42920,6 +42923,23 @@ def _store_generation_final_history_snapshot(
             "timing": timing,
         }
     try:
+        if finish_reply is not None:
+            # Only the session worker that accepted this stream owns its last
+            # token. Normal stream teardown can already have set cancel_event.
+            if not state.model_scheduler.is_owner_thread():
+                raise RuntimeError("Inkling reply must finish on the model owner")
+            reply_started = time.perf_counter()
+            final_state, reason = finish_reply(state.runtime)
+            _record_phase(timing, "inkling_reply_s", reply_started)
+            generated["_final_state"] = final_state
+            if reason:
+                LOGGER.warning("Inkling batch reply checkpoint declined: %s", reason)
+                return {
+                    "stored": False, "mode": "unsafe", "reason": f"inkling_reply_{reason}",
+                    "elapsed_s": time.perf_counter() - started, "timing": timing,
+                }
+            bank_values = _generation_final_bank_values(state, final_state, **bank_args)
+        token_ids = bank_values.pop("token_ids")
         phase_started = time.perf_counter()
         bank_metadata = _generation_final_bank_metadata(
             state,
@@ -44895,6 +44915,7 @@ def _run_inkling_mtp_batch_generation_dispatched(
     *,
     response_id: str | None,
     kwargs: dict[str, Any],
+    defer_reply: bool = False,
 ) -> dict[str, Any]:
     from mtplx.models.inkling.batch_generation import InklingBatchRequest
 
@@ -44972,6 +44993,7 @@ def _run_inkling_mtp_batch_generation_dispatched(
         request_observability=dict(request_observability),
         generation_limits=dict(generation_limits),
         solo_runner=lambda: _run_generation(state, prompt_ids, **solo_kwargs),
+        defer_reply=defer_reply,
         cancel_error=lambda item: _StreamCancelled(
             f"request {item.request_id} cancelled"
         ),
@@ -47707,6 +47729,7 @@ def _run_generation_dispatched(
             prompt_ids,
             response_id=response_id,
             kwargs=kwargs,
+            defer_reply=batch_key == "chat.stream" and kwargs.get("commit_final_state_to_bank") is False,
         )
     if _use_live_mtp_batch(state, effective_mode=effective_mode):
         return _run_mtp_batch_generation_dispatched(
