@@ -545,9 +545,9 @@ class InklingRuntime(MTPLXRuntime):
                 wide = engine_site.warm(self, widths=wide_widths)
                 self.engine_warm.setdefault("widths", {}).update(wide.get("widths") or {})
                 self.engine_warm["widest_seconds"] = wide.get("seconds")
-            # The DSpark round as one program for 1 to 7 proposals (lane L7), recorded and checked
-            # before ready, so no request records; the pool below is read after it. The variant the
-            # served loop runs: the committing round unless MTPLX_INKLING_ROUND_COMMIT=0.
+            # Warm every sampled DSpark depth for the cost table. With a block
+            # drafter attached, only the endpoints of the two additional sampler
+            # modes warm here. The pool is measured after all widest programs.
             self.round_warm = (round_program.warm(self, commit=round_commit_enabled())
                                if self.drafter is not None else {"skipped": "no drafter"})
             # Pre-warm DFlash2 native tree-verify replay buckets and self-calibrate AdaptiveTreeBudget

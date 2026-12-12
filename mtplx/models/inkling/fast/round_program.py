@@ -3071,7 +3071,7 @@ def warm(rt, proposals=None, *, length: int = 1100, seed: int = 20261121, temper
         if k in report["counts"]:
             report["counts"][k]["verify_forward_ms"] = calibrated[k]["verify_forward_ms"]
 
-    # Also pre-warm the two production geometries that almost every real request hits:
+    # Also pre-warm the two other production geometries:
     #   1. Filtered sampled (top_p/top_k nucleus words: data-driven, one program serves every
     #      filtered sampled request regardless of temperature/top_p/top_k/min_p values),
     #   2. Greedy (temperature=0.0).
@@ -3080,7 +3080,16 @@ def warm(rt, proposals=None, *, length: int = 1100, seed: int = 20261121, temper
     if proposals_explicit is False and live:
         from . import nucleus as fast_nucleus
 
-        extra_widths = tuple(k for k in (1, 2, 3, 4, 5, 6, 7) if k in live)
+        extra_widths = tuple(live)
+        if (getattr(rt, "dflash2", None) is not None
+                and getattr(rt, "dflash2_verifier", None) is not None
+                and len(live) == MAX_PROPOSALS):
+            # The block drafter owns normal traffic. All sampled depths above
+            # still calibrate the fallback. Exercise the shortest and widest
+            # filtered/greedy programs for the tail and the pool high-water mark.
+            # Intermediate depths retain the normal record and first-use checks.
+            extra_widths = (1, MAX_PROPOSALS)
+            report["deferred_extra_widths"] = live[1:-1]
         extra_modes = [
             ("filtered", 1.0, 1.0, True),
             ("greedy", 0.0, 0.0, False),
