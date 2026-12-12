@@ -202,8 +202,9 @@ def test_concurrent_inkling_dflash2_streams_do_not_cross_count_rounds(
 
     class _FakeCtx:
         def __init__(self) -> None:
-            self.stored = 8
-            self.logical_len = 8
+            self.window = 8
+            self.stored = 3
+            self.logical_len = 3
             self.missing_window_rows = 0
 
     class _SharedDFlash2:
