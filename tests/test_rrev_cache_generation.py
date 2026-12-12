@@ -1671,8 +1671,13 @@ def test_r3_p1_cancelled_block_prefill_reports_completed_chunks_and_tokens(
     assert out.stats.prefill_native_pct == 0.0
     assert out.stats.new_prefill_tokens == 4096
     assert out.stats.v3_runtime_receipt["prefill_total_steps"] == 1
-    assert len(events) == 1
-    assert events[0]["phase"] == "cancelled"
-    assert events[0]["tokens_done"] == 4096
-    assert events[0]["tokens_total"] == 4500
-    assert events[0]["new_prefill_tokens"] == 4096
+    assert [event["phase"] for event in events] == ["started", "cancelled"]
+    started, cancelled = events
+    assert started["prompt_tokens"] == started["tokens_total"] == 4500
+    assert started["tokens_done"] == started["cached_tokens"] == 0
+    assert started["new_prefill_tokens"] == 4500
+    assert started["elapsed_s"] == 0.0
+    assert started["started_s"] == cancelled["started_s"]
+    assert cancelled["tokens_done"] == 4096
+    assert cancelled["tokens_total"] == 4500
+    assert cancelled["new_prefill_tokens"] == 4096
