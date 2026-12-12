@@ -1947,6 +1947,7 @@ def test_v3_prefill_windows_128k_qsa_mtp_history_and_alignment_gate(monkeypatch)
         slot.prompt_tokens_done += res.tokens_consumed
         slot_state.prompt_tokens_done = slot.prompt_tokens_done
 
+    assert slot.metadata["qwen4_prefill"] == {"prefill_total_steps": 32, "prefill_native_steps": 0}
     assert sum(mtp_rows_seen) == 8_192
     flat_toks = [t for chunk_t in mtp_toks_seen for t in chunk_t]
     assert len(flat_toks) == 8_192
@@ -2215,6 +2216,7 @@ def test_gpu_v3_128k_warm_restore_windows_mtp_history_and_preserves_exact_restor
     slot_a, _ = _run_prefill_slot(101, prompt_131072, "sess-cross-128k")
     assert slot_a.metadata.get("session_cache_hit") is True
     assert slot_a.prefix_restored_tokens == 131_071
+    assert slot_a.metadata["qwen4_prefill"]["prefill_total_steps"] == 1
     mtp_a = driver._slot_single_mtp_caches[101]
     mtp_a_rows = driver._cache_offset(mtp_a)
     assert mtp_a_rows is not None
@@ -2278,6 +2280,7 @@ def test_gpu_v3_128k_warm_restore_windows_mtp_history_and_preserves_exact_restor
     slot_c, _ = _run_prefill_slot(301, prompt_exact, "sess-exact-serial")
     assert slot_c.metadata.get("session_cache_hit") is True
     assert slot_c.prefix_restored_tokens == 131_072
+    assert slot_c.metadata["qwen4_prefill"]["prefill_total_steps"] == 0
     assert driver._slot_mtp_position_bases[301] == 122_880
     assert 301 in driver._slot_single_mtp_caches
     assert driver._cache_offset(driver._slot_single_mtp_caches[301]) == 8_191

@@ -36059,6 +36059,7 @@ class _Qwen4BatchedExecutionDriver:
         first_prefill = not slot_state.extra.get("_session_restore_attempted")
         # A zero count distinguishes a target-only Qwen4 turn from other V3 drivers.
         slot.metadata.setdefault("qwen4_drafted_tokens", 0)
+        pf = slot.metadata.setdefault("qwen4_prefill", {"prefill_total_steps": 0, "prefill_native_steps": 0})
         if "_mtp_window_tokens" not in slot_state.extra:
             slot_state.extra["_mtp_window_tokens"] = self._resolve_mtp_window_tokens(
                 int(slot.prompt_len)
@@ -36339,6 +36340,9 @@ class _Qwen4BatchedExecutionDriver:
             rows_scope = qsa_rows_target(((slot.prompt_len + 255) // 256) * 256)
         with attention_phase("prefill"):
             embedded = vision.embeddings(self.lm.model.embed_tokens, x, chunk) if vision is not None else None
+            from mtplx.generation import _record_process_prefill_steps, _snapshot_prefill_custom_kernels
+
+            before, failed = _snapshot_prefill_custom_kernels()
             # Only the trunk uses image coordinates. Draft history and decode
             # share the draft head's cache-relative positions.
             with rows_scope, (vision.scope() if vision is not None else nullcontext()):
@@ -36346,6 +36350,17 @@ class _Qwen4BatchedExecutionDriver:
                     logits = self.model(x, cache=cache)
                 else:
                     logits = self.model(x, cache=cache, input_embeddings=embedded)
+            # Only count trunk chunks that used custom Metal without a decline.
+            # Tower work, restored prefixes and draft-history reads do not qualify.
+            calls, fallbacks = _snapshot_prefill_custom_kernels()
+            native = int(calls > before and fallbacks == failed)
+            if not native and pf["prefill_total_steps"] == pf["prefill_native_steps"]:
+                logging.getLogger(__name__).warning(
+                    "Qwen4 prefill slot %s: %s custom calls, %s declines", sid, calls - before, fallbacks - failed
+                )
+            pf["prefill_total_steps"] += 1
+            pf["prefill_native_steps"] += native
+            _record_process_prefill_steps(native, 1)
             widened = getattr(self.lm.model, "_last_widened", None)
             if mtp_cache is not None and widened is not None:
                 _win_start_tok = int(slot_state.extra.get("_mtp_window_start_tok", 1) or 1)
@@ -47212,6 +47227,12 @@ def _run_v3_scheduler_generation_dispatched(
         from mtplx.batching.qwen4_mtp import request_stats
 
         v3_slot_stats.update(request_stats(slot))
+    if "qwen4_prefill" in slot.metadata:
+        pf = slot.metadata["qwen4_prefill"]
+        v3_slot_stats.update(pf)
+        missed = pf["prefill_total_steps"] - pf["prefill_native_steps"]
+        if missed:
+            v3_slot_stats.setdefault("decline_counters", {})["qwen4_prefill_incomplete"] = missed
     if "v3_vision_rows" in slot.metadata:
         v3_slot_stats["v3_vision_rows"] = slot.metadata["v3_vision_rows"]
         v3_slot_stats["v3_rope_delta"] = slot.rope_delta
