@@ -827,7 +827,9 @@ def _prefill_slot(
         slot.dflash_calib = TreeCalib()
 
     prompt = None
-    if getattr(rt, "tokenizer", None) is not None and hasattr(rt, "forward_ar"):
+    if req.vision_splice is not None or (getattr(rt, "tokenizer", None) is not None and hasattr(rt, "forward_ar")):
+        if req.vision_splice is not None and req.vision_splice.cursor:
+            req.vision_splice.reset()
         bank = prompt_bank(rt, req.session_bank, slot.dflash_ctx, len(slot.prompt_ids), slot.dflash_history)
         try:
             prefill_obs = (
@@ -3661,7 +3663,8 @@ class InklingMTPBatchService:
                 # per-request sinks to suspend. Never run a nested generation.
                 if owner is not None and owner.has_higher_priority_pending():
                     with owner.preemption_guard(lambda: None):
-                        owner.yield_to_higher_priority(one_batch_prefix="postcommit.stream.final:")
+                        if not owner.yield_to_higher_priority(one_batch_prefix="postcommit.stream.final:"):
+                            owner.yield_to_higher_priority(one_batch_prefix="inkling.vision")
                 # Dynamically admit newly arriving requests up to decode_batch_max,
                 # pricing the padded batch merge delta before admitting each arrival.
                 room = self.decode_batch_max - len(active_pairs)

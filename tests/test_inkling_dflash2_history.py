@@ -509,7 +509,11 @@ def test_tool_tail_publishes_before_unrelated_peer_drains():
             assert owner.is_owner_thread()
             order.append("published")
             session.end_response_tail(tail, {"stored": True})
-            submit("continuation", 2).add_done_callback(continued)
+            def encode():
+                order.append("image")
+                submit("continuation", 2).add_done_callback(continued)
+
+            owner.submit_foreground(encode, batch_key="inkling.vision", priority=2)
 
         def continued(_):
             order.append("continued")
@@ -530,6 +534,72 @@ def test_tool_tail_publishes_before_unrelated_peer_drains():
         owner.submit_foreground(pump).result(timeout=10)
         owner.submit_foreground(lambda: None).result(timeout=3)
         assert len(tool.result()["tokens"]) == 3 and len(peer.result()["tokens"]) == 18
-        assert order == ["published", "continued", "peer", "other"]
+        assert order == ["published", "image", "continued", "peer", "other"]
     finally:
         owner.shutdown(wait=True, cancel_futures=True)
+
+
+def test_late_images_keep_order_across_a_tool_turn_and_changed_pixels():
+    rt, bank = _tiny(), _bank()
+    service = batch.InklingMTPBatchService(SimpleNamespace(runtime=rt), batch_wait_s=0, auto_schedule=False)
+    images, arrivals = [], []
+    ids = [1, 92, 92, *range(27), 92, *range(66)]
+
+    def media(last):
+        rows = mx.concatenate([mx.random.normal((n, 64), key=mx.random.key(d))
+                               for n, d in ((2, 12), (1, last))])
+        return VisionSplice(92, rows, image_digests=(12, last), pad_counts=(2, 1))
+
+    def submit(name, prompt, count, **kw):
+        return service.submit(batch.InklingBatchRequest(
+            name, tuple(prompt), count, SamplerConfig(temperature=0), stop_token_ids=frozenset(), **kw,
+        ))
+
+    def arrive(_):
+        if not arrivals:
+            image = media(23)
+            images.append(image)
+            arrivals.append(submit("image", ids, 4, session_id="a", session_bank=bank, vision_splice=image))
+
+    peer = submit("text", list(range(81)), 18, token_callback=arrive)
+    first = submit("first", list(range(87)), 9)
+    assert service.pump_once()
+    assert len(first.result()["tokens"]) == 9 and len(peer.result()["tokens"]) == 18
+    reply = arrivals[0].result()
+    assert reply["stats"]["active_batch_size"] == 3
+    assert reply["stats"]["inkling_draft_sampling"]["drafter"] == "dflash2"
+    solo = _generate(rt, ids, splice=media(23), max_tokens=4)
+    assert reply["tokens"] == solo.tokens
+    np.testing.assert_allclose(reply["_final_state"].final_logits, solo.final_state.final_logits, atol=2e-5)
+    assert images[0].remaining() == 0
+    # A tool continuation restores the two old images and reads just the third.
+    more = ids + [5, 92, 7]
+    splice = VisionSplice(92, mx.concatenate([images[0].embeddings, mx.ones((1, 64))]),
+                          image_digests=(12, 23, 42), pad_counts=(2, 1, 1))
+    continuation = submit("tool", more, 3, session_id="a", session_bank=bank, vision_splice=splice)
+    changed = submit("different", ids, 3, session_id="b", session_bank=bank, vision_splice=media(34))
+    assert service.pump_once()
+    assert continuation.result()["stats"]["cached_tokens"] == len(ids)
+    assert splice.remaining() == 0
+    assert changed.result()["stats"]["cached_tokens"] <= ids.index(92, 3)
+    assert changed.result()["tokens"] == _generate(rt, ids, splice=media(34), max_tokens=3).tokens
+
+
+def test_vision_reply_checks_order_without_replaying_the_tower(monkeypatch):
+    from mtplx.server import openai
+    from tests.test_one_copy_postcommit import _state
+
+    state = _state(_bank(), one_copy=False)
+    state.runtime = _tiny()
+    pixels = [b"left", b"right"]
+    keys = tuple(map(openai._image_content_digest, pixels))
+    splice = VisionSplice(92, mx.ones((3, 64)), cursor=3, image_digests=keys, pad_counts=(2, 1))
+    monkeypatch.setattr(openai, "_prepare_chat_image_parts", lambda *a: ([], pixels))
+    monkeypatch.setattr(openai, "_postcommit_next_turn_prefix_ids", lambda *a, **kw: [1, 92, 2, 92, 3])
+    monkeypatch.setattr(openai, "_materialize_vision_splice", lambda *a, **kw: pytest.fail("second tower pass"))
+    args = dict(messages=[], assistant_content="ok", assistant_tool_calls=None, thinking_enabled=False,
+                served_inkling_splice=splice)
+    ids, observed = openai._history_ids_for_postcommit(state, **args)
+    assert ids == [1, 92, 92, 2, 92, 3] and observed is splice and splice.cursor == 3
+    pixels.reverse()
+    assert openai._history_ids_for_postcommit(state, **args) == ([], None)

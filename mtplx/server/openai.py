@@ -8936,8 +8936,9 @@ async def _materialize_vision_splice_observed(
     started = time.perf_counter()
     try:
         if getattr(state.runtime, "backend_id", None) == "inkling2_loop":
-            future = state.model_scheduler.submit_foreground(
-                _materialize_vision_splice, state, images, prompt_ids, timing=timing, batch_key="inkling.vision"
+            future = _submit_foreground_model_work(
+                state, _materialize_vision_splice, state, images, prompt_ids, timing=timing,
+                batch_key="inkling.vision", priority=2,
             )
             return await asyncio.wrap_future(future)
         return await asyncio.to_thread(
@@ -41580,6 +41581,7 @@ def _history_ids_for_postcommit(
     session_id: str | None = None,
     stored_reasoning: Mapping[int, str] | Sequence[str | None] | None = None,
     timing: dict[str, Any] | None = None,
+    served_inkling_splice: Any = None,
 ) -> tuple[list[int], Any]:
     """Retokenized next-turn history ids, plus a VisionSplice when the
     history carries images.
@@ -41842,6 +41844,15 @@ def _history_ids_for_postcommit(
     if not postcommit_vision_images or not history_ids:
         return list(history_ids or []), None
     try:
+        # Compatibility needs image identity and row counts only. Another
+        # stream may already have evicted these embeddings from the tower cache.
+        if served_inkling_splice is not None:
+            splice = served_inkling_splice
+            if tuple(_image_content_digest(raw) for raw in postcommit_vision_images) != splice.image_digests:
+                return [], None
+            return _expand_image_pads(
+                list(history_ids), image_pad_id=splice.image_pad_token_id, pad_counts=splice.pad_counts,
+            ), splice
         expanded_ids, history_splice = _materialize_vision_splice(
             state, postcommit_vision_images, list(history_ids), timing=timing
         )
@@ -41979,6 +41990,11 @@ def _generation_final_postcommit_compatibility(
             else None
         ),
         timing=timing,
+        served_inkling_splice=(
+            prompt_vision_splice
+            if prompt_vision_splice is not _PROMPT_SPLICE_UNKNOWN and _bank_backend_id(state) == "inkling2_loop"
+            else None
+        ),
     )
     _record_phase(timing, "history_s", history_started)
 
@@ -44398,7 +44414,6 @@ def _use_live_inkling_mtp_batch(
         or kwargs.get("constraint_spec") is not None
         or kwargs.get("client_controls")
         or kwargs.get("first_token_logprobs_top_k") is not None
-        or kwargs.get("vision_splice") is not None
     ):
         return False, False
     config = _scheduler_config_from_args(state.args)
@@ -44800,6 +44815,7 @@ def _run_inkling_mtp_batch_generation_dispatched(
         session_template_hash=kwargs.get("session_template_hash"),
         session_draft_head_identity=kwargs.get("session_draft_head_identity"),
         session_policy_fingerprint=kwargs.get("session_policy_fingerprint"),
+        vision_splice=kwargs.get("vision_splice"),
         commit_prompt_state_to_bank=bool(
             kwargs.get("commit_prompt_prefix_to_bank", True)
         ),

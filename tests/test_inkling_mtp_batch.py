@@ -671,6 +671,12 @@ def test_server_mtp_batch_validation_and_inkling_routing(monkeypatch):
         state, effective_mode="mtp", kwargs={"request_observability": {}}
     ) == (True, True)
 
+    for mode in ("serial", "ar_batch", "mtp_batch", "cooperative"):
+        state.args.scheduler_mode = mode
+        assert srv._use_live_inkling_mtp_batch(
+            state, effective_mode="mtp", kwargs={"vision_splice": object()}
+        ) == (True, True)
+
     # Explicit AR mode stays out of Inkling MTP batch (uses fixed ar_batch_service).
     assert srv._use_live_inkling_mtp_batch(
         state, effective_mode="ar", kwargs={"request_observability": {}}
@@ -1422,15 +1428,17 @@ def test_p1_7_thinking_guard_batch_route_and_pending_anchor_invariant(monkeypatc
     monkeypatch.setattr(srv, "_begin_smart_fan_request", lambda *a, **k: None)
     monkeypatch.setattr(srv, "_end_smart_fan_request", lambda *a, **k: None)
 
+    splice = object()
     out = srv._run_inkling_mtp_batch_generation_dispatched(
         fake_state,
         [1, 10],
         response_id="tg-http-1",
-        kwargs={"request_observability": {"request_enable_thinking": True, "request_thinking_budget": 4}},
+        kwargs={"vision_splice": splice, "request_observability": {"request_enable_thinking": True, "request_thinking_budget": 4}},
     )
     assert out["text"] == "ok"
     assert len(submitted_reqs) == 1
     assert submitted_reqs[0].thinking_guard is sentinel_guard
+    assert submitted_reqs[0].vision_splice is splice
 
     # Part 2: When an accepted draft token engages ThinkingGuard steering mid-round,
     # it must remain pending (not committed in kept_by_row AND re-fed as anchor).
