@@ -18648,7 +18648,7 @@ def _open_agent_client_on_running_server(
         )
         if opened.get("ok") and client == "deepseek-harness":
             _print_serve_start_line(
-                f"Opened {name}'s browser app at {opened.get('url')} (pid {opened.get('pid')}), "
+                f"Opened {name}'s browser app at {opened['address']} (pid {opened.get('pid')}), "
                 "with its telemetry, vendor session log and feedback uploads off. "
                 f"Stop it with: kill {opened.get('pid')}"
             )
@@ -20884,7 +20884,7 @@ def _connect_deepseek_harness(
         print(f"  its MTPLX home: {payload['home']} (your own ~/.dsh is not touched)")
         print("  telemetry, the vendor session log and feedback uploads are off")
         if payload.get("opened") and surface == "web":
-            print(f"  opened its browser app at {payload.get('url')} (pid {payload.get('pid')})")
+            print(f"  opened its browser app at {result['address']} (pid {payload.get('pid')})")
         elif payload.get("opened"):
             print(f"  opened it in {payload.get('terminal') or 'Terminal'}")
         else:

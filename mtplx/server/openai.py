@@ -4336,7 +4336,7 @@ def _open_agent_client_later(state: Any, *, delay_s: float = 1.0) -> None:
         if pid and client == "deepseek-harness":
             atexit.register(agent_clients.end_desktop_copy, client, int(pid), app)
             _startup_line(
-                f"{name} opened as {app_phrase} at {result.get('url')} (pid {pid}); "
+                f"{name} opened as {app_phrase} at {result['address']} (pid {pid}); "
                 "it closes when this server stops. Its telemetry, its vendor session "
                 "log and feedback uploads are off."
             )
