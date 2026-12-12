@@ -530,6 +530,7 @@ class DFlash2Bridge:
         presence_penalty: float = 0.0,
         frequency_penalty: float = 0.0,
         copy_ids: Sequence[int] | None = None,
+        commit_limit: Callable[[list[int]], int] | None = None,
         stop_token_ids: Iterable[int] = (),
         remaining: int | None = None,
         rng: np.random.Generator | None = None,
@@ -708,6 +709,16 @@ class DFlash2Bridge:
             )
         )
 
+        # Cancellation can arrive during verification, and a guard can engage partway
+        # through a branch. Keep the anchor exactly once even if no new token survives.
+        if commit_limit is not None:
+            limit = commit_limit(ver.emitted_tokens)
+            if limit < len(ver.emitted_tokens):
+                path = ver.path_rows[:max(1, limit)]
+                ver = TreeVerificationResult(
+                    len(path) - 1, path, ver.emitted_tokens[:limit], True, len(path), ver.node_outcomes,
+                )
+
         # 6. Commit ONLY the accepted path rows into target KV/conv AND DFlash2 ContextKv.
         # Chain commit + observe lazily without a blocking mx.eval sync so GPU work overlaps
         # with calibration, streaming, and next-round Python tree preparation.
@@ -732,7 +743,9 @@ class DFlash2Bridge:
         last_logits = target_logits[ver.path_rows[-1]][None, None] if ver.path_rows else None
 
         # 7. Update online TreeCalib from verified node outcomes.
-        for _node_idx, depth, q_prob, accepted, is_copy in ver.node_outcomes:
+        for node, depth, q_prob, accepted, is_copy in ver.node_outcomes:
+            if accepted and node not in ver.path_rows:
+                break
             self.calib.observe(q_prob, depth, accepted, is_copy=is_copy)
         t_verify_end = perf_counter()
 

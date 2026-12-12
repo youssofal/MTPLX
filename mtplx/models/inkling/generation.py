@@ -11,6 +11,7 @@ import mlx.core as mx
 import numpy as np
 
 from mtplx.attention_context import attention_phase
+from mtplx.context_copy import JoinedTokens
 from mtplx.engine import runtime as _native_engine
 from mtplx.generation import (
     ClientControlledDraw,
@@ -1028,6 +1029,19 @@ def _stream_body(
             if visible:
                 token_callback(visible)
 
+    def draft_commit_limit(emitted):
+        if abort_check and abort_check():
+            return 0
+        if guard is not None and not guard.dormant:
+            kept = []
+            working = JoinedTokens(tokens, kept)
+            for token in emitted:
+                kept.append(token)
+                guard.observe(working)
+                if guard.steering_active:
+                    return len(kept)
+        return len(emitted)
+
     def device_draw(row_logits, position):
         token, valid = checked_device_draw(row_logits, position=position, seed=round_seed,
                                            temperature=target_temperature, controls=controls, filters=filters)
@@ -1292,6 +1306,7 @@ def _stream_body(
                         top_k=int(sampler.top_k or 0),
                         min_p=float(sampler.min_p or 0.0),
                         copy_ids=copied,
+                        commit_limit=draft_commit_limit if abort_check or guard is not None else None,
                         stop_token_ids=stop,
                         remaining=remaining,
                         rng=rng,
@@ -1332,8 +1347,6 @@ def _stream_body(
                 if repetition is not None:
                     repetition.observe(tokens, emitted)
                 tokens.extend(emitted)
-                if guard is not None:
-                    guard.observe(tokens)
                 rounds += 1
                 drafted += int(out.proposed_nodes)
                 accepted += int(out.accepted_drafts)
@@ -1346,7 +1359,9 @@ def _stream_body(
                 verify_s += float(out.verify_s)
                 if out.last_logits is not None:
                     logits = out.last_logits
-                pending = True
+                pending = bool(emitted)
+                if not pending and capture_final_state and out.kept_captures:
+                    hidden = mx.concatenate([tap[:, -1:] for tap in out.kept_captures], axis=-1)
                 round_s = perf_counter() - round_started
                 stream(emitted)
                 copy.observe_tree(
@@ -1627,7 +1642,7 @@ def _stream_body(
                     repeated = repetition is not None and repetition.observe(tokens, emitted) is not None
                     engaged_now = False
                     if guard is not None:
-                        guard.observe([*tokens, *emitted])
+                        guard.observe(JoinedTokens(tokens, emitted))
                         engaged_now = guard.steering_active
                     grammar_done = bool(constraint is not None and constraint.stopped)
                     stopping = repeated or token in stop or grammar_done or len(tokens) + len(emitted) == max_tokens
@@ -1660,7 +1675,7 @@ def _stream_body(
                     repeated = repetition is not None and repetition.observe(tokens, emitted) is not None
                     engaged_now = False
                     if guard is not None:
-                        guard.observe([*tokens, *emitted])
+                        guard.observe(JoinedTokens(tokens, emitted))
                         engaged_now = guard.steering_active
                     stopping = repeated or token in stop or len(tokens) + len(emitted) == max_tokens
                     if engaged_now and not stopping and pos < decision.accepted:
@@ -1711,7 +1726,7 @@ def _stream_body(
                 emitted.append(token)
                 repeated = repetition is not None and repetition.observe(tokens, emitted) is not None
                 if guard is not None:
-                    guard.observe([*tokens, *emitted])
+                    guard.observe(JoinedTokens(tokens, emitted))
                 if pos < len(guesses) and guesses[pos] == token:
                     accepted += 1
                     kept += 1

@@ -26,6 +26,7 @@ _LOG = logging.getLogger(__name__)
 import mlx.core as mx
 import numpy as np
 
+from mtplx.context_copy import JoinedTokens
 from mtplx.generation import (
     ClientControlledDraw,
     GenerationStats,
@@ -1891,7 +1892,7 @@ def _step_batch_dflash2_round(
                 )
                 engaged_now = False
                 if slot.guard is not None:
-                    slot.guard.observe([*slot.tokens, *kept_emitted])
+                    slot.guard.observe(JoinedTokens(slot.tokens, kept_emitted))
                     engaged_now = slot.guard.steering_active
                 stopping = (
                     repeated
@@ -1943,7 +1944,9 @@ def _step_batch_dflash2_round(
             finished.append(slot)
             continue
         cal = slot.dflash_calib if slot.dflash_calib is not None else dflash2.calib
-        for _node_idx, depth_n, q_prob, acc_flag, is_cp in outcomes_by_row[b]:
+        for node, depth_n, q_prob, acc_flag, is_cp in outcomes_by_row[b]:
+            if acc_flag and node not in path_rows_by_row[b]:
+                break
             cal.observe(q_prob, depth_n, acc_flag, is_copy=is_cp)
         emitted = emitted_by_row[b]
         slot.tokens.extend(emitted)
@@ -2686,7 +2689,7 @@ def _step_batch_round(
                 )
                 engaged_now = False
                 if has_guard:
-                    slot.guard.observe([*slot.tokens, *emitted])
+                    slot.guard.observe(JoinedTokens(slot.tokens, emitted))
                     engaged_now = slot.guard.steering_active
                 stopping = (
                     repeated
@@ -2756,7 +2759,7 @@ def _step_batch_round(
                 if slot.repetition is not None:
                     slot.repetition.observe(slot.tokens, emitted)
                 if has_guard:
-                    slot.guard.observe([*slot.tokens, *emitted])
+                    slot.guard.observe(JoinedTokens(slot.tokens, emitted))
         except Exception as slot_exc:
             if not (isolate_slot_errors or slot.isolate_errors):
                 raise

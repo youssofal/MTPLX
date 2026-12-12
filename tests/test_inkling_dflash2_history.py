@@ -186,3 +186,40 @@ def test_interrupted_turn_and_mixed_round_advance_only_the_kept_rows():
     for layer in range(ctx.num_layers):
         for a, b in zip(ctx.ordered_kv(layer)[:2], reference.ordered_kv(layer)[:2]):
             np.testing.assert_allclose(a, b, atol=1e-6)
+
+
+def test_late_cancel_commits_anchor_once_and_never_streams_the_verified_tail(monkeypatch):
+    rt, bank = _tiny(), _bank()
+    ids = list(range(35))
+    original = rt.dflash2_verifier.verify
+    cancelled = False
+    def cancel_in_verify(*args, **kwargs):
+        nonlocal cancelled
+        result = original(*args, **kwargs)
+        cancelled = True
+        return result
+    monkeypatch.setattr(rt.dflash2_verifier, "verify", cancel_in_verify)
+    streamed = []
+    result = _generate(rt, ids, bank, token_callback=streamed.extend, abort_check=lambda: cancelled)
+    assert len(result.tokens) == 1 and result.tokens == streamed
+    assert result.stats.context_copy_accepted_tokens == 0
+    final = result.final_state
+    assert final.final_block_draft_ring["end"] == final.final_trunk_cache[0].offset == len(ids) + 1
+    assert final.final_hidden.shape[1] == 1
+
+
+def test_real_image_restore_and_changed_pixels():
+    rt, bank = _tiny(), _bank()
+    ids = [1, 2, 92, 92] + list(range(81))
+    def image(digest):
+        return VisionSplice(92, mx.random.normal((2, 64), key=mx.random.key(digest)),
+                            image_digests=(digest,), pad_counts=(2,))
+    cold = _generate(rt, ids, bank, splice=image(5))
+    repeat = _generate(rt, ids, bank, splice=image(5))
+    assert repeat.tokens == cold.tokens
+    assert repeat.stats.inkling_draft_sampling["history"]["restored_rows"] == 80
+    changed = _generate(rt, ids, bank, splice=image(7))
+    assert changed.stats.cached_tokens <= 2
+    assert changed.stats.inkling_draft_sampling["history"]["restored_rows"] == 0
+    reference = _generate(rt, ids, splice=image(7))
+    np.testing.assert_array_equal(changed.final_state.final_logits, reference.final_state.final_logits)

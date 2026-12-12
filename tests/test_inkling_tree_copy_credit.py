@@ -65,3 +65,27 @@ def test_positive_copy_through_real_generation_and_shared_commits(monkeypatch, s
         assert source["verified"] == stats["context_copy_drafted_tokens"]
         assert 0 < source["committed"] == source["streamed"] == stats["context_copy_accepted_tokens"]
         assert source["committed"] <= stats["accepted_drafts"]
+
+
+def test_thinking_guard_cuts_a_matching_branch_before_commit(monkeypatch):
+    from mtplx.thinking_guard import ThinkingGuardConfig
+    from tests.test_inkling_one_copy_store import _bank
+
+    with mx.stream(mx.cpu):
+        rt = _tiny()
+        ids = list(range(12))
+        target = _generate(rt, ids, max_tokens=6).tokens
+        close = next(i for i in range(1, 90) if i not in target)
+
+        def match(self, tokens, remaining, constraint=None):
+            self.last_source = "prompt"
+            return target[len(tokens):]
+
+        monkeypatch.setattr(PromptCopy, "propose", match)
+        guard = ThinkingGuardConfig(enabled=True, budget_tokens=2, starts_in_think=True,
+                                    think_close_token=close, forced_close_ids=(close,), reentry_ban_tokens=1)
+        output = _generate(rt, ids, _bank(), max_tokens=3, thinking_guard=guard)
+        assert output.tokens == [*target[:2], close]
+        final = output.final_state
+        assert final.final_block_draft_ring["end"] == final.final_trunk_cache[0].offset == len(ids) + 3
+        assert output.stats.context_copy_accepted_tokens == 0
