@@ -1,5 +1,6 @@
 """CPU proofs for paired target and projected draft cache checkpoints."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -79,6 +80,38 @@ def test_prompt_reply_fork_and_final_pending_token():
     assert more.stats.inkling_target_draw == "dflash2_tree_verify"
     assert more.stats.inkling_draft_sampling["history"]["restored_at"] == len(answer)
     assert more.tokens == _generate(rt, answer + [3]).tokens
+
+
+def test_frozen_rows_share_only_saved_storage_and_keep_signed_zero():
+    rt = SimpleNamespace(**vars(RUNTIME), dflash2=SimpleNamespace(history_identity="test"))
+    bank, n = _bank(), 16
+    ctx = ContextKv(1, 1, 1, n, dtype=mx.float32)
+    zero = mx.full((1, 1, n, 1), -0.0)
+    ctx.append([(zero, zero)], record_undo=False)
+    ids = list(range(n))
+    args = dict(runtime=rt, token_ids=ids, logits=mx.ones((1, 16)), hidden=None,
+                keep_live_ref=True, session_id="a", snapshot_epoch=n)
+    other = {n: {"unrelated": [mx.ones((1,))]}}
+    view = prompt_bank(rt, bank, ctx, n, {})
+    entry = view.put(cache=_conversation(n), boundary_aux_state=other, **args)
+    assert set(other[n]) == {"unrelated"}
+    aux = entry.boundary_aux_state[n]
+    saved = aux["block_draft_ring"]["keys"][0]
+    assert not np.shares_memory(saved, ctx._keys[0])
+    assert not np.shares_memory(other[n]["unrelated"][0], aux["unrelated"][0])
+    assert np.signbit(np.asarray(saved)).all()
+
+    fresh = ContextKv(1, 1, 1, n, dtype=mx.float32)
+    view = prompt_bank(rt, bank, fresh, n, {})
+    restored = view.restore(rt, ids, mode="reference", session_id="a")
+    assert restored.restore_mode == "reference_lease"
+    assert not np.shares_memory(saved, fresh._keys[0])
+    second = view.put(cache=restored.cache, **args)
+    reused = second.boundary_aux_state[n]["block_draft_ring"]["keys"][0]
+    assert saved is not reused and np.shares_memory(saved, reused)
+    fresh._keys[0][:] = 1
+    saved[:] = 2
+    assert np.signbit(np.asarray(reused)).all()
 
 
 def test_long_restore_on_media_keys_and_ssd(tmp_path):
@@ -163,7 +196,42 @@ def test_deferred_batch_restores_private_prompt_windows():
         assert second.stats.inkling_draft_sampling["drafter"] == "dflash2"
 
 
-def test_interrupted_turn_and_mixed_round_advance_only_the_kept_rows():
+def test_hidden_seed_precedes_prompt_save_and_deferred_freeze(monkeypatch):
+    rt, bank = _tiny(), _bank()
+    # A runtime returning the final taps without feeding the streaming observer.
+    for module in (generation, batch):
+        monkeypatch.setattr(module, "observe_dflash2_prefill", lambda *a, **kw: nullcontext())
+    solo = _generate(rt, [3], bank, max_tokens=1, capture_final_state=False)
+    req = batch.InklingBatchRequest("b", (4,), 1, SamplerConfig(temperature=0),
+                                    session_id="b", session_bank=bank)
+    grouped, = batch.generate_batch(rt, [req])
+    for result in (solo, grouped):
+        history = result.stats.inkling_draft_sampling["history"]
+        assert history["stored"] == 1 and history["saved"]
+
+
+def test_peer_keeps_bundled_draft_after_missing_taps(tmp_path, monkeypatch):
+    from tests.test_inkling_mtp_batch import _tiny_drafter
+
+    monkeypatch.setenv("MTPLX_INKLING_BATCH_FAST_VERIFY", "force")
+    rt = _tiny()
+    rt.drafter = _tiny_drafter(tmp_path, rt.model)
+    active = []
+    for i, limit in enumerate((2, 4)):
+        req = batch.InklingBatchRequest(str(i), (1, 2, 3 + i), limit, SamplerConfig(temperature=0))
+        slot = batch._BatchSlot(req, stop_tokens=frozenset(), verify_rows=4, prompt_indexes=None)
+        batch._prefill_slot(rt, slot)
+        active.append(slot)
+    active[1].dflash_ctx = None
+    batch._observe_mixed_round(rt, active, [], [1, 1])
+    assert active[0].dflash_history["decline"] == "missing_batch_taps"
+    cache = batch.merge_inkling_caches([slot.cache for slot in active])
+    survivors, finished = batch._step_batch_round(rt, active, cache, effective_depth=2)
+    assert survivors == active[1:] and finished == active[:1]
+    assert all(kv.offset.tolist() == [4] for kv in cache[rt.trunk_entries:-1])
+
+
+def test_interrupted_turn_and_mixed_round_advance_only_the_kept_rows(monkeypatch):
     rt, bank = _tiny(), _bank()
     ids = [i % 71 for i in range(87)]
     streamed = []
@@ -178,7 +246,14 @@ def test_interrupted_turn_and_mixed_round_advance_only_the_kept_rows():
     ctx.advance_empty(88)
     slots = [SimpleNamespace(dflash_ctx=None), SimpleNamespace(dflash_ctx=ctx)]
     features = [mx.random.normal((2, 4, 64), key=mx.random.key(i)) for i in rt.dflash2.capture_ids]
+    submitted = set()
+    submit = mx.async_eval
+    def record(*arrays):
+        submitted.update(map(id, arrays))
+        submit(*arrays)
+    monkeypatch.setattr(mx, "async_eval", record)
     batch._observe_mixed_round(rt, slots, features, [1, 2])
+    assert all(id(a) in submitted for a in ctx._keys + ctx._values)
     reference = rt.dflash2.make_context()
     reference.advance_empty(88)
     rt.dflash2.observe_committed([f[1:, :2] for f in features], reference)

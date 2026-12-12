@@ -1070,6 +1070,9 @@ def _stream_body(
         stream(tokens)
     first_tok_s = max(0.0, perf_counter() - first_tok_started)
 
+    dflash_ctx = finish_prefill(
+        rt, dflash_ctx, hidden, len(prompt_ids), prompt.cached_tokens, prompt.suffix_tokens, history
+    )
     prompt_commit = {}
     if (
         commit_prompt_state_to_bank
@@ -1095,9 +1098,6 @@ def _stream_body(
             policy_fingerprint=session_policy_fingerprint,
             vision_splice=vision_splice,
         )
-    dflash_ctx = finish_prefill(
-        rt, dflash_ctx, hidden, len(prompt_ids), prompt.cached_tokens, prompt.suffix_tokens, history
-    )
     use_dflash2 = dflash_ctx is not None
     dflash2_verifier = None
     if use_dflash2:

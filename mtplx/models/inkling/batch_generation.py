@@ -744,6 +744,7 @@ def _prefill_slot(
         slot.dflash_ctx = dflash2.make_context()
         slot.dflash_calib = TreeCalib()
 
+    prompt = None
     if getattr(rt, "tokenizer", None) is not None and hasattr(rt, "forward_ar"):
         bank = prompt_bank(rt, req.session_bank, slot.dflash_ctx, len(slot.prompt_ids), slot.dflash_history)
         try:
@@ -781,28 +782,6 @@ def _prefill_slot(
                 slot.dflash_ctx = None
                 return
             raise
-        if (
-            req.commit_prompt_state_to_bank
-            and req.session_bank is not None
-            and (
-                (req.session_id and prompt.suffix_tokens)
-                or (
-                    one_copy_store(rt)
-                    and str(prompt.restore_mode).endswith("reference_lease")
-                )
-            )
-            and not prompt.prefill_store_snapshot.get("stored")
-        ):
-            # Re-bank the restored/prefilled prompt boundary. When batching
-            # multiple slots together (``defer_prompt_commit=True``), defer
-            # publishing the live cache until ``merge_inkling_caches`` has
-            # captured each slot's independent state (and past active multi-slot
-            # decode to avoid postcommit contention).
-            if slot.defer_prompt_commit and isinstance(bank, DraftPromptBank):
-                bank.freeze()
-            slot._pending_prompt_commit = prompt, bank
-            if not slot.defer_prompt_commit:
-                slot.flush_prompt_commit(rt)
         slot.cache = prompt.trunk_cache
         logits = prompt.logits
         slot.prompt_eval_time_s = float(prompt.prompt_eval_time_s)
@@ -851,6 +830,29 @@ def _prefill_slot(
         rt, slot.dflash_ctx, hidden, len(slot.prompt_ids), slot.cached_tokens,
         slot.suffix_tokens, slot.dflash_history,
     )
+    if (
+        prompt is not None
+        and req.commit_prompt_state_to_bank
+        and req.session_bank is not None
+        and (
+            (req.session_id and prompt.suffix_tokens)
+            or (
+                one_copy_store(rt)
+                and str(prompt.restore_mode).endswith("reference_lease")
+            )
+        )
+        and not prompt.prefill_store_snapshot.get("stored")
+    ):
+        # Re-bank the restored/prefilled prompt boundary. When batching
+        # multiple slots together (``defer_prompt_commit=True``), defer
+        # publishing the live cache until ``merge_inkling_caches`` has
+        # captured each slot's independent state (and past active multi-slot
+        # decode to avoid postcommit contention).
+        if slot.defer_prompt_commit and isinstance(bank, DraftPromptBank):
+            bank.freeze()
+        slot._pending_prompt_commit = prompt, bank
+        if not slot.defer_prompt_commit:
+            slot.flush_prompt_commit(rt)
     slot.decode_started_s = time.perf_counter()
     if req.max_tokens > 0 and not req.cancel_requested():
         row = logits.reshape(-1, logits.shape[-1])[-1]
@@ -2015,7 +2017,9 @@ def _observe_mixed_round(rt, active, features, kept):
                 slot.dflash2_decline_counters["dflash2_missing_batch_taps"] = 1
         return
     paths = [list(range(count)) if ctx is not None else [] for count, ctx in zip(kept, ctxs)]
-    _observe_dflash2_batch_committed(rt.dflash2, features, ctxs, paths)
+    updated = _observe_dflash2_batch_committed(rt.dflash2, features, ctxs, paths)
+    if updated:
+        mx.async_eval(*updated)
 
 
 def _step_batch_round(
@@ -2060,7 +2064,7 @@ def _step_batch_round(
         vf_start = time.perf_counter()
         if use_fast:
             # Keep new peers' bundled history current as well. They may outlive the tree slots.
-            need_history = any(slot.dflash_ctx is not None or slot.dflash2_rounds_run for slot in active)
+            need_history = rt.drafter is not None or any(slot.dflash_ctx is not None for slot in active)
             logits, features, pending = batch_verify_step(
                 rt.model, blocks, batch_cache, capture_ids=rt.model.capture_ids if need_history else ()
             )

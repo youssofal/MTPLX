@@ -808,6 +808,25 @@ def _mtp_history_policy_compatible(
     )
 
 
+class SavedDraftRows(tuple):
+    """Detached, submitted draft rows. Never install these into a writable cache."""
+
+
+def _clone_boundary_aux(aux):
+    """Share only frozen ring storage. Keep distinct array handles and clone everything else."""
+    ring = aux.get("block_draft_ring") if isinstance(aux, dict) else None
+    if not isinstance(ring, dict) or ring.get("family") != "inkling_dflash2" or not all(
+        isinstance(ring.get(k), SavedDraftRows) for k in ("keys", "values")
+    ):
+        return _clone_tree(aux)
+    copied = {k: _clone_tree(v) for k, v in aux.items() if k != "block_draft_ring"}
+    copied["block_draft_ring"] = {
+        k: SavedDraftRows(a[...] for a in v) if k in ("keys", "values") else _clone_tree(v)
+        for k, v in ring.items()
+    }
+    return copied
+
+
 def _tree_nbytes(value: Any) -> int:
     if value is None:
         return 0
@@ -2790,7 +2809,7 @@ class SessionBank:
             for raw_pos, aux_val in boundary_aux_state.items():
                 pos = int(raw_pos)
                 if 0 < pos <= len(tokens) and aux_val and _restorable_boundary(tokens, pos):
-                    merged_aux[pos] = _clone_tree(aux_val)
+                    merged_aux[pos] = _clone_boundary_aux(aux_val)
 
         def _donor_compatible(candidate: SessionBankEntry) -> bool:
             return _restore_identity_compatible(
@@ -2824,7 +2843,7 @@ class SessionBank:
                         and aux_val
                         and _restorable_boundary(tokens, pos)
                     ):
-                        merged_aux[pos] = _clone_tree(aux_val)
+                        merged_aux[pos] = _clone_boundary_aux(aux_val)
 
         if not normalized_boundaries:
             # Same-key replacement must not lose interior boundaries: the idle
@@ -3547,7 +3566,7 @@ class SessionBank:
             key=lambda item: item[0],
         )
         snap_aux = {
-            int(k): _clone_tree(v)
+            int(k): _clone_boundary_aux(v)
             for k, v in (boundary_aux_state or {}).items()
             if 0 < int(k) <= len(tokens) and v and _restorable_boundary(tokens, int(k))
         }
@@ -6932,7 +6951,7 @@ class SessionBank:
                         and pos not in container.boundary_aux_state
                         and aux_val
                     ):
-                        cloned_aux = _clone_tree(aux_val)
+                        cloned_aux = _clone_boundary_aux(aux_val)
                         delta = _tree_nbytes(cloned_aux)
                         projected_total = self.total_nbytes + delta - donor_freed
                         if delta > 0 and projected_total > max_bytes:

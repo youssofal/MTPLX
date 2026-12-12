@@ -11,7 +11,7 @@ import secrets
 import mlx.core as mx
 
 from mtplx.engine.site import private_copy
-from mtplx.session_bank import SessionBank, token_prefix_hash
+from mtplx.session_bank import SavedDraftRows, SessionBank, token_prefix_hash
 
 
 _LOG = logging.getLogger(__name__)
@@ -43,15 +43,13 @@ def producer_identity(rt) -> str:
     return secrets.token_hex(32)
 
 
-def _snapshot(ctx, producer, *, detach=False):
+def _snapshot(ctx, producer):
     """Preserve physical row order so an exact hit does not change the attention reduction."""
     if not ctx.stored:
         return None
-    pairs = [(k[:, :, :ctx.stored], v[:, :, :ctx.stored]) for k, v in zip(ctx._keys, ctx._values)]
-    if detach:
-        pairs = [(private_copy(k), private_copy(v)) for k, v in pairs]
-        mx.async_eval(*(a for pair in pairs for a in pair))
-    keys, values = zip(*pairs)
+    keys = SavedDraftRows(private_copy(k[:, :, :ctx.stored]) for k in ctx._keys)
+    values = SavedDraftRows(private_copy(v[:, :, :ctx.stored]) for v in ctx._values)
+    mx.async_eval(*keys, *values)
     return {
         "version": 1, "family": "inkling_dflash2", "producer_identity": producer,
         "start": ctx.base_pos, "end": ctx.logical_len, "window": ctx.window,
@@ -89,9 +87,14 @@ def _restore(ctx, producer, entry, pos: int) -> str:
         if any(not isinstance(a, mx.array) or a.shape != shape or a.dtype != ctx.dtype for a in arrays):
             return "layout_mismatch"
     ctx.advance_empty(start)
-    # Full-window append may install the supplied arrays directly. Never give it bank buffers.
-    ctx.append([(private_copy(k), private_copy(v)) for k, v in zip(keys, values)], record_undo=False)
+    # A partial append writes into the private empty buffers. A full append replaces
+    # their still-lazy zeros, so only that case needs an explicit private copy.
+    pairs = list(zip(keys, values))
+    if pos - start == ctx.window:
+        pairs = [(private_copy(k), private_copy(v)) for k, v in pairs]
+    ctx.append(pairs, record_undo=False)
     ctx.write_idx = write_idx
+    mx.async_eval(*ctx._keys, *ctx._values)
     return "restored"
 
 
@@ -114,12 +117,15 @@ class DraftPromptBank:
         return getattr(self.bank, name)
 
     def _resume(self, entry, pos):
+        self.frozen = None
         if self.ctx.logical_len:
             self.ctx.reset()  # A previous near candidate could not supply its final logits.
         if self.length - pos >= self.ctx.window:
             reason = "suffix_covers_window"
         else:
             reason = _restore(self.ctx, self.producer, entry, pos)
+            if reason == "restored" and pos == self.length:
+                self.frozen = dict(entry.boundary_aux_state[pos][_RING_KEY])
         self.receipt.update(restore=reason, restored_rows=self.ctx.stored, restored_at=pos,
                             restored_bytes=self.ctx.nbytes * self.ctx.stored // self.ctx.window)
 
@@ -140,19 +146,19 @@ class DraftPromptBank:
 
     def freeze(self):
         """A deferred batch lease can be published after several rounds or cancellation."""
-        if self.ctx.logical_len == self.length:
-            self.frozen = _snapshot(self.ctx, self.producer, detach=True)
-        self.ctx = None
+        if self.frozen is None and self.ctx.logical_len == self.length:
+            self.frozen = _snapshot(self.ctx, self.producer)
 
     def put(self, **kwargs):
         ids = kwargs["token_ids"]
-        snap = self.frozen
-        if self.ctx is not None and self.ctx.logical_len == self.length:
-            snap = _snapshot(self.ctx, self.producer)
-        if snap is not None and len(ids) == self.length:
-            snap["token_hash"] = token_prefix_hash(ids)
-            aux = kwargs.setdefault("boundary_aux_state", {})
-            aux.setdefault(self.length, {})[_RING_KEY] = snap
+        if len(ids) == self.length:
+            self.freeze()
+        if self.frozen is not None and len(ids) == self.length:
+            digest = token_prefix_hash(ids)
+            if self.frozen.setdefault("token_hash", digest) == digest:
+                aux = dict(kwargs.get("boundary_aux_state") or {})
+                aux[self.length] = {**aux.get(self.length, {}), _RING_KEY: self.frozen}
+                kwargs["boundary_aux_state"] = aux
         entry = self.bank.put(**kwargs)
         self.receipt["saved"] = bool(
             entry and _RING_KEY in entry.boundary_aux_state.get(self.length, {})
@@ -169,7 +175,7 @@ class DraftPromptBank:
             ids = vision_bank_key_ids(prompt_ids, vision_splice)
             if ids is None:
                 return None
-        snap = _snapshot(self.ctx, self.producer, detach=True)
+        snap = _snapshot(self.ctx, self.producer)
         if snap is not None:
             snap["token_hash"] = token_prefix_hash([*ids, *tokens])
         return snap
