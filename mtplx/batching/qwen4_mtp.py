@@ -12,7 +12,7 @@ import mlx.core as mx
 
 from ..compile_state import compiled_dispatch_scope
 from ..context_copy import context_copy_batched_enabled, context_copy_enabled
-from ..engine import runtime, sites
+from ..engine import runtime, sites, sites_qwen4
 from ..engine.contracts import StopReason
 from ..engine.site import room_for_check_copies
 from ..models.qwen4_exp import BatchedQSACache
@@ -49,21 +49,48 @@ def request_stats(slot):
     }
 
 
-def _reserve(cache, layers, end):
+def _reserve(cache, layers, end, *, template=None):
     """At cohort changes and capacity edges only. Never reserve the context ceiling."""
     for entry, layer in zip(cache, layers, strict=True):
         if not isinstance(entry, BatchedQSACache):
             continue
         idx = layer.self_attn.indexer
-        if idx is None or entry.keys is None or entry.raw_keys is None:
+        if idx is None:
             return False
+        source = entry
+        if entry.keys is None or entry.raw_keys is None:
+            # An exact trunk-only restore starts the draft bank at zero.
+            # Use the matching trunk layer for shapes, never its contents.
+            if (template is None or entry.max_offset or entry.keys is not None
+                    or entry.raw_keys is not None or template.keys.shape[1] != layer.self_attn.n_kv_heads
+                    or template.keys.shape[-1] != layer.self_attn.head_dim
+                    or template.raw_keys.shape[-1] != idx.head_dim):
+                return False
+            source = template
         entry.indexer_budget = idx.ratio * idx.block_topk
-        entry._ensure_kv_capacity(end, entry.keys, entry.values)
-        entry._ensure_raw_capacity(end, entry.raw_keys)
+        entry._ensure_kv_capacity(end, source.keys, source.values)
+        entry._ensure_raw_capacity(end, source.raw_keys)
         entry._ensure_pooled_capacity((end + idx.ratio - 1) // idx.ratio, entry.raw_keys)
         if any(p != o // idx.ratio for o, p in zip(entry.offsets, entry.pooled_lens)):
             idx._extend_pooled_batched(entry, entry.offsets)
     return True
+
+
+def _bucket(end, reserved):
+    # V3 has already priced the rectangular growth quantum. Stay within that
+    # reservation, and use a smaller first bucket for short dense attention.
+    if not reserved:
+        return end
+    from .admission import qwen4_capacity_rows
+
+    return max(end, min(reserved, 2048 if end <= 2048 else qwen4_capacity_rows(end)))
+
+
+def _live_step(engine, program, inputs, extra_refs):
+    # ReplaySite owns all checks, timing, and failure accounting. Its live
+    # callback can submit and collect in one crossing at the same deadline.
+    outputs, reason, _, _ = engine.step_round(program, inputs, extra_refs=extra_refs)
+    return outputs, reason, 1, None
 
 
 def _blocks(entry, end):
@@ -131,22 +158,30 @@ class _Runner:
 
     def _site(self, stage):
         if stage not in self.sites:
+            from ..qwen4_round_program import _resolve_round_split
+
+            attribute = "_mtplx_batch_" + stage
+            fresh = getattr(self.lm, attribute, None) is None
             site = self.sites[stage] = sites.site_for(
-                self.lm, "_mtplx_batch_" + stage, "qwen4.batch." + stage,
+                self.lm, attribute, "qwen4.batch." + stage,
                 weights=sites.module_weights, pin_operands=True, settle_copies=True,
+                split=_resolve_round_split(),
             )
             # A one-row survivor lazily builds the draft head's hyper-connection
             # packs after the multi-row site's initial pin. Both tapes must see
             # those weights as pinned from their first one-row recording.
-            head = weakref.ref(self.lm.mtp)
-            site.pin_before_each_recording(lambda: sites.module_weights(head()))
+            if fresh:
+                head = weakref.ref(self.lm.mtp)
+                site.pin_before_each_recording(lambda: sites.module_weights(head()))
+            sites_qwen4.ensure_spin_lead()
         return self.sites[stage]
 
     def _decline(self, slots, reason):
         if reason not in self.seen:
             self.seen.add(reason)
             _LOG.warning("Qwen4 MTP batch using uncompiled path B=%d reason=%s", len(slots), reason)
-        self._site("round").refuse(reason)
+        for stage in (("draft", "verify") if self.aux else ("round",)):
+            self._site(stage).refuse(reason)
         for slot in slots:
             receipt = slot.metadata.setdefault("qwen4_mtp_receipt", {})
             for key in ("rounds", "decline." + reason):
@@ -158,8 +193,18 @@ class _Runner:
         self.native.batch_mtp_feed(inputs, draft)
         if target is not None:
             self.native.batch_mtp_feed(inputs, target)
-        if site.plan(geometry):
-            ticket = site.begin(geometry, inputs, planned=True, admit=room_for_check_copies)
+        keys, depth, blocks, draft_blocks, _, d_cap, copying = geometry
+        if stage == "draft":
+            site_key = keys, depth, draft_blocks, d_cap
+            family = keys, depth, bool(draft_blocks)
+        else:
+            site_key = geometry
+            family = keys, depth, bool(blocks), bool(draft_blocks), copying
+        if site.plan(site_key, family=family):
+            ticket = site.begin(
+                site_key, inputs, planned=True, kin=family, admit=room_for_check_copies,
+                live_run=_live_step if runtime.fast_step_enabled() else None,
+            )
         replay = ticket is not None and ticket.native
         if replay:
             outputs = ticket.outputs
@@ -227,8 +272,9 @@ class _Runner:
             ple = target[self.lm.model._ple_stage_idxs[0]]
             ple[2], ple[3] = mx.contiguous(ple[2]), mx.contiguous(ple[3])
         if end > binding.cap or d_end > binding.draft_cap:
-            if not (_reserve(target, self.lm.model.layers, end)
-                    and _reserve(draft, self.lm.mtp.layers, d_end)):
+            reserved = max(getattr(s, "reserved_tokens", 0) for s in slots)
+            if not (_reserve(target, self.lm.model.layers, _bucket(end, reserved))
+                    and _reserve(draft, self.lm.mtp.layers, _bucket(d_end, reserved), template=lead)):
                 return self._decline(slots, "unbound_cache")
             binding.cap, binding.draft_cap = _capacity(lead), _capacity(head)
         (cursor, hidden), meta, draws, samplers, rounds = self.native.batch_mtp_prepare(
