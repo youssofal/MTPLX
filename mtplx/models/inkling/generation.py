@@ -36,7 +36,7 @@ from mtplx.thinking_guard import ThinkingGuard
 from .cache import prompt_rows
 from .copy_draft import PromptCopy, SessionPromptIndexes
 from .customer_controls import ProposalSampler, RepetitionOutput
-from .dflash2.history import DraftPromptBank, finish_prefill, prompt_bank
+from .dflash2.history import DraftPromptBank, finish_prefill, measure_prefill, prompt_bank, record_prefill
 from .fast import draft as fast_draft
 from .fast import engine_site, nucleus
 from .fast.decoder import (
@@ -891,7 +891,8 @@ def _stream_body(
     try:
         # The read's global banks are allocated once, at the prompt's rows (cache.size_global_banks).
         prefill_obs = observe_dflash2_prefill(dflash_ctx) if dflash_ctx is not None else nullcontext()
-        with prompt_rows(len(prompt_ids)), prefill_obs:
+        with (prompt_rows(len(prompt_ids)), prefill_obs,
+              measure_prefill(dflash_ctx, prefill_callback) as (progress, prefill_steps)):
             prompt = restore_or_prefill_prompt_state(
                 rt,
                 prompt_ids,
@@ -902,7 +903,7 @@ def _stream_body(
                 template_hash=session_template_hash,
                 draft_head_identity=session_draft_head_identity,
                 policy_fingerprint=session_policy_fingerprint,
-                prefill_callback=prefill_callback,
+                prefill_callback=progress,
                 capture_hidden=(session_bank is not None or dflash2_eligible),
                 store_prefix_snapshot=store_prefix_snapshot,
                 vision_splice=vision_splice,
@@ -1950,6 +1951,7 @@ def _stream_body(
         **control_stats,
         **copy.finish(len(tokens)),
     )
+    record_prefill(stats, prefill_steps)
     return GenerationOutput(
         tokens,
         completion_text(rt.tokenizer, [t for t in tokens if t not in stop]),

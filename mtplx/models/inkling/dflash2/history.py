@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from contextlib import contextmanager
 from pathlib import Path
 import secrets
 
@@ -12,11 +13,76 @@ import mlx.core as mx
 
 from mtplx.engine.site import private_copy
 from mtplx.session_bank import SavedDraftRows, SessionBank, token_prefix_hash
+from ..fast.routes import capture_counts
 
 
 _LOG = logging.getLogger(__name__)
 MIN_DFLASH2_RESTORED_CTX = 64
 _RING_KEY = "block_draft_ring"  # The bank's generation-final ring envelope.
+
+
+@contextmanager
+def measure_prefill(ctx, callback):
+    """Observe cold span boundaries and actual warm chunk callbacks, including the final row."""
+    from mtplx.generation import _PREFILL_BOUNDARY_HOOK, prefill_boundary_hook
+
+    previous = _PREFILL_BOUNDARY_HOOK.get()
+    steps = []
+    seen = 0
+
+    def record(width):
+        # Only FastDecoder.forward_one can currently replay a whole Inkling prompt forward.
+        replay = calls.get("engine.native.w1") == calls.get("decode.w1") == 1
+        steps.append((width, replay and width in (None, 1)))
+
+    def cold_boundary():
+        nonlocal seen
+        end = ctx.logical_len if ctx is not None else seen
+        record(end - seen if end > seen else None)
+        seen = end
+        if previous is not None:
+            previous()
+        calls.clear()  # Peer work during a yield belongs to the other stream.
+
+    def progress(event):
+        if event.get("phase") == "chunk" and event.get("chunk_size"):
+            record(int(event["chunk_size"]))
+        elif event.get("phase") == "completed" and not event.get("cache_hit") and event.get("new_prefill_tokens"):
+            record(1)  # Cold _prefill reads its final logit row separately.
+        try:
+            if callback is not None:
+                callback(event)
+        finally:
+            calls.clear()
+
+    with capture_counts() as calls, prefill_boundary_hook(cold_boundary):
+        yield progress, steps
+
+
+def record_prefill(stats, steps):
+    """Report actual prompt replay independently of verified decode and individual Metal operations."""
+    from mtplx.generation import _record_process_prefill_steps
+
+    if not steps:
+        return
+    rows, native = zip(*steps)
+    total, hits = len(steps), sum(native)
+    stats.prefill_forwards = {"native": list(native)}
+    if None not in rows:
+        stats.prefill_forwards["rows"] = list(rows)
+    stats.prefill_total_steps = total
+    stats.prefill_native_steps = hits
+    stats.prefill_native_pct = round(100 * hits / total, 4)
+    _record_process_prefill_steps(hits, total)
+    if hits < total:
+        declines = stats.decline_counters
+        declines["inkling_prefill_non_native"] = total - hits
+        stats.top_decline_reason = max(declines, key=declines.get)
+        _LOG.warning("Inkling prefill replay served %d of %d forwards", hits, total)
+    stats.v3_runtime_receipt.update(
+        prefill_total_steps=total, prefill_native_steps=hits, prefill_native_pct=stats.prefill_native_pct,
+        decline_counters=dict(stats.decline_counters), top_decline_reason=stats.top_decline_reason,
+    )
 
 
 def producer_identity(rt) -> str:

@@ -83,7 +83,7 @@ _MAX_SPARSE_TOPK = 512
 from .copy_draft import PromptCopy, SessionPromptIndexes
 from .customer_controls import RepetitionOutput
 from .dflash2.config import configured_tree_width_cap, dflash2_mode
-from .dflash2.history import DraftPromptBank, finish_prefill, prompt_bank
+from .dflash2.history import DraftPromptBank, finish_prefill, measure_prefill, prompt_bank, record_prefill
 from .dflash2.batch_decision import verify_unfiltered_batch
 from .dflash2.bridge import GPU_VERIFY_ENV
 from .dflash2.batch_replay import batch_draft_candidate, replay_draft_batch
@@ -284,6 +284,7 @@ class _BatchSlot:
         self.isolate_errors: bool = False
         self.defer_prompt_commit: bool = False
         self.prefill_chunk_size: int | None = None
+        self.prefill_steps = []
         self._pending_prompt_commit: Any = None
         self.reply_bank: DraftPromptBank | None = None
         self.prompt_boundary_logits = None
@@ -678,6 +679,7 @@ class _BatchSlot:
             **control_stats,
             **self.copy.finish(len(self.tokens)),
         )
+        record_prefill(stats, self.prefill_steps)
         tokenizer = getattr(rt, "tokenizer", None)
         visible_tokens = [t for t in self.tokens if t not in self.stop]
         if tokenizer is not None and hasattr(tokenizer, "decode"):
@@ -837,6 +839,7 @@ def _prefill_slot(
                 prompt_rows(len(slot.prompt_ids)),
                 prefill_chunk_size_override(admitted_width, explicit=explicit_width),
                 prefill_obs,
+                measure_prefill(slot.dflash_ctx, req.prefill_callback) as (progress, slot.prefill_steps),
             ):
                 prompt = restore_or_prefill_prompt_state(
                     rt,
@@ -848,7 +851,7 @@ def _prefill_slot(
                     template_hash=req.session_template_hash,
                     draft_head_identity=req.session_draft_head_identity,
                     policy_fingerprint=req.session_policy_fingerprint,
-                    prefill_callback=req.prefill_callback,
+                    prefill_callback=progress,
                     capture_hidden=(req.session_bank is not None or slot.dflash_ctx is not None),
                     store_prefix_snapshot=False,
                     vision_splice=req.vision_splice,

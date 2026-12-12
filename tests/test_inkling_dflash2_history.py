@@ -195,6 +195,10 @@ def test_deferred_batch_restores_private_prompt_windows():
     warm = batch.generate_batch(rt, requests)
     for first, second, req in zip(cold, warm, requests):
         assert first.tokens == second.tokens
+        assert sum(first.stats.prefill_forwards["rows"]) == len(req.prompt_ids)
+        assert first.stats.prefill_total_steps == len(first.stats.prefill_forwards["rows"])
+        assert first.stats.prefill_native_steps == 0
+        assert second.stats.prefill_total_steps == 0 and second.stats.prefill_native_pct is None
         assert second.stats.cached_tokens == len(req.prompt_ids)
         assert second.stats.inkling_draft_sampling["history"]["restored_rows"] == 80
         assert second.stats.inkling_draft_sampling["drafter"] == "dflash2"
@@ -430,3 +434,44 @@ def test_finished_row_memory_refusal_keeps_prompt_and_exposes_decline():
     result = slot.finalize(rt, effective_depth=2)
     assert result.final_state is None and result.stats.session_prompt_prefix_bank_commit["stored"]
     assert result.stats.decline_counters["dflash2_reply_memory_limit"] == 1
+
+
+def test_prefill_steps_count_actual_cold_and_warm_forwards_and_exclude_peer_work(monkeypatch):
+    from mtplx.engine.sites import prefill_step_totals
+    from mtplx.generation import prefill_boundary_hook
+    from mtplx.models.inkling.fast.routes import count
+
+    rt, bank = _tiny(), _bank()
+    monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL", "1")
+    monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE", "16")
+    forwards, yields = [], []
+    original = rt.forward_ar
+    def traced(tokens, **kwargs):
+        forwards.append(tokens.shape[-1])
+        return original(tokens, **kwargs)
+    def peer():
+        yields.append(len(forwards))
+        count("engine.native.w1")
+        count("decode.w1")
+    monkeypatch.setattr(rt, "forward_ar", traced)
+    ids = [i % 89 for i in range(98)]
+    total = 0
+    before = prefill_step_totals()
+    with prefill_boundary_hook(peer):
+        for added in (None, 0, 17, 16, 1):
+            if added:
+                ids.extend([2] * added)
+            forwards.clear()
+            result = _generate(rt, ids, bank, max_tokens=1, capture_final_state=False)
+            stats = result.stats
+            assert stats.prefill_forwards.get("rows", []) == forwards
+            assert sum(forwards) == stats.new_prefill_tokens
+            assert stats.prefill_total_steps == len(forwards)
+            if forwards:
+                assert stats.prefill_native_steps == stats.prefill_native_pct == 0
+                assert stats.decline_counters["inkling_prefill_non_native"] == len(forwards)
+            else:
+                assert added == 0 and stats.prefill_native_pct is None
+            total += len(forwards)
+    assert len(yields) > 1
+    assert prefill_step_totals() == (before[0], before[1] + total)
