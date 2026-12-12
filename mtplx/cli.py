@@ -2628,6 +2628,12 @@ def _cmd_bench_profile(args: argparse.Namespace) -> int:
     from .benchmarks.runners.preflight import run_preflight
     from .benchmarks.schema import now_run_id
     from .artifacts import inspect_model
+    from .commands.public import (
+        _benchmark_seed,
+        _dense_verify_read_hook,
+        _depths_for_bench_run,
+        _generation_mode_from_args,
+    )
     from .draft_lm_head import draft_lm_head_spec_from_runtime_contract
     from .draft_sampling import draft_sampler_spec_from_runtime_contract
     from .profiles import apply_profile_env, runtime_env_overrides_from_contract
@@ -2665,6 +2671,10 @@ def _cmd_bench_profile(args: argparse.Namespace) -> int:
     except Exception:
         runtime_contract = None
     runtime_env_overrides = runtime_env_overrides_from_contract(runtime_contract)
+    fast_path_env = {**profile.env_dict(), **runtime_env_overrides}
+    on_load = _dense_verify_read_hook(
+        args, runtime_env_overrides, _generation_mode_from_args(args), fast_path_env
+    )
     apply_profile_env(profile.name, runtime_env_overrides=runtime_env_overrides)
     preflight = None
     if args.strict:
@@ -2713,8 +2723,6 @@ def _cmd_bench_profile(args: argparse.Namespace) -> int:
         draft_sampler = None
     # Honor the user's sweep knobs via the shared helpers so both harness
     # routes agree on defaults (depths "3", seed 0) when nothing is passed.
-    from .commands.public import _benchmark_seed, _depths_for_bench_run
-
     requested_depths = _depths_for_bench_run(args)
     requested_seed = _benchmark_seed(
         args, runtime_profile="native_mtp_60_cold", harness="depth-sweep"
@@ -2722,6 +2730,7 @@ def _cmd_bench_profile(args: argparse.Namespace) -> int:
     result = run_mtp_depth_sweep(
         model_arg,
         prompts,
+        on_load=on_load,
         depths=requested_depths,
         temperature=args.temperature,
         top_p=args.top_p,
@@ -2765,7 +2774,7 @@ def _cmd_bench_profile(args: argparse.Namespace) -> int:
     )
     result["profile"] = {
         **profile.to_dict(),
-        "fast_path_env": {**profile.env_dict(), **runtime_env_overrides},
+        "fast_path_env": fast_path_env,
         "model": model_arg,
         "model_id": model_arg,
         "depths": requested_depths,

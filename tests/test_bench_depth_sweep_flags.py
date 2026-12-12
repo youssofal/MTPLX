@@ -7,7 +7,9 @@ Four flags used to be accepted by argparse and silently discarded
 
 from __future__ import annotations
 
+import json
 import os
+from types import SimpleNamespace
 
 import pytest
 
@@ -82,3 +84,50 @@ def test_defaults_preserve_the_profile_contract(monkeypatch, tmp_path):
     assert captured["seed"] == 0
     assert captured["compare_ar"] is False and captured["ar_only"] is False
     assert captured["verify_strategy"] == "capture_commit"
+
+
+@pytest.mark.parametrize("action", [[], ["run"]])
+@pytest.mark.parametrize(
+    "flags,pair",
+    [
+        ([], ("1", "0")),
+        (["--no-batch-target-arrays"], ("0", "0")),
+        (["--generation-mode", "ar"], ("0", "1")),
+    ],
+)
+def test_bench_reads_match_loaded_verifier_and_report(monkeypatch, tmp_path, action, flags, pair):
+    from mtplx.benchmarks.runners import mtp_depth_sweep as sweep
+    from mtplx.commands import public
+
+    keys = ("MTPLX_BATCH_TARGET_ARRAYS", "MTPLX_LAZY_TARGET_DISTRIBUTIONS")
+    for key in keys:
+        monkeypatch.delenv(key, raising=False)
+    model = str(tmp_path)
+    output = tmp_path / "sweep.json"
+    monkeypatch.setattr(public, "_resolve_runtime_model_path", lambda *a, **kw: (model, None))
+    monkeypatch.setattr(public, "_model_gate", lambda *a, **kw: ({}, None))
+    monkeypatch.setattr(public, "run_exactness_smoke", lambda *a, **kw: {"passed": True})
+    monkeypatch.setattr("mtplx.benchmarks.runners.preflight.run_preflight", lambda *_: {})
+    monkeypatch.setattr("mtplx.server.openai.apply_memory_caps_preflight", lambda **kw: {})
+    monkeypatch.setattr("mtplx.draft_lm_head._install_draft_lm_head", lambda *a, **kw: {})
+    monkeypatch.setattr(sweep, "load", lambda *a, **kw: SimpleNamespace(dense_verify_default=True))
+
+    def empty_suite(_):
+        assert tuple(os.environ[k] for k in keys) == pair
+        return []
+
+    monkeypatch.setattr(sweep, "load_prompt_suite", empty_suite)
+    monkeypatch.setattr(public, "build_benchmark_envelope", lambda **kw: {
+        "runtime_env": kw["runtime_env"], "quality": {"passed": True},
+    })
+    args = _bench_args(
+        *action, "--model", model, "--output", str(output),
+        "--output-dir", model, "--run-id", "trial", *flags,
+    )
+    assert args.func(args) == 0
+    if action:
+        report = json.loads((tmp_path / "trial/envelope.json").read_text())["runtime_env"]
+        assert all(key not in os.environ for key in keys)
+    else:
+        report = json.loads(output.read_text())["profile"]["fast_path_env"]
+    assert tuple(report[k] for k in keys) == pair

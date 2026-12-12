@@ -8,7 +8,7 @@ import statistics
 import time
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from mtplx.benchmarks.schema import encode_prompt_case, load_prompt_suite
 from mtplx.benchmarks.validators.basic import validate_benchmark_output
@@ -138,6 +138,7 @@ def run_mtp_depth_sweep(
     draft_lm_head_bits: int | None = None,
     draft_lm_head_group_size: int = 64,
     draft_lm_head_mode: str = "affine",
+    on_load: Callable[[Any], None] | None = None,
 ) -> dict[str, Any]:
     contract_kwargs: dict[str, Any] = {
         "mtp_quant_bits": mtp_quant_bits,
@@ -159,6 +160,8 @@ def run_mtp_depth_sweep(
         merge_mtp_adapter=merge_mtp_adapter,
         gemma4_draft_block_size=gemma4_draft_block_size,
     )
+    if on_load is not None:
+        on_load(rt)
     contract = getattr(rt, "contract", None)
     is_gemma4_assistant = getattr(rt, "backend_id", None) == "gemma4_assistant"
     resolved_base_hidden_variant = str(getattr(contract, "base_hidden_variant", "gemma4_assistant"))

@@ -96,26 +96,32 @@ def test_qualified_six_bit_cli_uses_dense_step_reads_unless_pinned(tmp_path, mon
     from mtplx.commands import public
     from mtplx.profiles import get_profile
 
-    model = _write(tmp_path, {"model_type": "qwen3_5"})
+    model = _write(tmp_path, {"model_type": "qwen3_5", "quantization": {"bits": 6}})
     args = SimpleNamespace(verify_strategy="capture_commit")
-    rt = SimpleNamespace(dense_round_default=True)
+    rt = SimpleNamespace(dense_verify_default=True, dense_round_default=True)
     monkeypatch.setattr(runtime, "load", lambda *a, **kw: rt)
     batch, lazy = "MTPLX_BATCH_TARGET_ARRAYS", "MTPLX_LAZY_TARGET_DISTRIBUTIONS"
 
-    def reads(bits=6, **env):
+    def reads(mode="mtp", **env):
         monkeypatch.setattr(os, "environ", env)
-        unpinned = public._apply_in_process_profile(args, model, get_profile("sustained"), "mtp")
-        public._load_in_process(args, model, {"quantization": {"bits": bits}}, unpinned)
+        on_load = public._apply_in_process_profile(args, model, get_profile("sustained"), mode)
+        assert public._load_in_process(args, model, on_load) is rt
         return os.getenv(batch), os.getenv(lazy)
 
-    assert reads() == (None, None)  # The loaded bank owns both defaults.
-    assert reads(**{lazy: "1"}) == (None, "1")
-    assert reads(bits=5) == ("0", "1")
+    assert reads() == ("1", "0")
+    assert reads(**{lazy: "1"}) == ("1", "1")
+    assert reads(**{lazy: ""}) == ("1", "1")  # Empty exports keep the profile value on serve.
+    assert reads(**{batch: "0"}) == ("0", "0")
+    assert reads("ar") == ("0", "1")
+    # Replay has a narrower qualification than the verifier's batched read.
+    _write(tmp_path, {"model_type": "qwen3_5", "quantization": {"bits": 5}})
     rt.dense_round_default = False
+    assert reads() == ("1", "0")
+    rt.dense_verify_default = False
     assert reads() == ("0", "1")
-    rt.dense_round_default = True
+    rt.dense_verify_default = True
     monkeypatch.setattr(public, "_in_process_runtime_env_overrides", lambda *a, **kw: {batch: "0"})
-    assert reads() == ("0", None)
+    assert reads() == ("0", "0")
 
 
 def test_interactive_cli_applies_family_contract_before_loading(tmp_path, monkeypatch):

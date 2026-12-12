@@ -155,6 +155,7 @@ from mtplx.profiles import (
     get_profile,
     is_auto_profile_name,
     restore_profile_env,
+    runtime_env_overrides_from_contract,
     runtime_env_with_contract_overrides,
 )
 from mtplx.reasoning_effort import (
@@ -2775,6 +2776,7 @@ def _depth_sweep_native60(
     ar_only: bool = False,
     gemma4_draft_block_size: int | None = None,
     runtime_env: dict[str, str] | None = None,
+    on_load: Callable[[Any], None] | None = None,
     draft_core: str = "stock",
 ) -> dict[str, Any]:
     from mtplx.benchmarks.runners.mtp_depth_sweep import run_mtp_depth_sweep
@@ -2813,6 +2815,7 @@ def _depth_sweep_native60(
         result = run_mtp_depth_sweep(
             model,
             prompt_suite,
+            on_load=on_load,
             depths=depths,
             temperature=float(temperature),
             top_p=float(top_p),
@@ -9295,6 +9298,12 @@ def _cmd_bench_run(args: Any) -> int:
 
     from mtplx.benchmarks.runners.mtp_depth_sweep import write_depth_sweep
 
+    on_load = _dense_verify_read_hook(
+        args,
+        runtime_env_overrides_from_contract(_model_runtime_contract(inspection)),
+        _generation_mode_from_args(args),
+        runtime_env,
+    )
     decode_trace.parent.mkdir(parents=True, exist_ok=True)
     with _temporary_env(
         {
@@ -9321,6 +9330,7 @@ def _cmd_bench_run(args: Any) -> int:
             draft_sampler=draft_sampler,
             compare_ar=bool(getattr(args, "compare_ar", False)),
             runtime_env=runtime_env,
+            on_load=on_load,
         )
     output.parent.mkdir(parents=True, exist_ok=True)
     write_depth_sweep(output, result)
@@ -14283,28 +14293,56 @@ def _in_process_runtime_env_overrides(
     )
 
 
+def _dense_verify_read_hook(
+    args: Any,
+    overrides: Mapping[str, str],
+    generation_mode: str,
+    runtime_env: dict[str, str] | None = None,
+) -> Callable[[Any], None] | None:
+    """Capture read settings before profile setup. Only the loaded verifier can opt in."""
+    if generation_mode != GENERATION_MODE_MTP or getattr(args, "diagnostic_env_ablation", False):
+        return None
+    reads = {}
+    for key, default in (
+        ("MTPLX_BATCH_TARGET_ARRAYS", "1"),
+        ("MTPLX_LAZY_TARGET_DISTRIBUTIONS", "0"),
+    ):
+        # ServerState distinguishes absent keys from blank exports. Bench
+        # overlays the whole profile, so preserve nonempty exports here too.
+        value = overrides.get(key, os.environ.get(key, default))
+        if value.strip():
+            reads[key] = value
+        elif runtime_env is not None:
+            reads[key] = runtime_env.get(key, value)
+    if getattr(args, "no_batch_target_arrays", False):
+        reads["MTPLX_BATCH_TARGET_ARRAYS"] = "0"
+
+    def apply(rt: Any) -> None:
+        if getattr(rt, "dense_verify_default", False):
+            os.environ.update(reads)
+            if runtime_env is not None:
+                runtime_env.update(reads)
+
+    return apply
+
+
 def _apply_in_process_profile(
     args: Any, runtime_model: str, profile: Any, generation_mode: str
-) -> tuple[str, ...]:
-    """Remember which target reads came only from the profile, before loading."""
+) -> Callable[[Any], None] | None:
     overrides = _in_process_runtime_env_overrides(args, runtime_model, generation_mode=generation_mode)
-    keys = ("MTPLX_BATCH_TARGET_ARRAYS", "MTPLX_LAZY_TARGET_DISTRIBUTIONS")
-    unpinned = tuple(k for k in keys if k not in os.environ and k not in overrides)
+    on_load = _dense_verify_read_hook(args, overrides, generation_mode)
     apply_profile_env(profile.name, runtime_env_overrides=overrides)
-    return unpinned if generation_mode == GENERATION_MODE_MTP else ()
+    return on_load
 
 
 def _load_in_process(
-    args: Any, runtime_model: str, inspection: dict[str, Any], unpinned_reads: tuple[str, ...]
+    args: Any, runtime_model: str, on_load: Callable[[Any], None] | None
 ) -> Any:
     from mtplx.runtime import load
 
     rt = load(runtime_model, mtp=getattr(args, "load_mtp", True) is not False, defer_draft_lm_head=True)
-    if getattr(rt, "dense_round_default", False) and (inspection.get("quantization") or {}).get("bits") == 6:
-        # Let generate_mtpk select the loaded dense bank's step read, as
-        # serve does. A sustained profile alone would force lazy reads.
-        for key in unpinned_reads:
-            os.environ.pop(key, None)
+    if on_load is not None:
+        on_load(rt)
     return rt
 
 
@@ -14376,7 +14414,7 @@ def _generate_one_shot_public(
     # The same runtime contract serve and tune resolve (#463): the pack's env
     # overrides plus the family lanes, with serve's precedence over the
     # profile defaults.
-    unpinned_reads = _apply_in_process_profile(args, runtime_model, profile, generation_mode)
+    on_load = _apply_in_process_profile(args, runtime_model, profile, generation_mode)
     draft_lm_head = (
         _model_draft_lm_head_spec(inspection, profile)
         if generation_mode == GENERATION_MODE_MTP
@@ -14426,7 +14464,7 @@ def _generate_one_shot_public(
     )
 
     try:
-        rt = _load_in_process(args, runtime_model, inspection, unpinned_reads)
+        rt = _load_in_process(args, runtime_model, on_load)
         draft_lm_head = _draft_lm_head_spec_for_runtime(draft_lm_head, rt, args)
         draft_report = None
         if (
@@ -19336,7 +19374,7 @@ def _quickstart_run_terminal_chat_body(
         model_ref=runtime_model, inspection=inspection
     )
     generation_mode = _generation_mode_from_args(args)
-    unpinned_reads = _apply_in_process_profile(args, runtime_model, profile, generation_mode)
+    on_load = _apply_in_process_profile(args, runtime_model, profile, generation_mode)
     draft_lm_head = (
         _model_draft_lm_head_spec(inspection, profile)
         if getattr(args, "load_mtp", True) is not False
@@ -19392,7 +19430,7 @@ def _quickstart_run_terminal_chat_body(
     quiet_progress = not sys.stdout.isatty()
     with ModelLoadProgress("Loading model", quiet=quiet_progress) as progress:
         progress.set_subtitle(f"profile {profile.name}")
-        rt = _load_in_process(args, runtime_model, inspection, unpinned_reads)
+        rt = _load_in_process(args, runtime_model, on_load)
         progress.set_subtitle("ready")
     _quickstart_line(f"Model ready in {time.perf_counter() - started:.1f}s")
     _quickstart_line(f"Generation mode: {_generation_mode_label(generation_mode)}")
