@@ -3164,10 +3164,8 @@ def _prepare_decode_round_memory(
     Zero overhead on steady-state rounds (returns ``0`` with zero callbacks or
     allocations whenever ``estimate_batch_kv_growth_bytes(batch_cache, next_step_tokens) == 0``).
     When a global ``BatchKVCache`` MUST grow (e.g. right after ``merge_inkling_caches``
-    where ``cap == max_prompt_len``), prices headroom up to ``min(max_remaining + next_step, 512)``
-    tokens, degrades gracefully to ``next_step_tokens`` on tight-RAM hosts if larger headroom
-    is refused, and grows the global banks BEFORE the verify step so ``ReplaySite`` warms
-    and compiles a single steady-state program instead of recompiling mid-generation.
+    where ``cap == max_prompt_len``), price the usual 512-token headroom or just the next
+    step on tight hosts. A busy batch can share a larger checked layout across late joins.
     """
     if pressure_abort_check is not None and pressure_abort_check():
         raise MemoryError(
@@ -3180,6 +3178,45 @@ def _prepare_decode_round_memory(
         return 0
     rem = max(0, int(max_remaining_tokens))
     desired_toks = max(step_toks, min(rem + step_toks, 512)) if rem > 0 else step_toks
+    # A longer arriving prompt fills the fast bank exactly. Each new capacity
+    # needs a fresh verifier for every batch size seen as peers join and leave.
+    caps = getattr(state, "metal_memory_caps", None)
+    model = getattr(getattr(state, "runtime", None), "model", None)
+    if (
+        rem >= 1536 and decode_growth_check is not None
+        and isinstance(caps, dict) and int(caps.get("total_ram_bytes") or 0) >= (48 << 30)
+        and getattr(model, "_mtplx_inkling_batch_tree_verify_site", None) is not None
+        and batch_dflash2_enabled() and batch_native_replay_enabled()
+    ):
+        for bank in batch_cache:
+            ends = getattr(bank, "_mtplx_bank_end", ())
+            if not 4 <= len(ends) <= MAX_BATCH_DFLASH2_SLOTS:
+                continue
+            end = max(ends)
+            if end != bank.keys.shape[2]:
+                continue
+            # Reach the next 2K boundary only within two extra 512-row steps.
+            extra = -round_up(end + desired_toks, 512) % 2048
+            if extra == 0 or extra > 1024:
+                break
+            aligned = desired_toks + extra
+            peak = estimate_batch_kv_growth_bytes(batch_cache, aligned)
+            try:
+                verdict = decode_growth_check(peak)
+            except MemoryError as exc:
+                if "pressure_abort" in str(exc):
+                    raise
+                break
+            # The server permits ordinary growth without a live memory reading.
+            # Reserve extra rows only on a positive headroom check.
+            if isinstance(verdict, tuple):
+                ok, detail = verdict
+                reason = detail.get("reason") if isinstance(detail, dict) else detail
+                if reason == "pressure_abort":
+                    raise MemoryError("insufficient memory: batched KV bank growth refused (pressure_abort)")
+                if ok and reason == "ok":
+                    return pregrow_fast_batch_kv(batch_cache, aligned)
+            break
     desired_growth = estimate_batch_kv_growth_bytes(batch_cache, desired_toks)
     approved_toks = desired_toks
     try:

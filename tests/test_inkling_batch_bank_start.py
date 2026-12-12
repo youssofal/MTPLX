@@ -73,3 +73,47 @@ def test_repeated_ragged_shapes_use_contiguous_counts_outside_nax():
             else:
                 assert counts.shape == (state.n_visits, 2) and counts.dtype == mx.int32
             assert seen.setdefault(w, state.geometry) == state.geometry
+
+
+def test_busy_bank_growth_keeps_both_smaller_layouts_and_pressure_abort():
+    from types import SimpleNamespace
+    from mtplx.models.inkling.batch_generation import _prepare_decode_round_memory
+
+    model = SimpleNamespace(_mtplx_inkling_batch_tree_verify_site=object())
+    state = SimpleNamespace(runtime=SimpleNamespace(model=model), metal_memory_caps={"total_ram_bytes": 48 << 30})
+    with mx.stream(mx.cpu):
+        def grow(limit, *, batch=6, remaining=2048, reason="ok"):
+            kv = BatchKVCache([0] * batch)
+            kv.keys = kv.values = mx.zeros((batch, 1, 2129, 1), mx.bfloat16)
+            kv._idx = 2129
+            ensure_fast_batch_kv(kv, batch, 1, 1, mx.bfloat16)
+            asked = []
+
+            def check(size):
+                capacity, rest = divmod(size, 2 * batch * 2)
+                assert not rest and kv.keys.shape[2] == 2129
+                asked.append(capacity)
+                if reason == "pressure_abort":
+                    return False, {"reason": reason}
+                return capacity <= limit, {"reason": reason if capacity <= limit else "engine_limit"}
+
+            _prepare_decode_round_memory([kv], 4, max_remaining_tokens=remaining,
+                                         decode_growth_check=check, state=state)
+            assert kv._mtplx_bank_end == [2129] * batch
+            return kv.keys.shape[2], asked
+
+        assert grow(4096) == (4096, [4096])
+        assert grow(3072) == (3072, [4096, 3072])
+        assert grow(2560) == (2560, [4096, 3072, 2560])
+        with pytest.raises(MemoryError, match="KV bank growth"):
+            grow(2559)
+        with pytest.raises(MemoryError, match="pressure_abort"):
+            grow(4096, reason="pressure_abort")
+        assert grow(4096, remaining=512) == (3072, [3072])
+        assert grow(4096, batch=3) == (3072, [3072])
+        assert grow(4096, reason="allocator_reading_unavailable")[0] == 3072
+        state.metal_memory_caps["total_ram_bytes"] = 32 << 30
+        assert grow(4096) == (3072, [3072])
+        state.metal_memory_caps["total_ram_bytes"] = 48 << 30
+        del model._mtplx_inkling_batch_tree_verify_site
+        assert grow(4096) == (3072, [3072])
