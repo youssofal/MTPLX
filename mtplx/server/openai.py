@@ -34632,11 +34632,17 @@ def _maybe_yield_serial_to_v3_step(
     if budget <= 0:
         return 0
     deadline = None
+    read_after_round = None
     if prefill_elapsed_s > 0 and max_steps is None and "MTPLX_SERIAL_V3_YIELD_STEPS" not in os.environ:
         price = getattr(scheduler, "decode_steps_for_prefill", None)
         if price is not None:
             budget = price(prefill_elapsed_s)
             deadline = time.monotonic() + scheduler.config.max_decode_pause_s
+            # A prompt still waiting from a previous turn gets one chance
+            # under normal scheduling after the first decoder advance.
+            if getattr(scheduler, "_prefill", None) and scheduler._decode_ready:
+                read_after_round = scheduler.stats.decode_rounds
+                budget = max(2, budget)
     is_owner = getattr(owner_sched, "is_owner_thread", None)
     if callable(is_owner) and not is_owner():
         return 0
@@ -34687,12 +34693,15 @@ def _maybe_yield_serial_to_v3_step(
             # Run inside a fresh Context so every model/attention ContextVar
             # belonging to the suspended serial turn stays completely isolated.
             if deadline is not None:
-                # A peer can arrive between steps. Extra turns must never
-                # start another prefill or follow an over-budget compile.
+                # Never stack two reads or follow an over-budget compile.
                 if ran and time.monotonic() >= deadline:
                     break
+                share = (
+                    ran == 1 and read_after_round is not None
+                    and scheduler.stats.decode_rounds > read_after_round
+                )
                 progressed = contextvars.Context().run(
-                    pump_step, after_prefill=True, decode_only=bool(ran)
+                    pump_step, after_prefill=not share, decode_only=bool(ran) and not share
                 )
             else:
                 progressed = contextvars.Context().run(pump_step)
@@ -47072,7 +47081,7 @@ def _v3_request_priority_for_kwargs(kwargs: Mapping[str, Any]) -> Any:
     except (TypeError, ValueError):
         prio = 0
     if prio > 0:
-        return RequestPriority.INTERACTIVE
+        return RequestPriority.FOREGROUND
     if prio < 0:
         return RequestPriority.BACKGROUND
     return RequestPriority.NORMAL

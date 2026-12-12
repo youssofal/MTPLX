@@ -369,3 +369,42 @@ def test_parked_decoders_cannot_remerge_on_static_budget_alone():
     limit = 100_000
     sched.run_until_idle()
     assert a.tokens_generated == c.tokens_generated == 12
+
+
+@pytest.mark.parametrize("read_s", [0.01, 0.20])
+def test_repeated_solo_reads_repay_decode_then_allow_one_waiting_prompt(read_s):
+    from types import SimpleNamespace
+    from mtplx.batching.v3_scheduler import V3ServerSchedulerAdapter
+    from mtplx.server.openai import _maybe_yield_serial_to_v3_step, _v3_request_priority_for_kwargs
+
+    clock = VirtualClock()
+    calls = []
+    hooks = DeterministicV3Hooks(
+        clock=clock, prefill_s_per_1k=0.08, decode_s_base=0.02, decode_s_per_slot=0,
+        on_prefill_hook=lambda slot, *_: calls.append(slot.request_id),
+        on_decode_hook=lambda *_: calls.append("decode"),
+    )
+    cfg = V3SchedulerConfig(max_lanes=3, total_kv_budget_bytes=100_000, kv_bytes_per_token=1,
+                            enable_cow_prefix=False, enable_prefix_coalescing=False)
+    adapter = V3ServerSchedulerAdapter(config=cfg, hooks=hooks)
+    state = SimpleNamespace(v3_scheduler=adapter)
+    sched = adapter.scheduler
+    sched.clock = clock
+    sched.qwen4_capacity = Qwen4BatchCapacity(1, 0, 100_000, 16_384)
+    active = sched.submit(V3RequestSpec(request_id="active", prompt_ids=[1], max_tokens=256))
+    assert adapter.pump_step() and adapter.pump_step()
+    cold = sched.submit(V3RequestSpec(request_id="cold", prompt_ids=[2] * 8192, max_tokens=8))
+    tool = sched.submit(V3RequestSpec(
+        request_id="tool", prompt_ids=[3] * 64, max_tokens=8,
+        priority=_v3_request_priority_for_kwargs({"request_observability": {"request_priority": 1}}),
+    ))
+    assert adapter.pump_step(decode_only=True)
+    assert active.tokens_generated == 2 and tool.prompt_tokens_done == 0
+    for _ in range(6):
+        calls.clear()
+        before = active.tokens_generated
+        assert _maybe_yield_serial_to_v3_step(state, prefill_elapsed_s=read_s)
+        assert calls[0] == "decode" and active.tokens_generated > before
+        assert calls.count("cold") + calls.count("tool") <= 1
+    assert tool.prompt_tokens_done == 64 and cold.prompt_tokens_done >= 512
+    assert cold.prompt_tokens_done < cold.prompt_len

@@ -1838,7 +1838,9 @@ class V3ContinuousScheduler:
             did_work = True
 
         # Drain postcommit first if nothing is ready to compute, or piggyback cleanly
-        action = self._choose_next_action(after_prefill=after_prefill)
+        action = self._choose_next_action(
+            after_prefill=after_prefill or (decode_only and self.qwen4_capacity is not None),
+        )
         if action == "prefill" and not decode_only:
             if self._run_one_prefill_chunk():
                 did_work = True
