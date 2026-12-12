@@ -974,6 +974,8 @@ def _prefill_slot(
         slot.reply_bank = bank
         slot.prompt_boundary_logits = prompt.logits
         slot.prompt_boundaries = tuple(prompt.gdn_boundaries or ())
+        if not req.commit_prompt_state_to_bank:
+            bank.capture_reply_anchor(slot.prompt_boundaries, req.max_tokens)
     if (
         prompt is not None
         and req.commit_prompt_state_to_bank

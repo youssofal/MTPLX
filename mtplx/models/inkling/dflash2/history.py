@@ -11,6 +11,7 @@ import secrets
 
 import mlx.core as mx
 
+from mtplx.checkpoint_anchors import record_nbytes
 from mtplx.engine.site import private_copy
 from mtplx.session_bank import SavedDraftRows, SessionBank, token_prefix_hash
 from ..fast.routes import capture_counts
@@ -109,17 +110,19 @@ def producer_identity(rt) -> str:
     return secrets.token_hex(32)
 
 
-def _snapshot(ctx, producer):
+def _snapshot(ctx, producer, *, end=None):
     """Preserve physical row order so an exact hit does not change the attention reduction."""
-    if not ctx.stored:
+    rows = ctx.stored if end is None else end - ctx.base_pos
+    # Only an unwrapped prompt can be shortened by taking its first physical slots.
+    if not 0 < rows <= ctx.stored or (ctx.stored == ctx.window and rows < ctx.stored):
         return None
-    keys = SavedDraftRows(private_copy(k[:, :, :ctx.stored]) for k in ctx._keys)
-    values = SavedDraftRows(private_copy(v[:, :, :ctx.stored]) for v in ctx._values)
+    keys = SavedDraftRows(private_copy(k[:, :, :rows]) for k in ctx._keys)
+    values = SavedDraftRows(private_copy(v[:, :, :rows]) for v in ctx._values)
     mx.async_eval(*keys, *values)
     return {
         "version": 1, "family": "inkling_dflash2", "producer_identity": producer,
-        "start": ctx.base_pos, "end": ctx.logical_len, "window": ctx.window,
-        "write_idx": ctx.write_idx, "keys": keys, "values": values,
+        "start": ctx.base_pos, "end": ctx.base_pos + rows, "window": ctx.window,
+        "write_idx": ctx.write_idx if rows == ctx.stored else rows, "keys": keys, "values": values,
     }
 
 
@@ -184,6 +187,7 @@ class DraftPromptBank:
         self.bank, self.ctx, self.producer = bank, ctx, producer
         self.length, self.receipt = length, receipt
         self.frozen = None
+        self.prompt_anchor = None
 
     @property
     def prompt_planning_bank(self):
@@ -245,6 +249,26 @@ class DraftPromptBank:
         )
         return entry
 
+    def _reply_needs_anchor(self, reply_len):
+        # On a repeat, the final ring plus the new suffix supply at most window - reply_len rows.
+        return self.ctx.window - reply_len < min(self.length, MIN_DFLASH2_RESTORED_CTX)
+
+    def capture_reply_anchor(self, boundaries, max_tokens):
+        """Plain chat below 512 tokens skips the lease. Pair its last existing target checkpoint."""
+        if (not boundaries or self.receipt.get("saved") or self.length >= min(512, self.ctx.window)
+                or self.ctx.logical_len != self.length or not self._reply_needs_anchor(max_tokens)):
+            return
+        end = max(int(r[0]) for r in boundaries)
+        if not self.length - MIN_DFLASH2_RESTORED_CTX < end <= self.length:
+            return  # The suffix alone would supply enough rows.
+        budget = self.bank.checkpoint_budget_bytes
+        if budget is not None:
+            # Never displace an existing target checkpoint to add its draft rows.
+            extra = self.ctx.nbytes * (end - self.ctx.base_pos) // self.ctx.window
+            if sum(map(record_nbytes, boundaries)) + extra > budget:
+                return
+        self.prompt_anchor = _snapshot(self.ctx, self.producer, end=end)
+
     def final_snapshot(self, prompt_ids, vision_splice, tokens):
         if self.ctx.logical_len != self.length + len(tokens):
             return None
@@ -258,6 +282,10 @@ class DraftPromptBank:
         snap = _snapshot(self.ctx, self.producer)
         if snap is not None:
             snap["token_hash"] = token_prefix_hash([*ids, *tokens])
+            anchor = self.prompt_anchor
+            if anchor is not None and self._reply_needs_anchor(len(tokens)):
+                digest = token_prefix_hash(ids[:anchor["end"]])
+                snap["prompt_anchor"] = {**anchor, "token_hash": digest}
             self.receipt["reply_rows"] = self.ctx.stored
         return snap
 

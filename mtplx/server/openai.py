@@ -42625,9 +42625,12 @@ def _generation_final_bank_values(
 
             tok_len = len(values["token_ids"])
             if _packed_ring_covers_length(packed_bd_ring, tok_len):
-                aux_map.setdefault(tok_len, {})[BLOCK_DRAFT_RING_AUX_KEY] = dict(
-                    packed_bd_ring
-                )
+                ring = dict(packed_bd_ring)
+                aux_map.setdefault(tok_len, {})[BLOCK_DRAFT_RING_AUX_KEY] = ring
+                if ring.get("family") == "inkling_dflash2":
+                    anchor = ring.pop("prompt_anchor", None)
+                    if anchor and any(r[0] == anchor["end"] for r in boundaries):
+                        aux_map.setdefault(anchor["end"], {})[BLOCK_DRAFT_RING_AUX_KEY] = anchor
         except Exception:
             pass
     if aux_map:

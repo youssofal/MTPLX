@@ -87,6 +87,27 @@ def test_prompt_reply_fork_and_final_pending_token():
     assert more.tokens == _generate(rt, answer + [3]).tokens
 
 
+@pytest.mark.parametrize("reply_len, needs_anchor", [(5, False), (17, True), (81, True)])
+def test_short_prompt_fork_after_reply(reply_len, needs_anchor):
+    rt, bank = _tiny(), _bank()
+    ids = list(range(69))
+    # Plain chat skips the separate prompt lease. Only the reply is published.
+    cold = _generate(rt, ids, bank, max_tokens=reply_len, store_prefix_snapshot=None,
+                     commit_prompt_state_to_bank=False)
+    assert len(cold.tokens) == reply_len and bank.longest_prefix(ids) is None
+    answer = ids + cold.tokens
+    values = _generation_final_bank_values(SimpleNamespace(runtime=rt), cold.final_state,
+                                           prompt_ids=ids, final_token_ids=answer)
+    entry = bank.put(runtime=rt, keep_live_ref=True, session_id="a", hidden_variant="post_norm",
+                     mtp_history_policy="cycle", snapshot_epoch=len(answer), **values)
+    retry = _generate(rt, ids, bank, session="child", commit_prompt_state_to_bank=False)
+    assert retry.stats.cached_tokens == 68 and retry.stats.new_prefill_tokens == 1
+    history = retry.stats.inkling_draft_sampling["history"]
+    assert history["actual"] == "dflash2" and history["restored_rows"] == 68
+    assert retry.stats.draft_total_rounds and retry.tokens == cold.tokens[:5]
+    assert set(entry.boundary_aux_state) == ({68, len(answer)} if needs_anchor else {len(answer)})
+
+
 def test_frozen_rows_share_only_saved_storage_and_keep_signed_zero():
     rt = SimpleNamespace(**vars(RUNTIME), dflash2=SimpleNamespace(history_identity="test"))
     bank, n = _bank(), 16

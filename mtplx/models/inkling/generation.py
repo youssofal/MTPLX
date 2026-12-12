@@ -1120,6 +1120,9 @@ def _stream_body(
             vision_splice=vision_splice,
         )
     use_dflash2 = dflash_ctx is not None
+    if (use_dflash2 and capture_final_state and session_id and not commit_prompt_state_to_bank
+            and store_prefix_snapshot is not False and isinstance(session_bank, DraftPromptBank)):
+        session_bank.capture_reply_anchor(prompt.gdn_boundaries, max_tokens)
     dflash2_verifier = None
     if use_dflash2:
         dflash2_verifier = getattr(rt, "dflash2_verifier", None)
