@@ -7772,12 +7772,7 @@ class _PromptCopy:
         rows = self.pending[0] if len(self.pending) == 1 else mx.concatenate(self.pending)
         self.pending.clear()
         before = drafter.observe_compiled
-        # The fused loop advances the logical cursor before projection.
-        # Preserve that cursor for the next fused observe+propose.
-        end = ring.end
-        ring.end = self.pending_pos
         drafter.observe(ring, rows, position=self.pending_pos, sync=False, copy_batch=True)
-        ring.end = max(end, ring.end)
         self.compiled_observe += drafter.observe_compiled - before
         self.observed_rows += len(rows)
 
@@ -8765,69 +8760,10 @@ def generate_block_draft(
             progress_heartbeat.tick()
             return tok_int, is_stop
 
-        def _copy_uniforms(prefetched, width):
-            # Preserve the selected width's seeded draw positions. Choose the
-            # source before inspecting any proposal or acceptance draws.
-            if prefetched is not None and prefetched[:3] == (width, width, True):
-                return prefetched[4:]
-            rng.random(width - 1)
-            return (
-                mx.array(rng.random(width - 1).astype(np.float32)),
-                mx.array(rng.random(1).astype(np.float32)),
-            )
-
-        def _linear_accept(step, drafts, q_rows, q_ids, q_probs):
-            nonlocal batched_accept_rounds, fused_sampled_accept_rounds
-            if (
-                step.fused_accept_decision is not None
-                and step.fused_accept_ok is not None
-                and bool(step.fused_accept_ok.item())
-            ):
-                accepted, next_token = _read_accept_pair(step.fused_accept_decision)
-                batched_accept_rounds += 1
-                fused_sampled_accept_rounds += 1
-                return ChainOutcome(accepted, next_token, ())
-            if not q_rows and not draft_sampler.greedy and q_ids is not None and q_probs is not None:
-                ids = np.asarray(q_ids, dtype=np.int64)
-                probs = np.asarray(q_probs, dtype=np.float64)
-                q_rows = [
-                    SparseDistribution(ids[i], probs[i], spec.vocab_size)
-                    for i in range(len(drafts))
-                ]
-            return _accept_verify_step(drafts, q_rows, step, draft_sampler, rng)
-
-        is_real_drafter = isinstance(drafter_rt, FastBlockDrafterRuntime)
-        is_real_adapter = callable(getattr(adapter, "finalize_pending_verify", None))
-        can_gpu_chain_propose = bool(
-            is_real_drafter
-            and can_fused_obs_propose
-            and not tree_active
-            and mx.metal.is_available()
-            and bool(getattr(drafter_rt, "_fused_kernels_enabled", False))
-            and (
-                draft_sampler.greedy
-                or (
-                    fused_sampled_accept_on
-                    and adapter._can_compile_verify
-                    and sampled_read_plan is not None
-                    and sampled_read_plan != GREEDY_STEP_READ_PLAN
-                    and 1 <= int(drafter_rt._resolve_width(candidates_arg)) <= 64
-                )
-            )
-        )
-        if (
-            can_gpu_chain_propose
-            and adapter.is_widened
-            and adapter._can_compile_verify
-            and exactness != "smode_extreme"
-        ):
-            prompt_copy, copy_disabled = _linear_prompt_copy(
-                rt, adapter, int(resolved_cand_width or 0), 8 in early_depth_candidates
-            )
-
         _demote_on_cb_exc = False
         try:
             if can_fused_round:
+                copy_disabled = "fused_round"
                 block_size = int(spec.block_size)
                 tap_dim = len(spec.tap_layers) * int(adapter.hidden_size)
                 tap_dtype = ring.dtype
@@ -8907,7 +8843,6 @@ def generate_block_draft(
                     probe_flag: bool,
                     emit_chunk: list[int],
                     defer_depth_obs: bool,
-                    is_copy: bool,
                 ) -> None:
                     nonlocal bonus_tokens, correction_tokens
                     nonlocal accept_s_ema, accept_f_ema, p_hat, consec_full_short
@@ -8918,8 +8853,6 @@ def generate_block_draft(
                         bonus_tokens += 1
                     else:
                         correction_tokens += 1
-                    if is_copy:
-                        return
                     if r_num == 1 and vw == block_size:
                         if acc >= 5:
                             accept_s_ema, accept_f_ema = 6.5, 0.8
@@ -8970,8 +8903,6 @@ def generate_block_draft(
                             _flush_pending_post()
                             if cb_error:
                                 raise cb_error[0]
-                        if prompt_copy is not None:
-                            prompt_copy.flush(drafter_rt, ring)
                         if last_taps_3d is not None and last_committed_keep > 0:
                             ring.end = int(last_pos)
                             if ring.start > ring.end:
@@ -9086,20 +9017,7 @@ def generate_block_draft(
                         )
                     )
                     prev_verify_width = verify_width
-                    copied = (
-                        prompt_copy.propose(prompt_ids, tokens, verify_width, remaining)
-                        if prompt_copy is not None and not is_depth_probe
-                        else None
-                    )
-                    if copied is None and prompt_copy is not None and prompt_copy.pending:
-                        prompt_copy.flush(drafter_rt, ring)
-                    if copied is not None:
-                        verify_width = len(copied[0]) + 1
-                        if last_committed_keep:
-                            prompt_copy.defer(
-                                drafter_rt, ring, last_taps_3d[0], last_pos, last_committed_keep
-                            )
-                    elif last_taps_3d is None:
+                    if last_taps_3d is None:
                         last_taps_3d = mx.zeros((1, verify_width, tap_dim), dtype=tap_dtype)
                         mx.eval(last_taps_3d)
                     else:
@@ -9116,38 +9034,7 @@ def generate_block_draft(
                         if cb_error:
                             raise cb_error[0]
                     t_rd = time.perf_counter()
-                    if copied is not None:
-                        # Resident embeddings need only the existing target
-                        # tape on a hit. Neural misses keep the fused round.
-                        active_drafts, copy_ids, q_ids, q_probs = copied
-                        u_acc, u_smp = (
-                            (None, None) if draft_sampler.greedy
-                            else _copy_uniforms(prefetched_rng, verify_width)
-                        )
-                        prefetched_rng = None
-                        adapter._round_layout_trusted = False
-                        step = adapter.verify(
-                            [anchor, *active_drafts],
-                            sampler=draft_sampler,
-                            committed_tokens=len(tokens),
-                            input_ids_override=copy_ids,
-                            q_ids=q_ids,
-                            q_probs=q_probs,
-                            u_accept=u_acc,
-                            u_sample=u_smp,
-                            accept_vocab_size=int(spec.vocab_size),
-                            on_submitted=_flush_pending_post if pending_post is not None else None,
-                            should_stop=abort_check,
-                        )
-                        if pending_post is not None:
-                            _flush_pending_post()
-                        if cb_error:
-                            raise cb_error[0]
-                        outcome = _linear_accept(step, active_drafts, [], q_ids, q_probs)
-                        accepted, next_token = outcome.accepted, outcome.next_token
-                        new_taps, _route = step.taps[None], step.route
-                        del step
-                    elif draft_sampler.greedy:
+                    if draft_sampler.greedy:
                         _round_on_submit = (
                             _flush_pending_post
                             if (overlap_submit_on and pending_post is not None)
@@ -9356,10 +9243,7 @@ def generate_block_draft(
                             next_token = int(outcome.next_token)
                     dt_rd = time.perf_counter() - t_rd
                     verify_s += dt_rd
-                    if copied is None:
-                        fused_round_s += dt_rd
-                        if prompt_copy is not None and _route != "native":
-                            adapter._verify_layout_trusted = False
+                    fused_round_s += dt_rd
                     progress_heartbeat.tick()
 
                     keep = accepted + 1
@@ -9382,9 +9266,7 @@ def generate_block_draft(
                                 break
 
                     rounds += 1
-                    if copied is not None:
-                        prompt_copy.record(verify_width, accepted, len(emitted_chunk), _route, len(tokens))
-                    elif depth_ctrl is not None and not pinned_depth_ctrl:
+                    if depth_ctrl is not None and not pinned_depth_ctrl:
                         depth_ctrl.observe(
                             verify_width=verify_width,
                             accepted=accepted,
@@ -9456,7 +9338,6 @@ def generate_block_draft(
                             _prb: bool = _prb,
                             _chunk: list[int] = _chunk,
                             _def_obs: bool = _def_obs,
-                            _is_copy: bool = copied is not None,
                         ) -> None:
                             _record_fused_stats(
                                 _r_num,
@@ -9470,7 +9351,6 @@ def generate_block_draft(
                                 _prb,
                                 _chunk,
                                 _def_obs,
-                                _is_copy,
                             )
 
                         pending_post = _deferred_post_fn
@@ -9487,7 +9367,6 @@ def generate_block_draft(
                             is_depth_probe,
                             emitted_chunk,
                             pinned_depth_ctrl,
-                            copied is not None,
                         )
                     if _delay_ms > 0.0 and _sleep_pacing_delay(_delay_ms, abort_check):
                         aborted = True
@@ -9499,7 +9378,35 @@ def generate_block_draft(
                 pending_obs = None
                 pending_commit_fn: Callable[[], None] | None = None
                 pending_next_length: int | None = None
+                is_real_drafter = isinstance(drafter_rt, FastBlockDrafterRuntime)
+                is_real_adapter = callable(getattr(adapter, "finalize_pending_verify", None))
+                can_gpu_chain_propose = bool(
+                    is_real_drafter
+                    and can_fused_obs_propose
+                    and not tree_active
+                    and mx.metal.is_available()
+                    and bool(getattr(drafter_rt, "_fused_kernels_enabled", False))
+                    and (
+                        draft_sampler.greedy
+                        or (
+                            fused_sampled_accept_on
+                            and adapter._can_compile_verify
+                            and sampled_read_plan is not None
+                            and sampled_read_plan != GREEDY_STEP_READ_PLAN
+                            and 1 <= int(drafter_rt._resolve_width(candidates_arg)) <= 64
+                        )
+                    )
+                )
                 nf_sampler_params_arr: mx.array | None = None
+                if (
+                    can_gpu_chain_propose
+                    and adapter.is_widened
+                    and adapter._can_compile_verify
+                    and exactness != "smode_extreme"
+                ):
+                    prompt_copy, copy_disabled = _linear_prompt_copy(
+                        rt, adapter, int(resolved_cand_width or 0), 8 in early_depth_candidates
+                    )
                 if can_gpu_chain_propose and not draft_sampler.greedy:
                     _nf_nuc = 1.0 if (spec.head is not ProposalHead.PAIRWISE) else 0.0
                     nf_sampler_params_arr = mx.array(
@@ -9702,7 +9609,14 @@ def generate_block_draft(
                             active_q_rows = []
                             extra_draft_tok_nf = None
                             if not draft_sampler.greedy:
-                                u_acc_round, u_smp_round = _copy_uniforms(nf_prefetched_rng, verify_width)
+                                # Keep the seeded draw positions. Never inspect
+                                # a draft or acceptance draw to choose a source.
+                                if nf_prefetched_rng is not None and nf_prefetched_rng[:3] == (
+                                    propose_width, verify_width, True
+                                ):
+                                    u_acc_round, u_smp_round = nf_prefetched_rng[4:]
+                                else:
+                                    rng.random(propose_width - 1)
                                 nf_prefetched_rng = None
                             progress_heartbeat.tick()
                         if tree_active:
@@ -10101,9 +10015,34 @@ def generate_block_draft(
                                 next_token=int(bonus_tok),
                                 accept_probabilities=(),
                             )
+                        elif (
+                            step.fused_accept_decision is not None
+                            and step.fused_accept_ok is not None
+                            and bool(step.fused_accept_ok.item())
+                        ):
+                            _acc_v, _next_v = _read_accept_pair(step.fused_accept_decision)
+                            outcome = ChainOutcome(
+                                accepted=_acc_v,
+                                next_token=_next_v,
+                                accept_probabilities=(),
+                            )
+                            batched_accept_rounds += 1
+                            fused_sampled_accept_rounds += 1
                         else:
-                            outcome = _linear_accept(
-                                step, active_drafts, active_q_rows, gpu_cand_ids_mx, gpu_q_probs_mx
+                            if (
+                                not active_q_rows
+                                and not draft_sampler.greedy
+                                and gpu_cand_ids_mx is not None
+                                and gpu_q_probs_mx is not None
+                            ):
+                                cand_fb = np.asarray(gpu_cand_ids_mx, dtype=np.int64)
+                                q_fb = np.asarray(gpu_q_probs_mx, dtype=np.float64)
+                                active_q_rows = [
+                                    SparseDistribution(cand_fb[i], q_fb[i], spec.vocab_size)
+                                    for i in range(len(active_drafts))
+                                ]
+                            outcome = _accept_verify_step(
+                                active_drafts, active_q_rows, step, draft_sampler, rng
                             )
                         dt_ver = time.perf_counter() - t1
                         verify_s += dt_ver

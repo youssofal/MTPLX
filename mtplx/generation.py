@@ -16079,9 +16079,6 @@ def _maybe_generate_block_draft(
     _bd_copy = _bd_extra.get("prompt_copy") or {}
     _copy_rows = _bd_copy.get("context_copy_verify_rows") or {}
     _copy_native = int(_copy_rows.get("native_verify_rounds") or 0)
-    if _bd_copy.get("context_copy_rounds"):
-        # Mixed resident runs spend only the neural portion in the fused program.
-        _bd_fused_round_s = float(_bd_extra.get("fused_round_time_s") or 0.0)
     _bd_verify_native = int(bd.native_verify_rounds)
     _bd_verify_compiled = int(bd.compiled_verify_rounds)
     _bd_verify_eager = int(bd.eager_verify_rounds)
