@@ -616,6 +616,23 @@ def test_vision_reply_checks_order_without_replaying_the_tower(monkeypatch):
     assert openai._history_ids_for_postcommit(state, **args) == ([], None)
 
 
+def test_synthetic_warmup_keeps_hardware_costs_without_training_the_next_turn():
+    rt = _tiny()
+    bridge = rt.dflash2
+    bridge.budget.calibrate_from_buckets({4: 12., 8: 16.})
+    bridge.budget._stall_cooldown = 1
+    args = dict(sampler=SamplerConfig(temperature=1., top_p=1., top_k=0), max_tokens=12)
+    warm = _generate(rt, list(range(45)), warmup=True, **args)
+    assert warm.stats.draft_total_rounds > 0
+    assert bridge.drafter.draft_replay_stats()["eager_rounds"] > 0
+    assert bridge.budget.calibrated_buckets == {4: 12., 8: 16.}
+    assert bridge.budget._stall_cooldown == 1 and not bridge.budget.choices
+    assert bridge.calib.updates == 0
+    real = _generate(rt, list(range(45)), **args)
+    assert real.tokens == warm.tokens
+    assert bridge.calib.updates > 0 and bridge.budget.choices
+
+
 @pytest.mark.parametrize("solo_rounds", [0, 1])
 def test_promotion_only_inherits_calibration_after_a_solo_round(solo_rounds):
     rt = _tiny()

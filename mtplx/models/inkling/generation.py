@@ -3,7 +3,7 @@
 from collections import Counter
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
-from copy import deepcopy
+from copy import copy as shallow_copy, deepcopy
 import hashlib
 import os
 import secrets
@@ -888,6 +888,13 @@ def _stream_body(
     )
     if rt.drafter is None and not dflash2_eligible:
         raise RuntimeError("Requested decoding options require bundled Inkling draft weights")
+    if warmup and dflash2_eligible:
+        # Warm the real drafter and reuse measured costs, but keep synthetic
+        # acceptance, width history and stall backoff local to this warmup.
+        dflash2 = shallow_copy(dflash2)
+        dflash2.calib = deepcopy(dflash2.calib)
+        dflash2.budget = shallow_copy(dflash2.budget)
+        dflash2.budget.choices = []
     dflash_ctx = dflash2.make_context() if dflash2_eligible else None
     history = {}
     session_bank = prompt_bank(rt, session_bank, dflash_ctx, len(prompt_ids), history)
@@ -1284,7 +1291,7 @@ def _stream_body(
                         if repetition is not None:
                             repetition.callback = request.token_callback
                         slot.dflash_ctx, slot.dflash_history = dflash_ctx, history
-                        # Before this turn's first tree, the bridge only knows earlier turns and warmup.
+                        # Before this turn's first tree, the bridge only knows earlier turns.
                         slot.dflash_calib = deepcopy(dflash2.calib) if rounds else TreeCalib()
                         if capture_final_state and isinstance(session_bank, DraftPromptBank):
                             slot.reply_bank = session_bank
