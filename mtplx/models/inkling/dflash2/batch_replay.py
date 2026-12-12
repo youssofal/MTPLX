@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import os
+from math import ceil
 from time import perf_counter
 
 import mlx.core as mx
+import numpy as np
+
+from mtplx.kernels.skinny_nax_qmm import MAX_ROWS, MIN_ROWS, resolved_min_rows
 
 from ..launch_limits import GroupRefused
-from .kernels import _selector_edges_packed, topk_logits_sharded
+from .kernels import _selector_edges_packed, selector_edge_scores_batch, topk_logits_sharded
 from .model import DRAFT_REPLAY_ENV, _build_ring_block_mask, _extract_weight_arrays, draft_site
+from .tree import CandidateLattice
 
 
 def batch_draft_candidate() -> bool:
@@ -17,7 +22,7 @@ def batch_draft_candidate() -> bool:
     return os.getenv(DRAFT_REPLAY_ENV, "").strip().lower() in {"1", "on", "true", "force"}
 
 
-def _forward(drafter, embed, head, inputs, *, use_metal):
+def _forward(drafter, embed, head, inputs, *, positions_to_score, use_metal):
     """Dynamic positions, ring cursors, anchors and every slot's K/V are replay inputs."""
     ids, positions, metadata, params = inputs[:4]
     batch, block = ids.shape
@@ -35,29 +40,41 @@ def _forward(drafter, embed, head, inputs, *, use_metal):
         k = mx.concatenate(inputs[start:start + batch], axis=0)
         v = mx.concatenate(inputs[start + batch:start + 2 * batch], axis=0)
         x = layer.forward_block_ring(x, k, v, positions, masks[key], use_metal=use_metal)
+    # Preserve the full diffusion block and the small selector projection's
+    # reduction order. The large vocabulary head can omit unreachable rows.
     hidden = mx.fast.rms_norm(x, drafter.norm, drafter.cfg.rms_norm_eps)[:, 1:, :]
-    logits = drafter.draft_logits(hidden, head)
+    # Never cross the affine kernel's row boundaries. The seven/eight-slot
+    # heads use the original wide product, then trim before top-k selection.
+    head_positions = block - 1
+    if batch * head_positions <= MAX_ROWS:
+        floor = max(MIN_ROWS, resolved_min_rows())
+        head_positions = max(positions_to_score, ceil(floor / batch))
+    logits = drafter.draft_logits(hidden[:, :head_positions], head)[:, :positions_to_score]
     selector = drafter.selector
+    ids_top, unary = topk_logits_sharded(logits, selector.top_k, use_metal=use_metal)
+    projection = selector.hidden_projection(hidden)[:, :positions_to_score]
     if use_metal:
-        ids_top, unary = topk_logits_sharded(logits, selector.top_k)
         packed = _selector_edges_packed(
-            ids_top, unary, selector.hidden_projection(hidden), selector.pred_codebook,
+            ids_top, unary, projection, selector.pred_codebook,
             selector.succ_codebook, ids[:, 0], params, selector.softcap_mode,
         )
     else:
         # CPU parity uses the same batched entrypoint and physical ring geometry.
-        scores = selector.score_lattice_batch(
-            hidden, logits, ids[:, 0], edge_weight=float(params[1].item()), use_metal=False,
+        initial, edges = selector_edge_scores_batch(
+            ids_top, unary, projection, selector.pred_codebook, selector.succ_codebook, ids[:, 0],
+            softcap=selector.softcap, softcap_mode=selector.softcap_mode,
+            edge_weight=float(params[1].item()), use_metal=False,
         )
-        ids_top, unary = scores["candidates"], scores["unary"]
         packed = mx.concatenate([
-            scores["scores0"][:, None, :],
-            scores["scores_edges"].reshape(batch, -1, ids_top.shape[-1]),
+            initial[:, None, :], edges.reshape(batch, -1, ids_top.shape[-1]),
         ], axis=1)
     return [ids_top, unary, packed]
 
 
-def replay_draft_batch(drafter, embed, target_head, anchors, ctxs, *, edge_weight, use_metal, replay=None):
+def replay_draft_batch(
+    drafter, embed, target_head, anchors, ctxs, *, edge_weight, use_metal,
+    max_positions=None, replay=None,
+):
     """Return the lattice through the normal record/check/replay policy, or decline before recording."""
     batch = len(anchors)
     selector = drafter.selector
@@ -83,7 +100,8 @@ def replay_draft_batch(drafter, embed, target_head, anchors, ctxs, *, edge_weigh
     started = perf_counter()
     head = drafter.draft_unembed if drafter.draft_unembed is not None else target_head
     block = drafter.cfg.block_size
-    geometry = ("batch", batch, block, cap, str(dtype), id(head), id(embed))
+    m = block - 1 if max_positions is None else min(block - 1, max(1, int(max_positions)))
+    geometry = ("batch", batch, block, m, cap, str(dtype), id(head), id(embed))
     if replay is None and use_metal:
         replay = draft_site(drafter)
     ticket = None
@@ -99,13 +117,18 @@ def replay_draft_batch(drafter, embed, target_head, anchors, ctxs, *, edge_weigh
         # Only the loaded target's embedding and head are external to the drafter.
         bindings = getattr(drafter, "_batch_pins", None)
         if bindings is None or bindings[:2] != (id(embed), id(head)):
-            bindings = (id(embed), id(head), _extract_weight_arrays(embed) + _extract_weight_arrays(head))
+            embed_pins = _extract_weight_arrays(embed)
+            if not embed_pins:
+                return None
+            bindings = (id(embed), id(head), embed_pins + _extract_weight_arrays(head))
             object.__setattr__(drafter, "_batch_pins", bindings)
         object.__setattr__(drafter, "_replay_extra_pins", bindings[2])
         ticket = replay.begin(geometry, inputs, planned=True, started=started)
     native = ticket is not None and ticket.native
     try:
-        outputs = ticket.outputs if native else _forward(drafter, embed, head, inputs, use_metal=use_metal)
+        outputs = ticket.outputs if native else _forward(
+            drafter, embed, head, inputs, positions_to_score=m, use_metal=use_metal,
+        )
     except BaseException as exc:
         if ticket is not None:
             ticket.abandon("forward_error", repr(exc))
@@ -126,7 +149,11 @@ def replay_draft_batch(drafter, embed, target_head, anchors, ctxs, *, edge_weigh
     route = "native" if native else "mlx"
     object.__setattr__(drafter, "_draft_replay_last_route", f"draft_batch_{route}_b{batch}")
     object.__setattr__(drafter, "_draft_replay_last_decline", reason)
-    candidates, unary, scores = outputs
-    _, m, k = candidates.shape
-    return dict(candidates=candidates, unary=unary, scores0=scores[:, 0],
-                scores_edges=scores[:, 1:].reshape(batch, m - 1, k, k))
+    # Read the three compact replay outputs together. Slice the packed score
+    # table on the host, without attaching new MLX operations to a native ticket.
+    mx.eval(*outputs)
+    candidates, unary, scores = map(np.asarray, outputs)
+    k = candidates.shape[-1]
+    edges = scores[:, 1:].reshape(batch, m - 1, k, k)
+    return [CandidateLattice(candidates[i], unary[i], scores[i, 0], edges[i], int(anchors[i]))
+            for i in range(batch)]

@@ -1624,7 +1624,7 @@ def _draft_lattices_batch(
             and batch_native_replay_enabled() and batch_draft_candidate()):
         raw = replay_draft_batch(
             drafter, embed_fn, target_unembed, anchor_ids, ctxs,
-            edge_weight=edge_weight, use_metal=use_metal,
+            max_positions=max_positions, edge_weight=edge_weight, use_metal=use_metal,
         )
     if raw is None:
         raw = drafter.draft_lattice_batch(
