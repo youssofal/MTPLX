@@ -7369,15 +7369,8 @@ def extract_ring_snapshot_from_entry(entry: Any, target_pos: int) -> dict[str, A
     return best_cand
 
 
-def restore_block_draft_ring_snapshot(
-    payload: Any,
-    drafter_rt: Any,
-    *,
-    expected_end: int | None = None,
-    headroom: int = 0,
-    initial_capacity: int | None = None,
-) -> Any | None:
-    """Rehydrate a packed DFlash2 ring snapshot into a fresh ``drafter_rt`` ring."""
+def _checked_ring_span(payload: Any, drafter_rt: Any) -> tuple[int, int] | None:
+    """Validate the producer and saved tensors before taking a session lease."""
     if not isinstance(payload, Mapping) or int(payload.get("version") or 0) != 1:
         return None
     spec = getattr(drafter_rt, "spec", None)
@@ -7412,6 +7405,24 @@ def restore_block_draft_ring_snapshot(
             or tuple(v.shape) != (1, int(spec.num_kv_heads), orig_rows, int(spec.head_dim))
         ):
             return None
+    return orig_start, orig_end
+
+
+def restore_block_draft_ring_snapshot(
+    payload: Any,
+    drafter_rt: Any,
+    *,
+    expected_end: int | None = None,
+    headroom: int = 0,
+    initial_capacity: int | None = None,
+) -> Any | None:
+    """Rehydrate a packed DFlash2 ring snapshot into a fresh ``drafter_rt`` ring."""
+    span = _checked_ring_span(payload, drafter_rt)
+    if span is None:
+        return None
+    orig_start, orig_end = span
+    spec = drafter_rt.spec
+    keys, values = payload["keys"], payload["values"]
     eff_end = orig_end if expected_end is None else int(expected_end)
     if not (orig_start < eff_end <= orig_end):
         return None

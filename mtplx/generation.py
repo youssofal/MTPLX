@@ -185,6 +185,7 @@ from .session_bank import (
     SessionBank as _SessionBankClass,
     _boundary_true_restore_enabled,
     _concrete_cache_entry_offset,
+    _has_valid_boundary_logits,
 )
 from .token_ids import as_token_tuple
 from .runtime_options import (
@@ -14707,12 +14708,13 @@ def _restore_block_draft_near_prefix(
     cache_factory: Callable[[], Any] | None,
     abort_check: Callable[[], bool] | None = None,
     entry_out: dict[str, Any] | None = None,
+    retry_drafter: Any | None = None,
 ) -> tuple[Any, int, str, bool, float] | None:
     """Restore a strictly longer near-prefix / GDN-boundary trunk cache for block drafting.
 
-    Leaves the divergent suffix ``prompt_ids[restore_point:]`` unprefilled so
-    ``generate_block_draft`` prefills only that suffix while capturing exact
-    context-ring taps for the block drafter. Mirrors the candidate selection,
+    Leaves a divergent suffix unprefilled for ``generate_block_draft`` to
+    capture its taps. An exact retry needs both seed logits and the drafter
+    context at the same prompt boundary. Mirrors the candidate selection,
     ``image_safe_restore_len`` guard, and ``recurrent_boundary_at_or_below``
     checks from :func:`_restore_near_prefix_prompt_state`.
     """
@@ -14779,8 +14781,14 @@ def _restore_block_draft_near_prefix(
             )
         except Exception:
             continue
-        while pending:
-            entry, matched = pending.pop(0)
+        # The bank ranks by the earlier checkpoint that leaves a suffix.
+        # A complete retry can instead use the prompt's own seed.
+        if retry_drafter is not None and len(pending) > 1:
+            pending.sort(
+                key=lambda pair: pair[1] == len(prompt_ids) and _has_valid_boundary_logits(*pair),
+                reverse=True,
+            )
+        for entry, matched in pending:
             if abort_check is not None and abort_check():
                 return None
             matched = int(matched)
@@ -14797,12 +14805,8 @@ def _restore_block_draft_near_prefix(
             )
             entry_floor = floor - 1 if (floor_on_ssd and not entry_is_ssd) else floor
             entry_len = int(getattr(entry, "prefix_len", 0) or 0)
-            # Block drafting needs restore_point < len(prompt_ids) so at least
-            # one suffix token runs through adapter.prefill to produce fresh
-            # logits and context-ring taps. Allow both strict-prefix retries
-            # (matched == len(prompt_ids) < entry_len) and equal-length retries
-            # lacking a saved drafter ring (matched == len(prompt_ids) == entry_len)
-            # to probe an earlier checkpoint below len(prompt_ids).
+            # A retry can end at the prompt boundary inside a longer answer.
+            # A missing seed or missing draft context still needs a suffix.
             if (
                 matched <= entry_floor
                 or matched < 2
@@ -14824,17 +14828,35 @@ def _restore_block_draft_near_prefix(
                 continue
             has_recurrent = bool(getattr(entry, "has_recurrent", False))
             restore_target = matched
+            retry_ring = None
             if has_recurrent:
-                # Cap probe strictly below len(prompt_ids) so a checkpoint at
-                # len(prompt_ids) never shadows an earlier usable checkpoint.
-                restore_target = min(matched, len(prompt_ids) - 1)
+                if (
+                    matched == len(prompt_ids)
+                    and entry_out is not None
+                    and retry_drafter is not None
+                    and _has_valid_boundary_logits(entry, matched)
+                    and entry.token_ids[:matched] == match_tuple
+                ):
+                    from .block_draft.serve_loop import (
+                        _checked_ring_span,
+                        extract_ring_snapshot_from_entry,
+                    )
+
+                    packed = extract_ring_snapshot_from_entry(entry, matched)
+                    span = _checked_ring_span(packed, retry_drafter)
+                    if span is not None:
+                        window = retry_drafter.spec.context_window or matched
+                        if span[0] <= max(0, matched - window):
+                            retry_ring = packed
+                if retry_ring is None:
+                    restore_target = min(matched, len(prompt_ids) - 1)
                 probe = getattr(entry, "recurrent_boundary_at_or_below", None)
                 achievable = 0
                 if callable(probe):
                     boundary_probe = probe(restore_target)
                     if boundary_probe is not None:
                         achievable = int(boundary_probe[0])
-                if achievable <= entry_floor or achievable >= len(prompt_ids):
+                if achievable <= entry_floor or achievable > restore_target:
                     continue
                 if (
                     image_keyed
@@ -14926,7 +14948,9 @@ def _restore_block_draft_near_prefix(
                     if boundary_used and phys_offset != restore_point:
                         continue
                     restore_point = phys_offset
-            if near_cache is None or not (entry_floor < restore_point < len(prompt_ids)):
+            if near_cache is None or not (entry_floor < restore_point <= restore_target):
+                continue
+            if restore_point == len(prompt_ids) and retry_ring is None:
                 continue
             if image_keyed and inside_image is not None and inside_image(bank_key_ids, restore_point):
                 continue
@@ -14939,6 +14963,9 @@ def _restore_block_draft_near_prefix(
             )
             if entry_out is not None:
                 entry_out["entry"] = entry
+                if restore_point == len(prompt_ids):
+                    entry_out["logits"] = entry.boundary_logits[1]
+                    entry_out["ring"] = retry_ring
             return (
                 near_cache,
                 restore_point,
@@ -15306,6 +15333,9 @@ def _maybe_generate_block_draft(
         return None
 
     drafter_rt = load_or_cached_block_drafter(rt, drafter_path)
+    retry_drafter = (
+        drafter_rt if session_bank is not None and _default_lossless_block_drafter_family(rt) else None
+    )
     effective_stops = (
         _default_stop_tokens(rt.tokenizer) if stop_token_ids is None else stop_token_ids
     )
@@ -15421,18 +15451,16 @@ def _maybe_generate_block_draft(
             restored_entry = near_entry_map.get("entry")
             used_near_hit = True
             restored_length = near_len
-            restored_logits = None
-            ring_store = _get_block_draft_ring_cache(rt)
-            near_ring_key = (near_len, hash(tuple(bank_key_ids[:near_len])))
-            restored_ring = (
-                ring_store.get(near_ring_key) if ring_store is not None else None
-            )
-            if restored_ring is not None and ring_store is not None:
-                ring_store.move_to_end(near_ring_key)
-            if restored_ring is None and near_len > 0:
-                restored_ring = extract_ring_snapshot_from_entry(
-                    near_entry_map.get("entry"), near_len
-                )
+            restored_logits = near_entry_map.get("logits")
+            restored_ring = near_entry_map.get("ring")
+            if restored_ring is None:
+                ring_store = _get_block_draft_ring_cache(rt)
+                near_ring_key = (near_len, hash(tuple(bank_key_ids[:near_len])))
+                if ring_store is not None and near_ring_key in ring_store:
+                    restored_ring = ring_store[near_ring_key]
+                    ring_store.move_to_end(near_ring_key)
+                else:
+                    restored_ring = extract_ring_snapshot_from_entry(restored_entry, near_len)
             cache_source = near_source
             if near_is_ssd:
                 ssd_cache_hit = True
@@ -15524,6 +15552,7 @@ def _maybe_generate_block_draft(
                     cache_factory=restore_cache_factory,
                     abort_check=abort_check,
                     entry_out=_pre_near_entry_out,
+                    retry_drafter=retry_drafter,
                 )
                 if _pre_near_hit is not None:
                     _apply_bd_near_hit(_pre_near_hit, _pre_near_entry_out)
@@ -15657,6 +15686,7 @@ def _maybe_generate_block_draft(
                 cache_factory=restore_cache_factory,
                 abort_check=abort_check,
                 entry_out=_near_entry_out,
+                retry_drafter=retry_drafter,
             )
             if near_hit is not None:
                 _apply_bd_near_hit(near_hit, _near_entry_out)
@@ -15793,6 +15823,16 @@ def _maybe_generate_block_draft(
 
     prompt_snapshot_stored = False
     prompt_put_entry: Any | None = None
+    prompt_boundary_logits = None
+    keep_prompt_seed = retry_drafter is not None and capture_final_state and prompt_store_enabled
+    if keep_prompt_seed and restored_length == len(prompt_ids):
+        prompt_boundary_logits = restored_logits
+        if not want_prompt_prefill_hook:
+            # A clone retry has no new prefill. Keep its seed and checkpoint together.
+            prompt_gdn_boundaries = _inherited_gdn_boundaries(
+                restored_entry, restored_length,
+                budget_bytes=getattr(session_bank, "checkpoint_budget_bytes", None),
+            )
 
     def _record_prompt_end_boundary(record: tuple[Any, ...]) -> None:
         if any(int(r[0]) == len(prompt_ids) for r in prompt_gdn_boundaries):
@@ -15818,12 +15858,14 @@ def _maybe_generate_block_draft(
                     _collect(item)
 
         _collect(getattr(snap, "states", None))
+        if prompt_boundary_logits is not None:
+            leaves.append(prompt_boundary_logits)
         if leaves:
             mx.eval(*leaves)
         return snap
 
     def _on_prompt_prefilled(prompt_cache: list[Any], prompt_last_logits: mx.array) -> None:
-        nonlocal prompt_snapshot_stored, prompt_put_entry
+        nonlocal prompt_snapshot_stored, prompt_put_entry, prompt_boundary_logits
         if not want_prompt_prefill_hook:
             return
         try:
@@ -15901,6 +15943,11 @@ def _maybe_generate_block_draft(
         if has_recurrent:
             try:
                 if not any(int(r[0]) == len(prompt_ids) for r in prompt_gdn_boundaries):
+                    if keep_prompt_seed and not want_prompt_storage:
+                        # Detach just the seed row in the checkpoint's existing evaluation.
+                        from .engine.site import private_copy
+
+                        prompt_boundary_logits = private_copy(prompt_last_logits.reshape(1, -1))
                     _record_prompt_end_boundary(
                         (len(prompt_ids), _snapshot_and_eval_untrimmable(prompt_cache), None)
                     )
@@ -16049,6 +16096,7 @@ def _maybe_generate_block_draft(
                 safe_to_commit=True,
                 finish_reason=str(bd.finish_reason),
                 mtp_history_policy=effective_history_policy,
+                prompt_boundary_logits=prompt_boundary_logits,
                 prompt_gdn_boundaries=tuple(prompt_gdn_boundaries),
                 reply_fold_snapshot=fold_cache_reply_boundary(
                     demoted_final_cache,

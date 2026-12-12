@@ -1257,3 +1257,81 @@ def test_fix2_b2_drafter_cache_key_stable_across_late_q4_head_install(
     assert second_exp is first_exp
     assert load_calls == 1
     assert len(getattr(rt_exp, serve_loop._CACHE_ATTR)) == 1
+
+
+@pytest.mark.parametrize("one_copy", [True, False])
+def test_short_block_draft_retry_uses_committed_prompt_not_reply(monkeypatch, one_copy):
+    from mtplx.block_draft.runtime import StaticContextRing
+    from mtplx.server.openai import _generation_final_bank_values
+    from mtplx.vision.splice import VisionSplice, vision_bank_key_ids
+
+    monkeypatch.setenv("MTPLX_ONE_COPY", "1" if one_copy else "0")
+    drafter = SimpleNamespace(
+        producer_identity="test", spec=SimpleNamespace(context_window=256, num_layers=1, num_kv_heads=1, head_dim=2),
+        new_ring=lambda **kw: StaticContextRing(
+            num_layers=1, num_kv_heads=1, head_dim=2, capacity=256, bounded=True, dtype=kw["dtype"],
+        ),
+    )
+    monkeypatch.setattr(bd_pkg, "resolve_block_drafter_path", lambda _: "test")
+    monkeypatch.setattr(bd_pkg, "load_or_cached_block_drafter", lambda *_: drafter)
+    bank = SessionBank(max_entries=8, max_bytes=128 << 20, per_session_max_bytes=64 << 20)
+    rt = _make_stub_runtime(one_copy=one_copy)
+    rt.config = {"model_type": "qwen4_moe"}
+    server = SimpleNamespace(runtime=rt)
+
+    def fake_turn(rt, ids, *, restored_cache, restored_length, restored_logits, restored_ring,
+                  on_prompt_prefilled, final_state_out, **kwargs):
+        assert restored_length == expected
+        seed = mx.full((1, 16), marker, dtype=mx.float32)
+        if expected == len(ids):
+            assert restored_cache[0].kv.offset == len(ids)
+            assert mx.array_equal(restored_logits, seed).item()
+            ring = serve_loop.restore_block_draft_ring_snapshot(restored_ring, drafter, expected_end=len(ids))
+            assert ring.start == 0 and ring.end == len(ids)
+            assert ring.keys[0][0, 0, len(ids) - 1, 0].item() == marker
+            assert ring.keys[0][0, 0, len(ids), 0].item() == 0
+        else:
+            assert restored_logits is None
+        cache = restored_cache or _make_qsa_hybrid_cache(len(ids), capacity=128)
+        cache[0].kv.offset = len(ids)
+        cache[0].pooled_len = len(ids) // 4
+        if on_prompt_prefilled:
+            on_prompt_prefilled(cache, seed)
+        if not expected:
+            assert not any(e.prefix_len == len(ids) for e in bank._entries.values())
+        end = len(ids) + 2
+        cache[0].kv.offset = end
+        cache[0].pooled_len = end // 4
+        tail = mx.full((1, 1, end, 2), marker, dtype=mx.float16)
+        ring = SimpleNamespace(keys=[tail], values=[tail], start=0, end=end, window=256, _producer_identity="test")
+        final_state_out.update(trunk_cache=cache, logits=-seed, ring=ring)
+        return _make_fake_bd_result(len(ids), tokens=[11, 12])
+
+    monkeypatch.setattr(bd_pkg, "generate_block_draft", fake_turn)
+    # Red, same pads with blue, text, extended text, edited history, then a different drafter.
+    for marker, expected in [
+        (1, 0), (1, 106), (1, 106), (2, 0), (2, 106), (3, 0), (3, 106),
+        (4, 106), (4, 107), (5, 0), (6, 0),
+    ]:
+        image = marker <= 2
+        ids = list(range(17)) + [999] * 64 + list(range(25)) if image else list(range(106))
+        if marker == 4:
+            ids.append(55)
+        if marker >= 5:
+            ids[45] = 110
+        if marker == 6:
+            drafter.producer_identity = "changed"
+        splice = VisionSplice(999, mx.zeros((64, 2)), image_digests=(marker,), pad_counts=(64,)) if image else None
+        key = vision_bank_key_ids(ids, splice) if image else ids
+        out = gen._maybe_generate_block_draft(
+            rt, ids, mode="mtp", max_tokens=4, sampler=SamplerConfig(temperature=0.0), seed=0,
+            stop_token_ids=set(), token_callback=None, prefill_callback=None, vision_splice=splice,
+            smode_session=None, constraint=None, first_token_logprobs_top_k=None,
+            session_bank=bank, session_id="colors", session_restore_mode="reference" if one_copy else "clone",
+            capture_final_state=True, speculation_mode="block-drafter",
+        )
+        assert out.stats.cached_tokens == expected
+        values = _generation_final_bank_values(server, out.final_state, prompt_ids=key, final_token_ids=key + [11, 12])
+        entry = bank.put(runtime=rt, **values, session_id="colors", keep_live_ref=one_copy,
+                         mtp_history_policy="cycle", hidden_variant="post_norm", snapshot_epoch=len(key) + 2)
+        assert entry is not None
