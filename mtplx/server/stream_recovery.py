@@ -18,9 +18,15 @@ _ATTEMPT_PROMPT_IDS_KEY = "_mtplx_attempt_prompt_ids"
 def _attempt_receipt(generated: dict[str, Any]) -> dict[str, Any]:
     # Generation results own KV snapshots. Keep only the accounting fields
     # so discarded passes release their caches before a later repair runs.
+    stats = dict(generated.get("stats") or {})
+    # A reasoning repair's public usage includes the preceding pass. It
+    # already has its own receipt, so count only the new tokens here.
     return {
-        "completion_tokens": generated.get("completion_tokens"),
-        "stats": dict(generated.get("stats") or {}),
+        "completion_tokens": stats.get(
+            "reasoning_completion_repair_completion_tokens",
+            generated.get("completion_tokens"),
+        ),
+        "stats": stats,
     }
 
 
