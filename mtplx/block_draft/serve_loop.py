@@ -3054,6 +3054,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         self.fused_round_rounds: int = 0
         self.fused_round_native_rounds: int = 0
         self.prefill_chunks_total: int = 0
+        self.prefill_native_steps = 0
         self.prefill_chunks_tap_skipped: int = 0
         self.prefill_chunks_logits_dropped: int = 0
         self.prefill_tap_rows_captured: int = 0
@@ -3500,6 +3501,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         eff_tail = max(0, int(tail))
         tap_from = max(start_pos, total - eff_tail) if eff_tail > 0 else total
         self.prefill_chunks_total = 0
+        self.prefill_native_steps = 0
         self.prefill_chunks_tap_skipped = 0
         self.prefill_chunks_logits_dropped = 0
         self.prefill_tap_rows_captured = 0
@@ -3609,6 +3611,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     )
                     suffix_total = max(0, int(total) - int(start_pos))
                     from ..batching.v3_scheduler import owner_prefill_spans
+                    from ..generation import _snapshot_prefill_custom_kernels
 
                     reads = owner_prefill_spans(spans, prompt_ids, self.vision_splice, lookahead)
                     for chunk_idx, (start, end) in enumerate(reads, start=1):
@@ -3645,6 +3648,9 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                             if _inforward_hooks is not None and _capture_rows
                             else contextlib.nullcontext()
                         )
+                        # A boundary can run a peer's entire prefill. Only the
+                        # actual trunk forward belongs to this request.
+                        before, failed = _snapshot_prefill_custom_kernels()
                         with _cap_ctx:
                             chunk_logits = _forward_prefill_chunk(
                                 self.text_model,
@@ -3655,6 +3661,8 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                                 logits_keep=1,
                                 taps=taps,
                             )
+                        calls, fallbacks = _snapshot_prefill_custom_kernels()
+                        self.prefill_native_steps += int(calls > before and fallbacks == failed)
                         _captured = (
                             _inforward_hooks[1](self.cache)
                             if _inforward_hooks is not None and _capture_rows
@@ -8238,6 +8246,7 @@ def generate_block_draft(
                 "prefill_cancelled": True,
                 "prefill_tokens_completed": int(adapter.prefill_tokens_completed),
                 "prefill_total_steps": int(adapter.prefill_chunks_total),
+                "prefill_native_steps": getattr(adapter, "prefill_native_steps", None),
                 "prefill_capture_skip": {
                     "enabled": bool(capture_skip_flag or bounded_window is not None),
                     "bounded_ring_tail": bounded_window,
@@ -10427,6 +10436,7 @@ def generate_block_draft(
                 adapter.tap_capture_mode if adapter.is_widened else "layer_hidden"
             ),
             "prefill_tokens_completed": int(adapter.prefill_tokens_completed),
+            "prefill_native_steps": getattr(adapter, "prefill_native_steps", None),
             "prefill_capture_skip": {
                 "enabled": bool(capture_skip_flag or bounded_window is not None),
                 "bounded_ring_tail": bounded_window,

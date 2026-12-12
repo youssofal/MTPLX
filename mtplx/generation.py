@@ -12107,8 +12107,10 @@ _PREFILL_CUSTOM_KERNEL_COUNTERS: tuple[
     (
         "mtplx.kernels.qsa_prefill_flash",
         ("split_calls", "pair_calls", "direct_calls", "staged_calls"),
-        ("split_fallbacks",),
+        (),  # Split hands off to the same kernel's direct Metal path.
     ),
+    ("mtplx.kernels.qsa_nax_half2", ("nax_block_calls", "nax_token_calls"), ("fallback_calls",)),
+    ("mtplx.kernels.hc_verify_read", ("eager_reads",), ()),
     ("mtplx.kernels.hc_prefill_nax", ("nax_calls",), ("fallback_calls",)),
     ("mtplx.kernels.prefill_attention_nax", ("calls",), ("fallbacks",)),
     ("mtplx.kernels.prefill_dense_rows", ("calls",), ()),
@@ -12118,7 +12120,7 @@ _PREFILL_CUSTOM_KERNEL_COUNTERS: tuple[
         ("down_calls", "gate_up_calls", "gate_up_a8_calls"),
         ("fallbacks",),
     ),
-    ("mtplx.kernels.prefill_sparse_groups", ("served",), ("declined",)),
+    ("mtplx.kernels.prefill_sparse_groups", ("served",), ()),  # Optional grouping, not a backend.
 )
 
 
@@ -12130,7 +12132,7 @@ def _snapshot_prefill_custom_kernels() -> tuple[int, int]:
         mod = sys.modules.get(mod_name)
         if mod is None:
             continue
-        stats_fn = getattr(mod, "stats", None)
+        stats_fn = getattr(mod, "engagement" if mod_name.endswith(".hc_verify_read") else "stats", None)
         if not callable(stats_fn):
             continue
         try:

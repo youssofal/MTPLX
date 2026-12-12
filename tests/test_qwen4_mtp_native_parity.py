@@ -675,6 +675,13 @@ def test_prefill_native_steps_resolution_and_health_accumulator(
     fake_mod.stats = lambda: {"calls": 480, "fallbacks": 60}
     assert gen._resolve_prefill_native_steps(2, custom_before=before2) == 2
 
+    # The split kernel handed a chunk back to its direct Metal implementation.
+    flash = {"direct_calls": 0, "split_fallbacks": 0}
+    monkeypatch.setitem(sys.modules, "mtplx.kernels.qsa_prefill_flash", SimpleNamespace(stats=lambda: flash))
+    start, misses = gen._snapshot_prefill_custom_kernels()
+    flash.update(direct_calls=1, split_fallbacks=1)
+    assert gen._snapshot_prefill_custom_kernels() == (start + 1, misses)
+
     # Explicit override wins and clamps.
     assert gen._resolve_prefill_native_steps(4, explicit_native=99) == 4
 

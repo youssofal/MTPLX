@@ -47382,6 +47382,10 @@ def _run_v3_scheduler_generation_dispatched(
         generation_limits=generation_limits,
         state=state,
     )
+    if "decline_counters" in v3_slot_stats:
+        v3_slot_stats["decline_counters"] = {
+            **(envelope.get("decline_counters") or {}), **v3_slot_stats["decline_counters"]
+        }
     envelope.update(v3_slot_stats)
     if request_observability:
         envelope.update(request_observability)
