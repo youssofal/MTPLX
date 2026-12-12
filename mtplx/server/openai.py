@@ -35885,6 +35885,7 @@ class _Qwen4BatchedExecutionDriver:
                     else:
                         # Preserve existing slots' private MTP caches so mixed AR ticks
                         # can keep them synchronized (or invalidate if unaligned).
+                        detached = []
                         for idx, old_sid in enumerate(old_ids):
                             if old_sid in self._live_slots:
                                 extracted_mtp = extract_qwen4_slot_cache(
@@ -35895,6 +35896,8 @@ class _Qwen4BatchedExecutionDriver:
                                     self._slot_mtp_position_bases.get(old_sid, 0),
                                 )
                                 self._slot_single_mtp_caches[old_sid] = extracted_mtp
+                                detached.extend(extracted_mtp)
+                        self._materialize_cache_leaves(detached, None)
                         for j, sid in enumerate(joining):
                             if sid in self._slot_single_mtp_caches and not self._mtp_cache_aligned_with_trunk(
                                 new_caches[j],
@@ -37217,20 +37220,9 @@ class _Qwen4BatchedExecutionDriver:
         import mlx.core as mx
         from mtplx.attention_context import attention_phase
         from mtplx.engine.contracts import StopReason
-        from mtplx.models.qwen4_exp import extract_qwen4_slot_cache
 
         sid = int(slot_state.slot_id)
         with self._lock:
-            slot_cache: list[Any] | None = self._slot_single_caches.pop(sid, None)
-            slot_mtp_cache: list[Any] | None = self._slot_single_mtp_caches.pop(sid, None)
-            if self._active_cache is not None and sid in self._active_slot_ids:
-                pos = self._active_slot_ids.index(sid)
-                if slot_cache is None:
-                    slot_cache = extract_qwen4_slot_cache(self._active_cache, pos)
-                if slot_mtp_cache is None and self._active_mtp_cache is not None:
-                    slot_mtp_cache = extract_qwen4_slot_cache(self._active_mtp_cache, pos)
-                self._retain_cohort(tuple(i for i in self._active_slot_ids if i != sid))
-
             slot_ref = slot_state.extra.pop("slot_ref", None)
             vision = slot_state.extra.pop("vision", None)
             bank = slot_state.extra.pop("session_bank", None)
@@ -37242,23 +37234,18 @@ class _Qwen4BatchedExecutionDriver:
             capture_final_state = bool(
                 slot_state.extra.get("capture_final_state", bank is not None)
             )
-            slot_ok = True
-            if slot_ref is not None:
-                sr = getattr(slot_ref, "stop_reason", StopReason.NONE)
-                if getattr(slot_ref, "error", None) is not None or sr in (
-                    StopReason.CANCELLED,
-                    StopReason.ERROR,
-                ):
-                    slot_ok = False
-            if not slot_ok:
-                commit_ok = False
-                capture_final_state = False
-
-            if (
-                slot_ok
-                and slot_cache is not None
-                and (commit_ok or capture_final_state)
-            ):
+            publish = (
+                getattr(slot_ref, "error", None) is None
+                and getattr(slot_ref, "stop_reason", None) not in (StopReason.CANCELLED, StopReason.ERROR)
+                and (bank is not None if commit_ok else capture_final_state)
+            )
+            if self._active_cache is not None and sid in self._active_slot_ids:
+                # Settle the outgoing row with the survivors before forwarding
+                # its tail. A cancelled row never needs a private copy.
+                self._retain_cohort(tuple(i for i in self._active_slot_ids if i != sid), park=publish)
+            slot_cache = self._slot_single_caches.pop(sid, None)
+            slot_mtp_cache = self._slot_single_mtp_caches.pop(sid, None)
+            if publish and slot_cache is not None:
                 # If the final emitted token has not yet been forwarded through the
                 # trunk (e.g. stopped on MAX_TOKENS after emitting the last sampled
                 # token), advance the extracted single-slot cache by that exact tail
