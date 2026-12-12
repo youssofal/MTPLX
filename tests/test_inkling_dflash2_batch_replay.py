@@ -1,14 +1,17 @@
 """Exercise the production draft dispatch and all dynamic operands without Metal."""
 
+import json
 from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
 import pytest
 
-from mtplx.models.inkling import batch_generation as batch
+from mtplx.models.inkling import batch_generation as batch, hadamard
 from mtplx.models.inkling.dflash2 import DFlash2Bridge
 from mtplx.models.inkling.dflash2.model import DRAFT_REPLAY_ENV
+from mtplx.models.inkling.precision import AffineWeight, packed_logical_shape
+from mtplx.models.inkling.runtime import _calibrated_v2_layout
 from tests.test_inkling_w8_batch_dflash2_cpu import (
     _TinyInklingRuntime, _make_tiny_dflash2_drafter, _make_tiny_inkling_model,
 )
@@ -27,15 +30,20 @@ def _tiny():
     return _TinyInklingRuntime(model, DFlash2Bridge(drafter, max_tree_width=8, nax=False))
 
 
-def test_shared_default_uses_the_loaded_pack_proof(monkeypatch):
+def _qualified_launch():
     bf16 = mx.zeros((2, 2), dtype=mx.bfloat16)
     identity = dict(device="Apple M5 Max", architecture="applegpu_g17s", mlx="0.32.2")
-    rt = SimpleNamespace(
+    return SimpleNamespace(
         kernel_proofs=SimpleNamespace(identity=identity),
         dflash2_status=dict(reason="lossless_default_dflash2", quant_bits=8, head_bits=8),
         dflash2=SimpleNamespace(budget=SimpleNamespace(nax=True), drafter=SimpleNamespace(hidden_norm=bf16)),
         model=SimpleNamespace(embed_tokens=SimpleNamespace(weight=bf16), unembed=bf16),
     )
+
+
+def test_shared_default_uses_the_loaded_pack_proof(monkeypatch):
+    rt = _qualified_launch()
+    identity = rt.kernel_proofs.identity
     eligible = batch.qualified_batch_default
     assert all(eligible(rt, n, use_metal=True) for n in range(1, 9))
     assert not eligible(rt, 9, use_metal=True)
@@ -58,6 +66,42 @@ def test_shared_default_uses_the_loaded_pack_proof(monkeypatch):
         with monkeypatch.context() as patch:
             patch.setenv(name, value)
             assert not eligible(rt, 3, use_metal=True)
+
+
+@pytest.mark.parametrize("recipe,bits,group", [("bare-speed-v2", 4, 64), ("speed-v2", 8, 128)])
+def test_shared_v2_requires_calibrated_layout_and_borrowed_bf16_head(tmp_path, monkeypatch, recipe, bits, group):
+    rt = _qualified_launch()
+    scales = mx.zeros((2, 1), dtype=mx.bfloat16)
+    head = AffineWeight(mx.zeros((2, group * bits // 32), dtype=mx.uint32), scales, scales, bits, group)
+    rt.model.unembed = head
+    rt.model.embed_tokens.weight = packed_logical_shape(head)
+    rt.dflash2.drafter.draft_unembed = None
+    rt.dflash2_status["head_bits"] = bits
+    eligible = batch.qualified_batch_default
+    assert not eligible(rt, 2, use_metal=True)
+    config = {hadamard.KEY: hadamard.descriptor(recipe),
+              "mtplx_inkling_calibration": {"version": 1, "moments_sha256": "a" * 64}}
+    stamp = tmp_path / "mtplx-pack.json"
+    stamp.write_text(json.dumps(dict(config, recipe=recipe)))
+    rt.calibrated_v2_layout = _calibrated_v2_layout(tmp_path, config)
+    assert all(eligible(rt, n, use_metal=True) for n in range(1, 5))
+    assert not eligible(rt, 5, use_metal=True)
+    for obj, key, value in (
+        (head, "group_size", 32), (head, "scales", scales.astype(mx.float16)),
+        (rt.dflash2.drafter, "draft_unembed", head), (rt.dflash2.drafter, "hidden_norm", scales.astype(mx.float16)),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(obj, key, value)
+            assert not eligible(rt, 2, use_metal=True)
+    for key, value in (("head_bits", 6), ("quant_bits", 4), ("reason", "s_mode")):
+        with monkeypatch.context() as patch:
+            patch.setitem(rt.dflash2_status, key, value)
+            assert not eligible(rt, 2, use_metal=True)
+    assert _calibrated_v2_layout(tmp_path, {}) is None
+    assert _calibrated_v2_layout(tmp_path, {hadamard.KEY: config[hadamard.KEY]}) is None
+    for extra in ({"calibrated_affine_sha256": "b" * 64}, {"precision_variant": "fp16"}):
+        stamp.write_text(json.dumps(dict(config, recipe=recipe, **extra)))
+        assert _calibrated_v2_layout(tmp_path, config) is None
 
 
 def test_live_batch_draft_preserves_lattices_on_wrap_join_and_reorder(monkeypatch):

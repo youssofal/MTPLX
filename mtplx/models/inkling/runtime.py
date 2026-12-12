@@ -3,8 +3,10 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 from itertools import chain
+import json
 import logging
 from pathlib import Path
+import re
 import shlex
 import sys
 
@@ -438,6 +440,22 @@ def _maybe_attach_inkling_dflash2(
     }
 
 
+def _calibrated_v2_layout(path: Path, config: dict) -> tuple[int, int] | None:
+    """load_target already checked rotation, affine groups, expert modes and manifest agreement."""
+    from .hadamard import KEY, V2_LAYOUTS
+
+    fit = config.get("mtplx_inkling_calibration")
+    if KEY not in config or not isinstance(fit, dict) or fit.get("version") != 1:
+        return None
+    if not re.fullmatch(r"[0-9a-f]{64}", str(fit.get("moments_sha256", ""))):
+        return None
+    # Earlier experimental fits can share the converter's moments and geometry.
+    pack = json.loads((path / "mtplx-pack.json").read_text())
+    if "calibrated_affine_sha256" in pack or "calibrated_experts_sha256" in pack or pack.get("precision_variant"):
+        return None
+    return V2_LAYOUTS.get(pack["recipe"])
+
+
 class InklingRuntime(MTPLXRuntime):
     backend_id = "inkling2_loop"
     #: The one-copy conversation store banks this runtime's prompts and answers as leases on the
@@ -455,6 +473,7 @@ class InklingRuntime(MTPLXRuntime):
         speculation_mode: str | None = None,
     ):
         model, vision, config = load_target(path)
+        self.calibrated_v2_layout = _calibrated_v2_layout(path, config)
         prompt_flash.set_model_dtype(model.embed_tokens.weight.dtype)   # the type the width rule's proof checks
         # M1 to M4: the plain form's first-use proofs, here before ready; the width rule only reads their verdicts.
         self.prompt_flash_proof = prompt_flash.prove_at_load()
