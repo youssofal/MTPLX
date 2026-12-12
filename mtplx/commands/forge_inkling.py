@@ -131,12 +131,15 @@ def _precision_sentences(manifest: dict) -> list[str]:
     if recipe in {"bare-speed-v2", "speed-v2"}:
         bare = recipe == "bare-speed-v2"
         layout = "4-bit groups of 64" if bare else "8-bit groups of 128"
-        return [
+        details = [
             f"Attention, embedding and vocabulary matrices use {layout}.",
             "A signed Hadamard basis is folded into the relative attention projections and tables.",
             "Experts use NVFP4 throughout." if bare else
             "Expert layer 20 retains its trained MXFP8 weights and activations. The other layers use NVFP4.",
         ]
+        if "mtplx_inkling_calibration" in manifest:
+            details.append("Attention and vocabulary weights use activation-aware rounding fitted offline.")
+        return details
     if recipe in {"bare-speed", "bare-speed-affine", "bare-speed-mxfp8"}:
         experts = {
             "bare-speed": "The first 20 expert layers keep their published NVFP4 weights and the last four are "
@@ -222,6 +225,8 @@ def write_pack_metadata(staged: Path, recipe: str) -> dict:
     ]
     precision = config.get("mtplx_inkling_precision", {})
     display_name = f"Inkling 2 Mini {PACK_NAMES[recipe]}"
+    if "mtplx_inkling_calibration" in config:
+        display_name += " Calibrated"
     manifest = {
         "display_name": display_name,
         "recipe": recipe,
@@ -249,7 +254,7 @@ def write_pack_metadata(staged: Path, recipe: str) -> dict:
 
 
 def stamp_fp16_variant(staged: Path, manifest: dict) -> None:
-    display_name = f"Inkling 2 Mini {PACK_NAMES[manifest['recipe']]} FP16"
+    display_name = manifest["display_name"].removesuffix(" FP16") + " FP16"
     manifest.update(display_name=display_name, precision_variant="fp16")
     (staged / "mtplx-pack.json").write_text(json.dumps(manifest, indent=2) + "\n")
     _write_model_card(staged, manifest)

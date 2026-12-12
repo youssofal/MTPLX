@@ -506,7 +506,7 @@ def build_pack(source: Path, destination: Path, recipe: str, *, rounding: str = 
         state = {}
 
         def compute():
-            if "codes" not in state:
+            if not state:
                 entry = header[key]
                 if v2:
                     codes, scales, biases, info = v2.affine(key, bits, group, activation_moments=activation_moments)
@@ -524,10 +524,8 @@ def build_pack(source: Path, destination: Path, recipe: str, *, rounding: str = 
 
         def part(field):
             def produce():
-                data = compute()[field]
+                data = compute().pop(field)
                 yield memoryview(data).cast("B")
-                if field == "biases":
-                    state.clear()
             return produce
 
         lead = header[key]["shape"][:-1]
@@ -618,7 +616,7 @@ def build_pack(source: Path, destination: Path, recipe: str, *, rounding: str = 
         (staged / "config.json").write_text(json.dumps(config, indent=2) + "\n")
         (staged / "model.safetensors.index.json").write_text(
             json.dumps({"metadata": {"total_size": sum(_nbytes(i[1], i[2]) for i in entries)}, "weight_map": index},
-                       indent=2 if activation_moments is None else None) + "\n"
+                       indent=2) + "\n"
         )
         if v2:
             shutil.copyfile(source / draft_name, staged / draft_name)

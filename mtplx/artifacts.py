@@ -2410,6 +2410,10 @@ def inspect_model(model_dir: Path | str) -> ModelInspection:
     config_path = model_path / "config.json"
     config_exists = config_path.exists()
     config: dict[str, Any] = json.loads(config_path.read_text()) if config_exists else {}
+    if config.get("model_type") == "inkling2_loop":
+        from .models.inkling.hadamard import validate
+
+        validate(model_path, config)
     tcfg = text_config(config)
     archs = config.get("architectures") or tcfg.get("architectures") or []
     architecture = archs[0] if archs else None

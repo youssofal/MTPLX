@@ -113,3 +113,9 @@ def test_activation_fit_reduces_error_on_unseen_correlated_inputs(bits, group):
 def test_activation_fit_refuses_missing_calibration_signal():
     with pytest.raises(ValueError, match="moment"):
         AffineFit(np.zeros((128, 128), np.float32), 4, 64)
+    with pytest.raises(ValueError, match="layout"):
+        AffineFit(np.eye(128), 4, 128)
+    with pytest.raises(ValueError, match="square"):
+        AffineFit(np.ones((128, 1)), 4, 64)
+    with pytest.raises(ValueError, match="moment"):
+        AffineFit(np.diag([-1] + [1] * 63), 4, 64)

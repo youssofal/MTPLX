@@ -3,8 +3,6 @@
 import hashlib
 import json
 
-import numpy as np
-
 PROJECTIONS = ("wq_du", "wk_dv", "wv_dv", "wr_du", "gate_attn", "wo_ud")
 V2_LAYOUTS = {"bare-speed-v2": (4, 64), "speed-v2": (8, 128)}
 ORDER = 16
@@ -22,10 +20,16 @@ ORDERS = {
 BY_ENERGY = {"bare-speed-v2": (14, 15, 18, 19, 22), "speed-v2": (14, 18)}
 
 
-def signs():
+def _sign_bytes():
     # A single shared basis per layer, since all heads read the same relative table.
     bits = hashlib.shake_256(str(SEED).encode()).digest(24 * ORDER // 8)
-    return (np.unpackbits(np.frombuffer(bits, np.uint8)).astype(np.int8) * 2 - 1).reshape(24, ORDER)
+    return bytes(1 if byte & (1 << bit) else 255 for byte in bits for bit in range(7, -1, -1))
+
+
+def signs():
+    import numpy as np
+
+    return np.frombuffer(_sign_bytes(), dtype=np.int8).reshape(24, ORDER)
 
 
 def descriptor(recipe):
@@ -35,7 +39,7 @@ def descriptor(recipe):
         "orders": {str(i): n for i, n in ORDERS[recipe].items()},
         "sort_by_basis_energy": list(BY_ENERGY[recipe]),
         "axis": "relative-head", "layout": "folded-wr-gain-and-relative-basis",
-        "signs_sha256": hashlib.sha256(signs().tobytes()).hexdigest(),
+        "signs_sha256": hashlib.sha256(_sign_bytes()).hexdigest(),
         "bits": bits, "group_size": group,
     }
 
@@ -46,6 +50,8 @@ def fold(recipe, layer, weight, gain, basis):
     The clip is scalar per head, after the learned gain. Absorb that gain first
     and replace it with ones. Never rotate through the K/V convolutions or gate.
     """
+    import numpy as np
+
     order = ORDERS[recipe][layer]
     h = np.ones((1, 1), dtype=weight.dtype)
     for _ in range(order.bit_length() - 1):
@@ -59,7 +65,7 @@ def fold(recipe, layer, weight, gain, basis):
     return (r @ w).reshape(weight.shape), np.ones_like(gain), r @ basis
 
 
-def validate(path, config, modes):
+def validate(path, config, modes=None):
     """Reject mismatched V2 files before allocating any model buffers."""
     stamp = path / "mtplx-pack.json"
     manifest = json.loads(stamp.read_text()) if stamp.exists() else {}
@@ -71,6 +77,12 @@ def validate(path, config, modes):
     spec = descriptor(recipe)
     if manifest.get(KEY) != spec or config.get(KEY) != spec:
         raise ValueError("Inkling V2 rotation metadata differs from the folded pack recipe")
+    if manifest.get("mtplx_inkling_calibration") != config.get("mtplx_inkling_calibration"):
+        raise ValueError("Inkling V2 calibration metadata differs from the pack manifest")
+    if modes is None:
+        from .layout import source_modes
+
+        modes = source_modes(path, config["text_config"]["num_hidden_layers"])
     expected = {"bits": spec["bits"], "group_size": spec["group_size"]}
     precision = config.get("mtplx_inkling_precision", {})
     names = {f"model.llm.layers.{i}.attn.{name}.weight" for i in range(24) for name in PROJECTIONS}

@@ -4,7 +4,7 @@ import hashlib
 
 import numpy as np
 
-from mtplx.models.inkling.hadamard import ORDERS, fold
+from mtplx.models.inkling.hadamard import ORDERS, V2_LAYOUTS, fold
 from .forge_inkling_quant import (
     EMBED, HEAD, NVFP4_DENOMINATOR, _E2M1, _E2M1_MID, _E4M3, _PROJECTION,
     _round_bf16, bf16_to_f32, f32_to_bf16, pack_codes,
@@ -95,9 +95,13 @@ class AffineFit:
     """Minimize weighted output error for an existing affine layout, one group at a time."""
 
     def __init__(self, moment, bits, group):
+        if (bits, group) not in V2_LAYOUTS.values():
+            raise ValueError("Unsupported Inkling V2 affine layout")
+        if moment.ndim != 2 or moment.shape[0] != moment.shape[1] or moment.shape[0] % group:
+            raise ValueError("Expected a square projection moment aligned to the quantization group")
         n = len(moment)
         h = (moment + moment.T) * 0.5
-        if not np.isfinite(h).all() or np.trace(h) <= 0:
+        if not np.isfinite(h).all() or np.trace(h) <= 0 or np.any(np.diag(h) < 0):
             raise ValueError("Expected a finite, non-empty projection moment")
         self.bits, self.group = bits, group
         # Shrink the sampled moment toward independent channels and a flat prior.

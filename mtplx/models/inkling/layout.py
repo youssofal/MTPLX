@@ -80,3 +80,25 @@ def cache_footprint(config: dict, *, draft: bool = False) -> CacheFootprint:
         config["sliding_window_size"],
         tail,
     )
+
+
+def source_modes(path, count):
+    import json
+
+    quant = json.loads((path / "hf_quant_config.json").read_text())
+    modes = {
+        name: group["compute_dtype"]
+        for group in quant["model"]["parameter_groups"]
+        if group["compute_dtype"] in ("nvfp4", "mxfp8")
+        for name in group["tensors"]
+    }
+    result = []
+    for layer in range(count):
+        prefix = f"model.llm.layers.{layer}.mlp.experts."
+        gate, down = (modes[prefix + name] for name in ("w13_weight", "w2_weight"))
+        if gate != down:
+            raise ValueError(
+                f"Inconsistent trained activation precision in layer {layer}"
+            )
+        result.append(gate)
+    return result
