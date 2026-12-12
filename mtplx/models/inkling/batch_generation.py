@@ -73,6 +73,7 @@ _MAX_SPARSE_TOPK = 512
 from .copy_draft import PromptCopy, SessionPromptIndexes
 from .customer_controls import RepetitionOutput
 from .dflash2.config import configured_tree_width_cap, dflash2_mode
+from .dflash2.history import DraftPromptBank, finish_prefill, prompt_bank
 from .dflash2.kernels import selector_edge_scores, topk_logits_sharded
 from .dflash2.tree import (
     CandidateLattice,
@@ -86,6 +87,7 @@ from .dflash2.tree import (
 )
 from .fast.batch_kernels import (
     MAX_FAST_BATCH_ROWS,
+    _observe_dflash2_batch_committed,
     batch_commit_step,
     batch_fast_verify_enabled,
     batch_fast_verify_forced,
@@ -100,7 +102,6 @@ from .runtime import observe_dflash2_prefill
 BATCH_DFLASH2_ENV = "MTPLX_INKLING_BATCH_DFLASH2"
 BATCH_DFLASH2_WIDTH_ENV = "MTPLX_INKLING_BATCH_DFLASH2_WIDTH"
 MAX_BATCH_DFLASH2_SLOTS = 8
-MIN_DFLASH2_RESTORED_CTX = 64
 _BATCH_DFLASH2_OFF_VALUES = ("0", "off", "false", "no")
 
 
@@ -269,6 +270,7 @@ class _BatchSlot:
         self.prefill_chunk_size: int | None = None
         self._pending_prompt_commit: Any = None
         self.dflash_ctx: Any = None
+        self.dflash_history: dict[str, Any] = {}
         self.dflash_calib: TreeCalib | None = None
         self.dflash2_rounds_run: int = 0
         self.dflash2_draft_native: int = 0
@@ -411,16 +413,16 @@ class _BatchSlot:
 
     def flush_prompt_commit(self, rt: Any) -> None:
         """Publish a deferred prompt-boundary bank lease once caches are merged/isolated."""
-        prompt = self._pending_prompt_commit
-        self._pending_prompt_commit = None
-        if prompt is None:
+        if self._pending_prompt_commit is None:
             return
+        prompt, bank = self._pending_prompt_commit
+        self._pending_prompt_commit = None
         req = self.request
         self.prompt_commit = _commit_ar_prompt_state(
             rt,
             self.prompt_ids,
             prompt,
-            session_bank=req.session_bank,
+            session_bank=bank,
             session_id=req.session_id,
             template_hash=req.session_template_hash,
             draft_head_identity=req.session_draft_head_identity,
@@ -530,8 +532,13 @@ class _BatchSlot:
                     "decline_counters": dict(declines),
                     "top_decline_reason": top_decline,
                 },
-                "inkling_draft_sampling": {"drafter": "dflash2"},
+                "inkling_draft_sampling": {"drafter": "dflash2", "history": self.dflash_history},
             }
+        elif self.dflash_history:
+            dflash2_batch_stage["inkling_draft_sampling"] = {"history": self.dflash_history}
+            if self.dflash_history.get("decline"):
+                reason = "dflash2_" + self.dflash_history["decline"]
+                dflash2_batch_stage.update(decline_counters={reason: 1}, top_decline_reason=reason)
         stats = GenerationStats(
             mode="mtp" if has_spec else "ar",
             generated_tokens=len(self.tokens),
@@ -680,53 +687,6 @@ def _choose_batch_dflash2_width(
     return max(2, cap) if max_rows_w >= 2 else 1
 
 
-def _seed_slot_dflash_ctx_from_hidden(
-    rt: Any,
-    dflash2: Any,
-    slot: _BatchSlot,
-    hidden: mx.array | None,
-    *,
-    restored_len: int = 0,
-    suffix_len: int = 0,
-) -> None:
-    """Populate or gracefully disable ``slot.dflash_ctx`` after prefill/restore."""
-    dflash_ctx = slot.dflash_ctx
-    if dflash_ctx is None:
-        return
-    if dflash_ctx.stored == 0:
-        seeded = False
-        if hidden is not None and hidden.ndim >= 2:
-            n_taps = len(dflash2.capture_ids)
-            h_dim = int(rt.model.config["hidden_size"])
-            if int(hidden.shape[-1]) == n_taps * h_dim:
-                h3 = hidden.reshape(1, -1, n_taps * h_dim)
-                taps = [h3[..., i * h_dim : (i + 1) * h_dim] for i in range(n_taps)]
-                t_rows = int(h3.shape[1])
-                start_pos = max(0, len(slot.prompt_ids) - t_rows)
-                if start_pos > dflash_ctx.logical_len:
-                    dflash_ctx.advance_empty(start_pos)
-                dflash2.observe_committed(
-                    taps, dflash_ctx, first_pos=dflash_ctx.logical_len, record_undo=False
-                )
-                seeded = True
-        if not seeded:
-            if rt.drafter is not None:
-                slot.dflash_ctx = None
-                return
-            dflash_ctx.advance_empty(len(slot.prompt_ids))
-
-    missing_window_rows = int(getattr(dflash_ctx, "missing_window_rows", 0) or 0)
-    if (restored_len > 0 or missing_window_rows > 0) and rt.drafter is not None:
-        total_prompt_len = max(len(slot.prompt_ids), restored_len + suffix_len)
-        min_ctx = min(total_prompt_len, dflash_ctx.window, MIN_DFLASH2_RESTORED_CTX)
-        if total_prompt_len >= MIN_DFLASH2_RESTORED_CTX:
-            starved = dflash_ctx.stored < min_ctx
-        else:
-            starved = (suffix_len > 0 or missing_window_rows > 0) and dflash_ctx.stored < min_ctx
-        if starved:
-            slot.dflash_ctx = None
-
-
 def _prefill_slot(
     rt: Any,
     slot: _BatchSlot,
@@ -763,6 +723,7 @@ def _prefill_slot(
         slot.dflash_calib = TreeCalib()
 
     if getattr(rt, "tokenizer", None) is not None and hasattr(rt, "forward_ar"):
+        bank = prompt_bank(rt, req.session_bank, slot.dflash_ctx, len(slot.prompt_ids), slot.dflash_history)
         try:
             prefill_obs = (
                 observe_dflash2_prefill(slot.dflash_ctx, total_tokens=len(slot.prompt_ids))
@@ -778,7 +739,7 @@ def _prefill_slot(
                     rt,
                     slot.prompt_ids,
                     mtp_history_policy="cycle",
-                    session_bank=req.session_bank,
+                    session_bank=bank,
                     session_id=req.session_id,
                     restore_mode=req.session_restore_mode,
                     template_hash=req.session_template_hash,
@@ -815,7 +776,9 @@ def _prefill_slot(
             # publishing the live cache until ``merge_inkling_caches`` has
             # captured each slot's independent state (and past active multi-slot
             # decode to avoid postcommit contention).
-            slot._pending_prompt_commit = prompt
+            if slot.defer_prompt_commit and isinstance(bank, DraftPromptBank):
+                bank.freeze()
+            slot._pending_prompt_commit = prompt, bank
             if not slot.defer_prompt_commit:
                 slot.flush_prompt_commit(rt)
         slot.cache = prompt.trunk_cache
@@ -831,15 +794,7 @@ def _prefill_slot(
         slot.cache_restore_time_s = float(prompt.cache_restore_time_s)
         slot.cache_miss_reason = prompt.cache_miss_reason
         slot.restore_mode = str(prompt.restore_mode or "cold")
-        if slot.dflash_ctx is not None:
-            _seed_slot_dflash_ctx_from_hidden(
-                rt,
-                dflash2,
-                slot,
-                prompt.hidden,
-                restored_len=slot.cached_tokens,
-                suffix_len=slot.suffix_tokens,
-            )
+        hidden = prompt.hidden
     else:
         t0 = time.perf_counter()
         cache = rt.make_cache()
@@ -870,8 +825,10 @@ def _prefill_slot(
         settle_owner_work(logits)
         slot.cache = cache
         slot.prompt_eval_time_s = time.perf_counter() - t0
-        if slot.dflash_ctx is not None:
-            _seed_slot_dflash_ctx_from_hidden(rt, dflash2, slot, hidden)
+    slot.dflash_ctx = finish_prefill(
+        rt, slot.dflash_ctx, hidden, len(slot.prompt_ids), slot.cached_tokens,
+        slot.suffix_tokens, slot.dflash_history,
+    )
     slot.decode_started_s = time.perf_counter()
     if req.max_tokens > 0 and not req.cancel_requested():
         row = logits.reshape(-1, logits.shape[-1])[-1]
@@ -2286,6 +2243,23 @@ def _step_batch_dflash2_round(
     return still_active, finished
 
 
+def _observe_mixed_round(rt, active, features, kept):
+    """A penalized peer or a thinking guard may temporarily prevent shared tree decode."""
+    ctxs = [slot.dflash_ctx for slot in active]
+    if not any(ctxs):
+        return
+    if len(features) != len(rt.dflash2.capture_ids):
+        _LOG.warning("Inkling mixed batch missing draft captures. Disabling stale histories.")
+        for slot in active:
+            if slot.dflash_ctx is not None:
+                slot.dflash_ctx = None
+                slot.dflash_history.update(actual="dspark", decline="missing_batch_taps")
+                slot.dflash2_decline_counters["dflash2_missing_batch_taps"] = 1
+        return
+    paths = [list(range(count)) if ctx is not None else [] for count, ctx in zip(kept, ctxs)]
+    _observe_dflash2_batch_committed(rt.dflash2, features, ctxs, paths)
+
+
 def _step_batch_round(
     rt: Any,
     active: list[_BatchSlot],
@@ -2309,7 +2283,8 @@ def _step_batch_round(
             batch_cache,
             isolate_slot_errors=isolate_slot_errors,
         )
-    if any(slot.dflash2_rounds_run > 0 for slot in active):
+    if any(slot.dflash2_rounds_run or slot.dflash_history.get("decline") == "missing_batch_taps"
+           for slot in active):
         # Earlier rounds ran on DFlash2 without updating bundled DSpark caches;
         # fall back to exact W=1 batched AR instead of reading stale DSpark state.
         effective_depth = 0
@@ -2326,8 +2301,10 @@ def _step_batch_round(
         use_fast = _use_fast_batch_verify(rt, B, 1)
         vf_start = time.perf_counter()
         if use_fast:
+            # Keep new peers' bundled history current as well. They may outlive the tree slots.
+            need_history = any(slot.dflash_ctx is not None or slot.dflash2_rounds_run for slot in active)
             logits, features, pending = batch_verify_step(
-                rt.model, blocks, batch_cache, capture_ids=()
+                rt.model, blocks, batch_cache, capture_ids=rt.model.capture_ids if need_history else ()
             )
         else:
             materialize_inkling_batch_cache(batch_cache)
@@ -2400,11 +2377,12 @@ def _step_batch_round(
                 features,
                 pending,
                 [1] * B,
-                drafter=None,
+                drafter=rt.drafter if need_history else None,
                 trunk_entries=rt.trunk_entries,
             )
         else:
             rt.commit_batch(batch_cache, features, tapes, [1] * B, 1)
+        _observe_mixed_round(rt, active, features, [1] * B)
         still_active: list[_BatchSlot] = []
         finished: list[_BatchSlot] = []
         keep_indices: list[int] = []
@@ -3053,6 +3031,7 @@ def _step_batch_round(
         )
     else:
         rt.commit_batch(batch_cache, features, tapes, kept_by_row, total_width)
+    _observe_mixed_round(rt, active, features, kept_by_row)
 
     round_s = max(0.0, time.perf_counter() - round_started)
     verify_s = max(0.0, time.perf_counter() - verify_started)

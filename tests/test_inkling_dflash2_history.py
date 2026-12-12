@@ -1,0 +1,188 @@
+"""CPU proofs for paired target and projected draft cache checkpoints."""
+
+from types import SimpleNamespace
+
+import mlx.core as mx
+import numpy as np
+import pytest
+
+from mtplx.cache_bank import SessionBankColdTier
+from mtplx.cache_state import snapshot_cache
+from mtplx.models.inkling import batch_generation as batch, generation
+from mtplx.models.inkling.dflash2 import DFlash2Bridge
+from mtplx.models.inkling.dflash2.history import prompt_bank
+from mtplx.models.inkling.dflash2.model import ContextKv
+from mtplx.models.inkling.runtime import InklingRuntime
+from mtplx.sampling import SamplerConfig
+from mtplx.session_bank import SessionBank
+from mtplx.server.openai import _generation_final_bank_values
+from mtplx.vision.splice import VisionSplice, vision_bank_key_ids
+from tests.test_inkling_dflash2_integration_cpu import (
+    _StubBundledDrafter, _TinyInklingRuntime, _make_tiny_dflash2_drafter, _make_tiny_inkling_model,
+)
+from tests.test_inkling_one_copy_store import RUNTIME, _bank, _conversation
+
+
+@pytest.fixture(autouse=True)
+def cpu():
+    with mx.stream(mx.cpu):
+        yield
+
+
+def _tiny():
+    model, cfg = _make_tiny_inkling_model()
+    draft, _, _ = _make_tiny_dflash2_drafter(cfg["text_config"], sliding_window=80)
+    rt = _TinyInklingRuntime(model, dflash2=DFlash2Bridge(draft, max_tree_width=4),
+                            drafter=_StubBundledDrafter())
+    rt.backend_id = "inkling2_loop"
+    rt.one_copy_store = rt.session_restore_uses_bank_boundary = True
+    rt.note_session_restore_decline = InklingRuntime.note_session_restore_decline
+    return rt
+
+
+def _generate(rt, ids, bank=None, *, splice=None, session="a", **changes):
+    kwargs = dict(
+        max_tokens=5, sampler=SamplerConfig(temperature=0), depth=None, seed=13,
+        stop_token_ids=set(), token_callback=None, prefill_callback=None,
+        session_bank=bank, session_id=session, session_restore_mode="reference",
+        session_template_hash=None, session_draft_head_identity=None,
+        session_policy_fingerprint=None, capture_final_state=True,
+        commit_prompt_state_to_bank=True, vision_splice=splice, constraint=None,
+        abort_check=None, first_token_logprobs_top_k=None, store_prefix_snapshot=False,
+    )
+    kwargs.update(changes)
+    return generation.generate(rt, ids, **kwargs)
+
+
+def test_prompt_reply_fork_and_final_pending_token():
+    rt, bank = _tiny(), _bank()
+    ids = [i % 89 for i in range(95)]
+    cold = _generate(rt, ids, bank)
+    assert cold.stats.session_prompt_prefix_bank_commit["stored"]
+    final = cold.final_state
+    answer = ids + cold.tokens
+    assert final.final_block_draft_ring["end"] == final.final_trunk_cache[0].offset == len(answer)
+    state = SimpleNamespace(runtime=rt)
+    values = _generation_final_bank_values(state, final, prompt_ids=ids, final_token_ids=answer)
+    entry = bank.put(runtime=rt, keep_live_ref=True, session_id="a", hidden_variant="post_norm",
+                     mtp_history_policy="cycle", snapshot_epoch=len(answer), **values)
+    assert set(entry.boundary_aux_state) == {len(ids), len(answer)}
+    repeat = _generate(rt, ids, bank, session="child")
+    assert repeat.stats.cached_tokens == len(ids)
+    assert repeat.stats.inkling_draft_sampling["history"]["restored_rows"] == 80
+    assert repeat.tokens == cold.tokens
+    np.testing.assert_array_equal(repeat.final_state.final_logits, final.final_logits)
+    for x, y in zip(repeat.final_state.final_block_draft_ring["keys"], final.final_block_draft_ring["keys"]):
+        np.testing.assert_array_equal(x, y)
+    more = _generate(rt, answer + [3], bank)
+    assert more.stats.cached_tokens == len(answer)
+    assert more.stats.inkling_target_draw == "dflash2_tree_verify"
+    assert more.stats.inkling_draft_sampling["history"]["restored_at"] == len(answer)
+    assert more.tokens == _generate(rt, answer + [3]).tokens
+
+
+def test_long_restore_on_media_keys_and_ssd(tmp_path):
+    n, window = 16370, 128
+    ids = [1] * (n - 3) + [3, 3, 1]
+    def keyed(digest):
+        media = VisionSplice(3, mx.ones((2, 4)), image_digests=(digest,), pad_counts=(2,))
+        return vision_bank_key_ids(ids, media)
+
+    def ring():
+        return ContextKv(1, 1, 1, window, dtype=mx.float32)
+
+    def append(ctx, rows):
+        values = mx.arange(ctx.logical_len, ctx.logical_len + rows, dtype=mx.float32).reshape(1, 1, rows, 1)
+        ctx.append([(values, -values)], record_undo=False)
+
+    rt = SimpleNamespace(**vars(RUNTIME), dflash2=SimpleNamespace(history_identity="weights-a"))
+    bank, ctx = _bank(), ring()
+    append(ctx, n - 7)
+    append(ctx, 7)
+    view = prompt_bank(rt, bank, ctx, n, {})
+    view.freeze()
+    append(ctx, 31)  # The private batch tail advanced before a cancelled slot published.
+    cache = _conversation(n)
+    entry = view.put(runtime=rt, token_ids=keyed(12), cache=cache, logits=mx.ones((1, 16)),
+                     hidden=None, keep_live_ref=True, session_id="a", snapshot_epoch=n)
+    assert entry.lease_aux_nbytes >= ctx.nbytes
+    cold = SessionBankColdTier(base_dir=tmp_path / "ssd", mode="on", min_prefix_tokens=2)
+    try:
+        disk = SessionBank(max_bytes=1 << 28, per_session_max_bytes=1 << 28, cold_tier=cold)
+        disk.put_snapshot(runtime=rt, token_ids=keyed(12), cache_snapshot=snapshot_cache(cache),
+                          logits=entry.logits, hidden=None, snapshot_epoch=n,
+                          boundary_aux_state=entry.boundary_aux_state)
+        assert cold.flush(timeout_s=5)
+        disk.clear()
+        restored = ring()
+        assert prompt_bank(rt, disk, restored, n, {}).restore(rt, keyed(12)).ssd_cache_hit
+        assert restored.logical_len == n and restored.write_idx == 7
+        np.testing.assert_array_equal(restored.ordered_kv(0)[0].reshape(-1), np.arange(n - window, n))
+    finally:
+        cold.close()
+    for delta in (0, 1, 16, 17, 63, 64, window):
+        fresh, receipt = ring(), {}
+        view = prompt_bank(rt, bank, fresh, n + delta, receipt)
+        assert view.restore(rt, keyed(12) + [1] * delta, mode="clone") is not None
+        assert fresh.stored == (window if delta < window else 0)
+        assert fresh.write_idx == (7 if delta < window else 0)
+        if delta == window:
+            fresh.advance_empty(n)
+        append(fresh, delta)
+        k, v, start = fresh.ordered_kv(0)
+        assert start == n + delta - window
+        np.testing.assert_array_equal(k.reshape(-1), np.arange(start, n + delta))
+        np.testing.assert_array_equal(v, -k)
+    assert view.restore(rt, keyed(13), mode="clone") is None
+    payload = entry.boundary_aux_state[n]["block_draft_ring"]
+    for key, wrong in (("end", n + 1), ("window", 32), ("write_idx", window),
+                       ("producer_identity", "weights-b"),
+                       ("token_hash", "other"), ("keys", [mx.zeros(k.shape, dtype=mx.float16)])):
+        original = payload[key]
+        payload[key] = wrong
+        fresh = ring()
+        assert prompt_bank(rt, bank, fresh, n, {}).restore(rt, keyed(12)) is not None
+        assert not fresh.stored
+        payload[key] = original
+
+
+def test_deferred_batch_restores_private_prompt_windows():
+    rt, bank = _tiny(), _bank()
+    requests = [
+        batch.InklingBatchRequest(str(i), tuple((j + i) % 89 for j in range(83 + i)), 4,
+                                  SamplerConfig(temperature=0), session_id=str(i), session_bank=bank,
+                                  stop_token_ids=frozenset())
+        for i in range(2)
+    ]
+    cold = batch.generate_batch(rt, requests)
+    warm = batch.generate_batch(rt, requests)
+    for first, second, req in zip(cold, warm, requests):
+        assert first.tokens == second.tokens
+        assert second.stats.cached_tokens == len(req.prompt_ids)
+        assert second.stats.inkling_draft_sampling["history"]["restored_rows"] == 80
+        assert second.stats.inkling_draft_sampling["drafter"] == "dflash2"
+
+
+def test_interrupted_turn_and_mixed_round_advance_only_the_kept_rows():
+    rt, bank = _tiny(), _bank()
+    ids = [i % 71 for i in range(87)]
+    streamed = []
+    interrupted = _generate(rt, ids, bank, token_callback=streamed.extend,
+                            abort_check=lambda: len(streamed) > 1)
+    assert interrupted.tokens == streamed
+    retry = _generate(rt, ids, bank)
+    assert retry.stats.inkling_draft_sampling["history"]["restored_rows"] == 80
+    assert retry.tokens == _generate(rt, ids).tokens
+
+    ctx = rt.dflash2.make_context()
+    ctx.advance_empty(88)
+    slots = [SimpleNamespace(dflash_ctx=None), SimpleNamespace(dflash_ctx=ctx)]
+    features = [mx.random.normal((2, 4, 64), key=mx.random.key(i)) for i in rt.dflash2.capture_ids]
+    batch._observe_mixed_round(rt, slots, features, [1, 2])
+    reference = rt.dflash2.make_context()
+    reference.advance_empty(88)
+    rt.dflash2.observe_committed([f[1:, :2] for f in features], reference)
+    assert ctx.logical_len == 90
+    for layer in range(ctx.num_layers):
+        for a, b in zip(ctx.ordered_kv(layer)[:2], reference.ordered_kv(layer)[:2]):
+            np.testing.assert_allclose(a, b, atol=1e-6)

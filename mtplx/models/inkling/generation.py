@@ -35,6 +35,7 @@ from mtplx.thinking_guard import ThinkingGuard
 from .cache import prompt_rows
 from .copy_draft import PromptCopy, SessionPromptIndexes
 from .customer_controls import ProposalSampler, RepetitionOutput
+from .dflash2.history import DraftPromptBank, finish_prefill, prompt_bank
 from .fast import draft as fast_draft
 from .fast import engine_site, nucleus
 from .fast.decoder import (
@@ -69,11 +70,6 @@ from mtplx.engine.contracts import (
     compute_native_round_pct as _compute_native_round_pct,
     compute_stage_native_pct as _compute_stage_native_pct,
 )
-
-# Minimum populated DFlash2 sidecar rows required after a prefix restore (when total prompt
-# length reaches this threshold) before routing decode through DFlash2 instead of the bundled drafter.
-MIN_DFLASH2_RESTORED_CTX = 64
-
 
 def _snapshot_dflash2_counter_dict(src: Mapping[str, object] | None) -> dict[str, object]:
     if not isinstance(src, Mapping):
@@ -885,6 +881,8 @@ def _stream_body(
     if rt.drafter is None and not dflash2_eligible:
         raise RuntimeError("Requested decoding options require bundled Inkling draft weights")
     dflash_ctx = dflash2.make_context() if dflash2_eligible else None
+    history = {}
+    session_bank = prompt_bank(rt, session_bank, dflash_ctx, len(prompt_ids), history)
     start = perf_counter()
     # Keep MLX's own command-buffer size limit throughout prefill (and chunk evals) so long-prompt
     # peak RAM never grows; decode_enter() lifts it only once decode actually starts below.
@@ -1083,51 +1081,9 @@ def _stream_body(
             policy_fingerprint=session_policy_fingerprint,
             vision_splice=vision_splice,
         )
-    if dflash_ctx is not None and dflash_ctx.stored == 0:
-        seeded = False
-        if hidden is not None and hidden.ndim >= 2:
-            n_taps = len(dflash2.capture_ids)
-            h_dim = int(rt.model.config["hidden_size"])
-            if int(hidden.shape[-1]) == n_taps * h_dim:
-                h3 = hidden.reshape(1, -1, n_taps * h_dim)
-                taps = [h3[..., i * h_dim : (i + 1) * h_dim] for i in range(n_taps)]
-                t_rows = int(h3.shape[1])
-                start_pos = max(0, len(prompt_ids) - t_rows)
-                if start_pos > dflash_ctx.logical_len:
-                    dflash_ctx.advance_empty(start_pos)
-                dflash2.observe_committed(
-                    taps, dflash_ctx, first_pos=dflash_ctx.logical_len, record_undo=False
-                )
-                seeded = True
-        if not seeded:
-            if rt.drafter is not None:
-                # Full warm prefix restore without cached taps: fall back cleanly to bundled DSpark.
-                dflash_ctx = None
-            else:
-                dflash_ctx.advance_empty(len(prompt_ids))
-    restored_len = int(getattr(prompt, "cached_tokens", 0) or 0)
-    suffix_len = int(getattr(prompt, "suffix_tokens", 0) or 0)
-    missing_window_rows = (
-        int(getattr(dflash_ctx, "missing_window_rows", 0) or 0)
-        if dflash_ctx is not None
-        else 0
+    dflash_ctx = finish_prefill(
+        rt, dflash_ctx, hidden, len(prompt_ids), prompt.cached_tokens, prompt.suffix_tokens, history
     )
-    if (
-        dflash_ctx is not None
-        and (restored_len > 0 or missing_window_rows > 0)
-        and rt.drafter is not None
-    ):
-        total_prompt_len = max(len(prompt_ids), restored_len + suffix_len)
-        min_ctx = min(total_prompt_len, dflash_ctx.window, MIN_DFLASH2_RESTORED_CTX)
-        if total_prompt_len >= MIN_DFLASH2_RESTORED_CTX:
-            starved = dflash_ctx.stored < min_ctx
-        else:
-            starved = (suffix_len > 0 or missing_window_rows > 0) and dflash_ctx.stored < min_ctx
-        if starved:
-            # Restored prefix without a restored DFlash2 ring left too few populated context
-            # rows (e.g. 4,095 restored + 1 suffix -> stored=1 < 64): fall back cleanly to
-            # the bundled drafter rather than running DFlash2 starved of context.
-            dflash_ctx = None
     use_dflash2 = dflash_ctx is not None
     dflash2_verifier = None
     if use_dflash2:
@@ -1825,7 +1781,7 @@ def _stream_body(
     final = None
     if capture_final_state and tokens and not repeated:
         if pending:
-            with attention_phase("decode_verify"):
+            with attention_phase("decode_verify"), observe_dflash2_prefill(dflash_ctx):
                 logits, hidden = rt.forward_ar(
                     mx.array([[tokens[-1]]]), cache=cache, logits_keep=1, return_hidden=True
                 )
@@ -1840,6 +1796,10 @@ def _stream_body(
             finish,
             prompt_boundary_logits=prompt.logits,
             prompt_gdn_boundaries=tuple(prompt.gdn_boundaries or ()),
+            final_block_draft_ring=(
+                session_bank.final_snapshot(prompt_ids, vision_splice, tokens)
+                if use_dflash2 and isinstance(session_bank, DraftPromptBank) else None
+            ),
         )
     decode_s, elapsed = perf_counter() - decode_start, perf_counter() - start
     dflash2_stage_kwargs: dict[str, object] = {}
@@ -1857,6 +1817,9 @@ def _stream_body(
             dflash2_verify_acc,
             fallback_rounds=rounds,
         )
+    elif history.get("decline"):
+        reason = "dflash2_" + history["decline"]
+        dflash2_stage_kwargs.update(decline_counters={reason: 1}, top_decline_reason=reason)
     stats = GenerationStats(
         mode="mtp",
         generated_tokens=len(tokens),
@@ -1904,6 +1867,7 @@ def _stream_body(
         inkling_draft_sampling=(
             {
                 "drafter": "dflash2",
+                "history": history,
                 "proposal_route": "dflash2_tree",
                 "method": "sampled" if target_temperature > 0.0 else "argmax",
                 "temperature": target_temperature,
@@ -1929,6 +1893,7 @@ def _stream_body(
             }
             if use_dflash2
             else {
+                **({"history": history} if history else {}),
                 **proposals.stats(drafted - copy.drafted),
                 # What served the drafter's proposals: on the GPU at the draft temperature when the
                 # device round decides, else the host proposal sampler (argmax unless one is set).

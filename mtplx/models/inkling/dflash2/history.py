@@ -1,0 +1,232 @@
+"""Keep the projected draft window with the target checkpoint that produced it."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+from pathlib import Path
+import secrets
+
+import mlx.core as mx
+
+from mtplx.engine.site import private_copy
+from mtplx.session_bank import SessionBank, token_prefix_hash
+
+
+_LOG = logging.getLogger(__name__)
+MIN_DFLASH2_RESTORED_CTX = 64
+_RING_KEY = "block_draft_ring"  # The bank's generation-final ring envelope.
+
+
+def producer_identity(rt) -> str:
+    """Bind persisted rows to this target recipe, draft shards and projection geometry."""
+    bridge = rt.dflash2
+    status = getattr(rt, "dflash2_status", {})
+    pack = getattr(getattr(rt, "kernel_proofs", None), "identity", None)
+    source = status.get("source_dir")
+    if source and pack:
+        try:
+            root = Path(source).resolve()
+            shards = []
+            for path in sorted(root.glob("*.safetensors")):
+                st = path.stat()
+                shards.append((path.name, st.st_ino, st.st_size, st.st_ctime_ns))
+            if shards:
+                recipe = rt.model.proof_pack(str(mx.default_device()))[1]
+                fields = [pack, recipe, str(root), shards, status.get("quant_bits"),
+                          bridge.capture_ids, str(bridge.drafter.cfg)]
+                return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+        except OSError:
+            _LOG.warning("Inkling draft weights unavailable for checkpoint identity")
+    # Memory-only or synthetic loads cannot establish identity across a restart.
+    return secrets.token_hex(32)
+
+
+def _snapshot(ctx, producer, *, detach=False):
+    """Preserve physical row order so an exact hit does not change the attention reduction."""
+    if not ctx.stored:
+        return None
+    pairs = [(k[:, :, :ctx.stored], v[:, :, :ctx.stored]) for k, v in zip(ctx._keys, ctx._values)]
+    if detach:
+        pairs = [(private_copy(k), private_copy(v)) for k, v in pairs]
+        mx.async_eval(*(a for pair in pairs for a in pair))
+    keys, values = zip(*pairs)
+    return {
+        "version": 1, "family": "inkling_dflash2", "producer_identity": producer,
+        "start": ctx.base_pos, "end": ctx.logical_len, "window": ctx.window,
+        "write_idx": ctx.write_idx, "keys": keys, "values": values,
+    }
+
+
+def _restore(ctx, producer, entry, pos: int) -> str:
+    """The target bank has already checked the request, including image keys and scope."""
+    if entry.snapshot_epoch != entry.prefix_len:
+        return "epoch_mismatch"
+    aux = entry.boundary_aux_state.get(pos)
+    payload = aux.get(_RING_KEY) if isinstance(aux, dict) else None
+    if not isinstance(payload, dict):
+        return "missing_snapshot"
+    if (payload.get("version") != 1 or payload.get("family") != "inkling_dflash2"
+            or payload.get("producer_identity") != producer):
+        return "producer_mismatch"
+    start = payload.get("start")
+    if (payload.get("window") != ctx.window or payload.get("end") != pos
+            or type(start) is not int or not max(0, pos - ctx.window) <= start < pos):
+        return "position_mismatch"
+    write_idx = payload.get("write_idx")
+    if (type(write_idx) is not int or not 0 <= write_idx < ctx.window
+            or (pos - start < ctx.window and write_idx != pos - start)):
+        return "cursor_mismatch"
+    expected = entry.token_hash if pos == entry.prefix_len else token_prefix_hash(entry.token_ids[:pos])
+    if payload.get("token_hash") != expected:
+        return "prefix_mismatch"
+    keys, values = payload.get("keys"), payload.get("values")
+    shape = (1, ctx.num_kv_heads, pos - start, ctx.head_dim)
+    for arrays in (keys, values):
+        if not isinstance(arrays, (tuple, list)) or len(arrays) != ctx.num_layers:
+            return "layer_mismatch"
+        if any(not isinstance(a, mx.array) or a.shape != shape or a.dtype != ctx.dtype for a in arrays):
+            return "layout_mismatch"
+    ctx.advance_empty(start)
+    # Full-window append may install the supplied arrays directly. Never give it bank buffers.
+    ctx.append([(private_copy(k), private_copy(v)) for k, v in zip(keys, values)], record_undo=False)
+    ctx.write_idx = write_idx
+    return "restored"
+
+
+class DraftPromptBank:
+    """Request-local view of the bank. Observe only the *successful* restore, before
+    the first suffix forward, and supply the ring to the existing RAM/SSD byte budget.
+    No second prefix lookup, global hooks, or side cache of unaccounted buffers.
+    """
+
+    def __init__(self, bank, ctx, producer, length, receipt):
+        self.bank, self.ctx, self.producer = bank, ctx, producer
+        self.length, self.receipt = length, receipt
+        self.frozen = None
+
+    @property
+    def __class__(self):
+        # Keep restore_or_prefill_prompt_state's SessionBank.restore_plan branch.
+        return self.bank.__class__
+
+    def __getattr__(self, name):
+        return getattr(self.bank, name)
+
+    def _resume(self, entry, pos):
+        if self.ctx.logical_len:
+            self.ctx.reset()  # A previous near candidate could not supply its final logits.
+        if self.length - pos >= self.ctx.window:
+            reason = "suffix_covers_window"
+        else:
+            reason = _restore(self.ctx, self.producer, entry, pos)
+        self.receipt.update(restore=reason, restored_rows=self.ctx.stored, restored_at=pos,
+                            restored_bytes=self.ctx.nbytes * self.ctx.stored // self.ctx.window)
+
+    def restore(self, *args, require_mtp_history=None, **kwargs):
+        result = self.bank.restore(*args, require_mtp_history=require_mtp_history, **kwargs)
+        if result is not None:
+            self._resume(result.entry, result.entry.prefix_len)
+        return result
+
+    def restore_entry_prefix_cache(self, rt, entry, matched, *, session_id=None, served_out=None, **kwargs):
+        served = {} if served_out is None else served_out
+        result = self.bank.restore_entry_prefix_cache(
+            rt, entry, matched, session_id=session_id, served_out=served, **kwargs
+        )
+        if result is not None:
+            self._resume(entry, served["cache_offset"])
+        return result
+
+    def freeze(self):
+        """A deferred batch lease can be published after several rounds or cancellation."""
+        if self.ctx.logical_len == self.length:
+            self.frozen = _snapshot(self.ctx, self.producer, detach=True)
+        self.ctx = None
+
+    def put(self, **kwargs):
+        ids = kwargs["token_ids"]
+        snap = self.frozen
+        if self.ctx is not None and self.ctx.logical_len == self.length:
+            snap = _snapshot(self.ctx, self.producer)
+        if snap is not None and len(ids) == self.length:
+            snap["token_hash"] = token_prefix_hash(ids)
+            aux = kwargs.setdefault("boundary_aux_state", {})
+            aux.setdefault(self.length, {})[_RING_KEY] = snap
+        entry = self.bank.put(**kwargs)
+        self.receipt["saved"] = bool(
+            entry and _RING_KEY in entry.boundary_aux_state.get(self.length, {})
+        )
+        return entry
+
+    def final_snapshot(self, prompt_ids, vision_splice, tokens):
+        if self.ctx.logical_len != self.length + len(tokens):
+            return None
+        ids = prompt_ids
+        if vision_splice is not None:
+            from mtplx.vision.splice import vision_bank_key_ids
+
+            ids = vision_bank_key_ids(prompt_ids, vision_splice)
+            if ids is None:
+                return None
+        snap = _snapshot(self.ctx, self.producer, detach=True)
+        if snap is not None:
+            snap["token_hash"] = token_prefix_hash([*ids, *tokens])
+        return snap
+
+
+def prompt_bank(rt, bank, ctx, length, receipt):
+    if ctx is None or not isinstance(bank, SessionBank):
+        return bank
+    bridge = rt.dflash2
+    if not hasattr(bridge, "history_identity"):
+        bridge.history_identity = producer_identity(rt)
+    return DraftPromptBank(bank, ctx, bridge.history_identity, length, receipt)
+
+
+def finish_prefill(rt, ctx, hidden, length, restored, suffix, receipt):
+    """One guard for the stream hub, blocking generation and independent batch slots."""
+    if ctx is None:
+        return None
+    total = max(length, restored + suffix)
+    if not ctx.stored and hidden is not None and hidden.ndim >= 2:
+        n_taps = len(rt.dflash2.capture_ids)
+        width = int(rt.model.config["hidden_size"])
+        if int(hidden.shape[-1]) == n_taps * width:
+            h = hidden.reshape(1, -1, n_taps * width)[:, -length:]
+            start = total - int(h.shape[1])
+            if start >= ctx.logical_len:
+                ctx.advance_empty(start)
+                rt.dflash2.observe_committed(mx.split(h, n_taps, axis=-1), ctx,
+                                             first_pos=start, record_undo=False)
+    minimum = min(total, ctx.window, MIN_DFLASH2_RESTORED_CTX)
+    missing = int(getattr(ctx, "missing_window_rows", 0))
+    check_minimum = (restored > 0 or missing > 0) and (
+        total >= MIN_DFLASH2_RESTORED_CTX or suffix > 0 or missing > 0
+    )
+    decline = None
+    if not ctx.stored:
+        decline = "missing_taps"
+    elif ctx.logical_len != total:
+        decline = "offset_mismatch"
+    elif check_minimum and ctx.stored < minimum:
+        decline = "insufficient_rows"
+    if not restored:
+        receipt.update(restore="cold", restored_rows=0, restored_at=0)
+    receipt.setdefault("restore", "missing_snapshot")
+    receipt.setdefault("restored_rows", 0)
+    missing = max(0, min(total, ctx.window) - ctx.stored)
+    receipt.update(required=minimum, stored=ctx.stored, offset=ctx.logical_len,
+                   missing=missing, first_missing=max(0, total - ctx.window) if missing else None,
+                   window=ctx.window, requested="dflash2")
+    if decline and rt.drafter is not None:
+        receipt.update(actual="dspark", decline=decline)
+        _LOG.warning("Inkling DFlash2 prefill declined: %s", receipt)
+        return None
+    if decline == "offset_mismatch":
+        ctx.reset()
+    if not ctx.stored:
+        ctx.advance_empty(total)
+    receipt["actual"] = "dflash2"
+    return ctx

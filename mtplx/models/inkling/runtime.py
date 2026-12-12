@@ -113,6 +113,9 @@ def _feed_dflash2_observer(
     if chunk_rows <= 0:
         return
     pre = int(pre_offset)
+    if pre == 0 and obs.logical_len:
+        # A near restore may have lacked boundary logits. A cold retry owns no old rows.
+        obs.reset()
     keep_from = _dflash2_keep_from(obs, total_tokens=total_tokens)
     if keep_from is not None:
         chunk_end = pre + chunk_rows
@@ -500,7 +503,9 @@ class InklingRuntime(MTPLXRuntime):
             )
             if self.dflash2 is not None:
                 from .dflash2 import FastTreeVerifier
+                from .dflash2.history import producer_identity
 
+                self.dflash2.history_identity = producer_identity(self)
                 self.dflash2_bytes = int(self.dflash2.drafter.nbytes)
                 self.dflash2_verifier = FastTreeVerifier(self)
         self.trunk_entries = len(model.visit_order) * 2
@@ -1234,7 +1239,7 @@ class InklingRuntime(MTPLXRuntime):
         h, features = self.model.forward(
             ids,
             cache[: self.trunk_entries],
-            capture_ids=self.model.capture_ids if self.drafter is not None else (),
+            capture_ids=self.model.capture_ids if self.drafter is not None or getattr(self, "dflash2", None) else (),
             tapes=tapes,
         )
         return self.model.head(h), features, tapes
