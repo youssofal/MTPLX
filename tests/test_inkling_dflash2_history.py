@@ -14,6 +14,7 @@ from mtplx.models.inkling import batch_generation as batch, generation
 from mtplx.models.inkling.dflash2 import DFlash2Bridge
 from mtplx.models.inkling.dflash2.history import prompt_bank
 from mtplx.models.inkling.dflash2.model import ContextKv
+from mtplx.models.inkling.dflash2.tree import TreeCalib
 from mtplx.models.inkling.runtime import InklingRuntime
 from mtplx.sampling import SamplerConfig
 from mtplx.session_bank import SessionBank
@@ -613,6 +614,29 @@ def test_vision_reply_checks_order_without_replaying_the_tower(monkeypatch):
     assert ids == [1, 92, 92, 2, 92, 3] and observed is splice and splice.cursor == 3
     pixels.reverse()
     assert openai._history_ids_for_postcommit(state, **args) == ([], None)
+
+
+@pytest.mark.parametrize("solo_rounds", [0, 1])
+def test_promotion_only_inherits_calibration_after_a_solo_round(solo_rounds):
+    rt = _tiny()
+    rt.dflash2.calib.observe(.2, 1, True)  # A previous turn or startup warmup.
+    sampler = SamplerConfig(temperature=1., top_p=1., top_k=0)
+    req = batch.InklingBatchRequest("lead", tuple(range(45)), 12, sampler, seed=13)
+    peers = iter([None] * solo_rounds + [object()])
+    service = SimpleNamespace(_late_peer=lambda length: next(peers))
+    token = batch._SOLO_BATCH.set((service, req, None))
+    try:
+        with pytest.raises(batch._JoinBatch) as promoted:
+            _generate(rt, list(req.prompt_ids), max_tokens=req.max_tokens, sampler=sampler)
+    finally:
+        batch._SOLO_BATCH.reset(token)
+    slot = promoted.value.slot
+    assert slot.rounds == solo_rounds
+    expected = rt.dflash2.calib if solo_rounds else TreeCalib()
+    assert slot.dflash_calib is not rt.dflash2.calib
+    assert slot.dflash_calib.updates == expected.updates
+    assert slot.dflash_calib.slope == expected.slope
+    np.testing.assert_array_equal(slot.dflash_calib.intercepts, expected.intercepts)
 
 
 @pytest.mark.parametrize("image_first", [False, True])

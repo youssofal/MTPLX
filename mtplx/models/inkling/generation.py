@@ -38,6 +38,7 @@ from .cache import prompt_rows
 from .copy_draft import PromptCopy, SessionPromptIndexes
 from .customer_controls import ProposalSampler, RepetitionOutput
 from .dflash2.history import DraftPromptBank, finish_prefill, measure_prefill, prompt_bank, record_prefill
+from .dflash2.tree import TreeCalib
 from .fast import draft as fast_draft
 from .fast import engine_site, nucleus
 from .fast.decoder import (
@@ -1283,7 +1284,8 @@ def _stream_body(
                         if repetition is not None:
                             repetition.callback = request.token_callback
                         slot.dflash_ctx, slot.dflash_history = dflash_ctx, history
-                        slot.dflash_calib = deepcopy(dflash2.calib)
+                        # Before this turn's first tree, the bridge only knows earlier turns and warmup.
+                        slot.dflash_calib = deepcopy(dflash2.calib) if rounds else TreeCalib()
                         if capture_final_state and isinstance(session_bank, DraftPromptBank):
                             slot.reply_bank = session_bank
                             slot.prompt_boundary_logits = prompt.logits
