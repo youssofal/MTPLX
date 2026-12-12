@@ -1905,6 +1905,7 @@ def _try_attend_nax_multi_slot(
             rel_basis=rel_basis,
             profiles=prof,
             gate_logits=gate,
+            bank_start_mx=hist_start if not win else None,
             tree=True,
             global_visit=(win == 0),
             apply_tau=False,
@@ -6181,6 +6182,7 @@ def batch_tree_verify_site(model: Any):
             names=_batch_verify_named_weights,
             output_names=_make_batch_output_namer(n_captures),
             fence_strided=False,
+            settle_copies=True,
             split=0,
         )
         replay.pin_before_each_recording(_batch_verify_extra_tables)
@@ -6239,6 +6241,8 @@ def prepare_batch_tree_verify_inputs(
 
     ids, anc_masks, depths, hist_idx, W, tree_widths = _pack_batch_trees(trees, conv_size)
     B = len(trees)
+    # Keep contiguous counts for the ordinary attention kernel on root-only and wide trees.
+    pack_nax = pack_nax and 2 <= W <= 16
 
     hs_rows: list[list[int]] = []
     nax_rows = []

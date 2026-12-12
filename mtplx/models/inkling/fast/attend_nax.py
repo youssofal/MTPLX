@@ -399,8 +399,10 @@ _NAX_ATTEND_CORE = r"""
     }
 
     const int cap = int(kc_shape[2]);
-    valid_count = metal::min(valid_count, cap);
-    if (valid_count < 0) valid_count = 0;
+    // The global bank starts after each slot's left padding. Rebase both physical
+    // pointers once so near/far tiles and relative distances stay in logical space.
+    const int base = HAS_BANK_START ? metal::clamp(int(nw_in[b]), 0, cap) : 0;
+    valid_count = metal::clamp(valid_count, 0, cap - base);
 
     // Per-lane tree / causal metadata and global log-scaling tau.
     const float base_scale_log2 = as_type<float>(uint(SCALE_LOG2));
@@ -507,8 +509,8 @@ _NAX_ATTEND_CORE = r"""
     const int kbeg = split * chunk_c;
     const int kend = metal::min(kbeg + chunk_c, valid_count);
 
-    const device T* k_head = kc + int64_t(b) * kc_strides[0] + int64_t(kv_head) * kc_strides[1];
-    const device T* v_head = vc + int64_t(b) * vc_strides[0] + int64_t(kv_head) * vc_strides[1];
+    const device T* k_head = kc + int64_t(b) * kc_strides[0] + int64_t(kv_head) * kc_strides[1] + int64_t(base) * kc_strides[2];
+    const device T* v_head = vc + int64_t(b) * vc_strides[0] + int64_t(kv_head) * vc_strides[1] + int64_t(base) * vc_strides[2];
     const int32_t k_s2 = int32_t(kc_strides[2]);
     const int32_t k_s3 = int32_t(kc_strides[3]);
     const int32_t v_s2 = int32_t(vc_strides[2]);
@@ -1093,6 +1095,7 @@ def _dispatch_nax(
     window_size: int,
     log_floor: float,
     log_alpha: float,
+    bank_start_mx: mx.array | None = None,
 ) -> mx.array:
     bsz, rows, qh, hd = (int(x) for x in q.shape)
     kh = int(kr.shape[1])
@@ -1133,7 +1136,8 @@ def _dispatch_nax(
         param_stride = int(params_in.shape[-1]) if params_in.ndim >= 2 else int(params_in.size)
         pos_in = params_in
         cnt_in = params_in
-        nw_in = params_in
+        # Packed cursors leave the newest-scalar argument free for the global bank starts.
+        nw_in = params_in if bank_start_mx is None else bank_start_mx.view(mx.uint32)
     else:
         if pos_mx is None or count_mx is None or newest_mx is None:
             raise ValueError("attend_nax requires params_mx or (pos_mx, count_mx, newest_mx)")
@@ -1173,6 +1177,7 @@ def _dispatch_nax(
         ("USE_REL_ONFLY", bool(use_rel_onfly)),
         ("REL_BASIS_T", bool(rel_basis_t)),
         ("PACKED_PARAMS", bool(packed_params)),
+        ("HAS_BANK_START", bank_start_mx is not None),
         ("PARAM_STRIDE", int(param_stride)),
         ("WINDOW_SIZE", int(window_size)),
         ("NSPLITS", ns),
@@ -1327,6 +1332,7 @@ def attend_nax_multi_slot(
     gate_logits: mx.array | None = None,
     tree: bool = False,
     global_visit: bool = False,
+    bank_start_mx: mx.array | None = None,
     apply_tau: bool = False,
     anc_masks_mx: mx.array | None = None,
     depths_mx: mx.array | None = None,
@@ -1343,6 +1349,7 @@ def attend_nax_multi_slot(
         kr, vr: ``(B, KH, W, 128)`` own/tree KV rows.
         sink: ``(B, W, QH)`` per-head sink logits.
         params_mx: ``(B, 4)`` or ``(B, 5)`` ``uint32`` per-slot ``[ctx_len, valid_count, newest, window, ...]``.
+        bank_start_mx: physical starts of unpadded global history, one int32 per slot.
         anc_masks_mx: optional ``(B, W)`` ``uint32`` ancestor bitmasks when ``tree=True``.
         depths_mx: optional ``(B, W)`` ``int32`` node depths when ``tree=True``.
     """
@@ -1351,6 +1358,10 @@ def attend_nax_multi_slot(
         raise ValueError(f"attend_nax_multi_slot supports 1..{MAX_SLOTS} slots, got B={bsz}")
     if params_mx.ndim != 2 or int(params_mx.shape[0]) != bsz or int(params_mx.shape[1]) < 4:
         raise ValueError(f"params_mx must have shape (B, >=4), got {tuple(params_mx.shape)}")
+    if bank_start_mx is not None:
+        if not global_visit or bank_start_mx.shape != (bsz,) or bank_start_mx.dtype != mx.int32:
+            raise ValueError("bank_start_mx requires global attention and int32[B] starts")
+        bank_start_mx = mx.contiguous(bank_start_mx)
     cap = int(kc.shape[2])
     if n_splits is not None and int(n_splits) > 0:
         ns = int(n_splits)
@@ -1376,6 +1387,7 @@ def attend_nax_multi_slot(
         anc_masks=anc_masks_mx,
         depths=depths_mx,
         params_mx=params_mx,
+        bank_start_mx=bank_start_mx,
         pos_mx=None,
         count_mx=None,
         newest_mx=None,
@@ -2714,9 +2726,10 @@ def bfloat_mma_matmul(
 
 def attend_nax_metal_sources_for_syntax_check() -> dict[str, tuple[str, str]]:
     """Return ``{name: (header, body)}`` for offline Metal 4.0/3.1 compiler verification."""
+    header = _NAX_HEADER + "\nconstant constexpr bool HAS_BANK_START = GLOBAL && PACKED_PARAMS;\n"
     return {
-        "attend_nax_direct": (_NAX_HEADER, _NAX_DIRECT_SOURCE),
-        "attend_nax_split": (_NAX_HEADER, _NAX_SPLIT_SOURCE),
+        "attend_nax_direct": (header, _NAX_DIRECT_SOURCE),
+        "attend_nax_split": (header, _NAX_SPLIT_SOURCE),
         "attend_nax_merge": (_NAX_MERGE_HEADER, _NAX_MERGE_SOURCE),
         "attend_nax_21row_direct": (_NAX_HEADER, _NAX_21ROW_DIRECT_SOURCE),
         "attend_nax_21row_split": (_NAX_HEADER, _NAX_21ROW_SPLIT_SOURCE),
