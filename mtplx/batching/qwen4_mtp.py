@@ -347,7 +347,7 @@ class _Runner:
             return None, None
         result = first.engine.batch_mtp_step(
             first.entry.program, last.entry.program, context, draft, target,
-            native, target[i][3], *params, overlay, publish,
+            native, i, *params, overlay, publish,
         )
         if result is None:
             publish[-1]["ssd_pair_unavailable"] = 1

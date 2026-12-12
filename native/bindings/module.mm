@@ -1101,12 +1101,12 @@ bool python_holders_exceed(PyProgram& program, nb::handle sequence, Py_ssize_t a
 // private list may hold Python references to a bank the programs can write.
 nb::object batch_mtp_step(
     PyEngine& self, nb::tuple first, nb::tuple last, nb::tuple context,
-    nb::list draft_cache, nb::list target_cache, PyPleSsdTable& table, const mx::array& prev,
+    nb::list draft_cache, nb::list target_cache, PyPleSsdTable& table, size_t ple_layer,
     const std::vector<int64_t>& mult, const std::vector<int64_t>& sizes,
     const std::vector<int64_t>& offsets, int eos, nb::tuple mixed, nb::tuple publish) {
   auto started = std::chrono::steady_clock::now();
   if (first.size() != 6 || last.size() != 6 || context.size() != 4 || publish.size() != 5 ||
-      (mixed.size() && mixed.size() != 4))
+      ple_layer >= target_cache.size() || (mixed.size() && mixed.size() != 4))
     throw nb::value_error("Invalid MTP step arguments");
   auto bind = [&](nb::tuple spec) {
     auto& program = *nb::cast<PyProgram&>(spec[0]).program;
@@ -1125,6 +1125,11 @@ nb::object batch_mtp_step(
   batch_mtp::feed(leaves, draft_cache);
   if (leaves.size() != 4) throw nb::value_error("Invalid MTP draft bank count");
   batch_mtp::feed(leaves, target_cache);
+  // Passing the history itself from Python would count as a third holder
+  // when the verifier recycles it. The private leaves list already roots it.
+  auto ple = nb::cast<nb::list>(target_cache[ple_layer].attr("cache"));
+  if (ple.size() != 4) throw nb::value_error("Invalid MTP history layout");
+  const auto* prev = as_array(ple[3]);
   auto shared = [&](size_t j) {
     return j >= leaves.size() || Py_REFCNT(PyList_GET_ITEM(leaves.ptr(), j)) > 2;
   };
@@ -1163,7 +1168,7 @@ nb::object batch_mtp_step(
     step = batch_mtp::replay(*self.engine, *draft, *verify, dopt, vopt, inputs, *meta, target,
         [&](std::vector<mx::array>& proposed) {
           if (copy) batch_mtp::overlay(proposed, mask, *copy, groups, limit);
-          return batch_mtp::gather(*table.table, proposed[0], prev, mult, sizes, offsets, eos);
+          return batch_mtp::gather(*table.table, proposed[0], *prev, mult, sizes, offsets, eos);
         });
   }
   auto& out = step.outputs;
