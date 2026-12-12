@@ -955,6 +955,27 @@ class PrefillLookahead:
     def spans(self) -> list[tuple[int, int]]:
         return list(self._spans)
 
+    def replan_unsubmitted(
+        self, next_index: int, suffix: Callable[[int], list[tuple[int, int]]],
+    ) -> list[tuple[int, int]] | None:
+        """Owner only. Already gathered or queued spans keep their exact indices."""
+        start = max(next_index, max(self._pending_slots, default=-1) + 1)
+        if self._closed or start >= len(self._spans):
+            return None
+        cursor = self._spans[start][0]
+        replacement = suffix(cursor)
+        if replacement == self._spans[start:]:
+            return None
+        for left, right in replacement:
+            if left != cursor or right <= left:
+                raise ValueError("Non-contiguous prefill lookahead plan")
+            cursor = right
+        if cursor != self._spans[-1][1]:
+            raise ValueError("Prefill lookahead must cover the original suffix")
+        self._spans[start:] = replacement
+        self.required = [i for i in range(len(self._spans)) if self.span_is_servable(i)]
+        return self.spans
+
     @property
     def span_tokens(self) -> list[int]:
         return [end - start for start, end in self._spans]

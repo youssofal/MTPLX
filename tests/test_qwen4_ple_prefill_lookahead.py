@@ -265,6 +265,62 @@ def test_scope_closes_the_lookahead_even_when_the_prefill_raises():
     assert look._closed is True
 
 
+@pytest.mark.parametrize("cancel", [False, True])
+def test_late_peer_replans_only_future_gathers_and_preserves_image_spans(cancel):
+    from concurrent.futures import CancelledError
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from mtplx.batching.v3_scheduler import RoundContext, owner_prefill_spans, round_context_scope
+
+    ids = np.arange(128)
+    ids[50:57] = 999
+    original = spans_for(128, 16)
+    gathers = []
+
+    def prepare(start, end):
+        gathers.append((start, end))
+        return ids[start:end].copy()
+
+    look = PrefillLookahead(ids, original, prepare=prepare, submit=immediate_submit, max_in_flight=2)
+    width = 0
+    ctx = RoundContext(0, 0, "owner", "prefill", 128, 0, 16, peer_prefill_limit=lambda: width)
+    reads = []
+    with (
+        pytest.raises(CancelledError) if cancel else nullcontext(),
+        round_context_scope(ctx),
+        prefill_lookahead_scope(look),
+    ):
+        spans = owner_prefill_spans(original, ids, SimpleNamespace(image_pad_token_id=999), look)
+        for i, (start, end) in enumerate(spans):
+            assert look.span_index_of(ids[start:end]) == i
+            np.testing.assert_array_equal(look.take(i), ids[start:end])
+            reads.append((start, end))
+            look.submit(look.next_index(i))
+            if i == 0:
+                width = 4
+            if i == 4:
+                width = 0
+            if i == 5 and cancel:
+                raise CancelledError()
+    assert reads[:3] == original[:3]  # first + two queued spans keep their indices
+    assert reads[3] == (48, 60)  # the split cannot bisect the new image
+    assert look._pending is None
+    assert look.replan_unsubmitted(6, lambda _: pytest.fail("closed gather replan")) is None
+    if not cancel:
+        assert reads[-2:] == original[-2:]
+        assert gathers == reads == look.spans
+        assert look.hits == len(reads) and look.misses == 0
+
+
+def test_solo_spans_keep_the_original_plan_without_touching_lookahead():
+    from mtplx.batching.v3_scheduler import RoundContext, owner_prefill_spans, round_context_scope
+
+    original = spans_for(40_000, 4096)
+    ctx = RoundContext(0, 0, "solo", "prefill", 40_000, 0, 4, peer_prefill_limit=lambda: 0)
+    with round_context_scope(ctx):
+        assert list(owner_prefill_spans(original, range(40_000), None, object())) == original
+
+
 def test_none_scope_is_a_no_op():
     with prefill_lookahead_scope(None) as active:
         assert active is None
@@ -309,6 +365,7 @@ class FakeSidecar:
 
     _HOT_PATH_MAX_ROWS = 4096
     _use_segmented_gather = False
+    _native_ssd = None  # This fixture owns ordinary NumPy memmaps.
 
     def __init__(self, tmp_path: Path, rows: int, *, hot_cap_rows: int = 1000):
         self.bits = 4
@@ -954,6 +1011,15 @@ def test_every_chunked_prefill_loop_is_either_wired_or_tripwired():
             "_prefill_boundary_plan",
         }:
             continue
+        if node.name == "_maybe_generate_block_draft":
+            # This caller plans the boundaries. Its adapter owns the loop.
+            block = (ROOT / "mtplx/block_draft/serve_loop.py").read_text("utf-8")
+            assert "generate_block_draft(" in body and "adapter.prefill(" in block
+            body = block.split("class BlockDraftTargetAdapter(", 1)[1].split(
+                "    def prefill(", 1
+            )[1].split("\n    def ", 1)[0]
+            assert "owner_prefill_spans(spans, prompt_ids, self.vision_splice, lookahead)" in body
+            assert "lookahead_ctx as lookahead" in body
         if (
             "_ple_prefill_lookahead_scope(" in body
             or "_reject_unwired_ple_lookahead(" in body

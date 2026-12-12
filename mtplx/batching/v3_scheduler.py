@@ -460,6 +460,7 @@ class RoundContext:
     cancel_event: threading.Event = field(default_factory=threading.Event, compare=False)
     cb_work_cap: int = 0
     slot_input: RoundSlotInput | None = None
+    peer_prefill_limit: Callable[[], int] | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "compute_mode", parse_compute_mode(self.compute_mode))
@@ -530,6 +531,50 @@ def current_round_context() -> RoundContext | None:
 
 def current_batch_contexts() -> tuple[RoundContext, ...]:
     return _CURRENT_BATCH_CONTEXTS.get()
+
+
+def owner_prefill_spans(
+    original: list[tuple[int, int]], ids: Sequence[int], splice: Any, lookahead: Any,
+) -> Iterator[tuple[int, int]]:
+    """Split future block-prefill reads only while a peer is runnable.
+
+    Preserve every original checkpoint and never add a cut inside an image.
+    Queued SSD gathers are immutable, including the first early gather.
+    """
+    limit = getattr(current_round_context(), "peer_prefill_limit", None)
+    if limit is None:
+        yield from original
+        return
+    pad = getattr(splice, "image_pad_token_id", None)
+    width = 0
+    plan = original.copy()
+
+    def suffix(first: int) -> list[tuple[int, int]]:
+        result = []
+        for start, end in original:
+            if end <= first:
+                continue
+            start = max(start, first)
+            if width:
+                for cut in range(start + width, end, width):
+                    if pad is not None and ids[cut - 1] == pad == ids[cut]:
+                        continue
+                    result.append((start, cut))
+                    start = cut
+            result.append((start, end))
+        return result
+
+    for index, (start, _) in enumerate(plan):
+        requested = limit()
+        if requested != width:
+            width = requested
+            if lookahead is None:
+                plan[index:] = suffix(start)
+            else:
+                revised = lookahead.replan_unsubmitted(index, suffix)
+                if revised is not None:
+                    plan[:] = revised
+        yield plan[index]
 
 
 def current_prefill_len(default: int = 0) -> int:
@@ -1536,9 +1581,8 @@ class V3ContinuousScheduler:
         self._serial_peer = False
         self._draining: V3Slot | None = None
         self._last_prefill_slot_id: int | None = None
-        self._phase_prefill_time_s = 0.0
-        self._phase_decode_time_s = 0.0
-        self._last_phase: str = ""
+        self._last_decode_time_s = 0.0
+        self._decode_steps_due = 0
         self._shutdown = False
 
         # Multi-queue non-HOL state
@@ -2414,6 +2458,19 @@ class V3ContinuousScheduler:
             self._notify_terminals(terminals)
         return admitted_any
 
+    def peer_prefill_limit(self) -> int:
+        """Owner-thread hint at a serial prefill boundary. Queued-only work cannot run."""
+        if self._prefill or self._decode_ready:
+            return max(0, int(self.config.active_decode_prefill_chunk_tokens))
+        return 0
+
+    def decode_steps_for_prefill(self, elapsed_s: float) -> int:
+        """Repay an expensive read without starving the next prompt chunk."""
+        if not self._decode_ready or self._last_decode_time_s <= 0.0:
+            return 1
+        share = elapsed_s * self.config.prefill_time_share
+        return min(3, max(1, math.ceil(share / self._last_decode_time_s)))
+
     def _choose_next_action(self) -> str:
         """Choose between prefill chunk, decode microbatch, or postcommit (non-HOL)."""
         with self._lock:
@@ -2430,8 +2487,7 @@ class V3ContinuousScheduler:
             if not has_prefill:
                 # Reset admission-phase timing counters once prefill queue drains
                 # so earlier prefills never penalize later arrivals.
-                self._phase_prefill_time_s = 0.0
-                self._phase_decode_time_s = 0.0
+                self._decode_steps_due = 0
             if not has_prefill and not has_decode:
                 if self._prefill:
                     return "prefill"
@@ -2465,15 +2521,7 @@ class V3ContinuousScheduler:
 
             # Long prefills interleave cleanly with active decoders so neither
             # decoding latency nor long-prefill progress stalls.
-            if self._last_phase == "prefill":
-                return "decode"
-            if self._phase_prefill_time_s <= (
-                self.config.prefill_time_share * max(1e-9, self._phase_decode_time_s)
-            ):
-                return "prefill"
-            if self._last_phase == "decode":
-                return "prefill"
-            return "decode"
+            return "decode" if self._decode_steps_due else "prefill"
 
     def _select_prefill_slot_locked(self) -> V3Slot | None:
         """SRPT + Priority + Prefix-Leader boost + DRR anti-starvation selector."""
@@ -2533,7 +2581,7 @@ class V3ContinuousScheduler:
                 kv_len=slot.prompt_tokens_done,
                 requested_chunk_cap=self.config.prefill_chunk_tokens,
             )
-            has_live_decoders = any(
+            has_live_decoders = self._serial_peer or any(
                 not s.is_terminal and not s.cancel_event.is_set()
                 for s in self._decode_ready
             )
@@ -2634,8 +2682,7 @@ class V3ContinuousScheduler:
             return True
 
         ended = self.clock()
-        self._phase_prefill_time_s += max(1e-6, ended - started)
-        self._last_phase = "prefill"
+        self._decode_steps_due = self.decode_steps_for_prefill(ended - started)
 
         publish_leader_args: tuple[PrefixWaitTicket, Sequence[Any], Mapping[str, Any] | None, int] | None = None
         cancel_leader_ticket: PrefixWaitTicket | None = None
@@ -2947,8 +2994,8 @@ class V3ContinuousScheduler:
         with self._lock:
             self.stats.decode_rounds += 1
             self.stats.total_decode_time_s += round_elapsed_s
-            self._phase_decode_time_s += round_elapsed_s
-            self._last_phase = "decode"
+            self._last_decode_time_s = round_elapsed_s
+            self._decode_steps_due = max(0, self._decode_steps_due - 1)
 
         if terminals:
             self._notify_terminals(terminals)

@@ -3573,7 +3573,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             try:
                 with (
                     prefill_rows_scope(_qsa_rows),
-                    lookahead_ctx,
+                    lookahead_ctx as lookahead,
                     attention_phase("prefill"),
                     self._vision_scope_factory(),
                     smode_moe_ctx,
@@ -3608,7 +3608,10 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                         else float(prefill_started_s)
                     )
                     suffix_total = max(0, int(total) - int(start_pos))
-                    for chunk_idx, (start, end) in enumerate(spans, start=1):
+                    from ..batching.v3_scheduler import owner_prefill_spans
+
+                    reads = owner_prefill_spans(spans, prompt_ids, self.vision_splice, lookahead)
+                    for chunk_idx, (start, end) in enumerate(reads, start=1):
                         if abort_check is not None and abort_check():
                             raise _BlockDraftAborted()
                         chunk_started_s = time.perf_counter()

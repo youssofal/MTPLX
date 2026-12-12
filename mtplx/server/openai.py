@@ -34486,6 +34486,7 @@ def _maybe_yield_serial_to_v3_step(
     live_decode_sink: Any = None,
     route_tape_sink: Any = None,
     max_steps: int | None = None,
+    prefill_elapsed_s: float = 0.0,
 ) -> int:
     """Cooperatively advance pending V3 batch requests on the owner thread between serial rounds.
 
@@ -34533,6 +34534,10 @@ def _maybe_yield_serial_to_v3_step(
     budget = _serial_v3_yield_steps_per_round() if max_steps is None else max(0, int(max_steps))
     if budget <= 0:
         return 0
+    if prefill_elapsed_s > 0 and max_steps is None and "MTPLX_SERIAL_V3_YIELD_STEPS" not in os.environ:
+        price = getattr(scheduler, "decode_steps_for_prefill", None)
+        if price is not None:
+            budget = price(prefill_elapsed_s)
     is_owner = getattr(owner_sched, "is_owner_thread", None)
     if callable(is_owner) and not is_owner():
         return 0
@@ -34571,6 +34576,8 @@ def _maybe_yield_serial_to_v3_step(
             set_tape_sink(None)
         for _ in range(budget):
             if not has_pending():
+                break
+            if ran and prefill_elapsed_s > 0 and not getattr(scheduler, "_decode_ready", None):
                 break
             # Run inside a fresh Context so every model/attention ContextVar
             # belonging to the suspended serial turn stays completely isolated.
@@ -48438,6 +48445,7 @@ def _run_generation_steps(
                         state,
                         live_decode_sink=_active_yield_sinks["live"],
                         route_tape_sink=_active_yield_sinks["tape"],
+                        prefill_elapsed_s=float(payload.get("chunk_elapsed_s") or 0),
                     )
             # Install the per-request live decode sink (flight recorder) so
             # _DecodeTrace publishes by-depth acceptance at 1 Hz mid-request.
@@ -48494,6 +48502,10 @@ def _run_generation_steps(
                 compute_mode=_gen_compute_mode,
                 kv_layout=_default_kv_layout_for_compute_mode(_gen_compute_mode),
                 cancel_event=cancel_event,
+                peer_prefill_limit=getattr(
+                    getattr(getattr(state, "v3_scheduler", None), "scheduler", None),
+                    "peer_prefill_limit", None,
+                ),
             )
             _energy_start_source, _energy_start_j = detect_energy_telemetry()
             _dispatch_start_snap: dict[str, Any] | None = None
