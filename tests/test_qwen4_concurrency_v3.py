@@ -57,6 +57,17 @@ gpu = pytest.mark.skipif(
 )
 
 
+def test_cancelled_batch_lookup_never_credits_a_copy_or_native_round():
+    from mtplx.batching.qwen4_mtp import request_stats
+
+    receipt = {"copy_probes": 1, "copy_shadow": 1}
+    stats = request_stats(SimpleNamespace(metadata={"qwen4_mtp_receipt": receipt}, decode_rounds_run=0))
+    assert stats["context_copy_probes"] == 1
+    assert not stats["context_copy_active"]
+    assert stats["draft_total_rounds"] == stats["verify_total_rounds"] == 0
+    assert stats["draft_native_rounds"] == stats["verify_native_rounds"] == 0
+
+
 def _tiny_qwen4_model(
     *,
     vocab_size: int = 256,

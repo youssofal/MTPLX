@@ -27,18 +27,20 @@ def request_stats(slot):
     """Only sealed Metal replays count as native. AR and compiled MLX stay visible."""
     receipt = slot.metadata["qwen4_mtp_receipt"]
     total = int(slot.decode_rounds_run)
+    # A lookup can be cancelled before the first round publishes.
+    rounds = receipt.get("rounds", 0)
     copied = receipt.get("copy_rounds", 0)
     declines = {key: v for key, v in receipt.items() if key.startswith("decline.")}
-    if total > receipt["rounds"]:
-        declines["qwen4_batch_ar"] = total - receipt["rounds"]
+    if total > rounds:
+        declines["qwen4_batch_ar"] = total - rounds
     return {
         "qwen4_mtp_receipt": dict(receipt),
-        "draft_total_rounds": receipt["rounds"] - copied,
+        "draft_total_rounds": rounds - copied,
         "draft_native_rounds": receipt.get("draft_replay", 0),
         "verify_total_rounds": total,
         "verify_native_rounds": receipt.get("verify_replay", 0),
         "decline_counters": declines,
-        "context_copy_active": bool(receipt.get("copy_probes")),
+        "context_copy_active": copied > 0,
         "context_copy_probes": receipt.get("copy_probes", 0),
         "context_copy_rounds": copied,
         "context_copy_drafted_tokens": receipt.get("copy_drafted", 0),
