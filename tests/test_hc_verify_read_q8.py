@@ -1038,7 +1038,7 @@ def test_public_signatures_and_threadgroup_ceilings():
             "x", "gamma", "w_down", "w_up", "w_inject",
             "block_out", "inject", "hc", "eps", "sigmoid", "plain_inject",
         ],
-        hc_verify_read.install: ["model", "rows", "architecture"],
+        hc_verify_read.install: ["model", "rows", "architecture", "extra_models"],
         hc_verify_read.extend: ["model", "rows", "context"],
         hc_verify_read.serves: ["module", "dtype", "rows", "context", "q8"],
         hc_verify_read.down_projection: [
@@ -1047,6 +1047,8 @@ def test_public_signatures_and_threadgroup_ceilings():
     }
     for fn, names in expected_params.items():
         assert list(inspect.signature(fn).parameters.keys()) == names, fn.__name__
+    extra = inspect.signature(hc_verify_read.install).parameters["extra_models"]
+    assert extra.kind is inspect.Parameter.KEYWORD_ONLY and extra.default == ()
 
     assert q8_mod._NORM_THREADS <= 256 < 704
     for hc in (2, 4, 8):
