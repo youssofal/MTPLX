@@ -42,8 +42,10 @@ final class MTPLXAppCoreTests: XCTestCase {
             sessionId: "session", model: "model", promptPreview: "", promptTokens: 16000,
             lastProgress: DynamicObject(values: ["completion_tokens": .number(23000)]),
             prefillState: nil, cancelled: false)
+        XCTAssertEqual(request.generatedTokens, 23000)
         XCTAssertEqual(request.contextTokens, 39000)
         request.lastProgress = DynamicObject()
+        XCTAssertNil(request.generatedTokens)
         XCTAssertEqual(request.contextTokens, 16000)
         request.promptTokens = nil
         XCTAssertNil(request.contextTokens)

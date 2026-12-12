@@ -262,6 +262,11 @@ struct ActivityTab: View {
                       systemImage: "text.alignleft")
                     .labelStyle(.titleAndIcon)
                     .font(.caption2)
+                if let generated = request.generatedTokens, generated > 0 {
+                    Text(tr("%@ output tok", Format.integer(generated)))
+                        .font(.caption2.monospacedDigit())
+                        .fixedSize()
+                }
                 if let model = request.model {
                     Label(model,
                           systemImage: "cube.box")

@@ -595,13 +595,15 @@ public struct InFlightRequest: Codable, Equatable, Sendable, Identifiable {
     public var prefillState: PrefillState?
     public var cancelled: Bool
 
+    public var generatedTokens: Int? {
+        lastProgress.values["completion_tokens"]?.intValue ?? lastProgress.values["generated_tokens"]?.intValue
+    }
+
     /// The attention context grows during generation, even though the input
     /// prompt stays fixed. Read this request's counters, never another turn's.
     public var contextTokens: Int? {
         guard let promptTokens else { return nil }
-        let generated = lastProgress.values["completion_tokens"]?.intValue
-            ?? lastProgress.values["generated_tokens"]?.intValue ?? 0
-        return max(0, promptTokens) + max(0, generated)
+        return max(0, promptTokens) + max(0, generatedTokens ?? 0)
     }
 
     enum CodingKeys: String, CodingKey {
