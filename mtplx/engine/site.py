@@ -1864,7 +1864,7 @@ class LiveStep(NamedTuple):
     engine: Any
 
     def finish(self, stats: dict, reason: str = "") -> bool:
-        site, key, entry, engine = self
+        site, key, entry, _ = self
         if reason:
             _, lost = _runtime._failure(reason, entry.program)
             if lost is None:
@@ -1879,10 +1879,13 @@ class LiveStep(NamedTuple):
         site._note_live_family(entry.family)
         entry.calls += 1
         site.counters["calls"] += 1
-        # Shared setup and handoff belong to the outer call, never charge
-        # either program for waiting on the other one.
-        started = time.perf_counter() - stats["wall_ns"] / 1e9
-        site._native_ticket(engine, entry, (), 1, stats, started, started, 0.0).finish(())
+        # Shared setup and installation belong to the outer call. Each
+        # program contributes just its own measured executor interval.
+        site._count_native(entry, 1, stats)
+        wall, gpu, encode = stats["wall_ns"], stats["gpu_ns"], stats["encode_ns"]
+        site._samples.append((wall, gpu, encode, max(0, wall - gpu - encode), 0, 0, 0, 0, wall))
+        site.counters["native_wall_s"] += wall / 1e9
+        site.counters["timed"] += 1
         return True
 
 
@@ -3177,35 +3180,16 @@ class ReplaySite:
                                    f"({detail() if detail is not None else 'no detail'}); MLX serves",
                           limit=3)
             return Ticket(self, entry, "fallback", illegal)
-        return self._native_ticket(engine, entry, outputs, runs, last, started, entered, inputs_s)
-
-    def _native_ticket(self, engine, entry, outputs, runs, last, started, entered, inputs_s):
         ticket = Ticket(self, entry, "native", "")
         ticket.outputs = list(outputs)
-        counters = self.counters
-        counters["calls"] += runs - 1
-        entry.calls += runs - 1
-        counters["native"] += runs
-        counters["native_calls"] += runs
-        entry.native_runs += runs
-        dispatched = counters["cut_dispatches"]
-        for cut, count in entry.cut_dispatches.items():
-            dispatched[cut] = dispatched.get(cut, 0) + count * runs
         try:
             if last is None:
                 last = engine.last_run()
         except Exception:  # noqa: BLE001 - times are a report, never a reason to fail a call
             last = None
+        self._count_native(entry, runs, last)
         now = time.perf_counter()
-        run_launches = 0
-        run_cbs = 0
         if last:
-            run_launches = int(last.get("launches", 0) or 0)
-            run_cbs = int(last.get("command_buffers", 0) or 0)
-            for name in ("encode_ns", "gpu_ns", "cpu_ns"):
-                counters[name] += int(last.get(name, 0) or 0)
-            counters["inputs_grown"] += int(last.get("grown", 0) or 0)
-            counters["inputs_grown_bytes"] += int(last.get("grown_bytes", 0) or 0)
             wall = int(last.get("wall_ns", 0) or 0)
             gpu = int(last.get("gpu_ns", 0) or 0)
             encode = int(last.get("encode_ns", 0) or 0)
@@ -3215,6 +3199,30 @@ class ReplaySite:
                 max(0, int((started - entered) * 1e9)), inputs_ns,
                 max(0, int((now - started) * 1e9) - wall - inputs_ns),
             )
+        self.counters["native_wall_s"] += now - started
+        ticket._started = entered
+        ticket._returned = now
+        return ticket
+
+    def _count_native(self, entry: _Entry, runs: int, last: dict | None) -> None:
+        counters = self.counters
+        counters["calls"] += runs - 1
+        entry.calls += runs - 1
+        counters["native"] += runs
+        counters["native_calls"] += runs
+        entry.native_runs += runs
+        dispatched = counters["cut_dispatches"]
+        for cut, count in entry.cut_dispatches.items():
+            dispatched[cut] = dispatched.get(cut, 0) + count * runs
+        run_launches = 0
+        run_cbs = 0
+        if last:
+            run_launches = int(last.get("launches", 0) or 0)
+            run_cbs = int(last.get("command_buffers", 0) or 0)
+            for name in ("encode_ns", "gpu_ns", "cpu_ns"):
+                counters[name] += int(last.get(name, 0) or 0)
+            counters["inputs_grown"] += int(last.get("grown", 0) or 0)
+            counters["inputs_grown_bytes"] += int(last.get("grown_bytes", 0) or 0)
         if run_launches <= 0 and (last is None or "launches" not in last) and entry.ir is not None:
             run_launches = max(0, int(entry.ir.launches()))
         if run_cbs <= 0 and run_launches > 0 and (last is None or "command_buffers" not in last):
@@ -3224,10 +3232,6 @@ class ReplaySite:
         counters["command_buffers"] += run_cbs
         if run_launches > 0 and entry.custom_launches > 0:
             counters["custom_launches"] += min(run_launches, int(entry.custom_launches) * runs)
-        counters["native_wall_s"] += now - started
-        ticket._started = entered
-        ticket._returned = now
-        return ticket
 
     def _close_native(self, ticket: Ticket) -> None:
         """The caller has installed a native round's outputs: close its times."""

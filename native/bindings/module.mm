@@ -862,7 +862,7 @@ std::string os_version() {
       std::to_string(v.patchVersion);
 }
 
-nb::dict stats_dict(const RunStats& stats) {
+nb::dict stats_dict(const RunStats& stats, bool site_only = false) {
   nb::dict out;
   out["launches"] = stats.launches;
   out["command_buffers"] = stats.command_buffers;
@@ -870,6 +870,9 @@ nb::dict stats_dict(const RunStats& stats) {
   out["gpu_ns"] = stats.gpu_ns;
   out["wall_ns"] = stats.wall_ns;
   out["cpu_ns"] = stats.cpu_ns;
+  out["grown"] = stats.grown;
+  out["grown_bytes"] = stats.grown_bytes;
+  if (site_only) return out;
   out["wait_ns"] = stats.wait_ns;
   out["prepare_ns"] = stats.prepare_ns;
   out["outputs_ns"] = stats.outputs_ns;
@@ -880,8 +883,6 @@ nb::dict stats_dict(const RunStats& stats) {
   out["binds_skipped"] = stats.binds_skipped;
   out["passes"] = stats.passes;
   out["barriers"] = stats.barriers;
-  out["grown"] = stats.grown;
-  out["grown_bytes"] = stats.grown_bytes;
   out["mallocs_encode"] = stats.mallocs_encode;
   out["mallocs_total"] = stats.mallocs_total;
   return out;
@@ -1167,7 +1168,7 @@ nb::object batch_mtp_step(
   }
   auto& out = step.outputs;
   if (!step.reason.empty()) {
-    return nb::make_tuple(step.reason, step.drafted ? stats_dict(step.draft) : nb::dict(),
+    return nb::make_tuple(step.reason, step.drafted ? stats_dict(step.draft, true) : nb::dict(),
                           nb::dict(), step.bridge_ns, std::move(out));
   }
   auto move_leaf = [&](int i) { return nb::cast(std::move(out.at(i))); };
@@ -1185,7 +1186,7 @@ nb::object batch_mtp_step(
   auto delivered = batch_mtp::publish(nb::cast<nb::tuple>(publish[0]),
       nb::cast<nb::tuple>(publish[1]), target_cache, draft_cache, out[0], out[2], out[3],
       publish[2], nb::cast<nb::tuple>(publish[3]), stages, mask);
-  return nb::make_tuple("", stats_dict(step.draft), stats_dict(step.verify), step.bridge_ns,
+  return nb::make_tuple("", stats_dict(step.draft, true), stats_dict(step.verify, true), step.bridge_ns,
                         nb::make_tuple(move_leaf(1), move_leaf(2), delivered));
 }
 
