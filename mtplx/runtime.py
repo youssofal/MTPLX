@@ -154,7 +154,7 @@ def _apply_small_mac_ple_nocache_default(total_memory_bytes: int | None = None) 
     return enabled
 
 
-def _install_qwen4_moe_grouped_verify(runtime: Any) -> dict[str, Any] | None:
+def _install_qwen4_moe_grouped_verify(runtime: Any, *, proofs=None) -> dict[str, Any] | None:
     """Install ``moe_grouped_verify`` across all Qwen4 MoE layers without env gating.
 
     Runs by default across bare ``mtplx serve``, ``mtplx start``, and app
@@ -204,6 +204,7 @@ def _install_qwen4_moe_grouped_verify(runtime: Any) -> dict[str, Any] | None:
                 moe_layers_m,
                 rows=target_rows,
                 down_mode=down_mode,
+                **({"proofs": proofs} if proofs is not None else {}),
             )
             runtime.qwen4_moe_coalesced_report = coalesced_report
             bound = int(coalesced_report.get("bound") or 0)
@@ -215,6 +216,8 @@ def _install_qwen4_moe_grouped_verify(runtime: Any) -> dict[str, Any] | None:
                 if partial_rows
                 else ""
             )
+            if proofs is not None:
+                partial_suffix += f" lut4_checks={proofs.checks} lut4_hits={proofs.hits}"
             print(
                 "[mtplx] moe_grouped_verify installed: "
                 f"bound={bound}/{total} "
@@ -1639,7 +1642,14 @@ def load(
                 routed_glu_enabled=routed_glu_enabled,
             )
             logger.info("[qwen4-M4-stage3] %s", qwen4_m4_stage3_report)
-        _install_qwen4_moe_grouped_verify(runtime)
+        # A transformed trunk has no stable on-disk identity for its reference outputs.
+        lut4_proofs = None
+        quant = config.get("quantization") or {}
+        if not (proj_quant or proj_requant or mtp_adapter) and isinstance(quant, dict) and any(
+            isinstance(q, dict) and q.get("mode") == "lut4_lm" for q in quant.values()
+        ):
+            lut4_proofs = ProofCache.for_pack(path)
+        _install_qwen4_moe_grouped_verify(runtime, proofs=lut4_proofs)
         from .kernels.qwen4_qproduct import install_qwen4_qproduct, qwen4_qproduct_enabled
 
         if qwen4_qproduct_enabled():

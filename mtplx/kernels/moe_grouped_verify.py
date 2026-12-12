@@ -7587,11 +7587,41 @@ def _run_in_context(context: str, fn, *args):
             nn.QuantizedLinear.__call__ = prev_qlinear_call
 
 
+def _lut4_check(block, x, hyper, inject, proofs, key):
+    """Run every candidate. Reuse only a successful comparison of these exact bytes."""
+    from hashlib import sha256
+    from mtplx.engine.selftest import bits
+
+    reference = None
+    inputs = None
+
+    def check(lane, got):
+        nonlocal inputs
+
+        def compare():
+            nonlocal reference
+            if reference is None:
+                reference = _lut4_block_reference(block, x, hyper, inject)
+                mx.eval(reference)
+            error = _lut4_outputs_close(reference, got, x.dtype)
+            return (None, error) if error else (True, None)
+
+        if proofs is None or proofs.directory is None:
+            return compare()[1]
+        if inputs is None:
+            inputs = tuple(sha256(bits(a)).hexdigest() for a in (x, hyper, inject) if a is not None)
+        shape = (key, lane, inputs, got.shape, str(got.dtype), sha256(bits(got)).hexdigest())
+        return proofs.decide("moe_lut4", shape, compare)[1]
+
+    return check
+
+
 def install(
     layers,
     *,
     rows: tuple[int, ...] = (4,),
     down_mode: str = "auto",
+    proofs=None,
 ) -> dict[str, Any]:
     """Validate and self-check each layer's own packs, binding passing layers.
 
@@ -7654,8 +7684,9 @@ def install(
                     hyper, inject = None, None
                 try:
                     if packing.has_lut4:
-                        want = _lut4_block_reference(block, x, hyper, inject)
-                        mx.eval(want)
+                        check = _lut4_check(
+                            block, x, hyper, inject, proofs, (index, m, packing, geom, down_mode)
+                        )
                     else:
                         want = _run_in_context(
                             launch_cuts.COMPILED,
@@ -7676,7 +7707,7 @@ def install(
                         x, hyper, inject,
                     )
                     if packing.has_lut4:
-                        tol_err = _lut4_outputs_close(want, got, dtype)
+                        tol_err = check("grouped", got)
                         if tol_err is not None:
                             row_failures[m] = f"lut4_lm mismatch at M={m} ({down_mode}): {tol_err}"
                             continue
@@ -7719,7 +7750,10 @@ def install(
                                 ),
                                 x, hyper, inject,
                             )
-                            snax_err = _lut4_outputs_close(want, got_snax, dtype)
+                            snax_err = (
+                                check("staged_nax", got_snax)
+                                if packing.has_lut4 else _lut4_outputs_close(want, got_snax, dtype)
+                            )
                             if snax_err is not None:
                                 snax_ok = False
                                 snax_fail_why = f"staged_nax mismatch at M={m}: {snax_err}"
