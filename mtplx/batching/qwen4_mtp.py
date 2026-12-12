@@ -123,10 +123,15 @@ class _Runner:
 
     def _site(self, stage):
         if stage not in self.sites:
-            self.sites[stage] = sites.site_for(
+            site = self.sites[stage] = sites.site_for(
                 self.lm, "_mtplx_batch_" + stage, "qwen4.batch." + stage,
                 weights=sites.module_weights, pin_operands=True, settle_copies=True,
             )
+            # A one-row survivor lazily builds the draft head's hyper-connection
+            # packs after the multi-row site's initial pin. Both tapes must see
+            # those weights as pinned from their first one-row recording.
+            head = weakref.ref(self.lm.mtp)
+            site.pin_before_each_recording(lambda: sites.module_weights(head()))
         return self.sites[stage]
 
     def _decline(self, slots, reason):
@@ -208,6 +213,11 @@ class _Runner:
         binding.carried = None
         if binding.image_tail and binding.in_image_block(lead):
             return self._decline(slots, "image_tail")
+        if carried is None and self.lm.model._ple_stage_idxs:
+            # AR retains strided views of [old, new]. Normalize just the two
+            # short PLE tails at handoff, leaving the replay safety fence on.
+            ple = target[self.lm.model._ple_stage_idxs[0]]
+            ple[2], ple[3] = mx.contiguous(ple[2]), mx.contiguous(ple[3])
         if end > binding.cap or d_end > binding.draft_cap:
             if not (_reserve(target, self.lm.model.layers, end)
                     and _reserve(draft, self.lm.mtp.layers, d_end)):
