@@ -701,3 +701,20 @@ def test_unknown_prompt_width_cannot_claim_a_one_row_replay():
         count("decode.w1")
         progress({"phase": "completed", "new_prefill_tokens": 513})
     assert steps == [(None, False), (1, True)]
+
+
+def test_cold_group_advances_between_long_prompt_reads():
+    rt, bank = _tiny(), _bank()
+    service = batch.InklingMTPBatchService(SimpleNamespace(runtime=rt), batch_wait_s=0, auto_schedule=False)
+    events, futures = [], []
+    for i in range(4):
+        ids = (i, *[j % 81 for j in range(512)])
+        futures.append(service.submit(batch.InklingBatchRequest(
+            str(i), ids, 14, SamplerConfig(temperature=0), stop_token_ids=frozenset(),
+            session_bank=bank, session_id=str(i), token_callback=lambda _, i=i: events.append(i),
+        )))
+    assert service.pump_once()
+    assert events.index(2) > events.index(0, 1)
+    assert 0 in events[events.index(2):events.index(3)]
+    assert all(f.result()["stats"]["active_batch_size"] == 4 for f in futures)
+    assert not service.snapshot()["admission_deferred"]

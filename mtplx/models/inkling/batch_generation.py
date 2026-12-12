@@ -3506,7 +3506,7 @@ class InklingMTPBatchService:
             with self._condition:
                 self._active_count = 0
 
-    def _requeue_front(self, jobs: list[_ServiceJob]) -> None:
+    def _requeue_front(self, jobs: list[_ServiceJob], *, memory: bool = True) -> None:
         if not jobs:
             return
         with self._condition:
@@ -3514,7 +3514,8 @@ class InklingMTPBatchService:
                 to_cancel = list(jobs)
             else:
                 self._pending = list(jobs) + self._pending
-                self._admission_deferred += len(jobs)
+                if memory:
+                    self._admission_deferred += len(jobs)
                 self._condition.notify_all()
                 return
         for job in to_cancel:
@@ -3619,7 +3620,16 @@ class InklingMTPBatchService:
 
             def build_slots(jobs: list[_ServiceJob]) -> list[tuple[_ServiceJob, _BatchSlot]]:
                 built: list[tuple[_ServiceJob, _BatchSlot]] = []
-                for job in jobs:
+                rows = 0
+                for index, job in enumerate(jobs):
+                    # Open a pair first. Once decoding, give every ready slot
+                    # a round between substantial reads. Count actual suffix
+                    # rows so short tool continuations can still join together.
+                    if rows >= 512 and len(active_pairs) + len(built) >= 2:
+                        self._requeue_front(jobs[index:], memory=False)
+                        for waiting in jobs[index:]:
+                            _release_owned(waiting)
+                        break
                     if job.request.cancel_requested() or job.future.cancelled():
                         _fail_job(job, self._cancel_exc(job.request))
                         continue
@@ -3657,6 +3667,7 @@ class InklingMTPBatchService:
                             _fail_job(job, exc_out)
                             continue
                         raise
+                    rows += slot.suffix_tokens
                     if (
                         slot.finished
                         or slot.cancelled
@@ -3716,12 +3727,14 @@ class InklingMTPBatchService:
             )
 
             owner = current_owner_scheduler()
+            first_round = True
             while active_pairs:
                 # A retired request's HTTP writer can arrive several rounds later.
                 _yield_inkling_owner(owner)
                 # Dynamically admit newly arriving requests up to decode_batch_max,
                 # pricing the padded batch merge delta before admitting each arrival.
-                room = self.decode_batch_max - len(active_pairs)
+                room = 0 if first_round else self.decode_batch_max - len(active_pairs)
+                first_round = False
                 if room > 0 and not (
                     self._pressure_abort_check is not None
                     and self._pressure_abort_check()
