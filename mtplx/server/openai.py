@@ -38484,11 +38484,21 @@ def _commit_prompt_prefix_for_request(
     *,
     prompt_ids: list[int],
     tools_active: bool,
+    keyed_dense_vision: bool = False,
 ) -> bool:
     if tools_active:
         return True
     if not prompt_ids:
         return False
+    if keyed_dense_vision and len(prompt_ids) < 512:
+        # A short image misses both the prefill and SSD floors. An immediate
+        # retry can preempt postcommit, so bank the immutable prompt and draft
+        # history before decode. Exact hits have no suffix to publish again.
+        from mtplx.backends.candidate_shapes import DENSE_4B_SHAPE
+
+        args = _runtime_text_args(state.runtime)
+        shape = (getattr(args, "hidden_size", None), getattr(args, "intermediate_size", None))
+        return shape == DENSE_4B_SHAPE
     tier = getattr(state, "session_bank_cold_tier", None)
     if tier is not None and bool(getattr(tier, "enabled", False)):
         min_prefix_tokens = int(getattr(tier, "min_prefix_tokens", 512) or 512)
@@ -58174,6 +58184,12 @@ def create_app(state: ServerState) -> FastAPI:
             state,
             prompt_ids=prompt_ids,
             tools_active=tools_active,
+            keyed_dense_vision=(
+                vision_cache_keying
+                and session_bank_for_generation is not None
+                and request_generation_mode == "mtp"
+                and getattr(vision_splice, "dense_mrope", None) is not None
+            ),
         )
         if read_only_force_answer_contract_active:
             # The forced-answer contract is a transient generation aid. OpenCode

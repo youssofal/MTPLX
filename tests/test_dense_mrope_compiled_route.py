@@ -539,6 +539,45 @@ def test_dense_kill_switch_does_not_change_other_family_admission(monkeypatch):
     assert admit(splice, PROMPT, dense_model=True)["refusal"] == "vision_dense_kill_switch"
 
 
+def test_short_dense_4b_image_retries_restore_only_matching_pixels(rig, monkeypatch):
+    from mtplx.backends.candidate_shapes import DENSE_4B_SHAPE
+    from mtplx.server.openai import _commit_prompt_prefix_for_request
+
+    monkeypatch.setenv("MTPLX_COMPILED_VERIFY", "1")
+    width, inner = DENSE_4B_SHAPE
+    args = SimpleNamespace(hidden_size=width, intermediate_size=inner)
+    state = SimpleNamespace(
+        runtime=SimpleNamespace(text_args=lambda: args),
+        session_bank_cold_tier=SimpleNamespace(enabled=True, min_prefix_tokens=512),
+    )
+    prompt = [5, 6, 7, 4] + [PAD] * 64 + list(range(8, 43))
+    grids = ((1, 16, 16),)
+    images = {key: mx.random.normal((64, 64)) * 0.05 for key in (1, 2)}
+    bank = SessionBank()
+    assert not _commit_prompt_prefix_for_request(state, prompt_ids=prompt, tools_active=False)
+    publish = _commit_prompt_prefix_for_request(
+        state, prompt_ids=prompt, tools_active=False, keyed_dense_vision=True
+    )
+    answers = {}
+    for key, cached in ((1, 0), (1, 103), (2, 0), (2, 103), (1, 103)):
+        splice = VisionSplice(
+            image_pad_token_id=PAD, embeddings=images[key], image_digests=(key,),
+            pad_counts=(64,), image_grids=grids, dense_mrope=_state_for(prompt, grids),
+        )
+        out = _generate(
+            rig, prompt, splice=splice, sampler=NATIVE, draft_sampler=NATIVE, seed=42,
+            session_bank=bank, session_id="vision", session_restore_mode="reference",
+            commit_prompt_state_to_bank=publish,
+        )
+        _assert_on_the_delta_trace(out, -56)
+        assert out.stats.cached_tokens == cached
+        answers.setdefault(key, out.tokens)
+        assert out.tokens and out.tokens == answers[key]
+        assert len(bank) == len(answers) and bank.lease_entries == 0
+        if cached:
+            assert not out.stats.session_prompt_prefix_bank_commit
+
+
 def test_the_session_bank_restores_an_image_turn_the_compiled_route_banked(rig, monkeypatch):
     monkeypatch.setenv("MTPLX_COMPILED_VERIFY", "1")
     bank = SessionBank()
