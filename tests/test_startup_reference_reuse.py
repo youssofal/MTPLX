@@ -48,3 +48,9 @@ def test_lut4_reference_reuse_requires_identical_live_outputs(monkeypatch, tmp_p
         assert trial()("grouped", -x) is not None
         assert trial()("grouped", -x) is not None
         assert len(calls) == 4
+
+        with monkeypatch.context() as probe:
+            probe.setattr(grouped, "_lut4_block_reference", lambda *_: x * float("nan"))
+            assert trial()("grouped", x * 2) is not None
+        assert trial()("grouped", x * 2) is not None
+        assert len(calls) == 5

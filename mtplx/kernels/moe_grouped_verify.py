@@ -7518,7 +7518,8 @@ def _lut4_outputs_close(want: mx.array, got: mx.array, dtype: Any) -> Optional[s
     rel = dn / wn
     min_cos = 0.9995 if dtype == mx.bfloat16 else 0.9999
     max_rel = 0.03 if dtype == mx.bfloat16 else 0.01
-    if cos < min_cos or rel > max_rel:
+    # NaN from the reference or the reduction must never become a cached pass.
+    if not (cos >= min_cos and rel <= max_rel):
         return f"cos={cos:.6f} (min {min_cos}), rel_l2={rel:.5f} (max {max_rel})"
     return None
 
