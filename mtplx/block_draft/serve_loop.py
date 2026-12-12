@@ -8654,9 +8654,12 @@ def generate_block_draft(
     prompt_taps = None
 
     if len(tokens) < max_tokens and not stopped:
+        from ..batching.v3_scheduler import current_round_context
+
         assert ring is not None
         anchor = int(first_token)
         overlap_submit_on = _env_flag(_OVERLAP_SUBMIT_ENV, default=True)
+        owner_pending = getattr(current_round_context(), "owner_work_pending", None)
         pending_post: Callable[[], None] | None = None
         cb_error: list[BaseException] = []
 
@@ -9265,6 +9268,7 @@ def generate_block_draft(
                         and has_next_round
                         and not guard_steering_now
                         and _delay_ms <= 0.0
+                        and not (owner_pending and owner_pending())
                     ):
                         _r_num = rounds
                         _vw = verify_width
@@ -10019,17 +10023,6 @@ def generate_block_draft(
                             if (pacing_delay_fn is not None and need_next_round)
                             else 0.0
                         )
-                        if token_callback is not None and emitted_chunk:
-                            if (
-                                overlap_submit_on
-                                and need_next_round
-                                and not guard_steering_now
-                                and _nf_delay_ms <= 0.0
-                            ):
-                                _nf_chunk = emitted_chunk
-                                pending_post = lambda _c=_nf_chunk: token_callback(_c)
-                            else:
-                                token_callback(emitted_chunk)
                         if tree_active and added > 0:
                             history_tail.extend(int(t) for t in produced[:added])
                             if len(history_tail) > 16384:
@@ -10066,11 +10059,17 @@ def generate_block_draft(
                             )
 
                         commit_keep = added if (0 < added < keep) else keep
-                        can_defer_commit = bool(
+                        # A callback may hand the owner to a waiting stream.
+                        # Finish rebinding and committing before that handoff.
+                        defer_post = (
                             overlap_submit_on
                             and need_next_round
                             and not guard_steering_now
                             and _nf_delay_ms <= 0.0
+                            and not (owner_pending and owner_pending())
+                        )
+                        can_defer_commit = bool(
+                            defer_post
                             and is_real_drafter
                             and is_real_adapter
                             and not tree_active
@@ -10112,6 +10111,11 @@ def generate_block_draft(
                             dt_com = time.perf_counter() - t2
                             commit_s += dt_com
                             progress_heartbeat.tick()
+                        if token_callback is not None and emitted_chunk:
+                            if defer_post:
+                                pending_post = lambda _c=emitted_chunk: token_callback(_c)
+                            else:
+                                token_callback(emitted_chunk)
                         # Do not train the neural depth or latency priors on prompt matches.
                         if depth_ctrl is not None and not used_root_lookup:
                             depth_ctrl.observe(

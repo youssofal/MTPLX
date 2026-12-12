@@ -430,6 +430,14 @@ def test_fused_submit_overlap_preserves_bit_exact_tokens_and_rng(
     assert len(emits_in_r1) == 1
     # Without overlap, submit:1 is immediately followed by collect:1.
     assert order_off[order_off.index("submit:1") + 1] == "collect:1"
+    # With a waiting peer, the emit must precede submit without changing draws.
+    from mtplx.batching.v3_scheduler import RoundContext, round_context_scope
+
+    ctx = RoundContext(0, 0, "solo", "prefill", 4, 0, 4, owner_work_pending=lambda: True)
+    with round_context_scope(ctx):
+        tokens, streamed, order, draws = _run("1")
+    assert tokens == streamed == toks_off and draws == rng_off
+    assert order == order_off
 
 
 def test_overlap_callback_exception_collects_gpu_before_raising(
@@ -564,9 +572,14 @@ def test_verify_site_uses_round_split_and_sidecar_guard_honors_gpu_table(
     assert sl._needs_qwen4_sidecar_aux(model_gpu) is False
 
 
+@pytest.mark.parametrize("waiting", [False, True])
 def test_unfused_ssd_verify_overlaps_token_callback_in_order(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, waiting: bool,
 ) -> None:
+    from mtplx.batching import v3_scheduler
+
+    ctx = v3_scheduler.RoundContext(0, 0, "solo", "prefill", 4, 0, 4, owner_work_pending=lambda: waiting)
+    monkeypatch.setattr(v3_scheduler, "current_round_context", lambda: ctx)
     spec = _make_spec(block_size=4, vocab_size=32, hidden_size=8, window=64)
     monkeypatch.setenv("MTPLX_BLOCK_DRAFT_WIDTH", "4")
     monkeypatch.setenv("MTPLX_BLOCK_DRAFT_SUBMIT_OVERLAP", "1")
@@ -633,6 +646,7 @@ def test_unfused_ssd_verify_overlaps_token_callback_in_order(
 
         def commit(self, keep: int, *, committed_tokens: int) -> None:
             self.length += int(keep)
+            events.append("commit")
 
         def flush_deferred_gdn(self) -> bool:
             return False
@@ -651,7 +665,11 @@ def test_unfused_ssd_verify_overlaps_token_callback_in_order(
     assert streamed == res.tokens
     s1 = events.index("v_submit:1")
     c1 = events.index("v_collect:1")
-    assert any(e.startswith("emit:") for e in events[s1 + 1 : c1])
+    if waiting:
+        assert events[s1 - 2] == "commit" and events[s1 - 1].startswith("emit:")
+        assert c1 == s1 + 1
+    else:
+        assert any(e.startswith("emit:") for e in events[s1 + 1 : c1])
 
 
 # ---------------------------------------------------------------------------

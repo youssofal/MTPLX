@@ -461,6 +461,7 @@ class RoundContext:
     cb_work_cap: int = 0
     slot_input: RoundSlotInput | None = None
     peer_prefill_limit: Callable[[], int] | None = field(default=None, compare=False, repr=False)
+    owner_work_pending: Callable[[], bool] | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "compute_mode", parse_compute_mode(self.compute_mode))
@@ -3428,6 +3429,14 @@ class V3ServerSchedulerAdapter:
         """Wake the owner pump after external budget release or prefix completion."""
         if self.scheduler.has_pending_work():
             self._maybe_schedule_owner_pump()
+
+    def owner_work_pending(self) -> bool:
+        """Lock-free hint for token delivery. The owner rechecks at the boundary."""
+        s = self.scheduler
+        return bool(
+            s._active or s._waiting or s._prefix_waiting or s._postcommit or s._pending_slot_releases
+            or (self.model_scheduler is not None and self.model_scheduler.has_higher_priority_pending())
+        )
 
     def pump_step(self) -> bool:
         return self.scheduler.step()

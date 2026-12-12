@@ -526,11 +526,17 @@ def test_server_dispatch_wires_x_mtplx_priority_header_and_preemption_guard():
         scheduler.shutdown(wait=True, cancel_futures=True)
 
 
-def test_serial_boundaries_run_one_ready_commit_even_after_v3_drains():
+def test_serial_boundaries_run_one_ready_commit_even_after_v3_drains(monkeypatch):
+    from mtplx.engine import runtime
+
     scheduler = _scheduler("test-v3-final")
+    pending = True
     state = SimpleNamespace(
         model_scheduler=scheduler, lock=threading.Lock(),
-        v3_scheduler=SimpleNamespace(scheduler=SimpleNamespace(has_pending_work=lambda: False)),
+        v3_scheduler=SimpleNamespace(
+            scheduler=SimpleNamespace(has_pending_work=lambda: pending, hooks=object()),
+            pump_step=lambda: events.append("pumped") or True,
+        ),
     )
     events = []
     jobs = []
@@ -545,6 +551,7 @@ def test_serial_boundaries_run_one_ready_commit_even_after_v3_drains():
             state.lock.release()
 
     def owner():
+        nonlocal pending
         with state.lock, oa._owner_preemption_guard(state):
             for name in ("cancelled", "failed", "second"):
                 jobs.append(oa._submit_foreground_model_work(
@@ -553,6 +560,18 @@ def test_serial_boundaries_run_one_ready_commit_even_after_v3_drains():
                 ))
             assert jobs[0].cancel()
             jobs.append(scheduler.submit_foreground(commit, "generation", batch_key="chat.stream", priority=1))
+            # A late join can race the decision to overlap the previous emit.
+            engine = SimpleNamespace(
+                _native=SimpleNamespace(submit=True), submit=lambda *a, **kw: "",
+                wait=lambda **kw: ([], ""), in_flight=lambda: True,
+            )
+            monkeypatch.setattr(runtime, "_ENGINE", engine)
+            runtime.Engine.run_patient(
+                engine, None, [], then_prepare=lambda: oa._maybe_yield_serial_to_v3_step(state),
+            )
+            assert state.lock.locked() and not events
+            engine.in_flight = lambda: False
+            pending = False
             oa._maybe_yield_serial_to_v3_step(state)
             assert state.lock.locked() and events == ["failed"]
             oa._maybe_yield_serial_to_v3_step(state)

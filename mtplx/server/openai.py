@@ -34502,6 +34502,16 @@ def _maybe_yield_serial_to_v3_step(
         getattr(_SERIAL_V3_YIELD_TLS, "in_v3_hook", 0) or 0
     ) > 0:
         return 0
+    pending = getattr(adapter, "owner_work_pending", None)
+    if pending is not None and not pending():
+        return 0
+    # A peer can arrive after we deferred a token callback to submit.
+    # Never suspend the owner lock or start a second replay before collect.
+    from mtplx.engine import runtime as engine_runtime
+
+    engine = engine_runtime._ENGINE
+    if engine is not None and engine.in_flight():
+        return 0
     # The final V3 slot can already be gone here. Its writer still needs
     # the owner to publish the frontier before the next tool result arrives.
     owner_sched = getattr(state, "model_scheduler", None)
@@ -34516,18 +34526,6 @@ def _maybe_yield_serial_to_v3_step(
         return 0
     has_pending = getattr(scheduler, "has_pending_work", None)
     if not callable(has_pending):
-        return 0
-    # Fast path without acquiring scheduler lock when all queues are empty.
-    if (
-        hasattr(scheduler, "_waiting")
-        and hasattr(scheduler, "_active")
-        and hasattr(scheduler, "_prefix_waiting")
-        and hasattr(scheduler, "_postcommit")
-        and not scheduler._waiting
-        and not scheduler._active
-        and not scheduler._prefix_waiting
-        and not scheduler._postcommit
-    ):
         return 0
     if not has_pending():
         return 0
@@ -48506,6 +48504,9 @@ def _run_generation_steps(
                 peer_prefill_limit=getattr(
                     getattr(getattr(state, "v3_scheduler", None), "scheduler", None),
                     "peer_prefill_limit", None,
+                ),
+                owner_work_pending=getattr(
+                    getattr(state, "v3_scheduler", None), "owner_work_pending", None,
                 ),
             )
             _energy_start_source, _energy_start_j = detect_energy_telemetry()
