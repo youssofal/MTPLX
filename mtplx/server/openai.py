@@ -56664,6 +56664,22 @@ def create_app(state: ServerState) -> FastAPI:
             payload["models"] = codex_models
         return payload
 
+    @app.get("/api/v1/models")
+    def list_loaded_models(request: Request) -> dict[str, Any]:
+        """Expose the active chat model to clients that probe image support here."""
+        models = []
+        for entry in list_models(request, capability="chat")["data"]:
+            instance = {"id": entry["id"], "config": {"context_length": entry["context_length"]}}
+            models.append({
+                "type": "llm",
+                "key": entry["id"],
+                "display_name": entry["display_name"],
+                "max_context_length": entry["max_context_length"],
+                "loaded_instances": [instance],
+                "capabilities": {"vision": entry["supports_vision"]},
+            })
+        return {"models": models}
+
     @app.post("/v1/embeddings")
     async def embeddings(request: EmbeddingsRequest) -> Response:
         retrieval = getattr(state, "retrieval", None)

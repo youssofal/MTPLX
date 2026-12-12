@@ -3125,6 +3125,27 @@ def test_startup_browser_urls_use_auth_bootstrap_when_api_key_is_required():
     assert "next=%2Fdashboard%2F" in dashboard_url
 
 
+def test_loaded_model_discovery_tracks_chat_vision_and_auth():
+    state = _fake_state(api_key="test-key")
+    client = TestClient(create_app(state))
+    url = "/api/v1/models"
+    assert client.get(url).status_code == 401
+    client.headers["Authorization"] = "Bearer test-key"
+    assert client.get(url, headers={"Origin": "https://foreign.invalid"}).status_code == 403
+    for vision in (False, True):
+        state._vision_spec_cache = object() if vision else None
+        [model] = client.get(url).json()["models"]
+        [chat] = client.get("/v1/models").json()["data"]
+        assert model["type"] == "llm"
+        assert model["key"] == chat["id"]
+        assert model["capabilities"]["vision"] is chat["supports_vision"] is vision
+        [instance] = model["loaded_instances"]
+        assert instance["id"] == chat["id"]
+        assert instance["config"]["context_length"] == state.context_window
+    state.chat_enabled = False
+    assert client.get(url).json() == {"models": []}
+
+
 def test_openai_server_auth_and_rate_limit_fake_state():
     client = TestClient(create_app(_fake_state(api_key="test-key", rate_limit=1)))
 
