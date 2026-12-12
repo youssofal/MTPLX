@@ -7725,6 +7725,81 @@ def _choose_adaptive_round_width(
     return 4 if gain < ratio * (1.0 - h) else 8
 
 
+@dataclass
+class _PromptCopy:
+    """Request-private lookup over the original prompt, including a restored prefix."""
+
+    factory: Any
+    limit: int
+    support: int
+    shadow: bool
+    index: Any = None
+    probes: int = 0
+    hits: int = 0
+    rounds: int = 0
+    drafted: int = 0
+    accepted: int = 0
+    full: int = 0
+    native_verify: int = 0
+    compiled_observe: int = 0
+
+    def propose(self, prompt, tokens, width):
+        if len(tokens) < 10 or width not in (4, 8):
+            return None
+        if self.index is None:
+            self.index = self.factory(tuple(prompt))
+        self.probes += 1
+        block = self.index.block(tokens, width, self.limit, self.support)
+        self.hits += int(block is not None)
+        return None if self.shadow else block
+
+    def record(self, width, accepted, emitted, route):
+        # Do not credit a stop token, discarded suffix, correction or bonus.
+        retained = min(accepted, emitted)
+        self.rounds += 1
+        self.drafted += width - 1
+        self.accepted += retained
+        self.full += int(retained == width - 1)
+        self.native_verify += int(route == "native")
+
+    def stats(self):
+        return {
+            "context_copy_active": not self.shadow,
+            "context_copy_probes": self.probes,
+            "context_copy_rounds": self.rounds,
+            "context_copy_drafted_tokens": self.drafted,
+            "context_copy_accepted_tokens": self.accepted,
+            "context_copy_accepted_blocks": self.full,
+            "context_copy_verify_rows": {
+                "prompt_matches": self.hits,
+                "shadow": int(self.shadow),
+                "native_verify_rounds": self.native_verify,
+                "compiled_ring_observations": self.compiled_observe,
+            },
+        }
+
+
+def _linear_prompt_copy(rt, adapter, support):
+    from ..context_copy import context_copy_batched_enabled, context_copy_enabled
+    from ..generation import _default_lossless_block_drafter_family
+
+    if not _default_lossless_block_drafter_family(rt):
+        return None, "model"
+    if not context_copy_enabled() or not context_copy_batched_enabled():
+        return None, "disabled"
+    # The Qwen4 control/media range starts at EOS. Do not cross a boundary.
+    limit = int(getattr(adapter.text_model.args, "eos_id", 0) or 0)
+    if not limit or limit < support:
+        return None, "token_range"
+    native = _engine_runtime.native_module() if _engine_runtime.enabled() else None
+    factory = getattr(native, "BatchMtpPromptIndex", None)
+    if factory is None or not hasattr(factory, "block"):
+        logging.getLogger(__name__).warning("Qwen4 copy lookup unavailable in the loaded native build")
+        return None, "native_index_unavailable"
+    shadow = os.getenv("MTPLX_CONTEXT_COPY_BATCHED", "").lower() == "shadow"
+    return _PromptCopy(factory, limit, support, shadow), None
+
+
 def generate_block_draft(
     rt: Any,
     prompt_ids: Sequence[int],
@@ -8285,6 +8360,8 @@ def generate_block_draft(
     tree_lookup_hits = 0
     tree_lookup_accepted = 0
     tree_skipped_propose_rounds = 0
+    prompt_copy = None
+    copy_disabled = "tree" if tree_active else "proposal_route"
     tree_last_retained_mask_u32: int | None = None
     history_tail: list[int] = (
         [int(t) for t in prompt_ids[-8192:]] + [int(first_token)]
@@ -8639,6 +8716,7 @@ def generate_block_draft(
         _demote_on_cb_exc = False
         try:
             if can_fused_round:
+                copy_disabled = "fused_round"
                 block_size = int(spec.block_size)
                 tap_dim = len(spec.tap_layers) * int(adapter.hidden_size)
                 tap_dtype = ring.dtype
@@ -9272,6 +9350,15 @@ def generate_block_draft(
                     )
                 )
                 nf_sampler_params_arr: mx.array | None = None
+                if (
+                    can_gpu_chain_propose
+                    and adapter.is_widened
+                    and adapter._can_compile_verify
+                    and exactness != "smode_extreme"
+                ):
+                    prompt_copy, copy_disabled = _linear_prompt_copy(
+                        rt, adapter, int(resolved_cand_width or 0)
+                    )
                 if can_gpu_chain_propose and not draft_sampler.greedy:
                     _nf_nuc = 1.0 if (spec.head is not ProposalHead.PAIRWISE) else 0.0
                     nf_sampler_params_arr = mx.array(
@@ -9450,12 +9537,41 @@ def generate_block_draft(
 
                         round_tree: DraftTree | None = None
                         tree_parent_q: dict[int, SparseDistribution] | None = None
-                        used_root_lookup = False
                         gpu_block_ids_mx: mx.array | None = None
                         gpu_cand_ids_mx: mx.array | None = None
                         gpu_q_probs_mx: mx.array | None = None
                         u_acc_round: mx.array | None = None
                         u_smp_round: mx.array | None = None
+                        copied = (
+                            prompt_copy.propose(prompt_ids, tokens, verify_width)
+                            if prompt_copy is not None and not is_depth_probe
+                            else None
+                        )
+                        used_root_lookup = copied is not None
+                        if copied is not None:
+                            # Commit before starting any SSD work. A skipped
+                            # observe+propose still owes the previous kept taps.
+                            _flush_pending_commit()
+                            if pending_obs is not None:
+                                p_taps, p_pos, p_keep = pending_obs
+                                pending_obs = None
+                                before = drafter_rt.observe_compiled
+                                drafter_rt.observe(ring, p_taps[:p_keep], position=p_pos, sync=False)
+                                prompt_copy.compiled_observe += drafter_rt.observe_compiled - before
+                            active_drafts, gpu_block_ids_mx, gpu_cand_ids_mx, gpu_q_probs_mx = copied
+                            active_q_rows = []
+                            extra_draft_tok_nf = None
+                            if not draft_sampler.greedy:
+                                # Keep the seeded draw positions. Never inspect
+                                # a draft or acceptance draw to choose a source.
+                                if nf_prefetched_rng is not None and nf_prefetched_rng[:3] == (
+                                    propose_width, verify_width, True
+                                ):
+                                    u_acc_round, u_smp_round = nf_prefetched_rng[4:]
+                                else:
+                                    rng.random(propose_width - 1)
+                                nf_prefetched_rng = None
+                            progress_heartbeat.tick()
                         if tree_active:
                             assert tree_budget_eff is not None and tree_max_depth is not None
                             max_tree_drafts = min(tree_budget_eff - 1, tree_max_depth)
@@ -9926,7 +10042,9 @@ def generate_block_draft(
                             bonus_tokens += 1
                         else:
                             correction_tokens += 1
-                        if rounds == 1 and verify_width == int(spec.block_size):
+                        if copied is not None:
+                            prompt_copy.record(verify_width, acc_int, len(emitted_chunk), step.route)
+                        elif rounds == 1 and verify_width == int(spec.block_size):
                             acc0 = acc_int
                             if acc0 >= 5:
                                 accept_s_ema, accept_f_ema = 6.5, 0.8
@@ -9942,13 +10060,10 @@ def generate_block_draft(
                             accept_s_ema, accept_f_ema, p_hat = _update_censored_accept_ema(
                                 accept_s_ema, accept_f_ema, acc_int, verify_width
                             )
-                        if verify_width == 4:
-                            if acc_int >= 3:
-                                consec_full_short += 1
-                            else:
-                                consec_full_short = 0
-                        else:
-                            consec_full_short = 0
+                        if copied is None:
+                            consec_full_short = (
+                                consec_full_short + 1 if verify_width == 4 and acc_int >= 3 else 0
+                            )
 
                         commit_keep = added if (0 < added < keep) else keep
                         can_defer_commit = bool(
@@ -9997,6 +10112,7 @@ def generate_block_draft(
                             dt_com = time.perf_counter() - t2
                             commit_s += dt_com
                             progress_heartbeat.tick()
+                        # Do not train the neural depth or latency priors on prompt matches.
                         if depth_ctrl is not None and not used_root_lookup:
                             depth_ctrl.observe(
                                 verify_width=verify_width,
@@ -10293,6 +10409,9 @@ def generate_block_draft(
                 t_last_mask=tree_last_retained_mask_u32,
             ),
             "deferred_gdn_rounds": int(adapter.deferred_gdn_rounds),
+            "prompt_copy": prompt_copy.stats() if prompt_copy is not None else {
+                "context_copy_disabled_reason": copy_disabled,
+            },
             "fused_round_rounds": int(adapter.fused_round_rounds),
             "fused_round_native_rounds": int(adapter.fused_round_native_rounds),
             "verify_width_counts": dict(width_counts),

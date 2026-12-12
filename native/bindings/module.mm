@@ -1310,7 +1310,9 @@ NB_MODULE(_engine, m) {
   m.def("batch_mtp_feed", &batch_mtp::feed);
   m.def("batch_mtp_install", &batch_mtp::install);
   m.def("batch_mtp_publish", &batch_mtp::publish);
-  nb::class_<batch_mtp::PromptIndex>(m, "BatchMtpPromptIndex");
+  nb::class_<batch_mtp::PromptIndex>(m, "BatchMtpPromptIndex")
+      .def(nb::init<nb::tuple>())
+      .def("block", &batch_mtp::PromptIndex::block);
   m.def("batch_mtp_copy", &batch_mtp::copy_proposals);
   m.def("batch_mtp_gather", [](PyPleSsdTable& table, const mx::array& ids,
                                 const mx::array& prev, const std::vector<int64_t>& mult,

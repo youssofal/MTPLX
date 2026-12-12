@@ -36,11 +36,13 @@ struct PromptIndex {
     return (hash ^ (hash >> 32)) & (latest.size() - 1);
   }
 
-  bool find(nb::list history, int pending, int depth, int limit, int32_t* row) const {
+  bool find(nb::list history, int pending, int depth, int limit, int32_t* row,
+            int trailing = 0) const {
     std::array<int, span> suffix;
     uint64_t hash = 0;
     for (int j = 0; j < span; ++j) {
-      int t = j + 1 == span ? pending : nb::cast<int>(history[history.size() - (span - 1) + j]);
+      int t = j + 1 == span ? pending :
+          nb::cast<int>(history[history.size() - trailing - (span - 1) + j]);
       if (t < 0 || t >= limit) return false;
       suffix[j] = t;
       hash = hash * base + t;
@@ -59,6 +61,30 @@ struct PromptIndex {
       if (j > depth) return true;
     }
     return false;
+  }
+
+  // Solo DFlash2 keeps the anchor in tokens. Preserve the neural support's
+  // width and layout so a hit can reuse the very same sealed verifier.
+  nb::object block(nb::list tokens, int width, int limit, int support) const {
+    if ((width != 4 && width != 8) || support < 0 || support > 64 || limit < support)
+      throw nb::value_error("Invalid block copy shape");
+    if (tokens.size() < span) return nb::none();
+    int32_t ids[8];
+    int depth = width - 1, anchor = nb::cast<int>(tokens[tokens.size() - 1]);
+    if (!find(tokens, anchor, depth, limit, ids, 1)) return nb::none();
+    nb::list drafts;
+    for (int i = 1; i <= depth; ++i) drafts.append(ids[i]);
+    mx::array input(ids, {1, width}, mx::int32);
+    if (!support) return nb::make_tuple(drafts, input, nb::none(), nb::none());
+    int32_t cand[7 * 64];
+    float mass[7 * 64] = {};
+    for (int i = 0; i < depth; ++i) {
+      mass[i * support] = 1;
+      for (int j = 0; j < support; ++j)
+        cand[i * support + j] = (ids[i + 1] + j) % limit;
+    }
+    return nb::make_tuple(drafts, input, mx::array(cand, {depth, support}, mx::int32),
+                          mx::array(mass, {depth, support}, mx::float32));
   }
 };
 

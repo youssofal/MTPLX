@@ -16052,6 +16052,9 @@ def _maybe_generate_block_draft(
     _bd_draft_compiled = int(bd.compiled_propose_rounds)
     _bd_draft_eager = int(bd.eager_propose_rounds)
     _bd_draft_total = _bd_draft_native + _bd_draft_compiled + _bd_draft_eager
+    _bd_copy = _bd_extra.get("prompt_copy") or {}
+    _copy_rows = _bd_copy.get("context_copy_verify_rows") or {}
+    _copy_native = int(_copy_rows.get("native_verify_rounds") or 0)
     _bd_verify_native = int(bd.native_verify_rounds)
     _bd_verify_compiled = int(bd.compiled_verify_rounds)
     _bd_verify_eager = int(bd.eager_verify_rounds)
@@ -16105,7 +16108,7 @@ def _maybe_generate_block_draft(
         max(_bd_declines, key=lambda k: _bd_declines[k]) if _bd_declines else None
     )
     _bd_native_rounds = (
-        int(min(_bd_draft_native, _bd_verify_native))
+        int(min(_bd_draft_native + _copy_native, _bd_verify_native))
         if _bd_draft_total > 0 and _bd_verify_total > 0
         else int(_bd_verify_native)
     )
@@ -16160,6 +16163,7 @@ def _maybe_generate_block_draft(
         ssd_restore_s=float(ssd_restore_s),
         ssd_suffix_tokens=int(new_prefill_tokens) if ssd_cache_hit else 0,
         verify_calls=int(bd.rounds),
+        **_bd_copy,
         accepted_drafts=int(bd.accepted_drafts),
         drafted_tokens=int(_bd_spec_counts["drafted_tokens"]),
         rejected_drafts=int(_bd_spec_counts["rejected_drafts"]),
@@ -16174,9 +16178,7 @@ def _maybe_generate_block_draft(
         requested_speculation_mode=resolved_spec,
         executed_speculation_mode="block-drafter",
         total_rounds=int(_bd_verify_total),
-        native_rounds=int(min(_bd_draft_native, _bd_verify_native))
-        if _bd_draft_total > 0 and _bd_verify_total > 0
-        else int(_bd_verify_native),
+        native_rounds=_bd_native_rounds,
         native_round_pct=_bd_overall_pct,
         prefill_native_steps=_bd_pf_native,
         prefill_total_steps=_bd_pf_total,
