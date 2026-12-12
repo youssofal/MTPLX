@@ -36316,9 +36316,11 @@ class _Qwen4BatchedExecutionDriver:
             from mtplx.models.qwen4_exp import qsa_rows_target
 
             rows_scope = qsa_rows_target(((slot.prompt_len + 255) // 256) * 256)
-        with attention_phase("prefill"), (vision.scope() if vision is not None else nullcontext()):
+        with attention_phase("prefill"):
             embedded = vision.embeddings(self.lm.model.embed_tokens, x, chunk) if vision is not None else None
-            with rows_scope:
+            # Only the trunk uses image coordinates. Draft history and decode
+            # share the draft head's cache-relative positions.
+            with rows_scope, (vision.scope() if vision is not None else nullcontext()):
                 if embedded is None:
                     logits = self.model(x, cache=cache)
                 else:
@@ -36364,7 +36366,7 @@ class _Qwen4BatchedExecutionDriver:
                             self._tag_mtp_position_base(mtp_cache, cur_base)
                         tok_emb = (
                             self.lm.model.embed_tokens(tok_seq)
-                            if embedded is None else embedded[:, tok_abs_start - start:, :]
+                            if embedded is None else embedded[:, -tok_seq.shape[1]:, :]
                         )
                         self.lm.mtp.fuse_and_run_history(w_seq, tok_emb, mtp_cache)
                     slot_state.extra["_prefill_prev_widened"] = mx.contiguous(

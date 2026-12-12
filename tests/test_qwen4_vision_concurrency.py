@@ -48,7 +48,8 @@ def test_late_image_joins_an_active_solo_and_solo_recovers(monkeypatch):
     assert not gate.enter_if_concurrent(state, adapter, kwargs)
 
 
-def test_interleaved_vision_prefill_uses_private_rows_in_trunk_and_shifted_history():
+@pytest.mark.parametrize("window", [0, 3])
+def test_interleaved_vision_prefill_uses_private_rows_in_trunk_and_shifted_history(window):
     seen = {}
 
     class Probe:
@@ -63,6 +64,7 @@ def test_interleaved_vision_prefill_uses_private_rows_in_trunk_and_shifted_histo
 
         def history(self, hidden, embeddings, cache):
             assert hidden.shape[1] == embeddings.shape[1]
+            assert vision_rope_state() is None
             cache[0].values.extend(embeddings[0, :, 0].tolist())
             cache[0].offset += embeddings.shape[1]
 
@@ -98,6 +100,7 @@ def test_interleaved_vision_prefill_uses_private_rows_in_trunk_and_shifted_histo
         ))
         slot.slot_id = sid
         seen[sid] = (slot, Qwen4SlotExecutionState(sid, str(sid), len(ids)), splice)
+        seen[sid][1].extra["_mtp_window_tokens"] = window
 
     for _ in range(4):
         for slot, state, _splice in seen.values():
@@ -110,7 +113,8 @@ def test_interleaved_vision_prefill_uses_private_rows_in_trunk_and_shifted_histo
         expected = [1, *range(sid * 10, sid * 10 + 4), 2, *range(sid * 100, sid * 100 + 4), 3]
         assert driver._slot_single_caches[sid][0].values == expected
         assert slot.prefix_restored_tokens == (0 if sid == 1 else 5)
-        assert driver._slot_single_mtp_caches[sid][0].values == expected[slot.prefix_restored_tokens + 1:]
+        history = expected[slot.prefix_restored_tokens + 1:]
+        assert driver._slot_single_mtp_caches[sid][0].values == history[-window:]
         assert driver._slot_has_aligned_mtp_locked(sid)
         assert slot.metadata["v3_vision_rows"] == 8 and splice.cursor == 0
         assert state.extra["vision"].keys == vision_bank_key_ids(ids, splice)
