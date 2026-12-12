@@ -2959,7 +2959,22 @@ class SparseMoeBlock(_Qwen3NextSparseMoeBlock):
         """
 
         inds, scores = self._verify_route(x, getattr(self, "_mtplx_route_tail", None))
-        y = self.switch_mlp(x, inds)
+        if (
+            x.ndim == 3 and x.shape[0] in (6, 7, 8) and x.shape[1:] == (3, 2048)
+            and self.top_k == 8 and x.dtype in (mx.bfloat16, mx.float16)
+            and getattr(self, "_mtplx_moe_grouped_verify", None)
+            and type(self.switch_mlp) is _FusedGateUpSwitchGLU
+            and self.switch_mlp.mode == "lut4_lm"
+            and self.gate.weight.shape[0] == self.switch_mlp.gu_lut4_weight.shape[0] == 256
+            and in_compiled_step_body() and _is_gpu_metal_context() and nax_detect.nax_available()
+        ):
+            from mtplx.kernels.moe_grouped_verify import wide_schedule
+
+            # Keep both wide matrix products and the router's choice order.
+            sorted_y, inverse = self.switch_mlp._sorted(x, inds, ordered=wide_schedule(inds))
+            y = sorted_y[inverse].reshape(*inds.shape, -1)
+        else:
+            y = self.switch_mlp(x, inds)
         y = (y * scores[..., None]).sum(axis=-2)
         shared_y = attention_gate(self.shared_expert(x), self.shared_expert_gate(x))
         return y + shared_y
@@ -3580,7 +3595,7 @@ class _FusedGateUpSwitchGLU(nn.Module):
         y, inv_order = self._sorted(x, indices)
         return _scatter_unsort(y, inv_order, indices.shape).squeeze(-2)
 
-    def _sorted(self, x, indices, *, scores: Optional[mx.array] = None):
+    def _sorted(self, x, indices, *, scores: Optional[mx.array] = None, ordered=None):
         """Expert outputs ``[rows * top_k, 1, hidden]`` in expert-sorted order and
         the permutation that unsorts them.  The rows are sorted the way mlx-lm's
         gather-sort sorts them; on a tensor-unit GPU one kernel reads each token
@@ -3590,6 +3605,7 @@ class _FusedGateUpSwitchGLU(nn.Module):
 
         from mtplx.kernels import prefill_moe_tiles
 
+        schedule = None
         if scores is not None:
             tokens, row_map, idx, inv_order, sorted_scores = (
                 moe_sorted_gather.sort_rows_weighted(x, indices, scores)
@@ -3602,11 +3618,15 @@ class _FusedGateUpSwitchGLU(nn.Module):
                 else:
                     h = h * rw
         else:
-            tokens, row_map, idx, inv_order = moe_sorted_gather.sort_rows(x, indices)
+            if ordered is None:
+                tokens, row_map, idx, inv_order = moe_sorted_gather.sort_rows(x, indices)
+            else:
+                tokens = x.reshape(-1, 1, x.shape[-1])
+                row_map, idx, inv_order, schedule = ordered
             sorted_scores = None
             # Prefill chunks: either product on per-expert tiles when its switch is
             # set (mtplx.kernels.prefill_moe_tiles; None, the shipped call, otherwise).
-            h = prefill_moe_tiles.switch_gate_up(self, tokens, row_map, idx)
+            h = prefill_moe_tiles.switch_gate_up(self, tokens, row_map, idx, verify_schedule=schedule)
         if h is None:
             if self.mode == "lut4_lm":
                 k_dim = int(self.gu_lut4_weight.shape[2]) * 8
@@ -3652,7 +3672,7 @@ class _FusedGateUpSwitchGLU(nn.Module):
                     mode=self.mode,
                     row_weights=sorted_scores,
                 )
-        y = prefill_moe_tiles.switch_down(self.down_proj, h, idx)
+        y = prefill_moe_tiles.switch_down(self.down_proj, h, idx, verify_schedule=schedule)
         if y is None:
             if str(getattr(self.down_proj, "mode", "affine")) == "lut4_lm":
                 y = self.down_proj(h, idx, sorted_indices=True)

@@ -313,6 +313,38 @@ def test_routed_uses_fast_rules():
     assert mgv.routed_uses_fast(768, 768, 8) is True
 
 
+def test_wide_schedule_rejects_other_layouts():
+    for shape in ((5, 3, 8), (8, 2, 8), (8, 3, 10), (1, 24, 8), (9, 3, 8)):
+        with pytest.raises(ValueError, match="depth-two"):
+            mgv.wide_schedule(mx.zeros(shape, dtype=mx.uint32))
+
+
+@gpu
+@pytest.mark.parametrize("batch", (6, 7, 8))
+def test_wide_schedule_preserves_stable_sort_and_both_prefixes(batch):
+    from mtplx import moe_sorted_gather
+    from mtplx.kernels import prefill_moe_tiles
+
+    def schedule(ids):
+        row_map, sorted_ids, inverse, starts = mgv.wide_schedule(ids)
+        return row_map, sorted_ids, inverse, *starts
+
+    compiled = mx.compile(schedule)
+    x = mx.zeros((batch, 3, 1))
+    logits = mx.random.normal((batch, 3, 256), key=mx.random.key(batch))
+    for ids in (
+        mx.argpartition(logits, kth=-8)[..., -8:],
+        mx.arange(batch * 24, dtype=mx.uint32).reshape(batch, 3, 8),
+        mx.broadcast_to(mx.arange(248, 256, dtype=mx.uint32), (batch, 3, 8)),
+        mx.full((batch, 3, 8), 255, dtype=mx.uint32),
+    ):
+        _, rows, sorted_ids, inv = moe_sorted_gather.sort_rows(x, ids)
+        expected = rows, sorted_ids, inv, *prefill_moe_tiles._schedule(sorted_ids, 256, 64)
+        for want, got in zip(expected, compiled(ids), strict=True):
+            assert want.shape == got.shape and want.dtype == got.dtype
+            assert mx.array_equal(want, got).item()
+
+
 def test_resolve_down_mode_policy():
     g35 = mgv.GroupedMoeGeometry(hidden=2048, num_experts=256, top_k=8, inter=512, shared_inter=512)
     gfn = mgv.GroupedMoeGeometry(hidden=2560, num_experts=512, top_k=10, inter=640, shared_inter=640)

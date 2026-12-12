@@ -1791,6 +1791,7 @@ def _launch(
     out_h32: bool = False,
     out_signs: mx.array | None = None,
     _experts_override: int | None = None,
+    verify_schedule: tuple[mx.array, mx.array] | None = None,
 ):
     """One product.  ``paired``: ``w`` is a fused [gate | up] weight (``up`` None)
     or the gate weight with ``up`` the up projection's (weight, scales, biases)."""
@@ -1810,8 +1811,14 @@ def _launch(
         up_rows, up_offset, out_cols = int(wu.shape[1]), 0, n
     bm = tiling.tile_rows
     threads = tiling.threads
-    tile_start, row_start = _schedule(idx, experts, bm)
-    tiles = (rows + bm - 1) // bm + experts  # every expert adds at most one partial tile
+    # The wide verifier already produced both prefixes with its stable sort.
+    # Explicit tiling overrides with another tile height keep their own scan.
+    if verify_schedule is not None and bm == 64 and experts == 256 and rows in (144, 168, 192):
+        tile_start, row_start = verify_schedule
+        tiles = rows  # Every active tile contains at least one routed pair.
+    else:
+        tile_start, row_start = _schedule(idx, experts, bm)
+        tiles = (rows + bm - 1) // bm + experts  # every expert adds at most one partial tile
     cols = out_cols // (BN // 2 if paired else BN)
     if tiling.tx > 0:
         grid = (tiling.tx * threads, ((tiles + tiling.tx - 1) // tiling.tx) * cols, 1)
@@ -2516,6 +2523,7 @@ def gate_up(
     out_hadamard_block: int = 0,
     out_signs: mx.array | None = None,
     out_sign_mode: str = "pre",
+    verify_schedule: tuple[mx.array, mx.array] | None = None,
 ):
     """``silu(gate) * up`` of the fused ``[gate | up]`` (or separate ``up``) sorted
     gather over ``tokens[row_map]``, as ``[rows, 1, OUTC]``; None when the shipped
@@ -2570,7 +2578,7 @@ def gate_up(
         )
 
         def ours():
-            return _launch(x_in, row_map, w, scales, biases, idx, **kw)
+            return _launch(x_in, row_map, w, scales, biases, idx, verify_schedule=verify_schedule, **kw)
 
     if is_lut4:
         key = _lut4_canary_key(
@@ -2625,6 +2633,7 @@ def down(
     signs: mx.array | None = None,
     hadamard_block: int = 0,
     sign_mode: str = "pre",
+    verify_schedule: tuple[mx.array, mx.array] | None = None,
 ):
     """``gather_qmm(h, w, ..., rhs_indices=idx, sorted_indices=True)`` for
     expert-sorted rows ``h`` ``[rows, 1, K]`` (or mapped via ``row_map``), as
@@ -2669,7 +2678,7 @@ def down(
         kw = dict(group_size=int(group_size), bits=int(bits), paired=False, tiling=tiling, lut4=is_lut4)
 
         def ours():
-            return _launch(h_in, row_map, w, scales, biases, idx, **kw)
+            return _launch(h_in, row_map, w, scales, biases, idx, verify_schedule=verify_schedule, **kw)
 
     if is_lut4:
         key = _lut4_canary_key(
@@ -2758,7 +2767,7 @@ def _down_proj_h32_spec(
     return dp, dp_signs
 
 
-def switch_gate_up(module, tokens, row_map, idx, *, out_h32: bool | None = None):
+def switch_gate_up(module, tokens, row_map, idx, *, out_h32: bool | None = None, verify_schedule=None):
     """The model's call site for gate/up: ``module`` is the fused gate/up switch
     block (``gu_weight`` or ``gu_lut4_weight``, ``gu_scales``, ``gu_biases``,
     ``group_size``, ``bits``, ``mode``)."""
@@ -2789,6 +2798,7 @@ def switch_gate_up(module, tokens, row_map, idx, *, out_h32: bool | None = None)
             out_hadamard_block=32 if dp_spec is not None else 0,
             out_signs=dp_spec[1] if dp_spec is not None else None,
             out_sign_mode="pre",
+            verify_schedule=verify_schedule,
         )
         if out is not None and dp_spec is not None:
             _PREROTATED_H.set((out, dp_spec[0], dp_spec[1], 32, "pre"))
@@ -3726,7 +3736,7 @@ def moe_a8_reference_np(
     return out.reshape(rows, 1, out_c)
 
 
-def switch_down(down_proj, h, idx):
+def switch_down(down_proj, h, idx, *, verify_schedule=None):
     """The model's call site for the down product: ``down_proj`` is the block's
     quantized switch linear (affine or ``lut4_lm``)."""
 
@@ -3762,6 +3772,7 @@ def switch_down(down_proj, h, idx):
             signs=None if already_rotated else dp_signs,
             hadamard_block=0 if already_rotated else dp_hb,
             sign_mode=dp_sm,
+            verify_schedule=verify_schedule,
         )
         if already_rotated and out is not None:
             _STATS["fused_out_h32_calls"] += 1

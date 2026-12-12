@@ -203,6 +203,77 @@ class ExpertGroups(NamedTuple):
     indirect_grid: Optional[mx.array] = None  # optional [6] uint32 MtplxMoeIndirectGrid (24 B)
 
 
+# One thread per expert. Each bit records an original (token, choice) position.
+# Enumerating set bits in order makes the sort stable even for repeated IDs.
+_WIDE_SCHEDULE_SOURCE = r"""
+    const uint e = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    constexpr uint WORDS = (PAIRS + 31) / 32;
+    threadgroup atomic_uint slots[WORDS][256];
+    threadgroup uint2 totals[8];
+    for (uint w = 0; w < WORDS; ++w)
+        atomic_store_explicit(&slots[w][e], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (e < PAIRS)
+        atomic_fetch_or_explicit(&slots[e / 32][ids[e]], 1u << (e % 32), memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint mask[WORDS], count = 0;
+    for (uint w = 0; w < WORDS; ++w) {
+        mask[w] = atomic_load_explicit(&slots[w][e], memory_order_relaxed);
+        count += popcount(mask[w]);
+    }
+    const uint2 size = uint2((count + 63) / 64, count);
+    uint2 base = simd_prefix_exclusive_sum(size);
+    const uint2 subtotal = simd_sum(size);
+    if (thread_index_in_simdgroup == 0) totals[sg] = subtotal;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = 0; i < sg; ++i) base += totals[i];
+    tile_start[e] = int(base.x);
+    row_start[e] = int(base.y);
+    if (e == 255) {
+        tile_start[256] = int(base.x + size.x);
+        row_start[256] = int(base.y + size.y);
+    }
+    uint dst = base.y;
+    for (uint w = 0; w < WORDS; ++w) {
+        for (uint bits = mask[w]; bits; bits &= bits - 1) {
+            const uint src = w * 32 + ctz(bits);
+            row_map[dst] = src / 8;
+            sorted_ids[dst] = e;
+            inverse[src] = dst++;
+        }
+    }
+"""
+
+
+@lru_cache(maxsize=1)
+def _wide_schedule_kernel():
+    return mx.fast.metal_kernel(
+        name="mtplx_moe_wide_schedule",
+        input_names=["ids"],
+        output_names=["row_map", "sorted_ids", "inverse", "tile_start", "row_start"],
+        source=_WIDE_SCHEDULE_SOURCE,
+        ensure_row_contiguous=True,
+    )
+
+
+def wide_schedule(indices: mx.array):
+    """Stable expert order and the two 64-row tile prefixes for a wide verify."""
+    if indices.dtype != mx.uint32 or indices.shape not in ((6, 3, 8), (7, 3, 8), (8, 3, 8)):
+        raise ValueError("expected depth-two Qwen4 verification with 6 to 8 sessions")
+    pairs = indices.size
+    row_map, ids, inverse, tiles, rows = _wide_schedule_kernel()(
+        inputs=[indices],
+        template=[("PAIRS", pairs)],
+        grid=(256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(pairs,)] * 3 + [(257,)] * 2,
+        output_dtypes=[mx.uint32] * 3 + [mx.int32] * 2,
+    )
+    return row_map, ids, inverse, (tiles, rows)
+
+
 _STAGED_NAX_MOD: Any = None
 
 
