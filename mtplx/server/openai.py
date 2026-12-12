@@ -34622,12 +34622,14 @@ def _maybe_yield_serial_to_v3_step(
                 break
             # Run inside a fresh Context so every model/attention ContextVar
             # belonging to the suspended serial turn stays completely isolated.
-            if ran and deadline is not None:
+            if deadline is not None:
                 # A peer can arrive between steps. Extra turns must never
                 # start another prefill or follow an over-budget compile.
-                if time.monotonic() >= deadline:
+                if ran and time.monotonic() >= deadline:
                     break
-                progressed = contextvars.Context().run(pump_step, decode_only=True)
+                progressed = contextvars.Context().run(
+                    pump_step, after_prefill=True, decode_only=bool(ran)
+                )
             else:
                 progressed = contextvars.Context().run(pump_step)
             if not progressed:

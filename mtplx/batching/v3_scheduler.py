@@ -1818,7 +1818,7 @@ class V3ContinuousScheduler:
 
     # ---------------------------------------------------- Main Step Loop
 
-    def step(self, *, decode_only: bool = False) -> bool:
+    def step(self, *, decode_only: bool = False, after_prefill: bool = False) -> bool:
         """Advance the unified scheduler by one cooperative scheduling quantum."""
         self.stats.steps += 1
         did_work = False
@@ -1833,7 +1833,7 @@ class V3ContinuousScheduler:
             did_work = True
 
         # Drain postcommit first if nothing is ready to compute, or piggyback cleanly
-        action = self._choose_next_action()
+        action = self._choose_next_action(after_prefill=after_prefill)
         if action == "prefill" and not decode_only:
             if self._run_one_prefill_chunk():
                 did_work = True
@@ -2503,7 +2503,7 @@ class V3ContinuousScheduler:
             steps = self._decode_budget_s(elapsed_s) / self._last_decode_time_s
             return min(8, max(1, math.ceil(steps)))
 
-    def _choose_next_action(self) -> str:
+    def _choose_next_action(self, *, after_prefill: bool = False) -> str:
         """Choose between prefill chunk, decode microbatch, or postcommit (non-HOL)."""
         with self._lock:
             if self._deferred_peak_bytes:
@@ -2528,12 +2528,14 @@ class V3ContinuousScheduler:
             if not has_prefill and not has_decode:
                 if self._prefill:
                     return "prefill"
-                if self._decode_ready:
+                if any(s.cancel_event.is_set() for s in self._decode_ready):
                     return "decode"
                 return "postcommit" if has_post else "idle"
             if has_prefill and not has_decode:
                 return "prefill"
-            if has_decode and not has_prefill:
+            # A serial prompt just spent its read time. Service runnable
+            # decoders before another read, even a short tool result.
+            if after_prefill or not has_prefill:
                 return "decode"
 
             now = self.clock()
@@ -3481,8 +3483,8 @@ class V3ServerSchedulerAdapter:
             or (self.model_scheduler is not None and self.model_scheduler.has_higher_priority_pending())
         )
 
-    def pump_step(self, *, decode_only: bool = False) -> bool:
-        return self.scheduler.step(decode_only=decode_only)
+    def pump_step(self, *, decode_only: bool = False, after_prefill: bool = False) -> bool:
+        return self.scheduler.step(decode_only=decode_only, after_prefill=after_prefill)
 
     def run_until_idle(self, *, max_steps: int = 100_000) -> int:
         return self.scheduler.run_until_idle(max_steps=max_steps)
