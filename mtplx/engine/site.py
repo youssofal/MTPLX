@@ -53,23 +53,64 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import random
 import re
 import sys
 import time
 from collections import OrderedDict, deque
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 import mlx.core as mx
 
 from . import runtime as _runtime
 from .ir import ProgramIR, inline_data
 
+
+class RowOffsets(NamedTuple):
+    """Int32[B] offsets or one column of an int32[B, C] input.
+
+    The write covers `rows` token positions starting at offset + shift.
+    For pooled banks the addressed row is token position // divisor.
+    """
+
+    index: int
+    column: int | None = None
+    shift: int = 0
+    divisor: int = 1
+
+    def chunks(self, offsets, shape, itemsize, axis, rows):
+        from .digest import CHUNK_BYTES
+
+        if (offsets.dtype != mx.int32 or offsets.shape[0] != shape[0]
+                or offsets.ndim != (1 if self.column is None else 2)
+                or not 0 < axis < len(shape) or rows <= 0 or self.divisor <= 0):
+            raise ValueError("invalid batched write window")
+        # Only the first-use check reads this already evaluated input. Compute
+        # global byte ranges even if adjacent slots share a digest chunk.
+        view = memoryview(offsets)
+        length = shape[axis]
+        lanes = math.prod(shape[1:axis])
+        row_bytes = itemsize * math.prod(shape[axis + 1:])
+        found = set()
+        for b in range(shape[0]):
+            pos = (view[b] if self.column is None else view[b, self.column]) + self.shift
+            first = pos // self.divisor
+            stop = (pos + rows - 1) // self.divisor + 1
+            if first < 0 or stop > length:
+                raise ValueError("batched write outside bank")
+            for lane in range(b * lanes, (b + 1) * lanes):
+                lo = (lane * length + first) * row_bytes
+                hi = (lane * length + stop) * row_bytes
+                found.update(range(lo // CHUNK_BYTES, (hi - 1) // CHUNK_BYTES + 1))
+        return sorted(found)
+
+
 # Input, axis (or a pair of adjacent axes: rows of a physical page bank),
 # offset input, rows, and optionally the corresponding state output.
-StateWindow = (tuple[int, int | tuple[int, int], int, int]
-               | tuple[int, int | tuple[int, int], int, int, int])
+StateWindow = (tuple[int, int | tuple[int, int], int | RowOffsets, int]
+               | tuple[int, int | tuple[int, int], int | RowOffsets, int, int])
 
 REPLAY_ENV = "MTPLX_NATIVE_ENGINE_REPLAY"  # "0": record, build and dump; never replay
 # "1": per-step GPU times, once per key, into the dump folder; "forms": that,
@@ -2367,7 +2408,7 @@ class ReplaySite:
         live replay is waited for. ``windows`` names the state banks the call
         writes only a few rows of, as ``(input, axis, offset input, rows)``:
         input ``input`` is written at rows ``[o, o + rows)`` of ``axis``,
-        where ``o`` is the value of the scalar input ``offset input``, and
+        where ``o`` is the scalar input or per-slot ``RowOffsets``, and
         read only after those rows are written. A pair of adjacent axes
         addresses rows in a physical page bank. A fifth element names the
         logical output for that bank. A bank whose buffer now holds another
@@ -2787,10 +2828,12 @@ class ReplaySite:
             aliased.setdefault(int(source), []).append(int(out))
         clobbered = set(entry.clobbered)
         plan = _InPlace()
+        batched = {}
         for window in windows:
-            index, axis, start_index, rows = window[:4]
+            index, axis, offset, rows = window[:4]
             state_output = window[4] if len(window) == 5 else None
-            index, start_index = int(index), int(start_index)
+            index = int(index)
+            start_index = offset.index if isinstance(offset, RowOffsets) else int(offset)
             if index not in clobbered or not 0 <= start_index < len(inputs):
                 continue
             # The allocator may recycle this buffer for another layer's
@@ -2820,7 +2863,6 @@ class ReplaySite:
                     usable = False
             if not usable or leaf is None:
                 continue
-            start = int(inputs[start_index].item())
             shape = tuple(array.shape)
             if isinstance(axis, tuple):
                 first, second = axis
@@ -2828,7 +2870,15 @@ class ReplaySite:
                     raise ValueError("a paged write window requires adjacent axes")
                 shape = (*shape[:first], shape[first] * shape[second], *shape[second + 1:])
                 axis = first
-            chunks = _digest.window_chunks(shape, int(array.dtype.size), axis, start, int(rows))
+            size = int(array.dtype.size)
+            if isinstance(offset, RowOffsets):
+                key = offset, shape, size, axis, rows
+                if key not in batched:
+                    batched[key] = offset.chunks(inputs[start_index], shape, size, axis, rows)
+                chunks = batched[key]
+            else:
+                start = int(inputs[start_index].item())
+                chunks = _digest.window_chunks(shape, size, axis, start, int(rows))
             if not chunks:
                 continue
             plan.banks[index] = _Bank(index, leaf, small, chunks)

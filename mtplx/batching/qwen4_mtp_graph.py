@@ -7,6 +7,7 @@ from mlx_lm.models.cache import ArraysCache
 
 from ..attention_context import attention_phase
 from ..compile_state import compile_trace, compiled_step_body
+from ..engine.site import RowOffsets
 from ..kernels import gdn_batched_commit as gdn_commit
 from ..kernels.launch_cuts import traced_body
 from ..models import qwen4_exp as q4
@@ -228,6 +229,37 @@ class RoundGraph:
             out.extend(cache.leaves() if pre is None else _commit_recurrent(layer, pre, cache, keep, ids))
         return tuple(out)
 
+    def _windows(self, stage):
+        """Exact KV, raw and pooled write ranges in the flattened graph ABI."""
+        supports = 1 + self.depth * sum(n for _, n in self.groups)
+        src = {"draft": 3, "verify": 4 + supports, "round": 4, "copy": 5, "copy_ssd": 6}[stage]
+        dst = supports if stage == "draft" else 4
+        windows = []
+
+        def bank(column, shift, rows, pool_rows):
+            start = RowOffsets(0, column, shift)
+            pooled = RowOffsets(0, column, shift, self.ratio)
+            for i, axis in enumerate((2, 2, 1)):
+                windows.append((src + i, axis, start, rows, dst + i))
+            windows.append((src + 3, 1, pooled, pool_rows, dst + 3))
+
+        # Draft writes at d, d+1, ... and the repair writes at d+1 in
+        # one pass. A skipped draft instead repairs from d, anchor included.
+        if stage == "draft":
+            bank(2, 0, self.depth, self.depth)
+            return windows
+        shift = int(stage == "verify")
+        bank(2, shift, self.depth + 1 - shift, max(2, self.depth) if stage == "round" else 1)
+        src += 4
+        dst += 4
+        for layer in self.lm.model.layers:
+            if not layer.is_linear:
+                bank(1, 0, self.depth + 1, 1)
+            leaves = 2 if layer.is_linear and "ple" not in layer else 4
+            src += leaves
+            dst += leaves
+        return windows
+
     def compile(self, stage):
         # The SSD variant splits at the existing n-gram gather. A resident
         # table needs no CPU lookup and runs draft through commit in one graph.
@@ -244,4 +276,4 @@ class RoundGraph:
                 proposals = self.draft(cursor, args[0], draws, *args[1:5])
                 return self.verify(cursor, x, draws, *proposals, *args[5:])
 
-        return mx.compile(trace)
+        return mx.compile(trace), self._windows(stage)

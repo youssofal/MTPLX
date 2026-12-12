@@ -187,7 +187,8 @@ class _Runner:
             for key in ("rounds", "decline." + reason):
                 receipt[key] = receipt.get(key, 0) + 1
 
-    def _execute(self, stage, geometry, fn, inputs, draft, target, stages):
+    def _execute(self, stage, geometry, program, inputs, draft, target, stages):
+        fn, windows = program
         site = self._site(stage)
         ticket = None
         self.native.batch_mtp_feed(inputs, draft)
@@ -202,7 +203,7 @@ class _Runner:
             family = keys, depth, bool(blocks), bool(draft_blocks), copying
         if site.plan(site_key, family=family):
             ticket = site.begin(
-                site_key, inputs, planned=True, kin=family, admit=room_for_check_copies,
+                site_key, inputs, planned=True, kin=family, windows=windows, admit=room_for_check_copies,
                 live_run=_live_step if runtime.fast_step_enabled() else None,
             )
         replay = ticket is not None and ticket.native
