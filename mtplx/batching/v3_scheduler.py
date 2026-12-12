@@ -463,7 +463,7 @@ class RoundContext:
     peer_prefill_limit: Callable[[], int] | None = field(default=None, compare=False, repr=False)
     peer_prefill_yield: Callable[[float], None] | None = field(default=None, compare=False, repr=False)
     owner_work_pending: Callable[[], bool] | None = field(default=None, compare=False, repr=False)
-    solo_reserved_rows: int = 0
+    solo_reserved_rows: int | Callable[[], int] = 0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "compute_mode", parse_compute_mode(self.compute_mode))
@@ -781,6 +781,10 @@ class V3Slot:
     @property
     def total_context_tokens(self) -> int:
         return self.prompt_tokens_done + self.tokens_generated
+
+    @property
+    def needs_growth(self) -> bool:
+        return self.total_context_tokens + self.verify_width > self.reserved_tokens
 
     @property
     def ttft_s(self) -> float | None:
@@ -2122,6 +2126,16 @@ class V3ContinuousScheduler:
             slots, serial=self._serial_peer, serial_rows=self._serial_rows, draining=self._draining,
         )
 
+    def _qwen4_growth_fits(self, slots: list[V3Slot], peak: int, slot: V3Slot) -> bool:
+        capacity = self.qwen4_capacity
+        if peak > capacity.budget_bytes:
+            return False
+        if capacity.growth_guard is None:
+            return True
+        # The allocator already sees the suspended owner's actual storage.
+        batch = capacity.peak(slots, draining=self._draining) if self._serial_peer else peak
+        return capacity.growth_guard(batch, slot)
+
     def _refresh_qwen4_reservation_locked(self) -> None:
         peak = self._qwen4_peak_locked(list(self._active.values()))
         # A serial request can take the owner between V3 rounds, even during
@@ -2211,6 +2225,14 @@ class V3ContinuousScheduler:
                     slot_kv_bpt = self.config.kv_bytes_per_token_for_slot(
                         slot.prompt_len, slot.max_tokens, compute_mode=slot.compute_mode,
                     )
+                    # The HTTP answer ceiling is often the whole served window.
+                    # A live guard funds the prompt and the next write, then
+                    # rechecks before growth. Keep explicit byte limits strict.
+                    live_growth = (
+                        capacity is not None and capacity.growth_guard is not None
+                        and slot.prompt_len + slot.max_tokens <= capacity.context_rows
+                        and slot.remaining_budget_override is None and slot.explicit_memory_bytes is None
+                    )
 
                     tentative_lease_attached = False
                     if (
@@ -2221,10 +2243,11 @@ class V3ContinuousScheduler:
                         and slot.prefix_matched_tokens == 0
                     ):
                         shared = slot.shared_prefix_tokens if self.config.enable_cow_prefix else 0
+                        tail = slot.verify_width + 1 if live_growth else slot.max_tokens
                         private_bytes = (
                             slot.explicit_memory_bytes
                             if slot.explicit_memory_bytes is not None
-                            else (slot.prompt_len - shared + slot.max_tokens) * slot_kv_bpt
+                            else (slot.prompt_len - shared + tail) * slot_kv_bpt
                             + max(0, self.config.fixed_slot_bytes)
                         )
 
@@ -2303,16 +2326,19 @@ class V3ContinuousScheduler:
                         fixed_slot_bytes=self.config.fixed_slot_bytes,
                     )
                     alone_bytes = req_bytes
+                    pressure = False
                     if capacity is not None:
                         slot.reserved_tokens = qwen4_capacity_rows(slot.prompt_len + slot.verify_width + 1)
-                        alone_bytes = max(alone_bytes, capacity.peak([slot]))
-                        peak = self._qwen4_peak_locked([*self._active.values(), slot])
+                        alone_bytes = max(0 if live_growth else alone_bytes, capacity.peak([slot]))
+                        slots = [*self._active.values(), slot]
+                        peak = self._qwen4_peak_locked(slots)
                         req_bytes = peak - self._reserved_bytes
+                        pressure = not self._qwen4_growth_fits(slots, peak, slot)
                     rem_budget = self.remaining_budget_bytes()
                     if ceiling is not None:
                         rem_budget = ceiling if rem_budget is None else min(ceiling, rem_budget)
                     impossible = ceiling is not None and (alone_bytes > ceiling or ceiling <= 0)
-                    if impossible or (rem_budget is not None and req_bytes > rem_budget):
+                    if impossible or pressure or (rem_budget is not None and req_bytes > rem_budget):
                         slot.reserved_tokens = 0
                         if tentative_lease_attached:
                             if slot.cow_view is not None:
@@ -2327,6 +2353,8 @@ class V3ContinuousScheduler:
                             del self._waiting[idx]
                             zero_ceiling = ceiling is not None and ceiling <= 0
                             reason = "zero_admission_budget" if zero_ceiling else "exceeds_total_budget"
+                            if pressure and not impossible:
+                                reason = "live_memory_pressure"
                             slot.phase = RequestPhase.FAILED
                             slot.stop_reason = StopReason.ERROR
                             slot.refusal = PrefixWaitRefusal(
@@ -2511,6 +2539,8 @@ class V3ContinuousScheduler:
             if self._draining is not None:
                 if self._draining.phase == RequestPhase.POSTCOMMIT:
                     return "postcommit"
+                if self._draining.held_at_release_epoch == self._release_epoch:
+                    return "idle"
                 return "prefill" if self._draining.phase == RequestPhase.PREFILLING else "decode"
             self._prefill = [s for s in self._prefill if not s.is_terminal]
             self._decode_ready = [s for s in self._decode_ready if not s.is_terminal]
@@ -2832,17 +2862,7 @@ class V3ContinuousScheduler:
             self._notify_terminals(terminals)
         return True
 
-    def _reserve_decode_locked(self, ready: list[V3Slot]) -> list[V3Slot]:
-        """Extend before verification writes. Peers pause only between committed rounds."""
-        if self._draining is not None:
-            return [self._draining] if self._draining.phase == RequestPhase.DECODE_READY else []
-        if self._serial_peer:
-            ready = [s for s in ready if s.held_at_release_epoch != self._release_epoch]
-        growing = [
-            s for s in ready if s.total_context_tokens + s.verify_width > s.reserved_tokens
-        ]
-        if not growing:
-            return ready
+    def _try_grow_locked(self, growing: list[V3Slot]) -> bool:
         capacity = self.qwen4_capacity
         assert capacity is not None
         slots = list(self._active.values())
@@ -2850,13 +2870,25 @@ class V3ContinuousScheduler:
         for s in growing:
             s.reserved_tokens = qwen4_capacity_rows(s.total_context_tokens + s.verify_width)
         peak = self._qwen4_peak_locked(slots)
-        if peak <= capacity.budget_bytes:
+        if self._qwen4_growth_fits(slots, peak, growing[0]):
             self._reserved_bytes = peak
             for s in growing:
                 s.reserved_bytes = capacity.fixed_bytes + capacity.bytes_per_row * s.reserved_tokens
-            return ready
+            return True
         for s, old in zip(growing, previous):
             s.reserved_tokens = old
+        return False
+
+    def _reserve_decode_locked(self, ready: list[V3Slot]) -> list[V3Slot]:
+        """Extend before verification writes. Peers pause only between committed rounds."""
+        candidates = ready
+        if self._draining is not None:
+            ready = [s for s in ready if s is self._draining]
+        if self._serial_peer:
+            ready = [s for s in ready if s.held_at_release_epoch != self._release_epoch]
+        growing = [s for s in ready if s.needs_growth]
+        if not growing or self._try_grow_locked(growing):
+            return ready
         if self._serial_peer:
             # Only these rows need new storage. Keep serving their peers
             # and retry the reservation once an owner or slot releases it.
@@ -2864,14 +2896,37 @@ class V3ContinuousScheduler:
                 s.held_at_release_epoch = self._release_epoch
                 s.metadata["v3_capacity_waits"] = s.metadata.get("v3_capacity_waits", 0) + 1
             return [s for s in ready if s.held_at_release_epoch != self._release_epoch]
-        # Only a decoder can detach the old rectangle on this turn. A
-        # larger unfinished prompt still owns its private prefill cache.
-        owner = self._draining = max(ready, key=lambda s: s.reserved_tokens)
-        owner.reserved_tokens = qwen4_capacity_rows(owner.prompt_len + owner.max_tokens + owner.verify_width)
+        if self._postcommit:
+            # A finished peer already has a release queued at the end of step().
+            return []
+        capacity = self.qwen4_capacity
+        if capacity.growth_guard is not None:
+            # A parked peer may finish when even the compact owner can't
+            # grow. A prefill can take over only *after* a decoder has
+            # detached the old rectangle. Prefer already funded rows.
+            if self._draining is not None:
+                candidates = candidates + [s for s in self._prefill if not s.cancel_event.is_set()]
+            owner = min(candidates, key=lambda s: (s.needs_growth, s.reserved_tokens))
+            retry = self._draining is not owner and len(self._active) > 1
+            self._draining = owner
+            if owner.needs_growth and not (retry and self._try_grow_locked([owner])):
+                owner.metadata["memory_stop"] = {
+                    "reason": "qwen4_cache_growth_refused",
+                    "requested_tokens": owner.max_tokens,
+                    "completion_tokens": owner.tokens_generated,
+                }
+                self._remove_from_phase_queues_locked(owner)
+                owner.stop_reason = StopReason.MAX_TOKENS
+                owner.phase = RequestPhase.POSTCOMMIT
+                self._postcommit.append(owner)
+                return []
+        else:
+            owner = self._draining = max(ready, key=lambda s: s.reserved_tokens)
+            owner.reserved_tokens = qwen4_capacity_rows(owner.prompt_len + owner.max_tokens + owner.verify_width)
         owner.reserved_bytes = capacity.fixed_bytes + capacity.bytes_per_row * owner.reserved_tokens
         owner.metadata["v3_capacity_drain"] = True
         self._refresh_qwen4_reservation_locked()
-        return [owner]
+        return [owner] if owner.phase == RequestPhase.DECODE_READY else []
 
     def _run_decode_round(self) -> bool:
         with self._lock:
@@ -3131,6 +3186,12 @@ class V3ContinuousScheduler:
         self._remove_from_phase_queues_locked(slot)
         if self._draining is slot:
             self._draining = None
+            # A smaller peer may have finished while the original large
+            # decoder was parked. Rejoin only if its rectangle still fits.
+            peers = list(self._active.values())
+            if peers and self.qwen4_capacity.peak(peers) > self.qwen4_capacity.budget_bytes:
+                self._draining = min(peers, key=lambda s: s.reserved_tokens)
+                self._draining.metadata["v3_capacity_drain"] = True
         if self.qwen4_capacity is not None:
             self._refresh_qwen4_reservation_locked()
         else:

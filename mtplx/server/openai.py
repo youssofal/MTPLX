@@ -34608,7 +34608,8 @@ def _maybe_yield_serial_to_v3_step(
     from mtplx.batching.v3_scheduler import current_round_context
 
     # pump_step runs in a fresh Context. Preserve only the memory reservation.
-    _SERIAL_V3_YIELD_TLS.solo_rows = getattr(current_round_context(), "solo_reserved_rows", 0)
+    rows = getattr(current_round_context(), "solo_reserved_rows", 0)
+    _SERIAL_V3_YIELD_TLS.solo_rows = rows() if callable(rows) else rows
     _SERIAL_V3_YIELD_TLS.in_yield = True
     try:
         if set_live_sink is not None:
@@ -35299,6 +35300,56 @@ class _Qwen4BatchedExecutionDriver:
     def live_decoding_count(self) -> int:
         with self._lock:
             return max(len(self._live_slots), len(self._active_slot_ids))
+
+    def growth_fits(self, peak_bytes: int, slot: Any) -> bool:
+        """Owner only, at admission and page boundaries. Never charge held KV twice."""
+        state = self.state
+        if getattr(state, "allow_swap", False):
+            return True
+        if _pressure_abort_requested(state):
+            return False
+        banks = (
+            self._active_cache, self._active_mtp_cache,
+            *self._slot_single_caches.values(), *self._slot_single_mtp_caches.values(),
+        )
+        held = sum(int(getattr(entry, "nbytes", 0)) for bank in banks if bank for entry in bank)
+        need = max(0, peak_bytes - held)
+        limit = int(state.metal_memory_caps["memory_limit_bytes"])
+        line = int(limit * _PREFILL_ADMISSION_PRESSURE_FRACTION)
+
+        def shortfall() -> int:
+            stats = _mlx_memory_stats_live()
+            if failure := _allocator_reading_failure(stats):
+                raise _AllocatorReadingError(failure)
+            cache = int(stats.get("cache_memory_bytes") or 0)
+            live, _ = _footprint_floor(
+                state, limit=limit, allocator_bytes=int(stats["active_memory_bytes"]) + cache
+            )
+            return max(
+                live - cache + need - line,
+                _system_admission_shortfall_bytes(_read_system_memory(), growth_bytes=need, floor="abort"),
+            )
+
+        try:
+            deficit = shortfall()
+            if deficit > 0:
+                _release_allocator_pool()
+                deficit = shortfall()
+            if deficit > 0:
+                bank = self._resolve_session_bank(slot)
+                if callable(getattr(bank, "shrink_for_admission", None)):
+                    bank.shrink_for_admission(
+                        max(0, bank.total_nbytes - deficit), protect_tokens=slot.prompt_ids,
+                        protect_session_ids=_in_flight_session_ids(state), reason="qwen4_batch_growth",
+                    )
+                    _release_allocator_pool()
+                    deficit = shortfall()
+        except Exception as exc:
+            _note_guard_health(state, where="qwen4_batch_growth", error=exc)
+            LOGGER.warning("Qwen4 cache growth check failed: %s", exc)
+            return False
+        _note_guard_health(state, where="qwen4_batch_growth", error=None)
+        return deficit <= 0
 
     @staticmethod
     def _materialize_module_constants(root: Any) -> None:
@@ -37786,8 +37837,10 @@ def _init_v3_scheduler_adapter(
         if _is_qwen4_driver and getattr(resolved_hooks, "qwen4_driver", None) is not None:
             from mtplx.batching.admission import Qwen4BatchCapacity
 
+            caps = getattr(state, "metal_memory_caps", None) or {}
             adapter.scheduler.qwen4_capacity = Qwen4BatchCapacity.from_plan(
                 adapter.config, cfg, resolved_ctx,
+                growth_guard=resolved_hooks.qwen4_driver.growth_fits if caps.get("memory_limit_bytes") else None,
             )
         return adapter
     except Exception:
@@ -47273,6 +47326,10 @@ def _run_v3_scheduler_generation_dispatched(
         "v3_capacity_drain": bool(slot.metadata.get("v3_capacity_drain")),
         "v3_capacity_waits": int(slot.metadata.get("v3_capacity_waits", 0)),
     }
+    if memory_stop := slot.metadata.get("memory_stop"):
+        v3_slot_stats["memory_stop"] = memory_stop
+        _record_guard_event(state, {"action": "answer_memory_stop", "request_id": req_id, **memory_stop})
+        LOGGER.warning("Qwen4 answer ended at a cache growth boundary: %s", memory_stop)
     if "qwen4_mtp_receipt" in slot.metadata:
         from mtplx.batching.qwen4_mtp import request_stats
 
@@ -48547,6 +48604,12 @@ def _run_generation_steps(
             _scheduler = getattr(_adapter, "scheduler", None)
             _capacity = getattr(_scheduler, "qwen4_capacity", None)
             _growth = admission_pricing.get("growth") or {}
+            _held = int(_growth.get("lease_capacity_after_tokens") or _growth.get("lease_capacity_tokens") or 0)
+
+            def _solo_rows() -> int:
+                generated = len(token_times) if _capacity.growth_guard is not None else response_max
+                return _capacity.solo_rows(len(prompt_ids), generated, _held)
+
             _gen_round_ctx = RoundContext(
                 slot_id=0,
                 generation=0,
@@ -48565,12 +48628,7 @@ def _run_generation_steps(
                 peer_prefill_limit=getattr(_scheduler, "peer_prefill_limit", None),
                 peer_prefill_yield=_yield_after_read if _adapter and not stream_mode else None,
                 owner_work_pending=getattr(_adapter, "owner_work_pending", None),
-                solo_reserved_rows=(
-                    _capacity.solo_rows(
-                        len(prompt_ids), response_max,
-                        int(_growth.get("lease_capacity_after_tokens") or _growth.get("lease_capacity_tokens") or 0),
-                    ) if _capacity is not None else 0
-                ),
+                solo_reserved_rows=_solo_rows if _capacity is not None else 0,
             )
             _energy_start_source, _energy_start_j = detect_energy_telemetry()
             _dispatch_start_snap: dict[str, Any] | None = None

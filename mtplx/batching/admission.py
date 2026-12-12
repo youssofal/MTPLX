@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any
+from typing import Any, Callable
 
 from .state import PresetConfig, RequestPriority, RequestState, preset_config
 
@@ -148,9 +148,13 @@ class Qwen4BatchCapacity:
     fixed_bytes: int
     budget_bytes: int
     context_rows: int
+    growth_guard: Callable[[int, Any], bool] | None = None
 
     @classmethod
-    def from_plan(cls, config: Any, model_config: dict, context: int) -> "Qwen4BatchCapacity | None":
+    def from_plan(
+        cls, config: Any, model_config: dict, context: int, *,
+        growth_guard: Callable[[int, Any], bool] | None = None,
+    ) -> "Qwen4BatchCapacity | None":
         from ..memory_plan import (
             _qsa_geometry, _qsa_mtp_head_layers, dense_kv_bytes_per_token_from_config,
             qsa_aux_bytes_per_token_from_config,
@@ -169,13 +173,11 @@ class Qwen4BatchCapacity:
         )
         if context <= 0 or rate <= 0:
             return None
-        # Check the requested answer against the budget at admission. A large
-        # advertised window says nothing about a bounded coding turn's cost.
         return cls(rate, config.fixed_slot_bytes, config.total_kv_budget_bytes,
-                   qwen4_capacity_rows(context + 16))
+                   qwen4_capacity_rows(context + 16), growth_guard)
 
     def solo_rows(self, prompt: int, answer: int, held: int = 0) -> int:
-        """Cover the admitted answer, the solo bank's growth step and any larger lease."""
+        """Cover the solo owner's rows, its next growth step and any larger lease."""
         rows = qwen4_capacity_rows(prompt + answer + 16 + 16_384)
         return max(held, min(rows, self.context_rows))
 
@@ -183,22 +185,21 @@ class Qwen4BatchCapacity:
         self, slots: list[Any], *, serial: bool = False, serial_rows: int = 0,
         draining: Any = None,
     ) -> int:
-        """Price replacement and guaranteed completion at committed boundaries."""
+        """Price both old and replacement buffers at committed boundaries."""
         if not slots:
             return 0
         rows = [s.reserved_tokens for s in slots]
         if draining is not None:
-            # Peers are compact. Only the owner (already reserved to its
-            # answer limit) can grow or be extracted for final publication.
+            # Peers are compact. Only the owner may grow or publish.
             live = sum(rows)
             replacement = completion = live + draining.reserved_tokens
         else:
             longest = max(rows)
             live = len(slots) * longest
             replacement = 2 * live
-            # The largest prompt can still be prefilling. A runnable owner
-            # must be able to finish beside every other slot's private row.
-            completion = sum(rows) + max(
+            # The server checks real headroom at every growth boundary.
+            # Without that guard pre-fund a complete answer for any owner.
+            completion = 0 if self.growth_guard else sum(rows) + max(
                 2 * qwen4_capacity_rows(s.prompt_len + s.max_tokens + s.verify_width) - s.reserved_tokens
                 for s in slots
             )
