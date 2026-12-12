@@ -2601,7 +2601,7 @@ class V3ContinuousScheduler:
 
         def _score(slot: V3Slot) -> tuple[int, int, int, int, float]:
             # 1. Anti-starvation DRR override for long prefills repeatedly preempted
-            starving = 0 if slot.prefill_deficit_tokens >= drr_threshold else 1
+            overdue = slot.prefill_deficit_tokens >= drr_threshold
             # 2. Request priority tier (higher priority = smaller sort key)
             prio = -int(slot.priority)
             # 3. Prefix leader with waiting followers unblocks multiple requests at once
@@ -2613,8 +2613,13 @@ class V3ContinuousScheduler:
             leader_boost = 0 if waiters > 0 else 1
             # 4. Shortest Remaining Prefill Time (SRPT)
             rem = slot.remaining_prefill_tokens
+            # Once overdue, compare Qwen4 prompts in reads. One extra
+            # token must not send a peer to the back of an equal-cost burst.
+            chunk = self.config.active_decode_prefill_chunk_tokens
+            if overdue and self.qwen4_capacity is not None and self._decode_ready and chunk > 0:
+                rem = (rem + chunk - 1) // chunk
             # 5. FIFO tie-breaker
-            return (starving, prio, leader_boost, rem, slot.submitted_s)
+            return (not overdue, prio, leader_boost, rem, slot.submitted_s)
 
         chosen = self._draining or min(self._prefill, key=_score)
         if self._last_prefill_slot_id is not None and chosen.slot_id != self._last_prefill_slot_id:

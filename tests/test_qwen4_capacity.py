@@ -217,3 +217,26 @@ def test_grow_before_verify_or_pause_at_a_committed_boundary(budget, cancel):
     assert all(s.tokens_generated == 32 or s.phase == RequestPhase.CANCELLED for s in slots)
     assert any(s.metadata.get("v3_capacity_drain") for s in slots) == (budget == 25_000)
     assert sched.remaining_budget_bytes() == budget
+
+
+def test_overdue_cold_prompts_with_the_same_read_cost_keep_arrival_order():
+    from test_w2_concurrency_scheduler import VirtualClock
+
+    clock = VirtualClock()
+    hooks = DeterministicV3Hooks(clock=clock, emit_first_on_prefill_done=True)
+    cfg = V3SchedulerConfig(max_lanes=8, enable_cow_prefix=False, total_kv_budget_bytes=1_000_000)
+    sched = V3ContinuousScheduler(config=cfg, hooks=hooks, clock=clock)
+    sched.qwen4_capacity = Qwen4BatchCapacity(1, 0, 1_000_000, 8192)
+    # Eight cold requests, two system prefix lengths. The sixth request used
+    # to get its first read after both later arrivals for one extra token.
+    slots = []
+    for i, n in enumerate((1368, 1368, 1368, 1368, 1547, 1548, 1547, 1547)):
+        slots.append(sched.submit(V3RequestSpec(
+            request_id=str(i), prompt_ids=[i] * n, shared_prefix_tokens=1217 if i < 4 else 1266,
+            max_tokens=128, verify_width=4,
+        )))
+        if i == 0:
+            sched.step()
+    sched.run_until_idle()
+    assert [s.first_token_s for s in slots[4:]] == sorted(s.first_token_s for s in slots[4:])
+    assert all(s.tokens_generated == 128 for s in slots)
