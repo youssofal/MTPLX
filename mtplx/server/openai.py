@@ -41337,13 +41337,27 @@ def _store_retokenized_history_snapshot(
         try:
             if _abort_requested():
                 raise PostcommitAbort(_abort_reason())
-            with attention_phase("postcommit"), _bank_maintenance_reads(state):
+            bank = state.sessions.bank
+            observer = nullcontext()
+            draft_ctx = None
+            if _bank_backend_id(state) == "inkling2_loop" and getattr(state.runtime, "dflash2", None):
+                from mtplx.models.inkling.dflash2.config import dflash2_mode
+                from mtplx.models.inkling.dflash2.history import finish_prefill, prompt_bank
+                from mtplx.models.inkling.runtime import observe_dflash2_prefill
+                from mtplx.session_bank import SessionBank
+
+                if isinstance(bank, SessionBank) and dflash2_mode() != "off":
+                    draft_ctx = state.runtime.dflash2.make_context()
+                    bank = prompt_bank(state.runtime, bank, draft_ctx, history_tokens, {})
+                    prefix_probe["inkling_draft_history"] = bank.receipt
+                    observer = observe_dflash2_prefill(draft_ctx, total_tokens=history_tokens)
+            with attention_phase("postcommit"), _bank_maintenance_reads(state), observer:
                 prompt_state = restore_or_prefill_prompt_state(
                     state.runtime,
                     history_ids,
                     mtp_hidden_variant="post_norm",
                     mtp_history_policy=history_mtp_policy,
-                    session_bank=state.sessions.bank,
+                    session_bank=bank,
                     restore_mode="reference" if one_copy else "clone",
                     session_id=session_id if one_copy else None,
                     template_hash=state.template_hash,
@@ -41355,9 +41369,9 @@ def _store_retokenized_history_snapshot(
                     # restore is provably doomed (computed nbytes would beat
                     # the cap with keep_live_ref hardwired False there):
                     # don't let it materialize a multi-GiB snapshot only to
-                    # throw it away. None follows the env gate as before.
+                    # throw it away. Inkling publishes the paired ring once below.
                     store_prefix_snapshot=(
-                        False if oversized_nbytes_override is not None else None
+                        False if oversized_nbytes_override is not None or draft_ctx is not None else None
                     ),
                     **_restore_extra_kwargs,
                 )
@@ -41392,7 +41406,12 @@ def _store_retokenized_history_snapshot(
             )
             if _abort_requested() and not holds_lease:
                 raise PostcommitAbort(_abort_reason())
-            entry = state.sessions.bank.put(
+            if draft_ctx is not None:
+                finish_prefill(
+                    state.runtime, draft_ctx, prompt_state.hidden, history_tokens,
+                    prompt_state.cached_tokens, prompt_state.suffix_tokens, bank.receipt,
+                )
+            entry = bank.put(
                 runtime=state.runtime,
                 token_ids=history_bank_ids,
                 cache=prompt_state.trunk_cache,

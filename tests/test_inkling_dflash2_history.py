@@ -298,3 +298,39 @@ def test_real_image_restore_and_changed_pixels():
     assert changed.stats.inkling_draft_sampling["history"]["restored_rows"] == 0
     reference = _generate(rt, ids, splice=image(7))
     np.testing.assert_array_equal(changed.final_state.final_logits, reference.final_state.final_logits)
+
+
+def test_retokenized_image_tool_history_advances_once_and_restores(monkeypatch):
+    from mtplx.server import openai
+    from tests.test_one_copy_postcommit import _state
+
+    rt, bank = _tiny(), _bank()
+    state = _state(bank, one_copy=True)
+    state.runtime = rt
+    state.backend_descriptor = SimpleNamespace(backend_id=rt.backend_id, mtp_history_policy="cycle")
+    state.template_hash = state.draft_head_identity = None
+    ids = [1, 2, 92, 92, *range(81)]
+    def image():
+        return VisionSplice(92, mx.ones((2, 64)), image_digests=(83,), pad_counts=(2,))
+
+    _generate(rt, ids, bank, splice=image(), session_policy_fingerprint="fp")
+    history = ids + [41, 42, 43]
+    monkeypatch.setattr(openai, "_history_ids_for_postcommit", lambda *a, **kw: (history, image()))
+    calls = []
+    forward = rt.forward_ar
+    def count(tokens, **kw):
+        calls.extend(tokens.reshape(-1).tolist())
+        return forward(tokens, **kw)
+    monkeypatch.setattr(rt, "forward_ar", count)
+    receipt = openai._store_retokenized_history_snapshot(
+        state, session_id="a", messages=[], assistant_content="edited", thinking_enabled=True,
+        policy_fingerprint="fp",
+    )
+    assert receipt["stored"] and receipt["mode"] == "retokenized_history"
+    assert receipt["inkling_draft_history"]["saved"]
+    assert receipt["inkling_draft_history"]["restored_at"] == len(ids)
+    assert calls == history[len(ids):]
+    result = _generate(rt, history + [12], bank, splice=image(), session_policy_fingerprint="fp")
+    assert result.stats.cached_tokens == len(history)
+    assert result.stats.inkling_draft_sampling["history"]["restored_rows"] == 80
+    assert result.tokens == _generate(rt, history + [12], splice=image()).tokens
