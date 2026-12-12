@@ -2747,7 +2747,7 @@ def _classify_block_draft_decline(stage: str, reason: str) -> tuple[str, bool]:
 
 
 def _snapshot_site_fallback(site: Any) -> dict[str, int]:
-    fb = getattr(site, "fallback", None) if site is not None else None
+    fb = getattr(site, "counters", {}).get("fallback")
     if not isinstance(fb, dict):
         return {}
     return {str(k): int(v or 0) for k, v in fb.items() if int(v or 0) > 0}

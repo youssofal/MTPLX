@@ -1339,12 +1339,23 @@ def test_short_block_draft_retry_uses_committed_prompt_not_reply(monkeypatch, on
             capture_final_state=True, speculation_mode="block-drafter",
         )
         assert out.stats.cached_tokens == expected
+        assert (out.stats.session_restore_mode != "cold") == bool(expected)
         values = _generation_final_bank_values(server, out.final_state, prompt_ids=key, final_token_ids=key + [11, 12])
         entry = bank.put(runtime=rt, **values, session_id="colors", keep_live_ref=one_copy,
                          mtp_history_policy="cycle", hidden_variant="post_norm", snapshot_epoch=len(key) + 2)
         assert entry is not None
         if image:
             assert [p for p, *_ in entry.gdn_boundaries if p <= len(ids)] == [17, 81, 106]
+
+
+def test_proposal_replay_counts_only_this_turns_misses():
+    site = SimpleNamespace(counters={"fallback": {"recording": 1}})
+    before = serve_loop._snapshot_site_fallback(site)
+    site.counters["fallback"].update(recording=2, state_shared=1)
+    declines, lifecycle = {}, {}
+    serve_loop._merge_propose_site_fallback_delta(site, before, declines, lifecycle)
+    assert lifecycle == {"recording": 1}
+    assert declines == {"block_draft_propose_compiled": 1, "block_draft_propose_state_shared": 1}
 
 
 @pytest.mark.parametrize("producer", ["test", "other"])

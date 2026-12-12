@@ -16344,6 +16344,7 @@ def _maybe_generate_block_draft(
         cached_tokens=int(restored_length),
         new_prefill_tokens=int(new_prefill_tokens),
         session_cache_hit=bool(restored_length > 0),
+        session_restore_mode=cache_source or "cold",
         cache_source=cache_source,
         ssd_cache_hit=bool(ssd_cache_hit),
         ssd_cached_tokens=int(ssd_cached_tokens),
