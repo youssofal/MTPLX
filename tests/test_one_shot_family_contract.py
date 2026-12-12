@@ -91,6 +91,33 @@ def test_missing_contract_is_not_an_error(tmp_path, monkeypatch):
     assert isinstance(resolved, dict)
 
 
+def test_qualified_six_bit_cli_uses_dense_step_reads_unless_pinned(tmp_path, monkeypatch):
+    from mtplx import runtime
+    from mtplx.commands import public
+    from mtplx.profiles import get_profile
+
+    model = _write(tmp_path, {"model_type": "qwen3_5"})
+    args = SimpleNamespace(verify_strategy="capture_commit")
+    rt = SimpleNamespace(dense_round_default=True)
+    monkeypatch.setattr(runtime, "load", lambda *a, **kw: rt)
+    batch, lazy = "MTPLX_BATCH_TARGET_ARRAYS", "MTPLX_LAZY_TARGET_DISTRIBUTIONS"
+
+    def reads(bits=6, **env):
+        monkeypatch.setattr(os, "environ", env)
+        unpinned = public._apply_in_process_profile(args, model, get_profile("sustained"), "mtp")
+        public._load_in_process(args, model, {"quantization": {"bits": bits}}, unpinned)
+        return os.getenv(batch), os.getenv(lazy)
+
+    assert reads() == (None, None)  # The loaded bank owns both defaults.
+    assert reads(**{lazy: "1"}) == (None, "1")
+    assert reads(bits=5) == ("0", "1")
+    rt.dense_round_default = False
+    assert reads() == ("0", "1")
+    rt.dense_round_default = True
+    monkeypatch.setattr(public, "_in_process_runtime_env_overrides", lambda *a, **kw: {batch: "0"})
+    assert reads() == ("0", None)
+
+
 def test_interactive_cli_applies_family_contract_before_loading(tmp_path, monkeypatch):
     from mtplx.commands import public
     from mtplx.server import openai

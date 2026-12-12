@@ -21060,14 +21060,20 @@ def generate_mtpk(
     _round_lane = None
     _dense_loop = None
     _round_lane_admission: dict[str, Any] = {}
-    if _round_program.enabled(default=bool(
+    _dense_default = bool(
         getattr(rt, "dense_round_default", False)
         and _resolved_compute_mode == _V3ComputeMode.LOSSLESS
-        and _sampled_chain_plan is not None and _sampled_chain_plan.rows == 65536
-        and (sampler.temperature, sampler.top_p, sampler.top_k) == (0.6, 0.95, 20)
-        and verify_core_backend == "linear_gdn_from_conv_tape"
-        and getattr(compiled_verify_bank, "_generic_read_plan", None) is not None
-    )):
+    )
+    if _dense_default and _round_program.SWITCH not in os.environ:
+        from .engine.dense_decode import default_decline
+
+        _dense_decline = default_decline(
+            sampler, _sampled_chain_plan, _sampled_chain_status, verify_core_backend, compiled_verify_bank
+        )
+        if _dense_decline:
+            _round_lane_admission["round_program"] = "declined:" + _dense_decline
+            _round_coverage.record_decline("round_lane:" + _dense_decline)
+    if not _round_lane_admission and _round_program.enabled(default=_dense_default):
         _round_lane_sampled = sampler.temperature > 0
         _dense_round = bool(getattr(rt, "dense_verify_default", False))
         _round_lane_blockers = [
@@ -22918,6 +22924,8 @@ def generate_mtpk(
                     if not _rl.get("lookup_copy"):
                         _draft_total_rounds += 1
                         _draft_native_rounds += int(_rl["native"])
+                        # A dense round is a single draft + verify program.
+                        # record_round already counted its MLX reason once.
                         if _dense_loop is None and not _rl["native"]:
                             _request_decline_counters[
                                 f"round_program:{_rl.get('mlx_reason') or 'non_native'}"

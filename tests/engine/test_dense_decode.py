@@ -3,7 +3,7 @@
 from collections import Counter
 from types import SimpleNamespace
 
-from mtplx.engine.dense_decode import DenseDecode, qualified_default
+from mtplx.engine.dense_decode import DenseDecode, default_decline, qualified_default
 from mtplx.round_program import SWITCH, RoundLane, enabled
 
 
@@ -29,15 +29,38 @@ def test_dense_round_default_is_bound_to_measured_pack_device_and_overrides(monk
     assert qualified_default(pack, proofs)
     assert not qualified_default(pack, None)
     assert not qualified_default(pack, SimpleNamespace(identity=dict(proofs.identity, device="Apple M4")))
+    assert not qualified_default(pack, SimpleNamespace(identity=dict(proofs.identity, mlx="0.32.3")))
     assert not qualified_default(dict(pack, text_config=dict(text, dtype="float16")), proofs)
     assert not qualified_default(dict(pack, text_config=dict(text, hidden_size=4096)), proofs)
     assert not qualified_default(dict(pack, model_type="qwen3_5_moe"), proofs)
-    quant["language_model.model.layers.0.linear_attn.in_proj_z"] = matrix(6)
+    projection = "language_model.model.layers.0.linear_attn.in_proj_z"
+    misplaced = "language_model.model.layers.0.mlp.gate_proj"
+    quant[misplaced] = quant.pop(projection)
+    assert not qualified_default(pack, proofs)
+    quant[projection] = quant.pop(misplaced)
+    quant[projection] = matrix(6)
     assert not qualified_default(pack, proofs)
     monkeypatch.setenv(SWITCH, "0")
     assert not enabled(default=True)
     monkeypatch.setenv(SWITCH, "1")
     assert enabled()
+
+
+def test_dense_default_requires_matching_step_read_and_preserves_client_sampler():
+    from mtplx.sampling import SamplerConfig
+
+    sampler = SamplerConfig()
+    plan = SimpleNamespace(rows=65536)
+    bank = SimpleNamespace(_generic_read_plan=(20, 0.6, True))
+    backend = "linear_gdn_from_conv_tape"
+    assert default_decline(sampler, plan, "installed", backend, bank) is None
+    assert default_decline(SamplerConfig(top_p=1.0), plan, "installed", backend, bank) == "target_sampler"
+    assert default_decline(sampler, None, "declined:no_frspec_head", backend, bank) == (
+        "sampled_chain:declined:no_frspec_head"
+    )
+    for read in (None, (20, 1.0, True), (20, 0.6, False)):
+        bank._generic_read_plan = read
+        assert default_decline(sampler, plan, "installed", backend, bank) == "verify_step_read"
 
 
 def test_dense_executor_preserves_engine_shutdown_and_requires_a_confirmed_read(monkeypatch):

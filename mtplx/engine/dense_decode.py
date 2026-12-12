@@ -2,19 +2,18 @@
 
 from __future__ import annotations
 
+import logging
 from collections import Counter
 
 from . import runtime, sites_qwen35
+
+SAMPLER = (0.6, 0.95, 20)
 
 
 def qualified_default(config, proofs):
     """The measured 4B packing on M5 Max. All live first-use checks still apply."""
     from ..backends.candidate_shapes import DENSE_4B_SHAPE
 
-    device = getattr(proofs, "identity", None) or {}
-    if (device.get("device") != "Apple M5 Max" or device.get("rehearsal")
-            or device.get("architecture_override") or device.get("mlx") != "0.32.2"):
-        return False
     text = config.get("text_config") or {}
     if (config.get("model_type") != "qwen3_5" or text.get("dtype") != "bfloat16"
             or (text.get("hidden_size"), text.get("intermediate_size")) != DENSE_4B_SHAPE
@@ -31,8 +30,42 @@ def qualified_default(config, proofs):
         return False
     # 24 recurrent layers with five projections and eight attention layers
     # with four. Mixed-width attention needs separate qualification.
-    attention = [v for name, v in quant.items() if name.startswith("language_model.model.layers.")]
-    return len(attention) == 24 * 5 + 8 * 4 and all(affine(v, (8,)) for v in attention)
+    prefix = "language_model.model.layers."
+    if sum(name.startswith(prefix) for name in quant) != 24 * 5 + 8 * 4:
+        return False
+    for layer in range(32):
+        if layer % 4 == 3:
+            kind, names = "self_attn", ("q_proj", "k_proj", "v_proj", "o_proj")
+        else:
+            kind, names = "linear_attn", ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj")
+        if not all(affine(quant.get(f"{prefix}{layer}.{kind}.{name}"), (8,)) for name in names):
+            return False
+    device = getattr(proofs, "identity", None) or {}
+    if (device.get("device") != "Apple M5 Max" or device.get("rehearsal")
+            or device.get("architecture_override") or device.get("mlx") != "0.32.2"):
+        logging.getLogger(__name__).warning(
+            "Dense 4B round replay not qualified for device=%s mlx=%s rehearsal=%s architecture_override=%s",
+            device.get("device"), device.get("mlx"), device.get("rehearsal"), device.get("architecture_override"),
+        )
+        return False
+    return True
+
+
+def default_decline(sampler, plan, chain_status, backend, bank):
+    """Explain an unavailable checked round before constructing its draft or verify program."""
+    if (sampler.temperature, sampler.top_p, sampler.top_k) != SAMPLER:
+        return "target_sampler"
+    if plan is None:
+        return f"sampled_chain:{chain_status}"
+    if plan.rows != 65536:
+        return "compact_vocabulary"
+    if backend != "linear_gdn_from_conv_tape":
+        return "capture_backend"
+    if bank is None:
+        return "bank"
+    if getattr(bank, "_generic_read_plan", None) != (sampler.top_k, sampler.temperature, True):
+        return "verify_step_read"
+    return None
 
 
 def _policy_state(policy):
@@ -72,7 +105,7 @@ class DenseDecode:
         desc = draft_step._project_descriptor(plan.head.head)
         if desc is None or desc[1] != plan.rows or not plan.ascending:
             return None, "unqualified compact projection"
-        if (client_controls(sampler) or any((s.temperature, s.top_p, s.top_k) != (0.6, 0.95, 20)
+        if (client_controls(sampler) or any((s.temperature, s.top_p, s.top_k) != SAMPLER
                                             for s in (sampler, plan))):
             return None, "unqualified dense sampler"
         if policy is not None and not (
