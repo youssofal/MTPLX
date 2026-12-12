@@ -34490,7 +34490,10 @@ _MISSING_ATTR = object()
 _V3_FINAL_COMMIT_PRIORITY = 2
 
 
-def _stream_final_commit_priority(stats: Mapping[str, Any]) -> int:
+def _stream_final_commit_priority(stats: Mapping[str, Any], *, state: Any = None) -> int:
+    # A solo turn can end just as a different group takes the Inkling owner.
+    if getattr(getattr(state, "runtime", None), "backend_id", None) == "inkling2_loop":
+        return _V3_FINAL_COMMIT_PRIORITY
     if stats.get("scheduler_lane") in ("v3_continuous_batch", "inkling_mtp_batch"):
         return _V3_FINAL_COMMIT_PRIORITY
     return 0
@@ -59906,7 +59909,7 @@ def create_app(state: ServerState) -> FastAPI:
                                                 f"postcommit.stream.final:"
                                                 f"{session_id or 'stateless'}"
                                             ),
-                                            priority=_stream_final_commit_priority(generated["stats"]),
+                                            priority=_stream_final_commit_priority(generated["stats"], state=state),
                                         ).result()
                                         if not postcommit.get("stored"):
                                             generated["stats"][

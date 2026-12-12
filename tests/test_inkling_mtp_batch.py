@@ -653,6 +653,8 @@ def test_server_mtp_batch_validation_and_inkling_routing(monkeypatch):
         ),
         inkling_mtp_batch_service=fake_service,
     )
+    # A completed solo response can race the next group taking the owner.
+    assert srv._stream_final_commit_priority({"scheduler_lane": None}, state=state) > 1
     assert srv._use_live_mtp_batch(state, effective_mode="mtp") is False
     use_ink, checked = srv._use_live_inkling_mtp_batch(
         state, effective_mode="mtp", kwargs={"request_observability": {}}
