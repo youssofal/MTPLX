@@ -279,6 +279,8 @@ class _BatchSlot:
         self.dflash_decisions = Counter()
         self.dflash_widths = Counter()
         self.dflash_native_widths = Counter()
+        self.dflash_verify_widths = Counter()
+        self.dflash_native_verify_widths = Counter()
         self.dflash2_draft_native: int = 0
         self.dflash2_draft_total: int = 0
         self.dflash2_verify_native: int = 0
@@ -542,6 +544,8 @@ class _BatchSlot:
                     "drafter": "dflash2", "history": self.dflash_history, "copy": self.copy.tree_sources,
                     "decisions": dict(self.dflash_decisions),
                     "widths": dict(self.dflash_widths), "native_draft_widths": dict(self.dflash_native_widths),
+                    "verify_widths": dict(self.dflash_verify_widths),
+                    "native_verify_widths": dict(self.dflash_native_verify_widths),
                 },
             }
         elif self.dflash_history:
@@ -1734,6 +1738,7 @@ def _step_batch_dflash2_round(
     )
     btv_site = getattr(rt.model, "_mtplx_inkling_batch_tree_verify_site", None)
     btv_counters_before = getattr(btv_site, "counters", None) or {}
+    verify_calls_before = int(btv_counters_before.get("calls", 0) or 0)
     verify_native_before = int(btv_counters_before.get("native", 0) or 0)
     raw_btv_fb_before = btv_counters_before.get("fallback")
     verify_fallback_before = (
@@ -1762,7 +1767,8 @@ def _step_batch_dflash2_round(
                         norm_k = f"dflash2_verify_{norm_k}"
                     round_verify_declines[norm_k] = round_verify_declines.get(norm_k, 0) + diff
         if not round_verify_declines:
-            raw_reason = getattr(btv_site_after, "last_decline", None)
+            used_site = int(btv_counters_after.get("calls", 0) or 0) > verify_calls_before
+            raw_reason = getattr(btv_site_after, "last_decline", None) if used_site else "site_not_called"
             if raw_reason:
                 norm_k = str(raw_reason).strip().lower().replace(" ", "_")
                 if not norm_k.startswith("dflash2_verify_"):
@@ -1949,8 +1955,10 @@ def _step_batch_dflash2_round(
                     slot.dflash2_decline_counters.get(dk, 0) + dv
                 )
         slot.dflash2_verify_total += 1
+        slot.dflash_verify_widths[B] += 1
         if round_verify_native:
             slot.dflash2_verify_native += 1
+            slot.dflash_native_verify_widths[B] += 1
         else:
             for vk, vv in round_verify_declines.items():
                 slot.dflash2_decline_counters[vk] = (

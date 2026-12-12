@@ -77,3 +77,38 @@ def test_live_shared_draft_keeps_ids_and_honest_cpu_counters(monkeypatch, temper
         assert stages["native_draft_widths"] == {}
         assert out.stats.draft_native_rounds == 0
         assert out.stats.decline_counters["dflash2_draft_cpu_or_metal_off"] > 0
+
+
+@pytest.mark.parametrize("width", [1, 2, 4])
+def test_tree_cursor_operands_preserve_logits_and_commit_tapes(width):
+    from mtplx.models.inkling.cache import merge_inkling_caches
+    from mtplx.models.inkling.fast import batch_kernels as bk
+    from tests.test_inkling_w8_batch_dflash2_cpu import _make_tree
+
+    model = _tiny().model
+    caches = []
+    for b in range(width):
+        cache = model.make_cache()
+        ids = mx.arange(2 + 5*b, dtype=mx.int32)[None]
+        model.forward(ids, cache, None, ())
+        caches.append(cache)
+    merged = merge_inkling_caches(caches)
+    trees = [_make_tree([10, 11, 12, 13], [-1, 0, 1, 0]) for _ in range(width)]
+    args = (model, trees, merged)
+    plain = bk.prepare_batch_tree_verify_inputs(*args, capture_ids=model.capture_ids)
+    packed = bk.prepare_batch_tree_verify_inputs(*args, capture_ids=model.capture_ids, pack_nax=True)
+    for i, layer_id in enumerate(model.visit_order):
+        hist_start, count = (plain.flat_inputs[j][i] for j in (5, 6))
+        win = model.config["sliding_window_size"] if model.layers[layer_id].sliding else 0
+        cap = max(1, plain.kv_caps[i])
+        newest = mx.where(count > 0, (hist_start + count - 1) % cap, 0) if win else mx.zeros_like(count)
+        expected = mx.stack([count, count, newest, mx.full(count.shape, win, dtype=mx.int32)], axis=1)
+        np.testing.assert_array_equal(packed.flat_inputs[6][i], expected)
+
+    def run(panel):
+        return bk._batch_tree_verify_flat_forward(
+            model, panel.flat_inputs, B=width, W=4, capture_tuple=panel.capture_tuple,
+            nsplits_per_visit=panel.nsplits_per_visit, gpu=False,
+        )
+    for a, b in zip(run(plain), run(packed), strict=True):
+        np.testing.assert_array_equal(a, b)

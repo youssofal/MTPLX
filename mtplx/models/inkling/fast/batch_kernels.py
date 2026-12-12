@@ -1857,6 +1857,7 @@ def _try_attend_nax_multi_slot(
     max_hist: int | None = None,
     nsplits: int | None = None,
     gpu: bool,
+    nax_params: mx.array | None = None,
 ) -> mx.array | None:
     """Try W8-2 multi-slot NAX tree attention when available for ``B <= 4``."""
     B = int(q.shape[0])
@@ -1878,17 +1879,19 @@ def _try_attend_nax_multi_slot(
     ):
         return None
     win = int(window)
-    hc_i = mx.maximum(hist_count.astype(mx.int32).reshape(B), 0)
-    hc_u = hc_i.astype(mx.uint32)
-    if win > 0:
-        cap = max(1, int(kc.shape[2]))
-        hs_i = hist_start.astype(mx.int32).reshape(B)
-        newest_i = mx.where(hc_i > 0, (hs_i + hc_i - 1) % cap, 0)
-        win_u = mx.full((B,), win, dtype=mx.uint32)
-        params_mx = mx.stack([hc_u, hc_u, newest_i.astype(mx.uint32), win_u], axis=-1)
-    else:
-        zeros_u = mx.zeros((B,), dtype=mx.uint32)
-        params_mx = mx.stack([hc_u, hc_u, zeros_u, zeros_u], axis=-1)
+    params_mx = nax_params
+    if params_mx is None:
+        hc_i = mx.maximum(hist_count.astype(mx.int32).reshape(B), 0)
+        hc_u = hc_i.astype(mx.uint32)
+        if win > 0:
+            cap = max(1, int(kc.shape[2]))
+            hs_i = hist_start.astype(mx.int32).reshape(B)
+            newest_i = mx.where(hc_i > 0, (hs_i + hc_i - 1) % cap, 0)
+            win_u = mx.full((B,), win, dtype=mx.uint32)
+            params_mx = mx.stack([hc_u, hc_u, newest_i.astype(mx.uint32), win_u], axis=-1)
+        else:
+            zeros_u = mx.zeros((B,), dtype=mx.uint32)
+            params_mx = mx.stack([hc_u, hc_u, zeros_u, zeros_u], axis=-1)
     try:
         out = _attend_nax.attend_nax_multi_slot(
             q,
@@ -1937,6 +1940,7 @@ def batch_tree_rel_attend(
     max_hist: int | None = None,
     nsplits: int | None = None,
     use_metal: bool | None = None,
+    nax_params: mx.array | None = None,
 ) -> mx.array:
     """Zero-copy batched tree relative attention + sink + inline ``sigmoid(gate)``.
 
@@ -2016,6 +2020,7 @@ def batch_tree_rel_attend(
         max_hist=max_hist,
         nsplits=nsplits,
         gpu=gpu,
+        nax_params=nax_params,
     )
     if nax_out is not None:
         return nax_out
@@ -6208,6 +6213,7 @@ def prepare_batch_tree_verify_inputs(
     batch_cache: list[Any],
     *,
     capture_ids=(),
+    pack_nax: bool = False,
 ) -> BatchTreeVerifyPrepared:
     """Prepare pure-array flat inputs and static ``ReplaySite`` keys for batched tree verify.
 
@@ -6235,6 +6241,7 @@ def prepare_batch_tree_verify_inputs(
     B = len(trees)
 
     hs_rows: list[list[int]] = []
+    nax_rows = []
     hc_rows: list[list[int]] = []
     off_rows: list[list[int]] = []
     kv_caps: list[int] = []
@@ -6256,6 +6263,14 @@ def prepare_batch_tree_verify_inputs(
         max_hist = max(hc_list) if hc_list else 0
         win = window_size if layer.sliding else 0
         nsplits_list.append(_choose_attention_splits(max_hist, win, batch_size=B))
+        if pack_nax:
+            # History already lives on the host. Bind the final cursor as data instead of
+            # recording scalar maximum/subtract/remainder operations at every visit.
+            cap = max(1, kv_caps[-1])
+            nax_rows.append([
+                (count, count, (start + count - 1) % cap if win and count else 0, win)
+                for start, count in zip(hs_list, hc_list)
+            ])
 
         visit_arrays.append(kv.keys)
         visit_arrays.append(kv.values)
@@ -6268,7 +6283,7 @@ def prepare_batch_tree_verify_inputs(
 
     off_all = mx.array(off_rows, dtype=mx.int32)
     hs_all = mx.array(hs_rows, dtype=mx.int32)
-    hc_all = mx.array(hc_rows, dtype=mx.int32)
+    hc_all = mx.array(nax_rows, dtype=mx.uint32) if pack_nax else mx.array(hc_rows, dtype=mx.int32)
     flat_inputs = [ids, anc_masks, depths, hist_idx, off_all, hs_all, hc_all, *visit_arrays]
 
     kv_caps_tuple = tuple(kv_caps)
@@ -6456,7 +6471,8 @@ def _batch_tree_verify_flat_forward(
 
         off_arr = off_all[visit : visit + 1].reshape(B)
         hs_arr = hs_all[visit : visit + 1].reshape(B)
-        hc_arr = hc_all[visit : visit + 1].reshape(B)
+        nax_params = hc_all[visit] if hc_all.ndim == 3 else None
+        hc_arr = nax_params[:, 1].view(mx.int32) if nax_params is not None else hc_all[visit]
 
         # Stage A: Pre-attention depth read + controllers + input norms (flattened [1, M, D]).
         q_in, k_in, v_in = _batch_attn_inputs(layer, x_flat, closed_flat, msg_flat, gpu=gpu)
@@ -6580,6 +6596,7 @@ def _batch_tree_verify_flat_forward(
             rel_basis=rb_nax if use_nax_onfly else None,
             nsplits=nsplits_per_visit[visit],
             use_metal=gpu,
+            nax_params=nax_params,
         )
 
         # Stage C: Single-dispatch fused output projection + tree attn_sconv + residual.
@@ -6687,7 +6704,8 @@ def batch_tree_verify_step(
     """
     gpu = _metal_gpu_active() if use_metal is None else bool(use_metal)
     prepared = prepare_batch_tree_verify_inputs(
-        model, trees, batch_cache, capture_ids=capture_ids
+        model, trees, batch_cache, capture_ids=capture_ids,
+        pack_nax=_attend_nax_multi_slot_ready(len(trees), gpu=gpu),
     )
     B = prepared.batch_size
     W = prepared.total_width
@@ -6696,7 +6714,9 @@ def batch_tree_verify_step(
     conv_keep = prepared.conv_keep
 
     replay = _replay_site
-    if replay is None and gpu and B >= 2 and batch_native_replay_enabled():
+    # The last stream keeps its merged cache. Its B=1 tree is a distinct checked
+    # program, and can continue replaying after peers retire without a cache conversion.
+    if replay is None and gpu and batch_native_replay_enabled():
         from mtplx.engine import runtime as engine_runtime
 
         if engine_runtime.enabled():
