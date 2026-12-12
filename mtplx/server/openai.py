@@ -47241,6 +47241,7 @@ def _run_v3_scheduler_generation_dispatched(
         "v3_admission_waits": int(getattr(slot, "admission_waits", 0)),
         "v3_reserved_tokens": int(getattr(slot, "reserved_tokens", 0)),
         "v3_capacity_drain": bool(slot.metadata.get("v3_capacity_drain")),
+        "v3_capacity_waits": int(slot.metadata.get("v3_capacity_waits", 0)),
     }
     if "qwen4_mtp_receipt" in slot.metadata:
         from mtplx.batching.qwen4_mtp import request_stats

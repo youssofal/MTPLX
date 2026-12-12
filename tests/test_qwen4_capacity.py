@@ -121,6 +121,27 @@ def test_draining_reservation_tracks_compact_peers_cancel_and_late_serial_owner(
     assert sched.remaining_budget_bytes() == 50_000
 
 
+def test_one_blocked_growth_does_not_park_other_decoders():
+    hooks = DeterministicV3Hooks(tokens_per_decode_step=4)
+    hooks.suspended_solo = True
+    hooks.suspended_solo_rows = 4096
+    cfg = V3SchedulerConfig(max_lanes=2, total_kv_budget_bytes=26_000, kv_bytes_per_token=1,
+                            enable_prefix_coalescing=False, enable_cow_prefix=False)
+    sched = V3ContinuousScheduler(config=cfg, hooks=hooks)
+    sched.qwen4_capacity = Qwen4BatchCapacity(1, 0, 26_000, 8192)
+    large, small = [sched.submit(V3RequestSpec(
+        request_id=str(i), prompt_ids=[i] * n, max_tokens=256, verify_width=4,
+    )) for i, n in enumerate((4089, 128))]
+    for _ in range(32):
+        assert sched.step()
+    assert large.metadata["v3_capacity_waits"] == 1 and large.tokens_generated == 4
+    before = small.tokens_generated
+    assert sched.step() and small.tokens_generated == before + 4
+    hooks.suspended_solo = False
+    sched.run_until_idle()
+    assert small.tokens_generated == large.tokens_generated == 256
+
+
 def test_live_join_pause_and_departure_use_admitted_rows_and_private_storage(monkeypatch):
     from types import SimpleNamespace
 

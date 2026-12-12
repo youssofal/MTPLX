@@ -2482,7 +2482,9 @@ class V3ContinuousScheduler:
 
     def peer_prefill_limit(self) -> int:
         """Owner-thread hint at a serial prefill boundary. Queued-only work cannot run."""
-        if self._prefill or self._decode_ready:
+        if not self._deferred_peak_bytes and (
+            self._prefill or any(s.held_at_release_epoch != self._release_epoch for s in self._decode_ready)
+        ):
             return max(0, int(self.config.active_decode_prefill_chunk_tokens))
         return 0
 
@@ -2514,7 +2516,10 @@ class V3ContinuousScheduler:
             self._decode_ready = [s for s in self._decode_ready if not s.is_terminal]
             self._postcommit = deque(s for s in self._postcommit if not s.is_terminal)
             live_prefill = [s for s in self._prefill if not s.cancel_event.is_set()]
-            live_decode = [s for s in self._decode_ready if not s.cancel_event.is_set()]
+            live_decode = [
+                s for s in self._decode_ready
+                if not s.cancel_event.is_set() and s.held_at_release_epoch != self._release_epoch
+            ]
             has_prefill = bool(live_prefill)
             has_decode = bool(live_decode)
             has_post = bool(self._postcommit)
@@ -2829,6 +2834,8 @@ class V3ContinuousScheduler:
         """Extend before verification writes. Peers pause only between committed rounds."""
         if self._draining is not None:
             return [self._draining] if self._draining.phase == RequestPhase.DECODE_READY else []
+        if self._serial_peer:
+            ready = [s for s in ready if s.held_at_release_epoch != self._release_epoch]
         growing = [
             s for s in ready if s.total_context_tokens + s.verify_width > s.reserved_tokens
         ]
@@ -2849,7 +2856,12 @@ class V3ContinuousScheduler:
         for s, old in zip(growing, previous):
             s.reserved_tokens = old
         if self._serial_peer:
-            return []  # Yield to the suspended owner. Its return frees the reserve.
+            # Only these rows need new storage. Keep serving their peers
+            # and retry the reservation once an owner or slot releases it.
+            for s in growing:
+                s.held_at_release_epoch = self._release_epoch
+                s.metadata["v3_capacity_waits"] = s.metadata.get("v3_capacity_waits", 0) + 1
+            return [s for s in ready if s.held_at_release_epoch != self._release_epoch]
         # The entry price guarantees a complete answer for the largest
         # row plus compact private tails for every paused peer.
         owner = self._draining = max(slots, key=lambda s: s.reserved_tokens)
@@ -3326,7 +3338,7 @@ class V3ContinuousScheduler:
                     self.qwen4_capacity.bytes_per_row if self.qwen4_capacity is not None else None
                 ),
                 "qwen4_draining_slot": self._draining.slot_id if self._draining is not None else None,
-                "qwen4_solo_reserved_rows": self._serial_rows,
+                "qwen4_solo_reserved_rows": self._serial_rows if self._active or self._waiting else 0,
                 "qwen4_deferred_peak_bytes": self._deferred_peak_bytes,
                 "remaining_budget_bytes": self.remaining_budget_bytes(),
                 "release_epoch": self._release_epoch,
