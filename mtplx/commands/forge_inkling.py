@@ -241,6 +241,8 @@ def write_pack_metadata(staged: Path, recipe: str) -> dict:
     }
     if "mtplx_inkling_rotation" in config:
         manifest["mtplx_inkling_rotation"] = config["mtplx_inkling_rotation"]
+    if "mtplx_inkling_calibration" in config:
+        manifest["mtplx_inkling_calibration"] = config["mtplx_inkling_calibration"]
     _write_model_card(staged, manifest)
     (staged / "mtplx-pack.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest

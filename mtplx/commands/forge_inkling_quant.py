@@ -12,6 +12,7 @@ the pinned upstream before it is moved into place: the vision tower (count, dtyp
 every tensor, ``vision_config``) and the drafter file. A failed audit leaves no pack behind.
 """
 
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -456,7 +457,15 @@ def _order(key: str):
 
 
 def build_pack(source: Path, destination: Path, recipe: str, *, rounding: str = "mse",
-               receipt: Path | None = None, checkpoint=None) -> dict:
+               receipt: Path | None = None, checkpoint=None,
+               activation_moments: Callable[[str], np.ndarray] | None = None) -> dict:
+    """An optional offline provider returns XᵀX for each named projection or head.
+
+    Use original model inputs over all visits, including the distinct K/V reads on
+    repeated layers. Embedding lookups and expert formats keep the recipe's layout.
+    """
+    if activation_moments is not None and recipe not in V2_LAYOUTS:
+        raise ValueError("Inkling activation calibration requires a V2 recipe")
     if recipe == "quality":
         return stage_native_pack(source, destination, recipe=recipe)
     if recipe not in RECIPES:
@@ -500,7 +509,7 @@ def build_pack(source: Path, destination: Path, recipe: str, *, rounding: str = 
             if "codes" not in state:
                 entry = header[key]
                 if v2:
-                    codes, scales, biases, info = v2.affine(key, bits, group)
+                    codes, scales, biases, info = v2.affine(key, bits, group, activation_moments=activation_moments)
                 else:
                     matrix = (_decoded_fp8_experts(source_target, data_start, header, key)
                               if entry["dtype"] == "F8_E4M3" else _source_matrix(source_target, data_start, entry, key))
@@ -598,13 +607,18 @@ def build_pack(source: Path, destination: Path, recipe: str, *, rounding: str = 
         config["mtplx_inkling_precision"] = {
             key: {"bits": bits, "group_size": group} for key, (bits, group) in sorted(layouts.items())
         }
+        if activation_moments is not None:
+            hashes = {key: stats[key]["moment_sha256"] for key in sorted(layouts) if key != EMBED}
+            config["mtplx_inkling_calibration"] = {
+                "version": 1, "moments_sha256": hashlib.sha256(json.dumps(hashes).encode()).hexdigest(),
+            }
         fp4_layers = sorted({int(_EXPERTS.fullmatch(key).group(1)) for key in fp4_layouts})
         if recipe.endswith("-nvfp4w") and fp4_layers:
             config["mtplx_inkling_expert_storage"] = {str(layer): NVFP4 for layer in fp4_layers}
         (staged / "config.json").write_text(json.dumps(config, indent=2) + "\n")
         (staged / "model.safetensors.index.json").write_text(
             json.dumps({"metadata": {"total_size": sum(_nbytes(i[1], i[2]) for i in entries)}, "weight_map": index},
-                       indent=2) + "\n"
+                       indent=2 if activation_moments is None else None) + "\n"
         )
         if v2:
             shutil.copyfile(source / draft_name, staged / draft_name)

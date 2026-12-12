@@ -1,5 +1,7 @@
 """CPU-only Inkling V2 conversion, bounded by one packed matrix and one working tile."""
 
+import hashlib
+
 import numpy as np
 
 from mtplx.models.inkling.hadamard import ORDERS, fold
@@ -89,6 +91,71 @@ def recode_expert(raw, exponents):
     return codes, scales, amax, best.sum(dtype=np.float64), norm
 
 
+class AffineFit:
+    """Minimize weighted output error for an existing affine layout, one group at a time."""
+
+    def __init__(self, moment, bits, group):
+        n = len(moment)
+        h = (moment + moment.T) * 0.5
+        if not np.isfinite(h).all() or np.trace(h) <= 0:
+            raise ValueError("Expected a finite, non-empty projection moment")
+        self.bits, self.group = bits, group
+        # Shrink the sampled moment toward independent channels and a flat prior.
+        h = h / np.diag(h).mean()
+        h.flat[::n + 1] += .32 * np.diag(h) + .08
+        # Least squares projection onto the space of per-group offsets. The indicator
+        # matrix P is implicit. Sum columns instead of materializing H @ P.
+        hp = h.reshape(n, -1, group).sum(2)
+        self.project = np.linalg.solve(hp.reshape(-1, group, n // group).sum(1), hp.T).T
+        # Reverse Cholesky gives H = U Uᵀ. Column j of the error times U depends
+        # only on columns through j, so compensate from the already packed prefix.
+        u = np.linalg.cholesky(h[::-1, ::-1])[::-1, ::-1]
+        self.importance = np.diag(u) ** 2
+        self.feedback = np.asfortranarray(u / np.diag(u))
+        self.sweep = np.asfortranarray(h / np.diag(h))
+        np.fill_diagonal(self.feedback, 0)
+        np.fill_diagonal(self.sweep, 0)
+
+    def fit(self, x, checkpoint):
+        rows, width = x.shape
+        group = self.group
+        codes = np.empty(x.shape, np.uint8)
+        scales = np.empty((rows, width // group), np.float32)
+        biases = np.empty_like(scales)
+        previous = x
+        for step in range(3):
+            # First fit the grids in order. Then update each code against all the
+            # other columns, with the most recent changes included exactly once.
+            feedback = self.feedback if not step else self.sweep
+            adjusted = x if not step else x + (x - previous) @ feedback
+            delta = np.empty_like(x)
+            for index, start in enumerate(range(0, width, group)):
+                checkpoint()
+                sl = slice(start, start + group)
+                block = adjusted[:, sl].copy()
+                if start:
+                    block += delta[:, :start] @ feedback[:start, sl]
+                if not step:
+                    _, scale, bias = fit_groups(block, self.bits, self.importance[None, sl])
+                    scales[:, index], biases[:, index] = scale[:, 0], bias[:, 0]
+                scale, bias = scales[:, index], biases[:, index]
+                target = np.asfortranarray(block - bias[:, None])
+                change = np.empty_like(target)
+                for j in range(group):
+                    column = target[:, j]
+                    if j:
+                        column += change[:, :j] @ feedback[start:start + j, start + j]
+                    code = np.clip(np.rint(column / scale), 0, (1 << self.bits) - 1)
+                    codes[:, start + j] = code
+                    change[:, j] = previous[:, start + j] - (code * scale + bias)
+                delta[:, sl] = change
+            values = codes.reshape(rows, -1, group) * scales[..., None]
+            error = x - (values + biases[..., None]).reshape(x.shape)
+            biases = _round_bf16(biases + error @ self.project)
+            previous = (values + biases[..., None]).reshape(x.shape)
+        return codes, scales, biases
+
+
 class Conversion:
     def __init__(self, path, start, header, checkpoint, recipe):
         self.path, self.start, self.header = path, start, header
@@ -126,30 +193,45 @@ class Conversion:
         power = np.square(gain)
         return power + 0.25 * power.mean()
 
-    def affine(self, key, bits, group):
+    def affine(self, key, bits, group, *, activation_moments=None):
         src = self.folded[key] if key in self.folded else self.source(key)
         rows, width = src.shape
         codes = np.empty((rows, width * bits // 32), np.uint32)
         scales = np.empty((rows, width // group), np.uint16)
         biases = np.empty_like(scales)
         imp = self.importance(key).reshape(-1, group)
+        fit = None
+        info = {}
+        if activation_moments is not None and key != EMBED:
+            moment = np.ascontiguousarray(activation_moments(key), dtype=np.float32)
+            if moment.shape != (width, width):
+                raise ValueError(f"{key} requires an input second moment of shape {(width, width)}")
+            fit = AffineFit(moment, bits, group)
+            info["moment_sha256"] = hashlib.sha256(moment).hexdigest()
+        tile_rows = 1536 if fit else 512
         err = norm = werr = wnorm = 0.
-        for i in range(0, rows, 512):
+        for i in range(0, rows, tile_rows):
             self.checkpoint()
-            tile = src[i:i + 512]
+            batch = slice(i, i + tile_rows)
+            tile = src[batch]
             x = (tile if tile.dtype == np.float32 else bf16_to_f32(tile)).reshape(-1, group)
             weight = np.tile(imp, (len(tile), 1))
-            q, s, b = fit_groups(x, bits, weight)
-            codes[i:i + 512] = pack_codes(q.reshape(-1, width), bits)
-            scales[i:i + 512] = f32_to_bf16(s).reshape(len(tile), -1)
-            biases[i:i + 512] = f32_to_bf16(b).reshape(len(tile), -1)
+            if fit:
+                q, s, b = fit.fit(x.reshape(-1, width), self.checkpoint)
+                q, s, b = q.reshape(-1, group), s.reshape(-1, 1), b.reshape(-1, 1)
+            else:
+                q, s, b = fit_groups(x, bits, weight)
+            codes[batch] = pack_codes(q.reshape(-1, width), bits)
+            scales[batch] = f32_to_bf16(s).reshape(len(tile), -1)
+            biases[batch] = f32_to_bf16(b).reshape(len(tile), -1)
             residual, power = np.square(q * s + b - x), np.square(x)
             err += residual.sum(dtype=np.float64)
             norm += power.sum(dtype=np.float64)
             werr += (weight * residual).sum(dtype=np.float64)
             wnorm += (weight * power).sum(dtype=np.float64)
-        return codes, scales, biases, {"relative_rms_error": float(np.sqrt(err / norm)),
-                                       "gain_weighted_relative_rms_error": float(np.sqrt(werr / wnorm))}
+        info["relative_rms_error"] = float(np.sqrt(err / norm))
+        info["gain_weighted_relative_rms_error"] = float(np.sqrt(werr / wnorm))
+        return codes, scales, biases, info
 
     def experts(self, key):
         src, exp = self.source(key), self.source(key + "_scale")

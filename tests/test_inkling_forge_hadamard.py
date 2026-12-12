@@ -9,7 +9,7 @@ from mtplx.commands.forge_inkling_quant import (
     _E2M1, _E4M3, NVFP4_DENOMINATOR, bf16_to_f32, f32_to_bf16, matrix_layout,
     nvfp4_quantize,
 )
-from mtplx.commands.forge_inkling_v2 import fit_groups, recode_expert
+from mtplx.commands.forge_inkling_v2 import AffineFit, fit_groups, recode_expert
 from mtplx.models.inkling.hadamard import KEY, descriptor, fold, validate
 
 
@@ -84,3 +84,32 @@ def test_affine_grid_is_finite_and_uses_stored_endpoints(bits, group):
         assert np.array_equal(p, bf16_to_f32(f32_to_bf16(p)))
     assert np.isfinite(q * s + b).all() and np.all(s != 0)
     np.testing.assert_array_equal(q, np.clip(np.rint((x - b) / s), 0, (1 << bits) - 1))
+
+
+@pytest.mark.parametrize("bits,group", [(4, 64), (8, 128)])
+def test_activation_fit_reduces_error_on_unseen_correlated_inputs(bits, group):
+    rng = np.random.default_rng(4901)
+    basis = rng.standard_normal((16, 256), dtype=np.float32)
+
+    def inputs():
+        return rng.standard_normal((512, 16), dtype=np.float32) @ basis + rng.standard_normal(
+            (512, 256), dtype=np.float32
+        ) * 0.3
+
+    train, held_out = inputs(), inputs()
+    weight = rng.standard_normal((32, 256), dtype=np.float32)
+    weight[0] = 0
+    fit = AffineFit(train.T @ train, bits, group)
+    codes, scales, biases = fit.fit(weight, lambda: None)
+    assert codes.dtype == np.uint8 and codes.max() < 1 << bits
+    for a in (scales, biases):
+        np.testing.assert_array_equal(a, bf16_to_f32(f32_to_bf16(a)))
+    actual = (codes.reshape(-1, group) * scales.reshape(-1, 1) + biases.reshape(-1, 1)).reshape(weight.shape)
+    q, s, b = fit_groups(weight.reshape(-1, group), bits, np.ones((1, group), np.float32))
+    baseline = (q * s + b).reshape(weight.shape)
+    assert np.linalg.norm(held_out @ (actual - weight).T) < np.linalg.norm(held_out @ (baseline - weight).T)
+
+
+def test_activation_fit_refuses_missing_calibration_signal():
+    with pytest.raises(ValueError, match="moment"):
+        AffineFit(np.zeros((128, 128), np.float32), 4, 64)
