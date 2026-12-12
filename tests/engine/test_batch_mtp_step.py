@@ -1,6 +1,7 @@
 """Host-side checks of the Qwen4 shared round at its scheduler boundary."""
 
 from collections import OrderedDict
+from io import StringIO
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -11,6 +12,32 @@ import pytest
 
 from mtplx.batching.qwen4_mtp import _STOP, request_stats
 from mtplx.batching.v3_scheduler import V3DecodeStepResult
+
+
+def test_shared_index_ranges_keep_independent_live_cache_positions():
+    from mtplx.batching.qwen4_mtp_graph import _GraphCache
+
+    @mx.compile
+    def write(cursor, raw, a, b):
+        draft = _GraphCache((None, None, a, None), cursor[:, 0], None, 0, 4)
+        target = _GraphCache((None, None, b, None), cursor[:, 1], None, 0, 4, arange=draft.arange)
+        draft.write_raw_batched(raw)
+        target.write_raw_batched(-raw)
+        return draft.raw_keys, target.raw_keys
+
+    with mx.stream(mx.cpu):
+        raw = mx.array([[[1], [2], [3]], [[4], [5], [6]]])
+        for offsets in ([[1, 3], [2, 1]], [[3, 0], [0, 2]]):
+            banks = write(mx.array(offsets), raw, mx.zeros((2, 6, 1)), mx.zeros((2, 6, 1)))
+            dot = StringIO()
+            mx.export_to_dot(dot, *banks)
+            # One row range and one width range shared by both writes.
+            assert dot.getvalue().count('label ="Arange"') <= 2
+            for col, bank in enumerate(banks):
+                expected = np.zeros(bank.shape)
+                for row, pos in enumerate(offsets):
+                    expected[row, pos[col]:pos[col] + 3] = (1 - 2 * col) * np.asarray(raw[row])
+                np.testing.assert_array_equal(np.asarray(bank), expected)
 
 
 @pytest.mark.parametrize("all_copy", [False, True])

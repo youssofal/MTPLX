@@ -18,17 +18,20 @@ from ..models import qwen4_exp as q4
 class _GraphCache(q4.BatchedQSACache):
     """Bank capacities are static. Positions and image shifts are graph inputs."""
 
-    def __init__(self, arrays, offsets, delta, blocks, ratio):
+    def __init__(self, arrays, offsets, delta, blocks, ratio, *, arange=None):
         self.keys, self.values, self.raw_keys, self.pooled = arrays
         self.batch_size = offsets.size
         self.ratio = ratio
         self.compiled_offsets = mx.contiguous(offsets)
         self.rope_delta = delta
         self.compiled_blocks = blocks
-        self.rows = mx.arange(offsets.size, dtype=mx.int32)
+        # MLX emits a launch for each arange. Share only the short integer
+        # ranges within this trace. Live offsets and image shifts stay per row.
+        self.arange = arange or lru_cache(None)(mx.arange)
+        self.rows = self.arange(offsets.size)
 
     def write_raw_batched(self, raw):
-        col = self.compiled_offsets[:, None] + mx.arange(raw.shape[1])
+        col = self.compiled_offsets[:, None] + self.arange(raw.shape[1])
         self.raw_keys[self.rows[:, None], col] = raw
 
     def compiled_pool(self, indexer, width):
@@ -37,7 +40,7 @@ class _GraphCache(q4.BatchedQSACache):
         r = self.ratio
         block = self.compiled_offsets // r
         start = block * r
-        raw = self.raw_keys[self.rows[:, None], start[:, None] + mx.arange(r)]
+        raw = self.raw_keys[self.rows[:, None], start[:, None] + self.arange(r)]
         avg = raw.astype(mx.float32).mean(axis=1, keepdims=True).astype(raw.dtype)
         shifted = self.rope_delta is not None and indexer._mrope_axes is not None and q4.vision_qsa_enabled()
         pos = start + self.rope_delta if shifted else start
@@ -52,8 +55,8 @@ class _GraphCache(q4.BatchedQSACache):
 
     def update_kv_batched(self, k, v):
         width = k.shape[2]
-        col = self.compiled_offsets[:, None, None] + mx.arange(width)
-        idx = self.rows[:, None, None], mx.arange(k.shape[1])[None, :, None], col
+        col = self.compiled_offsets[:, None, None] + self.arange(width)
+        idx = self.rows[:, None, None], self.arange(k.shape[1])[None, :, None], col
         self.keys[idx] = k
         self.values[idx] = v
         self.compiled_offsets = self.compiled_offsets + width
@@ -257,7 +260,7 @@ class RoundGraph:
                 before.append(state)
             else:
                 entry = _GraphCache(tuple(next(flat) for _ in range(4)), cursor[:, 1],
-                                    cursor[:, 3], self.blocks, self.ratio)
+                                    cursor[:, 3], self.blocks, self.ratio, arange=draft.arange)
                 before.append(None)
             target.append(entry)
         with attention_phase("decode_verify"), q4.verify_capture_scope(), q4.compiled_verify_ple_scope(aux):
@@ -270,7 +273,7 @@ class RoundGraph:
             logits, ids[:, 1:], proposals, self.samplers, draws[:, 1, :-1], draws[:, 2, :],
         )
         keep, packet, positions = _commit_packet(cursor, ids, raw, final, meta)
-        rows = mx.arange(ids.shape[0], dtype=mx.int32)
+        rows = draft.arange(ids.shape[0])
         nxt = mx.contiguous(wide[rows, keep - 1][:, None, :])
         # A copy skips the entire drafter, including its first cache write.
         if prior is None:
