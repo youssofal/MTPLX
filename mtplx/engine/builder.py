@@ -107,6 +107,10 @@ def _constant_read_size(step: tuple, trace_id: int) -> int | None:
             and len(bindings) == 13 and not inline):
         # gdn_batched_commit reads meta[0..8] as uint32.
         slot, size = 10, 9 * 4
+    elif (name.startswith("custom_kernel_mtplx_qsa_verify_pooled_scores_h")
+          and len(bindings) == 6 and [arg for arg, _ in inline] == [1, 3]):
+        # Pooled scoring reads only meta[0] (the active uint32 block count).
+        slot, size = 6, 4
     elif (name == "gg1_copyint32int32" and len(bindings) == 2
           and step[7] and step[8] == (1, 1, 1)
           and inline == [(3, bytes(8)), (4, bytes(8))]):

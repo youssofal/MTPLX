@@ -31,7 +31,13 @@ def _commit():
                     for j in range(13)])
 
 
-@pytest.mark.parametrize("launch,width,allocation", [(_commit, 36, 48), (_commit, 36, 72), (_copy, 4, 6)])
+def _pooled():
+    return _launch("custom_kernel_mtplx_qsa_verify_pooled_scores_h4_d128_r4_div0__float",
+                   [(i, 1, 0, "r") for i in (0, 2, 4, 5)] + [(6, 0, 0, "r"), (7, 2, 0, "w")],
+                   [(1, bytes(16)), (3, bytes(12))])
+
+
+@pytest.mark.parametrize("launch,width,allocation", [(_commit, 36, 48), (_commit, 36, 72), (_copy, 4, 6), (_pooled, 4, 6)])
 def test_only_unread_allocation_slack_is_excluded(launch, width, allocation):
     step = launch()
     live = bytes(range(width))
