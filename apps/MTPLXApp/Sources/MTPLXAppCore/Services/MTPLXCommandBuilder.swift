@@ -180,6 +180,25 @@ public struct MTPLXCommandBuilder: Sendable {
         throw MTPLXCommandBuilderError.executableNotFound("mtplx")
     }
 
+    /// These local recipes have engine preflight checks even before catalog
+    /// registration. The manifest selects strict checks, never grants trust.
+    private static func declaresLocalV2Pack(_ model: String) -> Bool {
+        guard let folder = MTPLXModelOption.canonicalFolderPath(model) else { return false }
+        if let pack = MTPLXModelOption.readJSONObject(at: "\(folder)/mtplx-pack.json"),
+           pack["source"] as? String == "thinkingmachines/Inkling-2-Mini",
+           let recipe = pack["recipe"] as? String,
+           ["bare-speed-v2", "speed-v2"].contains(recipe),
+           pack["mtplx_inkling_calibration"] is [String: Any],
+           pack["mtplx_inkling_rotation"] is [String: Any] {
+            return true
+        }
+        guard let runtime = MTPLXRuntimeMetadata.read(at: "\(folder)/mtplx_runtime.json") else { return false }
+        return runtime.archId == "qwen3-next-mtp"
+            && runtime.baseTrunk == "Qwen/Qwen3.5-4B"
+            && runtime.artifactRole == "forge-local"
+            && runtime.publicModelID == "Qwen3.5-4B-MTPLX-Optimized-Speed-V2-6bit"
+    }
+
     /// Build the `mtplx serve …` arg list. When `target` is provided,
     /// its preset overrides the target-owned knobs for scheduler,
     /// batching, and SSD enablement so the picker semantically matches
@@ -383,14 +402,9 @@ public struct MTPLXCommandBuilder: Sendable {
         if let launchID, !launchID.isEmpty {
             arguments.append(contentsOf: ["--app-launch-id", launchID])
         }
-        // Official catalog packs - verified via catalog id, HF cache parent,
-        // exact catalog candidate path, owner-qualified pull folder, or on-disk
-        // metadata (never bare custom folder basename alone) - go through real
-        // preflight verification on both App and CLI and never receive
-        // `--unsafe-force-unverified`. Custom HF repos and unregistered local
-        // folders that are architecture-compatible but not release-verified still
-        // attempt the real start so the app surfaces the loader result.
-        if !MTPLXModelOption.representsOfficialCatalogPack(configuration.model) {
+        // Keep the custom-model opt-in only for models outside strict preflight.
+        if !MTPLXModelOption.representsOfficialCatalogPack(configuration.model),
+           !Self.declaresLocalV2Pack(configuration.model) {
             arguments.append("--unsafe-force-unverified")
         }
         arguments.append("--yes")

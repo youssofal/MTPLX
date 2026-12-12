@@ -13038,6 +13038,30 @@ final class Lane7AppCLIParityTests: XCTestCase {
         }
     }
 
+    func testLocalV2ManifestsUsePreflightWithoutCatalogIdentity() throws {
+        let dir = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (builder, fake) = try makeBuilder(in: dir)
+        let qwen = #"{"arch_id":"qwen3-next-mtp","artifact_role":"forge-local","base_trunk":"Qwen/Qwen3.5-4B","public_model_id":"Qwen3.5-4B-MTPLX-Optimized-Speed-V2-6bit"}"#
+        let inkling = #"{"source":"thinkingmachines/Inkling-2-Mini","recipe":"bare-speed-v2","mtplx_inkling_calibration":{"version":1},"mtplx_inkling_rotation":{"type":"signed-sylvester"}}"#
+        let cases = [
+            ("mtplx_runtime.json", qwen, true),
+            ("mtplx-pack.json", inkling, true),
+            ("mtplx-pack.json", inkling.replacingOccurrences(of: "bare-speed-v2", with: "speed-v2"), true),
+            ("mtplx-pack.json", inkling.replacingOccurrences(of: "bare-speed-v2", with: "custom"), false),
+            ("mtplx_runtime.json", qwen.replacingOccurrences(of: "V2-6bit", with: "Custom"), false),
+        ]
+        for (index, (file, manifest, strict)) in cases.enumerated() {
+            let folder = dir.appendingPathComponent("local-\(index)", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try manifest.write(to: folder.appendingPathComponent(file), atomically: true, encoding: .utf8)
+            XCTAssertFalse(MTPLXModelOption.representsOfficialCatalogPack(folder.path))
+            let config = MTPLXAppConfiguration(executablePath: fake.path, model: folder.path, profile: "auto")
+            let command = try builder.buildServeCommand(configuration: config, target: .chat)
+            XCTAssertEqual(command.arguments.contains("--unsafe-force-unverified"), !strict, "case \(index)")
+        }
+    }
+
     func testUnsafeForceUnverifiedOnlyEmittedForUnregisteredModels() throws {
         let dir = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
