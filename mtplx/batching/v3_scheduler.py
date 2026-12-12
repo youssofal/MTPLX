@@ -2306,11 +2306,8 @@ class V3ContinuousScheduler:
                         if impossible or (not self._active and not self._serial_peer):
                             # Cannot fit even alone on an empty machine -> structured refusal!
                             del self._waiting[idx]
-                            leader_tkt = slot.prefix_ticket if slot.is_prefix_leader else None
-                            if slot.cow_view is not None:
-                                slot.cow_view.close()
-                                slot.cow_view = None
-                            reason = "zero_admission_budget" if rem_budget <= 0 else "exceeds_total_budget"
+                            zero_ceiling = ceiling is not None and ceiling <= 0
+                            reason = "zero_admission_budget" if zero_ceiling else "exceeds_total_budget"
                             slot.phase = RequestPhase.FAILED
                             slot.stop_reason = StopReason.ERROR
                             slot.refusal = PrefixWaitRefusal(
@@ -2322,12 +2319,10 @@ class V3ContinuousScheduler:
                             slot.error = V3AdmissionRefusalError(reason, slot.refusal.to_dict())
                             slot.finished_s = now
                             self.stats.refused += 1
-                            if rem_budget <= 0:
+                            if zero_ceiling:
                                 self.stats.zero_budget_refusals += 1
                             self._record_finished_locked(slot)
                             terminals.append(slot)
-                            if leader_tkt is not None:
-                                self.prefix_waiter.cancel_leader(leader_tkt, reason=reason)
                             continue
 
                         # Cannot fit alongside active slots -> hold at this epoch and CONTINUE SCANNING!
@@ -2454,9 +2449,17 @@ class V3ContinuousScheduler:
                 if not admitted_this_pass:
                     break
 
+        # A promoted leader may be cancelled between the initial sweep and
+        # admission, or refused when its full (uncached) cost becomes known.
+        # The handoff can wake another writer and must run outside our lock.
+        for slot in terminals:
+            if slot.is_prefix_leader and slot.prefix_ticket is not None:
+                self.prefix_waiter.cancel_leader(
+                    slot.prefix_ticket, reason=slot.refusal.reason if slot.refusal else "leader_cancelled",
+                )
         if terminals:
             self._notify_terminals(terminals)
-        return admitted_any
+        return admitted_any or bool(terminals)
 
     def peer_prefill_limit(self) -> int:
         """Owner-thread hint at a serial prefill boundary. Queued-only work cannot run."""
@@ -2574,7 +2577,9 @@ class V3ContinuousScheduler:
             if slot is None:
                 return False
             if slot.cancel_event.is_set():
-                return self._drain_cancelled()
+                # A cancellation raced the initial sweep. Run that sweep on
+                # the next step, outside this lock, before any more writes.
+                return True
             remaining = slot.remaining_prefill_tokens
             cb_chunk = self.config.device_profile.prefill_chunk_tokens_for_context(
                 remaining,
@@ -2828,7 +2833,7 @@ class V3ContinuousScheduler:
             self._decode_ready = [s for s in self._decode_ready if not s.is_terminal]
             ready = [s for s in self._decode_ready if not s.cancel_event.is_set() and not s.is_terminal]
             if not ready:
-                return self._drain_cancelled()
+                return bool(self._decode_ready)  # drain raced cancellations outside this lock
             if self.qwen4_capacity is not None:
                 ready = self._reserve_decode_locked(ready)
                 if not ready:

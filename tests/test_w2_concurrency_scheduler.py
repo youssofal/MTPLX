@@ -1065,6 +1065,56 @@ def test_scheduler_mid_flight_leader_cancel_hands_off_to_follower():
     assert sched.cow_store.stats()["active_leases"] == 0
 
 
+@pytest.mark.parametrize("stop", ["before_wake", "before_admit", "refused"])
+def test_promoted_leader_never_strands_followers(stop, monkeypatch):
+    sched = V3ContinuousScheduler(
+        config=V3SchedulerConfig(max_lanes=3, prefill_chunk_tokens=128, total_kv_budget_bytes=2000,
+                                 kv_bytes_per_token=1),
+        hooks=DeterministicV3Hooks(),
+    )
+    leader, next_up, survivor = [
+        sched.submit(V3RequestSpec(request_id=str(i), prompt_ids=[1] * 512, max_tokens=2))
+        for i in range(3)
+    ]
+    cancel = sched.prefix_waiter.cancel_leader
+    handoffs = []
+
+    def handoff(ticket, **kwargs):
+        handoffs.append((ticket.request_id, sched._lock._is_owned()))
+        return cancel(ticket, **kwargs)
+
+    monkeypatch.setattr(sched.prefix_waiter, "cancel_leader", handoff)
+    sched.step()
+    assert sched.cancel(leader.request_id)
+    if stop == "before_wake":
+        assert sched.cancel(next_up.request_id)
+    else:
+        assert sched._wake_prefix_followers() and next_up.is_prefix_leader
+        if stop == "before_admit":
+            next_up.cancel_event.set()
+        else:
+            next_up.remaining_budget_override = 100
+        sched._admit_waiting()
+    sched.run_until_idle(max_steps=25)
+    assert handoffs == [("0", False), ("1", False)]
+    assert survivor.phase == RequestPhase.FINISHED
+    assert sched.prefix_waiter.stats()["active_flights"] == 0
+
+
+def test_hard_refusals_use_the_ceiling_even_when_the_live_budget_is_empty():
+    cfg = V3SchedulerConfig(max_lanes=3, total_kv_budget_bytes=1000, enable_prefix_coalescing=False)
+    sched = V3ContinuousScheduler(config=cfg, hooks=DeterministicV3Hooks())
+    sched.submit(V3RequestSpec(request_id="full", prompt_ids=[1], max_tokens=2, explicit_memory_bytes=1000))
+    zero = sched.submit(V3RequestSpec(
+        request_id="zero", prompt_ids=[1], explicit_memory_bytes=0, remaining_budget_override=0,
+    ))
+    huge = sched.submit(V3RequestSpec(request_id="huge", prompt_ids=[2], explicit_memory_bytes=1001))
+    sched.step()
+    assert zero.refusal.reason == "zero_admission_budget"
+    assert huge.refusal.reason == "exceeds_total_budget"
+    assert sched.stats.zero_budget_refusals == 1
+
+
 def test_zero_budget_follower_clean_refusal_never_hangs():
     store = CowPrefixStore()
     waiter = MtplxPrefixWaiter(cow_store=store)

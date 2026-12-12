@@ -925,7 +925,10 @@ class MtplxPrefixWaiter:
 
         # Deliver notifications strictly outside self._lock.
         for ticket, outcome in deliveries:
-            ticket._deliver(outcome)
+            if not ticket._deliver(outcome) and outcome.promoted_ticket is not None:
+                # Cancellation won between moving the flight and delivering
+                # its ticket. No scheduler can ever pick that writer up.
+                return self.cancel_leader(outcome.promoted_ticket)
         return promoted_leader
 
     def cancel_follower(self, follower_ticket: PrefixWaitTicket) -> bool:
@@ -946,8 +949,8 @@ class MtplxPrefixWaiter:
                 flight.followers = kept
                 if removed:
                     self._follower_cancellations += 1
-        if removed:
-            follower_ticket._deliver(
+        if removed or follower_ticket.cancel_event.is_set():
+            cancelled = follower_ticket._deliver(
                 PrefixWaitOutcome(
                     status=PrefixWaitStatus.CANCELLED,
                     request_id=follower_ticket.request_id,
@@ -955,6 +958,14 @@ class MtplxPrefixWaiter:
                     waited_s=max(0.0, now - follower_ticket.created_s),
                 )
             )
+            if not cancelled:
+                # Promotion or publication already won but the scheduler
+                # removed this follower before consuming its outcome.
+                outcome = follower_ticket.poll_outcome()
+                if outcome is not None:
+                    outcome.release_lease()
+                    if outcome.promoted_ticket is not None:
+                        self.cancel_leader(outcome.promoted_ticket)
         return removed
 
     def _timeout_follower(self, follower_ticket: PrefixWaitTicket) -> PrefixWaitOutcome:
