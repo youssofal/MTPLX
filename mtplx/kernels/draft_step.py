@@ -405,7 +405,8 @@ class Step:
         dtype, width, heads, d = self.geometry
         if (hidden.shape != (1, 1, width) or hidden.dtype != dtype or token.shape != (1, 1)
                 or token.dtype != mx.int32 or entry.keys is None or entry.values is None or entry.keys.ndim != 4
-                or not isinstance(entry.offset, int) or not 0 <= entry.offset < entry.keys.shape[2]
+                or not isinstance(entry.offset, int) or not 0 <= entry.offset <= entry.keys.shape[2]
+                or (not dense_full and entry.offset == entry.keys.shape[2])
                 or entry.keys.shape != (1, heads, entry.keys.shape[2], d) or entry.values.shape != entry.keys.shape
                 or entry.keys.dtype != dtype or entry.values.dtype != dtype):
             return decline("draft inputs, history growth or element type")
@@ -425,7 +426,7 @@ class Step:
                 return decline("image row uses separate rotary axes")
         head = getattr(self.text, "_mtplx_draft_lm_head", None)
         if dense_full:
-            from mtplx import draft_replay
+            from mtplx import draft_replay, round_program
             from mtplx.compact_vocab_guard import full_head
 
             if draft_replay.recording():
@@ -437,6 +438,10 @@ class Step:
                     or head is None or head is not getattr(self.text, "_mtplx_frspec_draft_head", None)
                     or type(tied) is not nn.QuantizedEmbedding or tied is not self.text.model.embed_tokens):
                 return decline("full draft projection is not the guarded tied embedding")
+            # A seeded full head can precede the first compact round. Match
+            # its bank after checking ownership, keeping the serial read width.
+            if not round_program._reserve_draft_history(entry, entry.offset + 1, dense=True):
+                return decline("draft reserve memory")
             # Qualify and key the actual table, including its weight leaves.
             return entry, tied, tied, False, False, origin
         compact = callable(getattr(head, "expand_logits", None))

@@ -83,7 +83,7 @@ def test_dense_draft_reserve_matches_cold_and_restored_prefixes(monkeypatch):
     monkeypatch.setattr(round_program, "_room", lambda need: need <= budget)
     with mx.stream(mx.cpu):
         # Initial prompt, exact restore, trimmed prefix plus edit, edit restore.
-        for size, used in ((1024, 825), (825, 825), (1081, 1005), (1005, 1005)):
+        for size, used in ((1024, 825), (825, 825), (1081, 1005), (2201, 1005), (1005, 1005)):
             rows = mx.arange(size * 4, dtype=mx.float32).reshape(1, 2, size, 2)
             entry = SimpleNamespace(keys=rows, values=-rows, offset=used)
             assert round_program._reserve_draft_history(entry, used + 4, dense=True)
@@ -97,6 +97,26 @@ def test_dense_draft_reserve_matches_cold_and_restored_prefixes(monkeypatch):
         before = entry.keys
         assert not round_program._reserve_draft_history(entry, 1028, dense=True)
         assert entry.keys is before
+
+
+def test_dense_draft_growth_and_restore_share_a_replay_capacity(monkeypatch):
+    import mlx.core as mx
+    from mlx_lm.models.cache import KVCache
+    from mtplx import round_program
+
+    monkeypatch.setattr(round_program, "_room", lambda need: True)
+    with mx.stream(mx.cpu):
+        cold, restored = KVCache(), KVCache()
+        rows = mx.arange(1025, dtype=mx.float32).reshape(1, 1, -1, 1)
+        for chunk in (rows[:, :, :1024], rows[:, :, 1024:]):
+            cold.update_and_fetch(chunk, -chunk)
+        restored.state = cold.state
+        assert cold.keys.shape[2] == 1280 and restored.keys.shape[2] == 1025
+        for entry in (cold, restored):
+            assert round_program._reserve_draft_history(entry, entry.offset + 4, dense=True)
+            assert entry.offset == 1025 and entry.keys.shape[2] == entry.values.shape[2] == 2048
+            assert mx.array_equal(entry.state[0], rows).item()
+            assert mx.array_equal(entry.state[1], -rows).item()
 
 
 def test_late_read_refusal_precedes_state_binding(monkeypatch):
@@ -116,7 +136,7 @@ def test_guarded_tied_draft_uses_full_logits_and_image_offset(monkeypatch):
     import numpy as np
     from mlx_lm.models.cache import KVCache
 
-    from mtplx import compact_vocab_guard, draft_program
+    from mtplx import compact_vocab_guard, draft_program, round_program
     from mtplx.dense_mrope import DenseMRopeAdapter, DenseMRopeState, dense_mrope_scope
     from mtplx.draft_lm_head import _make_embedding_as_linear_head
     from mtplx.kernels import draft_step
@@ -155,6 +175,16 @@ def test_guarded_tied_draft_uses_full_logits_and_image_offset(monkeypatch):
                 result = step.run(*args, dense_full=True)
                 assert result is not None and mx.array_equal(result[0], saved(hidden)).item()
                 assert cache.offset == 10
+                restored = KVCache()
+                restored.state = cache.state
+                warm = (*args[:3], [restored], *args[4:])
+                monkeypatch.setattr(round_program, "_room", lambda need: False)
+                assert step.run(*warm, dense_full=True) is None
+                assert restored.offset == restored.keys.shape[2] == 10
+                monkeypatch.setattr(round_program, "_room", lambda need: True)
+                result = step.run(*warm, dense_full=True)
+                assert result is not None and mx.array_equal(result[0], saved(hidden)).item()
+                assert restored.offset == 11 and restored.keys.shape[2] == cache.keys.shape[2] == 1024
                 guard.observe([80] * 4 + [1] * 4)
                 assert step.run(*args, dense_full=True) is None and cache.offset == 10
                 guard.observe([80] * 4 + [1] * 4 + [80] * 4)

@@ -730,12 +730,14 @@ def _room(need: int) -> bool:
 
 def _reserve_draft_history(entry, live: int, *, dense: bool) -> bool:
     _, heads, current, width = entry.keys.shape
-    if dense and live <= 1024 and current != 1024 and current < 2048:
-        # A trimmed snapshot can grow to an odd capacity on its first edit.
-        # Match the cold draft bank without touching an existing 1024-row bank.
-        capacity = 1024
+    if dense:
+        # Replay keys include the bank size. Match the restored grant even
+        # after an edit or ordinary cache growth across an attention boundary.
+        capacity = 1024 if live <= 1024 else ((live + 2047) // 2048) * 2048
+        if current == capacity:
+            return True
     elif current < live:
-        capacity = ((live + 2047) // 2048) * 2048 if dense else max(2 * current, live + 1024)
+        capacity = max(2 * current, live + 1024)
     else:
         return True
     dtype = entry.keys.dtype
