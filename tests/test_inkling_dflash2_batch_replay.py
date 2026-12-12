@@ -37,8 +37,8 @@ def test_shared_default_uses_the_loaded_pack_proof(monkeypatch):
         model=SimpleNamespace(embed_tokens=SimpleNamespace(weight=bf16), unembed=bf16),
     )
     eligible = batch.qualified_batch_default
-    assert all(eligible(rt, n, use_metal=True) for n in (1, 2, 3))
-    assert not eligible(rt, 4, use_metal=True)
+    assert all(eligible(rt, n, use_metal=True) for n in (1, 2, 3, 4))
+    assert not eligible(rt, 5, use_metal=True)
     assert not eligible(rt, 3, use_metal=False)
     for changed in (None, {"device": "Apple M4 Max"}, {"device": "Apple M5 Pro"},
                     {"architecture_override": "applegpu_g17s"}, {"rehearsal": True}, {"mlx": "other"}):
