@@ -1804,19 +1804,27 @@ def block_topk_select(
         base = mx.arange(nb, dtype=mx.uint32)
         return mx.broadcast_to(base, lead_shape + (nb,))
 
+    eff_chunk = max(int(chunk_size), 2 * k)
+    rows = int(masked.size) // nb
     if (
         _radix_topk_enabled()
-        and masked.ndim == 2
+        and (masked.ndim == 2 or (masked.ndim == 3 and nb > eff_chunk))
         and masked.dtype == mx.float32
-        and 1 <= int(masked.shape[0]) <= SINGLE_PASS_MAX_ROWS
+        and 1 <= rows <= SINGLE_PASS_MAX_ROWS
         and k <= SINGLE_PASS_MAX_TOPK
         and nb <= _single_pass_max_blocks_for_device()
         and mx.metal.is_available()
         and mx.default_device() == mx.gpu
     ):
-        return radix_block_topk(masked, k)
+        if masked.ndim == 2:
+            return radix_block_topk(masked, k)
+        # Each (slot, query) is already causally masked. Radix emits winners
+        # by block id. Restore Metal's stable score order on just the k winners
+        # so the attention kernel sums in exactly its previous order.
+        indices = radix_block_topk(masked.reshape(rows, nb), k).reshape(*lead_shape, k)
+        scores = mx.take_along_axis(masked, indices, axis=-1)
+        return mx.take_along_axis(indices, mx.argsort(scores, axis=-1), axis=-1)
 
-    eff_chunk = max(int(chunk_size), 2 * k)
     if nb <= eff_chunk:
         return mx.argpartition(masked, kth=nb - k, axis=-1)[..., nb - k :].astype(mx.uint32)
 
