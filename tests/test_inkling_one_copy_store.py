@@ -226,7 +226,7 @@ def test_the_prompt_anchor_is_the_reads_own_checkpoint_at_the_prompts_end(monkey
 
 
 @pytest.mark.parametrize("inkling", [True, False], ids=["inkling", "runtime_without_hook"])
-def test_partial_restore_consumes_the_seed_according_to_the_runtime(inkling):
+def test_inclusive_checkpoint_consumes_only_the_new_suffix_with_or_without_hook(inkling):
     from mtplx.generation import _restore_near_prefix_prompt_state
 
     prefix = list(range(64))
@@ -258,15 +258,15 @@ def test_partial_restore_consumes_the_seed_according_to_the_runtime(inkling):
         draft_head_identity=None, policy_fingerprint=None,
     )
     assert state is not None and state.cached_tokens == len(prefix)
-    expected_ids = [101] if inkling else [63, 101]
-    assert forwarded == expected_ids
-    assert state.restore_served["boundary_restore"] is inkling
+    # The snapshot already includes token 63, even without a saved hidden row.
+    assert state.restore_served["actual_restore_point"] == len(prefix)
+    assert state.restore_served["boundary_restore"] is True
+    assert forwarded == prompt[len(prefix):]
     expected = _conversation(len(prefix))
-    for token in expected_ids:
-        _decode(expected, 1, seed=token)
+    _decode(expected, 1, seed=prompt[-1])
     for actual, wanted in zip(state.trunk_cache, expected, strict=True):
         if hasattr(wanted, "offset"):
-            assert actual.offset == wanted.offset == len(prefix) + len(expected_ids)
+            assert actual.offset == wanted.offset == len(prompt)
         for a, b in zip(actual.state, wanted.state, strict=True):
             np.testing.assert_array_equal(_bits(a), _bits(b))
 
