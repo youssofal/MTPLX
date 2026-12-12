@@ -5890,6 +5890,28 @@ def pregrow_fast_batch_kv(
     return grown_count
 
 
+def _write_prefix(kv, k_rows, v_rows, start, n, offsets, pair, *, ring):
+    """Write only accepted rows, after all stop and cancellation cuts."""
+    if (
+        pair is None
+        or k_rows.shape[2] > kv.keys.shape[2]
+        or k_rows.shape[-1] % 4
+        or k_rows.dtype not in _STREAM_DTYPES
+        or not (kv.keys.dtype == kv.values.dtype == k_rows.dtype == v_rows.dtype)
+    ):
+        kv.keys[:, :, start : start + n, :] = k_rows[:, :, :n, :]
+        kv.values[:, :, start : start + n, :] = v_rows[:, :, :n, :]
+        return
+
+    write, count = pair
+    # The native writer takes the newest ring row, or the next free bank row.
+    base = (start - 1) % kv.keys.shape[2] if ring else start
+    at = offsets.get(base)
+    if at is None:
+        at = offsets[base] = mx.array([base], mx.uint32)
+    kv.keys, kv.values = write(kv.keys, kv.values, k_rows, v_rows, at, count, count, ring)
+
+
 def _commit_fast_batch_kv_step(
     kv,
     k_rows: mx.array,
@@ -5899,9 +5921,9 @@ def _commit_fast_batch_kv_step(
     scatter_cache: dict,
     offset_cache: dict,
     bank_step: int = 512,
+    pair=None,
 ) -> None:
-    """Zero-sync per-visit KV commit with a 2-launch contiguous slice fast path when all
-    batch rows share the same cursor and keep count without ring wrap."""
+    """Commit aligned prefixes by slice or paired write, scattering independent cursors."""
     B = len(kept)
     uniform_kept = len(set(kept)) == 1
     if uniform_kept:
@@ -5913,8 +5935,7 @@ def _commit_fast_batch_kv_step(
             offs = kv._mtplx_offset_list
             if len(set(rw)) == 1 and k0 <= max_size and rw[0] + k0 <= max_size:
                 w0 = rw[0]
-                kv.keys[:, :, w0 : w0 + k0, :] = k_rows[:, :, :k0, :]
-                kv.values[:, :, w0 : w0 + k0, :] = v_rows[:, :, :k0, :]
+                _write_prefix(kv, k_rows, v_rows, w0, k0, offset_cache, pair, ring=True)
                 new_w = (w0 + k0) % max_size
                 for b in range(B):
                     rw[b] = new_w
@@ -5938,8 +5959,7 @@ def _commit_fast_batch_kv_step(
                     pad_shape = (B, int(k_rows.shape[1]), new_cap - cap, int(kv.keys.shape[3]))
                     kv.keys = mx.concatenate([kv.keys, mx.zeros(pad_shape, kv.keys.dtype)], axis=2)
                     kv.values = mx.concatenate([kv.values, mx.zeros(pad_shape, kv.values.dtype)], axis=2)
-                kv.keys[:, :, e0 : e0 + k0, :] = k_rows[:, :, :k0, :]
-                kv.values[:, :, e0 : e0 + k0, :] = v_rows[:, :, :k0, :]
+                _write_prefix(kv, k_rows, v_rows, e0, k0, offset_cache, pair, ring=False)
                 for b in range(B):
                     be[b] = need
                     offs[b] += k0
@@ -6813,19 +6833,6 @@ def _commit_fast_batch_tree_kv_step(
 ) -> None:
     """Zero-sync O(sum(kept_b)) KV commit along arbitrary per-slot tree ``path_rows``."""
     B = len(path_rows_by_row)
-    all_prefix = all(rows == list(range(len(rows))) for rows in path_rows_by_row)
-    if all_prefix:
-        _commit_fast_batch_kv_step(
-            kv,
-            k_rows,
-            v_rows,
-            [len(rows) for rows in path_rows_by_row],
-            scatter_cache=scatter_cache,
-            offset_cache=offset_cache,
-            bank_step=bank_step,
-        )
-        return
-
     kv_heads = int(k_rows.shape[1])
     path_key = tuple(tuple(rows) for rows in path_rows_by_row)
 
@@ -7016,22 +7023,27 @@ def batch_tree_commit_step(
             f"batch_tree_commit_step requires {pending.batch_size} valid paths in 0..{total - 1}; got {paths}"
         )
     gpu = _metal_gpu_active() if use_metal is None else bool(use_metal)
-    scatter_cache: dict = {}
-    offset_cache: dict = {}
     n_visits = len(pending.k_rows)
     async_arrays: list[mx.array] = []
     want_async = gpu and _batch_commit_async_enabled()
 
+    # All visits share the same accepted paths. Classify them once per round.
+    commit, rows = _commit_fast_batch_tree_kv_step, paths
+    options = dict(scatter_cache={}, offset_cache={})
+    if all(path == list(range(len(path))) for path in paths):
+        commit, rows = _commit_fast_batch_kv_step, [len(path) for path in paths]
+        if (
+            gpu
+            and len(set(rows)) == 1
+            and os.environ.get("MTPLX_INKLING_ROW_WRITER", "").strip().lower() == "force"
+        ):
+            from mtplx.engine import runtime
+
+            if runtime.enabled() and runtime.mode() != "shadow":
+                options["pair"] = (runtime.native_module().commit_kv_pair, mx.array([rows[0]], mx.uint32))
     for visit in range(n_visits):
         kv = batch_cache[2 * visit]
-        _commit_fast_batch_tree_kv_step(
-            kv,
-            pending.k_rows[visit],
-            pending.v_rows[visit],
-            paths,
-            scatter_cache=scatter_cache,
-            offset_cache=offset_cache,
-        )
+        commit(kv, pending.k_rows[visit], pending.v_rows[visit], rows, **options)
         if want_async and kv.keys is not None and kv.values is not None:
             async_arrays.append(kv.keys)
             async_arrays.append(kv.values)

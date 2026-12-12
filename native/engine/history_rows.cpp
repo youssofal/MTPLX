@@ -4,6 +4,7 @@
 #include <cstring>
 #include <stdexcept>
 #include "mlx/allocator.h"
+#include "mlx/backend/cpu/encoder.h"
 #include "mlx/backend/metal/device.h"
 #include "mlx/ops.h"
 #include "mlx/primitives.h"
@@ -206,6 +207,14 @@ class WriteHistoryRows final : public mx::UnaryPrimitive {
   }
 };
 
+// make_arrays gives each sibling its own input references. Keep the evaluator's
+// list until MLX detaches it, and let is_donatable see all external owners.
+void release_sibling_inputs(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) {
+  for (auto& out : outputs) {
+    if (&out.inputs() != &inputs) out.inputs().clear();
+  }
+}
+
 class CommitKvPair final : public mx::Primitive {
  public:
   CommitKvPair(mx::Stream stream, bool is_ring) : mx::Primitive(stream), is_ring_(is_ring) {}
@@ -219,6 +228,15 @@ class CommitKvPair final : public mx::Primitive {
   }
 
   void eval_cpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+    // A bank grow, row projection or bound can still be queued on this stream.
+    // Allocate the result now and read the inputs only after their producers.
+    for (auto& out : outputs) out.set_data(mx::allocator::malloc(out.nbytes()));
+    mx::cpu::get_command_encoder(stream()).dispatch([inputs, outputs, ring = is_ring_]() mutable {
+      commit_cpu(inputs, outputs, ring);
+    });
+  }
+
+  static void commit_cpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs, bool is_ring) {
     const auto& in_k = inputs[0];
     const auto& in_v = inputs[1];
     const auto& new_k = inputs[2];
@@ -232,12 +250,7 @@ class CommitKvPair final : public mx::Primitive {
     const uint32_t R = uint32_t(new_k.shape(2));
     const uint32_t D = uint32_t(in_k.shape(3));
 
-    auto prepare = [&](const mx::array& src, mx::array& dst) {
-      if (src.flags().row_contiguous && src.is_donatable()) {
-        dst.copy_shared_buffer(src);
-        return;
-      }
-      dst.set_data(mx::allocator::malloc(dst.nbytes()));
+    auto copy_history = [&](const mx::array& src, mx::array& dst) {
       const auto* sptr = reinterpret_cast<const uint16_t*>(raw_bytes(src));
       auto* dptr = reinterpret_cast<uint16_t*>(raw_bytes_mut(dst));
       if (src.flags().row_contiguous) {
@@ -258,8 +271,8 @@ class CommitKvPair final : public mx::Primitive {
       }
     };
 
-    prepare(in_k, out_k);
-    prepare(in_v, out_v);
+    copy_history(in_k, out_k);
+    copy_history(in_v, out_v);
 
     const uint32_t base_bits = read_u32_scalar_cpu(inputs[4]);
     const int32_t kept_signed = static_cast<int32_t>(read_u32_scalar_cpu(inputs[5]));
@@ -267,7 +280,7 @@ class CommitKvPair final : public mx::Primitive {
     const uint32_t raw_kept = kept_signed > 0 ? uint32_t(kept_signed) : 0u;
     const uint32_t raw_max = max_signed > 0 ? uint32_t(max_signed) : 0u;
     const uint32_t eff_keep = std::min({raw_kept, raw_max, R});
-    const bool valid_global = is_ring_ ||
+    const bool valid_global = is_ring ||
         (static_cast<int32_t>(base_bits) >= 0 && uint64_t(base_bits) + eff_keep <= uint64_t(S));
     if (eff_keep == 0u || !valid_global) {
       return;
@@ -280,7 +293,7 @@ class CommitKvPair final : public mx::Primitive {
       for (uint32_t b = 0; b < B; ++b) {
         for (uint32_t h = 0; h < H; ++h) {
           for (uint32_t r = 0; r < eff_keep; ++r) {
-            const uint32_t dst_row_idx = is_ring_ ? ((base_bits + 1u + r) % S) : (base_bits + r);
+            const uint32_t dst_row_idx = is_ring ? ((base_bits + 1u + r) % S) : (base_bits + r);
             const size_t dst_off = ((size_t(b) * H + h) * S + dst_row_idx) * D;
             const int64_t src_off = b * pst[0] + h * pst[1] + r * pst[2];
             if (pst[3] == 1) {
@@ -300,6 +313,7 @@ class CommitKvPair final : public mx::Primitive {
   }
 
   void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+    release_sibling_inputs(inputs, outputs);
     const auto& in_k = inputs[0];
     const auto& in_v = inputs[1];
     const auto& new_k = inputs[2];
@@ -584,14 +598,7 @@ class WriteHistoryRowsMany final : public mx::Primitive {
     throw std::invalid_argument("write_history_rows_many requires a Metal stream");
   }
   void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
-    // make_arrays gives every output its own copy of the inputs, so a history nothing else holds
-    // still counts one owner a sibling and is_donatable() never holds. Drop the other siblings'
-    // copies now (the array being evaluated keeps its own, which the graph's bookkeeping reads
-    // after this call; MLX clears them all when it detaches the outputs anyway): a history is then
-    // written in place exactly when write_history_rows would write it in place.
-    for (auto& out : outputs) {
-      if (&out.inputs() != &inputs) out.inputs().clear();
-    }
+    release_sibling_inputs(inputs, outputs);
     const auto& panel = inputs[0];
     const size_t n = outputs.size();
     std::vector<ManyStream> streams(n);
