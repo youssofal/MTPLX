@@ -533,7 +533,7 @@ def build_pack(source: Path, destination: Path, recipe: str, *, rounding: str = 
         state = {}
 
         def compute():
-            if "codes" not in state:
+            if not state:
                 entry = header[key]
                 if entry["dtype"] != "F8_E4M3":
                     raise ValueError(f"{key}: NVFP4 re-code expects the trained MXFP8 experts")
@@ -548,10 +548,9 @@ def build_pack(source: Path, destination: Path, recipe: str, *, rounding: str = 
 
         def part(field):
             def produce():
-                data = compute()[field]
-                yield memoryview(data).cast("B")
-                if field == "denominator":
-                    state.clear()
+                # Each field is streamed once. Release it without recomputing
+                # the expert when the scale follows the denominator.
+                yield memoryview(compute().pop(field)).cast("B")
             return produce
 
         experts, rows, columns = header[key]["shape"]
