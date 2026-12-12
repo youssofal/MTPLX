@@ -385,6 +385,9 @@ class _BatchSlot:
             self.controls.observe(token)
 
     def stream(self, emitted: list[int]) -> None:
+        if self.request.cancel_requested():
+            self.cancelled = True
+            return
         now = time.perf_counter()
         self.token_times.extend([now] * len(emitted))
         if self.repetition is not None:
@@ -1840,7 +1843,6 @@ def _step_batch_dflash2_round(
     emitted_by_row: list[list[int]] = [[] for _ in range(B)]
     path_rows_by_row: list[list[int]] = [[0] for _ in range(B)]
     accepted_by_row: list[int] = [0] * B
-    rejected_by_row: list[int] = [0] * B
     outcomes_by_row: list[list[tuple[int, int, float, bool, bool]]] = [[] for _ in range(B)]
 
     for b, slot in enumerate(active):
@@ -1907,12 +1909,10 @@ def _step_batch_dflash2_round(
             kept_n = min(len(raw_path), max(1, len(kept_emitted)))
             final_path = raw_path[:kept_n]
             acc_b = max(0, kept_n - 1)
-            rej_b = sum(1 for o in ver.node_outcomes if not o[3])
             emitted_by_row[b] = kept_emitted
             path_rows_by_row[b] = final_path
             accepted_by_row[b] = acc_b
-            rejected_by_row[b] = rej_b
-            outcomes_by_row[b] = list(ver.node_outcomes)
+            outcomes_by_row[b] = ver.node_outcomes
         except Exception as slot_exc:
             if not (isolate_slot_errors or slot.isolate_errors):
                 raise
@@ -1921,7 +1921,6 @@ def _step_batch_dflash2_round(
             emitted_by_row[b] = []
             path_rows_by_row[b] = [0]
             accepted_by_row[b] = 0
-            rejected_by_row[b] = 0
             outcomes_by_row[b] = []
 
     # 4. Batched tree commit: KV + 4 short-conv tails + shared batched ContextKv update.
@@ -1945,17 +1944,8 @@ def _step_batch_dflash2_round(
             slot.finished = True
             finished.append(slot)
             continue
-        cal = slot.dflash_calib if slot.dflash_calib is not None else dflash2.calib
-        for node, depth_n, q_prob, acc_flag, is_cp in outcomes_by_row[b]:
-            if acc_flag and node not in path_rows_by_row[b]:
-                break
-            cal.observe(q_prob, depth_n, acc_flag, is_copy=is_cp)
-        emitted = emitted_by_row[b]
-        slot.tokens.extend(emitted)
         slot.rounds += 1
         slot.dflash2_rounds_run += 1
-        decision = decision_route or ("greedy_grid" if greedy_mask[b] else "per_slot")
-        slot.dflash_decisions[decision] += 1
         if round_draft_ran:
             slot.dflash2_draft_total += 1
             slot.dflash_widths[B] += 1
@@ -1976,21 +1966,34 @@ def _step_batch_dflash2_round(
                 slot.dflash2_decline_counters[vk] = (
                     slot.dflash2_decline_counters.get(vk, 0) + vv
                 )
-        proposed_b = max(0, trees[b].width - 1)
-        slot.drafted += proposed_b
-        slot.accepted += accepted_by_row[b]
-        slot.rejects += rejected_by_row[b]
         slot.draft_s += draft_s
         slot.verify_forward_s += verify_forward_s
         slot.verify_s += verify_s
+        # The submitted work still counts if the client left during the commit.
+        if slot.cancelled or slot.request.cancel_requested():
+            slot.cancelled = slot.finished = True
+            finished.append(slot)
+            continue
+        emitted = emitted_by_row[b]
         if emitted:
+            slot.tokens.extend(emitted)
+            slot.drafted += max(0, trees[b].width - 1)
+            slot.accepted += accepted_by_row[b]
+            decision = decision_route or ("greedy_grid" if greedy_mask[b] else "per_slot")
+            slot.dflash_decisions[decision] += 1
+            # The last kept parent can reject siblings before accepting the pending token.
+            cal = slot.dflash_calib if slot.dflash_calib is not None else dflash2.calib
+            for node, depth_n, q_prob, acc_flag, is_cp in outcomes_by_row[b]:
+                if int(trees[b].parents[node]) in path_rows_by_row[b]:
+                    cal.observe(q_prob, depth_n, acc_flag, is_copy=is_cp)
+                    slot.rejects += int(not acc_flag)
             slot.stream(emitted)
-        slot.copy.observe_tree(
-            trees[b].copy_credit(copied_by_row[b], path_rows_by_row[b]),
-            trees[b].width, len(slot.tokens), round_s,
-            streamed=(slot.request.token_callback is not None and slot.repetition is None
-                      and slot.callback_error is None),
-        )
+            if not slot.cancelled and not slot.request.cancel_requested():
+                slot.copy.observe_tree(
+                    trees[b].copy_credit(copied_by_row[b], path_rows_by_row[b]),
+                    trees[b].width, len(slot.tokens), round_s,
+                    streamed=slot.request.token_callback is not None and slot.repetition is None,
+                )
         if slot.should_stop():
             slot.finished = True
             finished.append(slot)

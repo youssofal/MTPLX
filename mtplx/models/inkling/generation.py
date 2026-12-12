@@ -1337,9 +1337,18 @@ def _stream_body(
                         step_verify_after,
                         counter_keys=_DFLASH2_VERIFY_COUNTER_KEYS,
                     )
+                rounds += 1
+                draft_s += float(out.draft_s)
+                verify_forward_s += float(out.verify_forward_s)
+                verify_s += float(out.verify_s)
                 if capture_final_state and rt.drafter is not None and out.kept_captures:
                     rt.drafter.observe(out.kept_captures, cache[rt.trunk_entries :])
                 emitted = out.emitted_tokens
+                if emitted and abort_check and abort_check():
+                    # Verification already committed a private tail the client never saw.
+                    # Keep the banked prompt, never offer that tail as a reply checkpoint.
+                    capture_final_state = False
+                    break
                 for token in emitted:
                     counts[token] += 1
                     if controls is not None:
@@ -1347,27 +1356,24 @@ def _stream_body(
                 if repetition is not None:
                     repetition.observe(tokens, emitted)
                 tokens.extend(emitted)
-                rounds += 1
                 drafted += int(out.proposed_nodes)
                 accepted += int(out.accepted_drafts)
                 rejects += max(0, min(int(out.proposed_nodes), len(emitted)) - int(out.accepted_drafts))
                 tree_widths.append(int(out.tree_width))
                 if out.copy_spliced:
                     copy_spliced_rounds += 1
-                draft_s += float(out.draft_s)
-                verify_forward_s += float(out.verify_forward_s)
-                verify_s += float(out.verify_s)
                 if out.last_logits is not None:
                     logits = out.last_logits
                 pending = bool(emitted)
                 if not pending and capture_final_state and out.kept_captures:
                     hidden = mx.concatenate([tap[:, -1:] for tap in out.kept_captures], axis=-1)
                 round_s = perf_counter() - round_started
-                stream(emitted)
-                copy.observe_tree(
-                    out.copy_credit if copied else None, out.tree_width, len(tokens), round_s,
-                    streamed=token_callback is not None and repetition is None,
-                )
+                if emitted:
+                    stream(emitted)
+                    copy.observe_tree(
+                        out.copy_credit if copied else None, out.tree_width, len(tokens), round_s,
+                        streamed=token_callback is not None and repetition is None,
+                    )
                 if tape.enabled:
                     tape.emit("route", "round", rounds - 1, {
                         "complete": True,

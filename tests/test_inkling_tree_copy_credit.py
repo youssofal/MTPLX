@@ -1,6 +1,7 @@
 """Only retained deterministic edges belong to the copy proposer."""
 
 import json
+from threading import Event
 
 import mlx.core as mx
 import numpy as np
@@ -89,3 +90,51 @@ def test_thinking_guard_cuts_a_matching_branch_before_commit(monkeypatch):
         final = output.final_state
         assert final.final_block_draft_ring["end"] == final.final_trunk_cache[0].offset == len(ids) + 3
         assert output.stats.context_copy_accepted_tokens == 0
+
+
+def test_cancel_during_commit_and_calibrate_only_the_surviving_parent(monkeypatch):
+    with mx.stream(mx.cpu):
+        rt, ids = _tiny(), list(range(12))
+        expected = _generate(rt, ids, max_tokens=4).tokens
+        left = Event()
+        slots, outputs = [], [[], []]
+        for i in range(2):
+            req = batch.InklingBatchRequest(
+                str(i), tuple(ids), 5, SamplerConfig(temperature=0),
+                cancel_event=left if i == 0 else None, token_callback=outputs[i].extend,
+            )
+            slot = batch._BatchSlot(req, stop_tokens=frozenset(), verify_rows=4, prompt_indexes=None)
+            batch._prefill_slot(rt, slot)
+            slot.stop = {expected[1]}
+            slots.append(slot)
+        # Reject the first sibling, then accept a stop. The grandchild is past the cut.
+        tree = _make_branching_tree([expected[0], (expected[1] + 1) % 90, *expected[1:3]], [-1, 0, 0, 2])
+        monkeypatch.setattr(batch, "build_draft_tree", lambda *a, **kw: tree)
+        commit = batch.batch_tree_commit_step
+        def cancel_on_commit(*args, **kwargs):
+            commit(*args, **kwargs)
+            left.set()
+        monkeypatch.setattr(batch, "batch_tree_commit_step", cancel_on_commit)
+        cache = batch.merge_inkling_caches([s.cache for s in slots])
+        survivors, done = batch._step_batch_round(rt, slots, cache, effective_depth=2)
+        assert not survivors and done == slots
+        assert outputs == [expected[:1], expected[:1]]  # A stop ID is never streamed.
+        assert [s.tokens for s in slots] == [expected[:1], expected[:2]]
+        assert slots[0].cancelled and slots[0].dflash2_verify_total == 1
+        assert not slots[0].dflash_decisions and slots[0].copy.verify_calls == 0
+        assert [s.dflash_calib.updates for s in slots] == [0, 2]
+        assert slots[1].rejects == 1
+
+
+def test_solo_cancel_after_commit_withholds_private_tail(monkeypatch):
+    with mx.stream(mx.cpu):
+        rt, streamed, left = _tiny(), [], Event()
+        step = rt.dflash2.step
+        def cancel_on_commit(**kwargs):
+            out = step(**kwargs)
+            left.set()
+            return out
+        monkeypatch.setattr(rt.dflash2, "step", cancel_on_commit)
+        result = _generate(rt, list(range(12)), token_callback=streamed.extend, abort_check=left.is_set)
+        assert len(streamed) == 1 and result.tokens == streamed
+        assert result.final_state is None and not result.stats.context_copy_accepted_tokens
