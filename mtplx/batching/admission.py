@@ -134,6 +134,14 @@ def qwen4_capacity_rows(needed: int) -> int:
     return ((needed + step - 1) // step) * step
 
 
+def qwen4_batch_rows(needed: int, reserved: int) -> int:
+    """Share a physical bucket across cohort changes and compiled verification."""
+    if reserved <= 0:
+        return needed
+    bucket = 2048 if needed <= 2048 else qwen4_capacity_rows(needed)
+    return max(needed, min(reserved, bucket))
+
+
 @dataclass(frozen=True)
 class Qwen4BatchCapacity:
     bytes_per_row: int
