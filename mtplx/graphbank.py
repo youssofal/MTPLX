@@ -5103,6 +5103,11 @@ class CompiledVerifyBank:
             extra_refs=2,
             quiet=quiet,
             planned=True,
+            # Full GDN captures return a view of the selected state row.
+            # Dropping that view during recording lets MLX recycle the entire
+            # previous stack for the next one, with a different input origin
+            # after each rejection. Keep those roots, still donate K/V.
+            root_nonbanks=bool(self._dense_view_rows and "states" in self._capture_layout()),
             windows=windows(
                 self._spec or [], len(args) - state_leaves, _decode_length(args[0]),
                 first_output=2 + self._capture_leaf_count(),
@@ -7041,11 +7046,15 @@ class CompiledVerifyBank:
         """Install a whole round's committed leaves and count it as a compiled call."""
 
         self._mirror_commit(cache, leaves)
-        self.stats["calls"] += 1
-        self.stats["compiled_calls"] += 1
+        self.count_rounds(bucket, 1)
+
+    def count_rounds(self, bucket: int, count: int) -> None:
+        """A native burst publishes one final state for all confirmed forwards."""
+        self.stats["calls"] += count
+        self.stats["compiled_calls"] += count
         bucket_key = str(int(bucket))
-        self.stats["buckets"][bucket_key] = self.stats["buckets"].get(bucket_key, 0) + 1
-        self.stats["round_program_calls"] = int(self.stats.get("round_program_calls", 0)) + 1
+        self.stats["buckets"][bucket_key] = self.stats["buckets"].get(bucket_key, 0) + count
+        self.stats["round_program_calls"] = int(self.stats.get("round_program_calls", 0)) + count
 
     def round_restore(self, cache: Any, leaves: list[Any], bucket: int | None = None) -> None:
         """Put back the leaves an undone round started from. ``bucket``: the

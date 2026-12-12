@@ -1755,7 +1755,7 @@ class Ticket:
 
     __slots__ = ("site", "entry", "kind", "native", "outputs", "reason",
                  "_replayed", "_described", "_started", "_key", "_sample", "_returned",
-                 "_pristine", "_in_place")
+                 "_pristine", "_in_place", "_record_roots")
 
     def __init__(self, site: "ReplaySite", entry: _Entry | None, kind: str, reason: str) -> None:
         self.site = site
@@ -1766,6 +1766,7 @@ class Ticket:
         self.reason = reason
         self._replayed: list | None = None
         self._described: list | None = None
+        self._record_roots: tuple = ()
         self._started = 0.0
         self._key: Any = None
         self._sample: tuple | None = None
@@ -1786,7 +1787,10 @@ class Ticket:
             return
         if self.kind == "fallback":
             return
-        self.site._finish(self, list(outputs))
+        try:
+            self.site._finish(self, list(outputs))
+        finally:
+            self._record_roots = ()
 
     def abandon(self, reason: str, detail: str) -> None:
         """End a failed library call before its caller executes and counts a fallback."""
@@ -2337,6 +2341,8 @@ class ReplaySite:
         windows: list[StateWindow] | None = None,
         protect_banks: bool = False,
         kin: Any = None,
+        live_run: Callable | None = None,
+        root_nonbanks: bool = False,
     ) -> Ticket:
         """Decide which path serves this call.
 
@@ -2375,6 +2381,14 @@ class ReplaySite:
         with the layout of the inputs. A first recording that launches what a
         live program of the same kin launches needs no second one
         (``_steady_elsewhere``).
+
+        ``live_run`` may advance the same sealed program repeatedly, returning
+        (outputs, refusal, completed replays, summed run stats). It never runs
+        during recording, shadowing or first-use checks.
+
+        ``root_nonbanks`` keeps input views other than the named append-only
+        banks alive until a recording finishes. MLX cannot recycle the parent
+        allocation of a previous capture as scratch for the new capture.
 
         Raises ``runtime.ReplayLost`` when a live replay was committed, writes
         into its inputs and gave no outputs: those inputs are of unknown
@@ -2480,7 +2494,11 @@ class ReplaySite:
             if entry.calls <= entry.rest_until:
                 self._count(RESTING)
                 return Ticket(self, entry, "fallback", RESTING)
-            return self._begin_record(engine, key, entry, inputs)
+            ticket = self._begin_record(engine, key, entry, inputs)
+            if root_nonbanks and ticket.kind == "record":
+                banks = {window[0] for window in windows or ()}
+                ticket._record_roots = tuple(a for i, a in enumerate(inputs) if i not in banks)
+            return ticket
         if state == "recorded":
             if quiet:
                 self._count(REQUEST_START)
@@ -2504,7 +2522,7 @@ class ReplaySite:
             self._count(MIXED)
             return Ticket(self, entry, "fallback", MIXED)
         return self._begin_native(
-            engine, entry, inputs, extra_refs, started, entered, inputs_s, should_stop
+            engine, entry, inputs, extra_refs, started, entered, inputs_s, should_stop, live_run
         )
 
     @staticmethod
@@ -3015,14 +3033,18 @@ class ReplaySite:
     def _begin_native(
         self, engine: Any, entry: _Entry, inputs: list, extra_refs: int, started: float,
         entered: float, inputs_s: float, should_stop: Callable[[], bool] | None = None,
+        live_run: Callable | None = None,
     ) -> Ticket:
         # The watched wait (agent A's executor, module 0.6.0; an older module
         # or a stand-in runs ``try_run``): a slow replay is waited for in
         # slices and served when it finishes late; only at the hard limit or
         # on a stopped request is it given up.
         run = getattr(engine, "run_patient", None)
+        runs, last = 1, None
         try:
-            if run is not None:
+            if live_run is not None:
+                outputs, illegal, runs, last = live_run(engine, entry.program, inputs, extra_refs)
+            elif run is not None:
                 outputs, illegal = run(
                     entry.program, inputs, extra_refs=extra_refs,
                     slice_ms=2000, limit_ms=30_000, should_stop=should_stop,
@@ -3063,14 +3085,17 @@ class ReplaySite:
         ticket = Ticket(self, entry, "native", "")
         ticket.outputs = list(outputs)
         counters = self.counters
-        counters["native"] += 1
-        counters["native_calls"] += 1
-        entry.native_runs += 1
+        counters["calls"] += runs - 1
+        entry.calls += runs - 1
+        counters["native"] += runs
+        counters["native_calls"] += runs
+        entry.native_runs += runs
         dispatched = counters["cut_dispatches"]
         for cut, count in entry.cut_dispatches.items():
-            dispatched[cut] = dispatched.get(cut, 0) + count
+            dispatched[cut] = dispatched.get(cut, 0) + count * runs
         try:
-            last = engine.last_run()
+            if last is None:
+                last = engine.last_run()
         except Exception:  # noqa: BLE001 - times are a report, never a reason to fail a call
             last = None
         now = time.perf_counter()
@@ -3100,7 +3125,7 @@ class ReplaySite:
         counters["launches"] += run_launches
         counters["command_buffers"] += run_cbs
         if run_launches > 0 and entry.custom_launches > 0:
-            counters["custom_launches"] += min(run_launches, int(entry.custom_launches))
+            counters["custom_launches"] += min(run_launches, int(entry.custom_launches) * runs)
         counters["native_wall_s"] += now - started
         ticket._started = entered
         ticket._returned = now
@@ -3162,6 +3187,7 @@ class ReplaySite:
             except Exception as exc:
                 self._say("abandoned_record", f"closing an abandoned recording raised {exc!r}")
         if ticket.kind == "record" and ticket.entry is not None:
+            ticket._record_roots = ()
             ticket.entry.state = "warming"
 
     # ------------------------------------------------------------------ finish

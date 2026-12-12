@@ -92,6 +92,41 @@ struct V3DenseDesc {
   uint32_t flags;
   uint32_t m_offset;
 };
+
+// Each SIMD lane reads the same bit position in every 32-code stripe.
+// Clamp the last two-byte window to the stripe, even in the final row.
+template <uint Bits, uint Group, uint Rows>
+inline void dense_subbyte_pair(
+    const device uint* w0, const device mtplx_io_t* s0, const device mtplx_io_t* b0,
+    const device uint* w1, const device mtplx_io_t* s1, const device mtplx_io_t* b1,
+    const device mtplx_io_t* thread (&x_rows)[Rows], uint lane, uint first, uint end,
+    thread float (&acc0)[Rows], thread float (&acc1)[Rows]) {
+  constexpr uint bytes = 4 * Bits;
+  const uint byte = min((lane * Bits) >> 3, bytes - 2);
+  const uint shift = lane * Bits - 8 * byte;
+  const device uchar* a = reinterpret_cast<const device uchar*>(w0) + byte;
+  const device uchar* b = reinterpret_cast<const device uchar*>(w1) + byte;
+  #pragma unroll 4
+  for (uint g = first; g < end; ++g) {
+    const float2 scale = float2(s0[g], s1[g]);
+    const float2 bias = float2(b0[g], b1[g]);
+    #pragma unroll
+    for (uint stripe = 0; stripe < Group / 32; ++stripe) {
+      const uint k = g * Group + 32 * stripe;
+      const uint offset = (k / 32) * bytes;
+      const uint2 words = uint2(as_type<ushort>(*reinterpret_cast<const device packed_uchar2*>(a + offset)),
+                                as_type<ushort>(*reinterpret_cast<const device packed_uchar2*>(b + offset)));
+      const uint2 q = (words >> shift) & ((1u << Bits) - 1);
+      const float2 weight = fma(scale, float2(q), bias);
+      #pragma unroll
+      for (uint m = 0; m < Rows; ++m) {
+        const float xv = float(x_rows[m][k + lane]);
+        acc0[m] = fma(xv, weight.x, acc0[m]);
+        acc1[m] = fma(xv, weight.y, acc1[m]);
+      }
+    }
+  }
+}
 """
 
 
@@ -208,19 +243,10 @@ _GEMV_GATE_UP_SWIGLU_BODY = """
       }
     }
   } else {
-    const device uint32_t* gwp = gate_w + w_base;
-    const device uint32_t* uwp = up_w + w_base;
-    for (uint32_t gk = k_begin + lane; gk < k_end; gk += 32u) {
-      const uint32_t g = (GS == 64) ? (gk >> 6) : (gk >> 5);
-      const float wg = fma(float(gate_s[sb_base + g]), float(unpack_affine_q(gwp, gk, uint32_t(BITS))), float(gate_b[sb_base + g]));
-      const float wu = fma(float(up_s[sb_base + g]), float(unpack_affine_q(uwp, gk, uint32_t(BITS))), float(up_b[sb_base + g]));
-      #pragma unroll
-      for (uint32_t m = 0u; m < uint32_t(ROWS); ++m) {
-        const float xv = float(x_rows[m][gk]);
-        g_acc[m] = fma(xv, wg, g_acc[m]);
-        u_acc[m] = fma(xv, wu, u_acc[m]);
-      }
-    }
+    dense_subbyte_pair<BITS, GS, ROWS>(
+        gate_w + w_base, gate_s + sb_base, gate_b + sb_base,
+        up_w + w_base, up_s + sb_base, up_b + sb_base,
+        x_rows, lane, g_begin, g_end, g_acc, u_acc);
   }
 
   #pragma unroll
@@ -360,19 +386,10 @@ _GEMV_DOWN_RESIDUAL_BODY = """
       }
     }
   } else {
-    const device uint32_t* dwp0 = down_w + w_base0;
-    const device uint32_t* dwp1 = down_w + w_base1;
-    for (uint32_t gk = k_begin + lane; gk < k_end; gk += 32u) {
-      const uint32_t g = (GS == 64) ? (gk >> 6) : (gk >> 5);
-      const float wd0 = fma(float(down_s[sb_base0 + g]), float(unpack_affine_q(dwp0, gk, uint32_t(BITS))), float(down_b[sb_base0 + g]));
-      const float wd1 = fma(float(down_s[sb_base1 + g]), float(unpack_affine_q(dwp1, gk, uint32_t(BITS))), float(down_b[sb_base1 + g]));
-      #pragma unroll
-      for (uint32_t m = 0u; m < uint32_t(ROWS); ++m) {
-        const float xv = float(x_rows[m][gk]);
-        acc0[m] = fma(xv, wd0, acc0[m]);
-        acc1[m] = fma(xv, wd1, acc1[m]);
-      }
-    }
+    dense_subbyte_pair<BITS, GS, ROWS>(
+        down_w + w_base0, down_s + sb_base0, down_b + sb_base0,
+        down_w + w_base1, down_s + sb_base1, down_b + sb_base1,
+        x_rows, lane, g_begin, g_end, acc0, acc1);
   }
 
   const bool add_res = (desc.flags & 1u) != 0u;

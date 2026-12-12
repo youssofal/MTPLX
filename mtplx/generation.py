@@ -21026,9 +21026,18 @@ def generate_mtpk(
     )
 
     _round_lane = None
+    _dense_loop = None
     _round_lane_admission: dict[str, Any] = {}
-    if _round_program.enabled():
+    if _round_program.enabled(default=bool(
+        getattr(rt, "dense_round_default", False)
+        and _resolved_compute_mode == _V3ComputeMode.LOSSLESS
+        and _sampled_chain_plan is not None and _sampled_chain_plan.rows == 65536
+        and (sampler.temperature, sampler.top_p, sampler.top_k) == (0.6, 0.95, 20)
+        and verify_core_backend == "linear_gdn_from_conv_tape"
+        and getattr(compiled_verify_bank, "_generic_read_plan", None) is not None
+    )):
         _round_lane_sampled = sampler.temperature > 0
+        _dense_round = bool(getattr(rt, "dense_verify_default", False))
         _round_lane_blockers = [
             name
             for name, blocked in (
@@ -21056,6 +21065,16 @@ def generate_mtpk(
                     ),
                 ),
                 ("sampled_chain", _round_lane_sampled and _sampled_chain_plan is None),
+                ("dense_sampler", _dense_round and (
+                    not _round_lane_sampled or speculative_depth != 3 or _sampled_chain_gate is not None
+                    or _resolved_compute_mode != _V3ComputeMode.LOSSLESS
+                    or _draft_shortlist_state is not None or _QWEN4_BLOCK_VERIFY or _forkev is not None
+                    or _env_truthy("MTPLX_V3_VERIFIER") or client_controls(draft_sampler)
+                    or _lazy_bonus_verify_enabled() or _omit_speculative_bonus_enabled()
+                )),
+                ("dense_position", _dense_round and (
+                    mtp_position_mode not in {"", "0", "off", "false", "default", "cache"} or state_rebase_every
+                )),
                 (
                     "verify_strategy",
                     verify_strategy not in ("capture_commit", "graphbank_capture_commit"),
@@ -21095,7 +21114,18 @@ def generate_mtpk(
                 draft_rope_delta=_dense_draft_rope_delta(_dense_mrope_request),
                 omit_bonus=_omit_speculative_bonus_enabled(),
                 lazy_bonus=_lazy_bonus_verify_enabled(),
+                dense_options=dict(
+                    policy=adaptive_policy, tokens=tokens, prompt=prompt_ids, stops=stop_token_ids,
+                    streaming=token_callback is not None,
+                    single=bool(
+                        trace.enabled or route_tape.enabled or repetition_config.enabled
+                        or late_depth_switch_after or _lookup_esc_gate is not None or _cc_gate is not None
+                        or (ccopy_active and (ccopy_ng_min < 4 or getattr(ccopy_index, "_ramp_fuzzy", None)))
+                    ),
+                ) if _dense_round else None,
             )
+            if _round_lane is not None:
+                _dense_loop = _round_lane.dense_loop
             if _round_lane is None and _round_lane_admission.get("round_program"):
                 _round_coverage.record_decline(
                     "round_lane:" + str(_round_lane_admission["round_program"])
@@ -22796,6 +22826,19 @@ def generate_mtpk(
                 else int(cycle_depth)
             )
             _uniform_stream.sync()
+            _burst_limit = 1
+            if _dense_loop is not None:
+                _round_lane.draft_rope_delta = _dense_draft_rope_delta(_dense_mrope_request)
+                # Yield at externally visible policy boundaries. Copy and
+                # vocabulary hits also end a burst inside the native driver.
+                if not (
+                    _dense_loop.single or not primary_already_emitted
+                    or (_thermal_pacing_fn is not None and _thermal_pacing_fn() > 0)
+                    or (_vocab_guard is not None and len(_vocab_guard.window) < _vocab_guard.min_observed)
+                    or (mtp_history_live_reset_threshold and
+                        mtp_history_live_appended + 24 >= mtp_history_live_reset_threshold)
+                ):
+                    _burst_limit = 8
             _rl = _round_lane.round(
                 cache,
                 mtp_cache,
@@ -22809,59 +22852,79 @@ def generate_mtpk(
                 max_new_tokens_remaining=max_tokens - len(tokens),
                 rope_delta=_dense_rope_delta,
                 draft_rotary_offset=_rl_rotary,
+                burst_limit=_burst_limit,
             )
             if _rl is not None:
-                # The round is committed (target, draft history): the stock
-                # accept loop's bookkeeping for the same outcome.
-                _rl_drafts, _rl_accepted = _rl["drafts"], _rl["accepted"]
-                verify_calls += 1
+                # The executor already committed the final state. Publish
+                # the records in order, preserving stream and policy history.
+                _records = (_dense_loop.records if _dense_loop is not None else
+                            [(_rl["drafts"], _rl["accepted"], _rl["anchor"], None, None, None)])
+                verify_calls += len(_records)
                 verify_time += _rl["seconds"]
                 verify_forward_time += _rl["seconds"]
                 _add_timing(event, "round_program", _rl["seconds"])
-                event["verify_route"] = "round_program"
-                event["round_program"] = {"native": bool(_rl["native"])}
-                _round_coverage.record_round(
-                    native=bool(_rl["native"]),
-                    route="round_program",
-                    decline_reason=_rl.get("mlx_reason"),
-                    proposal_source="lookup_copy" if _rl.get("lookup_copy") else "mtp",
-                    rope_delta_active=_rl.get("rope_delta") is not None,
-                )
-                if not _rl.get("lookup_copy"):
-                    _draft_total_rounds += 1
-                    if bool(_rl["native"]):
-                        _draft_native_rounds += 1
-                    else:
-                        _request_decline_counters[
-                            f"round_program:{_rl.get('mlx_reason') or 'non_native'}"
-                        ] += 1
-                for _rl_index, _rl_token in enumerate(_rl_drafts):
-                    drafted += 1
-                    drafted_by_depth[_rl_index] += 1
-                    event["drafts"].append(
-                        {
-                            "depth": _rl_index + 1,
-                            "token": int(_rl_token),
-                            "draft_core": "round-program",
-                            "accepted": _rl_index < _rl_accepted,
-                        }
+                for _index, (_rl_drafts, _rl_accepted, _anchor, _alphas, _margin, _top) in enumerate(_records):
+                    if _index:
+                        primary = tokens[-1]
+                        event = _init_round_event(
+                            event_dicts_enabled=_event_dicts_enabled, step=step, primary=primary,
+                            primary_already_emitted=True, planned_depth=planned_depth,
+                            requested_speculative_depth=requested_speculative_depth,
+                            mtp_history_policy=mtp_history_policy, verify_strategy=verify_strategy,
+                            verify_core_backend=verify_core_backend, draft_core=draft_core,
+                        )
+                        step += 1
+                    event["verify_route"] = "round_program"
+                    event["verify_width"] = len(_rl_drafts) + 1
+                    event["round_program"] = {"native": bool(_rl["native"])}
+                    _round_coverage.record_round(
+                        native=bool(_rl["native"]), route="round_program",
+                        decline_reason=_rl.get("mlx_reason"),
+                        proposal_source="lookup_copy" if _rl.get("lookup_copy") else "mtp",
+                        rope_delta_active=_rl.get("rope_delta") is not None,
                     )
-                for _rl_index in range(_rl_accepted):
-                    accepted += 1
-                    accepted_by_depth[_rl_index] += 1
-                event["accepted_depths"] = _rl_accepted
-                _rl_committed = [int(primary), *_rl_drafts[:_rl_accepted]]
-                tokens.extend(_rl_drafts[:_rl_accepted])
-                _rl_correction = _rl_accepted < len(_rl_drafts)
-                if _rl_correction:
-                    rejected += 1
-                    if _rl["anchor"] is not None:
-                        correction_tokens += 1
-                    event["rejected_at_depth"] = _rl_accepted + 1
-                elif _rl["anchor"] is not None:
-                    bonus_tokens += 1
-                mtp_history_live_appended += _rl_accepted
-                mtp_history_tokens_since_materialize += _rl_accepted
+                    if not _rl.get("lookup_copy"):
+                        _draft_total_rounds += 1
+                        _draft_native_rounds += int(_rl["native"])
+                        if _dense_loop is None and not _rl["native"]:
+                            _request_decline_counters[
+                                f"round_program:{_rl.get('mlx_reason') or 'non_native'}"
+                            ] += 1
+                    for _rl_index, _rl_token in enumerate(_rl_drafts):
+                        drafted += 1
+                        drafted_by_depth[_rl_index] += 1
+                        if _alphas is not None:
+                            accept_probability_sum_by_depth[_rl_index] += _alphas[_rl_index]
+                        if _event_dicts_enabled:
+                            event["drafts"].append({
+                                "depth": _rl_index + 1, "token": int(_rl_token),
+                                "draft_core": "round-program", "accepted": _rl_index < _rl_accepted,
+                            })
+                    for _rl_index in range(_rl_accepted):
+                        accepted += 1
+                        accepted_by_depth[_rl_index] += 1
+                    if _dense_loop is not None and adaptive_policy is not None:
+                        _dense_loop.publish_policy(event, len(_rl_drafts), _rl_accepted, _margin, _top)
+                    event["accepted_depths"] = _rl_accepted
+                    _rl_committed = [int(primary), *_rl_drafts[:_rl_accepted]]
+                    tokens.extend(_rl_drafts[:_rl_accepted])
+                    _rl_correction = _rl_accepted < len(_rl_drafts)
+                    if _rl_correction:
+                        rejected += 1
+                        if _anchor is not None:
+                            correction_tokens += 1
+                            if _dense_loop is not None:
+                                deferred_correction_repairs += 1
+                        event["rejected_at_depth"] = _rl_accepted + 1
+                    elif _anchor is not None:
+                        bonus_tokens += 1
+                    mtp_history_live_appended += _rl_accepted
+                    mtp_history_tokens_since_materialize += _rl_accepted
+                    if _index + 1 < len(_records):
+                        tokens.append(_anchor)
+                        event["pending_primary" if _rl_correction else "bonus_token"] = _anchor
+                        emit_round(event)
+                        emit_new_tokens()
                 logits, hidden = _rl["logits"], _rl["hidden"]
                 detach_capture_committed_state(len(tokens))
                 maybe_detach_dirty_state(len(tokens))
@@ -27339,6 +27402,12 @@ def generate_mtpk(
     for _dk, _dv in _request_decline_counters.items():
         if int(_dv) > 0:
             _merged_declines[str(_dk)] = _merged_declines.get(str(_dk), 0) + int(_dv)
+    if _dense_loop is not None:
+        for _dk, _dv in _round_lane.reasons.items():
+            if not _dk.startswith("mlx:"):
+                _merged_declines[f"dense_round:{_dk}"] = int(_dv)
+        for _dk, _dv in _dense_loop.exits.items():
+            _merged_declines[f"dense_undo:{_dk}"] = int(_dv)
     if isinstance(compiled_verify_report, dict):
         _cw_eager = (
             (compiled_verify_report.get("fixed_m4_copy_windows") or {}).get("eager")

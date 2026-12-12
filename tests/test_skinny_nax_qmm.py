@@ -107,6 +107,13 @@ def test_tile_selection_and_launch_geometry():
         assert tg == (exp_threads, 1, 1)
         assert grid == ((2304 // 64) * exp_threads, 1, 1)
 
+    # Short 4B prefill shares each 32-column weight tile across the active row groups.
+    for rows, bits in ((16, 5), (32, 5), (32, 6)):
+        grid, tg, tpl = qmm._launch_spec(rows, 9216, 2560, mx.bfloat16, bits, 64, paired=True)
+        assert (dict(tpl)["BM"], dict(tpl)["BK"]) == (rows, 32)
+        assert tg == (rows // 16 * 32, 1, 1)
+        assert grid == (9216 // 32 * tg[0], 1, 1)
+
     # Unaligned M=13, 24, 40 run in 1 M-tile with ALIGNED_M=False.
     for rows, exp_bm, exp_threads in ((13, 16, 64), (24, 32, 128), (40, 48, 192)):
         grid, tg, tpl = qmm._launch_spec(rows, 6592, 2304, mx.float16, 8, 64)
@@ -408,6 +415,20 @@ def test_offline_metal_compile_all_supported_templates():
 # ---------------------------------------------------------------------------
 # Serialized GPU parity tests (run by Coordinator on M5 GPU; skipped on CPU)
 # ---------------------------------------------------------------------------
+
+
+@needs_nax_gpu
+@pytest.mark.parametrize("bits,rows", [(5, 16), (5, 32), (6, 32)])
+def test_paired_gate_and_up_preserve_both_projection_outputs(bits, rows):
+    from mlx import nn
+
+    mx.random.seed(193 + bits + rows)
+    x = mx.random.normal((1, rows, 2560)).astype(mx.bfloat16)
+    gate, up = (nn.QuantizedLinear(2560, 9216, bias=False, group_size=64, bits=bits) for _ in range(2))
+    for layer in (gate, up):
+        layer.set_dtype(mx.bfloat16)
+    for expected, actual in zip((gate(x), up(x)), qmm._gate_up(x, gate, up), strict=True):
+        assert mx.array_equal(expected.view(mx.uint16), actual.view(mx.uint16)).item()
 
 
 @needs_nax_gpu

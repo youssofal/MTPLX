@@ -43,6 +43,7 @@ from mtplx.kernels import library_headers
 
 __all__ = [
     "BN",
+    "DensePrefillPair",
     "ENV",
     "ENV_MIN_ROWS",
     "MAX_ROWS",
@@ -85,13 +86,12 @@ _BROKEN_REASON: str | None = None
 # Clean-room skinny NAX affine quantized matmul kernel body.
 # Template parameters:
 #   T         : activation / scale / bias / output scalar type (bfloat16_t or half)
-#   BITS      : affine quantization bit width (4, 6, or 8)
+#   BITS      : affine quantization bit width (4, 6, 8 or checked paired 5-bit)
 #   GS        : quantization group size along K (32, 64, or 128)
 #   BM        : threadgroup M tile (16, 32, or 48; multiple of 16)
 #   BK        : K tile per threadgroup barrier (64 when K % 64 == 0, else 32)
 #   ALIGNED_M : compile-time flag true when M is a multiple of BM
-_SOURCE = r"""
-    constexpr int BN = 64;
+_TILE_BODY = r"""
     constexpr short SM = 16;
     constexpr short SN = 32;
     constexpr short SK = 32;
@@ -108,7 +108,7 @@ _SOURCE = r"""
 
     static_assert(BM == 16 || BM == 32 || BM == 48, "BM must be 16, 32, or 48");
     static_assert(BK == 32 || BK == 64, "BK must be 32 or 64");
-    static_assert(BITS == 4 || BITS == 6 || BITS == 8, "BITS must be 4, 6, or 8");
+    static_assert(BITS == 4 || BITS == 5 || BITS == 6 || BITS == 8, "unsupported affine width");
     static_assert(GS == 32 || GS == 64 || GS == 128, "GS must be 32, 64, or 128");
     static_assert(TN == 2 && TM == 1 && TK == 2, "Expected 16x32x32 NAX simdgroup tile");
 
@@ -148,7 +148,11 @@ _SOURCE = r"""
     acc.clear();
 
     for (int k = 0; k < K; k += BK) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if constexpr (THREADS == 32) {
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        } else {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
 
         for (int cid = lid; cid < TOTAL_CHUNKS; cid += THREADS) {
             const int r = cid / CHUNKS_PER_ROW;
@@ -171,6 +175,27 @@ _SOURCE = r"""
                 dst[5] = static_cast<T>(sc * float((word >> 20) & 0xFu) + bi);
                 dst[6] = static_cast<T>(sc * float((word >> 24) & 0xFu) + bi);
                 dst[7] = static_cast<T>(sc * float((word >> 28) & 0xFu) + bi);
+            } else if constexpr (BITS == 5) {
+                // Eight codes in five bytes. The second window ends exactly
+                // at the last byte, including the last chunk in the matrix.
+                const uint lo = as_type<uint>(*reinterpret_cast<const device packed_uchar4*>(src));
+                const uint hi = (lo >> 16) | (uint(src[4]) << 16);
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i) {
+                    dst[i] = T(sc * float((lo >> (5 * i)) & 31u) + bi);
+                    dst[i + 4] = T(sc * float((hi >> (4 + 5 * i)) & 31u) + bi);
+                }
+            } else if constexpr (BITS == 6 && BN == 32) {
+                // Six consecutive bytes contain two independent 24-bit groups.
+                const packed_ushort3 v = *reinterpret_cast<const device packed_ushort3*>(src);
+                const uint2 codes = uint2(uint(v[0]) | (uint(v[1]) << 16),
+                                          (uint(v[1]) >> 8) | (uint(v[2]) << 8));
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i) {
+                    const float2 pair = fma(float2(sc), float2((codes >> (6 * i)) & 63u), float2(bi));
+                    dst[i] = T(pair.x);
+                    dst[i + 4] = T(pair.y);
+                }
             } else if constexpr (BITS == 6) {
                 const uint8_t b0 = src[0];
                 const uint8_t b1 = src[1];
@@ -206,7 +231,11 @@ _SOURCE = r"""
             }
         }
 
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if constexpr (THREADS == 32) {
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        } else {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
 
         if (ALIGNED_M || sgp_sm > 0) {
             STEEL_PRAGMA_NO_UNROLL
@@ -249,6 +278,9 @@ _SOURCE = r"""
         }
     }
 """
+
+
+_SOURCE = "constexpr int BN = 64;\n" + _TILE_BODY
 
 
 def stats() -> dict[str, int]:
@@ -333,11 +365,27 @@ def _nax_header() -> str | None:
     return body + "using namespace mlx::steel;\n"
 
 
-@lru_cache(maxsize=1)
-def _kernel():
+@lru_cache(maxsize=2)
+def _kernel(paired=False):
     header = _nax_header()
     if header is None:
         return None
+    if paired:
+        # Grid plane 0 owns the gate, plane 1 the up projection. Each
+        # retains its own weights, contiguous output and full K reduction.
+        return mx.fast.metal_kernel(
+            name="mtplx_nax_prefill_gate_up",
+            input_names=["x", "w", "scales", "biases", "up_w", "up_s", "up_b"],
+            output_names=["y", "up"],
+            source="""
+                constexpr int BN = 32;
+                if (threadgroup_position_in_grid.z != 0) {
+                    w = up_w; scales = up_s; biases = up_b; y = up;
+                }
+            """ + _TILE_BODY,
+            header=header,
+            ensure_row_contiguous=True,
+        )
     return mx.fast.metal_kernel(
         name="mtplx_skinny_nax_qmm",
         input_names=["x", "w", "scales", "biases"],
@@ -432,14 +480,14 @@ def applies(
     return available()
 
 
-def _launch_spec(rows: int, n: int, k: int, dtype: mx.Dtype, bits: int, group_size: int):
+def _launch_spec(rows: int, n: int, k: int, dtype: mx.Dtype, bits: int, group_size: int, *, paired=False):
     bm = select_tile_m(rows)
-    bk = select_tile_k(k)
+    bn, bk = (32, 32) if paired else (BN, select_tile_k(k))
     wm = bm // 16
-    wn = BN // 32
+    wn = bn // 32
     threads = wm * wn * 32
     aligned_m = rows % bm == 0
-    grid = ((n // BN) * threads, (rows + bm - 1) // bm, 1)
+    grid = ((n // bn) * threads, (rows + bm - 1) // bm, 1)
     threadgroup = (threads, 1, 1)
     template = [
         ("T", dtype),
@@ -450,6 +498,83 @@ def _launch_spec(rows: int, n: int, k: int, dtype: mx.Dtype, bits: int, group_si
         ("ALIGNED_M", aligned_m),
     ]
     return grid, threadgroup, template
+
+
+def _gate_up(x, gate, up):
+    rows, k = x.shape[-2:]
+    n = gate.weight.shape[0]
+    grid, tg, template = _launch_spec(rows, n, k, x.dtype, gate.bits, gate.group_size, paired=True)
+    return _kernel(paired=True)(
+        inputs=[x.reshape(rows, k), gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases],
+        template=template, grid=(*grid[:2], 2), threadgroup=tg,
+        output_shapes=[(1, rows, n)] * 2, output_dtypes=[x.dtype] * 2,
+    )
+
+
+class DensePrefillPair:
+    """Per-model admission at the actual prefill width. No host checks in a recorded program."""
+
+    def __init__(self, proofs):
+        self.proofs = proofs
+        self.plans = {}
+
+    def __call__(self, x, gate, up):
+        from mtplx.attention_context import current_attention_phase
+        from mtplx.compile_state import in_compiled_step_body
+
+        if current_attention_phase() != "prefill" or in_compiled_step_body() or not available():
+            return None
+        key = (x.shape[1], x.shape[2], gate.weight.shape[0], gate.bits, gate.group_size, str(x.dtype))
+        if key not in self.plans:
+            from mtplx.engine import runtime as native
+
+            if not native.available() or native.engine().recording():
+                return None
+            plan, why = self._admit(x, gate, up, key)
+            if not plan:
+                self._decline(key, why)
+            else:
+                self.plans[key] = True
+        if not self.plans[key]:
+            return None
+        try:
+            pair = _gate_up(x, gate, up)
+        except (RuntimeError, ValueError, TypeError) as exc:
+            self._decline(key, str(exc))
+            return None
+        _bump("calls")
+        return pair
+
+    def _decline(self, key, reason):
+        from mtplx.backends import fences
+
+        self.plans[key] = False
+        _bump("fallbacks")
+        fences.count_decline("nax_prefill_gate_up", reason)
+        print(f"[nax-prefill-gate-up] {key}: {reason}. Keeping stock projections.", file=sys.stderr, flush=True)
+
+    def _admit(self, x, gate, up, key):
+        from .expert_block import products
+        from .expert_block.geometry import pack
+        from .first_use import Mismatch, gpu_minima
+
+        def stock(a):
+            return gate(a), up(a)
+
+        def candidate(a):
+            return _gate_up(a, gate, up)
+
+        def prove():
+            for sample in (x, mx.random.normal(x.shape, key=mx.random.key(53)).astype(x.dtype)):
+                want, got = stock(sample), candidate(sample)
+                if not all(products.same(a, b) for a, b in zip(want, got, strict=True)):
+                    return None, Mismatch("prefill gate/up bits differ")
+            return True, None
+
+        def race(_):
+            return gpu_minima(stock, candidate, [x], pinned=(*pack(gate), *pack(up)))
+
+        return self.proofs.decide("nax_prefill_gate_up", key, prove, race=race)
 
 
 def skinny_nax_qmm(

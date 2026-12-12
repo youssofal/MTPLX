@@ -19,7 +19,8 @@ M=1 or prefill regressions), and zero S-Mode import/allocation overhead when
 3. ``v3_dense_mlp`` (Class C): strict Law 2 cell-fenced pure-Metal SwiGLU GEMV
    for verify widths ``4 <= M <= 8`` (measured ``1.15x-2.32x`` faster on 4B/27B
    Q4/Q8), strictly preserving stock MLX / Class-A ``dense_mlp`` on ``M == 1``
-   decode and MLX NAX QMM on ``M > 8`` prefill.
+   decode. On M5, short 4B prefill may pair the gate/up tensor-unit
+   products after a per-width bit check and GPU race.
 4. Opt-in S-Mode hooks (strictly lazy-imported, zero pipelines & zero bytes
    when ``compute_mode == "lossless"``):
    - Tiered rotated KV (``TieredRotKVCache``: ``rot_int8`` / ``rot_k5v4``)
@@ -952,6 +953,7 @@ def _wrap_dense_mlp_cell_fenced(
     min_rows: int = fences.V3_DENSE_MLP_MIN_ROWS,
     max_rows: int = fences.V3_DENSE_MLP_MAX_ROWS,
     smode_ctx: V3SModeDenseContext | None = None,
+    prefill_pair=None,
 ) -> bool:
     """Install strict Law 2 cell-fenced ``v3_dense_mlp`` dispatch on one ``Qwen3NextMLP``.
 
@@ -959,8 +961,8 @@ def _wrap_dense_mlp_cell_fenced(
     - ``1 < M < min_rows``: strictly preserves stock MLX.
     - ``min_rows <= M <= max_rows`` (default ``4..8``): dispatches pure-Metal
       ``v3_dense_mlp.dense_mlp_forward(..., mode="gemv")``.
-    - ``M > max_rows``: strictly preserves stock MLX NAX QMM on prefill (or
-      opt-in S-Mode prefill-only W4A8 when armed).
+    - ``M > max_rows``: preserve stock prefill except a proven short NAX
+      projection pair or opt-in S-Mode prefill-only W4A8.
     """
 
     if getattr(mlp, "_mtplx_v3_dense_mlp_wrapped", False):
@@ -993,6 +995,17 @@ def _wrap_dense_mlp_cell_fenced(
         return False
 
     orig_cls = mlp.__class__
+    if prefill_pair is not None:
+        from mlx_lm.models.qwen3_next import Qwen3NextMLP
+
+        if not (
+            orig_cls is Qwen3NextMLP and (h_dim, i_dim) == fences.DENSE_4B_SHAPE
+            and g_bits in (5, 6) and g_gs == 64 and w_dtype == mx.bfloat16
+            and all(type(p) is nn.QuantizedLinear and p.weight.shape == (i_dim, h_dim * g_bits // 32)
+                    and p.scales.shape == p.biases.shape == (i_dim, h_dim // g_gs)
+                    for p in (mlp.gate_proj, mlp.up_proj))
+        ):
+            prefill_pair = None
 
     class _V3CellFencedDenseMLP(orig_cls):  # type: ignore[misc, valid-type]
         def __call__(self, x: mx.array) -> mx.array:
@@ -1028,6 +1041,14 @@ def _wrap_dense_mlp_cell_fenced(
                         )
                         if d_out is not None:
                             return d_out
+                if (prefill_pair is not None and (m_rows == 32 or (m_rows == 16 and g_bits == 5))
+                        and x.shape == (1, m_rows, h_dim) and x.dtype == w_dtype):
+                    pair = prefill_pair(x, self.gate_proj, self.up_proj)
+                    if pair is not None:
+                        from mlx_lm.models.activations import swiglu
+
+                        _count("mlp.nax_prefill_gate_up")
+                        return self.down_proj(swiglu(*pair))
                 _count("mlp.stock_wide_m_preserved")
                 return super().__call__(x)
             if x.dtype == w_dtype and _is_gpu_metal():
@@ -1218,6 +1239,14 @@ def install_v3_dense_wiring(
 
     mlp_wired = 0
     if wire_mlp_live:
+        prefill_pair = None
+        proofs = getattr(model_or_runtime, "kernel_proofs", None)
+        if (proofs is not None and not smode_ctx.active and getattr(model_or_runtime, "dense_verify_default", False)
+                and getattr(getattr(text_model, "args", None), "hidden_size", None) == fences.DENSE_4B_SHAPE[0]):
+            from mtplx.kernels.skinny_nax_qmm import DensePrefillPair, available
+
+            if available():
+                prefill_pair = DensePrefillPair(proofs)
         for layer in layers:
             mlp = getattr(layer, "mlp", None)
             if mlp is None or hasattr(mlp, "switch_mlp"):
@@ -1227,6 +1256,7 @@ def install_v3_dense_wiring(
                 min_rows=int(mlp_min_rows),
                 max_rows=int(mlp_max_rows),
                 smode_ctx=smode_ctx,
+                prefill_pair=prefill_pair,
             ):
                 mlp_wired += 1
                 # On 4B/9B packs where legacy Class-A ``dense_mlp`` hooks

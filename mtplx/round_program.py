@@ -1,4 +1,8 @@
-"""One decode round of the 35B-A3B as one program (``MTPLX_ROUND_PROGRAM=1``; off by default).
+"""Whole decode rounds as one program (``MTPLX_ROUND_PROGRAM`` overrides admission).
+
+The sampled 4B BF16 lane replays a checked graph repeatedly in native C++.
+It passes the original FP64 draws, commits only confirmed decisions and
+returns on a possible copy match, stop, rotary or capacity boundary.
 
 A round of the capture-commit lane is four trips today, each closed by a host
 wait: the draft chain (three eager draft steps and their read), the verify
@@ -45,8 +49,8 @@ same tokens).
 
 A round the program does not serve is left untouched for the stock round: a
 round of another depth, one near ``max_tokens``, a steering guard, a request
-with an image in its history (the rotary delta is an auxiliary input the round
-does not take yet), every bank condition ``round_verify`` names. A round whose
+whose position mapping cannot use a rotary delta, every bank condition
+``round_verify`` names. A round whose
 accepted drafts hold a stop token is undone (every row it wrote lies past the
 committed length; the offsets, convolution tails and recurrent states it
 started from were held) and served by the stock round, which ends the answer
@@ -71,8 +75,9 @@ WIDTH = DEPTH + 1
 MAX_ROUND_DEPTH = 16
 
 
-def enabled() -> bool:
-    return os.environ.get(SWITCH, "").strip() == "1"
+def enabled(*, default: bool = False) -> bool:
+    value = os.environ.get(SWITCH)
+    return default if value is None else value.strip() == "1"
 
 
 class RoundCoverageTracker:
@@ -1053,6 +1058,7 @@ class RoundLane:
         draft_rope_delta: int | None = None,
         omit_bonus: bool = False,
         lazy_bonus: bool = False,
+        dense_loop: Any = None,
     ) -> None:
         from .kernels import draft_step
         from .kernels.expert_block import tables
@@ -1070,6 +1076,7 @@ class RoundLane:
         self.draft_rope_delta = None if draft_rope_delta is None else int(draft_rope_delta)
         self.omit_bonus = bool(omit_bonus)
         self.lazy_bonus = bool(lazy_bonus)
+        self.dense_loop = dense_loop
         # A sampled request: the claimed draft chain's plan, the target's
         # sampler and the verify step's own read of its logits.
         self.plan, self.sampler, self.read_plan = plan, sampler, read_plan
@@ -1100,19 +1107,21 @@ class RoundLane:
             # The commit replays the conv tape (the serving default); another
             # capture layout keeps the stock commit.
             return refuse(f"capture backend {getattr(bank, 'capture_backend', None)}")
-        if not sites_qwen35.serves(rt):
+        dense_options = settings.pop("dense_options", None)
+        if dense_options is None and not sites_qwen35.serves(rt):
             return refuse("the verify site does not serve this model")
         text = getattr(rt.model, "language_model", rt.model)
-        if draft_step._geometry(text) is None:
+        geometry = draft_step._geometry(text)
+        if geometry is None:
             return refuse("draft layer geometry")
         head = getattr(text, "_mtplx_draft_lm_head", None)
         project, _is_compact, _is_c2f = _unwrap_draft_projection(head)
         import mlx.nn as nn
-        if type(project) not in (nn.QuantizedLinear, nn.Linear):
+        if dense_options is None and type(project) not in (nn.QuantizedLinear, nn.Linear):
             return refuse("draft projection uses a separate head implementation")
         if getattr(rt, "mtp_adapter_path", None) is not None:
             return refuse("a depth adapter needs its own draft forward")
-        if any(not launch_cuts.requested(name) for name in
+        if dense_options is None and any(not launch_cuts.requested(name) for name in
                (draft_step.draft_input_norms.CUT, draft_step.attention_verify.CUT, draft_step.residual_norm.CUT, "expert_block")):
             return refuse("a draft component cut is switched off")
         plan, read_plan = settings.get("plan"), settings.get("read_plan")
@@ -1126,6 +1135,13 @@ class RoundLane:
             if int(read_plan[0]) != int(plan.top_k):
                 return refuse("draft and target candidate counts differ")
         req_depth = max(1, min(int(settings.get("depth", DEPTH)), MAX_ROUND_DEPTH))
+        if dense_options is not None:
+            from .engine.dense_decode import DenseDecode
+
+            loop, why = DenseDecode.open(rt, text, plan, settings.get("sampler"), geometry, **dense_options)
+            if why is not None:
+                return refuse(why)
+            settings["dense_loop"] = loop
         why = prove_commit(rt, width=req_depth + 1)
         if why is not None:
             return refuse(f"commit proof: {why}")
@@ -1227,6 +1243,9 @@ class RoundLane:
         has_rope_delta: bool = False,
         is_lookup_copy: bool = False,
     ):
+        from contextlib import nullcontext
+        from .attention_context import attention_phase, compiled_dispatch, model_forward_kind
+        from .prefill_rungs import draft_history_scope
         from .graphbank import VERIFY_SPEC_KIND_FULL_ATTN, VERIFY_SPEC_KIND_GDN
         from . import qwen4_draft_device_chain as chain
         from .kernels import draft_step, history_rows
@@ -1238,6 +1257,7 @@ class RoundLane:
         eff_depth = max(1, int(depth))
         eff_width = eff_depth + 1
 
+        dense = getattr(self, "dense_loop", None) is not None
         sampled = self.sampled and not is_lookup_copy
         plan, read_plan = self.plan, self.read_plan
 
@@ -1270,25 +1290,29 @@ class RoundLane:
             if not is_lookup_copy:
                 token = anchor
                 cur_h = h
-                for j in range(eff_depth):
-                    raw, cur_h, k, v, post = draft_step.program(
-                        text, cur_h, token, k, v, offset + j, rotary_base + j,
-                        extent=extent, order=order, variant=variant,
-                        table=self.table, project=self.project,
-                    )
-                    if sampled:
-                        # The chain's reader on the head's compact row, and its
-                        # float32 prediction of the host's pick with this uniform.
-                        support = chain.row_support(plan, raw)
-                        supports.append(support)
-                        token = chain.device_predict(plan, *support, uniforms[j]).reshape(1, 1).astype(mx.int32)
-                    else:
-                        logits_d = head.expand_logits(raw, post, remember=False) if self.compact else raw
-                        token = mx.argmax(logits_d[0, -1, :]).reshape(1, 1).astype(mx.int32)
-                    drafts.append(token)
+                with (attention_phase(None) if dense else nullcontext(),
+                      model_forward_kind(None) if dense else nullcontext()):
+                    for j in range(eff_depth):
+                        raw, cur_h, k, v, post = draft_step.program(
+                            text, cur_h, token, k, v, offset + j, rotary_base + j,
+                            extent=extent, order=order, variant=variant,
+                            table=self.table, project=self.project,
+                        )
+                        if sampled:
+                            # The chain's reader on the head's compact row, and its
+                            # float32 prediction of the host's pick with this uniform.
+                            support = chain.row_support(plan, raw)
+                            supports.append(support)
+                            token = chain.device_predict(plan, *support, uniforms[j]).reshape(1, 1).astype(mx.int32)
+                        else:
+                            logits_d = head.expand_logits(raw, post, remember=False) if self.compact else raw
+                            token = mx.argmax(logits_d[0, -1, :]).reshape(1, 1).astype(mx.int32)
+                        drafts.append(token)
                 tentative = mx.concatenate(drafts, axis=1)
 
-            verify = fn(mx.concatenate([anchor, tentative], axis=1), *rope_args, *leaves)
+            ids = mx.concatenate([anchor, tentative], axis=1)
+            with compiled_dispatch((id(fn), tuple(ids.shape))) if dense else nullcontext():
+                verify = fn(ids, *rope_args, *leaves)
             logits, hidden, captured, final = bank._unpack_outputs(verify, read_plan if sampled else None)
             captures = bank._rebuild_captures(captured)
             if sampled:
@@ -1348,9 +1372,11 @@ class RoundLane:
                 possible_k, possible_v = [blank], [blank]
                 for kept in range(1, eff_width):
                     part = _Projected(k, v, begin, extent)
-                    text.mtp_update_cache(hidden[:, :kept, :], tentative[:, :kept], mtp_cache=[part],
-                                          concat_order=order, mtp_hidden_variant=variant,
-                                          position_offset=hist_pos)
+                    with (attention_phase("ar_decode") if dense else nullcontext(),
+                          draft_history_scope() if dense else nullcontext()):
+                        text.mtp_update_cache(hidden[:, :kept, :], tentative[:, :kept], mtp_cache=[part],
+                                              concat_order=order, mtp_hidden_variant=variant,
+                                              position_offset=hist_pos)
                     possible_k.append(mx.concatenate([part.appended_keys, blank[:, :, kept:]], axis=2))
                     possible_v.append(mx.concatenate([part.appended_values, blank[:, :, kept:]], axis=2))
                 k_patch, v_patch = _choose(possible_k, accepted), _choose(possible_v, accepted)
@@ -1386,6 +1412,7 @@ class RoundLane:
         rope_delta: int | None = None,
         draft_rotary_offset: int | None = None,
         proposal_tokens: list[int] | None = None,
+        burst_limit: int = 1,
     ) -> dict | None:
         """Serve this round, or return None with nothing changed (the stock round serves it)."""
 
@@ -1413,12 +1440,23 @@ class RoundLane:
             if is_lookup_copy
             else (self.depth if depth is None else max(1, int(depth)))
         )
+        loop = self.dense_loop
+        if loop is not None:
+            from .fast_sampling import step_read_plan
+
+            # A first-use check on another geometry can disable this read
+            # during the request. Respect the same verdict on sealed replays.
+            if step_read_plan(self.sampler) != self.read_plan:
+                return decline("verify read disabled")
+            if eff_depth != DEPTH or max_new_tokens_remaining is None or max_new_tokens_remaining < WIDTH:
+                return decline("sampled_tail")
+            eff_depth = loop.prepare()
         if eff_depth < 1 or eff_depth > MAX_ROUND_DEPTH:
             return decline(f"depth:{eff_depth}")
         eff_width = eff_depth + 1
         if max_new_tokens_remaining is not None and int(max_new_tokens_remaining) < 1:
             return decline("no_room_remaining")
-        if eff_width != WIDTH:
+        if eff_width != WIDTH or loop is not None:
             why_w = prove_commit(self.rt, width=eff_width)
             if why_w is not None:
                 return decline(f"commit_proof_w{eff_width}:{why_w}")
@@ -1434,6 +1472,14 @@ class RoundLane:
             return decline("draft inputs")
         offset = int(entry.offset)
         live = offset + eff_width
+        if loop is not None:
+            from .graphbank import dense_attention_class
+
+            if (entry.values.shape != entry.keys.shape or entry.values.dtype != dtype or offset < 0
+                    or offset > entry.keys.shape[2] or self.head._prescatter_last is not None):
+                return decline("draft history or pending read")
+            if dense_attention_class(offset + 1) != dense_attention_class(live):
+                return decline("draft attention boundary")
 
         eff_rope_delta = self.rope_delta if rope_delta is None else int(rope_delta)
         has_rope_delta = getattr(self.bank, "_rope_delta", None) is not None
@@ -1474,10 +1520,17 @@ class RoundLane:
                 if kind == VERIFY_SPEC_KIND_FULL_ATTN:
                     banks.update((position, position + 1))
                 position += n
-            if entry.keys.shape[2] < live:
+            if loop is not None and (any(paged) or not self.bank._dense_view_rows):
+                return decline("non-dense state layout")
+            if entry.keys.shape[2] < live or (loop is not None and entry.keys.shape[2] < 1024):
                 # Room for this round's rows: whole zero rows appended, as the
                 # stock cache grows; the bank then keeps its capacity for a while.
                 cap = max(2 * int(entry.keys.shape[2]), live + 1024)
+                if loop is not None:
+                    # Bound the allocation and reuse a stable shape across answers.
+                    cap = ((live + 2047) // 2048) * 2048
+                    if not _room(3 * cap * heads * d * dtype.size):
+                        return decline("draft reserve memory")
                 zeros = mx.zeros((1, heads, cap - int(entry.keys.shape[2]), d), dtype=dtype)
                 entry.keys = mx.concatenate([entry.keys, zeros], axis=2)
                 entry.values = mx.concatenate([entry.values, zeros], axis=2)
@@ -1488,7 +1541,15 @@ class RoundLane:
             offset_array = mx.array(offset, mx.int32)
             rotary_array = mx.array(eff_rotary, mx.int32)
             anchor = mx.array([[int(primary)]], mx.int32)
-            if not is_lookup_copy:
+            binding = None
+            if loop is not None:
+                binding, why = loop.prove_draft(
+                    self, entry, [hidden, anchor, entry.keys, entry.values, offset_array, rotary_array,
+                                  mx.array([0.25] * eff_depth, mx.float32), self.plan.ids_mx], extent,
+                )
+                if why is not None:
+                    return decline(f"draft qualification: {why}")
+            elif not is_lookup_copy:
                 why = self._class_proved([hidden, anchor, entry.keys, entry.values, offset_array, rotary_array], extent, 256)
                 if why is not None:
                     return decline(f"draft attention class: {why}")
@@ -1504,6 +1565,7 @@ class RoundLane:
                 has_rotary_input,
                 has_rope_delta,
                 is_lookup_copy,
+                binding,
             )
             family = ("round", self.hidden_variant, self.draft_variant, self.order, eff_sampled, eff_depth, is_lookup_copy)
             site = self.site
@@ -1540,7 +1602,14 @@ class RoundLane:
                 # The stock round's draws, taken now from the request's own
                 # generator; it is set back to exactly the draws the round used.
                 state = rng.bit_generator.state
-                drawn = rng.random(2 * eff_depth + 1)
+                if loop is None:
+                    drawn = rng.random(2 * eff_depth + 1)
+                else:
+                    # The stock sampled chain reserves all three proposals
+                    # before its EV decision, even on a two-proposal round.
+                    burst_limit = min(8, max(1, burst_limit))
+                    draws = rng.random(7 * burst_limit).tolist()
+                    drawn = draws[:eff_depth] + draws[DEPTH:DEPTH + eff_width]
                 uniform_inputs = [mx.array(drawn, dtype=mx.float32)]
             else:
                 state, drawn, uniform_inputs = None, None, []
@@ -1551,8 +1620,26 @@ class RoundLane:
             # draft step do), and any private copy it still needs is admitted
             # against the memory guard; without room the MLX round serves.
             windows = _windows(spec, paged, first_leaf=len(inputs) - n_leaves, width=eff_width)
+            live_run = None
+            if loop is not None:
+                # A following round uses this program only within the same
+                # attention class, physical grant and committed history.
+                room = min(extent - offset, max_new_tokens_remaining,
+                           *(cache[i].attention_rows - cache[i].size()
+                             for i, kind, _ in spec if kind == VERIFY_SPEC_KIND_FULL_ATTN))
+                if room < eff_width:
+                    rng.bit_generator.state = state
+                    return decline("dense replay boundary")
+                live_run = loop.runner(draws, len(inputs) - n_leaves, has_rotary_input, room, burst_limit, windows)
             ticket = site.begin(identity, inputs, planned=True, extra_refs=1, quiet=quiet,
-                                admit=_room, windows=windows)
+                                admit=_room, windows=windows, live_run=live_run)
+            if ticket.native and loop is not None and not ticket.outputs:
+                # A device prediction differed before the first publish.
+                # K/V writes are all past the still-current offsets.
+                ticket.finish([])
+                rng.bit_generator.state = state
+                self.stats["undone"] += 1
+                return decline("native decision rollback")
             try:
                 outputs = ticket.outputs if ticket.native else program(*inputs)
             except _NoRead as exc:
@@ -1582,16 +1669,28 @@ class RoundLane:
             mx.eval(outputs)
             ticket.finish(outputs)
         native = ticket.native
-        drafts = [int(t) for t in outputs[0].reshape(-1).tolist()]
-        accepted = int(outputs[1].item())
-        anchor_next: int | None = int(outputs[2].item())
-        if eff_sampled:
+        if loop is not None and native:
+            drafts, accepted, anchor_next = loop.records[-1][:3]
+            rng.bit_generator.state = state
+        else:
+            drafts = [int(t) for t in outputs[0].reshape(-1).tolist()]
+            accepted = int(outputs[1].item())
+            anchor_next = int(outputs[2].item())
+        if eff_sampled and not (loop is not None and native):
             rest = outputs[7 + n_leaves:]
             supports = [tuple(rest[3 * j:3 * j + 3]) for j in range(eff_depth)]
             target = tuple(rest[3 * eff_depth:])
             try:
                 agreed = confirm(self.plan, self.sampler, self.read_plan, outputs[4], supports, target,
                                  drafts, accepted, anchor_next, drawn)
+                if agreed and loop is not None:
+                    why, record = loop.native.check(outputs, draws, eff_depth)
+                    if why:
+                        loop.exits[why] += 1
+                        agreed = False
+                    else:
+                        loop.checks["confirmed_read"] = True
+                        loop.records = [record]
             except (ValueError, ArithmeticError, IndexError) as exc:
                 # The host law could not run on these reads (the stock round
                 # will meet the same and answer the way it always has).
@@ -1605,7 +1704,7 @@ class RoundLane:
                 self.stats["unconfirmed"] += 1
                 self.seconds += time.perf_counter() - started
                 return decline("host draw differs")
-        if self._must_undo(drafts, accepted, stop):
+        if loop is None and self._must_undo(drafts, accepted, stop):
             # The stock round ends the answer at that token with its own
             # bookkeeping: put back what this round wrote and let it serve.
             self._undo(cache, committed, originals, bucket)
@@ -1619,7 +1718,14 @@ class RoundLane:
             self.stats["undone"] += 1
             self.seconds += time.perf_counter() - started
             return decline("max_tokens_tail_overshoot")
-        if eff_sampled:
+        rounds, consumed = 1, 1 + accepted
+        if loop is not None:
+            rounds = len(loop.records)
+            consumed = sum(r[1] + 1 for r in loop.records)
+            rng.random(sum(DEPTH + r[1] + 1 + (r[1] < eff_depth) for r in loop.records))
+            if rounds > 1:
+                self.bank.count_rounds(bucket, rounds - 1)
+        elif eff_sampled:
             rng.random(uniforms_used(accepted, depth=eff_depth))
         # Handle max_tokens tail clamping & omit_bonus cleanly without overshooting:
         bonus_omitted = False
@@ -1630,13 +1736,13 @@ class RoundLane:
             # Accepted drafts filled the remaining max_tokens budget: do not emit bonus!
             anchor_next = None
             bonus_omitted = True
-        entry.offset = offset + 1 + accepted
-        self.stats["rounds"] += 1
-        self.stats["native" if native else "mlx"] += 1
+        entry.offset = offset + consumed
+        self.stats["rounds"] += rounds
+        self.stats["native" if native else "mlx"] += rounds
         if is_lookup_copy:
             self.stats["lookup_copy_rounds"] += 1
         if has_rope_delta:
-            self.stats["rope_delta_rounds"] += 1
+            self.stats["rope_delta_rounds"] += rounds
         mlx_reason = None
         if not native:
             mlx_reason = str(ticket.reason or ticket.kind)
@@ -1704,4 +1810,5 @@ class RoundLane:
             programs=len(self.programs),
             classes={str(k): v for k, v in self.classes.items()},
             native_engine=native,
+            **({"dense_loop": self.dense_loop.report()} if self.dense_loop is not None else {}),
         )

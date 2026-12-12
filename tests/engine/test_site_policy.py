@@ -1872,3 +1872,50 @@ def test_barrier_shift_permits_dual_dead_input_recycling_and_refuses_unconsumed_
     entry_ar.ir = make_arange_ir(start_val=4, stride0=4)
     verdict_ar = site_ar._one_program(entry_ar, make_arange_ir(start_val=8, stride0=8))
     assert verdict_ar == "refused"
+
+
+def test_full_capture_recording_keeps_state_views_but_not_append_banks():
+    """The input is the last row of a prior stack, never scratch for a new one."""
+    import sys
+
+    site = _site(FakeEngine(_fn))
+    driver = _Driver(site)
+    driver.call("k", _inputs(0))
+    bank, _ = _inputs(1)
+    state = mx.arange(16, dtype=mx.float32).reshape(4, 4)[3:]
+    mx.eval(state)
+    for abandon in (False, True):
+        before = sys.getrefcount(bank), sys.getrefcount(state)
+        ticket = site.begin("k", [bank, state], windows=[(0, 1, 0, 1)], root_nonbanks=True)
+        assert ticket.kind == "record"
+        assert sys.getrefcount(bank) == before[0]
+        assert sys.getrefcount(state) == before[1] + 1
+        if abandon:
+            ticket.abandon("test", "aborted capture")
+        else:
+            ticket.finish(_fn([bank, state]))
+        assert (sys.getrefcount(bank), sys.getrefcount(state)) == before
+
+
+def test_burst_only_runs_after_bitcheck_and_counts_every_dispatch():
+    engine = FakeEngine(_fn)
+    site = _site(engine)
+    taken = []
+
+    def burst(owner, program, inputs, refs):
+        assert owner is engine
+        taken.append(1)
+        out = inputs
+        for _ in range(3):
+            out = owner.run(program, out)
+        return out, "", 3, {"command_buffers": 3, "launches": 9}
+
+    for step, kind in enumerate([*WALK, "native"]):
+        inputs = _inputs(step)
+        ticket = site.begin("k", inputs, live_run=burst)
+        assert ticket.kind == kind
+        ticket.finish(ticket.outputs if ticket.native else _fn(inputs))
+    report = site.report()
+    assert taken == [1]
+    assert report["native"] == 3 and report["calls"] == 7
+    assert site.counters["launches"] == 9 and site.counters["command_buffers"] == 3

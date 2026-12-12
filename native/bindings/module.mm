@@ -8,7 +8,9 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/vector.h>
 
+#import "../engine/dense_replay.h"
 #import "../engine/executor.h"
 #include "../engine/history_rows.h"
 #include "../engine/ple_ssd.h"
@@ -883,6 +885,15 @@ nb::dict stats_dict(const RunStats& stats) {
   return out;
 }
 
+nb::tuple dense_record(const dense::Decision& r, int depth) {
+  nb::list tokens, alphas;
+  for (int i = 0; i < depth; ++i) {
+    tokens.append(r.drafts[i]);
+    alphas.append(r.alphas[i]);
+  }
+  return nb::make_tuple(tokens, r.accepted, r.anchor, alphas, r.margin, r.top);
+}
+
 nb::dict export_trace(const Trace& trace, bool include_indirect) {
   nb::list steps;
   for (const TraceStep& step : trace.steps) {
@@ -1662,6 +1673,18 @@ NB_MODULE(_engine, m) {
             return out;
           });
 
+  nb::class_<dense::Loop>(m, "DenseMTP")
+      .def(nb::init<std::vector<int32_t>, int, std::vector<int32_t>, const std::vector<int32_t>&>())
+      .def("prepare", &dense::Loop::prepare)
+      .def("check", [](dense::Loop& loop, nb::list outputs, const std::vector<double>& draws, int depth) {
+        if (draws.size() < 7) throw std::invalid_argument("dense uniform count");
+        dense::Inputs arrays;
+        for (auto item : outputs) arrays.push_back(as_array(item));
+        dense::Decision r;
+        auto why = loop.check(arrays, draws.data(), depth, r);
+        return nb::make_tuple(why ? why : "", dense_record(r, depth));
+      });
+
   nb::class_<PyEngine>(m, "Engine")
       .def(
           "__init__",
@@ -2050,6 +2073,33 @@ NB_MODULE(_engine, m) {
             return nb::make_tuple(reason, result);
           },
           "timeout_ms"_a)
+      .def("dense_replay", [](
+          PyEngine& self, PyProgram& program, nb::list inputs, dense::Loop& loop,
+          const std::vector<double>& draws, int depth, int first_leaf, bool rotary,
+          int max_rows, int limit, const std::vector<int>& banks, bool streaming,
+          int split, int extra_refs, int dispatch, int barriers, int min_run) {
+        nb::tuple kept(inputs);
+        dense::Inputs arrays;
+        for (auto item : kept) arrays.push_back(as_array(item));
+        dense::Burst result;
+        if (arrays.size() == program.program->inputs.size() &&
+            python_holders_exceed(program, kept, 2 + extra_refs)) {
+          result.reason = "state_shared";
+        } else {
+          RunOptions options;
+          options.split = split;
+          options.dispatch = dispatch;
+          options.barriers = barriers;
+          options.min_run = min_run;
+          nb::gil_scoped_release release;
+          result = loop.replay(*self.engine, *program.program, arrays, options, draws,
+                               depth, first_leaf, rotary, max_rows, limit, banks, streaming);
+        }
+        nb::list outputs, records;
+        for (auto& out : result.outputs) outputs.append(nb::cast(std::move(out)));
+        for (auto& r : result.records) records.append(dense_record(r, depth));
+        return nb::make_tuple(result.reason, outputs, records, result.executed, stats_dict(result.stats));
+      })
       .def(
           "step_round",
           [](PyEngine& self,

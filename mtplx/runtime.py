@@ -413,6 +413,7 @@ class MTPLXRuntime:
     mtp_enabled: bool
     contract: MTPContract
     dense_verify_default: bool = field(default=False, kw_only=True)
+    dense_round_default: bool = field(default=False, kw_only=True)
     kernel_proofs: Any = field(default=None, kw_only=True, repr=False)
     routed_moe_lane: bool = field(default=False, kw_only=True)
     sampled_draft_chain_default: bool = field(default=False, kw_only=True)
@@ -1563,6 +1564,9 @@ def load(
     if installed is not None:
         runtime.kernel_proofs = installed
     if dense_trunk and installed is not None:
+        from .engine.dense_decode import qualified_default
+
+        runtime.dense_round_default = bool(vocabulary and qualified_default(config, installed))
         runtime.dense_proof_report = {
             "checks": installed.checks, "cache_hits": installed.hits,
             "recurrent_layout_gpu_ns": installed.race_report("dense_recurrent_rows"),
