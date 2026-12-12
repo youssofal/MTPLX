@@ -57372,6 +57372,7 @@ def create_app(state: ServerState) -> FastAPI:
             prompt_view = None
             raw_keyed = None
             raw_expanded_ids: list[int] = []
+            inferred_vision = False
             if vision_session_restore is not None:
                 from mtplx.vision.splice import unkeyed_ids
                 # An image request's images are materialized here, before the
@@ -57400,6 +57401,7 @@ def create_app(state: ServerState) -> FastAPI:
                 elif resolved_session_source in _VISION_LINEAGE_OVERRIDE_SOURCES:
                     # Resolve the writer before any owner-specific reasoning repair.
                     # The preliminary text prompt contains only placeholder pads.
+                    inferred_vision = True
                     owner_id = _vision_bank_session_id(
                         state.sessions.bank, raw_expanded_ids, vision_splice,
                         keys=raw_keyed, sessions=state.sessions,
@@ -57407,8 +57409,9 @@ def create_app(state: ServerState) -> FastAPI:
                     if owner_id:
                         resolved_session_id, resolved_session_source = owner_id, "vision_bank_prefix"
                         resolved_session_diagnostic.clear()
-                    elif resolved_session_source != "longest_prefix":
-                        # An idle registry can outlive its evicted bank entry.
+                    else:
+                        # A shorter text preamble can match exactly before
+                        # expansion. Recheck the keyed registry after eviction.
                         resolved_session_id, resolved_session_source = state.sessions.resolve_session_id(
                             prompt_ids=raw_keyed, diagnostic_out=resolved_session_diagnostic
                         )
@@ -57438,7 +57441,7 @@ def create_app(state: ServerState) -> FastAPI:
                     compared_stream=_compared_stream,
                     # A pixel match may fork under contention. Only restore
                     # identical visible bytes, never another writer's reasoning.
-                    shared_checkpoint=resolved_session_source == "vision_bank_prefix",
+                    shared_checkpoint=inferred_vision,
                 )
             if vision_session_restore is not None:
                 _served = (

@@ -791,6 +791,41 @@ def test_an_inferred_session_sweeps_once_its_lineage_is_known(harness, monkeypat
     )
 
 
+def test_evicted_image_snapshot_still_finds_longer_keyed_writer(harness):
+    message = _image_message("what is this: ", IMAGE_A)
+    _, first = _chat(harness, [message], SHORT_ANSWER)
+    sessions = harness.state.sessions
+    keys = vision_bank_key_ids(first["prompt_ids"], first["splice"])
+    text = sessions.get_or_create("anon-older-preamble")
+    text.commit_prompt_prefix(prompt_ids=keys[:_first_pad(first["prompt_ids"])], finish_reason="stop")
+    owner = sessions.peek(SESSION)
+    owner.commit(prompt_ids=keys, generated_ids=[], finish_reason="stop")
+    sessions.bank.clear(session_id=SESSION)
+    revision = owner.revision
+
+    _, retry = _chat(harness, [message], SHORT_ANSWER, headers={})
+    assert retry["observability"]["request_session_prefix_diagnostic"]["best_session_id"] == SESSION
+    assert owner.revision > revision and text.revision == 1
+
+
+@pytest.mark.parametrize("evict", [False, True])
+def test_anonymous_pixel_match_never_inserts_an_owners_private_reasoning(harness, evict):
+    # Exercise the 4,096-token common-prefix rule after eviction.
+    harness.state.context_window = 8192
+    message = _image_message("describe " * 520, IMAGE_A)
+    echoed, _ = _chat(harness, [message], SHORT_ANSWER)
+    if evict:
+        harness.state.sessions.bank.clear(session_id=SESSION)
+    _, follow = _chat(
+        harness, [message, echoed, _image_message("and now this: ", IMAGE_B)],
+        SHORT_ANSWER, headers={},
+    )
+    assert follow["observability"]["request_session_source"] in (
+        "vision_bank_prefix", "common_prefix_reuse", "longest_prefix",
+    )
+    assert "the fox looks quick." not in SeamTokenizer().decode(follow["prompt_ids"])
+
+
 # ---------------------------------------------------------------------------
 # the guard on the canonicalized TEXT ids
 
