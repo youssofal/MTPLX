@@ -264,11 +264,14 @@ class _Runner:
         )
         binding.carried = (positions, wide)
         binding.ar_step = driver.ar_batched_steps
-        driver._observe_mtp_planner_locked(
-            depth, batch_size=len(states), all_greedy=binding.greedy, drafted=len(states) * depth,
-            accepted=accepted, wall_ms=(time.perf_counter() - started) * 1000,
-            min_decode_rounds=rounds,
-        )
+        # Price sustained neural rounds only. Recording, bit checks and
+        # prompt substitutions otherwise poison the prior for later cohorts.
+        if stages.get("draft_replay") and stages["verify_replay"]:
+            driver._observe_mtp_planner_locked(
+                depth, batch_size=len(states), all_greedy=binding.greedy, drafted=len(states) * depth,
+                accepted=accepted, wall_ms=(time.perf_counter() - started) * 1000,
+                min_decode_rounds=rounds,
+            )
         driver.mtp_batched_steps += 1
         return results
 

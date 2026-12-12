@@ -36552,12 +36552,13 @@ class _Qwen4BatchedExecutionDriver:
         all_greedy = all(self._is_pure_greedy(slot) for slot in slots)
         mode_key = "greedy" if all_greedy else "sampled"
         batch_size = len(slot_states)
-        # On greedy B=2/4, skip forced cold-compile probes down to K=0/1/2 once
-        # K=max_k already exhibits strong acceptance (>= 45%).
+        # Eligibility decides whether to speculate. Once admitted, adapt the
+        # positive depth only. The eager AR path cannot warm a replay program.
         skip_probe = 0.45 if (all_greedy and batch_size <= 4) else None
         return self.mtp_planner.choose_depth(
             batch_size=batch_size,
             max_depth=max_k,
+            min_depth=1,
             cohort_key=self._cohort_epoch,
             mode_key=mode_key,
             skip_lower_probe_accept=skip_probe,
