@@ -85,6 +85,11 @@ def _live_step(engine, program, inputs, extra_refs):
     return outputs, reason, 1, None
 
 
+def _draft_key(geometry):
+    keys, depth, _, draft_blocks, _, draft_cap, _ = geometry
+    return keys, depth, draft_blocks, draft_cap
+
+
 def _blocks(entry, end):
     # Capacity, not a growing prefix slice, determines the score graph shape.
     # Invalid blocks are masked by the live per-row offsets in pooled_block_scores.
@@ -200,9 +205,9 @@ class _Runner:
         self.native.batch_mtp_feed(inputs, draft)
         if target is not None:
             self.native.batch_mtp_feed(inputs, target)
-        keys, depth, blocks, draft_blocks, _, d_cap, copying = geometry
+        keys, depth, blocks, draft_blocks, _, _, copying = geometry
         if stage == "draft":
-            site_key = keys, depth, draft_blocks, d_cap
+            site_key = _draft_key(geometry)
             family = keys, depth, bool(draft_blocks)
         else:
             site_key = geometry
@@ -301,56 +306,20 @@ class _Runner:
         geometry = (binding.keys, depth, blocks, draft_blocks, binding.cap, binding.draft_cap, copying)
         if geometry in self.seen:
             return self._decline(slots, "graph_trace")
-        # MLX specializes the trace on actual input shapes. The wrapper does
-        # not capture bank capacities. Metal still keys on the full geometry.
-        trace_key = binding.keys, depth, blocks, draft_blocks, copying
-        program = self.programs.get(trace_key)
-        if program is None:
-            driver._maybe_extend_hc_verify_width(len(states) * width)
-            graph = RoundGraph(self.lm, depth, samplers, blocks, draft_blocks)
-            if copying:
-                program = None, graph.compile("copy_ssd" if self.aux else "copy")
-            elif self.aux:
-                program = graph.compile("draft"), graph.compile("verify")
-            else:
-                program = None, graph.compile("round")
-            if len(self.programs) >= 8:
-                self.programs.popitem(last=False)
-            self.programs[trace_key] = program
-        self.programs.move_to_end(trace_key)
         stages = {f"batch_{len(states)}": 1, f"depth_{depth}": 1}
-        first, last = program
-        inputs = [cursor, meta, draws]
-        stage = "round"
-        if copying:
-            stage = "copy_verify"
-            stages["copy_rounds"] = 1
-            inputs.extend((candidates, hidden))
-            if self.aux:
-                inputs.append(self._gather(candidates, target))
-        elif first is not None:
-            stage = "verify"
-            proposed = self._execute(
-                "draft", geometry, first, [cursor, hidden, draws], draft, None, stages,
-            )
-            # The anchor was written by the neural draft. Repair will
-            # overwrite all later draft rows with the selected target history.
-            proposed = (
-                self.native.batch_mtp_overlay(proposed, *candidates, binding.sparse_rows, self.copy_limit)
-                if mixed else proposed[:-4]
-            )
-            inputs.extend((self._gather(proposed[0], target), *proposed))
-            del proposed
-        else:
-            inputs.append(hidden)
+        context = cursor, hidden, meta, draws
+        publish = states, slots, V3DecodeStepResult, _STOP, stages
+        overlay = (*candidates, binding.sparse_rows, self.copy_limit) if mixed else ()
+        completed = resume = None
         if self.aux:
             stages["ssd_gathers"] = 1
-        outputs = self._execute(stage, geometry, last, inputs, draft, target, stages)
-        packet, positions, wide, logits = outputs[:4]
-        results, accepted = self.native.batch_mtp_publish(
-            states, slots, target, draft, packet, wide, logits, V3DecodeStepResult, _STOP, stages,
-            candidates[0] if mixed else 0,
-        )
+            if not copying and runtime.fast_step_enabled():
+                completed, resume = self._paired(geometry, context, draft, target, overlay, publish)
+        if completed is None:
+            completed = self._separate(
+                driver, geometry, context, draft, target, samplers, candidates, overlay, publish, resume,
+            )
+        positions, wide, (results, accepted) = completed
         binding.carried = (positions, wide)
         binding.ar_step = driver.ar_batched_steps
         # Price sustained neural rounds only. Recording, bit checks and
@@ -363,6 +332,94 @@ class _Runner:
             )
         driver.mtp_batched_steps += 1
         return results
+
+    def _paired(self, geometry, context, draft, target, overlay, publish):
+        """Return a complete packet, or resume at the first unsubmitted stage."""
+        i, table, native, params = self.aux
+        if table._verify_revision_on_gather:
+            return None, None  # this diagnostic must run immediately before the read
+        first = self._site("draft").live_step(_draft_key(geometry))
+        last = self._site("verify").live_step(geometry)
+        if first is None or last is None or first.engine is not last.engine:
+            return None, None
+        result = first.engine.batch_mtp_step(
+            first.entry.program, last.entry.program, context, draft, target,
+            native, target[i][3], *params, overlay, publish,
+        )
+        if result is None:
+            publish[-1]["ssd_pair_unavailable"] = 1
+            return None, None
+        reason, draft_stats, verify_stats, bridge_ns, payload = result
+        if not first.finish(draft_stats, "" if draft_stats else reason):
+            publish[-1]["ssd_pair_draft." + reason] = 1
+            return None, None
+        if last.finish(verify_stats, reason):
+            return payload, None
+        # The checked draft ran. Its SSD panel, proposals and four head
+        # banks belong to this turn even when the verifier layout changed.
+        stages = publish[-1]
+        stages["ssd_pair_verify." + reason] = 1
+        stages["draft_replay"] = 1
+        stages["ssd_bridge_ns"] = bridge_ns
+        self.native.batch_mtp_install(payload, len(payload) - 4, draft)
+        return None, payload[:-4]
+
+    def _separate(self, driver, geometry, context, draft, target, samplers, candidates,
+                  overlay, publish, resume):
+        keys, depth, blocks, draft_blocks, _, _, copying = geometry
+        cursor, hidden, meta, draws = context
+        states, slots, _, _, stages = publish
+        # MLX specializes the trace on actual input shapes. The wrapper does
+        # not capture bank capacities. Metal still keys on the full geometry.
+        trace_key = keys, depth, blocks, draft_blocks, copying
+        program = self.programs.get(trace_key)
+        if program is None:
+            driver._maybe_extend_hc_verify_width(len(keys) * (1 + depth))
+            graph = RoundGraph(self.lm, depth, samplers, blocks, draft_blocks)
+            if copying:
+                program = None, graph.compile("copy_ssd" if self.aux else "copy")
+            elif self.aux:
+                program = graph.compile("draft"), graph.compile("verify")
+            else:
+                program = None, graph.compile("round")
+            if len(self.programs) >= 8:
+                self.programs.popitem(last=False)
+            self.programs[trace_key] = program
+        self.programs.move_to_end(trace_key)
+        first, last = program
+        inputs = [cursor, meta, draws]
+        stage = "round"
+        if copying:
+            stage = "copy_verify"
+            stages["copy_rounds"] = 1
+            inputs.extend((candidates, hidden))
+            if self.aux:
+                inputs.append(self._gather(candidates, target))
+        elif resume is not None:
+            stage = "verify"
+            inputs.extend(resume)
+            resume.clear()
+        elif first is not None:
+            stage = "verify"
+            proposed = self._execute(
+                "draft", geometry, first, [cursor, hidden, draws], draft, None, stages,
+            )
+            # The anchor was written by the neural draft. Repair will
+            # overwrite all later draft rows with the selected target history.
+            proposed = (
+                self.native.batch_mtp_overlay(proposed, *overlay) if overlay else proposed[:-4]
+            )
+            inputs.extend((self._gather(proposed[0], target), *proposed))
+            del proposed
+        else:
+            inputs.append(hidden)
+        outputs = self._execute(stage, geometry, last, inputs, draft, target, stages)
+        packet, positions, wide, logits = outputs[:4]
+        delivered = self.native.batch_mtp_publish(
+            states, slots, target, draft, packet, wide, logits, V3DecodeStepResult, _STOP, stages,
+            overlay[0] if overlay else 0,
+        )
+        return positions, wide, delivered
 
     def _gather(self, ids, target):
         i, table, native, params = self.aux

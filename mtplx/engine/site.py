@@ -1855,6 +1855,37 @@ class Ticket:
         site._say(f"abandon:{reason}", f"the verify bank took back this call: {reason} ({detail})")
 
 
+class LiveStep(NamedTuple):
+    """A checked program borrowed for one synchronous multi-program call."""
+
+    site: ReplaySite
+    key: Any
+    entry: _Entry
+    engine: Any
+
+    def finish(self, stats: dict, reason: str = "") -> bool:
+        site, key, entry, engine = self
+        if reason:
+            _, lost = _runtime._failure(reason, entry.program)
+            if lost is None:
+                return False  # unsubmitted, let begin() handle the actual layout
+            site._refuse(entry, f"replay_lost_{lost.code}", repr(lost))
+            site.counters["calls"] += 1
+            site._count("replay_lost")
+            raise lost
+        site._entries.move_to_end(key)
+        site._geometries.move_to_end(key[0])
+        site._geometries[key[0]].calls += 1
+        site._note_live_family(entry.family)
+        entry.calls += 1
+        site.counters["calls"] += 1
+        # Shared setup and handoff belong to the outer call, never charge
+        # either program for waiting on the other one.
+        started = time.perf_counter() - stats["wall_ns"] / 1e9
+        site._native_ticket(engine, entry, (), 1, stats, started, started, 0.0).finish(())
+        return True
+
+
 class ReplaySite:
     """Record policy, first-use bit check, legality, fallback and counters."""
 
@@ -2366,6 +2397,20 @@ class ReplaySite:
 
         self.last_decline = reason
         self._decline(reason)
+
+    def live_step(self, geometry: Any) -> LiveStep | None:
+        """Lend only a unique live layout. The executor must check every
+        actual input and return an unsubmitted mismatch to plan()/begin().
+        Recording, checks, shadowing and fault injection stay on that path.
+        """
+        known = self._geometries.get(geometry)
+        if known is None or self._open is not None or len(known.entries) != 1:
+            return None
+        key, entry = next(iter(known.entries.items()))
+        if (entry.state != "live" or entry.program is None or _runtime.mode() != "auto"
+                or not replay_allowed() or os.environ.get(MIXED_ENV, "").strip()):
+            return None
+        return LiveStep(self, key, entry, self._engine)
 
     def begin(
         self,
@@ -3132,6 +3177,9 @@ class ReplaySite:
                                    f"({detail() if detail is not None else 'no detail'}); MLX serves",
                           limit=3)
             return Ticket(self, entry, "fallback", illegal)
+        return self._native_ticket(engine, entry, outputs, runs, last, started, entered, inputs_s)
+
+    def _native_ticket(self, engine, entry, outputs, runs, last, started, entered, inputs_s):
         ticket = Ticket(self, entry, "native", "")
         ticket.outputs = list(outputs)
         counters = self.counters

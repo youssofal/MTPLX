@@ -30,6 +30,7 @@ def test_cancelled_publication_and_private_terminal_logits(all_copy):
     if all_copy:
         logits = logits[..., ::2]
     mx.eval(packet, logits)
+    available = _engine.is_donatable(logits)
     stages = {"verify_replay": 1, "copy_rounds" if all_copy else "draft_replay": 1}
     results, _ = _engine.batch_mtp_publish(
         states, slots, [], [], packet, mx.zeros((2, 1, 4)), logits, V3DecodeStepResult,
@@ -41,5 +42,41 @@ def test_cancelled_publication_and_private_terminal_logits(all_copy):
     assert not stats["context_copy_active"] and not stats["context_copy_drafted_tokens"]
     assert stats["draft_total_rounds"] == stats["draft_native_rounds"] == int(not all_copy)
     row = states[1].extra["last_logits"]
+    # Check before any read forces evaluation of a lazy slice.
+    assert not available or _engine.is_donatable(logits)
     np.testing.assert_array_equal(np.asarray(row), np.asarray(logits)[1:2, 1:2, :])
     assert not np.shares_memory(np.asarray(row), np.asarray(logits))
+
+
+def test_step_requires_a_live_program_and_never_retries_lost_replay(monkeypatch):
+    from site_fakes import FakeEngine
+    from mtplx.engine.runtime import ReplayLost
+    from mtplx.engine.site import ReplaySite
+
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE", "auto")
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE_WARM_CALLS", "1")
+    monkeypatch.delenv("MTPLX_NATIVE_ENGINE_MIXED", raising=False)
+    engine = FakeEngine(lambda xs: [xs[0] * 2.0])
+    site = ReplaySite("test.pair", engine=engine)
+    key = (2, 2048)
+    assert not site.plan(key)
+    for kind in ("record", "record", "verify"):
+        assert site.live_step(key) is None
+        assert site.plan(key)
+        x = [mx.array([1.0, 2.0])]
+        ticket = site.begin(key, x, planned=True)
+        assert ticket.kind == kind
+        ticket.finish(engine.fn(x))
+    assert site.live_step((2, 4096)) is None
+    with monkeypatch.context() as diagnostic:
+        diagnostic.setenv("MTPLX_NATIVE_ENGINE", "shadow")
+        assert site.live_step(key) is None
+    before = site.snapshot()
+    assert not site.live_step(key).finish({}, "input_shape")
+    assert site.live_step(key).finish(engine.last_run())
+    report = site.report(before)
+    assert report["calls"] == report["native"] == 1
+    assert report["launches_per_run"] == 3
+    with pytest.raises(ReplayLost, match="timeout"):
+        site.live_step(key).finish({}, "failed:timeout: test")
+    assert site.live_step(key) is None

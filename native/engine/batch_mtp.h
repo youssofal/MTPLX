@@ -3,14 +3,13 @@
 // packet is read to publish tokens and mirror logical offsets for churn.
 #pragma once
 
-#include "ple_ssd.h"
+#include "batch_mtp_step.h"
 #include "mlx/ops.h"
 #include "mlx/transforms.h"
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/vector.h>
 #include <algorithm>
-#include <bit>
 #include <cstring>
 #include <limits>
 
@@ -109,63 +108,21 @@ inline void feed(nb::list inputs, nb::list cache) {
   }
 }
 
-inline int install(nb::sequence outputs, int index, nb::list cache) {
+template <class At>
+inline int install_leaves(int index, nb::list cache, At at) {
   for (auto entry : cache) {
     if (nb::hasattr(entry, "offsets")) {
-      for (auto name : banks) entry.attr(name) = outputs[index++];
+      for (auto name : banks) entry.attr(name) = at(index++);
     } else {
       auto leaves = nb::cast<nb::list>(entry.attr("cache"));
-      for (size_t i = 0; i < leaves.size(); ++i) leaves[i] = outputs[index++];
+      for (size_t i = 0; i < leaves.size(); ++i) leaves[i] = at(index++);
     }
   }
   return index;
 }
 
-// SSD execution already needs the draft ids. Hash from their shared buffer,
-// respecting the two-token context and EOS reset even in a partially kept row.
-// No Python/NumPy copy of the ids and no gather for a rejected suffix at commit.
-inline mx::array gather(PleSsdTable& table, const mx::array& ids, const mx::array& prev,
-                        const std::vector<int64_t>& mult, const std::vector<int64_t>& sizes,
-                        const std::vector<int64_t>& offsets, int eos) {
-  int h = int(sizes.size());
-  if (ids.dtype() != mx::int32 || ids.ndim() != 2 || prev.dtype() != mx::int64 ||
-      prev.ndim() != 2 || prev.shape(1) != 2 || prev.shape(0) != ids.shape(0) ||
-      mult.size() != 3 || h < 2 || h % 2 || offsets.size() != sizes.size() ||
-      *std::min_element(sizes.begin(), sizes.end()) <= 0 ||
-      ids.shape(0) < 1 || ids.shape(0) > 16 || ids.shape(1) < 2 || ids.shape(1) > 4) {
-    throw nb::value_error("MTP SSD n-gram shape mismatch");
-  }
-  int n = ids.shape(0), width = ids.shape(1);
-  auto dtype = table.scales_dtype();
-  if (dtype != PleDtype::kBF16 && dtype != PleDtype::kF16)
-    throw nb::value_error("MTP SSD requires a BF16 or FP16 table");
-  mx::array out({n, width, int(table.dim()) * h},
-                dtype == PleDtype::kBF16 ? mx::bfloat16 : mx::float16, nullptr, {});
-  out.set_data(mx::allocator::malloc(out.nbytes()));
-  {
-    nb::gil_scoped_release release;
-    if (!ids.is_available() || !prev.is_available()) mx::eval(ids, prev);
-    std::vector<uint64_t> rows;
-    rows.reserve(n * width * h);
-    for (int b = 0; b < n; ++b) {
-      auto prior = prev.data<int64_t>() + b * prev.strides(0);
-      uint64_t older = prior[0], last = prior[prev.strides(1)];
-      for (int i = 0; i < width; ++i) {
-        uint64_t x = ids.data<int32_t>()[b * ids.strides(0) + i * ids.strides(1)];
-        uint64_t hash = (x * mult[0]) ^ (last * mult[1]);
-        for (int j = 0; j < h; ++j) {
-          if (j == h / 2) hash ^= (last == uint64_t(eos) ? uint64_t(eos) : older) * mult[2];
-          int64_t rem = std::bit_cast<int64_t>(hash) % sizes[j];
-          rows.push_back(uint64_t(rem < 0 ? rem + sizes[j] : rem) + uint64_t(offsets[j]));
-        }
-        older = last;
-        last = x;
-      }
-    }
-    table.gather_dequant_into(rows.data(), rows.size(), dtype, out.data<uint8_t>());
-    out.set_status(mx::array::Status::available);
-  }
-  return out;
+inline int install(nb::sequence outputs, int index, nb::list cache) {
+  return install_leaves(index, cache, [&](int j) { return outputs[j]; });
 }
 
 inline void advance(nb::list cache, const int32_t* packet, int stride, int n) {
@@ -182,8 +139,8 @@ inline void advance(nb::list cache, const int32_t* packet, int stride, int n) {
   }
 }
 
-inline void add(nb::dict counts, const char* key, int delta) {
-  counts[key] = delta + (counts.contains(key) ? nb::cast<int>(counts[key]) : 0);
+inline void add(nb::dict counts, const char* key, int64_t delta) {
+  counts[key] = delta + (counts.contains(key) ? nb::cast<int64_t>(counts[key]) : 0);
 }
 
 // A contiguous slice can still own the whole batch allocation. Only rows
@@ -234,7 +191,7 @@ inline nb::tuple publish(nb::tuple states, nb::tuple slots, nb::list target, nb:
     add(metadata, "qwen4_drafted_tokens", k);
     if (!metadata.contains("qwen4_mtp_receipt")) metadata["qwen4_mtp_receipt"] = nb::dict();
     auto receipt = nb::cast<nb::dict>(metadata["qwen4_mtp_receipt"]);
-    for (auto [key, value] : stages) add(receipt, nb::cast<const char*>(key), nb::cast<int>(value));
+    for (auto [key, value] : stages) add(receipt, nb::cast<const char*>(key), nb::cast<int64_t>(value));
     add(receipt, "rounds", 1);
     add(receipt, "verified_tokens", k + 1);
     add(receipt, "accepted_before_stop", p[0]);

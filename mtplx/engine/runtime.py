@@ -933,6 +933,18 @@ class Engine:
         self._maybe_lose(program)
         return outputs, "", pkt_tuple, commit_tuple
 
+    def batch_mtp_step(self, draft: Program, verify: Program, *inputs: Any):
+        """Use the same engine, ordering and wait policy as two step_round calls."""
+        run = getattr(self._native, "batch_mtp_step", None)
+        if run is None or self._lose_at:
+            return None
+
+        def bind(program):
+            return (program.native, self._program_split(program), *self._form(program),
+                    self.min_run, self.encode_early)
+
+        return run(bind(draft), bind(verify), *inputs)
+
     def set_spin_lead_us(self, us: int) -> int:
         """Configure bounded spin-lead wait (microseconds) before replay completion."""
 
