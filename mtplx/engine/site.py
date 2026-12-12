@@ -1903,6 +1903,7 @@ class ReplaySite:
         dispatch: tuple[str, str] | None = None,
         split: int | None = None,
         settle_copies: bool = False,
+        transform_recording: Callable[[ProgramIR], None] | None = None,
         program_limit: int | None = None,
         program_bytes: int | None = None,
     ) -> None:
@@ -1918,6 +1919,7 @@ class ReplaySite:
         # round program's). Every other site keeps the stricter rule, two
         # recordings that agree in full structure.
         self._settle_copies = bool(settle_copies)
+        self._transform_recording = transform_recording
         # How this site's programs order their launches on the GPU, as
         # (dispatch, barriers) of ``runtime.DISPATCH`` and ``runtime.BARRIERS``;
         # None is the executor's own setting. Every form computes the same bits.
@@ -3611,6 +3613,14 @@ class ReplaySite:
         first recording as it is: the dump is what that run is for.
         """
 
+        # Transform only the fresh recording. Stability, memory, ownership
+        # and bit checks then apply to the exact program that will run.
+        if ir is not None and self._transform_recording is not None:
+            try:
+                self._transform_recording(ir)
+            except Exception as exc:
+                self._refuse(entry, "record_transform", repr(exc))
+                return
         if entry.state == "candidate" and replay_allowed():
             if ir is None:
                 self._refuse(entry, "build_error", "no program")

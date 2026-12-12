@@ -17,6 +17,7 @@ from ..engine.contracts import StopReason
 from ..engine.site import room_for_check_copies
 from ..models.qwen4_exp import BatchedQSACache
 from .qwen4_mtp_graph import RoundGraph
+from .qwen4_mtp_ir import reuse_draft_banks
 from .v3_scheduler import V3DecodeStepResult
 
 _LOG = logging.getLogger(__name__)
@@ -177,6 +178,7 @@ class _Runner:
                 self.lm, attribute, "qwen4.batch." + stage,
                 weights=_weights, pin_operands=True, settle_copies=True,
                 split=_resolve_round_split(),
+                transform_recording=reuse_draft_banks if stage == "draft" else None,
             )
             # A one-row survivor lazily builds the draft head's hyper-connection
             # packs after the multi-row site's initial pin. Both tapes must see
