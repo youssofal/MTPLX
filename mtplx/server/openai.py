@@ -34585,6 +34585,7 @@ def _maybe_yield_serial_to_v3_step(
     route_tape_sink: Any = None,
     max_steps: int | None = None,
     prefill_elapsed_s: float = 0.0,
+    prefill_remaining: int = 0,
 ) -> int:
     """Cooperatively advance pending V3 batch requests on the owner thread between serial rounds.
 
@@ -34671,6 +34672,7 @@ def _maybe_yield_serial_to_v3_step(
     # pump_step runs in a fresh Context. Preserve only the memory reservation.
     rows = getattr(current_round_context(), "solo_reserved_rows", 0)
     _SERIAL_V3_YIELD_TLS.solo_rows = rows() if callable(rows) else rows
+    _SERIAL_V3_YIELD_TLS.solo_unread = prefill_remaining
     _SERIAL_V3_YIELD_TLS.in_yield = True
     try:
         if set_live_sink is not None:
@@ -34716,6 +34718,7 @@ def _maybe_yield_serial_to_v3_step(
             set_tape_sink(route_tape_sink)
         _SERIAL_V3_YIELD_TLS.in_yield = False
         _SERIAL_V3_YIELD_TLS.solo_rows = 0
+        _SERIAL_V3_YIELD_TLS.solo_unread = 0
     return ran
 
 
@@ -35398,13 +35401,16 @@ class _Qwen4BatchedExecutionDriver:
                 deficit = shortfall()
             if deficit > 0:
                 bank = self._resolve_session_bank(slot)
-                if callable(getattr(bank, "shrink_for_admission", None)):
-                    bank.shrink_for_admission(
-                        max(0, bank.total_nbytes - deficit), protect_tokens=slot.prompt_ids,
-                        protect_session_ids=_in_flight_session_ids(state), reason="qwen4_batch_growth",
-                    )
-                    _release_allocator_pool()
-                    deficit = shortfall()
+                if callable(getattr(bank, "shrink_for_admission", None)) and bank.total_nbytes >= deficit:
+                    busy = _in_flight_session_ids(state)
+                    price = getattr(bank, "reclaimable_nbytes", None)
+                    if not callable(price) or price(keep_session_ids=busy, protect_tokens=slot.prompt_ids) >= deficit:
+                        bank.shrink_for_admission(
+                            bank.total_nbytes - deficit, protect_tokens=slot.prompt_ids,
+                            protect_session_ids=busy, reason="qwen4_batch_growth",
+                        )
+                        _release_allocator_pool()
+                        deficit = shortfall()
         except Exception as exc:
             _note_guard_health(state, where="qwen4_batch_growth", error=exc)
             LOGGER.warning("Qwen4 cache growth check failed: %s", exc)
@@ -37534,6 +37540,10 @@ class _ServerV3SchedulerHooks:
     @property
     def suspended_solo_rows(self) -> int:
         return getattr(_SERIAL_V3_YIELD_TLS, "solo_rows", 0)
+
+    @property
+    def suspended_solo_unread(self) -> int:
+        return getattr(_SERIAL_V3_YIELD_TLS, "solo_unread", 0)
 
     def prefill_chunk(
         self,
@@ -48613,6 +48623,7 @@ def _run_generation_steps(
                     live_decode_sink=_active_yield_sinks["live"],
                     route_tape_sink=_active_yield_sinks["tape"],
                     prefill_elapsed_s=elapsed_s,
+                    prefill_remaining=max(0, len(prompt_ids) - (prefill_system_guard.tokens_done or 0)),
                 )
 
             def _guarded_prefill_callback(payload: dict[str, Any]) -> None:

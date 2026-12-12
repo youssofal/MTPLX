@@ -76,7 +76,7 @@ from ..memory_plan import (
     plan_unified_admission,
     recommended_max_lanes,
 )
-from .admission import Qwen4BatchCapacity, qwen4_capacity_rows
+from .admission import QWEN4_SOLO_GROWTH_ROWS, Qwen4BatchCapacity, qwen4_capacity_rows
 from .buckets import V3CohortKey
 from .cow_prefix import (
     CowPrefixStore,
@@ -2132,9 +2132,12 @@ class V3ContinuousScheduler:
             return False
         if capacity.growth_guard is None:
             return True
-        # The allocator already sees the suspended owner's actual storage.
-        batch = capacity.peak(slots, draining=self._draining) if self._serial_peer else peak
-        return capacity.growth_guard(batch, slot)
+        if self._serial_peer:
+            # The allocator sees only the resident part of the solo prompt.
+            unread = getattr(self.hooks, "suspended_solo_unread", 0)
+            pending = min(self._serial_rows or capacity.context_rows, unread + QWEN4_SOLO_GROWTH_ROWS)
+            peak = capacity.peak(slots, draining=self._draining) + pending * capacity.bytes_per_row
+        return capacity.growth_guard(peak, slot)
 
     def _refresh_qwen4_reservation_locked(self) -> None:
         peak = self._qwen4_peak_locked(list(self._active.values()))
@@ -2326,19 +2329,24 @@ class V3ContinuousScheduler:
                         fixed_slot_bytes=self.config.fixed_slot_bytes,
                     )
                     alone_bytes = req_bytes
-                    pressure = False
                     if capacity is not None:
                         slot.reserved_tokens = qwen4_capacity_rows(slot.prompt_len + slot.verify_width + 1)
                         alone_bytes = max(0 if live_growth else alone_bytes, capacity.peak([slot]))
                         slots = [*self._active.values(), slot]
                         peak = self._qwen4_peak_locked(slots)
                         req_bytes = peak - self._reserved_bytes
-                        pressure = not self._qwen4_growth_fits(slots, peak, slot)
                     rem_budget = self.remaining_budget_bytes()
                     if ceiling is not None:
                         rem_budget = ceiling if rem_budget is None else min(ceiling, rem_budget)
                     impossible = ceiling is not None and (alone_bytes > ceiling or ceiling <= 0)
-                    if impossible or pressure or (rem_budget is not None and req_bytes > rem_budget):
+                    over_budget = rem_budget is not None and req_bytes > rem_budget
+                    # A live check may evict idle tool prefixes. Only try it
+                    # when the request can pass every static limit.
+                    pressure = (
+                        capacity is not None and not impossible and not over_budget
+                        and not self._qwen4_growth_fits(slots, peak, slot)
+                    )
+                    if impossible or over_budget or pressure:
                         slot.reserved_tokens = 0
                         if tentative_lease_attached:
                             if slot.cow_view is not None:

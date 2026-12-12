@@ -127,6 +127,7 @@ class AdmissionPolicy:
 # Qwen4's batched cache has rectangular storage and ragged logical offsets.
 # This is an allocation quantum, never an answer limit.
 QWEN4_GROWTH_ROWS = 4096
+QWEN4_SOLO_GROWTH_ROWS = 16_384
 
 
 def qwen4_capacity_rows(needed: int) -> int:
@@ -178,7 +179,7 @@ class Qwen4BatchCapacity:
 
     def solo_rows(self, prompt: int, answer: int, held: int = 0) -> int:
         """Cover the solo owner's rows, its next growth step and any larger lease."""
-        rows = qwen4_capacity_rows(prompt + answer + 16 + 16_384)
+        rows = qwen4_capacity_rows(prompt + answer + 16 + QWEN4_SOLO_GROWTH_ROWS)
         return max(held, min(rows, self.context_rows))
 
     def peak(

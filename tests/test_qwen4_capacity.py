@@ -240,3 +240,47 @@ def test_overdue_cold_prompts_with_the_same_read_cost_keep_arrival_order():
     sched.run_until_idle()
     assert [s.first_token_s for s in slots[4:]] == sorted(s.first_token_s for s in slots[4:])
     assert all(s.tokens_generated == 128 for s in slots)
+
+
+def test_live_admission_protects_solo_next_page_and_skips_impossible_requests():
+    quotes = []
+    hooks = DeterministicV3Hooks()
+    hooks.suspended_solo = True
+    hooks.suspended_solo_rows = 32_768
+    hooks.suspended_solo_unread = 6_000
+    cfg = V3SchedulerConfig(max_lanes=2, total_kv_budget_bytes=100_000, kv_bytes_per_token=1,
+                            enable_cow_prefix=False, enable_prefix_coalescing=False)
+    sched = V3ContinuousScheduler(config=cfg, hooks=hooks)
+    sched.qwen4_capacity = Qwen4BatchCapacity(
+        1, 0, 100_000, 1_048_576, lambda peak, slot: quotes.append((slot.request_id, peak)) or True,
+    )
+    impossible = sched.submit(V3RequestSpec(
+        request_id="over", prompt_ids=[1], max_tokens=2, remaining_budget_override=50,
+    ))
+    peer = sched.submit(V3RequestSpec(request_id="peer", prompt_ids=[2], max_tokens=1_048_575))
+    assert sched.step() and impossible.refusal.reason == "exceeds_total_budget"
+    assert peer.max_tokens == 1_048_575
+    assert quotes == [("peer", 2 * 4096 + 6000 + 16_384)]
+
+
+def test_live_growth_preserves_idle_snapshots_if_reclaim_cannot_close_gap(monkeypatch):
+    from types import SimpleNamespace
+    from mtplx.server import openai as server
+
+    # 400 bytes short. Even though the bank holds 1,000, all but 200
+    # are protected (in flight or the current request's restore source).
+    shrinks = []
+    bank = SimpleNamespace(total_nbytes=1000, reclaimable_nbytes=lambda **kw: 200,
+                           shrink_for_admission=lambda target, **kw: shrinks.append(target))
+    state = SimpleNamespace(metal_memory_caps={"memory_limit_bytes": 10_000}, session_bank=bank)
+    driver = server._Qwen4BatchedExecutionDriver(state, None, None)
+    monkeypatch.setattr(server, "_mlx_memory_stats_live", lambda: dict(ok=True, active_memory_bytes=9100))
+    monkeypatch.setattr(server, "_footprint_floor", lambda *a, **kw: (kw["allocator_bytes"], {}))
+    monkeypatch.setattr(server, "_read_system_memory", lambda: None)
+    monkeypatch.setattr(server, "_release_allocator_pool", lambda: None)
+    slot = SimpleNamespace(metadata={}, prompt_ids=[1])
+    assert not driver.growth_fits(1000, slot)
+    assert not shrinks
+    bank.reclaimable_nbytes = lambda **kw: 400
+    assert not driver.growth_fits(1000, slot)  # allocator still reports no room
+    assert shrinks == [600]
