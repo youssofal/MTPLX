@@ -1633,9 +1633,13 @@ class RoundLane:
                 live_run = loop.runner(draws, len(inputs) - n_leaves, has_rotary_input, room, burst_limit, windows)
             ticket = site.begin(identity, inputs, planned=True, extra_refs=1, quiet=quiet,
                                 admit=_room, windows=windows, live_run=live_run)
-            if ticket.native and loop is not None and not ticket.outputs:
-                # A device prediction differed before the first publish.
-                # K/V writes are all past the still-current offsets.
+            if ticket.native and loop is not None and not loop.records:
+                # A rejected first replay may have moved K/V to new buffers.
+                # Restore the original offsets and recurrent state without
+                # undoing a bank count: no round was published.
+                if ticket.outputs:
+                    entry.keys, entry.values = ticket.outputs[5:7]
+                    self._undo(cache, ticket.outputs[7:7 + n_leaves], originals, None)
                 ticket.finish([])
                 rng.bit_generator.state = state
                 self.stats["undone"] += 1

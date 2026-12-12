@@ -210,7 +210,13 @@ class DenseDecode:
                     return None, reason or "empty_dense_replay", 0, None
                 if reason:
                     self.exits[reason] += 1
-                if bool(records) != bool(outputs):
+                # A rejected first round can return relocated K/V banks.
+                # Its other outputs are speculative and must not be committed.
+                if (
+                    (records and not outputs)
+                    or (not records and (not reason or runs != 1))
+                    or (outputs and len(outputs) != len(program.ir.outputs))
+                ):
                     raise runtime.ReplayLost("failed:incomplete dense replay")
                 self.records = records
                 self.seen += sum(r[1] + 1 for r in records)

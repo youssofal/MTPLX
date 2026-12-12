@@ -22,9 +22,10 @@ struct Graph {
 
 struct Rows {
   int calls = 0, bad_round = -1;
+  bool stop_first = false;
   RunStats last() { return {.launches = 2, .command_buffers = 1}; }
 
-  std::string run(Graph&, const Inputs& in, std::vector<mx::array>* out, const RunOptions&) {
+  std::string run(Graph& graph, const Inputs& in, std::vector<mx::array>* out, const RunOptions&) {
     // The first two rounds reject at positions 0 and 1. The third takes
     // the bonus. Both the absolute and image-shifted positions must follow.
     const int consumed[] = {0, 1, 3};
@@ -39,13 +40,22 @@ struct Rows {
     assert(in[2]->is_donatable() && in[3]->is_donatable() && in[8]->is_donatable());
     const float* u = read<float>(*in[7], 7);
     for (int j = 0; j < 7; ++j) assert(u[j] == float((used[i] + j + 1) / 64.));
-    int n = accept[i], anchor = 11 + i;
+    int n = stop_first ? 1 : accept[i], anchor = 11 + i;
     out->emplace_back(mx::array({0, 1, 2}));
     out->emplace_back(n);
     out->emplace_back(i == bad_round ? -1 : anchor);
     out->emplace_back(51 + i);
     out->emplace_back(-1);
-    for (int slot : {2, 3, 8}) out->push_back(*in[slot]);
+    for (int slot : {2, 3, 8}) {
+      if (graph.outputs[out->size()].alias_input == slot) {
+        out->push_back(*in[slot]);
+      } else {
+        // The recorded graph moved this bank, then reused its old storage.
+        out->emplace_back(at(slot));
+        auto scratch = *in[slot];
+        scratch.data<int>()[0] = -1;
+      }
+    }
     out->emplace_back(at(9) + n + 1);
     out->emplace_back(91 + i);
     for (int step = 0; step <= 3; ++step) {
@@ -111,5 +121,22 @@ int main() {
   graph.clobbered_inputs.push_back(9);
   auto refused = ev.replay(first, graph, inputs, {}, draws, 3, 8, true, 7, 3, {2, 3, 8});
   assert(refused.reason == "unsafe_donation" && first.calls == 1);
+  for (int prior : {0, 1}) {
+    Graph moved;
+    moved.outputs[5].alias_input = moved.outputs[7].alias_input = -1;
+    values[2] = mx::array(42);
+    values[8] = mx::array(55);
+    Loop stop(table, k, {0}, {});
+    Rows relocating{.stop_first = prior == 0};
+    auto rollback = stop.replay(relocating, moved, inputs, {}, draws, 3, 8, true, 7, 3, {2, 3, 8}, false);
+    assert(rollback.reason == "accepted_stop" && rollback.executed == prior + 1);
+    assert(rollback.records.size() == size_t(prior) && rollback.consumed == prior);
+    assert(*inputs[2]->data<int>() == -1 && *inputs[8]->data<int>() == -1);
+    assert(*rollback.outputs.at(5).data<int>() == 42 && *rollback.outputs.at(6).data<int>() == 43);
+    assert(*rollback.outputs.at(7).data<int>() == 55);
+    if (prior) {
+      assert(*rollback.outputs.at(8).data<int>() == 171 && *rollback.outputs.at(9).data<int>() == 91);
+    }
+  }
   std::puts("CPU replay control passed: recurrent binding, shifted positions, draws, rollback, stop, EV, donation");
 }

@@ -11,6 +11,11 @@ namespace mtplx_engine::dense {
 
 using Inputs = std::vector<const mx::array*>;
 
+inline bool same_view(const mx::array& a, const mx::array& b) {
+  return a.buffer().ptr() == b.buffer().ptr() && a.offset() == b.offset() &&
+         a.shape() == b.shape() && a.strides() == b.strides();
+}
+
 struct Burst {
   std::vector<mx::array> outputs;
   std::vector<Decision> records;
@@ -158,7 +163,20 @@ class Loop {
       if (auto why = check(reads, u, depth, r)) {
         if (r.chosen && r.chosen != depth) retry_depth_ = r.chosen;
         result.reason = why;
-        break;  // no publication, all writes beyond the last committed offsets
+        // The logical K/V writes are append-only, but a recording may have
+        // recycled an input buffer as scratch and returned its bank elsewhere.
+        // Keep those output banks with the last confirmed offsets and state.
+        for (int i : banks) {
+          const int j = i < first_leaf ? i + 3 : 7 + i - first_leaf;
+          if (same_view(out.at(j), *inputs.at(i))) continue;
+          if (last.empty()) {
+            // No confirmed round: the caller still owns the starting state.
+            result.outputs = std::move(out);
+            break;
+          }
+          last[j] = std::move(out[j]);
+        }
+        break;
       }
       last.clear();
       last.reserve(out.size());
@@ -168,10 +186,7 @@ class Loop {
       for (size_t j = 0; j < out.size(); ++j) {
         int input = j == 3 ? 0 : j == 5 ? 2 : j == 6 ? 3 :
                     j >= 7 && j < size_t(7 + leaves) ? first_leaf + int(j) - 7 : -1;
-        if (input >= 0 && program.outputs[j].alias_input == input &&
-            out[j].buffer().ptr() == original[input]->buffer().ptr() &&
-            out[j].offset() == original[input]->offset() && out[j].shape() == original[input]->shape() &&
-            out[j].strides() == original[input]->strides()) {
+        if (input >= 0 && program.outputs[j].alias_input == input && same_view(out[j], *original[input])) {
           last.emplace_back(std::nullopt);
           inputs[input] = original[input];
         } else {
