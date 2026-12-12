@@ -911,6 +911,13 @@ def _conv_heads_kernel(dynamic: bool):
     )
 
 
+def _offset_input(offset):
+    # Preserve the bound scalar on a prompt tape. int(offset) would freeze its first position.
+    if isinstance(offset, mx.array) and offset.ndim == 0 and offset.dtype == mx.int32:
+        return offset.reshape(1)
+    return mx.array([int(offset)], dtype=mx.int32)
+
+
 def conv_heads(layer, q_lin, r_lin, k_lin, v_lin, k_input, v_input, conv, offset):
     """Fused single-launch ``k_sconv + v_sconv + heads`` for single-batch prompt chunks (both static
     sliding and dynamic global layers).
@@ -1080,7 +1087,7 @@ def conv_heads(layer, q_lin, r_lin, k_lin, v_lin, k_input, v_input, conv, offset
     ]
     if dynamic:
         inputs += [k_change[0], v_change[0]]
-    inputs += [layer.q_scale, layer.r_scale, mx.array([int(offset)], dtype=mx.int32)]
+    inputs += [layer.q_scale, layer.r_scale, _offset_input(offset)]
 
     slots = q_heads + 2 * kv_heads
     rows_per_tg = _CONV_HEADS_NSG * _CONV_HEADS_RB
@@ -1498,7 +1505,7 @@ def heads(layer, q_lin, r_lin, k_conv, v_conv, offset):
     groups = -(-rows * slots // per_group)
     q, rel, k, v = _heads_kernel()(
         inputs=[q_lin[0], r_lin[0], k_conv[0], v_conv[0],
-                layer.q_scale, layer.r_scale, mx.array([int(offset)], dtype=mx.int32)],
+                layer.q_scale, layer.r_scale, _offset_input(offset)],
         template=template,
         grid=(groups * per_group * 32, 1, 1),
         threadgroup=(per_group * 32, 1, 1),

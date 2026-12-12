@@ -200,11 +200,23 @@ class FastDecoder:
             # next round first evaluates its inputs. The same graph, so the same bits.
             mx.async_eval(pending.state.arrays(), _arrays([c.state for c in cache[self.trunk:]]))
 
+    def prompt_ticket(self, ids, trunk, embeddings, captures, emit_logits, logits_keep):
+        """Only offer whole, single-stream prompt spans with at most the terminal logit."""
+        from . import prompt_replay
+
+        if (not isinstance(ids, mx.array) or ids.ndim != 2 or ids.shape[0] != 1
+                or not prompt_replay.MIN_ROWS <= ids.shape[1] <= prompt_replay.MAX_ROWS
+                or (emit_logits and logits_keep != 1) or not fast_enabled()
+                or mx.default_device() != mx.gpu or not mx.metal.is_available()
+                or not engine_site.engine_runtime.enabled()):
+            return None
+        return prompt_replay.begin(self.rt, ids, trunk, embeddings, captures, emit_logits)
+
     # ------------------------------------------------------------------ single token
     def forward_one(self, input_ids, cache, return_hidden, emit_logits, input_embeddings):
         """A one-token forward through the fast step, committed; or DECLINED."""
         if not isinstance(input_ids, mx.array) or input_ids.ndim != 2 or input_ids.shape != (1, 1):
-            return DECLINED  # prompts and chunks keep the reference forward
+            return DECLINED  # multi-row prompts use their own replay site
         reason = self.decline(1, cache, input_embeddings)
         if reason is not None:
             count(f"fallback.decode.{reason}")

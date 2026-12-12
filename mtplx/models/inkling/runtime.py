@@ -21,6 +21,7 @@ from . import expert_fusion
 from .draft import Drafter
 from .fast import engine_site
 from .fast import prompt_flash
+from .fast import prompt_replay
 from .fast import prompt_route
 from .fast import proofs
 from .fast import round as fast_round
@@ -1157,9 +1158,16 @@ class InklingRuntime(MTPLXRuntime):
         )
         # The global visits' banks at the rows the read reaches, allocated once (cache.prompt_rows).
         size_global_banks(cache, chunk_rows)
-        h, features = self.model.forward(
-            input_ids, cache[: self.trunk_entries], input_embeddings, captures
-        )
+        trunk = cache[: self.trunk_entries]
+        ticket = None
+        if chunk_rows > 1 and isinstance(self.fast, FastDecoder):
+            ticket = self.fast.prompt_ticket(
+                input_ids, trunk, input_embeddings, captures, emit_logits, logits_keep
+            )
+        if ticket is not None and ticket.native:
+            logits, features = prompt_replay.install(ticket.outputs, trunk, chunk_rows, captures, emit_logits)
+        else:
+            h, features = self.model.forward(input_ids, trunk, input_embeddings, captures)
         if skip_dflash2_chunk:
             _advance_dflash2_skipped_chunk(dflash2_obs, pre_offset + chunk_rows)
         elif need_dflash2_taps:
@@ -1167,11 +1175,21 @@ class InklingRuntime(MTPLXRuntime):
         if self.drafter:
             self.drafter.observe(features, cache[self.trunk_entries :])
         settle_bank_steps(cache)
-        logits = (
-            self.model.head(h if logits_keep is None else h[:, -max(1, logits_keep) :])
-            if emit_logits
-            else None
-        )
+        if ticket is not None and ticket.native:
+            ticket.finish(ticket.outputs)
+        else:
+            logits = (
+                self.model.head(h if logits_keep is None else h[:, -max(1, logits_keep) :])
+                if emit_logits
+                else None
+            )
+            if ticket is not None:
+                # The engine's byte check sees the original prompt, not the adapter being checked.
+                ticket.finish(prompt_replay.outputs(logits, features, trunk))
+        if chunk_rows > 1:
+            prompt_replay.count("prefill.multi")
+            if ticket is not None and ticket.native:
+                prompt_replay.count(f"prefill.native.w{chunk_rows}")
         if return_hidden:
             return logits, mx.concatenate(features, axis=-1)
         return logits
