@@ -68,6 +68,16 @@ def test_cancelled_batch_lookup_never_credits_a_copy_or_native_round():
     assert stats["draft_native_rounds"] == stats["verify_native_rounds"] == 0
 
 
+def test_mixed_copy_still_counts_the_shared_draft():
+    from mtplx.batching.qwen4_mtp import request_stats
+
+    receipt = {"rounds": 3, "copy_rounds": 1, "copy_substitutions": 1, "draft_replay": 2}
+    stats = request_stats(SimpleNamespace(metadata={"qwen4_mtp_receipt": receipt}, decode_rounds_run=3))
+    assert stats["context_copy_rounds"] == 2
+    assert stats["draft_total_rounds"] == stats["draft_native_rounds"] == 2
+    assert stats["verify_total_rounds"] == 3
+
+
 def _tiny_qwen4_model(
     *,
     vocab_size: int = 256,

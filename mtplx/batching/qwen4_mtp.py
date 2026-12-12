@@ -29,13 +29,15 @@ def request_stats(slot):
     total = int(slot.decode_rounds_run)
     # A lookup can be cancelled before the first round publishes.
     rounds = receipt.get("rounds", 0)
-    copied = receipt.get("copy_rounds", 0)
+    skipped = receipt.get("copy_rounds", 0)
+    # A mixed row substitutes its candidate after the batch draft has run.
+    copied = skipped + receipt.get("copy_substitutions", 0)
     declines = {key: v for key, v in receipt.items() if key.startswith("decline.")}
     if total > rounds:
         declines["qwen4_batch_ar"] = total - rounds
     return {
         "qwen4_mtp_receipt": dict(receipt),
-        "draft_total_rounds": rounds - copied,
+        "draft_total_rounds": rounds - skipped,
         "draft_native_rounds": receipt.get("draft_replay", 0),
         "verify_total_rounds": total,
         "verify_native_rounds": receipt.get("verify_replay", 0),
