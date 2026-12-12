@@ -304,6 +304,24 @@ def test_the_server_opens_its_browser_app_and_ends_it_when_it_exits(monkeypatch,
     assert "browser app" in out and "telemetry" in out
 
 
+def test_web_log_is_private_before_the_server_writes(tmp_path, monkeypatch):
+    log = tmp_path / "web.log"
+    log.touch()
+    log.chmod(0o644)
+
+    def launch(argv, *, stdout, **kwargs):
+        assert os.fstat(stdout.fileno()).st_mode & 0o777 == 0o600
+        return SimpleNamespace(pid=4343)
+
+    monkeypatch.setattr(dh.sys, "platform", "darwin")
+    monkeypatch.setattr(dh, "resolve_executable", lambda: "dsh")
+    monkeypatch.setattr(dh, "_child_env", lambda plan: {})
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    monkeypatch.setattr(dh, "_wait_until_serving", lambda *args: "http://127.0.0.1:4321/?token=example")
+    result = dh.start_web({"argv": ["dsh", "web"]}, workspace=str(tmp_path), log_path=log, open_browser=False)
+    assert result["address"] == "http://127.0.0.1:4321/"
+
+
 def test_ending_the_browser_app_never_touches_a_harness_it_did_not_start(tmp_path, monkeypatch):
     import sys
 

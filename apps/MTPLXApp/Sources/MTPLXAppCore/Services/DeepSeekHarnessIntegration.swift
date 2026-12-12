@@ -155,7 +155,12 @@ public struct DeepSeekHarnessIntegration: Sendable {
         if let error = object["error"] as? String, !error.isEmpty {
             detail = error
         } else if surface == "web" {
-            detail = tr("DeepSeek Harness opened in your browser at %@, with its telemetry off.", url ?? "")
+            // Activity and the supervisor log share this text. The launch URL carries a session token.
+            if let address = url.flatMap({ URLComponents(string: $0) }), let host = address.host, let port = address.port {
+                detail = tr("DeepSeek Harness opened in your browser at %@, with its telemetry off.", "\(host):\(port)")
+            } else {
+                detail = tr("DeepSeek Harness opened in your browser")
+            }
         } else {
             detail = tr("DeepSeek Harness opened in %@, with its telemetry off.", terminal ?? "Terminal")
         }

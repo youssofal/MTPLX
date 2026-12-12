@@ -474,6 +474,15 @@ final class PackAndClientParityTests: XCTestCase {
         XCTAssertEqual(seen.withLock { $0 }.map(\.path), [custom.path])
     }
 
+    func testHarnessActivityOmitsPrivateLaunchURL() throws {
+        let data = Data(#"{"integration":"deepseek-harness","opened":true,"surface":"web","url":"http://127.0.0.1:12345/private?token=secret#fragment"}"#.utf8)
+        let result = try XCTUnwrap(DeepSeekHarnessIntegration.decode(data, command: "connect"))
+        XCTAssertTrue(result.detail.contains("127.0.0.1:12345"))
+        XCTAssertFalse(result.detail.contains("private"))
+        XCTAssertFalse(result.detail.contains("secret"))
+        XCTAssertFalse(result.detail.contains("fragment"))
+    }
+
     // MARK: - A renamed pack folder keeps its stamped id
 
     func testARenamedQwen4FolderServesItsStampedIDAndKeepsItsEffortLadder() throws {

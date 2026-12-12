@@ -752,17 +752,18 @@ def start_web(
     log.parent.mkdir(parents=True, exist_ok=True)
     start = log.stat().st_size if log.exists() else 0
     try:
-        handle = open(log, "ab")
-        process = subprocess.Popen(
-            argv,
-            cwd=workspace,
-            env=_child_env(plan),
-            stdin=subprocess.DEVNULL,
-            stdout=handle,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        handle.close()
+        with open(log, "ab") as handle:
+            # The first line includes a local sign-in token, even on a reused log.
+            os.fchmod(handle.fileno(), 0o600)
+            process = subprocess.Popen(
+                argv,
+                cwd=workspace,
+                env=_child_env(plan),
+                stdin=subprocess.DEVNULL,
+                stdout=handle,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
     except OSError as exc:
         return {"ok": False, "error": str(exc), "argv": argv}
     url = _wait_until_serving(process, log, start, timeout_s)
