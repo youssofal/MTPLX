@@ -1084,6 +1084,32 @@ def test_law1_vision_splice_and_rope_delta_parity_dense_hybrid(tmp_path):
     assert res_a.tokens != res_b.tokens
 
 
+def test_widened_vision_checkpoint_uses_existing_chunk_end_after_image(tmp_path, monkeypatch):
+    from mtplx.block_draft import serve_loop
+    from mtplx.generation import _checkpoint_sink
+
+    rt = _build_widened_qwen4_runtime(tmp_path, seed=181, hc_count=4)
+    prompt = list(synth.PROMPT)
+    table, delta = build_mrope_positions(
+        prompt, image_token_id=synth.PAD, image_grids=[synth.GRID], spatial_merge_size=2
+    )
+    splice = VisionSplice(
+        image_pad_token_id=synth.PAD, embeddings=mx.ones((6, 64)),
+        image_grids=(synth.GRID,), mrope_table=mx.array(table, dtype=mx.int32), mrope_delta=int(delta),
+    )
+    adapter = serve_loop.BlockDraftTargetAdapter(
+        rt, tap_layers=(0, 2), block_size=4, vision_splice=splice, native_verify=False,
+    )
+    # The first chunk ends inside the image. Only the second is safe to resume from.
+    monkeypatch.setattr(serve_loop, "_resolve_prefill_chunk_size", lambda total: 5)
+    sink = _checkpoint_sink(
+        [], session_bank=None, prompt_len=len(prompt), image_spans=((3, 9),), cuts_forwards=False,
+    )
+    adapter.prefill(prompt, tail=4, reserve_tokens=16, gdn_boundary_sink=sink)
+    assert adapter.prefill_chunks_total == 3
+    assert [record[0] for record in sink] == [10]
+
+
 def test_law1_vision_splice_and_rope_delta_parity_widened_qwen4(tmp_path):
     rt = _build_widened_qwen4_runtime(tmp_path, seed=181, hc_count=4)
     drafter = _make_drafter(

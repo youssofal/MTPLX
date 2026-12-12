@@ -3582,7 +3582,13 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 ):
                     _gen_mod = None
                     _inforward_hooks = None
-                    if gdn_boundary_sink is not None and self.vision_splice is None:
+                    first_safe_end = 0
+                    if gdn_boundary_sink is not None:
+                        if self.vision_splice is not None:
+                            # Only natural chunk ends after the last complete image.
+                            plan = getattr(gdn_boundary_sink, "plan", None)
+                            image_spans = getattr(plan, "image_spans", ())
+                            first_safe_end = image_spans[-1][1] if image_spans else total
                         try:
                             from .. import generation as _gen_mod
 
@@ -3692,7 +3698,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                                     position_base=0,
                                     hidden_chunk=None,
                                 )
-                            if not last:
+                            if not last and end >= first_safe_end:
                                 _gen_mod._capture_gdn_boundary(gdn_boundary_sink, end, self.cache)
                         del _captured, _cap_leaves
                         self.prefill_chunks_total += 1
@@ -6747,7 +6753,14 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         captures_flat = outputs[2:capture_end]
         state_out = outputs[capture_end:state_end]
 
-        # Rebind live cache & release input leaf references so MLX donates KV banks in place.
+        # Rebinding can free convolution histories for use as scratch during
+        # recording. Keep them alive until the trace closes so input writes
+        # stay stable. KV banks and the large recurrent matrices can still donate.
+        recording_histories = None
+        if use_deferred_gdn and ticket is not None and ticket.kind == "record":
+            recording_histories = [self.cache[idx].cache[0] for idx, _ in self._deferred_gdn_specs]
+            if use_deferred_ple:
+                recording_histories.extend(self.cache[spec[0]].cache[2] for spec in self._deferred_ple_specs)
         _rebind_live_cache(self.cache, self._state_plan, state_out)
         if self.is_widened:
             if fast_deferred:
@@ -6815,6 +6828,8 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
 
         if ticket is not None:
             ticket.finish(outputs)
+
+        del recording_histories
 
         # Single evaluation boundary: submit the whole verify step asynchronously for
         # in-place KV donation, then sync only the tiny host-consumed outputs.

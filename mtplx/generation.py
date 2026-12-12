@@ -15637,21 +15637,25 @@ def _maybe_generate_block_draft(
         else None
     )
     _bd_boundary_edges: tuple[int, ...] = ()
-    if (
-        want_prompt_prefill_hook
-        and vision_splice is None
-        and _gdn_boundary_capture_enabled()
-        and prompt_suffix_tokens > 1
-    ):
+    _bd_capture = want_prompt_prefill_hook and _gdn_boundary_capture_enabled() and prompt_suffix_tokens > 1
+    _bd_image_spans = ()
+    if _bd_capture and vision_splice is not None and bank_key_ids is not None:
+        from .vision.splice import image_key_runs
+
+        # Only the content-keyed view can authorize a checkpoint past an image.
+        _bd_image_spans = tuple(image_key_runs(bank_key_ids))
+    if _bd_capture and (vision_splice is None or _bd_image_spans):
         prompt_gdn_boundaries = _checkpoint_sink(
             [],
             session_bank=session_bank,
             prompt_len=len(prompt_ids),
             restore_point=restored_length if restored_length > 0 else None,
             system_end=_bd_system_end,
-            turn_start=_user_turn_start(rt, prompt_ids),
-            cuts_forwards=True,
+            turn_start=_user_turn_start(rt, prompt_ids) if vision_splice is None else None,
+            image_spans=_bd_image_spans,
+            cuts_forwards=vision_splice is None,
         )
+    if _bd_capture and vision_splice is None:
         _bd_rem = prompt_suffix_tokens
         _bd_mandatory = (
             (int(_bd_system_end - restored_length),)
@@ -15820,7 +15824,7 @@ def _maybe_generate_block_draft(
         capture_final_state and session_bank is not None and bank_key_ids is not None
     )
     _bd_boundary_kwargs: dict[str, Any] = {}
-    if _bd_boundary_edges and _accepts_keyword(generate_block_draft, "gdn_boundary_sink"):
+    if (_bd_boundary_edges or _bd_image_spans) and _accepts_keyword(generate_block_draft, "gdn_boundary_sink"):
         _bd_boundary_kwargs["gdn_boundary_sink"] = prompt_gdn_boundaries
         _bd_boundary_kwargs["gdn_boundary_edges"] = _bd_boundary_edges
     if _thinking_guard_enabled and _accepts_keyword(generate_block_draft, "thinking_guard"):
