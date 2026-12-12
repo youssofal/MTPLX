@@ -284,3 +284,22 @@ def test_live_growth_preserves_idle_snapshots_if_reclaim_cannot_close_gap(monkey
     bank.reclaimable_nbytes = lambda **kw: 400
     assert not driver.growth_fits(1000, slot)  # allocator still reports no room
     assert shrinks == [600]
+
+
+def test_memory_stop_releases_private_state_without_tail_forward_or_snapshot(monkeypatch):
+    from types import SimpleNamespace
+    from mtplx.engine.contracts import StopReason
+    from mtplx.server.openai import _Qwen4BatchedExecutionDriver
+
+    calls = []
+    slot = SimpleNamespace(stop_reason=StopReason.MAX_TOKENS, prompt_ids=[1], emitted_tokens=[2],
+                           metadata={"memory_stop": {"completion_tokens": 1}})
+    driver = _Qwen4BatchedExecutionDriver(SimpleNamespace(), lambda *a, **kw: calls.append("tail"), None)
+    driver._live_slots[1] = slot
+    driver._slot_single_caches[1] = []
+    monkeypatch.setattr(driver, "_commit_slot_cache_to_bank", lambda **kw: calls.append("bank"))
+    driver.free_slot_state_fn(SimpleNamespace(
+        slot_id=1, extra=dict(slot_ref=slot, session_bank=object(), committed_tokens=[1]),
+    ))
+    assert not calls and not driver._live_slots and not driver._slot_single_caches
+    assert slot.emitted_tokens == [2] and slot.metadata["memory_stop"]["completion_tokens"] == 1

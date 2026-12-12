@@ -37357,6 +37357,8 @@ class _Qwen4BatchedExecutionDriver:
             publish = (
                 getattr(slot_ref, "error", None) is None
                 and getattr(slot_ref, "stop_reason", None) not in (StopReason.CANCELLED, StopReason.ERROR)
+                # A memory stop cannot fund a final tail forward or bank copy.
+                and not getattr(slot_ref, "metadata", {}).get("memory_stop")
                 and (bank is not None if commit_ok else capture_final_state)
             )
             if self._active_cache is not None and sid in self._active_slot_ids:
