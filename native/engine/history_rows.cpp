@@ -206,6 +206,15 @@ class WriteHistoryRows final : public mx::UnaryPrimitive {
   }
 };
 
+// Each sibling from make_arrays holds the same input descriptors. Release only
+// those extra references at evaluation so is_donatable still sees external owners.
+// Keep the evaluator's input vector intact until MLX detaches the outputs.
+void release_sibling_inputs(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) {
+  for (auto& out : outputs) {
+    if (&out.inputs() != &inputs) out.inputs().clear();
+  }
+}
+
 class CommitKvPair final : public mx::Primitive {
  public:
   CommitKvPair(mx::Stream stream, bool is_ring) : mx::Primitive(stream), is_ring_(is_ring) {}
@@ -219,6 +228,7 @@ class CommitKvPair final : public mx::Primitive {
   }
 
   void eval_cpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+    release_sibling_inputs(inputs, outputs);
     const auto& in_k = inputs[0];
     const auto& in_v = inputs[1];
     const auto& new_k = inputs[2];
@@ -300,6 +310,7 @@ class CommitKvPair final : public mx::Primitive {
   }
 
   void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+    release_sibling_inputs(inputs, outputs);
     const auto& in_k = inputs[0];
     const auto& in_v = inputs[1];
     const auto& new_k = inputs[2];
@@ -584,14 +595,7 @@ class WriteHistoryRowsMany final : public mx::Primitive {
     throw std::invalid_argument("write_history_rows_many requires a Metal stream");
   }
   void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
-    // make_arrays gives every output its own copy of the inputs, so a history nothing else holds
-    // still counts one owner a sibling and is_donatable() never holds. Drop the other siblings'
-    // copies now (the array being evaluated keeps its own, which the graph's bookkeeping reads
-    // after this call; MLX clears them all when it detaches the outputs anyway): a history is then
-    // written in place exactly when write_history_rows would write it in place.
-    for (auto& out : outputs) {
-      if (&out.inputs() != &inputs) out.inputs().clear();
-    }
+    release_sibling_inputs(inputs, outputs);
     const auto& panel = inputs[0];
     const size_t n = outputs.size();
     std::vector<ManyStream> streams(n);
