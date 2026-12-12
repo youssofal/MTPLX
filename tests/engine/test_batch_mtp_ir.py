@@ -1,11 +1,16 @@
 """The shared MTP storage passes must leave observable snapshots intact."""
 
 from dataclasses import replace
+from struct import pack
 
+import mlx.core as mx
 import pytest
+from site_fakes import FakeEngine
 
-from mtplx.batching.qwen4_mtp_ir import reuse_draft_banks
+from mtplx.batching.qwen4_mtp_ir import reuse_draft_banks, reuse_recurrent_state
 from mtplx.engine.ir import ArrayIR, BufferIR, ProgramIR, StepIR
+from mtplx.engine.site import ReplaySite
+from mtplx.kernels.gdn_batched_commit import COMMIT_KERNEL
 
 
 def _step(name, *bindings, inline=None):
@@ -43,3 +48,82 @@ def test_draft_reuses_only_the_last_snapshot(supports, dtype):
     assert ir.output_alias == {supports: 3} and ir.outputs[supports] == bank
     assert ir.steps[1].barrier_before and ir.steps[1].bindings == [(2, 0, 0, "w")]
     assert ir.steps[2].bindings == [(0, 0, 0, "r")]
+
+
+def _recurrent_ir():
+    state = ArrayIR(0, 0, (2, 1, 1, 32), "float32", (32, 32, 32, 1), 256, 64, 3)
+    meta = pack("<9I", 2, 3, 1, 1, 32, 1, 65, 3, 15) + b"padding"
+    producer = _step("custom_kernel_gated_delta_step__fp16", (5, 0, 0, "r"), (8, 1, 0, "w"))
+    commit = _step("custom_kernel_" + COMMIT_KERNEL + "__fp16",
+                   *((i, {8: 1, 10: 2, 11: 3, 12: 4}.get(i, 0), 0, "w" if i >= 11 else "r")
+                     for i in range(13)))
+    return ProgramIR(
+        "verify", [BufferIR(0, "input", 256, 0), BufferIR(1, "temp", 256),
+                   BufferIR(2, "const", len(meta), data=meta), BufferIR(3, "output", 256, 0),
+                   BufferIR(4, "output", 256, 1)], [producer, commit], [state],
+        [replace(state, buffer=3), replace(state, buffer=4)],
+    )
+
+
+def test_recurrent_commit_reuses_only_unobserved_private_post_state():
+    ir = _recurrent_ir()
+    producer, commit = ir.steps
+    meta = ir.buffer(2).data
+    # A snapshot reader, a reused constant or an overlapping destination
+    # invalidates the transformation. The original program stays intact.
+    for buf in (1, 2, 4):
+        ir.steps.insert(1, _step("observe", (0, buf, 0, "r")))
+        original = ir.to_obj()
+        reuse_recurrent_state(ir)
+        assert ir.to_obj() == original
+        ir.steps.pop(1)
+    reuse_recurrent_state(ir)
+    assert ir.check() == [] and not ir.output_alias
+    assert producer.bindings == [(5, 0, 0, "r"), (8, 4, 0, "w")]
+    assert commit.barrier_before and commit.bindings[8] == (8, 0, 0, "r")
+    assert commit.bindings[12] == (12, 4, 0, "w")
+    assert ir.buffer(2).data == meta[:32] + pack("<I", 31) + b"padding"
+    assert not ir.buffer(0).clobbered and ir.bytes_by_role()["temp"] == 0
+
+
+@pytest.mark.parametrize("fault", [None, "signature_unstable", "ir_malformed", "bit_mismatch"])
+def test_recurrent_destination_is_chosen_after_stability_and_checked_before_use(monkeypatch, fault):
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE_WARM_CALLS", "1")
+    monkeypatch.delenv("MTPLX_NATIVE_ENGINE", raising=False)
+    monkeypatch.delenv("MTPLX_NATIVE_ENGINE_REPLAY", raising=False)
+
+    class Engine(FakeEngine):
+        def build(self, *args, **kwargs):
+            ir = _recurrent_ir()
+            # The second allocator reused the post-state for earlier scratch.
+            scratch = 3 if self.recordings == 1 else 1
+            ir.steps.insert(0, _step("scratch", (0, scratch, 0, "w")))
+            if fault == "signature_unstable" and self.recordings == 2:
+                ir.buffer(2).data = bytes(36)
+            return ir
+
+        def run(self, program, inputs, **kwargs):
+            ir = program["ir"]
+            assert ir.steps[1].bindings[-1] == (8, 4, 0, "w") and ir.buffer(2).data[32] == 31
+            outputs = super().run(program, inputs, **kwargs)
+            if fault == "bit_mismatch":
+                outputs[1] = (outputs[1].view(mx.uint32) ^ 1).view(mx.float32)
+            return outputs
+
+    engine = Engine(lambda xs: [xs[0] + 1, xs[0] + 2])
+    transforms = []
+
+    def transform(ir):
+        transforms.append(engine.recordings)
+        reuse_recurrent_state(ir)
+        if fault == "ir_malformed":
+            ir.buffers.pop()
+
+    site = ReplaySite("verify", engine=engine, transform_recording=transform, settle_copies=True)
+    for i in range(5):
+        inputs = [mx.full((2, 1, 1, 32), float(i))]
+        ticket = site.begin("k", inputs)
+        ticket.finish(ticket.outputs if ticket.native else engine.fn(inputs))
+    assert transforms == ([] if fault == "signature_unstable" else [2])
+    assert site.report()["programs_refused"] == ({fault: 1} if fault else {})
+    assert site.report()["native"] == (0 if fault else 1)

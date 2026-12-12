@@ -4,6 +4,7 @@ import pytest
 
 from mtplx.engine import builder
 from mtplx.engine.site import compare_structure
+from mtplx.kernels.gdn_batched_commit import COMMIT_KERNEL
 
 
 def _launch(name, bindings, inline=(), grid=(1, 1, 1), indirect=None):
@@ -25,7 +26,7 @@ def _copy(**kwargs):
 
 
 def _commit():
-    return _launch("custom_kernel_mtplx_gdn_batched_commit__float",
+    return _launch(f"custom_kernel_{COMMIT_KERNEL}__float",
                    [(j, 0 if j == 10 else 1 if j < 11 else 2, 0, "r" if j < 11 else "w")
                     for j in range(13)])
 

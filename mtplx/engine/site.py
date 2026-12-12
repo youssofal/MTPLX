@@ -1700,7 +1700,7 @@ class _Entry:
         "calls", "state", "program", "ir", "signature", "refused", "detail",
         "native_runs", "clobbered", "profiled", "digest", "check_blocked", "rechecks",
         "owned_bytes", "rests", "rest_until", "kin", "family", "cut_dispatches",
-        "custom_launches", "forward_routes", "checks_left",
+        "custom_launches", "forward_routes", "checks_left", "raw_launches",
     )
 
     def __init__(self, digest: str) -> None:
@@ -1711,6 +1711,7 @@ class _Entry:
         self.program: Any = None
         self.ir: ProgramIR | None = None
         self.signature = ""
+        self.raw_launches: tuple[bytes, bytes] | None = None
         self.refused = ""
         self.detail = ""
         self.native_runs = 0
@@ -3613,14 +3614,6 @@ class ReplaySite:
         first recording as it is: the dump is what that run is for.
         """
 
-        # Transform only the fresh recording. Stability, memory, ownership
-        # and bit checks then apply to the exact program that will run.
-        if ir is not None and self._transform_recording is not None:
-            try:
-                self._transform_recording(ir)
-            except Exception as exc:
-                self._refuse(entry, "record_transform", repr(exc))
-                return
         if entry.state == "candidate" and replay_allowed():
             if ir is None:
                 self._refuse(entry, "build_error", "no program")
@@ -3711,10 +3704,11 @@ class ReplaySite:
             self._live_families.popitem(last=False)
 
     def _note_steady(self, entry: _Entry) -> None:
-        """A program went live: remember what it launches, for its step."""
+        """Remember the original MLX launches only after the program goes live."""
 
-        if entry.ir is None:
+        if entry.raw_launches is None:
             return
+        exact, canonical_names = entry.raw_launches
         known = self._steady.get(entry.kin)
         if known is None:
             known = self._steady[entry.kin] = set()
@@ -3722,7 +3716,7 @@ class ReplaySite:
                 self._steady.popitem(last=False)
         else:
             self._steady.move_to_end(entry.kin)
-        known.add(self._launched(entry.ir))
+        known.add(exact)
         canonical = self._steady_canonical.get(entry.kin)
         if canonical is None:
             canonical = self._steady_canonical[entry.kin] = set()
@@ -3730,7 +3724,7 @@ class ReplaySite:
                 self._steady_canonical.popitem(last=False)
         else:
             self._steady_canonical.move_to_end(entry.kin)
-        canonical.add(self._launched_canonical(entry.ir))
+        canonical.add(canonical_names)
 
     def _hold_recording(self, entry: _Entry, ir: ProgramIR | None) -> bool:
         if ir is None:
@@ -3785,6 +3779,21 @@ class ReplaySite:
         """
 
         started = time.perf_counter()
+        # Physical reuse varies with the allocator. Compare the MLX recordings
+        # first, then optimize just the winner. A later capacity must match
+        # the raw sequence even if the transform removes whole-bank copies.
+        ir = entry.ir
+        entry.raw_launches = self._launched(ir), self._launched_canonical(ir)
+        if self._transform_recording is not None:
+            try:
+                self._transform_recording(ir)
+            except Exception as exc:
+                self._refuse(entry, "record_transform", repr(exc))
+                return
+            # Recheck structure, input ownership and memory for the program
+            # that will be dumped, sealed and bit-checked on first use.
+            if not self._hold_recording(entry, ir):
+                return
         try:
             self._dump(entry, key)
             entry.program = engine.seal(entry.ir)

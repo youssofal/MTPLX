@@ -1307,6 +1307,19 @@ def test_a_new_capacity_of_a_live_step_is_recorded_once_when_it_launches_the_sam
     assert lane.kinds[-5:] == ["mlx", "record", "record", "verify", "native"]
 
 
+def test_kin_matches_the_raw_recording_after_a_sealed_program_eliminates_a_copy():
+    engine = FakeEngine(_fn)
+    raw = ["fake_kernel_0", _COPY, "custom_kernel_512"]
+    engine.kernels_by_build = [raw, raw, [*raw[:2], "custom_kernel_1024"]]
+    lane = _Lane(_site(engine, transform_recording=lambda ir: ir.steps.pop(1)))
+    for capacity in (512, 1024):
+        for step in range(5):
+            lane.call(("step", capacity), _inputs(step), kin="step")
+    assert lane.kinds[5:] == ["mlx", "record", "verify", "native", "native"]
+    assert lane.site.report()["steady_by_kin"] == 1
+    assert all(len(entry.ir.steps) == 2 for entry in lane.site._entries.values())
+
+
 def test_a_recording_with_a_copy_the_live_step_does_not_make_is_recorded_again():
     """The round after a bank grew can copy it whole. That recording is one
     launch longer than the live program of the step: it is held, not sealed,

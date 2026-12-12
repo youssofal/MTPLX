@@ -102,7 +102,8 @@ def _constant_read_size(step: tuple, trace_id: int) -> int | None:
     name, bindings, inline = step[1], step[4], step[5]
     if len(step) > 13 and step[13] is not None:
         return None
-    if (name.startswith("custom_kernel_mtplx_gdn_batched_commit__")
+    if (name.startswith(("custom_kernel_mtplx_gdn_batched_commit__",
+                         "custom_kernel_mtplx_gdn_batched_commit_select__"))
             and len(bindings) == 13 and not inline):
         # gdn_batched_commit reads meta[0..8] as uint32.
         slot, size = 10, 9 * 4
