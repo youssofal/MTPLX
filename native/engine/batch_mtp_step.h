@@ -124,6 +124,35 @@ struct Step {
   std::vector<mx::array> outputs;
 };
 
+// The all-copy tape consumes candidate ids and the previous hidden state
+// directly. Its history pass writes the anchor as well as the kept suffix.
+template <class Executor, class Tape, class Gather>
+Step replay_copy(Executor& engine, Tape& verify, RunOptions options, const Inputs& inputs,
+                 const mx::array& meta, const Inputs& target, const mx::array& ids, Gather&& gather) {
+  if (inputs.size() != 7 || verify.inputs.size() != 10 + target.size() ||
+      verify.outputs.size() != 8 + target.size())
+    throw std::invalid_argument("MTP copy program layout mismatch");
+  Step step;
+  auto start = std::chrono::steady_clock::now();
+  auto aux = gather(ids);
+  Inputs args{inputs[0], &meta, inputs[2], &ids, inputs[1], &aux};
+  args.reserve(verify.inputs.size());
+  args.insert(args.end(), inputs.begin() + 3, inputs.end());
+  args.insert(args.end(), target.begin(), target.end());
+  step.bridge_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now() - start).count();
+  options.patient_default_floor = true;
+  step.outputs.reserve(verify.outputs.size());
+  step.reason = engine.run(verify, args, &step.outputs, options);
+  if (step.reason.empty()) {
+    step.verify = engine.last();
+  } else {
+    step.outputs.clear();
+    step.outputs.push_back(std::move(aux));
+  }
+  return step;
+}
+
 inline bool same_view(const mx::array& a, const mx::array& b) {
   if (a.buffer().ptr() != b.buffer().ptr() || a.offset() != b.offset() ||
       a.dtype() != b.dtype() || a.shape() != b.shape()) return false;

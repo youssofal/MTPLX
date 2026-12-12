@@ -1,7 +1,9 @@
 """Host-side checks of the Qwen4 shared round at its scheduler boundary."""
 
+from collections import OrderedDict
 from threading import Event
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import mlx.core as mx
 import numpy as np
@@ -80,6 +82,42 @@ def test_step_requires_a_live_program_and_never_retries_lost_replay(monkeypatch)
     with pytest.raises(ReplayLost, match="timeout"):
         site.live_step(key).finish({}, "failed:timeout: test")
     assert site.live_step(key) is None
+
+
+def test_copy_replay_decline_reuses_the_original_panel_and_proposals():
+    from mtplx.batching.qwen4_mtp import _Runner
+    from mtplx.engine.site import LiveStep
+
+    # A layout change can decline a live verifier after the SSD read. Only
+    # verification remains, with no draft, second lookup or second read.
+    ids, panel, verifier = object(), object(), object()
+    context = ("cursor", "hidden", "meta", "draws")
+    geometry = ((), 2, 0, 0, 2048, 2048, True, 3)
+    stages = {"ssd_gathers": 1}
+    publish = ((), (), None, (), stages)
+
+    def decline(first, last, *args):
+        assert first is None and last is verifier and args[-2] == (ids,)
+        return "input_shape", {}, {}, 1, [panel]
+
+    runner = _Runner.__new__(_Runner)
+    runner.aux = (0, SimpleNamespace(_verify_revision_on_gather=False), None, ())
+    engine = SimpleNamespace(batch_mtp_step=decline)
+    ticket = LiveStep(None, geometry, SimpleNamespace(program=verifier), engine)
+    runner.sites = {"copy_verify": SimpleNamespace(live_step=lambda key: ticket)}
+    done, resume = runner._ssd_step(geometry, context, [], [], (), publish, ids)
+    assert done is None and resume == [panel]
+    assert stages == {"ssd_gathers": 1, "ssd_copy_verify.input_shape": 1}
+
+    runner.programs = OrderedDict({((), 2, 0, 0, True): (None, verifier)})
+    runner.native = SimpleNamespace(batch_mtp_publish=Mock())
+    runner._execute = Mock(return_value=(None,) * 4)
+    runner._separate(None, geometry, context, [], [], (), ids, (), publish, resume)
+    runner._execute.assert_called_once_with(
+        "copy_verify", geometry, verifier, ["cursor", "meta", "draws", ids, "hidden", panel], [], [], stages,
+    )
+    assert not resume
+    assert stages["copy_rounds"] == 1 and "draft_replay" not in stages
 
 
 def test_dense_copy_matches_explicit_point_mass_at_every_rejection_position():

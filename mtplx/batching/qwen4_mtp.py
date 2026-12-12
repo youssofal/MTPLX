@@ -318,8 +318,10 @@ class _Runner:
         completed = resume = None
         if self.aux:
             stages["ssd_gathers"] = 1
-            if not copying and runtime.fast_step_enabled():
-                completed, resume = self._paired(geometry, context, draft, target, overlay, publish)
+            if runtime.fast_step_enabled():
+                completed, resume = self._ssd_step(
+                    geometry, context, draft, target, overlay, publish, candidates if copying else None,
+                )
         if completed is None:
             completed = self._separate(
                 driver, geometry, context, draft, target, samplers, candidates, overlay, publish, resume,
@@ -338,31 +340,36 @@ class _Runner:
         driver.mtp_batched_steps += 1
         return results
 
-    def _paired(self, geometry, context, draft, target, overlay, publish):
+    def _ssd_step(self, geometry, context, draft, target, overlay, publish, copy_ids=None):
         """Return a complete packet, or resume at the first unsubmitted stage."""
         i, table, native, params = self.aux
         if table._verify_revision_on_gather:
             return None, None  # this diagnostic must run immediately before the read
-        first = self._site("draft").live_step(_draft_key(geometry))
-        last = self._site("verify").live_step(geometry)
-        if first is None or last is None or first.engine is not last.engine:
+        copying = copy_ids is not None
+        first = None if copying else self._site("draft").live_step(_draft_key(geometry))
+        last = self._site("copy_verify" if copying else "verify").live_step(geometry)
+        if last is None or (not copying and (first is None or first.engine is not last.engine)):
             return None, None
-        result = first.engine.batch_mtp_step(
-            first.entry.program, last.entry.program, context, draft, target,
-            native, i, *params, overlay, publish,
+        result = last.engine.batch_mtp_step(
+            first.entry.program if first is not None else None, last.entry.program, context, draft, target,
+            native, i, *params, (copy_ids,) if copying else overlay, publish,
         )
+        stages = publish[-1]
         if result is None:
-            publish[-1]["ssd_pair_unavailable"] = 1
+            stages["ssd_copy_unavailable" if copying else "ssd_pair_unavailable"] = 1
             return None, None
         reason, draft_stats, verify_stats, bridge_ns, payload = result
-        if not first.finish(draft_stats, "" if draft_stats else reason):
-            publish[-1]["ssd_pair_draft." + reason] = 1
+        if first is not None and not first.finish(draft_stats, "" if draft_stats else reason):
+            stages["ssd_pair_draft." + reason] = 1
             return None, None
         if last.finish(verify_stats, reason):
             return payload, None
+        if copying:
+            # The verifier declined before submission. Reuse its untouched SSD panel.
+            stages["ssd_copy_verify." + reason] = 1
+            return None, payload
         # The checked draft ran. Its SSD panel, proposals and four head
         # banks belong to this turn even when the verifier layout changed.
-        stages = publish[-1]
         stages["ssd_pair_verify." + reason] = 1
         stages["draft_replay"] = 1
         stages["ssd_bridge_ns"] = bridge_ns
@@ -399,7 +406,7 @@ class _Runner:
             stages["copy_rounds"] = 1
             inputs.extend((candidates, hidden))
             if self.aux:
-                inputs.append(self._gather(candidates, target))
+                inputs.append(resume.pop() if resume is not None else self._gather(candidates, target))
         elif resume is not None:
             stage = "verify"
             inputs.extend(resume)
