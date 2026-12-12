@@ -403,6 +403,32 @@ def test_inter_chunk_prefill_preemption_preserves_hybrid_kv_and_ssm_state(
         scheduler.shutdown(wait=True, cancel_futures=True)
 
 
+@pytest.mark.parametrize("policy", ["cycle", "committed"])
+def test_late_peer_splits_the_remaining_cold_reads_and_preserves_state(monkeypatch, policy):
+    from mtplx.batching.v3_scheduler import RoundContext, round_context_scope
+
+    monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL", "1")
+    monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE", "8")
+    ids = [i % 14 for i in range(33)]
+    reference = restore_or_prefill_prompt_state(
+        _runtime(), ids, mtp_history_policy=policy, store_prefix_snapshot=False,
+    )
+    rt = _runtime()
+    boundaries = []
+    ctx = RoundContext(0, 0, "cold", "prefill", len(ids), 0, 4,
+                       peer_prefill_limit=lambda: 4 if rt.model.forwards else 0,
+                       peer_prefill_yield=boundaries.append)
+    with round_context_scope(ctx):
+        actual = restore_or_prefill_prompt_state(
+            rt, ids, mtp_history_policy=policy, store_prefix_snapshot=False,
+        )
+    assert rt.model.forwards == [8, 4, 4, 4, 4, 4, 4, 1]
+    assert len(boundaries) == (7 if policy == "cycle" else 0)
+    assert all(elapsed > 0 for elapsed in boundaries)
+    assert actual.logits.tolist() == reference.logits.tolist()
+    assert _cache_state_lists(actual.trunk_cache) == _cache_state_lists(reference.trunk_cache)
+
+
 def test_equal_priority_and_no_pending_high_never_preempt(monkeypatch):
     """With no higher-priority item queued (including when an equal-priority
     normal request waits behind it), prefill never yields and records 0 preemptions."""

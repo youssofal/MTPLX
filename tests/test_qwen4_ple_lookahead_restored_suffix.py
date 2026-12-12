@@ -318,6 +318,19 @@ def test_the_worker_is_given_the_prompt_not_the_suffix():
     assert not np.array_equal(eos_padded, restored_history)
 
 
+def test_late_peer_splits_future_suffix_reads_in_absolute_prompt_coordinates():
+    from mtplx.batching.v3_scheduler import RoundContext, round_context_scope
+
+    limits = iter([0, 2])
+    ctx = RoundContext(0, 0, "warm", "prefill", 42, 9, 4, peer_prefill_limit=lambda: next(limits, 2))
+    with round_context_scope(ctx):
+        model, ids = _run_suffix(prefix_len=9, suffix_len=33)
+    body = model.stages[:-1]
+    assert body[0]["tokens"] == 4 and body[-1]["tokens"] == 2
+    assert all(s["served_by_worker"] for s in body)
+    assert [t for s in model.stages for t in s["ids"]] == ids[9:]
+
+
 def test_without_the_plan_the_first_chunk_falls_back_and_is_counted():
     """The documented fallback, so the plan-passing is not a vacuous claim.
 

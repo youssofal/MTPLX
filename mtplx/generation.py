@@ -7,7 +7,7 @@ optimized runtime can tighten the same contracts after the MTP-1 gates pass.
 from __future__ import annotations
 
 from collections import Counter, OrderedDict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 import contextlib
@@ -3024,10 +3024,16 @@ def prefill_boundary_hook(hook: Callable[[], None] | None):
         _PREFILL_BOUNDARY_HOOK.reset(token)
 
 
-def _prefill_boundary() -> None:
+def _prefill_boundary(elapsed_s: float = 0.0) -> None:
+    from .batching.v3_scheduler import current_round_context
+
     hook = _PREFILL_BOUNDARY_HOOK.get()
     if hook is not None:
         hook()
+    # These cold readers have no chunk progress callback to yield through.
+    peer_yield = getattr(current_round_context(), "peer_prefill_yield", None)
+    if peer_yield is not None:
+        peer_yield(elapsed_s)
 
 
 @contextmanager
@@ -3164,7 +3170,7 @@ def _iter_prefill_chunk_spans(
 
 
 def _stepped_prefill_spans(
-    spans: list[tuple[int, int]], steps: Any | None
+    spans: Iterable[tuple[int, int]], steps: Any | None
 ) -> Iterator[tuple[int, int]]:
     """The plan's spans, each cut to the width its chunk boundary allows.
 
@@ -7771,10 +7777,16 @@ def _prefill_restored_prompt_suffix(
     # no chunk loop at all -- the final pass IS its prefill -- so the scope is
     # opened on that single span and declines itself as `single_span`, which
     # is the lane's by-design decline, counted, never a raise.
-    with _ple_prefill_lookahead_scope(
-        rt, *_lookahead_plan(spans or [(0, len(suffix))])
-    ):
-        for start, end in spans:
+    from .batching.v3_scheduler import owner_prefill_spans
+
+    # The worker can see the entire restored prompt. Replan in its coordinates
+    # and convert only the actual reads back to suffix-relative offsets.
+    read_ids, plan = _lookahead_plan(spans or [(0, len(suffix))])
+    origin = plan[0][0]
+    with _ple_prefill_lookahead_scope(rt, read_ids, plan) as lookahead:
+        reads = owner_prefill_spans(plan if spans else [], read_ids, vision_splice, lookahead)
+        for left, right in reads:
+            start, end = left - origin, right - origin
             _check_postcommit_abort(abort_check)
             chunk_array = body_array[:, start:end]
             chunk_embeddings = _suffix_chunk_embeddings(chunk_array)
@@ -13364,7 +13376,9 @@ def _prefill(
             tail_interval=_gdn_boundary_tail_interval(),
             mandatory_edges=_cold_edges,
         )
-        for start, end in spans:
+        from .batching.v3_scheduler import owner_prefill_spans
+
+        for start, end in owner_prefill_spans(spans, body, vision_splice, None):
             _check_postcommit_abort(abort_check)
             chunk_array = body_array[:, start:end]
             chunk_embeddings = None
@@ -13387,7 +13401,8 @@ def _prefill(
             _captured = _inforward_hooks[1](cache) if _capture_rows else {}
             _eval_prefill_chunk(prefill, None, cache, _captured)
             _runtime_count(rt, "prefill_chunks")
-            target_forward_time += time.perf_counter() - started
+            chunk_elapsed = time.perf_counter() - started
+            target_forward_time += chunk_elapsed
             target_forward_time += _prefill_chunk_cache_cleanup(rt)
             # No hidden on this lane: a record carries the recurrent state
             # alone, as the span-end capture below does.
@@ -13407,7 +13422,7 @@ def _prefill(
             _check_postcommit_abort(abort_check)
             if _yield_prefill_chunk_to_higher_priority():
                 _check_postcommit_abort(abort_check)
-            _prefill_boundary()
+            _prefill_boundary(chunk_elapsed)
         if vision_splice is not None and vision_splice.remaining() > 0:
             raise ValueError(
                 "vision splice overflow: request supplied more vision rows "
@@ -13523,9 +13538,12 @@ def _prefill_committed_mtp_history_streaming(
     # hash and page-warm chunk k+1's 32,768 sidecar rows while chunk k's
     # forward owns the GPU. The census measures those gathers as 8 host-late
     # stalls totalling 2,313 ms with the GPU fully idle.
-    with _ple_prefill_lookahead_scope(rt, body, mtp_streaming_spans):
+    from .batching.v3_scheduler import owner_prefill_spans
+
+    with _ple_prefill_lookahead_scope(rt, body, mtp_streaming_spans) as lookahead:
         _chunk_trace = _prefill_chunk_trace_enabled()
-        for start, end in _stepped_prefill_spans(mtp_streaming_spans, _width_steps):
+        reads = owner_prefill_spans(mtp_streaming_spans, body, vision_splice, lookahead)
+        for start, end in _stepped_prefill_spans(reads, _width_steps):
             _iter_started = time.perf_counter()
             _check_postcommit_abort(abort_check)
             chunk_array = body_array[:, start:end]
@@ -13784,8 +13802,11 @@ def _prefill_with_hidden_sequence(
     hidden_parts: list = []
     body = prompt_ids[:-1]
     if body:
+        from .batching.v3_scheduler import owner_prefill_spans
+
         body_array = mx.array([body])
-        for start, end in _iter_prefill_chunk_spans(len(body)):
+        spans = _iter_prefill_chunk_spans(len(body))
+        for start, end in owner_prefill_spans(spans, body, vision_splice, None):
             chunk_array = body_array[:, start:end]
             chunk_embeddings = None
             if vision_splice is not None:
@@ -13809,11 +13830,12 @@ def _prefill_with_hidden_sequence(
             else:
                 _eval(chunk_logits, chunk_hidden)
             _runtime_count(rt, "prefill_chunks")
-            target_forward_time += time.perf_counter() - started
+            chunk_elapsed = time.perf_counter() - started
+            target_forward_time += chunk_elapsed
             target_forward_time += _prefill_chunk_cache_cleanup(rt)
             hidden_parts.append(chunk_hidden)
             _yield_prefill_chunk_to_higher_priority()
-            _prefill_boundary()
+            _prefill_boundary(chunk_elapsed)
     if vision_splice is not None and vision_splice.remaining() > 0:
         # Same contract as _prefill: the final prompt token is forwarded
         # without embeddings, so it may never be an image pad slot.

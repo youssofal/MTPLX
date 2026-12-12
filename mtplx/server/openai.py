@@ -48435,17 +48435,20 @@ def _run_generation_steps(
             # check when the forwards are done.
             _outer_prefill_callback = prefill_callback
 
+            def _yield_after_read(elapsed_s: float) -> None:
+                _maybe_yield_serial_to_v3_step(
+                    state,
+                    live_decode_sink=_active_yield_sinks["live"],
+                    route_tape_sink=_active_yield_sinks["tape"],
+                    prefill_elapsed_s=elapsed_s,
+                )
+
             def _guarded_prefill_callback(payload: dict[str, Any]) -> None:
                 prefill_system_guard.note_prefill_progress(payload)
                 if _outer_prefill_callback is not None:
                     _outer_prefill_callback(payload)
                 if not stream_mode:
-                    _maybe_yield_serial_to_v3_step(
-                        state,
-                        live_decode_sink=_active_yield_sinks["live"],
-                        route_tape_sink=_active_yield_sinks["tape"],
-                        prefill_elapsed_s=float(payload.get("chunk_elapsed_s") or 0),
-                    )
+                    _yield_after_read(float(payload.get("chunk_elapsed_s") or 0))
             # Install the per-request live decode sink (flight recorder) so
             # _DecodeTrace publishes by-depth acceptance at 1 Hz mid-request.
             # Owner-thread module slot; cleared in the lock-release finally.
@@ -48506,6 +48509,7 @@ def _run_generation_steps(
                 kv_layout=_default_kv_layout_for_compute_mode(_gen_compute_mode),
                 cancel_event=cancel_event,
                 peer_prefill_limit=getattr(_scheduler, "peer_prefill_limit", None),
+                peer_prefill_yield=_yield_after_read if _adapter and not stream_mode else None,
                 owner_work_pending=getattr(_adapter, "owner_work_pending", None),
                 solo_reserved_rows=(
                     _capacity.solo_rows(

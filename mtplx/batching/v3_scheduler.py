@@ -461,6 +461,7 @@ class RoundContext:
     cb_work_cap: int = 0
     slot_input: RoundSlotInput | None = None
     peer_prefill_limit: Callable[[], int] | None = field(default=None, compare=False, repr=False)
+    peer_prefill_yield: Callable[[float], None] | None = field(default=None, compare=False, repr=False)
     owner_work_pending: Callable[[], bool] | None = field(default=None, compare=False, repr=False)
     solo_reserved_rows: int = 0
 
@@ -538,7 +539,7 @@ def current_batch_contexts() -> tuple[RoundContext, ...]:
 def owner_prefill_spans(
     original: list[tuple[int, int]], ids: Sequence[int], splice: Any, lookahead: Any,
 ) -> Iterator[tuple[int, int]]:
-    """Split future block-prefill reads only while a peer is runnable.
+    """Split future prompt reads only while a peer is runnable.
 
     Preserve every original checkpoint and never add a cut inside an image.
     Queued SSD gathers are immutable, including the first early gather.
