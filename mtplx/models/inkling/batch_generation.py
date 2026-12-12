@@ -23,7 +23,6 @@ from typing import Any, Callable, Sequence
 _LOG = logging.getLogger(__name__)
 
 import mlx.core as mx
-import mlx.nn as nn
 import numpy as np
 
 from mtplx.generation import (
@@ -74,7 +73,8 @@ from .copy_draft import PromptCopy, SessionPromptIndexes
 from .customer_controls import RepetitionOutput
 from .dflash2.config import configured_tree_width_cap, dflash2_mode
 from .dflash2.history import DraftPromptBank, finish_prefill, prompt_bank
-from .dflash2.kernels import selector_edge_scores, topk_logits_sharded
+from .dflash2.batch_replay import batch_draft_candidate, replay_draft_batch
+from .dflash2.model import DFlash2Drafter
 from .dflash2.tree import (
     CandidateLattice,
     DraftTree,
@@ -91,6 +91,7 @@ from .fast.batch_kernels import (
     batch_commit_step,
     batch_fast_verify_enabled,
     batch_fast_verify_forced,
+    batch_native_replay_enabled,
     batch_tree_commit_step,
     batch_tree_verify_step,
     batch_verify_step,
@@ -273,6 +274,8 @@ class _BatchSlot:
         self.dflash_history: dict[str, Any] = {}
         self.dflash_calib: TreeCalib | None = None
         self.dflash2_rounds_run: int = 0
+        self.dflash_widths = Counter()
+        self.dflash_native_widths = Counter()
         self.dflash2_draft_native: int = 0
         self.dflash2_draft_total: int = 0
         self.dflash2_verify_native: int = 0
@@ -534,6 +537,7 @@ class _BatchSlot:
                 },
                 "inkling_draft_sampling": {
                     "drafter": "dflash2", "history": self.dflash_history, "copy": self.copy.tree_sources,
+                    "widths": dict(self.dflash_widths), "native_draft_widths": dict(self.dflash_native_widths),
                 },
             }
         elif self.dflash_history:
@@ -1411,65 +1415,6 @@ def _make_root_only_tree(anchor_id: int) -> DraftTree:
     )
 
 
-def _build_batch_ring_block_mask(
-    layer_type: str,
-    eff_cap: int,
-    window: int,
-    q_len: int,
-    anchor_positions: Sequence[int],
-    ctxs: Sequence[Any],
-    dtype: mx.Dtype,
-) -> mx.array | None:
-    """Build exact ``[B, 1, q_len, eff_cap + q_len]`` per-slot ring attention mask.
-
-    Matches solo ``DFlash2Layer._build_ring_block_mask`` / ``_build_block_mask`` identically
-    for every slot whether empty, partially filled, or wrapped around ``ctx.capacity``.
-    """
-    B = len(ctxs)
-    if eff_cap == 0:
-        if layer_type != "sliding_attention" or window <= 0 or q_len <= window:
-            return None
-        blk = np.arange(q_len, dtype=np.int32)
-        allowed = np.abs(blk[:, None] - blk[None, :]) < window
-        mask_np = np.where(allowed, 0.0, -np.inf).astype(np.float32)
-        return mx.broadcast_to(mx.array(mask_np, dtype=dtype)[None, None, :, :], (B, 1, q_len, q_len))
-
-    slots = np.arange(eff_cap, dtype=np.int32)
-    q_rel = np.arange(q_len, dtype=np.int32)
-    mask_np = np.full((B, 1, q_len, eff_cap + q_len), -np.inf, dtype=np.float32)
-    sliding = layer_type == "sliding_attention" and window > 0
-
-    for b, ctx in enumerate(ctxs):
-        stored_n = int(ctx.stored)
-        cap_b = int(ctx.capacity)
-        write_p = int(ctx.write_idx)
-        base_p = int(ctx.base_pos)
-        is_full = stored_n >= cap_b and eff_cap == cap_b
-        if is_full:
-            chrono = (slots - write_p + eff_cap) % eff_cap
-            valid_slot = np.ones((eff_cap,), dtype=bool)
-        else:
-            chrono = slots
-            valid_slot = slots < stored_n
-        if window > 0:
-            min_chrono = max(stored_n - (window - 1), 0)
-            valid_slot = valid_slot & (chrono >= min_chrono)
-
-        blk_pos = int(anchor_positions[b]) + q_rel
-        q_pos = blk_pos[:, None]
-        if sliding:
-            slot_pos = base_p + chrono
-            ctx_allowed = valid_slot[None, :] & (np.abs(q_pos - slot_pos[None, :]) < window)
-            blk_allowed = np.abs(q_pos - blk_pos[None, :]) < window
-        else:
-            ctx_allowed = np.broadcast_to(valid_slot[None, :], (q_len, eff_cap))
-            blk_allowed = np.ones((q_len, q_len), dtype=bool)
-        mask_np[b, 0, :, :eff_cap] = np.where(ctx_allowed, 0.0, -np.inf)
-        mask_np[b, 0, :, eff_cap:] = np.where(blk_allowed, 0.0, -np.inf)
-
-    return mx.array(mask_np, dtype=dtype)
-
-
 def _coerce_batch_lattices(
     raw_batch: Any,
     anchor_ids: Sequence[int],
@@ -1563,253 +1508,25 @@ def _draft_lattices_batch(
     edge_weight: float = 1.0,
     use_metal: bool = True,
 ) -> list[CandidateLattice]:
-    """Run ONE shared 5-layer DFlash2 forward + LM head + selector across all ``B`` slots.
-
-    Automatically delegates to W8-3's ``drafter.draft_lattice_batch`` once available, and
-    otherwise shares every draft layer weight read, LM-head read, and top-K launch across
-    all ``B`` slots directly with 100% bit parity against ``B`` independent solo calls.
-    """
+    """Run a single weight-shared draft forward. Only the validated site counts as replay."""
     drafter = getattr(dflash2, "drafter", dflash2)
-    B = len(anchor_ids)
-    if B == 0:
+    if not anchor_ids:
         return []
-    if len(ctxs) != B:
-        raise ValueError(f"Expected {B} ContextKv objects, got {len(ctxs)}")
-
-    batch_hook = getattr(drafter, "draft_lattice_batch", None)
-    if callable(batch_hook):
-        try:
-            raw = batch_hook(
-                embed_fn,
-                target_unembed,
-                [int(a) for a in anchor_ids],
-                list(ctxs),
-                edge_weight=edge_weight,
-                use_metal=use_metal,
-            )
-            return _coerce_batch_lattices(raw, anchor_ids, max_positions=max_positions)
-        except (TypeError, NotImplementedError):
-            pass
-
-    if B >= 2:
-        try:
-            object.__setattr__(
-                drafter,
-                "_draft_replay_eager_rounds",
-                int(getattr(drafter, "_draft_replay_eager_rounds", 0)) + 1,
-            )
-            object.__setattr__(drafter, "_draft_replay_last_route", f"draft_batch_eager_b{B}")
-            object.__setattr__(drafter, "_draft_replay_last_decline", "batch_multi_slot_eager")
-        except (AttributeError, TypeError):
-            pass
-        record_decline = getattr(drafter, "_record_draft_decline", None)
-        if callable(record_decline):
-            record_decline("batch_multi_slot_eager")
-        if not bool(getattr(drafter, "_warned_batch_multi_slot_eager", False)):
-            try:
-                object.__setattr__(drafter, "_warned_batch_multi_slot_eager", True)
-            except (AttributeError, TypeError):
-                pass
-            _LOG.warning(
-                "Inkling DFlash2 multi-slot batch drafting (bsz=%d) running eager MLX path "
-                "(decline=%s); native replay serves singleton bsz=1 rounds only.",
-                B,
-                "dflash2_draft_batch_multi_slot_eager",
-            )
-
-    bs = int(drafter.cfg.block_size)
-    m_full = max(1, bs - 1)
-    m_used = m_full if max_positions is None else max(1, min(m_full, int(max_positions)))
-    aids = [int(a) for a in anchor_ids]
-
-    selector = getattr(drafter, "selector", None)
-    if selector is not None:
-        pred_rows = int(selector.pred_codebook.shape[0])
-        succ_rows = int(selector.succ_codebook.shape[0])
-        if drafter.cfg.effective_vocab_size > pred_rows or drafter.cfg.effective_vocab_size > succ_rows:
-            raise ValueError(
-                f"Selector codebooks ({pred_rows}, {succ_rows}) do not cover logits vocab ({drafter.cfg.effective_vocab_size})"
-            )
-        for aid in aids:
-            if aid < 0 or aid >= pred_rows:
-                raise ValueError(
-                    f"anchor_id ({aid}) out of bounds for predecessor_codebook ({pred_rows} rows)"
-                )
-
-    block_ids = mx.array(
-        [[aid] + [int(drafter.mask_token_id)] * (bs - 1) for aid in aids],
-        dtype=mx.int32,
-    )
-    x = embed_fn(block_ids).astype(drafter.hidden_norm.dtype)
-    anchor_positions = [int(ctx.logical_len) for ctx in ctxs]
-    anchor_pos_mx = mx.array(anchor_positions, dtype=mx.int32)
-
-    caps = [int(ctx.capacity) for ctx in ctxs]
-    same_cap = len(set(caps)) == 1
-    max_stored = max((int(ctx.stored) for ctx in ctxs), default=0)
-    all_unwrapped = all(
-        int(ctx.stored) < int(ctx.capacity) and int(ctx.write_idx) == int(ctx.stored)
-        for ctx in ctxs
-    )
-    if max_stored == 0:
-        eff_cap = 0
-    elif all_unwrapped:
-        eff_cap = max_stored
-    elif same_cap:
-        eff_cap = caps[0]
-    else:
-        eff_cap = max_stored
-
-    masks_by_type: dict[tuple[str, int], mx.array | None] = {}
-    for li, layer in enumerate(drafter.layers):
-        normed = mx.fast.rms_norm(x, layer.input_norm, layer.eps)
-        attn_finish_dyn = None
-        if layer.attention_conv is not None:
-            attn_in, attn_finish_dyn = layer.attention_conv.prepare(normed, use_metal=use_metal)
-        else:
-            attn_in = normed
-
-        q = layer._project_q(attn_in, anchor_pos_mx)
-        bk = layer._project_k(attn_in, anchor_pos_mx)
-        bv = layer._project_v(attn_in)
-
-        if eff_cap == 0:
-            kv_k = bk
-            kv_v = bv
-            mkey = (layer.layer_type, layer.window)
-            if mkey not in masks_by_type:
-                masks_by_type[mkey] = _build_batch_ring_block_mask(
-                    layer.layer_type, 0, layer.window, bs, anchor_positions, ctxs, x.dtype
-                )
-            mask = masks_by_type[mkey]
-        else:
-            if all_unwrapped or not same_cap:
-                k_parts = []
-                v_parts = []
-                for ctx in ctxs:
-                    if all_unwrapped and ctx._keys[li] is not None and int(ctx._keys[li].shape[2]) >= eff_cap:
-                        k_parts.append(ctx._keys[li][:, :, :eff_cap, :])
-                        v_parts.append(ctx._values[li][:, :, :eff_cap, :])
-                    else:
-                        ok, ov, _ = ctx.ordered_kv(li)
-                        s_len = int(ok.shape[2])
-                        if s_len < eff_cap:
-                            pad_shape = (1, layer.n_kv_heads, eff_cap - s_len, layer.head_dim)
-                            ok = mx.concatenate([ok, mx.zeros(pad_shape, dtype=bk.dtype)], axis=2)
-                            ov = mx.concatenate([ov, mx.zeros(pad_shape, dtype=bv.dtype)], axis=2)
-                        elif s_len > eff_cap:
-                            ok = ok[:, :, -eff_cap:, :]
-                            ov = ov[:, :, -eff_cap:, :]
-                        k_parts.append(ok.astype(bk.dtype))
-                        v_parts.append(ov.astype(bv.dtype))
-                ctx_k = mx.concatenate(k_parts, axis=0)
-                ctx_v = mx.concatenate(v_parts, axis=0)
-            else:
-                ctx_k = mx.concatenate([ctx._keys[li] for ctx in ctxs], axis=0)
-                ctx_v = mx.concatenate([ctx._values[li] for ctx in ctxs], axis=0)
-            kv_k = mx.concatenate([ctx_k, bk], axis=2)
-            kv_v = mx.concatenate([ctx_v, bv], axis=2)
-            mkey = (layer.layer_type, layer.window)
-            if mkey not in masks_by_type:
-                masks_by_type[mkey] = _build_batch_ring_block_mask(
-                    layer.layer_type, eff_cap, layer.window, bs, anchor_positions, ctxs, x.dtype
-                )
-            mask = masks_by_type[mkey]
-
-        attn = mx.fast.scaled_dot_product_attention(
-            q, kv_k, kv_v, scale=layer.head_dim**-0.5, mask=mask
+    if len(ctxs) != len(anchor_ids):
+        raise ValueError(f"Expected {len(anchor_ids)} ContextKv objects, got {len(ctxs)}")
+    raw = None
+    if (len(ctxs) > 1 and isinstance(drafter, DFlash2Drafter)
+            and batch_native_replay_enabled() and batch_draft_candidate()):
+        raw = replay_draft_batch(
+            drafter, embed_fn, target_unembed, anchor_ids, ctxs,
+            edge_weight=edge_weight, use_metal=use_metal,
         )
-        attn_flat = attn.transpose(0, 2, 1, 3).reshape(B, bs, layer.n_heads * layer.head_dim)
-        o_out = layer.o_proj(attn_flat)
-        if layer.attention_conv is not None and attn_finish_dyn is not None:
-            o_out = layer.attention_conv.finish(o_out, attn_finish_dyn, use_metal=use_metal)
-        x = x + o_out
-
-        ff_normed = mx.fast.rms_norm(x, layer.post_attn_norm, layer.eps)
-        mlp_finish_dyn = None
-        if layer.mlp_conv is not None:
-            mlp_in, mlp_finish_dyn = layer.mlp_conv.prepare(ff_normed, use_metal=use_metal)
-        else:
-            mlp_in = ff_normed
-        gate = layer.gate_proj(mlp_in)
-        up = layer.up_proj(mlp_in)
-        mlp_out = layer.down_proj(nn.silu(gate) * up)
-        if layer.mlp_conv is not None and mlp_finish_dyn is not None:
-            mlp_out = layer.mlp_conv.finish(mlp_out, mlp_finish_dyn, use_metal=use_metal)
-        x = x + mlp_out
-
-    blk_hidden = mx.fast.rms_norm(x, drafter.norm, drafter.cfg.rms_norm_eps)
-    draft_hidden = blk_hidden[:, 1 : 1 + m_used, :]  # [B, m_used, H]
-    logits = drafter.draft_logits(draft_hidden, target_unembed)  # [B, m_used, V]
-    vocab = int(logits.shape[-1])
-
-    if selector is not None:
-        k_top = min(int(selector.top_k), vocab)
-        cands_2d, unary_2d = topk_logits_sharded(
-            logits.reshape(B * m_used, vocab), k_top, use_metal=use_metal
+    if raw is None:
+        raw = drafter.draft_lattice_batch(
+            embed_fn, target_unembed, anchor_ids, ctxs,
+            edge_weight=edge_weight, use_metal=use_metal,
         )
-        cands_3d = cands_2d.reshape(B, m_used, k_top).astype(mx.int32)
-        unary_3d = unary_2d.reshape(B, m_used, k_top).astype(mx.float32)
-        h_proj = selector.hidden_projection(draft_hidden)  # [B, m_used, rank]
-        s0_list: list[mx.array] = []
-        se_list: list[mx.array] = []
-        for b in range(B):
-            s0_b, se_b = selector_edge_scores(
-                cands_3d[b],
-                unary_3d[b],
-                h_proj[b],
-                selector.pred_codebook,
-                selector.succ_codebook,
-                aids[b],
-                softcap=selector.softcap,
-                softcap_mode=selector.softcap_mode,
-                edge_weight=edge_weight,
-                use_metal=use_metal,
-            )
-            s0_list.append(s0_b)
-            se_list.append(se_b)
-        # ONE single host sync for all B lattices combined!
-        settle_owner_work(cands_3d, unary_3d, *s0_list, *se_list)
-        c_np = np.asarray(cands_3d, dtype=np.int32)
-        u_np = np.asarray(unary_3d, dtype=np.float32)
-        return [
-            CandidateLattice(
-                candidates=c_np[b],
-                unary=u_np[b],
-                scores0=np.asarray(s0_list[b], dtype=np.float32),
-                scores_edges=np.asarray(se_list[b], dtype=np.float32),
-                anchor_id=aids[b],
-            )
-            for b in range(B)
-        ]
-
-    k_top = min(16, vocab)
-    cands_2d, unary_2d = topk_logits_sharded(
-        logits.reshape(B * m_used, vocab), k_top, use_metal=use_metal
-    )
-    cands_3d = cands_2d.reshape(B, m_used, k_top).astype(mx.int32)
-    unary_3d = unary_2d.reshape(B, m_used, k_top).astype(mx.float32)
-    settle_owner_work(cands_3d, unary_3d)
-    c_np = np.asarray(cands_3d, dtype=np.int32)
-    u_np = np.asarray(unary_3d, dtype=np.float32)
-    out_lattices: list[CandidateLattice] = []
-    for b in range(B):
-        s0_b = u_np[b, 0]
-        se_b = (
-            np.broadcast_to(u_np[b, 1:, None, :], (m_used - 1, k_top, k_top)).copy()
-            if m_used > 1
-            else np.zeros((0, k_top, k_top), dtype=np.float32)
-        )
-        out_lattices.append(
-            CandidateLattice(
-                candidates=c_np[b],
-                unary=u_np[b],
-                scores0=s0_b,
-                scores_edges=se_b,
-                anchor_id=aids[b],
-            )
-        )
-    return out_lattices
+    return _coerce_batch_lattices(raw, anchor_ids, max_positions=max_positions)
 
 
 def _walk_greedy_tree_from_argmax(
@@ -1962,10 +1679,8 @@ def _step_batch_dflash2_round(
                     except (AttributeError, TypeError):
                         pass
             _LOG.warning(
-                "Inkling DFlash2 multi-slot batch drafting (bsz=%d) running eager MLX path "
-                "(decline=%s); native replay serves singleton bsz=1 rounds only.",
-                B,
-                "dflash2_draft_batch_multi_slot_eager",
+                "Inkling DFlash2 shared draft has not replayed natively (slots=%d, reasons=%s)",
+                B, round_draft_declines,
             )
         max_children = int(getattr(dflash2, "max_children", 4))
         for b, slot in enumerate(active):
@@ -2205,8 +1920,10 @@ def _step_batch_dflash2_round(
         slot.dflash2_rounds_run += 1
         if round_draft_ran:
             slot.dflash2_draft_total += 1
+            slot.dflash_widths[B] += 1
             if round_draft_native:
                 slot.dflash2_draft_native += 1
+                slot.dflash_native_widths[B] += 1
             for dk, dv in round_draft_declines.items():
                 slot.dflash2_decline_counters[dk] = (
                     slot.dflash2_decline_counters.get(dk, 0) + dv

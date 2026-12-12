@@ -1128,6 +1128,31 @@ def selector_edge_scores(
     )
 
 
+def _selector_edges_packed(
+    candidates, unary, hidden_proj, pred_codebook, succ_codebook, anchor_arr, params, softcap_mode,
+):
+    """One contiguous output for the replay site, with all per-call operands explicit."""
+    bsz, m, k = candidates.shape
+    rank = int(hidden_proj.shape[-1])
+    dt = pred_codebook.dtype
+    total_rows = 1 + (m - 1) * k
+    return _selector_edges_kernel()(
+        inputs=[
+            mx.contiguous(candidates.astype(mx.int32)), mx.contiguous(unary.astype(mx.float32)),
+            mx.contiguous(hidden_proj.astype(dt)), mx.contiguous(pred_codebook),
+            mx.contiguous(succ_codebook), mx.contiguous(anchor_arr), params,
+        ],
+        template=[
+            ("T", dt), ("M", m), ("K", k), ("R", rank),
+            ("AFTER_CORRECTION", int(softcap_mode == "after_correction")),
+        ],
+        grid=(32 * k, total_rows, bsz),
+        threadgroup=(32 * k, 1, 1),
+        output_shapes=[(bsz, total_rows, k)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
 def selector_edge_scores_batch(
     candidates: mx.array,
     unary: mx.array,
@@ -1147,7 +1172,6 @@ def selector_edge_scores_batch(
     if candidates.ndim != 3:
         raise ValueError(f"Expected 3D candidates [B, M, K], got {candidates.shape}")
     bsz, m, k = int(candidates.shape[0]), int(candidates.shape[1]), int(candidates.shape[2])
-    rank = int(hidden_proj.shape[-1])
     anchor_arr = (
         anchor_ids.reshape(-1).astype(mx.int32)
         if isinstance(anchor_ids, mx.array)
@@ -1162,31 +1186,12 @@ def selector_edge_scores_batch(
         and pred_codebook.dtype in _METAL_DTYPES
         and succ_codebook.dtype == pred_codebook.dtype
     ):
-        dt = pred_codebook.dtype
-        total_rows = 1 + max(0, m - 1) * k
         try:
-            all_scores = _selector_edges_kernel()(
-                inputs=[
-                    mx.contiguous(candidates.astype(mx.int32)),
-                    mx.contiguous(unary.astype(mx.float32)),
-                    mx.contiguous(hidden_proj.astype(dt)),
-                    mx.contiguous(pred_codebook),
-                    mx.contiguous(succ_codebook),
-                    mx.contiguous(anchor_arr),
-                    mx.array([float(softcap or 0.0), float(edge_weight)], dtype=mx.float32),
-                ],
-                template=[
-                    ("T", dt),
-                    ("M", m),
-                    ("K", k),
-                    ("R", rank),
-                    ("AFTER_CORRECTION", 1 if softcap_mode == "after_correction" else 0),
-                ],
-                grid=(32 * k, total_rows, bsz),
-                threadgroup=(32 * k, 1, 1),
-                output_shapes=[(bsz, total_rows, k)],
-                output_dtypes=[mx.float32],
-            )[0]
+            all_scores = _selector_edges_packed(
+                candidates, unary, hidden_proj, pred_codebook, succ_codebook, anchor_arr,
+                mx.array([float(softcap or 0.0), float(edge_weight)], dtype=mx.float32),
+                softcap_mode,
+            )
             scores0 = all_scores[:, 0, :]
             scores_edges = (
                 all_scores[:, 1:, :].reshape(bsz, m - 1, k, k)
