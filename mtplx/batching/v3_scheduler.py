@@ -1701,6 +1701,8 @@ class V3ContinuousScheduler:
                     target = item
                     del self._waiting[idx]
                     target.cancel_event.set()
+                    if target.is_prefix_leader:
+                        leader_ticket = target.prefix_ticket
                     target.phase = RequestPhase.CANCELLED
                     target.stop_reason = StopReason.CANCELLED
                     target.finished_s = now
@@ -1886,6 +1888,8 @@ class V3ContinuousScheduler:
                 kept: deque[V3Slot] = deque()
                 for s in self._waiting:
                     if s.cancel_event.is_set():
+                        if s.is_prefix_leader and s.prefix_ticket is not None:
+                            leader_cancels.append(s.prefix_ticket)
                         s.phase = RequestPhase.CANCELLED
                         s.stop_reason = StopReason.CANCELLED
                         s.finished_s = now
@@ -2118,11 +2122,16 @@ class V3ContinuousScheduler:
                     # Step 1: Prefix-waiter coalescing & cache probe BEFORE allocating a lane.
                     # Use allow_create_leader=False here so an unadmitted/held waiting slot
                     # NEVER holds a leader lock while sitting in _waiting.
-                    def _budget_probe(s: V3Slot = slot) -> int:
-                        if s.remaining_budget_override is not None:
-                            return int(s.remaining_budget_override)
-                        rem = self.remaining_budget_bytes()
-                        return (1 << 60) if rem is None else int(rem)
+                    # A parked follower owns no lane or private KV. The prefix
+                    # waiter checks only whether it could fit alone. The live
+                    # reservation check below runs again after every wakeup.
+                    ceiling = self.config.total_kv_budget_bytes
+                    if slot.remaining_budget_override is not None:
+                        limit = int(slot.remaining_budget_override)
+                        ceiling = limit if ceiling is None else min(limit, ceiling)
+                    slot_kv_bpt = self.config.kv_bytes_per_token_for_slot(
+                        slot.prompt_len, slot.max_tokens, compute_mode=slot.compute_mode,
+                    )
 
                     tentative_lease_attached = False
                     if (
@@ -2132,32 +2141,21 @@ class V3ContinuousScheduler:
                         and slot.cow_view is None
                         and slot.prefix_matched_tokens == 0
                     ):
-                        rem_budget = (
-                            slot.remaining_budget_override
-                            if slot.remaining_budget_override is not None
-                            else self.remaining_budget_bytes()
+                        shared = slot.shared_prefix_tokens if self.config.enable_cow_prefix else 0
+                        private_bytes = (
+                            slot.explicit_memory_bytes
+                            if slot.explicit_memory_bytes is not None
+                            else (slot.prompt_len - shared + slot.max_tokens) * slot_kv_bpt
+                            + max(0, self.config.fixed_slot_bytes)
                         )
-                        slot_kv_bpt = self.config.kv_bytes_per_token_for_slot(
-                            slot.prompt_len,
-                            slot.max_tokens,
-                            compute_mode=slot.compute_mode,
-                        )
-                        suffix_private_req = (
-                            max(0, slot.prompt_len - slot.shared_prefix_tokens) + slot.max_tokens
-                        ) * slot_kv_bpt + max(0, self.config.fixed_slot_bytes)
-                        if slot.explicit_memory_bytes is not None:
-                            suffix_private_req = min(slot.explicit_memory_bytes, suffix_private_req)
 
                         ticket = self.prefix_waiter.acquire(
                             slot.prefix_key,
                             request_id=slot.request_id,
                             slot_id=self._next_slot_id,
                             generation=self._generation_counter,
-                            remaining_budget_bytes=rem_budget,
-                            required_private_bytes=(
-                                suffix_private_req if rem_budget is not None else 0
-                            ),
-                            budget_provider=_budget_probe if rem_budget is not None else None,
+                            remaining_budget_bytes=ceiling,
+                            required_private_bytes=private_bytes,
                             cancel_event=slot.cancel_event,
                             allow_create_leader=False,
                         )
@@ -2221,21 +2219,14 @@ class V3ContinuousScheduler:
                                 slot.prefix_key = None
 
                     # Step 2: Physical memory admission check.
-                    slot_kv_bpt = self.config.kv_bytes_per_token_for_slot(
-                        slot.prompt_len,
-                        slot.max_tokens,
-                        compute_mode=slot.compute_mode,
-                    )
                     req_bytes = slot.estimated_required_bytes(
                         kv_bytes_per_token=slot_kv_bpt,
                         fixed_slot_bytes=self.config.fixed_slot_bytes,
                     )
-                    rem_budget = (
-                        slot.remaining_budget_override
-                        if slot.remaining_budget_override is not None
-                        else self.remaining_budget_bytes()
-                    )
-                    if rem_budget is not None and req_bytes > rem_budget:
+                    rem_budget = self.remaining_budget_bytes()
+                    if ceiling is not None:
+                        rem_budget = ceiling if rem_budget is None else min(ceiling, rem_budget)
+                    if rem_budget is not None and (req_bytes > rem_budget or rem_budget <= 0):
                         if tentative_lease_attached:
                             if slot.cow_view is not None:
                                 slot.cow_view.close()
@@ -2244,11 +2235,7 @@ class V3ContinuousScheduler:
                             slot.prefix_restored_tokens = 0
                             slot.prompt_tokens_done = 0
                             slot.committed_base_offset = 0
-                        if not self._active and (
-                            self.config.total_kv_budget_bytes is None
-                            or req_bytes > self.config.total_kv_budget_bytes
-                            or rem_budget <= 0
-                        ):
+                        if not self._active or (ceiling is not None and req_bytes > ceiling):
                             # Cannot fit even alone on an empty machine -> structured refusal!
                             del self._waiting[idx]
                             leader_tkt = slot.prefix_ticket if slot.is_prefix_leader else None
@@ -2302,7 +2289,6 @@ class V3ContinuousScheduler:
                             generation=self._generation_counter,
                             remaining_budget_bytes=rem_budget,
                             required_private_bytes=0,
-                            budget_provider=_budget_probe if rem_budget is not None else None,
                             cancel_event=slot.cancel_event,
                             allow_create_leader=True,
                         )
@@ -3057,6 +3043,10 @@ class V3ContinuousScheduler:
         return True
 
     def _record_finished_locked(self, slot: V3Slot) -> None:
+        # A woken follower can be cancelled before it receives a lane.
+        if slot.cow_view is not None:
+            slot.cow_view.close()
+            slot.cow_view = None
         if slot.error is not None:
             _detach_exception_traceback(slot.error)
         if isinstance(slot.metadata, dict):

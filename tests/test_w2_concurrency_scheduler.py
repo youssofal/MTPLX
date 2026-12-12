@@ -1111,7 +1111,7 @@ def test_zero_budget_follower_clean_refusal_never_hangs():
     assert ok_outcome.status == PrefixWaitStatus.PROMOTED_TO_LEADER
     waiter.complete_leader(promoted, page_payloads=[bytes(256), bytes(256)], page_size_tokens=256)
 
-    # 3. End-to-end scheduler test: leader consumes 100% budget -> follower sees 0 remaining budget -> clean refusal!
+    # 3. A hard zero budget must fail even after other reservations drain.
     hooks = DeterministicV3Hooks()
     cfg = V3SchedulerConfig(
         max_lanes=4,
@@ -1126,7 +1126,11 @@ def test_zero_budget_follower_clean_refusal_never_hangs():
         V3RequestSpec(request_id="leader-full", prompt_ids=shared, max_tokens=2, explicit_memory_bytes=1000)
     )
     s_z = sched.submit(
-        V3RequestSpec(request_id="follower-zero", prompt_ids=shared, max_tokens=2, explicit_memory_bytes=100)
+        V3RequestSpec(request_id="follower-zero", prompt_ids=shared, max_tokens=2,
+                      explicit_memory_bytes=100, remaining_budget_override=0)
+    )
+    blocked = sched.submit(
+        V3RequestSpec(request_id="follower-blocked", prompt_ids=shared, max_tokens=2, explicit_memory_bytes=100)
     )
     sched.run_until_idle()
 
@@ -1135,6 +1139,43 @@ def test_zero_budget_follower_clean_refusal_never_hangs():
     assert isinstance(s_z.error, ZeroBudgetRefusalError)
     assert s_z.refusal is not None and s_z.refusal.reason == "zero_admission_budget"
     assert sched.stats.zero_budget_refusals >= 1
+    assert blocked.phase == RequestPhase.FINISHED
+    assert blocked.admitted_s >= s_l.finished_s
+    assert sched.remaining_budget_bytes() == 1000
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_shared_prefix_waits_for_temporary_capacity_and_rechecks_on_admission(cached):
+    clock = VirtualClock()
+    cfg = V3SchedulerConfig(
+        max_lanes=4, total_kv_budget_bytes=1000, kv_bytes_per_token=1,
+        prefill_chunk_tokens=256, enable_cow_prefix=False,
+    )
+    sched = V3ContinuousScheduler(config=cfg, hooks=DeterministicV3Hooks(clock=clock), clock=clock)
+    shared = list(range(512))
+    leader = sched.submit(V3RequestSpec(
+        request_id="leader", prompt_ids=shared, max_tokens=8, explicit_memory_bytes=900,
+    ))
+    if cached:
+        sched.step()
+        sched.step()
+        assert leader.prefix_published
+    peer = sched.submit(V3RequestSpec(
+        request_id="peer", prompt_ids=shared + [9] * 200, shared_prefix_tokens=512, max_tokens=4,
+    ))
+    cancel = sched.submit(V3RequestSpec(
+        request_id="cancel", prompt_ids=shared + [8] * 200, shared_prefix_tokens=512, max_tokens=4,
+    ))
+    sched.step()
+    assert not peer.is_terminal and peer.reserved_bytes == 0
+    assert sched.cancel("cancel")
+    sched.run_until_idle()
+    assert cancel.phase == RequestPhase.CANCELLED
+    assert peer.phase == RequestPhase.FINISHED and peer.admitted_s >= leader.finished_s
+    assert peer.admission_waits == 1 and sched.stats.refused == 0
+    assert sched.remaining_budget_bytes() == 1000
+    assert sched.cow_store.stats()["active_leases"] == 0
+    assert sched.prefix_waiter.stats()["active_flights"] == 0
 
 
 # ------------------------------------------- 8. COW Prefix Isolation & Refcount Pinning
