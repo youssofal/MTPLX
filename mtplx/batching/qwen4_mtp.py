@@ -76,16 +76,6 @@ def _reserve(cache, layers, end, *, template=None):
     return True
 
 
-def _bucket(end, reserved):
-    # V3 has already priced the rectangular growth quantum. Stay within that
-    # reservation, and use a smaller first bucket for short dense attention.
-    if not reserved:
-        return end
-    from .admission import qwen4_capacity_rows
-
-    return max(end, min(reserved, 2048 if end <= 2048 else qwen4_capacity_rows(end)))
-
-
 def _live_step(engine, program, inputs, extra_refs):
     # ReplaySite owns all checks, timing, and failure accounting. Its live
     # callback can submit and collect in one crossing at the same deadline.
@@ -273,9 +263,13 @@ class _Runner:
             ple = target[self.lm.model._ple_stage_idxs[0]]
             ple[2], ple[3] = mx.contiguous(ple[2]), mx.contiguous(ple[3])
         if end > binding.cap or d_end > binding.draft_cap:
+            from .admission import qwen4_batch_rows
+
             reserved = max(getattr(s, "reserved_tokens", 0) for s in slots)
-            if not (_reserve(target, self.lm.model.layers, _bucket(end, reserved))
-                    and _reserve(draft, self.lm.mtp.layers, _bucket(d_end, reserved), template=lead)):
+            t_rows = qwen4_batch_rows(end, reserved)
+            d_rows = qwen4_batch_rows(d_end, reserved)
+            if not (_reserve(target, self.lm.model.layers, t_rows)
+                    and _reserve(draft, self.lm.mtp.layers, d_rows, template=lead)):
                 return self._decline(slots, "unbound_cache")
             binding.cap, binding.draft_cap = _capacity(lead), _capacity(head)
         (cursor, hidden), meta, draws, samplers, rounds = self.native.batch_mtp_prepare(
