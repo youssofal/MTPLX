@@ -128,10 +128,10 @@ class RoundGraph:
         self.ratio = lm.model.args.indexer_compress_ratio
         # Split graphs hand only the sampled support, never full draft logits,
         # through the SSD boundary. The target reuses the server's exact laws.
-        keys = dict.fromkeys(_qwen4_sampler_key(s) for s in samplers)
+        self.keys = tuple(_qwen4_sampler_key(s) for s in samplers)
         self.groups = tuple(
             (key, 2 if 0 < key[2] <= 256 and key[2] < lm.args.vocab_size else 1)
-            for key in keys if not key[0]
+            for key in dict.fromkeys(self.keys) if not key[0]
         )
 
     def draft(self, cursor, hidden, draws, *banks):
@@ -154,8 +154,7 @@ class RoundGraph:
 
     def _history(self, cache, hidden, ids):
         # The one-layer MTP head only needs the KV/index writes for history.
-        # The first draft step already entered the anchor. Redo every other
-        # proposed row with target hidden states, hiding unused rows by length.
+        # Rows come from target hidden states. Logical lengths hide unused rows.
         mtp = self.lm.mtp
         layer = mtp.layers[0]
         h = mtp._prepare_inputs_eager(hidden, self.lm.model.embed_tokens(ids))
@@ -167,17 +166,32 @@ class RoundGraph:
         finally:
             q4._QSA_HISTORY_ONLY.reset(token)
 
-    def verify(self, cursor, meta, draws, ids, *rest, aux=None):
+    def _copy_supports(self, ids):
+        # A point mass has q(x)=1. Reuse the exact same accept/reject and
+        # residual sampler. The common sparse route needs one entry per row.
+        for key, n in self.groups:
+            rows = [i for i, k in enumerate(self.keys) if k == key]
+            tok = ids if len(rows) == len(self.keys) else ids[mx.array(rows)]
+            if n == 2:
+                yield key, ("sparse", None, tok, mx.ones(tok.shape, dtype=mx.float32))
+            else:
+                law = (tok == mx.arange(self.lm.args.vocab_size)[None, :]).astype(mx.float32)
+                yield key, ("dense", None, law)
+
+    def verify(self, cursor, meta, draws, ids, *rest, aux=None, prior=None):
         from ..server.openai import _gpu_batched_speculative_verify
 
         flat = iter(rest)
         proposals = []
-        for _ in range(self.depth):
-            step = {}
-            for key, n in self.groups:
-                step[key] = ("sparse" if n == 2 else "dense", None, *(next(flat) for _ in range(n)))
-            proposals.append(step)
-        draft = _GraphCache(tuple(next(flat) for _ in range(4)), cursor[:, 2] + 1,
+        for j in range(self.depth):
+            if prior is not None:
+                proposals.append(dict(self._copy_supports(ids[:, j + 1:j + 2])))
+            else:
+                step = {}
+                for key, n in self.groups:
+                    step[key] = ("sparse" if n == 2 else "dense", None, *(next(flat) for _ in range(n)))
+                proposals.append(step)
+        draft = _GraphCache(tuple(next(flat) for _ in range(4)), cursor[:, 2] + int(prior is None),
                             None, self.draft_blocks, self.ratio)
         target, before = [], []
         for layer in self.lm.model.layers:
@@ -204,7 +218,11 @@ class RoundGraph:
         rows = mx.arange(ids.shape[0], dtype=mx.int32)
         nxt = mx.contiguous(wide[rows, keep - 1][:, None, :])
         positions = mx.concatenate([final[:, None], cursor[:, 1:3] + keep[:, None], cursor[:, 3:]], axis=1)
-        self._history(draft, wide[:, :-1, :], ids[:, 1:])
+        # A copy skips the entire drafter, including its first cache write.
+        if prior is None:
+            self._history(draft, wide[:, :-1, :], ids[:, 1:])
+        else:
+            self._history(draft, mx.concatenate([prior, wide[:, :-1, :]], axis=1), ids)
         out = [packet, positions, nxt, logits, *draft.leaves()]
         for layer, pre, cache in zip(self.lm.model.layers, before, target):
             out.extend(cache.leaves() if pre is None else _commit_recurrent(layer, pre, cache, keep, ids))
@@ -219,6 +237,10 @@ class RoundGraph:
                     return self.draft(cursor, x, draws, *args)
                 if stage == "verify":
                     return self.verify(cursor, x, draws, *args[1:], aux=args[0])
+                if stage == "copy":
+                    return self.verify(cursor, x, draws, args[0], *args[2:], prior=args[1])
+                if stage == "copy_ssd":
+                    return self.verify(cursor, x, draws, args[0], *args[3:], prior=args[1], aux=args[2])
                 proposals = self.draft(cursor, args[0], draws, *args[1:5])
                 return self.verify(cursor, x, draws, *proposals, *args[5:])
 

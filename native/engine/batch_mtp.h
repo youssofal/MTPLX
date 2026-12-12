@@ -226,6 +226,11 @@ inline nb::tuple publish(nb::tuple states, nb::tuple slots, nb::list target, nb:
     int kept = cancelled ? 0 : p[1] - 1;
     accepted += kept;
     add(receipt, "accepted_tokens", kept);
+    if (stages.contains("copy_rounds")) {
+      add(receipt, "copy_drafted", k);
+      add(receipt, "copy_accepted", kept);
+      add(receipt, "copy_full", int(kept == k));
+    }
     add(receipt, "committed_tokens", cancelled ? 0 : p[1]);
     add(receipt, "emitted_tokens", count);
     add(receipt, "cancelled", cancelled);

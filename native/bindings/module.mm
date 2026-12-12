@@ -11,6 +11,7 @@
 #include <nanobind/stl/vector.h>
 
 #include "../engine/batch_mtp.h"
+#include "../engine/batch_mtp_copy.h"
 #import "../engine/dense_replay.h"
 #import "../engine/executor.h"
 #include "../engine/history_rows.h"
@@ -1309,6 +1310,8 @@ NB_MODULE(_engine, m) {
   m.def("batch_mtp_feed", &batch_mtp::feed);
   m.def("batch_mtp_install", &batch_mtp::install);
   m.def("batch_mtp_publish", &batch_mtp::publish);
+  nb::class_<batch_mtp::PromptIndex>(m, "BatchMtpPromptIndex");
+  m.def("batch_mtp_copy", &batch_mtp::copy_proposals);
   m.def("batch_mtp_gather", [](PyPleSsdTable& table, const mx::array& ids,
                                 const mx::array& prev, const std::vector<int64_t>& mult,
                                 const std::vector<int64_t>& sizes,

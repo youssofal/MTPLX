@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 import weakref
 from collections import OrderedDict
@@ -10,6 +11,7 @@ from collections import OrderedDict
 import mlx.core as mx
 
 from ..compile_state import compiled_dispatch_scope
+from ..context_copy import context_copy_batched_enabled, context_copy_enabled
 from ..engine import runtime, sites
 from ..engine.contracts import StopReason
 from ..engine.site import room_for_check_copies
@@ -25,16 +27,23 @@ def request_stats(slot):
     """Only sealed Metal replays count as native. AR and compiled MLX stay visible."""
     receipt = slot.metadata["qwen4_mtp_receipt"]
     total = int(slot.decode_rounds_run)
+    copied = receipt.get("copy_rounds", 0)
     declines = {key: v for key, v in receipt.items() if key.startswith("decline.")}
     if total > receipt["rounds"]:
         declines["qwen4_batch_ar"] = total - receipt["rounds"]
     return {
         "qwen4_mtp_receipt": dict(receipt),
-        "draft_total_rounds": receipt["rounds"],
+        "draft_total_rounds": receipt["rounds"] - copied,
         "draft_native_rounds": receipt.get("draft_replay", 0),
         "verify_total_rounds": total,
         "verify_native_rounds": receipt.get("verify_replay", 0),
         "decline_counters": declines,
+        "context_copy_active": bool(receipt.get("copy_probes")),
+        "context_copy_probes": receipt.get("copy_probes", 0),
+        "context_copy_rounds": copied,
+        "context_copy_drafted_tokens": receipt.get("copy_drafted", 0),
+        "context_copy_accepted_tokens": receipt.get("copy_accepted", 0),
+        "context_copy_accepted_blocks": receipt.get("copy_full", 0),
     }
 
 
@@ -93,9 +102,14 @@ class _Runner:
         self.sites = {}
         self.disabled = None
         self.aux = None
+        # Qwen4 reserves the vocabulary from EOS onward for control/media ids.
+        self.copy_limit = (lm.args.eos_id or lm.args.vocab_size) if (
+            context_copy_enabled() and context_copy_batched_enabled()
+        ) else 0
+        self.shadow = os.getenv("MTPLX_CONTEXT_COPY_BATCHED", "").lower() == "shadow"
         if mx.default_device() != mx.gpu:
             self.disabled = "cpu"
-        elif not runtime.enabled() or not hasattr(runtime.native_module(), "batch_mtp_prepare"):
+        elif not runtime.enabled() or not hasattr(runtime.native_module(), "batch_mtp_copy"):
             self.disabled = "engine_unavailable"
         elif (len(lm.mtp.layers) != 1 or lm.model.args.indexer_compress_ratio < 4
               or lm.model._gdn_compile_explicit_off):
@@ -172,7 +186,7 @@ class _Runner:
                 self.seen.add((stage, reason))
                 _LOG.warning("Qwen4 MTP batch %s used compiled MLX B=%d reason=%s",
                              stage, len(geometry[0]), reason)
-        if stage != "verify":
+        if stage in ("round", "draft"):
             stages["draft_replay"] = int(replay)
         if stage != "draft":
             stages["verify_replay"] = int(replay)
@@ -202,17 +216,22 @@ class _Runner:
         (cursor, hidden), meta, draws, samplers, rounds = self.native.batch_mtp_prepare(
             states, slots, depth, lead.offsets, head.offsets, carried,
         )
+        candidates = self.native.batch_mtp_copy(states, slots, depth, self.copy_limit, self.shadow)
+        copying = candidates is not None
         blocks, draft_blocks = _blocks(lead, end), _blocks(head, d_end)
-        geometry = (binding.keys, depth, blocks, draft_blocks, binding.cap, binding.draft_cap)
+        geometry = (binding.keys, depth, blocks, draft_blocks, binding.cap, binding.draft_cap, copying)
         if geometry in self.seen:
             return self._decline(slots, "graph_trace")
         program = self.programs.get(geometry)
         if program is None:
             driver._maybe_extend_hc_verify_width(len(states) * width)
             graph = RoundGraph(self.lm, depth, samplers, blocks, draft_blocks)
-            program = (graph.compile("draft"), graph.compile("verify")) if self.aux else (
-                None, graph.compile("round")
-            )
+            if copying:
+                program = None, graph.compile("copy_ssd" if self.aux else "copy")
+            elif self.aux:
+                program = graph.compile("draft"), graph.compile("verify")
+            else:
+                program = None, graph.compile("round")
             if len(self.programs) >= 8:
                 self.programs.popitem(last=False)
             self.programs[geometry] = program
@@ -220,22 +239,25 @@ class _Runner:
         stages = {f"batch_{len(states)}": 1, f"depth_{depth}": 1}
         first, last = program
         inputs = [cursor, meta, draws]
-        if first is not None:
+        stage = "round"
+        if copying:
+            stage = "copy_verify"
+            stages["copy_rounds"] = 1
+            inputs.extend((candidates, hidden))
+            if self.aux:
+                inputs.append(self._gather(candidates, target))
+        elif first is not None:
+            stage = "verify"
             proposed = self._execute(
                 "draft", geometry, first, [cursor, hidden, draws], draft, None, stages,
             )
-            i, table, native, params = self.aux
-            if table._verify_revision_on_gather:
-                table.verify_revisions()
-            aux = self.native.batch_mtp_gather(native, proposed[0], target[i][3], *params)
-            inputs.extend((aux, *proposed[:-4]))
+            inputs.extend((self._gather(proposed[0], target), *proposed[:-4]))
             del proposed
-            stages["ssd_gathers"] = 1
         else:
             inputs.append(hidden)
-        outputs = self._execute(
-            "verify" if first is not None else "round", geometry, last, inputs, draft, target, stages,
-        )
+        if self.aux:
+            stages["ssd_gathers"] = 1
+        outputs = self._execute(stage, geometry, last, inputs, draft, target, stages)
         packet, positions, wide, logits = outputs[:4]
         results, accepted = self.native.batch_mtp_publish(
             states, slots, target, draft, packet, wide, logits, V3DecodeStepResult, _STOP, stages,
@@ -249,6 +271,12 @@ class _Runner:
         )
         driver.mtp_batched_steps += 1
         return results
+
+    def _gather(self, ids, target):
+        i, table, native, params = self.aux
+        if table._verify_revision_on_gather:
+            table.verify_revisions()
+        return self.native.batch_mtp_gather(native, ids, target[i][3], *params)
 
 
 class _TraceDeclined(Exception):
