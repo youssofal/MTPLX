@@ -93,6 +93,30 @@ def _array_ir(ref: ArrayRef, buffer_id: int) -> ArrayIR:
     )
 
 
+def _constant_read_size(step: tuple, trace_id: int) -> int | None:
+    """Prove the extent of a constant used by just this launch.
+
+    Metal reports the entire allocation, including unused bytes from a
+    previous array. Keep it all unless the sole binding has a known extent.
+    """
+    name, bindings, inline = step[1], step[4], step[5]
+    if len(step) > 13 and step[13] is not None:
+        return None
+    if (name.startswith("custom_kernel_mtplx_gdn_batched_commit__")
+            and len(bindings) == 13 and not inline):
+        # gdn_batched_commit reads meta[0..8] as uint32.
+        slot, size = 10, 9 * 4
+    elif (name == "gg1_copyint32int32" and len(bindings) == 2
+          and step[7] and step[8] == (1, 1, 1)
+          and inline == [(3, bytes(8)), (4, bytes(8))]):
+        # MLX copy_gg_nd1, one thread with zero strides reads src[0].
+        slot, size = 0, 4
+    else:
+        return None
+    reads = [b for b in bindings if b[1] == trace_id]
+    return size if reads == [(slot, trace_id, 0, "r")] else None
+
+
 def build_ir(
     exported: dict,
     *,
@@ -139,6 +163,7 @@ def build_ir(
     # ---- how the recording uses each buffer
     first_use: dict[int, str] = {}  # "r" when the first launch that binds it reads it
     first_step: dict[int, int] = {}
+    multiple_steps: set[int] = set()
     written: dict[int, int] = {}  # buffer -> first step that can write it
     order: list[int] = []
     for position, step in enumerate(raw_steps):
@@ -156,6 +181,8 @@ def build_ir(
                 first_use[buffer] = access
                 first_step[buffer] = position
                 order.append(buffer)
+            else:
+                multiple_steps.add(buffer)
 
     # ---- what the caller declared
     input_by_ptr: dict[int, list[int]] = {}
@@ -281,6 +308,12 @@ def build_ir(
                         "nor pinned "
                         f"(constants travel with the program up to {limit} bytes)",
                     )
+                # Only after checking the complete snapshot for a host write.
+                # Seeds, donated storage and live arrays never enter this path.
+                if trace_id not in multiple_steps and snapshot is not None and len(data) == length:
+                    size = _constant_read_size(raw_steps[first_step[trace_id]], trace_id)
+                    if size is not None and size < length:
+                        length, data = size, data[:size]
                 buf = BufferIR(new_id, "const", length, data=data)
         else:
             buf = BufferIR(new_id, "temp", length)

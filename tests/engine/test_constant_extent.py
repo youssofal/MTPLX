@@ -1,0 +1,58 @@
+"""Read extents are a property of the sole consumer, never of equal prefixes."""
+
+import pytest
+
+from mtplx.engine import builder
+from mtplx.engine.site import compare_structure
+
+
+def _launch(name, bindings, inline=(), grid=(1, 1, 1), indirect=None):
+    return (1, name, True, "", bindings, list(inline), [], True, grid, (1, 1, 1), False, "", [], indirect)
+
+
+def _build(data, *steps, changed=False):
+    return builder.build_ir(
+        {"steps": steps, "buffers": [(0, 100, len(data), data, changed), (1, 200, 256, None),
+                                      (2, 300, 256, None)]},
+        read_buffer=lambda *_: None, pin_slot=lambda p: 0 if p == 200 else -1,
+        inputs=[], outputs=[],
+    )
+
+
+def _copy(**kwargs):
+    return _launch("gg1_copyint32int32", [(0, 0, 0, "r"), (1, 2, 4, "w")],
+                   [(3, bytes(8)), (4, bytes(8))], **kwargs)
+
+
+def _commit():
+    return _launch("custom_kernel_mtplx_gdn_batched_commit__float",
+                   [(j, 0 if j == 10 else 1 if j < 11 else 2, 0, "r" if j < 11 else "w")
+                    for j in range(13)])
+
+
+@pytest.mark.parametrize("launch,width,allocation", [(_commit, 36, 48), (_commit, 36, 72), (_copy, 4, 6)])
+def test_only_unread_allocation_slack_is_excluded(launch, width, allocation):
+    step = launch()
+    live = bytes(range(width))
+    padded = live + b"x" * (allocation - width)
+    a, b = _build(live, step), _build(padded, step)
+    assert a.signature() == b.signature() and compare_structure(a, b, same_bytes=True) is None
+    assert next(buf for buf in b.buffers if buf.role == "const").data == live
+    changed = _build(live[:-1] + b"!", step)
+    assert changed.signature() != a.signature() and compare_structure(changed, a, same_bytes=True)
+    with pytest.raises(builder.Refused, match="const_changed"):
+        _build(padded, step, changed=True)
+
+
+def test_unknown_access_additional_reader_or_seed_keeps_all_bytes():
+    data = bytes(range(48))
+    other = _launch("observe", [(0, 0, 4, "r")])
+    alias = _commit()
+    alias[4][0] = (0, 0, 0, "r")
+    offset = _commit()
+    offset[4][10] = (10, 0, 4, "r")
+    for steps in ((other,), (_copy(grid=(2, 1, 1)),), (alias,), (offset,), (_commit(), other),
+                  (_commit(), _launch("indirect", [], indirect=(0, 0))),
+                  (_copy(), _launch("overwrite", [(0, 0, 0, "w")]))):
+        buf, = [b for b in _build(data, *steps).buffers if b.data is not None]
+        assert buf.data == data and buf.nbytes == len(data)
