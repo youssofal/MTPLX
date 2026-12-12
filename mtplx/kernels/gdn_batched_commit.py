@@ -508,8 +508,10 @@ def gdn_batched_commit(
 
     g_in, beta_in = _compute_gdn_gates(a, b, A_log, dt_bias)
     g_in = g_in.astype(mx.float32)
+    # Replay compares the entire 16-byte-aligned allocation. Initialize
+    # the last three words so allocator padding cannot change the signature.
     meta = mx.array(
-        [B, S, Hk, Hv, Dk, Dv, conv_dim, n_keep, flags], dtype=mx.uint32
+        [B, S, Hk, Hv, Dk, Dv, conv_dim, n_keep, flags, 0, 0, 0], dtype=mx.uint32
     )
     n_per_t = (Dk + _TG_X - 1) // _TG_X
     dv_padded = ((Dv + _TG_Y - 1) // _TG_Y) * _TG_Y
