@@ -1359,11 +1359,16 @@ def _decline(reason):
     return "first_use_declined"
 
 
-def _decide(state, block, flat, linear, stock, variant):
+def _decide(state, block, flat, linear, stock, variant, *, short_prompt=False):
     """(plan, reason, output, proof) for this call; output is set only on the proving call."""
     fmt, rows = block.gate_up.mode, flat.shape[0]
-    width = "decode" if rows == 1 else "verify" if rows <= MAX_ROWS else "prompt"
-    serve = routed_sorted if width == "prompt" else routed
+    # An append and a verify panel can have the same width but use different
+    # products. Prove the sorted append against the original, unsorted stock body.
+    if short_prompt:
+        width = f"short_prompt_{rows}"
+    else:
+        width = "decode" if rows == 1 else "verify" if rows <= MAX_ROWS else "prompt"
+    serve = routed_sorted if short_prompt or width == "prompt" else routed
     spec = (fmt, str(flat.dtype).split(".")[-1], variant, width)
     with state.lock:
         if spec in state.decisions:
@@ -1426,6 +1431,14 @@ def _experts_forward(block, hidden, linear, stock, prompt=False):
                                  invariant=True).reshape(hidden.shape)
         state.record(_key(fmt, rows, "prompt_invariant.declined." + reason))
     reason = unserved(block, flat)
+    # Reuse each NVFP4 expert's weights across a short prompt. Keep the indexed
+    # products for verification, mixed streams and MXFP8 (different sum order).
+    short_prompt = (
+        reason is None and prompt and fmt == "nvfp4" and 16 <= rows <= MAX_ROWS
+        and hidden.ndim == 3 and hidden.shape[0] == 1
+        and os.environ.get("MTPLX_INKLING_PROMPT_EXPERTS", "fused").lower() != "stock"
+        and not _without_tensor_units() and prompt_kernels()
+    )
     prompt = reason == "grouped_rows"
     if prompt:
         reason = prompt_unserved(block, flat)
@@ -1433,8 +1446,16 @@ def _experts_forward(block, hidden, linear, stock, prompt=False):
     if reason is None:
         proofs, kept = [], None
         for variant in route_ladder():
-            plan, refusal, out, proof = _decide(state, block, flat, linear, stock, variant)
+            grouped = prompt or short_prompt
+            plan, refusal, out, proof = _decide(
+                state, block, flat, linear, stock, variant, short_prompt=short_prompt
+            )
             proofs.append(proof)
+            if short_prompt and plan is None:
+                # A failed append proof must not displace the original fused route.
+                grouped = False
+                plan, refusal, out, proof = _decide(state, block, flat, linear, stock, variant)
+                proofs.append(proof)
             if plan is not None:
                 from .fast import prompt_experts as _prompt_experts
 
@@ -1448,9 +1469,9 @@ def _experts_forward(block, hidden, linear, stock, prompt=False):
                     suffix = ".simd" if simd_prompt else (".without_tensor_units" if without else "")
                     state.record(_key(fmt, rows, "prompt_fast." + variant + suffix), *proofs)
                     return routed_sorted(block, flat, linear, variant=variant, fast=True).reshape(hidden.shape)
-                state.record(_key(fmt, rows, ("prompt_fused." if prompt else "fused.") + variant), *proofs)
+                state.record(_key(fmt, rows, ("prompt_fused." if grouped else "fused.") + variant), *proofs)
                 if out is None:
-                    out = (routed_sorted if prompt else routed)(block, flat, linear, variant=variant)
+                    out = (routed_sorted if grouped else routed)(block, flat, linear, variant=variant)
                 return out.reshape(hidden.shape)
             kept = out if out is not None else kept  # the stock body a failed proof computed
         state.record(_key(fmt, rows, "stock." + _decline(refusal)), *proofs)

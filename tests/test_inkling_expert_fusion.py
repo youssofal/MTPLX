@@ -95,6 +95,58 @@ def test_first_use_admits_once_and_then_serves_without_rechecking(monkeypatch, t
     assert plan is not None and reloaded.proofs.hits == 1 and reloaded.proofs.checks == 0
 
 
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_short_prompt_proof_is_separate_from_verify_and_wide_prompts(monkeypatch, dtype):
+    calls, stock = harness(monkeypatch, lambda x: x * 2)
+    monkeypatch.setattr(ef, "_without_tensor_units", lambda: False)
+    monkeypatch.setattr(ef, "prompt_kernels", lambda: True)
+    monkeypatch.delenv("MTPLX_INKLING_PROMPT_EXPERTS", raising=False)
+    monkeypatch.delenv("MTPLX_INKLING_PROMPT_FAST", raising=False)
+    blk = block()
+    sorted_rows = []
+
+    def grouped(blk, flat, linear, variant):
+        rows = flat.shape[0]
+        sorted_rows.append(rows)
+        return flat * (3 if rows == 24 else 2)
+
+    monkeypatch.setattr(ef, "routed_sorted", grouped)
+    real_prompt = ef.prompt_unserved
+    monkeypatch.setattr(ef, "prompt_unserved", lambda b, x: real_prompt(b, x, gpu=True))
+
+    def visit(rows, *, prompt=True, batch=1, expert=blk):
+        x = mx.ones((batch, rows, 2304), dtype)
+        out = ef.experts_forward(expert, x, None, stock, prompt=prompt)
+        assert out.dtype == dtype and mx.array_equal(out, x * 2)
+
+    with ef.expert_request_scope() as receipt:
+        visit(18, prompt=False)
+        visit(33)
+        for w in (16, 18, 18, 24, 24, 32):
+            visit(w)
+        visit(18, prompt=False)
+    assert sorted_rows == [33, 16, 18, 18, 24, 32]
+    assert calls == {"stock": 6, "fused": 4}
+    assert receipt["first_use"] == {"passed": 5, "declined": 1}
+    assert receipt["selections"]["nvfp4.r18.prompt_fused.fused"] == 2
+    assert receipt["selections"]["nvfp4.r18.fused.fused"] == 2
+    assert receipt["selections"]["nvfp4.r24.fused.fused"] == 2
+
+    for w in (1, 8, 15):
+        visit(w)
+    visit(9, batch=2)
+    visit(18, expert=block("mxfp8"))
+    monkeypatch.setenv("MTPLX_INKLING_PROMPT_EXPERTS", "stock")
+    visit(18)
+    monkeypatch.delenv("MTPLX_INKLING_PROMPT_EXPERTS")
+    monkeypatch.setattr(ef, "_without_tensor_units", lambda: True)
+    visit(18)
+    monkeypatch.setattr(ef, "_without_tensor_units", lambda: False)
+    monkeypatch.setattr(ef, "prompt_kernels", lambda: False)
+    visit(18)
+    assert sorted_rows == [33, 16, 18, 18, 24, 32]
+
+
 def _shape_of(state):
     # The record on disk is keyed by the shape the first visit proved.
     files = [p for p in Path(state.proofs.directory).glob(f"{ef.NAME}-*.json")]
