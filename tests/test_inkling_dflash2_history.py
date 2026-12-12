@@ -152,9 +152,17 @@ def test_long_restore_on_media_keys_and_ssd(tmp_path):
         assert cold.flush(timeout_s=5)
         disk.clear()
         restored = ring()
-        assert prompt_bank(rt, disk, restored, n, {}).restore(rt, keyed(12)).ssd_cache_hit
+        view = prompt_bank(rt, disk, restored, n, {})
+        hit = view.restore(rt, keyed(12))
+        assert hit.ssd_cache_hit
         assert restored.logical_len == n and restored.write_idx == 7
         np.testing.assert_array_equal(restored.ordered_kv(0)[0].reshape(-1), np.arange(n - window, n))
+        live = view.put(runtime=rt, token_ids=keyed(12), cache=hit.cache, logits=entry.logits,
+                        hidden=None, keep_live_ref=True, session_id="a", snapshot_epoch=n)
+        original = hit.entry.boundary_aux_state[n]["block_draft_ring"]["keys"][0]
+        saved = live.boundary_aux_state[n]["block_draft_ring"]["keys"][0]
+        assert saved is not original and np.shares_memory(saved, original)
+        assert not np.shares_memory(saved, restored._keys[0])
     finally:
         cold.close()
     for delta in (0, 1, 16, 17, 63, 64, window):

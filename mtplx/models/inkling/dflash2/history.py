@@ -191,7 +191,11 @@ class DraftPromptBank:
         else:
             reason = _restore(self.ctx, self.producer, entry, pos)
             if reason == "restored" and pos == self.length:
+                # The disk codec returns ordinary tuples. After validation, keep
+                # private handles to the bank's immutable bytes for an exact re-put.
                 self.frozen = dict(entry.boundary_aux_state[pos][_RING_KEY])
+                for name in ("keys", "values"):
+                    self.frozen[name] = SavedDraftRows.view(self.frozen[name])
         self.receipt.update(restore=reason, restored_rows=self.ctx.stored, restored_at=pos,
                             restored_bytes=self.ctx.nbytes * self.ctx.stored // self.ctx.window)
 
@@ -244,6 +248,7 @@ class DraftPromptBank:
         snap = _snapshot(self.ctx, self.producer)
         if snap is not None:
             snap["token_hash"] = token_prefix_hash([*ids, *tokens])
+            self.receipt["reply_rows"] = self.ctx.stored
         return snap
 
 

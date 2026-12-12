@@ -811,6 +811,10 @@ def _mtp_history_policy_compatible(
 class SavedDraftRows(tuple):
     """Detached, submitted draft rows. Never install these into a writable cache."""
 
+    @classmethod
+    def view(cls, rows):
+        return cls(a[...] for a in rows)
+
 
 def _clone_boundary_aux(aux):
     """Share only frozen ring storage. Keep distinct array handles and clone everything else."""
@@ -821,7 +825,7 @@ def _clone_boundary_aux(aux):
         return _clone_tree(aux)
     copied = {k: _clone_tree(v) for k, v in aux.items() if k != "block_draft_ring"}
     copied["block_draft_ring"] = {
-        k: SavedDraftRows(a[...] for a in v) if k in ("keys", "values") else _clone_tree(v)
+        k: SavedDraftRows.view(v) if k in ("keys", "values") else _clone_tree(v)
         for k, v in ring.items()
     }
     return copied

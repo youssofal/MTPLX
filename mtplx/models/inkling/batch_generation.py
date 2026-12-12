@@ -490,7 +490,6 @@ class _BatchSlot:
         if ring is None or any(getattr(c, "offset", end) != end for c in cache):
             self.decline_reply("unpaired_state")
             return
-        self.dflash_history["reply_rows"] = end - ring["start"]
         self.final_state = GenerationFinalState(
             cache, logits, hidden, None, tuple(self.tokens), True,
             _finish_reason_from_tokens(self.tokens, stop_token_ids=self.stop, max_tokens=self.request.max_tokens),
