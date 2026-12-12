@@ -47834,6 +47834,16 @@ def _run_generation_dispatched(
             state,
             effective_mode=effective_mode,
         )
+    if (
+        use_ar_batch
+        and getattr(state.runtime, "backend_id", None) == "inkling2_loop"
+        and _request_has_active_thinking_budget(state, request_observability_for_lane)
+    ):
+        # Only the generic AR batch sampler lacks Inkling's channel guard.
+        # The Inkling batch above already enforces each stream's own budget.
+        use_ar_batch = False
+        request_observability_for_lane["scheduler_lane"] = "solo_thinking_budget"
+        request_observability_for_lane["ar_batch_bypass_reason"] = "thinking_budget"
     if use_ar_batch:
         if mtp_disabled_reason not in {None, "generation_mode_ar"}:
             LOGGER.warning(

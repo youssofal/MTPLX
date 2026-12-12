@@ -685,6 +685,34 @@ def test_server_mtp_batch_validation_and_inkling_routing(monkeypatch):
     ) == (False, False)
 
 
+def test_inkling_budget_bypasses_only_unguarded_ar_batch(monkeypatch):
+    from mtplx.server import openai as srv
+    from tests.test_server_openai import _mtp_batch_dispatch_state
+
+    monkeypatch.delenv("MTPLX_THINKING_BUDGET", raising=False)
+    monkeypatch.delenv("MTPLX_INKLING_MTP_BATCH", raising=False)
+    state = _mtp_batch_dispatch_state()
+    state.args.scheduler_mode = "ar_batch"
+    state.runtime.backend_id = "inkling2_loop"
+    done = Future()
+    done.set_result({"scheduler_lane": "ar_batch"})
+    state.ar_batch_service = SimpleNamespace(submit=lambda _: done)
+    state.inkling_mtp_batch_service = SimpleNamespace(snapshot=lambda: {"active": 1})
+    monkeypatch.setattr(srv, "_finalize_batched_ar_generation", lambda s, p, out, **kw: out)
+    monkeypatch.setattr(srv, "_run_generation", lambda *a, **kw: kw["request_observability"])
+    monkeypatch.setattr(srv, "_run_inkling_mtp_batch_generation_dispatched", lambda *a, **kw: "mtp_batch")
+
+    def dispatch(mode, budget):
+        return srv._run_generation_dispatched(
+            state, [1], batch_key="chat.stream", generation_mode=mode,
+            request_observability={"request_enable_thinking": True, "request_thinking_budget": budget},
+        )
+
+    assert dispatch("ar", None)["scheduler_lane"] == "ar_batch"
+    assert dispatch("ar", 64)["ar_batch_bypass_reason"] == "thinking_budget"
+    assert dispatch("mtp", 64) == "mtp_batch"
+
+
 def test_ar_batch_shared_prefix_uses_trunk_only_cache_for_inkling(tmp_path, monkeypatch):
     """Regression guard for Issue #715 seam: `_BatchedARGenerationService._prepare_shared_prefix`
     must pass trunk-only `model.make_cache()` (NOT `runtime.make_cache()` with
