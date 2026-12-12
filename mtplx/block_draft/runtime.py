@@ -1193,6 +1193,7 @@ class FastBlockDrafterRuntime:
         position: int,
         *,
         sync: bool = False,
+        copy_batch: bool = False,
     ) -> None:
         """Project committed ``taps`` at ``position ..`` into ``ring``'s circular buffers."""
 
@@ -1229,7 +1230,7 @@ class FastBlockDrafterRuntime:
         kv_dtype = self._infer_kv_dtype(taps_3d.dtype)
         ring.ensure_dtype(kv_dtype)
 
-        if self._compiled_enabled and n_rows <= self.spec.block_size:
+        if self._compiled_enabled and (n_rows <= self.spec.block_size or copy_batch):
             fn = self._get_observe_fn(n_rows, ring.capacity, ring.dtype, taps_3d.dtype)
             pos_arr = mx.array([pos], dtype=mx.int32)
             flat_kv = [arr for pair in zip(ring.keys, ring.values) for arr in pair]

@@ -68,3 +68,28 @@ def test_copy_only_is_not_a_neural_replay(monkeypatch):
     assert stats.native_rounds == stats.draft_total_rounds == 0
     assert stats.draft_native_pct is stats.native_round_pct is None
     assert stats.verify_native_pct == 100.0
+
+
+def test_copy_observation_preserves_wrapped_ring_and_kept_prefixes():
+    import mlx.core as mx
+
+    from mtplx.block_draft.runtime import FastBlockDrafterRuntime
+    from test_block_draft_quant_and_tree import _make_drafter, _SyntheticTargetHead
+
+    drafter = FastBlockDrafterRuntime(
+        _make_drafter(window=32), _SyntheticTargetHead(), native_enabled=False, compiled_enabled=True
+    )
+    lane = _PromptCopy(None, limit=120, support=20, shadow=False, allow_wide=True)
+    expected = drafter.new_ring(headroom=8)
+    actual = expected.clone()
+    for keep in (8, 8, 8, 8, 2, 4, 8):
+        taps = mx.random.normal((8, 256)).astype(mx.bfloat16)
+        position = expected.end
+        lane.defer(drafter, actual, taps, position, keep)
+        drafter.observe(expected, taps[:keep], position=position, sync=True)
+    lane.flush(drafter, actual)
+    assert (actual.start, actual.end) == (expected.start, expected.end) == (14, 46)
+    assert lane.observed_rows == 46 and lane.compiled_observe == 2 and not lane.pending
+    assert drafter.observe_eager == 0
+    for a, b in zip(actual.keys + actual.values, expected.keys + expected.values, strict=True):
+        assert mx.array_equal(a, b).item()

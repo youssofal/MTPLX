@@ -7753,6 +7753,28 @@ class _PromptCopy:
     full: int = 0
     native_verify: int = 0
     compiled_observe: int = 0
+    observed_rows: int = 0
+    pending_pos: int = 0
+    pending: list[mx.array] = field(default_factory=list)
+
+    def defer(self, drafter, ring, taps, position, keep):
+        # Only the drafter reads the ring. Project at most four blocks at
+        # once, using only committed rows and keeping no verifier state.
+        if not self.pending:
+            self.pending_pos = position
+        self.pending.append(taps[:keep])
+        if len(self.pending) == 4:
+            self.flush(drafter, ring)
+
+    def flush(self, drafter, ring):
+        if not self.pending:
+            return
+        rows = self.pending[0] if len(self.pending) == 1 else mx.concatenate(self.pending)
+        self.pending.clear()
+        before = drafter.observe_compiled
+        drafter.observe(ring, rows, position=self.pending_pos, sync=False, copy_batch=True)
+        self.compiled_observe += drafter.observe_compiled - before
+        self.observed_rows += len(rows)
 
     def propose(self, prompt, tokens, width, remaining):
         if len(tokens) < 10 or width not in (4, 8):
@@ -7795,6 +7817,7 @@ class _PromptCopy:
                 "width_8_promotions": self.promotions,
                 "native_verify_rounds": self.native_verify,
                 "compiled_ring_observations": self.compiled_observe,
+                "ring_rows_observed": self.observed_rows,
             },
         }
 
@@ -9437,6 +9460,8 @@ def generate_block_draft(
                                 _flush_pending_post()
                                 if cb_error:
                                     raise cb_error[0]
+                            if prompt_copy is not None:
+                                prompt_copy.flush(drafter_rt, ring)
                             if pending_obs is not None:
                                 p_taps, p_pos, p_keep = pending_obs
                                 pending_obs = None
@@ -9574,15 +9599,11 @@ def generate_block_draft(
                         )
                         used_root_lookup = copied is not None
                         if copied is not None:
-                            # Commit before starting any SSD work. A skipped
-                            # observe+propose still owes the previous kept taps.
+                            # Commit before SSD work. Save only the kept taps.
                             _flush_pending_commit()
                             if pending_obs is not None:
-                                p_taps, p_pos, p_keep = pending_obs
+                                prompt_copy.defer(drafter_rt, ring, *pending_obs)
                                 pending_obs = None
-                                before = drafter_rt.observe_compiled
-                                drafter_rt.observe(ring, p_taps[:p_keep], position=p_pos, sync=False)
-                                prompt_copy.compiled_observe += drafter_rt.observe_compiled - before
                             active_drafts, gpu_block_ids_mx, gpu_cand_ids_mx, gpu_q_probs_mx = copied
                             verify_width = propose_width = len(active_drafts) + 1
                             active_q_rows = []
@@ -9636,6 +9657,13 @@ def generate_block_draft(
                                 tree_skipped_propose_rounds += 1
 
                         if not used_root_lookup:
+                            if prompt_copy is not None and prompt_copy.pending:
+                                # Leave the most recent block for observe+propose.
+                                # Keep catch-up work out of neural cost estimates.
+                                prompt_copy.flush(drafter_rt, ring)
+                                t_resume = time.perf_counter()
+                                propose_s += t_resume - t0
+                                t0 = t_resume
                             _pass_prop_hk = bool(
                                 is_real_drafter
                                 and overlap_submit_on
@@ -10228,6 +10256,8 @@ def generate_block_draft(
             final_state_out["length"] = len(prompt_ids) + len(tokens)
             if ring is not None:
                 try:
+                    if prompt_copy is not None:
+                        prompt_copy.flush(drafter_rt, ring)
                     if (
                         can_fused_round
                         and rounds > 0
