@@ -11,6 +11,7 @@
 #include <nanobind/stl/vector.h>
 #include <algorithm>
 #include <bit>
+#include <cstring>
 #include <limits>
 
 namespace mtplx_engine::batch_mtp {
@@ -185,6 +186,24 @@ inline void add(nb::dict counts, const char* key, int delta) {
   counts[key] = delta + (counts.contains(key) ? nb::cast<int>(counts[key]) : 0);
 }
 
+// A contiguous slice can still own the whole batch allocation. Only rows
+// destined for a terminal snapshot need an independent, materialized buffer.
+inline mx::array terminal_logits(const mx::array& logits, int row, int token) {
+  if (token >= logits.shape(1)) throw nb::value_error("Invalid MTP logits row");
+  if (!logits.is_available()) mx::eval(logits);
+  const size_t bytes = logits.itemsize(), n = logits.shape(2);
+  const auto* src = logits.data<uint8_t>() + bytes * (row * logits.strides(0) + token * logits.strides(1));
+  mx::array out(mx::allocator::malloc(bytes * n), {1, 1, int(n)}, logits.dtype());
+  auto* dst = out.data<uint8_t>();
+  if (logits.strides(2) == 1) {
+    std::memcpy(dst, src, bytes * n);
+  } else {
+    for (size_t j = 0; j < n; ++j)
+      std::memcpy(dst + j * bytes, src + j * logits.strides(2) * bytes, bytes);
+  }
+  return out;
+}
+
 inline nb::tuple publish(nb::tuple states, nb::tuple slots, nb::list target, nb::list draft,
                          const mx::array& packet, const mx::array& hidden, const mx::array& logits,
                          nb::handle result_type, nb::tuple reasons, nb::dict stages, int mixed_mask) {
@@ -227,9 +246,11 @@ inline nb::tuple publish(nb::tuple states, nb::tuple slots, nb::list target, nb:
     accepted += kept;
     add(receipt, "accepted_tokens", kept);
     bool substituted = mixed_mask & (1 << i);
-    if (substituted) add(receipt, "copy_substitutions", 1);
+    // A cancelled all-copy round still skipped the neural draft.
+    if (cancelled && stages.contains("copy_rounds")) add(receipt, "copy_cancelled", 1);
+    if (!cancelled && substituted) add(receipt, "copy_substitutions", 1);
     if (substituted || stages.contains("copy_rounds")) {
-      add(receipt, "copy_drafted", k);
+      add(receipt, "copy_drafted", cancelled ? 0 : k);
       add(receipt, "copy_accepted", kept);
       add(receipt, "copy_full", int(kept == k));
     }
@@ -258,8 +279,7 @@ inline nb::tuple publish(nb::tuple states, nb::tuple slots, nb::list target, nb:
       extra["pending_widened"] = nb::cast(std::move(rows[i]));
       if (reason && (!get(extra, "session_bank").is_none() ||
                      nb::cast<bool>(extra.attr("get")("capture_final_state", false)))) {
-        extra["last_logits"] = mx::contiguous(mx::slice(
-            logits, {i, p[1] - 1, 0}, {i + 1, p[1], logits.shape(2)}));
+        extra["last_logits"] = terminal_logits(logits, i, p[1] - 1);
       }
     }
     results.append(result_type(slot.attr("slot_id"), count, kept, reason != 0,

@@ -31,7 +31,7 @@ def request_stats(slot):
     rounds = receipt.get("rounds", 0)
     skipped = receipt.get("copy_rounds", 0)
     # A mixed row substitutes its candidate after the batch draft has run.
-    copied = skipped + receipt.get("copy_substitutions", 0)
+    copied = skipped - receipt.get("copy_cancelled", 0) + receipt.get("copy_substitutions", 0)
     declines = {key: v for key, v in receipt.items() if key.startswith("decline.")}
     if total > rounds:
         declines["qwen4_batch_ar"] = total - rounds
@@ -115,6 +115,20 @@ def _sidecar(lm):
     return i, table, native, (*params, int(embed.eos_id))
 
 
+def _weights(lm):
+    """The single-row verifier also reads the installed recurrent lookup tables."""
+    from ..kernels import gdn_rows_fused as rows
+
+    arrays = sites.module_weights(lm)
+    dtypes = {
+        layer.linear_attn.conv1d.weight.dtype for layer in lm.model.layers
+        if layer.is_linear and rows.COMPILED in (getattr(layer.linear_attn, "_mtplx_gdn_rows", None) or ())
+    }
+    for dtype in dtypes:
+        arrays.extend((rows.beta_table(dtype), rows.gate_table(dtype, rows.COMPILED)))
+    return arrays
+
+
 class _Runner:
     def __init__(self, lm):
         self.lm = lm
@@ -156,7 +170,7 @@ class _Runner:
             fresh = getattr(self.lm, attribute, None) is None
             site = self.sites[stage] = sites.site_for(
                 self.lm, attribute, "qwen4.batch." + stage,
-                weights=sites.module_weights, pin_operands=True, settle_copies=True,
+                weights=_weights, pin_operands=True, settle_copies=True,
                 split=_resolve_round_split(),
             )
             # A one-row survivor lazily builds the draft head's hyper-connection
@@ -287,7 +301,10 @@ class _Runner:
         geometry = (binding.keys, depth, blocks, draft_blocks, binding.cap, binding.draft_cap, copying)
         if geometry in self.seen:
             return self._decline(slots, "graph_trace")
-        program = self.programs.get(geometry)
+        # MLX specializes the trace on actual input shapes. The wrapper does
+        # not capture bank capacities. Metal still keys on the full geometry.
+        trace_key = binding.keys, depth, blocks, draft_blocks, copying
+        program = self.programs.get(trace_key)
         if program is None:
             driver._maybe_extend_hc_verify_width(len(states) * width)
             graph = RoundGraph(self.lm, depth, samplers, blocks, draft_blocks)
@@ -299,8 +316,8 @@ class _Runner:
                 program = None, graph.compile("round")
             if len(self.programs) >= 8:
                 self.programs.popitem(last=False)
-            self.programs[geometry] = program
-        self.programs.move_to_end(geometry)
+            self.programs[trace_key] = program
+        self.programs.move_to_end(trace_key)
         stages = {f"batch_{len(states)}": 1, f"depth_{depth}": 1}
         first, last = program
         inputs = [cursor, meta, draws]
