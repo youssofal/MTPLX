@@ -8524,6 +8524,9 @@ _VISION_EMBED_CACHE_MAX_ROWS = 32768
 # generation-final commit; mutations of the OrderedDict are serialized here.
 # The tower forward itself never runs under this lock.
 _VISION_EMBED_CACHE_LOCK = threading.Lock()
+# Request workers and the model owner's history commit share the Qwen tower.
+# Cache hits and CPU preprocessing must not queue behind a tower forward.
+_QWEN_VISION_TOWER_LOCK = threading.Lock()
 
 
 def _vision_embed_cache_evict_locked(pinned: frozenset[tuple[str, int]]) -> None:
@@ -8850,6 +8853,8 @@ def _vision_rows_for_image(
     hit/miss counts and the tower wall so a slow commit can be attributed.
     """
 
+    import mlx.core as _mx
+
     from mtplx.vision import load_vision_tower
     from mtplx.vision.processing import (
         decode_image,
@@ -8858,44 +8863,60 @@ def _vision_rows_for_image(
     )
 
     cache_key = (str(model_dir), int(digest))
-    if _vision_embed_cache_enabled():
+    cache_enabled = _vision_embed_cache_enabled()
+
+    def cached() -> tuple[Any, int, tuple[int, int, int]] | None:
+        if not cache_enabled:
+            return None
         with _VISION_EMBED_CACHE_LOCK:
             hit = _VISION_EMBED_CACHE.get(cache_key)
             if hit is not None:
                 _VISION_EMBED_CACHE.move_to_end(cache_key)
-        if hit is not None:
-            if timing is not None:
-                timing["vision_cache_hits"] = int(timing.get("vision_cache_hits", 0)) + 1
-            return hit
+        if hit is not None and timing is not None:
+            timing["vision_cache_hits"] = int(timing.get("vision_cache_hits", 0)) + 1
+        return hit
+
+    if (hit := cached()) is not None:
+        return hit
     tower_started = time.perf_counter()
+
+    def publish(rows: Any, pad_count: int, grid: tuple[int, int, int], *, wait_s: float = 0.0):
+        _mx.eval(rows)
+        if timing is not None:
+            timing["vision_tower_misses"] = int(timing.get("vision_tower_misses", 0)) + 1
+            timing["vision_tower_s"] = float(timing.get("vision_tower_s", 0.0)) + (
+                time.perf_counter() - tower_started - wait_s
+            )
+        if cache_enabled:
+            with _VISION_EMBED_CACHE_LOCK:
+                _VISION_EMBED_CACHE[cache_key] = (rows, pad_count, grid)
+                _vision_embed_cache_evict_locked(
+                    (pinned or frozenset()) | frozenset({cache_key})
+                )
+        return rows, pad_count, grid
+
     runtime = getattr(state, "runtime", None)
     spec = _server_vision_spec(state)
     if getattr(runtime, "backend_id", None) == "inkling2_loop":
-        rows, pad_count, grid = runtime.vision_tower.encode(decode_image(raw, preserve_alpha=True), preprocessor_config)
-    elif getattr(spec, "model_type", "") == "gemma4":
+        image = decode_image(raw, preserve_alpha=True)
+        return publish(*runtime.vision_tower.encode(image, preprocessor_config))
+    if getattr(spec, "model_type", "") == "gemma4":
         tower = load_vision_tower(str(model_dir))
-        rows, pad_count, grid = tower.encode_image(decode_image(raw), preprocessor_config)
-    else:
-        pixel_values, grids = preprocess_images([decode_image(raw)], preprocessor_config)
-        pad_count = image_pad_token_count(grids[0])
-        grid = tuple(int(x) for x in grids[0])
+        return publish(*tower.encode_image(decode_image(raw), preprocessor_config))
+
+    pixel_values, grids = preprocess_images([decode_image(raw)], preprocessor_config)
+    pad_count = image_pad_token_count(grids[0])
+    grid = tuple(int(x) for x in grids[0])
+    # MLX builds the forward lazily. Keep one owner from first load through
+    # eval and publication, including when different images both miss.
+    queued = time.perf_counter()
+    with _QWEN_VISION_TOWER_LOCK:
+        wait_s = time.perf_counter() - queued
+        if (hit := cached()) is not None:
+            return hit
         tower = load_vision_tower(str(model_dir))
         rows, _deepstack = tower(pixel_values, grids)
-    import mlx.core as _mx
-
-    _mx.eval(rows)
-    if timing is not None:
-        timing["vision_tower_misses"] = int(timing.get("vision_tower_misses", 0)) + 1
-        timing["vision_tower_s"] = float(timing.get("vision_tower_s", 0.0)) + (
-            time.perf_counter() - tower_started
-        )
-    if _vision_embed_cache_enabled():
-        with _VISION_EMBED_CACHE_LOCK:
-            _VISION_EMBED_CACHE[cache_key] = (rows, pad_count, grid)
-            _vision_embed_cache_evict_locked(
-                (pinned or frozenset()) | frozenset({cache_key})
-            )
-    return rows, pad_count, grid
+        return publish(rows, pad_count, grid, wait_s=wait_s)
 
 
 async def _materialize_vision_splice_observed(
