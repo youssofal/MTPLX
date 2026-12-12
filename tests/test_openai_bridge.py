@@ -1640,6 +1640,16 @@ def test_stream_cancellation_metric_records_producer_census():
     assert record["decode_tok_s"] > 0
 
 
+def test_producer_census_separates_commit_gaps_from_token_cadence():
+    from mtplx.server.openai import _producer_gap_census
+
+    times = [40.125] * 64 + [40.25] * 64 + [42.25]
+    row = _producer_gap_census(times)
+    assert row["producer_tokens_by_second"] == {"40": 128, "42": 1}
+    assert row["producer_gap_ms_p95"] == 0
+    assert row["commit_gap_ms_p95"] == row["commit_gap_ms_p99"] == 2000
+
+
 def test_incremental_token_decoder_escape_preserves_close_tag_flush():
     # The escape must not break the reasoning close-tag fast path: a
     # long no-space run followed by </think> still flushes the tag the

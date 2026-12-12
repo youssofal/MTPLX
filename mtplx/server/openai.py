@@ -22359,6 +22359,17 @@ def _producer_gap_census(token_times: list[float]) -> dict[str, Any]:
         census["producer_gap_ms_p95"] = gaps[min(len(gaps) - 1, int(len(gaps) * 0.95))]
         census["producer_gap_ms_max"] = gaps[-1]
         census["producer_gaps_over_200ms"] = sum(1 for gap in gaps if gap >= 200.0)
+        # A speculative commit can emit several tokens at once. Count the
+        # interval between commits once, without padding the tail with zeros.
+        commits = [gap for gap in gaps if gap > 0]
+        if commits:
+            census["commit_gap_ms_p95"] = commits[int(len(commits) * 0.95)]
+            census["commit_gap_ms_p99"] = commits[int(len(commits) * 0.99)]
+        # Shared monotonic seconds let the log reader intersect full seconds
+        # across simultaneous streams, including silence between commits.
+        census["producer_tokens_by_second"] = {
+            str(second): count for second, count in Counter(map(int, token_times)).items()
+        }
     return census
 
 
@@ -23023,9 +23034,6 @@ def _metrics_envelope(
     # consumer UI must not present a token-window burst as "TPS".
     display_decode_tok_s = decode_tok_s
     producer_census = _producer_gap_census(token_times)
-    producer_gap_ms_p95 = producer_census["producer_gap_ms_p95"]
-    producer_gap_ms_max = producer_census["producer_gap_ms_max"]
-    producer_gaps_over_200ms = producer_census["producer_gaps_over_200ms"]
     prompt_eval_time_s = float(stats.get("prompt_eval_time_s") or 0.0)
     ttft_s = max(0.0, token_times[0] - request_started_s) if token_times else None
     cached_tokens = int(stats.get("cached_tokens") or 0)
@@ -23077,9 +23085,7 @@ def _metrics_envelope(
         "sliding_decode_tok_s_last_64": sliding_decode_tok_s_last_64,
         "sliding_decode_tok_s_last_128": sliding_decode_tok_s_last_128,
         "sliding_decode_tok_s_last_256": sliding_decode_tok_s_last_256,
-        "producer_gap_ms_p95": producer_gap_ms_p95,
-        "producer_gap_ms_max": producer_gap_ms_max,
-        "producer_gaps_over_200ms": producer_gaps_over_200ms,
+        **producer_census,
         "mtp_depth": int(mtp_depth),
         "verify_calls": int(stats.get("verify_calls") or 0),
         # Aggregate draft counters. They are part of the public stats block
