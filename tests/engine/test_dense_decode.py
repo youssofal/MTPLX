@@ -84,3 +84,59 @@ def test_late_read_refusal_precedes_state_binding(monkeypatch):
     monkeypatch.setitem(fast_sampling._STEP_READ, "verdict", "first read differed")
     assert RoundLane.round(lane, None, None, None, 1, committed_count=1, stop=None, exact=False) is None
     assert lane.reasons == {"verify read disabled": 1}
+
+
+def test_guarded_tied_draft_uses_full_logits_and_image_offset(monkeypatch):
+    import mlx.core as mx
+    import mlx.nn as nn
+    import numpy as np
+    from mlx_lm.models.cache import KVCache
+
+    from mtplx import compact_vocab_guard, draft_program
+    from mtplx.dense_mrope import DenseMRopeAdapter, DenseMRopeState, dense_mrope_scope
+    from mtplx.draft_lm_head import _make_embedding_as_linear_head
+    from mtplx.kernels import draft_step
+
+    with mx.stream(mx.cpu):
+        tied = nn.QuantizedEmbedding(96, 64, bits=6, group_size=64)
+        saved, _ = _make_embedding_as_linear_head(tied, bits=6, group_size=64, mode="affine")
+        compact = object()
+        attention = SimpleNamespace(rope=DenseMRopeAdapter(None, (0, 1, 2), "mtp"), num_attention_heads=1)
+        text = SimpleNamespace(model=SimpleNamespace(embed_tokens=tied),
+                               mtp=SimpleNamespace(layers=[SimpleNamespace(self_attn=attention)]),
+                               mtp_forward=lambda h, *a, **kw: (saved(h), h),
+                               _mtplx_draft_lm_head=compact, _mtplx_frspec_draft_head=compact,
+                               _mtplx_frspec_saved_head=saved)
+        rt = SimpleNamespace(dense_round_default=True, mtp_adapter_path=None)
+        proofs = SimpleNamespace(decide=lambda *a: (True, None))
+        step = draft_step.Step(text, (mx.bfloat16, 64, 1, 8), proofs)
+        cache = KVCache()
+        cache.keys, cache.values = [mx.zeros((1, 1, 16, 8), mx.bfloat16) for _ in range(2)]
+        cache.offset = 9
+        hidden = mx.ones((1, 1, 64), mx.bfloat16)
+        args = (rt, hidden, mx.array([[1]]), [cache], "embedding_hidden", "post_norm", None)
+        # Stand in for Metal attention and replay. Keep the actual comparison
+        # with the saved projection, including its second probe.
+        def body(text, h, token, k, v, offset, rotary, *, project, **kwargs):
+            assert rotary.item() == offset.item() - 3
+            return project(h), h, k, v, h
+
+        monkeypatch.setattr(draft_step, "program", body)
+        monkeypatch.setattr(draft_program, "draft_site", lambda _: SimpleNamespace(plan=lambda *a, **k: False))
+        guard = compact_vocab_guard.Guard(np.arange(96) < 32, window=4, enter=.5, exit=0, min_observed=4)
+        try:
+            with dense_mrope_scope(DenseMRopeState(np.zeros((3, 5)), delta=-3)):
+                assert step.run(*args, dense_full=True) is None
+                guard.observe([80] * 4)
+                result = step.run(*args, dense_full=True)
+                assert result is not None and mx.array_equal(result[0], saved(hidden)).item()
+                assert cache.offset == 10
+                guard.observe([80] * 4 + [1] * 4)
+                assert step.run(*args, dense_full=True) is None and cache.offset == 10
+                guard.observe([80] * 4 + [1] * 4 + [80] * 4)
+                text.mtp_forward = lambda h, *a, **kw: (saved(h) + 1, h)
+                assert step.run(*args[:-2], "pre_norm", None, dense_full=True) is None
+                assert "eager draft output" in next(reversed(step.plans.values()))[2]
+                assert cache.offset == 10
+        finally:
+            guard.close()

@@ -2,6 +2,7 @@
 
 from collections import OrderedDict
 from functools import lru_cache
+import os
 import sys
 
 import mlx.core as mx
@@ -381,7 +382,7 @@ class Step:
                 return None, "padding changes the stock vector attention reduction"
         return True, None
 
-    def binding(self, rt, hidden, token, cache, position_offset, cut):
+    def binding(self, rt, hidden, token, cache, position_offset, cut, *, dense_full=False):
         from mlx_lm.models.cache import KVCache
         from mtplx import draft_program
         from mtplx.dense_mrope import DenseMRopeAdapter, dense_mrope_state
@@ -390,7 +391,9 @@ class Step:
             launch_cuts.declined(cut, why)
             return None
 
-        if not launch_cuts.requested(CUT):
+        # The qualified dense loop already owns this step. Honour an explicit
+        # cut selection even when the loop asks for its full projection.
+        if not launch_cuts.requested(CUT) and (not dense_full or launch_cuts.ENV in os.environ):
             return None
         if not cache or len(cache) != 1 or type(cache[0]) is not KVCache or rt.mtp_adapter_path is not None:
             return decline("draft cache or depth adapter needs its original forward")
@@ -421,6 +424,21 @@ class Step:
             if kind != "shift":
                 return decline("image row uses separate rotary axes")
         head = getattr(self.text, "_mtplx_draft_lm_head", None)
+        if dense_full:
+            from mtplx import draft_replay
+            from mtplx.compact_vocab_guard import full_head
+
+            if draft_replay.recording():
+                return decline("draft diagnostics need the original forward")
+            saved = getattr(self.text, "_mtplx_frspec_saved_head", None)
+            rows = getattr(saved, "_mtplx_proposal_rows", None)
+            tied = rows() if callable(rows) else None
+            if (not getattr(rt, "dense_round_default", False) or not full_head()
+                    or head is None or head is not getattr(self.text, "_mtplx_frspec_draft_head", None)
+                    or type(tied) is not nn.QuantizedEmbedding or tied is not self.text.model.embed_tokens):
+                return decline("full draft projection is not the guarded tied embedding")
+            # Qualify and key the actual table, including its weight leaves.
+            return entry, tied, tied, False, False, origin
         compact = callable(getattr(head, "expand_logits", None))
         project = head.head if compact else head
         if _project_descriptor(project) is None:
@@ -428,7 +446,7 @@ class Step:
         capture = bool(compact and head._prescatter_capture)
         return entry, head, project, compact, capture, origin
 
-    def run(self, rt, hidden, token, cache, order, variant, position_offset):
+    def run(self, rt, hidden, token, cache, order, variant, position_offset, *, dense_full=False):
         from mtplx import draft_program
         from mtplx.graphbank import _dense_lane_rows, dense_attention_class
 
@@ -436,7 +454,7 @@ class Step:
             launch_cuts.declined(CUT, why)
             return None
 
-        bound = self.binding(rt, hidden, token, cache, position_offset, CUT)
+        bound = self.binding(rt, hidden, token, cache, position_offset, CUT, dense_full=dense_full)
         if bound is None:
             return None
         entry, head, project, compact, capture, origin = bound
@@ -447,9 +465,12 @@ class Step:
         key = (binding, cap, extent)
         inputs = [hidden, token, entry.keys, entry.values, mx.array(entry.offset, mx.int32), mx.array(origin, mx.int32)]
         if key not in self.plans:
+            projection = project.as_linear if dense_full else project
+
             def fn(*arrays):
                 return program(self.text, *arrays, extent=extent, order=order, variant=variant,
-                               table=self.table, project=project)
+                               table=self.table, project=projection)
+
             category = dense_attention_class(extent)
             def qualify_class():
                 desc = _project_descriptor(project)

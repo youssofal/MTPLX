@@ -24705,15 +24705,24 @@ def generate_mtpk(
         )
         _serial_draft_steps = 0
         _serial_draft_native_steps = 0
+        # The 4B full head wraps the tied embedding. Keep the serial reader's
+        # strict cutoff ties, unscaled confidence and per-depth RNG draws.
+        _full_step = (
+            _dense_loop.step
+            if _vocab_guard_applied_full and _dense_default and _dense_loop is not None
+            and _sampled_chain_full_reason == "no_full_head"
+            else None
+        )
         _serial_dp_site = (
             _draft_program.draft_site(rt)
             if (
                 _serial_draft_end > _serial_draft_start
-                and draft_program is not None
-                and _draft_program.native_enabled()
+                and (_full_step is not None or (draft_program is not None and _draft_program.native_enabled()))
             )
             else None
         )
+        if _full_step is not None and _serial_dp_site is not None and _draft_site_base is None:
+            _draft_site_base = _serial_dp_site.snapshot()
         _serial_dp_native_before = (
             int(_serial_dp_site.counters.get("native", 0))
             if _serial_dp_site is not None
@@ -24800,6 +24809,14 @@ def generate_mtpk(
                     # Never on the admitted lane (persistent history, cache
                     # positions); counted should that change.
                     _draft_program.count_eager("explicit_position")
+                if _full_step is not None:
+                    _full_result = _full_step.run(
+                        rt, draft_hidden, mx.array([[int(next_token)]], dtype=mx.int32), step_mtp_cache,
+                        rt.contract.concat_order, mtp_hidden_variant, draft_position_offset, dense_full=True,
+                    )
+                    if _full_result is not None:
+                        _runtime_count(rt, "draft_mtp_calls")
+                        program_step = _draft_program.DraftStep(*_full_result, None, None)
                 if program_step is not None:
                     draft_logits, draft_hidden_next = program_step.logits, program_step.hidden
                 else:
