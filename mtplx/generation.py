@@ -186,6 +186,7 @@ from .session_bank import (
     _boundary_true_restore_enabled,
     _concrete_cache_entry_offset,
     _has_valid_boundary_logits,
+    shared_prefix_len,
 )
 from .token_ids import as_token_tuple
 from .runtime_options import (
@@ -14689,6 +14690,16 @@ def _put_block_draft_ring_cache(rt: Any, key: tuple[int, int], ring: Any) -> Non
         store.popitem(last=False)
 
 
+def _near_prefix_ring(entry: Any, position: int) -> dict[str, Any] | None:
+    from .block_draft.serve_loop import extract_ring_snapshot_from_entry
+
+    try:
+        return extract_ring_snapshot_from_entry(entry, position)
+    except (TypeError, ValueError, OverflowError):
+        # Invalid persisted metadata cannot supply draft context at any cut.
+        return None
+
+
 def _restore_block_draft_near_prefix(
     rt: MTPLXRuntime,
     prompt_ids: list[int],
@@ -14719,7 +14730,8 @@ def _restore_block_draft_near_prefix(
     checks from :func:`_restore_near_prefix_prompt_state`.
     """
 
-    if not _near_prefix_restore_enabled() or len(prompt_ids) < 2:
+    prompt_len = len(prompt_ids)
+    if not _near_prefix_restore_enabled() or prompt_len < 2 or len(bank_key_ids) != prompt_len:
         return None
     candidates_fn = getattr(session_bank, "near_prefix_candidates", None)
     if not callable(candidates_fn):
@@ -14727,8 +14739,6 @@ def _restore_block_draft_near_prefix(
     image_keyed = vision_splice is not None
     if image_keyed:
         from .vision.splice import image_safe_restore_len
-        if len(bank_key_ids) != len(prompt_ids):
-            return None
     else:
         image_safe_restore_len = None  # type: ignore[assignment]
 
@@ -14756,6 +14766,26 @@ def _restore_block_draft_near_prefix(
     if _accepts_keyword(candidates_fn, "require_suffix_token"):
         cand_kwargs["require_suffix_token"] = True
     match_tuple = as_token_tuple(bank_key_ids)
+
+    def _retry_ring(entry: Any) -> dict[str, Any] | None:
+        if (
+            retry_drafter is None
+            or entry_out is None
+            or not _has_valid_boundary_logits(entry, prompt_len)
+            or shared_prefix_len(match_tuple, entry.token_ids) != prompt_len
+        ):
+            return None
+        from .block_draft.serve_loop import _checked_ring_span
+
+        packed = _near_prefix_ring(entry, prompt_len)
+        span = _checked_ring_span(packed, retry_drafter)
+        if span is None:
+            return None
+        window = retry_drafter.spec.context_window or prompt_len
+        return packed if span[0] <= max(0, prompt_len - window) else None
+
+    if retry_drafter is not None and _accepts_keyword(candidates_fn, "can_resume_without_suffix"):
+        cand_kwargs["can_resume_without_suffix"] = lambda entry: _retry_ring(entry) is not None
     floor = int(min_restore_tokens)
     started = time.perf_counter()
 
@@ -14781,13 +14811,6 @@ def _restore_block_draft_near_prefix(
             )
         except Exception:
             continue
-        # The bank ranks by the earlier checkpoint that leaves a suffix.
-        # A complete retry can instead use the prompt's own seed.
-        if retry_drafter is not None and len(pending) > 1:
-            pending.sort(
-                key=lambda pair: pair[1] == len(prompt_ids) and _has_valid_boundary_logits(*pair),
-                reverse=True,
-            )
         for entry, matched in pending:
             if abort_check is not None and abort_check():
                 return None
@@ -14830,24 +14853,8 @@ def _restore_block_draft_near_prefix(
             restore_target = matched
             retry_ring = None
             if has_recurrent:
-                if (
-                    matched == len(prompt_ids)
-                    and entry_out is not None
-                    and retry_drafter is not None
-                    and _has_valid_boundary_logits(entry, matched)
-                    and entry.token_ids[:matched] == match_tuple
-                ):
-                    from .block_draft.serve_loop import (
-                        _checked_ring_span,
-                        extract_ring_snapshot_from_entry,
-                    )
-
-                    packed = extract_ring_snapshot_from_entry(entry, matched)
-                    span = _checked_ring_span(packed, retry_drafter)
-                    if span is not None:
-                        window = retry_drafter.spec.context_window or matched
-                        if span[0] <= max(0, matched - window):
-                            retry_ring = packed
+                if matched == len(prompt_ids):
+                    retry_ring = _retry_ring(entry)
                 if retry_ring is None:
                     restore_target = min(matched, len(prompt_ids) - 1)
                 probe = getattr(entry, "recurrent_boundary_at_or_below", None)
@@ -15460,7 +15467,7 @@ def _maybe_generate_block_draft(
                     restored_ring = ring_store[near_ring_key]
                     ring_store.move_to_end(near_ring_key)
                 else:
-                    restored_ring = extract_ring_snapshot_from_entry(restored_entry, near_len)
+                    restored_ring = _near_prefix_ring(restored_entry, near_len)
             cache_source = near_source
             if near_is_ssd:
                 ssd_cache_hit = True
@@ -15825,6 +15832,10 @@ def _maybe_generate_block_draft(
     prompt_put_entry: Any | None = None
     prompt_boundary_logits = None
     keep_prompt_seed = retry_drafter is not None and capture_final_state and prompt_store_enabled
+    if retry_drafter is not None and consumed_one_copy_lease and not prompt_suffix_tokens:
+        # Rebanking the shorter prompt retires the answer lease. Reuse its
+        # interior checkpoints. prompt_lease_fields supplies the end anchor.
+        prompt_gdn_boundaries = [r for r in lease_back.boundaries if r[0] < restored_length]
     if keep_prompt_seed and restored_length == len(prompt_ids):
         prompt_boundary_logits = restored_logits
         if not want_prompt_prefill_hook:

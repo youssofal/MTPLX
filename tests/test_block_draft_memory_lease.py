@@ -1259,19 +1259,24 @@ def test_fix2_b2_drafter_cache_key_stable_across_late_q4_head_install(
     assert len(getattr(rt_exp, serve_loop._CACHE_ATTR)) == 1
 
 
+def _retry_drafter(window=256):
+    from mtplx.block_draft.runtime import StaticContextRing
+
+    return SimpleNamespace(
+        producer_identity="test", spec=SimpleNamespace(context_window=window, num_layers=1, num_kv_heads=1, head_dim=2),
+        new_ring=lambda **kw: StaticContextRing(
+            num_layers=1, num_kv_heads=1, head_dim=2, capacity=window, bounded=True, dtype=kw["dtype"],
+        ),
+    )
+
+
 @pytest.mark.parametrize("one_copy", [True, False])
 def test_short_block_draft_retry_uses_committed_prompt_not_reply(monkeypatch, one_copy):
-    from mtplx.block_draft.runtime import StaticContextRing
     from mtplx.server.openai import _generation_final_bank_values
     from mtplx.vision.splice import VisionSplice, vision_bank_key_ids
 
     monkeypatch.setenv("MTPLX_ONE_COPY", "1" if one_copy else "0")
-    drafter = SimpleNamespace(
-        producer_identity="test", spec=SimpleNamespace(context_window=256, num_layers=1, num_kv_heads=1, head_dim=2),
-        new_ring=lambda **kw: StaticContextRing(
-            num_layers=1, num_kv_heads=1, head_dim=2, capacity=256, bounded=True, dtype=kw["dtype"],
-        ),
-    )
+    drafter = _retry_drafter()
     monkeypatch.setattr(bd_pkg, "resolve_block_drafter_path", lambda _: "test")
     monkeypatch.setattr(bd_pkg, "load_or_cached_block_drafter", lambda *_: drafter)
     bank = SessionBank(max_entries=8, max_bytes=128 << 20, per_session_max_bytes=64 << 20)
@@ -1280,7 +1285,7 @@ def test_short_block_draft_retry_uses_committed_prompt_not_reply(monkeypatch, on
     server = SimpleNamespace(runtime=rt)
 
     def fake_turn(rt, ids, *, restored_cache, restored_length, restored_logits, restored_ring,
-                  on_prompt_prefilled, final_state_out, **kwargs):
+                  on_prompt_prefilled, final_state_out, gdn_boundary_sink=None, **kwargs):
         assert restored_length == expected
         seed = mx.full((1, 16), marker, dtype=mx.float32)
         if expected == len(ids):
@@ -1295,6 +1300,9 @@ def test_short_block_draft_retry_uses_committed_prompt_not_reply(monkeypatch, on
         cache = restored_cache or _make_qsa_hybrid_cache(len(ids), capacity=128)
         cache[0].kv.offset = len(ids)
         cache[0].pooled_len = len(ids) // 4
+        if image and not expected:
+            for pos in (17, 81):  # Before and after the image.
+                gen._capture_gdn_boundary(gdn_boundary_sink, pos, _make_qsa_hybrid_cache(pos, capacity=128))
         if on_prompt_prefilled:
             on_prompt_prefilled(cache, seed)
         if not expected:
@@ -1335,3 +1343,59 @@ def test_short_block_draft_retry_uses_committed_prompt_not_reply(monkeypatch, on
         entry = bank.put(runtime=rt, **values, session_id="colors", keep_live_ref=one_copy,
                          mtp_history_policy="cycle", hidden_variant="post_norm", snapshot_epoch=len(key) + 2)
         assert entry is not None
+        if image:
+            assert [p for p, *_ in entry.gdn_boundaries if p <= len(ids)] == [17, 81, 106]
+
+
+@pytest.mark.parametrize("producer", ["test", "other"])
+def test_block_draft_retry_reads_ssd_only_when_ram_cannot_resume(tmp_path, monkeypatch, producer):
+    from mtplx.cache_bank import SessionBankColdTier
+
+    monkeypatch.setenv("MTPLX_ONE_COPY", "1")
+    rt = _make_stub_runtime(one_copy=True)
+    prompt = list(range(544))
+    stored = prompt + [77] * 9
+    end = len(stored)
+    cache = _make_qsa_hybrid_cache(end, capacity=560)
+    seed = mx.ones((1, 16))
+    drafter = _retry_drafter(window=1024)
+    taps = mx.zeros((1, 1, end, 2), dtype=mx.float16)
+    packed = serve_loop.pack_block_draft_ring_snapshot(SimpleNamespace(
+        keys=[taps], values=[taps], start=0, end=end, window=1024,
+        _producer_identity=producer,
+    ))
+    cold = SessionBankColdTier(base_dir=tmp_path / "retry", mode="on")
+    try:
+        bank = SessionBank(max_bytes=128 << 20, per_session_max_bytes=64 << 20, cold_tier=cold)
+        entry = bank.put(
+            runtime=rt, token_ids=stored, cache=cache, logits=-seed, hidden=None,
+            hidden_variant="post_norm", keep_live_ref=True, session_id="retry",
+            mtp_history_policy="cycle", snapshot_epoch=end,
+            gdn_boundaries=[
+                (p, gen.snapshot_untrimmable_cache(_make_qsa_hybrid_cache(p, capacity=560)), None)
+                for p in (256, 512, len(prompt))
+            ],
+            boundary_logits=(len(prompt), seed),
+            boundary_aux_state={end: {serve_loop.BLOCK_DRAFT_RING_AUX_KEY: packed}},
+        )
+        assert bank.run_live_ref_spill(entry.token_ids, end)
+        # Without a usable ring, SSD can resume at 512 but RAM only at 256.
+        entry.gdn_boundaries = [r for r in entry.gdn_boundaries if r[0] != 512]
+        restored = {}
+        hit = gen._restore_block_draft_near_prefix(
+            rt, prompt, prompt, session_bank=bank, session_id="retry", base_hidden_variant="post_norm",
+            template_hash=None, policies_to_try=["cycle"], draft_head_identity=None, policy_fingerprint=None,
+            min_restore_tokens=0, vision_splice=None, inside_image=None, cache_factory=None,
+            entry_out=restored, retry_drafter=drafter,
+        )
+        assert hit is not None
+        if producer == drafter.producer_identity:
+            assert hit[0] is cache and hit[1] == len(prompt)
+            assert mx.array_equal(restored["logits"], seed).item()
+            assert cold.stats()["restore_hits"] == 0
+        else:
+            assert hit[1] == 512 and hit[3]
+            assert entry.cache_ref is cache and "logits" not in restored
+            assert cold.stats()["restore_hits"] == 1
+    finally:
+        cold.close()

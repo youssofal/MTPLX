@@ -4171,6 +4171,7 @@ class SessionBank:
         runtime: Any | None = None,
         require_mtp_history: bool | None = None,
         require_suffix_token: bool = False,
+        can_resume_without_suffix: Callable[[SessionBankEntry], bool] | None = None,
     ) -> list[tuple[SessionBankEntry, int]]:
         """Return entries whose divergence can be restored from a safe boundary.
 
@@ -4376,16 +4377,17 @@ class SessionBank:
             if _entry.has_recurrent:
                 _gap = int(_entry.prefix_len) - _cand
                 _probe = getattr(_entry, "recurrent_boundary_at_or_below", None)
-                _probe_cap = (
-                    min(_cand, len(tokens) - 1) if require_suffix_token else _cand
-                )
+                _probe_cap = _cand
+                if require_suffix_token and _cand == len(tokens):
+                    if can_resume_without_suffix is None or not can_resume_without_suffix(_entry):
+                        _probe_cap -= 1
                 _boundary = _probe(_probe_cap) if callable(_probe) else None
                 if _boundary is not None:
                     _boundary_checked = True
                     _achievable = int(_boundary[0])
                     _effective = _achievable
                     _boundary_snapshot = _boundary[1]
-                    if require_suffix_token and _achievable >= len(tokens):
+                    if _achievable > _probe_cap:
                         return False, _effective, _has_mtp, False
                     if _achievable == len(tokens) and not _has_valid_boundary_logits(
                         _entry, _achievable
@@ -4542,7 +4544,14 @@ class SessionBank:
             # same turn's own SSD twin hydrated each time). Strictly-better
             # cold rows and cold-only recovery (floor 0) are unchanged.
             ram_best_matched = max(ram_best_matched, floor + 1)
-        cold_match = self._cold_near_prefix_candidate(
+        # No SSD row can improve on a fully usable prompt, even if it
+        # contains a different answer and would not count as a duplicate.
+        full_retry = (
+            require_suffix_token
+            and can_resume_without_suffix is not None
+            and serve_compatible_best_matched == len(tokens)
+        )
+        cold_match = None if full_retry else self._cold_near_prefix_candidate(
             tokens,
             max_token_gap=gap_limit,
             min_matched_tokens=min_match,
