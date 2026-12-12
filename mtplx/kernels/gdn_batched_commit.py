@@ -35,6 +35,7 @@ _TG_Y = 4
 _TG_THREADS = _TG_X * _TG_Y  # 128 <= 512 (M1-M5 safe)
 _MAX_METAL_GRID_TGS = 65_535
 _MAX_N_PER_T = 16  # supports Dk up to 512
+COMMIT_KERNEL = "mtplx_gdn_batched_commit_select"
 
 _GDN_BATCHED_COMMIT_SOURCE = r"""
     const uint B = meta[0];
@@ -112,6 +113,9 @@ _GDN_BATCHED_COMMIT_SOURCE = r"""
 
     // Simdgroup-uniform fast skip for all-accepted slots (keep_b == S).
     if (has_ssm_post && keep_b >= S) {
+        // Only checked replay can put the verified state directly in
+        // ssm_out. Ordinary MLX execution always has a separate destination.
+        if (flags & 16u) return;
         auto p_state = ssm_post + state_off;
         for (int i = 0; i < N_PER_T; ++i) {
             const uint s_idx = (uint)(N_PER_T * (int)dk_lane + i);
@@ -199,7 +203,7 @@ def _compute_gdn_gates(
 @lru_cache(maxsize=None)
 def _commit_kernel():
     return mx.fast.metal_kernel(
-        name="mtplx_gdn_batched_commit",
+        name=COMMIT_KERNEL,
         input_names=[
             "k",
             "v",
