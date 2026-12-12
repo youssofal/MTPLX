@@ -462,6 +462,7 @@ class RoundContext:
     slot_input: RoundSlotInput | None = None
     peer_prefill_limit: Callable[[], int] | None = field(default=None, compare=False, repr=False)
     owner_work_pending: Callable[[], bool] | None = field(default=None, compare=False, repr=False)
+    solo_reserved_rows: int = 0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "compute_mode", parse_compute_mode(self.compute_mode))
@@ -1580,6 +1581,8 @@ class V3ContinuousScheduler:
         self._reserved_bytes = 0
         self.qwen4_capacity: Qwen4BatchCapacity | None = None
         self._serial_peer = False
+        self._serial_rows = 0
+        self._deferred_peak_bytes = 0
         self._draining: V3Slot | None = None
         self._last_prefill_slot_id: int | None = None
         self._last_decode_time_s = 0.0
@@ -1843,7 +1846,7 @@ class V3ContinuousScheduler:
         # Always wake any followers unblocked by a leader chunk right away
         if self._wake_prefix_followers():
             did_work = True
-        if self._postcommit:
+        if self._postcommit and not self._deferred_peak_bytes:
             if self._run_one_postcommit():
                 did_work = True
         if self._drain_pending_slot_releases():
@@ -2113,6 +2116,19 @@ class V3ContinuousScheduler:
             self._notify_terminals(terminals)
         return woke
 
+    def _qwen4_peak_locked(self, slots: list[V3Slot]) -> int:
+        return self.qwen4_capacity.peak(
+            slots, serial=self._serial_peer, serial_rows=self._serial_rows, draining=self._draining,
+        )
+
+    def _refresh_qwen4_reservation_locked(self) -> None:
+        peak = self._qwen4_peak_locked(list(self._active.values()))
+        # A serial request can take the owner between V3 rounds, even during
+        # a drain. Park until it returns if the next replacement cannot fit.
+        budget = self.qwen4_capacity.budget_bytes
+        self._deferred_peak_bytes = peak if self._serial_peer and peak > budget else 0
+        self._reserved_bytes = budget if self._deferred_peak_bytes else peak
+
     def _admit_waiting(self) -> bool:
         """Non-HOL bounded-scan admission across the waiting queue."""
         admitted_any = False
@@ -2120,15 +2136,16 @@ class V3ContinuousScheduler:
         now = self.clock()
 
         with self._lock:
-            if self._draining is not None:
-                return False
             capacity = self.qwen4_capacity
             if capacity is not None:
                 serial = bool(getattr(self.hooks, "suspended_solo", False))
-                if self._serial_peer != serial:
-                    self._serial_peer = serial
+                rows = getattr(self.hooks, "suspended_solo_rows", 0) if serial else 0
+                if self._serial_peer != serial or self._serial_rows != rows:
+                    self._serial_peer, self._serial_rows = serial, rows
                     self._release_epoch += 1
-                    self._reserved_bytes = capacity.peak(list(self._active.values()), serial=serial)
+                    self._refresh_qwen4_reservation_locked()
+            if self._draining is not None or self._deferred_peak_bytes:
+                return False
             while len(self._active) < self.config.max_lanes and self._waiting:
                 scanned = 0
                 admitted_this_pass = False
@@ -2288,7 +2305,7 @@ class V3ContinuousScheduler:
                     if capacity is not None:
                         slot.reserved_tokens = qwen4_capacity_rows(slot.prompt_len + slot.verify_width + 1)
                         alone_bytes = max(alone_bytes, capacity.peak([slot]))
-                        peak = capacity.peak([*self._active.values(), slot], serial=self._serial_peer)
+                        peak = self._qwen4_peak_locked([*self._active.values(), slot])
                         req_bytes = peak - self._reserved_bytes
                     rem_budget = self.remaining_budget_bytes()
                     if ceiling is not None:
@@ -2478,7 +2495,11 @@ class V3ContinuousScheduler:
     def _choose_next_action(self) -> str:
         """Choose between prefill chunk, decode microbatch, or postcommit (non-HOL)."""
         with self._lock:
+            if self._deferred_peak_bytes:
+                return "idle"
             if self._draining is not None:
+                if self._draining.phase == RequestPhase.POSTCOMMIT:
+                    return "postcommit"
                 return "prefill" if self._draining.phase == RequestPhase.PREFILLING else "decode"
             self._prefill = [s for s in self._prefill if not s.is_terminal]
             self._decode_ready = [s for s in self._decode_ready if not s.is_terminal]
@@ -2811,7 +2832,7 @@ class V3ContinuousScheduler:
         previous = [s.reserved_tokens for s in growing]
         for s in growing:
             s.reserved_tokens = qwen4_capacity_rows(s.total_context_tokens + s.verify_width)
-        peak = capacity.peak(slots, serial=self._serial_peer)
+        peak = self._qwen4_peak_locked(slots)
         if peak <= capacity.budget_bytes:
             self._reserved_bytes = peak
             for s in growing:
@@ -2827,6 +2848,7 @@ class V3ContinuousScheduler:
         owner.reserved_tokens = qwen4_capacity_rows(owner.prompt_len + owner.max_tokens + owner.verify_width)
         owner.reserved_bytes = capacity.fixed_bytes + capacity.bytes_per_row * owner.reserved_tokens
         owner.metadata["v3_capacity_drain"] = True
+        self._refresh_qwen4_reservation_locked()
         return [owner] if owner.phase == RequestPhase.DECODE_READY else []
 
     def _run_decode_round(self) -> bool:
@@ -3085,13 +3107,12 @@ class V3ContinuousScheduler:
     ) -> None:
         self._active.pop(slot.request_id, None)
         self._remove_from_phase_queues_locked(slot)
-        self._reserved_bytes = max(0, self._reserved_bytes - slot.reserved_bytes)
         if self._draining is slot:
             self._draining = None
-        if self.qwen4_capacity is not None and self._draining is None:
-            self._reserved_bytes = self.qwen4_capacity.peak(
-                list(self._active.values()), serial=self._serial_peer,
-            )
+        if self.qwen4_capacity is not None:
+            self._refresh_qwen4_reservation_locked()
+        else:
+            self._reserved_bytes = max(0, self._reserved_bytes - slot.reserved_bytes)
         slot.reserved_bytes = 0
         if slot.cow_view is not None:
             slot.cow_view.close()
@@ -3297,6 +3318,8 @@ class V3ContinuousScheduler:
                     self.qwen4_capacity.bytes_per_row if self.qwen4_capacity is not None else None
                 ),
                 "qwen4_draining_slot": self._draining.slot_id if self._draining is not None else None,
+                "qwen4_solo_reserved_rows": self._serial_rows,
+                "qwen4_deferred_peak_bytes": self._deferred_peak_bytes,
                 "remaining_budget_bytes": self.remaining_budget_bytes(),
                 "release_epoch": self._release_epoch,
                 "prefix_waiter": self.prefix_waiter.stats(),

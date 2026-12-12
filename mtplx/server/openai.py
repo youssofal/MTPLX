@@ -34587,6 +34587,10 @@ def _maybe_yield_serial_to_v3_step(
             set_tape_sink = None
 
     ran = 0
+    from mtplx.batching.v3_scheduler import current_round_context
+
+    # pump_step runs in a fresh Context. Preserve only the memory reservation.
+    _SERIAL_V3_YIELD_TLS.solo_rows = getattr(current_round_context(), "solo_reserved_rows", 0)
     _SERIAL_V3_YIELD_TLS.in_yield = True
     try:
         if set_live_sink is not None:
@@ -34622,6 +34626,7 @@ def _maybe_yield_serial_to_v3_step(
         if set_tape_sink is not None:
             set_tape_sink(route_tape_sink)
         _SERIAL_V3_YIELD_TLS.in_yield = False
+        _SERIAL_V3_YIELD_TLS.solo_rows = 0
     return ran
 
 
@@ -37379,6 +37384,10 @@ class _ServerV3SchedulerHooks:
     @property
     def suspended_solo(self) -> bool:
         return bool(getattr(_SERIAL_V3_YIELD_TLS, "in_yield", False))
+
+    @property
+    def suspended_solo_rows(self) -> int:
+        return getattr(_SERIAL_V3_YIELD_TLS, "solo_rows", 0)
 
     def prefill_chunk(
         self,
@@ -48447,6 +48456,10 @@ def _run_generation_steps(
             _gen_compute_mode = parse_compute_mode(
                 getattr(state, "compute_mode", ComputeMode.LOSSLESS)
             )
+            _adapter = getattr(state, "v3_scheduler", None)
+            _scheduler = getattr(_adapter, "scheduler", None)
+            _capacity = getattr(_scheduler, "qwen4_capacity", None)
+            _growth = admission_pricing.get("growth") or {}
             _gen_round_ctx = RoundContext(
                 slot_id=0,
                 generation=0,
@@ -48462,12 +48475,13 @@ def _run_generation_steps(
                 compute_mode=_gen_compute_mode,
                 kv_layout=_default_kv_layout_for_compute_mode(_gen_compute_mode),
                 cancel_event=cancel_event,
-                peer_prefill_limit=getattr(
-                    getattr(getattr(state, "v3_scheduler", None), "scheduler", None),
-                    "peer_prefill_limit", None,
-                ),
-                owner_work_pending=getattr(
-                    getattr(state, "v3_scheduler", None), "owner_work_pending", None,
+                peer_prefill_limit=getattr(_scheduler, "peer_prefill_limit", None),
+                owner_work_pending=getattr(_adapter, "owner_work_pending", None),
+                solo_reserved_rows=(
+                    _capacity.solo_rows(
+                        len(prompt_ids), response_max,
+                        int(_growth.get("lease_capacity_after_tokens") or _growth.get("lease_capacity_tokens") or 0),
+                    ) if _capacity is not None else 0
                 ),
             )
             _energy_start_source, _energy_start_j = detect_energy_telemetry()

@@ -64,6 +64,63 @@ def test_suspended_owner_holds_headroom_until_it_returns():
     assert waiting.tokens_generated == 8 and sched.remaining_budget_bytes() == 25_000
 
 
+def test_bounded_turns_overlap_on_a_small_budget_without_cutting_an_answer():
+    model = dict(model_type="qwen4_moe", num_hidden_layers=40, full_attention_interval=4,
+                 num_key_value_heads=2, head_dim=256, indexer_n_heads=4, indexer_head_dim=128)
+    cfg = V3SchedulerConfig(
+        max_lanes=8, total_kv_budget_bytes=28_000_000_000, kv_bytes_per_token=25_718,
+        fixed_slot_bytes=135_362_048, enable_cow_prefix=False, enable_prefix_coalescing=False,
+    )
+    hooks = DeterministicV3Hooks()
+    sched = V3ContinuousScheduler(config=cfg, hooks=hooks)
+    cap = sched.qwen4_capacity = Qwen4BatchCapacity.from_plan(cfg, model, 1_048_576)
+    hooks.suspended_solo = True
+    hooks.suspended_solo_rows = cap.solo_rows(2000, 4000)
+    slots = [sched.submit(V3RequestSpec(
+        request_id=str(i), prompt_ids=[i] * 128, max_tokens=128_000,
+    )) for i in range(8)]
+    for _ in range(10):
+        sched.step()
+    assert all(s.max_tokens == 128_000 and s.tokens_generated for s in slots)
+    assert hooks.decode_microbatches[-1]["batch_size"] == 8
+    for s in slots:
+        sched.cancel(s.request_id)
+    hooks.suspended_solo = False
+    oversized = sched.submit(V3RequestSpec(request_id="over", prompt_ids=[1], max_tokens=600_000))
+    sched.run_until_idle()
+    assert oversized.refusal.reason == "exceeds_total_budget" and oversized.admitted_s is None
+
+
+def test_draining_reservation_tracks_compact_peers_cancel_and_late_serial_owner():
+    cfg = V3SchedulerConfig(max_lanes=3, total_kv_budget_bytes=50_000, kv_bytes_per_token=1,
+                            enable_cow_prefix=False, enable_prefix_coalescing=False)
+    hooks = DeterministicV3Hooks(tokens_per_decode_step=4)
+    sched = V3ContinuousScheduler(config=cfg, hooks=hooks)
+    sched.qwen4_capacity = Qwen4BatchCapacity(1, 0, 50_000, 16_384)
+    slots = [sched.submit(V3RequestSpec(
+        request_id=str(i), prompt_ids=[i] * n, max_tokens=64, verify_width=4,
+    )) for i, n in enumerate((8185, 100, 100))]
+    for _ in range(50):
+        sched.step()
+        if sched._draining:
+            break
+    assert sched._draining is slots[0]
+    assert sched.snapshot()["reserved_bytes"] == 2 * 12_288 + 2 * 4096
+    sched.cancel("1")
+    assert sched.snapshot()["reserved_bytes"] == 2 * 12_288 + 4096
+    hooks.suspended_solo = True
+    hooks.suspended_solo_rows = 4096
+    sched.step()
+    assert sched.snapshot()["reserved_bytes"] == 2 * 12_288 + 2 * 4096
+    hooks.suspended_solo_rows = 32_768
+    assert not sched.step() and sched.remaining_budget_bytes() == 0
+    assert sched.snapshot()["qwen4_deferred_peak_bytes"] > 50_000
+    hooks.suspended_solo = False
+    sched.run_until_idle()
+    assert slots[0].tokens_generated == slots[2].tokens_generated == 64
+    assert sched.remaining_budget_bytes() == 50_000
+
+
 def test_live_join_pause_and_departure_use_admitted_rows_and_private_storage(monkeypatch):
     from types import SimpleNamespace
 

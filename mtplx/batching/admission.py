@@ -167,27 +167,41 @@ class Qwen4BatchCapacity:
             (dense_kv_bytes_per_token_from_config(model_config) or 0)
             + qsa_aux_bytes_per_token_from_config(model_config, has_mtp=True) + 12 * layers,
         )
-        rows = qwen4_capacity_rows(context + 16)
-        if context <= 0 or 2 * rows * rate + config.fixed_slot_bytes > config.total_kv_budget_bytes:
-            # No room to guarantee a full-width grow. Keep full reservations.
+        if context <= 0 or rate <= 0:
             return None
-        return cls(rate, config.fixed_slot_bytes, config.total_kv_budget_bytes, rows)
+        # Check the requested answer against the budget at admission. A large
+        # advertised window says nothing about a bounded coding turn's cost.
+        return cls(rate, config.fixed_slot_bytes, config.total_kv_budget_bytes,
+                   qwen4_capacity_rows(context + 16))
 
-    def peak(self, slots: list[Any], *, serial: bool = False) -> int:
-        """Price the larger of batch replacement and completing a single row.
+    def solo_rows(self, prompt: int, answer: int, held: int = 0) -> int:
+        """Cover the admitted answer, the solo bank's growth step and any larger lease."""
+        rows = qwen4_capacity_rows(prompt + answer + 16 + 16_384)
+        return max(held, min(rows, self.context_rows))
 
-        A merge/grow can hold both old and new rectangular arrays. Under
-        pressure the largest row can finish alone: all peers are retained
-        as compact private caches at a committed boundary. The owner may
-        also be servicing these rows between rounds of a suspended solo.
-        """
+    def peak(
+        self, slots: list[Any], *, serial: bool = False, serial_rows: int = 0,
+        draining: Any = None,
+    ) -> int:
+        """Price replacement and guaranteed completion at committed boundaries."""
         if not slots:
             return 0
         rows = [s.reserved_tokens for s in slots]
-        longest = max(rows)
-        batch = 2 * len(slots) * longest
-        full = max(qwen4_capacity_rows(s.prompt_len + s.max_tokens + s.verify_width) for s in slots)
-        drain = 2 * full + sum(rows) - longest
-        if serial:
-            return (2 * self.context_rows + batch) * self.bytes_per_row + (len(slots) + 1) * self.fixed_bytes
-        return max(batch, drain) * self.bytes_per_row + len(slots) * self.fixed_bytes
+        if draining is not None:
+            # Peers are compact. Only the owner (already reserved to its
+            # answer limit) can grow or be extracted for final publication.
+            live = sum(rows)
+            replacement = completion = live + draining.reserved_tokens
+        else:
+            longest = max(rows)
+            live = len(slots) * longest
+            replacement = 2 * live
+            full = max(qwen4_capacity_rows(s.prompt_len + s.max_tokens + s.verify_width) for s in slots)
+            completion = 2 * full + sum(rows) - longest
+        # Only one owner thread can replace a bank at a time. A new drain
+        # waits for the solo to return. Unknown callers keep the full fence.
+        if serial and not serial_rows:
+            replacement += 2 * self.context_rows
+        elif serial:
+            replacement = max(replacement + serial_rows, live + 2 * serial_rows)
+        return max(replacement, completion) * self.bytes_per_row + (len(slots) + int(serial)) * self.fixed_bytes
