@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections import Counter
 from concurrent.futures import Future
 from contextlib import nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 import hashlib
 import logging
@@ -208,6 +209,7 @@ class _BatchSlot:
         stop_tokens: frozenset[int],
         verify_rows: int,
         prompt_indexes: SessionPromptIndexes | None,
+        prompt_copy: PromptCopy | None = None,
     ) -> None:
         self.request = request
         self.prompt_ids = list(request.prompt_ids)
@@ -244,7 +246,7 @@ class _BatchSlot:
             if request.repetition_stop and request.constraint is None
             else None
         )
-        self.copy = PromptCopy(
+        self.copy = prompt_copy or PromptCopy(
             self.prompt_ids,
             session_id=request.session_id,
             verify_rows=verify_rows,
@@ -306,6 +308,20 @@ class _BatchSlot:
         self.dflash2_verify_native: int = 0
         self.dflash2_verify_total: int = 0
         self.dflash2_decline_counters: dict[str, int] = {}
+
+    def adopt_prompt(self, prompt) -> None:
+        self.cache = prompt.trunk_cache
+        self.prompt_eval_time_s = float(prompt.prompt_eval_time_s)
+        self.cached_tokens = int(prompt.cached_tokens)
+        self.suffix_tokens = int(prompt.suffix_tokens)
+        self.cache_hit = bool(prompt.cache_hit)
+        self.cache_source = str(prompt.cache_source or "none")
+        self.ssd_cache_hit = bool(prompt.ssd_cache_hit)
+        self.ssd_cached_tokens = int(prompt.ssd_cached_tokens)
+        self.ssd_restore_s = float(prompt.ssd_restore_s)
+        self.cache_restore_time_s = float(prompt.cache_restore_time_s)
+        self.cache_miss_reason = prompt.cache_miss_reason
+        self.restore_mode = str(prompt.restore_mode or "cold")
 
     @property
     def remaining(self) -> int:
@@ -867,19 +883,8 @@ def _prefill_slot(
                 slot.dflash_ctx = None
                 return
             raise
-        slot.cache = prompt.trunk_cache
+        slot.adopt_prompt(prompt)
         logits = prompt.logits
-        slot.prompt_eval_time_s = float(prompt.prompt_eval_time_s)
-        slot.cached_tokens = int(prompt.cached_tokens)
-        slot.suffix_tokens = int(prompt.suffix_tokens)
-        slot.cache_hit = bool(prompt.cache_hit)
-        slot.cache_source = str(prompt.cache_source or "none")
-        slot.ssd_cache_hit = bool(prompt.ssd_cache_hit)
-        slot.ssd_cached_tokens = int(prompt.ssd_cached_tokens)
-        slot.ssd_restore_s = float(prompt.ssd_restore_s)
-        slot.cache_restore_time_s = float(prompt.cache_restore_time_s)
-        slot.cache_miss_reason = prompt.cache_miss_reason
-        slot.restore_mode = str(prompt.restore_mode or "cold")
         hidden = prompt.hidden
     else:
         t0 = time.perf_counter()
@@ -3243,12 +3248,30 @@ class _ServiceJob:
     admitted_s: float | None = None
 
 
+# Set only around a service-owned solo run. A late arrival transfers the
+# live slot after a complete round, unwinding the solo lock and trace scopes.
+_SOLO_BATCH = ContextVar("inkling_solo_batch", default=None)
+
+
+class _JoinBatch(Exception):
+    def __init__(self, slot, peer):
+        self.slot, self.peer = slot, peer
+
+
+def _yield_inkling_owner(owner):
+    if owner is not None and owner.has_higher_priority_pending():
+        # The batch owns no lock or sinks. A solo runner has its own outer
+        # suspend/resume guard. Only admit one bounded job, never a decoder.
+        with owner.preemption_guard(lambda: None):
+            if not owner.yield_to_higher_priority(one_batch_prefix="postcommit.stream.final:"):
+                owner.yield_to_higher_priority(one_batch_prefix="inkling.vision")
+
+
 class InklingMTPBatchService:
     """Continuous-batching speculative decode service for Inkling 2 Mini.
 
-    - Lone requests (``B == 1``) execute on ``request.solo_runner`` (the
-      untouched single-user ``FastDecoder`` + ``round_program`` path) with zero
-      added overhead.
+    - Lone requests begin on ``request.solo_runner``. A block-drafter slot can
+      carry its existing state into a shared round when a peer arrives.
     - Concurrent requests (``B >= 2``) execute in shared-weight speculative
       batches with DSpark + intra-turn copy drafting and per-row ragged
       rollback, dynamically admitting new arrivals between rounds and retiring
@@ -3352,7 +3375,7 @@ class InklingMTPBatchService:
         with self._condition:
             if self._shutdown:
                 return []
-            if wait and self.batch_wait_s > 0 and len(self._pending) < limit:
+            if wait and self._pending and self.batch_wait_s > 0 and len(self._pending) < limit:
                 deadline = time.perf_counter() + self.batch_wait_s
                 while len(self._pending) < limit and not self._shutdown:
                     rem = deadline - time.perf_counter()
@@ -3426,6 +3449,18 @@ class InklingMTPBatchService:
             }
         )
 
+    def _late_peer(self, length):
+        if not self._pending or (self._pressure_abort_check and self._pressure_abort_check()):
+            return None
+        with self._condition:
+            pending = tuple(self._pending)
+        for peer in pending:
+            if not peer.future.done() and not peer.request.cancel_requested() and self._can_admit_concurrent(
+                [peer], existing_batch_size=1, existing_max_len=length,
+            ):
+                return peer
+        return None
+
     def _run_solo(self, job: _ServiceJob) -> None:
         with self._condition:
             self._solo_runs += 1
@@ -3436,7 +3471,28 @@ class InklingMTPBatchService:
             if job.request.cancel_requested():
                 raise self._cancel_exc(job.request)
             if job.request.solo_runner is not None:
-                result = dict(job.request.solo_runner())
+                token = _SOLO_BATCH.set((self, job.request, current_owner_scheduler()))
+                try:
+                    result = dict(job.request.solo_runner())
+                except _JoinBatch as join:
+                    # Release the solo generator's references before merging.
+                    join.__traceback__ = None
+                    promoted, peer = join.slot, join.peer
+                else:
+                    promoted = None
+                finally:
+                    _SOLO_BATCH.reset(token)
+                if promoted is not None:
+                    with self._condition:
+                        jobs = [job]
+                        if peer in self._pending:
+                            self._pending.remove(peer)
+                            peer.admitted_s = time.perf_counter()
+                            jobs.append(peer)
+                    promoted.isolate_errors = True
+                    promoted.reply_growth_check = self._decode_growth_check
+                    self._run_continuous(jobs, resumed=promoted)
+                    return
                 result["_inkling_mtp_batch_solo"] = True
                 if not job.future.done():
                     job.future.set_result(result)
@@ -3529,7 +3585,7 @@ class InklingMTPBatchService:
         threshold = int(limit * 0.97)
         return (active + int(est["total_peak_delta_bytes"])) <= threshold
 
-    def _run_continuous(self, initial_jobs: list[_ServiceJob]) -> None:
+    def _run_continuous(self, initial_jobs: list[_ServiceJob], *, resumed: _BatchSlot | None = None) -> None:
         owned_jobs: dict[int, _ServiceJob] = {id(job): job for job in initial_jobs}
         active_pairs: list[tuple[_ServiceJob, _BatchSlot]] = []
         batch_cache: list[Any] | None = None
@@ -3632,7 +3688,11 @@ class InklingMTPBatchService:
                         built.append((job, slot))
                 return built
 
-            active_pairs = build_slots(initial_jobs)
+            if resumed is not None:
+                active_pairs.append((initial_jobs[0], resumed))
+                resumed = None
+                initial_jobs = initial_jobs[1:]
+            active_pairs.extend(build_slots(initial_jobs))
             initial_jobs = []
             if not active_pairs:
                 return
@@ -3657,14 +3717,8 @@ class InklingMTPBatchService:
 
             owner = current_owner_scheduler()
             while active_pairs:
-                # The HTTP worker submits a departed slot's writer *after* its
-                # result is published. It must land before the next tool turn
-                # can enter. Between rounds the pump holds no server lock or
-                # per-request sinks to suspend. Never run a nested generation.
-                if owner is not None and owner.has_higher_priority_pending():
-                    with owner.preemption_guard(lambda: None):
-                        if not owner.yield_to_higher_priority(one_batch_prefix="postcommit.stream.final:"):
-                            owner.yield_to_higher_priority(one_batch_prefix="inkling.vision")
+                # A retired request's HTTP writer can arrive several rounds later.
+                _yield_inkling_owner(owner)
                 # Dynamically admit newly arriving requests up to decode_batch_max,
                 # pricing the padded batch merge delta before admitting each arrival.
                 room = self.decode_batch_max - len(active_pairs)

@@ -44431,6 +44431,11 @@ def _use_live_inkling_mtp_batch(
         SchedulerMode.MTP_COHORT_EXPERIMENTAL,
     }:
         return False, False
+    # Start a lone block-drafter request on its solo runner inside
+    # the service. A peer can then join at any later round, even after
+    # the initial concurrency window has closed.
+    if getattr(state.runtime, "dflash2", None) is not None and getattr(state, "inkling_streams", None) is None:
+        return True, True
     wait_s = (
         0.015
         if config.mode == SchedulerMode.SERIAL

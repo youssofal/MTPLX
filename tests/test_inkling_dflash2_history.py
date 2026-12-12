@@ -603,3 +603,59 @@ def test_vision_reply_checks_order_without_replaying_the_tower(monkeypatch):
     assert ids == [1, 92, 92, 2, 92, 3] and observed is splice and splice.cursor == 3
     pixels.reverse()
     assert openai._history_ids_for_postcommit(state, **args) == ([], None)
+
+
+@pytest.mark.parametrize("image_first", [False, True])
+def test_lone_decoder_adopts_late_peer_without_rereading_either_prompt(image_first, monkeypatch):
+    rt, bank = _tiny(), _bank()
+    state = SimpleNamespace(runtime=rt, args=SimpleNamespace(scheduler_mode="serial"))
+    service = batch.InklingMTPBatchService(state, batch_wait_s=0, auto_schedule=False)
+    state.inkling_mtp_batch_service = service
+    from mtplx.server import openai
+
+    monkeypatch.setattr(openai, "_dashboard_in_flight_count", lambda _: 1)
+    prompts = [[3, 92, 92] + list(range(86)), [6] + list(range(89))]
+    if not image_first:
+        prompts.reverse()
+    def image(i):
+        if 92 in prompts[i]:
+            return VisionSplice(92, mx.ones((2, 64)), image_digests=(7,), pad_counts=(2,))
+
+    seen, late, prefills = [[], []], [], []
+    restore = generation.restore_or_prefill_prompt_state
+    def counted(rt, ids, **kwargs):
+        prefills.append(tuple(ids))
+        return restore(rt, ids, **kwargs)
+
+    def request(i):
+        def emit(tokens):
+            seen[i].extend(tokens)
+            if i == 0 and len(seen[0]) >= 3 and not late:
+                late.append(service.submit(request(1)))
+
+        req = batch.InklingBatchRequest(str(i), tuple(prompts[i]), (18, 5)[i], SamplerConfig(temperature=0),
+                                        seed=13, token_callback=emit, stop_token_ids=frozenset(),
+                                        session_id=str(i), session_bank=bank, vision_splice=image(i))
+        def solo():
+            result = _generate(rt, prompts[i], bank, session=str(i), max_tokens=req.max_tokens,
+                               splice=req.vision_splice, token_callback=emit)
+            return {"tokens": result.tokens, "stats": result.stats.to_dict()}
+        req.solo_runner = solo
+        return req
+
+    with monkeypatch.context() as patch:
+        for module in (generation, batch):
+            patch.setattr(module, "restore_or_prefill_prompt_state", counted)
+        first = service.submit(request(0))
+        assert service.pump_once()
+        assert first.done() and late[0].done()
+    assert prefills == list(map(tuple, prompts))
+    for i, future in enumerate([first, *late]):
+        answer = future.result()
+        assert answer["stats"]["active_batch_size"] == 2
+        assert answer["stats"]["inkling_draft_sampling"]["verify_widths"][2] > 0
+        assert answer["stats"]["verify_total_rounds"] == answer["stats"]["verify_calls"]
+        solo = _generate(rt, prompts[i], splice=image(i), max_tokens=(18, 5)[i])
+        assert seen[i] == answer["tokens"] == solo.tokens
+        np.testing.assert_allclose(answer["_final_state"].final_logits, solo.final_state.final_logits, atol=2e-5)
+    assert openai._use_live_inkling_mtp_batch(state, effective_mode="mtp", kwargs={}) == (True, True)

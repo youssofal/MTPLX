@@ -3,6 +3,7 @@
 from collections import Counter
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+from copy import deepcopy
 import hashlib
 import os
 import secrets
@@ -62,6 +63,11 @@ from .batch_generation import (
     InklingBatchRequest,
     InklingBatchResult,
     InklingMTPBatchService,
+    _BatchSlot,
+    _JoinBatch,
+    _SOLO_BATCH,
+    _yield_inkling_owner,
+    batch_dflash2_enabled,
     generate_batch,
 )
 
@@ -1022,7 +1028,12 @@ def _stream_body(
         counts[token] += 1
         return token
 
+    solo = _SOLO_BATCH.get() if dflash2_eligible and batch_dflash2_enabled() else None
+    solo_times = []
+
     def stream(batch):
+        if solo is not None:
+            solo_times.extend([perf_counter()] * len(batch))
         if repetition is not None:
             repetition.stream(tokens)
         elif token_callback:
@@ -1250,6 +1261,45 @@ def _stream_body(
                 yield boundary
                 if abort_check and abort_check():
                     break
+                if solo is not None:
+                    service, request, owner = solo
+                    _yield_inkling_owner(owner)
+                    if request.cancel_requested():
+                        capture_final_state = False
+                        break
+                    peer = service._late_peer(len(prompt_ids) + len(tokens))
+                    if peer is not None:
+                        # The last emitted token is the pending anchor in both
+                        # decoders. Move all other state without replaying it.
+                        slot = _BatchSlot(request, stop_tokens=stop, verify_rows=copy_verify_rows,
+                                          prompt_indexes=None, prompt_copy=copy)
+                        slot.adopt_prompt(prompt)
+                        slot.prompt_commit = prompt_commit
+                        slot.prefill_chunk_size, slot.prefill_steps = _prefill_chunk_size(), prefill_steps
+                        slot.created_s, slot.decode_started_s = start, decode_start
+                        slot.tokens, slot.token_times, slot.counts = tokens, solo_times, counts
+                        slot.rng, slot.guard, slot.controls = rng, guard, controls
+                        slot.repetition = repetition
+                        if repetition is not None:
+                            repetition.callback = request.token_callback
+                        slot.dflash_ctx, slot.dflash_history = dflash_ctx, history
+                        slot.dflash_calib = deepcopy(dflash2.calib)
+                        if capture_final_state and isinstance(session_bank, DraftPromptBank):
+                            slot.reply_bank = session_bank
+                            slot.prompt_boundary_logits = prompt.logits
+                            slot.prompt_boundaries = tuple(prompt.gdn_boundaries or ())
+                        slot.rounds = slot.dflash2_rounds_run = rounds
+                        slot.drafted, slot.accepted, slot.rejects = drafted, accepted, rejects
+                        slot.draft_s, slot.verify_s, slot.verify_forward_s = draft_s, verify_s, verify_forward_s
+                        metrics, _, _ = _dflash2_stage_metrics_from_delta(
+                            {}, dflash2_draft_acc, {}, dflash2_verify_acc, fallback_rounds=rounds,
+                        )
+                        slot.dflash2_draft_native = slot.dflash_native_widths[1] = metrics["draft_native_rounds"]
+                        slot.dflash2_verify_native = slot.dflash_native_verify_widths[1] = metrics["verify_native_rounds"]
+                        slot.dflash2_draft_total = slot.dflash_widths[1] = metrics["draft_total_rounds"]
+                        slot.dflash2_verify_total = slot.dflash_verify_widths[1] = metrics["verify_total_rounds"]
+                        slot.dflash2_decline_counters = metrics["decline_counters"]
+                        raise _JoinBatch(slot, peer)
                 anchor = tokens[-1]
                 round_started = perf_counter()
                 remaining = max_tokens - len(tokens)
