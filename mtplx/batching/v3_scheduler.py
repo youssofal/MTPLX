@@ -2615,6 +2615,13 @@ class V3ContinuousScheduler:
             overdue = slot.prefill_deficit_tokens >= drr_threshold
             # 2. Request priority tier (higher priority = smaller sort key)
             prio = -int(slot.priority)
+            # The bank resolves a tool append on its first read. Until
+            # then the apparent remainder includes the entire conversation.
+            if (
+                self.qwen4_capacity is not None and slot.priority == RequestPriority.NORMAL
+                and not slot.prefill_chunks_run and slot.metadata.get("tool_append")
+            ):
+                prio = -int(RequestPriority.FOREGROUND)
             # 3. Prefix leader with waiting followers unblocks multiple requests at once
             waiters = (
                 self.prefix_waiter.follower_count(slot.prefix_key)

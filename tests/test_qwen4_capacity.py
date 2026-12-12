@@ -408,3 +408,16 @@ def test_repeated_solo_reads_repay_decode_then_allow_one_waiting_prompt(read_s):
         assert calls.count("cold") + calls.count("tool") <= 1
     assert tool.prompt_tokens_done == 64 and cold.prompt_tokens_done >= 512
     assert cold.prompt_tokens_done < cold.prompt_len
+
+
+def test_tool_append_gets_one_restore_opportunity_then_obeys_actual_remainder():
+    hooks = DeterministicV3Hooks()
+    cfg = V3SchedulerConfig(max_lanes=2, enable_cow_prefix=False, enable_prefix_coalescing=False,
+                            prefill_chunk_tokens=512, total_kv_budget_bytes=100_000, kv_bytes_per_token=1)
+    sched = V3ContinuousScheduler(config=cfg, hooks=hooks)
+    sched.qwen4_capacity = Qwen4BatchCapacity(1, 0, 100_000, 16_384)
+    cold = sched.submit(V3RequestSpec(request_id="cold", prompt_ids=[1] * 1024, max_tokens=8))
+    tool = sched.submit(V3RequestSpec(request_id="tool", prompt_ids=[2] * 8192, max_tokens=8,
+                                      metadata={"tool_append": True}))
+    assert sched.step() and tool.prompt_tokens_done == 512
+    assert sched.step() and cold.prompt_tokens_done == 512

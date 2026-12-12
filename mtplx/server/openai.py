@@ -47207,6 +47207,7 @@ def _run_v3_scheduler_generation_dispatched(
                 shared_prefix -= 1
         text_only_prefix = pad not in prompt_ids[:shared_prefix]
 
+    roles = request_observability.get("request_message_roles")
     spec = V3RequestSpec(
         request_id=req_id,
         prompt_ids=tuple(int(t) for t in prompt_ids),
@@ -47223,6 +47224,9 @@ def _run_v3_scheduler_generation_dispatched(
         shared_prefix_tokens=shared_prefix,
         cancel_event=cancel_event,
         metadata={
+            "tool_append": bool(
+                roles and roles[-1] == "tool" and request_observability.get("live_frontier_result_turn")
+            ),
             "token_callback": kwargs.get("token_callback"),
             "prefill_callback": kwargs.get("prefill_callback"),
             "generation_kwargs": dict(kwargs),
