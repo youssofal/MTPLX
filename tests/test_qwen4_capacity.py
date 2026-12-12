@@ -64,6 +64,52 @@ def test_suspended_owner_holds_headroom_until_it_returns():
     assert waiting.tokens_generated == 8 and sched.remaining_budget_bytes() == 25_000
 
 
+def test_live_join_pause_and_departure_use_admitted_rows_and_private_storage(monkeypatch):
+    from types import SimpleNamespace
+
+    import mlx.core as mx
+    import numpy as np
+    from mtplx.models.qwen4_exp import ArraysCache, QSACache
+    from mtplx.server.openai import _Qwen4BatchedExecutionDriver
+
+    def cache(rows):
+        c = QSACache()
+        c.kv.offset = rows
+        c.kv.keys = mx.arange(rows).reshape(1, 1, rows, 1)
+        c.kv.values = c.kv.keys + 1
+        c.raw_keys = c.kv.keys[:, 0]
+        c.pooled_len = rows // c.ratio
+        c.pooled = c.raw_keys[:, :c.pooled_len]
+        return c
+
+    driver = _Qwen4BatchedExecutionDriver(SimpleNamespace(), None, None)
+    monkeypatch.setattr(driver, "_has_mtp", lambda: True)
+    with mx.stream(mx.cpu):
+        for i, n in enumerate((256, 4093, 8192), 1):
+            driver._live_slots[i] = SimpleNamespace(reserved_tokens=4096 * i, verify_width=4)
+            state = ArraysCache(size=1)
+            state[0] = mx.arange(8)[None] + i
+            driver._slot_single_caches[i] = [cache(n), state]
+            driver._slot_single_mtp_caches[i] = [cache(n - 1)]
+            driver._sync_active_cohort(tuple(range(1, i + 1)))
+            target, recurrent = driver._active_cache
+            expected = (2048, 8192, 12288)[i - 1]
+            assert target.keys.shape[2] == target.raw_keys.shape[1] == target.pooled.shape[1] * 4 == expected
+            assert driver._active_mtp_cache[0].keys.shape[2] == (2048, 4096, 12288)[i - 1]
+        driver._sync_active_cohort((2,))
+        assert driver._active_cache[0].keys.shape[2] == 8192
+        paused, saved = driver._slot_single_caches[3]
+        assert paused.kv.keys.shape[2] == 8192 and saved[0][0, 0].item() == 3
+        for a, b in ((paused.kv.keys, target.keys), (saved[0], recurrent[0])):
+            assert not np.shares_memory(np.asarray(a), np.asarray(b))
+        driver._sync_active_cohort((1, 2, 3))
+        driver.release_slot(3)
+        driver.release_slot(2)
+        assert driver._active_cache[0].keys.shape[2] == 2048
+        assert driver._active_cache[0].keys[0, 0, 255, 0].item() == 255
+        assert driver._active_cache[1][0][0, 0].item() == 1
+
+
 @pytest.mark.parametrize("budget,cancel", [(25_000, False), (25_000, True), (50_000, False)])
 def test_grow_before_verify_or_pause_at_a_committed_boundary(budget, cancel):
     cfg = V3SchedulerConfig(

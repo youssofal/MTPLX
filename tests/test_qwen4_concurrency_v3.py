@@ -739,7 +739,7 @@ def test_gpu_session_bank_restore_commit_and_clear_cache_suppression(monkeypatch
     clear_calls = {"n": 0}
     monkeypatch.setattr(mx, "clear_cache", lambda: clear_calls.__setitem__("n", clear_calls["n"] + 1))
 
-    driver._live_slot_ids.add(999)
+    driver._live_slots[999] = object()
     try:
         suppressed = openai_mod._clear_mlx_cache_after_request(state, reason="after_request")
         assert suppressed["cleared"] is False
@@ -747,7 +747,7 @@ def test_gpu_session_bank_restore_commit_and_clear_cache_suppression(monkeypatch
         assert suppressed["live_decoding_count"] >= 1
         assert clear_calls["n"] == 0
     finally:
-        driver._live_slot_ids.discard(999)
+        driver._live_slots.pop(999)
 
     # Once all peer decoders finish (live_decoding_count == 0), clear_cache proceeds normally.
     assert driver.live_decoding_count == 0

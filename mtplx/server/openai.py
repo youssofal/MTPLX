@@ -35241,7 +35241,7 @@ class _Qwen4BatchedExecutionDriver:
         self.lm = lm
         self._materialize_module_constants(model)
         self._lock = threading.RLock()
-        self._live_slot_ids: set[int] = set()
+        self._live_slots: dict[int, Any] = {}
         self._slot_single_caches: dict[int, list[Any]] = {}
         self._slot_single_mtp_caches: dict[int, list[Any]] = {}
         self._slot_mtp_position_bases: dict[int, int] = {}
@@ -35261,7 +35261,7 @@ class _Qwen4BatchedExecutionDriver:
     @property
     def live_decoding_count(self) -> int:
         with self._lock:
-            return max(len(self._live_slot_ids), len(self._active_slot_ids))
+            return max(len(self._live_slots), len(self._active_slot_ids))
 
     @staticmethod
     def _materialize_module_constants(root: Any) -> None:
@@ -35470,7 +35470,6 @@ class _Qwen4BatchedExecutionDriver:
 
     def release_slot(self, slot_id: int) -> bool:
         """Idempotently drop a slot's KV/MTP cache and active tracking (e.g. cancel-after-prefill)."""
-        from mtplx.models.qwen4_exp import drop_qwen4_batch_slots
 
         sid = int(slot_id)
         removed = False
@@ -35482,26 +35481,11 @@ class _Qwen4BatchedExecutionDriver:
             self._slot_mtp_position_bases.pop(sid, None)
             if self._active_cache is not None and sid in self._active_slot_ids:
                 removed = True
-                keep_idx = [
-                    i for i, existing in enumerate(self._active_slot_ids) if existing != sid
-                ]
-                if keep_idx:
-                    self._active_cache = drop_qwen4_batch_slots(self._active_cache, keep_idx)
-                    if self._active_mtp_cache is not None:
-                        self._active_mtp_cache = drop_qwen4_batch_slots(
-                            self._active_mtp_cache, keep_idx
-                        )
-                    self._active_slot_ids = tuple(
-                        self._active_slot_ids[i] for i in keep_idx
-                    )
-                else:
-                    self._active_cache = None
-                    self._active_mtp_cache = None
-                    self._active_slot_ids = ()
-            if sid in self._live_slot_ids:
-                self._live_slot_ids.discard(sid)
+                self._retain_cohort(tuple(i for i in self._active_slot_ids if i != sid))
+            if sid in self._live_slots:
+                self._live_slots.pop(sid, None)
                 removed = True
-            if not self._live_slot_ids and not self._active_slot_ids:
+            if not self._live_slots and not self._active_slot_ids:
                 self.mtp_planner.release_cohort(self._cohort_epoch)
         return removed
 
@@ -35760,10 +35744,48 @@ class _Qwen4BatchedExecutionDriver:
         except Exception:
             pass
 
+    def _cohort_limits(self, ids: tuple[int, ...]) -> dict[str, int]:
+        # Look up live reservations only on membership changes. The scheduler
+        # can grow a slot between joins, including while a peer is suspended.
+        slots = [self._live_slots[i] for i in ids if i in self._live_slots]
+        return {
+            "reserved": max((getattr(s, "reserved_tokens", 0) for s in slots), default=0),
+            "verify_width": max((getattr(s, "verify_width", 1) for s in slots), default=1),
+        }
+
+    def _retain_cohort(self, ids: tuple[int, ...], *, park: bool = False) -> None:
+        """Detach paused rows and settle the replacement before crediting memory."""
+        from mtplx.models.qwen4_exp import drop_qwen4_batch_slots, extract_qwen4_slot_cache
+
+        old_ids = self._active_slot_ids
+        detached = []
+        if park:
+            for idx, sid in enumerate(old_ids):
+                if sid in ids or sid not in self._live_slots:
+                    continue
+                row = extract_qwen4_slot_cache(self._active_cache, idx)
+                self._slot_single_caches[sid] = row
+                detached.extend(row)
+                if self._active_mtp_cache is not None:
+                    draft = extract_qwen4_slot_cache(self._active_mtp_cache, idx)
+                    self._tag_mtp_position_base(draft, self._slot_mtp_position_bases.get(sid, 0))
+                    self._slot_single_mtp_caches[sid] = draft
+                    detached.extend(draft)
+        if ids:
+            keep = [old_ids.index(sid) for sid in ids]
+            limits = self._cohort_limits(ids)
+            self._active_cache = drop_qwen4_batch_slots(self._active_cache, keep, **limits)
+            if self._active_mtp_cache is not None:
+                self._active_mtp_cache = drop_qwen4_batch_slots(self._active_mtp_cache, keep, **limits)
+        else:
+            self._active_cache = self._active_mtp_cache = None
+        self._active_slot_ids = ids
+        # Lazy gathers alone keep the complete source batch alive.
+        self._materialize_cache_leaves(detached + (self._active_cache or []), self._active_mtp_cache)
+
     def _sync_active_cohort(self, req_ids: tuple[int, ...]) -> None:
         from mtplx.models.qwen4_exp import (
             append_qwen4_slot_caches,
-            drop_qwen4_batch_slots,
             extract_qwen4_slot_cache,
             merge_qwen4_caches,
         )
@@ -35776,9 +35798,10 @@ class _Qwen4BatchedExecutionDriver:
                 and all(sid in self._slot_single_mtp_caches for sid in req_ids)
             ):
                 mtp_caches = [self._slot_single_mtp_caches.pop(sid) for sid in req_ids]
-                self._active_mtp_cache = merge_qwen4_caches(mtp_caches)
+                self._active_mtp_cache = merge_qwen4_caches(mtp_caches, **self._cohort_limits(req_ids))
             return
 
+        limits = self._cohort_limits(req_ids)
         if not self._active_slot_ids and req_ids:
             self._cohort_epoch += 1
 
@@ -35788,34 +35811,15 @@ class _Qwen4BatchedExecutionDriver:
             req_set = set(req_ids)
             # Fast shrink: every requested slot is already in the active batch.
             if req_set.issubset(old_set):
-                for idx, sid in enumerate(old_ids):
-                    if sid not in req_set and sid in self._live_slot_ids:
-                        self._slot_single_caches[sid] = extract_qwen4_slot_cache(
-                            self._active_cache, idx
-                        )
-                        if self._active_mtp_cache is not None:
-                            extracted_mtp = extract_qwen4_slot_cache(
-                                self._active_mtp_cache, idx
-                            )
-                            self._tag_mtp_position_base(
-                                extracted_mtp,
-                                self._slot_mtp_position_bases.get(sid, 0),
-                            )
-                            self._slot_single_mtp_caches[sid] = extracted_mtp
-                keep = [old_ids.index(sid) for sid in req_ids]
-                self._active_cache = drop_qwen4_batch_slots(self._active_cache, keep)
-                if self._active_mtp_cache is not None:
-                    self._active_mtp_cache = drop_qwen4_batch_slots(
-                        self._active_mtp_cache, keep
-                    )
-                elif (
-                    self._has_mtp()
+                self._retain_cohort(req_ids, park=True)
+                if (
+                    self._active_mtp_cache is None
+                    and self._has_mtp()
                     and req_ids
                     and all(sid in self._slot_single_mtp_caches for sid in req_ids)
                 ):
                     mtp_caches = [self._slot_single_mtp_caches.pop(sid) for sid in req_ids]
-                    self._active_mtp_cache = merge_qwen4_caches(mtp_caches)
-                self._active_slot_ids = req_ids
+                    self._active_mtp_cache = merge_qwen4_caches(mtp_caches, **limits)
                 return
 
             # Fast append: new slots join the tail of the active cohort.
@@ -35827,7 +35831,7 @@ class _Qwen4BatchedExecutionDriver:
                 joining = req_ids[len(old_ids) :]
                 new_caches = [self._slot_single_caches.pop(sid) for sid in joining]
                 self._active_cache = append_qwen4_slot_caches(
-                    self._active_cache, new_caches
+                    self._active_cache, new_caches, **limits
                 )
                 if self._active_mtp_cache is not None:
                     if all(
@@ -35841,13 +35845,13 @@ class _Qwen4BatchedExecutionDriver:
                     ):
                         new_mtp = [self._slot_single_mtp_caches.pop(sid) for sid in joining]
                         self._active_mtp_cache = append_qwen4_slot_caches(
-                            self._active_mtp_cache, new_mtp
+                            self._active_mtp_cache, new_mtp, **limits
                         )
                     else:
                         # Preserve existing slots' private MTP caches so mixed AR ticks
                         # can keep them synchronized (or invalidate if unaligned).
                         for idx, old_sid in enumerate(old_ids):
-                            if old_sid in self._live_slot_ids:
+                            if old_sid in self._live_slots:
                                 extracted_mtp = extract_qwen4_slot_cache(
                                     self._active_mtp_cache, idx
                                 )
@@ -35867,27 +35871,11 @@ class _Qwen4BatchedExecutionDriver:
                 self._active_slot_ids = req_ids
                 return
 
-            # General reorder/rebuild: preserve all still-live slots before re-merging.
-            for idx, sid in enumerate(old_ids):
-                if sid in self._live_slot_ids:
-                    self._slot_single_caches[sid] = extract_qwen4_slot_cache(
-                        self._active_cache, idx
-                    )
-                    if self._active_mtp_cache is not None:
-                        extracted_mtp = extract_qwen4_slot_cache(
-                            self._active_mtp_cache, idx
-                        )
-                        self._tag_mtp_position_base(
-                            extracted_mtp,
-                            self._slot_mtp_position_bases.get(sid, 0),
-                        )
-                        self._slot_single_mtp_caches[sid] = extracted_mtp
-            self._active_cache = None
-            self._active_mtp_cache = None
-            self._active_slot_ids = ()
+            # Rebuild only after the old rectangular buffers can be released.
+            self._retain_cohort((), park=True)
 
         caches = [self._slot_single_caches.pop(sid) for sid in req_ids]
-        self._active_cache = merge_qwen4_caches(caches)
+        self._active_cache = merge_qwen4_caches(caches, **limits)
         for idx, sid in enumerate(req_ids):
             if sid in self._slot_single_mtp_caches and not self._mtp_cache_aligned_with_trunk(
                 caches[idx],
@@ -35897,7 +35885,7 @@ class _Qwen4BatchedExecutionDriver:
                 self._slot_single_mtp_caches.pop(sid, None)
         if self._has_mtp() and all(sid in self._slot_single_mtp_caches for sid in req_ids):
             mtp_caches = [self._slot_single_mtp_caches.pop(sid) for sid in req_ids]
-            self._active_mtp_cache = merge_qwen4_caches(mtp_caches)
+            self._active_mtp_cache = merge_qwen4_caches(mtp_caches, **limits)
         else:
             self._active_mtp_cache = None
         self._active_slot_ids = req_ids
@@ -35911,21 +35899,14 @@ class _Qwen4BatchedExecutionDriver:
         import mlx.core as mx
 
         leaves: list[Any] = [a for a in extra if a is not None]
-        for entry in cache:
-            if hasattr(entry, "kv"):
-                for arr in (entry.kv.keys, entry.kv.values, entry.raw_keys, entry.pooled):
-                    if arr is not None:
-                        leaves.append(arr)
-            elif hasattr(entry, "state"):
-                for arr in entry.state:
-                    if arr is not None:
-                        leaves.append(arr)
-        if mtp_cache is not None:
-            for entry in mtp_cache:
-                if hasattr(entry, "kv"):
-                    for arr in (entry.kv.keys, entry.kv.values, entry.raw_keys, entry.pooled):
-                        if arr is not None:
-                            leaves.append(arr)
+        for bank in (cache, mtp_cache):
+            for entry in bank or ():
+                if hasattr(entry, "kv") or getattr(entry, "is_batched_qsa", False):
+                    kv = getattr(entry, "kv", entry)
+                    arrays = (kv.keys, kv.values, entry.raw_keys, entry.pooled)
+                else:
+                    arrays = getattr(entry, "state", ())
+                leaves.extend(arr for arr in arrays if arr is not None)
         if leaves:
             mx.eval(*leaves)
 
@@ -36071,7 +36052,7 @@ class _Qwen4BatchedExecutionDriver:
         _win_tokens = int(slot_state.extra.get("_mtp_window_tokens") or 0)
         restored_exact_payload: tuple[Any, Any | None, list[Any], list[Any] | None] | None = None
         with self._lock:
-            self._live_slot_ids.add(sid)
+            self._live_slots[sid] = slot
             cache = self._slot_single_caches.get(sid)
             mtp_cache = self._slot_single_mtp_caches.get(sid) if self._has_mtp() else None
 
@@ -36632,35 +36613,12 @@ class _Qwen4BatchedExecutionDriver:
         from mtplx.attention_context import attention_phase
         from mtplx.batching.v3_scheduler import V3DecodeStepResult
         from mtplx.engine.contracts import StopReason
-        from mtplx.models.qwen4_exp import (
-            drop_qwen4_batch_slots,
-            extract_qwen4_slot_cache,
-        )
 
         sid = int(st.slot_id)
         single_cache = self._slot_single_caches.get(sid)
         if single_cache is None and self._active_cache is not None and sid in self._active_slot_ids:
-            pos = self._active_slot_ids.index(sid)
-            single_cache = extract_qwen4_slot_cache(self._active_cache, pos)
-            self._slot_single_caches[sid] = single_cache
-            if self._active_mtp_cache is not None:
-                extracted_mtp = extract_qwen4_slot_cache(self._active_mtp_cache, pos)
-                self._tag_mtp_position_base(
-                    extracted_mtp, self._slot_mtp_position_bases.get(sid, 0)
-                )
-                self._slot_single_mtp_caches[sid] = extracted_mtp
-            keep_idx = [i for i, existing in enumerate(self._active_slot_ids) if existing != sid]
-            if keep_idx:
-                self._active_cache = drop_qwen4_batch_slots(self._active_cache, keep_idx)
-                if self._active_mtp_cache is not None:
-                    self._active_mtp_cache = drop_qwen4_batch_slots(
-                        self._active_mtp_cache, keep_idx
-                    )
-                self._active_slot_ids = tuple(self._active_slot_ids[i] for i in keep_idx)
-            else:
-                self._active_cache = None
-                self._active_mtp_cache = None
-                self._active_slot_ids = ()
+            self._retain_cohort(tuple(i for i in self._active_slot_ids if i != sid), park=True)
+            single_cache = self._slot_single_caches[sid]
 
         prev_tok = int(st.extra["pending_token"])
         stop_ids = st.extra.get("stop_token_ids") or set()
@@ -37209,10 +37167,7 @@ class _Qwen4BatchedExecutionDriver:
         import mlx.core as mx
         from mtplx.attention_context import attention_phase
         from mtplx.engine.contracts import StopReason
-        from mtplx.models.qwen4_exp import (
-            drop_qwen4_batch_slots,
-            extract_qwen4_slot_cache,
-        )
+        from mtplx.models.qwen4_exp import extract_qwen4_slot_cache
 
         sid = int(slot_state.slot_id)
         with self._lock:
@@ -37224,22 +37179,7 @@ class _Qwen4BatchedExecutionDriver:
                     slot_cache = extract_qwen4_slot_cache(self._active_cache, pos)
                 if slot_mtp_cache is None and self._active_mtp_cache is not None:
                     slot_mtp_cache = extract_qwen4_slot_cache(self._active_mtp_cache, pos)
-                keep_idx = [
-                    i for i, existing in enumerate(self._active_slot_ids) if existing != sid
-                ]
-                if keep_idx:
-                    self._active_cache = drop_qwen4_batch_slots(self._active_cache, keep_idx)
-                    if self._active_mtp_cache is not None:
-                        self._active_mtp_cache = drop_qwen4_batch_slots(
-                            self._active_mtp_cache, keep_idx
-                        )
-                    self._active_slot_ids = tuple(
-                        self._active_slot_ids[i] for i in keep_idx
-                    )
-                else:
-                    self._active_cache = None
-                    self._active_mtp_cache = None
-                    self._active_slot_ids = ()
+                self._retain_cohort(tuple(i for i in self._active_slot_ids if i != sid))
 
             slot_ref = slot_state.extra.pop("slot_ref", None)
             vision = slot_state.extra.pop("vision", None)
@@ -37388,10 +37328,10 @@ class _Qwen4BatchedExecutionDriver:
                         )
                     except Exception:
                         pass
-            self._live_slot_ids.discard(sid)
+            self._live_slots.pop(sid, None)
             self._slot_mtp_position_bases.pop(sid, None)
             slot_state.extra.clear()
-            if not self._live_slot_ids and not self._active_slot_ids:
+            if not self._live_slots and not self._active_slot_ids:
                 self.mtp_planner.release_cohort(self._cohort_epoch)
 
 

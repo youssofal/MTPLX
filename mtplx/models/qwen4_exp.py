@@ -7105,91 +7105,63 @@ class BatchedQSACache:
         return True
 
     @classmethod
-    def from_single_caches(cls, caches: Sequence[QSACache]) -> "BatchedQSACache":
-        """Merge ``B`` single-sequence ``QSACache`` instances into one ragged batched cache."""
-
+    def from_single_caches(
+        cls, caches: Sequence[QSACache], *, existing: BatchedQSACache | None = None,
+        reserved: int = 0, verify_width: int = 1,
+    ) -> "BatchedQSACache":
+        """Merge live prefixes directly into one zero-padded destination per buffer."""
         if not caches:
             raise ValueError("from_single_caches requires at least one QSACache")
         ratio = int(caches[0].ratio)
-        batch = cls(len(caches), compress_ratio=ratio)
-        batch._bind_vision_rows([getattr(c, "_mtplx_vision_rope", None) for c in caches])
-        batch.offsets = [int(c.offset) for c in caches]
-        batch.pooled_lens = [min(int(c.pooled_len), int(c.offset) // ratio) for c in caches]
-        batch.indexer_budget = max(int(getattr(c, "indexer_budget", 0)) for c in caches)
-        max_off = max(batch.offsets)
-        max_nb = max(batch.pooled_lens)
+        previous = existing.batch_size if existing is not None else 0
+        batch = cls(previous + len(caches), compress_ratio=ratio)
+        vision = existing._vision_rows if existing is not None else None
+        if existing is not None:
+            batch.offsets[:previous] = existing.offsets
+            batch.pooled_lens[:previous] = existing.pooled_lens
+            batch.indexer_budget = existing.indexer_budget
+        batch._bind_vision_rows(
+            (vision or [None] * previous) + [getattr(c, "_mtplx_vision_rope", None) for c in caches]
+        )
+        batch.offsets[previous:] = [int(c.offset) for c in caches]
+        batch.pooled_lens[previous:] = [min(int(c.pooled_len), int(c.offset) // ratio) for c in caches]
+        batch.indexer_budget = max(
+            batch.indexer_budget, max(int(getattr(c, "indexer_budget", 0)) for c in caches)
+        )
+        cap = batch._batch_cap(reserved, verify_width)
 
-        # Merge KV tensors (0-indexed per slot, capacity aligned to step and ratio).
-        sample_kv = next((c for c in caches if c.kv.keys is not None), None)
-        if sample_kv is not None:
-            hkv = int(sample_kv.kv.keys.shape[1])
-            kd = int(sample_kv.kv.keys.shape[3])
-            vd = int(sample_kv.kv.values.shape[3])
-            k_dtype = sample_kv.kv.keys.dtype
-            v_dtype = sample_kv.kv.values.dtype
-            cap = batch._aligned_cap(max(max_off + 1, ratio), 0, batch.step)
-            if cap % ratio != 0:
-                cap = ((cap + ratio - 1) // ratio) * ratio
-            k_list, v_list = [], []
-            for c, off in zip(caches, batch.offsets):
-                if c.kv.keys is not None and off > 0:
-                    k_live = c.kv.keys[:, :, :off, :]
-                    v_live = c.kv.values[:, :, :off, :]
-                    if cap > off:
-                        k_live = mx.concatenate(
-                            [k_live, mx.zeros((1, hkv, cap - off, kd), dtype=k_dtype)], axis=2
-                        )
-                        v_live = mx.concatenate(
-                            [v_live, mx.zeros((1, hkv, cap - off, vd), dtype=v_dtype)], axis=2
-                        )
-                    k_list.append(k_live)
-                    v_list.append(v_live)
-                else:
-                    k_list.append(mx.zeros((1, hkv, cap, kd), dtype=k_dtype))
-                    v_list.append(mx.zeros((1, hkv, cap, vd), dtype=v_dtype))
-            batch.keys = mx.concatenate(k_list, axis=0)
-            batch.values = mx.concatenate(v_list, axis=0)
+        def merge(name, lengths, rows):
+            old = getattr(existing, name, None)
+            inputs = [getattr(c.kv if name in ("keys", "values") else c, name) for c in caches]
+            sample = old if old is not None else next((a for a in inputs if a is not None), None)
+            if sample is None:
+                return None
+            shape = (batch.batch_size, *sample.shape[1:-2], rows, sample.shape[-1])
+            out = mx.zeros(shape, dtype=sample.dtype)
+            if old is not None:
+                used = min(rows, old.shape[-2])
+                out[:previous, ..., :used, :] = old[..., :used, :]
+            for i, src in enumerate(inputs, previous):
+                live = lengths[i]
+                if src is not None and live:
+                    out[i:i + 1, ..., :live, :] = src[..., :live, :]
+            return out
 
-        # Merge raw indexer keys.
-        sample_raw = next((c for c in caches if c.raw_keys is not None), None)
-        if sample_raw is not None:
-            d_idx = int(sample_raw.raw_keys.shape[2])
-            r_dtype = sample_raw.raw_keys.dtype
-            r_cap = batch._aligned_cap(max(max_off + 1, ratio), 0, batch.step)
-            r_list = []
-            for c, off in zip(caches, batch.offsets):
-                if c.raw_keys is not None and off > 0:
-                    r_live = c.raw_keys[:, :off, :]
-                    if r_cap > off:
-                        r_live = mx.concatenate(
-                            [r_live, mx.zeros((1, r_cap - off, d_idx), dtype=r_dtype)], axis=1
-                        )
-                    r_list.append(r_live)
-                else:
-                    r_list.append(mx.zeros((1, r_cap, d_idx), dtype=r_dtype))
-            batch.raw_keys = mx.concatenate(r_list, axis=0)
-
-        # Merge pooled indexer blocks.
-        sample_pool = next((c for c in caches if c.pooled is not None), None)
-        if sample_pool is not None and max_nb > 0:
-            d_idx = int(sample_pool.pooled.shape[2])
-            p_dtype = sample_pool.pooled.dtype
-            b_step = max(64, batch.step // ratio)
-            p_cap = ((max_nb + b_step - 1) // b_step) * b_step
-            p_list = []
-            for c, nb in zip(caches, batch.pooled_lens):
-                if c.pooled is not None and nb > 0:
-                    p_live = c.pooled[:, :nb, :]
-                    if p_cap > nb:
-                        p_live = mx.concatenate(
-                            [p_live, mx.zeros((1, p_cap - nb, d_idx), dtype=p_dtype)], axis=1
-                        )
-                    p_list.append(p_live)
-                else:
-                    p_list.append(mx.zeros((1, p_cap, d_idx), dtype=p_dtype))
-            batch.pooled = mx.concatenate(p_list, axis=0)
-
+        batch.keys = merge("keys", batch.offsets, cap)
+        batch.values = merge("values", batch.offsets, cap)
+        batch.raw_keys = merge("raw_keys", batch.offsets, cap)
+        batch.pooled = merge("pooled", batch.pooled_lens, cap // ratio)
         return batch
+
+    def _batch_cap(self, reserved: int, verify_width: int) -> int:
+        from mtplx.batching.admission import qwen4_batch_rows
+
+        if reserved:
+            # The longest row and widest verifier can belong to different slots.
+            needed = min(reserved, self.max_offset + verify_width)
+            return max(self.max_offset, qwen4_batch_rows(needed, reserved))
+        cap = self._aligned_cap(max(self.max_offset + 1, self.ratio), 0, self.step)
+        return ((cap + self.ratio - 1) // self.ratio) * self.ratio
 
     def extract_slot(self, slot_idx: int) -> QSACache:
         """Extract slot ``slot_idx`` back into a standalone single-sequence ``QSACache``."""
@@ -7202,21 +7174,24 @@ class BatchedQSACache:
             out._mtplx_vision_rope = self._vision_rows[idx]
         off = self.offsets[idx]
         nb = min(self.pooled_lens[idx], off // self.ratio)
+        # Even contiguous slices may keep the complete cohort alive.
+        row = mx.array([idx], dtype=mx.int32)
         if self.keys is not None and off > 0:
-            out.kv.keys = mx.contiguous(self.keys[idx : idx + 1, :, :off, :])
-            out.kv.values = mx.contiguous(self.values[idx : idx + 1, :, :off, :])
+            out.kv.keys = mx.take(self.keys[:, :, :off], row, axis=0)
+            out.kv.values = mx.take(self.values[:, :, :off], row, axis=0)
             out.kv.offset = off
         if self.raw_keys is not None and off > 0:
-            # A contiguous one-row view can still pin the entire old cohort.
-            out.raw_keys = mx.take(self.raw_keys[:, :off, :], mx.array([idx]), axis=0)
+            out.raw_keys = mx.take(self.raw_keys[:, :off, :], row, axis=0)
         if self.pooled is not None and nb > 0:
-            out.pooled = mx.take(self.pooled[:, :nb, :], mx.array([idx]), axis=0)
+            out.pooled = mx.take(self.pooled[:, :nb, :], row, axis=0)
             out.pooled_len = nb
             out.pooled_f32_t = None
         out.indexer_budget = self.indexer_budget
         return out
 
-    def drop_slots(self, keep_indices: Sequence[int]) -> "BatchedQSACache":
+    def drop_slots(
+        self, keep_indices: Sequence[int], *, reserved: int = 0, verify_width: int = 1,
+    ) -> "BatchedQSACache":
         """Compact this cache to retain only ``keep_indices``."""
 
         keep = [int(i) for i in keep_indices]
@@ -7233,7 +7208,8 @@ class BatchedQSACache:
         # credits its reservation back to a waiting request.
         from mtplx.batching.admission import qwen4_capacity_rows
 
-        cap = qwen4_capacity_rows(max(out.offsets) + 1)
+        cap = (out._batch_cap(reserved, verify_width) if reserved
+               else qwen4_capacity_rows(out.max_offset + 1))
         if self.keys is not None:
             out.keys = mx.take(self.keys[:, :, :cap], idx_arr, axis=0)
             out.values = mx.take(self.values[:, :, :cap], idx_arr, axis=0)
@@ -7243,13 +7219,12 @@ class BatchedQSACache:
             out.pooled = mx.take(self.pooled[:, :cap // self.ratio], idx_arr, axis=0)
         return out
 
-    def append_single_caches(self, new_caches: Sequence[QSACache]) -> "BatchedQSACache":
+    def append_single_caches(self, new_caches: Sequence[QSACache], **limits: int) -> "BatchedQSACache":
         """Join newly prefilled single-sequence ``QSACache`` slots into this batched cache."""
 
         if not new_caches:
             return self
-        existing = [self.extract_slot(i) for i in range(self.batch_size)]
-        return BatchedQSACache.from_single_caches([*existing, *new_caches])
+        return BatchedQSACache.from_single_caches(new_caches, existing=self, **limits)
 
     @property
     def nbytes(self) -> int:
@@ -7278,12 +7253,7 @@ def _merge_arrays_caches(caches: Sequence[ArraysCache]) -> ArraysCache:
 
 
 def _extract_arrays_cache_slot(cache: ArraysCache, slot_idx: int) -> ArraysCache:
-    size = len(cache.state)
-    out = ArraysCache(size=size)
-    for s in range(size):
-        arr = cache[s]
-        out[s] = None if arr is None else mx.contiguous(arr[slot_idx : slot_idx + 1])
-    return out
+    return _drop_arrays_cache_slots(cache, [slot_idx])
 
 
 def _drop_arrays_cache_slots(cache: ArraysCache, keep_indices: Sequence[int]) -> ArraysCache:
@@ -7296,7 +7266,7 @@ def _drop_arrays_cache_slots(cache: ArraysCache, keep_indices: Sequence[int]) ->
     return out
 
 
-def merge_qwen4_caches(caches_per_slot: Sequence[list[Any]]) -> list[Any]:
+def merge_qwen4_caches(caches_per_slot: Sequence[list[Any]], **limits: int) -> list[Any]:
     """Merge ``B`` per-slot Qwen4 model/MTP cache lists into one batched cache list."""
 
     if not caches_per_slot:
@@ -7307,7 +7277,7 @@ def merge_qwen4_caches(caches_per_slot: Sequence[list[Any]]) -> list[Any]:
         layer_entries = [slot_cache[layer_idx] for slot_cache in caches_per_slot]
         first = layer_entries[0]
         if isinstance(first, QSACache):
-            merged.append(BatchedQSACache.from_single_caches(layer_entries))
+            merged.append(BatchedQSACache.from_single_caches(layer_entries, **limits))
         elif isinstance(first, ArraysCache):
             merged.append(_merge_arrays_caches(layer_entries))
         elif first is None:
@@ -7333,13 +7303,13 @@ def extract_qwen4_slot_cache(batched_cache: list[Any], slot_idx: int) -> list[An
     return out
 
 
-def drop_qwen4_batch_slots(batched_cache: list[Any], keep_indices: Sequence[int]) -> list[Any]:
+def drop_qwen4_batch_slots(batched_cache: list[Any], keep_indices: Sequence[int], **limits: int) -> list[Any]:
     """Drop finished slots from a batched Qwen4 cache, keeping ``keep_indices``."""
 
     out: list[Any] = []
     for entry in batched_cache:
         if isinstance(entry, BatchedQSACache):
-            out.append(entry.drop_slots(keep_indices))
+            out.append(entry.drop_slots(keep_indices, **limits))
         elif isinstance(entry, ArraysCache):
             out.append(_drop_arrays_cache_slots(entry, keep_indices))
         elif entry is None:
@@ -7350,7 +7320,7 @@ def drop_qwen4_batch_slots(batched_cache: list[Any], keep_indices: Sequence[int]
 
 
 def append_qwen4_slot_caches(
-    batched_cache: list[Any], new_slot_caches: Sequence[list[Any]]
+    batched_cache: list[Any], new_slot_caches: Sequence[list[Any]], **limits: int,
 ) -> list[Any]:
     """Join newly prefilled ``B=1`` slot caches into an active batched Qwen4 cache."""
 
@@ -7360,7 +7330,7 @@ def append_qwen4_slot_caches(
     for layer_idx, entry in enumerate(batched_cache):
         new_entries = [slot_cache[layer_idx] for slot_cache in new_slot_caches]
         if isinstance(entry, BatchedQSACache):
-            out.append(entry.append_single_caches(new_entries))
+            out.append(entry.append_single_caches(new_entries, **limits))
         elif isinstance(entry, ArraysCache):
             out.append(_merge_arrays_caches([entry, *new_entries]))
         elif entry is None:
