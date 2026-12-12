@@ -2682,6 +2682,14 @@ class V3ContinuousScheduler:
             if has_live_decoders and int(self.config.active_decode_prefill_chunk_tokens) > 0:
                 cb_chunk = min(cb_chunk, int(self.config.active_decode_prefill_chunk_tokens))
             token_budget = min(remaining, max(1, cb_chunk))
+            # Halve both parts of a contested long read. Short tool appends
+            # still get a full first chunk to restore their cached prefix.
+            half_read = (
+                self.qwen4_capacity is not None and has_live_decoders and not self._serial_peer
+                and slot.prompt_tokens_done > 0 and token_budget == 512
+            )
+            if half_read:
+                token_budget //= 2
             # If this slot is a prefix leader and hasn't reached the shared prefix
             # boundary yet, align the chunk cleanly onto shared_prefix_tokens so
             # coalesced followers wake up immediately!
@@ -2784,6 +2792,8 @@ class V3ContinuousScheduler:
         with self._lock:
             if self._decode_ready:
                 self._decode_due_s = self._decode_budget_s(ended - started)
+                if half_read:
+                    self._decode_due_s = min(self._decode_due_s, self.config.max_decode_pause_s / 2)
             consumed = max(0, int(res.tokens_consumed))
             slot.prompt_tokens_done = min(slot.prompt_len, slot.prompt_tokens_done + consumed)
             slot.prefill_chunks_run += 1
