@@ -903,17 +903,25 @@ class ModelWorkScheduler:
                 except ValueError:
                     pass
 
-    def yield_to_higher_priority(self) -> int:
+    def yield_to_higher_priority(
+        self, *, one_batch_prefix: str | None = None, minimum_priority: int | None = None,
+    ) -> int:
         """Cooperatively execute higher-priority queued foreground items now.
 
         Safe to call ONLY on the owner thread at a clean chunk boundary where all
         MLX arrays for the current request's chunk have been evaluated. Returns
-        the number of higher-priority items executed.
+        the number of higher-priority items executed. A guarded decode boundary
+        may admit just one named class, leaving all other work queued.
         """
         if not self.is_owner_thread() or not self.has_higher_priority_pending():
             return 0
         saved_priority = self._active_priority
         if saved_priority is None:
+            return 0
+        threshold = saved_priority
+        if minimum_priority is not None:
+            threshold = max(threshold, minimum_priority - 1)
+        if one_batch_prefix is not None and not self._preemption_guards:
             return 0
 
         # Pop the first non-cancelled higher-priority item BEFORE suspending any
@@ -921,7 +929,12 @@ class ModelWorkScheduler:
         first_item: _WorkItem | None = None
         while True:
             with self._condition:
-                candidate = self._pop_higher_priority_foreground_locked(saved_priority)
+                if one_batch_prefix is not None and (
+                    not self._foreground
+                    or not (self._foreground[0].batch_key or "").startswith(one_batch_prefix)
+                ):
+                    return 0
+                candidate = self._pop_higher_priority_foreground_locked(threshold)
             if candidate is None:
                 return 0
             if candidate.future.set_running_or_notify_cancel():
@@ -966,10 +979,12 @@ class ModelWorkScheduler:
                 ran += 1
                 del next_item
                 next_item = None
+                if one_batch_prefix is not None:
+                    break
                 while True:
                     with self._condition:
                         candidate = self._pop_higher_priority_foreground_locked(
-                            saved_priority
+                            threshold
                         )
                     if candidate is None:
                         break

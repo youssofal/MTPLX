@@ -524,3 +524,47 @@ def test_server_dispatch_wires_x_mtplx_priority_header_and_preemption_guard():
     finally:
         high_queued.set()
         scheduler.shutdown(wait=True, cancel_futures=True)
+
+
+def test_serial_boundaries_run_one_ready_commit_even_after_v3_drains():
+    scheduler = _scheduler("test-v3-final")
+    state = SimpleNamespace(
+        model_scheduler=scheduler, lock=threading.Lock(),
+        v3_scheduler=SimpleNamespace(scheduler=SimpleNamespace(has_pending_work=lambda: False)),
+    )
+    events = []
+    jobs = []
+
+    def commit(name):
+        assert state.lock.acquire(blocking=False)
+        try:
+            events.append(name)
+            if name == "failed":
+                raise RuntimeError(name)
+        finally:
+            state.lock.release()
+
+    def owner():
+        with state.lock, oa._owner_preemption_guard(state):
+            for name in ("cancelled", "failed", "second"):
+                jobs.append(oa._submit_foreground_model_work(
+                    state, commit, name, batch_key="postcommit.stream.final:" + name,
+                    priority=oa._V3_FINAL_COMMIT_PRIORITY,
+                ))
+            assert jobs[0].cancel()
+            jobs.append(scheduler.submit_foreground(commit, "generation", batch_key="chat.stream", priority=1))
+            oa._maybe_yield_serial_to_v3_step(state)
+            assert state.lock.locked() and events == ["failed"]
+            oa._maybe_yield_serial_to_v3_step(state)
+            oa._maybe_yield_serial_to_v3_step(state)
+            assert state.lock.locked() and events == ["failed", "second"]
+            events.append("serial-done")
+
+    try:
+        scheduler.submit_foreground(owner).result(timeout=3)
+        with pytest.raises(RuntimeError, match="failed"):
+            jobs[1].result(timeout=3)
+        jobs[-1].result(timeout=3)
+        assert events == ["failed", "second", "serial-done", "generation"]
+    finally:
+        scheduler.shutdown(wait=True, cancel_futures=True)

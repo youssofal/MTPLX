@@ -34457,6 +34457,9 @@ def _serial_v3_yield_steps_per_round() -> int:
 
 _SERIAL_V3_YIELD_TLS = threading.local()
 _MISSING_ATTR = object()
+# Above request priorities (-1..1). Only a completed V3 stream with
+# ready-to-bank state can take this short owner turn, never a generation.
+_V3_FINAL_COMMIT_PRIORITY = 2
 
 
 def _v3_adapter_is_stepwise(state: Any, adapter: Any) -> bool:
@@ -34498,6 +34501,15 @@ def _maybe_yield_serial_to_v3_step(
         getattr(_SERIAL_V3_YIELD_TLS, "in_v3_hook", 0) or 0
     ) > 0:
         return 0
+    # The final V3 slot can already be gone here. Its writer still needs
+    # the owner to publish the frontier before the next tool result arrives.
+    owner_sched = getattr(state, "model_scheduler", None)
+    higher_pending = getattr(owner_sched, "has_higher_priority_pending", None)
+    if higher_pending is not None and higher_pending():
+        owner_sched.yield_to_higher_priority(
+            one_batch_prefix="postcommit.stream.final:",
+            minimum_priority=_V3_FINAL_COMMIT_PRIORITY,
+        )
     scheduler = getattr(adapter, "scheduler", None)
     if scheduler is None:
         return 0
@@ -34521,7 +34533,6 @@ def _maybe_yield_serial_to_v3_step(
     budget = _serial_v3_yield_steps_per_round() if max_steps is None else max(0, int(max_steps))
     if budget <= 0:
         return 0
-    owner_sched = getattr(state, "model_scheduler", None)
     is_owner = getattr(owner_sched, "is_owner_thread", None)
     if callable(is_owner) and not is_owner():
         return 0
@@ -59804,6 +59815,11 @@ def create_app(state: ServerState) -> FastAPI:
                                             batch_key=(
                                                 f"postcommit.stream.final:"
                                                 f"{session_id or 'stateless'}"
+                                            ),
+                                            priority=(
+                                                _V3_FINAL_COMMIT_PRIORITY
+                                                if generated["stats"].get("scheduler_lane") == "v3_continuous_batch"
+                                                else 0
                                             ),
                                         ).result()
                                         if not postcommit.get("stored"):
