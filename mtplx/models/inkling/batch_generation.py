@@ -3403,19 +3403,35 @@ class InklingMTPBatchService:
             return req.cancel_error(req)
         return RuntimeError(f"request {req.request_id} cancelled")
 
+    def _can_skip_gather(self, req: InklingBatchRequest) -> bool:
+        # Keep explicit waits and the gather window for runners that cannot
+        # promote. Peers arriving during the first read can join at its end.
+        args = getattr(self.state, "args", None)
+        return (
+            req.solo_runner is not None
+            and not getattr(args, "batch_wait_ms", None)
+            and getattr(args, "verify_strategy", None) != "target_prefix"
+            and getattr(self.state.runtime, "dflash2", None) is not None
+            and batch_dflash2_enabled()
+            and req.draft_sampler is None
+            and req.constraint is None
+            and not (req.sampler.presence_penalty or req.sampler.frequency_penalty)
+            and client_controls(req.sampler) in ((), ("min_p",))
+        )
+
     def _pop_pending(self, limit: int, *, wait: bool) -> list[_ServiceJob]:
         cancelled: list[_ServiceJob] = []
         selected: list[_ServiceJob] = []
         with self._condition:
             if self._shutdown:
                 return []
-            if wait and self._pending and self.batch_wait_s > 0 and len(self._pending) < limit:
-                deadline = time.perf_counter() + self.batch_wait_s
-                while len(self._pending) < limit and not self._shutdown:
-                    rem = deadline - time.perf_counter()
-                    if rem <= 0:
-                        break
-                    self._condition.wait(timeout=min(rem, 0.002))
+            if (
+                wait and self.batch_wait_s and 0 < len(self._pending) < limit
+                and not self._can_skip_gather(self._pending[0].request)
+            ):
+                self._condition.wait_for(
+                    lambda: len(self._pending) >= limit or self._shutdown, timeout=self.batch_wait_s
+                )
             keep: list[_ServiceJob] = []
             for job in self._pending:
                 if job.request.cancel_requested() or job.future.cancelled():
