@@ -14,6 +14,7 @@ from collections import Counter
 from concurrent.futures import Future
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+import hashlib
 import logging
 import os
 from threading import Condition, Event
@@ -39,6 +40,7 @@ from mtplx.generation import (
     restore_or_prefill_prompt_state,
 )
 from mtplx.one_copy import one_copy_store
+from mtplx.token_ids import token_id_bytes
 from mtplx.sampling import (
     NonFiniteLogitsError,
     SamplerConfig,
@@ -516,6 +518,7 @@ class _BatchSlot:
             overall_pct = round(op, 4) if op is not None else None
             dflash2_batch_stage = {
                 "executed_speculation_mode": "block-drafter",
+                "inkling_target_draw": "dflash2_tree_verify",
                 "total_rounds": vt,
                 "native_rounds": min(dn, vn) if (dt > 0 and vt > 0) else 0,
                 "native_round_pct": overall_pct,
@@ -590,6 +593,10 @@ class _BatchSlot:
             cache_miss_reason=self.cache_miss_reason,
             session_restore_mode=self.restore_mode,
             session_prompt_prefix_bank_commit=dict(self.prompt_commit),
+            inkling_output_ids_sha256=(
+                hashlib.sha256(token_id_bytes(self.tokens)).hexdigest()
+                if os.environ.get("MTPLX_INKLING_RECEIPT_TOKEN_HASH") == "1" else None
+            ),
             constraint_active=self.request.constraint is not None,
             constraint_completed=getattr(self.request.constraint, "completed", None),
             constraint_masked_steps=getattr(self.request.constraint, "masked_steps", 0),

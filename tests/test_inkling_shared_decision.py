@@ -73,10 +73,13 @@ def test_live_native_sampler_with_staggered_drain(monkeypatch):
         )
         for i in range(3)
     ]
+    monkeypatch.setenv("MTPLX_INKLING_RECEIPT_TOKEN_HASH", "1")
     monkeypatch.setenv(GPU_VERIFY_ENV, "off")
     ref = batch.generate_batch(rt, reqs)
     monkeypatch.setenv(GPU_VERIFY_ENV, "force")
     actual = batch.generate_batch(rt, reqs)
     for result, prior in zip(actual, ref, strict=True):
         assert result.tokens == prior.tokens
+        assert result.stats.inkling_output_ids_sha256
+        assert result.stats.inkling_output_ids_sha256 == prior.stats.inkling_output_ids_sha256
         assert result.stats.inkling_draft_sampling["decisions"]["shared_unfiltered"] > 0
