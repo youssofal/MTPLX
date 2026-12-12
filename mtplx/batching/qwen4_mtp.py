@@ -120,6 +120,12 @@ class _Runner:
                 self.aux = _sidecar(lm)
             except ValueError as exc:
                 self.disabled = str(exc)
+                return
+            # History-only prefill leaves part of the draft head lazy. The
+            # compiler would capture file reads, so those weights never get a
+            # stable buffer for either tape to pin. Resolve them once, before
+            # tracing the first graph, including its history-only verifier.
+            mx.eval(sites.module_weights(lm.mtp))
 
     def _site(self, stage):
         if stage not in self.sites:
