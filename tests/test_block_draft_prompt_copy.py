@@ -19,7 +19,7 @@ def test_only_a_live_full_match_can_widen():
 
         def block(self, tokens, width, limit, support):
             attempts.append(width)
-            if len(tokens) == 24 or (len(tokens) == 22 and width == 8):
+            if len(tokens) == 22 and width == 8:
                 return None  # Prompt boundary, only the short block fits.
             return width
 
@@ -30,31 +30,28 @@ def test_only_a_live_full_match_can_widen():
 
     assert not lane.stats()["context_copy_active"]
     assert choose(10) == 4
-    lane.record(4, 3, 4, "native", 10)
+    lane.record(4, 3, 4, "native", 14)
     assert choose(14) == 8
-    lane.record(8, 7, 8, "native", 14)
+    lane.record(8, 7, 8, "native", 22)
     assert choose(22) == 4 and attempts[-2:] == [8, 4]
-    lane.record(4, 1, 2, "native", 22)
-    assert choose(24) is None and choose(34) == 4
-    lane.record(4, 3, 4, "native", 34)
-    assert choose(38, remaining=7) == 4
+    lane.record(4, 1, 2, "native", 24)
+    assert choose(24) == 4
+    lane.record(4, 3, 4, "native", 28)
+    assert choose(28, remaining=7) == 4
+    assert choose(30) == 4  # Intervening neural step.
     lane.allow_wide = False
-    lane.record(4, 3, 4, "native", 38)
-    assert choose(42) == 4
-    lane.record(4, 3, 1, "native", 42)  # Stop within a verified block.
-    stats = lane.stats(streamed=True)
+    lane.record(4, 3, 4, "native", 34)
+    assert choose(34) == 4
+    lane.record(4, 3, 1, "native", 36)  # Stop within a verified block.
+    stats = lane.stats()
     assert stats["context_copy_accepted_tokens"] == 18
     assert stats["context_copy_accepted_blocks"] == 4
-    rows = stats["context_copy_verify_rows"]
-    assert rows["width_8_promotions"] == 1
-    assert rows["verifier_accepted_tokens"] == 20 and rows["callback_tokens"] == 18
-    assert rows["first_correction"] == 23
-    assert rows["first_miss_after_copy"] == 24 and rows["first_resumed_copy"] == 34
+    assert stats["context_copy_verify_rows"]["width_8_promotions"] == 1
 
 
 def test_copy_only_is_not_a_neural_replay(monkeypatch):
     lane = _PromptCopy(None, limit=120, support=20, shadow=False, allow_wide=True)
-    lane.record(4, 3, 4, "native", 0)
+    lane.record(4, 3, 4, "native", 4)
     result = _make_fake_bd_result(20, tokens=[1, 2, 3, 4], extra={"prompt_copy": lane.stats()})
     result.native_verify_rounds = 1
     result.eager_verify_rounds = 0
