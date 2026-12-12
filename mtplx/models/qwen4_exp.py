@@ -2493,10 +2493,14 @@ class GatedResidual(nn.Module):
             mix = _verify_silu_div(down_out, self.hc_count)
         else:
             mix = nn.silu(down_out / self.hc_count)
-        mix = mx.sigmoid(self.input_mix_weight_up(mix))
-        mix = mix.reshape(*mix.shape[:-1], self.hc_count, self.hidden_size)
-        grouped = normed.reshape(*normed.shape[:-1], self.hc_count, self.hidden_size)
-        mixed_input = mx.mean(mix * grouped, axis=-2)
+        up = self.input_mix_weight_up(mix)
+        mixed_input = None
+        if in_compiled_step_body() and current_attention_phase() == "decode_verify":
+            mixed_input = hc_verify_read.wide_verify_mix(self, up, normed)
+        if mixed_input is None:
+            mix = mx.sigmoid(up).reshape(*up.shape[:-1], self.hc_count, self.hidden_size)
+            grouped = normed.reshape(*normed.shape[:-1], self.hc_count, self.hidden_size)
+            mixed_input = mx.mean(mix * grouped, axis=-2)
         if "block_inject_weight" not in self:
             return mixed_input
         logits = self.block_inject_weight(normed)

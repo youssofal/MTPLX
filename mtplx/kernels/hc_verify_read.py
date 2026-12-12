@@ -1051,6 +1051,70 @@ def _up_mix_from_raw_kernel(hc: int, width: int, lowrank: int, eps: float, rows:
     )
 
 
+def _wide_mix(up, normed, table):
+    # ROWS only bounds the flat output index. All three live grids are exact
+    # multiples of 256, so one kernel covers 18, 21 and 24 rows without padding.
+    return _up_mix_from_raw_kernel(4, 2048, 256, 1e-6, 24)(
+        inputs=[up, normed, table],
+        template=[("T", up.dtype)],
+        grid=(up.size // 4, 1, 1),
+        threadgroup=(_THREADS, 1, 1),
+        output_shapes=[(*up.shape[:-1], 2048)],
+        output_dtypes=[up.dtype],
+    )[0]
+
+
+def _wide_mix_table(geometry, dtype):
+    """Bind only the epilogue. The wide quantized products keep their split-K reductions."""
+    from mtplx import nax_detect
+    from mtplx.kernels import launch_cuts
+
+    if (
+        geometry != (4, 2048, 256)
+        or not launch_cuts.requested("hc_read_widths")
+        or not launch_cuts.on_gpu()
+        or not nax_detect.nax_available()
+    ):
+        return None
+    _COUNTS["probe_cases"] += 1
+    try:
+        table = sigmoid_table(dtype)
+        # Exercise every finite gate bit pattern, including signed zero.
+        i = mx.arange(8 * 3 * 8192, dtype=mx.uint32).reshape(8, 3, 8192)
+        up = i.astype(mx.uint16).view(dtype)
+        up = mx.where(mx.isfinite(up), up, mx.zeros_like(up))
+        normed = ((i % 17).astype(mx.float32) - 8).astype(dtype)
+        ref = mx.compile(lambda a, b: mx.mean(_gate_stock(a, b), axis=-2))(up, normed)
+        if launch_cuts.bits_equal(ref, _wide_mix(up, normed, table)):
+            return table
+        reason = "wide mix bit mismatch"
+    except Exception as exc:
+        reason = f"wide mix: {type(exc).__name__}: {exc}"
+    _COUNTS["probe_failures"] += 1
+    launch_cuts.declined("hc_read_widths", reason, at_install=True)
+    print(f"[mtplx] wide hyper-connection mix off: {reason}", flush=True)
+    return None
+
+
+def wide_verify_mix(module, up, normed):
+    """Use the installed, replay-pinned table only for the measured batched shapes."""
+    from mtplx import nax_detect
+    from mtplx.kernels import launch_cuts
+
+    table = _STATE["sigmoid"]
+    if (
+        table is None or not _STATE["prequant_q8"] or is_probing() or not switched_on()
+        or up.shape[0] not in (6, 7, 8) or up.shape[1:] != (3, 8192)
+        or normed.shape != up.shape or normed.dtype != up.dtype or up.dtype != table.dtype
+        or module.hc_count != 4 or module.hidden_size != 2048
+        or getattr(module, "_q8_verify_pack", None) is None
+        or not launch_cuts.requested("hc_read_widths")
+        or not launch_cuts.on_gpu() or not nax_detect.nax_available()
+    ):
+        return None
+    return _wide_mix(up, normed, table)
+
+
 def _tiled_m16_products(normed, w_down, w_up, w_inject, sigmoid, *, hc: int, eps: float):
     """Compiled 16-row projections using MLX's own tiled GEMM + fused epilogues."""
 
@@ -1915,7 +1979,7 @@ def install(
             rows=widths,
             dtype=dtype,
             geometry=q8_geometry,
-            sigmoid=None,
+            sigmoid=_wide_mix_table(q8_geometry, dtype),
         )
         print(
             f"[mtplx] hyper-connection verify read on (pre-quantized 8b/g64, 2 launches): "

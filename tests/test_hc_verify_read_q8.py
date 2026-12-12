@@ -997,6 +997,28 @@ def test_dense_hc_verify_read_m16_compiled_bit_exact(args, dtype):
         hc_verify_read.reset_for_tests()
 
 
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_wide_epilogue_matches_full_width_compiled_mix(dtype):
+    table = hc_verify_read.sigmoid_table(dtype)
+
+    @mx.compile
+    def stock(up, normed):
+        grouped = (*up.shape[:-1], 4, 2048)
+        return mx.mean(mx.sigmoid(up).reshape(grouped) * normed.reshape(grouped), axis=-2)
+
+    for batch in (6, 7, 8):
+        shape = (batch, 3, 8192)
+        up = mx.random.normal(shape, key=mx.random.key(batch)).astype(dtype)
+        normed = mx.random.normal(shape, key=mx.random.key(batch + 10)).astype(dtype)
+        # Include the BF16 gate where standalone and compiled sigmoids differ.
+        up[..., :8] = -6.84375
+        normed[..., ::2048] = -0.0
+        want = stock(up, normed)
+        got = mx.compile(lambda a, b: hc_verify_read._wide_mix(a, b, table))(up, normed)
+        assert got.shape == want.shape and got.dtype == want.dtype
+        np.testing.assert_array_equal(_bits(got), _bits(want))
+
+
 def test_public_signatures_and_threadgroup_ceilings():
     """Lock all public signatures and verify threadgroup/SRAM ceilings (<= 256 < 704)."""
     expected_params = {
