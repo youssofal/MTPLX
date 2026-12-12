@@ -856,14 +856,13 @@ def resolve_request_policy(
         server_reasoning_mode = (
             "on" if bool(getattr(state.args, "enable_thinking", True)) else "off"
         )
-    if not thinking_controls_allowed:
-        request_reasoning_mode = (
-            "off" if not thinking_enabled else server_reasoning_mode
-        )
-    elif request.enable_thinking is False:
+    explicit_thinking = srv._request_explicit_enable_thinking(
+        request, allow_client_controls=thinking_controls_allowed
+    )
+    if explicit_thinking is not None:
+        request_reasoning_mode = "on" if explicit_thinking else "off"
+    elif not thinking_controls_allowed and not thinking_enabled:
         request_reasoning_mode = "off"
-    elif request.enable_thinking is True:
-        request_reasoning_mode = "on"
     else:
         request_reasoning_mode = server_reasoning_mode
     observability["request_reasoning_mode"] = request_reasoning_mode
@@ -875,9 +874,7 @@ def resolve_request_policy(
     observability.update(
         _responses_reasoning_observability(metadata, reasoning_effort)
     )
-    observability["request_enable_thinking_override"] = (
-        request.enable_thinking is not None and thinking_controls_allowed
-    )
+    observability["request_enable_thinking_override"] = explicit_thinking is not None
     _control_ownership_observability(
         request,
         client_controls_allowed=client_controls_allowed,

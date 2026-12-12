@@ -6420,6 +6420,29 @@ def test_tool_template_schema_failure_retries_with_compact_contract(legacy_rewri
     assert "emit one declared <tool_call> now" in second_messages[0]["content"]
 
 
+@pytest.mark.parametrize(
+    "controls, mode, enabled",
+    [
+        ({"chat_template_kwargs": {"enable_thinking": False}}, "off", False),
+        ({"enable_thinking": True, "chat_template_kwargs": {"enable_thinking": False}}, "on", True),
+        ({}, "auto", True),
+    ],
+)
+def test_thinking_readout_follows_request_precedence(controls, mode, enabled):
+    state = _fake_state()
+    state.args.reasoning = "auto"
+    state.args.enable_thinking = True
+    request = openai.ChatCompletionRequest(
+        messages=[{"role": "user", "content": "Hi"}], **controls
+    )
+    policy = openai.resolve_request_policy(state, request, headers={}, metadata={})
+    stats = policy.as_observability()
+    assert policy.thinking_enabled is enabled
+    assert stats["request_enable_thinking"] is enabled
+    assert stats["request_reasoning_mode"] == mode
+    assert stats["request_enable_thinking_override"] is bool(controls)
+
+
 def test_chat_tools_honor_explicit_disable_thinking_with_client_opt_in(monkeypatch):
     state = _fake_state()
     state.runtime.tokenizer = CaptureTokenizer()
