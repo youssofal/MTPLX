@@ -1586,7 +1586,7 @@ class V3ContinuousScheduler:
         self._draining: V3Slot | None = None
         self._last_prefill_slot_id: int | None = None
         self._last_decode_time_s = 0.0
-        self._decode_steps_due = 0
+        self._decode_due_s = 0.0
         self._shutdown = False
 
         # Multi-queue non-HOL state
@@ -1817,7 +1817,7 @@ class V3ContinuousScheduler:
 
     # ---------------------------------------------------- Main Step Loop
 
-    def step(self) -> bool:
+    def step(self, *, decode_only: bool = False) -> bool:
         """Advance the unified scheduler by one cooperative scheduling quantum."""
         self.stats.steps += 1
         did_work = False
@@ -1833,7 +1833,7 @@ class V3ContinuousScheduler:
 
         # Drain postcommit first if nothing is ready to compute, or piggyback cleanly
         action = self._choose_next_action()
-        if action == "prefill":
+        if action == "prefill" and not decode_only:
             if self._run_one_prefill_chunk():
                 did_work = True
         elif action == "decode":
@@ -2485,12 +2485,20 @@ class V3ContinuousScheduler:
             return max(0, int(self.config.active_decode_prefill_chunk_tokens))
         return 0
 
+    def _decode_budget_s(self, elapsed_s: float) -> float:
+        # share = prefill / (prefill + decode). Never build up debt beyond
+        # one scheduling window, even after an expensive immutable SSD read.
+        share = self.config.prefill_time_share
+        limit = self.config.max_decode_pause_s
+        return limit if share <= 0 else min(limit, max(0.0, elapsed_s * (1 - share) / share))
+
     def decode_steps_for_prefill(self, elapsed_s: float) -> int:
-        """Repay an expensive read without starving the next prompt chunk."""
-        if not self._decode_ready or self._last_decode_time_s <= 0.0:
-            return 1
-        share = elapsed_s * self.config.prefill_time_share
-        return min(3, max(1, math.ceil(share / self._last_decode_time_s)))
+        """Estimate a bounded number of owner turns after a serial prompt read."""
+        with self._lock:
+            if not self._decode_ready or self._last_decode_time_s <= 0.0:
+                return 1
+            steps = self._decode_budget_s(elapsed_s) / self._last_decode_time_s
+            return min(8, max(1, math.ceil(steps)))
 
     def _choose_next_action(self) -> str:
         """Choose between prefill chunk, decode microbatch, or postcommit (non-HOL)."""
@@ -2509,10 +2517,8 @@ class V3ContinuousScheduler:
             has_prefill = bool(live_prefill)
             has_decode = bool(live_decode)
             has_post = bool(self._postcommit)
-            if not has_prefill:
-                # Reset admission-phase timing counters once prefill queue drains
-                # so earlier prefills never penalize later arrivals.
-                self._decode_steps_due = 0
+            if not has_prefill or not has_decode:
+                self._decode_due_s = 0.0
             if not has_prefill and not has_decode:
                 if self._prefill:
                     return "prefill"
@@ -2546,7 +2552,7 @@ class V3ContinuousScheduler:
 
             # Long prefills interleave cleanly with active decoders so neither
             # decoding latency nor long-prefill progress stalls.
-            return "decode" if self._decode_steps_due else "prefill"
+            return "decode" if self._decode_due_s > 1e-6 else "prefill"
 
     def _select_prefill_slot_locked(self) -> V3Slot | None:
         """SRPT + Priority + Prefix-Leader boost + DRR anti-starvation selector."""
@@ -2709,13 +2715,14 @@ class V3ContinuousScheduler:
             return True
 
         ended = self.clock()
-        self._decode_steps_due = self.decode_steps_for_prefill(ended - started)
 
         publish_leader_args: tuple[PrefixWaitTicket, Sequence[Any], Mapping[str, Any] | None, int] | None = None
         cancel_leader_ticket: PrefixWaitTicket | None = None
         terminals: list[V3Slot] = []
 
         with self._lock:
+            if self._decode_ready:
+                self._decode_due_s = self._decode_budget_s(ended - started)
             consumed = max(0, int(res.tokens_consumed))
             slot.prompt_tokens_done = min(slot.prompt_len, slot.prompt_tokens_done + consumed)
             slot.prefill_chunks_run += 1
@@ -3023,7 +3030,7 @@ class V3ContinuousScheduler:
             self.stats.decode_rounds += 1
             self.stats.total_decode_time_s += round_elapsed_s
             self._last_decode_time_s = round_elapsed_s
-            self._decode_steps_due = max(0, self._decode_steps_due - 1)
+            self._decode_due_s = max(0.0, self._decode_due_s - round_elapsed_s)
 
         if terminals:
             self._notify_terminals(terminals)
@@ -3461,8 +3468,8 @@ class V3ServerSchedulerAdapter:
             or (self.model_scheduler is not None and self.model_scheduler.has_higher_priority_pending())
         )
 
-    def pump_step(self) -> bool:
-        return self.scheduler.step()
+    def pump_step(self, *, decode_only: bool = False) -> bool:
+        return self.scheduler.step(decode_only=decode_only)
 
     def run_until_idle(self, *, max_steps: int = 100_000) -> int:
         return self.scheduler.run_until_idle(max_steps=max_steps)

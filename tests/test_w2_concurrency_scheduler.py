@@ -1669,6 +1669,34 @@ def test_prefix_leader_exception_and_follower_mid_wait_cancel_recovery():
     assert sched.cow_store.stats()["active_leases"] == 0
 
 
+@pytest.mark.parametrize("share,expected", [(0.25, 6), (0.5, 2), (0.75, 1)])
+def test_long_prefill_repays_elapsed_decode_time_without_a_second_read(share, expected):
+    clock = VirtualClock()
+    hooks = DeterministicV3Hooks(
+        clock=clock, prefill_s_per_1k=0.08, decode_s_base=0.02, decode_s_per_slot=0,
+    )
+    cfg = V3SchedulerConfig(
+        max_lanes=2, enable_prefix_coalescing=False, prefill_time_share=share,
+        active_decode_prefill_chunk_tokens=512, max_decode_pause_s=0.12,
+    )
+    sched = V3ContinuousScheduler(config=cfg, hooks=hooks, clock=clock)
+    decoder = sched.submit(V3RequestSpec(request_id="decoder", prompt_ids=[0] * 8, max_tokens=100))
+    sched.step()
+    sched.step()
+    assert sched.decode_steps_for_prefill(0.04) == expected
+    assert sched.decode_steps_for_prefill(1.5) == 6
+    reader = sched.submit(V3RequestSpec(request_id="tool", prompt_ids=[1] * 8192, max_tokens=4))
+    sched.step()
+    assert reader.prompt_tokens_done == 512
+    before = decoder.tokens_generated
+    for _ in range(expected):
+        assert sched.step()
+    assert decoder.tokens_generated - before == expected
+    assert not sched.step(decode_only=True)
+    assert reader.prompt_tokens_done == 512
+    assert sched.step() and reader.prompt_tokens_done == 1024
+
+
 def test_burst_of_short_prefills_never_starves_active_decoders_past_pause_bound():
     clock = VirtualClock()
     hooks = DeterministicV3Hooks(

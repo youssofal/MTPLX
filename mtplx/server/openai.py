@@ -34553,10 +34553,12 @@ def _maybe_yield_serial_to_v3_step(
     budget = _serial_v3_yield_steps_per_round() if max_steps is None else max(0, int(max_steps))
     if budget <= 0:
         return 0
+    deadline = None
     if prefill_elapsed_s > 0 and max_steps is None and "MTPLX_SERIAL_V3_YIELD_STEPS" not in os.environ:
         price = getattr(scheduler, "decode_steps_for_prefill", None)
         if price is not None:
             budget = price(prefill_elapsed_s)
+            deadline = time.monotonic() + scheduler.config.max_decode_pause_s
     is_owner = getattr(owner_sched, "is_owner_thread", None)
     if callable(is_owner) and not is_owner():
         return 0
@@ -34604,7 +34606,14 @@ def _maybe_yield_serial_to_v3_step(
                 break
             # Run inside a fresh Context so every model/attention ContextVar
             # belonging to the suspended serial turn stays completely isolated.
-            progressed = bool(contextvars.Context().run(pump_step))
+            if ran and deadline is not None:
+                # A peer can arrive between steps. Extra turns must never
+                # start another prefill or follow an over-budget compile.
+                if time.monotonic() >= deadline:
+                    break
+                progressed = contextvars.Context().run(pump_step, decode_only=True)
+            else:
+                progressed = contextvars.Context().run(pump_step)
             if not progressed:
                 break
             ran += 1
