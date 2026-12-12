@@ -10400,8 +10400,9 @@ def restore_or_prefill_prompt_state(
         )
         exact_prefix_len = 0
         try:
-            if isinstance(session_bank, _SessionBankClass):
-                _exact_plan = session_bank.restore_plan(
+            planner = getattr(session_bank, "prompt_planning_bank", session_bank)
+            if isinstance(planner, _SessionBankClass):
+                _exact_plan = planner.restore_plan(
                     bank_match_ids,
                     model_path=str(rt.model_path),
                     mtp_enabled=bool(rt.mtp_enabled),

@@ -107,9 +107,8 @@ class DraftPromptBank:
         self.frozen = None
 
     @property
-    def __class__(self):
-        # Keep restore_or_prefill_prompt_state's SessionBank.restore_plan branch.
-        return self.bank.__class__
+    def prompt_planning_bank(self):
+        return self.bank
 
     def __getattr__(self, name):
         return getattr(self.bank, name)
