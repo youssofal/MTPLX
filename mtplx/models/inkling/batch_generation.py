@@ -3279,6 +3279,7 @@ class _ServiceJob:
     future: Future = field(default_factory=Future)
     created_s: float = field(default_factory=time.perf_counter)
     admitted_s: float | None = None
+    resumed: _BatchSlot | None = None
 
 
 # Set only around a service-owned solo run. A late arrival transfers the
@@ -3494,7 +3495,7 @@ class InklingMTPBatchService:
                 return peer
         return None
 
-    def _run_solo(self, job: _ServiceJob) -> None:
+    def _run_solo(self, job: _ServiceJob) -> list[_ServiceJob] | None:
         with self._condition:
             self._solo_runs += 1
             self._active_count = 1
@@ -3524,8 +3525,8 @@ class InklingMTPBatchService:
                             jobs.append(peer)
                     promoted.isolate_errors = True
                     promoted.reply_growth_check = self._decode_growth_check
-                    self._run_continuous(jobs, resumed=promoted)
-                    return
+                    job.resumed = promoted
+                    return jobs
                 result["_inkling_mtp_batch_solo"] = True
                 if not job.future.done():
                     job.future.set_result(result)
@@ -3619,7 +3620,7 @@ class InklingMTPBatchService:
         threshold = int(limit * 0.97)
         return (active + int(est["total_peak_delta_bytes"])) <= threshold
 
-    def _run_continuous(self, initial_jobs: list[_ServiceJob], *, resumed: _BatchSlot | None = None) -> None:
+    def _run_continuous(self, initial_jobs: list[_ServiceJob]) -> None:
         owned_jobs: dict[int, _ServiceJob] = {id(job): job for job in initial_jobs}
         active_pairs: list[tuple[_ServiceJob, _BatchSlot]] = []
         batch_cache: list[Any] | None = None
@@ -3665,6 +3666,10 @@ class InklingMTPBatchService:
                         break
                     if job.request.cancel_requested() or job.future.cancelled():
                         _fail_job(job, self._cancel_exc(job.request))
+                        continue
+                    if job.resumed is not None:
+                        built.append((job, job.resumed))
+                        job.resumed = None
                         continue
                     stops = (
                         default_stops
@@ -3732,12 +3737,10 @@ class InklingMTPBatchService:
                         built.append((job, slot))
                 return built
 
-            if resumed is not None:
-                active_pairs.append((initial_jobs[0], resumed))
-                resumed = None
-                initial_jobs = initial_jobs[1:]
-            active_pairs.extend(build_slots(initial_jobs))
-            initial_jobs = []
+            active_pairs = build_slots(initial_jobs)
+            # This list belongs to pump_once too. A second owner of a finished
+            # future pins its entire detached reply until the last peer leaves.
+            initial_jobs.clear()
             if not active_pairs:
                 return
             with self._condition:
@@ -3921,61 +3924,35 @@ class InklingMTPBatchService:
             with self._condition:
                 self._active_count = 0
 
+    def _admit_initial(self, jobs: list[_ServiceJob]) -> list[_ServiceJob]:
+        admitted, deferred = jobs[:1], []
+        try:
+            for cand in jobs[1:]:
+                if self._can_admit_concurrent(admitted + [cand]):
+                    admitted.append(cand)
+                else:
+                    deferred.append(cand)
+        except BaseException as exc:
+            with self._condition:
+                self._last_error = f"{type(exc).__name__}: {exc}"
+            for job in jobs:
+                if not job.future.done():
+                    job.future.set_exception(exc)
+            raise
+        self._requeue_front(deferred)
+        return admitted
+
     def pump_once(self, *, wait: bool = False) -> bool:
         jobs = self._pop_pending(self.decode_batch_max, wait=wait)
         if not jobs:
             return False
-        owned: dict[int, _ServiceJob] = {id(job): job for job in jobs}
-        try:
-            if len(jobs) == 1:
-                self._run_solo(jobs[0])
-                owned.pop(id(jobs[0]), None)
-                return True
-            # Price the padded batch merge before admitting concurrent slots; any
-            # candidate that would exceed safe memory headroom stays queued to run
-            # serially after the current batch/solo turn finishes.
-            admitted: list[_ServiceJob] = [jobs[0]]
-            deferred: list[_ServiceJob] = []
-            for cand in jobs[1:]:
-                if self._can_admit_concurrent(
-                    admitted + [cand],
-                    existing_batch_size=0,
-                    existing_max_len=0,
-                ):
-                    admitted.append(cand)
-                else:
-                    deferred.append(cand)
-            if deferred:
-                self._requeue_front(deferred)
-                for djob in deferred:
-                    owned.pop(id(djob), None)
-            if len(admitted) == 1:
-                self._run_solo(admitted[0])
-                owned.pop(id(admitted[0]), None)
-            else:
-                self._run_continuous(admitted)
-                for ajob in admitted:
-                    owned.pop(id(ajob), None)
-            return True
-        except BaseException as exc:
-            with self._condition:
-                self._last_error = f"{type(exc).__name__}: {exc}"
-            for job in list(owned.values()):
-                if not job.future.done():
-                    job.future.set_exception(exc)
-            raise
-        finally:
-            for job in list(owned.values()):
-                if not job.future.done():
-                    if job.request.cancel_requested():
-                        job.future.set_exception(self._cancel_exc(job.request))
-                    else:
-                        job.future.set_exception(
-                            RuntimeError(
-                                f"Inkling batch job {job.request.request_id} ended without result"
-                            )
-                        )
-            owned.clear()
+        if len(jobs) > 1:
+            jobs = self._admit_initial(jobs)
+        if len(jobs) == 1:
+            jobs = self._run_solo(jobs[0])
+        if jobs:
+            self._run_continuous(jobs)
+        return True
 
     def _pump(self) -> None:
         try:

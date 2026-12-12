@@ -793,3 +793,40 @@ def test_bundled_history_joins_the_tree_commit_before_a_mixed_round(tmp_path, mo
     ends = [len(s.prompt_ids) + len(s.tokens) - 1 for s in active]
     assert active[0].dflash_ctx.logical_len == ends[0]
     assert all(kv.offset.tolist() == ends for kv in cache[rt.trunk_entries:-1])
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_departure_does_not_pin_an_initial_or_promoted_result_until_drain(late):
+    import gc
+    import weakref
+
+    rt, bank = _tiny(), _bank()
+    service = batch.InklingMTPBatchService(SimpleNamespace(runtime=rt), batch_wait_s=0, auto_schedule=False)
+    published, seen = [], []
+    def watch(_):
+        if published and not seen:
+            gc.collect()
+            seen.append(published[0]() is None)
+
+    def add_peer(_):
+        if not peer:
+            peer.append(service.submit(batch.InklingBatchRequest(
+                "peer", tuple(range(83)), 18, SamplerConfig(temperature=0), stop_token_ids=frozenset(),
+                token_callback=watch,
+            )))
+
+    peer = []
+    ids = list(range(81))
+    def solo():
+        result = _generate(rt, ids, bank, max_tokens=4, token_callback=add_peer)
+        return {"tokens": result.tokens, "stats": result.stats.to_dict()}
+
+    service.submit(batch.InklingBatchRequest(
+        "a", tuple(ids), 4, SamplerConfig(temperature=0), session_bank=bank, session_id="a",
+        stop_token_ids=frozenset(), solo_runner=solo,
+    )).add_done_callback(lambda done: published.append(weakref.ref(done)))
+    if not late:
+        add_peer(None)
+    assert service.pump_once()
+    assert len(peer[0].result(timeout=1)["tokens"]) == 18
+    assert seen == [True]
