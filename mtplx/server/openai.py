@@ -269,7 +269,7 @@ from mtplx.server.omlx_bridge import (
     extract_thinking as omlx_extract_thinking,
     extract_tool_calls_with_thinking as omlx_extract_tool_calls_with_thinking,
     normalize_messages_for_template as omlx_normalize_messages_for_template,
-    parse_tool_calls as omlx_parse_tool_calls,
+    parse_tool_calls as _parse_stream_tool_calls,
 )
 from mtplx.server.omlx_bridge.tool_calling import (
     PYTHONIC_TOOL_CALL_END,
@@ -11264,6 +11264,63 @@ class _InitialOrphanToolControlStreamGuard:
         self._buffer = ""
         return emitted
 
+    def take_qwen_calls(
+        self,
+        new_chars: int,
+        *,
+        tools: list[dict[str, Any]],
+        tokenizer: Any,
+        retry_reasoning: list[str] | None,
+    ) -> list[dict[str, Any]]:
+        """Release only a contiguous prefix of confirmed calls from held content."""
+        close = "</tool_call>"
+        # Only a newly completed closer can change the verdict. Include its
+        # split prefix, without rescanning a growing file body on every token.
+        start = max(0, len(self._buffer) - new_chars - len(close) + 1)
+        end = self._buffer.rfind(close, start)
+        if not self.suppressed or end < 0:
+            return []
+        completed = self._buffer[: end + len(close)]
+        # The worker may discard a short control-only attempt if the next
+        # envelope is truncated. Do not advertise a call from such a retry.
+        if retry_reasoning is not None and _tool_fed_degenerate_completion_reason(
+            "".join(retry_reasoning) + completed
+        ):
+            return []
+        calls = []
+        cursor = 0
+        for match in _TOOL_CALL_ENVELOPE_RE.finditer(completed):
+            envelope, payload = match[0], match[1]
+            if (
+                completed[cursor : match.start()].strip()
+                or not payload.lstrip().startswith("<function=")
+                or not _tool_call_payload_is_complete(payload)
+                or _strip_mtplx_internal_continuation_markers(envelope) != envelope
+            ):
+                break
+            # Use the same parser as final extraction. In particular, never
+            # rewrite a file's whitespace or repair an argument key mid-turn.
+            parsed = _parse_stream_tool_calls(envelope, tokenizer, tools)
+            if parsed.parser_source != "qwen_xml" or len(parsed.tool_calls or ()) != 1:
+                break
+            call = parsed.tool_calls[0]
+            name = _tool_call_name(call)
+            if name not in _tool_names(tools):
+                break
+            try:
+                _validate_tool_arguments_for_schema(
+                    tool_name=name,
+                    arguments=_tool_call_arguments(call),
+                    tools=tools,
+                    context="tool_call",
+                )
+            except HTTPException:
+                break
+            calls.append(call)
+            cursor = match.end()
+        self._buffer = self._buffer[cursor:]
+        return calls
+
     def finish(self) -> str:
         if not self._buffer:
             return ""
@@ -13925,7 +13982,7 @@ def _tool_call_semantic_key(tool_call: Any) -> tuple[str, str]:
 def _stream_tool_call_deltas(
     tool_calls: list[dict[str, Any]],
     *,
-    argument_chunk_chars: int,
+    argument_chunk_chars: int | None,
     first_index: int = 0,
 ):
     """OpenAI ``tool_calls`` deltas for complete calls.
@@ -13935,14 +13992,18 @@ def _stream_tool_call_deltas(
     second ``<tool_call>`` block parsed on its own must continue the
     numbering, not restart at 0 (issue #709: two Read calls streamed as one
     ``tool_use`` block with two JSON objects back to back).
+    A validated XML call can send its arguments together (None), like the
+    incremental XML parser, avoiding a burst of one-character writes.
     """
-    chunk_size = max(1, int(argument_chunk_chars))
     for index, tool_call in enumerate(tool_calls, start=max(0, int(first_index))):
         function = tool_call.get("function") if isinstance(tool_call, dict) else None
         if not isinstance(function, dict):
             continue
         name = str(function.get("name") or "")
         arguments = str(function.get("arguments") or "")
+        chunk_size = max(
+            1, len(arguments) if argument_chunk_chars is None else int(argument_chunk_chars)
+        )
         yield {
             "tool_calls": [
                 {
@@ -14098,7 +14159,7 @@ class _SuffixedNativeToolCallStreamParser(_ToolCallStreamParser):
         return stripped[:end], stripped[end:]
 
     def _finish_complete(self, complete: str, remaining: str) -> list[dict[str, Any]]:
-        extraction = omlx_parse_tool_calls(
+        extraction = _parse_stream_tool_calls(
             complete,
             self._tokenizer,
             self._tools,
@@ -59022,6 +59083,24 @@ def create_app(state: ServerState) -> FastAPI:
                 orphan_stream_guard_enabled = bool(
                     tools_active and tool_result_history_present
                 )
+                # The initial guard owns leading markup after a tool result.
+                # Its held content bypasses the ordinary translator's stop
+                # and single-call policy, so leave those paths to final parse.
+                stream_guarded_calls = (
+                    orphan_stream_guard_enabled
+                    and qwen4_mt is not None
+                    and content_tool_translator is not None
+                    and not single_tool_call_stream
+                    and stop_monitor is None
+                    and request.tool_choice in (None, "auto")
+                    and raw_request.url.path == "/v1/chat/completions"
+                )
+                guard_retryable_calls = (
+                    stream_guarded_calls
+                    and not read_only_inspection_request
+                    and request.seed is None
+                    and _steering_retries_allowed()
+                )
                 orphan_reasoning_stream_guard = _InitialOrphanToolControlStreamGuard()
                 orphan_content_stream_guard = _InitialOrphanToolControlStreamGuard()
                 stream_orphan_tool_markup_suppressed = False
@@ -60259,6 +60338,32 @@ def create_app(state: ServerState) -> FastAPI:
                         stream_orphan_tool_markup_suppressed = True
                     return guarded
 
+                def guarded_call_chunks(new_chars: int) -> list[str]:
+                    nonlocal streamed_assistant_tool_calls, streamed_tool_deltas_emitted
+                    previous = streamed_assistant_tool_calls or []
+                    calls = orphan_content_stream_guard.take_qwen_calls(
+                        new_chars,
+                        tools=tool_specs,
+                        tokenizer=state.runtime.tokenizer,
+                        retry_reasoning=(
+                            history_reasoning_chunks
+                            if guard_retryable_calls and not previous
+                            else None
+                        ),
+                    )
+                    if not calls:
+                        return []
+                    # Let final extraction reconcile any remaining calls with
+                    # this prefix. A closed envelope does not end generation.
+                    streamed_assistant_tool_calls = previous + calls
+                    streamed_tool_deltas_emitted = True
+                    return [
+                        delta_payload_chunk(delta)
+                        for delta in _stream_tool_call_deltas(
+                            calls, argument_chunk_chars=None, first_index=len(previous)
+                        )
+                    ]
+
                 def stream_content_delta_chunks(
                     field: str,
                     text: str,
@@ -60277,9 +60382,18 @@ def create_app(state: ServerState) -> FastAPI:
                     # suppression) so char counts reflect what the model wrote.
                     _flight(state).on_delta(response_id, field, text)
                     if use_orphan_guard:
-                        text = apply_orphan_stream_guard(field, text)
-                        if not text:
+                        guarded = apply_orphan_stream_guard(field, text)
+                        if not guarded:
+                            if (
+                                stream_guarded_calls
+                                and field == "content"
+                                and use_tool_translator
+                                and ">" in text
+                                and not cancel_event.is_set()
+                            ):
+                                return guarded_call_chunks(len(text))
                             return []
+                        text = guarded
                     if field == "reasoning_content" and suppress_visible_reasoning:
                         remember_stream_delta({field: text})
                         return []
