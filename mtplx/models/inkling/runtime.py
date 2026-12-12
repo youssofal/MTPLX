@@ -460,11 +460,11 @@ class InklingRuntime(MTPLXRuntime):
         self.prompt_flash_proof = prompt_flash.prove_at_load()
         # One proof cache for this pack: the vocabulary panel, the sorted expert read and
         # expert fusion all record through the cache the model's resolver owns.
-        self.kernel_proofs = model.proof_pack(str(mx.default_device()))[0]
-        expert_fusion.bind(model, self.kernel_proofs)
+        kernel_proofs = model.proof_pack(str(mx.default_device()))[0]
+        expert_fusion.bind(model, kernel_proofs)
         tokenizer = _load_tokenizer_resilient(path, config)
         tokenizer.inkling_protocol = True
-        super().__init__(model, tokenizer, path, mtp, contract or MTPContract())
+        super().__init__(model, tokenizer, path, mtp, contract or MTPContract(), kernel_proofs=kernel_proofs)
         self.vision_tower = VisionTower(config["vision_config"], vision)
         self.drafter = Drafter(path, config["mtp_config"], model) if mtp else None
         self.dflash2 = None

@@ -712,7 +712,8 @@ def test_inkling_runtime_dflash2_autodetect_and_env_switches(tmp_path: Path, mon
     monkeypatch.setattr(inkling_runtime, "FastDecoder", lambda _rt: _StubFastDecoder())
     monkeypatch.setattr(inkling_runtime._buffer_limits, "enable", lambda _n: None)
     monkeypatch.setattr(inkling_runtime.InklingRuntime, "measure_load_extra_bytes", lambda _self: 0)
-    model.proof_pack = lambda _dev: ({}, None)
+    proofs = SimpleNamespace(identity={"build": "current"})
+    model.proof_pack = lambda _dev: (proofs, "target-recipe")
 
     monkeypatch.delenv(DFLASH2_PATH_ENV, raising=False)
     monkeypatch.delenv(DFLASH2_MODE_ENV, raising=False)
@@ -735,6 +736,9 @@ def test_inkling_runtime_dflash2_autodetect_and_env_switches(tmp_path: Path, mon
     assert rt_present.dflash2_bytes > 0
     assert isinstance(rt_present.dflash2_verifier, FastTreeVerifier)
     assert rt_present.ring_bytes() > ring_without
+    assert rt_present.kernel_proofs is proofs
+    producer = rt_present.dflash2.history_identity
+    assert inkling_runtime.InklingRuntime(model_dir, mtp=True).dflash2.history_identity == producer
 
     # Case C: MTPLX_INKLING_DFLASH2=off disables auto-attach even when sidecar exists.
     monkeypatch.setenv(DFLASH2_MODE_ENV, "off")
@@ -754,6 +758,11 @@ def test_inkling_runtime_dflash2_autodetect_and_env_switches(tmp_path: Path, mon
     rt_explicit = inkling_runtime.InklingRuntime(empty_model_dir, mtp=True)
     assert isinstance(rt_explicit.dflash2, DFlash2Bridge)
     assert rt_explicit.dflash2_bytes > 0
+    assert rt_explicit.dflash2.history_identity != producer
+
+    monkeypatch.delenv(DFLASH2_PATH_ENV)
+    proofs = SimpleNamespace(identity={"build": "changed"})
+    assert inkling_runtime.InklingRuntime(model_dir, mtp=True).dflash2.history_identity != producer
 
 
 # ---------------------------------------------------------------------------
