@@ -2976,6 +2976,15 @@ class SparseMoeBlock(_Qwen3NextSparseMoeBlock):
 
             # Keep both wide matrix products and the router's choice order.
             sorted_y, inverse = self.switch_mlp._sorted(x, inds, ordered=wide_schedule(inds))
+            if _moe_prefill_combine_enabled() and scores.dtype == x.dtype:
+                from mtplx.kernels.qwen4_moe_prefill_combine import moe_prefill_combine
+
+                # Read sorted outputs directly. Weight after down, never before.
+                shared = attention_gate(self.shared_expert(x), self.shared_expert_gate(x))
+                return moe_prefill_combine(
+                    sorted_y.reshape(inds.size, -1), inverse,
+                    scores.reshape(-1, self.top_k), shared.reshape(-1, x.shape[-1]),
+                ).reshape(x.shape)
             y = sorted_y[inverse].reshape(*inds.shape, -1)
         else:
             y = self.switch_mlp(x, inds)
