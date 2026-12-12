@@ -765,10 +765,20 @@ def estimate_inkling_batch_kv_bytes(
     max_prompt = max([existing_max, *new_lens]) if (existing_b or new_b) else 0
     padded_len = max_prompt + max(0, int(decode_headroom_tokens))
 
-    solo_new_kv = sum(new_lens) * global_kv_bpt + new_b * slot_fixed
+    # Each new slot keeps its private DFlash2 ring through merge and extension.
+    # Existing rings are already resident. Only the other rings get copied.
+    new_draft_ring_bytes = 0
+    ring_bytes = getattr(rt, "ring_bytes", None)
+    if new_b and getattr(rt, "dflash2", None) is not None and callable(ring_bytes):
+        from .batch_generation import batch_dflash2_enabled
+
+        if batch_dflash2_enabled():
+            new_draft_ring_bytes = new_b * max(0, int(ring_bytes()) - slot_fixed)
+
+    solo_new_kv = sum(new_lens) * global_kv_bpt + new_b * slot_fixed + new_draft_ring_bytes
     existing_kv = existing_b * existing_max * global_kv_bpt + existing_b * slot_fixed
     merged_kv = total_b * padded_len * global_kv_bpt + total_b * slot_fixed
-    steady_delta = max(0, merged_kv - existing_kv)
+    steady_delta = max(0, merged_kv - existing_kv) + new_draft_ring_bytes
     # Peak additional allocation above currently resident buffers:
     # solo prefill of new slots + newly allocated padded merged/extended batch cache.
     peak_delta = solo_new_kv + merged_kv
@@ -788,6 +798,7 @@ def estimate_inkling_batch_kv_bytes(
     return {
         "global_kv_bytes_per_token": int(global_kv_bpt),
         "slot_fixed_bytes": int(slot_fixed),
+        "new_dflash2_ring_bytes": new_draft_ring_bytes,
         "existing_batch_size": int(existing_b),
         "new_batch_size": int(new_b),
         "total_batch_size": int(total_b),

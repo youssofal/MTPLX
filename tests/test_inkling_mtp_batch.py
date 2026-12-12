@@ -1029,6 +1029,47 @@ def test_p0_1_prefill_disconnect_and_shared_failure_never_hang_futures(tmp_path,
         fm1.result(timeout=1)
 
 
+def test_batch_admission_charges_only_new_private_draft_rings(monkeypatch):
+    from mtplx.models.inkling.batch_generation import BATCH_DFLASH2_ENV
+    from mtplx.models.inkling.cache import estimate_inkling_batch_kv_bytes
+    from mtplx.models.inkling.dflash2.model import DFlash2Drafter
+    from mtplx.models.inkling.layout import CacheFootprint
+    from mtplx.server import openai as srv
+
+    rt = object.__new__(InklingRuntime)
+    rt.target_footprint = CacheFootprint(32768, 4096, 2048, 8 << 20)
+    rt.draft_footprint = CacheFootprint(4096, 1024, 2048, 2 << 20)
+    rt.prompt_chunk_rows = lambda _: 512
+    arrivals = dict(new_prompt_lengths=[45, 1317], existing_batch_size=2, existing_max_len=4096)
+    base = estimate_inkling_batch_kv_bytes(rt, **arrivals)
+    cfg = SimpleNamespace(num_hidden_layers=5, num_key_value_heads=8, head_dim=128, sliding_window=2048)
+    drafter = SimpleNamespace(cfg=cfg, hidden_norm=mx.ones((1,), dtype=mx.bfloat16))
+    rt.dflash2 = SimpleNamespace(drafter=drafter)
+    ring = DFlash2Drafter.make_cache(drafter).nbytes
+    assert ring == 40 << 20
+    enabled = estimate_inkling_batch_kv_bytes(rt, **arrivals)
+    assert enabled["new_dflash2_ring_bytes"] == 2 * ring
+    assert enabled["merged_kv_bytes"] == base["merged_kv_bytes"]
+    for field in ("steady_delta_bytes", "total_peak_delta_bytes"):
+        assert enabled[field] == base[field] + 2 * ring
+
+    limit = 24 << 30
+    state = SimpleNamespace(runtime=rt, metal_memory_caps={"memory_limit_bytes": limit})
+    active = int(limit * srv._PREFILL_ADMISSION_PRESSURE_FRACTION) - enabled["total_peak_delta_bytes"]
+    monkeypatch.setattr(srv, "_mlx_memory_stats_live", lambda: {
+        "ok": True, "active_memory_bytes": active, "cache_memory_bytes": 0,
+    })
+    monkeypatch.setattr(srv, "phys_footprint_bytes", lambda: 0)
+    monkeypatch.setattr(srv, "_read_system_memory", lambda: None)
+    assert srv._inkling_batch_can_admit_memory(state, **arrivals)[0]
+    active += 1
+    ok, detail = srv._inkling_batch_can_admit_memory(state, **arrivals)
+    assert not ok and detail["reason"] == "engine_limit"
+    monkeypatch.setenv(BATCH_DFLASH2_ENV, "off")
+    assert estimate_inkling_batch_kv_bytes(rt, **arrivals) == base
+    assert srv._inkling_batch_can_admit_memory(state, **arrivals)[0]
+
+
 def test_p0_2_batch_memory_admission_protects_32gb_and_preserves_128gb_concurrency(
     tmp_path, monkeypatch
 ):
