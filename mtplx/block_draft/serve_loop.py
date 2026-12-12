@@ -7749,11 +7749,13 @@ class _PromptCopy:
     hits: int = 0
     rounds: int = 0
     drafted: int = 0
+    verifier_accepted: int = 0
     accepted: int = 0
     full: int = 0
     native_verify: int = 0
     compiled_observe: int = 0
     observed_rows: int = 0
+    offsets: dict[str, int] = field(default_factory=dict)
     pending_pos: int = 0
     pending: list[mx.array] = field(default_factory=list)
 
@@ -7795,20 +7797,30 @@ class _PromptCopy:
             self.promotions += int(block is not None)
         if block is None:
             block = self.index.block(tokens, width, self.limit, self.support)
-        self.hits += int(block is not None)
+        if block is None:
+            if self.rounds:
+                self.offsets.setdefault("first_miss_after_copy", len(tokens))
+            return None
+        self.hits += 1
         return None if self.shadow else block
 
-    def record(self, width, accepted, emitted, route, token_count):
+    def record(self, width, accepted, emitted, route, start):
         # Do not credit a stop token, discarded suffix, correction or bonus.
         retained = min(accepted, emitted)
-        self.continue_at = token_count if retained == width - 1 else -1
+        self.continue_at = start + width if emitted == width else -1
+        # Zero-based output offsets only. Never retain prompt or output IDs.
+        if accepted < width - 1 and emitted > accepted:
+            self.offsets.setdefault("first_correction", start + accepted)
+        if retained and "first_miss_after_copy" in self.offsets:
+            self.offsets.setdefault("first_resumed_copy", start)
         self.rounds += 1
         self.drafted += width - 1
+        self.verifier_accepted += accepted
         self.accepted += retained
         self.full += int(retained == width - 1)
         self.native_verify += int(route == "native")
 
-    def stats(self):
+    def stats(self, *, streamed=False):
         return {
             "context_copy_active": self.rounds > 0,
             "context_copy_probes": self.probes,
@@ -7817,6 +7829,9 @@ class _PromptCopy:
             "context_copy_accepted_tokens": self.accepted,
             "context_copy_accepted_blocks": self.full,
             "context_copy_verify_rows": {
+                **self.offsets,
+                "verifier_accepted_tokens": self.verifier_accepted,
+                "callback_tokens": self.accepted if streamed else 0,
                 "prompt_matches": self.hits,
                 "shadow": int(self.shadow),
                 "width_8_promotions": self.promotions,
@@ -9383,7 +9398,7 @@ def generate_block_draft(
 
                     rounds += 1
                     if copied is not None:
-                        prompt_copy.record(verify_width, accepted, len(emitted_chunk), _route, len(tokens))
+                        prompt_copy.record(verify_width, accepted, len(emitted_chunk), _route, len(tokens) - added)
                     elif depth_ctrl is not None and not pinned_depth_ctrl:
                         depth_ctrl.observe(
                             verify_width=verify_width,
@@ -10147,7 +10162,9 @@ def generate_block_draft(
                         else:
                             correction_tokens += 1
                         if copied is not None:
-                            prompt_copy.record(verify_width, acc_int, len(emitted_chunk), step.route, len(tokens))
+                            prompt_copy.record(
+                                verify_width, acc_int, len(emitted_chunk), step.route, len(tokens) - added
+                            )
                         elif rounds == 1 and verify_width == int(spec.block_size):
                             acc0 = acc_int
                             if acc0 >= 5:
@@ -10526,7 +10543,7 @@ def generate_block_draft(
                 t_last_mask=tree_last_retained_mask_u32,
             ),
             "deferred_gdn_rounds": int(adapter.deferred_gdn_rounds),
-            "prompt_copy": prompt_copy.stats() if prompt_copy is not None else {
+            "prompt_copy": prompt_copy.stats(streamed=token_callback is not None) if prompt_copy is not None else {
                 "context_copy_disabled_reason": copy_disabled,
             },
             "fused_round_rounds": int(adapter.fused_round_rounds),
