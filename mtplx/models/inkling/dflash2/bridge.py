@@ -34,6 +34,7 @@ from .model import ContextKv, DFlash2Drafter, _AUTO_DRAFT_HEAD
 from .tree import (
     AdaptiveTreeBudget,
     CandidateLattice,
+    CopyCredit,
     DraftTree,
     TreeCalib,
     TreeVerificationResult,
@@ -418,6 +419,7 @@ class DFlash2RoundOutput:
     verify_s: float = 0.0
     last_logits: mx.array | None = None
     kept_captures: list[mx.array] | None = None
+    copy_credit: CopyCredit | None = None
 
 
 class DFlash2Bridge:
@@ -643,7 +645,7 @@ class DFlash2Bridge:
             #    target-aligned shaped proposal distribution).
             if float(temperature) <= 0.0 or chosen_w <= 1:
                 active_tree = preview_tree.best_first_prune(chosen_w)
-                copy_spliced = active_tree.has_copy_nodes
+                copy_spliced = bool(copy_ids) and active_tree.has_copy_nodes
             else:
                 copy_reserve = (
                     min(len(copy_ids), max(1, chosen_w // 2))
@@ -666,7 +668,7 @@ class DFlash2Bridge:
                     active_tree = splice_copy_chain(
                         active_tree, copy_ids, max_width=chosen_w, calib=self.calib
                     )
-                copy_spliced = active_tree.has_copy_nodes
+                copy_spliced = bool(copy_ids) and active_tree.has_copy_nodes
         t_verify_start = perf_counter()
 
         # 4. Target verifies all W* tree rows in one parallel forward.
@@ -748,6 +750,7 @@ class DFlash2Bridge:
             verify_s=max(0.0, t_verify_end - t_verify_start),
             last_logits=last_logits,
             kept_captures=kept_captures,
+            copy_credit=active_tree.copy_credit(copy_ids, ver.path_rows),
         )
 
 

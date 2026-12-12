@@ -93,6 +93,7 @@ class PromptCopy:
         self.reused = self.probes = self.rounds = self.drafted = 0
         self.accepted = self.accepted_blocks = 0
         self.self_rounds = self.self_drafted = self.self_accepted = 0
+        self._tree_sources = {}
         self.ema, self.seen, self.suspend_until, self.backoff = 0.5, 0, 0, 64
         self.suspensions = 0
         self.width_cap = self.probation_cap
@@ -227,7 +228,27 @@ class PromptCopy:
         snapped_rows = (verify_rows // tile) * tile
         return max(0, snapped_rows - 1)
 
-    def observe(self, offered, landed, emitted_tokens, wall_s):
+    @property
+    def tree_sources(self):
+        return {source: dict(counts) for source, counts in self._tree_sources.items()}
+
+    def observe_tree(self, credit, width, emitted_tokens, wall_s, *, streamed):
+        if credit is None:
+            self.observe(0, 0, emitted_tokens, wall_s)
+            return
+        counts = self._tree_sources.setdefault(self.last_source, Counter())
+        counts["matches"] += 1
+        counts["matched_tokens"] += credit.matched
+        counts["agreed_neural"] += credit.agreed
+        counts["verified"] += credit.verified
+        counts["committed"] += credit.committed
+        if streamed:
+            counts["streamed"] += credit.committed
+        if not credit.verified:
+            self.decline("neural_agreement" if credit.agreed == credit.matched else "no_copy_in_tree")
+        self.observe(credit.verified, credit.committed, emitted_tokens, wall_s, verify_width=width)
+
+    def observe(self, offered, landed, emitted_tokens, wall_s, *, verify_width=None):
         # Host wall covers selection, proposal, target verification and commit submission.
         # The stream callback and any later lazy-device work are outside both timers.
         self.verify_calls += 1
@@ -238,7 +259,7 @@ class PromptCopy:
             return
         self.copy_round_s += wall_s
         self.rounds += 1
-        self.verify_rows[offered + 1] += 1
+        self.verify_rows[verify_width or offered + 1] += 1
         self.drafted += offered
         self.accepted += landed
         self.accepted_blocks += int(landed > 0)

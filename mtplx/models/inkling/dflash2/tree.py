@@ -232,6 +232,14 @@ class CandidateLattice:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class CopyCredit:
+    matched: int
+    agreed: int
+    verified: int
+    committed: int
+
+
 @dataclass
 class DraftTree:
     """Preorder speculative verify tree rooted at row 0 (the committed anchor token).
@@ -268,6 +276,26 @@ class DraftTree:
     @property
     def has_copy_nodes(self) -> bool:
         return bool(np.any(self.node_is_copy))
+
+    def copy_credit(self, copy_ids, kept_path) -> CopyCredit | None:
+        """Count only added edges in the verified tree and on the final committed path.
+        A shared prefix keeps its learned proposal law. The root and bonus own no edge.
+        """
+        if not copy_ids:
+            return None
+        agreed = parent = 0
+        for token in copy_ids:
+            for child in self.children_of[parent]:
+                if self.tokens[child] == token and not self.node_is_copy[child]:
+                    parent = child
+                    agreed += 1
+                    break
+            else:
+                break
+        return CopyCredit(
+            len(copy_ids), agreed, int(np.count_nonzero(self.node_is_copy)),
+            sum(int(self.node_is_copy[row]) for row in kept_path[1:]),
+        )
 
     def prefix(self, width: int) -> DraftTree:
         """Return a valid preorder sub-tree containing the first ``width`` nodes (``1 <= width <= W``)."""
@@ -710,26 +738,18 @@ def splice_copy_chain(
     q_conds = tree.node_q_cond.tolist()
     cal_probs = tree.node_cal_prob.tolist()
     is_copy = tree.node_is_copy.tolist()
-    children_map: list[list[int]] = [list(ch) for ch in tree.children_of]
-    parent_cands = {u: arr.copy() for u, arr in tree.parent_candidates.items()}
-    parent_q = {u: arr.copy() for u, arr in tree.parent_q_base.items()}
-
+    # After the first inserted edge the rest is a new linear tail. The source
+    # tree and its proposal arrays stay immutable, including on a full match.
     cur = 0
-    for step_idx, tok in enumerate(copy_seq):
-        # Reuse existing matching child if already in the tree!
-        existing = None
-        for child in children_map[cur]:
-            if tokens[child] == tok:
-                existing = child
-                break
-        if existing is not None:
-            # Boost estimated reach confidence if diffusion and copy agree.
-            cal_probs[existing] = max(cal_probs[existing], cal.predict(1.0, depths[existing], is_copy=True))
-            cur = existing
-            continue
+    for tok in copy_seq:
+        if cur < tree.width:
+            existing = next((c for c in tree.children_of[cur] if tokens[c] == tok), None)
+            if existing is not None:
+                cal_probs[existing] = max(cal_probs[existing], cal.predict(1.0, depths[existing], is_copy=True))
+                cur = existing
+                continue
         if len(tokens) >= cap_w:
             break
-        new_idx = len(tokens)
         d = depths[cur] + 1
         tokens.append(tok)
         parents.append(cur)
@@ -737,9 +757,7 @@ def splice_copy_chain(
         q_conds.append(1.0)
         cal_probs.append(cal.predict(1.0, d, is_copy=True))
         is_copy.append(True)
-        children_map.append([])
-        children_map[cur].append(new_idx)
-        cur = new_idx
+        cur = len(tokens) - 1
 
     return _preorder_nodes(
         tokens,
@@ -748,8 +766,8 @@ def splice_copy_chain(
         q_conds,
         cal_probs,
         is_copy,
-        parent_cands,
-        parent_q,
+        tree.parent_candidates,
+        tree.parent_q_base,
         tree.is_stochastic,
     )
 

@@ -1348,10 +1348,11 @@ def _stream_body(
                     logits = out.last_logits
                 pending = True
                 round_s = perf_counter() - round_started
-                copy_offered = len(copied) if copied is not None else 0
-                copy_acc = min(copy_offered, int(out.accepted_drafts)) if out.copy_spliced else 0
-                copy.observe(copy_offered, copy_acc, len(tokens), round_s)
                 stream(emitted)
+                copy.observe_tree(
+                    out.copy_credit if copied else None, out.tree_width, len(tokens), round_s,
+                    streamed=token_callback is not None and repetition is None,
+                )
                 if tape.enabled:
                     tape.emit("route", "round", rounds - 1, {
                         "complete": True,
@@ -1879,6 +1880,7 @@ def _stream_body(
                 "max_tree_width": max(tree_widths) if tree_widths else 0,
                 "tree_widths": dict(Counter(tree_widths)),
                 "copy_spliced_rounds": copy_spliced_rounds,
+                "copy": copy.tree_sources,
                 "fast_verify": dflash2_verifier.stats() if dflash2_verifier is not None else {},
                 "fast_verify_request": dflash2_fast_verify_delta,
                 "draft_replay": dflash2_draft_replay_delta,

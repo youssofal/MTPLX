@@ -532,7 +532,9 @@ class _BatchSlot:
                     "decline_counters": dict(declines),
                     "top_decline_reason": top_decline,
                 },
-                "inkling_draft_sampling": {"drafter": "dflash2", "history": self.dflash_history},
+                "inkling_draft_sampling": {
+                    "drafter": "dflash2", "history": self.dflash_history, "copy": self.copy.tree_sources,
+                },
             }
         elif self.dflash_history:
             dflash2_batch_stage["inkling_draft_sampling"] = {"history": self.dflash_history}
@@ -1901,7 +1903,6 @@ def _step_batch_dflash2_round(
 
     # 1. Batched 5-layer DFlash2 draft forward + per-slot tree construction.
     trees: list[DraftTree] = []
-    copy_spliced: list[bool] = [False] * B
     drafter_obj = getattr(dflash2, "drafter", None)
     draft_stats_before = (
         drafter_obj.draft_replay_stats()
@@ -2004,7 +2005,6 @@ def _step_batch_dflash2_round(
                 )
                 if copy_ids:
                     tree = splice_copy_chain(tree, copy_ids, max_width=slot_w, calib=cal)
-            copy_spliced[b] = tree.has_copy_nodes
             trees.append(tree)
     draft_s = max(0.0, time.perf_counter() - round_started)
 
@@ -2226,11 +2226,14 @@ def _step_batch_dflash2_round(
         slot.draft_s += draft_s
         slot.verify_forward_s += verify_forward_s
         slot.verify_s += verify_s
-        copy_nodes = int(np.sum(trees[b].node_is_copy)) if copy_spliced[b] else 0
-        copy_acc = sum(1 for o in outcomes_by_row[b] if o[3] and o[4])
-        slot.copy.observe(copy_nodes, copy_acc, len(slot.tokens), round_s)
         if emitted:
             slot.stream(emitted)
+        slot.copy.observe_tree(
+            trees[b].copy_credit(copied_by_row[b], path_rows_by_row[b]),
+            trees[b].width, len(slot.tokens), round_s,
+            streamed=(slot.request.token_callback is not None and slot.repetition is None
+                      and slot.callback_error is None),
+        )
         if slot.should_stop():
             slot.finished = True
             finished.append(slot)
