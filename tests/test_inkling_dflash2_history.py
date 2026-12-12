@@ -483,3 +483,53 @@ def test_prefill_steps_count_actual_cold_and_warm_forwards_and_exclude_peer_work
             total += len(forwards)
     assert len(yields) > 1
     assert prefill_step_totals() == (before[0], before[1] + total)
+
+
+def test_tool_tail_publishes_before_unrelated_peer_drains():
+    from mtplx.engine_session import EngineSession
+    from mtplx.model_scheduler import ModelWorkScheduler
+    from mtplx.server import openai
+
+    owner = ModelWorkScheduler(name="inkling-tool-tail")
+    state = SimpleNamespace(model_scheduler=owner)
+    service = batch.InklingMTPBatchService(state, batch_wait_s=0, auto_schedule=False)
+    session = EngineSession("tool")
+    order = []
+
+    def submit(name, count):
+        return service.submit(batch.InklingBatchRequest(
+            name, tuple(range(82)), count, SamplerConfig(temperature=0), stop_token_ids=frozenset(),
+        ))
+
+    def enqueue_writer(done):
+        tail = session.begin_response_tail()
+        assert not session.wait_for_response_tail(0)["finished"]
+
+        def publish():
+            assert owner.is_owner_thread()
+            order.append("published")
+            session.end_response_tail(tail, {"stored": True})
+            submit("continuation", 2).add_done_callback(continued)
+
+        def continued(_):
+            order.append("continued")
+            owner.submit_foreground(lambda: order.append("other"), batch_key="chat.stream", priority=1)
+
+        owner.submit_foreground(publish, batch_key="postcommit.stream.final:tool",
+                                priority=openai._stream_final_commit_priority(done.result()["stats"]))
+
+    def pump():
+        with mx.stream(mx.cpu):
+            state.runtime = _tiny()
+            service._pump()
+
+    try:
+        tool, peer = submit("tool", 3), submit("peer", 18)
+        tool.add_done_callback(enqueue_writer)
+        peer.add_done_callback(lambda _: order.append("peer"))
+        owner.submit_foreground(pump).result(timeout=10)
+        owner.submit_foreground(lambda: None).result(timeout=3)
+        assert len(tool.result()["tokens"]) == 3 and len(peer.result()["tokens"]) == 18
+        assert order == ["published", "continued", "peer", "other"]
+    finally:
+        owner.shutdown(wait=True, cancel_futures=True)

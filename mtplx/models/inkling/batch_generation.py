@@ -29,6 +29,7 @@ from mlx_lm.models.cache import KVCache
 
 from mtplx.attention_context import attention_phase
 from mtplx.context_copy import JoinedTokens
+from mtplx.model_scheduler import current_owner_scheduler
 from mtplx.generation import (
     ClientControlledDraw,
     GenerationFinalState,
@@ -3652,7 +3653,15 @@ class InklingMTPBatchService:
                 else 1
             )
 
+            owner = current_owner_scheduler()
             while active_pairs:
+                # The HTTP worker submits a departed slot's writer *after* its
+                # result is published. It must land before the next tool turn
+                # can enter. Between rounds the pump holds no server lock or
+                # per-request sinks to suspend. Never run a nested generation.
+                if owner is not None and owner.has_higher_priority_pending():
+                    with owner.preemption_guard(lambda: None):
+                        owner.yield_to_higher_priority(one_batch_prefix="postcommit.stream.final:")
                 # Dynamically admit newly arriving requests up to decode_batch_max,
                 # pricing the padded batch merge delta before admitting each arrival.
                 room = self.decode_batch_max - len(active_pairs)

@@ -34484,9 +34484,15 @@ def _serial_v3_yield_steps_per_round() -> int:
 
 _SERIAL_V3_YIELD_TLS = threading.local()
 _MISSING_ATTR = object()
-# Above request priorities (-1..1). Only a completed V3 stream with
+# Above request priorities (-1..1). Only a completed batch stream with
 # ready-to-bank state can take this short owner turn, never a generation.
 _V3_FINAL_COMMIT_PRIORITY = 2
+
+
+def _stream_final_commit_priority(stats: Mapping[str, Any]) -> int:
+    if stats.get("scheduler_lane") in ("v3_continuous_batch", "inkling_mtp_batch"):
+        return _V3_FINAL_COMMIT_PRIORITY
+    return 0
 
 
 def _v3_adapter_is_stepwise(state: Any, adapter: Any) -> bool:
@@ -59874,11 +59880,7 @@ def create_app(state: ServerState) -> FastAPI:
                                                 f"postcommit.stream.final:"
                                                 f"{session_id or 'stateless'}"
                                             ),
-                                            priority=(
-                                                _V3_FINAL_COMMIT_PRIORITY
-                                                if generated["stats"].get("scheduler_lane") == "v3_continuous_batch"
-                                                else 0
-                                            ),
+                                            priority=_stream_final_commit_priority(generated["stats"]),
                                         ).result()
                                         if not postcommit.get("stored"):
                                             generated["stats"][
