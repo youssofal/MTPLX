@@ -16136,6 +16136,11 @@ def _maybe_generate_block_draft(
         if _bd_draft_total > 0 and _bd_verify_total > 0
         else int(_bd_verify_native)
     )
+    # Copy-only verification is not evidence of neural replay.
+    if _bd_copy.get("context_copy_rounds") and not _bd_draft_native:
+        _bd_native_rounds = 0
+        if not _bd_draft_total:
+            _bd_overall_pct = None
     _bd_total_rounds = max(int(_bd_draft_total), int(_bd_verify_total))
     if _bd_declines and _is_benign_block_draft_cold_start_only(
         _bd_declines,

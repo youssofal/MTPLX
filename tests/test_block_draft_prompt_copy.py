@@ -1,0 +1,70 @@
+# Copyright 2026 MTPLX Contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Solo prompt substitutions preserve width pins and neural accounting."""
+
+from types import SimpleNamespace
+
+from mtplx import block_draft, generation
+from mtplx.block_draft.serve_loop import _PromptCopy
+from mtplx.sampling import SamplerConfig
+from test_block_draft_memory_lease import _make_fake_bd_result, _make_stub_runtime
+
+
+def test_only_a_live_full_match_can_widen():
+    attempts = []
+
+    class Index:
+        def __init__(self, prompt):
+            assert prompt == tuple(range(100))
+
+        def block(self, tokens, width, limit, support):
+            attempts.append(width)
+            if len(tokens) == 22 and width == 8:
+                return None  # Prompt boundary, only the short block fits.
+            return width
+
+    lane = _PromptCopy(Index, limit=120, support=20, shadow=False, allow_wide=True)
+
+    def choose(n, remaining=100):
+        return lane.propose(range(100), list(range(n)), 4, remaining)
+
+    assert not lane.stats()["context_copy_active"]
+    assert choose(10) == 4
+    lane.record(4, 3, 4, "native", 14)
+    assert choose(14) == 8
+    lane.record(8, 7, 8, "native", 22)
+    assert choose(22) == 4 and attempts[-2:] == [8, 4]
+    lane.record(4, 1, 2, "native", 24)
+    assert choose(24) == 4
+    lane.record(4, 3, 4, "native", 28)
+    assert choose(28, remaining=7) == 4
+    assert choose(30) == 4  # Intervening neural step.
+    lane.allow_wide = False
+    lane.record(4, 3, 4, "native", 34)
+    assert choose(34) == 4
+    lane.record(4, 3, 1, "native", 36)  # Stop within a verified block.
+    stats = lane.stats()
+    assert stats["context_copy_accepted_tokens"] == 18
+    assert stats["context_copy_accepted_blocks"] == 4
+    assert stats["context_copy_verify_rows"]["width_8_promotions"] == 1
+
+
+def test_copy_only_is_not_a_neural_replay(monkeypatch):
+    lane = _PromptCopy(None, limit=120, support=20, shadow=False, allow_wide=True)
+    lane.record(4, 3, 4, "native", 4)
+    result = _make_fake_bd_result(20, tokens=[1, 2, 3, 4], extra={"prompt_copy": lane.stats()})
+    result.native_verify_rounds = 1
+    result.eager_verify_rounds = 0
+    monkeypatch.setattr(block_draft, "resolve_block_drafter_path", lambda p: "/fake/drafter")
+    monkeypatch.setattr(block_draft, "load_or_cached_block_drafter", lambda *a: SimpleNamespace())
+    monkeypatch.setattr(block_draft, "generate_block_draft", lambda *a, **kw: result)
+    stats = generation._maybe_generate_block_draft(
+        _make_stub_runtime(one_copy=False), list(range(20)), mode="mtp",
+        sampler=SamplerConfig(temperature=0.0), max_tokens=32, seed=42, stop_token_ids=set(),
+        token_callback=None, prefill_callback=None, vision_splice=None, smode_session=None,
+        constraint=None, first_token_logprobs_top_k=None, speculation_mode="block-drafter",
+    ).stats
+    assert stats.context_copy_rounds == stats.verify_native_rounds == 1
+    assert stats.native_rounds == stats.draft_total_rounds == 0
+    assert stats.draft_native_pct is stats.native_round_pct is None
+    assert stats.verify_native_pct == 100.0

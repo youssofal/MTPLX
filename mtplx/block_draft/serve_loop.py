@@ -7741,7 +7741,10 @@ class _PromptCopy:
     limit: int
     support: int
     shadow: bool
+    allow_wide: bool
     index: Any = None
+    continue_at: int = -1
+    promotions: int = 0
     probes: int = 0
     hits: int = 0
     rounds: int = 0
@@ -7751,19 +7754,27 @@ class _PromptCopy:
     native_verify: int = 0
     compiled_observe: int = 0
 
-    def propose(self, prompt, tokens, width):
+    def propose(self, prompt, tokens, width, remaining):
         if len(tokens) < 10 or width not in (4, 8):
             return None
         if self.index is None:
             self.index = self.factory(tuple(prompt))
         self.probes += 1
-        block = self.index.block(tokens, width, self.limit, self.support)
+        # Widen only an uninterrupted, fully accepted run. A new ten-token
+        # match must cover all seven proposals. Keep the neural policy intact.
+        block = None
+        if width == 4 and self.allow_wide and remaining >= 8 and self.continue_at == len(tokens):
+            block = self.index.block(tokens, 8, self.limit, self.support)
+            self.promotions += int(block is not None)
+        if block is None:
+            block = self.index.block(tokens, width, self.limit, self.support)
         self.hits += int(block is not None)
         return None if self.shadow else block
 
-    def record(self, width, accepted, emitted, route):
+    def record(self, width, accepted, emitted, route, token_count):
         # Do not credit a stop token, discarded suffix, correction or bonus.
         retained = min(accepted, emitted)
+        self.continue_at = token_count if retained == width - 1 else -1
         self.rounds += 1
         self.drafted += width - 1
         self.accepted += retained
@@ -7772,7 +7783,7 @@ class _PromptCopy:
 
     def stats(self):
         return {
-            "context_copy_active": not self.shadow,
+            "context_copy_active": self.rounds > 0,
             "context_copy_probes": self.probes,
             "context_copy_rounds": self.rounds,
             "context_copy_drafted_tokens": self.drafted,
@@ -7781,13 +7792,14 @@ class _PromptCopy:
             "context_copy_verify_rows": {
                 "prompt_matches": self.hits,
                 "shadow": int(self.shadow),
+                "width_8_promotions": self.promotions,
                 "native_verify_rounds": self.native_verify,
                 "compiled_ring_observations": self.compiled_observe,
             },
         }
 
 
-def _linear_prompt_copy(rt, adapter, support):
+def _linear_prompt_copy(rt, adapter, support, allow_wide):
     from ..context_copy import context_copy_batched_enabled, context_copy_enabled
     from ..generation import _default_lossless_block_drafter_family
 
@@ -7805,7 +7817,7 @@ def _linear_prompt_copy(rt, adapter, support):
         logging.getLogger(__name__).warning("Qwen4 copy lookup unavailable in the loaded native build")
         return None, "native_index_unavailable"
     shadow = os.getenv("MTPLX_CONTEXT_COPY_BATCHED", "").lower() == "shadow"
-    return _PromptCopy(factory, limit, support, shadow), None
+    return _PromptCopy(factory, limit, support, shadow, allow_wide), None
 
 
 def generate_block_draft(
@@ -9370,7 +9382,7 @@ def generate_block_draft(
                     and exactness != "smode_extreme"
                 ):
                     prompt_copy, copy_disabled = _linear_prompt_copy(
-                        rt, adapter, int(resolved_cand_width or 0)
+                        rt, adapter, int(resolved_cand_width or 0), 8 in early_depth_candidates
                     )
                 if can_gpu_chain_propose and not draft_sampler.greedy:
                     _nf_nuc = 1.0 if (spec.head is not ProposalHead.PAIRWISE) else 0.0
@@ -9556,7 +9568,7 @@ def generate_block_draft(
                         u_acc_round: mx.array | None = None
                         u_smp_round: mx.array | None = None
                         copied = (
-                            prompt_copy.propose(prompt_ids, tokens, verify_width)
+                            prompt_copy.propose(prompt_ids, tokens, verify_width, max_tokens - len(tokens))
                             if prompt_copy is not None and not is_depth_probe
                             else None
                         )
@@ -9572,6 +9584,7 @@ def generate_block_draft(
                                 drafter_rt.observe(ring, p_taps[:p_keep], position=p_pos, sync=False)
                                 prompt_copy.compiled_observe += drafter_rt.observe_compiled - before
                             active_drafts, gpu_block_ids_mx, gpu_cand_ids_mx, gpu_q_probs_mx = copied
+                            verify_width = propose_width = len(active_drafts) + 1
                             active_q_rows = []
                             extra_draft_tok_nf = None
                             if not draft_sampler.greedy:
@@ -10045,7 +10058,7 @@ def generate_block_draft(
                         else:
                             correction_tokens += 1
                         if copied is not None:
-                            prompt_copy.record(verify_width, acc_int, len(emitted_chunk), step.route)
+                            prompt_copy.record(verify_width, acc_int, len(emitted_chunk), step.route, len(tokens))
                         elif rounds == 1 and verify_width == int(spec.block_size):
                             acc0 = acc_int
                             if acc0 >= 5:
