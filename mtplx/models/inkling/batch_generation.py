@@ -30,6 +30,7 @@ from mlx_lm.models.cache import KVCache
 
 from mtplx.attention_context import attention_phase
 from mtplx.context_copy import JoinedTokens
+from mtplx.engine.site import private_copy
 from mtplx.model_scheduler import current_owner_scheduler
 from mtplx.generation import (
     ClientControlledDraw,
@@ -483,8 +484,11 @@ class _BatchSlot:
             vision_splice=req.vision_splice,
         )
 
-    def capture_reply(self, rt, cache, *, logits=None, hidden=None):
+    def capture_reply(self, rt, cache, *, logits=None, hidden=None, peers=False):
         """Finish the pending token exactly once, as in the single-stream decoder."""
+        if self.request.cancel_requested():
+            self.cancelled = True
+            return
         ctx = self.dflash_ctx
         end = len(self.prompt_ids) + len(self.tokens)
         offset = end - int(logits is None)
@@ -499,7 +503,12 @@ class _BatchSlot:
         if logits is None or hidden is None:
             self.decline_reply("missing_final_row")
             return
-        settle_owner_work(logits, hidden)
+        if peers:
+            # Submit every detached row now. The writer and surviving streams
+            # run on this owner, so neither needs a blocking host read here.
+            mx.async_eval(logits, hidden, [layer.state for layer in cache])
+        else:
+            settle_owner_work(logits, hidden)
         if self.request.cancel_requested():
             self.cancelled = True
             return
@@ -1721,7 +1730,12 @@ def _observe_bundled_tree(rt, cache, features, paths):
     mx.async_eval(*updates, cache[-1][0])
 
 
-def _reply_cache(cache, i, capacity):
+def _movable_bank(entry, capacity):
+    return (getattr(entry, "_mtplx_bank_start", None) == [0]
+            and entry.keys.shape[0] == 1 and entry.keys.shape[2] == capacity)
+
+
+def _reply_cache(cache, i, capacity, *, transfer=False):
     """Unpad the global rows directly into private solo banks with room for the last token."""
     solo = []
     for entry in cache:
@@ -1730,12 +1744,21 @@ def _reply_cache(cache, i, capacity):
             continue
         start, end = entry._mtplx_bank_start[i], entry._mtplx_bank_end[i]
         kv = KVCache()
+        kv.step = BANK_STEP
         kv.offset = entry._mtplx_offset_list[i]
         if end - start != kv.offset or kv.offset > capacity:
             return None
-        pad = [(0, 0), (0, 0), (0, capacity - kv.offset), (0, 0)]
-        kv.keys = mx.pad(entry.keys[i : i + 1, :, start:end], pad)
-        kv.values = mx.pad(entry.values[i : i + 1, :, start:end], pad)
+        if transfer and _movable_bank(entry, capacity):
+            kv.keys, kv.values = entry.keys, entry.values
+            entry.keys = entry.values = None
+        elif kv.offset == capacity:
+            # Zero padding can be a view retaining every peer's allocation.
+            kv.keys = private_copy(entry.keys[i : i + 1, :, start:end])
+            kv.values = private_copy(entry.values[i : i + 1, :, start:end])
+        else:
+            pad = [(0, 0), (0, 0), (0, capacity - kv.offset), (0, 0)]
+            kv.keys = mx.pad(entry.keys[i : i + 1, :, start:end], pad)
+            kv.values = mx.pad(entry.values[i : i + 1, :, start:end], pad)
         solo.append(kv)
     return solo
 
@@ -1749,24 +1772,31 @@ def _retire_rows(rt, active, cache, keep, *, logits=None, features=None, kept=No
             continue
         end = len(slot.prompt_ids) + len(slot.tokens)
         capacity = round_up(end, BANK_STEP)
+        transfer = not keep and len(active) == 1
         if slot.reply_growth_check is not None:
-            size = (_inkling_slot_fixed_bytes(rt) + capacity * _inkling_global_kv_bytes_per_token(rt)
-                    + slot.dflash_ctx.nbytes)
+            growth = capacity * _inkling_global_kv_bytes_per_token(rt)
+            if transfer:
+                growth -= sum(e.keys.nbytes + e.values.nbytes for e in cache if _movable_bank(e, capacity))
+            size = _inkling_slot_fixed_bytes(rt) + max(0, growth) + slot.dflash_ctx.nbytes
             verdict = slot.reply_growth_check(size)
+            if slot.request.cancel_requested():
+                slot.cancelled = True
+                continue
             if not (verdict[0] if isinstance(verdict, tuple) else verdict):
                 slot.decline_reply("memory_limit")
                 continue
         try:
-            solo = _reply_cache(cache, i, capacity)
+            solo = _reply_cache(cache, i, capacity, transfer=transfer)
             if solo is None:
                 slot.decline_reply("offset_mismatch")
             elif kept is not None and slot.dflash_ctx.logical_len == end:
                 # A bundled proposal accepted at the stop already committed the last token.
                 last = kept[i] - 1
                 hidden = mx.concatenate([f[i : i + 1, last : last + 1] for f in features], axis=-1)
-                slot.capture_reply(rt, solo, logits=mx.array(logits[i : i + 1, last : last + 1]), hidden=hidden)
+                row = private_copy(logits[i : i + 1, last : last + 1])
+                slot.capture_reply(rt, solo, logits=row, hidden=hidden, peers=bool(keep))
             else:
-                slot.capture_reply(rt, solo)
+                slot.capture_reply(rt, solo, peers=bool(keep))
         except Exception as exc:
             # The answer is already complete. Isolate a failed optional checkpoint to this slot.
             slot.decline_reply(type(exc).__name__)

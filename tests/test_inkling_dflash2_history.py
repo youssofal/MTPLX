@@ -718,3 +718,43 @@ def test_cold_group_advances_between_long_prompt_reads():
     assert 0 in events[events.index(2):events.index(3)]
     assert all(f.result()["stats"]["active_batch_size"] == 4 for f in futures)
     assert not service.snapshot()["admission_deferred"]
+
+
+def test_aligned_reply_is_private_and_only_an_unpadded_last_bank_can_move():
+    def entry(width):
+        keys = mx.full((width, 1, batch.BANK_STEP, 2), -0.0)
+        return SimpleNamespace(keys=keys, values=mx.ones_like(keys), _mtplx_bank_start=[0] * width,
+                               _mtplx_bank_end=[batch.BANK_STEP] * width,
+                               _mtplx_offset_list=[batch.BANK_STEP] * width)
+
+    shared = entry(2)
+    solo, = batch._reply_cache([shared], 1, batch.BANK_STEP)
+    assert solo.step == batch.BANK_STEP
+    assert not np.shares_memory(solo.keys, shared.keys)
+    assert not np.shares_memory(solo.values, shared.values)
+    assert np.signbit(np.asarray(solo.keys)).all()
+    last = entry(1)
+    keys, values = last.keys, last.values
+    moved, = batch._reply_cache([last], 0, batch.BANK_STEP, transfer=True)
+    assert moved.keys is keys and moved.values is values
+    assert last.keys is None and last.values is None
+    padded = entry(1)
+    padded._mtplx_bank_start = [1]
+    padded._mtplx_offset_list = [batch.BANK_STEP - 1]
+    unpadded, = batch._reply_cache([padded], 0, batch.BANK_STEP, transfer=True)
+    assert unpadded.offset == batch.BANK_STEP - 1
+    assert not np.shares_memory(unpadded.keys, padded.keys)
+
+
+def test_cancellation_at_reply_admission_avoids_the_private_tail(monkeypatch):
+    rt, bank, stop = _tiny(), _bank(), Event()
+    request = batch.InklingBatchRequest("a", (1, 2, 3), 2, SamplerConfig(temperature=0),
+                                        session_bank=bank, session_id="a", cancel_event=stop)
+    slot = batch._BatchSlot(request, stop_tokens=frozenset(), verify_rows=4, prompt_indexes=None)
+    batch._prefill_slot(rt, slot)
+    slot.reply_growth_check = lambda _: stop.set() or True
+    cache = batch.merge_inkling_caches([slot.cache])
+    slot.cache = None
+    monkeypatch.setattr(batch, "_reply_cache", lambda *a, **kw: pytest.fail("cancelled row detached"))
+    batch._step_batch_round(rt, [slot], cache, effective_depth=2)
+    assert slot.finalize(rt, effective_depth=2).final_state is None
