@@ -75,6 +75,30 @@ def test_dense_executor_preserves_engine_shutdown_and_requires_a_confirmed_read(
     assert loop.report()["committed_rounds"] == loop.report()["executed_rounds"] == 0
 
 
+def test_dense_draft_reserve_matches_cold_and_restored_prefixes(monkeypatch):
+    import mlx.core as mx
+    from mtplx import round_program
+
+    budget = 3 * 1024 * 2 * 2 * mx.float32.size
+    monkeypatch.setattr(round_program, "_room", lambda need: need <= budget)
+    with mx.stream(mx.cpu):
+        # Initial prompt, exact restore, trimmed prefix plus edit, edit restore.
+        for size, used in ((1024, 825), (825, 825), (1081, 1005), (1005, 1005)):
+            rows = mx.arange(size * 4, dtype=mx.float32).reshape(1, 2, size, 2)
+            entry = SimpleNamespace(keys=rows, values=-rows, offset=used)
+            assert round_program._reserve_draft_history(entry, used + 4, dense=True)
+            assert entry.keys.shape == entry.values.shape == (1, 2, 1024, 2)
+            assert entry.offset == used
+            assert mx.array_equal(entry.keys[:, :, :used], rows[:, :, :used]).item()
+            assert mx.array_equal(entry.values[:, :, :used], -rows[:, :, :used]).item()
+            if size == 1024:
+                assert entry.keys is rows
+
+        before = entry.keys
+        assert not round_program._reserve_draft_history(entry, 1028, dense=True)
+        assert entry.keys is before
+
+
 def test_late_read_refusal_precedes_state_binding(monkeypatch):
     from mtplx import fast_sampling
     from mtplx.sampling import SamplerConfig

@@ -728,6 +728,30 @@ def _room(need: int) -> bool:
     return admission_shortfall_bytes(read_system_memory(), growth_bytes=int(need), floor="shed") == 0
 
 
+def _reserve_draft_history(entry, live: int, *, dense: bool) -> bool:
+    _, heads, current, width = entry.keys.shape
+    if dense and live <= 1024 and current != 1024 and current < 2048:
+        # A trimmed snapshot can grow to an odd capacity on its first edit.
+        # Match the cold draft bank without touching an existing 1024-row bank.
+        capacity = 1024
+    elif current < live:
+        capacity = ((live + 2047) // 2048) * 2048 if dense else max(2 * current, live + 1024)
+    else:
+        return True
+    dtype = entry.keys.dtype
+    if dense and not _room(3 * capacity * heads * width * dtype.size):
+        return False
+    if capacity < current:
+        entry.keys = mx.contiguous(entry.keys[:, :, :capacity, :])
+        entry.values = mx.contiguous(entry.values[:, :, :capacity, :])
+    else:
+        zeros = mx.zeros((1, heads, capacity - current, width), dtype=dtype)
+        entry.keys = mx.concatenate([entry.keys, zeros], axis=2)
+        entry.values = mx.concatenate([entry.values, zeros], axis=2)
+    mx.eval(entry.keys, entry.values)
+    return True
+
+
 def _windows(spec: list, paged: list[bool], *, first_leaf: int, width: int = WIDTH) -> list[tuple]:
     """The banks a round writes only its own rows of (``ReplaySite.begin``),
     as ``(input, axis, offset input, rows, output)``: the draft history's keys
@@ -1522,20 +1546,8 @@ class RoundLane:
                 position += n
             if loop is not None and (any(paged) or not self.bank._dense_view_rows):
                 return decline("non-dense state layout")
-            if entry.keys.shape[2] < live or (loop is not None and entry.keys.shape[2] < 1024):
-                # Room for this round's rows: whole zero rows appended, as the
-                # stock cache grows; the bank then keeps its capacity for a while.
-                cap = max(2 * int(entry.keys.shape[2]), live + 1024)
-                if loop is not None:
-                    # Bound the allocation and reuse a stable shape across answers.
-                    cap = ((live + 2047) // 2048) * 2048
-                    if not _room(3 * cap * heads * d * dtype.size):
-                        return decline("draft reserve memory")
-                zeros = mx.zeros((1, heads, cap - int(entry.keys.shape[2]), d), dtype=dtype)
-                entry.keys = mx.concatenate([entry.keys, zeros], axis=2)
-                entry.values = mx.concatenate([entry.values, zeros], axis=2)
-                mx.eval(entry.keys, entry.values)
-                del zeros
+            if not _reserve_draft_history(entry, live, dense=loop is not None):
+                return decline("draft reserve memory")
             cap = int(entry.keys.shape[2])
             extent = self._extent(live, cap)
             offset_array = mx.array(offset, mx.int32)
