@@ -164,7 +164,7 @@ def test_live_join_pause_and_departure_use_admitted_rows_and_private_storage(mon
         return c
 
     driver = _Qwen4BatchedExecutionDriver(SimpleNamespace(), None, None)
-    monkeypatch.setattr(driver, "_has_mtp", lambda: True)
+    monkeypatch.setattr(driver, "_has_mtp", lambda slot=None: True)
     with mx.stream(mx.cpu):
         for i, n in enumerate((256, 4093, 8192), 1):
             driver._live_slots[i] = SimpleNamespace(reserved_tokens=4096 * i, verify_width=4)

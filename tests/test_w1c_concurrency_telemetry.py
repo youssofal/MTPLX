@@ -449,7 +449,7 @@ def test_sse_stream_queue_bounded_backpressure_control_bypass_and_close() -> Non
 def test_max_eligible_mtp_depth_keeps_final_token_slot_in_batch() -> None:
     drv = object.__new__(openai_mod._Qwen4BatchedExecutionDriver)
     drv._active_mtp_cache = [object()]
-    drv._has_mtp = lambda: True  # type: ignore[method-assign]
+    drv._has_mtp = lambda slot=None: True  # type: ignore[method-assign]
     drv._is_gpu_batched_sampleable = lambda _slot: True  # type: ignore[method-assign]
 
     st_a = SimpleNamespace(
@@ -520,7 +520,7 @@ def test_batched_decode_fn_isolates_ineligible_slot_without_dropping_cohort() ->
     drv.ar_batched_steps = 0
     drv.mtp_batched_steps = 0
     drv.isolated_ar_slot_steps = 0
-    drv._has_mtp = lambda: True  # type: ignore[method-assign]
+    drv._has_mtp = lambda slot=None: True  # type: ignore[method-assign]
     drv._is_gpu_batched_sampleable = lambda _slot: True  # type: ignore[method-assign]
     drv._is_pure_greedy = lambda _slot: True  # type: ignore[method-assign]
     drv._sync_active_cohort = lambda _ids: None  # type: ignore[method-assign]
