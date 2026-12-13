@@ -662,9 +662,12 @@ def test_qwen4_slot_receipt_does_not_reuse_prior_solo_drafter(
     monkeypatch.setattr(openai, "detect_energy_telemetry", lambda: (EnergySource.UNAVAILABLE, None))
     monkeypatch.setattr(openai, "_capture_request_telemetry_baseline", lambda *a, **kw: None)
     monkeypatch.setattr(openai, "_record_request_metrics", lambda *_: False)
+    allocator = {"active_memory_bytes": 123, "cache_memory_bytes": 45, "peak_memory_bytes": 200}
+    monkeypatch.setattr(openai, "_mlx_allocator_public_stats", lambda: allocator)
     stats = openai._run_v3_scheduler_generation_dispatched(
         state, [1, 2], response_id="v3", kwargs={"generation_mode": "mtp"}
     )["stats"]
+    assert allocator.items() <= stats.items()
     assert stats["drafted_tokens"] == drafted
     assert stats["accepted_drafts"] == accepted
     assert stats["rejected_drafts"] == drafted - accepted

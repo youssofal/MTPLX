@@ -48490,6 +48490,8 @@ def _run_v3_scheduler_generation_dispatched(
             **(envelope.get("decline_counters") or {}), **v3_slot_stats["decline_counters"]
         }
     envelope.update(v3_slot_stats)
+    # Same process-wide allocator snapshot as solo completions, once per turn.
+    envelope.update(_mlx_allocator_public_stats())
     if request_observability:
         envelope.update(request_observability)
     stats.update(envelope)
