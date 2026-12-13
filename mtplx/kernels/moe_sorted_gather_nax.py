@@ -128,7 +128,6 @@ _KERNEL_HEADERS = (
 # MLX prepends utils.h (and what it includes) to every custom kernel.
 _PREAMBLE_HEADER = "mlx/backend/metal/kernels/utils.h"
 _INCLUDE = re.compile(r'^\s*#\s*include\s+"([^"]+)"\s*$')
-_PRAGMA_ONCE = re.compile(r"^\s*#\s*pragma\s+once\s*$")
 
 _STATS: dict[str, int] = {
     "calls": 0, "fallbacks": 0, "canaries": 0, "canary_failures": 0, "header_failures": 0,
@@ -168,15 +167,9 @@ def _closure(root: Path, rel: str, seen: set[str]) -> None:
 def _inline(root: Path, rel: str, seen: set[str], out: list[str]) -> None:
     """Append ``rel`` with its quoted includes expanded once (in include order)."""
 
-    if rel in seen:
-        return
-    seen.add(rel)
-    for line in (root / rel).read_text().splitlines():
-        match = _INCLUDE.match(line)
-        if match:
-            _inline(root, match.group(1), seen, out)
-        elif not _PRAGMA_ONCE.match(line):
-            out.append(line)
+    from mtplx.kernels.library_headers import _walk
+
+    _walk(root, rel, seen, out)
 
 
 def _functor(root: Path, rel: str, name: str) -> str | None:

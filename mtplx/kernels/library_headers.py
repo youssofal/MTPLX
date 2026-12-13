@@ -31,6 +31,33 @@ _KERNELS = "mlx/backend/metal/kernels/"
 _PRELUDE = _KERNELS + "utils.h"
 _QUOTED_INCLUDE = re.compile(r'^\s*#\s*include\s+"([^"]+)"\s*$')
 _ONCE = re.compile(r"^\s*#\s*pragma\s+once\s*$")
+_ANY_INCLUDE = re.compile(r"^\s*#\s*include\b")
+_PP_OPEN = re.compile(r"^\s*#\s*if(?:n?def)?\b")
+_PP_CLOSE = re.compile(r"^\s*#\s*endif\b")
+_METAL_REMOVE_ADDRSPACE_T = re.compile(r"(?<![\w:])(?:::)?metal::remove_addrspace_t\b")
+
+# Metal < 3.2 (macOS 14) lacks metal::remove_addrspace_t in <metal_stdlib>, while newer SDKs define
+# it unconditionally even under -std=metal3.1. Keep the compat trait in a private namespace and
+# rebind only inside integral_constant.h so newer SDKs never hit redefinition or reserved-namespace
+# collisions, and Metal >= 3.2 compiles the compat namespace out completely.
+_METAL_31_REMOVE_ADDRSPACE_PRE = (
+    "#if !defined(__METAL_VERSION__) || __METAL_VERSION__ < 320\n"
+    "#ifndef MTPLX_METAL31_REMOVE_ADDRSPACE_POLYFILL\n"
+    "#define MTPLX_METAL31_REMOVE_ADDRSPACE_POLYFILL\n"
+    "namespace mtplx_metal31_compat {\n"
+    "template <typename T> struct remove_addrspace { using type = T; };\n"
+    "template <typename T> struct remove_addrspace<device T> { using type = T; };\n"
+    "template <typename T> struct remove_addrspace<constant T> { using type = T; };\n"
+    "template <typename T> struct remove_addrspace<threadgroup T> { using type = T; };\n"
+    "template <typename T> using remove_addrspace_t = typename remove_addrspace<T>::type;\n"
+    "}\n"
+    "#endif\n"
+    "#define MTPLX_METAL_REMOVE_ADDRSPACE_T ::mtplx_metal31_compat::remove_addrspace_t\n"
+    "#else\n"
+    "#define MTPLX_METAL_REMOVE_ADDRSPACE_T ::metal::remove_addrspace_t\n"
+    "#endif"
+)
+_METAL_31_REMOVE_ADDRSPACE_POST = "#undef MTPLX_METAL_REMOVE_ADDRSPACE_T"
 
 #: name -> (headers under the kernels folder, declarations the callers rely on).
 PARTS = {
@@ -68,12 +95,39 @@ def _walk(root, name, done, out):
     if name in done:
         return
     done.add(name)
-    for line in (root / name).read_text().splitlines():
+    raw_lines = (root / name).read_text().splitlines()
+    first_use = (
+        next((i for i, ln in enumerate(raw_lines) if _METAL_REMOVE_ADDRSPACE_T.search(ln)), -1)
+        if out is not None and (name == "integral_constant.h" or name.endswith("/integral_constant.h"))
+        else -1
+    )
+    compat = first_use >= 0
+    insert_after = -1
+    if compat:
+        depth = 0
+        for idx, ln in enumerate(raw_lines[:first_use]):
+            if _PP_OPEN.match(ln):
+                depth += 1
+            elif _PP_CLOSE.match(ln):
+                depth = max(0, depth - 1)
+            elif depth == 0 and _ANY_INCLUDE.match(ln):
+                insert_after = idx
+        if insert_after < 0:
+            out.append(_METAL_31_REMOVE_ADDRSPACE_PRE)
+    for idx, line in enumerate(raw_lines):
         found = _QUOTED_INCLUDE.match(line)
         if found:
             _walk(root, found.group(1), done, out)
         elif out is not None and not _ONCE.match(line):
-            out.append(line)
+            out.append(
+                _METAL_REMOVE_ADDRSPACE_T.sub("MTPLX_METAL_REMOVE_ADDRSPACE_T", line)
+                if compat
+                else line
+            )
+        if compat and idx == insert_after:
+            out.append(_METAL_31_REMOVE_ADDRSPACE_PRE)
+    if compat:
+        out.append(_METAL_31_REMOVE_ADDRSPACE_POST)
 
 
 def read(parts, root):
