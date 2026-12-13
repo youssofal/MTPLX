@@ -659,6 +659,20 @@ def round_in_company():
     return _IN_COMPANY.get()
 
 
+#: Request-scoped on-transition hook reporting the observed Inkling decode route
+#: (``"block-drafter"``, ``"mtp"``, or ``"off"``) to the server's in-flight handle.
+_SPECULATION_HOOK: ContextVar = ContextVar("inkling_speculation_hook", default=None)
+
+
+@contextmanager
+def speculation_mode_hook(callback):
+    token = _SPECULATION_HOOK.set(callback)
+    try:
+        yield
+    finally:
+        _SPECULATION_HOOK.reset(token)
+
+
 def copy_rounds_shared():
     """Whether a copy-lane round's verify is asked of the driver (``VerifyRequest``: it may ride a shared step in
     company) rather than run inline. On unless ``MTPLX_INKLING_SHARED_COPY=0``; alone it is the same call."""
@@ -1270,6 +1284,8 @@ def _stream_body(
     dflash2_drafter = getattr(dflash2, "drafter", None) if use_dflash2 else None
     dflash2_draft_acc = _empty_dflash2_counter_acc()
     dflash2_verify_acc = _empty_dflash2_counter_acc()
+    spec_hook = _SPECULATION_HOOK.get()
+    last_spec_mode: str | None = None
     with attention_phase("decode_verify"):
         if use_dflash2:
             while (
@@ -1302,6 +1318,7 @@ def _stream_body(
                         if repetition is not None:
                             repetition.callback = request.token_callback
                         slot.dflash_ctx, slot.dflash_history = dflash_ctx, history
+                        slot.live_speculation_mode = last_spec_mode
                         # Before this turn's first tree, the bridge only knows earlier turns.
                         slot.dflash_calib = deepcopy(dflash2.calib) if rounds else TreeCalib()
                         if capture_final_state and isinstance(session_bank, DraftPromptBank):
@@ -1325,6 +1342,9 @@ def _stream_body(
                 remaining = max_tokens - len(tokens)
                 steer_active = guard is not None and guard.steering_active
                 if steer_active:
+                    if spec_hook is not None and last_spec_mode != "off":
+                        last_spec_mode = "off"
+                        spec_hook("off")
                     with observe_dflash2_prefill(dflash_ctx):
                         result = rt.forward_ar(
                             mx.array([[anchor]]),
@@ -1420,6 +1440,11 @@ def _stream_body(
                     # Keep the banked prompt, never offer that tail as a reply checkpoint.
                     capture_final_state = False
                     break
+                if spec_hook is not None and not (abort_check and abort_check()):
+                    round_mode = "block-drafter" if int(out.proposed_nodes) > 0 else "off"
+                    if round_mode != last_spec_mode:
+                        last_spec_mode = round_mode
+                        spec_hook(round_mode)
                 for token in emitted:
                     counts[token] += 1
                     if controls is not None:
@@ -1497,6 +1522,9 @@ def _stream_body(
                 else depth
             )
             if copied is None and selected_depth == 0:
+                if spec_hook is not None and last_spec_mode != "off":
+                    last_spec_mode = "off"
+                    spec_hook("off")
                 result = rt.forward_ar(mx.array([[anchor]]), cache=cache, logits_keep=1,
                                        return_hidden=capture_final_state)
                 if capture_final_state:
@@ -1578,6 +1606,11 @@ def _stream_body(
                 block = [anchor, *copied]
                 proposed = mx.array(copied, mx.int32)
             drafted += len(block) - 1
+            if spec_hook is not None and not (abort_check and abort_check()):
+                round_mode = "mtp" if len(block) > 1 else "off"
+                if round_mode != last_spec_mode:
+                    last_spec_mode = round_mode
+                    spec_hook(round_mode)
             t_after_propose = perf_counter()
             verify_started = t_after_propose
             verify_forward_done = t_after_propose

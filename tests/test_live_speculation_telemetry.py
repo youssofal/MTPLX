@@ -80,3 +80,344 @@ def test_in_flight_registry_and_non_v3_one_shot_stamp_helper() -> None:
 
     reg.update_speculation("", "mtp")
     reg.update_speculation("missing", "mtp")
+
+
+def _make_cpu_inkling_fixture():
+    """Tiny pure-CPU Inkling runtime carrying both DFlash2 and bundled DSpark."""
+    import mlx.core as mx
+    from mtplx.models.inkling.dflash2 import DFlash2Bridge
+    from mtplx.models.inkling.fast import batch_kernels as bk
+    from tests.test_inkling_w8_batch_dflash2_cpu import (
+        _StubBundledDrafter,
+        _TinyInklingRuntime,
+        _make_tiny_dflash2_drafter,
+        _make_tiny_inkling_model,
+    )
+
+    model, full_cfg = _make_tiny_inkling_model(seed=17)
+    bridge = DFlash2Bridge(_make_tiny_dflash2_drafter(full_cfg["text_config"], seed=29), max_tree_width=4, nax=False)
+
+    class _FullTinyRuntime(_TinyInklingRuntime):
+        backend_id = "inkling2_loop"
+
+        def verify_batch(self, blocks: mx.array, batch_cache: list):
+            self.verify_batch_calls += 1
+            return bk.batch_verify_step(
+                self.model, blocks, batch_cache, capture_ids=self.model.capture_ids, use_metal=False,
+            )
+
+        def verify(self, block, cache):
+            ids = mx.array([list(block)], dtype=mx.int32) if isinstance(block, list) else block[None, :]
+            hidden, captures = self.model.forward(ids, cache, None, self.model.capture_ids)
+            return self.model.head(hidden)[0], captures, None
+
+        def commit(self, cache, _features, _tapes, kept, total):
+            trim = int(total) - int(kept)
+            if trim > 0:
+                for entry in cache[: self.trunk_entries]:
+                    if hasattr(entry, "trim"):
+                        entry.trim(trim)
+
+    class _SoloStubDrafter(_StubBundledDrafter):
+        def propose(self, _model, anchor, _cache, depth, **_kw):
+            return mx.array([(int(anchor) + i + 1) % self.vocab for i in range(int(depth))], dtype=mx.int32)
+
+    return _FullTinyRuntime(model, bridge, drafter=_SoloStubDrafter(width=4, vocab=64))
+
+
+def test_inkling_batch_routes_root_only_and_transitions_cpu(monkeypatch) -> None:
+    import mlx.core as mx
+    from mtplx.models.inkling import batch_generation as bg
+    from mtplx.models.inkling.cache import extend_inkling_batch_cache, merge_inkling_caches
+    from mtplx.sampling import SamplerConfig
+    from mtplx.server.openai import _in_flight_speculation_callback
+
+    prev_device = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        rt = _make_cpu_inkling_fixture()
+        reg = InFlightRegistry()
+        state = SimpleNamespace(dashboard=SimpleNamespace(in_flight=reg))
+        calls: dict[str, list[str | None]] = {}
+
+        def make_req(rid: str, prompt: tuple[int, ...], *, max_tokens: int = 12, penalty: float = 0.0):
+            reg.register(InFlightHandle(request_id=rid, cancel_event=threading.Event(), started_s=time.time()))
+            calls[rid] = []
+            base_cb = _in_flight_speculation_callback(state, rid)
+            assert base_cb is not None
+
+            def tracked(mode: str | None) -> None:
+                calls[rid].append(mode)
+                base_cb(mode)
+
+            return bg.InklingBatchRequest(
+                request_id=rid,
+                prompt_ids=prompt,
+                max_tokens=max_tokens,
+                sampler=SamplerConfig(temperature=0.0, presence_penalty=penalty),
+                stop_token_ids=frozenset(),
+                speculation_callback=tracked,
+            )
+
+        # 1) 4-way DFlash2 batch: unstamped in prefill, one-shot "block-drafter", zero extra steady writes.
+        reqs = [make_req(f"bd-{i}", (2 + i, 4 + i, 6 + i, 8 + i), max_tokens=16) for i in range(4)]
+        slots = [bg._BatchSlot(r, stop_tokens=frozenset(), verify_rows=4, prompt_indexes=None) for r in reqs]
+        for s in slots:
+            bg._prefill_slot(rt, s)
+            assert calls[s.request.request_id] == []
+        cache = merge_inkling_caches([s.cache for s in slots])
+        for s in slots:
+            s.cache = None
+        active, _ = bg._step_batch_round(rt, slots, cache, effective_depth=2)
+        active, _ = bg._step_batch_round(rt, active, cache, effective_depth=2)
+        for i in range(4):
+            assert calls[f"bd-{i}"] == ["block-drafter"]
+        assert {r["request_id"]: r.get("executed_speculation_mode") for r in reg.snapshot()} == {
+            f"bd-{i}": "block-drafter" for i in range(4)
+        }
+
+        # 2) Root-only batch width (w_round <= 1) transitions to "off" instead of claiming "block-drafter".
+        monkeypatch.setattr(bg, "_choose_batch_dflash2_width", lambda *_a, **_kw: 1)
+        active, _ = bg._step_batch_round(rt, active, cache, effective_depth=2)
+        for s in active:
+            assert calls[s.request.request_id] == ["block-drafter", "off"]
+        monkeypatch.undo()
+        active, _ = bg._step_batch_round(rt, active, cache, effective_depth=2)
+        for s in active:
+            assert calls[s.request.request_id] == ["block-drafter", "off", "block-drafter"]
+
+        # 3) Per-slot remaining <= 1 inside a W>1 batch stamps "off" only on the root-only slot.
+        r_last = make_req("bd-last", (3, 5, 7, 9), max_tokens=2)
+        r_keep = make_req("bd-keep", (4, 6, 8, 10), max_tokens=12)
+        s_pair = [bg._BatchSlot(r, stop_tokens=frozenset(), verify_rows=4, prompt_indexes=None) for r in (r_last, r_keep)]
+        for s in s_pair:
+            bg._prefill_slot(rt, s)
+        pair_cache = merge_inkling_caches([s.cache for s in s_pair])
+        for s in s_pair:
+            s.cache = None
+        pair_active, pair_done = bg._step_batch_round(rt, s_pair, pair_cache, effective_depth=2)
+        assert s_pair[0] in pair_done and s_pair[1] in pair_active
+        assert calls["bd-last"] == ["off"]
+        assert calls["bd-keep"] == ["block-drafter"]
+
+        # 4) Decline -> bundled DSpark ("mtp") and --no-mtp AR ("off").
+        rt_mtp = _make_cpu_inkling_fixture()
+        rt_mtp.dflash2 = None
+        bg.generate_batch(rt_mtp, [make_req("mtp-0", (2, 3, 4), max_tokens=5), make_req("mtp-1", (3, 4, 5), max_tokens=5)], depth=2)
+        assert calls["mtp-0"] == ["mtp"] and calls["mtp-1"] == ["mtp"]
+        rt_mtp.drafter = None
+        bg.generate_batch(rt_mtp, [make_req("ar-0", (2, 3, 4), max_tokens=4)], depth=2)
+        assert calls["ar-0"] == ["off"]
+
+        # 5) Mid-flight mixed penalized arrival forces AR ("off"), then recovers to "block-drafter".
+        s_pen = bg._BatchSlot(make_req("mix-pen", (5, 7, 9), max_tokens=2, penalty=0.5), stop_tokens=frozenset(), verify_rows=4, prompt_indexes=None)
+        bg._prefill_slot(rt, s_pen)
+        new_c = merge_inkling_caches([s_pen.cache])
+        s_pen.cache = None
+        extend_inkling_batch_cache(pair_cache, new_c)
+        pair_active.append(s_pen)
+        pair_active, done_mix = bg._step_batch_round(rt, pair_active, pair_cache, effective_depth=2)
+        assert s_pen in done_mix
+        assert calls["bd-keep"] == ["block-drafter", "off"]
+        assert calls["mix-pen"] == ["off"]
+        pair_active, _ = bg._step_batch_round(rt, pair_active, pair_cache, effective_depth=2)
+        assert calls["bd-keep"] == ["block-drafter", "off", "block-drafter"]
+    finally:
+        mx.set_default_device(prev_device)
+    assert mx.default_device() == prev_device
+
+
+def test_inkling_solo_routes_cooldown_bypass_and_join_handoff_cpu(monkeypatch) -> None:
+    import mlx.core as mx
+    from mtplx.models.inkling import batch_generation as bg
+    from mtplx.models.inkling import generation as ink_gen
+    from mtplx.models.inkling.cache import merge_inkling_caches
+    from mtplx.sampling import SamplerConfig
+
+    prev_device = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        rt = _make_cpu_inkling_fixture()
+        common = dict(
+            sampler=SamplerConfig(temperature=0.0), depth=2, seed=7, stop_token_ids=frozenset(),
+            token_callback=None, prefill_callback=None, session_bank=None, session_id=None,
+            session_restore_mode="cold", session_template_hash=None, session_draft_head_identity=None,
+            session_policy_fingerprint=None, capture_final_state=False, commit_prompt_state_to_bank=False,
+            vision_splice=None, constraint=None, abort_check=None, first_token_logprobs_top_k=None,
+            store_prefix_snapshot=None,
+        )
+
+        # 1) 1-token request stays unstamped; 2-token (remaining==1 root-only) stamps "off".
+        seen_one: list[str | None] = []
+        with ink_gen.speculation_mode_hook(seen_one.append):
+            ink_gen.generate(rt, [2, 3, 4, 5], max_tokens=1, **common)
+        assert seen_one == []
+
+        seen_two: list[str | None] = []
+        with ink_gen.speculation_mode_hook(seen_two.append):
+            ink_gen.generate(rt, [2, 3, 4, 5], max_tokens=2, **common)
+        assert seen_two == ["off"]
+
+        # 2) Solo DFlash2 cooldown bypass stamps "off" on bypassed round, then "block-drafter" on real tree.
+        bypass_seq = iter([True, False, False, False, False])
+        orig_bypass = rt.dflash2.budget.try_bypass_draft
+        monkeypatch.setattr(
+            rt.dflash2.budget,
+            "try_bypass_draft",
+            lambda ctx_len, *, remaining=None, copy_active=False: (
+                True if next(bypass_seq, False) else orig_bypass(ctx_len, remaining=remaining, copy_active=copy_active)
+            ),
+        )
+        seen_cool: list[str | None] = []
+        with ink_gen.speculation_mode_hook(seen_cool.append):
+            ink_gen.generate(
+                rt, [2, 3, 4, 5], max_tokens=8,
+                **{**common, "prefill_callback": lambda _ev: (_ for _ in ()).throw(AssertionError("prefill")) if seen_cool else None},
+            )
+        assert seen_cool[:2] == ["off", "block-drafter"]
+        monkeypatch.undo()
+
+        # 3) DFlash2 decline -> bundled DSpark ("mtp"), adaptive depth 0 -> "off" -> "mtp".
+        monkeypatch.setattr(ink_gen, "finish_prefill", lambda *_a, **_kw: None)
+        depth_seq = iter([0, 2, 2, 2, 2])
+
+        class _ToggleDepth:
+            def __init__(self, **_kw):
+                self.choices: list[int] = []
+            def follow(self, _toks): return None
+            def choose(self, _rem, **_kw): return next(depth_seq, 2)
+            def observe(self, *_a, **_kw): return None
+            def rate(self): return 0.5
+
+        monkeypatch.setattr(ink_gen.fast_draft, "DepthByYield", _ToggleDepth)
+        seen_mtp: list[str | None] = []
+        with ink_gen.speculation_mode_hook(seen_mtp.append):
+            ink_gen.generate(rt, [2, 3, 4, 5], max_tokens=5, **{**common, "depth": None})
+        assert seen_mtp == ["off", "mtp"]
+        monkeypatch.undo()
+
+        # 4) Solo -> batch _JoinBatch carries last_spec_mode and clears stale badge on decline.
+        seen_join: list[str | None] = []
+        join_req = bg.InklingBatchRequest(
+            request_id="join-1", prompt_ids=(2, 3, 4, 5), max_tokens=12,
+            sampler=SamplerConfig(temperature=0.0), stop_token_ids=frozenset(),
+            speculation_callback=seen_join.append,
+        )
+        calls_seen = 0
+
+        class _LatePeerService:
+            def _late_peer(self, _length: int):
+                nonlocal calls_seen
+                calls_seen += 1
+                return object() if calls_seen == 2 else None
+
+        tok = bg._SOLO_BATCH.set((_LatePeerService(), join_req, None))
+        try:
+            with ink_gen.speculation_mode_hook(seen_join.append):
+                try:
+                    ink_gen.generate(rt, [2, 3, 4, 5], max_tokens=12, **common)
+                    raise AssertionError("expected _JoinBatch")
+                except bg._JoinBatch as joined:
+                    promoted = joined.slot
+        finally:
+            bg._SOLO_BATCH.reset(tok)
+        assert seen_join == ["block-drafter"] and promoted.live_speculation_mode == "block-drafter"
+
+        declined_peer = bg._BatchSlot(
+            bg.InklingBatchRequest(
+                request_id="join-2", prompt_ids=(3, 4, 5, 6), max_tokens=6,
+                sampler=SamplerConfig(temperature=0.0, presence_penalty=0.5), stop_token_ids=frozenset(),
+            ),
+            stop_tokens=frozenset(), verify_rows=4, prompt_indexes=None,
+        )
+        bg._prefill_slot(rt, declined_peer)
+        promoted.cache = rt.make_cache()
+        rt.forward_ar(mx.array([list(promoted.prompt_ids) + list(promoted.tokens)], dtype=mx.int32), cache=promoted.cache)
+        merged = merge_inkling_caches([promoted.cache, declined_peer.cache])
+        promoted.cache = declined_peer.cache = None
+        bg._step_batch_round(rt, [promoted, declined_peer], merged, effective_depth=2)
+        assert seen_join == ["block-drafter", "off"]
+    finally:
+        mx.set_default_device(prev_device)
+    assert mx.default_device() == prev_device
+
+
+def test_inkling_openai_dispatch_and_stream_isolation(monkeypatch) -> None:
+    from mtplx.models.inkling.generation import _SPECULATION_HOOK
+    from mtplx.server import openai as srv
+
+    reg = InFlightRegistry()
+    for rid in ("ink-b1", "st-1", "st-2"):
+        reg.register(InFlightHandle(request_id=rid, cancel_event=threading.Event(), started_s=time.time()))
+    state = SimpleNamespace(
+        runtime=SimpleNamespace(backend_id="inkling2_loop", dflash2=None, drafter=object(), mtp_enabled=True, tokenizer=None),
+        dashboard=SimpleNamespace(in_flight=reg),
+        args=SimpleNamespace(max_tokens=16, temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence_penalty=0.0, frequency_penalty=0.0, repetition_penalty=1.0, seed=7, draft_temperature=0.0),
+        inkling_streams=None,
+        context_window=1024,
+        begin_foreground=lambda: None,
+        end_foreground=lambda: None,
+    )
+    assert srv._in_flight_speculation_callback(state, "") is None
+    assert srv._in_flight_speculation_callback(SimpleNamespace(), "ink-b1") is None
+
+    submitted: list[object] = []
+
+    class _FakeService:
+        def submit(self, req):
+            submitted.append(req)
+            # No premature stamp at submit time (even when dflash2 is None).
+            assert "executed_speculation_mode" not in {r["request_id"]: r for r in reg.snapshot()}["ink-b1"]
+            req.speculation_callback("mtp")
+            fut = SimpleNamespace(result=lambda: {"tokens": [1], "stats": {}, "elapsed_s": 0.01})
+            return fut
+
+    state.inkling_mtp_batch_service = _FakeService()
+    from mtplx.sampling import SamplerConfig
+
+    monkeypatch.setattr(srv, "_generation_params", lambda *_a, **_kw: (4, SamplerConfig(temperature=0.0), {}))
+    monkeypatch.setattr(srv, "_resolve_seed", lambda *_a, **_kw: (7, True))
+    monkeypatch.setattr(srv, "_default_stop_tokens", lambda _tok: ())
+    monkeypatch.setattr(srv, "_begin_smart_fan_request", lambda *_a, **_kw: None)
+    monkeypatch.setattr(srv, "_end_smart_fan_request", lambda *_a, **_kw: None)
+    monkeypatch.setattr(srv, "_resolve_draft_sampler_for_request", lambda *_a, **_kw: None)
+    monkeypatch.setattr(srv, "_thinking_guard_config_for_request", lambda *_a, **_kw: None)
+    monkeypatch.setattr(srv, "_finalize_inkling_mtp_batch_generation", lambda _s, _p, gen, **_kw: gen)
+    srv._run_inkling_mtp_batch_generation_dispatched(
+        state, [1, 2, 3], response_id="ink-b1", kwargs={"max_tokens": 4, "temperature": 0.0},
+    )
+    assert len(submitted) == 1
+    assert {r["request_id"]: r.get("executed_speculation_mode") for r in reg.snapshot()}["ink-b1"] == "mtp"
+
+    # Interleaved _inkling_stream_steps isolate per-request hooks and close cleanly out of context.
+    class _FakeStream:
+        def __init__(self, hook, mode: str):
+            self.hook = hook
+            self.mode = mode
+            self.done = False
+            self.closed = False
+        def step(self):
+            self.hook(self.mode)
+            self.done = True
+        def close(self):
+            self.closed = True
+
+    class _FakeCalls:
+        def open_stream(self, _rt, _ids, **kw):
+            return _FakeStream(_SPECULATION_HOOK.get(), kw["trace_label"])
+        def finish_stream(self, _rt, _stream):
+            return SimpleNamespace(tokens=[1], stats=SimpleNamespace(to_dict=lambda: {}))
+
+    monkeypatch.setattr(srv, "_inkling_stream_calls", lambda: _FakeCalls())
+    monkeypatch.setattr(srv, "_inkling_generate_kwargs", lambda kw: dict(kw))
+    monkeypatch.setattr(srv, "_inkling_body_takes", lambda _n: False)
+    g1 = srv._inkling_stream_steps(state, [1, 2], {"trace_label": "block-drafter"}, speculation_callback=srv._in_flight_speculation_callback(state, "st-1"))
+    g2 = srv._inkling_stream_steps(state, [3, 4], {"trace_label": "mtp"}, speculation_callback=srv._in_flight_speculation_callback(state, "st-2"))
+    r1, r2 = next(g1), next(g2)
+    r1.stream.step()
+    r2.stream.step()
+    snap = {r["request_id"]: r.get("executed_speculation_mode") for r in reg.snapshot()}
+    assert snap["st-1"] == "block-drafter" and snap["st-2"] == "mtp"
+    g1.close()
+    g2.close()
+

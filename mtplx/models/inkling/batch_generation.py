@@ -155,6 +155,7 @@ class InklingBatchRequest:
     depth: int | None = None
     token_callback: Callable[[list[int]], None] | None = None
     prefill_callback: Callable[[dict[str, Any]], None] | None = None
+    speculation_callback: Callable[[str | None], None] | None = None
     cancel_event: Event | None = None
     session_bank: Any = None
     session_id: str | None = None
@@ -358,6 +359,7 @@ class _BatchSlot:
         self.dflash2_verify_native: int = 0
         self.dflash2_verify_total: int = 0
         self.dflash2_decline_counters: dict[str, int] = {}
+        self.live_speculation_mode: str | None = None
 
     def adopt_prompt(self, prompt) -> None:
         self.cache = prompt.trunk_cache
@@ -491,6 +493,12 @@ class _BatchSlot:
                     self.cancelled = True
                     if self.request.cancel_event is not None:
                         self.request.cancel_event.set()
+
+    def set_speculation_mode(self, mode: str | None) -> None:
+        self.live_speculation_mode = mode
+        cb = self.request.speculation_callback
+        if cb is not None and not self.request.cancel_requested():
+            cb(mode)
 
     def should_stop(self) -> bool:
         if self.slot_error is not None or self.callback_error is not None:
@@ -2001,6 +2009,10 @@ def _step_batch_dflash2_round(
                 if copy_ids:
                     tree = splice_copy_chain(tree, copy_ids, max_width=slot_w, calib=cal)
             trees.append(tree)
+    for slot, tree in zip(active, trees):
+        slot_mode = "block-drafter" if tree.width > 1 else "off"
+        if slot.live_speculation_mode != slot_mode:
+            slot.set_speculation_mode(slot_mode)
     draft_s = max(0.0, time.perf_counter() - round_started)
 
     # 2. ONE shared target tree verify forward across all B slots (B * W_pad <= 32 rows).
@@ -2336,8 +2348,11 @@ def _step_batch_round(
 
     round_started = time.perf_counter()
     B = len(active)
+    round_mode = "off" if (rt.drafter is None or effective_depth <= 0) else "mtp"
     for slot in active:
         slot.max_batch_size_observed = max(slot.max_batch_size_observed, B)
+        if slot.live_speculation_mode != round_mode:
+            slot.set_speculation_mode(round_mode)
     anchors = [slot.tokens[-1] for slot in active]
 
     # AR-only fallback (e.g. runtime loaded with --no-mtp): batched 1-row step.

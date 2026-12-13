@@ -23971,6 +23971,21 @@ def _note_in_flight_speculation(
         update(str(request_id), mode)
 
 
+def _in_flight_speculation_callback(
+    state: Any,
+    request_id: str | None,
+) -> Callable[[str | None], None] | None:
+    """Return a lightweight on-transition callback for an in-flight handle."""
+    if not request_id:
+        return None
+    in_flight = getattr(getattr(state, "dashboard", None), "in_flight", None)
+    update = getattr(in_flight, "update_speculation", None)
+    if not callable(update):
+        return None
+    rid = str(request_id)
+    return lambda mode: update(rid, mode)
+
+
 def _dashboard_publish_progress(
     state: "ServerState",
     *,
@@ -45567,6 +45582,8 @@ def _run_inkling_mtp_batch_generation_dispatched(
     generation_seed, _seed_is_explicit = _resolve_seed(state, kwargs.get("seed"))
     request_observability = dict(kwargs.get("request_observability") or {})
     request_observability.setdefault("request_started_s", time.perf_counter())
+    if response_id:
+        request_observability.setdefault("request_id", response_id)
     thinking_guard_config = kwargs.get("thinking_guard")
     if thinking_guard_config is None:
         thinking_guard_config = _thinking_guard_config_for_request(
@@ -45587,6 +45604,7 @@ def _run_inkling_mtp_batch_generation_dispatched(
     )
     cancel_event = kwargs.get("cancel_event") or Event()
     req_id = response_id or f"inklingbatch-{uuid.uuid4().hex}"
+    in_flight_rid = response_id or str(request_observability.get("request_id") or "") or req_id
     session_bank = kwargs.get("session_bank")
     raw_restore_mode = kwargs.get("session_restore_mode")
     restore_mode = (
@@ -45605,6 +45623,7 @@ def _run_inkling_mtp_batch_generation_dispatched(
         depth=kwargs.get("depth"),
         token_callback=kwargs.get("token_callback"),
         prefill_callback=kwargs.get("prefill_callback"),
+        speculation_callback=_in_flight_speculation_callback(state, in_flight_rid),
         cancel_event=cancel_event,
         session_bank=session_bank,
         session_id=kwargs.get("session_id"),
@@ -45631,11 +45650,6 @@ def _run_inkling_mtp_batch_generation_dispatched(
         request_id=_smart_fan_request_id(req_id, "inklingbatch"),
         request_observability=request_observability,
     )
-    if (
-        getattr(state.runtime, "dflash2", None) is None
-        and getattr(state.runtime, "drafter", None) is not None
-    ):
-        _note_in_flight_speculation(state, req_id, "mtp")
     state.begin_foreground()
     try:
         future = service.submit(req)
@@ -47443,7 +47457,12 @@ def _inkling_body_takes(name: str) -> bool:
 
 
 def _inkling_stream_steps(
-    state: Any, prompt_ids: list[int], mtpk_kwargs: Mapping[str, Any], *, seed_explicit: bool = True
+    state: Any,
+    prompt_ids: list[int],
+    mtpk_kwargs: Mapping[str, Any],
+    *,
+    seed_explicit: bool = True,
+    speculation_callback: Callable[[str | None], None] | None = None,
 ) -> Any:
     """One request's generation as a stream of the hub: open (the prompt read or the restore, the first token),
     one yield a round until it stops, one yield before it finalizes, then its output.
@@ -47475,7 +47494,12 @@ def _inkling_stream_steps(
     from mtplx.generation import prefill_boundary_hook
 
     # A cold read reports no chunks to its callback; it calls this hook between its spans instead (same spans).
-    with prefill_boundary_hook(hub.between_chunks if hub is not None else None):
+    spec_ctx = nullcontext()
+    if speculation_callback is not None:
+        from mtplx.models.inkling.generation import speculation_mode_hook
+
+        spec_ctx = speculation_mode_hook(speculation_callback)
+    with prefill_boundary_hook(hub.between_chunks if hub is not None else None), spec_ctx:
         stream = calls.open_stream(runtime, prompt_ids, **kwargs)
     job = current_job()
     if job is not None:
@@ -49552,21 +49576,22 @@ def _run_generation_steps(
                         speculation_mode=getattr(state.args, "speculation", None),
                     )
                     _backend_id = getattr(state.runtime, "backend_id", None)
-                    if _admission_block_draft_active:
+                    _ink_spec_cb = None
+                    if _backend_id == "inkling2_loop":
+                        _ink_spec_cb = _in_flight_speculation_callback(state, _rt_rid)
+                    elif _admission_block_draft_active:
                         _note_in_flight_speculation(state, _rt_rid, "block-drafter")
-                    elif _backend_id == "inkling2_loop":
-                        if (
-                            getattr(state.runtime, "dflash2", None) is None
-                            and getattr(state.runtime, "drafter", None) is not None
-                        ):
-                            _note_in_flight_speculation(state, _rt_rid, "mtp")
                     elif _backend_id != "gemma4_assistant":
                         _note_in_flight_speculation(state, _rt_rid, "mtp")
                     if stream_mode:
                         # One stream of the hub: the prompt read here (the decoding
                         # streams' rounds between its chunks), then one yield a round.
                         out = yield from _inkling_stream_steps(
-                            state, prompt_ids, mtpk_kwargs, seed_explicit=seed_is_explicit
+                            state,
+                            prompt_ids,
+                            mtpk_kwargs,
+                            seed_explicit=seed_is_explicit,
+                            speculation_callback=_ink_spec_cb,
                         )
                         from mtplx.generation import _stamp_inkling_speculation_output
 
@@ -49579,7 +49604,15 @@ def _run_generation_steps(
                             speculation_mode=mtpk_kwargs.get("speculation_mode"),
                         )
                     else:
-                        out = generate_mtpk(state.runtime, prompt_ids, **mtpk_kwargs)
+                        _ink_spec_ctx = nullcontext()
+                        if _ink_spec_cb is not None:
+                            from mtplx.models.inkling.generation import (
+                                speculation_mode_hook,
+                            )
+
+                            _ink_spec_ctx = speculation_mode_hook(_ink_spec_cb)
+                        with _ink_spec_ctx:
+                            out = generate_mtpk(state.runtime, prompt_ids, **mtpk_kwargs)
         except PostcommitAbort as _prefill_abort:
             # abort_check tripped inside the prefill. Three arms share it: a
             # client disconnect reuses the exact cancellation path decode
