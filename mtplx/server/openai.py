@@ -49779,6 +49779,10 @@ def _warmup_native_rounds(
         raw_verify_native = bd_adm.get("native_verify_rounds")
 
     nr = _native_rounds(dict(stats))
+    if not isinstance(nr, Mapping):
+        stored_nr = stats.get("native_rounds")
+        if isinstance(stored_nr, Mapping):
+            nr = stored_nr
     if isinstance(nr, Mapping):
         engine_str = str(nr.get("engine") or "")
         disabled = engine_str == "off" or engine_str.startswith("unavailable:")
@@ -49791,10 +49795,17 @@ def _warmup_native_rounds(
             combined = min(draft_native, verify_native)
             return (draft_native >= 1 and verify_native >= 1), combined, disabled
         native_cnt = max(0, int(nr.get("native") or 0))
-        return native_cnt >= 1, native_cnt, disabled
+        mlx_reasons = nr.get("mlx_reasons")
+        no_compiled_lane = (
+            native_cnt == 0
+            and isinstance(mlx_reasons, Mapping)
+            and bool(mlx_reasons)
+            and set(mlx_reasons.keys()) == {"no_compiled_lane"}
+        )
+        return native_cnt >= 1, native_cnt, (disabled or no_compiled_lane)
     for key in ("native_rounds", "verify_native_rounds"):
         raw_val = stats.get(key)
-        if raw_val is not None:
+        if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
             verify_native = max(0, int(raw_val or 0))
             if spec_required:
                 combined = min(draft_native, verify_native)
