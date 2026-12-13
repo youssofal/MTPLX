@@ -35994,21 +35994,26 @@ class _Qwen4BatchedExecutionDriver:
         *,
         committed_len: int | None = None,
         position_base: int | None = None,
+        trunk_offset: int | None = None,
     ) -> bool:
         """True iff ``mtp_cache`` aligns with trunk (full or 128K+ QSA last_window)."""
-        if mtp_cache is None:
+        if not mtp_cache:
             return False
-        trunk_off = cls._cache_offset(cache)
+        trunk_off = (
+            cls._cache_offset(cache) if trunk_offset is None else int(trunk_offset)
+        )
         mtp_off = cls._cache_offset(mtp_cache)
-        if trunk_off is None or mtp_off is None:
+        if trunk_off is None or trunk_off <= 0 or mtp_off is None or mtp_off < 0:
             return False
         if committed_len is not None and trunk_off != int(committed_len):
             return False
         expected_full = max(0, trunk_off - 1)
-        if position_base is None and mtp_cache:
-            raw_base = getattr(mtp_cache[0], "_mtplx_mtp_position_base", None)
+        raw_base = getattr(mtp_cache[0], "_mtplx_mtp_position_base", None)
+        if position_base is None:
             if isinstance(raw_base, int) and raw_base > 0:
                 position_base = raw_base
+        elif isinstance(raw_base, int) and raw_base > 0 and int(position_base) != raw_base:
+            return False
         if position_base is not None and int(position_base) > 0:
             return (mtp_off + int(position_base)) == expected_full
         if mtp_off == expected_full:
@@ -36354,11 +36359,79 @@ class _Qwen4BatchedExecutionDriver:
         # Lazy gathers alone keep the complete source batch alive.
         self._materialize_cache_leaves(detached + (self._active_cache or []), self._active_mtp_cache)
 
+    @staticmethod
+    def _active_trunk_offsets(
+        cache: Sequence[Any] | None, expected_batch: int
+    ) -> Sequence[int] | None:
+        if not cache or expected_batch <= 0:
+            return None
+        for entry in cache:
+            if entry is None:
+                continue
+            offsets = getattr(entry, "offsets", None)
+            if offsets is None:
+                kv = getattr(entry, "kv", None)
+                offsets = getattr(kv, "offsets", None) if kv is not None else None
+            if offsets is not None:
+                return offsets if len(offsets) == expected_batch else None
+        return None
+
+    def _slot_live_for_mtp(self, sid: int) -> bool:
+        live_slot = self._live_slots.get(sid)
+        if live_slot is None or not self._has_mtp(live_slot):
+            return False
+        stop_reason = getattr(live_slot, "stop_reason", None)
+        if stop_reason is not None:
+            from mtplx.engine.contracts import StopReason
+
+            if stop_reason in (StopReason.CANCELLED, StopReason.ERROR):
+                return False
+        meta = getattr(live_slot, "metadata", None)
+        if isinstance(meta, Mapping) and meta.get("memory_stop"):
+            return False
+        ev = getattr(live_slot, "cancel_event", None)
+        return not (ev is not None and callable(getattr(ev, "is_set", None)) and ev.is_set())
+
+    def _private_mtp_aligned_for_slot(
+        self,
+        sid: int,
+        *,
+        trunk_cache: Sequence[Any] | None = None,
+        trunk_offset: int | None = None,
+    ) -> bool:
+        slot_mtp = self._slot_single_mtp_caches.get(sid)
+        if not slot_mtp or not self._slot_live_for_mtp(sid):
+            return False
+        return self._mtp_cache_aligned_with_trunk(
+            trunk_cache,
+            slot_mtp,
+            position_base=self._slot_mtp_position_bases.get(sid),
+            trunk_offset=trunk_offset,
+        )
+
+    def _prune_unaligned_private_mtp(self, ids: Sequence[int]) -> None:
+        if not ids or not self._slot_single_mtp_caches:
+            return
+        offsets = self._active_trunk_offsets(self._active_cache, len(ids))
+        for idx, sid in enumerate(ids):
+            if sid not in self._slot_single_mtp_caches:
+                continue
+            trunk_off = None if offsets is None else offsets[idx]
+            if not self._private_mtp_aligned_for_slot(sid, trunk_offset=trunk_off):
+                self._slot_single_mtp_caches.pop(sid, None)
+                self._slot_mtp_position_bases.pop(sid, None)
+
     def _cohort_has_mtp(self, ids: Sequence[int]) -> bool:
-        return bool(ids) and self._has_mtp() and all(
-            sid in self._slot_single_mtp_caches
-            and self._has_mtp(self._live_slots.get(sid))
-            for sid in ids
+        if not ids or not self._has_mtp() or any(
+            sid not in self._slot_single_mtp_caches for sid in ids
+        ):
+            return False
+        offsets = self._active_trunk_offsets(self._active_cache, len(ids))
+        if offsets is None:
+            return False
+        return all(
+            self._private_mtp_aligned_for_slot(sid, trunk_offset=offsets[idx])
+            for idx, sid in enumerate(ids)
         )
 
     def _sync_active_cohort(self, req_ids: tuple[int, ...]) -> None:
@@ -36385,9 +36458,12 @@ class _Qwen4BatchedExecutionDriver:
             # Fast shrink: every requested slot is already in the active batch.
             if req_set.issubset(old_set):
                 self._retain_cohort(req_ids, park=True)
-                if self._active_mtp_cache is None and self._cohort_has_mtp(req_ids):
-                    mtp_caches = [self._slot_single_mtp_caches.pop(sid) for sid in req_ids]
-                    self._active_mtp_cache = merge_qwen4_caches(mtp_caches, **limits)
+                if self._active_mtp_cache is None:
+                    if self._cohort_has_mtp(req_ids):
+                        mtp_caches = [self._slot_single_mtp_caches.pop(sid) for sid in req_ids]
+                        self._active_mtp_cache = merge_qwen4_caches(mtp_caches, **limits)
+                    else:
+                        self._prune_unaligned_private_mtp(req_ids)
                 return
 
             # Fast append: new slots join the tail of the active cohort.
@@ -36402,15 +36478,13 @@ class _Qwen4BatchedExecutionDriver:
                     self._active_cache, new_caches, **limits
                 )
                 if self._active_mtp_cache is not None:
-                    if all(
-                        sid in self._slot_single_mtp_caches
-                        and self._has_mtp(self._live_slots.get(sid))
-                        and self._mtp_cache_aligned_with_trunk(
-                            new_caches[j],
-                            self._slot_single_mtp_caches[sid],
-                            position_base=self._slot_mtp_position_bases.get(sid),
+                    if (
+                        self._has_mtp()
+                        and all(self._slot_live_for_mtp(old_sid) for old_sid in old_ids)
+                        and all(
+                            self._private_mtp_aligned_for_slot(sid, trunk_cache=new_caches[j])
+                            for j, sid in enumerate(joining)
                         )
-                        for j, sid in enumerate(joining)
                     ):
                         new_mtp = [self._slot_single_mtp_caches.pop(sid) for sid in joining]
                         self._active_mtp_cache = append_qwen4_slot_caches(
@@ -36421,7 +36495,7 @@ class _Qwen4BatchedExecutionDriver:
                         # can keep them synchronized (or invalidate if unaligned).
                         detached = []
                         for idx, old_sid in enumerate(old_ids):
-                            if old_sid in self._live_slots:
+                            if self._slot_live_for_mtp(old_sid):
                                 extracted_mtp = extract_qwen4_slot_cache(
                                     self._active_mtp_cache, idx
                                 )
@@ -36433,13 +36507,17 @@ class _Qwen4BatchedExecutionDriver:
                                 detached.extend(extracted_mtp)
                         self._materialize_cache_leaves(detached, None)
                         for j, sid in enumerate(joining):
-                            if sid in self._slot_single_mtp_caches and not self._mtp_cache_aligned_with_trunk(
-                                new_caches[j],
-                                self._slot_single_mtp_caches[sid],
-                                position_base=self._slot_mtp_position_bases.get(sid),
+                            if sid in self._slot_single_mtp_caches and not self._private_mtp_aligned_for_slot(
+                                sid, trunk_cache=new_caches[j]
                             ):
                                 self._slot_single_mtp_caches.pop(sid, None)
+                                self._slot_mtp_position_bases.pop(sid, None)
                         self._active_mtp_cache = None
+                elif self._cohort_has_mtp(req_ids):
+                    mtp_caches = [self._slot_single_mtp_caches.pop(sid) for sid in req_ids]
+                    self._active_mtp_cache = merge_qwen4_caches(mtp_caches, **limits)
+                else:
+                    self._prune_unaligned_private_mtp(req_ids)
                 self._active_slot_ids = req_ids
                 return
 
@@ -36448,17 +36526,11 @@ class _Qwen4BatchedExecutionDriver:
 
         caches = [self._slot_single_caches.pop(sid) for sid in req_ids]
         self._active_cache = merge_qwen4_caches(caches, **limits)
-        for idx, sid in enumerate(req_ids):
-            if sid in self._slot_single_mtp_caches and not self._mtp_cache_aligned_with_trunk(
-                caches[idx],
-                self._slot_single_mtp_caches[sid],
-                position_base=self._slot_mtp_position_bases.get(sid),
-            ):
-                self._slot_single_mtp_caches.pop(sid, None)
         if self._cohort_has_mtp(req_ids):
             mtp_caches = [self._slot_single_mtp_caches.pop(sid) for sid in req_ids]
             self._active_mtp_cache = merge_qwen4_caches(mtp_caches, **limits)
         else:
+            self._prune_unaligned_private_mtp(req_ids)
             self._active_mtp_cache = None
         self._active_slot_ids = req_ids
 

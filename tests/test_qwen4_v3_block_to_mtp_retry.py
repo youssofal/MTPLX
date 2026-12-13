@@ -304,7 +304,9 @@ def test_solo_block_to_shared_exact_twice_and_return_solo_block_stamped_bank(com
         assert retry1.metadata["v3_mtp_history_start"] == len(p_img) + 1
         while retry1.tokens_generated < 6:
             env.step([(peer1, peer1_st), (retry1, retry1_st)], rounds=1)
-        assert env.driver.isolated_ar_slot_steps == 1 and retry1.metadata["qwen4_drafted_tokens"] > 0
+        assert env.driver.isolated_ar_slot_steps == 1 and env.driver.ar_batched_steps == ar_before
+        assert env.driver._active_slot_ids == (2, 3) and env.driver._active_mtp_cache is not None
+        assert retry1.metadata["qwen4_drafted_tokens"] > 0
 
         # Cold greedy parity check for Turn 2.
         cold_c = env.model.make_cache()
@@ -321,14 +323,35 @@ def test_solo_block_to_shared_exact_twice_and_return_solo_block_stamped_bank(com
         assert e2.live_ref_only and e2.mtp_history_cache_ref[0].offset == 5  # G-1 < G
         assert extract_ring_snapshot_from_entry(e2, len(p_img)) is not None
 
-        # Turn 3: Shared V3 exact #2 restores P from E2 despite G-1 draft rows and preserves ring.
+        # Turn 3: Shared V3 exact #2 (owner-first schedule: solo owner seed -> warm peer fast-append).
         fwds2 = len(env.model.calls)
         retry2, retry2_st, _ = env.prefill(4, p_img, owner=owner, splice=s_img, max_tokens=5)
         assert retry2.prefix_restored_tokens == len(p_img) and len(env.model.calls) == fwds2
+        assert retry2_st.extra.get("seed_mtp_at") == len(p_img)
         assert e2.mtp_history_cache_ref[0].offset == 5
+        ar_t3, iso_t3 = env.driver.ar_batched_steps, env.driver.isolated_ar_slot_steps
+        # Tick 1: owner arrives first and runs its single AR seed step alone.
+        env.step([(retry2, retry2_st)], rounds=1)
+        assert env.driver.ar_batched_steps == ar_t3 + 1 and env.driver.isolated_ar_slot_steps == iso_t3
+        assert env.driver._active_slot_ids == (4,) and env.driver._active_mtp_cache is None
+        assert retry2.metadata["v3_mtp_history_start"] == len(p_img) + 1
+        assert retry2.metadata["qwen4_drafted_tokens"] == 0
+        assert env.driver._slot_single_mtp_caches[4][0].offset == 0
+        assert env.driver._slot_mtp_position_bases[4] == len(p_img)
+        # Tick 2: warm peer joins via fast-append; both enter shared MTP immediately (0 extra AR).
+        fwds_p2 = len(env.model.calls)
+        peer2, peer2_st, _ = env.prefill(7, p_peer, owner=peer, splice=s_peer, max_tokens=10)
+        assert peer2.prefix_restored_tokens == len(p_peer) and len(env.model.calls) == fwds_p2
+        assert "seed_mtp_at" not in peer2_st.extra
+        env.step([(retry2, retry2_st), (peer2, peer2_st)], rounds=1)
+        assert env.driver._active_slot_ids == (4, 7) and env.driver._active_mtp_cache is not None
+        assert env.driver.ar_batched_steps == ar_t3 + 1 and env.driver.isolated_ar_slot_steps == iso_t3
+        assert retry2.metadata["qwen4_drafted_tokens"] > 0 and peer2.metadata["qwen4_drafted_tokens"] > 0
         while retry2.tokens_generated < 5:
-            env.step([(retry2, retry2_st)], rounds=1)
+            env.step([(retry2, retry2_st), (peer2, peer2_st)], rounds=1)
+        assert env.driver.ar_batched_steps == ar_t3 + 1 and list(retry2.emitted_tokens) == expected[:5]
         _, e3_key = env.postcommit(retry2, retry2_st, p_img, s_img, owner)
+        env.driver.release_slot(7)
         e3 = env.bank._entries[e3_key]
         assert e3.mtp_history_cache_ref[0].offset == 4  # G3-1 < G3
         assert extract_ring_snapshot_from_entry(e3, len(p_img)) is not None
@@ -752,3 +775,92 @@ def test_solo_return_ring_rebank_respects_budget_trim_cancel_and_clone(monkeypat
             cache_factory=env.model.make_cache, entry_out=entry_out, retry_drafter=drafter,
         )
         assert hit is not None and hit[1] == len(p8) and entry_out.get("ring") is not None
+
+
+def test_fast_append_private_mtp_guards_and_zero_extract_expense(monkeypatch):
+    """Owner-first fast-append merges _active_mtp_cache only when every private MTP history is
+    proven aligned without extracting active tensors, keeps steady-state ticks free, and stays
+    safe across mixed, unaligned, empty, switched-AR, and cancelled histories."""
+    import mtplx.models.qwen4_exp as qwen4_exp
+
+    monkeypatch.setattr("mtplx.one_copy.one_copy_store_cache", lambda cache: bool(cache))
+
+    def _setup_seeded_owner_and_peer(env, *, peer_has_mtp: bool = True):
+        p_img, s_img = _prompt_with_images(530, (951,))
+        p_peer, s_peer = _prompt_with_images(516, (952,))
+        env.bank_solo_block(p_img, s_img, "own", [5, 1, 2, 3])
+        p0, p0_st, _ = env.prefill(1, p_peer, owner="peer", splice=s_peer, max_tokens=4)
+        env.step([(p0, p0_st)], rounds=1)
+        env.postcommit(p0, p0_st, p_peer, s_peer, "peer")
+        own, own_st, _ = env.prefill(2, p_img, owner="own", splice=s_img, max_tokens=8)
+        env.step([(own, own_st)], rounds=1)  # Solo AR seed -> _active_mtp_cache is None, aligned private MTP
+        assert env.driver._active_slot_ids == (2,) and env.driver._active_mtp_cache is None
+        peer, peer_st, _ = env.prefill(3, p_peer, owner="peer", splice=s_peer, max_tokens=8)
+        if not peer_has_mtp:
+            env.driver._slot_single_mtp_caches.pop(3, None)
+        return own, own_st, peer, peer_st, len(p_img), len(p_peer)
+
+    # 1) Valid aligned owner-first fast-append merges without extract_qwen4_slot_cache,
+    # and steady-state same-IDs ticks skip _cohort_has_mtp completely.
+    orig_extract = qwen4_exp.extract_qwen4_slot_cache
+    orig_merge = qwen4_exp.merge_qwen4_caches
+    with _env(compute_mode="smode_std") as env:
+        _, _, _, _, _, p_len = _setup_seeded_owner_and_peer(env)
+        extracts = []
+        monkeypatch.setattr(qwen4_exp, "extract_qwen4_slot_cache", lambda *a, **kw: (extracts.append(1), orig_extract(*a, **kw))[1])
+        env.driver._sync_active_cohort((2, 3))
+        monkeypatch.setattr(qwen4_exp, "extract_qwen4_slot_cache", orig_extract)
+        assert extracts == [] and env.driver._active_slot_ids == (2, 3)
+        assert env.driver._active_mtp_cache is not None
+        assert env.driver._active_mtp_cache[0].offsets == [0, p_len - 1]
+        checks = []
+        orig_has = env.driver._cohort_has_mtp
+        monkeypatch.setattr(env.driver, "_cohort_has_mtp", lambda *a, **kw: (checks.append(1), orig_has(*a, **kw))[1])
+        env.driver._sync_active_cohort((2, 3))
+        assert checks == []
+
+    # 2) Mixed / unaligned / empty / switched-AR / cancelled histories refuse merge with 0 merge allocs.
+    for case in (
+        "mixed", "unaligned_owner", "unaligned_peer", "tag_mismatch",
+        "empty_mtp", "empty_trunk", "switched_ar", "cancelled", "cancel_event", "memory_stop",
+    ):
+        with _env(compute_mode="smode_std") as env:
+            own, _, peer, _, p_img_len, _ = _setup_seeded_owner_and_peer(env, peer_has_mtp=(case != "mixed"))
+            if case == "unaligned_owner":
+                env.driver._slot_mtp_position_bases.pop(2, None)
+                env.driver._tag_mtp_position_base(env.driver._slot_single_mtp_caches[2], 0)
+            elif case == "unaligned_peer":
+                env.driver._slot_single_mtp_caches[3][0].kv.offset -= 1
+            elif case == "tag_mismatch":
+                env.driver._tag_mtp_position_base(env.driver._slot_single_mtp_caches[2], p_img_len - 1)
+            elif case == "empty_mtp":
+                env.driver._slot_single_mtp_caches[2] = []
+            elif case == "empty_trunk":
+                env.driver._active_cache[0].offsets[0] = 0
+                env.driver._slot_mtp_position_bases.pop(2, None)
+                env.driver._tag_mtp_position_base(env.driver._slot_single_mtp_caches[2], 0)
+            elif case == "switched_ar":
+                peer.metadata["generation_kwargs"]["generation_mode"] = "ar"
+            elif case == "cancelled":
+                own.stop_reason = StopReason.CANCELLED
+            elif case == "cancel_event":
+                own.cancel_event.set()
+            elif case == "memory_stop":
+                own.metadata["memory_stop"] = True
+
+            merges = []
+            monkeypatch.setattr(qwen4_exp, "merge_qwen4_caches", lambda *a, **kw: (merges.append(1), orig_merge(*a, **kw))[1])
+            env.driver._sync_active_cohort((2, 3))
+            monkeypatch.setattr(qwen4_exp, "merge_qwen4_caches", orig_merge)
+            assert merges == [] and env.driver._active_mtp_cache is None, case
+            if case in ("mixed", "switched_ar", "unaligned_peer"):
+                assert 2 in env.driver._slot_single_mtp_caches and env.driver._slot_mtp_position_bases.get(2) == p_img_len
+                if case in ("switched_ar", "unaligned_peer"):
+                    assert 3 not in env.driver._slot_single_mtp_caches
+            else:
+                assert 3 in env.driver._slot_single_mtp_caches and 2 not in env.driver._slot_single_mtp_caches
+            # After releasing cancelled owner, surviving warm peer recovers active MTP cleanly.
+            if case == "cancelled":
+                env.driver.release_slot(2)
+                env.driver._sync_active_cohort((3,))
+                assert env.driver._active_mtp_cache is not None and env.driver._active_slot_ids == (3,)
