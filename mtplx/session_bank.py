@@ -8904,13 +8904,16 @@ class SessionBank:
 
         cancel_failures: list[QueuedPersistenceCancelError] = []
 
-        def _walk(candidates_fn, order_key) -> int:
+        def _walk(candidates_fn, order_key_fn) -> int:
             evicted = 0
             while self._entries and self.total_nbytes > target:
                 candidates = candidates_fn()
                 if not candidates:
                     break
-                victim = min(candidates, key=order_key)
+                refcounts = _pinned_boundary_refcounts(list(self._entries.values()))
+                victim = min(
+                    candidates, key=lambda entry: order_key_fn(entry, refcounts)
+                )
                 before = len(self._entries)
                 try:
                     self._evict_entry(
@@ -8970,10 +8973,8 @@ class SessionBank:
 
         non_terminal = _walk(
             _non_terminal_candidates,
-            lambda entry: (
-                *_entry_pinned_priority(
-                    entry, _pinned_boundary_refcounts(list(self._entries.values()))
-                ),
+            lambda entry, refcounts: (
+                *_entry_pinned_priority(entry, refcounts),
                 entry.last_access_s,
                 -entry.held_nbytes,
                 entry.created_at_s,
@@ -8989,11 +8990,9 @@ class SessionBank:
                 for key, entry in self._entries.items()
                 if key not in protected_keys and _evictable_under_deficit(entry)
             ],
-            lambda entry: (
+            lambda entry, refcounts: (
                 entry.session_id in active,
-                *_entry_pinned_priority(
-                    entry, _pinned_boundary_refcounts(list(self._entries.values()))
-                ),
+                *_entry_pinned_priority(entry, refcounts),
                 entry.last_access_s,
                 -entry.held_nbytes,
                 entry.created_at_s,

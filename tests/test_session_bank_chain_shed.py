@@ -127,3 +127,23 @@ def test_live_referenced_entries_are_never_victims():
     assert bank.shrink_for_admission(0) == (0, 1)
     assert (1, 2, 9, 9) in _keys(bank)
     assert (1, 2, 3, 4, 5) not in _keys(bank)
+
+
+def test_shrink_for_admission_computes_pinned_refcounts_once_per_step(monkeypatch):
+    import mtplx.session_bank as sb
+
+    calls = 0
+    orig = sb._pinned_boundary_refcounts
+
+    def counted(entries):
+        nonlocal calls
+        calls += 1
+        return orig(entries)
+
+    monkeypatch.setattr(sb, "_pinned_boundary_refcounts", counted)
+    bank = _bank()
+    for i in range(6):
+        _put(bank, (i, 1, 2), session_id=f"s{i}", nbytes=100)
+    non_terminal, terminal = bank.shrink_for_admission(400)
+    assert (non_terminal, terminal) == (0, 2)
+    assert calls == 2
