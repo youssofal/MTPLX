@@ -3233,9 +3233,7 @@ class SessionBank:
             )
             self._seed_entry_hits_on_insert(tokens, entry)
             self._entries[tokens] = entry
-            self._release_stale_session_leases(entry)
-            self._supersede_contained_prefixes(tokens)
-            self._evict_if_needed(protected_tokens=tokens)
+            # Record the fallback before any evictions caused by this insertion.
             if reason != "one_copy_lease":
                 self.eviction_log.append(
                     {
@@ -3248,6 +3246,9 @@ class SessionBank:
                         "fallback": "live_reference_lease",
                     }
                 )
+            self._release_stale_session_leases(entry)
+            self._supersede_contained_prefixes(tokens)
+            self._evict_if_needed(protected_tokens=tokens)
             return entry
 
         if keep_live_ref and cache and _one_copy_cache(cache):
