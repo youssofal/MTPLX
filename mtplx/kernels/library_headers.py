@@ -62,12 +62,27 @@ def _root() -> Path:
     return Path(mx.__file__).resolve().parent / "include"
 
 
+_METAL_31_REMOVE_ADDRSPACE_POLYFILL = (
+    "#if !defined(__METAL_VERSION__) || __METAL_VERSION__ < 320\n"
+    "namespace metal {\n"
+    "template <typename T> struct remove_addrspace { using type = T; };\n"
+    "template <typename T> struct remove_addrspace<device T> { using type = T; };\n"
+    "template <typename T> struct remove_addrspace<constant T> { using type = T; };\n"
+    "template <typename T> struct remove_addrspace<threadgroup T> { using type = T; };\n"
+    "template <typename T> using remove_addrspace_t = typename remove_addrspace<T>::type;\n"
+    "}\n"
+    "#endif"
+)
+
+
 def _walk(root, name, done, out):
     """``name``'s lines with every quoted include it reaches expanded once, in order (``out`` None: only mark
     the headers as present)."""
     if name in done:
         return
     done.add(name)
+    if out is not None and name.endswith("integral_constant.h"):
+        out.append(_METAL_31_REMOVE_ADDRSPACE_POLYFILL)
     for line in (root / name).read_text().splitlines():
         found = _QUOTED_INCLUDE.match(line)
         if found:
