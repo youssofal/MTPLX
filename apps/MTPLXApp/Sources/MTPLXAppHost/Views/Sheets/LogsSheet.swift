@@ -109,7 +109,9 @@ struct LogsSheet: View {
         } else {
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
+                    // The visible tail is bounded. Keep its rows materialized so
+                    // accessibility scrolling never walks a stale lazy layout.
+                    VStack(alignment: .leading, spacing: 0) {
                         ForEach(filtered) { entry in
                             row(entry).id(entry.id)
                         }
@@ -117,7 +119,7 @@ struct LogsSheet: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 8)
                 }
-                .onChange(of: filtered.last?.id) { _, newId in
+                .onChange(of: filtered.last?.id, initial: true) { _, newId in
                     guard autoScroll, let newId else { return }
                     withAnimation(.linear(duration: 0.1)) {
                         proxy.scrollTo(newId, anchor: .bottom)
@@ -130,7 +132,7 @@ struct LogsSheet: View {
     @ViewBuilder
     private func row(_ entry: LogEntry) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(timestamp(entry.date))
+            Text(Self.timestamp.string(from: entry.date))
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(Brand.textHighlight.opacity(0.5))
             PillBadge(text: entry.stream.rawValue, tint: tint(for: entry.stream))
@@ -168,9 +170,9 @@ struct LogsSheet: View {
         }
     }
 
-    private func timestamp(_ date: Date) -> String {
+    private static let timestamp: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss.SSS"
-        return formatter.string(from: date)
-    }
+        return formatter
+    }()
 }
