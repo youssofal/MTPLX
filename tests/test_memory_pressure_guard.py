@@ -419,3 +419,269 @@ def test_bank_shrink_protect_active_never_evicts_the_live_session():
     evicted = bank.shrink_to_bytes(0, reason="memory_pressure_critical")
     assert evicted == 2
     assert bank.total_nbytes == 0
+
+
+_GB = 1_000_000_000
+_GIB = 1024**3
+_RAM_128_GIB = 128 * _GIB
+
+
+def _sys_reading(
+    *,
+    compressor_gb: float,
+    available_gb: float = 19.2,
+    free_gb: float | None = None,
+    wired_gib: float = 80.0,
+    at_s: float = 0.0,
+    swap_bytes: int = 0,
+):
+    import mtplx.system_memory as sm
+
+    available = int(round(available_gb * _GB))
+    free = available if free_gb is None else min(available, int(round(free_gb * _GB)))
+    return sm.SystemMemory(
+        available_bytes=available,
+        total_bytes=_RAM_128_GIB,
+        level_percent=20,
+        free_bytes=free,
+        file_backed_bytes=max(0, available - free),
+        wired_bytes=int(round(wired_gib * _GIB)),
+        compressor_bytes=int(round(compressor_gb * _GB)),
+        swap_used_bytes=int(swap_bytes),
+        monotonic_s=float(at_s),
+    )
+
+
+def _run_ticks(state, readings, monkeypatch, *, on_tick=None):
+    import mtplx.system_memory as sm
+
+    monkeypatch.setattr(srv, "_memory_pressure_level", lambda: 1)
+    monkeypatch.setattr(srv, "_SYSTEM_SHORT_INTERVAL_S", 0.001)
+    idx = {"i": 0}
+
+    def reader():
+        i = idx["i"]
+        if i >= len(readings):
+            raise asyncio.CancelledError()
+        idx["i"] = i + 1
+        if on_tick is not None:
+            on_tick(i)
+        return readings[i]
+
+    monkeypatch.setattr(sm, "_reader", reader)
+
+    async def run():
+        try:
+            await srv._memory_pressure_loop(state, interval_s=0.001)
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(run())
+    assert idx["i"] == len(readings)
+
+
+def test_compressor_runaway_reclaims_above_abort_floor_without_arming_abort(monkeypatch):
+    """128 GiB compressor runaway (3.6 -> 44.0 decimal GB, 19.2 GB available):
+    promptly reclaims idle caches and MLX pool on active load while sparing
+    active sessions, queuing no foreground work, and never arming abort."""
+    from pathlib import Path
+    import mlx.core as mx
+
+    from mtplx.batching.cow_prefix import CowPrefixStore, PrefixIdentityKey
+    from mtplx.engine_session import EngineSessionManager
+    from mtplx.session_bank import SessionBank
+
+    pending: dict[str, object] = {}
+    tier = SimpleNamespace(
+        put_entry=lambda *_a, **_kw: True, is_published=lambda _e: False
+    )
+    bank = SessionBank(
+        cold_tier=tier, max_entries=16, max_bytes=12 * _GIB, per_session_max_bytes=10 * _GIB
+    )
+    bank.cold_enqueue_dispatch = lambda job: pending.__setitem__(job.coalesce_key, job)
+    bank.cold_enqueue_cancel = lambda key: 1 if pending.pop(key, None) is not None else 0
+    manager = EngineSessionManager(bank=bank, idle_ttl_s=3600)
+    runtime = SimpleNamespace(model_path=Path("models/example"), mtp_enabled=True)
+
+    def put(sid: str, start: int, gib: int):
+        return bank.put(
+            runtime=runtime, token_ids=list(range(start, start + 500)), cache=[],
+            logits=None, hidden=None, session_id=sid, nbytes_override=gib * _GIB,
+        )
+
+    # Orphaned queued persistence from an idle session already budget-evicted.
+    orphan = put("orphan", 1, 8)
+    busy_entry = put("busy", 10_000, 6)
+    idle_entry = put("idle", 20_000, 4)
+    assert orphan is not None and orphan.token_ids not in bank._entries
+    assert "ssd_cold:orphan" in pending and bank.queued_persistence_bytes == 8 * _GIB
+
+    cow = CowPrefixStore(max_bytes=1 << 30)
+    idle_key = PrefixIdentityKey(token_prefix_hash="idle-cow", prefix_tokens=256, execution_profile_digest="p1")
+    live_key = PrefixIdentityKey(token_prefix_hash="live-cow", prefix_tokens=256, execution_profile_digest="p1")
+    cow.publish(idle_key, [object()], bytes_per_page_override=1024)
+    cow.publish(live_key, [object()], bytes_per_page_override=1024)
+    lease = cow.acquire_lease(live_key, slot_id=1)
+    assert lease is not None
+
+    fg_submits: list[object] = []
+    clear_calls: list[bool] = []
+    monkeypatch.setattr(mx, "clear_cache", lambda: clear_calls.append(True))
+    monkeypatch.setattr(srv, "_engine_busy_signal", lambda _state: True)
+
+    session = manager.get_or_create("busy")
+    assert session.try_begin_generation()
+    state = SimpleNamespace(
+        sessions=manager,
+        dashboard=SimpleNamespace(last_memory_pressure_level=0),
+        v3_cow_prefix_store=cow,
+        model_scheduler=SimpleNamespace(
+            _shutdown=False, submit_foreground=lambda *a, **kw: fg_submits.append((a, kw))
+        ),
+    )
+    readings = [
+        _sys_reading(compressor_gb=3.6, available_gb=19.2, free_gb=6.0, at_s=0.0),
+        *[_sys_reading(compressor_gb=44.0, available_gb=19.2, free_gb=6.0, at_s=10.0 + 2.0 * i) for i in range(4)],
+    ]
+    try:
+        _run_ticks(state, readings, monkeypatch)
+    finally:
+        session.end_generation()
+        lease.release()
+
+    trims = [e for e in getattr(state.dashboard, "memory_guard_events", ()) if e.get("action") == "pressure_trim"]
+    assert len(trims) == 1  # existing guard cadence: once on rising edge, no per-tick thrash
+    assert trims[0]["level"] == 4 and trims[0]["level_source"] == "system_available"
+    assert trims[0]["system_compressor_runaway"] is True
+    assert trims[0]["queued_persistence_released_bytes"] == 8 * _GIB
+    assert trims[0]["cow_prefix_released_bytes"] == 1024
+    assert idle_entry.token_ids not in bank._entries and busy_entry.token_ids in bank._entries
+    assert "ssd_cold:orphan" not in pending and "ssd_cold:idle" not in pending and "ssd_cold:busy" in pending
+    assert cow.lookup(idle_key) is None and cow.lookup(live_key) is not None
+    assert len(clear_calls) == 1 and fg_submits == []
+    assert not srv._pressure_abort_requested(state)
+
+
+def test_healthy_idle_and_quiet_reset_do_not_false_trigger_runaway(monkeypatch):
+    import mlx.core as mx
+
+    clear_calls = []
+    monkeypatch.setattr(mx, "clear_cache", lambda: clear_calls.append(True))
+
+    # 1. Idle desktop compression from boot (3.6 -> 44.0 GB) never trims and
+    # never seeds a false idle baseline for the first active request.
+    busy_flag = {"active": False}
+    monkeypatch.setattr(srv, "_engine_busy_signal", lambda _state: busy_flag["active"])
+    bank = FakeBank(total=8 * _GIB, max_bytes=8 * _GIB)
+    state = make_state(bank)
+    readings = [
+        _sys_reading(compressor_gb=3.6, available_gb=19.2, free_gb=6.0, at_s=0.0),
+        _sys_reading(compressor_gb=44.0, available_gb=19.2, free_gb=6.0, at_s=20.0),
+        _sys_reading(compressor_gb=44.0, available_gb=19.2, free_gb=6.0, at_s=30.0),
+    ]
+    _run_ticks(
+        state,
+        readings,
+        monkeypatch,
+        on_tick=lambda i: busy_flag.__setitem__("active", i >= 2),
+    )
+    assert bank.calls == []
+    assert clear_calls == []
+    assert state.dashboard.last_memory_pressure_level == 1
+
+    # 2. Idle ticks during a >5 min quiet gap must not extend CompressorEpisode's
+    # clock: resuming active work at 25.0 GB starts a fresh episode.
+    busy_schedule = [True, False, False, True]
+    bank2 = FakeBank(total=8 * _GIB, max_bytes=8 * _GIB)
+    state2 = make_state(bank2)
+    readings2 = [
+        _sys_reading(compressor_gb=3.6, available_gb=19.2, free_gb=6.0, at_s=0.0),
+        _sys_reading(compressor_gb=12.0, available_gb=19.2, free_gb=6.0, at_s=150.0),
+        _sys_reading(compressor_gb=20.0, available_gb=19.2, free_gb=6.0, at_s=290.0),
+        _sys_reading(compressor_gb=25.0, available_gb=19.2, free_gb=6.0, at_s=305.0),
+    ]
+    _run_ticks(
+        state2,
+        readings2,
+        monkeypatch,
+        on_tick=lambda i: busy_flag.__setitem__("active", busy_schedule[i]),
+    )
+    assert bank2.calls == []
+    assert clear_calls == []
+    assert state2.dashboard.last_memory_pressure_level == 1
+
+
+def test_sufficient_hold_and_real_abort_unchanged(monkeypatch):
+    import mlx.core as mx
+
+    clear_calls = []
+    monkeypatch.setattr(mx, "clear_cache", lambda: clear_calls.append(True))
+    monkeypatch.setattr(srv, "_engine_busy_signal", lambda _state: True)
+
+    # 1. Sub-runaway growth on a heavy desktop (+14.0 GB < 16 GiB) stays normal.
+    bank = FakeBank(total=8 * _GIB, max_bytes=8 * _GIB)
+    state = make_state(bank)
+    _run_ticks(
+        state,
+        [
+            _sys_reading(compressor_gb=30.0, available_gb=19.2, free_gb=6.0, at_s=0.0),
+            _sys_reading(compressor_gb=44.0, available_gb=19.2, free_gb=6.0, at_s=20.0),
+        ],
+        monkeypatch,
+    )
+    assert bank.calls == []
+    assert clear_calls == []
+    assert state.dashboard.last_memory_pressure_level == 1
+    assert not srv._pressure_abort_requested(state)
+
+    # 2. Pool-sufficient abort hold below abort floor still suppresses abort.
+    monkeypatch.setattr(
+        srv,
+        "_mlx_memory_stats_live",
+        lambda: {"ok": True, "active_memory_bytes": 50 * _GIB, "cache_memory_bytes": 6 * _GIB},
+    )
+    state_pool = make_state(FakeBank(total=0, max_bytes=8 * _GIB))
+    _run_ticks(
+        state_pool,
+        [
+            _sys_reading(compressor_gb=4.0, available_gb=2.0, free_gb=2.0, wired_gib=80.0, at_s=float(i))
+            for i in range(4)
+        ],
+        monkeypatch,
+    )
+    assert not srv._pressure_abort_requested(state_pool)
+
+    # 3. Real abort (below abort floor with empty pool) still arms after 3 ticks.
+    monkeypatch.setattr(
+        srv,
+        "_mlx_memory_stats_live",
+        lambda: {"ok": True, "active_memory_bytes": 50 * _GIB, "cache_memory_bytes": 0},
+    )
+    state_abort = make_state(FakeBank(total=0, max_bytes=8 * _GIB))
+    _run_ticks(
+        state_abort,
+        [
+            _sys_reading(compressor_gb=4.0, available_gb=2.0, free_gb=2.0, wired_gib=80.0, at_s=float(i))
+            for i in range(srv._PRESSURE_ABORT_TICKS)
+        ],
+        monkeypatch,
+    )
+    assert srv._pressure_abort_requested(state_abort)
+
+    # 4. Real compressor_full (>=32 GiB compressed, free < abort floor, growing) still arms.
+    state_full = make_state(FakeBank(total=0, max_bytes=8 * _GIB))
+    _run_ticks(
+        state_full,
+        [
+            _sys_reading(
+                compressor_gb=40.0 + 0.5 * i,
+                available_gb=19.2,
+                free_gb=2.0,
+                wired_gib=80.0,
+                at_s=float(i),
+            )
+            for i in range(srv._PRESSURE_ABORT_TICKS + 1)
+        ],
+        monkeypatch,
+    )
+    assert srv._pressure_abort_requested(state_full)

@@ -31587,6 +31587,15 @@ async def _memory_pressure_loop(
                 system_memory, earlier_system_memory
             )
             system_window.add(system_memory)
+            engine_busy: bool | None = None
+            system_compressor_runaway = False
+            if system_memory is not None and system_memory.compressor_bytes is not None:
+                engine_busy = await asyncio.to_thread(_engine_busy_signal, state)
+                if engine_busy or _v3_live_decoding_count(state) > 0:
+                    episode_base = _compressor_episode(state).note(system_memory)
+                    system_compressor_runaway = _system_compressor_runaway(
+                        system_memory, episode_base
+                    )
             # The sustained abort (below) reads the Mac's supply as the
             # per-chunk check and the admission read it: the engine's own
             # allocator pool counts, because MLX reuses it before it asks the
@@ -31617,6 +31626,11 @@ async def _memory_pressure_loop(
                 if int(system_memory.available_bytes) + pool >= int(abort_floor):
                     system_abort_level = 2
             abort_level = max(abort_level, system_abort_level)
+            if system_compressor_runaway:
+                # Reclaim promptly even while clean file pages keep
+                # available_bytes above the abort floor; abort_level stays
+                # anchored to the real abort criteria computed above.
+                system_level = max(system_level, 4)
             if system_level > level:
                 level = system_level
                 level_source = "system_available"
@@ -31676,16 +31690,12 @@ async def _memory_pressure_loop(
                     # A reclamation step that raises is reported (the review
                     # of 23a94abf: a failed queued-job cancel passed silently).
                     _note_guard_health(state, where="dynamic_ceiling", error=exc)
-            busy = False
-            if 2 <= level < 4:
-                busy = await asyncio.to_thread(_engine_busy_signal, state)
+            if engine_busy is None and (2 <= level < 4 or abort_level >= 4):
+                engine_busy = await asyncio.to_thread(_engine_busy_signal, state)
+            busy = bool(engine_busy) if 2 <= level < 4 else False
             # The guard's own busy is deliberately not computed at CRITICAL
             # (CRITICAL trims never defer); the abort tracker needs it there.
-            critical_busy = (
-                await asyncio.to_thread(_engine_busy_signal, state)
-                if abort_level >= 4
-                else False
-            )
+            critical_busy = bool(engine_busy) if abort_level >= 4 else False
             abort_streak = _note_critical_pressure_tick(
                 state, abort_level, critical_busy, abort_streak
             )
@@ -31693,7 +31703,10 @@ async def _memory_pressure_loop(
             if guard.decide(level, time.monotonic(), busy):
                 bank = getattr(getattr(state, "sessions", None), "bank", None)
                 evicted = 0
+                queued_freed = 0
+                cow_freed = 0
                 trim_error: BaseException | None = None
+                in_flight_sessions = _in_flight_session_ids(state)
                 if bank is not None:
                     target = (
                         0
@@ -31719,7 +31732,7 @@ async def _memory_pressure_loop(
                                 if level >= 4
                                 else "memory_pressure_warning"
                             ),
-                            protect_session_ids=_in_flight_session_ids(state),
+                            protect_session_ids=in_flight_sessions,
                         )
                     except Exception as exc:  # noqa: BLE001
                         # The trim gives back what it can (a queued job it
@@ -31733,8 +31746,38 @@ async def _memory_pressure_loop(
                             if isinstance(receipt_evicted, int)
                             else 0
                         )
+                    cancel_queued = getattr(bank, "cancel_queued_persistence", None)
+                    if (
+                        level >= 4
+                        and callable(cancel_queued)
+                        and int(getattr(bank, "queued_persistence_bytes", 0) or 0) > 0
+                    ):
+                        try:
+                            queued_res = cancel_queued(
+                                None,
+                                keep_session_ids=in_flight_sessions,
+                                reason="memory_pressure_critical",
+                            )
+                            if isinstance(queued_res, dict):
+                                queued_freed = int(queued_res.get("held_bytes") or 0)
+                        except Exception as exc:  # noqa: BLE001
+                            partial = getattr(exc, "receipt", None)
+                            if isinstance(partial, dict):
+                                queued_freed = int(partial.get("held_bytes") or 0)
+                            if trim_error is None:
+                                trim_error = exc
                     _note_guard_health(state, where="pressure_trim", error=trim_error)
                 if level >= 4:
+                    cow_store = getattr(state, "v3_cow_prefix_store", None)
+                    if cow_store is not None and callable(
+                        getattr(cow_store, "evict_unreferenced", None)
+                    ):
+                        try:
+                            cow_freed = max(
+                                0, int(cow_store.evict_unreferenced(target_bytes=0) or 0)
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            LOGGER.warning("cow prefix pressure release: %s", exc)
                     # Under CRITICAL, shedding the buffer pool is not enough:
                     # retrieval weights are whole GB and reload in seconds, so
                     # they are the cheapest large thing to give back. Idle-only
@@ -31752,7 +31795,7 @@ async def _memory_pressure_loop(
                                 )
                         except Exception as exc:
                             LOGGER.warning("retrieval pressure release: %s", exc)
-                if evicted or level >= 4:
+                if evicted or queued_freed or cow_freed or level >= 4:
                     try:
                         import mlx.core as _mx
 
@@ -31771,6 +31814,7 @@ async def _memory_pressure_loop(
                     ),
                     "system_thrashing": bool(system_thrashing),
                     "system_compressor_full": bool(system_compressor_full),
+                    "system_compressor_runaway": bool(system_compressor_runaway),
                     "system_memory": (
                         system_memory.to_dict() if system_memory is not None else None
                     ),
@@ -31781,6 +31825,12 @@ async def _memory_pressure_loop(
                     ),
                     "deferred_s": deferred_s,
                 }
+                if queued_freed > 0:
+                    action_receipt["queued_persistence_released_bytes"] = int(
+                        queued_freed
+                    )
+                if cow_freed > 0:
+                    action_receipt["cow_prefix_released_bytes"] = int(cow_freed)
                 if trim_error is not None:
                     action_receipt["trim_error"] = repr(trim_error)
                     action_receipt["guard_degraded"] = True
