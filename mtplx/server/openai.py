@@ -18638,6 +18638,7 @@ def _maybe_canonicalize_committed_reasoning(
     transcript_stats: Any | None = None,
     strip_tool_call_preamble_text: bool = False,
     session_id: str | None = None,
+    session_source: str | None = None,
     prompt_view: Callable[[Sequence[int]], list[int] | None] | None = None,
     compared_stream: list[tuple[int, ...]] | None = None,
     shared_checkpoint: bool = False,
@@ -18708,7 +18709,7 @@ def _maybe_canonicalize_committed_reasoning(
         return None  # inert: nothing to canonicalize against, no receipt
     try:
         if session_id is None:
-            session_id, _source = sessions.resolve_session_id(
+            session_id, session_source = sessions.resolve_session_id(
                 headers=headers,
                 metadata=metadata,
                 user=_request_extra(request, "user"),
@@ -18809,6 +18810,11 @@ def _maybe_canonicalize_committed_reasoning(
         # say exactly what the client sent, reasoning included, and nothing
         # is put back.
         strict = shared_checkpoint or committed_source == "bank_prefix"
+        reconcile_tool_headers = (
+            not strict
+            and bool(session_id)
+            and session_source == "header.x-mtplx-session-id"
+        )
 
         def splice_onto(
             stream: Sequence[int], cp_before: int, record: dict[str, Any]
@@ -18830,6 +18836,7 @@ def _maybe_canonicalize_committed_reasoning(
                     has_tool_calls=has_tool_calls,
                     strip_tool_call_preamble=strip_tool_call_preamble_text,
                 ),
+                reconcile_tool_headers=reconcile_tool_headers,
             )
 
         spliced = splice_onto(committed, cp_raw, outcome)
@@ -19211,19 +19218,32 @@ def _splice_prompt_onto_committed(
     *,
     substitute_reasoning: bool = False,
     visible_gate: Callable[[str, bool], str] | None = None,
+    reconcile_tool_headers: bool = False,
 ) -> tuple[list[ChatMessage], list[int]] | None:
     """Serve the committed ids for text-identical spans (see
     ``_splice_committed_token_ids``); None when nothing improved."""
     if not _committed_token_splice_enabled():
         return None
-    spliced_ids, receipt = _splice_committed_token_ids(
-        prompt_ids,
-        committed,
-        state.runtime.tokenizer,
-        substitute_reasoning=substitute_reasoning,
-        visible_gate=visible_gate,
-        include_stopped_reason=True,
-    )
+    if getattr(state.runtime.tokenizer, "inkling_protocol", False) is True:
+        from mtplx.models.inkling.protocol import splice_committed
+
+        spliced_ids, receipt = splice_committed(
+            prompt_ids,
+            committed,
+            state.runtime.tokenizer,
+            substitute_reasoning=substitute_reasoning,
+            visible_gate=visible_gate,
+            reconcile_tool_headers=reconcile_tool_headers,
+        )
+    else:
+        spliced_ids, receipt = _splice_committed_token_ids(
+            prompt_ids,
+            committed,
+            state.runtime.tokenizer,
+            substitute_reasoning=substitute_reasoning,
+            visible_gate=visible_gate,
+            include_stopped_reason=True,
+        )
     if not receipt.get("spans"):
         if receipt.get("stopped") or receipt.get("stopped_reason"):
             # The turn walk names why the prompt left the bank where it did.
@@ -58141,6 +58161,7 @@ def create_app(state: ServerState) -> FastAPI:
                     transcript_stats=policy.transcript_stats,
                     strip_tool_call_preamble_text=strip_tool_call_preamble_text,
                     session_id=resolved_session_id,
+                    session_source=resolved_session_source,
                     prompt_view=prompt_view,
                     compared_stream=_compared_stream,
                     # A pixel match may fork under contention. Only restore

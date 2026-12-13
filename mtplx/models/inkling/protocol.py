@@ -340,28 +340,77 @@ def _read_turn(stream, start, stop, words, tokenizer):
                  bool(segments) and not segments[-1][3])
 
 
-def _verdict(sent, banked, substitute_reasoning, visible_gate):
+_TOOL_CALL_KEYS = frozenset(("name", "args"))
+_TOOL_HEADER_MAX_CHARS = 64
+_TOOL_HEADER_RE = re.compile(r"\A[ \t]*[A-Za-z0-9_.:/-]*[ \t]*\Z")
+
+
+def _reconcilable_tool_header(sent_name, sent_call, banked_name):
+    """Whether an explicit same-session banked `<|content_invoke_tool_json|>` header that
+    `Channels` discarded on the wire may stand for the template's canonical `fn.name` header.
+
+    Requires the sent segment to be the template's canonical `{"name", "args"}` render
+    (`sent_name == sent_call["name"]`) and bounds the banked header to a short single-line
+    ASCII identifier/empty token (never multi-word prose, newlines, markup, or arbitrary text)."""
+    return (
+        sent_name == sent_call["name"]
+        and sent_call.keys() == _TOOL_CALL_KEYS
+        and len(banked_name) <= _TOOL_HEADER_MAX_CHARS
+        and _TOOL_HEADER_RE.fullmatch(banked_name) is not None
+    )
+
+
+def _verdict(
+    sent,
+    banked,
+    substitute_reasoning,
+    visible_gate,
+    reconcile_tool_headers=False,
+    *,
+    header_repaired=False,
+):
     """(why the bank's turn may not stand for the sent one, or None; whether it puts back text
-    or reasoning the client did not send). Leading and trailing whitespace never count: the
-    response strips it."""
-    if len(sent.calls) != len(banked.calls) or not all(
-        sent_name == banked_name and same_value(sent_call, banked_call)
-        for (sent_name, sent_call), (banked_name, banked_call) in zip(sent.calls, banked.calls)
-    ):
-        return "tool_call_changed", False
+    or reasoning the client did not send; mismatch category when `tool_call_changed`; count of
+    reconciled drifted tool headers). Leading and trailing whitespace never count: the response
+    strips it.
+
+    A drifted tool-header repair never substitutes reasoning or normalized visible text on its
+    own turn or any newly reachable turn that follows it (`header_repaired=True`), so a session
+    adopted by an anonymous writer can never smuggle another plan into an explicit reader."""
+    if len(sent.calls) != len(banked.calls):
+        return "tool_call_changed", False, "count", 0
+    reconciled_headers = 0
+    header_mismatch = False
+    for (sent_name, sent_call), (banked_name, banked_call) in zip(sent.calls, banked.calls):
+        if sent_call["name"] != banked_call["name"]:
+            return "tool_call_changed", False, "name", 0
+        if not same_value(sent_call, banked_call):
+            return "tool_call_changed", False, "args", 0
+        if sent_name != banked_name:
+            if reconcile_tool_headers and _reconcilable_tool_header(
+                sent_name, sent_call, banked_name
+            ):
+                reconciled_headers += 1
+            else:
+                header_mismatch = True
+    if header_mismatch:
+        return "tool_call_changed", False, "header", 0
     if sent.names != banked.names:
-        return "turn_name_changed", False
+        return "turn_name_changed", False, None, 0
+    allow_substitutions = (
+        substitute_reasoning and not header_repaired and reconciled_headers == 0
+    )
     put_back = False
     if sent.visible.strip() != banked.visible.strip():
-        gate = visible_gate if substitute_reasoning else None
+        gate = visible_gate if allow_substitutions else None
         if gate is None or gate(sent.visible, bool(sent.calls)) != gate(banked.visible, bool(banked.calls)):
-            return "text_changed", False
+            return "text_changed", False, None, 0
         put_back = True
     if sent.reasoning.strip() != banked.reasoning.strip():
-        if not substitute_reasoning:
-            return "reasoning_changed", False
+        if not allow_substitutions:
+            return "reasoning_changed", False, None, 0
         put_back = True
-    return None, put_back
+    return None, put_back, None, reconciled_headers
 
 
 def _turn_start(stream, at, floor, words):
@@ -429,17 +478,34 @@ def answer_floor(prompt_ids, tokenizer):
     return model_pos + 1
 
 
-def splice_committed(prompt_ids, committed, tokenizer, *, substitute_reasoning=False, visible_gate=None):
+def splice_committed(
+    prompt_ids,
+    committed,
+    tokenizer,
+    *,
+    substitute_reasoning=False,
+    visible_gate=None,
+    reconcile_tool_headers=False,
+):
     """Re-express `prompt_ids` with the bank's ids for every assistant turn that says the same
     thing, and return the ids and a receipt.
 
     The contract. Wherever the two streams differ, the assistant turn around that point is read
     from both sides. The bank's turn is served in place of the sent one when
-      - every tool call has the same name and the same parsed payload (`same_value`), in order,
-      - its visible text is the same (or, with `substitute_reasoning`, the same after
-        `visible_gate`, the normalizer the client-echo gate uses), and
-      - its reasoning is the same, or `substitute_reasoning` is set (preserve mode: the model
-        gets back the reasoning the client dropped or changed).
+      - every tool call has the same function name and the same parsed payload (`same_value`),
+        in order, and the same pre-opener header (or, when `reconcile_tool_headers` is set for
+        an explicit same-session reader, a short single-line banked header that `Channels`
+        discarded on the wire when the sent segment is the template's canonical `fn.name`
+        render),
+      - its non-tool assistant names match,
+      - its visible text is the same (or, with `substitute_reasoning` and before any drifted
+        tool-header repair, the same after `visible_gate`, the normalizer the client-echo gate
+        uses), and
+      - its reasoning is the same, or `substitute_reasoning` is set before any drifted
+        tool-header repair (preserve mode: the model gets back the reasoning the client
+        dropped or changed). Once a drifted tool header is repaired, that turn and every
+        newly reachable turn after it require matched reasoning and visible text with zero
+        other substitutions.
     The first turn that fails, or a difference outside any assistant turn (the client changed
     a user, tool or system message), ends the walk: the rest of the prompt is served as sent and
     read again, so the model always sees what the client sent. The result is the bank's ids up
@@ -457,8 +523,8 @@ def splice_committed(prompt_ids, committed, tokenizer, *, substitute_reasoning=F
         return prompt, receipt
     words = dialect(tokenizer)
     p = c = common
-    floor = put_back = 0
-    stopped = None
+    floor = put_back = reconciled_tool_headers = 0
+    stopped = tool_call_mismatch = None
     while p < len(prompt) and c < len(stream):
         if prompt[p] == stream[c]:
             run = common_run_len(prompt, p, stream, c)
@@ -486,9 +552,17 @@ def splice_committed(prompt_ids, committed, tokenizer, *, substitute_reasoning=F
         if sent is None or banked is None:
             stopped = "turn_unreadable"
             break
-        reason, restored = _verdict(sent, banked, substitute_reasoning, visible_gate)
+        reason, restored, mismatch, reconciled = _verdict(
+            sent,
+            banked,
+            substitute_reasoning,
+            visible_gate,
+            reconcile_tool_headers,
+            header_repaired=reconciled_tool_headers > 0,
+        )
         if reason is not None:
             stopped = reason
+            tool_call_mismatch = mismatch
             break
         resume = sent_end
         out_end = banked_end
@@ -524,6 +598,7 @@ def splice_committed(prompt_ids, committed, tokenizer, *, substitute_reasoning=F
         receipt["tokens_in"] += resume - sent_start
         receipt["tokens_out"] += out_end - start
         put_back += int(restored)
+        reconciled_tool_headers += reconciled
         p, c, floor = resume, out_end, out_end
         if banked_closed != sent_closed:
             # The closing sentinel differs right at this turn boundary, so
@@ -535,6 +610,10 @@ def splice_committed(prompt_ids, committed, tokenizer, *, substitute_reasoning=F
         receipt["cp_after"] = int(c)
     if put_back:
         receipt["put_back_turns"] = put_back
+    if reconciled_tool_headers:
+        receipt["reconciled_tool_headers"] = reconciled_tool_headers
     if stopped is not None:
         receipt["stopped"] = stopped
+    if tool_call_mismatch is not None:
+        receipt["tool_call_mismatch"] = tool_call_mismatch
     return list(stream[:c]) + prompt[p:], receipt
