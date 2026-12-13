@@ -756,6 +756,8 @@ class V3Slot:
     hol_bypass_count: int = 0
     admission_waits: int = 0
     prefill_deficit_tokens: int = 0
+    known_uncached_tokens: int | None = None
+    warm_followup_hint: bool = False
     prefill_chunks_run: int = 0
     decode_rounds_run: int = 0
     slot_release_dispatched: bool = False
@@ -911,6 +913,7 @@ class V3SchedulerConfig:
     active_decode_prefill_chunk_tokens: int = DEFAULT_ACTIVE_DECODE_PREFILL_CHUNK_TOKENS
     short_prefill_fast_track_tokens: int = DEFAULT_SHORT_PREFILL_FAST_TRACK_TOKENS
     prefill_drr_quantum_tokens: int = 2048
+    max_prefill_bypass_chunks: int = 4
     max_decode_pause_s: float = DEFAULT_MAX_DECODE_PAUSE_S
     prefill_time_share: float = 0.5
     admission_scan_limit: int = 32
@@ -1593,6 +1596,11 @@ class V3ContinuousScheduler:
         self._last_prefill_slot_id: int | None = None
         self._last_decode_time_s = 0.0
         self._decode_due_s = 0.0
+        self._prefill_since_decode = False
+        self._prefill_bypass_streak = 0
+        self._last_prefill_s = 0.0
+        self._ewma_prefill_s_per_tok: float | None = None
+        self._next_prefill_slot: V3Slot | None = None
         self._shutdown = False
 
         # Multi-queue non-HOL state
@@ -1932,6 +1940,10 @@ class V3ContinuousScheduler:
             self._prefill.clear()
             self._decode_ready.clear()
             self._postcommit.clear()
+            self._prefill_since_decode = False
+            self._prefill_bypass_streak = 0
+            self._last_prefill_s = 0.0
+            self._next_prefill_slot = None
         self.prefix_waiter.shutdown()
         if drain_releases:
             self._drain_pending_slot_releases()
@@ -2499,6 +2511,7 @@ class V3ContinuousScheduler:
                         self._decode_ready.append(slot)
                     else:
                         slot.phase = RequestPhase.PREFILLING
+                        self._resolve_prefill_hints_locked(slot)
                         self._prefill.append(slot)
                     admitted_this_pass = True
                     admitted_any = True
@@ -2542,9 +2555,145 @@ class V3ContinuousScheduler:
             steps = self._decode_budget_s(elapsed_s) / self._last_decode_time_s
             return min(8, max(1, math.ceil(steps)))
 
+    def _has_runnable_decode_locked(self) -> bool:
+        return any(
+            not s.is_terminal and not s.cancel_event.is_set() and s.held_at_release_epoch != self._release_epoch
+            for s in self._decode_ready
+        )
+
+    def _resolve_prefill_hints_locked(self, slot: V3Slot) -> None:
+        """Resolve once-at-admission uncached-tail and warm-followup hints from existing metadata."""
+        matched = int(slot.prompt_tokens_done)
+        coalesced = slot.metadata.get("_coalesced_prefix_tokens")
+        if isinstance(coalesced, int) and not isinstance(coalesced, bool) and coalesced > matched:
+            matched = min(slot.prompt_len, coalesced)
+        obs = slot.metadata.get("request_observability")
+        obs_map = obs if isinstance(obs, Mapping) else None
+        bank_bypass = bool(obs_map.get("request_session_bank_bypass")) if obs_map is not None else False
+        diag = obs_map.get("request_session_prefix_diagnostic") if (obs_map is not None and not bank_bypass) else None
+        diag_map = diag if isinstance(diag, Mapping) else None
+        if diag_map is not None and diag_map.get("exact_prefix_match") is True:
+            dm = diag_map.get("matched_prefix_len")
+            if isinstance(dm, int) and not isinstance(dm, bool) and matched < dm <= slot.prompt_len:
+                matched = dm
+        slot.known_uncached_tokens = max(0, slot.prompt_len - matched) if matched > 0 else None
+
+        warm = False
+        if self.qwen4_capacity is not None and slot.priority == RequestPriority.NORMAL and not bank_bypass:
+            short_limit = self.config.short_prefill_fast_track_tokens
+            known_long = slot.known_uncached_tokens is not None and slot.known_uncached_tokens > short_limit
+            if not known_long and diag_map is not None and diag_map.get("exact_prefix_match") is False:
+                dm = diag_map.get("matched_prefix_len")
+                matched_est = dm if isinstance(dm, int) and not isinstance(dm, bool) and dm > 0 else 0
+                known_long = (slot.prompt_len - matched_est) > short_limit
+            if not known_long:
+                if slot.metadata.get("tool_append"):
+                    warm = True
+                elif obs_map is not None and obs_map.get("live_frontier_result_turn"):
+                    roles = obs_map.get("request_message_roles")
+                    warm = bool(
+                        isinstance(roles, Sequence)
+                        and not isinstance(roles, (str, bytes))
+                        and roles
+                        and roles[-1] in ("tool", "user")
+                    )
+        slot.warm_followup_hint = warm
+
+    def _eff_rem_locked(self, slot: V3Slot) -> int:
+        if not slot.prefill_chunks_run and slot.known_uncached_tokens is not None:
+            return slot.known_uncached_tokens
+        return slot.remaining_prefill_tokens
+
+    def _eff_prio_locked(self, slot: V3Slot) -> int:
+        return int(RequestPriority.FOREGROUND) if (not slot.prefill_chunks_run and slot.warm_followup_hint) else int(slot.priority)
+
+    def _estimate_prefill_chunk_s_locked(self, slot: V3Slot) -> float:
+        eff_rem = self._eff_rem_locked(slot)
+        if eff_rem <= 0:
+            return 0.0
+        chunk = self.config.device_profile.prefill_chunk_tokens_for_context(
+            eff_rem, kv_len=slot.prompt_tokens_done, requested_chunk_cap=self.config.prefill_chunk_tokens,
+        )
+        if int(self.config.active_decode_prefill_chunk_tokens) > 0:
+            chunk = min(chunk, int(self.config.active_decode_prefill_chunk_tokens))
+        toks = min(eff_rem, max(1, chunk))
+        rate_est = toks * self._ewma_prefill_s_per_tok if self._ewma_prefill_s_per_tok is not None else 0.0
+        return max(self._last_prefill_s, rate_est)
+
+    def _is_fast_track_prefill_locked(self, slot: V3Slot) -> bool:
+        if slot.priority >= RequestPriority.FOREGROUND or (not slot.prefill_chunks_run and slot.warm_followup_hint):
+            return True
+        short_limit = self.config.short_prefill_fast_track_tokens
+        if self._eff_rem_locked(slot) > short_limit:
+            return False
+        return not (
+            slot.prompt_tokens_done - slot.prefix_restored_tokens > short_limit
+            and self._estimate_prefill_chunk_s_locked(slot) > self.config.max_decode_pause_s
+        )
+
+    def _eligible_prefill_candidates_locked(self, live_prefill: Sequence[V3Slot], *, has_live_decode: bool) -> Sequence[V3Slot]:
+        if not live_prefill or self._draining is not None:
+            return live_prefill
+        if has_live_decode and self._decode_due_s > 1e-6:
+            override_due = self._prefill_bypass_streak >= max(1, int(self.config.max_prefill_bypass_chunks))
+            if override_due and any(not self._is_fast_track_prefill_locked(s) for s in live_prefill):
+                return ()
+            return [s for s in live_prefill if self._is_fast_track_prefill_locked(s)]
+        return live_prefill
+
+    def _pick_prefill_candidate_locked(self, candidates: Sequence[V3Slot], *, has_live_decode: bool) -> V3Slot:
+        if self._draining is not None and self._draining in candidates:
+            return self._draining
+        if self._prefill_bypass_streak >= max(1, int(self.config.max_prefill_bypass_chunks)):
+            prios = [self._eff_prio_locked(s) for s in candidates]
+            top_prio = max(prios)
+            mixed = any(p < top_prio for p in prios)
+            return min(
+                candidates,
+                key=lambda s: ((self._eff_prio_locked(s) == top_prio) if mixed else False, s.submitted_s, s.slot_id),
+            )
+        chunk = int(self.config.active_decode_prefill_chunk_tokens)
+        drr_threshold = 4 * max(1, int(self.config.prefill_drr_quantum_tokens))
+
+        def _score(slot: V3Slot) -> tuple[int, bool, int, tuple[int, int], float, int]:
+            prio = -self._eff_prio_locked(slot)
+            drr_overdue = (not has_live_decode) and slot.prefill_deficit_tokens >= drr_threshold
+            waiters = (
+                self.prefix_waiter.follower_count(slot.prefix_key)
+                if (slot.is_prefix_leader and not slot.prefix_published and slot.prefix_key is not None)
+                else 0
+            )
+            eff_rem = self._eff_rem_locked(slot)
+            if self.qwen4_capacity is not None and chunk > 0:
+                rem_key = (1, eff_rem) if eff_rem <= chunk else ((eff_rem + chunk - 1) // chunk, 0)
+            else:
+                rem_key = (eff_rem, 0)
+            return (prio, not drr_overdue, 0 if waiters > 0 else 1, rem_key, slot.submitted_s, slot.slot_id)
+
+        return min(candidates, key=_score)
+
+    def _update_prefill_fairness_locked(
+        self, chosen: V3Slot, *, chosen_prio: int, was_forced: bool, consumed: int, had_live_decoders: bool,
+    ) -> None:
+        """Bound consecutive priority/SRPT bypasses to one forced turn and preserve idle full-width DRR."""
+        quantum = max(1, int(self.config.prefill_drr_quantum_tokens))
+        chosen.prefill_deficit_tokens = 0 if had_live_decoders else max(0, chosen.prefill_deficit_tokens - quantum)
+        chosen_order = (chosen.submitted_s, chosen.slot_id)
+        bypassed_other = False
+        for other in self._prefill:
+            if other is chosen or other.is_terminal or other.cancel_event.is_set():
+                continue
+            other_prio = self._eff_prio_locked(other)
+            if (other.submitted_s, other.slot_id) < chosen_order or chosen_prio > other_prio:
+                bypassed_other = True
+            elif not had_live_decoders and consumed > 0 and chosen_prio == other_prio:
+                other.prefill_deficit_tokens += quantum if consumed >= 64 else consumed
+        self._prefill_bypass_streak = 0 if (was_forced or not bypassed_other) else self._prefill_bypass_streak + 1
+
     def _choose_next_action(self, *, after_prefill: bool = False) -> str:
         """Choose between prefill chunk, decode microbatch, or postcommit (non-HOL)."""
         with self._lock:
+            self._next_prefill_slot = None
             if self._deferred_peak_bytes:
                 return "idle"
             if self._draining is not None:
@@ -2552,7 +2701,10 @@ class V3ContinuousScheduler:
                     return "postcommit"
                 if self._draining.held_at_release_epoch == self._release_epoch:
                     return "idle"
-                return "prefill" if self._draining.phase == RequestPhase.PREFILLING else "decode"
+                if self._draining.phase == RequestPhase.PREFILLING:
+                    self._next_prefill_slot = self._draining
+                    return "prefill"
+                return "decode"
             self._prefill = [s for s in self._prefill if not s.is_terminal]
             self._decode_ready = [s for s in self._decode_ready if not s.is_terminal]
             self._postcommit = deque(s for s in self._postcommit if not s.is_terminal)
@@ -2564,8 +2716,12 @@ class V3ContinuousScheduler:
             has_prefill = bool(live_prefill)
             has_decode = bool(live_decode)
             has_post = bool(self._postcommit)
+            if not has_prefill:
+                self._prefill_bypass_streak = 0
             if not has_prefill or not has_decode:
                 self._decode_due_s = 0.0
+                self._prefill_since_decode = False
+                self._last_prefill_s = 0.0
             if not has_prefill and not has_decode:
                 if self._prefill:
                     return "prefill"
@@ -2573,102 +2729,68 @@ class V3ContinuousScheduler:
                     return "decode"
                 return "postcommit" if has_post else "idle"
             if has_prefill and not has_decode:
+                self._next_prefill_slot = self._pick_prefill_candidate_locked(live_prefill, has_live_decode=False)
                 return "prefill"
             # A serial prompt just spent its read time. Service runnable
             # decoders before another read, even a short tool result.
             if after_prefill or not has_prefill:
                 return "decode"
 
-            now = self.clock()
-            oldest_decode = min(
-                (s.last_decode_s if s.last_decode_s is not None else s.submitted_s)
-                for s in live_decode
-            )
-            decode_wait_s = max(0.0, now - oldest_decode)
-            if decode_wait_s >= self.config.max_decode_pause_s:
+            candidates = self._eligible_prefill_candidates_locked(live_prefill, has_live_decode=True)
+            if not candidates:
                 return "decode"
-
-            # Fast-track short interactive prefills (or foreground/tool prefills)
-            # within the decode pause bound so short requests get sub-second TTFT
-            # and bursts of short prompts coalesce into exact runtime B cohorts.
-            has_short_prefill = any(
-                s.remaining_prefill_tokens <= self.config.short_prefill_fast_track_tokens
-                or s.priority >= RequestPriority.FOREGROUND
-                for s in live_prefill
-            )
-            if has_short_prefill:
-                return "prefill"
-
-            # Long prefills interleave cleanly with active decoders so neither
-            # decoding latency nor long-prefill progress stalls.
-            return "decode" if self._decode_due_s > 1e-6 else "prefill"
+            next_slot = self._pick_prefill_candidate_locked(candidates, has_live_decode=True)
+            # Only guard against stacking a second read after a prefill already ran since the
+            # last completed decode, so positive monotonic ticks and over-budget chunks never
+            # starve the first waiting read once decode debt clears.
+            if self._prefill_since_decode:
+                now = self.clock()
+                oldest_decode = min(
+                    (s.last_decode_s if s.last_decode_s is not None else s.submitted_s)
+                    for s in live_decode
+                )
+                decode_wait_s = max(0.0, now - oldest_decode)
+                if (
+                    decode_wait_s >= self.config.max_decode_pause_s
+                    or decode_wait_s + self._estimate_prefill_chunk_s_locked(next_slot)
+                    > self.config.max_decode_pause_s + 1e-6
+                ):
+                    return "decode"
+            self._next_prefill_slot = next_slot
+            return "prefill"
 
     def _select_prefill_slot_locked(self) -> V3Slot | None:
-        """SRPT + Priority + Prefix-Leader boost + DRR anti-starvation selector."""
+        """SRPT + Priority + Prefix-Leader boost + bounded anti-starvation selector."""
         self._prefill = [s for s in self._prefill if not s.is_terminal]
         if not self._prefill:
             return None
-        drr_threshold = 4 * max(1, int(self.config.prefill_drr_quantum_tokens))
-
-        def _score(slot: V3Slot) -> tuple[int, int, int, int, float]:
-            # 1. Anti-starvation DRR override for long prefills repeatedly preempted
-            overdue = slot.prefill_deficit_tokens >= drr_threshold
-            # 2. Request priority tier (higher priority = smaller sort key)
-            prio = -int(slot.priority)
-            # The bank resolves a tool append on its first read. Until
-            # then the apparent remainder includes the entire conversation.
-            if (
-                self.qwen4_capacity is not None and slot.priority == RequestPriority.NORMAL
-                and not slot.prefill_chunks_run and slot.metadata.get("tool_append")
-            ):
-                prio = -int(RequestPriority.FOREGROUND)
-            # 3. Prefix leader with waiting followers unblocks multiple requests at once
-            waiters = (
-                self.prefix_waiter.follower_count(slot.prefix_key)
-                if (slot.is_prefix_leader and not slot.prefix_published and slot.prefix_key is not None)
-                else 0
-            )
-            leader_boost = 0 if waiters > 0 else 1
-            # 4. Shortest Remaining Prefill Time (SRPT)
-            rem = slot.remaining_prefill_tokens
-            # Once overdue, compare Qwen4 prompts in reads. One extra
-            # token must not send a peer to the back of an equal-cost burst.
-            chunk = self.config.active_decode_prefill_chunk_tokens
-            if overdue and self.qwen4_capacity is not None and self._decode_ready and chunk > 0:
-                rem = (rem + chunk - 1) // chunk
-            # 5. FIFO tie-breaker
-            return (not overdue, prio, leader_boost, rem, slot.submitted_s)
-
-        chosen = self._draining or min(self._prefill, key=_score)
-        if self._last_prefill_slot_id is not None and chosen.slot_id != self._last_prefill_slot_id:
-            # Record preemption if the previous prefill slot is still incomplete.
-            prev_still_prefilling = any(
-                s.slot_id == self._last_prefill_slot_id for s in self._prefill
-            )
-            if prev_still_prefilling:
-                self.stats.prefill_preemptions += 1
-        # Credit deficit to any other incomplete prefills waiting behind chosen
-        # so long prompts make guaranteed DRR progress and never starve!
-        for other in self._prefill:
-            if other is chosen:
-                other.prefill_deficit_tokens = max(
-                    0,
-                    other.prefill_deficit_tokens - self.config.prefill_drr_quantum_tokens,
-                )
-            else:
-                other.prefill_deficit_tokens += self.config.prefill_drr_quantum_tokens
-        self._last_prefill_slot_id = chosen.slot_id
-        return chosen
+        live_prefill = [s for s in self._prefill if not s.cancel_event.is_set()]
+        if not live_prefill:
+            return self._prefill[0]
+        has_live_decode = self._has_runnable_decode_locked()
+        candidates = self._eligible_prefill_candidates_locked(live_prefill, has_live_decode=has_live_decode)
+        return self._pick_prefill_candidate_locked(candidates or live_prefill, has_live_decode=has_live_decode)
 
     def _run_one_prefill_chunk(self) -> bool:
         with self._lock:
-            slot = self._select_prefill_slot_locked()
+            pre = self._next_prefill_slot
+            self._next_prefill_slot = None
+            if pre is not None and not pre.is_terminal and pre in self._prefill and (self._draining is None or pre is self._draining):
+                slot = pre
+            else:
+                slot = self._select_prefill_slot_locked()
             if slot is None:
                 return False
             if slot.cancel_event.is_set():
                 # A cancellation raced the initial sweep. Run that sweep on
                 # the next step, outside this lock, before any more writes.
                 return True
+            if self._last_prefill_slot_id is not None and slot.slot_id != self._last_prefill_slot_id:
+                if any(s.slot_id == self._last_prefill_slot_id for s in self._prefill):
+                    self.stats.prefill_preemptions += 1
+            self._last_prefill_slot_id = slot.slot_id
+            chosen_prio = self._eff_prio_locked(slot)
+            was_forced = self._draining is None and self._prefill_bypass_streak >= max(1, int(self.config.max_prefill_bypass_chunks))
             remaining = slot.remaining_prefill_tokens
             cb_chunk = self.config.device_profile.prefill_chunk_tokens_for_context(
                 remaining,
@@ -2725,10 +2847,19 @@ class V3ContinuousScheduler:
                 res = self.hooks.prefill_chunk(slot, token_budget=token_budget, context=ctx)
         except BaseException as exc:
             _detach_exception_traceback(exc)
+            fail_now = self.clock()
             leader_ticket = None
             cancel_leader_ticket = None
             notify_slot = False
             with self._lock:
+                if self._has_runnable_decode_locked():
+                    dt = max(0.0, fail_now - started)
+                    self._prefill_since_decode = True
+                    self._last_prefill_s = dt
+                    self._decode_due_s = min(
+                        self.config.max_decode_pause_s,
+                        self._decode_due_s + self._decode_budget_s(dt),
+                    )
                 if slot.is_terminal:
                     self._remove_from_phase_queues_locked(slot)
                     if (
@@ -2782,8 +2913,14 @@ class V3ContinuousScheduler:
         terminals: list[V3Slot] = []
 
         with self._lock:
-            if self._decode_ready:
-                self._decode_due_s = self._decode_budget_s(ended - started)
+            dt = max(0.0, ended - started)
+            if self._has_runnable_decode_locked():
+                self._prefill_since_decode = True
+                self._last_prefill_s = dt
+                self._decode_due_s = min(
+                    self.config.max_decode_pause_s,
+                    self._decode_due_s + self._decode_budget_s(dt),
+                )
             consumed = max(0, int(res.tokens_consumed))
             slot.prompt_tokens_done = min(slot.prompt_len, slot.prompt_tokens_done + consumed)
             slot.prefill_chunks_run += 1
@@ -2821,6 +2958,16 @@ class V3ContinuousScheduler:
                 )
                 terminals.append(slot)
             else:
+                if consumed >= 64:
+                    rate = dt / float(consumed)
+                    self._ewma_prefill_s_per_tok = (
+                        rate if self._ewma_prefill_s_per_tok is None else 0.7 * self._ewma_prefill_s_per_tok + 0.3 * rate
+                    )
+                if self._draining is None:
+                    self._update_prefill_fairness_locked(
+                        slot, chosen_prio=chosen_prio, was_forced=was_forced,
+                        consumed=consumed, had_live_decoders=has_live_decoders,
+                    )
                 # Publish immutable shared checkpoint as soon as leader reaches boundary!
                 if (
                     slot.is_prefix_leader
@@ -3160,6 +3307,8 @@ class V3ContinuousScheduler:
             self.stats.total_decode_time_s += round_elapsed_s
             self._last_decode_time_s = round_elapsed_s
             self._decode_due_s = max(0.0, self._decode_due_s - round_elapsed_s)
+            self._prefill_since_decode = False
+            self._last_prefill_s = 0.0
 
         if terminals:
             self._notify_terminals(terminals)
@@ -3243,6 +3392,8 @@ class V3ContinuousScheduler:
     ) -> None:
         self._active.pop(slot.request_id, None)
         self._remove_from_phase_queues_locked(slot)
+        if self._next_prefill_slot is slot:
+            self._next_prefill_slot = None
         if self._draining is slot:
             self._draining = None
             self._drain_resume = False
