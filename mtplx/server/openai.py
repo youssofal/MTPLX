@@ -36173,6 +36173,18 @@ class _Qwen4BatchedExecutionDriver:
         if leaves:
             mx.eval(*leaves)
 
+    def _record_coalesced_restore(self, tokens: int) -> None:
+        if tokens <= 0:
+            return
+        waiter = getattr(
+            getattr(getattr(self.state, "v3_scheduler", None), "scheduler", None),
+            "prefix_waiter",
+            None,
+        )
+        record_fn = getattr(waiter, "record_coalesced_tokens", None)
+        if callable(record_fn):
+            record_fn(tokens)
+
     def _emit_prefill_first_token(
         self,
         *,
@@ -36296,13 +36308,14 @@ class _Qwen4BatchedExecutionDriver:
             and not bool(getattr(slot, "prefix_published", False))
             and stop_reason != StopReason.CANCELLED
         )
+        bank_entry = None
         if (
-            (commit_prompt_boundary or is_unpublished_leader)
+            commit_prompt_boundary
             and bank is not None
             and (not finished or is_unpublished_leader)
             and slot_state.extra.get("commit_prompt_prefix", True)
         ):
-            self._commit_slot_cache_to_bank(
+            bank_entry = self._commit_slot_cache_to_bank(
                 bank=bank,
                 identity=slot_state.extra.get("session_bank_identity") or {},
                 token_ids=vision.keys if vision is not None else slot.prompt_ids,
@@ -36313,10 +36326,23 @@ class _Qwen4BatchedExecutionDriver:
                 position_base=self._slot_mtp_position_bases.get(int(slot.slot_id)),
             )
 
+        prefix_aux = None
+        if is_unpublished_leader:
+            shared_plen = int(getattr(slot, "shared_prefix_tokens", 0) or 0)
+            pre_restored = int(getattr(slot, "prefix_restored_tokens", 0) or 0)
+            matched_tokens = (
+                max(0, min(int(slot.prompt_len), shared_plen) - pre_restored)
+                if bank_entry is not None
+                else 0
+            )
+            prefix_aux = {"matched_prefix_tokens": matched_tokens}
+
         return V3PrefillStepResult(
             tokens_consumed=int(tokens_consumed),
             done_prefill=True,
             first_token_emitted=first_emitted,
+            prefix_page_payloads=() if is_unpublished_leader else None,
+            prefix_aux_snapshot=prefix_aux,
             finished=finished,
             stop_reason=stop_reason,
         )
@@ -36351,6 +36377,7 @@ class _Qwen4BatchedExecutionDriver:
             )
         _win_tokens = int(slot_state.extra.get("_mtp_window_tokens") or 0)
         restored_exact_payload: tuple[Any, Any | None, list[Any], list[Any] | None] | None = None
+        coalesced_credit = 0
         with self._lock:
             self._live_slots[sid] = slot
             cache = self._slot_single_caches.get(sid)
@@ -36405,9 +36432,11 @@ class _Qwen4BatchedExecutionDriver:
                     )
                     slot_state.extra["keep_short_prompt"] = keep_short
                     restored = None
+                    restored_via_retry = False
                     if keep_short:
                         try:
                             restored = self._restore_prompt_retry(slot_state, keys, bank, **identity)
+                            restored_via_retry = restored is not None
                         except Exception as exc:
                             LOGGER.warning("Qwen4 prompt checkpoint rejected: %s", exc)
                     try:
@@ -36554,6 +36583,13 @@ class _Qwen4BatchedExecutionDriver:
                                     # pending token must pass the target once.
                                     slot_state.extra["seed_mtp_at"] = prefix_len
                             slot.prefix_restored_tokens = prefix_len
+                            if not restored_via_retry:
+                                coalesced_hint = int(
+                                    slot.metadata.get("_coalesced_prefix_tokens", 0) or 0
+                                )
+                                # A longer hit already belonged to this follower.
+                                if coalesced_hint > 0 and prefix_len == slot.shared_prefix_tokens:
+                                    coalesced_credit = min(prefix_len, coalesced_hint)
                             slot.prefix_matched_tokens = prefix_len
                             slot.prompt_tokens_done = prefix_len
                             slot_state.prompt_tokens_done = prefix_len
@@ -36584,6 +36620,8 @@ class _Qwen4BatchedExecutionDriver:
                 if self._has_mtp():
                     mtp_cache = self.model.make_mtp_cache()
                     self._slot_single_mtp_caches[sid] = mtp_cache
+        if coalesced_credit > 0:
+            self._record_coalesced_restore(coalesced_credit)
         if vision is not None and first_prefill:
             vision.bind(slot, cache)
 
@@ -36618,12 +36656,25 @@ class _Qwen4BatchedExecutionDriver:
 
         start = int(slot.prompt_tokens_done)
         end = min(int(slot.prompt_len), start + max(1, int(token_budget)))
+        shared_boundary = int(getattr(slot, "shared_prefix_tokens", 0) or 0)
+        if (
+            bool(getattr(slot, "is_prefix_leader", False))
+            and not bool(getattr(slot, "prefix_published", False))
+            and shared_boundary > start
+        ):
+            end = min(end, shared_boundary)
         chunk = [int(t) for t in slot.prompt_ids[start:end]]
         if not chunk:
+            empty_leader = (
+                bool(getattr(slot, "is_prefix_leader", False))
+                and not bool(getattr(slot, "prefix_published", False))
+            )
             return V3PrefillStepResult(
                 tokens_consumed=0,
                 done_prefill=True,
                 first_token_emitted=False,
+                prefix_page_payloads=() if empty_leader else None,
+                prefix_aux_snapshot={"matched_prefix_tokens": 0} if empty_leader else None,
                 finished=False,
             )
 
@@ -36726,12 +36777,18 @@ class _Qwen4BatchedExecutionDriver:
             )
         # C5: When a prefix leader reaches its shared prefix boundary mid-prompt,
         # commit the shared prefix snapshot to SessionBank immediately so coalesced
-        # followers woken by V3ContinuousScheduler restore it on their first step.
-        shared_boundary = int(getattr(slot, "shared_prefix_tokens", 0) or 0)
-        if (
+        # followers woken by V3ContinuousScheduler restore it on their first step,
+        # and return empty page payloads so non-COW leader completion never poisons
+        # cow_store with placeholder pages.
+        leader_hit_boundary = (
             bool(getattr(slot, "is_prefix_leader", False))
             and not bool(getattr(slot, "prefix_published", False))
             and shared_boundary > 0
+            and end >= shared_boundary
+        )
+        bank_entry = None
+        if (
+            leader_hit_boundary
             and end == shared_boundary
             and not slot_state.extra.get("_leader_prefix_committed")
             and slot_state.extra.get("session_bank") is not None
@@ -36746,7 +36803,7 @@ class _Qwen4BatchedExecutionDriver:
             if leader_hidden is not None:
                 extra_eval.append(leader_hidden)
             self._materialize_cache_leaves(cache, mtp_cache, extra_eval)
-            self._commit_slot_cache_to_bank(
+            bank_entry = self._commit_slot_cache_to_bank(
                 bank=slot_state.extra.get("session_bank"),
                 identity=slot_state.extra.get("session_bank_identity") or {},
                 token_ids=(vision.keys if vision is not None else slot.prompt_ids)[:end],
@@ -36758,10 +36815,21 @@ class _Qwen4BatchedExecutionDriver:
             )
         else:
             mx.eval(logits)
+        prefix_aux = None
+        if leader_hit_boundary:
+            pre_restored = int(getattr(slot, "prefix_restored_tokens", 0) or 0)
+            matched_tokens = (
+                max(0, shared_boundary - pre_restored)
+                if bank_entry is not None
+                else 0
+            )
+            prefix_aux = {"matched_prefix_tokens": matched_tokens}
         return V3PrefillStepResult(
             tokens_consumed=len(chunk),
             done_prefill=False,
             first_token_emitted=False,
+            prefix_page_payloads=() if leader_hit_boundary else None,
+            prefix_aux_snapshot=prefix_aux,
             finished=False,
         )
 

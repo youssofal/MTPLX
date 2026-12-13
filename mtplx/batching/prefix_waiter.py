@@ -659,7 +659,10 @@ class MtplxPrefixWaiter:
             raise ValueError(f"expected LEADER ticket, got {leader_ticket.role}")
 
         published = checkpoint
-        if published is None and self.cow_store is not None and page_payloads is not None:
+        # Non-COW drivers (e.g. Qwen4 with enable_cow_prefix=False) pass empty
+        # ``page_payloads=()`` so completing a leader flight wakes waiting
+        # followers without publishing placeholder pages into ``cow_store``.
+        if published is None and self.cow_store is not None and page_payloads:
             published = self.cow_store.publish(
                 leader_ticket.key.to_identity(),
                 page_payloads,
@@ -751,12 +754,22 @@ class MtplxPrefixWaiter:
                         slot_id=follower.slot_id,
                         generation=follower.generation,
                     )
-                matched = (
-                    published.prefix_tokens
-                    if published is not None
-                    else follower.key.prefix_tokens
-                )
-                self._tokens_saved_by_coalescing += max(0, int(matched))
+                if published is not None:
+                    matched = published.prefix_tokens
+                    self._tokens_saved_by_coalescing += max(0, int(matched))
+                else:
+                    # Non-COW completions carry no checkpoint yet; credit saved
+                    # tokens only when a woken peer actually consumes shared
+                    # state via ``record_coalesced_tokens``.
+                    raw_matched = (
+                        aux_snapshot.get("matched_prefix_tokens")
+                        if isinstance(aux_snapshot, Mapping)
+                        else None
+                    )
+                    if isinstance(raw_matched, int) and not isinstance(raw_matched, bool):
+                        matched = min(follower.key.prefix_tokens, max(0, raw_matched))
+                    else:
+                        matched = follower.key.prefix_tokens
                 deliveries.append(
                     (
                         follower,
@@ -1015,6 +1028,13 @@ class MtplxPrefixWaiter:
         with self._lock:
             flight = self._flights.get(key.flight_key())
             return len(flight.followers) if flight is not None else 0
+
+    def record_coalesced_tokens(self, tokens: int) -> None:
+        """Credit actual prefix tokens reused by a woken non-COW follower."""
+        n = max(0, int(tokens))
+        if n > 0:
+            with self._lock:
+                self._tokens_saved_by_coalescing += n
 
     def shutdown(self) -> None:
         """Refuse all pending followers cleanly outside locks."""
