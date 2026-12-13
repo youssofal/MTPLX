@@ -50,10 +50,13 @@ kernel with the chain on random rows at 2 to 16 rows in both element types;
 layer's own weights, in each context the layer is then bound for, with the
 capture rows on.  A layer that fails keeps its six launches and is counted.
 
-Scope: 2 to 16 rows, batch 1, no mask, no boundary capture inside the window,
-inside a compiled step or the eager verify forward.  Text and image turns run
-the same GDN layers.  One row keeps the pack's own one-launch step; 17 rows
-and more keep the staged chain (their conv parent is another lowering).
+Scope: 2 to 16 rows at batch 1 (fused conv for 2 to 6, stock conv for 7 to 16),
+and 1 to 16 rows at batch 2 to 64 (stock conv matching the base multi-stream
+layer bit for bit, up to 65,535 threadgroups ``B * HV``), no mask, no boundary
+capture inside the window, inside a compiled step, eager verify forward, or
+eager batched decode.  Text and image turns run the same GDN layers.  Batch-1
+one-row keeps the pack's own one-launch step; 17 rows and more keep the staged
+chain (their conv parent is another lowering).
 """
 
 from __future__ import annotations
@@ -72,9 +75,12 @@ logger = logging.getLogger(__name__)
 
 CUT = "gdn_rows"
 
-#: Rows the kernel serves (2 to 16).
+#: Rows the kernel serves (2 to 16 at batch 1; 1 to 16 at batch >= 2).
 MIN_ROWS = 2
+MIN_BATCHED_ROWS = 1
 MAX_ROWS = 16
+MAX_BATCH = 64
+_MAX_METAL_GRID_TGS = 65_535
 
 #: Contexts a layer can be bound for.  The eager one-row forward is not here:
 #: one row is not this kernel's.
@@ -113,6 +119,32 @@ def threadgroup_memory_bytes(rows: int, head_dim: int = _HD) -> int:
     return 4 * s * hd * 2 + s * 8 * 4 + 2 * s * 4
 
 
+def batch_bounds_supported(
+    batch_size: int,
+    rows: int,
+    hv: int,
+    hk: int,
+    hd: int = _HD,
+    *,
+    threads: int = THREADS,
+) -> bool:
+    """Live dispatch bounds shared by ``forward`` and tests (M1 to M5 safe)."""
+
+    b = int(batch_size)
+    s = int(rows)
+    t = int(threads)
+    min_s = MIN_ROWS if b == 1 else MIN_BATCHED_ROWS
+    return (
+        geometry_supported(hv, hk, hd)
+        and 1 <= b <= MAX_BATCH
+        and min_s <= s <= MAX_ROWS
+        and 1 <= b * int(hv) <= _MAX_METAL_GRID_TGS
+        and t in THREAD_LAYOUTS
+        and t <= M1_MAX_THREADS_PER_THREADGROUP
+        and threadgroup_memory_bytes(s, hd) <= 32 * 1024
+    )
+
+
 def _dims(hv: int, hk: int, hd: int) -> tuple[int, int, int, int, int, int]:
     """Validate and expand ``(hv, hk, hd)`` into ``(hv, hk, hd, qk, v_dim, c)``."""
 
@@ -141,9 +173,21 @@ def _infer_dims(qkv_rows: mx.array, a_rows: mx.array, hd: int) -> tuple[int, int
     hk = rem // (2 * hd_i)
     return _dims(hv, hk, hd_i)
 
-_STATE: dict[str, Any] = {"installed": False, "layers": 0, "bound": 0, "contexts": (), "reasons": {}}
+_STATE: dict[str, Any] = {
+    "installed": False,
+    "layers": 0,
+    "bound": 0,
+    "batched_bound": 0,
+    "batched_proved": False,
+    "batched_reason": None,
+    "inline_silu": {},
+    "contexts": (),
+    "reasons": {},
+}
 #: True while a probe evaluates the six-launch chain: nothing is served then.
 _PROBING = [False]
+#: Probed inline-SiLU exactness per (dtype, context), populated outside traces.
+_INLINE_SILU_CACHE: dict[tuple[Any, str], bool] = {}
 
 _OPS_HEADERS = {
     "Exp": "mlx/backend/metal/kernels/unary_ops.h",
@@ -176,6 +220,33 @@ def _library_ops() -> tuple[Optional[str], Optional[str]]:
     if "metal::precise::exp" not in parts[0] or "log1p(" not in parts[1]:
         return None, "the installed Exp or LogAddExp operator is not the one this kernel was proven against"
     return "".join(parts), None
+
+
+@lru_cache(maxsize=1)
+def _sigmoid_op() -> tuple[Optional[str], Optional[str]]:
+    """``(source, None)`` with the installed library's ``Sigmoid`` operator, or ``(None, reason)``."""
+
+    from pathlib import Path
+
+    try:
+        root = Path(mx.__file__).resolve().parent / "include"
+        text = (root / _OPS_HEADERS["Exp"]).read_text()
+        start = text.index("struct Sigmoid {")
+        end = text.index("};", start) + 2
+        body = text[start:end]
+        if "template <typename T>" not in body or "metal::exp" not in body:
+            return None, "the installed Sigmoid operator is not the template this kernel calls"
+        return body.replace("struct Sigmoid {", "struct GdnRowsSigmoid {", 1) + "\n", None
+    except (OSError, ValueError) as exc:
+        return None, f"the installed MLX Sigmoid operator is not readable here ({type(exc).__name__}: {exc})"
+
+
+_SILU_OP = r"""
+template <typename T>
+inline T gdn_rows_silu(T x) {
+    return x * GdnRowsSigmoid()(x);
+}
+"""
 
 
 #: The decay of one (row, head) exactly as the compiled chain computes it:
@@ -321,9 +392,13 @@ _SOURCE = r"""
     const uint tid = thread_position_in_threadgroup.x;
     const uint sg = tid / 32u;
     const uint lane = tid % 32u;
-    const uint hv = threadgroup_position_in_grid.z;
+    const uint bhv = threadgroup_position_in_grid.z;
+    const uint b = bhv / (uint)HV;
+    const uint hv = bhv % (uint)HV;
     const uint hk = hv / (uint)HV_PER_HK;
-    const bool owner = (hv % (uint)HV_PER_HK) == 0u;   // one writer per q/k channel
+    const bool owner = (hv % (uint)HV_PER_HK) == 0u;   // one writer per (b, hk) channel
+    const size_t row0 = (size_t)b * (size_t)S;
+    const size_t st0 = (size_t)b * 3u;
     const size_t XS = (size_t)xnew_strides[0];         // elements between rows
     const size_t ZS = (size_t)zrow_strides[0];
     const size_t AS = (size_t)arow_strides[0];
@@ -342,8 +417,8 @@ _SOURCE = r"""
     threadgroup float decay[S];
     threadgroup float beta[S];
 
-    // stream(t): t < 3 is conv state row t, else this forward's row t - 3
-    #define GDN_STREAM(t, g) ((t) < 3 ? (float)state[(size_t)((t) * C + (g)) * SS] : (float)xnew[(size_t)((t) - 3) * XS + (g)])
+    // stream(t): t < 3 is conv state row t of stream b, else this forward's row t - 3
+    #define GDN_STREAM(t, g) ((t) < 3 ? (float)state[((st0 + (size_t)(t)) * (size_t)C + (g)) * SS] : (float)xnew[(row0 + (size_t)((t) - 3)) * XS + (g)])
 
     // ---- conv + silu over this head's q, k and v channels, every row ----
     float own[S];
@@ -376,15 +451,15 @@ _SOURCE = r"""
             if (i >= 2u * (uint)HD) {
                 const T v_val = (T)sv;
                 vn[s * HD + (i - 2u * (uint)HD)] = v_val;
-                v_out[(size_t)s * (C - 2 * QK) + (g - 2u * (uint)QK)] = v_val;
+                v_out[(row0 + (size_t)s) * (size_t)(C - 2 * QK) + (g - 2u * (uint)QK)] = v_val;
             } else {
                 own[s] = sv;
             }
         }
         if (i >= 2u * (uint)HD || owner) {
-            state_out[0 * C + g] = (T)GDN_STREAM(S + 0, g);
-            state_out[1 * C + g] = (T)GDN_STREAM(S + 1, g);
-            state_out[2 * C + g] = (T)GDN_STREAM(S + 2, g);
+            state_out[(st0 + 0u) * (size_t)C + g] = (T)GDN_STREAM(S + 0, g);
+            state_out[(st0 + 1u) * (size_t)C + g] = (T)GDN_STREAM(S + 1, g);
+            state_out[(st0 + 2u) * (size_t)C + g] = (T)GDN_STREAM(S + 2, g);
         }
     }
     #undef GDN_STREAM
@@ -397,10 +472,10 @@ _SOURCE = r"""
     }
     // the two gates of each row, one thread a row
     if (tid < (uint)S) {
-        const T a = arow[(size_t)tid * AS + hv];
-        const T b = brow[(size_t)tid * BS + hv];
+        const T a = arow[(row0 + (size_t)tid) * AS + hv];
+        const T bv = brow[(row0 + (size_t)tid) * BS + hv];
         decay[tid] = gdn_rows_decay(static_cast<float>(A_log[hv]), a, dt_bias[hv]);
-        beta[tid] = (float)beta_table[as_type<ushort>(b)];
+        beta[tid] = (float)beta_table[as_type<ushort>(bv)];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -418,13 +493,13 @@ _SOURCE = r"""
                 const T value = (T)(normed * inv_scale);
                 qn[s * HD + tid] = value;
                 if (owner) {
-                    q_out[(size_t)s * QK + hk * (uint)HD + tid] = value;
+                    q_out[(row0 + (size_t)s) * (size_t)QK + hk * (uint)HD + tid] = value;
                 }
             } else {
                 const T value = (T)normed;
                 kn[s * HD + (tid - (uint)HD)] = value;
                 if (owner) {
-                    k_out[(size_t)s * QK + hk * (uint)HD + (tid - (uint)HD)] = value;
+                    k_out[(row0 + (size_t)s) * (size_t)QK + hk * (uint)HD + (tid - (uint)HD)] = value;
                 }
             }
         }
@@ -434,7 +509,7 @@ _SOURCE = r"""
     // ---- delta recurrence: a simdgroup owns state rows sg, sg + NSG, ...;
     //      a lane owns four consecutive key columns of each ----
     GdnDeltaRecurrence<T, StT, S, HD, NSG, (S <= 8)>::run(
-        hv, sg, lane, DS, dstate, dstate_out, qn, kn, vn, outv, decay, beta);
+        bhv, sg, lane, DS, dstate, dstate_out, qn, kn, vn, outv, decay, beta);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // ---- RMS norm of each row's 128 outputs and the sigmoid output gate:
@@ -455,9 +530,9 @@ _SOURCE = r"""
             const uint e = 4u * lane + i;
             const T unit = static_cast<T>(float(values[i]) * inv);
             const T normed = norm_w[e] * unit;
-            const T z = zrow[(size_t)row * ZS + hv * (uint)HD + e];
+            const T z = zrow[(row0 + (size_t)row) * ZS + hv * (uint)HD + e];
             const float gate = gate_table[as_type<ushort>(z)];
-            y[(size_t)row * (HV * HD) + hv * (uint)HD + e] = (T)(gate * float(normed));
+            y[(row0 + (size_t)row) * (size_t)(HV * HD) + hv * (uint)HD + e] = (T)(gate * float(normed));
         }
     }
 """
@@ -475,9 +550,13 @@ _SOURCE_STOCK_CONV = r"""
     const uint tid = thread_position_in_threadgroup.x;
     const uint sg = tid / 32u;
     const uint lane = tid % 32u;
-    const uint hv = threadgroup_position_in_grid.z;
+    const uint bhv = threadgroup_position_in_grid.z;
+    const uint b = bhv / (uint)HV;
+    const uint hv = bhv % (uint)HV;
     const uint hk = hv / (uint)HV_PER_HK;
-    const bool owner = (hv % (uint)HV_PER_HK) == 0u;   // one writer per q/k channel
+    const bool owner = (hv % (uint)HV_PER_HK) == 0u;   // one writer per (b, hk) channel
+    const size_t row0 = (size_t)b * (size_t)S;
+    const size_t st0 = (size_t)b * 3u;
     const size_t XS = (size_t)xnew_strides[0];         // elements between rows
     const size_t ZS = (size_t)zrow_strides[0];
     const size_t AS = (size_t)arow_strides[0];
@@ -492,7 +571,7 @@ _SOURCE_STOCK_CONV = r"""
     threadgroup float decay[S];
     threadgroup float beta[S];
 
-    #define GDN_STREAM(t, g) ((t) < 3 ? (float)state[(size_t)((t) * C + (g)) * SS] : (float)xnew[(size_t)((t) - 3) * XS + (g)])
+    #define GDN_STREAM(t, g) ((t) < 3 ? (float)state[((st0 + (size_t)(t)) * (size_t)C + (g)) * SS] : (float)xnew[(row0 + (size_t)((t) - 3)) * XS + (g)])
 
     // ---- stock depthwise conv1d (rounded to T) + live nn.silu table ----
     for (uint i = tid; i < 3u * (uint)HD; i += (uint)THREADS) {
@@ -515,29 +594,33 @@ _SOURCE_STOCK_CONV = r"""
             acc = metal::fma(GDN_STREAM(s + 2, g), w2, acc);
             acc = metal::fma(GDN_STREAM(s + 3, g), w3, acc);
             const T conv = (T)acc;
+#if USE_INLINE_SILU
+            const T sv = gdn_rows_silu(conv);
+#else
             const T sv = silu_table[as_type<ushort>(conv)];
+#endif
             if (i < (uint)HD) {
                 qn[s * HD + i] = sv;
             } else if (i < 2u * (uint)HD) {
                 kn[s * HD + (i - (uint)HD)] = sv;
             } else {
                 vn[s * HD + (i - 2u * (uint)HD)] = sv;
-                v_out[(size_t)s * (C - 2 * QK) + (g - 2u * (uint)QK)] = sv;
+                v_out[(row0 + (size_t)s) * (size_t)(C - 2 * QK) + (g - 2u * (uint)QK)] = sv;
             }
         }
         if (i >= 2u * (uint)HD || owner) {
-            state_out[0 * C + g] = (T)GDN_STREAM(S + 0, g);
-            state_out[1 * C + g] = (T)GDN_STREAM(S + 1, g);
-            state_out[2 * C + g] = (T)GDN_STREAM(S + 2, g);
+            state_out[(st0 + 0u) * (size_t)C + g] = (T)GDN_STREAM(S + 0, g);
+            state_out[(st0 + 1u) * (size_t)C + g] = (T)GDN_STREAM(S + 1, g);
+            state_out[(st0 + 2u) * (size_t)C + g] = (T)GDN_STREAM(S + 2, g);
         }
     }
     #undef GDN_STREAM
 
     if (tid < (uint)S) {
-        const T a = arow[(size_t)tid * AS + hv];
-        const T b = brow[(size_t)tid * BS + hv];
+        const T a = arow[(row0 + (size_t)tid) * AS + hv];
+        const T bv = brow[(row0 + (size_t)tid) * BS + hv];
         decay[tid] = gdn_rows_decay(static_cast<float>(A_log[hv]), a, dt_bias[hv]);
-        beta[tid] = (float)beta_table[as_type<ushort>(b)];
+        beta[tid] = (float)beta_table[as_type<ushort>(bv)];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -563,7 +646,7 @@ _SOURCE_STOCK_CONV = r"""
                 const T value = q_scale * (T)(vals[j] * inv);
                 buf[e] = value;
                 if (owner) {
-                    q_out[(size_t)s * QK + hk * (uint)HD + e] = value;
+                    q_out[(row0 + (size_t)s) * (size_t)QK + hk * (uint)HD + e] = value;
                 }
             }
         } else {
@@ -572,7 +655,7 @@ _SOURCE_STOCK_CONV = r"""
                 const T value = (T)(vals[j] * inv);
                 buf[e] = value;
                 if (owner) {
-                    k_out[(size_t)s * QK + hk * (uint)HD + e] = value;
+                    k_out[(row0 + (size_t)s) * (size_t)QK + hk * (uint)HD + e] = value;
                 }
             }
         }
@@ -581,7 +664,7 @@ _SOURCE_STOCK_CONV = r"""
 
     // ---- delta recurrence (identical arithmetic order to _SOURCE) ----
     GdnDeltaRecurrence<T, StT, S, HD, NSG, (S <= 8)>::run(
-        hv, sg, lane, DS, dstate, dstate_out, qn, kn, vn, outv, decay, beta);
+        bhv, sg, lane, DS, dstate, dstate_out, qn, kn, vn, outv, decay, beta);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // ---- RMS norm of each row's 128 outputs and the sigmoid output gate ----
@@ -601,9 +684,9 @@ _SOURCE_STOCK_CONV = r"""
             const uint e = 4u * lane + i;
             const T unit = static_cast<T>(float(values[i]) * inv);
             const T normed = norm_w[e] * unit;
-            const T z = zrow[(size_t)row * ZS + hv * (uint)HD + e];
+            const T z = zrow[(row0 + (size_t)row) * ZS + hv * (uint)HD + e];
             const float gate = gate_table[as_type<ushort>(z)];
-            y[(size_t)row * (HV * HD) + hv * (uint)HD + e] = (T)(gate * float(normed));
+            y[(row0 + (size_t)row) * (size_t)(HV * HD) + hv * (uint)HD + e] = (T)(gate * float(normed));
         }
     }
 """
@@ -664,17 +747,40 @@ def _kernel(eps: float, threads: int, hv: int = _HV, hk: int = _HK, hd: int = _H
     )
 
 
+# Standalone inline SiLU check kernel: one thread per 16-bit bit pattern.
+_SILU_SOURCE = r"""
+    const uint index = thread_position_in_grid.x;
+    out[index] = gdn_rows_silu(values[index]);
+"""
+
+
 @lru_cache(maxsize=None)
-def _kernel_stock_conv(eps: float, threads: int, hv: int = _HV, hk: int = _HK, hd: int = _HD):
+def _kernel_stock_conv(
+    eps: float,
+    threads: int,
+    hv: int = _HV,
+    hk: int = _HK,
+    hd: int = _HD,
+    *,
+    inline_silu: bool = False,
+):
     ops, why = _library_ops()
     if ops is None:
         raise RuntimeError(why)
+    sig_hdr = ""
+    if inline_silu:
+        sig, sig_why = _sigmoid_op()
+        if sig is None:
+            raise RuntimeError(sig_why)
+        sig_hdr = sig + _SILU_OP
     hv_i, hk_i, hd_i, qk, _v_dim, c = _dims(hv, hk, hd)
     hv_per_hk = hv_i // hk_i
     suffix = "" if (hv_i, hk_i, hd_i) == (_HV, _HK, _HD) else f"_hv{hv_i}_hk{hk_i}_hd{hd_i}"
     header = (
         ops
+        + sig_hdr
         + _DECAY
+        + f"#define USE_INLINE_SILU {1 if inline_silu else 0}\n"
         + f"constant constexpr float NORM_EPS = {_eps_literal(eps)};\n"
         + f"constant constexpr int THREADS = {int(threads)};\n"
         + f"constant constexpr int C = {c};\n"
@@ -683,27 +789,44 @@ def _kernel_stock_conv(eps: float, threads: int, hv: int = _HV, hk: int = _HK, h
         + f"constant constexpr int HV = {hv_i};\n"
         + f"constant constexpr int HV_PER_HK = {hv_per_hk};\n"
     )
+    input_names = [
+        "xnew",
+        "zrow",
+        "arow",
+        "brow",
+        "state",
+        "cw",
+        "A_log",
+        "dt_bias",
+        "dstate",
+        "norm_w",
+        "beta_table",
+        "gate_table",
+    ]
+    if not inline_silu:
+        input_names.append("silu_table")
+    tag = "sc" if inline_silu else "sct"
     return mx.fast.metal_kernel(
-        name=f"mtplx_gdn_rows_fused_sc_t{int(threads)}{suffix}",
-        input_names=[
-            "xnew",
-            "zrow",
-            "arow",
-            "brow",
-            "state",
-            "cw",
-            "A_log",
-            "dt_bias",
-            "dstate",
-            "norm_w",
-            "beta_table",
-            "gate_table",
-            "silu_table",
-        ],
+        name=f"mtplx_gdn_rows_fused_{tag}_t{int(threads)}{suffix}",
+        input_names=input_names,
         output_names=["y", "state_out", "dstate_out", "q_out", "k_out", "v_out"],
         header=header,
         source=_SOURCE_STOCK_CONV,
         ensure_row_contiguous=False,
+    )
+
+
+@lru_cache(maxsize=1)
+def _silu_kernel():
+    sig, why = _sigmoid_op()
+    if sig is None:
+        raise RuntimeError(why)
+    return mx.fast.metal_kernel(
+        name="mtplx_gdn_rows_silu",
+        input_names=["values"],
+        output_names=["out"],
+        header=sig + _SILU_OP,
+        source=_SILU_SOURCE,
     )
 
 
@@ -846,23 +969,54 @@ def rows_step(
     context: str,
     threads: Optional[int] = None,
     stock_conv: bool = False,
+    inline_silu: Optional[bool] = None,
 ):
-    """One launch for ``S`` rows of a GDN layer.
+    """One launch for ``S`` rows (or ``[B, S]`` batched rows) of a GDN layer.
 
-    ``qkv_rows [S, C]``, ``z_rows [S, HV*HD]``, ``a_rows`` and ``b_rows
-    [S, HV]`` as the input projection wrote them (contiguous, or column slices
-    of one wider array: any row stride); ``conv_state [3, C]``; ``conv_w
-    [C, 4]``; ``delta_state [HV, HD, HD]`` float32.  Returns ``(y [S,
-    HV*HD], conv state [3, C], delta state [HV, HD, HD], q [S, QK], k
-    [S, QK], v [S, HV*HD])``.
+    Accepts either legacy 2D ``[S, C]`` (batch 1) or 3D ``[B, S, C]`` inputs as
+    the fused input projection wrote them (contiguous, or column slices of one
+    wider array: any row stride).  ``conv_state`` is ``[3, C]`` or ``[B, 3, C]``;
+    ``conv_w [C, 4]``; ``delta_state`` is ``[HV, HD, HD]`` or ``[B, HV, HD, HD]``
+    float32.  Returns ``(y, conv state, delta state, q, k, v)`` matching the
+    input rank (2D/3D for batch 1 legacy calls, 3D/4D for 3D batched calls).
     """
 
-    rows = int(qkv_rows.shape[0])
+    batched = qkv_rows.ndim == 3
+    if batched:
+        if z_rows.ndim != 3 or a_rows.ndim != 3 or b_rows.ndim != 3:
+            raise ValueError(
+                f"inconsistent gdn_rows ranks: qkv={qkv_rows.shape}, z={z_rows.shape}, a={a_rows.shape}, b={b_rows.shape}"
+            )
+        batch = int(qkv_rows.shape[0])
+        rows = int(qkv_rows.shape[1])
+        if (
+            tuple(z_rows.shape[:2]) != (batch, rows)
+            or tuple(a_rows.shape[:2]) != (batch, rows)
+            or tuple(b_rows.shape[:2]) != (batch, rows)
+        ):
+            raise ValueError(
+                f"inconsistent gdn_rows batch/row shapes: qkv={qkv_rows.shape}, z={z_rows.shape}, "
+                f"a={a_rows.shape}, b={b_rows.shape}"
+            )
+    elif qkv_rows.ndim == 2:
+        batch = 1
+        rows = int(qkv_rows.shape[0])
+    else:
+        raise ValueError(f"gdn_rows expects 2D or 3D qkv_rows, got shape {qkv_rows.shape}")
+
     dtype = qkv_rows.dtype
     hv, hk, hd, qk, v_dim, c = _infer_dims(qkv_rows, a_rows, int(norm_w.shape[-1]))
     if int(z_rows.shape[-1]) != v_dim or int(b_rows.shape[-1]) != hv:
         raise ValueError(
             f"inconsistent gdn_rows gate/z widths: z={z_rows.shape}, a={a_rows.shape}, b={b_rows.shape}"
+        )
+    if batch < 1 or batch > MAX_BATCH or batch * hv > _MAX_METAL_GRID_TGS:
+        raise ValueError(f"unsupported gdn_rows batch size: B={batch}, hv={hv}")
+    if int(conv_state.size) != batch * 3 * c:
+        raise ValueError(f"inconsistent gdn_rows conv_state size: {conv_state.shape} for B={batch}, C={c}")
+    if int(delta_state.size) != batch * hv * hd * hd:
+        raise ValueError(
+            f"inconsistent gdn_rows delta_state size: {delta_state.shape} for B={batch}, hv={hv}, hd={hd}"
         )
     if threads is None:
         threads = serving_threads(dtype)
@@ -886,11 +1040,37 @@ def rows_step(
                 M1_MAX_THREADS_PER_THREADGROUP,
             )
             threads_i = clamped
+    use_inline_silu = False
+    if stock_conv:
+        use_inline_silu = (
+            bool(_INLINE_SILU_CACHE.get((dtype, context), False))
+            if inline_silu is None
+            else bool(inline_silu)
+        )
     kernel = (
-        _kernel_stock_conv(float(eps), threads_i, hv, hk, hd)
+        _kernel_stock_conv(float(eps), threads_i, hv, hk, hd, inline_silu=use_inline_silu)
         if stock_conv
         else _kernel(float(eps), threads_i, hv, hk, hd)
     )
+    if batched:
+        # Column slices of a contiguous [B, S, W] projection have strides
+        # (S * W, W, 1); reshape(B * S, -1) preserves the zero-copy strided
+        # 2D view (W, 1) without allocating or copying a packed intermediate.
+        qkv_2d = qkv_rows.reshape(batch * rows, c)
+        z_2d = z_rows.reshape(batch * rows, v_dim)
+        a_2d = a_rows.reshape(batch * rows, hv)
+        b_2d = b_rows.reshape(batch * rows, hv)
+        output_shapes = [
+            (batch, rows, v_dim),
+            (batch, 3, c),
+            (batch, hv, hd, hd),
+            (batch, rows, qk),
+            (batch, rows, qk),
+            (batch, rows, v_dim),
+        ]
+    else:
+        qkv_2d, z_2d, a_2d, b_2d = qkv_rows, z_rows, a_rows, b_rows
+        output_shapes = [(rows, v_dim), (3, c), (hv, hd, hd), (rows, qk), (rows, qk), (rows, v_dim)]
     # The two states go in as their flat reshape, read at the step MLX hands
     # the kernel: a reshape that cannot view a state flat copies it, and any
     # other layout (a slice of a larger buffer, a strided or broadcast view)
@@ -903,10 +1083,10 @@ def rows_step(
     # a 131K bank, 12 Nov 2026) and the native engine refused the step for
     # 64-call stretches. Same values read, same bits.
     inputs = [
-        qkv_rows,
-        z_rows,
-        a_rows,
-        b_rows,
+        qkv_2d,
+        z_2d,
+        a_2d,
+        b_2d,
         conv_state.reshape(-1),
         mx.contiguous(conv_w.reshape(-1)),
         A_log,
@@ -916,16 +1096,118 @@ def rows_step(
         beta_table(dtype),
         gate_table(dtype, context),
     ]
-    if stock_conv:
+    if stock_conv and not use_inline_silu:
         inputs.append(silu_table(dtype, context))
     return kernel(
         inputs=inputs,
         template=[("T", dtype), ("StT", delta_state.dtype), ("S", rows)],
-        grid=(threads_i, 1, hv),
+        grid=(threads_i, 1, batch * hv),
         threadgroup=(threads_i, 1, 1),
-        output_shapes=[(rows, v_dim), (3, c), (hv, hd, hd), (rows, qk), (rows, qk), (rows, v_dim)],
+        output_shapes=output_shapes,
         output_dtypes=[dtype, dtype, delta_state.dtype, dtype, dtype, dtype],
     )
+
+
+def stock_batched_rows(
+    qkv_rows: mx.array,
+    z_rows: mx.array,
+    a_rows: mx.array,
+    b_rows: mx.array,
+    conv_state: mx.array,
+    conv_w: mx.array,
+    A_log: mx.array,
+    dt_bias: mx.array,
+    delta_state: mx.array,
+    norm: Any,
+):
+    """Exact base multi-stream chain on [B, S, ...] inputs (``GatedDeltaNet.__call__`` at ``B >= 2``)."""
+
+    import mlx.nn as nn
+    from mlx_lm.models.gated_delta import gated_delta_update
+
+    batch, rows = int(qkv_rows.shape[0]), int(qkv_rows.shape[1])
+    hv, hk, hd, qk, v_dim, c = _infer_dims(qkv_rows, a_rows, int(delta_state.shape[-1]))
+    conv_input = mx.concatenate([conv_state.reshape(batch, 3, c), qkv_rows], axis=1)
+    new_conv = mx.contiguous(conv_input[:, -3:, :])
+    conv_out = nn.silu(mx.conv1d(conv_input, conv_w.reshape(c, 4, 1), groups=c))
+    q, k, v = [
+        t.reshape(batch, rows, h, d)
+        for t, h, d in zip(
+            mx.split(conv_out, [qk, 2 * qk], -1),
+            (hk, hk, hv),
+            (hd, hd, hd),
+        )
+    ]
+    inv_scale = hd**-0.5
+    qf = q.astype(mx.float32)
+    q = inv_scale * (qf * mx.rsqrt((qf * qf).sum(-1, keepdims=True) + 1e-6)).astype(q.dtype)
+    kf = k.astype(mx.float32)
+    k = (kf * mx.rsqrt((kf * kf).sum(-1, keepdims=True) + 1e-6)).astype(k.dtype)
+    out, state = gated_delta_update(
+        q,
+        k,
+        v,
+        a_rows,
+        b_rows,
+        A_log,
+        dt_bias,
+        delta_state.reshape(batch, hv, hd, hd),
+        None,
+        use_kernel=True,
+    )
+    y = norm(out, z_rows.reshape(batch, rows, hv, hd))
+    return (
+        y.reshape(batch, rows, v_dim),
+        new_conv,
+        state.reshape(batch, hv, hd, hd),
+        q.reshape(batch, rows, qk),
+        k.reshape(batch, rows, qk),
+        v.reshape(batch, rows, v_dim),
+    )
+
+
+def silu_check(dtype, context: str = COMPILED) -> Optional[str]:
+    """Compare inline ``gdn_rows_silu`` with live ``nn.silu`` at every finite 16-bit input."""
+
+    sig, why = _sigmoid_op()
+    if sig is None:
+        return why
+    values = _all_inputs(dtype)
+    got = _silu_kernel()(
+        inputs=[values],
+        template=[("T", dtype)],
+        grid=(1 << 16, 1, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(1 << 16,)],
+        output_dtypes=[dtype],
+    )[0]
+    want = silu_table(dtype, context)
+    finite = mx.abs(values.astype(mx.float32)) < float("inf")
+    same = mx.logical_or(
+        mx.logical_not(finite),
+        mx.view(want, mx.uint16) == mx.view(got, mx.uint16),
+    )
+    if not bool(mx.all(same).item()):
+        return f"inline SiLU differs from live nn.silu at some {dtype} input ({context})"
+    return None
+
+
+def _probe_inline_silu(dtype, context: str) -> bool:
+    """Check and cache whether inline SiLU (12-input slot-20 ABI) is bit-exact on this GPU."""
+
+    key = (dtype, context)
+    cached = _INLINE_SILU_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return False
+    try:
+        ok = silu_check(dtype, context) is None
+    except Exception:  # noqa: BLE001 - fail closed to silu_table
+        ok = False
+    _INLINE_SILU_CACHE[key] = ok
+    _STATE["inline_silu"] = {f"{dt}:{ctx}": val for (dt, ctx), val in _INLINE_SILU_CACHE.items()}
+    return ok
 
 
 def stock_rows(qkv_rows, z_rows, a_rows, b_rows, conv_state, conv_w, A_log, dt_bias, delta_state, norm, *, in_place=True):
@@ -1083,6 +1365,7 @@ def _build_tables(dtype) -> None:
     for context in CONTEXTS:
         gate_table(dtype, context)
         silu_table(dtype, context)
+        _probe_inline_silu(dtype, context)
 
 
 _NAMES = ("output", "conv state", "delta state", "q rows", "k rows", "v rows")
@@ -1090,7 +1373,12 @@ _NAMES = ("output", "conv state", "delta state", "q rows", "k rows", "v rows")
 
 def _first_difference(want, got) -> Optional[str]:
     for name, left, right in zip(_NAMES, want, got):
-        if not launch_cuts.bits_equal(left.reshape(right.shape), right):
+        left_r = left.reshape(right.shape)
+        if not launch_cuts.bits_equal(left_r, right):
+            if right.ndim >= 2 and int(right.shape[0]) > 1:
+                for slot in range(int(right.shape[0])):
+                    if not launch_cuts.bits_equal(left_r[slot], right[slot]):
+                        return f"{name} (slot={slot})"
             return name
     return None
 
@@ -1111,6 +1399,7 @@ def _probe(dtype: Optional[mx.Dtype] = None) -> Optional[str]:
         _build_tables(dt)
     if not serving_threads(dtypes[0]):
         return "this GPU dispatches none of the kernel's threadgroup layouts"
+    batched_reason: Optional[str] = None
     for hv, hk, hd in _PROBE_GEOMETRIES:
         v_dim = hv * hd
         for dt in dtypes:
@@ -1172,6 +1461,92 @@ def _probe(dtype: Optional[mx.Dtype] = None) -> Optional[str]:
                     which = _first_difference(want, got)
                     if which is not None:
                         return f"{which} differs from the six-launch chain at {rows} rows, hv={hv}, {dt}, {context}"
+            # Batched Class-A proof: verify multi-stream stock_conv kernel bit-for-bit
+            # against the actual base multi-stream chain (stock_batched_rows) across
+            # both shipping geometries (Hv=48 Flash-Next, Hv=32 Qwen4-35B) and both
+            # A_log dtypes (float32 and element type).
+            hv_i, _hk_i, _hd_i, _qk, v_dim_i, c_i = _dims(hv, hk, hd)
+            z_end_i = c_i + v_dim_i
+            if batched_reason is None:
+                for batch, rows, a_log_dt, contexts in (
+                    (4, 3, mx.float32, CONTEXTS),
+                    (4, 3, dt, (COMPILED,)),
+                    (2, 1, dt, (EAGER_VERIFY,)),
+                ):
+                    slot_cases = [
+                        _random_case(
+                            rows,
+                            dt,
+                            104729 + 97 * hv + 13 * batch + 7 * rows + b_idx
+                            + (0 if dt == mx.bfloat16 else 500)
+                            + (0 if a_log_dt == mx.float32 else 1000),
+                            sweep_at + b_idx * rows * v_dim_i,
+                            a_log_dt,
+                            hv=hv,
+                            hk=hk,
+                            hd=hd,
+                        )
+                        for b_idx in range(batch)
+                    ]
+                    conv_w_b = slot_cases[0][2]
+                    A_log_b = slot_cases[0][3]
+                    dt_bias_b = slot_cases[0][4]
+                    wide_b = mx.stack([sc[0] for sc in slot_cases], axis=0)
+                    conv_b = mx.stack([sc[1] for sc in slot_cases], axis=0)
+                    delta_b = mx.stack([sc[5] for sc in slot_cases], axis=0)
+                    mx.eval(wide_b, conv_b, delta_b)
+
+                    for context in contexts:
+                        def chain_batched(w_in, c_in, d_in):
+                            return stock_batched_rows(
+                                w_in[:, :, :c_i],
+                                w_in[:, :, c_i:z_end_i],
+                                w_in[:, :, z_end_i + hv_i :],
+                                w_in[:, :, z_end_i : z_end_i + hv_i],
+                                c_in,
+                                conv_w_b,
+                                A_log_b,
+                                dt_bias_b,
+                                d_in,
+                                norm,
+                            )
+
+                        def fused_batched(w_in, c_in, d_in):
+                            return rows_step(
+                                w_in[:, :, :c_i],
+                                w_in[:, :, c_i:z_end_i],
+                                w_in[:, :, z_end_i + hv_i :],
+                                w_in[:, :, z_end_i : z_end_i + hv_i],
+                                c_in,
+                                conv_w_b,
+                                A_log_b,
+                                dt_bias_b,
+                                d_in,
+                                norm.weight,
+                                eps=float(norm.eps),
+                                context=context,
+                                stock_conv=True,
+                            )
+
+                        _PROBING[0] = True
+                        try:
+                            want_b = _in_context(context, chain_batched, wide_b, conv_b, delta_b)
+                        finally:
+                            _PROBING[0] = False
+                        got_b = _in_context(context, fused_batched, wide_b, conv_b, delta_b)
+                        which = _first_difference(want_b, got_b)
+                        if which is not None:
+                            batched_reason = (
+                                f"{which} differs from stock_batched_rows at B={batch}, "
+                                f"S={rows}, hv={hv}, {dt}, A_log={a_log_dt}, {context}"
+                            )
+                            break
+                    if batched_reason is not None:
+                        break
+    _STATE["batched_proved"] = batched_reason is None
+    _STATE["batched_reason"] = batched_reason
+    if batched_reason is not None:
+        launch_cuts.declined(CUT, f"batched_probe: {batched_reason}")
     return None
 
 
@@ -1242,7 +1617,14 @@ def _static_reason(module: Any) -> Optional[str]:
     return None
 
 
-def _layer_case(module: Any, rows: int, context: str, seed: int) -> Optional[str]:
+def _layer_case(
+    module: Any,
+    rows: int,
+    context: str,
+    seed: int,
+    *,
+    batch: int = 1,
+) -> Optional[str]:
     """The layer itself with the cut against the layer without it, capture rows on."""
 
     from mtplx.models.qwen4_exp import verify_capture_scope
@@ -1252,9 +1634,9 @@ def _layer_case(module: Any, rows: int, context: str, seed: int) -> Optional[str
     hd = int(module.head_v_dim)
     c = int(module.conv_dim)
     keys = mx.random.split(mx.random.key(seed), 3)
-    x = (mx.random.normal((1, rows, int(module.hidden_size)), key=keys[0]) * 0.5).astype(dtype)
-    conv = mx.random.normal((1, 3, c), key=keys[1]).astype(dtype)
-    delta = mx.random.normal((1, hv, hd, hd), key=keys[2]) * 0.3
+    x = (mx.random.normal((batch, rows, int(module.hidden_size)), key=keys[0]) * 0.5).astype(dtype)
+    conv = mx.random.normal((batch, 3, c), key=keys[1]).astype(dtype)
+    delta = mx.random.normal((batch, hv, hd, hd), key=keys[2]) * 0.3
     mx.eval(x, conv, delta)
 
     def run(x_in, conv_in, delta_in):
@@ -1275,7 +1657,7 @@ def _layer_case(module: Any, rows: int, context: str, seed: int) -> Optional[str
         return "the layer did not take the fused launch"
     which = _first_difference(want, got)
     if which is not None:
-        return f"{which} differs from the layer's six-launch chain at {rows} rows ({context})"
+        return f"{which} differs from the layer's stock chain at B={batch}, S={rows} ({context})"
     return None
 
 
@@ -1290,7 +1672,17 @@ def install(model: Any) -> dict:
 
     from mtplx.kernels import gdn_conv_norm
 
-    report: dict[str, Any] = {"installed": False, "layers": 0, "bound": 0, "contexts": (), "reasons": {}}
+    report: dict[str, Any] = {
+        "installed": False,
+        "layers": 0,
+        "bound": 0,
+        "batched_bound": 0,
+        "batched_proved": bool(_STATE.get("batched_proved")),
+        "batched_reason": _STATE.get("batched_reason"),
+        "inline_silu": dict(_STATE.get("inline_silu") or {}),
+        "contexts": (),
+        "reasons": {},
+    }
     _STATE.update(report)
     modules = _gdn_modules(model)
     pack_dtype = None
@@ -1315,17 +1707,24 @@ def install(model: Any) -> dict:
         # template set from layer 0, bounding boot probe time to < 1 s across
         # 36 layers while remaining strictly Class-A fail-closed per layer.
         proved_wide_by_ctx: dict[str, list[int]] = {}
+        proved_batched_by_ctx: dict[str, int] = {}
         reasons: dict[str, int] = {}
         bound = 0
+        batched_bound = 0
         contexts: set[str] = set()
+        allow_batched = _STATE.get("batched_reason") is None
         for index, module in enumerate(modules):
             module._mtplx_gdn_rows = None
+            module._mtplx_gdn_rows_batched = None
+            module._mtplx_gdn_rows_batched_max_s = 0
             why = _static_reason(module)
             if why is None:
                 _build_tables(module.conv1d.weight.dtype)
                 why = decay_check(module.A_log, module.dt_bias)
             served = []
             served_wide: set[tuple[str, int]] = set()
+            served_batched = []
+            batched_max_s = 0
             if why is None:
                 for context in CONTEXTS:
                     module._mtplx_gdn_rows = frozenset({context})
@@ -1373,17 +1772,75 @@ def install(model: Any) -> dict:
                                 launch_cuts.declined(CUT, f"install_wide_s{anchor}: {wf}")
                     else:
                         reasons[failed] = reasons.get(failed, 0) + 1
+
+                    if allow_batched:
+                        module._mtplx_gdn_rows_batched = frozenset({context})
+                        module._mtplx_gdn_rows_batched_max_s = MAX_ROWS
+                        module._mtplx_gdn_rows_wide = frozenset(served_wide) if served_wide else frozenset()
+                        if context not in proved_batched_by_ctx:
+                            probe_shapes = [(4, 4), (4, 3)]
+                            if context == EAGER_VERIFY:
+                                probe_shapes.append((2, 1))
+                            b_failed: Optional[str] = None
+                            for b_sz, r_sz in probe_shapes:
+                                try:
+                                    b_failed = _layer_case(
+                                        module, r_sz, context, 19151 + 37 * index + 7 * b_sz + r_sz, batch=b_sz
+                                    )
+                                except Exception as exc:  # noqa: BLE001
+                                    b_failed = f"probe raised {type(exc).__name__}: {exc}"
+                                if b_failed is not None:
+                                    break
+                            if b_failed is None:
+                                ctx_max_s = 8
+                                if (context, 9) in served_wide:
+                                    try:
+                                        w_b = _layer_case(
+                                            module, 9, context, 29151 + 37 * index, batch=4
+                                        )
+                                    except Exception as exc:  # noqa: BLE001
+                                        w_b = f"probe raised {type(exc).__name__}: {exc}"
+                                    if w_b is None:
+                                        ctx_max_s = MAX_ROWS
+                                    else:
+                                        launch_cuts.declined(CUT, f"install_batched_s9: {w_b}")
+                                proved_batched_by_ctx[context] = ctx_max_s
+                                served_batched.append(context)
+                                batched_max_s = max(batched_max_s, ctx_max_s)
+                            else:
+                                proved_batched_by_ctx[context] = 0
+                                launch_cuts.declined(CUT, f"install_batched: {b_failed}")
+                        elif proved_batched_by_ctx[context] > 0:
+                            try:
+                                b_failed = _layer_case(
+                                    module, 4, context, 19151 + 37 * index + 32, batch=4
+                                )
+                            except Exception as exc:  # noqa: BLE001
+                                b_failed = f"probe raised {type(exc).__name__}: {exc}"
+                            if b_failed is None:
+                                served_batched.append(context)
+                                batched_max_s = max(batched_max_s, proved_batched_by_ctx[context])
+                            else:
+                                launch_cuts.declined(CUT, f"install_batched: {b_failed}")
             else:
                 reasons[why] = reasons.get(why, 0) + 1
             module._mtplx_gdn_rows = frozenset(served) if served else None
             module._mtplx_gdn_rows_wide = frozenset(served_wide) if served_wide else None
+            module._mtplx_gdn_rows_batched = frozenset(served_batched) if served_batched else None
+            module._mtplx_gdn_rows_batched_max_s = batched_max_s if served_batched else 0
             if served:
                 bound += 1
                 contexts.update(served)
+            if served_batched:
+                batched_bound += 1
     report.update(
-        installed=bound > 0,
+        installed=(bound > 0 or batched_bound > 0),
         layers=len(modules),
         bound=bound,
+        batched_bound=batched_bound,
+        batched_proved=bool(_STATE.get("batched_proved")) or batched_bound > 0,
+        batched_reason=_STATE.get("batched_reason"),
+        inline_silu={f"{dt}:{ctx}": val for (dt, ctx), val in _INLINE_SILU_CACHE.items()},
         contexts=tuple(sorted(contexts)),
         reasons=reasons,
     )
@@ -1391,7 +1848,7 @@ def install(model: Any) -> dict:
     for why, count in reasons.items():
         launch_cuts.declined(CUT, f"install: {why}")
         print(f"[mtplx] launch cut {CUT}: {count} GDN layer(s) keep six launches: {why}", flush=True)
-    if bound:
+    if bound or batched_bound:
         max_wide = max(
             (
                 int(width)
@@ -1400,9 +1857,15 @@ def install(model: Any) -> dict:
             ),
             default=min(int(_family._fused_conv_norm_rows_max_s()), 8),
         )
+        silu_mode = (
+            "inline_silu(slot20)"
+            if any(_INLINE_SILU_CACHE.values())
+            else "silu_table(slot21)"
+        )
         print(
             f"[mtplx] launch cut {CUT}: {bound} of {len(modules)} GDN layers bound "
-            f"({', '.join(sorted(contexts))}), rows {MIN_ROWS} to {max_wide}",
+            f"({', '.join(sorted(contexts))}), rows {MIN_ROWS} to {max_wide}, "
+            f"batched {batched_bound}/{len(modules)} ({silu_mode})",
             flush=True,
         )
     return report
@@ -1415,25 +1878,63 @@ def forward(module: Any, inputs: mx.array, qkv: mx.array, z: mx.array, a: mx.arr
     a layer ``install`` bound.  Leaves the cache exactly as the chain does.
     """
 
-    bound = getattr(module, "_mtplx_gdn_rows", None)
-    if not bound or _PROBING[0]:
+    if _PROBING[0] or mx.default_device() != mx.gpu:
         return None
     B, S, _ = inputs.shape
-    if S < MIN_ROWS or S > MAX_ROWS:
+    batched = B > 1
+    bound = getattr(module, "_mtplx_gdn_rows_batched" if batched else "_mtplx_gdn_rows", None)
+    if not bound:
+        return None
+    min_s = MIN_BATCHED_ROWS if batched else MIN_ROWS
+    if B < 1 or B > MAX_BATCH or S < min_s or S > MAX_ROWS:
+        return None
+    hv = int(module.num_v_heads)
+    hk = int(module.num_k_heads)
+    hd = int(module.head_v_dim)
+    if batched:
+        if not batch_bounds_supported(B, S, hv, hk, hd):
+            return None
+    elif B * hv > _MAX_METAL_GRID_TGS:
         return None
     context = launch_cuts.call_context()
     if context not in bound:
-        return None
+        if batched and S == 1 and EAGER_VERIFY in bound:
+            from mtplx.attention_context import current_attention_phase
+
+            if current_attention_phase() in ("decode", "ar_decode"):
+                context = EAGER_VERIFY
+            else:
+                return None
+        else:
+            return None
     from mtplx.models import qwen4_exp as family
 
-    use_stock_conv = S > int(family._fused_conv_norm_rows_max_s())
-    if use_stock_conv or S > 8:
+    use_stock_conv = batched or S > int(family._fused_conv_norm_rows_max_s())
+    if batched:
+        if S > 8:
+            if S > int(getattr(module, "_mtplx_gdn_rows_batched_max_s", 8)):
+                return None
+            wide_bound = getattr(module, "_mtplx_gdn_rows_wide", None) or ()
+            if (context, S) not in wide_bound:
+                return None
+    elif use_stock_conv or S > 8:
         wide_bound = getattr(module, "_mtplx_gdn_rows_wide", None) or ()
         if (context, S) not in wide_bound:
             return None
     if not launch_cuts.serves(CUT):
         return None
-    if not module._fused_conv_norm_rows_applies(B, min(S, 6), mask, cache):
+    if batched:
+        if (
+            mask is not None
+            or cache is None
+            or getattr(module, "training", False)
+            or getattr(cache, "lengths", None) is not None
+            or getattr(module.conv1d, "bias", None) is not None
+            or int(module.head_k_dim) != hd
+        ):
+            launch_cuts.declined(CUT, "the batched rows kernel does not serve this call")
+            return None
+    elif not module._fused_conv_norm_rows_applies(B, min(S, 6), mask, cache):
         launch_cuts.declined(CUT, "the rows kernel does not serve this call")
         return None
 
@@ -1444,9 +1945,6 @@ def forward(module: Any, inputs: mx.array, qkv: mx.array, z: mx.array, a: mx.arr
     if any(t.dtype != dtype for t in (qkv, z, a, b)):
         launch_cuts.declined(CUT, "rows in another element type")
         return None
-    hv = int(module.num_v_heads)
-    hk = int(module.num_k_heads)
-    hd = int(module.head_v_dim)
     c = int(module.conv_dim)
     delta = cache[1]
     if delta is None:
@@ -1464,11 +1962,15 @@ def forward(module: Any, inputs: mx.array, qkv: mx.array, z: mx.array, a: mx.arr
         launch_cuts.declined(CUT, "the conv state has another shape")
         return None
 
+    if B == 1:
+        qkv_in, z_in, a_in, b_in = qkv.squeeze(0), z.squeeze(0), a.squeeze(0), b.squeeze(0)
+    else:
+        qkv_in, z_in, a_in, b_in = qkv, z, a, b
     y, new_conv, new_delta, q, k, v = rows_step(
-        qkv.squeeze(0),
-        z.squeeze(0),
-        a.squeeze(0),
-        b.squeeze(0),
+        qkv_in,
+        z_in,
+        a_in,
+        b_in,
         conv_state,
         module.conv1d.weight,
         module.A_log,
@@ -1480,7 +1982,7 @@ def forward(module: Any, inputs: mx.array, qkv: mx.array, z: mx.array, a: mx.arr
         stock_conv=use_stock_conv,
     )
     launch_cuts.engaged(CUT)
-    cache[0] = new_conv.reshape(B, 3, c)
+    cache[0] = new_conv if tuple(new_conv.shape) == (B, 3, c) else new_conv.reshape(B, 3, c)
     if family._VERIFY_CAPTURE.get():
         cache._mtplx_verify_rows = (
             qkv,
@@ -1490,7 +1992,11 @@ def forward(module: Any, inputs: mx.array, qkv: mx.array, z: mx.array, a: mx.arr
             a,
             b,
         )
-    cache[1] = new_delta.reshape(B, hv, hd, hd)
+    cache[1] = (
+        new_delta
+        if tuple(new_delta.shape) == (B, hv, hd, hd)
+        else new_delta.reshape(B, hv, hd, hd)
+    )
     cache.advance(S)
     return family._linear(module.out_proj, y.reshape(B, S, -1))
 
@@ -1500,7 +2006,19 @@ def engagement() -> dict:
 
 
 def reset_for_tests() -> None:
-    _STATE.update(installed=False, layers=0, bound=0, contexts=(), reasons={})
+    _STATE.update(
+        installed=False,
+        layers=0,
+        bound=0,
+        batched_bound=0,
+        batched_proved=False,
+        batched_reason=None,
+        inline_silu={},
+        contexts=(),
+        reasons={},
+    )
+    _INLINE_SILU_CACHE.clear()
     beta_table.cache_clear()
     gate_table.cache_clear()
+    silu_table.cache_clear()
     serving_threads.cache_clear()

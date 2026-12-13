@@ -1224,10 +1224,13 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
                         cache.advance(S)
                         return _linear(self.out_proj, res.y.reshape(B, S, -1))
             qkv, z, b, a = fused_in(inputs)
-            if B == 1 and S > 1 and getattr(self, "_mtplx_gdn_rows", None):
+            if (S > 1 and getattr(self, "_mtplx_gdn_rows", None)) or (
+                B > 1 and getattr(self, "_mtplx_gdn_rows_batched", None)
+            ):
                 # Launch cut gdn_rows (class A, proved on this layer's own
                 # weights at install): the conv, both gates, the recurrence,
-                # the norm and the output gate of these rows in one launch.
+                # the norm and the output gate of single- or multi-stream rows
+                # in one launch, reading strided fused-projection views in place.
                 from mtplx.kernels import gdn_rows_fused
 
                 served = gdn_rows_fused.forward(self, inputs, qkv, z, a, b, mask, cache)
