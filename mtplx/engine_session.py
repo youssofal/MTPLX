@@ -2444,6 +2444,16 @@ class EngineSessionManager:
                 record(diagnostic)
                 return pending.session_id, "pending_postcommit_near_prefix"
             best, matched = self.best_common_prefix_session(prompt_ids)
+            # Harness workers share a large tool preamble. A fork before
+            # even one complete prompt must not take over the parent's lease.
+            if (
+                best is not None
+                and lowered_headers.get("x-mtplx-client") == "deepseek_harness"
+                and matched < len(prompt_ids)
+                and best.turn_prompt_lens
+                and matched < min(best.turn_prompt_lens)
+            ):
+                best = None
             if best is not None:
                 diagnostic = self._prefix_diagnostic(prompt_ids)
                 diagnostic.update(

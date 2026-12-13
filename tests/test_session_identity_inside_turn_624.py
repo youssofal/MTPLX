@@ -36,6 +36,29 @@ def _resolve(manager: EngineSessionManager, prompt: list[int]) -> tuple[str, str
     return session_id, source, diagnostic
 
 
+def test_harness_child_cannot_replace_the_waiting_parents_history() -> None:
+    manager = EngineSessionManager()
+    headers = {"X-MTPLX-Client": "deepseek_harness"}
+    prompt = _tokens(1, 20_403)
+    answer = _tokens(2, 2_958)
+    parent, _ = manager.resolve_session_id(headers=headers, prompt_ids=prompt)
+    assert manager.get_or_create(parent).commit(
+        prompt_ids=prompt, generated_ids=answer, finish_reason="tool_calls"
+    ).committed
+    # Both agents have the same instructions and tools, then different tasks.
+    task = prompt[:7_853] + [_differing(prompt[7_853])] + _tokens(3, 6_187)
+    child, source = manager.resolve_session_id(headers=headers, prompt_ids=task)
+    assert child != parent and source == "new"
+    assert manager.get_or_create(child).commit(
+        prompt_ids=task, generated_ids=[91], finish_reason="stop"
+    ).committed
+    assert manager.resolve_session_id(headers=headers, prompt_ids=prompt + answer + [3]) == (
+        parent, "longest_prefix"
+    )
+    assert manager.resolve_session_id(headers=headers, prompt_ids=prompt)[0] == parent
+    assert manager.resolve_session_id(headers=headers, prompt_ids=task + [91, 4])[0] == child
+
+
 def test_a_divergence_inside_a_generated_turn_keeps_the_session_at_any_length() -> None:
     """The #624 shape: the client re-sends turn 1, MTPLX re-renders it and the
     raw stream diverges 96 tokens into what MTPLX generated."""
