@@ -317,6 +317,40 @@ final class LocalizationTableTests: XCTestCase {
         }
     }
 
+    func testMemoryGuardBannerStringsAreTranslatedAndRetiredClaimsAreGone() throws {
+        let current = [
+            "In-memory caches may be cleared to relieve pressure. Later turns may take longer.",
+            "Memory is tight. Some in-memory cache was cleared, so later turns may take longer.",
+            "macOS is reporting memory pressure. Speed may dip until it eases.",
+            "Memory is tight. Speed may dip, and in-memory caches may be cleared if pressure continues.",
+        ]
+        let retired = [
+            "Caches were cleared to avoid swap. The next turn reloads from SSD.",
+            "Memory is tight. Saved chats moved to SSD and take a few seconds to resume.",
+            "Another app is using a lot of memory. Speed may dip until it settles.",
+            "Memory is tight. Caches move to SSD before the Mac swaps.",
+            "Memory peaked briefly while reading the prompt. Nothing was lost.",
+        ]
+        let english = try Self.table(.english)
+        for key in current {
+            XCTAssertNotNil(english[key], "missing from en: \(key)")
+        }
+        for language in Self.languages {
+            let table = try Self.table(language)
+            for key in retired {
+                XCTAssertNil(table[key], "\(language.code) still carries retired banner key: \(key)")
+            }
+            for key in current {
+                let value = try XCTUnwrap(table[key], "\(language.code): missing \(key)")
+                XCTAssertFalse(value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "\(language.code): empty \(key)")
+                XCTAssertFalse(value.localizedCaseInsensitiveContains("SSD"), "\(language.code): banner copy must not predict SSD: \(value)")
+                if language != .english {
+                    XCTAssertNotEqual(value, key, "\(language.code): \(key) left untranslated in English")
+                }
+            }
+        }
+    }
+
     /// No table and no key carries an em dash (U+2014).
     func testNoTableCarriesAnEmDash() throws {
         let emDash = "\u{2014}"

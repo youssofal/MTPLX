@@ -372,4 +372,89 @@ final class DashboardTruthfulnessTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(DashboardLayout.scrollBottomPadding(daemonRunning: true), 72)
         XCTAssertEqual(DashboardLayout.scrollBottomPadding(daemonRunning: false), 20)
     }
+
+    // MARK: 6. MemoryGuardBanner copy truthfulness
+
+    @MainActor
+    func testMemoryGuardBannerDistinguishesCacheFromChatsAndAvoidsUnprovenClaims() throws {
+        let forbidden = [
+            "ssd",
+            "saved chats",
+            "chat",
+            "nothing was lost",
+            "reading the prompt",
+            "peaked briefly",
+            "another app",
+            "few seconds",
+        ]
+
+        @MainActor
+        func assertHonest(_ banner: MemoryGuardBanner, expectedTitle: String, expectedMessage: String, file: StaticString = #filePath, line: UInt = #line) {
+            let critical = banner.pressureLevel >= 4
+            let title = banner.title(critical: critical)
+            let message = banner.message(critical: critical)
+            XCTAssertEqual(title, expectedTitle, file: file, line: line)
+            XCTAssertEqual(message, expectedMessage, file: file, line: line)
+            let lower = (title + " " + message).lowercased()
+            for phrase in forbidden {
+                XCTAssertFalse(lower.contains(phrase), "Unexpected phrase '\(phrase)' in banner copy: \(message)", file: file, line: line)
+            }
+        }
+
+        // Critical path (with or without recentShed): never claims SSD reload or unconditional swap avoidance.
+        for recentShed in [false, true] {
+            let banner = MemoryGuardBanner(pressureLevel: 4, recentShed: recentShed, pressureSource: "allocator", plan: nil)
+            assertHonest(
+                banner,
+                expectedTitle: "Critical memory pressure",
+                expectedMessage: "In-memory caches may be cleared to relieve pressure. Later turns may take longer."
+            )
+        }
+
+        // Warning + recentShed: names in-memory cache, never saved chats or SSD moves.
+        let shedSources: [String?] = ["allocator", "system_available", "macos", nil]
+        for source in shedSources {
+            let banner = MemoryGuardBanner(pressureLevel: 2, recentShed: true, pressureSource: source, plan: nil)
+            assertHonest(
+                banner,
+                expectedTitle: "Memory pressure: engine shedding caches",
+                expectedMessage: "Memory is tight. Some in-memory cache was cleared, so later turns may take longer."
+            )
+        }
+
+        // Warning + macOS pressure without shedding: reports macOS signal without blaming another app.
+        assertHonest(
+            MemoryGuardBanner(pressureLevel: 2, recentShed: false, pressureSource: "macos", plan: nil),
+            expectedTitle: "System memory pressure",
+            expectedMessage: "macOS is reporting memory pressure. Speed may dip until it eases."
+        )
+
+        // Warning without shedding on allocator / system_available / unknown / legacy nil:
+        // never claims "Nothing was lost", "peaked briefly", "reading the prompt", or SSD offload.
+        let warningSources: [String?] = ["allocator", "system_available", "unknown", nil]
+        for source in warningSources {
+            let banner = MemoryGuardBanner(pressureLevel: 2, recentShed: false, pressureSource: source, plan: nil)
+            assertHonest(
+                banner,
+                expectedTitle: "Memory running high",
+                expectedMessage: "Memory is tight. Speed may dip, and in-memory caches may be cleared if pressure continues."
+            )
+        }
+
+        // Overcommitted context plan still appends its measured fit guidance.
+        let planJSON = """
+        {
+          "available": true,
+          "context_window_resolved": 262144,
+          "context_window_fit": 131072,
+          "context_overcommitted": true
+        }
+        """
+        let plan = try JSONDecoder().decode(MemoryPlanStatus.self, from: Data(planJSON.utf8))
+        let withPlan = MemoryGuardBanner(pressureLevel: 2, recentShed: true, pressureSource: "allocator", plan: plan)
+        XCTAssertEqual(
+            withPlan.message(critical: false),
+            "Memory is tight. Some in-memory cache was cleared, so later turns may take longer. Context window \(262_144.formatted()) exceeds this Mac's fit of \(131_072.formatted()) tokens. Lower it to stop this recurring."
+        )
+    }
 }

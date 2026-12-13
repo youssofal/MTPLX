@@ -198,7 +198,7 @@
 "another app" = "другое приложение";
 "Another MTPLX server holds port %@ (pid %@); this app is not connected to it." = "Порт %@ занят другим сервером MTPLX (pid %@); это приложение к нему не подключено.";
 "Another MTPLX server holds port %@; this app is not connected to it." = "Порт %@ занят другим сервером MTPLX; это приложение к нему не подключено.";
-"Another app is using a lot of memory. Speed may dip until it settles." = "Другое приложение занимает много памяти. Скорость может снизиться, пока это не пройдёт.";
+"macOS is reporting memory pressure. Speed may dip until it eases." = "macOS сообщает о нагрузке на память. Скорость может снизиться, пока нагрузка не ослабнет.";
 "Another server holds port %@; this app is not connected to it." = "Порт %@ занят другим сервером; это приложение к нему не подключено.";
 "ANSWER" = "ОТВЕТ";
 "API key" = "Ключ API";
@@ -1450,13 +1450,13 @@
 "texts" = "тексты";
 "That folder doesn't exist on this Mac." = "Эта папка не существует на этом Mac.";
 "That folder is not a complete MTPLX model yet." = "Эта папка ещё не является полной моделью MTPLX.";
-"Memory peaked briefly while reading the prompt. Nothing was lost." = "При чтении промпта память ненадолго достигла пика. Ничего не потеряно.";
+"Memory is tight. Speed may dip, and in-memory caches may be cleared if pressure continues." = "Памяти мало. Скорость может снизиться, а кэши в памяти могут быть очищены, если нагрузка сохранится.";
 "The app is closing the model server and restoring fans." = "Приложение закрывает сервер модели и возвращает вентиляторы в исходный режим.";
 "The build downloads the model and writes a converted copy. Free up disk space or pick a smaller model." = "Сборка скачивает модель и записывает преобразованную копию. Освободите место на диске или выберите меньшую модель.";
 "The change could not be applied, so MTPLX is still running the previous settings: %@" = "Не удалось применить изменение, поэтому MTPLX продолжает работать с прежними настройками: %@";
 "The download could not reach Hugging Face. Check the network connection and try again." = "При загрузке не удалось связаться с Hugging Face. Проверьте сетевое подключение и повторите попытку.";
 "The download could not reach Hugging Face. Check the network connection and try again. If huggingface.co is blocked on your network, set an HF download mirror in Settings under Model > Downloads, for example https://hf-mirror.com." = "При загрузке не удалось связаться с Hugging Face. Проверьте сетевое подключение и повторите попытку. Если huggingface.co заблокирован в вашей сети, укажите зеркало загрузки HF в «Настройках» в разделе «Модель > Загрузки», например https://hf-mirror.com.";
-"Caches were cleared to avoid swap. The next turn reloads from SSD." = "Кэши очищены, чтобы избежать подкачки. Следующий ход загрузится с SSD.";
+"In-memory caches may be cleared to relieve pressure. Later turns may take longer." = "Кэши в памяти могут быть очищены, чтобы снизить нагрузку. Следующие ходы могут занять больше времени.";
 "The fastest way to run local AI." = "Самый быстрый способ запускать локальный ИИ.";
 "The installed Homebrew runtime is below the compatibility floor." = "Установленная среда выполнения Homebrew ниже порога совместимости.";
 "The language MTPLX uses across the app. Changes apply immediately." = "Язык, используемый MTPLX во всём приложении. Изменения применяются немедленно.";
@@ -1470,7 +1470,6 @@
 "thinking on" = "мышление вкл.";
 "This server started before restart protection was on. Restart it to turn protection on." = "Этот сервер запущен до включения защиты перезапуска. Перезапустите его, чтобы включить защиту.";
 "This Hugging Face repo is private or gated. Set HF_TOKEN or HUGGING_FACE_HUB_TOKEN, then try again." = "Этот репозиторий Hugging Face является приватным или доступ к нему ограничен. Установите HF_TOKEN или HUGGING_FACE_HUB_TOKEN, затем повторите попытку.";
-"Memory is tight. Caches move to SSD before the Mac swaps." = "Памяти мало. Кэши переносятся на SSD до того, как Mac начнёт подкачку.";
 "this model" = "эта модель";
 "This model" = "Эта модель";
 "This model can't see images." = "Эта модель не видит изображения.";
@@ -1589,7 +1588,7 @@
 "Waiting for problem…" = "Ожидание задачи…";
 "Waiting for the requested fan profile." = "Ожидание запрошенного профиля вентиляторов.";
 "Waiting on Hugging Face" = "Ожидание Hugging Face";
-"Memory is tight. Saved chats moved to SSD and take a few seconds to resume." = "Памяти мало. Сохранённые чаты перенесены на SSD и возобновляются за несколько секунд.";
+"Memory is tight. Some in-memory cache was cleared, so later turns may take longer." = "Памяти мало. Часть кэша в памяти очищена, поэтому следующие ходы могут занять больше времени.";
 "Warming" = "Прогрев";
 "Warming model..." = "Прогрев модели...";
 "Warming up %@" = "Прогрев %@";

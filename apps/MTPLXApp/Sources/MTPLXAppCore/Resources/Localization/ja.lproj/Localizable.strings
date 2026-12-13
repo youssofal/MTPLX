@@ -198,7 +198,7 @@
 "another app" = "別のアプリ";
 "Another MTPLX server holds port %@ (pid %@); this app is not connected to it." = "別のMTPLXサーバーがポート%@を使用しています（pid %@）。このアプリはそのサーバーに接続していません。";
 "Another MTPLX server holds port %@; this app is not connected to it." = "別のMTPLXサーバーがポート%@を使用しています。このアプリはそのサーバーに接続していません。";
-"Another app is using a lot of memory. Speed may dip until it settles." = "別のアプリが多くのメモリを使っています。落ち着くまで速度が下がる場合があります。";
+"macOS is reporting memory pressure. Speed may dip until it eases." = "macOS がメモリ負荷を報告しています。落ち着くまで速度が下がる場合があります。";
 "Another server holds port %@; this app is not connected to it." = "別のサーバーがポート%@を使用しています。このアプリはそのサーバーに接続していません。";
 "ANSWER" = "答え";
 "API key" = "APIキー";
@@ -1450,13 +1450,13 @@
 "texts" = "テキスト";
 "That folder doesn't exist on this Mac." = "そのフォルダはこのMac上に存在しません。";
 "That folder is not a complete MTPLX model yet." = "そのフォルダはまだ完全なMTPLXモデルではありません。";
-"Memory peaked briefly while reading the prompt. Nothing was lost." = "プロンプトの読み込み中にメモリが一時的にピークに達しました。失われたものはありません。";
+"Memory is tight. Speed may dip, and in-memory caches may be cleared if pressure continues." = "メモリが不足しています。速度が下がる場合があり、負荷が続くとメモリキャッシュが消去されることがあります。";
 "The app is closing the model server and restoring fans." = "アプリがモデルサーバーを終了し、ファンを元に戻しています。";
 "The build downloads the model and writes a converted copy. Free up disk space or pick a smaller model." = "ビルドはモデルをダウンロードし、変換されたコピーを書き込みます。ディスク領域を解放するか、より小さいモデルを選択してください。";
 "The change could not be applied, so MTPLX is still running the previous settings: %@" = "変更を適用できなかったため、MTPLXは以前の設定のまま動作しています: %@";
 "The download could not reach Hugging Face. Check the network connection and try again." = "ダウンロードでHugging Faceに接続できませんでした。ネットワーク接続を確認して再試行してください。";
 "The download could not reach Hugging Face. Check the network connection and try again. If huggingface.co is blocked on your network, set an HF download mirror in Settings under Model > Downloads, for example https://hf-mirror.com." = "ダウンロードでHugging Faceに接続できませんでした。ネットワーク接続を確認して再試行してください。ネットワークでhuggingface.coがブロックされている場合は、設定の「モデル > ダウンロード」でHFダウンロードミラー（例: https://hf-mirror.com）を設定してください。";
-"Caches were cleared to avoid swap. The next turn reloads from SSD." = "スワップを避けるためキャッシュを消去しました。次のターンはSSDから読み込み直します。";
+"In-memory caches may be cleared to relieve pressure. Later turns may take longer." = "負荷を和らげるため、メモリキャッシュが消去される場合があります。後のターンに時間がかかることがあります。";
 "The fastest way to run local AI." = "ローカルAIを実行する最速の方法。";
 "The installed Homebrew runtime is below the compatibility floor." = "インストールされているHomebrewランタイムが互換性要件を下回っています。";
 "The language MTPLX uses across the app. Changes apply immediately." = "MTPLXがアプリ全体で使用する言語。変更はすぐに適用されます。";
@@ -1470,7 +1470,6 @@
 "thinking on" = "思考オン";
 "This server started before restart protection was on. Restart it to turn protection on." = "このサーバは再起動保護がオンになる前に起動しました。保護を有効にするには再起動してください。";
 "This Hugging Face repo is private or gated. Set HF_TOKEN or HUGGING_FACE_HUB_TOKEN, then try again." = "このHugging Faceリポジトリは非公開またはアクセス制限されています。HF_TOKENまたはHUGGING_FACE_HUB_TOKENを設定してから再試行してください。";
-"Memory is tight. Caches move to SSD before the Mac swaps." = "メモリが不足しています。Macがスワップする前にキャッシュをSSDへ移します。";
 "this model" = "このモデル";
 "This model" = "このモデル";
 "This model can't see images." = "このモデルは画像を認識できません。";
@@ -1589,7 +1588,7 @@
 "Waiting for problem…" = "問題を待機中…";
 "Waiting for the requested fan profile." = "要求されたファンプロファイルを待機中。";
 "Waiting on Hugging Face" = "Hugging Faceを待機中";
-"Memory is tight. Saved chats moved to SSD and take a few seconds to resume." = "メモリが不足しています。保存済みのチャットはSSDに移され、再開に数秒かかります。";
+"Memory is tight. Some in-memory cache was cleared, so later turns may take longer." = "メモリが不足しています。メモリキャッシュの一部が消去されたため、後のターンに時間がかかることがあります。";
 "Warming" = "ウォームアップ中";
 "Warming model..." = "モデルをウォームアップ中...";
 "Warming up %@" = "%@をウォームアップ中";

@@ -407,23 +407,21 @@ struct ControlButton: View {
 // MARK: - MemoryGuardBanner
 
 /// Memory governor banner (issue #305). The pressure LEVEL alone only says
-/// the allocator ran close to its limit for a tick - the guard is
-/// edge-triggered, defers while busy, and protects the active session, so
-/// warning ticks during prefill spikes usually shed nothing. The banner
-/// claims shedding only when the guard's event ring shows a recent shed
-/// (2026-08-28: the shedding copy showed on every prefill-boundary tick
-/// with an empty ring, teaching the user that the banner CAUSES the
-/// acceptance-register dips it merely coincides with). Critical always
-/// acts, so its copy is unconditional.
+/// memory pressure is elevated - the guard is edge-triggered, defers while
+/// busy, and protects active sessions, so warning ticks do not necessarily
+/// shed cache. The banner claims shedding only when the guard's event ring
+/// shows a recent shed (2026-08-28: the shedding copy showed on every
+/// prefill-boundary tick with an empty ring, teaching the user that the
+/// banner CAUSES the acceptance-register dips it merely coincides with).
+/// Copy refers only to in-memory caches (never chats) and avoids predicting
+/// reload source, data loss, or unproven causes.
 struct MemoryGuardBanner: View {
     let pressureLevel: Int
     let recentShed: Bool
-    /// "macos" = system-wide pressure (often another process allocating);
-    /// "allocator" = this engine's Metal footprint near its limit; nil on
-    /// pre-2.10 daemons. Lets the warning copy name the actual culprit
-    /// (2026-08-28 A/B receipt: an external 26 GB allocation storm dropped
-    /// decode 65→22 tok/s with the engine's guard doing nothing at all -
-    /// the old copy blamed the engine for weather it didn't make).
+    /// "macos" = system-wide macOS pressure while the Metal allocator stayed
+    /// below warning; "allocator" = this engine's Metal footprint near its
+    /// limit; "system_available" = low desktop memory; "unknown" = allocator
+    /// probe bailed; nil on pre-2.10 daemons.
     let pressureSource: String?
     let plan: MemoryPlanStatus?
 
@@ -458,28 +456,23 @@ struct MemoryGuardBanner: View {
     }
 
     private var externalSource: Bool { pressureSource == "macos" }
-    /// Daemon could not attribute the pressure (allocator probe bailed):
-    /// neither "another process" nor "the allocator" can be claimed.
-    private var unknownSource: Bool { pressureSource == "unknown" }
 
-    private func title(critical: Bool) -> String {
+    func title(critical: Bool) -> String {
         if critical { return tr("Critical memory pressure") }
         if recentShed { return tr("Memory pressure: engine shedding caches") }
         return externalSource ? tr("System memory pressure") : tr("Memory running high")
     }
 
-    private func message(critical: Bool) -> String {
+    func message(critical: Bool) -> String {
         var text: String
         if critical {
-            text = tr("Caches were cleared to avoid swap. The next turn reloads from SSD.")
+            text = tr("In-memory caches may be cleared to relieve pressure. Later turns may take longer.")
         } else if recentShed {
-            text = tr("Memory is tight. Saved chats moved to SSD and take a few seconds to resume.")
+            text = tr("Memory is tight. Some in-memory cache was cleared, so later turns may take longer.")
         } else if externalSource {
-            text = tr("Another app is using a lot of memory. Speed may dip until it settles.")
-        } else if unknownSource {
-            text = tr("Memory is tight. Caches move to SSD before the Mac swaps.")
+            text = tr("macOS is reporting memory pressure. Speed may dip until it eases.")
         } else {
-            text = tr("Memory peaked briefly while reading the prompt. Nothing was lost.")
+            text = tr("Memory is tight. Speed may dip, and in-memory caches may be cleared if pressure continues.")
         }
         if let plan,
            plan.contextOvercommitted == true,

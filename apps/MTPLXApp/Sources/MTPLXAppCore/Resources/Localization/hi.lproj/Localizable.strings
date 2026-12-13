@@ -198,7 +198,7 @@
 "another app" = "एक अन्य ऐप";
 "Another MTPLX server holds port %@ (pid %@); this app is not connected to it." = "एक अन्य MTPLX सर्वर पोर्ट %@ (pid %@) पर है; यह ऐप उससे कनेक्ट नहीं है।";
 "Another MTPLX server holds port %@; this app is not connected to it." = "एक अन्य MTPLX सर्वर पोर्ट %@ पर है; यह ऐप उससे कनेक्ट नहीं है।";
-"Another app is using a lot of memory. Speed may dip until it settles." = "कोई दूसरा ऐप बहुत मेमोरी ले रहा है। उसके शांत होने तक गति घट सकती है।";
+"macOS is reporting memory pressure. Speed may dip until it eases." = "macOS मेमोरी दबाव की सूचना दे रहा है। इसके कम होने तक गति घट सकती है।";
 "Another server holds port %@; this app is not connected to it." = "एक अन्य सर्वर पोर्ट %@ पर है; यह ऐप उससे कनेक्ट नहीं है।";
 "ANSWER" = "उत्तर";
 "API key" = "API कुंजी";
@@ -1450,13 +1450,13 @@
 "texts" = "टेक्स्ट";
 "That folder doesn't exist on this Mac." = "वह फ़ोल्डर इस Mac पर मौजूद नहीं है।";
 "That folder is not a complete MTPLX model yet." = "वह फ़ोल्डर अभी तक एक पूर्ण MTPLX मॉडल नहीं है।";
-"Memory peaked briefly while reading the prompt. Nothing was lost." = "प्रॉम्प्ट पढ़ते समय मेमोरी थोड़ी देर के लिए चरम पर पहुँची। कुछ भी नहीं खोया।";
+"Memory is tight. Speed may dip, and in-memory caches may be cleared if pressure continues." = "मेमोरी कम है। गति घट सकती है, और दबाव बना रहने पर मेमोरी कैश साफ़ किए जा सकते हैं।";
 "The app is closing the model server and restoring fans." = "ऐप मॉडल सर्वर को बंद कर रहा है और पंखों को सामान्य कर रहा है।";
 "The build downloads the model and writes a converted copy. Free up disk space or pick a smaller model." = "बिल्ड मॉडल डाउनलोड करता है और एक परिवर्तित प्रति लिखता है। डिस्क स्थान खाली करें या एक छोटा मॉडल चुनें।";
 "The change could not be applied, so MTPLX is still running the previous settings: %@" = "बदलाव लागू नहीं हो सका, इसलिए MTPLX अभी भी पिछली सेटिंग्स के साथ चल रहा है: %@";
 "The download could not reach Hugging Face. Check the network connection and try again." = "डाउनलोड Hugging Face तक नहीं पहुंच सका। नेटवर्क कनेक्शन जांचें और पुनः प्रयास करें।";
 "The download could not reach Hugging Face. Check the network connection and try again. If huggingface.co is blocked on your network, set an HF download mirror in Settings under Model > Downloads, for example https://hf-mirror.com." = "डाउनलोड Hugging Face तक नहीं पहुंच सका। नेटवर्क कनेक्शन जांचें और पुनः प्रयास करें। यदि आपके नेटवर्क पर huggingface.co अवरुद्ध है, तो सेटिंग्स में मॉडल > डाउनलोड के तहत एक HF डाउनलोड मिरर सेट करें, उदाहरण के लिए https://hf-mirror.com।";
-"Caches were cleared to avoid swap. The next turn reloads from SSD." = "स्वैप से बचने के लिए कैश साफ़ किए गए। अगला टर्न SSD से फिर लोड होगा।";
+"In-memory caches may be cleared to relieve pressure. Later turns may take longer." = "दबाव कम करने के लिए मेमोरी कैश साफ़ किए जा सकते हैं। आगे के टर्न में ज़्यादा समय लग सकता है।";
 "The fastest way to run local AI." = "स्थानीय AI चलाने का सबसे तेज़ तरीका।";
 "The installed Homebrew runtime is below the compatibility floor." = "स्थापित Homebrew रनटाइम संगतता सीमा से नीचे है।";
 "The language MTPLX uses across the app. Changes apply immediately." = "वह भाषा जिसका उपयोग MTPLX पूरे ऐप में करता है। परिवर्तन तुरंत लागू होते हैं।";
@@ -1470,7 +1470,6 @@
 "thinking on" = "थिंकिंग चालू";
 "This server started before restart protection was on. Restart it to turn protection on." = "यह सर्वर पुनरारंभ सुरक्षा चालू होने से पहले शुरू हुआ था। सुरक्षा चालू करने के लिए इसे पुनरारंभ करें।";
 "This Hugging Face repo is private or gated. Set HF_TOKEN or HUGGING_FACE_HUB_TOKEN, then try again." = "यह Hugging Face रेपो निजी या गेटेड है। HF_TOKEN या HUGGING_FACE_HUB_TOKEN सेट करें, फिर पुनः प्रयास करें।";
-"Memory is tight. Caches move to SSD before the Mac swaps." = "मेमोरी कम है। Mac के स्वैप करने से पहले कैश SSD पर चले जाते हैं।";
 "this model" = "यह मॉडल";
 "This model" = "यह मॉडल";
 "This model can't see images." = "यह मॉडल छवियाँ नहीं देख सकता।";
@@ -1589,7 +1588,7 @@
 "Waiting for problem…" = "प्रश्न की प्रतीक्षा की जा रही है…";
 "Waiting for the requested fan profile." = "अनुरोधित फ़ैन प्रोफ़ाइल की प्रतीक्षा की जा रही है।";
 "Waiting on Hugging Face" = "Hugging Face की प्रतीक्षा की जा रही है";
-"Memory is tight. Saved chats moved to SSD and take a few seconds to resume." = "मेमोरी कम है। सहेजी गई चैट SSD पर चली गईं और फिर शुरू होने में कुछ सेकंड लगते हैं।";
+"Memory is tight. Some in-memory cache was cleared, so later turns may take longer." = "मेमोरी कम है। कुछ मेमोरी कैश साफ़ किया गया, इसलिए आगे के टर्न में ज़्यादा समय लग सकता है।";
 "Warming" = "वार्मिंग";
 "Warming model..." = "मॉडल वार्म किया जा रहा है...";
 "Warming up %@" = "%@ को वार्म किया जा रहा है";

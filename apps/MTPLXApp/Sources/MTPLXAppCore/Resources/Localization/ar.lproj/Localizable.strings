@@ -198,7 +198,7 @@
 "another app" = "تطبيق آخر";
 "Another MTPLX server holds port %@ (pid %@); this app is not connected to it." = "يشغل خادم MTPLX آخر المنفذ %@ (pid %@)؛ هذا التطبيق غير متصل به.";
 "Another MTPLX server holds port %@; this app is not connected to it." = "يشغل خادم MTPLX آخر المنفذ %@؛ هذا التطبيق غير متصل به.";
-"Another app is using a lot of memory. Speed may dip until it settles." = "تطبيق آخر يستخدم ذاكرة كبيرة. قد تنخفض السرعة حتى يستقر.";
+"macOS is reporting memory pressure. Speed may dip until it eases." = "يُبلغ macOS عن ضغط في الذاكرة. قد تنخفض السرعة حتى يخف الضغط.";
 "Another server holds port %@; this app is not connected to it." = "يشغل خادم آخر المنفذ %@؛ هذا التطبيق غير متصل به.";
 "ANSWER" = "الإجابة";
 "API key" = "مفتاح API";
@@ -1450,13 +1450,13 @@
 "texts" = "نصوص";
 "That folder doesn't exist on this Mac." = "هذا المجلد غير موجود على هذا الـ Mac.";
 "That folder is not a complete MTPLX model yet." = "هذا المجلد ليس نموذج MTPLX مكتملاً بعد.";
-"Memory peaked briefly while reading the prompt. Nothing was lost." = "بلغت الذاكرة ذروتها لحظة قراءة المطالبة. لم يُفقد شيء.";
+"Memory is tight. Speed may dip, and in-memory caches may be cleared if pressure continues." = "الذاكرة ضيقة. قد تنخفض السرعة، وقد يتم مسح ذاكرات التخزين المؤقت في الذاكرة إذا استمر الضغط.";
 "The app is closing the model server and restoring fans." = "يقوم التطبيق بإغلاق خادم النموذج واستعادة الوضع الطبيعي للمراوح.";
 "The build downloads the model and writes a converted copy. Free up disk space or pick a smaller model." = "يقوم البناء بتنزيل النموذج وكتابة نسخة محولة. قم بتحرير مساحة على القرص أو اختر نموذجاً أصغر.";
 "The change could not be applied, so MTPLX is still running the previous settings: %@" = "تعذر تطبيق التغيير، لذا لا يزال MTPLX يعمل بالإعدادات السابقة: %@";
 "The download could not reach Hugging Face. Check the network connection and try again." = "تعذر على التنزيل الوصول إلى Hugging Face. تحقق من اتصال الشبكة وحاول مرة أخرى.";
 "The download could not reach Hugging Face. Check the network connection and try again. If huggingface.co is blocked on your network, set an HF download mirror in Settings under Model > Downloads, for example https://hf-mirror.com." = "تعذر على التنزيل الوصول إلى Hugging Face. تحقق من اتصال الشبكة وحاول مرة أخرى. إذا كان huggingface.co محجوباً على شبكتك، فقم بتعيين خادم تنزيل HF متطابق في الإعدادات ضمن «النموذج > التنزيلات»، على سبيل المثال https://hf-mirror.com.";
-"Caches were cleared to avoid swap. The next turn reloads from SSD." = "تم مسح الذاكرة المؤقتة لتجنب التبديل. الدور التالي يُعاد تحميله من SSD.";
+"In-memory caches may be cleared to relieve pressure. Later turns may take longer." = "قد يتم مسح ذاكرات التخزين المؤقت في الذاكرة لتخفيف الضغط. قد تستغرق الأدوار اللاحقة وقتًا أطول.";
 "The fastest way to run local AI." = "أسرع طريقة لتشغيل الذكاء الاصطناعي محلياً.";
 "The installed Homebrew runtime is below the compatibility floor." = "بيئة تشغيل Homebrew المثبتة أقل من الحد الأدنى للتوافق.";
 "The language MTPLX uses across the app. Changes apply immediately." = "اللغة التي يستخدمها MTPLX في جميع أنحاء التطبيق. تُطبق التغييرات فوراً.";
@@ -1470,7 +1470,6 @@
 "thinking on" = "تشغيل التفكير";
 "This server started before restart protection was on. Restart it to turn protection on." = "بدأ هذا الخادم قبل تفعيل حماية إعادة التشغيل. أعد تشغيله لتفعيل الحماية.";
 "This Hugging Face repo is private or gated. Set HF_TOKEN or HUGGING_FACE_HUB_TOKEN, then try again." = "مستودع Hugging Face هذا خاص أو مقيد. اضبط HF_TOKEN أو HUGGING_FACE_HUB_TOKEN، ثم حاول مرة أخرى.";
-"Memory is tight. Caches move to SSD before the Mac swaps." = "الذاكرة ضيقة. تنتقل الذاكرة المؤقتة إلى SSD قبل أن يبدأ Mac بالتبديل.";
 "this model" = "هذا النموذج";
 "This model" = "هذا النموذج";
 "This model can't see images." = "هذا النموذج لا يمكنه رؤية الصور.";
@@ -1589,7 +1588,7 @@
 "Waiting for problem…" = "في انتظار المسألة…";
 "Waiting for the requested fan profile." = "في انتظار ملف تعريف المروحة المطلوب.";
 "Waiting on Hugging Face" = "في انتظار Hugging Face";
-"Memory is tight. Saved chats moved to SSD and take a few seconds to resume." = "الذاكرة ضيقة. نُقلت المحادثات المحفوظة إلى SSD ويستغرق استئنافها بضع ثوانٍ.";
+"Memory is tight. Some in-memory cache was cleared, so later turns may take longer." = "الذاكرة ضيقة. تم مسح جزء من التخزين المؤقت في الذاكرة، لذا قد تستغرق الأدوار اللاحقة وقتًا أطول.";
 "Warming" = "جارٍ الإحماء";
 "Warming model..." = "جارٍ إحماء النموذج...";
 "Warming up %@" = "جارٍ إحماء %@";

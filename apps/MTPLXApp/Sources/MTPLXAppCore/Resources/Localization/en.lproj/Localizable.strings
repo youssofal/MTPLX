@@ -198,7 +198,7 @@
 "another app" = "another app";
 "Another MTPLX server holds port %@ (pid %@); this app is not connected to it." = "Another MTPLX server holds port %@ (pid %@); this app is not connected to it.";
 "Another MTPLX server holds port %@; this app is not connected to it." = "Another MTPLX server holds port %@; this app is not connected to it.";
-"Another app is using a lot of memory. Speed may dip until it settles." = "Another app is using a lot of memory. Speed may dip until it settles.";
+"macOS is reporting memory pressure. Speed may dip until it eases." = "macOS is reporting memory pressure. Speed may dip until it eases.";
 "Another server holds port %@; this app is not connected to it." = "Another server holds port %@; this app is not connected to it.";
 "ANSWER" = "ANSWER";
 "API key" = "API key";
@@ -1450,13 +1450,13 @@
 "texts" = "texts";
 "That folder doesn't exist on this Mac." = "That folder doesn't exist on this Mac.";
 "That folder is not a complete MTPLX model yet." = "That folder is not a complete MTPLX model yet.";
-"Memory peaked briefly while reading the prompt. Nothing was lost." = "Memory peaked briefly while reading the prompt. Nothing was lost.";
+"Memory is tight. Speed may dip, and in-memory caches may be cleared if pressure continues." = "Memory is tight. Speed may dip, and in-memory caches may be cleared if pressure continues.";
 "The app is closing the model server and restoring fans." = "The app is closing the model server and restoring fans.";
 "The build downloads the model and writes a converted copy. Free up disk space or pick a smaller model." = "The build downloads the model and writes a converted copy. Free up disk space or pick a smaller model.";
 "The change could not be applied, so MTPLX is still running the previous settings: %@" = "The change could not be applied, so MTPLX is still running the previous settings: %@";
 "The download could not reach Hugging Face. Check the network connection and try again." = "The download could not reach Hugging Face. Check the network connection and try again.";
 "The download could not reach Hugging Face. Check the network connection and try again. If huggingface.co is blocked on your network, set an HF download mirror in Settings under Model > Downloads, for example https://hf-mirror.com." = "The download could not reach Hugging Face. Check the network connection and try again. If huggingface.co is blocked on your network, set an HF download mirror in Settings under Model > Downloads, for example https://hf-mirror.com.";
-"Caches were cleared to avoid swap. The next turn reloads from SSD." = "Caches were cleared to avoid swap. The next turn reloads from SSD.";
+"In-memory caches may be cleared to relieve pressure. Later turns may take longer." = "In-memory caches may be cleared to relieve pressure. Later turns may take longer.";
 "The fastest way to run local AI." = "The fastest way to run local AI.";
 "The installed Homebrew runtime is below the compatibility floor." = "The installed Homebrew runtime is below the compatibility floor.";
 "The language MTPLX uses across the app. Changes apply immediately." = "The language MTPLX uses across the app. Changes apply immediately.";
@@ -1470,7 +1470,6 @@
 "thinking on" = "thinking on";
 "This server started before restart protection was on. Restart it to turn protection on." = "This server started before restart protection was on. Restart it to turn protection on.";
 "This Hugging Face repo is private or gated. Set HF_TOKEN or HUGGING_FACE_HUB_TOKEN, then try again." = "This Hugging Face repo is private or gated. Set HF_TOKEN or HUGGING_FACE_HUB_TOKEN, then try again.";
-"Memory is tight. Caches move to SSD before the Mac swaps." = "Memory is tight. Caches move to SSD before the Mac swaps.";
 "this model" = "this model";
 "This model" = "This model";
 "This model can't see images." = "This model can't see images.";
@@ -1589,7 +1588,7 @@
 "Waiting for problem…" = "Waiting for problem…";
 "Waiting for the requested fan profile." = "Waiting for the requested fan profile.";
 "Waiting on Hugging Face" = "Waiting on Hugging Face";
-"Memory is tight. Saved chats moved to SSD and take a few seconds to resume." = "Memory is tight. Saved chats moved to SSD and take a few seconds to resume.";
+"Memory is tight. Some in-memory cache was cleared, so later turns may take longer." = "Memory is tight. Some in-memory cache was cleared, so later turns may take longer.";
 "Warming" = "Warming";
 "Warming model..." = "Warming model...";
 "Warming up %@" = "Warming up %@";

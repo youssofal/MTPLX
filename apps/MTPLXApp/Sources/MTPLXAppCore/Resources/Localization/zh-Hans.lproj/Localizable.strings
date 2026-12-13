@@ -198,7 +198,7 @@
 "another app" = "另一个应用";
 "Another MTPLX server holds port %@ (pid %@); this app is not connected to it." = "另一个 MTPLX 服务器占用了端口 %@（pid %@）；此应用未连接到它。";
 "Another MTPLX server holds port %@; this app is not connected to it." = "另一个 MTPLX 服务器占用了端口 %@；此应用未连接到它。";
-"Another app is using a lot of memory. Speed may dip until it settles." = "另一个应用占用了大量内存。在它平稳之前速度可能下降。";
+"macOS is reporting memory pressure. Speed may dip until it eases." = "macOS 报告存在内存压力。在压力缓解前，速度可能下降。";
 "Another server holds port %@; this app is not connected to it." = "另一个服务器占用了端口 %@；此应用未连接到它。";
 "ANSWER" = "答案";
 "API key" = "API 密钥";
@@ -1450,13 +1450,13 @@
 "texts" = "文本";
 "That folder doesn't exist on this Mac." = "该文件夹在这台 Mac 上不存在。";
 "That folder is not a complete MTPLX model yet." = "该文件夹尚不是完整的 MTPLX 模型。";
-"Memory peaked briefly while reading the prompt. Nothing was lost." = "读取提示词时内存短暂达到峰值。没有丢失任何内容。";
+"Memory is tight. Speed may dip, and in-memory caches may be cleared if pressure continues." = "内存紧张。速度可能下降；如果压力持续，可能会清除内存缓存。";
 "The app is closing the model server and restoring fans." = "应用正在关闭模型服务器并恢复风扇转速。";
 "The build downloads the model and writes a converted copy. Free up disk space or pick a smaller model." = "构建过程会下载模型并写入转换后的副本。请释放磁盘空间或选择较小的模型。";
 "The change could not be applied, so MTPLX is still running the previous settings: %@" = "无法应用此更改，因此 MTPLX 仍在使用之前的设置运行：%@";
 "The download could not reach Hugging Face. Check the network connection and try again." = "下载无法连接 Hugging Face。请检查网络连接并重试。";
 "The download could not reach Hugging Face. Check the network connection and try again. If huggingface.co is blocked on your network, set an HF download mirror in Settings under Model > Downloads, for example https://hf-mirror.com." = "下载无法连接 Hugging Face。请检查网络连接并重试。如果 huggingface.co 在你的网络中受阻，可在“设置”中的“模型 > 下载”下设置 HF 下载镜像，例如 https://hf-mirror.com。";
-"Caches were cleared to avoid swap. The next turn reloads from SSD." = "为避免交换已清空缓存。下一轮将从 SSD 重新载入。";
+"In-memory caches may be cleared to relieve pressure. Later turns may take longer." = "为缓解压力，可能会清除内存缓存。后续轮次可能会变慢。";
 "The fastest way to run local AI." = "运行本地 AI 的最快方式。";
 "The installed Homebrew runtime is below the compatibility floor." = "已安装的 Homebrew 运行时低于最低兼容版本。";
 "The language MTPLX uses across the app. Changes apply immediately." = "MTPLX 在整个应用中使用的语言。更改立即生效。";
@@ -1470,7 +1470,6 @@
 "thinking on" = "思考已开启";
 "This server started before restart protection was on. Restart it to turn protection on." = "此服务器在重启保护开启之前启动。重启它即可开启保护。";
 "This Hugging Face repo is private or gated. Set HF_TOKEN or HUGGING_FACE_HUB_TOKEN, then try again." = "此 Hugging Face 仓库为私有或受控。请设置 HF_TOKEN 或 HUGGING_FACE_HUB_TOKEN，然后重试。";
-"Memory is tight. Caches move to SSD before the Mac swaps." = "内存紧张。在 Mac 开始交换之前，缓存会先移到 SSD。";
 "this model" = "此模型";
 "This model" = "此模型";
 "This model can't see images." = "此模型无法查看图片。";
@@ -1589,7 +1588,7 @@
 "Waiting for problem…" = "正在等待题目…";
 "Waiting for the requested fan profile." = "正在等待所请求的风扇模式。";
 "Waiting on Hugging Face" = "正在等待 Hugging Face";
-"Memory is tight. Saved chats moved to SSD and take a few seconds to resume." = "内存紧张。已保存的对话移到 SSD，恢复需要几秒。";
+"Memory is tight. Some in-memory cache was cleared, so later turns may take longer." = "内存紧张。已清除部分内存缓存，后续轮次可能会变慢。";
 "Warming" = "正在预热";
 "Warming model..." = "正在预热模型...";
 "Warming up %@" = "正在预热 %@";

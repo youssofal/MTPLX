@@ -198,7 +198,7 @@
 "another app" = "başka bir uygulama";
 "Another MTPLX server holds port %@ (pid %@); this app is not connected to it." = "%@ bağlantı noktasını başka bir MTPLX sunucusu tutuyor (pid %@); bu uygulama ona bağlı değil.";
 "Another MTPLX server holds port %@; this app is not connected to it." = "%@ bağlantı noktasını başka bir MTPLX sunucusu tutuyor; bu uygulama ona bağlı değil.";
-"Another app is using a lot of memory. Speed may dip until it settles." = "Başka bir uygulama çok bellek kullanıyor. Durulana kadar hız düşebilir.";
+"macOS is reporting memory pressure. Speed may dip until it eases." = "macOS bellek baskısı bildiriyor. Baskı azalana kadar hız düşebilir.";
 "Another server holds port %@; this app is not connected to it." = "%@ bağlantı noktasını başka bir sunucu tutuyor; bu uygulama ona bağlı değil.";
 "ANSWER" = "YANIT";
 "API key" = "API anahtarı";
@@ -1450,13 +1450,13 @@
 "texts" = "metinler";
 "That folder doesn't exist on this Mac." = "Bu klasör bu Mac'te yok.";
 "That folder is not a complete MTPLX model yet." = "Bu klasör henüz eksiksiz bir MTPLX modeli değil.";
-"Memory peaked briefly while reading the prompt. Nothing was lost." = "İstem okunurken bellek kısa süreliğine tepe yaptı. Hiçbir şey kaybolmadı.";
+"Memory is tight. Speed may dip, and in-memory caches may be cleared if pressure continues." = "Bellek daraldı. Hız düşebilir ve baskı sürerse bellek önbellekleri temizlenebilir.";
 "The app is closing the model server and restoring fans." = "Uygulama model sunucusunu kapatıyor ve fanları eski durumuna getiriyor.";
 "The build downloads the model and writes a converted copy. Free up disk space or pick a smaller model." = "Derleme, modeli indirir ve dönüştürülmüş bir kopyasını yazar. Disk alanı açın ya da daha küçük bir model seçin.";
 "The change could not be applied, so MTPLX is still running the previous settings: %@" = "Değişiklik uygulanamadı, bu yüzden MTPLX önceki ayarlarla çalışmaya devam ediyor: %@";
 "The download could not reach Hugging Face. Check the network connection and try again." = "İndirme Hugging Face'e ulaşamadı. Ağ bağlantısını kontrol edip yeniden deneyin.";
 "The download could not reach Hugging Face. Check the network connection and try again. If huggingface.co is blocked on your network, set an HF download mirror in Settings under Model > Downloads, for example https://hf-mirror.com." = "İndirme Hugging Face'e ulaşamadı. Ağ bağlantısını kontrol edip yeniden deneyin. Ağınızda huggingface.co engelliyse Ayarlar'daki Model > İndirmeler bölümünden bir HF indirme yansısı ayarlayın, örneğin https://hf-mirror.com.";
-"Caches were cleared to avoid swap. The next turn reloads from SSD." = "Takası önlemek için önbellekler temizlendi. Sonraki tur SSD'den yeniden yüklenir.";
+"In-memory caches may be cleared to relieve pressure. Later turns may take longer." = "Baskıyı azaltmak için bellek önbellekleri temizlenebilir. Sonraki turlar daha uzun sürebilir.";
 "The fastest way to run local AI." = "Yerel yapay zekayı çalıştırmanın en hızlı yolu.";
 "The installed Homebrew runtime is below the compatibility floor." = "Kurulu Homebrew çalışma ortamı uyumluluk alt sınırının altında.";
 "The language MTPLX uses across the app. Changes apply immediately." = "MTPLX'in uygulama genelinde kullandığı dil. Değişiklikler hemen uygulanır.";
@@ -1470,7 +1470,6 @@
 "thinking on" = "düşünme açık";
 "This server started before restart protection was on. Restart it to turn protection on." = "Bu sunucu, yeniden başlatma koruması açılmadan önce başladı. Korumayı açmak için yeniden başlatın.";
 "This Hugging Face repo is private or gated. Set HF_TOKEN or HUGGING_FACE_HUB_TOKEN, then try again." = "Bu Hugging Face deposu özel ya da erişimi kısıtlı. HF_TOKEN veya HUGGING_FACE_HUB_TOKEN ayarlayıp yeniden deneyin.";
-"Memory is tight. Caches move to SSD before the Mac swaps." = "Bellek daraldı. Mac takasa geçmeden önce önbellekler SSD'ye taşınır.";
 "this model" = "bu model";
 "This model" = "Bu model";
 "This model can't see images." = "Bu model görselleri göremez.";
@@ -1589,7 +1588,7 @@
 "Waiting for problem…" = "Problem bekleniyor…";
 "Waiting for the requested fan profile." = "İstenen fan profili bekleniyor.";
 "Waiting on Hugging Face" = "Hugging Face bekleniyor";
-"Memory is tight. Saved chats moved to SSD and take a few seconds to resume." = "Bellek daraldı. Kayıtlı sohbetler SSD'ye taşındı; devam etmeleri birkaç saniye sürer.";
+"Memory is tight. Some in-memory cache was cleared, so later turns may take longer." = "Bellek daraldı. Bellek önbelleğinin bir kısmı temizlendi; sonraki turlar daha uzun sürebilir.";
 "Warming" = "Isınıyor";
 "Warming model..." = "Model ısıtılıyor...";
 "Warming up %@" = "%@ ısıtılıyor";

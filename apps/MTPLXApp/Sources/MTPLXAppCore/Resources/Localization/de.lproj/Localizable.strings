@@ -198,7 +198,7 @@
 "another app" = "eine andere App";
 "Another MTPLX server holds port %@ (pid %@); this app is not connected to it." = "Ein anderer MTPLX-Server belegt Port %@ (PID %@); diese App ist nicht mit ihm verbunden.";
 "Another MTPLX server holds port %@; this app is not connected to it." = "Ein anderer MTPLX-Server belegt Port %@; diese App ist nicht mit ihm verbunden.";
-"Another app is using a lot of memory. Speed may dip until it settles." = "Eine andere App belegt viel Speicher. Das Tempo kann sinken, bis sie sich beruhigt.";
+"macOS is reporting memory pressure. Speed may dip until it eases." = "macOS meldet Speicherdruck. Das Tempo kann sinken, bis er nachlässt.";
 "Another server holds port %@; this app is not connected to it." = "Ein anderer Server belegt Port %@; diese App ist nicht mit ihm verbunden.";
 "ANSWER" = "ANTWORT";
 "API key" = "API-Schlüssel";
@@ -1450,13 +1450,13 @@
 "texts" = "Texte";
 "That folder doesn't exist on this Mac." = "Dieser Ordner existiert nicht auf diesem Mac.";
 "That folder is not a complete MTPLX model yet." = "Dieser Ordner ist noch kein vollständiges MTPLX-Modell.";
-"Memory peaked briefly while reading the prompt. Nothing was lost." = "Der Speicher erreichte beim Lesen des Prompts kurz eine Spitze. Nichts ging verloren.";
+"Memory is tight. Speed may dip, and in-memory caches may be cleared if pressure continues." = "Der Speicher ist knapp. Das Tempo kann sinken, und bei anhaltendem Druck werden möglicherweise Speicher-Caches geleert.";
 "The app is closing the model server and restoring fans." = "Die App schließt den Modellserver und setzt die Lüfter zurück.";
 "The build downloads the model and writes a converted copy. Free up disk space or pick a smaller model." = "Der Build lädt das Modell herunter und schreibt eine konvertierte Kopie. Gib Festplattenspeicher frei oder wähle ein kleineres Modell.";
 "The change could not be applied, so MTPLX is still running the previous settings: %@" = "Die Änderung konnte nicht übernommen werden, daher läuft MTPLX weiter mit den bisherigen Einstellungen: %@";
 "The download could not reach Hugging Face. Check the network connection and try again." = "Der Download konnte Hugging Face nicht erreichen. Prüfe die Netzwerkverbindung und versuche es erneut.";
 "The download could not reach Hugging Face. Check the network connection and try again. If huggingface.co is blocked on your network, set an HF download mirror in Settings under Model > Downloads, for example https://hf-mirror.com." = "Der Download konnte Hugging Face nicht erreichen. Prüfe die Netzwerkverbindung und versuche es erneut. Wenn huggingface.co in deinem Netzwerk blockiert ist, richte in den Einstellungen unter „Modell > Downloads“ einen HF-Download-Mirror ein, z. B. https://hf-mirror.com.";
-"Caches were cleared to avoid swap. The next turn reloads from SSD." = "Caches wurden geleert, um Auslagerung zu vermeiden. Der nächste Zug lädt von der SSD.";
+"In-memory caches may be cleared to relieve pressure. Later turns may take longer." = "Speicher-Caches werden möglicherweise geleert, um den Druck zu senken. Spätere Züge können länger dauern.";
 "The fastest way to run local AI." = "Der schnellste Weg, lokale KI auszuführen.";
 "The installed Homebrew runtime is below the compatibility floor." = "Die installierte Homebrew-Runtime liegt unterhalb der Mindestkompatibilität.";
 "The language MTPLX uses across the app. Changes apply immediately." = "Die Sprache, die MTPLX in der gesamten App verwendet. Änderungen werden sofort angewendet.";
@@ -1470,7 +1470,6 @@
 "thinking on" = "Thinking ein";
 "This server started before restart protection was on. Restart it to turn protection on." = "Dieser Server wurde gestartet, bevor der Neustartschutz aktiv war. Starte ihn neu, um den Schutz einzuschalten.";
 "This Hugging Face repo is private or gated. Set HF_TOKEN or HUGGING_FACE_HUB_TOKEN, then try again." = "Dieses Hugging Face-Repo ist privat oder zugangsbeschränkt. Setze HF_TOKEN oder HUGGING_FACE_HUB_TOKEN und versuche es erneut.";
-"Memory is tight. Caches move to SSD before the Mac swaps." = "Der Speicher ist knapp. Caches wandern auf die SSD, bevor der Mac auslagert.";
 "this model" = "dieses Modell";
 "This model" = "Dieses Modell";
 "This model can't see images." = "Dieses Modell kann keine Bilder sehen.";
@@ -1589,7 +1588,7 @@
 "Waiting for problem…" = "Warten auf Problem …";
 "Waiting for the requested fan profile." = "Warten auf das angeforderte Lüfterprofil.";
 "Waiting on Hugging Face" = "Warten auf Hugging Face";
-"Memory is tight. Saved chats moved to SSD and take a few seconds to resume." = "Der Speicher ist knapp. Gesicherte Chats liegen auf der SSD und brauchen einige Sekunden zum Fortsetzen.";
+"Memory is tight. Some in-memory cache was cleared, so later turns may take longer." = "Der Speicher ist knapp. Ein Teil des Speicher-Caches wurde geleert, daher können spätere Züge länger dauern.";
 "Warming" = "Wird aufgewärmt";
 "Warming model..." = "Modell wird aufgewärmt …";
 "Warming up %@" = "%@ wird aufgewärmt";
