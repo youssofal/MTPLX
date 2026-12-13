@@ -247,6 +247,71 @@ _WIDE_SCHEDULE_SOURCE = r"""
 """
 
 
+_WIDE_DIRECT_SCHEDULE_SOURCE = r"""
+    const uint e = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    constexpr uint WORDS = (PAIRS + 31) / 32;
+    threadgroup atomic_uint slots[WORDS][256];
+    threadgroup uint2 totals[8];
+    for (uint w = 0u; w < WORDS; ++w)
+        atomic_store_explicit(&slots[w][e], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (e < uint(PAIRS)) {
+        const uint eid = ids[e];
+        if (eid < 256u) {
+            atomic_fetch_or_explicit(&slots[e >> 5u][eid], 1u << (e & 31u), memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint mask[WORDS];
+    uint count = 0u;
+    for (uint w = 0u; w < WORDS; ++w) {
+        mask[w] = atomic_load_explicit(&slots[w][e], memory_order_relaxed);
+        count += popcount(mask[w]);
+    }
+    const uint nt = (count + 31u) >> 5u;
+    const uint2 size = uint2(nt, count);
+    uint2 base = simd_prefix_exclusive_sum(size);
+    const uint2 subtotal = simd_sum(size);
+    if (thread_index_in_simdgroup == 0u) totals[sg] = subtotal;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint active = 0u;
+    for (uint i = 0u; i < 8u; ++i) {
+        if (i < sg) {
+            base += totals[i];
+        }
+        active += totals[i].x;
+    }
+    for (uint t = 0u; t < nt; ++t) {
+        const uint row0 = base.y + (t << 5u);
+        const uint trows = min(32u, count - (t << 5u));
+        reinterpret_cast<device uint4*>(tile_desc)[base.x + t] = uint4(row0, e, trows, 0u);
+    }
+    if (e == 0u) {
+        tile_count[0] = active;
+        indirect_grid[0] = 16u;
+        indirect_grid[1] = active;
+        indirect_grid[2] = 1u;
+        indirect_grid[3] = 32u;
+        indirect_grid[4] = active;
+        indirect_grid[5] = 1u;
+    }
+    if (active + e < uint(PAIRS)) {
+        reinterpret_cast<device uint4*>(tile_desc)[active + e] = uint4(0u, 0u, 0u, 0u);
+    }
+    uint dst = base.y;
+    for (uint w = 0u; w < WORDS; ++w) {
+        for (uint bits = mask[w]; bits != 0u; bits &= bits - 1u) {
+            const uint src = (w << 5u) + ctz(bits);
+            row_map[dst] = src >> 3u;
+            sorted_ids[dst] = e;
+            inverse[src] = dst++;
+        }
+    }
+"""
+
+
 @lru_cache(maxsize=1)
 def _wide_schedule_kernel():
     return mx.fast.metal_kernel(
@@ -258,11 +323,49 @@ def _wide_schedule_kernel():
     )
 
 
+@lru_cache(maxsize=1)
+def _wide_direct_schedule_kernel():
+    return mx.fast.metal_kernel(
+        name="mtplx_moe_wide_direct_schedule",
+        input_names=["ids"],
+        output_names=[
+            "row_map", "sorted_ids", "inverse", "tile_desc", "tile_count", "indirect_grid",
+        ],
+        source=_WIDE_DIRECT_SCHEDULE_SOURCE,
+        ensure_row_contiguous=True,
+    )
+
+
 def wide_schedule(indices: mx.array):
-    """Stable expert order and the two 64-row tile prefixes for a wide verify."""
+    """Stable expert order and tile schedule for a wide depth-two Qwen4 verify."""
     if indices.dtype != mx.uint32 or indices.shape not in ((6, 3, 8), (7, 3, 8), (8, 3, 8)):
         raise ValueError("expected depth-two Qwen4 verification with 6 to 8 sessions")
-    pairs = indices.size
+    pairs = int(indices.size)
+    from mtplx.attention_context import current_attention_phase
+    from mtplx.kernels import prefill_moe_tiles
+
+    if current_attention_phase() == "decode_verify" and prefill_moe_tiles._verify_wide_direct_ready():
+        row_map, ids, inverse, tile_desc, tile_count, indirect_grid = _wide_direct_schedule_kernel()(
+            inputs=[indices],
+            template=[("PAIRS", pairs)],
+            grid=(256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(pairs,), (pairs,), (pairs,), (pairs, 4), (1,), (6,)],
+            output_dtypes=[mx.uint32] * 6,
+        )
+        sched = prefill_moe_tiles.DirectTileSchedule(
+            tile_desc=tile_desc,
+            tile_count=tile_count,
+            indirect_grid=indirect_grid,
+            bm=32,
+            experts=256,
+            rows=pairs,
+            max_tiles=pairs,
+            col_gu=16,
+            col_dn=32,
+            idx=ids,
+        )
+        return row_map, ids, inverse, sched
     row_map, ids, inverse, tiles, rows = _wide_schedule_kernel()(
         inputs=[indices],
         template=[("PAIRS", pairs)],

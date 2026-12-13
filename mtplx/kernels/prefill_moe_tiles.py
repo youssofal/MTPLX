@@ -125,10 +125,13 @@ import numpy as np
 from mtplx import nax_detect
 
 __all__ = [
+    "DirectTileSchedule",
     "ENV_FUSED_OUT_H32",
     "ENV_ONE_EXPERT_VIEW",
     "ENV_SMODE_MOE_A8",
     "ENV_SMODE_MOE_A8_MIN_ROWS",
+    "direct_max_tiles",
+    "direct_tile_schedule_from_sorted",
     "down",
     "down_enabled",
     "fused_out_h32_enabled",
@@ -172,6 +175,14 @@ ENV_ONE_EXPERT_VIEW = "MTPLX_MOE_ONE_EXPERT_VIEW_BIND"
 _PREROTATED_H: ContextVar[tuple[Any, Any, Any, int, str] | None] = ContextVar(
     "mtplx_prefill_moe_prerotated_h", default=None
 )
+_VERIFY_SCHEDULE: ContextVar["DirectTileSchedule | None"] = ContextVar(
+    "mtplx_prefill_moe_verify_schedule", default=None
+)
+_VERIFY_WIDE_EXPERTS = 256
+_VERIFY_WIDE_MIN_ROWS = 136  # strictly above moe_grouped_verify MAX_ROWS=16 * top_k=8 = 128
+_VERIFY_WIDE_MAX_ROWS = 1023  # < 4 * 256 routed pairs (mean < 4 rows/expert)
+_VERIFY_WIDE_HIDDEN = 2048
+_VERIFY_WIDE_INTER = 512
 _SIGN_DTYPES = (mx.int8, mx.bfloat16, mx.float16, mx.float32)
 _ONE_EXPERT_VIEW_MIN_BYTES = 50 * 1024 * 1024
 _A8_BITS = (4, 6, 8)
@@ -338,11 +349,40 @@ _STATS: dict[str, int] = {
     "gate_up_a8_calls": 0,
     "fused_out_h32_calls": 0,
     "one_expert_views_bound": 0,
+    "direct_tile_scans": 0,
+    "direct_tile_launches": 0,
+    "direct_tile_indirect_launches": 0,
+    "direct_schedule_reuses": 0,
     "fallbacks": 0,
     "checks": 0,
     "check_failures": 0,
 }
 _CHECKED: dict[tuple, bool] = {}
+
+
+class DirectTileSchedule(NamedTuple):
+    """Single-launch direct per-expert BM=32 tile descriptors and 24-byte indirect grid."""
+
+    tile_desc: mx.array      # [max_tiles, 4] uint32: (row0, expert, tile_rows, 0), tail-zeroed
+    tile_count: mx.array     # [1] uint32: active tile count
+    indirect_grid: mx.array  # [6] uint32: (col_gu, active, 1, col_dn, active, 1)
+    bm: int
+    experts: int
+    rows: int
+    max_tiles: int
+    col_gu: int
+    col_dn: int
+    idx: mx.array | None = None
+
+
+def direct_max_tiles(rows: int, experts: int, bm: int) -> int:
+    """Tight worst-case tile count across ``experts`` for ``rows`` routed pairs and tile height ``bm``."""
+
+    p, e, h = int(rows), int(experts), int(bm)
+    if p <= 0 or e <= 0 or h <= 0:
+        raise ValueError(f"direct_max_tiles requires positive rows/experts/bm, got {(p, e, h)}")
+    present = min(e, p)
+    return present + (p - present) // h
 
 
 class Plan(NamedTuple):
@@ -391,6 +431,11 @@ class Plan(NamedTuple):
         )
 
 
+_VERIFY_WIDE_PLAN = Plan(2, 2, 1, False, 0)
+_VERIFY_WIDE_COL_GU = _VERIFY_WIDE_INTER // (BN // 2)
+_VERIFY_WIDE_COL_DN = _VERIFY_WIDE_HIDDEN // BN
+
+
 def stats() -> dict[str, int]:
     return dict(_STATS)
 
@@ -437,6 +482,42 @@ def fused_out_h32_enabled() -> bool:
     if raw in _FALSY:
         return False
     return True
+
+
+def _verify_wide_direct_ready() -> bool:
+    """True on GPU NAX when no explicit plan override forces a non-BM=32 plan."""
+
+    if not mx.metal.is_available():
+        return False
+    try:
+        on_gpu = mx.default_device() == mx.gpu
+    except Exception:
+        return False
+    return on_gpu and _path() == "tensor_units" and _forced_plan(paired=True) is None and _forced_plan(paired=False) is None
+
+
+def _verify_wide_lut4_applies(
+    rows: int, experts: int, *, paired: bool, k: int, out_cols: int,
+    bits: int, group_size: int, dtype: Any, is_lut4: bool, up: Any = None, row_map: Any = None,
+) -> bool:
+    """True strictly for the shipping Qwen4-35B NAX wide ``lut4_lm`` ``decode_verify`` class."""
+
+    if (
+        not is_lut4 or int(bits) != 4 or int(group_size) != 32 or dtype not in _DTYPES
+        or int(experts) != _VERIFY_WIDE_EXPERTS
+        or not (_VERIFY_WIDE_MIN_ROWS <= int(rows) <= _VERIFY_WIDE_MAX_ROWS)
+    ):
+        return False
+    if paired:
+        if up is not None or int(k) != _VERIFY_WIDE_HIDDEN or int(out_cols) != _VERIFY_WIDE_INTER:
+            return False
+    elif row_map is not None or int(k) != _VERIFY_WIDE_INTER or int(out_cols) != _VERIFY_WIDE_HIDDEN:
+        return False
+    if not _verify_wide_direct_ready():
+        return False
+    from mtplx.attention_context import current_attention_phase
+
+    return current_attention_phase() == "decode_verify"
 
 
 def min_rows(*, mode: str = "affine") -> int:
@@ -509,6 +590,8 @@ def plan(
     paired: bool,
     bits: int = 4,
     gpu_cores: int | None = None,
+    lut4: bool = False,
+    verify: bool = False,
 ) -> Plan:
     """The tiling for a call of ``rows`` routed rows over ``experts`` experts.
 
@@ -530,6 +613,8 @@ def plan(
     if forced is not None:
         return forced
     per_expert = rows // max(1, experts)
+    if lut4 and verify and per_expert < 4:
+        return _VERIFY_WIDE_PLAN
     if not _is_dual_die_80c(gpu_cores):
         if per_expert < 48:
             return Plan(2, 2, 2, True, 32)
@@ -606,24 +691,38 @@ _SOURCE = r"""
         ct = int(threadgroup_position_in_grid.x);
         tile = int(threadgroup_position_in_grid.y);
     }
-    if (tile >= tile_start[ED]) {
-        return;
-    }
-    // The one expert whose rows this tile holds: the last expert whose first
-    // tile is at or before it.
-    int lo = 0;
-    int hi = ED - 1;
-    while (lo < hi) {
-        const int mid = (lo + hi + 1) >> 1;
-        if (tile_start[mid] <= tile) {
-            lo = mid;
-        } else {
-            hi = mid - 1;
+    int expert;
+    int row0;
+    int tile_rows;
+    if constexpr (DIRECT_TILES) {
+        __MTPLX_DIRECT_BOUNDS_GUARD__
+        const uint4 td = reinterpret_cast<const device uint4*>(tile_start)[tile];
+        row0 = int(td.x);
+        expert = int(td.y);
+        tile_rows = int(td.z);
+        if (tile_rows <= 0) {
+            return;
         }
+    } else {
+        if (tile >= int(tile_start[ED])) {
+            return;
+        }
+        // The one expert whose rows this tile holds: the last expert whose first
+        // tile is at or before it.
+        int lo = 0;
+        int hi = ED - 1;
+        while (lo < hi) {
+            const int mid = (lo + hi + 1) >> 1;
+            if (int(tile_start[mid]) <= tile) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        expert = lo;
+        row0 = int(row_start[expert]) + (tile - int(tile_start[expert])) * BM;
+        tile_rows = min(int(BM), int(row_start[expert + 1]) - row0);
     }
-    const int expert = lo;
-    const int row0 = row_start[expert] + (tile - tile_start[expert]) * BM;
-    const int tile_rows = min(BM, row_start[expert + 1] - row0);
 
     const ushort sg = ushort(simdgroup_index_in_threadgroup);
     const ushort lane = ushort(thread_index_in_simdgroup);
@@ -1457,6 +1556,120 @@ def _launch_simd(
     return y.reshape(rows, 1, out_cols)
 
 
+_BASE_INPUT_NAMES = [
+    "x", "w", "scales", "biases", "wu", "scales_u", "biases_u",
+    "tile_start", "row_start", "row_map", "out_signs",
+]
+_INDIRECT_GRID_SLOT = len(_BASE_INPUT_NAMES)  # buffer(11)
+_SOURCE_DIRECT_STATIC = _SOURCE.replace(
+    "__MTPLX_DIRECT_BOUNDS_GUARD__",
+    "if (tile >= int(row_start[0])) {\n            return;\n        }",
+)
+_SOURCE_DIRECT_INDIRECT = _SOURCE.replace(
+    "__MTPLX_DIRECT_BOUNDS_GUARD__",
+    "if (tile >= int(grid_args[1])) {\n            return;\n        }",
+)
+
+# Zero-atomic single-launch BM=32 direct tile descriptor builder for 256-expert
+# sorted IDs (one 256-thread group, 2.0 KiB TG SRAM, 3 barriers).
+_TILE_SCAN_SOURCE = r"""
+    constexpr uint TG = 256u;
+    threadgroup uint run_start[256];
+    threadgroup uint run_end[256];
+    threadgroup uint sg_totals[8];
+    const uint e = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+
+    run_start[e] = 0u;
+    run_end[e] = 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = e; i < uint(ROWS); i += TG) {
+        const uint cur = idx[i];
+        if (cur < 256u) {
+            if (i == 0u || idx[i - 1u] != cur) {
+                run_start[cur] = i;
+            }
+            if (i + 1u == uint(ROWS) || idx[i + 1u] != cur) {
+                run_end[cur] = i + 1u;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint rs = run_start[e];
+    const uint re = run_end[e];
+    const uint cnt = (re > rs) ? (re - rs) : 0u;
+    const uint nt = (cnt + 31u) >> 5u;
+    uint off = simd_prefix_exclusive_sum(nt);
+    const uint s_tot = simd_sum(nt);
+    if (lane == 0u) {
+        sg_totals[sg] = s_tot;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint active = 0u;
+    for (uint s = 0u; s < 8u; ++s) {
+        if (s < sg) {
+            off += sg_totals[s];
+        }
+        active += sg_totals[s];
+    }
+    for (uint t = 0u; t < nt; ++t) {
+        const uint row0 = rs + (t << 5u);
+        const uint trows = min(32u, re - row0);
+        reinterpret_cast<device uint4*>(tile_desc)[off + t] = uint4(row0, e, trows, 0u);
+    }
+    if (e == 0u) {
+        tile_count[0] = active;
+        indirect_grid[0] = uint(COL_GU);
+        indirect_grid[1] = active;
+        indirect_grid[2] = 1u;
+        indirect_grid[3] = uint(COL_DN);
+        indirect_grid[4] = active;
+        indirect_grid[5] = 1u;
+    }
+    for (uint t = active + e; t < uint(MAX_TILES); t += TG) {
+        reinterpret_cast<device uint4*>(tile_desc)[t] = uint4(0u, 0u, 0u, 0u);
+    }
+"""
+
+
+@lru_cache(maxsize=1)
+def _tile_scan_kernel():
+    return mx.fast.metal_kernel(
+        name="mtplx_prefill_moe_tile_scan",
+        input_names=["idx"],
+        output_names=["tile_desc", "tile_count", "indirect_grid"],
+        source=_TILE_SCAN_SOURCE,
+        ensure_row_contiguous=True,
+    )
+
+
+def direct_tile_schedule_from_sorted(
+    idx: mx.array, experts: int = _VERIFY_WIDE_EXPERTS, bm: int = 32, *, col_gu: int = 0, col_dn: int = 0,
+) -> DirectTileSchedule:
+    """Build direct BM=32 per-expert tile descriptors and 24-byte indirect grid in one GPU launch."""
+
+    if idx.ndim != 1 or idx.dtype != mx.uint32:
+        raise ValueError(f"direct_tile_schedule_from_sorted requires 1D uint32 idx, got {idx.shape} {idx.dtype}")
+    rows, e, h = int(idx.shape[0]), int(experts), int(bm)
+    if e != _VERIFY_WIDE_EXPERTS or h != _VERIFY_WIDE_PLAN.tile_rows:
+        raise ValueError(f"direct_tile_schedule_from_sorted requires experts=256, bm=32, got {(e, h)}")
+    mt = direct_max_tiles(rows, e, h)
+    tile_desc, tile_count, indirect_grid = _tile_scan_kernel()(
+        inputs=[idx],
+        template=[("ROWS", rows), ("MAX_TILES", mt), ("COL_GU", int(col_gu)), ("COL_DN", int(col_dn))],
+        grid=(256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(mt, 4), (1,), (6,)],
+        output_dtypes=[mx.uint32, mx.uint32, mx.uint32],
+    )
+    _STATS["direct_tile_scans"] += 1
+    return DirectTileSchedule(tile_desc, tile_count, indirect_grid, h, e, rows, mt, int(col_gu), int(col_dn), idx)
+
+
 @lru_cache(maxsize=1)
 def _kernel():
     from mtplx.kernels import moe_sorted_gather_nax
@@ -1466,12 +1679,30 @@ def _kernel():
         return None
     return mx.fast.metal_kernel(
         name="mtplx_prefill_moe_tiles",
-        input_names=[
-            "x", "w", "scales", "biases", "wu", "scales_u", "biases_u",
-            "tile_start", "row_start", "row_map", "out_signs",
-        ],
+        input_names=_BASE_INPUT_NAMES,
         output_names=["y"],
-        source=_SOURCE,
+        source=_SOURCE_DIRECT_STATIC,
+        header=headers + "\n" + _LUT4_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=1)
+def _kernel_indirect():
+    from mtplx.engine import builder as engine_builder
+    from mtplx.kernels import moe_sorted_gather_nax
+
+    headers = moe_sorted_gather_nax._mlx_headers()
+    if headers is None:
+        return None
+    tg = _VERIFY_WIDE_PLAN.threads
+    name = f"mtplx_prefill_moe_tiles_ind{tg}"
+    engine_builder.register_indirect_grid(name, _INDIRECT_GRID_SLOT, (tg, 1, 1))
+    return mx.fast.metal_kernel(
+        name=name,
+        input_names=[*_BASE_INPUT_NAMES, "grid_args"],
+        output_names=["y"],
+        source=_SOURCE_DIRECT_INDIRECT,
         header=headers + "\n" + _LUT4_HEADER,
         ensure_row_contiguous=True,
     )
@@ -1611,6 +1842,8 @@ def prefill_moe_tiles_nax_standalone_metal(
     out_h32: bool = False,
     has_out_signs: bool = False,
     out_sign_dtype: Any = mx.int8,
+    direct_tiles: bool = False,
+    use_indirect: bool = False,
 ) -> str:
     """Emit a standalone compilable Metal 4.0 unit for ``_SOURCE`` (NAX)."""
 
@@ -1625,10 +1858,16 @@ def prefill_moe_tiles_nax_standalone_metal(
     ost_str = _sign_metal_type_name(out_sign_dtype)
     use_out_h32 = bool(paired and out_h32)
     use_out_signs = bool(use_out_h32 and has_out_signs)
+    use_dir = bool(direct_tiles)
+    use_ind = bool(use_dir and use_indirect)
     pl = Plan(2, 2, 2, True, 0) if tiling is None else tiling
     ud_v = nd if ud is None else int(ud)
     uoff_v = (nd // 2 if paired else 0) if uoff is None else int(uoff)
     outc_v = (nd // 2 if paired else nd) if outc is None else int(outc)
+    ts_t = "uint" if use_dir else "int"
+    ind_param = "    const device uint* grid_args [[buffer(11)]],\n" if use_ind else ""
+    y_slot = 12 if use_ind else 11
+    src_body = _SOURCE_DIRECT_INDIRECT if use_ind else _SOURCE_DIRECT_STATIC
     return (
         f"{preamble}\n{headers}\n{_LUT4_HEADER}\n"
         f"using T = {t_str};\n"
@@ -1647,6 +1886,7 @@ def prefill_moe_tiles_nax_standalone_metal(
         f"constant constexpr bool LUT4 = {'true' if lut4 else 'false'};\n"
         f"constant constexpr bool OUT_H32 = {'true' if use_out_h32 else 'false'};\n"
         f"constant constexpr bool HAS_OUT_SIGNS = {'true' if use_out_signs else 'false'};\n"
+        f"constant constexpr bool DIRECT_TILES = {'true' if use_dir else 'false'};\n"
         f"constant constexpr int TMF = {int(pl.tm)};\n"
         f"constant constexpr int TNF = {int(pl.tn)};\n"
         f"constant constexpr int RG = {int(pl.rg)};\n"
@@ -1662,16 +1902,17 @@ def prefill_moe_tiles_nax_standalone_metal(
         "    const device uint* wu [[buffer(4)]],\n"
         f"    const device {st_str}* scales_u [[buffer(5)]],\n"
         f"    const device {t_str}* biases_u [[buffer(6)]],\n"
-        "    const device int* tile_start [[buffer(7)]],\n"
-        "    const device int* row_start [[buffer(8)]],\n"
+        f"    const device {ts_t}* tile_start [[buffer(7)]],\n"
+        f"    const device {ts_t}* row_start [[buffer(8)]],\n"
         "    const device uint* row_map [[buffer(9)]],\n"
         f"    const device {ost_str}* out_signs [[buffer(10)]],\n"
-        f"    device {t_str}* y [[buffer(11)]],\n"
+        f"{ind_param}"
+        f"    device {t_str}* y [[buffer({y_slot})]],\n"
         "    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],\n"
         "    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],\n"
         "    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]\n"
         ") {\n"
-        f"{_SOURCE}\n"
+        f"{src_body}\n"
         "}\n"
     )
 
@@ -1811,15 +2052,42 @@ def _launch(
         up_rows, up_offset, out_cols = int(wu.shape[1]), 0, n
     bm = tiling.tile_rows
     threads = tiling.threads
-    # The wide verifier already produced both prefixes with its stable sort.
-    # Explicit tiling overrides with another tile height keep their own scan.
-    if verify_schedule is not None and bm == 64 and experts == 256 and rows in (144, 168, 192):
+    cols = out_cols // (BN // 2 if paired else BN)
+    direct_tiles = False
+    ig_slice: mx.array | None = None
+    if (
+        isinstance(verify_schedule, DirectTileSchedule)
+        and verify_schedule.bm == bm
+        and verify_schedule.experts == experts
+        and verify_schedule.rows == rows
+    ):
+        direct_tiles = True
+        tile_start = verify_schedule.tile_desc
+        row_start = verify_schedule.tile_count
+        tiles = verify_schedule.max_tiles
+        expected_cols = verify_schedule.col_gu if paired else verify_schedule.col_dn
+        if (
+            tiling == _VERIFY_WIDE_PLAN
+            and expected_cols == cols
+            and verify_schedule.indirect_grid is not None
+        ):
+            ig_slice = (
+                verify_schedule.indirect_grid[0:3]
+                if paired
+                else verify_schedule.indirect_grid[3:6]
+            )
+    elif (
+        isinstance(verify_schedule, tuple)
+        and len(verify_schedule) == 2
+        and bm == 64
+        and experts == 256
+        and rows in (144, 168, 192)
+    ):
         tile_start, row_start = verify_schedule
         tiles = rows  # Every active tile contains at least one routed pair.
     else:
         tile_start, row_start = _schedule(idx, experts, bm)
         tiles = (rows + bm - 1) // bm + experts  # every expert adds at most one partial tile
-    cols = out_cols // (BN // 2 if paired else BN)
     if tiling.tx > 0:
         grid = (tiling.tx * threads, ((tiles + tiling.tx - 1) // tiling.tx) * cols, 1)
     else:
@@ -1830,11 +2098,20 @@ def _launch(
     os_in = out_signs if has_out_signs else _no_signs()
     w_bind, _keep_w = one_expert_view_if_aliased(w)
     wu_bind, _keep_wu = (w_bind, _keep_w) if wu is w else one_expert_view_if_aliased(wu)
-    (y,) = _kernel()(
-        inputs=[
-            x.reshape(-1, k), w_bind, scales, b_buf, wu_bind, su, bu, tile_start, row_start,
-            row_map if mapped else _no_map(), os_in,
-        ],
+    inputs = [
+        x.reshape(-1, k), w_bind, scales, b_buf, wu_bind, su, bu, tile_start, row_start,
+        row_map if mapped else _no_map(), os_in,
+    ]
+    if ig_slice is not None:
+        kern = _kernel_indirect()
+        inputs.append(ig_slice)
+        _STATS["direct_tile_indirect_launches"] += 1
+    else:
+        kern = _kernel()
+    if direct_tiles:
+        _STATS["direct_tile_launches"] += 1
+    (y,) = kern(
+        inputs=inputs,
         template=[
             ("T", x.dtype),
             ("ST", scales.dtype),
@@ -1852,6 +2129,7 @@ def _launch(
             ("LUT4", bool(lut4)),
             ("OUT_H32", use_out_h32),
             ("HAS_OUT_SIGNS", has_out_signs),
+            ("DIRECT_TILES", bool(direct_tiles)),
             ("TMF", int(tiling.tm)),
             ("TNF", int(tiling.tn)),
             ("RG", int(tiling.rg)),
@@ -2100,6 +2378,7 @@ def _lut4_canary_key(
     tiling: Any,
     out_h32: bool = False,
     out_sign_dtype: Any = None,
+    direct: bool = False,
 ) -> tuple:
     # Regime-independent key: lut4_lm does not compare against MLX's sorted affine
     # kernel, so one verified canary covers both wide and narrow tail chunks.
@@ -2115,7 +2394,9 @@ def _lut4_canary_key(
         tiling,
     )
     if out_h32:
-        return (*base, True, None if out_sign_dtype is None else str(out_sign_dtype))
+        base = (*base, True, None if out_sign_dtype is None else str(out_sign_dtype))
+    if direct:
+        return (*base, "direct")
     return base
 
 
@@ -2249,6 +2530,47 @@ def warmup_lut4_canary(
             kd_key = _lut4_canary_key("down", dtype, sdt, gs, b, (experts, hidden_size, inter_size // 8), False, td)
             if _CHECKED.get(kd_key) is None:
                 _checked_lut4(kd_key, fn_d, x_rot=x_i, row_map=None, w=w_dn, scales=s_dn, idx=idx_s, group_size=gs, paired=False)
+                verified += 1
+    if (
+        mode_path == "tensor_units" and experts == _VERIFY_WIDE_EXPERTS
+        and hidden_size == _VERIFY_WIDE_HIDDEN and inter_size == _VERIFY_WIDE_INTER
+        and gs == 32 and b == 4 and _forced_plan(paired=True) is None and _forced_plan(paired=False) is None
+    ):
+        v_plan = _VERIFY_WIDE_PLAN
+        v_sched = direct_tile_schedule_from_sorted(
+            idx_s, experts, v_plan.tile_rows, col_gu=_VERIFY_WIDE_COL_GU,
+            col_dn=_VERIFY_WIDE_COL_DN if warm_down else 0,
+        )
+        for use_h32, osdt in norm_specs:
+            os_arr = out_sign_bufs[str(osdt)] if (use_h32 and osdt is not None) else None
+            kg_v = _lut4_canary_key(
+                "gate_up", dtype, sdt, gs, b, (experts, 2 * inter_size, hidden_size // 8),
+                False, v_plan, out_h32=use_h32, out_sign_dtype=osdt, direct=True,
+            )
+            if _CHECKED.get(kg_v) is None:
+                _checked_lut4(
+                    kg_v,
+                    lambda uh=use_h32, oa=os_arr: _launch(
+                        x_h, rm, w_gu, s_gu, None, idx_s, group_size=gs, bits=b, paired=True, tiling=v_plan,
+                        lut4=True, out_h32=uh, out_signs=oa, _experts_override=experts, verify_schedule=v_sched,
+                    ),
+                    x_rot=x_h, row_map=rm, w=w_gu, scales=s_gu, idx=idx_s,
+                    group_size=gs, paired=True, out_h32=use_h32, out_signs=os_arr,
+                )
+                verified += 1
+        if warm_down:
+            kd_v = _lut4_canary_key(
+                "down", dtype, sdt, gs, b, (experts, hidden_size, inter_size // 8), False, v_plan, direct=True,
+            )
+            if _CHECKED.get(kd_v) is None:
+                _checked_lut4(
+                    kd_v,
+                    lambda: _launch(
+                        x_i, None, w_dn, s_dn, None, idx_s, group_size=gs, bits=b, paired=False, tiling=v_plan,
+                        lut4=True, _experts_override=experts, verify_schedule=v_sched,
+                    ),
+                    x_rot=x_i, row_map=None, w=w_dn, scales=s_dn, idx=idx_s, group_size=gs, paired=False,
+                )
                 verified += 1
     return verified
 
@@ -2504,6 +2826,30 @@ def _checked_lut4(
     return ours
 
 
+def _resolve_nax_verify(
+    idx: mx.array, rows: int, experts: int, *, paired: bool, k: int, out_cols: int,
+    bits: int, group_size: int, dtype: Any, is_lut4: bool, verify_schedule: Any,
+    up: Any = None, row_map: Any = None,
+) -> tuple[Plan, Any, bool]:
+    use_verify = _verify_wide_lut4_applies(
+        rows, experts, paired=paired, k=k, out_cols=out_cols, bits=bits, group_size=group_size,
+        dtype=dtype, is_lut4=is_lut4, up=up, row_map=row_map,
+    )
+    tiling = plan(rows, experts, paired=paired, bits=int(bits), lut4=is_lut4, verify=use_verify)
+    active_sched = verify_schedule
+    sched_matches = (
+        isinstance(active_sched, DirectTileSchedule)
+        and active_sched.bm == tiling.tile_rows and active_sched.experts == experts and active_sched.rows == rows
+    )
+    if use_verify and tiling == _VERIFY_WIDE_PLAN and not sched_matches:
+        active_sched = direct_tile_schedule_from_sorted(
+            idx, experts, tiling.tile_rows,
+            col_gu=_VERIFY_WIDE_COL_GU if paired else 0, col_dn=0 if paired else _VERIFY_WIDE_COL_DN,
+        )
+        sched_matches = True
+    return tiling, active_sched, bool(sched_matches)
+
+
 def gate_up(
     tokens,
     row_map,
@@ -2560,8 +2906,10 @@ def gate_up(
         else tokens
     )
     rows, experts = int(idx.shape[0]), int(w.shape[0])
+    k_dim = int(w.shape[2]) * 32 // int(bits)
     if _path() == "simd":
         tiling = ("simd", _simd_row_groups(rows, experts, lut4=is_lut4))
+        use_direct_key = False
 
         def ours():
             return _launch_simd(
@@ -2571,20 +2919,24 @@ def gate_up(
                 out_h32=use_out_h32, out_signs=valid_out_signs,
             )
     else:
-        tiling = plan(rows, experts, paired=True, bits=int(bits))
+        tiling, active_sched, use_direct_key = _resolve_nax_verify(
+            idx, rows, experts, paired=True, k=k_dim, out_cols=out_cols,
+            bits=int(bits), group_size=int(group_size), dtype=x_in.dtype,
+            is_lut4=is_lut4, verify_schedule=verify_schedule, up=up,
+        )
         kw = dict(
             group_size=int(group_size), bits=int(bits), paired=True, tiling=tiling,
             lut4=is_lut4, up=up, out_h32=use_out_h32, out_signs=valid_out_signs,
         )
 
         def ours():
-            return _launch(x_in, row_map, w, scales, biases, idx, verify_schedule=verify_schedule, **kw)
+            return _launch(x_in, row_map, w, scales, biases, idx, verify_schedule=active_sched, **kw)
 
     if is_lut4:
         key = _lut4_canary_key(
             "gate_up", x_in.dtype, scales.dtype, int(group_size), int(bits),
             tuple(w.shape), up is not None, tiling,
-            out_h32=use_out_h32, out_sign_dtype=out_sign_dt,
+            out_h32=use_out_h32, out_sign_dtype=out_sign_dt, direct=use_direct_key,
         )
         out = _checked_lut4(
             key, ours, x_rot=x_in, row_map=row_map, w=w, scales=scales,
@@ -2665,8 +3017,11 @@ def down(
         else h
     )
     rows, experts = int(idx.shape[0]), int(w.shape[0])
+    k_dim = int(w.shape[2]) * 32 // int(bits)
+    out_cols = int(w.shape[1])
     if _path() == "simd":
         tiling = ("simd", _simd_row_groups(rows, experts, lut4=is_lut4))
+        use_direct_key = False
 
         def ours():
             return _launch_simd(
@@ -2674,16 +3029,20 @@ def down(
                 group_size=int(group_size), bits=int(bits), rg=tiling[1], lut4=is_lut4,
             )
     else:
-        tiling = plan(rows, experts, paired=False, bits=int(bits))
+        tiling, active_sched, use_direct_key = _resolve_nax_verify(
+            idx, rows, experts, paired=False, k=k_dim, out_cols=out_cols,
+            bits=int(bits), group_size=int(group_size), dtype=h_in.dtype,
+            is_lut4=is_lut4, verify_schedule=verify_schedule, row_map=row_map,
+        )
         kw = dict(group_size=int(group_size), bits=int(bits), paired=False, tiling=tiling, lut4=is_lut4)
 
         def ours():
-            return _launch(h_in, row_map, w, scales, biases, idx, verify_schedule=verify_schedule, **kw)
+            return _launch(h_in, row_map, w, scales, biases, idx, verify_schedule=active_sched, **kw)
 
     if is_lut4:
         key = _lut4_canary_key(
             "down", h_in.dtype, scales.dtype, int(group_size), int(bits),
-            tuple(w.shape), row_map is not None, tiling,
+            tuple(w.shape), row_map is not None, tiling, direct=use_direct_key,
         )
         out = _checked_lut4(
             key, ours, x_rot=h_in, row_map=row_map, w=w, scales=scales,
@@ -2773,6 +3132,7 @@ def switch_gate_up(module, tokens, row_map, idx, *, out_h32: bool | None = None,
     ``group_size``, ``bits``, ``mode``)."""
 
     _PREROTATED_H.set(None)
+    _VERIFY_SCHEDULE.set(None)
     allow_h32 = fused_out_h32_enabled() if out_h32 is None else bool(out_h32)
     mod_mode = str(getattr(module, "mode", "affine"))
     if mod_mode == "lut4_lm":
@@ -2781,7 +3141,34 @@ def switch_gate_up(module, tokens, row_map, idx, *, out_h32: bool | None = None,
             from mtplx.kernels import prefill_moe_route_stats
 
             prefill_moe_route_stats.note(idx, int(w.shape[0]), int(tokens.shape[0]))
-        dp_spec = _down_proj_h32_spec(module, int(w.shape[1]) // 2, tokens.dtype) if allow_h32 else None
+        out_cols = int(w.shape[1]) // 2
+        dp_spec = _down_proj_h32_spec(module, out_cols, tokens.dtype) if allow_h32 else None
+        shared_sched = verify_schedule
+        if (
+            shared_sched is None and idx is not None and idx.ndim == 1 and idx.dtype == mx.uint32
+            and _verify_wide_lut4_applies(
+                int(idx.shape[0]), int(w.shape[0]), paired=True, k=int(w.shape[2]) * 8,
+                out_cols=out_cols, bits=int(module.bits), group_size=int(module.group_size),
+                dtype=tokens.dtype, is_lut4=True,
+            )
+        ):
+            dp = getattr(module, "down_proj", None)
+            dp_w = (
+                getattr(dp, "lut4_weight", None)
+                if dp is not None and str(getattr(dp, "mode", "affine")) == "lut4_lm"
+                and int(getattr(dp, "bits", 0) or 0) == 4 and int(getattr(dp, "group_size", 0) or 0) == 32
+                else None
+            )
+            col_dn = (
+                _VERIFY_WIDE_COL_DN
+                if isinstance(dp_w, mx.array)
+                and tuple(int(d) for d in dp_w.shape) == (_VERIFY_WIDE_EXPERTS, _VERIFY_WIDE_HIDDEN, _VERIFY_WIDE_INTER // 8)
+                else 0
+            )
+            shared_sched = direct_tile_schedule_from_sorted(
+                idx, _VERIFY_WIDE_EXPERTS, _VERIFY_WIDE_PLAN.tile_rows,
+                col_gu=_VERIFY_WIDE_COL_GU, col_dn=col_dn,
+            )
         out = gate_up(
             tokens,
             row_map,
@@ -2798,10 +3185,17 @@ def switch_gate_up(module, tokens, row_map, idx, *, out_h32: bool | None = None,
             out_hadamard_block=32 if dp_spec is not None else 0,
             out_signs=dp_spec[1] if dp_spec is not None else None,
             out_sign_mode="pre",
-            verify_schedule=verify_schedule,
+            verify_schedule=shared_sched,
         )
-        if out is not None and dp_spec is not None:
-            _PREROTATED_H.set((out, dp_spec[0], dp_spec[1], 32, "pre"))
+        if out is not None:
+            if dp_spec is not None:
+                _PREROTATED_H.set((out, dp_spec[0], dp_spec[1], 32, "pre"))
+            if (
+                verify_schedule is None
+                and isinstance(shared_sched, DirectTileSchedule)
+                and shared_sched.col_dn > 0
+            ):
+                _VERIFY_SCHEDULE.set(shared_sched)
         return out
     if os.environ.get(ENV_ROUTE_STATS) and _prefill_forward():
         from mtplx.kernels import prefill_moe_route_stats
@@ -3743,6 +4137,9 @@ def switch_down(down_proj, h, idx, *, verify_schedule=None):
     entry = _PREROTATED_H.get()
     if entry is not None:
         _PREROTATED_H.set(None)
+    cached_sched = _VERIFY_SCHEDULE.get()
+    if cached_sched is not None:
+        _VERIFY_SCHEDULE.set(None)
     dp_mode = str(getattr(down_proj, "mode", "affine"))
     if dp_mode == "lut4_lm":
         if "bias" in down_proj:
@@ -3760,6 +4157,16 @@ def switch_down(down_proj, h, idx, *, verify_schedule=None):
             and entry[3] == dp_hb
             and entry[4] == dp_sm
         )
+        active_sched = verify_schedule
+        if (
+            active_sched is None
+            and isinstance(cached_sched, DirectTileSchedule)
+            and cached_sched.idx is idx
+            and cached_sched.rows == int(idx.shape[0])
+            and cached_sched.col_dn == int(down_proj.lut4_weight.shape[1]) // BN
+        ):
+            active_sched = cached_sched
+            _STATS["direct_schedule_reuses"] += 1
         out = down(
             h,
             down_proj.lut4_weight,
@@ -3772,7 +4179,7 @@ def switch_down(down_proj, h, idx, *, verify_schedule=None):
             signs=None if already_rotated else dp_signs,
             hadamard_block=0 if already_rotated else dp_hb,
             sign_mode=dp_sm,
-            verify_schedule=verify_schedule,
+            verify_schedule=active_sched,
         )
         if already_rotated and out is not None:
             _STATS["fused_out_h32_calls"] += 1
