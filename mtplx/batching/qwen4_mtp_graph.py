@@ -11,6 +11,7 @@ from ..attention_context import attention_phase
 from ..compile_state import compile_trace, compiled_step_body
 from ..engine.site import RowOffsets
 from ..kernels import gdn_batched_commit as gdn_commit
+from ..kernels import qsa_pooled_row
 from ..kernels.launch_cuts import traced_body
 from ..models import qwen4_exp as q4
 
@@ -39,10 +40,29 @@ class _GraphCache(q4.BatchedQSACache):
         # when a rejected suffix has left invalid bytes beyond the frontier.
         r = self.ratio
         block = self.compiled_offsets // r
+        shifted = self.rope_delta is not None and indexer._mrope_axes is not None and q4.vision_qsa_enabled()
+        if (
+            mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+            and int(width) <= r
+            and qsa_pooled_row.serves_batched(indexer, self.pooled, self.raw_keys)
+        ):
+            pooled_row = qsa_pooled_row.pooled_row_batched(
+                self.raw_keys,
+                block,
+                self.rope_delta if shifted else None,
+                indexer.k_layernorm.weight,
+                indexer._inv_freq,
+                ratio=r,
+                eps=float(indexer.k_layernorm.eps),
+                amplitude=float(indexer._rope_attention_scaling),
+            )
+            qsa_pooled_row.note_engaged("batched fixed bank")
+            self.pooled[self.rows, block] = pooled_row
+            return self.pooled
         start = block * r
         raw = self.raw_keys[self.rows[:, None], start[:, None] + self.arange(r)]
         avg = raw.astype(mx.float32).mean(axis=1, keepdims=True).astype(raw.dtype)
-        shifted = self.rope_delta is not None and indexer._mrope_axes is not None and q4.vision_qsa_enabled()
         pos = start + self.rope_delta if shifted else start
         pooled = q4._apply_partial_rope_batched(
             indexer.k_layernorm(avg), pos[:, None], indexer._inv_freq,

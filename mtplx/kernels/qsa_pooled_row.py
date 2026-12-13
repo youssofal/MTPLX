@@ -54,6 +54,8 @@ ENV = "MTPLX_QWEN4_QSA_POOLED_ROW"
 #: The row width the single-row norm spelling covers: 32 lanes of 4 values.
 HEAD_DIM = 128
 _LANES = 32
+MAX_BATCH = 64
+_MAX_METAL_GRID_TGS = 65_535
 
 #: How the compiled graph's fused rotation kernel may evaluate
 #: ``a * c + b * s`` (a, b the rotated values in float32, c, s the table):
@@ -70,6 +72,9 @@ _STATE: dict[str, Any] = {
     "disabled_reason": None,
     "geometry": None,
     "spelling": None,
+    "batched_installed": False,
+    "batched_disabled_reason": None,
+    "batched_spelling": None,
     "probing": False,
 }
 _COUNTS: dict[str, int] = {"installs": 0, "probe_cases": 0, "probe_failures": 0, "traces": 0}
@@ -193,6 +198,172 @@ def _always_source() -> str:
     return source
 
 
+_BATCHED_SOURCE = r"""
+    const uint lane = thread_position_in_threadgroup.x;
+    const uint b = threadgroup_position_in_grid.y;
+    threadgroup T normed_row[D];
+    const int blk = block[(size_t)b * (size_t)block_strides[0]];
+    const int start = blk * RATIO;
+    const int raw_cap = int(raw_shape[1]);
+    const int safe_start = max(0, min(start, max(0, raw_cap - RATIO)));
+    const size_t raw_b_off = (size_t)b * (size_t)raw_strides[0];
+    const size_t raw_t_stride = (size_t)raw_strides[1];
+    const size_t raw_d_stride = (size_t)raw_strides[2];
+    const size_t gamma_stride = (size_t)gamma_strides[0];
+    const size_t freq_stride = (size_t)inv_freq_strides[0];
+
+    // The block's mean, per value, then its sum of squares in lane order.
+    T cand[4];
+    float squares = 0.0f;
+    for (uint i = 0; i < 4u; ++i) {
+        const uint d = lane * 4u + i;
+        const size_t d_off = (size_t)d * raw_d_stride;
+#if POOL_SUM == 1
+        float even = 0.0f;
+        float odd = 0.0f;
+        for (int r = 0; r < RATIO; r += 2) {
+            even = float(raw[raw_b_off + (size_t)(safe_start + r) * raw_t_stride + d_off]) + even;
+            odd = float(raw[raw_b_off + (size_t)(safe_start + r + 1) * raw_t_stride + d_off]) + odd;
+        }
+        const float sum = odd + even;
+#else
+        float sum = 0.0f;
+        for (int r = 0; r < RATIO; ++r) {
+            sum = float(raw[raw_b_off + (size_t)(safe_start + r) * raw_t_stride + d_off]) + sum;
+        }
+#endif
+        cand[i] = static_cast<T>(sum * MEAN_SCALE);
+        const float f = float(cand[i]);
+        squares += f * f;
+    }
+    const float first = simd_sum(squares);
+    const float total = simd_sum(lane == 0 ? first : 0.0f);
+    const float inv = metal::precise::rsqrt(metal::precise::divide(total, float(D)) + NORM_EPS);
+    for (uint i = 0; i < 4u; ++i) {
+        const uint d = lane * 4u + i;
+        const T unit = static_cast<T>(float(cand[i]) * inv);
+        normed_row[d] = gamma[(size_t)d * gamma_stride] * unit;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#if POOL_DELTA
+    const int pos_i = start + delta[(size_t)b * (size_t)delta_strides[0]];
+#else
+    const int pos_i = start;
+#endif
+    const float position = float(pos_i);
+    for (uint i = 0; i < 4u; ++i) {
+        const uint d = lane * 4u + i;
+        T value = normed_row[d];
+        if (d < 2u * HALF) {
+            const uint j = d < HALF ? d : d - HALF;
+            const float angle = position * inv_freq[(size_t)j * freq_stride];
+#if POOL_AMP
+            const float c = metal::precise::cos(angle) * amp[0];
+            const float s = metal::precise::sin(angle) * amp[0];
+#else
+            const float c = metal::precise::cos(angle);
+            const float s = metal::precise::sin(angle);
+#endif
+            const float a = float(normed_row[d]);
+            const float b_val = d < HALF ? float(-normed_row[d + HALF]) : float(normed_row[j]);
+#if POOL_ROTATION == 1
+            const float rotated = metal::fma(a, c, b_val * s);
+#elif POOL_ROTATION == 2
+            const float rotated = metal::fma(b_val, s, a * c);
+#else
+            const float cos_part = a * c;
+            const float sin_part = b_val * s;
+            const float rotated = cos_part + sin_part;
+#endif
+            value = static_cast<T>(rotated);
+        }
+        row[(size_t)b * (size_t)D + (size_t)d] = value;
+    }
+"""
+
+
+def batched_dispatch_geometry(
+    batch_size: int,
+    head_dim: int,
+    half: int,
+    ratio: int,
+) -> dict[str, Any]:
+    """Pure-CPU dispatch geometry and Apple Silicon safety check (M1 to M5)."""
+
+    from mtplx.backends.fences import M1_MAX_THREADS_PER_THREADGROUP
+
+    b = int(batch_size)
+    d = int(head_dim)
+    h = int(half)
+    r = int(ratio)
+    sram_bytes = max(0, d) * 2
+    within_metal_grid = 1 <= b <= _MAX_METAL_GRID_TGS
+    m1_to_m5_safe = _LANES <= M1_MAX_THREADS_PER_THREADGROUP and sram_bytes <= 32 * 1024
+    supported = (
+        1 <= b <= MAX_BATCH
+        and d == HEAD_DIM
+        and r in (2, 4, 8)
+        and 0 < 2 * h <= d
+        and within_metal_grid
+        and m1_to_m5_safe
+    )
+    return {
+        "batch_size": b,
+        "head_dim": d,
+        "half": h,
+        "ratio": r,
+        "threads_per_tg": _LANES,
+        "grid": (_LANES, max(0, b), 1),
+        "threadgroup": (_LANES, 1, 1),
+        "sram_bytes": sram_bytes,
+        "within_metal_grid_limit": within_metal_grid,
+        "m1_to_m5_safe": m1_to_m5_safe,
+        "supported": supported,
+    }
+
+
+@lru_cache(maxsize=None)
+def _batched_kernel(
+    dtype_name: str,
+    head_dim: int,
+    half: int,
+    ratio: int,
+    eps: float,
+    amp: bool,
+    has_delta: bool,
+    sum_spelling: int,
+    rotation: int,
+):
+    header = (
+        f"#define D {int(head_dim)}u\n"
+        f"#define HALF {int(half)}u\n"
+        f"#define RATIO {int(ratio)}\n"
+        f"#define MEAN_SCALE {1.0 / int(ratio)!r}f\n"
+        f"#define NORM_EPS {float(np.float32(eps))!r}f\n"
+        f"#define POOL_AMP {1 if amp else 0}\n"
+        f"#define POOL_DELTA {1 if has_delta else 0}\n"
+        f"#define POOL_SUM {int(sum_spelling)}\n"
+        f"#define POOL_ROTATION {int(rotation)}\n"
+    )
+    inputs = ["raw", "block", "gamma", "inv_freq"]
+    if has_delta:
+        inputs.append("delta")
+    if amp:
+        inputs.append("amp")
+    return mx.fast.metal_kernel(
+        name=(
+            f"mtplx_qsa_pooled_row_batched_{dtype_name}_d{head_dim}_h{half}_r{ratio}"
+            f"_s{sum_spelling}_o{rotation}{'_d' if has_delta else ''}{'_amp' if amp else ''}"
+        ),
+        input_names=inputs,
+        output_names=["row"],
+        header=header,
+        source=_BATCHED_SOURCE,
+        ensure_row_contiguous=False,
+    )
+
+
 @lru_cache(maxsize=None)
 def _kernel(
     dtype_name: str,
@@ -314,6 +485,75 @@ def pooled_row(
     return row
 
 
+def pooled_row_batched(
+    raw_keys: mx.array,
+    block: mx.array,
+    delta: Optional[mx.array],
+    gamma: mx.array,
+    inv_freq: mx.array,
+    *,
+    ratio: int,
+    eps: float,
+    amplitude: float = 1.0,
+    spelling: Optional[tuple[int, int]] = None,
+) -> mx.array:
+    """Fused batched pooled-key row ``[B, head_dim]`` for ``_GraphCache.compiled_pool``.
+
+    Computes the mean over each stream's ``ratio`` raw keys at ``block[b] * ratio``,
+    applies ``k_layernorm`` and partial RoPE (with optional per-stream ``delta[b]``
+    read in place even when strided, e.g. ``cursor[:, 3]``), in one launch without
+    reading the pooled bank.
+    """
+
+    if raw_keys.ndim != 3:
+        raise ValueError(f"pooled_row_batched expects 3D raw_keys [B, T, D], got {raw_keys.shape}")
+    batch = int(raw_keys.shape[0])
+    head_dim = int(raw_keys.shape[2])
+    half = int(inv_freq.shape[-1])
+    r = int(ratio)
+    geom = batched_dispatch_geometry(batch, head_dim, half, r)
+    if not geom["supported"]:
+        raise ValueError(f"unsupported batched qsa_pooled_row geometry: {geom}")
+    if int(raw_keys.shape[1]) < r:
+        raise ValueError(f"raw_keys length {raw_keys.shape[1]} < ratio {r}")
+    if block.ndim != 1 or int(block.shape[0]) != batch:
+        raise ValueError(f"block must have shape ({batch},), got {block.shape}")
+    has_delta = delta is not None
+    if has_delta and (delta.ndim != 1 or int(delta.shape[0]) != batch):
+        raise ValueError(f"delta must have shape ({batch},), got {delta.shape}")
+    if spelling is None:
+        spelling = _STATE["batched_spelling"] or _STATE["spelling"] or (0, 0)
+    amp = float(amplitude) != 1.0
+    kernel = _batched_kernel(
+        str(raw_keys.dtype).split(".")[-1],
+        head_dim,
+        half,
+        r,
+        float(eps),
+        amp,
+        has_delta,
+        int(spelling[0]),
+        int(spelling[1]),
+    )
+    blk_arr = block if block.dtype == mx.int32 else block.astype(mx.int32)
+    frequencies = inv_freq.astype(mx.float32) if inv_freq.dtype != mx.float32 else inv_freq
+    inputs = [raw_keys, blk_arr, gamma, frequencies]
+    if has_delta:
+        delta_arr = delta if delta.dtype == mx.int32 else delta.astype(mx.int32)
+        inputs.append(delta_arr)
+    if amp:
+        inputs.append(float32_operand(float(amplitude)))
+    (row,) = kernel(
+        inputs=inputs,
+        template=[("T", raw_keys.dtype)],
+        grid=(_LANES, batch, 1),
+        threadgroup=(_LANES, 1, 1),
+        output_shapes=[(batch, head_dim)],
+        output_dtypes=[raw_keys.dtype],
+    )
+    return row
+
+
 def switched_on() -> bool:
     raw = (os.environ.get(ENV) or "1").strip().lower()
     return raw not in {"0", "false", "no", "off"}
@@ -345,6 +585,22 @@ def serves(indexer: Any, pooled: mx.array, raw_keys: mx.array) -> bool:
     return _geometry(indexer, pooled.dtype) == _STATE["geometry"]
 
 
+def serves_batched(indexer: Any, pooled: mx.array, raw_keys: mx.array) -> bool:
+    """True when ``install`` proved the batched row for this indexer and bank layout."""
+
+    if not _STATE["batched_installed"] or _STATE["batched_spelling"] is None:
+        return False
+    if raw_keys.ndim != 3 or pooled.ndim != 3:
+        return False
+    batch = int(raw_keys.shape[0])
+    if batch != int(pooled.shape[0]) or not (1 <= batch <= MAX_BATCH):
+        return False
+    ratio = int(indexer.ratio)
+    if pooled.dtype != raw_keys.dtype or int(raw_keys.shape[1]) < max(ratio, int(pooled.shape[1]) * ratio):
+        return False
+    return _geometry(indexer, pooled.dtype) == _STATE["geometry"]
+
+
 def note_engaged(lane: str = "fixed bank") -> None:
     """Counts traced rows; the first leaves one log line (never the probe's)."""
 
@@ -353,11 +609,18 @@ def note_engaged(lane: str = "fixed bank") -> None:
     _COUNTS["traces"] += 1
     if lane not in _ENGAGED:
         _ENGAGED.add(lane)
-        print(
-            "[mtplx] QSA pooled-key row engaged in a compiled verify trace "
-            "(one dispatch before the bank write)",
-            flush=True,
-        )
+        if lane == "fixed bank":
+            print(
+                "[mtplx] QSA pooled-key row engaged in a compiled verify trace "
+                "(one dispatch before the bank write)",
+                flush=True,
+            )
+        else:
+            print(
+                f"[mtplx] QSA pooled-key row engaged in {lane} "
+                "(one dispatch before the bank write)",
+                flush=True,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -567,8 +830,162 @@ def install(model: Any, *, dtype=None) -> dict:
         f"differ on {min(others) if others else 0} to {max(others) if others else 0} float32 values)",
         flush=True,
     )
+    _install_batched(stages, chosen)
     report.update(engagement())
     return report
+
+
+def _batched_probe_cases(indexer: Any, dtype, seed: int):
+    """Batched banks and ragged block indices (B=1, B=4) with None and strided delta."""
+
+    head_dim, ratio = int(indexer.head_dim), int(indexer.ratio)
+    blocks = 64
+    cases = []
+    for batch, blk_vals, delta_vals in (
+        (1, [0], [0]),
+        (1, [blocks - 1], [7]),
+        (4, [0, 17, 39, blocks - 1], [0, 7, -12, 19]),
+        (4, [5, 5, 62, 1], [3, 0, -4, 11]),
+    ):
+        keys = mx.random.split(mx.random.key(seed + batch * 97 + blk_vals[0]), 2)
+        raw = (
+            mx.random.normal((batch, blocks * ratio, head_dim), key=keys[0])
+            * mx.exp(1.5 * mx.random.normal((batch, blocks * ratio, head_dim), key=keys[1]))
+        ).astype(dtype)
+        blk = mx.array(blk_vals, dtype=mx.int32)
+        cursor = mx.zeros((batch, 4), dtype=mx.int32)
+        cursor[:, 3] = mx.array(delta_vals, dtype=mx.int32)
+        mx.eval(raw, blk, cursor)
+        cases.append((raw, blk, None))
+        cases.append((raw, blk, cursor[:, 3]))
+    return cases
+
+
+def _install_batched(stages, preferred: tuple[int, int]) -> None:
+    """Prove the batched kernel against compiled ``_GraphCache.compiled_pool`` math."""
+
+    from mtplx.compile_state import compiled_step_body
+    from mtplx.models import qwen4_exp as q4
+
+    candidates = [preferred] + [
+        (s, r) for s in SUMS for r in ROTATIONS if (s, r) != preferred
+    ]
+    for stage, owner, stage_dtype, _stage_geometry in stages:
+        cases = _batched_probe_cases(owner, stage_dtype, 20261213)
+        r = int(owner.ratio)
+        eps = float(owner.k_layernorm.eps)
+        amp = float(owner._rope_attention_scaling)
+        wants = []
+        stock_cache: dict[tuple[int, bool], Any] = {}
+        try:
+            for raw, blk, delta in cases:
+                has_delta = delta is not None
+                key = (int(blk.shape[0]), has_delta)
+                fn = stock_cache.get(key)
+                if fn is None:
+                    def _stock(raw_in, blk_in, *opt_delta, _has_delta=has_delta):
+                        rows = mx.arange(int(blk_in.shape[0]), dtype=mx.int32)
+                        start = blk_in * r
+                        gathered = raw_in[rows[:, None], start[:, None] + mx.arange(r, dtype=mx.int32)]
+                        avg = gathered.astype(mx.float32).mean(axis=1, keepdims=True).astype(gathered.dtype)
+                        pos = start + opt_delta[0] if _has_delta else start
+                        return q4._apply_partial_rope_batched(
+                            owner.k_layernorm(avg),
+                            pos[:, None],
+                            owner._inv_freq,
+                            amp,
+                        )[:, 0, :]
+
+                    fn = mx.compile(_stock)
+                    stock_cache[key] = fn
+                with compiled_step_body():
+                    want = fn(raw, blk, delta) if has_delta else fn(raw, blk)
+                mx.eval(want)
+                wants.append(_bits(want))
+        except Exception as exc:  # noqa: BLE001
+            _STATE.update(
+                batched_installed=False,
+                batched_spelling=None,
+                batched_disabled_reason=f"batched stock probe ({stage}): {type(exc).__name__}: {exc}",
+            )
+            print(
+                f"[mtplx] QSA batched pooled-key row off: {_STATE['batched_disabled_reason']}; "
+                "portable compiled_pool serves",
+                flush=True,
+            )
+            return
+
+        matching = []
+        for spelling in candidates:
+            fused_cache: dict[tuple[int, bool], Any] = {}
+            wrong = 0
+            try:
+                for (raw, blk, delta), want in zip(cases, wants):
+                    _COUNTS["probe_cases"] += 1
+                    has_delta = delta is not None
+                    key = (int(blk.shape[0]), has_delta)
+                    fn = fused_cache.get(key)
+                    if fn is None:
+                        def _fused(raw_in, blk_in, *opt_delta, _has_delta=has_delta, _sp=spelling):
+                            return pooled_row_batched(
+                                raw_in,
+                                blk_in,
+                                opt_delta[0] if _has_delta else None,
+                                owner.k_layernorm.weight,
+                                owner._inv_freq,
+                                ratio=r,
+                                eps=eps,
+                                amplitude=amp,
+                                spelling=_sp,
+                            )
+
+                        fn = mx.compile(_fused)
+                        fused_cache[key] = fn
+                    with compiled_step_body():
+                        got = fn(raw, blk, delta) if has_delta else fn(raw, blk)
+                    mx.eval(got)
+                    wrong += int(np.count_nonzero(_bits(got) != want))
+            except Exception as exc:  # noqa: BLE001
+                _STATE.update(
+                    batched_installed=False,
+                    batched_spelling=None,
+                    batched_disabled_reason=f"batched kernel ({stage}): {type(exc).__name__}: {exc}",
+                )
+                print(
+                    f"[mtplx] QSA batched pooled-key row off: {_STATE['batched_disabled_reason']}; "
+                    "portable compiled_pool serves",
+                    flush=True,
+                )
+                return
+            if wrong == 0:
+                matching.append(spelling)
+                if spelling == preferred:
+                    break
+        if not matching:
+            _STATE.update(
+                batched_installed=False,
+                batched_spelling=None,
+                batched_disabled_reason=f"no sum and rotation spelling reproduces batched compiled_pool at {stage}",
+            )
+            print(
+                f"[mtplx] QSA batched pooled-key row off: {_STATE['batched_disabled_reason']}; "
+                "portable compiled_pool serves",
+                flush=True,
+            )
+            return
+        candidates = matching
+
+    batched_chosen = candidates[0]
+    _STATE.update(
+        batched_installed=True,
+        batched_spelling=batched_chosen,
+        batched_disabled_reason=None,
+    )
+    print(
+        f"[mtplx] QSA batched pooled-key row on: bit-equal to compiled_pool "
+        f"(sum {SUMS[batched_chosen[0]]}, rotation {ROTATIONS[batched_chosen[1]]})",
+        flush=True,
+    )
 
 
 def _float32_twin(indexer: Any):
@@ -603,13 +1020,25 @@ def engagement() -> dict:
         "disabled_reason": _STATE["disabled_reason"],
         "geometry": _STATE["geometry"],
         "spelling": _STATE["spelling"],
+        "batched_installed": bool(_STATE["batched_installed"]),
+        "batched_disabled_reason": _STATE["batched_disabled_reason"],
+        "batched_spelling": _STATE["batched_spelling"],
         "engaged": tuple(sorted(_ENGAGED)),
         **dict(_COUNTS),
     }
 
 
 def reset_state() -> None:
-    _STATE.update(installed=False, disabled_reason=None, geometry=None, spelling=None, probing=False)
+    _STATE.update(
+        installed=False,
+        disabled_reason=None,
+        geometry=None,
+        spelling=None,
+        batched_installed=False,
+        batched_disabled_reason=None,
+        batched_spelling=None,
+        probing=False,
+    )
     _ENGAGED.clear()
 
 
@@ -622,15 +1051,19 @@ def reset_for_tests() -> None:
 __all__ = [
     "ENV",
     "HEAD_DIM",
+    "MAX_BATCH",
     "ROTATIONS",
     "SUMS",
+    "batched_dispatch_geometry",
     "engagement",
     "install",
     "note_engaged",
     "pooled_row",
+    "pooled_row_batched",
     "reset_for_tests",
     "reset_state",
     "serves",
+    "serves_batched",
     "switched_on",
 ]
 
