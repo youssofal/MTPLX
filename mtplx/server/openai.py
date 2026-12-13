@@ -23974,6 +23974,7 @@ def _note_in_flight_speculation(
 def _in_flight_speculation_callback(
     state: Any,
     request_id: str | None,
+    cancel_event: Event | None = None,
 ) -> Callable[[str | None], None] | None:
     """Return a lightweight on-transition callback for an in-flight handle."""
     if not request_id:
@@ -23983,7 +23984,15 @@ def _in_flight_speculation_callback(
     if not callable(update):
         return None
     rid = str(request_id)
-    return lambda mode: update(rid, mode)
+    if cancel_event is None:
+        return lambda mode: update(rid, mode)
+
+    def _on_transition(mode: str | None) -> None:
+        if cancel_event.is_set():
+            return
+        update(rid, mode)
+
+    return _on_transition
 
 
 def _dashboard_publish_progress(
@@ -45623,7 +45632,9 @@ def _run_inkling_mtp_batch_generation_dispatched(
         depth=kwargs.get("depth"),
         token_callback=kwargs.get("token_callback"),
         prefill_callback=kwargs.get("prefill_callback"),
-        speculation_callback=_in_flight_speculation_callback(state, in_flight_rid),
+        speculation_callback=_in_flight_speculation_callback(
+            state, in_flight_rid, cancel_event=cancel_event
+        ),
         cancel_event=cancel_event,
         session_bank=session_bank,
         session_id=kwargs.get("session_id"),
@@ -49578,7 +49589,9 @@ def _run_generation_steps(
                     _backend_id = getattr(state.runtime, "backend_id", None)
                     _ink_spec_cb = None
                     if _backend_id == "inkling2_loop":
-                        _ink_spec_cb = _in_flight_speculation_callback(state, _rt_rid)
+                        _ink_spec_cb = _in_flight_speculation_callback(
+                            state, _rt_rid, cancel_event=cancel_event
+                        )
                     elif _admission_block_draft_active:
                         _note_in_flight_speculation(state, _rt_rid, "block-drafter")
                     elif _backend_id != "gemma4_assistant":

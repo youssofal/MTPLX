@@ -536,3 +536,208 @@ def test_inkling_service_snapshot_16_queue_and_cancelled_waiter_cpu() -> None:
     assert mx.default_device() == prev_device
 
 
+def test_inkling_solo_spec_hook_adds_zero_abort_checks_cpu(monkeypatch) -> None:
+    import mlx.core as mx
+
+    prev_device = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        from mtplx.models.inkling import generation as ink_gen
+        from mtplx.sampling import SamplerConfig
+
+        rt = _make_cpu_inkling_fixture()
+        common = dict(
+            sampler=SamplerConfig(temperature=0.0),
+            depth=2,
+            seed=7,
+            stop_token_ids=frozenset(),
+            token_callback=None,
+            prefill_callback=None,
+            session_bank=None,
+            session_id=None,
+            session_restore_mode="cold",
+            session_template_hash=None,
+            session_draft_head_identity=None,
+            session_policy_fingerprint=None,
+            capture_final_state=False,
+            commit_prompt_state_to_bank=False,
+            vision_splice=None,
+            constraint=None,
+            first_token_logprobs_top_k=None,
+            store_prefix_snapshot=None,
+        )
+
+        def run_counted(*, max_tokens: int, use_hook: bool, trip_in_decode: bool = False):
+            calls = 0
+            seen: list[str | None] = []
+            emitted_any = False
+
+            def on_tokens(_toks: list[int]) -> None:
+                nonlocal emitted_any
+                emitted_any = True
+
+            def counting_abort() -> bool:
+                nonlocal calls
+                calls += 1
+                return trip_in_decode and emitted_any
+
+            kw = {**common, "token_callback": on_tokens, "abort_check": counting_abort}
+            if use_hook:
+                with ink_gen.speculation_mode_hook(seen.append):
+                    out = ink_gen.generate(rt, [2, 3, 4, 5], max_tokens=max_tokens, **kw)
+            else:
+                out = ink_gen.generate(rt, [2, 3, 4, 5], max_tokens=max_tokens, **kw)
+            return calls, seen, out
+
+        # 1) Solo DFlash2: spec_hook adds zero extra abort_check() calls; real engine abort still halts early.
+        base_dflash_calls, _, base_dflash_out = run_counted(max_tokens=8, use_hook=False)
+        hook_dflash_calls, seen_dflash, hook_dflash_out = run_counted(max_tokens=8, use_hook=True)
+        assert base_dflash_calls > 0
+        assert hook_dflash_calls == base_dflash_calls
+        assert seen_dflash[0] == "block-drafter"
+        assert hook_dflash_out.tokens == base_dflash_out.tokens
+        _, _, aborted_dflash = run_counted(max_tokens=8, use_hook=True, trip_in_decode=True)
+        assert len(aborted_dflash.tokens) < len(base_dflash_out.tokens)
+
+        # 2) Solo DSpark/MTP: spec_hook adds zero extra abort_check() calls; real engine abort still halts early.
+        monkeypatch.setattr(ink_gen, "finish_prefill", lambda *_a, **_kw: None)
+        base_mtp_calls, _, base_mtp_out = run_counted(max_tokens=6, use_hook=False)
+        hook_mtp_calls, seen_mtp, hook_mtp_out = run_counted(max_tokens=6, use_hook=True)
+        assert base_mtp_calls > 0
+        assert hook_mtp_calls == base_mtp_calls
+        assert seen_mtp[0] == "mtp"
+        assert hook_mtp_out.tokens == base_mtp_out.tokens
+        _, _, aborted_mtp = run_counted(max_tokens=6, use_hook=True, trip_in_decode=True)
+        assert len(aborted_mtp.tokens) < len(base_mtp_out.tokens)
+    finally:
+        mx.set_default_device(prev_device)
+    assert mx.default_device() == prev_device
+
+
+def test_in_flight_speculation_callback_cancel_event_guards_both_server_paths(monkeypatch) -> None:
+    import mlx.core as mx
+
+    prev_device = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        from mtplx.models.inkling.generation import _SPECULATION_HOOK
+        from mtplx.sampling import SamplerConfig
+        from mtplx.server import openai as srv
+        from tests.test_server_openai import _fake_streaming_session_state
+
+        # 1) Direct callback helper skips telemetry updates once cancel_event is set.
+        reg = InFlightRegistry()
+        ev_direct = threading.Event()
+        reg.register(InFlightHandle(request_id="dir-1", cancel_event=ev_direct, started_s=time.time()))
+        state_direct = SimpleNamespace(dashboard=SimpleNamespace(in_flight=reg))
+        cb = srv._in_flight_speculation_callback(state_direct, "dir-1", cancel_event=ev_direct)
+        assert cb is not None
+        cb("block-drafter")
+        assert {r["request_id"]: r.get("executed_speculation_mode") for r in reg.snapshot()}["dir-1"] == "block-drafter"
+        ev_direct.set()
+        cb("off")
+        assert {r["request_id"]: r.get("executed_speculation_mode") for r in reg.snapshot()}["dir-1"] == "block-drafter"
+
+        # 2) Batch dispatch passes current cancel_event to _in_flight_speculation_callback.
+        ev_batch = threading.Event()
+        reg.register(InFlightHandle(request_id="batch-cancel", cancel_event=ev_batch, started_s=time.time()))
+        batch_state = SimpleNamespace(
+            runtime=SimpleNamespace(backend_id="inkling2_loop", dflash2=None, drafter=object(), mtp_enabled=True, tokenizer=None),
+            dashboard=SimpleNamespace(in_flight=reg),
+            args=SimpleNamespace(max_tokens=16, temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence_penalty=0.0, frequency_penalty=0.0, repetition_penalty=1.0, seed=7, draft_temperature=0.0),
+            inkling_streams=None,
+            context_window=1024,
+            begin_foreground=lambda: None,
+            end_foreground=lambda: None,
+        )
+
+        class _CancelCheckService:
+            def submit(self, req):
+                assert req.cancel_event is ev_batch
+                req.speculation_callback("mtp")
+                assert {r["request_id"]: r.get("executed_speculation_mode") for r in reg.snapshot()}["batch-cancel"] == "mtp"
+                ev_batch.set()
+                req.speculation_callback("off")
+                assert {r["request_id"]: r.get("executed_speculation_mode") for r in reg.snapshot()}["batch-cancel"] == "mtp"
+                return SimpleNamespace(result=lambda: {"tokens": [1], "stats": {}, "elapsed_s": 0.01})
+
+        batch_state.inkling_mtp_batch_service = _CancelCheckService()
+        monkeypatch.setattr(srv, "_generation_params", lambda *_a, **_kw: (4, SamplerConfig(temperature=0.0), {}))
+        monkeypatch.setattr(srv, "_resolve_seed", lambda *_a, **_kw: (7, True))
+        monkeypatch.setattr(srv, "_default_stop_tokens", lambda _tok: ())
+        monkeypatch.setattr(srv, "_begin_smart_fan_request", lambda *_a, **_kw: None)
+        monkeypatch.setattr(srv, "_end_smart_fan_request", lambda *_a, **_kw: None)
+        monkeypatch.setattr(srv, "_resolve_draft_sampler_for_request", lambda *_a, **_kw: None)
+        monkeypatch.setattr(srv, "_thinking_guard_config_for_request", lambda *_a, **_kw: None)
+        monkeypatch.setattr(srv, "_finalize_inkling_mtp_batch_generation", lambda _s, _p, gen, **_kw: gen)
+        srv._run_inkling_mtp_batch_generation_dispatched(
+            batch_state,
+            [1, 2, 3],
+            response_id="batch-cancel",
+            kwargs={"max_tokens": 4, "temperature": 0.0, "cancel_event": ev_batch},
+        )
+
+        # 3) Solo/stream _run_generation_steps passes current cancel_event without invoking prefill_system_guard.
+        ev_solo = threading.Event()
+        reg.register(InFlightHandle(request_id="solo-cancel", cancel_event=ev_solo, started_s=time.time()))
+        solo_state = _fake_streaming_session_state()
+        solo_state.draft_sampler = None
+        solo_state.requests_completed = 0
+        solo_state.runtime.backend_id = "inkling2_loop"
+        solo_state.runtime.drafter = SimpleNamespace(width=8)
+        solo_state.dashboard = SimpleNamespace(in_flight=reg)
+        guard_calls = 0
+
+        def counting_guard():
+            nonlocal guard_calls
+            guard_calls += 1
+            return False
+
+        counting_guard.tripped = None
+        counting_guard.shed = None
+        counting_guard.trajectory = lambda: None
+        monkeypatch.setattr(srv, "make_prefill_system_guard", lambda *_a, **_kw: counting_guard)
+
+        solo_checked = False
+
+        def fake_generate_mtpk(_rt, _prompt_ids, **_kw):
+            nonlocal solo_checked
+            hook = _SPECULATION_HOOK.get()
+            assert hook is not None
+            before = guard_calls
+            hook("block-drafter")
+            assert {r["request_id"]: r.get("executed_speculation_mode") for r in reg.snapshot()}["solo-cancel"] == "block-drafter"
+            ev_solo.set()
+            hook("off")
+            assert {r["request_id"]: r.get("executed_speculation_mode") for r in reg.snapshot()}["solo-cancel"] == "block-drafter"
+            assert guard_calls == before
+            solo_checked = True
+            return SimpleNamespace(
+                tokens=[1],
+                text="a",
+                stats=SimpleNamespace(to_dict=lambda: {"prompt_eval_time_s": 0.001, "cache_restore_time_s": 0.0, "generated_tokens": 1, "elapsed_s": 0.01, "tok_s": 100.0}),
+                final_state=None,
+                finish_reason="stop",
+            )
+
+        monkeypatch.setattr(srv, "generate_mtpk", fake_generate_mtpk)
+        srv._drive_generation_steps(
+            solo_state,
+            srv._run_generation_steps(
+                solo_state,
+                [1, 2, 3],
+                max_tokens=4,
+                temperature=0.0,
+                top_p=1.0,
+                top_k=0,
+                seed=7,
+                generation_mode="mtp",
+                request_observability={"request_id": "solo-cancel"},
+                cancel_event=ev_solo,
+                stream_mode=False,
+            ),
+        )
+        assert solo_checked
+    finally:
+        mx.set_default_device(prev_device)
+    assert mx.default_device() == prev_device

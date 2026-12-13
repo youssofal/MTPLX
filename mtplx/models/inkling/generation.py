@@ -1440,7 +1440,7 @@ def _stream_body(
                     # Keep the banked prompt, never offer that tail as a reply checkpoint.
                     capture_final_state = False
                     break
-                if spec_hook is not None and not (abort_check and abort_check()):
+                if spec_hook is not None:
                     round_mode = "block-drafter" if int(out.proposed_nodes) > 0 else "off"
                     if round_mode != last_spec_mode:
                         last_spec_mode = round_mode
@@ -1606,7 +1606,7 @@ def _stream_body(
                 block = [anchor, *copied]
                 proposed = mx.array(copied, mx.int32)
             drafted += len(block) - 1
-            if spec_hook is not None and not (abort_check and abort_check()):
+            if spec_hook is not None:
                 round_mode = "mtp" if len(block) > 1 else "off"
                 if round_mode != last_spec_mode:
                     last_spec_mode = round_mode
