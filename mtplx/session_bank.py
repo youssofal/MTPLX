@@ -3231,8 +3231,6 @@ class SessionBank:
                 lease_kv_offset_is_tensor=recorded_kv_is_tensor,
                 lease_mtp_offset_is_tensor=recorded_mtp_is_tensor,
             )
-            self._seed_entry_hits_on_insert(tokens, entry)
-            self._entries[tokens] = entry
             # Record the fallback before any evictions caused by this insertion.
             if reason != "one_copy_lease":
                 self.eviction_log.append(
@@ -3246,9 +3244,7 @@ class SessionBank:
                         "fallback": "live_reference_lease",
                     }
                 )
-            self._release_stale_session_leases(entry)
-            self._supersede_contained_prefixes(tokens)
-            self._evict_if_needed(protected_tokens=tokens)
+            self._insert_entry(entry)
             return entry
 
         if keep_live_ref and cache and _one_copy_cache(cache):
@@ -3522,11 +3518,7 @@ class SessionBank:
         if lazy_kv:
             self._schedule_snapshot_settle(entry, timing_out=timing_out)
         self._enqueue_cold_entry(entry, timing_out=timing_out)
-        self._seed_entry_hits_on_insert(tokens, entry)
-        self._entries[tokens] = entry
-        self._release_stale_session_leases(entry)
-        self._supersede_contained_prefixes(tokens)
-        self._evict_if_needed(protected_tokens=tokens)
+        self._insert_entry(entry)
         return entry
 
     def put_snapshot(
@@ -3682,11 +3674,7 @@ class SessionBank:
             _pinned_prefix_digests=_pinned_digest_map(tokens, snap_pinned),
         )
         self._enqueue_cold_entry(entry)
-        self._seed_entry_hits_on_insert(tokens, entry)
-        self._entries[tokens] = entry
-        self._release_stale_session_leases(entry)
-        self._supersede_contained_prefixes(tokens)
-        self._evict_if_needed(protected_tokens=tokens)
+        self._insert_entry(entry)
         return entry
 
     def attach_boundary_aux(
@@ -6631,12 +6619,9 @@ class SessionBank:
             # cache this turn is not using (#456).
             self._release_stale_session_leases(entry)
         else:
-            self._seed_entry_hits_on_insert(entry.token_ids, entry)
-            self._entries[entry.token_ids] = entry
             # The session is being served from disk into a fresh cache: any
             # lease it still holds pins a cache this turn is not using (#456).
-            self._release_stale_session_leases(entry)
-            self._evict_if_needed(protected_tokens=entry.token_ids)
+            self._insert_entry(entry, supersede=False)
         self.last_restore_source = "ssd"
         self.last_ssd_restore_s = float(getattr(record, "restore_s", 0.0) or 0.0)
         self.last_miss_reason = None
@@ -7031,9 +7016,22 @@ class SessionBank:
             if entry.session_id == container.session_id:
                 self._inherit_entry_hits(container, entry)
             self._evict_entry(entry, reason="superseded_by_longer_prefix")
-        self._enforce_session_entry_retention(
-            container.session_id, protected_tokens=tokens
-        )
+
+    def _insert_entry(
+        self, entry: SessionBankEntry, *, supersede: bool = True
+    ) -> None:
+        """Store ``entry`` in RAM and enforce lease, supersede, retention, and budget rules."""
+        tokens = entry.token_ids
+        self._seed_entry_hits_on_insert(tokens, entry)
+        self._entries[tokens] = entry
+        self._release_stale_session_leases(entry)
+        if not entry.live_ref_only:
+            if supersede:
+                self._supersede_contained_prefixes(tokens)
+            self._enforce_session_entry_retention(
+                entry.session_id, protected_tokens=tokens
+            )
+        self._evict_if_needed(protected_tokens=tokens)
 
     def _enforce_session_entry_retention(
         self, session_id: str | None, *, protected_tokens: tuple[int, ...]
