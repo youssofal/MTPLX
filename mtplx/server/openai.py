@@ -40088,11 +40088,54 @@ def _add_qwen4_prefill_fields(fields: dict[str, Any], metadata: Mapping[str, Any
         }
 
 
+_UNADMITTED_V3_ZERO_STAGES: dict[str, Any] = {
+    "prefill_native_steps": 0, "prefill_total_steps": 0, "prefill_native_pct": None,
+    "draft_native_rounds": 0, "draft_total_rounds": 0, "draft_native_pct": None,
+    "verify_native_rounds": 0, "verify_total_rounds": 0, "verify_native_pct": None,
+    "native_round_pct": None,
+}
+
+
+def _is_unadmitted_v3_request(
+    state: Any, response_id: str | None, *, error: BaseException | None = None, streamed_completion_tokens: int = 0,
+) -> bool:
+    """True only when existing V3 slot or refusal facts prove the call never admitted."""
+    if int(streamed_completion_tokens or 0) > 0:
+        return False
+    sched = getattr(getattr(state, "v3_scheduler", None), "scheduler", None)
+    slot = sched.get_slot(str(response_id)) if response_id and callable(getattr(sched, "get_slot", None)) else None
+    if slot is not None:
+        meta = getattr(slot, "metadata", None)
+        if (
+            getattr(slot, "admitted_s", None) is not None or int(getattr(slot, "slot_id", 0) or 0) > 0
+            or any(int(getattr(slot, k, 0) or 0) > 0 for k in ("prefill_chunks_run", "decode_rounds_run", "tokens_generated"))
+            or (isinstance(meta, Mapping) and ("qwen4_prefill" in meta or "qwen4_mtp_receipt" in meta))
+        ):
+            return False
+        if hasattr(slot, "admitted_s") or hasattr(slot, "slot_id") or getattr(slot, "refusal", None) is not None:
+            return True
+    if error is None:
+        return False
+    if any(type(e).__name__ in ("V3AdmissionRefusalError", "ZeroBudgetRefusalError") for e in (error, getattr(error, "__cause__", None)) if e is not None):
+        return True
+    payload = _http_exception_detail_payload(error) if isinstance(error, HTTPException) else None
+    return isinstance(payload, Mapping) and (payload.get("error") == "v3_scheduler_admission_refused" or isinstance(payload.get("v3_admission_refusal"), Mapping))
+
+
+def _clear_unadmitted_v3_credit(envelope: dict[str, Any], *, session_cache_hit: bool | None) -> None:
+    envelope.update(_UNADMITTED_V3_ZERO_STAGES, decline_counters={}, session_cache_hit=session_cache_hit, cached_tokens=None, cache_miss_reason=None, prefix_reuse_pct=None, prompt_cached_share_pct=None)
+    for key in ("ssd_cache_hit", "ssd_cached_tokens", "session_final_state_banked_tokens", "energy_source", "energy_joules", "new_prefill_tokens", "cache_source"):
+        envelope.pop(key, None)
+    if session_cache_hit is None:
+        envelope.update(new_prefill_tokens=None, cache_source=None, ttft_s=None)
+
+
 def _partial_stream_engine_fields(
     state: Any,
     *,
     response_id: str | None,
     request_observability: Mapping[str, Any] | None,
+    unadmitted_v3: bool | None = None,
 ) -> dict[str, Any]:
     """Collect best-effort engine, compute-mode, power, and live worker counters
     for cancelled or failed stream receipts so fields are not left as None."""
@@ -40170,6 +40213,13 @@ def _partial_stream_engine_fields(
                 pass
     for key, value in _POWER_TELEMETRY_CACHE.snapshot().items():
         fields[key] = value
+    if unadmitted_v3 is None:
+        unadmitted_v3 = _is_unadmitted_v3_request(state, response_id)
+    if unadmitted_v3:
+        _pop_request_telemetry_baseline(response_id)
+        if response_id and (outcomes := getattr(getattr(state, "dashboard", None), "prefill_outcomes", None)) is not None:
+            outcomes.pop(response_id)
+        return {**fields, **_UNADMITTED_V3_ZERO_STAGES, "decline_counters": {}}
     if response_id and state is not None:
         try:
             live = _flight(state).live_depth_snapshot(str(response_id))
@@ -40413,9 +40463,10 @@ def _record_stream_cancellation_metric(
         "cache_miss_reason": None,
         "ttft_s": None,
     }
+    unadmitted_v3 = _is_unadmitted_v3_request(state, response_id, streamed_completion_tokens=streamed_tokens)
     outcomes = getattr(getattr(state, "dashboard", None), "prefill_outcomes", None)
     outcome = outcomes.pop(response_id) if outcomes is not None else None
-    if outcome is not None:
+    if outcome is not None and not unadmitted_v3:
         envelope.update(outcome)
     if token_times:
         # As in _metrics_envelope: from the request's arrival to its first token.
@@ -40449,9 +40500,12 @@ def _record_stream_cancellation_metric(
         state,
         response_id=response_id,
         request_observability=request_observability,
+        unadmitted_v3=unadmitted_v3,
     )
     _merge_partial_metric_layer(envelope, partial_engine)
     _merge_partial_metric_layer(envelope, request_observability)
+    if unadmitted_v3:
+        _clear_unadmitted_v3_credit(envelope, session_cache_hit=None)
     if partial_engine.get("generation_mode") == "block-drafter":
         envelope["generation_mode"] = "block-drafter"
         envelope["request_generation_mode"] = "block-drafter"
@@ -40624,13 +40678,17 @@ def _record_stream_error_metric(
     # Allocator truth at failure time: for memory refusals this is the
     # diagnosis, not decoration.
     envelope.update(_mlx_allocator_public_stats())
+    unadmitted_v3 = _is_unadmitted_v3_request(state, response_id, error=error, streamed_completion_tokens=streamed_tokens)
     partial_engine = _partial_stream_engine_fields(
         state,
         response_id=response_id,
         request_observability=request_observability,
+        unadmitted_v3=unadmitted_v3,
     )
     _merge_partial_metric_layer(envelope, partial_engine)
     _merge_partial_metric_layer(envelope, request_observability)
+    if unadmitted_v3:
+        _clear_unadmitted_v3_credit(envelope, session_cache_hit=False)
     if partial_engine.get("generation_mode") == "block-drafter":
         envelope["generation_mode"] = "block-drafter"
         envelope["request_generation_mode"] = "block-drafter"
