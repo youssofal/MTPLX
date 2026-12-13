@@ -74,7 +74,8 @@ def test_explicit_app_policy_is_scoped_and_reversible(monkeypatch):
     # App launch policy must not leak into normal API traffic or native chat.
     monkeypatch.setenv("MTPLX_MANAGED_CLIENT_CONTROLS", "app")
     state = SimpleNamespace(args=SimpleNamespace())
-    for hint in ("pi", "opencode", "hermes", "openwebui"):
+    connected = ("pi", "opencode", "hermes", "openwebui", "deepseek_harness")
+    for hint in connected:
         headers = {"x-mtplx-client": hint}
         assert not _client_controls_allowed(headers, {}, state=state)
         assert not _client_thinking_controls_allowed(headers, {}, state=state)
@@ -84,12 +85,34 @@ def test_explicit_app_policy_is_scoped_and_reversible(monkeypatch):
 
     # A live update takes precedence over launch environment, in both directions.
     state.args.managed_client_controls = "client"
-    for hint in ("pi", "opencode", "hermes", "openwebui"):
+    for hint in connected:
         headers = {"x-mtplx-client": hint}
         assert _client_controls_allowed(headers, {}, state=state)
         assert _client_thinking_controls_allowed(headers, {}, state=state)
     state.args.managed_client_controls = "app"
     assert not _client_thinking_controls_allowed({"x-mtplx-client": "pi"}, {}, state=state)
+
+
+def test_harness_default_off_cannot_override_app_xhigh(monkeypatch):
+    from types import SimpleNamespace
+    from mtplx.server import openai as srv
+
+    monkeypatch.delenv("MTPLX_CLIENT_CONTROLS_DEFAULT", raising=False)
+    monkeypatch.setenv("MTPLX_CLIENT", "deepseek_harness")
+    args = SimpleNamespace(model_type="qwen4_moe", reasoning_effort="xhigh")
+    state = SimpleNamespace(args=args)
+    request = SimpleNamespace(chat_template_kwargs={"enable_thinking": False})
+    headers = {"x-mtplx-client": "deepseek_harness"}
+    for mode, expected in (("app", "xhigh"), ("client", "off"), ("auto", "off")):
+        args.managed_client_controls = mode
+        allowed = _client_thinking_controls_allowed(headers, {}, state=state)
+        resolved = srv._resolve_qwen4_effort_for_request(
+            state, request, allow_client_controls=allowed
+        )
+        assert resolved.effort == expected
+        assert _client_controls_allowed(headers, {}, state=state) == allowed
+        assert _client_thinking_controls_allowed({}, {}, state=state)
+    assert "enable_thinking" in srv._ignored_client_control_fields(request)
 
 
 def test_pi_mirror_tracks_app_and_restores_client_choice(tmp_path):

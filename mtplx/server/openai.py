@@ -22304,10 +22304,11 @@ def _managed_client_controls(state: Any = None) -> str:
 def _connected_app_controls_allowed(
     headers: Mapping[str, str], metadata: Mapping[str, Any], state: Any
 ) -> bool | None:
-    # Native chat is itself an MTPLX control surface. This switch governs
-    # connected clients, never anonymous API callers or per-chat app controls.
-    if _app_managed_client_hint(headers, metadata) not in {
-        "pi", "opencode", "hermes", "openwebui",
+    # Match the explicit switch by request identity. The Harness is connected
+    # here but retains ordinary API behavior on standalone servers in auto mode.
+    hint = _request_client_hint_from_request(headers, metadata)
+    if not hint or hint.replace("-", "_") not in {
+        "pi", "opencode", "hermes", "openwebui", "deepseek_harness",
     }:
         return None
     policy = _managed_client_controls(state)
@@ -22373,9 +22374,9 @@ def _ignored_client_control_fields(request: BaseModel) -> list[str]:
         fields.append("presence_penalty")
     if getattr(request, "frequency_penalty", None) is not None:
         fields.append("frequency_penalty")
-    if getattr(request, "enable_thinking", None) is not None:
+    if _request_explicit_enable_thinking(request) is not None:
         fields.append("enable_thinking")
-    if getattr(request, "reasoning_effort", None) is not None:
+    if _request_raw_reasoning_effort(request) is not None:
         fields.append("reasoning_effort")
     if _request_generation_mode_value(request) is not None:
         fields.append("generation_mode")
