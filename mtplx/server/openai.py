@@ -61957,13 +61957,13 @@ def create_app(state: ServerState) -> FastAPI:
                                 if not streamed_tool_deltas_emitted:
                                     for delta in _stream_tool_call_deltas(
                                         assistant_tool_calls,
-                                        argument_chunk_chars=stream_interval,
+                                        argument_chunk_chars=None,
                                     ):
                                         yield mark_sse_sent(delta_payload_chunk(delta))
                                 elif missing_trailing_tool_calls:
                                     for delta in _stream_tool_call_deltas(
                                         missing_trailing_tool_calls,
-                                        argument_chunk_chars=stream_interval,
+                                        argument_chunk_chars=None,
                                         first_index=len(
                                             streamed_assistant_tool_calls or ()
                                         ),
