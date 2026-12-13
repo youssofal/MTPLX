@@ -532,6 +532,12 @@ class _BatchSlot:
             policy_fingerprint=req.session_policy_fingerprint,
             vision_splice=req.vision_splice,
         )
+        if isinstance(bank, DraftPromptBank) and bank.saved_prompt_boundaries:
+            self.prompt_boundaries = bank.saved_prompt_boundaries
+            if isinstance(self.final_state, (_InklingReply, GenerationFinalState)):
+                self.final_state.prompt_gdn_boundaries = self.prompt_boundaries
+                if isinstance(self.final_state, GenerationFinalState):
+                    bank.refresh_reply_anchor(self.final_state.final_block_draft_ring, len(self.tokens))
 
     def capture_reply(self, rt, cache, *, logits=None, hidden=None, peers=False):
         """Finish the pending token exactly once, as in the single-stream decoder."""
@@ -973,7 +979,7 @@ def _prefill_slot(
             and isinstance(bank, DraftPromptBank)):
         slot.reply_bank = bank
         slot.prompt_boundary_logits = prompt.logits
-        slot.prompt_boundaries = tuple(prompt.gdn_boundaries or ())
+        slot.prompt_boundaries = bank.reply_prompt_boundaries(prompt.gdn_boundaries)
     if (
         prompt is not None
         and req.commit_prompt_state_to_bank
@@ -1016,7 +1022,6 @@ def _prefill_slot(
         slot.finished = True
     if (
         slot.reply_bank is not None
-        and not req.commit_prompt_state_to_bank
         and not slot.finished
         and not slot.cancelled
         and not req.cancel_requested()

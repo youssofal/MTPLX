@@ -1120,9 +1120,17 @@ def _stream_body(
             vision_splice=vision_splice,
         )
     use_dflash2 = dflash_ctx is not None
-    if (use_dflash2 and capture_final_state and session_id and not commit_prompt_state_to_bank
-            and store_prefix_snapshot is not False and isinstance(session_bank, DraftPromptBank)):
-        session_bank.capture_reply_anchor(prompt.gdn_boundaries, max_tokens)
+    reply_boundaries = (
+        session_bank.reply_prompt_boundaries(prompt.gdn_boundaries)
+        if isinstance(session_bank, DraftPromptBank)
+        else tuple(prompt.gdn_boundaries or ())
+    )
+    if (use_dflash2 and capture_final_state and session_id
+            and isinstance(session_bank, DraftPromptBank)):
+        if commit_prompt_state_to_bank or store_prefix_snapshot is not False:
+            session_bank.capture_reply_anchor(reply_boundaries, max_tokens)
+        elif session_bank.frozen is not None or session_bank.inherited_anchors:
+            session_bank.capture_reply_anchor(reply_boundaries, max_tokens, allow_copy=False)
     dflash2_verifier = None
     if use_dflash2:
         dflash2_verifier = getattr(rt, "dflash2_verifier", None)
@@ -1299,7 +1307,7 @@ def _stream_body(
                         if capture_final_state and isinstance(session_bank, DraftPromptBank):
                             slot.reply_bank = session_bank
                             slot.prompt_boundary_logits = prompt.logits
-                            slot.prompt_boundaries = tuple(prompt.gdn_boundaries or ())
+                            slot.prompt_boundaries = reply_boundaries
                         slot.rounds = slot.dflash2_rounds_run = rounds
                         slot.drafted, slot.accepted, slot.rejects = drafted, accepted, rejects
                         slot.draft_s, slot.verify_s, slot.verify_forward_s = draft_s, verify_s, verify_forward_s
@@ -1886,7 +1894,7 @@ def _stream_body(
             True,
             finish,
             prompt_boundary_logits=prompt.logits,
-            prompt_gdn_boundaries=tuple(prompt.gdn_boundaries or ()),
+            prompt_gdn_boundaries=reply_boundaries,
             final_block_draft_ring=(
                 session_bank.final_snapshot(prompt_ids, vision_splice, tokens)
                 if use_dflash2 and isinstance(session_bank, DraftPromptBank) else None

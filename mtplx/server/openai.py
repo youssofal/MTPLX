@@ -42791,9 +42791,15 @@ def _generation_final_bank_values(
                 ring = dict(packed_bd_ring)
                 aux_map.setdefault(tok_len, {})[BLOCK_DRAFT_RING_AUX_KEY] = ring
                 if ring.get("family") == "inkling_dflash2":
+                    anchors = list(ring.pop("prompt_anchors", ()) or ())
                     anchor = ring.pop("prompt_anchor", None)
-                    if anchor and any(r[0] == anchor["end"] for r in boundaries):
-                        aux_map.setdefault(anchor["end"], {})[BLOCK_DRAFT_RING_AUX_KEY] = anchor
+                    if anchor:
+                        anchors.append(anchor)
+                    boundary_positions = {int(r[0]) for r in boundaries}
+                    for item in anchors:
+                        end = item.get("end") if isinstance(item, Mapping) else None
+                        if isinstance(end, int) and 0 < end < tok_len and end in boundary_positions:
+                            aux_map.setdefault(end, {})[BLOCK_DRAFT_RING_AUX_KEY] = item
         except Exception:
             pass
     if aux_map:
