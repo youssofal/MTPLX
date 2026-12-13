@@ -1194,16 +1194,35 @@ nb::object batch_mtp_step(
   int end = batch_mtp::install_leaves(4, draft_cache, move_leaf);
   if (batch_mtp::install_leaves(end, target_cache, move_leaf) != int(out.size()))
     throw nb::value_error("Invalid MTP verify bank count");
+  auto slots = nb::cast<nb::tuple>(publish[1]);
+  const uint64_t n_slots = std::max<uint64_t>(1, uint64_t(slots.size()));
+  auto share = [&](uint64_t ns) -> int64_t { return int64_t((ns + n_slots / 2) / n_slots); };
   auto stages = nb::cast<nb::dict>(publish[4]);
   stages[copying ? "copy_rounds" : "draft_replay"] = 1;
   stages["verify_replay"] = 1;
   stages["commit_replay"] = 1;
   stages[copying ? "ssd_copy_step" : "ssd_pair"] = 1;
-  stages[copying ? "ssd_copy_bridge_ns" : "ssd_bridge_ns"] = step.bridge_ns;
-  stages[copying ? "ssd_copy_step_ns" : "ssd_pair_ns"] = std::chrono::duration_cast<std::chrono::nanoseconds>(
-      std::chrono::steady_clock::now() - started).count();
+  stages[copying ? "ssd_copy_bridge_ns" : "ssd_bridge_ns"] = int64_t(step.bridge_ns);
+  const uint64_t step_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now() - started).count());
+  stages[copying ? "ssd_copy_step_ns" : "ssd_pair_ns"] = int64_t(step_ns);
+  // Strictly host-monotonic RunStats intervals (never GPUEndTime fallback).
+  if (!copying) {
+    stages["ssd_draft_ns"] = int64_t(step.draft.wall_ns);
+    stages["ssd_verify_ns"] = int64_t(step.verify.wall_ns);
+    stages["ssd_encode_ns"] = int64_t(step.draft.encode_ns + step.verify.encode_ns);
+    stages["ssd_wait_ns"] = int64_t(step.draft.wait_ns + step.verify.wait_ns);
+    stages["draft_share_ns"] = share(step.draft.wall_ns);
+  } else {
+    stages["ssd_copy_verify_ns"] = int64_t(step.verify.wall_ns);
+    stages["ssd_encode_ns"] = int64_t(step.verify.encode_ns);
+    stages["ssd_wait_ns"] = int64_t(step.verify.wait_ns);
+  }
+  stages["verify_share_ns"] = share(step.verify.wall_ns);
+  stages["bridge_share_ns"] = share(step.bridge_ns);
+  stages["step_share_ns"] = share(step_ns);
   auto delivered = batch_mtp::publish(nb::cast<nb::tuple>(publish[0]),
-      nb::cast<nb::tuple>(publish[1]), target_cache, draft_cache, out[0], out[2], out[3],
+      slots, target_cache, draft_cache, out[0], out[2], out[3],
       publish[2], nb::cast<nb::tuple>(publish[3]), stages, mask);
   return nb::make_tuple("", step.drafted ? stats_dict(step.draft, true) : nb::dict(),
                         stats_dict(step.verify, true), step.bridge_ns,

@@ -189,3 +189,135 @@ def test_compiled_packet_matches_reference_for_mixed_stop_budget_and_image_rows(
     assert next_cursor.tolist() == [
         [width, 17 + i + k, 9 + i + k, -i] for i, k in enumerate(expected.tolist())
     ]
+
+
+def test_request_stats_attributes_paired_copy_and_cold_phases_without_double_counting():
+    from mtplx.server.openai import _round_phases_ms
+
+    # Four concurrent slots share 10 paired rounds (3ms draft, 0.5ms bridge, 29ms verify, 0.5ms host = 33ms/rd)
+    # and 5 all-copy rounds (0.2ms bridge, 25ms verify, 0.3ms host = 25.5ms/rd) plus 1 cold round (20ms compile, 100ms verify).
+    n = 4
+    share = lambda ns: (ns + n // 2) // n
+    receipt = {
+        "batch_4": 16,
+        "rounds": 16,
+        "draft_replay": 10,
+        "verify_replay": 15,
+        "copy_rounds": 5,
+        "ssd_pair": 10,
+        "ssd_pair_ns": 10 * 33_000_000,
+        "ssd_draft_ns": 10 * 3_000_000,
+        "ssd_bridge_ns": 10 * 500_000,
+        "ssd_verify_ns": 10 * 29_000_000,
+        "ssd_copy_step": 5,
+        "ssd_copy_step_ns": 5 * 25_500_000,
+        "ssd_copy_bridge_ns": 5 * 200_000,
+        "ssd_copy_verify_ns": 5 * 25_000_000,
+        "ssd_encode_ns": 10 * 1_550_000 + 5 * 1_400_000,
+        "ssd_wait_ns": 10 * 30_000_000 + 5 * 23_300_000,
+        "sep_compile_ns": 20_000_000,
+        "sep_verify_ns": 100_000_000,
+        "sep_cold_ns": 100_000_000,
+        "draft_share_ns": 10 * share(3_000_000),
+        "verify_share_ns": 10 * share(29_000_000) + 5 * share(25_000_000) + share(100_000_000),
+        "bridge_share_ns": 10 * share(500_000) + 5 * share(200_000),
+        "step_share_ns": 10 * share(33_000_000) + 5 * share(25_500_000),
+        "cold_share_ns": share(20_000_000) + share(100_000_000),
+    }
+    slots = [
+        SimpleNamespace(metadata={"qwen4_mtp_receipt": dict(receipt)}, decode_rounds_run=16)
+        for _ in range(n)
+    ]
+    all_stats = [request_stats(sl) for sl in slots]
+    st = all_stats[0]
+    ph = st["qwen4_mtp_phases"]
+
+    assert ph["basis"] == "host_monotonic_no_gpu_clock"
+    assert ph["rounds"] == 16
+    assert st["draft_time_s"] == pytest.approx(0.030)
+    assert st["verify_time_s"] == pytest.approx(0.290 + 0.125 + 0.100)
+    assert st["fused_round_time_s"] == 0.0
+    assert ph["experienced_s"]["bridge"] == pytest.approx(0.006)
+    assert ph["experienced_s"]["step_host"] == pytest.approx(0.005 + 0.0015)
+    assert ph["experienced_s"]["compile"] == pytest.approx(0.020)
+    assert ph["experienced_s"]["cold_fallback"] == pytest.approx(0.120)
+
+    # Summing server_share_s across all 4 concurrent slots equals real server time, NOT 4x.
+    assert sum(s["qwen4_mtp_phases"]["server_share_s"]["draft"] for s in all_stats) == pytest.approx(0.030)
+    assert sum(s["qwen4_mtp_phases"]["server_share_s"]["verify"] for s in all_stats) == pytest.approx(0.515)
+    assert sum(s["qwen4_mtp_phases"]["server_share_s"]["bridge"] for s in all_stats) == pytest.approx(0.006)
+    assert sum(s["qwen4_mtp_phases"]["server_share_s"]["step"] for s in all_stats) == pytest.approx(0.4575)
+    assert sum(s["qwen4_mtp_phases"]["server_share_s"]["cold"] for s in all_stats) == pytest.approx(0.120)
+    assert sum(s["qwen4_mtp_phases"]["shared_rounds_equiv"] for s in all_stats) == pytest.approx(16.0)
+
+    # Feeds openai._round_phases_ms directly without zeroing verify/draft.
+    st["verify_calls"] = 16
+    rp = _round_phases_ms(st, 0.600)
+    assert rp["draft"] == round(30.0 / 16, 3)
+    assert rp["verify_unsplit"] == round(515.0 / 16, 3)
+    assert rp["unattributed"] == round(rp["round"] - rp["draft"] - rp["verify_unsplit"], 3)
+
+    # Non-SSD fused "round" path sets fused_round_time_s and populates phases["fused_round"].
+    fused_slot = SimpleNamespace(
+        metadata={"qwen4_mtp_receipt": {"batch_2": 4, "rounds": 4, "sep_round_ns": 80_000_000}},
+        decode_rounds_run=4,
+    )
+    fst = request_stats(fused_slot)
+    fst["verify_calls"] = 4
+    assert fst["fused_round_time_s"] == pytest.approx(0.080)
+    assert fst["verify_time_s"] == pytest.approx(0.080)
+    frp = _round_phases_ms(fst, 0.100)
+    assert frp["fused_round"] == 20.0
+    assert frp["unattributed"] == 5.0
+
+
+def test_separate_and_partial_decline_attribute_cold_phases_cleanly():
+    from mtplx.batching.qwen4_mtp import _Runner
+    from mtplx.engine.site import LiveStep
+
+    # 1. Partial decline in _ssd_step: draft ran natively (2.5 ms), verify declined pre-submit.
+    draft_prog, verify_prog = object(), object()
+    panel, ids = object(), object()
+    d0, d1, d2, d3 = object(), object(), object(), object()
+    payload = [panel, ids, d0, d1, d2, d3]
+    geometry = ((), 1, 0, 0, 2048, 2048, False, 3)
+    stages = {"batch_4": 1, "depth_1": 1, "ssd_gathers": 1}
+    slots = (SimpleNamespace(), SimpleNamespace(), SimpleNamespace(), SimpleNamespace())
+    publish = (slots, slots, None, (), stages)
+
+    def partial_decline(*_args):
+        return "input_shape", {"wall_ns": 2_500_000, "encode_ns": 150_000}, {}, 400_000, payload
+
+    runner = _Runner.__new__(_Runner)
+    runner.aux = (0, SimpleNamespace(_verify_revision_on_gather=False), None, ())
+    runner.native = SimpleNamespace(batch_mtp_install=Mock(), batch_mtp_publish=Mock())
+    engine = SimpleNamespace(batch_mtp_step=partial_decline)
+    # LiveStep.finish returns True on draft (empty reason) and False on verify (pre-submit decline).
+    d_step = SimpleNamespace(entry=SimpleNamespace(program=draft_prog), engine=engine, finish=lambda stats, reason="": True)
+    v_step = SimpleNamespace(entry=SimpleNamespace(program=verify_prog), engine=engine, finish=lambda stats, reason="": False)
+    runner.sites = {
+        "draft": SimpleNamespace(live_step=lambda _k: d_step),
+        "verify": SimpleNamespace(live_step=lambda _k: v_step),
+    }
+    done, resume = runner._ssd_step(geometry, ("c", "h", "m", "d"), [], [], (), publish, None)
+    assert done is None and resume == [panel, ids]
+    assert stages["sep_draft_ns"] == 2_500_000
+    assert stages["sep_bridge_ns"] == 400_000
+    assert stages["draft_share_ns"] == 625_000
+    assert stages["bridge_share_ns"] == 100_000
+    assert "ssd_draft_ns" not in stages and "ssd_pair_ns" not in stages
+
+    # 2. _separate runs cold verify (verify_replay=0) -> populates sep_verify_ns, sep_cold_ns, cold_share_ns.
+    runner.programs = OrderedDict({((), 1, 0, 0, False): (draft_prog, verify_prog)})
+
+    def fake_exec(stage, _geom, _prog, _in, _d, _t, st):
+        st["verify_replay"] = 0
+        st["decline.verify.recording"] = 1
+        return (None, None, None, None)
+
+    runner._execute = fake_exec
+    runner._separate(None, geometry, ("c", "h", "m", "d"), [], [], (), None, (), publish, resume)
+    assert stages["sep_verify_ns"] >= 0
+    assert stages["sep_cold_ns"] == stages["sep_verify_ns"]
+    assert stages["verify_share_ns"] == (stages["sep_verify_ns"] + 2) // 4
+    assert stages["cold_share_ns"] == (stages["sep_verify_ns"] + 2) // 4

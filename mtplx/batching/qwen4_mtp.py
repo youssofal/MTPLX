@@ -36,8 +36,75 @@ def request_stats(slot):
     declines = {key: v for key, v in receipt.items() if key.startswith("decline.")}
     if total > rounds:
         declines["qwen4_batch_ar"] = total - rounds
+    ssd_draft_ns = int(receipt.get("ssd_draft_ns", 0))
+    ssd_verify_ns = int(receipt.get("ssd_verify_ns", 0))
+    ssd_copy_verify_ns = int(receipt.get("ssd_copy_verify_ns", 0))
+    ssd_bridge_ns = int(receipt.get("ssd_bridge_ns", 0))
+    ssd_copy_bridge_ns = int(receipt.get("ssd_copy_bridge_ns", 0))
+    sep_draft_ns = int(receipt.get("sep_draft_ns", 0))
+    sep_verify_ns = int(receipt.get("sep_verify_ns", 0))
+    sep_round_ns = int(receipt.get("sep_round_ns", 0))
+    sep_bridge_ns = int(receipt.get("sep_bridge_ns", 0))
+    sep_compile_ns = int(receipt.get("sep_compile_ns", 0))
+    sep_cold_ns = int(receipt.get("sep_cold_ns", 0))
+    draft_ns = ssd_draft_ns + sep_draft_ns
+    verify_ns = ssd_verify_ns + ssd_copy_verify_ns + sep_verify_ns
+    bridge_ns = ssd_bridge_ns + ssd_copy_bridge_ns + sep_bridge_ns
+    pair_host_ns = max(
+        0, int(receipt.get("ssd_pair_ns", 0)) - ssd_draft_ns - ssd_bridge_ns - ssd_verify_ns
+    )
+    copy_host_ns = max(
+        0, int(receipt.get("ssd_copy_step_ns", 0)) - ssd_copy_bridge_ns - ssd_copy_verify_ns
+    )
+    step_host_ns = pair_host_ns + copy_host_ns
+    encode_ns = int(receipt.get("ssd_encode_ns", 0))
+    wait_ns = int(receipt.get("ssd_wait_ns", 0))
+    native_exec_ns = ssd_draft_ns + ssd_verify_ns + ssd_copy_verify_ns
+    engine_other_ns = max(0, native_exec_ns - encode_ns - wait_ns)
+    cold_ns = sep_cold_ns + sep_compile_ns
+    shared_equiv = sum(
+        v / int(k[6:])
+        for k, v in receipt.items()
+        if k.startswith("batch_") and k[6:].isdigit() and int(k[6:]) > 0
+    )
+    experienced_ns = {
+        "draft": draft_ns,
+        "bridge": bridge_ns,
+        "verify": verify_ns,
+        "fused_round": sep_round_ns,
+        "step_host": step_host_ns,
+        "encode": encode_ns,
+        "wait": wait_ns,
+        "engine_other": engine_other_ns,
+        "compile": sep_compile_ns,
+        "cold_fallback": cold_ns,
+    }
+    phases = {
+        "basis": "host_monotonic_no_gpu_clock",
+        "rounds": rounds,
+        "shared_rounds_equiv": round(shared_equiv, 4),
+        "experienced_s": {k: v / 1e9 for k, v in experienced_ns.items()},
+        "server_share_s": {
+            "draft": int(receipt.get("draft_share_ns", 0)) / 1e9,
+            "bridge": int(receipt.get("bridge_share_ns", 0)) / 1e9,
+            "verify": int(receipt.get("verify_share_ns", 0)) / 1e9,
+            "step": int(receipt.get("step_share_ns", 0)) / 1e9,
+            "cold": int(receipt.get("cold_share_ns", 0)) / 1e9,
+        },
+        "per_round_ms": (
+            {k: round(v / 1e6 / rounds, 3) for k, v in experienced_ns.items()}
+            if rounds > 0
+            else {}
+        ),
+    }
+    if overlap := int(receipt.get("ssd_overlap", 0)):
+        phases["ssd_overlap_rounds"] = overlap
     return {
         "qwen4_mtp_receipt": dict(receipt),
+        "qwen4_mtp_phases": phases,
+        "draft_time_s": draft_ns / 1e9,
+        "verify_time_s": (verify_ns + sep_round_ns) / 1e9,
+        "fused_round_time_s": sep_round_ns / 1e9,
         "draft_total_rounds": rounds - skipped,
         "draft_native_rounds": receipt.get("draft_replay", 0),
         "verify_total_rounds": total,
@@ -372,7 +439,13 @@ class _Runner:
         # banks belong to this turn even when the verifier layout changed.
         stages["ssd_pair_verify." + reason] = 1
         stages["draft_replay"] = 1
-        stages["ssd_bridge_ns"] = bridge_ns
+        stages["sep_bridge_ns"] = int(bridge_ns)
+        n = max(1, len(publish[1]))
+        if draft_wall := int(draft_stats.get("wall_ns") or 0):
+            stages["sep_draft_ns"] = draft_wall
+            stages["draft_share_ns"] = (draft_wall + n // 2) // n
+        if bridge_ns:
+            stages["bridge_share_ns"] = (int(bridge_ns) + n // 2) // n
         self.native.batch_mtp_install(payload, len(payload) - 4, draft)
         return None, payload[:-4]
 
@@ -381,11 +454,17 @@ class _Runner:
         keys, depth, blocks, draft_blocks, _, _, copying, _ = geometry
         cursor, hidden, meta, draws = context
         states, slots, _, _, stages = publish
+        n = max(1, len(slots))
+
+        def _share(ns):
+            return (ns + n // 2) // n
+
         # MLX specializes the trace on actual input shapes. The wrapper does
         # not capture bank capacities. Metal still keys on the full geometry.
         trace_key = keys, depth, blocks, draft_blocks, copying
         program = self.programs.get(trace_key)
         if program is None:
+            t_compile = time.perf_counter_ns()
             driver._maybe_extend_hc_verify_width(len(keys) * (1 + depth))
             graph = RoundGraph(self.lm, depth, samplers, blocks, draft_blocks)
             if copying:
@@ -397,6 +476,9 @@ class _Runner:
             if len(self.programs) >= 8:
                 self.programs.popitem(last=False)
             self.programs[trace_key] = program
+            compile_ns = time.perf_counter_ns() - t_compile
+            stages["sep_compile_ns"] = compile_ns
+            stages["cold_share_ns"] = stages.get("cold_share_ns", 0) + _share(compile_ns)
         self.programs.move_to_end(trace_key)
         first, last = program
         inputs = [cursor, meta, draws]
@@ -406,26 +488,53 @@ class _Runner:
             stages["copy_rounds"] = 1
             inputs.extend((candidates, hidden))
             if self.aux:
-                inputs.append(resume.pop() if resume is not None else self._gather(candidates, target))
+                if resume is not None:
+                    inputs.append(resume.pop())
+                else:
+                    t_bridge = time.perf_counter_ns()
+                    inputs.append(self._gather(candidates, target))
+                    bridge_ns = time.perf_counter_ns() - t_bridge
+                    stages["sep_bridge_ns"] = stages.get("sep_bridge_ns", 0) + bridge_ns
+                    stages["bridge_share_ns"] = stages.get("bridge_share_ns", 0) + _share(bridge_ns)
         elif resume is not None:
             stage = "verify"
             inputs.extend(resume)
             resume.clear()
         elif first is not None:
             stage = "verify"
+            t_draft = time.perf_counter_ns()
             proposed = self._execute(
                 "draft", geometry, first, [cursor, hidden, draws], draft, None, stages,
             )
+            draft_ns = time.perf_counter_ns() - t_draft
+            stages["sep_draft_ns"] = stages.get("sep_draft_ns", 0) + draft_ns
+            stages["draft_share_ns"] = stages.get("draft_share_ns", 0) + _share(draft_ns)
+            if not stages.get("draft_replay"):
+                stages["sep_cold_ns"] = stages.get("sep_cold_ns", 0) + draft_ns
+                stages["cold_share_ns"] = stages.get("cold_share_ns", 0) + _share(draft_ns)
             # The anchor was written by the neural draft. Repair will
             # overwrite all later draft rows with the selected target history.
+            t_bridge = time.perf_counter_ns()
             proposed = (
                 self.native.batch_mtp_overlay(proposed, *overlay) if overlay else proposed[:-4]
             )
-            inputs.extend((self._gather(proposed[0], target), *proposed))
+            aux = self._gather(proposed[0], target)
+            bridge_ns = time.perf_counter_ns() - t_bridge
+            stages["sep_bridge_ns"] = stages.get("sep_bridge_ns", 0) + bridge_ns
+            stages["bridge_share_ns"] = stages.get("bridge_share_ns", 0) + _share(bridge_ns)
+            inputs.extend((aux, *proposed))
             del proposed
         else:
             inputs.append(hidden)
+        t_ver = time.perf_counter_ns()
         outputs = self._execute(stage, geometry, last, inputs, draft, target, stages)
+        ver_ns = time.perf_counter_ns() - t_ver
+        vkey = "sep_round_ns" if stage == "round" else "sep_verify_ns"
+        stages[vkey] = stages.get(vkey, 0) + ver_ns
+        stages["verify_share_ns"] = stages.get("verify_share_ns", 0) + _share(ver_ns)
+        if not stages.get("verify_replay"):
+            stages["sep_cold_ns"] = stages.get("sep_cold_ns", 0) + ver_ns
+            stages["cold_share_ns"] = stages.get("cold_share_ns", 0) + _share(ver_ns)
         packet, positions, wide, logits = outputs[:4]
         delivered = self.native.batch_mtp_publish(
             states, slots, target, draft, packet, wide, logits, V3DecodeStepResult, _STOP, stages,
