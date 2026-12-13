@@ -47,3 +47,15 @@ def test_every_part_reads_on_the_installed_library_and_all_parts_join_once():
 
 def test_the_gpu_generation_is_a_number():
     assert isinstance(LH.generation(), int) and LH.generation() >= 0
+
+
+def test_metal_31_remove_addrspace_polyfill_injected_before_integral_constant():
+    body, why = LH.text("simd_tiles")
+    if body is None and why.startswith("missing:"):  # pragma: no cover
+        pytest.skip(why)
+    assert why is None, why
+    polyfill_idx = body.find("__METAL_VERSION__ < 320")
+    use_idx = body.find("metal::remove_addrspace_t")
+    if use_idx >= 0:
+        assert polyfill_idx >= 0 and polyfill_idx < use_idx
+        assert body.count("__METAL_VERSION__ < 320") == 1

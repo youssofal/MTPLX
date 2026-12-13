@@ -171,6 +171,10 @@ def _inline(root: Path, rel: str, seen: set[str], out: list[str]) -> None:
     if rel in seen:
         return
     seen.add(rel)
+    if rel.endswith("integral_constant.h"):
+        from mtplx.kernels.library_headers import _METAL_31_REMOVE_ADDRSPACE_POLYFILL
+
+        out.append(_METAL_31_REMOVE_ADDRSPACE_POLYFILL)
     for line in (root / rel).read_text().splitlines():
         match = _INCLUDE.match(line)
         if match:
