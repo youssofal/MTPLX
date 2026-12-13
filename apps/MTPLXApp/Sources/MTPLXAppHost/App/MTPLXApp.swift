@@ -124,14 +124,12 @@ struct MTPLXApp: App {
         }
         let languageStore = LanguageStore()
         // The one place the real app is assembled, so the one place a failed
-        // start is written to the user's ~/.mtplx/logs (#504) and durable app
-        // logs are persisted per app variant. Every other construction, tests
-        // included, keeps the supervisor's defaults of writing nothing.
+        // start is written to the user's ~/.mtplx/logs (#504). Every other
+        // construction, tests included, keeps the supervisor's default of
+        // writing nothing.
         let backend = MTPLXBackendStore(
             supervisor: DaemonSupervisor(
-                logStore: BoundedLogStore(
-                    persistenceURL: BoundedLogStore.defaultPersistenceURL()
-                ),
+                logStore: BoundedLogStore(persistenceURL: BoundedLogStore.defaultPersistenceURL()),
                 startFailureReportURL: StartFailureReport.defaultURL()
             )
         )
@@ -318,9 +316,7 @@ struct MTPLXApp: App {
                     // and never ahead of the onboarding decision or a
                     // daemon launch.
                     backend.scheduleRuntimeUpdateStatusRefresh()
-                    // Load the recent persisted log tail off the main thread so
-                    // Logs retains prior-run history immediately after restart.
-                    Task { await backend.refreshLogs() }
+                    Task(priority: .utility) { await backend.refreshLogs() }
                     // Daemon-ready handoff: launch targets with their own
                     // user surface should open only after the server is
                     // actually responding. Chat flips into the native

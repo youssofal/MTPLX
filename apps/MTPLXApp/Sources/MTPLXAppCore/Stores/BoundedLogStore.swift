@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 public struct LogEntry: Equatable, Sendable, Identifiable {
-    public enum Stream: String, Sendable {
+    public enum Stream: String, Codable, Sendable {
         case stdout
         case stderr
         case system
@@ -27,123 +27,55 @@ public struct LogEntry: Equatable, Sendable, Identifiable {
 }
 
 public actor BoundedLogStore {
-    public static let defaultCapacity = 500
-    public static let productionBundleIdentifier = "com.youssofal.mtplx"
     public static let logFileName = "app.jsonl"
+    private struct PersistedRecord: Codable { let ts: Date; let stream: LogEntry.Stream; let message: String }
 
-    private static let tailReadChunkBytes = 64 * 1024
-    private static let minimumTailScanBytes: Int64 = 4 * 1024 * 1024
-    private static let newlineByte: UInt8 = 0x0A
-
-    private struct StoredEntry {
-        /// `0` marks entries loaded from durable prior-run history; entries
-        /// appended in this process start at `1` so failure attribution never
-        /// mistakes a prior run's tail for the current launch's output.
-        let sequence: UInt64
-        let entry: LogEntry
-    }
-
-    private struct PersistedRecord: Codable {
-        let ts: String
-        let stream: String
-        let message: String
-    }
+    private static let secretHints = ["://", "bearer", "hf_", "-key", "-token", "-secret", "-password", "authorization", "api_key", "auth_token"]
+    private static let secretPatterns = [
+        #"(?i)((?:^|(?<=\s))--?[A-Za-z0-9_-]*-(?:key|token|secret|password)(?:\s*=\s*|\s+))\S+"#,
+        #"(?i)((?:x-api-key|authorization)\s*:\s*(?:(?:bearer|basic|token)\s+)?)\S+"#,
+        #"(?i)(\b[A-Z0-9_]*(?:API_KEY|AUTH_TOKEN|HF_TOKEN)\s*=\s*)\S+"#,
+    ]
 
     private let capacity: Int
     public let persistenceURL: URL?
-    private var entries: [StoredEntry] = []
+    /// `sequence == 0` marks restored prior-run history; current-process appends start at `1`.
+    private var entries: [(sequence: UInt64, entry: LogEntry)] = []
     private var nextSequence: UInt64 = 1
     private var hasLoadedPersistedTail: Bool
     private var writeHandle: FileHandle?
     private var needsLeadingNewline = false
-    private let encoder: JSONEncoder
-    private let decoder: JSONDecoder
-    private let timestampEncoder: ISO8601DateFormatter
-    private let fractionalTimestampDecoder: ISO8601DateFormatter
-    private let plainTimestampDecoder: ISO8601DateFormatter
+    private let decoder = MTPLXAPIClient.makeDefaultDecoder()
+    private let encoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let style = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+        encoder.dateEncodingStrategy = .custom { date, enc in
+            var container = enc.singleValueContainer()
+            try container.encode(date.ISO8601Format(style))
+        }
+        return encoder
+    }()
 
-    /// Pure in-memory by default (`persistenceURL == nil`) so tests never
-    /// touch the user's home directory. When `persistenceURL` is set, startup
-    /// tail loading happens lazily on the actor's executor (off main) and
-    /// new entries are appended to the private durable JSONL file without
-    /// rewriting or truncating prior history.
-    public init(
-        capacity: Int = 500,
-        persistenceURL: URL? = nil
-    ) {
+    public init(capacity: Int = 500, persistenceURL: URL? = nil) {
         self.capacity = max(1, capacity)
         self.persistenceURL = persistenceURL
         self.hasLoadedPersistedTail = (persistenceURL == nil)
-
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        self.encoder = encoder
-        self.decoder = JSONDecoder()
-
-        let utc = TimeZone(secondsFromGMT: 0) ?? TimeZone.current
-        let timestampEncoder = ISO8601DateFormatter()
-        timestampEncoder.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        timestampEncoder.timeZone = utc
-        self.timestampEncoder = timestampEncoder
-
-        let fractionalDecoder = ISO8601DateFormatter()
-        fractionalDecoder.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        self.fractionalTimestampDecoder = fractionalDecoder
-
-        let plainDecoder = ISO8601DateFormatter()
-        plainDecoder.formatOptions = [.withInternetDateTime]
-        self.plainTimestampDecoder = plainDecoder
     }
 
-    /// User-controlled, per-variant log path under `~/Library/Logs/MTPLX/<variant>/app.jsonl`.
-    /// Performs no disk I/O so it is safe to call from `MTPLXApp.init()`.
     public static func defaultPersistenceURL(
-        home: URL? = nil,
-        bundleIdentifier: String? = Bundle.main.bundleIdentifier,
-        bundleName: String? = Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        bundleIdentifier: String? = Bundle.main.bundleIdentifier
     ) -> URL {
-        let logsRoot: URL
-        if let home {
-            logsRoot = home
-                .appendingPathComponent("Library", isDirectory: true)
-                .appendingPathComponent("Logs", isDirectory: true)
-        } else if let library = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first {
-            logsRoot = library.appendingPathComponent("Logs", isDirectory: true)
-        } else {
-            logsRoot = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("Library", isDirectory: true)
-                .appendingPathComponent("Logs", isDirectory: true)
-        }
-        let variant = variantDirectoryName(
-            bundleIdentifier: bundleIdentifier,
-            bundleName: bundleName
-        )
-        return logsRoot
-            .appendingPathComponent("MTPLX", isDirectory: true)
-            .appendingPathComponent(variant, isDirectory: true)
+        let cleaned = (bundleIdentifier ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"[^A-Za-z0-9._-]+"#, with: "-", options: .regularExpression)
+            .replacingOccurrences(of: #"\.{2,}"#, with: ".", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".-"))
+        return home
+            .appendingPathComponent("Library/Logs/MTPLX", isDirectory: true)
+            .appendingPathComponent(cleaned.isEmpty ? "unbundled" : cleaned, isDirectory: true)
             .appendingPathComponent(logFileName, isDirectory: false)
-    }
-
-    /// Keeps production, Nightly, isolated QA bundles, and unbundled dev runs
-    /// in separate log directories without allowing path traversal.
-    public static func variantDirectoryName(
-        bundleIdentifier: String?,
-        bundleName: String? = nil
-    ) -> String {
-        let sanitizedID = sanitizePathComponent(bundleIdentifier)
-        let sanitizedName = sanitizePathComponent(bundleName)
-        if sanitizedID.isEmpty {
-            if sanitizedName.isEmpty {
-                return "unbundled"
-            }
-            return "unbundled-\(sanitizedName.lowercased())"
-        }
-        if sanitizedID == productionBundleIdentifier,
-           !sanitizedName.isEmpty,
-           sanitizedName.lowercased() != "mtplx" {
-            return "\(sanitizedID)-\(sanitizedName.lowercased())"
-        }
-        return sanitizedID
     }
 
     public func append(_ message: String, stream: LogEntry.Stream, date: Date = Date()) {
@@ -152,381 +84,125 @@ public actor BoundedLogStore {
 
     public func append(contentsOf messages: [String], stream: LogEntry.Stream, date: Date = Date()) {
         ensureLoaded()
-        guard !messages.isEmpty else { return }
-        var batchData = Data()
-        let shouldPersist = persistenceURL != nil
-        let encodedTimestamp = shouldPersist ? timestampEncoder.string(from: date) : ""
-
+        var batch = Data()
         for message in messages {
             let normalized = message.trimmingCharacters(in: .newlines)
             guard !normalized.isEmpty else { continue }
             let sanitized = Self.sanitizeMessage(normalized)
             guard !sanitized.isEmpty else { continue }
-
-            let entry = LogEntry(date: date, stream: stream, message: sanitized)
-            let sequence = nextSequence
+            entries.append((nextSequence, LogEntry(date: date, stream: stream, message: sanitized)))
             nextSequence &+= 1
-            entries.append(StoredEntry(sequence: sequence, entry: entry))
-
-            if shouldPersist {
-                let record = PersistedRecord(
-                    ts: encodedTimestamp,
-                    stream: stream.rawValue,
-                    message: sanitized
-                )
-                if let encoded = try? encoder.encode(record) {
-                    batchData.append(encoded)
-                    batchData.append(Self.newlineByte)
-                }
+            if persistenceURL != nil,
+               let encoded = try? encoder.encode(PersistedRecord(ts: date, stream: stream, message: sanitized)) {
+                batch.append(encoded)
+                batch.append(0x0A)
             }
         }
-
-        if entries.count > capacity {
-            entries.removeFirst(entries.count - capacity)
-        }
-        if !batchData.isEmpty {
-            persistToDisk(batchData)
-        }
+        if entries.count > capacity { entries.removeFirst(entries.count - capacity) }
+        if !batch.isEmpty { persistToDisk(batch) }
     }
 
-    public func snapshot() -> [LogEntry] {
-        ensureLoaded()
-        return entries.map(\.entry)
-    }
+    public func snapshot() -> [LogEntry] { ensureLoaded(); return entries.map { $0.entry } }
+    public func latestSequence() -> UInt64 { nextSequence > 1 ? nextSequence - 1 : 0 }
+    public func clear() { hasLoadedPersistedTail = true; entries.removeAll(keepingCapacity: true) }
 
-    /// Entries appended during the current app process at or after `minSequence`.
-    /// Always excludes entries loaded from durable prior-run history so launch
-    /// and health failure attribution never blames an earlier run.
     public func currentSessionSnapshot(sinceSequence minSequence: UInt64 = 1) -> [LogEntry] {
         ensureLoaded()
         let floor = max(UInt64(1), minSequence)
         return entries.compactMap { $0.sequence >= floor ? $0.entry : nil }
     }
 
-    /// Sequence number of the latest entry appended in the current process (`0` if none).
-    public func latestSequence() -> UInt64 {
-        nextSequence > 1 ? nextSequence - 1 : 0
-    }
-
-    /// Clears the in-memory live view while preserving the private append-only
-    /// history file on disk. Suppresses any deferred startup reload so an
-    /// immediate `snapshot()` stays empty.
-    public func clear() {
-        hasLoadedPersistedTail = true
-        entries.removeAll(keepingCapacity: true)
-    }
-
-    // MARK: - Sanitization
-
     static func sanitizeMessage(_ message: String) -> String {
         let lowered = message.lowercased()
-        var sanitized = message
-        if lowered.contains("http://")
-            || lowered.contains("https://")
-            || lowered.contains("bearer")
-            || lowered.contains("hf_") {
-            let leadingWhitespace = sanitized.prefix { $0 == " " || $0 == "\t" }
-            let body = String(sanitized.dropFirst(leadingWhitespace.count))
-            if !body.isEmpty {
-                sanitized = String(leadingWhitespace) + ModelDownloader.scrubbedFailureText(body)
-            }
+        guard secretHints.contains(where: { lowered.contains($0) }) else { return message }
+        let indent = message.prefix { $0 == " " || $0 == "\t" }
+        let body = String(message.dropFirst(indent.count))
+        var out = body.isEmpty ? message : String(indent) + ModelDownloader.scrubbedFailureText(body)
+        for pattern in secretPatterns {
+            out = out.replacingOccurrences(of: pattern, with: "$1\(DaemonCommand.redactedValue)", options: .regularExpression)
         }
-        if lowered.contains("-key")
-            || lowered.contains("-token")
-            || lowered.contains("-secret")
-            || lowered.contains("-password") {
-            sanitized = redactSecretFlagsPreservingWhitespace(in: sanitized)
-        }
-        return sanitized
+        return out
     }
-
-    private static func redactSecretFlagsPreservingWhitespace(in text: String) -> String {
-        var result = ""
-        result.reserveCapacity(text.count)
-        var index = text.startIndex
-        var maskNext = false
-        while index < text.endIndex {
-            if text[index].isWhitespace {
-                let wsStart = index
-                while index < text.endIndex && text[index].isWhitespace {
-                    index = text.index(after: index)
-                }
-                result.append(contentsOf: text[wsStart..<index])
-            } else {
-                let tokenStart = index
-                while index < text.endIndex && !text[index].isWhitespace {
-                    index = text.index(after: index)
-                }
-                let token = String(text[tokenStart..<index])
-                if maskNext {
-                    result.append(DaemonCommand.redactedValue)
-                    maskNext = false
-                } else if DaemonCommand.isSecretFlag(token) {
-                    if let equals = token.firstIndex(of: "=") {
-                        result.append(contentsOf: token[...equals])
-                        result.append(DaemonCommand.redactedValue)
-                    } else {
-                        result.append(token)
-                        maskNext = true
-                    }
-                } else {
-                    result.append(token)
-                }
-            }
-        }
-        return result
-    }
-
-    private static func sanitizePathComponent(_ raw: String?) -> String {
-        guard let raw else { return "" }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "" }
-        var output = ""
-        output.reserveCapacity(trimmed.count)
-        var lastWasSeparator = false
-        for scalar in trimmed.unicodeScalars {
-            let isAllowed = (scalar.value >= 0x30 && scalar.value <= 0x39)
-                || (scalar.value >= 0x41 && scalar.value <= 0x5A)
-                || (scalar.value >= 0x61 && scalar.value <= 0x7A)
-                || scalar == "."
-                || scalar == "_"
-                || scalar == "-"
-            if isAllowed {
-                output.unicodeScalars.append(scalar)
-                lastWasSeparator = false
-            } else if !lastWasSeparator {
-                output.append("-")
-                lastWasSeparator = true
-            }
-        }
-        while output.contains("..") {
-            output = output.replacingOccurrences(of: "..", with: ".")
-        }
-        return output.trimmingCharacters(in: CharacterSet(charactersIn: ".-"))
-    }
-
-    // MARK: - Durable Append-Only Persistence
 
     private func ensureLoaded() {
         guard !hasLoadedPersistedTail else { return }
         hasLoadedPersistedTail = true
         guard let url = persistenceURL else { return }
-        let restored = loadTailFromDisk(at: url)
-        entries = restored.map { StoredEntry(sequence: 0, entry: $0) }
+        entries = loadTailFromDisk(at: url).map { (0, $0) }
+    }
+
+    private func openRegular(_ url: URL, flags: Int32, mode: mode_t = 0) -> (FileHandle, stat)? {
+        let fd = open(url.path, flags | O_CLOEXEC | O_NOFOLLOW, mode)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        return (handle, st)
     }
 
     private func loadTailFromDisk(at url: URL) -> [LogEntry] {
-        let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
-        guard fd >= 0 else { return [] }
-        defer { _ = Darwin.close(fd) }
-
-        var st = stat()
-        guard Darwin.fstat(fd, &st) == 0,
-              (st.st_mode & S_IFMT) == S_IFREG,
-              st.st_size > 0
-        else {
-            return []
-        }
-
-        let fileSize = Int64(st.st_size)
-        let capacityBudget = Int64(min(capacity, 65_536)) * 4096
-        let maxScanBytes = max(Self.minimumTailScanBytes, capacityBudget)
-        var offset = fileSize
-        var bytesScanned: Int64 = 0
+        guard let (handle, st) = openRegular(url, flags: O_RDONLY), st.st_size > 0 else { return [] }
+        let fileSize = UInt64(st.st_size)
+        let maxBytes = UInt64(max(4 * 1024 * 1024, min(capacity, 65_536) * 4096))
+        let readStart = fileSize > maxBytes ? fileSize - maxBytes : 0
+        var cursor = fileSize
         var carry = Data()
-        var parsedReversed: [LogEntry] = []
-        parsedReversed.reserveCapacity(min(capacity, 4096))
+        var reversed: [LogEntry] = []
 
-        while parsedReversed.count < capacity && bytesScanned < maxScanBytes && offset > 0 {
-            let remainingBudget = maxScanBytes - bytesScanned
-            let readLength = Int(min(Int64(Self.tailReadChunkBytes), min(offset, remainingBudget)))
-            guard readLength > 0 else { break }
-            offset -= Int64(readLength)
-            bytesScanned += Int64(readLength)
-            guard let chunk = Self.readExact(fd: fd, offset: offset, length: readLength) else {
-                break
-            }
+        func decode(_ data: Data) -> LogEntry? {
+            guard let rec = try? decoder.decode(PersistedRecord.self, from: data) else { return nil }
+            let msg = rec.message.trimmingCharacters(in: .newlines)
+            return msg.isEmpty ? nil : LogEntry(date: rec.ts, stream: rec.stream, message: msg)
+        }
 
-            var combined = chunk
-            if !carry.isEmpty {
-                combined.append(carry)
-                carry.removeAll(keepingCapacity: true)
-            }
-
-            var segmentEnd = combined.endIndex
-            var index = combined.endIndex
-            var foundNewline = false
-            while index > combined.startIndex {
-                index = combined.index(before: index)
-                if combined[index] == Self.newlineByte {
-                    foundNewline = true
-                    let lineStart = combined.index(after: index)
-                    if lineStart < segmentEnd {
-                        let lineData = Data(combined[lineStart..<segmentEnd])
-                        if let entry = decodeRecord(from: lineData) {
-                            parsedReversed.append(entry)
-                            if parsedReversed.count >= capacity {
-                                break
-                            }
-                        }
-                    }
-                    segmentEnd = index
+        while reversed.count < capacity && cursor > readStart {
+            let len = Int(min(UInt64(64 * 1024), cursor - readStart))
+            cursor -= UInt64(len)
+            guard (try? handle.seek(toOffset: cursor)) != nil,
+                  let chunk = try? handle.read(upToCount: len), chunk.count == len
+            else { break }
+            let lines = (carry.isEmpty ? chunk : chunk + carry).split(separator: 0x0A, omittingEmptySubsequences: false)
+            guard let first = lines.first else { break }
+            carry = Data(first)
+            for slice in lines.dropFirst().reversed() where !slice.isEmpty {
+                if let entry = decode(Data(slice)) {
+                    reversed.append(entry)
+                    if reversed.count >= capacity { return Array(reversed.reversed()) }
                 }
             }
-
-            if parsedReversed.count >= capacity {
-                break
-            }
-
-            if foundNewline {
-                if combined.startIndex < segmentEnd {
-                    carry = Data(combined[combined.startIndex..<segmentEnd])
-                }
-            } else {
-                carry = combined
-            }
         }
-
-        if offset == 0 && parsedReversed.count < capacity && !carry.isEmpty {
-            if let entry = decodeRecord(from: carry) {
-                parsedReversed.append(entry)
-            }
+        if cursor == 0 && !carry.isEmpty && reversed.count < capacity, let entry = decode(carry) {
+            reversed.append(entry)
         }
-
-        return Array(parsedReversed.reversed())
-    }
-
-    private func decodeRecord(from data: Data) -> LogEntry? {
-        guard !data.isEmpty,
-              let record = try? decoder.decode(PersistedRecord.self, from: data),
-              let stream = LogEntry.Stream(rawValue: record.stream)
-        else {
-            return nil
-        }
-        let message = record.message.trimmingCharacters(in: .newlines)
-        guard !message.isEmpty else { return nil }
-        guard let date = parseTimestamp(record.ts) else { return nil }
-        return LogEntry(date: date, stream: stream, message: message)
-    }
-
-    private func parseTimestamp(_ raw: String) -> Date? {
-        if let date = fractionalTimestampDecoder.date(from: raw) {
-            return date
-        }
-        if let date = plainTimestampDecoder.date(from: raw) {
-            return date
-        }
-        if let seconds = Double(raw) {
-            return Date(timeIntervalSince1970: seconds)
-        }
-        return nil
-    }
-
-    private func openWriteHandleIfNeeded() -> FileHandle? {
-        if let writeHandle {
-            return writeHandle
-        }
-        guard let url = persistenceURL else { return nil }
-        let directory = url.deletingLastPathComponent()
-        do {
-            try FileManager.default.createDirectory(
-                at: directory,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-            try? FileManager.default.setAttributes(
-                [.posixPermissions: 0o700],
-                ofItemAtPath: directory.path
-            )
-        } catch {
-            return nil
-        }
-
-        let fd = open(url.path, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0o600)
-        guard fd >= 0 else { return nil }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-
-        var st = stat()
-        guard Darwin.fstat(fd, &st) == 0,
-              (st.st_mode & S_IFMT) == S_IFREG,
-              fchmod(fd, 0o600) == 0
-        else {
-            return nil
-        }
-
-        needsLeadingNewline = false
-        if st.st_size > 0,
-           let tailByte = Self.readExact(fd: fd, offset: Int64(st.st_size) - 1, length: 1),
-           tailByte.first != Self.newlineByte {
-            needsLeadingNewline = true
-        }
-
-        writeHandle = handle
-        return handle
+        return Array(reversed.reversed())
     }
 
     private func persistToDisk(_ payload: Data) {
-        guard !payload.isEmpty, let handle = openWriteHandleIfNeeded() else { return }
-        let bytesToWrite: Data
-        if needsLeadingNewline {
-            var prefixed = Data([Self.newlineByte])
-            prefixed.append(payload)
-            bytesToWrite = prefixed
+        let handle: FileHandle
+        if let existing = writeHandle {
+            handle = existing
         } else {
-            bytesToWrite = payload
+            guard let url = persistenceURL else { return }
+            let dir = url.deletingLastPathComponent()
+            var dirStat = stat()
+            guard (try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])) != nil,
+                  lstat(dir.path, &dirStat) == 0, (dirStat.st_mode & S_IFMT) == S_IFDIR
+            else { return }
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            guard let (opened, st) = openRegular(url, flags: O_RDWR | O_CREAT | O_APPEND, mode: 0o600),
+                  fchmod(opened.fileDescriptor, 0o600) == 0
+            else { return }
+            needsLeadingNewline = st.st_size > 0
+                && (try? opened.seek(toOffset: UInt64(st.st_size - 1))) != nil
+                && (try? opened.read(upToCount: 1))?.first != 0x0A
+            writeHandle = opened
+            handle = opened
         }
-        if Self.writeAll(fd: handle.fileDescriptor, data: bytesToWrite) {
+        do {
+            try handle.write(contentsOf: needsLeadingNewline ? (Data([0x0A]) + payload) : payload)
             needsLeadingNewline = false
-        } else {
+        } catch {
             writeHandle = nil
-        }
-    }
-
-    private static func readExact(fd: Int32, offset: Int64, length: Int) -> Data? {
-        guard length > 0 else { return Data() }
-        var data = Data(count: length)
-        let succeeded = data.withUnsafeMutableBytes { rawBuffer -> Bool in
-            guard let baseAddress = rawBuffer.baseAddress else { return false }
-            var totalRead = 0
-            while totalRead < length {
-                let count = Darwin.pread(
-                    fd,
-                    baseAddress.advanced(by: totalRead),
-                    length - totalRead,
-                    off_t(offset + Int64(totalRead))
-                )
-                if count > 0 {
-                    totalRead += count
-                } else if count < 0 && errno == EINTR {
-                    continue
-                } else {
-                    return false
-                }
-            }
-            return true
-        }
-        return succeeded ? data : nil
-    }
-
-    private static func writeAll(fd: Int32, data: Data) -> Bool {
-        data.withUnsafeBytes { rawBuffer in
-            guard let baseAddress = rawBuffer.baseAddress else { return true }
-            var totalWritten = 0
-            while totalWritten < rawBuffer.count {
-                let written = Darwin.write(
-                    fd,
-                    baseAddress.advanced(by: totalWritten),
-                    rawBuffer.count - totalWritten
-                )
-                if written > 0 {
-                    totalWritten += written
-                } else if written < 0 && errno == EINTR {
-                    continue
-                } else {
-                    return false
-                }
-            }
-            return true
         }
     }
 }
