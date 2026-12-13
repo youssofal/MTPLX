@@ -213,6 +213,11 @@ public final class DaemonSupervisor: @unchecked Sendable {
     private var restartTaskID: UUID?
     private var restartGeneration = 0
     private var lifecycleEpoch = 0
+    /// Isolates start/health failure attribution and `StartFailureReport` from
+    /// both prior-app-run persisted history (`sequence == 0`) and earlier
+    /// launches in the same supervisor once a process has launched.
+    private var hasLaunchedProcess = false
+    private var activeLaunchLogStartSequence: UInt64 = 1
     private var recentCrashDates: [Date] = []
     private var automaticRestartEnabled = false
     /// Bounded wait for fan-ramp verification once /health is already ok.
@@ -632,6 +637,11 @@ public final class DaemonSupervisor: @unchecked Sendable {
                 launchID: existing.startup?.launchId
             )
         }
+        let isSubsequentLaunch = lock.withLock { hasLaunchedProcess }
+        let launchLogStartSequence: UInt64 = isSubsequentLaunch
+            ? (await logStore.latestSequence() + 1)
+            : 1
+
         let next = Process()
         next.executableURL = command.executableURL
         next.arguments = command.arguments
@@ -668,6 +678,7 @@ public final class DaemonSupervisor: @unchecked Sendable {
             ownedLaunchID = launchIdentifier(from: command)
             heldBaseURL = healthBaseURL
             heldAPIKey = apiKey
+            activeLaunchLogStartSequence = launchLogStartSequence
             launchInProgress = true
             // A Process has been reserved but does not have a usable PID until
             // run() returns. Keep the public phase at .starting through that
@@ -727,6 +738,7 @@ public final class DaemonSupervisor: @unchecked Sendable {
         }
 
         let wasCancelledBeforeRunCompleted = lock.withLock { () -> Bool in
+            hasLaunchedProcess = true
             let cancelled = restartGeneration != launchGeneration ||
                 (automaticAttempt != nil && !automaticRestartEnabled) ||
                 lifecycleEpoch != launchLifecycleEpoch ||
@@ -799,7 +811,8 @@ public final class DaemonSupervisor: @unchecked Sendable {
             }
             notifyStatusObserver()
             if let startFailureReportURL, exitStatus != 0 {
-                let entries = await logStore.snapshot()
+                let logStartSequence = lock.withLock { activeLaunchLogStartSequence }
+                let entries = await logStore.currentSessionSnapshot(sinceSequence: logStartSequence)
                 try checkLaunchCancellation(generation: launchGeneration, lifecycleEpoch: launchLifecycleEpoch)
                 StartFailureReport.write(
                     detail: "daemon exited during launch with status \(exitStatus)",
@@ -1890,7 +1903,8 @@ public final class DaemonSupervisor: @unchecked Sendable {
             // for the entire startup timeout.
             try checkLaunchCancellation(generation: generation, lifecycleEpoch: lifecycleEpoch)
             if !isRunning() {
-                let entries = await logStore.snapshot()
+                let logStartSequence = lock.withLock { activeLaunchLogStartSequence }
+                let entries = await logStore.currentSessionSnapshot(sinceSequence: logStartSequence)
                 try checkLaunchCancellation(generation: generation, lifecycleEpoch: lifecycleEpoch)
                 let tail = entries.suffix(8).map(\.message).joined(separator: " | ")
                 let detail = tail.isEmpty
@@ -1947,15 +1961,65 @@ public final class DaemonSupervisor: @unchecked Sendable {
     }
 
     private func attach(pipe: Pipe, stream: LogEntry.Stream) {
-        pipe.fileHandleForReading.readabilityHandler = { [logStore] handle in
+        let queue = PipeAppendQueue(logStore: logStore, stream: stream)
+        pipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
-            guard !data.isEmpty else { return }
-            let text = String(decoding: data, as: UTF8.self)
-            for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
-                Task {
-                    await logStore.append(String(line), stream: stream)
-                }
+            guard !data.isEmpty else {
+                handle.readabilityHandler = nil
+                return
             }
+            let text = String(decoding: data, as: UTF8.self)
+            let lines = text
+                .split(separator: "\n", omittingEmptySubsequences: false)
+                .map(String.init)
+            if !lines.isEmpty {
+                queue.enqueue(lines)
+            }
+        }
+    }
+}
+
+private final class PipeAppendQueue: @unchecked Sendable {
+    private let lock = NSLock()
+    private let logStore: BoundedLogStore
+    private let stream: LogEntry.Stream
+    private var pending: [String] = []
+    private var draining = false
+
+    init(logStore: BoundedLogStore, stream: LogEntry.Stream) {
+        self.logStore = logStore
+        self.stream = stream
+    }
+
+    func enqueue(_ lines: [String]) {
+        guard !lines.isEmpty else { return }
+        let shouldStart = lock.withLock { () -> Bool in
+            pending.append(contentsOf: lines)
+            guard !draining else { return false }
+            draining = true
+            return true
+        }
+        guard shouldStart else { return }
+        Task.detached(priority: .utility) { [self] in
+            await self.drain()
+        }
+    }
+
+    private func drain() async {
+        while true {
+            let batch = lock.withLock { () -> [String] in
+                if pending.isEmpty {
+                    draining = false
+                    return []
+                }
+                let items = pending
+                pending.removeAll(keepingCapacity: true)
+                return items
+            }
+            if batch.isEmpty {
+                return
+            }
+            await logStore.append(contentsOf: batch, stream: stream)
         }
     }
 }
