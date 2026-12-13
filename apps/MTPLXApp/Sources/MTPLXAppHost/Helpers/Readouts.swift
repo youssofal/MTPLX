@@ -996,8 +996,12 @@ enum DrafterLaneReadout: Equatable, Sendable {
     }
 
     /// Live lane from matched V3 slots or explicit in-flight stamps only; nil when unreported.
+    /// Excludes only scheduler-proven waiting requests via the shared live partition.
     static func active(
-        inFlight: [InFlightRequest], snapshot: DashboardSnapshot?
+        inFlight: [InFlightRequest],
+        snapshot: DashboardSnapshot?,
+        now: TimeInterval = Date().timeIntervalSince1970,
+        maxAge: TimeInterval = 2.0
     ) -> DrafterLaneReadout? {
         guard !inFlight.isEmpty else { return nil }
         let ids = Set(inFlight.map(\.requestId))
@@ -1007,10 +1011,20 @@ enum DrafterLaneReadout: Equatable, Sendable {
                 slots[id] = obj
             }
         }
+        let matchedWaiters: Set<String>
+        if let snapshot, snapshot.inFlight == inFlight,
+           let partition = snapshot.liveRequestPartition(now: now, maxAge: maxAge) {
+            matchedWaiters = partition.waitingRequestIDs
+        } else {
+            matchedWaiters = []
+        }
         var modes: Set<String> = []
         var hasUnstampedNonV3 = false
         var hasNeutralDecodeSlot = false
         for req in inFlight {
+            if matchedWaiters.contains(req.requestId) {
+                continue
+            }
             let slot = slots[req.requestId]
             let mode = modeOf(slot?["executed_speculation_mode"]?.stringValue ?? req.executedSpeculationMode)
             if let mode {
@@ -1037,10 +1051,12 @@ enum DrafterLaneReadout: Equatable, Sendable {
         health: HealthPayload?,
         settings: MutableSettings?,
         lastCompleted: MetricsLatest? = nil,
-        observedCompletionCount: Int
+        observedCompletionCount: Int,
+        now: TimeInterval = Date().timeIntervalSince1970,
+        maxAge: TimeInterval = 2.0
     ) -> DrafterLaneReadout? {
         if !inFlight.isEmpty {
-            return active(inFlight: inFlight, snapshot: snapshot)
+            return active(inFlight: inFlight, snapshot: snapshot, now: now, maxAge: maxAge)
         }
         if let lastCompleted {
             return fromTurn(lastCompleted)

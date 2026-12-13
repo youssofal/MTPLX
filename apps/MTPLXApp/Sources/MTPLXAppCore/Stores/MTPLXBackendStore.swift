@@ -481,14 +481,46 @@ public final class MTPLXBackendStore: ObservableObject {
         observedUserMetricEventCount > 0 || observedCompletionCount > 0
     }
 
+    public var snapshotFreshnessMaxAge: TimeInterval {
+        2 * Double(metricsSnapshotIntervalMs) / 1000
+    }
+
     public var inFlightSubtitle: String {
+        Self.inFlightSubtitle(
+            inFlight: inFlight,
+            snapshot: snapshot,
+            daemonState: daemonState,
+            connectionState: connectionState,
+            now: Date().timeIntervalSince1970,
+            maxAge: snapshotFreshnessMaxAge
+        )
+    }
+
+    nonisolated static func inFlightSubtitle(
+        inFlight: [InFlightRequest],
+        snapshot: DashboardSnapshot?,
+        daemonState: DaemonState,
+        connectionState: MetricsConnectionState,
+        now: TimeInterval,
+        maxAge: TimeInterval
+    ) -> String {
         guard !inFlight.isEmpty else { return tr("No active requests.") }
         guard daemonState == .running, connectionState == .open, let snapshot,
               snapshot.inFlight == inFlight,
-              let waiting = snapshot.waitingRequestCount(
-                now: Date().timeIntervalSince1970, maxAge: 2 * Double(metricsSnapshotIntervalMs) / 1000
-              ) else { return tr("%lld active", inFlight.count) }
-        return tr("%lld active", inFlight.count - waiting) + " · " + String(waiting) + " " + tr("waiting")
+              (0...maxAge).contains(now - snapshot.ts) else {
+            return tr("%lld requests", inFlight.count)
+        }
+        if let partition = snapshot.liveRequestPartition(now: now, maxAge: maxAge) {
+            if partition.waitingCount > 0 {
+                return tr("%lld active", partition.activeCount)
+                    + " · " + String(partition.waitingCount) + " " + tr("waiting")
+            }
+            return tr("%lld active", partition.activeCount)
+        }
+        if inFlight.count > 1 || snapshot.hasUnmatchedQueueActivity {
+            return tr("%lld requests", inFlight.count)
+        }
+        return tr("%lld active", inFlight.count)
     }
 
     public var settingsURL: URL {
@@ -7728,21 +7760,99 @@ private extension MutableSettings {
     }
 }
 
+public struct LiveRequestPartition: Equatable, Sendable {
+    public let activeRequestIDs: Set<String>
+    public let waitingRequestIDs: Set<String>
+
+    public var activeCount: Int { activeRequestIDs.count }
+    public var waitingCount: Int { waitingRequestIDs.count }
+}
+
 extension DashboardSnapshot {
+    private var isInklingModel: Bool {
+        let normalized = modelId.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased().replacingOccurrences(of: "_", with: "-")
+        return normalized.contains("inkling-2") || normalized.contains("inkling2")
+    }
+
+    private func isInklingBatch(_ batch: [String: JSONValue]) -> Bool {
+        if let rawBackend = batch["backend"], rawBackend != .null {
+            return rawBackend.stringValue == "inkling2_loop"
+        }
+        return isInklingModel
+    }
+
+    var hasUnmatchedQueueActivity: Bool {
+        guard let fields = scheduler?.values else { return false }
+        if Qwen4Family.family(forHint: modelId) == Qwen4Family.moe,
+           let v3 = fields["v3_scheduler"]?.objectValue {
+            let active = v3["active"]?.intValue ?? 0
+            let waiting = (v3["waiting"]?.intValue ?? 0) + (v3["prefix_waiting"]?.intValue ?? 0)
+            return active > 0 || waiting > 0
+        }
+        if let batch = fields["mtp_batch"]?.objectValue, isInklingBatch(batch) {
+            let active = batch["active"]?.intValue ?? 0
+            let pending = batch["pending"]?.intValue ?? 0
+            return active > 0 || pending > 0
+        }
+        return false
+    }
+
+    /// Single source of truth partitioning live in-flight request IDs into
+    /// scheduler-proven active and waiting sets within one fresh frame.
+    public func liveRequestPartition(now: TimeInterval, maxAge: TimeInterval) -> LiveRequestPartition? {
+        guard (0...maxAge).contains(now - ts), !inFlight.isEmpty, activeRequests == inFlight.count,
+              let fields = scheduler?.values, fields["active_requests"]?.intValue == activeRequests else {
+            return nil
+        }
+        let inFlightIDs = Set(inFlight.map(\.requestId).filter { !$0.isEmpty })
+        guard inFlightIDs.count == activeRequests else { return nil }
+        if Qwen4Family.family(forHint: modelId) == Qwen4Family.moe {
+            guard let v3 = fields["v3_scheduler"]?.objectValue,
+                  let queued = v3["waiting"]?.intValue, queued >= 0,
+                  let prefix = v3["prefix_waiting"]?.intValue, prefix >= 0,
+                  case .array(let slots) = v3["active_slots"],
+                  v3["active"]?.intValue == slots.count,
+                  slots.count + queued + prefix == activeRequests else {
+                return nil
+            }
+            let activeIDs = Set(
+                slots.compactMap { $0.objectValue?["request_id"]?.stringValue }.filter { !$0.isEmpty }
+            )
+            guard activeIDs.count == slots.count, activeIDs.isSubset(of: inFlightIDs) else {
+                return nil
+            }
+            let waitingIDs = inFlightIDs.subtracting(activeIDs)
+            guard waitingIDs.count == queued + prefix else { return nil }
+            return LiveRequestPartition(activeRequestIDs: activeIDs, waitingRequestIDs: waitingIDs)
+        }
+        guard let batch = fields["mtp_batch"]?.objectValue, isInklingBatch(batch) else {
+            return nil
+        }
+        guard let active = batch["active"]?.intValue, active >= 0,
+              let pending = batch["pending"]?.intValue, pending >= 0,
+              active + pending == activeRequests,
+              case .array(let rawActive) = batch["active_request_ids"],
+              case .array(let rawPending) = batch["pending_request_ids"],
+              rawActive.count == active, rawPending.count == pending else {
+            return nil
+        }
+        let activeIDs = Set(rawActive.compactMap(\.stringValue).filter { !$0.isEmpty })
+        let pendingIDs = Set(rawPending.compactMap(\.stringValue).filter { !$0.isEmpty })
+        guard activeIDs.count == active, pendingIDs.count == pending,
+              activeIDs.isDisjoint(with: pendingIDs),
+              activeIDs.union(pendingIDs) == inFlightIDs else {
+            return nil
+        }
+        return LiveRequestPartition(activeRequestIDs: activeIDs, waitingRequestIDs: pendingIDs)
+    }
+
     /// HTTP tracks all unfinished requests. Only count queued slots when
     /// the scheduler accounts for this same set in the same live frame.
     func waitingRequestCount(now: TimeInterval, maxAge: TimeInterval) -> Int? {
-        guard (0...maxAge).contains(now - ts), activeRequests == inFlight.count,
-              let fields = scheduler?.values, fields["active_requests"]?.intValue == activeRequests,
-              let v3 = fields["v3_scheduler"]?.objectValue,
-              let queued = v3["waiting"]?.intValue, queued >= 0,
-              let prefix = v3["prefix_waiting"]?.intValue, prefix >= 0,
-              queued + prefix > 0, case .array(let slots) = v3["active_slots"],
-              v3["active"]?.intValue == slots.count, slots.count + queued + prefix == activeRequests,
-              Qwen4Family.family(forHint: modelId) == Qwen4Family.moe else { return nil }
-        let activeIDs = Set(slots.compactMap { $0.objectValue?["request_id"]?.stringValue })
-        guard activeIDs.count == slots.count, activeIDs.isSubset(of: inFlight.map(\.requestId)) else { return nil }
-        return queued + prefix
+        guard let partition = liveRequestPartition(now: now, maxAge: maxAge),
+              partition.waitingCount > 0 else { return nil }
+        return partition.waitingCount
     }
 }
 

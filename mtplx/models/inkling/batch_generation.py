@@ -3448,6 +3448,7 @@ class InklingMTPBatchService:
         self._condition = Condition()
         self._pending: list[_ServiceJob] = []
         self._active_count = 0
+        self._active_ids: tuple[str, ...] = ()
         self._pump_scheduled = False
         self._shutdown = False
         self._last_batch_size = 0
@@ -3462,9 +3463,17 @@ class InklingMTPBatchService:
 
     def snapshot(self) -> dict[str, Any]:
         with self._condition:
+            pending_ids = [
+                job.request.request_id
+                for job in self._pending
+                if not (job.request.cancel_requested() or job.future.cancelled())
+            ]
             return {
-                "pending": len(self._pending),
+                "backend": "inkling2_loop",
+                "pending": len(pending_ids),
                 "active": int(self._active_count),
+                "active_request_ids": list(self._active_ids),
+                "pending_request_ids": pending_ids,
                 "pump_scheduled": bool(self._pump_scheduled),
                 "decode_batch_max": int(self.decode_batch_max),
                 "last_batch_size": int(self._last_batch_size),
@@ -3628,6 +3637,7 @@ class InklingMTPBatchService:
         with self._condition:
             self._solo_runs += 1
             self._active_count = 1
+            self._active_ids = (job.request.request_id,)
             self._last_batch_size = 1
             self._batch_histogram[1] += 1
         try:
@@ -3668,6 +3678,7 @@ class InklingMTPBatchService:
         finally:
             with self._condition:
                 self._active_count = 0
+                self._active_ids = ()
 
     def _requeue_front(self, jobs: list[_ServiceJob], *, memory: bool = True) -> None:
         if not jobs:
@@ -3875,6 +3886,8 @@ class InklingMTPBatchService:
                 return
             with self._condition:
                 self._batched_runs += 1
+                self._active_count = len(active_pairs)
+                self._active_ids = tuple(j.request.request_id for j, _ in active_pairs)
             batch_cache = merge_inkling_caches([slot.cache for _, slot in active_pairs])
             defer_active_commit = len(active_pairs) >= 2
             for merged_job, merged_slot in active_pairs:
@@ -3940,6 +3953,11 @@ class InklingMTPBatchService:
                                 finally:
                                     new_cache = None
                                 active_pairs.extend(new_pairs)
+                                with self._condition:
+                                    self._active_count = len(active_pairs)
+                                    self._active_ids = tuple(
+                                        j.request.request_id for j, _ in active_pairs
+                                    )
                         # Drop transient arrival references from this frame so completed
                         # arrivals can be garbage-collected while long slots stay active.
                         candidates = None
@@ -3995,6 +4013,11 @@ class InklingMTPBatchService:
                 )
                 with self._condition:
                     self._verify_rounds += 1
+                    if newly_finished:
+                        self._active_count = len(still_active)
+                        self._active_ids = tuple(
+                            s.request.request_id for s in still_active
+                        )
                 for done_slot in newly_finished:
                     done_job = job_by_slot[id(done_slot)]
                     try:
@@ -4053,6 +4076,7 @@ class InklingMTPBatchService:
             owned_jobs.clear()
             with self._condition:
                 self._active_count = 0
+                self._active_ids = ()
 
     def _admit_initial(self, jobs: list[_ServiceJob]) -> list[_ServiceJob]:
         admitted, deferred = jobs[:1], []

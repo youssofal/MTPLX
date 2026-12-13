@@ -60,7 +60,9 @@ struct AcceptanceSection: View {
                     health: backend.health,
                     settings: backend.settings,
                     lastCompleted: backend.lastCompleted,
-                    observedCompletionCount: backend.observedCompletionCount
+                    observedCompletionCount: backend.observedCompletionCount,
+                    now: Date().timeIntervalSince1970,
+                    maxAge: backend.snapshotFreshnessMaxAge
                 ),
                 blockDrafterSupported: MTPLXComputeMode.isBlockDrafterSupported(
                     forFamily: activeFamily,

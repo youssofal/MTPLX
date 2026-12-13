@@ -188,7 +188,9 @@ struct ActivityTab: View {
                 PillBadge(text: tr("idle"), systemImage: "moon.stars", tint: .secondary)
             } else if let lane = DrafterLaneReadout.active(
                 inFlight: requests,
-                snapshot: backend.snapshot
+                snapshot: backend.snapshot,
+                now: Date().timeIntervalSince1970,
+                maxAge: backend.snapshotFreshnessMaxAge
             ) {
                 PillBadge(text: lane.label, systemImage: "bolt.fill", tint: Brand.accentChrome)
             }

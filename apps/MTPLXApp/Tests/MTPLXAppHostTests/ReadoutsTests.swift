@@ -358,6 +358,72 @@ final class ReadoutsTests: XCTestCase {
         XCTAssertEqual(decoded.executedSpeculationMode, "mtp")
     }
 
+    func testDrafterLaneExcludesMatchedInklingWaitersOnly() throws {
+        L10n.activate(.english)
+        let health = try blockDrafterHealth()
+        let activeIDs = (0..<8).map { "act-\($0)" }
+        let waiterIDs = (0..<8).map { "wait-\($0)" }
+
+        func makeInkSnapshot(
+            inFlight: [InFlightRequest],
+            active: [String]?,
+            pending: [String]?
+        ) throws -> DashboardSnapshot {
+            var snap = try snapshotWith(inFlight: inFlight)
+            snap.modelId = "mtplx-inkling-2-mini-optimized-quality"
+            var batch: [String: JSONValue] = [
+                "backend": .string("inkling2_loop"),
+                "active": .number(Double(active?.count ?? 8)),
+                "pending": .number(Double(pending?.count ?? 8)),
+            ]
+            if let active { batch["active_request_ids"] = .array(active.map { .string($0) }) }
+            if let pending { batch["pending_request_ids"] = .array(pending.map { .string($0) }) }
+            snap.scheduler = DynamicObject(values: [
+                "active_requests": .number(Double(inFlight.count)),
+                "mtp_batch": .object(batch),
+            ])
+            return snap
+        }
+
+        // 8 active block-drafter + 8 unstamped waiters -> Block Drafter (both Activity and Live).
+        let peak16 = activeIDs.map { flight($0, mode: "block-drafter") } + waiterIDs.map { flight($0) }
+        let peakSnap = try makeInkSnapshot(inFlight: peak16, active: activeIDs, pending: waiterIDs)
+        XCTAssertEqual(DrafterLaneReadout.active(inFlight: peak16, snapshot: peakSnap, now: 1.1, maxAge: 1)?.label, "Block Drafter")
+        XCTAssertEqual(
+            DrafterLaneReadout.forLive(
+                inFlight: peak16, snapshot: peakSnap, health: health, settings: nil,
+                observedCompletionCount: 1, now: 1.1, maxAge: 1
+            )?.label,
+            "Block Drafter"
+        )
+
+        // Observed 8 active + 3 waiting shift still keeps Block Drafter visible.
+        let shiftWaiters = Array(waiterIDs.prefix(3))
+        let shift11 = activeIDs.map { flight($0, mode: "block-drafter") } + shiftWaiters.map { flight($0) }
+        let shiftSnap = try makeInkSnapshot(inFlight: shift11, active: activeIDs, pending: shiftWaiters)
+        XCTAssertEqual(DrafterLaneReadout.active(inFlight: shift11, snapshot: shiftSnap, now: 1.1, maxAge: 1)?.label, "Block Drafter")
+
+        // Stale snapshot or missing IDs cannot prove waiters -> stays nil (never guesses).
+        XCTAssertNil(DrafterLaneReadout.active(inFlight: peak16, snapshot: peakSnap, now: 3.0, maxAge: 1))
+        let noIDsSnap = try makeInkSnapshot(inFlight: peak16, active: nil, pending: nil)
+        XCTAssertNil(DrafterLaneReadout.active(inFlight: peak16, snapshot: noIDsSnap, now: 1.1, maxAge: 1))
+
+        // Unknown active row stays nil; mixed active rows show Batching; all waiting stays nil.
+        var unknownActive = peak16
+        unknownActive[7].executedSpeculationMode = nil
+        let unknownSnap = try makeInkSnapshot(inFlight: unknownActive, active: activeIDs, pending: waiterIDs)
+        XCTAssertNil(DrafterLaneReadout.active(inFlight: unknownActive, snapshot: unknownSnap, now: 1.1, maxAge: 1))
+
+        var mixedActive = peak16
+        mixedActive[7].executedSpeculationMode = "off"
+        let mixedSnap = try makeInkSnapshot(inFlight: mixedActive, active: activeIDs, pending: waiterIDs)
+        XCTAssertEqual(DrafterLaneReadout.active(inFlight: mixedActive, snapshot: mixedSnap, now: 1.1, maxAge: 1), .batching)
+
+        let allWaiting = (activeIDs + waiterIDs).map { flight($0) }
+        let waitingSnap = try makeInkSnapshot(inFlight: allWaiting, active: [], pending: activeIDs + waiterIDs)
+        XCTAssertNil(DrafterLaneReadout.active(inFlight: allWaiting, snapshot: waitingSnap, now: 1.1, maxAge: 1))
+    }
+
     func testCompletedTurnObservedDepthInklingHonestyAndLegacyFallback() {
         L10n.activate(.english)
         // Qwen4 V3 sole observed depth_1 beats ceiling depth 2; mixed or incomplete stays plain MTP.

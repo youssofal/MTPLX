@@ -421,3 +421,118 @@ def test_inkling_openai_dispatch_and_stream_isolation(monkeypatch) -> None:
     g1.close()
     g2.close()
 
+
+def test_inkling_service_snapshot_16_queue_and_cancelled_waiter_cpu() -> None:
+    import mlx.core as mx
+    from mtplx.models.inkling import batch_generation as bg
+    from mtplx.sampling import SamplerConfig
+    from mtplx.server import openai as srv
+
+    prev_device = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        rt = _make_cpu_inkling_fixture()
+        reg = InFlightRegistry()
+        all_ids = [f"ink16-{i}" for i in range(16)]
+        cancel_events = {rid: threading.Event() for rid in all_ids}
+        for rid in all_ids:
+            reg.register(InFlightHandle(request_id=rid, cancel_event=cancel_events[rid], started_s=time.time()))
+
+        state = SimpleNamespace(
+            runtime=rt,
+            allow_swap=True,
+            dashboard=SimpleNamespace(in_flight=reg),
+            args=SimpleNamespace(
+                scheduler_mode="ar_batch",
+                batching_preset="throughput",
+                max_active_requests=8,
+                decode_batch_max=8,
+                batch_wait_ms=20.0,
+                prefill_chunk_tokens=2048,
+                generation_mode="mtp",
+                experimental_mtp_cohorts=False,
+            ),
+        )
+        service = bg.InklingMTPBatchService(
+            state, decode_batch_max=8, batch_wait_s=0.0, depth=2, auto_schedule=False,
+        )
+        state.inkling_mtp_batch_service = service
+
+        mid_capture: dict[str, object] = {}
+
+        def on_tokens(_toks: list[int]) -> None:
+            if mid_capture:
+                return
+            snap = service.snapshot()
+            if snap["active"] != 8 or snap["pending"] != 8:
+                return
+            reg_by_id = {r["request_id"]: r for r in reg.snapshot()}
+            if not all(reg_by_id[rid].get("executed_speculation_mode") == "block-drafter" for rid in snap["active_request_ids"]):
+                return
+            mid_capture["snap"] = snap
+            mid_capture["sched"] = srv._mtplx_scheduler_state(state)
+            mid_capture["reg_before"] = reg_by_id
+            # Cancel and deregister one queued waiter while all 8 slots stay full.
+            victim = snap["pending_request_ids"][-1]
+            cancel_events[victim].set()
+            reg.deregister(victim)
+            mid_capture["victim"] = victim
+            mid_capture["snap_after_cancel"] = service.snapshot()
+            mid_capture["reg_after_cancel"] = {r["request_id"] for r in reg.snapshot()}
+
+        futures = {
+            rid: service.submit(
+                bg.InklingBatchRequest(
+                    request_id=rid,
+                    prompt_ids=(2 + (i % 5), 4 + (i % 5), 6 + (i % 5)),
+                    max_tokens=6,
+                    sampler=SamplerConfig(temperature=0.0),
+                    stop_token_ids=frozenset(),
+                    token_callback=on_tokens,
+                    speculation_callback=srv._in_flight_speculation_callback(state, rid),
+                    cancel_event=cancel_events[rid],
+                )
+            )
+            for i, rid in enumerate(all_ids)
+        }
+
+        pre = service.snapshot()
+        assert pre["backend"] == "inkling2_loop"
+        assert pre["active"] == 0 and pre["active_request_ids"] == []
+        assert pre["pending"] == 16 and pre["pending_request_ids"] == all_ids
+
+        while service.pump_once(wait=False):
+            continue
+
+        assert "snap" in mid_capture
+        mid = mid_capture["snap"]
+        assert mid["backend"] == "inkling2_loop"
+        active_set, pending_set = set(mid["active_request_ids"]), set(mid["pending_request_ids"])
+        assert len(active_set) == 8 and len(pending_set) == 8
+        assert active_set.isdisjoint(pending_set) and (active_set | pending_set) == set(all_ids)
+        assert mid_capture["sched"]["mtp_batch"]["active_request_ids"] == mid["active_request_ids"]
+        assert mid_capture["sched"]["mtp_batch"]["pending_request_ids"] == mid["pending_request_ids"]
+        reg_before = mid_capture["reg_before"]
+        assert all(reg_before[rid].get("executed_speculation_mode") == "block-drafter" for rid in active_set)
+        assert all("executed_speculation_mode" not in reg_before[rid] for rid in pending_set)
+
+        victim = mid_capture["victim"]
+        after = mid_capture["snap_after_cancel"]
+        assert after["active"] == 8 and after["pending"] == 7
+        assert len(after["pending_request_ids"]) == 7 and victim not in after["pending_request_ids"]
+        assert (set(after["active_request_ids"]) | set(after["pending_request_ids"])) == mid_capture["reg_after_cancel"]
+
+        for rid, fut in futures.items():
+            if rid == victim:
+                assert fut.exception(timeout=5.0) is not None
+            else:
+                assert fut.result(timeout=5.0)["completion_tokens"] == 6
+
+        post = service.snapshot()
+        assert post["active"] == 0 and post["active_request_ids"] == []
+        assert post["pending"] == 0 and post["pending_request_ids"] == []
+    finally:
+        mx.set_default_device(prev_device)
+    assert mx.default_device() == prev_device
+
+

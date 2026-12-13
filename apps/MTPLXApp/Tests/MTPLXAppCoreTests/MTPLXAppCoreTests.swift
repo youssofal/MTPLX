@@ -7566,6 +7566,108 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertNil(frame.waitingRequestCount(now: 1.1, maxAge: 1))
     }
 
+    func testInklingBatchPartitionWaitingCountAndNeutralSubtitle() throws {
+        L10n.activate(.english)
+        var frame = try JSONDecoder().decode(DashboardSnapshot.self, from: Data(Self.snapshotJSON.utf8))
+        let ids16 = (0..<16).map { "ink-\($0)" }
+        let active8 = Array(ids16.prefix(8))
+        let pending8 = Array(ids16.suffix(8))
+        frame.modelId = "mtplx-inkling-2-mini-optimized-quality"
+
+        func setInFlight(_ ids: [String]) {
+            frame.inFlight = ids.map {
+                InFlightRequest(requestId: $0, startedS: 0, ageS: 1, promptPreview: "",
+                                lastProgress: DynamicObject(), cancelled: false)
+            }
+            frame.activeRequests = ids.count
+        }
+        func makeScheduler(
+            total: Int,
+            active: Int,
+            pending: Int,
+            activeIDs: [String]?,
+            pendingIDs: [String]?,
+            backend: JSONValue? = .string("inkling2_loop")
+        ) -> DynamicObject {
+            var batch: [String: JSONValue] = [
+                "active": .number(Double(active)),
+                "pending": .number(Double(pending)),
+            ]
+            if let backend { batch["backend"] = backend }
+            if let activeIDs { batch["active_request_ids"] = .array(activeIDs.map { .string($0) }) }
+            if let pendingIDs { batch["pending_request_ids"] = .array(pendingIDs.map { .string($0) }) }
+            return DynamicObject(values: [
+                "active_requests": .number(Double(total)),
+                "mtp_batch": .object(batch),
+            ])
+        }
+        func subtitle(now: TimeInterval = 1.1) -> String {
+            MTPLXBackendStore.inFlightSubtitle(
+                inFlight: frame.inFlight, snapshot: frame,
+                daemonState: .running, connectionState: .open,
+                now: now, maxAge: 1
+            )
+        }
+
+        // Observed 8 active + 8 waiting, 8 + 3 shift, 8 + 0 waiters, 8 + 7 after waiter cancel, 0 + 16 pre-pump.
+        setInFlight(ids16)
+        frame.scheduler = makeScheduler(total: 16, active: 8, pending: 8, activeIDs: active8, pendingIDs: pending8)
+        let part16 = try XCTUnwrap(frame.liveRequestPartition(now: 1.1, maxAge: 1))
+        XCTAssertEqual(part16.activeRequestIDs, Set(active8))
+        XCTAssertEqual(part16.waitingRequestIDs, Set(pending8))
+        XCTAssertEqual(frame.waitingRequestCount(now: 1.1, maxAge: 1), 8)
+        XCTAssertEqual(subtitle(), "8 active · 8 waiting")
+        XCTAssertNil(frame.liveRequestPartition(now: 3, maxAge: 1))
+        XCTAssertEqual(subtitle(now: 3), "16 requests")
+
+        // Counts alone without IDs or mismatched cancelled waiter stay neutral ("16 requests" / "15 requests"), never "active".
+        frame.scheduler = makeScheduler(total: 16, active: 8, pending: 8, activeIDs: nil, pendingIDs: nil)
+        XCTAssertNil(frame.waitingRequestCount(now: 1.1, maxAge: 1))
+        XCTAssertEqual(subtitle(), "16 requests")
+
+        let ids15 = Array(ids16.dropLast())
+        let pending7 = Array(pending8.dropLast())
+        setInFlight(ids15)
+        frame.scheduler = makeScheduler(total: 15, active: 8, pending: 8, activeIDs: active8, pendingIDs: pending8)
+        XCTAssertNil(frame.waitingRequestCount(now: 1.1, maxAge: 1))
+        XCTAssertEqual(subtitle(), "15 requests")
+        frame.scheduler = makeScheduler(total: 15, active: 8, pending: 7, activeIDs: active8, pendingIDs: pending7)
+        XCTAssertEqual(frame.waitingRequestCount(now: 1.1, maxAge: 1), 7)
+        XCTAssertEqual(subtitle(), "8 active · 7 waiting")
+
+        let ids11 = Array(ids16.prefix(11))
+        setInFlight(ids11)
+        frame.scheduler = makeScheduler(total: 11, active: 8, pending: 3, activeIDs: active8, pendingIDs: Array(ids11.suffix(3)))
+        XCTAssertEqual(subtitle(), "8 active · 3 waiting")
+
+        setInFlight(pending8)
+        frame.scheduler = makeScheduler(total: 8, active: 8, pending: 0, activeIDs: pending8, pendingIDs: [])
+        XCTAssertNil(frame.waitingRequestCount(now: 1.1, maxAge: 1))
+        XCTAssertEqual(subtitle(), "8 active")
+
+        setInFlight(ids16)
+        frame.scheduler = makeScheduler(total: 16, active: 0, pending: 16, activeIDs: [], pendingIDs: ids16)
+        XCTAssertEqual(frame.waitingRequestCount(now: 1.1, maxAge: 1), 16)
+        XCTAssertEqual(subtitle(), "0 active · 16 waiting")
+
+        // Overlapping IDs or non-Inkling models never match mtp_batch; lone non-batch Inkling stays "1 active".
+        frame.scheduler = makeScheduler(total: 16, active: 8, pending: 8, activeIDs: active8, pendingIDs: ["ink-0"] + Array(pending8.dropFirst()))
+        XCTAssertNil(frame.liveRequestPartition(now: 1.1, maxAge: 1))
+        XCTAssertEqual(subtitle(), "16 requests")
+
+        frame.modelId = "mtplx-qwen3.6-35b-a3b-speed"
+        frame.scheduler = makeScheduler(total: 16, active: 8, pending: 8, activeIDs: active8, pendingIDs: pending8, backend: nil)
+        XCTAssertNil(frame.liveRequestPartition(now: 1.1, maxAge: 1))
+        frame.modelId = "mtplx-qwen4-35b-a3b-b4-plus-dn8"
+        frame.scheduler = makeScheduler(total: 16, active: 8, pending: 8, activeIDs: active8, pendingIDs: pending8)
+        XCTAssertNil(frame.liveRequestPartition(now: 1.1, maxAge: 1))
+
+        frame.modelId = "mtplx-inkling-2-mini-optimized-quality"
+        setInFlight(["solo-1"])
+        frame.scheduler = makeScheduler(total: 1, active: 0, pending: 0, activeIDs: [], pendingIDs: [])
+        XCTAssertEqual(subtitle(), "1 active")
+    }
+
     func testSSEDecoderHandlesFlatPrefillEvents() throws {
         let client = MetricsStreamClient(
             apiClient: MTPLXAPIClient(baseURL: URL(string: "http://127.0.0.1:8000")!)
