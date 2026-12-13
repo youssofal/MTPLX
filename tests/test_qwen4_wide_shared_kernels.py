@@ -408,22 +408,30 @@ def test_gpu_qsa_pooled_row_batched_yarn_bit_exact(dtype) -> None:
 
 
 @pytest.mark.parametrize("hv,hk", [(32, 16), (48, 16)])
-@pytest.mark.parametrize("batch", [1, 2, 4, 8, 16, 64])
-@pytest.mark.parametrize("rows", [1, 2, 4, 8, 16])
+@pytest.mark.parametrize("batch", [1, 2, 4, 8, 16, 17, 64])
+@pytest.mark.parametrize("rows", [1, 2, 4, 5, 8, 16])
 @pytest.mark.parametrize("threads", [512, 256])
 def test_gdn_rows_batched_live_bounds_m1_to_m5(
     hv: int, hk: int, batch: int, rows: int, threads: int
 ) -> None:
     assert threads <= M1_MAX_THREADS_PER_THREADGROUP
     assert gdn_rows_fused.threadgroup_memory_bytes(rows, 128) <= 32 * 1024
-    expected = not (batch == 1 and rows == 1)
+    expected = (2 <= rows <= 16) if batch == 1 else (2 <= batch <= 16 and 1 <= rows <= 4)
     assert gdn_rows_fused.batch_bounds_supported(batch, rows, hv, hk, 128, threads=threads) is expected
 
 
 def test_gdn_rows_batched_live_bounds_rejects_invalid() -> None:
+    assert gdn_rows_fused.MIN_ROWS == 2
+    assert gdn_rows_fused.MAX_ROWS == 16
+    assert gdn_rows_fused.MIN_BATCHED_ROWS == 1
+    assert gdn_rows_fused.MAX_BATCHED_ROWS == 4
+    assert gdn_rows_fused.MAX_BATCH == 16
     assert not gdn_rows_fused.batch_bounds_supported(0, 4, 32, 16, 128)
+    assert not gdn_rows_fused.batch_bounds_supported(17, 4, 32, 16, 128)
     assert not gdn_rows_fused.batch_bounds_supported(65, 4, 32, 16, 128)
     assert not gdn_rows_fused.batch_bounds_supported(4, 0, 32, 16, 128)
+    assert not gdn_rows_fused.batch_bounds_supported(4, 5, 32, 16, 128)
+    assert not gdn_rows_fused.batch_bounds_supported(4, 9, 32, 16, 128)
     assert not gdn_rows_fused.batch_bounds_supported(4, 17, 32, 16, 128)
     assert not gdn_rows_fused.batch_bounds_supported(4, 4, 32, 16, 64)
     assert not gdn_rows_fused.batch_bounds_supported(4, 4, 32, 16, 128, threads=1024)
@@ -495,7 +503,8 @@ def _make_reuse_ir(batch: int, hv: int, kernel_name: str, out_slot: int) -> Prog
 
 @pytest.mark.parametrize("batch,hv", [(1, 48), (4, 32), (8, 32), (16, 48)])
 def test_gdn_rows_slot20_abi_and_reuse_recurrent_state_batched(batch: int, hv: int) -> None:
-    # Both _SOURCE and inline-SiLU _SOURCE_STOCK_CONV keep 12 inputs + 6 strides -> slot 20.
+    # Solo _SOURCE stays B==1 only; batched indexing lives only in _SOURCE_STOCK_CONV.
+    # Both keep 12 inputs + 6 strides -> dstate_out at slot 20.
     for src in (gdn_rows_fused._SOURCE, gdn_rows_fused._SOURCE_STOCK_CONV):
         for ident in (
             "xnew_strides", "zrow_strides", "arow_strides",
@@ -504,7 +513,11 @@ def test_gdn_rows_slot20_abi_and_reuse_recurrent_state_batched(batch: int, hv: i
             assert ident in src
         assert "_shape" not in src
         assert "_ndim" not in src
-        assert "bhv / (uint)HV" in src and "bhv % (uint)HV" in src
+    assert "bhv / (uint)HV" not in gdn_rows_fused._SOURCE
+    assert "bhv / (uint)HV" in gdn_rows_fused._SOURCE_STOCK_CONV
+    assert "bhv % (uint)HV" in gdn_rows_fused._SOURCE_STOCK_CONV
+    assert not hasattr(gdn_rows_fused, "_sigmoid_op")
+    assert "struct Sigmoid" not in Path(gdn_rows_fused.__file__).read_text(encoding="utf-8")
 
     # Inline-SiLU stock-conv (12 inputs -> dstate_out at slot 20) engages reuse.
     ir20 = _make_reuse_ir(
@@ -536,7 +549,6 @@ def test_gdn_rows_forward_cpu_prefill_and_state_dtype_guards(monkeypatch) -> Non
         dummy = SimpleNamespace(
             _mtplx_gdn_rows=frozenset({gdn_rows_fused.COMPILED, gdn_rows_fused.EAGER_VERIFY}),
             _mtplx_gdn_rows_batched=frozenset({gdn_rows_fused.COMPILED, gdn_rows_fused.EAGER_VERIFY}),
-            _mtplx_gdn_rows_batched_max_s=16,
             num_v_heads=32, num_k_heads=16, head_v_dim=128, head_k_dim=128, conv_dim=8192,
             training=False,
             conv1d=SimpleNamespace(weight=mx.zeros((8192, 4, 1), dtype=mx.bfloat16), bias=None),
@@ -556,6 +568,11 @@ def test_gdn_rows_forward_cpu_prefill_and_state_dtype_guards(monkeypatch) -> Non
             assert gdn_rows_fused.forward(dummy, x, qkv, z, a, b, None, None) is None
         with launch_cuts.traced_body():
             assert gdn_rows_fused.forward(dummy, x[:1, :1, :], qkv[:1, :1, :], z[:1, :1, :], a[:1, :1, :], b[:1, :1, :], None, None) is None
+            # Batched calls outside live B=2..16, S=1..4 decline cleanly.
+            x_s5 = mx.zeros((4, 5, 2048), dtype=mx.bfloat16)
+            assert gdn_rows_fused.forward(dummy, x_s5, mx.zeros((4, 5, 8192), dtype=mx.bfloat16), mx.zeros((4, 5, 4096), dtype=mx.bfloat16), mx.zeros((4, 5, 32), dtype=mx.bfloat16), mx.zeros((4, 5, 32), dtype=mx.bfloat16), None, None) is None
+            x_b17 = mx.zeros((17, 4, 2048), dtype=mx.bfloat16)
+            assert gdn_rows_fused.forward(dummy, x_b17, mx.zeros((17, 4, 8192), dtype=mx.bfloat16), mx.zeros((17, 4, 4096), dtype=mx.bfloat16), mx.zeros((17, 4, 32), dtype=mx.bfloat16), mx.zeros((17, 4, 32), dtype=mx.bfloat16), None, None) is None
 
         # Non-float32 delta state must decline cleanly and record a decline.
         monkeypatch.setattr(launch_cuts, "serves", lambda _cut: True)
@@ -566,15 +583,175 @@ def test_gdn_rows_forward_cpu_prefill_and_state_dtype_guards(monkeypatch) -> Non
         with launch_cuts.traced_body():
             assert gdn_rows_fused.forward(dummy, x, qkv, z, a, b, None, cache_bad_state) is None
         assert launch_cuts.report()[gdn_rows_fused.CUT]["declined"].get("the delta state is not float32", 0) >= 1
+
+        # Direct rows_step enforces stock_conv=True and live B=2..16, S=1..4 for B > 1.
+        conv_w = mx.zeros((8192, 4), dtype=mx.bfloat16)
+        a_log = mx.zeros((32,), dtype=mx.float32)
+        dt_bias = mx.zeros((32,), dtype=mx.bfloat16)
+        norm_w = mx.ones((128,), dtype=mx.bfloat16)
+        with pytest.raises(ValueError, match="stock_conv=True"):
+            gdn_rows_fused.rows_step(
+                qkv, z, a, b,
+                mx.zeros((4, 3, 8192), dtype=mx.bfloat16), conv_w, a_log, dt_bias,
+                mx.zeros((4, 32, 128, 128), dtype=mx.float32), norm_w,
+                eps=1e-6, context=gdn_rows_fused.COMPILED, threads=512, stock_conv=False,
+            )
+        for bad_b, bad_s in ((4, 5), (17, 4)):
+            with pytest.raises(ValueError, match="unsupported batched gdn_rows shape"):
+                gdn_rows_fused.rows_step(
+                    mx.zeros((bad_b, bad_s, 8192), dtype=mx.bfloat16),
+                    mx.zeros((bad_b, bad_s, 4096), dtype=mx.bfloat16),
+                    mx.zeros((bad_b, bad_s, 32), dtype=mx.bfloat16),
+                    mx.zeros((bad_b, bad_s, 32), dtype=mx.bfloat16),
+                    mx.zeros((bad_b, 3, 8192), dtype=mx.bfloat16), conv_w, a_log, dt_bias,
+                    mx.zeros((bad_b, 32, 128, 128), dtype=mx.float32), norm_w,
+                    eps=1e-6, context=gdn_rows_fused.COMPILED, threads=512, stock_conv=True,
+                )
     finally:
+        launch_cuts.reset_for_tests()
+
+
+def test_gdn_rows_batched_probe_failure_and_exception_preserve_solo(monkeypatch) -> None:
+    """A batched probe exception or mismatch must never disable the solo cut."""
+
+    from mtplx.kernels import gdn_conv_norm
+
+    for mode in ("raise", "mismatch"):
+        monkeypatch.setenv(launch_cuts.ENV, f"a,+{gdn_rows_fused.CUT}")
+        launch_cuts.reset_for_tests()
+        gdn_rows_fused.reset_for_tests()
+        try:
+            monkeypatch.setattr(launch_cuts, "on_gpu", lambda: True)
+            monkeypatch.setattr(gdn_rows_fused, "_library_ops", lambda: ("", None))
+            monkeypatch.setattr(gdn_conv_norm, "gdn_probe_dtypes", lambda _dt=None: (mx.bfloat16,))
+            monkeypatch.setattr(gdn_conv_norm, "device_supports_gdn_conv_norm_rows", lambda _dt: True)
+            monkeypatch.setattr(gdn_rows_fused, "_build_tables", lambda _dt: None)
+            monkeypatch.setattr(gdn_rows_fused, "_serving_threads_for", lambda _dt=None: 512)
+            monkeypatch.setattr(gdn_rows_fused, "_PROBE_GEOMETRIES", ())
+            if mode == "raise":
+                monkeypatch.setattr(
+                    gdn_rows_fused, "_probe_batched",
+                    lambda _dtypes: (_ for _ in ()).throw(RuntimeError("batched boom")),
+                )
+            else:
+                monkeypatch.setattr(gdn_rows_fused, "_probe_batched", lambda _dtypes: "output differs")
+
+            assert launch_cuts.serves(gdn_rows_fused.CUT) is True
+            state = gdn_rows_fused.engagement()
+            assert state["batched_proved"] is False
+            assert state["batched_reason"] is not None
+            assert ("batched boom" if mode == "raise" else "output differs") in state["batched_reason"]
+            assert gdn_rows_fused._PROBING[0] is False
+            declined = launch_cuts.report()[gdn_rows_fused.CUT]["declined"]
+            assert any(k.startswith("batched_probe:") for k in declined), declined
+        finally:
+            gdn_rows_fused.reset_for_tests()
+            launch_cuts.reset_for_tests()
+
+
+def test_gdn_rows_install_skips_s9_and_isolates_batched_contexts(monkeypatch) -> None:
+    """install() probes live B=2..16, S=1..4 only, never S=9 batched, with per-context isolation."""
+
+    def _make_stub_layer() -> SimpleNamespace:
+        return SimpleNamespace(
+            conv1d=SimpleNamespace(weight=mx.zeros((1, 4, 1), dtype=mx.bfloat16)),
+            A_log=mx.zeros((1,), dtype=mx.float32),
+            dt_bias=mx.zeros((1,), dtype=mx.bfloat16),
+        )
+
+    for scenario in ("all_ok", "eager_batched_fails", "batched_unproved"):
+        launch_cuts.reset_for_tests()
+        gdn_rows_fused.reset_for_tests()
+        try:
+            layers = [_make_stub_layer(), _make_stub_layer()]
+            layer_ids = {id(layer): idx for idx, layer in enumerate(layers)}
+            probed: list[tuple[int, int, int, str]] = []
+            gdn_rows_fused._STATE["batched_proved"] = scenario != "batched_unproved"
+            gdn_rows_fused._STATE["batched_reason"] = None if scenario != "batched_unproved" else "probe failed"
+            monkeypatch.setattr(gdn_rows_fused, "_gdn_modules", lambda _m: layers)
+            monkeypatch.setattr(launch_cuts, "serves", lambda _cut: True)
+            monkeypatch.setattr(gdn_rows_fused, "_static_reason", lambda _mod: None)
+            monkeypatch.setattr(gdn_rows_fused, "_build_tables", lambda _dt: None)
+            monkeypatch.setattr(gdn_rows_fused, "decay_check", lambda _a, _b: None)
+
+            def _fake_layer_case(mod, rows, context, _seed, *, batch=1):
+                idx = layer_ids[id(mod)]
+                probed.append((idx, batch, rows, context))
+                if scenario == "eager_batched_fails" and batch > 1 and context == gdn_rows_fused.EAGER_VERIFY:
+                    return "output differs"
+                return None
+
+            monkeypatch.setattr(gdn_rows_fused, "_layer_case", _fake_layer_case)
+            rep = gdn_rows_fused.install(SimpleNamespace())
+
+            # Batched never probes S > 4 (no wasted S=9 probe) and never creates shared max_s attr.
+            batched_probes = [p for p in probed if p[1] > 1]
+            assert all(r <= gdn_rows_fused.MAX_BATCHED_ROWS for _, _, r, _ in batched_probes), batched_probes
+            assert all(not hasattr(layer, "_mtplx_gdn_rows_batched_max_s") for layer in layers)
+            assert rep["bound"] == 2
+            assert all(layer._mtplx_gdn_rows == frozenset(gdn_rows_fused.CONTEXTS) for layer in layers)
+
+            if scenario == "all_ok":
+                assert rep["batched_bound"] == 2
+                assert all(layer._mtplx_gdn_rows_batched == frozenset(gdn_rows_fused.CONTEXTS) for layer in layers)
+                assert {(b, r) for idx, b, r, _ in batched_probes if idx == 0} == {(4, 4), (2, 1)}
+                assert {(b, r) for idx, b, r, _ in batched_probes if idx == 1} == {(4, 4)}
+            elif scenario == "eager_batched_fails":
+                assert rep["batched_bound"] == 2
+                assert all(layer._mtplx_gdn_rows_batched == frozenset({gdn_rows_fused.COMPILED}) for layer in layers)
+                # Layer 1 skips EAGER_VERIFY batched once layer 0 failed it.
+                assert not any(idx == 1 and ctx == gdn_rows_fused.EAGER_VERIFY for idx, _, _, ctx in batched_probes)
+            else:
+                assert rep["batched_bound"] == 0
+                assert batched_probes == []
+                assert all(layer._mtplx_gdn_rows_batched is None for layer in layers)
+        finally:
+            gdn_rows_fused.reset_for_tests()
+            launch_cuts.reset_for_tests()
+
+
+def test_gdn_rows_inline_silu_fallback_declines_and_keeps_slot21(monkeypatch) -> None:
+    """When silu_check fails or raises, inline SiLU fails closed to silu_table (slot 21)."""
+
+    launch_cuts.reset_for_tests()
+    gdn_rows_fused.reset_for_tests()
+    try:
+        monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
+        monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+        monkeypatch.setattr(
+            gdn_rows_fused, "silu_check",
+            lambda _dt, _ctx=gdn_rows_fused.COMPILED: (_ for _ in ()).throw(RuntimeError("silu boom")),
+        )
+        assert gdn_rows_fused._probe_inline_silu(mx.bfloat16, gdn_rows_fused.COMPILED) is False
+        declined = launch_cuts.report()[gdn_rows_fused.CUT]["declined"]
+        assert any(k.startswith("inline_silu_fallback:") for k in declined), declined
+
+        captured: list[dict] = []
+        monkeypatch.setattr(
+            mx.fast, "metal_kernel",
+            lambda **kw: captured.append(kw) or kw,
+        )
+        gdn_rows_fused._kernel_stock_conv.cache_clear()
+        try:
+            gdn_rows_fused._kernel_stock_conv(1e-6, 512, 32, 16, 128, inline_silu=True)
+            gdn_rows_fused._kernel_stock_conv(1e-6, 512, 32, 16, 128, inline_silu=False)
+        finally:
+            gdn_rows_fused._kernel_stock_conv.cache_clear()
+        assert len(captured) == 2
+        assert captured[0]["name"].startswith("mtplx_gdn_rows_fused_sc_")
+        assert len(captured[0]["input_names"]) == 12
+        assert "silu_table" not in captured[0]["input_names"]
+        assert captured[1]["name"].startswith("mtplx_gdn_rows_fused_sct_")
+        assert len(captured[1]["input_names"]) == 13
+        assert captured[1]["input_names"][-1] == "silu_table"
+    finally:
+        gdn_rows_fused.reset_for_tests()
         launch_cuts.reset_for_tests()
 
 
 def test_offline_metal_compile_batched_gdn_rows_and_stock_conv(tmp_path: Path) -> None:
     ops, why = gdn_rows_fused._library_ops()
     assert ops is not None, why
-    sig_op, sig_why = gdn_rows_fused._sigmoid_op()
-    assert sig_op is not None, sig_why
     mlx_include = str(Path(mx.__file__).resolve().parent / "include")
 
     base_sig = (
@@ -614,7 +791,7 @@ def test_offline_metal_compile_batched_gdn_rows_and_stock_conv(tmp_path: Path) -
         + out_and_strides.format(**{f"b{i}": 13 + i for i in range(12)})
     )
 
-    # 1. _SOURCE_STOCK_CONV with USE_INLINE_SILU=1 (12 inputs -> dstate_out at slot 20).
+    # 1. _SOURCE_STOCK_CONV with independent inline SiLU (USE_INLINE_SILU=1, 12 inputs -> slot 20).
     for t_name, hv, hk, threads, rows in (
         ("bfloat16_t", 32, 16, 512, 1),
         ("bfloat16_t", 32, 16, 512, 4),
@@ -629,7 +806,7 @@ def test_offline_metal_compile_batched_gdn_rows_and_stock_conv(tmp_path: Path) -
             "#include <metal_stdlib>\n"
             '#include "mlx/backend/metal/kernels/utils.h"\n'
             "using namespace metal;\n"
-            + ops + sig_op + gdn_rows_fused._SILU_OP + gdn_rows_fused._DECAY
+            + ops + gdn_rows_fused._SILU_OP + gdn_rows_fused._DECAY
             + "#define USE_INLINE_SILU 1\n"
             + f"using T = {t_name};\nusing StT = float;\n"
             + f"constant constexpr int S = {rows};\n"
@@ -676,19 +853,28 @@ def test_offline_metal_compile_batched_gdn_rows_and_stock_conv(tmp_path: Path) -
             include_dirs=(mlx_include,),
         )
 
-    # 3. Standalone inline SiLU check kernel + _SOURCE batched.
-    for t_name in ("bfloat16_t", "half"):
+    # 3. Standalone independent inline SiLU check kernel (Metal 3.1 bf16/fp16 + pure Metal 3.0 fp16).
+    for t_name, std, use_utils in (
+        ("bfloat16_t", "metal3.1", True),
+        ("half", "metal3.1", True),
+        ("half", "metal3.0", False),
+    ):
+        utils_inc = '#include "mlx/backend/metal/kernels/utils.h"\n' if use_utils else ""
         silu_src = (
             "#include <metal_stdlib>\n"
-            '#include "mlx/backend/metal/kernels/utils.h"\n'
-            "using namespace metal;\n"
-            + sig_op + gdn_rows_fused._SILU_OP
+            + utils_inc
+            + "using namespace metal;\n"
+            + gdn_rows_fused._SILU_OP
             + f"using T = {t_name};\n"
             + "kernel void k_silu(const device T* values [[buffer(0)]], device T* out [[buffer(1)]], "
             + f"uint3 thread_position_in_grid [[thread_position_in_grid]]) {{\n{gdn_rows_fused._SILU_SOURCE}\n}}\n"
         )
         _compile_metal_offline(
-            tmp_path, silu_src, std="metal3.1", label=f"gdn_silu_{t_name}", include_dirs=(mlx_include,)
+            tmp_path,
+            silu_src,
+            std=std,
+            label=f"gdn_silu_{t_name}_{std.replace('.', '_')}",
+            include_dirs=(mlx_include,) if use_utils else (),
         )
 
 
