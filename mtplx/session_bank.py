@@ -6618,9 +6618,9 @@ class SessionBank:
             # As at an insertion: a lease the session still holds pins a
             # cache this turn is not using (#456).
             self._release_stale_session_leases(entry)
-        else:
-            # The session is being served from disk into a fresh cache: any
-            # lease it still holds pins a cache this turn is not using (#456).
+        elif not getattr(self._maintenance, "depth", 0):
+            # Promote foreground SSD hits only. A background clone can be
+            # cancelled before commit and must not evict the owner's retry.
             self._insert_entry(entry, supersede=False)
         self.last_restore_source = "ssd"
         self.last_ssd_restore_s = float(getattr(record, "restore_s", 0.0) or 0.0)

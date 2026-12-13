@@ -433,6 +433,19 @@ def test_ssd_exact_and_near_prefix_restores_record_hits_and_non_zero_nbytes():
     # 2) Durable SSD exact restore after a prior RAM hit + eviction preserves
     # cumulative per-session hits (1 RAM + 1 SSD = 2) on the re-resident entry.
     rt_dur = _FakeRuntime(one_copy=False)
+    # A cancelled background restore must leave the owner's warm retry intact.
+    service = _make_bank(cold_tier=FakeColdTier(cold_record))
+    service.per_session_max_entries = 1
+    warm = service.put(
+        runtime=rt_dur, token_ids=[91] * len(tokens), cache=[DurableKV(offset=15)],
+        logits=mx.zeros((1, 8)), hidden=None, session_id="ssd-sess",
+    )
+    with service.maintenance_reads():
+        restored_bg = service.restore(rt_dur, list(tokens), mode="clone")
+        assert restored_bg is not None and restored_bg.ssd_cache_hit
+    assert warm is not None and len(service) == 1
+    assert service._entries[warm.token_ids] is warm
+
     bank_dur = _make_bank(cold_tier=FakeColdTier(cold_record))
     bank_dur.put(
         runtime=rt_dur,
