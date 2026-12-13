@@ -16,12 +16,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 
 @pytest.fixture(autouse=True)
-def _scoped_cpu_device(monkeypatch: pytest.MonkeyPatch):
+def _scoped_cpu_device(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     prev = mx.default_device()
     mx.set_default_device(mx.cpu)
     try:
         assert mx.default_device() == mx.cpu
-        monkeypatch.delenv("MTPLX_REQUEST_LOG_JSONL", raising=False)
+        monkeypatch.setenv("MTPLX_REQUEST_LOG_JSONL", str(tmp_path / "requests.jsonl"))
         with mx.stream(mx.cpu):
             yield
     finally:
