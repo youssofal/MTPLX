@@ -24038,6 +24038,21 @@ def _dashboard_publish_progress(
         recorder = getattr(state, "flight", None)
         if recorder is not None:
             enriched.update(recorder.live_depth_snapshot(request_id))
+        outcomes = getattr(dashboard, "prefill_outcomes", None)
+        if outcomes is not None:
+            outcome = outcomes.get(request_id)
+            if isinstance(outcome, Mapping):
+                for key in (
+                    "session_cache_hit",
+                    "cached_tokens",
+                    "new_prefill_tokens",
+                    "cache_source",
+                    "cache_miss_reason",
+                    "ssd_cache_hit",
+                    "ssd_cached_tokens",
+                ):
+                    if key in outcome:
+                        enriched.setdefault(key, outcome[key])
         enriched["dashboard_progress_published"] = True
         registry_started_s = time.perf_counter()
         dashboard.in_flight.update_progress(request_id, enriched)

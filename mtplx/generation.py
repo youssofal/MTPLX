@@ -8547,16 +8547,6 @@ def _restore_near_prefix_prompt_state(
             restore_kind = f"{restore_kind_base}_{restore_kind_suffix}"
             if ssd_cache_hit:
                 restore_kind = f"ssd_{restore_kind}"
-            try:
-                diagnostic = getattr(session_bank, "last_prefix_diagnostic", None)
-                if isinstance(diagnostic, dict):
-                    diagnostic["restore_kind"] = restore_kind
-                    diagnostic["cache_source"] = cache_source
-                    diagnostic["ssd_cache_hit"] = bool(ssd_cache_hit)
-                    diagnostic["ssd_cached_tokens"] = int(ssd_cached_tokens)
-                    diagnostic["ssd_restore_s"] = float(ssd_restore_s)
-            except Exception:
-                pass
             suffix = list(prompt_ids[restore_point:])
             if boundary_restore and not suffix:
                 boundary_logits = getattr(entry, "boundary_logits", None)
@@ -8575,6 +8565,26 @@ def _restore_near_prefix_prompt_state(
                         _near_reject("missing_boundary_logits")
                     continue
                 logits = boundary_logits[1][:, None]
+            try:
+                diagnostic = getattr(session_bank, "last_prefix_diagnostic", None)
+                if isinstance(diagnostic, dict):
+                    diagnostic["prompt_len"] = int(len(prompt_ids))
+                    diagnostic["session_id"] = getattr(
+                        entry, "session_id", diagnostic.get("session_id")
+                    )
+                    diagnostic["stored_prefix_len"] = int(
+                        getattr(entry, "prefix_len", 0) or 0
+                    )
+                    diagnostic["nearest_boundary_tokens"] = int(restore_point)
+                    diagnostic["new_prefill_tokens"] = int(len(suffix))
+                    diagnostic["miss_reason"] = None
+                    diagnostic["restore_kind"] = restore_kind
+                    diagnostic["cache_source"] = cache_source
+                    diagnostic["ssd_cache_hit"] = bool(ssd_cache_hit)
+                    diagnostic["ssd_cached_tokens"] = int(ssd_cached_tokens)
+                    diagnostic["ssd_restore_s"] = float(ssd_restore_s)
+            except Exception:
+                pass
             inherited_boundaries = _inherited_gdn_boundaries(
                 entry,
                 restore_point,
