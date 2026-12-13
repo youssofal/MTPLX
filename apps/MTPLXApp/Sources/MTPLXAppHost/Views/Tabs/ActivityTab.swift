@@ -58,7 +58,7 @@ struct ActivityTab: View {
                         // history: the 32-row table used to push both truth
                         // cards a few screens down.
                         speedTruthCard(latest: completedTurn, lane: completedLane)
-                        cacheTruthCard(latest: completedTurn, lane: completedLane, sessionBank: sessionBank)
+                        cacheTruthCard(latest: completedTurn, lane: completedLane)
                         recentRequestsCard(recent: recent)
                         cacheSummaryCard(sessions: sessions, sessionBank: sessionBank)
                         bankCard(sessionBank: sessionBank)
@@ -701,7 +701,7 @@ struct ActivityTab: View {
     }
 
     @ViewBuilder
-    private func cacheTruthCard(latest: MetricsLatest?, lane: DrafterLaneReadout?, sessionBank: SessionBank?) -> some View {
+    private func cacheTruthCard(latest: MetricsLatest?, lane: DrafterLaneReadout?) -> some View {
         Card(tr("Cache"), subtitle: tr("Why the last agent turn was fast or slow.")) {
             if let label = frontierBadgeText(latest) {
                 PillBadge(
@@ -755,14 +755,6 @@ struct ActivityTab: View {
                         ? .mtplxWarning
                         : .secondary
                 )
-                if let diagnostic = sessionBank?.lastPrefixDiagnostic {
-                    truthRow(
-                        tr("Prefix diagnostic"),
-                        prefixDiagnosticText(diagnostic),
-                        systemImage: "scope",
-                        tint: diagnostic.string("miss_reason") == nil ? .secondary : .mtplxWarning
-                    )
-                }
             }
         }
     }
@@ -1141,23 +1133,6 @@ struct ActivityTab: View {
         }
         if latest.uncappedResponseLeaseApplied == true {
             parts.append(tr("uncapped lease"))
-        }
-        return parts.joined(separator: " · ")
-    }
-
-    private func prefixDiagnosticText(_ diagnostic: DynamicObject) -> String {
-        let reason = CacheExplanation.missReason(diagnostic.string("miss_reason"))
-            ?? tr("no miss")
-        var parts = [reason]
-        if let matched = diagnostic.int("common_prefix_tokens")
-            ?? diagnostic.int("matched_prefix_len") {
-            parts.append(tr("matched %@", Format.integer(matched)))
-        }
-        if let boundary = diagnostic.int("nearest_boundary_tokens") {
-            parts.append(tr("boundary %@", Format.integer(boundary)))
-        }
-        if let newPrefill = diagnostic.int("new_prefill_tokens") {
-            parts.append(tr("new %@", Format.integer(newPrefill)))
         }
         return parts.joined(separator: " · ")
     }
