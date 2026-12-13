@@ -974,8 +974,6 @@ def _prefill_slot(
         slot.reply_bank = bank
         slot.prompt_boundary_logits = prompt.logits
         slot.prompt_boundaries = tuple(prompt.gdn_boundaries or ())
-        if not req.commit_prompt_state_to_bank:
-            bank.capture_reply_anchor(slot.prompt_boundaries, req.max_tokens)
     if (
         prompt is not None
         and req.commit_prompt_state_to_bank
@@ -1016,6 +1014,14 @@ def _prefill_slot(
         slot.stream([tok0])
     if slot.should_stop():
         slot.finished = True
+    if (
+        slot.reply_bank is not None
+        and not req.commit_prompt_state_to_bank
+        and not slot.finished
+        and not slot.cancelled
+        and not req.cancel_requested()
+    ):
+        slot.reply_bank.capture_reply_anchor(slot.prompt_boundaries, req.max_tokens)
 
 
 def _resolve_batch_depth(rt: Any, depth: int | None) -> int:

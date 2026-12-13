@@ -575,7 +575,8 @@ class InklingRuntime(MTPLXRuntime):
                 try:
                     from .dflash2 import fast_verify
 
-                    self.dflash2_warm = fast_verify.warm(self, widths=(4, 8, 12, 16))
+                    warm_widths = (4, 8, 12, 16) if self.dflash2.budget.nax else (4, 8)
+                    self.dflash2_warm = fast_verify.warm(self, widths=warm_widths)
                     verify_ms = self.dflash2_warm.get("verify_ms") or {}
                     if verify_ms:
                         self.dflash2.budget.calibrate_from_buckets(verify_ms)
