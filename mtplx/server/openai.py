@@ -22002,7 +22002,7 @@ def _request_generation_mode_for_generation(
     *,
     allow_client_controls: bool = True,
 ) -> str:
-    default = _normalize_generation_mode(getattr(state.args, "generation_mode", "mtp"))
+    default = _effective_generation_mode(state)
     mode = _normalize_generation_mode(
         _request_generation_mode_value(request) if allow_client_controls else None,
         default=default,
@@ -22012,7 +22012,7 @@ def _request_generation_mode_for_generation(
             status_code=400,
             detail="generation_mode 'mtp' requires a runtime loaded with MTP",
         )
-    return mode
+    return _effective_generation_mode(state, mode)
 
 
 def _request_depth_value(request: BaseModel) -> Any:
@@ -35489,11 +35489,25 @@ class _Qwen4BatchedExecutionDriver:
         except Exception:
             pass
 
-    def _has_mtp(self) -> bool:
-        return (
+    def _has_mtp(self, slot: Any = None) -> bool:
+        if not (
             _qwen4_batch_mtp_enabled()
             and getattr(self.lm, "mtp", None) is not None
             and callable(getattr(self.model, "make_mtp_cache", None))
+        ):
+            return False
+        if slot is not None:
+            gen_kw = slot.metadata.get("generation_kwargs") or {}
+            return _effective_generation_mode(self.state, gen_kw.get("generation_mode")) != "ar"
+        if _effective_generation_mode(self.state) != "ar":
+            return True
+        return any(
+            _effective_generation_mode(
+                self.state,
+                (live_slot.metadata.get("generation_kwargs") or {}).get("generation_mode"),
+            )
+            != "ar"
+            for live_slot in self._live_slots.values()
         )
 
     def _resolve_mtp_window_tokens(self, prompt_len: int) -> int:
@@ -35589,10 +35603,11 @@ class _Qwen4BatchedExecutionDriver:
     def _session_bank_identity(self, slot: Any) -> dict[str, Any]:
         gen_kw = slot.metadata.get("generation_kwargs") or {}
         session_id = slot.metadata.get("session_id") or gen_kw.get("session_id")
+        has_mtp = self._has_mtp(slot)
         try:
-            mtp_policy = _bank_history_policy(self.state) if self._has_mtp() else "cycle"
+            mtp_policy = _bank_history_policy(self.state) if has_mtp else "cycle"
         except Exception:
-            mtp_policy = "committed" if self._has_mtp() else "cycle"
+            mtp_policy = "committed" if has_mtp else "cycle"
         return {
             "session_id": session_id,
             "hidden_variant": "post_norm",
@@ -35758,6 +35773,7 @@ class _Qwen4BatchedExecutionDriver:
         logits: Any | None,
         hidden: Any | None,
         position_base: int | None = None,
+        boundary_logits: tuple[int, Any] | None = None,
     ) -> Any | None:
         if bank is None or cache is None or not token_ids:
             return None
@@ -35771,7 +35787,8 @@ class _Qwen4BatchedExecutionDriver:
             verified_mtp = (
                 mtp_cache
                 if (
-                    mtp_cache is not None
+                    identity.get("mtp_history_policy") != "cycle"
+                    and mtp_cache is not None
                     and self._mtp_cache_aligned_with_trunk(
                         cache,
                         mtp_cache,
@@ -35782,6 +35799,12 @@ class _Qwen4BatchedExecutionDriver:
                 else None
             )
             mtp_snap = snapshot_cache(verified_mtp) if verified_mtp is not None else None
+            extra_put = (
+                {"boundary_logits": boundary_logits}
+                if boundary_logits is not None
+                and _callable_accepts_keyword(bank.put, "boundary_logits")
+                else {}
+            )
             entry = bank.put(
                 runtime=runtime,
                 token_ids=toks,
@@ -35798,6 +35821,7 @@ class _Qwen4BatchedExecutionDriver:
                 mtp_history_snapshot=mtp_snap,
                 snapshot_epoch=len(toks),
                 mtp_snapshot_epoch=len(toks) if mtp_snap is not None else None,
+                **extra_put,
             )
             if entry is not None:
                 self.session_bank_commits += 1
@@ -36043,6 +36067,13 @@ class _Qwen4BatchedExecutionDriver:
         # Lazy gathers alone keep the complete source batch alive.
         self._materialize_cache_leaves(detached + (self._active_cache or []), self._active_mtp_cache)
 
+    def _cohort_has_mtp(self, ids: Sequence[int]) -> bool:
+        return bool(ids) and self._has_mtp() and all(
+            sid in self._slot_single_mtp_caches
+            and self._has_mtp(self._live_slots.get(sid))
+            for sid in ids
+        )
+
     def _sync_active_cohort(self, req_ids: tuple[int, ...]) -> None:
         from mtplx.models.qwen4_exp import (
             append_qwen4_slot_caches,
@@ -36051,12 +36082,7 @@ class _Qwen4BatchedExecutionDriver:
         )
 
         if self._active_cache is not None and self._active_slot_ids == req_ids:
-            if (
-                self._active_mtp_cache is None
-                and self._has_mtp()
-                and req_ids
-                and all(sid in self._slot_single_mtp_caches for sid in req_ids)
-            ):
+            if self._active_mtp_cache is None and self._cohort_has_mtp(req_ids):
                 mtp_caches = [self._slot_single_mtp_caches.pop(sid) for sid in req_ids]
                 self._active_mtp_cache = merge_qwen4_caches(mtp_caches, **self._cohort_limits(req_ids))
             return
@@ -36072,12 +36098,7 @@ class _Qwen4BatchedExecutionDriver:
             # Fast shrink: every requested slot is already in the active batch.
             if req_set.issubset(old_set):
                 self._retain_cohort(req_ids, park=True)
-                if (
-                    self._active_mtp_cache is None
-                    and self._has_mtp()
-                    and req_ids
-                    and all(sid in self._slot_single_mtp_caches for sid in req_ids)
-                ):
+                if self._active_mtp_cache is None and self._cohort_has_mtp(req_ids):
                     mtp_caches = [self._slot_single_mtp_caches.pop(sid) for sid in req_ids]
                     self._active_mtp_cache = merge_qwen4_caches(mtp_caches, **limits)
                 return
@@ -36096,6 +36117,7 @@ class _Qwen4BatchedExecutionDriver:
                 if self._active_mtp_cache is not None:
                     if all(
                         sid in self._slot_single_mtp_caches
+                        and self._has_mtp(self._live_slots.get(sid))
                         and self._mtp_cache_aligned_with_trunk(
                             new_caches[j],
                             self._slot_single_mtp_caches[sid],
@@ -36146,7 +36168,7 @@ class _Qwen4BatchedExecutionDriver:
                 position_base=self._slot_mtp_position_bases.get(sid),
             ):
                 self._slot_single_mtp_caches.pop(sid, None)
-        if self._has_mtp() and all(sid in self._slot_single_mtp_caches for sid in req_ids):
+        if self._cohort_has_mtp(req_ids):
             mtp_caches = [self._slot_single_mtp_caches.pop(sid) for sid in req_ids]
             self._active_mtp_cache = merge_qwen4_caches(mtp_caches, **limits)
         else:
@@ -36627,6 +36649,8 @@ class _Qwen4BatchedExecutionDriver:
 
         if restored_exact_payload is not None:
             r_logits, r_hidden, r_cache, r_mtp = restored_exact_payload
+            if (slot_state.extra.get("session_bank_identity") or {}).get("mtp_history_policy") == "cycle":
+                slot_state.extra["prompt_boundary_logits"] = r_logits.reshape(1, -1)
             logits_1d = r_logits.reshape(-1)
             return self._emit_prefill_first_token(
                 slot=slot,
@@ -37048,7 +37072,7 @@ class _Qwen4BatchedExecutionDriver:
             widened = getattr(self.lm.model, "_last_widened", None)
             slot_mtp = self._slot_single_mtp_caches.get(sid)
             if slot_mtp is not None:
-                if self._has_mtp() and prev_widened is not None:
+                if self._has_mtp(slot) and prev_widened is not None:
                     tok_emb_1 = self.lm.model.embed_tokens(x)
                     self.lm.mtp.fuse_and_run_history(prev_widened, tok_emb_1, slot_mtp)
                 else:
@@ -37459,7 +37483,7 @@ class _Qwen4BatchedExecutionDriver:
                         for b_idx, st_b in enumerate(slot_states):
                             sid_b = int(st_b.slot_id)
                             w_prev_1 = prev_widened_list[b_idx]
-                            if self._has_mtp() and w_prev_1 is not None:
+                            if self._has_mtp(microbatch.slots[b_idx]) and w_prev_1 is not None:
                                 mtp_1 = extract_qwen4_slot_cache(
                                     self._active_mtp_cache, b_idx
                                 )
@@ -37480,7 +37504,7 @@ class _Qwen4BatchedExecutionDriver:
                         if slot_mtp is None:
                             continue
                         w_prev_1 = prev_widened_list[b_idx]
-                        if self._has_mtp() and w_prev_1 is not None:
+                        if self._has_mtp(microbatch.slots[b_idx]) and w_prev_1 is not None:
                             tok_emb_1 = self.lm.model.embed_tokens(x[b_idx : b_idx + 1])
                             self.lm.mtp.fuse_and_run_history(w_prev_1, tok_emb_1, slot_mtp)
                         else:
@@ -37589,6 +37613,8 @@ class _Qwen4BatchedExecutionDriver:
                     self._retain_cohort(tuple(i for i in self._active_slot_ids if i != sid), park=publish)
             slot_cache = self._slot_single_caches.pop(sid, None)
             slot_mtp_cache = self._slot_single_mtp_caches.pop(sid, None)
+            if identity.get("mtp_history_policy") == "cycle":
+                slot_mtp_cache = None
             if publish and slot_cache is not None:
                 # If the final emitted token has not yet been forwarded through the
                 # trunk (e.g. stopped on MAX_TOKENS after emitting the last sampled
@@ -37656,6 +37682,8 @@ class _Qwen4BatchedExecutionDriver:
                 if commit_ok and bank is not None and committed_tokens:
                     if vision is not None:
                         committed_tokens[:len(vision.keys)] = vision.keys
+                    prompt_len = int(getattr(slot_state, "prompt_len", 0) or 0)
+                    prompt_bl = slot_state.extra.get("prompt_boundary_logits")
                     entry = self._commit_slot_cache_to_bank(
                         bank=bank,
                         identity=identity,
@@ -37665,6 +37693,11 @@ class _Qwen4BatchedExecutionDriver:
                         logits=last_logits,
                         hidden=last_hidden,
                         position_base=self._slot_mtp_position_bases.get(sid),
+                        boundary_logits=(
+                            (prompt_len, prompt_bl)
+                            if prompt_bl is not None and 0 < prompt_len < len(committed_tokens)
+                            else None
+                        ),
                     )
                     if entry is not None and slot_ref is not None:
                         slot_ref.metadata["session_final_state_banked_tokens"] = int(
@@ -40712,6 +40745,40 @@ def _bank_history_policy(state: "ServerState") -> str:
     return bank_history_policy_family()
 
 
+def _effective_generation_mode(state: Any, generation_mode: Any = None) -> str:
+    """Resolve effective ``'ar'`` or ``'mtp'`` lane, forcing ``'ar'`` when speculation is off."""
+    from mtplx.generation import _resolve_speculation_mode
+
+    args = getattr(state, "args", None)
+    raw = getattr(args, "generation_mode", None) or getattr(args, "mode", None) or "mtp"
+    default = str(raw).strip().lower()
+    mode = _normalize_generation_mode(
+        generation_mode, default=default if default in {"mtp", "ar"} else "mtp"
+    )
+    if mode == "ar":
+        return "ar"
+    raw_spec = getattr(args, "speculation", None)
+    if isinstance(raw_spec, str) and raw_spec.strip().lower().replace("_", "-") in {"", "auto"}:
+        raw_spec = None
+    try:
+        if _resolve_speculation_mode(getattr(state, "runtime", None), raw_spec) == "off":
+            return "ar"
+    except ValueError:
+        pass
+    return mode
+
+
+def _lane_bank_history_policy(state: Any, generation_mode: Any = None) -> str:
+    policy = _bank_history_policy(state)
+    if (
+        policy == "committed"
+        and _bank_backend_id(state) != GEMMA4_BACKEND
+        and _effective_generation_mode(state, generation_mode) == "ar"
+    ):
+        return "cycle"
+    return policy
+
+
 def _trunk_kv_policy_fingerprint(
     state: ServerState,
     *,
@@ -41484,6 +41551,7 @@ def _store_retokenized_history_snapshot(
     tool_prompt_mode: str | None = None,
     strip_tool_call_preamble_text: bool = False,
     committed_stream_ids: Sequence[int] | None = None,
+    generation_mode: str | None = None,
 ) -> dict[str, Any]:
     if session_id is None:
         return {"stored": False, "reason": "no_session_id"}
@@ -41707,15 +41775,11 @@ def _store_retokenized_history_snapshot(
     # stays consistent with what the next AR turn looks up. MTP runtimes keep
     # the committed policy unchanged. The lookups and the prefill store derive
     # the same answer from _bank_history_policy (#465).
-    history_mtp_policy = _bank_history_policy(state)
     from mtplx.generation import block_drafter_default_lane_active
 
     _state_args = getattr(state, "args", None)
-    _postcommit_mode = str(
-        getattr(_state_args, "generation_mode", None)
-        or getattr(_state_args, "mode", None)
-        or "mtp"
-    ).strip().lower()
+    _postcommit_mode = _effective_generation_mode(state, generation_mode)
+    history_mtp_policy = _lane_bank_history_policy(state, _postcommit_mode)
     _postcommit_spec = getattr(_state_args, "speculation", None)
     _postcommit_smode = _state_smode_active(state)
     _postcommit_trunk_only = block_drafter_default_lane_active(
@@ -42597,11 +42661,19 @@ def _generation_final_bank_metadata(
     mtp_snapshot = (
         snapshot_cache(committed_mtp_cache) if committed_mtp_cache is not None else None
     )
+    history_policy = _bank_history_policy(state)
+    if (
+        backend_id != GEMMA4_BACKEND
+        and committed_mtp_cache is None
+        and history_policy == "committed"
+        and str(getattr(final_state, "mtp_history_policy", "") or "").strip() == "cycle"
+    ):
+        history_policy = "cycle"
     return {
         "hidden_variant": (
             "gemma4_pre_norm" if backend_id == GEMMA4_BACKEND else "post_norm"
         ),
-        "mtp_history_policy": _bank_history_policy(state),
+        "mtp_history_policy": history_policy,
         "mtp_history_snapshot": mtp_snapshot,
         "mtp_snapshot_epoch": token_count if mtp_snapshot is not None else None,
     }
@@ -42665,8 +42737,17 @@ def _generation_final_bank_values(
         "hidden": final_state.final_hidden,
         "extra_state": getattr(final_state, "extra_state", None),
     }
+    shared_prefix = (
+        _shared_prefix_len(prompt_ids, values["token_ids"])
+        if getattr(final_state, "prompt_gdn_boundaries", None)
+        or getattr(final_state, "prompt_boundary_logits", None) is not None
+        else None
+    )
     boundaries = _generation_final_prompt_boundaries(
-        final_state, prompt_ids=prompt_ids, final_token_ids=values["token_ids"]
+        final_state,
+        prompt_ids=prompt_ids,
+        final_token_ids=values["token_ids"],
+        shared_prefix_len=shared_prefix,
     )
     rf_snap = getattr(final_state, "reply_fold_snapshot", None)
     aux_map: dict[int, dict[Any, Any]] = {}
@@ -42706,11 +42787,21 @@ def _generation_final_bank_values(
     if boundaries:
         values["gdn_boundaries"] = boundaries
     boundary_logits = _generation_final_prompt_boundary_logits(
-        final_state, prompt_ids=prompt_ids, final_token_ids=values["token_ids"]
+        final_state,
+        prompt_ids=prompt_ids,
+        final_token_ids=values["token_ids"],
+        shared_prefix_len=shared_prefix,
     )
     if boundary_logits is not None:
         values["boundary_logits"] = boundary_logits
     return values
+
+
+def _shared_prefix_len(prompt_ids: Sequence[int], final_token_ids: Sequence[int]) -> int:
+    for idx, (prompt_token, final_token) in enumerate(zip(prompt_ids, final_token_ids)):
+        if int(prompt_token) != int(final_token):
+            return idx
+    return min(len(prompt_ids), len(final_token_ids))
 
 
 def _generation_final_prompt_boundary_logits(
@@ -42718,6 +42809,7 @@ def _generation_final_prompt_boundary_logits(
     *,
     prompt_ids: Sequence[int],
     final_token_ids: Sequence[int],
+    shared_prefix_len: int | None = None,
 ) -> tuple[int, Any] | None:
     """Prompt-end logits carried into the generation-final entry.
 
@@ -42732,10 +42824,12 @@ def _generation_final_prompt_boundary_logits(
     prompt_len = len(prompt_ids)
     if prompt_logits is None or prompt_len <= 0 or len(final_token_ids) <= prompt_len:
         return None
-    if any(
-        int(prompt_token) != int(final_token)
-        for prompt_token, final_token in zip(prompt_ids, final_token_ids)
-    ):
+    shared = (
+        int(shared_prefix_len)
+        if shared_prefix_len is not None
+        else _shared_prefix_len(prompt_ids, final_token_ids)
+    )
+    if shared < prompt_len:
         return None
     return (prompt_len, prompt_logits)
 
@@ -42745,6 +42839,7 @@ def _generation_final_prompt_boundaries(
     *,
     prompt_ids: Sequence[int],
     final_token_ids: Sequence[int],
+    shared_prefix_len: int | None = None,
 ) -> list[Any]:
     """The prompt's recurrent checkpoints that the final history shares.
 
@@ -42760,11 +42855,11 @@ def _generation_final_prompt_boundaries(
     records = list(getattr(final_state, "prompt_gdn_boundaries", None) or ())
     if not records:
         return []
-    shared = 0
-    for prompt_token, final_token in zip(prompt_ids, final_token_ids):
-        if int(prompt_token) != int(final_token):
-            break
-        shared += 1
+    shared = (
+        int(shared_prefix_len)
+        if shared_prefix_len is not None
+        else _shared_prefix_len(prompt_ids, final_token_ids)
+    )
     return [record for record in records if 0 < int(record[0]) <= shared]
 
 
@@ -43859,6 +43954,7 @@ def _schedule_idle_postcommit_snapshot(
     tool_prompt_mode: str | None = None,
     strip_tool_call_preamble_text: bool = False,
     committed_stream_ids: Sequence[int] | None = None,
+    generation_mode: str | None = None,
     retry_count: int = 0,
 ) -> dict[str, Any]:
     """Schedule a background SessionBank commit for a response the
@@ -44040,6 +44136,7 @@ def _schedule_idle_postcommit_snapshot(
                 tool_prompt_mode=tool_prompt_mode,
                 strip_tool_call_preamble_text=strip_tool_call_preamble_text,
                 committed_stream_ids=committed_stream_ids,
+                generation_mode=generation_mode,
                 retry_count=retry_count + 1,
             )
             return True
@@ -44119,6 +44216,7 @@ def _schedule_idle_postcommit_snapshot(
                     tool_prompt_mode=tool_prompt_mode,
                     strip_tool_call_preamble_text=strip_tool_call_preamble_text,
                     committed_stream_ids=committed_stream_ids,
+                    generation_mode=generation_mode,
                 )
                 if postcommit.get("stored"):
                     _log(postcommit)
@@ -47421,10 +47519,8 @@ def _run_v3_scheduler_generation_dispatched(
         or f"v3-{uuid.uuid4().hex}"
     )
     request_observability.setdefault("request_id", req_id)
-    effective_mode = _normalize_generation_mode(
-        kwargs.get("generation_mode"),
-        default=getattr(state.args, "generation_mode", "mtp"),
-    )
+    effective_mode = _effective_generation_mode(state, kwargs.get("generation_mode"))
+    v3_generation_kwargs = {**kwargs, "generation_mode": effective_mode}
     response_max, sampler, generation_limits = _generation_params(
         state,
         prompt_token_count=len(prompt_ids),
@@ -47501,7 +47597,7 @@ def _run_v3_scheduler_generation_dispatched(
             ),
             "token_callback": kwargs.get("token_callback"),
             "prefill_callback": kwargs.get("prefill_callback"),
-            "generation_kwargs": dict(kwargs),
+            "generation_kwargs": v3_generation_kwargs,
             "request_observability": request_observability,
             "session_id": session_id,
             "sampler": sampler,
@@ -47896,10 +47992,7 @@ def _run_generation_dispatched(
     response_id: str | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
-    effective_mode = _normalize_generation_mode(
-        kwargs.get("generation_mode"),
-        default=getattr(state.args, "generation_mode", "mtp"),
-    )
+    effective_mode = _effective_generation_mode(state, kwargs.get("generation_mode"))
     request_observability_for_lane = dict(kwargs.get("request_observability") or {})
     if install_failure := getattr(state, "native_cohort_install_fallback", None):
         request_observability_for_lane["native_cohort_serial_fallback"] = install_failure
@@ -48538,10 +48631,7 @@ def _run_generation_steps(
         prompt_ids=prompt_ids,
         request_observability=request_observability,
     )
-    effective_mode = _normalize_generation_mode(
-        generation_mode,
-        default=getattr(state.args, "generation_mode", "mtp"),
-    )
+    effective_mode = _effective_generation_mode(state, generation_mode)
     # AR responses carry NO draft-sampler telemetry (absent, not
     # null-with-value): there is no draft, so resolution never runs (F8).
     effective_draft_sampler = (
@@ -48780,9 +48870,7 @@ def _run_generation_steps(
                 ),
                 "mtp_enabled": getattr(state.runtime, "mtp_enabled", None),
                 "template_hash": session_template_hash,
-                "mtp_history_policy": (
-                    "cycle" if effective_mode == "ar" else _bank_history_policy(state)
-                ),
+                "mtp_history_policy": _lane_bank_history_policy(state, effective_mode),
                 "draft_head_identity": session_draft_head_identity,
                 "policy_fingerprint": session_policy_fingerprint,
             }
@@ -59088,6 +59176,7 @@ def create_app(state: ServerState) -> FastAPI:
                         tool_prompt_mode=postcommit_tool_prompt_mode,
                         strip_tool_call_preamble_text=strip_tool_call_preamble_text,
                         committed_stream_ids=postcommit_committed_stream,
+                        generation_mode=request_generation_mode,
                     )
                 )
                 return
@@ -59108,6 +59197,7 @@ def create_app(state: ServerState) -> FastAPI:
                         tool_prompt_mode=postcommit_tool_prompt_mode,
                         strip_tool_call_preamble_text=strip_tool_call_preamble_text,
                         committed_stream_ids=postcommit_committed_stream,
+                        generation_mode=request_generation_mode,
                     ),
                     batch_key=f"postcommit.inline:{session_id or 'stateless'}",
                 ),
@@ -60073,6 +60163,7 @@ def create_app(state: ServerState) -> FastAPI:
                                     generated.get("tokens") or []
                                 )
                             ],
+                            generation_mode=request_generation_mode,
                         )
                     generated["stats"][
                         "session_postcommit_snapshot"
@@ -60302,6 +60393,7 @@ def create_app(state: ServerState) -> FastAPI:
                                                 committed_stream_ids=(
                                                     stream_committed_stream
                                                 ),
+                                                generation_mode=request_generation_mode,
                                             ),
                                             batch_key=(
                                                 f"postcommit.stream.inline:"

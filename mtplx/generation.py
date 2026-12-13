@@ -17050,6 +17050,7 @@ def generate_ar(
                     safe_to_commit=True,
                     finish_reason=finish_reason,
                     mtp_history_policy=prompt_state.mtp_history_policy,
+                    prompt_boundary_logits=prompt_state.logits,
                     prompt_gdn_boundaries=tuple(prompt_state.gdn_boundaries or ()),
                 )
             else:
