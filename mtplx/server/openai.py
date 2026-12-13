@@ -6373,7 +6373,7 @@ class ServerState:
         # Per-request flight recorder (second-by-second telemetry + live
         # in-flight endpoint). Inert when resolved off; hot paths only touch
         # plain counters and a queue.
-        self.flight = resolve_flight_recorder(self.args)
+        self.flight = resolve_flight_recorder(self.args, state=self)
         self.tool_parse_counters = {key: 0 for key in _TOOL_PARSE_COUNTER_KEYS}
         # Activity timestamps used by the parent-process thermal watchdog to
         # decide when to drop fans back to auto after an idle period.
@@ -6562,7 +6562,7 @@ class ServerState:
         self.sessions = None
         self.last_metrics = []
         self.metrics_revision = 0
-        self.flight = resolve_flight_recorder(self.args)
+        self.flight = resolve_flight_recorder(self.args, state=self)
         self.tool_parse_counters = {key: 0 for key in _TOOL_PARSE_COUNTER_KEYS}
         self.last_request_started_at = 0.0
         self.last_request_at = 0.0

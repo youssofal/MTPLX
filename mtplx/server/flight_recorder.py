@@ -13,6 +13,10 @@ The recorder writes a compact JSONL event stream per serve port:
              prefill timing)
     s        ~1 Hz while decoding: tokens, instantaneous+cumulative TPS,
              reasoning/content chars, live MTP accepted/drafted-by-depth
+    mem      ~1 Hz process-wide while any request is active (prefill + decode):
+             process physical footprint, MLX allocator active/recyclable/peak,
+             system memory supply/compressor/swap, non-blocking session bank
+             totals/leases, active request ID/ctx linkage, and engine path
     end      ALWAYS written — completion, cancel, disconnect, and orphaned
              streams all land here with whatever was accumulated
     pc       postcommit (idle save) outcomes between requests
@@ -71,6 +75,262 @@ _WAIT_SPANS = (
     "scheduler_queue_s",
     "lock_wait_s",
 )
+_MEMORY_SAMPLE_INT_KEYS = frozenset(
+    {
+        "phys_footprint_bytes",
+        "mlx_active_bytes",
+        "mlx_cache_bytes",
+        "mlx_peak_bytes",
+        "sys_available_bytes",
+        "sys_free_bytes",
+        "sys_compressor_bytes",
+        "sys_swap_used_bytes",
+        "sys_wired_bytes",
+        "bank_bytes",
+        "bank_lease_bytes",
+        "bank_entries",
+        "bank_lease_entries",
+        "v3_active",
+        "v3_prefill",
+        "v3_decode",
+        "v3_waiting",
+        "v3_postcommit",
+        "v3_reserved_bytes",
+    }
+)
+_MEMORY_SAMPLE_ENUM_KEYS = frozenset(
+    {
+        "engine_path",
+        "compute_mode",
+        "gen_mode",
+        "scheduler_mode",
+        "kv_layout",
+    }
+)
+
+
+def _safe_enum_label(value: Any) -> str | None:
+    if value is None:
+        return None
+    wire = getattr(value, "wire_name", None)
+    raw = wire if isinstance(wire, str) else (value if isinstance(value, str) else None)
+    if not raw:
+        return None
+    text = raw.strip()
+    if (
+        not text
+        or len(text) > 48
+        or any(ch in text for ch in ("/", "\\", ":", " ", "\n", "\r", "\t"))
+    ):
+        return None
+    return text
+
+
+def _read_phys_footprint_bytes() -> int | None:
+    try:
+        from mtplx import os_memory
+
+        val = os_memory.phys_footprint_bytes()
+        return int(val) if val is not None else None
+    except Exception:
+        return None
+
+
+def _read_mlx_memory() -> dict[str, int]:
+    try:
+        import mlx.core as mx
+    except Exception:
+        return {}
+    out: dict[str, int] = {}
+    metal_ns = getattr(mx, "metal", None)
+    for key, attr in (
+        ("mlx_active_bytes", "get_active_memory"),
+        ("mlx_cache_bytes", "get_cache_memory"),
+        ("mlx_peak_bytes", "get_peak_memory"),
+    ):
+        fn = getattr(mx, attr, None) or getattr(metal_ns, attr, None)
+        if callable(fn):
+            try:
+                val = fn()
+                if val is not None:
+                    out[key] = int(val)
+            except Exception:
+                pass
+    return out
+
+
+def _read_system_memory_fields() -> dict[str, int]:
+    try:
+        from mtplx import system_memory
+
+        reading = system_memory.read_system_memory()
+    except Exception:
+        return {}
+    if reading is None:
+        return {}
+    out: dict[str, int] = {}
+    for key, attr in (
+        ("sys_available_bytes", "available_bytes"),
+        ("sys_free_bytes", "free_bytes"),
+        ("sys_compressor_bytes", "compressor_bytes"),
+        ("sys_swap_used_bytes", "swap_used_bytes"),
+        ("sys_wired_bytes", "wired_bytes"),
+    ):
+        val = getattr(reading, attr, None)
+        if val is not None:
+            try:
+                out[key] = int(val)
+            except Exception:
+                pass
+    return out
+
+
+def _read_session_bank_fields(state: Any) -> dict[str, int]:
+    bank = getattr(getattr(state, "sessions", None), "bank", None)
+    if bank is None:
+        return {}
+    raw_entries = getattr(bank, "_entries", None)
+    if isinstance(raw_entries, dict):
+        try:
+            # Atomic dict-values copy under GIL (same lock-free contract as
+            # SessionBank.total_nbytes); never waits on locks or mutates state.
+            entries = list(raw_entries.values())
+            total_bytes = 0
+            lease_bytes = 0
+            lease_entries = 0
+            for entry in entries:
+                held = int(getattr(entry, "held_nbytes", 0) or 0)
+                total_bytes += held
+                if bool(getattr(entry, "live_ref_only", False)):
+                    lease_bytes += held
+                    lease_entries += 1
+            return {
+                "bank_bytes": total_bytes,
+                "bank_lease_bytes": lease_bytes,
+                "bank_entries": len(entries),
+                "bank_lease_entries": lease_entries,
+            }
+        except Exception:
+            pass
+    out: dict[str, int] = {}
+    for key, attr in (
+        ("bank_bytes", "total_nbytes"),
+        ("bank_lease_bytes", "lease_nbytes"),
+        ("bank_lease_entries", "lease_entries"),
+    ):
+        try:
+            val = getattr(bank, attr, None)
+            if val is not None:
+                out[key] = int(val)
+        except Exception:
+            pass
+    try:
+        out["bank_entries"] = int(len(bank))
+    except Exception:
+        pass
+    return out
+
+
+def _read_engine_path_fields(state: Any) -> dict[str, Any]:
+    if state is None:
+        return {}
+    out: dict[str, Any] = {}
+    compute_mode = _safe_enum_label(getattr(state, "compute_mode", None))
+    if compute_mode:
+        out["compute_mode"] = compute_mode
+    args = getattr(state, "args", None)
+    if args is not None:
+        gen_mode = _safe_enum_label(getattr(args, "generation_mode", None))
+        if gen_mode:
+            out["gen_mode"] = gen_mode
+        sched_mode = _safe_enum_label(getattr(args, "scheduler_mode", None))
+        if sched_mode:
+            out["scheduler_mode"] = sched_mode
+
+    v3_adapter = getattr(state, "v3_scheduler", None)
+    v3_sched = getattr(v3_adapter, "scheduler", None)
+    if v3_sched is not None:
+        kv_layout = _safe_enum_label(
+            getattr(getattr(v3_sched, "config", None), "kv_layout", None)
+        )
+        if kv_layout:
+            out["kv_layout"] = kv_layout
+        v3_lock = getattr(v3_sched, "_lock", None)
+        acquired = False
+        try:
+            if v3_lock is not None and hasattr(v3_lock, "acquire"):
+                acquired = bool(v3_lock.acquire(blocking=False))
+            else:
+                acquired = True
+            if acquired:
+                v3_active = len(getattr(v3_sched, "_active", ()))
+                v3_waiting = len(getattr(v3_sched, "_waiting", ())) + len(
+                    getattr(v3_sched, "_prefix_waiting", ())
+                )
+                v3_postcommit = len(getattr(v3_sched, "_postcommit", ()))
+                out["v3_active"] = v3_active
+                out["v3_prefill"] = len(getattr(v3_sched, "_prefill", ()))
+                out["v3_decode"] = len(getattr(v3_sched, "_decode_ready", ()))
+                out["v3_waiting"] = v3_waiting
+                out["v3_postcommit"] = v3_postcommit
+                reserved = getattr(v3_sched, "_reserved_bytes", None)
+                if reserved is not None:
+                    out["v3_reserved_bytes"] = int(reserved)
+                if v3_active > 1:
+                    out["engine_path"] = "v3_shared_batch"
+                elif v3_active == 1:
+                    out["engine_path"] = "v3_single"
+                elif v3_waiting > 0 or v3_postcommit > 0:
+                    out["engine_path"] = "v3_queued"
+                else:
+                    out["engine_path"] = "solo"
+            else:
+                out["engine_path"] = "v3_busy"
+        except Exception:
+            pass
+        finally:
+            if acquired and v3_lock is not None and hasattr(v3_lock, "release"):
+                try:
+                    v3_lock.release()
+                except Exception:
+                    pass
+    elif getattr(state, "inkling_streams", None) is not None:
+        out["engine_path"] = "inkling_streams"
+    elif getattr(state, "mtp_batch_service", None) is not None:
+        out["engine_path"] = "mtp_batch"
+    elif getattr(state, "ar_batch_service", None) is not None:
+        out["engine_path"] = "ar_batch"
+    else:
+        out["engine_path"] = "solo"
+    return out
+
+
+def collect_process_memory_sample(state: Any = None) -> dict[str, Any]:
+    """Collect one lightweight, non-blocking process+system+bank memory sample.
+
+    Safe to call from the flight writer thread; every probe degrades cleanly to
+    omission if unavailable or contended. Never emits prompts, text, secrets,
+    paths, or session IDs.
+    """
+    sample: dict[str, Any] = {}
+    footprint = _read_phys_footprint_bytes()
+    if footprint is not None:
+        sample["phys_footprint_bytes"] = footprint
+    sample.update(_read_mlx_memory())
+    sample.update(_read_system_memory_fields())
+    if state is not None:
+        sample.update(_read_session_bank_fields(state))
+        sample.update(_read_engine_path_fields(state))
+    return sample
+
+
+def make_server_memory_sampler(state: Any) -> Callable[[], dict[str, Any]]:
+    """Bind a server state for ~1 Hz process-wide flight memory attribution."""
+
+    def _sample() -> dict[str, Any]:
+        return collect_process_memory_sample(state)
+
+    return _sample
 
 
 class FlightRecord:
@@ -152,18 +412,123 @@ class FlightRecord:
 class FlightRecorder:
     """Registry + JSONL writer. A recorder with path=None is fully inert."""
 
-    def __init__(self, path: str | None, *, text_mode: str = "abnormal") -> None:
+    def __init__(
+        self,
+        path: str | None,
+        *,
+        text_mode: str = "abnormal",
+        memory_sampler: Callable[[], dict[str, Any] | None] | None = None,
+        memory_interval_s: float = _SAMPLE_INTERVAL_S,
+    ) -> None:
         self.path = path
         self.enabled = bool(path)
         self.text_mode = text_mode if text_mode in {"abnormal", "always", "off"} else "abnormal"
+        self._memory_sampler = memory_sampler if self.enabled else None
+        self._memory_interval_s = max(0.01, float(memory_interval_s))
         self._records: dict[str, FlightRecord] = {}
         self._recent: deque[dict[str, Any]] = deque(maxlen=10)
         self._lock = threading.Lock()
         self._queue: "queue.SimpleQueue[tuple[str, Any] | None]" = queue.SimpleQueue()
         self._writer: threading.Thread | None = None
         self._lines_written = 0
+        self._last_memory_sample_s = 0.0
 
     # -- writer thread ------------------------------------------------------
+
+    def _has_active_records(self) -> bool:
+        with self._lock:
+            return bool(self._records)
+
+    def _next_memory_wait_s(self) -> float | None:
+        if self._memory_sampler is None or not self._has_active_records():
+            return None
+        if self._last_memory_sample_s <= 0.0:
+            return 0.0
+        elapsed = time.monotonic() - self._last_memory_sample_s
+        return max(0.0, self._memory_interval_s - elapsed)
+
+    def _build_memory_event(
+        self,
+        records: list[FlightRecord],
+        sampled: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        active: list[dict[str, Any]] = []
+        prefill_count = 0
+        decode_count = 0
+        for record in records:
+            is_decode = record.decode_started_s is not None
+            if is_decode:
+                decode_count += 1
+            else:
+                prefill_count += 1
+            depth = record.live_depth
+            gen = record.gen_tokens
+            if isinstance(depth, dict):
+                try:
+                    gen = max(gen, int(depth.get("generated_tokens") or 0))
+                except Exception:
+                    pass
+            prompt = record.prompt_tokens
+            entry: dict[str, Any] = {
+                "rid": record.request_id,
+                "phase": "decode" if is_decode else "prefill",
+                "gen": int(gen),
+                "ctx": (int(prompt) if prompt is not None else 0) + int(gen),
+            }
+            if prompt is not None:
+                entry["prompt"] = int(prompt)
+            if isinstance(depth, dict):
+                route = _safe_enum_label(depth.get("verify_route"))
+                if route:
+                    entry["route"] = route
+            active.append(entry)
+
+        event: dict[str, Any] = {
+            "ev": "mem",
+            "ts": time.time(),
+            "thermal": thermal_pressure.current_level(),
+            "active_count": len(active),
+            "prefill_count": prefill_count,
+            "decode_count": decode_count,
+            "active": active,
+        }
+        if isinstance(sampled, dict):
+            for key, value in sampled.items():
+                if value is None:
+                    continue
+                if key in _MEMORY_SAMPLE_INT_KEYS:
+                    if isinstance(value, bool):
+                        continue
+                    try:
+                        event[key] = int(value)
+                    except (TypeError, ValueError):
+                        continue
+                elif key in _MEMORY_SAMPLE_ENUM_KEYS:
+                    label = _safe_enum_label(value)
+                    if label:
+                        event[key] = label
+        return event
+
+    def _collect_memory_event_if_due(self) -> dict[str, Any] | None:
+        sampler = self._memory_sampler
+        if sampler is None:
+            return None
+        with self._lock:
+            records = list(self._records.values())
+        if not records:
+            return None
+        now = time.monotonic()
+        if (
+            self._last_memory_sample_s > 0.0
+            and (now - self._last_memory_sample_s) < self._memory_interval_s
+        ):
+            return None
+        self._last_memory_sample_s = now
+        try:
+            sampled = sampler()
+        except Exception:
+            sampled = None
+        return self._build_memory_event(records, sampled)
 
     def _ensure_writer(self) -> None:
         if self._writer is not None and self._writer.is_alive():
@@ -176,18 +541,41 @@ class FlightRecorder:
             )
             self._writer.start()
 
+    def close(self, *, timeout_s: float = 1.0) -> None:
+        """Stop the background writer thread cleanly."""
+        writer = self._writer
+        if writer is None or not writer.is_alive():
+            return
+        self._queue.put(None)
+        writer.join(timeout=max(0.0, float(timeout_s)))
+
     def _writer_loop(self) -> None:
         while True:
-            item = self._queue.get()
-            if item is None:
-                return
+            wait_s = self._next_memory_wait_s()
+            stop_after_batch = False
+            batch: list[tuple[str, Any]] = []
+            try:
+                item = (
+                    self._queue.get()
+                    if wait_s is None
+                    else self._queue.get(timeout=wait_s)
+                )
+            except queue.Empty:
+                item = None
+            else:
+                if item is None:
+                    return
+                batch.append(item)
             # Batch-drain: group every queued line into ONE open/write/close so
             # the disk sees one append per burst, not one per event (SSD-wear
             # and syscall frugality; ordering across kinds is preserved).
-            batch: list[tuple[str, Any]] = [item]
             try:
                 while True:
-                    batch.append(self._queue.get_nowait())
+                    nxt = self._queue.get_nowait()
+                    if nxt is None:
+                        stop_after_batch = True
+                        break
+                    batch.append(nxt)
             except queue.Empty:
                 pass
             lines: list[dict[str, Any]] = []
@@ -204,11 +592,19 @@ class FlightRecorder:
                         os.makedirs(os.path.dirname(dest), exist_ok=True)
                         with open(dest, "w", encoding="utf-8") as sink:
                             sink.write(body)
+                if not stop_after_batch:
+                    mem_event = self._collect_memory_event_if_due()
+                    if mem_event is not None:
+                        lines.append(mem_event)
                 if lines:
                     self._append_lines(lines)
             except Exception:
                 # Telemetry must never take down its writer; drop and continue.
+                if stop_after_batch:
+                    return
                 continue
+            if stop_after_batch:
+                return
 
     def _append_lines(self, events: list[dict[str, Any]]) -> None:
         path = self.path
@@ -568,7 +964,12 @@ class FlightRecorder:
         }
 
 
-def resolve_flight_recorder(args: Any) -> FlightRecorder:
+def resolve_flight_recorder(
+    args: Any,
+    *,
+    state: Any = None,
+    memory_sampler: Callable[[], dict[str, Any] | None] | None = None,
+) -> FlightRecorder:
     """Build the process recorder from --flight-recorder / MTPLX_FLIGHT_RECORDER
     (off|on|<path>; default ON at ~/.mtplx/metrics/flight-<port>.jsonl) and
     MTPLX_FLIGHT_TEXT (abnormal|always|off; default abnormal)."""
@@ -581,14 +982,25 @@ def resolve_flight_recorder(args: Any) -> FlightRecorder:
         return FlightRecorder(None, text_mode=text_mode)
     if raw.lower() in {"1", "on", "true", "yes", "enabled"}:
         raw = ""
+    sampler = (
+        memory_sampler
+        if memory_sampler is not None
+        else (
+            make_server_memory_sampler(state)
+            if state is not None
+            else collect_process_memory_sample
+        )
+    )
     if raw:
-        return FlightRecorder(raw, text_mode=text_mode)
+        return FlightRecorder(raw, text_mode=text_mode, memory_sampler=sampler)
     try:
         port = int(getattr(args, "port", 0) or 0)
         metrics_dir = os.path.join(os.path.expanduser("~"), ".mtplx", "metrics")
         os.makedirs(metrics_dir, exist_ok=True)
         return FlightRecorder(
-            os.path.join(metrics_dir, f"flight-{port}.jsonl"), text_mode=text_mode
+            os.path.join(metrics_dir, f"flight-{port}.jsonl"),
+            text_mode=text_mode,
+            memory_sampler=sampler,
         )
     except Exception:
         return FlightRecorder(None, text_mode=text_mode)
