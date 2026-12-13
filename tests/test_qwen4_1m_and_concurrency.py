@@ -44,7 +44,7 @@ from mtplx.kernels import (
     qsa_rows_attend,
     qsa_verify_select,
 )
-from mtplx.memory_plan import ModelMemoryProfile
+from mtplx.memory_plan import GIB, ModelMemoryProfile, plan_unified_admission
 from mtplx.models.qwen4_exp import (
     NGramEmbedding,
     PLELayer,
@@ -235,25 +235,84 @@ def test_1m_memory_plan_lane_admission_qwen4_35b_and_flash_next() -> None:
     ):
         # 128 GB M5 Max: 16 lanes at 4K..64K, high concurrency at 128K, and 1M admitted!
         lanes_128 = []
+        cfg_lossless_1m = None
         for ctx in CONTEXT_LADDER:
             cfg = V3SchedulerConfig.from_memory_plan(
                 ram_gb=128, model_profile=prof, context_len=ctx
             )
             lanes_128.append(cfg.planner_recommended_lanes)
+            cfg_lossless_1m = cfg
             assert cfg.max_lanes >= 1
+        assert cfg_lossless_1m is not None
+        assert cfg_lossless_1m.admission_budget is not None
         assert lanes_128[0] == 16
         assert lanes_128[3] >= min_128k  # 128K
         assert lanes_128[-1] >= min_1m_lossless  # 1M lossless
         # Lane recommendation must be monotonically non-increasing with context length.
         assert lanes_128 == sorted(lanes_128, reverse=True)
 
+        # Default QSA S-Mode keeps runtime tiered KV quant OFF, so admission
+        # must charge honest full-width KV while compressing QSA aux state and
+        # refusing any lane count that exceeds the 90 GiB envelope.
         cfg_smode_1m = V3SchedulerConfig.from_memory_plan(
             ram_gb=128,
             model_profile=prof,
             context_len=1_048_576,
             compute_mode="smode_std",
         )
-        assert cfg_smode_1m.planner_recommended_lanes >= min_1m_smode
+        assert cfg_smode_1m.admission_budget is not None
+        assert cfg_smode_1m.admission_budget.admitted is True
+        assert (
+            cfg_smode_1m.admission_budget.kv_bytes_per_token_effective
+            == cfg_lossless_1m.admission_budget.kv_bytes_per_token_effective
+        )
+        assert (
+            cfg_smode_1m.admission_budget.qsa_aux_bytes_per_token
+            < cfg_lossless_1m.admission_budget.qsa_aux_bytes_per_token
+        )
+        assert (
+            cfg_smode_1m.admission_budget.per_slot_bytes
+            < cfg_lossless_1m.admission_budget.per_slot_bytes
+        )
+        assert cfg_smode_1m.planner_recommended_lanes == lanes_128[-1]
+        over_smode_1m = plan_unified_admission(
+            total_ram_bytes=128 * GIB,
+            model_profile=prof,
+            context_len=1_048_576,
+            lanes=cfg_smode_1m.planner_recommended_lanes + 1,
+            compute_mode="smode_std",
+            chunk_size=cfg_smode_1m.prefill_chunk_tokens,
+        )
+        assert over_smode_1m.admitted is False
+        assert over_smode_1m.total_projected_peak_bytes > over_smode_1m.usable_engine_bytes
+
+        # Explicit compressed KV opt-in (kv_mode="rot_int8") unlocks the full
+        # compressed 1M lane capacity while still refusing the next over-budget lane.
+        cfg_smode_rot8_1m = V3SchedulerConfig.from_memory_plan(
+            ram_gb=128,
+            model_profile=prof,
+            context_len=1_048_576,
+            compute_mode="smode_std",
+            kv_mode="rot_int8",
+        )
+        assert cfg_smode_rot8_1m.admission_budget is not None
+        assert cfg_smode_rot8_1m.admission_budget.admitted is True
+        assert (
+            cfg_smode_rot8_1m.admission_budget.kv_bytes_per_token_effective
+            < cfg_lossless_1m.admission_budget.kv_bytes_per_token_effective
+        )
+        assert cfg_smode_rot8_1m.planner_recommended_lanes >= min_1m_smode
+        over_smode_rot8_1m = plan_unified_admission(
+            total_ram_bytes=128 * GIB,
+            model_profile=prof,
+            context_len=1_048_576,
+            lanes=cfg_smode_rot8_1m.planner_recommended_lanes + 1,
+            compute_mode="smode_std",
+            kv_mode="rot_int8",
+            chunk_size=cfg_smode_rot8_1m.prefill_chunk_tokens,
+        )
+        assert over_smode_rot8_1m.admitted is False
+        assert over_smode_rot8_1m.total_projected_peak_bytes > over_smode_rot8_1m.usable_engine_bytes
 
         # 256 GB M5 Ultra admits even more lanes at 1M.
         cfg_256_1m = V3SchedulerConfig.from_memory_plan(
@@ -1171,6 +1230,8 @@ def test_concurrent_per_slot_rollback_and_cancel_isolation() -> None:
     s0 = f_keep0.result(timeout=1.0)
     s_rb = f_rb.result(timeout=1.0)
     s3 = f_keep3.result(timeout=1.0)
+    s_cancel = adapter.scheduler.get_slot("slot-cancel")
+    assert s_cancel is not None
     with pytest.raises(RuntimeError, match="cancelled"):
         f_cancel.result(timeout=1.0)
 
@@ -1182,7 +1243,17 @@ def test_concurrent_per_slot_rollback_and_cancel_isolation() -> None:
     assert s3.tokens_generated == 6
     assert s_rb.tokens_generated == 5
     assert coord.stats()["rollbacks_applied"] == 1
-    assert len(freed) == 3  # All 3 completed slots cleanly freed on postcommit
+    assert coord.stats()["postcommits"] == 3
+    assert coord.stats()["active_slots"] == 0
+    assert coord.active_slot_ids() == ()
+    assert s_cancel.slot_release_dispatched is True
+    # Cancelled slot releases once via owner-thread drain; 3 completed slots release once via postcommit.
+    expected_freed = {s0.slot_id, s_rb.slot_id, s_cancel.slot_id, s3.slot_id}
+    assert len(freed) == 4
+    assert set(freed) == expected_freed
+    assert freed[0] == s_cancel.slot_id
+    assert coord.release_slot(s_cancel.slot_id) is False
+    assert len(freed) == 4
 
 
 def test_owner_pump_no_busy_spin_and_exception_recovery() -> None:
