@@ -35766,15 +35766,61 @@ class _Qwen4BatchedExecutionDriver:
                 return None
         return self._RetryCost(bank, size, held + size)
 
+    @staticmethod
+    def _extract_prompt_block_draft_ring(entry: Any, pos: int) -> dict[str, Any] | None:
+        """Read a real block-drafter ring covering ``pos`` trimmed to ``pos`` (never past)."""
+        try:
+            from mtplx.block_draft.serve_loop import extract_ring_snapshot_from_entry
+        except Exception:
+            return None
+        ring = extract_ring_snapshot_from_entry(entry, pos)
+        if ring is None:
+            return None
+        start, end = int(ring["start"]), int(ring["end"])
+        if end == pos:
+            return ring
+        if not (start < pos < end):
+            return None
+        import mlx.core as mx
+
+        keep = pos - start
+        if any(
+            getattr(a, "ndim", 0) != 4 or int(a.shape[2]) < keep
+            for a in (*ring["keys"], *ring["values"])
+        ):
+            return None
+        keys = [mx.contiguous(k[:, :, :keep, :]) for k in ring["keys"]]
+        values = [mx.contiguous(v[:, :, :keep, :]) for v in ring["values"]]
+        mx.eval(*keys, *values)
+        return {**ring, "end": int(pos), "keys": keys, "values": values}
+
     def _restore_prompt_retry(
         self, st: Any, keys: Sequence[int], bank: Any, *, session_id: str, **identity: Any,
     ) -> Any | None:
         """Only retry a prompt this conversation actually finished. Never take a live lease."""
-        from mtplx.session_bank import SessionBankRestore, _has_valid_boundary_logits
+        from mtplx.generation import _near_prefix_restore_enabled
+        from mtplx.session_bank import (
+            SessionBankRestore,
+            _committed_mtp_checkpoint_serves,
+            _entry_has_committed_mtp_history,
+            _evaluate_fingerprint_match,
+            _has_valid_boundary_logits,
+            _recurrent_boundary_record,
+        )
 
+        if (
+            not _near_prefix_restore_enabled()
+            or not block_prefix_restore_enabled()
+            or not callable(getattr(bank, "restore_plan", None))
+            or not callable(getattr(bank, "restore_entry_prefix_cache", None))
+        ):
+            return None
         session = self.state.sessions.peek(session_id)
         n = len(keys)
-        if session is None or n not in session.turn_generated_ends:
+        if session is None or (
+            n not in session.turn_generated_ends
+            and n not in getattr(session, "turn_prompt_lens", ())
+        ):
             return None
         # Two owners may have produced identical answers. The bank keeps one
         # row per token tuple. Match the entire accepted stream before cloning.
@@ -35782,27 +35828,84 @@ class _Qwen4BatchedExecutionDriver:
         if len(accepted) <= n or accepted[:n] != as_token_tuple(keys):
             return None
         rt = self.state.runtime
+        # Prefer an existing exact-length warm prompt entry (e.g. a prior V3
+        # standalone prompt snapshot with full committed MTP history) over
+        # trimming a longer answer lease.
+        exact = bank.restore_plan(
+            keys, near_prefix=False, model_path=str(rt.model_path), mtp_enabled=rt.mtp_enabled,
+            require_mtp_history=False, **identity,
+        )["source"]
+        if (
+            exact is not None
+            and exact.prefix_len == n
+            and getattr(exact, "logits", None) is not None
+            and not getattr(exact, "extension_only", False)
+        ):
+            return None
         entry = bank.restore_plan(
             accepted, near_prefix=False, model_path=str(rt.model_path), mtp_enabled=rt.mtp_enabled,
-            require_mtp_history=True, **identity,
+            require_mtp_history=False, **identity,
         )["source"]
         if entry is None or entry.token_ids != accepted or not _has_valid_boundary_logits(entry, n):
             return None
-        anchor = entry.recurrent_boundary_at_or_below(n)
-        if anchor is None or anchor[0] != n or anchor[2] is None:
+        anchor = _recurrent_boundary_record(entry, n)
+        if anchor is None or int(anchor[0]) != n:
             return None
-        result = bank.restore_entry_prefix_cache(
-            rt, entry, n, mode="clone", session_id=session_id,
-            cache_factory=self.model.make_cache, mtp_cache_factory=self.model.make_mtp_cache,
+        # restore_plan already validated the bank's normalized v3 profile
+        # identity; only a split trunk_fingerprint needs a separate MTP verdict.
+        mtp_ok = True
+        if identity.get("trunk_fingerprint") is not None:
+            _trunk_ok, mtp_ok = _evaluate_fingerprint_match(
+                entry,
+                policy_fingerprint=identity.get("policy_fingerprint"),
+                trunk_fingerprint=identity.get("trunk_fingerprint"),
+                mtp_history_policy=identity.get("mtp_history_policy"),
+                draft_head_identity=identity.get("draft_head_identity"),
+            )
+        use_mtp = (
+            mtp_ok
+            and anchor[2] is not None
+            and _entry_has_committed_mtp_history(entry)
+            and _committed_mtp_checkpoint_serves(entry, n, anchor)
         )
+        restore_kw: dict[str, Any] = {
+            "mode": "clone",
+            "session_id": session_id,
+            "cache_factory": self.model.make_cache,
+            "mtp_cache_factory": self.model.make_mtp_cache if use_mtp else None,
+        }
+        if not use_mtp and _callable_accepts_keyword(bank.restore_entry_prefix_cache, "restore_mtp"):
+            restore_kw["restore_mtp"] = False
+        result = bank.restore_entry_prefix_cache(rt, entry, n, **restore_kw)
         if result is None:
             return None
         cache, draft, mode, point, hidden = result
-        if point != n or self._cache_offset(cache) != n or self._cache_offset(draft) != n - 1:
+        if int(point) != n or self._cache_offset(cache) != n:
             return None
-        bank.mark_prefix_hit(entry)
-        st.extra["prompt_gdn_boundaries"] = (anchor,)
+        if use_mtp:
+            draft_off = self._cache_offset(draft)
+            expected_mtp = max(0, n - 1)
+            if draft is None or hidden is None or draft_off is None or draft_off > expected_mtp:
+                return None
+            if draft_off == 0 and expected_mtp > 0:
+                draft = None
+                hidden = None
+        else:
+            draft = None
+            hidden = None
+        if callable(getattr(bank, "mark_prefix_hit", None)):
+            bank.mark_prefix_hit(entry)
+        inherited = [
+            r for r in (getattr(entry, "gdn_boundaries", None) or ())
+            if r and 0 < int(r[0]) <= n
+        ]
+        if not any(int(r[0]) == n for r in inherited):
+            inherited.append(anchor)
+        st.extra["prompt_gdn_boundaries"] = tuple(inherited)
         st.extra["prompt_boundary_logits"] = entry.boundary_logits[1]
+        prompt_ring = self._extract_prompt_block_draft_ring(entry, n)
+        if prompt_ring is not None:
+            st.extra["prompt_block_draft_ring"] = prompt_ring
         return SessionBankRestore(
             entry, cache, entry.boundary_logits[1], hidden, entry.held_nbytes,
             mtp_history_cache=draft, restore_mode=mode, cache_source="near_prefix_clone",
@@ -35955,6 +36058,7 @@ class _Qwen4BatchedExecutionDriver:
         position_base: int | None = None,
         gdn_boundaries: Sequence[Any] | None = None,
         boundary_logits: tuple[int, Any] | None = None,
+        boundary_aux_state: dict[int, dict[str, Any]] | None = None,
     ) -> Any | None:
         if bank is None or cache is None or not token_ids:
             return None
@@ -35970,6 +36074,7 @@ class _Qwen4BatchedExecutionDriver:
                 if (
                     identity.get("mtp_history_policy") != "cycle"
                     and mtp_cache is not None
+                    and (len(toks) <= 1 or (self._cache_offset(mtp_cache) or 0) > 0)
                     and self._mtp_cache_aligned_with_trunk(
                         cache,
                         mtp_cache,
@@ -35985,6 +36090,8 @@ class _Qwen4BatchedExecutionDriver:
                 extra_put["gdn_boundaries"] = list(gdn_boundaries)
             if boundary_logits is not None and _callable_accepts_keyword(bank.put, "boundary_logits"):
                 extra_put["boundary_logits"] = boundary_logits
+            if boundary_aux_state and _callable_accepts_keyword(bank.put, "boundary_aux_state"):
+                extra_put["boundary_aux_state"] = boundary_aux_state
             entry = bank.put(
                 runtime=runtime,
                 token_ids=toks,
@@ -36625,18 +36732,21 @@ class _Qwen4BatchedExecutionDriver:
                     # Short streams skip the standalone prompt write. A retry can
                     # instead use the prompt checkpoint in its accepted answer.
                     request = slot.metadata.get("request_observability") or {}
+                    can_peek_session = (
+                        bool(identity["session_id"])
+                        and callable(getattr(getattr(self.state, "sessions", None), "peek", None))
+                    )
                     keep_short = (
-                        len(keys) < 512 and bool(identity["session_id"]) and slot_has_mtp
+                        len(keys) < 512 and can_peek_session and slot_has_mtp
                         and not slot_state.extra["commit_prompt_prefix"]
                         and not slot_state.extra["commit_final_state"]
                         and slot_state.extra["capture_final_state"]
                         and not request.get("read_only_force_answer_contract_active")
-                        and callable(getattr(getattr(self.state, "sessions", None), "peek", None))
                     )
                     slot_state.extra["keep_short_prompt"] = keep_short
                     restored = None
                     restored_via_retry = False
-                    if keep_short:
+                    if slot_has_mtp and can_peek_session:
                         try:
                             restored = self._restore_prompt_retry(slot_state, keys, bank, **identity)
                             restored_via_retry = restored is not None
@@ -37282,8 +37392,6 @@ class _Qwen4BatchedExecutionDriver:
                 else:
                     self._slot_single_mtp_caches.pop(sid, None)
         nxt = int(self._sample_from_row(logits[0, 0, :], slot, st))
-        if "seed_mtp_at" in st.extra and widened is not None:
-            self._seed_mtp_after_exact_restore(st, slot)
         committed = st.extra.get("committed_tokens")
         if isinstance(committed, list):
             committed.append(prev_tok)
@@ -37304,6 +37412,11 @@ class _Qwen4BatchedExecutionDriver:
             done_now = False
             stop_reason = StopReason.NONE
             emitted = (prev_tok,)
+        if "seed_mtp_at" in st.extra and widened is not None:
+            if not done_now:
+                self._seed_mtp_after_exact_restore(st, slot)
+            else:
+                st.extra.pop("seed_mtp_at", None)
         if emitted:
             counts = st.extra.get("token_counts")
             if isinstance(counts, dict):
@@ -37578,7 +37691,10 @@ class _Qwen4BatchedExecutionDriver:
                 if (
                     mtp_idx
                     and ar_idx
-                    and len(mtp_idx) >= len(ar_idx)
+                    and (
+                        len(mtp_idx) >= len(ar_idx)
+                        or all("seed_mtp_at" in slot_states[i].extra for i in ar_idx)
+                    )
                     and any(
                         int(microbatch.slots[i].max_tokens)
                         - int(microbatch.slots[i].tokens_generated)
@@ -37751,7 +37867,10 @@ class _Qwen4BatchedExecutionDriver:
                 if widened is not None:
                     st.extra["pending_widened"] = mx.contiguous(widened[b : b + 1, -1:, :])
                     if "seed_mtp_at" in st.extra:
-                        self._seed_mtp_after_exact_restore(st, slot)
+                        if not done_now:
+                            self._seed_mtp_after_exact_restore(st, slot)
+                        else:
+                            st.extra.pop("seed_mtp_at", None)
                 if done_now and st.extra.get("session_bank") is not None:
                     st.extra["last_logits"] = mx.contiguous(logits[b : b + 1, -1:, :])
                 results.append(
@@ -37875,11 +37994,14 @@ class _Qwen4BatchedExecutionDriver:
                     except Exception:
                         pass
 
-                if slot_mtp_cache is not None and not self._mtp_cache_aligned_with_trunk(
-                    slot_cache,
-                    slot_mtp_cache,
-                    committed_len=len(committed_tokens) if committed_tokens else None,
-                    position_base=self._slot_mtp_position_bases.get(sid),
+                if slot_mtp_cache is not None and (
+                    (len(committed_tokens) > 1 and (self._cache_offset(slot_mtp_cache) or 0) <= 0)
+                    or not self._mtp_cache_aligned_with_trunk(
+                        slot_cache,
+                        slot_mtp_cache,
+                        committed_len=len(committed_tokens) if committed_tokens else None,
+                        position_base=self._slot_mtp_position_bases.get(sid),
+                    )
                 ):
                     slot_mtp_cache = None
 
@@ -37892,6 +38014,16 @@ class _Qwen4BatchedExecutionDriver:
                         r for r in (slot_state.extra.get("prompt_gdn_boundaries") or ())
                         if r and 0 < int(r[0]) <= len(committed_tokens)
                     ]
+                    prompt_ring = slot_state.extra.get("prompt_block_draft_ring")
+                    prompt_aux = None
+                    if (
+                        isinstance(prompt_ring, Mapping)
+                        and 0 < prompt_len < len(committed_tokens)
+                        and any(int(r[0]) == prompt_len for r in prompt_gdn)
+                    ):
+                        from mtplx.block_draft.serve_loop import BLOCK_DRAFT_RING_AUX_KEY
+
+                        prompt_aux = {prompt_len: {BLOCK_DRAFT_RING_AUX_KEY: dict(prompt_ring)}}
                     entry = self._commit_slot_cache_to_bank(
                         bank=bank,
                         identity=identity,
@@ -37907,6 +38039,7 @@ class _Qwen4BatchedExecutionDriver:
                             if prompt_bl is not None and 0 < prompt_len < len(committed_tokens)
                             else None
                         ),
+                        boundary_aux_state=prompt_aux,
                     )
                     if entry is not None and slot_ref is not None:
                         slot_ref.metadata["session_final_state_banked_tokens"] = int(
@@ -37944,6 +38077,7 @@ class _Qwen4BatchedExecutionDriver:
                             final_committed_mtp_cache=slot_mtp_cache,
                             prompt_gdn_boundaries=slot_state.extra.get("prompt_gdn_boundaries", ()),
                             prompt_boundary_logits=slot_state.extra.get("prompt_boundary_logits"),
+                            prompt_block_draft_ring=slot_state.extra.get("prompt_block_draft_ring"),
                             generated_token_ids=emitted_tuple,
                             safe_to_commit=(committed_tokens == expected_full),
                             finish_reason=finish_str,
@@ -43084,6 +43218,26 @@ def _generation_final_bank_values(
                         end = item.get("end") if isinstance(item, Mapping) else None
                         if isinstance(end, int) and 0 < end < tok_len and end in boundary_positions:
                             aux_map.setdefault(end, {})[BLOCK_DRAFT_RING_AUX_KEY] = item
+        except Exception:
+            pass
+    prompt_bd_ring = getattr(final_state, "prompt_block_draft_ring", None)
+    if (
+        isinstance(prompt_bd_ring, Mapping)
+        and shared_prefix is not None
+        and len(prompt_ids) > 0
+        and shared_prefix >= len(prompt_ids)
+        and any(int(r[0]) == len(prompt_ids) for r in boundaries)
+    ):
+        try:
+            from mtplx.block_draft.serve_loop import (
+                BLOCK_DRAFT_RING_AUX_KEY,
+                _packed_ring_covers_length,
+            )
+
+            if _packed_ring_covers_length(prompt_bd_ring, len(prompt_ids)):
+                aux_map.setdefault(len(prompt_ids), {}).setdefault(
+                    BLOCK_DRAFT_RING_AUX_KEY, dict(prompt_bd_ring)
+                )
         except Exception:
             pass
     if aux_map:

@@ -1441,7 +1441,9 @@ def _lease_owned_by(entry: Any, session_id: str | None) -> bool:
     return owner is None or session_id is None or str(owner) == str(session_id)
 
 
-def _lease_view_snapshot(entry: Any) -> tuple[CacheSnapshot, CacheSnapshot | None] | None:
+def _lease_view_snapshot(
+    entry: Any, *, include_mtp: bool = True
+) -> tuple[CacheSnapshot, CacheSnapshot | None] | None:
     """Views of a lease's live buffers, at the entry's own state, for a copy.
 
     What a restore by copy reads instead of the snapshot a lease never holds:
@@ -1471,7 +1473,7 @@ def _lease_view_snapshot(entry: Any) -> tuple[CacheSnapshot, CacheSnapshot | Non
             for state, anchored in zip(snapshot.meta_states, anchor[1].meta_states)
         )
         snapshot = CacheSnapshot(states=states, meta_states=meta)
-    mtp_ref = getattr(entry, "mtp_history_cache_ref", None)
+    mtp_ref = getattr(entry, "mtp_history_cache_ref", None) if include_mtp else None
     mtp_snapshot = snapshot_cache_lazy_hybrid(mtp_ref) if mtp_ref is not None else None
     return snapshot, mtp_snapshot
 
@@ -4468,23 +4470,28 @@ class SessionBank:
                     _entry, _effective
                 ):
                     return False, _effective, _has_mtp, True
-                _mtp_trim = _mtp_trim_tokens_for_entry(_entry, _effective)
-                if _has_mtp and _mtp_trim is None:
-                    return False, _effective, _has_mtp, False
-                if committed_required and not _mtp_history_rewindable_to(
-                    _entry, _effective
-                ):
-                    return False, _effective, _has_mtp, False
+                _trunk_only = require_mtp_history is False
+                _mtp_trim = (
+                    None if _trunk_only else _mtp_trim_tokens_for_entry(_entry, _effective)
+                )
+                if not _trunk_only:
+                    if _has_mtp and _mtp_trim is None:
+                        return False, _effective, _has_mtp, False
+                    if committed_required and not _mtp_history_rewindable_to(
+                        _entry, _effective
+                    ):
+                        return False, _effective, _has_mtp, False
                 if _entry.live_ref_only:
                     if not _cache_ref_trimmable_to(_entry.cache_ref, _effective):
                         return False, _effective, _has_mtp, False
-                    _mtp_ref = getattr(_entry, "mtp_history_cache_ref", None)
-                    if _mtp_ref is not None:
-                        if _mtp_trim is None or not _cache_ref_trimmable_by(
-                            _mtp_ref,
-                            _mtp_lease_advance(_entry) + _mtp_trim,
-                        ):
-                            return False, _effective, _has_mtp, False
+                    if not _trunk_only:
+                        _mtp_ref = getattr(_entry, "mtp_history_cache_ref", None)
+                        if _mtp_ref is not None:
+                            if _mtp_trim is None or not _cache_ref_trimmable_by(
+                                _mtp_ref,
+                                _mtp_lease_advance(_entry) + _mtp_trim,
+                            ):
+                                return False, _effective, _has_mtp, False
             else:
                 if require_suffix_token:
                     _effective = min(_cand, len(tokens)) - 1
@@ -4492,11 +4499,12 @@ class SessionBank:
                         getattr(_entry, "restore_floor_tokens", 0) or 0
                     ):
                         return False, _effective, _has_mtp, False
-                _mtp_trim = _mtp_trim_tokens_for_entry(_entry, _cand)
-                if _has_mtp and _mtp_trim is None:
-                    return False, _effective, _has_mtp, False
-                if committed_required and not _mtp_history_rewindable_to(_entry, _cand):
-                    return False, _effective, _has_mtp, False
+                if require_mtp_history is not False:
+                    _mtp_trim = _mtp_trim_tokens_for_entry(_entry, _cand)
+                    if _has_mtp and _mtp_trim is None:
+                        return False, _effective, _has_mtp, False
+                    if committed_required and not _mtp_history_rewindable_to(_entry, _cand):
+                        return False, _effective, _has_mtp, False
 
             return True, _effective, _has_mtp, False
 
@@ -5326,6 +5334,7 @@ class SessionBank:
         mtp_cache_factory: Callable[[], list[Any]] | None = None,
         served_out: dict[str, Any] | None = None,
         session_id: str | None = None,
+        restore_mtp: bool = True,
     ) -> tuple[list[Any], list[Any] | None, str] | None:
         """Restore a cached entry to an earlier safe prefix boundary.
 
@@ -5431,8 +5440,8 @@ class SessionBank:
             # the restore copies the snapshot or takes the entry's lease.
             self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
             return None
-        mtp_trim_opt = _mtp_trim_tokens_for_entry(entry, restore_point)
-        has_mtp_state = (
+        mtp_trim_opt = _mtp_trim_tokens_for_entry(entry, restore_point) if restore_mtp else 0
+        has_mtp_state = restore_mtp and (
             entry.mtp_history_snapshot is not None
             or entry.mtp_history_cache_ref is not None
         )
@@ -5484,8 +5493,12 @@ class SessionBank:
                 restore_point if boundary_snapshot is not None else restore_point - 1
             )
             advance = _lease_advance(entry) if entry.live_ref_only else 0
-            mtp_ref = entry.mtp_history_cache_ref
-            mtp_rewind = _mtp_lease_advance(entry) if entry.live_ref_only else 0
+            mtp_ref = entry.mtp_history_cache_ref if restore_mtp else None
+            mtp_rewind = (
+                (_mtp_lease_advance(entry) if entry.live_ref_only else 0)
+                if restore_mtp
+                else 0
+            )
             # Validate before the lease is taken (see restore()). A lease that
             # ran past its entry is only served through a recurrent boundary:
             # the attention layers trim, the recurrent ones cannot. Also validate
@@ -5509,6 +5522,8 @@ class SessionBank:
                 self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
                 return None
             entry.cache_ref = None
+            if not restore_mtp and entry.mtp_history_cache_ref is not None:
+                entry.mtp_history_cache_ref = None
             self._release_shared_leases(cache, keep=entry)
             _trim_started = time.perf_counter()
             trimmed = (
@@ -5531,11 +5546,11 @@ class SessionBank:
             ):
                 self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
                 return None
-            lease_views = _lease_view_snapshot(entry)
+            lease_views = _lease_view_snapshot(entry, include_mtp=restore_mtp)
             if lease_views is None:
                 self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
                 return None
-            mtp_rewind = _mtp_lease_advance(entry)
+            mtp_rewind = _mtp_lease_advance(entry) if restore_mtp else 0
             _factory_started = time.perf_counter()
             cache = cache_factory() if cache_factory is not None else runtime.make_cache()
             if not _snapshot_structurally_valid(boundary_snapshot, cache):
@@ -5619,56 +5634,57 @@ class SessionBank:
                 restore_boundary_aux_state(cache, aux_at_point)
 
         mtp_history_cache = None
-        if take_lease and entry.mtp_history_cache_ref is not None:
-            mtp_history_cache = entry.mtp_history_cache_ref
-            entry.mtp_history_cache_ref = None
-            # A lease's draft history first goes back to where it stood when
-            # the lease was taken, then by the prompt-prefix gap as before.
-            if not _trim_cache_ref_by_tokens(
-                mtp_history_cache,
-                mtp_rewind + mtp_history_trim_tokens,
-            ):
+        if restore_mtp:
+            if take_lease and entry.mtp_history_cache_ref is not None:
+                mtp_history_cache = entry.mtp_history_cache_ref
+                entry.mtp_history_cache_ref = None
+                # A lease's draft history first goes back to where it stood when
+                # the lease was taken, then by the prompt-prefix gap as before.
+                if not _trim_cache_ref_by_tokens(
+                    mtp_history_cache,
+                    mtp_rewind + mtp_history_trim_tokens,
+                ):
+                    self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
+                    return None
+            elif lease_views is not None and lease_views[1] is not None:
+                mtp_history_cache = (
+                    mtp_cache_factory()
+                    if mtp_cache_factory is not None
+                    else runtime.make_mtp_cache()
+                )
+                restore_cache(mtp_history_cache, lease_views[1], clone_states=False)
+                if not _trim_cache_ref_by_tokens(
+                    mtp_history_cache,
+                    mtp_rewind + mtp_history_trim_tokens,
+                ):
+                    self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
+                    return None
+            elif entry.mtp_history_snapshot is not None:
+                _mtp_started = time.perf_counter()
+                mtp_history_cache = (
+                    mtp_cache_factory()
+                    if mtp_cache_factory is not None
+                    else runtime.make_mtp_cache()
+                )
+                private = _decoded_for_one_request(entry) and (
+                    self._entries.get(entry.token_ids) is not entry
+                )
+                restore_cache(
+                    mtp_history_cache, entry.mtp_history_snapshot, clone_states=not private
+                )
+                if private:
+                    entry.mtp_history_snapshot = None
+                if not _trim_cache_ref_by_tokens(
+                    mtp_history_cache,
+                    mtp_history_trim_tokens,
+                ):
+                    self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
+                    return None
+                if _mnt is not None:
+                    _mnt["mtp_install_s"] = time.perf_counter() - _mtp_started
+            elif entry.live_ref_only and entry.mtp_snapshot_epoch is not None:
                 self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
                 return None
-        elif lease_views is not None and lease_views[1] is not None:
-            mtp_history_cache = (
-                mtp_cache_factory()
-                if mtp_cache_factory is not None
-                else runtime.make_mtp_cache()
-            )
-            restore_cache(mtp_history_cache, lease_views[1], clone_states=False)
-            if not _trim_cache_ref_by_tokens(
-                mtp_history_cache,
-                mtp_rewind + mtp_history_trim_tokens,
-            ):
-                self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
-                return None
-        elif entry.mtp_history_snapshot is not None:
-            _mtp_started = time.perf_counter()
-            mtp_history_cache = (
-                mtp_cache_factory()
-                if mtp_cache_factory is not None
-                else runtime.make_mtp_cache()
-            )
-            private = _decoded_for_one_request(entry) and (
-                self._entries.get(entry.token_ids) is not entry
-            )
-            restore_cache(
-                mtp_history_cache, entry.mtp_history_snapshot, clone_states=not private
-            )
-            if private:
-                entry.mtp_history_snapshot = None
-            if not _trim_cache_ref_by_tokens(
-                mtp_history_cache,
-                mtp_history_trim_tokens,
-            ):
-                self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
-                return None
-            if _mnt is not None:
-                _mnt["mtp_install_s"] = time.perf_counter() - _mtp_started
-        elif entry.live_ref_only and entry.mtp_snapshot_epoch is not None:
-            self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
-            return None
 
         if (
             bool(getattr(entry, "ssd_cache_hit", False))

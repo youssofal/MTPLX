@@ -51,7 +51,12 @@ class _Rows:
 def _stream(*, image=False, budget=None):
     with mx.stream(mx.cpu):
         model = _Rows()
-        bank = SessionBank(checkpoint_budget_bytes=budget)
+        bank = SessionBank(
+            checkpoint_budget_bytes=budget,
+            execution_profile_digest="epd-qwen4-batch-retry",
+            kv_layout="token_major",
+            compute_mode="smode_std",
+        )
         state = SimpleNamespace(
             runtime=SimpleNamespace(model=model, model_path="qwen4", mtp_enabled=True,
                                     qwen4_fixed_m4_compiled_verify=True),
@@ -124,6 +129,7 @@ def test_short_stream_repeat_restores_prompt_and_preserves_answer(image, budget)
             assert repeat.emitted_tokens == [2] and model.calls == [234, 234, 4, 4]
             assert mx.all(driver._slot_single_caches[3][1][1] == len(ids)).item()
             assert restored.extra["pending_widened"].item() == 2
+            assert "seed_mtp_at" not in restored.extra
             assert driver._slot_has_aligned_mtp_locked(3)
             assert driver._slot_single_mtp_caches[3][0].offset == len(ids) - 1
             assert not driver._pending_retries  # The bank already owns this checkpoint.

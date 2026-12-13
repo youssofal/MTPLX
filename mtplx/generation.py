@@ -6787,6 +6787,7 @@ class GenerationFinalState:
     prompt_gdn_boundaries: tuple = ()
     reply_fold_snapshot: Any | None = None
     final_block_draft_ring: dict[str, Any] | None = None
+    prompt_block_draft_ring: dict[str, Any] | None = None
 
 
 def _finish_reason_from_tokens(
@@ -8211,6 +8212,9 @@ def _restore_near_prefix_prompt_state(
     _prefix_restore_supports_session = callable(
         _prefix_restore_fn
     ) and _accepts_keyword(_prefix_restore_fn, "session_id")
+    _prefix_restore_supports_restore_mtp = callable(
+        _prefix_restore_fn
+    ) and _accepts_keyword(_prefix_restore_fn, "restore_mtp")
     # Pass the serve floor so the bank's resident-duplicate shadow gate can
     # mirror THIS caller's eligibility exactly (explicit capability
     # attribute; duck-typed banks get the legacy call shape).
@@ -8365,6 +8369,8 @@ def _restore_near_prefix_prompt_state(
                     restore_kwargs = {}
                 if _prefix_restore_supports_session:
                     restore_kwargs["session_id"] = session_id
+                if require_mtp_history is False and _prefix_restore_supports_restore_mtp:
+                    restore_kwargs["restore_mtp"] = False
                 restore_started = time.perf_counter()
                 prefix_restore = restore_entry_prefix_cache(
                     rt,
@@ -14700,6 +14706,57 @@ def _near_prefix_ring(entry: Any, position: int) -> dict[str, Any] | None:
         return None
 
 
+def _trim_validated_prompt_ring(
+    ring: Any,
+    prompt_len: int,
+    *,
+    max_rows: int | None = None,
+) -> dict[str, Any] | None:
+    """Keep only already-validated ``[keep_start, prompt_len)`` rows (zero copy when exact)."""
+    if not isinstance(ring, Mapping) or prompt_len <= 0:
+        return None
+    try:
+        start = int(ring["start"])
+        end = int(ring["end"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if end == prompt_len:
+        return dict(ring) if start < end else None
+    if not (start < prompt_len < end):
+        return None
+    keys = ring.get("keys")
+    values = ring.get("values")
+    if (
+        not isinstance(keys, (list, tuple))
+        or not isinstance(values, (list, tuple))
+        or not keys
+        or len(keys) != len(values)
+    ):
+        return None
+    keep_start = (
+        max(start, prompt_len - int(max_rows))
+        if max_rows and int(max_rows) > 0
+        else start
+    )
+    lo = keep_start - start
+    hi = prompt_len - start
+    if hi <= lo or any(
+        getattr(a, "ndim", 0) != 4 or int(a.shape[2]) < hi
+        for a in (*keys, *values)
+    ):
+        return None
+    trimmed_keys = [mx.contiguous(k[:, :, lo:hi, :]) for k in keys]
+    trimmed_values = [mx.contiguous(v[:, :, lo:hi, :]) for v in values]
+    mx.eval(*trimmed_keys, *trimmed_values)
+    return {
+        **ring,
+        "start": int(keep_start),
+        "end": int(prompt_len),
+        "keys": trimmed_keys,
+        "values": trimmed_values,
+    }
+
+
 def _restore_block_draft_near_prefix(
     rt: MTPLXRuntime,
     prompt_ids: list[int],
@@ -14758,6 +14815,7 @@ def _restore_block_draft_near_prefix(
     prefix_restore_fn = getattr(session_bank, "restore_entry_prefix_cache", None)
     supports_served = callable(prefix_restore_fn) and _accepts_served_out(prefix_restore_fn)
     supports_session = callable(prefix_restore_fn) and _accepts_keyword(prefix_restore_fn, "session_id")
+    supports_restore_mtp = callable(prefix_restore_fn) and _accepts_keyword(prefix_restore_fn, "restore_mtp")
     cand_kwargs: dict[str, Any] = {}
     if getattr(session_bank, "SUPPORTS_NEAR_PREFIX_MIN_RESTORE", False):
         cand_kwargs["min_restore_tokens"] = int(min_restore_tokens)
@@ -14896,6 +14954,8 @@ def _restore_block_draft_near_prefix(
                         rkwargs["served_out"] = attempt_served
                     if supports_session:
                         rkwargs["session_id"] = session_id
+                    if supports_restore_mtp:
+                        rkwargs["restore_mtp"] = False
                     try:
                         prefix_restore = prefix_restore_fn(
                             rt,
@@ -15306,6 +15366,8 @@ def _maybe_generate_block_draft(
     )
     from .block_draft.serve_loop import (
         BLOCK_DRAFT_RING_AUX_KEY,
+        BLOCK_DRAFT_RING_MAX_PERSIST_ROWS,
+        _checked_ring_span,
         extract_ring_snapshot_from_entry,
         is_block_drafter_disabled_by_env,
         pack_block_draft_ring_snapshot,
@@ -15831,6 +15893,36 @@ def _maybe_generate_block_draft(
     prompt_snapshot_stored = False
     prompt_put_entry: Any | None = None
     prompt_boundary_logits = None
+    prompt_ring_attached = False
+    prompt_ring_snap: dict[str, Any] | None = None
+    if retry_drafter is not None and restored_length == len(prompt_ids):
+        _ring_win = int(
+            getattr(getattr(retry_drafter, "spec", None), "context_window", 0) or 0
+        )
+        _ring_max_rows = (
+            min(_ring_win, BLOCK_DRAFT_RING_MAX_PERSIST_ROWS)
+            if _ring_win > 0
+            else BLOCK_DRAFT_RING_MAX_PERSIST_ROWS
+        )
+        if used_near_hit and isinstance(restored_ring, Mapping):
+            # Already validated by _retry_ring(entry) before taking the lease.
+            prompt_ring_snap = _trim_validated_prompt_ring(
+                restored_ring,
+                len(prompt_ids),
+                max_rows=_ring_max_rows,
+            )
+        elif not used_near_hit and restored_entry is not None:
+            _entry_ring = _near_prefix_ring(restored_entry, len(prompt_ids))
+            _entry_span = _checked_ring_span(_entry_ring, retry_drafter)
+            if (
+                _entry_span is not None
+                and _entry_span[0] <= max(0, len(prompt_ids) - (_ring_win or len(prompt_ids)))
+            ):
+                prompt_ring_snap = _trim_validated_prompt_ring(
+                    _entry_ring,
+                    len(prompt_ids),
+                    max_rows=_ring_max_rows,
+                )
     keep_prompt_seed = retry_drafter is not None and capture_final_state and prompt_store_enabled
     if retry_drafter is not None and consumed_one_copy_lease and not prompt_suffix_tokens:
         # Rebanking the shorter prompt retires the answer lease. Reuse its
@@ -15876,7 +15968,7 @@ def _maybe_generate_block_draft(
         return snap
 
     def _on_prompt_prefilled(prompt_cache: list[Any], prompt_last_logits: mx.array) -> None:
-        nonlocal prompt_snapshot_stored, prompt_put_entry, prompt_boundary_logits
+        nonlocal prompt_snapshot_stored, prompt_put_entry, prompt_boundary_logits, prompt_ring_attached
         if not want_prompt_prefill_hook:
             return
         try:
@@ -15951,6 +16043,33 @@ def _maybe_generate_block_draft(
             except Exception:
                 prompt_put_entry = None
                 prompt_snapshot_stored = False
+            if prompt_put_entry is not None and prompt_ring_snap is not None:
+                # Rebanking a shorter prompt retires the longer answer lease before
+                # longest_prefix can see it, and zero-suffix retries disable
+                # on_prompt_ring_ready. Carry only the validated P rows via the
+                # bank's existing budget gate without cloning into a second cache.
+                existing_aux = getattr(prompt_put_entry, "boundary_aux_state", None)
+                if (
+                    getattr(prompt_put_entry, "eviction_reason", None) is None
+                    and isinstance(existing_aux, Mapping)
+                    and isinstance(existing_aux.get(len(bank_key_ids)), Mapping)
+                    and BLOCK_DRAFT_RING_AUX_KEY in existing_aux[len(bank_key_ids)]
+                ):
+                    prompt_ring_attached = True
+                else:
+                    attach_fn = getattr(session_bank, "attach_boundary_aux", None)
+                    if callable(attach_fn):
+                        try:
+                            prompt_ring_attached = bool(
+                                attach_fn(
+                                    prompt_put_entry,
+                                    len(bank_key_ids),
+                                    BLOCK_DRAFT_RING_AUX_KEY,
+                                    prompt_ring_snap,
+                                )
+                            )
+                        except Exception:
+                            prompt_ring_attached = False
         if has_recurrent:
             try:
                 if not any(int(r[0]) == len(prompt_ids) for r in prompt_gdn_boundaries):
@@ -16109,6 +16228,15 @@ def _maybe_generate_block_draft(
                 mtp_history_policy=effective_history_policy,
                 prompt_boundary_logits=prompt_boundary_logits,
                 prompt_gdn_boundaries=tuple(prompt_gdn_boundaries),
+                prompt_block_draft_ring=(
+                    prompt_ring_snap
+                    if (
+                        keep_prompt_seed
+                        and prompt_ring_snap is not None
+                        and (not want_prompt_storage or prompt_ring_attached)
+                    )
+                    else None
+                ),
                 reply_fold_snapshot=fold_cache_reply_boundary(
                     demoted_final_cache,
                     token_count=len(prompt_ids) + len(bd.tokens),
