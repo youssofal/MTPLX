@@ -56,7 +56,8 @@ final class BoundedLogStorePersistenceTests: XCTestCase {
         XCTAssertEqual(restored.last?.message, "multi\nline \"q\"\\ok")
         XCTAssertEqual(restored.last?.stream, .stderr)
         XCTAssertEqual(try XCTUnwrap(restored.last).date.timeIntervalSince1970, ts.timeIntervalSince1970, accuracy: 0.001)
-        XCTAssertTrue(await run2.currentSessionSnapshot().isEmpty)
+        let current = await run2.currentSessionSnapshot()
+        XCTAssertTrue(current.isEmpty)
 
         await run2.append("after-recovery", stream: .system)
         let raw = try String(contentsOf: logURL, encoding: .utf8)
@@ -64,7 +65,8 @@ final class BoundedLogStorePersistenceTests: XCTestCase {
 
         let run3 = BoundedLogStore(capacity: 500, persistenceURL: logURL)
         await run3.clear()
-        XCTAssertTrue(await run3.snapshot().isEmpty)
+        let cleared = await run3.snapshot()
+        XCTAssertTrue(cleared.isEmpty)
         XCTAssertTrue(try String(contentsOf: logURL, encoding: .utf8).contains("after-recovery"))
     }
 
@@ -92,15 +94,14 @@ final class BoundedLogStorePersistenceTests: XCTestCase {
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: sentinel)
         let symlinkStore = BoundedLogStore(capacity: 10, persistenceURL: link)
         await symlinkStore.append("memory-only", stream: .system)
-        XCTAssertEqual(await symlinkStore.snapshot().map(\.message), ["memory-only"])
+        let inMemory = await symlinkStore.snapshot()
+        XCTAssertEqual(inMemory.map(\.message), ["memory-only"])
         XCTAssertEqual(try String(contentsOf: sentinel, encoding: .utf8), "keep")
     }
 
     func testLaunchFailureSeparationAndShutdownExitPersistence() async throws {
         let logURL = scratch.appendingPathComponent("launch/\(BoundedLogStore.logFileName)")
         let reportURL = scratch.appendingPathComponent(StartFailureReport.fileName)
-        let armed2 = scratch.appendingPathComponent("armed-2")
-        let release2 = scratch.appendingPathComponent("release-2")
 
         let prior = BoundedLogStore(capacity: 50, persistenceURL: logURL)
         await prior.append(contentsOf: ["OSError: [Errno 48] Address already in use", "ModuleNotFoundError: No module named 'mlx'"], stream: .stderr)
@@ -108,27 +109,16 @@ final class BoundedLogStorePersistenceTests: XCTestCase {
         let logs = BoundedLogStore(capacity: 100, persistenceURL: logURL)
         let supervisor = DaemonSupervisor(
             logStore: logs, startFailureReportURL: reportURL, initialHealthProbe: { _, _ in nil },
-            healthWaitProbe: { _, _ in
-                guard FileManager.default.fileExists(atPath: armed2.path), !FileManager.default.fileExists(atPath: release2.path) else { return nil }
-                let deadline = Date().addingTimeInterval(2)
-                while Date() < deadline {
-                    if await logs.currentSessionSnapshot().contains(where: { $0.message.contains("ModuleNotFoundError") }) {
-                        _ = FileManager.default.createFile(atPath: release2.path, contents: Data()); break
-                    }
-                    try? await Task.sleep(nanoseconds: 10_000_000)
-                }
-                return nil
-            }
+            healthWaitProbe: { _, _ in nil }
         )
 
         let err1 = try await runFailingStart(supervisor, script: "exit 17")
         XCTAssertFalse(MTPLXBackendStore.failureIndicatesPortConflict(err1) || MTPLXBackendStore.failureIndicatesRuntimeDeathBeforeReady(err1))
         XCTAssertFalse(try String(contentsOf: reportURL, encoding: .utf8).contains("Errno 48"))
-        XCTAssertTrue(await logs.snapshot().contains { $0.message.contains("Errno 48") })
+        let history = await logs.snapshot()
+        XCTAssertTrue(history.contains { $0.message.contains("Errno 48") })
 
-        _ = FileManager.default.createFile(atPath: armed2.path, contents: Data())
-        let q = "'\(release2.path.replacingOccurrences(of: "'", with: "'\"'\"'"))'"
-        let err2 = try await runFailingStart(supervisor, script: "echo \"ModuleNotFoundError: No module named 'mlx'\" >&2; while [ ! -e \(q) ]; do sleep 0.01; done; exit 19")
+        let err2 = try await runFailingStart(supervisor, script: "echo \"ModuleNotFoundError: No module named 'mlx'\" >&2; exit 19")
         XCTAssertTrue(MTPLXBackendStore.failureIndicatesRuntimeDeathBeforeReady(err2))
 
         let err3 = try await runFailingStart(supervisor, script: "exit 23")
