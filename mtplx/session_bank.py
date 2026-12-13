@@ -7512,6 +7512,119 @@ class SessionBank:
                     break
         return plan
 
+    def exact_boundary_ram_candidate(
+        self,
+        prompt_tokens: list[int] | tuple[int, ...],
+        *,
+        runtime: Any | None = None,
+        require_mtp_history: bool | None = None,
+        require_no_mtp_history: bool = False,
+        **identity: Any,
+    ) -> SessionBankEntry | None:
+        """Best longer RAM entry restoring ``prompt_tokens`` at its exact boundary
+        without suffix prefill, or None when an exact warm RAM entry already serves
+        or no longer RAM entry qualifies. RAM only (zero SSD I/O)."""
+
+        n = len(prompt_tokens) if prompt_tokens else 0
+        if n < 2:
+            return None
+        first, last = int(prompt_tokens[0]), int(prompt_tokens[n - 1])
+        now = time.time()
+        candidates = [
+            e for e in list(self._entries.values())
+            if e.has_recurrent and len(e.token_ids) > n
+            and e.token_ids[0] == first and e.token_ids[n - 1] == last
+            and _has_valid_boundary_logits(e, n) and not self._expired(e, now)
+            and not (require_no_mtp_history and _entry_has_committed_mtp_history(e))
+        ]
+        if not candidates:
+            return None
+        tokens = as_token_tuple(prompt_tokens)
+        if not _restorable_boundary(tokens, n):
+            return None
+        schema, digest, layout, mode, eff_fp, _ = self._resolve_v3_identity(
+            policy_fingerprint=identity.get("policy_fingerprint"),
+            bank_schema_version=identity.get("bank_schema_version"),
+            execution_profile_digest=identity.get("execution_profile_digest"),
+            kv_layout=identity.get("kv_layout"),
+            compute_mode=identity.get("compute_mode"),
+            for_write=False,
+        )
+        resolved = {
+            **{k: identity.get(k) for k in (
+                "model_path", "mtp_enabled", "hidden_variant", "template_hash",
+                "mtp_history_policy", "draft_head_identity", "trunk_fingerprint",
+            )},
+            "policy_fingerprint": eff_fp, "bank_schema_version": schema,
+            "execution_profile_digest": digest, "kv_layout": layout, "compute_mode": mode,
+        }
+        exact = self._entries.get(tokens)
+        if (
+            exact is not None and not self._expired(exact, now)
+            and not exact.extension_only and getattr(exact, "logits", None) is not None
+            and not (require_no_mtp_history and _entry_has_committed_mtp_history(exact))
+            and _exact_restore_serves(exact, resolved, require_mtp_history=require_mtp_history)
+        ):
+            return None
+        boundary_rt = self._resolve_boundary_runtime(runtime, resolved["model_path"])
+        check_boundary = getattr(boundary_rt, "can_restore_session_boundary", None)
+        for entry in sorted(
+            candidates, key=lambda e: (e.last_access_s, e.created_at_s, e.prefix_len), reverse=True
+        ):
+            if not _near_candidate_serves(
+                entry, n, floor=n - 1, identity=resolved, prompt_len=n,
+                require_mtp_history=require_mtp_history, require_suffix_token=False,
+            ):
+                continue
+            record = _recurrent_boundary_record(entry, n)
+            if record is None or int(record[0]) != n:
+                continue
+            snap = record[1]
+            if (
+                n < int(getattr(entry, "restore_floor_tokens", 0) or 0)
+                or not _snapshot_structurally_valid(snap, entry.cache_ref if entry.live_ref_only else None)
+            ):
+                continue
+            if entry.live_ref_only:
+                rewind = _lease_rewind_anchor(entry)
+                if (
+                    rewind is None
+                    or (rewind is not False and not _snapshot_structurally_valid(rewind[1], entry.cache_ref))
+                    or not _cache_ref_trimmable_to(entry.cache_ref, n)
+                ):
+                    continue
+            else:
+                snap_states = getattr(entry.cache_snapshot, "states", None)
+                if (
+                    int(getattr(entry, "cache_snapshot_prefix_len", None) or entry.prefix_len) < n
+                    or (
+                        isinstance(snap_states, (tuple, list)) and len(snap_states) > 0
+                        and (len(snap.states) != len(snap_states) or not any(s is not None for s in snap.states))
+                    )
+                ):
+                    continue
+            if boundary_rt is not None and (
+                (callable(check_boundary) and not check_boundary(entry, snap))
+                or not _session_snapshot_matches_prefix(boundary_rt, snap, n)
+            ):
+                continue
+            if entry.token_ids[:n] == tokens:
+                return entry
+        return None
+
+    def cycle_boundary_logits_snapshot(
+        self,
+    ) -> dict[str, tuple[tuple[int, ...], tuple[int, Any]]]:
+        """RAM-only map of ``token_hash -> (token_ids, (pos, logits))`` for cycle entries."""
+        out: dict[str, tuple[tuple[int, ...], tuple[int, Any]]] = {}
+        for entry in list(self._entries.values()):
+            if entry.mtp_history_policy != "cycle":
+                continue
+            bl = getattr(entry, "boundary_logits", None)
+            if isinstance(bl, (tuple, list)) and len(bl) >= 2 and bl[1] is not None:
+                out[entry.token_hash] = (entry.token_ids, (int(bl[0]), bl[1]))
+        return out
+
     def restore_source_keys(
         self, protect_tokens: list[int] | tuple[int, ...] | None, **identity: Any
     ) -> set[tuple[int, ...]]:
