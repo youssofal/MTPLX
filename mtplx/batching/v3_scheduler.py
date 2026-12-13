@@ -856,8 +856,21 @@ class V3Slot:
             lookup_copy_active=self.lookup_copy_active,
         )
 
+    def _executed_speculation_mode(self) -> str | None:
+        rounds = int(self.decode_rounds_run or 0)
+        if rounds <= 0 or not isinstance(self.metadata, Mapping):
+            return None
+        if "qwen4_drafted_tokens" not in self.metadata:
+            return None
+        drafted = int(self.metadata.get("qwen4_drafted_tokens") or 0)
+        if drafted <= 0:
+            return "off"
+        receipt = self.metadata.get("qwen4_mtp_receipt")
+        mtp_rounds = int(receipt.get("rounds") or 0) if isinstance(receipt, Mapping) else 0
+        return "mtp" if mtp_rounds >= rounds else None
+
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "request_id": self.request_id,
             "slot_id": self.slot_id,
             "generation": self.generation,
@@ -879,6 +892,10 @@ class V3Slot:
             "stop_reason": self.stop_reason.name.lower(),
             "refusal": self.refusal.to_dict() if self.refusal is not None else None,
         }
+        executed_mode = self._executed_speculation_mode()
+        if executed_mode is not None:
+            out["executed_speculation_mode"] = executed_mode
+        return out
 
 
 _SERIALIZED_SMODE_PROFILE_KEYS = (

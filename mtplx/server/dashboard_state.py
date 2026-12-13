@@ -139,9 +139,10 @@ class InFlightHandle:
     prompt_tokens: int | None = None
     last_progress: dict[str, Any] = field(default_factory=dict)
     prefill_state: dict[str, Any] | None = None
+    executed_speculation_mode: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "request_id": self.request_id,
             "started_s": self.started_s,
             "age_s": max(0.0, time.time() - self.started_s),
@@ -153,6 +154,9 @@ class InFlightHandle:
             "prefill_state": dict(self.prefill_state) if self.prefill_state else None,
             "cancelled": bool(self.cancel_event.is_set()),
         }
+        if self.executed_speculation_mode is not None:
+            out["executed_speculation_mode"] = self.executed_speculation_mode
+        return out
 
 
 class InFlightRegistry:
@@ -208,6 +212,14 @@ class InFlightRegistry:
                 handle.prefill_state = (
                     dict(prefill) if prefill is not None else None
                 )
+
+    def update_speculation(self, request_id: str, mode: str | None) -> None:
+        if not request_id:
+            return
+        with self._lock:
+            handle = self._handles.get(request_id)
+            if handle is not None:
+                handle.executed_speculation_mode = mode
 
     def snapshot(self) -> list[dict[str, Any]]:
         with self._lock:

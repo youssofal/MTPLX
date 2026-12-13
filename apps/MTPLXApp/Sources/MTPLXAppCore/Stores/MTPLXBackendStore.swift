@@ -249,6 +249,8 @@ public final class MTPLXBackendStore: ObservableObject {
     @Published public private(set) var capabilities: AppCapabilities?
     @Published public private(set) var snapshot: DashboardSnapshot?
     @LiveTelemetryField public private(set) var latest: MetricsLatest?
+    /// Most recent valid completed user turn (non-warmup, non-cancelled, non-error).
+    @Published public private(set) var lastCompleted: MetricsLatest?
     @Published public private(set) var rolling: RollingMetrics?
     @Published public private(set) var inFlight: [InFlightRequest] = []
     @Published public private(set) var sessions: SessionsPayload?
@@ -3669,6 +3671,7 @@ public final class MTPLXBackendStore: ObservableObject {
         capabilities = nil
         snapshot = nil
         latest = nil
+        lastCompleted = nil
         rolling = nil
         inFlight = []
         sessions = nil
@@ -7090,6 +7093,11 @@ public final class MTPLXBackendStore: ObservableObject {
             applyingMetricsEvent = wasApplyingMetricsEvent
             runDeferredModelUpdateCheckIfIdle()
         }
+        if incoming.rowsUnchanged != true,
+           let completed = Self.lastValidCompletedTurn(in: incoming),
+           lastCompleted != completed {
+            lastCompleted = completed
+        }
         let snapshot = incoming.keepingRows(of: self.snapshot)
         self.snapshot = snapshot
         // Merge the snapshot's `latest` into the existing one rather than
@@ -7233,6 +7241,9 @@ public final class MTPLXBackendStore: ObservableObject {
             // safely replace `latest`.
             let envelope = MetricsLatest(values: payload.values["envelope"]?.objectValue ?? payload.values)
             latest = envelope
+            if Self.isValidCompletedTurn(envelope), lastCompleted != envelope {
+                lastCompleted = envelope
+            }
             // The request is over: its progress frames no longer count as
             // a decode in progress, and the next request's first frame is
             // not held back by this one's throttle.
@@ -7496,6 +7507,8 @@ public final class MTPLXBackendStore: ObservableObject {
                     incoming: means,
                     alpha: alpha
                 )
+        } else if snapToFinal || latest.values["mean_accept_probability_by_depth"] != nil {
+            next.meanAcceptByDepth = []
         }
 
         if next != smoothedMetrics {
@@ -7568,6 +7581,40 @@ public final class MTPLXBackendStore: ObservableObject {
             return false
         }
         return snapshot.inFlight.contains { $0.requestId == incomingRequestID }
+    }
+
+    nonisolated public static func isValidCompletedTurn(
+        _ row: MetricsLatest,
+        inFlight: [InFlightRequest] = []
+    ) -> Bool {
+        let v = row.values
+        guard v["warmup"]?.boolValue != true,
+              v["request_cancelled"]?.boolValue != true,
+              v["stream_error"]?.boolValue != true,
+              v["dashboard_progress_published"]?.boolValue != true
+        else { return false }
+        let finish = v["finish_reason"]?.stringValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if finish == "error" || finish == "cancelled" {
+            return false
+        }
+        if finish == nil || finish?.isEmpty == true {
+            if let rid = v["request_id"]?.stringValue, !rid.isEmpty,
+               inFlight.contains(where: { $0.requestId == rid }) {
+                return false
+            }
+            let tokens = v["completion_tokens"]?.doubleValue ?? v["generated_tokens"]?.doubleValue ?? 0
+            return tokens > 0
+        }
+        return true
+    }
+
+    nonisolated private static func lastValidCompletedTurn(
+        in snapshot: DashboardSnapshot
+    ) -> MetricsLatest? {
+        snapshot.recent.last(where: { isValidCompletedTurn($0, inFlight: snapshot.inFlight) })
+            ?? snapshot.latest.flatMap { isValidCompletedTurn($0, inFlight: snapshot.inFlight) ? $0 : nil }
     }
 
     /// Identity of a finished, non-warmup request receipt, or nil when the

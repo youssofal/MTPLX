@@ -25,11 +25,13 @@ struct AcceptanceSection: View {
         let daemonState: DaemonState
         let healthGenerationMode: String?
         let latest: MetricsLatest?
+        let lastCompleted: MetricsLatest?
         let observedCompletionCount: Int
         let settingsGenerationMode: String?
         let smoothedMetrics: SmoothedMetrics
-        let blockDrafter: BlockDrafterReadout?
+        let drafterLane: DrafterLaneReadout?
         let blockDrafterSupported: Bool
+        let hasInFlight: Bool
     }
 
     @MainActor
@@ -48,13 +50,17 @@ struct AcceptanceSection: View {
                 daemonState: backend.daemonState,
                 healthGenerationMode: backend.health?.generationMode,
                 latest: backend.latest,
+                lastCompleted: backend.lastCompleted,
                 observedCompletionCount: backend.observedCompletionCount,
                 settingsGenerationMode: backend.settings?.generationMode,
                 smoothedMetrics: backend.smoothedMetrics,
-                blockDrafter: BlockDrafterReadout(
+                drafterLane: DrafterLaneReadout.forLive(
+                    inFlight: backend.inFlight,
+                    snapshot: backend.snapshot,
                     health: backend.health,
                     settings: backend.settings,
-                    latest: backend.latest
+                    lastCompleted: backend.lastCompleted,
+                    observedCompletionCount: backend.observedCompletionCount
                 ),
                 blockDrafterSupported: MTPLXComputeMode.isBlockDrafterSupported(
                     forFamily: activeFamily,
@@ -62,20 +68,17 @@ struct AcceptanceSection: View {
                         ? backend.configuredModelHasLocalDrafter
                         : MTPLXComputeMode.hasLocalBlockDrafter(atModelPath: activeModel),
                     hasOptionalDrafter: matchesConfigured && backend.configuredModelHasOptionalDrafter
-                )
+                ),
+                hasInFlight: !backend.inFlight.isEmpty
             )
         })
     }
 
-    /// Last non-empty acceptance rows for the current run. The live
-    /// `accepted_by_depth` payload occasionally arrives empty for a
-    /// frame (a snapshot poll that omits it, or the gap between one
-    /// request finishing and the next starting). Holding the last good
-    /// rows and only animating their widths keeps the bars steady
-    /// instead of collapsing to the empty state and snapping back - the
-    /// "appear / disappear / appear" strobe. Cleared when the daemon
-    /// stops so a fresh session starts clean.
-    @State private var heldRows: [AcceptanceRow] = []
+    /// Last non-empty acceptance rows for the current lane. Retaining them on
+    /// same-lane empty frames prevents flicker without ever displaying stale
+    /// rows from a different drafter lane (e.g. Block Drafter bars under MTP
+    /// or Baseline). Cleared on lane change or daemon stop.
+    @State private var held = HeldAcceptance()
 
     /// Tail of the row-lift stagger. The five `TileRow` tiles consume
     /// indices 0…4, so the Acceptance panel picks up at index 5 and
@@ -90,10 +93,15 @@ struct AcceptanceSection: View {
 
     var body: some View {
         let smoothed = backend.smoothedMetrics
-        let liveRows = acceptanceRows(latest: backend.latest, smoothed: smoothed)
-        // Render the live rows when present, otherwise the last good
-        // rows we held - never an empty collapse mid-run.
-        let rows = liveRows.isEmpty ? heldRows : liveRows
+        let sample = backend.inFlight.isEmpty ? (backend.lastCompleted ?? backend.latest) : backend.latest
+        let resolved = Self.resolveRows(
+            latest: sample,
+            inFlight: backend.inFlight,
+            drafterLane: changes.value.drafterLane,
+            smoothed: smoothed,
+            held: held
+        )
+        let rows = resolved.rows
         let isRunning = backend.daemonState.kind == .running
         let liftAnimation: Animation? = themeStore.reduceMotionPreference
             ? nil
@@ -103,7 +111,7 @@ struct AcceptanceSection: View {
             : Double(Self.liftStaggerIndex) * Motion.surfaceLiftStaggerStep
 
         VStack(alignment: .leading, spacing: 12) {
-            header(smoothed: smoothed)
+            header(meanAcceptance: resolved.meanAcceptance, hasRows: !rows.isEmpty)
 
             if backend.observedCompletionCount > 0, !rows.isEmpty {
                 VStack(spacing: 10) {
@@ -118,8 +126,8 @@ struct AcceptanceSection: View {
                     }
                 }
             } else if let hint = Self.emptyStateText(
-                blockDrafter: changes.value.blockDrafter != nil
-                    || (Brand.isSModeActive && changes.value.blockDrafterSupported),
+                blockDrafter: changes.value.drafterLane?.isBlockDrafter == true
+                    || (changes.value.drafterLane == nil && Brand.isSModeActive && changes.value.blockDrafterSupported),
                 arMode: isARMode,
                 awaitingFirstResponse: backend.observedCompletionCount == 0
             ) {
@@ -135,28 +143,24 @@ struct AcceptanceSection: View {
                 delay: liftDelay
             )
         }
-        .onChange(of: liveRows) { _, newRows in
-            // Hold the last non-empty rows so the bars keep showing the
-            // current/previous request's acceptance and re-render in place
-            // when new rows arrive - never blanking on a new send. Only a
-            // daemon stop clears them (below).
-            if !newRows.isEmpty { heldRows = newRows }
+        .onChange(of: resolved.held) { _, nextHeld in
+            if held != nextHeld { held = nextHeld }
         }
         .onChange(of: backend.daemonState.kind) { _, kind in
-            if kind == .stopped || kind == .crashed { heldRows = [] }
+            if kind == .stopped || kind == .crashed { held = HeldAcceptance() }
         }
     }
 
     @ViewBuilder
-    private func header(smoothed: SmoothedMetrics) -> some View {
+    private func header(meanAcceptance: Double?, hasRows: Bool) -> some View {
         HStack(spacing: 8) {
             Text(tr("ACCEPTANCE"))
                 .font(.system(size: 11, weight: .heavy, design: .monospaced))
                 .tracking(3)
                 .foregroundStyle(Brand.textHighlight)
                 .accessibilityHidden(true)
-            if let blockDrafter = changes.value.blockDrafter {
-                Text(verbatim: blockDrafter.label.uppercased())
+            if let drafterLane = changes.value.drafterLane {
+                Text(verbatim: drafterLane.label.uppercased())
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                     .tracking(1)
                     .foregroundStyle(Brand.textHighlight.opacity(0.55))
@@ -164,7 +168,8 @@ struct AcceptanceSection: View {
             }
             Spacer()
             if backend.observedCompletionCount > 0,
-               let meanAcceptance = smoothed.meanAcceptance {
+               hasRows,
+               let meanAcceptance {
                 Text(tr("mean P=%@", Format.percent(meanAcceptance)))
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .foregroundStyle(Brand.textHighlight.opacity(0.65))
@@ -270,6 +275,9 @@ struct AcceptanceSection: View {
     }
 
     private var isARMode: Bool {
+        if let drafterLane = changes.value.drafterLane {
+            return drafterLane == .baseline
+        }
         let candidates = [
             backend.latest?.values["generation_mode"]?.stringValue,
             backend.settings?.generationMode,
@@ -280,7 +288,7 @@ struct AcceptanceSection: View {
         }
     }
 
-    private struct AcceptanceRow: Identifiable, Equatable {
+    struct AcceptanceRow: Identifiable, Equatable {
         let label: String
         let accepted: Int
         let drafted: Int
@@ -290,36 +298,85 @@ struct AcceptanceSection: View {
         var id: String { label }
     }
 
-    /// Build the rendered rows from raw `accepted`/`drafted` counts and
-    /// the smoothed bar widths / mean probabilities. The counter
-    /// numbers stay precise; the bar width and mean caption read off
-    /// the EMA so the visuals stay steady.
-    private func acceptanceRows(latest: MetricsLatest?, smoothed: SmoothedMetrics) -> [AcceptanceRow] {
-        guard let latest else { return [] }
+    struct HeldAcceptance: Equatable {
+        var rows: [AcceptanceRow] = []
+        var lane: DrafterLaneReadout.LaneKind? = nil
+        var meanAcceptance: Double? = nil
+    }
 
-        let counters = latest.acceptanceCounterRows()
-        guard !counters.isEmpty else { return [] }
-
-        let smoothedRates = smoothed.acceptanceRateByDepth
-        let smoothedMeans = smoothed.meanAcceptByDepth
-        // Per-position counters are renamed; the one-row total keeps "ALL".
-        let blockDrafter = changes.value.blockDrafter != nil
-        let total = tr("ALL")
-
-        return counters.enumerated().map { idx, counter in
-            let smoothedRate = smoothedRates.indices.contains(idx)
-                ? smoothedRates[idx]
-                : counter.rate
-            let mean = smoothedMeans.indices.contains(idx) ? smoothedMeans[idx] : nil
-            return AcceptanceRow(
-                label: blockDrafter && counter.label != total
-                    ? BlockDrafterReadout.positionLabel(idx)
-                    : counter.label,
-                accepted: counter.accepted,
-                drafted: counter.drafted,
-                rate: smoothedRate,
-                meanProbability: mean
-            )
+    private static func matchesInFlight(_ latest: MetricsLatest, inFlight: [InFlightRequest]) -> Bool {
+        if let rid = latest.values["request_id"]?.stringValue, !rid.isEmpty {
+            return inFlight.contains { $0.requestId == rid }
         }
+        return latest.values["dashboard_progress_published"]?.boolValue == true
+    }
+
+    /// Build rendered rows and updated same-lane hold state. Clears held rows
+    /// on Baseline or any cross-lane switch, suppresses stale means when the
+    /// sample supplies none, and keeps same-lane anti-flicker on empty frames.
+    static func resolveRows(
+        latest: MetricsLatest?,
+        inFlight: [InFlightRequest],
+        drafterLane: DrafterLaneReadout?,
+        smoothed: SmoothedMetrics,
+        held: HeldAcceptance
+    ) -> (rows: [AcceptanceRow], meanAcceptance: Double?, held: HeldAcceptance) {
+        let activeLane = drafterLane?.laneKind
+        if activeLane == .baseline {
+            return ([], nil, HeldAcceptance())
+        }
+        let latestLane = DrafterLaneReadout.fromTurn(latest)?.laneKind
+        var liveRows: [AcceptanceRow] = []
+        var liveMean: Double? = nil
+        if let latest {
+            let matchesActive = !inFlight.isEmpty && matchesInFlight(latest, inFlight: inFlight)
+            let laneConflicts = (activeLane != nil && latestLane != nil && latestLane != activeLane)
+                || (!inFlight.isEmpty && !matchesActive && (activeLane == nil || latestLane != activeLane))
+            let counters = laneConflicts ? [] : latest.acceptanceCounterRows()
+            if !counters.isEmpty {
+                let smoothedRates = smoothed.acceptanceRateByDepth
+                let sampleMeans = latest.meanAcceptByDepth ?? []
+                let smoothedMeans = smoothed.meanAcceptByDepth
+                let useSmoothedMeans = !sampleMeans.isEmpty && smoothedMeans.count == sampleMeans.count
+                // Per-position counters are renamed; the one-row total keeps "ALL".
+                let isBlock = (latestLane ?? activeLane) == .blockDrafter
+                let total = tr("ALL")
+                liveRows = counters.enumerated().map { idx, counter in
+                    let smoothedRate = smoothedRates.count == counters.count
+                        ? smoothedRates[idx]
+                        : counter.rate
+                    let mean: Double?
+                    if counter.label == total || sampleMeans.isEmpty {
+                        mean = nil
+                    } else if useSmoothedMeans {
+                        mean = smoothedMeans[idx]
+                    } else {
+                        mean = sampleMeans.indices.contains(idx) ? sampleMeans[idx] : nil
+                    }
+                    return AcceptanceRow(
+                        label: isBlock && counter.label != total
+                            ? BlockDrafterReadout.positionLabel(idx)
+                            : counter.label,
+                        accepted: counter.accepted,
+                        drafted: counter.drafted,
+                        rate: smoothedRate,
+                        meanProbability: mean
+                    )
+                }
+                if !sampleMeans.isEmpty {
+                    liveMean = useSmoothedMeans
+                        ? smoothed.meanAcceptance
+                        : sampleMeans.reduce(0.0, +) / Double(sampleMeans.count)
+                }
+            }
+        }
+        if !liveRows.isEmpty {
+            let rowLane = activeLane ?? latestLane
+            return (liveRows, liveMean, HeldAcceptance(rows: liveRows, lane: rowLane, meanAcceptance: liveMean))
+        }
+        if !held.rows.isEmpty, let heldLane = held.lane, let activeLane, heldLane == activeLane {
+            return (held.rows, held.meanAcceptance, held)
+        }
+        return ([], nil, HeldAcceptance())
     }
 }

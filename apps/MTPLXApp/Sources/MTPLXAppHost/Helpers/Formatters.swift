@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import MTPLXAppCore
 
@@ -114,6 +115,14 @@ enum Format {
         let prefix = id.hasPrefix("chatcmpl-") ? "chatcmpl-" : "req_"
         let start = id.hasPrefix(prefix) ? prefix.count : 0
         return "#" + id.dropFirst(start).prefix(8)
+    }
+
+    /// Short anonymous SHA-256 fingerprint (8 hex chars) so colliding prefixes stay distinct and private.
+    static func sessionFingerprint(_ id: String?) -> String {
+        guard let trimmed = id?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else { return "--" }
+        return SHA256.hash(data: Data(trimmed.utf8))
+            .prefix(4).map { String(format: "%02x", $0) }.joined()
     }
 
     /// "now", "3s ago", "12m ago". Used for last-access / age timestamps.

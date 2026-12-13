@@ -594,6 +594,7 @@ public struct InFlightRequest: Codable, Equatable, Sendable, Identifiable {
     public var lastProgress: DynamicObject
     public var prefillState: PrefillState?
     public var cancelled: Bool
+    public var executedSpeculationMode: String? = nil
 
     public var generatedTokens: Int? {
         lastProgress.values["completion_tokens"]?.intValue ?? lastProgress.values["generated_tokens"]?.intValue
@@ -617,6 +618,7 @@ public struct InFlightRequest: Codable, Equatable, Sendable, Identifiable {
         case lastProgress = "last_progress"
         case prefillState = "prefill_state"
         case cancelled
+        case executedSpeculationMode = "executed_speculation_mode"
     }
 }
 

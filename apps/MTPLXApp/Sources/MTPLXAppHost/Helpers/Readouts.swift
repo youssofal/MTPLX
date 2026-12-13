@@ -719,7 +719,7 @@ struct CoolingTierReadout: Equatable {
 /// as a range (`M=4-8`); before any request the configured width or the
 /// range of widths it may pick from is shown; a daemon that names no width
 /// reads `Block Drafter` alone.
-struct BlockDrafterReadout: Equatable {
+struct BlockDrafterReadout: Equatable, Sendable {
     /// "4", "4-8", or nil when the daemon names no width.
     let width: String?
 
@@ -731,6 +731,8 @@ struct BlockDrafterReadout: Equatable {
     /// The row label of one draft position: B1 is the first drafted token
     /// of a block. Replaces D1, D2, D3, which name MTP heads.
     static func positionLabel(_ index: Int) -> String { "B\(index + 1)" }
+
+    init(width: String?) { self.width = width }
 
     init?(health: HealthPayload?, settings: MutableSettings?, latest: MetricsLatest? = nil) {
         let runtime = health?.effectiveSModeRuntime
@@ -811,6 +813,244 @@ struct BlockDrafterReadout: Equatable {
         guard case let .object(object)? = value else { return nil }
         return object.compactMapValues(\.intValue)
     }
+
+    /// Observed width for a single completed turn only; never inherits history or global config.
+    static func turnWidth(_ latest: MetricsLatest) -> String? {
+        widthText(
+            requestCounts: widthCounts(latest.values["verify_width_counts"]),
+            requestWidth: latest.values["block_draft_width"]?.intValue
+        )
+    }
+}
+
+/// Active-vs-completed-vs-configured drafter label for Live and Activity HUD.
+enum DrafterLaneReadout: Equatable, Sendable {
+    enum LaneKind: Equatable, Sendable {
+        case blockDrafter
+        case mtp
+        case baseline
+        case batching
+    }
+
+    case blockDrafter(BlockDrafterReadout)
+    case mtp(depth: Int?)
+    case baseline
+    case batching
+
+    var laneKind: LaneKind {
+        switch self {
+        case .blockDrafter: .blockDrafter
+        case .mtp: .mtp
+        case .baseline: .baseline
+        case .batching: .batching
+        }
+    }
+    var block: BlockDrafterReadout? { if case .blockDrafter(let b) = self { b } else { nil } }
+    var isBlockDrafter: Bool { block != nil }
+
+    var label: String {
+        switch self {
+        case .blockDrafter(let b): b.label
+        case .mtp(let depth): depth.map { tr("MTP D%lld", $0) } ?? tr("MTP")
+        case .baseline: tr("Baseline")
+        case .batching: tr("Batching")
+        }
+    }
+
+    private static func modeOf(_ raw: String?) -> String? {
+        guard let key = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased().replacingOccurrences(of: "_", with: "-"), !key.isEmpty else { return nil }
+        if SModeRuntimeHealth.namesBlockDrafter(key) { return "block-drafter" }
+        if key == "off" || key == "ar" || key == "none" { return "off" }
+        if key == "mtp" || key == "native-mtp" || key.hasPrefix("dspark") { return "mtp" }
+        return nil
+    }
+
+    private static func resolved(mode: String, depth: Int?, blockWidth: String?) -> DrafterLaneReadout {
+        switch mode {
+        case "block-drafter": .blockDrafter(BlockDrafterReadout(width: blockWidth))
+        case "mtp": .mtp(depth: (depth ?? 0) > 0 ? depth : nil)
+        default: .baseline
+        }
+    }
+
+    private static func soleCoveredDepth(from counts: [Int: Int], totalRounds: Int) -> Int? {
+        let positive = counts.filter { $0.key > 0 && $0.value > 0 }
+        guard positive.count == 1, let entry = positive.first else { return nil }
+        return (totalRounds <= 0 || entry.value >= totalRounds) ? entry.key : nil
+    }
+
+    private static func hasTurnCounters(_ latest: MetricsLatest) -> Bool {
+        let keys = [
+            "verify_calls", "v3_decode_rounds", "drafted_tokens",
+            "accepted_drafts", "rejected_drafts", "drafted_by_depth",
+            "accepted_by_depth", "context_copy_rounds",
+            "qwen4_mtp_receipt", "inkling_draft_sampling", "inkling_target_draw",
+        ]
+        return keys.contains { key in
+            guard let val = latest.values[key] else { return false }
+            return val != .null
+        }
+    }
+
+    /// Sole observed MTP depth when per-round histograms cover the turn; nil on mixed or
+    /// unattributed counted turns. Preserves the narrow legacy label-only case with no counters.
+    static func observedMtpDepth(in latest: MetricsLatest) -> Int? {
+        if let receipt = latest.values["qwen4_mtp_receipt"]?.objectValue {
+            var counts: [Int: Int] = [:]
+            for (k, v) in receipt where k.hasPrefix("depth_") {
+                if let d = Int(k.dropFirst(6)), let c = v.intValue, d > 0, c > 0 {
+                    counts[d, default: 0] += c
+                }
+            }
+            let total = max(
+                receipt["rounds"]?.intValue ?? 0,
+                latest.values["v3_decode_rounds"]?.intValue ?? 0,
+                latest.verifyCalls ?? 0
+            )
+            return soleCoveredDepth(from: counts, totalRounds: total)
+        }
+        if let choices = latest.values["inkling_draft_sampling"]?.objectValue?["depth_choices"]?.objectValue {
+            var counts: [Int: Int] = [:]
+            for (k, v) in choices {
+                if let d = Int(k), let c = v.intValue, d > 0, c > 0 {
+                    counts[d, default: 0] += c
+                }
+            }
+            return soleCoveredDepth(from: counts, totalRounds: latest.verifyCalls ?? 0)
+        }
+        if let byDepth = latest.draftedByDepth, !byDepth.isEmpty {
+            let positive = byDepth.prefix(while: { $0 > 0 })
+            let hasTrailingPositive = byDepth.dropFirst(positive.count).contains(where: { $0 > 0 })
+            guard !positive.isEmpty, !hasTrailingPositive,
+                  let first = positive.first,
+                  positive.allSatisfy({ $0 == first }) else { return nil }
+            let total = max(latest.verifyCalls ?? 0, latest.values["v3_decode_rounds"]?.intValue ?? 0)
+            return (total <= 0 || first >= total) ? positive.count : nil
+        }
+        guard !hasTurnCounters(latest) else { return nil }
+        for candidate in [
+            latest.mtpDepth,
+            latest.speculativeDepth,
+            latest.requestEffectiveMtpDepth,
+            latest.requestDepth,
+        ] {
+            if let d = candidate, d > 0 { return d }
+        }
+        return nil
+    }
+
+    private static func inklingTurnMode(_ latest: MetricsLatest) -> String? {
+        let targetDraw = latest.values["inkling_target_draw"]?.stringValue
+        let sampling = latest.values["inkling_draft_sampling"]?.objectValue
+        guard targetDraw != nil || sampling != nil else { return nil }
+        let hints = [
+            sampling?["drafter"]?.stringValue,
+            sampling?["proposal_route"]?.stringValue,
+            targetDraw,
+        ]
+        if hints.contains(where: SModeRuntimeHealth.namesBlockDrafter) {
+            return "block-drafter"
+        }
+        let gen = modeOf(latest.values["generation_mode"]?.stringValue ?? latest.requestGenerationMode)
+        return gen == "off" ? "off" : "mtp"
+    }
+
+    static func fromTurn(_ latest: MetricsLatest?) -> DrafterLaneReadout? {
+        guard let latest else { return nil }
+        let smode = latest.values["smode_runtime"]?.objectValue
+            ?? latest.values["runtime_receipt"]?.objectValue?["smode_runtime"]?.objectValue
+        let explicitMode = [
+            latest.values["executed_speculation_mode"]?.stringValue,
+            smode?["speculation_executed"]?.stringValue,
+        ].compactMap(modeOf).first
+        let mode: String?
+        if let explicitMode {
+            mode = explicitMode
+        } else if let inklingMode = inklingTurnMode(latest) {
+            mode = inklingMode
+        } else if latest.values["block_draft_used"]?.boolValue == true {
+            mode = "block-drafter"
+        } else if latest.values["block_drafter_bypassed"]?.boolValue == true
+            || latest.values["block_draft_used"]?.boolValue == false {
+            let gen = modeOf(latest.values["generation_mode"]?.stringValue ?? latest.requestGenerationMode)
+            mode = gen == "off" ? "off" : "mtp"
+        } else {
+            mode = [
+                smode?["speculation_active"]?.stringValue,
+                latest.values["generation_mode"]?.stringValue,
+                latest.requestGenerationMode,
+            ].compactMap(modeOf).first
+        }
+        if let mode {
+            return resolved(
+                mode: mode,
+                depth: mode == "mtp" ? observedMtpDepth(in: latest) : nil,
+                blockWidth: mode == "block-drafter" ? BlockDrafterReadout.turnWidth(latest) : nil
+            )
+        }
+        if let width = BlockDrafterReadout.turnWidth(latest) {
+            return .blockDrafter(BlockDrafterReadout(width: width))
+        }
+        return nil
+    }
+
+    /// Live lane from matched V3 slots or explicit in-flight stamps only; nil when unreported.
+    static func active(
+        inFlight: [InFlightRequest], snapshot: DashboardSnapshot?
+    ) -> DrafterLaneReadout? {
+        guard !inFlight.isEmpty else { return nil }
+        let ids = Set(inFlight.map(\.requestId))
+        var slots: [String: [String: JSONValue]] = [:]
+        for item in snapshot?.scheduler?.values["v3_scheduler"]?.objectValue?["active_slots"]?.arrayValue ?? [] {
+            if let obj = item.objectValue, let id = obj["request_id"]?.stringValue, ids.contains(id) {
+                slots[id] = obj
+            }
+        }
+        var modes: Set<String> = []
+        var hasUnstampedNonV3 = false
+        var hasNeutralDecodeSlot = false
+        for req in inFlight {
+            let slot = slots[req.requestId]
+            let mode = modeOf(slot?["executed_speculation_mode"]?.stringValue ?? req.executedSpeculationMode)
+            if let mode {
+                modes.insert(mode)
+            } else if let slot {
+                if slot["phase"]?.stringValue != "prefill" {
+                    hasNeutralDecodeSlot = true
+                }
+            } else {
+                hasUnstampedNonV3 = true
+            }
+        }
+        if modes.count > 1 || hasNeutralDecodeSlot { return .batching }
+        if hasUnstampedNonV3 && slots.isEmpty { return nil }
+        if let mode = modes.first {
+            return resolved(mode: mode, depth: nil, blockWidth: nil)
+        }
+        return slots.isEmpty ? nil : .batching
+    }
+
+    static func forLive(
+        inFlight: [InFlightRequest],
+        snapshot: DashboardSnapshot?,
+        health: HealthPayload?,
+        settings: MutableSettings?,
+        lastCompleted: MetricsLatest? = nil,
+        observedCompletionCount: Int
+    ) -> DrafterLaneReadout? {
+        if !inFlight.isEmpty {
+            return active(inFlight: inFlight, snapshot: snapshot)
+        }
+        if let lastCompleted {
+            return fromTurn(lastCompleted)
+        }
+        if observedCompletionCount > 0 {
+            return nil
+        }
+        return BlockDrafterReadout(health: health, settings: settings, latest: nil)
+            .map { .blockDrafter($0) }
+    }
 }
 
 // MARK: - Activity truthfulness readouts
@@ -840,7 +1080,8 @@ enum AgentLaneReadout {
         latest: MetricsLatest?,
         snapshotResolvedEffort: String? = nil,
         snapshotSettingsEffort: String? = nil,
-        blockDrafter: BlockDrafterReadout? = nil
+        blockDrafter: BlockDrafterReadout? = nil,
+        drafterLane: DrafterLaneReadout? = nil
     ) -> String {
         guard let latest else { return tr("No agent lane data yet.") }
         var parts: [String] = []
@@ -849,15 +1090,19 @@ enum AgentLaneReadout {
         }
         if let blockDrafter {
             parts.append(blockDrafter.label)
-        } else {
-            if let mode = latest.requestGenerationMode, !mode.isEmpty {
-                parts.append(mode.uppercased())
-            }
-            if let depth = latest.requestEffectiveMtpDepth
-                ?? latest.requestDepth
-                ?? latest.mtpDepth
-                ?? latest.speculativeDepth {
-                parts.append(tr("depth %lld", depth))
+        } else if let lane = drafterLane ?? DrafterLaneReadout.fromTurn(latest) {
+            switch lane {
+            case .blockDrafter(let b):
+                parts.append(b.label)
+            case .baseline:
+                parts.append(tr("Baseline"))
+            case .batching:
+                parts.append(tr("Batching"))
+            case .mtp(let depth):
+                parts.append("MTP")
+                if let depth {
+                    parts.append(tr("depth %lld", depth))
+                }
             }
         }
         if let reasoning = latest.requestReasoningMode, !reasoning.isEmpty {

@@ -23870,6 +23870,20 @@ def _session_served_before(state: "ServerState", session_id: str | None) -> bool
     return bool(session is not None and getattr(session, "committed_token_ids", ()))
 
 
+def _note_in_flight_speculation(
+    state: Any,
+    request_id: str | None,
+    mode: str | None,
+) -> None:
+    """Stamp a known non-V3 speculation lane on an in-flight handle once at start."""
+    if not request_id:
+        return
+    in_flight = getattr(getattr(state, "dashboard", None), "in_flight", None)
+    update = getattr(in_flight, "update_speculation", None)
+    if callable(update):
+        update(str(request_id), mode)
+
+
 def _dashboard_publish_progress(
     state: "ServerState",
     *,
@@ -45351,6 +45365,11 @@ def _run_inkling_mtp_batch_generation_dispatched(
         request_id=_smart_fan_request_id(req_id, "inklingbatch"),
         request_observability=request_observability,
     )
+    if (
+        getattr(state.runtime, "dflash2", None) is None
+        and getattr(state.runtime, "drafter", None) is not None
+    ):
+        _note_in_flight_speculation(state, req_id, "mtp")
     state.begin_foreground()
     try:
         future = service.submit(req)
@@ -48194,6 +48213,7 @@ def _run_generation_dispatched(
             seed_is_explicit=seed_is_explicit,
         )
         ar_request_id = response_id or job.request_id
+        _note_in_flight_speculation(state, ar_request_id, "off")
         smart_fan_lease = _begin_smart_fan_request(
             state,
             request_id=_smart_fan_request_id(ar_request_id, "arbatch"),
@@ -49128,6 +49148,7 @@ def _run_generation_steps(
                     else None
                 )
                 if effective_mode == "ar":
+                    _note_in_flight_speculation(state, _rt_rid, "off")
                     if vision_splice is not None:
                         vision_splice.reset()
                     out = generate_ar(
@@ -49264,6 +49285,17 @@ def _run_generation_steps(
                         compute_mode=getattr(state, "compute_mode", None),
                         speculation_mode=getattr(state.args, "speculation", None),
                     )
+                    _backend_id = getattr(state.runtime, "backend_id", None)
+                    if _admission_block_draft_active:
+                        _note_in_flight_speculation(state, _rt_rid, "block-drafter")
+                    elif _backend_id == "inkling2_loop":
+                        if (
+                            getattr(state.runtime, "dflash2", None) is None
+                            and getattr(state.runtime, "drafter", None) is not None
+                        ):
+                            _note_in_flight_speculation(state, _rt_rid, "mtp")
+                    elif _backend_id != "gemma4_assistant":
+                        _note_in_flight_speculation(state, _rt_rid, "mtp")
                     if stream_mode:
                         # One stream of the hub: the prompt read here (the decoding
                         # streams' rounds between its chunks), then one yield a round.

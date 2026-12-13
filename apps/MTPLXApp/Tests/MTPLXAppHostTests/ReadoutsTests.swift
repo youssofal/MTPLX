@@ -1,3 +1,4 @@
+import Foundation
 import XCTest
 
 @testable import MTPLXAppCore
@@ -224,5 +225,323 @@ final class ReadoutsTests: XCTestCase {
             textThinking.summary,
             "thought for \(Format.duration(372.0)), \(Format.integer(14_200)) tokens · first answer at \(Format.duration(373.0))"
         )
+    }
+
+    // MARK: Live drafter lane truth, observed depth, same-lane bars & session badges
+
+    func testSessionFingerprintDistinguishesCollidingPrefixesAndPreservesPrivacy() {
+        let hex = CharacterSet(charactersIn: "0123456789abcdef")
+        let ids = [
+            "pi-2026-12-13-workspace-alpha", "pi-2026-12-13-workspace-beta",
+            "019b1234-aaaa-7000-8000-000000000001", "019b1234-bbbb-7000-8000-000000000002",
+            "proj/secret-alice/session", "proj/secret-bob/session",
+        ]
+        let badges = ids.map { Format.sessionFingerprint($0) }
+        XCTAssertEqual(Set(badges).count, ids.count)
+        for badge in badges {
+            XCTAssertEqual(badge.count, 8, badge)
+            XCTAssertTrue(badge.unicodeScalars.allSatisfy { hex.contains($0) }, badge)
+        }
+        XCTAssertEqual(Format.sessionFingerprint(ids[0]), Format.sessionFingerprint("  \(ids[0])\n"))
+        XCTAssertFalse(Format.sessionFingerprint("proj/secret-alice/session").contains("alice"))
+        XCTAssertEqual(Format.sessionFingerprint(nil), "--")
+        XCTAssertEqual(Format.sessionFingerprint("   "), "--")
+    }
+
+    private func blockDrafterHealth() throws -> HealthPayload {
+        try JSONDecoder().decode(HealthPayload.self, from: Data("""
+        {
+          "ok": true, "model": "qwen4", "model_path": "/m", "generation_mode": "block-drafter",
+          "load_mtp": true, "mtp_enabled": true, "depth": 2, "profile": {}, "context_window": 1048576,
+          "active_requests": 0, "reasoning_parser": "qwen4",
+          "smode_runtime": {
+            "mode": "smode_std", "speculation_active": "block-drafter",
+            "block_size": 4, "depth_candidates": [4, 8],
+            "active_block_width": 6, "last_verify_width_counts": {"4": 33, "8": 20}
+          }
+        }
+        """.utf8))
+    }
+
+    private func snapshotWith(
+        inFlight: [InFlightRequest] = [],
+        slots: [[String: JSONValue]]? = nil,
+        recent: [MetricsLatest] = [],
+        rowsUnchanged: Bool? = nil
+    ) throws -> DashboardSnapshot {
+        var snap = try JSONDecoder().decode(DashboardSnapshot.self, from: Data("""
+        {
+          "ts":1,"model_id":"qwen4","profile":{},"context_window":1048576,"active_requests":0,"in_flight":[],"recent":[],
+          "rolling":{"window_s":1,"count":0,"history":[],"live_history":[],"sticky_all_time_max":0},
+          "lifetime":{"started_at_s":0,"uptime_s":1,"prompt_tokens_total":0,"completion_tokens_total":0,
+                      "cached_tokens_total":0,"tokens_total":0,"requests_total":0,"cancelled_total":0},
+          "sessions":{"sessions":[],"count":0},"session_bank":{},"mem":{"ok":true},"machine":{},"uptime_s":1,"settings":{}
+        }
+        """.utf8))
+        snap.inFlight = inFlight
+        snap.activeRequests = inFlight.count
+        snap.recent = recent
+        snap.latest = recent.last
+        snap.rowsUnchanged = rowsUnchanged
+        if let slots {
+            snap.scheduler = DynamicObject(values: [
+                "v3_scheduler": .object(["active_slots": .array(slots.map(JSONValue.object))])
+            ])
+        }
+        return snap
+    }
+
+    private func flight(_ id: String, mode: String? = nil) -> InFlightRequest {
+        InFlightRequest(
+            requestId: id, startedS: 0, ageS: 1, promptPreview: "",
+            lastProgress: DynamicObject(), cancelled: false,
+            executedSpeculationMode: mode
+        )
+    }
+
+    func testDrafterLaneShowsActiveV3MTPAndNeverGuessesBlockOnUnstampedRequests() throws {
+        L10n.activate(.english)
+        let health = try blockDrafterHealth()
+        // Pre-first-turn idle keeps configured capability readout.
+        XCTAssertEqual(
+            DrafterLaneReadout.forLive(
+                inFlight: [], snapshot: nil, health: health, settings: nil,
+                lastCompleted: nil, observedCompletionCount: 0
+            )?.label,
+            "Block Drafter \u{00B7} M=4-8"
+        )
+        // Four overlapping Qwen4 V3 MTP requests read as plain MTP, never global Block Drafter.
+        let ids = ["r1", "r2", "r3", "r4"]
+        let fourInFlight = ids.map { flight($0) }
+        let mtpSlots = ids.map { [
+            "request_id": JSONValue.string($0), "phase": .string("decode_ready"),
+            "executed_speculation_mode": .string("mtp"),
+        ] }
+        XCTAssertEqual(
+            DrafterLaneReadout.forLive(
+                inFlight: fourInFlight + [flight("queued-5")], snapshot: try snapshotWith(slots: mtpSlots),
+                health: health, settings: nil, observedCompletionCount: 1
+            ),
+            .mtp(depth: nil)
+        )
+        // Prefill V3 slots, neutral/mixed decode slots, and mixed MTP+AR cohorts show Batching.
+        let prefillSlots = ids.map { ["request_id": JSONValue.string($0), "phase": .string("prefill")] }
+        XCTAssertEqual(DrafterLaneReadout.active(inFlight: fourInFlight, snapshot: try snapshotWith(slots: prefillSlots)), .batching)
+        let neutralDecode: [[String: JSONValue]] = [
+            ["request_id": .string("r1"), "phase": .string("decode_ready"), "executed_speculation_mode": .string("mtp")],
+            ["request_id": .string("r2"), "phase": .string("decode_ready")],
+        ]
+        XCTAssertEqual(DrafterLaneReadout.active(inFlight: [flight("r1"), flight("r2")], snapshot: try snapshotWith(slots: neutralDecode)), .batching)
+        let mixedMode: [[String: JSONValue]] = [
+            ["request_id": .string("r1"), "executed_speculation_mode": .string("mtp")],
+            ["request_id": .string("r2"), "executed_speculation_mode": .string("off")],
+        ]
+        XCTAssertEqual(DrafterLaneReadout.active(inFlight: [flight("r1"), flight("r2")], snapshot: try snapshotWith(slots: mixedMode)), .batching)
+        XCTAssertEqual(DrafterLaneReadout.active(inFlight: [flight("r1", mode: "off")], snapshot: nil), .baseline)
+        // Known solo block shows plain Block Drafter (no stale width); unstamped non-V3 stays nil.
+        XCTAssertEqual(
+            DrafterLaneReadout.forLive(
+                inFlight: [flight("solo", mode: "block-drafter")],
+                snapshot: try snapshotWith(slots: mtpSlots),
+                health: health, settings: nil, observedCompletionCount: 1
+            )?.label,
+            "Block Drafter"
+        )
+        XCTAssertNil(DrafterLaneReadout.forLive(
+            inFlight: [flight("ink-live")], snapshot: try snapshotWith(slots: []),
+            health: health, settings: nil, observedCompletionCount: 1
+        ))
+        let decoded = try JSONDecoder().decode(InFlightRequest.self, from: Data("""
+        {"request_id":"r9","started_s":1,"age_s":0.5,"prompt_preview":"","last_progress":{},"cancelled":false,
+         "executed_speculation_mode":"mtp"}
+        """.utf8))
+        XCTAssertEqual(decoded.executedSpeculationMode, "mtp")
+    }
+
+    func testCompletedTurnObservedDepthInklingHonestyAndLegacyFallback() {
+        L10n.activate(.english)
+        // Qwen4 V3 sole observed depth_1 beats ceiling depth 2; mixed or incomplete stays plain MTP.
+        let qwenD1 = row([
+            "request_client_hint": .string("pi"), "executed_speculation_mode": .string("mtp"),
+            "request_effective_mtp_depth": .number(2), "mtp_depth": .number(2),
+            "v3_decode_rounds": .number(120), "verify_calls": .number(120),
+            "qwen4_mtp_receipt": .object(["depth_1": .number(120), "rounds": .number(120)]),
+        ])
+        let d1Lane = DrafterLaneReadout.fromTurn(qwenD1)
+        XCTAssertEqual(d1Lane, .mtp(depth: 1))
+        let d1Agent = AgentLaneReadout.text(latest: qwenD1, drafterLane: d1Lane)
+        XCTAssertTrue(d1Agent.contains("MTP") && d1Agent.contains("depth 1") && !d1Agent.contains("depth 2"), d1Agent)
+
+        let qwenMixed = row([
+            "executed_speculation_mode": .string("mtp"), "mtp_depth": .number(2), "verify_calls": .number(732),
+            "qwen4_mtp_receipt": .object(["depth_1": .number(722), "depth_2": .number(10), "rounds": .number(732)]),
+        ])
+        XCTAssertEqual(DrafterLaneReadout.fromTurn(qwenMixed), .mtp(depth: nil))
+
+        let qwenIncomplete = row([
+            "executed_speculation_mode": .string("mtp"), "mtp_depth": .number(2), "v3_decode_rounds": .number(80),
+            "qwen4_mtp_receipt": .object(["depth_1": .number(50), "rounds": .number(50)]),
+        ])
+        XCTAssertEqual(DrafterLaneReadout.fromTurn(qwenIncomplete), .mtp(depth: nil))
+
+        // Counted Inkling batched MTP turn with copy rounds and no histogram must stay plain MTP (never D3 or Block Drafter).
+        let inklingCountedNoHist = row([
+            "generation_mode": .string("mtp"), "request_generation_mode": .string("mtp"),
+            "mtp_depth": .number(3), "request_effective_mtp_depth": .number(3), "speculative_depth": .number(3),
+            "verify_calls": .number(1711), "drafted_tokens": .number(5837), "context_copy_rounds": .number(140),
+            "accepted_by_depth": .array([]), "drafted_by_depth": .array([]),
+            "inkling_draft_sampling": .object(["history": .object(["requested": .string("dflash2"), "actual": .string("dflash2")])]),
+            "smode_runtime": .object(["speculation_active": .string("block-drafter"), "active_block_width": .number(6)]),
+        ])
+        XCTAssertEqual(DrafterLaneReadout.fromTurn(inklingCountedNoHist), .mtp(depth: nil))
+        XCTAssertFalse(AgentLaneReadout.text(latest: inklingCountedNoHist).contains("depth 3"))
+
+        // Inkling batched DFlash2 keeps plain Block Drafter (no stale widths); solo DFlash2 keeps its own widths.
+        let inklingBatchDFlash2 = row([
+            "generation_mode": .string("mtp"), "verify_width_counts": .object([:]), "block_draft_width": .null,
+            "inkling_target_draw": .string("dflash2_tree_verify"),
+            "inkling_draft_sampling": .object(["drafter": .string("dflash2")]),
+            "smode_runtime": .object(["speculation_active": .string("block-drafter"), "last_verify_width_counts": .object(["6": .number(2)])]),
+        ])
+        XCTAssertEqual(DrafterLaneReadout.fromTurn(inklingBatchDFlash2)?.label, "Block Drafter")
+        let inklingSoloDFlash2 = row([
+            "generation_mode": .string("block-drafter"),
+            "verify_width_counts": .object(["4": .number(10), "8": .number(5)]),
+            "inkling_target_draw": .string("dflash2_tree_verify"),
+        ])
+        XCTAssertEqual(DrafterLaneReadout.fromTurn(inklingSoloDFlash2)?.label, "Block Drafter \u{00B7} M=4-8")
+
+        // Inkling depth_choices distinguishes mixed vs sole covered; narrow label-only legacy still reads depth.
+        let inklingMixedChoices = row([
+            "executed_speculation_mode": .string("mtp"), "verify_calls": .number(15), "inkling_target_draw": .string("device_ratio"),
+            "inkling_draft_sampling": .object(["depth_choices": .object(["2": .number(10), "3": .number(5)])]),
+        ])
+        XCTAssertEqual(DrafterLaneReadout.fromTurn(inklingMixedChoices), .mtp(depth: nil))
+        let inklingSoleChoices = row([
+            "inkling_target_draw": .string("device_ratio"), "verify_calls": .number(20),
+            "inkling_draft_sampling": .object(["depth_choices": .object(["3": .number(20)])]),
+        ])
+        XCTAssertEqual(DrafterLaneReadout.fromTurn(inklingSoleChoices), .mtp(depth: 3))
+        let legacyLabelOnly = row(["request_generation_mode": .string("mtp"), "mtp_depth": .number(2)])
+        XCTAssertEqual(DrafterLaneReadout.fromTurn(legacyLabelOnly), .mtp(depth: 2))
+        XCTAssertEqual(DrafterLaneReadout.fromTurn(row(["executed_speculation_mode": .string("off"), "request_generation_mode": .string("mtp")])), .baseline)
+    }
+
+    @MainActor
+    func testAcceptanceSectionClearsCrossLaneBarsAndSuppressesStaleMeans() {
+        L10n.activate(.english)
+        let blockTurn = row([
+            "request_id": .string("blk-1"), "generation_mode": .string("block-drafter"),
+            "accepted_by_depth": .array([.number(40), .number(30)]),
+            "drafted_by_depth": .array([.number(50), .number(50)]),
+            "verify_width_counts": .object(["4": .number(50)]), "finish_reason": .string("stop"),
+        ])
+        let step1 = AcceptanceSection.resolveRows(
+            latest: blockTurn, inFlight: [], drafterLane: .blockDrafter(BlockDrafterReadout(width: "4")),
+            smoothed: SmoothedMetrics(), held: AcceptanceSection.HeldAcceptance()
+        )
+        XCTAssertEqual(step1.rows.map(\.label), ["B1", "B2"])
+
+        // Same-lane empty progress frame retains B1/B2; cross-lane switches clear immediately.
+        let emptyProgress = row(["request_id": .string("blk-2"), "dashboard_progress_published": .bool(true)])
+        XCTAssertEqual(
+            AcceptanceSection.resolveRows(
+                latest: emptyProgress, inFlight: [flight("blk-2", mode: "block-drafter")],
+                drafterLane: .blockDrafter(BlockDrafterReadout(width: nil)),
+                smoothed: SmoothedMetrics(), held: step1.held
+            ).rows.map(\.label),
+            ["B1", "B2"]
+        )
+        let nextLanes: [DrafterLaneReadout?] = [.mtp(depth: nil), .batching, .baseline, nil]
+        for nextLane in nextLanes {
+            let cleared = AcceptanceSection.resolveRows(
+                latest: blockTurn, inFlight: [flight("next-1")], drafterLane: nextLane,
+                smoothed: SmoothedMetrics(), held: step1.held
+            )
+            XCTAssertTrue(cleared.rows.isEmpty)
+            XCTAssertNil(cleared.meanAcceptance)
+        }
+
+        // Aggregate-only ALL sample must not inherit stale per-depth means or mismatched bar rates.
+        let staleSmoothed = SmoothedMetrics(
+            acceptanceRateByDepth: [0.75, 0.50, 0.50],
+            meanAcceptByDepth: [0.74, 0.49, 0.49]
+        )
+        let aggregateTurn = row([
+            "request_id": .string("v3-39"), "executed_speculation_mode": .string("mtp"),
+            "accepted_drafts": .number(445), "drafted_tokens": .number(576),
+            "accepted_by_depth": .array([]), "drafted_by_depth": .array([]),
+            "mean_accept_probability_by_depth": .array([]), "finish_reason": .string("stop"),
+        ])
+        let agg = AcceptanceSection.resolveRows(
+            latest: aggregateTurn, inFlight: [], drafterLane: .mtp(depth: nil),
+            smoothed: staleSmoothed, held: AcceptanceSection.HeldAcceptance()
+        )
+        XCTAssertEqual(agg.rows.map(\.label), ["ALL"])
+        XCTAssertEqual(agg.rows[0].rate, 445.0 / 576.0, accuracy: 0.0001)
+        XCTAssertNil(agg.rows[0].meanProbability)
+        XCTAssertNil(agg.meanAcceptance)
+    }
+
+    @MainActor
+    func testBackendStoreLastCompletedAndStaleMeanTransitionSequence() throws {
+        L10n.activate(.english)
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mtplx-readouts-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = MTPLXBackendStore(
+            configuration: MTPLXAppConfiguration(),
+            settingsStore: MTPLXSettingsStore(settingsURL: dir.appendingPathComponent("settings.json")),
+            localFanRestorer: { true }, localFanAutoVerifier: { true }
+        )
+
+        let turnA = row([
+            "request_id": .string("req-A"), "generation_mode": .string("block-drafter"),
+            "verify_width_counts": .object(["4": .number(10), "8": .number(12)]),
+            "accepted_by_depth": .array([.number(9), .number(6)]), "drafted_by_depth": .array([.number(12), .number(12)]),
+            "mean_accept_probability_by_depth": .array([.number(0.75), .number(0.50)]),
+            "completion_tokens": .number(80), "finish_reason": .string("stop"),
+        ])
+        let turnB = row([
+            "request_id": .string("req-B"), "executed_speculation_mode": .string("mtp"),
+            "mtp_depth": .number(2), "v3_decode_rounds": .number(60), "verify_calls": .number(60),
+            "qwen4_mtp_receipt": .object(["depth_1": .number(60), "rounds": .number(60)]),
+            "accepted_drafts": .number(44), "drafted_tokens": .number(60),
+            "mean_accept_probability_by_depth": .array([]),
+            "completion_tokens": .number(95), "finish_reason": .string("stop"),
+        ])
+        let cancelledD = row([
+            "request_id": .string("req-D"), "generation_mode": .string("block-drafter"),
+            "request_cancelled": .bool(true), "completion_tokens": .number(5),
+        ])
+        let errorE = row([
+            "request_id": .string("req-E"), "generation_mode": .string("block-drafter"),
+            "stream_error": .bool(true), "completion_tokens": .number(0),
+        ])
+
+        store.applyMetricsEventForTesting(.snapshot(try snapshotWith(recent: [turnA])))
+        XCTAssertEqual(store.lastCompleted?.values["request_id"]?.stringValue, "req-A")
+        XCTAssertEqual(store.smoothedMetrics.meanAcceptByDepth.count, 2)
+
+        // Completion B advances lastCompleted to D1 and clears stale per-depth means.
+        store.applyMetricsEventForTesting(.completed(DynamicObject(values: ["envelope": .object(turnB.values)])))
+        XCTAssertEqual(store.lastCompleted?.values["request_id"]?.stringValue, "req-B")
+        XCTAssertEqual(DrafterLaneReadout.fromTurn(store.lastCompleted), .mtp(depth: 1))
+        XCTAssertTrue(store.smoothedMetrics.meanAcceptByDepth.isEmpty)
+
+        // Progress C and rows_unchanged snapshot do not regress lastCompleted back to A.
+        store.applyMetricsEventForTesting(.progress(DynamicObject(values: [
+            "progress": .object(["request_id": .string("req-C"), "completion_tokens": .number(12), "decode_tok_s": .number(90)]),
+        ])))
+        store.applyMetricsEventForTesting(.snapshot(try snapshotWith(inFlight: [flight("req-C")], recent: [], rowsUnchanged: true)))
+        XCTAssertEqual(store.lastCompleted?.values["request_id"]?.stringValue, "req-B")
+
+        // Cancelled and errored rows stay in recent without overwriting lastCompleted.
+        store.applyMetricsEventForTesting(.snapshot(try snapshotWith(recent: [turnA, turnB, cancelledD, errorE])))
+        XCTAssertEqual(store.lastCompleted?.values["request_id"]?.stringValue, "req-B")
+        XCTAssertEqual(store.snapshot?.recent.last?.values["request_id"]?.stringValue, "req-E")
+
+        store.clearLiveMetricsState()
+        XCTAssertNil(store.lastCompleted)
     }
 }
