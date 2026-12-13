@@ -226,3 +226,173 @@ def test_trailing_reconciled_tool_call_arguments_batched_with_index_and_unique_i
     assert [h["index"] for h in headers] == [0, 1] and headers[0]["id"] != headers[1]["id"]
     call1_args = [tc["function"]["arguments"] for tc in deltas if tc["index"] == 1 and tc["function"].get("arguments")]
     assert len(call1_args) == 1 and json.loads(call1_args[0]) == {"filePath": "b.py", "content": call1_body}
+
+
+class _PieceQwen4Tokenizer(SyntheticQwen4Tokenizer):
+    def __init__(self, extra_pieces: list[str]) -> None:
+        super().__init__()
+        self._p2i = {p: 2000 + i for i, p in enumerate(extra_pieces)}
+        self._i2p = {i: p for p, i in self._p2i.items()}
+
+    def piece_id(self, piece: str) -> int:
+        return self._p2i[piece]
+
+    def decode(self, token_ids: list[int], **kwargs) -> str:
+        out, raw = [], []
+        for tid in token_ids:
+            t = int(tid)
+            if t in self._i2p:
+                if raw:
+                    out.append(super().decode(raw, **kwargs))
+                    raw.clear()
+                out.append(self._i2p[t])
+            else:
+                raw.append(t)
+        if raw:
+            out.append(super().decode(raw, **kwargs))
+        return "".join(out)
+
+
+@pytest.mark.parametrize("pacer_env", ["1", "0"])
+def test_direct_thinking_to_write_preserves_split_reason_tags_without_presplit_coalescing(
+    monkeypatch, pacer_env
+):
+    """R1 negative control: no pre-split coalescing before _ThinkingContentStreamSplitter."""
+    monkeypatch.setenv("MTPLX_STREAM_PACER", pacer_env)
+    pieces = ["<", "reason", ">", "ok", "</", "reason", ">", "\n"]
+    tok = _PieceQwen4Tokenizer(pieces)
+    state = _qwen4_state(tokenizer=tok)
+    app = openai.create_app(state)
+    prefix = "Thinking directly into write.\n<tool_call>\n<function=write>\n<parameter=filePath>\nnotes.txt\n</parameter>\n<parameter=content>\n"
+    middle_text = "<reason>ok</reason>\n"
+    suffix = "\n</parameter>\n</function>\n</tool_call>"
+    prefix_ids, middle_ids, suffix_ids = tok.encode(prefix), [tok.piece_id(p) for p in pieces], tok.encode(suffix)
+
+    def generate(server, prompt, **kwargs):
+        emit = kwargs.pop("token_callback")
+        for s in range(0, len(prefix_ids), 8):
+            emit(prefix_ids[s : s + 8])
+        emit(middle_ids)
+        for s in range(0, len(suffix_ids), 8):
+            emit(suffix_ids[s : s + 8])
+        return _fake_streaming_generation(prefix + middle_text + suffix, finish_reason="stop")(server, prompt, **kwargs)
+
+    monkeypatch.setattr(openai, "_run_generation", generate)
+    monkeypatch.setattr(openai, "_record_qwen4_stored_reasoning", lambda *a, **k: None)
+    with state.generation_executor:
+        resp = TestClient(app).post(
+            "/v1/chat/completions",
+            headers={"x-mtplx-cache-mode": "bypass"},
+            json={"stream": True, "messages": [{"role": "user", "content": "Write notes.txt"}], "tools": [_write_tool_schema()], "reasoning_effort": "xhigh"},
+        )
+    assert resp.status_code == 200, resp.text
+    frames = _stream_payloads(resp.text)
+    reasoning = "".join((c.get("delta") or {}).get("reasoning_content") or "" for f in frames for c in f.get("choices", ()))
+    tool_args = "".join((tc.get("function") or {}).get("arguments") or "" for f in frames for c in f.get("choices", ()) for tc in (c.get("delta") or {}).get("tool_calls") or ())
+    assert "ok" not in reasoning
+    assert json.loads(tool_args) == {"filePath": "notes.txt", "content": middle_text}
+
+
+def test_linearized_orphan_guard_close_tracking_and_embedded_close_tag():
+    tools = [_write_tool_schema()]
+    body = "".join(f"const x{i} = a > b && c < d; // <span>{i}</span>\n" for i in range(120))
+    for xml, exp_checks, exp_body in (
+        (_write_xml("src/view.tsx", body), 1, body),
+        (_write_xml("tests/parser.py", 'marker = "</tool_call>"\nnext = 2\n'), 2, None),
+    ):
+        guard, checks, released = openai._InitialOrphanToolControlStreamGuard(), 0, []
+        for s in range(0, len(xml), 4):
+            piece = xml[s : s + 4]
+            assert guard.feed(piece) == ""
+            if guard.has_closed_tool_call:
+                checks += 1
+                released.extend(guard.take_qwen_calls(len(piece), tools=tools, tokenizer=None, retry_reasoning=None))
+        assert checks == exp_checks
+        if exp_body is None:
+            assert released == []
+        else:
+            assert len(released) == 1 and json.loads(released[0]["function"]["arguments"])["content"] == exp_body
+
+
+def test_linearized_translator_xml_json_body_and_non_xml_dialects():
+    tools = [_write_tool_schema()]
+    body = "  if (a < b && c > d) return '&amp;';\n" * 60
+    jbody = 'tag = "</function>"\n' + ("line\n" * 40)
+    cases = [
+        (_write_xml("app.ts", body), {"filePath": "app.ts", "content": body}),
+        ("<tool_call>\n<function=write>\n" + json.dumps({"filePath": "j.py", "content": jbody}) + "\n</function>\n</tool_call>", {"filePath": "j.py", "content": jbody}),
+        ('<tool_call>{"name": "write", "arguments": ' + json.dumps({"filePath": "n.py", "content": "ok\n"}) + "}</tool_call>", {"filePath": "n.py", "content": "ok\n"}),
+    ]
+    for raw, expected in cases:
+        tr = openai._ToolAwareContentStreamTranslator(tools=tools, argument_chunk_chars=64, tokenizer=None)
+        for i in range(0, len(raw), 3):
+            tr.feed("content", raw[i : i + 3])
+        tr.finish()
+        assert tr.has_tool_calls and len(tr.tool_calls or []) == 1
+        assert json.loads(tr.tool_calls[0]["function"]["arguments"]) == expected
+
+
+def test_pacer_skips_sleeps_after_silent_tool_pieces_and_preserves_visible_pacing(monkeypatch):
+    real_sleep = asyncio.sleep
+    counts, in_tool = {"visible": 0, "tool": 0}, {"flag": False}
+    orig_feed = openai._InitialOrphanToolControlStreamGuard.feed
+
+    def spy_feed(self, text: str) -> str:
+        res = orig_feed(self, text)
+        if self._mode == "orphan":
+            in_tool["flag"] = True
+        return res
+
+    async def counting_sleep(delay, *a, **kw):
+        counts["tool" if in_tool["flag"] else "visible"] += 1
+        await real_sleep(0)
+
+    monkeypatch.setattr(openai._InitialOrphanToolControlStreamGuard, "feed", spy_feed)
+    monkeypatch.setattr(asyncio, "sleep", counting_sleep)
+    full_text = ("Inspecting file contents carefully before writing.\n" * 4) + "</think>\n" + _write_xml("out.txt", "row\n" * 30)
+    resp, _ = _post_stream(
+        monkeypatch,
+        full_text,
+        body={"stream": True, "messages": _tool_history_messages(), "tools": [_write_tool_schema()], "reasoning_effort": "xhigh"},
+    )
+    assert resp.status_code == 200 and counts["visible"] > 0 and counts["tool"] == 0
+
+
+def test_closing_tool_batch_does_not_sleep_before_emitting_on_real_pacer_clock(monkeypatch):
+    """Real asyncio.sleep (no sleep(0) mock): closing tool batch flushes without (N-1)*pace_dt wait."""
+    state = _qwen4_state()
+    app = openai.create_app(state)
+    full_text = "Ok.</think>\n" + _write_xml("fast.txt", "abc\n")
+    tokens = state.runtime.tokenizer.encode(full_text)
+    close_idx = len(tokens) - 8
+    stamps = {"enq": 0.0, "emit": 0.0}
+
+    async def observe(scope, receive, send):
+        async def record(message):
+            await send(message)
+            if message.get("type") == "http.response.body" and stamps["emit"] == 0.0:
+                raw = message.get("body", b"").decode("utf-8", errors="replace")
+                if any((c.get("delta") or {}).get("tool_calls") for f in _stream_payloads(raw) for c in f.get("choices", ())):
+                    stamps["emit"] = time.perf_counter()
+
+        await app(scope, receive, record)
+
+    def generate(server, prompt, **kwargs):
+        emit = kwargs.pop("token_callback")
+        for s in range(0, close_idx, 8):
+            emit(tokens[s : min(close_idx, s + 8)])
+        stamps["enq"] = time.perf_counter()
+        emit(tokens[close_idx:])
+        return _fake_streaming_generation(full_text, finish_reason="stop")(server, prompt, **kwargs)
+
+    monkeypatch.setattr(openai, "_run_generation", generate)
+    monkeypatch.setattr(openai, "_record_qwen4_stored_reasoning", lambda *a, **k: None)
+    monkeypatch.setattr(openai, "_stream_pacer_interval", lambda pieces, gap: 0.025)
+    with state.generation_executor:
+        resp = TestClient(observe).post(
+            "/v1/chat/completions",
+            headers={"x-mtplx-cache-mode": "bypass"},
+            json={"stream": True, "messages": _tool_history_messages(), "tools": [_write_tool_schema()], "reasoning_effort": "xhigh"},
+        )
+    assert resp.status_code == 200 and stamps["emit"] > 0.0
+    assert (stamps["emit"] - stamps["enq"]) < 0.06  # 7 dead sleeps would add 175 ms
