@@ -50,8 +50,8 @@ def test_four_streams_keep_their_solo_tokens_and_commit_boundaries(tmp_path, mon
     monkeypatch.setenv(launch_cuts.ENV, cuts)
     comparisons = []
     structural_check = site.compare_structure
-    def check_recordings(first, second):
-        reason = structural_check(first, second)
+    def check_recordings(first, second, **kwargs):
+        reason = structural_check(first, second, **kwargs)
         if first.name.startswith("qwen35.cohort.verify") and first.inputs[0].shape == (4, depth + 1):
             comparisons.append(reason)
         return reason
