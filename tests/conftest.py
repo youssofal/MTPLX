@@ -90,7 +90,11 @@ _SUITE_VARIABLES = frozenset(
         "MTPLX_TEST_BASELINE",
         "MTPLX_TEST_TOKENIZER_DIR",
         "MTPLX_RUN_LIVE_E2E_GPU",
+        "MTPLX_TEST_4B_MODEL_PATH",
+        "MTPLX_TEST_4B_VISION_PATH",
+        "MTPLX_TEST_27B_MODEL_PATH",
         "MTPLX_TEST_35B_MODEL_PATH",
+        "MTPLX_TEST_INKLING_MODEL_PATH",
         # These select the executable under test and the directory that owns
         # its proof artifacts. Neither asks a kernel to serve.
         "MTPLX_NATIVE_ENGINE_MODULE",
