@@ -55,6 +55,7 @@ from typing import Any, Optional
 import mlx.core as mx
 from mlx.utils import tree_flatten
 
+from mtplx.attention_context import row_stable_verify_required
 from mtplx.kernels import launch_cuts, library_source
 from mtplx.kernels.first_use import Incomplete, Mismatch, ProofCache, gpu_minima
 from mtplx.kernels.expert_block import cohort, ending, front, geometry, products, routed, routing, tables, tail, v3_panel
@@ -251,6 +252,17 @@ class _Binding:
         if self.counts:
             launch_cuts.declined("draft_expert_block" if self.draft else CUT, why)
 
+    def _row_stable_plan(self, rows: int, context: str) -> Optional[Plan]:
+        if rows not in WIDTHS or rows * self.geometry.top_k >= _SORTED_PAIRS:
+            return None
+        plan = self.plans.get((1, context))
+        if plan is None or plan.kernels != 4:
+            return None
+        forms = (*plan.front.values(), *plan.routed.values(), *plan.ending.values())
+        if any(form not in (products.FAST, products.PLAIN) for form in forms):
+            return None
+        return plan
+
     def __call__(self, h: Optional[mx.array], x: mx.array, *, draft: bool = False) -> Optional[mx.array]:
         """``h + block(x)`` (``block(x)`` when ``h`` is None) on the lane, or None: the stock block serves."""
 
@@ -282,7 +294,13 @@ class _Binding:
             if phase != "prefill":  # a prompt's last rows are not a decode forward: nothing to count
                 self._declined(f"{rows} rows: a forward outside the decode phases ({phase})")
             return None
-        if rows not in WIDTHS:
+        row_stable = rows > 1 and row_stable_verify_required()
+        if row_stable:
+            plan = self._row_stable_plan(rows, context)
+            if plan is None:
+                self._declined(f"{rows} rows, {context}: no row-stable 1-row expert plan")
+                return None
+        elif rows not in WIDTHS:
             if not launch_cuts.requested(WIDE):
                 return None
             plan = self.wide.get((rows, context))
@@ -308,7 +326,7 @@ class _Binding:
                 flush=True,
             )
         tile = None
-        priced = self.live_tiles.get((rows, context))
+        priced = None if row_stable else self.live_tiles.get((rows, context))
         if priced is not None:
             from .live_tiles import CUT as grid_cut
             if launch_cuts.requested(grid_cut):

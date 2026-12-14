@@ -172,6 +172,19 @@ def _dense_submission_size(model: Any) -> int | None:
     return None
 
 
+def verify_weights(runtime: Any) -> list:
+    """Model parameters plus installed lookup tables read by Qwen 3.5/3.6 verify kernels."""
+    if runtime is None:
+        return []
+    arrays = list(sites.model_arrays(runtime))
+    seen = {id(array) for array in arrays}
+    for value in dense_lookup_tables(getattr(runtime, "model", None)):
+        if id(value) not in seen:
+            seen.add(id(value))
+            arrays.append(value)
+    return arrays
+
+
 def verify_site(runtime: Any, *, dense: bool = False) -> ReplaySite:
     """The runtime's site (one per loaded model; its programs serve every request)."""
 
@@ -182,7 +195,7 @@ def verify_site(runtime: Any, *, dense: bool = False) -> ReplaySite:
         runtime,
         _ATTRIBUTE,
         DENSE_VERIFY if dense else VERIFY,
-        weights=(lambda rt: [*sites.model_arrays(rt), *dense_lookup_tables(rt.model)]) if dense else sites.model_arrays,
+        weights=verify_weights,
         pin_operands=True,
         names=sites.named_model_arrays,
         output_names=_output_name,
@@ -237,5 +250,6 @@ __all__ = [
     "serves_dense_shape",
     "serves_draft",
     "verify_site",
+    "verify_weights",
     "windows",
 ]

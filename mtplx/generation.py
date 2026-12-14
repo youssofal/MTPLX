@@ -4669,17 +4669,25 @@ class _V3PanelFencedBinding:
         top_k = int(g.top_k)
 
         # Row-stable greedy verify (Issue #700) mandates M=1-identical quantized
-        # matmul reductions across every row of an M>1 verify batch. Neither the
-        # Class-A 4-launch kernel nor v3_panel uses row-stable GEMV for M>1, so
-        # defer to the row-stable-hooked stock block when rows > 1.
+        # matmul reductions across every row of an M>1 verify batch. v3_panel
+        # does not use row-stable M=1 GEMV; only delegate B==1, top_k<=8 to the
+        # inner Class-A binding (which selects its proven 1-row FAST/PLAIN plan
+        # under row_stable_verify_required()), and otherwise defer to stock.
         if rows > 1 and row_stable_verify_required():
+            if b == 1 and top_k <= 8 and hasattr(self._inner, "_row_stable_plan"):
+                out = self._inner(h, x, draft=draft)
+                if out is not None:
+                    self._stats["class_a_4launch_calls"] += 1
+                    self._stats["class_a_widths"].add(rows)
+                    return out
             self._stats["stock_fallback_calls"] += 1
             return None
 
-        # Class-A 4-launch leads on B==1, M=1..4, top_k==8 (35B-A3B). If the
-        # inner Class-A binding declines (e.g. -expert_block switch off), defer
-        # cleanly to stock rather than falling through to v3_panel at M=1..4.
-        if b == 1 and 1 <= rows <= 4 and top_k == 8:
+        # Class-A 4-launch leads on B==1, M=1..4 for proven expert_block
+        # geometries (top_k<=8, e.g. 35B-A3B). If the inner Class-A binding
+        # declines (e.g. -expert_block switch off), defer cleanly to stock
+        # rather than falling through to v3_panel at M=1..4.
+        if b == 1 and 1 <= rows <= 4 and top_k <= 8:
             out = self._inner(h, x, draft=draft)
             if out is not None:
                 self._stats["class_a_4launch_calls"] += 1
@@ -4688,10 +4696,10 @@ class _V3PanelFencedBinding:
             self._stats["stock_fallback_calls"] += 1
             return None
 
-        # Route M >= 8, B > 1, or top_k != 8 (e.g. top_k=10 / Qwen4) via v3 affine panel!
-        use_panel = (rows >= 8) or (b > 1) or (top_k != 8)
+        # Route M >= 8, B > 1, or top_k > 8 (e.g. top_k=10 / Qwen4) via v3 affine panel!
+        use_panel = (rows >= 8) or (b > 1) or (top_k > 8)
         if not use_panel:
-            # M in 5..7, B==1, top_k==8: try inner wide plan first, else v3 panel.
+            # M in 5..7, B==1, top_k<=8: try inner wide plan first, else v3 panel.
             out = self._inner(h, x, draft=draft)
             if out is not None:
                 self._stats["class_a_4launch_calls"] += 1
@@ -27575,12 +27583,22 @@ def generate_mtpk(
                 _decode_trunk_scope(vision_splice),
                 row_stable_verify(sampler.temperature <= 0),
             ):
-                commit_logits, commit_hidden = rt.forward_ar(
-                    mx.array([[pending_token]]),
-                    cache=cache,
-                    return_hidden=True,
-                    hidden_variant=base_hidden_variant,
-                )
+                # Use the verifier's recurrent update even for a single pending row.
+                if routed_verify and verify_strategy in {"capture_commit", "graphbank_capture_commit"}:
+                    commit_logits, commit_hidden, _ = rt.forward_ar_capture(
+                        mx.array([[pending_token]]),
+                        cache=cache,
+                        return_hidden=True,
+                        hidden_variant=base_hidden_variant,
+                        capture_backend=verify_core_backend,
+                    )
+                else:
+                    commit_logits, commit_hidden = rt.forward_ar(
+                        mx.array([[pending_token]]),
+                        cache=cache,
+                        return_hidden=True,
+                        hidden_variant=base_hidden_variant,
+                    )
             _eval(commit_logits, commit_hidden)
             elapsed_commit_forward = time.perf_counter() - commit_started
             target_time += elapsed_commit_forward

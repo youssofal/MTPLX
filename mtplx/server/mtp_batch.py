@@ -543,7 +543,11 @@ class MTPBatchGenerationService:
         from mtplx.batching.mtp_member import member_steps, read_members
         from mtplx.batching.cohort_cache import CohortCacheDeclined
         from mtplx.engine.cohort_qwen35 import run_members
-        from mtplx.attention_context import interleave_prefill
+        from mtplx.attention_context import (
+            interleave_prefill,
+            row_stable_verify_enabled,
+            row_stable_verify_required,
+        )
 
         class InterleavedRoundFailure(Exception):
             """Unwind an arriving prefill before disposing of a failed shared decode."""
@@ -648,10 +652,20 @@ class MTPBatchGenerationService:
                 groups = {}
                 for job, (_, step) in members:
                     if step[1] is not None:
-                        width = None if phase == "verify" else step[1].shape[1]
-                        groups.setdefault(width, []).append((job, step))
+                        if phase == "verify":
+                            key = bool(
+                                row_stable_verify_required()
+                                or (
+                                    job.sampler is not None
+                                    and job.sampler.temperature <= 0
+                                    and row_stable_verify_enabled()
+                                )
+                            )
+                        else:
+                            key = step[1].shape[1]
+                        groups.setdefault(key, []).append((job, step))
                 outputs = {}
-                for group in groups.values():
+                for group_key, group in groups.items():
                     by_sampler = {}
                     if phase in ("draft", "verify"):
                         for i, (job, step) in enumerate(group):
@@ -659,7 +673,11 @@ class MTPBatchGenerationService:
                             by_sampler.setdefault((sampler, step[1].shape[1]), []).append(i)
                     samplers = {key[0] for key in by_sampler}
                     common = next(iter(samplers)) if len(samplers) == 1 else None
-                    values = run_members(program, [step for _, step in group], sampler=common)
+                    values = (
+                        run_members(program, [step for _, step in group], sampler=common, row_stable=group_key)
+                        if phase == "verify"
+                        else run_members(program, [step for _, step in group], sampler=common)
+                    )
                     with self._condition:
                         routes = self._native_phase_routes.setdefault(phase, Counter())
                         routes[program.last_route] += 1
@@ -710,15 +728,15 @@ class MTPBatchGenerationService:
                             if phase == "verify" and len(group) > 1:
                                 counters["shared_expert_layers"] += program.last_shared_expert_layers
                                 counters["independent_expert_layers"] += program.geometry.layers - program.last_shared_expert_layers
-                        outputs[job] = (value, program.last_route, program.last_grouped, program.last_indirect)
+                        outputs[job] = (value, program.last_route, program.last_grouped, program.last_indirect, len(group))
                 width = len(members)
                 for job, (generator, step) in members:
                     counters = reports[job].setdefault(phase, Counter())
                     skipped = "draft_beyond_budget" if phase == "draft" else "rejected_draft_skipped"
-                    output, route, grouped, indirect = outputs.pop(job, (None, skipped, False, 0))
+                    output, route, grouped, indirect, group_width = outputs.pop(job, (None, skipped, False, 0, width))
                     counters[route] += 1
                     if phase == "verify":
-                        widths[job][width] += 1
+                        widths[job][group_width] += 1
                         if route == "native" and grouped:
                             member_features(job, phase)["native_grouped_rounds"] += 1
                         if indirect:

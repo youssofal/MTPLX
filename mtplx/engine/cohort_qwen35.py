@@ -12,7 +12,12 @@ from typing import Callable, TYPE_CHECKING
 import mlx.core as mx
 from mlx_lm.models.cache import ArraysCache
 
-from ..attention_context import attention_phase
+from ..attention_context import (
+    attention_phase,
+    row_stable_verify,
+    row_stable_verify_enabled,
+    row_stable_verify_required,
+)
 from ..backends.geometry import Geometry
 from ..compile_state import compiled_step_body
 from ..gdn_capture import _gdn_tape_meta, resolve_gdn_capture_backend
@@ -43,6 +48,10 @@ def _weights(phase):
         from ..draft_program import _pins
 
         return _pins
+    if phase in ("verify", "commit"):
+        from . import sites_qwen35
+
+        return sites_qwen35.verify_weights
     return sites.model_arrays
 
 
@@ -194,15 +203,15 @@ class CohortProgram:
         self._rotary_origins, self._rotary_deltas = origins, packed
         return packed
 
-    def _compiled(self, layouts, grouped, widths=None):
-        key = (layouts, grouped, widths)
+    def _compiled(self, layouts, grouped, widths=None, *, row_stable=False):
+        key = (layouts, grouped, widths, bool(row_stable))
         if key not in self.compiled:
             if len(self.compiled) >= 96:
                 self.compiled.popitem(last=False)
             receipts = {}
             def trace(*inputs):
                 with launch_cuts.capture_forward() as routes:
-                    outputs = self._step(*inputs, layouts=layouts, grouped=grouped, widths=widths)
+                    outputs = self._step(*inputs, layouts=layouts, grouped=grouped, widths=widths, row_stable=row_stable)
                 receipts[_operand_layout(inputs)] = routes
                 return outputs
             graph = mx.compile(trace)
@@ -214,7 +223,7 @@ class CohortProgram:
         self.compiled.move_to_end(key)
         return self.compiled[key]
 
-    def _step(self, tokens, deltas, *leaves, layouts, grouped, widths):
+    def _step(self, tokens, deltas, *leaves, layouts, grouped, widths, row_stable=False):
         streams = deltas.shape[0]
         row_axis = 1 if widths is not None else 0
         kinds = self.geometry.layer_kinds if self.target else ("full_attention",)
@@ -233,7 +242,7 @@ class CohortProgram:
                     spec = next(banks)
                     cache.append(spec.shadow([next(args) for _ in range(spec.leaves)], deltas[row]))
         if self.phase == "verify":
-            with attention_phase("decode_verify"), compiled_step_body():
+            with attention_phase("decode_verify"), compiled_step_body(), row_stable_verify(row_stable):
                 results = verify_rows(
                     self.runtime.model,
                     _member_rows(tokens, widths),
@@ -243,14 +252,15 @@ class CohortProgram:
                 )
             outputs = [mx.concatenate([r[i] for r in results], axis=row_axis) for i in (0, 1)]
         elif self.phase == "commit":
-            with attention_phase("ar_decode"), compiled_step_body():
-                results = [
-                    self.runtime.forward_ar(
-                        tokens[i : i + 1], cache=cache, return_hidden=True, hidden_variant="post_norm"
-                    )
-                    for i, cache in enumerate(row_caches)
-                ]
-            outputs = [mx.concatenate(column) for column in zip(*results, strict=True)]
+            with attention_phase("decode_verify"), compiled_step_body(), row_stable_verify(row_stable):
+                results = verify_rows(
+                    self.runtime.model,
+                    [tokens[i : i + 1] for i in range(streams)],
+                    row_caches,
+                    grouped=False,
+                    backend=self.backend,
+                )
+            outputs = [mx.concatenate([r[i] for r in results], axis=0) for i in (0, 1)]
         else:
             exact_draft = self.draft_row is not None and all(layout.draft_extent for layout in layouts)
             # The stock proposal is an ordinary decode forward. Its proved
@@ -318,7 +328,7 @@ class CohortProgram:
                     outputs.extend(cache[i].cache)
         return tuple(outputs)
 
-    def _solo_rows(self, layouts, tokens, deltas, *leaves, widths=None):
+    def _solo_rows(self, layouts, tokens, deltas, *leaves, widths=None, row_stable=False):
         """Separate compiled B1 invocations form the oracle, also when a joint kernel declines."""
         kinds = self.geometry.layer_kinds if self.target else ("full_attention",)
         inputs = [[row, deltas[i:i+1]] for i, row in enumerate(_member_rows(tokens, widths))]
@@ -339,7 +349,7 @@ class CohortProgram:
                     member.append(spec)
                     row.extend(next(args) for _ in range(spec.leaves))
         outputs = [
-            iter(self._compiled(tuple(member), False)(*row))
+            iter(self._compiled(tuple(member), False, row_stable=row_stable)(*row))
             for row, member in zip(inputs, member_layouts, strict=True)
         ]
         banks = iter(layouts)
@@ -355,7 +365,7 @@ class CohortProgram:
                 flat.extend(next(row) for _ in range(n))
         return tuple(flat)
 
-    def _qualify_group(self, key):
+    def _qualify_group(self, key, *, row_stable=False):
         from ..kernels.first_use import Mismatch, gpu_minima
 
         streams, width, layouts, leaves = key
@@ -365,8 +375,9 @@ class CohortProgram:
         if rows > 32 or rows * self.geometry.experts.per_token > 1024:
             return None, "more token rows than the grouped expert kernel takes"
         if self.phase == "verify":
-            routes = [route for layer in layers if (route := group_plan(layer, width)) is not None]
-            self.shared_layers_by_width[width] = len(routes)
+            with row_stable_verify(row_stable):
+                routes = [route for layer in layers if (route := group_plan(layer, width)) is not None]
+            self.shared_layers_by_width[(width, row_stable)] = len(routes)
             modes = []
             if routes:
                 pairable = any(binding.geometry.routed_in == binding.geometry.routed_up
@@ -389,7 +400,7 @@ class CohortProgram:
             modes = ("shared_inputs",)
         if not _admit(4 * sum(prod(shape) * dtype.size for shape, dtype, _ in leaves)):
             return None, _PRIVATE_HISTORY_PRESSURE
-        scalar = partial(self._solo_rows, layouts, widths=counts)
+        scalar = partial(self._solo_rows, layouts, widths=counts, row_stable=row_stable)
         samples = None
 
         def fixture():
@@ -413,14 +424,15 @@ class CohortProgram:
         proofs = getattr(self.runtime, "kernel_proofs", None)
         if self.phase == "verify" and proofs is not None:
             from ..kernels import residual_norm
-            for rows, members in Counter(counts or (width,) * streams).items():
-                if members > 1:
-                    self.bind_output_width(rows, proofs)
-            if launch_cuts.requested(residual_norm.CUT):
+            with row_stable_verify(False):
                 for rows, members in Counter(counts or (width,) * streams).items():
-                    if members > 1 and (rows, members) not in self.checked_residual_widths:
-                        residual_norm.install(layers, proofs, streams=members, row_widths=(rows,))
-                        self.checked_residual_widths.add((rows, members))
+                    if members > 1:
+                        self.bind_output_width(rows, proofs)
+                if launch_cuts.requested(residual_norm.CUT):
+                    for rows, members in Counter(counts or (width,) * streams).items():
+                        if members > 1 and (rows, members) not in self.checked_residual_widths:
+                            residual_norm.install(layers, proofs, streams=members, row_widths=(rows,))
+                            self.checked_residual_widths.add((rows, members))
 
         def race(_plan):
             operands = [*_weights(self.phase)(self.runtime), *sites.persistent_operands()]
@@ -430,13 +442,16 @@ class CohortProgram:
 
         requested_cuts = sorted(name for name in launch_cuts.CUTS if launch_cuts.requested(name))
         identity = [self.phase, streams, width, self.backend, requested_cuts, sha256(repr(key).encode()).hexdigest()[:24]]
+        if row_stable:
+            identity.append("row_stable")
         reasons = []
-        for mode in modes:
-            joint = self._compiled(layouts, mode, counts)
-            _, reason = prove() if proofs is None else proofs.decide(CUT, [*identity, mode], prove, race=race)
-            if reason is None:
-                return mode, None
-            reasons.append(f"{mode}: {reason}")
+        with row_stable_verify(row_stable):
+            for mode in modes:
+                joint = self._compiled(layouts, mode, counts, row_stable=row_stable)
+                _, reason = prove() if proofs is None else proofs.decide(CUT, [*identity, mode], prove, race=race)
+                if reason is None:
+                    return mode, None
+                reasons.append(f"{mode}: {reason}")
         return None, ", ".join(reasons)
 
     def bind_output_width(self, width, proofs):
@@ -446,7 +461,7 @@ class CohortProgram:
             install_output_projections(text, width, proofs)
             self.checked_output_widths.add(width)
 
-    def __call__(self, tokens, cache, hidden=None, *, sampler=None, widths=None):
+    def __call__(self, tokens, cache, hidden=None, *, sampler=None, widths=None, row_stable=None):
         from ..fast_sampling import sparse_distributions_from_step_read, step_read_plan
 
         self.last_support = None
@@ -491,31 +506,41 @@ class CohortProgram:
         # Capacities are per request. Neither another request's maximum offset
         # nor a padding row changes an attention reduction.
         layouts = tuple(bank_layouts)
+        if not self.target:
+            row_stable = False
+        elif row_stable is not None:
+            row_stable = bool(row_stable) or row_stable_verify_required()
+        else:
+            row_stable = bool(
+                row_stable_verify_required()
+                or (sampler is not None and sampler.temperature <= 0 and row_stable_verify_enabled())
+            )
         family = _proof_geometry(streams, width_key, layouts, _operand_layout(flat), tuple(bank_starts))
-        scalar = partial(self._solo_rows, layouts, widths=widths)
+        scalar = partial(self._solo_rows, layouts, widths=widths, row_stable=row_stable)
         selected = scalar
         mode = None
         reason = None
         if self.phase in ("verify", "draft", "append") and streams > 1:
-            if family in self.choices:
-                self.choices.move_to_end(family)
-                mode, reason = self.choices[family]
+            choice_key = (family, row_stable)
+            if choice_key in self.choices:
+                self.choices.move_to_end(choice_key)
+                mode, reason = self.choices[choice_key]
             else:
-                mode, reason = self._qualify_group(family)
+                mode, reason = self._qualify_group(family, row_stable=row_stable)
                 if reason != _PRIVATE_HISTORY_PRESSURE:
                     if len(self.choices) >= 96:
                         self.choices.popitem(last=False)
-                    self.choices[family] = mode, reason
+                    self.choices[choice_key] = mode, reason
                 if reason:
                     launch_cuts.declined(CUT, reason)
             if mode is not None:
-                selected = self._compiled(layouts, mode, widths)
+                selected = self._compiled(layouts, mode, widths, row_stable=row_stable)
         plan = None
         if sampler is not None and not sampler.presence_penalty and not sampler.frequency_penalty:
             plan = "greedy" if sampler.temperature <= 0 else step_read_plan(sampler)
-        program_key = (self.phase, mode, streams, width_key, layouts, plan)
+        program_key = (self.phase, mode, streams, width_key, layouts, plan, row_stable)
         ticket = self.site.begin(program_key, flat, admit=_admit, extra_refs=1, windows=windows,
-                                 protect_banks=True, kin=(self.phase, mode, family, plan))
+                                 protect_banks=True, kin=(self.phase, mode, family, plan, row_stable))
         try:
             if ticket.native:
                 out = ticket.outputs
@@ -523,7 +548,7 @@ class CohortProgram:
             else:
                 # A scalar graph per member still forms one physical verify.
                 # All repeated layer/member refusals are counted once here.
-                with launch_cuts.capture_forward() as routes:
+                with launch_cuts.capture_forward() as routes, row_stable_verify(row_stable):
                     out = selected(*flat)
             if not ticket.native and plan is not None:
                 out = (*out, *_device_read(plan)(out[0]))
@@ -538,7 +563,7 @@ class CohortProgram:
         self.last_cut_refusals = tuple(sorted(routes.refused)) if routes is not None else ()
         self.last_route = "native" if ticket.native else ticket.reason
         self.last_grouped = self.phase == "verify" and mode in ("paired", "separate")
-        self.last_shared_expert_layers = self.shared_layers_by_width.get(width_key, 0) if self.last_grouped else 0
+        self.last_shared_expert_layers = self.shared_layers_by_width.get((width_key, row_stable), 0) if self.last_grouped else 0
         self.last_decline = reason
         self.last_indirect = ticket.entry.cut_dispatches.get("indirect_dispatches", 0) if ticket.native else 0
         self.last_verify_cuts = ({name: count for name, count in ticket.entry.cut_dispatches.items()
@@ -717,7 +742,7 @@ def install(
         config_fingerprint=repr(geometry),
         prefill_request=partial(prefill, runtime),
         native_programs=(verify, draft, append),
-        commit_token=CohortProgram(runtime, geometry, "commit"),
+        commit_token=CohortProgram(runtime, geometry, "commit", capture_backend=capture_backend),
         selfcheck={
             "ok": launch_cuts.serves(CUT),
             "proof": "expert grouping at install, scalar and native checks per shape",
@@ -726,14 +751,14 @@ def install(
     )
 
 
-def run_members(program, steps, *, sampler=None):
+def run_members(program, steps, *, sampler=None, row_stable=None):
     """Bind the live members of one round. KV allocations remain in their individual request rows."""
     from ..dense_mrope import dense_mrope_scope
 
     if len(steps) == 1:
         _, ids, entries, hidden = steps[0]
         with dense_mrope_scope(None):
-            return [program(ids, entries, hidden, sampler=sampler)]
+            return [program(ids, entries, hidden, sampler=sampler, row_stable=row_stable)]
     counts = tuple(int(step[1].shape[1]) for step in steps)
     widths = counts if len(set(counts)) > 1 else None
     if widths is not None and program.phase != "verify":
@@ -748,7 +773,7 @@ def run_members(program, steps, *, sampler=None):
         else:
             grouped_cache.append(entries)
     with dense_mrope_scope(None):
-        output = program(ids, grouped_cache, hidden, sampler=sampler, widths=widths)
+        output = program(ids, grouped_cache, hidden, sampler=sampler, widths=widths, row_stable=row_stable)
     if program.phase == "append":
         return [output[i : i + 1] for i in range(len(steps))]
     if program.phase == "draft":
@@ -791,9 +816,17 @@ def final_state(lane, request, row, cache, mtp_cache, tokens, logits, hidden, re
         token = mx.array([[tokens[-1]]], dtype=mx.int32)
         reserve_member_cache(cache, 1)
         reserve_member_cache(mtp_cache, 1)
+        commit_row_stable = bool(
+            row_stable_verify_required()
+            or (
+                getattr(request, "sampler", None) is not None
+                and request.sampler.temperature <= 0
+                and row_stable_verify_enabled()
+            )
+        )
         with dense_mrope_scope(None):
             appended = lane.native_programs[2](token, mtp_cache, hidden)
-            last, hidden = lane.commit_token(token, cache)
+            last, hidden = lane.commit_token(token, cache, row_stable=commit_row_stable)
             logits = last[:, -1, :]
             mx.eval(appended, logits, hidden)
     target, history = unpack(cache), unpack(mtp_cache)

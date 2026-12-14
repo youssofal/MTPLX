@@ -515,3 +515,278 @@ def test_four_long_histories_keep_every_solo_bit_on_the_packed_stepped_lane(tmp_
         assert max(result["stats"]["native_verify_widths"]) == 4
     # Both lanes traced the packed route.
     assert traced.get("q4_cap4096") and gqa_packed_route_engaged_counts["q4_cap4096"] > traced["q4_cap4096"]
+
+
+def test_row_stable_expert_binding_uses_one_row_plan_and_unwraps_panel_fence(monkeypatch):
+    import mlx.core as mx
+    from mtplx import generation
+    from mtplx.attention_context import attention_phase, row_stable_verify
+    from mtplx.compile_state import compiled_step_body
+    from mtplx.kernels import cohort_verify, launch_cuts
+    from mtplx.kernels.expert_block import COMPILED, Plan, _Binding, products, v3_panel
+
+    monkeypatch.setenv(launch_cuts.ENV, "a")
+
+    class _Block:
+        pass
+
+    plan_one = Plan(
+        {"router": products.FAST, "shared_gate": products.PLAIN, "shared_in": products.FAST, "shared_up": products.FAST},
+        True,
+        {"routed_in": products.FAST, "routed_up": products.FAST},
+        {"routed_down": products.FAST, "shared_down": products.FAST},
+    )
+    plan_four = Plan(
+        {"router": products.WIDE, "shared_gate": products.WIDE, "shared_in": products.WIDE, "shared_up": products.WIDE},
+        True,
+        {"routed_in": products.FAST, "routed_up": products.FAST},
+        {"routed_down": products.FAST, "shared_down": products.WIDE},
+    )
+    plan_one_wide = Plan(
+        {"router": products.WIDE, "shared_gate": products.PLAIN, "shared_in": products.FAST, "shared_up": products.FAST},
+        True,
+        {"routed_in": products.FAST, "routed_up": products.FAST},
+        {"routed_down": products.FAST, "shared_down": products.FAST},
+    )
+    seen = []
+
+    def fake_forward(block, g, plan, context, h, x, *, layer=None, live_tile=None):
+        seen.append((plan, context, int(x.shape[1]), live_tile))
+        return x if h is None else (h + x)
+
+    monkeypatch.setattr(expert_block, "forward", fake_forward)
+    monkeypatch.setattr(v3_panel, "supports_geometry", lambda _g: (True, None))
+    panel_calls = []
+    monkeypatch.setattr(
+        v3_panel,
+        "forward_v3_panel",
+        lambda block, g, h, x: (panel_calls.append((int(g.top_k), tuple(x.shape))), x)[1],
+    )
+
+    def make_binding(top_k: int, plans_dict):
+        geom = SimpleNamespace(top_k=top_k, dtype=mx.float32)
+        block = _Block()
+        return _Binding(block, geom, 0, _Block, True, False, plans_dict, {})
+
+    def fresh_stats():
+        return {
+            "class_a_4launch_calls": 0,
+            "v3_panel_calls": 0,
+            "v3_panel_rows": 0,
+            "stock_fallback_calls": 0,
+            "v3_panel_errors": 0,
+            "class_a_widths": set(),
+            "v3_panel_widths": set(),
+        }
+
+    # top_k=4 and top_k=8 keep Class-A under _V3PanelFencedBinding, and under
+    # row_stable_verify(True) select the proven 1-row FAST/PLAIN plan with live_tile=None.
+    for top_k in (4, 8):
+        inner = make_binding(top_k, {(1, COMPILED): plan_one, (4, COMPILED): plan_four})
+        inner.live_tiles[(4, COMPILED)] = (64, tuple(sorted(plan_four.routed.items())))
+        stats = fresh_stats()
+        fenced = generation._V3PanelFencedBinding(inner, stats)
+        layer = SimpleNamespace(_mtplx_expert_block=fenced)
+        x = mx.zeros((1, 4, 16), dtype=mx.float32)
+        h = mx.zeros((1, 4, 16), dtype=mx.float32)
+
+        with attention_phase("decode_verify"), compiled_step_body(), row_stable_verify(False):
+            assert cohort_verify.group_plan(layer, 4) == (inner, plan_four)
+            assert fenced(h, x) is not None
+        assert seen[-1][:3] == (plan_four, COMPILED, 4)
+        assert stats["class_a_4launch_calls"] == 1 and stats["v3_panel_calls"] == 0
+
+        with attention_phase("decode_verify"), compiled_step_body(), row_stable_verify(True):
+            assert cohort_verify.group_plan(layer, 4) == (inner, plan_one)
+            assert fenced(h, x) is not None
+        assert seen[-1] == (plan_one, COMPILED, 4, None)
+        assert stats["class_a_4launch_calls"] == 2 and stats["stock_fallback_calls"] == 0
+        assert panel_calls == []
+
+    # A 1-row plan containing WIDE must decline under row_stable_verify(True) and never hit v3_panel.
+    wide_inner = make_binding(8, {(1, COMPILED): plan_one_wide, (4, COMPILED): plan_four})
+    wide_stats = fresh_stats()
+    wide_fenced = generation._V3PanelFencedBinding(wide_inner, wide_stats)
+    wide_layer = SimpleNamespace(_mtplx_expert_block=wide_fenced)
+    with attention_phase("decode_verify"), compiled_step_body(), row_stable_verify(True):
+        assert cohort_verify.group_plan(wide_layer, 4) is None
+        assert wide_fenced(mx.zeros((1, 4, 16), dtype=mx.float32), mx.zeros((1, 4, 16), dtype=mx.float32)) is None
+    assert wide_stats["stock_fallback_calls"] == 1 and wide_stats["v3_panel_calls"] == 0
+
+    # top_k=10 stays on v3_panel when sampled, declines group_plan, and falls back to stock under row_stable.
+    inner10 = make_binding(10, {(1, COMPILED): plan_one, (4, COMPILED): plan_four})
+    stats10 = fresh_stats()
+    fenced10 = generation._V3PanelFencedBinding(inner10, stats10)
+    layer10 = SimpleNamespace(_mtplx_expert_block=fenced10)
+    with attention_phase("decode_verify"), compiled_step_body(), row_stable_verify(False):
+        assert cohort_verify.group_plan(layer10, 4) is None
+        assert fenced10(None, mx.zeros((1, 4, 16), dtype=mx.float32)) is not None
+    assert stats10["v3_panel_calls"] == 1 and panel_calls == [(10, (1, 4, 16))]
+    with attention_phase("decode_verify"), compiled_step_body(), row_stable_verify(True):
+        assert fenced10(None, mx.zeros((1, 4, 16), dtype=mx.float32)) is None
+    assert stats10["stock_fallback_calls"] == 1
+
+    # _V3PanelOnlyBinding has no .plans and must decline group_plan cleanly without AttributeError.
+    only_layer = SimpleNamespace(
+        _mtplx_expert_block=generation._V3PanelOnlyBinding(_Block(), SimpleNamespace(top_k=10), fresh_stats())
+    )
+    assert cohort_verify.group_plan(only_layer, 4) is None
+
+    # _head_members uses width plan when all members have verify_head offsets,
+    # 1-row FAST/PLAIN plan when none do under row_stable_verify(True), and
+    # per-member fallback when dense and paged members are mixed.
+    from mtplx.kernels import parallel_projections, verify_head
+
+    head_launches = []
+
+    def fake_parallel_launch(matrices, shapes, forms, x, *, names, kind, rows_per_stream=None):
+        head_launches.append(("parallel", forms[0], int(x.shape[1]), rows_per_stream))
+        return (mx.zeros((1, int(x.shape[1]), 8), dtype=mx.float32),)
+
+    monkeypatch.setattr(parallel_projections, "launch", fake_parallel_launch)
+    monkeypatch.setattr(launch_cuts, "requested", lambda _name: True)
+    head_fallback = []
+
+    class _Head:
+        def __init__(self):
+            shape = SimpleNamespace(inputs=16)
+            self._mtplx_cohort_output_rows = {4: (shape, products.WIDE, mx.float32)}
+            self._mtplx_cohort_output_row_stable = {4: (shape, products.FAST, mx.float32)}
+
+        def __call__(self, value):
+            head_fallback.append(("lm_head", tuple(value.shape)))
+            return mx.zeros((1, int(value.shape[1]), 8), dtype=mx.float32)
+
+    monkeypatch.setattr(
+        verify_head,
+        "output",
+        lambda offsets, value: (
+            (head_fallback.append(("verify_head", tuple(value.shape))), mx.zeros((1, int(value.shape[1]), 8), dtype=mx.float32))[1]
+            if offsets is not None
+            else None
+        ),
+    )
+    text = SimpleNamespace(lm_head=_Head(), args=SimpleNamespace(tie_word_embeddings=False))
+    v = mx.zeros((1, 4, 16), dtype=mx.float32)
+    with attention_phase("decode_verify"), compiled_step_body(), row_stable_verify(True):
+        out_dense = cohort_verify._head_members([(text, v, ("off",)), (text, v, ("off",))])
+        out_paged = cohort_verify._head_members([(text, v, None), (text, v, None)])
+        out_mixed = cohort_verify._head_members([(text, v, ("off",)), (text, v, None)])
+    assert len(out_dense) == 2 and len(out_paged) == 2 and len(out_mixed) == 2
+    assert head_launches == [("parallel", products.WIDE, 8, 4), ("parallel", products.FAST, 8, 4)]
+    assert head_fallback == [("verify_head", (1, 4, 16)), ("lm_head", (1, 4, 16))]
+
+
+def test_cohort_commit_and_mixed_verify_split_preserve_row_stable_flag(monkeypatch):
+    import mlx.core as mx
+    from mtplx.attention_context import row_stable_verify_required
+
+    # Verify CohortProgram("commit") binds verify_weights and pins lookup tables once.
+    from mtplx.engine import sites, sites_qwen35
+
+    assert cohort_qwen35._weights("commit") is sites_qwen35.verify_weights
+    assert cohort_qwen35._weights("verify") is sites_qwen35.verify_weights
+    weight = mx.zeros((4,), dtype=mx.float32)
+    table = mx.ones((8,), dtype=mx.float32)
+    monkeypatch.setattr(sites, "model_arrays", lambda _rt: [weight, table])
+    monkeypatch.setattr(sites_qwen35, "dense_lookup_tables", lambda _model: [table, mx.ones((2,), dtype=mx.float32)])
+    pinned = sites_qwen35.verify_weights(SimpleNamespace(model=object()))
+    assert len(pinned) == 3 and pinned[0] is weight and pinned[1] is table
+    assert sites_qwen35.verify_weights(None) == []
+
+    # Exercise MTPBatchGenerationService._run_native verify split on CPU stubs:
+    # 1 greedy + 2 sampled -> greedy runs alone with row_stable=True, sampled share group with row_stable=False;
+    # 2 unequal greedy samplers -> share group with common=None and row_stable=True.
+    verify_calls = []
+
+    def fake_run_members(program, steps, *, sampler=None, row_stable=None):
+        program.last_route = "native"
+        program.last_grouped = len(steps) > 1
+        program.last_indirect = 0
+        program.last_verify_cuts = {}
+        program.last_cut_refusals = ()
+        program.last_shared_inputs = False
+        program.last_shared_expert_layers = 0
+        program.last_decline = None
+        program.last_support = None
+        if program.phase == "verify":
+            verify_calls.append((len(steps), sampler, row_stable, [int(s[1].shape[1]) for s in steps]))
+            return [(mx.zeros((1, int(s[1].shape[1]), 8)), mx.zeros((1, int(s[1].shape[1]), 4)), {}) for s in steps]
+        if program.phase == "draft":
+            return [(mx.zeros((1, 1, 8)), mx.zeros((1, 1, 4))) for _ in steps]
+        return [mx.zeros((1, 1, 4)) for _ in steps]
+
+    monkeypatch.setattr(cohort_qwen35, "run_members", fake_run_members)
+
+    from mtplx.batching import mtp_member
+
+    def fake_member_steps(_lane, request):
+        yield "draft", mx.array([[1]], dtype=mx.int32), [], mx.zeros((1, 1, 4))
+        yield "verify", mx.array([[1, 2]], dtype=mx.int32), [], None
+        yield "append", None, [], None
+        return SimpleNamespace(
+            finish_reason="length",
+            cycles=1,
+            accepted_drafts=0,
+            rejected_drafts=1,
+            drafted_tokens=1,
+            terminal_perf_s=0.0,
+            repetition_stop=None,
+            final_state=None,
+        )
+
+    monkeypatch.setattr(mtp_member, "member_steps", fake_member_steps)
+    monkeypatch.setattr(mtp_member, "read_members", lambda logits, _sampler: None)
+
+    def make_prog(phase):
+        return SimpleNamespace(phase=phase, geometry=SimpleNamespace(layers=4))
+
+    lane = SimpleNamespace(
+        route_id="qwen35_native_cohort",
+        geometry=SimpleNamespace(speculative_depth=1),
+        native_programs=(make_prog("verify"), make_prog("draft"), make_prog("append")),
+        prefill_request=lambda *a, **kw: None,
+    )
+    service = MTPBatchGenerationService(SimpleNamespace(), lane=lane, auto_schedule=False)
+
+    def make_job(rid, sampler):
+        return MTPBatchJob(
+            request_id=rid,
+            prompt_ids=[1, 2, 3],
+            max_tokens=4,
+            sampler=sampler,
+            draft_sampler=sampler,
+            seed=7,
+            stop_token_ids=set(),
+            token_callback=None,
+            compatibility_key="same_model",
+            generation_limits={},
+            solo_runner=None,
+            capture_final_state=False,
+            cancel_error=lambda job: RuntimeError("cancelled"),
+        )
+
+    # Case 1: 1 greedy + 2 sampled
+    g0 = make_job("g0", SamplerConfig(temperature=0.0, top_p=1.0, top_k=0))
+    s1 = make_job("s1", SamplerConfig(temperature=0.6, top_p=0.95, top_k=20))
+    s2 = make_job("s2", SamplerConfig(temperature=0.6, top_p=0.95, top_k=20))
+    for job in (g0, s1, s2):
+        service.submit(job)
+    assert service.pump_once()
+    assert g0.future.result(timeout=5)["stats"]["native_verify_widths"] == {1: 1}
+    assert s1.future.result(timeout=5)["stats"]["native_verify_widths"] == {2: 1}
+    assert s2.future.result(timeout=5)["stats"]["native_verify_widths"] == {2: 1}
+    assert (1, g0.sampler, True, [2]) in verify_calls
+    assert (2, s1.sampler, False, [2, 2]) in verify_calls
+
+    # Case 2: 2 greedy jobs with different top_p -> grouped together with common=None, row_stable=True
+    verify_calls.clear()
+    g1 = make_job("g1", SamplerConfig(temperature=0.0, top_p=1.0, top_k=0))
+    g2 = make_job("g2", SamplerConfig(temperature=0.0, top_p=0.95, top_k=20))
+    for job in (g1, g2):
+        service.submit(job)
+    assert service.pump_once()
+    assert g1.future.result(timeout=5)["stats"]["native_verify_widths"] == {2: 1}
+    assert g2.future.result(timeout=5)["stats"]["native_verify_widths"] == {2: 1}
+    assert verify_calls == [(2, None, True, [2, 2])]
+    assert not row_stable_verify_required()
