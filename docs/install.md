@@ -9,14 +9,13 @@ MTPLX is Apple-Silicon-first:
 - `python3 -m pip install mlx` in that same environment
 - enough unified memory and disk for the selected model/profile, checked by `mtplx doctor`
 
-On M3, M4 and M5, the app and CLI recommend Qwen 3.5 4B Optimized Speed
-below 16 GB, Ternary Bonsai 2 27B from 16 GB, Qwen 3.8 27B Optimized Speed
-from 32 GB, and Qwen 3.8 Flash-Next Optimized Speed from 256 GB, with
-Flash-Next Optimized Quality second. Flash-Next Bare Speed is offered from
-96 GB and Flash-Next Optimized Speed from 128 GB. M1 and M2 keep the FP16
-policy: the 9B below 32 GB when it fits, then the 27B trio. An 8 GB M1 or M2
-Mac has no fitting curated FP16 model. An explicit model selection always
-wins.
+The app and CLI use your Mac's chip and memory to suggest a model.
+On M3, M4 and M5 Macs below 16 GB, the 4B recommendation is
+[Qwen 3.5 4B Optimized Speed V2](https://huggingface.co/Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2)
+when it fits comfortably. V2 includes vision. On 8 GB Macs, the original
+4-bit pack remains the first choice.
+An explicit model selection always wins. See the [model guide](../README.md)
+for larger Macs.
 
 Ternary Bonsai 2 27B and Flash-Next Optimized Quality need MTPLX 2.12.0 or
 later. The app shows the Recommended badge when the Mac has at least 1.5

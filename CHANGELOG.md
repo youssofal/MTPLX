@@ -4,6 +4,17 @@ All notable user-facing changes to MTPLX. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### MTPLX 3.1
+
+- Qwen 4 shares generation across compatible clients that explicitly send sampling defaults. Long prompts can yield to answers already streaming. Exact retries keep more of the prompt and draft history.
+- Qwen 3.5 4B Optimized Speed V2 adds a separate download with full BF16 vision and multi-token prediction. Existing 4-bit selections remain available.
+- Long tool sessions keep fewer redundant prompt snapshots. The app retains diagnostic logs across restarts and shows which requests are waiting.
+- DeepSeek Harness follows the app's reasoning and sampling settings when MTPLX controls are enabled.
+
+[Read the 3.1 changes and performance measurements](docs/releases/v3.1.0.md).
+
 ## [2.13.3] - 2026-11-24
 
 120 Hz streaming, 30 Hz Performance mode, faster Inkling 2 Mini copy-heavy code turns, M2 Max cold long-prompt stability (#422; M1 hardware confirmation pending), M5 Ultra Flash-Next speedup (#682), stepped Smart cooling, smaller-Mac memory headroom, app/settings fixes, Qwen 3.5 embeddings (#712), and local cache reuse. The full notes: [docs/releases/v2.13.3.md](docs/releases/v2.13.3.md).
