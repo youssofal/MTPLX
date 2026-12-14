@@ -281,15 +281,20 @@ def test_m6_discarded_return_multistep_and_speculative_rollback():
         assert not np.array_equal(_bits_u16(got_p[:, : off // RATIO, :]), _bits_u16(pooled_init[:, : off // RATIO, :]))
 
 
-def test_m6_eliminates_20_launches_and_full_bank_copy():
+def _buffer_address(arr: mx.array) -> int:
+    return int(np.asarray(arr.view(mx.uint16), copy=False).__array_interface__["data"][0])
+
+
+def test_m6_eliminates_20_launches_and_full_bank_copy(monkeypatch):
     """M=5, 6, 7 must emit the exact same 5 Metal launches/layer as M=4, 8, 12, 16
     (down from 7 -> -20 launches across 10 QSA layers) with zero full-bank copy."""
+    from mtplx.kernels import launch_cuts
+
     idx = _make_indexer(dtype=mx.bfloat16)
     assert qpr.install(_wrap(idx), dtype=mx.bfloat16)["installed"]
     eng = engine()
 
-    counts = {}
-    for w in (4, 5, 6, 7, 8, 12, 16):
+    def _record_width(w: int) -> tuple[int, dict[str, int], bool]:
         raw = mx.zeros((1, 4096 * RATIO, 128), dtype=mx.bfloat16)
         st = [mx.zeros((1, 4096, 128), dtype=mx.bfloat16)]
         off = mx.array(40 * RATIO + 1, dtype=mx.int32)
@@ -305,17 +310,41 @@ def test_m6_eliminates_20_launches_and_full_bank_copy():
             cfn = mx.compile(_fn, inputs=st, outputs=st)
             out = cfn(raw, off)
             mx.eval(out, *st)
+            del out
+            mx.synchronize()
+            before_addr = _buffer_address(st[0])
             eng.record_begin()
             out = cfn(raw, off)
             mx.eval(out, *st)
             rec = eng.record_end()
-        kmap = dict(rec.kernel_counts())
-        assert not any("copy" in k.lower() for k in kmap), (w, kmap)
-        assert not any("divide" in k.lower() for k in kmap), (w, kmap)
-        counts[w] = int(rec.launches)
+            mx.synchronize()
+            after_addr = _buffer_address(st[0])
+            del out
+        return int(rec.launches), dict(rec.kernel_counts()), before_addr == after_addr
+
+    counts = {}
+    for w in (4, 5, 6, 7, 8, 12, 16):
+        launches, kmap, in_place = _record_width(w)
+        # Donated in-place slice_update writes the 1..4 new rows with
+        # gg*_dynamic_copy and zero full-bank copy (v_copy / g1_copy), and
+        # keeps only nb_old = offset // ratio (at most one Divide, never the
+        # extra total // ratio divide).
+        assert in_place, f"w={w}: pooled bank was copied instead of donated in place ({kmap})"
+        assert not any(
+            "copy" in k.lower() and "dynamic_copy" not in k.lower() for k in kmap
+        ), (w, kmap)
+        assert sum(v for k, v in kmap.items() if "divide" in k.lower()) <= 1, (w, kmap)
+        counts[w] = launches
 
     assert counts[6] == counts[4] == counts[8] == counts[12] == counts[16], counts
     assert counts[5] == counts[4] and counts[7] == counts[4], counts
+
+    # Positive control: disabling qsa_pooled_inplace via the real launch_cuts
+    # switch restores the extra total // ratio divide and full-bank copy
+    # (+>=2 launches/layer at M=6, i.e. 20 launches across 10 QSA layers).
+    monkeypatch.setenv(launch_cuts.ENV, "a,-qsa_pooled_inplace")
+    base_launches, base_kmap, _ = _record_width(6)
+    assert base_launches - counts[6] >= 2, (base_launches, counts[6], base_kmap)
 
 
 # ---------------------------------------------------------------------------

@@ -1336,8 +1336,18 @@ def test_gpu_hc_verify_read_batched_parity_b4_and_b8_bf16_and_fp16(
         mx.eval(lg_fast, m_fast, w_fast, i_fast)
 
         eng = hc_verify_read.engagement()
-        if rows <= hc_verify_read.MAX_ROWS:
+        # Dense unquantized EAGER_VERIFY caps at 15 rows (MLX GemvWide -> tiled
+        # GEMM transition at 16+ rows, matching hc_verify_read.extend()); only
+        # pre-quantized Q8 admits 16 rows in EAGER_VERIFY.
+        eager_cap = (
+            hc_verify_read.EAGER_MAX_ROWS
+            if eng.get("prequant_q8")
+            else min(hc_verify_read.EAGER_MAX_ROWS, 15)
+        )
+        if rows <= eager_cap:
             assert (hc_verify_read.EAGER_VERIFY, rows) in eng["engaged_eager"], eng
+        else:
+            assert (hc_verify_read.EAGER_VERIFY, rows) not in eng["engaged_eager"], eng
 
         # Eager reference with hc_verify_read disabled.
         monkeypatch.setenv(hc_verify_read.ENV, "0")
@@ -1355,7 +1365,7 @@ def test_gpu_hc_verify_read_batched_parity_b4_and_b8_bf16_and_fp16(
         assert m_diff < 5e-3, f"GatedResidual mixed diff ({dtype}, B={batch_size}, S={seq_len}): {m_diff:.3e}"
         assert i_diff < 5e-3, f"GatedResidual inject diff ({dtype}, B={batch_size}, S={seq_len}): {i_diff:.3e}"
         assert lg_diff < 5e-2, f"Batched model logits diff ({dtype}, B={batch_size}, S={seq_len}): {lg_diff:.3e}"
-        if rows <= hc_verify_read.MAX_ROWS:
+        if rows <= eager_cap:
             # Class A bit-exact parity on GatedResidual when hc_verify_read serves!
             assert np.array_equal(np.asarray(m_fast.view(mx.uint16)), np.asarray(m_ref.view(mx.uint16)))
             assert np.array_equal(np.asarray(i_fast.view(mx.uint16)), np.asarray(i_ref.view(mx.uint16)))

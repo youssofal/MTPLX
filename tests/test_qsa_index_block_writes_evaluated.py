@@ -412,7 +412,14 @@ def tiny_pack():
     mx.set_default_device(previous_device)
 
 
-def _generate(tiny_pack, monkeypatch, max_tokens: int, env: dict[str, str] | None = None):
+def _generate(
+    tiny_pack,
+    monkeypatch,
+    max_tokens: int,
+    env: dict[str, str] | None = None,
+    *,
+    expect_stop: bool = False,
+):
     from mtplx.qwen4_fixed_verify import install_qwen4_fixed_verify_route
     from mtplx.sampling import SamplerConfig
 
@@ -446,7 +453,11 @@ def _generate(tiny_pack, monkeypatch, max_tokens: int, env: dict[str, str] | Non
         stop_token_ids=set(),
         capture_final_state=True,
     )
-    assert out.final_state is not None and len(out.tokens) == max_tokens
+    assert out.final_state is not None
+    if expect_stop:
+        assert out.finish_reason == "stop" and 0 < len(out.tokens) < max_tokens
+    else:
+        assert len(out.tokens) == max_tokens
     return out
 
 
@@ -473,7 +484,14 @@ def test_a_generation_hands_the_bank_a_final_state_with_nothing_pending(
     assert sum(_pending_ops(leaf) for leaf in _qsa_leaves(head)) == 0
 
 
-def _copy_streak(tiny_pack, monkeypatch, max_tokens: int, *, lazy_history: bool = True):
+def _copy_streak(
+    tiny_pack,
+    monkeypatch,
+    max_tokens: int,
+    *,
+    lazy_history: bool = True,
+    stop_after_copy_rounds: int | None = None,
+):
     """A generation whose context-copy lane proposes a prompt block every round.
 
     The tiny random model rejects the blocks, so the lane runs its three
@@ -484,9 +502,24 @@ def _copy_streak(tiny_pack, monkeypatch, max_tokens: int, *, lazy_history: bool 
 
     import mtplx.context_copy as context_copy
 
-    monkeypatch.setattr(
-        context_copy.NgramIndex, "find", lambda self, history, max_pos=None: (0, 64)
-    )
+    copy_probes = 0
+
+    def fake_find(self, history, max_pos=None):
+        nonlocal copy_probes
+        copy_probes += 1
+        return (0, 64)
+
+    monkeypatch.setattr(context_copy.NgramIndex, "find", fake_find)
+    if stop_after_copy_rounds is not None:
+        stop_token: int | None = None
+
+        def stop_on_nth_copy(token: int, _stops: set[int]) -> bool:
+            nonlocal stop_token
+            if copy_probes >= stop_after_copy_rounds and stop_token is None:
+                stop_token = int(token)
+            return stop_token is not None and int(token) == stop_token
+
+        monkeypatch.setattr(generation, "_is_stop", stop_on_nth_copy)
     at_append: list[int] = []
     original = generation._append_mtp_history
 
@@ -507,6 +540,7 @@ def _copy_streak(tiny_pack, monkeypatch, max_tokens: int, *, lazy_history: bool 
             "MTPLX_FAMILY_CAPTURE_COMMIT": "1",
             "MTPLX_LAZY_MTP_HISTORY_APPEND": "1" if lazy_history else "0",
         },
+        expect_stop=stop_after_copy_rounds is not None,
     )
     return out, at_append
 
@@ -525,10 +559,16 @@ def test_history_appends_no_draft_reads_never_stack(tiny_pack, monkeypatch):
 def test_a_generation_ending_in_a_copy_streak_leaves_no_pending_history(
     tiny_pack, monkeypatch
 ):
-    out, at_append = _copy_streak(tiny_pack, monkeypatch, max_tokens=4)
+    # Keep max_tokens large enough for the compiled copy-window ladder (min
+    # width 9) so all three copy rounds run on the shipped compiled lane, then
+    # end via a real stop token at the end of the third copy round before any
+    # draft forward can read the committed MTP history.
+    out, at_append = _copy_streak(
+        tiny_pack, monkeypatch, max_tokens=40, stop_after_copy_rounds=3
+    )
     assert out.stats.context_copy_rounds == 3
     assert out.stats.drafted_tokens == 0
-    assert max(at_append) == 0, at_append
+    assert at_append and max(at_append) == 0, at_append
     head = _qsa_entries(out.final_state.final_committed_mtp_cache)
     # The bank would have snapshotted every append of the streak as one
     # graph of several hundred operations before the fix.

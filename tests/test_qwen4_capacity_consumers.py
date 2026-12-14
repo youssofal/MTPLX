@@ -260,6 +260,46 @@ def _extend_qsa_history(cache, tokens):
                        repeat(raw, tokens, 1), repeat(pooled, tokens // entry.ratio, 1))
 
 
+def _unbuffered_accept_rng(default_rng, draw_one):
+    """Wrap ``np.random.default_rng`` so ``_BatchedUniformStream`` draws per step.
+
+    ``_BatchedUniformStream`` pre-buffers 1,024 uniforms and bypasses
+    ``generation.sample_from_distribution`` whenever ``rng.bit_generator``
+    exposes ``advance``. Hiding ``advance`` while forwarding ``state`` keeps
+    per-draw coin control and monkeypatched correction hooks live without
+    changing any generation math.
+    """
+
+    class _StateOnlyBitGenerator:
+        def __init__(self, delegate):
+            self._delegate = delegate
+
+        @property
+        def state(self):
+            return self._delegate.bit_generator.state
+
+        @state.setter
+        def state(self, value):
+            self._delegate.bit_generator.state = value
+
+    class AcceptAll:
+        def __init__(self, seed):
+            self.delegate = default_rng(seed)
+            self.bit_generator = _StateOnlyBitGenerator(self.delegate)
+
+        def random(self, size=None, *args, **kwargs):
+            if size is None:
+                return float(draw_one())
+            shape = (int(size),) if isinstance(size, (int, np.integer)) else tuple(int(s) for s in size)
+            count = int(np.prod(shape))
+            return np.array([float(draw_one()) for _ in range(count)], dtype=np.float64).reshape(shape)
+
+        def __getattr__(self, name):
+            return getattr(self.delegate, name)
+
+    return AcceptAll
+
+
 def _grant_boundary_session(pack, patch, bucket, *, final_keep=4, deny_growth=False):
     """Run from synthetic 16K history to a stop bonus or correction.
 
@@ -296,23 +336,17 @@ def _grant_boundary_session(pack, patch, bucket, *, final_keep=4, deny_growth=Fa
 
     patch.setattr(generation, "restore_or_prefill_prompt_state", prefill)
     default_rng = np.random.default_rng
+    final_draws = 0
 
-    class AcceptAll:
-        def __init__(self, seed):
-            self.delegate = default_rng(seed)
-            self.final_draws = 0
+    def draw_accept_coin() -> float:
+        nonlocal final_draws
+        if len(windows) == 256 and final_keep < 4:
+            final_draws += 1
+            if final_draws == final_keep:
+                return float("inf")  # force the final rejection, even p == 1
+        return 0.0  # force all three draft accepts, including p == 0
 
-        def random(self, *args, **kwargs):
-            if len(windows) == 256 and final_keep < 4:
-                self.final_draws += 1
-                if self.final_draws == final_keep:
-                    return float("inf")  # force the final rejection, even p == 1
-            return 0.0  # force all three draft accepts, including p == 0
-
-        def __getattr__(self, name):
-            return getattr(self.delegate, name)
-
-    patch.setattr(np.random, "default_rng", AcceptAll)
+    patch.setattr(np.random, "default_rng", _unbuffered_accept_rng(default_rng, draw_accept_coin))
     real_forward = rt.forward_ar
     real_verify = graphbank.CompiledVerifyBank._forward_installed_fixed_m4
     windows, pending = [], []
@@ -485,16 +519,7 @@ def _lazy_bonus_boundary_session(pack, patch, bucket):
         return replace(state, token_prefix=tuple(ids), suffix_tokens=len(ids))
 
     default_rng = np.random.default_rng
-
-    class AcceptAll:
-        def __init__(self, seed):
-            self.delegate = default_rng(seed)
-
-        def random(self, *args, **kwargs):
-            return 0.0
-
-        def __getattr__(self, name):
-            return getattr(self.delegate, name)
+    AcceptAll = _unbuffered_accept_rng(default_rng, lambda: 0.0)
 
     records, windows, writes = [], [], []
     real_verify = graphbank.CompiledVerifyBank.forward_ar_capture

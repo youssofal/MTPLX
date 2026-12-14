@@ -185,7 +185,8 @@ def test_tensor_offset_qsa_cache_trim_matches_stock(attn):
     assert mx.allclose(out, golden, atol=0, rtol=0).item()
 
 
-def test_compiled_verify_bank_threads_qsa_state_without_fallback(attn):
+def test_compiled_verify_bank_threads_qsa_state_without_fallback(attn, monkeypatch):
+    monkeypatch.setenv("MTPLX_COMPILED_VERIFY_PREWARM", "0")
     class TinyQSARuntime:
         def __init__(self):
             mx.random.seed(17)
@@ -309,7 +310,9 @@ def vision_rt(request, monkeypatch):
     mx.set_default_device(mx.gpu if glue else mx.cpu)
     runtime_options.reset_qwen4_verify_glue_cache(env=env)
     qwen4_verify_glue.reset_for_tests()
+    monkeypatch.setenv("MTPLX_COMPILED_VERIFY_PREWARM", "0")
     monkeypatch.setattr(graphbank, "_PREWARM_DONE", True)
+    monkeypatch.setattr(graphbank, "_PREWARM_DONE_TOKEN", None)
     try:
         mx.random.seed(0)
         layer = Attention(_vision_args())
