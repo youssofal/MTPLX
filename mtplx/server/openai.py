@@ -39205,11 +39205,11 @@ def _commit_prompt_prefix_for_request(
         # A short image misses both the prefill and SSD floors. An immediate
         # retry can preempt postcommit, so bank the immutable prompt and draft
         # history before decode. Exact hits have no suffix to publish again.
-        from mtplx.backends.candidate_shapes import DENSE_4B_SHAPE
+        from mtplx.backends.candidate_shapes import DENSE_VERIFY_SHAPES
 
         args = _runtime_text_args(state.runtime)
         shape = (getattr(args, "hidden_size", None), getattr(args, "intermediate_size", None))
-        return shape == DENSE_4B_SHAPE
+        return shape in DENSE_VERIFY_SHAPES
     tier = getattr(state, "session_bank_cold_tier", None)
     if tier is not None and bool(getattr(tier, "enabled", False)):
         min_prefix_tokens = int(getattr(tier, "min_prefix_tokens", 512) or 512)

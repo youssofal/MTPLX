@@ -30,6 +30,7 @@ import mlx.core as mx
 import pytest
 
 from mtplx import demotions, generation
+from mtplx.backends.candidate_shapes import DENSE_VERIFY_SHAPES
 from mtplx.attention_split import configure_split_full_attention
 from mtplx.dense_mrope import (
     configure_dense_mrope,
@@ -539,12 +540,12 @@ def test_dense_kill_switch_does_not_change_other_family_admission(monkeypatch):
     assert admit(splice, PROMPT, dense_model=True)["refusal"] == "vision_dense_kill_switch"
 
 
-def test_short_dense_4b_image_retries_restore_only_matching_pixels(rig, monkeypatch):
-    from mtplx.backends.candidate_shapes import DENSE_4B_SHAPE
+@pytest.mark.parametrize("shape", DENSE_VERIFY_SHAPES)
+def test_short_dense_image_retries_restore_only_matching_pixels(rig, monkeypatch, shape):
     from mtplx.server.openai import _commit_prompt_prefix_for_request
 
     monkeypatch.setenv("MTPLX_COMPILED_VERIFY", "1")
-    width, inner = DENSE_4B_SHAPE
+    width, inner = shape
     args = SimpleNamespace(hidden_size=width, intermediate_size=inner)
     state = SimpleNamespace(
         runtime=SimpleNamespace(text_args=lambda: args),
@@ -558,6 +559,7 @@ def test_short_dense_4b_image_retries_restore_only_matching_pixels(rig, monkeypa
     publish = _commit_prompt_prefix_for_request(
         state, prompt_ids=prompt, tools_active=False, keyed_dense_vision=True
     )
+    assert publish
     answers = {}
     for key, cached in ((1, 0), (1, 103), (2, 0), (2, 103), (1, 103)):
         splice = VisionSplice(
