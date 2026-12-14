@@ -2125,8 +2125,8 @@ def _route_logits_kernel(
         const size_t s_row1_off = has_row1 ? {rt_gprow}u : 0u;
         const device bfloat* x_p = x + lane * {rt_vpt}u;
         const device uchar* w_p = (const device uchar*)router_weights + (size_t)row0 * {rt_wbytes}u + lane * {rt_bpt}u;
-        const device bfloat* s_p = router_scales + (size_t)row0 * {rt_gprow}u + lane / {rt_sdiv}u;
-        const device bfloat* b_p = router_biases + (size_t)row0 * {rt_gprow}u + lane / {rt_sdiv}u;
+        auto s_p = router_scales + (size_t)row0 * {rt_gprow}u + lane / {rt_sdiv}u;
+        auto b_p = router_biases + (size_t)row0 * {rt_gprow}u + lane / {rt_sdiv}u;
         float ra = 0.0f, rb = 0.0f;
         {rt_loop}
         ra = simd_sum(ra);
