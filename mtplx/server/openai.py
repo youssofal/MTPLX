@@ -8524,9 +8524,9 @@ _VISION_EMBED_CACHE_MAX_ROWS = 32768
 # generation-final commit; mutations of the OrderedDict are serialized here.
 # The tower forward itself never runs under this lock.
 _VISION_EMBED_CACHE_LOCK = threading.Lock()
-# Request workers and the model owner's history commit share the Qwen tower.
+# Request workers and the model owner's history commit share the loaded tower.
 # Cache hits and CPU preprocessing must not queue behind a tower forward.
-_QWEN_VISION_TOWER_LOCK = threading.Lock()
+_VISION_TOWER_LOCK = threading.Lock()
 
 
 def _vision_embed_cache_evict_locked(pinned: frozenset[tuple[str, int]]) -> None:
@@ -8900,21 +8900,22 @@ def _vision_rows_for_image(
     if getattr(runtime, "backend_id", None) == "inkling2_loop":
         image = decode_image(raw, preserve_alpha=True)
         return publish(*runtime.vision_tower.encode(image, preprocessor_config))
-    if getattr(spec, "model_type", "") == "gemma4":
-        tower = load_vision_tower(str(model_dir))
-        return publish(*tower.encode_image(decode_image(raw), preprocessor_config))
-
-    pixel_values, grids = preprocess_images([decode_image(raw)], preprocessor_config)
-    pad_count = image_pad_token_count(grids[0])
-    grid = tuple(int(x) for x in grids[0])
+    image = decode_image(raw)
+    gemma = getattr(spec, "model_type", "") == "gemma4"
+    if not gemma:
+        pixel_values, grids = preprocess_images([image], preprocessor_config)
+        pad_count = image_pad_token_count(grids[0])
+        grid = tuple(int(x) for x in grids[0])
     # MLX builds the forward lazily. Keep one owner from first load through
     # eval and publication, including when different images both miss.
     queued = time.perf_counter()
-    with _QWEN_VISION_TOWER_LOCK:
+    with _VISION_TOWER_LOCK:
         wait_s = time.perf_counter() - queued
         if (hit := cached()) is not None:
             return hit
         tower = load_vision_tower(str(model_dir))
+        if gemma:
+            return publish(*tower.encode_image(image, preprocessor_config), wait_s=wait_s)
         rows, _deepstack = tower(pixel_values, grids)
         return publish(rows, pad_count, grid, wait_s=wait_s)
 

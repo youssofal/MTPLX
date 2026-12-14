@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import mlx.core as mx
+import pytest
 
 import mtplx.vision as vision
 import mtplx.vision.processing as processing
@@ -94,16 +95,17 @@ def test_a_screenshot_already_seen_costs_a_hit_and_no_tower_time(tmp_path, monke
     assert len(calls) == 2
 
 
-def test_parallel_image_misses_share_the_tower_through_evaluation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("family", ["qwen4_exp", "gemma4"])
+def test_parallel_image_misses_share_the_tower_through_evaluation(tmp_path, monkeypatch, family):
     # Three cold lookups, including a repeated image. All can prepare pixels
     # together, but a second forward must not enter during the first lazy eval.
     prepared = threading.Barrier(3)
     second_forward = threading.Event()
     calls = []
 
-    def preprocess(images, _config):
+    def decode(raw):
         prepared.wait(timeout=5)
-        return images[0], [GRID]
+        return raw
 
     def tower(pixels, _grids):
         calls.append(pixels)
@@ -115,8 +117,11 @@ def test_parallel_image_misses_share_the_tower_through_evaluation(tmp_path, monk
         if rows == calls[0]:
             assert not second_forward.wait(0.1), "overlapping tower forwards"
 
-    monkeypatch.setattr(processing, "decode_image", lambda raw: raw)
-    monkeypatch.setattr(processing, "preprocess_images", preprocess)
+    if family == "gemma4":
+        tower.encode_image = lambda image, config: (tower(image, config)[0], 6, GRID)
+    monkeypatch.setattr(openai, "_server_vision_spec", lambda _: SimpleNamespace(model_type=family))
+    monkeypatch.setattr(processing, "decode_image", decode)
+    monkeypatch.setattr(processing, "preprocess_images", lambda images, _: (images[0], [GRID]))
     monkeypatch.setattr(vision, "load_vision_tower", lambda _path: tower)
     monkeypatch.setattr(mx, "eval", evaluate)
 
