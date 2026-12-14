@@ -211,14 +211,17 @@ def test_the_audit_chain_is_the_endpoint_chain(monkeypatch, lane, thinking):
 
     def fake_run_generation(_state, prompt_ids, **_kwargs):
         captured.append([int(t) for t in prompt_ids])
-        return _fake_generation("ok")
+        # Thinking-on prompts end inside `<think>\n`, so a completed Qwen turn
+        # closes the block before its answer; an unclosed `"ok"` triggers the
+        # non-streaming reasoning-completion repair retry.
+        return _fake_generation("</think>\nok" if thinking else "ok")
 
     monkeypatch.setattr(oa, "_run_generation", fake_run_generation)
     client = TestClient(oa.create_app(state))
     path = audit.MtplxPath(state)
     session = audit.session_hermes_loop() if lane == "hermes" else audit.session_opencode()
     headers = {**audit.LANES[lane]["headers"], "x-mtplx-cache-mode": "bypass"}
-    for cut in audit.turn_boundaries(session["messages"])[:4]:
+    for turn_index, cut in enumerate(audit.turn_boundaries(session["messages"])[:4], start=1):
         messages = session["messages"][:cut] if thinking else audit.without_reasoning(session["messages"][:cut])
         state.args.enable_thinking = thinking
         response = client.post(
@@ -227,6 +230,7 @@ def test_the_audit_chain_is_the_endpoint_chain(monkeypatch, lane, thinking):
             json={"model": state.model_id, "messages": messages, "tools": session["tools"]},
         )
         assert response.status_code == 200, response.text
+        assert len(captured) == turn_index, f"unexpected retry at message {cut}"
         expected = path.prompt(messages, session["tools"], lane=lane, thinking=thinking, headers=headers)["ids"]
         assert captured[-1] == expected, f"turn boundary at message {cut}"
 

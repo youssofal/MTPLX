@@ -17,8 +17,8 @@ toy hybrid (an attention layer and a recurrent running sum, from
 tests/test_checkpoint_pre_image.py) on the CPU, and bank each answer with the
 server's own generation-final helpers. The server tests pin what
 ``_run_generation`` hands the two lanes: the plain-decoding call now gets the
-commit and the admission prices it; the speculative call is unchanged, all 43
-arguments, as captured on the release head before this change (9724538b).
+commit and the admission prices it; the speculative call's argument contract is
+pinned (45 arguments, including ``compute_mode`` and ``speculation_mode``).
 """
 
 from __future__ import annotations
@@ -235,23 +235,26 @@ def test_no_bank_or_no_session_commits_nothing(toy):
 # The admission itself, held before any test wraps it.
 _ADMISSION = openai._prefill_admission_shed
 
-# What _run_generation handed generate_mtpk on 9724538b, before this change.
+# What _run_generation hands generate_mtpk (43 args from 9724538b plus V3's
+# compute_mode and speculation_mode).
 MTP_CALL_ARGUMENTS = frozenset(
     {
         "abort_check", "adaptive_policy", "capture_final_state",
         "commit_prompt_state_keep_live_ref", "commit_prompt_state_to_bank",
-        "constraint", "draft_core", "draft_sampler", "first_token_logprobs_top_k",
-        "loop_guard", "max_tokens", "mtp_cache_policy", "mtp_hidden_variant",
-        "mtp_history_policy", "online_correction_cache", "online_correction_cache_key",
+        "compute_mode", "constraint", "draft_core", "draft_sampler",
+        "first_token_logprobs_top_k", "loop_guard", "max_tokens",
+        "mtp_cache_policy", "mtp_hidden_variant", "mtp_history_policy",
+        "online_correction_cache", "online_correction_cache_key",
         "online_correction_cache_min_depth", "online_hidden_corrector_alpha",
         "online_hidden_corrector_decay", "online_hidden_corrector_key",
         "online_hidden_corrector_max_feed_depth", "online_hidden_corrector_warmup",
         "prefill_callback", "prompt_correction_cache", "prompt_correction_cache_min_depth",
         "repetition_stop", "sampler", "seed", "session_bank",
         "session_draft_head_identity", "session_id", "session_policy_fingerprint",
-        "session_restore_mode", "session_template_hash", "speculative_depth",
-        "store_prefix_snapshot", "thinking_guard", "token_callback", "trace_label",
-        "trace_metadata", "verify_core", "verify_strategy", "vision_splice",
+        "session_restore_mode", "session_template_hash", "speculation_mode",
+        "speculative_depth", "store_prefix_snapshot", "thinking_guard",
+        "token_callback", "trace_label", "trace_metadata", "verify_core",
+        "verify_strategy", "vision_splice",
     }
 )
 
@@ -335,6 +338,8 @@ def test_the_speculative_call_is_unchanged(monkeypatch):
     assert frozenset(mtp) == MTP_CALL_ARGUMENTS
     assert mtp["commit_prompt_state_to_bank"] is True
     assert mtp["commit_prompt_state_keep_live_ref"] is False
+    assert mtp["compute_mode"] is None
     assert mtp["mtp_history_policy"] == "committed"
+    assert mtp["speculation_mode"] == "auto"
     assert mtp["capture_final_state"] is True
     assert mtp["store_prefix_snapshot"] is None

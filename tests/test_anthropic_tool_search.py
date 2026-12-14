@@ -231,7 +231,10 @@ def test_loading_a_tool_leaves_the_tool_section_and_prefix_unchanged(monkeypatch
 
     def fake_run_generation(_state, prompt_ids, **_kwargs):
         prompts.append("".join(map(chr, prompt_ids)))
-        return _fake_generation("Checked.")
+        # `_fake_state()` runs the Qwen3 thinking parser by default, so a
+        # completed answer closes the pre-opened think block instead of
+        # triggering non-streaming reasoning-completion repair.
+        return _fake_generation("</think>\nChecked.")
 
     monkeypatch.setattr(openai, "_run_generation", fake_run_generation)
     client = TestClient(create_app(state))
@@ -253,6 +256,7 @@ def test_loading_a_tool_leaves_the_tool_section_and_prefix_unchanged(monkeypatch
         )
         assert response.status_code == 200, response.text
 
+    assert len(prompts) == 2
     tool_section = [prompt.split("</tools>", 1)[0] for prompt in prompts]
     assert tool_section[0] == tool_section[1]
     assert STATUS["name"] not in tool_section[1]
@@ -376,7 +380,10 @@ def test_a_server_whose_template_lists_tools_otherwise_keeps_them_up_front(monke
 
     def fake_run_generation(_state, prompt_ids, **_kwargs):
         prompts.append("".join(map(chr, prompt_ids)))
-        return _fake_generation("Checked.")
+        # `_fake_state()` runs the Qwen3 thinking parser by default, so a
+        # completed answer closes the pre-opened think block instead of
+        # triggering non-streaming reasoning-completion repair.
+        return _fake_generation("</think>\nChecked.")
 
     monkeypatch.setattr(openai, "_run_generation", fake_run_generation)
     client = TestClient(create_app(state))
@@ -392,6 +399,7 @@ def test_a_server_whose_template_lists_tools_otherwise_keeps_them_up_front(monke
     )
 
     assert response.status_code == 200, response.text
+    assert len(prompts) == 1
     assert STATUS["name"] in prompts[-1].split("\n", 1)[0]
     assert "<tools>" not in prompts[-1]
     assert "Loaded: mcp__history__status" in prompts[-1]
