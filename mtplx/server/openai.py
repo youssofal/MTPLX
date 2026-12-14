@@ -63961,6 +63961,117 @@ def create_app(state: ServerState) -> FastAPI:
             headers=passthrough_headers,
         )
 
+    def _expand_count_tokens_image_pads(
+        images: list[bytes], prompt_ids: list[int]
+    ) -> list[int]:
+        """Expand image pad placeholders for count_tokens without MLX or tower/cache work."""
+        spec = _server_vision_spec(state)
+        if spec is None:
+            raise ValueError(
+                "this model has no vision tower; image content is not supported for it"
+            )
+        from mtplx.vision.processing import decode_image, image_pad_count_for_image
+
+        model_dir = Path(str(getattr(spec, "model_dir", None) or state.args.model))
+        model_type = str(getattr(spec, "model_type", "") or "")
+        backend_id = getattr(getattr(state, "runtime", None), "backend_id", None)
+        pad_counts: list[int] = []
+        if model_type == "inkling2_loop" or backend_id == "inkling2_loop":
+            patch = int(spec.patch_size) * int(spec.spatial_merge_size)
+            if patch <= 0:
+                raise ValueError("invalid Inkling vision patch geometry")
+            for raw in images:
+                image = decode_image(raw, preserve_alpha=True)
+                pad_counts.append(
+                    math.ceil(image.height / patch) * math.ceil(image.width / patch)
+                )
+        elif model_type == "gemma4" or backend_id == "gemma4_assistant":
+            from mtplx.vision.gemma4_vision_tower import (
+                GEMMA4_DEFAULT_SOFT_TOKENS,
+                Gemma4VisionConfig,
+                compute_gemma4_image_grid,
+                load_gemma4_image_processor_config,
+                resolve_gemma4_model_dir,
+            )
+
+            resolved_dir = resolve_gemma4_model_dir(model_dir)
+            cfg = load_gemma4_image_processor_config(resolved_dir)
+            vision_cfg = None
+            config_path = resolved_dir / "config.json"
+            if config_path.is_file():
+                model_cfg = json.loads(config_path.read_text(encoding="utf-8"))
+                if isinstance(model_cfg, dict) and isinstance(
+                    model_cfg.get("vision_config"), dict
+                ):
+                    vision_cfg = Gemma4VisionConfig.from_model_config(model_cfg)
+            ps = max(
+                1,
+                int(
+                    cfg.get(
+                        "patch_size",
+                        vision_cfg.patch_size
+                        if vision_cfg is not None
+                        else (getattr(spec, "patch_size", 16) or 16),
+                    )
+                ),
+            )
+            pool = max(
+                1,
+                int(
+                    cfg.get(
+                        "pooling_kernel_size",
+                        vision_cfg.pooling_kernel_size
+                        if vision_cfg is not None
+                        else (getattr(spec, "spatial_merge_size", 3) or 3),
+                    )
+                ),
+            )
+            max_soft_tokens = int(
+                cfg.get(
+                    "max_soft_tokens",
+                    cfg.get(
+                        "vision_soft_tokens_per_image",
+                        vision_cfg.vision_soft_tokens_per_image
+                        if vision_cfg is not None
+                        else GEMMA4_DEFAULT_SOFT_TOKENS,
+                    ),
+                )
+            )
+            do_resize = bool(cfg.get("do_resize", True))
+            side_unit = ps * pool
+            for raw in images:
+                image = decode_image(raw)
+                width, height = image.size
+                if (
+                    not do_resize
+                    and height >= side_unit
+                    and width >= side_unit
+                    and height % side_unit == 0
+                    and width % side_unit == 0
+                ):
+                    grid_h, grid_w = height // ps, width // ps
+                else:
+                    _, _, grid_h, grid_w = compute_gemma4_image_grid(
+                        height,
+                        width,
+                        patch_size=ps,
+                        pooling_kernel_size=pool,
+                        max_soft_tokens=max_soft_tokens,
+                    )
+                pad_counts.append((grid_h // pool) * (grid_w // pool))
+        else:
+            preprocessor_config = json.loads(
+                (model_dir / "preprocessor_config.json").read_text(encoding="utf-8")
+            )
+            for raw in images:
+                image = decode_image(raw)
+                pad_counts.append(image_pad_count_for_image(image, preprocessor_config))
+        return _expand_image_pads(
+            prompt_ids,
+            image_pad_id=int(spec.image_token_id),
+            pad_counts=pad_counts,
+        )
+
     @app.post("/v1/messages/count_tokens")
     async def anthropic_count_tokens(
         raw_request: Request, request: AnthropicMessagesRequest
@@ -63984,11 +64095,21 @@ def create_app(state: ServerState) -> FastAPI:
             endpoint="count_tokens",
         )
         # Image blocks become the vision placeholder here exactly as they do
-        # on the chat path, so the count covers what the prompt will carry.
+        # on the chat path, and then expand to the same per-image row count.
         try:
-            count_messages, _count_images = _prepare_chat_image_parts(state, policy.messages_for_generation)
+            count_messages, count_images = _prepare_chat_image_parts(
+                state, policy.messages_for_generation
+            )
         except ValueError as vision_error:
             raise HTTPException(status_code=400, detail=str(vision_error))
+        if count_images and _server_vision_spec(state) is None:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "this model has no vision tower; image content is "
+                    "not supported for it"
+                ),
+            )
         qwen4_mt = _qwen4_model_type_for_state(state)
         qwen4_stored_reasoning: dict[int, str] | None = None
         qwen4_explicit_enable_thinking: bool | None = None
@@ -64010,7 +64131,7 @@ def create_app(state: ServerState) -> FastAPI:
                         session_id=_qwen4_early_session_id(
                             headers, metadata, chat_request
                         ),
-                        resolved_images=_count_images,
+                        resolved_images=count_images,
                     )
                     if _q4_looked:
                         qwen4_stored_reasoning = _q4_looked
@@ -64029,6 +64150,13 @@ def create_app(state: ServerState) -> FastAPI:
             stored_reasoning=qwen4_stored_reasoning,
             explicit_enable_thinking=qwen4_explicit_enable_thinking,
         )
+        if count_images:
+            try:
+                prompt_ids = await asyncio.to_thread(
+                    _expand_count_tokens_image_pads, count_images, prompt_ids
+                )
+            except ValueError as vision_error:
+                raise HTTPException(status_code=400, detail=str(vision_error))
         return {"input_tokens": len(prompt_ids)}
 
     @app.post("/v1/completions")

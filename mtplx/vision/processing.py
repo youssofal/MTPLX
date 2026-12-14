@@ -270,3 +270,34 @@ def preprocess_images(
 def image_pad_token_count(grid: tuple[int, int, int], merge_size: int = 2) -> int:
     t, h, w = grid
     return (int(t) * int(h) * int(w)) // (merge_size**2)
+
+
+def image_grid_thw(
+    image: Image.Image, preprocessor_config: dict
+) -> tuple[int, int, int]:
+    """Resolve one Qwen image's ``(t, h, w)`` patch grid without building MLX arrays."""
+    if image.mode != "RGB":
+        image = image.convert("RGB")
+    patch_size = int(preprocessor_config.get("patch_size", 16))
+    merge_size = int(preprocessor_config.get("merge_size", 2))
+    min_pixels, max_pixels = _resolve_pixel_bounds(preprocessor_config)
+    resized_h, resized_w = _resolve_resize_dimensions(
+        image,
+        preprocessor_config,
+        patch_size=patch_size,
+        merge_size=merge_size,
+        min_pixels=min_pixels,
+        max_pixels=max_pixels,
+    )
+    return (1, resized_h // patch_size, resized_w // patch_size)
+
+
+def image_pad_count_for_image(
+    image: Image.Image, preprocessor_config: dict
+) -> int:
+    """Return the Qwen image-pad token count for one image without building MLX arrays."""
+    merge_size = int(preprocessor_config.get("merge_size", 2))
+    return image_pad_token_count(
+        image_grid_thw(image, preprocessor_config),
+        merge_size=merge_size,
+    )
