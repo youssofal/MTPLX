@@ -214,7 +214,8 @@ def test_extended_dense_capacity_preflight_refuses_growth():
     assert bank.stats["fallback_reasons"]["growth_budget_exhausted"] == 1
 
 
-def test_interleaved_block_rounds_trace_once_and_keep_shadow():
+def test_interleaved_block_rounds_trace_once_and_keep_shadow(monkeypatch):
+    monkeypatch.setenv("MTPLX_COMPILED_VERIFY_PREWARM", "0")
     rt = ToyHybridRuntime()
     bank = CompiledVerifyBank(rt, max_verify_len=6)
     cache = _prefill(rt, [0, 1, 2])
@@ -245,7 +246,8 @@ def test_interleaved_block_rounds_trace_once_and_keep_shadow():
     assert bank.stats["promoted"] == 1
 
 
-def test_prewarm_extended_lengths_traces_without_side_effects():
+def test_prewarm_extended_lengths_traces_without_side_effects(monkeypatch):
+    monkeypatch.setenv("MTPLX_COMPILED_VERIFY_PREWARM", "0")
     rt = ToyHybridRuntime()
     bank = CompiledVerifyBank(rt, max_verify_len=6)
     cache = _prefill(rt, [0, 1, 2])

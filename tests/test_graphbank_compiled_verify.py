@@ -194,6 +194,7 @@ def test_prewarm_trigger_fires_once_per_process_and_is_env_gated(monkeypatch):
     # Env off: the trigger must not consume the one-shot flag, so enabling
     # the env later in the same process still gets a prewarm.
     monkeypatch.setattr(graphbank_module, "_PREWARM_DONE", False)
+    monkeypatch.setattr(graphbank_module, "_PREWARM_DONE_TOKEN", None)
     monkeypatch.setenv("MTPLX_COMPILED_VERIFY_PREWARM", "0")
     rt = ToyHybridRuntime()
     bank = CompiledVerifyBank(rt)
@@ -335,6 +336,7 @@ def test_compiled_verify_reseeds_every_four_leaf_ple_state_input(monkeypatch):
 
     monkeypatch.setattr("mtplx.graphbank._compiled_verify_bits_gate_ok", lambda _rt: True)
     monkeypatch.setattr("mtplx.graphbank._PREWARM_DONE", True)
+    monkeypatch.setattr("mtplx.graphbank._PREWARM_DONE_TOKEN", None)
     runtime = FourLeafRuntime()
     runtime.qwen4_fixed_m4_compiled_verify = True
     cache = _arrays_cache_cls()(4)
@@ -379,7 +381,8 @@ def test_real_entries_unchanged_until_mirror_commit():
     assert int(cache[1].size()) == 9
 
 
-def test_two_consecutive_calls_trace_once():
+def test_two_consecutive_calls_trace_once(monkeypatch):
+    monkeypatch.setenv("MTPLX_COMPILED_VERIFY_PREWARM", "0")
     rt = ToyHybridRuntime()
     bank = CompiledVerifyBank(rt)
     cache = _prefill(rt, [0, 1, 2])
@@ -717,6 +720,7 @@ def test_kv_quant_paged_entries_promote_and_run_compiled(monkeypatch, mode):
     import mtplx.graphbank as graphbank_module
 
     monkeypatch.setattr(graphbank_module, "_PREWARM_DONE", True)
+    monkeypatch.setattr(graphbank_module, "_PREWARM_DONE_TOKEN", None)
     monkeypatch.delenv("MTPLX_GRAPHBANK_QUANTIZED_PAGED", raising=False)
     rt = ToyQuantPagedRuntime(mode=mode)
     bank = CompiledVerifyBank(rt)
@@ -760,6 +764,7 @@ def test_kv_quant_compiled_state_evolution_matches_eager_reference(mode, monkeyp
     import mtplx.graphbank as graphbank_module
 
     monkeypatch.setattr(graphbank_module, "_PREWARM_DONE", True)
+    monkeypatch.setattr(graphbank_module, "_PREWARM_DONE_TOKEN", None)
     keep_plan = [3, 2, 1, 3]
 
     def run_session(compiled: bool):
@@ -830,6 +835,7 @@ def test_kv_quant_parity_mode_passes_on_quantized_toy(monkeypatch):
     import mtplx.graphbank as graphbank_module
 
     monkeypatch.setattr(graphbank_module, "_PREWARM_DONE", True)
+    monkeypatch.setattr(graphbank_module, "_PREWARM_DONE_TOKEN", None)
     rt = ToyQuantPagedRuntime(mode="q4")
     bank = CompiledVerifyBank(rt, parity=True)
     cache = _prefill(rt, [0, 1, 2])
@@ -843,6 +849,7 @@ def test_kv_quant_reject_path_trim_takes_offset_only_branch(monkeypatch):
     import mtplx.graphbank as graphbank_module
 
     monkeypatch.setattr(graphbank_module, "_PREWARM_DONE", True)
+    monkeypatch.setattr(graphbank_module, "_PREWARM_DONE_TOKEN", None)
     rt = ToyQuantPagedRuntime(mode="q4")
     bank = CompiledVerifyBank(rt)
     cache = _prefill(rt, [0, 1, 2])
@@ -863,6 +870,7 @@ def test_kv_quant_bank_demote_restores_quantized_pages(monkeypatch):
     import mtplx.graphbank as graphbank_module
 
     monkeypatch.setattr(graphbank_module, "_PREWARM_DONE", True)
+    monkeypatch.setattr(graphbank_module, "_PREWARM_DONE_TOKEN", None)
     rt = ToyQuantPagedRuntime(mode="q4")
     bank = CompiledVerifyBank(rt)
     cache = _prefill(rt, [0, 1, 2])
@@ -1063,7 +1071,8 @@ def test_demote_restores_stock_containers_and_counts():
     assert cache[1].size() == 8
 
 
-def test_to_dict_exposes_stats_and_buckets():
+def test_to_dict_exposes_stats_and_buckets(monkeypatch):
+    monkeypatch.setenv("MTPLX_COMPILED_VERIFY_PREWARM", "0")
     rt = ToyHybridRuntime()
     bank = CompiledVerifyBank(rt)
     cache = _prefill(rt, [0, 1, 2])
@@ -1390,6 +1399,7 @@ def test_parity_mode_uses_same_compiled_aux_for_eager_reference(monkeypatch):
 
     monkeypatch.setattr("mtplx.graphbank._compiled_verify_bits_gate_ok", lambda _rt: True)
     monkeypatch.setattr("mtplx.graphbank._PREWARM_DONE", True)
+    monkeypatch.setattr("mtplx.graphbank._PREWARM_DONE_TOKEN", None)
     cache = _arrays_cache_cls()(2)
     cache[0] = mx.zeros((1, 1), dtype=mx.float32)
     cache[1] = mx.zeros((1, 1), dtype=mx.float32)
@@ -1434,10 +1444,11 @@ def test_parity_and_parity2_are_mutually_exclusive():
         CompiledVerifyBank(ToyHybridRuntime(), parity=True, parity2=True)
 
 
-def test_parity2_commits_compiled_state_and_matches_compiled_only_run():
+def test_parity2_commits_compiled_state_and_matches_compiled_only_run(monkeypatch):
     """Real entries under parity2 advance bit-identically to a compiled-only
     run through the full accept path — the eager clone leg never perturbs the
     live stream, and the per-call clone rebuild survives structural trims."""
+    monkeypatch.setenv("MTPLX_COMPILED_VERIFY_PREWARM", "0")
     keep_plan = [3, 2, 1, 3]
 
     def run(parity2: bool):
