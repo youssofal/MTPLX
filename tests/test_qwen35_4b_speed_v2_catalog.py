@@ -308,6 +308,13 @@ def test_five_bit_conflicting_basename_excluded_while_preserving_custom_prefligh
     assert validate_official_pack_verdict(pack, insp6) == []
 
 
+def test_unknown_recipe_shape_cannot_claim_the_official_pack(tmp_path):
+    folder = tmp_path / V2_REPO.split("/")[-1]
+    folder.mkdir()
+    (folder / "config.json").write_text('{"quantization": "mlx"}')
+    assert catalog_model_matching(folder) is None
+
+
 def test_legacy_v1_and_27b_v2_and_forks_do_not_collide():
     for v1_ref in (V1_ID, V1_REPO, "mtplx-qwen35-4b-speed", "Qwen 3.5 4B", "Small Qwen"):
         assert catalog_model_matching(v1_ref).id == V1_ID

@@ -23,9 +23,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
-from mtplx.hf_loader import cached_model_is_complete, model_library_roots
+from mtplx.hf_loader import _read_json_dict, cached_model_is_complete, model_library_roots
 
 MEMORY_SAFETY_FACTOR = 1.5
+# 4K-context peak on M5 Max, rounded up to the next 0.01 GiB.
+_FOUR_B_V2_PEAK_GIB = 5.46
 # `mtplx pull` needs the bytes still to download plus this headroom. Files land
 # as `.incomplete` beside their final names and are renamed in place.
 DOWNLOAD_HEADROOM_GIB = 5.0
@@ -128,12 +130,8 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         display_name="Qwen 3.5 4B Optimized Speed V2",
         detail="Full BF16 vision and calibrated multi-token prediction.",
         hf_model_id="Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2",
-        # Published Hub byte sum (including .gitattributes); lead updates final card delta if needed.
         size_bytes=4_521_313_534,
-        # Measured M5 Max 4K-context peak: 5,858,485,133 B (5.4561 GiB) rounded
-        # up without rounding down to bypass fit criteria (1.5x comfortable
-        # floor 8.19 GiB -> tight_fit on 8 GiB, recommended from 9/12 GiB+).
-        peak_memory_gib=5.46,
+        peak_memory_gib=_FOUR_B_V2_PEAK_GIB,
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=(
             "Qwen3.5-4B-MTPLX-Optimized-Speed-V2",
@@ -1005,36 +1003,24 @@ def _qwen35_4b_speed_v2_identity_problem(path: Path, pack: CatalogModel) -> str 
     config_path = path / "config.json"
     if not runtime_path.is_file() and not config_path.is_file():
         return None
-    observed_bits: list[int] = []
-    for meta_path, extract in (
-        (
-            runtime_path,
-            lambda data: (
-                (data.get("forge_provenance") or {}).get("forge_recipe") or {}
-            ).get("body_bits"),
-        ),
-        (
-            config_path,
-            lambda data: (
-                (data.get("mtplx_policy") or {}).get("recipe") or {}
-            ).get("body_bits"),
-        ),
-        (
-            config_path,
-            lambda data: (data.get("quantization") or {}).get("bits"),
-        ),
-    ):
-        if not meta_path.is_file():
-            continue
-        try:
-            data = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(data, dict):
-            continue
-        bits = extract(data)
-        if isinstance(bits, int) and not isinstance(bits, bool):
-            observed_bits.append(bits)
+
+    def field(data: object, *keys: str) -> object:
+        for key in keys:
+            if not isinstance(data, dict):
+                return None
+            data = data.get(key)
+        return data
+
+    config = _read_json_dict(config_path)
+    runtime = _read_json_dict(runtime_path)
+    widths = [
+        field(runtime, "forge_provenance", "forge_recipe", "body_bits"),
+        field(config, "mtplx_policy", "recipe", "body_bits"),
+        *(field(section, key, "bits")
+          for section in (config, field(config, "text_config"))
+          for key in ("quantization", "quantization_config")),
+    ]
+    observed_bits = [value for value in widths if type(value) is int]
     wrong_bits = [bits for bits in observed_bits if bits != 6]
     if wrong_bits:
         return (
@@ -1298,28 +1284,11 @@ def recommended_catalog_ids(
         trio4_35b = [f"{model_id}-fp16" for model_id in trio4_35b]
     qwen4_opt_s, qwen4_bare, qwen4_opt_q = trio4_35b
 
-    # Modern chips (M3+ with native BF16) offer Speed V2 6-bit (full 297-tensor
-    # BF16 vision + genuine MTP, 5.46 GiB measured 4K peak -> 8.19 GiB
-    # comfortable floor). Below 8.19 GiB (e.g. 8 GiB modern), 4-bit Speed stays
-    # #1 (recommended) with V2 right below as an honest tight fit; at >= 8.19
-    # GiB modern (12 GiB+) and unknown RAM, V2 leads the 4B group. Legacy M1/M2
-    # chips have no native BF16 and no FP16 4B V2 sibling, so they never receive
-    # V2 and keep the existing 4B fallback pair.
-    v2_4b_comfortable_gib = 5.46 * MEMORY_SAFETY_FACTOR
-    if chip_tier == LEGACY_TIER:
-        tiny_ids = ["qwen35-4b-optimized-speed", "qwen35-4b-optimized-quality"]
-    elif memory_gib is not None and memory_gib > 0 and memory_gib < v2_4b_comfortable_gib:
-        tiny_ids = [
-            "qwen35-4b-optimized-speed",
-            "qwen35-4b-optimized-speed-v2",
-            "qwen35-4b-optimized-quality",
-        ]
-    else:
-        tiny_ids = [
-            "qwen35-4b-optimized-speed-v2",
-            "qwen35-4b-optimized-speed",
-            "qwen35-4b-optimized-quality",
-        ]
+    # Keep the smaller pack first on tight Macs. V2 has no FP16 sibling.
+    tiny_ids = ["qwen35-4b-optimized-speed", "qwen35-4b-optimized-quality"]
+    if chip_tier != LEGACY_TIER:
+        tight = memory_gib is not None and 0 < memory_gib < _FOUR_B_V2_PEAK_GIB * MEMORY_SAFETY_FACTOR
+        tiny_ids.insert(1 if tight else 0, "qwen35-4b-optimized-speed-v2")
 
     if memory_gib is None or memory_gib <= 0:
         if chip_tier == LEGACY_TIER:
