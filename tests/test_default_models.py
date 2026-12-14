@@ -216,6 +216,7 @@ def _app_picker_first_small_pack(memory_gib: float, chip_tier: str) -> str:
         "inkling2-mini-bare-speed-fp16",
         "bonsai-2-27b-optimized-speed",
         "mimo-v26-qwen-9b-optimized-speed",
+        "qwen35-4b-optimized-speed-v2",
         "qwen35-4b-optimized-speed",
         "qwen35-9b-optimized-speed",
         "qwen35-9b-optimized-speed-fp16",
@@ -230,7 +231,7 @@ def _app_picker_first_small_pack(memory_gib: float, chip_tier: str) -> str:
     ("memory_gib", "expected"),
     [
         (8.0, "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed"),
-        (12.0, "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed"),
+        (12.0, "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2"),
         (16.0, "Youssofal/MiMo-V2.6-Qwen-9B-MTPLX-Optimized-Speed"),
         (18.0, "Youssofal/MiMo-V2.6-Qwen-9B-MTPLX-Optimized-Speed"),
         (24.0, "Youssofal/Inkling-2-Mini-MTPLX-Bare-Speed"),
@@ -266,8 +267,12 @@ def test_modern_ram_ladder_picks_the_largest_pack_that_fits(monkeypatch, memory_
         assert f"for {memory_gib:.0f} GiB unified memory" in selection.reason
         assert selection.hf_model == _app_picker_first_small_pack(memory_gib, MODERN_TIER)
     if "4B" in expected:
-        assert selection.display_name == "Qwen3.5 4B Optimized Speed"
-        assert selection.precision == "Compact 4-bit model for the smallest Macs"
+        if expected.endswith("-V2"):
+            assert selection.display_name == "Qwen 3.5 4B Optimized Speed V2"
+            assert selection.precision == "Full BF16 vision and calibrated multi-token prediction."
+        else:
+            assert selection.display_name == "Qwen3.5 4B Optimized Speed"
+            assert selection.precision == "Compact 4-bit model for the smallest Macs"
 
 
 @pytest.mark.parametrize(
@@ -330,6 +335,7 @@ def test_minimum_memory_matches_the_app_pickers_peak_rule():
     from mtplx.model_catalog import catalog_model_with_id
 
     for catalog_id, expected in (
+        ("qwen35-4b-optimized-speed-v2", 6),
         ("qwen35-4b-optimized-speed", 3),
         ("qwen35-9b-optimized-speed", 10),
         ("qwen35-9b-optimized-speed-fp16", 11),

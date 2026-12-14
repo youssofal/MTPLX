@@ -53,6 +53,7 @@ BLESSED = {
     "Youssofal/Qwen3.6-35B-A3B-MTPLX-Optimized-Speed": "2.0.1",
     "Youssofal/Qwen3.5-9B-MTPLX-Optimized-Speed": "1.0.0",
     "Youssofal/Qwen3.5-9B-MTPLX-Optimized-Speed-FP16": "1.0.0",
+    "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2": "3.0.1",
     "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed": "1.0.0",
     "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Quality": "1.0.0",
     "Youssofal/Gemma4-MTPLX-Optimized-Speed": "2.2.0",

@@ -5264,6 +5264,13 @@ def resolve_cached_model_target(
             key = os.path.normcase(str(path.absolute()))
             if key in seen or not (path.exists() or path.is_symlink()):
                 continue
+            if (
+                not literal_entry
+                and path.is_dir()
+                and not path.is_symlink()
+                and _repo_folder_identity_problem(path, repo_id) is not None
+            ):
+                continue
             seen.add(key)
             matches.append((root_index, path))
 

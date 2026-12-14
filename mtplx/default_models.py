@@ -47,6 +47,8 @@ from mtplx.profiles import (
     QUALITY_FP16_PUBLIC_MODEL_ID,
     QUALITY_HF_MODEL_ID,
     QUALITY_PUBLIC_MODEL_ID,
+    QWEN35_4B_OPTIMIZED_SPEED_V2_HF_MODEL_ID,
+    QWEN35_4B_OPTIMIZED_SPEED_V2_PUBLIC_MODEL_ID,
     QWEN35_9B_OPTIMIZED_SPEED_FP16_HF_MODEL_ID,
     QWEN35_9B_OPTIMIZED_SPEED_FP16_PUBLIC_MODEL_ID,
     QWEN35_9B_OPTIMIZED_SPEED_HF_MODEL_ID,
@@ -98,6 +100,7 @@ _SMALL_SPEED_CATALOG_IDS = (
     "mimo-v26-qwen-9b-optimized-speed",
     "qwen35-9b-optimized-speed",
     "bonsai-2-27b-optimized-speed",
+    "qwen35-4b-optimized-speed-v2",
     "qwen35-4b-optimized-speed",
 )
 _SMALL_FP16_CATALOG_IDS = (
@@ -656,9 +659,23 @@ def _public_model_id_from_name(value: str) -> str | None:
          ("bonsai-2-27b-optimized-speed", BONSAI_LEGACY_PUBLIC_MODEL_ID, BONSAI_LEGACY_LOCAL_NAME)),
         (MIMO_V26_QWEN_9B_OPTIMIZED_SPEED_PUBLIC_MODEL_ID, MIMO_V26_QWEN_9B_OPTIMIZED_SPEED_HF_MODEL_ID,
          ("mimo-v26-qwen-9b-optimized-speed",)),
+        (
+            QWEN35_4B_OPTIMIZED_SPEED_V2_PUBLIC_MODEL_ID,
+            QWEN35_4B_OPTIMIZED_SPEED_V2_HF_MODEL_ID,
+            (
+                "qwen35-4b-optimized-speed-v2",
+                "mtplx-qwen35-4b-optimized-speed-v2",
+                "mtplx-qwen35-4b-speed-v2",
+            ),
+        ),
     ):
         names = {public_id, repo_id.lower(), Path(repo_id).name.lower(), *(a.lower() for a in aliases)}
         if components & names:
+            folder = Path(text).expanduser()
+            if folder.is_dir():
+                pack = catalog_model_matching(repo_id)
+                if pack is not None and pack_identity_problem(folder, pack):
+                    continue
             return public_id
     for model_id in _INKLING_CATALOG_IDS:
         # Inkling 2 Mini's six packs: the repository (Youssofal/Inkling-2-Mini-MTPLX-<Tier>), the folder a
@@ -930,7 +947,11 @@ def _small_pack_offered_first(variant: str, memory_gib: float) -> CatalogModel |
 def _small_pack_precision(pack: CatalogModel, variant: str) -> str:
     if pack.id == "qwen35-4b-optimized-speed":
         return QWEN35_4B_SPEED_DESCRIPTION
-    if pack.id.startswith("inkling2-") or pack.id == "bonsai-2-27b-optimized-speed":
+    if (
+        pack.id == "qwen35-4b-optimized-speed-v2"
+        or pack.id.startswith("inkling2-")
+        or pack.id == "bonsai-2-27b-optimized-speed"
+    ):
         return pack.detail
     if variant == "fp16":
         return "FP16"

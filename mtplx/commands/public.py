@@ -123,6 +123,8 @@ from mtplx.profiles import (
     QUALITY_FP16_PUBLIC_MODEL_ID,
     QUALITY_HF_MODEL_ID,
     QUALITY_PUBLIC_MODEL_ID,
+    QWEN35_4B_OPTIMIZED_SPEED_V2_HF_MODEL_ID,
+    QWEN35_4B_OPTIMIZED_SPEED_V2_PUBLIC_MODEL_ID,
     QWEN35_9B_OPTIMIZED_SPEED_FP16_HF_MODEL_ID,
     QWEN35_9B_OPTIMIZED_SPEED_FP16_PUBLIC_MODEL_ID,
     QWEN35_9B_OPTIMIZED_SPEED_HF_MODEL_ID,
@@ -7986,7 +7988,6 @@ def _model_row_identity(row: Mapping[str, Any]) -> dict[str, Any]:
 
     from mtplx.hf_loader import safe_model_name
     from mtplx.model_catalog import (
-        PACK_IDENTITIES,
         catalog_model_matching,
         pack_identity_problem,
     )
@@ -8000,7 +8001,6 @@ def _model_row_identity(row: Mapping[str, Any]) -> dict[str, Any]:
         if (
             catalog is not None
             and raw_path
-            and catalog.id in PACK_IDENTITIES
             and path.is_dir()
             and pack_identity_problem(path, catalog)
         ):
@@ -12030,6 +12030,11 @@ def _model_ref_from_public_model_id(model_id: str | None) -> str | None:
         MIMO_V26_QWEN_9B_OPTIMIZED_SPEED_PUBLIC_MODEL_ID: MIMO_V26_QWEN_9B_OPTIMIZED_SPEED_HF_MODEL_ID,
         MIMO_V26_QWEN_9B_OPTIMIZED_SPEED_HF_MODEL_ID.lower(): MIMO_V26_QWEN_9B_OPTIMIZED_SPEED_HF_MODEL_ID,
         Path(MIMO_V26_QWEN_9B_OPTIMIZED_SPEED_HF_MODEL_ID).name.lower(): MIMO_V26_QWEN_9B_OPTIMIZED_SPEED_HF_MODEL_ID,
+        "qwen35-4b-optimized-speed-v2": QWEN35_4B_OPTIMIZED_SPEED_V2_HF_MODEL_ID,
+        "mtplx-qwen35-4b-optimized-speed-v2": QWEN35_4B_OPTIMIZED_SPEED_V2_HF_MODEL_ID,
+        "mtplx-qwen35-4b-speed-v2": QWEN35_4B_OPTIMIZED_SPEED_V2_HF_MODEL_ID,
+        QWEN35_4B_OPTIMIZED_SPEED_V2_PUBLIC_MODEL_ID.lower(): QWEN35_4B_OPTIMIZED_SPEED_V2_HF_MODEL_ID,
+        QWEN35_4B_OPTIMIZED_SPEED_V2_HF_MODEL_ID.lower(): QWEN35_4B_OPTIMIZED_SPEED_V2_HF_MODEL_ID,
         DEFAULT_PUBLIC_MODEL_ID.lower(): DEFAULT_HF_MODEL_ID,
         DEFAULT_HF_MODEL_ID.lower(): DEFAULT_HF_MODEL_ID,
         DEFAULT_MODEL_ID.lower(): DEFAULT_HF_MODEL_ID,

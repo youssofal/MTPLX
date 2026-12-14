@@ -2964,6 +2964,10 @@ def test_official_catalog_ids_aliases_and_served_public_ids_resolve():
         "mtplx/gemma4-mtplx-optimized-speed": "Youssofal/Gemma4-MTPLX-Optimized-Speed",
         "mtplx-laguna-s-2-1-4bit": LAGUNA_S_2_1_REPO_ID,
         "mtplx-laguna-s21": LAGUNA_S_2_1_REPO_ID,
+        "mtplx-qwen35-4b-optimized-speed-v2": "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2",
+        "mtplx-qwen35-4b-speed-v2": "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2",
+        "Qwen3.5-4B-MTPLX-Optimized-Speed-V2": "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2",
+        "qwen3.5-4b-mtplx-optimized-speed-v2": "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2",
         "mtplx-qwen35-4b-optimized-speed": "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed",
         "mtplx-qwen35-4b-optimized-quality": "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Quality",
         "mtplx-qwen35-4b-speed": "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed",
@@ -2987,6 +2991,8 @@ def test_official_catalog_ids_aliases_and_served_public_ids_resolve():
     assert _hf_repo_id_from_ref("alice/Laguna-S-2.1-oQ4e") == "alice/Laguna-S-2.1-oQ4e"
     assert _hf_repo_id_from_ref("alice/Inkling-2-Mini-MTPLX-Bare-Speed") == "alice/Inkling-2-Mini-MTPLX-Bare-Speed"
     assert _hf_repo_id_from_ref("alice/Qwen3.8-27B-MTPLX-Optimized-Speed") == "alice/Qwen3.8-27B-MTPLX-Optimized-Speed"
+    assert _hf_repo_id_from_ref("alice/Qwen3.5-4B-MTPLX-Optimized-Speed-V2") == "alice/Qwen3.5-4B-MTPLX-Optimized-Speed-V2"
+    assert _hf_repo_id_from_ref("Qwen3.5-4B-MTPLX-Optimized-Speed-V2-6bit") is None
     assert _hf_repo_id_from_ref("Inkling-2-Mini-MTPLX-Bare-Speed-V2") is None
 
 

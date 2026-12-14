@@ -560,6 +560,15 @@ def _build_all_catalog_fixtures() -> dict[str, _CatalogFixtureSpec]:
     inkling_extras = ("hf_quant_config.json", "mtplx-pack.json")
 
     return {
+        "qwen35-4b-optimized-speed-v2": _standard_spec(
+            config={
+                **_qwen3_next_config(vision=True, vision_depth=24),
+                "quantization": {"bits": 6, "group_size": 64},
+            },
+            arch_id="qwen3-next-mtp",
+            mtp_keys=qwen_prequant,
+            public_model_id="Qwen3.5-4B-MTPLX-Optimized-Speed-V2",
+        ),
         "qwen35-4b-optimized-speed": _standard_spec(
             config=_qwen3_next_config(vision=True, vision_depth=24),
             arch_id="qwen3-next-mtp",
@@ -1530,6 +1539,10 @@ def test_r2_1_law1_catalog_annotations_debt_allowlist_and_strict_mode(
 ) -> None:
     """R2.1: Law 1 annotations are strict; KNOWN_LIVE_HF_VISION_DEBT is narrow & loud; --strict-law1 fails it."""
     by_id = {e.id: e for e in OFFICIAL_CATALOG}
+    assert by_id["qwen35-4b-optimized-speed-v2"].vision_required is True
+    assert by_id["qwen35-4b-optimized-speed-v2"].expected_vision_tensors == 297
+    assert by_id["qwen35-4b-optimized-speed-v2"].expected_vision_dtypes == frozenset({"BF16"})
+    assert "qwen35-4b-optimized-speed-v2" not in KNOWN_LIVE_HF_VISION_DEBT
     assert by_id["qwen35-4b-optimized-speed"].vision_required is True
     assert by_id["qwen35-4b-optimized-speed"].expected_vision_tensors == 297
     assert by_id["qwen35-4b-optimized-speed"].expected_vision_dtypes == frozenset({"BF16"})

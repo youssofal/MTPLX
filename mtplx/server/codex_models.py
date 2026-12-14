@@ -163,9 +163,9 @@ def _accept_catalog_for_dir(candidate, folder: Path | None):
     """Reject a catalog match whose required pack identity disagrees with ``folder``."""
     if candidate is None or folder is None or not folder.is_dir():
         return candidate
-    from mtplx.model_catalog import PACK_IDENTITIES, pack_identity_problem
+    from mtplx.model_catalog import pack_identity_problem
 
-    if candidate.id in PACK_IDENTITIES and pack_identity_problem(folder, candidate):
+    if pack_identity_problem(folder, candidate):
         return None
     return candidate
 
@@ -195,6 +195,12 @@ def _catalog_from_folder_basename(path: str | Path | None):
         repo_base = model.hf_model_id.rsplit("/", 1)[-1].lower()
         match_base = repo_base[: -len("-fp16")] if model_is_fp16 and repo_base.endswith("-fp16") else repo_base
         if name == repo_base or name.startswith(match_base + "-"):
+            if name != repo_base:
+                suffix = name[len(match_base) + 1 :]
+                # A distinct V2 build (e.g. an experimental 5-bit V2 folder) must
+                # never prefix-match a V1 catalog entry.
+                if (suffix == "v2" or suffix.startswith("v2-")) and "-v2" not in match_base:
+                    continue
             if _accept_catalog_for_dir(model, folder) is None:
                 continue
             if len(match_base) > best_len:

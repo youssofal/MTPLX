@@ -45,7 +45,7 @@ from mtplx.profiles import (
 MIMO = "mimo-v26-qwen-9b-optimized-speed"
 NINE = "qwen35-9b-optimized-speed"
 BONSAI = "bonsai-2-27b-optimized-speed"
-TINY = ["qwen35-4b-optimized-speed", "qwen35-4b-optimized-quality"]
+TINY = ["qwen35-4b-optimized-speed-v2", "qwen35-4b-optimized-speed", "qwen35-4b-optimized-quality"]
 HF_ID = "Youssofal/MiMo-V2.6-Qwen-9B-MTPLX-Optimized-Speed"
 PUBLIC_ID = "mtplx-mimo-v26-qwen-9b-optimized-speed"
 
@@ -173,7 +173,7 @@ def test_the_legacy_tier_never_lists_mimo(memory_gib):
 
 
 @pytest.mark.parametrize("memory_gib,expected", [
-    (12.0, "qwen35-4b-optimized-speed"),
+    (12.0, "qwen35-4b-optimized-speed-v2"),
     (16.0, MIMO),
     (24.0, "inkling2-mini-bare-speed"),
     (32.0, "inkling2-mini-bare-speed"),

@@ -45,10 +45,10 @@ def _no_installed_qwen38(monkeypatch):
     monkeypatch.setattr(default_models_module, "_QWEN38_OPTIMIZED_SPEED_FP16_LOCAL_CANDIDATES", ())
 
 
-def test_catalog_has_thirty_eight_unique_entries():
+def test_catalog_has_thirty_nine_unique_entries():
     ids = [model.id for model in OFFICIAL_CATALOG]
-    assert len(ids) == len(set(ids)) == 38
-    assert len({model.hf_model_id for model in OFFICIAL_CATALOG}) == 38
+    assert len(ids) == len(set(ids)) == 39
+    assert len({model.hf_model_id for model in OFFICIAL_CATALOG}) == 39
 
 
 def test_inkling_trio_follows_each_tiers_first_pick_where_the_plan_admits_it():
@@ -169,8 +169,15 @@ def test_chip_tier_for_generation():
 
 
 def test_recommended_ids_mirror_app_ram_tiers():
-    # Low-RAM tiers carry the rebuilt 4B pair on BOTH modern and M1/M2 legacy Macs.
+    # Low-RAM tiers keep 4-bit Speed #1 on 8 GiB modern (V2 is tight_fit at 5.46 GiB -> 8.19 GiB comfortable),
+    # promote V2 to #1 on 12 GiB modern, and keep the legacy 4B pair on M1/M2.
     assert recommended_catalog_ids(memory_gib=8, chip_tier=MODERN_TIER) == [
+        "qwen35-4b-optimized-speed",
+        "qwen35-4b-optimized-speed-v2",
+        "qwen35-4b-optimized-quality",
+    ]
+    assert recommended_catalog_ids(memory_gib=12, chip_tier=MODERN_TIER) == [
+        "qwen35-4b-optimized-speed-v2",
         "qwen35-4b-optimized-speed",
         "qwen35-4b-optimized-quality",
     ]
@@ -183,6 +190,7 @@ def test_recommended_ids_mirror_app_ram_tiers():
         "mimo-v26-qwen-9b-optimized-speed",
         "qwen35-9b-optimized-speed",
         "bonsai-2-27b-optimized-speed",
+        "qwen35-4b-optimized-speed-v2",
         "qwen35-4b-optimized-speed",
         "qwen35-4b-optimized-quality",
     ]
@@ -212,6 +220,7 @@ def test_recommended_ids_mirror_app_ram_tiers():
         "qwen36-35b-a3b-optimized-speed",
         "optimized-quality",
         "bonsai-2-27b-optimized-speed",
+        "qwen35-4b-optimized-speed-v2",
         "qwen35-4b-optimized-speed",
         "qwen35-4b-optimized-quality",
     ]
@@ -238,6 +247,7 @@ def test_recommended_ids_mirror_app_ram_tiers():
         "mimo-v26-qwen-9b-optimized-speed",
         "qwen35-9b-optimized-speed",
         "bonsai-2-27b-optimized-speed",
+        "qwen35-4b-optimized-speed-v2",
         "qwen35-4b-optimized-speed",
         "qwen35-4b-optimized-quality",
     ]
@@ -296,8 +306,14 @@ def test_recommended_ids_mirror_app_ram_tiers():
 
 
 def test_recommended_models_filter_by_peak_memory():
-    # An 8 GiB Mac cannot hold the 9B (10 GiB peak) but holds the 4B pair on BOTH modern and legacy.
+    # An 8 GiB Mac cannot hold the 9B (10 GiB peak): modern chips keep 4-bit #1 with V2 right below (tight_fit); legacy M1/M2 keep the V1/Quality pair.
     assert [model.id for model in recommended_models(memory_gib=8, chip_tier=MODERN_TIER)] == [
+        "qwen35-4b-optimized-speed",
+        "qwen35-4b-optimized-speed-v2",
+        "qwen35-4b-optimized-quality",
+    ]
+    assert [model.id for model in recommended_models(memory_gib=12, chip_tier=MODERN_TIER)] == [
+        "qwen35-4b-optimized-speed-v2",
         "qwen35-4b-optimized-speed",
         "qwen35-4b-optimized-quality",
     ]
@@ -311,6 +327,7 @@ def test_recommended_models_filter_by_peak_memory():
         "mimo-v26-qwen-9b-optimized-speed",
         "qwen35-9b-optimized-speed",
         "bonsai-2-27b-optimized-speed",
+        "qwen35-4b-optimized-speed-v2",
         "qwen35-4b-optimized-speed",
         "qwen35-4b-optimized-quality",
     ]
@@ -622,7 +639,8 @@ def test_select_default_model_routes_small_macs_to_packs_that_fit(monkeypatch):
         sixteen_modern.model
     )
 
-    # 8 GiB: the 9B's 10 GiB peak does not fit, so the 4B leads on BOTH modern and legacy.
+    # 8 GiB: the 9B's 10 GiB peak does not fit, and V2 (5.46 GiB -> 8.19 GiB comfortable)
+    # is tight_fit, so 4-bit Speed stays #1 default on 8 GiB while 12 GiB modern leads with V2.
     tiny_modern = select_default_model(
         hardware={
             "chip": "Apple M4",
@@ -635,6 +653,19 @@ def test_select_default_model_routes_small_macs_to_packs_that_fit(monkeypatch):
     assert tiny_modern.display_name == "Qwen3.5 4B Optimized Speed"
     assert recommended_models(memory_gib=8.0, chip_tier=MODERN_TIER)[0].hf_model_id == (
         tiny_modern.model
+    )
+    twelve_modern = select_default_model(
+        hardware={
+            "chip": "Apple M4",
+            "apple_silicon_generation": "m4",
+            "memory_gib": 12.0,
+        }
+    )
+    assert twelve_modern.model == "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2"
+    assert "4B" in twelve_modern.reason
+    assert twelve_modern.display_name == "Qwen 3.5 4B Optimized Speed V2"
+    assert recommended_models(memory_gib=12.0, chip_tier=MODERN_TIER)[0].hf_model_id == (
+        twelve_modern.model
     )
 
     small_legacy = select_default_model(

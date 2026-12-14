@@ -205,6 +205,12 @@ DEFAULT_FP16_HF_MODEL_ID = "Youssofal/Qwen3.6-27B-MTPLX-Optimized-Speed-FP16"
 QUALITY_HF_MODEL_ID = "Youssofal/Qwen3.6-27B-MTPLX-Optimized-Quality"
 QUALITY_FP16_HF_MODEL_ID = "Youssofal/Qwen3.6-27B-MTPLX-Optimized-Quality-FP16"
 LEGACY_OPTIMIZED_HF_MODEL_ID = "Youssofal/Qwen3.6-27B-MTPLX-Optimized"
+QWEN35_4B_OPTIMIZED_SPEED_V2_HF_MODEL_ID = (
+    "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2"
+)
+QWEN35_4B_OPTIMIZED_SPEED_V2_PUBLIC_MODEL_ID = (
+    "qwen3.5-4b-mtplx-optimized-speed-v2"
+)
 QWEN35_9B_OPTIMIZED_SPEED_HF_MODEL_ID = (
     "Youssofal/Qwen3.5-9B-MTPLX-Optimized-Speed"
 )

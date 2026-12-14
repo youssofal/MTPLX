@@ -701,13 +701,22 @@ def _cached_pack_repo_id(path: Path) -> str | None:
     if "--" in path.name:
         candidate = path.name.replace("--", "/")
         if repo_id_from_model_ref(candidate):
+            try:
+                from mtplx.model_catalog import repo_folder_identity_problem
+
+                if path.is_dir() and repo_folder_identity_problem(path, candidate):
+                    return None
+            except Exception:
+                pass
             return candidate
     try:
-        from mtplx.model_catalog import OFFICIAL_CATALOG
+        from mtplx.model_catalog import OFFICIAL_CATALOG, pack_identity_problem
 
         for entry in OFFICIAL_CATALOG:
             hub_id = entry.hf_model_id
             if path.name.casefold() == hub_id.split("/", 1)[-1].casefold():
+                if path.is_dir() and pack_identity_problem(path, entry):
+                    continue
                 return hub_id
     except Exception:
         pass
@@ -938,7 +947,17 @@ def update_cached_model(
             # re-download while the populated legacy dir stays stale.
             bare = cache_root / safe_model_name(repo_id).split("--")[-1]
             bare_backup = cache_root / f".{bare.name}.update-backup"
-            if bare.exists() or (bare_backup.is_dir() and not bare_backup.is_symlink()):
+            bare_identity_problem: str | None = None
+            if bare.is_dir():
+                try:
+                    from mtplx.model_catalog import repo_folder_identity_problem
+
+                    bare_identity_problem = repo_folder_identity_problem(bare, repo_id)
+                except Exception:
+                    bare_identity_problem = None
+            if bare_identity_problem is None and (
+                bare.exists() or (bare_backup.is_dir() and not bare_backup.is_symlink())
+            ):
                 destination = bare
         if destination.is_symlink():
             raise ValueError(
