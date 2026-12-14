@@ -1552,10 +1552,70 @@ def test_actual_request_route_requires_the_preflighted_leaf_signature_before_dec
 
 
 def test_mtp_history_phase_is_constructed_by_prompt_and_decode_callers():
+    import ast
+    import textwrap
+
+    from mtplx.attention_context import current_attention_phase
+
     helper = inspect.getsource(generation_module._append_mtp_history)
     assert 'phase: Literal["prefill", "ar_decode"]' in helper
-    assert "with attention_phase(phase)" in helper
     assert 'attention_phase("prefill")' not in helper
+
+    tree = ast.parse(textwrap.dedent(helper))
+
+    def _is_attention_phase_var(expr: ast.AST) -> bool:
+        return (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id == "attention_phase"
+            and len(expr.args) == 1
+            and not expr.keywords
+            and isinstance(expr.args[0], ast.Name)
+            and expr.args[0].id == "phase"
+        )
+
+    def _calls_update_mtp_cache(node: ast.AST) -> bool:
+        return any(
+            isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Attribute)
+            and sub.func.attr == "update_mtp_cache"
+            for sub in ast.walk(node)
+        )
+
+    assert any(
+        isinstance(node, ast.With)
+        and any(_is_attention_phase_var(item.context_expr) for item in node.items)
+        and _calls_update_mtp_cache(node)
+        for node in ast.walk(tree)
+    ), "expected _append_mtp_history to wrap rt.update_mtp_cache in attention_phase(phase)"
+
+    observed_phases: list[str] = []
+
+    class _RecordingRuntime:
+        def update_mtp_cache(self, hidden_states, token_ids, **_kwargs):
+            observed_phases.append(current_attention_phase())
+            return hidden_states
+
+    rt = _RecordingRuntime()
+    hidden = mx.zeros((1, 1, 4), dtype=mx.float32)
+    generation_module._append_mtp_history(
+        rt,
+        None,
+        hidden,
+        [1],
+        phase="prefill",
+        mtp_hidden_variant="raw",
+        rows_target=8192,
+    )
+    generation_module._append_mtp_history(
+        rt,
+        None,
+        hidden,
+        [2],
+        phase="ar_decode",
+        mtp_hidden_variant="raw",
+    )
+    assert observed_phases == ["prefill", "ar_decode"]
 
     for prompt_owner in (
         generation_module._prefill_restored_prompt_suffix,

@@ -771,6 +771,8 @@ def test_width_sweep_and_adaptive_ema_selector(monkeypatch) -> None:
     assert default_depth_candidates(8, fused_round=True) == (4, 6, 8)
     monkeypatch.delenv(ENV_ADAPTIVE_WIDTH, raising=False)
     assert default_depth_candidates(16, fused_round=True) == (4,)
+    assert AcceptanceEmaWidthSelector(block_size=16).candidates == (4,)
+    monkeypatch.delenv(ENV_DEPTH_CANDIDATES, raising=False)
 
     # Single-candidate pinned CausalDepthController skips dead extra greedy probe row!
     shared = SharedDepthStats(greedy=True)

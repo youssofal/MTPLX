@@ -133,6 +133,8 @@ _SCHEMAS: dict[str, _Schema] = {
             "seed",
             "eos_token_id",
             "ngram_sidecar",
+            "split_vocab",
+            "hadamard",
             "mrope_section",
             "mrope_interleaved",
             "mtp",

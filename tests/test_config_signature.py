@@ -138,6 +138,41 @@ def test_the_published_flash_next_config_has_nothing_unread():
     assert found.named and found.unread == ()
 
 
+@pytest.mark.parametrize("layout", ["with_vision", "text_only"])
+def test_qwen4_pack_metadata_hadamard_and_split_vocab_are_read_and_servable(tmp_path, layout):
+    from mtplx import runtime
+    from mtplx.artifacts import inspect_model
+    from mtplx.models import qwen4_exp
+
+    config = candidate_shapes.DENSE_NGRAM.config()
+    config["text_config"]["hadamard"] = {"enabled": True, "mode": "lut4_lm", "block_size": 32}
+    config["text_config"]["split_vocab"] = {"enabled": True, "modules": {}}
+    if layout == "text_only":
+        config = _text_only(config)
+
+    found = signature.read(config)
+    assert found is not None
+    assert found.family == signature.QWEN4
+    assert found.unread == ()
+    assert signature.family(config) == signature.QWEN4
+    assert runtime._model_classes_for_config(config) == (qwen4_exp.Model, qwen4_exp.ModelArgs)
+
+    result = inspect_model(_pack_stub(tmp_path, config))
+    assert result.family_signature == signature.QWEN4
+    assert result.compatibility["arch_id"] == "qwen4-next"
+    assert result.compatibility["can_run"] is True
+
+
+@pytest.mark.parametrize("key", ["hadamard", "split_vocab"])
+def test_plain_qwen35_unnamed_config_still_refuses_qwen4_pack_metadata(key):
+    config = candidate_shapes.DENSE_PLAIN.config()
+    config["text_config"][key] = {"enabled": True}
+    found = signature.read(config)
+    assert found is not None and found.family == signature.QWEN3_5
+    assert any(key in msg for msg in found.unread)
+    assert signature.family(config) is None
+
+
 def test_nearest_names_the_candidate_or_the_missing_blocks():
     for shape in candidate_shapes.SHAPES:
         match, differences = candidate_shapes.nearest(shape.config())
