@@ -185,7 +185,7 @@ final class Qwen35FourBV2CatalogTests: XCTestCase {
         XCTAssertFalse(fp16.hfModelID.lowercased().contains("6bit"))
         XCTAssertTrue(fp16.aliases.allSatisfy { !$0.lowercased().contains("bit") })
         XCTAssertTrue(fp16.localCandidates.allSatisfy { !$0.lowercased().contains("6bit") })
-        XCTAssertEqual(fp16.sizeBytes, 4_521_313_534)
+        XCTAssertEqual(fp16.sizeBytes, 4_521_321_027)
         XCTAssertEqual(fp16.peakMemoryGiB, 5.46, accuracy: 0.001)
         XCTAssertNil(fp16.ssdResidentMemoryGiB)
         XCTAssertEqual(fp16.effectiveResidentMemoryGiB, 5.46, accuracy: 0.001)

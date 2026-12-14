@@ -153,8 +153,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "FP16 build for M1 and M2 Macs."
         ),
         hf_model_id="Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16",
-        # Placeholder matching BF16 V2 until exact HF FP16 upload bytes are synced.
-        size_bytes=4_521_313_534,
+        size_bytes=4_521_321_027,
         peak_memory_gib=_FOUR_B_V2_PEAK_GIB,
         recommended_tiers=frozenset({LEGACY_TIER}),
         aliases=(
@@ -905,7 +904,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         display_name="Inkling 2 Mini Bare Speed FP16",
         detail="Fastest Inkling 2 Mini: 4-bit attention and output, with vision and speculative decoding. FP16 build for M1 and M2 Macs.",
         hf_model_id="Youssofal/Inkling-2-Mini-MTPLX-Bare-Speed-FP16",
-        size_bytes=16_023_204_065,
+        size_bytes=16_023_221_900,
         peak_memory_gib=18.21,
         recommended_tiers=frozenset({LEGACY_TIER}),
         aliases=("mtplx-inkling-2-mini-bare-speed-fp16", "Inkling 2 Mini Bare Speed FP16", "MTPLX-Inkling-2-Mini-Bare-Speed-FP16", "Inkling-2-Mini-MTPLX-Bare-Speed-FP16"),
@@ -918,7 +917,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         display_name="Inkling 2 Mini Optimized Speed FP16",
         detail="Closer to the original weights: 8-bit attention, with vision and speculative decoding. FP16 build for M1 and M2 Macs.",
         hf_model_id="Youssofal/Inkling-2-Mini-MTPLX-Optimized-Speed-FP16",
-        size_bytes=17_242_619_072,
+        size_bytes=17_237_106_207,
         peak_memory_gib=19.92,
         recommended_tiers=frozenset({LEGACY_TIER}),
         aliases=("mtplx-inkling-2-mini-optimized-speed-fp16", "Inkling 2 Mini Optimized Speed FP16", "MTPLX-Inkling-2-Mini-Optimized-Speed-FP16", "Inkling-2-Mini-MTPLX-Optimized-Speed-FP16"),

@@ -249,7 +249,7 @@ def test_catalog_entry_contract_and_no_bit_suffix_branding():
     assert fp16.detail == V2_FP16_DETAIL
     assert fp16.hf_model_id == V2_FP16_REPO == QWEN35_4B_OPTIMIZED_SPEED_V2_FP16_HF_MODEL_ID
     assert V2_FP16_PUBLIC_ID == QWEN35_4B_OPTIMIZED_SPEED_V2_FP16_PUBLIC_MODEL_ID
-    assert fp16.size_bytes == 4_521_313_534
+    assert fp16.size_bytes == 4_521_321_027
     assert fp16.peak_memory_gib == pytest.approx(5.46)
     assert fp16.recommended_tiers == frozenset({LEGACY_TIER})
     assert not fp16.ar_only

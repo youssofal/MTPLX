@@ -2064,8 +2064,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Qwen3.5 4B Optimized Speed V2 FP16",
                 "Qwen 3.5 4B Speed V2 FP16",
             ],
-            // Placeholder byte size matching BF16 V2; synced after HF FP16 upload.
-            sizeBytes: 4_521_313_534,
+            sizeBytes: 4_521_321_027,
             // Same quantized packs and tensor bytes as BF16 V2; measured 4K-context peak
             // carried over (5.46 GiB; comfortable floor at 1.5x is 8.19 GiB).
             peakMemoryGiB: 5.46,
@@ -2858,7 +2857,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "~/.mtplx/models/Inkling-2-Mini-MTPLX-Bare-Speed-FP16",
             ],
             aliases: ["mtplx-inkling-2-mini-bare-speed-fp16", "Inkling 2 Mini Bare Speed FP16", "MTPLX-Inkling-2-Mini-Bare-Speed-FP16", "Inkling-2-Mini-MTPLX-Bare-Speed-FP16"],
-            sizeBytes: 16_023_204_065,
+            sizeBytes: 16_023_221_900,
             peakMemoryGiB: 18.21,
             recommendedFor: [.legacyApple]
         ),
@@ -2875,7 +2874,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "~/.mtplx/models/Inkling-2-Mini-MTPLX-Optimized-Speed-FP16",
             ],
             aliases: ["mtplx-inkling-2-mini-optimized-speed-fp16", "Inkling 2 Mini Optimized Speed FP16", "MTPLX-Inkling-2-Mini-Optimized-Speed-FP16", "Inkling-2-Mini-MTPLX-Optimized-Speed-FP16"],
-            sizeBytes: 17_242_619_072,
+            sizeBytes: 17_237_106_207,
             peakMemoryGiB: 19.92,
             recommendedFor: [.legacyApple]
         ),
