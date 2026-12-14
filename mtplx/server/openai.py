@@ -39202,28 +39202,38 @@ def _commit_prompt_prefix_for_request(
         return True
     if not prompt_ids:
         return False
-    if keyed_dense_vision and len(prompt_ids) < 512:
-        # A short image misses both the prefill and SSD floors. An immediate
-        # retry can preempt postcommit, so bank the immutable prompt and draft
-        # history before decode. Exact hits have no suffix to publish again.
-        from mtplx.backends.candidate_shapes import DENSE_VERIFY_SHAPES
-
-        args = _runtime_text_args(state.runtime)
-        shape = (getattr(args, "hidden_size", None), getattr(args, "intermediate_size", None))
-        return shape in DENSE_VERIFY_SHAPES
     tier = getattr(state, "session_bank_cold_tier", None)
     if tier is not None and bool(getattr(tier, "enabled", False)):
         min_prefix_tokens = int(getattr(tier, "min_prefix_tokens", 512) or 512)
-        return len(prompt_ids) >= max(512, min_prefix_tokens)
-    # Without the SSD tier a copying store skips this commit for plain chat:
-    # it would snapshot views the answer's first decode write then copies.
-    # The one-copy store banks the prompt as a lease plus one recurrent anchor
-    # and copies nothing, and that anchor is where the next turn resumes when
-    # the client sends the answer back without its reasoning (the history
-    # diverges where the assistant turn starts). Skipping it left every
-    # follow-up at the first turn's prompt, re-reading one more answer each
-    # turn (#291, with --ssd-session-cache off).
-    return one_copy_store(getattr(state, "runtime", None)) and len(prompt_ids) >= 512
+        if len(prompt_ids) >= max(512, min_prefix_tokens):
+            return True
+    elif one_copy_store(getattr(state, "runtime", None)) and len(prompt_ids) >= 512:
+        # Without the SSD tier a copying store skips this commit for plain chat:
+        # it would snapshot views the answer's first decode write then copies.
+        # The one-copy store banks the prompt as a lease plus one recurrent anchor
+        # and copies nothing, and that anchor is where the next turn resumes when
+        # the client sends the answer back without its reasoning (the history
+        # diverges where the assistant turn starts). Skipping it left every
+        # follow-up at the first turn's prompt, re-reading one more answer each
+        # turn (#291, with --ssd-session-cache off).
+        return True
+    if keyed_dense_vision:
+        # Dense image prompts below the prefill-store floor miss prefill
+        # publication; without an active SSD floor covering them, an immediate
+        # retry can preempt postcommit or resume from a prompt_len - 1 boundary
+        # clone. Bank the immutable prompt and draft history once before decode.
+        # Exact hits have no suffix to publish again.
+        from mtplx.backends.candidate_shapes import DENSE_VERIFY_SHAPES
+        from mtplx.generation import _store_on_prefill_min_suffix
+
+        if len(prompt_ids) < _store_on_prefill_min_suffix():
+            args = _runtime_text_args(getattr(state, "runtime", None))
+            shape = (
+                getattr(args, "hidden_size", None),
+                getattr(args, "intermediate_size", None),
+            )
+            return shape in DENSE_VERIFY_SHAPES
+    return False
 
 
 def _anonymous_coding_agent_tool_request(

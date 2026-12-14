@@ -545,12 +545,21 @@ def test_short_dense_image_retries_restore_only_matching_pixels(rig, monkeypatch
     from mtplx.server.openai import _commit_prompt_prefix_for_request
 
     monkeypatch.setenv("MTPLX_COMPILED_VERIFY", "1")
+    monkeypatch.delenv("MTPLX_SESSION_STORE_ON_PREFILL_MIN_SUFFIX", raising=False)
     width, inner = shape
     args = SimpleNamespace(hidden_size=width, intermediate_size=inner)
     state = SimpleNamespace(
         runtime=SimpleNamespace(text_args=lambda: args),
         session_bank_cold_tier=SimpleNamespace(enabled=True, min_prefix_tokens=512),
     )
+    ssd_off = SimpleNamespace(runtime=state.runtime, session_bank_cold_tier=None)
+    ssd_high = SimpleNamespace(
+        runtime=state.runtime,
+        session_bank_cold_tier=SimpleNamespace(enabled=True, min_prefix_tokens=2048),
+    )
+    other_rt = SimpleNamespace(text_args=lambda: SimpleNamespace(hidden_size=128, intermediate_size=256))
+    other = SimpleNamespace(runtime=other_rt, session_bank_cold_tier=None)
+    other_ssd = SimpleNamespace(runtime=other_rt, session_bank_cold_tier=state.session_bank_cold_tier)
     prompt = [5, 6, 7, 4] + [PAD] * 64 + list(range(8, 43))
     grids = ((1, 16, 16),)
     images = {key: mx.random.normal((64, 64)) * 0.05 for key in (1, 2)}
@@ -560,6 +569,20 @@ def test_short_dense_image_retries_restore_only_matching_pixels(rig, monkeypatch
         state, prompt_ids=prompt, tools_active=False, keyed_dense_vision=True
     )
     assert publish
+    for n in (512, 677, 1023):
+        ids = list(range(n))
+        assert not _commit_prompt_prefix_for_request(ssd_off, prompt_ids=ids, tools_active=False)
+        assert _commit_prompt_prefix_for_request(ssd_off, prompt_ids=ids, tools_active=False, keyed_dense_vision=True)
+        assert _commit_prompt_prefix_for_request(ssd_high, prompt_ids=ids, tools_active=False, keyed_dense_vision=True)
+        assert not _commit_prompt_prefix_for_request(other, prompt_ids=ids, tools_active=False, keyed_dense_vision=True)
+        assert _commit_prompt_prefix_for_request(other_ssd, prompt_ids=ids, tools_active=False, keyed_dense_vision=True)
+    assert not _commit_prompt_prefix_for_request(
+        ssd_off, prompt_ids=list(range(1024)), tools_active=False, keyed_dense_vision=True
+    )
+    with monkeypatch.context() as mp:
+        mp.setenv("MTPLX_SESSION_STORE_ON_PREFILL_MIN_SUFFIX", "256")
+        assert _commit_prompt_prefix_for_request(ssd_off, prompt_ids=list(range(255)), tools_active=False, keyed_dense_vision=True)
+        assert not _commit_prompt_prefix_for_request(ssd_off, prompt_ids=list(range(256)), tools_active=False, keyed_dense_vision=True)
     answers = {}
     for key, cached in ((1, 0), (1, 103), (2, 0), (2, 103), (1, 103)):
         splice = VisionSplice(
@@ -578,6 +601,66 @@ def test_short_dense_image_retries_restore_only_matching_pixels(rig, monkeypatch
         assert len(bank) == len(answers) and bank.lease_entries == 0
         if cached:
             assert not out.stats.session_prompt_prefix_bank_commit
+
+
+def test_dense_image_512_to_prefill_floor_replays_exact(rig, monkeypatch):
+    from mtplx.backends.candidate_shapes import DENSE_4B_SHAPE
+    from mtplx.server.openai import _commit_prompt_prefix_for_request
+    from mtplx.vision.splice import vision_bank_key_ids
+
+    monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL", "1")
+    monkeypatch.delenv("MTPLX_SESSION_STORE_ON_PREFILL", raising=False)
+    monkeypatch.delenv("MTPLX_SESSION_STORE_ON_PREFILL_MIN_SUFFIX", raising=False)
+    ssd_off = SimpleNamespace(
+        runtime=SimpleNamespace(text_args=lambda: SimpleNamespace(hidden_size=DENSE_4B_SHAPE[0], intermediate_size=DENSE_4B_SHAPE[1])),
+        session_bank_cold_tier=None,
+    )
+    for expected_len, grids, n_pads, n_tail, want_publish in (
+        (677, ((1, 40, 64),), 640, 33, True),
+        (1024, ((1, 48, 64),), 768, 252, False),
+    ):
+        prompt = [5, 6, 7, 4] + [PAD] * n_pads + [8 + (i % 80) for i in range(n_tail)]
+        img = mx.random.normal((n_pads, 64)) * 0.05
+        mx.eval(img)
+        publish = _commit_prompt_prefix_for_request(
+            ssd_off, prompt_ids=prompt, tools_active=False, keyed_dense_vision=True
+        )
+        assert publish is want_publish
+        bank, puts = SessionBank(), []
+        orig_put = bank.put
+        bank.put = lambda *a, _orig=orig_put, _puts=puts, **kw: (
+            _puts.append(len(kw.get("token_ids", ()))),
+            _orig(*a, **kw),
+        )[1]
+        mk_splice = lambda p=prompt, im=img, g=grids, n=n_pads: VisionSplice(
+            image_pad_token_id=PAD, embeddings=im, image_digests=(1,),
+            pad_counts=(n,), image_grids=g, dense_mrope=_state_for(p, g),
+        )
+        sp1 = mk_splice()
+        out1 = _generate(
+            rig, prompt, splice=sp1, depth=2, max_tokens=6,
+            session_bank=bank, session_id="vision", session_restore_mode="clone",
+            capture_final_state=True, commit_prompt_state_to_bank=publish,
+        )
+        assert puts == [expected_len]
+        fs = out1.final_state
+        keyed_full = vision_bank_key_ids(prompt, sp1) + list(out1.tokens)
+        orig_put(
+            runtime=rig.rt, token_ids=keyed_full, cache=fs.final_trunk_cache,
+            logits=fs.final_logits, hidden=fs.final_hidden, hidden_variant="post_norm",
+            session_id="vision", mtp_history_policy="committed",
+            mtp_history_cache_ref=fs.final_committed_mtp_cache, keep_live_ref=False,
+            snapshot_epoch=len(keyed_full), mtp_snapshot_epoch=len(keyed_full),
+            gdn_boundaries=list(fs.prompt_gdn_boundaries),
+        )
+        out2 = _generate(
+            rig, prompt, splice=mk_splice(), depth=2, max_tokens=6,
+            session_bank=bank, session_id="vision", session_restore_mode="clone",
+            commit_prompt_state_to_bank=publish,
+        )
+        assert out2.stats.cached_tokens == expected_len and out2.stats.session_restore_mode == "clone"
+        assert out2.tokens == out1.tokens and puts == [expected_len]
+        assert not out2.stats.session_prompt_prefix_bank_commit
 
 
 def test_the_session_bank_restores_an_image_turn_the_compiled_route_banked(rig, monkeypatch):
