@@ -243,9 +243,6 @@ class TestVisionEmbedCache:
             lambda path: (lambda pv, grids: (mx.zeros((4, 8)), {})),
         )
         monkeypatch.setattr(processing_pkg, "decode_image", lambda raw: raw)
-        monkeypatch.setattr(
-            processing_pkg, "image_pad_token_count", lambda grid: 4
-        )
 
         def counting_preprocess(imgs, cfg):
             calls.append(1)

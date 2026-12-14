@@ -244,7 +244,6 @@ def _fake_tower(monkeypatch, tower_calls: list) -> None:
         lambda _path: (lambda pixel_values, _grids: (("rows", pixel_values), {})),
     )
     monkeypatch.setattr(processing_pkg, "decode_image", lambda raw: raw)
-    monkeypatch.setattr(processing_pkg, "image_pad_token_count", lambda _grid: 4)
 
     def preprocess(images, _config):
         tower_calls.append(images[0])

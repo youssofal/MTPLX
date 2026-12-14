@@ -223,6 +223,29 @@ def compute_gemma4_image_grid(
     return target_h, target_w, grid_h, grid_w
 
 
+def gemma4_patch_layout(
+    image: Image.Image,
+    cfg: Mapping[str, Any],
+    vision_config: Gemma4VisionConfig | None,
+) -> tuple[int, int, int, int]:
+    """Resolve patch size, pooling size and grid dimensions for encoding and token counting."""
+    vision = vision_config or Gemma4VisionConfig()
+    ps = int(cfg.get("patch_size", vision.patch_size))
+    pool = int(cfg.get("pooling_kernel_size", vision.pooling_kernel_size))
+    if ps < 1 or pool < 1:
+        raise ValueError("Invalid Gemma 4 patch or pooling size")
+    width, height = image.size
+    unit = ps * pool
+    if not cfg.get("do_resize", True) and width % unit == 0 and height % unit == 0:
+        return ps, pool, height // ps, width // ps
+    budget = cfg.get("vision_soft_tokens_per_image", vision.vision_soft_tokens_per_image)
+    _, _, grid_h, grid_w = compute_gemma4_image_grid(
+        height, width, patch_size=ps, pooling_kernel_size=pool,
+        max_soft_tokens=int(cfg.get("max_soft_tokens", budget)),
+    )
+    return ps, pool, grid_h, grid_w
+
+
 def preprocess_gemma4_image(
     image: Image.Image | bytes,
     processor_config: Mapping[str, Any] | None = None,
@@ -242,25 +265,7 @@ def preprocess_gemma4_image(
         pil_image = pil_image.convert("RGB")
 
     cfg = dict(processor_config or {})
-    ps = int(cfg.get("patch_size", vision_config.patch_size if vision_config else 16))
-    pool = int(
-        cfg.get(
-            "pooling_kernel_size",
-            vision_config.pooling_kernel_size if vision_config else 3,
-        )
-    )
-    max_soft_tokens = int(
-        cfg.get(
-            "max_soft_tokens",
-            cfg.get(
-                "vision_soft_tokens_per_image",
-                vision_config.vision_soft_tokens_per_image
-                if vision_config
-                else GEMMA4_DEFAULT_SOFT_TOKENS,
-            ),
-        )
-    )
-    do_resize = bool(cfg.get("do_resize", True))
+    ps, pool, grid_h, grid_w = gemma4_patch_layout(pil_image, cfg, vision_config)
     raw_resample = cfg.get("resample", Image.BICUBIC)
     resample = Image.Resampling(int(raw_resample)) if isinstance(raw_resample, int) else raw_resample
     do_rescale = bool(cfg.get("do_rescale", True))
@@ -269,21 +274,8 @@ def preprocess_gemma4_image(
     image_mean = cfg.get("image_mean", (0.0, 0.0, 0.0))
     image_std = cfg.get("image_std", (1.0, 1.0, 1.0))
 
-    width, height = pil_image.size
-    side_unit = max(1, ps) * max(1, pool)
-    if not do_resize and height >= side_unit and width >= side_unit and height % side_unit == 0 and width % side_unit == 0:
-        target_h, target_w = height, width
-        grid_h, grid_w = height // ps, width // ps
-    else:
-        target_h, target_w, grid_h, grid_w = compute_gemma4_image_grid(
-            height,
-            width,
-            patch_size=ps,
-            pooling_kernel_size=pool,
-            max_soft_tokens=max_soft_tokens,
-        )
-        if (target_w, target_h) != (width, height):
-            pil_image = pil_image.resize((target_w, target_h), resample=resample)
+    if pil_image.size != (grid_w * ps, grid_h * ps):
+        pil_image = pil_image.resize((grid_w * ps, grid_h * ps), resample=resample)
 
     arr = np.asarray(pil_image, dtype=np.float32)  # [H, W, 3]
     if do_rescale:

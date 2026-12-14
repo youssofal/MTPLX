@@ -200,7 +200,6 @@ def preprocess_images(
     patch_size = int(preprocessor_config.get("patch_size", 16))
     merge_size = int(preprocessor_config.get("merge_size", 2))
     temporal_patch_size = int(preprocessor_config.get("temporal_patch_size", 2))
-    min_pixels, max_pixels = _resolve_pixel_bounds(preprocessor_config)
     do_rescale = bool(preprocessor_config.get("do_rescale", True))
     rescale_factor = float(preprocessor_config.get("rescale_factor", 1 / 255.0))
     do_normalize = bool(preprocessor_config.get("do_normalize", True))
@@ -216,17 +215,9 @@ def preprocess_images(
     for image in images:
         if image.mode != "RGB":
             image = image.convert("RGB")
-        width, height = image.size
-        resized_h, resized_w = _resolve_resize_dimensions(
-            image,
-            preprocessor_config,
-            patch_size=ps,
-            merge_size=ms,
-            min_pixels=min_pixels,
-            max_pixels=max_pixels,
-        )
-        if (resized_w, resized_h) != (width, height):
-            image = image.resize((resized_w, resized_h), resample=Image.BICUBIC)
+        grid_t, grid_h, grid_w = image_grid_thw(image, preprocessor_config)
+        if image.size != (grid_w * ps, grid_h * ps):
+            image = image.resize((grid_w * ps, grid_h * ps), resample=Image.BICUBIC)
 
         img = np.transpose(np.asarray(image, dtype=np.uint8), (2, 0, 1))
         c = img.shape[0]
@@ -240,10 +231,6 @@ def preprocess_images(
 
         # Still images are duplicated along T to fill the temporal patch.
         patches = np.repeat(img[None, None, ...], tps, axis=1)
-
-        grid_t = 1
-        grid_h = resized_h // ps
-        grid_w = resized_w // ps
 
         patches = patches.reshape(
             1,

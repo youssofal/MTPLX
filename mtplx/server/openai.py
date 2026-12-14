@@ -8904,7 +8904,7 @@ def _vision_rows_for_image(
     gemma = getattr(spec, "model_type", "") == "gemma4"
     if not gemma:
         pixel_values, grids = preprocess_images([image], preprocessor_config)
-        pad_count = image_pad_token_count(grids[0])
+        pad_count = image_pad_token_count(grids[0], merge_size=int(preprocessor_config.get("merge_size", 2)))
         grid = tuple(int(x) for x in grids[0])
     # MLX builds the forward lazily. Keep one owner from first load through
     # eval and publication, including when different images both miss.
@@ -63987,78 +63987,19 @@ def create_app(state: ServerState) -> FastAPI:
                 )
         elif model_type == "gemma4" or backend_id == "gemma4_assistant":
             from mtplx.vision.gemma4_vision_tower import (
-                GEMMA4_DEFAULT_SOFT_TOKENS,
                 Gemma4VisionConfig,
-                compute_gemma4_image_grid,
+                gemma4_patch_layout,
                 load_gemma4_image_processor_config,
                 resolve_gemma4_model_dir,
             )
 
-            resolved_dir = resolve_gemma4_model_dir(model_dir)
-            cfg = load_gemma4_image_processor_config(resolved_dir)
-            vision_cfg = None
-            config_path = resolved_dir / "config.json"
-            if config_path.is_file():
-                model_cfg = json.loads(config_path.read_text(encoding="utf-8"))
-                if isinstance(model_cfg, dict) and isinstance(
-                    model_cfg.get("vision_config"), dict
-                ):
-                    vision_cfg = Gemma4VisionConfig.from_model_config(model_cfg)
-            ps = max(
-                1,
-                int(
-                    cfg.get(
-                        "patch_size",
-                        vision_cfg.patch_size
-                        if vision_cfg is not None
-                        else (getattr(spec, "patch_size", 16) or 16),
-                    )
-                ),
-            )
-            pool = max(
-                1,
-                int(
-                    cfg.get(
-                        "pooling_kernel_size",
-                        vision_cfg.pooling_kernel_size
-                        if vision_cfg is not None
-                        else (getattr(spec, "spatial_merge_size", 3) or 3),
-                    )
-                ),
-            )
-            max_soft_tokens = int(
-                cfg.get(
-                    "max_soft_tokens",
-                    cfg.get(
-                        "vision_soft_tokens_per_image",
-                        vision_cfg.vision_soft_tokens_per_image
-                        if vision_cfg is not None
-                        else GEMMA4_DEFAULT_SOFT_TOKENS,
-                    ),
-                )
-            )
-            do_resize = bool(cfg.get("do_resize", True))
-            side_unit = ps * pool
+            target = resolve_gemma4_model_dir(model_dir)
+            processor = load_gemma4_image_processor_config(target)
+            config = json.loads((target / "config.json").read_text(encoding="utf-8"))
+            vision = Gemma4VisionConfig.from_model_config(config)
             for raw in images:
-                image = decode_image(raw)
-                width, height = image.size
-                if (
-                    not do_resize
-                    and height >= side_unit
-                    and width >= side_unit
-                    and height % side_unit == 0
-                    and width % side_unit == 0
-                ):
-                    grid_h, grid_w = height // ps, width // ps
-                else:
-                    _, _, grid_h, grid_w = compute_gemma4_image_grid(
-                        height,
-                        width,
-                        patch_size=ps,
-                        pooling_kernel_size=pool,
-                        max_soft_tokens=max_soft_tokens,
-                    )
-                pad_counts.append((grid_h // pool) * (grid_w // pool))
+                _, pool, h, w = gemma4_patch_layout(decode_image(raw), processor, vision)
+                pad_counts.append((h // pool) * (w // pool))
         else:
             preprocessor_config = json.loads(
                 (model_dir / "preprocessor_config.json").read_text(encoding="utf-8")
