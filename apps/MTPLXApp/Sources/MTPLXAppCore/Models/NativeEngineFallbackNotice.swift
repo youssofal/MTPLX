@@ -6,8 +6,8 @@ import Foundation
 /// Live tab and the runtime receipt draw from them, so a V3 app at Python
 /// speed is never a small tag the user has to go looking for.
 ///
-/// Two states are choices, not fallbacks, and show nothing: the engine
-/// switched off by `MTPLX_NATIVE_ENGINE=0`, and the developer shadow mode.
+/// Suppress the notice when the operator has disabled the engine
+/// or selected developer shadow mode.
 /// A server that predates the engine reports no state at all and shows
 /// nothing either.
 public struct NativeEngineFallbackNotice: Equatable, Sendable {
