@@ -14585,7 +14585,7 @@ class Qwen4ExpTextModel(nn.Module):
         layer's replay always is. ``committed_tokens`` is the length of the
         answer so far, for that site's quiet start.
         """
-        from mlx_lm.models.gated_delta import gated_delta_update
+        from mlx_lm.models.gated_delta import compute_g, gated_delta_update
 
         from mtplx.kernels import gdn_commit
 
@@ -14706,7 +14706,6 @@ class Qwen4ExpTextModel(nn.Module):
             if _v3_gdn_tree_enabled() and not gdn.training and _is_gpu_metal_context():
                 from mtplx.kernels.v3_gdn_tree import (
                     gdn_commit_path,
-                    gdn_compute_decay_beta,
                     gdn_tree_supported,
                 )
 
@@ -14718,12 +14717,8 @@ class Qwen4ExpTextModel(nn.Module):
                     num_nodes=keep_tokens,
                 ):
                     _v3_route_count("gdn_v3_commit_path")
-                    decay_k, beta_k = gdn_compute_decay_beta(
-                        a[:, :keep_tokens],
-                        b[:, :keep_tokens],
-                        gdn.A_log,
-                        gdn.dt_bias,
-                    )
+                    decay_k = compute_g(gdn.A_log, a[:, :keep_tokens], gdn.dt_bias)
+                    beta_k = mx.sigmoid(b[:, :keep_tokens])
                     acc_ids = [list(range(keep_tokens)) for _ in range(int(qkv.shape[0]))]
                     new_state = gdn_commit_path(
                         pre[1],

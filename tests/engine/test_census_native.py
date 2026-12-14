@@ -42,8 +42,27 @@ def test_a_census_times_every_form_and_leaves_the_program_as_it_was(runtime, mon
 
     import json
 
+    from mtplx import system_memory
     from mtplx.engine import site as site_module
     from mtplx.engine.tools import census
+
+    # Suite isolation stubs system_memory._reader to None, and room_for_check_copies
+    # fails closed when host memory is unreadable. Install a hermetic healthy reading
+    # so the real shed-floor guard stays active while dump-only profiling copies banks.
+    monkeypatch.setattr(
+        system_memory,
+        "_reader",
+        lambda: system_memory.SystemMemory(
+            available_bytes=32 * system_memory.GIB,
+            total_bytes=64 * system_memory.GIB,
+            level_percent=80,
+            free_bytes=16 * system_memory.GIB,
+            file_backed_bytes=16 * system_memory.GIB,
+            wired_bytes=8 * system_memory.GIB,
+            compressor_bytes=0,
+            swap_used_bytes=0,
+        ),
+    )
 
     tap = _RoundTap(monkeypatch)
     reference, _ = _reference(runtime, monkeypatch, tap)

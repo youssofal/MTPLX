@@ -292,9 +292,10 @@ inline void mtplx_gdn_commit_path_functional(
 
   if (desc.dk <= kGdnMaxRegChunks * 32u) {
     const uint32_t num_chunks = (desc.dk + 31u) >> 5;
+    const bool contiguous_lanes = (desc.dk & 31u) == 0u;
     float s_reg[kGdnMaxRegChunks];
     for (uint32_t c = 0u; c < num_chunks; ++c) {
-      const uint32_t d = c * 32u + lane;
+      const uint32_t d = contiguous_lanes ? (lane * num_chunks + c) : (c * 32u + lane);
       s_reg[c] = (d < desc.dk) ? s_base[s_row_off + uint64_t(d)] : 0.0f;
     }
 
@@ -318,25 +319,25 @@ inline void mtplx_gdn_commit_path_functional(
 
       float v_hat_lane = 0.0f;
       for (uint32_t c = 0u; c < num_chunks; ++c) {
-        const uint32_t d = c * 32u + lane;
+        const uint32_t d = contiguous_lanes ? (lane * num_chunks + c) : (c * 32u + lane);
         if (d < desc.dk) {
-          s_reg[c] *= dec;
-          v_hat_lane = fma(s_reg[c], k_buf[k_off + uint64_t(d)], v_hat_lane);
+          s_reg[c] = s_reg[c] * dec;
+          v_hat_lane += s_reg[c] * k_buf[k_off + uint64_t(d)];
         }
       }
       const float v_hat = simd_sum(v_hat_lane);
-      const float delta = bet * (v_target - v_hat);
+      const float delta = (v_target - v_hat) * bet;
 
       for (uint32_t c = 0u; c < num_chunks; ++c) {
-        const uint32_t d = c * 32u + lane;
+        const uint32_t d = contiguous_lanes ? (lane * num_chunks + c) : (c * 32u + lane);
         if (d < desc.dk) {
-          s_reg[c] = fma(delta, k_buf[k_off + uint64_t(d)], s_reg[c]);
+          s_reg[c] = s_reg[c] + k_buf[k_off + uint64_t(d)] * delta;
         }
       }
     }
 
     for (uint32_t c = 0u; c < num_chunks; ++c) {
-      const uint32_t d = c * 32u + lane;
+      const uint32_t d = contiguous_lanes ? (lane * num_chunks + c) : (c * 32u + lane);
       if (d < desc.dk) {
         s_out[s_row_off + uint64_t(d)] = s_reg[c];
       }
@@ -553,8 +554,8 @@ def _commit_kernel():
     )
 
 
-def _make_desc_u32(
-    *,
+@lru_cache(maxsize=128)
+def _cached_desc_u32(
     batch_size: int,
     num_heads: int,
     num_k_heads: int,
@@ -567,20 +568,55 @@ def _make_desc_u32(
 ) -> mx.array:
     return mx.array(
         [
-            int(batch_size),
-            int(num_heads),
-            int(num_k_heads),
-            int(dv),
-            int(dk),
-            int(num_nodes),
-            int(max_accepted),
-            int(flags),
-            int(split_k),
+            batch_size,
+            num_heads,
+            num_k_heads,
+            dv,
+            dk,
+            num_nodes,
+            max_accepted,
+            flags,
+            split_k,
             0,
             0,
             0,
         ],
         dtype=mx.uint32,
+    )
+
+
+@lru_cache(maxsize=128)
+def _cached_acc_arr(rows: tuple[tuple[int, ...], ...]) -> mx.array:
+    return mx.array(rows, dtype=mx.int32)
+
+
+@lru_cache(maxsize=128)
+def _cached_n_arr(counts: tuple[int, ...]) -> mx.array:
+    return mx.array(counts, dtype=mx.uint32)
+
+
+def _make_desc_u32(
+    *,
+    batch_size: int,
+    num_heads: int,
+    num_k_heads: int,
+    dv: int,
+    dk: int,
+    num_nodes: int,
+    max_accepted: int,
+    flags: int,
+    split_k: int,
+) -> mx.array:
+    return _cached_desc_u32(
+        int(batch_size),
+        int(num_heads),
+        int(num_k_heads),
+        int(dv),
+        int(dk),
+        int(num_nodes),
+        int(max_accepted),
+        int(flags),
+        int(split_k),
     )
 
 
@@ -753,9 +789,17 @@ def gdn_commit_path(
             acc_arr = acc_arr.reshape((1, -1))
     else:
         if len(accepted_row_ids) > 0 and isinstance(accepted_row_ids[0], (list, tuple)):
-            acc_arr = mx.array(accepted_row_ids, dtype=mx.int32)
+            rows = tuple(tuple(int(x) for x in row) for row in accepted_row_ids)
         else:
-            acc_arr = mx.array([list(accepted_row_ids)], dtype=mx.int32)
+            rows = (tuple(int(x) for x in accepted_row_ids),)
+        if len(rows) != B:
+            raise ValueError(
+                f"accepted_row_ids batch dim {len(rows)} != B={B}"
+            )
+        if rows and B * len(rows[0]) <= 64 and all(len(r) == len(rows[0]) for r in rows):
+            acc_arr = _cached_acc_arr(rows)
+        else:
+            acc_arr = mx.array(rows, dtype=mx.int32)
     if int(acc_arr.shape[0]) != B:
         raise ValueError(
             f"accepted_row_ids batch dim {int(acc_arr.shape[0])} != B={B}"
@@ -765,11 +809,15 @@ def gdn_commit_path(
     if isinstance(n_accepted, mx.array):
         n_arr = n_accepted.reshape((B,)).astype(mx.uint32)
     elif isinstance(n_accepted, int):
-        n_arr = mx.full((B,), int(n_accepted), dtype=mx.uint32)
+        if B <= 64:
+            n_arr = _cached_n_arr((int(n_accepted),) * B)
+        else:
+            n_arr = mx.full((B,), int(n_accepted), dtype=mx.uint32)
     else:
-        n_arr = mx.array([int(x) for x in n_accepted], dtype=mx.uint32)
-        if int(n_arr.size) != B:
-            raise ValueError(f"n_accepted length {int(n_arr.size)} != B={B}")
+        vals = tuple(int(x) for x in n_accepted)
+        if len(vals) != B:
+            raise ValueError(f"n_accepted length {len(vals)} != B={B}")
+        n_arr = _cached_n_arr(vals) if B <= 64 else mx.array(vals, dtype=mx.uint32)
 
     desc = _make_desc_u32(
         batch_size=B,
