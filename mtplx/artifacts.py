@@ -2126,8 +2126,13 @@ def _inspect_hf_model(repo_id: str) -> ModelInspection:
         or (not mtp_exists and config_declares_mtp)
         or (bool(model_files) and not is_pair_bundle)
     ):
+        weight_key_files = (
+            {name for name in files if name.startswith(shard_prefix)}
+            if is_pair_bundle
+            else files
+        )
         weight_keys, _weight_keys_error = _call_with_optional_revision(
-            _hf_model_weight_keys, repo_id, files, revision=effective_revision
+            _hf_model_weight_keys, repo_id, weight_key_files, revision=effective_revision
         )
 
     # Real safetensors shard-header verification for vision tower tensors
@@ -2149,11 +2154,13 @@ def _inspect_hf_model(repo_id: str) -> ModelInspection:
                 }
             )
         )
-    elif vision_declared and not is_pair_bundle:
+    elif vision_declared:
         vision_shards = tuple(
             name
             for name in model_files
-            if name.endswith(".safetensors") and not _is_mtp_sidecar_path(name, mtp_file=mtp_file)
+            if name.endswith(".safetensors")
+            and not _is_mtp_sidecar_path(name, mtp_file=mtp_file)
+            and (not is_pair_bundle or name.startswith(shard_prefix))
         )
 
     should_fetch_vision_headers = (
@@ -2267,8 +2274,9 @@ def _inspect_hf_model(repo_id: str) -> ModelInspection:
         )
     sidecars = {
         name: (
-            name in files
-            or (is_pair_bundle and f"{pair_target_prefix}/{name}" in files)
+            f"{pair_target_prefix}/{name}" in files
+            if is_pair_bundle
+            else name in files
         )
         for name in MULTIMODAL_SIDECARS
     }
@@ -2345,6 +2353,185 @@ def _signature_fields(config: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+@dataclass(frozen=True)
+class _LocalVisionArtifacts:
+    sidecars: dict[str, bool]
+    vision_declared: bool = False
+    vision_expected_tensors: int | None = None
+    vision_missing_keys: tuple[str, ...] = ()
+    vision_dtypes: tuple[str, ...] = ()
+    vision_header_verified: bool = False
+    vision_header_error: str | None = None
+    vision_header_tensors: int | None = None
+    missing_index_shards: tuple[str, ...] = ()
+
+
+def _inspect_local_vision_artifacts(
+    model_path: Path,
+    config: dict[str, Any],
+    weight_keys: tuple[str, ...],
+    *,
+    config_exists: bool = True,
+) -> _LocalVisionArtifacts:
+    """Inspect a local physical checkpoint's vision config, sidecars, index, and shard headers."""
+    sidecars = {name: (model_path / name).is_file() for name in MULTIMODAL_SIDECARS}
+    vision_declared = isinstance(config.get("vision_config"), dict)
+    local_vision_expected: int | None = None
+    local_vision_missing: tuple[str, ...] = ()
+    local_vision_dtypes: tuple[str, ...] = ()
+    local_vision_header_verified = False
+    local_vision_header_error: str | None = None
+    local_vision_header_tensors: int | None = None
+    missing_index_shards: tuple[str, ...] = ()
+    local_index_vision_keys = {
+        key for key in weight_keys if key.startswith(_VISION_TENSOR_PREFIXES)
+    }
+
+    local_wmap: dict[str, Any] | None = None
+    index_path = model_path / "model.safetensors.index.json"
+    if config_exists and index_path.is_file():
+        try:
+            parsed_index = json.loads(index_path.read_text(encoding="utf-8"))
+            parsed_wmap = parsed_index.get("weight_map") if isinstance(parsed_index, dict) else None
+        except Exception:
+            parsed_wmap = None
+        if isinstance(parsed_wmap, dict):
+            local_wmap = parsed_wmap
+
+    has_local_weight_shards = any(
+        p.is_file() and not _is_mtp_sidecar_path(p.name)
+        for p in model_path.glob("*.safetensors")
+    )
+    if local_wmap is not None:
+        all_indexed_shards = sorted(
+            {
+                rel
+                for shard in local_wmap.values()
+                if isinstance(shard, str)
+                and shard.strip()
+                and (rel := _strip_leading_relative_path(shard))
+                and ".." not in Path(rel).parts
+            }
+        )
+        if not has_local_weight_shards:
+            has_local_weight_shards = any(
+                (model_path / shard_rel).is_file() for shard_rel in all_indexed_shards
+            )
+        if has_local_weight_shards:
+            missing_index_shards = tuple(
+                shard_rel
+                for shard_rel in all_indexed_shards
+                if not (model_path / shard_rel).is_file()
+            )
+
+    if config_exists and (vision_declared or local_index_vision_keys):
+        local_vision_shards: list[tuple[str, Path]] = []
+        unsafe_vision_shards: list[str] = []
+        if local_wmap is not None:
+            shard_names_set: set[str] = set()
+            for key, shard in local_wmap.items():
+                if not str(key).startswith(_VISION_TENSOR_PREFIXES):
+                    continue
+                if not isinstance(shard, str) or not shard.strip():
+                    continue
+                rel = _strip_leading_relative_path(shard)
+                if not rel or ".." in Path(rel).parts:
+                    unsafe_vision_shards.append(str(shard))
+                else:
+                    shard_names_set.add(rel)
+            local_vision_shards = [
+                (name, model_path / name) for name in sorted(shard_names_set)
+            ]
+        elif not index_path.is_file():
+            local_vision_shards = [
+                (p.name, p)
+                for p in sorted(model_path.glob("model*.safetensors"))
+                if not _is_mtp_sidecar_path(p.name)
+            ]
+
+        existing_shards = [(name, p) for name, p in local_vision_shards if p.is_file()]
+        missing_vision_shards = [name for name, p in local_vision_shards if not p.is_file()]
+        should_verify_headers = bool(
+            unsafe_vision_shards
+            or (
+                local_vision_shards
+                and (
+                    len(existing_shards) == len(local_vision_shards)
+                    or has_local_weight_shards
+                )
+            )
+        )
+        if should_verify_headers:
+            header_infos: list[TensorInfo] = []
+            local_keys_by_shard: dict[str, set[str]] = {}
+            header_errs: list[str] = [
+                f"unsafe vision shard path {raw}" for raw in sorted(set(unsafe_vision_shards))
+            ]
+            header_errs.extend(
+                f"missing vision shard {name}" for name in missing_vision_shards
+            )
+            for shard_rel, shard_path in existing_shards:
+                infos, err = _safetensors_header_tensor_infos(shard_path)
+                if err:
+                    header_errs.append(f"{shard_rel}: {err}")
+                shard_vkeys: set[str] = set()
+                for info in infos:
+                    if info.key.startswith(_VISION_TENSOR_PREFIXES):
+                        header_infos.append(info)
+                        shard_vkeys.add(info.key)
+                local_keys_by_shard[shard_rel] = shard_vkeys
+            if header_errs:
+                local_vision_header_error = "; ".join(header_errs)
+            else:
+                local_vision_header_verified = True
+            header_keys = {info.key for info in header_infos}
+            if local_wmap is not None:
+                effective_local_vkeys = {
+                    key
+                    for key in (local_index_vision_keys & header_keys)
+                    if isinstance(local_wmap.get(key), str)
+                    and key
+                    in local_keys_by_shard.get(
+                        _strip_leading_relative_path(str(local_wmap[key])), set()
+                    )
+                }
+            else:
+                effective_local_vkeys = header_keys
+            local_vision_header_tensors = len(effective_local_vkeys)
+            local_vision_dtypes = tuple(
+                sorted({info.dtype.upper() for info in header_infos if info.dtype})
+            )
+            expected_keys, min_count = _expected_vision_tower_keys(
+                config, header_keys or local_index_vision_keys
+            )
+            local_vision_expected = min_count
+            if expected_keys:
+                missing_local = set(expected_keys - effective_local_vkeys)
+                if local_wmap is not None:
+                    missing_local |= expected_keys - local_index_vision_keys
+                missing_local |= expected_keys - header_keys
+                local_vision_missing = tuple(sorted(missing_local))
+        else:
+            expected_keys, min_count = _expected_vision_tower_keys(
+                config, local_index_vision_keys
+            )
+            local_vision_expected = min_count
+            if expected_keys:
+                local_vision_missing = tuple(sorted(expected_keys - local_index_vision_keys))
+
+    return _LocalVisionArtifacts(
+        sidecars=sidecars,
+        vision_declared=vision_declared,
+        vision_expected_tensors=local_vision_expected,
+        vision_missing_keys=local_vision_missing,
+        vision_dtypes=local_vision_dtypes,
+        vision_header_verified=local_vision_header_verified,
+        vision_header_error=local_vision_header_error,
+        vision_header_tensors=local_vision_header_tensors,
+        missing_index_shards=missing_index_shards,
+    )
+
+
 def inspect_model(model_dir: Path | str) -> ModelInspection:
     repo_id = _hf_repo_id_from_ref(model_dir)
     if repo_id is not None:
@@ -2364,7 +2551,8 @@ def inspect_model(model_dir: Path | str) -> ModelInspection:
             assistant_model=pair["assistant_model"],
             metadata=pair["metadata"],
         )
-        target_config = load_config(pair["target_model"])
+        target_path = Path(pair["target_model"])
+        target_config = load_config(target_path)
         tcfg = text_config(target_config)
         archs = target_config.get("architectures") or tcfg.get("architectures") or []
         target_quant = (
@@ -2373,6 +2561,13 @@ def inspect_model(model_dir: Path | str) -> ModelInspection:
             or tcfg.get("quantization_config")
             or tcfg.get("quantization")
             or {}
+        )
+        target_weight_keys, _weight_keys_error = _local_model_weight_keys(target_path)
+        target_vision = _inspect_local_vision_artifacts(
+            target_path,
+            target_config,
+            target_weight_keys,
+            config_exists=True,
         )
         return ModelInspection(
             model_dir=str(model_path),
@@ -2390,13 +2585,22 @@ def inspect_model(model_dir: Path | str) -> ModelInspection:
                 target_config
             ),
             laguna_s_2_1_artifacts_complete=_local_laguna_artifacts_complete(
-                Path(pair["target_model"])
+                target_path
             ),
             mtp_pattern="assistant-pair",
             quantization=target_quant,
-            sidecars={name: False for name in MULTIMODAL_SIDECARS},
-            model_files=tuple(sorted(p.name for p in Path(pair["target_model"]).glob("model*.safetensors"))),
+            sidecars=target_vision.sidecars,
+            vision_declared=target_vision.vision_declared,
+            vision_expected_tensors=target_vision.vision_expected_tensors,
+            vision_missing_keys=target_vision.vision_missing_keys,
+            vision_dtypes=target_vision.vision_dtypes,
+            vision_header_verified=target_vision.vision_header_verified,
+            vision_header_error=target_vision.vision_header_error,
+            vision_header_tensors=target_vision.vision_header_tensors,
+            missing_index_shards=target_vision.missing_index_shards,
+            model_files=tuple(sorted(p.name for p in target_path.glob("model*.safetensors"))),
             repo_files=_local_repo_files(model_path),
+            weight_keys=target_weight_keys,
             runtime_model=payload.get("runtime_model"),
             assistant_model=payload.get("assistant_model"),
             recommended_sampler=payload.get("recommended_sampler")
@@ -2447,95 +2651,12 @@ def inspect_model(model_dir: Path | str) -> ModelInspection:
             )
     else:
         mtp = None
-    vision_declared = isinstance(config.get("vision_config"), dict)
-    local_vision_expected: int | None = None
-    local_vision_missing: tuple[str, ...] = ()
-    local_vision_dtypes: tuple[str, ...] = ()
-    local_vision_header_verified = False
-    local_vision_header_error: str | None = None
-    local_vision_header_tensors: int | None = None
-    local_index_vision_keys = {
-        key for key in weight_keys if key.startswith(_VISION_TENSOR_PREFIXES)
-    }
-    if config_exists and (vision_declared or local_index_vision_keys):
-        local_vision_shards: list[Path] = []
-        local_wmap: dict[str, Any] | None = None
-        index_path = model_path / "model.safetensors.index.json"
-        if index_path.is_file():
-            try:
-                parsed_wmap = json.loads(index_path.read_text(encoding="utf-8")).get("weight_map")
-            except Exception:
-                parsed_wmap = None
-            if isinstance(parsed_wmap, dict):
-                local_wmap = parsed_wmap
-                shard_names = sorted(
-                    {
-                        str(shard)
-                        for key, shard in local_wmap.items()
-                        if str(key).startswith(_VISION_TENSOR_PREFIXES)
-                        and isinstance(shard, str)
-                        and shard.strip()
-                    }
-                )
-                local_vision_shards = [model_path / name for name in shard_names]
-        else:
-            local_vision_shards = sorted(model_path.glob("model*.safetensors"))
-        existing_shards = [p for p in local_vision_shards if p.is_file()]
-        if local_vision_shards and len(existing_shards) == len(local_vision_shards):
-            header_infos: list[TensorInfo] = []
-            local_keys_by_shard: dict[str, set[str]] = {}
-            header_errs: list[str] = []
-            for shard_path in existing_shards:
-                infos, err = _safetensors_header_tensor_infos(shard_path)
-                if err:
-                    header_errs.append(f"{shard_path.name}: {err}")
-                shard_vkeys: set[str] = set()
-                for info in infos:
-                    if info.key.startswith(_VISION_TENSOR_PREFIXES):
-                        header_infos.append(info)
-                        shard_vkeys.add(info.key)
-                local_keys_by_shard[shard_path.name] = shard_vkeys
-            if not header_errs:
-                local_vision_header_verified = True
-                header_keys = {info.key for info in header_infos}
-                if local_wmap is not None:
-                    effective_local_vkeys = {
-                        key
-                        for key in (local_index_vision_keys & header_keys)
-                        if isinstance(local_wmap.get(key), str)
-                        and key in local_keys_by_shard.get(Path(str(local_wmap[key])).name, set())
-                    }
-                else:
-                    effective_local_vkeys = header_keys
-                local_vision_header_tensors = len(effective_local_vkeys)
-                local_vision_dtypes = tuple(
-                    sorted({info.dtype.upper() for info in header_infos if info.dtype})
-                )
-                expected_keys, min_count = _expected_vision_tower_keys(
-                    config, header_keys or local_index_vision_keys
-                )
-                local_vision_expected = min_count
-                if expected_keys:
-                    missing_local = set(expected_keys - effective_local_vkeys)
-                    if local_wmap is not None:
-                        missing_local |= expected_keys - local_index_vision_keys
-                    missing_local |= expected_keys - header_keys
-                    local_vision_missing = tuple(sorted(missing_local))
-            else:
-                local_vision_header_error = "; ".join(header_errs)
-                expected_keys, min_count = _expected_vision_tower_keys(
-                    config, local_index_vision_keys
-                )
-                local_vision_expected = min_count
-                if expected_keys:
-                    local_vision_missing = tuple(sorted(expected_keys - local_index_vision_keys))
-        else:
-            expected_keys, min_count = _expected_vision_tower_keys(
-                config, local_index_vision_keys
-            )
-            local_vision_expected = min_count
-            if expected_keys:
-                local_vision_missing = tuple(sorted(expected_keys - local_index_vision_keys))
+    local_vision = _inspect_local_vision_artifacts(
+        model_path,
+        config,
+        weight_keys,
+        config_exists=config_exists,
+    )
 
     inspection = ModelInspection(
         model_dir=str(model_path),
@@ -2562,14 +2683,15 @@ def inspect_model(model_dir: Path | str) -> ModelInspection:
         ),
         mtp_pattern=_mtp_pattern_from_config(config),
         quantization=quant,
-        sidecars={name: (model_path / name).exists() for name in MULTIMODAL_SIDECARS},
-        vision_declared=vision_declared,
-        vision_expected_tensors=local_vision_expected,
-        vision_missing_keys=local_vision_missing,
-        vision_dtypes=local_vision_dtypes,
-        vision_header_verified=local_vision_header_verified,
-        vision_header_error=local_vision_header_error,
-        vision_header_tensors=local_vision_header_tensors,
+        sidecars=local_vision.sidecars,
+        vision_declared=local_vision.vision_declared,
+        vision_expected_tensors=local_vision.vision_expected_tensors,
+        vision_missing_keys=local_vision.vision_missing_keys,
+        vision_dtypes=local_vision.vision_dtypes,
+        vision_header_verified=local_vision.vision_header_verified,
+        vision_header_error=local_vision.vision_header_error,
+        vision_header_tensors=local_vision.vision_header_tensors,
+        missing_index_shards=local_vision.missing_index_shards,
         model_files=tuple(sorted(p.name for p in model_path.glob("model*.safetensors"))),
         repo_files=_local_repo_files(model_path),
         weight_keys=weight_keys,
