@@ -129,7 +129,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         detail="Full BF16 vision and calibrated multi-token prediction.",
         hf_model_id="Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2",
         # Published Hub byte sum (including .gitattributes); lead updates final card delta if needed.
-        size_bytes=4_521_311_682,
+        size_bytes=4_521_313_534,
         # Measured M5 Max 4K-context peak: 5,858,485,133 B (5.4561 GiB) rounded
         # up without rounding down to bypass fit criteria (1.5x comfortable
         # floor 8.19 GiB -> tight_fit on 8 GiB, recommended from 9/12 GiB+).

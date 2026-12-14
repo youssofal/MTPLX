@@ -205,7 +205,7 @@ def test_catalog_entry_contract_and_no_bit_suffix_branding():
     assert pack.detail == V2_DETAIL
     assert pack.hf_model_id == V2_REPO == QWEN35_4B_OPTIMIZED_SPEED_V2_HF_MODEL_ID
     assert V2_PUBLIC_ID == QWEN35_4B_OPTIMIZED_SPEED_V2_PUBLIC_MODEL_ID
-    assert pack.size_bytes == 4_521_311_682
+    assert pack.size_bytes == 4_521_313_534
     assert pack.peak_memory_gib == pytest.approx(5.46)
     assert pack.recommended_tiers == frozenset({MODERN_TIER})
     assert not pack.ar_only
