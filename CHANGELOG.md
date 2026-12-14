@@ -4,16 +4,16 @@ All notable user-facing changes to MTPLX. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [3.1.0] - 2026-12-14
 
-### MTPLX 3.1
+- **Simultaneous agents and responsive scheduling.** Qwen 4 batches compatible clients that send explicit default sampling fields. Inkling 2 Mini shares block drafting across up to eight active streams by default. Long incoming prompts yield to streaming answers between chunked reads. Flash-Next rotates and rejoins paused streams under memory pressure instead of stalling until the active owner exits. Independent agent tasks stop displacing waiting parent turns, and final tool-call arguments flush without artificial pacing delays.
+- **Memory recovery and cache reuse.** Long tool sessions keep a bounded set of prompt snapshots in memory, idle caches and the MLX pool reclaim when macOS memory compression climbs rapidly, and expired bankless anonymous sessions and request clocks clean up between turns (#546). Warm Qwen 4 restarts reuse verified expert checks, and exact retries preserve cached prompt and draft state across solo and shared lanes.
+- **Connected Harness reasoning and app diagnostics.** Identified DeepSeek Harness requests honor the app's reasoning effort and sampling settings when MTPLX controls are enabled. Activity separates running and waiting requests, reports active drafting and reused tokens, keeps diagnostic logs across restarts, and records in-flight memory samples.
+- **Supported images and restored vision.** Eight official catalog packs and the direct Gemma 4 Optimized Quality download carry complete full-precision vision weights, including physical FP16 vision shards on the three Qwen 3.8 27B FP16 packs. Strict vision preflight runs by default, dense Qwen image caching covers 4B, 9B, and 27B with gentle small-input upscaling and default-on exact native MTP drafting, Gemma 4 fixes vision masking, FP32 standardization, aspect-ratio grids, and shared image evaluation, and `/v1/messages/count_tokens` counts image tokens using the generation grid.
+- **Inkling 2 Mini speed packs updated in place.** Existing BF16 Bare Speed and Optimized Speed repositories now carry calibrated rotated weights under the same names, catalog choices, draft heads, and vision towers. Optimized Quality and FP16 packs are unchanged.
+- **Qwen 3.5 4B Optimized Speed V2.** Adds a separate 6-bit BF16 download with full BF16 vision and multi-token prediction alongside an updated dense decoding path. Existing 4-bit selections remain available.
 
-- Qwen 4 shares generation across compatible clients that explicitly send sampling defaults. Long prompts can yield to answers already streaming. Exact retries keep more of the prompt and draft history.
-- Qwen 3.5 4B Optimized Speed V2 adds a separate download with full BF16 vision and multi-token prediction. Existing 4-bit selections remain available.
-- Long tool sessions keep fewer redundant prompt snapshots. The app retains diagnostic logs across restarts and shows which requests are waiting.
-- DeepSeek Harness follows the app's reasoning and sampling settings when MTPLX controls are enabled.
-
-[Read the 3.1 changes and performance measurements](docs/releases/v3.1.0.md).
+Read the full notes and scoped measurements in [docs/releases/v3.1.0.md](docs/releases/v3.1.0.md).
 
 ## [2.13.3] - 2026-11-24
 

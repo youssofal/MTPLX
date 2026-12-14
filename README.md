@@ -34,6 +34,8 @@ mtplx serve --model Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed
 
 The full 3.0.0 notes, with every measured row and its conditions: [github.com/youssofal/MTPLX/releases/tag/v3.0.0](https://github.com/youssofal/MTPLX/releases/tag/v3.0.0).
 
+For 3.1.0 changes, see [MTPLX 3.1.0 release notes](docs/releases/v3.1.0.md) and [GitHub release v3.1.0](https://github.com/youssofal/MTPLX/releases/tag/v3.1.0).
+
 ## Measured speeds
 
 Every number below was measured on a MacBook Pro M5 Max with 128 GB, fans verified at maximum, sampled at the model's own settings. Conditions and sources for every row, with the raw logs where they exist, are at [mtplx.com/benchmarks](https://mtplx.com/benchmarks/).
@@ -79,8 +81,7 @@ fits comfortably. V2 includes vision and downloads separately. The original
 4-bit pack remains available, including on 8 GB M1 and M2 Macs. MTPLX keeps
 your existing selection.
 
-[What's changing in 3.1](docs/releases/v3.1.0.md) covers concurrent agents,
-prompt reuse and performance measurements.
+[MTPLX 3.1.0 release notes](docs/releases/v3.1.0.md) and [GitHub release v3.1.0](https://github.com/youssofal/MTPLX/releases/tag/v3.1.0) cover simultaneous agents, responsive scheduling, memory recovery, connected Harness reasoning, restored vision packs, in-place Inkling speed pack updates and Qwen 3.5 4B Optimized Speed V2.
 
 ## Qwen 4 35B-A3B on a Mac
 
