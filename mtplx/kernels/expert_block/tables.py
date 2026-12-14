@@ -16,7 +16,7 @@ all 65,536 inputs.
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Optional
+from typing import Any, Optional
 
 import mlx.core as mx
 
@@ -47,35 +47,63 @@ def _stock_gate(logit: mx.array, value: mx.array) -> mx.array:
     return mx.sigmoid(logit) * value
 
 
-_CACHED: dict[int, mx.array] = {}
-
-
-def _remember(table: mx.array) -> mx.array:
-    _CACHED[id(table)] = table
-    return table
+_CACHED_ACTIVATION: dict[str, dict[Any, mx.array]] = {}
+_CACHED_GATE: dict[str, dict[tuple[Any, str], mx.array]] = {}
 
 
 def cached_tables() -> list[mx.array]:
-    """Return already-built activation/gate lookup tables without creating new ones."""
+    """Return already-built activation/gate lookup tables for the active device without creating new ones."""
 
-    return list(_CACHED.values())
+    device = str(mx.default_device())
+    return [
+        *_CACHED_ACTIVATION.get(device, {}).values(),
+        *_CACHED_GATE.get(device, {}).values(),
+    ]
 
 
 @lru_cache(maxsize=None)
+def _activation(dtype, device: str) -> mx.array:
+    table = _stock_activation(_values(dtype), mx.ones((1 << 16,), dtype=dtype))
+    mx.eval(table)
+    _CACHED_ACTIVATION.setdefault(device, {})[dtype] = table
+    return table
+
+
 def activation(dtype) -> mx.array:
     """``silu(gate)`` as the expert activation computes it, at every input of ``dtype``."""
 
-    table = _stock_activation(_values(dtype), mx.ones((1 << 16,), dtype=dtype))
-    mx.eval(table)
-    return _remember(table)
+    return _activation(dtype, str(mx.default_device()))
+
+
+def _clear_activation() -> None:
+    _activation.cache_clear()
+    _CACHED_ACTIVATION.clear()
+
+
+activation.cache_clear = _clear_activation  # type: ignore[attr-defined]
+activation.cache_info = _activation.cache_info  # type: ignore[attr-defined]
 
 
 @lru_cache(maxsize=None)
+def _gate(dtype, context: str, device: str) -> mx.array:
+    table = run(context, _stock_gate, _values(dtype), mx.ones((1 << 16,), dtype=dtype))
+    _CACHED_GATE.setdefault(device, {})[(dtype, context)] = table
+    return table
+
+
 def gate(dtype, context: str) -> mx.array:
     """``sigmoid(logit)`` as ``context`` lowers the shared expert's gate, at every input."""
 
-    table = run(context, _stock_gate, _values(dtype), mx.ones((1 << 16,), dtype=dtype))
-    return _remember(table)
+    return _gate(dtype, context, str(mx.default_device()))
+
+
+def _clear_gate() -> None:
+    _gate.cache_clear()
+    _CACHED_GATE.clear()
+
+
+gate.cache_clear = _clear_gate  # type: ignore[attr-defined]
+gate.cache_info = _gate.cache_info  # type: ignore[attr-defined]
 
 
 def _differs(want: mx.array, got: mx.array) -> bool:
@@ -85,9 +113,7 @@ def _differs(want: mx.array, got: mx.array) -> bool:
 
 
 @lru_cache(maxsize=None)
-def check(dtype) -> Optional[str]:
-    """None when a table lookup and one multiply give the stock expression's bits everywhere."""
-
+def _check(dtype, device: str) -> Optional[str]:
     values = _values(dtype)
     # A second operand that visits every value too, out of step with the first.
     other = mx.view(((mx.arange(1 << 16, dtype=mx.uint32) * 40503) % (1 << 16)).astype(mx.uint16), dtype)
@@ -103,6 +129,16 @@ def check(dtype) -> Optional[str]:
         if _differs(run(context, _stock_gate, values, other), by_table(gate(dtype, context))):
             return f"the shared expert's gate is not a table lookup and a multiply here ({context})"
     return None
+
+
+def check(dtype) -> Optional[str]:
+    """None when a table lookup and one multiply give the stock expression's bits everywhere."""
+
+    return _check(dtype, str(mx.default_device()))
+
+
+check.cache_clear = _check.cache_clear  # type: ignore[attr-defined]
+check.cache_info = _check.cache_info  # type: ignore[attr-defined]
 
 
 __all__ = ["COMPILED", "CONTEXTS", "EAGER", "activation", "cached_tables", "check", "gate", "run"]

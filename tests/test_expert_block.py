@@ -508,3 +508,105 @@ def test_cached_expert_plans_prepare_their_device_tables_before_tracing(tmp_path
     layer = model.language_model.model.layers[0]
     h, x = expert_block._operands(geometry.of_block(layer.mlp), 4, 23)
     assert products.same(_stock_end(layer.mlp, h, x, True), _layer_end(layer, h, x, True))
+
+
+def test_tables_cache_is_isolated_per_device(monkeypatch):
+    """Activation/gate/check caches and cached_tables() never leak across devices."""
+
+    active_device = "Device(synth, 0)"
+    act_calls: list[str] = []
+    gate_calls: list[str] = []
+
+    def fake_activation(gate: mx.array, up: mx.array) -> mx.array:
+        act_calls.append(active_device)
+        fill = 1.0 if active_device.endswith("0)") else 2.0
+        return (mx.full(gate.shape, fill, dtype=mx.float32) * up.astype(mx.float32)).astype(gate.dtype)
+
+    def fake_gate(logit: mx.array, value: mx.array) -> mx.array:
+        gate_calls.append(active_device)
+        if active_device.endswith("0)"):
+            # On device 0, ignore value so check() fails on non-unit second operands.
+            return mx.zeros_like(value) + mx.full(logit.shape, 0.5, dtype=logit.dtype)
+        return (mx.full(logit.shape, 0.25, dtype=mx.float32) * value.astype(mx.float32)).astype(logit.dtype)
+
+    tables.activation.cache_clear()
+    tables.gate.cache_clear()
+    tables.check.cache_clear()
+    try:
+        with mx.stream(mx.cpu):
+            monkeypatch.setattr(mx, "default_device", lambda: active_device)
+            monkeypatch.setattr(tables, "_stock_activation", fake_activation)
+            monkeypatch.setattr(tables, "_stock_gate", fake_gate)
+
+            act0 = tables.activation(mx.bfloat16)
+            gate0 = tables.gate(mx.bfloat16, tables.EAGER)
+            assert tables.activation(mx.bfloat16) is act0
+            assert tables.gate(mx.bfloat16, tables.EAGER) is gate0
+            assert act_calls == [active_device] and gate_calls == [active_device]
+            cached0 = tables.cached_tables()
+            assert any(arr is act0 for arr in cached0) and any(arr is gate0 for arr in cached0)
+
+            err0 = tables.check(mx.bfloat16)
+            assert err0 is not None and "shared expert's gate" in err0
+            assert tables.check.cache_info().currsize == 1
+
+            active_device = "Device(synth, 1)"
+            assert tables.cached_tables() == []
+            act1 = tables.activation(mx.bfloat16)
+            gate1 = tables.gate(mx.bfloat16, tables.EAGER)
+            assert act1 is not act0 and gate1 is not gate0
+            assert not products.same(act1, act0) and not products.same(gate1, gate0)
+            assert tables.activation.cache_info().currsize == 2
+            assert tables.gate.cache_info().currsize == 3
+            assert tables.check(mx.bfloat16) is None
+            assert tables.check.cache_info().currsize == 2
+
+            cached1 = tables.cached_tables()
+            assert any(arr is act1 for arr in cached1) and any(arr is gate1 for arr in cached1)
+            assert not any(arr is act0 or arr is gate0 for arr in cached1)
+
+            tables.activation.cache_clear()
+            assert tables.activation.cache_info().currsize == 0
+            assert tables.gate.cache_info().currsize == 4
+            remaining = tables.cached_tables()
+            assert not any(arr is act1 for arr in remaining)
+            assert any(arr is gate1 for arr in remaining)
+
+            tables.gate.cache_clear()
+            tables.check.cache_clear()
+            assert tables.gate.cache_info().currsize == 0
+            assert tables.check.cache_info().currsize == 0
+            assert tables.cached_tables() == []
+    finally:
+        tables.activation.cache_clear()
+        tables.gate.cache_clear()
+        tables.check.cache_clear()
+
+
+def test_cpu_stream_tables_do_not_contaminate_default_device():
+    """Warming tables inside ``mx.stream(mx.cpu)`` must not poison the active device."""
+
+    tables.activation.cache_clear()
+    tables.gate.cache_clear()
+    tables.check.cache_clear()
+    try:
+        with mx.stream(mx.cpu):
+            cpu_act = tables.activation(mx.bfloat16)
+            cpu_gate = tables.gate(mx.bfloat16, tables.EAGER)
+            assert any(arr is cpu_act for arr in tables.cached_tables())
+            assert any(arr is cpu_gate for arr in tables.cached_tables())
+        if mx.default_device() != mx.cpu:
+            assert tables.cached_tables() == []
+        assert tables.check(mx.bfloat16) is None
+        active_act = tables.activation(mx.bfloat16)
+        active_gate = tables.gate(mx.bfloat16, tables.EAGER)
+        active_cached = tables.cached_tables()
+        assert any(arr is active_act for arr in active_cached)
+        assert any(arr is active_gate for arr in active_cached)
+        if mx.default_device() != mx.cpu:
+            assert active_act is not cpu_act and active_gate is not cpu_gate
+            assert not any(arr is cpu_act or arr is cpu_gate for arr in active_cached)
+    finally:
+        tables.activation.cache_clear()
+        tables.gate.cache_clear()
+        tables.check.cache_clear()
