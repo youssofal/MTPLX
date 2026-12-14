@@ -33,6 +33,7 @@ from collections import OrderedDict, deque
 from typing import Any, Iterable, Mapping
 
 ARRIVAL_STATE_KEY = "mtplx_arrival_s"
+_OPEN_CLOCKS_STATE_KEY = "mtplx_open_clocks"
 
 # The marks, in path order: http_parse, policy, encode, session_resolve,
 # postcommit_sweep, postcommit_wait, canonicalize, prologue, dispatch,
@@ -66,13 +67,23 @@ class RequestArrivalClock:
         self.app = app
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        state: dict[str, Any] | None = None
+        opened: list[tuple[str, RequestClock]] | None = None
         if scope.get("type") == "http":
             state = scope.get("state")
             if state is None:
                 state = {}
                 scope["state"] = state
             state.setdefault(ARRIVAL_STATE_KEY, time.perf_counter())
-        await self.app(scope, receive, send)
+            opened = state.setdefault(_OPEN_CLOCKS_STATE_KEY, [])
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            if isinstance(state, dict):
+                state.pop(_OPEN_CLOCKS_STATE_KEY, None)
+            if isinstance(opened, list):
+                for rid, clock in opened:
+                    close_clock(rid, clock)
 
 
 def arrival_s(raw_request: Any) -> float | None:
@@ -230,6 +241,7 @@ def open_clock(
     *,
     arrival: float | None,
     handler_start: float,
+    raw_request: Any | None = None,
 ) -> RequestClock:
     """Start a request's clock at its HTTP arrival (or at handler entry when
     the middleware did not run) and register it under ``request_id``."""
@@ -240,11 +252,20 @@ def open_clock(
     else:
         clock = RequestClock(handler_start, origin="handler")
     if request_id:
+        rid = str(request_id)
         with _LIVE_LOCK:
-            _LIVE[str(request_id)] = clock
-            _LIVE.move_to_end(str(request_id))
+            _LIVE[rid] = clock
+            _LIVE.move_to_end(rid)
             while len(_LIVE) > _LIVE_MAX:
                 _LIVE.popitem(last=False)
+        if raw_request is not None:
+            scope = getattr(raw_request, "scope", None)
+            if isinstance(scope, Mapping):
+                state = scope.get("state")
+                if isinstance(state, Mapping):
+                    opened = state.get(_OPEN_CLOCKS_STATE_KEY)
+                    if isinstance(opened, list):
+                        opened.append((rid, clock))
     return clock
 
 

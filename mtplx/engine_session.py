@@ -50,6 +50,8 @@ _HIGH_MEMORY_MAX_ENTRIES = 48
 _AUTO_BUDGET_SURPLUS_FRACTION = 0.5
 _AUTO_BUDGET_FLOOR_BYTES = 1 * 1024**3
 _AUTO_BUDGET_CAP_BYTES = 48 * 1024**3
+_MAX_BANKLESS_ANON_SESSIONS = 16
+_SESSION_STALE_SWEEP_INTERVAL_S = 30.0
 
 
 def _bank_bytes_from_env(name: str, default: int) -> int:
@@ -2313,6 +2315,7 @@ class EngineSessionManager:
             )
         self.bank = bank
         self.idle_ttl_s = float(idle_ttl_s)
+        self._last_stale_sweep_s = time.monotonic()
         self._sessions: dict[str, EngineSession] = {}
         self._lock = Lock()
         self.last_prefix_diagnostic: dict[str, Any] | None = None
@@ -2484,13 +2487,107 @@ class EngineSessionManager:
         return _new_anon_session_id(), "new"
 
     def get_or_create(self, session_id: str) -> EngineSession:
+        created = False
         with self._lock:
             session = self._sessions.get(session_id)
             if session is None:
                 session = EngineSession(session_id, idle_ttl_s=self.idle_ttl_s)
                 self._sessions[session_id] = session
+                created = True
             session.touch()
-            return session
+        if created:
+            self.prune_bankless_anon_sessions(keep_session_id=session_id)
+        self._maybe_evict_stale()
+        return session
+
+    @staticmethod
+    def _session_evictable_under_guard(session: EngineSession) -> bool:
+        if session.slot_in_use():
+            return False
+        if session.has_pending_postcommit():
+            return False
+        with session._postcommit_lock:
+            if session._response_tail is not None:
+                return False
+        return True
+
+    def _bank_protected_session_ids(self) -> set[str] | None:
+        """Session ids currently backed by RAM bank entries or in-flight SSD
+        persistence. Returns None when the bank exposes no membership query so
+        pruning fails closed."""
+        cached_fn = getattr(self.bank, "cached_session_ids", None)
+        if not callable(cached_fn):
+            return None
+        try:
+            protected = {str(sid) for sid in (cached_fn() or ()) if sid}
+        except Exception:
+            return None
+        persisting_fn = getattr(self.bank, "persisting_session_ids", None)
+        if callable(persisting_fn):
+            try:
+                protected.update(str(sid) for sid in (persisting_fn() or ()) if sid)
+            except Exception:
+                return None
+        return protected
+
+    def _maybe_evict_stale(self) -> int:
+        if not math.isfinite(self.idle_ttl_s):
+            return 0
+        if time.monotonic() - self._last_stale_sweep_s < _SESSION_STALE_SWEEP_INTERVAL_S:
+            return 0
+        return self.evict_stale()
+
+    def prune_bankless_anon_sessions(
+        self,
+        *,
+        keep_session_id: str | None = None,
+    ) -> int:
+        """Drop oldest idle ``anon-*`` session records holding no RAM bank
+        entries or active persistence work (#546).
+
+        Named sessions stay governed by ``idle_ttl_s`` (``evict_stale``), and
+        SSD cold-tier entries are never cleared here, so named continuity,
+        in-flight/busy slots, and later SSD restores stay intact while
+        unbounded anonymous streams remain bounded in host memory.
+        """
+        evicted_ids: list[str] = []
+        with self._lock:
+            if len(self._sessions) <= _MAX_BANKLESS_ANON_SESSIONS:
+                return 0
+            protected = self._bank_protected_session_ids()
+            if protected is None:
+                return 0
+            candidates = [
+                (session.last_access_s, sid, session)
+                for sid, session in self._sessions.items()
+                if sid != keep_session_id
+                and sid.startswith("anon-")
+                and sid not in protected
+            ]
+            excess = len(candidates) - _MAX_BANKLESS_ANON_SESSIONS
+            if excess <= 0:
+                return 0
+            candidates.sort(key=lambda item: item[0])
+            has_entries_fn = getattr(self.bank, "has_session_entries", None)
+            for _ts, sid, session in candidates:
+                if excess <= 0:
+                    break
+                with session._release_guard:
+                    if not self._session_evictable_under_guard(session):
+                        continue
+                    if callable(has_entries_fn) and has_entries_fn(sid):
+                        continue
+                    if self._sessions.pop(sid, None) is not None:
+                        evicted_ids.append(sid)
+                        excess -= 1
+        forget = getattr(self.bank, "forget_session_metadata", None)
+        if callable(forget):
+            for sid in evicted_ids:
+                try:
+                    forget(sid)
+                except Exception:
+                    pass
+        return len(evicted_ids)
 
     def peek(self, session_id: str) -> EngineSession | None:
         """Read-only lookup: no creation, no touch. Pre-encode consumers
@@ -2662,9 +2759,57 @@ class EngineSessionManager:
 
     def _begin_on_fresh_anon_session(self, cancel_event: Any | None) -> EngineSession:
         while True:
-            fresh = self.get_or_create(_new_anon_session_id())
-            if fresh.try_begin_generation(cancel_event=cancel_event):
-                return fresh
+            session_id = _new_anon_session_id()
+            with self._lock:
+                if session_id in self._sessions:
+                    continue
+                fresh = EngineSession(session_id, idle_ttl_s=self.idle_ttl_s)
+                with fresh._release_guard:
+                    fresh._lock.acquire(blocking=False)
+                    fresh._hold_for_generation(cancel_event)
+                self._sessions[session_id] = fresh
+                fresh.touch()
+            self.prune_bankless_anon_sessions(keep_session_id=session_id)
+            self._maybe_evict_stale()
+            return fresh
+
+    def _try_acquire_registered(
+        self,
+        session: EngineSession,
+        cancel_event: Any | None,
+    ) -> tuple[EngineSession, bool, bool]:
+        """Atomically ensure ``session.session_id`` is registered and attempt a
+        non-blocking slot acquire so eviction cannot detach an in-flight owner."""
+        with self._lock:
+            current = self._sessions.get(session.session_id)
+            if current is None:
+                self._sessions[session.session_id] = session
+                current = session
+            current.touch()
+            with current._release_guard:
+                if current._lock.acquire(blocking=False):
+                    current._hold_for_generation(cancel_event)
+                    return current, True, False
+                releasing = current._release_seq % 2 == 1
+        return current, False, releasing
+
+    def _confirm_acquired_registered(
+        self,
+        acquired: EngineSession,
+    ) -> tuple[EngineSession, bool]:
+        """After a blocking or handoff acquire, verify ``acquired`` is still
+        the canonical registered record for its session id."""
+        with self._lock:
+            live = self._sessions.get(acquired.session_id)
+            if live is None:
+                self._sessions[acquired.session_id] = acquired
+                acquired.touch()
+                return acquired, True
+            if live is acquired:
+                acquired.touch()
+                return acquired, True
+        acquired.end_generation()
+        return live, False
 
     @contextmanager
     def generation_slot(
@@ -2686,10 +2831,24 @@ class EngineSessionManager:
         go. ``cancel_event`` is this request's own cancel signal; the receipt
         of a wait lands in ``handoff_out``.
         """
-        acquired = session
-        if not session.try_begin_generation(cancel_event=cancel_event):
+        target = session
+        acquired: EngineSession | None = None
+        while acquired is None:
+            target, got_slot, releasing = self._try_acquire_registered(
+                target, cancel_event
+            )
+            if got_slot:
+                acquired = target
+                break
+            if releasing and target.try_begin_generation(cancel_event=cancel_event):
+                candidate, confirmed = self._confirm_acquired_registered(target)
+                if confirmed:
+                    acquired = candidate
+                    break
+                target = candidate
+                continue
             if str(source or "") not in IMPLICIT_SESSION_SOURCES:
-                handoff = session.wait_for_cancelled_holder(
+                handoff = target.wait_for_cancelled_holder(
                     cancel_event=cancel_event
                 )
                 if handoff_out is not None and handoff.get("outcome") not in {
@@ -2698,14 +2857,19 @@ class EngineSessionManager:
                 }:
                     handoff_out.update(handoff)
                 if handoff.get("acquired"):
-                    pass
-                elif (
+                    candidate, confirmed = self._confirm_acquired_registered(target)
+                    if confirmed:
+                        acquired = candidate
+                        break
+                    target = candidate
+                    continue
+                if (
                     str(source or "") in FORK_WHEN_BUSY_SESSION_SOURCES
                     and handoff.get("outcome") == "holder_not_cancelled"
                 ):
                     acquired = self._begin_on_fresh_anon_session(cancel_event)
                 else:
-                    detail = f"session {session.session_id} is already in flight"
+                    detail = f"session {target.session_id} is already in flight"
                     if handoff.get("outcome") == "timeout":
                         detail += (
                             " (its cancelled generation did not stop within "
@@ -3019,11 +3183,12 @@ class EngineSessionManager:
         now = time.time()
         stale_ids: list[str] = []
         with self._lock:
+            self._last_stale_sweep_s = time.monotonic()
             for session_id, session in list(self._sessions.items()):
                 if not session.is_stale(now_s=now):
                     continue
                 with session._release_guard:
-                    if session.slot_in_use():
+                    if not self._session_evictable_under_guard(session):
                         continue
                     self._sessions.pop(session_id, None)
                 stale_ids.append(session_id)

@@ -58289,7 +58289,10 @@ def create_app(state: ServerState) -> FastAPI:
             metadata=metadata,
         )
         ttft_clock = request_spans.open_clock(
-            response_id, arrival=_arrival_s, handler_start=_handler_start_s
+            response_id,
+            arrival=_arrival_s,
+            handler_start=_handler_start_s,
+            raw_request=raw_request,
         )
         created = int(time.time())
         if _is_opencode_title_request(request, headers):
@@ -64111,6 +64114,7 @@ def create_app(state: ServerState) -> FastAPI:
             response_id,
             arrival=request_spans.arrival_s(raw_request),
             handler_start=_handler_start_s,
+            raw_request=raw_request,
         )
         headers = dict(raw_request.headers)
         raw_metadata = _request_extra(request, "metadata", {})

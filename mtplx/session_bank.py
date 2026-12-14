@@ -5706,6 +5706,11 @@ class SessionBank:
                 entry.release_live_refs()
             self._entries.clear()
             self._session_hits.clear()
+            self._oversized_skips.clear()
+            self._oversized_warned_sessions.clear()
+            self._session_last_active.clear()
+            with _shared_len_memo_lock:
+                _shared_len_memo.clear()
             return count
         victims = [
             tokens
@@ -5718,6 +5723,9 @@ class SessionBank:
                 self._sync_entry_hits(entry)
                 entry.release_live_refs()
         self._session_hits.pop(str(session_id), None)
+        self._oversized_skips.pop(session_id, None)
+        self._oversized_warned_sessions.discard(session_id)
+        self._session_last_active.pop(str(session_id), None)
         return len(victims)
 
     def archive_cold_tier(self) -> dict[str, Any]:
@@ -7687,6 +7695,42 @@ class SessionBank:
         return any(
             entry.session_id == session_id for entry in list(self._entries.values())
         )
+
+    def cached_session_ids(self) -> set[str]:
+        """Session ids that currently own at least one entry in this RAM bank."""
+
+        return {
+            str(entry.session_id)
+            for entry in list(self._entries.values())
+            if entry.session_id
+        }
+
+    def persisting_session_ids(self) -> set[str]:
+        """Session ids with queued or active cold-tier persistence work."""
+
+        sids: set[str] = set()
+        with self._persistence_pending_lock:
+            for entry in self._persistence_active_refs.values():
+                if entry.session_id:
+                    sids.add(str(entry.session_id))
+            for ref in self._persistence_pending.values():
+                entry = ref()
+                if entry is not None and entry.session_id:
+                    sids.add(str(entry.session_id))
+        return sids
+
+    def forget_session_metadata(self, session_id: str | None) -> None:
+        """Drop per-session RAM diagnostic metadata once a session has no RAM entries."""
+
+        if not session_id:
+            return
+        sid = str(session_id)
+        if self.has_session_entries(sid):
+            return
+        self._session_hits.pop(sid, None)
+        self._oversized_skips.pop(sid, None)
+        self._oversized_warned_sessions.discard(sid)
+        self._session_last_active.pop(sid, None)
 
     def session_entry_keys(self, session_id: str | None) -> list[tuple[int, ...]]:
         """The keys of ``session_id``'s RAM entries."""
