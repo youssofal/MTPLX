@@ -106,6 +106,11 @@ DEFAULT_MAX_DECODE_PAUSE_S: float = 0.12
 DEFAULT_SHORT_PREFILL_FAST_TRACK_TOKENS: int = 1024
 #: Default per-chunk token cap while active decoders are waiting (prevents 250-750 ms hitches).
 DEFAULT_ACTIVE_DECODE_PREFILL_CHUNK_TOKENS: int = 512
+#: Bounded decode-round turn before a draining Qwen4 owner rechecks rejoin or yields compactly.
+_QWEN4_DRAIN_TURN_ROUNDS: int = 32
+_QWEN4_DRAIN_MAX_RECHECK_ROUNDS: int = 256
+_QWEN4_PRESSURE_RETRY_BASE_S: float = 0.05
+_QWEN4_PRESSURE_RETRY_MAX_S: float = 0.40
 
 
 # ----------------------------------------- Device-throughput-scaled CB caps
@@ -936,6 +941,7 @@ class V3SchedulerConfig:
     admission_scan_limit: int = 32
     max_hol_bypass_count: int = 8
     starvation_threshold_s: float = 5.0
+    pressure_handoff_timeout_s: float = 1.0
     total_kv_budget_bytes: int | None = None
     kv_bytes_per_token: int = 0
     full_width_kv_bytes_per_token: int | None = None
@@ -968,6 +974,7 @@ class V3SchedulerConfig:
             "max_rows_per_microbatch",
             max(1, min(MAX_MICROBATCH_ROWS, int(self.max_rows_per_microbatch))),
         )
+        object.__setattr__(self, "pressure_handoff_timeout_s", max(0.0, float(self.pressure_handoff_timeout_s)))
         object.__setattr__(self, "compute_mode", parse_compute_mode(self.compute_mode))
         object.__setattr__(self, "kv_layout", parse_kv_layout(self.kv_layout))
         if self.execution_profile is not None:
@@ -1285,6 +1292,7 @@ class V3SchedulerConfig:
             "prefill_drr_quantum_tokens": self.prefill_drr_quantum_tokens,
             "max_decode_pause_s": self.max_decode_pause_s,
             "admission_scan_limit": self.admission_scan_limit,
+            "pressure_handoff_timeout_s": self.pressure_handoff_timeout_s,
             "total_kv_budget_bytes": self.total_kv_budget_bytes,
             "kv_bytes_per_token": self.kv_bytes_per_token,
             "fixed_slot_bytes": self.fixed_slot_bytes,
@@ -1425,6 +1433,9 @@ class V3SchedulerStats:
     failed: int = 0
     refused: int = 0
     zero_budget_refusals: int = 0
+    pressure_admission_waits: int = 0
+    pressure_admission_recoveries: int = 0
+    pressure_admission_refusals: int = 0
     hol_bypasses: int = 0
     prefill_preemptions: int = 0
     prefill_chunks: int = 0
@@ -1486,6 +1497,9 @@ class V3SchedulerStats:
             "failed": self.failed,
             "refused": self.refused,
             "zero_budget_refusals": self.zero_budget_refusals,
+            "pressure_admission_waits": self.pressure_admission_waits,
+            "pressure_admission_recoveries": self.pressure_admission_recoveries,
+            "pressure_admission_refusals": self.pressure_admission_refusals,
             "hol_bypasses": self.hol_bypasses,
             "prefill_preemptions": self.prefill_preemptions,
             "prefill_chunks": self.prefill_chunks,
@@ -1610,6 +1624,13 @@ class V3ContinuousScheduler:
         self._deferred_peak_bytes = 0
         self._draining: V3Slot | None = None
         self._drain_resume = False
+        self._drain_owner_rounds = 0
+        self._drain_recheck_interval = _QWEN4_DRAIN_TURN_ROUNDS
+        self._drain_check_epoch: int | None = None
+        self._drain_turn_seq = 0
+        self._drain_last_turn: dict[int, int] = {}
+        self._pressure_wait_deadline_s: float | None = None
+        self._pressure_waits: dict[str, tuple[float, float, float, int]] = {}
         self._last_prefill_slot_id: int | None = None
         self._last_decode_time_s = 0.0
         self._decode_due_s = 0.0
@@ -1823,6 +1844,10 @@ class V3ContinuousScheduler:
                     stop_reason=StopReason.CANCELLED,
                     now=now,
                 )
+            if target is not None:
+                self._pressure_waits.pop(target.request_id, None)
+            if not self._waiting:
+                self._clear_pressure_wait_locked()
 
         if target is None:
             return False
@@ -1899,6 +1924,20 @@ class V3ContinuousScheduler:
                 raise RuntimeError("V3ContinuousScheduler stalled with pending work")
         raise RuntimeError(f"V3ContinuousScheduler did not become idle in {max_steps} steps")
 
+    def next_pressure_retry_delay_s(self) -> float | None:
+        """Return seconds until the next empty-machine soft-pressure retry, or None."""
+        with self._lock:
+            if (
+                self._shutdown or self._active or self._serial_peer
+                or self._pending_slot_releases or not self._waiting
+                or self._pressure_wait_deadline_s is None
+            ):
+                return None
+            if any(slot.cancel_event.is_set() for slot in self._waiting):
+                return 0.0
+            retries = (self._pressure_waits[s.request_id][2] for s in self._waiting if s.request_id in self._pressure_waits)
+            return max(0.0, float(min((*retries, self._pressure_wait_deadline_s))) - float(self.clock()))
+
     def has_pending_work(self) -> bool:
         with self._lock:
             return bool(
@@ -1961,6 +2000,8 @@ class V3ContinuousScheduler:
             self._prefill_bypass_streak = 0
             self._last_prefill_s = 0.0
             self._next_prefill_slot = None
+            self._set_drain_owner_locked(None)
+            self._clear_pressure_wait_locked()
         self.prefix_waiter.shutdown()
         if drain_releases:
             self._drain_pending_slot_releases()
@@ -1987,10 +2028,13 @@ class V3ContinuousScheduler:
                         s.finished_s = now
                         self.stats.cancelled += 1
                         self._record_finished_locked(s)
+                        self._pressure_waits.pop(s.request_id, None)
                         terminals.append(s)
                     else:
                         kept.append(s)
                 self._waiting = kept
+                if not self._waiting:
+                    self._clear_pressure_wait_locked()
 
             for req_id, s in list(self._prefix_waiting.items()):
                 if s.cancel_event.is_set():
@@ -2179,6 +2223,39 @@ class V3ContinuousScheduler:
         self._deferred_peak_bytes = peak if self._serial_peer and peak > budget else 0
         self._reserved_bytes = budget if self._deferred_peak_bytes else peak
 
+    def _is_hard_pressure_refusal_locked(self) -> bool:
+        state = getattr(self.hooks, "state", None)
+        abort_ev = getattr(state, "pressure_abort_event", None)
+        if abort_ev is not None and abort_ev.is_set():
+            return True
+        health = getattr(getattr(state, "dashboard", None), "memory_guard_health", None)
+        degraded = health.get("degraded") if isinstance(health, Mapping) else None
+        return isinstance(degraded, Mapping) and "qwen4_batch_growth" in degraded
+
+    def _clear_pressure_wait_locked(self) -> None:
+        self._pressure_wait_deadline_s = None
+        self._pressure_waits.clear()
+
+    def _defer_soft_pressure_locked(self, slot: V3Slot) -> bool:
+        """Park an empty-machine soft-pressure shortage within the shared retry window."""
+        timeout_s = self.config.pressure_handoff_timeout_s
+        if timeout_s <= 0.0 or self._is_hard_pressure_refusal_locked():
+            return False
+        now = self.clock()
+        if self._pressure_wait_deadline_s is None:
+            self._pressure_wait_deadline_s = now + timeout_s
+        if now >= self._pressure_wait_deadline_s:
+            return False
+        prev = self._pressure_waits.get(slot.request_id)
+        started_s = now if prev is None else prev[0]
+        attempts = (0 if prev is None else prev[3]) + 1
+        delay_s = min(_QWEN4_PRESSURE_RETRY_MAX_S, _QWEN4_PRESSURE_RETRY_BASE_S * (2 ** min(attempts - 1, 4)))
+        self._pressure_waits[slot.request_id] = (started_s, now, min(self._pressure_wait_deadline_s, now + delay_s), attempts)
+        self.stats.pressure_admission_waits += 1
+        slot.held_at_release_epoch = self._release_epoch
+        slot.admission_waits += 1
+        return True
+
     def _admit_waiting(self) -> bool:
         """Non-HOL bounded-scan admission across the waiting queue."""
         admitted_any = False
@@ -2193,8 +2270,9 @@ class V3ContinuousScheduler:
                 if self._serial_peer != serial or self._serial_rows != rows:
                     self._serial_peer, self._serial_rows = serial, rows
                     self._release_epoch += 1
+                    self._clear_pressure_wait_locked()
                     self._refresh_qwen4_reservation_locked()
-            if self._draining is not None or self._deferred_peak_bytes:
+            if self._draining is not None or self._deferred_peak_bytes or self._has_pending_slot_releases_locked():
                 return False
             while len(self._active) < self.config.max_lanes and self._waiting:
                 scanned = 0
@@ -2219,6 +2297,9 @@ class V3ContinuousScheduler:
 
                     if slot.cancel_event.is_set():
                         del self._waiting[idx]
+                        self._pressure_waits.pop(slot.request_id, None)
+                        if slot is starving_slot:
+                            starving_slot = None
                         slot.phase = RequestPhase.CANCELLED
                         slot.stop_reason = StopReason.CANCELLED
                         slot.finished_s = now
@@ -2227,15 +2308,20 @@ class V3ContinuousScheduler:
                         terminals.append(slot)
                         continue
 
-                    if (
-                        slot.held_at_release_epoch is not None
-                        and slot.held_at_release_epoch == self._release_epoch
-                        and (self._active or self._serial_peer)
-                    ):
-                        # Already evaluated at this release epoch; scan past it (NO HOL stall!).
-                        skipped_earlier_held = True
-                        idx += 1
-                        continue
+                    if slot.held_at_release_epoch == self._release_epoch:
+                        wait_rec = None if (self._active or self._serial_peer) else self._pressure_waits.get(slot.request_id)
+                        if (
+                            self._active or self._serial_peer
+                            or (
+                                wait_rec is not None and self._pressure_wait_deadline_s is not None
+                                and (check_now := self.clock()) < wait_rec[2]
+                                and (self.clock is time.monotonic or check_now > wait_rec[1])
+                            )
+                        ):
+                            # Already evaluated at this release epoch; scan past it (NO HOL stall!).
+                            skipped_earlier_held = True
+                            idx += 1
+                            continue
 
                     # Respect anti-starvation for a long-held large request unless this candidate
                     # IS the starving request itself or a higher-priority foreground/tool request.
@@ -2388,9 +2474,17 @@ class V3ContinuousScheduler:
                             slot.prefix_restored_tokens = 0
                             slot.prompt_tokens_done = 0
                             slot.committed_base_offset = 0
+                        if pressure and not impossible and not self._active and not self._serial_peer:
+                            if self._defer_soft_pressure_locked(slot):
+                                skipped_earlier_held = True
+                                idx += 1
+                                continue
                         if impossible or (not self._active and not self._serial_peer):
                             # Cannot fit even alone on an empty machine -> structured refusal!
                             del self._waiting[idx]
+                            wait_rec = self._pressure_waits.pop(slot.request_id, None)
+                            if slot is starving_slot:
+                                starving_slot = None
                             zero_ceiling = ceiling is not None and ceiling <= 0
                             reason = "zero_admission_budget" if zero_ceiling else "exceeds_total_budget"
                             if pressure and not impossible:
@@ -2403,8 +2497,14 @@ class V3ContinuousScheduler:
                                 remaining_budget_bytes=rem_budget,
                                 required_bytes=alone_bytes,
                             )
-                            slot.error = V3AdmissionRefusalError(reason, slot.refusal.to_dict())
-                            slot.finished_s = now
+                            detail = slot.refusal.to_dict()
+                            if pressure and not impossible:
+                                self.stats.pressure_admission_refusals += 1
+                                if wait_rec is not None:
+                                    detail["pressure_wait_attempts"] = wait_rec[3]
+                                    detail["pressure_wait_s"] = round(max(0.0, self.clock() - wait_rec[0]), 6)
+                            slot.error = V3AdmissionRefusalError(reason, detail)
+                            slot.finished_s = self.clock()
                             self.stats.refused += 1
                             if zero_ceiling:
                                 self.stats.zero_budget_refusals += 1
@@ -2501,6 +2601,12 @@ class V3ContinuousScheduler:
                         slot.reserved_bytes = capacity.fixed_bytes + capacity.bytes_per_row * slot.reserved_tokens
                     slot.admitted_s = now
                     slot.held_at_release_epoch = None
+                    wait_rec = self._pressure_waits.pop(slot.request_id, None)
+                    self._clear_pressure_wait_locked()
+                    if wait_rec is not None:
+                        self.stats.pressure_admission_recoveries += 1
+                        slot.metadata["v3_pressure_waits"] = wait_rec[3]
+                        slot.metadata["v3_pressure_wait_s"] = round(max(0.0, float(self.clock()) - wait_rec[0]), 6)
                     if slot.cow_view is None and self.config.enable_cow_prefix:
                         slot.cow_view = CowSlotView(
                             slot_id=slot.slot_id,
@@ -2536,6 +2642,8 @@ class V3ContinuousScheduler:
 
                 if not admitted_this_pass:
                     break
+            if not self._waiting:
+                self._clear_pressure_wait_locked()
 
         # A promoted leader may be cancelled between the initial sweep and
         # admission, or refused when its full (uncached) cost becomes known.
@@ -2716,6 +2824,8 @@ class V3ContinuousScheduler:
             if self._draining is not None:
                 if self._draining.phase == RequestPhase.POSTCOMMIT:
                     return "postcommit"
+                if self._has_pending_slot_releases_locked():
+                    return "idle"
                 if self._draining.held_at_release_epoch == self._release_epoch:
                     return "idle"
                 if self._draining.phase == RequestPhase.PREFILLING:
@@ -3049,6 +3159,109 @@ class V3ContinuousScheduler:
             self._notify_terminals(terminals)
         return True
 
+    def _set_drain_owner_locked(
+        self, owner: V3Slot | None, *, resume: bool = False, checked_epoch: int | None = None
+    ) -> None:
+        if owner is None:
+            self._drain_turn_seq = 0
+            self._drain_last_turn.clear()
+        elif self._draining is not None and self._draining is not owner and not self._draining.is_terminal:
+            self._drain_turn_seq += 1
+            self._drain_last_turn[self._draining.slot_id] = self._drain_turn_seq
+        self._draining = owner
+        self._drain_resume = resume if owner is not None else False
+        self._drain_owner_rounds = 0
+        self._drain_recheck_interval = _QWEN4_DRAIN_TURN_ROUNDS
+        self._drain_check_epoch = checked_epoch if owner is not None else None
+
+    def _has_pending_slot_releases_locked(self) -> bool:
+        return any(not s.slot_release_dispatched for s in self._pending_slot_releases)
+
+    def _qwen4_merged_slots_locked(self, slots: list[V3Slot]) -> list[V3Slot]:
+        ids = getattr(self.hooks, "merged_slot_ids", None)
+        if ids is not None:
+            return [s for s in slots if s.slot_id in ids]
+        if self._draining is not None:
+            return [self._draining] if (not self._drain_resume and self._draining.phase == RequestPhase.DECODE_READY and self._draining in slots) else []
+        return [s for s in slots if s.phase == RequestPhase.DECODE_READY]
+
+    def _try_rejoin_or_rotate_drain_locked(self, ready: list[V3Slot]) -> list[V3Slot] | None:
+        """Between committed drain rounds, rejoin when safe or yield a bounded compact turn."""
+        epoch_changed = self._drain_check_epoch != self._release_epoch
+        turn_due = self._drain_owner_rounds >= self._drain_recheck_interval
+        if not epoch_changed and not turn_due:
+            return None
+        capacity, owner = self.qwen4_capacity, self._draining
+        assert capacity is not None and owner is not None
+        slots = list(self._active.values())
+        merged = self._qwen4_merged_slots_locked(slots)
+        detach = capacity.detach_peak(slots, merged)
+        failed_live_peak: int | None = None
+        hard_refusal = False
+
+        # 1. Rejoin shared batching when all active slots fit together.
+        if len(slots) == 1 and not self._drain_resume and not owner.needs_growth and merged == slots:
+            if (solo_peak := capacity.peak(slots)) <= capacity.budget_bytes:
+                self._set_drain_owner_locked(None)
+                self._reserved_bytes = solo_peak
+                self._release_epoch += 1
+                return ready
+        rejoin_growing = [s for s in ready if s.needs_growth]
+        prev_rows = [s.reserved_tokens for s in rejoin_growing]
+        for s in rejoin_growing:
+            s.reserved_tokens = max(s.reserved_tokens, qwen4_capacity_rows(s.total_context_tokens + s.verify_width))
+        rejoin_peak = capacity.peak(slots)
+        need_rejoin = max(detach, rejoin_peak)
+        if self._qwen4_growth_fits(slots, need_rejoin, rejoin_growing[0] if rejoin_growing else ready[0]):
+            self._set_drain_owner_locked(None)
+            self._reserved_bytes = rejoin_peak
+            for s in rejoin_growing:
+                s.reserved_bytes = capacity.fixed_bytes + capacity.bytes_per_row * s.reserved_tokens
+            self._release_epoch += 1
+            return ready
+        for s, old in zip(rejoin_growing, prev_rows):
+            s.reserved_tokens = old
+        if capacity.growth_guard is not None and need_rejoin <= capacity.budget_bytes:
+            failed_live_peak, hard_refusal = need_rejoin, self._is_hard_pressure_refusal_locked()
+        if not turn_due:
+            self._drain_check_epoch, self._drain_recheck_interval = self._release_epoch, _QWEN4_DRAIN_TURN_ROUNDS
+            return None
+
+        # 2. Sustained pressure after a full turn: rotate compactly among ready decoders only.
+        if not hard_refusal and len(ready) > 1:
+            peers = sorted(
+                (s for s in ready if s is not owner),
+                key=lambda s: (self._drain_last_turn.get(s.slot_id, 0), s.submitted_s if s.last_decode_s is None else s.last_decode_s, s.slot_id),
+            )
+            for cand in peers:
+                old_rows = cand.reserved_tokens
+                target = (
+                    cand.prompt_len + cand.max_tokens + cand.verify_width if capacity.growth_guard is None
+                    else (cand.total_context_tokens + cand.verify_width if cand.needs_growth else 0)
+                )
+                if target:
+                    cand.reserved_tokens = max(old_rows, qwen4_capacity_rows(target))
+                need_peak = max(detach, capacity.peak(slots, draining=cand))
+                if need_peak > capacity.budget_bytes or (failed_live_peak is not None and need_peak >= failed_live_peak):
+                    cand.reserved_tokens = old_rows
+                    continue
+                if self._qwen4_growth_fits(slots, need_peak, cand):
+                    self._set_drain_owner_locked(cand, checked_epoch=self._release_epoch)
+                    cand.reserved_bytes = capacity.fixed_bytes + capacity.bytes_per_row * cand.reserved_tokens
+                    cand.metadata["v3_capacity_drain"] = True
+                    self._refresh_qwen4_reservation_locked()
+                    return [cand]
+                cand.reserved_tokens = old_rows
+                if capacity.growth_guard is not None:
+                    failed_live_peak = need_peak if failed_live_peak is None else min(failed_live_peak, need_peak)
+                    if self._is_hard_pressure_refusal_locked():
+                        break
+
+        # 3. Neither fits: keep current safe owner and back off rechecks.
+        self._drain_owner_rounds, self._drain_check_epoch = 0, self._release_epoch
+        self._drain_recheck_interval = min(_QWEN4_DRAIN_MAX_RECHECK_ROUNDS, max(_QWEN4_DRAIN_TURN_ROUNDS, self._drain_recheck_interval * 2))
+        return None
+
     def _try_grow_locked(
         self, growing: list[V3Slot], *, owner: V3Slot | None = None, detach: int = 0,
     ) -> bool:
@@ -3078,7 +3291,7 @@ class V3ContinuousScheduler:
         slot.stop_reason = StopReason.MAX_TOKENS
         slot.phase = RequestPhase.POSTCOMMIT
         self._postcommit.append(slot)
-        self._draining = slot
+        self._set_drain_owner_locked(slot, resume=False, checked_epoch=self._release_epoch)
 
     def _reserve_decode_locked(self, ready: list[V3Slot]) -> list[V3Slot]:
         """Extend before verification writes. Peers pause only between committed rounds."""
@@ -3086,6 +3299,12 @@ class V3ContinuousScheduler:
         if self._serial_peer:
             ready = [s for s in ready if s.held_at_release_epoch != self._release_epoch]
         if self._draining is not None:
+            if self._has_pending_slot_releases_locked():
+                return []
+            if not self._serial_peer and not self._postcommit and self._draining in ready:
+                resolved = self._try_rejoin_or_rotate_drain_locked(ready)
+                if resolved is not None:
+                    return resolved
             ready = [s for s in ready if s is self._draining]
             # Promoting a private row also builds a width-one batch.
             growing = ready if self._drain_resume or self._draining.needs_growth else []
@@ -3116,24 +3335,22 @@ class V3ContinuousScheduler:
             # grow. A prefill can take over only *after* a decoder has
             # detached the old rectangle. Prefer already funded rows.
             slots = list(self._active.values())
-            merged = ready
+            merged = self._qwen4_merged_slots_locked(slots)
             if self._draining is not None:
                 candidates = candidates + [s for s in self._prefill if not s.cancel_event.is_set()]
-            else:
-                # A reader may have just joined without entering the physical batch.
-                ids = getattr(self.hooks, "merged_slot_ids", None)
-                if ids is not None:
-                    merged = [s for s in ready if s.slot_id in ids]
             owner = min(candidates, key=lambda s: (s.needs_growth, s.reserved_tokens))
             retry = self._draining is not owner and len(self._active) > 1
             detach = capacity.detach_peak(slots, merged)
             if not retry or not self._try_grow_locked(
                 [owner] if owner.needs_growth else [], owner=owner, detach=detach,
             ):
-                # Recover the most space first. A stopped row must not
-                # allocate a replacement for survivors that cannot fit.
-                victims = merged if len(merged) > 1 else self._decode_ready
-                for victim in sorted(victims, key=lambda s: s.reserved_tokens, reverse=True):
+                # Recover the most space first; on ties stop growing rows before funded peers.
+                victims = [s for s in (merged if len(merged) > 1 else self._decode_ready) if not s.is_terminal and not s.cancel_event.is_set()]
+                for victim in sorted(
+                    victims,
+                    key=lambda s: (s.reserved_tokens, s.needs_growth, s.total_context_tokens + s.verify_width, s is not owner),
+                    reverse=True,
+                ):
                     self._stop_for_memory_locked(victim)
                     if len(merged) <= 1:
                         break
@@ -3141,11 +3358,11 @@ class V3ContinuousScheduler:
                     if self._qwen4_growth_fits(slots, detach, victim):
                         break
                 return []
-            self._draining = owner
-            self._drain_resume = False
+            self._set_drain_owner_locked(owner, resume=False, checked_epoch=self._release_epoch)
         else:
-            owner = self._draining = max(ready, key=lambda s: s.reserved_tokens)
+            owner = max(ready, key=lambda s: s.reserved_tokens)
             owner.reserved_tokens = qwen4_capacity_rows(owner.prompt_len + owner.max_tokens + owner.verify_width)
+            self._set_drain_owner_locked(owner, resume=False, checked_epoch=self._release_epoch)
         owner.reserved_bytes = capacity.fixed_bytes + capacity.bytes_per_row * owner.reserved_tokens
         owner.metadata["v3_capacity_drain"] = True
         self._refresh_qwen4_reservation_locked()
@@ -3326,6 +3543,8 @@ class V3ContinuousScheduler:
             self._decode_due_s = max(0.0, self._decode_due_s - round_elapsed_s)
             self._prefill_since_decode = False
             self._last_prefill_s = 0.0
+            if self._draining is not None and self._draining in cohort:
+                self._drain_owner_rounds += 1
 
         if terminals:
             self._notify_terminals(terminals)
@@ -3409,11 +3628,12 @@ class V3ContinuousScheduler:
     ) -> None:
         self._active.pop(slot.request_id, None)
         self._remove_from_phase_queues_locked(slot)
+        self._drain_last_turn.pop(slot.slot_id, None)
         if self._next_prefill_slot is slot:
             self._next_prefill_slot = None
+        drain_rechecked = False
         if self._draining is slot:
-            self._draining = None
-            self._drain_resume = False
+            self._set_drain_owner_locked(None)
             # A smaller peer may have finished while the original large
             # decoder was parked. Rejoin only if its rectangle still fits.
             peers = list(self._active.values())
@@ -3424,9 +3644,10 @@ class V3ContinuousScheduler:
                 (guarded and phase != RequestPhase.FINISHED)
                 or not self._qwen4_growth_fits(peers, self._qwen4_peak_locked(peers), peers[0])
             ):
-                self._draining = min(peers, key=lambda s: s.reserved_tokens)
-                self._draining.metadata["v3_capacity_drain"] = True
-                self._drain_resume = guarded
+                owner = min(peers, key=lambda s: (s.needs_growth, s.reserved_tokens))
+                owner.metadata["v3_capacity_drain"] = True
+                self._set_drain_owner_locked(owner, resume=guarded, checked_epoch=None)
+                drain_rechecked = not (guarded and phase != RequestPhase.FINISHED)
         if self.qwen4_capacity is not None:
             self._refresh_qwen4_reservation_locked()
         else:
@@ -3439,6 +3660,8 @@ class V3ContinuousScheduler:
         slot.stop_reason = stop_reason
         slot.finished_s = now
         self._release_epoch += 1
+        if drain_rechecked and self._draining is not None:
+            self._drain_check_epoch = self._release_epoch
         if phase == RequestPhase.CANCELLED:
             self.stats.cancelled += 1
         elif phase == RequestPhase.FAILED:
@@ -3684,6 +3907,8 @@ class V3ServerSchedulerAdapter:
         self._pump_lock = threading.Lock()
         self._pump_scheduled = False
         self._pump_wakeup_pending = False
+        self._pressure_deadline_timer: threading.Timer | None = None
+        self._pressure_deadline_token = 0
         self._owner_thread_id: int | None = None
         self._pending_owner_shutdown_future: Any = None
 
@@ -3762,9 +3987,42 @@ class V3ServerSchedulerAdapter:
 
     def cancel_request(self, request_id: str) -> bool:
         cancelled = self.scheduler.cancel(request_id)
-        if cancelled and self.scheduler.has_pending_work():
+        if cancelled:
+            with self._pump_lock:
+                if not self.scheduler.has_pending_work():
+                    self._set_pressure_timer_locked(None)
+                    return True
             self._maybe_schedule_owner_pump()
         return cancelled
+
+    def _set_pressure_timer_locked(self, delay_s: float | None) -> None:
+        self._pressure_deadline_token += 1
+        timer = self._pressure_deadline_timer
+        if timer is not None:
+            self._pressure_deadline_timer = None
+            timer.cancel()
+        if delay_s is None or self.model_scheduler is None or self.scheduler._shutdown:
+            return
+        if self.scheduler.clock is not time.monotonic:
+            return
+        token = self._pressure_deadline_token
+
+        def _fire() -> None:
+            with self._pump_lock:
+                if token != self._pressure_deadline_token:
+                    return
+                self._pressure_deadline_timer = None
+                wake = not self.scheduler._shutdown and self.scheduler.has_pending_work()
+            if wake:
+                try:
+                    self._maybe_schedule_owner_pump()
+                except Exception:
+                    pass
+
+        timer = threading.Timer(max(0.005, float(delay_s)), _fire)
+        timer.daemon = True
+        self._pressure_deadline_timer = timer
+        timer.start()
 
     def notify_work_available(self) -> None:
         """Wake the owner pump after external budget release or prefix completion."""
@@ -3792,6 +4050,7 @@ class V3ServerSchedulerAdapter:
         if not callable(submit_fg):
             return
         with self._pump_lock:
+            self._set_pressure_timer_locked(None)
             self._pump_wakeup_pending = True
             if self._pump_scheduled:
                 return
@@ -3807,18 +4066,19 @@ class V3ServerSchedulerAdapter:
 
     def _owner_pump(self) -> None:
         self._owner_thread_id = threading.get_ident()
-        made_progress = False
+        last_step_progressed = False
         step_failed = False
         try:
             while True:
                 with self._pump_lock:
                     self._pump_wakeup_pending = False
                 if not self.scheduler.step():
+                    last_step_progressed = False
                     with self._pump_lock:
                         if self._pump_wakeup_pending and self.scheduler.has_pending_work():
                             continue
                     break
-                made_progress = True
+                last_step_progressed = True
                 pending = getattr(self.model_scheduler, "foreground_pending", None)
                 if callable(pending) and int(pending()) > 0:
                     break
@@ -3830,7 +4090,7 @@ class V3ServerSchedulerAdapter:
             with self._pump_lock:
                 if (
                     not step_failed
-                    and (made_progress or self._pump_wakeup_pending)
+                    and (last_step_progressed or self._pump_wakeup_pending)
                     and self.scheduler.has_pending_work()
                 ):
                     self._pump_wakeup_pending = False
@@ -3838,6 +4098,8 @@ class V3ServerSchedulerAdapter:
                 else:
                     self._pump_wakeup_pending = False
                     self._pump_scheduled = False
+                    if not step_failed and (delay := self.scheduler.next_pressure_retry_delay_s()) is not None:
+                        self._set_pressure_timer_locked(delay)
             if reschedule:
                 submit_fg = getattr(self.model_scheduler, "submit_foreground", None)
                 if callable(submit_fg):
@@ -3867,10 +4129,14 @@ class V3ServerSchedulerAdapter:
 
     def _run_shutdown_on_owner(self) -> None:
         self._owner_thread_id = threading.get_ident()
+        with self._pump_lock:
+            self._set_pressure_timer_locked(None)
         self.scheduler.shutdown(drain_releases=True)
 
     def shutdown(self, *, timeout_s: float = 5.0) -> None:
         """Shutdown V3 scheduler, draining GPU/KV releases on the dedicated owner thread."""
+        with self._pump_lock:
+            self._set_pressure_timer_locked(None)
         ms = self.model_scheduler
         if ms is not None:
             submit_fg = getattr(ms, "submit_foreground", None)
