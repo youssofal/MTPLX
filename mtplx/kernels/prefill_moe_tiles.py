@@ -696,10 +696,11 @@ _SOURCE = r"""
     int tile_rows;
     if constexpr (DIRECT_TILES) {
         __MTPLX_DIRECT_BOUNDS_GUARD__
-        const uint4 td = reinterpret_cast<const device uint4*>(tile_start)[tile];
-        row0 = int(td.x);
-        expert = int(td.y);
-        tile_rows = int(td.z);
+        // MLX binds short tables in constant memory. Preserve the address
+        // space even when this branch is compiled out for prefix tables.
+        row0 = int(tile_start[4 * tile]);
+        expert = int(tile_start[4 * tile + 1]);
+        tile_rows = int(tile_start[4 * tile + 2]);
         if (tile_rows <= 0) {
             return;
         }
