@@ -51,7 +51,7 @@ import pytest
 from mtplx import demotions, dense_mrope
 from mtplx.backends import fences
 from mtplx.constrained import constraint_spec_from_response_format
-from mtplx.engine.contracts import ComputeMode, KvLayout
+from mtplx.engine.contracts import ChipTier, ComputeMode, KvLayout
 from mtplx.generation import generate_mtpk
 from mtplx.models.inkling import generation as inkling_gen
 from mtplx.models.inkling.fast.decoder import (
@@ -776,7 +776,7 @@ def test_real_qwen35_4b_gpu_v3_wiring_and_vision_fast_lane(monkeypatch: pytest.M
 # ---------------------------------------------------------------------------
 
 
-def test_real_qwen38_27b_gpu_v3_wiring_vision_and_smode_parity() -> None:
+def test_real_qwen38_27b_gpu_v3_wiring_vision_and_smode_parity(monkeypatch) -> None:
     """Real M5 Max GPU E2E test on ``Youssofal--Qwen3.8-27B-MTPLX-Optimized-Speed``."""
     _require_gpu()
     if not PACK_27B.exists():
@@ -1047,6 +1047,12 @@ def test_real_qwen38_27b_gpu_v3_wiring_vision_and_smode_parity() -> None:
         gate0 = rt.model.language_model.model.layers[0].mlp.gate_proj
         x_pref = mx.array(rng.standard_normal((1, 128, int(rt.model.language_model.args.hidden_size))).astype(np.float32)).astype(mx.bfloat16)
         x_dec = x_pref[:, :1, :]
+        if smode_ctx.profile.chip_tier == ChipTier.M5_NAX:
+            # M5 uses the native NAX projection by default. Exercise the opt-in kernel too.
+            assert smode_ctx.maybe_prefill_w4a8_linear(
+                x_pref, gate0, phase="prefill", request_prompt_len=256
+            ) is None
+            monkeypatch.setenv("MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX", "1")
         assert smode_ctx.maybe_prefill_w4a8_linear(x_dec, gate0, phase="decode", request_prompt_len=128) is None
         w4a8_out = smode_ctx.maybe_prefill_w4a8_linear(x_pref, gate0, phase="prefill", request_prompt_len=256)
         assert w4a8_out is not None
