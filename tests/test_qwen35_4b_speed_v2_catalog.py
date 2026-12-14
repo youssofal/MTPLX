@@ -56,10 +56,8 @@ from mtplx.profiles import (
 from mtplx.server.codex_models import _catalog_from_folder_basename
 from mtplx.ui.onboarding import _follows_verified_default
 from scripts import gen_models_manifest as manifest
-from scripts.audit_official_catalog_preflight import (
-    KNOWN_LIVE_HF_VISION_DEBT,
-    validate_official_pack_verdict,
-)
+from scripts import audit_official_catalog_preflight as preflight_audit
+from scripts.audit_official_catalog_preflight import validate_official_pack_verdict
 
 V2_ID = "qwen35-4b-optimized-speed-v2"
 V1_ID = "qwen35-4b-optimized-speed"
@@ -212,7 +210,7 @@ def test_catalog_entry_contract_and_no_bit_suffix_branding():
     assert pack.vision_required is True
     assert pack.expected_vision_tensors == 297
     assert pack.expected_vision_dtypes == frozenset({"BF16"})
-    assert V2_ID not in KNOWN_LIVE_HF_VISION_DEBT
+    assert not hasattr(preflight_audit, "KNOWN_LIVE_HF_VISION_DEBT")
     assert manifest.BLESSED[V2_REPO] == "3.0.1"
     # No bit suffix or bit count in public branding, repo id, served id, or aliases.
     for text in (pack.display_name, pack.detail, pack.hf_model_id, V2_PUBLIC_ID, *pack.aliases):
