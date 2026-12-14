@@ -88,14 +88,18 @@ final class V3OnboardingAndDrafterCopyTests: XCTestCase {
         }
     }
 
-    /// An 8 GB M1 or M2 used to see one greyed-out card. Both 4B packs are
-    /// now cards it can pick, and the first wears "Recommended".
+    /// An 8 GB M1 or M2 used to see one greyed-out card. Safe 4B Speed stays #1
+    /// Recommended, 4B V2 FP16 sits right below as an honest tight fit, and 4B Quality follows.
     func testAnEightGigabyteM1OrM2CanPickAModel() throws {
         let library = emptyLibrary()
         for generation in ["m1", "m2"] {
             let rows = ModelPickStep.makePreparedRows(for: mac(generation, gib: 8), library: library)
-            XCTAssertEqual(rows.map(\.id), ["qwen35-4b-optimized-speed", "qwen35-4b-optimized-quality"], generation)
-            XCTAssertEqual(rows.map(\.verdict), [.recommended, .recommended], generation)
+            XCTAssertEqual(
+                rows.map(\.id),
+                ["qwen35-4b-optimized-speed", "qwen35-4b-optimized-speed-v2-fp16", "qwen35-4b-optimized-quality"],
+                generation
+            )
+            XCTAssertEqual(rows.map(\.verdict), [.recommended, .tightFit, .recommended], generation)
             XCTAssertTrue(rows.allSatisfy(\.isUsable), generation)
             XCTAssertEqual(rows.filter(\.isCatalogRecommendation).map(\.id), ["qwen35-4b-optimized-speed"], generation)
 
@@ -106,10 +110,10 @@ final class V3OnboardingAndDrafterCopyTests: XCTestCase {
         }
     }
 
-    /// 4B V2 6-bit BF16 needs 5.46 GiB measured (8.19 GiB comfortable): on an
-    /// 8 GB M5 old 4-bit stays #1 Recommended with V2 right below as an honest
-    /// tight fit; from 12 GB modern V2 leads as Recommended, while M1/M2 never
-    /// get BF16 V2.
+    /// 4B V2 6-bit (BF16 on modern, FP16 sibling on M1/M2) needs 5.46 GiB measured
+    /// (8.19 GiB comfortable): on an 8 GB Mac old 4-bit stays #1 Recommended with
+    /// V2 / V2 FP16 right below as an honest tight fit; from 12 GB V2 / V2 FP16
+    /// leads as Recommended.
     func testFourBV2OnboardingRankingAndTightFitOnModernMacs() throws {
         let library = emptyLibrary()
 
@@ -134,6 +138,31 @@ final class V3OnboardingAndDrafterCopyTests: XCTestCase {
         XCTAssertEqual(row.choice, .curatedQwen35FourBSpeedV2)
         XCTAssertEqual(row.title, catalog.displayName)
         XCTAssertEqual(row.detailLocalizationKey, catalog.detail)
+
+        // M1/M2 at 12 GiB: V2 FP16 leads as Recommended with its FP16 title and detail.
+        for generation in ["m1", "m2"] {
+            let legacyRows12 = ModelPickStep.makePreparedRows(for: mac(generation, gib: 12), library: library)
+            XCTAssertEqual(
+                legacyRows12.map(\.id),
+                ["qwen35-4b-optimized-speed-v2-fp16", "qwen35-4b-optimized-speed", "qwen35-4b-optimized-quality"],
+                generation
+            )
+            XCTAssertEqual(legacyRows12.map(\.verdict), [.recommended, .recommended, .recommended], generation)
+            XCTAssertEqual(
+                legacyRows12.filter(\.isCatalogRecommendation).map(\.id),
+                ["qwen35-4b-optimized-speed-v2-fp16"],
+                generation
+            )
+            var state = OnboardingFeatureState(step: .modelPick, hardware: mac(generation, gib: 12))
+            state.select(try XCTUnwrap(legacyRows12.first).choice)
+            XCTAssertEqual(state.resolvedModel?.id, "qwen35-4b-optimized-speed-v2-fp16", generation)
+            XCTAssertTrue(state.canAdvance, generation)
+        }
+        let fp16Row = try XCTUnwrap(RecommendedModelRow.row(for: "qwen35-4b-optimized-speed-v2-fp16"))
+        let fp16Catalog = try XCTUnwrap(MTPLXModelOption.officialCatalog.first { $0.id == "qwen35-4b-optimized-speed-v2-fp16" })
+        XCTAssertEqual(fp16Row.choice, .curatedQwen35FourBSpeedV2)
+        XCTAssertEqual(fp16Row.title, fp16Catalog.displayName)
+        XCTAssertEqual(fp16Row.detailLocalizationKey, fp16Catalog.detail)
     }
 
     /// The badge is drawn from the hardware the cards were prepared for. The

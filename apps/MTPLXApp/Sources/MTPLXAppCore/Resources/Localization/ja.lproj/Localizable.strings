@@ -156,6 +156,7 @@
 "500 GB" = "500 GB";
 "6-bit quantization. Strong small-Mac speed pick." = "6ビット量子化。小容量のMacで速度を重視するなら有力な選択肢です。";
 "Full BF16 vision and calibrated multi-token prediction." = "完全なBF16ビジョンと校正済みマルチトークン予測を備えています。";
+"Full FP16 vision and calibrated multi-token prediction. FP16 build for M1 and M2 Macs." = "完全なFP16ビジョンと校正済みマルチトークン予測を備えています。M1およびM2 Mac向けのFP16ビルド。";
 "6-bit quantization. Stronger balance of speed and quality." = "6ビット量子化。速度と品質のバランスに優れています。";
 "8-bit dynamic quant. Good coding speeds, closest to the original weights." = "8ビット動的量子化。良好なコーディング速度で、元の重みに最も近い品質。";
 "8-bit dynamic quant. Good coding speeds, closest to the original weights. FP16 build for M1 and M2 Macs." = "8ビット動的量子化。良好なコーディング速度で、元の重みに最も近い品質。M1およびM2 Mac向けのFP16ビルド。";

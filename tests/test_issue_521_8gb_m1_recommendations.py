@@ -35,11 +35,16 @@ def test_issue_521_8gb_m1_recommends_qwen35_4b_across_catalog_cli_and_onboarding
     assert tier == model_catalog.LEGACY_TIER
 
     raw_ids = model_catalog.recommended_catalog_ids(memory_gib=8, chip_tier=tier)
-    assert raw_ids == ["qwen35-4b-optimized-speed", "qwen35-4b-optimized-quality"]
+    assert raw_ids == [
+        "qwen35-4b-optimized-speed",
+        "qwen35-4b-optimized-speed-v2-fp16",
+        "qwen35-4b-optimized-quality",
+    ]
 
     visible = model_catalog.recommended_models(memory_gib=8, chip_tier=tier)
     assert [m.id for m in visible] == [
         "qwen35-4b-optimized-speed",
+        "qwen35-4b-optimized-speed-v2-fp16",
         "qwen35-4b-optimized-quality",
     ]
     default_entry = model_catalog.default_catalog_model(memory_gib=8, chip_tier=tier)
@@ -86,6 +91,7 @@ def test_issue_521_8gb_m1_recommends_qwen35_4b_across_catalog_cli_and_onboarding
     offered = [title.split("  ·")[0].replace("Qwen3.5", "Qwen 3.5") for _, title, _ in panels[:-2]]
     assert offered == [
         "Qwen 3.5 4B Optimized Speed",
+        "Qwen 3.5 4B Optimized Speed V2 FP16",
         "Qwen 3.5 4B Optimized Quality",
     ]
 
@@ -101,8 +107,16 @@ def test_issue_521_8gb_m1_fixture_and_app_catalog_contract():
     row = next(
         r for r in matrix if r["ram_gib"] == 8 and r["tier"] == "legacy"
     )
-    assert row["raw"] == ["qwen35-4b-optimized-speed", "qwen35-4b-optimized-quality"]
-    assert row["visible"] == ["qwen35-4b-optimized-speed", "qwen35-4b-optimized-quality"]
+    assert row["raw"] == [
+        "qwen35-4b-optimized-speed",
+        "qwen35-4b-optimized-speed-v2-fp16",
+        "qwen35-4b-optimized-quality",
+    ]
+    assert row["visible"] == [
+        "qwen35-4b-optimized-speed",
+        "qwen35-4b-optimized-speed-v2-fp16",
+        "qwen35-4b-optimized-quality",
+    ]
     assert row["default"] == "qwen35-4b-optimized-speed"
 
     swift_path = (

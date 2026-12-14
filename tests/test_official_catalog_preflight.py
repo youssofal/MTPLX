@@ -597,6 +597,16 @@ def _build_all_catalog_fixtures() -> dict[str, _CatalogFixtureSpec]:
             mtp_keys=qwen_prequant,
             public_model_id="Qwen3.5-4B-MTPLX-Optimized-Speed-V2",
         ),
+        "qwen35-4b-optimized-speed-v2-fp16": _standard_spec(
+            config={
+                **_qwen3_next_config(vision=True, vision_depth=24),
+                "quantization": {"bits": 6, "group_size": 64},
+            },
+            arch_id="qwen3-next-mtp",
+            mtp_keys=qwen_prequant,
+            public_model_id="Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16",
+            vision_dtype="F16",
+        ),
         "qwen35-4b-optimized-speed": _standard_spec(
             config=_qwen3_next_config(vision=True, vision_depth=24),
             arch_id="qwen3-next-mtp",
@@ -1039,6 +1049,7 @@ def _materialize_local_pack(
     "pack_id",
     [
         "qwen35-4b-optimized-speed-v2",
+        "qwen35-4b-optimized-speed-v2-fp16",
         "qwen38-27b-optimized-speed",
         "qwen4-35b-a3b-optimized-speed",
         "qwen4-35b-a3b-optimized-speed-fp16",
@@ -1627,6 +1638,7 @@ def test_law1_vision_enforced_strictly_by_default_with_no_debt_exceptions(
 
     pinned_vision = {
         "qwen35-4b-optimized-speed-v2": (297, frozenset({"BF16"})),
+        "qwen35-4b-optimized-speed-v2-fp16": (297, frozenset({"F16"})),
         "qwen35-4b-optimized-speed": (297, frozenset({"BF16"})),
         "qwen35-4b-optimized-quality": (297, frozenset({"BF16"})),
         "qwen35-9b-optimized-speed-fp16": (333, frozenset({"F16"})),

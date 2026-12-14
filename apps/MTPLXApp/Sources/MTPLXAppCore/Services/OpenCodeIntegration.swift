@@ -599,6 +599,8 @@ public struct OpenCodeIntegration: Sendable {
             switch option.id {
             case "qwen35-4b-optimized-speed-v2":
                 return "qwen3.5-4b-mtplx-optimized-speed-v2"
+            case "qwen35-4b-optimized-speed-v2-fp16":
+                return "qwen3.5-4b-mtplx-optimized-speed-v2-fp16"
             case "qwen35-4b-optimized-speed":
                 return "qwen3.5-4b-mtplx-optimized-speed"
             case "qwen35-4b-optimized-quality":

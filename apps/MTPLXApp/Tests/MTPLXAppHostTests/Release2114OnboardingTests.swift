@@ -16,16 +16,21 @@ final class Release2114OnboardingTests: XCTestCase {
                     state.select(row.choice)
                     XCTAssertEqual(state.resolvedModel?.id, id)
                 }
-                if generation == "m5" && ram == 8 {
-                    XCTAssertEqual(rows.first?.choice, .curatedQwen35FourBit)
+                if ram == 8 {
+                    XCTAssertEqual(rows.first?.choice, .curatedQwen35FourBit, generation)
                 }
             }
-            if generation == "m5" {
-                let hardware12 = DetectedHardware(chipName: "Apple \(generation)", appleSiliconGeneration: generation, unifiedMemoryBytes: Int64(12) * 1_073_741_824)
-                let ids12 = MTPLXModelOption.recommendedCatalogIDs(for: hardware12)
-                let rows12 = RecommendedModelRow.rows(for: ids12)
-                XCTAssertEqual(rows12.first?.choice, .curatedQwen35FourBSpeedV2)
-            }
+            let hardware12 = DetectedHardware(chipName: "Apple \(generation)", appleSiliconGeneration: generation, unifiedMemoryBytes: Int64(12) * 1_073_741_824)
+            let ids12 = MTPLXModelOption.recommendedCatalogIDs(for: hardware12)
+            let rows12 = RecommendedModelRow.rows(for: ids12)
+            XCTAssertEqual(rows12.first?.choice, .curatedQwen35FourBSpeedV2, generation)
+            var state12 = OnboardingFeatureState(hardware: hardware12)
+            state12.select(.curatedQwen35FourBSpeedV2)
+            XCTAssertEqual(
+                state12.resolvedModel?.id,
+                generation == "m2" ? "qwen35-4b-optimized-speed-v2-fp16" : "qwen35-4b-optimized-speed-v2",
+                generation
+            )
         }
     }
 }

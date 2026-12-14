@@ -146,6 +146,30 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         expected_vision_dtypes=_VISION_BF16,
     ),
     CatalogModel(
+        id="qwen35-4b-optimized-speed-v2-fp16",
+        display_name="Qwen 3.5 4B Optimized Speed V2 FP16",
+        detail=(
+            "Full FP16 vision and calibrated multi-token prediction. "
+            "FP16 build for M1 and M2 Macs."
+        ),
+        hf_model_id="Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16",
+        # Placeholder matching BF16 V2 until exact HF FP16 upload bytes are synced.
+        size_bytes=4_521_313_534,
+        peak_memory_gib=_FOUR_B_V2_PEAK_GIB,
+        recommended_tiers=frozenset({LEGACY_TIER}),
+        aliases=(
+            "Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16",
+            "qwen3.5-4b-mtplx-optimized-speed-v2-fp16",
+            "mtplx-qwen35-4b-optimized-speed-v2-fp16",
+            "mtplx-qwen35-4b-speed-v2-fp16",
+            "Qwen3.5 4B Optimized Speed V2 FP16",
+            "Qwen 3.5 4B Speed V2 FP16",
+        ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN35_4B_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_F16,
+    ),
+    CatalogModel(
         id="qwen35-4b-optimized-speed",
         display_name="Qwen 3.5 4B Optimized Speed",
         detail="4-bit quantization. Fastest fit for smaller Macs.",
@@ -1035,11 +1059,19 @@ def _qwen35_4b_speed_v2_identity_problem(path: Path, pack: CatalogModel) -> str 
     return None
 
 
+_QWEN35_4B_SPEED_V2_IDS = frozenset(
+    {
+        "qwen35-4b-optimized-speed-v2",
+        "qwen35-4b-optimized-speed-v2-fp16",
+    }
+)
+
+
 def pack_identity_problem(path: str | Path, pack: CatalogModel) -> str | None:
     """Why the folder at ``path`` is not ``pack`` although it carries its name;
     None when it is, or when the catalog pins no identity for ``pack``."""
 
-    if pack.id == "qwen35-4b-optimized-speed-v2":
+    if pack.id in _QWEN35_4B_SPEED_V2_IDS:
         return _qwen35_4b_speed_v2_identity_problem(Path(path), pack)
     expected = PACK_IDENTITIES.get(pack.id)
     if expected is None:
@@ -1284,11 +1316,15 @@ def recommended_catalog_ids(
         trio4_35b = [f"{model_id}-fp16" for model_id in trio4_35b]
     qwen4_opt_s, qwen4_bare, qwen4_opt_q = trio4_35b
 
-    # Keep the smaller pack first on tight Macs. V2 has no FP16 sibling.
+    # Keep the smaller pack first on tight Macs (< 8.19 GiB comfortable floor).
+    tiny_v2 = (
+        "qwen35-4b-optimized-speed-v2-fp16"
+        if chip_tier == LEGACY_TIER
+        else "qwen35-4b-optimized-speed-v2"
+    )
     tiny_ids = ["qwen35-4b-optimized-speed", "qwen35-4b-optimized-quality"]
-    if chip_tier != LEGACY_TIER:
-        tight = memory_gib is not None and 0 < memory_gib < _FOUR_B_V2_PEAK_GIB * MEMORY_SAFETY_FACTOR
-        tiny_ids.insert(1 if tight else 0, "qwen35-4b-optimized-speed-v2")
+    tight = memory_gib is not None and 0 < memory_gib < _FOUR_B_V2_PEAK_GIB * MEMORY_SAFETY_FACTOR
+    tiny_ids.insert(1 if tight else 0, tiny_v2)
 
     if memory_gib is None or memory_gib <= 0:
         if chip_tier == LEGACY_TIER:

@@ -61,6 +61,7 @@ BLESSED = {
     "Youssofal/Qwen3.5-9B-MTPLX-Optimized-Speed": "1.0.0",
     "Youssofal/Qwen3.5-9B-MTPLX-Optimized-Speed-FP16": "1.0.0",
     "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2": "3.0.1",
+    "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16": "3.0.1",
     "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed": "1.0.0",
     "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Quality": "1.0.0",
     # Gemma's target image encoder requires the 3.0 image loader.

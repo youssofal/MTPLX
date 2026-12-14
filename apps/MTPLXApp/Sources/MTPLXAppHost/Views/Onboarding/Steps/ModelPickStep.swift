@@ -266,7 +266,11 @@ struct ModelPickStep: View {
 
     private nonisolated static func model(for row: RecommendedModelRow, hardware: DetectedHardware?) -> MTPLXModelOption? {
         let id: String
-        if row.choice == .curatedQwen35NineBSpeed {
+        if row.choice == .curatedQwen35FourBSpeedV2 {
+            id = hardware?.tier == .legacyApple
+                ? "qwen35-4b-optimized-speed-v2-fp16"
+                : "qwen35-4b-optimized-speed-v2"
+        } else if row.choice == .curatedQwen35NineBSpeed {
             id = hardware?.tier == .legacyApple
                 ? "qwen35-9b-optimized-speed-fp16"
                 : row.modelID
@@ -893,6 +897,8 @@ struct RecommendedModelRow: Identifiable, Sendable {
         switch catalogID {
         case "qwen35-4b-optimized-speed-v2":
             return .qwen4BSpeedV2
+        case "qwen35-4b-optimized-speed-v2-fp16":
+            return .qwen4BSpeedV2FP16
         case "qwen35-4b-optimized-speed":
             return .qwen4BSpeed
         case "qwen35-4b-optimized-quality":
@@ -950,6 +956,14 @@ struct RecommendedModelRow: Identifiable, Sendable {
         logo: .qwen,
         title: "Qwen 3.5 4B Optimized Speed V2",
         detailLocalizationKey: "Full BF16 vision and calibrated multi-token prediction."
+    )
+
+    static let qwen4BSpeedV2FP16 = RecommendedModelRow(
+        choice: .curatedQwen35FourBSpeedV2,
+        modelID: "qwen35-4b-optimized-speed-v2-fp16",
+        logo: .qwen,
+        title: "Qwen 3.5 4B Optimized Speed V2 FP16",
+        detailLocalizationKey: "Full FP16 vision and calibrated multi-token prediction. FP16 build for M1 and M2 Macs."
     )
 
     static let qwen4BSpeed = RecommendedModelRow(

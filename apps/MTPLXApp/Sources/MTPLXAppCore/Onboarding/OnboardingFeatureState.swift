@@ -203,7 +203,9 @@ public struct OnboardingFeatureState: Equatable, Sendable {
         case .none:
             return nil
         case .curatedQwen35FourBSpeedV2:
-            return catalog.first { $0.id == "qwen35-4b-optimized-speed-v2" }
+            let useFP16 = hardware?.tier == .legacyApple
+            let id = useFP16 ? "qwen35-4b-optimized-speed-v2-fp16" : "qwen35-4b-optimized-speed-v2"
+            return catalog.first { $0.id == id }
         case .curatedQwen35FourBit:
             return catalog.first { $0.id == "qwen35-4b-optimized-speed" }
         case .curatedQwen35FourBQuality:

@@ -2968,6 +2968,10 @@ def test_official_catalog_ids_aliases_and_served_public_ids_resolve():
         "mtplx-qwen35-4b-speed-v2": "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2",
         "Qwen3.5-4B-MTPLX-Optimized-Speed-V2": "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2",
         "qwen3.5-4b-mtplx-optimized-speed-v2": "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2",
+        "mtplx-qwen35-4b-optimized-speed-v2-fp16": "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16",
+        "mtplx-qwen35-4b-speed-v2-fp16": "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16",
+        "Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16": "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16",
+        "qwen3.5-4b-mtplx-optimized-speed-v2-fp16": "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16",
         "mtplx-qwen35-4b-optimized-speed": "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed",
         "mtplx-qwen35-4b-optimized-quality": "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Quality",
         "mtplx-qwen35-4b-speed": "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed",
@@ -2993,6 +2997,8 @@ def test_official_catalog_ids_aliases_and_served_public_ids_resolve():
     assert _hf_repo_id_from_ref("alice/Qwen3.8-27B-MTPLX-Optimized-Speed") == "alice/Qwen3.8-27B-MTPLX-Optimized-Speed"
     assert _hf_repo_id_from_ref("alice/Qwen3.5-4B-MTPLX-Optimized-Speed-V2") == "alice/Qwen3.5-4B-MTPLX-Optimized-Speed-V2"
     assert _hf_repo_id_from_ref("Qwen3.5-4B-MTPLX-Optimized-Speed-V2-6bit") is None
+    assert _hf_repo_id_from_ref("alice/Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16") == "alice/Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16"
+    assert _hf_repo_id_from_ref("Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16-6bit") is None
     assert _hf_repo_id_from_ref("Inkling-2-Mini-MTPLX-Bare-Speed-V2") is None
 
 

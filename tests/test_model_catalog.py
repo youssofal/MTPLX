@@ -45,10 +45,10 @@ def _no_installed_qwen38(monkeypatch):
     monkeypatch.setattr(default_models_module, "_QWEN38_OPTIMIZED_SPEED_FP16_LOCAL_CANDIDATES", ())
 
 
-def test_catalog_has_thirty_nine_unique_entries():
+def test_catalog_has_forty_unique_entries():
     ids = [model.id for model in OFFICIAL_CATALOG]
-    assert len(ids) == len(set(ids)) == 39
-    assert len({model.hf_model_id for model in OFFICIAL_CATALOG}) == 39
+    assert len(ids) == len(set(ids)) == 40
+    assert len({model.hf_model_id for model in OFFICIAL_CATALOG}) == 40
 
 
 def test_inkling_trio_follows_each_tiers_first_pick_where_the_plan_admits_it():
@@ -169,8 +169,9 @@ def test_chip_tier_for_generation():
 
 
 def test_recommended_ids_mirror_app_ram_tiers():
-    # Low-RAM tiers keep 4-bit Speed #1 on 8 GiB modern (V2 is tight_fit at 5.46 GiB -> 8.19 GiB comfortable),
-    # promote V2 to #1 on 12 GiB modern, and keep the legacy 4B pair on M1/M2.
+    # Low-RAM tiers keep 4-bit Speed #1 on 8 GiB (V2/V2-FP16 is tight_fit at
+    # 5.46 GiB -> 8.19 GiB comfortable) and promote V2 (modern) / V2-FP16 (legacy)
+    # to #1 on 12 GiB.
     assert recommended_catalog_ids(memory_gib=8, chip_tier=MODERN_TIER) == [
         "qwen35-4b-optimized-speed",
         "qwen35-4b-optimized-speed-v2",
@@ -182,6 +183,12 @@ def test_recommended_ids_mirror_app_ram_tiers():
         "qwen35-4b-optimized-quality",
     ]
     assert recommended_catalog_ids(memory_gib=8, chip_tier=LEGACY_TIER) == [
+        "qwen35-4b-optimized-speed",
+        "qwen35-4b-optimized-speed-v2-fp16",
+        "qwen35-4b-optimized-quality",
+    ]
+    assert recommended_catalog_ids(memory_gib=12, chip_tier=LEGACY_TIER) == [
+        "qwen35-4b-optimized-speed-v2-fp16",
         "qwen35-4b-optimized-speed",
         "qwen35-4b-optimized-quality",
     ]
@@ -263,6 +270,7 @@ def test_recommended_ids_mirror_app_ram_tiers():
         "qwen36-35b-a3b-optimized-balance-fp16",
         "gemma4-optimized-speed",
         "qwen35-9b-optimized-speed-fp16",
+        "qwen35-4b-optimized-speed-v2-fp16",
         "qwen35-4b-optimized-speed",
         "qwen35-4b-optimized-quality",
     ]
@@ -286,6 +294,7 @@ def test_recommended_ids_mirror_app_ram_tiers():
         "gemma4-optimized-speed",
         "qwen36-35b-a3b-optimized-speed-fp16",
         "optimized-quality-fp16",
+        "qwen35-4b-optimized-speed-v2-fp16",
         "qwen35-4b-optimized-speed",
         "qwen35-4b-optimized-quality",
     ]
@@ -306,7 +315,7 @@ def test_recommended_ids_mirror_app_ram_tiers():
 
 
 def test_recommended_models_filter_by_peak_memory():
-    # An 8 GiB Mac cannot hold the 9B (10 GiB peak): modern chips keep 4-bit #1 with V2 right below (tight_fit); legacy M1/M2 keep the V1/Quality pair.
+    # An 8 GiB Mac cannot hold the 9B (10 GiB peak): both tiers keep 4-bit #1 with V2 / V2-FP16 right below (tight_fit), and promote V2 / V2-FP16 at 12 GiB.
     assert [model.id for model in recommended_models(memory_gib=8, chip_tier=MODERN_TIER)] == [
         "qwen35-4b-optimized-speed",
         "qwen35-4b-optimized-speed-v2",
@@ -318,6 +327,12 @@ def test_recommended_models_filter_by_peak_memory():
         "qwen35-4b-optimized-quality",
     ]
     assert [model.id for model in recommended_models(memory_gib=8, chip_tier=LEGACY_TIER)] == [
+        "qwen35-4b-optimized-speed",
+        "qwen35-4b-optimized-speed-v2-fp16",
+        "qwen35-4b-optimized-quality",
+    ]
+    assert [model.id for model in recommended_models(memory_gib=12, chip_tier=LEGACY_TIER)] == [
+        "qwen35-4b-optimized-speed-v2-fp16",
         "qwen35-4b-optimized-speed",
         "qwen35-4b-optimized-quality",
     ]

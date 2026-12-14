@@ -4145,10 +4145,12 @@ final class MTPLXAppCoreTests: XCTestCase {
         // 4B). All official 4B entries must carry the modern tier marker or an
         // installed copy is invisible on big-RAM Macs (2026-07-19 bug).
         let speedV2 = try XCTUnwrap(MTPLXModelOption.option(matching: "qwen35-4b-optimized-speed-v2"))
+        let speedV2FP16 = try XCTUnwrap(MTPLXModelOption.option(matching: "qwen35-4b-optimized-speed-v2-fp16"))
         let speed = try XCTUnwrap(MTPLXModelOption.option(matching: "qwen35-4b-optimized-speed"))
         let quality = try XCTUnwrap(MTPLXModelOption.option(matching: "qwen35-4b-optimized-quality"))
 
         XCTAssertEqual(speedV2.recommendedFor, [.modernApple])
+        XCTAssertEqual(speedV2FP16.recommendedFor, [.legacyApple])
         XCTAssertEqual(speed.recommendedFor, [.modernApple])
         XCTAssertEqual(quality.recommendedFor, [.modernApple])
         // Unknown hardware lists the big models first and the 4B trio last.
@@ -4170,10 +4172,11 @@ final class MTPLXAppCoreTests: XCTestCase {
             includeInstalledOverrides: false
         ).map(\.id)
 
-        // The 9B FP16 leads; the 4B pair follows as built (no FP16 4B exists),
-        // so the small M1 and M2 Macs share the fast-small pick (MTPLX 3).
+        // The 9B FP16 leads; 4B V2 FP16 leads the 4B tail ahead of the original
+        // 4B pair on M1 and M2 Macs.
         XCTAssertEqual(ids, [
             "qwen35-9b-optimized-speed-fp16",
+            "qwen35-4b-optimized-speed-v2-fp16",
             "qwen35-4b-optimized-speed",
             "qwen35-4b-optimized-quality",
         ])
@@ -4214,6 +4217,7 @@ final class MTPLXAppCoreTests: XCTestCase {
             "qwen36-35b-a3b-optimized-balance-fp16",
             "gemma4-optimized-speed",
             "qwen35-9b-optimized-speed-fp16",
+            "qwen35-4b-optimized-speed-v2-fp16",
             "qwen35-4b-optimized-speed",
             "qwen35-4b-optimized-quality",
         ])

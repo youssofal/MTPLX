@@ -9,6 +9,10 @@ final class Qwen35FourBV2CatalogTests: XCTestCase {
     private let v2Repo = "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2"
     private let v2ServedID = "qwen3.5-4b-mtplx-optimized-speed-v2"
     private let v2Detail = "Full BF16 vision and calibrated multi-token prediction."
+    private let v2FP16ID = "qwen35-4b-optimized-speed-v2-fp16"
+    private let v2FP16Repo = "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16"
+    private let v2FP16ServedID = "qwen3.5-4b-mtplx-optimized-speed-v2-fp16"
+    private let v2FP16Detail = "Full FP16 vision and calibrated multi-token prediction. FP16 build for M1 and M2 Macs."
     private let old4BitID = "qwen35-4b-optimized-speed"
     private let old4BitRepo = "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed"
     private let qualityID = "qwen35-4b-optimized-quality"
@@ -168,6 +172,41 @@ final class Qwen35FourBV2CatalogTests: XCTestCase {
                 XCTAssertNotEqual(translated, v2Detail, language.code)
             }
         }
+
+        L10n.activate(.english)
+        let fp16 = try XCTUnwrap(MTPLXModelOption.officialCatalog.first { $0.id == v2FP16ID })
+        XCTAssertEqual(fp16.displayName, "Qwen 3.5 4B Optimized Speed V2 FP16")
+        XCTAssertEqual(fp16.shortName, "Qwen 3.5 4B Optimized Speed V2 FP16")
+        XCTAssertEqual(fp16.detail, v2FP16Detail)
+        XCTAssertFalse(fp16.detail.lowercased().contains("recommended"))
+        XCTAssertFalse(fp16.detail.lowercased().contains("bit"))
+        XCTAssertFalse(fp16.detail.contains("\u{2014}"))
+        XCTAssertEqual(fp16.hfModelID, v2FP16Repo)
+        XCTAssertFalse(fp16.hfModelID.lowercased().contains("6bit"))
+        XCTAssertTrue(fp16.aliases.allSatisfy { !$0.lowercased().contains("bit") })
+        XCTAssertTrue(fp16.localCandidates.allSatisfy { !$0.lowercased().contains("6bit") })
+        XCTAssertEqual(fp16.sizeBytes, 4_521_313_534)
+        XCTAssertEqual(fp16.peakMemoryGiB, 5.46, accuracy: 0.001)
+        XCTAssertNil(fp16.ssdResidentMemoryGiB)
+        XCTAssertEqual(fp16.effectiveResidentMemoryGiB, 5.46, accuracy: 0.001)
+        XCTAssertEqual(fp16.recommendedFor, [.legacyApple])
+        XCTAssertFalse(fp16.arOnly)
+        XCTAssertEqual(fp16.modelFamily, "qwen3_5")
+        XCTAssertEqual(fp16.checkpointArchitecture, "qwen3_5")
+        XCTAssertTrue(fp16.localCandidates.contains("~/.mtplx/models/Youssofal--Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16"))
+        XCTAssertEqual(
+            ModelPickerFamilyGroup.group(displayName: fp16.displayName, reference: fp16.hfModelID),
+            .qwen35
+        )
+        for language in AppLanguage.allCases {
+            L10n.activate(language)
+            let translated = fp16.localizedDetail
+            XCTAssertFalse(translated.isEmpty, language.code)
+            XCTAssertFalse(translated.contains("\u{2014}"), language.code)
+            if language != .english {
+                XCTAssertNotEqual(translated, v2FP16Detail, language.code)
+            }
+        }
     }
 
     func testCompleteInstallVisionAndHFHubSnapshotDiscovery() throws {
@@ -222,6 +261,33 @@ final class Qwen35FourBV2CatalogTests: XCTestCase {
         )
         XCTAssertEqual(MTPLXModelOption.option(matching: snapshot.path)?.id, v2ID)
         XCTAssertTrue(MTPLXModelOption.representsOfficialCatalogPack(snapshot.path))
+
+        // FP16 sibling complete install + HF Hub cache discovery.
+        let officialFP16Folder = root.appendingPathComponent("Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16", isDirectory: true)
+        try writeComplete4BPack(at: officialFP16Folder, publicModelID: "Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16")
+        XCTAssertTrue(MTPLXModelOption.hasCompleteInstall(at: officialFP16Folder.path, expectedRepoID: v2FP16Repo))
+        XCTAssertTrue(MTPLXModelOption.supportsVision(model: officialFP16Folder.path))
+        XCTAssertTrue(MTPLXModelOption.representsOfficialCatalogPack(officialFP16Folder.path))
+        XCTAssertEqual(MTPLXModelOption.option(matching: officialFP16Folder.path)?.id, v2FP16ID)
+
+        let fp16RepoDir = hfHub.appendingPathComponent("models--Youssofal--Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16", isDirectory: true)
+        let fp16Snapshot = fp16RepoDir.appendingPathComponent("snapshots/48215137bf62ae8fb968f2558d83b98f81c9f65f", isDirectory: true)
+        try writeComplete4BPack(at: fp16Snapshot, publicModelID: "Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16")
+        let fp16RefsDir = fp16RepoDir.appendingPathComponent("refs", isDirectory: true)
+        try FileManager.default.createDirectory(at: fp16RefsDir, withIntermediateDirectories: true)
+        try "48215137bf62ae8fb968f2558d83b98f81c9f65f".write(
+            to: fp16RefsDir.appendingPathComponent("main"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let fp16Option = try XCTUnwrap(MTPLXModelOption.option(matching: v2FP16ID))
+        let fp16InstalledPath = try XCTUnwrap(fp16Option.installedLocalPath(in: library))
+        XCTAssertEqual(
+            URL(fileURLWithPath: fp16InstalledPath).resolvingSymlinksInPath().path,
+            fp16Snapshot.resolvingSymlinksInPath().path
+        )
+        XCTAssertEqual(MTPLXModelOption.option(matching: fp16Snapshot.path)?.id, v2FP16ID)
+        XCTAssertTrue(MTPLXModelOption.representsOfficialCatalogPack(fp16Snapshot.path))
     }
 
     func testFiveBitExperimentAtCollidingBasenameExcludedByConfigAndRecipe() throws {
@@ -308,6 +374,40 @@ final class Qwen35FourBV2CatalogTests: XCTestCase {
         XCTAssertFalse(MTPLXModelOption.modelsMatch(officialPull.path, fiveBitDir.path))
         XCTAssertFalse(MTPLXModelOption.modelsMatch(v2Repo, old4BitRepo))
         XCTAssertFalse(MTPLXModelOption.modelsMatch(v2Repo, speed27V2Repo))
+        XCTAssertFalse(MTPLXModelOption.modelsMatch(v2Repo, v2FP16Repo))
+
+        // FP16 sibling also rejects colliding 5-bit local folders while accepting 6-bit official pulls.
+        let v2FP16Option = try XCTUnwrap(MTPLXModelOption.option(matching: v2FP16ID))
+        let fiveBitFP16Dir = expRoot.appendingPathComponent("Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16", isDirectory: true)
+        try writeComplete4BPack(
+            at: fiveBitFP16Dir,
+            publicModelID: "Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16",
+            configBits: 5,
+            runtimeBodyBits: 5
+        )
+        XCTAssertNotNil(v2FP16Option.packIdentityProblem(at: fiveBitFP16Dir.path))
+        XCTAssertFalse(v2FP16Option.matches(fiveBitFP16Dir.path))
+        XCTAssertNil(MTPLXModelOption.option(matching: fiveBitFP16Dir.path))
+        XCTAssertFalse(MTPLXModelOption.representsOfficialCatalogPack(fiveBitFP16Dir.path))
+        XCTAssertFalse(MTPLXModelOption.hasCompleteInstall(at: fiveBitFP16Dir.path, expectedRepoID: v2FP16Repo))
+        XCTAssertFalse(MTPLXModelOption.modelsMatch(v2FP16Repo, fiveBitFP16Dir.path))
+        XCTAssertFalse(MTPLXModelOption.modelsMatch(v2FP16Repo, fiveBitDir.path))
+
+        let officialFP16Pull = primary.appendingPathComponent("Youssofal--Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16", isDirectory: true)
+        try writeComplete4BPack(
+            at: officialFP16Pull,
+            publicModelID: "Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16",
+            configBits: 6,
+            runtimeBodyBits: 6
+        )
+        XCTAssertNil(v2FP16Option.packIdentityProblem(at: officialFP16Pull.path))
+        XCTAssertEqual(MTPLXModelOption.option(matching: officialFP16Pull.path)?.id, v2FP16ID)
+        XCTAssertEqual(
+            v2FP16Option.installedLocalPath(in: library).map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path },
+            officialFP16Pull.resolvingSymlinksInPath().path
+        )
+        XCTAssertTrue(MTPLXModelOption.modelsMatch(v2FP16Repo, officialFP16Pull.path))
+        XCTAssertFalse(MTPLXModelOption.modelsMatch(officialFP16Pull.path, officialPull.path))
     }
 
     func testClientModelIDsRoute4BV2Old4Bit27BV2AndFiveBitWithoutCollapse() throws {
@@ -341,6 +441,25 @@ final class Qwen35FourBV2CatalogTests: XCTestCase {
             XCTAssertEqual(OpenCodeIntegration.samplerTopK(forModelID: v2ServedID), 20)
         }
 
+        for ref in [
+            v2FP16ID,
+            v2FP16Repo,
+            v2FP16ServedID,
+            "Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16",
+            "mtplx-qwen35-4b-optimized-speed-v2-fp16",
+            "mtplx-qwen35-4b-speed-v2-fp16",
+            "Qwen 3.5 4B Optimized Speed V2 FP16",
+            "Qwen3.5 4B Optimized Speed V2 FP16",
+            "~/.mtplx/models/Youssofal--Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16",
+        ] {
+            XCTAssertEqual(OpenCodeIntegration.modelID(for: ref), v2FP16ServedID, ref)
+            XCTAssertEqual(PiIntegration.modelID(for: ref), v2FP16ServedID, ref)
+            XCTAssertTrue(HermesIntegration.launchCommand(for: ref).contains(v2FP16ServedID), ref)
+            XCTAssertEqual(OpenCodeIntegration.reasoningEffortLevels(forModelID: v2FP16ServedID), [])
+            XCTAssertEqual(OpenCodeIntegration.samplerTemperature(forModelID: v2FP16ServedID), 0.6)
+            XCTAssertEqual(OpenCodeIntegration.samplerTopK(forModelID: v2FP16ServedID), 20)
+        }
+
         // Old 4-bit and 8-bit Quality remain distinct.
         for ref in [old4BitID, old4BitRepo, "mtplx-qwen35-4b-speed", "/models/Qwen3.5-4B-MTPLX-Optimized-Speed"] {
             XCTAssertEqual(OpenCodeIntegration.modelID(for: ref), "qwen3.5-4b-mtplx-optimized-speed", ref)
@@ -366,11 +485,16 @@ final class Qwen35FourBV2CatalogTests: XCTestCase {
             "Qwen3.5-4B-Custom-Optimized-Speed-V2",
             "alice/Qwen3.5-4B-MTPLX-Optimized-Speed-V2",
             "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2-third-party",
+            "Qwen3.5-4B-Custom-Optimized-Speed-V2-FP16",
+            "alice/Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16",
+            "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16-third-party",
         ] {
             let resolved = OpenCodeIntegration.modelID(for: nonOfficial)
             XCTAssertNotEqual(resolved, "mtplx-qwen36-27b-optimized-speed-v2", nonOfficial)
+            XCTAssertNotEqual(resolved, "mtplx-qwen36-27b-optimized-speed-fp16", nonOfficial)
             XCTAssertNotEqual(resolved, "qwen3.5-4b-mtplx-optimized-speed", nonOfficial)
             XCTAssertNotEqual(resolved, v2ServedID, nonOfficial)
+            XCTAssertNotEqual(resolved, v2FP16ServedID, nonOfficial)
         }
     }
 
@@ -435,7 +559,13 @@ final class Qwen35FourBV2CatalogTests: XCTestCase {
             XCTAssertEqual(Array(visible.suffix(3)), [v2ID, old4BitID, qualityID], "\(gib)")
         }
 
-        // Legacy M1/M2: BF16 V2 is never recommended at any memory tier.
+        // Legacy M1/M2: never receive BF16 V2, while modern never receives FP16 V2.
+        let v2FP16 = try XCTUnwrap(MTPLXModelOption.option(matching: v2FP16ID))
+        XCTAssertEqual(evaluator.evaluate(model: v2FP16, chipTier: .legacyApple, ramGiB: 5.45, diskFreeGiB: 100), .insufficientMemory(needsGiB: 8.19))
+        XCTAssertEqual(evaluator.evaluate(model: v2FP16, chipTier: .legacyApple, ramGiB: 8.0, diskFreeGiB: 100), .tightFit)
+        XCTAssertEqual(evaluator.evaluate(model: v2FP16, chipTier: .legacyApple, ramGiB: 8.19, diskFreeGiB: 100), .recommended)
+        XCTAssertEqual(evaluator.evaluate(model: v2FP16, chipTier: .legacyApple, ramGiB: 12.0, diskFreeGiB: 100), .recommended)
+
         for generation in ["m1", "m2"] {
             for gib in [8.0, 12, 16, 24, 32, 64, 128] {
                 let hardware = mac(generation, gib: gib)
@@ -446,6 +576,41 @@ final class Qwen35FourBV2CatalogTests: XCTestCase {
                     "\(generation) \(gib)"
                 )
             }
+            // 8 GiB legacy: safe 4-bit stays #1 default with V2 FP16 right below as tight fit.
+            let legacy8 = MTPLXModelOption.hardwareAwareOfficialCatalog(
+                hardware: mac(generation, gib: 8),
+                includeInstalledOverrides: false
+            ).map(\.id)
+            XCTAssertEqual(legacy8, [old4BitID, v2FP16ID, qualityID], generation)
+            XCTAssertEqual(MTPLXAppConfiguration.defaultLocalModelPath(for: mac(generation, gib: 8)), old4BitRepo, generation)
+
+            // 12 GiB legacy: V2 FP16 fits comfortably and leads as #1 default.
+            let legacy12 = MTPLXModelOption.hardwareAwareOfficialCatalog(
+                hardware: mac(generation, gib: 12),
+                includeInstalledOverrides: false
+            ).map(\.id)
+            XCTAssertEqual(legacy12, [v2FP16ID, old4BitID, qualityID], generation)
+            XCTAssertEqual(MTPLXAppConfiguration.defaultLocalModelPath(for: mac(generation, gib: 12)), v2FP16Repo, generation)
+
+            // 4 GiB hypothetical legacy: V2 FP16 (5.46 GiB) filtered out; 4-bit stays.
+            let legacy4 = MTPLXModelOption.hardwareAwareOfficialCatalog(
+                hardware: mac(generation, gib: 4),
+                includeInstalledOverrides: false
+            ).map(\.id)
+            XCTAssertEqual(legacy4, [old4BitID], generation)
+
+            // 16..256 GiB legacy: V2 FP16 leads the 4B tail without displacing larger flagships.
+            for gib in [16.0, 24, 32, 36, 48, 64, 128, 256] {
+                let visible = MTPLXModelOption.hardwareAwareOfficialCatalog(
+                    hardware: mac(generation, gib: gib),
+                    includeInstalledOverrides: false
+                ).map(\.id)
+                XCTAssertEqual(Array(visible.suffix(3)), [v2FP16ID, old4BitID, qualityID], "\(generation) \(gib)")
+            }
+        }
+        for gib in [8.0, 12, 16, 24, 32, 64, 128] {
+            let modern = mac("m5", gib: gib)
+            XCTAssertFalse(MTPLXModelOption.recommendedCatalogIDs(for: modern).contains(v2FP16ID), "\(gib)")
         }
     }
 
@@ -463,7 +628,16 @@ final class Qwen35FourBV2CatalogTests: XCTestCase {
             XCTAssertTrue(state.canAdvance)
         }
 
-        // Downloader arguments target the published V2 repo cleanly.
+        // Legacy M1/M2 onboarding resolves .curatedQwen35FourBSpeedV2 to the FP16 sibling.
+        for generation in ["m1", "m2"] {
+            var legacyState = OnboardingFeatureState(step: .modelPick, hardware: mac(generation, gib: 12))
+            legacyState.select(.curatedQwen35FourBSpeedV2)
+            XCTAssertEqual(legacyState.resolvedModel?.id, v2FP16ID, generation)
+            XCTAssertEqual(legacyState.resolvedRepoID, v2FP16Repo, generation)
+            XCTAssertTrue(legacyState.canAdvance, generation)
+        }
+
+        // Downloader arguments target the published V2 and V2 FP16 repos cleanly.
         XCTAssertEqual(
             ModelDownloader.streamArguments(repo: v2Repo, update: false),
             ["pull", v2Repo, "--progress-json"]
@@ -471,6 +645,14 @@ final class Qwen35FourBV2CatalogTests: XCTestCase {
         XCTAssertEqual(
             ModelDownloader.streamArguments(repo: v2Repo, update: true),
             ["models", "--update", v2Repo, "--progress-json"]
+        )
+        XCTAssertEqual(
+            ModelDownloader.streamArguments(repo: v2FP16Repo, update: false),
+            ["pull", v2FP16Repo, "--progress-json"]
+        )
+        XCTAssertEqual(
+            ModelDownloader.streamArguments(repo: v2FP16Repo, update: true),
+            ["models", "--update", v2FP16Repo, "--progress-json"]
         )
 
         // Strict preflight (no --unsafe-force-unverified), MTP enabled, and user preferences preserved.
@@ -485,7 +667,7 @@ final class Qwen35FourBV2CatalogTests: XCTestCase {
             "MTPLX_APP_DISABLE_STANDARD_PATHS": "1",
         ])
 
-        for ref in [v2ID, v2Repo, v2ServedID] {
+        for ref in [v2ID, v2Repo, v2ServedID, v2FP16ID, v2FP16Repo, v2FP16ServedID] {
             let cmd = try builder.buildServeCommand(
                 configuration: MTPLXAppConfiguration(executablePath: fake.path, model: ref, profile: "auto"),
                 target: .chat

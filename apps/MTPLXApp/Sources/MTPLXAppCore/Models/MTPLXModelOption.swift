@@ -418,14 +418,19 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     }()
 
     static let qwen35FourBSpeedV2CatalogID = "qwen35-4b-optimized-speed-v2"
+    static let qwen35FourBSpeedV2FP16CatalogID = "qwen35-4b-optimized-speed-v2-fp16"
+    static let qwen35FourBSpeedV2CatalogIDs: Set<String> = [
+        qwen35FourBSpeedV2CatalogID,
+        qwen35FourBSpeedV2FP16CatalogID,
+    ]
     private static let qwen35FourBSpeedV2ExpectedBodyBits = 6
 
     var hasPinnedPackIdentity: Bool {
-        Self.packIdentities[id] != nil || id == Self.qwen35FourBSpeedV2CatalogID
+        Self.packIdentities[id] != nil || Self.qwen35FourBSpeedV2CatalogIDs.contains(id)
     }
 
     var packIdentityFileName: String {
-        id == Self.qwen35FourBSpeedV2CatalogID ? "config.json" : "mtplx-pack.json"
+        Self.qwen35FourBSpeedV2CatalogIDs.contains(id) ? "config.json" : "mtplx-pack.json"
     }
 
     private static func jsonInteger(_ value: Any?) -> Int? {
@@ -438,12 +443,17 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
 
     /// Quantization bit widths declared by a local folder's `config.json` and
     /// `mtplx_runtime.json` (`forge_provenance.forge_recipe.body_bits`). Used to
-    /// distinguish the official 6-bit 4B V2 pack from local experimental folders
-    /// (such as the 5-bit experiment) sharing the same basename.
+    /// distinguish the official 6-bit 4B V2 packs (BF16 and FP16) from local
+    /// experimental folders (such as the 5-bit experiment) sharing the same basename.
     private static func declaredQuantizationBits(at directory: String) -> [Int] {
         let dirURL = URL(fileURLWithPath: directory, isDirectory: true)
         var bits: [Int] = []
         if let config = Self.readJSONObject(at: dirURL.appendingPathComponent("config.json").path) {
+            if let policy = config["mtplx_policy"] as? [String: Any],
+               let recipe = policy["recipe"] as? [String: Any],
+               let bodyBits = Self.jsonInteger(recipe["body_bits"]) {
+                bits.append(bodyBits)
+            }
             for container in [config, config["text_config"] as? [String: Any]].compactMap({ $0 }) {
                 for key in ["quantization", "quantization_config"] {
                     if let quant = container[key] as? [String: Any],
@@ -469,7 +479,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     /// Why the folder at `path` is not this pack although it carries its name; nil when it is,
     /// or when the catalog pins no identity for this pack. Mirrors `pack_identity_problem`.
     public func packIdentityProblem(at path: String) -> String? {
-        if id == Self.qwen35FourBSpeedV2CatalogID {
+        if Self.qwen35FourBSpeedV2CatalogIDs.contains(id) {
             let expanded = Self.expand(path)
             let declaredBits = Self.declaredQuantizationBits(at: expanded)
             if let mismatch = declaredBits.first(where: { $0 != Self.qwen35FourBSpeedV2ExpectedBodyBits }) {
@@ -865,7 +875,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 }
                 if let official = Self.officialCatalog.first(where: {
                     $0.nameMatches(candidate)
-                        && ($0.id != Self.qwen35FourBSpeedV2CatalogID || $0.packIdentityProblem(at: directory) == nil)
+                        && (!Self.qwen35FourBSpeedV2CatalogIDs.contains($0.id) || $0.packIdentityProblem(at: directory) == nil)
                 }) {
                     return official.hfModelID
                 }
@@ -918,7 +928,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 }
                 if let official = Self.officialCatalog.first(where: {
                     $0.nameMatches(candidate)
-                        && ($0.id != Self.qwen35FourBSpeedV2CatalogID || $0.packIdentityProblem(at: directory) == nil)
+                        && (!Self.qwen35FourBSpeedV2CatalogIDs.contains($0.id) || $0.packIdentityProblem(at: directory) == nil)
                 }) {
                     return official.hfModelID
                 }
@@ -1741,7 +1751,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         let pathString = Self.canonicalFolderPath(trimmed) ?? expanded
         let pathExists = FileManager.default.fileExists(atPath: pathString)
         let matchesOfficialForLocalDirectory: (MTPLXModelOption, Bool) -> Bool = { option, requireRecipe in
-            guard option.id == Self.qwen35FourBSpeedV2CatalogID else { return true }
+            guard Self.qwen35FourBSpeedV2CatalogIDs.contains(option.id) else { return true }
             guard pathExists else { return true }
             if requireRecipe {
                 return option.packIdentityProblem(at: pathString) == nil
@@ -2035,6 +2045,31 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             // report an honest tight fit while 12 GB+ Macs score recommended).
             peakMemoryGiB: 5.46,
             recommendedFor: [.modernApple],
+            catalogDenseShape: [2560, 9216]
+        ),
+        MTPLXModelOption(
+            id: "qwen35-4b-optimized-speed-v2-fp16",
+            displayName: "Qwen 3.5 4B Optimized Speed V2 FP16",
+            shortName: "Qwen 3.5 4B Optimized Speed V2 FP16",
+            localizedDetailKey: "Full FP16 vision and calibrated multi-token prediction. FP16 build for M1 and M2 Macs.",
+            hfModelID: "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16",
+            localCandidates: [
+                "~/Documents/MTPLX/models/Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16",
+                "~/.mtplx/models/Youssofal--Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16",
+            ],
+            aliases: [
+                "qwen3.5-4b-mtplx-optimized-speed-v2-fp16",
+                "mtplx-qwen35-4b-optimized-speed-v2-fp16",
+                "mtplx-qwen35-4b-speed-v2-fp16",
+                "Qwen3.5 4B Optimized Speed V2 FP16",
+                "Qwen 3.5 4B Speed V2 FP16",
+            ],
+            // Placeholder byte size matching BF16 V2; synced after HF FP16 upload.
+            sizeBytes: 4_521_313_534,
+            // Same quantized packs and tensor bytes as BF16 V2; measured 4K-context peak
+            // carried over (5.46 GiB; comfortable floor at 1.5x is 8.19 GiB).
+            peakMemoryGiB: 5.46,
+            recommendedFor: [.legacyApple],
             catalogDenseShape: [2560, 9216]
         ),
         MTPLXModelOption(
@@ -3048,10 +3083,10 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     /// (Optimized Quality); on 32 GiB Macs Inkling 2 Mini Bare Speed leads
     /// and Qwen 4 35B-A3B Bare Speed sits below Inkling/27B as a tight fit;
     /// Inkling 2 Mini Bare Speed leads from 24 to 35 GiB; the 9B class leads
-    /// from 16 to 23 GiB; below that the 4B pair is the whole list. M1 and
-    /// M2 Macs get the FP16 sibling of every pack that has one, and the 4B
-    /// pair as built (no FP16 4B exists), so an 8 GB M1 or M2 has a model it
-    /// can pick. Mirrors model_catalog.recommended_catalog_ids row for row;
+    /// from 16 to 23 GiB; below that the 4B group is the whole list. M1 and
+    /// M2 Macs get the FP16 sibling of every pack that has one (including 4B
+    /// V2 FP16 where memory allows), keeping the smaller 4B Speed pack first
+    /// on tight 8 GB Macs. Mirrors model_catalog.recommended_catalog_ids row for row;
     /// tests/fixtures/release_2114_recommendations.json pins both.
     ///
     /// Bonsai 2 joins at this bound, with the 9B class.
@@ -3088,21 +3123,17 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         let qwen4Speed = sibling("qwen4-35b-a3b-optimized-speed")
         let qwen4Bare = sibling("qwen4-35b-a3b-bare-speed")
         let qwen4Quality = sibling("qwen4-35b-a3b-optimized-quality")
-        // BF16 V2 6-bit needs 5.46 GiB measured at 4K context (8.19 GiB comfortable
-        // at 1.5x). On modern Macs where it fits comfortably (>= 8.19 GiB, or unknown
-        // memory) it leads the 4B group; on an 8 GiB modern Mac it is a tight fit so
-        // the smaller 4-bit pack stays #1 default with V2 offered honestly right below.
-        // M1 and M2 never get BF16 V2 recommendations (no FP16 sibling exists).
-        let tinyIDs: [String]
-        if legacy {
-            tinyIDs = Self.legacyTinyIDs
-        } else if hardware.unifiedMemoryGiB > 0,
-                  hardware.unifiedMemoryGiB < Self.qwen35FourBSpeedV2ComfortableMinGiB
-        {
-            tinyIDs = Self.modernTightTinyIDs
-        } else {
-            tinyIDs = Self.modernTinyIDs
-        }
+        // V2 6-bit (BF16 on M3+, FP16 sibling on M1/M2) needs 5.46 GiB measured at
+        // 4K context (8.19 GiB comfortable at 1.5x). Where it fits comfortably
+        // (>= 8.19 GiB, or unknown memory) it leads the 4B group; on an 8 GiB Mac
+        // it is an honest tight fit so the smaller 4-bit pack stays #1 default with
+        // V2 offered right below.
+        let v2TinyID = sibling("qwen35-4b-optimized-speed-v2")
+        let tightFourB = hardware.unifiedMemoryGiB > 0
+            && hardware.unifiedMemoryGiB < Self.qwen35FourBSpeedV2ComfortableMinGiB
+        let tinyIDs = tightFourB
+            ? ["qwen35-4b-optimized-speed", v2TinyID, "qwen35-4b-optimized-quality"]
+            : [v2TinyID, "qwen35-4b-optimized-speed", "qwen35-4b-optimized-quality"]
 
         // From 48 GiB every tier shares one tail behind its Qwen 4 lead.
         let tail = inkling + trio38 + speed27V2
@@ -3200,35 +3231,11 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     ]
 
     /// Comfortable unified-memory floor for 4B V2 6-bit (5.46 * 1.5 = 8.19 GiB).
-    /// Mirrors ModelFeasibility's 1.5x safety factor so 8 GiB modern Macs keep the
-    /// smaller 4-bit pack as default while offering V2 right below as a tight fit.
+    /// Mirrors ModelFeasibility's 1.5x safety factor so 8 GiB Macs keep the
+    /// smaller 4-bit pack as default while offering V2 (or V2 FP16 on M1/M2)
+    /// right below as a tight fit.
     private static let qwen35FourBSpeedV2ComfortableMinGiB: Double =
         5.46 * ModelFeasibility.memorySafetyFactor
-
-    /// The 4B list on modern BF16-capable Macs (M3+) where V2 6-bit fits
-    /// comfortably (>= 8.19 GiB, or unknown memory): V2 6-bit leads ahead of
-    /// the original 4-bit Speed and 8-bit Quality packs.
-    private static let modernTinyIDs = [
-        "qwen35-4b-optimized-speed-v2",
-        "qwen35-4b-optimized-speed",
-        "qwen35-4b-optimized-quality",
-    ]
-
-    /// The 4B list on tight (< 8.19 GiB, e.g. 8 GiB) modern Macs: old 4-bit
-    /// stays #1 default and green Recommended, with V2 6-bit offered right below
-    /// as an honest tight fit.
-    private static let modernTightTinyIDs = [
-        "qwen35-4b-optimized-speed",
-        "qwen35-4b-optimized-speed-v2",
-        "qwen35-4b-optimized-quality",
-    ]
-
-    /// The 4B fallback pair on M1 and M2 Macs (no FP16 4B or V2 sibling exists),
-    /// preserving 8 GB M1/M2 usability without recommending BF16 V2 on legacy chips.
-    private static let legacyTinyIDs = [
-        "qwen35-4b-optimized-speed",
-        "qwen35-4b-optimized-quality",
-    ]
 
     /// The 9B-class speed picks on modern chips. MiMo V2.6 Qwen 9B rides
     /// immediately ahead of the Qwen 3.5 9B wherever the 9B is offered

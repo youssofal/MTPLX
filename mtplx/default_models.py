@@ -47,6 +47,8 @@ from mtplx.profiles import (
     QUALITY_FP16_PUBLIC_MODEL_ID,
     QUALITY_HF_MODEL_ID,
     QUALITY_PUBLIC_MODEL_ID,
+    QWEN35_4B_OPTIMIZED_SPEED_V2_FP16_HF_MODEL_ID,
+    QWEN35_4B_OPTIMIZED_SPEED_V2_FP16_PUBLIC_MODEL_ID,
     QWEN35_4B_OPTIMIZED_SPEED_V2_HF_MODEL_ID,
     QWEN35_4B_OPTIMIZED_SPEED_V2_PUBLIC_MODEL_ID,
     QWEN35_9B_OPTIMIZED_SPEED_FP16_HF_MODEL_ID,
@@ -93,8 +95,9 @@ SMALL_DEFAULT_MEMORY_FLOOR_GIB = 32.0
 # machine; with unreadable memory it is the last one. MiMo V2.6 Qwen 9B sits
 # where the picker puts it, ahead of the Qwen 3.5 9B: Bonsai leads every tier
 # that lists MiMo, so no default changes, and the CLI still names the app's
-# first pick if Bonsai's bound ever moves. There is no FP16 4B build, so
-# M1/M2 Macs stop at the 9B.
+# first pick if Bonsai's bound ever moves. M1/M2 Macs follow the FP16 ladder
+# down to Qwen 3.5 4B V2 FP16, keeping the smaller 4-bit V1 pack last for tight
+# 8 GB and unreadable-memory fallbacks.
 _SMALL_SPEED_CATALOG_IDS = (
     "inkling2-mini-bare-speed",
     "mimo-v26-qwen-9b-optimized-speed",
@@ -106,6 +109,7 @@ _SMALL_SPEED_CATALOG_IDS = (
 _SMALL_FP16_CATALOG_IDS = (
     "inkling2-mini-bare-speed-fp16",
     "qwen35-9b-optimized-speed-fp16",
+    "qwen35-4b-optimized-speed-v2-fp16",
     "qwen35-4b-optimized-speed",
 )
 INTEL_REFUSAL_MESSAGE = (
@@ -660,6 +664,15 @@ def _public_model_id_from_name(value: str) -> str | None:
         (MIMO_V26_QWEN_9B_OPTIMIZED_SPEED_PUBLIC_MODEL_ID, MIMO_V26_QWEN_9B_OPTIMIZED_SPEED_HF_MODEL_ID,
          ("mimo-v26-qwen-9b-optimized-speed",)),
         (
+            QWEN35_4B_OPTIMIZED_SPEED_V2_FP16_PUBLIC_MODEL_ID,
+            QWEN35_4B_OPTIMIZED_SPEED_V2_FP16_HF_MODEL_ID,
+            (
+                "qwen35-4b-optimized-speed-v2-fp16",
+                "mtplx-qwen35-4b-optimized-speed-v2-fp16",
+                "mtplx-qwen35-4b-speed-v2-fp16",
+            ),
+        ),
+        (
             QWEN35_4B_OPTIMIZED_SPEED_V2_PUBLIC_MODEL_ID,
             QWEN35_4B_OPTIMIZED_SPEED_V2_HF_MODEL_ID,
             (
@@ -948,7 +961,7 @@ def _small_pack_precision(pack: CatalogModel, variant: str) -> str:
     if pack.id == "qwen35-4b-optimized-speed":
         return QWEN35_4B_SPEED_DESCRIPTION
     if (
-        pack.id == "qwen35-4b-optimized-speed-v2"
+        pack.id in {"qwen35-4b-optimized-speed-v2", "qwen35-4b-optimized-speed-v2-fp16"}
         or pack.id.startswith("inkling2-")
         or pack.id == "bonsai-2-27b-optimized-speed"
     ):

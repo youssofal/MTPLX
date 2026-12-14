@@ -40,6 +40,11 @@ def test_manifest_requires_2120_for_new_packs(tmp_path, monkeypatch):
             entry = data["models"][pack.hf_model_id]
             assert entry["min_engine_version"] == "2.13.0"
             assert entry["note"] == pack.detail
+    for repo in (
+        "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2",
+        "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16",
+    ):
+        assert data["models"][repo]["min_engine_version"] == "3.0.1"
     for repo in NOT_YET_PUBLISHED_REPOS:
         entry = data["models"][repo]
         assert entry["min_engine_version"] == "2.12.0"

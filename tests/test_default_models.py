@@ -217,6 +217,7 @@ def _app_picker_first_small_pack(memory_gib: float, chip_tier: str) -> str:
         "bonsai-2-27b-optimized-speed",
         "mimo-v26-qwen-9b-optimized-speed",
         "qwen35-4b-optimized-speed-v2",
+        "qwen35-4b-optimized-speed-v2-fp16",
         "qwen35-4b-optimized-speed",
         "qwen35-9b-optimized-speed",
         "qwen35-9b-optimized-speed-fp16",
@@ -279,6 +280,7 @@ def test_modern_ram_ladder_picks_the_largest_pack_that_fits(monkeypatch, memory_
     ("memory_gib", "expected"),
     [
         (8.0, "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed"),
+        (12.0, "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16"),
         (16.0, "Youssofal/Qwen3.5-9B-MTPLX-Optimized-Speed-FP16"),
         (24.0, "Youssofal/Inkling-2-Mini-MTPLX-Bare-Speed-FP16"),
         (32.0, "Youssofal/Inkling-2-Mini-MTPLX-Bare-Speed-FP16"),
@@ -336,6 +338,7 @@ def test_minimum_memory_matches_the_app_pickers_peak_rule():
 
     for catalog_id, expected in (
         ("qwen35-4b-optimized-speed-v2", 6),
+        ("qwen35-4b-optimized-speed-v2-fp16", 6),
         ("qwen35-4b-optimized-speed", 3),
         ("qwen35-9b-optimized-speed", 10),
         ("qwen35-9b-optimized-speed-fp16", 11),

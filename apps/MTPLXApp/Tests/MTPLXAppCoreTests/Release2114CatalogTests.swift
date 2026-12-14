@@ -54,8 +54,8 @@ final class Release2114CatalogTests: XCTestCase {
             XCTAssertEqual(MTPLXModelOption.option(matching: MTPLXAppConfiguration.defaultLocalModelPath(for: hardware))?.id, firstID, label)
         }
         // 32 through 2.13, plus the Qwen 4 35B-A3B trio + FP16 siblings (MTPLX 3),
-        // plus Qwen 3.5 4B Optimized Speed V2 6-bit (3.1).
-        XCTAssertEqual(MTPLXModelOption.officialCatalog.count, 39)
+        // plus Qwen 3.5 4B Optimized Speed V2 6-bit + FP16 sibling (3.1).
+        XCTAssertEqual(MTPLXModelOption.officialCatalog.count, 40)
     }
 
     /// The Models menu and onboarding read one list. Qwen 4 35B-A3B appears as
@@ -95,22 +95,24 @@ final class Release2114CatalogTests: XCTestCase {
         )
     }
 
-    /// An 8 GB M1 or M2 used to get one greyed-out 9B card. It now gets the
-    /// 4B pair, which fits with room to spare, and the Speed pack by default.
+    /// An 8 GB M1 or M2 used to get one greyed-out 9B card. It now keeps the
+    /// smaller 4B Speed pack as the safe #1 default, shows 4B V2 FP16 right
+    /// below as an honest tight fit, and includes 4B Quality.
     func testEightGigabyteM1AndM2HaveAModelToPick() throws {
         let evaluator = ModelFeasibility()
         for generation in ["m1", "m2"] {
             let hardware = mac(generation, gib: 8)
             XCTAssertEqual(hardware.tier, .legacyApple)
             let offered = MTPLXModelOption.hardwareAwareOfficialCatalog(hardware: hardware, includeInstalledOverrides: false)
-            XCTAssertEqual(offered.map(\.id), ["qwen35-4b-optimized-speed", "qwen35-4b-optimized-quality"])
-            for model in offered {
-                XCTAssertEqual(
-                    evaluator.evaluate(model: model, chipTier: hardware.tier, ramGiB: 8, diskFreeGiB: 1000),
-                    .recommended,
-                    model.id
-                )
-            }
+            XCTAssertEqual(
+                offered.map(\.id),
+                ["qwen35-4b-optimized-speed", "qwen35-4b-optimized-speed-v2-fp16", "qwen35-4b-optimized-quality"]
+            )
+            XCTAssertEqual(
+                offered.map { evaluator.evaluate(model: $0, chipTier: hardware.tier, ramGiB: 8, diskFreeGiB: 1000) },
+                [.recommended, .tightFit, .recommended],
+                generation
+            )
             XCTAssertEqual(
                 MTPLXModelOption.option(matching: MTPLXAppConfiguration.defaultLocalModelPath(for: hardware))?.id,
                 "qwen35-4b-optimized-speed"

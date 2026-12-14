@@ -57,6 +57,8 @@ from .profiles import (
     QUALITY_FP16_PUBLIC_MODEL_ID,
     QUALITY_HF_MODEL_ID,
     QUALITY_PUBLIC_MODEL_ID,
+    QWEN35_4B_OPTIMIZED_SPEED_V2_FP16_HF_MODEL_ID,
+    QWEN35_4B_OPTIMIZED_SPEED_V2_FP16_PUBLIC_MODEL_ID,
     QWEN35_4B_OPTIMIZED_SPEED_V2_HF_MODEL_ID,
     QWEN35_4B_OPTIMIZED_SPEED_V2_PUBLIC_MODEL_ID,
     QWEN35_9B_OPTIMIZED_SPEED_FP16_HF_MODEL_ID,
@@ -102,6 +104,10 @@ _KNOWN_PUBLIC_MODEL_ALIASES = {
     "mtplx-qwen35-4b-optimized-speed-v2": QWEN35_4B_OPTIMIZED_SPEED_V2_HF_MODEL_ID,
     "mtplx-qwen35-4b-speed-v2": QWEN35_4B_OPTIMIZED_SPEED_V2_HF_MODEL_ID,
     QWEN35_4B_OPTIMIZED_SPEED_V2_PUBLIC_MODEL_ID: QWEN35_4B_OPTIMIZED_SPEED_V2_HF_MODEL_ID,
+    "qwen35-4b-optimized-speed-v2-fp16": QWEN35_4B_OPTIMIZED_SPEED_V2_FP16_HF_MODEL_ID,
+    "mtplx-qwen35-4b-optimized-speed-v2-fp16": QWEN35_4B_OPTIMIZED_SPEED_V2_FP16_HF_MODEL_ID,
+    "mtplx-qwen35-4b-speed-v2-fp16": QWEN35_4B_OPTIMIZED_SPEED_V2_FP16_HF_MODEL_ID,
+    QWEN35_4B_OPTIMIZED_SPEED_V2_FP16_PUBLIC_MODEL_ID: QWEN35_4B_OPTIMIZED_SPEED_V2_FP16_HF_MODEL_ID,
     # Served public ids (the exact strings /v1/models advertises) resolve to
     # their first-party repos. Explicit ids only — consistent with the July
     # 2026 contract-match-only identity stance (#57): pasting the id the

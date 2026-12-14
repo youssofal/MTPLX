@@ -156,6 +156,7 @@
 "500 GB" = "500 GB";
 "6-bit quantization. Strong small-Mac speed pick." = "Quantização de 6 bits. Ótima escolha de velocidade para Macs menores.";
 "Full BF16 vision and calibrated multi-token prediction." = "Visão BF16 completa e previsão multitoken calibrada.";
+"Full FP16 vision and calibrated multi-token prediction. FP16 build for M1 and M2 Macs." = "Visão FP16 completa e previsão multitoken calibrada. Build FP16 para Macs M1 e M2.";
 "6-bit quantization. Stronger balance of speed and quality." = "Quantização de 6 bits. Melhor equilíbrio entre velocidade e qualidade.";
 "8-bit dynamic quant. Good coding speeds, closest to the original weights." = "Quantização dinâmica de 8 bits. Boa velocidade em código, a mais próxima dos pesos originais.";
 "8-bit dynamic quant. Good coding speeds, closest to the original weights. FP16 build for M1 and M2 Macs." = "Quantização dinâmica de 8 bits. Boa velocidade em código, a mais próxima dos pesos originais. Build FP16 para Macs M1 e M2.";

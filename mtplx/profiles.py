@@ -211,6 +211,12 @@ QWEN35_4B_OPTIMIZED_SPEED_V2_HF_MODEL_ID = (
 QWEN35_4B_OPTIMIZED_SPEED_V2_PUBLIC_MODEL_ID = (
     "qwen3.5-4b-mtplx-optimized-speed-v2"
 )
+QWEN35_4B_OPTIMIZED_SPEED_V2_FP16_HF_MODEL_ID = (
+    "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16"
+)
+QWEN35_4B_OPTIMIZED_SPEED_V2_FP16_PUBLIC_MODEL_ID = (
+    "qwen3.5-4b-mtplx-optimized-speed-v2-fp16"
+)
 QWEN35_9B_OPTIMIZED_SPEED_HF_MODEL_ID = (
     "Youssofal/Qwen3.5-9B-MTPLX-Optimized-Speed"
 )
