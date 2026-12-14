@@ -24331,6 +24331,8 @@ def generate_mtpk(
                                 if getattr(_sc_kv0, "values", None) is not None:
                                     _sc_chain_eval.append(_sc_kv0.values)
                             _eval(*_sc_chain_eval)
+                            # Release temporary KV references before the next ownership check.
+                            del _sc_chain_eval
                         _sc_hidden_ready = True
                     elif not _sc_pipeline:
                         _eval(
