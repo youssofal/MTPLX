@@ -680,6 +680,7 @@ def test_c1_3_launch_cuts_toggle_and_default_on_gate(
 ) -> None:
     """exact_draft_step & exact_proposal_chain ship ON in DEFAULT_ON and remain
     cleanly toggleable off via MTPLX_QWEN4_LAUNCH_CUTS without altering target verify cuts."""
+    launch_cuts.load_all()
     assert "exact_draft_step" in launch_cuts.DEFAULT_ON
     assert "exact_proposal_chain" in launch_cuts.DEFAULT_ON
     monkeypatch.delenv(launch_cuts.ENV, raising=False)
