@@ -67,6 +67,12 @@ uint32_t query_gpu_core_count_iokit() {
 
 uint32_t fallback_gpu_cores(const std::string& device_name) {
   if (device_name.find("Ultra") != std::string::npos) {
+    if (device_name.find("M1 Ultra") != std::string::npos) {
+      return 64u;
+    }
+    if (device_name.find("M2 Ultra") != std::string::npos) {
+      return 76u;
+    }
     return 80u;
   }
   if (device_name.find("Max") != std::string::npos) {
