@@ -145,6 +145,16 @@ def _libmlx_heap_counts() -> dict[str, int] | None:
     return counts
 
 
+def _assert_graph_released(baseline, early, late):
+    # heap reports the whole process, including graphs owned by other tests.
+    if baseline is None:
+        return
+    assert early is not None and late is not None
+    for name in ("SliceUpdate", "Reshape", "Matmul", "fast::RoPE", "fast::RMSNorm"):
+        assert late[name] <= baseline[name], name
+    assert late["ArrayDesc"] - early["ArrayDesc"] <= 8
+
+
 def test_cache_arrays_collects_backing_buffers_without_lazy_state_slices():
     class _NoStateKVCache(KVCache):
         @property
@@ -231,6 +241,7 @@ def test_repeated_block_prefix_reference_lease_has_bounded_mlx_graph_and_dspark_
     monkeypatch.setenv("MTPLX_SESSION_PREFIX_BLOCK_SIZE", "32")
     monkeypatch.setenv("MTPLX_SESSION_BLOCK_PREFIX_MIN_MATCH_TOKENS", "64")
 
+    baseline = _libmlx_heap_counts()
     bank = _bank()
     ids = list(_PROMPT_IDS)
     expected_tokens = None
@@ -253,13 +264,7 @@ def test_repeated_block_prefix_reference_lease_has_bounded_mlx_graph_and_dspark_
         elif req_i == 12:
             snap_late = _libmlx_heap_counts()
 
-    if snap_early is not None and snap_late is not None:
-        assert snap_late["SliceUpdate"] == 0
-        assert snap_late["Reshape"] == 0
-        assert snap_late["Matmul"] == 0
-        assert snap_late["fast::RoPE"] == 0
-        assert snap_late["fast::RMSNorm"] == 0
-        assert snap_late["ArrayDesc"] - snap_early["ArrayDesc"] <= 8
+    _assert_graph_released(baseline, snap_early, snap_late)
 
     # Follow-up DSpark turn on the same leased session must match cold DSpark bit-for-bit.
     warm_dspark = _generate(
@@ -275,6 +280,7 @@ def test_repeated_block_prefix_reference_lease_has_bounded_mlx_graph_and_dspark_
 def test_cancelled_solo_dflash2_reference_lease_leaves_no_unbounded_lazy_chain(
     tiny_rt, monkeypatch
 ):
+    baseline = _libmlx_heap_counts()
     bank = _bank()
     ids = list(_PROMPT_IDS)
 
@@ -312,10 +318,7 @@ def test_cancelled_solo_dflash2_reference_lease_leaves_no_unbounded_lazy_chain(
         elif req_i == 10:
             snap_late = _libmlx_heap_counts()
 
-    if snap_early is not None and snap_late is not None:
-        assert snap_late["SliceUpdate"] == 0
-        assert snap_late["Matmul"] == 0
-        assert snap_late["ArrayDesc"] - snap_early["ArrayDesc"] <= 8
+    _assert_graph_released(baseline, snap_early, snap_late)
 
 
 def test_fast_decoder_forward_one_async_submits_commit_and_bundled_draft(monkeypatch):
