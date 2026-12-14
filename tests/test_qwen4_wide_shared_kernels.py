@@ -314,7 +314,8 @@ def test_offline_metal_compile_qsa_pooled_row_batched(tmp_path: Path) -> None:
             + f"#define POOL_SUM {pool_sum}\n"
             + f"#define POOL_ROTATION {pool_rot}\n"
         )
-        full = f"{hdr}\nkernel void k_pool(\n{',\n'.join(params)}\n) {{\n{qsa_pooled_row._BATCHED_SOURCE}\n}}\n"
+        arguments = ",\n".join(params)
+        full = f"{hdr}\nkernel void k_pool(\n{arguments}\n) {{\n{qsa_pooled_row._BATCHED_SOURCE}\n}}\n"
         _compile_metal_offline(
             tmp_path,
             full,
