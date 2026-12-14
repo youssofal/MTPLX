@@ -2029,6 +2029,7 @@ def test_vision_splice_kwargs_always_match_callee_signatures():
     import mtplx.runtime
     import mtplx.vision.splice
     from mtplx.engine import cohort_qwen35
+    from mtplx.models.inkling.batch_generation import InklingBatchRequest
 
     # Inkling's and block-draft's loops are imported where called (generate_mtpk /
     # _maybe_generate_block_draft), so both modules are scanned for signatures.
@@ -2041,7 +2042,10 @@ def test_vision_splice_kwargs_always_match_callee_signatures():
         Path(mtplx.block_draft.serve_loop.__file__),
     ]
 
-    defs: dict[str, tuple[bool, bool]] = {}
+    # The dataclass constructor is generated and has no __init__ node in the source.
+    defs: dict[str, tuple[bool, bool]] = {
+        InklingBatchRequest.__name__: ("vision_splice" in inspect.signature(InklingBatchRequest).parameters, False)
+    }
     calls: list[tuple[str, int, ast.expr]] = []
     for source in sources:
         tree = ast.parse(source.read_text())
