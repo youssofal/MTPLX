@@ -295,6 +295,14 @@ def test_dense_submission_uses_the_proven_shape_and_actual_activation_type(shape
     assert sites_qwen35._dense_submission_size(owner) == split
 
 
+def _is_draft_reason(key: str) -> bool:
+    return key.startswith(("draft_", "exact_draft_step_", "exact_proposal_chain_")) or key in {
+        "greedy_chain_eager",
+        "sampled_chain_eager",
+        "vocab_guard_full",
+    }
+
+
 @gpu
 @pytest.mark.skipif(not real_engine_available(), reason="the compiled executor is not built")
 @pytest.mark.parametrize("dense", [False, True], ids=["routed", "dense"])
@@ -332,9 +340,20 @@ def test_a_failed_recording_closes_before_retry_and_counts_once(runtime, tmp_pat
     monkeypatch.setattr(graphbank.CompiledVerifyBank, "_fallback", retry)
     result = _answer(runtime, sampler=GREEDY)
     rounds = _native_rounds(result.stats.to_dict())
-    assert failed and rounds["native"] > 0
+    verify_native = int(native_report(result)["native"])
+    draft_native = int(result.stats.draft_native_rounds or 0)
+    verify_reasons = {k: v for k, v in rounds["mlx_reasons"].items() if not _is_draft_reason(k)}
+    draft_reasons = {k: v for k, v in rounds["mlx_reasons"].items() if _is_draft_reason(k)}
+    assert failed and verify_native > 0 and int(result.stats.verify_native_rounds) == verify_native
+    assert rounds["native"] + rounds["mlx"] == rounds["rounds"]
     assert rounds["mlx_reasons"]["exception:KeyError"] == 1
-    assert sum(rounds["mlx_reasons"].values()) + rounds["native"] == rounds["rounds"]
+    assert sum(verify_reasons.values()) + verify_native == rounds["rounds"]
+    if draft_native > 0:
+        assert rounds["native"] > 0
+        assert sum(draft_reasons.values()) == rounds["rounds"] - draft_native
+    else:
+        assert rounds["native"] == 0
+        assert sum(draft_reasons.values()) == rounds["rounds"]
     assert site.report()["abandoned"] == {"exception:KeyError": 1}
 
 
@@ -755,3 +774,60 @@ def test_route_counts_one_forward_per_compiled_or_native_replay(runtime, monkeyp
         }
         assert native_report(answer)["native"] > 0
         assert launch_cuts.report()["test_verify_rows"]["engaged"] == expected
+
+
+def test_native_rounds_failed_recording_accounting_separates_verify_and_draft_reasons():
+    from mtplx.server.openai import _native_rounds
+
+    stats = {
+        "verify_calls": 62,
+        "verify_native_rounds": 56,
+        "draft_total_rounds": 62,
+        "draft_native_rounds": 0,
+        "decline_counters": {
+            "greedy_chain_eager": 62,
+            "native_site:warming": 1,
+            "native_site:key_new": 1,
+            "native_site:recording": 2,
+            "native_site:verifying": 1,
+            "exception:KeyError": 1,
+        },
+        "graphbank": {
+            "compiled_verify": {
+                "fallback_reasons": {"exception:KeyError": 1},
+                "native_engine": {
+                    "native": 56,
+                    "fallback": {"warming": 1, "key_new": 1, "recording": 2, "verifying": 1},
+                },
+            }
+        },
+    }
+    rounds = _native_rounds(stats)
+    verify_reasons = {k: v for k, v in rounds["mlx_reasons"].items() if not _is_draft_reason(k)}
+    draft_reasons = {k: v for k, v in rounds["mlx_reasons"].items() if _is_draft_reason(k)}
+    assert rounds["rounds"] == 62
+    assert rounds["native"] == 0 and rounds["mlx"] == 62
+    assert rounds["mlx_reasons"]["exception:KeyError"] == 1
+    assert sum(verify_reasons.values()) + 56 == 62
+    assert draft_reasons == {"greedy_chain_eager": 62}
+
+    # With native drafting active, combined native reflects min(draft, verify) cleanly.
+    stats_native_draft = {
+        **stats,
+        "draft_native_rounds": 58,
+        "decline_counters": {
+            "exact_draft_step_non_native": 4,
+            "native_site:warming": 1,
+            "native_site:key_new": 1,
+            "native_site:recording": 2,
+            "native_site:verifying": 1,
+            "exception:KeyError": 1,
+        },
+    }
+    rounds_both = _native_rounds(stats_native_draft)
+    verify_both = {k: v for k, v in rounds_both["mlx_reasons"].items() if not _is_draft_reason(k)}
+    draft_both = {k: v for k, v in rounds_both["mlx_reasons"].items() if _is_draft_reason(k)}
+    assert rounds_both["native"] == 56 and rounds_both["mlx"] == 6
+    assert rounds_both["mlx_reasons"]["exception:KeyError"] == 1
+    assert sum(verify_both.values()) + 56 == 62
+    assert draft_both == {"exact_draft_step_non_native": 4}
