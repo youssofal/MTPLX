@@ -135,12 +135,10 @@ The earlier FP16 sibling converter (`scripts/make_fp16_precision_sibling.py`) on
 
 ---
 
-## 3. Restored BF16 Vision Tower (`model-vision.safetensors`) on FP16 Packs
+## 3. Vision precision on Qwen 3.8 27B FP16 packs
 
-The BF16 vision tower on `Youssofal/Qwen3.8-27B-MTPLX-Optimized-Quality-FP16` (and the other two Qwen 3.8 27B FP16 siblings) was **not** intentionally excluded from FP16 conversion as a permanent design choice:
+The original conversion dropped the image encoder. An earlier repair restored the BF16 image weights before Forge supported FP16 conversion of the vision shard. This left a mixed-precision checkpoint on all three FP16 tiers.
 
-1. **How it happened**: Commit `c75d21e8eeb1eb4b1e1d7b35ab08939218ce6865` restored the upstream multimodal `model-vision.safetensors` shard that an earlier `mlx_lm.convert` run had dropped. That repair predated automatic FP16 vision casting in Forge (`_cast_vision_tower_fp16_if_present` in `mtplx/commands/forge.py` and full-pack vision casting in `mtplx/commands/forge_fp16.py`), so the grafted vision tensors remained `BF16`.
-2. **Current contract and debt tracking**: Every newly built FP16 sibling in `mtplx/commands/forge.py` and `mtplx/commands/forge_fp16.py` casts all `vision_tower.*` / `model.visual.*` tensors from `BF16` to `F16` (failing closed on any FP16 overflow). The official catalog preflight (`scripts/audit_official_catalog_preflight.py`, `KNOWN_LIVE_HF_VISION_DEBT`) explicitly records the three already-published Qwen 3.8 27B FP16 Hugging Face repos under `bf16_vision_tower_on_fp16_pack` pending an `F16` cast and re-upload.
-3. **Runtime behavior until re-upload**:
-   - Text-only requests do not load or execute `model-vision.safetensors`.
-   - On image requests, `mtplx/vision/qwen3_vl_tower.py` casts `pixel_values` to `patch_embed.proj.weight.dtype` (`bfloat16` on the uncast shard, executed through MLX), and `mtplx/vision/splice.py:_splice_rows_into_embedded` explicitly casts the resulting vision feature rows to `embedded.dtype` (`float16`) before splicing them into the text model's input embeddings.
+The repaired Bare Speed, Optimized Speed and Optimized Quality packs each contain the same 333 FP16 tensors in `model-vision.safetensors`. They declare `text_config.dtype` as `float16` so capability checks use the same precision as the model. The language and draft weights are unchanged.
+
+The conversion manifest records the image shard and tensor inventory. The catalog audit checks the physical header, the weight index, processor metadata and expected precision on every run. Older cached copies can get the repair through the app's model updater or `mtplx models --update`.
