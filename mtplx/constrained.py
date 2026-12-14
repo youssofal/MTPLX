@@ -251,6 +251,45 @@ def tool_call_strict_enabled() -> bool:
     }
 
 
+# Tool-call body formats the strict grammar can force after <tool_call>.
+# "json" is the Hermes envelope ({"name": ..., "arguments": {...}}). "qwen_xml"
+# is the Qwen3-Coder format Qwen4 templates render:
+#   <tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n
+#   </function>\n</tool_call>
+TOOL_CALL_FORMAT_JSON = "json"
+TOOL_CALL_FORMAT_QWEN_XML = "qwen_xml"
+_QWEN_XML_TEMPLATE_MARKERS = ("<tool_call>\n<function=", "<tool_call>\\n<function=")
+
+
+def tool_call_format(tokenizer: Any) -> str:
+    """The tool-call body format for the strict grammar.
+
+    ``MTPLX_TOOL_CALL_STRICT_FORMAT=json|qwen_xml`` forces a format. With
+    ``auto`` (the default) the format is ``qwen_xml`` when mlx-lm picked its
+    ``qwen3_coder`` tool parser for this tokenizer, or when the chat template
+    renders ``<tool_call>\\n<function=`` (the same test mlx-lm uses), and
+    ``json`` otherwise.
+    """
+    override = (os.environ.get("MTPLX_TOOL_CALL_STRICT_FORMAT") or "").strip().lower()
+    if override in {TOOL_CALL_FORMAT_JSON, TOOL_CALL_FORMAT_QWEN_XML}:
+        return override
+    unwrapped = _unwrap_hf_tokenizer(tokenizer)
+    candidates = [tokenizer] if unwrapped is tokenizer else [tokenizer, unwrapped]
+    for candidate in candidates:
+        parser = getattr(candidate, "tool_parser", None)
+        if parser is not None:
+            module = getattr(parser, "__module__", None) or getattr(parser, "__name__", "")
+            if str(module).endswith("qwen3_coder"):
+                return TOOL_CALL_FORMAT_QWEN_XML
+    for candidate in candidates:
+        template = getattr(candidate, "chat_template", None)
+        templates = template.values() if isinstance(template, dict) else [template]
+        for text in templates:
+            if isinstance(text, str) and any(m in text for m in _QWEN_XML_TEMPLATE_MARKERS):
+                return TOOL_CALL_FORMAT_QWEN_XML
+    return TOOL_CALL_FORMAT_JSON
+
+
 class ResponseFormatError(ValueError):
     """Invalid or unsupported ``response_format``; message is client-safe."""
 
@@ -280,6 +319,9 @@ class ConstraintSpec:
     prelude_dialect: str = "think"
     thinking_off_ids: tuple[int, ...] = ()
     grammar_open_think: str | None = None
+    # Tool-call body format ("json" or "qwen_xml") for strict tool-call
+    # specs. None for response_format specs. Used only for logs.
+    tool_call_format: str | None = None
 
     def build(
         self, tokenizer: Any, prompt_ids: list[int] | None = None
@@ -490,9 +532,15 @@ def tool_call_constraint_spec(
     functions = _function_tools(tools)
     if not functions:
         return None
-    if tool_choice is not None and tool_choice != "auto":
+    if tool_choice is None or tool_choice == "auto":
+        normalized_choice = "auto"
+        require_call = False
+    elif tool_choice == "required":
+        normalized_choice = "required"
+        require_call = True
+    else:
         raise ResponseFormatError(
-            "strict tool calls support tool_choice 'auto' or 'none' only; "
+            "strict tool calls support tool_choice 'auto', 'required', or 'none' only; "
             f"got {tool_choice!r}"
         )
     if not LLGUIDANCE_AVAILABLE:
@@ -510,12 +558,16 @@ def tool_call_constraint_spec(
         _single_token_id(tokenizer, THINK_START) is not None
         and _single_token_id(tokenizer, THINK_END) is not None
     )
+    call_format = tool_call_format(tokenizer)
     # Key order inside each tool schema is part of its grammar (see
     # _grammar_schema_json), so the key keeps it rather than sorting it away.
     cache_key = "structtool:" + json.dumps(
         {
             "functions": [[name, schema] for name, schema in functions],
+            "tool_choice": normalized_choice,
             "think": include_think,
+            "format": call_format,
+            "pmax": _think_prelude_max_chars() if include_think else 0,
             "llg": LLGUIDANCE_VERSION,
             "json_options": _json_compile_options(),
         },
@@ -525,8 +577,19 @@ def tool_call_constraint_spec(
         cached = _GRAMMAR_CACHE.get(cache_key)
         if cached is not None:
             _GRAMMAR_CACHE.move_to_end(cache_key)
-            return ConstraintSpec(grammar=cached, source_type="tool_call_strict")
-    grammar = _tool_call_lark_grammar(functions, include_think=include_think)
+            return ConstraintSpec(
+                grammar=cached,
+                source_type="tool_call_strict",
+                tool_call_format=call_format,
+            )
+    if call_format == TOOL_CALL_FORMAT_QWEN_XML:
+        grammar = _tool_call_xml_lark_grammar(
+            functions, include_think=include_think, require_call=require_call
+        )
+    else:
+        grammar = _tool_call_lark_grammar(
+            functions, include_think=include_think, require_call=require_call
+        )
     err = _llg.LLMatcher.validate_grammar(grammar)
     if err:
         raise ResponseFormatError(f"unsupported tool schema: {err}")
@@ -534,7 +597,11 @@ def tool_call_constraint_spec(
         _GRAMMAR_CACHE[cache_key] = grammar
         while len(_GRAMMAR_CACHE) > _GRAMMAR_CACHE_MAX:
             _GRAMMAR_CACHE.popitem(last=False)
-    return ConstraintSpec(grammar=grammar, source_type="tool_call_strict")
+    return ConstraintSpec(
+        grammar=grammar,
+        source_type="tool_call_strict",
+        tool_call_format=call_format,
+    )
 
 
 def _function_tools(tools: Any) -> list[tuple[str, dict[str, Any]]]:
@@ -608,26 +675,24 @@ def _tool_call_lark_grammar(
     functions: list[tuple[str, dict[str, Any]]],
     *,
     include_think: bool,
+    require_call: bool = False,
 ) -> str:
     """Free text + forced tool-call envelopes as a lark grammar.
 
     Special tokens must appear at the rule level (llguidance rejects them
     inside terminals), and the closing marker must be a bare special-token
-    reference — inside a quoted string it would match bytes the special
+    reference. Inside a quoted string it would match bytes the special
     token never produces.
     """
-    alternatives = []
+    call_alternatives = []
     for name, schema in functions:
         name_inner = json.dumps(name)[1:-1]
         head = f'\n{{"name": "{name_inner}", "arguments": '
-        alternatives.append(
+        call_alternatives.append(
             f"TAG_TEXT <tool_call> {_lark_string(head)} %json "
             f"{_grammar_schema_json(schema)} {_lark_string('}')} "
             f"{_lark_string(chr(10))} </tool_call>"
         )
-    if include_think:
-        alternatives.append("TAG_TEXT <think> TAG_TEXT </think>")
-    seg = "seg: " + "\n   | ".join(alternatives)
     # The optional prelude closes a thinking block the chat template opened
     # inside the generation prompt (Qwen renders `<|im_start|>assistant\n
     # <think>\n`, so generation begins mid-think and must be allowed out).
@@ -635,7 +700,23 @@ def _tool_call_lark_grammar(
     prelude_terminal = (
         _prelude_terminal(_think_prelude_max_chars()) if include_think else ""
     )
-    start = "start: prelude? (seg)* tail\n" if include_think else "start: (seg)* tail\n"
+    if require_call:
+        call_seg = "call_seg: " + "\n        | ".join(call_alternatives) + "\n"
+        if include_think:
+            think_seg = "think_seg: TAG_TEXT <think> TAG_TEXT </think>\n"
+            seg = "seg: call_seg | think_seg\n"
+            start = "start: prelude? (think_seg)* call_seg (seg)* tail\n"
+        else:
+            think_seg = ""
+            seg = "seg: call_seg\n"
+            start = "start: call_seg (seg)* tail\n"
+        seg_block = f"{call_seg}{think_seg}{seg}"
+    else:
+        alternatives = list(call_alternatives)
+        if include_think:
+            alternatives.append("TAG_TEXT <think> TAG_TEXT </think>")
+        seg_block = "seg: " + "\n   | ".join(alternatives) + "\n"
+        start = "start: prelude? (seg)* tail\n" if include_think else "start: (seg)* tail\n"
     return (
         "%llguidance {}\n"
         f"{start}"
@@ -643,7 +724,339 @@ def _tool_call_lark_grammar(
         "tail: TAG_TEXT\n"
         "TAG_TEXT: /(.|\\n)*/\n"
         f"{prelude_terminal}"
-        f"{seg}\n"
+        f"{seg_block}"
+    )
+
+
+# A raw string parameter value plus the template's closing "\n</parameter>\n".
+# The lexeme holds the delimiter, so it ends at the first "\n</parameter>":
+# the value itself can never contain that text (no lexer backtracking is
+# needed, and no max_tokens/stop options that would break MTP rollback).
+_XML_STRVAL_TERMINAL = (
+    "XML_STRVAL: /(?s:.*)\\n<\\/parameter>\\n/"
+    " & ~/(?s:.*)\\n<\\/parameter>(?s:.){2,}/\n"
+)
+# A parameter key the schema does not declare. Same class as the server's
+# XML parser (omlx_bridge/tool_calling.py: "<parameter=([^>\s]+)>").
+_XML_KEY_TERMINAL = "XML_KEY: /[^>\\s]+/\n"
+# Name under which a %json subschema carries a copy of the tool's root
+# parameters schema, so "#/..." refs outside $defs/definitions still resolve.
+_XML_ROOT_DEF = "__mtplx_tool_root"
+# Keywords whose values are data, not subschemas: a "$ref" key in them is
+# not a reference.
+_XML_DATA_KEYWORDS = frozenset({"const", "enum", "default", "examples"})
+_XML_JSON_TYPES: tuple[tuple[type, str], ...] = (
+    (bool, "boolean"),
+    (str, "string"),
+    (int, "integer"),
+    (float, "number"),
+    (dict, "object"),
+    (list, "array"),
+)
+
+
+def _xml_json_type(value: Any) -> str:
+    if value is None:
+        return "null"
+    for py_type, name in _XML_JSON_TYPES:
+        if isinstance(value, py_type):
+            return name
+    return "unknown"
+
+
+def _xml_resolve_ref(ref: Any, root: dict[str, Any]) -> Any:
+    """The target of a local JSON pointer ref ("#" or "#/...") in ``root``.
+
+    Returns None when the ref is not local or does not resolve.
+    """
+    if not isinstance(ref, str) or not (ref == "#" or ref.startswith("#/")):
+        return None
+    node: Any = root
+    for part in ref[2:].split("/") if ref != "#" else []:
+        part = part.replace("~1", "/").replace("~0", "~")
+        if isinstance(node, dict) and part in node:
+            node = node[part]
+        elif isinstance(node, list) and part.isdigit() and int(part) < len(node):
+            node = node[int(part)]
+        else:
+            return None
+    return node
+
+
+def _xml_schema_types(
+    schema: Any,
+    root: dict[str, Any],
+    seen: frozenset[str] = frozenset(),
+) -> set[str] | None:
+    """The JSON types a parameter schema can admit, or None when unknown.
+
+    Only used to decide whether the template writes the value raw (a
+    string) or as JSON. The result is a superset: ``type`` and the
+    ``anyOf``/``oneOf``/``allOf`` branches are united, not intersected, so a
+    string is never missed. None means "anything" (no type keyword, ``{}``,
+    ``true``, an unresolvable or cyclic ``$ref``). Local ``$ref`` pointers
+    resolve against ``root``, the tool's parameters schema. A keyword with
+    the wrong JSON shape raises ResponseFormatError (a 400, as on the JSON
+    path) instead of a TypeError.
+    """
+    if not isinstance(schema, dict):
+        return None
+    known = False
+    types: set[str] = set()
+    ref = schema.get("$ref")
+    if ref is not None:
+        if not isinstance(ref, str):
+            raise ResponseFormatError("unsupported tool schema: '$ref' must be a string")
+        target = _xml_resolve_ref(ref, root)
+        if target is None or ref in seen:
+            return None
+        sub_types = _xml_schema_types(target, root, seen | {ref})
+        if sub_types is None:
+            return None
+        known = True
+        types |= sub_types
+    raw = schema.get("type")
+    if raw is not None:
+        if isinstance(raw, str):
+            types.add(raw)
+        elif isinstance(raw, list) and all(isinstance(t, str) for t in raw):
+            types.update(raw)
+        else:
+            raise ResponseFormatError(
+                "unsupported tool schema: 'type' must be a string or a list of strings"
+            )
+        known = True
+    for key in ("enum", "const"):
+        if key not in schema:
+            continue
+        values = schema[key] if key == "enum" else [schema[key]]
+        if not isinstance(values, list):
+            raise ResponseFormatError("unsupported tool schema: 'enum' must be an array")
+        types.update(_xml_json_type(v) for v in values)
+        known = True
+    for key in ("anyOf", "oneOf", "allOf"):
+        if key not in schema:
+            continue
+        branches = schema[key]
+        if not isinstance(branches, list):
+            raise ResponseFormatError(f"unsupported tool schema: '{key}' must be an array")
+        for branch in branches:
+            sub_types = _xml_schema_types(branch, root, seen)
+            if sub_types is None:
+                if key != "allOf":
+                    return None
+                continue
+            types |= sub_types
+            known = True
+    return types if known else None
+
+
+def _xml_rewrite_refs(node: Any) -> Any:
+    """``node`` with each "#/..." ref outside $defs/definitions moved under
+    the embedded root copy (see _XML_ROOT_DEF)."""
+    if isinstance(node, list):
+        return [_xml_rewrite_refs(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    out: dict[str, Any] = {}
+    for key, value in node.items():
+        if key == "$ref" and isinstance(value, str):
+            if value == "#":
+                value = f"#/$defs/{_XML_ROOT_DEF}"
+            elif value.startswith("#/") and not value.startswith(
+                ("#/$defs/", "#/definitions/")
+            ):
+                value = f"#/$defs/{_XML_ROOT_DEF}/{value[2:]}"
+            out[key] = value
+        elif key in _XML_DATA_KEYWORDS:
+            out[key] = value
+        else:
+            out[key] = _xml_rewrite_refs(value)
+    return out
+
+
+def _xml_needs_root(node: Any) -> bool:
+    if isinstance(node, list):
+        return any(_xml_needs_root(item) for item in node)
+    if not isinstance(node, dict):
+        return False
+    for key, value in node.items():
+        if key == "$ref" and isinstance(value, str):
+            if value == "#" or (
+                value.startswith("#/")
+                and not value.startswith(("#/$defs/", "#/definitions/"))
+            ):
+                return True
+        elif key not in _XML_DATA_KEYWORDS and _xml_needs_root(value):
+            return True
+    return False
+
+
+def _xml_json_subschema(sub: dict[str, Any], root: dict[str, Any]) -> dict[str, Any]:
+    """``sub`` as a standalone schema with the root context it needs.
+
+    A %json block compiles ``sub`` on its own, so it gets the root's
+    ``$defs``/``definitions`` (local refs keep working) and the root's
+    ``x-guidance`` (the JSON path applies it to the whole call). A ref into
+    the root outside those (for example "#/properties/a") is rewritten to a
+    copy of the root embedded under ``$defs``.
+    """
+    sub = dict(sub)
+    for defs_key in ("$defs", "definitions"):
+        if defs_key in root:
+            root_defs = root[defs_key]
+            if defs_key not in sub:
+                sub[defs_key] = root_defs
+            elif isinstance(root_defs, dict) and isinstance(sub[defs_key], dict):
+                sub[defs_key] = {**root_defs, **sub[defs_key]}
+    if "x-guidance" in root:
+        root_options = root["x-guidance"]
+        if not isinstance(root_options, dict):
+            raise ResponseFormatError("JSON Schema 'x-guidance' must be an object")
+        sub_options = sub.get("x-guidance", {})
+        if isinstance(sub_options, dict):
+            sub["x-guidance"] = {**root_options, **sub_options}
+    if _xml_needs_root(sub):
+        root_copy = {k: v for k, v in root.items() if k != "x-guidance"}
+        sub = _xml_rewrite_refs(sub)
+        defs = sub.get("$defs")
+        defs = dict(defs) if isinstance(defs, dict) else {}
+        defs[_XML_ROOT_DEF] = _xml_rewrite_refs(root_copy)
+        sub["$defs"] = defs
+    return sub
+
+
+def _xml_value_expr(sub: Any, root: dict[str, Any]) -> str:
+    """The grammar for one parameter value, closing delimiter included.
+
+    The template writes a string raw and anything else as JSON. So a value
+    whose schema could be a string (or whose type is unknown: no type,
+    ``{}``, a key in ``required`` with no ``properties`` entry, an enum or
+    const with a string member next to other types) takes the raw
+    XML_STRVAL, which also accepts every JSON text. An all-string enum or a
+    string const is a closed set of literals. Only a schema that cannot be
+    a string is compiled as %json.
+    """
+    close = _lark_string("\n</parameter>\n")
+    target = sub
+    seen: set[str] = set()
+    while (
+        isinstance(target, dict)
+        and "enum" not in target
+        and "const" not in target
+        and isinstance(target.get("$ref"), str)
+    ):
+        ref = target["$ref"]
+        resolved = _xml_resolve_ref(ref, root)
+        if ref in seen or not isinstance(resolved, dict):
+            break
+        seen.add(ref)
+        target = resolved
+    if isinstance(target, dict):
+        enum = target.get("enum")
+        if "const" in target:
+            enum = [target["const"]]
+        if isinstance(enum, list) and enum and all(isinstance(v, str) for v in enum):
+            options = " | ".join(_lark_string(v) for v in enum)
+            return f"({options}) {close}"
+    types = _xml_schema_types(sub, root)
+    if types is None or "string" in types or "unknown" in types:
+        return "XML_STRVAL"
+    if not isinstance(sub, dict):
+        return "XML_STRVAL"
+    return f"%json {_grammar_schema_json(_xml_json_subschema(sub, root))} {close}"
+
+
+def _xml_check_name(kind: str, text: str) -> None:
+    """Reject a name the XML parser cannot split back out ("[^>\\s]+")."""
+    if not text or any(ch == ">" or ch.isspace() for ch in text):
+        raise ResponseFormatError(
+            f"unsupported tool schema: {kind} {text!r} has '>' or whitespace, "
+            "which the Qwen XML tool-call format cannot carry"
+        )
+
+
+def _tool_call_xml_lark_grammar(
+    functions: list[tuple[str, dict[str, Any]]],
+    *,
+    include_think: bool,
+    require_call: bool = False,
+) -> str:
+    """Free text + forced Qwen3-Coder XML tool calls as a lark grammar.
+
+    Same outer structure as ``_tool_call_lark_grammar`` (prelude, think
+    segments, free tail). The body is fixed to the declared tool names.
+    Declared parameters (``properties``, then keys only in ``required``)
+    come in schema order: required ones are forced, optional ones can be
+    skipped. Unless ``additionalProperties`` is ``false``, any number of
+    undeclared parameters (raw values) can follow them. That generic key
+    can also spell a declared key (llguidance has no "any key but these"
+    for free text), so extras are loose. A schema with no properties and
+    no ``additionalProperties: false`` therefore takes any parameters.
+    """
+    rules: list[str] = []
+    call_alternatives = []
+    for index, (name, schema) in enumerate(functions):
+        _xml_check_name("tool name", name)
+        if not isinstance(schema.get("x-guidance", {}), dict):
+            # Same 400 as the JSON path, which compiles the root schema.
+            raise ResponseFormatError("JSON Schema 'x-guidance' must be an object")
+        properties = schema.get("properties")
+        properties = properties if isinstance(properties, dict) else {}
+        required = schema.get("required")
+        required = [k for k in required if isinstance(k, str)] if isinstance(required, list) else []
+        keys = list(properties) + list(dict.fromkeys(k for k in required if k not in properties))
+        parts = [_lark_string(f"\n<function={name}>\n")]
+        for p_index, key in enumerate(keys):
+            _xml_check_name("parameter key", key)
+            rule = f"c{index}_p{p_index}"
+            rules.append(
+                f"{rule}: {_lark_string('<parameter=')} "
+                f"{_lark_string(key + '>' + chr(10))} "
+                f"{_xml_value_expr(properties.get(key, {}), schema)}"
+            )
+            parts.append(rule if key in required else f"{rule}?")
+        if schema.get("additionalProperties") is not False:
+            rules.append(
+                f"c{index}_x: {_lark_string('<parameter=')} XML_KEY "
+                f"{_lark_string('>' + chr(10))} XML_STRVAL"
+            )
+            parts.append(f"c{index}_x*")
+        parts.append(_lark_string("</function>\n"))
+        rules.append(f"c{index}: " + " ".join(parts))
+        call_alternatives.append(f"TAG_TEXT <tool_call> c{index} </tool_call>")
+    prelude = "prelude: PRELUDE_TEXT </think>\n" if include_think else ""
+    prelude_terminal = (
+        _prelude_terminal(_think_prelude_max_chars()) if include_think else ""
+    )
+    if require_call:
+        call_seg = "call_seg: " + "\n        | ".join(call_alternatives) + "\n"
+        if include_think:
+            think_seg = "think_seg: TAG_TEXT <think> TAG_TEXT </think>\n"
+            seg = "seg: call_seg | think_seg\n"
+            start = "start: prelude? (think_seg)* call_seg (seg)* tail\n"
+        else:
+            think_seg = ""
+            seg = "seg: call_seg\n"
+            start = "start: call_seg (seg)* tail\n"
+        seg_block = f"{call_seg}{think_seg}{seg}"
+    else:
+        alternatives = list(call_alternatives)
+        if include_think:
+            alternatives.append("TAG_TEXT <think> TAG_TEXT </think>")
+        seg_block = "seg: " + "\n   | ".join(alternatives) + "\n"
+        start = "start: prelude? (seg)* tail\n" if include_think else "start: (seg)* tail\n"
+    return (
+        "%llguidance {}\n"
+        f"{start}"
+        f"{prelude}"
+        "tail: TAG_TEXT\n"
+        "TAG_TEXT: /(.|\\n)*/\n"
+        f"{prelude_terminal}"
+        f"{_XML_STRVAL_TERMINAL}"
+        f"{_XML_KEY_TERMINAL}"
+        f"{seg_block}"
+        + "".join(rule + "\n" for rule in rules)
     )
 
 
