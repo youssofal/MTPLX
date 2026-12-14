@@ -66,6 +66,30 @@ def test_moe_rows_install_draft_layer_binds_standalone_without_trunk_served(
         }
 
         empty_layer = SimpleNamespace(mlp=None)
+        if not launch_cuts.on_gpu():
+            assert moe_rows.install_draft_layer(empty_layer) == {
+                "cut": moe_rows.DRAFT_CUT,
+                "bound": False,
+                "reason": "switch off or probe failed",
+            }
+            assert launch_cuts.requested(moe_rows.DRAFT_CUT) is True
+            assert launch_cuts.requested(moe_rows.JOINED_CUT) is True
+            monkeypatch.setenv(launch_cuts.ENV, f"a,-{moe_rows.DRAFT_CUT}")
+            assert launch_cuts.requested(moe_rows.DRAFT_CUT) is False
+            assert moe_rows._SERVED == {}
+            return
+
+        for off_switch in ("0", f"a,-{moe_rows.DRAFT_CUT}", f"a,-{moe_rows.JOINED_CUT}"):
+            launch_cuts.reset_for_tests()
+            monkeypatch.setenv(launch_cuts.ENV, off_switch)
+            assert moe_rows.install_draft_layer(empty_layer) == {
+                "cut": moe_rows.DRAFT_CUT,
+                "bound": False,
+                "reason": "switch off or probe failed",
+            }
+
+        launch_cuts.reset_for_tests()
+        monkeypatch.delenv(launch_cuts.ENV, raising=False)
         empty_rep = moe_rows.install_draft_layer(empty_layer)
         assert empty_rep["bound"] is False
         assert empty_rep["reason"] == "no draft head expert block"
@@ -75,7 +99,6 @@ def test_moe_rows_install_draft_layer_binds_standalone_without_trunk_served(
         probed_seeds: list[int] = []
         import mtplx.qwen4_m4_stage3 as stage3
 
-        monkeypatch.setattr(launch_cuts, "serves", lambda cut: cut == moe_rows.DRAFT_CUT)
         monkeypatch.setattr(stage3, "_validate_block_contract", lambda blk, index=0: "fake_pack")
         monkeypatch.setattr(moe_rows._shared, "geometry_of", lambda blk, layer=None: "fake_geom")
         monkeypatch.setattr(moe_rows._shared, "_contract", lambda blk: None)

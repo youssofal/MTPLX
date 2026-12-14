@@ -545,7 +545,10 @@ def test_gdn_rows_slot20_abi_and_reuse_recurrent_state_batched(batch: int, hv: i
 
 
 def test_gdn_rows_forward_cpu_prefill_and_state_dtype_guards(monkeypatch) -> None:
+    prev_device = mx.default_device()
+    monkeypatch.delenv(launch_cuts.ENV, raising=False)
     launch_cuts.reset_for_tests()
+    gdn_rows_fused.reset_for_tests()
     try:
         dummy = SimpleNamespace(
             _mtplx_gdn_rows=frozenset({gdn_rows_fused.COMPILED, gdn_rows_fused.EAGER_VERIFY}),
@@ -560,11 +563,11 @@ def test_gdn_rows_forward_cpu_prefill_and_state_dtype_guards(monkeypatch) -> Non
         a = mx.zeros((4, 3, 32), dtype=mx.bfloat16)
         b = mx.zeros((4, 3, 32), dtype=mx.bfloat16)
 
-        monkeypatch.setattr(mx, "default_device", lambda: mx.cpu)
+        mx.set_default_device(mx.cpu)
         with launch_cuts.traced_body():
             assert gdn_rows_fused.forward(dummy, x, qkv, z, a, b, None, None) is None
 
-        monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
+        mx.set_default_device(prev_device)
         with attention_phase("prefill"):
             assert gdn_rows_fused.forward(dummy, x, qkv, z, a, b, None, None) is None
         with launch_cuts.traced_body():
@@ -575,15 +578,30 @@ def test_gdn_rows_forward_cpu_prefill_and_state_dtype_guards(monkeypatch) -> Non
             x_b17 = mx.zeros((17, 4, 2048), dtype=mx.bfloat16)
             assert gdn_rows_fused.forward(dummy, x_b17, mx.zeros((17, 4, 8192), dtype=mx.bfloat16), mx.zeros((17, 4, 4096), dtype=mx.bfloat16), mx.zeros((17, 4, 32), dtype=mx.bfloat16), mx.zeros((17, 4, 32), dtype=mx.bfloat16), None, None) is None
 
-        # Non-float32 delta state must decline cleanly and record a decline.
-        monkeypatch.setattr(launch_cuts, "serves", lambda _cut: True)
+        # Non-float32 delta state must decline cleanly and record a decline on GPU;
+        # on genuine CPU-only, admission itself refuses cleanly.
         cache_bad_state = gdn_rows_fused._Cache(
             mx.zeros((4, 3, 8192), dtype=mx.bfloat16),
             mx.zeros((4, 32, 128, 128), dtype=mx.bfloat16),
         )
-        with launch_cuts.traced_body():
-            assert gdn_rows_fused.forward(dummy, x, qkv, z, a, b, None, cache_bad_state) is None
-        assert launch_cuts.report()[gdn_rows_fused.CUT]["declined"].get("the delta state is not float32", 0) >= 1
+        if launch_cuts.on_gpu():
+            assert launch_cuts.serves(gdn_rows_fused.CUT) is True, launch_cuts.report()[
+                gdn_rows_fused.CUT
+            ]["off_reason"]
+            monkeypatch.setenv(launch_cuts.ENV, f"a,-{gdn_rows_fused.CUT}")
+            with launch_cuts.traced_body():
+                assert gdn_rows_fused.forward(dummy, x, qkv, z, a, b, None, cache_bad_state) is None
+            assert launch_cuts.report()[gdn_rows_fused.CUT]["declined"].get("the delta state is not float32", 0) == 0
+
+            monkeypatch.delenv(launch_cuts.ENV, raising=False)
+            with launch_cuts.traced_body():
+                assert gdn_rows_fused.forward(dummy, x, qkv, z, a, b, None, cache_bad_state) is None
+            assert launch_cuts.report()[gdn_rows_fused.CUT]["declined"].get("the delta state is not float32", 0) >= 1
+        else:
+            assert launch_cuts.serves(gdn_rows_fused.CUT) is False
+            with launch_cuts.traced_body():
+                assert gdn_rows_fused.forward(dummy, x, qkv, z, a, b, None, cache_bad_state) is None
+            assert launch_cuts.report()[gdn_rows_fused.CUT]["declined"].get("the delta state is not float32", 0) == 0
 
         # Direct rows_step enforces stock_conv=True and live B=2..16, S=1..4 for B > 1.
         conv_w = mx.zeros((8192, 4), dtype=mx.bfloat16)
@@ -609,26 +627,31 @@ def test_gdn_rows_forward_cpu_prefill_and_state_dtype_guards(monkeypatch) -> Non
                     eps=1e-6, context=gdn_rows_fused.COMPILED, threads=512, stock_conv=True,
                 )
     finally:
+        mx.set_default_device(prev_device)
+        gdn_rows_fused.reset_for_tests()
         launch_cuts.reset_for_tests()
 
 
 def test_gdn_rows_batched_probe_failure_and_exception_preserve_solo(monkeypatch) -> None:
     """A batched probe exception or mismatch must never disable the solo cut."""
 
-    from mtplx.kernels import gdn_conv_norm
-
-    for mode in ("raise", "mismatch"):
-        monkeypatch.setenv(launch_cuts.ENV, f"a,+{gdn_rows_fused.CUT}")
+    monkeypatch.setenv(launch_cuts.ENV, f"a,+{gdn_rows_fused.CUT}")
+    if not launch_cuts.on_gpu():
         launch_cuts.reset_for_tests()
         gdn_rows_fused.reset_for_tests()
         try:
-            monkeypatch.setattr(launch_cuts, "on_gpu", lambda: True)
-            monkeypatch.setattr(gdn_rows_fused, "_library_ops", lambda: ("", None))
-            monkeypatch.setattr(gdn_conv_norm, "gdn_probe_dtypes", lambda _dt=None: (mx.bfloat16,))
-            monkeypatch.setattr(gdn_conv_norm, "device_supports_gdn_conv_norm_rows", lambda _dt: True)
-            monkeypatch.setattr(gdn_rows_fused, "_build_tables", lambda _dt: None)
-            monkeypatch.setattr(gdn_rows_fused, "_serving_threads_for", lambda _dt=None: 512)
-            monkeypatch.setattr(gdn_rows_fused, "_PROBE_GEOMETRIES", ())
+            assert launch_cuts.serves(gdn_rows_fused.CUT) is False
+            assert gdn_rows_fused.engagement()["batched_proved"] is False
+            assert gdn_rows_fused._PROBING[0] is False
+        finally:
+            gdn_rows_fused.reset_for_tests()
+            launch_cuts.reset_for_tests()
+        return
+
+    for mode in ("raise", "mismatch"):
+        launch_cuts.reset_for_tests()
+        gdn_rows_fused.reset_for_tests()
+        try:
             if mode == "raise":
                 monkeypatch.setattr(
                     gdn_rows_fused, "_probe_batched",
@@ -660,20 +683,41 @@ def test_gdn_rows_install_skips_s9_and_isolates_batched_contexts(monkeypatch) ->
             dt_bias=mx.zeros((1,), dtype=mx.bfloat16),
         )
 
-    for scenario in ("all_ok", "eager_batched_fails", "batched_unproved"):
-        launch_cuts.reset_for_tests()
-        gdn_rows_fused.reset_for_tests()
-        try:
+    monkeypatch.delenv(launch_cuts.ENV, raising=False)
+    launch_cuts.reset_for_tests()
+    gdn_rows_fused.reset_for_tests()
+    try:
+        if not launch_cuts.on_gpu():
+            monkeypatch.setattr(gdn_rows_fused, "_gdn_modules", lambda _m: [_make_stub_layer()])
+            rep_cpu = gdn_rows_fused.install(SimpleNamespace())
+            assert rep_cpu["installed"] is False
+            assert rep_cpu["bound"] == 0
+            assert rep_cpu["batched_bound"] == 0
+            assert launch_cuts.serves(gdn_rows_fused.CUT) is False
+            assert launch_cuts.requested(gdn_rows_fused.CUT) is True
+            monkeypatch.setenv(launch_cuts.ENV, f"a,-{gdn_rows_fused.CUT}")
+            assert launch_cuts.requested(gdn_rows_fused.CUT) is False
+            return
+
+        with monkeypatch.context() as off_mp:
+            off_mp.setenv(launch_cuts.ENV, f"a,-{gdn_rows_fused.CUT}")
+            off_mp.setattr(gdn_rows_fused, "_gdn_modules", lambda _m: [_make_stub_layer()])
+            rep_off = gdn_rows_fused.install(SimpleNamespace())
+            assert rep_off["installed"] is False
+            assert rep_off["bound"] == 0
+            assert rep_off["batched_bound"] == 0
+
+        assert launch_cuts.serves(gdn_rows_fused.CUT) is True, launch_cuts.report()[
+            gdn_rows_fused.CUT
+        ]["off_reason"]
+
+        for scenario in ("all_ok", "eager_batched_fails", "batched_unproved"):
+            gdn_rows_fused.reset_for_tests()
             layers = [_make_stub_layer(), _make_stub_layer()]
             layer_ids = {id(layer): idx for idx, layer in enumerate(layers)}
             probed: list[tuple[int, int, int, str]] = []
             gdn_rows_fused._STATE["batched_proved"] = scenario != "batched_unproved"
             gdn_rows_fused._STATE["batched_reason"] = None if scenario != "batched_unproved" else "probe failed"
-            monkeypatch.setattr(gdn_rows_fused, "_gdn_modules", lambda _m: layers)
-            monkeypatch.setattr(launch_cuts, "serves", lambda _cut: True)
-            monkeypatch.setattr(gdn_rows_fused, "_static_reason", lambda _mod: None)
-            monkeypatch.setattr(gdn_rows_fused, "_build_tables", lambda _dt: None)
-            monkeypatch.setattr(gdn_rows_fused, "decay_check", lambda _a, _b: None)
 
             def _fake_layer_case(mod, rows, context, _seed, *, batch=1):
                 idx = layer_ids[id(mod)]
@@ -682,8 +726,13 @@ def test_gdn_rows_install_skips_s9_and_isolates_batched_contexts(monkeypatch) ->
                     return "output differs"
                 return None
 
-            monkeypatch.setattr(gdn_rows_fused, "_layer_case", _fake_layer_case)
-            rep = gdn_rows_fused.install(SimpleNamespace())
+            with monkeypatch.context() as mp:
+                mp.setattr(gdn_rows_fused, "_gdn_modules", lambda _m: layers)
+                mp.setattr(gdn_rows_fused, "_static_reason", lambda _mod: None)
+                mp.setattr(gdn_rows_fused, "_build_tables", lambda _dt: None)
+                mp.setattr(gdn_rows_fused, "decay_check", lambda _a, _b: None)
+                mp.setattr(gdn_rows_fused, "_layer_case", _fake_layer_case)
+                rep = gdn_rows_fused.install(SimpleNamespace())
 
             # Batched never probes S > 4 (no wasted S=9 probe) and never creates shared max_s attr.
             batched_probes = [p for p in probed if p[1] > 1]
@@ -706,9 +755,9 @@ def test_gdn_rows_install_skips_s9_and_isolates_batched_contexts(monkeypatch) ->
                 assert rep["batched_bound"] == 0
                 assert batched_probes == []
                 assert all(layer._mtplx_gdn_rows_batched is None for layer in layers)
-        finally:
-            gdn_rows_fused.reset_for_tests()
-            launch_cuts.reset_for_tests()
+    finally:
+        gdn_rows_fused.reset_for_tests()
+        launch_cuts.reset_for_tests()
 
 
 def test_gdn_rows_inline_silu_fallback_declines_and_keeps_slot21(monkeypatch) -> None:
@@ -717,15 +766,16 @@ def test_gdn_rows_inline_silu_fallback_declines_and_keeps_slot21(monkeypatch) ->
     launch_cuts.reset_for_tests()
     gdn_rows_fused.reset_for_tests()
     try:
-        monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
-        monkeypatch.setattr(mx.metal, "is_available", lambda: True)
         monkeypatch.setattr(
             gdn_rows_fused, "silu_check",
             lambda _dt, _ctx=gdn_rows_fused.COMPILED: (_ for _ in ()).throw(RuntimeError("silu boom")),
         )
         assert gdn_rows_fused._probe_inline_silu(mx.bfloat16, gdn_rows_fused.COMPILED) is False
         declined = launch_cuts.report()[gdn_rows_fused.CUT]["declined"]
-        assert any(k.startswith("inline_silu_fallback:") for k in declined), declined
+        if launch_cuts.on_gpu():
+            assert any(k.startswith("inline_silu_fallback:") for k in declined), declined
+        else:
+            assert declined == {}
 
         captured: list[dict] = []
         monkeypatch.setattr(

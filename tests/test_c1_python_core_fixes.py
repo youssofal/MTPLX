@@ -54,7 +54,7 @@ def _force_cpu_device():
     prev = mx.default_device()
     mx.set_default_device(mx.cpu)
     try:
-        yield
+        yield prev
     finally:
         mx.set_default_device(prev)
 
@@ -924,6 +924,7 @@ def test_c1_2_verify_kernels_and_nax_verify_omit_explicit_contiguous() -> None:
 
 def test_c1_3_dense_verify_cut_admits_exact_draft_and_post_head_bind(
     monkeypatch: pytest.MonkeyPatch,
+    _force_cpu_device: Any,
 ) -> None:
     """Dense QWEN3_5 verify_cut admission must include exact_draft_step &
     exact_proposal_chain, and bind_after_head_install must bind after the MTP
@@ -944,7 +945,8 @@ def test_c1_3_dense_verify_cut_admits_exact_draft_and_post_head_bind(
         installed_calls.append((rt, proofs)),
         setattr(rt, "_mtplx_exact_draft", "bound_step"),
     ))
-    monkeypatch.setattr(launch_cuts, "serves", lambda name: name == draft_step.CUT)
+    monkeypatch.delenv(launch_cuts.ENV, raising=False)
+    launch_cuts.reset_for_tests()
 
     text_without_mtp = SimpleNamespace()
     rt = SimpleNamespace(
@@ -959,11 +961,33 @@ def test_c1_3_dense_verify_cut_admits_exact_draft_and_post_head_bind(
     assert installed_calls == []
     assert getattr(rt, "_mtplx_exact_draft", None) is None
 
-    # Now attach MTP head and run post-head binding.
+    # Attach MTP head: CPU default device refuses admission cleanly.
     text_without_mtp.mtp = SimpleNamespace(layers=[SimpleNamespace()])
-    assert draft_step.bind_after_head_install(rt) is True
-    assert len(installed_calls) == 1
-    assert getattr(rt, "_mtplx_exact_draft", None) == "bound_step"
-    # Idempotent once bound.
-    assert draft_step.bind_after_head_install(rt) is True
-    assert len(installed_calls) == 1
+    assert draft_step.bind_after_head_install(rt) is False
+    assert installed_calls == []
+
+    try:
+        if _force_cpu_device == mx.gpu and mx.metal.is_available():
+            mx.set_default_device(_force_cpu_device)
+            for off_switch in ("0", f"a,-{draft_step.CUT}"):
+                monkeypatch.setenv(launch_cuts.ENV, off_switch)
+                assert draft_step.bind_after_head_install(rt) is False
+                assert installed_calls == []
+            monkeypatch.delenv(launch_cuts.ENV, raising=False)
+            assert draft_step.bind_after_head_install(rt) is True
+            assert len(installed_calls) == 1
+            assert getattr(rt, "_mtplx_exact_draft", None) == "bound_step"
+            # Idempotent once bound.
+            assert draft_step.bind_after_head_install(rt) is True
+            assert len(installed_calls) == 1
+        else:
+            assert launch_cuts.serves(draft_step.CUT) is False
+            assert launch_cuts.requested(draft_step.CUT) is True
+            monkeypatch.setenv(launch_cuts.ENV, f"a,-{draft_step.CUT}")
+            assert launch_cuts.requested(draft_step.CUT) is False
+            rt._mtplx_exact_draft = "bound_step"
+            assert draft_step.bind_after_head_install(rt) is True
+            assert installed_calls == []
+    finally:
+        mx.set_default_device(mx.cpu)
+        launch_cuts.reset_for_tests()

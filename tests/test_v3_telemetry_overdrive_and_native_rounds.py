@@ -55,7 +55,7 @@ def _cpu_and_forbid_live(monkeypatch: pytest.MonkeyPatch):
     mx.set_default_device(mx.cpu)
     monkeypatch.setenv("MTPLX_THERMALFORGE_FORBID_LIVE", "1")
     try:
-        yield
+        yield prev
     finally:
         mx.set_default_device(prev)
 
@@ -994,38 +994,86 @@ def test_p1_3_max_session_serializes_slow_reassert_and_suspends_on_idle(
 
 def test_p1_4_moe_rows_draft_head_proves_and_engages_in_compiled_step_body(
     monkeypatch: pytest.MonkeyPatch,
+    _cpu_and_forbid_live: Any,
 ) -> None:
     import mtplx.qwen4_m4_stage3 as stage3
 
+    real_on_gpu = _cpu_and_forbid_live == mx.gpu and bool(mx.metal.is_available())
     monkeypatch.delenv(launch_cuts.ENV, raising=False)
     launch_cuts.reset_for_tests()
     moe_rows.reset_state()
     try:
-        monkeypatch.setattr(launch_cuts, "serves", lambda cut: cut == moe_rows.DRAFT_CUT)
-        monkeypatch.setattr(stage3, "_validate_block_contract", lambda blk, index=0: "pack")
-        monkeypatch.setattr(moe_rows._shared, "geometry_of", lambda blk, layer=None: "geom")
-        monkeypatch.setattr(moe_rows._shared, "_contract", lambda blk: None)
-        monkeypatch.setattr(moe_rows, "_joined_reason", lambda blk: None)
-        monkeypatch.setattr(moe_rows, "_joined_down_reason", lambda blk: None)
-        monkeypatch.setattr(moe_rows, "_ensure_tables_ready", lambda dt=mx.bfloat16: None)
-        monkeypatch.setattr(moe_rows, "_tables", lambda ctx, dt=mx.bfloat16: (None, None))
-        monkeypatch.setattr(moe_rows, "_draft_case", lambda blk, seed, geom=None: None)
-
-        compiled_seeds: list[int] = []
-        monkeypatch.setattr(
-            moe_rows,
-            "_draft_case_compiled",
-            lambda blk, seed, geom=None: compiled_seeds.append(int(seed)) or None,
-        )
         fake_mlp = SimpleNamespace(
             shared_expert=SimpleNamespace(gu_scales=mx.zeros((1,), dtype=mx.bfloat16))
         )
         layer = SimpleNamespace(mlp=fake_mlp)
-        rep = moe_rows.install_draft_layer(layer)
-        assert rep == {"cut": moe_rows.DRAFT_CUT, "bound": True, "reason": None}
-        assert compiled_seeds == [8901, 8902, 8903]
-        assert getattr(layer, moe_rows._DRAFT_COMPILED_ATTR) == "joined"
-        assert moe_rows.draft_engagement()["compiled_bound"] is True
+
+        # CPU default device refuses draft-head admission cleanly.
+        assert moe_rows.install_draft_layer(layer) == {
+            "cut": moe_rows.DRAFT_CUT,
+            "bound": False,
+            "reason": "switch off or probe failed",
+        }
+
+        if real_on_gpu:
+            mx.set_default_device(_cpu_and_forbid_live)
+            for off_switch in ("0", f"a,-{moe_rows.DRAFT_CUT}", f"a,-{moe_rows.JOINED_CUT}"):
+                launch_cuts.reset_for_tests()
+                monkeypatch.setenv(launch_cuts.ENV, off_switch)
+                assert moe_rows.install_draft_layer(layer) == {
+                    "cut": moe_rows.DRAFT_CUT,
+                    "bound": False,
+                    "reason": "switch off or probe failed",
+                }
+            launch_cuts.reset_for_tests()
+            monkeypatch.delenv(launch_cuts.ENV, raising=False)
+            assert launch_cuts.serves(moe_rows.DRAFT_CUT) is True, launch_cuts.report()[
+                moe_rows.DRAFT_CUT
+            ]["off_reason"]
+
+            monkeypatch.setattr(stage3, "_validate_block_contract", lambda blk, index=0: "pack")
+            monkeypatch.setattr(moe_rows._shared, "geometry_of", lambda blk, layer=None: "geom")
+            monkeypatch.setattr(moe_rows._shared, "_contract", lambda blk: None)
+            monkeypatch.setattr(moe_rows, "_joined_reason", lambda blk: None)
+            monkeypatch.setattr(moe_rows, "_joined_down_reason", lambda blk: None)
+            monkeypatch.setattr(moe_rows, "_ensure_tables_ready", lambda dt=mx.bfloat16: None)
+            monkeypatch.setattr(moe_rows, "_tables", lambda ctx, dt=mx.bfloat16: (None, None))
+            monkeypatch.setattr(moe_rows, "_draft_case", lambda blk, seed, geom=None: None)
+
+            compiled_seeds: list[int] = []
+            monkeypatch.setattr(
+                moe_rows,
+                "_draft_case_compiled",
+                lambda blk, seed, geom=None: compiled_seeds.append(int(seed)) or None,
+            )
+            rep = moe_rows.install_draft_layer(layer)
+            assert rep == {"cut": moe_rows.DRAFT_CUT, "bound": True, "reason": None}
+            assert compiled_seeds == [8901, 8902, 8903]
+            assert getattr(layer, moe_rows._DRAFT_COMPILED_ATTR) == "joined"
+            assert moe_rows.draft_engagement()["compiled_bound"] is True
+
+            # When compiled proof fails, compiled context declines cleanly.
+            monkeypatch.setattr(
+                moe_rows,
+                "_draft_case_compiled",
+                lambda blk, seed, geom=None: "bit mismatch",
+            )
+            layer_fail = SimpleNamespace(mlp=fake_mlp)
+            moe_rows.install_draft_layer(layer_fail)
+            assert getattr(layer_fail, moe_rows._DRAFT_ATTR) == "joined"
+            assert getattr(layer_fail, moe_rows._DRAFT_COMPILED_ATTR) is None
+        else:
+            assert launch_cuts.serves(moe_rows.DRAFT_CUT) is False
+            assert launch_cuts.requested(moe_rows.DRAFT_CUT) is True
+            assert launch_cuts.requested(moe_rows.JOINED_CUT) is True
+            monkeypatch.setenv(launch_cuts.ENV, f"a,-{moe_rows.DRAFT_CUT}")
+            assert launch_cuts.requested(moe_rows.DRAFT_CUT) is False
+            monkeypatch.delenv(launch_cuts.ENV, raising=False)
+            setattr(layer, moe_rows._DRAFT_ATTR, "joined")
+            setattr(layer, moe_rows._DRAFT_COMPILED_ATTR, "joined")
+            layer_fail = SimpleNamespace(mlp=fake_mlp)
+            setattr(layer_fail, moe_rows._DRAFT_ATTR, "joined")
+            setattr(layer_fail, moe_rows._DRAFT_COMPILED_ATTR, None)
 
         with attention_phase("unknown"), compiled_step_body():
             assert moe_rows.draft_form(layer, 1, mx.bfloat16) == "joined"
@@ -1036,16 +1084,6 @@ def test_p1_4_moe_rows_draft_head_proves_and_engages_in_compiled_step_body(
         with attention_phase("prefill"), compiled_step_body():
             assert moe_rows.draft_form(layer, 1, mx.bfloat16) is None
 
-        # When compiled proof fails, compiled context declines cleanly.
-        monkeypatch.setattr(
-            moe_rows,
-            "_draft_case_compiled",
-            lambda blk, seed, geom=None: "bit mismatch",
-        )
-        layer_fail = SimpleNamespace(mlp=fake_mlp)
-        moe_rows.install_draft_layer(layer_fail)
-        assert getattr(layer_fail, moe_rows._DRAFT_ATTR) == "joined"
-        assert getattr(layer_fail, moe_rows._DRAFT_COMPILED_ATTR) is None
         with attention_phase("unknown"), compiled_step_body():
             assert moe_rows.draft_form(layer_fail, 1, mx.bfloat16) is None
         with attention_phase("unknown"):
@@ -1073,6 +1111,7 @@ def test_p1_4_moe_rows_draft_head_proves_and_engages_in_compiled_step_body(
                 moe_rows.forward(fake_mlp, x_dummy, x_dummy, x_dummy, launch_cuts.EAGER_PLAIN, "joined")
         assert seen_ctx == [launch_cuts.COMPILED]
     finally:
+        mx.set_default_device(mx.cpu)
         launch_cuts.reset_for_tests()
         moe_rows.reset_state()
 

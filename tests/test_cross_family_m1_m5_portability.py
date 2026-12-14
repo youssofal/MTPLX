@@ -32,6 +32,7 @@ import mlx.nn as nn
 import pytest
 
 from mtplx import nax_detect
+from mtplx.attention_context import attention_phase
 from mtplx.backends import fences
 from mtplx.kernels import gdn_rows_fused, hc_prefill, launch_cuts
 from mtplx.models import qwen35_v3_wiring as wiring
@@ -548,7 +549,6 @@ def test_gdn_rows_fused_threadgroup_m1_clamp_and_zero_fail_closed(monkeypatch, c
     monkeypatch.setattr(gdn_rows_fused, "_kernel", _fake_kernel)
     monkeypatch.setattr(gdn_rows_fused, "beta_table", lambda dt: dt)
     monkeypatch.setattr(gdn_rows_fused, "gate_table", lambda dt, ctx: (dt, ctx))
-    monkeypatch.setattr(launch_cuts, "declined", launch_cuts.declined)
     launch_cuts.reset_for_tests()
 
     with mx.stream(mx.cpu):
@@ -779,17 +779,25 @@ def test_fences_hw_detect_exception_logs_warning_and_counts_decline(monkeypatch,
     assert fences.declines()["v3_hw_detect"]["nax_detect_failed:RuntimeError"] == 1
 
 
-def test_gdn_rows_fused_wide_gate_and_layout_probe_warn_and_count_decline(monkeypatch, caplog) -> None:
+def test_gdn_rows_fused_wide_gate_and_layout_probe_warn_and_count_decline(monkeypatch, caplog, request) -> None:
+    on_gpu = launch_cuts.on_gpu()
+    monkeypatch.delenv(launch_cuts.ENV, raising=False)
     launch_cuts.reset_for_tests()
     gdn_rows_fused.reset_for_tests()
+    request.addfinalizer(launch_cuts.reset_for_tests)
+    request.addfinalizer(gdn_rows_fused.reset_for_tests)
+    if on_gpu:
+        assert launch_cuts.serves(gdn_rows_fused.CUT) is True, launch_cuts.report()[
+            gdn_rows_fused.CUT
+        ]["off_reason"]
+    else:
+        assert launch_cuts.serves(gdn_rows_fused.CUT) is False
 
     # 1. forward() wide S>8 requires explicit qualification in BOTH Lossless and S-Mode
     # (never dispatches an unqualified wide kernel in S-Mode), while a qualified wide
     # width passes the wide gate and dispatches rows_step(..., stock_conv=True).
     from mtplx.kernels import nax_verify_qmm
 
-    monkeypatch.setattr(launch_cuts, "call_context", lambda: launch_cuts.EAGER_VERIFY)
-    monkeypatch.setattr(launch_cuts, "serves", lambda _cut: True)
     dispatched: list[tuple[int, bool]] = []
 
     def _fake_rows_step(*args, **kwargs):
@@ -807,7 +815,7 @@ def test_gdn_rows_fused_wide_gate_and_layout_probe_warn_and_count_decline(monkey
             )
 
     monkeypatch.setattr(gdn_rows_fused, "rows_step", _fake_rows_step)
-    with mx.stream(mx.cpu):
+    with mx.stream(mx.cpu), attention_phase("decode_verify"):
         fake_layer = SimpleNamespace(
             _mtplx_gdn_rows=frozenset({launch_cuts.EAGER_VERIFY}),
             _mtplx_gdn_rows_wide=frozenset({(launch_cuts.EAGER_VERIFY, 7)}),
@@ -849,18 +857,37 @@ def test_gdn_rows_fused_wide_gate_and_layout_probe_warn_and_count_decline(monkey
                 ) is None
         assert dispatched == []
 
-        # Qualified wide width (S=7, and after qualifying S=9) succeeds cleanly.
+        # Qualified wide width (S=7, and after qualifying S=9): GPU dispatches under
+        # default launch_cuts.ENV and refuses under rollback; CPU-only refuses cleanly.
         fake_layer._mtplx_gdn_rows_wide = frozenset(
             {(launch_cuts.EAGER_VERIFY, 7), (launch_cuts.EAGER_VERIFY, 9)}
         )
         dummy_9 = mx.zeros((1, 9, 64), dtype=mx.float16)
-        out_9 = gdn_rows_fused.forward(
-            fake_layer, dummy_9, dummy_9, dummy_9, dummy_9, dummy_9, None, _FakeCache()
-        )
-        assert out_9 is not None
-        assert dispatched == [(9, True)]
+        if on_gpu:
+            for off_switch in ("0", f"a,-{gdn_rows_fused.CUT}"):
+                monkeypatch.setenv(launch_cuts.ENV, off_switch)
+                assert gdn_rows_fused.forward(
+                    fake_layer, dummy_9, dummy_9, dummy_9, dummy_9, dummy_9, None, _FakeCache()
+                ) is None
+            assert dispatched == []
+            monkeypatch.delenv(launch_cuts.ENV, raising=False)
+            out_9 = gdn_rows_fused.forward(
+                fake_layer, dummy_9, dummy_9, dummy_9, dummy_9, dummy_9, None, _FakeCache()
+            )
+            assert out_9 is not None
+            assert dispatched == [(9, True)]
+        else:
+            assert gdn_rows_fused.forward(
+                fake_layer, dummy_9, dummy_9, dummy_9, dummy_9, dummy_9, None, _FakeCache()
+            ) is None
+            assert dispatched == []
+            assert launch_cuts.requested(gdn_rows_fused.CUT) is True
+            monkeypatch.setenv(launch_cuts.ENV, f"a,-{gdn_rows_fused.CUT}")
+            assert launch_cuts.requested(gdn_rows_fused.CUT) is False
+            monkeypatch.delenv(launch_cuts.ENV, raising=False)
 
     # 2. _serving_threads_for() layout failure -> warning + decline counter for each layout, returns 0.
+    launch_cuts.reset_for_tests()
     caplog.clear()
     monkeypatch.setattr(gdn_rows_fused, "rows_step", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("tg refused")))
     gdn_rows_fused.serving_threads.cache_clear()
