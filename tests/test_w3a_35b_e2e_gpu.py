@@ -179,7 +179,10 @@ def _clean_v3_env(monkeypatch) -> None:
         "MTPLX_ROUND_PROGRAM",
         "MTPLX_SMODE_KV_CROSSOVER",
         "MTPLX_SMODE_PREFILL_W4A8_MIN_PROMPT_LEN",
+        "MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX",
+        "MTPLX_SMODE_FORCE_GDN_ROUNDTRIP",
         "MTPLX_SMODE_KV_TAIL_TOKENS",
+        "MTPLX_SMODE_TIERED_KV_MIN_CONTEXT",
         "MTPLX_DROP_EVENTS",
     ):
         monkeypatch.delenv(key, raising=False)
@@ -685,25 +688,34 @@ def test_round_program_v3_coordinator_grammar_mask_tree_commit_and_coverage_rece
 
 def test_smode_std_and_extreme_synthetic_hooks_and_kl_receipt(monkeypatch):
     """Verify load-time immutability, prefill-only W4A8, Dv GDN compression, and Extreme KL receipt."""
+    from mlx_lm.models.switch_layers import SwitchGLU
+    from mtplx.smode.profile import detect_chip_tier_and_dual_die
+
     _clean_v3_env(monkeypatch)
     monkeypatch.setenv("MTPLX_LOOKUP_CHAIN", "0")
     monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
-    monkeypatch.setenv("MTPLX_SMODE_PREFILL_W4A8_MIN_PROMPT_LEN", "16")
 
     class _HybridSyntheticModel:
-        def __init__(self, vocab: int = 32, hidden: int = 128):
+        def __init__(self, vocab: int = 32, hidden: int = 128, experts: int = 4):
             self.vocab = vocab
             self.hidden = hidden
-            self.args = SimpleNamespace(model_type="qwen3_5_moe")
+            self.experts = experts
+            self.args = SimpleNamespace(model_type="qwen3_5_moe", num_experts=experts)
             self.mtp = SimpleNamespace(_mtplx_lora_targets=[])
             lin = nn.Linear(hidden, hidden, bias=False)
             self.q_proj_q = nn.QuantizedLinear.from_linear(lin, bits=4, group_size=64)
-            mx.eval(self.q_proj_q.parameters())
+            self.switch_mlp = SwitchGLU(hidden, hidden, experts, bias=False)
+            for proj_name in ("gate_proj", "up_proj", "down_proj"):
+                proj = getattr(self.switch_mlp, proj_name)
+                proj.weight = proj.weight.astype(mx.float16)
+                setattr(self.switch_mlp, proj_name, proj.to_quantized(group_size=64, bits=4))
+            mx.eval(self.q_proj_q.parameters(), self.switch_mlp.parameters())
             self.model = SimpleNamespace(
                 layers=[
                     SimpleNamespace(
                         is_linear=True,
                         linear_attn=SimpleNamespace(in_proj_qkv=self.q_proj_q),
+                        mlp=SimpleNamespace(switch_mlp=self.switch_mlp),
                     )
                 ]
             )
@@ -730,9 +742,14 @@ def test_smode_std_and_extreme_synthetic_hooks_and_kl_receipt(monkeypatch):
 
         def __call__(self, ids, *, cache=None, return_hidden=False, hidden_variant=None, emit_logits=True, logits_keep=None):
             seq = int(ids.shape[1])
-            # Run quantized linear inside prefill so prefill-only W4A8 hook executes!
+            # Run both dense quantized linear and routed SwitchGLU inside prefill so
+            # prefill-only W4A8 dense and MoE hooks execute on real eligible geometries.
             x = mx.ones((1, seq, self.hidden), dtype=mx.float16) * 0.1
-            _ = self.q_proj_q(x)
+            idx_row = mx.arange(seq, dtype=mx.uint32)
+            inds = mx.stack([idx_row % self.experts, (idx_row + 1) % self.experts], axis=-1)[None, :, :]
+            y_q = self.q_proj_q(x)
+            y_moe = self.switch_mlp(x, inds)
+            mx.eval(y_q, y_moe)
             if cache and len(cache) > 0:
                 cache[0][1] = cache[0][1] * 0.99 + 0.01
             k = seq if logits_keep is None else min(seq, logits_keep)
@@ -755,8 +772,15 @@ def test_smode_std_and_extreme_synthetic_hooks_and_kl_receipt(monkeypatch):
         _resolve_v3_compute_mode(rt, "smode_extreme")
     rt.compute_mode = None
 
-    prompt = list(range(24))
-    # 1. S-Mode Standard
+    chip_tier, _ = detect_chip_tier_and_dual_die()
+    is_m5_nax = chip_tier == contracts.ChipTier.M5_NAX
+    # 136 tokens satisfies the real default prefill_w4a8_min_prompt_len (128) without env overrides.
+    prompt = [i % 32 for i in range(136)]
+
+    # 1A. S-Mode Standard with real production defaults:
+    #     - Routed MoE W4A8 prefill fires by default on qwen3_5_moe.
+    #     - Dense W4A8 prefill stays fenced off on M5 NAX (native MLX NAX is faster) and active on M1-M4.
+    #     - Live post_prefill/post_decode skips no-op in-place GDN FP32->INT8->FP32 round-trips by default.
     out_std = generate_mtpk(
         rt,
         prompt,
@@ -773,13 +797,43 @@ def test_smode_std_and_extreme_synthetic_hooks_and_kl_receipt(monkeypatch):
     assert sm_std["active"] is True
     assert sm_std["vision_tower_untouched"] is True
     assert sm_std["prefill_w4a8"]["eligible"] is True
-    assert sm_std["prefill_w4a8"]["calls"] > 0
+    assert sm_std["prefill_w4a8"]["errors"] == 0
+    assert sm_std["prefill_w4a8"]["moe_calls"] > 0
+    if is_m5_nax:
+        assert sm_std["prefill_w4a8"]["calls"] == 0
+    else:
+        assert sm_std["prefill_w4a8"]["calls"] > 0
     assert sm_std["gdn_state_dv"]["bits"] == 8
-    assert sm_std["gdn_state_dv"]["layers_compressed"] >= 1
-    assert sm_std["gdn_state_dv"]["compression_ratio"] > 1.5
+    assert sm_std["gdn_state_dv"]["layers_compressed"] == 0
     assert sm_std["relaxed_acceptance"] is False
 
-    # 2. S-Mode Extreme (relaxed acceptance + analytic KL + 4-bit Dv GDN)
+    # 1B. S-Mode Standard with explicit dense W4A8 + live 8-bit Dv GDN round-trip opt-ins:
+    monkeypatch.setenv("MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX", "1")
+    monkeypatch.setenv("MTPLX_SMODE_FORCE_GDN_ROUNDTRIP", "1")
+    out_std_opt = generate_mtpk(
+        rt,
+        prompt,
+        max_tokens=16,
+        sampler=SamplerConfig(temperature=0.8, top_p=0.95, top_k=8),
+        speculative_depth=3,
+        seed=7,
+        stop_token_ids=set(),
+        verify_strategy="batched",
+        compute_mode="smode_std",
+    )
+    sm_std_opt = out_std_opt.stats.v3_smode
+    assert sm_std_opt["prefill_w4a8"]["eligible"] is True
+    assert sm_std_opt["prefill_w4a8"]["calls"] > 0
+    assert sm_std_opt["prefill_w4a8"]["moe_calls"] > 0
+    assert sm_std_opt["prefill_w4a8"]["errors"] == 0
+    assert sm_std_opt["gdn_state_dv"]["bits"] == 8
+    assert sm_std_opt["gdn_state_dv"]["layers_compressed"] >= 1
+    assert sm_std_opt["gdn_state_dv"]["compression_ratio"] > 1.5
+    assert sm_std_opt["relaxed_acceptance"] is False
+
+    # 2A. S-Mode Extreme with real defaults (relaxed acceptance + KL receipt + MoE W4A8):
+    monkeypatch.delenv("MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX", raising=False)
+    monkeypatch.delenv("MTPLX_SMODE_FORCE_GDN_ROUNDTRIP", raising=False)
     out_ext = generate_mtpk(
         rt,
         prompt,
@@ -795,13 +849,45 @@ def test_smode_std_and_extreme_synthetic_hooks_and_kl_receipt(monkeypatch):
     sm_ext = out_ext.stats.v3_smode
     assert sm_ext["active"] is True
     assert sm_ext["vision_tower_untouched"] is True
+    assert sm_ext["prefill_w4a8"]["eligible"] is True
+    assert sm_ext["prefill_w4a8"]["moe_calls"] > 0
+    assert sm_ext["prefill_w4a8"]["errors"] == 0
+    if is_m5_nax:
+        assert sm_ext["prefill_w4a8"]["calls"] == 0
+    else:
+        assert sm_ext["prefill_w4a8"]["calls"] > 0
     assert sm_ext["gdn_state_dv"]["bits"] == 4
-    assert sm_ext["gdn_state_dv"]["layers_compressed"] >= 1
-    assert sm_ext["gdn_state_dv"]["compression_ratio"] > 3.0
+    assert sm_ext["gdn_state_dv"]["layers_compressed"] == 0
     assert sm_ext["relaxed_acceptance"] is True
     assert out_ext.stats.v3_verifier["relaxed_enabled"] is True
     assert out_ext.stats.v3_verifier["rounds"] > 0
     assert out_ext.stats.v3_verifier["total_kl_nats"] >= 0.0
+
+    # 2B. S-Mode Extreme with explicit dense W4A8 + 4-bit Dv GDN round-trip opt-ins:
+    monkeypatch.setenv("MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX", "1")
+    monkeypatch.setenv("MTPLX_SMODE_FORCE_GDN_ROUNDTRIP", "1")
+    out_ext_opt = generate_mtpk(
+        rt,
+        prompt,
+        max_tokens=20,
+        sampler=SamplerConfig(temperature=0.8, top_p=0.95, top_k=8),
+        speculative_depth=3,
+        seed=7,
+        stop_token_ids=set(),
+        verify_strategy="batched",
+        compute_mode="smode_extreme",
+    )
+    sm_ext_opt = out_ext_opt.stats.v3_smode
+    assert sm_ext_opt["prefill_w4a8"]["calls"] > 0
+    assert sm_ext_opt["prefill_w4a8"]["moe_calls"] > 0
+    assert sm_ext_opt["prefill_w4a8"]["errors"] == 0
+    assert sm_ext_opt["gdn_state_dv"]["bits"] == 4
+    assert sm_ext_opt["gdn_state_dv"]["layers_compressed"] >= 1
+    assert sm_ext_opt["gdn_state_dv"]["compression_ratio"] > 3.0
+    assert sm_ext_opt["relaxed_acceptance"] is True
+    assert out_ext_opt.stats.v3_verifier["relaxed_enabled"] is True
+    assert out_ext_opt.stats.v3_verifier["rounds"] > 0
+    assert out_ext_opt.stats.v3_verifier["total_kl_nats"] >= 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -1029,17 +1115,25 @@ def test_live_35b_lossless_code_rewrite_greedy_and_sampled_parity(monkeypatch):
 )
 def test_live_35b_smode_std_and_extreme_sequential(monkeypatch):
     """Live M5 Max GPU verification of S-Mode Standard & Extreme sequentially on 35B-A3B (Law 5!)."""
+    from mtplx.smode.profile import detect_chip_tier_and_dual_die
+
     _clean_v3_env(monkeypatch)
-    # Trigger prefill W4A8 on our ~230-token prompt while keeping short-turn KV lossless in Std
-    # and exercising TieredRotKVCache rot_k5v4 in Extreme!
-    monkeypatch.setenv("MTPLX_SMODE_PREFILL_W4A8_MIN_PROMPT_LEN", "64")
+    # _CODE_REWRITE_PROMPT (~393 tokens) already exceeds the real default
+    # prefill_w4a8_min_prompt_len (128). Keep pure MTP active by isolating copy/lookup.
     monkeypatch.setenv("MTPLX_LOOKUP_CHAIN", "0")
     monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
 
+    chip_tier, _ = detect_chip_tier_and_dual_die()
+    is_m5_nax = chip_tier == contracts.ChipTier.M5_NAX
+
     # ---- Arm 1: S-Mode Standard ----
     rt_std = load_runtime(str(MODEL_35B_PATH), mtp=True)
+    out_std = None
+    out_std_opt = None
     try:
         prompt_ids = list(rt_std.tokenizer.encode(_CODE_REWRITE_PROMPT))
+        # Turn 1A: real production defaults (M5 NAX keeps dense W4A8 fenced so native NAX
+        # quantized_matmul serves prefill; live post_prefill/post_decode skips no-op GDN round-trips).
         out_std = generate_mtpk(
             rt_std,
             prompt_ids,
@@ -1051,7 +1145,7 @@ def test_live_35b_smode_std_and_extreme_sequential(monkeypatch):
         )
         sm_std = out_std.stats.v3_smode
         print(
-            "\n[W3A-1 LIVE 35B-A3B S-MODE STANDARD — PROVISIONAL (active laptop)]"
+            "\n[W3A-1 LIVE 35B-A3B S-MODE STANDARD - PROVISIONAL (active laptop)]"
             f"\n  tokens={len(out_std.tokens)} rounds={out_std.stats.total_rounds} "
             f"tok/rd={len(out_std.tokens)/max(1, out_std.stats.total_rounds):.2f} "
             f"tok_s={out_std.stats.decode_tok_s:.2f} (PROVISIONAL)"
@@ -1062,22 +1156,58 @@ def test_live_35b_smode_std_and_extreme_sequential(monkeypatch):
         assert out_std.stats.compute_mode == "smode_std"
         assert sm_std["active"] is True
         assert sm_std["vision_tower_untouched"] is True
-        assert sm_std["prefill_w4a8"]["calls"] > 0
+        assert sm_std["prefill_w4a8"]["eligible"] is True
+        assert sm_std["prefill_w4a8"]["errors"] == 0
+        if is_m5_nax:
+            assert sm_std["prefill_w4a8"]["calls"] == 0
+        else:
+            assert sm_std["prefill_w4a8"]["calls"] > 0
         assert sm_std["gdn_state_dv"]["bits"] == 8
-        assert sm_std["gdn_state_dv"]["layers_compressed"] >= 30
-        assert sm_std["gdn_state_dv"]["compression_ratio"] > 1.5
+        assert sm_std["gdn_state_dv"]["layers_compressed"] == 0
+        assert sm_std["kv_tiered_rot"]["active"] is False
         assert sm_std["relaxed_acceptance"] is False
+
+        # Turn 1B: on the same loaded runtime, verify opt-in dense W4A8 + 8-bit Dv GDN hooks execute cleanly.
+        monkeypatch.setenv("MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX", "1")
+        monkeypatch.setenv("MTPLX_SMODE_FORCE_GDN_ROUNDTRIP", "1")
+        out_std_opt = generate_mtpk(
+            rt_std,
+            prompt_ids,
+            max_tokens=16,
+            sampler=SamplerConfig(temperature=0.6, top_p=0.95, top_k=20),
+            speculative_depth=3,
+            seed=42,
+            compute_mode="smode_std",
+        )
+        sm_std_opt = out_std_opt.stats.v3_smode
+        assert len(out_std_opt.tokens) > 0
+        assert out_std_opt.stats.compute_mode == "smode_std"
+        assert sm_std_opt["active"] is True
+        assert sm_std_opt["vision_tower_untouched"] is True
+        assert sm_std_opt["prefill_w4a8"]["eligible"] is True
+        assert sm_std_opt["prefill_w4a8"]["calls"] > 0
+        assert sm_std_opt["prefill_w4a8"]["errors"] == 0
+        assert sm_std_opt["gdn_state_dv"]["bits"] == 8
+        assert sm_std_opt["gdn_state_dv"]["layers_compressed"] >= 30
+        assert sm_std_opt["gdn_state_dv"]["compression_ratio"] > 1.5
+        assert sm_std_opt["relaxed_acceptance"] is False
     finally:
+        monkeypatch.delenv("MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX", raising=False)
+        monkeypatch.delenv("MTPLX_SMODE_FORCE_GDN_ROUNDTRIP", raising=False)
         out_std = None
+        out_std_opt = None
         rt_std = None
         _release_gpu_memory()
 
-    # ---- Arm 2: S-Mode Extreme (strictly after unloading S-Mode Standard — Law 5!) ----
+    # ---- Arm 2: S-Mode Extreme (strictly after unloading S-Mode Standard - Law 5!) ----
     monkeypatch.setenv("MTPLX_SMODE_KV_CROSSOVER", "64")
     monkeypatch.setenv("MTPLX_SMODE_KV_TAIL_TOKENS", "64")
     rt_ext = load_runtime(str(MODEL_35B_PATH), mtp=True)
+    out_ext = None
+    out_ext_opt = None
     try:
         prompt_ids = list(rt_ext.tokenizer.encode(_CODE_REWRITE_PROMPT))
+        # Turn 2A: Extreme defaults (relaxed acceptance + KL + explicit rot_k5v4 KV crossover).
         out_ext = generate_mtpk(
             rt_ext,
             prompt_ids,
@@ -1090,7 +1220,7 @@ def test_live_35b_smode_std_and_extreme_sequential(monkeypatch):
         sm_ext = out_ext.stats.v3_smode
         ver_ext = out_ext.stats.v3_verifier
         print(
-            "\n[W3A-1 LIVE 35B-A3B S-MODE EXTREME — PROVISIONAL (active laptop)]"
+            "\n[W3A-1 LIVE 35B-A3B S-MODE EXTREME - PROVISIONAL (active laptop)]"
             f"\n  tokens={len(out_ext.tokens)} rounds={out_ext.stats.total_rounds} "
             f"tok/rd={len(out_ext.tokens)/max(1, out_ext.stats.total_rounds):.2f} "
             f"tok_s={out_ext.stats.decode_tok_s:.2f} (PROVISIONAL)"
@@ -1102,17 +1232,55 @@ def test_live_35b_smode_std_and_extreme_sequential(monkeypatch):
         assert out_ext.stats.compute_mode == "smode_extreme"
         assert sm_ext["active"] is True
         assert sm_ext["vision_tower_untouched"] is True
-        assert sm_ext["prefill_w4a8"]["calls"] > 0
+        assert sm_ext["prefill_w4a8"]["eligible"] is True
+        assert sm_ext["prefill_w4a8"]["errors"] == 0
+        if is_m5_nax:
+            assert sm_ext["prefill_w4a8"]["calls"] == 0
+        else:
+            assert sm_ext["prefill_w4a8"]["calls"] > 0
         assert sm_ext["gdn_state_dv"]["bits"] == 4
-        assert sm_ext["gdn_state_dv"]["layers_compressed"] >= 30
-        assert sm_ext["gdn_state_dv"]["compression_ratio"] > 3.0
+        assert sm_ext["gdn_state_dv"]["layers_compressed"] == 0
         assert sm_ext["kv_tiered_rot"]["active"] is True
         assert sm_ext["kv_tiered_rot"]["kv_mode"] == "rot_k5v4"
         assert sm_ext["relaxed_acceptance"] is True
         assert ver_ext["relaxed_enabled"] is True
         assert ver_ext["rounds"] > 0
         assert ver_ext["total_kl_nats"] >= 0.0
+
+        # Turn 2B: on the same loaded runtime, verify opt-in dense W4A8 + 4-bit Dv GDN hooks execute cleanly.
+        monkeypatch.setenv("MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX", "1")
+        monkeypatch.setenv("MTPLX_SMODE_FORCE_GDN_ROUNDTRIP", "1")
+        out_ext_opt = generate_mtpk(
+            rt_ext,
+            prompt_ids,
+            max_tokens=16,
+            sampler=SamplerConfig(temperature=0.6, top_p=0.95, top_k=20),
+            speculative_depth=3,
+            seed=42,
+            compute_mode="smode_extreme",
+        )
+        sm_ext_opt = out_ext_opt.stats.v3_smode
+        ver_ext_opt = out_ext_opt.stats.v3_verifier
+        assert len(out_ext_opt.tokens) > 0
+        assert out_ext_opt.stats.compute_mode == "smode_extreme"
+        assert sm_ext_opt["active"] is True
+        assert sm_ext_opt["vision_tower_untouched"] is True
+        assert sm_ext_opt["prefill_w4a8"]["eligible"] is True
+        assert sm_ext_opt["prefill_w4a8"]["calls"] > 0
+        assert sm_ext_opt["prefill_w4a8"]["errors"] == 0
+        assert sm_ext_opt["gdn_state_dv"]["bits"] == 4
+        assert sm_ext_opt["gdn_state_dv"]["layers_compressed"] >= 30
+        assert sm_ext_opt["gdn_state_dv"]["compression_ratio"] > 3.0
+        assert sm_ext_opt["kv_tiered_rot"]["active"] is True
+        assert sm_ext_opt["kv_tiered_rot"]["kv_mode"] == "rot_k5v4"
+        assert sm_ext_opt["relaxed_acceptance"] is True
+        assert ver_ext_opt["relaxed_enabled"] is True
+        assert ver_ext_opt["rounds"] > 0
+        assert ver_ext_opt["total_kl_nats"] >= 0.0
     finally:
+        monkeypatch.delenv("MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX", raising=False)
+        monkeypatch.delenv("MTPLX_SMODE_FORCE_GDN_ROUNDTRIP", raising=False)
         out_ext = None
+        out_ext_opt = None
         rt_ext = None
         _release_gpu_memory()
