@@ -155,7 +155,10 @@ class Gemma4VisionConfig:
             vision_soft_tokens_per_image=int(
                 config.get(
                     "vision_soft_tokens_per_image",
-                    vcfg.get("default_output_length", GEMMA4_DEFAULT_SOFT_TOKENS),
+                    vcfg.get(
+                        "default_output_length",
+                        vcfg.get("vision_soft_tokens_per_image", GEMMA4_DEFAULT_SOFT_TOKENS),
+                    ),
                 )
             ),
             boi_token_id=int(config.get("boi_token_id", GEMMA4_DEFAULT_BOI_TOKEN_ID)),
@@ -187,15 +190,24 @@ def compute_gemma4_image_grid(
     max_tokens = max(1, int(max_soft_tokens))
     side_unit = ps * pool
 
-    max_patches = max_tokens * pool * pool
-    aspect = float(w) / float(h)
-    est_grid_h = math.sqrt(float(max_patches) / max(aspect, 1e-6))
-    est_grid_w = est_grid_h * aspect
+    # Scale (h, w) to fit the max_tokens * (patch_size * pooling_kernel_size)^2 pixel
+    # budget and floor each axis to whole pooled soft-token cells so square and
+    # aspect-preserving images keep their true aspect ratio (e.g. 16x16=256).
+    scale = math.sqrt(float(max_tokens * side_unit * side_unit) / float(h * w))
+    out_h = int(math.floor((scale * h) / float(side_unit)))
+    out_w = int(math.floor((scale * w) / float(side_unit)))
 
-    out_h = max(1, int(round(est_grid_h / pool)))
-    out_w = max(1, int(round(est_grid_w / pool)))
+    if out_h == 0 and out_w == 0:
+        out_h = 1
+        out_w = 1
+    elif out_h == 0:
+        out_h = 1
+        out_w = max(1, min(int(math.floor(float(w) / float(h))), max_tokens))
+    elif out_w == 0:
+        out_w = 1
+        out_h = max(1, min(int(math.floor(float(h) / float(w))), max_tokens))
 
-    # Clamp down cleanly to stay within the soft-token budget while preserving ratio.
+    # Guard against floating-point edge cases pushing product over budget.
     while out_h * out_w > max_tokens:
         if out_h >= out_w and out_h > 1:
             out_h -= 1
@@ -208,12 +220,6 @@ def compute_gemma4_image_grid(
     grid_w = out_w * pool
     target_h = grid_h * ps
     target_w = grid_w * ps
-    if target_h < side_unit:
-        target_h = side_unit
-        grid_h = pool
-    if target_w < side_unit:
-        target_w = side_unit
-        grid_w = pool
     return target_h, target_w, grid_h, grid_w
 
 
@@ -254,22 +260,30 @@ def preprocess_gemma4_image(
             ),
         )
     )
+    do_resize = bool(cfg.get("do_resize", True))
+    raw_resample = cfg.get("resample", Image.BICUBIC)
+    resample = Image.Resampling(int(raw_resample)) if isinstance(raw_resample, int) else raw_resample
     do_rescale = bool(cfg.get("do_rescale", True))
     rescale_factor = float(cfg.get("rescale_factor", 1.0 / 255.0))
     do_normalize = bool(cfg.get("do_normalize", False))
-    image_mean = cfg.get("image_mean", (0.5, 0.5, 0.5))
-    image_std = cfg.get("image_std", (0.5, 0.5, 0.5))
+    image_mean = cfg.get("image_mean", (0.0, 0.0, 0.0))
+    image_std = cfg.get("image_std", (1.0, 1.0, 1.0))
 
     width, height = pil_image.size
-    target_h, target_w, grid_h, grid_w = compute_gemma4_image_grid(
-        height,
-        width,
-        patch_size=ps,
-        pooling_kernel_size=pool,
-        max_soft_tokens=max_soft_tokens,
-    )
-    if (target_w, target_h) != (width, height):
-        pil_image = pil_image.resize((target_w, target_h), resample=Image.BICUBIC)
+    side_unit = max(1, ps) * max(1, pool)
+    if not do_resize and height >= side_unit and width >= side_unit and height % side_unit == 0 and width % side_unit == 0:
+        target_h, target_w = height, width
+        grid_h, grid_w = height // ps, width // ps
+    else:
+        target_h, target_w, grid_h, grid_w = compute_gemma4_image_grid(
+            height,
+            width,
+            patch_size=ps,
+            pooling_kernel_size=pool,
+            max_soft_tokens=max_soft_tokens,
+        )
+        if (target_w, target_h) != (width, height):
+            pil_image = pil_image.resize((target_w, target_h), resample=resample)
 
     arr = np.asarray(pil_image, dtype=np.float32)  # [H, W, 3]
     if do_rescale:
@@ -527,7 +541,9 @@ class Gemma4VisionBackbone(nn.Module):
         out_w = grid_w // pool
         pooled = hidden.reshape(batch, out_h, pool, out_w, pool, dim)
         pooled = mx.mean(pooled.astype(mx.float32), axis=(2, 4))
-        pooled = (pooled * math.sqrt(float(dim))).astype(hidden.dtype)
+        # Keep float32 through sqrt(dim) scaling and standardization: std_bias spans
+        # tens of thousands (exceeding fp16 range and causing bf16 cancellation if cast early).
+        pooled = pooled * math.sqrt(float(dim))
         return pooled.reshape(batch, out_h * out_w, dim)
 
     def __call__(
@@ -543,10 +559,9 @@ class Gemma4VisionBackbone(nn.Module):
         pooled = self._pool_spatial(hidden, grid_h=grid_h, grid_w=grid_w)
         if self.config.standardize:
             pooled = (
-                pooled.astype(mx.float32) - self.std_bias.astype(mx.float32)
+                pooled - self.std_bias.astype(mx.float32)
             ) * self.std_scale.astype(mx.float32)
-            pooled = pooled.astype(hidden.dtype)
-        return pooled
+        return pooled.astype(hidden.dtype)
 
 
 class Gemma4MultimodalEmbedder(nn.Module):

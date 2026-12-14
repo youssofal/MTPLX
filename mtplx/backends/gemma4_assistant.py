@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import pairwise
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 
@@ -939,6 +939,15 @@ def _gemma4_image_token_runs(
     return runs
 
 
+def _inside_any_run(
+    position: int, runs: Sequence[tuple[int, int]]
+) -> tuple[int, int] | None:
+    for run_start, run_end in runs:
+        if run_start < position < run_end:
+            return (run_start, run_end)
+    return None
+
+
 def gemma4_vision_prefill_spans(
     prompt_ids: Sequence[int],
     width: int | None,
@@ -949,6 +958,8 @@ def gemma4_vision_prefill_spans(
 
     Splitting an image block across prefill chunks would break intra-image
     bidirectional visibility under ``use_bidirectional_attention == "vision"``.
+    Every span also keeps at least two rows (when ``len(prompt_ids) >= 2``) so
+    sliding-window caches stay on their temporal-order concat path.
     """
     n = len(prompt_ids)
     base = gemma4_prefill_spans(n, width)
@@ -964,12 +975,29 @@ def gemma4_vision_prefill_spans(
     while cursor < n:
         end = min(n, cursor + step)
         if end < n:
-            for run_start, run_end in runs:
-                if run_start < end < run_end:
-                    # Prefer keeping the entire image block in the next chunk;
-                    # if it starts at/before cursor, extend to finish it whole.
-                    end = run_start if run_start > cursor else run_end
-                    break
+            hit = _inside_any_run(end, runs)
+            if hit is not None:
+                run_start, run_end = hit
+                # Prefer keeping the entire image block in the next chunk when
+                # the current chunk still has >= 2 rows; otherwise extend to
+                # finish the image block whole inside this chunk.
+                end = run_start if (run_start - cursor) >= 2 else run_end
+            if (end - cursor) < 2 and end < n:
+                end = min(n, cursor + 2)
+                hit = _inside_any_run(end, runs)
+                if hit is not None:
+                    end = hit[1]
+            if n - end == 1:
+                # Never leave a 1-token trailing chunk (rotating caches take
+                # their circular in-place path on 1-row forwards).
+                if (end - 1) - cursor >= 2 and _inside_any_run(end - 1, runs) is None:
+                    end -= 1
+                else:
+                    prev_hit = _inside_any_run(end - 1, runs)
+                    if prev_hit is not None and (prev_hit[0] - cursor) >= 2:
+                        end = prev_hit[0]
+                    else:
+                        end = n
         if end <= cursor:
             end = min(n, cursor + step)
         adjusted.append((cursor, end))
@@ -984,6 +1012,7 @@ def build_gemma4_bidirectional_vision_mask(
     cache_offset: int = 0,
     image_token_id: int,
     window_size: int | None = None,
+    base_mask: Any = None,
 ) -> Any:
     """Build a boolean attention mask with bidirectional intra-image visibility.
 
@@ -1005,27 +1034,31 @@ def build_gemma4_bidirectional_vision_mask(
         return None
 
     # Build base causal / sliding-window boolean mask.
-    base_mask = None
-    if cache is not None and hasattr(cache, "make_mask"):
+    resolved_base = None
+    if isinstance(base_mask, mx.array):
+        resolved_base = base_mask if base_mask.dtype == mx.bool_ else (base_mask >= 0)
+    elif cache is not None and hasattr(cache, "make_mask"):
         try:
             candidate = cache.make_mask(n, return_array=True, window_size=window_size)
             if isinstance(candidate, mx.array):
-                base_mask = candidate.astype(mx.bool_)
+                resolved_base = (
+                    candidate if candidate.dtype == mx.bool_ else (candidate >= 0)
+                )
         except Exception:
-            base_mask = None
+            resolved_base = None
 
-    if base_mask is None:
+    if resolved_base is None:
         offset = max(0, int(cache_offset))
         kv_len = offset + n
         q_pos = mx.arange(offset, offset + n, dtype=mx.int32)[:, None]
         k_pos = mx.arange(kv_len, dtype=mx.int32)[None, :]
-        base_mask = k_pos <= q_pos
+        resolved_base = k_pos <= q_pos
         if window_size is not None and int(window_size) > 0:
-            base_mask = base_mask & (q_pos < (k_pos + int(window_size)))
+            resolved_base = resolved_base & (q_pos < (k_pos + int(window_size)))
 
     runs = _gemma4_image_token_runs(ids, int(image_token_id))
     if not runs:
-        return base_mask
+        return resolved_base
 
     block_ids = np.zeros(n, dtype=np.int32)
     for block_num, (start, end) in enumerate(runs, start=1):
@@ -1037,18 +1070,34 @@ def build_gemma4_bidirectional_vision_mask(
             np.abs(local_idx[:, None] - local_idx[None, :]) < int(window_size)
         )
     same_block = mx.array(same_block_np, dtype=mx.bool_)
-    while same_block.ndim < base_mask.ndim:
+    while same_block.ndim < resolved_base.ndim:
         same_block = mx.expand_dims(same_block, axis=0)
 
-    kv_len = int(base_mask.shape[-1])
+    kv_len = int(resolved_base.shape[-1])
     if kv_len == n:
-        return base_mask | same_block
+        return resolved_base | same_block
     if kv_len > n:
-        prefix = base_mask[..., :, : kv_len - n]
-        tail = base_mask[..., :, kv_len - n :] | same_block
+        is_fixed_capacity = (
+            isinstance(cache, Gemma4TensorOffsetRotatingKVCache)
+            or type(cache).__name__ == "TensorOffsetKVCache"
+        )
+        if is_fixed_capacity:
+            k_start = max(0, int(cache_offset))
+            if k_start + n <= kv_len:
+                parts = []
+                if k_start > 0:
+                    parts.append(resolved_base[..., :, :k_start])
+                parts.append(
+                    resolved_base[..., :, k_start : k_start + n] | same_block
+                )
+                if k_start + n < kv_len:
+                    parts.append(resolved_base[..., :, k_start + n :])
+                return parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=-1)
+        prefix = resolved_base[..., :, : kv_len - n]
+        tail = resolved_base[..., :, kv_len - n :] | same_block
         return mx.concatenate([prefix, tail], axis=-1)
     # Sliding cache truncated to shorter than n: align with the last kv_len keys.
-    return base_mask | same_block[..., :, n - kv_len :]
+    return resolved_base | same_block[..., :, n - kv_len :]
 
 
 def _splice_gemma4_vision_embeddings(
@@ -1078,14 +1127,108 @@ def _splice_gemma4_vision_embeddings(
     return _splice_rows_into_embedded(scaled_hidden, mask, rows)
 
 
+_UNSET = object()
+
+
+def _gemma4_layer_type(layer: Any) -> str:
+    layer_type = getattr(layer, "layer_type", None)
+    if layer_type is not None:
+        return str(layer_type)
+    attn = getattr(layer, "self_attn", None)
+    if attn is not None:
+        attn_type = getattr(attn, "layer_type", None)
+        if attn_type is not None:
+            return str(attn_type)
+        if getattr(attn, "is_sliding", False):
+            return "sliding_attention"
+    return "full_attention"
+
+
+def _resolve_target_vision_config(
+    target_model: Any,
+    text_model: Any,
+    target_config: Mapping[str, Any] | None = None,
+) -> tuple[Any, int | None]:
+    """Resolve ``(use_bidirectional_attention, image_token_id)`` for Gemma 4.
+
+    ``mlx_lm.models.gemma4_text.ModelArgs`` drops ``use_bidirectional_attention``
+    and ``image_token_id`` when constructed via ``from_dict()``, whereas the raw
+    ``target/config.json`` and ``mlx_lm.models.gemma4.Model.args.text_config``
+    retain them.
+    """
+    bidir: Any = _UNSET
+    image_token_id: int | None = None
+
+    if isinstance(target_config, Mapping):
+        tcfg = target_config.get("text_config")
+        if isinstance(tcfg, Mapping) and "use_bidirectional_attention" in tcfg:
+            bidir = tcfg["use_bidirectional_attention"]
+        elif "use_bidirectional_attention" in target_config:
+            bidir = target_config["use_bidirectional_attention"]
+        raw_img = target_config.get("image_token_id")
+        if raw_img is None and isinstance(tcfg, Mapping):
+            raw_img = tcfg.get("image_token_id")
+        if raw_img is not None:
+            image_token_id = int(raw_img)
+
+    target_args = getattr(target_model, "args", None)
+    if target_args is not None:
+        args_tcfg = getattr(target_args, "text_config", None)
+        if bidir is _UNSET:
+            if isinstance(args_tcfg, Mapping) and "use_bidirectional_attention" in args_tcfg:
+                bidir = args_tcfg["use_bidirectional_attention"]
+            else:
+                candidate = getattr(target_args, "use_bidirectional_attention", _UNSET)
+                if candidate is not _UNSET:
+                    bidir = candidate
+        if image_token_id is None:
+            raw_img = getattr(target_args, "image_token_id", None)
+            if raw_img is None and isinstance(args_tcfg, Mapping):
+                raw_img = args_tcfg.get("image_token_id")
+            if raw_img is not None:
+                image_token_id = int(raw_img)
+
+    text_cfg = getattr(text_model, "config", None)
+    if text_cfg is not None:
+        if bidir is _UNSET:
+            candidate = getattr(text_cfg, "use_bidirectional_attention", _UNSET)
+            if candidate is not _UNSET:
+                bidir = candidate
+        if image_token_id is None:
+            raw_img = getattr(text_cfg, "image_token_id", None)
+            if raw_img is not None:
+                image_token_id = int(raw_img)
+
+    return (None if bidir is _UNSET else bidir), image_token_id
+
+
 class Gemma4TargetAdapter:
     """Wrap the loaded MLX-LM Gemma 4 target and expose shared-KV hooks."""
 
-    def __init__(self, target_model: Any):
+    def __init__(
+        self,
+        target_model: Any,
+        *,
+        target_config: Mapping[str, Any] | None = None,
+    ):
         self.target_model = target_model
         self.language_model = getattr(target_model, "language_model", target_model)
         self.text_model = getattr(self.language_model, "model", self.language_model)
+        self._target_use_bidirectional_attention, self._target_image_token_id = (
+            _resolve_target_vision_config(
+                target_model,
+                self.text_model,
+                target_config=target_config,
+            )
+        )
         self._validate_31b_dense()
+
+    def _use_vision_bidirectional_attention(self) -> bool:
+        config = getattr(self.text_model, "config", None)
+        bidir_mode = getattr(config, "use_bidirectional_attention", _UNSET)
+        if bidir_mode is _UNSET:
+            bidir_mode = self._target_use_bidirectional_attention
+        return bidir_mode == "vision" or bidir_mode is True
 
     def _validate_31b_dense(self) -> None:
         config = getattr(self.text_model, "config", None)
@@ -1109,7 +1252,7 @@ class Gemma4TargetAdapter:
             return self.language_model.make_cache()
 
         for layer in layers[:first_kv_shared]:
-            if str(getattr(layer, "layer_type", "")) == "full_attention":
+            if _gemma4_layer_type(layer) == "full_attention":
                 caches.append(KVCache())
             else:
                 caches.append(
@@ -1168,51 +1311,63 @@ class Gemma4TargetAdapter:
         *,
         vision_splice: Any | None = None,
     ) -> list[Any]:
-        config = getattr(self.text_model, "config", None)
-        bidir_mode = getattr(config, "use_bidirectional_attention", None)
-        use_vision_bidir = bidir_mode == "vision" or bidir_mode is True
         q_len = _shape_dim(inputs, 1, fallback=1)
-        if not use_vision_bidir or q_len <= 1:
+        if (
+            vision_splice is None
+            or not self._use_vision_bidirectional_attention()
+            or q_len <= 1
+        ):
             return self.text_model._make_masks(h, cache)
 
-        image_token_id = (
-            int(vision_splice.image_pad_token_id)
-            if vision_splice is not None
-            else int(getattr(config, "image_token_id", 258880) or 258880)
+        config = getattr(self.text_model, "config", None)
+        image_token_id = int(
+            getattr(
+                vision_splice,
+                "image_pad_token_id",
+                self._target_image_token_id
+                if self._target_image_token_id is not None
+                else getattr(config, "image_token_id", 258880) or 258880,
+            )
         )
         has_image_tokens = int((inputs == image_token_id).sum().item()) > 0
         if not has_image_tokens:
             return self.text_model._make_masks(h, cache)
 
+        # Gemma 4 enables bidirectional intra-image attention ONLY on
+        # sliding_attention layers; full_attention (global) layers remain
+        # strictly causal and keep the target model's native masks/cache offsets.
+        base_masks = list(self.text_model._make_masks(h, cache))
         layers = list(getattr(self.text_model, "layers"))
         sliding_window = getattr(
             self.text_model,
             "window_size",
             getattr(config, "sliding_window", None),
         )
-        mask_by_type: dict[str, Any] = {}
+        sliding_mask = None
+        sliding_built = False
         masks: list[Any] = []
-        for layer, layer_cache in zip(layers, cache):
-            layer_type = str(getattr(layer, "layer_type", "full_attention"))
-            if layer_type not in mask_by_type:
-                win = (
-                    int(sliding_window)
-                    if layer_type == "sliding_attention" and sliding_window is not None
-                    else None
-                )
-                offset = (
-                    _offset_to_int(getattr(layer_cache, "offset", 0))
-                    if layer_cache is not None
-                    else 0
-                )
-                mask_by_type[layer_type] = build_gemma4_bidirectional_vision_mask(
-                    inputs,
-                    cache=layer_cache,
-                    cache_offset=offset,
-                    image_token_id=image_token_id,
-                    window_size=win,
-                )
-            masks.append(mask_by_type[layer_type])
+        for layer, layer_cache, base_mask in zip(layers, cache, base_masks):
+            layer_type = _gemma4_layer_type(layer)
+            if layer_type == "sliding_attention":
+                if not sliding_built:
+                    win = int(sliding_window) if sliding_window is not None else None
+                    offset = (
+                        _offset_to_int(getattr(layer_cache, "offset", 0))
+                        if layer_cache is not None
+                        else 0
+                    )
+                    sliding_mask = build_gemma4_bidirectional_vision_mask(
+                        inputs,
+                        cache=layer_cache,
+                        cache_offset=offset,
+                        image_token_id=image_token_id,
+                        window_size=win,
+                        base_mask=base_mask,
+                    )
+                    sliding_built = True
+                masks.append(sliding_mask)
+            else:
+                masks.append(base_mask)
         return masks
 
     def forward_with_state(
@@ -1271,7 +1426,7 @@ class Gemma4TargetAdapter:
             )
             intermediates[idx] = (kvs, offset)
             if kvs is not None:
-                shared_kv_states[str(layer.layer_type)] = kvs
+                shared_kv_states[_gemma4_layer_type(layer)] = kvs
 
         pre_norm_hidden = h
         logits = self.logits_from_hidden(pre_norm_hidden) if compute_logits else None
@@ -1901,10 +2056,22 @@ class Gemma4AssistantRuntime:
         tokenizer: Any,
         assistant_model: Any,
         config: Gemma4AssistantRuntimeConfig,
+        target_config: Mapping[str, Any] | None = None,
     ):
+        resolved_target_config = target_config
+        if resolved_target_config is None:
+            cfg_path = Path(config.target_model_path) / "config.json"
+            if cfg_path.is_file():
+                try:
+                    resolved_target_config = _load_json(cfg_path)
+                except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                    resolved_target_config = None
         self.target_model = target_model
         self.tokenizer = tokenizer
-        self.target = Gemma4TargetAdapter(target_model)
+        self.target = Gemma4TargetAdapter(
+            target_model,
+            target_config=resolved_target_config,
+        )
         self.assistant = assistant_model.bind(self.target)
         self.config = config
         self.model_path = config.target_model_path
@@ -2312,7 +2479,7 @@ class Gemma4AssistantBackend(MTPBackend):
             },
             "exact_sampling_required": True,
             "batch_scope": "B=1 only until 160-token QA passes",
-            "unsupported": ["ordered_embeddings", "E2B/E4B", "26B-A4B MoE", "multimodal generation"],
+            "unsupported": ["ordered_embeddings", "E2B/E4B", "26B-A4B MoE", "audio/video generation"],
         }
 
 
@@ -2320,6 +2487,7 @@ def load_gemma4_assistant_pair(config: Gemma4AssistantRuntimeConfig) -> Gemma4As
     config.validate_static()
     from mlx_lm.utils import load as mlx_lm_load
 
+    target_config = _load_json(config.target_model_path / "config.json")
     target_model, tokenizer = mlx_lm_load(str(config.target_model_path), lazy=True)
     assistant_model = load_gemma4_assistant_model(config.assistant_model_path)
     return Gemma4AssistantRuntime(
@@ -2327,6 +2495,7 @@ def load_gemma4_assistant_pair(config: Gemma4AssistantRuntimeConfig) -> Gemma4As
         tokenizer=tokenizer,
         assistant_model=assistant_model,
         config=config,
+        target_config=target_config,
     )
 
 
@@ -3554,7 +3723,7 @@ def _restore_or_prefill_gemma4_prompt(
 
     extra_state = restored.extra_state if isinstance(restored.extra_state, dict) else {}
     shared_kv_states = extra_state.get("gemma4_shared_kv_states")
-    if require_shared_kv and not isinstance(shared_kv_states, dict):
+    if require_shared_kv and (not isinstance(shared_kv_states, dict) or not shared_kv_states):
         return cold_prefill("gemma4_shared_kv_missing")
     if not isinstance(shared_kv_states, dict):
         shared_kv_states = {}
