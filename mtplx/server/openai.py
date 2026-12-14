@@ -53138,14 +53138,24 @@ def _split_reasoning_for_completion_repair(
     prompt_ids: Any,
     thinking_enabled: bool,
     is_inkling: bool,
+    assume_prefilled_open: bool = False,
 ) -> tuple[str, str]:
-    """Split ``first_text`` into ``(reasoning, answer)`` with zero false positives on Inkling."""
+    """Respect the prompt's opening state when deciding if an answer needs repair."""
     if not is_inkling:
+        prefilled_open = _prompt_opens_thinking(state, prompt_ids)
+        if _reasoning_parser_for_state(state) in {"qwen3", "step3p5", "poolside_v1"}:
+            prefilled_open = prefilled_open or assume_prefilled_open
+            if (
+                thinking_enabled
+                and not prefilled_open
+                and not QWEN_STYLE_REASONING_CONTROL_RE.search(first_text)
+            ):
+                return "", _clean_generated_assistant_text(first_text).strip()
         return _split_backend_reasoning_for_state(
             state,
             first_text,
             thinking_enabled=thinking_enabled,
-            prefilled_open=_prompt_opens_thinking(state, prompt_ids),
+            prefilled_open=prefilled_open,
         )
     if "<|content_text|>" in first_text:
         head, tail = first_text.split("<|content_text|>", 1)
@@ -59451,6 +59461,9 @@ def create_app(state: ServerState) -> FastAPI:
                 prompt_ids=attempt_prompt_ids,
                 thinking_enabled=thinking_enabled,
                 is_inkling=is_inkling,
+                assume_prefilled_open=bool(
+                    stream_queue is not None and not aime_visible_working
+                ),
             )
             if not _reasoning_completion_repair_needed(
                 thinking_enabled=thinking_enabled,
@@ -59590,6 +59603,12 @@ def create_app(state: ServerState) -> FastAPI:
                 "decode_tok_s"
             )
             _update_recovery_metrics(state, retry_stats)
+            raw_first_prompt_tokens = generated.get("prompt_tokens")
+            orig_prompt_tokens = (
+                int(raw_first_prompt_tokens)
+                if raw_first_prompt_tokens is not None
+                else len(attempt_prompt_ids)
+            )
             if stream_queue is None:
                 if not retry_succeeded:
                     generated.setdefault("stats", {}).update(
@@ -59602,6 +59621,10 @@ def create_app(state: ServerState) -> FastAPI:
                     generated["completion_tokens"] = total_completion_tokens
                     if "completion_tokens" in generated.get("stats", {}):
                         generated["stats"]["completion_tokens"] = total_completion_tokens
+                    if "context_len" in generated.get("stats", {}):
+                        generated["stats"]["context_len"] = (
+                            orig_prompt_tokens + total_completion_tokens
+                        )
                     return generated
                 retry_answer_body = (
                     retry_text
@@ -59613,13 +59636,31 @@ def create_app(state: ServerState) -> FastAPI:
                 prefix_len = len(attempt_prompt_ids)
                 stitched_prefix = [int(t) for t in repair_prompt_ids[prefix_len:]]
                 retry_generated["tokens"] = [*stitched_prefix, *retry_tokens]
-                retry_generated["completion_tokens"] = total_completion_tokens
-                if "completion_tokens" in retry_stats:
-                    retry_stats["completion_tokens"] = total_completion_tokens
-            else:
-                retry_generated["completion_tokens"] = total_completion_tokens
-                if "completion_tokens" in retry_stats:
-                    retry_stats["completion_tokens"] = total_completion_tokens
+            retry_generated["prompt_tokens"] = orig_prompt_tokens
+            retry_generated["completion_tokens"] = total_completion_tokens
+            if "prompt_tokens" in retry_stats or "prompt_tokens" in first_stats:
+                retry_stats["prompt_tokens"] = orig_prompt_tokens
+            if "completion_tokens" in retry_stats:
+                retry_stats["completion_tokens"] = total_completion_tokens
+            if "context_len" in retry_stats:
+                retry_stats["context_len"] = orig_prompt_tokens + total_completion_tokens
+            for budget_key in (
+                "cached_tokens",
+                "request_max_tokens",
+                "server_max_response_tokens",
+                "effective_max_tokens",
+                "decode_lease_tokens",
+                "uncapped_response_requested",
+                "uncapped_response_lease_tokens",
+                "uncapped_response_lease_applied",
+                "remaining_context_tokens",
+                "server_cap_applied",
+                "context_cap_applied",
+                "dynamic_paged_kv",
+            ):
+                if budget_key in first_stats:
+                    val = first_stats[budget_key]
+                    retry_stats[budget_key] = dict(val) if isinstance(val, dict) else val
             return retry_generated
 
         def maybe_repair_reasoning_only_completion(

@@ -422,6 +422,330 @@ def test_completion_repair_and_tool_extraction_respect_prefilled_open_on_qwen4()
     assert tc_content == call_xml
 
 
+@pytest.mark.parametrize("parser", ["qwen3", "step3p5", "poolside_v1"])
+def test_completion_repair_split_respects_closed_vs_open_prompt_on_qwen3_family(
+    parser: str,
+) -> None:
+    from mtplx.server import openai as openai_mod
+
+    state = _qwen4_server_state(parser=parser)
+    open_prompt = [10, 20, 248068]
+    closed_prompt = [10, 20, 248068, 248069]
+
+    # Closed prompt + markerless answer: valid visible answer, zero false repair.
+    r_closed, a_closed = openai_mod._split_reasoning_for_completion_repair(
+        state,
+        "OK",
+        prompt_ids=closed_prompt,
+        thinking_enabled=True,
+        is_inkling=False,
+    )
+    assert (r_closed, a_closed) == ("", "OK")
+    assert (
+        openai_mod._reasoning_completion_repair_needed(
+            thinking_enabled=True,
+            reasoning_text=r_closed,
+            answer_text=a_closed,
+            assistant_tool_calls=None,
+        )
+        is False
+    )
+
+    # Real pre-opened <think> prompt + tagless reasoning stop: still repairs.
+    r_open, a_open = openai_mod._split_reasoning_for_completion_repair(
+        state,
+        "I should inspect the weather tool first.",
+        prompt_ids=open_prompt,
+        thinking_enabled=True,
+        is_inkling=False,
+    )
+    assert (r_open, a_open) == ("I should inspect the weather tool first.", "")
+    assert (
+        openai_mod._reasoning_completion_repair_needed(
+            thinking_enabled=True,
+            reasoning_text=r_open,
+            answer_text=a_open,
+            assistant_tool_calls=None,
+        )
+        is True
+    )
+
+    # Closed prompt + explicit unclosed <think> emitted by model: still repairs.
+    r_explicit, a_explicit = openai_mod._split_reasoning_for_completion_repair(
+        state,
+        "<think>Checking details before answering",
+        prompt_ids=closed_prompt,
+        thinking_enabled=True,
+        is_inkling=False,
+    )
+    assert (r_explicit, a_explicit) == ("Checking details before answering", "")
+
+    # Closed prompt + closed thought + answer, or open prompt + empty close + answer: no repair.
+    assert openai_mod._split_reasoning_for_completion_repair(
+        state,
+        "thought</think>\n\nOK",
+        prompt_ids=closed_prompt,
+        thinking_enabled=True,
+        is_inkling=False,
+    ) == ("thought", "OK")
+    assert openai_mod._split_reasoning_for_completion_repair(
+        state,
+        "</think>OK",
+        prompt_ids=open_prompt,
+        thinking_enabled=True,
+        is_inkling=False,
+    ) == ("", "OK")
+
+    # Streaming splitter parity: assume_prefilled_open=True treats tagless text as reasoning.
+    assert openai_mod._split_reasoning_for_completion_repair(
+        state,
+        "Streaming inside pre-opened think.",
+        prompt_ids=[1, 2, 3],
+        thinking_enabled=True,
+        is_inkling=False,
+        assume_prefilled_open=True,
+    ) == ("Streaming inside pre-opened think.", "")
+
+
+def test_nonstream_qwen3_repair_skips_closed_prompt_and_restores_accounting_on_true_repair(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from test_server_openai import ForegroundState, _fake_state
+
+    from mtplx.generation import GenerationStats
+    from mtplx.server import openai as openai_mod
+
+    class _RealThinkTok(_MiniQwen4ThinkTokenizer):
+        def decode(self, tokens: list[int], **_kwargs: Any) -> str:
+            rev = {248068: "<think>", 248069: "</think>"}
+            return "".join(rev.get(int(t), chr(int(t))) for t in tokens)
+
+    def _make_client(prompt_ids: list[int], scripted: list[tuple[str, list[int]]]):
+        state = _fake_state()
+        state.args.reasoning_parser = "qwen3"
+        state.args.stats_footer = False
+        fg = ForegroundState()
+        state.lock = fg.lock
+        state.begin_foreground = fg.begin_foreground
+        state.end_foreground = fg.end_foreground
+        state.has_foreground = fg.has_foreground
+        state.foreground_count = fg.foreground_count
+        state.requests_completed = 0
+        state.requests_cancelled = 0
+        state.last_request_at = 0.0
+        state.last_request_started_at = 0.0
+        state.active_requests = 0
+        state.runtime.tokenizer = _RealThinkTok()
+        calls: list[dict[str, Any]] = []
+
+        def fake_gen(_runtime: Any, p_ids: list[int], **kwargs: Any) -> Any:
+            idx = len(calls)
+            text, toks = scripted[idx]
+            calls.append(
+                {
+                    "prompt_ids": list(p_ids),
+                    "max_tokens": kwargs.get("max_tokens"),
+                }
+            )
+            stats = GenerationStats(
+                mode="mtpk",
+                generated_tokens=len(toks),
+                elapsed_s=0.01,
+                tok_s=200.0,
+                decode_elapsed_s=0.005,
+                decode_tok_s=400.0,
+                prompt_eval_time_s=0.005,
+                new_prefill_tokens=len(p_ids),
+                prompt_tps=len(p_ids) / 0.005,
+                verify_calls=1,
+                accepted_by_depth=[1],
+            )
+            return SimpleNamespace(
+                tokens=toks,
+                text=text,
+                stats=stats,
+                final_state=None,
+                finish_reason="stop",
+            )
+
+        monkeypatch.setattr(openai_mod, "_encode_messages", lambda *_a, **_k: list(prompt_ids))
+        monkeypatch.setattr(openai_mod, "generate_mtpk", fake_gen)
+        monkeypatch.setattr(openai_mod, "generate_ar", fake_gen)
+        monkeypatch.setattr(openai_mod, "generate_mtp1", fake_gen, raising=False)
+        return TestClient(openai_mod.create_app(state)), calls
+
+    tools_openai = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Get weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"],
+                },
+            },
+        }
+    ]
+    tools_anthropic = [
+        {
+            "name": "get_weather",
+            "description": "Get weather",
+            "input_schema": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        }
+    ]
+
+    # 1. Closed prompt [10, 20, <think>, </think>] + valid markerless answer: 1 pass only.
+    client_closed, calls_closed = _make_client([10, 20, 248068, 248069], [("OK", [79, 75])])
+    resp_closed = client_closed.post(
+        "/v1/chat/completions",
+        headers={"x-mtplx-cache-mode": "bypass"},
+        json={
+            "model": "default",
+            "messages": [{"role": "user", "content": "Weather in Paris?"}],
+            "max_tokens": 32,
+            "tools": tools_openai,
+            "tool_choice": "auto",
+            "enable_thinking": True,
+        },
+    )
+    assert resp_closed.status_code == 200, resp_closed.text
+    body_closed = resp_closed.json()
+    assert len(calls_closed) == 1
+    assert body_closed["choices"][0]["message"]["content"] == "OK"
+    assert "reasoning_content" not in body_closed["choices"][0]["message"]
+    assert body_closed["usage"]["prompt_tokens"] == 4
+    assert body_closed["usage"]["completion_tokens"] == 2
+    assert body_closed["usage"]["total_tokens"] == 6
+    assert "reasoning_completion_repair_attempted" not in body_closed["mtplx_stats"]
+
+    # 2. Real open <think> prompt [10, 20, <think>]: Pass 1 stops in thinking -> repairs cleanly,
+    # keeps hidden text out of content, and restores real prompt & budget accounting.
+    hidden_thought = "Private plan"
+    visible_answer = "20C in Paris"
+    pass1_toks = [ord(c) for c in hidden_thought][:4]
+    pass2_toks = [ord(c) for c in visible_answer][:3]
+    client_open, calls_open = _make_client(
+        [10, 20, 248068],
+        [(hidden_thought, pass1_toks), (visible_answer, pass2_toks)],
+    )
+    resp_open = client_open.post(
+        "/v1/chat/completions",
+        headers={"x-mtplx-cache-mode": "bypass"},
+        json={
+            "model": "default",
+            "messages": [{"role": "user", "content": "Weather in Paris?"}],
+            "max_tokens": 32,
+            "tools": tools_openai,
+            "tool_choice": "auto",
+            "enable_thinking": True,
+        },
+    )
+    assert resp_open.status_code == 200, resp_open.text
+    body_open = resp_open.json()
+    assert len(calls_open) == 2
+    assert calls_open[0]["max_tokens"] == 32
+    assert calls_open[1]["max_tokens"] == 28
+    assert len(calls_open[1]["prompt_ids"]) > 3
+    msg_open = body_open["choices"][0]["message"]
+    assert msg_open["content"] == visible_answer
+    assert msg_open["reasoning_content"] == hidden_thought
+    assert hidden_thought not in msg_open["content"]
+    assert body_open["usage"]["prompt_tokens"] == 3
+    assert body_open["usage"]["completion_tokens"] == 7
+    assert body_open["usage"]["total_tokens"] == 10
+    assert body_open["usage"]["prompt_tokens_details"]["cached_tokens"] == 0
+    stats_open = body_open["mtplx_stats"]
+    assert stats_open["reasoning_completion_repair_attempted"] is True
+    assert stats_open["reasoning_completion_repair_succeeded"] is True
+    assert stats_open["reasoning_completion_repair_first_completion_tokens"] == 4
+    assert stats_open["reasoning_completion_repair_completion_tokens"] == 3
+    assert stats_open["reasoning_completion_repair_prompt_tokens"] == len(calls_open[1]["prompt_ids"])
+    assert stats_open["request_max_tokens"] == 32
+    assert stats_open["effective_max_tokens"] == 32
+    assert stats_open["decode_lease_tokens"] == 32
+    assert stats_open["remaining_context_tokens"] == 4093
+    assert stats_open["context_len"] == 10
+    assert stats_open["dynamic_paged_kv"]["requested_new_tokens"] == 32
+    assert body_open["timings"]["prompt_n"] == 3
+    assert body_open["timings"]["predicted_n"] == 7
+
+    # 3. Same true repair over Anthropic /v1/messages preserves input_tokens & thinking separation.
+    client_anth, calls_anth = _make_client(
+        [10, 20, 248068],
+        [(hidden_thought, pass1_toks), (visible_answer, pass2_toks)],
+    )
+    resp_anth = client_anth.post(
+        "/v1/messages",
+        headers={"x-mtplx-cache-mode": "bypass", "anthropic-version": "2023-06-01"},
+        json={
+            "model": "default",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "Weather in Paris?"}],
+            "tools": tools_anthropic,
+            "tool_choice": {"type": "auto"},
+        },
+    )
+    assert resp_anth.status_code == 200, resp_anth.text
+    body_anth = resp_anth.json()
+    assert len(calls_anth) == 2
+    assert calls_anth[0]["max_tokens"] == 64
+    assert calls_anth[1]["max_tokens"] == 60
+    assert body_anth["usage"] == {
+        "input_tokens": 3,
+        "output_tokens": 7,
+        "cache_read_input_tokens": 0,
+    }
+    assert body_anth["mtplx_stats"]["request_max_tokens"] == 64
+    assert body_anth["mtplx_stats"]["remaining_context_tokens"] == 4093
+    thinking_blocks = [b["thinking"] for b in body_anth["content"] if b["type"] == "thinking"]
+    text_blocks = [b["text"] for b in body_anth["content"] if b["type"] == "text"]
+    assert thinking_blocks == [hidden_thought]
+    assert text_blocks == [visible_answer]
+
+    # 4. True non-stream repair emitting a tool call on Pass 2 extracts tool cleanly,
+    # keeps hidden thinking out of content, and restores prompt & budget accounting.
+    tool_xml = "<tool_call><function=get_weather><parameter=city>Paris</parameter></function></tool_call>"
+    client_tool, calls_tool = _make_client(
+        [10, 20, 248068],
+        [(hidden_thought, pass1_toks), (tool_xml, pass2_toks)],
+    )
+    resp_tool = client_tool.post(
+        "/v1/chat/completions",
+        headers={"x-mtplx-cache-mode": "bypass"},
+        json={
+            "model": "default",
+            "messages": [{"role": "user", "content": "Weather in Paris?"}],
+            "max_tokens": 32,
+            "tools": tools_openai,
+            "tool_choice": "auto",
+            "enable_thinking": True,
+        },
+    )
+    assert resp_tool.status_code == 200, resp_tool.text
+    body_tool = resp_tool.json()
+    assert len(calls_tool) == 2
+    assert body_tool["choices"][0]["finish_reason"] == "tool_calls"
+    msg_tool = body_tool["choices"][0]["message"]
+    assert msg_tool["content"] is None
+    assert len(msg_tool["tool_calls"]) == 1
+    assert msg_tool["tool_calls"][0]["function"]["name"] == "get_weather"
+    assert json.loads(msg_tool["tool_calls"][0]["function"]["arguments"]) == {"city": "Paris"}
+    assert body_tool["usage"]["prompt_tokens"] == 3
+    assert body_tool["usage"]["completion_tokens"] == 7
+    assert body_tool["usage"]["total_tokens"] == 10
+    assert body_tool["mtplx_stats"]["request_max_tokens"] == 32
+    assert body_tool["mtplx_stats"]["remaining_context_tokens"] == 4093
+    assert body_tool["mtplx_stats"]["dynamic_paged_kv"]["requested_new_tokens"] == 32
+
+
 # ---------------------------------------------------------------------------
 # 3. Issue #759 Obs B: moe_grouped_verify partial-row bind & legacy draft_row skip
 # ---------------------------------------------------------------------------
