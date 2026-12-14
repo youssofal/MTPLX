@@ -20993,6 +20993,7 @@ def _request_log_path(state: "ServerState") -> str | None:
 
 _REQUEST_LOG_CONTENT_KEYS = (
     "request_last_user_preview",
+    "text_preview",
     "stop_sequence_matched",
     "matched_stop",
 )
@@ -21001,6 +21002,16 @@ _REQUEST_LOG_CONTENT_KEYS = (
 def _request_log_content_opt_in() -> bool:
     raw = os.environ.get("MTPLX_REQUEST_LOG_CONTENT", "")
     return str(raw).strip().lower() in {"1", "on", "true", "yes"}
+
+
+def _log_content_digest(value: str) -> str:
+    return "sha256:" + hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+
+
+def _generation_log_preview(text: str | None) -> str:
+    # The Mac app persists daemon stdout, including raw pre-split model output.
+    preview = (text or "")[:120]
+    return preview if not preview or _request_log_content_opt_in() else _log_content_digest(preview)
 
 
 def _redact_request_log_record(record: dict[str, Any]) -> dict[str, Any]:
@@ -21020,8 +21031,7 @@ def _redact_request_log_record(record: dict[str, Any]) -> dict[str, Any]:
         if isinstance(value, str) and value:
             if redacted is record:
                 redacted = dict(record)
-            digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
-            redacted[key] = f"sha256:{digest}"
+            redacted[key] = _log_content_digest(value)
     return redacted
 
 
@@ -46238,7 +46248,7 @@ def _finalize_batched_ar_generation(
                     "end_to_end_tok_s": round(float(generated["end_to_end_tok_s"]), 6),
                     "seed": stats.get("server_seed"),
                     "mtp_disabled_reason": stats.get("mtp_disabled_reason"),
-                    "text_preview": str(generated.get("text") or "")[:120],
+                    "text_preview": _generation_log_preview(generated.get("text")),
                 },
                 ensure_ascii=False,
             )
@@ -46451,7 +46461,7 @@ def _finalize_mtp_batch_generation(
                     "end_to_end_tok_s": round(float(generated["end_to_end_tok_s"]), 6),
                     "seed": stats.get("server_seed"),
                     "mtp_batch_real_width": stats.get("mtp_batch_real_width"),
-                    "text_preview": str(generated.get("text") or "")[:120],
+                    "text_preview": _generation_log_preview(generated.get("text")),
                 },
                 ensure_ascii=False,
             )
@@ -50453,7 +50463,7 @@ def _run_generation_steps(
                     "seed": last["stats"].get("server_seed"),
                     "attempts": last["stats"].get("server_attempts"),
                     "blank_retries": last["stats"].get("server_blank_retries"),
-                    "text_preview": str(last["text"])[:120],
+                    "text_preview": _generation_log_preview(last["text"]),
                 },
                 ensure_ascii=False,
             )

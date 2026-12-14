@@ -15,6 +15,7 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from mtplx.server.openai import (  # noqa: E402
+    _generation_log_preview,
     _record_request_metrics,
     _redact_request_log_record,
     parse_args,
@@ -67,3 +68,18 @@ def test_redaction_leaves_other_fields_alone(monkeypatch):
     monkeypatch.delenv("MTPLX_REQUEST_LOG_CONTENT", raising=False)
     record = {"completion_tokens": 7, "request_last_user_preview": None}
     assert _redact_request_log_record(record) == record
+
+
+def test_daemon_preview_uses_the_same_privacy_policy_as_the_journal(monkeypatch):
+    text = "<think>" + SECRET * 5
+    for flag in (None, "0", "false"):
+        if flag is None:
+            monkeypatch.delenv("MTPLX_REQUEST_LOG_CONTENT", raising=False)
+        else:
+            monkeypatch.setenv("MTPLX_REQUEST_LOG_CONTENT", flag)
+        preview = _generation_log_preview(text)
+        assert preview.startswith("sha256:") and SECRET not in preview
+        assert preview == _redact_request_log_record({"text_preview": text[:120]})["text_preview"]
+    monkeypatch.setenv("MTPLX_REQUEST_LOG_CONTENT", "1")
+    assert _generation_log_preview(text) == text[:120]
+    assert _generation_log_preview(None) == ""
