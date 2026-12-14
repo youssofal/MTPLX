@@ -741,23 +741,27 @@ def test_gpu_small_batch_dense_w4a8_27b_speedup(m: int, k: int, n: int, gs: int)
 
 
 def test_moe_w4a8_gate_prefill_only_and_concurrency_invariance() -> None:
-    """Routed MoE W4A8 is strictly prefill-only and request-local (concurrency invariant)."""
-    prof = build_smode_profile(ComputeMode.SMODE_STANDARD, model_type="qwen4_moe")
+    """Routed MoE W4A8 is strictly prefill-only, recipe-gated, and concurrency invariant."""
+    # Genuine production MoE W4A8-eligible families (Full-KV MoE).
+    for eligible_model in ("qwen3_6_moe", "qwen3_5_moe"):
+        prof_ok = build_smode_profile(ComputeMode.SMODE_STANDARD, model_type=eligible_model)
+        assert prof_ok.moe_w4a8_enabled is True
+        ok, reason = should_use_moe_w4a8(
+            prof_ok, phase=ExecutionPhase.PREFILL, request_prompt_len=256, num_experts=256, top_k=8
+        )
+        assert ok and reason == "eligible"
 
-    ok, reason = should_use_moe_w4a8(
-        prof, phase=ExecutionPhase.PREFILL, request_prompt_len=256, num_experts=256, top_k=8
-    )
-    assert ok and reason == "eligible"
+    prof = build_smode_profile(ComputeMode.SMODE_STANDARD, model_type="qwen3_6_moe")
 
     # Decode / verify / draft refused even with huge concurrent_batch_m
     for ph in (ExecutionPhase.DECODE, ExecutionPhase.VERIFY, ExecutionPhase.DRAFT):
-        ok_bad, _ = should_use_moe_w4a8(
+        ok_bad, reason_bad = should_use_moe_w4a8(
             prof, phase=ph, request_prompt_len=512, num_experts=256, top_k=8, concurrent_batch_m=512
         )
-        assert not ok_bad
+        assert not ok_bad and reason_bad == f"refused_non_prefill_phase:{ph.value}"
 
     # Short prompt refused even if concurrent_batch_m == 1024
-    ok_short, _ = should_use_moe_w4a8(
+    ok_short, reason_short = should_use_moe_w4a8(
         prof,
         phase=ExecutionPhase.PREFILL,
         request_prompt_len=16,
@@ -765,7 +769,16 @@ def test_moe_w4a8_gate_prefill_only_and_concurrency_invariance() -> None:
         top_k=8,
         concurrent_batch_m=1024,
     )
-    assert not ok_short
+    assert not ok_short and reason_short.startswith("refused_short_request_prompt:")
+
+    # Genuine defaults: QSA MoEs (dedicated native prefill) and dense families keep MoE W4A8 OFF.
+    for gated_model in ("qwen4_moe", "qwen4_exp", "qwen3_8", "qwen3_5", "llama"):
+        prof_off = build_smode_profile(ComputeMode.SMODE_STANDARD, model_type=gated_model)
+        assert prof_off.moe_w4a8_enabled is False
+        ok_off, reason_off = should_use_moe_w4a8(
+            prof_off, phase=ExecutionPhase.PREFILL, request_prompt_len=256, num_experts=256, top_k=8
+        )
+        assert not ok_off and reason_off == "smode_moe_w4a8_disabled"
 
 
 @pytest.mark.parametrize("w_bits,gs,xor_rec,per_pick,use_rw,force_simd", [
@@ -780,7 +793,8 @@ def test_gpu_moe_w4a8_gather_qmm_accuracy_skew_and_nan(
     w_bits: int, gs: int, xor_rec: bool, per_pick: bool, use_rw: bool, force_simd: bool
 ) -> None:
     """Verify routed MoE W4A8/W8A8 across gate/up, down, router_weights, NAX/SIMD, skew, & NaN."""
-    prof = build_smode_profile(ComputeMode.SMODE_STANDARD, model_type="qwen4_moe")
+    prof = build_smode_profile(ComputeMode.SMODE_STANDARD, model_type="qwen3_6_moe")
+    assert prof.moe_w4a8_enabled is True
     rng = np.random.default_rng(400 + w_bits + gs + int(per_pick) * 10)
     m, num_e, top_k, k, n = 128, 16, 4, 256, 128
 
@@ -883,7 +897,8 @@ def test_gpu_moe_w4a8_nax_prefill_speedup_vs_stock_gather_qmm(
     label: str, m: int, num_e: int, top_k: int, k: int, n: int, gs: int
 ) -> None:
     """Verify routed MoE W4A8 NAX prefill beats stock mx.gather_qmm on real MoE shapes."""
-    prof = build_smode_profile(ComputeMode.SMODE_STANDARD, model_type="qwen4_moe")
+    prof = build_smode_profile(ComputeMode.SMODE_STANDARD, model_type="qwen3_6_moe")
+    assert prof.moe_w4a8_enabled is True
     rng = np.random.default_rng(500 + num_e)
     x = mx.array((rng.standard_normal((m, k)) * 0.3).astype(np.float16), dtype=mx.bfloat16)
     w_f = mx.array((rng.standard_normal((num_e, n, k)) * 0.05).astype(np.float16), dtype=mx.bfloat16)
@@ -986,12 +1001,31 @@ def test_smode_std_and_extreme_runtime_wiring_all_target_models(
     assert rt_std["kv_mode"] == KV_MODE_ROT_INT8
     assert rt_ext["kv_mode"] == KV_MODE_ROT_K5V4
 
-    # Log-space v_scale folding, MoE W4A8, and small-batch M=2..4 W4A8 wired on both tiers
+    # Family-aware production hardware fast-path eligibility on both S-Mode tiers:
+    # - QSA sparse MoEs run dedicated native prefill/verify kernels and fixed-budget KV,
+    #   so MoE W4A8, small-batch dense W4A8, and runtime KV quant stay OFF by default.
+    # - Full-KV MoE enables routed MoE W4A8 prefill (not dense verify) + >64K KV quant.
+    # - Full-KV dense models enable small-batch dense W4A8 verify (not MoE W4A8) + >64K KV quant.
+    expected_fast_paths = {
+        "qwen4_moe": ("qwen4_moe", False, False, False),
+        "qwen4_exp": ("qwen4_exp", False, False, False),
+        "qwen3_8_flash_next": ("qwen4_exp", False, False, False),
+        "qwen3_8": ("qwen3_8", False, True, True),
+        "qwen3_6_moe": ("qwen3_6_moe", True, False, True),
+        "qwen3_5": ("qwen3_5", False, True, True),
+        "llama": ("generic_dense", False, True, True),
+    }
+    expected_recipe_id, expect_moe_w4a8, expect_sb_dense_w4a8, expect_kv_quant_rt = (
+        expected_fast_paths[model_type]
+    )
     for rt in (rt_std, rt_ext):
+        assert rt["family_recipe_id"] == expected_recipe_id
         assert rt["kv_log2_vscale_folding"] is True
         assert rt["prefill_w4a8_dense"] is True
-        assert rt["prefill_w4a8_moe"] is True
-        assert rt["small_batch_dense_w4a8_verify"] is True
+        assert rt["prefill_w4a8_moe"] is expect_moe_w4a8
+        assert rt["small_batch_dense_w4a8_verify"] is expect_sb_dense_w4a8
+        assert rt["kv_quant_runtime_enabled"] is expect_kv_quant_rt
+        assert rt["q4_verify_packs_enabled"] is False
         assert rt["vision_precision"] == VISION_PRECISION_BF16_UNTOUCHED
 
     # FP16 vision sibling preserved untouched under Law 1 even in extreme mode

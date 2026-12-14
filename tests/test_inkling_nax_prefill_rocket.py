@@ -913,6 +913,7 @@ def test_prompt_loop_nax_eligibility_and_rollback(monkeypatch):
 def test_ram_aware_prefill_chunk_size_tiers(monkeypatch, ram_gib: int, expected: int):
     import mtplx.generation as gen
     import mtplx.memory_plan as mp
+    import mtplx.nax_detect as nax_detect
 
     for key in (
         "MTPLX_PREFILL_CHUNK_SIZE",
@@ -920,10 +921,14 @@ def test_ram_aware_prefill_chunk_size_tiers(monkeypatch, ram_gib: int, expected:
         "MTPLX_PREFILL_CHUNK_SIZE_REPAGE",
         "MTPLX_MEMORY_BUDGET",
         "MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS",
+        "MTPLX_DENSE_KV_BYTES_PER_TOKEN",
+        "MTPLX_DENSE_KV_BYTES_PER_TOKEN_DERIVED",
     ):
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(nax_detect, "gpu_architecture", lambda: "applegpu_g17s")
+    monkeypatch.setattr(mp, "detect_iogpu_wired_limit_bytes", lambda: None)
     monkeypatch.setattr(mp, "detect_total_ram_bytes", lambda: ram_gib * GIB)
-    # Simulate an ~18 GiB loaded model so 48 GiB has ~18 GiB headroom (>= 12 GiB).
+    # Simulate an ~18 GiB loaded model so 48 GiB has ~18 GiB headroom (usable 36 GiB - 18 GiB).
     monkeypatch.setattr(mx, "get_active_memory", lambda: 18 * GIB)
     assert gen._prefill_chunk_size() == expected
 
@@ -931,6 +936,7 @@ def test_ram_aware_prefill_chunk_size_tiers(monkeypatch, ram_gib: int, expected:
 def test_ram_aware_prefill_chunk_size_respects_budget_headroom_env_and_override(monkeypatch):
     import mtplx.generation as gen
     import mtplx.memory_plan as mp
+    import mtplx.nax_detect as nax_detect
 
     for key in (
         "MTPLX_PREFILL_CHUNK_SIZE",
@@ -938,8 +944,12 @@ def test_ram_aware_prefill_chunk_size_respects_budget_headroom_env_and_override(
         "MTPLX_PREFILL_CHUNK_SIZE_REPAGE",
         "MTPLX_MEMORY_BUDGET",
         "MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS",
+        "MTPLX_DENSE_KV_BYTES_PER_TOKEN",
+        "MTPLX_DENSE_KV_BYTES_PER_TOKEN_DERIVED",
     ):
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(nax_detect, "gpu_architecture", lambda: "applegpu_g17s")
+    monkeypatch.setattr(mp, "detect_iogpu_wired_limit_bytes", lambda: None)
     monkeypatch.setattr(mp, "detect_total_ram_bytes", lambda: 128 * GIB)
     monkeypatch.setattr(mx, "get_active_memory", lambda: 20 * GIB)
     assert gen._prefill_chunk_size() == 4096
@@ -949,10 +959,26 @@ def test_ram_aware_prefill_chunk_size_respects_budget_headroom_env_and_override(
     assert gen._prefill_chunk_size() == 2048
     monkeypatch.delenv("MTPLX_MEMORY_BUDGET")
 
-    # Tight active headroom (< 12 GiB remaining on a 48 GiB Mac) drops safely to 2048.
+    # Stock 48 GiB Mac (default 75% envelope = 36 GiB usable, no host wired-limit leak):
+    # - 35 GiB active leaves 1 GiB (< 4 GiB strict OOM floor) -> drops safely to 2048.
+    # - 30 GiB active leaves 6 GiB (>= 4 GiB proportional floor) -> widens to 4096,
+    #   and drops back to 2048 once estimated context KV consumes headroom below 4 GiB.
     monkeypatch.setattr(mp, "detect_total_ram_bytes", lambda: 48 * GIB)
-    monkeypatch.setattr(mx, "get_active_memory", lambda: 35 * GIB)  # <= 7 GiB remaining < 12 GiB
+    monkeypatch.setattr(mx, "get_active_memory", lambda: 35 * GIB)
     assert gen._prefill_chunk_size() == 2048
+    monkeypatch.setattr(mx, "get_active_memory", lambda: 30 * GIB)
+    assert gen._prefill_chunk_size() == 4096
+    assert gen._prefill_chunk_size(context_tokens=65536) == 2048
+
+    # Raised iogpu.wired_limit_mb on 48 GiB (capped by 6 GiB OS margin to 42 GiB usable):
+    # proportional floor min(12 GiB, max(4 GiB, 0.35 * play)) keeps 4096 at 7 GiB free
+    # and drops to 2048 below the strict 4 GiB floor (39 GiB active -> 3 GiB free).
+    monkeypatch.setattr(mp, "detect_iogpu_wired_limit_bytes", lambda: 44 * GIB)
+    monkeypatch.setattr(mx, "get_active_memory", lambda: 35 * GIB)
+    assert gen._prefill_chunk_size() == 4096
+    monkeypatch.setattr(mx, "get_active_memory", lambda: 39 * GIB)
+    assert gen._prefill_chunk_size() == 2048
+    monkeypatch.setattr(mp, "detect_iogpu_wired_limit_bytes", lambda: None)
 
     # Restored to 128 GiB with comfortable headroom -> explicit env override wins 100%.
     monkeypatch.setattr(mp, "detect_total_ram_bytes", lambda: 128 * GIB)
@@ -973,6 +999,7 @@ def test_prefill_tail_coalescing_eliminates_tiny_tails(monkeypatch):
     monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL", "1")
     monkeypatch.delenv("MTPLX_PREFILL_TAIL_COALESCE", raising=False)
     monkeypatch.delenv("MTPLX_MEMORY_BUDGET", raising=False)
+    monkeypatch.setattr(mp, "detect_iogpu_wired_limit_bytes", lambda: None)
     monkeypatch.setattr(mp, "detect_total_ram_bytes", lambda: 24 * GIB)
     monkeypatch.setattr(mx, "get_active_memory", lambda: 14 * GIB)  # 4 GiB headroom on 24 GiB Mac
 
