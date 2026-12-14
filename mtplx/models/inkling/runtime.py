@@ -6,7 +6,6 @@ from itertools import chain
 import json
 import logging
 from pathlib import Path
-import re
 import shlex
 import sys
 
@@ -442,18 +441,20 @@ def _maybe_attach_inkling_dflash2(
 
 def _calibrated_v2_layout(path: Path, config: dict) -> tuple[int, int] | None:
     """load_target already checked rotation, affine groups, expert modes and manifest agreement."""
-    from .hadamard import KEY, V2_LAYOUTS
+    from .hadamard import CALIBRATION_KEY, calibrated_layout
 
-    fit = config.get("mtplx_inkling_calibration")
-    if KEY not in config or not isinstance(fit, dict) or fit.get("version") != 1:
+    if not isinstance(config, dict) or CALIBRATION_KEY not in config:
         return None
-    if not re.fullmatch(r"[0-9a-f]{64}", str(fit.get("moments_sha256", ""))):
+    stamp = path / "mtplx-pack.json"
+    if not stamp.exists():
         return None
     # Earlier experimental fits can share the converter's moments and geometry.
-    pack = json.loads((path / "mtplx-pack.json").read_text())
+    pack = json.loads(stamp.read_text())
+    if not isinstance(pack, dict):
+        return None
     if "calibrated_affine_sha256" in pack or "calibrated_experts_sha256" in pack or pack.get("precision_variant"):
         return None
-    return V2_LAYOUTS.get(pack["recipe"])
+    return calibrated_layout(pack, config)
 
 
 class InklingRuntime(MTPLXRuntime):

@@ -68,8 +68,18 @@ def test_shared_default_uses_the_loaded_pack_proof(monkeypatch):
             assert not eligible(rt, 3, use_metal=True)
 
 
-@pytest.mark.parametrize("recipe,bits,group", [("bare-speed-v2", 4, 64), ("speed-v2", 8, 128)])
-def test_shared_v2_requires_calibrated_layout_and_borrowed_bf16_head(tmp_path, monkeypatch, recipe, bits, group):
+@pytest.mark.parametrize(
+    "recipe,bits,group,top_level_rot",
+    [
+        ("bare-speed-v2", 4, 64, True),
+        ("speed-v2", 8, 128, True),
+        ("bare-speed", 4, 64, False),
+        ("speed", 8, 128, False),
+    ],
+)
+def test_shared_v2_requires_calibrated_layout_and_borrowed_bf16_head(
+    tmp_path, monkeypatch, recipe, bits, group, top_level_rot
+):
     rt = _qualified_launch()
     scales = mx.zeros((2, 1), dtype=mx.bfloat16)
     head = AffineWeight(mx.zeros((2, group * bits // 32), dtype=mx.uint32), scales, scales, bits, group)
@@ -79,11 +89,21 @@ def test_shared_v2_requires_calibrated_layout_and_borrowed_bf16_head(tmp_path, m
     rt.dflash2_status["head_bits"] = bits
     eligible = batch.qualified_batch_default
     assert not eligible(rt, 2, use_metal=True)
-    config = {hadamard.KEY: hadamard.descriptor(recipe),
-              "mtplx_inkling_calibration": {"version": 1, "moments_sha256": "a" * 64}}
+    v2_recipe = recipe if top_level_rot else hadamard.CALIBRATED_RECIPES[recipe]
+    spec = hadamard.descriptor(v2_recipe)
+    if top_level_rot:
+        config = {
+            hadamard.KEY: spec,
+            hadamard.CALIBRATION_KEY: {"version": 1, "moments_sha256": "a" * 64},
+        }
+    else:
+        config = {
+            hadamard.CALIBRATION_KEY: {"version": 1, "moments_sha256": "a" * 64, "rotation": spec},
+        }
     stamp = tmp_path / "mtplx-pack.json"
     stamp.write_text(json.dumps(dict(config, recipe=recipe)))
     rt.calibrated_v2_layout = _calibrated_v2_layout(tmp_path, config)
+    assert rt.calibrated_v2_layout == (bits, group)
     assert all(eligible(rt, n, use_metal=True) for n in range(1, 5))
     assert not eligible(rt, 5, use_metal=True)
     for obj, key, value in (
@@ -98,10 +118,35 @@ def test_shared_v2_requires_calibrated_layout_and_borrowed_bf16_head(tmp_path, m
             patch.setitem(rt.dflash2_status, key, value)
             assert not eligible(rt, 2, use_metal=True)
     assert _calibrated_v2_layout(tmp_path, {}) is None
-    assert _calibrated_v2_layout(tmp_path, {hadamard.KEY: config[hadamard.KEY]}) is None
-    for extra in ({"calibrated_affine_sha256": "b" * 64}, {"precision_variant": "fp16"}):
+    assert _calibrated_v2_layout(tmp_path, {hadamard.KEY: spec}) is None
+    if top_level_rot:
+        mixed = {**config, hadamard.CALIBRATION_KEY: {**config[hadamard.CALIBRATION_KEY], "rotation": spec}}
+        stamp.write_text(json.dumps(dict(mixed, recipe=recipe)))
+        assert _calibrated_v2_layout(tmp_path, mixed) is None
+    else:
+        mixed = {**config, hadamard.KEY: spec}
+        stamp.write_text(json.dumps(dict(mixed, recipe=recipe)))
+        assert _calibrated_v2_layout(tmp_path, mixed) is None
+        no_rot = {hadamard.CALIBRATION_KEY: {"version": 1, "moments_sha256": "a" * 64}}
+        stamp.write_text(json.dumps(dict(no_rot, recipe=recipe)))
+        assert _calibrated_v2_layout(tmp_path, no_rot) is None
+        other_spec = hadamard.descriptor("speed-v2" if v2_recipe == "bare-speed-v2" else "bare-speed-v2")
+        wrong_rot = {hadamard.CALIBRATION_KEY: {"version": 1, "moments_sha256": "a" * 64, "rotation": other_spec}}
+        stamp.write_text(json.dumps(dict(wrong_rot, recipe=recipe)))
+        assert _calibrated_v2_layout(tmp_path, wrong_rot) is None
+    stamp.write_text(json.dumps(dict(config, recipe=recipe, **{
+        hadamard.CALIBRATION_KEY: {**config[hadamard.CALIBRATION_KEY], "moments_sha256": "b" * 64},
+    })))
+    assert _calibrated_v2_layout(tmp_path, config) is None
+    for extra in (
+        {"calibrated_affine_sha256": "b" * 64},
+        {"calibrated_experts_sha256": "c" * 64},
+        {"precision_variant": "fp16"},
+    ):
         stamp.write_text(json.dumps(dict(config, recipe=recipe, **extra)))
         assert _calibrated_v2_layout(tmp_path, config) is None
+    stamp.unlink()
+    assert _calibrated_v2_layout(tmp_path, config) is None
 
 
 def test_live_batch_draft_preserves_lattices_on_wrap_join_and_reorder(monkeypatch):

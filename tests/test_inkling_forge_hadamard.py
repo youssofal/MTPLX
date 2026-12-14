@@ -10,7 +10,7 @@ from mtplx.commands.forge_inkling_quant import (
     nvfp4_quantize,
 )
 from mtplx.commands.forge_inkling_v2 import AffineFit, fit_groups, recode_expert
-from mtplx.models.inkling.hadamard import KEY, descriptor, fold, validate
+from mtplx.models.inkling.hadamard import CALIBRATION_KEY, KEY, PROJECTIONS, descriptor, fold, validate
 
 
 @pytest.mark.parametrize("layer", [0, 3, 6, 14])
@@ -58,6 +58,142 @@ def test_v2_layout_and_identity(tmp_path, recipe, layout):
     config[KEY]["seed"] += 1
     with pytest.raises(ValueError, match="rotation"):
         validate(tmp_path, config, modes)
+
+
+def _folded_precision(bits, group):
+    names = ["model.llm.embed.weight", "model.llm.unembed.weight"]
+    for i in range(24):
+        names.extend(f"model.llm.layers.{i}.attn.{proj}.weight" for proj in PROJECTIONS)
+    return {n: {"bits": bits, "group_size": group} for n in names}
+
+
+def _write_quant_config(path, modes):
+    groups = {"nvfp4": [], "mxfp8": []}
+    for i, mode in enumerate(modes):
+        for key in ("w13_weight", "w2_weight"):
+            groups[mode].append(f"model.llm.layers.{i}.mlp.experts.{key}")
+    payload = {
+        "model": {
+            "parameter_groups": [
+                {"compute_dtype": mode, "tensors": tensors}
+                for mode, tensors in groups.items()
+                if tensors
+            ]
+        }
+    }
+    (path / "hf_quant_config.json").write_text(json.dumps(payload))
+
+
+@pytest.mark.parametrize(
+    "recipe,v2_recipe,layout",
+    [("bare-speed", "bare-speed-v2", (4, 64)), ("speed", "speed-v2", (8, 128))],
+)
+def test_calibrated_stable_format_validates_strictly(tmp_path, recipe, v2_recipe, layout):
+    spec = descriptor(v2_recipe)
+    other = descriptor("speed-v2" if v2_recipe == "bare-speed-v2" else "bare-speed-v2")
+    modes = ["mxfp8" if i == 20 and v2_recipe == "speed-v2" else "nvfp4" for i in range(24)]
+    _write_quant_config(tmp_path, modes)
+    cal = {"version": 1, "moments_sha256": "a" * 64, "rotation": spec}
+    stamp = tmp_path / "mtplx-pack.json"
+    stamp.write_text(json.dumps({"recipe": recipe, CALIBRATION_KEY: cal}))
+    config = {
+        "text_config": {"num_hidden_layers": 24},
+        CALIBRATION_KEY: cal,
+        "mtplx_inkling_precision": _folded_precision(*layout),
+    }
+    validate(tmp_path, config)
+
+    # Layout and expert mode checks still fail closed.
+    bad_precision = dict(config["mtplx_inkling_precision"])
+    bad_precision.pop("model.llm.embed.weight")
+    with pytest.raises(ValueError, match="layout"):
+        validate(tmp_path, {**config, "mtplx_inkling_precision": bad_precision}, modes)
+    wrong_modes = ["nvfp4" if i == 20 and v2_recipe == "speed-v2" else "mxfp8" if i == 20 else "nvfp4" for i in range(24)]
+    with pytest.raises(ValueError, match="expert modes"):
+        validate(tmp_path, config, wrong_modes)
+    with pytest.raises(ValueError, match="expert modes"):
+        validate(tmp_path, {**config, "mtplx_inkling_expert_storage": {"20": "nvfp4"}}, modes)
+
+    # Nested rotation and calibration schema must match exactly.
+    for bad_rot in ({**spec, "seed": spec["seed"] + 1}, {**spec, "version": True}, other):
+        bad_cal = {**cal, "rotation": bad_rot}
+        stamp.write_text(json.dumps({"recipe": recipe, CALIBRATION_KEY: bad_cal}))
+        with pytest.raises(ValueError, match="rotation"):
+            validate(tmp_path, {**config, CALIBRATION_KEY: bad_cal}, modes)
+    no_rot = {"version": 1, "moments_sha256": "a" * 64}
+    stamp.write_text(json.dumps({"recipe": recipe, CALIBRATION_KEY: no_rot}))
+    with pytest.raises(ValueError, match="rotation"):
+        validate(tmp_path, {**config, CALIBRATION_KEY: no_rot}, modes)
+    for bad_cal in (
+        {**cal, "version": 2},
+        {**cal, "version": True},
+        {**cal, "moments_sha256": "A" * 64},
+        {**cal, "extra": 1},
+        None,
+    ):
+        stamp.write_text(json.dumps({"recipe": recipe, CALIBRATION_KEY: bad_cal}))
+        with pytest.raises(ValueError, match="calibration"):
+            validate(tmp_path, {**config, CALIBRATION_KEY: bad_cal}, modes)
+
+    # Manifest/config mismatch, mixed top-level rotation, and unsupported recipes are rejected.
+    stamp.write_text(json.dumps({"recipe": recipe, CALIBRATION_KEY: {**cal, "moments_sha256": "b" * 64}}))
+    with pytest.raises(ValueError, match="calibration"):
+        validate(tmp_path, config, modes)
+    stamp.write_text(json.dumps({"recipe": recipe}))
+    with pytest.raises(ValueError, match="calibration"):
+        validate(tmp_path, config, modes)
+    stamp.write_text(json.dumps({"recipe": recipe, CALIBRATION_KEY: cal}))
+    with pytest.raises(ValueError, match="calibration"):
+        validate(tmp_path, {k: v for k, v in config.items() if k != CALIBRATION_KEY}, modes)
+    with pytest.raises(ValueError, match="rotation"):
+        validate(tmp_path, {**config, KEY: spec}, modes)
+    stamp.write_text(json.dumps({"recipe": recipe, KEY: spec, CALIBRATION_KEY: cal}))
+    with pytest.raises(ValueError, match="rotation"):
+        validate(tmp_path, config, modes)
+    stamp.write_text(json.dumps({"recipe": "quality", CALIBRATION_KEY: cal}))
+    with pytest.raises(ValueError, match="calibration"):
+        validate(tmp_path, config, modes)
+    stamp.unlink()
+    with pytest.raises(ValueError, match="calibration"):
+        validate(tmp_path, config, modes)
+
+
+def test_v2_mixed_metadata_rejected_and_legacy_fp16_unchanged(tmp_path):
+    stamp = tmp_path / "mtplx-pack.json"
+    for recipe, layout in (("bare-speed-v2", (4, 64)), ("speed-v2", (8, 128))):
+        spec = descriptor(recipe)
+        modes = ["mxfp8" if i == 20 and recipe == "speed-v2" else "nvfp4" for i in range(24)]
+        cal = {"version": 1, "moments_sha256": "a" * 64}
+        config = {KEY: spec, CALIBRATION_KEY: cal, "mtplx_inkling_precision": _folded_precision(*layout)}
+        stamp.write_text(json.dumps({"recipe": recipe, KEY: spec, CALIBRATION_KEY: cal}))
+        validate(tmp_path, config, modes)
+
+        mixed = {**cal, "rotation": spec}
+        stamp.write_text(json.dumps({"recipe": recipe, KEY: spec, CALIBRATION_KEY: mixed}))
+        with pytest.raises(ValueError, match="calibration"):
+            validate(tmp_path, {**config, CALIBRATION_KEY: mixed}, modes)
+        stamp.write_text(json.dumps({"recipe": recipe, CALIBRATION_KEY: mixed}))
+        with pytest.raises(ValueError, match="rotation"):
+            validate(tmp_path, {k: v for k, v in config.items() if k != KEY} | {CALIBRATION_KEY: mixed}, modes)
+        stamp.write_text(json.dumps({"recipe": recipe, KEY: spec}))
+        with pytest.raises(ValueError, match="calibration"):
+            validate(tmp_path, config, modes)
+
+    # Legacy and FP16 packs without rotation/calibration metadata stay untouched.
+    for manifest in (
+        None,
+        {"recipe": "bare-speed"},
+        {"recipe": "speed"},
+        {"recipe": "quality"},
+        {"recipe": "bare-speed", "precision_variant": "fp16"},
+        {"recipe": "speed", "precision_variant": "fp16"},
+        {"recipe": "quality", "precision_variant": "fp16"},
+    ):
+        if manifest is None:
+            stamp.unlink(missing_ok=True)
+        else:
+            stamp.write_text(json.dumps(manifest))
+        validate(tmp_path, {"mtplx_inkling_precision": {"model.llm.unembed.weight": {"bits": 8, "group_size": 64}}})
 
 
 def test_mxfp8_recode_matches_independent_decode_and_improves_scale_search():
