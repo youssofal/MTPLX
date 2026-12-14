@@ -57,11 +57,16 @@ def _embedding(sidecar, spans):
     )
 
 
+# `first_gather_prefetch_rest` treats `start < 256` as a tiny first-span
+# boundary and floors the rest-of-prompt span width to 2048 tokens; at
+# `start >= 256` it matches the first chunk's width directly.
+WIDTH = 256
+TOTAL = 4 * WIDTH + 128
 SPANS = {
-    (4, 8): [50, 10, 90, 10],
-    (8, 12): [90, 20],
-    (12, 16): [10, 50],  # nothing new
-    (16, 18): [70, 20, 5],
+    (WIDTH, 2 * WIDTH): [50, 10, 90, 10],
+    (2 * WIDTH, 3 * WIDTH): [90, 20],
+    (3 * WIDTH, 4 * WIDTH): [10, 50],  # nothing new
+    (4 * WIDTH, TOTAL): [70, 20, 5],
 }
 
 
@@ -88,7 +93,7 @@ def test_cold_rows_are_asked_of_the_kernel_in_the_order_they_are_needed(monkeypa
     sidecar = _RecordingSidecar()
     record: dict = {}
     touched = qwen4_exp.NGramEmbedding.first_gather_prefetch_rest(
-        _embedding(sidecar, SPANS), np.arange(18, dtype=np.int64), 4, record
+        _embedding(sidecar, SPANS), np.arange(TOTAL, dtype=np.int64), WIDTH, record
     )
     # The earliest span first, each row once, the cold map only; no thread
     # of the pool reads anything.
@@ -105,7 +110,7 @@ def test_a_refusal_hands_that_span_and_the_rest_to_the_pool(monkeypatch):
     sidecar = _RecordingSidecar()
     record: dict = {}
     qwen4_exp.NGramEmbedding.first_gather_prefetch_rest(
-        _embedding(sidecar, SPANS), np.arange(18, dtype=np.int64), 4, record
+        _embedding(sidecar, SPANS), np.arange(TOTAL, dtype=np.int64), WIDTH, record
     )
     # Asked twice, never again after the refusal.
     assert [reply for _maps, _rows, reply in asked] == [3, None]
@@ -124,7 +129,7 @@ def test_without_advice_cold_rows_are_read_a_span_at_a_time_by_the_pool(monkeypa
     sidecar = _RecordingSidecar()
     record: dict = {}
     touched = qwen4_exp.NGramEmbedding.first_gather_prefetch_rest(
-        _embedding(sidecar, SPANS), np.arange(18, dtype=np.int64), 4, record
+        _embedding(sidecar, SPANS), np.arange(TOTAL, dtype=np.int64), WIDTH, record
     )
     assert sidecar.events == [
         ("warm", [10, 50, 90], False, ("weight",)),
@@ -141,7 +146,7 @@ def test_unknown_residency_reads_every_map(monkeypatch):
     asked = _advice(monkeypatch, [None])
     sidecar = _RecordingSidecar()
     qwen4_exp.NGramEmbedding.first_gather_prefetch_rest(
-        _embedding(sidecar, SPANS), np.arange(18, dtype=np.int64), 4, {}
+        _embedding(sidecar, SPANS), np.arange(TOTAL, dtype=np.int64), WIDTH, {}
     )
     assert asked[0][0] == 3  # all three maps were offered to the kernel
     assert [event[3] for event in sidecar.events] == [None, None, None]
@@ -156,7 +161,7 @@ def test_rows_in_core_are_touched_off_the_maps_and_never_reach_the_pool(monkeypa
     sidecar = _RecordingSidecar()
     record: dict = {}
     qwen4_exp.NGramEmbedding.first_gather_prefetch_rest(
-        _embedding(sidecar, SPANS), np.arange(18, dtype=np.int64), 4, record
+        _embedding(sidecar, SPANS), np.arange(TOTAL, dtype=np.int64), WIDTH, record
     )
     assert sidecar.events == []
     assert touched_rows == [[5, 10, 20, 50, 70, 90]]
@@ -169,8 +174,28 @@ def test_cold_rows_without_a_pool_are_left_to_their_chunks(monkeypatch):
     record: dict = {}
     assert (
         qwen4_exp.NGramEmbedding.first_gather_prefetch_rest(
-            _embedding(sidecar, SPANS), np.arange(18, dtype=np.int64), 4, record
+            _embedding(sidecar, SPANS), np.arange(TOTAL, dtype=np.int64), WIDTH, record
         )
         == 0
     )
     assert sidecar.events == [] and record["prefetch_rest_path"] == "skipped"
+
+
+def test_tiny_first_span_floors_rest_width_to_2048_in_need_order(monkeypatch):
+    monkeypatch.setattr(row_gather, "warm_decision", lambda maps, rows, **_: ("pread", 0.5))
+    monkeypatch.setattr(row_gather, "cold_map_names", lambda maps, rows, **_: ["weight"])
+    tiny_spans = {
+        (4, 2052): [50, 10, 90, 10],
+        (2052, 4100): [90, 20],
+        (4100, 4500): [70, 20, 5],
+    }
+    asked = _advice(monkeypatch, [3, 1, 2])
+    sidecar = _RecordingSidecar()
+    record: dict = {}
+    touched = qwen4_exp.NGramEmbedding.first_gather_prefetch_rest(
+        _embedding(sidecar, tiny_spans), np.arange(4500, dtype=np.int64), 4, record
+    )
+    assert asked == [(1, [10, 50, 90], 3), (1, [20], 1), (1, [5, 70], 2)]
+    assert sidecar.events == []
+    assert touched == 6 == record["prefetch_rest_rows"] == record["prefetch_rest_advised_rows"]
+    assert record["prefetch_rest_path"] == "advise"

@@ -49,6 +49,7 @@ class _Sidecar:
 
     _HOT_PATH_MAX_ROWS = 4096
     _use_segmented_gather = False
+    _native_ssd = None  # This fixture owns ordinary NumPy memmaps.
 
     def __init__(self, tmp_path: Path, *, prefill_warm: str = "advise", pool: bool = True):
         rng = np.random.default_rng(20261112)
