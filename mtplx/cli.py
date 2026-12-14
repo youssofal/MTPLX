@@ -580,10 +580,12 @@ def _flag_entries_for_action(action: argparse.Action) -> list[str]:
     if isinstance(action, (argparse._SubParsersAction, argparse._HelpAction)):
         return []
     raw_help = action.help
+    advanced_help = getattr(action, "_advanced_help", None)
     if raw_help == argparse.SUPPRESS:
-        advanced_help = getattr(action, "_advanced_help", None)
         if advanced_help is None:
             return []
+        raw_help = str(advanced_help)
+    elif advanced_help is not None:
         raw_help = str(advanced_help)
     if not action.option_strings:
         return []
@@ -776,6 +778,21 @@ def _add_advanced_argument(
     return action
 
 
+def _add_concise_argument(
+    parser: argparse._ActionsContainer,
+    *option_strings: str,
+    help: str,
+    full_help: str | None = None,
+    **kwargs: object,
+) -> argparse.Action:
+    """Register a visible flag with a short ``--help`` line and full ``mtplx help flags`` text."""
+
+    action = parser.add_argument(*option_strings, help=help, **kwargs)
+    if full_help is not None:
+        setattr(action, "_advanced_help", full_help)
+    return action
+
+
 def _kv_quant_arg(value: str) -> str:
     try:
         normalized = normalize_paged_kv_quantization(value)
@@ -867,30 +884,57 @@ def _add_preserve_thinking_arg(
     )
 
 
-def _add_fan_mode_args(parser: argparse._ActionsContainer, *, max_help: str) -> None:
+def _add_fan_mode_args(
+    parser: argparse._ActionsContainer,
+    *,
+    max_help: str,
+    concise: bool = False,
+    max_full_help: str | None = None,
+) -> None:
     group = parser.add_mutually_exclusive_group()
-    group.add_argument(
+    fan_full_help = (
+        "Fan policy: default (macOS), smart (boost during decode), max, or overdrive."
+    )
+    _add_concise_argument(
+        group,
         "--fan-mode",
         choices=_CLI_FAN_MODE_CHOICES,
         default="default",
-        help="Fan policy: default (macOS), smart (boost during decode), max, or overdrive.",
+        help="Fan policy: default, smart, max, or overdrive." if concise else fan_full_help,
+        full_help=fan_full_help if concise else None,
     )
-    group.add_argument("--max", action="store_true", help=max_help)
+    _add_concise_argument(
+        group,
+        "--max",
+        action="store_true",
+        help=max_help,
+        full_help=max_full_help,
+    )
 
 
-def _add_overdrive_arg(parser: argparse._ActionsContainer) -> None:
-    parser.add_argument(
+def _add_overdrive_arg(
+    parser: argparse._ActionsContainer, *, concise: bool = False
+) -> None:
+    full_help = (
+        "Thermal governor mode: off (default), balanced, or max "
+        "(orthogonal to --s-mode). Omit to use settings.json (defaults to off)."
+    )
+    _add_concise_argument(
+        parser,
         "--overdrive",
         choices=OVERDRIVE_MODE_CHOICES,
         default=None,
-        help=(
-            "Thermal governor mode: off (default), balanced, or max "
-            "(orthogonal to --s-mode). Omit to use settings.json (defaults to off)."
-        ),
+        help="Thermal governor (orthogonal to --s-mode; off)." if concise else full_help,
+        full_help=full_help if concise else None,
     )
 
 
-def _add_v3_runtime_knob_args(target: argparse._ActionsContainer) -> None:
+def _add_v3_runtime_knob_args(
+    target: argparse._ActionsContainer,
+    *,
+    concise: bool = False,
+    advanced_tuning: bool = False,
+) -> None:
     """Register V3 runtime control flags identically across ``serve`` and ``start``."""
     from .profiles import (
         ATTENTION_QUANT_CHOICES,
@@ -898,39 +942,50 @@ def _add_v3_runtime_knob_args(target: argparse._ActionsContainer) -> None:
         SPECULATION_MODE_CHOICES,
     )
 
-    target.add_argument(
+    spec_full_help = (
+        "Speculative decoding mode: auto (default: exact DFlash2 block-drafter "
+        "on supported MoE flagships on Apple Silicon Macs with enough RAM and "
+        "under --s-mode; native MTP elsewhere), mtp, block-drafter, or off "
+        "(maps to MTPLX_SPECULATION_MODE)."
+    )
+    attn_full_help = (
+        "Attention verify quantization: auto (default: exact on lossless), "
+        "exact, hc-q8, or hc-q4 (hc-q8/hc-q4 are non-lossless; "
+        "maps to MTPLX_ATTENTION_QUANT)."
+    )
+    ngram_full_help = (
+        "N-gram embedding table placement: ssd (default: streamed from SSD "
+        "without wiring RAM), auto (GPU RAM on high-RAM Macs, SSD streaming on "
+        "tighter Macs), or gpu (alias: ram) (maps to MTPLX_PLE_GPU=0|auto|1)."
+    )
+
+    _add_concise_argument(
+        target,
         "--speculation",
         dest="speculation",
         choices=SPECULATION_MODE_CHOICES,
         default="auto",
-        help=(
-            "Speculative decoding mode: auto (default: exact DFlash2 block-drafter "
-            "on supported MoE flagships on Apple Silicon Macs with enough RAM and "
-            "under --s-mode; native MTP elsewhere), mtp, block-drafter, or off "
-            "(maps to MTPLX_SPECULATION_MODE)."
-        ),
+        help="Speculative decoding mode (default: auto)." if concise else spec_full_help,
+        full_help=spec_full_help if concise else None,
     )
-    target.add_argument(
+    add_tuning = (
+        (lambda *a, help_text, **kw: _add_advanced_argument(target, *a, advanced_help=help_text, **kw))
+        if advanced_tuning
+        else (lambda *a, help_text, **kw: target.add_argument(*a, help=help_text, **kw))
+    )
+    add_tuning(
         "--attention-quant",
         dest="attention_quant",
         choices=ATTENTION_QUANT_CHOICES,
         default="auto",
-        help=(
-            "Attention verify quantization: auto (default: exact on lossless), "
-            "exact, hc-q8, or hc-q4 (hc-q8/hc-q4 are non-lossless; "
-            "maps to MTPLX_ATTENTION_QUANT)."
-        ),
+        help_text=attn_full_help,
     )
-    target.add_argument(
+    add_tuning(
         "--ngram-table",
         dest="ngram_table",
         choices=NGRAM_TABLE_CLI_CHOICES,
         default="ssd",
-        help=(
-            "N-gram embedding table placement: ssd (default: streamed from SSD "
-            "without wiring RAM), auto (GPU RAM on high-RAM Macs, SSD streaming on "
-            "tighter Macs), or gpu (alias: ram) (maps to MTPLX_PLE_GPU=0|auto|1)."
-        ),
+        help_text=ngram_full_help,
     )
 
 
@@ -1137,11 +1192,14 @@ def _add_batching_args(
 def _add_ssd_session_cache_args(
     parser: argparse._ActionsContainer, *, advanced: bool = False
 ) -> None:
-    parser.add_argument(
+    ssd_full_help = "Persistent SessionBank SSD cache: on (default), write-only, or off."
+    _add_concise_argument(
+        parser,
         "--ssd-session-cache",
         choices=["off", "on", "write-only"],
         default="on",
-        help="Persistent SessionBank SSD cache: on (default), write-only, or off.",
+        help="Persistent SSD session cache (default: on)." if advanced else ssd_full_help,
+        full_help=ssd_full_help if advanced else None,
     )
     dir_help = "Directory for persistent SessionBank snapshots."
     size_help = "Soft maximum SSD SessionBank cache size (e.g. 32GB or auto)."
@@ -1213,14 +1271,17 @@ def _add_paged_kv_quant_args(
     )
     # The speed and quality dial (mtplx/precision.py) beside the KV switch it
     # sets: every command that takes --kv-quant takes this.
-    parser.add_argument(
+    precision_full_help = (
+        "Speed/quality dial: quality (default, full output), balanced (8-bit KV "
+        "where supported), or speed (8-bit KV + wide matmuls; see `mtplx precision`)."
+    )
+    _add_concise_argument(
+        parser,
         "--precision",
         choices=["quality", "balanced", "speed"],
         default=None,
-        help=(
-            "Speed/quality dial: quality (default, full output), balanced (8-bit KV "
-            "where supported), or speed (8-bit KV + wide matmuls; see `mtplx precision`)."
-        ),
+        help="Speed/quality dial (default: quality; see precision)." if concise else precision_full_help,
+        full_help=precision_full_help if concise else None,
     )
 
 
@@ -1491,6 +1552,7 @@ def _add_compute_mode_args(
     *,
     advanced: bool = False,
     include_compare: bool = True,
+    concise: bool = False,
 ) -> None:
     """Register opt-in immutable S-Mode flags (OFF / lossless by default)."""
     s_mode_help = (
@@ -1515,7 +1577,8 @@ def _add_compute_mode_args(
             advanced_help=s_mode_help,
         )
     else:
-        target.add_argument(
+        _add_concise_argument(
+            target,
             "--s-mode",
             "--shit-mode",
             dest="s_mode",
@@ -1524,7 +1587,8 @@ def _add_compute_mode_args(
             default=None,
             type=_s_mode_cli_arg,
             metavar="{standard,extreme,off}",
-            help=s_mode_help,
+            help="Opt-in lossy compute mode (default: off)." if concise else s_mode_help,
+            full_help=s_mode_help if concise else None,
         )
     if include_compare:
         if advanced:
@@ -1538,13 +1602,15 @@ def _add_compute_mode_args(
                 advanced_help=compare_help,
             )
         else:
-            target.add_argument(
+            _add_concise_argument(
+                target,
                 "--compare-s-mode",
                 "--compare-shit-mode",
                 dest="compare_s_mode",
                 action="store_true",
                 default=False,
-                help=compare_help,
+                help="Run a sequential Lossless vs S-Mode comparison." if concise else compare_help,
+                full_help=compare_help if concise else None,
             )
 
 
@@ -3448,9 +3514,7 @@ def build_parser() -> argparse.ArgumentParser:
         usage="mtplx start [cli|web|pi|opencode|hermes"
         + v3_text("|claude-code|codex|deepseek-harness")
         + "|dashboard] [--cli|--app] [--fresh] [--max] [--profile NAME] [--model PATH_OR_REPO] [--prompt TEXT]",
-        description="Walk through model / mode / surface in three quick steps (plus an optional dashboard prompt), then chat. Returning users get a 'same as last time?' prompt. Use --fresh to redo the onboarding, or pass any of --model / --profile / --max / cli|web|pi|opencode|hermes"
-        + v3_text("|claude-code|codex|deepseek-harness")
-        + "|dashboard to skip it entirely.",
+        description="Guided model/mode/surface setup, then chat. Pass --fresh to redo setup, or pass a target, --model, --profile, or --max to skip it.",
         epilog="For all advanced/internal flags, run: mtplx help flags  or  mtplx help advanced",
     )
     start_flow_p.add_argument(
@@ -3497,12 +3561,14 @@ def build_parser() -> argparse.ArgumentParser:
         advanced_help="Override the model cache directory.",
     )
     _add_model_search_dir_args(start_model_group, advanced=True)
-    start_model_group.add_argument(
+    _add_concise_argument(
+        start_model_group,
         "--profile",
         type=_profile_arg,
         metavar=_PROFILE_METAVAR,
         default=DEFAULT_PROFILE_NAME,
-        help="Runtime profile (default: auto; Turbo for flagships, Sustained otherwise).",
+        help="Runtime profile (default: auto).",
+        full_help="Runtime profile (default: auto; Turbo for flagships, Sustained otherwise).",
     )
     start_model_group.add_argument(
         "--download",
@@ -3559,11 +3625,13 @@ def build_parser() -> argparse.ArgumentParser:
         default="127.0.0.1",
         help="Bind address (default: 127.0.0.1).",
     )
-    start_server_group.add_argument(
+    _add_concise_argument(
+        start_server_group,
         "--port",
         type=int,
         default=8000,
-        help="Server port (default: 8000; OpenCode uses 18083, Hermes uses 18085).",
+        help="Server port (default: 8000; client defaults vary).",
+        full_help="Server port (default: 8000; OpenCode uses 18083, Hermes uses 18085).",
     )
     _add_advanced_argument(
         start_server_group,
@@ -3571,8 +3639,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_PUBLIC_MODEL_ID,
         advanced_help="Served OpenAI model id (default: loaded artifact identity).",
     )
-    start_server_group.add_argument(
-        "--api-key", help="Require API key auth (required for non-localhost binds)."
+    _add_concise_argument(
+        start_server_group,
+        "--api-key",
+        help="Require API key auth (needed off localhost).",
+        full_help="Require API key auth (required for non-localhost binds).",
     )
     start_server_group.add_argument(
         "--api-key-file", help="Read API key from a local file instead of argv/env."
@@ -3607,9 +3678,11 @@ def build_parser() -> argparse.ArgumentParser:
     _add_batching_args(start_server_group, advanced=True)
     _add_fan_mode_args(
         start_server_group,
-        max_help="Alias for --fan-mode max (Sustained Max with sustained profile).",
+        max_help="Alias for --fan-mode max (Sustained Max).",
+        concise=True,
+        max_full_help="Alias for --fan-mode max (Sustained Max with sustained profile).",
     )
-    _add_overdrive_arg(start_server_group)
+    _add_overdrive_arg(start_server_group, concise=True)
     _add_advanced_argument(
         start_server_group,
         "--max-idle-min",
@@ -3623,10 +3696,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         advanced_help="Enable 1 Hz background fan telemetry polling for the dashboard.",
     )
-    start_server_group.add_argument(
+    _add_concise_argument(
+        start_server_group,
         "--json",
         action="store_true",
-        help="Emit machine-readable JSON for --dry-run and terminal errors (progress goes to stderr).",
+        help="Emit JSON for --dry-run and errors.",
+        full_help="Emit machine-readable JSON for --dry-run and terminal errors (progress goes to stderr).",
     )
     start_server_group.add_argument(
         "--dry-run",
@@ -3635,28 +3710,36 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     start_memory_group = start_flow_p.add_argument_group("Memory & Cache")
-    start_memory_group.add_argument(
+    _add_concise_argument(
+        start_memory_group,
         "--context-window",
         type=_positive_int,
         default=None,
-        help="Override context window (default: model/tokenizer config).",
+        help="Override context window (default: model config).",
+        full_help="Override context window (default: model/tokenizer config).",
     )
-    start_memory_group.add_argument(
+    _add_concise_argument(
+        start_memory_group,
         "--memory-limit",
         default=None,
         metavar="SIZE|max",
-        help="Engine memory limit, e.g. 90G or max (default: 75%% of RAM).",
+        help="Memory limit, e.g. 90G or max (default: 75%% RAM).",
+        full_help="Engine memory limit, e.g. 90G or max (default: 75%% of RAM).",
     )
-    start_memory_group.add_argument(
+    _add_concise_argument(
+        start_memory_group,
         "--allow-swap",
         action="store_true",
-        help="Allow prompts past this Mac's memory fit (may swap and slow decode).",
+        help="Allow prompts past RAM fit (may swap and slow decode).",
+        full_help="Allow prompts past this Mac's memory fit (may swap and slow decode).",
     )
     _add_ngram_prewarm_args(start_memory_group, advanced=True)
     _add_ssd_session_cache_args(start_memory_group, advanced=True)
     _add_paged_kv_quant_args(start_memory_group, concise=True)
-    _add_v3_runtime_knob_args(start_memory_group)
-    _add_compute_mode_args(start_memory_group, advanced=False, include_compare=True)
+    _add_v3_runtime_knob_args(start_memory_group, concise=True, advanced_tuning=True)
+    _add_compute_mode_args(
+        start_memory_group, advanced=False, include_compare=True, concise=True
+    )
 
     start_sampling_group = start_flow_p.add_argument_group("Sampling & Reasoning")
     start_sampling_group.add_argument(
@@ -3712,11 +3795,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         advanced_help="Optional deterministic sampling seed.",
     )
-    start_sampling_group.add_argument(
+    _add_concise_argument(
+        start_sampling_group,
         "--max-tokens",
         type=_positive_int,
         default=None,
-        help="Terminal response-token cap (default: remaining context).",
+        help="Terminal response-token cap (default: context).",
+        full_help="Terminal response-token cap (default: remaining context).",
     )
     _add_advanced_argument(
         start_sampling_group,
@@ -3743,17 +3828,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Re-run interactive onboarding from scratch.",
     )
     client_surface = start_clients_group.add_mutually_exclusive_group()
-    client_surface.add_argument(
+    _add_concise_argument(
+        client_surface,
         "--cli",
         dest="agent_client_cli",
         action="store_true",
-        help="Open the coding client's CLI in a terminal for this run.",
+        help="Open coding client's CLI in a terminal.",
+        full_help="Open the coding client's CLI in a terminal for this run.",
     )
-    client_surface.add_argument(
+    _add_concise_argument(
+        client_surface,
         "--app",
         dest="agent_client_app",
         action="store_true",
-        help="Open the coding client's desktop/browser app for this run.",
+        help="Open coding client's desktop/browser app.",
+        full_help="Open the coding client's desktop/browser app for this run.",
     )
     start_clients_group.add_argument(
         "--prompt", help="Run one prompt and exit instead of entering chat."
@@ -3767,11 +3856,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=True,
         advanced_help="Hide speed stats after terminal responses.",
     )
-    start_clients_group.add_argument(
+    _add_concise_argument(
+        start_clients_group,
         "--open-dashboard",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Open (or skip with --no-open-dashboard) the Live Dashboard alongside the client.",
+        help="Open (or skip) the Live Dashboard with the client.",
+        full_help="Open (or skip with --no-open-dashboard) the Live Dashboard alongside the client.",
     )
     start_clients_group.add_argument(
         "--embedding-model",
@@ -5479,12 +5570,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         advanced_help="Skip automatic network fetches (such as optional block drafters) and use local cache only.",
     )
-    serve_model_group.add_argument(
+    _add_concise_argument(
+        serve_model_group,
         "--profile",
         type=_profile_arg,
         metavar=_PROFILE_METAVAR,
         default=DEFAULT_PROFILE_NAME,
-        help="Runtime profile (default: auto; Turbo for flagships, Sustained otherwise).",
+        help="Runtime profile (default: auto).",
+        full_help="Runtime profile (default: auto; Turbo for flagships, Sustained otherwise).",
     )
     _add_advanced_argument(
         serve_model_group,
@@ -5584,10 +5677,12 @@ def build_parser() -> argparse.ArgumentParser:
         advanced_help="MTP sidecar quantization mode (affine or symmetric).",
     )
     _add_adaptive_args(serve_model_group, advanced=True)
-    serve_model_group.add_argument(
+    _add_concise_argument(
+        serve_model_group,
         "--jit",
         action="store_true",
-        help="Load installed models on demand per request 'model' field.",
+        help="Load installed models on demand per request.",
+        full_help="Load installed models on demand per request 'model' field.",
     )
     _add_advanced_argument(
         serve_model_group,
@@ -5610,10 +5705,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     serve_server_group = serve_p.add_argument_group("Server & Network")
-    serve_server_group.add_argument(
+    _add_concise_argument(
+        serve_server_group,
         "--host",
         default="127.0.0.1",
-        help="Bind address (default: 127.0.0.1; 0.0.0.0 requires an API key).",
+        help="Bind address (default: 127.0.0.1).",
+        full_help="Bind address (default: 127.0.0.1; 0.0.0.0 requires an API key).",
     )
     serve_server_group.add_argument(
         "--port", type=int, default=8000, help="Server port (default: 8000)."
@@ -5624,24 +5721,35 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_PUBLIC_MODEL_ID,
         advanced_help="Served OpenAI model id (default: loaded artifact identity).",
     )
-    serve_server_group.add_argument(
+    _add_concise_argument(
+        serve_server_group,
         "--api-key",
         default=None,
-        help="Require Bearer/X-API-Key auth (required for non-localhost binds).",
+        help="Require Bearer/X-API-Key auth (needed off localhost).",
+        full_help="Require Bearer/X-API-Key auth (required for non-localhost binds).",
     )
-    serve_server_group.add_argument(
+    _add_concise_argument(
+        serve_server_group,
         "--api-key-file",
-        help="Read API key from a local file (auto-generates if missing).",
+        help="Read API key from file (auto-generates if missing).",
+        full_help="Read API key from a local file (auto-generates if missing).",
     )
-    serve_server_group.add_argument(
+    _add_concise_argument(
+        serve_server_group,
         "--no-auth",
         action="store_true",
-        help="Disable API-key auth (non-localhost also requires --trust-network).",
+        help="Disable API-key auth (off localhost: --trust-network).",
+        full_help="Disable API-key auth (non-localhost also requires --trust-network).",
     )
-    serve_server_group.add_argument(
+    _add_concise_argument(
+        serve_server_group,
         "--trust-network",
         action="store_true",
         help=(
+            "With --no-auth, allow remote binds "
+            "(anyone who can reach the port can use the model)."
+        ),
+        full_help=(
             "With --no-auth, allow keyless serving on a non-localhost bind "
             "(anyone who can reach the port can use the model)."
         ),
@@ -5685,8 +5793,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_fan_mode_args(
         serve_server_group,
         max_help="Alias for --fan-mode max for the server lifetime.",
+        concise=True,
     )
-    _add_overdrive_arg(serve_server_group)
+    _add_overdrive_arg(serve_server_group, concise=True)
     _add_advanced_argument(
         serve_server_group,
         "--require-max-fans",
@@ -5722,16 +5831,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     serve_memory_group = serve_p.add_argument_group("Memory & Cache")
-    serve_memory_group.add_argument(
+    _add_concise_argument(
+        serve_memory_group,
         "--context-window",
         type=_positive_int,
-        help="Override context window (default: model/tokenizer config).",
+        help="Override context window (default: model config).",
+        full_help="Override context window (default: model/tokenizer config).",
     )
-    serve_memory_group.add_argument(
+    _add_concise_argument(
+        serve_memory_group,
         "--memory-limit",
         default=None,
         metavar="SIZE|max",
-        help="Engine memory limit, e.g. 90G or max (default: 75%% of RAM).",
+        help="Memory limit, e.g. 90G or max (default: 75%% RAM).",
+        full_help="Engine memory limit, e.g. 90G or max (default: 75%% of RAM).",
     )
     serve_memory_group.add_argument(
         "--memory-budget",
@@ -5745,16 +5858,20 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SIZE|off",
         advanced_help="MLX allocator cache limit (e.g. 0, 512MB, 1GB, or off).",
     )
-    serve_memory_group.add_argument(
+    _add_concise_argument(
+        serve_memory_group,
         "--allow-swap",
         action="store_true",
-        help="Allow prompts past this Mac's memory fit (may swap and slow decode).",
+        help="Allow prompts past RAM fit (may swap and slow decode).",
+        full_help="Allow prompts past this Mac's memory fit (may swap and slow decode).",
     )
     _add_ngram_prewarm_args(serve_memory_group, advanced=True)
     _add_ssd_session_cache_args(serve_memory_group, advanced=True)
     _add_paged_kv_quant_args(serve_memory_group, concise=True)
-    _add_v3_runtime_knob_args(serve_memory_group)
-    _add_compute_mode_args(serve_memory_group, advanced=False, include_compare=True)
+    _add_v3_runtime_knob_args(serve_memory_group, concise=True, advanced_tuning=True)
+    _add_compute_mode_args(
+        serve_memory_group, advanced=False, include_compare=True, concise=True
+    )
 
     serve_sampling_group = serve_p.add_argument_group("Sampling & Reasoning")
     serve_sampling_group.add_argument(
@@ -5868,11 +5985,13 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="REF[=SERVED_ID]",
         help="Serve REF on /v1/rerank (repeatable).",
     )
-    serve_clients_group.add_argument(
+    _add_concise_argument(
+        serve_clients_group,
         "--no-chat-model",
         action="store_true",
         default=False,
-        help="Run with only --embedding-model / --reranker-model (skip loading a chat model).",
+        help="Serve retrieval models only (skip chat model).",
+        full_help="Run with only --embedding-model / --reranker-model (skip loading a chat model).",
     )
     _add_advanced_argument(
         serve_clients_group,

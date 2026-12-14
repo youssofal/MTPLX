@@ -470,6 +470,10 @@ def test_clean_start_serve_help_flags_and_trace_split(capsys):
             "0",
             "--max-idle-min",
             "0",
+            "--attention-quant",
+            "hc-q8",
+            "--ngram-table",
+            "auto",
         ]
     )
     assert ns.verify_strategy == "batched"
@@ -478,6 +482,14 @@ def test_clean_start_serve_help_flags_and_trace_split(capsys):
     assert ns.retrieval_max_tokens == 0
     assert ns.retrieval_idle_timeout == 0.0
     assert ns.max_idle_min == 0
+    assert ns.attention_quant == "hc-q8"
+    assert ns.ngram_table == "auto"
+
+    start_ns = parser.parse_args(
+        ["start", "--attention-quant", "exact", "--ngram-table", "gpu"]
+    )
+    assert start_ns.attention_quant == "exact"
+    assert start_ns.ngram_table == "gpu"
 
     with pytest.raises(SystemExit):
         parser.parse_args(["serve", "--max-idle-min", "-1"])
@@ -491,6 +503,14 @@ def test_clean_start_serve_help_flags_and_trace_split(capsys):
     assert "froggeric" not in flags_out
     assert "--verify-strategy" in flags_out
     assert "--mtp-batch-numerics" in flags_out
+    assert "--attention-quant" in flags_out
+    assert "MTPLX_ATTENTION_QUANT" in flags_out
+    assert "--ngram-table" in flags_out
+    assert "MTPLX_PLE_GPU=0|auto|1" in flags_out
+    assert "--speculation" in flags_out
+    assert "MTPLX_SPECULATION_MODE" in flags_out
+    assert "Immutable for the server lifetime" in flags_out
+    assert "Omit to use settings.json" in flags_out
 
     # trace live vs offline split
     with pytest.raises(SystemExit):
@@ -870,6 +890,7 @@ def test_doctor_opencode_redacts_secret_headers_and_surfaces_key_error(tmp_path,
 
 def test_max_idle_min_zero_disables_watchdog(monkeypatch, tmp_path):
     started_watchdog = []
+    seen_sessions = []
 
     class BoomWatchdog:
         def __init__(self, **_k):
@@ -882,15 +903,27 @@ def test_max_idle_min_zero_disables_watchdog(monkeypatch, tmp_path):
             pass
 
     class FakeMaxSession:
-        def __init__(self, log=None):
+        def __init__(self, *, log=None, reassert_suspended: bool = False):
+            self.log = log
+            self.reassert_suspended = bool(reassert_suspended)
+            self._reassert_suspended = bool(reassert_suspended)
+            self.started = False
+            self.stopped = False
             self.thermal = {"verified": {"ok": True}}
+            seen_sessions.append(self)
 
         def start(self):
+            self.started = True
             return True
 
-        def stop(self):
-            pass
+        def suspend_reassert(self, suspended: bool = True):
+            self._reassert_suspended = bool(suspended)
 
+        def stop(self):
+            self.stopped = True
+
+    monkeypatch.delenv("MTPLX_OVERDRIVE_MODE", raising=False)
+    monkeypatch.setattr("mtplx.overdrive.detect_fan_count", lambda **_kw: 2)
     monkeypatch.setattr(public, "_MaxIdleWatchdog", BoomWatchdog)
     monkeypatch.setattr("mtplx.thermal.MaxSession", FakeMaxSession)
     monkeypatch.setattr(public, "_port_is_busy", lambda _h, _p: False)
@@ -905,11 +938,57 @@ def test_max_idle_min_zero_disables_watchdog(monkeypatch, tmp_path):
     )
 
     parser = cli.build_parser()
+    # Default overdrive=off: MaxSession owns fan re-assertion (reassert_suspended=False).
     ns = parser.parse_args(
         ["serve", "--model", str(tmp_path), "--max", "--max-idle-min", "0", "--yes"]
     )
     assert public.cmd_serve_public(ns) == 0
     assert started_watchdog == []
+    assert len(seen_sessions) == 1
+    assert seen_sessions[-1].reassert_suspended is False
+    assert seen_sessions[-1].started is True
+    assert seen_sessions[-1].stopped is True
+
+    # Overdrive enabled: OverdriveGovernor owns re-assertion, so MaxSession suspends its loop.
+    ns_od = parser.parse_args(
+        [
+            "serve",
+            "--model",
+            str(tmp_path),
+            "--max",
+            "--overdrive",
+            "balanced",
+            "--max-idle-min",
+            "0",
+            "--yes",
+        ]
+    )
+    assert public.cmd_serve_public(ns_od) == 0
+    assert started_watchdog == []
+    assert len(seen_sessions) == 2
+    assert seen_sessions[-1].reassert_suspended is True
+    assert seen_sessions[-1].started is True
+    assert seen_sessions[-1].stopped is True
+
+    # Unified --fan-mode overdrive also resolves overdrive_mode != "off" -> reassert_suspended=True.
+    ns_fan_od = parser.parse_args(
+        [
+            "serve",
+            "--model",
+            str(tmp_path),
+            "--fan-mode",
+            "overdrive",
+            "--max-idle-min",
+            "0",
+            "--yes",
+        ]
+    )
+    assert public.cmd_serve_public(ns_fan_od) == 0
+    assert started_watchdog == []
+    assert len(seen_sessions) == 3
+    assert seen_sessions[-1].reassert_suspended is True
+    assert seen_sessions[-1].started is True
+    assert seen_sessions[-1].stopped is True
 
 
 # ---------------------------------------------------------------------------
