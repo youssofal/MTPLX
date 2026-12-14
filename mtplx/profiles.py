@@ -540,6 +540,10 @@ MODEL_RUNTIME_ENV_OVERRIDE_KEYS = frozenset(
         # NAX verify patch OFF under turbo until it earns a family receipt.
         "MTPLX_NAX_VERIFY",
         "MTPLX_FUSED_HC_V3",
+        "MTPLX_R05_ATTN_SPLIT",
+        "MTPLX_R09_HC",
+        "MTPLX_R10_VERIFY",
+        "MTPLX_R10_MODE",
         "MTPLX_FUSED_MOE_DECODE",
         "MTPLX_MTP_HISTORY_POLICY",
         "MTPLX_MTP_HISTORY_LAST_WINDOW",

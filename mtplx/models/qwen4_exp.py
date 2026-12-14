@@ -2074,6 +2074,80 @@ class GatedResidual(nn.Module):
             self._v3_pack = prepare_v3_pack(self)
         return True
 
+    def _r09_read_applies(self, hyper_input: mx.array, pending=None) -> bool:
+        # R09: the same gate as v3 (one row, v3 pack), half-width stream, and
+        # a pending write of the stream dtype and of one row.
+        if hyper_input.dtype not in (mx.bfloat16, mx.float16):
+            return False
+        if self.hidden_size % 256 or self.hc_norm.eps != 1e-6:
+            return False
+        if self.hc_norm.weight.shape != (self.hc_count * self.hidden_size,):
+            return False
+        if pending is not None:
+            block_out, inject = pending
+            if block_out.dtype != hyper_input.dtype or inject.dtype != hyper_input.dtype:
+                return False
+            if block_out.size != self.hidden_size or inject.size != self.hc_count:
+                return False
+        if getattr(self, "_v3_pack", None) is None:
+            from mtplx.compile_state import compile_trace_active
+
+            # Never build the pack (it evaluates) inside a compile trace.
+            if compile_trace_active():
+                return False
+        return self._v3_read_applies(hyper_input)
+
+    def _r10_rows_read_applies(self, hyper_input: mx.array, pending=None) -> bool:
+        # R10: the v3 gate without its one-row rule. Verify phase only, 2 to 4
+        # rows, half-width stream, a pending write of the stream dtype.
+        if current_attention_phase() != "decode_verify":
+            return False
+        if hyper_input.dtype not in (mx.bfloat16, mx.float16):
+            return False
+        if self.hidden_size % 256 or self.hc_norm.eps != 1e-6:
+            return False
+        if self.hc_norm.weight.shape != (self.hc_count * self.hidden_size,):
+            return False
+        lead = tuple(hyper_input.shape[:-1])
+        rows = 1
+        for s in lead:
+            rows *= s
+        if not 2 <= rows <= 4:
+            return False
+        if pending is not None:
+            block_out, inject = pending
+            if block_out.dtype != hyper_input.dtype or inject.dtype != hyper_input.dtype:
+                return False
+            if tuple(block_out.shape) != lead + (self.hidden_size,):
+                return False
+            if tuple(inject.shape) != lead + (self.hc_count,):
+                return False
+        if not _fused_hc_v3_enabled() or "block_inject_weight" not in self:
+            return False
+        down = self.input_mix_weight_down
+        if hasattr(down, "scales"):
+            return False
+        lowrank = int(down.weight.shape[0])
+        from mtplx.kernels.hyper_connection_v3 import (
+            device_supports_hyper_v3,
+            hyper_v3_supported,
+            prepare_v3_pack,
+        )
+
+        if not hyper_v3_supported(self.hc_count, self.hidden_size, lowrank):
+            return False
+        # Same call as _v3_read_applies, so the three gates share one cache entry.
+        if not device_supports_hyper_v3():
+            return False
+        if getattr(self, "_v3_pack", None) is None:
+            from mtplx.compile_state import compile_trace_active
+
+            # Never build the pack (it evaluates) inside a compile trace.
+            if compile_trace_active():
+                return False
+            self._v3_pack = prepare_v3_pack(self)
+        return True
+
     def _v3_pending_read(self, hyper_input: mx.array, pending):
         """The one-row read with the pending write inside it (launch cut
         hc_v3_pending, class A), or None when the write runs first."""
@@ -2365,6 +2439,55 @@ class GatedResidual(nn.Module):
         context = self._verify_rows_read_context(hyper_input, pending)
         if context is not None:
             return self._verify_rows_read(hyper_input, pending, context)
+        if not hc_verify_read.is_probing():
+            if _r10_verify_enabled() and self._r10_rows_read_applies(hyper_input, pending):
+                from mtplx.kernels.r10_hc_rows import r10_read
+
+                lead = hyper_input.shape[:-1]
+                rows = 1
+                for s in lead:
+                    rows *= s
+                pend = None
+                if pending is not None:
+                    pend = (
+                        pending[0].reshape(rows, self.hidden_size),
+                        pending[1].reshape(rows, self.hc_count),
+                    )
+                mixed, inject, written = r10_read(
+                    hyper_input.reshape(rows, self.hc_count * self.hidden_size),
+                    self.hc_norm.weight,
+                    self._v3_pack,
+                    self.hc_count,
+                    self.hidden_size,
+                    int(self.input_mix_weight_down.weight.shape[0]),
+                    pend,
+                )
+                return (
+                    mixed.reshape(*lead, self.hidden_size),
+                    written.reshape(hyper_input.shape),
+                    inject.reshape(*lead, self.hc_count),
+                )
+            if _r09_hc_enabled() and self._r09_read_applies(hyper_input, pending):
+                from mtplx.kernels.r09_hc import r09_read2
+
+                pend = None
+                if pending is not None:
+                    pend = (pending[0].reshape(-1), pending[1].reshape(-1))
+                mixed, inject, written = r09_read2(
+                    hyper_input.reshape(-1),
+                    self.hc_norm.weight,
+                    self._v3_pack,
+                    self.hc_count,
+                    self.hidden_size,
+                    int(self.input_mix_weight_down.weight.shape[0]),
+                    pend,
+                )
+                lead = hyper_input.shape[:-1]
+                return (
+                    mixed.reshape(*lead, self.hidden_size),
+                    written.reshape(hyper_input.shape),
+                    inject.reshape(*lead, self.hc_count),
+                )
         if pending is None and "block_inject_weight" not in self:
             # A mixer at one row (launch cut hc_mixer_row): three launches
             # where it was bound on its own weights, None everywhere else.
@@ -5348,6 +5471,42 @@ def _fused_hc_enabled() -> bool:
 def _fused_hc_v3_enabled() -> bool:
     raw = (os.environ.get("MTPLX_FUSED_HC_V3") or "0").strip().lower()
     return raw in {"1", "true", "yes", "on"}
+
+
+@lru_cache(maxsize=1)
+def _is_apple_m1_or_m2() -> bool:
+    """CPU-safe check for Apple M1/M2 chips via sysctl (zero GPU allocation)."""
+    from mtplx.hardware import chip_generation_number, detect_apple_silicon
+
+    info = detect_apple_silicon()
+    return chip_generation_number(info.get("chip")) in {1, 2}
+
+
+def _env_flag_default_m1_m2(name: str) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return _is_apple_m1_or_m2()
+    lowered = raw.strip().lower()
+    if lowered in {"0", "false", "no", "off"}:
+        return False
+    return lowered in {"1", "true", "yes", "on"}
+
+
+def _r09_hc_enabled() -> bool:
+    # R09 width-1 HC read (default on for Apple M1/M2, off elsewhere).
+    return _env_flag_default_m1_m2("MTPLX_R09_HC")
+
+
+def _r10_verify_enabled() -> bool:
+    # R10 verify-width HC read. Default off on all chips, opt in with
+    # MTPLX_R10_VERIFY=1.
+    raw = (os.environ.get("MTPLX_R10_VERIFY") or "0").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _r05_attn_split_enabled() -> bool:
+    # R05 attention-split compiled decode (default on for Apple M1/M2, off elsewhere).
+    return _env_flag_default_m1_m2("MTPLX_R05_ATTN_SPLIT")
 
 
 def _fused_moe_decode_enabled() -> bool:
@@ -14364,7 +14523,178 @@ class Qwen4ExpTextModel(nn.Module):
         self._decode_run_fns[key] = fn
         return fn
 
+    def _r05_build_segments(self):
+        segs = []
+        head = None
+        cur = []
+
+        def flush(tail):
+            nonlocal head, cur
+            if head is not None or cur or tail is not None:
+                segs.append(("run", (head, tuple(cur), tail)))
+            head = None
+            cur = []
+
+        for i, layer in enumerate(self.layers):
+            # Each layer with a PLE step (linear or attention) runs eager, so
+            # no layer drops its PLE step. Same check as the upstream loop.
+            if getattr(layer, "ple", None) is not None:
+                flush(None)
+                segs.append(("eager", i))
+            elif layer.is_linear:
+                cur.append(i)
+            else:
+                flush(i)
+                segs.append(("attn", i))
+                head = i
+        flush(None)
+        return segs
+
+    def _r05_run_body(self, head, idxs, tail, capture, lead, flat):
+        """One run. lead = (h,) or (hyper, block_out, inject). Returns
+        (lead_out, states, rows). lead_out = (h,) or (h, mixed, inject)."""
+        with _launch_cuts_traced_body(), compiled_step_body():
+            if head is not None:
+                hyper, block_out, inject = lead
+                layer = self.layers[head]
+                mixed, hyper, inject = layer.mlp_hyper_connection(
+                    hyper, pending=(block_out, inject)
+                )
+                h = _hyper_residual_write(hyper, layer.mlp(mixed), inject)
+            else:
+                (h,) = lead
+            out_states = []
+            rows = []
+            k = 0
+            for i in idxs:
+                c = ArraysCache(size=2)
+                c[0], c[1] = flat[k], flat[k + 1]
+                k += 2
+                h = self.layers[i](h, input_ids=None, ssm_mask=None, cache=c)
+                out_states.extend((c[0], c[1]))
+                if capture:
+                    rows.extend(c._mtplx_verify_rows)
+            if tail is not None:
+                mixed, hyper, inject = self.layers[tail].attn_hyper_connection(h)
+                return (hyper, mixed, inject), out_states, rows
+            return (h,), out_states, rows
+
+    def _r05_run_fn(self, head, idxs, tail, capture):
+        key = ("r05", head, idxs, tail, bool(capture), current_attention_phase())
+        fn = self._decode_run_fns.get(key)
+        if fn is None:
+            n_lead = 3 if head is not None else 1
+
+            def step(*args):
+                lead_out, states, rows = self._r05_run_body(
+                    head, idxs, tail, capture, args[:n_lead], args[n_lead:]
+                )
+                return (*lead_out, *states, *rows)
+
+            fn = mx.compile(step)
+            self._decode_run_fns[key] = fn
+        return fn
+
+    def _r05_decode_layers(self, h, inputs, cache, *, pending_ple_handles=None):
+        segs = getattr(self, "_r05_segments", None)
+        if segs is None:
+            segs = self._r05_segments = self._r05_build_segments()
+        capture = _VERIFY_CAPTURE.get()
+        lead = (h,)
+        pend = None
+        for kind, payload in segs:
+            if kind == "eager":
+                i = payload
+                layer = self.layers[i]
+                if pending_ple_handles:
+                    handle = pending_ple_handles.pop(i, None)
+                    if handle is not None:
+                        layer.ple.ple_embedding.finish_stage_overlap(handle)
+                if capture and getattr(layer, "ple", None) is not None:
+                    cache[i]._mtplx_verify_ple = (lead[0], inputs)
+                lead = (
+                    layer(
+                        lead[0], input_ids=inputs, ssm_mask=None, cache=cache[i]
+                    ),
+                )
+                continue
+            if kind == "attn":
+                i = payload
+                hyper, mixed, inject = pend
+                block_out = self.layers[i].self_attn(mixed, cache[i])
+                lead = (hyper, block_out, inject)
+                pend = None
+                continue
+            head, idxs, tail = payload
+            flat = []
+            usable = True
+            for i in idxs:
+                s0, s1 = cache[i][0], cache[i][1]
+                if s0 is None or s1 is None:
+                    usable = False
+                    break
+                flat.extend((s0, s1))
+            if not usable or (head is None and not idxs):
+                if head is not None:
+                    hyper, block_out, inject = lead
+                    layer = self.layers[head]
+                    mixed, hyper, inject = layer.mlp_hyper_connection(
+                        hyper, pending=(block_out, inject)
+                    )
+                    hh = _hyper_residual_write(hyper, layer.mlp(mixed), inject)
+                else:
+                    (hh,) = lead
+                for i in idxs:
+                    hh = self.layers[i](
+                        hh, input_ids=inputs, ssm_mask=None, cache=cache[i]
+                    )
+                if tail is not None:
+                    mixed, hyper, inject = self.layers[tail].attn_hyper_connection(hh)
+                    pend = (hyper, mixed, inject)
+                else:
+                    lead = (hh,)
+                continue
+            out = self._r05_run_fn(head, idxs, tail, capture)(*lead, *flat)
+            if tail is not None:
+                pend = (out[0], out[1], out[2])
+                k = 3
+            else:
+                lead = (out[0],)
+                k = 1
+            for i in idxs:
+                cache[i][0] = out[k]
+                cache[i][1] = out[k + 1]
+                k += 2
+            if capture:
+                for i in idxs:
+                    cache[i]._mtplx_verify_rows = tuple(out[k : k + 6])
+                    k += 6
+            last = idxs[-1] if idxs else head
+            if (
+                tail is None
+                and pending_ple_handles
+                and (last + 1) in pending_ple_handles
+            ):
+                mx.async_eval(lead[0])
+        if pending_ple_handles:
+            for i, handle in list(pending_ple_handles.items()):
+                pending_ple_handles.pop(i, None)
+                if handle is not None:
+                    self.layers[i].ple.ple_embedding.finish_stage_overlap(handle)
+            mx.async_eval(lead[0])
+        return lead[0]
+
     def _decode_layers_compiled(self, h, inputs, cache, *, pending_ple_handles=None):
+        if (
+            _r05_attn_split_enabled()
+            and h.shape[0] == 1
+            and h.shape[1] == 1
+            and not _VERIFY_CAPTURE.get()
+            and not _QSA_HISTORY_ONLY.get()
+        ):
+            return self._r05_decode_layers(
+                h, inputs, cache, pending_ple_handles=pending_ple_handles
+            )
         if self._decode_runs is None:
             self._decode_runs = self._build_decode_runs()
         capture = _VERIFY_CAPTURE.get()
