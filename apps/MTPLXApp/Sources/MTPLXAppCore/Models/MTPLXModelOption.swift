@@ -2770,7 +2770,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "~/.mtplx/models/Inkling-2-Mini-MTPLX-Bare-Speed",
             ],
             aliases: ["mtplx-inkling-2-mini-bare-speed", "Inkling 2 Mini Bare Speed", "MTPLX-Inkling-2-Mini-Bare-Speed", "Inkling-2-Mini-MTPLX-Bare-Speed"],
-            sizeBytes: 16_023_201_698,
+            sizeBytes: 16_023_218_577,
             peakMemoryGiB: 18.21,
             recommendedFor: [.modernApple]
         ),
@@ -2787,7 +2787,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "~/.mtplx/models/Inkling-2-Mini-MTPLX-Optimized-Speed",
             ],
             aliases: ["mtplx-inkling-2-mini-optimized-speed", "Inkling 2 Mini Optimized Speed", "MTPLX-Inkling-2-Mini-Optimized-Speed", "Inkling-2-Mini-MTPLX-Optimized-Speed"],
-            sizeBytes: 17_242_616_340,
+            sizeBytes: 17_237_102_492,
             peakMemoryGiB: 19.92,
             recommendedFor: [.modernApple]
         ),

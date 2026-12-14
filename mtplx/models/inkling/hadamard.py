@@ -73,69 +73,43 @@ def _matches_spec(rot, spec):
     return isinstance(rot, dict) and type(rot.get("version")) is int and rot == spec
 
 
-def _valid_calibration(fit, *, spec=None):
-    if not isinstance(fit, dict):
-        return False
-    keys = {"version", "moments_sha256"} if spec is None else {"version", "moments_sha256", "rotation"}
-    if set(fit) != keys:
-        return False
-    if type(fit["version"]) is not int or fit["version"] != 1:
-        return False
-    moments = fit["moments_sha256"]
-    if not isinstance(moments, str) or not _SHA256.fullmatch(moments):
-        return False
-    return True if spec is None else _matches_spec(fit["rotation"], spec)
-
-
 def _resolve_recipe(manifest, config):
-    """Return ``(v2_recipe, spec, calibrated)`` for a folded pack, or ``None`` for legacy packs."""
+    """Resolve the folded layout independently of the public pack name."""
     if not isinstance(manifest, dict) or not isinstance(config, dict):
         raise ValueError("Inkling pack metadata must be JSON objects")
     recipe = manifest.get("recipe")
-    has_rot = KEY in config or KEY in manifest
-    has_cal = CALIBRATION_KEY in config or CALIBRATION_KEY in manifest
-    if recipe in V2_LAYOUTS:
-        spec = descriptor(recipe)
-        if not (_matches_spec(manifest.get(KEY), spec) and _matches_spec(config.get(KEY), spec)):
-            raise ValueError("Inkling V2 rotation metadata differs from the folded pack recipe")
-        if has_cal:
-            if (
-                CALIBRATION_KEY not in manifest
-                or CALIBRATION_KEY not in config
-                or manifest[CALIBRATION_KEY] != config[CALIBRATION_KEY]
-            ):
-                raise ValueError("Inkling V2 calibration metadata differs from the pack manifest")
-            if not (
-                _valid_calibration(manifest[CALIBRATION_KEY])
-                and _valid_calibration(config[CALIBRATION_KEY])
-            ):
-                raise ValueError("Inkling V2 calibration metadata is invalid or mixes rotation fields")
-        return recipe, spec, has_cal
-    if has_rot:
-        raise ValueError("Inkling rotation has no matching V2 pack manifest")
-    if not has_cal:
-        return None
-    if recipe not in CALIBRATED_RECIPES:
-        raise ValueError("Inkling calibration metadata has no matching pack recipe")
-    if (
-        CALIBRATION_KEY not in manifest
-        or CALIBRATION_KEY not in config
-        or manifest[CALIBRATION_KEY] != config[CALIBRATION_KEY]
-    ):
-        raise ValueError("Inkling calibration metadata differs from the pack manifest")
-    v2_recipe = CALIBRATED_RECIPES[recipe]
-    spec = descriptor(v2_recipe)
-    cal = config[CALIBRATION_KEY]
-    if not isinstance(cal, dict):
-        raise ValueError("Inkling calibration metadata is invalid")
-    if not _matches_spec(cal.get("rotation"), spec):
-        raise ValueError("Inkling calibration rotation metadata differs from the folded pack recipe")
-    if not (
-        _valid_calibration(manifest[CALIBRATION_KEY], spec=spec)
-        and _valid_calibration(cal, spec=spec)
-    ):
-        raise ValueError("Inkling calibration metadata is invalid")
-    return v2_recipe, spec, True
+    records = (manifest, config)
+    nested = recipe not in V2_LAYOUTS
+    if nested:
+        # The original download IDs keep their recipe. Only calibrated
+        # revisions carry a folded rotation inside the calibration record.
+        if any(KEY in record for record in records):
+            raise ValueError("Inkling rotation has no matching pack manifest")
+        if not any(CALIBRATION_KEY in record for record in records):
+            return None
+        if recipe not in CALIBRATED_RECIPES:
+            raise ValueError("Inkling calibration has no matching pack recipe")
+        recipe = CALIBRATED_RECIPES[recipe]
+    spec = descriptor(recipe)
+    if not nested:
+        if not all(_matches_spec(record.get(KEY), spec) for record in records):
+            raise ValueError("Inkling rotation differs from the folded pack recipe")
+        if not any(CALIBRATION_KEY in record for record in records):
+            return recipe, spec, False
+
+    keys = {"version", "moments_sha256", "rotation"} if nested else {"version", "moments_sha256"}
+    for record in records:
+        fit = record.get(CALIBRATION_KEY)
+        if not isinstance(fit, dict) or fit != config.get(CALIBRATION_KEY):
+            raise ValueError("Inkling calibration differs from the pack manifest")
+        if nested and not _matches_spec(fit.get("rotation"), spec):
+            raise ValueError("Inkling calibration rotation differs from the folded pack recipe")
+        if set(fit) != keys or type(fit["version"]) is not int or fit["version"] != 1:
+            raise ValueError("Invalid Inkling calibration fields")
+        digest = fit["moments_sha256"]
+        if not isinstance(digest, str) or not _SHA256.fullmatch(digest):
+            raise ValueError("Invalid Inkling calibration digest")
+    return recipe, spec, True
 
 
 def calibrated_layout(manifest, config):
