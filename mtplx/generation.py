@@ -21094,11 +21094,34 @@ def generate_mtpk(
     # draft step on the eager path; the reason is in the request record.
     _draft_program_admission: dict[str, object] = {}
     _draft_program_before = _draft_program.report()
+    from .kernels import launch_cuts as _draft_launch_cuts
+
+    _q35_hybrid_draft = bool(_draft_launch_cuts.counts_hybrid(rt))
+    if (
+        _q35_hybrid_draft
+        and getattr(rt, "mtp_enabled", False)
+        and getattr(rt, "_mtplx_exact_draft", None) is None
+        and (
+            _draft_launch_cuts.requested("exact_draft_step")
+            or _draft_launch_cuts.requested("exact_proposal_chain")
+        )
+    ):
+        from .kernels import draft_step as _q35_draft_step
+
+        _q35_draft_step.bind_after_head_install(rt)
     _draft_site_base = (
         _draft_program.draft_site(rt).snapshot()
         if _draft_program.enabled() and _draft_program.native_enabled()
         else None
     )
+    if _draft_site_base is None and (
+        _q35_hybrid_draft or getattr(rt, "_mtplx_native_draft_site", None) is not None
+    ):
+        _q35_draft_site = getattr(rt, "_mtplx_native_draft_site", None)
+        if _q35_draft_site is None and getattr(rt, "_mtplx_exact_draft", None) is not None:
+            _q35_draft_site = _draft_program.draft_site(rt)
+        if _q35_draft_site is not None and callable(getattr(_q35_draft_site, "snapshot", None)):
+            _draft_site_base = _q35_draft_site.snapshot()
     _draft_program_blockers = [
         _dp_name
         for _dp_name, _dp_blocked in (
@@ -23903,7 +23926,11 @@ def generate_mtpk(
             _sc_native_all = False
             _sc_used_exact_chain = False
             _sc_exact_chain_native = False
+            _sc_exact_chain_fb: str | None = None
             _sc_exact_step_native_calls = 0
+            _sc_exact_step_site_calls = 0
+            _sc_exact_step_fb: str | None = None
+            _sc_hidden_ready = False
             _dp_stopped_by_policy = False
 
             def _qwen35_draft_site_native_calls() -> int:
@@ -23911,7 +23938,45 @@ def generate_mtpk(
                 if _ds is None:
                     return 0
                 _cnt = getattr(_ds, "counters", None)
-                return int(_cnt.get("native_calls", 0)) if isinstance(_cnt, Mapping) else 0
+                return (
+                    int(_cnt.get("native_calls", _cnt.get("native", 0)))
+                    if isinstance(_cnt, Mapping)
+                    else 0
+                )
+
+            def _qwen35_draft_site_total_calls() -> int:
+                _ds = getattr(rt, "_mtplx_native_draft_site", None)
+                if _ds is None:
+                    return 0
+                _cnt = getattr(_ds, "counters", None)
+                return int(_cnt.get("calls", 0)) if isinstance(_cnt, Mapping) else 0
+
+            def _qwen35_draft_site_fallback_snapshot() -> dict[str, int]:
+                _ds = getattr(rt, "_mtplx_native_draft_site", None)
+                _cnt = getattr(_ds, "counters", None) if _ds is not None else None
+                _fb = _cnt.get("fallback") if isinstance(_cnt, Mapping) else None
+                return (
+                    {str(k): int(v or 0) for k, v in _fb.items()}
+                    if isinstance(_fb, Mapping)
+                    else {}
+                )
+
+            def _qwen35_draft_site_fallback_reason(before_fb: Mapping[str, int]) -> str | None:
+                _ds = getattr(rt, "_mtplx_native_draft_site", None)
+                _cnt = getattr(_ds, "counters", None) if _ds is not None else None
+                _fb = _cnt.get("fallback") if isinstance(_cnt, Mapping) else None
+                if not isinstance(_fb, Mapping):
+                    return None
+                _cold = {"key_new", "warming", "recording", "verifying", "request_start"}
+                _seen = [
+                    str(k)
+                    for k, v in _fb.items()
+                    if int(v or 0) > int(before_fb.get(str(k), 0) or 0)
+                ]
+                for _fk in _seen:
+                    if _fk not in _cold:
+                        return f"native_site:{_fk}"
+                return f"native_site:{_seen[0]}" if _seen else None
             if (
                 _qwen4_draft_prog_enabled
                 and _sc_issue_to == cycle_depth
@@ -24150,6 +24215,23 @@ def generate_mtpk(
                 draft_time += flush_pending_mtp_advance(mtp_cache)
             if (
                 not _sc_used_native_prog
+                and _dense_loop is None
+                and getattr(rt, "_mtplx_exact_draft", None) is not None
+                and (
+                    _draft_launch_cuts.requested("exact_proposal_chain")
+                    or _draft_launch_cuts.requested("exact_draft_step")
+                )
+            ):
+                from .kernels import draft_step as _sc_draft_step
+
+                if _sc_draft_step.reserve_draft_history(
+                    mtp_cache, (_mtp_cache_offset(mtp_cache) or 0) + cycle_depth
+                ):
+                    _sc_wait_in_place = _sc_pipeline and _qwen4_sampled_chain.writes_wait(
+                        mtp_cache
+                    )
+            if (
+                not _sc_used_native_prog
                 and _sc_issue_to == cycle_depth
                 and cycle_depth > 1
                 and not _sc_wait_in_place
@@ -24158,6 +24240,7 @@ def generate_mtpk(
                 positions = [mtp_position_offset_for_cache(mtp_cache, j) for j in range(cycle_depth)]
                 start = _mtp_cache_offset(mtp_cache)
                 _pc_native_before = _qwen35_draft_site_native_calls()
+                _pc_fb_before = _qwen35_draft_site_fallback_snapshot()
                 proposals = proposal_chain.run(rt, _sc_plan, _sc_hidden, _sc_tok, mtp_cache,
                                                _sc_uniforms, positions, mtp_hidden_variant)
                 if proposals is not None:
@@ -24165,6 +24248,8 @@ def generate_mtpk(
                     _sc_exact_chain_native = (
                         _qwen35_draft_site_native_calls() > _pc_native_before
                     )
+                    if not _sc_exact_chain_native:
+                        _sc_exact_chain_fb = _qwen35_draft_site_fallback_reason(_pc_fb_before)
                     _sc_supports = [tuple(row[:3]) for row in proposals]
                     _sc_predicted = [row[3] for row in proposals]
                     _sc_hiddens = [row[4] for row in proposals]
@@ -24172,12 +24257,14 @@ def generate_mtpk(
                     _sc_cache_offsets = list(range(start, start + cycle_depth))
                     _sc_hidden = _sc_hiddens[-1]
                     _sc_issued = cycle_depth
+            _sc_step_fb_before = _qwen35_draft_site_fallback_snapshot() if not _sc_used_exact_chain else {}
             while not _sc_used_native_prog:
                 while _sc_issued < _sc_issue_to:
                     _sc_cache_offsets.append(_mtp_cache_offset(mtp_cache))
                     _sc_offset = mtp_position_offset_for_cache(mtp_cache)
                     _sc_offsets.append(_sc_offset)
                     _step_native_before = _qwen35_draft_site_native_calls()
+                    _step_total_before = _qwen35_draft_site_total_calls()
                     _sc_logits, _sc_hidden_next = rt.draft_mtp(
                         _sc_hidden,
                         _sc_tok,
@@ -24189,6 +24276,8 @@ def generate_mtpk(
                     )
                     if _qwen35_draft_site_native_calls() > _step_native_before:
                         _sc_exact_step_native_calls += 1
+                    if _qwen35_draft_site_total_calls() > _step_total_before:
+                        _sc_exact_step_site_calls += 1
                     _sc_support = _qwen4_sampled_chain.device_support(
                         _sc_plan, _sc_logits
                     )
@@ -24218,24 +24307,41 @@ def generate_mtpk(
                         mx.async_eval(*_sc_support, _sc_token, _sc_hidden)
                     _sc_issued += 1
                 if _sc_depth == 0:
-                    if _sc_pipeline:
+                    if _sc_pipeline and _sc_prefetch is not None:
                         # The verify window opens with the primary, known already:
                         # warm its n-gram rows under the GPU's draft steps.
-                        if _sc_prefetch is not None:
-                            _sc_prefetch(
-                                _sc_window,
-                                completion_tokens=tokens,
-                                committed_count=len(tokens) - 1,
-                            )
-                    else:
+                        _sc_prefetch(
+                            _sc_window,
+                            completion_tokens=tokens,
+                            committed_count=len(tokens) - 1,
+                        )
+                    if _sc_used_exact_chain:
+                        if not _sc_exact_chain_native:
+                            _sc_chain_eval = [
+                                _sc_array
+                                for _sc_s in _sc_supports
+                                for _sc_array in _sc_s
+                            ]
+                            _sc_chain_eval.extend(_sc_predicted[:-1])
+                            _sc_chain_eval.extend(_sc_hiddens)
+                            if mtp_cache:
+                                _sc_kv0 = mtp_cache[0]
+                                if getattr(_sc_kv0, "keys", None) is not None:
+                                    _sc_chain_eval.append(_sc_kv0.keys)
+                                if getattr(_sc_kv0, "values", None) is not None:
+                                    _sc_chain_eval.append(_sc_kv0.values)
+                            _eval(*_sc_chain_eval)
+                        _sc_hidden_ready = True
+                    elif not _sc_pipeline:
                         _eval(
                             *[_sc_array for _sc_s in _sc_supports for _sc_array in _sc_s],
                             *_sc_predicted,
                             _sc_hidden,
                         )
+                        _sc_hidden_ready = True
                 if _sc_depth >= _sc_issued:
                     break
-                if _sc_pipeline:
+                if _sc_pipeline and not _sc_used_exact_chain:
                     # Wait for this depth only; later depths keep running.
                     _eval(*_sc_supports[_sc_depth], _sc_predicted[_sc_depth])
                 _sc_local, _sc_vals, _sc_probs = _sc_supports[_sc_depth]
@@ -24323,7 +24429,10 @@ def generate_mtpk(
                             mtp_cache, _sc_cache_offsets[_sc_depth + 1]
                         )
                     break
-                if _sc_host_token != int(_sc_predicted[_sc_depth].item()):
+                if (
+                    (_sc_depth + 1 < _sc_issued or _sc_gate_open)
+                    and _sc_host_token != int(_sc_predicted[_sc_depth].item())
+                ):
                     # Every later forward consumed the device's token, not
                     # this one: drop their MTP-cache rows and finish serially.
                     if _sc_depth + 1 < _sc_issued:
@@ -24341,8 +24450,10 @@ def generate_mtpk(
                         _sc_gate_open = _sc_issue_to < cycle_depth
                     else:
                         _sc_gate_open = False
-            if _sc_pipeline and not _sc_cut:
+            if _sc_pipeline and not _sc_cut and not _sc_hidden_ready:
                 _eval(_sc_hidden)
+            if not _sc_used_exact_chain and _sc_exact_step_site_calls > 0:
+                _sc_exact_step_fb = _qwen35_draft_site_fallback_reason(_sc_step_fb_before)
             if _sc_cut:
                 _sampled_chain_cuts += 1
                 event["sampled_chain_cut_depth"] = _sampled_chain_next_depth + 1
@@ -24453,7 +24564,9 @@ def generate_mtpk(
                 elif _sc_used_exact_chain and _sc_cut:
                     _request_decline_counters["exact_proposal_chain_cut_serial_tail"] += 1
                 elif _sc_used_exact_chain:
-                    _request_decline_counters["exact_proposal_chain_non_native"] += 1
+                    _request_decline_counters[
+                        _sc_exact_chain_fb or "exact_proposal_chain_non_native"
+                    ] += 1
                 elif (
                     _sc_issued > 0
                     and _sc_exact_step_native_calls >= _sc_issued
@@ -24462,8 +24575,20 @@ def generate_mtpk(
                     _draft_native_rounds += 1
                 elif _sc_exact_step_native_calls > 0 and _sc_cut:
                     _request_decline_counters["exact_draft_step_cut_serial_tail"] += 1
-                elif _sc_exact_step_native_calls > 0:
-                    _request_decline_counters["exact_draft_step_non_native"] += 1
+                elif _sc_exact_step_native_calls > 0 or _sc_exact_step_site_calls > 0:
+                    _step_reason = (
+                        _sc_exact_step_fb
+                        if (
+                            _sc_exact_step_fb is not None
+                            and (
+                                _sc_exact_step_site_calls >= _sc_issued
+                                or _sc_exact_step_fb.removeprefix("native_site:")
+                                not in {"key_new", "warming", "recording", "verifying", "request_start"}
+                            )
+                        )
+                        else "exact_draft_step_non_native"
+                    )
+                    _request_decline_counters[_step_reason] += 1
                 elif _vocab_guard_applied_full:
                     _request_decline_counters["vocab_guard_full"] += 1
                 elif _draft_shortlist_state is not None:
@@ -24718,21 +24843,52 @@ def generate_mtpk(
             # own, after the one before it finished, so its writes land in place
             # instead of copying the whole cache (qwen4_draft_device_chain.
             # writes_wait). Same arrays; otherwise one evaluation, as before.
+            if (
+                _dense_loop is None
+                and getattr(rt, "_mtplx_exact_draft", None) is not None
+                and _draft_launch_cuts.requested("exact_draft_step")
+            ):
+                from .kernels import draft_step as _gc_draft_step
+
+                _gc_draft_step.reserve_draft_history(
+                    mtp_cache, (_mtp_cache_offset(mtp_cache) or 0) + cycle_depth
+                )
             _chain_wait_in_place = _qwen4_sampled_chain.writes_wait(mtp_cache)
             _chain_prev: tuple[mx.array, ...] = ()
             _greedy_exact_step_native_calls = 0
+            _greedy_exact_step_site_calls = 0
 
             def _greedy_draft_site_native_calls() -> int:
                 _ds = getattr(rt, "_mtplx_native_draft_site", None)
                 if _ds is None:
                     return 0
                 _cnt = getattr(_ds, "counters", None)
-                return int(_cnt.get("native_calls", 0)) if isinstance(_cnt, Mapping) else 0
+                return (
+                    int(_cnt.get("native_calls", _cnt.get("native", 0)))
+                    if isinstance(_cnt, Mapping)
+                    else 0
+                )
+
+            def _greedy_draft_site_total_calls() -> int:
+                _ds = getattr(rt, "_mtplx_native_draft_site", None)
+                if _ds is None:
+                    return 0
+                _cnt = getattr(_ds, "counters", None)
+                return int(_cnt.get("calls", 0)) if isinstance(_cnt, Mapping) else 0
+
+            _greedy_fb_ds = getattr(rt, "_mtplx_native_draft_site", None)
+            _greedy_fb_cnt = getattr(_greedy_fb_ds, "counters", None) if _greedy_fb_ds is not None else None
+            _greedy_fb_before = (
+                {str(k): int(v or 0) for k, v in _greedy_fb_cnt["fallback"].items()}
+                if isinstance(_greedy_fb_cnt, Mapping) and isinstance(_greedy_fb_cnt.get("fallback"), Mapping)
+                else {}
+            )
 
             for _chain_depth in range(cycle_depth):
                 _chain_offset = mtp_position_offset_for_cache(mtp_cache)
                 _chain_offsets.append(_chain_offset)
                 _gstep_native_before = _greedy_draft_site_native_calls()
+                _gstep_total_before = _greedy_draft_site_total_calls()
                 _chain_logits, _chain_hidden_next = rt.draft_mtp(
                     _chain_hidden,
                     _chain_tok,
@@ -24744,6 +24900,8 @@ def generate_mtpk(
                 )
                 if _greedy_draft_site_native_calls() > _gstep_native_before:
                     _greedy_exact_step_native_calls += 1
+                if _greedy_draft_site_total_calls() > _gstep_total_before:
+                    _greedy_exact_step_site_calls += 1
                 if _draft_k20_prescatter_plan is not None:
                     # MTPLX_QWEN4_DRAFT_K20_PRESCATTER on the greedy chain:
                     # the same argmax (and the same traced confidence) taken
@@ -24834,8 +24992,24 @@ def generate_mtpk(
             _draft_total_rounds += 1
             if cycle_depth > 0 and _greedy_exact_step_native_calls >= cycle_depth:
                 _draft_native_rounds += 1
-            elif _greedy_exact_step_native_calls > 0:
-                _request_decline_counters["exact_draft_step_non_native"] += 1
+            elif _greedy_exact_step_native_calls > 0 or _greedy_exact_step_site_calls > 0:
+                _g_fb_reason: str | None = None
+                _g_ds = getattr(rt, "_mtplx_native_draft_site", None)
+                _g_cnt = getattr(_g_ds, "counters", None) if _g_ds is not None else None
+                _g_fb = _g_cnt.get("fallback") if isinstance(_g_cnt, Mapping) else None
+                if isinstance(_g_fb, Mapping):
+                    _g_cold = {"key_new", "warming", "recording", "verifying", "request_start"}
+                    _g_seen = [
+                        str(k)
+                        for k, v in _g_fb.items()
+                        if int(v or 0) > int(_greedy_fb_before.get(str(k), 0) or 0)
+                    ]
+                    _g_non_cold = next((f"native_site:{k}" for k in _g_seen if k not in _g_cold), None)
+                    if _g_non_cold is not None:
+                        _g_fb_reason = _g_non_cold
+                    elif _g_seen and _greedy_exact_step_site_calls >= cycle_depth:
+                        _g_fb_reason = f"native_site:{_g_seen[0]}"
+                _request_decline_counters[_g_fb_reason or "exact_draft_step_non_native"] += 1
             else:
                 _request_decline_counters[
                     "vocab_guard_full" if _vocab_guard_applied_full else "greedy_chain_eager"
@@ -24864,20 +25038,49 @@ def generate_mtpk(
             and _sampled_chain_full_reason == "no_full_head"
             else None
         )
-        _serial_dp_site = (
-            _draft_program.draft_site(rt)
-            if (
-                _serial_draft_end > _serial_draft_start
-                and (_full_step is not None or (draft_program is not None and _draft_program.native_enabled()))
+        if (
+            _serial_draft_end > _serial_draft_start
+            and _dense_loop is None
+            and mtp_cache_policy == "persistent"
+            and mtp_cache is not None
+            and getattr(rt, "_mtplx_exact_draft", None) is not None
+            and _draft_launch_cuts.requested("exact_draft_step")
+        ):
+            from .kernels import draft_step as _sd_draft_step
+
+            _sd_draft_step.reserve_draft_history(
+                mtp_cache,
+                (_mtp_cache_offset(mtp_cache) or 0)
+                + (_serial_draft_end - _serial_draft_start),
             )
-            else None
-        )
-        if _full_step is not None and _serial_dp_site is not None and _draft_site_base is None:
-            _draft_site_base = _serial_dp_site.snapshot()
+        _serial_dp_site = None
+        if _serial_draft_end > _serial_draft_start:
+            if (
+                _full_step is not None
+                or (draft_program is not None and _draft_program.native_enabled())
+                or (_q35_hybrid_draft and getattr(rt, "_mtplx_exact_draft", None) is not None)
+            ):
+                _serial_dp_site = getattr(rt, "_mtplx_native_draft_site", None)
+                if _serial_dp_site is None:
+                    _serial_dp_site = _draft_program.draft_site(rt)
+        if _serial_dp_site is not None and _draft_site_base is None:
+            if _full_step is not None or _q35_hybrid_draft:
+                _draft_site_base = _serial_dp_site.snapshot()
+        _serial_dp_cnt = getattr(_serial_dp_site, "counters", None) if _serial_dp_site is not None else None
         _serial_dp_native_before = (
-            int(_serial_dp_site.counters.get("native", 0))
-            if _serial_dp_site is not None
+            int(_serial_dp_cnt.get("native_calls", _serial_dp_cnt.get("native", 0)))
+            if isinstance(_serial_dp_cnt, Mapping)
             else 0
+        )
+        _serial_dp_calls_before = (
+            int(_serial_dp_cnt.get("calls", 0))
+            if isinstance(_serial_dp_cnt, Mapping)
+            else 0
+        )
+        _serial_dp_fb_before = (
+            {str(k): int(v or 0) for k, v in _serial_dp_cnt["fallback"].items()}
+            if isinstance(_serial_dp_cnt, Mapping) and isinstance(_serial_dp_cnt.get("fallback"), Mapping)
+            else {}
         )
         if _serial_draft_start < _serial_draft_end:
             _uniform_stream.sync()
@@ -25316,12 +25519,33 @@ def generate_mtpk(
 
         if _serial_draft_steps > 0:
             _draft_total_rounds += 1
+            _serial_draft_site_steps = 0
+            _serial_site_fb_reason: str | None = None
             if _serial_dp_site is not None:
-                _serial_draft_native_steps = max(
-                    0,
-                    int(_serial_dp_site.counters.get("native", 0))
-                    - _serial_dp_native_before,
-                )
+                _sd_cnt_after = getattr(_serial_dp_site, "counters", None)
+                if isinstance(_sd_cnt_after, Mapping):
+                    _serial_draft_native_steps = max(
+                        0,
+                        int(_sd_cnt_after.get("native_calls", _sd_cnt_after.get("native", 0)))
+                        - _serial_dp_native_before,
+                    )
+                    _serial_draft_site_steps = max(
+                        0,
+                        int(_sd_cnt_after.get("calls", 0)) - _serial_dp_calls_before,
+                    )
+                    _sd_fb_after = _sd_cnt_after.get("fallback")
+                    if isinstance(_sd_fb_after, Mapping):
+                        _sd_cold = {"key_new", "warming", "recording", "verifying", "request_start"}
+                        _sd_seen = [
+                            str(k)
+                            for k, v in _sd_fb_after.items()
+                            if int(v or 0) > int(_serial_dp_fb_before.get(str(k), 0) or 0)
+                        ]
+                        _sd_non_cold = next((f"native_site:{k}" for k in _sd_seen if k not in _sd_cold), None)
+                        if _sd_non_cold is not None:
+                            _serial_site_fb_reason = _sd_non_cold
+                        elif _sd_seen and _serial_draft_site_steps >= _serial_draft_steps:
+                            _serial_site_fb_reason = f"native_site:{_sd_seen[0]}"
             if (
                 _serial_draft_start == 0
                 and _serial_draft_native_steps >= _serial_draft_steps
@@ -25330,6 +25554,8 @@ def generate_mtpk(
             else:
                 if _steer_active:
                     _serial_reason = "steer_active"
+                elif _serial_site_fb_reason is not None and _serial_draft_start == 0:
+                    _serial_reason = _serial_site_fb_reason
                 elif _sampled_chain_status.startswith("declined:"):
                     _serial_reason = f"draft_eager:{_sampled_chain_status[9:]}"
                 else:
@@ -27529,11 +27755,17 @@ def generate_mtpk(
                 if count - int(_draft_program_before["declined"].get(reason, 0))
             },
         }
-        if _draft_site_base is not None:
+        if _draft_site_base is not None or (
+            getattr(rt, "_mtplx_native_draft_site", None) is not None
+        ):
             # The draft step's replay site: steps replayed, recorded, checked.
-            compiled_verify_report["draft_program"]["native_engine"] = _draft_program.draft_site(
-                rt
-            ).report(since=_draft_site_base)
+            _ds_for_rep = getattr(rt, "_mtplx_native_draft_site", None)
+            if _ds_for_rep is None:
+                _ds_for_rep = _draft_program.draft_site(rt)
+            if callable(getattr(_ds_for_rep, "report", None)):
+                compiled_verify_report["draft_program"]["native_engine"] = _ds_for_rep.report(
+                    since=_draft_site_base
+                )
         _qwen4_draft_site_report: dict[str, Any] | None = None
         if _qwen4_draft_site_base is not None:
             _qwen4_draft_site_report = _qwen4_draft_program.draft_site(rt).report(
@@ -27784,6 +28016,23 @@ def generate_mtpk(
         if isinstance(_q4d_fb, Mapping):
             _draft_site_lifecycle = {
                 str(k): int(v) for k, v in _q4d_fb.items() if int(v or 0) > 0
+            }
+    elif _draft_site_base is not None or (
+        getattr(rt, "_mtplx_native_draft_site", None) is not None
+    ):
+        _q35d_rep = (
+            compiled_verify_report.get("draft_program", {}).get("native_engine")
+            if isinstance(compiled_verify_report, dict)
+            else None
+        )
+        if not isinstance(_q35d_rep, Mapping):
+            _q35_ds = getattr(rt, "_mtplx_native_draft_site", None)
+            if _q35_ds is not None and callable(getattr(_q35_ds, "report", None)):
+                _q35d_rep = _q35_ds.report(since=_draft_site_base)
+        _q35d_fb = _q35d_rep.get("fallback") if isinstance(_q35d_rep, Mapping) else None
+        if isinstance(_q35d_fb, Mapping):
+            _draft_site_lifecycle = {
+                str(k): int(v) for k, v in _q35d_fb.items() if int(v or 0) > 0
             }
     _verify_native_rounds = int(_round_coverage.native_rounds)
     _verify_total_rounds = int(_round_coverage.total_rounds)

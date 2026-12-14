@@ -678,20 +678,24 @@ def test_c1_3_draft_step_and_input_norms_accept_5120_and_respect_m1_704_cap(
 def test_c1_3_launch_cuts_toggle_and_default_on_gate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """exact_draft_step & exact_proposal_chain stay OFF in DEFAULT_ON until Gate #2,
-    while MTPLX_QWEN4_LAUNCH_CUTS='a,+exact_draft_step,+exact_proposal_chain' enables both."""
-    assert "exact_draft_step" not in launch_cuts.DEFAULT_ON
-    assert "exact_proposal_chain" not in launch_cuts.DEFAULT_ON
+    """exact_draft_step & exact_proposal_chain ship ON in DEFAULT_ON and remain
+    cleanly toggleable off via MTPLX_QWEN4_LAUNCH_CUTS without altering target verify cuts."""
+    assert "exact_draft_step" in launch_cuts.DEFAULT_ON
+    assert "exact_proposal_chain" in launch_cuts.DEFAULT_ON
     monkeypatch.delenv(launch_cuts.ENV, raising=False)
-    assert launch_cuts.requested("exact_draft_step") is False
-    assert launch_cuts.requested("exact_proposal_chain") is False
-    monkeypatch.setenv(launch_cuts.ENV, "a,+exact_draft_step,+exact_proposal_chain")
     assert launch_cuts.requested("exact_draft_step") is True
     assert launch_cuts.requested("exact_proposal_chain") is True
     assert launch_cuts.requested("expert_block") is True
     # Target-verify cuts remain untouched (not forced on by draft cuts).
     assert launch_cuts.requested("verify_qk_norm") is False
     assert launch_cuts.requested("residual_norm") is False
+    # Explicit rollback switches disable both cleanly.
+    monkeypatch.setenv(launch_cuts.ENV, "a,-exact_draft_step,-exact_proposal_chain")
+    assert launch_cuts.requested("exact_draft_step") is False
+    assert launch_cuts.requested("exact_proposal_chain") is False
+    monkeypatch.setenv(launch_cuts.ENV, "0")
+    assert launch_cuts.requested("exact_draft_step") is False
+    assert launch_cuts.requested("exact_proposal_chain") is False
 
 
 def test_c1_3_generation_wires_exact_proposal_chain_native_counters() -> None:

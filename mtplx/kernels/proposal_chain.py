@@ -136,7 +136,7 @@ def run(rt, plan, hidden, token, cache, uniforms, positions, variant):
     order = rt.contract.concat_order
     if variant in (None, "auto", "contract"):
         variant = rt.contract.hidden_variant
-    extents = tuple(min(cap, _dense_lane_rows(start + j + 1, 1, entry.step)) for j in range(depth))
+    extents = tuple(draft_step._draft_extent(start + j + 1, cap) for j in range(depth))
     contract = (order, variant, positions[0] is None, depth, plan.rows, plan.vocab_rows,
                 plan.top_k, plan.temperature, plan.top_p, plan.ascending, str(plan.ids_mx.dtype))
     binding, checks = step.qualification(CUT, head, project, contract)
@@ -164,7 +164,8 @@ def run(rt, plan, hidden, token, cache, uniforms, positions, variant):
     windows = [(2, 2, 4, depth), (3, 2, 4, depth)]
     ticket = None
     if site.plan(geometry, family=(CUT, id(head), depth)):
-        ticket = site.begin(geometry, inputs, planned=True, extra_refs=1, windows=windows, admit=draft_step._room_for)
+        ticket = site.begin(geometry, inputs, planned=True, extra_refs=1, windows=windows,
+                            admit=draft_step._room_for, kin=(CUT, binding))
     outputs = ticket.outputs if ticket is not None and ticket.native else body(*inputs)
     if ticket is not None:
         ticket.finish(outputs)

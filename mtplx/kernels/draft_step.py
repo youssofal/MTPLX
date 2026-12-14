@@ -14,11 +14,80 @@ from .first_use import Incomplete, gpu_minima
 from .hc_prefill import device_threadgroup_cap
 
 CUT = "exact_draft_step"
+_MIN_HISTORY_BUCKET = 1024
+_MAX_POW2_HISTORY_BUCKET = 16384
+_LONG_HISTORY_STEP = 8192
 
 
 def _room_for(nbytes):
     from mtplx.system_memory import admission_shortfall_bytes, read_system_memory
     return admission_shortfall_bytes(read_system_memory(), growth_bytes=nbytes, floor="shed") == 0
+
+
+def _draft_extent(live: int, cap: int) -> int:
+    """Round ``live`` up inside its dense attention class so ReplaySite keys
+    stay constant across long spans instead of re-keying every 256 tokens."""
+    from mtplx.graphbank import _dense_lane_rows
+
+    bucket = _MIN_HISTORY_BUCKET
+    while bucket < live:
+        bucket *= 2
+    return min(cap, _dense_lane_rows(live, 1, bucket))
+
+
+def _draft_history_bucket_capacity(live: int) -> int:
+    """Attention-class-aligned MTP KV capacity (1 layer: 4 KiB/row on 4-head dense)."""
+    need = max(1, int(live))
+    if need <= _MIN_HISTORY_BUCKET:
+        return _MIN_HISTORY_BUCKET
+    if need <= _MAX_POW2_HISTORY_BUCKET:
+        cap = _MIN_HISTORY_BUCKET
+        while cap < need:
+            cap *= 2
+        return cap
+    return ((need + _LONG_HISTORY_STEP - 1) // _LONG_HISTORY_STEP) * _LONG_HISTORY_STEP
+
+
+def reserve_draft_history(cache, live: int) -> bool:
+    """Pre-allocate a sole-owned single-layer KVCache to an attention-class bucket.
+
+    Avoids 256-row KVCache boundary declines mid-round (``start + depth > cap``)
+    and reduces per-capacity ReplaySite re-recording from 32x per 8K tokens to ~4x.
+    Never shrinks or alters an already-sufficient ``>= 1024`` buffer (preserving
+    ``round_program`` / ``DenseDecode`` allocations) and fails closed under low RAM.
+    """
+    from mlx_lm.models.cache import KVCache
+
+    if not cache or len(cache) != 1 or type(cache[0]) is not KVCache:
+        return False
+    entry = cache[0]
+    if (
+        entry.keys is None
+        or entry.values is None
+        or entry.keys.ndim != 4
+        or entry.values.shape != entry.keys.shape
+        or entry.keys.dtype != entry.values.dtype
+        or not isinstance(entry.offset, int)
+    ):
+        return False
+    batch, heads, current, width = entry.keys.shape
+    if batch != 1:
+        return False
+    need = max(int(entry.offset), int(live))
+    target = _draft_history_bucket_capacity(need)
+    if target <= current:
+        return False
+    if sys.getrefcount(entry.keys) > 2 or sys.getrefcount(entry.values) > 2:
+        return False
+    dtype = entry.keys.dtype
+    if not _room_for(3 * target * heads * width * dtype.size):
+        return False
+    zeros = mx.zeros((1, heads, target - current, width), dtype=dtype)
+    entry.keys = mx.concatenate([entry.keys, zeros], axis=2)
+    entry.values = mx.concatenate([entry.values, zeros], axis=2)
+    del zeros
+    mx.eval(entry.keys, entry.values)
+    return True
 
 
 def check_once(checks, key, check):
@@ -406,10 +475,11 @@ class Step:
         if (hidden.shape != (1, 1, width) or hidden.dtype != dtype or token.shape != (1, 1)
                 or token.dtype != mx.int32 or entry.keys is None or entry.values is None or entry.keys.ndim != 4
                 or not isinstance(entry.offset, int) or not 0 <= entry.offset <= entry.keys.shape[2]
-                or (not dense_full and entry.offset == entry.keys.shape[2])
                 or entry.keys.shape != (1, heads, entry.keys.shape[2], d) or entry.values.shape != entry.keys.shape
                 or entry.keys.dtype != dtype or entry.values.dtype != dtype):
-            return decline("draft inputs, history growth or element type")
+            return decline("draft inputs or element type")
+        if not dense_full and entry.offset == entry.keys.shape[2]:
+            return decline("draft history growth")
         if position_offset is not None and not isinstance(position_offset, int):
             return decline("draft position needs the caller's tensor origin")
         # KVCache normally updates the array object its caller holds. Rebind a
@@ -464,7 +534,7 @@ class Step:
             return None
         entry, head, project, compact, capture, origin = bound
         cap = entry.keys.shape[2]
-        extent = min(cap, _dense_lane_rows(entry.offset + 1, 1, entry.step))
+        extent = _draft_extent(entry.offset + 1, cap)
         spec = (variant, order, extent)
         binding, checks = self.qualification(CUT, head, project, (order, variant, capture, position_offset is not None))
         key = (binding, cap, extent)
@@ -497,7 +567,7 @@ class Step:
         ticket = None
         if site.plan(geometry, family=(CUT, id(head), variant, order)):
             ticket = site.begin(geometry, inputs, planned=True, extra_refs=1, windows=draft_program._WINDOWS,
-                                admit=_room_for)
+                                admit=_room_for, kin=(CUT, binding))
         result = ticket.outputs if ticket is not None and ticket.native else fn(*inputs)
         if ticket is not None:
             ticket.finish(result)

@@ -95,6 +95,8 @@ DEFAULT_ON = frozenset(
         "ranked_draft_read",
         "dense_residual_norm",
         "dense_tape_commit",
+        "exact_draft_step",
+        "exact_proposal_chain",
         "expert_block",
         "gdn_commit",
         "gdn_qkv_view",
