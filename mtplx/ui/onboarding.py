@@ -1991,9 +1991,13 @@ def _normalize_quickstart_state(last: dict) -> dict:
     refreshed = dict(last)
     refreshed.pop("previous_default_model", None)
     previous = str(last.get("model") or "")
-    if previous and public_model_id_for_ref(previous) != public_model_id_for_ref(
-        selection.model
-    ):
+    # The same repository resolves to a local path after its first download.
+    saved_repo = last.get("model_selection", {}).get("hf_model")
+    if saved_repo and selection.hf_model:
+        moved = saved_repo != selection.hf_model
+    else:
+        moved = public_model_id_for_ref(previous) != public_model_id_for_ref(selection.model)
+    if previous and moved:
         refreshed["previous_default_model"] = previous
     refreshed["model"] = selection.model
     refreshed["model_selection"] = selection.to_dict()

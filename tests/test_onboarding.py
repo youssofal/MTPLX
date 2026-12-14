@@ -140,6 +140,115 @@ def test_normalize_state_leaves_custom_models_alone(monkeypatch):
     assert onboarding._default_moved_note(last) is None
 
 
+@pytest.mark.parametrize("with_runtime_contract", [False, True])
+def test_normalize_state_does_not_warn_when_qwen4_default_downloads_locally(
+    tmp_path, monkeypatch, capsys, with_runtime_contract
+):
+    """Downloading the saved 3.1 Qwen 4 35B-A3B default repo into the model
+    library resolves the same default to a local path without a false
+    'moved here' notice, while real default moves still warn and deliberate
+    local choices remain untouched."""
+
+    home = (tmp_path / "home").resolve()
+    library = home / ".mtplx" / "models"
+    library.mkdir(parents=True)
+    state_file = home / ".mtplx" / "quickstart.json"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("MTPLX_MODEL_DIR", str(library))
+    monkeypatch.setenv("MTPLX_QUICKSTART_STATE", str(state_file))
+    monkeypatch.setenv("MTPLX_CONFIG", str(home / ".mtplx" / "config.toml"))
+    monkeypatch.setenv("MTPLX_APP_SETTINGS_PATH", str(tmp_path / "no-app.json"))
+    monkeypatch.setenv("MTPLX_START_ATTACH_PROBE", "off")
+    monkeypatch.delenv("MTPLX_MODEL_DIRS", raising=False)
+    monkeypatch.delenv(default_models_module.DEFAULT_MODEL_VARIANT_ENV, raising=False)
+    monkeypatch.setattr(onboarding, "_console", lambda: None)
+    _pin_modern_64gib(monkeypatch)
+
+    # First run before download: choosing verified default saves the HF repo id
+    # together with its selection record.
+    first_answers = iter(["1", "1", "2"])
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": next(first_answers))
+    first = onboarding.run_quickstart_flow(fresh=True)
+    assert first is not None
+    assert first["model"] == QWEN4_35B_OPTIMIZED_SPEED_HF_MODEL_ID
+    assert first["model_selection"]["model"] == QWEN4_35B_OPTIMIZED_SPEED_HF_MODEL_ID
+    assert first["model_selection"]["hf_model"] == QWEN4_35B_OPTIMIZED_SPEED_HF_MODEL_ID
+
+    # Simulate the downloaded local pack in ~/.mtplx/models.
+    local_dir = library / "Youssofal--Qwen4-35B-A3B-MTPLX-Optimized-Speed"
+    local_dir.mkdir(parents=True)
+    minimal_safetensors = b"\x08\x00\x00\x00\x00\x00\x00\x00{}"
+    (local_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["Qwen4MoeForConditionalGeneration"],
+                "model_type": "qwen4_moe",
+                "text_config": {
+                    "model_type": "qwen4_moe_text",
+                    "ngram_sidecar": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (local_dir / "model.safetensors").write_bytes(minimal_safetensors)
+    (local_dir / "mtp.safetensors").write_bytes(minimal_safetensors)
+    (local_dir / "ngram-table.safetensors").write_bytes(minimal_safetensors)
+    if with_runtime_contract:
+        (local_dir / "mtplx_runtime.json").write_text(
+            json.dumps({"public_model_id": "mtplx-qwen4-35b-a3b-optimized-speed"}),
+            encoding="utf-8",
+        )
+
+    resolved = default_models_module.select_default_model()
+    assert resolved.model == str(local_dir)
+    assert resolved.hf_model == QWEN4_35B_OPTIMIZED_SPEED_HF_MODEL_ID
+
+    # Returning run: refreshes to the local path with no false "moved here" note.
+    capsys.readouterr()
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": "")
+    reused = onboarding.run_quickstart_flow(fresh=False)
+    out = capsys.readouterr().out
+    assert reused is not None
+    assert reused["model"] == str(local_dir)
+    assert reused["model_selection"]["model"] == str(local_dir)
+    assert reused["model_selection"]["hf_model"] == QWEN4_35B_OPTIMIZED_SPEED_HF_MODEL_ID
+    assert "previous_default_model" not in reused
+    assert onboarding._default_moved_note(reused) is None
+    assert "moved here" not in out
+    persisted = onboarding.load_state()
+    assert persisted is not None
+    assert persisted["model"] == str(local_dir)
+    assert "previous_default_model" not in persisted
+
+    # Deliberate local choice (model_selection=None) is still left untouched
+    # even when this Mac's default moves to another pack.
+    monkeypatch.setattr(
+        default_models_module,
+        "detect_apple_silicon",
+        lambda: {
+            "apple_silicon_generation": "m5",
+            "chip": "Apple M5 Max",
+            "memory_gib": 256.0,
+        },
+    )
+    deliberate_local = {
+        "model": str(local_dir),
+        "model_selection": None,
+        "profile": onboarding.PROFILE_AUTO,
+        "max": False,
+        "target": "terminal",
+    }
+    assert onboarding._normalize_quickstart_state(deliberate_local) is deliberate_local
+
+    # A genuine default move for a verified-default follower still sets the note.
+    moved = onboarding._normalize_quickstart_state(reused)
+    assert moved["model"] == "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality"
+    assert moved["previous_default_model"] == str(local_dir)
+    note = onboarding._default_moved_note(moved)
+    assert note is not None and "moved here" in note
+
+
 def test_confirm_same_as_last_prints_the_moved_default_note(monkeypatch, capsys):
     monkeypatch.setattr(onboarding, "_console", lambda: None)
     monkeypatch.setattr(builtins, "input", lambda prompt="": "")
