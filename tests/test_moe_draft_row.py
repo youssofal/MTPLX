@@ -139,6 +139,10 @@ def test_attach_joins_gate_and_up_row_for_row(sidecar, monkeypatch):
 
 @pytest.mark.parametrize("seed", [3, 4, 5])
 def test_a_draft_step_has_the_same_bits_with_joined_packs(sidecar, monkeypatch, seed):
+    # Isolate stock split SwitchGLU vs joined _FusedGateUpSwitchGLU bit-exactness:
+    # default-on MTPLX_V3_MOE_PANEL=1 routes only unfused SwitchGLU to the Class-C
+    # v3_affine_panel kernel while _FusedGateUpSwitchGLU stays on Class-A gather_qmm.
+    monkeypatch.setenv("MTPLX_V3_MOE_PANEL", "0")
     split = _attach(sidecar, monkeypatch, joined=False)
     joined = _attach(sidecar, monkeypatch, joined=True)
     widened, token = _draft_inputs(seed)

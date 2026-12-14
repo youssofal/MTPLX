@@ -225,6 +225,22 @@ def test_stage3_contracts_and_validation_accept_qwen4_35b(packing):
     assert contracts["shared down"][6] == (H_35B, SI_35B * packing.shared_bits // 32)
 
 
+def test_stage3_contracts_accept_fp16_and_decline_fp32():
+    """FP16 35B-A3B packs pass stage3/moe_shared/moe_rows contracts; FP32 is declined."""
+
+    fp16_layer = _synthetic_35b_layer(packing_module.OPTIMIZED_SPEED, seed=4502, dtype=mx.float16)
+    assert stage3_module._validate_block_contract(fp16_layer.mlp, index=0) == packing_module.OPTIMIZED_SPEED
+    stage3_module._validate_input_contract(fp16_layer, index=0)
+    assert stage3_module._validate_residual_tail_contract(fp16_layer, index=0) == (HC_35B, H_35B)
+    assert moe_shared._contract(fp16_layer.mlp) is None
+    assert moe_rows._joined_reason(fp16_layer.mlp) is None
+    assert moe_rows._joined_down_reason(fp16_layer.mlp) is None
+
+    fp32_layer = _synthetic_35b_layer(packing_module.OPTIMIZED_SPEED, seed=4503, dtype=mx.float32)
+    reason = moe_shared._contract(fp32_layer.mlp)
+    assert reason is not None and "scales dtype" in reason
+
+
 def test_stage3_contracts_reject_mixed_layer_geometries(synth_35b_opt):
     layer_a = _clone_layer_for_install(synth_35b_opt)
     layer_b = _synthetic_35b_layer(packing_module.OPTIMIZED_SPEED, seed=3519, num_experts=128)
@@ -628,6 +644,7 @@ def test_full_install_vec_lanes_1_on_qwen4_35b(monkeypatch, synth_35b_bare):
 
 @gpu
 def test_stage3_fp16_install_on_qwen4_35b_binds_stage3_and_cleanly_declines_bf16_cuts(monkeypatch):
+    """FP16 Qwen4-35B-A3B binds stage3, route_kernel, moe_shared, and moe_rows bit-exact."""
     monkeypatch.delenv(launch_cuts.ENV, raising=False)
     monkeypatch.setenv(stage3_module.QWEN4_ROUTE_KERNEL_ENV, "1")
     monkeypatch.setenv(stage3_module.QWEN4_ROUTE_KERNEL_VEC_LANES_ENV, "4")
@@ -647,8 +664,18 @@ def test_stage3_fp16_install_on_qwen4_35b_binds_stage3_and_cleanly_declines_bf16
         assert report["installed"] is True
         assert report["max_abs_diff"] == 0.0
         assert report["route_kernel"]["installed"] is True
-        assert report["moe_shared"]["bound"] == 0
-        assert report["moe_rows"]["served"] == {}
+        assert report["moe_shared"]["bound"] == 1
+        assert report["moe_shared"]["declined"] == {}
+        assert moe_shared.serves(layer.mlp)
+        rows_report = report["moe_rows"]
+        served = rows_report["served"]
+        assert rows_report["declined"] == {}
+        assert served["1 rows, compiled"] == "joined"
+        assert served["1 rows, eager_verify"] == "joined"
+        assert served["1 rows, eager_plain"] == "joined"
+        for width in (2, 3, 5, 6, 7, 8):
+            assert served[f"{width} rows, compiled"] == "merged", (width, served)
+            assert served[f"{width} rows, eager_verify"] == "merged", (width, served)
     finally:
         stage3_module.reset_qwen4_route_kernel_cache()
         launch_cuts.reset_for_tests()

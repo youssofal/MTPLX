@@ -279,7 +279,7 @@ def test_cpu_supported_and_contract_reject_invalid_down_packing_and_shapes() -> 
     with pytest.raises(ValueError, match="unsupported routed/down/router packing"):
         mgv.packing_of(bad_bits_layer.mlp)
     reason = mgv._block_contract_reason(bad_bits_layer.mlp, layer=bad_bits_layer, rows=4)
-    assert reason is not None and "down 6b/g64" in reason
+    assert reason is not None and "down affine 6b/g64" in reason
 
     dense_down = _mock_layer(routed_bits=4, routed_group=32, down_bits=4, down_group=32)
     dense_down.mlp.switch_mlp.down_proj = SimpleNamespace(weight=_ArraySpec((256, 2048, 512), mx.float16))

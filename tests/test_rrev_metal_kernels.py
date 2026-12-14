@@ -438,7 +438,7 @@ def test_rrev4_03_qsa_rows_attend_proof_matches_serving_and_bf16_rounding(
     monkeypatch.setattr(qsv, "serves_tokens", lambda *a, **k: True)
     split_calls = []
 
-    def _bad_split(qq, kk, vv, ti, to, *, scale):
+    def _bad_split(qq, kk, vv, ti, to, *, scale, ancestors_u32=None, anchor_pos=None):
         split_calls.append(True)
         return mx.full(qq.shape, 0.515625, dtype=qq.dtype)
 
