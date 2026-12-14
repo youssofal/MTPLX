@@ -958,6 +958,8 @@ def _materialize_local_pack(
         target.parent.mkdir(parents=True, exist_ok=True)
         if rel in spec.json_blobs:
             target.write_text(json.dumps(spec.json_blobs[rel]), encoding="utf-8")
+        elif rel.endswith(".json"):
+            target.write_text("{}", encoding="utf-8")
         elif rel.endswith(".safetensors"):
             if rel in spec.vision_tensors_by_file:
                 _write_minimal_safetensors(target, spec.vision_tensors_by_file[rel])
@@ -995,6 +997,7 @@ def _materialize_local_pack(
 @pytest.mark.parametrize(
     "pack_id",
     [
+        "qwen35-4b-optimized-speed-v2",
         "qwen38-27b-optimized-speed",
         "qwen4-35b-a3b-optimized-speed",
         "qwen4-35b-a3b-optimized-speed-fp16",
