@@ -17,6 +17,17 @@ CUT = "exact_draft_step"
 _MIN_HISTORY_BUCKET = 1024
 _MAX_POW2_HISTORY_BUCKET = 16384
 _LONG_HISTORY_STEP = 8192
+_DENSE_CLASS_ENDS: tuple[int, ...] | None = None
+_KV_CACHE_TYPE = None
+
+
+def _kv_cache_type():
+    global _KV_CACHE_TYPE
+    if _KV_CACHE_TYPE is None:
+        from mlx_lm.models.cache import KVCache
+
+        _KV_CACHE_TYPE = KVCache
+    return _KV_CACHE_TYPE
 
 
 def _room_for(nbytes):
@@ -27,12 +38,19 @@ def _room_for(nbytes):
 def _draft_extent(live: int, cap: int) -> int:
     """Round ``live`` up inside its dense attention class so ReplaySite keys
     stay constant across long spans instead of re-keying every 256 tokens."""
-    from mtplx.graphbank import _dense_lane_rows
+    global _DENSE_CLASS_ENDS
+    live = int(live)
+    if live <= 0:
+        return min(cap, 0)
+    if _DENSE_CLASS_ENDS is None:
+        from mtplx.graphbank import _dense_class_ends
 
-    bucket = _MIN_HISTORY_BUCKET
-    while bucket < live:
-        bucket *= 2
-    return min(cap, _dense_lane_rows(live, 1, bucket))
+        _DENSE_CLASS_ENDS = _dense_class_ends(1)
+    bucket = _MIN_HISTORY_BUCKET if live <= _MIN_HISTORY_BUCKET else 1 << (live - 1).bit_length()
+    for upper in _DENSE_CLASS_ENDS:
+        if live <= upper:
+            return min(cap, bucket if bucket < upper else upper)
+    return min(cap, bucket)
 
 
 def _draft_history_bucket_capacity(live: int) -> int:
@@ -41,10 +59,7 @@ def _draft_history_bucket_capacity(live: int) -> int:
     if need <= _MIN_HISTORY_BUCKET:
         return _MIN_HISTORY_BUCKET
     if need <= _MAX_POW2_HISTORY_BUCKET:
-        cap = _MIN_HISTORY_BUCKET
-        while cap < need:
-            cap *= 2
-        return cap
+        return 1 << (need - 1).bit_length()
     return ((need + _LONG_HISTORY_STEP - 1) // _LONG_HISTORY_STEP) * _LONG_HISTORY_STEP
 
 
@@ -56,9 +71,7 @@ def reserve_draft_history(cache, live: int) -> bool:
     Never shrinks or alters an already-sufficient ``>= 1024`` buffer (preserving
     ``round_program`` / ``DenseDecode`` allocations) and fails closed under low RAM.
     """
-    from mlx_lm.models.cache import KVCache
-
-    if not cache or len(cache) != 1 or type(cache[0]) is not KVCache:
+    if not cache or len(cache) != 1 or type(cache[0]) is not _kv_cache_type():
         return False
     entry = cache[0]
     if (
@@ -73,8 +86,7 @@ def reserve_draft_history(cache, live: int) -> bool:
     batch, heads, current, width = entry.keys.shape
     if batch != 1:
         return False
-    need = max(int(entry.offset), int(live))
-    target = _draft_history_bucket_capacity(need)
+    target = _draft_history_bucket_capacity(max(entry.offset, int(live)))
     if target <= current:
         return False
     if sys.getrefcount(entry.keys) > 2 or sys.getrefcount(entry.values) > 2:
@@ -452,7 +464,6 @@ class Step:
         return True, None
 
     def binding(self, rt, hidden, token, cache, position_offset, cut, *, dense_full=False):
-        from mlx_lm.models.cache import KVCache
         from mtplx import draft_program
         from mtplx.dense_mrope import DenseMRopeAdapter, dense_mrope_state
 
@@ -464,7 +475,7 @@ class Step:
         # cut selection even when the loop asks for its full projection.
         if not launch_cuts.requested(CUT) and (not dense_full or launch_cuts.ENV in os.environ):
             return None
-        if not cache or len(cache) != 1 or type(cache[0]) is not KVCache or rt.mtp_adapter_path is not None:
+        if not cache or len(cache) != 1 or type(cache[0]) is not _kv_cache_type() or rt.mtp_adapter_path is not None:
             return decline("draft cache or depth adapter needs its original forward")
         if draft_program.capacity_views(cache)[0] is not cache[0] or launch_cuts.call_context() == launch_cuts.COMPILED:
             return decline("another draft program owns this call")
@@ -523,7 +534,6 @@ class Step:
 
     def run(self, rt, hidden, token, cache, order, variant, position_offset, *, dense_full=False):
         from mtplx import draft_program
-        from mtplx.graphbank import _dense_lane_rows, dense_attention_class
 
         def decline(why):
             launch_cuts.declined(CUT, why)
@@ -540,6 +550,8 @@ class Step:
         key = (binding, cap, extent)
         inputs = [hidden, token, entry.keys, entry.values, mx.array(entry.offset, mx.int32), mx.array(origin, mx.int32)]
         if key not in self.plans:
+            from mtplx.graphbank import dense_attention_class
+
             projection = project.as_linear if dense_full else project
 
             def fn(*arrays):
