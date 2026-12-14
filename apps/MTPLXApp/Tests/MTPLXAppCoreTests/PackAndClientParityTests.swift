@@ -418,6 +418,15 @@ final class PackAndClientParityTests: XCTestCase {
         return pair
     }
 
+    func testLocalGemmaPairUsesEnginePreflightWithoutCatalogRegistration() throws {
+        let pair = try makeGemma4Pair("direct", pairJSON:
+            #"{"format_version":1,"target":{"model_type":"gemma4"},"assistant":{"model_type":"gemma4_assistant"}}"#)
+        let command = try MTPLXCommandBuilder(environment: [:]).buildServeCommand(
+            configuration: MTPLXAppConfiguration(executablePath: "/usr/bin/env", model: pair.path, profile: "auto"),
+            target: .chat, launchID: "local-pair")
+        XCTAssertFalse(command.arguments.contains("--unsafe-force-unverified"))
+    }
+
     func testGemma4PairVisionRequiresTargetConfigTowerProjectorAndSafeLayout() throws {
         let fm = FileManager.default
         let fullCfg = #"{"model_type":"gemma4","vision_config":{"model_type":"gemma4_vision"}}"#

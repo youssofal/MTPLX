@@ -182,8 +182,13 @@ public struct MTPLXCommandBuilder: Sendable {
 
     /// These local recipes have engine preflight checks even before catalog
     /// registration. The manifest selects strict checks, never grants trust.
-    private static func declaresLocalV2Pack(_ model: String) -> Bool {
+    private static func declaresStrictPreflight(_ model: String) -> Bool {
         guard let folder = MTPLXModelOption.canonicalFolderPath(model) else { return false }
+        if let pair = MTPLXModelOption.readJSONObject(at: "\(folder)/mtplx_pair.json"),
+           (pair["target"] as? [String: Any])?["model_type"] as? String == "gemma4",
+           (pair["assistant"] as? [String: Any])?["model_type"] as? String == "gemma4_assistant" {
+            return true
+        }
         if let pack = MTPLXModelOption.readJSONObject(at: "\(folder)/mtplx-pack.json"),
            pack["source"] as? String == "thinkingmachines/Inkling-2-Mini",
            let recipe = pack["recipe"] as? String,
@@ -193,10 +198,16 @@ public struct MTPLXCommandBuilder: Sendable {
             return true
         }
         guard let runtime = MTPLXRuntimeMetadata.read(at: "\(folder)/mtplx_runtime.json") else { return false }
-        return runtime.archId == "qwen3-next-mtp"
-            && runtime.baseTrunk == "Qwen/Qwen3.5-4B"
-            && runtime.artifactRole == "forge-local"
-            && runtime.publicModelID == "Qwen3.5-4B-MTPLX-Optimized-Speed-V2-6bit"
+        guard runtime.archId == "qwen3-next-mtp", runtime.baseTrunk == "Qwen/Qwen3.5-4B",
+              runtime.artifactRole == "forge-local" else { return false }
+        if let id = runtime.publicModelID {
+            return id == "Qwen3.5-4B-MTPLX-Optimized-Speed-V2-6bit"
+        }
+        // The original 4B downloads recorded their recipe name only in verified_on.
+        let verification = runtime.rawJSON["verified_on"] as? [String: Any]
+        let modelID = verification?["model"] as? String
+        return modelID == "Qwen3.5-4B-MTPLX-Optimized-Speed-R2"
+            || modelID == "Qwen3.5-4B-MTPLX-Optimized-Quality"
     }
 
     /// Build the `mtplx serve …` arg list. When `target` is provided,
@@ -404,7 +415,7 @@ public struct MTPLXCommandBuilder: Sendable {
         }
         // Keep the custom-model opt-in only for models outside strict preflight.
         if !MTPLXModelOption.representsOfficialCatalogPack(configuration.model),
-           !Self.declaresLocalV2Pack(configuration.model) {
+           !Self.declaresStrictPreflight(configuration.model) {
             arguments.append("--unsafe-force-unverified")
         }
         arguments.append("--yes")
