@@ -815,7 +815,7 @@ def test_gdn_rows_fused_wide_gate_and_layout_probe_warn_and_count_decline(monkey
             )
 
     monkeypatch.setattr(gdn_rows_fused, "rows_step", _fake_rows_step)
-    with mx.stream(mx.cpu), attention_phase("decode_verify"):
+    with attention_phase("decode_verify"):
         fake_layer = SimpleNamespace(
             _mtplx_gdn_rows=frozenset({launch_cuts.EAGER_VERIFY}),
             _mtplx_gdn_rows_wide=frozenset({(launch_cuts.EAGER_VERIFY, 7)}),
