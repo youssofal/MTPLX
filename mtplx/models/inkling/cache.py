@@ -960,3 +960,25 @@ def extract_inkling_batch_cache(cache, idx: int):
         else:
             solo.append(entry.extract(idx))
     return solo
+
+
+def cache_arrays(entries) -> list[mx.array]:
+    """Collect live backing arrays from Inkling cache entries without creating lazy state slices."""
+    out: list[mx.array] = []
+    for entry in entries or ():
+        if entry is None:
+            continue
+        if hasattr(entry, "keys") or hasattr(entry, "values"):
+            for arr in (getattr(entry, "keys", None), getattr(entry, "values", None)):
+                if isinstance(arr, mx.array):
+                    out.append(arr)
+        elif hasattr(entry, "cache"):
+            for arr in getattr(entry, "cache", None) or ():
+                if isinstance(arr, mx.array):
+                    out.append(arr)
+        elif hasattr(entry, "state"):
+            state = entry.state
+            for arr in (state if isinstance(state, (list, tuple)) else (state,)):
+                if isinstance(arr, mx.array):
+                    out.append(arr)
+    return out

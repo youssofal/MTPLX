@@ -30,7 +30,7 @@ import mlx.core as mx
 from mlx_lm.models.cache import ArraysCache, KVCache
 
 from mtplx.engine import buffer_limits as _buffer_limits
-from ..cache import WindowCache
+from ..cache import WindowCache, cache_arrays
 # First: the engine's compiled module loads before the weights and before any Metal kernel.
 from . import engine_site
 from .routes import count, fast_route_counts, request_receipt
@@ -62,19 +62,6 @@ def commit_async():
     runs under the host's work before the next round; ``MTPLX_INKLING_COMMIT_ASYNC=0`` leaves it to
     the next round's first evaluation, as before."""
     return os.environ.get("MTPLX_INKLING_COMMIT_ASYNC", "1").strip().lower() not in ("0", "off", "false", "no", "")
-
-
-def _arrays(tree):
-    """The arrays in a nest of lists and tuples (cache states hold None for empty slots)."""
-    out = []
-    stack = [tree]
-    while stack:
-        item = stack.pop()
-        if isinstance(item, mx.array):
-            out.append(item)
-        elif isinstance(item, (list, tuple)):
-            stack.extend(item)
-    return out
 
 
 def round_commit_enabled():
@@ -198,7 +185,7 @@ class FastDecoder:
             # Lane F1: the commit's launches start now, under the host's work before the next
             # round (the walk's bookkeeping, the stream, the next round's inputs), not when the
             # next round first evaluates its inputs. The same graph, so the same bits.
-            mx.async_eval(pending.state.arrays(), _arrays([c.state for c in cache[self.trunk:]]))
+            mx.async_eval(pending.state.arrays(), cache_arrays(cache[self.trunk:]))
 
     # ------------------------------------------------------------------ single token
     def forward_one(self, input_ids, cache, return_hidden, emit_logits, input_embeddings):
@@ -219,6 +206,8 @@ class FastDecoder:
         count("committed_rows", 1)
         if self.rt.drafter is not None:
             self.rt.drafter.observe(captures, cache[self.trunk:])
+        if commit_async():
+            mx.async_eval(state.arrays(), cache_arrays(cache[self.trunk:]))
         logits = logits if emit_logits else None
         if return_hidden:
             return logits, mx.concatenate(captures, axis=-1)

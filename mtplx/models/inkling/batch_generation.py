@@ -64,6 +64,7 @@ from . import default_draft_depth
 from .cache import (
     _inkling_global_kv_bytes_per_token,
     _inkling_slot_fixed_bytes,
+    cache_arrays,
     commit_fast_batch_kv,
     ensure_fast_batch_kv,
     estimate_batch_kv_growth_bytes,
@@ -233,9 +234,9 @@ class _InklingReply:
         if logits is None or hidden is None:
             return None, "missing_final_row"
         if peers:
-            mx.async_eval(logits, hidden, [layer.state for layer in cache])
+            mx.async_eval(logits, hidden, cache_arrays(cache))
         else:
-            settle_owner_work(logits, hidden)
+            settle_owner_work(logits, hidden, cache_arrays(cache))
         if cancel is not None and cancel.is_set():
             return None, "cancelled"
         end = len(self.prompt_ids) + len(self.generated_token_ids)
@@ -566,7 +567,7 @@ class _BatchSlot:
         if peers and logits is None and self.request.defer_reply:
             # Enqueue the private copy before filtering. Native replay waits
             # for its inputs, so leave the anchor to the existing final writer.
-            mx.async_eval([layer.state for layer in cache])
+            mx.async_eval(cache_arrays(cache))
             self.final_state = reply
             self.dflash_history["reply_pending"] = True
             return
@@ -976,13 +977,22 @@ def _prefill_slot(
                     logits_keep=1,
                 )
                 hidden = None
-        settle_owner_work(logits)
+        settle_owner_work(logits, cache_arrays(cache))
         slot.cache = cache
         slot.prompt_eval_time_s = time.perf_counter() - t0
     slot.dflash_ctx = finish_prefill(
         rt, slot.dflash_ctx, hidden, len(slot.prompt_ids), slot.cached_tokens,
         slot.suffix_tokens, slot.dflash_history,
     )
+    prefill_async = (
+        cache_arrays(slot.cache[rt.trunk_entries :])
+        if rt.drafter is not None and slot.cache and len(slot.cache) > rt.trunk_entries
+        else []
+    )
+    if isinstance(hidden, mx.array):
+        prefill_async.append(hidden)
+    if prefill_async:
+        mx.async_eval(*prefill_async)
     if (prompt is not None and slot.dflash_ctx is not None and req.session_id
             and isinstance(bank, DraftPromptBank)):
         slot.reply_bank = bank

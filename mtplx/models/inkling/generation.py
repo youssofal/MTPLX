@@ -34,7 +34,7 @@ from mtplx.progress_heartbeat import tick as _owner_progress_tick
 from mtplx.route_tape import RouteTape, counter_deltas
 from mtplx.sampling import client_controls
 from mtplx.thinking_guard import ThinkingGuard
-from .cache import prompt_rows
+from .cache import cache_arrays, prompt_rows
 from .copy_draft import PromptCopy, SessionPromptIndexes
 from .customer_controls import ProposalSampler, RepetitionOutput
 from .dflash2.history import DraftPromptBank, finish_prefill, measure_prefill, prompt_bank, record_prefill
@@ -1108,6 +1108,15 @@ def _stream_body(
     dflash_ctx = finish_prefill(
         rt, dflash_ctx, hidden, len(prompt_ids), prompt.cached_tokens, prompt.suffix_tokens, history
     )
+    prefill_async = (
+        cache_arrays(cache[rt.trunk_entries :])
+        if rt.drafter is not None and len(cache) > rt.trunk_entries
+        else []
+    )
+    if isinstance(hidden, mx.array):
+        prefill_async.append(hidden)
+    if prefill_async:
+        mx.async_eval(*prefill_async)
     prompt_commit = {}
     if (
         commit_prompt_state_to_bank
@@ -1356,6 +1365,10 @@ def _stream_body(
                         logits, hidden = result
                     else:
                         logits = result
+                    if rt.drafter is not None and len(cache) > rt.trunk_entries:
+                        bundled_steer = cache_arrays(cache[rt.trunk_entries :])
+                        if bundled_steer:
+                            mx.async_eval(*bundled_steer)
                     pending = False
                     if abort_check and abort_check():
                         break
@@ -1382,6 +1395,10 @@ def _stream_body(
                     and callable(getattr(dflash2_verifier, "stats", None))
                     else {}
                 )
+                def _observe_bundled_draft(kept_captures):
+                    rt.drafter.observe(kept_captures, cache[rt.trunk_entries :])
+                    return cache_arrays(cache[rt.trunk_entries :])
+
                 try:
                     out = dflash2.step(
                         target_verify_fn=lambda tree: dflash2_verifier.verify(
@@ -1402,6 +1419,11 @@ def _stream_body(
                         remaining=remaining,
                         rng=rng,
                         use_metal=dflash2_metal,
+                        post_commit_observe=(
+                            _observe_bundled_draft
+                            if capture_final_state and rt.drafter is not None
+                            else None
+                        ),
                     )
                 finally:
                     step_draft_after = (
@@ -1432,8 +1454,6 @@ def _stream_body(
                 draft_s += float(out.draft_s)
                 verify_forward_s += float(out.verify_forward_s)
                 verify_s += float(out.verify_s)
-                if capture_final_state and rt.drafter is not None and out.kept_captures:
-                    rt.drafter.observe(out.kept_captures, cache[rt.trunk_entries :])
                 emitted = out.emitted_tokens
                 if emitted and abort_check and abort_check():
                     # Verification already committed a private tail the client never saw.
@@ -1532,7 +1552,7 @@ def _stream_body(
                 else:
                     logits = result
                 # Keep the draft history current even on a long run of single-token steps.
-                settle_owner_work(logits, [entry.state for entry in cache[rt.trunk_entries:]])
+                settle_owner_work(logits, cache_arrays(cache[rt.trunk_entries :]))
                 pending = False
                 if abort_check and abort_check():
                     break
@@ -1917,7 +1937,7 @@ def _stream_body(
                 logits, hidden = rt.forward_ar(
                     mx.array([[tokens[-1]]]), cache=cache, logits_keep=1, return_hidden=True
                 )
-        settle_owner_work(logits, hidden)
+        settle_owner_work(logits, hidden, cache_arrays(cache))
         final = GenerationFinalState(
             cache,
             logits,
@@ -1933,6 +1953,10 @@ def _stream_body(
                 if use_dflash2 and isinstance(session_bank, DraftPromptBank) else None
             ),
         )
+    elif cache and one_copy_store(rt):
+        pending_lease = cache_arrays(cache)
+        if pending_lease:
+            mx.async_eval(*pending_lease)
     decode_s, elapsed = perf_counter() - decode_start, perf_counter() - start
     dflash2_stage_kwargs: dict[str, object] = {}
     dflash2_draft_replay_delta: dict[str, object] = {}

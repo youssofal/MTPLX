@@ -537,6 +537,7 @@ class DFlash2Bridge:
         seed: int | None = None,
         edge_weight: float = 1.0,
         use_metal: bool = True,
+        post_commit_observe: Callable[[Sequence[mx.array]], Sequence[mx.array] | None] | None = None,
     ) -> DFlash2RoundOutput:
         """Execute one complete lossless DFlash2 tree speculative decode round.
 
@@ -734,14 +735,18 @@ class DFlash2Bridge:
         self.observe_committed(
             kept_captures, ctx, first_pos=ctx.logical_len, record_undo=False
         )
-        ctx_bufs = [
+        async_bufs = [
             arr
             for pair in zip(ctx._keys, ctx._values)
             for arr in pair
             if arr is not None
         ]
-        if ctx_bufs:
-            mx.async_eval(*ctx_bufs)
+        if post_commit_observe is not None and kept_captures:
+            extra_bufs = post_commit_observe(kept_captures)
+            if extra_bufs:
+                async_bufs.extend(arr for arr in extra_bufs if isinstance(arr, mx.array))
+        if async_bufs:
+            mx.async_eval(*async_bufs)
         last_logits = target_logits[ver.path_rows[-1]][None, None] if ver.path_rows else None
 
         # Each retained parent produced one token. Include its entire sibling
