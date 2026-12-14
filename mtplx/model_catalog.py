@@ -150,7 +150,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         display_name="Qwen 3.5 4B Optimized Speed",
         detail="4-bit quantization. Fastest fit for smaller Macs.",
         hf_model_id="Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed",
-        size_bytes=2_567_456_768,
+        size_bytes=3_234_536_770,
         peak_memory_gib=2.86,
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=(
@@ -170,7 +170,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         display_name="Qwen 3.5 4B Optimized Quality",
         detail="8-bit quantization. Highest-fidelity 4B; 2x MTP multiplier.",
         hf_model_id="Youssofal/Qwen3.5-4B-MTPLX-Optimized-Quality",
-        size_bytes=4_576_426_393,
+        size_bytes=5_243_508_469,
         peak_memory_gib=4.75,
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=(
@@ -232,7 +232,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         display_name="Qwen 3.5 9B Optimized Speed FP16",
         detail="FP16-friendly 9B speed artifact for M1 and M2 Macs.",
         hf_model_id="Youssofal/Qwen3.5-9B-MTPLX-Optimized-Speed-FP16",
-        size_bytes=7_783_301_181,
+        size_bytes=8_695_467_609,
         peak_memory_gib=10.5,
         recommended_tiers=frozenset({LEGACY_TIER}),
         aliases=(
@@ -331,7 +331,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         hf_model_id="Youssofal/Qwen3.8-27B-MTPLX-Bare-Speed-FP16",
         # Exact byte sum of the published HF repo files (2026-08-15 tree API;
         # includes the restored bf16 vision tower, #263).
-        size_bytes=16_314_184_539,
+        size_bytes=16_314_267_110,
         # Same packs and tensor bytes as the parent; peak carried over.
         peak_memory_gib=20.0,
         recommended_tiers=frozenset({LEGACY_TIER}),
@@ -355,7 +355,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         hf_model_id="Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed-FP16",
         # Exact byte sum of the published HF repo files (2026-08-15 tree API;
         # includes the restored bf16 vision tower, #263).
-        size_bytes=20_703_971_173,
+        size_bytes=20_704_053_825,
         # Same packs and tensor bytes as the parent; peak carried over.
         peak_memory_gib=25.0,
         recommended_tiers=frozenset({LEGACY_TIER}),
@@ -378,7 +378,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         hf_model_id="Youssofal/Qwen3.8-27B-MTPLX-Optimized-Quality-FP16",
         # Exact byte sum of the published HF repo files (2026-08-15 tree API;
         # includes the restored bf16 vision tower, #263).
-        size_bytes=29_973_199_603,
+        size_bytes=29_973_282_261,
         # Same packs and tensor bytes as the parent; peak carried over.
         peak_memory_gib=33.0,
         recommended_tiers=frozenset({LEGACY_TIER}),
@@ -639,7 +639,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "agent tasks, slightly larger, and a little slower for short chats."
         ),
         hf_model_id="Youssofal/Qwen3.6-27B-MTPLX-Optimized-Speed-V2",
-        size_bytes=19_887_455_621,
+        size_bytes=20_808_943_860,
         peak_memory_gib=21.5,
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=(
@@ -763,7 +763,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         display_name="Gemma 4 31B Optimized Speed",
         detail="High quality. Moderate speeds.",
         hf_model_id="Youssofal/Gemma4-MTPLX-Optimized-Speed",
-        size_bytes=17_715_574_400,
+        size_bytes=18_867_137_813,
         peak_memory_gib=18.0,
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=(

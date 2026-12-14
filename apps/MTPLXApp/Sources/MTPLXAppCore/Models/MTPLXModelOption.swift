@@ -2007,7 +2007,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Small Qwen",
                 "mtplx-qwen35-4b-speed",
             ],
-            sizeBytes: 2_567_456_768,
+            sizeBytes: 3_234_536_770,
             peakMemoryGiB: 2.86,
             recommendedFor: [.modernApple],
             catalogDenseShape: [2560, 9216]
@@ -2028,7 +2028,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Qwen3.5 4B Optimized Quality",
                 "Qwen 3.5 4B Quality",
             ],
-            sizeBytes: 4_576_426_393,
+            sizeBytes: 5_243_508_469,
             peakMemoryGiB: 4.75,
             recommendedFor: [.modernApple],
             catalogDenseShape: [2560, 9216]
@@ -2101,7 +2101,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Qwen3.5 9B Optimized Speed FP16",
                 "Qwen 3.5 9B Speed FP16",
             ],
-            sizeBytes: 7_783_301_181,
+            sizeBytes: 8_695_467_609,
             peakMemoryGiB: 10.5,
             recommendedFor: [.legacyApple],
             catalogDenseShape: [4096, 12288]
@@ -2199,7 +2199,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Bare Speed FP16",
             ],
             // Exact byte sum of the local sibling at build time (2026-08-15).
-            sizeBytes: 16_314_184_539,
+            sizeBytes: 16_314_267_110,
             // Same packs and tensor bytes as the parent; peak carried over.
             peakMemoryGiB: 20.0,
             recommendedFor: [.legacyApple],
@@ -2221,7 +2221,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Qwen 3.8 Optimized Speed FP16",
             ],
             // Exact byte sum of the local sibling at build time (2026-08-15).
-            sizeBytes: 20_703_971_173,
+            sizeBytes: 20_704_053_825,
             // Same packs and tensor bytes as the parent; peak carried over.
             peakMemoryGiB: 25.0,
             recommendedFor: [.legacyApple],
@@ -2243,7 +2243,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Qwen 3.8 Optimized Quality FP16",
             ],
             // Exact byte sum of the local sibling at build time (2026-08-15).
-            sizeBytes: 29_973_199_603,
+            sizeBytes: 29_973_282_261,
             // Same packs and tensor bytes as the parent; peak carried over.
             peakMemoryGiB: 33.0,
             recommendedFor: [.legacyApple],
@@ -2501,7 +2501,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "Qwen3.6 27B Optimized Speed V2",
                 "Optimized Speed V2",
             ],
-            sizeBytes: 19_887_455_621,
+            sizeBytes: 20_808_943_860,
             peakMemoryGiB: 21.5,
             recommendedFor: [.modernApple]
         ),
@@ -2646,7 +2646,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 "mtplx-gemma4-optimized-speed",
                 "mtplx-gemma4-31b-assistant-mtp",
             ],
-            sizeBytes: 17_715_574_400,
+            sizeBytes: 18_867_137_813,
             peakMemoryGiB: 18.0,
             recommendedFor: [.modernApple]
         ),
