@@ -196,3 +196,22 @@ def test_r05_dispatch_guard_needs_batch_one():
 
     src = inspect.getsource(qwen4_exp.Qwen4ExpTextModel._decode_layers_compiled)
     assert "h.shape[0] == 1" in src
+
+
+@pytest.mark.parametrize("write", [False, True])
+@pytest.mark.parametrize("module", [r09_hc, r10_hc_rows])
+def test_r09_r10_reduction_order_is_v3(module, write):
+    # Source check only, no kernel runs: 32 virtual simdgroups at stride 1024 and
+    # a full 32-lane simd_sum, the hyper_connection_v3 R1 order.
+    part = module._src_part(4, 2560, write)
+    assert "constexpr int NORM_PASSES = 1024 / TG;" in part
+    assert "d < GROUP; d += 1024" in part
+    assert "sg + pass * NSG] = v;" in part
+    norm2 = module._src_norm2(4, 2560)
+    assert "* 32 + lane]);" in norm2 and "NSG" not in norm2
+    assert "NORM_PASSES = 1024 / TG;" in v3._SRC_R1 and "d += 1024" in v3._SRC_R1
+
+
+def test_r10_vec_norm_uses_32_partials():
+    src = r10_hc_rows._src_norm2_vec(4, 2560, 3)
+    assert "simd_sum(ps[(r * HC + g) * 32 + lane])" in src and "NSG" not in src

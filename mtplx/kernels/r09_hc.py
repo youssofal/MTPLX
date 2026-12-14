@@ -17,8 +17,11 @@ R09 moves that work to one small kernel:
 Same 8-bit pack, same lane ownership and the same sum order as v3. So the
 float32 values and the outputs are intended to be bit-equal to v3.
 
-The RMS reduction uses stride 256 with 8 simdgroups, so results can differ
-from hyper_connection_v3 by about 1 ULP.
+The model uses the v2 path (``r09_read2``). Its RMS reduction uses the
+reduction order of hyper_connection_v3: per stream, 32 virtual simdgroups sum
+at stride 1024 (NORM_PASSES = 1024 / TG passes of a TG = 256 threadgroup), and
+one full 32-lane simd_sum adds the 32 partials. The v1 path (``r09_norm`` and
+``r09_read``) is not used by the model and keeps a stride-256 order.
 """
 
 from __future__ import annotations
@@ -287,14 +290,17 @@ def r09_read(x, wn, pack, hc: int, hidden: int, lowrank: int, pending=None, tg: 
 
 # ---- v2: the norm stage with no threadgroup barrier -------------------------------------------
 # v1 r09_norm (one threadgroup, 8 barriers) costs about 35 us of GPU latency. v2 splits it:
-#   S : 8 threadgroups of one simdgroup. Each writes its HC partial sums (same lanes as v3) and,
-#       with ``pending``, the residual write.
-#   N2: K threads in simdgroups. Each simdgroup does the last simd_sum of v3 and writes normed.
+#   S : per stream, 8 threadgroups of one simdgroup. Each runs NORM_PASSES passes of v3 R1 (a
+#       virtual TG = 256 threadgroup) and writes 4 of the 32 v3 partial sums, with the same lanes
+#       and the same order as v3. With ``pending`` it also does the residual write.
+#   N2: K threads in simdgroups. Each simdgroup does the last 32-lane simd_sum of v3 and writes
+#       normed.
 
 
 def _src_part(hc: int, hidden: int, write: bool) -> str:
-    # One simdgroup per (stream g, v3 simdgroup sg). A thread owns the 8 values of stream g that
-    # v3 thread tid = sg * 32 + lane owns, in the same order. No stack array, no barrier.
+    # One simdgroup per (stream g, simdgroup sg of a TG = 256 v3 threadgroup). Pass `pass` is v3
+    # virtual simdgroup sg + pass * NSG: it sums d = tid + pass * TG at stride 1024 in the v3
+    # order and writes partial ps[g * 32 + sg + pass * NSG]. No stack array, no barrier.
     if write:
         load = """
         const T p = bo[i - g * GROUP] * inj[g];
@@ -309,18 +315,21 @@ def _src_part(hc: int, hidden: int, write: bool) -> str:
     constexpr int GROUP = {hidden};
     constexpr int TG = 256;
     constexpr int NSG = TG / 32;
+    constexpr int NORM_PASSES = 1024 / TG;
     const uint lane = thread_position_in_threadgroup.x;
     const uint sgi = threadgroup_position_in_grid.x;
     const uint g = sgi / NSG;
     const uint sg = sgi % NSG;
-    const int first = (int)(g * GROUP + sg * 32 + lane);
-    const int last = (int)((g + 1) * GROUP);
-    float part = 0.0f;
-    for (int i = first; i < last; i += TG) {{{load}
-        part += xv * xv;
+    const int tid = (int)(sg * 32 + lane);
+    for (int pass = 0; pass < NORM_PASSES; ++pass) {{
+        float part = 0.0f;
+        for (int d = tid + pass * TG; d < GROUP; d += 1024) {{
+            const int i = (int)g * GROUP + d;{load}
+            part += xv * xv;
+        }}
+        const float v = simd_sum(part);
+        if (lane == 0) ps[g * 32 + sg + pass * NSG] = v;
     }}
-    const float v = simd_sum(part);
-    if (lane == 0) ps[sgi] = v;
 """
 
 
@@ -328,12 +337,10 @@ def _src_norm2(hc: int, hidden: int) -> str:
     return f"""
     constexpr int HC = {hc};
     constexpr int GROUP = {hidden};
-    constexpr int NSG = 8;
     const uint lane = thread_position_in_threadgroup.x;
     const uint i = threadgroup_position_in_grid.x * 32 + lane;
     const uint g = i / GROUP;
-    float acc = ((int)lane < NSG) ? ps[g * NSG + lane] : 0.0f;
-    acc = simd_sum(acc);
+    const float acc = simd_sum(ps[g * 32 + lane]);
     const float r = metal::rsqrt(acc / (float)GROUP + 1e-6f);
     nx[i] = (float)x[i] * (float)wn[i] * r;
 """
@@ -362,18 +369,18 @@ def _k_norm2(hc: int, hidden: int):
 
 
 def r09_part(x, hc: int, hidden: int, pending=None):
-    """Returns (written [K], partial sums float32 [hc * 8])."""
+    """Returns (written [K], partial sums float32 [hc * 32], the 32 v3 partials per stream)."""
     k = hc * hidden
     if pending is None:
         (ps,) = _k_part(hc, hidden, False)(
             inputs=[x], template=[("T", x.dtype)], grid=(hc * 256, 1, 1), threadgroup=(32, 1, 1),
-            output_shapes=[(hc * 8,)], output_dtypes=[mx.float32],
+            output_shapes=[(hc * 32,)], output_dtypes=[mx.float32],
         )
         return x, ps
     bo, inj = pending
     xw, ps = _k_part(hc, hidden, True)(
         inputs=[x, bo, inj], template=[("T", x.dtype)], grid=(hc * 256, 1, 1), threadgroup=(32, 1, 1),
-        output_shapes=[(k,), (hc * 8,)], output_dtypes=[x.dtype, mx.float32],
+        output_shapes=[(k,), (hc * 32,)], output_dtypes=[x.dtype, mx.float32],
     )
     return xw, ps
 

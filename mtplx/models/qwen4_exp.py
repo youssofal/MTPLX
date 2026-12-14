@@ -2089,12 +2089,6 @@ class GatedResidual(nn.Module):
                 return False
             if block_out.size != self.hidden_size or inject.size != self.hc_count:
                 return False
-        if getattr(self, "_v3_pack", None) is None:
-            from mtplx.compile_state import compile_trace_active
-
-            # Never build the pack (it evaluates) inside a compile trace.
-            if compile_trace_active():
-                return False
         return self._v3_read_applies(hyper_input)
 
     def _r10_rows_read_applies(self, hyper_input: mx.array, pending=None) -> bool:
@@ -2140,11 +2134,6 @@ class GatedResidual(nn.Module):
         if not device_supports_hyper_v3():
             return False
         if getattr(self, "_v3_pack", None) is None:
-            from mtplx.compile_state import compile_trace_active
-
-            # Never build the pack (it evaluates) inside a compile trace.
-            if compile_trace_active():
-                return False
             self._v3_pack = prepare_v3_pack(self)
         return True
 
@@ -2464,7 +2453,7 @@ class GatedResidual(nn.Module):
                 )
                 return (
                     mixed.reshape(*lead, self.hidden_size),
-                    written.reshape(hyper_input.shape),
+                    hyper_input if pending is None else written.reshape(hyper_input.shape),
                     inject.reshape(*lead, self.hc_count),
                 )
             if _r09_hc_enabled() and self._r09_read_applies(hyper_input, pending):
@@ -2472,6 +2461,10 @@ class GatedResidual(nn.Module):
 
                 pend = None
                 if pending is not None:
+                    # The launch cut hc_v3_pending keeps its one-row read when it serves.
+                    served = self._v3_pending_read(hyper_input, pending)
+                    if served is not None:
+                        return served
                     pend = (pending[0].reshape(-1), pending[1].reshape(-1))
                 mixed, inject, written = r09_read2(
                     hyper_input.reshape(-1),
@@ -2485,7 +2478,8 @@ class GatedResidual(nn.Module):
                 lead = hyper_input.shape[:-1]
                 return (
                     mixed.reshape(*lead, self.hidden_size),
-                    written.reshape(hyper_input.shape),
+                    # Same as v3: with no pending write the stream is the input object.
+                    hyper_input if pending is None else written.reshape(hyper_input.shape),
                     inject.reshape(*lead, self.hc_count),
                 )
         if pending is None and "block_inject_weight" not in self:
@@ -14653,6 +14647,14 @@ class Qwen4ExpTextModel(nn.Module):
                     pend = (hyper, mixed, inject)
                 else:
                     lead = (hh,)
+                last = idxs[-1] if idxs else head
+                if (
+                    tail is None
+                    and last is not None
+                    and pending_ple_handles
+                    and (last + 1) in pending_ple_handles
+                ):
+                    mx.async_eval(lead[0])
                 continue
             out = self._r05_run_fn(head, idxs, tail, capture)(*lead, *flat)
             if tail is not None:

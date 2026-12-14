@@ -15,8 +15,10 @@ that row. It is NOT the arithmetic of the stock fp16 verify chain.
 ``loop`` selects where the rows go: True = one simdgroup computes all rows of
 one output (weights read once), False = one simdgroup per (row, output).
 
-The RMS reduction uses stride 256 with 8 simdgroups, so results can differ
-from hyper_connection_v3 by about 1 ULP.
+The RMS reduction uses the reduction order of hyper_connection_v3: per row
+and stream, 32 virtual simdgroups sum at stride 1024 (NORM_PASSES = 1024 / TG
+passes of a TG = 256 threadgroup), and one full 32-lane simd_sum adds the 32
+partials.
 """
 
 from __future__ import annotations
@@ -49,6 +51,7 @@ def _src_part(hc: int, hidden: int, write: bool) -> str:
     constexpr int K = HC * GROUP;
     constexpr int TG = 256;
     constexpr int NSG = TG / 32;
+    constexpr int NORM_PASSES = 1024 / TG;
     const uint lane = thread_position_in_threadgroup.x;
     const uint sga = threadgroup_position_in_grid.x;
     const uint r = sga / (HC * NSG);
@@ -56,14 +59,17 @@ def _src_part(hc: int, hidden: int, write: bool) -> str:
     const uint g = sgi / NSG;
     const uint sg = sgi % NSG;
     const int off = (int)r * K;
-    const int first = (int)(g * GROUP + sg * 32 + lane);
-    const int last = (int)((g + 1) * GROUP);
-    float part = 0.0f;
-    for (int i = first; i < last; i += TG) {{{load}
-        part += xv * xv;
+    const int tid = (int)(sg * 32 + lane);
+    // Pass `pass` is v3 virtual simdgroup sg + pass * NSG (stride 1024, v3 order).
+    for (int pass = 0; pass < NORM_PASSES; ++pass) {{
+        float part = 0.0f;
+        for (int d = tid + pass * TG; d < GROUP; d += 1024) {{
+            const int i = (int)g * GROUP + d;{load}
+            part += xv * xv;
+        }}
+        const float v = simd_sum(part);
+        if (lane == 0) ps[(r * HC + g) * 32 + sg + pass * NSG] = v;
     }}
-    const float v = simd_sum(part);
-    if (lane == 0) ps[sga] = v;
 """
 
 
@@ -72,14 +78,12 @@ def _src_norm2(hc: int, hidden: int) -> str:
     constexpr int HC = {hc};
     constexpr int GROUP = {hidden};
     constexpr int K = HC * GROUP;
-    constexpr int NSG = 8;
     const uint lane = thread_position_in_threadgroup.x;
     const uint idx = threadgroup_position_in_grid.x * 32 + lane;
     const uint r = idx / K;
     const uint i = idx % K;
     const uint g = i / GROUP;
-    float acc = ((int)lane < NSG) ? ps[(r * HC + g) * NSG + lane] : 0.0f;
-    acc = simd_sum(acc);
+    const float acc = simd_sum(ps[(r * HC + g) * 32 + lane]);
     const float rr = metal::rsqrt(acc / (float)GROUP + 1e-6f);
     nx[idx] = (float)x[idx] * (float)wn[i] * rr;
 """
@@ -253,19 +257,22 @@ def _k_up(hc: int, hidden: int, lowrank: int, tg: int, nrow: int):
 
 
 def r10_part(x, rows: int, hc: int, hidden: int, pending=None):
-    """x [rows, K]. Returns (written [rows, K], partial sums float32 [rows * hc * 8])."""
+    """x [rows, K]. Returns (written [rows, K], partial sums float32 [rows * hc * 32]).
+
+    The partials are the 32 v3 partials per row and stream.
+    """
     k = hc * hidden
     grid = (rows * hc * 256, 1, 1)
     if pending is None:
         (ps,) = _k_part(hc, hidden, False)(
             inputs=[x], template=[("T", x.dtype)], grid=grid, threadgroup=(32, 1, 1),
-            output_shapes=[(rows * hc * 8,)], output_dtypes=[mx.float32],
+            output_shapes=[(rows * hc * 32,)], output_dtypes=[mx.float32],
         )
         return x, ps
     bo, inj = pending
     xw, ps = _k_part(hc, hidden, True)(
         inputs=[x, bo, inj], template=[("T", x.dtype)], grid=grid, threadgroup=(32, 1, 1),
-        output_shapes=[(rows, k), (rows * hc * 8,)], output_dtypes=[x.dtype, mx.float32],
+        output_shapes=[(rows, k), (rows * hc * 32,)], output_dtypes=[x.dtype, mx.float32],
     )
     return xw, ps
 
@@ -338,7 +345,6 @@ def _src_norm2_vec(hc: int, hidden: int, nrow: int) -> str:
     constexpr int HC = {hc};
     constexpr int GROUP = {hidden};
     constexpr int K = HC * GROUP;
-    constexpr int NSG = 8;
     constexpr int NR = {nrow};
     const uint lane = thread_position_in_threadgroup.x;
     const uint idx = threadgroup_position_in_grid.x * 32 + lane;
@@ -349,8 +355,7 @@ def _src_norm2_vec(hc: int, hidden: int, nrow: int) -> str:
         nx[i * 4 + r] = 0.0f;
         return;
     }}
-    float acc = ((int)lane < NSG) ? ps[(r * HC + g) * NSG + lane] : 0.0f;
-    acc = simd_sum(acc);
+    const float acc = simd_sum(ps[(r * HC + g) * 32 + lane]);
     const float rr = metal::rsqrt(acc / (float)GROUP + 1e-6f);
     nx[i * 4 + r] = (float)x[idx] * (float)wn[i] * rr;
 """
