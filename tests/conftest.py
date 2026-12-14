@@ -148,7 +148,7 @@ def pytest_report_header(config):
 def _process_state_does_not_outlive_its_test():
     """Every test starts from the process state a fresh worker gives it.
 
-    Four kinds of state outlived the test that changed them, so a later test
+    Several kinds of state outlived the test that changed them, so a later test
     in the same worker ran another lane than the one it names (the tier-1
     gate of 12 Nov 2026, ``-n 8 --dist loadfile``: four failures, each passing
     alone, a different set from run to run):
@@ -163,7 +163,7 @@ def _process_state_does_not_outlive_its_test():
     * the fixed-M4 lane's process-wide verdicts: proven, retired, and the
       narrow widths a request came back to (a later test then traced a
       two-row step from its first round and counted one trace too many);
-    * the process-wide prefill step counters: a generation in one test left
+    * the process-wide prefill and S-Mode counters: a generation in one test left
       them filled, and a later test's ``/health`` read them in place of its
       own session's steps.
 
@@ -200,6 +200,9 @@ def _process_state_does_not_outlive_its_test():
     sites = sys.modules.get("mtplx.engine.sites")
     if sites is not None:
         sites.reset_prefill_steps()
+    smode = sys.modules.get("mtplx.smode.profile")
+    if smode is not None:
+        smode.reset_smode_telemetry()
 
 
 @pytest.fixture(autouse=True)

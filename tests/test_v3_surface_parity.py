@@ -353,7 +353,7 @@ def _stub_generation(captured_prompts: list[list[int]], reply_text: str = "<thin
         (32, "Youssofal/Inkling-2-Mini-MTPLX-Bare-Speed", "inkling2", "sustained"),
         (36, "Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed", "qwen4_moe", "turbo"),
         (48, "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed", "qwen4_moe", "turbo"),
-        (64, "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality", "qwen4_moe", "turbo"),
+        (64, "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed", "qwen4_moe", "turbo"),
         (128, "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality", "qwen4_moe", "turbo"),
         (256, "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality", "qwen4_moe", "turbo"),
         (512, "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality", "qwen4_moe", "turbo"),

@@ -135,6 +135,8 @@ def _state():
 
 
 def _pin_live_stats(monkeypatch, *, active, cache):
+    # This simulated budget excludes scratch allocations held by earlier GPU tests.
+    monkeypatch.setattr(srv, "_engine_idle_temporaries_bytes", lambda state=None: 0)
     monkeypatch.setattr(
         srv,
         "_mlx_memory_stats_live",
