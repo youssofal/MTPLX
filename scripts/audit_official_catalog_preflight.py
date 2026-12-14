@@ -32,6 +32,14 @@ from mtplx.model_catalog import OFFICIAL_CATALOG, CatalogModel
 #: Official packs still awaiting full-load exactness qualification.
 QUALIFICATION_PENDING_OFFICIAL_IDS = frozenset({"flash-next-optimized-quality"})
 
+#: Official packs verified by native family gate + first-load smoke (no fake mtplx_runtime.json).
+FAMILY_GATED_OFFICIAL_IDS = frozenset(
+    {
+        "inkling2-mini-bare-speed-v2",
+        "inkling2-mini-optimized-speed-v2",
+    }
+)
+
 #: May-2026 preview packs explicitly promoted by founder decision (#98).
 #: Verification stays a non-blocking label, while MTP inspection must still pass.
 USER_PROMOTED_LEGACY_OFFICIAL_IDS = frozenset(
@@ -508,6 +516,30 @@ def validate_official_pack_verdict(
                 violations.append(
                     f"support_level={support_level!r} "
                     f"(expected {SUPPORT_QUALIFICATION_PENDING!r})"
+                )
+            if exit_code != EXIT_VERIFIED:
+                violations.append(f"exit_code={exit_code!r} (expected {EXIT_VERIFIED})")
+            if mtp_supported != "yes":
+                violations.append(f"mtp_supported={mtp_supported!r} (expected 'yes')")
+    elif entry.id in FAMILY_GATED_OFFICIAL_IDS:
+        # Minimum floor: native family gate (first-load auto-smoke, no fake
+        # mtplx_runtime.json) OR upgraded to verified once a contract is published.
+        if not is_verified:
+            if tier != TIER_FAMILY_COMPATIBLE_UNVERIFIED:
+                violations.append(
+                    f"tier={tier!r} (expected {TIER_FAMILY_COMPATIBLE_UNVERIFIED!r} or {TIER_VERIFIED!r})"
+                )
+            if supported is not True:
+                violations.append(f"supported={supported!r} (expected True)")
+            if runtime_compat != "native-family-gated":
+                violations.append(
+                    f"runtime_compatibility={runtime_compat!r} "
+                    "(expected 'native-family-gated')"
+                )
+            if support_level != "native-family-auto-smoke":
+                violations.append(
+                    f"support_level={support_level!r} "
+                    "(expected 'native-family-auto-smoke')"
                 )
             if exit_code != EXIT_VERIFIED:
                 violations.append(f"exit_code={exit_code!r} (expected {EXIT_VERIFIED})")

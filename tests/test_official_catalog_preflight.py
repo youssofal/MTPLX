@@ -31,6 +31,7 @@ from mtplx.model_catalog import (
     CatalogModel,
     pack_identity_problem,
 )
+from mtplx.models.inkling import hadamard as inkling_hadamard
 from mtplx.models.inkling.layout import draft_keys
 from mtplx.models.laguna_config import (
     _ATTENTION_HEADS,
@@ -43,6 +44,7 @@ from mtplx.models.laguna_config import (
 from mtplx.ui import onboarding
 from scripts import audit_official_catalog_preflight as preflight_audit
 from scripts.audit_official_catalog_preflight import (
+    FAMILY_GATED_OFFICIAL_IDS,
     QUALIFICATION_PENDING_OFFICIAL_IDS,
     USER_PROMOTED_LEGACY_OFFICIAL_IDS,
     audit_catalog,
@@ -387,23 +389,62 @@ def _runtime_contract(
     return contract
 
 
+_INKLING_V2_CALIBRATION = {
+    "version": 1,
+    "moments_sha256": "39adef2e3c5e80be84b201328b8c8dfe5f056be855d601b324e198b10966abef",
+}
+
+
+def _inkling_v2_config(recipe: str) -> dict[str, Any]:
+    rot = inkling_hadamard.descriptor(recipe)
+    precision_entry = {"bits": rot["bits"], "group_size": rot["group_size"]}
+    names = {
+        f"model.llm.layers.{i}.attn.{name}.weight"
+        for i in range(24)
+        for name in inkling_hadamard.PROJECTIONS
+    }
+    names.update(("model.llm.embed.weight", "model.llm.unembed.weight"))
+    return {
+        **_inkling_config(),
+        "mtplx_inkling_rotation": rot,
+        "mtplx_inkling_calibration": dict(_INKLING_V2_CALIBRATION),
+        "mtplx_inkling_precision": dict.fromkeys(sorted(names), precision_entry),
+    }
+
+
 def _inkling_identity_blobs(pack_id: str) -> dict[str, dict[str, Any]]:
     entry = next(e for e in OFFICIAL_CATALOG if e.id == pack_id)
     identity = PACK_IDENTITIES[pack_id]
-    stamp = {
-        "display_name": entry.display_name,
+    stamp: dict[str, Any] = {
+        "display_name": f"{entry.display_name} Calibrated" if identity.calibrated else entry.display_name,
         "recipe": identity.recipe,
         "source": identity.source,
     }
     if identity.precision_variant:
         stamp["precision_variant"] = identity.precision_variant
-    tensors = [
+    if identity.calibrated:
+        stamp["mtplx_inkling_rotation"] = inkling_hadamard.descriptor(identity.recipe)
+        stamp["mtplx_inkling_calibration"] = dict(_INKLING_V2_CALIBRATION)
+    native_layer = 20 if identity.recipe == "speed-v2" else None
+    nvfp4_tensors = [
         f"model.llm.layers.{layer}.mlp.experts.{name}"
         for layer in range(24)
+        if layer != native_layer
         for name in ("w13_weight", "w2_weight")
     ]
+    groups = [{"compute_dtype": "nvfp4", "tensors": nvfp4_tensors}]
+    if native_layer is not None:
+        groups.append(
+            {
+                "compute_dtype": "mxfp8",
+                "tensors": [
+                    f"model.llm.layers.{native_layer}.mlp.experts.{name}"
+                    for name in ("w13_weight", "w2_weight")
+                ],
+            }
+        )
     return {
-        "hf_quant_config.json": {"model": {"parameter_groups": [{"compute_dtype": "nvfp4", "tensors": tensors}]}},
+        "hf_quant_config.json": {"model": {"parameter_groups": groups}},
         "mtplx-pack.json": stamp,
     }
 
@@ -416,29 +457,28 @@ def _standard_spec(
     mtp_keys: tuple[str, ...] = tuple(sorted(EXPECTED_MTP_KEYS)),
     exactness_status: str = "passed",
     public_model_id: str | None = None,
+    include_runtime_contract: bool = True,
     extra_files: tuple[str, ...] = (),
     extra_json_blobs: dict[str, dict[str, Any]] | None = None,
     vision_dtype: str = "BF16",
 ) -> _CatalogFixtureSpec:
     shard_name = "model-00001-of-00004.safetensors"
-    files = tuple(
-        sorted(
-            {
-                "README.md",
-                "chat_template.jinja",
-                "config.json",
-                "generation_config.json",
-                shard_name,
-                "model.safetensors.index.json",
-                "mtplx_runtime.json",
-                "processor_config.json",
-                "tokenizer.json",
-                "tokenizer_config.json",
-                mtp_file,
-                *extra_files,
-            }
-        )
-    )
+    file_set = {
+        "README.md",
+        "chat_template.jinja",
+        "config.json",
+        "generation_config.json",
+        shard_name,
+        "model.safetensors.index.json",
+        "processor_config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        mtp_file,
+        *extra_files,
+    }
+    if include_runtime_contract:
+        file_set.add("mtplx_runtime.json")
+    files = tuple(sorted(file_set))
     weight_map: dict[str, str] = {
         "model.layers.0.input_layernorm.weight": shard_name
     }
@@ -452,18 +492,20 @@ def _standard_spec(
             artifacts.TensorInfo(key=vkey, dtype=vision_dtype, shape=(1,))
             for vkey in sorted_vkeys
         )
+    json_blobs: dict[str, dict[str, Any]] = {
+        "config.json": config,
+        "model.safetensors.index.json": {"weight_map": weight_map},
+        **(extra_json_blobs or {}),
+    }
+    if include_runtime_contract:
+        json_blobs["mtplx_runtime.json"] = _runtime_contract(
+            arch_id,
+            status=exactness_status,
+            public_model_id=public_model_id,
+        )
     return _CatalogFixtureSpec(
         remote_files=files,
-        json_blobs={
-            "config.json": config,
-            "mtplx_runtime.json": _runtime_contract(
-                arch_id,
-                status=exactness_status,
-                public_model_id=public_model_id,
-            ),
-            "model.safetensors.index.json": {"weight_map": weight_map},
-            **(extra_json_blobs or {}),
-        },
+        json_blobs=json_blobs,
         mtp_keys_by_file={mtp_file: mtp_keys},
         vision_tensors_by_file=vision_tensors_by_file,
     )
@@ -823,6 +865,22 @@ def _build_all_catalog_fixtures() -> dict[str, _CatalogFixtureSpec]:
             extra_json_blobs=_inkling_identity_blobs("inkling2-mini-optimized-quality-fp16"),
             vision_dtype="F16",
         ),
+        "inkling2-mini-bare-speed-v2": _standard_spec(
+            config=_inkling_v2_config("bare-speed-v2"),
+            arch_id="inkling2-loop",
+            mtp_keys=inkling_mtp,
+            include_runtime_contract=False,
+            extra_files=inkling_extras,
+            extra_json_blobs=_inkling_identity_blobs("inkling2-mini-bare-speed-v2"),
+        ),
+        "inkling2-mini-optimized-speed-v2": _standard_spec(
+            config=_inkling_v2_config("speed-v2"),
+            arch_id="inkling2-loop",
+            mtp_keys=inkling_mtp,
+            include_runtime_contract=False,
+            extra_files=inkling_extras,
+            extra_json_blobs=_inkling_identity_blobs("inkling2-mini-optimized-speed-v2"),
+        ),
     }
 
 
@@ -889,6 +947,7 @@ def test_official_catalog_fixture_coverage_is_complete() -> None:
 
     catalog_ids = {entry.id for entry in OFFICIAL_CATALOG}
     assert set(ALL_CATALOG_FIXTURES.keys()) == catalog_ids
+    assert FAMILY_GATED_OFFICIAL_IDS.issubset(catalog_ids)
     assert QUALIFICATION_PENDING_OFFICIAL_IDS.issubset(catalog_ids)
     assert USER_PROMOTED_LEGACY_OFFICIAL_IDS.issubset(catalog_ids)
     for pack_id, expected_identity in PACK_IDENTITIES.items():
@@ -1048,6 +1107,8 @@ def _materialize_local_pack(
         "flash-next-optimized-quality",
         "bonsai-2-27b-optimized-speed",
         "inkling2-mini-bare-speed",
+        "inkling2-mini-bare-speed-v2",
+        "inkling2-mini-optimized-speed-v2",
         "gemma4-optimized-speed",
     ],
 )
@@ -1066,11 +1127,19 @@ def test_representative_local_official_packs_pass_serve_gate_and_picker(
     compat = inspection.get("compatibility") or {}
     assert compat.get("can_run") is True
     assert compat.get("unsafe_force_required") is not True
+    if pack_id in FAMILY_GATED_OFFICIAL_IDS:
+        assert compat.get("tier") == "family-compatible-unverified"
+        assert compat.get("unverified_model") is True
 
     # Folder picker scan applies cleanly to single-folder official packs.
     if pack_id != "gemma4-optimized-speed":
         scanned = onboarding._classify_scanned_model(pack_dir)
-        assert scanned.tier in {"verified", "qualification-pending"}, (pack_id, scanned)
+        expected_tiers = (
+            {"arch-compatible"}
+            if pack_id in FAMILY_GATED_OFFICIAL_IDS
+            else {"verified", "qualification-pending"}
+        )
+        assert scanned.tier in expected_tiers, (pack_id, scanned)
 
 
 def test_hf_subdir_mtp_weights_file_is_detected_on_v2_repo(
@@ -1635,6 +1704,8 @@ def test_law1_vision_enforced_strictly_by_default_with_no_debt_exceptions(
         "qwen38-27b-bare-speed-fp16": (333, frozenset({"F16"})),
         "qwen38-27b-optimized-speed-fp16": (333, frozenset({"F16"})),
         "qwen38-27b-optimized-quality-fp16": (333, frozenset({"F16"})),
+        "inkling2-mini-bare-speed-v2": (422, frozenset({"BF16"})),
+        "inkling2-mini-optimized-speed-v2": (422, frozenset({"BF16"})),
     }
     for pack_id, (exp_tensors, exp_dtypes) in pinned_vision.items():
         entry = by_id[pack_id]

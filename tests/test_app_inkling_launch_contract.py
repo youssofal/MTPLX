@@ -31,6 +31,8 @@ PACKS = (
     "inkling2-mini-bare-speed-fp16",
     "inkling2-mini-optimized-speed-fp16",
     "inkling2-mini-optimized-quality-fp16",
+    "inkling2-mini-bare-speed-v2",
+    "inkling2-mini-optimized-speed-v2",
 )
 # Swift LaunchTarget raw values -> the CLI's client names.
 APP_TARGETS = {

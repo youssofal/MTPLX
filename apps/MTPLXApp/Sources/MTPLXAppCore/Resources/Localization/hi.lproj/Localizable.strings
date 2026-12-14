@@ -1811,6 +1811,8 @@
 "Fastest Inkling 2 Mini: 4-bit attention and output, with vision and speculative decoding. FP16 build for M1 and M2 Macs." = "सबसे तेज़ Inkling 2 Mini: 4-बिट अटेंशन और आउटपुट, साथ में इमेज इनपुट और स्पेक्युलेटिव डिकोडिंग। M1 और M2 Mac के लिए FP16 बिल्ड।";
 "Closer to the original weights: 8-bit attention, with vision and speculative decoding." = "मूल वेट के अधिक करीब: 8-बिट अटेंशन, साथ में इमेज इनपुट और स्पेक्युलेटिव डिकोडिंग।";
 "Closer to the original weights: 8-bit attention, with vision and speculative decoding. FP16 build for M1 and M2 Macs." = "मूल वेट के अधिक करीब: 8-बिट अटेंशन, साथ में इमेज इनपुट और स्पेक्युलेटिव डिकोडिंग। M1 और M2 Mac के लिए FP16 बिल्ड।";
+"Calibrated V2: 4-bit attention and output, with vision and speculative decoding." = "कैलिब्रेटेड V2: 4-बिट अटेंशन और आउटपुट, साथ में इमेज इनपुट और स्पेक्युलेटिव डिकोडिंग।";
+"Calibrated V2: 8-bit attention, with vision and speculative decoding." = "कैलिब्रेटेड V2: 8-बिट अटेंशन, साथ में इमेज इनपुट और स्पेक्युलेटिव डिकोडिंग।";
 
 /* The one-time GitHub star prompt after the third model load. */
 "Is everything working well?" = "क्या सब कुछ ठीक से काम कर रहा है?";

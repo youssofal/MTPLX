@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -915,6 +916,35 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         expected_vision_tensors=_INKLING2_VISION_TENSORS,
         expected_vision_dtypes=_VISION_F16,
     ),
+    # Opt-in calibrated BF16 V2 Inkling packs (folded relative basis + offline
+    # activation calibration). Separate from V1 so defaults and V1/FP16 stay
+    # unchanged; sizes match the publication manifests including .gitattributes.
+    CatalogModel(
+        id="inkling2-mini-bare-speed-v2",
+        display_name="Inkling 2 Mini Bare Speed V2",
+        detail="Calibrated V2: 4-bit attention and output, with vision and speculative decoding.",
+        hf_model_id="Youssofal/Inkling-2-Mini-MTPLX-Bare-Speed-V2",
+        size_bytes=16_023_207_373,
+        peak_memory_gib=18.21,
+        recommended_tiers=frozenset({MODERN_TIER}),
+        aliases=("mtplx-inkling-2-mini-bare-speed-v2", "Inkling 2 Mini Bare Speed V2", "MTPLX-Inkling-2-Mini-Bare-Speed-V2", "Inkling-2-Mini-MTPLX-Bare-Speed-V2"),
+        vision_required=True,
+        expected_vision_tensors=_INKLING2_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_BF16,
+    ),
+    CatalogModel(
+        id="inkling2-mini-optimized-speed-v2",
+        display_name="Inkling 2 Mini Optimized Speed V2",
+        detail="Calibrated V2: 8-bit attention, with vision and speculative decoding.",
+        hf_model_id="Youssofal/Inkling-2-Mini-MTPLX-Optimized-Speed-V2",
+        size_bytes=17_237_091_714,
+        peak_memory_gib=19.92,
+        recommended_tiers=frozenset({MODERN_TIER}),
+        aliases=("mtplx-inkling-2-mini-optimized-speed-v2", "Inkling 2 Mini Optimized Speed V2", "MTPLX-Inkling-2-Mini-Optimized-Speed-V2", "Inkling-2-Mini-MTPLX-Optimized-Speed-V2"),
+        vision_required=True,
+        expected_vision_tensors=_INKLING2_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_BF16,
+    ),
 )
 
 # Mirrors `modernTopRecommendationIDs` in MTPLXModelOption.swift: the
@@ -975,17 +1005,24 @@ class PackIdentity:
     source: str
     recipe: str
     precision_variant: str | None = None
+    calibrated: bool = False
+    rotation_bits: int | None = None
+    rotation_group_size: int | None = None
 
 
 _INKLING_SOURCE = "thinkingmachines/Inkling-2-Mini"
+_HEX64_RE = re.compile(r"[0-9a-f]{64}")
+_INKLING_V2_EXPERIMENTAL_KEYS = ("calibrated_affine_sha256", "calibrated_experts_sha256")
 
 # A folder that carries an Inkling pack's name is taken for that pack only when
 # its mtplx-pack.json says it is that build: the source, the recipe, and the
-# FP16 siblings' precision variant. The Mac the packs were built on kept two
-# research builds under the published repository names (20 November), and a
-# name alone served them as the catalog pack. The upstream revision is not
-# pinned: a pack rebuilt from new weights moves it, and an older app would then
-# refuse the new download. Mirrors MTPLXModelOption.packIdentities.
+# FP16 siblings' precision variant (plus calibrated V2 metadata for V2 packs so
+# uncalibrated, superseded, and rejected same-recipe builds never match). The Mac
+# the packs were built on kept two research builds under the published repository
+# names (20 November), and a name alone served them as the catalog pack. The
+# upstream revision is not pinned: a pack rebuilt from new weights moves it, and
+# an older app would then refuse the new download. Mirrors
+# MTPLXModelOption.packIdentities.
 PACK_IDENTITIES: dict[str, PackIdentity] = {
     "inkling2-mini-bare-speed": PackIdentity(_INKLING_SOURCE, "bare-speed"),
     "inkling2-mini-optimized-speed": PackIdentity(_INKLING_SOURCE, "speed"),
@@ -993,6 +1030,20 @@ PACK_IDENTITIES: dict[str, PackIdentity] = {
     "inkling2-mini-bare-speed-fp16": PackIdentity(_INKLING_SOURCE, "bare-speed", "fp16"),
     "inkling2-mini-optimized-speed-fp16": PackIdentity(_INKLING_SOURCE, "speed", "fp16"),
     "inkling2-mini-optimized-quality-fp16": PackIdentity(_INKLING_SOURCE, "quality", "fp16"),
+    "inkling2-mini-bare-speed-v2": PackIdentity(
+        _INKLING_SOURCE,
+        "bare-speed-v2",
+        calibrated=True,
+        rotation_bits=4,
+        rotation_group_size=64,
+    ),
+    "inkling2-mini-optimized-speed-v2": PackIdentity(
+        _INKLING_SOURCE,
+        "speed-v2",
+        calibrated=True,
+        rotation_bits=8,
+        rotation_group_size=128,
+    ),
 }
 
 
@@ -1055,11 +1106,57 @@ def pack_identity_problem(path: str | Path, pack: CatalogModel) -> str | None:
         recipe=str(stamp.get("recipe") or ""),
         precision_variant=str(stamp.get("precision_variant") or "") or None,
     )
-    if found == expected:
+    base_expected = PackIdentity(
+        source=expected.source,
+        recipe=expected.recipe,
+        precision_variant=expected.precision_variant,
+    )
+    if found != base_expected:
+        built = str(stamp.get("display_name") or "").strip() or "another build"
+        precision = f", {found.precision_variant}" if found.precision_variant else ""
+        return f"its mtplx-pack.json says it is {built} (recipe {found.recipe or 'missing'}{precision}), not {pack.display_name}"
+    if not expected.calibrated:
         return None
-    built = str(stamp.get("display_name") or "").strip() or "another build"
-    precision = f", {found.precision_variant}" if found.precision_variant else ""
-    return f"its mtplx-pack.json says it is {built} (recipe {found.recipe or 'missing'}{precision}), not {pack.display_name}"
+    if any(key in stamp for key in _INKLING_V2_EXPERIMENTAL_KEYS):
+        return (
+            f"its mtplx-pack.json carries experimental calibration markers, "
+            f"not {pack.display_name}"
+        )
+    cal = stamp.get("mtplx_inkling_calibration")
+    if (
+        not isinstance(cal, dict)
+        or type(cal.get("version")) is not int
+        or cal.get("version") != 1
+        or not isinstance(cal.get("moments_sha256"), str)
+        or not _HEX64_RE.fullmatch(cal["moments_sha256"])
+    ):
+        return (
+            f"its mtplx-pack.json has no valid calibration record, "
+            f"so it cannot be shown to be {pack.display_name}"
+        )
+    rot = stamp.get("mtplx_inkling_rotation")
+    if (
+        not isinstance(rot, dict)
+        or type(rot.get("version")) is not int
+        or rot.get("version") != 1
+        or rot.get("type") != "signed-sylvester"
+        or type(rot.get("bits")) is not int
+        or rot.get("bits") != expected.rotation_bits
+        or type(rot.get("group_size")) is not int
+        or rot.get("group_size") != expected.rotation_group_size
+    ):
+        return f"its mtplx-pack.json rotation layout does not match {pack.display_name}"
+    config = _read_json_dict(Path(path) / "config.json")
+    if (
+        not isinstance(config, dict)
+        or config.get("mtplx_inkling_calibration") != cal
+        or config.get("mtplx_inkling_rotation") != rot
+    ):
+        return (
+            f"its config.json calibration or rotation metadata disagrees with "
+            f"mtplx-pack.json for {pack.display_name}"
+        )
+    return None
 
 
 def catalog_model_for_repo(repo_id: str) -> CatalogModel | None:

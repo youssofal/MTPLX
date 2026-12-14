@@ -12004,6 +12004,12 @@ def _serve_is_retrieval_only(args: Any) -> bool:
     return not str(getattr(args, "model", "") or "").strip()
 
 
+def _inkling_catalog_entries():
+    from mtplx.model_catalog import OFFICIAL_CATALOG
+
+    return tuple(pack for pack in OFFICIAL_CATALOG if pack.id.startswith("inkling2-mini-"))
+
+
 def _model_ref_from_public_model_id(model_id: str | None) -> str | None:
     text = str(model_id or "").strip()
     if not text:
@@ -12138,6 +12144,16 @@ def _model_ref_from_public_model_id(model_id: str | None) -> str | None:
                 public_id.lower(),
                 hf_id.lower(),
                 Path(hf_id).name.lower(),
+            )
+        },
+        **{
+            alias.lower(): pack.hf_model_id
+            for pack in _inkling_catalog_entries()
+            for alias in (
+                pack.id,
+                pack.hf_model_id,
+                Path(pack.hf_model_id).name,
+                *(a for a in pack.aliases if " " not in a),
             )
         },
         "qwen3.6-35b-a3b-mtplx-official4-cyankiwimtp-cleanrecipe": QWEN36_35B_OPTIMIZED_SPEED_HF_MODEL_ID,

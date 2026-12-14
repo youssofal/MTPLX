@@ -1811,6 +1811,8 @@
 "Fastest Inkling 2 Mini: 4-bit attention and output, with vision and speculative decoding. FP16 build for M1 and M2 Macs." = "最快的 Inkling 2 Mini：4 位注意力层和输出层，支持图像输入和推测解码。适用于 M1 和 M2 Mac 的 FP16 构建。";
 "Closer to the original weights: 8-bit attention, with vision and speculative decoding." = "更接近原始权重：8 位注意力层，支持图像输入和推测解码。";
 "Closer to the original weights: 8-bit attention, with vision and speculative decoding. FP16 build for M1 and M2 Macs." = "更接近原始权重：8 位注意力层，支持图像输入和推测解码。适用于 M1 和 M2 Mac 的 FP16 构建。";
+"Calibrated V2: 4-bit attention and output, with vision and speculative decoding." = "校准版 V2：4 位注意力层和输出层，支持图像输入和推测解码。";
+"Calibrated V2: 8-bit attention, with vision and speculative decoding." = "校准版 V2：8 位注意力层，支持图像输入和推测解码。";
 
 /* The one-time GitHub star prompt after the third model load. */
 "Is everything working well?" = "一切都运行正常吗？";

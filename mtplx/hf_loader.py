@@ -5141,6 +5141,11 @@ def pull_model(
                 + ", ".join(validation["missing_files"] or [str(validation.get("contract_error"))])
             )
         _validate_pinned_laguna_files(resolved, repo_id)
+        identity_problem = _repo_folder_identity_problem(resolved, repo_id)
+        if identity_problem:
+            raise RuntimeError(
+                f"downloaded model does not match {repo_id}: {identity_problem}"
+            )
         # Provenance marker on every pull (2.9.0): records the exact commit
         # and per-file blob map this cache was synced to, so update checks
         # can compare revisions instead of guessing from the weight index.
