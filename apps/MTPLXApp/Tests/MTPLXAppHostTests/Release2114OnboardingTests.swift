@@ -20,6 +20,12 @@ final class Release2114OnboardingTests: XCTestCase {
                     XCTAssertEqual(rows.first?.choice, .curatedQwen35FourBit)
                 }
             }
+            if generation == "m5" {
+                let hardware12 = DetectedHardware(chipName: "Apple \(generation)", appleSiliconGeneration: generation, unifiedMemoryBytes: Int64(12) * 1_073_741_824)
+                let ids12 = MTPLXModelOption.recommendedCatalogIDs(for: hardware12)
+                let rows12 = RecommendedModelRow.rows(for: ids12)
+                XCTAssertEqual(rows12.first?.choice, .curatedQwen35FourBSpeedV2)
+            }
         }
     }
 }

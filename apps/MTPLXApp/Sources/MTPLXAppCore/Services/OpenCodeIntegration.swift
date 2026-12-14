@@ -591,6 +591,22 @@ public struct OpenCodeIntegration: Sendable {
            option.id.hasPrefix("qwen4-35b-a3b-") {
             return "mtplx-\(option.id)"
         }
+        // Qwen 3.5 4B official packs: resolve exact catalog identities ahead of
+        // generic branches so 4B V2 advertises its stamped runtime id (without a
+        // bit suffix), old 4-bit and 8-bit Quality keep their own ids, and none
+        // collapse into Qwen 3.6 27B V2 below.
+        if let option = MTPLXModelOption.option(matching: model) {
+            switch option.id {
+            case "qwen35-4b-optimized-speed-v2":
+                return "qwen3.5-4b-mtplx-optimized-speed-v2"
+            case "qwen35-4b-optimized-speed":
+                return "qwen3.5-4b-mtplx-optimized-speed"
+            case "qwen35-4b-optimized-quality":
+                return "qwen3.5-4b-mtplx-optimized-quality"
+            default:
+                break
+            }
+        }
         // The id the pack itself states, ahead of anything read from the
         // folder's name: an official pack opened through a renamed folder
         // ("workbench") still serves its stamped id, and with it its family's
@@ -620,11 +636,15 @@ public struct OpenCodeIntegration: Sendable {
         {
             return "mtplx-qwen36-35b-a3b-optimized-speed"
         }
+        // Any other Qwen 3.5 4B reference (such as a local experimental folder
+        // or a derivative) keeps its own sanitized id instead of collapsing
+        // into old 4-bit, V2, or the Qwen 3.6 27B branches below.
         if lower.contains("qwen3.5-4b")
             || lower.contains("qwen35-4b")
             || lower.contains("qwen3-5-4b")
+            || (lower.contains("qwen") && lower.contains("4b"))
         {
-            return "qwen3.5-4b-mtplx-optimized-speed"
+            return sanitizedModelID(from: model)
         }
         // Flash-Next (qwen4_exp) before the 3.8 branch: the pack names
         // carry "Qwen3.8-Flash-Next"+"bare-speed"/"optimized-speed" and
@@ -661,7 +681,8 @@ public struct OpenCodeIntegration: Sendable {
                 return "mtplx-qwen38-27b-optimized-speed" + precision
             }
         }
-        if lower.contains("qwen") && lower.contains("optimized-speed-v2") {
+        let isQwen35 = lower.contains("qwen3.5") || lower.contains("qwen35") || lower.contains("qwen3-5")
+        if lower.contains("qwen") && !isQwen35 && lower.contains("optimized-speed-v2") {
             return "mtplx-qwen36-27b-optimized-speed-v2"
         }
         if lower.contains("qwen") && lower.contains("optimized-speed-fp16") {

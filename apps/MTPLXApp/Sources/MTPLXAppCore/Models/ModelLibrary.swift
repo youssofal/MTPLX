@@ -311,7 +311,8 @@ public struct ModelLibrary: Equatable, Sendable {
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { !$0.isEmpty }
         let reference = declared ?? directory.lastPathComponent.replacingOccurrences(of: "--", with: "/")
-        if let official = MTPLXModelOption.option(matching: reference) {
+        if let official = MTPLXModelOption.option(matching: reference),
+           official.packIdentityProblem(at: folder) == nil {
             return official.displayName
         }
         if let name = packDisplayName(in: directory) { return name }

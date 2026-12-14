@@ -106,6 +106,36 @@ final class V3OnboardingAndDrafterCopyTests: XCTestCase {
         }
     }
 
+    /// 4B V2 6-bit BF16 needs 5.46 GiB measured (8.19 GiB comfortable): on an
+    /// 8 GB M5 old 4-bit stays #1 Recommended with V2 right below as an honest
+    /// tight fit; from 12 GB modern V2 leads as Recommended, while M1/M2 never
+    /// get BF16 V2.
+    func testFourBV2OnboardingRankingAndTightFitOnModernMacs() throws {
+        let library = emptyLibrary()
+
+        let rows8 = ModelPickStep.makePreparedRows(for: mac("m5", gib: 8), library: library)
+        XCTAssertEqual(
+            rows8.map(\.id),
+            ["qwen35-4b-optimized-speed", "qwen35-4b-optimized-speed-v2", "qwen35-4b-optimized-quality"]
+        )
+        XCTAssertEqual(rows8.map(\.verdict), [.recommended, .tightFit, .recommended])
+        XCTAssertEqual(rows8.filter(\.isCatalogRecommendation).map(\.id), ["qwen35-4b-optimized-speed"])
+
+        let rows12 = ModelPickStep.makePreparedRows(for: mac("m5", gib: 12), library: library)
+        XCTAssertEqual(
+            rows12.map(\.id),
+            ["qwen35-4b-optimized-speed-v2", "qwen35-4b-optimized-speed", "qwen35-4b-optimized-quality"]
+        )
+        XCTAssertEqual(rows12.map(\.verdict), [.recommended, .recommended, .recommended])
+        XCTAssertEqual(rows12.filter(\.isCatalogRecommendation).map(\.id), ["qwen35-4b-optimized-speed-v2"])
+
+        let row = try XCTUnwrap(RecommendedModelRow.row(for: "qwen35-4b-optimized-speed-v2"))
+        let catalog = try XCTUnwrap(MTPLXModelOption.officialCatalog.first { $0.id == "qwen35-4b-optimized-speed-v2" })
+        XCTAssertEqual(row.choice, .curatedQwen35FourBSpeedV2)
+        XCTAssertEqual(row.title, catalog.displayName)
+        XCTAssertEqual(row.detailLocalizationKey, catalog.detail)
+    }
+
     /// The badge is drawn from the hardware the cards were prepared for. The
     /// read after the runtime install carries what the Metal engine serves.
     func testTheV3BadgeAppearsOnceTheEngineHasAnswered() throws {

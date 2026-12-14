@@ -41,6 +41,7 @@ public enum OnboardingStep: String, CaseIterable, Equatable, Sendable {
 
 public enum ModelPickChoice: Equatable, Sendable, Hashable {
     case none
+    case curatedQwen35FourBSpeedV2
     case curatedQwen35FourBit
     case curatedQwen35FourBQuality
     case curatedBonsaiOptimizedSpeed
@@ -201,6 +202,8 @@ public struct OnboardingFeatureState: Equatable, Sendable {
         switch pick {
         case .none:
             return nil
+        case .curatedQwen35FourBSpeedV2:
+            return catalog.first { $0.id == "qwen35-4b-optimized-speed-v2" }
         case .curatedQwen35FourBit:
             return catalog.first { $0.id == "qwen35-4b-optimized-speed" }
         case .curatedQwen35FourBQuality:
@@ -300,7 +303,8 @@ public struct OnboardingFeatureState: Equatable, Sendable {
         switch pick {
         case .none:
             return nil
-        case .curatedQwen35FourBit,
+        case .curatedQwen35FourBSpeedV2,
+                 .curatedQwen35FourBit,
                  .curatedQwen35FourBQuality,
                  .curatedBonsaiOptimizedSpeed,
                  .curatedFlashNextOptimizedQuality,
@@ -397,7 +401,8 @@ public struct OnboardingFeatureState: Equatable, Sendable {
             switch pick {
             case .none:
                 return false
-            case .curatedQwen35FourBit,
+            case .curatedQwen35FourBSpeedV2,
+                 .curatedQwen35FourBit,
                  .curatedQwen35FourBQuality,
                  .curatedBonsaiOptimizedSpeed,
                  .curatedFlashNextOptimizedQuality,

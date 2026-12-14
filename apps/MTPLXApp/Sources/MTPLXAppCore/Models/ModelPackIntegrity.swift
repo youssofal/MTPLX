@@ -418,7 +418,7 @@ extension MTPLXModelOption {
             issues.append(
                 ModelPackIntegrityIssue(
                     kind: .identityMismatch,
-                    file: "mtplx-pack.json",
+                    file: expectedOfficial.packIdentityFileName,
                     detail: problem
                 )
             )

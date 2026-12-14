@@ -364,9 +364,69 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         ]
     }()
 
+    static let qwen35FourBSpeedV2CatalogID = "qwen35-4b-optimized-speed-v2"
+    private static let qwen35FourBSpeedV2ExpectedBodyBits = 6
+
+    var hasPinnedPackIdentity: Bool {
+        Self.packIdentities[id] != nil || id == Self.qwen35FourBSpeedV2CatalogID
+    }
+
+    var packIdentityFileName: String {
+        id == Self.qwen35FourBSpeedV2CatalogID ? "config.json" : "mtplx-pack.json"
+    }
+
+    private static func jsonInteger(_ value: Any?) -> Int? {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        let doubleValue = number.doubleValue
+        guard doubleValue.rounded() == doubleValue else { return nil }
+        return number.intValue
+    }
+
+    /// Quantization bit widths declared by a local folder's `config.json` and
+    /// `mtplx_runtime.json` (`forge_provenance.forge_recipe.body_bits`). Used to
+    /// distinguish the official 6-bit 4B V2 pack from local experimental folders
+    /// (such as the 5-bit experiment) sharing the same basename.
+    private static func declaredQuantizationBits(at directory: String) -> [Int] {
+        let dirURL = URL(fileURLWithPath: directory, isDirectory: true)
+        var bits: [Int] = []
+        if let config = Self.readJSONObject(at: dirURL.appendingPathComponent("config.json").path) {
+            for container in [config, config["text_config"] as? [String: Any]].compactMap({ $0 }) {
+                for key in ["quantization", "quantization_config"] {
+                    if let quant = container[key] as? [String: Any],
+                       let value = Self.jsonInteger(quant["bits"]) {
+                        bits.append(value)
+                    }
+                }
+            }
+        }
+        if let runtime = Self.readJSONObject(at: dirURL.appendingPathComponent("mtplx_runtime.json").path),
+           let provenance = runtime["forge_provenance"] as? [String: Any],
+           let recipe = provenance["forge_recipe"] as? [String: Any],
+           let bodyBits = Self.jsonInteger(recipe["body_bits"]) {
+            bits.append(bodyBits)
+        }
+        return bits
+    }
+
+    private static func declaresConflictingQwen35FourBV2Bits(at directory: String) -> Bool {
+        declaredQuantizationBits(at: directory).contains { $0 != qwen35FourBSpeedV2ExpectedBodyBits }
+    }
+
     /// Why the folder at `path` is not this pack although it carries its name; nil when it is,
     /// or when the catalog pins no identity for this pack. Mirrors `pack_identity_problem`.
     public func packIdentityProblem(at path: String) -> String? {
+        if id == Self.qwen35FourBSpeedV2CatalogID {
+            let expanded = Self.expand(path)
+            let declaredBits = Self.declaredQuantizationBits(at: expanded)
+            if let mismatch = declaredBits.first(where: { $0 != Self.qwen35FourBSpeedV2ExpectedBodyBits }) {
+                return "its quantization recipe is \(mismatch)-bit, not \(displayName)"
+            }
+            guard declaredBits.contains(Self.qwen35FourBSpeedV2ExpectedBodyBits) else {
+                return "it has no 6-bit config or runtime recipe, so it cannot be shown to be \(displayName)"
+            }
+            return nil
+        }
         guard let expected = Self.packIdentities[id] else { return nil }
         let stampURL = URL(fileURLWithPath: Self.expand(path), isDirectory: true)
             .appendingPathComponent("mtplx-pack.json")
@@ -750,7 +810,10 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 if let normalized = Self.normalizedHuggingFaceRepoID(candidate) {
                     return normalized
                 }
-                if let official = Self.officialCatalog.first(where: { $0.nameMatches(candidate) }) {
+                if let official = Self.officialCatalog.first(where: {
+                    $0.nameMatches(candidate)
+                        && ($0.id != Self.qwen35FourBSpeedV2CatalogID || $0.packIdentityProblem(at: directory) == nil)
+                }) {
                     return official.hfModelID
                 }
             }
@@ -800,7 +863,10 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 if let normalized = Self.normalizedHuggingFaceRepoID(candidate) {
                     return normalized
                 }
-                if let official = Self.officialCatalog.first(where: { $0.nameMatches(candidate) }) {
+                if let official = Self.officialCatalog.first(where: {
+                    $0.nameMatches(candidate)
+                        && ($0.id != Self.qwen35FourBSpeedV2CatalogID || $0.packIdentityProblem(at: directory) == nil)
+                }) {
                     return official.hfModelID
                 }
             }
@@ -1625,10 +1691,19 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         }
 
         let pathString = Self.canonicalFolderPath(trimmed) ?? expanded
+        let pathExists = FileManager.default.fileExists(atPath: pathString)
+        let matchesOfficialForLocalDirectory: (MTPLXModelOption, Bool) -> Bool = { option, requireRecipe in
+            guard option.id == Self.qwen35FourBSpeedV2CatalogID else { return true }
+            guard pathExists else { return true }
+            if requireRecipe {
+                return option.packIdentityProblem(at: pathString) == nil
+            }
+            return !Self.declaresConflictingQwen35FourBV2Bits(at: pathString)
+        }
         let normalizedPath = Self.normalized(pathString)
         let canonicalPath = Self.normalized(ModelLibrary.canonicalURL(for: pathString).path)
         for option in officialCatalog {
-            if option.localCandidates.contains(where: { candidate in
+            if let matchedCandidate = option.localCandidates.first(where: { candidate in
                 let expandedCandidate = Self.expand(candidate)
                 if Self.normalized(expandedCandidate) == normalizedPath {
                     return true
@@ -1636,14 +1711,22 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 let canonicalCandidate = Self.normalized(ModelLibrary.canonicalURL(for: expandedCandidate).path)
                 return canonicalCandidate == canonicalPath
             }) {
-                return true
+                let isOwnerQualified = URL(fileURLWithPath: Self.expand(matchedCandidate))
+                    .lastPathComponent
+                    .contains("--")
+                if matchesOfficialForLocalDirectory(option, !isOwnerQualified) {
+                    return true
+                }
             }
         }
 
         let folderName = URL(fileURLWithPath: pathString).lastPathComponent
         if folderName.contains("--") {
             let normalizedFolderName = Self.normalized(folderName)
-            if officialCatalog.contains(where: { Self.normalized($0.hfModelID) == normalizedFolderName }) {
+            if officialCatalog.contains(where: {
+                Self.normalized($0.hfModelID) == normalizedFolderName
+                    && matchesOfficialForLocalDirectory($0, false)
+            }) {
                 return true
             }
         }
@@ -1658,7 +1741,9 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         if let source = Self.readJSONObject(at: url.appendingPathComponent(".mtplx-source.json").path),
            let repoID = Self.stringValue(source["repo_id"]),
            !repoID.isEmpty,
-           officialCatalog.contains(where: { $0.matchesOfficialIdentifier(repoID) })
+           officialCatalog.contains(where: {
+               $0.matchesOfficialIdentifier(repoID) && matchesOfficialForLocalDirectory($0, false)
+           })
         {
             return true
         }
@@ -1666,7 +1751,9 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             for key in ["repo_id", "public_model_id", "id", "pack_id", "display_name", "name"] {
                 if let candidate = Self.stringValue(stamp[key]),
                    !candidate.isEmpty,
-                   officialCatalog.contains(where: { $0.matchesOfficialIdentifier(candidate) })
+                   officialCatalog.contains(where: {
+                       $0.matchesOfficialIdentifier(candidate) && matchesOfficialForLocalDirectory($0, true)
+                   })
                 {
                     return true
                 }
@@ -1694,7 +1781,9 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 Self.stringValue(runtime.rawJSON["served_model_id"]),
                 Self.stringValue(runtime.rawJSON["model_id"]),
             ].compactMap({ $0 }) where !candidate.isEmpty {
-                if officialCatalog.contains(where: { $0.matchesOfficialIdentifier(candidate) }) {
+                if officialCatalog.contains(where: {
+                    $0.matchesOfficialIdentifier(candidate) && matchesOfficialForLocalDirectory($0, true)
+                }) {
                     return true
                 }
             }
@@ -1724,10 +1813,11 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
 
     public func matches(_ model: String) -> Bool {
         guard nameMatches(model) else { return false }
-        // A folder under this pack's name is this pack only if it says so (packIdentities).
-        guard Self.packIdentities[id] != nil else { return true }
+        // A folder under a pinned pack's name is this pack only if its on-disk
+        // metadata matches the official recipe (packIdentities / 4B V2 recipe).
+        guard hasPinnedPackIdentity else { return true }
         var isDirectory: ObjCBool = false
-        let path = Self.expand(model)
+        let path = Self.canonicalFolderPath(model) ?? Self.expand(model)
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory),
               isDirectory.boolValue else { return true }
         return packIdentityProblem(at: path) == nil
@@ -1854,8 +1944,13 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         let normalizedLHS = normalized(lhs)
         let normalizedRHS = normalized(rhs)
         if normalizedLHS == normalizedRHS { return true }
-        if let option = option(matching: lhs), option.matches(rhs) { return true }
-        if let option = option(matching: rhs), option.matches(lhs) { return true }
+        let lhsOption = option(matching: lhs)
+        let rhsOption = option(matching: rhs)
+        if lhsOption != nil || rhsOption != nil {
+            if let lhsOption, lhsOption.matches(rhs) { return true }
+            if let rhsOption, rhsOption.matches(lhs) { return true }
+            return false
+        }
         return URL(fileURLWithPath: lhs).lastPathComponent
             .lowercased()
             .contains(URL(fileURLWithPath: rhs).lastPathComponent.lowercased())
@@ -1868,6 +1963,32 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     // sizes, peak memory, RAM tiers in recommendationIDs below) so the CLI
     // offers the same models as the app. Update both sides together.
     public static let officialCatalog: [MTPLXModelOption] = [
+        MTPLXModelOption(
+            id: "qwen35-4b-optimized-speed-v2",
+            displayName: "Qwen 3.5 4B Optimized Speed V2",
+            shortName: "Qwen 3.5 4B Optimized Speed V2",
+            localizedDetailKey: "Full BF16 vision and calibrated multi-token prediction.",
+            hfModelID: "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2",
+            localCandidates: [
+                "~/Documents/MTPLX/models/Qwen3.5-4B-MTPLX-Optimized-Speed-V2",
+                "~/.mtplx/models/Youssofal--Qwen3.5-4B-MTPLX-Optimized-Speed-V2",
+            ],
+            aliases: [
+                "qwen3.5-4b-mtplx-optimized-speed-v2",
+                "mtplx-qwen35-4b-optimized-speed-v2",
+                "Qwen3.5 4B Optimized Speed V2",
+                "Qwen 3.5 4B Speed V2",
+            ],
+            // Exact byte sum of the published HF repo files at 37104026 (2026-12-14),
+            // including .gitattributes, 297-tensor BF16 vision tower, and MTP sidecar.
+            sizeBytes: 4_521_313_534,
+            // Measured 4K-context peak on M5 Max (2026-12-11): 5,858,485,133 B = 5.4561 GiB
+            // (rounded up to 5.46 GiB; comfortable floor at 1.5x is 8.19 GiB, so 8 GB Macs
+            // report an honest tight fit while 12 GB+ Macs score recommended).
+            peakMemoryGiB: 5.46,
+            recommendedFor: [.modernApple],
+            catalogDenseShape: [2560, 9216]
+        ),
         MTPLXModelOption(
             id: "qwen35-4b-optimized-speed",
             displayName: "Qwen 3.5 4B Optimized Speed",
@@ -2763,8 +2884,13 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         // (as not connected) while its drive is unplugged.
         ModelFolderIndex.record(library: modelLibrary, discovered: discovered)
         for local in discovered {
-            if let index = listedInstalls[local.path] ?? rows.indices.first(where: {
-                !rows[$0].id.hasPrefix("local:") && rows[$0].matches(local.reference)
+            let listedIndex = listedInstalls[local.path].flatMap { index in
+                rows[index].packIdentityProblem(at: local.path) == nil ? index : nil
+            }
+            if let index = listedIndex ?? rows.indices.first(where: {
+                !rows[$0].id.hasPrefix("local:")
+                    && rows[$0].matches(local.reference)
+                    && rows[$0].packIdentityProblem(at: local.path) == nil
             }) {
                 rows[index].localCandidates = insertLibraryPath(
                     local.path,
@@ -2773,7 +2899,9 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 )
                 continue
             }
-            if var official = officialCatalog.first(where: { $0.matches(local.reference) }) {
+            if var official = officialCatalog.first(where: {
+                $0.matches(local.reference) && $0.packIdentityProblem(at: local.path) == nil
+            }) {
                 official.localCandidates = insertLibraryPath(
                     local.path,
                     to: official.localCandidates,
@@ -2912,6 +3040,21 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         let qwen4Speed = sibling("qwen4-35b-a3b-optimized-speed")
         let qwen4Bare = sibling("qwen4-35b-a3b-bare-speed")
         let qwen4Quality = sibling("qwen4-35b-a3b-optimized-quality")
+        // BF16 V2 6-bit needs 5.46 GiB measured at 4K context (8.19 GiB comfortable
+        // at 1.5x). On modern Macs where it fits comfortably (>= 8.19 GiB, or unknown
+        // memory) it leads the 4B group; on an 8 GiB modern Mac it is a tight fit so
+        // the smaller 4-bit pack stays #1 default with V2 offered honestly right below.
+        // M1 and M2 never get BF16 V2 recommendations (no FP16 sibling exists).
+        let tinyIDs: [String]
+        if legacy {
+            tinyIDs = Self.legacyTinyIDs
+        } else if hardware.unifiedMemoryGiB > 0,
+                  hardware.unifiedMemoryGiB < Self.qwen35FourBSpeedV2ComfortableMinGiB
+        {
+            tinyIDs = Self.modernTightTinyIDs
+        } else {
+            tinyIDs = Self.modernTinyIDs
+        }
 
         // From 48 GiB every tier shares one tail behind its Qwen 4 lead.
         let tail = inkling + trio38 + speed27V2
@@ -3003,14 +3146,38 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         "mimo-v26-qwen-9b-optimized-speed",
         "qwen35-9b-optimized-speed",
         "bonsai-2-27b-optimized-speed",
+        "qwen35-4b-optimized-speed-v2",
         "qwen35-4b-optimized-speed",
         "qwen35-4b-optimized-quality",
     ]
 
-    /// The rebuilt 4B pair (2026-07-19): the whole list below 16 GiB and the
-    /// last two rows of every larger tier, so the fast-small pick stays
-    /// discoverable everywhere. Both chip tiers share it: no FP16 4B exists.
-    private static let tinyIDs = [
+    /// Comfortable unified-memory floor for 4B V2 6-bit (5.46 * 1.5 = 8.19 GiB).
+    /// Mirrors ModelFeasibility's 1.5x safety factor so 8 GiB modern Macs keep the
+    /// smaller 4-bit pack as default while offering V2 right below as a tight fit.
+    private static let qwen35FourBSpeedV2ComfortableMinGiB: Double =
+        5.46 * ModelFeasibility.memorySafetyFactor
+
+    /// The 4B list on modern BF16-capable Macs (M3+) where V2 6-bit fits
+    /// comfortably (>= 8.19 GiB, or unknown memory): V2 6-bit leads ahead of
+    /// the original 4-bit Speed and 8-bit Quality packs.
+    private static let modernTinyIDs = [
+        "qwen35-4b-optimized-speed-v2",
+        "qwen35-4b-optimized-speed",
+        "qwen35-4b-optimized-quality",
+    ]
+
+    /// The 4B list on tight (< 8.19 GiB, e.g. 8 GiB) modern Macs: old 4-bit
+    /// stays #1 default and green Recommended, with V2 6-bit offered right below
+    /// as an honest tight fit.
+    private static let modernTightTinyIDs = [
+        "qwen35-4b-optimized-speed",
+        "qwen35-4b-optimized-speed-v2",
+        "qwen35-4b-optimized-quality",
+    ]
+
+    /// The 4B fallback pair on M1 and M2 Macs (no FP16 4B or V2 sibling exists),
+    /// preserving 8 GB M1/M2 usability without recommending BF16 V2 on legacy chips.
+    private static let legacyTinyIDs = [
         "qwen35-4b-optimized-speed",
         "qwen35-4b-optimized-quality",
     ]

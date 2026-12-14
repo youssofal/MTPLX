@@ -53,8 +53,9 @@ final class Release2114CatalogTests: XCTestCase {
             XCTAssertEqual(row.default, firstID, label)
             XCTAssertEqual(MTPLXModelOption.option(matching: MTPLXAppConfiguration.defaultLocalModelPath(for: hardware))?.id, firstID, label)
         }
-        // 32 through 2.13, plus the Qwen 4 35B-A3B trio and its FP16 siblings (MTPLX 3).
-        XCTAssertEqual(MTPLXModelOption.officialCatalog.count, 38)
+        // 32 through 2.13, plus the Qwen 4 35B-A3B trio + FP16 siblings (MTPLX 3),
+        // plus Qwen 3.5 4B Optimized Speed V2 6-bit (3.1).
+        XCTAssertEqual(MTPLXModelOption.officialCatalog.count, 39)
     }
 
     /// The Models menu and onboarding read one list. Qwen 4 35B-A3B appears as

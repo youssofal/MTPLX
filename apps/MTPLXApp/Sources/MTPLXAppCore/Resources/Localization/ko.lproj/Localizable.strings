@@ -155,6 +155,7 @@
 "50 GB" = "50 GB";
 "500 GB" = "500 GB";
 "6-bit quantization. Strong small-Mac speed pick." = "6비트 양자화. 소형 Mac을 위한 뛰어난 속도 선택.";
+"Full BF16 vision and calibrated multi-token prediction." = "전체 BF16 비전과 보정된 멀티 토큰 예측을 제공합니다.";
 "6-bit quantization. Stronger balance of speed and quality." = "6비트 양자화. 속도와 품질의 탁월한 균형.";
 "8-bit dynamic quant. Good coding speeds, closest to the original weights." = "8비트 동적 양자화. 우수한 코딩 속도, 원본 가중치에 가장 가깝습니다.";
 "8-bit dynamic quant. Good coding speeds, closest to the original weights. FP16 build for M1 and M2 Macs." = "8비트 동적 양자화. 우수한 코딩 속도, 원본 가중치에 가장 가깝습니다. M1 및 M2 Mac용 FP16 빌드.";

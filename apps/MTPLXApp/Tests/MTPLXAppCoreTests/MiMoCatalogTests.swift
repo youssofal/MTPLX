@@ -13,7 +13,11 @@ final class MiMoCatalogTests: XCTestCase {
     private let bonsaiID = "bonsai-2-27b-optimized-speed"
     private let publicID = "mtplx-mimo-v26-qwen-9b-optimized-speed"
     private let hfID = "Youssofal/MiMo-V2.6-Qwen-9B-MTPLX-Optimized-Speed"
-    private let tinyIDs = ["qwen35-4b-optimized-speed", "qwen35-4b-optimized-quality"]
+    private let tinyIDs = [
+        "qwen35-4b-optimized-speed-v2",
+        "qwen35-4b-optimized-speed",
+        "qwen35-4b-optimized-quality",
+    ]
 
     private func mac(_ generation: String, gib: Double) -> DetectedHardware {
         DetectedHardware(
@@ -160,7 +164,7 @@ final class MiMoCatalogTests: XCTestCase {
         }
         let unknown = MTPLXModelOption.recommendedCatalogIDs(for: nil)
         XCTAssertEqual(unknown.firstIndex(of: mimoID).map { $0 + 1 }, unknown.firstIndex(of: nineID))
-        XCTAssertEqual(Array(unknown.suffix(5)), [mimoID, nineID, bonsaiID] + tinyIDs)
+        XCTAssertEqual(Array(unknown.suffix(6)), [mimoID, nineID, bonsaiID] + tinyIDs)
     }
 
     func testLegacyTierNeverListsMiMo() {
@@ -179,7 +183,8 @@ final class MiMoCatalogTests: XCTestCase {
 
     func testMiMoLeadsOnlyTheSixteenToTwentyThreeGiBTier() {
         for (gib, expected) in [
-            (12.0, "qwen35-4b-optimized-speed"),
+            (8.0, "qwen35-4b-optimized-speed"),
+            (12.0, "qwen35-4b-optimized-speed-v2"),
             (16.0, mimoID),
             (24.0, "inkling2-mini-bare-speed"),
             (32.0, "inkling2-mini-bare-speed"),

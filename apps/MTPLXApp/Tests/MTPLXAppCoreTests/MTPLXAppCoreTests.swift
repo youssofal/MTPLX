@@ -4142,17 +4142,19 @@ final class MTPLXAppCoreTests: XCTestCase {
     func testFourBPairCarriesModernTierMarkerSoInstalledCopiesStayVisible() throws {
         // The picker's installed-override hides any official entry whose
         // recommendedFor is empty (the orphan-protection that hid the broken
-        // 4B). The rebuilt pair must carry the modern tier marker or an
+        // 4B). All official 4B entries must carry the modern tier marker or an
         // installed copy is invisible on big-RAM Macs (2026-07-19 bug).
+        let speedV2 = try XCTUnwrap(MTPLXModelOption.option(matching: "qwen35-4b-optimized-speed-v2"))
         let speed = try XCTUnwrap(MTPLXModelOption.option(matching: "qwen35-4b-optimized-speed"))
         let quality = try XCTUnwrap(MTPLXModelOption.option(matching: "qwen35-4b-optimized-quality"))
 
+        XCTAssertEqual(speedV2.recommendedFor, [.modernApple])
         XCTAssertEqual(speed.recommendedFor, [.modernApple])
         XCTAssertEqual(quality.recommendedFor, [.modernApple])
-        // Unknown hardware lists the big models first and the pair last.
+        // Unknown hardware lists the big models first and the 4B trio last.
         XCTAssertEqual(
-            Array(MTPLXModelOption.recommendedCatalogIDs(for: nil).suffix(2)),
-            [speed.id, quality.id]
+            Array(MTPLXModelOption.recommendedCatalogIDs(for: nil).suffix(3)),
+            [speedV2.id, speed.id, quality.id]
         )
     }
 
@@ -4328,6 +4330,7 @@ final class MTPLXAppCoreTests: XCTestCase {
             "mimo-v26-qwen-9b-optimized-speed",
             "qwen35-9b-optimized-speed",
             "bonsai-2-27b-optimized-speed",
+            "qwen35-4b-optimized-speed-v2",
             "qwen35-4b-optimized-speed",
             "qwen35-4b-optimized-quality",
         ])
@@ -4366,6 +4369,7 @@ final class MTPLXAppCoreTests: XCTestCase {
             "qwen36-35b-a3b-optimized-speed",
             "optimized-quality",
             "bonsai-2-27b-optimized-speed",
+            "qwen35-4b-optimized-speed-v2",
             "qwen35-4b-optimized-speed",
             "qwen35-4b-optimized-quality",
         ])
@@ -4435,6 +4439,7 @@ final class MTPLXAppCoreTests: XCTestCase {
             "mimo-v26-qwen-9b-optimized-speed",
             "qwen35-9b-optimized-speed",
             "bonsai-2-27b-optimized-speed",
+            "qwen35-4b-optimized-speed-v2",
             "qwen35-4b-optimized-speed",
             "qwen35-4b-optimized-quality",
         ])
@@ -13157,7 +13162,7 @@ final class Lane7AppCLIParityTests: XCTestCase {
             let folder = dir.appendingPathComponent("local-\(index)", isDirectory: true)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             try manifest.write(to: folder.appendingPathComponent(file), atomically: true, encoding: .utf8)
-            XCTAssertFalse(MTPLXModelOption.representsOfficialCatalogPack(folder.path))
+            XCTAssertFalse(MTPLXModelOption.representsOfficialCatalogPack(folder.path), "case \(index)")
             let config = MTPLXAppConfiguration(executablePath: fake.path, model: folder.path, profile: "auto")
             let command = try builder.buildServeCommand(configuration: config, target: .chat)
             XCTAssertEqual(command.arguments.contains("--unsafe-force-unverified"), !strict, "case \(index)")

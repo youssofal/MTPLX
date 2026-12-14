@@ -58,7 +58,7 @@ final class NativeEngineBadgeTests: XCTestCase {
 
     func testDenseVerifyCardsFollowTheAvailableDenseSite() throws {
         let dense = mac(serving: ["qwen3_5"])
-        for id in ["qwen35-4b-optimized-speed", "qwen35-4b-optimized-quality", "qwen35-9b-optimized-speed",
+        for id in ["qwen35-4b-optimized-speed-v2", "qwen35-4b-optimized-speed", "qwen35-4b-optimized-quality", "qwen35-9b-optimized-speed",
                    "qwen35-9b-optimized-speed-fp16", "mimo-v26-qwen-9b-optimized-speed"] {
             XCTAssertTrue(dense.nativeEngineServes(try card(id)), id)
         }
