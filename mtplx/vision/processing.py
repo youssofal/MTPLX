@@ -16,6 +16,26 @@ MAX_IMAGE_DIM = 8000
 _DEFAULT_MEAN = (0.5, 0.5, 0.5)
 _DEFAULT_STD = (0.5, 0.5, 0.5)
 
+# Default Qwen3-VL / Qwen3.5+ processor family (patch_size=16, merge_size=2):
+# small detailed images (e.g. 512x320) pack fine glyphs into too few merged
+# 32x32 tokens at native size. Modestly upscaling by up to 1.5x (capped at
+# long edge 768) recovers fine detail while leaving larger images, uniform
+# images, and custom pixel bounds untouched.
+_DEFAULT_QWEN_DETAIL_PROCESSORS = frozenset(
+    {
+        "Qwen2VLImageProcessor",
+        "Qwen2VLImageProcessorFast",
+        "Qwen3VLImageProcessor",
+        "Qwen3VLImageProcessorFast",
+    }
+)
+_DEFAULT_QWEN_SHORTEST_EDGE = 65536
+_DEFAULT_QWEN_LONGEST_EDGE = 16777216
+_SMALL_DETAIL_SCALE = 1.5
+_SMALL_DETAIL_MAX_LONG_EDGE = 768
+_DETAIL_EDGE_DELTA = 16
+_DETAIL_MIN_EDGE_PIXELS = 16
+
 
 def decode_image(data: bytes, *, preserve_alpha: bool = False) -> Image.Image:
     if len(data) > MAX_IMAGE_BYTES:
@@ -72,6 +92,108 @@ def _resolve_pixel_bounds(preprocessor_config: dict) -> tuple[int, int]:
     return int(min_pixels), int(max_pixels)
 
 
+def _allows_small_detail_upscale(
+    preprocessor_config: dict,
+    *,
+    patch_size: int,
+    merge_size: int,
+) -> bool:
+    """True only for stock Qwen patch_size=16 / merge_size=2 default bounds."""
+    if patch_size != 16 or merge_size != 2:
+        return False
+    if (
+        preprocessor_config.get("image_processor_type")
+        not in _DEFAULT_QWEN_DETAIL_PROCESSORS
+    ):
+        return False
+    if (
+        preprocessor_config.get("min_pixels") is not None
+        or preprocessor_config.get("max_pixels") is not None
+    ):
+        return False
+    size = preprocessor_config.get("size")
+    if isinstance(size, dict):
+        shortest = size.get("shortest_edge")
+        longest = size.get("longest_edge")
+        if shortest is not None and int(shortest) != _DEFAULT_QWEN_SHORTEST_EDGE:
+            return False
+        if longest is not None and int(longest) != _DEFAULT_QWEN_LONGEST_EDGE:
+            return False
+    return True
+
+
+def _has_spatial_detail(image: Image.Image) -> bool:
+    """Fast content-agnostic check: False for uniform/smooth images, True for edges."""
+    if image.mode != "RGB":
+        image = image.convert("RGB")
+    extrema = image.getextrema()
+    if max(hi - lo for lo, hi in extrema) < _DETAIL_EDGE_DELTA:
+        return False
+    arr = np.asarray(image, dtype=np.uint8)
+    if arr.ndim != 3 or arr.shape[0] < 2 or arr.shape[1] < 2:
+        return False
+    dx = np.maximum(arr[:, 1:], arr[:, :-1]) - np.minimum(arr[:, 1:], arr[:, :-1])
+    edges = int(np.count_nonzero((dx >= _DETAIL_EDGE_DELTA).any(axis=2)))
+    if edges >= _DETAIL_MIN_EDGE_PIXELS:
+        return True
+    dy = np.maximum(arr[1:, :], arr[:-1, :]) - np.minimum(arr[1:, :], arr[:-1, :])
+    edges += int(np.count_nonzero((dy >= _DETAIL_EDGE_DELTA).any(axis=2)))
+    return edges >= _DETAIL_MIN_EDGE_PIXELS
+
+
+def _resolve_resize_dimensions(
+    image: Image.Image,
+    preprocessor_config: dict,
+    *,
+    patch_size: int,
+    merge_size: int,
+    min_pixels: int,
+    max_pixels: int,
+) -> tuple[int, int]:
+    """Compute target (height, width), modestly upscaling small detailed Qwen images."""
+    width, height = image.size
+    factor = patch_size * merge_size
+    base_h, base_w = smart_resize(
+        height, width, factor=factor, min_pixels=min_pixels, max_pixels=max_pixels
+    )
+    if not _allows_small_detail_upscale(
+        preprocessor_config, patch_size=patch_size, merge_size=merge_size
+    ):
+        return base_h, base_w
+    orig_long = max(height, width)
+    if (
+        orig_long >= _SMALL_DETAIL_MAX_LONG_EDGE
+        or max(base_h, base_w) >= _SMALL_DETAIL_MAX_LONG_EDGE
+    ):
+        return base_h, base_w
+    scale = min(_SMALL_DETAIL_SCALE, _SMALL_DETAIL_MAX_LONG_EDGE / orig_long)
+    if scale <= 1.0:
+        return base_h, base_w
+    target_h = max(1, int(round(height * scale)))
+    target_w = max(1, int(round(width * scale)))
+    if target_h * target_w <= min_pixels or (
+        target_h <= base_h and target_w <= base_w
+    ):
+        return base_h, base_w
+    cand_h, cand_w = smart_resize(
+        target_h,
+        target_w,
+        factor=factor,
+        min_pixels=min_pixels,
+        max_pixels=max_pixels,
+    )
+    if (
+        max(cand_h, cand_w) > _SMALL_DETAIL_MAX_LONG_EDGE
+        or cand_h < base_h
+        or cand_w < base_w
+        or cand_h * cand_w <= base_h * base_w
+    ):
+        return base_h, base_w
+    if not _has_spatial_detail(image):
+        return base_h, base_w
+    return cand_h, cand_w
+
+
 def preprocess_images(
     images: list[Image.Image], preprocessor_config: dict
 ) -> tuple[mx.array, list[tuple[int, int, int]]]:
@@ -85,7 +207,6 @@ def preprocess_images(
     image_mean = preprocessor_config.get("image_mean", _DEFAULT_MEAN)
     image_std = preprocessor_config.get("image_std", _DEFAULT_STD)
 
-    factor = patch_size * merge_size
     ps = patch_size
     tps = temporal_patch_size
     ms = merge_size
@@ -96,8 +217,13 @@ def preprocess_images(
         if image.mode != "RGB":
             image = image.convert("RGB")
         width, height = image.size
-        resized_h, resized_w = smart_resize(
-            height, width, factor=factor, min_pixels=min_pixels, max_pixels=max_pixels
+        resized_h, resized_w = _resolve_resize_dimensions(
+            image,
+            preprocessor_config,
+            patch_size=ps,
+            merge_size=ms,
+            min_pixels=min_pixels,
+            max_pixels=max_pixels,
         )
         if (resized_w, resized_h) != (width, height):
             image = image.resize((resized_w, resized_h), resample=Image.BICUBIC)

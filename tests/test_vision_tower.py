@@ -432,3 +432,286 @@ def test_trunk_and_history_windows_share_rows():
     # prompt idx 1 is trunk col 1 and history col 0, etc.
     for prompt_idx in (1, 2, 4):
         assert np.allclose(trunk_np[0, prompt_idx], hist_np[0, prompt_idx - 1])
+
+
+# --- Qwen patch_size=16 / merge_size=2 small-image detail correction ---------
+
+QWEN3_DEFAULT_PREPROCESSOR_CONFIG = {
+    "size": {
+        "longest_edge": 16777216,
+        "shortest_edge": 65536,
+    },
+    "patch_size": 16,
+    "temporal_patch_size": 2,
+    "merge_size": 2,
+    "image_mean": [0.5, 0.5, 0.5],
+    "image_std": [0.5, 0.5, 0.5],
+    "processor_class": "Qwen3VLProcessor",
+    "image_processor_type": "Qwen2VLImageProcessorFast",
+}
+
+
+def _detailed_image(width: int, height: int, *, low_contrast: bool = False) -> Image.Image:
+    """Small canvas with sparse crisp strokes (no color/layout assumptions)."""
+    bg = (200, 200, 200) if low_contrast else (255, 255, 255)
+    fg = (176, 176, 176) if low_contrast else (16, 16, 16)
+    arr = np.full((height, width, 3), bg, dtype=np.uint8)
+    # Four narrow vertical bars near the top-left corner (~0.1% of a 512x320 frame).
+    y0, y1 = min(10, height // 4), min(26, max(2, height - 1))
+    for x in (12, 16, 20, 24):
+        if x < width:
+            arr[y0:y1, x] = fg
+    return Image.fromarray(arr)
+
+
+@pytest.mark.parametrize(
+    "processor_type",
+    [
+        "Qwen2VLImageProcessor",
+        "Qwen2VLImageProcessorFast",
+        "Qwen3VLImageProcessor",
+        "Qwen3VLImageProcessorFast",
+    ],
+)
+def test_small_detail_upscales_512x320_to_768x480_for_qwen_family(processor_type):
+    cfg = {**QWEN3_DEFAULT_PREPROCESSOR_CONFIG, "image_processor_type": processor_type}
+    pixel_values, grids = preprocess_images([_detailed_image(512, 320)], cfg)
+    assert grids == [(1, 30, 48)]
+    assert image_pad_token_count(grids[0]) == 360
+    assert pixel_values.shape == (30 * 48, 3 * 2 * 16 * 16)
+
+
+def test_small_detail_upscale_preserves_aspect_and_caps_long_edge_at_768():
+    # Portrait 320x512 -> 480x768 (1.5x, exact aspect ratio).
+    _, portrait = preprocess_images(
+        [_detailed_image(320, 512)], QWEN3_DEFAULT_PREPROCESSOR_CONFIG
+    )
+    assert portrait == [(1, 48, 30)]
+    assert image_pad_token_count(portrait[0]) == 360
+
+    # 600x400 -> capped by long edge 768 (1.28x on both axes -> 768x512, exact 3:2).
+    _, capped = preprocess_images(
+        [_detailed_image(600, 400)], QWEN3_DEFAULT_PREPROCESSOR_CONFIG
+    )
+    assert capped == [(1, 32, 48)]
+    assert image_pad_token_count(capped[0]) == 384
+
+    # Low-contrast sparse strokes still qualify for detail upscaling.
+    _, low_c = preprocess_images(
+        [_detailed_image(512, 320, low_contrast=True)], QWEN3_DEFAULT_PREPROCESSOR_CONFIG
+    )
+    assert low_c == [(1, 30, 48)]
+
+    # End-to-end forward on upscaled grid matches pad token count.
+    pv, grids = preprocess_images(
+        [_detailed_image(512, 320)], QWEN3_DEFAULT_PREPROCESSOR_CONFIG
+    )
+    tower = Qwen3VLVisionTower(TINY_CONFIG)
+    embeddings, _ = tower(pv, grids)
+    mx.eval(embeddings)
+    assert embeddings.shape == (360, 64)
+    assert np.isfinite(np.array(embeddings, copy=False)).all()
+
+
+def test_small_uniform_and_smooth_images_stay_unscaled():
+    # Solid 336x336 color image stays at baseline 320x320 (100 tokens).
+    _, solid_sq = preprocess_images(
+        [Image.new("RGB", (336, 336), (0, 0, 255))], QWEN3_DEFAULT_PREPROCESSOR_CONFIG
+    )
+    assert solid_sq == [(1, 20, 20)]
+    assert image_pad_token_count(solid_sq[0]) == 100
+
+    # Solid 512x320 stays 512x320 (160 tokens).
+    _, solid_rect = preprocess_images(
+        [Image.new("RGB", (512, 320), (240, 240, 240))], QWEN3_DEFAULT_PREPROCESSOR_CONFIG
+    )
+    assert solid_rect == [(1, 20, 32)]
+
+    # Smooth full-range gradient stays 512x320 (no sharp spatial detail).
+    grad = np.tile(np.linspace(0, 255, 512, dtype=np.uint8)[None, :, None], (320, 1, 3))
+    _, smooth = preprocess_images(
+        [Image.fromarray(grad)], QWEN3_DEFAULT_PREPROCESSOR_CONFIG
+    )
+    assert smooth == [(1, 20, 32)]
+
+    # Slight uniform jitter (+-5) stays unscaled.
+    rng = np.random.default_rng(7)
+    noisy = np.clip(128 + rng.integers(-5, 6, size=(320, 512, 3)), 0, 255).astype(np.uint8)
+    _, flat_noisy = preprocess_images(
+        [Image.fromarray(noisy)], QWEN3_DEFAULT_PREPROCESSOR_CONFIG
+    )
+    assert flat_noisy == [(1, 20, 32)]
+
+
+@pytest.mark.parametrize(
+    ("width", "height", "expected_grid"),
+    [
+        (768, 480, (1, 30, 48)),
+        (1024, 768, (1, 48, 64)),
+        (1400, 120, (1, 8, 88)),  # wide screenshot / code strip
+        (120, 1400, (1, 88, 8)),  # tall text column
+        (1920, 1080, (1, 68, 120)),
+        (128, 128, (1, 16, 16)),  # already upscaled by min_pixels=65536
+        (324, 81, (1, 8, 32)),    # already upscaled >1.5x by min_pixels; no distortion
+    ],
+)
+def test_large_and_already_upscaled_images_skip_detail_scan(
+    monkeypatch, width, height, expected_grid
+):
+    import mtplx.vision.processing as processing
+
+    called = False
+
+    def fail_if_scanned(_image):
+        nonlocal called
+        called = True
+        return True
+
+    monkeypatch.setattr(processing, "_has_spatial_detail", fail_if_scanned)
+    _, grids = preprocess_images(
+        [_detailed_image(width, height)], QWEN3_DEFAULT_PREPROCESSOR_CONFIG
+    )
+    assert grids == [expected_grid]
+    assert called is False
+
+
+def test_explicit_and_custom_bounds_and_other_families_are_honored():
+    img = _detailed_image(512, 320)
+
+    # Explicit min_pixels=65536 pins stock 512x320 behavior.
+    _, pinned_min = preprocess_images(
+        [img], {**QWEN3_DEFAULT_PREPROCESSOR_CONFIG, "min_pixels": 65536}
+    )
+    assert pinned_min == [(1, 20, 32)]
+
+    # Explicit min_pixels=655360 honors caller's larger floor (1024x640, 640 tokens).
+    _, higher_min = preprocess_images(
+        [img], {**QWEN3_DEFAULT_PREPROCESSOR_CONFIG, "min_pixels": 655360}
+    )
+    assert higher_min == [(1, 40, 64)]
+
+    # Explicit max_pixels=200000 is never exceeded.
+    _, tight_max = preprocess_images(
+        [img], {**QWEN3_DEFAULT_PREPROCESSOR_CONFIG, "max_pixels": 200000}
+    )
+    assert tight_max == [(1, 20, 32)]
+
+    # Custom size.shortest_edge or size.longest_edge disables default upscaling.
+    _, custom_short = preprocess_images(
+        [img],
+        {
+            **QWEN3_DEFAULT_PREPROCESSOR_CONFIG,
+            "size": {"shortest_edge": 16384, "longest_edge": 16777216},
+        },
+    )
+    assert custom_short == [(1, 20, 32)]
+
+    _, custom_long = preprocess_images(
+        [img],
+        {
+            **QWEN3_DEFAULT_PREPROCESSOR_CONFIG,
+            "size": {"shortest_edge": 65536, "longest_edge": 262144},
+        },
+    )
+    assert custom_long == [(1, 20, 32)]
+
+    # Non-16/2 geometry or non-Qwen processor stays untouched.
+    _, patch14 = preprocess_images(
+        [img], {**QWEN3_DEFAULT_PREPROCESSOR_CONFIG, "patch_size": 14}
+    )
+    assert patch14 == [(1, 22, 36)]
+
+    _, other_proc = preprocess_images(
+        [img],
+        {**QWEN3_DEFAULT_PREPROCESSOR_CONFIG, "image_processor_type": "CustomProcessor"},
+    )
+    assert other_proc == [(1, 20, 32)]
+
+
+def test_small_detail_mixed_batch_and_aspect_limit():
+    # Mixed batch: small detailed, small uniform, wide detailed screenshot.
+    _, grids = preprocess_images(
+        [
+            _detailed_image(512, 320),
+            Image.new("RGB", (336, 336), (10, 200, 10)),
+            _detailed_image(1400, 120),
+        ],
+        QWEN3_DEFAULT_PREPROCESSOR_CONFIG,
+    )
+    assert grids == [(1, 30, 48), (1, 20, 20), (1, 8, 88)]
+
+    # Aspect ratio limit (>200:1) is still enforced.
+    with pytest.raises(ValueError, match="aspect ratio"):
+        preprocess_images(
+            [Image.new("RGB", (605, 3), (0, 0, 0))], QWEN3_DEFAULT_PREPROCESSOR_CONFIG
+        )
+
+
+def test_upscaled_grid_isolates_vision_bank_keys_from_old_grid():
+    from types import SimpleNamespace
+
+    from mtplx.vision.splice import (
+        VisionSplice,
+        clamp_matched_outside_image_spans,
+        image_safe_restore_len,
+        vision_bank_key_ids,
+        vision_image_spans,
+    )
+
+    pad = 248056
+    digest = 0x123456789ABCDEF0
+    old_grid, new_grid = (1, 20, 32), (1, 30, 48)
+    old_rows, new_rows = image_pad_token_count(old_grid), image_pad_token_count(new_grid)
+    old_ids = [1, 2, 3] + [pad] * old_rows + [4, 5]
+    new_ids = [1, 2, 3] + [pad] * new_rows + [4, 5]
+
+    # Dense M-RoPE folds (t, h, w) into every image-row key: immediate mismatch at row 0.
+    old_splice = VisionSplice(
+        image_pad_token_id=pad,
+        embeddings=mx.zeros((old_rows, 4)),
+        image_digests=(digest,),
+        pad_counts=(old_rows,),
+        image_grids=(old_grid,),
+        dense_mrope=SimpleNamespace(),
+    )
+    new_splice = VisionSplice(
+        image_pad_token_id=pad,
+        embeddings=mx.zeros((new_rows, 4)),
+        image_digests=(digest,),
+        pad_counts=(new_rows,),
+        image_grids=(new_grid,),
+        dense_mrope=SimpleNamespace(),
+    )
+    old_keys = vision_bank_key_ids(old_ids, old_splice)
+    new_keys = vision_bank_key_ids(new_ids, new_splice)
+    assert old_keys is not None and new_keys is not None
+    assert old_keys[:3] == new_keys[:3]
+    assert old_keys[3] != new_keys[3]
+
+    # Sequential fallback (scheme_salt=0): upgrade (160 -> 360) stops inside the
+    # new image span and clamps safely back to index 3 (before the image).
+    old_seq = VisionSplice(
+        image_pad_token_id=pad,
+        embeddings=mx.zeros((old_rows, 4)),
+        image_digests=(digest,),
+        pad_counts=(old_rows,),
+        image_grids=(old_grid,),
+    )
+    new_seq = VisionSplice(
+        image_pad_token_id=pad,
+        embeddings=mx.zeros((new_rows, 4)),
+        image_digests=(digest,),
+        pad_counts=(new_rows,),
+        image_grids=(new_grid,),
+    )
+    old_seq_keys = vision_bank_key_ids(old_ids, old_seq)
+    new_seq_keys = vision_bank_key_ids(new_ids, new_seq)
+    assert old_seq_keys is not None and new_seq_keys is not None
+    matched = 0
+    for a, b in zip(old_seq_keys, new_seq_keys):
+        if a != b:
+            break
+        matched += 1
+    assert matched == 3 + old_rows
+    assert image_safe_restore_len(new_seq_keys, matched, reforwards_last_token=False) == 3
+    assert clamp_matched_outside_image_spans(matched, vision_image_spans(new_seq_keys, new_seq)) == 3
