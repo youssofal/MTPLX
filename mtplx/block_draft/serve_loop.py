@@ -1085,7 +1085,7 @@ def load_or_cached_block_drafter(
 
     # Keep BF16-trained block drafters in BF16 on native-BF16 Macs (M3-M5+),
     # and run native FP16 weights + FP32 residual stream on non-BF16 Macs
-    # (M1/M2) serving FP16 packs so DFlash2 avoids software BF16 emulation
+    # (M1/M2) serving FP16 packs so the block drafter avoids software BF16 emulation
     # without overflowing >65,504 post-conv residuals.
     if hadamard_h32 is None:
         drafter = load_block_drafter(
@@ -7233,7 +7233,7 @@ def pack_block_draft_ring_snapshot(
     max_bytes: int = BLOCK_DRAFT_RING_MAX_PERSIST_BYTES,
     producer_identity: str | None = None,
 ) -> dict[str, Any] | None:
-    """Pack a bounded, detached snapshot of a DFlash2 context ring for RAM/SSD persistence.
+    """Pack a bounded, detached snapshot of the draft context ring for RAM/SSD persistence.
 
     Extracts only the valid logical tail ``[keep_start, end)`` (clamped to
     ``min(window, max_rows)``) into private evaluated tensors so persisted
@@ -7337,7 +7337,7 @@ def _packed_ring_covers_length(payload: Any, target_end: int) -> bool:
 
 
 def extract_ring_snapshot_from_entry(entry: Any, target_pos: int) -> dict[str, Any] | None:
-    """Read a persisted DFlash2 ring snapshot covering ``target_pos`` from a SessionBankEntry."""
+    """Read a persisted draft ring snapshot covering ``target_pos`` from a SessionBankEntry."""
     if entry is None or int(target_pos) <= 0:
         return None
     aux_map = getattr(entry, "boundary_aux_state", None)
@@ -7416,7 +7416,7 @@ def restore_block_draft_ring_snapshot(
     headroom: int = 0,
     initial_capacity: int | None = None,
 ) -> Any | None:
-    """Rehydrate a packed DFlash2 ring snapshot into a fresh ``drafter_rt`` ring."""
+    """Rehydrate a packed draft ring snapshot into a fresh ``drafter_rt`` ring."""
     span = _checked_ring_span(payload, drafter_rt)
     if span is None:
         return None
