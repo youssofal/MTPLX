@@ -25,6 +25,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from mtplx import moe_sorted_gather
 from mtplx.kernels.hc_prefill import device_threadgroup_cap
 
 SUPPORTED_BLOCK_SIZES: tuple[int, ...] = (32, 64, 128)
@@ -1091,7 +1092,7 @@ class HadamardRotatedSwitchQuantizedLinear(nn.Module):
             sign_mode=self.sign_mode,
             use_metal=self.use_metal,
         )
-        out = mx.gather_qmm(
+        out = moe_sorted_gather.gather_qmm(
             x_rot,
             self["weight"],
             self["scales"],
